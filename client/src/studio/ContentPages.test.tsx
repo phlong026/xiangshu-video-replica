@@ -7130,6 +7130,43 @@ describe("爆款详情描述与默认素材", () => {
     return { value, video };
   }
 
+  it("预检拒绝后不再显示核对中，重新检查成功才开放自动复刻", async () => {
+    const { getReplicaPreflight } = await import("../api");
+    vi.mocked(getReplicaPreflight).mockResolvedValueOnce({
+      unavailableReason: "全自动复刻暂未开放。",
+    });
+    const { video } = adaptiveFixture("detail-preflight-disabled");
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+
+    expect(
+      await screen.findByText("全自动复刻暂未开放。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("正在核对复刻档位和费用。")).toBeNull();
+    expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeDisabled();
+    expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "重新检查档位和费用" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeEnabled(),
+    );
+    expect(screen.queryByText("全自动复刻暂未开放。")).toBeNull();
+  });
+
+  it("预检费用字段缺失时显示可重试的失败，而不是无限加载", async () => {
+    const { getReplicaPreflight } = await import("../api");
+    vi.mocked(getReplicaPreflight).mockResolvedValueOnce({});
+    const { video } = adaptiveFixture("detail-preflight-incomplete");
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+
+    expect(
+      await screen.findByText("复刻费用数据不完整，请重试。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("正在核对复刻档位和费用。")).toBeNull();
+    expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeDisabled();
+  });
+
   it("详情摘要按真实可用版本显示默认人物，普通入口保持原样", async () => {
     const { video } = adaptiveFixture("detail-character-valid");
     saveReplicaPreference(
