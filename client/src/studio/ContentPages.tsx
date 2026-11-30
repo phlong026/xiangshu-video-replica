@@ -747,7 +747,14 @@ function ReplicaPipelineControl({
     setPreflight(undefined);
     void getReplicaPreflight("video", durationMs).then(
       (result) => {
-        if (current) setPreflight(result);
+        if (!current) return;
+        setPreflight(
+          result.unavailableReason ||
+            (result.analysisCredits !== undefined &&
+              result.firstFrameCredits !== undefined)
+            ? result
+            : { unavailableReason: "复刻费用数据不完整，请重试。" },
+        );
       },
       () => {
         if (current)
@@ -1083,7 +1090,9 @@ function ReplicaPipelineControl({
             feeNote={
               feeEstimate
                 ? `${feeEstimate}成片费用另行确认。`
-                : "正在核对复刻档位和费用。"
+                : preflight?.unavailableReason
+                  ? "自动复刻暂不可用，可选择手动复刻。"
+                  : "正在核对复刻档位和费用。"
             }
           >
             {primaryAction}
