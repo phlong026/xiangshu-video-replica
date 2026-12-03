@@ -31,9 +31,7 @@ export function TrainingMaterialUploadDialog({
   const picker = useRef<HTMLInputElement>(null);
   const chooseButton = useRef<HTMLButtonElement>(null);
   const progressRegion = useRef<HTMLDivElement>(null);
-  const attempt = useRef<{ file: File; fields: string; key: string } | null>(
-    null,
-  );
+  const uploadKeys = useRef(new WeakMap<File, Map<string, string>>());
   const inFlight = useRef(false);
   const [file, setFile] = useState<File | null>(null);
   const [title, setTitle] = useState("");
@@ -128,14 +126,14 @@ export function TrainingMaterialUploadDialog({
       reason: reason.trim(),
     };
     const fields = JSON.stringify(data);
-    // 网络错误可能发生在服务端保存之后，原样重试复用同一键，修改后的内容才是新提交。
-    if (
-      !attempt.current ||
-      attempt.current.file !== file ||
-      attempt.current.fields !== fields
-    ) {
-      attempt.current = { file, fields, key: createIdempotencyKey() };
+    // 服务端可能已保存但应答丢失。恢复到试过的提交内容时，要重放对应请求。
+    let fileKeys = uploadKeys.current.get(file);
+    if (!fileKeys) {
+      fileKeys = new Map();
+      uploadKeys.current.set(file, fileKeys);
     }
+    const idempotencyKey = fileKeys.get(fields) ?? createIdempotencyKey();
+    fileKeys.set(fields, idempotencyKey);
     inFlight.current = true;
     setUploadError("");
     setPercent(0);
@@ -143,7 +141,7 @@ export function TrainingMaterialUploadDialog({
       await uploadTrainingMaterial({
         ...data,
         file,
-        idempotencyKey: attempt.current.key,
+        idempotencyKey,
         onProgress: setPercent,
       });
     } catch (cause) {

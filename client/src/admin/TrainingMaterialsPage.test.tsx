@@ -504,6 +504,46 @@ it("培训素材页：网络失败后保留表单并沿用幂等键重新上传"
   expect(retryKey).toBe(firstKey);
 });
 
+it("培训素材页：改为草稿后再恢复上架会复用原上架提交的键", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [validVideo()] },
+  });
+  fillRequiredUploadFields();
+
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+  requests[0].onerror?.();
+  await screen.findByRole("button", { name: "重新上传" });
+
+  fireEvent.click(screen.getByRole("checkbox", { name: "立即上架" }));
+  fireEvent.click(screen.getByRole("button", { name: "上传为草稿" }));
+  requests[1].onerror?.();
+  await screen.findByRole("button", { name: "重新上传" });
+
+  fireEvent.click(screen.getByRole("checkbox", { name: "立即上架" }));
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+
+  expect(requests).toHaveLength(3);
+  const visibility = requests.map((request) =>
+    (request.send.mock.calls[0][0] as FormData).get("visible"),
+  );
+  expect(visibility).toEqual(["true", "false", "true"]);
+  const keys = requests.map(
+    (request) =>
+      request.setRequestHeader.mock.calls.find(
+        ([name]) => String(name).toLowerCase() === "idempotency-key",
+      )?.[1],
+  );
+  expect(keys[0]).toEqual(expect.any(String));
+  expect(keys[1]).toEqual(expect.any(String));
+  expect(keys[1]).not.toBe(keys[0]);
+  expect(keys[2]).toBe(keys[0]);
+});
+
 it("培训素材页：复制直链写剪贴板并提示时效", async () => {
   const fetchMock = stubFetch();
   vi.stubGlobal("fetch", fetchMock);
