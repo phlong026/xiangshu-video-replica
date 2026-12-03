@@ -158,6 +158,12 @@ server {
         location = /api/control/viral/uploads {
             proxy_read_timeout 900s;
         }
+        # 2 GiB 限制按文件字节计；multipart 边界及表单字段另留 1 MiB。
+        location = /api/control/training-materials {
+            client_max_body_size 2049m;
+            proxy_pass http://video_replica_customer_api;
+            proxy_read_timeout 3h;
+        }
         # 网关自答错误页的 CORS 回显（见文件头 map 说明）：值为空时不输出，
         # 正常响应与上游真实错误不受影响。
         add_header Access-Control-Allow-Origin $gateway_cors_origin always;

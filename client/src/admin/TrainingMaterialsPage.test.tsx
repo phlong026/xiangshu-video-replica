@@ -182,6 +182,27 @@ it("培训素材页：上传弹窗校验白名单与标签必填", async () => {
   // 此处锁死的是提交前的客户端校验与标签/标题行为。
 });
 
+it("培训素材页：2 GiB 文件通过校验，超过 1 字节立即拒绝", async () => {
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+
+  expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "上传素材" }));
+  const input = screen.getByLabelText(/文件（视频/);
+  const atLimit = new File(["x"], "课程.mp4", { type: "video/mp4" });
+  Object.defineProperty(atLimit, "size", { value: 2 * 1024 * 1024 * 1024 });
+
+  fireEvent.change(input, { target: { files: [atLimit] } });
+  expect(screen.getByText(/文件校验通过/)).toBeInTheDocument();
+
+  const overLimit = new File(["x"], "超限.mp4", { type: "video/mp4" });
+  Object.defineProperty(overLimit, "size", {
+    value: 2 * 1024 * 1024 * 1024 + 1,
+  });
+  fireEvent.change(input, { target: { files: [overLimit] } });
+  expect(screen.getByText(/文件超过 2 GiB 上限/)).toBeInTheDocument();
+});
+
 it("培训素材页：复制直链写剪贴板并提示时效", async () => {
   const fetchMock = stubFetch();
   vi.stubGlobal("fetch", fetchMock);

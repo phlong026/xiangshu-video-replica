@@ -3518,7 +3518,7 @@ export interface paths {
     put?: never;
     /**
      * Create Training Material
-     * @description 上传：标签必填（JSON 数组）；远端名含 material_id 前缀全局唯一。
+     * @description 上传：标签必填（JSON 数组）；文件流式处理，最大 2 GiB。
      */
     post: operations["create_training_material_api_control_training_materials_post"];
     delete?: never;
@@ -3559,7 +3559,7 @@ export interface paths {
     post?: never;
     /**
      * Delete Training Material
-     * @description 软删：客户立即不可见且无法重签直链；网盘文件保留（误删可恢复）。
+     * @description 软删：客户立即不可见且无法重签直链；存储对象保留以便误删恢复。
      */
     delete: operations["delete_training_material_api_control_training_materials__material_id__delete"];
     options?: never;

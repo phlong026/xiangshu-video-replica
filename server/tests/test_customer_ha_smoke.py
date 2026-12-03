@@ -501,6 +501,16 @@ def test_nginx_contract_load_balances_two_apis_and_rewrites_forwarding_headers()
     assert "http_504" not in api
 
 
+def test_training_upload_ingress_accepts_two_gib_file_and_multipart_envelope() -> None:
+    nginx = _read("deploy/nginx/customer.conf.example")
+    location = "location = /api/control/training-materials {"
+    assert location in nginx
+    upload = nginx.split(location, 1)[1].split("}", 1)[0]
+    assert "client_max_body_size 2049m;" in upload
+    assert "proxy_pass http://video_replica_customer_api;" in upload
+    assert "proxy_read_timeout 3h;" in upload
+
+
 def test_systemd_contract_has_two_api_ports_and_four_independent_workers() -> None:
     api = _read("deploy/systemd/video-replica-api@.service")
     worker = _read("deploy/systemd/video-replica-worker@.service")

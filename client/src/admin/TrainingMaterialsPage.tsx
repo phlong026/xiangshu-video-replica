@@ -15,7 +15,7 @@ import { StatusBadge } from "./ui/StatusBadge";
 import { formatDateTime } from "./ui/vocabulary";
 
 /**
- * IA 改版第 5 项：平台培训素材库的管理面（2026-11-12 接入网盘存储）。
+ * IA 改版第 5 项：平台培训素材库的管理面。
  *
  * 工作台素材库已整体替换为本库的只读视图（产品拍板彻底替换，2026-11-01），
  * 这里是唯一上传口：视频 / 音频 / 图片 / 文档四组白名单格式，标签必填
@@ -23,7 +23,7 @@ import { formatDateTime } from "./ui/vocabulary";
  * 直链（30 分钟时效）。kind 由文件类型推导，上传侧不提供手填，避免栏目错位。
  */
 const PAGE_SIZE = 20;
-const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
 
 const KIND_TABS: Array<{ id: "" | TrainingMaterialKind; label: string }> = [
   { id: "", label: "全部" },
@@ -95,7 +95,7 @@ function uploadFileError(file: File): string {
     return "仅支持视频（mp4/mov/webm）、音频（mp3/m4a/wav）、图片（jpg/png/gif/webp）与文档（pdf/docx/doc/xlsx/xls/pptx/ppt），后缀与类型需匹配。";
   }
   if (file.size > MAX_UPLOAD_BYTES) {
-    return "文件超过 200MB 上限。";
+    return "文件超过 2 GiB 上限。";
   }
   return "";
 }
@@ -536,7 +536,7 @@ export function TrainingMaterialsPage({
         onConfirm={(reason) => void submitUpload(reason)}
       >
         <label>
-          文件（视频/音频/图片/文档，≤200MB）
+          文件（视频/音频/图片/文档，≤2 GiB）
           <input
             ref={fileInputRef}
             type="file"
