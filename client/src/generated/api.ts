@@ -4558,6 +4558,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-total-quote": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Quote Replica Total
+     * @description 按服务端源片时长、人物、付费账户与本次发起键签发总报价，不创建任务或预占。
+     */
+    post: operations["quote_replica_total_api_viral_replica_total_quote_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/viral/replica-pipelines": {
     parameters: {
       query?: never;
@@ -14645,6 +14665,12 @@ export interface components {
      * @description 发起请求：预处理费用披露必须先经用户确认（方案 §4.3）。
      */
     ReplicaPipelineInitiateRequest: {
+      /** Preprocess Acknowledged */
+      preprocess_acknowledged: boolean;
+      /** Total Quote Token */
+      total_quote_token?: string | null;
+      /** Max Total Credits */
+      max_total_credits?: number | null;
       /**
        * Platform
        * @enum {string}
@@ -14656,8 +14682,6 @@ export interface components {
       character_version_id: string;
       /** Idempotency Key */
       idempotency_key: string;
-      /** Preprocess Acknowledged */
-      preprocess_acknowledged: boolean;
     };
     /** ReplicaPipelineRegenerateRequest */
     ReplicaPipelineRegenerateRequest: {
@@ -14719,6 +14743,41 @@ export interface components {
       created_by_user_id: string | null;
       /** Created At */
       created_at: string;
+    };
+    /** ReplicaTotalQuoteRequest */
+    ReplicaTotalQuoteRequest: {
+      /**
+       * Platform
+       * @enum {string}
+       */
+      platform: "douyin" | "xiaohongshu" | "wechat_channels" | "upload";
+      /** Video Id */
+      video_id: string;
+      /** Character Version Id */
+      character_version_id: string;
+      /** Idempotency Key */
+      idempotency_key: string;
+      /** Project Id */
+      project_id?: string | null;
+    };
+    /** ReplicaTotalQuoteResponse */
+    ReplicaTotalQuoteResponse: {
+      /** Durationseconds */
+      durationSeconds: number;
+      /** Analysiscredits */
+      analysisCredits: number;
+      /** Firstframecredits */
+      firstFrameCredits: number;
+      /** Firstframequantity */
+      firstFrameQuantity: number;
+      /** Generationcredits */
+      generationCredits: number;
+      /** Totalcredits */
+      totalCredits: number;
+      /** Quotetoken */
+      quoteToken: string;
+      /** Quoteexpiresat */
+      quoteExpiresAt: number;
     };
     /** ResetPasswordRequest */
     ResetPasswordRequest: {
@@ -16229,6 +16288,12 @@ export interface components {
     };
     /** UploadedReplicaPipelineRequest */
     UploadedReplicaPipelineRequest: {
+      /** Preprocess Acknowledged */
+      preprocess_acknowledged: boolean;
+      /** Total Quote Token */
+      total_quote_token?: string | null;
+      /** Max Total Credits */
+      max_total_credits?: number | null;
       /** Project Id */
       project_id: string;
       /** Source Asset Id */
@@ -16237,8 +16302,6 @@ export interface components {
       character_version_id: string;
       /** Idempotency Key */
       idempotency_key: string;
-      /** Preprocess Acknowledged */
-      preprocess_acknowledged: boolean;
     };
     /** UserResponse */
     UserResponse: {
@@ -26963,6 +27026,39 @@ export interface operations {
       };
     };
   };
+  quote_replica_total_api_viral_replica_total_quote_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaTotalQuoteRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ReplicaTotalQuoteResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   initiate_replica_pipeline_api_viral_replica_pipelines_post: {
     parameters: {
       query?: never;
@@ -27105,6 +27201,7 @@ export interface operations {
       query: {
         platform: "douyin" | "xiaohongshu" | "wechat_channels" | "upload";
         video_id: string;
+        attempt_key?: string | null;
       };
       header?: {
         "X-Dev-User-Id"?: string | null;

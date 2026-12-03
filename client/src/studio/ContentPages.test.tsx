@@ -254,6 +254,16 @@ vi.mock("../api", async (importOriginal) => ({
   confirmReplicaPipeline: vi.fn(),
   cancelReplicaPipeline: vi.fn(),
   quoteReplicaPipeline: vi.fn(),
+  quoteReplicaTotal: vi.fn(async () => ({
+    analysisCredits: 8,
+    firstFrameCredits: 12,
+    firstFrameQuantity: 3,
+    generationCredits: 30,
+    totalCredits: 50,
+    durationSeconds: 15,
+    quoteToken: "total-quote-token",
+    quoteExpiresAt: 2_000_000_000,
+  })),
   replicaPipelineIdempotencyKey: (accountId: string, p: string, n: string) =>
     `replica-pipeline:${accountId}:${p}:${n}`,
   getWorkspacePricing,
@@ -5769,7 +5779,7 @@ describe("全自动复刻入口（M8 v1）", () => {
         status: "ENQUEUED",
         replay: false,
       });
-      // 预处理费用披露确认（评审 M8-r1#1）：用户点「确定」后才发起。
+      const { quoteReplicaTotal } = await import("../api");
       const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
       useStudio.mockReturnValue(value);
       const view = render(<ViralDetailPage />);
@@ -5803,7 +5813,10 @@ describe("全自动复刻入口（M8 v1）", () => {
       fireEvent.click(
         within(setup).getByRole("button", { name: "保存默认人物并继续" }),
       );
-      expect(confirmSpy).toHaveBeenCalledOnce();
+      await waitFor(() => expect(confirmSpy).toHaveBeenCalledOnce());
+      expect(confirmSpy.mock.calls[0]?.[0]).toMatch(
+        /最高 50 积分[\s\S]*拆解 8，首帧 12（3 张），成片 30，时长 15 秒/,
+      );
       confirmSpy.mockRestore();
       await waitFor(() =>
         expect(initiateReplicaPipeline).toHaveBeenCalledOnce(),
@@ -5814,6 +5827,10 @@ describe("全自动复刻入口（M8 v1）", () => {
         platform: "douyin",
         videoId: nativeId,
         characterVersionId: "cv-1",
+        totalQuoteToken: "total-quote-token",
+        maxTotalCredits: 50,
+        idempotencyKey: vi.mocked(quoteReplicaTotal).mock.calls.at(-1)?.[0]
+          .idempotencyKey,
       });
       await waitFor(() =>
         expect(screen.getByRole("status")).toHaveTextContent("全自动复刻"),
@@ -7129,6 +7146,41 @@ describe("爆款详情描述与默认素材", () => {
     useStudio.mockReturnValue(value);
     return { value, video };
   }
+
+  it("预检拒绝后不再显示核对中，重新检查成功才开放自动复刻", async () => {
+    const { getReplicaPreflight } = await import("../api");
+    vi.mocked(getReplicaPreflight).mockResolvedValueOnce({
+      unavailableReason: "全自动复刻暂未开放。",
+    });
+    const { video } = adaptiveFixture("detail-preflight-disabled");
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+
+    expect(await screen.findByText("全自动复刻暂未开放。")).toBeInTheDocument();
+    expect(screen.queryByText("正在核对复刻档位和费用。")).toBeNull();
+    expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeDisabled();
+    expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "重新检查档位和费用" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "一键自动复刻" }),
+      ).toBeEnabled(),
+    );
+    expect(screen.queryByText("全自动复刻暂未开放。")).toBeNull();
+  });
+
+  it("预检费用字段缺失时显示可重试的失败，而不是无限加载", async () => {
+    const { getReplicaPreflight } = await import("../api");
+    vi.mocked(getReplicaPreflight).mockResolvedValueOnce({});
+    const { video } = adaptiveFixture("detail-preflight-incomplete");
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+
+    expect(
+      await screen.findByText("复刻费用数据不完整，请重试。"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("正在核对复刻档位和费用。")).toBeNull();
+    expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeDisabled();
+  });
 
   it("详情摘要按真实可用版本显示默认人物，普通入口保持原样", async () => {
     const { video } = adaptiveFixture("detail-character-valid");

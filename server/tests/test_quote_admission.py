@@ -689,6 +689,7 @@ class RegenerationConnection:
         # 写入返回的 rowcount 可在用例中改写为 0，模拟 CAS 命中并发冲突。
         self.write_rowcount = 1
         self.billing_operation: dict[str, Any] | None = None
+        self.authorized_pipeline = False
 
     def execute(self, sql: str, params: Any = None) -> Any:
         statement = " ".join(sql.split())
@@ -700,6 +701,13 @@ class RegenerationConnection:
         if statement.startswith("SELECT "):
             if "FROM billing_operations" in statement:
                 return SimpleNamespace(fetchone=lambda: self.billing_operation)
+            if "FROM replica_pipeline_tasks" in statement:
+                row = (
+                    {"id": "pipeline-authorized"}
+                    if self.authorized_pipeline and params == ("source-batch",)
+                    else None
+                )
+                return SimpleNamespace(fetchone=lambda: row)
             row = self.tasks[0] if "FROM generation_tasks" in statement else self.batch
             return SimpleNamespace(fetchone=lambda: row, fetchall=lambda: self.tasks)
         self.writes.append(statement)
@@ -1180,6 +1188,26 @@ def test_released_pre_provider_retry_reuses_accepted_quote_despite_price_or_expi
     assert reservation["pricing_snapshot"]["credits"] == 8
     assert reservation["pricing_snapshot"]["quote_max_credits"] == 16
     assert reservation["pricing_snapshot"]["version"] == 3
+
+
+def test_single_total_authorization_rejects_new_paid_retry_round(
+    pre_provider_retry: dict[str, Any],
+) -> None:
+    pre_provider_retry["conn"].authorized_pipeline = True
+    with pytest.raises(HTTPException) as error:
+        retry_before_provider(pre_provider_retry)
+    assert error.value.detail["code"] == "REPLICA_NEW_AUTHORIZATION_REQUIRED"
+    assert pre_provider_retry["reservations"] == []
+
+
+def test_explicit_regenerated_batch_is_not_mistaken_for_initial_authorized_batch(
+    pre_provider_retry: dict[str, Any],
+) -> None:
+    pre_provider_retry["conn"].authorized_pipeline = True
+    pre_provider_retry["conn"].tasks[0]["batch_id"] = "explicit-regeneration-batch"
+    result = retry_before_provider(pre_provider_retry)
+    assert result == {"id": "source-task"}
+    assert len(pre_provider_retry["reservations"]) == 1
 
 
 def test_pending_pre_provider_retry_keeps_existing_operation_without_new_quote(

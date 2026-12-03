@@ -36,6 +36,61 @@ from app.replica_pipeline_stages import _video_duration_ms as real_video_duratio
 DATABASE = "rplc_pipeline_stages_test"
 
 
+def _authorized_snapshot(
+    service: str,
+    *,
+    unit: str,
+    units: int,
+    credits: int,
+    owner: str,
+) -> dict[str, object]:
+    return {
+        "service": service,
+        "version": 1,
+        "unit": unit,
+        "units": str(units),
+        "enabled": True,
+        "unit_credits": str(credits / units),
+        "unit_rounding": "ceil",
+        "credits": credits,
+        "discount_basis_points": 10_000,
+        "discount_rate": None,
+        "discount_source": None,
+        "consumption_rounding": "ceil",
+        "points_per_yuan": 100,
+        "free_reason": None,
+        "quote_wallet_owner_id": owner,
+        "quote_actor_user_id": owner,
+        "quote_max_credits": credits,
+        "quote_quantity": 1,
+        "quote_expires_at": 1,
+    }
+
+
+def _total_authorization(pipeline_id: str, owner: str, *, duration: int = 8) -> dict[str, object]:
+    generation_credits = duration * 2
+    return {
+        "pipelineId": pipeline_id,
+        "authorizedAt": "2026-12-03T07:00:00+00:00",
+        "walletOwnerId": owner,
+        "durationSeconds": duration,
+        "totalCredits": 8 + 12 + generation_credits,
+        "analysisSnapshot": _authorized_snapshot(
+            "analysis", unit="call", units=1, credits=8, owner=owner
+        ),
+        "firstFrameSnapshot": _authorized_snapshot(
+            "first_frame", unit="image", units=3, credits=12, owner=owner
+        ),
+        "generationSnapshot": _authorized_snapshot(
+            "video_768p_long" if duration > 15 else "video_768p",
+            unit="second",
+            units=duration,
+            credits=generation_credits,
+            owner=owner,
+        ),
+    }
+
+
 def _seed_user(conn: BusinessConnection, user_id: str, *, role: str = "customer") -> None:
     conn.execute(
         "INSERT INTO users (id, username, display_name, role) VALUES (%s, %s, %s, %s) "
@@ -252,6 +307,104 @@ def test_enqueued_enqueues_import_and_advances(
     # 操作键派生幂等键（pipeline:{id}:import:{retry_no}）。
     kwargs = _stub_domains["import_enqueue_kwargs"]
     assert kwargs["idempotency_key"] == f"pipeline:{pipeline_id}:import:0"
+
+
+def test_authorized_analysis_uses_frozen_snapshot(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = "rplc-stg-analysis-authorized"
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_IMPORTING,
+        slot="analysis-authorized",
+        stage_detail={
+            "totalAuthorization": _total_authorization(
+                pipeline_id, "u-analysis-authorized", duration=8
+            )
+        },
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET import_task_id = 'imp-authorized' WHERE id = %s",
+        (pipeline_id,),
+    )
+    _stub_domains["sub_status"] = {
+        ("viral_import_tasks", "imp-authorized"): (
+            "SUCCEEDED",
+            {"source_asset_id": "asset-authorized"},
+        )
+    }
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="analysis-authorized"))
+    assert result.kind == "advanced"
+    pricing = _stub_domains["analysis_enqueue_kwargs"]["pricing_snapshot"]
+    assert pricing["service"] == "analysis"
+    assert pricing["credits"] == 8 and pricing["quote_max_credits"] == 8
+
+
+def test_authorized_analysis_rejects_source_duration_drift_before_paid_enqueue(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = "rplc-stg-analysis-drift"
+    _stub_domains["duration_ms"] = 9_000
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_IMPORTING,
+        slot="analysis-drift",
+        stage_detail={
+            "totalAuthorization": _total_authorization(pipeline_id, "u-analysis-drift", duration=8)
+        },
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET import_task_id='imp-drift' WHERE id=%s",
+        (pipeline_id,),
+    )
+    _stub_domains["sub_status"] = {
+        ("viral_import_tasks", "imp-drift"): (
+            "SUCCEEDED",
+            {"source_asset_id": "asset-drift"},
+        )
+    }
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="analysis-drift"))
+    assert result.kind == "failed"
+    assert result.failure_code == "REPLICA_AUTHORIZATION_MISMATCH"
+    assert "analysis_enqueue_kwargs" not in _stub_domains
+
+
+def test_authorized_analysis_real_reservation_ignores_later_catalog_price(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analysis import enqueue_analysis_task
+
+    slot = "analysis-frozen-real"
+    pipeline_id, _asset_id = _seed_uploaded_pipeline(
+        biz, slot=slot, status=rp.STATUS_ANALYZING, seconds=8, credits=100
+    )
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id=%s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(pipeline_id, f"u-{slot}", duration=8)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=%s WHERE id=%s",
+        (json.dumps(detail), pipeline_id),
+    )
+    # 当前目录价是 2，授权快照是 8；后台只能预占已授权的 8。
+    monkeypatch.setattr(stages, "enqueue_analysis_task", enqueue_analysis_task)
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+    operation = biz.execute(
+        "SELECT reserved_credits, pricing_snapshot_json FROM billing_operations "
+        "WHERE user_id=%s AND service='analysis'",
+        (f"u-{slot}",),
+    ).fetchone()
+    assert operation is not None and int(operation["reserved_credits"]) == 8
+    snapshot = json.loads(str(operation["pricing_snapshot_json"]))
+    assert snapshot["quote_max_credits"] == 8 and snapshot["credits"] == 8
+    wallet = biz.execute(
+        "SELECT available_credits, reserved_credits FROM wallets WHERE user_id=%s",
+        (f"u-{slot}",),
+    ).fetchone()
+    assert wallet is not None
+    assert int(wallet["available_credits"]) == 92 and int(wallet["reserved_credits"]) == 8
 
 
 def _seed_uploaded_pipeline(
@@ -884,6 +1037,82 @@ def test_first_framing_source_stage_picks_opening_frame(
     assert first_frame.get("candidateTaskId") == "ff-1"
 
 
+def test_authorized_first_frame_uses_frozen_three_image_snapshot(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot="ff-authorized")
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(pipeline_id, "u-ff-authorized", duration=8)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-authorized"))
+    _release_for_next_round(biz, pipeline_id)
+    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-authorized"))
+    pricing = _stub_domains["first_frame_enqueue_kwargs"]["pricing_snapshot"]
+    assert pricing["service"] == "first_frame"
+    assert pricing["units"] == "3" and pricing["credits"] == 12
+    assert pricing["quote_quantity"] == 1
+    assert _stub_domains["first_frame_enqueue_kwargs"]["pipeline_id"] == pipeline_id
+
+
+def test_authorized_storyboard_conflict_exits_instead_of_waiting_forever(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_ANALYZING, slot="authorized-review")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET analysis_task_id='authorized-analysis', "
+        "stage_detail=%s WHERE id=%s",
+        (
+            json.dumps(
+                {
+                    "totalAuthorization": _total_authorization(
+                        pipeline_id, "u-authorized-review", duration=8
+                    )
+                }
+            ),
+            pipeline_id,
+        ),
+    )
+    _stub_domains["sub_status"] = {
+        ("analysis_tasks", "authorized-analysis"): (
+            "SUCCEEDED",
+            {"result_version_id": "authorized-analysis-v1"},
+        )
+    }
+    shot_payload = {
+        "source_analysis_version_id": "authorized-analysis-v1",
+        "original_script": "核对后的文案",
+        "shots": [
+            {
+                "shot_id": "s1",
+                "start_time": 0,
+                "end_time": 8,
+                "person_count": 1,
+                "action": "人物从院子走向门口",
+                "spoken_text": "核对后的文案",
+                "motion": {
+                    "subject_motion_state": "STATIC",
+                    "subject_direction": "none",
+                },
+            }
+        ],
+    }
+    biz.execute(
+        "INSERT INTO versions(id, project_id, kind, version_number, payload_json) "
+        "VALUES('authorized-shot', %s, 'shot_card', 1, %s)",
+        ("p-authorized-review", json.dumps(shot_payload)),
+    )
+    _stub_domains["version_payload"] = {"authorized-shot": shot_payload}
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="authorized-review"))
+    assert result.kind == "failed"
+    assert result.failure_code == "STORYBOARD_REVIEW_REQUIRED"
+    assert result.retryable is False
+
+
 def test_first_framing_auto_confirms_quality_passed_candidate(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:
@@ -994,6 +1223,37 @@ def test_first_framing_without_quality_requires_human_selection(
     assert "first_frame_confirm_kwargs" not in _stub_domains
 
 
+def test_authorized_first_frame_without_quality_exits_instead_of_waiting_forever(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot="ff-no-quality-auth")
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(
+        pipeline_id, "u-ff-no-quality-auth", duration=8
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-no-quality-auth"))
+    _release_for_next_round(biz, pipeline_id)
+    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-no-quality-auth"))
+    _release_for_next_round(biz, pipeline_id)
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-1")] = (
+        "SUCCEEDED",
+        {"result_version_id": "ffc-no-quality", "error_code": None, "retryable": 0},
+    )
+    _stub_domains["version_payload"]["ffc-no-quality"] = {
+        "candidates": [{"asset_id": "first"}, {"asset_id": "second"}]
+    }
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-no-quality-auth"))
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_QUALITY_UNAVAILABLE"
+    assert "first_frame_confirm_kwargs" not in _stub_domains
+
+
 @pytest.mark.parametrize("seconds", [4, 8, 15, 16, 30])
 def test_compose_advances_to_await_confirm(
     biz: BusinessConnection, _stub_domains: dict[str, Any], seconds: int
@@ -1023,6 +1283,80 @@ def test_compose_advances_to_await_confirm(
     assert row is not None
     assert row["status"] == rp.STATUS_AWAIT_CONFIRM and row["prompt_version_id"] == "pv-1"
     assert row["quote_snapshot"]["durationSeconds"] == seconds
+
+
+def test_authorized_compose_auto_confirms_without_second_quote(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline_id = "rplc-stg-cmp-auto"
+    detail = {
+        "shotCardVersionId": "shot-1",
+        "scriptVersionId": "scr-1",
+        "firstFrame": {"firstFrameAssetId": "ff-asset"},
+        "totalAuthorization": _total_authorization(pipeline_id, "u-cmp-auto", duration=8),
+    }
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_COMPOSING,
+        slot="cmp-auto",
+        stage_detail=detail,
+    )
+
+    def fake_auto_confirm(conn: BusinessConnection, **kwargs: Any) -> dict[str, object]:
+        _stub_domains["auto_confirm_kwargs"] = kwargs
+        conn.execute(
+            "UPDATE replica_pipeline_tasks SET status = %s, stage = %s, "
+            "prompt_version_id = %s, batch_id = 'batch-auto', locked_by = NULL, "
+            "locked_until = NULL WHERE id = %s",
+            (rp.STATUS_GENERATING, rp.STAGE_GENERATE, kwargs["prompt_version_id"], pipeline_id),
+        )
+        return {"pipelineId": pipeline_id, "batchId": "batch-auto", "status": rp.STATUS_GENERATING}
+
+    monkeypatch.setattr(
+        stages, "auto_confirm_authorized_pipeline", fake_auto_confirm, raising=False
+    )
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="cmp-auto"))
+    assert result.kind == "advanced"
+    assert _stub_domains["auto_confirm_kwargs"]["duration_seconds"] == 8
+    assert "quote_error" not in _stub_domains
+    row = biz.execute(
+        "SELECT status, prompt_version_id, batch_id, quote_snapshot "
+        "FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_GENERATING
+    assert row["prompt_version_id"] == "pv-1" and row["batch_id"] == "batch-auto"
+    assert row["quote_snapshot"] is None
+
+
+def test_authorized_compose_suspends_before_batch_when_switch_is_off(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = "rplc-stg-cmp-suspended"
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_COMPOSING,
+        slot="cmp-suspended",
+        stage_detail={
+            "shotCardVersionId": "shot-1",
+            "scriptVersionId": "scr-1",
+            "firstFrame": {"firstFrameAssetId": "ff-asset"},
+            "totalAuthorization": _total_authorization(pipeline_id, "u-cmp-suspended", duration=8),
+        },
+    )
+    biz.execute("UPDATE runtime_settings SET replica_pipeline_enabled=false WHERE id=1")
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot="cmp-suspended")) == "suspended"
+    assert "compile_request" not in _stub_domains
+    assert "auto_confirm_kwargs" not in _stub_domains
+    row = biz.execute(
+        "SELECT status, suspended_at, batch_id FROM replica_pipeline_tasks WHERE id=%s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_COMPOSING
+    assert row["suspended_at"] is not None and row["batch_id"] is None
 
 
 @pytest.mark.parametrize(
@@ -1392,6 +1726,90 @@ def test_first_frame_retry_resets_json_breakpoint_in_real_pg(
     assert "candidateTaskId" not in first_frame
     assert "sourceFrameTaskId" not in first_frame
     assert first_frame.get("substage") == "candidates"
+
+
+def test_authorized_paid_stage_failure_does_not_create_a_new_billable_attempt(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = "rplc-stg-ff-no-paid-retry"
+    detail = {
+        "sourceAssetId": "asset-1",
+        "shotCardVersionId": "shot-1",
+        "analysisVersionId": "ana-ver-1",
+        "firstFrame": {
+            "substage": "candidates",
+            "sourceFrameSelectionVersionId": "sfs-1",
+            "candidateTaskId": "ff-1",
+            "sourceFrameTaskId": "sf-1",
+        },
+        "totalAuthorization": _total_authorization(pipeline_id, "u-ff-no-paid-retry", duration=8),
+    }
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_FIRST_FRAMING,
+        slot="ff-no-paid-retry",
+        stage_detail=detail,
+    )
+    _stub_domains["sub_status"] = {
+        ("first_frame_tasks", "ff-1"): (
+            "FAILED",
+            {
+                "error_code": "IMAGE_PROVIDER_TIMEOUT",
+                "error_message_redacted": "超时",
+                "retryable": 1,
+            },
+        )
+    }
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot="ff-no-paid-retry")) == "failed"
+    row = biz.execute(
+        "SELECT status, stage_retry_no, first_frame_task_id, stage_detail "
+        "FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_FAILED and int(row["stage_retry_no"]) == 0
+    assert row["stage_detail"]["failureCode"] == "IMAGE_PROVIDER_TIMEOUT"
+
+
+def test_authorized_free_source_frame_failure_keeps_existing_bounded_retry(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = "rplc-stg-ff-free-retry"
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_FIRST_FRAMING,
+        slot="ff-free-retry",
+        stage_detail={
+            "sourceAssetId": "asset-1",
+            "shotCardVersionId": "shot-1",
+            "analysisVersionId": "ana-ver-1",
+            "firstFrame": {
+                "substage": "source_frames",
+                "sourceFrameTaskId": "sf-transient",
+            },
+            "totalAuthorization": _total_authorization(pipeline_id, "u-ff-free-retry", duration=8),
+        },
+    )
+    _stub_domains["sub_status"] = {
+        ("source_frame_tasks", "sf-transient"): (
+            "FAILED",
+            {
+                "error_code": "SOURCE_FRAME_STORAGE_UNAVAILABLE",
+                "error_message_redacted": "素材库短暂不可用",
+                "retryable": 1,
+            },
+        )
+    }
+    outcome = stages.drive_pipeline_once(biz, _acquire(biz, slot="ff-free-retry"))
+    assert outcome == "retrying"
+    row = biz.execute(
+        "SELECT status, stage_retry_no, first_frame_task_id, stage_detail "
+        "FROM replica_pipeline_tasks WHERE id=%s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_FIRST_FRAMING
+    assert int(row["stage_retry_no"]) == 1 and row["first_frame_task_id"] is None
+    assert "sourceFrameTaskId" not in row["stage_detail"]["firstFrame"]
 
 
 def test_character_selection_http_error_lands_failed(

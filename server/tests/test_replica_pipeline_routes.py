@@ -68,6 +68,7 @@ def test_routes_registered_on_main_app() -> None:
     from app.main import app
 
     paths = app.openapi()["paths"]
+    assert "post" in paths["/api/viral/replica-total-quote"]
     assert "post" in paths["/api/viral/replica-guide/seen"]
     assert "post" in paths["/api/viral/replica-pipelines"]
     assert "post" in paths["/api/viral/replica-pipelines/upload"]
@@ -762,4 +763,162 @@ def test_uploaded_pipeline_reuses_source_and_replays_without_new_work(
                 (source["owner"],),
             ).fetchone()[0]
             == 0
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "error_code"),
+    [
+        ("key", "QUOTE_MISMATCH"),
+        ("character", "QUOTE_MISMATCH"),
+        ("cap", "QUOTE_LIMIT_EXCEEDED"),
+        ("expiry", "QUOTE_EXPIRED"),
+        ("tariff", "QUOTE_MISMATCH"),
+        ("funds", "INSUFFICIENT_CREDITS"),
+        ("token", "QUOTE_INVALID"),
+        ("payer", "QUOTE_MISMATCH"),
+        ("quota", "SUB_ACCOUNT_QUOTA_EXCEEDED"),
+        ("success", None),
+    ],
+)
+def test_single_total_upload_contract(
+    dsn: str,
+    uploaded_source: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+    error_code: str | None,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import (
+        ReplicaTotalQuoteRequest,
+        quote_replica_total,
+        read_replica_pipeline,
+    )
+
+    source = uploaded_source
+    actor = CurrentUser(id=source["owner"], username="u", display_name="测试", role="customer")
+
+    @contextmanager
+    def write():
+        with psycopg.connect(dsn) as raw:
+            yield BusinessConnection.postgres(raw), actor
+
+    with write() as (conn, _):
+        conn.execute(
+            "INSERT INTO billing_tariffs (service, enabled, unit_credits, unit_rounding) "
+            "VALUES ('analysis', true, 3, 'ceil') ON CONFLICT (service) "
+            "DO UPDATE SET enabled = true, unit_credits = 3"
+        )
+        conn.execute(
+            "INSERT INTO wallets (user_id, available_credits) VALUES (%s, 1000) "
+            "ON CONFLICT (user_id) DO UPDATE SET available_credits = 1000",
+            (actor.id,),
+        )
+        if change == "quota":
+            parent = actor.id + "-payer"
+            _seed_user(conn, parent)
+            conn.execute(
+                "UPDATE users SET parent_user_id=%s, account_type='SUB' WHERE id=%s",
+                (parent, actor.id),
+            )
+            conn.execute(
+                "INSERT INTO sub_account_quotas (user_id, monthly_credits) VALUES (%s,1)",
+                (actor.id,),
+            )
+    key = "total-attempt-key"
+    quote = quote_replica_total(
+        ReplicaTotalQuoteRequest(
+            platform="upload",
+            project_id=source["project"],
+            video_id=source["asset"],
+            character_version_id="test-person",
+            idempotency_key=key,
+        ),
+        SimpleNamespace(write=write),
+    )
+    total = quote["totalCredits"]
+    assert quote["firstFrameQuantity"] == 3 and total >= 3
+    assert total == sum(
+        quote[k] for k in ["analysisCredits", "firstFrameCredits", "generationCredits"]
+    )
+    with write() as (conn, _):
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM replica_pipeline_tasks WHERE owner_user_id=%s", (actor.id,)
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT available_credits FROM wallets WHERE user_id=%s", (actor.id,)
+            ).fetchone()[0]
+            == 1000
+        )
+        if change == "funds":
+            conn.execute("UPDATE wallets SET available_credits=0 WHERE user_id=%s", (actor.id,))
+        if change == "tariff":
+            conn.execute("UPDATE billing_tariffs SET unit_credits=4 WHERE service='analysis'")
+        if change == "payer":
+            parent = actor.id + "-payer"
+            _seed_user(conn, parent)
+            conn.execute(
+                "UPDATE users SET parent_user_id=%s, account_type='SUB' WHERE id=%s",
+                (parent, actor.id),
+            )
+    options = dict(
+        total_quote_token=quote["quoteToken"], max_total_credits=total, idempotency_key=key
+    )
+    if change == "key":
+        options["idempotency_key"] += "-other"
+    if change == "character":
+        options["character_version_id"] = "different"
+    if change == "token":
+        options["total_quote_token"] = "invalid"
+    if change == "cap":
+        options["max_total_credits"] += 1
+    if change == "expiry":
+        monkeypatch.setattr("app.quote_contracts._now", lambda _: quote["quoteExpiresAt"] + 1)
+    if change != "success":
+        with pytest.raises(HTTPException) as exc:
+            _start_uploaded_pipeline(dsn, source, **options)
+        assert exc.value.detail["code"] == error_code
+        with write() as (conn, _):
+            assert (
+                conn.execute(
+                    "SELECT count(*) FROM replica_pipeline_tasks WHERE owner_user_id=%s",
+                    (actor.id,),
+                ).fetchone()[0]
+                == 0
+            )
+        return
+    result = _start_uploaded_pipeline(dsn, source, **options)
+    monkeypatch.setattr("app.quote_contracts._now", lambda _: quote["quoteExpiresAt"] + 1)
+    replay = _start_uploaded_pipeline(dsn, source, **options)
+    assert replay["replay"] and replay["id"] == result["id"]
+    with pytest.raises(HTTPException) as conflict:
+        _start_uploaded_pipeline(dsn, source, idempotency_key=key)
+    assert conflict.value.detail["code"] == "REPLICA_PIPELINE_IDEMPOTENCY_CONFLICT"
+    with write() as (conn, _):
+        status = read_replica_pipeline(result["id"], conn, actor)
+        assert status["totalQuoteConfirmed"] and "totalAuthorization" not in status["stageDetail"]
+        from app.replica_pipeline_routes import find_active_replica_pipeline
+
+        conn.execute(
+            "UPDATE replica_pipeline_tasks SET status='DELIVERED' WHERE id=%s", (result["id"],)
+        )
+        attempt = find_active_replica_pipeline(
+            "upload", source["asset"], conn, actor, attempt_key=key
+        )
+        assert attempt["pipelineId"] == result["id"]
+        assert status["acceptedAttempt"] == {"key": key, "characterVersionId": "test-person"}
+        assert (
+            conn.execute(
+                "SELECT available_credits FROM wallets WHERE user_id=%s", (actor.id,)
+            ).fetchone()[0]
+            == 1000
         )

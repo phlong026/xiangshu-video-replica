@@ -6,24 +6,32 @@ function importStorageKey(accountId: string, actionKey: string) {
 
 export class ViralImportPollingTimeoutError extends Error {}
 
+export function previousViralImportIdempotencyKey(
+  accountId: string,
+  actionKey: string,
+) {
+  const key = importStorageKey(accountId, actionKey);
+  try {
+    return window.sessionStorage.getItem(key) ?? inMemoryKeys.get(key);
+  } catch {
+    return inMemoryKeys.get(key);
+  }
+}
+
 export function viralImportIdempotencyKey(
   accountId: string,
   actionKey: string,
 ): string {
+  const previous = previousViralImportIdempotencyKey(accountId, actionKey);
+  if (previous) return previous;
   const storageKey = importStorageKey(accountId, actionKey);
+  const key = crypto.randomUUID();
   try {
-    const stored = window.sessionStorage.getItem(storageKey);
-    if (stored) return stored;
-    const created = crypto.randomUUID();
-    window.sessionStorage.setItem(storageKey, created);
-    return created;
+    window.sessionStorage.setItem(storageKey, key);
   } catch {
-    const stored = inMemoryKeys.get(storageKey);
-    if (stored) return stored;
-    const created = crypto.randomUUID();
-    inMemoryKeys.set(storageKey, created);
-    return created;
+    inMemoryKeys.set(storageKey, key);
   }
+  return key;
 }
 
 export function clearViralImportIdempotencyKey(

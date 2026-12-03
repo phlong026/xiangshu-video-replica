@@ -2623,10 +2623,137 @@ def test_first_frame_ratio_is_frozen_in_request_and_idempotency(
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
         lease = acquire_first_frame_task(conn, worker_id="ratio-worker")
-        prepare_first_frame_task(
-            conn, lease=lease, provider=ApilioImageProvider(api_key="test-key")
+        prepared = prepare_first_frame_task(
+            conn,
+            lease=lease,
+            provider=ApilioImageProvider(api_key="test-key"),
+            quality_inspector_factory=lambda: pytest.fail("手工任务不应创建质检器"),
         )
+        assert prepared.auto_inspect is False
     assert observed[-1] == ("9:16", replace_scene)
+
+
+def test_authorized_pipeline_first_frame_worker_enables_verified_auto_inspection(
+    pg_state, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from app import image_tasks
+    from app.image_tasks import (
+        acquire_first_frame_task,
+        enqueue_first_frame_task,
+        load_image_task_actor,
+        prepare_first_frame_task,
+        run_first_frame_task_outside_transaction,
+    )
+
+    _seed_base(pg_state)
+    plan = SimpleNamespace(
+        model="gpt-image-2",
+        quantity=3,
+        source_frame_selection_version_id="source-selection",
+        source_frame_asset_id="source-asset",
+        character_inputs=SimpleNamespace(reference_asset_ids=["scene"]),
+        project_appearance=SimpleNamespace(
+            fingerprint=_SHA_A,
+            source_analysis_version_id="analysis",
+            appearance_source="SCENE_LOOK",
+        ),
+    )
+    monkeypatch.setattr(image_tasks, "prepare_first_frame_generation", lambda *a, **k: plan)
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        actor = load_image_task_actor(conn, "u1")
+        conn.execute(
+            "INSERT INTO billing_tariffs(service, enabled, unit_credits, unit_rounding) "
+            "VALUES('first_frame', true, 99, 'ceil') ON CONFLICT(service) DO UPDATE "
+            "SET enabled=true, unit_credits=99"
+        )
+        frozen_pricing = {
+            "service": "first_frame",
+            "version": 1,
+            "unit": "image",
+            "units": "3",
+            "enabled": True,
+            "unit_credits": "4",
+            "unit_rounding": "ceil",
+            "credits": 12,
+            "discount_basis_points": 10_000,
+            "discount_rate": None,
+            "discount_source": None,
+            "consumption_rounding": "ceil",
+            "points_per_yuan": 100,
+            "free_reason": None,
+            "quote_wallet_owner_id": "u1",
+            "quote_actor_user_id": "u1",
+            "quote_max_credits": 12,
+            "quote_quantity": 1,
+            "quote_expires_at": 1,
+        }
+        task = enqueue_first_frame_task(
+            conn,
+            actor=actor,
+            project_id="proj-1",
+            model="gpt-image-2",
+            prompt=None,
+            quantity=3,
+            character_version_id=None,
+            character_reference_selection_id=None,
+            idempotency_key="authorized-first-frame",
+            pipeline_id="rplc-auto-inspect",
+            pricing_snapshot=frozen_pricing,
+        )
+        conn.execute(
+            "INSERT INTO replica_pipeline_tasks ("
+            "id, owner_user_id, project_id, platform, video_id, request_hash, status, stage, "
+            "idempotency_key, next_poll_at, first_frame_task_id, stage_detail) "
+            "VALUES (%s, 'u1', 'proj-1', 'upload', 'video', 'hash', 'FIRST_FRAMING', "
+            "'first_frame', 'pipeline-auto-inspect', now(), %s, %s)",
+            (
+                "rplc-auto-inspect",
+                str(task["id"]),
+                json.dumps({"totalAuthorization": {"pipelineId": "rplc-auto-inspect"}}),
+            ),
+        )
+        operation = conn.execute(
+            "SELECT reserved_credits, pricing_snapshot_json FROM billing_operations "
+            "WHERE source_id=%s AND service='first_frame'",
+            (str(task["id"]),),
+        ).fetchone()
+        assert operation is not None and int(operation["reserved_credits"]) == 12
+        charged_snapshot = json.loads(str(operation["pricing_snapshot_json"]))
+        assert float(charged_snapshot["units"]) == 3
+        assert charged_snapshot["quote_quantity"] == 1
+    inspector = SimpleNamespace(name="real-inspector")
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        lease = acquire_first_frame_task(conn, worker_id="auto-inspect-worker")
+        assert lease is not None
+        prepared = prepare_first_frame_task(
+            conn,
+            lease=lease,
+            provider=SimpleNamespace(provider_name="fake-image"),
+            quality_inspector_factory=lambda: inspector,
+        )
+    assert prepared.auto_inspect is True
+    assert prepared.quality_inspector is inspector
+
+    observed: dict[str, Any] = {}
+    work = SimpleNamespace(actor=SimpleNamespace(id="u1"))
+    stored = SimpleNamespace(candidates=[], created_assets=[])
+    monkeypatch.setattr(image_tasks, "load_first_frame_generation_work", lambda *a, **k: work)
+    monkeypatch.setattr(
+        image_tasks,
+        "perform_first_frame_generation",
+        lambda *a, **kwargs: observed.update(kwargs) or [],
+    )
+    monkeypatch.setattr(image_tasks, "store_first_frame_generation", lambda *a, **k: stored)
+    returned_work, returned_stored = run_first_frame_task_outside_transaction(
+        prepared, storage=FakeStorageAdapter(provider="fake", bucket="auto-inspect")
+    )
+    assert observed["auto_inspect"] is True
+    assert observed["quality_inspector"] is inspector
+    assert (returned_work, returned_stored) == (work, stored)
 
 
 def test_first_frame_replacement_contract_change_does_not_reuse_old_checkpoint(

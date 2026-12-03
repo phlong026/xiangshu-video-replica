@@ -122,6 +122,7 @@ class FirstFrameTaskPrepared:
     plan: FirstFrameGenerationPlan
     provider: ImageProvider
     quality_inspector: FirstFrameQualityInspector
+    auto_inspect: bool
     checkpoint_candidates: list[dict[str, object]]
     provider_submission: dict[str, object] | None = None
 
@@ -324,6 +325,8 @@ def enqueue_first_frame_task(
     aspect_ratio: str | None = None,
     replace_scene: bool = False,
     shot_card_version_id: str | None = None,
+    pricing_snapshot: dict[str, Any] | None = None,
+    pipeline_id: str | None = None,
 ) -> BusinessRow:
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
@@ -354,6 +357,8 @@ def enqueue_first_frame_task(
         request_parameters["aspect_ratio"] = aspect_ratio
     if shot_card_version_id is not None:
         request_parameters["shot_card_version_id"] = shot_card_version_id
+    if pipeline_id is not None:
+        request_parameters["pipeline_id"] = pipeline_id
     replay = conn.execute(
         "SELECT * FROM first_frame_tasks WHERE project_id = %s AND idempotency_key = %s",
         (project_id, idempotency_key),
@@ -488,7 +493,12 @@ def enqueue_first_frame_task(
     from app.usage_billing import accept_operation
 
     accept_operation(
-        conn, user_id=actor.id, service="first_frame", source_id=str(row["id"]), units=quantity
+        conn,
+        user_id=actor.id,
+        service="first_frame",
+        source_id=str(row["id"]),
+        units=quantity,
+        pricing_snapshot=pricing_snapshot,
     )
     conn.commit()
     return cast(BusinessRow, row)
@@ -1000,6 +1010,8 @@ def prepare_first_frame_task(
         current_payload["aspect_ratio"] = payload["aspect_ratio"]
     if payload.get("shot_card_version_id") is not None:
         current_payload["shot_card_version_id"] = payload["shot_card_version_id"]
+    if payload.get("pipeline_id") is not None:
+        current_payload["pipeline_id"] = payload["pipeline_id"]
     if canonical_request_hash(current_payload) != str(row["request_hash"]):
         raise _task_error(
             409,
@@ -1016,14 +1028,55 @@ def prepare_first_frame_task(
         raise _task_error(
             409, "FIRST_FRAME_RECEIPT_CHANGED", "原图像任务的服务或输入已变化，请联系管理员核对。"
         )
-    # Human review must not require an AI-inspector credential or network call.
-    inspector = None
+    pipeline_id = payload.get("pipeline_id")
+    auto_inspect = False
+    if pipeline_id is not None:
+        if not isinstance(pipeline_id, str) or not pipeline_id:
+            raise _task_error(
+                409,
+                "FIRST_FRAME_AUTO_INSPECTION_NOT_AUTHORIZED",
+                "自动首帧质检绑定无效，请返回复刻任务重试。",
+            )
+        authorized = conn.execute(
+            """
+            SELECT id FROM replica_pipeline_tasks
+            WHERE id = %s AND project_id = %s AND owner_user_id = %s
+              AND first_frame_task_id = %s AND status = 'FIRST_FRAMING'
+              AND stage_detail -> 'totalAuthorization' ->> 'pipelineId' = %s
+            LIMIT 1
+            """,
+            (
+                pipeline_id,
+                str(row["project_id"]),
+                lease.created_by_user_id,
+                lease.id,
+                pipeline_id,
+            ),
+        ).fetchone()
+        if authorized is None:
+            raise _task_error(
+                409,
+                "FIRST_FRAME_AUTO_INSPECTION_NOT_AUTHORIZED",
+                "自动首帧质检与当前复刻任务不匹配，已停止提交。",
+            )
+        auto_inspect = True
+    # 手工任务继续免质检；仅经上述父编排行锁绑定的一次授权任务启用真实质检。
+    inspector = quality_inspector
+    if auto_inspect and inspector is None and quality_inspector_factory is not None:
+        inspector = quality_inspector_factory()
+    if auto_inspect and inspector is None:
+        raise _task_error(
+            503,
+            "FIRST_FRAME_QUALITY_INSPECTOR_UNAVAILABLE",
+            "自动首帧质检服务暂不可用，任务已停止提交。",
+        )
     conn.commit()
     return FirstFrameTaskPrepared(
         lease=lease,
         plan=plan,
         provider=provider,
         quality_inspector=inspector or FakeFirstFrameQualityInspector(),
+        auto_inspect=auto_inspect,
         checkpoint_candidates=_first_frame_checkpoint_candidates(row),
         provider_submission=submission,
     )
@@ -1162,6 +1215,7 @@ def run_first_frame_task_outside_transaction(
             work,
             provider=prepared.provider,
             quality_inspector=prepared.quality_inspector,
+            auto_inspect=prepared.auto_inspect,
             before_provider_call=before_provider_call,
             after_provider_call=after_provider_call,
             heartbeat=heartbeat,

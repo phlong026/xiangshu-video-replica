@@ -2273,6 +2273,7 @@ def create_generation_batch(
     actor: CurrentUser,
     request: GenerationBatchRequest,
     provider_client: H3Provider | None = None,
+    authorized_pricing_snapshot: dict[str, Any] | None = None,
 ) -> BatchResult:
     _ = provider_client
     require_not_auditor(
@@ -2615,17 +2616,44 @@ def create_generation_batch(
             )
 
         from app.billing_catalog import generation_service_for
-        from app.quote_contracts import validate_quote
 
-        pricing_snapshot = validate_quote(
-            conn,
-            user_id=actor.id,
-            service=generation_service_for(request.resolution, request.output_duration_seconds),
-            units=request.output_duration_seconds,
-            quantity=request.quantity,
-            quote_token=request.quote_token,
-            max_credits=request.max_credits,
-        )
+        service = generation_service_for(request.resolution, request.output_duration_seconds)
+        if authorized_pricing_snapshot is not None:
+            from app.replica_pipeline_authorization import (
+                validate_authorized_pricing_snapshot,
+            )
+
+            if request.quote_token is not None or request.quantity != 1:
+                raise generation_error(
+                    409,
+                    "REPLICA_AUTHORIZATION_MISMATCH",
+                    "一次总价授权参数与生成请求不一致。",
+                )
+            pricing_snapshot = validate_authorized_pricing_snapshot(
+                conn,
+                snapshot=authorized_pricing_snapshot,
+                actor_user_id=actor.id,
+                service=service,
+                units=request.output_duration_seconds,
+            )
+            if request.max_credits != int(pricing_snapshot["credits"]):
+                raise generation_error(
+                    409,
+                    "REPLICA_AUTHORIZATION_MISMATCH",
+                    "生成金额与一次总价授权不一致。",
+                )
+        else:
+            from app.quote_contracts import validate_quote
+
+            pricing_snapshot = validate_quote(
+                conn,
+                user_id=actor.id,
+                service=service,
+                units=request.output_duration_seconds,
+                quantity=request.quantity,
+                quote_token=request.quote_token,
+                max_credits=request.max_credits,
+            )
 
         request_snapshot = generation_request_snapshot(request, prompt_snapshot)
         request_snapshot["prompt_version_id"] = prompt_version_id
@@ -4181,6 +4209,16 @@ def _pre_provider_retry_pricing_snapshot(
     return snapshot
 
 
+def _batch_uses_single_total_authorization(conn: BusinessConnection, *, batch_id: str) -> bool:
+    row = conn.execute(
+        "SELECT id FROM replica_pipeline_tasks "
+        "WHERE stage_detail ->> 'authorizedGenerationBatchId' = %s "
+        "AND jsonb_typeof(stage_detail -> 'totalAuthorization') = 'object' LIMIT 1",
+        (batch_id,),
+    ).fetchone()
+    return row is not None
+
+
 def retry_generation_task(
     conn: BusinessConnection,
     *,
@@ -4330,6 +4368,12 @@ def retry_generation_task(
                 )
             retry_path = "PRE_PROVIDER"
             audit_action = "generation_task.retry_queued"
+            if _batch_uses_single_total_authorization(conn, batch_id=str(row["batch_id"])):
+                raise generation_error(
+                    409,
+                    "REPLICA_NEW_AUTHORIZATION_REQUIRED",
+                    "一次总价授权不允许创建新的付费重试，请重新发起。",
+                )
             retry_seconds = _seconds_from_prompt_snapshot(row["prompt_snapshot_json"])
             retry_pricing = _pre_provider_retry_pricing_snapshot(
                 conn,

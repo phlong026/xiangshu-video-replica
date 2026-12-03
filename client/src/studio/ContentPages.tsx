@@ -46,6 +46,7 @@ import {
   openViralVideoDetail,
   putMaterial,
   quoteReplicaPipeline,
+  quoteReplicaTotal,
   type ReplicaPipelineCharacter,
   type ReplicaPipelineQuote,
   type ReplicaPipelineStatus,
@@ -139,6 +140,7 @@ import {
 } from "./viralCache";
 import {
   clearViralImportIdempotencyKey,
+  previousViralImportIdempotencyKey,
   shouldClearViralImportIdempotencyKey,
   VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
   ViralImportPollingTimeoutError,
@@ -747,7 +749,14 @@ function ReplicaPipelineControl({
     setPreflight(undefined);
     void getReplicaPreflight("video", durationMs).then(
       (result) => {
-        if (current) setPreflight(result);
+        if (!current) return;
+        setPreflight(
+          result.unavailableReason ||
+            (result.analysisCredits !== undefined &&
+              result.firstFrameCredits !== undefined)
+            ? result
+            : { unavailableReason: "复刻费用数据不完整，请重试。" },
+        );
       },
       () => {
         if (current)
@@ -800,9 +809,18 @@ function ReplicaPipelineControl({
         const next = await fetchReplicaPipeline(pipelineId);
         if (cancelled) return;
         setStatus(next);
+        if (next.acceptedAttempt) {
+          const { characterVersionId, key } = next.acceptedAttempt;
+          const scope = `adaptive-short:${next.platform}:${next.videoId}:${characterVersionId}`;
+          clearViralImportIdempotencyKey(user.id, scope, key);
+        }
         // 报价不随轮询自动续发（评审 M8-r1#3）：进入待确认时取一次，
         // 用户核对的是这一份；过期后由「重新核价」显式刷新。
-        if (next.status === "AWAIT_CONFIRM" && !quote) {
+        if (
+          next.status === "AWAIT_CONFIRM" &&
+          next.totalQuoteConfirmed !== true &&
+          !quote
+        ) {
           try {
             const fresh = await quoteReplicaPipeline(pipelineId);
             if (!cancelled) {
@@ -830,7 +848,7 @@ function ReplicaPipelineControl({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [pipelineId, quote]);
+  }, [pipelineId, quote, user.id]);
 
   // 报价 300 秒有效期：倒计时用于置灰确认。
   useEffect(() => {
@@ -851,43 +869,95 @@ function ReplicaPipelineControl({
       preflight?.unavailableReason
     )
       return;
-    const acknowledged = window.confirm(
-      `${feeEstimate}按实际执行结算，重试可能产生额外费用；成片费用另行确认。是否继续？`,
-    );
-    if (!acknowledged) return;
     setCharacters(null);
+    let submissionStarted = false;
     startRef.current = true;
     setBusy(true);
     try {
-      // 同一次网络重试使用相同请求，不能用同一个键替换人物。
+      // 总报价和发起共享同一幂等键；网络重试不得重新授权或换价。
       const scope = `adaptive-short:${sourcePlatform}:${sourceId}:${characterVersionId}`;
-      const attemptKey = viralImportIdempotencyKey(user.id, scope);
+      const previousKey = previousViralImportIdempotencyKey(user.id, scope);
+      if (previousKey) {
+        const previous = await findActiveReplicaPipeline(
+          sourcePlatform,
+          sourceId,
+          previousKey,
+        );
+        if (!mounted.current) return;
+        if (previous.pipelineId) {
+          clearViralImportIdempotencyKey(user.id, scope, previousKey);
+          setPipelineId(previous.pipelineId);
+          return;
+        }
+      }
+      const attemptKey =
+        previousKey ?? viralImportIdempotencyKey(user.id, scope);
+      const total = await quoteReplicaTotal({
+        platform: sourcePlatform,
+        videoId: sourceId,
+        characterVersionId,
+        projectId: uploadedSource?.projectId,
+        idempotencyKey: attemptKey,
+      });
+      if (!mounted.current) return;
+      const quoteNumbers = [
+        total.analysisCredits,
+        total.firstFrameCredits,
+        total.firstFrameQuantity,
+        total.generationCredits,
+        total.totalCredits,
+        total.durationSeconds,
+      ];
+      if (
+        !total.quoteToken ||
+        quoteNumbers.some((value) => !Number.isInteger(value) || value < 0) ||
+        total.totalCredits !==
+          total.analysisCredits +
+            total.firstFrameCredits +
+            total.generationCredits ||
+        total.durationSeconds < 4 ||
+        total.durationSeconds > 30 ||
+        total.firstFrameQuantity !== 3
+      ) {
+        throw new Error("复刻总报价数据不完整，请重试。");
+      }
+      const acknowledged = window.confirm(
+        `复刻总报价（最高 ${total.totalCredits} 积分）\n` +
+          `拆解 ${total.analysisCredits}，首帧 ${total.firstFrameCredits}（${total.firstFrameQuantity} 张），` +
+          `成片 ${total.generationCredits}，时长 ${total.durationSeconds} 秒。\n` +
+          "确认后将按本报价发起任务，重试不会自动换价。是否确认？",
+      );
+      if (!acknowledged) {
+        clearViralImportIdempotencyKey(user.id, scope, attemptKey);
+        return;
+      }
+      submissionStarted = true;
       const created = uploadedSource
         ? await initiateUploadedReplicaPipeline({
             projectId: uploadedSource.projectId,
             sourceAssetId: uploadedSource.assetId,
             characterVersionId,
             idempotencyKey: attemptKey,
+            totalQuoteToken: total.quoteToken,
+            maxTotalCredits: total.totalCredits,
           })
         : await initiateReplicaPipeline({
             platform: sourcePlatform,
             videoId: sourceId,
             characterVersionId,
             idempotencyKey: attemptKey,
+            totalQuoteToken: total.quoteToken,
+            maxTotalCredits: total.totalCredits,
           });
       clearViralImportIdempotencyKey(user.id, scope, attemptKey);
       if (!mounted.current) return;
       setPipelineId(created.id);
-      notify("AI 视频复刻已启动，准备完成后会请你确认成片费用。");
+      notify("AI 视频复刻已启动，后台处理中。");
     } catch (cause) {
       if (mounted.current) {
         notify(customerVisibleErrorMessage(cause, "全自动复刻发起失败"));
-        if (
-          cause &&
-          typeof cause === "object" &&
-          "code" in cause &&
-          cause.code === "REPLICA_PIPELINE_RACE_LOST"
-        ) {
+        // 响应丢失时，服务端可能已受理；先恢复任务，再开放下一次发起。
+        if (submissionStarted) {
           setRecoveryAttempt((attempt) => attempt + 1);
         }
       }
@@ -1082,8 +1152,10 @@ function ReplicaPipelineControl({
             secondaryAction={secondaryAction}
             feeNote={
               feeEstimate
-                ? `${feeEstimate}成片费用另行确认。`
-                : "正在核对复刻档位和费用。"
+                ? `${feeEstimate}选择人物后可查看含成片的总价。`
+                : preflight?.unavailableReason
+                  ? "自动复刻暂不可用，可选择手动复刻。"
+                  : "正在核对复刻档位和费用。"
             }
           >
             {primaryAction}
@@ -1358,7 +1430,8 @@ function ReplicaPipelineControl({
           </Button>
         </div>
       )}
-      {status?.status === "AWAIT_CONFIRM" ? (
+      {status?.status === "AWAIT_CONFIRM" &&
+      status.totalQuoteConfirmed !== true ? (
         <div className="replica-pipeline-review">
           {status.promptText ? (
             <details>

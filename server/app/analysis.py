@@ -2780,6 +2780,7 @@ def enqueue_analysis_task(
     duration_seconds: float,
     generation_context: dict[str, Any] | None = None,
     request_id: str | None = None,
+    pricing_snapshot: dict[str, Any] | None = None,
 ) -> tuple[BusinessRow, bool]:
     """Enqueue one analysis task, stamping the caller's request id.
 
@@ -2866,7 +2867,12 @@ def enqueue_analysis_task(
         from app.usage_billing import accept_operation
 
         accept_operation(
-            conn, user_id=created_by_user_id, service="analysis", source_id=task_id, units=1
+            conn,
+            user_id=created_by_user_id,
+            service="analysis",
+            source_id=task_id,
+            units=1,
+            pricing_snapshot=pricing_snapshot,
         )
         return inserted, True
 

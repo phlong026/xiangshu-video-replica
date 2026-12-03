@@ -1967,6 +1967,7 @@ def perform_first_frame_generation(
     *,
     provider: ImageProvider,
     quality_inspector: FirstFrameQualityInspector | None = None,
+    auto_inspect: bool = False,
     before_provider_call: Callable[[], None] | None = None,
     after_provider_call: Callable[[], None] | None = None,
     heartbeat: Callable[[], None] | None = None,
@@ -1978,14 +1979,40 @@ def perform_first_frame_generation(
     provider_submission: dict[str, object] | None = None,
     save_provider_submission: Callable[[dict[str, object]], None] | None = None,
 ) -> list[GeneratedImage]:
-    """Deliver one paid batch directly for human review, without AI inspection.
+    """每次只生成一批。已授权自动任务在同一批候选中选取首张质检通过的图片。"""
 
-    Durable candidates/receipts are reused after interruption. A new provider
-    request is only made for a new task; quality never triggers regeneration.
-    """
-    candidates = list(resumed_candidates or [])
-    if candidates:
+    inspector = (
+        bounded_first_frame_quality_inspector(quality_inspector)
+        if auto_inspect and quality_inspector is not None
+        else None
+    )
+    if auto_inspect and inspector is None:
+        raise FirstFrameQualityInspectorFailed("自动首帧质检服务不可用。")
+
+    def inspect(candidates: list[GeneratedImage]) -> list[GeneratedImage]:
+        if inspector is None:
+            return candidates
+        for index, candidate in enumerate(candidates):
+            quality = candidate.quality
+            if quality is None:
+                if quality_heartbeat is not None:
+                    quality_heartbeat()
+                inspection = inspector.inspect_candidate(
+                    source_image=work.source_image,
+                    character_reference_images=work.reference_images,
+                    candidate=candidate,
+                    expected_outfit=work.project_appearance.outfit_description,
+                )
+                quality = evaluate_first_frame_candidate_quality(inspection, attempt=1)
+                candidates[index] = replace(candidate, quality=quality)
+                if checkpoint_candidates is not None:
+                    checkpoint_candidates(candidates)
+            if quality.passed:
+                break
         return candidates
+
+    if resumed_candidates:
+        return inspect(list(resumed_candidates))
 
     def before_paid_call() -> None:
         if heartbeat is not None:
@@ -2031,7 +2058,7 @@ def perform_first_frame_generation(
         candidates = archive_generated(candidates, 1)
     if checkpoint_candidates is not None:
         checkpoint_candidates(candidates)
-    return candidates
+    return inspect(candidates)
 
 
 def store_first_frame_generation(

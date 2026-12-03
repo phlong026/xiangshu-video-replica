@@ -1484,3 +1484,56 @@ def test_w20_output_download_429_never_marks_rate_limited(monkeypatch: pytest.Mo
     [call] = captured
     assert call.outcome == "PROVIDER_ERROR" and call.http_status == 429
     assert call.exception_type == "RetryableImageProviderFailed"
+
+
+def test_automatic_first_frames_resume_inspection_without_regenerating_images():
+    from types import SimpleNamespace
+
+    from app.first_frames import (
+        FakeFirstFrameQualityInspector,
+        FirstFrameQualityInspectorFailed,
+        GeneratedImage,
+        perform_first_frame_generation,
+    )
+
+    class Provider:
+        calls = 0
+
+        def edit(self, **kwargs):
+            self.calls += 1
+            return [GeneratedImage(str(n).encode(), "image/png") for n in range(3)]
+
+    seen = []
+
+    class Inspector(FakeFirstFrameQualityInspector):
+        def inspect_candidate(self, **kwargs):
+            candidate = kwargs["candidate"]
+            seen.append(candidate.content)
+            if seen == [b"0", b"1"]:
+                raise FirstFrameQualityInspectorFailed("模拟质检连接中断")
+            inspection = super().inspect_candidate(**kwargs)
+            return inspection.model_copy(update={"anatomy_valid": candidate.content != b"0"})
+
+    work = SimpleNamespace(
+        model="gpt-image-2",
+        effective_prompt="选定人物",
+        quantity=3,
+        source_image=image(b"source", "image/png", "source.png"),
+        reference_images=[image(b"reference", "image/png", "reference.png")],
+        project_appearance=SimpleNamespace(outfit_description="深色工作服"),
+    )
+    provider, inspector = Provider(), Inspector()
+    checkpoints = []
+    kwargs = dict(
+        provider=provider,
+        quality_inspector=inspector,
+        auto_inspect=True,
+        checkpoint_candidates=lambda values: checkpoints.append(list(values)),
+    )
+    with pytest.raises(FirstFrameQualityInspectorFailed):
+        perform_first_frame_generation(work, **kwargs)
+    assert checkpoints[-1][0].quality.passed is False
+    result = perform_first_frame_generation(work, resumed_candidates=checkpoints[-1], **kwargs)
+    assert result[1].quality.passed and result[2].quality is None
+    assert perform_first_frame_generation(work, resumed_candidates=result, **kwargs) == result
+    assert provider.calls == 1 and seen == [b"0", b"1", b"1"]
