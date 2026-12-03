@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261125T1500_billing_review"
+      "20261203T1000_training_material_cos"
     ],
     "parents": {
       "001_core": null,
@@ -218,9 +218,10 @@
       "20261124T1000_recharge_minimum_step": "20261122T1000_replica_prompt_mode",
       "20261125T1000_software_licenses": "20261124T1000_recharge_minimum_step",
       "20261125T1500_billing_review": "20261126T1900_asr_request_aliases",
-      "20261126T1900_asr_request_aliases": "20261125T1000_software_licenses"
+      "20261126T1900_asr_request_aliases": "20261125T1000_software_licenses",
+      "20261203T1000_training_material_cos": "20261125T1500_billing_review"
     },
-    "revision_count": 196
+    "revision_count": 197
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1018,6 +1019,10 @@
     "20261126T1900_asr_request_aliases": {
       "file": "versions/20261126T1900_asr_request_aliases.py",
       "sha256": "80c2095b447ea64532edcdbeb277c76ba04770c54ec1a09674840ee834860f53"
+    },
+    "20261203T1000_training_material_cos": {
+      "file": "versions/20261203T1000_training_material_cos.py",
+      "sha256": "d64300c02b763fa175d83ab6fbcbf0cff15c9459abf577a3ee0e709e4ca1307c"
     }
   },
   "task": "MIGRATION-GUARD-20260912"
