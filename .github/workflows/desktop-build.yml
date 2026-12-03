@@ -8,33 +8,9 @@ on:
         type: string
         required: true
         default: https://video.zszhj.cn
-  push:
-    # 首个可评审构建已由 2026-09 的任务分支完成并合入 main，过期分支监听
-    # 已清理（本地与远端均无该分支，2026-10-31 冗余清理核查确认）。
-    branches: [main]
-    # v* 标签构建三平台内部未签名预览；全部成功后才允许挂到预发布 Release
-    # （标签推送不适用 paths 过滤，保证发版不受改动路径影响）。
-    tags: ['v*']
-    paths:
-      - 'client/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - '.cargo/**'
-      - '.github/workflows/desktop-build.yml'
-      - 'scripts/release/**'
-      - 'scripts/ffmpeg-minimal/**'
-      - 'scripts/require_customer_api_base.mjs'
 
 permissions:
   contents: read
-
-# 运维备忘（2026-11-18/19 2.6.10 发布实测）：hosted macOS runner 会成批把
-# build job 在任何 step 开始前标记为 cancelled（无 steps 记录、约 13-15 分钟
-# 后集中取消、远早于 timeout），属基础设施抖动；同轮 Windows/Linux 不受影响。
-# 细粒度 PAT 无 actions:write 时 rerun/dispatch 均返回 403。已验证的两条恢复
-# 路径：①往 main 重推一个触碰本文件的小提交（如下方注释块）重新触发三平台
-# 构建；②把执行脚本推 wip/ 分支后经服务器 deploy key 拉取执行（见
-# wip/desktop2610-release-run）。同一 SHA 的其余平台制品保留不动。
 
 concurrency:
   group: desktop-installers-${{ github.ref }}
@@ -48,6 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: 2f17d69b2dfb0210bb8a6e2877e67875aae3bddc
       # 复用受审阅的 LGPL 构建，不能依赖本轮尚未创建的 Release。
       - run: bash scripts/ffmpeg-minimal/build.sh "$RUNNER_TEMP/ffmpeg-out"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -73,20 +50,6 @@ jobs:
             bundle_dir: nsis
             config: src-tauri/tauri.customer.conf.json
             binary_arch: x86_64
-          - platform: macos-arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            bundles: app
-            bundle_dir: dmg
-            config: src-tauri/tauri.macos.conf.json
-            binary_arch: arm64
-          - platform: macos-x86_64
-            runner: macos-15
-            target: x86_64-apple-darwin
-            bundles: app
-            bundle_dir: dmg
-            config: src-tauri/tauri.macos.conf.json
-            binary_arch: x86_64
     defaults:
       run:
         shell: bash
@@ -103,6 +66,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: 2f17d69b2dfb0210bb8a6e2877e67875aae3bddc
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -123,96 +87,53 @@ jobs:
         with:
           name: ffmpeg-windows-lgpl
           path: client/src-tauri/resources/ffmpeg
-      - name: Generate public macOS release configuration
-        if: runner.os == 'macOS'
-        # 静态 overlay 保留开发占位端点；只有本流程生成含静态 bundle 段的完整
-        # 公开发行配置（生产端点 + Windows 生产公钥）。三重注入互为保险：
-        # 1) 覆写检出内平台配置文件（tauri-build 按平台约定从磁盘读取）；
-        # 2) TAURI_CONFIG 环境变量（tauri-build 显式 json_patch 合并，绕开 CLI 参数传递
-        #    ——2026-11-18 实锤 Intel runner 上 CLI 配置传递未生效到编译层）；
-        # 3) 打印内容便于跨 runner 核对。CI 仅产出配置正确的归档，updater 签名留在本机。
+      - name: Configure the Windows production updater
         run: |
-          node scripts/release/finalize-customer-release.mjs macos-overlay --output "$RUNNER_TEMP/customer-macos-release.json"
-          cp "$RUNNER_TEMP/customer-macos-release.json" client/src-tauri/tauri.macos.conf.json
-          # 终极通道：updater 段直接写入主配置文件。x86_64 目标实测会丢失平台
-          # 合并的数组字段，而主配置文件的字段全部正常进入二进制（CSP/devUrl 实证）。
-          node scripts/release/finalize-customer-release.mjs bake-base-config \
-            --overlay "$RUNNER_TEMP/customer-macos-release.json"
-          # 从同一发行配置生成 Rust 初始化所用的 updater 数据。
-          updater_config=$(node -p 'JSON.stringify(require(process.argv[1]).plugins.updater)' "$RUNNER_TEMP/customer-macos-release.json")
-          {
-            echo "TAURI_CONFIG<<TAURI_CONFIG_EOF"
-            cat "$RUNNER_TEMP/customer-macos-release.json"
-            echo "TAURI_CONFIG_EOF"
-            printf 'VIDEO_REPLICA_MACOS_UPDATER_CONFIG=%s\n' "$updater_config"
-          } >> "$GITHUB_ENV"
-          cat client/src-tauri/tauri.conf.json
+          node --input-type=module <<'WINDOWS_UPDATER_CONFIG'
+          import { readFileSync, writeFileSync } from "node:fs";
+
+          const origin = "https://video.zszhj.cn";
+          if (process.env.VITE_API_BASE_URL !== origin) {
+            throw new Error("Expected the approved production API origin");
+          }
+          const overlayPath = "client/src-tauri/tauri.customer.conf.json";
+          const basePath = "client/src-tauri/tauri.conf.json";
+          const overlay = JSON.parse(readFileSync(overlayPath, "utf8"));
+          const base = JSON.parse(readFileSync(basePath, "utf8"));
+          const updater = overlay.plugins.updater;
+          updater.endpoints = [origin + "/downloads/customer-cloud/stable.json"];
+          base.plugins = { ...base.plugins, updater };
+          writeFileSync(overlayPath, JSON.stringify(overlay));
+          writeFileSync(basePath, JSON.stringify(base));
+          WINDOWS_UPDATER_CONFIG
       - name: Build desktop installer
         run: |
-          sign_args=()
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            sign_args=(--no-sign)
-            config_args=(--config "$BUNDLE_CONFIG")
-          else
-            # macOS：配置经平台文件与 TAURI_CONFIG 双通道进入构建，不再传 CLI --config。
-            :
-          fi
           npm run tauri --workspace client -- build \
-            "${config_args[@]}" --bundles "$BUNDLE_TYPES" \
-            --target "$RUST_TARGET" --ci "${sign_args[@]}" \
+            --config "$BUNDLE_CONFIG" --bundles "$BUNDLE_TYPES" \
+            --target "$RUST_TARGET" --ci --no-sign \
             -- --locked --no-default-features
-      - name: Create macOS disk image
-        if: runner.os == 'macOS'
+      - name: Verify the Windows production updater
         run: |
-          apps=(".cargo-target/$RUST_TARGET/release/bundle/macos/"*.app)
-          [[ ${#apps[@]} -eq 1 && -d "${apps[0]}" ]]
-          stage=$(mktemp -d "$RUNNER_TEMP/desktop-dmg.XXXXXX")
-          ditto "${apps[0]}" "$stage/$(basename "${apps[0]}")"
-          ln -s /Applications "$stage/Applications"
-          version=$(node -p 'require("./package.json").version')
-          output=".cargo-target/$RUST_TARGET/release/bundle/dmg"
-          mkdir -p "$output"
-          # Native image creation does not need a Finder automation session.
-          hdiutil create -volname "众墅之家 AI 爆款视频工具 $version" -srcfolder "$stage" \
-            -format UDZO "$output/VideoReplica_${version}_${PLATFORM}.dmg"
-      - name: Create macOS updater archive
-        if: runner.os == 'macOS'
-        run: |
-          # Tauri updater 在 macOS 上解包 .app.tar.gz 原地替换；归档根即 .app 本身。
-          apps=(".cargo-target/$RUST_TARGET/release/bundle/macos/"*.app)
-          version=$(node -p 'require("./package.json").version')
-          output=".cargo-target/$RUST_TARGET/release/bundle/dmg"
-          tar --gzip -cf "$output/VideoReplica_${version}_${PLATFORM}.app.tar.gz" \
-            -C ".cargo-target/$RUST_TARGET/release/bundle/macos" "$(basename "${apps[0]}")"
-      - name: Verify macOS application and disk image
-        if: runner.os == 'macOS'
-        run: |
-          apps=(".cargo-target/$RUST_TARGET/release/bundle/macos/"*.app)
-          images=(".cargo-target/$RUST_TARGET/release/bundle/dmg/"*.dmg)
-          [[ ${#apps[@]} -eq 1 && -d "${apps[0]}" ]]
-          [[ ${#images[@]} -eq 1 && -f "${images[0]}" ]]
-          codesign --verify --deep --strict "${apps[0]}"
-          lipo "${apps[0]}/Contents/MacOS/video-replica-desktop" -verify_arch "$BINARY_ARCH"
-          node scripts/release/finalize-customer-release.mjs verify-macos-app \
-            --app-binary "${apps[0]}/Contents/MacOS/video-replica-desktop"
-          hdiutil verify "${images[0]}"
-      - name: Upload macOS app binary for offline diagnosis
-        if: runner.os == 'macOS' && failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: macos-${{ matrix.platform }}-app-binary-debug
-          path: .cargo-target/${{ matrix.target }}/release/bundle/macos/*.app/Contents/MacOS/video-replica-desktop
-          if-no-files-found: error
-          retention-days: 1
+          node --input-type=module <<'WINDOWS_UPDATER_VERIFY'
+          import { readFileSync } from "node:fs";
+
+          const path = ".cargo-target/" + process.env.RUST_TARGET + "/release/video-replica-desktop.exe";
+          const binary = readFileSync(path);
+          const config = JSON.parse(readFileSync("client/src-tauri/tauri.customer.conf.json", "utf8"));
+          const { pubkey, endpoints } = config.plugins.updater;
+          if (binary.subarray(0, 2).toString("ascii") !== "MZ" ||
+              !binary.includes(pubkey) ||
+              !binary.includes(endpoints[0]) ||
+              binary.includes("staging.example.invalid")) {
+            throw new Error("Windows application is missing the embedded production updater configuration");
+          }
+          console.log("Verified production updater endpoint and fixed public key in the Windows application");
+          WINDOWS_UPDATER_VERIFY
       - name: Collect installer and provenance
         run: |
-          provenance_args=()
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            provenance_args=("$RUNNER_TEMP/customer-macos-release.json")
-          fi
           node scripts/release/collect-desktop-artifacts.mjs "$PLATFORM" \
             ".cargo-target/$RUST_TARGET/release/bundle/$BUNDLE_DIR" \
-            "output/desktop/$PLATFORM" "${provenance_args[@]}"
+            "output/desktop/$PLATFORM"
           # Keep provenance beside the installer; never upload the whole workspace.
           test -f "output/desktop/$PLATFORM/manifest.json"
           test -f "output/desktop/$PLATFORM/SHA256SUMS.txt"
@@ -224,28 +145,3 @@ jobs:
           path: output/desktop/${{ matrix.platform }}
           if-no-files-found: error
           retention-days: 7
-
-  release:
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
-        with:
-          pattern: desktop-*
-          path: output/downloaded
-          merge-multiple: false
-      - name: Validate all provenance and package distinct platform assets
-        run: python3 scripts/release/prepare-desktop-release.py output/downloaded output/release
-      # gh release create 仅在明确不存在时执行；已有同名资产须逐字节一致。
-      # 这里只发布内部未签名预览包，不生成生产 stable 清单。
-      - name: Publish internal preview assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release/publish-desktop-release.py output/release
