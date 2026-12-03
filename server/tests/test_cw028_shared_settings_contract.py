@@ -194,6 +194,7 @@ def test_hifly_tester_delegates_non_hifly_provider_to_fallback() -> None:
         "users",
         "materials",
         "verified-uploads",
+        "training-materials",
         "viral/cover",
         "viral/prepared",
     ],
@@ -238,6 +239,7 @@ def test_storage_readiness_verifies_and_cleans_all_business_directories(monkeypa
         "users",
         "materials",
         "verified-uploads",
+        "training-materials",
         "viral/cover",
         "viral/prepared",
     ]

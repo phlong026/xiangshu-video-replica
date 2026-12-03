@@ -1871,6 +1871,79 @@ export async function fetchTrainingMaterialDirectLink(
   );
 }
 
+// 浏览器上传要覆盖慢速办公网络以及服务端接收完文件后转存 COS 的时间。
+// 按 256 KiB/s 估算传输时间，再预留 10 分钟处理窗口，避免 2 GiB 文件被旧的
+// 固定 10 分钟客户端超时提前中断。
+const TRAINING_UPLOAD_MIN_BYTES_PER_SECOND = 256 * 1024;
+const TRAINING_UPLOAD_PROCESSING_BUFFER_MS = 10 * 60 * 1000;
+const TRAINING_UPLOAD_SESSION_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
+const TRAINING_UPLOAD_SESSION_REFRESH_TIMEOUT_MS = 5_000;
+
+function trainingUploadTimeoutMs(sizeBytes: number): number {
+  const transferMs =
+    Math.ceil(sizeBytes / TRAINING_UPLOAD_MIN_BYTES_PER_SECOND) * 1000;
+  return TRAINING_UPLOAD_PROCESSING_BUFFER_MS + transferMs;
+}
+
+function trainingUploadSessionActivity(csrfAtStart: string): {
+  noteProgress: (loadedBytes: number) => void;
+  stop: () => void;
+} {
+  let stopped = false;
+  let lastLoadedBytes = 0;
+  let lastRefreshAt = 0;
+  let activeRefresh: AbortController | null = null;
+
+  const refresh = () => {
+    if (
+      stopped ||
+      activeRefresh !== null ||
+      getAdminCsrfToken() !== csrfAtStart
+    ) {
+      return;
+    }
+    lastRefreshAt = Date.now();
+    const controller = new AbortController();
+    activeRefresh = controller;
+    const timeout = window.setTimeout(
+      () => controller.abort(),
+      TRAINING_UPLOAD_SESSION_REFRESH_TIMEOUT_MS,
+    );
+    // 这个 GET 在服务端只读取当前会话并刷新活动时间。响应里的 CSRF 不消费，
+    // 401/网络失败也不触发全局会话处理，避免迟到响应污染后来登录的会话。
+    void fetch(`${apiBaseUrl()}/api/control/admin/session`, {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        window.clearTimeout(timeout);
+        if (activeRefresh === controller) activeRefresh = null;
+      });
+  };
+
+  refresh();
+  return {
+    noteProgress(loadedBytes) {
+      if (stopped || loadedBytes <= lastLoadedBytes) return;
+      lastLoadedBytes = loadedBytes;
+      if (
+        Date.now() - lastRefreshAt >=
+        TRAINING_UPLOAD_SESSION_REFRESH_INTERVAL_MS
+      ) {
+        refresh();
+      }
+    },
+    stop() {
+      stopped = true;
+      activeRefresh?.abort();
+      activeRefresh = null;
+    },
+  };
+}
+
 /** 上传走 XHR（fetch 无上传进度）；大视频的进度条是运营的必要反馈。
  * 写契约的 confirm/reason 与 Idempotency-Key 以 multipart 表单 + 头送达，
  * 与后端 TrainingMaterialCreateContract 的服务端组包口径一致。 */
@@ -1899,18 +1972,21 @@ export function uploadTrainingMaterial(input: {
     const request = new XMLHttpRequest();
     request.open("POST", `${apiBaseUrl()}/api/control/training-materials`);
     request.withCredentials = true;
-    request.timeout = 10 * 60 * 1000; // 200MB 上限按慢链路给足
+    request.timeout = trainingUploadTimeoutMs(input.file.size);
     request.setRequestHeader(CSRF_HEADER, csrf);
     request.setRequestHeader(
       IDEMPOTENCY_KEY_HEADER,
       input.idempotencyKey ?? newIdempotencyKey(),
     );
+    const sessionActivity = trainingUploadSessionActivity(csrf);
     request.upload.onprogress = (event) => {
+      sessionActivity.noteProgress(event.loaded);
       if (event.lengthComputable) {
         input.onProgress?.(Math.round((event.loaded / event.total) * 100));
       }
     };
     request.onload = () => {
+      sessionActivity.stop();
       if (request.status >= 200 && request.status < 300) {
         try {
           resolve(JSON.parse(request.responseText) as { id: string });
@@ -1927,8 +2003,18 @@ export function uploadTrainingMaterial(input: {
         "上传培训素材失败",
       ).then(reject, () => reject(new Error("上传培训素材失败")));
     };
-    request.onerror = () => reject(new Error("上传培训素材失败（网络中断）"));
-    request.ontimeout = () => reject(new Error("上传培训素材超时，请重试。"));
+    request.onerror = () => {
+      sessionActivity.stop();
+      reject(new Error("上传培训素材失败（网络中断）"));
+    };
+    request.ontimeout = () => {
+      sessionActivity.stop();
+      reject(new Error("上传培训素材超时，请重试。"));
+    };
+    request.onabort = () => {
+      sessionActivity.stop();
+      reject(new Error("上传培训素材已取消。"));
+    };
     request.send(form);
   });
 }

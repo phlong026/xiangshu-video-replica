@@ -35,19 +35,25 @@ import base64
 import json
 import os
 import secrets
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import psycopg
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pg_test_kit import password_admin_session, require_pg_or_explicit_skip
 
 from app.admin_auth_routes import ADMIN_CSRF_HEADER, ADMIN_SESSION_HMAC_KEY_ENV
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool
-from app.settings import ProviderTestResult, get_provider_tester
+from app.settings import (
+    ProviderTestResult,
+    SettingsRepository,
+    enforce_pan123_config_guard,
+    get_provider_tester,
+)
 
 DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 PROBE_DB_NAME = "t04_provider_probe_test"
@@ -158,7 +164,7 @@ def route_state(probe_dsn: str) -> Iterator[str]:
         conn.execute(
             "TRUNCATE audit_logs, admin_write_idempotency, admin_sessions, "
             "admin_password_credentials, provider_settings, security_rate_limit_counters, "
-            "security_auth_failures, h3_provider_accounts, users CASCADE"
+            "security_auth_failures, h3_provider_accounts, training_materials, users CASCADE"
         )
         conn.execute("SET session_replication_role = DEFAULT")
         conn.execute(
@@ -244,6 +250,177 @@ def _audit_rows(dsn: str) -> list[tuple[str, str, str]]:
             "WHERE action = 'provider_settings.paid_test'"
         ).fetchall()
     return [(str(row[0]), str(row[1]), str(row[2])) for row in rows]
+
+
+_COS_CONFIG = {
+    "access_key_id": "synthetic-cos-id",
+    "secret_access_key": "synthetic-cos-secret",
+    "bucket": "training-bucket",
+    "region": "ap-shanghai",
+}
+
+
+def _settings_repo(raw: psycopg.Connection) -> SettingsRepository:
+    from cryptography.fernet import Fernet
+
+    from app.db_portable import BusinessConnection
+
+    return SettingsRepository(
+        BusinessConnection.postgres(raw),
+        fernet=Fernet(TEST_SETTINGS_KEY.encode("ascii")),
+    )
+
+
+def _save_cos(dsn: str, config: dict[str, str]) -> None:
+    with psycopg.connect(dsn) as raw:
+        _settings_repo(raw).save_provider_config("cos", config, actor_user_id="admin_u")
+
+
+def _insert_training_material(
+    raw: psycopg.Connection,
+    material_id: str,
+    *,
+    storage_uri: str | None,
+    remote_file_id: str | None,
+) -> None:
+    raw.execute(
+        "INSERT INTO training_materials "
+        "(id,title,description,kind,object_key,storage_uri,remote_file_id,content_type,"
+        "file_suffix,size_bytes,sha256,tags,created_by_user_id) "
+        "VALUES (%s,'配置保护测试','','doc',%s,%s,%s,'application/pdf','.pdf',12,%s,"
+        "'[]'::jsonb,'admin_u')",
+        (
+            material_id,
+            f"training-materials/{material_id}/file.pdf",
+            storage_uri,
+            remote_file_id,
+            "0" * 64,
+        ),
+    )
+
+
+def test_cos_settings_allow_unused_destination_and_used_secret_rotation(route_state: str) -> None:
+    changed_destination = {**_COS_CONFIG, "bucket": "unused-bucket", "region": "ap-beijing"}
+    _save_cos(route_state, changed_destination)
+    with psycopg.connect(route_state) as raw:
+        _insert_training_material(
+            raw,
+            "cos-secret-rotation",
+            storage_uri="cos://unused-bucket/training-materials/cos-secret-rotation/file.pdf",
+            remote_file_id=None,
+        )
+
+    rotated = {
+        **changed_destination,
+        "access_key_id": "rotated-cos-id",
+        "secret_access_key": "rotated-cos-secret",
+    }
+    _save_cos(route_state, rotated)
+    with psycopg.connect(route_state) as raw:
+        assert _settings_repo(raw).load_provider_config("cos") == rotated
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"bucket": "other-bucket"},
+        {"region": "ap-beijing"},
+    ],
+)
+def test_cos_settings_reject_used_destination_change_atomically(
+    route_state: str, changes: dict[str, str]
+) -> None:
+    _save_cos(route_state, dict(_COS_CONFIG))
+    with psycopg.connect(route_state) as raw:
+        _insert_training_material(
+            raw,
+            "cos-bound",
+            storage_uri="cos://training-bucket/training-materials/cos-bound/file.pdf",
+            remote_file_id=None,
+        )
+
+    with pytest.raises(ValueError, match="不能修改存储桶或地域"):
+        _save_cos(route_state, {**_COS_CONFIG, **changes})
+    with psycopg.connect(route_state) as raw:
+        assert _settings_repo(raw).load_provider_config("cos") == _COS_CONFIG
+
+
+def test_cos_settings_wait_for_upload_commit_before_destination_change(route_state: str) -> None:
+    _save_cos(route_state, dict(_COS_CONFIG))
+    upload = psycopg.connect(route_state)
+    upload.execute("SELECT provider FROM provider_settings WHERE provider = 'cos' FOR SHARE")
+
+    started = threading.Event()
+    finished = threading.Event()
+    failures: list[Exception] = []
+
+    def change_destination() -> None:
+        started.set()
+        try:
+            _save_cos(route_state, {**_COS_CONFIG, "bucket": "racing-bucket"})
+        except Exception as exc:  # noqa: BLE001 - thread returns the exact business failure.
+            failures.append(exc)
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=change_destination)
+    worker.start()
+    assert started.wait(1)
+    assert not finished.wait(0.2), "settings save must wait behind the upload FOR SHARE lock"
+    _insert_training_material(
+        upload,
+        "cos-racing-upload",
+        storage_uri="cos://training-bucket/training-materials/cos-racing-upload/file.pdf",
+        remote_file_id=None,
+    )
+    upload.commit()
+    upload.close()
+    assert finished.wait(3)
+    worker.join(timeout=1)
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    assert "不能修改存储桶或地域" in str(failures[0])
+    with psycopg.connect(route_state) as raw:
+        assert _settings_repo(raw).load_provider_config("cos") == _COS_CONFIG
+
+
+def test_pan123_guard_counts_only_legacy_remote_bindings(
+    route_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", TEST_SETTINGS_KEY)
+    first = {
+        "client_id": "old-client",
+        "client_secret": "old-secret",
+        "uid": "old-uid",
+        "sign_secret": "old-sign",
+        "folder_id": "old-folder",
+    }
+    second = {**first, "client_id": "new-client"}
+    with psycopg.connect(route_state) as raw:
+        repo = _settings_repo(raw)
+        repo.save_provider_config("pan123", first, actor_user_id="admin_u")
+        _insert_training_material(
+            raw,
+            "cos-is-not-pan",
+            storage_uri="cos://training-bucket/training-materials/cos-is-not-pan/file.pdf",
+            remote_file_id=None,
+        )
+        enforce_pan123_config_guard(repo.conn, second)
+        repo.save_provider_config("pan123", second, actor_user_id="admin_u")
+
+    with psycopg.connect(route_state) as raw:
+        repo = _settings_repo(raw)
+        _insert_training_material(
+            raw,
+            "legacy-pan-binding",
+            storage_uri=None,
+            remote_file_id="legacy-file-id",
+        )
+        with pytest.raises(HTTPException) as excinfo:
+            enforce_pan123_config_guard(repo.conn, {**second, "client_id": "third-client"})
+        assert excinfo.value.status_code == 422
+        assert "历史素材" in str(excinfo.value.detail["message"])
+        assert "清空" not in str(excinfo.value.detail["message"])
 
 
 def test_paid_probe_requires_the_write_contract(

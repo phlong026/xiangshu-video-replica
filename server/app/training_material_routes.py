@@ -4,10 +4,9 @@
 替换，2026-11-01）。用户自传链路（参考视频 / 人物图 / 发布封面）不走
 本表，仍由 ``materials``/``media`` 域承载。
 
-2026-11-12 网盘改造（docs/培训素材123网盘存储方案-2026-11-12.md）：存储
-车道整体切换为 123 网盘（``Pan123Storage``），格式白名单扩为视频/音频/图片/
-文档四组，新增必填标签与按标签筛选；本地车道签名下载端点随车道删除，
-客户与管理的取链统一为服务端签名的防盗链直链。
+2026-12-03 存储改造：培训素材以平台现有 COS 为唯一车道。新上传保存完整
+``cos://bucket/key``，客户与管理端按已持久化 URI 签发 30 分钟下载链接。
+没有 COS URI 的旧行不会进入列表、取链或管理写操作。
 
 两组端点、同一张表（与公告同构的「admin 管理 + 客户只读」范式）：
 
@@ -19,14 +18,9 @@
   响应带分页前聚合的标签面）；``POST /{id}/download-url`` 签发短时效防盗链
   直链（30 分钟）并递增下载计数。
 
-并发与账号边界（方案 §3.4，评审 r2/r3 闭环）：
-
-- 上传先传网盘、后写业务行——业务提交事务持统一互斥锁
-  ``audit:provider:pan123`` 并**重读配置指纹**，与上传时记录的版本比对，
-  配置已变化（换号/换密钥）则拒绝入库并按孤儿对象口径记日志；
-- ``enforce_pan123_config_guard``（settings.py）在配置保存侧持同一把锁：
-  有素材行禁换账号、放行时同事务清除共享 token。两个提交顺序都不会留下
-  绑定旧账号的素材行。
+上传先写 COS、后写业务行。业务提交前重读 COS 配置指纹，配置已变化时拒绝
+入库并留下孤儿对象日志。幂等重放在上传前读取已完成快照，避免重复 COS PUT；
+并发的同请求使用稳定对象键，即使同时到达也只覆盖同一个原子对象。
 
 ``kind`` 由上传白名单从文件类型推导，不接受手填，避免「视频栏目里出现
 PDF」这类栏目错位。标签服务端规范化（1-5 个、单个 ≤20 字、保序去重），
@@ -41,6 +35,8 @@ import logging
 import re
 import tempfile
 import uuid
+from collections.abc import Callable, Coroutine
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -55,25 +51,69 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
-from app.admin_auth_routes import AdminReader, ContentWriter
+from app.admin_auth_routes import (
+    AdminReader,
+    ContentWriter,
+    get_admin_actor,
+    get_admin_writer,
+    get_content_writer,
+)
 from app.admin_customer_routes import _write_with_idempotency
-from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
-from app.admin_write_contract import http_error as _http
-from app.admin_write_contract import require_write_contract
+from app.admin_write_contract import (
+    REPLAY_HEADER,
+    REQUEST_ID_HEADER,
+    canonical_route,
+    load_idempotent_snapshot,
+    request_hash,
+    require_write_contract,
+)
+from app.admin_write_contract import (
+    AdminWriteContract as AdminWriteRequest,
+)
+from app.admin_write_contract import (
+    http_error as _http,
+)
 from app.auth import AuthenticatedUser, Database, ReadDatabase, ShortAuthUser
 from app.db_pg import MissingDatabaseConfigError, pg_transaction
 from app.db_portable import BusinessConnection
-from app.pan123_client import (
-    Pan123Client,
-    Pan123FileMissing,
-    Pan123Storage,
-)
-from app.settings import PAN123_PROVIDER_NAME, SettingsRepository
+from app.settings import SettingsRepository
 from app.sql_pagination import page_bounds
+from app.storage import (
+    StorageAdapter,
+    cloud_storage_config_from_settings,
+    create_storage_adapter,
+    require_storage_match,
+    storage_object_ref_from_uri,
+)
+
+
+def _authorize_training_upload(request: Request) -> None:
+    """在 multipart 解析前走与端点依赖相同的写权限链。"""
+    actor = get_admin_actor(request)
+    actor = get_admin_writer(actor)
+    get_content_writer(actor)
+
+
+class _TrainingUploadRoute(APIRoute):
+    """仅培训上传使用的正文解析前鉴权边界。"""
+
+    def get_route_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        route_handler = super().get_route_handler()
+
+        async def preauthorized_route_handler(request: Request) -> Response:
+            await run_in_threadpool(_authorize_training_upload, request)
+            return await route_handler(request)
+
+        return preauthorized_route_handler
+
 
 router = APIRouter(prefix="/api", tags=["training-materials"])
+_upload_router = APIRouter(route_class=_TrainingUploadRoute)
 logger = logging.getLogger(__name__)
 
 KINDS = ("video", "audio", "image", "doc")
@@ -115,11 +155,10 @@ TRAINING_UPLOADS: dict[tuple[str, str], tuple[str, str]] = {
     ): ("doc", ".pptx"),
     (".ppt", "application/vnd.ms-powerpoint"): ("doc", ".ppt"),
 }
-TRAINING_MATERIAL_MAX_BYTES = 200 * 1024 * 1024  # 与媒体车道 MAX_UPLOAD_BYTES 对齐
-DOWNLOAD_URL_TTL_SECONDS = 30 * 60  # 防盗链直链有效期（方案 §7.2 短时效兜底）
+TRAINING_MATERIAL_MAX_BYTES = 2 * 1024 * 1024 * 1024
+DOWNLOAD_URL_TTL_SECONDS = 30 * 60
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
-# 统一互斥锁：配置保存（护栏）与上传业务提交共用，见方案 §3.4。
-PAN123_CONFIG_LOCK_KEY = "audit:provider:pan123"
+COS_PROVIDER_NAME = "cos"
 
 _UNAVAILABLE_CODE = "TRAINING_MATERIAL_SERVICE_UNAVAILABLE"
 _UNAVAILABLE_MESSAGE = "培训素材库需要 PostgreSQL 运行时。"
@@ -156,20 +195,122 @@ def _normalize_tags(raw: list[str] | None) -> list[str]:
     return seen
 
 
-def get_training_material_storage() -> tuple[Pan123Storage, str]:
-    """解析培训域唯一存储车道（123网盘）及其配置指纹（方案 §3.4）。
+async def _stage_training_upload(file: UploadFile, suffix: str) -> tuple[Path, str, int]:
+    """流式暂存并计算指纹；任何退出路径都在关闭句柄后清理未交付文件。"""
+    tmp_path: Path | None = None
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp_path = Path(tmp.name)
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > TRAINING_MATERIAL_MAX_BYTES:
+                    raise _http(413, "TRAINING_MATERIAL_TOO_LARGE", "文件超过 2 GiB 上限。")
+                digest.update(chunk)
+                tmp.write(chunk)
+            if total == 0:
+                raise _http(422, "TRAINING_MATERIAL_EMPTY", "文件不能为空。")
+        return tmp_path, digest.hexdigest(), total
+    except BaseException:  # 取消同样必须在文件句柄关闭后清理，避免 Windows 锁文件。
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
-    返回 (storage, config_version)；配置缺失/不完整 → 503 中性文案（不暴露
-    供应商名）。指纹供上传提交时的复核（换号/换密钥即拒绝入库）。
-    """
-    with pg_transaction() as pg:
-        repo = SettingsRepository(BusinessConnection.postgres(pg))
-        config = repo.load_provider_config(PAN123_PROVIDER_NAME)
-        version = repo.provider_config_version(PAN123_PROVIDER_NAME)
-    required = ("client_id", "client_secret", "uid", "sign_secret", "folder_id")
-    if any(not str(config.get(field, "")).strip() for field in required):
+
+def get_training_material_cos_storage(storage_uri: str | None = None) -> tuple[StorageAdapter, str]:
+    """从共享设置创建培训素材 COS 适配器，并校验已持久化 URI 的桶归属。"""
+    try:
+        with pg_transaction() as pg:
+            locked = pg.execute(
+                "SELECT COALESCE(updated_at, '') FROM provider_settings "
+                "WHERE provider = %s FOR SHARE",
+                (COS_PROVIDER_NAME,),
+            ).fetchone()
+            repo = SettingsRepository(BusinessConnection.postgres(pg))
+            config = repo.load_provider_config(COS_PROVIDER_NAME)
+            version = str(locked[0]) if locked else ""
+    except (RuntimeError, MissingDatabaseConfigError) as exc:
+        raise _http(503, _STORAGE_UNAVAILABLE_CODE, _STORAGE_UNAVAILABLE_MESSAGE) from exc
+    if not config:
         raise _http(503, _STORAGE_UNAVAILABLE_CODE, _STORAGE_UNAVAILABLE_MESSAGE)
-    return Pan123Storage(Pan123Client(config, config_version=version)), version
+    try:
+        storage = create_storage_adapter(
+            cloud_storage_config_from_settings(COS_PROVIDER_NAME, config)
+        )
+        if storage_uri is not None:
+            reference = storage_object_ref_from_uri(storage_uri)
+            require_storage_match(storage, reference)
+    except (RuntimeError, ValueError) as exc:
+        raise _http(503, _STORAGE_UNAVAILABLE_CODE, _STORAGE_UNAVAILABLE_MESSAGE) from exc
+    return storage, version
+
+
+def _completed_create_replay(
+    request: Request,
+    response: Response,
+    actor: ContentWriter,
+    idempotency_key: str,
+    contract: AdminWriteRequest,
+) -> dict[str, object] | None:
+    """在外部上传前复用已完成快照；首次请求仍由统一写契约落占位与结果。"""
+    route = canonical_route(request)
+    fingerprint = request_hash(route, dict(request.path_params), contract)
+    try:
+        with pg_transaction() as conn:
+            snapshot = load_idempotent_snapshot(
+                conn,
+                actor_user_id=actor.user_id,
+                route=route,
+                idempotency_key=idempotency_key,
+            )
+    except (RuntimeError, MissingDatabaseConfigError) as exc:
+        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    if snapshot is None:
+        return None
+    if (
+        snapshot.request_hash != fingerprint
+        or snapshot.response_status is None
+        or snapshot.response_body is None
+    ):
+        raise _http(409, "IDEMPOTENCY_CONFLICT", "该幂等键已用于其他请求。")
+    try:
+        replayed = json.loads(snapshot.response_body)
+    except ValueError as exc:
+        raise _http(409, "IDEMPOTENCY_CONFLICT", "该幂等键的历史结果无效。") from exc
+    if not isinstance(replayed, dict):
+        raise _http(409, "IDEMPOTENCY_CONFLICT", "该幂等键的历史结果无效。")
+    response.status_code = snapshot.response_status
+    response.headers[REPLAY_HEADER] = "true"
+    replay_request_id = replayed.get("request_id")
+    if isinstance(replay_request_id, str):
+        response.headers[REQUEST_ID_HEADER] = replay_request_id
+    return replayed
+
+
+def _cos_download_link(storage_uri: str) -> tuple[str, int]:
+    try:
+        reference = storage_object_ref_from_uri(storage_uri)
+        if reference.provider != COS_PROVIDER_NAME:
+            raise ValueError("training material is outside COS")
+        storage, _version = get_training_material_cos_storage(storage_uri)
+        if storage.head_object(reference.key) is None:
+            raise _http(404, "TRAINING_MATERIAL_REMOTE_MISSING", "素材文件已不存在。")
+        intent = storage.create_download_intent(
+            reference.key,
+            expires_in=timedelta(seconds=DOWNLOAD_URL_TTL_SECONDS),
+            can_read=True,
+        )
+    except ValueError as exc:
+        raise _http(404, "TRAINING_MATERIAL_NOT_FOUND", "素材不存在或已下架。") from exc
+    except RuntimeError as exc:
+        raise _http(
+            503, "TRAINING_MATERIAL_STORAGE_FAILED", "素材存储通道暂不可用，请稍后重试。"
+        ) from exc
+    return intent.url, int(intent.expires_at.timestamp())
 
 
 def _ts(value: object) -> str:
@@ -202,7 +343,7 @@ def _material_row(row: Any) -> dict[str, object]:
 
 
 def _visible_filters(kind: str, tag: str) -> tuple[str, tuple[object, ...]]:
-    clauses = ["deleted_at IS NULL", "visible = 1"]
+    clauses = ["deleted_at IS NULL", "visible = 1", "storage_uri IS NOT NULL"]
     params: list[object] = []
     if kind:
         clauses.append("kind = %s")
@@ -256,6 +397,7 @@ def list_training_materials(
             facet_rows = business.execute(
                 "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag "
                 "FROM training_materials WHERE deleted_at IS NULL AND visible = 1 "
+                "AND storage_uri IS NOT NULL "
                 "ORDER BY tag",
                 (),
             ).fetchall()
@@ -287,34 +429,24 @@ def create_training_material_download_url(
         with pg_transaction() as pg:
             business = BusinessConnection.postgres(pg)
             row = business.execute(
-                "SELECT remote_file_id FROM training_materials "
-                "WHERE id = %s AND deleted_at IS NULL AND visible = 1",
+                "SELECT storage_uri FROM training_materials "
+                "WHERE id = %s AND deleted_at IS NULL AND visible = 1 "
+                "AND storage_uri IS NOT NULL",
                 (material_id,),
             ).fetchone()
             if row is None:
                 raise _http(404, "TRAINING_MATERIAL_NOT_FOUND", "素材不存在或已下架。")
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
-    storage, _version = get_training_material_storage()
-    try:
-        url, expire = storage.resolve_direct_link(
-            int(row["remote_file_id"]), ttl_seconds=DOWNLOAD_URL_TTL_SECONDS
-        )
-    except Pan123FileMissing as exc:
-        raise _http(
-            404, "TRAINING_MATERIAL_REMOTE_MISSING", "素材文件已不存在，请联系管理员。"
-        ) from exc
-    except RuntimeError as exc:
-        raise _http(
-            503, "TRAINING_MATERIAL_STORAGE_FAILED", "素材存储通道暂不可用，请稍后重试。"
-        ) from exc
+    url, expire = _cos_download_link(str(row["storage_uri"]))
     if purpose == "download":
         with pg_transaction() as pg:
             updated = (
                 BusinessConnection.postgres(pg)
                 .execute(
                     "UPDATE training_materials SET download_count = download_count + 1 "
-                    "WHERE id = %s AND deleted_at IS NULL AND visible = 1 RETURNING id",
+                    "WHERE id = %s AND deleted_at IS NULL AND visible = 1 "
+                    "AND storage_uri IS NOT NULL RETURNING id",
                     (material_id,),
                 )
                 .fetchone()
@@ -341,7 +473,7 @@ def list_training_materials_admin(
     if kind and kind not in KINDS:
         raise _http(422, "TRAINING_MATERIAL_INVALID_KIND", "素材类型无效。")
     bounded_limit, bounded_offset = page_bounds(limit, offset, max_limit=100)
-    clauses = ["m.deleted_at IS NULL"]
+    clauses = ["m.deleted_at IS NULL", "m.storage_uri IS NOT NULL"]
     params: list[object] = []
     if not include_hidden:
         clauses.append("m.visible = 1")
@@ -380,7 +512,8 @@ def list_training_materials_admin(
             ).fetchone()
             facet_rows = business.execute(
                 "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag "
-                "FROM training_materials WHERE deleted_at IS NULL ORDER BY tag",
+                "FROM training_materials WHERE deleted_at IS NULL "
+                "AND storage_uri IS NOT NULL ORDER BY tag",
                 (),
             ).fetchall()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
@@ -404,25 +537,15 @@ def get_training_material_direct_link(
         with pg_transaction() as pg:
             business = BusinessConnection.postgres(pg)
             row = business.execute(
-                "SELECT remote_file_id, title, file_suffix FROM training_materials "
-                "WHERE id = %s AND deleted_at IS NULL",
+                "SELECT storage_uri, title, file_suffix FROM training_materials "
+                "WHERE id = %s AND deleted_at IS NULL AND storage_uri IS NOT NULL",
                 (material_id,),
             ).fetchone()
             if row is None:
                 raise _http(404, "TRAINING_MATERIAL_NOT_FOUND", "素材不存在或已删除。")
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
-    storage, _version = get_training_material_storage()
-    try:
-        url, expire = storage.resolve_direct_link(
-            int(row["remote_file_id"]), ttl_seconds=DOWNLOAD_URL_TTL_SECONDS
-        )
-    except Pan123FileMissing as exc:
-        raise _http(404, "TRAINING_MATERIAL_REMOTE_MISSING", "素材文件已不存在。") from exc
-    except RuntimeError as exc:
-        raise _http(
-            503, "TRAINING_MATERIAL_STORAGE_FAILED", "素材存储通道暂不可用，请稍后重试。"
-        ) from exc
+    url, expire = _cos_download_link(str(row["storage_uri"]))
     return {
         "url": url,
         "expires_at": str(expire),
@@ -434,8 +557,7 @@ def get_training_material_direct_link(
 class TrainingMaterialCreateContract(AdminWriteRequest):
     """multipart 上传的契约体由服务端在读文件后组装（含内容指纹与规范化
     标签），使同键不同文件/不同标签的重放撞 IDEMPOTENCY_CONFLICT，而不是
-    静默覆盖或重复上传。注意契约只含**请求意图**：网盘 fileID 与配置版本
-    是每次执行的产物（重放时服务端会重新上传），进契约反而破坏重放。"""
+    静默覆盖或重复上传。契约只含请求意图；COS URI 与配置版本属于执行产物。"""
 
     title: str = ""
     description: str = ""
@@ -456,7 +578,7 @@ class TrainingMaterialUpdateRequest(AdminWriteRequest):
     visible: bool | None = None
 
 
-@router.post("/control/training-materials")
+@_upload_router.post("/control/training-materials")
 async def create_training_material(
     request: Request,
     response: Response,
@@ -471,10 +593,12 @@ async def create_training_material(
     reason: Annotated[str, Form()] = "",
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> dict[str, object]:
-    """上传：标签必填（JSON 数组）；远端名含 material_id 前缀全局唯一。"""
-    del idempotency_key  # 由 write 契约从请求头读取，这里显式声明只为 OpenAPI 文档
+    """上传：标签必填（JSON 数组）；文件流式处理，最大 2 GiB。"""
+    del idempotency_key  # write 契约从请求头读取；参数只用于 OpenAPI 文档
     # 确认与原因缺失时必须在上传副作用前拒绝，不能传完文件才校验。
-    require_write_contract(request, AdminWriteRequest(confirm=confirm, reason=reason))
+    request_idempotency_key, _reason = require_write_contract(
+        request, AdminWriteRequest(confirm=confirm, reason=reason)
+    )
     clean_title = title.strip()
     if not (1 <= len(clean_title) <= MAX_TITLE_CHARS):
         raise _http(422, "TRAINING_MATERIAL_VALIDATION_FAILED", "标题必填且不超过 120 字。")
@@ -502,39 +626,43 @@ async def create_training_material(
         )
     kind, normalized_suffix = entry
 
-    # 流式落临时文件并计算指纹：大文件不进内存（对齐基础设施审计 R12 纪律）。
-    digest = hashlib.sha256()
-    total = 0
-    with tempfile.NamedTemporaryFile(delete=False, suffix=normalized_suffix) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
-            while True:
-                chunk = await file.read(_UPLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > TRAINING_MATERIAL_MAX_BYTES:
-                    raise _http(413, "TRAINING_MATERIAL_TOO_LARGE", "文件超过 200MB 上限。")
-                digest.update(chunk)
-                tmp.write(chunk)
-        except Exception:
-            # 超限/中断同样要清理临时文件，不能只在成功路径 finally。
-            tmp_path.unlink(missing_ok=True)
-            raise
-    sha256 = digest.hexdigest()
-    material_id = str(uuid.uuid4())
-    # 远端名含 material_id 前缀 → 全局唯一（官方上传禁同名；唯一名天然规避
-    # duplicate 覆盖/重名歧义）。object_key 保留为逻辑键（展示/日志引用）。
-    safe_name = Path(file.filename or "").name or f"material{normalized_suffix}"
-    object_key = f"training-materials/{material_id}/{safe_name}"
-    remote_name = f"{material_id}-{safe_name}"
-
+    # 临时文件是 StorageAdapter.put_file 的跨平台 Path 契约；复制过程保持内存有界。
+    tmp_path, sha256, total = await _stage_training_upload(file, normalized_suffix)
     try:
-        # 事务 A：解析存储车道并记录配置指纹（业务提交时复核，方案 §3.4）。
-        storage, config_version = get_training_material_storage()
+        contract = TrainingMaterialCreateContract(
+            title=clean_title,
+            description=description.strip(),
+            tags=normalized_tags,
+            sort_order=sort_order,
+            visible=visible,
+            sha256=sha256,
+            size_bytes=total,
+            file_suffix=normalized_suffix,
+            content_type=content_type,
+            confirm=confirm,
+            reason=reason,
+        )
+        replayed = _completed_create_replay(
+            request, response, actor, request_idempotency_key, contract
+        )
+        if replayed is not None:
+            return replayed
+
+        fingerprint = request_hash(canonical_route(request), dict(request.path_params), contract)
+        material_id = str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"training-material:{actor.user_id}:{request_idempotency_key}:{fingerprint}",
+            )
+        )
+        # 文件名不属于请求契约。同一内容被客户端重命名后重试时，仍必须落到
+        # 同一原子对象；固定尾名也避免 Windows 反斜杠在 POSIX 上变成普通字符。
+        object_key = f"training-materials/{material_id}/file{normalized_suffix}"
+
+        storage, config_version = get_training_material_cos_storage()
         try:
             uploaded = await run_in_threadpool(
-                storage.put_file, remote_name, tmp_path, content_type=content_type
+                storage.put_file, object_key, tmp_path, content_type=content_type
             )
         except RuntimeError as exc:
             raise _http(
@@ -542,11 +670,14 @@ async def create_training_material(
             ) from exc
 
         def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
-            # 统一互斥锁 + 配置指纹复核（方案 §3.4，评审 r3-P1-1）：上传期间配置被
-            # 换（换号/换密钥）则拒绝入库，避免留下绑定旧账号的素材行。
-            conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (PAN123_CONFIG_LOCK_KEY,))
-            repo = SettingsRepository(BusinessConnection.postgres(conn))
-            current_version = repo.provider_config_version(PAN123_PROVIDER_NAME)
+            # FOR SHARE 与设置保存的 UPDATE 行锁互斥，版本复核和素材入库处于
+            # 同一短事务，配置不会在复核通过后、提交前切换桶或密钥。
+            locked = conn.execute(
+                "SELECT COALESCE(updated_at, '') FROM provider_settings "
+                "WHERE provider = %s FOR SHARE",
+                (COS_PROVIDER_NAME,),
+            ).fetchone()
+            current_version = str(locked[0]) if locked else ""
             if current_version != config_version:
                 raise _http(
                     503,
@@ -555,16 +686,16 @@ async def create_training_material(
                 )
             conn.execute(
                 "INSERT INTO training_materials (id, title, description, kind, object_key, "
-                "remote_file_id, content_type, file_suffix, size_bytes, sha256, tags, "
+                "storage_uri, remote_file_id, content_type, file_suffix, size_bytes, sha256, tags, "
                 "sort_order, visible, created_by_user_id) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)",
+                "VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)",
                 (
                     material_id,
                     clean_title,
                     description.strip(),
                     kind,
                     object_key,
-                    str(uploaded.file_id),
+                    uploaded.uri,
                     content_type,
                     normalized_suffix,
                     total,
@@ -590,7 +721,8 @@ async def create_training_material(
                             "tags": normalized_tags,
                             "size_bytes": total,
                             "sha256": sha256,
-                            "remote_file_id": str(uploaded.file_id),
+                            "object_bucket": uploaded.bucket,
+                            "object_key": uploaded.key,
                             "reason": reason.strip(),
                             "request_id": request_id,
                         },
@@ -603,19 +735,6 @@ async def create_training_material(
 
         persisted = False
         try:
-            contract = TrainingMaterialCreateContract(
-                title=clean_title,
-                description=description.strip(),
-                tags=normalized_tags,
-                sort_order=sort_order,
-                visible=visible,
-                sha256=sha256,
-                size_bytes=total,
-                file_suffix=normalized_suffix,
-                content_type=content_type,
-                confirm=confirm,
-                reason=reason,
-            )
             result = _write_with_idempotency(
                 request,
                 response,
@@ -629,12 +748,12 @@ async def create_training_material(
             persisted = result.get("id") == material_id
             return result
         finally:
-            # 回放成功也没有引用本次新文件，与业务失败一并按 §7.5 留痕人工清理。
             if not persisted:
                 logger.warning(
                     "training material upload not persisted; "
-                    "orphan remote file file_id=%s material_id=%s",
-                    uploaded.file_id,
+                    "orphan object bucket=%s key=%s material_id=%s",
+                    uploaded.bucket,
+                    uploaded.key,
                     material_id,
                 )
     finally:
@@ -653,7 +772,8 @@ def update_training_material(
 
     def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
         row = conn.execute(
-            "SELECT id FROM training_materials WHERE id=%s AND deleted_at IS NULL",
+            "SELECT id FROM training_materials "
+            "WHERE id=%s AND deleted_at IS NULL AND storage_uri IS NOT NULL",
             (material_id,),
         ).fetchone()
         if row is None:
@@ -727,12 +847,12 @@ def delete_training_material(
     actor: ContentWriter,
     body: AdminWriteRequest,
 ) -> dict[str, object]:
-    """软删：客户立即不可见且无法重签直链；网盘文件保留（误删可恢复）。"""
+    """软删：客户立即不可见且无法重签直链；存储对象保留以便误删恢复。"""
 
     def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
         result = conn.execute(
             "UPDATE training_materials SET deleted_at=now(), updated_at=now() "
-            "WHERE id=%s AND deleted_at IS NULL RETURNING id",
+            "WHERE id=%s AND deleted_at IS NULL AND storage_uri IS NOT NULL RETURNING id",
             (material_id,),
         ).fetchone()
         if result is None:
@@ -764,3 +884,6 @@ def delete_training_material(
         unavailable_code=_UNAVAILABLE_CODE,
         unavailable_message=_UNAVAILABLE_MESSAGE,
     )
+
+
+router.include_router(_upload_router)

@@ -36,8 +36,7 @@ ProviderName = Literal[
     "douyidou",
     "ses",
     "yuanbao",
-    # 平台培训素材库唯一存储车道（2026-11-12 拍板）：123网盘 OpenAPI，
-    # 见 docs/培训素材123网盘存储方案-2026-11-12.md。
+    # 旧配置仍可由管理 API 读取。新培训素材使用已有的对象存储配置。
     "pan123",
 ]
 
@@ -170,6 +169,8 @@ class SettingsRepository:
         ).decode("ascii")
 
         with self.conn:
+            if provider == "cos":
+                self._enforce_cos_storage_destination_guard(normalized)
             self.conn.execute(
                 """
                 INSERT INTO provider_settings (
@@ -189,6 +190,40 @@ class SettingsRepository:
             )
 
         return self._read_encrypted_config(provider)
+
+    def _enforce_cos_storage_destination_guard(self, incoming_config: dict[str, str]) -> None:
+        """已有培训素材时冻结 COS 桶与地域，并允许同目的地轮换凭据。
+
+        ``FOR UPDATE`` 与培训素材提交事务持有的 provider_settings ``FOR SHARE``
+        行锁互斥。先拿行锁、再读取素材行，确保保存配置与上传提交无论谁先到，
+        后到的一方都能看到对方提交后的状态并作出一致判断。
+        """
+        locked = self.conn.execute(
+            "SELECT provider FROM provider_settings WHERE provider = %s FOR UPDATE",
+            ("cos",),
+        ).fetchone()
+        if locked is None:
+            # 首次部署尚无旧目的地，也不可能已有依赖该配置完成上传的新素材。
+            return
+        current = self._load_encrypted_config("cos")
+        destination_changed = any(
+            str(current.get(field) or "").strip() != str(incoming_config.get(field) or "").strip()
+            for field in ("bucket", "region")
+        )
+        if not destination_changed:
+            return
+        table = self.conn.execute(
+            "SELECT to_regclass('public.training_materials') IS NOT NULL"
+        ).fetchone()
+        if table is None or not bool(table[0]):
+            return
+        has_cos_materials = self.conn.execute(
+            "SELECT 1 FROM training_materials WHERE storage_uri IS NOT NULL LIMIT 1"
+        ).fetchone()
+        if has_cos_materials is not None:
+            raise ValueError(
+                "已有培训素材使用当前对象存储位置，不能修改存储桶或地域；可以继续轮换访问密钥。"
+            )
 
     def read_provider_config(self, provider: str) -> dict[str, Any]:
         provider_name = normalize_provider(provider)
@@ -1073,6 +1108,7 @@ class StorageProviderTester:
             "users",
             "materials",
             "verified-uploads",
+            "training-materials",
             "viral/cover",
             "viral/prepared",
         ):
@@ -1201,14 +1237,16 @@ def enforce_pan123_config_guard(conn: BusinessConnection, incoming_config: dict[
 
     统一互斥锁 ``audit:provider:pan123`` 在此获取——control 入口已持同键锁，
     同事务重复获取幂等；legacy 入口此前无锁，由此补齐（r3-P1-1）。随后：
-    库内已有素材行且更换 client_id → 422 拒绝（素材绑定当前网盘账号）；
+    库内已有历史网盘素材行且更换 client_id → 422 拒绝（素材绑定当前账号）；
     放行（含同账号轮换密钥）→ 同事务原子清除共享 token，旧账号 token 与新
     配置永不并存，在途请求回写带旧 client_id 的行会被下次读取判弃（r2-P1-1）。
     """
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("audit:provider:pan123",))
     table = conn.execute("SELECT to_regclass('public.training_materials') IS NOT NULL").fetchone()
     if table is not None and bool(table[0]):
-        has_rows = conn.execute("SELECT 1 FROM training_materials LIMIT 1").fetchone()
+        has_rows = conn.execute(
+            "SELECT 1 FROM training_materials WHERE remote_file_id IS NOT NULL LIMIT 1"
+        ).fetchone()
         if has_rows is not None:
             old_client = str(
                 SettingsRepository(conn).load_provider_config(PAN123_PROVIDER_NAME).get("client_id")
@@ -1219,9 +1257,7 @@ def enforce_pan123_config_guard(conn: BusinessConnection, incoming_config: dict[
                     status_code=422,
                     detail={
                         "code": "PAN123_ACCOUNT_BOUND",
-                        "message": (
-                            "已有素材绑定当前网盘账号，不支持更换；如确需迁移请先清空培训素材库。"
-                        ),
+                        "message": "已有历史素材绑定当前存储账号，不能修改账号标识。",
                     },
                 )
     state_table = conn.execute(
