@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   archiveGenerationTask,
   type CustomerProfile,
@@ -7,6 +7,7 @@ import {
   createViralImportTask,
   customerVisibleErrorMessage,
   DIRECT_RESULT_RETENTION_HINT,
+  getAssetDownloadUrl,
   getMaterialBatchPreviews,
   getStudioNotificationPreferences,
   getViralImportTask,
@@ -32,6 +33,7 @@ import {
   downloadStudioTaskResult,
   loadMoreGenerationTasks,
   loadMoreOralTasks,
+  loadMoreReplicaTasks,
   loadStudioTaskDetail,
   loadTaskPreview,
   readVideoDuration,
@@ -84,6 +86,7 @@ const statusNames: Record<StudioTask["status"], string> = {
   uncertain: "状态待确认",
   cancelled: "已取消",
 };
+const EMPTY_REPLICA_ASSET_IDS: string[] = [];
 
 function taskDetailPatch(
   task: StudioTask,
@@ -128,7 +131,31 @@ function Status({ task }: { task: StudioTask }) {
 }
 
 function StatusCell({ task }: { task: StudioTask }) {
-  const hint = statusHints[task.status];
+  const lastUpdate = task.updatedAt ? Date.parse(task.updatedAt) : Number.NaN;
+  const syncDelayed =
+    ["running", "queued", "uncertain"].includes(task.status) &&
+    Number.isFinite(lastUpdate) &&
+    Date.now() - lastUpdate > 120_000;
+  const firstFrameProgress =
+    task.firstFrame && task.firstFrame.generatedCount > 0
+      ? `已检查 ${task.firstFrame.checkedCount}/${task.firstFrame.generatedCount} 张首帧`
+      : undefined;
+  const stageKnown =
+    Number.isInteger(task.progressStep) &&
+    Number.isInteger(task.progressTotal) &&
+    (task.progressStep ?? 0) > 0 &&
+    (task.progressTotal ?? 0) > 0 &&
+    (task.progressStep ?? 0) <= (task.progressTotal ?? 0);
+  const stageText = stageKnown
+    ? `第 ${task.progressStep}/${task.progressTotal} 步${task.progressLabel ? ` · ${task.progressLabel}` : ""}`
+    : undefined;
+  const hint =
+    task.failure?.message ||
+    (!stageText && !firstFrameProgress ? task.progressLabel : undefined) ||
+    (!firstFrameProgress ? statusHints[task.status] : undefined);
+  const freshness = syncDelayed
+    ? `${task.syncUnavailable ? "进度暂未同步 · " : ""}上次进展 ${formatTaskTime(task.updatedAt as string)}`
+    : undefined;
   return (
     <div className="studio-status-cell">
       <span className={`studio-status studio-status--${task.status}`}>
@@ -138,9 +165,89 @@ function StatusCell({ task }: { task: StudioTask }) {
           ? ` ${task.progress}%`
           : ""}
       </span>
+      {stageText && (
+        <div className="studio-task-stage">
+          <small>{stageText}</small>
+          <span
+            aria-label={stageText}
+            aria-valuemax={task.progressTotal}
+            aria-valuemin={1}
+            aria-valuenow={task.progressStep}
+            className="studio-task-stage-points"
+            role="progressbar"
+          >
+            {Array.from(
+              { length: task.progressTotal ?? 0 },
+              (_, index) => index + 1,
+            ).map((step) => (
+              <i
+                className={step <= (task.progressStep ?? 0) ? "is-reached" : ""}
+                key={step}
+              />
+            ))}
+          </span>
+        </div>
+      )}
+      {firstFrameProgress && <small>{firstFrameProgress}</small>}
+      {freshness && <small>{freshness}</small>}
       {hint && <small>{hint}</small>}
     </div>
   );
+}
+
+function mergePaginatedTasks(
+  current: StudioTask[],
+  incoming: StudioTask[],
+): StudioTask[] {
+  const combined = [...current, ...incoming];
+  const pipelineById = new Map<string, StudioTask>();
+  const pipelineByBatch = new Map<string, StudioTask>();
+  const generationByBatch = new Map<string, StudioTask>();
+  for (const task of combined) {
+    // generation list 会用 replica_pipeline_id 把关联批次映射成同一个前端 id，
+    // 但只有 pipeline list 返回真实阶段总数；无阶段的行仍是承载成片的 batch stub。
+    const isCanonicalPipeline =
+      task.backendKind === "replica_pipeline" &&
+      task.progressTotal !== undefined;
+    if (isCanonicalPipeline) {
+      pipelineById.set(task.id, task);
+      if (task.batchId) pipelineByBatch.set(task.batchId, task);
+    } else if (task.batchId) {
+      generationByBatch.set(task.batchId, task);
+    }
+  }
+
+  const merged: StudioTask[] = [];
+  const emitted = new Set<string>();
+  for (const task of combined) {
+    const pipeline =
+      pipelineById.get(task.id) ||
+      (task.batchId ? pipelineByBatch.get(task.batchId) : undefined);
+    if (pipeline) {
+      if (emitted.has(pipeline.id)) continue;
+      const batch = pipeline.batchId
+        ? generationByBatch.get(pipeline.batchId)
+        : undefined;
+      merged.push({
+        ...pipeline,
+        deliverableCount: pipeline.deliverableCount ?? batch?.deliverableCount,
+        resultId: pipeline.resultId ?? batch?.resultId,
+        poster: pipeline.poster ?? batch?.poster,
+        credits: pipeline.credits ?? batch?.credits,
+        createdByUserId: pipeline.createdByUserId ?? batch?.createdByUserId,
+      });
+      emitted.add(pipeline.id);
+      continue;
+    }
+    if (emitted.has(task.id)) continue;
+    merged.push(task);
+    emitted.add(task.id);
+  }
+  return merged.sort((left, right) => {
+    const byTime =
+      (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0);
+    return byTime || left.id.localeCompare(right.id);
+  });
 }
 
 function WorkbenchWorks() {
@@ -460,7 +567,11 @@ export function WorkbenchPage() {
     typeof uploadedDuration === "number" &&
     Number.isFinite(uploadedDuration) &&
     uploadedDuration >= 4
-      ? { projectId: uploadedProjectId, assetId: uploadedAssetId }
+      ? {
+          projectId: uploadedProjectId,
+          assetId: uploadedAssetId,
+          ...(upload?.name ? { sourceFilename: upload.name } : {}),
+        }
       : undefined;
   const uploadedVideo: ReplicaSource | undefined = uploadedSource
     ? {
@@ -1287,7 +1398,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const [pendingRemove, setPendingRemove] = useState<StudioTask | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState<
-    "generation" | "oral" | null
+    "generation" | "replica" | "oral" | null
   >(null);
   const matchesStatus = (task: StudioTask) =>
     worksOnly
@@ -1323,22 +1434,40 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     ["failed", "uncertain"].includes(task.status),
   ).length;
   const generationPage = data.pagination?.generationTasks;
+  const replicaPage = data.pagination?.replicaTasks;
   const oralPage = data.pagination?.oralTasks;
   const appendTasks = (
     incoming: StudioTask[],
     pagination: NonNullable<StudioData["pagination"]>,
   ) => {
     updateData((current) => {
-      const known = new Set(current.tasks.map((task) => task.id));
       return {
         ...current,
-        tasks: [
-          ...current.tasks,
-          ...incoming.filter((task) => !known.has(task.id)),
-        ],
+        tasks: mergePaginatedTasks(current.tasks, incoming),
         pagination: { ...current.pagination, ...pagination },
       };
     });
+  };
+  const loadReplicaHistory = async () => {
+    if (review || loadingHistory || !replicaPage?.nextCursor) return;
+    setLoadingHistory("replica");
+    try {
+      const result = await loadMoreReplicaTasks(replicaPage.nextCursor);
+      appendTasks(result.items, {
+        replicaTasks: {
+          nextCursor: result.nextCursor,
+          total: result.total,
+        },
+      });
+    } catch (cause) {
+      notify(
+        cause instanceof Error && cause.message.trim()
+          ? cause.message
+          : "加载更多复刻任务失败，请重试。",
+      );
+    } finally {
+      setLoadingHistory(null);
+    }
   };
   const loadGenerationHistory = async () => {
     if (review || loadingHistory || !generationPage?.nextCursor) return;
@@ -1544,7 +1673,20 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                         }}
                       />
                     ) : (
-                      <span>{task.title}</span>
+                      <span className="studio-task-title-copy">
+                        <strong className="studio-task-title-text">
+                          {task.title}
+                        </strong>
+                        {task.backendKind === "replica_pipeline" && (
+                          <small className="studio-task-title-meta">
+                            一键复刻
+                            {task.sourceLabel ? ` · ${task.sourceLabel}` : ""}
+                            {task.durationSeconds
+                              ? ` · ${Math.round(task.durationSeconds)} 秒`
+                              : ""}
+                          </small>
+                        )}
+                      </span>
                     )}
                   </div>
                 </td>
@@ -1555,7 +1697,8 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                 <td>{formatTaskTime(task.submitted)}</td>
                 <td>
                   <div className="studio-task-actions">
-                    {task.backendKind === "generation_batch" &&
+                    {(task.backendKind === "generation_batch" ||
+                      task.backendKind === "replica_pipeline") &&
                     renamingId === task.id ? (
                       <>
                         <Button
@@ -1576,7 +1719,8 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                         </Button>
                       </>
                     ) : (
-                      task.backendKind === "generation_batch" && (
+                      (task.backendKind === "generation_batch" ||
+                        task.backendKind === "replica_pipeline") && (
                         <Button
                           variant="quiet"
                           onClick={() => {
@@ -1655,13 +1799,14 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
           />
         )}
       </div>
-      {!review && (generationPage || oralPage) ? (
+      {!review && (generationPage || replicaPage || oralPage) ? (
         <fieldset className="studio-page-actions" aria-label="任务历史分页">
           <span>
             普通批次已加载{" "}
             {
-              data.tasks.filter((task) => task.backendKind !== "oral_task")
-                .length
+              data.tasks.filter(
+                (task) => task.backendKind === "generation_batch",
+              ).length
             }
             {generationPage ? ` / ${generationPage.total}` : ""}
           </span>
@@ -1672,6 +1817,23 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
             {loadingHistory === "generation"
               ? "加载普通批次中…"
               : "加载更多普通批次"}
+          </Button>
+          <span>
+            复刻任务已加载{" "}
+            {
+              data.tasks.filter(
+                (task) => task.backendKind === "replica_pipeline",
+              ).length
+            }
+            {replicaPage ? ` / ${replicaPage.total}` : ""}
+          </span>
+          <Button
+            disabled={loadingHistory !== null || !replicaPage?.nextCursor}
+            onClick={() => void loadReplicaHistory()}
+          >
+            {loadingHistory === "replica"
+              ? "加载复刻任务中…"
+              : "加载更多复刻任务"}
           </Button>
           <span>
             口播任务已加载 {oralPage?.loaded ?? 0}
@@ -1723,11 +1885,109 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   );
 }
 
+function ReplicaCandidateGallery({ task }: { task: StudioTask }) {
+  const assetIds =
+    task.firstFrame?.candidateAssetIds ?? EMPTY_REPLICA_ASSET_IDS;
+  const previewAssetIds = useMemo(
+    () =>
+      task.sourceFrameAssetId
+        ? [
+            task.sourceFrameAssetId,
+            ...assetIds.filter(
+              (assetId) => assetId !== task.sourceFrameAssetId,
+            ),
+          ]
+        : assetIds,
+    [assetIds, task.sourceFrameAssetId],
+  );
+  const [urls, setUrls] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let active = true;
+    if (!previewAssetIds.length) {
+      setUrls({});
+      return;
+    }
+    void Promise.allSettled(
+      previewAssetIds.map(async (assetId) => ({
+        assetId,
+        url: (await getAssetDownloadUrl(assetId)).url,
+      })),
+    ).then((results) => {
+      if (!active) return;
+      setUrls(
+        Object.fromEntries(
+          results.flatMap((result) =>
+            result.status === "fulfilled"
+              ? [[result.value.assetId, result.value.url]]
+              : [],
+          ),
+        ),
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [previewAssetIds]);
+  if (!previewAssetIds.length) return null;
+  return (
+    <Panel>
+      <h2>{task.sourceFrameAssetId ? "首帧对照" : "首帧候选"}</h2>
+      <p>
+        已生成 {task.firstFrame?.generatedCount ?? assetIds.length} 张，已检查{" "}
+        {task.firstFrame?.checkedCount ?? 0} 张，通过{" "}
+        {task.firstFrame?.passedCount ?? 0} 张。
+      </p>
+      <div className="studio-replica-candidates">
+        {task.sourceFrameAssetId && (
+          <div className="studio-replica-candidate-card">
+            {urls[task.sourceFrameAssetId] ? (
+              <img
+                className="studio-replica-candidate"
+                src={urls[task.sourceFrameAssetId]}
+                alt="原片开场"
+              />
+            ) : (
+              <span className="studio-replica-candidate">原片开场暂无预览</span>
+            )}
+            <small>原片开场</small>
+          </div>
+        )}
+        {assetIds.map((assetId, index) => {
+          const candidate = task.firstFrame?.candidates?.find(
+            (item) => item.assetId === assetId,
+          );
+          return (
+            <div className="studio-replica-candidate-card" key={assetId}>
+              {urls[assetId] ? (
+                <img
+                  className="studio-replica-candidate"
+                  src={urls[assetId]}
+                  alt={`首帧候选 ${index + 1}`}
+                />
+              ) : (
+                <span className="studio-replica-candidate">
+                  候选 {index + 1} 暂无预览
+                </span>
+              )}
+              {candidate?.issues?.length ? (
+                <small className="studio-replica-candidate-issues">
+                  {candidate.issues.join("、")}
+                </small>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    </Panel>
+  );
+}
+
 export function TaskDetailPage() {
   const {
     state,
     data,
     navigate,
+    patchDraft,
     openLive,
     openPicker,
     review,
@@ -1919,6 +2179,13 @@ export function TaskDetailPage() {
   // 部分完成 / 待核对的批次里已成功的成片同样可看、可存、可发布，
   // 不能只认「已完成」，否则已付费的成片在详情页不可见。
   const taskDeliverable = task ? taskHasDeliverable(task) : false;
+  const showFirstFrameComparisonFirst =
+    task?.backendKind === "replica_pipeline" &&
+    task.status === "failed" &&
+    !taskDeliverable &&
+    Boolean(
+      task.sourceFrameAssetId || task.firstFrame?.candidateAssetIds?.length,
+    );
   useEffect(() => {
     if (
       !review &&
@@ -2143,6 +2410,11 @@ export function TaskDetailPage() {
         <span className="studio-tag">{task.type}</span>
         <Status task={task} />
       </header>
+      {task.failure && (
+        <p className="studio-task-failure" role="alert">
+          {task.failure.message}
+        </p>
+      )}
       <p>
         {task.status === "partial"
           ? `本批已有 ${task.deliverableCount ?? 0} 条成片可查看，其余未生成成功，失败部分暂扣的积分会自动退回。`
@@ -2153,58 +2425,64 @@ export function TaskDetailPage() {
               : "任务状态实时以服务端记录为准"}
       </p>
       <div className="studio-result-grid">
-        <Media
-          asset={
-            (taskDeliverable && result) ||
-            (taskDeliverable && task.poster
-              ? {
-                  id: task.id,
-                  name: task.title,
-                  kind: "video",
-                  poster: task.poster,
-                  group: "任务",
-                  source: "任务中心",
-                  saved: false,
-                }
-              : undefined)
-          }
-          alt={
-            taskDeliverable ? task.title : "任务处理中或待核对，尚无可预览成片"
-          }
-          className="studio-result-preview"
-          onError={(failedUrl) => {
-            if (
-              !failedUrl ||
-              previewContextRef.current !== previewContextKey ||
-              currentPreviewUrlRef.current !== failedUrl
-            )
-              return;
-            setPreviewLoad({
-              key: previewContextKey,
-              status: "error",
-              asset: result,
-            });
-            // 直链交付的成片播放失败时复查一次直链：已失效就明确告诉用户，
-            // 而不是一直提示「预览加载失败，请重试」。
-            const directTaskId =
-              result && !result.saved ? result.generationTaskId : undefined;
-            if (!directTaskId || review) return;
-            const requestedContext = previewContextKey;
-            void createGenerationTaskPreviewUrl(directTaskId, {
-              verify: true,
-            }).catch((cause: unknown) => {
+        {showFirstFrameComparisonFirst ? (
+          <ReplicaCandidateGallery task={task} />
+        ) : (
+          <Media
+            asset={
+              (taskDeliverable && result) ||
+              (taskDeliverable && task.poster
+                ? {
+                    id: task.id,
+                    name: task.title,
+                    kind: "video",
+                    poster: task.poster,
+                    group: "任务",
+                    source: "任务中心",
+                    saved: false,
+                  }
+                : undefined)
+            }
+            alt={
+              taskDeliverable
+                ? task.title
+                : "任务处理中或待核对，尚无可预览成片"
+            }
+            className="studio-result-preview"
+            onError={(failedUrl) => {
               if (
-                isResultUrlExpired(cause) &&
-                previewContextRef.current === requestedContext
+                !failedUrl ||
+                previewContextRef.current !== previewContextKey ||
+                currentPreviewUrlRef.current !== failedUrl
               )
-                setPreviewLoad({
-                  key: requestedContext,
-                  status: "expired",
-                  asset: result,
-                });
-            });
-          }}
-        />
+                return;
+              setPreviewLoad({
+                key: previewContextKey,
+                status: "error",
+                asset: result,
+              });
+              // 直链交付的成片播放失败时复查一次直链：已失效就明确告诉用户，
+              // 而不是一直提示「预览加载失败，请重试」。
+              const directTaskId =
+                result && !result.saved ? result.generationTaskId : undefined;
+              if (!directTaskId || review) return;
+              const requestedContext = previewContextKey;
+              void createGenerationTaskPreviewUrl(directTaskId, {
+                verify: true,
+              }).catch((cause: unknown) => {
+                if (
+                  isResultUrlExpired(cause) &&
+                  previewContextRef.current === requestedContext
+                )
+                  setPreviewLoad({
+                    key: requestedContext,
+                    status: "expired",
+                    asset: result,
+                  });
+              });
+            }}
+          />
+        )}
         <Panel>
           <h2>任务信息</h2>
           <dl className="studio-details">
@@ -2216,6 +2494,27 @@ export function TaskDetailPage() {
             ))}
           </dl>
         </Panel>
+        {task.feeSummary && (
+          <Panel>
+            <h2>费用汇总</h2>
+            <dl className="studio-details">
+              <div>
+                <dt>拆解与首帧已结算</dt>
+                <dd>{task.feeSummary.settledCredits} 积分</dd>
+              </div>
+              <div>
+                <dt>拆解与首帧当前预占</dt>
+                <dd>{task.feeSummary.reservedCredits} 积分</dd>
+              </div>
+            </dl>
+            <Hint>
+              仅汇总视频拆解与人物首帧处理费用；成片生成费用按生成批次另行结算。
+            </Hint>
+          </Panel>
+        )}
+        {!showFirstFrameComparisonFirst && (
+          <ReplicaCandidateGallery task={task} />
+        )}
         <Panel>
           <h2>动作</h2>
           <div className="studio-result-actions">
@@ -2299,6 +2598,26 @@ export function TaskDetailPage() {
           {task.status === "uncertain" && !task.retryAction && (
             <Button onClick={() => openLive("tasks")}>核对任务状态</Button>
           )}
+          {task.status === "failed" &&
+            task.backendKind === "replica_pipeline" &&
+            task.projectId &&
+            task.sourceAssetId && (
+              <Button
+                onClick={() => {
+                  patchDraft(
+                    {
+                      projectId: task.projectId as string,
+                      sourceId: task.sourceAssetId,
+                      sourceAssetId: task.sourceAssetId,
+                    },
+                    { persistNow: true },
+                  );
+                  navigate("replica");
+                }}
+              >
+                打开原项目继续
+              </Button>
+            )}
         </Panel>
         <Panel>
           <h2>基于此任务再创作</h2>

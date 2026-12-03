@@ -193,7 +193,7 @@ export type ReplicaSource = Pick<
 export type StudioTask = {
   draftSnapshot?: StudioDraft;
   id: string;
-  backendKind?: "generation_batch" | "oral_task";
+  backendKind?: "generation_batch" | "oral_task" | "replica_pipeline";
   backendId?: string;
   backendStatus?: string;
   billingStatus?: string;
@@ -216,6 +216,37 @@ export type StudioTask = {
   /** 批次提交者；委派项目里可见他人提交的批次，但只有提交者本人能取消。 */
   createdByUserId?: string;
   progress?: number;
+  /** 后台复刻主任务的真实阶段，不用虚构百分比。 */
+  progressLabel?: string;
+  progressStep?: number;
+  progressTotal?: number;
+  updatedAt?: string;
+  /** 最近一次复刻列表取数确实失败；不用时间猜测断网。 */
+  syncUnavailable?: boolean;
+  sourceLabel?: string;
+  durationSeconds?: number;
+  sourceAssetId?: string;
+  sourceFrameAssetId?: string;
+  feeSummary?: {
+    settledCredits: number;
+    reservedCredits: number;
+    newCredits: number;
+  };
+  failure?: { code: string; message: string; retryable: boolean };
+  firstFrame?: {
+    substage?: string;
+    generatedCount: number;
+    checkedCount: number;
+    passedCount: number;
+    reviewState?: string;
+    candidateAssetIds?: string[];
+    candidates?: Array<{
+      assetId: string;
+      state: "unchecked" | "passed" | "rejected";
+      issueCodes: string[];
+      issues: string[];
+    }>;
+  };
   submitted: string;
   poster?: string;
   resultId?: string;
@@ -256,6 +287,7 @@ export type StudioData = {
     people?: { nextCursor: string | null; total: number };
     scenes?: Record<string, { loaded: number; total: number }>;
     generationTasks?: { nextCursor: string | null; total: number };
+    replicaTasks?: { nextCursor: string | null; total: number };
     oralTasks?: { loaded: number; total: number };
   };
 };
@@ -428,7 +460,7 @@ export type StudioState = {
   draft: StudioDraft;
   selectedVideoId?: string;
   selectedTaskId?: string;
-  selectedTaskKind?: "generation_batch" | "oral_task";
+  selectedTaskKind?: "generation_batch" | "oral_task" | "replica_pipeline";
   selectedTaskBackendId?: string;
   selectedAssetId?: string;
   returnTo?: StudioPage;

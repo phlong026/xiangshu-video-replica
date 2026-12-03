@@ -7,6 +7,8 @@ export function taskHasDeliverable(
 ): boolean {
   if (task.status === "completed") return true;
   return (
-    task.backendKind === "generation_batch" && (task.deliverableCount ?? 0) > 0
+    (task.backendKind === "generation_batch" ||
+      task.backendKind === "replica_pipeline") &&
+    (task.deliverableCount ?? 0) > 0
   );
 }

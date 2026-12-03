@@ -1655,7 +1655,20 @@ def fail_image_task(
         return
     from app.usage_billing import finish_source
 
-    finish_source(conn, lease.id, units=0, succeeded=False)
+    # 自动复刻结果未知时，保留原预占，直到回执核对成功或明确失败。
+    # 提前释放会让恢复后的同一批候选尝试二次结算已关闭的账单。
+    keep_reservation = (
+        status == "SUBMISSION_UNCERTAIN"
+        and table == "first_frame_tasks"
+        and conn.execute(
+            "SELECT 1 FROM replica_pipeline_tasks WHERE first_frame_task_id = %s "
+            "AND stage_detail ? 'totalAuthorization'",
+            (lease.id,),
+        ).fetchone()
+        is not None
+    )
+    if not keep_reservation:
+        finish_source(conn, lease.id, units=0, succeeded=False)
     conn.commit()
 
 
@@ -1794,6 +1807,28 @@ def log_image_task_failure(
 class FirstFrameReconcilePlan:
     task_id: str
     receipt: dict[str, object] | None
+    billing_closed: bool
+
+
+def _first_frame_billing_closed(
+    conn: BusinessConnection, task_id: str, *, lock: bool = False
+) -> bool:
+    row = conn.execute(
+        "SELECT state FROM billing_operations WHERE service='first_frame' AND source_id=%s "
+        "ORDER BY billing_round DESC LIMIT 1" + (" FOR UPDATE" if lock else ""),
+        (task_id,),
+    ).fetchone()
+    if row is not None:
+        return str(row["state"]) != "PENDING"
+    # 历史手工任务可没有计费项，已授权自动复刻必须绑定原账单。
+    return (
+        conn.execute(
+            "SELECT 1 FROM replica_pipeline_tasks WHERE first_frame_task_id=%s "
+            "AND stage_detail ? 'totalAuthorization'",
+            (task_id,),
+        ).fetchone()
+        is not None
+    )
 
 
 def prepare_first_frame_reconcile(
@@ -1811,7 +1846,9 @@ def prepare_first_frame_reconcile(
             409, "IMAGE_TASK_NOT_UNCERTAIN", "Only SUBMISSION_UNCERTAIN tasks can be reconciled."
         )
     return FirstFrameReconcilePlan(
-        task_id=task_id, receipt=_parse_first_frame_submission(row["result_json"])
+        task_id=task_id,
+        receipt=_parse_first_frame_submission(row["result_json"]),
+        billing_closed=_first_frame_billing_closed(conn, task_id),
     )
 
 
@@ -1826,6 +1863,8 @@ def first_frame_reconcile_decision(
     definitive terminal answer. RETRY means we cannot judge yet and the task
     stays in SUBMISSION_UNCERTAIN.
     """
+    if plan.billing_closed:
+        return "FAIL", "FIRST_FRAME_BILLING_CLOSED"
     receipt = plan.receipt
     if receipt is None:
         # Submission never produced a receipt: nothing is owed to the user
@@ -1886,18 +1925,31 @@ def apply_first_frame_reconcile(
             """
             UPDATE first_frame_tasks
             SET status = 'FAILED', error_code = %s,
-                error_message_redacted = '管理员已核对：供应商任务未产出结果，请重新生成。',
+                error_message_redacted = %s,
                 retryable = 1, locked_by = NULL, locked_until = NULL,
                 completed_at = %s, updated_at = %s
             WHERE id = %s AND status = 'SUBMISSION_UNCERTAIN'
             """,
-            (detail_code or "IMAGE_TASK_RECONCILE_FAILED", now, now, task_id),
+            (
+                detail_code or "IMAGE_TASK_RECONCILE_FAILED",
+                "原任务账单不可用于继续处理，请在原项目查看已有结果。"
+                if detail_code == "FIRST_FRAME_BILLING_CLOSED"
+                else "管理员已核对：生成服务未产出结果，请重新生成。",
+                now,
+                now,
+                task_id,
+            ),
         )
         result = "FAILED"
     if updated.rowcount != 1:
         conn.rollback()
         raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
-    if decision == "FAIL":
+    billing_closed = _first_frame_billing_closed(conn, task_id, lock=True)
+    if decision == "RESUME" and billing_closed:
+        # 核对远端回执期间原账单已关闭；回滚并重新读取，不打开新的预占。
+        conn.rollback()
+        raise _task_error(409, "FIRST_FRAME_BILLING_CLOSED", "原任务账单已变化，请刷新后核对。")
+    if decision == "FAIL" and not billing_closed:
         # Mirror fail_image_task: settle the reserved pre-charge with no
         # delivered units so the user's wallet is released.
         from app.usage_billing import finish_source

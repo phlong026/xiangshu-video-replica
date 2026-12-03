@@ -831,8 +831,10 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
             IN ('SUCCEEDED','FAILED','CANCELLED','SUBMISSION_UNCERTAIN'))
           OR EXISTS(SELECT 1 FROM character_generation_tasks t WHERE t.id=o.source_id AND
             t.status IN ('SUCCEEDED','FAILED','CANCELLED'))
-          OR EXISTS(SELECT 1 FROM first_frame_tasks t WHERE t.id=o.source_id AND t.status IN
-            ('FAILED','CANCELLED','SUBMISSION_UNCERTAIN'))
+          OR EXISTS(SELECT 1 FROM first_frame_tasks t WHERE t.id=o.source_id AND (
+            t.status IN ('FAILED','CANCELLED') OR (t.status='SUBMISSION_UNCERTAIN' AND
+            NOT EXISTS(SELECT 1 FROM replica_pipeline_tasks p WHERE p.first_frame_task_id=t.id
+              AND p.stage_detail ? 'totalAuthorization'))))
           OR EXISTS(SELECT 1 FROM oral_avatars t WHERE t.id=o.source_id AND t.status IN
             ('READY','FAILED') OR t.id=o.source_id AND t.submission_state='SUBMISSION_UNKNOWN')
           OR EXISTS(SELECT 1 FROM oral_voices t WHERE t.id=o.source_id AND t.status IN

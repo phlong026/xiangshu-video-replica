@@ -663,7 +663,11 @@ function ReplicaPipelineControl({
   secondaryAction,
 }: {
   video: ReplicaSource;
-  uploadedSource?: { projectId: string; assetId: string };
+  uploadedSource?: {
+    projectId: string;
+    assetId: string;
+    sourceFilename?: string;
+  };
   requested: boolean;
   onRequest: () => void;
   onHandled: () => void;
@@ -936,6 +940,9 @@ function ReplicaPipelineControl({
         ? await initiateUploadedReplicaPipeline({
             projectId: uploadedSource.projectId,
             sourceAssetId: uploadedSource.assetId,
+            ...(uploadedSource.sourceFilename
+              ? { sourceFilename: uploadedSource.sourceFilename }
+              : {}),
             characterVersionId,
             idempotencyKey: attemptKey,
             totalQuoteToken: total.quoteToken,
@@ -953,6 +960,7 @@ function ReplicaPipelineControl({
       if (!mounted.current) return;
       setPipelineId(created.id);
       notify("AI 视频复刻已启动，后台处理中。");
+      refresh();
     } catch (cause) {
       if (mounted.current) {
         notify(customerVisibleErrorMessage(cause, "全自动复刻发起失败"));
@@ -1368,6 +1376,11 @@ function ReplicaPipelineControl({
         </div>
       )}
       <p role="status">全自动复刻：{label}</p>
+      {pipelineId && (
+        <Button variant="quiet" onClick={() => navigate("tasks")}>
+          查看任务进度
+        </Button>
+      )}
       {waitingForStoryboard && status ? (
         <div className="replica-pipeline-review">
           <ul>
@@ -2879,7 +2892,11 @@ export function AdaptiveReplicaControl({
   secondaryAction,
 }: {
   video: ReplicaSource;
-  uploadedSource?: { projectId: string; assetId: string };
+  uploadedSource?: {
+    projectId: string;
+    assetId: string;
+    sourceFilename?: string;
+  };
   presentation?: "default" | "detail";
   secondaryAction?: ReactNode;
 }) {

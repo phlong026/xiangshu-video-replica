@@ -420,7 +420,8 @@ class CoverEnricher:
         self._fetcher = fetcher
         self._metered = metered
 
-    def stable_url(self, platform: str, video_id: str) -> str:
+    @staticmethod
+    def stable_url(platform: str, video_id: str) -> str:
         return f"/api/viral/covers/{platform}/{quote(video_id, safe='')}"
 
     def enrich(self, video: ViralVideo) -> ViralVideo:

@@ -1076,6 +1076,7 @@ class GenerationBatchListItem(BaseModel):
     created_at: str
     updated_at: str
     display_name: str | None = None
+    replica_pipeline_id: str | None = None
     source_batch_id: str | None = None
     source_task_id: str | None = None
     generation_reason: str | None = None
@@ -7192,9 +7193,16 @@ def list_generation_batches(
             batch.source_task_id,
             batch.generation_reason,
             batch.creation_kind,
+            replica_pipeline.id AS replica_pipeline_id,
             scoped_total.total AS page_total
         FROM generation_batches AS batch
         LEFT JOIN projects AS project ON project.id = batch.project_id
+        LEFT JOIN LATERAL (
+            SELECT pipeline.id FROM replica_pipeline_tasks AS pipeline
+            WHERE pipeline.batch_id = batch.id AND pipeline.owner_user_id = batch.created_by_user_id
+            ORDER BY pipeline.created_at DESC, pipeline.id DESC
+            LIMIT 1
+        ) AS replica_pipeline ON true
         JOIN users AS creator ON creator.id = batch.created_by_user_id
         CROSS JOIN scoped_total
         WHERE {" AND ".join(clauses)}
@@ -7278,6 +7286,12 @@ def list_generation_batches(
                 updated_at=str(row["updated_at"]),
                 display_name=batch_display_name(
                     row["display_name"], row["creation_kind"], row["project_name"]
+                ),
+                replica_pipeline_id=(
+                    str(row["replica_pipeline_id"])
+                    if row["replica_pipeline_id"] is not None
+                    and str(row["created_by_user_id"]) == actor.id
+                    else None
                 ),
                 source_batch_id=optional_text(row["source_batch_id"]),
                 source_task_id=optional_text(row["source_task_id"]),

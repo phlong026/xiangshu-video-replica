@@ -274,7 +274,7 @@ export type PaidRegenerationInput =
 export type GenerationBatchListItem = Omit<
   components["schemas"]["GenerationBatchListItem"],
   "tasks"
-> & { tasks: GenerationTaskSummary[] };
+> & { tasks: GenerationTaskSummary[]; replica_pipeline_id?: string | null };
 export type GenerationBatchListPage = Omit<
   components["schemas"]["GenerationBatchListPage"],
   "items" | "total"
@@ -10267,6 +10267,8 @@ export interface ReplicaPipelineStatus {
   maxCredits?: number;
   estimatedCredits?: number;
   durationSeconds?: number;
+  coverUrl?: string;
+  sourceFrameAssetId?: string;
   fingerprint?: string;
   promptText?: string;
   scriptText?: string;
@@ -10275,6 +10277,87 @@ export interface ReplicaPipelineStatus {
     reservedCredits: number;
     newCredits: number;
   };
+  title?: string;
+  sourceTitle?: string;
+  updatedAt?: string;
+  failure?: ReplicaPipelineListItem["failure"];
+  progress?: ReplicaPipelineListItem["progress"];
+  firstFrame?: ReplicaPipelineListItem["firstFrame"];
+}
+
+export interface ReplicaPipelineListItem {
+  id: string;
+  projectId: string;
+  platform: string;
+  videoId: string;
+  title: string;
+  sourceTitle: string;
+  status: string;
+  stage: string;
+  createdAt: string;
+  updatedAt: string;
+  batchId?: string;
+  durationSeconds?: number;
+  coverUrl?: string;
+  failure?: { code: string; message: string; retryable: boolean };
+  progress: { step: number; total: number; label: string };
+  firstFrame?: {
+    substage?: string;
+    generatedCount: number;
+    checkedCount: number;
+    passedCount: number;
+    candidatesVersionId?: string;
+    reviewState?: string;
+    candidates?: Array<{
+      assetId: string;
+      state: "unchecked" | "passed" | "rejected";
+      issueCodes: string[];
+      issues: string[];
+    }>;
+  };
+}
+
+export interface ReplicaPipelineListPage {
+  items: ReplicaPipelineListItem[];
+  nextCursor: string | null;
+  total: number;
+}
+
+export function listReplicaPipelines(
+  input: { limit?: number; cursor?: string } = {},
+): Promise<ReplicaPipelineListPage> {
+  const query = new URLSearchParams();
+  query.set("limit", String(input.limit ?? 20));
+  if (input.cursor) query.set("cursor", input.cursor);
+  return requestApiJson<unknown>(
+    `/api/viral/replica-pipelines?${query}`,
+    "复刻任务列表暂不可用",
+  ).then((page) => {
+    if (
+      typeof page !== "object" ||
+      page === null ||
+      !Array.isArray((page as Partial<ReplicaPipelineListPage>).items) ||
+      !(
+        (page as Partial<ReplicaPipelineListPage>).nextCursor === null ||
+        typeof (page as Partial<ReplicaPipelineListPage>).nextCursor ===
+          "string"
+      ) ||
+      typeof (page as Partial<ReplicaPipelineListPage>).total !== "number"
+    )
+      throw new Error("复刻任务列表响应格式错误");
+    return page as ReplicaPipelineListPage;
+  });
+}
+
+export function renameReplicaPipeline(
+  pipelineId: string,
+  title: string,
+): Promise<{ id: string; title: string }> {
+  return requestApiJson(
+    `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/title`,
+    "复刻任务重命名失败",
+    { method: "PATCH", body: JSON.stringify({ title }) },
+  );
 }
 
 /** 发起幂等键：同一账号同一视频的全自动复刻动作复用同一键。 */
@@ -10343,6 +10426,7 @@ export function findActiveReplicaPipeline(
 export function initiateUploadedReplicaPipeline(input: {
   projectId: string;
   sourceAssetId: string;
+  sourceFilename?: string;
   characterVersionId: string;
   idempotencyKey: string;
   totalQuoteToken?: string;
@@ -10362,6 +10446,9 @@ export function initiateUploadedReplicaPipeline(input: {
       body: JSON.stringify({
         project_id: input.projectId,
         source_asset_id: input.sourceAssetId,
+        ...(input.sourceFilename
+          ? { source_filename: input.sourceFilename }
+          : {}),
         character_version_id: input.characterVersionId,
         idempotency_key: input.idempotencyKey,
         preprocess_acknowledged: true,

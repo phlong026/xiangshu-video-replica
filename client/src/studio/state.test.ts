@@ -195,6 +195,22 @@ describe("V1.4 交接合同", () => {
     );
   });
 
+  it("复刻主任务详情使用稳定 pipeline 地址", () => {
+    const route = studioRouteFromHash(
+      "#studio/task-detail/replica_pipeline/pipeline%2F42?returnTo=tasks",
+    );
+    expect(route).toMatchObject({
+      page: "task-detail",
+      selectedTaskKind: "replica_pipeline",
+      selectedTaskBackendId: "pipeline/42",
+      selectedTaskId: "pipeline/42",
+      returnTo: "tasks",
+    });
+    expect(studioHashForState({ ...createState(), ...route })).toBe(
+      "#studio/task-detail/replica_pipeline/pipeline%2F42?returnTo=tasks",
+    );
+  });
+
   it.each(["#analytics", "#studio/analytics"])(
     "已取消的数据看板旧路径 %s 回到工作台",
     (hash) => {

@@ -236,6 +236,7 @@ def create_upload_intent(
             actor=actor,
             storage=storage,
             project_id=project_id,
+            filename=filename,
             sha256=sha256,
             size_bytes=size_bytes,
             purpose=purpose,
@@ -283,6 +284,7 @@ def create_upload_intent(
                     {
                         "upload_status": "PENDING",
                         "upload_purpose": purpose,
+                        "original_filename": Path(filename).name,
                         "requested_size_bytes": size_bytes,
                         "requested_sha256": sha256,
                         "intent_expires_at": intent.expires_at.isoformat(),
@@ -325,6 +327,7 @@ def reuse_owned_completed_upload(
     project_id: str,
     sha256: str,
     size_bytes: int,
+    filename: str | None = None,
     purpose: str = "replica",
 ) -> CreatedUploadIntent | None:
     source = conn.execute(
@@ -358,6 +361,7 @@ def reuse_owned_completed_upload(
 
     source_asset_id = str(source["id"])
     source_metadata = json.loads(str(source["metadata_json"]))
+    original_filename = Path(filename).name if filename else None
     stored_duration = source_metadata.get("duration_seconds")
     duration = (
         float(stored_duration)
@@ -376,6 +380,8 @@ def reuse_owned_completed_upload(
             reused_metadata.pop(field, None)
         # 用途跟随本次上传，后续「是否自动拆解」等判断才不会沿用旧用途。
         reused_metadata["upload_purpose"] = purpose
+        if original_filename:
+            reused_metadata["original_filename"] = original_filename
         conn.execute(
             """
             INSERT INTO assets (

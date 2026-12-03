@@ -1408,12 +1408,13 @@ def test_media_upload_persists_asset_analysis_and_project_status_on_pg(
     asset_id = asset_ids[0]
 
     asset = pg.execute(
-        "SELECT kind, sha256, size_bytes FROM assets WHERE id = %s", (asset_id,)
+        "SELECT kind, sha256, size_bytes, metadata_json FROM assets WHERE id = %s", (asset_id,)
     ).fetchone()
     assert asset is not None
     assert asset[0] == "reference_video"
     assert len(str(asset[1])) == 64
     assert asset[2] == len(b"video-bytes")
+    assert json.loads(str(asset[3]))["original_filename"] == "reference.mp4"
     project_status = pg.execute(
         "SELECT status FROM projects WHERE id = %s", ("project-owned",)
     ).fetchone()
@@ -1940,7 +1941,7 @@ def test_media_upload_dedup_reuses_owned_hash_never_foreign_on_pg(
             actor=actor("employee_1", "employee"),
             storage=storage,
             project_id="project-b",
-            filename="reference.mp4",
+            filename="同内容新文件名.mp4",
             content_type="video/mp4",
             size_bytes=len(b"video-bytes"),
             sha256=content_sha,
@@ -1949,11 +1950,37 @@ def test_media_upload_dedup_reuses_owned_hash_never_foreign_on_pg(
         reused_ids.append(second.asset_id)
 
     row = pg.execute(
-        "SELECT project_id, sha256 FROM assets WHERE id = %s", (reused_ids[0],)
+        "SELECT project_id, sha256, metadata_json FROM assets WHERE id = %s", (reused_ids[0],)
     ).fetchone()
     assert row is not None
     assert row[0] == "project-b"
     assert row[1] == content_sha
+    assert json.loads(str(row[2]))["original_filename"] == "同内容新文件名.mp4"
+
+    before_same_project = pg.execute(
+        "SELECT count(*) FROM assets WHERE project_id = 'project-b'"
+    ).fetchone()[0]
+    with pg_transaction() as raw:
+        same_project = create_upload_intent(
+            BusinessConnection.postgres(raw),
+            actor=actor("employee_1", "employee"),
+            storage=storage,
+            project_id="project-b",
+            filename="同项目再次改名.mp4",
+            content_type="video/mp4",
+            size_bytes=len(b"video-bytes"),
+            sha256=content_sha,
+        )
+    assert same_project.upload_required is False
+    assert same_project.asset_id == reused_ids[0]
+    assert (
+        pg.execute("SELECT count(*) FROM assets WHERE project_id = 'project-b'").fetchone()[0]
+        == before_same_project
+    )
+    same_project_metadata = pg.execute(
+        "SELECT metadata_json FROM assets WHERE id = %s", (same_project.asset_id,)
+    ).fetchone()[0]
+    assert json.loads(str(same_project_metadata))["original_filename"] == "同内容新文件名.mp4"
 
     foreign_results: list[bool] = []
     with pg_transaction() as raw:
