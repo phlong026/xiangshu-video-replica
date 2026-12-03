@@ -7138,18 +7138,16 @@ describe("爆款详情描述与默认素材", () => {
     const { video } = adaptiveFixture("detail-preflight-disabled");
     render(<AdaptiveReplicaControl video={video} presentation="detail" />);
 
-    expect(
-      await screen.findByText("全自动复刻暂未开放。"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("全自动复刻暂未开放。")).toBeInTheDocument();
     expect(screen.queryByText("正在核对复刻档位和费用。")).toBeNull();
     expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeDisabled();
     expect(initiateReplicaPipeline).not.toHaveBeenCalled();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "重新检查档位和费用" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "重新检查档位和费用" }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeEnabled(),
+      expect(
+        screen.getByRole("button", { name: "一键自动复刻" }),
+      ).toBeEnabled(),
     );
     expect(screen.queryByText("全自动复刻暂未开放。")).toBeNull();
   });
