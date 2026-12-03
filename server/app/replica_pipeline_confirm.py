@@ -17,6 +17,7 @@ validate_quote + 预占），本模块不重复扣费逻辑。
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import UTC, datetime
 from typing import cast
 
@@ -258,6 +259,142 @@ def confirm_pipeline(
         ),
     )
     return {"pipelineId": pipeline_id, "batchId": batch_id, "status": rp.STATUS_GENERATING}
+
+
+def auto_confirm_authorized_pipeline(
+    conn: BusinessConnection,
+    *,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    prompt_version_id: str,
+    duration_seconds: int,
+) -> dict[str, object]:
+    """用已持久化的一次总价授权自动创建成片批次。
+
+    新链路不等待第二次前端确认。锁序固定为 project → pipeline，且批次、
+    资金预占与父编排状态在同一个 savepoint/外层事务中推进。
+    """
+    from app.auth import CurrentUser
+    from app.generation import GenerationBatchRequest, create_generation_batch, lock_prompt_version
+    from app.replica_pipeline_authorization import load_total_authorization
+
+    conn.execute("SAVEPOINT replica_authorized_generation")
+    try:
+        # 既有确认、取消和删除路径都以项目行为第一把锁。
+        project = conn.execute(
+            "SELECT id FROM projects WHERE id = %s AND owner_user_id = %s FOR UPDATE",
+            (lease.project_id, lease.owner_user_id),
+        ).fetchone()
+        if project is None:
+            raise _confirm_error("REPLICA_PIPELINE_NOT_FOUND", "编排项目不存在。", 404)
+        locked = conn.execute(
+            "SELECT * FROM replica_pipeline_tasks WHERE id = %s FOR UPDATE", (lease.id,)
+        ).fetchone()
+        if locked is None:
+            raise _confirm_error("REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。", 404)
+        row = cast(BusinessRow, locked)
+        if (
+            str(row["owner_user_id"]) != lease.owner_user_id
+            or str(row["project_id"]) != lease.project_id
+            or str(row["status"]) != rp.STATUS_COMPOSING
+            or int(row["attempt"] or 0) != lease.attempt
+            or str(row["locked_by"] or "") != lease.worker_id
+        ):
+            raise _confirm_error("REPLICA_PIPELINE_LEASE_LOST", "编排任务状态已变化。")
+        current_detail = _stage_detail(row)
+        # 授权必须来自已锁父行，不信任调用栈传入的 JSON。
+        authorization = load_total_authorization(
+            conn,
+            detail=current_detail,
+            pipeline_id=lease.id,
+            actor_user_id=lease.owner_user_id,
+            expected_duration_seconds=duration_seconds,
+        )
+        if authorization is None:
+            raise _confirm_error("REPLICA_AUTHORIZATION_MISSING", "一次总价授权缺失。")
+        rp.require_pipeline_enabled(conn)
+        first_frame_asset_id = _first_frame_asset_id(current_detail)
+        if first_frame_asset_id is None:
+            raise _confirm_error("REPLICA_PIPELINE_FIRST_FRAME_MISSING", "首帧缺失。")
+        current_script_version_id = current_detail.get("scriptVersionId")
+        if not isinstance(current_script_version_id, str) or not current_script_version_id:
+            current_script_version_id = str(row["script_version_id"] or "")
+        # 只接受已锁行上的分镜/文案/首帧；script 旧行只存独立列，
+        # 按 compose 的同一回落规则取值，不把 caller JSON 当成证据。
+        if (
+            detail.get("shotCardVersionId") != current_detail.get("shotCardVersionId")
+            or detail.get("scriptVersionId") != current_script_version_id
+            or _first_frame_asset_id(detail) != first_frame_asset_id
+        ):
+            raise _confirm_error("REPLICA_AUTHORIZATION_MISMATCH", "分镜输入已改变。")
+        current_detail["scriptVersionId"] = current_script_version_id
+        current_detail["promptVersionId"] = prompt_version_id
+        current_detail["outputDurationSeconds"] = duration_seconds
+        actor = CurrentUser(
+            id=lease.owner_user_id,
+            username=lease.owner_user_id,
+            display_name=lease.owner_user_id,
+            role="customer",
+        )
+        lock_prompt_version(
+            conn,
+            project_id=lease.project_id,
+            prompt_version_id=prompt_version_id,
+            actor=actor,
+        )
+        generation_snapshot = cast(dict[str, object], authorization["generationSnapshot"])
+        max_credits = int(str(generation_snapshot["credits"]))
+        batch = create_generation_batch(
+            conn,
+            project_id=lease.project_id,
+            actor=actor,
+            request=GenerationBatchRequest(
+                quote_token=None,
+                max_credits=max_credits,
+                quantity=1,
+                prompt_version_id=prompt_version_id,
+                first_frame_asset_id=first_frame_asset_id,
+                output_duration_seconds=duration_seconds,
+                resolution="768P",
+                ratio="adaptive",
+                provider="metaso",
+                idempotency_key=f"pipeline:{lease.id}:authorized-generation",
+            ),
+            provider_client=None,
+            authorized_pricing_snapshot=generation_snapshot,
+        )
+        batch_id = str(batch.id)
+        current_detail["authorizedGenerationBatchId"] = batch_id
+        moved = conn.execute(
+            """
+            UPDATE replica_pipeline_tasks
+            SET status = %s, stage = %s, batch_id = %s, prompt_version_id = %s,
+                confirmed_at = now(), updated_at = now(), next_poll_at = now(),
+                stage_retry_no = 0, locked_by = NULL, locked_until = NULL,
+                stage_detail = %s
+            WHERE id = %s AND status = %s AND attempt = %s AND locked_by = %s
+              AND locked_until IS NOT NULL AND locked_until > clock_timestamp()
+            """,
+            (
+                rp.STATUS_GENERATING,
+                rp.STAGE_GENERATE,
+                batch_id,
+                prompt_version_id,
+                json.dumps(current_detail, ensure_ascii=False),
+                lease.id,
+                rp.STATUS_COMPOSING,
+                lease.attempt,
+                lease.worker_id,
+            ),
+        ).rowcount
+        if moved != 1:
+            raise _confirm_error("REPLICA_PIPELINE_LEASE_LOST", "编排任务租约已失效。")
+        conn.execute("RELEASE SAVEPOINT replica_authorized_generation")
+        return {"pipelineId": lease.id, "batchId": batch_id, "status": rp.STATUS_GENERATING}
+    except Exception:
+        conn.execute("ROLLBACK TO SAVEPOINT replica_authorized_generation")
+        conn.execute("RELEASE SAVEPOINT replica_authorized_generation")
+        raise
 
 
 def _current_fingerprint(

@@ -10220,6 +10220,32 @@ export interface ReplicaPipelineQuote {
   fingerprint: string;
 }
 
+export type ReplicaTotalQuote =
+  components["schemas"]["ReplicaTotalQuoteResponse"];
+
+export function quoteReplicaTotal(input: {
+  platform: string;
+  videoId: string;
+  characterVersionId: string;
+  projectId?: string;
+  idempotencyKey: string;
+}): Promise<ReplicaTotalQuote> {
+  return requestApiJson(
+    "/api/viral/replica-total-quote",
+    "复刻总报价获取失败",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        platform: input.platform,
+        video_id: input.videoId,
+        character_version_id: input.characterVersionId,
+        ...(input.projectId ? { project_id: input.projectId } : {}),
+        idempotency_key: input.idempotencyKey,
+      }),
+    },
+  );
+}
+
 export interface ReplicaPipelineStatus {
   id: string;
   projectId: string;
@@ -10235,6 +10261,9 @@ export interface ReplicaPipelineStatus {
   batchId?: string;
   deliverableCount?: number;
   quoteReady?: boolean;
+  /** 新总报价契约已在发起时确认，避免旧 AWAIT_CONFIRM UI 再次收费确认。 */
+  totalQuoteConfirmed?: boolean;
+  acceptedAttempt?: { key: string; characterVersionId: string };
   maxCredits?: number;
   estimatedCredits?: number;
   durationSeconds?: number;
@@ -10271,6 +10300,8 @@ export function initiateReplicaPipeline(input: {
   videoId: string;
   characterVersionId: string;
   idempotencyKey: string;
+  totalQuoteToken?: string;
+  maxTotalCredits?: number;
 }): Promise<{
   id: string;
   projectId: string;
@@ -10286,6 +10317,12 @@ export function initiateReplicaPipeline(input: {
       character_version_id: input.characterVersionId,
       idempotency_key: input.idempotencyKey,
       preprocess_acknowledged: true,
+      ...(input.totalQuoteToken
+        ? {
+            total_quote_token: input.totalQuoteToken,
+            max_total_credits: input.maxTotalCredits,
+          }
+        : {}),
     }),
   });
 }
@@ -10293,8 +10330,10 @@ export function initiateReplicaPipeline(input: {
 export function findActiveReplicaPipeline(
   platform: string,
   videoId: string,
+  attemptKey?: string,
 ): Promise<{ pipelineId: string | null; blockingPipelineId?: string }> {
   const query = new URLSearchParams({ platform, video_id: videoId });
+  if (attemptKey) query.set("attempt_key", attemptKey);
   return requestApiJson(
     `/api/viral/replica-pipelines/active?${query}`,
     "已有复刻任务查询失败",
@@ -10306,6 +10345,8 @@ export function initiateUploadedReplicaPipeline(input: {
   sourceAssetId: string;
   characterVersionId: string;
   idempotencyKey: string;
+  totalQuoteToken?: string;
+  maxTotalCredits?: number;
 }): Promise<{
   id: string;
   projectId: string;
@@ -10324,6 +10365,12 @@ export function initiateUploadedReplicaPipeline(input: {
         character_version_id: input.characterVersionId,
         idempotency_key: input.idempotencyKey,
         preprocess_acknowledged: true,
+        ...(input.totalQuoteToken
+          ? {
+              total_quote_token: input.totalQuoteToken,
+              max_total_credits: input.maxTotalCredits,
+            }
+          : {}),
       }),
     },
   );

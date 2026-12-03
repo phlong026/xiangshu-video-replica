@@ -1,0 +1,701 @@
+"""一次总价复刻的隔离 PostgreSQL HTTP 验收。
+
+这个用例的保护对象是客户只确认一次总价后，后续编排不再弹出第二次成片确认。
+它刻意从公开 HTTP 路由取报价并发起任务，而不是直接调用报价/受理服务：接口字段、
+同一幂等键绑定和事务边界都属于客户契约。媒体与模型输出在后续 worker 验收中使用
+本地夹具，不访问真实供应商或生产环境。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
+from cryptography.fernet import Fernet
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pg_test_kit import (
+    create_test_database,
+    drop_test_database,
+    require_pg_or_explicit_skip,
+    upgrade_test_database_to_head,
+)
+
+from app.auth import CurrentUser, get_current_user_short_tx
+from app.character_identity import REQUIRED_CHARACTER_VIEW_TYPES, encode_json
+from app.customer_fence import get_business_db
+from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+from app.db_portable import BusinessConnection
+
+DATABASE = "replica_single_confirmation_e2e_test"
+ACTOR_ID = "single-confirmation-customer"
+# 同一临时库内参数化案例会复用 provider_settings；密钥需在本 pytest 进程稳定，
+# 不能把上一案例的 synthetic 配置误判为不可解密。
+SETTINGS_KEY = Fernet.generate_key().decode("ascii")
+
+
+class _RouteDb:
+    """测试路由的事务入口，保留生产 BusinessDb.write 的提交边界。"""
+
+    def __init__(self, dsn: str, actor: CurrentUser) -> None:
+        self._dsn = dsn
+        self._actor = actor
+
+    @contextmanager
+    def write(self) -> Iterator[tuple[BusinessConnection, CurrentUser]]:
+        with psycopg.connect(self._dsn) as raw:
+            yield BusinessConnection.postgres(raw), self._actor
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _require_pg() -> None:
+    require_pg_or_explicit_skip()
+
+
+@pytest.fixture(scope="module")
+def dsn() -> Iterator[str]:
+    value = create_test_database(DATABASE)
+    upgrade_test_database_to_head(value)
+    try:
+        yield value
+    finally:
+        drop_test_database(DATABASE)
+
+
+@pytest.fixture()
+def actor() -> CurrentUser:
+    return CurrentUser(
+        id=ACTOR_ID,
+        username=ACTOR_ID,
+        display_name="一次授权验收用户",
+        role="customer",
+    )
+
+
+@pytest.fixture()
+def client(dsn: str, actor: CurrentUser, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    # 只挂本次验收涉及的真实路由。认证与 fenced DB 注入换成测试专用、同样
+    # 事务化的实现，业务处理函数、SQL、报价和钱包逻辑仍走生产代码。
+    from app.replica_pipeline_routes import router
+
+    app = FastAPI()
+    app.include_router(router)
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", SETTINGS_KEY)
+    app.dependency_overrides[get_current_user_short_tx] = lambda: actor
+    app.dependency_overrides[get_business_db] = lambda: _RouteDb(dsn, actor)
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def _seed_case(dsn: str, *, duration_seconds: int, case_kind: str = "quote") -> tuple[str, str]:
+    """准备报价所需的真实数据库记录和可扣测试余额。
+
+    余额只存在于此临时库；总报价读取不得移动 available/reserved 两个余额字段。
+    """
+    video_id = f"single-confirmation-{case_kind}-{duration_seconds}s"
+    character_version_id = f"single-confirmation-character-{case_kind}-{duration_seconds}s"
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        # 两个时长参数共享同一隔离库；只移走本验收用户上个案例留下的父编排，
+        # 避免并发上限把下一条独立案例误判为竞争发起。
+        conn.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (ACTOR_ID,))
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, role) VALUES (%s, %s, %s, 'customer') "
+            "ON CONFLICT (id) DO NOTHING",
+            (ACTOR_ID, ACTOR_ID, "一次授权验收用户"),
+        )
+        conn.execute(
+            "INSERT INTO wallets (user_id, available_credits, reserved_credits) "
+            "VALUES (%s, 10000, 0) "
+            "ON CONFLICT (user_id) DO UPDATE SET available_credits = EXCLUDED.available_credits, "
+            "reserved_credits = EXCLUDED.reserved_credits",
+            (ACTOR_ID,),
+        )
+        conn.execute(
+            "INSERT INTO runtime_settings "
+            "(id, replica_pipeline_enabled, max_generation_count_per_batch) "
+            "VALUES (1, true, 3) ON CONFLICT (id) DO UPDATE SET "
+            "replica_pipeline_enabled = EXCLUDED.replica_pipeline_enabled, "
+            "max_generation_count_per_batch = EXCLUDED.max_generation_count_per_batch",
+        )
+        conn.execute(
+            "INSERT INTO viral_videos (platform, video_id, title, duration_ms) "
+            "VALUES ('douyin', %s, '一次授权验收素材', %s)",
+            (video_id, duration_seconds * 1000),
+        )
+        for service, credits in (
+            ("analysis", 3),
+            ("first_frame", 2),
+            ("video_768p", 1),
+            ("video_768p_long", 2),
+        ):
+            conn.execute(
+                "INSERT INTO billing_tariffs (service, enabled, unit_credits, unit_rounding) "
+                "VALUES (%s, true, %s, 'ceil') ON CONFLICT (service) DO UPDATE SET "
+                "enabled = EXCLUDED.enabled, unit_credits = EXCLUDED.unit_credits, "
+                "unit_rounding = EXCLUDED.unit_rounding",
+                (service, credits),
+            )
+        # 自动确认仍执行生产的 provider 配置预检。这里仅在临时数据库写入
+        # 无效域名上的 synthetic key；真正的调用由后面的 FakeH3Provider 截获。
+        from app.settings import SettingsRepository
+
+        SettingsRepository(conn).save_provider_config(
+            "metaso",
+            {"api_key": "single-confirmation-test-token", "base_url": "https://test.invalid"},
+            actor_user_id=ACTOR_ID,
+        )
+        SettingsRepository(conn).save_provider_config(
+            "cos",
+            {
+                "bucket": "single-confirmation",
+                "access_key_id": "single-confirmation-test-key",
+                "secret_access_key": "single-confirmation-test-secret",
+                "region": "ap-test",
+            },
+            actor_user_id=ACTOR_ID,
+        )
+        _seed_published_character(conn, character_version_id=character_version_id)
+    return video_id, character_version_id
+
+
+def _seed_published_character(conn: BusinessConnection, *, character_version_id: str) -> None:
+    """播种真实可选的人物发布图，不绕过受理端的人物授权校验。"""
+    key = character_version_id
+    identity_id = f"identity-{key}"
+    persona_id = f"persona-{key}"
+    persona_snapshot = {
+        "name": "隔离验收人物",
+        "usage_scope_json": ["internal-short-video"],
+    }
+    persona_snapshot_json = encode_json(persona_snapshot)
+    template_hash = hashlib.sha256(f"template-{key}".encode()).hexdigest()
+    assets_by_view: dict[str, dict[str, object]] = {}
+    rows: list[tuple[str, str, str, str]] = []
+    for view in REQUIRED_CHARACTER_VIEW_TYPES:
+        asset_id = f"character-image-{key}-{view.lower()}"
+        character_asset_id = f"character-asset-{key}-{view.lower()}"
+        storage_uri = f"cos://single-confirmation/characters/{key}/{view.lower()}.png"
+        sha256 = hashlib.sha256(asset_id.encode()).hexdigest()
+        rows.append((asset_id, character_asset_id, view, sha256))
+        assets_by_view[view] = {
+            "approved_asset_id": asset_id,
+            "character_asset_id": character_asset_id,
+            "storage_uri": storage_uri,
+            "sha256": sha256,
+            "size_bytes": 16,
+            "content_type": "image/png",
+        }
+    publication = {
+        "schema_version": "character-publication.v1",
+        "character_version_id": character_version_id,
+        "persona_snapshot_hash": hashlib.sha256(persona_snapshot_json.encode()).hexdigest(),
+        "published_at": "2030-01-01T00:00:00+00:00",
+        "required_view_types": list(REQUIRED_CHARACTER_VIEW_TYPES),
+        "assets_by_view": assets_by_view,
+        "template_version": "single-confirmation-test-v1",
+        "template_hash": template_hash,
+    }
+    publication_json = encode_json(publication)
+    for asset_id, _character_asset_id, view, sha256 in rows:
+        conn.execute(
+            "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+            "content_type, created_by_user_id) VALUES (%s, NULL, 'character_approved_image', "
+            "%s, %s, 16, 'image/png', %s)",
+            (
+                asset_id,
+                f"cos://single-confirmation/characters/{key}/{view.lower()}.png",
+                sha256,
+                ACTOR_ID,
+            ),
+        )
+    for purpose, content_type in (("authorization", "application/pdf"), ("source", "image/png")):
+        asset_id = f"character-{purpose}-{key}"
+        conn.execute(
+            "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+            "content_type, created_by_user_id) VALUES (%s, NULL, %s, %s, %s, 16, %s, %s)",
+            (
+                asset_id,
+                f"character_{purpose}",
+                f"fake://single-confirmation/characters/{key}/{purpose}",
+                hashlib.sha256(asset_id.encode()).hexdigest(),
+                content_type,
+                ACTOR_ID,
+            ),
+        )
+    conn.execute(
+        "INSERT INTO person_identities (id, owner_user_id, display_name, authorization_status, "
+        "authorization_asset_id, authorization_scope, source_asset_id, source_quality_status, "
+        "status, created_by) VALUES (%s, %s, '隔离验收人物', 'AUTHORIZED', %s, %s, %s, "
+        "'PASSED', 'ACTIVE', %s)",
+        (
+            identity_id,
+            ACTOR_ID,
+            f"character-authorization-{key}",
+            json.dumps(["internal-short-video"]),
+            f"character-source-{key}",
+            ACTOR_ID,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO character_personas (id, identity_id, name, usage_scope_json, created_by) "
+        "VALUES (%s, %s, '隔离验收人物', %s, %s)",
+        (persona_id, identity_id, json.dumps(["internal-short-video"]), ACTOR_ID),
+    )
+    conn.execute(
+        "INSERT INTO character_versions (id, persona_id, version_number, status, "
+        "persona_snapshot_json, provider, model, generation_params_json, template_version, "
+        "template_hash, required_view_types_json, published_by, published_at, "
+        "publication_snapshot_json, publication_hash, created_by) "
+        "VALUES (%s, %s, 1, 'PUBLISHED', %s, 'fake_character', 'fake-v1', '{}', %s, %s, %s, "
+        "%s, '2030-01-01T00:00:00+00:00', %s, %s, %s)",
+        (
+            character_version_id,
+            persona_id,
+            persona_snapshot_json,
+            "single-confirmation-test-v1",
+            template_hash,
+            json.dumps(list(REQUIRED_CHARACTER_VIEW_TYPES)),
+            ACTOR_ID,
+            publication_json,
+            hashlib.sha256(publication_json.encode()).hexdigest(),
+            ACTOR_ID,
+        ),
+    )
+    for asset_id, character_asset_id, view, _sha256 in rows:
+        conn.execute(
+            "INSERT INTO character_assets (id, character_version_id, asset_id, view_type, "
+            "candidate_number, review_status, is_published_selection) "
+            "VALUES (%s, %s, %s, %s, 1, 'APPROVED', 1)",
+            (character_asset_id, character_version_id, asset_id, view),
+        )
+
+
+def _wallet(dsn: str) -> tuple[int, int]:
+    with psycopg.connect(dsn) as raw:
+        row = raw.execute(
+            "SELECT available_credits, reserved_credits FROM wallets WHERE user_id = %s",
+            (ACTOR_ID,),
+        ).fetchone()
+    assert row is not None
+    return int(row[0]), int(row[1])
+
+
+@pytest.mark.parametrize(
+    ("duration_seconds", "expected_generation_credits"),
+    [(15, 15), (24, 48)],
+)
+def test_total_quote_then_same_key_initiation_reserves_one_total_authorization(
+    dsn: str,
+    client: TestClient,
+    duration_seconds: int,
+    expected_generation_credits: int,
+) -> None:
+    """防止报价扣费、长档误价，或重试同键创建第二个自动复刻任务。"""
+    video_id, character_version_id = _seed_case(dsn, duration_seconds=duration_seconds)
+    idempotency_key = f"single-total-{duration_seconds}-seconds"
+    before_quote = _wallet(dsn)
+
+    quoted = client.post(
+        "/api/viral/replica-total-quote",
+        json={
+            "platform": "douyin",
+            "video_id": video_id,
+            "character_version_id": character_version_id,
+            "idempotency_key": idempotency_key,
+        },
+    )
+    assert quoted.status_code == 200, quoted.text
+    quote: dict[str, Any] = quoted.json()
+    assert quote["durationSeconds"] == duration_seconds
+    assert quote["generationCredits"] == expected_generation_credits
+    assert quote["totalCredits"] == (24 if duration_seconds == 15 else 57)
+    assert quote["totalCredits"] == (
+        quote["analysisCredits"] + quote["firstFrameCredits"] + quote["generationCredits"]
+    )
+    assert isinstance(quote["quoteToken"], str) and quote["quoteToken"]
+    # 取价必须无资金副作用，真正的预占发生在用户确认后的发起请求中。
+    assert _wallet(dsn) == before_quote
+
+    payload = {
+        "platform": "douyin",
+        "video_id": video_id,
+        "character_version_id": character_version_id,
+        "idempotency_key": idempotency_key,
+        "preprocess_acknowledged": True,
+        "total_quote_token": quote["quoteToken"],
+        "max_total_credits": quote["totalCredits"],
+    }
+    started = client.post("/api/viral/replica-pipelines", json=payload)
+    assert started.status_code == 202, started.text
+    replay = client.post("/api/viral/replica-pipelines", json=payload)
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["id"] == started.json()["id"]
+
+    with psycopg.connect(dsn) as raw:
+        count = raw.execute(
+            "SELECT count(*) FROM replica_pipeline_tasks WHERE owner_user_id = %s",
+            (ACTOR_ID,),
+        ).fetchone()
+    assert count is not None and int(count[0]) == 1
+
+
+def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int) -> bytes:
+    """只生成本地可播放夹具，供应商响应内容不来自网络。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("ffmpeg is required to validate the local MP4 fixture")
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x568:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency={tone_hz}:sample_rate=48000",
+            "-t",
+            str(duration_seconds),
+            "-shortest",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(path),
+        ],
+        check=True,
+    )
+    content = path.read_bytes()
+    assert content[4:8] == b"ftyp"
+    return content
+
+
+def _mp4_duration_seconds(path: Path) -> float:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        pytest.skip("ffprobe is required to verify the local MP4 fixture")
+    result = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return float(result.stdout.strip())
+
+
+def _seed_uploaded_source(
+    dsn: str, *, duration_seconds: int, source_content: bytes
+) -> tuple[str, str, str]:
+    """上传来源既是报价输入，也是同一条 pipeline 后续分析的真实素材。"""
+    _video_id, character_version_id = _seed_case(
+        dsn, duration_seconds=duration_seconds, case_kind="upload"
+    )
+    project_id = f"single-confirmation-project-{duration_seconds}s"
+    asset_id = f"single-confirmation-source-{duration_seconds}s"
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES (%s, %s, '终态 MP4 验收')",
+            (project_id, ACTOR_ID),
+        )
+        conn.execute(
+            "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+            "content_type, "
+            "metadata_json, created_by_user_id) VALUES (%s, %s, 'reference_video', %s, %s, %s, "
+            "'video/mp4', %s, %s)",
+            (
+                asset_id,
+                project_id,
+                f"cos://single-confirmation/reference-{duration_seconds}s.mp4",
+                hashlib.sha256(source_content).hexdigest(),
+                len(source_content),
+                json.dumps({"duration_seconds": duration_seconds}),
+                ACTOR_ID,
+            ),
+        )
+    return project_id, asset_id, character_version_id
+
+
+def _seed_catalog_cache(
+    dsn: str,
+    *,
+    video_id: str,
+    storage: Any,
+    source_content: bytes,
+) -> None:
+    """把隔离下载得到的媒体放入真实目录导入仅读的共享缓存。"""
+    from app.viral_media_preparation import MEDIA_PROCESSING_VERSION
+
+    media_id = f"single-confirmation-catalog-media-{video_id}"
+    scope = hashlib.sha256(
+        f"{storage.cache_namespace}|{MEDIA_PROCESSING_VERSION}".encode()
+    ).hexdigest()
+    key = f"viral/prepared/{scope}/{hashlib.sha256(media_id.encode()).hexdigest()}/0.mp4"
+    stored = storage.put_object(key, source_content, content_type="video/mp4")
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE viral_videos SET collection_published = 1, pushed_at = now() "
+            "WHERE platform = 'douyin' AND video_id = %s",
+            (video_id,),
+        )
+        raw.execute(
+            "INSERT INTO viral_content_sources "
+            "(batch_id, source_kind, platform, video_id, keyword) "
+            "VALUES (%s, 'admin_upload', 'douyin', %s, '')",
+            (f"single-confirmation-catalog-batch-{video_id}", video_id),
+        )
+        raw.execute(
+            "INSERT INTO viral_media_preparations "
+            "(id, platform, video_id, media_kind, status, attempt, cache_scope, storage_uri) "
+            "VALUES (%s, 'douyin', %s, 'video', 'SUCCEEDED', 0, %s, %s)",
+            (media_id, video_id, scope, stored.uri),
+        )
+        raw.commit()
+
+
+class _FakeSourceFrameExtractor:
+    """仅替换媒体解码边界；任务入队、选择和质检仍为真实生产路径。"""
+
+    def extract(
+        self, content: bytes, *, filename: str, timestamps_seconds: tuple[float, ...]
+    ) -> list[Any]:
+        from app.source_frames import ExtractedSourceFrame
+
+        assert content[4:8] == b"ftyp"
+        assert filename.endswith(".mp4")
+        return [
+            ExtractedSourceFrame(
+                timestamp_seconds=timestamp,
+                image=b"\x89PNG\r\n\x1a\nlocal-frame",
+                technical_score=0.95,
+            )
+            for timestamp in timestamps_seconds
+        ]
+
+
+def _fake_video_frames(_content: bytes) -> list[Any]:
+    from app.first_frames import ImageInput
+
+    return [
+        ImageInput(
+            content=b"local-video-frame",
+            content_type="image/png",
+            filename=f"frame-{index}.png",
+        )
+        for index in range(5)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "duration_seconds"),
+    [("upload", 15), ("upload", 24), ("catalog", 15)],
+)
+def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
+    dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: TestClient,
+    source_kind: str,
+    duration_seconds: int,
+) -> None:
+    """同一总价授权的 pipeline 自动出片；仅媒体/模型边界使用隔离 Fake。"""
+    from app.analysis import FakeGemini
+    from app.first_frames import FakeFirstFrameQualityInspector, FakeImageProvider
+    from app.generation import FakeH3Provider
+    from app.generation_worker import run_pg_worker_once
+    from app.storage import FakeStorageAdapter
+
+    reference_content = _write_mp4_fixture(
+        tmp_path / f"reference-{duration_seconds}s.mp4",
+        duration_seconds=duration_seconds,
+        tone_hz=440,
+    )
+    simulated_result = _write_mp4_fixture(
+        tmp_path / f"simulated-result-{duration_seconds}s.mp4",
+        duration_seconds=duration_seconds,
+        tone_hz=880,
+    )
+    storage = FakeStorageAdapter(provider="cos", bucket="single-confirmation")
+    if source_kind == "upload":
+        project_id, source_asset_id, character_version_id = _seed_uploaded_source(
+            dsn, duration_seconds=duration_seconds, source_content=reference_content
+        )
+        storage.put_object(
+            f"reference-{duration_seconds}s.mp4", reference_content, content_type="video/mp4"
+        )
+        video_id = source_asset_id
+    else:
+        video_id, character_version_id = _seed_case(
+            dsn, duration_seconds=duration_seconds, case_kind="catalog"
+        )
+        project_id = None
+        source_asset_id = None
+        _seed_catalog_cache(
+            dsn, video_id=video_id, storage=storage, source_content=reference_content
+        )
+    for view in REQUIRED_CHARACTER_VIEW_TYPES:
+        storage.put_object(
+            f"characters/{character_version_id}/{view.lower()}.png",
+            b"\x89PNG\r\n\x1a\ncharacter-reference",
+            content_type="image/png",
+        )
+    provider = FakeH3Provider(result_content=simulated_result)
+    idempotency_key = f"single-total-{source_kind}-{duration_seconds}-seconds"
+    quote = client.post(
+        "/api/viral/replica-total-quote",
+        json={
+            "platform": source_kind if source_kind == "upload" else "douyin",
+            "video_id": video_id,
+            **({"project_id": project_id} if project_id is not None else {}),
+            "character_version_id": character_version_id,
+            "idempotency_key": idempotency_key,
+        },
+    )
+    assert quote.status_code == 200, quote.text
+    total = 24 if duration_seconds == 15 else 57
+    assert quote.json()["totalCredits"] == total
+    start_payload: dict[str, Any] = {
+        "character_version_id": character_version_id,
+        "idempotency_key": idempotency_key,
+        "preprocess_acknowledged": True,
+        "total_quote_token": quote.json()["quoteToken"],
+        "max_total_credits": total,
+    }
+    if source_kind == "upload":
+        start_path = "/api/viral/replica-pipelines/upload"
+        start_payload.update(project_id=project_id, source_asset_id=source_asset_id)
+    else:
+        start_path = "/api/viral/replica-pipelines"
+        start_payload.update(platform="douyin", video_id=video_id)
+    started = client.post(start_path, json=start_payload)
+    assert started.status_code == 202, started.text
+    pipeline_id = str(started.json()["id"])
+    replay = client.post(start_path, json=start_payload)
+    assert replay.status_code == 202 and replay.json()["id"] == pipeline_id
+
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    monkeypatch.delenv("VIDEO_REPLICA_CUSTOMER_PRODUCTION", raising=False)
+    close_pg_pool()
+    observed_statuses: list[str] = []
+    try:
+        for turn in range(48):
+            run_pg_worker_once(
+                worker_id=f"single-confirmation-worker-{duration_seconds}-{turn}",
+                storage=storage,
+                first_frame_storage=storage,
+                analysis_provider=FakeGemini(),
+                image_provider=FakeImageProvider(),
+                first_frame_quality_inspector=FakeFirstFrameQualityInspector(),
+                source_frame_extractor=_FakeSourceFrameExtractor(),
+                source_frame_quality_inspector=FakeFirstFrameQualityInspector(),
+                generation_provider=provider,
+                video_frame_extractor=_fake_video_frames,
+                # 一轮同时让该 pipeline 的子任务出队，避免父任务轮询优先级
+                # 在单任务预算下饿死刚入队的分析/首帧/成片 worker。
+                max_tasks=None,
+            )
+            with psycopg.connect(dsn) as raw:
+                row = raw.execute(
+                    "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+                    (pipeline_id,),
+                ).fetchone()
+                assert row is not None
+                status = str(row[0])
+                observed_statuses.append(status)
+                if status == "DELIVERED":
+                    break
+                assert status not in {"FAILED", "CANCELLED", "AWAIT_CONFIRM"}, json.dumps(
+                    row[1], ensure_ascii=False
+                )
+                raw.execute(
+                    "UPDATE replica_pipeline_tasks SET next_poll_at = now(), "
+                    "locked_by = NULL, locked_until = NULL WHERE id = %s",
+                    (pipeline_id,),
+                )
+                raw.commit()
+        else:
+            pytest.fail(
+                f"pipeline did not reach DELIVERED through the normal worker: {observed_statuses}"
+            )
+    finally:
+        close_pg_pool()
+
+    with psycopg.connect(dsn) as raw:
+        pipeline = raw.execute(
+            "SELECT status, batch_id, awaiting_since, project_id, import_task_id "
+            "FROM replica_pipeline_tasks WHERE id = %s",
+            (pipeline_id,),
+        ).fetchone()
+        assert pipeline is not None and pipeline[0] == "DELIVERED" and pipeline[1]
+        # 总报价后的发起就是唯一人工确认；全程不应落回旧的首帧确认状态。
+        assert "AWAIT_CONFIRM" not in observed_statuses
+        assert pipeline[2] is None
+        if source_kind == "catalog":
+            import_task = raw.execute(
+                "SELECT status, source_asset_id FROM viral_import_tasks WHERE id = %s",
+                (str(pipeline[4]),),
+            ).fetchone()
+            assert import_task is not None and import_task[0] == "SUCCEEDED" and import_task[1]
+        batch_count = raw.execute(
+            "SELECT count(*) FROM generation_batches WHERE project_id = %s", (str(pipeline[3]),)
+        ).fetchone()
+        assert batch_count is not None and int(batch_count[0]) == 1
+        task_row = raw.execute(
+            "SELECT id, status, archive_status, provider, provider_result_url "
+            "FROM generation_tasks "
+            "WHERE batch_id = %s",
+            (str(pipeline[1]),),
+        ).fetchone()
+        assert task_row is not None
+        assert task_row[1:4] == ("SUCCEEDED", "DIRECT", "metaso")
+        generation_intent = raw.execute(
+            "SELECT count(*) FROM replica_pipeline_submit_intents "
+            "WHERE pipeline_id = %s AND sub_task_id = %s AND domain = 'generation'",
+            (pipeline_id, str(task_row[0])),
+        ).fetchone()
+        assert generation_intent is not None and int(generation_intent[0]) == 1
+        wallet = raw.execute(
+            "SELECT available_credits, reserved_credits FROM wallets WHERE user_id = %s",
+            (ACTOR_ID,),
+        ).fetchone()
+        assert wallet == (10000 - total, 0)
+    delivered = tmp_path / f"delivered-{duration_seconds}s.mp4"
+    delivered.write_bytes(provider.download_result(str(task_row[4] or "")))
+    assert delivered.read_bytes()[4:8] == b"ftyp"
+    assert (
+        hashlib.sha256(delivered.read_bytes()).digest() == hashlib.sha256(simulated_result).digest()
+    )
+    assert (
+        hashlib.sha256(delivered.read_bytes()).digest()
+        != hashlib.sha256(reference_content).digest()
+    )
+    assert _mp4_duration_seconds(delivered) == pytest.approx(duration_seconds, abs=0.05)

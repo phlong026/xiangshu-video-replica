@@ -169,6 +169,7 @@ vi.mock("../api", async (importOriginal) => ({
   })),
   getLatestScriptFromAudioTask: vi.fn(async () => null),
   getLatestViralScriptFromAudioTask: vi.fn(async () => null),
+  quoteReplicaTotal: vi.fn(),
   getReplicaPreflight: vi.fn(async () => ({
     analysisCredits: 8,
     firstFrameCredits: 12,
@@ -1938,6 +1939,20 @@ describe("V1.4 工作台上传与创作入口", () => {
   it.each([4, 16.1, 30])(
     "%s 秒上传完成后复用项目和素材启动自动复刻，保留费用确认",
     async (duration) => {
+      const { quoteReplicaTotal } = await import("../api");
+      const seconds = Math.ceil(duration);
+      const generation = seconds > 15 ? seconds * 2 : 0;
+      const total = generation ? generation + 9 : 0;
+      vi.mocked(quoteReplicaTotal).mockResolvedValue({
+        analysisCredits: generation ? 3 : 0,
+        firstFrameCredits: generation ? 6 : 0,
+        firstFrameQuantity: 3,
+        generationCredits: generation,
+        totalCredits: total,
+        durationSeconds: seconds,
+        quoteToken: "upload-total",
+        quoteExpiresAt: 2_000_000_000,
+      });
       const value = workbench({
         user: { id: `account-short-${duration}` } as StudioContextValue["user"],
       });
@@ -1959,6 +1974,7 @@ describe("V1.4 工作台上传与创作入口", () => {
       fireEvent.click(entry);
       await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
       expect(initiateUploadedReplicaPipeline).not.toHaveBeenCalled();
+      expect(confirm.mock.calls[0]?.[0]).toContain(`最高 ${total} 积分`);
       confirm.mockReturnValue(true);
       fireEvent.click(entry);
       await waitFor(() =>
@@ -1969,6 +1985,10 @@ describe("V1.4 工作台上传与创作入口", () => {
           projectId: "proj-1",
           sourceAssetId: "asset-1",
           characterVersionId: "cv-upload",
+          totalQuoteToken: "upload-total",
+          maxTotalCredits: total,
+          idempotencyKey: vi.mocked(quoteReplicaTotal).mock.calls.at(-1)?.[0]
+            .idempotencyKey,
         }),
       );
       expect(findActiveReplicaPipeline).toHaveBeenCalledWith(
@@ -1980,6 +2000,98 @@ describe("V1.4 工作台上传与创作入口", () => {
       expect(value.navigate).not.toHaveBeenCalled();
       view.unmount();
       confirm.mockRestore();
+    },
+  );
+
+  it.each(["active", "delivered"] as const)(
+    "提交响应丢失后找回%s任务，只确认一次",
+    async (outcome) => {
+      const api = await import("../api");
+      const quote = vi.mocked(api.quoteReplicaTotal);
+      quote.mockClear();
+      quote.mockResolvedValueOnce({
+        analysisCredits: 3,
+        firstFrameCredits: 6,
+        firstFrameQuantity: 3,
+        generationCredits: 10,
+        totalCredits: 19,
+        durationSeconds: 10,
+        quoteToken: "local-test-quote",
+        quoteExpiresAt: 2_000_000_000,
+      });
+      const value = workbench({
+        user: { id: `recover-${outcome}` } as StudioContextValue["user"],
+      });
+      useStudio.mockReturnValue(value);
+      saveReplicaPreference(value.user.id, "guide-v1", "1");
+      saveReplicaPreference(value.user.id, "short-character", "cv-upload");
+      uploadWorkbenchSourceVideo.mockResolvedValue({
+        projectId: "proj-recovery",
+        assetId: "asset-recovery",
+        durationSeconds: 10,
+      });
+      let receivedKey = "";
+      vi.mocked(api.initiateUploadedReplicaPipeline).mockImplementationOnce(
+        async (input) => {
+          receivedKey = input.idempotencyKey;
+          throw new Error("模拟受理回包丢失");
+        },
+      );
+      const active = vi.mocked(api.findActiveReplicaPipeline);
+      active.mockImplementation(async (_platform, _source, attemptKey) => ({
+        pipelineId:
+          receivedKey && (outcome === "active" || attemptKey === receivedKey)
+            ? "pipeline-recovered"
+            : null,
+      }));
+      const fetch = vi.mocked(api.fetchReplicaPipeline);
+      fetch.mockClear();
+      fetch.mockImplementationOnce(async () => ({
+        id: "pipeline-recovered",
+        projectId: "proj-recovery",
+        platform: "upload",
+        videoId: "asset-recovery",
+        status: outcome === "active" ? "ANALYZING" : "DELIVERED",
+        stage: "analyze",
+        createdAt: "2026-12-01",
+        awaitingSince: null,
+        totalQuoteConfirmed: true,
+        acceptedAttempt: { key: receivedKey, characterVersionId: "cv-upload" },
+      }));
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      try {
+        render(<WorkbenchPage />);
+        changeFile("来源.mp4");
+        const entry = await screen.findByRole("button", { name: "全自动复刻" });
+        await waitFor(() => expect(entry).toBeEnabled());
+        fireEvent.click(entry);
+        await waitFor(() => expect(receivedKey).toBeTruthy());
+        if (outcome === "delivered") {
+          await waitFor(() =>
+            expect(active.mock.calls.length).toBeGreaterThanOrEqual(2),
+          );
+          await waitFor(() => expect(entry).toBeEnabled());
+          fireEvent.click(entry);
+        }
+        await waitFor(() =>
+          expect(fetch).toHaveBeenCalledWith("pipeline-recovered"),
+        );
+        const scope = "adaptive-short:upload:asset-recovery:cv-upload";
+        const { previousViralImportIdempotencyKey } = await import(
+          "./viralImport"
+        );
+        await waitFor(() =>
+          expect(
+            previousViralImportIdempotencyKey(value.user.id, scope),
+          ).toBeUndefined(),
+        );
+        expect(quote).toHaveBeenCalledOnce();
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(api.initiateUploadedReplicaPipeline).toHaveBeenCalledOnce();
+      } finally {
+        active.mockResolvedValue({ pipelineId: null });
+        confirm.mockRestore();
+      }
     },
   );
 

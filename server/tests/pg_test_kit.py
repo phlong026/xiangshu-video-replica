@@ -106,6 +106,9 @@ RECORDED_TEST_DATABASES: frozenset[str] = frozenset(
         # 发送意图（M6b #1）专用库（test_replica_pipeline_intents.py）：
         # 提交许可谓词/幂等签发/子任务归属解析。
         "rplc_pipeline_intents_test",
+        # 一次总价授权端到端验收（test_replica_pipeline_single_confirmation_e2e.py）：
+        # HTTP 总报价、同键受理与后续隔离 worker/成片验证。
+        "replica_single_confirmation_e2e_test",
         # Existing business fixtures using W13 routine admin sessions.
         "t09_admin_session_test",
         "t12_admin_activation_test",

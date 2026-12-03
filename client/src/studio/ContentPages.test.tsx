@@ -254,6 +254,16 @@ vi.mock("../api", async (importOriginal) => ({
   confirmReplicaPipeline: vi.fn(),
   cancelReplicaPipeline: vi.fn(),
   quoteReplicaPipeline: vi.fn(),
+  quoteReplicaTotal: vi.fn(async () => ({
+    analysisCredits: 8,
+    firstFrameCredits: 12,
+    firstFrameQuantity: 3,
+    generationCredits: 30,
+    totalCredits: 50,
+    durationSeconds: 15,
+    quoteToken: "total-quote-token",
+    quoteExpiresAt: 2_000_000_000,
+  })),
   replicaPipelineIdempotencyKey: (accountId: string, p: string, n: string) =>
     `replica-pipeline:${accountId}:${p}:${n}`,
   getWorkspacePricing,
@@ -5769,7 +5779,7 @@ describe("全自动复刻入口（M8 v1）", () => {
         status: "ENQUEUED",
         replay: false,
       });
-      // 预处理费用披露确认（评审 M8-r1#1）：用户点「确定」后才发起。
+      const { quoteReplicaTotal } = await import("../api");
       const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
       useStudio.mockReturnValue(value);
       const view = render(<ViralDetailPage />);
@@ -5803,7 +5813,10 @@ describe("全自动复刻入口（M8 v1）", () => {
       fireEvent.click(
         within(setup).getByRole("button", { name: "保存默认人物并继续" }),
       );
-      expect(confirmSpy).toHaveBeenCalledOnce();
+      await waitFor(() => expect(confirmSpy).toHaveBeenCalledOnce());
+      expect(confirmSpy.mock.calls[0]?.[0]).toMatch(
+        /最高 50 积分[\s\S]*拆解 8，首帧 12（3 张），成片 30，时长 15 秒/,
+      );
       confirmSpy.mockRestore();
       await waitFor(() =>
         expect(initiateReplicaPipeline).toHaveBeenCalledOnce(),
@@ -5814,6 +5827,10 @@ describe("全自动复刻入口（M8 v1）", () => {
         platform: "douyin",
         videoId: nativeId,
         characterVersionId: "cv-1",
+        totalQuoteToken: "total-quote-token",
+        maxTotalCredits: 50,
+        idempotencyKey: vi.mocked(quoteReplicaTotal).mock.calls.at(-1)?.[0]
+          .idempotencyKey,
       });
       await waitFor(() =>
         expect(screen.getByRole("status")).toHaveTextContent("全自动复刻"),

@@ -59,6 +59,55 @@ _SNAPSHOT = {
 }
 
 
+def _authorized_snapshot(
+    service: str, *, unit: str, units: int, credits: int, owner: str
+) -> dict[str, object]:
+    return {
+        "service": service,
+        "version": 1,
+        "unit": unit,
+        "units": str(units),
+        "enabled": True,
+        "unit_credits": str(credits / units),
+        "unit_rounding": "ceil",
+        "credits": credits,
+        "discount_basis_points": 10_000,
+        "discount_rate": None,
+        "discount_source": None,
+        "consumption_rounding": "ceil",
+        "points_per_yuan": 100,
+        "free_reason": None,
+        "quote_wallet_owner_id": owner,
+        "quote_actor_user_id": owner,
+        "quote_max_credits": credits,
+        "quote_quantity": 1,
+        "quote_expires_at": 1,
+    }
+
+
+def _total_authorization(pipeline_id: str, owner: str, *, duration: int = 8) -> dict[str, object]:
+    return {
+        "pipelineId": pipeline_id,
+        "authorizedAt": "2026-12-03T07:00:00+00:00",
+        "walletOwnerId": owner,
+        "durationSeconds": duration,
+        "totalCredits": 8 + 12 + duration * 2,
+        "analysisSnapshot": _authorized_snapshot(
+            "analysis", unit="call", units=1, credits=8, owner=owner
+        ),
+        "firstFrameSnapshot": _authorized_snapshot(
+            "first_frame", unit="image", units=3, credits=12, owner=owner
+        ),
+        "generationSnapshot": _authorized_snapshot(
+            "video_768p_long" if duration > 15 else "video_768p",
+            unit="second",
+            units=duration,
+            credits=duration * 2,
+            owner=owner,
+        ),
+    }
+
+
 def _seed_user(conn: BusinessConnection, user_id: str) -> None:
     conn.execute(
         "INSERT INTO users (id, username, display_name, role) VALUES (%s, %s, %s, 'customer') "
@@ -211,6 +260,66 @@ def test_confirm_happy_path_moves_to_generating(
     assert row is not None
     assert row["status"] == rp.STATUS_GENERATING
     assert row["batch_id"] == "batch-new" and row["confirmed_at"] is not None
+
+
+def test_authorized_pipeline_creates_generation_from_frozen_snapshot_without_quote_token(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    slot = "auto"
+    pipeline_id = f"rplc-cfm-{slot}"
+    detail = {
+        **{key: value for key, value in _DETAIL.items() if key != "scriptVersionId"},
+        "totalAuthorization": _total_authorization(pipeline_id, f"u-{slot}", duration=8),
+    }
+    _seed_pipeline(biz, status=rp.STATUS_COMPOSING, slot=slot, detail=detail)
+    biz.execute("INSERT INTO runtime_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+    biz.execute("UPDATE runtime_settings SET replica_pipeline_enabled=true WHERE id=1")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET script_version_id='scr-1', attempt=1, "
+        "locked_by='worker-1', "
+        "locked_until=clock_timestamp()+interval '10 minutes' WHERE id=%s",
+        (pipeline_id,),
+    )
+    lease = rp.ReplicaPipelineLease(
+        id=pipeline_id,
+        worker_id="worker-1",
+        attempt=1,
+        owner_user_id=f"u-{slot}",
+        project_id=f"p-{slot}",
+        platform="douyin",
+        video_id="v1",
+        request_hash="hash-1",
+        character_version_id="char-1",
+        status=rp.STATUS_COMPOSING,
+        stage=rp.STAGE_COMPOSE,
+        stage_retry_no=0,
+    )
+    result = confirm.auto_confirm_authorized_pipeline(
+        biz,
+        lease=lease,
+        detail={**detail, "scriptVersionId": "scr-1"},
+        prompt_version_id="pv-1",
+        duration_seconds=8,
+    )
+    assert result == {
+        "pipelineId": pipeline_id,
+        "batchId": "batch-new",
+        "status": rp.STATUS_GENERATING,
+    }
+    request = _stub_domains["batch_kwargs"]["request"]
+    assert request.quote_token is None and request.max_credits == 16
+    pricing = _stub_domains["batch_kwargs"]["authorized_pricing_snapshot"]
+    assert pricing["credits"] == 16 and pricing["quote_expires_at"] == 1
+    row = biz.execute(
+        "SELECT status, batch_id, prompt_version_id, stage_detail, quote_token "
+        "FROM replica_pipeline_tasks WHERE id=%s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_GENERATING
+    assert row["batch_id"] == "batch-new" and row["prompt_version_id"] == "pv-1"
+    assert row["quote_token"] is None
+    assert row["stage_detail"]["totalAuthorization"]["pipelineId"] == pipeline_id
+    assert row["stage_detail"]["authorizedGenerationBatchId"] == "batch-new"
 
 
 def test_confirm_rejects_fingerprint_mismatch(

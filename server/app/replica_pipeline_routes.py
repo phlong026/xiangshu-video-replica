@@ -15,34 +15,40 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app import replica_pipeline as rp
 from app import replica_pipeline_confirm as confirm
 from app import replica_pipeline_generation as generation
-from app.auth import Database, ReadDatabase, ShortAuthUser
+from app.auth import CurrentUser, Database, ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
-from app.db_portable import BusinessRow
+from app.db_portable import BusinessConnection, BusinessRow
 from app.permissions import require_not_auditor
+from app.replica_pipeline_total_quote import (
+    ReplicaConsent,
+    ReplicaTotalQuoteRequest,
+    ReplicaTotalQuoteResponse,
+    accept_total,
+    issue_total,
+    request_hash,
+)
 from app.viral_store import apply_customer_resolution, get_viral_video
 
 router = APIRouter(prefix="/api/viral", tags=["viral"])
 
 
-class ReplicaPipelineInitiateRequest(BaseModel):
+class ReplicaPipelineInitiateRequest(ReplicaConsent):
     """发起请求：预处理费用披露必须先经用户确认（方案 §4.3）。"""
 
     platform: Literal["douyin", "xiaohongshu", "wechat_channels"]
     video_id: str = Field(min_length=1, max_length=200)
     character_version_id: str = Field(min_length=1, max_length=200)
     idempotency_key: str = Field(min_length=8, max_length=128)
-    preprocess_acknowledged: bool
 
 
 class ReplicaPipelineConfirmRequest(BaseModel):
@@ -51,12 +57,11 @@ class ReplicaPipelineConfirmRequest(BaseModel):
     fingerprint: str = Field(min_length=8, max_length=128)
 
 
-class UploadedReplicaPipelineRequest(BaseModel):
+class UploadedReplicaPipelineRequest(ReplicaConsent):
     project_id: str = Field(min_length=1, max_length=200)
     source_asset_id: str = Field(min_length=1, max_length=200)
     character_version_id: str = Field(min_length=1, max_length=200)
     idempotency_key: str = Field(min_length=8, max_length=128)
-    preprocess_acknowledged: bool
 
 
 class ReplicaPipelineRegenerateRequest(BaseModel):
@@ -92,14 +97,70 @@ def mark_replica_guide_seen(request: ReplicaGuideSeenRequest, db: BusinessDbDep)
     return {"show": claimed is not None and not request.previously_seen}
 
 
+def _catalog_duration(
+    conn: BusinessConnection, actor: CurrentUser, source: ReplicaTotalQuoteRequest
+) -> int:
+    video = get_viral_video(conn, platform=source.platform, video_id=source.video_id)
+    if video is not None:
+        video = apply_customer_resolution(conn, video, user_id=actor.id)
+    return rp.require_output_duration(None if video is None else video.duration_ms)
+
+
+def _upload_duration_ms(
+    conn: BusinessConnection, actor: CurrentUser, project_id: str, asset_id: str
+) -> float:
+    from app.analysis_routes import CreateAnalysisRequest, validate_analysis_enqueue
+
+    _, measured = validate_analysis_enqueue(
+        conn, actor=actor, project_id=project_id, request=CreateAnalysisRequest(asset_id=asset_id)
+    )
+    if not math.isfinite(measured):
+        raise rp.ReplicaPipelineError(
+            422, "ANALYSIS_DURATION_UNAVAILABLE", "视频时长不可用，请重新上传。"
+        )
+    return measured * 1000
+
+
+@router.post("/replica-total-quote", response_model=ReplicaTotalQuoteResponse)
+def quote_replica_total(request: ReplicaTotalQuoteRequest, db: BusinessDbDep) -> dict[str, object]:
+    """按服务端源片时长、人物、付费账户与本次发起键签发总报价，不创建任务或预占。"""
+    with db.write() as (conn, actor):
+        require_not_auditor(
+            conn,
+            actor=actor,
+            action="replica_pipeline.quote",
+            entity_type="viral_video",
+            entity_id=request.video_id,
+        )
+        try:
+            rp.require_pipeline_enabled(conn)
+            if request.project_id is not None:
+                if (
+                    conn.execute(
+                        "SELECT id FROM projects WHERE id=%s AND owner_user_id=%s",
+                        (request.project_id, actor.id),
+                    ).fetchone()
+                    is None
+                ):
+                    raise rp.ReplicaPipelineError(404, "PROJECT_NOT_FOUND", "项目不存在或不可用。")
+                duration = rp.require_output_duration(
+                    _upload_duration_ms(conn, actor, request.project_id, request.video_id)
+                )
+            else:
+                duration = _catalog_duration(conn, actor, request)
+            return issue_total(conn, actor.id, request, duration)
+        except rp.ReplicaPipelineError as exc:
+            raise HTTPException(
+                exc.status_code, detail={"code": exc.code, "message": exc.message}
+            ) from exc
+
+
 @router.post("/replica-pipelines", status_code=202)
 def initiate_replica_pipeline(
     request: ReplicaPipelineInitiateRequest,
     db: BusinessDbDep,
 ) -> dict[str, object]:
     """发起全自动复刻（幂等受理；人物预检在收费拆解前）."""
-    from fastapi import HTTPException
-
     with db.write() as (conn, actor):
         require_not_auditor(
             conn,
@@ -116,13 +177,12 @@ def initiate_replica_pipeline(
                     "message": "请先确认预处理费用说明。",
                 },
             )
-        try:
-            rp.require_pipeline_enabled(conn)
-        except rp.ReplicaPipelineError as exc:
-            raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message})
-        request_hash = hashlib.sha256(
-            f"{request.platform}|{request.video_id}|{request.character_version_id}".encode()
-        ).hexdigest()
+        source = ReplicaTotalQuoteRequest(
+            platform=request.platform,
+            video_id=request.video_id,
+            character_version_id=request.character_version_id,
+            idempotency_key=request.idempotency_key,
+        )
         try:
             result = rp.enqueue_replica_pipeline(
                 conn,
@@ -131,28 +191,20 @@ def initiate_replica_pipeline(
                 video_id=request.video_id,
                 character_version_id=request.character_version_id,
                 idempotency_key=request.idempotency_key,
-                request_hash=request_hash,
+                request_hash=request_hash(source, request),
             )
         except rp.ReplicaPipelineError as exc:
             raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message})
-        if result["replay"] is False:
-            # 新任务与项目仍未提交。先核对源片和长档价目，失败时整笔回滚，
-            # 避免启动收费拆解/首帧；同键重放不受当前目录或价目修改影响。
-            video = get_viral_video(conn, platform=request.platform, video_id=request.video_id)
-            if video is not None:
-                video = apply_customer_resolution(conn, video, user_id=actor.id)
-            try:
-                duration = rp.require_output_duration(None if video is None else video.duration_ms)
-            except rp.ReplicaPipelineError as exc:
-                raise HTTPException(
-                    exc.status_code, detail={"code": exc.code, "message": exc.message}
-                ) from exc
-            if duration > 15:
-                from app.generation import generation_price_quote
-
-                generation_price_quote(
-                    conn, resolution="768P", duration_seconds=duration, quantity=1, user_id=actor.id
-                )
+        if result["replay"]:
+            return result
+        try:
+            rp.require_pipeline_enabled(conn)
+            duration = _catalog_duration(conn, actor, source)
+            accept_total(conn, actor.id, source, duration, request, str(result["id"]))
+        except rp.ReplicaPipelineError as exc:
+            raise HTTPException(
+                exc.status_code, detail={"code": exc.code, "message": exc.message}
+            ) from exc
         # 人物可用性校验（评审 B-r3#1：复用既有人物域判定，而非自造 SQL）：
         # enqueue 已在**同一事务**建好项目，用项目上下文跑权威校验——
         # 发布快照/参考图/授权凭据不满足时抛 HTTPException，事务整体回滚
@@ -161,15 +213,12 @@ def initiate_replica_pipeline(
             list_available_project_character_versions,
         )
 
-        try:
-            options = list_available_project_character_versions(
-                conn,
-                actor=actor,
-                project_id=str(result["projectId"]),
-                character_version_id=request.character_version_id,
-            )
-        except HTTPException:
-            raise
+        options = list_available_project_character_versions(
+            conn,
+            actor=actor,
+            project_id=str(result["projectId"]),
+            character_version_id=request.character_version_id,
+        )
         if not options:
             raise HTTPException(
                 422,
@@ -186,10 +235,6 @@ def initiate_uploaded_replica_pipeline(
     request: UploadedReplicaPipelineRequest, db: BusinessDbDep
 ) -> dict[str, object]:
     """已上传来源直接接自动编排；不新建项目、不再次下载或上传原片。"""
-    from fastapi import HTTPException
-
-    from app.analysis_routes import CreateAnalysisRequest, validate_analysis_enqueue
-    from app.generation import generation_price_quote
     from app.project_character_selection import list_available_project_character_versions
 
     with db.write() as (conn, actor):
@@ -208,10 +253,13 @@ def initiate_uploaded_replica_pipeline(
                     "message": "请先确认预处理费用说明。",
                 },
             )
-        request_hash = hashlib.sha256(
-            f"upload|{request.project_id}|{request.source_asset_id}|"
-            f"{request.character_version_id}".encode()
-        ).hexdigest()
+        source = ReplicaTotalQuoteRequest(
+            platform="upload",
+            project_id=request.project_id,
+            video_id=request.source_asset_id,
+            character_version_id=request.character_version_id,
+            idempotency_key=request.idempotency_key,
+        )
         try:
             result = rp.enqueue_replica_pipeline(
                 conn,
@@ -220,32 +268,17 @@ def initiate_uploaded_replica_pipeline(
                 video_id=request.source_asset_id,
                 character_version_id=request.character_version_id,
                 idempotency_key=request.idempotency_key,
-                request_hash=request_hash,
+                request_hash=request_hash(source, request),
                 existing_project_id=request.project_id,
                 source_asset_id=request.source_asset_id,
             )
             if result["replay"] is False:
                 rp.require_pipeline_enabled(conn)
-                # 复用分析域的归属、视频类型和完成上传校验；时长只信服务端实测值。
-                _asset, measured_duration = validate_analysis_enqueue(
-                    conn,
-                    actor=actor,
-                    project_id=request.project_id,
-                    request=CreateAnalysisRequest(asset_id=request.source_asset_id),
+                measured_ms = _upload_duration_ms(
+                    conn, actor, request.project_id, request.source_asset_id
                 )
-                if not math.isfinite(measured_duration):
-                    raise rp.ReplicaPipelineError(
-                        422, "ANALYSIS_DURATION_UNAVAILABLE", "视频时长不可用，请重新上传。"
-                    )
-                duration = rp.require_output_duration(measured_duration * 1000)
-                if duration > 15:
-                    generation_price_quote(
-                        conn,
-                        resolution="768P",
-                        duration_seconds=duration,
-                        quantity=1,
-                        user_id=actor.id,
-                    )
+                duration = rp.require_output_duration(measured_ms)
+                accept_total(conn, actor.id, source, duration, request, str(result["id"]))
                 if not list_available_project_character_versions(
                     conn,
                     actor=actor,
@@ -262,7 +295,7 @@ def initiate_uploaded_replica_pipeline(
                 conn.execute(
                     "UPDATE replica_pipeline_tasks SET stage_detail = stage_detail || %s::jsonb "
                     "WHERE id = %s",
-                    (json.dumps({"sourceDurationMs": measured_duration * 1000}), result["id"]),
+                    (json.dumps({"sourceDurationMs": measured_ms}), result["id"]),
                 )
         except rp.ReplicaPipelineError as exc:
             raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message})
@@ -313,8 +346,6 @@ def quote_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, obj
 
     方案 §4.1：确认必须携带**当前有效**报价凭证；确认卡过期重核价走本端点。
     """
-    from fastapi import HTTPException
-
     expired_now = False
     with db.write() as (conn, actor):
         row = conn.execute(
@@ -449,8 +480,17 @@ def find_active_replica_pipeline(
     video_id: str,
     conn: ReadDatabase,
     actor: ShortAuthUser,
+    attempt_key: Annotated[str | None, Query(min_length=8, max_length=128)] = None,
 ) -> dict[str, object]:
     """恢复当前视频的未完成任务或上一次可从原项目接手的首帧失败。"""
+    if attempt_key is not None:
+        # 提交已受理但响应丢失时，终态任务也应按同一幂等键找回。
+        attempt = conn.execute(
+            "SELECT id FROM replica_pipeline_tasks WHERE owner_user_id=%s AND platform=%s "
+            "AND video_id=%s AND idempotency_key=%s",
+            (actor.id, platform, video_id, f"{actor.id}:{attempt_key}"),
+        ).fetchone()
+        return {"pipelineId": str(attempt["id"]) if attempt else None}
     row = conn.execute(
         """WITH source_attempts AS (
                SELECT id, status, stage, created_at FROM replica_pipeline_tasks
@@ -489,8 +529,6 @@ def read_replica_pipeline(
     pipeline_id: str, conn: ReadDatabase, actor: ShortAuthUser
 ) -> dict[str, object]:
     """状态查询（owner 本人）：阶段/报价/产物断点/失败原因."""
-    from fastapi import HTTPException
-
     row = conn.execute(
         "SELECT * FROM replica_pipeline_tasks WHERE id = %s AND owner_user_id = %s",
         (pipeline_id, actor.id),
@@ -501,7 +539,8 @@ def read_replica_pipeline(
         )
     from app.replica_pipeline_stages import _stage_detail  # noqa: PLC0415
 
-    detail = _stage_detail(row)
+    detail = dict(_stage_detail(row))
+    total_confirmed = detail.pop("totalAuthorization", None) is not None
     payload: dict[str, object] = {
         "id": str(row["id"]),
         "projectId": str(row["project_id"]),
@@ -512,7 +551,13 @@ def read_replica_pipeline(
         "createdAt": str(row["created_at"]),
         "awaitingSince": None if row["awaiting_since"] is None else str(row["awaiting_since"]),
         "stageDetail": detail,
+        "totalQuoteConfirmed": total_confirmed,
     }
+    if total_confirmed:
+        payload["acceptedAttempt"] = {
+            "key": str(row["idempotency_key"]).removeprefix(f"{actor.id}:"),
+            "characterVersionId": str(row["character_version_id"]),
+        }
     if detail.get("promptVersionId"):
         payload["promptVersionId"] = detail.get("promptVersionId")
     first_frame = detail.get("firstFrame")
@@ -623,8 +668,6 @@ def confirm_replica_pipeline(
     pipeline_id: str, request: ReplicaPipelineConfirmRequest, db: BusinessDbDep
 ) -> dict[str, object]:
     """确认并建批次（单一事务：锁序 projects→pipeline→校验→预占）."""
-    from fastapi import HTTPException
-
     with db.write() as (conn, actor):
         require_not_auditor(
             conn,
@@ -652,8 +695,6 @@ def confirm_replica_pipeline(
 
 @router.post("/replica-pipelines/{pipeline_id}/cancel")
 def cancel_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, object]:
-    from fastapi import HTTPException
-
     with db.write() as (conn, actor):
         try:
             return confirm.cancel_pipeline(conn, pipeline_id=pipeline_id, owner_user_id=actor.id)
@@ -665,8 +706,6 @@ def cancel_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, ob
 def regenerate_replica_pipeline(
     pipeline_id: str, request: ReplicaPipelineRegenerateRequest, db: BusinessDbDep
 ) -> dict[str, object]:
-    from fastapi import HTTPException
-
     with db.write() as (conn, actor):
         require_not_auditor(
             conn,
@@ -693,8 +732,6 @@ def regenerate_replica_pipeline(
 
 @router.post("/replica-pipelines/{pipeline_id}/accept-partial")
 def accept_partial_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, object]:
-    from fastapi import HTTPException
-
     with db.write() as (conn, actor):
         try:
             return generation.accept_partial(conn, pipeline_id=pipeline_id, owner_user_id=actor.id)

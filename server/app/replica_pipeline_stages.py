@@ -38,6 +38,7 @@ from app.generation import (
 from app.h3_prompts import opening_frame_requires_alignment
 from app.image_tasks import enqueue_first_frame_task
 from app.project_character_selection import choose_project_character_version
+from app.replica_pipeline_authorization import has_total_authorization, load_total_authorization
 from app.source_frames import confirm_source_frame, enqueue_source_frame_task, latest_version
 from app.storyboard_consistency import storyboard_consistency_issues
 from app.viral_import import ViralImportError, ViralImportRequest, enqueue_viral_import_task
@@ -47,6 +48,13 @@ from app.viral_store import apply_customer_resolution, get_viral_video
 FIRST_FRAME_QUANTITY = 3
 # 首帧模型：与前端默认一致（first_frame_routes.GenerateFirstFramesRequest）。
 _FIRST_FRAME_MODEL = "gpt-image-2"
+
+
+def auto_confirm_authorized_pipeline(conn: BusinessConnection, **kwargs: Any) -> dict[str, object]:
+    """延迟导入避免 confirm 模块复用 ``_stage_detail`` 形成循环导入。"""
+    from app.replica_pipeline_confirm import auto_confirm_authorized_pipeline as confirm_authorized
+
+    return confirm_authorized(conn, **kwargs)
 
 
 @dataclass(frozen=True)
@@ -331,7 +339,6 @@ def _enqueue_source_analysis(
         try:
             if lease.platform == "upload":
                 from app.analysis_routes import CreateAnalysisRequest, validate_analysis_enqueue
-                from app.generation import generation_price_quote
 
                 # 等待和重试期间素材可能变化；只在新付费分析前复查。
                 _asset, duration_seconds = validate_analysis_enqueue(
@@ -341,14 +348,6 @@ def _enqueue_source_analysis(
                     request=CreateAnalysisRequest(asset_id=asset_id),
                 )
                 output_duration = rp.require_output_duration(duration_seconds * 1000)
-                if output_duration > 15:
-                    generation_price_quote(
-                        conn,
-                        resolution="768P",
-                        duration_seconds=output_duration,
-                        quantity=1,
-                        user_id=lease.owner_user_id,
-                    )
                 detail["sourceDurationMs"] = duration_seconds * 1000
             else:
                 duration_ms = _video_duration_ms(
@@ -364,6 +363,24 @@ def _enqueue_source_analysis(
                         422, "ANALYZE_NO_DURATION", "素材时长未知，无法拆解。"
                     )
                 duration_seconds = duration_ms / 1000
+                output_duration = rp.require_output_duration(duration_ms)
+            authorization = load_total_authorization(
+                conn,
+                detail=detail,
+                pipeline_id=lease.id,
+                actor_user_id=lease.owner_user_id,
+                expected_duration_seconds=output_duration,
+            )
+            if authorization is None and lease.platform == "upload" and output_duration > 15:
+                from app.generation import generation_price_quote
+
+                generation_price_quote(
+                    conn,
+                    resolution="768P",
+                    duration_seconds=output_duration,
+                    quantity=1,
+                    user_id=lease.owner_user_id,
+                )
             analysis_task, _created = enqueue_analysis_task(
                 conn,
                 project_id=lease.project_id,
@@ -371,6 +388,9 @@ def _enqueue_source_analysis(
                 created_by_user_id=lease.owner_user_id,
                 duration_seconds=duration_seconds,
                 request_id=analyze_key,
+                pricing_snapshot=(
+                    None if authorization is None else authorization["analysisSnapshot"]
+                ),
             )
         except rp.ReplicaPipelineError as exc:
             conn.execute("ROLLBACK TO SAVEPOINT replica_analysis_enqueue")
@@ -463,6 +483,12 @@ def _stage_poll_analysis(
     review = detail.get("storyboardReview")
     now = datetime.now(UTC)
     if issues:
+        if has_total_authorization(detail):
+            return _failed(
+                "STORYBOARD_REVIEW_REQUIRED",
+                "分镜一致性校验未通过，已停止自动执行，请转手动复核。",
+                retryable=False,
+            )
         started = (
             review.get("startedElapsedSeconds")
             if isinstance(review, dict)
@@ -760,7 +786,14 @@ def _first_frame_candidates(
             # 拆解会用实际媒体时长校正目录估算；新付费首帧前复查，
             # 已有在途候选只观察，不因价目变化重复提交或丢弃产物。
             duration_seconds = _shot_output_duration(conn, detail)
-            if duration_seconds > 15:
+            authorization = load_total_authorization(
+                conn,
+                detail=detail,
+                pipeline_id=lease.id,
+                actor_user_id=lease.owner_user_id,
+                expected_duration_seconds=duration_seconds,
+            )
+            if authorization is None and duration_seconds > 15:
                 from app.generation import generation_price_quote
 
                 generation_price_quote(
@@ -791,6 +824,10 @@ def _first_frame_candidates(
                 character_reference_selection_id=reference_selection_id,
                 idempotency_key=key,
                 shot_card_version_id=shot_version,
+                pricing_snapshot=(
+                    None if authorization is None else authorization["firstFrameSnapshot"]
+                ),
+                pipeline_id=lease.id if authorization is not None else None,
             )
         except rp.ReplicaPipelineError as exc:
             # 确定性业务失败转失败出口（不重试、转手动），而不是让异常穿透
@@ -854,6 +891,11 @@ def _first_frame_candidates(
     first_frame["qualityAvailable"] = quality_available
     if quality_available and chosen_asset_id is None:
         return _failed("FIRST_FRAME_QUALITY_REJECTED", "首帧候选未通过质检，请在原项目查看。")
+    if not quality_available and has_total_authorization(detail):
+        return _failed(
+            "FIRST_FRAME_QUALITY_UNAVAILABLE",
+            "首帧候选缺少可核验的质检证据，已安全停止自动推进。",
+        )
     selection: BusinessRow | None
     if chosen_asset_id is not None:
         selection = confirm_first_frame(
@@ -1026,6 +1068,27 @@ def _stage_compose(
     detail["scriptVersionId"] = script_version_id
     detail["promptVersionId"] = str(prompt_version["id"])
     detail["outputDurationSeconds"] = duration_seconds
+    if has_total_authorization(detail):
+        try:
+            auto_confirm_authorized_pipeline(
+                conn,
+                lease=lease,
+                detail=detail,
+                prompt_version_id=str(prompt_version["id"]),
+                duration_seconds=duration_seconds,
+            )
+        except rp.ReplicaPipelineError as exc:
+            if exc.code == "REPLICA_PIPELINE_DISABLED":
+                raise
+            return _failed(exc.code, exc.message)
+        except HTTPException as exc:
+            code = "REPLICA_AUTHORIZED_GENERATION_FAILED"
+            message = "已授权成片任务未能安全入队。"
+            if isinstance(exc.detail, dict):
+                code = str(exc.detail.get("code") or code)
+                message = str(exc.detail.get("message") or message)
+            return _failed(code, message)
+        return ADVANCED
     _save_stage_detail(conn, lease.id, detail)
     # 进入确认点前冻结授权基准（方案 §4）：档位/时长/名额/金额上限/产物指纹。
     from app.replica_pipeline_confirm import freeze_confirm_quote
@@ -1138,7 +1201,17 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
         return "advanced"
     retry_no = int(row["stage_retry_no"] or 0)
     clear_columns = _STAGE_CLEAR_COLUMNS.get(status, ())
-    if result.retryable and retry_no < rp.MAX_STAGE_RETRIES:
+    current_detail = _stage_detail(row)
+    first_frame_detail = current_detail.get("firstFrame")
+    has_paid_first_frame_attempt = row["first_frame_task_id"] is not None or (
+        isinstance(first_frame_detail, dict)
+        and isinstance(first_frame_detail.get("candidateTaskId"), str)
+    )
+    authorized_paid_retry = has_total_authorization(current_detail) and (
+        status == rp.STATUS_ANALYZING
+        or (status == rp.STATUS_FIRST_FRAMING and has_paid_first_frame_attempt)
+    )
+    if result.retryable and retry_no < rp.MAX_STAGE_RETRIES and not authorized_paid_retry:
         import json as _json
 
         sets = ["stage_retry_no = %s", "updated_at = now()"]
