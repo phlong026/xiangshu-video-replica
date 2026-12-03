@@ -1,20 +1,23 @@
-"""平台培训素材库（123网盘车道）HTTP 契约测试。
+"""平台培训素材库（COS 唯一车道）HTTP 契约测试。
 
 覆盖：管理端 multipart 上传（四组白名单/超限/写契约/标签必填/幂等重放/
 审计员只读）、部分更新（含 tags）与软删、客户只读列表的可见性/类型与标签
 筛选/标签面/分页、防盗链直链签发与下载计数、管理端 direct-link 不计数、
 上传提交时的配置指纹复核（换配置拒绝入库）、CHECK 放宽迁移的带行回滚。
-存储全部走 FakePan123Storage（离线替身），不触网。
+存储全部走 FakeTrainingCosStorage（离线替身），不触网。
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import secrets
+import threading
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.setdefault(
@@ -27,13 +30,14 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pg_test_kit import password_admin_session, require_pg_or_explicit_skip
+from starlette.requests import Request as StarletteRequest
 
 from app.admin_auth_routes import (
     ADMIN_CSRF_HEADER,
     ADMIN_SESSION_HMAC_KEY_ENV,
 )
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool
-from app.pan123_client import Pan123File
+from app.storage import FakeStorageAdapter
 
 DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 DB_NAME = "training_materials_test"
@@ -50,26 +54,42 @@ MP3_BYTES = b"ID3" + b"m" * 64
 PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"p" * 64
 
 
-class FakePan123Storage:
-    """路由用到的最小存储面离线替身（put_file/resolve_direct_link）。"""
-
-    provider = "pan123"
+class FakeTrainingCosStorage(FakeStorageAdapter):
+    """记录培训素材对 COS 的上传与签名，不改变真实适配器契约。"""
 
     def __init__(self) -> None:
-        self._seq = 0
-        self.remote_names: list[str] = []
-        self.links_served = 0
+        super().__init__(provider="cos", bucket="training-test", key_prefix="private")
+        self.uploaded_keys: list[str] = []
+        self.signed_keys: list[str] = []
+        self.upload_barrier: threading.Barrier | None = None
 
-    def put_file(self, remote_name: str, path, *, content_type: str) -> Pan123File:
-        self.remote_names.append(remote_name)
-        self._seq += 1
-        return Pan123File(file_id=self._seq, size=path.stat().st_size)
+    def put_file(self, key: str, path: Path, *, content_type: str):
+        self.uploaded_keys.append(key)
+        if self.upload_barrier is not None:
+            self.upload_barrier.wait(timeout=5)
+        return super().put_file(key, path, content_type=content_type)
 
-    def resolve_direct_link(self, file_id: int, *, ttl_seconds: int = 1800) -> tuple[str, int]:
-        self.links_served += 1
-        expire = int(time.time()) + ttl_seconds
-        url = f"https://cdn.test.invalid/direct/1000/{file_id}/f?auth_key={expire}-r-1-0"
-        return url, expire
+    def create_download_intent(self, key: str, *, expires_in, can_read: bool):
+        self.signed_keys.append(key)
+        return super().create_download_intent(key, expires_in=expires_in, can_read=can_read)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_upload_closes_and_removes_temporary_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app import training_material_routes
+
+    class CancelledUpload:
+        async def read(self, _size: int) -> bytes:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(training_material_routes.tempfile, "tempdir", str(tmp_path))
+    with pytest.raises(asyncio.CancelledError):
+        await training_material_routes._stage_training_upload(  # noqa: SLF001
+            CancelledUpload(), ".mp4"
+        )
+    assert list(tmp_path.iterdir()) == []
 
 
 def _pg_dsn() -> str:
@@ -132,6 +152,10 @@ def route_state(training_materials_dsn: str) -> Iterator[str]:
             "('customer_u', 'customer_u', 'Customer User', 'customer')"
         )
         conn.execute(
+            "INSERT INTO users (id, username, display_name, role, admin_template) "
+            "VALUES ('finance_u', 'finance_u', 'Finance User', 'admin', 'finance')"
+        )
+        conn.execute(
             "INSERT INTO runtime_settings "
             "(id, max_generation_count_per_batch, max_concurrent_h3_tasks, "
             " internal_base_unit_price_fen, min_recharge_fen, recharge_step_fen) "
@@ -144,7 +168,7 @@ def route_state(training_materials_dsn: str) -> Iterator[str]:
 @pytest.fixture()
 def app_under_test(
     route_state: str, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[tuple[FastAPI, FakePan123Storage, dict[str, str]]]:
+) -> Iterator[tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]]]:
     from app import training_material_routes
     from app.activation_code_routes import router as activation_code_router
     from app.admin_auth_routes import router as admin_auth_router
@@ -179,35 +203,86 @@ def app_under_test(
     )
     monkeypatch.delenv("VIDEO_REPLICA_AUTH_MODE", raising=False)
     monkeypatch.delenv("VIDEO_REPLICA_ALLOW_DEV_IDENTITY_HEADER", raising=False)
-    # 网盘车道替身 + 可变的配置指纹（指纹复核用例切换它）。种子 pan123 行
-    # 使「业务提交时读 DB 版本」与注入版本同源（与生产读真实配置一致）。
+    # COS 替身 + 可变配置指纹（指纹复核用例切换它）。种子 COS 行使
+    # 「业务提交时读 DB 版本」与注入版本同源（与生产读真实配置一致）。
     with psycopg.connect(_db_dsn(), autocommit=True) as conn:
         conn.execute(
             "INSERT INTO provider_settings (provider, encrypted_config, "
             "updated_by_user_id, created_at, updated_at) "
-            "VALUES ('pan123', 'seed', 'admin_u', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+            "VALUES ('cos', 'seed', 'admin_u', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
             "ON CONFLICT (provider) DO NOTHING"
         )
         seeded = conn.execute(
-            "SELECT updated_at FROM provider_settings WHERE provider = 'pan123'"
+            "SELECT updated_at FROM provider_settings WHERE provider = 'cos'"
         ).fetchone()
-    fake_storage = FakePan123Storage()
+    fake_cos = FakeTrainingCosStorage()
     version_holder: dict[str, str] = {"version": str(seeded[0])}
     monkeypatch.setattr(
         training_material_routes,
-        "get_training_material_storage",
-        lambda: (fake_storage, version_holder["version"]),
+        "get_training_material_cos_storage",
+        lambda _storage_uri=None: (fake_cos, version_holder["version"]),
     )
-    yield app, fake_storage, version_holder
+    yield app, fake_cos, version_holder
     app.dependency_overrides.clear()
 
 
 @pytest.fixture()
 def client(
-    app_under_test: tuple[FastAPI, FakePan123Storage, dict[str, str]],
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
 ) -> Iterator[TestClient]:
     with TestClient(app_under_test[0]) as test_client:
         yield test_client
+
+
+def test_cos_storage_resolver_reads_settings_and_validates_bucket(
+    route_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from app import training_material_routes
+    from app.db_pg import pg_transaction
+    from app.db_portable import BusinessConnection
+    from app.settings import SettingsRepository
+
+    monkeypatch.setenv(DATABASE_URL_ENV, route_state)
+    monkeypatch.setenv(
+        "VIDEO_REPLICA_SETTINGS_KEY",
+        base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii"),
+    )
+    with pg_transaction() as pg:
+        SettingsRepository(BusinessConnection.postgres(pg)).save_provider_config(
+            "cos",
+            {
+                "access_key_id": "test-access-key",
+                "secret_access_key": "test-secret-key",
+                "bucket": "training-test",
+                "region": "ap-test",
+            },
+            actor_user_id="admin_u",
+        )
+
+    monkeypatch.setattr(
+        training_material_routes,
+        "create_storage_adapter",
+        lambda _config: FakeTrainingCosStorage(),
+    )
+    storage, version = training_material_routes.get_training_material_cos_storage(
+        "cos://training-test/private/training-materials/test/file.mp4"
+    )
+    assert storage.bucket == "training-test"
+    assert version
+
+    with pytest.raises(HTTPException) as mismatch:
+        training_material_routes.get_training_material_cos_storage(
+            "cos://other-bucket/training-materials/test/file.mp4"
+        )
+    assert mismatch.value.status_code == 503
+
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        conn.execute("DELETE FROM provider_settings WHERE provider = 'cos'")
+    with pytest.raises(HTTPException) as missing:
+        training_material_routes.get_training_material_cos_storage()
+    assert missing.value.status_code == 503
 
 
 def _admin_session(client: TestClient, actor: str = "admin_u") -> dict[str, str]:
@@ -246,6 +321,72 @@ def _upload_material(
     )
 
 
+def test_training_upload_rejects_unauthorized_requests_before_multipart_parse(
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2 GiB 表单不得在会话、CSRF 或写权限失败后才被解析。"""
+    app = app_under_test[0]
+    with (
+        TestClient(app) as admin_client,
+        TestClient(app) as finance_client,
+        TestClient(app) as anonymous_client,
+    ):
+        admin_headers = _admin_session(admin_client)
+        finance_headers = _admin_session(finance_client, "finance_u")
+
+        form_calls = 0
+        original_form = StarletteRequest.form
+
+        def counted_form(self: StarletteRequest, *args: object, **kwargs: object):
+            nonlocal form_calls
+            form_calls += 1
+            return original_form(self, *args, **kwargs)
+
+        monkeypatch.setattr(StarletteRequest, "form", counted_form)
+        payload = {
+            "data": {
+                "title": "鉴权前置测试",
+                "tags": '["入门教程"]',
+                "confirm": "true",
+                "reason": "验证上传鉴权顺序",
+            },
+            "files": {"file": ("small.mp4", MP4_BYTES, "video/mp4")},
+            "headers": {IDEMPOTENCY_KEY_HEADER: "pre-body-auth"},
+        }
+
+        without_session = anonymous_client.post("/api/control/training-materials", **payload)
+        assert without_session.status_code == 401
+        assert form_calls == 0
+
+        wrong_csrf_headers = dict(payload["headers"])
+        wrong_csrf_headers[ADMIN_CSRF_HEADER] = "wrong-csrf"
+        wrong_csrf = admin_client.post(
+            "/api/control/training-materials", **{**payload, "headers": wrong_csrf_headers}
+        )
+        assert wrong_csrf.status_code == 403
+        assert wrong_csrf.json()["detail"]["code"] == "ADMIN_CSRF_INVALID"
+        assert form_calls == 0
+
+        finance_request_headers = dict(payload["headers"])
+        finance_request_headers.update(finance_headers)
+        without_permission = finance_client.post(
+            "/api/control/training-materials",
+            **{**payload, "headers": finance_request_headers},
+        )
+        assert without_permission.status_code == 403
+        assert without_permission.json()["detail"]["code"] == "PERMISSION_DENIED"
+        assert form_calls == 0
+
+        valid_headers = dict(payload["headers"])
+        valid_headers.update(admin_headers)
+        accepted = admin_client.post(
+            "/api/control/training-materials", **{**payload, "headers": valid_headers}
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert form_calls == 1
+
+
 def _customer_token(client: TestClient) -> str:
     from app.activation_code_service import compute_code_digest
 
@@ -282,7 +423,7 @@ def _customer_token(client: TestClient) -> str:
 
 def test_admin_upload_validation_idempotency_and_tags(
     client: TestClient,
-    app_under_test: tuple[FastAPI, FakePan123Storage, dict[str, str]],
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     storage = app_under_test[1]
@@ -297,17 +438,19 @@ def test_admin_upload_validation_idempotency_and_tags(
         next(item for item in listing.json()["items"] if item["id"] == material_id)["created_by"]
         == "admin_u"
     )
-    # 远端名唯一（material_id 前缀）且已上报网盘替身。
-    assert len(storage.remote_names) == 1
-    assert storage.remote_names[0].endswith("-新手教学.mp4")
+    # 新上传只写 COS，数据库保存适配器返回的真实 URI。
+    assert len(storage.uploaded_keys) == 1
+    assert storage.uploaded_keys[0].startswith("training-materials/")
+    assert storage.uploaded_keys[0].endswith("/file.mp4")
     with psycopg.connect(_db_dsn(), autocommit=True) as conn:
         row = conn.execute(
-            "SELECT remote_file_id, tags, kind FROM training_materials WHERE id = %s",
+            "SELECT storage_uri, remote_file_id, tags, kind FROM training_materials WHERE id = %s",
             (material_id,),
         ).fetchone()
-        assert int(row[0]) == 1
-        assert list(row[1]) == ["入门教程"]
-        assert row[2] == "video"
+        assert row[0].startswith("cos://training-test/private/training-materials/")
+        assert row[1] is None
+        assert list(row[2]) == ["入门教程"]
+        assert row[3] == "video"
 
     # 四组白名单：audio/image 同样放行（kind 推导）。
     assert (
@@ -366,7 +509,7 @@ def test_admin_upload_validation_idempotency_and_tags(
     # 缺写契约（无 confirm/reason 的裸 multipart）→ 400。
     merged = dict(headers)
     merged[IDEMPOTENCY_KEY_HEADER] = f"key-{uuid.uuid4()}"
-    uploads_before = len(storage.remote_names)
+    uploads_before = len(storage.uploaded_keys)
     assert (
         client.post(
             "/api/control/training-materials",
@@ -376,19 +519,28 @@ def test_admin_upload_validation_idempotency_and_tags(
         ).status_code
         == 400
     )
-    assert len(storage.remote_names) == uploads_before
+    assert len(storage.uploaded_keys) == uploads_before
 
-    # 幂等重放不产生第二行，本次未引用的远端对象必须留下人工清理凭据。
+    # 幂等重放在上传前命中快照，不产生第二次 COS PUT。
     replay_key = f"replay-{uuid.uuid4()}"
     first = _upload_material(client, headers, title="重放用", idempotency_key=replay_key)
     assert first.status_code == 200
-    uploads_before = len(storage.remote_names)
+    uploads_before = len(storage.uploaded_keys)
     caplog.clear()
     second = _upload_material(client, headers, title="重放用", idempotency_key=replay_key)
     assert second.status_code in (200, 201)
     assert second.headers.get("X-Idempotent-Replay") == "true"
-    assert len(storage.remote_names) == uploads_before + 1
-    assert f"orphan remote file file_id={storage._seq}" in caplog.text
+    assert len(storage.uploaded_keys) == uploads_before
+    assert "orphan" not in caplog.text
+    renamed_replay = _upload_material(
+        client,
+        headers,
+        filename=r"C:\临时目录\重命名.mp4",
+        title="重放用",
+        idempotency_key=replay_key,
+    )
+    assert renamed_replay.headers.get("X-Idempotent-Replay") == "true"
+    assert len(storage.uploaded_keys) == uploads_before
     with psycopg.connect(_db_dsn(), autocommit=True) as conn:
         rows = conn.execute(
             "SELECT count(*) FROM training_materials WHERE title = '重放用'"
@@ -404,6 +556,7 @@ def test_admin_upload_validation_idempotency_and_tags(
         idempotency_key=replay_key,
     )
     assert conflict.status_code == 409
+    assert len(storage.uploaded_keys) == uploads_before
     conflict_tags = _upload_material(
         client,
         headers,
@@ -412,6 +565,7 @@ def test_admin_upload_validation_idempotency_and_tags(
         idempotency_key=replay_key,
     )
     assert conflict_tags.status_code == 409
+    assert len(storage.uploaded_keys) == uploads_before
 
     with psycopg.connect(_db_dsn(), autocommit=True) as conn:
         audit = conn.execute(
@@ -422,9 +576,93 @@ def test_admin_upload_validation_idempotency_and_tags(
         assert {row[0] for row in audit} == {"training_material.create"}
 
 
+def test_concurrent_same_idempotency_key_persists_once(
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
+) -> None:
+    app, storage, _version_holder = app_under_test
+    replay_key = f"concurrent-{uuid.uuid4()}"
+    storage.upload_barrier = threading.Barrier(2)
+
+    def upload(test_client: TestClient, headers: dict[str, str], filename: str):
+        return _upload_material(
+            test_client,
+            headers,
+            filename=filename,
+            title="并发幂等",
+            idempotency_key=replay_key,
+        )
+
+    try:
+        with TestClient(app) as first_client, TestClient(app) as second_client:
+            first_headers = _admin_session(first_client)
+            second_headers = _admin_session(second_client)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first_future = executor.submit(
+                    upload, first_client, first_headers, "第一次命名.mp4"
+                )
+                second_future = executor.submit(
+                    upload, second_client, second_headers, r"C:\临时目录\第二次命名.mp4"
+                )
+                first = first_future.result(timeout=15)
+                second = second_future.result(timeout=15)
+    finally:
+        storage.upload_barrier = None
+
+    assert first.status_code in (200, 201), first.text
+    assert second.status_code in (200, 201), second.text
+    assert first.json()["id"] == second.json()["id"]
+    assert "true" in {
+        first.headers.get("X-Idempotent-Replay"),
+        second.headers.get("X-Idempotent-Replay"),
+    }
+    assert len(storage.uploaded_keys) == 2
+    assert storage.uploaded_keys[0] == storage.uploaded_keys[1]
+    assert storage.uploaded_keys[0].endswith("/file.mp4")
+
+    material_id = first.json()["id"]
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        material_count = conn.execute(
+            "SELECT count(*) FROM training_materials WHERE id = %s", (material_id,)
+        ).fetchone()[0]
+        audit_count = conn.execute(
+            "SELECT count(*) FROM audit_logs "
+            "WHERE entity_type = 'training_material' AND entity_id = %s",
+            (material_id,),
+        ).fetchone()[0]
+    assert material_count == 1
+    assert audit_count == 1
+
+
+def test_upload_size_limit_is_exactly_two_gibibytes(
+    client: TestClient,
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import training_material_routes
+
+    storage = app_under_test[1]
+    headers = _admin_session(client)
+    assert training_material_routes.TRAINING_MATERIAL_MAX_BYTES == 2 * 1024 * 1024 * 1024
+
+    # 用缩小后的同一边界算法验证「等于放行、超一字节 413」，避免测试分配 2 GiB。
+    monkeypatch.setattr(training_material_routes, "TRAINING_MATERIAL_MAX_BYTES", len(MP4_BYTES))
+    accepted = _upload_material(client, headers, title="恰好上限")
+    assert accepted.status_code == 200, accepted.text
+    uploads_before = len(storage.uploaded_keys)
+    rejected = _upload_material(client, headers, title="超一字节", content=MP4_BYTES + b"x")
+    assert rejected.status_code == 413, rejected.text
+    assert rejected.json()["detail"]["code"] == "TRAINING_MATERIAL_TOO_LARGE"
+    assert len(storage.uploaded_keys) == uploads_before
+
+    empty = _upload_material(client, headers, title="空文件", content=b"")
+    assert empty.status_code == 422, empty.text
+    assert empty.json()["detail"]["code"] == "TRAINING_MATERIAL_EMPTY"
+    assert len(storage.uploaded_keys) == uploads_before
+
+
 def test_customer_listing_tag_filter_facet_and_direct_link(
     client: TestClient,
-    app_under_test: tuple[FastAPI, FakePan123Storage, dict[str, str]],
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     storage = app_under_test[1]
@@ -493,19 +731,20 @@ def test_customer_listing_tag_filter_facet_and_direct_link(
     address = f"/api/training-materials/{video_id}/download-url"
     assert client.post(address, params={"purpose": "preview"}, headers=auth).status_code == 200
 
-    def signing_failed(file_id: int, *, ttl_seconds: int) -> tuple[str, int]:
+    def signing_failed(key: str, *, expires_in, can_read: bool):
         raise RuntimeError("offline signing fixture")
 
     with monkeypatch.context() as patch:
-        patch.setattr(storage, "resolve_direct_link", signing_failed)
+        patch.setattr(storage, "create_download_intent", signing_failed)
         assert client.post(address, headers=auth).status_code == 503
 
     download = client.post(f"/api/training-materials/{video_id}/download-url", headers=auth)
     assert download.status_code == 200, download.text
     body = download.json()
-    assert "auth_key=" in body["url"]
+    assert "x-storage-provider=cos" in body["url"]
     assert int(body["expires_at"]) > int(time.time())
-    assert storage.links_served == 2
+    assert len(storage.signed_keys) == 2
+    assert all(key.startswith("private/training-materials/") for key in storage.signed_keys)
     after = client.get("/api/control/training-materials", headers=headers).json()
     after_counts = {item["title"]: item["download_count"] for item in after["items"]}
     assert after_counts["封面视频"] == before["封面视频"] + 1
@@ -513,15 +752,79 @@ def test_customer_listing_tag_filter_facet_and_direct_link(
     # 管理端 direct-link：可签（AdminReader 权限）、不递增计数。
     direct = client.get(f"/api/control/training-materials/{video_id}/direct-link", headers=headers)
     assert direct.status_code == 200, direct.text
-    assert "auth_key=" in direct.json()["url"]
+    assert "x-storage-provider=cos" in direct.json()["url"]
     final = client.get("/api/control/training-materials", headers=headers).json()
     final_counts = {item["title"]: item["download_count"] for item in final["items"]}
     assert final_counts["封面视频"] == after_counts["封面视频"]
 
+    # 数据行仍在、对象已被移走时，两端都返回 404，下载计数不增加。
+    missing_id = _upload_material(client, headers, title="对象已移走", tags='["缺文件"]').json()[
+        "id"
+    ]
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        missing_uri = conn.execute(
+            "SELECT storage_uri FROM training_materials WHERE id = %s", (missing_id,)
+        ).fetchone()[0]
+    missing_key = str(missing_uri).split("/", 3)[3]
+    storage.delete_object(missing_key)
+    missing_address = f"/api/training-materials/{missing_id}/download-url"
+    assert client.post(missing_address, headers=auth).status_code == 404
+    assert (
+        client.get(
+            f"/api/control/training-materials/{missing_id}/direct-link", headers=headers
+        ).status_code
+        == 404
+    )
+    missing_row = client.get("/api/control/training-materials", headers=headers).json()
+    missing_count = next(
+        item["download_count"] for item in missing_row["items"] if item["id"] == missing_id
+    )
+    assert missing_count == 0
+
+    # 没有 COS URI 的旧行不属于全新的素材库，不进入列表、标签面或取链。
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        conn.execute(
+            "UPDATE training_materials SET storage_uri = NULL, remote_file_id = 'legacy-file' "
+            "WHERE id = %s",
+            (video_id,),
+        )
+    without_legacy = client.get("/api/training-materials", headers=auth).json()
+    assert {item["title"] for item in without_legacy["items"]} == {"讲义", "对象已移走"}
+    assert "入门教程" not in without_legacy["tag_facet"]
+    assert client.post(address, headers=auth).status_code == 404
+    assert (
+        client.get(
+            f"/api/control/training-materials/{video_id}/direct-link", headers=headers
+        ).status_code
+        == 404
+    )
+    admin_without_legacy = client.get("/api/control/training-materials", headers=headers).json()
+    assert {item["title"] for item in admin_without_legacy["items"]} == {
+        "讲义",
+        "口播音",
+        "对象已移走",
+    }
+    write_headers = dict(headers)
+    write_headers[IDEMPOTENCY_KEY_HEADER] = f"key-{uuid.uuid4()}"
+    legacy_patch = client.patch(
+        f"/api/control/training-materials/{video_id}",
+        json={"confirm": True, "reason": "不应修改旧素材", "title": "旧素材"},
+        headers=write_headers,
+    )
+    assert legacy_patch.status_code == 404
+    write_headers[IDEMPOTENCY_KEY_HEADER] = f"key-{uuid.uuid4()}"
+    legacy_delete = client.request(
+        "DELETE",
+        f"/api/control/training-materials/{video_id}",
+        json={"confirm": True, "reason": "不应删除旧素材"},
+        headers=write_headers,
+    )
+    assert legacy_delete.status_code == 404
+
 
 def test_update_soft_delete_blocks_resign(
     client: TestClient,
-    app_under_test: tuple[FastAPI, FakePan123Storage, dict[str, str]],
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
 ) -> None:
     storage = app_under_test[1]
     headers = _admin_session(client)
@@ -590,18 +893,18 @@ def test_update_soft_delete_blocks_resign(
         ).status_code
         == 404
     )
-    # 软删不回收网盘对象（可恢复口径）：替身里的远端名仍保留。
-    assert storage.remote_names
+    # 软删不回收 COS 对象（可恢复口径）。
+    assert storage.uploaded_keys
 
 
 def test_upload_rejected_when_config_changes_in_flight(
     client: TestClient,
-    app_under_test: tuple[FastAPI, FakePan123Storage, dict[str, str]],
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
 ) -> None:
     """指纹复核：上传期间配置版本变化（换号/换密钥）→ 拒绝入库 + 孤儿日志。"""
     _app, storage, version_holder = app_under_test
     headers = _admin_session(client)
-    uploads_before = len(storage.remote_names)
+    uploads_before = len(storage.uploaded_keys)
 
     ok = _upload_material(client, headers, title="正常入库")
     assert ok.status_code == 200, ok.text
@@ -616,8 +919,8 @@ def test_upload_rejected_when_config_changes_in_flight(
             "SELECT count(*) FROM training_materials WHERE title = '期间换配置'"
         ).fetchone()
         assert rows[0] == 0
-    # 网盘侧留下了无引用文件（唯一远端名），由孤儿日志口径运维清理。
-    assert len(storage.remote_names) == uploads_before + 2
+    # COS 侧留下一个无引用对象，由孤儿日志口径运维清理。
+    assert len(storage.uploaded_keys) == uploads_before + 2
 
 
 def test_provider_widen_migration_downgrade_fail_fast(
@@ -636,6 +939,7 @@ def test_provider_widen_migration_downgrade_fail_fast(
     )
     target = "20261102T0900_customer_session_last_seen"
     with psycopg.connect(training_materials_dsn, autocommit=True) as conn:
+        conn.execute("TRUNCATE training_materials CASCADE")
         conn.execute(
             "INSERT INTO provider_settings (provider, encrypted_config, updated_by_user_id) "
             "VALUES ('yuanbao', 'x', 'admin_u'), ('pan123', 'x', 'admin_u') "

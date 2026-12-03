@@ -582,17 +582,21 @@ async def test_failed_upload_removes_temporary_file(monkeypatch, tmp_path, fail_
     from app import training_material_routes as routes
 
     monkeypatch.setattr(routes.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(routes, "_completed_create_replay", lambda *_args: None)
+    reached = []
 
     class Storage:
         def put_file(self, *args, **kwargs):
+            reached.append("upload")
             raise RuntimeError("upload unavailable")
 
     def resolve():
+        reached.append("resolve")
         if fail_at == "resolve":
             raise HTTPException(status_code=503)
         return Storage(), "v1"
 
-    monkeypatch.setattr(routes, "get_training_material_storage", resolve)
+    monkeypatch.setattr(routes, "get_training_material_cos_storage", resolve)
     upload = UploadFile(
         file=io.BytesIO(b"test video"),
         filename="test.mp4",
@@ -618,6 +622,7 @@ async def test_failed_upload_removes_temporary_file(monkeypatch, tmp_path, fail_
             reason="测试",
         )
     assert caught.value.status_code == 503
+    assert reached[-1] == fail_at
     assert list(tmp_path.iterdir()) == []
 
 

@@ -65,7 +65,131 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # recharge_orders.closed_at 与 CLOSED 扫描部分索引，链尾随之前移。
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
-HEAD_REVISION = "20261125T1500_billing_review"
+HEAD_REVISION = "20261203T1000_training_material_cos"
+
+
+def test_training_material_cos_locator_migration_and_lossless_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """COS-only rows require a locator and prevent a lossy old-app rollback."""
+    from alembic import command
+    from sqlalchemy.exc import DBAPIError
+
+    monkeypatch.delenv("VIDEO_REPLICA_DATABASE_URL", raising=False)
+    previous = "20261125T1500_billing_review"
+    revision = "20261203T1000_training_material_cos"
+    dsn = _rehearsal_dsn()
+    _drop_database("t06_migrate_test")
+    with psycopg.connect(_admin_dsn(), autocommit=True) as conn:
+        conn.execute('CREATE DATABASE "t06_migrate_test"')
+    config = _alembic_config(dsn.replace("postgresql://", "postgresql+psycopg://"))
+    try:
+        command.upgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO training_materials "
+                "(id,title,description,kind,object_key,remote_file_id,content_type,file_suffix,"
+                "size_bytes,sha256,tags,created_by_user_id) VALUES "
+                "('legacy-pan','历史资料','','doc','training-materials/legacy/guide.pdf','12345',"
+                "'application/pdf','.pdf',12,%s,'[]'::jsonb,'admin')",
+                ("1" * 64,),
+            )
+        command.upgrade(config, revision)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            columns = {
+                row[0]: row[1]
+                for row in conn.execute(
+                    "SELECT column_name, is_nullable FROM information_schema.columns "
+                    "WHERE table_name = 'training_materials' "
+                    "AND column_name IN ('remote_file_id', 'storage_uri')"
+                )
+            }
+            assert columns == {"remote_file_id": "YES", "storage_uri": "YES"}
+            locator_check = conn.execute(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_training_materials_storage_locator'"
+            ).fetchone()
+            assert locator_check is not None
+            assert "remote_file_id IS NOT NULL" in locator_check[0]
+            assert "storage_uri IS NOT NULL" in locator_check[0]
+            assert conn.execute(
+                "SELECT remote_file_id, storage_uri FROM training_materials WHERE id = 'legacy-pan'"
+            ).fetchone() == ("12345", None)
+
+            base_values = (
+                "培训资料",
+                "",
+                "doc",
+                "training-materials/cos-only/guide.pdf",
+                "application/pdf",
+                ".pdf",
+                12,
+                "0" * 64,
+                "[]",
+                "admin",
+            )
+            conn.execute(
+                "INSERT INTO training_materials "
+                "(id,title,description,kind,object_key,remote_file_id,storage_uri,content_type,"
+                "file_suffix,size_bytes,sha256,tags,created_by_user_id) "
+                "VALUES ('cos-only',%s,%s,%s,%s,NULL,'cos://bucket/training-materials/cos-only/guide.pdf',"
+                "%s,%s,%s,%s,%s::jsonb,%s)",
+                base_values,
+            )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(
+                    "INSERT INTO training_materials "
+                    "(id,title,description,kind,object_key,remote_file_id,storage_uri,content_type,"
+                    "file_suffix,size_bytes,sha256,tags,created_by_user_id) "
+                    "VALUES ('missing-locator',%s,%s,%s,%s,NULL,NULL,%s,%s,%s,%s,%s::jsonb,%s)",
+                    base_values,
+                )
+            for material_id, storage_uri in (
+                ("empty-bucket", "cos:///guide.pdf"),
+                ("slash-bucket", "cos:////guide.pdf"),
+                ("empty-key", "cos://bucket/"),
+            ):
+                with pytest.raises(psycopg.errors.CheckViolation):
+                    conn.execute(
+                        "INSERT INTO training_materials "
+                        "(id,title,description,kind,object_key,remote_file_id,storage_uri,"
+                        "content_type,file_suffix,size_bytes,sha256,tags,created_by_user_id) "
+                        "VALUES (%s,%s,%s,%s,%s,NULL,%s,%s,%s,%s,%s,%s::jsonb,%s)",
+                        (material_id, *base_values[:4], storage_uri, *base_values[4:]),
+                    )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(
+                    "INSERT INTO training_materials "
+                    "(id,title,description,kind,object_key,remote_file_id,storage_uri,content_type,"
+                    "file_suffix,size_bytes,sha256,tags,created_by_user_id) "
+                    "VALUES ('two-locators',%s,%s,%s,%s,'12345',"
+                    "'cos://bucket/training-materials/two-locators/guide.pdf',"
+                    "%s,%s,%s,%s,%s::jsonb,%s)",
+                    base_values,
+                )
+
+        with pytest.raises(DBAPIError, match="COS-only training materials exist"):
+            command.downgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (revision,)
+            assert conn.execute(
+                "SELECT storage_uri FROM training_materials WHERE id = 'cos-only'"
+            ).fetchone() == ("cos://bucket/training-materials/cos-only/guide.pdf",)
+            conn.execute("DELETE FROM training_materials WHERE id = 'cos-only'")
+
+        command.downgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (previous,)
+            assert conn.execute(
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_name = 'training_materials' AND column_name = 'storage_uri'"
+            ).fetchone() == (0,)
+            assert conn.execute(
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'training_materials' AND column_name = 'remote_file_id'"
+            ).fetchone() == ("NO",)
+    finally:
+        _drop_database("t06_migrate_test")
 
 
 def test_billing_review_migration_preserves_saved_evidence(monkeypatch: pytest.MonkeyPatch) -> None:

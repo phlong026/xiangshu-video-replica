@@ -108,7 +108,8 @@ type ProviderFormSpec = {
 // COS 区域固定为上海，界面不再显示 Region 输入框。
 const COS_REGION = "ap-shanghai";
 
-const PROVIDER_FORMS: Record<ProviderName, ProviderFormSpec> = {
+type SettingsFormProvider = Exclude<ProviderName, "pan123">;
+const PROVIDER_FORMS: Record<SettingsFormProvider, ProviderFormSpec> = {
   metaso: {
     title: "视频生成",
     fields: [{ name: "api_key", label: "API Key", secret: true }],
@@ -147,7 +148,7 @@ const PROVIDER_FORMS: Record<ProviderName, ProviderFormSpec> = {
   },
   cos: {
     title: "腾讯云存储",
-    note: "区域固定为上海 · 测试连接会在七个业务目录分别创建、校验并删除临时对象，包含爆款封面和视频",
+    note: "区域固定为上海 · 人物图片、参考视频、首帧、成片与培训素材统一存储；测试连接会在业务目录创建、校验并删除临时对象",
     fields: [
       { name: "access_key_id", label: "SecretId", secret: true },
       { name: "secret_access_key", label: "SecretKey", secret: true },
@@ -224,20 +225,9 @@ const PROVIDER_FORMS: Record<ProviderName, ProviderFormSpec> = {
       { name: "agent_id", label: "会话 ID（浏览器地址栏 /chat/ 后一段）" },
     ],
   },
-  pan123: {
-    title: "培训素材存储",
-    note: "工作台素材库（培训视频与文档）的存储通道。上传后素材一经入库即绑定当前网盘账号，不支持更换；测试连接会上传一个临时探针文件，校验上传、直链防盗链签名与清理全链路。",
-    fields: [
-      { name: "client_id", label: "Client ID" },
-      { name: "client_secret", label: "Client Secret", secret: true },
-      { name: "uid", label: "直链鉴权 UID" },
-      { name: "sign_secret", label: "直链鉴权密钥", secret: true },
-      { name: "folder_id", label: "素材文件夹 ID" },
-    ],
-  },
 };
 
-const PROVIDER_ORDER: ProviderName[] = [
+const PROVIDER_ORDER: SettingsFormProvider[] = [
   "metaso",
   "apilio",
   "cos",
@@ -248,7 +238,6 @@ const PROVIDER_ORDER: ProviderName[] = [
   "douyidou",
   "yuanbao",
   "ses",
-  "pan123",
 ];
 
 export function SettingsPanel(props: SettingsPanelProps) {
@@ -463,7 +452,7 @@ function ProviderForm({
   onTest,
   onPaidTest,
 }: {
-  provider: ProviderName;
+  provider: SettingsFormProvider;
   readOnly: boolean;
   settings: ProviderSettings;
   onSave: (

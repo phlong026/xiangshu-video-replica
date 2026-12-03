@@ -242,6 +242,8 @@ describe("SettingsPanel", () => {
 
     const cos = providerCard(container, "cos");
     expect(cos.getByLabelText("Bucket")).toHaveValue("bucket-1");
+    expect(cos.getByText(/培训素材/)).toBeInTheDocument();
+    expect(container.querySelector('[data-provider="pan123"]')).toBeNull();
 
     const hifly = providerCard(container, "hifly");
     expect(hifly.getByText("数字人口播")).toBeInTheDocument();
