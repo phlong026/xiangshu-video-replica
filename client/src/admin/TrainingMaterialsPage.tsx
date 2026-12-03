@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   deleteTrainingMaterial,
   fetchTrainingMaterialDirectLink,
@@ -6,8 +6,9 @@ import {
   type TrainingMaterialItem,
   type TrainingMaterialKind,
   updateTrainingMaterial,
-  uploadTrainingMaterial,
 } from "../api.admin";
+import { TrainingMaterialUploadDialog } from "./TrainingMaterialUploadDialog";
+import { parseTagInput } from "./trainingMaterialForm";
 import { ConfirmDialog } from "./ui/ConfirmDialog";
 import { ListPage } from "./ui/ListPage";
 import { Pagination } from "./ui/Pagination";
@@ -23,7 +24,6 @@ import { formatDateTime } from "./ui/vocabulary";
  * 直链（30 分钟时效）。kind 由文件类型推导，上传侧不提供手填，避免栏目错位。
  */
 const PAGE_SIZE = 20;
-const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024;
 
 const KIND_TABS: Array<{ id: "" | TrainingMaterialKind; label: string }> = [
   { id: "", label: "全部" },
@@ -33,47 +33,6 @@ const KIND_TABS: Array<{ id: "" | TrainingMaterialKind; label: string }> = [
   { id: "doc", label: "文档" },
 ];
 
-/** 后端白名单的 (后缀, content-type) 对；与 TRAINING_UPLOADS 一一对应。 */
-const ALLOWED_UPLOAD_TYPES = new Set([
-  "video/mp4",
-  "video/quicktime",
-  "video/webm",
-  "audio/mpeg",
-  "audio/mp4",
-  "audio/wav",
-  "image/jpeg",
-  "image/png",
-  "image/gif",
-  "image/webp",
-  "application/pdf",
-  "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.ms-excel",
-  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  "application/vnd.ms-powerpoint",
-  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-]);
-const ALLOWED_SUFFIXES = new Set([
-  ".mp4",
-  ".mov",
-  ".webm",
-  ".mp3",
-  ".m4a",
-  ".wav",
-  ".jpg",
-  ".jpeg",
-  ".png",
-  ".gif",
-  ".webp",
-  ".pdf",
-  ".docx",
-  ".doc",
-  ".xlsx",
-  ".xls",
-  ".pptx",
-  ".ppt",
-]);
-
 function formatSizeMb(sizeBytes: number): string {
   const mb = sizeBytes / (1024 * 1024);
   return mb >= 1
@@ -81,59 +40,12 @@ function formatSizeMb(sizeBytes: number): string {
     : `${(sizeBytes / 1024).toFixed(1)} KB`;
 }
 
-function fileKindLabel(file: File): string {
-  const type = file.type;
-  if (type.startsWith("video/")) return "视频";
-  if (type.startsWith("audio/")) return "音频";
-  if (type.startsWith("image/")) return "图片";
-  return "文档";
-}
-
-function uploadFileError(file: File): string {
-  const suffix = file.name.slice(file.name.lastIndexOf(".")).toLowerCase();
-  if (!ALLOWED_SUFFIXES.has(suffix) || !ALLOWED_UPLOAD_TYPES.has(file.type)) {
-    return "仅支持视频（mp4/mov/webm）、音频（mp3/m4a/wav）、图片（jpg/png/gif/webp）与文档（pdf/docx/doc/xlsx/xls/pptx/ppt），后缀与类型需匹配。";
-  }
-  if (file.size > MAX_UPLOAD_BYTES) {
-    return "文件超过 2 GiB 上限。";
-  }
-  return "";
-}
-
-/** 表单输入的标签串 → 数组：逗号/顿号/换行分隔，strip、去空、保序去重。 */
-function parseTagInput(raw: string): string[] {
-  const seen: string[] = [];
-  for (const piece of raw.split(/[,，、\n]/)) {
-    const tag = piece.trim().replace(/\s+/g, " ");
-    if (tag && !seen.includes(tag)) seen.push(tag);
-  }
-  return seen;
-}
-
-type UploadDraft = {
-  file: File | null;
-  title: string;
-  description: string;
-  tagsInput: string;
-  sortOrder: number;
-  visible: boolean;
-};
-
 type EditDraft = {
   item: TrainingMaterialItem;
   title: string;
   description: string;
   tagsInput: string;
   sortOrder: number;
-};
-
-const EMPTY_UPLOAD: UploadDraft = {
-  file: null,
-  title: "",
-  description: "",
-  tagsInput: "",
-  sortOrder: 0,
-  visible: true,
 };
 
 export function TrainingMaterialsPage({
@@ -152,15 +64,11 @@ export function TrainingMaterialsPage({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [uploadDraft, setUploadDraft] = useState<UploadDraft>(EMPTY_UPLOAD);
-  const [uploadPercent, setUploadPercent] = useState(-1);
-  const [uploadKey, setUploadKey] = useState("");
   const [editing, setEditing] = useState<EditDraft | null>(null);
   const [editKey, setEditKey] = useState("");
   const [pendingDelete, setPendingDelete] =
     useState<TrainingMaterialItem | null>(null);
   const [saving, setSaving] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -186,59 +94,6 @@ export function TrainingMaterialsPage({
   useEffect(() => {
     void load();
   }, [load]);
-
-  function openUpload() {
-    setUploadDraft(EMPTY_UPLOAD);
-    setUploadPercent(-1);
-    // 每次打开都换幂等键：上传失败后的「重试」必须沿用同一键才能安全去重，
-    // 而重新开始的上传（重新选文件/改标题）用新键。
-    setUploadKey(`tm-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-    setUploadOpen(true);
-  }
-
-  async function submitUpload(reason: string) {
-    const file = uploadDraft.file;
-    if (!file) {
-      setError("请先选择文件。");
-      return;
-    }
-    const fileProblem = uploadFileError(file);
-    if (fileProblem) {
-      setError(fileProblem);
-      return;
-    }
-    const tags = parseTagInput(uploadDraft.tagsInput);
-    if (tags.length < 1) {
-      setError("请至少填写 1 个标签（逗号分隔，用于客户侧分类筛选）。");
-      return;
-    }
-    setSaving(true);
-    setError("");
-    setUploadPercent(0);
-    try {
-      await uploadTrainingMaterial({
-        file,
-        title: uploadDraft.title.trim(),
-        description: uploadDraft.description.trim(),
-        tags,
-        sortOrder: uploadDraft.sortOrder,
-        visible: uploadDraft.visible,
-        reason,
-        idempotencyKey: uploadKey,
-        onProgress: setUploadPercent,
-      });
-      setNotice(`「${uploadDraft.title.trim() || file.name}」已上传。`);
-      setUploadOpen(false);
-      setUploadDraft(EMPTY_UPLOAD);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      await load();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "上传培训素材失败");
-    } finally {
-      setSaving(false);
-      setUploadPercent(-1);
-    }
-  }
 
   function openEdit(item: TrainingMaterialItem) {
     setEditing({
@@ -398,11 +253,11 @@ export function TrainingMaterialsPage({
                 type="search"
                 value={search}
               />
-              {!readOnly && !uploadOpen && editing === null ? (
+              {!readOnly && editing === null ? (
                 <button
                   className="admin-training-upload"
                   type="button"
-                  onClick={openUpload}
+                  onClick={() => setUploadOpen(true)}
                 >
                   上传素材
                 </button>
@@ -523,119 +378,21 @@ export function TrainingMaterialsPage({
           ))}
         </ul>
       </ListPage>
-      <ConfirmDialog
-        open={uploadOpen}
-        title="上传培训素材"
-        confirmLabel="确认上传"
-        description="上传后立即对客户可见（可先取消勾选「立即上架」转为草稿）。
-          重试沿用同一幂等键，不会重复入库。"
-        busy={saving}
-        error={error}
-        level="reason"
-        onClose={() => !saving && setUploadOpen(false)}
-        onConfirm={(reason) => void submitUpload(reason)}
-      >
-        <label>
-          文件（视频/音频/图片/文档，≤2 GiB）
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".mp4,.mov,.webm,.mp3,.m4a,.wav,.jpg,.jpeg,.png,.gif,.webp,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt"
-            disabled={saving}
-            onChange={(event) => {
-              const file = event.target.files?.[0] ?? null;
-              if (file && !uploadDraft.title.trim()) {
-                setUploadDraft((draft) => ({
-                  ...draft,
-                  file,
-                  title:
-                    draft.title.trim() || file.name.replace(/\.[^.]+$/, ""),
-                }));
-                return;
-              }
-              setUploadDraft({ ...uploadDraft, file });
-            }}
-          />
-          {uploadDraft.file ? (
-            <p className="admin-hint">
-              {uploadDraft.file.name} · {fileKindLabel(uploadDraft.file)} ·{" "}
-              {uploadFileError(uploadDraft.file) || "文件校验通过"}
-            </p>
-          ) : null}
-        </label>
-        <label>
-          标题（≤120 字）
-          <input
-            value={uploadDraft.title}
-            onChange={(event) =>
-              setUploadDraft({ ...uploadDraft, title: event.target.value })
-            }
-            maxLength={120}
-            placeholder="如：三步完成爆款复刻"
-          />
-        </label>
-        <label>
-          标签（必填 1-5 个，逗号/顿号分隔；客户按标签筛选）
-          <input
-            value={uploadDraft.tagsInput}
-            onChange={(event) =>
-              setUploadDraft({ ...uploadDraft, tagsInput: event.target.value })
-            }
-            list="training-tag-options"
-            placeholder="如：入门教程,剪映技巧"
-          />
-          <datalist id="training-tag-options">
-            {tagFacet.map((tag) => (
-              <option key={tag} value={tag} />
-            ))}
-          </datalist>
-        </label>
-        <label>
-          说明（≤1000 字，客户在素材卡片上可见）
-          <textarea
-            value={uploadDraft.description}
-            onChange={(event) =>
-              setUploadDraft({
-                ...uploadDraft,
-                description: event.target.value,
-              })
-            }
-            rows={3}
-            maxLength={1000}
-          />
-        </label>
-        <label>
-          排序权重（数字越大越靠前）
-          <input
-            type="number"
-            value={uploadDraft.sortOrder}
-            onChange={(event) =>
-              setUploadDraft({
-                ...uploadDraft,
-                sortOrder: Number(event.target.value) || 0,
-              })
-            }
-          />
-        </label>
-        <label className="admin-dialog__ack">
-          <input
-            type="checkbox"
-            checked={uploadDraft.visible}
-            onChange={(event) =>
-              setUploadDraft({ ...uploadDraft, visible: event.target.checked })
-            }
-          />
-          立即上架（客户可见）
-        </label>
-        {uploadPercent >= 0 ? (
-          <progress
-            aria-label="上传进度"
-            max={100}
-            value={uploadPercent}
-            style={{ width: "100%" }}
-          />
-        ) : null}
-      </ConfirmDialog>
+      {uploadOpen && !readOnly ? (
+        <TrainingMaterialUploadDialog
+          tagOptions={tagFacet}
+          onClose={() => setUploadOpen(false)}
+          onUploaded={(title, visible) => {
+            setUploadOpen(false);
+            setNotice(
+              visible
+                ? `「${title}」已上传并上架。`
+                : `「${title}」已保存为草稿。`,
+            );
+            void load();
+          }}
+        />
+      ) : null}
       {editing !== null ? (
         <ConfirmDialog
           open

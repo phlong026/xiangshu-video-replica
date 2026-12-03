@@ -1981,8 +1981,11 @@ export function uploadTrainingMaterial(input: {
     const sessionActivity = trainingUploadSessionActivity(csrf);
     request.upload.onprogress = (event) => {
       sessionActivity.noteProgress(event.loaded);
-      if (event.lengthComputable) {
-        input.onProgress?.(Math.round((event.loaded / event.total) * 100));
+      if (event.lengthComputable && event.total > 0) {
+        // 100% 会让界面进入服务端保存阶段，传输中不能提前进位。
+        input.onProgress?.(
+          Math.min(100, Math.floor((event.loaded / event.total) * 100)),
+        );
       }
     };
     request.onload = () => {

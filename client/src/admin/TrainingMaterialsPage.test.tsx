@@ -86,6 +86,66 @@ function stubFetch(
   });
 }
 
+type UploadRequestStub = {
+  withCredentials: boolean;
+  timeout: number;
+  status: number;
+  responseText: string;
+  upload: { onprogress: ((event: ProgressEvent) => void) | null };
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  ontimeout: (() => void) | null;
+  onabort: (() => void) | null;
+  open: ReturnType<typeof vi.fn>;
+  setRequestHeader: ReturnType<typeof vi.fn>;
+  send: ReturnType<typeof vi.fn>;
+};
+
+function stubUploadRequests(): UploadRequestStub[] {
+  const requests: UploadRequestStub[] = [];
+  vi.stubGlobal(
+    "XMLHttpRequest",
+    // biome-ignore lint/complexity/useArrowFunction: XMLHttpRequest 替身必须可构造。
+    vi.fn(function () {
+      const request: UploadRequestStub = {
+        withCredentials: false,
+        timeout: 0,
+        status: 201,
+        responseText: JSON.stringify({ id: "tm-new" }),
+        upload: { onprogress: null },
+        onload: null,
+        onerror: null,
+        ontimeout: null,
+        onabort: null,
+        open: vi.fn(),
+        setRequestHeader: vi.fn(),
+        send: vi.fn(),
+      };
+      requests.push(request);
+      return request;
+    }),
+  );
+  return requests;
+}
+
+async function openUploadDialog() {
+  expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "上传素材" }));
+}
+
+function validVideo(name = "教程.mp4") {
+  return new File(["video"], name, { type: "video/mp4" });
+}
+
+function fillRequiredUploadFields() {
+  fireEvent.change(screen.getByLabelText("标签"), {
+    target: { value: "入门教程" },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "操作原因" }), {
+    target: { value: "新增培训资料" },
+  });
+}
+
 it("培训素材页：渲染清单与上下架状态，下架走确认原因提交", async () => {
   const fetchMock = stubFetch({ writes: [] });
   vi.stubGlobal("fetch", fetchMock);
@@ -138,48 +198,194 @@ it("培训素材页：渲染清单与上下架状态，下架走确认原因提�
   });
 });
 
-it("培训素材页：上传弹窗校验白名单与标签必填", async () => {
+it("培训素材页：上传弹窗可通过文件选择器选取文件并自动生成标题", async () => {
   const fetchMock = stubFetch();
   vi.stubGlobal("fetch", fetchMock);
   render(<TrainingMaterialsPage />);
 
-  expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "上传素材" }));
+  await openUploadDialog();
 
-  const file = new File(["x".repeat(8)], "教程.mp4", { type: "video/mp4" });
-  fireEvent.change(screen.getByLabelText(/文件（视频/), {
+  const file = validVideo();
+  fireEvent.change(screen.getByLabelText("选择文件"), {
     target: { files: [file] },
   });
-  // 选文件后标题自动带出文件名（去后缀）。
-  expect(screen.getByLabelText(/标题/)).toHaveValue("教程");
+  expect(screen.getByLabelText("标题")).toHaveValue("教程");
   expect(screen.getByText(/文件校验通过/)).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "上传并上架" }),
+  ).toBeInTheDocument();
+});
 
-  // 白名单外类型：exe → 提示拒绝且不提交。
-  fireEvent.change(screen.getByLabelText(/文件（视频/), {
+it("培训素材页：拖拽单个文件进入上传区时选中该文件", async () => {
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.drop(
+    screen.getByRole("button", { name: /拖拽文件到这里.*选择文件/ }),
+    {
+      dataTransfer: { files: [validVideo("拖拽课程.mp4")] },
+    },
+  );
+  expect(screen.getByLabelText("标题")).toHaveValue("拖拽课程");
+  expect(screen.getByText(/拖拽课程\.mp4/)).toBeInTheDocument();
+});
+
+it("培训素材页：替换文件时保留运营手工填写的标题", async () => {
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  const fileInput = screen.getByLabelText("选择文件");
+  fireEvent.change(fileInput, { target: { files: [validVideo()] } });
+  fireEvent.change(screen.getByLabelText("标题"), {
+    target: { value: "手工课程标题" },
+  });
+  fireEvent.change(fileInput, {
+    target: { files: [validVideo("替换文件.mp4")] },
+  });
+  expect(screen.getByLabelText("标题")).toHaveValue("手工课程标题");
+});
+
+it("培训素材页：白名单外文件提示拒绝且不创建上传请求", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
     target: {
       files: [new File(["mz"], "a.exe", { type: "application/octet-stream" })],
     },
   });
   expect(screen.getByText(/仅支持视频/)).toBeInTheDocument();
+  expect(requests).toHaveLength(0);
+});
 
-  // 标签必填：换回合法文件后，未填标签时提交被客户端拦截。
-  fireEvent.change(screen.getByLabelText(/文件（视频/), {
-    target: { files: [file] },
+it("培训素材页：未填写标签时在提交前拦截", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [validVideo()] },
   });
-  fireEvent.change(screen.getByLabelText(/标题/), {
-    target: { value: "教程" },
-  });
-  fireEvent.change(screen.getByLabelText(/操作原因/), {
+  fireEvent.change(screen.getByRole("textbox", { name: "操作原因" }), {
     target: { value: "上架" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "确认上传" }));
-  // 同一 error state 会渲染在 ListPage 与弹窗两处，按多重匹配断言。
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
   expect(
     (await screen.findAllByText(/请至少填写 1 个标签/)).length,
   ).toBeGreaterThan(0);
+  expect(requests).toHaveLength(0);
+});
 
-  // 上传提交走 XHR（fetch stub 拦不到），传输链路由服务端 PG 测试覆盖；
-  // 此处锁死的是提交前的客户端校验与标签/标题行为。
+it("培训素材页：取消立即上架时动作明确显示为上传草稿", async () => {
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.click(screen.getByRole("checkbox", { name: "立即上架" }));
+  expect(
+    screen.getByRole("button", { name: "上传为草稿" }),
+  ).toBeInTheDocument();
+});
+
+it("培训素材页：上传草稿提交完整表单字段", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  const file = validVideo();
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [file] },
+  });
+  fireEvent.change(screen.getByLabelText("标题"), {
+    target: { value: "进阶培训" },
+  });
+  fireEvent.change(screen.getByLabelText("标签"), {
+    target: { value: "进阶、剪辑" },
+  });
+  fireEvent.click(screen.getByText("说明与排序"));
+  fireEvent.change(screen.getByLabelText("说明"), {
+    target: { value: "内部校对后再上架" },
+  });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "排序权重" }), {
+    target: { value: "12" },
+  });
+  fireEvent.click(screen.getByRole("checkbox", { name: "立即上架" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "操作原因" }), {
+    target: { value: "先保存草稿" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "上传为草稿" }));
+
+  expect(requests).toHaveLength(1);
+  const form = requests[0].send.mock.calls[0][0] as FormData;
+  expect(form.get("file")).toEqual(
+    expect.objectContaining({ name: "教程.mp4", type: "video/mp4", size: 5 }),
+  );
+  expect(form.get("title")).toBe("进阶培训");
+  expect(form.get("description")).toBe("内部校对后再上架");
+  expect(form.get("tags")).toBe('["进阶","剪辑"]');
+  expect(form.get("sort_order")).toBe("12");
+  expect(form.get("visible")).toBe("false");
+  expect(form.get("confirm")).toBe("true");
+  expect(form.get("reason")).toBe("先保存草稿");
+});
+
+it.each([
+  ["1.5", "排序权重必须为整数。"],
+  ["2147483648", "排序权重超出可保存的范围。"],
+])(
+  "培训素材页：无效排序 %s 在提交前重新展开选填区并聚焦提示",
+  async (value, message) => {
+    const requests = stubUploadRequests();
+    vi.stubGlobal("fetch", stubFetch());
+    render(<TrainingMaterialsPage />);
+    await openUploadDialog();
+
+    fireEvent.change(screen.getByLabelText("选择文件"), {
+      target: { files: [validVideo()] },
+    });
+    fillRequiredUploadFields();
+    const summary = screen.getByText("说明与排序");
+    fireEvent.click(summary);
+    const sortOrder = screen.getByRole("spinbutton", { name: "排序权重" });
+    fireEvent.change(sortOrder, { target: { value } });
+    fireEvent.click(summary);
+    expect(summary.closest("details")).not.toHaveAttribute("open");
+
+    fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(summary.closest("details")).toHaveAttribute("open");
+    expect(sortOrder).toHaveFocus();
+    expect(requests).toHaveLength(0);
+  },
+);
+
+it("培训素材页：标签包含服务端不支持字符时在提交前拦截", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [validVideo()] },
+  });
+  fireEvent.change(screen.getByLabelText("标签"), {
+    target: { value: "入门😀" },
+  });
+  fireEvent.change(screen.getByRole("textbox", { name: "操作原因" }), {
+    target: { value: "新增培训资料" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+
+  expect(await screen.findByText("标签含不支持的字符。")).toBeInTheDocument();
+  expect(screen.getByLabelText("标签")).toHaveFocus();
+  expect(requests).toHaveLength(0);
 });
 
 it("培训素材页：2 GiB 文件通过校验，超过 1 字节立即拒绝", async () => {
@@ -188,7 +394,7 @@ it("培训素材页：2 GiB 文件通过校验，超过 1 字节立即拒绝", a
 
   expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "上传素材" }));
-  const input = screen.getByLabelText(/文件（视频/);
+  const input = screen.getByLabelText("选择文件");
   const atLimit = new File(["x"], "课程.mp4", { type: "video/mp4" });
   Object.defineProperty(atLimit, "size", { value: 2 * 1024 * 1024 * 1024 });
 
@@ -201,6 +407,101 @@ it("培训素材页：2 GiB 文件通过校验，超过 1 字节立即拒绝", a
   });
   fireEvent.change(input, { target: { files: [overLimit] } });
   expect(screen.getByText(/文件超过 2 GiB 上限/)).toBeInTheDocument();
+});
+
+it("培训素材页：上传中显示百分比并锁定替换文件和关闭弹窗", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [validVideo()] },
+  });
+  fillRequiredUploadFields();
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+  expect(requests).toHaveLength(1);
+  requests[0].upload.onprogress?.({
+    lengthComputable: true,
+    loaded: 42,
+    total: 100,
+  } as ProgressEvent);
+
+  expect(await screen.findByText("42%")).toBeInTheDocument();
+  expect(screen.getByLabelText("选择文件")).toBeDisabled();
+  expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(
+    screen.getByRole("dialog", { name: "上传培训素材" }),
+  ).toBeInTheDocument();
+});
+
+it("培训素材页：请求体上传完成后显示正在保存而不假装已完成", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [validVideo()] },
+  });
+  fillRequiredUploadFields();
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+  requests[0].upload.onprogress?.({
+    lengthComputable: true,
+    loaded: 100,
+    total: 100,
+  } as ProgressEvent);
+
+  expect(await screen.findByRole("status")).toHaveTextContent("正在保存素材");
+  expect(screen.queryByText("上传完成")).not.toBeInTheDocument();
+});
+
+it("培训素材页：99.8% 的请求体进度不会提前显示正在保存", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [validVideo()] },
+  });
+  fillRequiredUploadFields();
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+  requests[0].upload.onprogress?.({
+    lengthComputable: true,
+    loaded: 998,
+    total: 1000,
+  } as ProgressEvent);
+
+  expect(await screen.findByText("99%")).toBeInTheDocument();
+  expect(screen.getByRole("status")).not.toHaveTextContent("正在保存素材");
+});
+
+it("培训素材页：网络失败后保留表单并沿用幂等键重新上传", async () => {
+  const requests = stubUploadRequests();
+  vi.stubGlobal("fetch", stubFetch());
+  render(<TrainingMaterialsPage />);
+  await openUploadDialog();
+
+  fireEvent.change(screen.getByLabelText("选择文件"), {
+    target: { files: [validVideo()] },
+  });
+  fillRequiredUploadFields();
+  fireEvent.click(screen.getByRole("button", { name: "上传并上架" }));
+  requests[0].onerror?.();
+  expect(await screen.findByRole("button", { name: "重新上传" })).toBeEnabled();
+  expect(screen.getByLabelText("标题")).toHaveValue("教程");
+  fireEvent.click(screen.getByRole("button", { name: "重新上传" }));
+
+  expect(requests).toHaveLength(2);
+  const firstKey = requests[0].setRequestHeader.mock.calls.find(
+    ([name]) => String(name).toLowerCase() === "idempotency-key",
+  )?.[1];
+  const retryKey = requests[1].setRequestHeader.mock.calls.find(
+    ([name]) => String(name).toLowerCase() === "idempotency-key",
+  )?.[1];
+  expect(retryKey).toBe(firstKey);
 });
 
 it("培训素材页：复制直链写剪贴板并提示时效", async () => {
