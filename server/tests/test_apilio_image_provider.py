@@ -1061,7 +1061,9 @@ def test_scene_prompt_uses_images_even_without_scene_text():
     assert "唯一外观依据" in prompt
     assert "禁止模糊补边" in prompt
     assert "去除原图中的叠加字幕" in prompt
-    assert "最终采用的人物衣物、随身物品和最终场景本身的文字与 Logo" in prompt
+    # 工装不要求渲染品牌字；场景招牌文字仍保留（口径与质检 text_detected 一致）。
+    assert "不要渲染品牌名" in prompt
+    assert "最终场景本身的招牌文字与 Logo 保持原样" in prompt
     assert "不得出现任何文字" not in prompt
     assert "原始照片" not in prompt
     assert "后台自动匹配" not in prompt
@@ -1383,6 +1385,111 @@ def test_first_frame_inspection_and_retry_distinguish_overlays_from_scene_text()
     correction = quality_retry_prompt("保留原画面", quality.issue_codes, attempt=2)
     assert "叠加字幕" in correction and "移除所有文字" not in correction
     assert "招牌" in correction and "工装" in correction
+
+
+@pytest.mark.parametrize(
+    ("identity_score", "expected_issue"),
+    [
+        (0.95, None),
+        (0.78, None),
+        (0.74, "IDENTITY_REVIEW"),
+        (0.70, "IDENTITY_REVIEW"),
+        (0.69, "IDENTITY_MISMATCH"),
+    ],
+)
+def test_identity_review_band_is_left_for_human_choice_instead_of_rejected(
+    identity_score, expected_issue
+):
+    """2026-12-04 生产取证：两位客户的候选身份分落在 0.72~0.78，被 0.78 一刀切判死。
+    0.70~0.78 降级为「待人工确认」——不自动采用，也不判身份不符。"""
+    from app.first_frames import (
+        FirstFrameCandidateInspection,
+        evaluate_first_frame_candidate_quality,
+    )
+
+    quality = evaluate_first_frame_candidate_quality(
+        FirstFrameCandidateInspection(
+            person_count=1,
+            identity_match_score=identity_score,
+            full_person_reconstruction_score=0.95,
+            outfit_match_score=0.95,
+            pose_preserved=True,
+            framing_preserved=True,
+            scene_preserved=True,
+            anatomy_valid=True,
+            head_only_replacement_detected=False,
+            original_body_retained=False,
+            other_people_preserved=None,
+            text_detected=False,
+            notes=[],
+            provider="fixture",
+            model="fixture",
+        ),
+        attempt=1,
+    )
+
+    identity_issues = [code for code in quality.issue_codes if code.startswith("IDENTITY_")]
+    assert identity_issues == ([expected_issue] if expected_issue else [])
+    assert quality.passed is (expected_issue is None)
+
+
+def test_generation_prompt_forbids_brand_text_on_target_outfit_but_keeps_scene_text():
+    """生图与质检两段提示词此前互相矛盾：生图要求「人物衣物上的文字与 Logo 保持
+    原样」，质检却把任何文字判 text_detected。人物工装写着品牌名时，图片模型必然
+    把字渲染成错字或别家公司名。工装不再要求渲染品牌字；叠加字幕仍须清除，
+    场景原生招牌文字仍然保留。"""
+    from app.first_frames import FIRST_FRAME_NO_TEXT_CONSTRAINT
+
+    assert "去除原图中的叠加字幕" in FIRST_FRAME_NO_TEXT_CONSTRAINT
+    assert "场景本身的招牌文字与 Logo 保持原样" in FIRST_FRAME_NO_TEXT_CONSTRAINT
+    assert "不要渲染品牌名" in FIRST_FRAME_NO_TEXT_CONSTRAINT
+    assert "人物衣物、随身物品和最终场景本身的文字与 Logo 保持原样" not in (
+        FIRST_FRAME_NO_TEXT_CONSTRAINT
+    )
+
+
+def test_candidate_inspection_prompt_limits_text_detection_to_overlay_text():
+    """质检提示词此前没有定义 text_detected，工装上的品牌字与叠加字幕一起被判死；
+    服装匹配也被要求对照写着品牌名的工装描述。"""
+    import json as json_module
+
+    from app.first_frames import ApilioFirstFrameQualityInspector, GeneratedImage
+
+    inspection = {
+        "person_count": 1,
+        "identity_match_score": 0.9,
+        "full_person_reconstruction_score": 0.9,
+        "outfit_match_score": 0.9,
+        "pose_preserved": True,
+        "framing_preserved": True,
+        "scene_preserved": True,
+        "anatomy_valid": True,
+        "head_only_replacement_detected": False,
+        "original_body_retained": False,
+        "other_people_preserved": True,
+        "text_detected": False,
+        "notes": [],
+    }
+    content = json_module.dumps(inspection)
+    envelope = json_module.dumps({"choices": [{"message": {"content": content}}]}).encode()
+    transport = FakeApilioTransport(response_body=envelope)
+    inspector = ApilioFirstFrameQualityInspector(
+        api_key="test-key", transport=transport, max_attempts=1
+    )
+
+    inspector.inspect_candidate(
+        source_image=image(b"source", "image/jpeg", "source.jpg"),
+        character_reference_images=[image(b"reference", "image/jpeg", "reference.jpg")],
+        candidate=GeneratedImage(content=b"candidate", content_type="image/png"),
+        expected_outfit="黄色安全帽，巡检背心",
+        expected_person_count=1,
+        expected_subject="主讲人物",
+    )
+
+    request = json_module.loads(transport.requests[0].body)
+    prompt = request["messages"][0]["content"][0]["text"]
+    assert "不计入 text_detected" in prompt
+    assert "不要求出现品牌名" in prompt
 
 
 def test_multi_person_resume_rechecks_legacy_quality_without_bystander_evidence():

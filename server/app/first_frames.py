@@ -119,7 +119,10 @@ def _env_threshold(name: str, default: float) -> float:
 
 
 MAX_SCENE_CONTACT_SHEET_QUALITY_ATTEMPTS = 2
+# 自动采用线：达到即由全自动复刻直接确认首帧。
 MIN_FIRST_FRAME_IDENTITY_SCORE = 0.78
+# 人工确认线：0.70~0.78 相似度中等，不自动采用也不判死，留给人工选图。
+MIN_FIRST_FRAME_IDENTITY_REVIEW_SCORE = 0.70
 MIN_FIRST_FRAME_RECONSTRUCTION_SCORE = 0.75
 MIN_FIRST_FRAME_OUTFIT_SCORE = 0.7
 # 五视图身份总分阈值可由环境变量调整（2026-12-10 热修背景：12-05 收紧为
@@ -149,11 +152,15 @@ APILIO_OUTPUT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"
 )
+# 生图与质检对「文字」必须用同一口径：叠加字幕要清除，场景招牌要保留；目标人物
+# 工装上的品牌字不要求渲染——图片模型写不对中文，工装写着品牌名时会把字渲成
+# 错字或别家公司名（2026-12-04 生产实测）。
 FIRST_FRAME_NO_TEXT_CONSTRAINT = (
     "硬性输出约束（优先级最高）：去除原图中的叠加字幕、叠加标题和后期文字标签，"
     "不得新增这些覆盖文字。只清除后期叠加层，并用周围场景的自然纹理补全；"
-    "最终采用的人物衣物、随身物品和最终场景本身的文字与 Logo 保持原样，"
-    "不得抹除或改写。"
+    "目标人物的衣物、鞋履、安全帽、背心和随身物品上不要渲染品牌名、公司名、标语或"
+    "文字标识，参考造型上如有这类文字则省略文字，只保留款式与配色；"
+    "最终场景本身的招牌文字与 Logo 保持原样，不得抹除或改写。"
 )
 _VISIBLE_PERSON_COUNT_RULE = (
     "person_count 只统计该图中不同的实际可见真人，包括局部露出的人。"
@@ -1030,6 +1037,8 @@ class ApilioFirstFrameQualityInspector:
                     "服装、数量、位置、动作和遮挡关系时为 true。"
                     "text_detected 只标记残留或新增的叠加字幕、标题、贴纸、水印等后期覆盖层。"
                     "原有工装、随身物品的标识和场景招牌等实物文字不计入 text_detected。"
+                    "outfit_match_score 只比对服装款式、配色和配饰类型，不要求出现品牌名"
+                    "或文字标识，服饰上没有文字不算不符。"
                     "候选服装要求为："
                     f"{expected_outfit}"
                 ),
@@ -1829,8 +1838,11 @@ def evaluate_first_frame_candidate_quality(
     issues: list[str] = []
     if inspection.person_count != expected_person_count:
         issues.append("PERSON_COUNT_INVALID")
-    if inspection.identity_match_score < MIN_FIRST_FRAME_IDENTITY_SCORE:
+    if inspection.identity_match_score < MIN_FIRST_FRAME_IDENTITY_REVIEW_SCORE:
         issues.append("IDENTITY_MISMATCH")
+    elif inspection.identity_match_score < MIN_FIRST_FRAME_IDENTITY_SCORE:
+        # 不自动采用，也不判死：留给人工选图环节决定。
+        issues.append("IDENTITY_REVIEW")
     if inspection.full_person_reconstruction_score < MIN_FIRST_FRAME_RECONSTRUCTION_SCORE:
         issues.append("FULL_PERSON_RECONSTRUCTION_INCOMPLETE")
     if inspection.outfit_match_score < MIN_FIRST_FRAME_OUTFIT_SCORE:
