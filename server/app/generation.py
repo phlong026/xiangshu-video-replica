@@ -6158,6 +6158,114 @@ def cancel_generation_task_on_drain(conn: BusinessConnection, *, lease: dict[str
     conn.commit()
 
 
+def abandon_uncertain_generation_task(
+    conn: BusinessConnection,
+    *,
+    task_id: str,
+    actor: CurrentUser,
+    reason: str,
+) -> dict[str, Any]:
+    """管理端放弃一条无回执的 ``SUBMISSION_UNCERTAIN`` 僵尸任务并全额释放预占。
+
+    与 ``cancel_generation_task_on_drain`` 同款收尾（CAS 终态 +
+    ``finalize_internal_billing(outcome="failed")`` + 归还公平队列槽 + 批次
+    收口），但入口条件相反：那条服务「确定未发送」的任务，这条只收
+    「提交结果未知且没有任何服务商回执」的任务——有回执必须走对账
+    （``reconcile_generation_task``），否则会把可能已受理的付费提交判死。
+    """
+    locked = conn.execute(
+        """
+        SELECT t.id, t.status, t.provider_task_id, t.batch_id, b.created_by_user_id
+        FROM generation_tasks t JOIN generation_batches b ON b.id = t.batch_id
+        WHERE t.id = %s
+        FOR UPDATE OF t
+        """,
+        (task_id,),
+    ).fetchone()
+    if locked is None:
+        raise HTTPException(404, detail={"code": "TASK_NOT_FOUND", "message": "任务不存在。"})
+    if str(locked["status"]) != "SUBMISSION_UNCERTAIN" or locked["provider_task_id"]:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "TASK_NOT_ABANDONABLE",
+                "message": (
+                    "只有没有任何服务商回执的待核对任务可以放弃；有回执的任务请先走核对流程。"
+                )
+                if locked["provider_task_id"]
+                else "任务当前状态不允许放弃，请刷新后确认最新状态。",
+            },
+        )
+    updated = conn.execute(
+        """
+        UPDATE generation_tasks
+        SET status = 'CANCELLED',
+            error_code = 'GENERATION_TASK_ABANDONED',
+            error_message_redacted =
+              '管理员核对后放弃：无法取回生成结果，费用已全额释放；可重新发起。',
+            locked_by = NULL, locked_until = NULL,
+            next_poll_at = CURRENT_TIMESTAMP,
+            submitted_at = NULL, started_at = NULL, completed_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = %s AND status = 'SUBMISSION_UNCERTAIN' AND provider_task_id IS NULL
+        """,
+        (task_id,),
+    ).rowcount
+    if updated != 1:
+        conn.rollback()
+        raise HTTPException(
+            409,
+            detail={"code": "TASK_NOT_ABANDONABLE", "message": "任务状态已变化，请刷新后重试。"},
+        )
+    from app.internal_billing import finalize_internal_billing
+
+    finalization = finalize_internal_billing(conn, task_id=task_id, outcome="failed")
+    # 收口行的 reserved_credits 就是本次释放的预占额（释放给客户展示金额）。
+    settled = (
+        conn.execute(
+            """
+            SELECT billing_round, reserved_credits FROM billing_operations
+            WHERE source_id = %s AND service IN ('video_768p', 'video_2k')
+              AND billing_round = %s
+            """,
+            (task_id, finalization.billing_round),
+        ).fetchone()
+        if finalization.billing_round is not None
+        else None
+    )
+    released_credits = int(settled["reserved_credits"]) if settled else 0
+    billing_round = int(settled["billing_round"]) if settled else None
+    release_user_queue_slot_for_task(conn, task_id=task_id)
+    batch_id = str(locked["batch_id"])
+    _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
+    write_audit(
+        conn,
+        actor=actor,
+        action="generation_task.abandon",
+        entity_type="generation_task",
+        entity_id=task_id,
+        metadata={
+            "batch_id": batch_id,
+            "released_credits": released_credits,
+            "billing_round": billing_round,
+            "reason": reason,
+        },
+        commit=False,
+    )
+    conn.commit()
+    batch_row = conn.execute(
+        "SELECT status FROM generation_batches WHERE id = %s", (batch_id,)
+    ).fetchone()
+    return {
+        "task_id": task_id,
+        "status": "CANCELLED",
+        "released_credits": released_credits,
+        "billing_round": billing_round,
+        "batch_id": batch_id,
+        "batch_status": str(batch_row["status"]) if batch_row else None,
+    }
+
+
 def mark_generation_task_running(
     conn: BusinessConnection,
     *,
