@@ -449,8 +449,28 @@ def _sensitive_audit_digest(
     ]
 
 
+def _provider_balance_error_count(conn: BusinessConnection, *, window_minutes: int) -> int:
+    """近窗口「上游余额不足」失败的调用数。
+
+    12-01 的余额不足持续 7 小时只留下一堆失败：失败率告警要凑窗口样本，
+    这类错误一条就该报，不等比例阈值。
+    """
+    row = conn.execute(
+        f"""
+        SELECT count(*) FROM external_call_logs
+        WHERE outcome = 'PROVIDER_ERROR'
+          AND response_body LIKE %s
+          AND {utc_timestamp_sql("created_at")} >= clock_timestamp()
+                - (%s * interval '1 minute')
+        """,
+        ("%insufficient_balance%", window_minutes),
+    ).fetchone()
+    assert row is not None
+    return int(row[0])
+
+
 def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
-    """四类告警聚合：失败率 / 成本未配置 / 对账异常 / 高敏审计（近 24h）。"""
+    """五类告警聚合：失败率 / 余额不足 / 成本未配置 / 对账异常 / 高敏审计。"""
     from app.billing_catalog import unconfigured_cost_services
 
     failure = build_failure_rate_report(conn)
@@ -482,6 +502,24 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
                     )
                 ),
                 count=sum(group.failed for group in breach),
+            )
+        )
+    balance_policy = policy_for("provider_balance_error", policies)
+    balance_errors = _provider_balance_error_count(
+        conn, window_minutes=balance_policy.window_minutes
+    )
+    if balance_errors:
+        items.append(
+            AlertOverviewItem(
+                key="provider_balance_error",
+                severity="danger",
+                headline="视频生成服务余额不足，已出现付费调用被拒",
+                detail=(
+                    f"近 {balance_policy.window_minutes} 分钟 {balance_errors} 次调用"
+                    "返回余额不足错误；受影响的任务会按失败结算并释放预占。"
+                    "请尽快为视频生成服务账户充值。"
+                ),
+                count=balance_errors,
             )
         )
     unconfigured = unconfigured_cost_services(conn)

@@ -7,7 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.db_portable import BusinessConnection
 
 AlertKey = Literal[
-    "failure_rate", "unconfigured_rates", "reconciliation", "sensitive_events", "collection_budget"
+    "failure_rate",
+    "unconfigured_rates",
+    "reconciliation",
+    "sensitive_events",
+    "collection_budget",
+    "provider_balance_error",
 ]
 RecordType = Literal[
     "VIDEO",

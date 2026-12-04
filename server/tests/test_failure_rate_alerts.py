@@ -632,6 +632,36 @@ def test_alerts_overview_lists_all_four_sources(api: TestClient, seeded: str) ->
             raw.execute("DELETE FROM wallets WHERE user_id = 'overview-user'")
 
 
+def test_provider_balance_error_becomes_danger_alert(api: TestClient, seeded: str) -> None:
+    """上游视频服务返回余额不足时立即告警：12-01 的 402 持续 7 小时无人知晓，
+    失败率窗口凑样本太慢，这类错误必须一条就报。"""
+    import uuid
+
+    import psycopg as _psycopg
+
+    with _psycopg.connect(seeded, autocommit=True) as raw:
+        before = api.get("/api/control/alerts/overview").json()
+        assert "provider_balance_error" not in {item["key"] for item in before["items"]}
+        raw.execute(
+            "INSERT INTO external_call_logs "
+            "(id, provider, endpoint_name, outcome, task_type, response_body) "
+            "VALUES (%s, 'h3', 'video/generate', 'PROVIDER_ERROR', 'VIDEO', %s)",
+            (
+                str(uuid.uuid4()),
+                '{"error":{"code":"insufficient_balance_error","message":"402"}}',
+            ),
+        )
+
+    overview = api.get("/api/control/alerts/overview")
+    assert overview.status_code == 200, overview.text
+    items = {item["key"]: item for item in overview.json()["items"]}
+    assert "provider_balance_error" in items
+    item = items["provider_balance_error"]
+    assert item["severity"] == "danger"
+    assert item["count"] == 1
+    assert "余额不足" in item["headline"]
+
+
 def test_recent_internal_usage_without_cost_rate_is_included_in_alert(seeded: str) -> None:
     from app.billing_catalog import unconfigured_cost_services
     from app.failure_rate_alerts import build_alerts_overview
