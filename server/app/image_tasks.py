@@ -355,6 +355,7 @@ def enqueue_first_frame_task(
     shot_card_version_id: str | None = None,
     pricing_snapshot: dict[str, Any] | None = None,
     pipeline_id: str | None = None,
+    compensated: bool = False,
 ) -> BusinessRow:
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
@@ -372,6 +373,11 @@ def enqueue_first_frame_task(
         project_id=project_id,
         action="first_frame_task.create",
     )
+    if compensated and pipeline_id is None:
+        # 平台承担的候选只属于总价授权的复刻任务，不对独立的手动生成开放。
+        raise _task_error(
+            409, "FIRST_FRAME_COMPENSATED_REQUIRES_PIPELINE", "免费候选必须归属复刻任务。"
+        )
     request_parameters = {
         "model": model,
         "prompt": prompt,
@@ -387,6 +393,8 @@ def enqueue_first_frame_task(
         request_parameters["shot_card_version_id"] = shot_card_version_id
     if pipeline_id is not None:
         request_parameters["pipeline_id"] = pipeline_id
+    if compensated:
+        request_parameters["compensated"] = True
     replay = conn.execute(
         "SELECT * FROM first_frame_tasks WHERE project_id = %s AND idempotency_key = %s",
         (project_id, idempotency_key),
@@ -523,16 +531,17 @@ def enqueue_first_frame_task(
         ).fetchone()
     if row is None:
         raise _task_error(409, "FIRST_FRAME_TASK_ENQUEUE_CONFLICT", "任务状态已变化，请重试。")
-    from app.usage_billing import accept_operation
+    if not compensated:
+        from app.usage_billing import accept_operation
 
-    accept_operation(
-        conn,
-        user_id=actor.id,
-        service="first_frame",
-        source_id=str(row["id"]),
-        units=quantity,
-        pricing_snapshot=pricing_snapshot,
-    )
+        accept_operation(
+            conn,
+            user_id=actor.id,
+            service="first_frame",
+            source_id=str(row["id"]),
+            units=quantity,
+            pricing_snapshot=pricing_snapshot,
+        )
     conn.commit()
     return cast(BusinessRow, row)
 
@@ -1068,6 +1077,8 @@ def prepare_first_frame_task(
         current_payload["shot_card_version_id"] = payload["shot_card_version_id"]
     if payload.get("pipeline_id") is not None:
         current_payload["pipeline_id"] = payload["pipeline_id"]
+    if payload.get("compensated") is True:
+        current_payload["compensated"] = True
     if canonical_request_hash(current_payload) != str(row["request_hash"]):
         raise _task_error(
             409,

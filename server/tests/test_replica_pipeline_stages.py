@@ -200,7 +200,11 @@ def _stub_domains(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     def fake_enqueue_first_frame(conn: object, **kwargs: Any) -> dict[str, Any]:
         registry["first_frame_enqueue_kwargs"] = kwargs
-        return {"id": "ff-1"}
+        # 全自动链路逐张入队：每次调用给新任务号，测试按 ff-N 观察各张的结果。
+        count = registry.get("first_frame_enqueue_count", 0) + 1
+        registry["first_frame_enqueue_count"] = count
+        registry.setdefault("first_frame_enqueue_calls", []).append(kwargs)
+        return {"id": f"ff-{count}"}
 
     def fake_confirm_first_frame(conn: object, **kwargs: Any) -> dict[str, Any]:
         registry["first_frame_confirm_kwargs"] = kwargs
@@ -287,6 +291,61 @@ def _acquire(biz: BusinessConnection, *, slot: str) -> rp.ReplicaPipelineLease:
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease is not None and lease.id == f"rplc-stg-{slot}"
     return lease
+
+
+def _authorized_to_candidates(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    *,
+    slot: str,
+    group_of_four: bool = False,
+) -> str:
+    """带总价授权跑到 FIRST_FRAMING 并入队第一张候选：返回 pipeline id。
+
+    group_of_four 把第一镜头改成四人同框（源帧语义与镜头人数一起改）。
+    """
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(pipeline_id, f"u-{slot}", duration=8)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+    if group_of_four:
+        _stub_domains["version_payload"]["shot-1"]["shots"][0].update(
+            person_count=4, subject="最左侧穿红衣的讲解者"
+        )
+        for candidate in _stub_domains["version_payload"]["sfc-1"]["candidates"]:
+            candidate["semantic_assessment"]["person_count"] = 4
+    stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    _release_for_next_round(biz, pipeline_id)
+    stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    _release_for_next_round(biz, pipeline_id)
+    return pipeline_id
+
+
+def _candidate_succeeded(_stub_domains: dict[str, Any], number: int, candidates: list[Any]) -> None:
+    """第 number 张候选任务成功，候选版本 ffc-N 的候选池为 candidates。"""
+    _stub_domains["sub_status"][("first_frame_tasks", f"ff-{number}")] = (
+        "SUCCEEDED",
+        {"result_version_id": f"ffc-{number}", "error_code": None, "retryable": 0},
+    )
+    _stub_domains["version_payload"][f"ffc-{number}"] = {"candidates": candidates}
+
+
+def _rejected_pool(number: int) -> list[Any]:
+    """第 number 张出图后的候选池：同输入绑定的候选逐张结转（付费 3 张 + 免费 3 张）。"""
+    pool = [
+        {"asset_id": f"paid-{index}", "quality": {"passed": False}}
+        for index in range(1, min(number, 3) + 1)
+    ]
+    pool += [
+        {"asset_id": f"free-{index}", "quality": {"passed": False}}
+        for index in range(1, max(0, number - 3) + 1)
+    ]
+    return pool
 
 
 def test_enqueued_enqueues_import_and_advances(
@@ -1355,6 +1414,9 @@ def test_authorized_first_frame_uses_frozen_three_image_snapshot(
     assert pricing["units"] == "3" and pricing["credits"] == 12
     assert pricing["quote_quantity"] == 1
     assert _stub_domains["first_frame_enqueue_kwargs"]["pipeline_id"] == pipeline_id
+    # 冻结的仍是「最多三张」的报价预算；实际逐张生成、按张结算。
+    assert _stub_domains["first_frame_enqueue_kwargs"]["quantity"] == 1
+    assert _stub_domains["first_frame_enqueue_kwargs"]["compensated"] is False
 
 
 def test_authorized_storyboard_conflict_exits_instead_of_waiting_forever(
@@ -1484,38 +1546,26 @@ def test_first_framing_all_quality_rejected_fails(
 def test_authorized_multi_person_candidate_requires_current_quality_evidence(
     biz: BusinessConnection, _stub_domains: dict[str, Any], quality: dict[str, Any]
 ) -> None:
-    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot="ff-multi-evidence")
-    detail = biz.execute(
-        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
-    ).fetchone()["stage_detail"]
-    detail["totalAuthorization"] = _total_authorization(
-        pipeline_id, "u-ff-multi-evidence", duration=8
+    pipeline_id = _authorized_to_candidates(
+        biz, _stub_domains, slot="ff-multi-evidence", group_of_four=True
     )
-    biz.execute(
-        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
-        (json.dumps(detail), pipeline_id),
-    )
-    opening = _stub_domains["version_payload"]["shot-1"]["shots"][0]
-    opening.update(person_count=4, subject="最左侧穿红衣的讲解者")
-    for candidate in _stub_domains["version_payload"]["sfc-1"]["candidates"]:
-        candidate["semantic_assessment"]["person_count"] = 4
-    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-multi-evidence"))
-    _release_for_next_round(biz, pipeline_id)
-    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-multi-evidence"))
-    _release_for_next_round(biz, pipeline_id)
-    _stub_domains["sub_status"][("first_frame_tasks", "ff-1")] = (
-        "SUCCEEDED",
-        {"result_version_id": "ffc-multi", "error_code": None, "retryable": 0},
-    )
-    _stub_domains["version_payload"]["ffc-multi"] = {
-        "candidates": [{"asset_id": "legacy-pass", "quality": quality}]
-    }
 
-    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-multi-evidence"))
+    # 缺少多人证据的「通过」不能被自动采用：逐张试完付费与免费预算后转人工。
+    for number in range(1, 7):
+        _candidate_succeeded(
+            _stub_domains, number, [{"asset_id": "legacy-pass", "quality": quality}]
+        )
+        result = stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-multi-evidence"))
+        assert result.kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
 
-    assert result.kind == "failed"
-    assert result.failure_code == "FIRST_FRAME_QUALITY_REJECTED"
     assert "first_frame_confirm_kwargs" not in _stub_domains
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    first_frame = row["stage_detail"]["firstFrame"]
+    assert first_frame["review"]["assetIds"] == ["legacy-pass"]
 
 
 def test_first_framing_without_quality_requires_human_selection(
@@ -1599,6 +1649,188 @@ def test_authorized_first_frame_without_quality_exits_instead_of_waiting_forever
     assert result.kind == "failed"
     assert result.failure_code == "FIRST_FRAME_QUALITY_UNAVAILABLE"
     assert "first_frame_confirm_kwargs" not in _stub_domains
+
+
+def test_authorized_first_frame_generates_one_image_at_a_time_and_stops_at_first_pass(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """2026-12-04 生产实测：一次向上游要三张会在网关排队约十分钟（中位 708 秒），
+    单张只要 54 秒；而「取首张通过」根本用不上后出的图。"""
+    slot = "ff-single-pass"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    first = _stub_domains["first_frame_enqueue_kwargs"]
+    assert first["quantity"] == 1
+
+    _candidate_succeeded(_stub_domains, 1, [{"asset_id": "bad", "quality": {"passed": False}}])
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    second = _stub_domains["first_frame_enqueue_kwargs"]
+    assert second["quantity"] == 1
+    assert second["idempotency_key"] != first["idempotency_key"]
+    row = biz.execute(
+        "SELECT first_frame_task_id, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    # 被替换的上一张计入 history：确认卡的费用汇总按全部尝试 source 聚合。
+    assert row["first_frame_task_id"] == "ff-2"
+    assert row["stage_detail"]["history"] == ["ff-1"]
+    assert row["stage_detail"]["firstFrame"]["paidCandidateTasks"] == 2
+    _release_for_next_round(biz, pipeline_id)
+
+    # 新候选版本带着候选池（上一张 + 新图）：首张通过者胜出，不再继续出图。
+    _candidate_succeeded(
+        _stub_domains,
+        2,
+        [
+            {"asset_id": "bad", "quality": {"passed": False}},
+            {"asset_id": "good", "quality": {"passed": True}},
+        ],
+    )
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    kwargs = _stub_domains["first_frame_confirm_kwargs"]
+    assert kwargs["first_frame_asset_id"] == "good"
+    assert kwargs["review_mode"] == "AUTO_PIPELINE"
+    assert _stub_domains["first_frame_enqueue_count"] == 2
+
+
+def test_authorized_first_frame_regenerates_for_free_then_asks_human_to_choose(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """三张候选全部不过：平台承担再生成一轮，仍不过转人工选图，不再直接判失败。"""
+    slot = "ff-free-regen"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+
+    for number in range(1, 7):
+        _candidate_succeeded(_stub_domains, number, _rejected_pool(number))
+        result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+        assert result.kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    assert _stub_domains["first_frame_enqueue_count"] == 6
+    compensated = [
+        call for call in _stub_domains["first_frame_enqueue_calls"] if call["compensated"]
+    ]
+    assert [call["quantity"] for call in compensated] == [1, 1, 1]
+
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    first_frame = row["stage_detail"]["firstFrame"]
+    assert first_frame["paidCandidateTasks"] == 3
+    assert first_frame["freeCandidateTasks"] == 3
+    assert first_frame["review"] == {
+        "candidatesVersionId": "ffc-6",
+        "assetIds": ["paid-1", "paid-2", "paid-3", "free-1", "free-2", "free-3"],
+    }
+    assert "first_frame_confirm_kwargs" not in _stub_domains
+
+    monkeypatch.setattr(
+        stages,
+        "latest_version",
+        lambda *_args: {
+            "id": "selected-by-user",
+            "payload_json": json.dumps(
+                {
+                    "review_mode": "HUMAN_CONFIRMATION",
+                    "first_frame_candidates_version_id": "ffc-6",
+                    "first_frame_asset_id": "free-2",
+                }
+            ),
+        },
+    )
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    assert "first_frame_confirm_kwargs" not in _stub_domains
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_COMPOSING
+    assert row["stage_detail"]["firstFrame"]["firstFrameAssetId"] == "free-2"
+
+
+def test_authorized_first_frame_transient_failure_moves_to_next_image_within_budget(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """可重试的单张失败（如上游超时）会释放该张预占，预算内换下一张即可，
+    不必让整条复刻失败；预算用尽仍失败才按原错误码失败。"""
+    slot = "ff-transient"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    failed = {
+        "result_version_id": None,
+        "error_code": "FIRST_FRAME_PROVIDER_TIMEOUT",
+        "error_message_redacted": "图像服务响应超时。",
+        "retryable": 1,
+    }
+
+    for number in (1, 2):
+        _stub_domains["sub_status"][("first_frame_tasks", f"ff-{number}")] = ("FAILED", failed)
+        result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+        assert result.kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    assert _stub_domains["first_frame_enqueue_count"] == 3
+    assert _stub_domains["first_frame_enqueue_kwargs"]["compensated"] is False
+
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-3")] = ("FAILED", failed)
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_PROVIDER_TIMEOUT"
+    assert _stub_domains["first_frame_enqueue_count"] == 3
+
+
+def test_authorized_first_frame_deterministic_failure_is_not_retried(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    slot = "ff-deterministic"
+    _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-1")] = (
+        "FAILED",
+        {
+            "result_version_id": None,
+            "error_code": "FIRST_FRAME_AUTO_INSPECTION_NOT_AUTHORIZED",
+            "error_message_redacted": "自动首帧质检与当前复刻任务不匹配。",
+            "retryable": 0,
+        },
+    )
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_AUTO_INSPECTION_NOT_AUTHORIZED"
+    assert _stub_domains["first_frame_enqueue_count"] == 1
+
+
+def test_authorized_first_frame_free_regeneration_failure_falls_back_to_human(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """平台承担的这一张没出图：不再追加投入，带着已有候选转人工。"""
+    slot = "ff-free-failed"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    for number in (1, 2, 3):
+        _candidate_succeeded(_stub_domains, number, _rejected_pool(number))
+        assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    assert _stub_domains["first_frame_enqueue_kwargs"]["compensated"] is True
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-4")] = (
+        "FAILED",
+        {
+            "result_version_id": None,
+            "error_code": "FIRST_FRAME_PROVIDER_TIMEOUT",
+            "error_message_redacted": "图像服务响应超时。",
+            "retryable": 1,
+        },
+    )
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "waiting"
+    assert _stub_domains["first_frame_enqueue_count"] == 4
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["stage_detail"]["firstFrame"]["review"] == {
+        "candidatesVersionId": "ffc-3",
+        "assetIds": ["paid-1", "paid-2", "paid-3"],
+    }
 
 
 @pytest.mark.parametrize("seconds", [4, 8, 15, 16, 30])
@@ -2093,9 +2325,11 @@ def test_first_frame_retry_resets_json_breakpoint_in_real_pg(
     assert first_frame.get("substage") == "candidates"
 
 
-def test_authorized_paid_stage_failure_does_not_create_a_new_billable_attempt(
+def test_authorized_paid_first_frame_failure_never_starts_a_new_billable_round(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:
+    """总价授权后不走阶段级重试（那会再入队一批并重复收费）；首帧预算内的单张
+    替换由阶段函数自己完成（见 transient_failure 用例），预算用尽即按原错误码失败。"""
     pipeline_id = "rplc-stg-ff-no-paid-retry"
     detail = {
         "sourceAssetId": "asset-1",
@@ -2104,8 +2338,10 @@ def test_authorized_paid_stage_failure_does_not_create_a_new_billable_attempt(
         "firstFrame": {
             "substage": "candidates",
             "sourceFrameSelectionVersionId": "sfs-1",
-            "candidateTaskId": "ff-1",
+            "candidateTaskId": "ff-3",
             "sourceFrameTaskId": "sf-1",
+            "sourceFrameTimeSeconds": 0.0,
+            "paidCandidateTasks": 3,
         },
         "totalAuthorization": _total_authorization(pipeline_id, "u-ff-no-paid-retry", duration=8),
     }
@@ -2116,7 +2352,7 @@ def test_authorized_paid_stage_failure_does_not_create_a_new_billable_attempt(
         stage_detail=detail,
     )
     _stub_domains["sub_status"] = {
-        ("first_frame_tasks", "ff-1"): (
+        ("first_frame_tasks", "ff-3"): (
             "FAILED",
             {
                 "error_code": "IMAGE_PROVIDER_TIMEOUT",
@@ -2126,6 +2362,7 @@ def test_authorized_paid_stage_failure_does_not_create_a_new_billable_attempt(
         )
     }
     assert stages.drive_pipeline_once(biz, _acquire(biz, slot="ff-no-paid-retry")) == "failed"
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
     row = biz.execute(
         "SELECT status, stage_retry_no, first_frame_task_id, stage_detail "
         "FROM replica_pipeline_tasks WHERE id = %s",
