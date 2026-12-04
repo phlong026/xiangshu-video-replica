@@ -10,6 +10,7 @@ import type {
   OralTaskRecord,
   OralVoiceRecord,
   Project,
+  ReplicaPipelineListPage,
   SimpleLibraryEntry,
   SimpleSceneLook,
   StudioStats,
@@ -54,6 +55,13 @@ const api = vi.hoisted(() => ({
   listCharacterSceneLooks: vi.fn(),
   listCharacterSceneLooksPage: vi.fn(),
   listGenerationBatches: vi.fn(),
+  listReplicaPipelines: vi.fn<() => Promise<ReplicaPipelineListPage>>(
+    async () => ({
+      items: [],
+      nextCursor: null,
+      total: 0,
+    }),
+  ),
   listMaterials: vi.fn(),
   listOralAvatars: vi.fn<() => Promise<OralAvatarRecord[]>>(async () => []),
   listOralTasks: vi.fn<() => Promise<OralTaskRecord[]>>(async () => []),
@@ -67,10 +75,13 @@ const api = vi.hoisted(() => ({
   putMaterial: vi.fn(),
   cancelGenerationBatch: vi.fn(),
   cancelOralTask: vi.fn(),
+  cancelReplicaPipeline: vi.fn(),
   capturePromptSession: vi.fn<() => () => boolean>(() => () => true),
   deleteGenerationBatch: vi.fn(),
   deleteOralTask: vi.fn(),
   retryOralTaskArchive: vi.fn(),
+  renameReplicaPipeline: vi.fn(),
+  fetchReplicaPipeline: vi.fn(),
   resolveMaterials: vi.fn(),
   uploadMaterial: vi.fn(),
   uploadReferenceVideo: vi.fn(),
@@ -98,6 +109,7 @@ import {
   refreshStaleTasks,
   reloadTasks,
   removeStudioGenerationTask,
+  renameStudioGenerationTask,
   retryStudioTask,
   sameTasks,
   studioTaskStatus,
@@ -160,6 +172,183 @@ describe("studioTaskStatus（FIX-01 批次展示态）", () => {
     expect(
       studioTaskStatus({ status: "CANCELLED", progress: progress({}) }),
     ).toBe("cancelled");
+  });
+});
+
+describe("一键复刻任务进入统一任务列表", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    api.listGenerationBatches.mockResolvedValue({ ...batchPage, items: [] });
+    api.listOralTasksPage.mockResolvedValue({ items: [], total: 0 });
+    api.listReplicaPipelines.mockResolvedValue({
+      items: [
+        {
+          id: "pipe-1",
+          projectId: "project-1",
+          platform: "wechat_channels",
+          videoId: "video-1",
+          title: "一家四口参观双层乡墅",
+          sourceTitle: "一家四口参观双层乡墅",
+          status: "FIRST_FRAMING",
+          stage: "first_frame",
+          createdAt: "2026-12-03T14:55:39Z",
+          updatedAt: "2026-12-03T15:10:56Z",
+          coverUrl: "/media/viral-cover.jpg",
+          progress: { step: 3, total: 5, label: "质检人物首帧" },
+          firstFrame: {
+            substage: "candidates",
+            generatedCount: 3,
+            checkedCount: 2,
+            passedCount: 0,
+            candidates: ["frame-1", "frame-2", "frame-3"].map((assetId) => ({
+              assetId,
+              state: "unchecked",
+              issueCodes: [],
+              issues: [],
+            })),
+          },
+        },
+      ],
+      nextCursor: null,
+      total: 1,
+    });
+  });
+
+  it("尚未创建成片批次也立即显示原视频标题和首帧进度", async () => {
+    const [task] = await reloadTasks(user);
+
+    expect(task).toEqual(
+      expect.objectContaining({
+        id: "pipe-1",
+        backendKind: "replica_pipeline",
+        title: "一家四口参观双层乡墅",
+        type: "视频复刻",
+        status: "running",
+        progressLabel: "质检人物首帧",
+        sourceLabel: "视频号",
+        poster: "/media/viral-cover.jpg",
+        firstFrame: expect.objectContaining({
+          generatedCount: 3,
+          checkedCount: 2,
+          candidateAssetIds: ["frame-1", "frame-2", "frame-3"],
+        }),
+      }),
+    );
+  });
+
+  it("关联成片批次后合并为同一行并沿用原视频标题", async () => {
+    const batch = batchPage.items[0];
+    if (!batch) throw new Error("测试批次缺失");
+    api.listGenerationBatches.mockResolvedValue({
+      ...batchPage,
+      items: [{ ...batch, id: "batch-1", display_name: "视频复刻" }],
+    });
+    api.listReplicaPipelines.mockResolvedValue({
+      items: [
+        {
+          ...(await api.listReplicaPipelines()).items[0],
+          batchId: "batch-1",
+          status: "GENERATING",
+          progress: { step: 4, total: 5, label: "生成视频" },
+        },
+      ],
+      nextCursor: null,
+      total: 1,
+    });
+
+    const tasks = await reloadTasks(user);
+
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toEqual(
+      expect.objectContaining({
+        id: "pipe-1",
+        batchId: "batch-1",
+        title: "一家四口参观双层乡墅",
+        progressLabel: "生成视频",
+      }),
+    );
+  });
+
+  it("复刻列表暂不可用时仍用批次关联号保持同一主任务", async () => {
+    const batch = batchPage.items[0];
+    if (!batch) throw new Error("测试批次缺失");
+    api.listGenerationBatches.mockResolvedValue({
+      ...batchPage,
+      items: [
+        {
+          ...batch,
+          id: "batch-1",
+          replica_pipeline_id: "pipe-1",
+          creation_kind: "replica",
+          display_name: "一家四口参观双层乡墅",
+        },
+      ],
+    });
+    api.listReplicaPipelines.mockRejectedValue(new Error("暂未同步"));
+
+    const tasks = await reloadTasks(user);
+
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toEqual(
+      expect.objectContaining({
+        id: "pipe-1",
+        backendKind: "replica_pipeline",
+        backendId: "pipe-1",
+        batchId: "batch-1",
+        title: "一家四口参观双层乡墅",
+        syncUnavailable: true,
+      }),
+    );
+  });
+
+  it("尚无成片批次时复刻取数失败保留旧行并标记真实同步异常", async () => {
+    api.listGenerationBatches.mockResolvedValue({ ...batchPage, items: [] });
+    api.listReplicaPipelines.mockRejectedValue(new Error("网络中断"));
+    const previous: StudioTask = {
+      id: "pipe-no-batch",
+      backendKind: "replica_pipeline",
+      backendId: "pipe-no-batch",
+      projectId: "project-1",
+      title: "无批次的首帧任务",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-03T14:55:39Z",
+      updatedAt: "2026-12-03T15:10:56Z",
+    };
+
+    await expect(reloadTasks(user, [previous])).resolves.toEqual([
+      { ...previous, syncUnavailable: true },
+    ]);
+  });
+
+  it("复刻改名只更新标题并保留当前进度和候选", async () => {
+    const current: StudioTask = {
+      id: "pipe-rename",
+      backendKind: "replica_pipeline",
+      backendId: "pipe-rename",
+      title: "原视频标题",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-03T14:55:39Z",
+      progressLabel: "准备人物首帧",
+      firstFrame: {
+        generatedCount: 3,
+        checkedCount: 2,
+        passedCount: 0,
+      },
+    };
+    api.renameReplicaPipeline.mockResolvedValue({
+      id: "pipe-rename",
+      title: "客户改名",
+    });
+
+    await expect(
+      renameStudioGenerationTask(current, "  客户改名  "),
+    ).resolves.toEqual({ ...current, title: "客户改名" });
+    expect(api.renameReplicaPipeline).toHaveBeenCalledWith(
+      "pipe-rename",
+      "客户改名",
+    );
   });
 });
 
@@ -321,6 +510,66 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
       ["batch-2", "completed"],
     ]);
   });
+
+  it("复刻取数失败时批次 stub 只补成片，不覆盖旧的真实阶段与首帧子进度", () => {
+    const previous: StudioTask = {
+      ...base,
+      id: "pipeline-sync",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-sync",
+      batchId: "batch-sync",
+      type: "视频复刻",
+      title: "原视频标题",
+      progressLabel: "质检人物首帧",
+      progressStep: 3,
+      progressTotal: 5,
+      firstFrame: { generatedCount: 3, checkedCount: 1, passedCount: 1 },
+    };
+    const linkedBatchStub: StudioTask = {
+      ...base,
+      id: previous.id,
+      backendKind: "replica_pipeline",
+      backendId: previous.id,
+      batchId: previous.batchId,
+      title: "批次内部名",
+      deliverableCount: 1,
+      resultId: "result-sync",
+      syncUnavailable: true,
+    };
+
+    expect(mergePolledTasks([previous], [linkedBatchStub])).toEqual([
+      expect.objectContaining({
+        title: "原视频标题",
+        progressStep: 3,
+        firstFrame: expect.objectContaining({ checkedCount: 1 }),
+        deliverableCount: 1,
+        resultId: "result-sync",
+        syncUnavailable: true,
+      }),
+    ]);
+  });
+
+  it("复刻主任务出现后移除关联批次的重复行", () => {
+    const batch: StudioTask = {
+      ...base,
+      id: "batch-replica",
+      backendKind: "generation_batch",
+      backendId: "batch-replica",
+      batchId: "batch-replica",
+      type: "视频复刻",
+    };
+    const pipeline: StudioTask = {
+      ...base,
+      id: "pipeline-replica",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-replica",
+      batchId: "batch-replica",
+      type: "视频复刻",
+      title: "原视频标题",
+    };
+
+    expect(mergePolledTasks([batch], [pipeline])).toEqual([pipeline]);
+  });
 });
 
 it("sameTasks 判定任务清单是否无实质变化（P1-3）", () => {
@@ -408,7 +657,7 @@ describe("任务详情按稳定对象类型读取", () => {
         total_count: 1,
         terminal_count: 1,
         progress_percent: 100,
-        counts: { SUCCEEDED: 1 },
+        counts: { succeeded: 1 },
       },
       tasks: [
         {
@@ -459,6 +708,29 @@ describe("任务详情按稳定对象类型读取", () => {
       created_at: "2026-09-08T00:00:00Z",
       updated_at: "2026-09-08T00:01:00Z",
     } satisfies OralTaskRecord);
+    api.fetchReplicaPipeline.mockResolvedValue({
+      id: "pipeline-deep",
+      projectId: "project-1",
+      platform: "wechat_channels",
+      videoId: "video-1",
+      status: "DELIVERED",
+      stage: "delivered",
+      createdAt: "2026-09-08T00:00:00Z",
+      updatedAt: "2026-09-08T00:01:00Z",
+      awaitingSince: null,
+      title: "一家四口参观双层乡墅",
+      sourceTitle: "一家四口参观双层乡墅",
+      batchId: "batch-deep",
+      stageDetail: { sourceAssetId: "source-deep" },
+      coverUrl: "/media/deep-cover.jpg",
+      sourceFrameAssetId: "source-opening-deep",
+      feeSummary: {
+        settledCredits: 8,
+        reservedCredits: 3,
+        newCredits: 0,
+      },
+      progress: { step: 5, total: 5, label: "已交付" },
+    });
 
     await expect(
       loadStudioTaskDetail("generation_batch", "batch-deep"),
@@ -477,7 +749,28 @@ describe("任务详情按稳定对象类型读取", () => {
       backendId: "oral-deep",
       type: "数字人口播",
     });
+    await expect(
+      loadStudioTaskDetail("replica_pipeline", "pipeline-deep"),
+    ).resolves.toMatchObject({
+      id: "pipeline-deep",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-deep",
+      batchId: "batch-deep",
+      title: "一家四口参观双层乡墅",
+      status: "completed",
+      sourceAssetId: "source-deep",
+      sourceFrameAssetId: "source-opening-deep",
+      poster: "/media/deep-cover.jpg",
+      feeSummary: {
+        settledCredits: 8,
+        reservedCredits: 3,
+        newCredits: 0,
+      },
+      deliverableCount: 1,
+      resultId: "result-1",
+    });
     expect(api.getGenerationBatch).toHaveBeenCalledWith("batch-deep");
+    expect(api.getGenerationBatch).toHaveBeenCalledTimes(2);
     expect(api.getOralTask).toHaveBeenCalledWith("oral-deep");
   });
 });
@@ -1361,6 +1654,7 @@ describe("真实 Studio 只读适配器", () => {
       people: { nextCursor: "people-next", total: 9 },
       scenes: {},
       generationTasks: { nextCursor: "batch-next", total: 21 },
+      replicaTasks: { nextCursor: null, total: 0 },
       oralTasks: { loaded: 20, total: 21 },
     });
 

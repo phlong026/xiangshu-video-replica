@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import shutil
 import subprocess
@@ -28,12 +29,15 @@ from pg_test_kit import (
     require_pg_or_explicit_skip,
     upgrade_test_database_to_head,
 )
+from PIL import Image, ImageDraw
 
-from app.auth import CurrentUser, get_current_user_short_tx
+from app.auth import CurrentUser, get_current_user_short_tx, get_read_database
 from app.character_identity import REQUIRED_CHARACTER_VIEW_TYPES, encode_json
 from app.customer_fence import get_business_db
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool
 from app.db_portable import BusinessConnection
+from app.first_frames import ApilioImageProvider, FakeFirstFrameQualityInspector, GeneratedImage
+from app.storage import FakeStorageAdapter
 
 DATABASE = "replica_single_confirmation_e2e_test"
 ACTOR_ID = "single-confirmation-customer"
@@ -91,6 +95,12 @@ def client(dsn: str, actor: CurrentUser, monkeypatch: pytest.MonkeyPatch) -> Ite
     monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", SETTINGS_KEY)
     app.dependency_overrides[get_current_user_short_tx] = lambda: actor
     app.dependency_overrides[get_business_db] = lambda: _RouteDb(dsn, actor)
+
+    def read_test_database() -> Iterator[BusinessConnection]:
+        with psycopg.connect(dsn) as raw:
+            yield BusinessConnection.postgres(raw)
+
+    app.dependency_overrides[get_read_database] = read_test_database
     with TestClient(app) as test_client:
         yield test_client
 
@@ -348,11 +358,34 @@ def test_total_quote_then_same_key_initiation_reserves_one_total_authorization(
     assert count is not None and int(count[0]) == 1
 
 
-def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int) -> bytes:
+def _group_picture(*, count: int, replace_lead: bool) -> bytes:
+    """四个固定站位便于隔离质检器从实际解码帧读取人数，第一位是目标主角。"""
+    picture = Image.new("RGB", (320, 568), "#20364a")
+    pen = ImageDraw.Draw(picture)
+    for index, shirt in enumerate(
+        ("#3988e0" if replace_lead else "#e24444", "#65a262", "#cf9944", "#886ab0")[:count]
+    ):
+        x = 40 + index * 80
+        pen.ellipse((x - 13, 250, x + 13, 276), fill="#f2ccaa")
+        pen.rectangle((x - 15, 278, x + 15, 340), fill=shirt)
+    encoded = io.BytesIO()
+    picture.save(encoded, format="PNG")
+    return encoded.getvalue()
+
+
+def _picture_people(content: bytes) -> int:
+    with Image.open(io.BytesIO(content)) as image:
+        pixels = image.convert("RGB")
+        return sum(pixels.getpixel((40 + index * 80, 263))[0] > 190 for index in range(4))
+
+
+def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int, picture: bytes) -> bytes:
     """只生成本地可播放夹具，供应商响应内容不来自网络。"""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         pytest.skip("ffmpeg is required to validate the local MP4 fixture")
+    frame_path = path.with_suffix(".png")
+    frame_path.write_bytes(picture)
     subprocess.run(
         [
             ffmpeg,
@@ -360,10 +393,12 @@ def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int) -> by
             "-loglevel",
             "error",
             "-y",
-            "-f",
-            "lavfi",
+            "-loop",
+            "1",
+            "-framerate",
+            "24",
             "-i",
-            "testsrc2=size=320x568:rate=24",
+            str(frame_path),
             "-f",
             "lavfi",
             "-i",
@@ -412,6 +447,12 @@ def _mp4_duration_seconds(path: Path) -> float:
     return float(result.stdout.strip())
 
 
+@pytest.fixture(scope="module")
+def storage() -> FakeStorageAdapter:
+    # 数据库跨案例复用同一素材哈希，模拟对象库也应保留先前写入的字节。
+    return FakeStorageAdapter(provider="cos", bucket="single-confirmation")
+
+
 def _seed_uploaded_source(
     dsn: str, *, duration_seconds: int, source_content: bytes
 ) -> tuple[str, str, str]:
@@ -438,7 +479,12 @@ def _seed_uploaded_source(
                 f"cos://single-confirmation/reference-{duration_seconds}s.mp4",
                 hashlib.sha256(source_content).hexdigest(),
                 len(source_content),
-                json.dumps({"duration_seconds": duration_seconds}),
+                json.dumps(
+                    {
+                        "duration_seconds": duration_seconds,
+                        "original_filename": f"四人看乡墅-{duration_seconds}秒.mp4",
+                    }
+                ),
                 ACTOR_ID,
             ),
         )
@@ -482,23 +528,49 @@ def _seed_catalog_cache(
         raw.commit()
 
 
-class _FakeSourceFrameExtractor:
-    """仅替换媒体解码边界；任务入队、选择和质检仍为真实生产路径。"""
+class _GroupQualityInspector(FakeFirstFrameQualityInspector):
+    def inspect_source_frame_candidates(self, frames: list[Any]) -> Any:
+        result = super().inspect_source_frame_candidates(frames)
+        for frame, assessment in zip(frames, result.candidates, strict=True):
+            assessment.person_count = _picture_people(frame.image)
+        return result
 
-    def extract(
-        self, content: bytes, *, filename: str, timestamps_seconds: tuple[float, ...]
-    ) -> list[Any]:
-        from app.source_frames import ExtractedSourceFrame
+    def inspect_candidate(self, **kwargs: Any) -> Any:
+        assert kwargs["expected_person_count"] == 4
+        assert "讲解者" in kwargs["expected_subject"]
+        result = super().inspect_candidate(**kwargs)
+        return result.model_copy(
+            update={
+                "person_count": _picture_people(kwargs["candidate"].content),
+                "other_people_preserved": True,
+            }
+        )
 
-        assert content[4:8] == b"ftyp"
-        assert filename.endswith(".mp4")
+
+class _GroupImageProvider(ApilioImageProvider):
+    """本地模拟异步生图，只接受已知回执；重复 POST 能由调用次数查出。"""
+
+    def __init__(self, picture: bytes, *, interrupt_polling: bool) -> None:
+        self.picture = picture
+        self.calls = 0
+        self.interrupt_polling = interrupt_polling
+
+    @property
+    def account_fingerprint(self) -> str:
+        return hashlib.sha256(b"isolated-image-account").hexdigest()
+
+    def submit_edit(self, **kwargs: Any) -> str:
+        self.calls += 1
+        assert _picture_people(kwargs["source_image"].content) == 4
+        return "isolated-original-receipt"
+
+    def poll_edit(self, task_id: str, *, output_count: int) -> list[GeneratedImage]:
+        assert task_id == "isolated-original-receipt"
+        if self.interrupt_polling:
+            raise OSError("隔离夹具模拟回执暂时无法读取")
         return [
-            ExtractedSourceFrame(
-                timestamp_seconds=timestamp,
-                image=b"\x89PNG\r\n\x1a\nlocal-frame",
-                technical_score=0.95,
-            )
-            for timestamp in timestamps_seconds
+            GeneratedImage(content=self.picture, content_type="image/png")
+            for _ in range(output_count)
         ]
 
 
@@ -516,8 +588,14 @@ def _fake_video_frames(_content: bytes) -> list[Any]:
 
 
 @pytest.mark.parametrize(
-    ("source_kind", "duration_seconds"),
-    [("upload", 15), ("upload", 24), ("catalog", 15)],
+    ("source_kind", "duration_seconds", "candidate_people"),
+    [
+        ("upload", 15, 4),
+        ("upload", 24, 4),
+        ("catalog", 15, 4),
+        ("catalog", 24, 4),
+        ("catalog", 15, 3),
+    ],
 )
 def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
     dsn: str,
@@ -526,25 +604,39 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
     client: TestClient,
     source_kind: str,
     duration_seconds: int,
+    candidate_people: int,
+    storage: FakeStorageAdapter,
 ) -> None:
     """同一总价授权的 pipeline 自动出片；仅媒体/模型边界使用隔离 Fake。"""
     from app.analysis import FakeGemini
-    from app.first_frames import FakeFirstFrameQualityInspector, FakeImageProvider
     from app.generation import FakeH3Provider
     from app.generation_worker import run_pg_worker_once
-    from app.storage import FakeStorageAdapter
+    from app.source_frames import FFmpegSourceFrameExtractor
 
+    storyboard = json.loads(
+        FakeGemini().analyze(video_uri="fixture.mp4", duration_seconds=duration_seconds).text
+    )
+    for shot in storyboard["shots"]:
+        shot.update(
+            person_count=4, subject="最左侧穿红衣的讲解者", composition="四人同框，主讲人居左"
+        )
+    candidate = _group_picture(count=candidate_people, replace_lead=True)
+    exercise_recovery = source_kind == "upload" and duration_seconds == 24
+    image_provider = _GroupImageProvider(candidate, interrupt_polling=exercise_recovery)
+    recovered = False
+    inspector = _GroupQualityInspector()
     reference_content = _write_mp4_fixture(
         tmp_path / f"reference-{duration_seconds}s.mp4",
         duration_seconds=duration_seconds,
         tone_hz=440,
+        picture=_group_picture(count=4, replace_lead=False),
     )
     simulated_result = _write_mp4_fixture(
         tmp_path / f"simulated-result-{duration_seconds}s.mp4",
         duration_seconds=duration_seconds,
         tone_hz=880,
+        picture=candidate,
     )
-    storage = FakeStorageAdapter(provider="cos", bucket="single-confirmation")
     if source_kind == "upload":
         project_id, source_asset_id, character_version_id = _seed_uploaded_source(
             dsn, duration_seconds=duration_seconds, source_content=reference_content
@@ -555,7 +647,7 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
         video_id = source_asset_id
     else:
         video_id, character_version_id = _seed_case(
-            dsn, duration_seconds=duration_seconds, case_kind="catalog"
+            dsn, duration_seconds=duration_seconds, case_kind=f"catalog-{candidate_people}"
         )
         project_id = None
         source_asset_id = None
@@ -569,7 +661,7 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
             content_type="image/png",
         )
     provider = FakeH3Provider(result_content=simulated_result)
-    idempotency_key = f"single-total-{source_kind}-{duration_seconds}-seconds"
+    idempotency_key = f"single-total-{source_kind}-{duration_seconds}-{candidate_people}"
     quote = client.post(
         "/api/viral/replica-total-quote",
         json={
@@ -599,12 +691,25 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
     started = client.post(start_path, json=start_payload)
     assert started.status_code == 202, started.text
     pipeline_id = str(started.json()["id"])
+
+    def listed_task() -> dict[str, Any]:
+        response = client.get("/api/viral/replica-pipelines")
+        assert response.status_code == 200, response.text
+        [item] = [item for item in response.json()["items"] if item["id"] == pipeline_id]
+        return item
+
+    initial = listed_task()
+    assert initial["title"] == (
+        f"四人看乡墅-{duration_seconds}秒" if source_kind == "upload" else "一次授权验收素材"
+    )
+    assert initial["status"] == "ENQUEUED" and not initial.get("batchId")
     replay = client.post(start_path, json=start_payload)
     assert replay.status_code == 202 and replay.json()["id"] == pipeline_id
 
     monkeypatch.setenv(DATABASE_URL_ENV, dsn)
     monkeypatch.delenv("VIDEO_REPLICA_CUSTOMER_PRODUCTION", raising=False)
     close_pg_pool()
+    saw_uncertain = False
     observed_statuses: list[str] = []
     try:
         for turn in range(48):
@@ -612,11 +717,13 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
                 worker_id=f"single-confirmation-worker-{duration_seconds}-{turn}",
                 storage=storage,
                 first_frame_storage=storage,
-                analysis_provider=FakeGemini(),
-                image_provider=FakeImageProvider(),
-                first_frame_quality_inspector=FakeFirstFrameQualityInspector(),
-                source_frame_extractor=_FakeSourceFrameExtractor(),
-                source_frame_quality_inspector=FakeFirstFrameQualityInspector(),
+                analysis_provider=FakeGemini(
+                    analysis_json=json.dumps(storyboard, ensure_ascii=False)
+                ),
+                image_provider=image_provider,
+                first_frame_quality_inspector=inspector,
+                source_frame_extractor=FFmpegSourceFrameExtractor(),
+                source_frame_quality_inspector=inspector,
                 generation_provider=provider,
                 video_frame_extractor=_fake_video_frames,
                 # 一轮同时让该 pipeline 的子任务出队，避免父任务轮询优先级
@@ -631,6 +738,53 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
                 assert row is not None
                 status = str(row[0])
                 observed_statuses.append(status)
+                if exercise_recovery and not recovered:
+                    child = raw.execute(
+                        "SELECT f.id, f.status, b.state FROM first_frame_tasks f "
+                        "JOIN replica_pipeline_tasks p ON p.first_frame_task_id=f.id "
+                        "JOIN billing_operations b ON b.source_id=f.id "
+                        "AND b.service='first_frame' WHERE p.id=%s",
+                        (pipeline_id,),
+                    ).fetchone()
+                    # 先让父任务完整观察一次未知结果，再核对并恢复它。
+                    if child and child[1] == "SUBMISSION_UNCERTAIN" and saw_uncertain:
+                        from app.image_tasks import (
+                            apply_first_frame_reconcile,
+                            first_frame_reconcile_decision,
+                            prepare_first_frame_reconcile,
+                        )
+
+                        assert status == "FIRST_FRAMING" and child[2] == "PENDING"
+                        image_provider.interrupt_polling = False
+                        plan = prepare_first_frame_reconcile(
+                            BusinessConnection.postgres(raw), task_id=child[0]
+                        )
+                        raw.commit()
+                        decision, code = first_frame_reconcile_decision(plan, image_provider)
+                        assert decision == "RESUME"
+                        apply_first_frame_reconcile(
+                            BusinessConnection.postgres(raw),
+                            task_id=child[0],
+                            decision=decision,
+                            detail_code=code,
+                            actor=CurrentUser(
+                                id=ACTOR_ID,
+                                username=ACTOR_ID,
+                                display_name="测试运维",
+                                role="employee",
+                            ),
+                        )
+                        recovered = True
+                    elif child and child[1] == "SUBMISSION_UNCERTAIN":
+                        from app.usage_billing import reconcile_operations
+
+                        reconcile_operations(BusinessConnection.postgres(raw))
+                        saw_uncertain = True
+                if status == "FIRST_FRAMING":
+                    assert listed_task()["status"] == "FIRST_FRAMING"
+                if candidate_people != 4 and status == "FAILED":
+                    assert row[1]["failureCode"] == "FIRST_FRAME_QUALITY_REJECTED"
+                    break
                 if status == "DELIVERED":
                     break
                 assert status not in {"FAILED", "CANCELLED", "AWAIT_CONFIRM"}, json.dumps(
@@ -649,6 +803,33 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
     finally:
         close_pg_pool()
 
+    assert recovered == exercise_recovery
+    final_item = listed_task()
+    assert final_item["title"] == initial["title"]
+    assert image_provider.calls == 1
+    response = client.get(f"/api/viral/replica-pipelines/{pipeline_id}")
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["title"] == final_item["title"]
+    assert detail["status"] == final_item["status"]
+    if candidate_people != 4:
+        assert detail["feeSummary"]["settledCredits"] == 3 + 6
+        assert detail["feeSummary"]["reservedCredits"] == 0
+        assert all(
+            "PERSON_COUNT_INVALID" in item["issueCodes"]
+            for item in detail["firstFrame"]["candidates"]
+        )
+        assert final_item["status"] == "FAILED" and not final_item.get("batchId")
+        assert final_item["firstFrame"]["checkedCount"] == 3
+        assert final_item["firstFrame"]["passedCount"] == 0
+        assert _wallet(dsn) == (10000 - 3 - 6, 0)
+        with psycopg.connect(dsn) as raw:
+            assert raw.execute(
+                "SELECT count(*) FROM generation_batches WHERE project_id=%s",
+                (final_item["projectId"],),
+            ).fetchone() == (0,)
+        return
+    assert final_item["status"] == "DELIVERED" and final_item["batchId"]
     with psycopg.connect(dsn) as raw:
         pipeline = raw.execute(
             "SELECT status, batch_id, awaiting_since, project_id, import_task_id "

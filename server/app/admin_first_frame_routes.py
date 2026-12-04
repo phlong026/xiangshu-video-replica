@@ -32,10 +32,12 @@ def reconcile_first_frame_task(task_id: str, actor: AdminWriter) -> dict[str, ob
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
         plan = prepare_first_frame_reconcile(conn, task_id=task_id)
-        provider = get_image_provider(conn)
+        provider = None if plan.billing_closed else get_image_provider(conn)
     raw_decision: Literal["RESUME", "FAIL", "RETRY"]
     detail_code: str | None
-    if not isinstance(provider, ApilioImageProvider):
+    if plan.billing_closed:
+        raw_decision, detail_code = "FAIL", "FIRST_FRAME_BILLING_CLOSED"
+    elif not isinstance(provider, ApilioImageProvider):
         # The receipt belongs to an Apilio account; a different (or fake)
         # provider configuration can never poll it — the config has changed.
         raw_decision, detail_code = "FAIL", "IMAGE_TASK_PROVIDER_CHANGED"

@@ -84,6 +84,12 @@ function createAppFetchMock() {
         json: async () => ({ items: [batch], next_cursor: null, total: 1 }),
       });
     }
+    if (url.includes("/api/viral/replica-pipelines?")) {
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({ items: [], nextCursor: null, total: 0 }),
+      });
+    }
     if (url.endsWith(`/api/generation-batches/${batch.id}`)) {
       return Promise.resolve({ ok: true, json: async () => batch });
     }

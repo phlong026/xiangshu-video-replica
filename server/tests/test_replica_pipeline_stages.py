@@ -1002,8 +1002,22 @@ def _seed_first_framing_done_stages(
         },
         "sfc-1": {
             "candidates": [
-                {"asset_id": "sfb", "timestamp_seconds": 2.0},
-                {"asset_id": "sfa", "timestamp_seconds": 0.0},
+                {
+                    "asset_id": "sfb",
+                    "timestamp_seconds": 2.0,
+                    "semantic_assessment": {
+                        "person_count": 1,
+                        "motion_blur_detected": False,
+                    },
+                },
+                {
+                    "asset_id": "sfa",
+                    "timestamp_seconds": 0.0,
+                    "semantic_assessment": {
+                        "person_count": 1,
+                        "motion_blur_detected": False,
+                    },
+                },
             ]
         },
     }
@@ -1035,6 +1049,69 @@ def test_first_framing_source_stage_picks_opening_frame(
     first_frame = detail.get("firstFrame", {})
     assert first_frame.get("substage") == "candidates"
     assert first_frame.get("candidateTaskId") == "ff-1"
+
+
+@pytest.mark.parametrize(
+    "subject", ["多人", "一家人", "一家四口", "四个人", "4人", "男子", "讲解者", "女子", "左侧两人"]
+)
+def test_first_framing_rejects_generic_multi_person_subject_before_paid_generation(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], subject: str
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = f"ff-generic-{len(subject)}-{ord(subject[0])}"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    _stub_domains["version_payload"]["shot-1"]["shots"][0].update(
+        {"person_count": 4, "subject": subject}
+    )
+    stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    _release_for_next_round(biz, pipeline_id)
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_OPENING_UNVERIFIED"
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
+
+
+def test_group_target_resolves_only_a_distinguishable_visible_primary() -> None:
+    shot = {
+        "subject": "讲解者",
+        "person_count": 2,
+        "facts": {
+            "primary_subject_id": "s1",
+            "subjects": [
+                {"subject_id": "s1", "kind": "PERSON", "visibility": "VISIBLE", "label": "讲解者"},
+                {"subject_id": "s2", "kind": "PERSON", "visibility": "VISIBLE", "label": "游客"},
+            ],
+        },
+    }
+    assert not stages._opening_subject_is_specific(shot)
+    shot["subject"] = "最左侧的讲解者"
+    shot["facts"]["subjects"][0]["label"] = shot["subject"]
+    assert stages._opening_subject_is_specific(shot)
+    shot["facts"]["subjects"][1]["label"] = shot["subject"]
+    assert not stages._opening_subject_is_specific(shot)
+    shot["facts"]["subjects"][1]["label"] = "游客"
+    shot["facts"]["subjects"][0]["visibility"] = "OFFSCREEN"
+    assert not stages._opening_subject_is_specific(shot)
+
+
+def test_first_framing_requires_person_count_evidence_before_paid_generation(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot="ff-no-evidence")
+    _stub_domains["version_payload"]["sfc-1"]["candidates"] = [
+        {"asset_id": "sfa", "timestamp_seconds": 0.0}
+    ]
+    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-no-evidence"))
+    _release_for_next_round(biz, pipeline_id)
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-no-evidence"))
+
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
 
 
 def test_authorized_first_frame_uses_frozen_three_image_snapshot(
@@ -1169,6 +1246,55 @@ def test_first_framing_all_quality_rejected_fails(
     lease = _acquire(biz, slot="ff3")
     result = stages.run_pipeline_stage(biz, lease)
     assert result.kind == "failed" and result.failure_code == "FIRST_FRAME_QUALITY_REJECTED"
+
+
+@pytest.mark.parametrize(
+    "quality",
+    [
+        {
+            "passed": True,
+            "inspection": {"person_count": 3, "other_people_preserved": True},
+        },
+        {"passed": True, "inspection": {"person_count": 4}},
+        {"passed": True},
+        {"passed": "false", "inspection": {"person_count": 4, "other_people_preserved": True}},
+    ],
+)
+def test_authorized_multi_person_candidate_requires_current_quality_evidence(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], quality: dict[str, Any]
+) -> None:
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot="ff-multi-evidence")
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(
+        pipeline_id, "u-ff-multi-evidence", duration=8
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+    opening = _stub_domains["version_payload"]["shot-1"]["shots"][0]
+    opening.update(person_count=4, subject="最左侧穿红衣的讲解者")
+    for candidate in _stub_domains["version_payload"]["sfc-1"]["candidates"]:
+        candidate["semantic_assessment"]["person_count"] = 4
+    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-multi-evidence"))
+    _release_for_next_round(biz, pipeline_id)
+    stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-multi-evidence"))
+    _release_for_next_round(biz, pipeline_id)
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-1")] = (
+        "SUCCEEDED",
+        {"result_version_id": "ffc-multi", "error_code": None, "retryable": 0},
+    )
+    _stub_domains["version_payload"]["ffc-multi"] = {
+        "candidates": [{"asset_id": "legacy-pass", "quality": quality}]
+    }
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="ff-multi-evidence"))
+
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_QUALITY_REJECTED"
+    assert "first_frame_confirm_kwargs" not in _stub_domains
 
 
 def test_first_framing_without_quality_requires_human_selection(

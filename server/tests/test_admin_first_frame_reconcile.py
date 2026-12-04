@@ -177,6 +177,31 @@ def test_reconcile_route_resumes_alive_provider_task(api, reconcile_dsn: str) ->
     assert row["error_code"] == "IMAGE_TASK_RECONCILE_RESUMED"
 
 
+def test_reconcile_released_or_missing_replica_bill_cannot_start_paid_work(
+    api, reconcile_dsn: str
+) -> None:
+    import psycopg
+
+    client, stub = api
+    task_id = "ff-missing-bill"
+    _seed_uncertain(reconcile_dsn, task_id, with_receipt=True)
+    with psycopg.connect(reconcile_dsn) as conn:
+        conn.execute(
+            "INSERT INTO replica_pipeline_tasks "
+            "(id,owner_user_id,project_id,platform,video_id,request_hash,status,stage,"
+            "idempotency_key,next_poll_at,first_frame_task_id,stage_detail) "
+            "VALUES ('legacy-missing','u1','proj-1','upload','asset','hash','FIRST_FRAMING',"
+            "'first_frame','legacy-receipt',now(),%s,%s)",
+            (task_id, json.dumps({"totalAuthorization": {}})),
+        )
+    stub["provider"] = _StubProvider("success")
+    response = client.post(f"/api/control/first-frame-tasks/{task_id}/reconcile")
+    assert response.status_code == 200
+    assert response.json()["result"] == "FAILED"
+    assert response.json()["detail_code"] == "FIRST_FRAME_BILLING_CLOSED"
+    assert _task_row(reconcile_dsn, task_id)["status"] == "FAILED"
+
+
 def test_reconcile_route_fails_dead_provider_task(api, reconcile_dsn: str) -> None:
     client, stub = api
     _seed_uncertain(reconcile_dsn, "ff-route-2", with_receipt=True)

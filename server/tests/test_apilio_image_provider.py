@@ -1101,6 +1101,224 @@ def test_legacy_reference_prompt_targets_only_the_analysed_primary_subject():
     assert "不得把目标人物外观扩散到旁人" in prompt
 
 
+def test_multi_person_appearance_carries_confirmed_opening_person_count():
+    from app.first_frames import derive_project_appearance_spec
+
+    appearance = derive_project_appearance_spec(
+        analysis_payload={
+            "shots": [
+                {
+                    "start_time": 0,
+                    "end_time": 5,
+                    "subject": "主讲人",
+                    "action": "带一家人参观乡墅",
+                    "scene": "客厅",
+                    "person_count": 4,
+                }
+            ]
+        },
+        source_analysis_version_id="analysis-1",
+        source_timestamp_seconds=2,
+    )
+
+    assert appearance.expected_person_count == 4
+    assert appearance.as_payload()["expected_person_count"] == 4
+
+
+@pytest.mark.parametrize(
+    ("person_count", "identity_score", "outfit_score", "others_preserved", "issue"),
+    [
+        (2, 0.95, 0.95, True, "PERSON_COUNT_INVALID"),
+        (3, 0.95, 0.95, True, "PERSON_COUNT_INVALID"),
+        (5, 0.95, 0.95, True, "PERSON_COUNT_INVALID"),
+        (4, 0.2, 0.95, True, "IDENTITY_MISMATCH"),
+        (4, 0.95, 0.2, True, "OUTFIT_MISMATCH"),
+        (4, 0.95, 0.95, False, "OTHER_PEOPLE_CHANGED"),
+    ],
+)
+def test_multi_person_quality_rejects_each_broken_opening_contract(
+    person_count,
+    identity_score,
+    outfit_score,
+    others_preserved,
+    issue,
+):
+    from app.first_frames import (
+        FirstFrameCandidateInspection,
+        evaluate_first_frame_candidate_quality,
+    )
+
+    inspection = FirstFrameCandidateInspection(
+        person_count=person_count,
+        identity_match_score=identity_score,
+        full_person_reconstruction_score=0.95,
+        outfit_match_score=outfit_score,
+        pose_preserved=True,
+        framing_preserved=True,
+        scene_preserved=True,
+        anatomy_valid=True,
+        head_only_replacement_detected=False,
+        original_body_retained=False,
+        other_people_preserved=others_preserved,
+        text_detected=False,
+        notes=[],
+        provider="fixture",
+        model="fixture",
+    )
+
+    quality = evaluate_first_frame_candidate_quality(
+        inspection,
+        attempt=1,
+        expected_person_count=4,
+    )
+
+    assert quality.passed is False
+    assert issue in quality.issue_codes
+
+
+def test_multi_person_quality_accepts_target_replacement_with_bystanders_preserved():
+    from app.first_frames import (
+        FirstFrameCandidateInspection,
+        evaluate_first_frame_candidate_quality,
+    )
+
+    quality = evaluate_first_frame_candidate_quality(
+        FirstFrameCandidateInspection(
+            person_count=4,
+            identity_match_score=0.95,
+            full_person_reconstruction_score=0.95,
+            outfit_match_score=0.95,
+            pose_preserved=True,
+            framing_preserved=True,
+            scene_preserved=True,
+            anatomy_valid=True,
+            head_only_replacement_detected=False,
+            original_body_retained=False,
+            other_people_preserved=True,
+            text_detected=False,
+            notes=[],
+            provider="fixture",
+            model="fixture",
+        ),
+        attempt=1,
+        expected_person_count=4,
+    )
+
+    assert quality.passed is True
+    assert quality.issue_codes == []
+
+
+def test_multi_person_resume_rechecks_legacy_quality_without_bystander_evidence():
+    from types import SimpleNamespace
+
+    from app.first_frames import (
+        FirstFrameCandidateInspection,
+        FirstFrameQualityResult,
+        GeneratedImage,
+        perform_first_frame_generation,
+    )
+
+    legacy_inspection = FirstFrameCandidateInspection.model_validate(
+        {
+            "person_count": 4,
+            "identity_match_score": 0.95,
+            "full_person_reconstruction_score": 0.95,
+            "outfit_match_score": 0.95,
+            "pose_preserved": True,
+            "framing_preserved": True,
+            "scene_preserved": True,
+            "anatomy_valid": True,
+            "head_only_replacement_detected": False,
+            "original_body_retained": False,
+            "text_detected": False,
+            "notes": [],
+            "provider": "legacy",
+            "model": "legacy",
+        }
+    )
+    candidate = GeneratedImage(
+        content=b"paid-image",
+        content_type="image/png",
+        quality=FirstFrameQualityResult(
+            passed=True,
+            attempt=1,
+            issue_codes=[],
+            inspection=legacy_inspection,
+        ),
+        quality_attempt=1,
+    )
+
+    class Inspector:
+        calls = 0
+
+        def inspect_candidate(self, **kwargs):
+            self.calls += 1
+            assert kwargs["expected_person_count"] == 4
+            assert kwargs["expected_subject"] == "主讲人"
+            return legacy_inspection.model_copy(update={"other_people_preserved": True})
+
+    inspector = Inspector()
+    work = SimpleNamespace(
+        model="gpt-image-2",
+        effective_prompt="替换主讲人",
+        quantity=1,
+        source_image=image(b"source", "image/png", "source.png"),
+        reference_images=[image(b"reference", "image/png", "reference.png")],
+        project_appearance=SimpleNamespace(
+            outfit_description="深色工作服",
+            expected_person_count=4,
+            subject="主讲人",
+        ),
+    )
+
+    result = perform_first_frame_generation(
+        work,
+        provider=SimpleNamespace(edit=lambda **_kwargs: pytest.fail("不应重复生成")),
+        quality_inspector=inspector,
+        auto_inspect=True,
+        resumed_candidates=[candidate],
+    )
+
+    assert inspector.calls == 1
+    assert result[0].quality is not None
+    assert result[0].quality.inspection.other_people_preserved is True
+
+
+def test_automatic_first_frame_requires_confirmed_person_count_before_provider_call():
+    from types import SimpleNamespace
+
+    from app.first_frames import (
+        FakeFirstFrameQualityInspector,
+        FirstFrameQualityInspectorFailed,
+        perform_first_frame_generation,
+    )
+
+    class Provider:
+        def edit(self, **_kwargs):
+            pytest.fail("人数未确认时不应调用付费生图")
+
+    work = SimpleNamespace(
+        model="gpt-image-2",
+        effective_prompt="替换主讲人",
+        quantity=3,
+        source_image=image(b"source", "image/png", "source.png"),
+        reference_images=[image(b"reference", "image/png", "reference.png")],
+        project_appearance=SimpleNamespace(
+            outfit_description="深色工作服",
+            expected_person_count=None,
+            subject="主讲人",
+        ),
+    )
+
+    with pytest.raises(FirstFrameQualityInspectorFailed, match="人数"):
+        perform_first_frame_generation(
+            work,
+            provider=Provider(),
+            quality_inspector=FakeFirstFrameQualityInspector(),
+            auto_inspect=True,
+        )
+
+
 def test_scene_provider_timeout_does_not_resubmit_paid_generation():
     from types import SimpleNamespace
 
@@ -1520,7 +1738,11 @@ def test_automatic_first_frames_resume_inspection_without_regenerating_images():
         quantity=3,
         source_image=image(b"source", "image/png", "source.png"),
         reference_images=[image(b"reference", "image/png", "reference.png")],
-        project_appearance=SimpleNamespace(outfit_description="深色工作服"),
+        project_appearance=SimpleNamespace(
+            outfit_description="深色工作服",
+            expected_person_count=1,
+            subject="主讲人",
+        ),
     )
     provider, inspector = Provider(), Inspector()
     checkpoints = []

@@ -118,7 +118,7 @@ REPO_ROOT = SERVER_DIR.parent
 # 发布域三表平台 CHECK 的快手值，计数不变，digest 随约束定义重算。
 # 20261120T1000_account_diagnosis（账号诊断 P0）再追加两张表并种子价目行，
 # counts/表名集/digest 均按上方 HEAD_SCHEMA_COUNTS 注释重算。
-HEAD_REVISION = "20261203T1000_training_material_cos"
+HEAD_REVISION = "20261203T1100_replica_pipeline_list_indexes"
 
 
 @pytest.mark.pg
@@ -468,14 +468,15 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 校验在 API 层 Literal 收口，本迁移不加 CHECK），故 columns +1，其余计数与
 # 表名集不变；digest 在空库→新 head 的 PG16 探针库重算。
 # 经营核对与收入凭证新增两张表和一个经营视图。培训素材 COS 迁移再增加
-# storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。
+# storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
+# 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "check_constraints": 419,
     "columns": 1672,
     "foreign_keys": 232,
     "identity_columns": 0,
     "jsonb_columns": 18,
-    "partial_indexes": 52,
+    "partial_indexes": 54,
     "primary_keys": 146,
     "sequences": 8,
     "tables": 146,
@@ -759,8 +760,8 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 重算；表名集与计数完全相同，仅三条平台 CHECK 的定义变化。
 # 2026-11-24 充值最低额与步长列默认值调整后，在隔离 PG16 空库升级至 head 实测。
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
-# 2026-12-03: Recomputed on PostgreSQL 16 after the training-material COS migration.
-HEAD_SCHEMA_DIGEST = "0d7e487287449bbc481a73e397006b63be24c1abddca5a14bb5400577563d663"
+# 2026-12-03: Recomputed on PostgreSQL 16 after replica pipeline list indexes.
+HEAD_SCHEMA_DIGEST = "f75df6bbc48691abf7f77eea3da43c0e7214bd2a68d593f95ec29433fda61abd"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

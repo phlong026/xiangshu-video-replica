@@ -1661,7 +1661,7 @@ describe("V1.4 workspace integration", () => {
       await vi.advanceTimersByTimeAsync(20_000);
     });
 
-    expect(live.reloadTasks).toHaveBeenCalledWith(reviewUser);
+    expect(live.reloadTasks).toHaveBeenCalledWith(reviewUser, [runningTask]);
     // "已完成" appears as both the filter tab and the refreshed row status.
     expect(screen.getAllByText("已完成")).toHaveLength(2);
     expect(screen.queryByText("生成中 45%")).not.toBeInTheDocument();

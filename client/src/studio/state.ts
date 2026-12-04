@@ -112,10 +112,13 @@ export function studioRouteFromHash(hash: string): Pick<
     returnTo: undefined,
   };
   const taskMatch = raw.match(
-    /^task-detail\/(generation_batch|oral_task)\/([^/]+)$/,
+    /^task-detail\/(generation_batch|oral_task|replica_pipeline)\/([^/]+)$/,
   );
   if (taskMatch) {
-    const kind = taskMatch[1] as "generation_batch" | "oral_task";
+    const kind = taskMatch[1] as
+      | "generation_batch"
+      | "oral_task"
+      | "replica_pipeline";
     const backendId = decodeRouteId(taskMatch[2] ?? "");
     result.page = "task-detail";
     result.selectedTaskKind = kind;

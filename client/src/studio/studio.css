@@ -1154,6 +1154,25 @@ html:has(.studio-shell) {
   color: #858c7d;
   font-size: var(--font-caption);
 }
+.studio-task-stage {
+  display: grid;
+  gap: 5px;
+  min-width: 150px;
+}
+.studio-task-stage-points {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(18px, 1fr);
+  gap: 4px;
+}
+.studio-task-stage-points i {
+  height: 3px;
+  border-radius: 999px;
+  background: #3f473a;
+}
+.studio-task-stage-points i.is-reached {
+  background: #78c957;
+}
 .studio-home-section-heading .studio-button {
   min-height: 30px;
   font-size: var(--font-label);
@@ -1207,6 +1226,50 @@ html:has(.studio-shell) {
   background: #11140f;
   color: #eef1e8;
   padding: 8px 10px;
+}
+.studio-task-title-copy {
+  display: grid;
+  gap: 3px;
+}
+.studio-task-title-text {
+  color: #e7e9de;
+  font-weight: 600;
+}
+.studio-task-title-meta {
+  color: #858c7d;
+  font-size: var(--font-caption);
+}
+.studio-task-failure {
+  border-left: 3px solid #e87150;
+  color: #e6aa97;
+  padding-left: 12px;
+}
+.studio-replica-candidates {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+}
+.studio-replica-candidate {
+  aspect-ratio: 9 / 16;
+  border-radius: 8px;
+  object-fit: cover;
+  width: 100%;
+}
+.studio-replica-candidate-card {
+  display: grid;
+  gap: 6px;
+}
+.studio-replica-candidate-issues {
+  color: #c79d8f;
+  font-size: var(--font-caption);
+}
+.studio-replica-candidates .studio-replica-candidate:not(img) {
+  align-items: center;
+  background: #171817;
+  color: #858c7d;
+  display: flex;
+  justify-content: center;
+  text-align: center;
 }
 .studio-task-actions {
   display: flex;

@@ -10,6 +10,7 @@ test_replica_pipeline_* 套件覆盖。本套件验证三层：
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Iterator
 from typing import Any
@@ -36,6 +37,67 @@ def _seed_user(conn: BusinessConnection, user_id: str) -> None:
         "ON CONFLICT (id) DO NOTHING",
         (user_id, user_id, user_id),
     )
+
+
+def _seed_pipeline_list_item(
+    conn: BusinessConnection,
+    *,
+    owner: str,
+    suffix: str,
+    status: str = "FAILED",
+    detail: dict[str, object] | None = None,
+    source_filename: str | None = None,
+) -> str:
+    _seed_user(conn, owner)
+    project_id = f"list-project-{suffix}"
+    pipeline_id = f"list-pipeline-{suffix}"
+    conn.execute(
+        "INSERT INTO projects (id, owner_user_id, name) VALUES (%s, %s, %s)",
+        (project_id, owner, "普通项目名"),
+    )
+    video_id = f"catalog-{suffix}"
+    platform = "wechat_channels"
+    if source_filename is not None:
+        video_id = f"list-asset-{suffix}"
+        platform = "upload"
+        conn.execute(
+            """
+            INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes,
+                content_type, created_by_user_id, metadata_json)
+            VALUES (%s, %s, 'VIDEO', %s, %s, 10, 'video/mp4', %s, %s)
+            """,
+            (
+                video_id,
+                project_id,
+                f"cos://test/projects/{project_id}/uploads/{video_id}/{source_filename}",
+                f"sha-{suffix}",
+                owner,
+                json.dumps({"original_filename": source_filename}),
+            ),
+        )
+    conn.execute(
+        """
+        INSERT INTO replica_pipeline_tasks (
+            id, owner_user_id, project_id, platform, video_id, request_hash,
+            status, stage, character_version_id, project_fingerprint,
+            idempotency_key, next_poll_at, stage_detail
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'character', %s, %s, now(), %s)
+        """,
+        (
+            pipeline_id,
+            owner,
+            project_id,
+            platform,
+            video_id,
+            f"hash-{suffix}",
+            status,
+            "first_frame:failed" if status == "FAILED" else "delivered",
+            f"fingerprint-{suffix}",
+            f"{owner}:key-{suffix}",
+            json.dumps(detail or {}),
+        ),
+    )
+    return pipeline_id
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -72,11 +134,568 @@ def test_routes_registered_on_main_app() -> None:
     assert "post" in paths["/api/viral/replica-guide/seen"]
     assert "post" in paths["/api/viral/replica-pipelines"]
     assert "post" in paths["/api/viral/replica-pipelines/upload"]
+    assert "get" in paths["/api/viral/replica-pipelines"]
     assert "get" in paths["/api/viral/replica-pipelines/active"]
     assert "get" in paths["/api/viral/replica-pipelines/{pipeline_id}"]
+    assert "patch" in paths["/api/viral/replica-pipelines/{pipeline_id}/title"]
     for suffix in ("confirm", "cancel", "regenerate", "accept-partial"):
         entry = paths[f"/api/viral/replica-pipelines/{{pipeline_id}}/{suffix}"]
         assert "post" in entry
+
+
+def test_pipeline_list_is_owner_scoped_paginated_and_uses_source_filename(
+    biz: BusinessConnection,
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines
+
+    owner = "pipeline-list-owner"
+    other = "pipeline-list-other"
+    first_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="filename-a",
+        detail={"sourceDurationMs": 15_000},
+        source_filename="一家四口参观乡墅.mp4",
+    )
+    second_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="filename-b",
+        detail={
+            "sourceTitle": "受理时冻结标题",
+            "totalAuthorization": {"durationSeconds": 24},
+        },
+    )
+    _seed_pipeline_list_item(biz, owner=other, suffix="hidden")
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    first_page = list_replica_pipelines(biz, actor, limit=1)
+    assert first_page["total"] == 2
+    assert len(first_page["items"]) == 1
+    assert first_page["nextCursor"]
+    second_page = list_replica_pipelines(biz, actor, limit=1, cursor=str(first_page["nextCursor"]))
+    returned = [first_page["items"][0], second_page["items"][0]]
+    assert {item["id"] for item in returned} == {first_id, second_id}
+    assert {item["title"] for item in returned} == {
+        "一家四口参观乡墅",
+        "受理时冻结标题",
+    }
+    assert all(item["progress"]["total"] == 5 for item in returned)
+    assert {item["durationSeconds"] for item in returned} == {15, 24}
+    assert second_page["nextCursor"] is None
+
+
+def test_pipeline_list_rejects_cursor_with_invalid_timestamp(
+    biz: BusinessConnection,
+) -> None:
+    from fastapi import HTTPException
+
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines
+
+    owner = "pipeline-list-invalid-cursor"
+    _seed_user(biz, owner)
+    cursor = (
+        base64.urlsafe_b64encode(json.dumps(["not-a-timestamp", "pipeline-id"]).encode())
+        .decode()
+        .rstrip("=")
+    )
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    with pytest.raises(HTTPException) as rejected:
+        list_replica_pipelines(biz, actor, cursor=cursor)
+    assert rejected.value.status_code == 422
+    assert rejected.value.detail["code"] == "REPLICA_PIPELINE_CURSOR_INVALID"
+
+
+def test_pipeline_list_and_detail_expose_safe_first_frame_failure(
+    biz: BusinessConnection,
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines, read_replica_pipeline
+
+    owner = "pipeline-first-frame-owner"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="quality",
+        detail={
+            "sourceTitle": "多人开场参考视频",
+            "failureCode": "FIRST_FRAME_QUALITY_REJECTED",
+            "failureMessage": "首帧候选未通过质检。",
+            "retryable": False,
+            "firstFrame": {
+                "substage": "candidates",
+                "sourceFrameAssetId": "opening-quality",
+                "expectedPersonCount": 4,
+            },
+        },
+    )
+    biz.execute(
+        "INSERT INTO viral_videos (platform, video_id, title, cover_key) "
+        "VALUES ('wechat_channels', 'catalog-quality', '原片', 'viral/test-cover.jpg')"
+    )
+    project_id = "list-project-quality"
+    version_id = "list-first-frame-version"
+    task_id = "list-first-frame-task"
+    candidate_payload = {
+        "candidates": [
+            {
+                "asset_id": "candidate-rejected",
+                "provider_task_id": "must-not-leak",
+                "quality": {
+                    "passed": False,
+                    "issue_codes": [
+                        "PERSON_COUNT_INVALID",
+                        "OUTFIT_MISMATCH",
+                        "OTHER_PEOPLE_CHANGED",
+                    ],
+                    "inspection": {"person_count": 3, "notes": ["内部识别细节不对外"]},
+                },
+            },
+            {"asset_id": "candidate-unchecked", "quality": {}},
+        ]
+    }
+    biz.execute(
+        """
+        INSERT INTO versions (
+            id, project_id, kind, version_number, payload_json, created_by_user_id
+        )
+        VALUES (%s, %s, 'first_frame_candidates', 1, %s, %s)
+        """,
+        (version_id, project_id, json.dumps(candidate_payload), owner),
+    )
+    biz.execute(
+        """
+        INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key,
+            request_hash, request_json, status, project_id, result_version_id)
+        VALUES (%s, %s, %s, %s, '{}', 'SUCCEEDED', %s, %s)
+        """,
+        (task_id, owner, "first-frame-key", "first-frame-hash", project_id, version_id),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
+        (task_id, pipeline_id),
+    )
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    item = list_replica_pipelines(biz, actor)["items"][0]
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    for payload in (item, detail):
+        assert payload["title"] == "多人开场参考视频"
+        assert payload["sourceFrameAssetId"] == "opening-quality"
+        assert payload["coverUrl"] == "/api/viral/covers/wechat_channels/catalog-quality"
+        assert payload["progress"] == {"step": 3, "total": 5, "label": "待处理 · 首帧未通过"}
+        assert payload["failure"] == {
+            "code": "FIRST_FRAME_QUALITY_REJECTED",
+            "message": "首帧候选未通过质检。",
+            "retryable": False,
+        }
+        assert payload["firstFrame"]["generatedCount"] == 2
+        assert payload["firstFrame"]["checkedCount"] == 1
+        assert payload["firstFrame"]["passedCount"] == 0
+        candidates = payload["firstFrame"]["candidates"]
+        assert candidates[0] == {
+            "assetId": "candidate-rejected",
+            "state": "rejected",
+            "issueCodes": [
+                "PERSON_COUNT_INVALID",
+                "OUTFIT_MISMATCH",
+                "OTHER_PEOPLE_CHANGED",
+            ],
+            "issues": [
+                "画面人数与原镜头不一致（原片 4 人，候选 3 人）",
+                "目标人物服装不符",
+                "其他人物的数量、外观或位置发生变化",
+            ],
+        }
+        assert "provider_task_id" not in str(payload)
+        assert "内部识别细节" not in str(payload)
+
+
+@pytest.mark.parametrize(
+    ("stage", "expected_step"),
+    [
+        ("import:failed", 1),
+        ("analyze:failed", 2),
+        ("script:failed", 2),
+        ("first_frame:failed", 3),
+        ("compose:failed", 3),
+        ("confirm:failed", 3),
+        ("generate:failed", 4),
+        ("deliver:failed", 5),
+        ("unknown:failed", 0),
+    ],
+)
+def test_failed_progress_uses_last_known_pipeline_stage(stage: str, expected_step: int) -> None:
+    from app.replica_pipeline_routes import _failed_progress
+
+    assert _failed_progress(stage, None) == (expected_step, "待处理")
+    assert _failed_progress(stage, "FIRST_FRAME_QUALITY_REJECTED") == (
+        3,
+        "待处理 · 首帧未通过",
+    )
+
+
+def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
+    biz: BusinessConnection,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.replica_pipeline_routes import ReplicaPipelineRenameRequest, rename_replica_pipeline
+
+    owner = "pipeline-rename-owner"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="rename",
+        status="DELIVERED",
+        detail={"sourceTitle": "原视频标题"},
+    )
+    batch_id = "pipeline-rename-batch"
+    biz.execute(
+        """
+        INSERT INTO generation_batches (id, project_id, created_by_user_id, idempotency_key,
+            request_hash, request_snapshot_json, status, display_name)
+        VALUES (%s, %s, %s, %s, %s, '{"prompt_version_id":"prompt-rename"}',
+            'SUCCEEDED', %s)
+        """,
+        (
+            batch_id,
+            "list-project-rename",
+            owner,
+            "rename-batch-key",
+            "rename-batch-hash",
+            "旧批次名",
+        ),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET batch_id = %s WHERE id = %s",
+        (batch_id, pipeline_id),
+    )
+
+    @contextmanager
+    def write(user_id: str):
+        yield biz, SimpleNamespace(id=user_id)
+
+    response = rename_replica_pipeline(
+        pipeline_id,
+        ReplicaPipelineRenameRequest(title="  客户改名后的视频  "),
+        SimpleNamespace(write=lambda: write(owner)),
+    )
+    assert response == {"id": pipeline_id, "title": "客户改名后的视频"}
+    stored = biz.execute(
+        """
+        SELECT p.stage_detail, b.display_name
+        FROM replica_pipeline_tasks p JOIN generation_batches b ON b.id = p.batch_id
+        WHERE p.id = %s
+        """,
+        (pipeline_id,),
+    ).fetchone()
+    assert stored is not None
+    assert stored["stage_detail"]["sourceTitle"] == "原视频标题"
+    assert stored["stage_detail"]["customTitle"] == "客户改名后的视频"
+    assert stored["display_name"] == "客户改名后的视频"
+    from app.auth import CurrentUser
+    from app.generation import list_generation_batches
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["title"] == "客户改名后的视频"
+    batch = list_generation_batches(biz, actor=actor).items[0]
+    assert batch.id == batch_id
+    assert batch.replica_pipeline_id == pipeline_id
+    biz.execute(
+        "UPDATE generation_batches SET display_name = '后来在成片列表改名', "
+        "updated_at = now() + interval '1 second' WHERE id = %s",
+        (batch_id,),
+    )
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["title"] == "后来在成片列表改名"
+    with pytest.raises(HTTPException) as forbidden:
+        rename_replica_pipeline(
+            pipeline_id,
+            ReplicaPipelineRenameRequest(title="越权改名"),
+            SimpleNamespace(write=lambda: write("someone-else")),
+        )
+    assert forbidden.value.status_code == 404
+
+
+def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
+    biz: BusinessConnection,
+) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import (
+        ReplicaPipelineRenameRequest,
+        list_replica_pipelines,
+        read_replica_pipeline,
+        rename_replica_pipeline,
+    )
+
+    owner = "pipeline-corrupt-owner"
+    foreign = "pipeline-corrupt-foreign"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="corrupt-links",
+        status="DELIVERED",
+        detail={
+            "sourceTitle": "自有任务冻结标题",
+            "sourceAssetId": "foreign-source-asset",
+            "promptVersionId": "foreign-prompt-version",
+            "scriptVersionId": "foreign-script-version",
+            "history": ["foreign-analysis-task", "foreign-first-frame-task"],
+            "firstFrame": {
+                "substage": "candidates",
+                "firstFrameAssetId": "foreign-frame-asset",
+                "review": {"assetIds": ["foreign-frame-asset"]},
+            },
+        },
+    )
+    _seed_user(biz, foreign)
+    biz.execute(
+        "INSERT INTO projects (id, owner_user_id, name) VALUES "
+        "('foreign-corrupt-project', %s, '外人私密项目名')",
+        (foreign,),
+    )
+    biz.execute(
+        """
+        INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes,
+            content_type, created_by_user_id, metadata_json)
+        VALUES ('foreign-source-asset', 'foreign-corrupt-project', 'reference_video',
+            'cos://private/foreign-source.mp4', 'foreign-sha', 10, 'video/mp4', %s,
+            '{"original_filename":"外人原文件名.mp4"}')
+        """,
+        (foreign,),
+    )
+    for version_number, (version_id, payload) in enumerate(
+        (
+            ("foreign-prompt-version", {"prompt_text": "外人私密提示词"}),
+            ("foreign-script-version", {"full_text": "外人私密文案"}),
+            (
+                "foreign-candidates-version",
+                {"candidates": [{"asset_id": "foreign-frame-asset", "quality": True}]},
+            ),
+        ),
+        start=1,
+    ):
+        biz.execute(
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json, "
+            "created_by_user_id) VALUES (%s, 'foreign-corrupt-project', "
+            "'first_frame_candidates', %s, %s, %s)",
+            (version_id, version_number, json.dumps(payload), foreign),
+        )
+    biz.execute(
+        """
+        INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id,
+            duration_seconds, status)
+        VALUES ('foreign-analysis-task', 'foreign-corrupt-project', 'foreign-source-asset',
+            %s, 8, 'SUCCEEDED')
+        """,
+        (foreign,),
+    )
+    biz.execute(
+        """
+        INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key,
+            request_hash, request_json, status, project_id, result_version_id)
+        VALUES ('foreign-first-frame-task', %s, 'foreign-ff-key', 'foreign-ff-hash',
+            '{}', 'SUCCEEDED', 'foreign-corrupt-project', 'foreign-candidates-version')
+        """,
+        (foreign,),
+    )
+    biz.execute(
+        """
+        INSERT INTO generation_batches (id, project_id, created_by_user_id, idempotency_key,
+            request_hash, request_snapshot_json, status, display_name)
+        VALUES ('foreign-corrupt-batch', 'foreign-corrupt-project', %s, 'foreign-batch-key',
+            'foreign-batch-hash', '{"prompt_version_id":"foreign-prompt-version"}',
+            'SUCCEEDED', '外人私密批次名')
+        """,
+        (foreign,),
+    )
+    biz.execute(
+        "INSERT INTO billing_operations (id, user_id, service, module, source_id, "
+        "pricing_snapshot_json, unit, budget_units, actual_units, reserved_credits, "
+        "charged_credits, state, completed_at) VALUES ('foreign-corrupt-charge', %s, "
+        "'first_frame', 'replica', 'foreign-first-frame-task', '{}', 'image', 1, 1, "
+        "9, 9, 'SUCCEEDED', now())",
+        (foreign,),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET project_id='foreign-corrupt-project', "
+        "platform='upload', video_id='foreign-source-asset', "
+        "analysis_task_id='foreign-analysis-task', "
+        "first_frame_task_id='foreign-first-frame-task', "
+        "prompt_version_id='foreign-prompt-version', "
+        "script_version_id='foreign-script-version', batch_id='foreign-corrupt-batch' "
+        "WHERE id=%s",
+        (pipeline_id,),
+    )
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    listed = list_replica_pipelines(biz, actor)["items"][0]
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    for payload in (listed, detail):
+        assert payload["title"] == "自有任务冻结标题"
+        assert payload["projectId"] is None
+        assert payload["videoId"] is None
+        assert payload["batchId"] is None
+        assert "firstFrame" not in payload
+        assert "外人私密" not in str(payload)
+    assert detail["feeSummary"]["settledCredits"] == 0
+    assert "sourceAssetId" not in detail["stageDetail"]
+    assert "promptVersionId" not in detail["stageDetail"]
+    assert "history" not in detail["stageDetail"]
+
+    @contextmanager
+    def write():
+        yield biz, SimpleNamespace(id=owner)
+
+    assert rename_replica_pipeline(
+        pipeline_id,
+        ReplicaPipelineRenameRequest(title="仅改自有任务标题"),
+        SimpleNamespace(write=write),
+    ) == {"id": pipeline_id, "title": "仅改自有任务标题"}
+    foreign_state = biz.execute(
+        "SELECT p.name, b.display_name FROM projects p JOIN generation_batches b "
+        "ON b.project_id=p.id WHERE p.id='foreign-corrupt-project'"
+    ).fetchone()
+    assert foreign_state is not None
+    assert (foreign_state["name"], foreign_state["display_name"]) == (
+        "外人私密项目名",
+        "外人私密批次名",
+    )
+
+
+def test_pipeline_list_marks_uncertain_first_frame_as_review_only(
+    biz: BusinessConnection,
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines
+
+    owner = "pipeline-uncertain-owner"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="uncertain",
+        status="FIRST_FRAMING",
+        detail={"sourceTitle": "等待回执的复刻", "firstFrame": {"substage": "candidates"}},
+    )
+    task_id = "list-uncertain-first-frame"
+    biz.execute(
+        """
+        INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key,
+            request_hash, request_json, status, project_id)
+        VALUES (%s, %s, %s, %s, '{}', 'SUBMISSION_UNCERTAIN', %s)
+        """,
+        (
+            task_id,
+            owner,
+            "uncertain-first-frame-key",
+            "uncertain-first-frame-hash",
+            "list-project-uncertain",
+        ),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
+        (task_id, pipeline_id),
+    )
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    item = list_replica_pipelines(biz, actor)["items"][0]
+    assert item["progress"] == {"step": 3, "total": 5, "label": "首帧结果待核对"}
+    assert item["firstFrame"]["reviewState"] == "submission_uncertain"
+    assert item["firstFrame"]["generatedCount"] == 0
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET status = 'FAILED', stage = 'first_frame:failed' "
+        "WHERE id = %s",
+        (pipeline_id,),
+    )
+
+
+def test_pipeline_list_projects_running_first_frame_checkpoint_counts(
+    biz: BusinessConnection,
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines
+
+    owner = "pipeline-checkpoint-owner"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="checkpoint",
+        status="FIRST_FRAMING",
+        detail={"sourceTitle": "正在检查首帧", "firstFrame": {"substage": "candidates"}},
+    )
+    task_id = "list-checkpoint-first-frame"
+    checkpoint = {
+        "checkpoint": {
+            "schema_version": 1,
+            "candidates": [
+                {"asset_id": "archived-a", "quality": {"passed": True}},
+                {"asset_id": "archived-b", "quality": {"passed": False}},
+                {"asset_id": "archived-c", "quality": None},
+            ],
+        }
+    }
+    biz.execute(
+        """
+        INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key,
+            request_hash, request_json, result_json, status, project_id)
+        VALUES (%s, %s, %s, %s, '{}', %s, 'RUNNING', %s)
+        """,
+        (
+            task_id,
+            owner,
+            "checkpoint-first-frame-key",
+            "checkpoint-first-frame-hash",
+            json.dumps(checkpoint),
+            "list-project-checkpoint",
+        ),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
+        (task_id, pipeline_id),
+    )
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    item = list_replica_pipelines(biz, actor)["items"][0]
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET status = 'FAILED', stage = 'first_frame:failed' "
+        "WHERE id = %s",
+        (pipeline_id,),
+    )
+    assert item["progress"] == {"step": 3, "total": 5, "label": "首帧已检查 2/3"}
+    assert item["firstFrame"] == {
+        "substage": "candidates",
+        "generatedCount": 3,
+        "checkedCount": 2,
+        "passedCount": 1,
+        "candidatesVersionId": None,
+        "candidates": [],
+    }
+    assert "archived-a" not in str(item)
+    checkpoint["checkpoint"]["candidates"][2]["quality"] = {}
+    biz.execute(
+        "UPDATE first_frame_tasks SET result_json = %s WHERE id = %s",
+        (json.dumps(checkpoint), task_id),
+    )
+    item_with_empty_quality = list_replica_pipelines(biz, actor)["items"][0]
+    assert item_with_empty_quality["firstFrame"]["checkedCount"] == 2
+    assert item_with_empty_quality["firstFrame"]["passedCount"] == 1
+
+    biz.execute("UPDATE first_frame_tasks SET result_json = 'truncated' WHERE id = %s", (task_id,))
+    retained = list_replica_pipelines(biz, actor)["items"][0]
+    assert retained["id"] == item["id"]
+    assert retained["firstFrame"]["checkedCount"] == 0
 
 
 def test_replica_guide_is_claimed_once_per_account_and_preserves_preferences(
@@ -516,6 +1135,17 @@ def test_personal_resolution_controls_pipeline_preflight_without_changing_catalo
             "SELECT count(*) FROM replica_pipeline_tasks WHERE owner_user_id=%s", (owner,)
         ).fetchone()[0]
         assert count == (1 if expected_code is None else 0)
+        if expected_code is None:
+            frozen = raw.execute(
+                """
+                SELECT p.name, r.stage_detail->>'sourceTitle'
+                FROM replica_pipeline_tasks r JOIN projects p ON p.id = r.project_id
+                WHERE r.owner_user_id = %s
+                """,
+                (owner,),
+            ).fetchone()
+            expected_title = "本次解析标题" if personal_duration_ms is not None else "运营标题"
+            assert frozen == (expected_title, expected_title)
 
 
 @pytest.fixture
@@ -544,7 +1174,13 @@ def uploaded_source(dsn: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]
                 source["asset"],
                 source["project"],
                 f"local://test/{source['asset']}.mp4",
-                json.dumps({"duration_seconds": 8, "upload_status": "COMPLETE"}),
+                json.dumps(
+                    {
+                        "duration_seconds": 8,
+                        "upload_status": "COMPLETE",
+                        "original_filename": "上传参考视频.mp4",
+                    }
+                ),
                 source["owner"],
             ),
         )
@@ -726,6 +1362,7 @@ def test_uploaded_pipeline_reuses_source_and_replays_without_new_work(
         assert row is not None
         assert row["stage_detail"]["sourceAssetId"] == source["asset"]
         assert row["stage_detail"]["sourceDurationMs"] == seconds * 1000
+        assert row["stage_detail"]["sourceTitle"] == "原上传项目"
         actor = CurrentUser(id=source["owner"], username="u", display_name="u", role="customer")
         assert find_active_replica_pipeline("upload", source["asset"], conn, actor) == {
             "pipelineId": original["id"]
@@ -764,6 +1401,46 @@ def test_uploaded_pipeline_reuses_source_and_replays_without_new_work(
             ).fetchone()[0]
             == 0
         )
+
+
+def test_uploaded_pipeline_freezes_request_filename_and_replay_does_not_overwrite(
+    dsn: str,
+    uploaded_source: dict[str, str],
+) -> None:
+    source = uploaded_source
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE assets SET metadata_json = %s WHERE id = %s",
+            (
+                json.dumps({"duration_seconds": 8, "original_filename": "资产初次名.mp4"}),
+                source["asset"],
+            ),
+        )
+
+    original = _start_uploaded_pipeline(
+        dsn,
+        source,
+        source_filename="  本次   客户上传．MP4  ",
+        idempotency_key="upload-filename-replay",
+    )
+    replay = _start_uploaded_pipeline(
+        dsn,
+        source,
+        source_filename="重试时的另一个名字.mov",
+        idempotency_key="upload-filename-replay",
+    )
+
+    assert replay["replay"] is True and replay["id"] == original["id"]
+    with psycopg.connect(dsn) as raw:
+        row = raw.execute(
+            "SELECT stage_detail->>'sourceTitle' FROM replica_pipeline_tasks WHERE id = %s",
+            (original["id"],),
+        ).fetchone()
+        metadata = raw.execute(
+            "SELECT metadata_json FROM assets WHERE id = %s", (source["asset"],)
+        ).fetchone()[0]
+    assert row == ("本次 客户上传",)
+    assert json.loads(str(metadata))["original_filename"] == "资产初次名.mp4"
 
 
 @pytest.mark.parametrize(

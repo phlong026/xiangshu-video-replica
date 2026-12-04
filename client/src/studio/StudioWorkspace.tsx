@@ -1561,21 +1561,23 @@ export function StudioWorkspace({
       if (document.hidden || running || !current()) return;
       running = true;
       retryWallet();
-      const tasks = reloadTasks(currentUser).then(async (firstPage) => {
-        if (!current()) return;
-        const stale = await refreshStaleTasks(tasksRef.current, firstPage);
-        if (!current()) return;
-        setData((previous) => {
-          if (!current()) return previous;
-          const merged = mergePolledTasks(previous.tasks, [
-            ...firstPage,
-            ...stale,
-          ]);
-          return sameTasks(previous.tasks, merged)
-            ? previous
-            : { ...previous, tasks: merged };
-        });
-      });
+      const tasks = reloadTasks(currentUser, tasksRef.current).then(
+        async (firstPage) => {
+          if (!current()) return;
+          const stale = await refreshStaleTasks(tasksRef.current, firstPage);
+          if (!current()) return;
+          setData((previous) => {
+            if (!current()) return previous;
+            const merged = mergePolledTasks(previous.tasks, [
+              ...firstPage,
+              ...stale,
+            ]);
+            return sameTasks(previous.tasks, merged)
+              ? previous
+              : { ...previous, tasks: merged };
+          });
+        },
+      );
       const stats = reloadStats().then((result) => {
         if (current() && result)
           setData((previous) =>

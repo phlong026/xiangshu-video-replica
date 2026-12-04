@@ -73,6 +73,7 @@ import {
   getScriptFromAudioTask,
   getSettings,
   hideMaterial,
+  initiateUploadedReplicaPipeline,
   listCharacterSceneLooksPage,
   listGenerationBatches,
   listMaterials,
@@ -81,6 +82,7 @@ import {
   listOralVoices,
   listProjectCharacterVersions,
   listProjects,
+  listReplicaPipelines,
   listSavedGenerationPrompts,
   listSimpleCharacterLibraryPage,
   listViralVideos,
@@ -125,6 +127,65 @@ import {
   waitForScriptRewriteTask,
   waitForSourceFrameTask,
 } from "./api";
+
+describe("上传复刻发起契约", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("把本次上传原名作为请求级标题快照提交", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: "pipeline-1",
+          projectId: "project-1",
+          status: "ENQUEUED",
+          replay: false,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await initiateUploadedReplicaPipeline({
+      projectId: "project-1",
+      sourceAssetId: "asset-1",
+      sourceFilename: "乡墅一家人.mp4",
+      characterVersionId: "character-1",
+      idempotencyKey: "upload-replica-key",
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "http://127.0.0.1:8000/api/viral/replica-pipelines/upload",
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      project_id: "project-1",
+      source_asset_id: "asset-1",
+      source_filename: "乡墅一家人.mp4",
+      character_version_id: "character-1",
+      idempotency_key: "upload-replica-key",
+      preprocess_acknowledged: true,
+    });
+  });
+});
+
+describe("复刻任务列表页结构", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("页响应缺少 items 时在 API 边界拒绝，不让上层误清其他任务", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({}),
+      }),
+    );
+
+    await expect(listReplicaPipelines()).rejects.toThrow(
+      "复刻任务列表响应格式错误",
+    );
+  });
+});
 
 describe("长视频轮询的账号生命周期", () => {
   afterEach(() => {

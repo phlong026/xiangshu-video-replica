@@ -43,11 +43,13 @@ const {
   removeStudioGenerationTask,
   loadMoreGenerationTasks,
   loadMoreOralTasks,
+  loadMoreReplicaTasks,
   loadStudioTaskDetail,
   createViralImportTask,
   resolveViralLink,
   getViralImportTask,
   getMaterialBatchPreviews,
+  getAssetDownloadUrl,
   getStudioNotificationPreferences,
   updateStudioNotificationPreferences,
   PUBLISH_PLATFORM_LABELS,
@@ -119,6 +121,7 @@ const {
   removeStudioGenerationTask: vi.fn(),
   loadMoreGenerationTasks: vi.fn(),
   loadMoreOralTasks: vi.fn(),
+  loadMoreReplicaTasks: vi.fn(),
   loadStudioTaskDetail: vi.fn(),
   createViralImportTask: vi.fn(),
   resolveViralLink: vi.fn(),
@@ -126,6 +129,9 @@ const {
   getMaterialBatchPreviews: vi.fn(async () => ({
     previews: {},
     thumbnails: {},
+  })),
+  getAssetDownloadUrl: vi.fn(async (assetId: string) => ({
+    url: `/signed/${assetId}`,
   })),
   getStudioNotificationPreferences: vi.fn(),
   updateStudioNotificationPreferences: vi.fn(),
@@ -184,6 +190,7 @@ vi.mock("../api", async (importOriginal) => ({
   resolveViralLink,
   getViralImportTask,
   getMaterialBatchPreviews,
+  getAssetDownloadUrl,
   getStudioNotificationPreferences,
   updateStudioNotificationPreferences,
   publishBrowserRequest,
@@ -205,6 +212,7 @@ vi.mock("./live", () => ({
   removeStudioGenerationTask,
   loadMoreGenerationTasks,
   loadMoreOralTasks,
+  loadMoreReplicaTasks,
   loadStudioTaskDetail,
   PUBLISH_PLATFORM_LABELS,
   connectPublishAccount,
@@ -1026,6 +1034,84 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(
       screen.queryByRole("button", { name: "重试提交" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("失败复刻无生成批次时仍显示预处理账单、首帧对照并可回原项目", async () => {
+    const failedReplica: StudioTask = {
+      id: "pipeline-failed-billing",
+      backendId: "pipeline-failed-billing",
+      backendKind: "replica_pipeline",
+      projectId: "project-original",
+      sourceAssetId: "source-upload-original",
+      sourceFrameAssetId: "source-opening-frame",
+      title: "多人首帧复刻",
+      type: "视频复刻",
+      status: "failed",
+      submitted: "2026-12-03T12:00:00Z",
+      failure: {
+        code: "FIRST_FRAME_FAILED",
+        message: "首帧生成失败",
+        retryable: false,
+      },
+      feeSummary: {
+        settledCredits: 8,
+        reservedCredits: 3,
+        newCredits: 0,
+      },
+      firstFrame: {
+        generatedCount: 1,
+        checkedCount: 1,
+        passedCount: 0,
+        candidateAssetIds: ["candidate-failed-frame"],
+        candidates: [
+          {
+            assetId: "candidate-failed-frame",
+            state: "rejected",
+            issueCodes: ["OTHER_PEOPLE_CHANGED"],
+            issues: ["其他人物的数量、外观或位置发生变化"],
+          },
+        ],
+      },
+    };
+    const value = studio(failedReplica.id, { data: data([failedReplica]) });
+    useStudio.mockReturnValue(value);
+
+    render(<TaskDetailPage />);
+
+    expect(screen.getByRole("heading", { name: "费用汇总" })).toBeVisible();
+    expect(screen.getByText("8 积分")).toBeVisible();
+    expect(screen.getByText("3 积分")).toBeVisible();
+    expect(
+      screen.getByText(
+        "仅汇总视频拆解与人物首帧处理费用；成片生成费用按生成批次另行结算。",
+      ),
+    ).toBeVisible();
+    expect(
+      await screen.findByRole("img", { name: "原片开场" }),
+    ).toHaveAttribute("src", "/signed/source-opening-frame");
+    const comparison = screen.getByRole("heading", { name: "首帧对照" });
+    const information = screen.getByRole("heading", { name: "任务信息" });
+    expect(comparison.compareDocumentPosition(information)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+    expect(
+      screen.queryByText("任务处理中或待核对，尚无可预览成片"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "首帧候选 1" })).toHaveAttribute(
+      "src",
+      "/signed/candidate-failed-frame",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "打开原项目继续" }));
+    expect(value.patchDraft).toHaveBeenCalledWith(
+      {
+        projectId: "project-original",
+        sourceId: "source-upload-original",
+        sourceAssetId: "source-upload-original",
+      },
+      { persistNow: true },
+    );
+    expect(value.navigate).toHaveBeenCalledWith("replica");
   });
 });
 
@@ -1984,6 +2070,7 @@ describe("V1.4 工作台上传与创作入口", () => {
         expect.objectContaining({
           projectId: "proj-1",
           sourceAssetId: "asset-1",
+          sourceFilename: "来源.mp4",
           characterVersionId: "cv-upload",
           totalQuoteToken: "upload-total",
           maxTotalCredits: total,
@@ -2788,6 +2875,7 @@ describe("V1.4 任务中心列表", () => {
     removeStudioGenerationTask.mockReset();
     loadMoreGenerationTasks.mockReset();
     loadMoreOralTasks.mockReset();
+    loadMoreReplicaTasks.mockReset();
     vi.useFakeTimers({ now: clock, toFake: ["Date"] });
   });
 
@@ -2812,6 +2900,151 @@ describe("V1.4 任务中心列表", () => {
     expect(screen.getByRole("tab", { name: "进行中 2" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "待处理 1" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "已完成" })).toBeInTheDocument();
+  });
+
+  it("复刻任务把原视频标题放在第一列并显示首帧实际进度", () => {
+    const replica: StudioTask = {
+      id: "pipeline-1",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-1",
+      title: "一家四口参观双层乡墅",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-03T14:55:39Z",
+      updatedAt: "2026-12-03T15:10:56Z",
+      sourceLabel: "视频号",
+      durationSeconds: 15,
+      progressLabel: "质检人物首帧",
+      progressStep: 3,
+      progressTotal: 5,
+      firstFrame: {
+        generatedCount: 3,
+        checkedCount: 2,
+        passedCount: 0,
+        candidateAssetIds: ["frame-1", "frame-2", "frame-3"],
+      },
+    };
+    useStudio.mockReturnValue(tasksPage({ data: data([replica]) }));
+
+    render(<TasksPage />);
+
+    const row = screen.getByText(replica.title).closest("tr");
+    expect(row).not.toBeNull();
+    expect(within(row as HTMLElement).getByText(replica.title)).toBeVisible();
+    expect(
+      within(row as HTMLElement).getByText("一键复刻 · 视频号 · 15 秒"),
+    ).toBeVisible();
+    expect(
+      within(row as HTMLElement).getByText("已检查 2/3 张首帧"),
+    ).toBeVisible();
+    expect(
+      within(row as HTMLElement).getByText("第 3/5 步 · 质检人物首帧"),
+    ).toBeVisible();
+    expect(within(row as HTMLElement).getByRole("progressbar")).toHaveAttribute(
+      "aria-valuenow",
+      "3",
+    );
+  });
+
+  it("首帧失败任务显示服务端原因并归入待处理", () => {
+    const failedReplica: StudioTask = {
+      id: "pipeline-failed",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-failed",
+      title: "多人开场复刻",
+      type: "视频复刻",
+      status: "failed",
+      submitted: "2026-12-03T14:55:39Z",
+      failure: {
+        code: "FIRST_FRAME_QUALITY_REJECTED",
+        message: "3 张首帧均未通过质检，请查看候选。",
+        retryable: false,
+      },
+    };
+    useStudio.mockReturnValue(tasksPage({ data: data([failedReplica]) }));
+
+    render(<TasksPage />);
+
+    expect(screen.getByText("待处理")).toBeVisible();
+    expect(
+      screen.getByText("3 张首帧均未通过质检，请查看候选。"),
+    ).toBeVisible();
+  });
+
+  it("排队且未进入实际阶段时不虚报进度", () => {
+    const queuedReplica: StudioTask = {
+      ...queuedTask,
+      id: "pipeline-waiting",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-waiting",
+      progressLabel: "等待调度",
+      progressStep: 0,
+      progressTotal: 5,
+    };
+    useStudio.mockReturnValue(tasksPage({ data: data([queuedReplica]) }));
+
+    render(<TasksPage />);
+
+    const row = screen.getByText(queuedReplica.title).closest("tr");
+    expect(within(row as HTMLElement).getByText("等待调度")).toBeVisible();
+    expect(
+      within(row as HTMLElement).queryByRole("progressbar"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("长时间无新进展仍保留首帧子进度，无取数失败时不误报失联", () => {
+    const staleReplica: StudioTask = {
+      ...queuedTask,
+      id: "pipeline-stale",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-stale",
+      status: "running",
+      updatedAt: "2026-09-06T09:00:00",
+      progressLabel: "首帧质检中",
+      progressStep: 3,
+      progressTotal: 5,
+      firstFrame: {
+        generatedCount: 3,
+        checkedCount: 1,
+        passedCount: 1,
+      },
+    };
+    useStudio.mockReturnValue(tasksPage({ data: data([staleReplica]) }));
+
+    render(<TasksPage />);
+
+    expect(screen.getByText("已检查 1/3 张首帧")).toBeVisible();
+    expect(screen.getByText("上次进展 今天 09:00")).toBeVisible();
+    expect(screen.queryByText(/进度暂未同步/)).not.toBeInTheDocument();
+  });
+
+  it("复刻列表实际取数失败时标记暂未同步但不遮挡已知子进度", () => {
+    const staleReplica: StudioTask = {
+      ...queuedTask,
+      id: "pipeline-sync-failed",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-sync-failed",
+      status: "running",
+      syncUnavailable: true,
+      updatedAt: "2026-09-06T09:00:00",
+      firstFrame: {
+        generatedCount: 3,
+        checkedCount: 1,
+        passedCount: 1,
+      },
+    };
+    useStudio.mockReturnValue(
+      tasksPage({
+        data: data([staleReplica]),
+      }),
+    );
+
+    render(<TasksPage />);
+
+    expect(screen.getByText("已检查 1/3 张首帧")).toBeVisible();
+    expect(
+      screen.getByText("进度暂未同步 · 上次进展 今天 09:00"),
+    ).toBeVisible();
   });
 
   it("普通视频批次支持在任务中心重命名", async () => {
@@ -2999,13 +3232,171 @@ describe("V1.4 任务中心列表", () => {
     const generationUpdate = vi.mocked(value.updateData).mock.calls[0]?.[0];
     const generationData = generationUpdate?.(value.data);
     expect(generationData?.tasks.map((task) => task.id)).toEqual([
+      queuedTask.id,
       runningTask.id,
       doneTask.id,
-      queuedTask.id,
     ]);
 
     fireEvent.click(screen.getByRole("button", { name: "加载更多口播任务" }));
     await waitFor(() => expect(loadMoreOralTasks).toHaveBeenCalledWith(20));
+  });
+
+  it("后续分页返回同批次复刻任务时升级为 canonical 行并保留成片", async () => {
+    const batchTask: StudioTask = {
+      id: "pipeline-page-2",
+      backendId: "pipeline-page-2",
+      backendKind: "replica_pipeline",
+      batchId: "batch-page-2",
+      title: "旧批次标题",
+      type: "视频生成",
+      status: "completed",
+      submitted: "2026-12-03T12:00:00Z",
+      deliverableCount: 1,
+      resultId: "result-page-2",
+      credits: { charged: 12, refunded: 0 },
+    };
+    const pipelineTask: StudioTask = {
+      id: "pipeline-page-2",
+      backendId: "pipeline-page-2",
+      backendKind: "replica_pipeline",
+      batchId: "batch-page-2",
+      title: "乡墅大客厅全景",
+      type: "视频复刻",
+      status: "completed",
+      submitted: "2026-12-03T12:00:00Z",
+      progressLabel: "成片已交付",
+      progressStep: 5,
+      progressTotal: 5,
+      sourceLabel: "抖音",
+    };
+    const sameTimeTask: StudioTask = {
+      ...doneTask,
+      id: "z-same-time",
+      submitted: pipelineTask.submitted,
+    };
+    const value = tasksPage({
+      data: {
+        ...data([sameTimeTask, batchTask]),
+        pagination: {
+          replicaTasks: { nextCursor: "replica-next", total: 2 },
+        },
+      },
+    });
+    useStudio.mockReturnValue(value);
+    loadMoreReplicaTasks.mockResolvedValue({
+      items: [pipelineTask],
+      nextCursor: null,
+      total: 2,
+    });
+    render(<TasksPage />);
+
+    fireEvent.click(screen.getByRole("button", { name: "加载更多复刻任务" }));
+    await waitFor(() =>
+      expect(loadMoreReplicaTasks).toHaveBeenCalledWith("replica-next"),
+    );
+    const update = vi.mocked(value.updateData).mock.calls[0]?.[0];
+    const updated = update?.(value.data);
+    expect(updated?.tasks).toEqual([
+      expect.objectContaining({
+        id: pipelineTask.id,
+        backendKind: "replica_pipeline",
+        title: pipelineTask.title,
+        sourceLabel: "抖音",
+        progressStep: 5,
+        deliverableCount: 1,
+        resultId: "result-page-2",
+        credits: { charged: 12, refunded: 0 },
+      }),
+      sameTimeTask,
+    ]);
+  });
+
+  it("canonical pipeline 先到、关联批次后到时仍合并成片且保留阶段", async () => {
+    const pipelineTask: StudioTask = {
+      id: "pipeline-first",
+      backendId: "pipeline-first",
+      backendKind: "replica_pipeline",
+      batchId: "batch-later",
+      title: "多人首帧复刻",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-03T13:00:00Z",
+      progressLabel: "准备人物首帧",
+      progressStep: 3,
+      progressTotal: 5,
+      sourceLabel: "视频号",
+    };
+    const linkedBatchStub: StudioTask = {
+      id: pipelineTask.id,
+      backendId: pipelineTask.id,
+      backendKind: "replica_pipeline",
+      batchId: pipelineTask.batchId,
+      title: "批次内部名称",
+      type: "视频生成",
+      status: "completed",
+      submitted: pipelineTask.submitted,
+      deliverableCount: 2,
+      resultId: "result-later",
+      poster: "/poster-later.jpg",
+      credits: { charged: 24, refunded: 0 },
+    };
+    const value = tasksPage({
+      data: {
+        ...data([pipelineTask]),
+        pagination: {
+          generationTasks: { nextCursor: "generation-next", total: 2 },
+        },
+      },
+    });
+    useStudio.mockReturnValue(value);
+    loadMoreGenerationTasks.mockResolvedValue({
+      items: [linkedBatchStub],
+      nextCursor: null,
+      total: 2,
+    });
+    render(<TasksPage />);
+
+    fireEvent.click(screen.getByRole("button", { name: "加载更多普通批次" }));
+    await waitFor(() =>
+      expect(loadMoreGenerationTasks).toHaveBeenCalledWith("generation-next"),
+    );
+    const update = vi.mocked(value.updateData).mock.calls[0]?.[0];
+    const updated = update?.(value.data);
+    expect(updated?.tasks).toEqual([
+      expect.objectContaining({
+        id: pipelineTask.id,
+        title: pipelineTask.title,
+        progressLabel: pipelineTask.progressLabel,
+        progressStep: 3,
+        sourceLabel: "视频号",
+        deliverableCount: 2,
+        resultId: "result-later",
+        poster: "/poster-later.jpg",
+        credits: { charged: 24, refunded: 0 },
+      }),
+    ]);
+  });
+
+  it("仅复刻任务分页时仍显示独立加载入口", () => {
+    useStudio.mockReturnValue(
+      tasksPage({
+        data: {
+          ...data([]),
+          pagination: {
+            replicaTasks: { nextCursor: "replica-only-next", total: 21 },
+          },
+        },
+      }),
+    );
+
+    render(<TasksPage />);
+
+    expect(
+      screen.getByRole("group", { name: "任务历史分页" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "加载更多复刻任务" }),
+    ).toBeEnabled();
   });
 
   it("状态列带子文案：排队中→等待开始、待处理→生成失败", () => {

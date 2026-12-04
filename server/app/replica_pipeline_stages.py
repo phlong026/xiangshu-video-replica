@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -48,6 +49,84 @@ from app.viral_store import apply_customer_resolution, get_viral_video
 FIRST_FRAME_QUANTITY = 3
 # 首帧模型：与前端默认一致（first_frame_routes.GenerateFirstFramesRequest）。
 _FIRST_FRAME_MODEL = "gpt-image-2"
+_GENERIC_OPENING_SUBJECTS = frozenset(
+    {
+        "人",
+        "人物",
+        "多人",
+        "多个人",
+        "几个人",
+        "一群人",
+        "人群",
+        "大家",
+        "众人",
+        "一家人",
+        "一家四口",
+    }
+)
+
+
+def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
+    subject = shot.get("subject")
+    count = shot.get("person_count")
+    if not isinstance(subject, str) or type(count) is not int or count < 1:
+        return False
+    subject = subject.strip()
+    if not subject or subject in _GENERIC_OPENING_SUBJECTS:
+        return False
+    if re.search(r"[两二三四五六七八九十2-9]([个位名]?(人|男|女)|口)", subject):
+        return False
+    if count == 1:
+        return True
+
+    facts = shot.get("facts")
+    if isinstance(facts, dict):
+        people = facts.get("subjects")
+        if not isinstance(people, list):
+            return False
+        # 主体 ID 能区分同名记录，但视觉检查收到的是标签，标签也必须可区分。
+        matches = [
+            person
+            for person in people
+            if isinstance(person, dict)
+            and person.get("kind") == "PERSON"
+            and person.get("visibility") != "OFFSCREEN"
+            and person.get("label") == subject
+        ]
+        if not (
+            len(matches) == 1
+            and bool(facts.get("primary_subject_id"))
+            and matches[0].get("subject_id") == facts["primary_subject_id"]
+            and matches[0].get("visibility") in {"VISIBLE", "PARTIAL"}
+        ):
+            return False
+
+    # 内部主体 ID 不在图像中，给生图与质检的同一段描述还必须能在画面中定位。
+    if any(joiner in subject for joiner in ("以及", "、", "和", "与")):
+        return False
+    return any(
+        cue in subject
+        for cue in (
+            "左侧",
+            "右侧",
+            "左边",
+            "右边",
+            "最左",
+            "最右",
+            "正中",
+            "中间",
+            "中央",
+            "前排",
+            "后排",
+            "前景",
+            "身穿",
+            "身着",
+            "穿着",
+            "戴着",
+            "手持",
+            "手拿",
+        )
+    )
 
 
 def auto_confirm_authorized_pipeline(conn: BusinessConnection, **kwargs: Any) -> dict[str, object]:
@@ -661,12 +740,10 @@ def _first_frame_source_frames(
             "FIRST_FRAME_NO_OPENING_PERSON",
             "开场无人，后续镜头有人或人数未确认。请在原项目核对开场与人物出场。",
         )
-    subject = opening.get("subject")
-    if not source_only and (
-        type(count) is not int or count < 1 or not isinstance(subject, str) or not subject.strip()
-    ):
+    if not source_only and not _opening_subject_is_specific(opening):
         return _failed(
-            "FIRST_FRAME_OPENING_UNVERIFIED", "第一镜头的人物尚未确认，请在原项目核对分镜与源画面。"
+            "FIRST_FRAME_OPENING_UNVERIFIED",
+            "请在原项目的第一镜头中标明要替换的人物，例如位置或穿着，再继续准备首帧。",
         )
     start, end = opening.get("start_time"), opening.get("end_time")
     candidates = payload.get("candidates")
@@ -689,6 +766,8 @@ def _first_frame_source_frames(
             if opening_frame_requires_alignment(timestamp):
                 continue
             assessment = candidate.get("semantic_assessment")
+            if not isinstance(assessment, dict) and not source_only:
+                continue
             if isinstance(assessment, dict) and (
                 assessment.get("person_count") != count or assessment.get("motion_blur_detected")
             ):
@@ -712,6 +791,7 @@ def _first_frame_source_frames(
     first_frame["openingShot"] = {
         key: opening[key] for key in ("scene", "subject", "action") if key in opening
     }
+    first_frame["expectedPersonCount"] = count
     if source_only:
         candidates_version = insert_version(
             conn,
@@ -859,6 +939,9 @@ def _first_frame_candidates(
     if observed is None:
         return _failed("FIRST_FRAME_TASK_MISSING", "首帧任务不存在。")
     status, task = observed
+    if status == "SUBMISSION_UNCERTAIN" and has_total_authorization(detail):
+        # 只观察原任务；核对已有回执后仍沿用这一次总价授权，不新建候选。
+        return WAITING
     if status in {"PENDING", "RUNNING"}:
         return WAITING
     if status != "SUCCEEDED":
@@ -876,22 +959,57 @@ def _first_frame_candidates(
     candidates = payload.get("candidates")
     chosen_asset_id: str | None = None
     quality_available = False
+    authorized = has_total_authorization(detail)
+    raw_expected_person_count = first_frame.get("expectedPersonCount")
+    expected_person_count = (
+        raw_expected_person_count if type(raw_expected_person_count) is int else None
+    )
+    if expected_person_count is None:
+        shot_version = detail.get("shotCardVersionId")
+        shot_payload = (
+            _version_payload(conn, shot_version) if isinstance(shot_version, str) else None
+        )
+        shots = shot_payload.get("shots") if shot_payload else None
+        opening = (
+            shots[0] if isinstance(shots, list) and shots and isinstance(shots[0], dict) else {}
+        )
+        raw_expected_person_count = opening.get("person_count")
+        expected_person_count = (
+            raw_expected_person_count if type(raw_expected_person_count) is int else None
+        )
+    if authorized and (expected_person_count is None or expected_person_count < 1):
+        return _failed(
+            "FIRST_FRAME_QUALITY_UNAVAILABLE",
+            "缺少第一镜头的已确认人数，已安全停止自动推进。",
+        )
     if isinstance(candidates, list):
         ordered = [value for value in candidates if isinstance(value, dict)]
         for value in ordered:
             quality = value.get("quality")
             if quality is not None:
                 quality_available = True
-                passed = (isinstance(quality, dict) and bool(quality.get("passed"))) or (
+                passed = (isinstance(quality, dict) and quality.get("passed") is True) or (
                     quality is True
                 )
+                if (
+                    passed
+                    and authorized
+                    and expected_person_count is not None
+                    and expected_person_count > 1
+                ):
+                    inspection = quality.get("inspection") if isinstance(quality, dict) else None
+                    passed = (
+                        isinstance(inspection, dict)
+                        and inspection.get("person_count") == expected_person_count
+                        and inspection.get("other_people_preserved") is True
+                    )
                 if passed and isinstance(value.get("asset_id"), str):
                     chosen_asset_id = cast(str, value["asset_id"])
                     break
     first_frame["qualityAvailable"] = quality_available
     if quality_available and chosen_asset_id is None:
         return _failed("FIRST_FRAME_QUALITY_REJECTED", "首帧候选未通过质检，请在原项目查看。")
-    if not quality_available and has_total_authorization(detail):
+    if not quality_available and authorized:
         return _failed(
             "FIRST_FRAME_QUALITY_UNAVAILABLE",
             "首帧候选缺少可核验的质检证据，已安全停止自动推进。",

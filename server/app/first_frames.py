@@ -150,6 +150,8 @@ class FirstFrameCandidateInspection(BaseModel):
     anatomy_valid: bool
     head_only_replacement_detected: bool
     original_body_retained: bool
+    # None 表示旧 checkpoint 未评估，多人自动流程必须重做只读质检。
+    other_people_preserved: bool | None = None
     text_detected: bool
     notes: list[str]
     provider: str
@@ -252,6 +254,7 @@ class ProjectAppearanceSpec:
     outfit_description: str
     selection_reason: str
     fingerprint: str
+    expected_person_count: int | None = None
     appearance_source: Literal["VIDEO_ANALYSIS", "SCENE_LOOK"] = "VIDEO_ANALYSIS"
     scene_look_name: str | None = None
     scene_look_description: str | None = None
@@ -269,6 +272,7 @@ class ProjectAppearanceSpec:
             "outfit_description": self.outfit_description,
             "selection_reason": self.selection_reason,
             "fingerprint": self.fingerprint,
+            "expected_person_count": self.expected_person_count,
             "appearance_source": self.appearance_source,
             "scene_look_name": self.scene_look_name,
             "scene_look_description": self.scene_look_description,
@@ -349,6 +353,8 @@ class FirstFrameQualityInspector(Protocol):
         character_reference_images: list[ImageInput],
         candidate: GeneratedImage,
         expected_outfit: str,
+        expected_person_count: int,
+        expected_subject: str,
     ) -> FirstFrameCandidateInspection: ...
 
     def inspect_scene_contact_sheet(
@@ -414,6 +420,8 @@ class FakeFirstFrameQualityInspector:
         character_reference_images: list[ImageInput],
         candidate: GeneratedImage,
         expected_outfit: str,
+        expected_person_count: int,
+        expected_subject: str,
     ) -> FirstFrameCandidateInspection:
         if (
             not source_image.content
@@ -423,7 +431,7 @@ class FakeFirstFrameQualityInspector:
         ):
             raise FirstFrameQualityInspectorFailed("first-frame quality input is incomplete")
         return FirstFrameCandidateInspection(
-            person_count=1,
+            person_count=expected_person_count,
             identity_match_score=0.95,
             full_person_reconstruction_score=0.95,
             outfit_match_score=0.95,
@@ -433,6 +441,7 @@ class FakeFirstFrameQualityInspector:
             anatomy_valid=True,
             head_only_replacement_detected=False,
             original_body_retained=False,
+            other_people_preserved=True,
             text_detected=False,
             notes=["本地测试质检"],
             provider="fake-first-frame-quality",
@@ -930,6 +939,8 @@ class ApilioFirstFrameQualityInspector:
         character_reference_images: list[ImageInput],
         candidate: GeneratedImage,
         expected_outfit: str,
+        expected_person_count: int,
+        expected_subject: str,
     ) -> FirstFrameCandidateInspection:
         _validate_quality_images(
             (
@@ -947,13 +958,18 @@ class ApilioFirstFrameQualityInspector:
                     "必须严格包含：person_count（整数）、identity_match_score、"
                     "full_person_reconstruction_score、outfit_match_score（三项均为0到1）、"
                     "pose_preserved、framing_preserved、scene_preserved、anatomy_valid、"
-                    "head_only_replacement_detected、original_body_retained、text_detected（布尔）、"
-                    "notes（中文短句数组）。full_person_reconstruction_score 要评价候选图中"
-                    "所有可见的"
+                    "head_only_replacement_detected、original_body_retained、"
+                    "other_people_preserved、text_detected（布尔）、"
+                    "notes（中文短句数组）。full_person_reconstruction_score 仅评价候选图中目标主角"
+                    "可见的"
                     "头脸、发型、颈部、肤色、身形、上下装、鞋履、手部和连接部位是否属于同一目标人物；"
                     "只换脸或只覆盖头部必须低分。identity_match_score 以角色参考图为准；"
                     "姿态、构图、"
-                    "场景以源画面为准。候选服装要求为："
+                    "场景以源画面为准。"
+                    f"源画面已确认人数为 {expected_person_count}，目标主体是“{expected_subject}”。"
+                    "other_people_preserved 只在候选图保留了其余人物的身份、"
+                    "服装、数量、位置、动作和遮挡关系时为 true。"
+                    "候选服装要求为："
                     f"{expected_outfit}"
                 ),
             },
@@ -1452,6 +1468,14 @@ def derive_project_appearance_spec(
     scene = _appearance_text(selected_shot, "scene") or "当前源画面场景"
     subject = _appearance_text(selected_shot, "subject") or "主讲人物"
     action = _appearance_text(selected_shot, "action")
+    raw_person_count = selected_shot.get("person_count") if selected_shot is not None else None
+    expected_person_count = (
+        raw_person_count
+        if isinstance(raw_person_count, int)
+        and not isinstance(raw_person_count, bool)
+        and raw_person_count >= 0
+        else None
+    )
     theme = str(analysis_payload.get("theme") or "").strip()
     visual_style = str(analysis_payload.get("visual_style") or "").strip()
     category = "GENERAL"
@@ -1506,6 +1530,7 @@ def derive_project_appearance_spec(
         outfit_description=outfit_description,
         selection_reason=selection_reason,
         fingerprint=fingerprint,
+        expected_person_count=expected_person_count,
         shot_card_version_id=shot_card_version_id,
     )
 
@@ -1695,9 +1720,10 @@ def evaluate_first_frame_candidate_quality(
     inspection: FirstFrameCandidateInspection,
     *,
     attempt: int,
+    expected_person_count: int = 1,
 ) -> FirstFrameQualityResult:
     issues: list[str] = []
-    if inspection.person_count != 1:
+    if inspection.person_count != expected_person_count:
         issues.append("PERSON_COUNT_INVALID")
     if inspection.identity_match_score < MIN_FIRST_FRAME_IDENTITY_SCORE:
         issues.append("IDENTITY_MISMATCH")
@@ -1717,6 +1743,8 @@ def evaluate_first_frame_candidate_quality(
         issues.append("HEAD_ONLY_REPLACEMENT")
     if inspection.original_body_retained:
         issues.append("ORIGINAL_BODY_RETAINED")
+    if expected_person_count > 1 and not inspection.other_people_preserved:
+        issues.append("OTHER_PEOPLE_CHANGED")
     if inspection.text_detected:
         issues.append("TEXT_DETECTED")
     return FirstFrameQualityResult(
@@ -1731,7 +1759,7 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
     if attempt == 1 or not issue_codes:
         return base_prompt
     guidance = {
-        "PERSON_COUNT_INVALID": "只保留源画面中的一名人物，不得新增、复制或删除主体。",
+        "PERSON_COUNT_INVALID": "保持源画面的人数，不得新增、复制或删除人物。",
         "IDENTITY_MISMATCH": "人物身份必须严格遵循角色参考图，修正脸型、五官和发型漂移。",
         "FULL_PERSON_RECONSTRUCTION_INCOMPLETE": (
             "重新生成所有可见人物区域，确保头、颈、身体、服装、手脚属于同一人物。"
@@ -1743,6 +1771,9 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
         "ANATOMY_INVALID": "修正手指、四肢、颈部和身体连接，保证真实人体结构。",
         "HEAD_ONLY_REPLACEMENT": "禁止局部换脸或只覆盖头部，必须完整重构所有可见人物区域。",
         "ORIGINAL_BODY_RETAINED": "不得保留原视频人物的身体、肤色或服装。",
+        "OTHER_PEOPLE_CHANGED": (
+            "只替换目标主体，其他人的身份、服装、位置、动作和遮挡关系保持不变。"
+        ),
         "TEXT_DETECTED": "移除所有文字、水印、Logo、数字和符号。",
     }
     unique_codes = list(dict.fromkeys(issue_codes))
@@ -1988,13 +2019,26 @@ def perform_first_frame_generation(
     )
     if auto_inspect and inspector is None:
         raise FirstFrameQualityInspectorFailed("自动首帧质检服务不可用。")
+    raw_expected_person_count = getattr(work.project_appearance, "expected_person_count", None)
+    if auto_inspect and (
+        type(raw_expected_person_count) is not int or raw_expected_person_count < 1
+    ):
+        # 人数是多人生成与质检的共同契约，缺失时必须在付费调用前停止。
+        raise FirstFrameQualityInspectorFailed("第一镜头人数未确认，无法安全生成首帧。")
 
     def inspect(candidates: list[GeneratedImage]) -> list[GeneratedImage]:
         if inspector is None:
             return candidates
+        expected_person_count = cast(int, raw_expected_person_count)
+        expected_subject = getattr(work.project_appearance, "subject", "主讲人物")
         for index, candidate in enumerate(candidates):
             quality = candidate.quality
-            if quality is None:
+            legacy_multi_person_quality = (
+                expected_person_count > 1
+                and quality is not None
+                and quality.inspection.other_people_preserved is None
+            )
+            if quality is None or legacy_multi_person_quality:
                 if quality_heartbeat is not None:
                     quality_heartbeat()
                 inspection = inspector.inspect_candidate(
@@ -2002,8 +2046,14 @@ def perform_first_frame_generation(
                     character_reference_images=work.reference_images,
                     candidate=candidate,
                     expected_outfit=work.project_appearance.outfit_description,
+                    expected_person_count=expected_person_count,
+                    expected_subject=expected_subject,
                 )
-                quality = evaluate_first_frame_candidate_quality(inspection, attempt=1)
+                quality = evaluate_first_frame_candidate_quality(
+                    inspection,
+                    attempt=1,
+                    expected_person_count=expected_person_count,
+                )
                 candidates[index] = replace(candidate, quality=quality)
                 if checkpoint_candidates is not None:
                     checkpoint_candidates(candidates)

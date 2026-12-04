@@ -29,6 +29,17 @@ from app.replica_pipeline_stages import _stage_detail
 QUOTE_WINDOW_SECONDS = 300
 
 
+def _sync_replica_batch_title(
+    conn: BusinessConnection, batch_id: str, detail: dict[str, object]
+) -> None:
+    title = detail.get("customTitle") or detail.get("sourceTitle")
+    if isinstance(title, str) and title.strip():
+        conn.execute(
+            "UPDATE generation_batches SET display_name = %s, updated_at = now() WHERE id = %s",
+            (title.strip()[:120], batch_id),
+        )
+
+
 def _confirm_error(code: str, message: str, status_code: int = 409) -> rp.ReplicaPipelineError:
     return rp.ReplicaPipelineError(status_code, code, message)
 
@@ -242,6 +253,7 @@ def confirm_pipeline(
         provider_client=None,
     )
     batch_id = str(batch.id)
+    _sync_replica_batch_title(conn, batch_id, detail)
     conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s, stage = %s, batch_id = %s,
@@ -364,6 +376,7 @@ def auto_confirm_authorized_pipeline(
             authorized_pricing_snapshot=generation_snapshot,
         )
         batch_id = str(batch.id)
+        _sync_replica_batch_title(conn, batch_id, current_detail)
         current_detail["authorizedGenerationBatchId"] = batch_id
         moved = conn.execute(
             """
