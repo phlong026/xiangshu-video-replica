@@ -31,8 +31,6 @@ from app.oral import (
     MAX_CLONE_TITLE_CHARS,
     ORAL_CONSENT_TEXT_VERSION,
     VOICE_SETTING_RANGES,
-    AvatarCompatibilityRepairResult,
-    OralCompatibilityRepairError,
     OralConflictError,
     OralDomainError,
     OralResourceInUseError,
@@ -43,6 +41,7 @@ from app.oral import (
     apply_voice_settings_to_vendor,
     begin_voice_settings_update,
     cancel_oral_task,
+    complete_avatar_video_compatibility,
     confirm_voice_clone,
     create_oral_consent,
     create_oral_task,
@@ -54,19 +53,21 @@ from app.oral import (
     list_oral_consents,
     list_oral_tasks,
     list_voices,
+    mark_avatar_video_compatibility_failed,
     oral_price_quote,
     oral_task_available_actions,
     oral_terminal_billing_states,
+    prepare_avatar_video_compatibility,
     read_avatar_clone,
     read_oral_task,
     read_voice_clone,
     reconcile_avatar_video_compatibility_after_write_error,
     rename_avatar_clone,
     rename_voice_clone,
-    repair_avatar_video_compatibility,
     resolve_uncertain_oral_submission,
     start_avatar_clone,
     start_voice_clone,
+    transcode_avatar_video_compatibility,
 )
 from app.oral_worker import request_oral_archive_retry
 from app.permissions import require_not_auditor, require_role, write_audit
@@ -359,54 +360,59 @@ def create_avatar_clone(
 def repair_avatar_compatibility(
     avatar_id: str, db: BusinessDbDep, storage: MediaStorage
 ) -> dict[str, Any]:
-    result: AvatarCompatibilityRepairResult | None = None
-    repair_error: OralCompatibilityRepairError | None = None
-    write_exit_error: Exception | None = None
+    # 三段式：事务内校验 → 事务外转码 → 事务内落库。转码是最长的一段，
+    # 必须不持有任何写事务（2026-12-04：事务内转码被 idle-in-transaction
+    # 护栏断连后拖垮连接池）。
     try:
         with db.write() as (conn, actor):
-            result = repair_avatar_video_compatibility(
+            prepared = prepare_avatar_video_compatibility(
                 conn, actor=actor, avatar_id=avatar_id, storage=storage
             )
-    except OralCompatibilityRepairError as exc:
-        repair_error = exc
     except OralDomainError as exc:
         raise _domain_guard(exc) from exc
-    except Exception as exc:
-        # The repair body succeeded, but the writer's __exit__ may have failed
-        # after PostgreSQL committed.  Reconcile exactly once with a new writer.
-        if result is None:
-            raise
-        write_exit_error = exc
-
-    if repair_error is not None or write_exit_error is not None:
-        if repair_error is not None:
-            original_asset_id = repair_error.original_asset_id
-            compatible_object_key = repair_error.compatible_object_key
-        else:
-            assert result is not None
-            original_asset_id = result.original_asset_id
-            compatible_object_key = result.compatible_object_key
+    if prepared.reused_avatar is not None:
+        return _serialize(prepared.reused_avatar)
+    try:
+        transcoded = transcode_avatar_video_compatibility(prepared, storage=storage)
+    except OralDomainError as exc:
+        with db.write() as (conn, failure_actor):
+            mark_avatar_video_compatibility_failed(
+                conn,
+                actor=failure_actor,
+                avatar_id=avatar_id,
+                original_asset_id=prepared.original_asset_id,
+            )
+        raise _domain_guard(exc) from exc
+    try:
+        with db.write() as (conn, actor):
+            result = complete_avatar_video_compatibility(
+                conn, actor=actor, prepared=prepared, transcoded=transcoded, storage=storage
+            )
+    except Exception as write_error:
+        # The final body succeeded, but the writer's __exit__ may have failed
+        # after PostgreSQL committed.  Reconcile exactly once with a new writer:
+        # a READY relation wins; otherwise record a retryable failure and clean
+        # the orphan object.
+        reconciled: dict[str, Any] | None = None
+        reconciliation_error: Exception | None = None
         try:
             with db.write() as (conn, actor):
                 reconciled = reconcile_avatar_video_compatibility_after_write_error(
                     conn,
                     actor=actor,
                     avatar_id=avatar_id,
-                    original_asset_id=original_asset_id,
-                    compatible_object_key=compatible_object_key,
+                    original_asset_id=prepared.original_asset_id,
+                    compatible_object_key=transcoded.object_key,
                     storage=storage,
                 )
-        except Exception as reconciliation_error:
-            if write_exit_error is not None:
-                raise write_exit_error from reconciliation_error
-            raise
+        except Exception as exc:
+            reconciliation_error = exc
         if reconciled is not None:
             return _serialize(reconciled)
-        if repair_error is not None:
-            raise _domain_guard(repair_error) from repair_error
-        assert write_exit_error is not None
-        raise write_exit_error
-    assert result is not None
+        if reconciliation_error is not None:
+            raise write_error from reconciliation_error
+        # 落库出口异常不是业务失败：如实冒泡（对账已记下可重试的 FAILED）。
+        raise write_error
     return _serialize(result.avatar)
 
 

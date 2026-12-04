@@ -1032,7 +1032,10 @@ class _PgBusinessDb:
 
 
 class _WriteExitFaultBusinessDb(_PgBusinessDb):
-    """Make only the first route writer fail during __exit__ on real PG."""
+    """Make only the second route writer (落库) fail during __exit__ on real PG.
+
+    三段式路由：第一次 write 是事务一（校验），第二次是落库，第三次是对账。
+    """
 
     def __init__(self, current_actor: CurrentUser, *, commit_succeeds: bool) -> None:
         super().__init__(current_actor)
@@ -1042,7 +1045,7 @@ class _WriteExitFaultBusinessDb(_PgBusinessDb):
     @contextmanager
     def write(self, *, isolation: Any = None) -> Iterator[tuple[BusinessConnection, CurrentUser]]:
         self.write_calls += 1
-        should_fail = self.write_calls == 1
+        should_fail = self.write_calls == 2
         try:
             with pg_transaction() as raw:
                 yield BusinessConnection.postgres(raw), self.current_actor
@@ -1118,7 +1121,7 @@ def test_avatar_compatibility_http_reconciles_ambiguous_write_exit(
         app.dependency_overrides.clear()
 
     assert response.status_code == expected_status, response.text
-    assert db.write_calls == 2
+    assert db.write_calls == 3
     assert _count("SELECT COUNT(*) FROM wallet_transactions") == before_wallet_entries
     assert _count("SELECT COUNT(*) FROM oral_tasks") == before_tasks
     avatar = _fetch(
@@ -5429,3 +5432,37 @@ def test_worker_submit_query_skips_task_whose_avatar_was_deleted_after_enqueue(
     assert row is None
     # 分身被删后 worker 从未发起外部调用。
     assert transport.calls == []
+
+
+def test_avatar_compatibility_transcodes_outside_any_write_transaction(
+    scene, oral_test_media, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-04：转码吃满 idle-in-transaction 护栏会把 API 连接池整批拖垮。
+
+    转码期间（最长的外部工作）不得有任何连接停在打开的写事务里。
+    """
+    import psycopg
+
+    from app import oral
+
+    storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
+    _seed_legacy_ready_video_avatar(storage, oral_test_media)
+    dsn = os.environ[DATABASE_URL_ENV]
+    real_normalize = oral.normalize_generated_video
+    in_transaction_samples: list[int] = []
+
+    def check_connections(content: bytes, **kwargs):
+        with psycopg.connect(dsn) as probe:
+            row = probe.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction'"
+            ).fetchone()
+        in_transaction_samples.append(int(row[0]))
+        return real_normalize(content, **kwargs)
+
+    monkeypatch.setattr(oral, "normalize_generated_video", check_connections)
+
+    with _avatar_compatibility_client(actor(), storage) as (client, _holder):
+        response = client.post("/api/oral/avatars/avatar-ready/compatibility")
+
+    assert response.status_code == 200, response.text
+    assert in_transaction_samples and max(in_transaction_samples) == 0
