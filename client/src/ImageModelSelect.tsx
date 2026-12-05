@@ -2,6 +2,15 @@ import type { FirstFrameModel } from "./api";
 
 export const DEFAULT_IMAGE_MODEL: FirstFrameModel = "gpt-image-2";
 
+/** 服务端记录的模型是任意字符串（含历史占位值）；只认当前可选模式。 */
+export function imageModelOrDefault(
+  model: string | null | undefined,
+): FirstFrameModel {
+  return model === "gpt-image-2" || model === "nano-banana-pro-2k"
+    ? model
+    : DEFAULT_IMAGE_MODEL;
+}
+
 export function ImageModelSelect({
   ariaLabel,
   disabled = false,

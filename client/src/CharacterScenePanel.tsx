@@ -30,6 +30,7 @@ const viewLabels: Record<string, string> = {
   FRONT_FACE: "正面特写",
   LEFT_45: "左侧 45°",
   LEFT_SIDE: "左侧面",
+  LEFT_45_FACE: "左侧 45° 特写",
 };
 
 /** 人物详情与人物管理共用同一场景列表、任务恢复和生成表单。 */

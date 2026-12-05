@@ -24,15 +24,27 @@ RequiredCharacterViewType = Literal[
     "LEFT_45",
     "LEFT_SIDE",
 ]
+# PublishedCharacterViewType 描述「新发布的快捷人物会产出什么」：在五个真视图
+# 之外，合成图右下的左 45° 特写也裁成独立单图。旧版本只保证五类，所以校验
+# 仍以 RequiredCharacterViewType 为子集，不要求存量版本补齐第六类。
+PublishedCharacterViewType = Literal[
+    "FRONT_FACE",
+    "FRONT_HALF",
+    "FRONT_FULL",
+    "LEFT_45",
+    "LEFT_SIDE",
+    "LEFT_45_FACE",
+]
 # CharacterAssetViewType 描述「库里能存在什么」：RIGHT_45/RIGHT_SIDE 是存量七资产
 # 人物的历史行（镜像派生，已停止生成与发布），保留枚举值以兼容旧数据读取；
-# 新人物只产生 RequiredCharacterViewType 的五个真视图。
+# 新人物产生 RequiredCharacterViewType 的五个真视图加 LEFT_45_FACE 特写。
 CharacterAssetViewType = Literal[
     "FRONT_FACE",
     "FRONT_HALF",
     "FRONT_FULL",
     "LEFT_45",
     "LEFT_SIDE",
+    "LEFT_45_FACE",
     "RIGHT_45",
     "RIGHT_SIDE",
     "IMPORTED_REFERENCE",
@@ -165,7 +177,7 @@ class CharacterReferenceSelection(CharacterContract):
 class ProjectCharacterAssetOption(CharacterContract):
     character_asset_id: str
     asset_id: str
-    view_type: RequiredCharacterViewType
+    view_type: PublishedCharacterViewType
 
 
 class CharacterReferenceRecommendation(CharacterContract):

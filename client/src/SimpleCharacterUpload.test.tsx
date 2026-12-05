@@ -101,6 +101,36 @@ it("submits the selected image model and shows source photo guidance", () => {
   );
 });
 
+it("passes the submitted model to onCreated so the new card inherits it", async () => {
+  const onCreated = vi.fn();
+  vi.mocked(api.uploadSimpleCharacter).mockResolvedValue({
+    identity_id: "identity-1",
+    persona_id: "persona-1",
+    character_version_id: "cv-1",
+    publication_hash: "h".repeat(64),
+    contact_sheet_asset_id: "sheet-1",
+    generation_source: "image_provider",
+    views: [],
+  });
+  render(<SimpleCharacterUpload onCreated={onCreated} />);
+  fireEvent.change(screen.getByLabelText("人物名称"), {
+    target: { value: "高清人物" },
+  });
+  fireEvent.change(screen.getByLabelText("授权图片"), {
+    target: {
+      files: [new File(["image"], "portrait.png", { type: "image/png" })],
+    },
+  });
+  fireEvent.change(screen.getByLabelText("五视图生成模式"), {
+    target: { value: "nano-banana-pro-2k" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "一键生成五视图拼合图" }));
+  confirmAuthorization();
+  await vi.waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+  // 不刷新页面直接重生时，新卡片要沿用这次提交的模式。
+  expect(onCreated.mock.calls[0][2]).toBe("nano-banana-pro-2k");
+});
+
 it("cancel and a new submit require a fresh unchecked confirmation", () => {
   prepare();
   fireEvent.click(

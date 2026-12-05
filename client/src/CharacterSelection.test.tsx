@@ -533,8 +533,10 @@ describe("CharacterSelection", () => {
     ).toBeInTheDocument();
 
     fireEvent.click(optionLabel);
-    const assets = await screen.findByRole("list", { name: "五类已发布资产" });
-    expect(within(assets).getAllByRole("listitem")).toHaveLength(5);
+    const assets = await screen.findByRole("list", { name: "已发布人物资产" });
+    expect(within(assets).getAllByRole("listitem")).toHaveLength(
+      viewTypes.length,
+    );
     expect(within(assets).getByText("正脸近景")).toBeInTheDocument();
     expect(within(assets).getByText("左侧面")).toBeInTheDocument();
   });

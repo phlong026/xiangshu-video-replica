@@ -634,6 +634,7 @@ const person: SimpleLibraryEntry = {
   status: "PUBLISHED",
   contact_sheet_asset_id: "sheet-1",
   generation_source: "image_provider",
+  model: "gpt-image-2",
   scene_look_count: 0,
   views: [
     { view_type: "FRONT_FACE", asset_id: "face-1" },

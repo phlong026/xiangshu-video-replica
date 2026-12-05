@@ -18,7 +18,22 @@ const VIEW_LABELS: Record<ProjectCharacterAssetOption["view_type"], string> = {
   FRONT_FULL: "正面全身",
   LEFT_45: "左 45°",
   LEFT_SIDE: "左侧面",
+  LEFT_45_FACE: "左 45° 近景",
 };
+
+// 五类是旧版本也必须齐全的下限；新版本额外的 45° 近景只作展示，不影响可选。
+const REQUIRED_VIEW_TYPES: ProjectCharacterAssetOption["view_type"][] = [
+  "FRONT_FACE",
+  "FRONT_HALF",
+  "FRONT_FULL",
+  "LEFT_45",
+  "LEFT_SIDE",
+];
+
+function hasRequiredViews(assets: ProjectCharacterAssetOption[]): boolean {
+  const present = new Set(assets.map((asset) => asset.view_type));
+  return REQUIRED_VIEW_TYPES.every((view) => present.has(view));
+}
 
 export function CharacterSelection({
   banded = false,
@@ -417,7 +432,7 @@ export function CharacterSelection({
   if (variant === "inline") {
     const inlineVersions = versions.filter(
       (version) =>
-        version.assets.length === Object.keys(VIEW_LABELS).length &&
+        hasRequiredViews(version.assets) &&
         (!sceneOnly || isSceneAppearance(version)),
     );
     const hasCurrentOption = inlineVersions.some(
@@ -664,7 +679,7 @@ export function CharacterSelection({
           {error ? <p className="settings-error">{error}</p> : null}
           {!isLoading && !error && !versions.length ? (
             <p className="status-note">
-              当前没有具备有效授权与完整七类资产的已发布角色版本。
+              当前没有具备有效授权与完整人物视图的已发布角色版本。
             </p>
           ) : null}
           {!isLoading && !error && versions.length ? (
@@ -724,7 +739,7 @@ export function CharacterSelection({
                     </span>
                     {isSelected ? (
                       <ul
-                        aria-label="五类已发布资产"
+                        aria-label="已发布人物资产"
                         className="published-view-list"
                       >
                         {version.assets.map((asset) => (
@@ -740,8 +755,7 @@ export function CharacterSelection({
               })}
             </fieldset>
           ) : null}
-          {selectedOption &&
-          selectedOption.assets.length !== Object.keys(VIEW_LABELS).length ? (
+          {selectedOption && !hasRequiredViews(selectedOption.assets) ? (
             <p className="settings-error">
               当前版本缺少完整五类已发布资产，不能选择。
             </p>
@@ -756,8 +770,8 @@ export function CharacterSelection({
                 isSaving ||
                 isAutoSelecting ||
                 !selectedVersionId ||
-                selectedOption?.assets.length !==
-                  Object.keys(VIEW_LABELS).length
+                !selectedOption ||
+                !hasRequiredViews(selectedOption.assets)
               }
               onClick={saveSelection}
               type="button"

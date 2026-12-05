@@ -4293,7 +4293,8 @@ export type CharacterViewType =
   | "FRONT_HALF"
   | "FRONT_FULL"
   | "LEFT_45"
-  | "LEFT_SIDE";
+  | "LEFT_SIDE"
+  | "LEFT_45_FACE";
 
 export interface SimpleCharacterView {
   view_type: CharacterViewType;
@@ -4327,6 +4328,8 @@ export interface SimpleLibraryEntry {
   status: string;
   contact_sheet_asset_id: string | null;
   generation_source: "image_provider" | "local_placeholder" | null;
+  /** 发布该版本时使用的绘图模式；重新生成默认沿用，首次建人仍取默认值。 */
+  model: string | null;
   scene_look_count: number;
   views: SimpleCharacterView[];
 }

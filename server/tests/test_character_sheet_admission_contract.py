@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import threading
@@ -214,6 +215,212 @@ def test_model_switch_is_an_explicit_new_generation(store: AdmissionStore) -> No
     assert json.loads(alternate["request_json"])["model"] == "nano-banana-pro-2k"
     assert submit(store, "another-window", model="nano-banana-pro-2k")["id"] == alternate["id"]
     assert len(store.reservations) == 2
+
+
+def test_frozen_source_asset_id_is_saved_without_changing_request_fingerprint(
+    store: AdmissionStore,
+) -> None:
+    """版本冻结的原照 ID 只随任务保存，不参与幂等指纹。
+
+    重生/场景任务在排队期间，管理员可能给同一人补传原照；Worker 发布时必须
+    用受理那一刻的 ID。指纹若把它算进去，升级前受理的同一请求会被误判为
+    参数变更。
+    """
+    original = submit(store, "legacy-request", source_asset_id="source-a")
+    payload = json.loads(original["request_json"])
+    assert payload["source_asset_id"] == "source-a"
+    assert (
+        image_tasks.canonical_request_hash(
+            {
+                key: value
+                for key, value in payload.items()
+                if key not in {"model", "source_asset_id"}
+            }
+        )
+        == original["request_hash"]
+    )
+    replay = submit(store, "another-window", source_asset_id="source-a")
+    assert replay["id"] == original["id"]
+    assert submit(store, "legacy-request", source_asset_id="source-a")["id"] == original["id"]
+
+
+class _PreparationConnection:
+    """只回答 prepare_character_sheet_task 会发出的几类查询。"""
+
+    def __init__(
+        self,
+        task: dict[str, Any],
+        identity: dict[str, Any] | None,
+        *,
+        source_matches: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.task = task
+        self.identity = identity
+        self.source_matches = source_matches or []
+        self.commits = 0
+        self.rows: list[dict[str, Any]] = []
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _PreparationConnection:
+        sql = " ".join(sql.split())
+        if sql.startswith("SELECT * FROM character_sheet_tasks WHERE id ="):
+            self.row = self.task
+        elif sql.startswith("SELECT id, username, display_name, role FROM users"):
+            self.row = {
+                "id": "owner",
+                "username": "owner",
+                "display_name": "用户",
+                "role": "employee",
+            }
+        elif sql.startswith("SELECT * FROM person_identities WHERE id ="):
+            self.row = self.identity
+        elif sql.startswith("SELECT asset.id FROM assets AS asset"):
+            self.rows = list(self.source_matches)
+        else:
+            raise AssertionError(sql)
+        return self
+
+    def fetchone(self) -> dict[str, Any] | None:
+        return self.row
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return self.rows
+
+    def commit(self) -> None:
+        self.commits += 1
+
+
+class _SourceStorage(SimpleNamespace):
+    def get_object(self, key: str) -> bytes:
+        return b"source-bytes"
+
+
+def _prepared_task(operation: str) -> dict[str, Any]:
+    return {
+        "id": "task-1",
+        "status": "RUNNING",
+        "locked_by": "worker-1",
+        "attempt": 1,
+        "created_by_user_id": "owner",
+        "request_json": json.dumps(
+            {
+                "display_name": "人物",
+                "persona_name": "人物",
+                "scene_description": None,
+                "costume_description": None,
+            }
+        ),
+        "source_storage_uri": "fake://bucket/source.png",
+        "source_sha256": hashlib.sha256(b"source-bytes").hexdigest(),
+        "source_content_type": "image/png",
+        "operation": operation,
+        "project_id": None,
+        "identity_id": "identity-1",
+    }
+
+
+def _active_identity() -> dict[str, Any]:
+    return {
+        "id": "identity-1",
+        "status": "ACTIVE",
+        "authorization_status": "AUTHORIZED",
+        "authorization_expires_at": None,
+        "source_quality_status": "PASSED",
+    }
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"authorization_expires_at": "2000-01-01T00:00:00+00:00"},
+        {"authorization_status": "REVOKED"},
+        {"status": "ARCHIVED"},
+    ],
+    ids=["expired", "revoked", "archived"],
+)
+@pytest.mark.parametrize("operation", ["REGENERATE", "SCENE"])
+def test_worker_rechecks_authorization_before_paid_generation(
+    operation: str,
+    mutation: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """排队期间授权到期、撤销或归档，Worker 在付费出图前拦下，供应商零调用。"""
+    storage = _SourceStorage(provider="fake", bucket="bucket")
+    monkeypatch.setattr(image_tasks, "require_storage_match", lambda adapter, ref: None)
+    identity = {**_active_identity(), **mutation}
+    conn = _PreparationConnection(_prepared_task(operation), identity)
+    with pytest.raises(HTTPException) as raised:
+        image_tasks.prepare_character_sheet_task(
+            conn,  # type: ignore[arg-type]
+            lease=image_tasks.ImageTaskLease("task-1", "owner", "worker-1", 1),
+            storage=storage,  # type: ignore[arg-type]
+            provider=SimpleNamespace(provider_name="fake"),  # type: ignore[arg-type]
+            quality_inspector=SimpleNamespace(),  # type: ignore[arg-type]
+        )
+    assert raised.value.status_code == 409
+    assert raised.value.detail["code"] == "CHARACTER_SHEET_IDENTITY_NOT_ACTIVE"
+    assert conn.commits == 0
+
+
+def test_worker_create_task_does_not_consult_identity_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """新建人物的任务没有既有身份，不受授权复核影响。"""
+    monkeypatch.setattr(image_tasks, "require_storage_match", lambda adapter, ref: None)
+    task = _prepared_task("CREATE")
+    task["identity_id"] = None
+    conn = _PreparationConnection(task, None)
+    prepared = image_tasks.prepare_character_sheet_task(
+        conn,  # type: ignore[arg-type]
+        lease=image_tasks.ImageTaskLease("task-1", "owner", "worker-1", 1),
+        storage=_SourceStorage(provider="fake", bucket="bucket"),  # type: ignore[arg-type]
+        provider=SimpleNamespace(provider_name="fake"),  # type: ignore[arg-type]
+        quality_inspector=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    assert prepared.operation == "CREATE"
+
+
+def _legacy_regenerate_task() -> dict[str, Any]:
+    """升级前受理的任务：payload 没有 source_asset_id 与 model。"""
+    task = _prepared_task("REGENERATE")
+    task["request_json"] = json.dumps({"display_name": "人物", "persona_name": "人物"})
+    return task
+
+
+def _prepare(
+    conn: _PreparationConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> image_tasks.CharacterSheetTaskPrepared:
+    monkeypatch.setattr(image_tasks, "require_storage_match", lambda adapter, ref: None)
+    return image_tasks.prepare_character_sheet_task(
+        conn,  # type: ignore[arg-type]
+        lease=image_tasks.ImageTaskLease("task-1", "owner", "worker-1", 1),
+        storage=_SourceStorage(provider="fake", bucket="bucket"),  # type: ignore[arg-type]
+        provider=SimpleNamespace(provider_name="fake"),  # type: ignore[arg-type]
+        quality_inspector=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+
+
+def test_legacy_task_resolves_source_asset_by_frozen_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧 payload 没有原照 ID：按任务冻结的哈希反查到唯一资产，发布时冻结它。"""
+    conn = _PreparationConnection(
+        _legacy_regenerate_task(),
+        _active_identity(),
+        source_matches=[{"id": "source-a"}],
+    )
+    prepared = _prepare(conn, monkeypatch)
+    assert prepared.source_asset_id == "source-a"
+
+
+def test_legacy_task_stops_when_frozen_source_cannot_be_verified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """排队期间已补传新照且旧版本无冻结字段：不能静默冻结当前原照，付费前停止。"""
+    conn = _PreparationConnection(_legacy_regenerate_task(), _active_identity(), source_matches=[])
+    with pytest.raises(HTTPException) as raised:
+        _prepare(conn, monkeypatch)
+    assert raised.value.status_code == 409
+    assert raised.value.detail["code"] == "CHARACTER_SHEET_SOURCE_UNRESOLVED"
+    assert conn.commits == 0
 
 
 @pytest.mark.parametrize(

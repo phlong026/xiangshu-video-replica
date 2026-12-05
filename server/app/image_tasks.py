@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from app import content_store
 from app.auth import CurrentUser, Role
 from app.character_asset_review import cleanup_publication_objects
+from app.character_identity import read_identity_row, require_identity_active
 from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frames import (
     FIRST_FRAME_IMAGE_CONTENT_TYPES,
@@ -150,6 +151,7 @@ class CharacterSheetTaskPrepared:
     provider: ImageProvider
     quality_inspector: FirstFrameQualityInspector
     model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL
+    source_asset_id: str | None = None
 
 
 def canonical_request_hash(payload: dict[str, Any]) -> str:
@@ -561,6 +563,7 @@ def enqueue_character_sheet_task(
     costume_description: str | None = None,
     image_consent_version: str | None = None,
     model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL,
+    source_asset_id: str | None = None,
 ) -> BusinessRow:
     request_payload: dict[str, object] = {
         "operation": operation,
@@ -588,6 +591,10 @@ def enqueue_character_sheet_task(
     request_hash = canonical_request_hash(request_payload)
     # 新任务保存受理时选择的模型，以后调整产品默认值也不会影响已排队的任务。
     request_payload["model"] = model
+    # 受理那一刻的原照资产 ID 随任务保存但不参与指纹：它决定 Worker 发布时
+    # 把哪张原照冻结进新版本，不应让升级前受理的同一请求被误判为参数变更。
+    if source_asset_id is not None:
+        request_payload["source_asset_id"] = source_asset_id
     # 同一用户的同语义请求必须在一个事务内完成核对和预算预留。
     # 双窗口即使带不同 key，也不能绕过结果未知的旧任务。
     conn.execute(
@@ -1322,6 +1329,21 @@ def prepare_character_sheet_task(
     actor = load_image_task_actor(conn, lease.created_by_user_id)
     reference = storage_object_ref_from_uri(str(row["source_storage_uri"]))
     require_storage_match(storage, reference)
+    # 排队期间授权可能自然到期、被撤销或人物被归档。付费出图前在同一读事务里
+    # 复核：这里拦下时 submission_started=False，预留额度会原样释放。
+    if row["operation"] in {"REGENERATE", "SCENE"} and row["identity_id"] is not None:
+        try:
+            require_identity_active(read_identity_row(conn, str(row["identity_id"])))
+        except HTTPException as exc:
+            raise _task_error(
+                409,
+                "CHARACTER_SHEET_IDENTITY_NOT_ACTIVE",
+                "人物授权已失效或已归档，本次未扣除积分，请更新授权后重新生成。",
+            ) from exc
+        # 旧任务没有原照 ID 时按冻结哈希反查，对不上就在付费前停止。
+        source_asset_id = _resolve_task_source_asset_id(conn, row, payload)
+    else:
+        source_asset_id = None
     conn.commit()
     source_content = storage.get_object(reference.key)
     if hashlib.sha256(source_content).hexdigest() != str(row["source_sha256"]):
@@ -1353,6 +1375,53 @@ def prepare_character_sheet_task(
         model=cast(FirstFrameModel, model),
         provider=provider,
         quality_inspector=quality_inspector,
+        source_asset_id=source_asset_id,
+    )
+
+
+def _resolve_task_source_asset_id(
+    conn: BusinessConnection, row: BusinessRow, payload: dict[str, Any]
+) -> str | None:
+    """解析本次任务实际出图所用的原照资产，供发布时冻结进新版本。
+
+    升级前受理的任务 payload 没有 ``source_asset_id``。此时不能静默取身份当前
+    原照——排队期间可能已补传新照 B，而图片是用 A 生成的。按任务行冻结的
+    哈希反查资产：唯一命中则用它；对不上就在付费出图前明确失败。
+    """
+    recorded = payload.get("source_asset_id")
+    if recorded is not None:
+        return str(recorded)
+    if row["operation"] not in {"REGENERATE", "SCENE"} or row["identity_id"] is None:
+        return None
+    matches = conn.execute(
+        """
+        SELECT asset.id
+        FROM assets AS asset
+        WHERE asset.sha256 = %s
+          AND asset.content_type = %s
+          AND (
+              asset.id IN (
+                  SELECT version.source_asset_id
+                  FROM character_versions AS version
+                  JOIN character_personas AS persona ON persona.id = version.persona_id
+                  WHERE persona.identity_id = %s AND version.source_asset_id IS NOT NULL
+              )
+              OR asset.id = (SELECT source_asset_id FROM person_identities WHERE id = %s)
+          )
+        """,
+        (
+            str(row["source_sha256"]),
+            str(row["source_content_type"]),
+            str(row["identity_id"]),
+            str(row["identity_id"]),
+        ),
+    ).fetchall()
+    if len(matches) == 1:
+        return str(matches[0]["id"])
+    raise _task_error(
+        409,
+        "CHARACTER_SHEET_SOURCE_UNRESOLVED",
+        "本次生成所用原照已无法核实，为避免版本溯源失真已停止出图，请重新提交。",
     )
 
 
@@ -1565,6 +1634,7 @@ def complete_character_sheet_task(
             storage=storage,
             prepared_generation=generation,
             source_content_override=prepared.source_content,
+            source_asset_id_override=prepared.source_asset_id,
             before_commit=mark_task_succeeded,
         )
     else:
@@ -1583,6 +1653,7 @@ def complete_character_sheet_task(
             costume_description=prepared.costume_description,
             storage=storage,
             prepared_generation=generation,
+            source_asset_id_override=prepared.source_asset_id,
             before_commit=mark_task_succeeded,
         )
     if prepared.operation == "CREATE":

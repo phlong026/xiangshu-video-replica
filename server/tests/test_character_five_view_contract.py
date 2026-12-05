@@ -171,6 +171,7 @@ def test_library_response_accepts_legacy_assets_without_breaking_all_people(lega
             "appearance_constraints_json": "{}",
             "version_id": "version-1",
             "version_number": 1,
+            "model": "gpt-image-2",
             "published_at": "2026-09-01T00:00:00Z",
             "snapshot_json": "{}",
             "view_type": view,
@@ -194,6 +195,46 @@ def test_library_response_accepts_legacy_assets_without_breaking_all_people(lega
     assert page.total == 1
     assert page.items[0].display_name == "历史人物"
     assert {view.view_type for view in page.items[0].views} == set(REQUIRED_CHARACTER_VIEW_TYPES)
+    assert page.items[0].model == "gpt-image-2"
+
+
+def test_library_response_includes_new_left_45_face_view_for_recent_versions() -> None:
+    """新发布的第六类单图要能进入人物库响应，不被旧五类过滤掉。"""
+    views = [*REQUIRED_CHARACTER_VIEW_TYPES, "LEFT_45_FACE"]
+    rows = [
+        {
+            "identity_id": "identity-1",
+            "display_name": "新发布人物",
+            "owner_user_id": "customer-1",
+            "identity_status": "ACTIVE",
+            "persona_id": "persona-1",
+            "occupation": "",
+            "appearance_constraints_json": "{}",
+            "version_id": "version-1",
+            "version_number": 1,
+            "model": "nano-banana-pro-2k",
+            "published_at": "2026-12-05T00:00:00Z",
+            "snapshot_json": "{}",
+            "view_type": view,
+            "asset_id": f"asset-{view}",
+        }
+        for view in views
+    ]
+    conn = MagicMock()
+    conn.execute.side_effect = [
+        MagicMock(fetchone=lambda: {"total": 1}),
+        MagicMock(fetchall=lambda: [{"id": "identity-1", "created_at": "2026-12-05"}]),
+        MagicMock(fetchall=lambda: rows),
+    ]
+    page = read_simple_library(
+        conn=conn,
+        actor=SimpleNamespace(id="customer-1", role="customer"),
+        limit=12,
+        cursor=None,
+        query="",
+    )
+    assert {view.view_type for view in page.items[0].views} == set(views)
+    assert page.items[0].model == "nano-banana-pro-2k"
 
 
 def test_legacy_seven_view_publication_still_validates() -> None:
@@ -279,3 +320,56 @@ def test_contact_sheet_below_the_resolution_floor_is_rejected() -> None:
 
     wide = contact_sheet_placeholder_png(b"wide", width=CONTACT_SHEET_MIN_SHEET_WIDTH)
     _require_contact_sheet_resolution(wide, "image/png")
+
+
+def test_sixth_single_view_crops_the_lower_right_closeup() -> None:
+    """合成图右下 45° 特写必须有对应的单图，像素来自第五格本身。
+
+    修复前裁剪器只输出五类，映射实际为格 1、1、4、2、3：右下格的颜色在任何
+    单图里都找不到；正面半身则从第一格全身上方 62% 裁出。
+    """
+    from app.simple_character import (
+        _decode_png_rgb,
+        _panel_color,
+        contact_sheet_placeholder_png,
+        crop_contact_sheet_views,
+    )
+
+    seed = b"five-visible-patches"
+    sheet = contact_sheet_placeholder_png(seed, width=1600, height=900)
+    crops = crop_contact_sheet_views(sheet, "image/png")
+    assert crops is not None
+    assert set(crops) == {
+        "FRONT_FULL",
+        "FRONT_HALF",
+        "FRONT_FACE",
+        "LEFT_45",
+        "LEFT_SIDE",
+        "LEFT_45_FACE",
+    }
+
+    def center_pixel(png: bytes) -> tuple[int, ...]:
+        decoded = _decode_png_rgb(png)
+        assert decoded is not None
+        width, height, rows = decoded
+        center_x = width // 2
+        return tuple(rows[height // 2][center_x * 3 : center_x * 3 + 3])
+
+    # 调色板顺序：左三全身格 0/1/2，右上正面特写 3，右下 45° 特写 4。
+    assert center_pixel(crops["FRONT_FULL"]) == tuple(_panel_color(seed, 0))
+    assert center_pixel(crops["FRONT_FACE"]) == tuple(_panel_color(seed, 3))
+    assert center_pixel(crops["LEFT_45_FACE"]) == tuple(_panel_color(seed, 4))
+
+
+def test_published_view_types_extend_required_views_with_lower_right_closeup() -> None:
+    """旧版本的五类必选视图继续有效；新发布的版本多一类 45° 特写。"""
+    from app.character_identity import CHARACTER_PUBLISHED_VIEW_TYPES
+
+    assert REQUIRED_CHARACTER_VIEW_TYPES == (
+        "FRONT_FACE",
+        "FRONT_HALF",
+        "FRONT_FULL",
+        "LEFT_45",
+        "LEFT_SIDE",
+    )
+    assert CHARACTER_PUBLISHED_VIEW_TYPES == (*REQUIRED_CHARACTER_VIEW_TYPES, "LEFT_45_FACE")

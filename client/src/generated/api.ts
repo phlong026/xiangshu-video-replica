@@ -13866,7 +13866,8 @@ export interface components {
         | "FRONT_HALF"
         | "FRONT_FULL"
         | "LEFT_45"
-        | "LEFT_SIDE";
+        | "LEFT_SIDE"
+        | "LEFT_45_FACE";
     };
     /** ProjectCharacterVersionOption */
     ProjectCharacterVersionOption: {
@@ -15348,7 +15349,8 @@ export interface components {
         | "FRONT_HALF"
         | "FRONT_FULL"
         | "LEFT_45"
-        | "LEFT_SIDE";
+        | "LEFT_SIDE"
+        | "LEFT_45_FACE";
       /** Asset Id */
       asset_id: string;
     };
@@ -15398,6 +15400,11 @@ export interface components {
       contact_sheet_asset_id: string | null;
       /** Generation Source */
       generation_source: string | null;
+      /**
+       * Model
+       * @description 发布该版本时使用的绘图模式；重新生成默认沿用。
+       */
+      model: string | null;
       /** Scene Look Count */
       scene_look_count: number;
       /** Views */

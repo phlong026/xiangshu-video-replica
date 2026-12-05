@@ -50,7 +50,11 @@ export function SimpleCharacterUpload({
   projectId = null,
   recoveryBlocked = false,
 }: {
-  onCreated: (result: SimpleCharacterResult, displayName: string) => void;
+  onCreated: (
+    result: SimpleCharacterResult,
+    displayName: string,
+    model: FirstFrameModel,
+  ) => void;
   onGenerationFailed?: (message: string, recoveryRequired?: boolean) => void;
   onGenerationProgress?: (progress: number, stage: string) => void;
   onGenerationStarted?: (file: File, displayName: string) => void;
@@ -163,7 +167,7 @@ export function SimpleCharacterUpload({
       if (fileInputRef.current) {
         fileInputRef.current.value = "";
       }
-      onCreated(result, name);
+      onCreated(result, name, submittedModel);
     } catch (requestError) {
       const requestMessage =
         requestError instanceof Error

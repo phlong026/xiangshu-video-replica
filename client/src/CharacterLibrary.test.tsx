@@ -61,6 +61,7 @@ const entry: api.SimpleLibraryEntry = {
   status: "ACTIVE",
   contact_sheet_asset_id: null,
   generation_source: "image_provider",
+  model: "gpt-image-2",
   scene_look_count: 0,
   views: viewsFor("asset"),
 };
@@ -1085,6 +1086,19 @@ describe("CharacterLibrary", () => {
 
     expect(first).toHaveValue("nano-banana-pro-2k");
     expect(second).toHaveValue("gpt-image-2");
+  });
+
+  it("defaults regeneration to the model that published the current version", async () => {
+    vi.mocked(api.listSimpleCharacterLibrary).mockResolvedValue([
+      { ...entry, model: "nano-banana-pro-2k" },
+    ]);
+
+    render(<CharacterLibrary userRole="admin" userId="admin_1" />);
+
+    // 备用模型发布的条目刷新后重开页面，表单应沿用该模式而不是回退默认。
+    expect(await screen.findByLabelText("林夏 重新生成模式")).toHaveValue(
+      "nano-banana-pro-2k",
+    );
   });
 
   it("shows a recoverable error when regeneration fails", async () => {

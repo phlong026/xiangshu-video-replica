@@ -26,8 +26,13 @@ from app import content_store
 from app.async_compat import reject_legacy_sync_operation
 from app.auth import AuthenticatedUser, Database, ReadDatabase, ShortAuthUser
 from app.character_asset_review import cleanup_publication_objects
-from app.character_contracts import PersonIdentity, RequiredCharacterViewType
-from app.character_identity import character_error, read_identity_row, required_text
+from app.character_contracts import PersonIdentity, PublishedCharacterViewType
+from app.character_identity import (
+    character_error,
+    read_identity_row,
+    require_identity_active,
+    required_text,
+)
 from app.character_identity_routes import get_character_storage
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessRow
@@ -98,7 +103,7 @@ class SimpleUploadIntentResponse(BaseModel):
 class SimpleCharacterViewResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    view_type: RequiredCharacterViewType
+    view_type: PublishedCharacterViewType
     asset_id: str
 
 
@@ -133,6 +138,9 @@ class SimpleLibraryEntryResponse(BaseModel):
     status: str
     contact_sheet_asset_id: str | None
     generation_source: str | None
+    model: str | None = Field(
+        default=None, description="发布该版本时使用的绘图模式；重新生成默认沿用。"
+    )
     scene_look_count: int
     views: list[SimpleCharacterViewResponse]
 
@@ -436,6 +444,7 @@ def read_simple_library(
             status=entry.status,
             contact_sheet_asset_id=entry.contact_sheet_asset_id,
             generation_source=entry.generation_source,
+            model=entry.model,
             scene_look_count=entry.scene_look_count,
             views=[
                 SimpleCharacterViewResponse(
@@ -532,6 +541,7 @@ def enqueue_scene_look(
                 "IDENTITY_ARCHIVED",
                 "已归档人物身份不能新增场景造型。",
             )
+        require_identity_active(identity)
         scene_name = required_text(
             payload.scene_name,
             "SCENE_LOOK_NAME_REQUIRED",
@@ -573,6 +583,7 @@ def enqueue_scene_look(
             idempotency_key=payload.idempotency_key,
             scene_description=scene_description,
             costume_description=costume_description,
+            source_asset_id=str(identity["source_asset_id"]),
         )
         return character_sheet_task_response(row)
 
@@ -650,6 +661,7 @@ def update_identity_profile(
             status=entry.status,
             contact_sheet_asset_id=entry.contact_sheet_asset_id,
             generation_source=entry.generation_source,
+            model=entry.model,
             scene_look_count=entry.scene_look_count,
             views=[
                 SimpleCharacterViewResponse(
@@ -752,6 +764,7 @@ def enqueue_regenerate_contact_sheet(
                 "PERSON_IDENTITY_NOT_FOUND",
                 "人物身份不存在或不可用。",
             )
+        require_identity_active(identity)
         source_asset = conn.execute(
             "SELECT storage_uri, content_type, sha256, size_bytes FROM assets WHERE id = %s",
             (str(identity["source_asset_id"]),),
@@ -772,6 +785,7 @@ def enqueue_regenerate_contact_sheet(
             source_sha256=str(source_asset["sha256"]),
             source_size_bytes=int(source_asset["size_bytes"]),
             idempotency_key=idempotency_key.strip(),
+            source_asset_id=str(identity["source_asset_id"]),
         )
         return character_sheet_task_response(row)
 

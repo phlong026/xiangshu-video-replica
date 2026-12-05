@@ -708,6 +708,54 @@ def test_scene_reference_never_adds_identity_original_photo():
     ) == (["scene-front-full"], ["scene_image"])
 
 
+def test_simple_character_reference_uses_version_frozen_source_photo():
+    """基础形象重做时，原照取所选版本冻结的那张，不跟随身份当前原照漂移。
+
+    快捷发布曾只把原照记在身份表上：补传 B 发布 V2 后，V1 的“合成图 + 原照”
+    会从“旧合成图 + A”悄悄变成“旧合成图 + B”。
+    """
+    import json
+    from types import SimpleNamespace
+
+    from app.first_frames import effective_reference_asset_ids
+
+    conn = SimpleNamespace(
+        execute=lambda *args: SimpleNamespace(
+            fetchone=lambda: {
+                "snapshot_json": json.dumps({"contact_sheet_asset_id": "sheet-v1"}),
+                "persona_snapshot_json": json.dumps({}),
+                "version_source_asset_id": "source-a",
+                "source_asset_id": "source-b",
+            }
+        )
+    )
+    assert effective_reference_asset_ids(
+        conn, character_version_id="version-v1", legacy_selected=[]
+    ) == (["sheet-v1", "source-a"], ["contact_sheet", "source_photo"])
+
+
+def test_legacy_simple_character_version_falls_back_to_identity_current_source_photo():
+    """冻结字段出现之前发布的版本没有版本级原照，继续按身份当前原照回退。"""
+    import json
+    from types import SimpleNamespace
+
+    from app.first_frames import effective_reference_asset_ids
+
+    conn = SimpleNamespace(
+        execute=lambda *args: SimpleNamespace(
+            fetchone=lambda: {
+                "snapshot_json": json.dumps({"contact_sheet_asset_id": "sheet-legacy"}),
+                "persona_snapshot_json": json.dumps({}),
+                "version_source_asset_id": None,
+                "source_asset_id": "source-current",
+            }
+        )
+    )
+    assert effective_reference_asset_ids(
+        conn, character_version_id="version-legacy", legacy_selected=[]
+    ) == (["sheet-legacy", "source-current"], ["contact_sheet", "source_photo"])
+
+
 def test_legacy_scene_reference_sends_only_one_selected_scene_image():
     import json
     from types import SimpleNamespace

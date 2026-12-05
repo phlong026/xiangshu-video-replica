@@ -2600,6 +2600,7 @@ def effective_reference_asset_ids(
         """
         SELECT version.publication_snapshot_json AS snapshot_json,
                version.persona_snapshot_json AS persona_snapshot_json,
+               version.source_asset_id AS version_source_asset_id,
                identity.source_asset_id AS source_asset_id
         FROM character_versions AS version
         JOIN character_personas AS persona ON persona.id = version.persona_id
@@ -2636,7 +2637,9 @@ def effective_reference_asset_ids(
         # scene image is sufficient; additional views only add conflicting cues.
         selected_scene = legacy_selected[:1]
         return selected_scene, ["scene_image"] * len(selected_scene)
-    source_asset_id = row["source_asset_id"]
+    # 原照优先取所选版本冻结的那张：补传新原照发布 V2 后，V1 重做仍应拿到
+    # 当年那张 A。冻结字段出现之前发布的版本没有值，回退到身份当前原照。
+    source_asset_id = row["version_source_asset_id"] or row["source_asset_id"]
     if (
         isinstance(contact_sheet_asset_id, str)
         and contact_sheet_asset_id

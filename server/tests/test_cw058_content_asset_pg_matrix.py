@@ -4081,6 +4081,96 @@ def test_publish_freezes_hash_and_enforces_published_view_uniqueness_on_pg(
     assert raised.value.constraint_name == "uq_character_assets_published_view"
 
 
+def _reviewing_version_with_single_approved_candidate(
+    pg: psycopg.Connection, storage: FakeStorageAdapter, *, key: str
+) -> tuple[str, str]:
+    """播种一个 REVIEWING 版本，返回 (version_id, 已批准的 FRONT_FACE 候选 id)."""
+    version_id, selected_by_view = _seed_reviewing_version(pg, storage, key=key)
+    front_face = selected_by_view["FRONT_FACE"]
+    review_character_asset(
+        BusinessConnection.postgres(pg),
+        actor=actor("admin_1", "admin"),
+        character_asset_id=front_face,
+        decision="APPROVED",
+        issue_codes=[],
+        comment=None,
+    )
+    return version_id, front_face
+
+
+def test_review_cannot_write_after_concurrent_publish_commits_on_pg(
+    cw058_dsn: str, pg: psycopg.Connection
+) -> None:
+    """审核读到版本可改后，另一事务抢先发布；审核持锁重查后必须拒绝。
+
+    修复前审核路径无行锁：得到“版本已发布、视图已驳回”的矛盾终态。
+    """
+    storage = FakeStorageAdapter(provider="fake", bucket="cw058-tests")
+    version_id, front_face = _reviewing_version_with_single_approved_candidate(
+        pg, storage, key="concurrent-publish"
+    )
+
+    # 事务 A：发布方先锁住版本行，但不提交，模拟“复制对象期间”。
+    with psycopg.connect(cw058_dsn) as publisher:
+        publisher.execute(
+            "SELECT status FROM character_versions WHERE id = %s FOR UPDATE", (version_id,)
+        ).fetchone()
+        publisher.execute(
+            "UPDATE character_versions SET status = 'PUBLISHED' WHERE id = %s", (version_id,)
+        )
+        # 事务 B：审核方在另一连接上尝试驳回，应阻塞在行锁上。
+        reviewer = psycopg.connect(cw058_dsn)
+        try:
+            reviewer.execute("SET statement_timeout = '5s'")
+            outcome: dict[str, object] = {}
+
+            def run_review() -> None:
+                try:
+                    review_character_asset(
+                        BusinessConnection.postgres(reviewer),
+                        actor=actor("admin_1", "admin"),
+                        character_asset_id=front_face,
+                        decision="REJECTED",
+                        issue_codes=["COMPOSITION"],
+                        comment="并发复现",
+                    )
+                except HTTPException as exc:
+                    outcome["status"] = exc.status_code
+                    outcome["code"] = exc.detail["code"]
+                else:
+                    outcome["status"] = 200
+
+            import threading
+
+            thread = threading.Thread(target=run_review)
+            thread.start()
+            thread.join(timeout=1.5)
+            # 发布尚未提交，审核应仍在等待锁。
+            assert thread.is_alive()
+            publisher.commit()
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        finally:
+            reviewer.close()
+
+    assert outcome == {"status": 409, "code": "CHARACTER_VERSION_IMMUTABLE"}
+    status_row = pg.execute(
+        "SELECT review_status FROM character_assets WHERE id = %s", (front_face,)
+    ).fetchone()
+    reviews = pg.execute(
+        "SELECT count(*) FROM character_asset_reviews WHERE character_asset_id = %s AND "
+        "decision = 'REJECTED'",
+        (front_face,),
+    ).fetchone()
+    version_status = pg.execute(
+        "SELECT status FROM character_versions WHERE id = %s", (version_id,)
+    ).fetchone()
+    # 版本保持已发布，候选仍是已批准，没有新增驳回记录。
+    assert status_row is not None and status_row[0] == "APPROVED"
+    assert reviews is not None and reviews[0] == 0
+    assert version_status is not None and version_status[0] == "PUBLISHED"
+
+
 # ===========================================================================
 # E 组 — 爆款（库去重/统计、keyset 分页、收藏、隐藏可见性、刷新任务 PG 通道）
 # ===========================================================================

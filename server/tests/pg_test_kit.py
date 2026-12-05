@@ -315,6 +315,10 @@ RECORDED_TEST_DATABASES: frozenset[str] = frozenset(
         # truncated per test.
         "billing_reconcile_test",
         "character_delete_guard_test",
+        # 2026-12-05 LEFT_45_FACE 视图类型迁移专项库
+        # （test_character_left_45_face_migration_pg.py），在上一 revision 与
+        # head 之间往返验证 CHECK 扩展与安全回退。
+        "character_left_45_face_migration_test",
         "studio_draft_tombstone_test",
         # 2026-11-11 爆款链路极简化：共享文案缓存退役 + UNCERTAIN 自动重开
         # 专项库（test_viral_copy_simplify_pg.py），migrated to head。
