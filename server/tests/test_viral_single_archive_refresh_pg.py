@@ -598,7 +598,7 @@ def test_direct_archive_does_not_construct_tikhub(
     http = _Http({EXPIRED_URL: (200, MP4), AUDIO_URL: (200, AUDIO)})
     resolver = _Resolver()
     _install_archive_fakes(monkeypatch, http=http, resolver=resolver)
-    storage = _storage()
+    storage = FakeStorageAdapter(provider="cos", bucket="archive-refresh")
     viral_collection._run_single_archive(_lease(platform), storage, VIDEO_ID)
     assert http.calls == (
         [EXPIRED_URL] if platform == "wechat_channels" else [EXPIRED_URL, AUDIO_URL]
@@ -606,11 +606,17 @@ def test_direct_archive_does_not_construct_tikhub(
     if platform == "wechat_channels":
         assert http.headers[0]["Referer"] == "https://channels.weixin.qq.com/"
     assert resolver.calls == []
-    assert _preparation(archive_state, platform)[:2] == ("SUCCEEDED", 1)
     cached = ViralMediaPreparation(storage=storage).cached(
         platform=platform, video_id=VIDEO_ID, kind="video"
     )
-    assert cached is not None and storage.get_object(cached.key) == MP4
+    assert cached is not None
+    assert _preparation(archive_state, platform) == (
+        "SUCCEEDED",
+        1,
+        None,
+        f"cos://archive-refresh/{cached.key}",
+    )
+    assert storage.get_object(cached.key) == MP4
 
 
 def test_single_archive_recovers_403_within_one_shared_lease(

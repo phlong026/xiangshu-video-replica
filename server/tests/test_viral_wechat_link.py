@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.error import HTTPError
 
 import pytest
 
@@ -33,9 +34,12 @@ class FakeWechatTransport:
     def __init__(self, responses: dict[str, Any]) -> None:
         self.responses = responses
         self.calls: list[tuple[str, dict[str, str]]] = []
+        self.payloads: dict[str, Any] = {}
 
     def request(self, url: str, *, headers: dict[str, str], payload: bytes | None = None) -> bytes:
         self.calls.append((url, dict(headers)))
+        if payload is not None:
+            self.payloads[url] = json.loads(payload)
         for prefix, value in self.responses.items():
             if url.startswith(prefix):
                 if isinstance(value, Exception):
@@ -119,6 +123,74 @@ def test_fetch_snapshot_maps_feed_fields_and_prefers_h264() -> None:
     assert urls[0].endswith("/api/getuserinfo")
     assert "/api/weixin/get_parse_result" in urls[1]
     assert urls[2] == _FEED_INFO_URL
+    # 入库 ID 可以由解析通道给出，预览令牌须配合预览地址自己的 eid。
+    assert transport.payloads[_FEED_INFO_URL] == {
+        "baseReq": {"generalToken": "tok-1"},
+        "exportId": "eid-from-query",
+    }
+
+
+@pytest.mark.parametrize("has_export_id", [True, False])
+def test_signed_short_preview_uses_short_uri_and_keeps_import_identity(has_export_id: bool) -> None:
+    transport = _happy_transport()
+    parse_data = transport.responses[f"{_YUANBAO_PREFIX}/api/weixin/get_parse_result"]["data"]
+    parse_data["playable_url"] = (
+        "https://channels.weixin.qq.com/finder-preview/pages/sph?token=tok-1&id=AbCdEf123"
+    )
+    if not has_export_id:
+        del parse_data["wx_export_id"]
+    resolved = _client(transport).resolve("https://weixin.qq.com/sph/AbCdEf123", purpose="replica")
+
+    assert resolved.video_id == ("export-1" if has_export_id else "sph-AbCdEf123")
+    assert resolved.native.get("export_id") == ("export-1" if has_export_id else None)
+    assert resolved.video_url == "https://finder.example/h264.mp4"
+    assert transport.payloads[_FEED_INFO_URL] == {
+        "baseReq": {"generalToken": "tok-1"},
+        "shortUri": "AbCdEf123",
+    }
+
+
+def test_feed_with_display_counts_and_no_media_can_refresh_stats_but_cannot_import() -> None:
+    transport = _happy_transport()
+    transport.responses[_FEED_INFO_URL]["data"]["feedInfo"] = {
+        "description": "视频号作品",
+        "coverUrl": "https://img.example/cover.jpg",
+        "likeCountFmt": "1.2万",
+        "favCountFmt": "0",
+        "forwardCountFmt": "35",
+        "commentCountFmt": "6",
+        "createtime": 1_788_600_000,
+    }
+    client = _client(transport)
+    url = "https://weixin.qq.com/sph/AbCdEf123"
+
+    with pytest.raises(ViralLinkError) as error:
+        client.resolve(url, purpose="replica")
+    assert error.value.code == "VIRAL_WECHAT_MEDIA_UNAVAILABLE"
+    stats = client.fetch_statistics(url)
+    assert (stats.like_count, stats.fav_count, stats.forward_count, stats.comment_count) == (
+        12_000,
+        0,
+        35,
+        6,
+    )
+    assert stats.create_time == 1_788_600_000
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"errCode": 1001, "data": {"errMsg": {"type": 1001}}},
+        HTTPError(_FEED_INFO_URL, 403, "forbidden", None, None),
+    ],
+)
+def test_rejected_preview_has_its_own_error_code(reply: Any) -> None:
+    transport = _happy_transport()
+    transport.responses[_FEED_INFO_URL] = reply
+
+    with pytest.raises(ViralLinkError) as error:
+        _client(transport).resolve("https://weixin.qq.com/sph/AbCdEf123", purpose="replica")
+    assert error.value.code == "VIRAL_WECHAT_PREVIEW_FAILED"
 
 
 def test_parse_request_carries_credentials_but_feed_request_does_not() -> None:
@@ -211,11 +283,6 @@ def test_transport_rejects_non_allowlisted_host() -> None:
 
 
 def test_http_403_maps_to_auth_expired() -> None:
-    class HttpErrorStub(Exception):
-        pass
-
-    from urllib.error import HTTPError
-
     transport = FakeWechatTransport(
         {_YUANBAO_PREFIX: HTTPError("url", 403, "forbidden", None, None)}
     )
