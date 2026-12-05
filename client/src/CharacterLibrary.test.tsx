@@ -357,6 +357,7 @@ describe("CharacterLibrary", () => {
         "新人物",
         "",
         "2026-09-14-v1",
+        "gpt-image-2",
       ),
     );
     expect(
@@ -425,6 +426,7 @@ describe("CharacterLibrary", () => {
           scene_name: "商务讲解",
           scene_description: "现代会议室，落地窗自然光",
           costume_description: "深灰色西装和浅色衬衫",
+          model: "gpt-image-2",
         },
         expect.any(Function),
         undefined,
@@ -612,6 +614,7 @@ describe("CharacterLibrary", () => {
         "林夏",
         "",
         "2026-09-14-v1",
+        "gpt-image-2",
       ),
     );
     expect(vi.mocked(api.uploadSimpleCharacter).mock.calls[0]?.[1].type).toBe(
@@ -1047,19 +1050,41 @@ describe("CharacterLibrary", () => {
 
     render(<CharacterLibrary userRole="employee" userId="employee_2" />);
 
+    fireEvent.change(await screen.findByLabelText("荣哥 重新生成模式"), {
+      target: { value: "nano-banana-pro-2k" },
+    });
     fireEvent.click(
-      await screen.findByRole("button", {
+      screen.getByRole("button", {
         name: "重新生成人物 荣哥 的五视图",
       }),
     );
 
     await waitFor(() =>
-      expect(api.regenerateContactSheet).toHaveBeenCalledWith("identity-2"),
+      expect(api.regenerateContactSheet).toHaveBeenCalledWith(
+        "identity-2",
+        "nano-banana-pro-2k",
+      ),
     );
     expect(
       await screen.findByText(/五视图已重新生成（V2）/),
     ).toBeInTheDocument();
     expect(api.listSimpleCharacterLibrary).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps regeneration model selection independent for two characters", async () => {
+    vi.mocked(api.listSimpleCharacterLibrary).mockResolvedValue([
+      entry,
+      foreignEntry,
+    ]);
+
+    render(<CharacterLibrary userRole="admin" userId="admin_1" />);
+
+    const first = await screen.findByLabelText("林夏 重新生成模式");
+    const second = screen.getByLabelText("荣哥 重新生成模式");
+    fireEvent.change(first, { target: { value: "nano-banana-pro-2k" } });
+
+    expect(first).toHaveValue("nano-banana-pro-2k");
+    expect(second).toHaveValue("gpt-image-2");
   });
 
   it("shows a recoverable error when regeneration fails", async () => {

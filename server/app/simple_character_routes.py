@@ -32,7 +32,7 @@ from app.character_identity_routes import get_character_storage
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessRow
 from app.first_frame_routes import get_image_provider
-from app.first_frames import ImageProvider
+from app.first_frames import FirstFrameModel, ImageProvider
 from app.image_tasks import (
     enqueue_character_sheet_task,
     latest_base_character_sheet_task,
@@ -43,6 +43,7 @@ from app.image_tasks import (
 from app.media_routes import storage_for_asset
 from app.permissions import require_not_auditor, require_project_access, write_audit
 from app.simple_character import (
+    SIMPLE_CONTACT_SHEET_MODEL,
     SIMPLE_UPLOAD_ALLOWED_TYPES,
     SIMPLE_UPLOAD_MAX_BYTES,
     PreparedSimpleCharacterPublication,
@@ -184,6 +185,8 @@ class SimpleSceneLookPageResponse(BaseModel):
 
 class SimpleSceneLookCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL
 
     scene_name: str = Field(min_length=1, max_length=80)
     scene_description: str = Field(min_length=1, max_length=600)
@@ -352,6 +355,7 @@ async def enqueue_global_simple_character(
     persona_name: Annotated[str, Form()] = "",
     image_consent_version: Annotated[str, Form()] = "",
     image_consent_accepted: Annotated[bool, Form()] = False,
+    model: Annotated[FirstFrameModel, Form()] = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> CharacterSheetTaskResponse:
     return await _enqueue_simple_character_upload(
         storage=storage,
@@ -363,6 +367,7 @@ async def enqueue_global_simple_character(
         project_id=None,
         image_consent_version=image_consent_version,
         image_consent_accepted=image_consent_accepted,
+        model=model,
     )
 
 
@@ -381,6 +386,7 @@ async def enqueue_project_simple_character(
     persona_name: Annotated[str, Form()] = "",
     image_consent_version: Annotated[str, Form()] = "",
     image_consent_accepted: Annotated[bool, Form()] = False,
+    model: Annotated[FirstFrameModel, Form()] = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> CharacterSheetTaskResponse:
     return await _enqueue_simple_character_upload(
         storage=storage,
@@ -392,6 +398,7 @@ async def enqueue_project_simple_character(
         project_id=project_id,
         image_consent_version=image_consent_version,
         image_consent_accepted=image_consent_accepted,
+        model=model,
     )
 
 
@@ -554,6 +561,7 @@ def enqueue_scene_look(
             conn,
             actor=actor,
             operation="SCENE",
+            model=payload.model,
             project_id=None,
             identity_id=identity_id,
             display_name=str(identity["display_name"]),
@@ -725,6 +733,7 @@ def enqueue_regenerate_contact_sheet(
     identity_id: str,
     idempotency_key: Annotated[str, Form()],
     db: BusinessDbDep,
+    model: Annotated[FirstFrameModel, Query()] = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> CharacterSheetTaskResponse:
     if len(idempotency_key.strip()) < 8:
         raise character_error(422, "IDEMPOTENCY_KEY_REQUIRED", "请重新提交生成请求。")
@@ -753,6 +762,7 @@ def enqueue_regenerate_contact_sheet(
             conn,
             actor=actor,
             operation="REGENERATE",
+            model=model,
             project_id=None,
             identity_id=identity_id,
             display_name=str(identity["display_name"]),
@@ -1067,6 +1077,7 @@ async def _enqueue_simple_character_upload(
     project_id: str | None,
     image_consent_version: str,
     image_consent_accepted: bool,
+    model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> CharacterSheetTaskResponse:
     if not image_consent_accepted or image_consent_version != "2026-09-14-v1":
         raise character_error(
@@ -1143,6 +1154,7 @@ async def _enqueue_simple_character_upload(
                 conn,
                 actor=actor,
                 operation="CREATE",
+                model=model,
                 project_id=project_id,
                 identity_id=None,
                 display_name=clean_name,

@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 from fastapi import HTTPException, UploadFile
+from PIL import Image
 from starlette.datastructures import Headers
 
 from app import simple_character, simple_character_routes
@@ -423,11 +424,16 @@ def test_broken_exif_falls_back_to_upright(content: bytes) -> None:
 class _RecordingProvider:
     provider_name = "recording"
 
-    def __init__(self) -> None:
+    def __init__(self, output: GeneratedImage | None = None) -> None:
         self.sources: list[ImageInput] = []
+        self.options: list[dict[str, Any]] = []
+        self.output = output
 
-    def edit(self, *, source_image: ImageInput, **_: Any) -> list[GeneratedImage]:
+    def edit(self, *, source_image: ImageInput, **options: Any) -> list[GeneratedImage]:
         self.sources.append(source_image)
+        self.options.append(options)
+        if self.output is not None:
+            return [self.output]
         return [
             GeneratedImage(content=contact_sheet_placeholder_png(b"seed"), content_type="image/png")
         ]
@@ -451,6 +457,42 @@ def test_worker_sends_the_normalized_png_to_the_image_provider() -> None:
     assert sent.content_type == "image/png"
     assert sent.filename.endswith(".png")
     assert _png_header(sent.content)[:2] == (32, 64)
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_size", "image_format", "content_type"),
+    [
+        ("gpt-image-2", "2560x1440", "JPEG", "image/jpeg"),
+        ("nano-banana-pro-2k", None, "WEBP", "image/webp"),
+        ("nano-banana-pro-2k", None, "PNG", "image/png"),
+    ],
+)
+def test_models_receive_same_original_and_publish_croppable_images(
+    model: str, expected_size: str | None, image_format: str, content_type: str
+) -> None:
+    original = _marker_jpeg()
+    output = io.BytesIO()
+    # 灰度 PNG 模拟网关按图片内容选择不同编码的返回值。
+    Image.new("L" if image_format == "PNG" else "RGB", (1600, 900)).save(output, image_format)
+    provider = _RecordingProvider(
+        GeneratedImage(content=output.getvalue(), content_type=content_type)
+    )
+    result = prepare_simple_character_generation(
+        source_content=original,
+        source_content_type="image/jpeg",
+        display_name=DISPLAY_NAME,
+        image_provider=provider,
+        model=model,
+    )
+    [source] = provider.sources
+    [options] = provider.options
+    assert source.content == original
+    assert options["model"] == model
+    assert options["size_override"] == expected_size
+    assert options["aspect_ratio"] == "16:9"
+    assert options["prompt"] == simple_character.SIMPLE_CONTACT_SHEET_PROMPT
+    assert result.contact_content_type == "image/png"
+    assert _png_header(result.contact_content)[:2] == (1600, 900)
 
 
 class _FakeDb:

@@ -90,6 +90,7 @@ from app.image_tasks import (
     complete_first_frame_task,
     fail_image_task,
     hold_first_frame_task_submission,
+    inspect_character_sheet_task,
     log_image_task_failure,
     perform_character_sheet_task,
     prepare_character_sheet_task,
@@ -146,7 +147,6 @@ from app.script_rewrite import (
     prepare_script_rewrite_task,
     switch_script_rewrite_to_fallback,
 )
-from app.simple_character import SIMPLE_CONTACT_SHEET_MODEL
 from app.source_frames import (
     FFmpegSourceFrameExtractor,
     SourceFrameExtractor,
@@ -926,13 +926,16 @@ def run_worker_once(
                     lease=character_sheet_lease,
                     storage=storage,
                     provider=image_provider or get_image_provider(conn),
+                    quality_inspector=(
+                        first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
+                    ),
                 )
                 record_image_task_provider(
                     conn,
                     table="character_sheet_tasks",
                     lease=character_sheet_lease,
                     provider=prepared_sheet.provider.provider_name,
-                    model=SIMPLE_CONTACT_SHEET_MODEL,
+                    model=prepared_sheet.model,
                 )
                 submission_started = True
                 with external_call_context(
@@ -941,6 +944,19 @@ def run_worker_once(
                     attempt=character_sheet_lease.attempt,
                 ):
                     sheet_generation = perform_character_sheet_task(prepared_sheet)
+                renew_image_task_lease(
+                    conn,
+                    table="character_sheet_tasks",
+                    lease=character_sheet_lease,
+                )
+                with external_call_context(
+                    "CHARACTER_SHEET_QUALITY",
+                    character_sheet_lease.id,
+                    attempt=character_sheet_lease.attempt,
+                ):
+                    sheet_generation = inspect_character_sheet_task(
+                        prepared_sheet, sheet_generation
+                    )
                 complete_character_sheet_task(
                     conn,
                     prepared=prepared_sheet,
@@ -2360,13 +2376,16 @@ def run_pg_worker_once(
                         lease=character_sheet_lease,
                         storage=storage,
                         provider=image_provider or get_image_provider(conn),
+                        quality_inspector=(
+                            first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
+                        ),
                     )
                     record_image_task_provider(
                         conn,
                         table="character_sheet_tasks",
                         lease=character_sheet_lease,
                         provider=prepared_sheet.provider.provider_name,
-                        model=SIMPLE_CONTACT_SHEET_MODEL,
+                        model=prepared_sheet.model,
                     )
                     character_sheet_cost_id = begin_operation_cost(
                         conn,
@@ -2383,6 +2402,20 @@ def run_pg_worker_once(
                 ):
                     sheet_generation = perform_character_sheet_task(prepared_sheet)
                 character_sheet_cost_usage = 1
+                with pg_transaction() as raw_conn:
+                    renew_image_task_lease(
+                        BusinessConnection.postgres(raw_conn),
+                        table="character_sheet_tasks",
+                        lease=character_sheet_lease,
+                    )
+                with external_call_context(
+                    "CHARACTER_SHEET_QUALITY",
+                    character_sheet_lease.id,
+                    attempt=character_sheet_lease.attempt,
+                ):
+                    sheet_generation = inspect_character_sheet_task(
+                        prepared_sheet, sheet_generation
+                    )
                 with pg_transaction() as raw_conn:
                     conn = BusinessConnection.postgres(raw_conn)
                     complete_operation_cost(conn, record_id=character_sheet_cost_id, usage_amount=1)

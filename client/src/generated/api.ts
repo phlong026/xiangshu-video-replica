@@ -10212,6 +10212,12 @@ export interface components {
        * @default false
        */
       image_consent_accepted: boolean;
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
     };
     /** Body_enqueue_project_simple_character_api_simple_characters_tasks__project_id__generate_post */
     Body_enqueue_project_simple_character_api_simple_characters_tasks__project_id__generate_post: {
@@ -10236,6 +10242,12 @@ export interface components {
        * @default false
        */
       image_consent_accepted: boolean;
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
     };
     /** Body_enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post */
     Body_enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post: {
@@ -15402,6 +15414,12 @@ export interface components {
     };
     /** SimpleSceneLookCreateRequest */
     SimpleSceneLookCreateRequest: {
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
       /** Scene Name */
       scene_name: string;
       /** Scene Description */
@@ -35922,7 +35940,9 @@ export interface operations {
   };
   enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post: {
     parameters: {
-      query?: never;
+      query?: {
+        model?: "gpt-image-2" | "nano-banana-pro-2k";
+      };
       header?: never;
       path: {
         identity_id: string;

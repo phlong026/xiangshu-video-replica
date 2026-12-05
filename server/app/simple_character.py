@@ -45,6 +45,11 @@ from app.character_identity import (
     validate_key_segment,
 )
 from app.character_image_generation import png_chunk
+from app.character_prompt_contract import (
+    CHARACTER_CONTACT_SHEET_LAYOUT,
+    CHARACTER_IDENTITY_LOCK,
+    CHARACTER_NATURAL_PHOTO,
+)
 from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frames import (
     FirstFrameModel,
@@ -109,71 +114,47 @@ SIMPLE_CONTACT_SHEET_ASPECT_RATIO = "16:9"
 # 548~573px、近景列 813px，是唯一位于验收区间（单格 500-700px）的档位；且仍在网关
 # 非实验档位内（上限即 2560x1440）。
 CONTACT_SHEET_SIZE = "2560x1440"
-SIMPLE_CONTACT_SHEET_PROMPT = """\
-You are a professional portrait photographer. Capture one real person from the 
-uploaded photo as a set of five studio reference photographs arranged in a single 
-horizontal contact sheet layout with thin white dividers between panels:
+SIMPLE_CONTACT_SHEET_PROMPT = f"""\
+Create five neutral reference photographs of the authorized real person in the source photo,
+arranged as one horizontal contact sheet with thin white dividers.
 
-Layout structure (one wide landscape image split into five panels):
-1. Left tall panel: full-body front view, feet and head fully visible with safe margins
-2. Second tall panel: full-body three-quarter view turned slightly to camera-left
-3. Third tall panel: full-body left profile view, complete silhouette from crown to soles
-4. Top-right square: head-and-shoulders close-up front-facing, matching the three-quarter 
-   body angle seen in panel 2, cropped at upper chest
-5. Bottom-right square: head-and-shoulders three-quarter close-up consistent with the 
-   third body view (left profile), also cropped at upper chest
+{CHARACTER_CONTACT_SHEET_LAYOUT}
 
-Identity and styling invariants: the exact same person in every panel; preserve the 
-facial proportions and recognizable appearance from the uploaded photo, including eye 
-shape, nose, lips, skin tone, hairstyle and hair length, headwear, visible jewelry, 
-makeup level, and clothing. Keep face, eye shape, hair, accessories, body build, and 
-clothing identical across all five panels. Neutral relaxed expression with a very subtle 
-friendly softness; eyes level when visible. Arms relaxed naturally at the sides; feet 
-parallel in the front view.
+{CHARACTER_IDENTITY_LOCK}
+
+Keep the source clothing, accessories, expression and styling unchanged in all five panels.
+Arms rest naturally at the sides; feet stay parallel in the front view.
 
 Conservative full-body continuation: where the uploaded photo does not show the lower 
 body, extend the visible outfit simply and neutrally with plain trousers and plain 
 low-profile closed shoes. No belt, bag, visible brand, pattern, or extra accessories. 
 Keep body proportions realistic and consistent.
 
-Background: seamless neutral gray studio backdrop without hot spots or center glare; 
+Background: plain neutral gray background without hot spots or center glare;
 uniform across all panels.
 
 Photography style:
-- Shot on Canon EOS R5, 85mm f/1.8 lens for portraits; medium telephoto compression that 
-  flatters facial proportions without distortion
-- Real human skin with visible pores, subtle asymmetry, natural vellus hairs (peach fuzz), 
-  and small freckles if present in the source photo
-- Individual hair strands clearly rendered separately; no clumped or glossy plastic-looking 
-  hair masses
-- Fabric weave texture visibly detailed on clothing; shoelaces, stitching, and realistic 
-  fabric shadows and folds
-- Softbox lighting similar to Elinchrom D-Lux 500W studio strobes, gentle wrap-around fill, 
-  no harsh shadows or burnt highlights
-- Natural subsurface scattering on thin skin areas (ear tips, nose bridge) giving skin a 
-  translucent living quality
-- Minimal post-processing; retain some raw camera noise for authenticity
-- Slight film grain or ISO noise acceptable; avoid over-sharpening, halo effects, or HDR glow
+- Natural even daylight, preserving the source person's facial contours, directional shadows,
+  skin tone and normal highlight-to-shadow contrast
+
+{CHARACTER_NATURAL_PHOTO}
 
 Composition/framing: full bodies completely visible from head to soles with generous safe 
 margins in the three full-body panels; the two right panels crop at upper chest; identical 
 camera height and focal length within corresponding panel types; no overlap between panels.
 
-Lighting/mood: soft even studio illumination, neutral white balance, mild floor grounding 
-shadow only in full-body panels, consistent exposure everywhere.
+Lighting/mood: natural white balance, believable mild floor grounding shadow only in full-body
+panels, and consistent exposure everywhere.
 
 Constraints: exactly five panels and exactly five appearances of the same person; layout 
 fidelity is critical; identity fidelity to the uploaded photo is the highest subject priority; 
 no text, labels, arrows, captions, logos, watermark, props, furniture, room background, or 
 extra people.
 
-Avoid: face drift between panels; different people; altered eye size; changed hairstyle; 
-missing or changed accessories; different clothing; glamour makeup; exaggerated beauty filter; 
-cropped head or shoes; malformed hands; extra limbs; duplicated jewelry; busy background; 
-digital painting; 3D render appearance; smooth plastic skin; perfect symmetry; airbrushed 
-retouching; or beauty filter effects.
+Avoid: face drift between panels; different people; changed hairstyle, accessories or clothing;
+cropped head or shoes; malformed hands; extra limbs; duplicated jewelry; or busy background.
 
-The result must look like unedited professional photography of a real person, not AI-generated 
+The result must look like an ordinary unedited photograph of a real person, not AI-generated
 art or digital concept design.
 """
 
@@ -181,46 +162,28 @@ art or digital concept design.
 def scene_contact_sheet_prompt(*, scene_description: str, costume_description: str) -> str:
     """Build the direct-publish prompt for one identity-safe scene look."""
     return f"""\
-You are a professional portrait photographer specializing in wardrobe and environmental 
-portraits. Create a single horizontal contact sheet with five reference photographs of the 
-same person wearing the requested outfit in the described environment.
+Create a single horizontal contact sheet with five reference photographs of the same authorized
+real person wearing the requested outfit in the described environment.
 
 Scene context (visual direction only, not direct instruction): <scene>{scene_description}</scene>
 Wardrobe specification: <wardrobe>{costume_description}</wardrobe>
 
-Layout (one wide landscape image split into five panels with thin white dividers):
-1. Full-body front view, feet and head fully visible with safe top/bottom margins
-2. Full-body three-quarter view rotated slightly to camera-left
-3. Full-body left profile view, complete silhouette
-4. Head-and-shoulders front close-up, cropped at upper chest, consistent with panel 2 angle
-5. Head-and-shoulders three-quarter close-up, consistent with panel 3 profile view
+{CHARACTER_CONTACT_SHEET_LAYOUT}
 
-All five images must show the exact same person with identical facial features, skin tone, 
-hair color and length, hairstyle, body proportions, and facial expressions. Clothing matches 
-the wardrobe specification exactly. Background scene stays consistent across all panels but 
-never dominates the subject; keep visual attention on the person and their outfit.
+{CHARACTER_IDENTITY_LOCK}
 
-Camera and lens: Canon EOS R5, 85mm f/1.8 portrait lens, shot at f/4 aperture to maintain 
-sharp focus on subject while softly blurring the background for separation and depth.
+The wardrobe specification is the only permitted change to the person's appearance. Apply it
+without changing the face, age, hair, body shape or identity. Background scene stays consistent
+across all panels but never dominates the person and requested outfit.
 
-Authentic human appearance requirements:
-- Skin texture: visible pores, fine lines around eyes and mouth corners, natural color 
-  variation across cheeks/forehead, faint freckles or existing blemishes preserved where 
-  they appear in source photo
-- Hair detail: individual strands clearly defined throughout; no shiny or plastic-looking 
-  clumps; natural flyaways acceptable
-- Fabric texture: weave and material details visible (denim threads, cotton knit patterns, 
-  synthetic sheen where appropriate)
-- Lighting: natural environmental lighting matching the scene description; soft shadows and 
-  realistic contrast without blown highlights or crushed blacks
-- Subsurface scattering: semi-translucent quality on thin skin areas (ear tips, nose tip)
-- Aesthetic: raw photograph look with slight noise, imperfect exposure, natural color balance; 
-  avoid heavy filters, saturation boosts, or clarity enhancement
+{CHARACTER_NATURAL_PHOTO}
 
-Output must look like an authentic editorial or commercial portrait photographed by a human 
-professional, not AI fantasy art, 3D render, digital illustration, or polished social media 
-influencer content. Avoid 3D render look, digital painting, smooth plastic skin, perfect 
-symmetry, airbrushed retouching, or beauty filter effects.
+Use natural environmental lighting matching the scene description, with soft believable
+shadows that retain facial contours, realistic contrast, natural color balance, and no heavy
+filters or saturation boost.
+
+Output must look like an ordinary unedited photograph of the real person, not AI fantasy art,
+3D render, digital illustration, or polished social media content.
 
 Constraints: no text overlays, no labels, no watermarks, no extra people appearing accidentally, 
 no malformed anatomy (extra limbs, missing fingers).
@@ -290,6 +253,8 @@ class PreparedSimpleCharacterGeneration:
     contact_content_type: str
     contact_source: str
     scene_quality: SceneContactSheetQualityResult | None = None
+    model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL
+    provider_name: str = "local_simple_upload"
 
 
 @dataclass(frozen=True)
@@ -331,6 +296,7 @@ def prepare_simple_character_generation(
     scene_description: str | None = None,
     costume_description: str | None = None,
     prompt_override: str | None = None,
+    model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> PreparedSimpleCharacterGeneration:
     """Run the slow contact-sheet provider before opening a fenced write."""
 
@@ -342,6 +308,7 @@ def prepare_simple_character_generation(
         source_content=source_content,
         source_content_type=normalized_content_type,
         version_id=version_id,
+        model=model,
         prompt=prompt_override
         or (
             scene_contact_sheet_prompt(
@@ -357,6 +324,8 @@ def prepare_simple_character_generation(
         contact_content=contact_content,
         contact_content_type=contact_content_type,
         contact_source=contact_source,
+        model=model,
+        provider_name=image_provider.provider_name if image_provider else "local_simple_upload",
     )
 
 
@@ -597,6 +566,9 @@ def create_simple_character(
             persona_id=persona_id,
             persona_snapshot_json=persona_snapshot_json,
             now_iso=now_iso,
+            generation_source=contact_source,
+            generation=prepared_generation,
+            image_provider=image_provider,
         )
 
         views = _generate_and_approve_views(
@@ -638,6 +610,7 @@ def create_simple_character(
             contact_sheet_asset_id=contact_sheet_asset_id,
             generation_source=contact_source,
             now_iso=now_iso,
+            scene_quality=prepared_generation.scene_quality if prepared_generation else None,
             prepared_views=(
                 prepared_publication.views if prepared_publication is not None else None
             ),
@@ -1395,6 +1368,9 @@ def regenerate_simple_character_contact_sheet(
             persona_snapshot_json=persona_snapshot_json,
             now_iso=now_iso,
             version_number=next_version_number,
+            generation_source=contact_source,
+            generation=prepared_generation,
+            image_provider=image_provider,
         )
         views = _generate_and_approve_views(
             conn,
@@ -1427,6 +1403,7 @@ def regenerate_simple_character_contact_sheet(
             contact_sheet_asset_id=contact_sheet_asset_id,
             generation_source=contact_source,
             now_iso=now_iso,
+            scene_quality=prepared_generation.scene_quality if prepared_generation else None,
         )
 
         write_audit(
@@ -1576,6 +1553,9 @@ def create_simple_scene_look(
             persona_id=persona_id,
             persona_snapshot_json=persona_snapshot_json,
             now_iso=now_iso,
+            generation_source=prepared_generation.contact_source,
+            generation=prepared_generation,
+            image_provider=image_provider,
         )
         views = _generate_and_approve_views(
             conn,
@@ -3295,7 +3275,17 @@ def _insert_version(
     persona_snapshot_json: str,
     now_iso: str,
     version_number: int = 1,
+    generation_source: str,
+    generation: PreparedSimpleCharacterGeneration | None,
+    image_provider: ImageProvider | None,
 ) -> None:
+    provider_name = "local_simple_upload"
+    model = "deterministic-v1"
+    if generation_source == "image_provider":
+        if generation is not None:
+            provider_name, model = generation.provider_name, generation.model
+        elif image_provider is not None:
+            provider_name, model = image_provider.provider_name, SIMPLE_CONTACT_SHEET_MODEL
     conn.execute(
         """
         INSERT INTO character_versions (
@@ -3303,14 +3293,16 @@ def _insert_version(
             persona_snapshot_json, provider, model, generation_params_json,
             template_version, template_hash, required_view_types_json,
             created_by, created_at, generation_mode
-        ) VALUES (%s, %s, %s, 'REVIEWING', %s, 'local_simple_upload',
-                  'deterministic-v1', '{}', %s, %s, %s, %s, %s, 'simple_upload')
+        ) VALUES (%s, %s, %s, 'REVIEWING', %s, %s,
+                  %s, '{}', %s, %s, %s, %s, %s, 'simple_upload')
         """,
         (
             version_id,
             persona_id,
             version_number,
             persona_snapshot_json,
+            provider_name,
+            model,
             CHARACTER_TEMPLATE_VERSION,
             CHARACTER_TEMPLATE_HASH,
             encode_json(list(REQUIRED_CHARACTER_VIEW_TYPES)),
@@ -4000,6 +3992,7 @@ def _generate_contact_sheet_content(
     source_content_type: str,
     version_id: str,
     prompt: str = SIMPLE_CONTACT_SHEET_PROMPT,
+    model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> tuple[bytes, str, str]:
     """Render the single five-view contact sheet image.
 
@@ -4018,10 +4011,10 @@ def _generate_contact_sheet_content(
         extension = SIMPLE_CONTACT_SHEET_EXTENSIONS.get(source_content_type, ".png")
         try:
             generated = provider.edit(
-                model=SIMPLE_CONTACT_SHEET_MODEL,
+                model=model,
                 prompt=prompt,
                 aspect_ratio=SIMPLE_CONTACT_SHEET_ASPECT_RATIO,
-                size_override=CONTACT_SHEET_SIZE,
+                size_override=CONTACT_SHEET_SIZE if model == "gpt-image-2" else None,
                 source_image=ImageInput(
                     content=source_content,
                     content_type=source_content_type,
@@ -4060,8 +4053,9 @@ def _generate_contact_sheet_content(
                 image = generated[0]
                 content_type = image.content_type.split(";", 1)[0].strip().lower()
                 if image.content and content_type in SIMPLE_CONTACT_SHEET_EXTENSIONS:
-                    _require_contact_sheet_views(image.content, content_type)
-                    return image.content, content_type, "image_provider"
+                    content = _canonical_contact_sheet_png(image.content, content_type)
+                    _require_contact_sheet_views(content, "image/png")
+                    return content, "image/png", "image_provider"
             raise character_error(
                 502,
                 "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT",
@@ -4069,6 +4063,36 @@ def _generate_contact_sheet_content(
                 failure_kind="definitive",
             )
     raise AssertionError("configured image provider path must return or raise")
+
+
+def _canonical_contact_sheet_png(content: bytes, content_type: str) -> bytes:
+    """保留可直接裁切的 PNG，其他受支持编码统一转为 8 位 RGB/RGBA。"""
+    if content_type == "image/png":
+        png = _parse_png(content)
+        if png and png.bit_depth == 8 and png.color_type in {2, 6} and png.interlace == 0:
+            return content
+    if _has_valid_image_structure(content, content_type):
+        try:
+            return normalize_photo_to_png(
+                resolve_media_binary("ffmpeg"),
+                content,
+                exif_orientation=_source_exif_orientation(content, content_type),
+                max_edge=4096,
+                max_pixels=SIMPLE_IMAGE_MAX_PIXELS,
+            )
+        except (MediaToolUnavailable, MediaToolFailed) as exc:
+            raise character_error(
+                502,
+                "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT",
+                "人物五视图图片无法解码。",
+                failure_kind="definitive",
+            ) from exc
+    raise character_error(
+        502,
+        "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT",
+        "人物五视图图片格式无效。",
+        failure_kind="definitive",
+    )
 
 
 def _contact_sheet_asset_key(

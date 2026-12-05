@@ -323,12 +323,21 @@ it("同一事件批次的重复提交只发起一次生成", async () => {
   const button = screen.getByRole("button", { name: "生成场景五视图" });
   await waitFor(() => expect(button).toBeEnabled());
   fillScene();
+  fireEvent.change(screen.getByLabelText("场景五视图生成模式"), {
+    target: { value: "nano-banana-pro-2k" },
+  });
   const form = button.closest("form") as HTMLFormElement;
   act(() => {
     fireEvent.submit(form);
     fireEvent.submit(form);
   });
   expect(api.createCharacterSceneLook).toHaveBeenCalledTimes(1);
+  expect(api.createCharacterSceneLook).toHaveBeenCalledWith(
+    "p1",
+    expect.objectContaining({ model: "nano-banana-pro-2k" }),
+    expect.any(Function),
+    undefined,
+  );
   expect(screen.getByRole("button", { name: "正在提交…" })).toBeDisabled();
   await act(async () => finished.resolve(look));
   expect(
@@ -363,9 +372,18 @@ it("当前生成失败保留错误与诊断号，图片加载失败不能覆盖�
   expect(screen.getByText(message)).toBeInTheDocument();
   expect(screen.getByText(/部分图片暂时无法加载/)).toBeInTheDocument();
   expect(button).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("场景五视图生成模式"), {
+    target: { value: "nano-banana-pro-2k" },
+  });
   fireEvent.click(button);
   await waitFor(() =>
     expect(api.createCharacterSceneLook).toHaveBeenCalledTimes(2),
+  );
+  expect(api.createCharacterSceneLook).toHaveBeenLastCalledWith(
+    "p1",
+    expect.objectContaining({ model: "nano-banana-pro-2k" }),
+    expect.any(Function),
+    { id: "task1", status: "FAILED" },
   );
   await waitFor(() =>
     expect(screen.queryByLabelText("场景名称")).not.toBeInTheDocument(),

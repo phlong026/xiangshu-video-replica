@@ -2,9 +2,11 @@ import { useRef, useState } from "react";
 
 import {
   CharacterSheetTaskError,
+  type FirstFrameModel,
   type SimpleCharacterResult,
   uploadSimpleCharacter,
 } from "./api";
+import { DEFAULT_IMAGE_MODEL, ImageModelSelect } from "./ImageModelSelect";
 import { StudioDialog } from "./studio/ui";
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -59,15 +61,21 @@ export function SimpleCharacterUpload({
   const [displayName, setDisplayName] = useState("");
   const [error, setError] = useState("");
   const [fileName, setFileName] = useState("");
+  const [model, setModel] = useState<FirstFrameModel>(DEFAULT_IMAGE_MODEL);
   const [message, setMessage] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [authorization, setAuthorization] = useState<{
     file: File;
     name: string;
+    model: FirstFrameModel;
   }>();
   const [authorizationAccepted, setAuthorizationAccepted] = useState(false);
   const submittingRef = useRef(false);
-  const [recovery, setRecovery] = useState<{ file: File; name: string }>();
+  const [recovery, setRecovery] = useState<{
+    file: File;
+    name: string;
+    model: FirstFrameModel;
+  }>();
 
   function pickFile(file: File | undefined) {
     setAuthorization(undefined);
@@ -104,7 +112,7 @@ export function SimpleCharacterUpload({
       return;
     }
     setAuthorizationAccepted(false);
-    setAuthorization({ file: image, name });
+    setAuthorization({ file: image, name, model });
   }
 
   async function confirmAndSubmit() {
@@ -115,7 +123,7 @@ export function SimpleCharacterUpload({
       submittingRef.current
     )
       return;
-    const { file, name } = submitted;
+    const { file, name, model: submittedModel } = submitted;
     submittingRef.current = true;
     setAuthorization(undefined);
     setAuthorizationAccepted(false);
@@ -145,6 +153,7 @@ export function SimpleCharacterUpload({
         name,
         "",
         "2026-09-14-v1",
+        submittedModel,
       );
       setRecovery(undefined);
       onGenerationProgress?.(100, "多视角拼合图已生成");
@@ -164,7 +173,9 @@ export function SimpleCharacterUpload({
       const recoveryRequired =
         requestError instanceof CharacterSheetTaskError &&
         requestError.recoveryRequired;
-      setRecovery(recoveryRequired ? { file, name } : undefined);
+      setRecovery(
+        recoveryRequired ? { file, name, model: submittedModel } : undefined,
+      );
       onGenerationFailed?.(requestMessage, recoveryRequired);
     } finally {
       window.clearInterval(progressTimer);
@@ -181,6 +192,9 @@ export function SimpleCharacterUpload({
         </p>
         <p className="simple-character-upload__note">
           授权图片 PNG / JPEG / WebP / GIF / BMP / TIFF / AVIF，不超过 10MB
+        </p>
+        <p className="simple-character-upload__note">
+          建议使用正面或微侧、双眼清楚、光线均匀的手机原相机照片。
         </p>
       </div>
       <div className="simple-character-upload-form">
@@ -215,6 +229,16 @@ export function SimpleCharacterUpload({
             {fileName || "未选择图片"}
           </span>
         </div>
+        <label htmlFor="simple-character-model">
+          生成模式
+          <ImageModelSelect
+            ariaLabel="五视图生成模式"
+            disabled={busy || Boolean(recovery) || recoveryBlocked}
+            id="simple-character-model"
+            onChange={setModel}
+            value={model}
+          />
+        </label>
         <button
           className="simple-character-upload__submit"
           disabled={busy || (recoveryBlocked && !recovery)}

@@ -59,6 +59,7 @@ from app.character_image_provider import (
     character_persona_prompt_lines,
     character_source_image,
 )
+from app.character_prompt_contract import CHARACTER_IDENTITY_LOCK
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
 from app.db_portable import BusinessConnection
 from app.first_frames import (
@@ -226,7 +227,8 @@ def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
     assert "Persona: 张工 — 设计师.".encode() in body
     assert "Costume: 深色工装".encode() in body
     assert b'Appearance constraints: {"glasses": "none"}' in body
-    assert b"Identity invariants: the exact same person" in body
+    assert b"authoritative identity reference" in body
+    assert b"visible facial asymmetry" in body
 
 
 def test_generate_view_uses_nano_aspect_ratio_and_accepts_jpeg_output() -> None:
@@ -331,7 +333,32 @@ def test_view_prompt_omits_persona_block_for_empty_snapshot() -> None:
     assert "Persona:" not in prompt
     assert "Scene:" not in prompt
     assert "Appearance constraints:" not in prompt
-    assert prompt.rstrip().endswith("beauty-filter effects.")
+    assert CHARACTER_IDENTITY_LOCK in prompt
+    assert "authoritative identity reference" in prompt
+    assert "visible facial asymmetry" in prompt
+    assert "apparent age" in prompt
+    assert "Do not beautify" in prompt
+    assert "Do not invent" in prompt
+    assert "expression" in prompt
+    assert "facial contours" in prompt
+    for beautifying_anchor in ("Canon", "85mm", "Elinchrom", "commercial", "editorial"):
+        assert beautifying_anchor not in prompt
+
+
+@pytest.mark.parametrize(
+    ("view_type", "required_angle"),
+    [
+        ("FRONT_FACE", "fully frontal"),
+        ("LEFT_45", "person's left side faces the camera"),
+        ("LEFT_SIDE", "person's left profile"),
+    ],
+)
+def test_view_prompt_uses_unambiguous_person_relative_angles(
+    view_type: str,
+    required_angle: str,
+) -> None:
+    prompt = build_character_view_prompt(_view_request(view_type=view_type))  # type: ignore[arg-type]
+    assert required_angle in prompt
 
 
 def test_validate_character_image_result_accepts_allowed_formats_and_rejects_mismatch() -> None:

@@ -4542,6 +4542,7 @@ export async function uploadSimpleCharacter(
   displayName: string,
   personaName = "",
   imageConsentVersion?: string,
+  model: FirstFrameModel = "gpt-image-2",
 ): Promise<SimpleCharacterResult> {
   if (imageConsentVersion !== "2026-09-14-v1") {
     throw new Error("请先阅读并确认人物图像使用授权。");
@@ -4551,30 +4552,30 @@ export async function uploadSimpleCharacter(
   form.append("image_consent_accepted", "true");
   form.append("file", file);
   form.append("display_name", displayName);
+  form.append("model", model);
   if (personaName.trim()) {
     form.append("persona_name", personaName.trim());
   }
   const endpoint = projectId
     ? `/api/simple-characters/tasks/${encodeURIComponent(projectId)}/generate`
     : "/api/simple-characters/tasks/generate";
-  const completed = await runCharacterOperation(
-    [
-      "CREATE",
-      projectId,
-      displayName.trim(),
-      personaName.trim(),
-      imageConsentVersion,
-      file.type,
-      await characterSourceDigest(file),
-    ],
-    (key) => {
-      form.set("idempotency_key", key);
-      return requestApiJson<CharacterSheetTask>(endpoint, "一键创建人物失败", {
-        method: "POST",
-        body: form,
-      });
-    },
-  );
+  const operationFingerprint: unknown[] = [
+    "CREATE",
+    projectId,
+    displayName.trim(),
+    personaName.trim(),
+    imageConsentVersion,
+    file.type,
+    await characterSourceDigest(file),
+  ];
+  if (model !== "gpt-image-2") operationFingerprint.push(model);
+  const completed = await runCharacterOperation(operationFingerprint, (key) => {
+    form.set("idempotency_key", key);
+    return requestApiJson<CharacterSheetTask>(endpoint, "一键创建人物失败", {
+      method: "POST",
+      body: form,
+    });
+  });
   if (!completed.result || !("persona_id" in completed.result)) {
     throw new Error("人物生成任务完成但结果不可用，请重新读取人物库。");
   }
@@ -4714,19 +4715,19 @@ export interface SimpleSceneLook {
 // The provider call can take 1–3 minutes, so reuse the analysis-sized budget.
 export async function regenerateContactSheet(
   identityId: string,
+  model: FirstFrameModel = "gpt-image-2",
 ): Promise<SimpleCharacterRegenerationResult> {
   const form = new FormData();
-  const completed = await runCharacterOperation(
-    ["REGENERATE", identityId],
-    (key) => {
-      form.set("idempotency_key", key);
-      return requestApiJson<CharacterSheetTask>(
-        `/api/simple-characters/identities/${encodeURIComponent(identityId)}/regenerate-contact-sheet-task`,
-        "重新生成五视图失败",
-        { method: "POST", body: form },
-      );
-    },
-  );
+  const operationFingerprint: unknown[] = ["REGENERATE", identityId];
+  if (model !== "gpt-image-2") operationFingerprint.push(model);
+  const completed = await runCharacterOperation(operationFingerprint, (key) => {
+    form.set("idempotency_key", key);
+    return requestApiJson<CharacterSheetTask>(
+      `/api/simple-characters/identities/${encodeURIComponent(identityId)}/regenerate-contact-sheet-task?model=${encodeURIComponent(model)}`,
+      "重新生成五视图失败",
+      { method: "POST", body: form },
+    );
+  });
   if (!completed.result || !("previous_version_id" in completed.result)) {
     throw new Error("人物重新生成任务完成但结果不可用，请重新读取人物库。");
   }
@@ -4903,18 +4904,23 @@ export async function createCharacterSceneLook(
     scene_name: string;
     scene_description: string;
     costume_description: string;
+    model?: FirstFrameModel;
   },
   onTask?: (task: CharacterSheetTask) => void,
   newRoundAfterTask?: CharacterTaskTerminalReceipt,
 ): Promise<SimpleSceneLook> {
+  const operationFingerprint: unknown[] = [
+    "SCENE",
+    identityId,
+    input.scene_name.trim(),
+    input.scene_description.trim(),
+    input.costume_description.trim(),
+  ];
+  if (input.model && input.model !== "gpt-image-2") {
+    operationFingerprint.push(input.model);
+  }
   const completed = await runCharacterOperation(
-    [
-      "SCENE",
-      identityId,
-      input.scene_name.trim(),
-      input.scene_description.trim(),
-      input.costume_description.trim(),
-    ],
+    operationFingerprint,
     (key) =>
       requestApiJson<CharacterSheetTask>(
         `/api/simple-characters/identities/${encodeURIComponent(identityId)}/scene-looks/tasks/generate`,
@@ -4923,6 +4929,7 @@ export async function createCharacterSceneLook(
           method: "POST",
           body: JSON.stringify({
             ...input,
+            model: input.model ?? "gpt-image-2",
             idempotency_key: key,
           }),
         },

@@ -10,12 +10,14 @@ import {
   CharacterSheetTaskError,
   createCharacterSceneLook,
   customerVisibleErrorMessage,
+  type FirstFrameModel,
   getCachedCharacterAssetUrl,
   getLatestSceneLookTask,
   listCharacterSceneLooks,
   type SimpleSceneLook,
   waitForCharacterSheetTask,
 } from "./api";
+import { DEFAULT_IMAGE_MODEL, ImageModelSelect } from "./ImageModelSelect";
 import "./legacy-panels.css";
 
 function sceneError(cause: unknown) {
@@ -68,6 +70,7 @@ export function CharacterScenePanel({
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [costume, setCostume] = useState("");
+  const [model, setModel] = useState<FirstFrameModel>(DEFAULT_IMAGE_MODEL);
   const [generating, setGenerating] = useState(false);
   const [task, setTask] = useState<CharacterSheetTask | null>(null);
   const [submittedName, setSubmittedName] = useState("");
@@ -254,6 +257,7 @@ export function CharacterScenePanel({
       scene_name: name.trim(),
       scene_description: description.trim(),
       costume_description: costume.trim(),
+      model,
     };
     if (
       !input.scene_name ||
@@ -431,6 +435,16 @@ export function CharacterScenePanel({
               value={costume}
               disabled={pending || uncertain}
               onChange={(event) => setCostume(event.target.value)}
+            />
+          </label>
+          <label htmlFor={`scene-character-model-${identityId}`}>
+            生成模式
+            <ImageModelSelect
+              ariaLabel="场景五视图生成模式"
+              disabled={pending || uncertain}
+              id={`scene-character-model-${identityId}`}
+              onChange={setModel}
+              value={model}
             />
           </label>
           <button

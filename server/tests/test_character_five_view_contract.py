@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.character_identity import REQUIRED_CHARACTER_VIEW_TYPES, encode_json
+from app.character_prompt_contract import CHARACTER_CONTACT_SHEET_LAYOUT, CHARACTER_IDENTITY_LOCK
 from app.character_reference_matching import (
     SourceFrameFeatures as _Features,
 )
@@ -55,8 +56,7 @@ def test_required_view_types_are_exactly_the_five_real_views() -> None:
     )
 
 
-def test_five_view_prompts_include_physical_photography_anchors() -> None:
-    """Verify new prompts emphasize physical camera gear and positive texture descriptors."""
+def test_five_view_prompts_define_natural_unretouched_photography() -> None:
     scene_prompt = scene_contact_sheet_prompt(
         scene_description="乡村工地",
         costume_description="蓝色施工马甲",
@@ -68,11 +68,6 @@ def test_five_view_prompts_include_physical_photography_anchors() -> None:
         # 材质要点在提示词里是列表项、句首大写，这一类措辞用大小写不敏感比对。
         lowered = flat.lower()
 
-        # Physical camera anchors (both prompts must have these)
-        assert "Canon EOS R5" in flat, "Must specify professional camera model"
-        assert "85mm" in flat, "Must specify portrait lens focal length"
-
-        # Positive texture descriptors (at least one variant)
         assert "visible pores" in flat or "fine pores" in flat, "Must describe skin texture"
         assert "vellus hairs" in flat or "peach fuzz" in flat or "individual strands" in flat, (
             "Must describe hair detail"
@@ -81,35 +76,70 @@ def test_five_view_prompts_include_physical_photography_anchors() -> None:
             "Must describe clothing texture"
         )
 
-        # Anti-plastic terms (updated wording)
         assert "plastic skin" in flat or "smooth plastic skin" in flat, (
             "Must reject plastic appearance"
         )
         assert "beauty filter" in flat or "beauty-filter" in flat, (
             "Must reject beauty filter effects"
         )
+        assert "natural" in lowered
+        assert "unedited" in lowered or "unretouched" in lowered
+        for beautifying_anchor in ("Canon", "85mm", "Elinchrom", "commercial", "editorial"):
+            assert beautifying_anchor.lower() not in lowered
 
 
-def test_base_prompt_includes_studio_lighting_anchor() -> None:
-    """Base prompt should reference specific studio lighting equipment."""
-    flat = " ".join(SIMPLE_CONTACT_SHEET_PROMPT.split())
-    assert "Elinchrom" in flat or "softbox" in flat.lower(), (
-        "Base prompt must specify studio lighting"
-    )
-
-
-def test_scene_prompt_includes_aperture_and_editorial_positioning() -> None:
-    """Scene prompt should have aperture spec and editorial/commercial positioning."""
+def test_contact_sheet_prompts_share_one_layout_contract() -> None:
     scene_prompt = scene_contact_sheet_prompt(
         scene_description="乡村工地",
         costume_description="蓝色施工马甲",
     )
-    flat = " ".join(scene_prompt.split())
+    assert SIMPLE_CONTACT_SHEET_PROMPT.count(CHARACTER_CONTACT_SHEET_LAYOUT) == 1
+    assert scene_prompt.count(CHARACTER_CONTACT_SHEET_LAYOUT) == 1
 
-    assert "f/4" in flat, "Scene prompt must specify aperture for depth of field"
-    assert "editorial" in flat.lower() or "commercial portrait" in flat.lower(), (
-        "Scene prompt must position output as professional editorial/commercial work"
+
+def test_five_view_prompts_share_model_neutral_identity_lock() -> None:
+    scene_prompt = scene_contact_sheet_prompt(
+        scene_description="乡村工地",
+        costume_description="蓝色施工马甲",
     )
+
+    for prompt in (SIMPLE_CONTACT_SHEET_PROMPT, scene_prompt):
+        assert CHARACTER_IDENTITY_LOCK in prompt
+        flattened = " ".join(prompt.split()).lower()
+        assert "authoritative identity reference" in flattened
+        assert "visible facial asymmetry" in flattened
+        assert "apparent age" in flattened
+        assert "do not beautify" in flattened
+        assert "do not invent" in flattened
+
+
+def test_five_view_closeups_have_unambiguous_angles() -> None:
+    for prompt in (
+        SIMPLE_CONTACT_SHEET_PROMPT,
+        scene_contact_sheet_prompt(
+            scene_description="乡村工地",
+            costume_description="蓝色施工马甲",
+        ),
+    ):
+        flattened = " ".join(prompt.split()).lower()
+        assert "fully frontal head-and-shoulders" in flattened
+        assert "same 45-degree left three-quarter angle as panel 2" in flattened
+        assert "consistent with panel 3 profile" not in flattened
+
+
+def test_prompts_preserve_source_expression_and_facial_shadows() -> None:
+    prompts = (
+        SIMPLE_CONTACT_SHEET_PROMPT,
+        scene_contact_sheet_prompt(
+            scene_description="乡村工地",
+            costume_description="蓝色施工马甲",
+        ),
+    )
+    for prompt in prompts:
+        lowered = " ".join(prompt.split()).lower()
+        assert "expression" in lowered
+        assert "facial contours" in lowered
+        assert "shadows" in lowered
 
 
 def test_old_negative_word_wall_removed() -> None:

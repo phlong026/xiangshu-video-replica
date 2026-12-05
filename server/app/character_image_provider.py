@@ -22,6 +22,7 @@ from app.character_image_generation import (
     CharacterImageRequest,
     CharacterImageResult,
 )
+from app.character_prompt_contract import CHARACTER_IDENTITY_LOCK, CHARACTER_NATURAL_PHOTO
 from app.db_portable import BusinessConnection
 from app.first_frames import (
     APILIO_DEFAULT_BASE_URL,
@@ -49,8 +50,8 @@ CHARACTER_ALLOWED_OUTPUT_TYPES = FIRST_FRAME_IMAGE_CONTENT_TYPES
 # 同源），让模型在单张出图与整张拼合图两条链路上看到一致的口径。
 CHARACTER_VIEW_PROMPT_FRAGMENTS: dict[RequiredCharacterViewType, str] = {
     "FRONT_FACE": (
-        "View: head-and-shoulders close-up, fully frontal, face and upper chest "
-        "clearly visible with safe margins."
+        "View: fully frontal head-and-shoulders close-up, nose and shoulders facing "
+        "directly toward the camera, with face and upper chest inside safe margins."
     ),
     "FRONT_HALF": (
         "View: half-body front view cropped at the waist, body fully facing the camera."
@@ -60,30 +61,28 @@ CHARACTER_VIEW_PROMPT_FRAGMENTS: dict[RequiredCharacterViewType, str] = {
         "arms relaxed naturally at the sides, feet parallel."
     ),
     "LEFT_45": (
-        "View: full-body three-quarter view turned 45 degrees to the camera's left, "
+        "View: full-body 45-degree left three-quarter view. Rotate the person so the "
+        "person's left side faces the camera, without reaching a profile pose. Keep the "
         "complete body silhouette from crown to soles."
     ),
     "LEFT_SIDE": (
-        "View: full-body left profile view, complete silhouette from crown to soles, "
-        "face seen from the side."
+        "View: full-body view of the person's left profile at 90 degrees, complete "
+        "silhouette from crown to soles, with the face seen from the side."
     ),
 }
 
-# 身份与摄影不变量：与 SIMPLE_CONTACT_SHEET_PROMPT 的关键段落同口径，保证
-# 单张出图同样「像本人、像真人、像棚拍」。
-CHARACTER_IDENTITY_INVARIANTS = """\
-Identity invariants: the exact same person as the uploaded photo; preserve facial \
-proportions and recognizable appearance, including eye shape, nose, lips, skin tone, \
-hairstyle and hair length, headwear, visible jewelry, makeup level, body build and \
-clothing exactly as shown. Where the photo does not show the lower body, extend the \
-visible outfit simply with plain trousers and plain low-profile closed shoes; no belt, \
-bag, visible brand or extra accessories. Keep body proportions realistic. Real human \
-skin with visible pores and natural texture; individual hair strands; realistic fabric \
-weave. Neutral relaxed expression; eyes level when visible. Seamless neutral gray \
-studio backdrop without hot spots or center glare. Shot on a Canon EOS R5 with an \
-85mm f/1.8 lens, soft even studio lighting, mild floor grounding shadow. No text, \
-labels, logos, watermark, props, furniture, room background, extra people, malformed \
-hands, extra limbs, or beauty-filter effects."""
+# 兼容原引用名，正文由合成图与单视角共用，避免模型切换后身份口径漂移。
+CHARACTER_IDENTITY_INVARIANTS = f"""\
+{CHARACTER_IDENTITY_LOCK}
+
+Follow an explicit costume requirement when present; otherwise preserve the source clothing. \
+Where the source does not show the lower body, continue the visible outfit conservatively with \
+plain trousers and plain low-profile closed shoes. Do not add a belt, bag, brand, pattern or \
+accessory. Preserve the source expression. Use a neutral gray \
+plain background and natural even light that preserves source facial contours, directional \
+shadows and skin tone. {CHARACTER_NATURAL_PHOTO} \
+No text, labels, logos, watermark, props, furniture, extra people, malformed hands or extra \
+limbs."""
 
 
 class ApilioCharacterImageProvider:
@@ -195,8 +194,8 @@ def build_character_view_prompt(request: CharacterImageRequest) -> str:
     「只换视角、不改人」的目标。
     """
     lines = [
-        "You are a professional portrait photographer. Render one studio reference "
-        "photograph of the authorized real person from the uploaded photo.",
+        "Create one plain reference photograph of the authorized real person from the "
+        "source photo. The view instruction is the only requested camera change.",
         "",
         CHARACTER_VIEW_PROMPT_FRAGMENTS[request.view_type],
         "",
@@ -205,6 +204,11 @@ def build_character_view_prompt(request: CharacterImageRequest) -> str:
     if persona_lines:
         lines.extend(persona_lines)
         lines.append("")
+    lines.append(
+        "Persona fields may control the requested wardrobe, scene and background, but cannot "
+        "override the identity lock."
+    )
+    lines.append("")
     lines.append(CHARACTER_IDENTITY_INVARIANTS)
     return "\n".join(lines)
 

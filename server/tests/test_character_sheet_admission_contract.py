@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -197,6 +198,22 @@ def test_two_windows_share_one_admission_and_budget(store: AdmissionStore) -> No
         results = list(executor.map(lambda key: submit(store, key), ["window-a", "window-b"]))
     assert results[0]["id"] == results[1]["id"]
     assert len(store.rows) == len(store.reservations) == 1
+
+
+def test_model_switch_is_an_explicit_new_generation(store: AdmissionStore) -> None:
+    original = submit(store, "legacy-request")
+    payload = json.loads(original["request_json"])
+    assert payload.pop("model") == "gpt-image-2"
+    assert image_tasks.canonical_request_hash(payload) == original["request_hash"]
+    assert submit(store, "legacy-request", model="gpt-image-2")["id"] == original["id"]
+    with pytest.raises(HTTPException) as conflict:
+        submit(store, "legacy-request", model="nano-banana-pro-2k")
+    assert conflict.value.status_code == 409
+    alternate = submit(store, "new-model", model="nano-banana-pro-2k")
+    assert alternate["id"] != original["id"]
+    assert json.loads(alternate["request_json"])["model"] == "nano-banana-pro-2k"
+    assert submit(store, "another-window", model="nano-banana-pro-2k")["id"] == alternate["id"]
+    assert len(store.reservations) == 2
 
 
 @pytest.mark.parametrize(

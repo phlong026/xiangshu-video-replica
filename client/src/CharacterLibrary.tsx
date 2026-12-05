@@ -4,6 +4,7 @@ import {
   type CharacterViewType,
   deleteSimpleCharacterIdentity,
   downloadCharacterAsset,
+  type FirstFrameModel,
   getCachedCharacterAssetUrl,
   getLatestCharacterSheetTask,
   listSimpleCharacterLibraryPage,
@@ -17,6 +18,7 @@ import {
 import { CharacterScenePanel } from "./CharacterScenePanel";
 import { CharacterVersionDialog } from "./CharacterVersionDialog";
 import { errorMessage } from "./errorMessage";
+import { DEFAULT_IMAGE_MODEL, ImageModelSelect } from "./ImageModelSelect";
 import { SimpleCharacterUpload } from "./SimpleCharacterUpload";
 
 const VIEW_LABELS: Record<CharacterViewType, string> = {
@@ -88,6 +90,9 @@ export function CharacterLibrary({
     useState<PendingCharacterState | null>(null);
   const pendingPreviewUrlRef = useRef("");
   const [taskRevision, setTaskRevision] = useState(0);
+  const [regenerationModels, setRegenerationModels] = useState<
+    Record<string, FirstFrameModel>
+  >({});
   const [unresolvedRegenerateId, setUnresolvedRegenerateId] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
@@ -520,7 +525,10 @@ export function CharacterLibrary({
     setError("");
     setMessage("");
     try {
-      const result = await regenerateContactSheet(entry.identity_id);
+      const result = await regenerateContactSheet(
+        entry.identity_id,
+        regenerationModels[entry.identity_id] ?? DEFAULT_IMAGE_MODEL,
+      );
       setUnresolvedRegenerateId("");
       setMessage(
         `人物“${entry.display_name}”的五视图已重新生成（V${result.version_number}）。`,
@@ -809,6 +817,30 @@ export function CharacterLibrary({
                             >
                               版本工作流
                             </button>
+                          ) : null}
+                          {canRename(entry) ? (
+                            <label
+                              htmlFor={`regeneration-model-${entry.identity_id}`}
+                            >
+                              <span className="sr-only">
+                                {entry.display_name} 重新生成模式
+                              </span>
+                              <ImageModelSelect
+                                ariaLabel={`${entry.display_name} 重新生成模式`}
+                                disabled={busyRegenerateId !== ""}
+                                id={`regeneration-model-${entry.identity_id}`}
+                                onChange={(model) =>
+                                  setRegenerationModels((current) => ({
+                                    ...current,
+                                    [entry.identity_id]: model,
+                                  }))
+                                }
+                                value={
+                                  regenerationModels[entry.identity_id] ??
+                                  DEFAULT_IMAGE_MODEL
+                                }
+                              />
+                            </label>
                           ) : null}
                           {canRename(entry) ? (
                             <button
