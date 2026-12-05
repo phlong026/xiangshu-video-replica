@@ -117,9 +117,16 @@ def _dsn() -> str:
     return os.environ.get("TEST_POSTGRESQL_URL", DEFAULT_DSN)
 
 
-@pytest.mark.parametrize("kind", ["analysis", "character_sheet"])
-def test_worker_keeps_known_cost_when_local_publication_fails(
-    cost_dsn: str, monkeypatch: pytest.MonkeyPatch, kind: str
+@pytest.mark.parametrize(
+    ("kind", "failure_stage"),
+    [
+        ("analysis", "publication"),
+        ("character_sheet", "publication"),
+        ("character_sheet", "quality"),
+    ],
+)
+def test_worker_keeps_known_cost_after_image_or_analysis_returns(
+    cost_dsn: str, monkeypatch: pytest.MonkeyPatch, kind: str, failure_stage: str
 ) -> None:
     from app import generation_worker as worker
 
@@ -150,16 +157,27 @@ def test_worker_keeps_known_cost_when_local_publication_fails(
     lease = SimpleNamespace(id=task_id, created_by_user_id=user_id, duration_seconds=4, attempt=1)
     monkeypatch.setattr(worker, f"acquire_{kind}_task", lambda *args, **kwargs: lease)
     provider = SimpleNamespace(provider_name="fake")
-    prepared = SimpleNamespace(provider=provider)
+    prepared = SimpleNamespace(provider=provider, model="nano-banana-pro-2k")
     monkeypatch.setattr(worker, f"prepare_{kind}_task", lambda *args, **kwargs: prepared)
     monkeypatch.setattr(worker, f"perform_{kind}_task", lambda *args, **kwargs: SimpleNamespace())
     monkeypatch.setattr(worker, "record_image_task_provider", lambda *args, **kwargs: None)
     monkeypatch.setattr(worker, "fail_analysis_task", lambda *args, **kwargs: None)
     monkeypatch.setattr(worker, "fail_image_task", lambda *args, **kwargs: None)
 
+    reached: list[str] = []
+
+    def inspect(_prepared, generation):
+        reached.append("quality")
+        if failure_stage == "quality":
+            raise RuntimeError("quality failed after the provider returned")
+        return generation
+
     def fail_publication(*args, **kwargs):
+        reached.append("publication")
         raise RuntimeError("local publication failed after the provider returned")
 
+    monkeypatch.setattr(worker, "renew_image_task_lease", lambda *args, **kwargs: None)
+    monkeypatch.setattr(worker, "inspect_character_sheet_task", inspect)
     monkeypatch.setattr(worker, f"complete_{kind}_task", fail_publication)
     assert (
         worker.run_pg_worker_once(
@@ -176,6 +194,10 @@ def test_worker_keeps_known_cost_when_local_publication_fails(
             (f"{task_id}:1",),
         ).fetchone()
     assert row == (("ACTUAL", 1, 9) if kind == "analysis" else ("ACTUAL", 1, 5))
+    expected = ["quality"] if kind == "character_sheet" else []
+    if failure_stage == "publication":
+        expected.append("publication")
+    assert reached == expected
 
 
 def _database_dsn(name: str) -> str:

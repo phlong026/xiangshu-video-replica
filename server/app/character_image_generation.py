@@ -40,6 +40,12 @@ from app.character_identity import (
 from app.db_pg import is_customer_production
 from app.db_portable import BusinessConnection, BusinessRow
 from app.external_calls import external_call_context
+from app.media_tools import (
+    MediaToolFailed,
+    MediaToolUnavailable,
+    normalize_photo_to_png,
+    resolve_media_binary,
+)
 from app.operation_costs import begin_operation_cost, complete_operation_cost
 from app.permissions import require_role, write_audit
 from app.storage import (
@@ -58,6 +64,9 @@ CHARACTER_GENERATION_LEASE_SECONDS = 120
 MAX_CHARACTER_GENERATION_ATTEMPTS = 3
 CHARACTER_RETRY_BASE_SECONDS = 1
 GENERATABLE_CHARACTER_VERSION_STATUSES = {"DRAFT", "GENERATING", "FAILED", "REVIEWING"}
+# 候选图入库前的归一上限：与快捷五视图一致，足以覆盖 2K 出图。
+CHARACTER_IMAGE_NORMALIZE_MAX_EDGE = 4096
+CHARACTER_IMAGE_NORMALIZE_MAX_PIXELS = 100_000_000
 
 
 @dataclass(frozen=True)
@@ -575,7 +584,6 @@ def _run_character_generation_task(
     task: BusinessRow,
 ) -> CharacterGenerationTask | None:
     cost_record_id = ""
-    cost_completed = False
     try:
         request = load_character_image_request(conn, task=task, storage=storage)
         selected_provider = resolve_character_image_provider(
@@ -593,19 +601,8 @@ def _run_character_generation_task(
         )
         result = selected_provider.generate_view(request)
         complete_operation_cost(conn, record_id=cost_record_id, usage_amount=1)
-        cost_completed = True
-        validate_character_image_result(result)
-        try:
-            auto_quality = inspect_character_asset(result.content, view_type=request.view_type)
-        except ValueError as exc:
-            raise CharacterImageProviderFailed(
-                "CHARACTER_PROVIDER_INVALID_RESPONSE",
-                "character image provider returned an invalid response",
-                retriable=False,
-            ) from exc
     except CharacterImageProviderFailed as exc:
-        if not cost_completed:
-            complete_operation_cost(conn, record_id=cost_record_id, usage_amount=None)
+        complete_operation_cost(conn, record_id=cost_record_id, usage_amount=None)
         return finish_character_generation_failure(
             conn,
             task=task,
@@ -613,8 +610,7 @@ def _run_character_generation_task(
             error=exc,
         )
     except (KeyError, OSError, StorageBackendUnavailable, ValueError) as exc:
-        if not cost_completed:
-            complete_operation_cost(conn, record_id=cost_record_id, usage_amount=None)
+        complete_operation_cost(conn, record_id=cost_record_id, usage_amount=None)
         logger.warning("Character source asset could not be read: %s", type(exc).__name__)
         return finish_character_generation_failure(
             conn,
@@ -625,6 +621,46 @@ def _run_character_generation_task(
                 "character source or output storage is unavailable",
                 retriable=True,
             ),
+        )
+
+    # 供应商已经返回并计费：之后的校验、格式归一、质量检查失败都要带上
+    # 供应商任务号与成本，任务行才留得住这次付费调用的证据。
+    try:
+        validate_character_image_result(result)
+    except CharacterImageProviderFailed as exc:
+        # 内容或成本本身不合法时，负值成本不能原样写进任务行。
+        return finish_character_generation_failure(
+            conn,
+            task=task,
+            worker_id=worker_id,
+            error=exc,
+            provider_task_id=result.provider_task_id,
+            cost_amount=result.cost_amount if result.cost_amount >= 0 else None,
+        )
+    try:
+        result = _normalize_character_image_result(result)
+        auto_quality = inspect_character_asset(result.content, view_type=request.view_type)
+    except CharacterImageProviderFailed as exc:
+        return finish_character_generation_failure(
+            conn,
+            task=task,
+            worker_id=worker_id,
+            error=exc,
+            provider_task_id=result.provider_task_id,
+            cost_amount=result.cost_amount,
+        )
+    except ValueError:
+        return finish_character_generation_failure(
+            conn,
+            task=task,
+            worker_id=worker_id,
+            error=CharacterImageProviderFailed(
+                "CHARACTER_PROVIDER_INVALID_RESPONSE",
+                "character image provider returned an invalid response",
+                retriable=False,
+            ),
+            provider_task_id=result.provider_task_id,
+            cost_amount=result.cost_amount,
         )
 
     try:
@@ -897,6 +933,38 @@ def character_image_content_matches(content_type: str, content: bytes) -> bool:
     if content_type == "image/webp":
         return len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP"
     return False
+
+
+def _normalize_character_image_result(result: CharacterImageResult) -> CharacterImageResult:
+    """非 PNG 候选图归一为标准 PNG 再入库。
+
+    供应商网关在不同模型下会返回 PNG/JPEG/WebP 任一格式，生成校验三种都放行，
+    但人工审核后的发布校验只接受 PNG——若原样入库，管理员会看到候选、批准后
+    却在最后一步失败。PNG 原样保留；归一失败是付费已发生的确定性失败，不再重试。
+    """
+    content_type = result.content_type.split(";", 1)[0].strip().lower()
+    if content_type == "image/png":
+        return result
+    try:
+        normalized = normalize_photo_to_png(
+            resolve_media_binary("ffmpeg"),
+            result.content,
+            exif_orientation=None,
+            max_edge=CHARACTER_IMAGE_NORMALIZE_MAX_EDGE,
+            max_pixels=CHARACTER_IMAGE_NORMALIZE_MAX_PIXELS,
+        )
+    except (MediaToolUnavailable, MediaToolFailed) as exc:
+        raise CharacterImageProviderFailed(
+            "CHARACTER_PROVIDER_INVALID_RESPONSE",
+            "character image provider returned an undecodable image",
+            retriable=False,
+        ) from exc
+    return CharacterImageResult(
+        content=normalized,
+        content_type="image/png",
+        provider_task_id=result.provider_task_id,
+        cost_amount=result.cost_amount,
+    )
 
 
 def validate_character_image_result(result: CharacterImageResult) -> None:

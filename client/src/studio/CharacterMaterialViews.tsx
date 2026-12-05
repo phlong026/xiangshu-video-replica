@@ -9,6 +9,7 @@ const labels: Record<string, string> = {
   FRONT_FACE: "正面近景",
   LEFT_45: "左侧 45°",
   LEFT_SIDE: "左侧面",
+  LEFT_45_FACE: "左侧 45° 特写",
 };
 
 /** One material set, with explicit single-image selection for downstream creation. */

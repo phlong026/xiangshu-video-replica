@@ -312,3 +312,79 @@ def test_sheet_task_unknown_status_missing_is_blocked_by_pending_check(
         _attempt_delete(dsn, identity_id="identity-1")
     assert exc.value.status_code == 409
     assert exc.value.detail["code"] == "IDENTITY_DELETE_HAS_UNSETTLED_BILLING"
+
+
+def test_blocks_delete_when_only_project_main_character_binding_exists(guard_db: str) -> None:
+    """项目先写入主角、尚未确认参考图时，默认删除必须拦下。
+
+    引用保护若只从参考图选择表出发，会漏掉这一步：人物被删、主角绑定行
+    的版本外键被 SET NULL，项目详情仍从旧快照读到已删除版本。
+    """
+    dsn = guard_db
+    _reset(dsn)
+    _seed_identity(dsn)
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        pg.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES "
+            "('project-main', 'user_1', '只要主角的项目')"
+        )
+        pg.execute(
+            "INSERT INTO project_main_characters (project_id, character_id, "
+            "character_version_id, selected_by_user_id) VALUES "
+            "('project-main', NULL, 'version-identity-1', 'user_1')"
+        )
+
+    with pytest.raises(HTTPException) as exc:
+        _attempt_delete(dsn, identity_id="identity-1")
+    assert exc.value.status_code == 409
+    assert exc.value.detail["code"] == "IDENTITY_IN_USE"
+    assert "只要主角的项目" in exc.value.detail["message"]
+    with psycopg.connect(dsn) as pg:
+        binding = pg.execute(
+            "SELECT character_version_id FROM project_main_characters WHERE project_id = %s",
+            ("project-main",),
+        ).fetchone()
+        identity = pg.execute(
+            "SELECT count(*) FROM person_identities WHERE id = 'identity-1'"
+        ).fetchone()
+    # 拒绝即无部分删除：绑定与人物都原样保留。
+    assert binding is not None and binding[0] == "version-identity-1"
+    assert identity is not None and identity[0] == 1
+
+
+def test_remove_project_refs_clears_main_character_binding_together(guard_db: str) -> None:
+    """显式解除引用时，主角绑定与参考图选择一起清理，项目回到未选人状态。"""
+    dsn = guard_db
+    _reset(dsn)
+    _seed_identity(dsn)
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        pg.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES "
+            "('project-main', 'user_1', '只要主角的项目')"
+        )
+        pg.execute(
+            "INSERT INTO project_main_characters (project_id, character_id, "
+            "character_version_id, selected_by_user_id) VALUES "
+            "('project-main', NULL, 'version-identity-1', 'user_1')"
+        )
+
+    with pg_transaction() as raw:
+        plan = delete_simple_character_identity(
+            BusinessConnection.postgres(raw),
+            actor=_OWNER,
+            identity_id="identity-1",
+            storage_for_uri=lambda conn, uri: None,
+            remove_project_refs=True,
+        )
+    assert plan is not None
+    with psycopg.connect(dsn) as pg:
+        binding = pg.execute(
+            "SELECT count(*) FROM project_main_characters WHERE project_id = %s",
+            ("project-main",),
+        ).fetchone()
+        identity = pg.execute(
+            "SELECT count(*) FROM person_identities WHERE id = 'identity-1'"
+        ).fetchone()
+    # 绑定行随显式解除一并移除，项目回到未选人状态；人物已删除。
+    assert binding is not None and binding[0] == 0
+    assert identity is not None and identity[0] == 0

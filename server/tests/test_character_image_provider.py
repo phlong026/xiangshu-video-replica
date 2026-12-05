@@ -59,6 +59,7 @@ from app.character_image_provider import (
     character_persona_prompt_lines,
     character_source_image,
 )
+from app.character_prompt_contract import CHARACTER_IDENTITY_LOCK
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
 from app.db_portable import BusinessConnection
 from app.first_frames import (
@@ -67,6 +68,7 @@ from app.first_frames import (
     ImageProviderFailed,
     RetryableImageProviderFailed,
 )
+from app.media import storage_key_from_uri
 from app.settings import SettingsRepository
 from app.storage import FakeStorageAdapter, StorageAdapter
 
@@ -226,7 +228,8 @@ def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
     assert "Persona: 张工 — 设计师.".encode() in body
     assert "Costume: 深色工装".encode() in body
     assert b'Appearance constraints: {"glasses": "none"}' in body
-    assert b"Identity invariants: the exact same person" in body
+    assert b"authoritative identity reference" in body
+    assert b"visible facial asymmetry" in body
 
 
 def test_generate_view_uses_nano_aspect_ratio_and_accepts_jpeg_output() -> None:
@@ -331,7 +334,32 @@ def test_view_prompt_omits_persona_block_for_empty_snapshot() -> None:
     assert "Persona:" not in prompt
     assert "Scene:" not in prompt
     assert "Appearance constraints:" not in prompt
-    assert prompt.rstrip().endswith("beauty-filter effects.")
+    assert CHARACTER_IDENTITY_LOCK in prompt
+    assert "authoritative identity reference" in prompt
+    assert "visible facial asymmetry" in prompt
+    assert "apparent age" in prompt
+    assert "Do not beautify" in prompt
+    assert "Do not invent" in prompt
+    assert "expression" in prompt
+    assert "facial contours" in prompt
+    for beautifying_anchor in ("Canon", "85mm", "Elinchrom", "commercial", "editorial"):
+        assert beautifying_anchor not in prompt
+
+
+@pytest.mark.parametrize(
+    ("view_type", "required_angle"),
+    [
+        ("FRONT_FACE", "fully frontal"),
+        ("LEFT_45", "person's left side faces the camera"),
+        ("LEFT_SIDE", "person's left profile"),
+    ],
+)
+def test_view_prompt_uses_unambiguous_person_relative_angles(
+    view_type: str,
+    required_angle: str,
+) -> None:
+    prompt = build_character_view_prompt(_view_request(view_type=view_type))  # type: ignore[arg-type]
+    assert required_angle in prompt
 
 
 def test_validate_character_image_result_accepts_allowed_formats_and_rejects_mismatch() -> None:
@@ -776,6 +804,90 @@ def test_worker_full_chain_reaches_reviewing_with_assets_and_billing(pg_state: s
         == 5
     )
     assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='admin_1'") == 0
+
+
+def _real_encoded_image(content_type: str) -> bytes:
+    """用 ffmpeg 从可解码 PNG 转出真实 JPEG/WebP，供格式归一用例使用。"""
+    import subprocess
+
+    from app.character_image_generation import deterministic_png
+    from app.media_tools import resolve_media_binary
+
+    ffmpeg = resolve_media_binary("ffmpeg")
+    suffix = {"image/jpeg": ("mjpeg", "jpg"), "image/webp": ("libwebp", "webp")}[content_type]
+    completed = subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-f",
+            "image2pipe",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            suffix[0],
+            "pipe:1",
+        ],
+        input=deterministic_png(b"format-normalization", width=256, height=384),
+        capture_output=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        pytest.skip(f"本机 ffmpeg 缺少 {suffix[0]} 编码器")
+    return completed.stdout
+
+
+@pytest.mark.parametrize("content_type", ["image/jpeg", "image/webp"])
+def test_worker_normalizes_non_png_output_before_archiving(
+    pg_state: str, content_type: str
+) -> None:
+    """高级版供应商返回 JPEG/WebP 时归一为 PNG 入库，发布校验才不会卡在最后一步。"""
+    encoded = _real_encoded_image(content_type)
+    assert encoded, "ffmpeg 应产出非空图片"
+
+    class EncodedProvider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            self.requests.append(request)
+            return CharacterImageResult(
+                content=encoded,
+                content_type=content_type,
+                provider_task_id=f"stub-encoded-{request.task_id[:8]}",
+                cost_amount=0.5,
+            )
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    version_id = cast(str, graph["version_id"])
+    _save_apilio_config(pg_state)
+    tasks = _create_tasks(pg_state, version_id=version_id)
+    storage = cast(StorageAdapter, graph["storage"])
+    stub = EncodedProvider()
+
+    for _ in range(len(tasks)):
+        result = _run_character_round(storage=storage, provider=stub)
+        assert result is not None and result.status == "SUCCEEDED"
+
+    rows = _rows(
+        pg_state,
+        "SELECT a.content_type, a.sha256, a.size_bytes, a.storage_uri FROM character_assets ca "
+        "JOIN assets a ON a.id = ca.asset_id WHERE ca.character_version_id = %s",
+        (version_id,),
+    )
+    assert len(rows) == len(tasks)
+    assert {row["content_type"] for row in rows} == {"image/png"}
+    normalized_hashes = set()
+    for row in rows:
+        content = storage.get_object(storage_key_from_uri(str(row["storage_uri"])))
+        assert content.startswith(b"\x89PNG\r\n\x1a\n")
+        assert hashlib.sha256(content).hexdigest() == row["sha256"]
+        assert len(content) == row["size_bytes"]
+        normalized_hashes.add(row["sha256"])
+    # 同一输入转出的五张 PNG 字节完全一致，归一后的哈希也一致。
+    assert len(normalized_hashes) == 1
 
 
 def test_missing_config_requeues_running_task_until_config_returns(pg_state: str) -> None:

@@ -27,6 +27,7 @@ from app.character_contracts import (
     CharacterPersona,
     CharacterVersion,
     PersonIdentity,
+    PublishedCharacterViewType,
     RequiredCharacterViewType,
 )
 from app.character_policy import (
@@ -60,6 +61,10 @@ REQUIRED_CHARACTER_VIEW_TYPES: tuple[RequiredCharacterViewType, ...] = (
     "FRONT_FULL",
     "LEFT_45",
     "LEFT_SIDE",
+)
+CHARACTER_PUBLISHED_VIEW_TYPES: tuple[PublishedCharacterViewType, ...] = (
+    *REQUIRED_CHARACTER_VIEW_TYPES,
+    "LEFT_45_FACE",
 )
 CHARACTER_TEMPLATE_VERSION = "character-assets-v1"
 CHARACTER_TEMPLATE = (
@@ -1203,7 +1208,7 @@ def generated_character_asset_key(
     owner_user_id: str,
     persona_id: str,
     version_id: str,
-    view_type: RequiredCharacterViewType,
+    view_type: PublishedCharacterViewType,
     asset_id: str,
 ) -> str:
     return character_asset_key(
@@ -1240,7 +1245,7 @@ def character_asset_key(
     persona_id: str,
     version_id: str,
     purpose: CharacterAssetPurpose,
-    view_type: RequiredCharacterViewType,
+    view_type: PublishedCharacterViewType,
     asset_id: str,
 ) -> str:
     for value in (owner_user_id, persona_id, version_id, view_type, asset_id):
@@ -1350,9 +1355,11 @@ def read_persona_row(conn: BusinessConnection, persona_id: str) -> BusinessRow:
     return cast(BusinessRow, row)
 
 
-def read_version_row(conn: BusinessConnection, version_id: str) -> BusinessRow:
+def read_version_row(
+    conn: BusinessConnection, version_id: str, *, for_update: bool = False
+) -> BusinessRow:
     row = conn.execute(
-        "SELECT * FROM character_versions WHERE id = %s",
+        "SELECT * FROM character_versions WHERE id = %s" + (" FOR UPDATE" if for_update else ""),
         (version_id,),
     ).fetchone()
     if row is None:

@@ -10212,6 +10212,12 @@ export interface components {
        * @default false
        */
       image_consent_accepted: boolean;
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
     };
     /** Body_enqueue_project_simple_character_api_simple_characters_tasks__project_id__generate_post */
     Body_enqueue_project_simple_character_api_simple_characters_tasks__project_id__generate_post: {
@@ -10236,6 +10242,12 @@ export interface components {
        * @default false
        */
       image_consent_accepted: boolean;
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
     };
     /** Body_enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post */
     Body_enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post: {
@@ -13854,7 +13866,8 @@ export interface components {
         | "FRONT_HALF"
         | "FRONT_FULL"
         | "LEFT_45"
-        | "LEFT_SIDE";
+        | "LEFT_SIDE"
+        | "LEFT_45_FACE";
     };
     /** ProjectCharacterVersionOption */
     ProjectCharacterVersionOption: {
@@ -15336,7 +15349,8 @@ export interface components {
         | "FRONT_HALF"
         | "FRONT_FULL"
         | "LEFT_45"
-        | "LEFT_SIDE";
+        | "LEFT_SIDE"
+        | "LEFT_45_FACE";
       /** Asset Id */
       asset_id: string;
     };
@@ -15386,6 +15400,11 @@ export interface components {
       contact_sheet_asset_id: string | null;
       /** Generation Source */
       generation_source: string | null;
+      /**
+       * Model
+       * @description 发布该版本时使用的绘图模式；重新生成默认沿用。
+       */
+      model: string | null;
       /** Scene Look Count */
       scene_look_count: number;
       /** Views */
@@ -15402,6 +15421,12 @@ export interface components {
     };
     /** SimpleSceneLookCreateRequest */
     SimpleSceneLookCreateRequest: {
+      /**
+       * Model
+       * @default gpt-image-2
+       * @enum {string}
+       */
+      model: "gpt-image-2" | "nano-banana-pro-2k";
       /** Scene Name */
       scene_name: string;
       /** Scene Description */
@@ -35922,7 +35947,9 @@ export interface operations {
   };
   enqueue_regenerate_contact_sheet_api_simple_characters_identities__identity_id__regenerate_contact_sheet_task_post: {
     parameters: {
-      query?: never;
+      query?: {
+        model?: "gpt-image-2" | "nano-banana-pro-2k";
+      };
       header?: never;
       path: {
         identity_id: string;

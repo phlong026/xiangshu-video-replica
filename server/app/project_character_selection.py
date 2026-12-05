@@ -13,6 +13,7 @@ from app.character_contracts import (
     ProjectCharacterVersionOption,
 )
 from app.character_identity import (
+    CHARACTER_PUBLISHED_VIEW_TYPES,
     REQUIRED_CHARACTER_VIEW_TYPES,
     decode_object,
     decode_string_list,
@@ -282,7 +283,9 @@ def available_option_from_rows(
         if not set(REQUIRED_CHARACTER_VIEW_TYPES).issubset(set(assets_by_view)):
             return None
         assets: list[ProjectCharacterAssetOption] = []
-        for view_type in REQUIRED_CHARACTER_VIEW_TYPES:
+        for view_type in CHARACTER_PUBLISHED_VIEW_TYPES:
+            if view_type not in assets_by_view:
+                continue
             asset = assets_by_view[view_type]
             frozen = assets_snapshot.get(view_type)
             if not isinstance(frozen, dict) or not published_asset_matches(asset, frozen):

@@ -4,6 +4,7 @@ import {
   type CharacterViewType,
   deleteSimpleCharacterIdentity,
   downloadCharacterAsset,
+  type FirstFrameModel,
   getCachedCharacterAssetUrl,
   getLatestCharacterSheetTask,
   listSimpleCharacterLibraryPage,
@@ -17,6 +18,7 @@ import {
 import { CharacterScenePanel } from "./CharacterScenePanel";
 import { CharacterVersionDialog } from "./CharacterVersionDialog";
 import { errorMessage } from "./errorMessage";
+import { ImageModelSelect, imageModelOrDefault } from "./ImageModelSelect";
 import { SimpleCharacterUpload } from "./SimpleCharacterUpload";
 
 const VIEW_LABELS: Record<CharacterViewType, string> = {
@@ -25,6 +27,7 @@ const VIEW_LABELS: Record<CharacterViewType, string> = {
   FRONT_FULL: "正面全身",
   LEFT_45: "左 45°",
   LEFT_SIDE: "左侧面",
+  LEFT_45_FACE: "左 45° 近景",
 };
 const CHARACTER_PAGE_SIZE = 12;
 
@@ -88,6 +91,9 @@ export function CharacterLibrary({
     useState<PendingCharacterState | null>(null);
   const pendingPreviewUrlRef = useRef("");
   const [taskRevision, setTaskRevision] = useState(0);
+  const [regenerationModels, setRegenerationModels] = useState<
+    Record<string, FirstFrameModel>
+  >({});
   const [unresolvedRegenerateId, setUnresolvedRegenerateId] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
@@ -520,7 +526,11 @@ export function CharacterLibrary({
     setError("");
     setMessage("");
     try {
-      const result = await regenerateContactSheet(entry.identity_id);
+      const result = await regenerateContactSheet(
+        entry.identity_id,
+        regenerationModels[entry.identity_id] ??
+          imageModelOrDefault(entry.model),
+      );
       setUnresolvedRegenerateId("");
       setMessage(
         `人物“${entry.display_name}”的五视图已重新生成（V${result.version_number}）。`,
@@ -634,7 +644,7 @@ export function CharacterLibrary({
           onGenerationFailed={handleGenerationFailed}
           onGenerationProgress={handleGenerationProgress}
           onGenerationStarted={handleGenerationStarted}
-          onCreated={(result, displayName) =>
+          onCreated={(result, displayName, model) =>
             handleCreated({
               identity_id: result.identity_id,
               persona_id: result.persona_id,
@@ -648,6 +658,7 @@ export function CharacterLibrary({
               status: "ACTIVE",
               contact_sheet_asset_id: result.contact_sheet_asset_id,
               generation_source: result.generation_source,
+              model,
               scene_look_count: 0,
               views: result.views,
             })
@@ -809,6 +820,30 @@ export function CharacterLibrary({
                             >
                               版本工作流
                             </button>
+                          ) : null}
+                          {canRename(entry) ? (
+                            <label
+                              htmlFor={`regeneration-model-${entry.identity_id}`}
+                            >
+                              <span className="sr-only">
+                                {entry.display_name} 重新生成模式
+                              </span>
+                              <ImageModelSelect
+                                ariaLabel={`${entry.display_name} 重新生成模式`}
+                                disabled={busyRegenerateId !== ""}
+                                id={`regeneration-model-${entry.identity_id}`}
+                                onChange={(model) =>
+                                  setRegenerationModels((current) => ({
+                                    ...current,
+                                    [entry.identity_id]: model,
+                                  }))
+                                }
+                                value={
+                                  regenerationModels[entry.identity_id] ??
+                                  imageModelOrDefault(entry.model)
+                                }
+                              />
+                            </label>
                           ) : null}
                           {canRename(entry) ? (
                             <button

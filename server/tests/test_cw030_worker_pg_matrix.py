@@ -3368,6 +3368,102 @@ def test_character_sheet_transport_outage_stays_uncertain(pg_state: str) -> None
     assert row["error_code"] == "IMAGE_TASK_SUBMISSION_UNCERTAIN"
 
 
+def test_character_sheet_expired_authorization_stops_before_paid_call_and_releases_reservation(
+    pg_state: str,
+) -> None:
+    """排队期间授权到期：Worker 在付费出图前拦下，预留原样释放。
+
+    走真实受理（产生预留）→ 授权过期 → 真实 Worker 一轮。供应商计数必须为 0，
+    任务 FAILED（授权类失败不自动重试），账本闭合，钱包 reserved_credits 回到 0。
+    """
+    from app.image_tasks import enqueue_character_sheet_task
+
+    _seed_base(pg_state)
+    _seed_character_domain(pg_state)
+    _exec(
+        pg_state,
+        "UPDATE person_identities SET source_quality_status = 'PASSED', status = 'ACTIVE' "
+        "WHERE id = 'pi-1'",
+    )
+    _exec(
+        pg_state,
+        "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES "
+        "('character',true,1) ON CONFLICT(service) DO UPDATE SET enabled=true,unit_credits=1",
+    )
+    source_bytes = b"expired-authorization-source"
+    source_sha = hashlib.sha256(source_bytes).hexdigest()
+    _exec(
+        pg_state,
+        "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+        "content_type, created_by_user_id) VALUES "
+        "('auth-src', NULL, 'character_source_image', 'fake://bucket/source.png', %s, %s, "
+        "'image/png', 'u1')",
+        (source_sha, len(source_bytes)),
+    )
+    _exec(pg_state, "UPDATE person_identities SET source_asset_id = 'auth-src' WHERE id = 'pi-1'")
+    from app.auth import CurrentUser
+
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        task = enqueue_character_sheet_task(
+            conn,
+            actor=CurrentUser(id="u1", username="u1", display_name="User One", role="employee"),
+            operation="REGENERATE",
+            project_id=None,
+            identity_id="pi-1",
+            display_name="张工",
+            persona_name="张工",
+            source_storage_uri="fake://bucket/source.png",
+            source_content_type="image/png",
+            source_sha256=source_sha,
+            source_size_bytes=len(source_bytes),
+            idempotency_key="expired-authorization-1",
+            source_asset_id="auth-src",
+        )
+    assert task is not None
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'") == 1
+    _exec(
+        pg_state,
+        "UPDATE person_identities SET authorization_expires_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE id = 'pi-1'",
+    )
+
+    class _CountingProvider:
+        provider_name = "fake"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def edit(self, **kwargs: object) -> list[object]:
+            self.calls += 1
+            raise AssertionError("授权已失效，不应调用供应商")
+
+    provider = _CountingProvider()
+    storage = FakeStorageAdapter(provider="fake", bucket="bucket")
+    storage.put_object("source.png", source_bytes, content_type="image/png")
+    run_pg_worker_once(
+        worker_id="worker-auth",
+        storage=storage,
+        image_provider=provider,  # type: ignore[arg-type]
+        max_tasks=1,
+    )
+
+    assert provider.calls == 0
+    row = _rows(pg_state, "SELECT status, error_code, retryable FROM character_sheet_tasks")[0]
+    assert row["status"] == "FAILED"
+    assert row["error_code"] == "CHARACTER_SHEET_IDENTITY_NOT_ACTIVE"
+    # 授权类失败不自动重试：用户需先更新授权，再重新提交生成。
+    assert int(row["retryable"]) == 0
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'") == 0
+    assert (
+        _one(
+            pg_state,
+            "SELECT count(*) FROM billing_operations WHERE service='character' AND state='PENDING'",
+        )
+        == 0
+    )
+
+
 def test_rate_limit_backoff_seconds_jitter_bounds() -> None:
     """退避秒数只对限流失败生效：full jitter 指数退避并封顶，非限流为 0。"""
     busy = character_error(

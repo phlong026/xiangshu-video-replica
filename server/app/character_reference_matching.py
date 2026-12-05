@@ -14,9 +14,11 @@ from app.character_contracts import (
     CharacterReferenceRecommendation,
     CharacterReferenceSelection,
     ProjectCharacterAssetOption,
+    PublishedCharacterViewType,
     RequiredCharacterViewType,
 )
 from app.character_identity import (
+    CHARACTER_PUBLISHED_VIEW_TYPES,
     REQUIRED_CHARACTER_VIEW_TYPES,
     decode_object,
     encode_json,
@@ -67,7 +69,7 @@ DEFAULT_SOURCE_FRAME_FEATURES = SourceFrameFeatures(
 class PublishedReferenceAsset:
     character_asset_id: str
     asset_id: str
-    view_type: RequiredCharacterViewType
+    view_type: PublishedCharacterViewType
     storage_uri: str
     sha256: str
     size_bytes: int
@@ -334,14 +336,16 @@ def load_reference_selection_inputs(
         version_id=character_version_id,
         publication_snapshot=publication_snapshot,
     )
-    candidate_asset_ids = [assets_by_view[view].asset_id for view in REQUIRED_CHARACTER_VIEW_TYPES]
+    # 候选按快照里实际存在的视图暴露：新版本多一张左 45° 特写，旧版本仍只有五类。
+    candidate_views = [view for view in CHARACTER_PUBLISHED_VIEW_TYPES if view in assets_by_view]
+    candidate_asset_ids = [assets_by_view[view].asset_id for view in candidate_views]
     candidate_assets = [
         ProjectCharacterAssetOption(
             character_asset_id=assets_by_view[view].character_asset_id,
             asset_id=assets_by_view[view].asset_id,
             view_type=view,
         )
-        for view in REQUIRED_CHARACTER_VIEW_TYPES
+        for view in candidate_views
     ]
     body_view = recommended_body_view(source_features)
     recommended_views: list[RequiredCharacterViewType] = [body_view, "FRONT_FACE"]
@@ -535,7 +539,7 @@ def load_published_reference_assets(
     *,
     version_id: str,
     publication_snapshot: dict[str, object],
-) -> dict[RequiredCharacterViewType, PublishedReferenceAsset]:
+) -> dict[PublishedCharacterViewType, PublishedReferenceAsset]:
     rows = conn.execute(
         """
         SELECT
@@ -554,7 +558,7 @@ def load_published_reference_assets(
         """,
         (version_id,),
     ).fetchall()
-    assets_by_view: dict[RequiredCharacterViewType, PublishedReferenceAsset] = {}
+    assets_by_view: dict[PublishedCharacterViewType, PublishedReferenceAsset] = {}
     snapshot_assets = publication_snapshot.get("assets_by_view")
     if not isinstance(snapshot_assets, dict):
         raise invalid_publication()
@@ -562,8 +566,8 @@ def load_published_reference_assets(
         view = str(row["view_type"])
         if str(row["review_status"]) != "APPROVED":
             raise invalid_publication()
-        if view not in REQUIRED_CHARACTER_VIEW_TYPES:
-            # 存量七资产人物的镜像右侧视图行：保留在库，不再参与引用选择。
+        if view not in CHARACTER_PUBLISHED_VIEW_TYPES:
+            # 存量七资产人物的镜像右侧视图行：保留在库，不参与引用选择。
             continue
         typed_view = view
         try:

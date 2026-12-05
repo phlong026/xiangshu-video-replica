@@ -1,7 +1,8 @@
 """MATERIAL-UX-14 — 一键人物对象单份化（approved 复用 generated 对象）专项测试.
 
 验收（任务卡 §4）：
-- 新建一键人物的存储对象数 12 → 7：1 源图 + 1 五视图合成图 + 5 generated，
+- 新建一键人物的存储对象数 2×(V+2) → V+2（V = 已发布单图数，当前为 6）：
+  1 源图 + 1 五视图合成图 + V generated，
   approved 不再为同一份 content 写第二个对象。
 - approved assets 行保持独立主键（引用结构不变），但其 storage_uri / sha256 /
   size_bytes / content_type 与同一视图的 generated 行完全一致。
@@ -34,7 +35,9 @@ from pg_test_kit import (
 )
 
 from app.auth import CurrentUser
-from app.character_identity import REQUIRED_CHARACTER_VIEW_TYPES
+from app.character_identity import (
+    CHARACTER_PUBLISHED_VIEW_TYPES,
+)
 from app.character_image_generation import deterministic_png
 from app.db_pg import close_pg_pool
 from app.db_portable import BusinessConnection
@@ -51,6 +54,11 @@ from app.simple_character import (
     store_simple_character_publication,
 )
 from app.storage import FakeStorageAdapter, StorageBackendUnavailable, StoredObject
+
+# 新发布版本的单图数：五个真视图 + 右下 45° 特写。
+VIEW_COUNT = len(CHARACTER_PUBLISHED_VIEW_TYPES)
+# 单份化对象预算：1 源图 + 1 合成图 + 每类视图 1 个 generated；approved 不另存。
+OBJECT_BUDGET = VIEW_COUNT + 2
 
 DB_NAME_SHARED = "customer_v3_test"
 UX14 = "ux14-"
@@ -238,12 +246,15 @@ def _storage() -> FakeStorageAdapter:
 
 
 def _assert_single_object_budget(storage: FakeStorageAdapter) -> None:
-    """恰好 7 个对象：1 源图 + 1 合成图 + 5 generated；不得存在 approved 对象."""
+    """恰好 OBJECT_BUDGET 个对象：1 源图 + 1 合成图 + VIEW_COUNT generated。
+
+    approved 行复用 generated 的对象，不得存在 approved 对象。
+    """
     keys = set(storage._objects)
-    assert len(keys) == 7
+    assert len(keys) == OBJECT_BUDGET
     assert len([key for key in keys if "/source/" in key]) == 1
     assert len([key for key in keys if "/contact-sheets/" in key]) == 1
-    assert len([key for key in keys if "/generated/" in key]) == 5
+    assert len([key for key in keys if "/generated/" in key]) == VIEW_COUNT
     assert not [key for key in keys if "/approved/" in key]
 
 
@@ -268,7 +279,7 @@ def _assert_approved_rows_reuse_generated(conn: psycopg.Connection, version_id: 
         """,
         (version_id,),
     ).fetchall()
-    assert len(rows) == len(REQUIRED_CHARACTER_VIEW_TYPES)
+    assert len(rows) == VIEW_COUNT
     for row in rows:
         assert row["approved_kind"] == "character_approved_image"
         assert row["approved_uri"] == row["generated_uri"]
@@ -287,8 +298,8 @@ def _assert_library_and_reference_chain_intact(
 ) -> None:
     """人物库展示 / 发布选择 / 引用下载链路读取 approved 行不变量."""
     approved_ids = [view.asset_id for view in result.views]
-    assert len(approved_ids) == len(REQUIRED_CHARACTER_VIEW_TYPES)
-    assert {view.view_type for view in result.views} == set(REQUIRED_CHARACTER_VIEW_TYPES)
+    assert len(approved_ids) == VIEW_COUNT
+    assert {view.view_type for view in result.views} == set(CHARACTER_PUBLISHED_VIEW_TYPES)
 
     # 发布选择：character_assets 指向 approved 行且 is_published_selection=1。
     selections = conn.execute(
@@ -312,7 +323,7 @@ def _assert_library_and_reference_chain_intact(
     page = list_simple_library_page(bus, actor=actor, limit=10, cursor=None, query="")
     assert page.total == 1
     entry = page.items[0]
-    assert {view.view_type for view in entry.views} == set(REQUIRED_CHARACTER_VIEW_TYPES)
+    assert {view.view_type for view in entry.views} == set(CHARACTER_PUBLISHED_VIEW_TYPES)
     assert {view.asset_id for view in entry.views} == set(approved_ids)
 
     # 授权链路：身份记录仍指向源图资产（一键流程 self-authorization 语义不变）。
@@ -357,9 +368,9 @@ def test_prepared_path_writes_seven_objects_and_approved_reuses_generated(
         display_name=DISPLAY_NAME,
         generation=generation,
     )
-    # 对象键恰好 7 个且唯一；approved 不再有自己的存储对象。
-    assert len(publication.object_keys) == 7
-    assert len(set(publication.object_keys)) == 7
+    # 对象键恰好 OBJECT_BUDGET 个且唯一；approved 不再有自己的存储对象。
+    assert len(publication.object_keys) == OBJECT_BUDGET
+    assert len(set(publication.object_keys)) == OBJECT_BUDGET
     _assert_single_object_budget(storage)
 
     result = create_simple_character(
@@ -419,7 +430,7 @@ def test_non_prepared_path_writes_seven_objects(
 def test_regenerate_path_also_writes_single_copy_per_view(
     pg: psycopg.Connection, bus: BusinessConnection
 ) -> None:
-    """non-prepared 的另一消费方（重新生成五视图）同样单份化：+6 而非 +11."""
+    """non-prepared 的另一消费方（重新生成五视图）同样单份化：+(V+1) 而非 +(2V+1)。"""
     user_id = _new_user("regen")
     _seed_user(pg, user_id)
     actor = _actor(user_id)
@@ -447,14 +458,113 @@ def test_regenerate_path_also_writes_single_copy_per_view(
         source_content_override=source,
         image_provider=None,
     )
-    # 新版本新增 1 合成图 + 5 generated；approved 不写第二个对象。
+    # 新版本新增 1 合成图 + VIEW_COUNT generated；approved 不写第二个对象。
     keys = set(storage._objects)
-    assert len(keys) == 13
+    assert len(keys) == 2 * OBJECT_BUDGET - 1
     assert not [key for key in keys if "/approved/" in key]
     _assert_approved_rows_reuse_generated(pg, regenerated.character_version_id)
     _assert_library_and_reference_chain_intact(
         pg, bus, actor=actor, storage=storage, result=regenerated
     )
+
+
+def test_published_version_freezes_the_source_photo_it_was_generated_from(
+    pg: psycopg.Connection, bus: BusinessConnection
+) -> None:
+    """补传新原照发布 V2 后，V1 的参考图仍应取当年的原照 A。
+
+    版本表原本不存原照：下游读“版本合成图 + 身份当前原照”，补传后同一版本
+    会悄悄从“旧合成图 + A”变成“旧合成图 + B”。
+    """
+    from app.first_frames import effective_reference_asset_ids
+
+    user_id = _new_user("freeze")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _storage()
+    source_a = _create_source_png(b"ux14-freeze-source-a")
+    created = create_simple_character(
+        bus,
+        actor=actor,
+        project_id=None,
+        storage=storage,
+        source_content=source_a,
+        source_content_type="image/png",
+        display_name=DISPLAY_NAME,
+        persona_name=PERSONA_NAME,
+        image_provider=None,
+    )
+    v1_row = pg.execute(
+        "SELECT source_asset_id, source_sha256 FROM character_versions WHERE id = %s",
+        (created.character_version_id,),
+    ).fetchone()
+    assert v1_row is not None
+    source_a_id = str(v1_row["source_asset_id"])
+    assert str(v1_row["source_sha256"]) == hashlib.sha256(source_a).hexdigest()
+
+    # 管理员补传原照 B（模拟身份原照更新）：直接改身份表指向一张新资产。
+    source_b_id = "ux14-freeze-source-b"
+    pg.execute(
+        "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+        "content_type, created_by_user_id) VALUES (%s, NULL, 'character_source_image', "
+        "%s, %s, 100, 'image/png', %s)",
+        (source_b_id, f"fake://ux14/{source_b_id}.png", "b" * 64, user_id),
+    )
+    pg.execute(
+        "UPDATE person_identities SET source_asset_id = %s WHERE id = %s",
+        (source_b_id, created.identity_id),
+    )
+
+    asset_ids, roles = effective_reference_asset_ids(
+        bus, character_version_id=created.character_version_id, legacy_selected=[]
+    )
+    assert asset_ids == [created.contact_sheet_asset_id, source_a_id]
+    assert roles == ["contact_sheet", "source_photo"]
+
+
+def test_regeneration_stops_publishing_when_authorization_expired(
+    pg: psycopg.Connection, bus: BusinessConnection
+) -> None:
+    """出图返回后才发现授权已到期：停止发布，人物保持原版本。"""
+    user_id = _new_user("expired")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _storage()
+    source = _create_source_png(b"ux14-expired-source")
+    created = create_simple_character(
+        bus,
+        actor=actor,
+        project_id=None,
+        storage=storage,
+        source_content=source,
+        source_content_type="image/png",
+        display_name=DISPLAY_NAME,
+        persona_name=PERSONA_NAME,
+        image_provider=None,
+    )
+    pg.execute(
+        "UPDATE person_identities SET authorization_expires_at = '2000-01-01T00:00:00+00:00' "
+        "WHERE id = %s",
+        (created.identity_id,),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        regenerate_simple_character_contact_sheet(
+            bus,
+            actor=actor,
+            identity_id=created.identity_id,
+            storage=storage,
+            source_content_override=source,
+            image_provider=None,
+        )
+    assert raised.value.status_code == 409
+    assert raised.value.detail["code"] == "IDENTITY_NOT_ACTIVE"
+    versions = pg.execute(
+        "SELECT count(*) FROM character_versions WHERE persona_id IN "
+        "(SELECT id FROM character_personas WHERE identity_id = %s)",
+        (created.identity_id,),
+    ).fetchone()
+    assert versions is not None and versions[0] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +599,7 @@ def test_publication_failure_cleans_every_written_object(
     assert excinfo.value.status_code == 503
     assert excinfo.value.detail["code"] == "SIMPLE_CHARACTER_STORAGE_UNAVAILABLE"
     # 第 6 次 put 失败前已写入 5 个对象，全部被清理；数据库无任何残留。
+    # 失败点固定在第 6 次（源图、合成图、首张 generated 之后），与视图总数无关。
     assert storage.put_calls == 6
     assert storage._objects == {}
     leftovers = pg.execute(
@@ -533,7 +644,7 @@ def test_delete_cleanup_dedupes_objects_shared_by_approved_and_generated_rows(
     asset_rows = pg.execute(
         "SELECT count(*) FROM assets WHERE created_by_user_id = %s", (user_id,)
     ).fetchone()
-    assert asset_rows is not None and asset_rows[0] == 12
+    assert asset_rows is not None and asset_rows[0] == 2 * VIEW_COUNT + 2
 
     plan = delete_simple_character_identity(
         bus,
@@ -542,11 +653,11 @@ def test_delete_cleanup_dedupes_objects_shared_by_approved_and_generated_rows(
         storage_for_uri=lambda _conn, _uri: storage,
     )
     identities = [(t.storage.provider, t.storage.bucket, t.key) for t in plan.targets]
-    assert len(plan.targets) == 7
-    assert len(set(identities)) == 7
+    assert len(plan.targets) == OBJECT_BUDGET
+    assert len(set(identities)) == OBJECT_BUDGET
 
     result = cleanup_deleted_character_objects(plan)
-    assert result.deleted_count == 7
+    assert result.deleted_count == OBJECT_BUDGET
     assert result.failed_count == 0
     assert storage._objects == {}
 
@@ -558,8 +669,8 @@ def test_delete_cleanup_dedupes_objects_shared_by_approved_and_generated_rows(
     ).fetchone()
     assert audit is not None
     metadata = json.loads(str(audit["metadata_json"]))
-    assert metadata["deleted_asset_count"] == 12
-    assert metadata["storage_cleanup_planned_count"] == 7
+    assert metadata["deleted_asset_count"] == 2 * VIEW_COUNT + 2
+    assert metadata["storage_cleanup_planned_count"] == OBJECT_BUDGET
     assert metadata["shared_storage_object_count"] == 0
 
 
@@ -653,16 +764,16 @@ def test_delete_keep_mode_converts_seen_assets_to_materials(
         storage_for_uri=lambda _conn, _uri: storage,
         asset_mode="keep",
     )
-    # 删除集只有 5 行 generated 候选；其 key 与保留的 approved 行共享，
+    # 删除集只有 VIEW_COUNT 行 generated 候选；其 key 与保留的 approved 行共享，
     # 全部按存活引用处理，存储字节一个都不能动。
-    assert len(plan.targets) == 5
+    assert len(plan.targets) == VIEW_COUNT
     assert all(target.still_referenced for target in plan.targets)
     result = cleanup_deleted_character_objects(plan)
     assert result.deleted_count == 0
     assert result.failed_count == 0
-    assert len(storage._objects) == 7
+    assert len(storage._objects) == OBJECT_BUDGET
 
-    # 人物域表清空；保留的 7 行资产转成 material_* 并归属人物所有者。
+    # 人物域表清空；保留的 OBJECT_BUDGET 行资产转成 material_* 并归属人物所有者。
     identities = pg.execute(
         "SELECT count(*) FROM person_identities WHERE owner_user_id = %s", (user_id,)
     ).fetchone()
@@ -671,7 +782,7 @@ def test_delete_keep_mode_converts_seen_assets_to_materials(
         "SELECT kind, project_id, created_by_user_id FROM assets WHERE created_by_user_id = %s",
         (user_id,),
     ).fetchall()
-    assert len(kept_rows) == 7
+    assert len(kept_rows) == OBJECT_BUDGET
     for kept_row in kept_rows:
         assert kept_row["kind"] == "material_image"
         assert kept_row["project_id"] is None
@@ -686,7 +797,7 @@ def test_delete_keep_mode_converts_seen_assets_to_materials(
         page=1,
         page_size=50,
     )
-    assert page.total == 7
+    assert page.total == OBJECT_BUDGET
     assert {item.group for item in page.items} == {"我的上传"}
     assert all(item.source == "upload" for item in page.items)
 
@@ -699,8 +810,8 @@ def test_delete_keep_mode_converts_seen_assets_to_materials(
     assert audit is not None
     metadata = json.loads(str(audit["metadata_json"]))
     assert metadata["asset_mode"] == "keep"
-    assert metadata["kept_asset_count"] == 7
-    assert metadata["deleted_asset_count"] == 5
+    assert metadata["kept_asset_count"] == OBJECT_BUDGET
+    assert metadata["deleted_asset_count"] == VIEW_COUNT
 
 
 def test_delete_reports_blocking_project_names_in_conflict(

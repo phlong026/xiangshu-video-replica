@@ -22,22 +22,28 @@ from fastapi import HTTPException
 from app import content_store
 from app.auth import CurrentUser, Role
 from app.character_asset_review import cleanup_publication_objects
+from app.character_identity import read_identity_row, require_identity_active
 from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frames import (
     FIRST_FRAME_IMAGE_CONTENT_TYPES,
+    FIRST_FRAME_MODELS,
     MAX_FIRST_FRAME_QUALITY_ATTEMPTS,
     ApilioImageProvider,
     FakeFirstFrameQualityInspector,
     FirstFrameGenerationPlan,
     FirstFrameGenerationWork,
+    FirstFrameModel,
     FirstFrameQualityInspector,
+    FirstFrameQualityInspectorFailed,
     FirstFrameQualityResult,
     GeneratedImage,
+    ImageInput,
     ImageProvider,
     ImageProviderFailed,
     RetryableImageProviderFailed,
     StoredFirstFrameCandidates,
     complete_first_frame_generation,
+    evaluate_scene_contact_sheet_quality,
     load_first_frame_generation_work,
     perform_first_frame_generation,
     prepare_first_frame_generation,
@@ -73,6 +79,7 @@ IMAGE_TASK_LEASE_MINUTES = 30
 # 后由领任务扫描自动转失败；额度在落 UNCERTAIN 时已解冻，转失败不动钱包。
 IMAGE_TASK_UNCERTAIN_EXPIRE_MINUTES = 5
 ACTIVE_IMAGE_TASK_STATUSES = ("PENDING", "RUNNING")
+LEGACY_CHARACTER_SHEET_MODEL: FirstFrameModel = "gpt-image-2"
 # 429 限流错峰重试上限：与到期回收的 attempt>=3 终止线对齐，每次领取
 # attempt+1，最多 3 次供应商调用后落为忙碌失败，交用户自助重新生成。
 IMAGE_TASK_RATE_LIMIT_MAX_ATTEMPTS = 3
@@ -142,6 +149,9 @@ class CharacterSheetTaskPrepared:
     source_content_type: str
     source_storage_key: str
     provider: ImageProvider
+    quality_inspector: FirstFrameQualityInspector
+    model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL
+    source_asset_id: str | None = None
 
 
 def canonical_request_hash(payload: dict[str, Any]) -> str:
@@ -552,6 +562,8 @@ def enqueue_character_sheet_task(
     scene_description: str | None = None,
     costume_description: str | None = None,
     image_consent_version: str | None = None,
+    model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL,
+    source_asset_id: str | None = None,
 ) -> BusinessRow:
     request_payload: dict[str, object] = {
         "operation": operation,
@@ -567,6 +579,9 @@ def enqueue_character_sheet_task(
         "source_content_type": source_content_type,
         "source_size_bytes": source_size_bytes,
     }
+    # 旧任务的指纹没有模型字段。显式选择历史模型仍应恢复同一笔受理。
+    if model != LEGACY_CHARACTER_SHEET_MODEL:
+        request_payload["model"] = model
     if image_consent_version is not None:
         request_payload["image_authorization"] = {
             "accepted": True,
@@ -574,6 +589,12 @@ def enqueue_character_sheet_task(
             "scope": "character_multiview",
         }
     request_hash = canonical_request_hash(request_payload)
+    # 新任务保存受理时选择的模型，以后调整产品默认值也不会影响已排队的任务。
+    request_payload["model"] = model
+    # 受理那一刻的原照资产 ID 随任务保存但不参与指纹：它决定 Worker 发布时
+    # 把哪张原照冻结进新版本，不应让升级前受理的同一请求被误判为参数变更。
+    if source_asset_id is not None:
+        request_payload["source_asset_id"] = source_asset_id
     # 同一用户的同语义请求必须在一个事务内完成核对和预算预留。
     # 双窗口即使带不同 key，也不能绕过结果未知的旧任务。
     conn.execute(
@@ -1301,18 +1322,37 @@ def prepare_character_sheet_task(
     lease: ImageTaskLease,
     storage: StorageAdapter,
     provider: ImageProvider,
+    quality_inspector: FirstFrameQualityInspector,
 ) -> CharacterSheetTaskPrepared:
     row = _require_owned_task(conn, "character_sheet_tasks", lease)
     payload = json.loads(str(row["request_json"]))
     actor = load_image_task_actor(conn, lease.created_by_user_id)
     reference = storage_object_ref_from_uri(str(row["source_storage_uri"]))
     require_storage_match(storage, reference)
+    # 排队期间授权可能自然到期、被撤销或人物被归档。付费出图前在同一读事务里
+    # 复核：这里拦下时 submission_started=False，预留额度会原样释放。
+    if row["operation"] in {"REGENERATE", "SCENE"} and row["identity_id"] is not None:
+        try:
+            require_identity_active(read_identity_row(conn, str(row["identity_id"])))
+        except HTTPException as exc:
+            raise _task_error(
+                409,
+                "CHARACTER_SHEET_IDENTITY_NOT_ACTIVE",
+                "人物授权已失效或已归档，本次未扣除积分，请更新授权后重新生成。",
+            ) from exc
+        # 旧任务没有原照 ID 时按冻结哈希反查，对不上就在付费前停止。
+        source_asset_id = _resolve_task_source_asset_id(conn, row, payload)
+    else:
+        source_asset_id = None
     conn.commit()
     source_content = storage.get_object(reference.key)
     if hashlib.sha256(source_content).hexdigest() != str(row["source_sha256"]):
         raise _task_error(
             409, "CHARACTER_SHEET_SOURCE_CHANGED", "人物授权图片校验失败，请重新上传。"
         )
+    model = payload.get("model", LEGACY_CHARACTER_SHEET_MODEL)
+    if model not in FIRST_FRAME_MODELS:
+        raise _task_error(422, "CHARACTER_SHEET_MODEL_UNSUPPORTED", "当前绘图模型不可用。")
     return CharacterSheetTaskPrepared(
         lease=lease,
         actor=actor,
@@ -1332,7 +1372,56 @@ def prepare_character_sheet_task(
         source_content=source_content,
         source_content_type=str(row["source_content_type"]),
         source_storage_key=reference.key,
+        model=cast(FirstFrameModel, model),
         provider=provider,
+        quality_inspector=quality_inspector,
+        source_asset_id=source_asset_id,
+    )
+
+
+def _resolve_task_source_asset_id(
+    conn: BusinessConnection, row: BusinessRow, payload: dict[str, Any]
+) -> str | None:
+    """解析本次任务实际出图所用的原照资产，供发布时冻结进新版本。
+
+    升级前受理的任务 payload 没有 ``source_asset_id``。此时不能静默取身份当前
+    原照——排队期间可能已补传新照 B，而图片是用 A 生成的。按任务行冻结的
+    哈希反查资产：唯一命中则用它；对不上就在付费出图前明确失败。
+    """
+    recorded = payload.get("source_asset_id")
+    if recorded is not None:
+        return str(recorded)
+    if row["operation"] not in {"REGENERATE", "SCENE"} or row["identity_id"] is None:
+        return None
+    matches = conn.execute(
+        """
+        SELECT asset.id
+        FROM assets AS asset
+        WHERE asset.sha256 = %s
+          AND asset.content_type = %s
+          AND (
+              asset.id IN (
+                  SELECT version.source_asset_id
+                  FROM character_versions AS version
+                  JOIN character_personas AS persona ON persona.id = version.persona_id
+                  WHERE persona.identity_id = %s AND version.source_asset_id IS NOT NULL
+              )
+              OR asset.id = (SELECT source_asset_id FROM person_identities WHERE id = %s)
+          )
+        """,
+        (
+            str(row["source_sha256"]),
+            str(row["source_content_type"]),
+            str(row["identity_id"]),
+            str(row["identity_id"]),
+        ),
+    ).fetchall()
+    if len(matches) == 1:
+        return str(matches[0]["id"])
+    raise _task_error(
+        409,
+        "CHARACTER_SHEET_SOURCE_UNRESOLVED",
+        "本次生成所用原照已无法核实，为避免版本溯源失真已停止出图，请重新提交。",
     )
 
 
@@ -1345,6 +1434,7 @@ def perform_character_sheet_task(
             source_content_type=prepared.source_content_type,
             display_name=prepared.display_name,
             image_provider=prepared.provider,
+            model=prepared.model,
             scene_description=prepared.scene_description,
             costume_description=prepared.costume_description,
         )
@@ -1357,11 +1447,85 @@ def perform_character_sheet_task(
         image_provider=prepared.provider,
         scene_description=prepared.scene_description,
         costume_description=prepared.costume_description,
+        model=prepared.model,
         prompt_override=scene_contact_sheet_prompt(
             scene_description=prepared.scene_description,
             costume_description=prepared.costume_description,
         ),
     )
+
+
+def inspect_character_sheet_task(
+    prepared: CharacterSheetTaskPrepared,
+    generation: PreparedSimpleCharacterGeneration,
+) -> PreparedSimpleCharacterGeneration:
+    """用原始授权照片拦截身份漂移与明显的 AI 美颜后再发布。
+
+    出图与质检分成两个阶段，worker 可在质检前记录已经发生的付费出图，且质检
+    失败不会再次调用生图模型。基础人物沿用中性棚拍契约，场景人物使用用户提交
+    的场景与服装要求。
+    """
+    scene_description = prepared.scene_description or "中性浅灰摄影背景，光线自然均匀"
+    costume_description = prepared.costume_description or (
+        "保持原始授权照片可见的服装、配饰和妆容；未显示区域只做朴素保守补全"
+    )
+    try:
+        inspection = prepared.quality_inspector.inspect_scene_contact_sheet(
+            source_image=ImageInput(
+                content=prepared.source_content,
+                content_type=prepared.source_content_type,
+                filename="authorized-person.png",
+            ),
+            contact_sheet=GeneratedImage(
+                content=generation.contact_content,
+                content_type=generation.contact_content_type,
+            ),
+            scene_description=scene_description,
+            costume_description=costume_description,
+        )
+    except (FirstFrameQualityInspectorFailed, ImageProviderFailed) as exc:
+        # 生图已经成功返回。质检通道的超时、429、尺寸限制或非法 JSON 都是
+        # 独立的确定性失败，绝不能伪装成生图提交未知后自动重发付费请求。
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "CHARACTER_SHEET_QUALITY_UNAVAILABLE",
+                "message": "人物五视图质检服务暂不可用，本次结果未发布，请重新生成。",
+                "failure_kind": "definitive",
+            },
+        ) from exc
+    quality = evaluate_scene_contact_sheet_quality(inspection, attempt=1)
+    if not quality.passed:
+        identity_issues = {"IDENTITY_INCONSISTENT"}
+        appearance_issues = {
+            "HUMAN_APPEARANCE_UNNATURAL",
+            "PLASTIC_SKIN_DETECTED",
+            "BEAUTIFICATION_DETECTED",
+        }
+        layout_issues = {
+            "VIEW_COUNT_INVALID",
+            "VIEW_LAYOUT_INVALID",
+            "FRONT_CLOSEUP_VIEW_INVALID",
+            "THREE_QUARTER_CLOSEUP_VIEW_INVALID",
+        }
+        issues = set(quality.issue_codes)
+        if issues & identity_issues:
+            reason = "人物长相与原始照片不一致"
+        elif issues & appearance_issues:
+            reason = "人物肤质过度美化或缺少真人感"
+        elif issues & layout_issues:
+            reason = "五视图版式或人物角度不符合要求"
+        else:
+            reason = "人物五视图存在肢体、服装或场景问题"
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "CHARACTER_SHEET_QUALITY_REJECTED",
+                "message": f"{reason}，本次结果未发布，请重新生成。",
+                "issue_codes": quality.issue_codes,
+            },
+        )
+    return replace(generation, scene_quality=quality)
 
 
 def latest_scene_look_task(
@@ -1406,7 +1570,7 @@ def complete_character_sheet_task(
     ) -> None:
         result_payload = asdict(result)
         result_payload["provider"] = prepared.provider.provider_name
-        result_payload["model"] = SIMPLE_CONTACT_SHEET_MODEL
+        result_payload["model"] = prepared.model
         now = _now_text()
         updated = conn.execute(
             """
@@ -1470,6 +1634,7 @@ def complete_character_sheet_task(
             storage=storage,
             prepared_generation=generation,
             source_content_override=prepared.source_content,
+            source_asset_id_override=prepared.source_asset_id,
             before_commit=mark_task_succeeded,
         )
     else:
@@ -1488,6 +1653,7 @@ def complete_character_sheet_task(
             costume_description=prepared.costume_description,
             storage=storage,
             prepared_generation=generation,
+            source_asset_id_override=prepared.source_asset_id,
             before_commit=mark_task_succeeded,
         )
     if prepared.operation == "CREATE":

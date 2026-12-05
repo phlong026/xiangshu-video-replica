@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261203T1100_replica_pipeline_list_indexes"
+      "20261205T1000_character_left_45_face_view"
     ],
     "parents": {
       "001_core": null,
@@ -220,9 +220,10 @@
       "20261125T1500_billing_review": "20261126T1900_asr_request_aliases",
       "20261126T1900_asr_request_aliases": "20261125T1000_software_licenses",
       "20261203T1000_training_material_cos": "20261125T1500_billing_review",
-      "20261203T1100_replica_pipeline_list_indexes": "20261203T1000_training_material_cos"
+      "20261203T1100_replica_pipeline_list_indexes": "20261203T1000_training_material_cos",
+      "20261205T1000_character_left_45_face_view": "20261203T1100_replica_pipeline_list_indexes"
     },
-    "revision_count": 198
+    "revision_count": 199
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1028,6 +1029,10 @@
     "20261203T1100_replica_pipeline_list_indexes": {
       "file": "versions/20261203T1100_replica_pipeline_list_indexes.py",
       "sha256": "d1200bacec3590eb232b8f389fa907214aefb43a840665f057db86f6b07864ab"
+    },
+    "20261205T1000_character_left_45_face_view": {
+      "file": "versions/20261205T1000_character_left_45_face_view.py",
+      "sha256": "aaf06b2a8be7099cc352a57b4a2438f53afa2ed1e5ba5b9e4299aacafbb0c15b"
     }
   },
   "task": "MIGRATION-GUARD-20260912"
