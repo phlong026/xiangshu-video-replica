@@ -46,12 +46,20 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 def _encode(
     source: str, codec: str, *, fmt: str = "image2pipe", pix_fmt: str | None = None
 ) -> bytes:
-    command = [resolve_media_binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", source]
-    command += ["-frames:v", "1"]
-    if pix_fmt is not None:
-        command += ["-pix_fmt", pix_fmt]
-    command += ["-q:v", "2", "-f", fmt, "-vcodec", codec, "-"]
-    output = subprocess.run(command, capture_output=True, check=True).stdout
+    # 本机精简 ffmpeg 不一定带 libwebp 编码器；WebP 样本只用于验证解码，
+    # Pillow 能生成合法样本时不必要求编码器存在。
+    if codec == "libwebp":
+        image = Image.new("RGB", (120, 80), "red")
+        buffer = io.BytesIO()
+        image.save(buffer, format="WEBP")
+        output = buffer.getvalue()
+    else:
+        command = [resolve_media_binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", source]
+        command += ["-frames:v", "1"]
+        if pix_fmt is not None:
+            command += ["-pix_fmt", pix_fmt]
+        command += ["-q:v", "2", "-f", fmt, "-vcodec", codec, "-"]
+        output = subprocess.run(command, capture_output=True, check=True).stdout
     assert output
     return output
 
