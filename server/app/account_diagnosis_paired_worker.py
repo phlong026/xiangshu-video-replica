@@ -19,6 +19,14 @@ from app.account_diagnosis_benchmark import (
     CaptureSource,
     compare_benchmark_works,
     discover_benchmarks,
+    screen_benchmark_candidates,
+)
+from app.account_diagnosis_content import (
+    ReferenceCallInput,
+    ReferenceMedia,
+    ReferenceSourceQuery,
+    ReferenceSourceSnapshot,
+    analyze_reference_works,
 )
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
@@ -41,8 +49,11 @@ from app.account_diagnosis_contract import (
 from app.account_diagnosis_job import (
     DiagnosisLease,
     DiagnosisPhase,
+    begin_external_operation,
     checkpoint_for,
+    complete_external_operation,
     finish_task,
+    heartbeat_task,
     record_phase,
 )
 from app.account_diagnosis_media_analysis import (
@@ -64,6 +75,12 @@ from app.account_diagnosis_profile import (
 )
 from app.account_diagnosis_profile_publication import CollectedSegment, prepare_profile_publication
 from app.account_diagnosis_profile_store import collect_task_profile_corrections
+from app.account_diagnosis_r07 import (
+    fixed_reference_audio,
+    fixed_reference_media,
+    project_reference_stage,
+)
+from app.account_diagnosis_r07_authority import FixedReferenceAuthority, fixed_reference_authority
 from app.account_diagnosis_relative_metrics import (
     RULE_VERSION,
     ComparableMedian,
@@ -74,6 +91,8 @@ from app.account_diagnosis_relative_metrics import (
     WorkPerformance,
 )
 from app.account_diagnosis_scoring import DiagnosisSnapshot
+from app.billing_meter import diagnosis_billing_context
+from app.external_calls import external_call_context
 from app.storage import StorageAdapter
 
 _PARTIAL = "ACCOUNT_DIAGNOSIS_CORE_STAGES_INCOMPLETE"
@@ -109,6 +128,10 @@ class PairingInputs:
     transcribe: Transcribe | None = None
     # 采集端须以实际发起者当时的授权取证，以形式 Grant 的引用索引私有原始支撑帧。
     format_frames: Mapping[str, Evidence] = field(default_factory=dict)
+    fixed_peer_facts: tuple[CapturedWork, ...] = ()
+    reference_media: Mapping[WorkId, ReferenceMedia] = field(default_factory=dict)
+    reference_model: MediaModel | None = None
+    reference_transcribe: Transcribe | None = None
 
 
 type CollectPairingInputs = Callable[[EvidenceScope, str, datetime], PairingInputs]
@@ -658,11 +681,231 @@ def _recover_own_publication(
     return _paired_publication(report, base, grants, proof)
 
 
+def _finish_reference_delivery(
+    connection: Connection, lease: DiagnosisLease, scope: EvidenceScope, delivery: dict[str, Any]
+) -> None:
+    publication = prepare_report_snapshot(
+        validate_report_document(delivery["report"]),
+        tuple(_grant(scope, DiagnosisEvidence.model_validate(row)) for row in delivery["grants"]),
+    )
+    with connection() as conn:
+        with conn.raw.transaction():
+            for name, count in (
+                ("synthesis", 1),
+                ("action_plan", len(publication.report.modules.actionCards.data or [])),
+            ):
+                phase, _ = checkpoint_for(conn, lease=lease, phase=name)
+                if count and phase.status == "pending":
+                    record_phase(conn, lease=lease, phase=name, status="running", processed=0)
+                    record_phase(
+                        conn,
+                        lease=lease,
+                        phase=name,
+                        status="succeeded",
+                        processed=count,
+                        target=phase.target if phase.target is not None else count,
+                    )
+            finish_task(
+                conn, lease=lease, status="PARTIAL", report=publication, error_code=_PARTIAL
+            )
+
+
+def _reference_call[T](
+    connection: Connection, lease: DiagnosisLease, key: str, invoke: Callable[[], T]
+) -> T:
+    with connection() as conn:
+        heartbeat_task(conn, lease=lease)
+        call = begin_external_operation(
+            conn, lease=lease, phase="reference_analysis", sample_key=key
+        )
+    if call.status != "new":
+        raise ValueError("同行分析调用已经受理")
+    try:
+        with (
+            external_call_context("account_diagnosis_v2", lease.task_id),
+            diagnosis_billing_context(call.key),
+        ):
+            result = invoke()
+    except Exception:
+        with connection() as conn:
+            complete_external_operation(
+                conn, lease=lease, key=call.key, status="uncertain", audit_ref=call.key
+            )
+        raise
+    with connection() as conn:
+        complete_external_operation(
+            conn,
+            lease=lease,
+            key=call.key,
+            status="succeeded",
+            result={"physicalRequests": 1},
+            audit_ref=call.key,
+        )
+    return result
+
+
+def _run_fixed_reference(
+    connection: Connection,
+    lease: DiagnosisLease,
+    scope: EvidenceScope,
+    inputs: PairingInputs,
+    authority: FixedReferenceAuthority,
+    storage: StorageAdapter,
+    discover: BenchmarkDiscovery,
+    base: DiagnosisReportPublication,
+    report: dict[str, Any],
+    grants: dict[str, DiagnosisEvidenceGrant],
+    proof: OwnPerformanceProvenance | None,
+    formats: Mapping[WorkId, tuple[BenchmarkFormatEvidence, Evidence]],
+) -> None:
+    coverage = base.report.coverage
+    accounts = report["modules"]["benchmarkAccounts"]["data"] or []
+    with connection() as conn:
+        if accounts:
+            record_phase(conn, lease=lease, phase="benchmark", status="running", processed=0)
+        record_phase(
+            conn,
+            lease=lease,
+            phase="benchmark",
+            status="succeeded" if accounts else "skipped",
+            processed=len(accounts),
+            target=coverage.benchmarkTarget,
+            error_code=None if accounts else _PARTIAL,
+        )
+        record_phase(conn, lease=lease, phase="reference_analysis", status="running", processed=0)
+
+    media = {
+        work: entry
+        for work, entry in inputs.reference_media.items()
+        if fixed_reference_media(authority, lease.actor_id, entry)
+    }
+    attempts = 0
+
+    def invoke[T](operation: str, call: Callable[[], T]) -> T:
+        nonlocal attempts
+        attempts += 1
+        return _reference_call(connection, lease, f"{operation}:{attempts}", call)
+
+    model = inputs.reference_model
+    transcribe = inputs.reference_transcribe
+    queries: dict[ReferenceSourceQuery, ReferenceSourceSnapshot | None] = {}
+
+    def source_snapshot(query: ReferenceSourceQuery) -> ReferenceSourceSnapshot | None:
+        if query not in queries:
+            queries[query] = authority.snapshot(query)
+        return queries[query]
+
+    def authorize(call: ReferenceCallInput) -> bool:
+        original = authority.grant(lease.actor_id, call.original)
+        cover = authority.grant(lease.actor_id, call.cover) if call.cover is not None else None
+        return (
+            call.actor_id == lease.actor_id
+            and original is not None
+            and (original.asset_version, original.authorization_id, original.authorization_version)
+            == (call.original_version, call.authorization_id, call.authorization_version)
+            and (call.operation != "asr" or original.allow_audio)
+            and (
+                call.cover is None
+                or (
+                    cover is not None
+                    and (cover.asset_version, cover.authorization_id, cover.authorization_version)
+                    == (
+                        call.cover_version,
+                        call.cover_authorization_id,
+                        call.cover_authorization_version,
+                    )
+                )
+            )
+        )
+
+    analysis = analyze_reference_works(
+        discover,
+        scope=scope,
+        storage=storage,
+        media_by_work=media,
+        formats=formats,
+        actor_id=lease.actor_id,
+        authorize_media=lambda original: authority.grant(lease.actor_id, original) is not None,
+        authorize_call=authorize,
+        authorize_audio=lambda audio: fixed_reference_audio(authority, audio),
+        load_source_receipts=source_snapshot,
+        model=(
+            lambda request: invoke("review" if request.review else "visual", lambda: model(request))
+        )
+        if model is not None
+        else None,
+        transcribe=(lambda pcm, seconds: invoke("asr", lambda: transcribe(pcm, seconds)))
+        if transcribe is not None
+        else None,
+    )
+    _, count, _ = analysis.phase
+    report["modules"]["referenceWorks"] = analysis.module.model_dump(mode="json")
+    report["coverage"]["referenceAnalyzed"] = count
+    report["missingReasons"] = list(
+        dict.fromkeys((*report["missingReasons"], *analysis.missing_reasons))
+    )
+    checkpoint = None
+    if count:
+        stage, private, actions, peer_grants = project_reference_stage(
+            analysis,
+            media,
+            scope=scope,
+            actor_id=lease.actor_id,
+            storage=storage,
+            authority=authority,
+            queries=queries,
+        )
+        for grant in peer_grants:
+            # 同一观察的公开格式以独立同行分析收集到的原值为准。
+            grants[grant.evidence.evidenceId] = grant
+        report["modules"]["referenceWorks"]["evidenceRefs"] = [
+            item.evidence.evidenceId for item in peer_grants
+        ]
+        if actions:
+            report["analysisStage"] = "action_plan"
+            report["modules"]["actionCards"] = _section(actions, ["ACTION_PLAN_PARTIAL"])
+        publication = _paired_publication(report, base, grants, proof)
+        delivery = {
+            "report": publication.report.model_dump(mode="json"),
+            "grants": [item.evidence.model_dump(mode="json") for item in publication.grants],
+        }
+        checkpoint = {
+            "peerEvidence": stage.model_dump(mode="json"),
+            "peerPrivate": private.model_dump(mode="json"),
+            "referenceDelivery": delivery,
+            "spend": analysis.provenance_checkpoint()["spend"],
+        }
+    with connection() as conn:
+        record_phase(
+            conn,
+            lease=lease,
+            phase="reference_analysis",
+            status="succeeded" if count else "failed",
+            processed=count,
+            target=coverage.referenceTarget,
+            checkpoint=checkpoint,
+            error_code=None if count else _PARTIAL,
+        )
+    if checkpoint is not None:
+        _finish_reference_delivery(connection, lease, scope, delivery)
+    else:
+        report.update(analysisStage="reference_analysis")
+        with connection() as conn:
+            finish_task(
+                conn,
+                lease=lease,
+                status="PARTIAL",
+                report=_paired_publication(report, base, grants, proof),
+                error_code=_PARTIAL,
+            )
+
+
 @dataclass(frozen=True)
 class PairedDiagnosis:
     storage: StorageAdapter
     collect: CollectPairingInputs
     external_search_allowed: bool = False
+    fixed_reference: bool = False
 
     def __call__(
         self,
@@ -674,6 +917,21 @@ class PairedDiagnosis:
         account = basic.report.account.canonicalAccountId
         as_of = basic.report.account.collectedAt
         scope = EvidenceScope(lease.report_id, lease.task_id, lease.wallet_owner_id, account)
+        with connection() as conn:
+            peer_phase, peer_checkpoint = checkpoint_for(
+                conn, lease=lease, phase="reference_analysis"
+            )
+        if self.fixed_reference and peer_phase.status == "succeeded" and peer_checkpoint:
+            try:
+                _finish_reference_delivery(
+                    connection, lease, scope, peer_checkpoint["referenceDelivery"]
+                )
+            except (KeyError, ValueError):
+                with connection() as conn:
+                    finish_task(
+                        conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING
+                    )
+            return
         with connection() as conn:
             phase, checkpoint = checkpoint_for(conn, lease=lease, phase="own_analysis")
             if phase.status in ("succeeded", "failed", "skipped"):
@@ -709,6 +967,7 @@ class PairedDiagnosis:
             record_phase(conn, lease=lease, phase="own_analysis", status="running", processed=0)
 
         inputs = self.collect(scope, lease.actor_id, as_of)
+        authority = fixed_reference_authority() if self.fixed_reference else None
         if not _valid_segment_keys(inputs):
             with connection() as conn:
                 finish_task(conn, lease=lease, status="PARTIAL", error_code=_INVALID_SEGMENTS)
@@ -841,10 +1100,27 @@ class PairedDiagnosis:
                 scope=BenchmarkScope(lease.task_id, lease.report_id, lease.actor_id, account),
                 profile=profile.labels,
                 content_mix=profile.content_mix,
-                external_search_allowed=self.external_search_allowed,
+                external_search_allowed=self.external_search_allowed and not self.fixed_reference,
                 now=as_of,
                 own_video_ids={item.canonical_video_id for item in captured},
             )
+        if authority is not None:
+            fixed = tuple(
+                fact
+                for fact in inputs.fixed_peer_facts
+                if fact.captured_at == as_of
+                and fact.canonical_account_id is not None
+                and fact.canonical_video_id is not None
+                and (
+                    reference_entry := inputs.reference_media.get(
+                        WorkId(fact.platform, fact.canonical_account_id, fact.canonical_video_id)
+                    )
+                )
+                is not None
+                and fixed_reference_media(authority, lease.actor_id, reference_entry)
+            )
+            collection = replace(discover.collection, works=(*discover.collection.works, *fixed))
+            discover = BenchmarkDiscovery(collection, screen_benchmark_candidates(collection))
         formats: dict[WorkId, BenchmarkFormatEvidence] = {}
         trusted_media: dict[WorkId, tuple[AuthorizedMedia, WorkAnalysis]] = {}
         for candidate in discover.shortlist.candidates:
@@ -873,8 +1149,8 @@ class PairedDiagnosis:
                 media=asset,
                 storage=self.storage,
                 profile=entry,
-                model=inputs.model,
-                transcribe=inputs.transcribe,
+                model=inputs.model if authority is None else None,
+                transcribe=inputs.transcribe if authority is None else None,
                 visual_only=True,
                 format_receipts=receipts,
             )
@@ -946,6 +1222,26 @@ class PairedDiagnosis:
                 )
             ),
         )
+        if authority is not None:
+            _run_fixed_reference(
+                connection,
+                lease,
+                scope,
+                inputs,
+                authority,
+                self.storage,
+                discover,
+                basic,
+                report,
+                grants,
+                proof,
+                {
+                    work: (form, frame)
+                    for work, form in formats.items()
+                    if (frame := trusted_media[work][1].format_support) is not None
+                },
+            )
+            return
         publication = _paired_publication(report, basic, grants, proof)
         with connection() as conn:
             phases: tuple[tuple[str, Literal["succeeded", "skipped", "failed"], int, int], ...] = (

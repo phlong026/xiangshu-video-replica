@@ -40,7 +40,13 @@ from app.account_diagnosis_knowledge import (
     Source,
     assess_claim,
 )
-from app.account_diagnosis_media import _tool, probe_video, read_frames, video_input
+from app.account_diagnosis_media import (
+    _tool,
+    probe_video,
+    read_exact_frames,
+    read_frames,
+    video_input,
+)
 from app.account_diagnosis_media_analysis import (
     MAX_MEDIA_BYTES,
     AuthorizedMedia,
@@ -53,11 +59,11 @@ from app.account_diagnosis_media_analysis import (
     Transcribe,
     WorkAnalysis,
     _read_picture,
-    _resolve_findings,
-    _source_bytes,
     analyze_work,
 )
 from app.account_diagnosis_profile import ProfileWork, WorkFormat
+from app.account_diagnosis_reference_compat import reference_source_bytes as _source_bytes
+from app.account_diagnosis_reference_compat import resolve_reference_findings as _resolve_findings
 from app.account_diagnosis_relative_metrics import ComparableMedian, MetricBasis, WorkId
 from app.asr import AsrProviderError, TranscriptResult
 from app.external_calls import redact_text
@@ -232,6 +238,7 @@ class VerifiedReferenceFrame:
     original_version: str | None = None
     authorization_version: str | None = None
     role: Literal["peer_reference_frame"] = "peer_reference_frame"
+    duration_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -677,6 +684,15 @@ def _verified_frame_payloads(
             decoded: dict[tuple[str, int | None], bytes] = {
                 (frame.slot, frame.time_ms): frame.image for frame in read_frames(path, tracks)
             }
+            requested = frozenset(
+                row.time_ms
+                for row in frames
+                if row.covered_fields == ("frame", "format_support") and row.time_ms is not None
+            )
+            decoded.update(
+                (("format_support", frame.time_ms), frame.image)
+                for frame in read_exact_frames(path, tracks, requested)
+            )
             native_pts, time_base = _original_frame_pts(
                 path, tracks.stream_index, {time for _, time in decoded if time is not None}
             )
@@ -717,6 +733,7 @@ def _verified_frame_payloads(
                     authorization_id,
                     original_version,
                     authorization_version,
+                    duration_ms=tracks.duration_ms,
                 ),
                 stored,
             )
@@ -1698,7 +1715,8 @@ def _analyze(
     audio_proofs = _audio_proofs(
         inventory, media, actor_id, fact.evidence_ref, sent_lengths, storage
     )
-    observed, confidence, reviewed = analysis.findings, analysis.confidence, analysis.reviewed
+    observed: tuple[Finding, ...] = analysis.findings
+    confidence, reviewed = analysis.confidence, analysis.reviewed
     if run_model:
         images = {proof.frame.evidence_id: png for proof, png in payloads}
         model_gaps: list[str] = []
@@ -1985,6 +2003,24 @@ def _comparison_metrics(
             replace(discovery.shortlist, candidates=tuple(shortlist)),
         ),
         verified_formats={work: form for work, (form, _) in formats.items()},
+        trusted_media={
+            work: (
+                proof.original,
+                WorkAnalysis(
+                    work,
+                    "visual",
+                    (form.work_format,),
+                    (),
+                    (proof.frame,),
+                    (),
+                    (),
+                    "low",
+                    proof.duration_ms,
+                ),
+            )
+            for work, (form, proof) in formats.items()
+        },
+        media_scope=scope,
     )
     derived = []
     retained: dict[str, Evidence] = {}

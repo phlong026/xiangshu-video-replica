@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import FrameType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from fastapi import HTTPException
 
@@ -2644,8 +2644,20 @@ def dispatch_alert_digest_throttled() -> None:
         logger.warning("alert digest dispatch failed", exc_info=True)
 
 
+class _DiagnosisOptions(TypedDict, total=False):
+    diagnosis_analysis: PairedAnalysis
+
+
+def _diagnosis_options(analysis: PairedAnalysis | None) -> _DiagnosisOptions:
+    return {} if analysis is None else {"diagnosis_analysis": analysis}
+
+
 def run_pg_worker_round(
-    *, worker_id: str, max_tasks: int | None = None, viral_collection: bool = False
+    *,
+    worker_id: str,
+    max_tasks: int | None = None,
+    viral_collection: bool = False,
+    diagnosis_analysis: PairedAnalysis | None = None,
 ) -> int:
     try:
         # The media-storage configuration lives in the business database;
@@ -2663,6 +2675,7 @@ def run_pg_worker_round(
             generation_storage=asset_storage,
             first_frame_storage=asset_storage,
             max_tasks=max_tasks,
+            **_diagnosis_options(diagnosis_analysis),
         )
     except HTTPException as exc:
         if not _is_quality_settings_failure(exc):
@@ -2688,6 +2701,7 @@ def run_forever_pg(
     viral_collection: bool = False,
     concurrency: int = 1,
     stop_requested: Callable[[], bool] | None = None,
+    diagnosis_analysis: PairedAnalysis | None = None,
 ) -> None:
     """常驻循环。
 
@@ -2715,6 +2729,7 @@ def run_forever_pg(
             idle_seconds=idle_seconds,
             viral_collection=viral_collection,
             stop_requested=_stopping,
+            **_diagnosis_options(diagnosis_analysis),
         )
         return
 
@@ -2726,6 +2741,7 @@ def run_forever_pg(
                     run_pg_worker_round,
                     worker_id=f"{worker_id}-{slot}",
                     viral_collection=viral_collection,
+                    **_diagnosis_options(diagnosis_analysis),
                 )
                 for slot in range(concurrency)
             ]
@@ -2758,11 +2774,16 @@ def _run_forever_serial(
     idle_seconds: float,
     viral_collection: bool,
     stop_requested: Callable[[], bool] | None = None,
+    diagnosis_analysis: PairedAnalysis | None = None,
 ) -> None:
     """历史单线程循环（行为保持不变，仅新增停机开关）。"""
     while stop_requested is None or not stop_requested():
         try:
-            processed = run_pg_worker_round(worker_id=worker_id, viral_collection=viral_collection)
+            processed = run_pg_worker_round(
+                worker_id=worker_id,
+                viral_collection=viral_collection,
+                **_diagnosis_options(diagnosis_analysis),
+            )
         except HTTPException as exc:
             code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
             logger.error("generation worker configuration unavailable: %s", code)
