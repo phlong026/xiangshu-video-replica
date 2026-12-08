@@ -259,6 +259,7 @@ class WorkFormatConflict:
     digital_human_evidence: tuple[EvidenceUse, ...]
     scope: Literal["segment", "evidence_ref"]
     status: Literal["review_required"] = "review_required"
+    reason: Literal["conflicting_labels", "ambiguous_segment"] = "conflicting_labels"
 
     @property
     def evidence_refs(self) -> tuple[str, ...]:
@@ -306,16 +307,18 @@ def classify_work(work: ProfileWork) -> ClassifiedWork:
     voice_by_segment: dict[
         tuple[Literal["segment", "evidence_ref"], str], dict[WorkFormat, list[EvidenceUse]]
     ] = defaultdict(dict)
+    ambiguous: dict[str, dict[WorkFormat, list[EvidenceUse]]] = defaultdict(dict)
     for form, evidence, segment_id in voices:
-        # 无片段 ID 的旧记录按同一引用对齐，避免和带片段 ID 的记录漏判冲突。
-        known_segments = (
-            [segment_id] if segment_id else sorted(segment_ids_by_ref.get(evidence.ref, ()))
+        known_segments = segment_ids_by_ref[evidence.ref]
+        if not segment_id and len(known_segments) > 1:
+            # 旧记录仅在能唯一定位时对齐，避免让一份有争议的引用覆盖多个片段。
+            ambiguous[evidence.ref].setdefault(form, []).append(evidence)
+            continue
+        matched = segment_id or next(iter(known_segments), "")
+        key: tuple[Literal["segment", "evidence_ref"], str] = (
+            ("segment", matched) if matched else ("evidence_ref", evidence.ref)
         )
-        keys: list[tuple[Literal["segment", "evidence_ref"], str]] = [
-            ("segment", item) for item in known_segments
-        ] or [("evidence_ref", evidence.ref)]
-        for key in keys:
-            voice_by_segment[key].setdefault(form, []).append(evidence)
+        voice_by_segment[key].setdefault(form, []).append(evidence)
 
     conflicts = []
     for (scope, segment), by_format in voice_by_segment.items():
@@ -330,7 +333,23 @@ def classify_work(work: ProfileWork) -> ClassifiedWork:
             )
         else:
             for form, evidence_items in by_format.items():
-                format_evidence[form].extend(evidence_items)
+                independent = [item for item in evidence_items if item.ref not in ambiguous]
+                if independent:
+                    format_evidence[form].extend(independent)
+
+    for ref, legacy in ambiguous.items():
+        for segment in sorted(segment_ids_by_ref[ref]):
+            for form, evidence_items in voice_by_segment["segment", segment].items():
+                legacy.setdefault(form, []).extend(evidence_items)
+        conflicts.append(
+            WorkFormatConflict(
+                ref,
+                tuple(dict.fromkeys(legacy.get(WorkFormat.REAL_PERSON_TALKING, ()))),
+                tuple(dict.fromkeys(legacy.get(WorkFormat.DIGITAL_HUMAN_TALKING, ()))),
+                "evidence_ref",
+                reason="ambiguous_segment",
+            )
+        )
 
     topics = tuple(
         Label(

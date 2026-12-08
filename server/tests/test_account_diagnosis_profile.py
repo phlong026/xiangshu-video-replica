@@ -236,6 +236,46 @@ def test_legacy_voice_evidence_can_conflict_with_explicit_segment_for_same_ref()
     )
 
 
+def test_ambiguous_voice_reference_keeps_independent_segment_routing_and_counts() -> None:
+    real = WorkFormat.REAL_PERSON_TALKING
+    digital = WorkFormat.DIGITAL_HUMAN_TALKING
+    work = ProfileWork(
+        "same-reference-two-segments",
+        NOW - timedelta(days=4),
+        (
+            WorkObservation("media_provenance", "shared-media", format=real, segment_id="clip-a"),
+            WorkObservation("media_provenance", "frame-a", format=real, segment_id="clip-a"),
+            WorkObservation("media_provenance", "shared-media", format=real, segment_id="clip-b"),
+            WorkObservation("media_provenance", "frame-b", format=real, segment_id="clip-b"),
+            WorkObservation("media_provenance", "shared-media", format=digital),
+        ),
+    )
+    mix = classify_recent_works((work,), collected_at=NOW)
+    (classified,) = mix.works
+    assert tuple(label.value for label in classified.formats) == (real,)
+    assert classified.formats[0].evidence_refs == ("frame-a", "frame-b")
+    (review,) = classified.format_conflicts
+    assert (review.scope, review.segment_key, review.reason) == (
+        "evidence_ref",
+        "shared-media",
+        "ambiguous_segment",
+    )
+    assert {item.ref for item in review.real_person_evidence} == {
+        "shared-media",
+        "frame-a",
+        "frame-b",
+    }
+    assert {item.ref for item in review.digital_human_evidence} == {"shared-media"}
+    assert all(
+        item.source == "media_provenance"
+        for item in (*review.real_person_evidence, *review.digital_human_evidence)
+    )
+    assert mix.sample_size == mix.format_conflict_count == 1
+    assert [(row.label, row.work_count) for row in mix.rows if row.dimension == "format"] == [
+        (real, 1)
+    ]
+
+
 @pytest.mark.parametrize(
     "placeholder",
     [" \t", "  UnKnOwN  ", "未公开", "未披露", "N/A", " n / a ", "Ｎ／Ａ", "—", " -- ", "－"],
