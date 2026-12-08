@@ -150,6 +150,11 @@ def observations_from_bio(bio: str, evidence_ref: str) -> tuple[ProfileObservati
     return tuple(observations)
 
 
+def profile_label_name(field: ProfileField, value: str) -> str:
+    names = _BUSINESS if field == "business" else _PERSONAS if field == "persona" else {}
+    return next((name for name, code in names.items() if code == value), value)
+
+
 def _profile_value(field: ProfileField, value: str) -> str | None:
     value = " ".join(value.split())
     if field == "service_area":
