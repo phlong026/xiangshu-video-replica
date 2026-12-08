@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 import pytest
 from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals
+from psycopg.types.json import Jsonb
 from test_account_diagnosis_media_analysis import _model, storage, videos
 from test_account_diagnosis_pg import _FakeClient
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
@@ -423,6 +424,7 @@ def test_paired_publication_rejects_wrong_scope_work_and_segment_atomically(
             "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
             (submitted["taskId"],),
         )
+    monkeypatch.setattr(paired, "finish_task", original)
     assert (
         run_pg_worker_once(
             worker_id="m2-reject-retry", storage=storage, max_tasks=1, diagnosis_analysis=analysis
@@ -433,8 +435,96 @@ def test_paired_publication_rejects_wrong_scope_work_and_segment_atomically(
     recovered = diagnosis_effects(route_state, actors.wallet_owner_id)
     assert recovered.wallet == (100, 0)
     assert [row[0] for row in recovered.ledger] == ["RESERVE", "RELEASE"]
-    assert [row[2] for row in recovered.snapshots] == [1]
-    print("Rejected account/video/segment. Prior snapshot kept and reserve released once on retry.")
+    assert [row[2] for row in recovered.snapshots] == [1, 2]
+    report = client.get(report_path, headers=actors.sub_headers).json()
+    assert report["snapshotVersion"] == 2 and report["report"]["coverage"]["ownAnalyzed"] == 4
+    assert report["report"]["ownPerformanceProvenance"] is not None
+    assert report["report"]["analysisStage"] == "own_analysis"
+    assert report["report"]["modules"]["benchmarkAccounts"]["data"] is None
+    print("伪造发布失败后保留 v1，重领后用已核验的自身阶段发布 v2，预留释放一次。")
+
+
+@pytest.mark.parametrize("failure", ("legacy", "foreign-actor", "missing-raw", "revoked"))
+def test_paired_recovery_requires_complete_authorized_stage(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, failure
+):
+    actors = diagnosis_principals
+    headers = actors.sub_headers
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    analysis, transport, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    collected = []
+
+    def collect(*args):
+        collected.append(True)
+        return analysis.collect(*args)
+
+    worker_analysis = replace(analysis, collect=collect)
+
+    def run():
+        return run_pg_worker_once(
+            worker_id="paired-recovery",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=worker_analysis,
+        )
+
+    answer = _submit(client, headers, f"paired-recovery-{failure}")
+    assert answer.status_code == 202, answer.text
+    task_id, report_id = (answer.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("自身阶段已提交后中断")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "discover_benchmarks", interrupt)
+        assert run() == 1
+    original = client.get(path, headers=headers).json()
+    assert original["snapshotVersion"] == 1
+    with psycopg.connect(route_state) as raw:
+        key = (task_id, PHASES.index("own_analysis"))
+        record = raw.execute(
+            "SELECT status,processed,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            key,
+        ).fetchone()
+        assert record is not None and record[:2] == ("succeeded", 4)
+        checkpoint = record[2]
+        if failure == "legacy":
+            checkpoint.pop("ownAnalysisRecovery")
+        elif failure == "foreign-actor":
+            checkpoint["ownAnalysisRecovery"]["scope"]["actor_id"] = actors.wallet_owner_id
+        elif failure == "missing-raw":
+            checkpoint["ownMetricEvidence"]["rawEvidence"].pop()
+        raw.execute(
+            "UPDATE account_diagnosis_job_phases SET checkpoint=%s "
+            "WHERE task_id=%s AND position=%s",
+            (Jsonb(checkpoint), *key),
+        )
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
+            (task_id,),
+        )
+    if failure == "revoked":
+        actors.set_sub_scope(client, ["viral_data"])
+    assert run() == 1
+    if failure == "revoked":
+        assert client.get(path, headers=headers).status_code == 403
+        actors.set_sub_scope(client, ["account_diagnosis"])
+    task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
+    assert (task["status"], task["reportId"], task["billedCredits"]) == ("PARTIAL", report_id, 0)
+    assert task["errorCode"] == (
+        "SUB_ACCOUNT_FEATURE_DISABLED"
+        if failure == "revoked"
+        else "ACCOUNT_DIAGNOSIS_OWN_RECOVERY_EVIDENCE_UNAVAILABLE"
+    )
+    assert client.get(path, headers=headers).json() == original
+    assert collected == [True] and not transport.requests
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in effects.snapshots] == [1]
+    assert run() == 0 and diagnosis_effects(route_state, actors.wallet_owner_id) == effects
 
 
 def test_http_corrections_invalidate_complete_cache_but_keep_original_idempotency(
