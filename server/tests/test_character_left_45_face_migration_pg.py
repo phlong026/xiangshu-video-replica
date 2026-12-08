@@ -99,7 +99,7 @@ def test_check_accepts_new_view_type_only_after_upgrade_and_refuses_lossy_downgr
         pg.execute("DELETE FROM character_assets WHERE id = 'asset-mig-new'")
 
     command.downgrade(_config(migration_dsn), PRIOR_REVISION)
-    command.upgrade(_config(migration_dsn), "head")
+    command.upgrade(_config(migration_dsn), NEW_REVISION)
     with psycopg.connect(migration_dsn, autocommit=True) as pg:
         version = pg.execute("SELECT version_num FROM alembic_version").fetchone()
     assert version is not None and version[0] == NEW_REVISION
