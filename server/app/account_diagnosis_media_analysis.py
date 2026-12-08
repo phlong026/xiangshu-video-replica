@@ -28,7 +28,9 @@ from app.account_diagnosis_media import (
     MAX_SCENE_CUTS,
     TOOL_TIMEOUT,
     Frame,
+    VideoTracks,
     probe_video,
+    read_exact_frames,
     read_frames,
     read_keyframes,
     read_scene_times,
@@ -199,6 +201,8 @@ class Evidence:
     stream_index: int | None = None
     observed_values: tuple[tuple[str, int], ...] = ()
     play_definition: str | None = None
+    # 形式收据由采集端以实际租约发起者的授权生成，保持在私有证据清单里。
+    authorized_actor_id: str | None = field(default=None, repr=False)
 
     def contract_record(self) -> dict[str, object]:
         """正文与内部媒体定位保留在采集层，指标投影供授权后的报告重算。"""
@@ -394,6 +398,7 @@ class WorkAnalysis:
     confidence: Literal["low", "medium", "high"]
     duration_ms: int | None
     reviewed: bool = False
+    format_support: Evidence | None = None
 
     @property
     def usable(self) -> bool:
@@ -488,6 +493,46 @@ def _source_bytes(media: AuthorizedMedia, storage: StorageAdapter) -> bytes:
     if len(content) != head.size or hashlib.sha256(content).hexdigest() != media.sha256:
         raise ValueError("媒体与授权采集快照不一致。")
     return content
+
+
+def _matches_receipt_png(receipt: Evidence, frame: Frame, storage: StorageAdapter) -> bool:
+    key = receipt.asset_key
+    if key is None or receipt.content_sha256 != hashlib.sha256(frame.image).hexdigest():
+        return False
+    try:
+        head = storage.head_object(key)
+        if head is None or head.size != len(frame.image):
+            return False
+        offset = 0
+        for chunk in storage.iter_object(key, end=head.size - 1):
+            if not frame.image.startswith(chunk, offset):
+                return False
+            offset += len(chunk)
+        return offset == head.size
+    except _STORAGE_ERRORS:
+        return False
+
+
+def _read_format_support(
+    path: Path, tracks: VideoTracks, receipts: tuple[Evidence, ...], storage: StorageAdapter
+) -> Frame | None:
+    try:
+        frames = read_exact_frames(
+            path, tracks, frozenset(r.time_ms for r in receipts if r.time_ms is not None)
+        )
+    except _MEDIA_ERRORS:
+        return None
+    return next(
+        (
+            frame
+            for frame in frames
+            if any(
+                receipt.time_ms == frame.time_ms and _matches_receipt_png(receipt, frame, storage)
+                for receipt in receipts
+            )
+        ),
+        None,
+    )
 
 
 def _read_picture(path: Path) -> bytes:
@@ -680,6 +725,7 @@ def analyze_work(
     transcribe: Transcribe | None = None,
     asr_chunk_ms: int = 45_000,
     visual_only: bool = False,
+    format_receipts: tuple[Evidence, ...] = (),
 ) -> WorkAnalysis:
     """自身和参考复用同一证据流程；精筛可只走低成本视觉路径。"""
     if work_id.platform != "douyin" or not all(
@@ -717,6 +763,7 @@ def analyze_work(
     images: dict[str, bytes] = {}
     missing: list[str] = []
     duration = None
+    format_support = None
     with tempfile.TemporaryDirectory(prefix="diagnosis-media-") as temp:
         path = Path(temp) / "source"
         if media.public_title and media.public_title.strip():
@@ -759,6 +806,12 @@ def analyze_work(
                 duration = tracks.duration_ms
                 if duration < 1000:
                     missing.append("OWN_VIDEO_TOO_SHORT")
+                # 先回读采集收据，避免本次锚点写入覆盖同键的旧字节。
+                support = (
+                    _read_format_support(path, tracks, format_receipts, storage)
+                    if format_receipts
+                    else None
+                )
                 anchors: list[Frame] = []
                 try:
                     for frame in read_frames(path, tracks):
@@ -773,10 +826,32 @@ def analyze_work(
                         evidence.append(record)
                         images[record.evidence_id] = frame.image
                         anchors.append(frame)
+                        if support and (support.time_ms, support.image) == (
+                            frame.time_ms,
+                            frame.image,
+                        ):
+                            format_support = record
                 except (*_MEDIA_ERRORS, StorageBackendUnavailable):
                     missing.append("OWN_FRAME_EXTRACTION_FAILED")
-                if duration >= 1000 and sum(row.kind == "frame" for row in evidence) < 3:
+                if duration >= 1000 and len(anchors) < 3:
                     missing.append("OWN_VIDEO_FRAMES_INSUFFICIENT")
+                if support is not None and format_support is None:
+                    try:
+                        # 非锚点纳入同一分析清单，让模型与报告可以引用已验证的帧。
+                        format_support = _save(
+                            media,
+                            "frame",
+                            ("frame", "format_support"),
+                            start=support.time_ms,
+                            data=support.image,
+                            storage=storage,
+                        )
+                        evidence.append(format_support)
+                        images[format_support.evidence_id] = support.image
+                    except StorageBackendUnavailable:
+                        pass
+                if format_receipts and format_support is None:
+                    missing.append("PEER_FORMAT_FRAME_UNAVAILABLE")
                 if route == "keyframe" or (route in {"visual", "mixed"} and not visual_only):
                     try:
                         cuts = read_scene_times(path, tracks)
@@ -876,6 +951,7 @@ def analyze_work(
         confidence,
         duration,
         reviewed,
+        format_support,
     )
 
 

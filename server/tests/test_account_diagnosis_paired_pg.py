@@ -3,6 +3,8 @@
 # pytest fixtures are imported by parameter name.
 # ruff: noqa: F401, F811
 import hashlib
+import re
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -10,7 +12,7 @@ import psycopg
 import pytest
 from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals
 from psycopg.types.json import Jsonb
-from test_account_diagnosis_media_analysis import _model, storage, videos
+from test_account_diagnosis_media_analysis import _ffmpeg, _model, storage, videos
 from test_account_diagnosis_pg import _FakeClient
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
 from test_account_diagnosis_source import _BENCHMARK_PEERS, _GetTransport, _search_card
@@ -32,12 +34,14 @@ from app.account_diagnosis_contract import (
     prepare_report_snapshot,
 )
 from app.account_diagnosis_job import PHASES, bind_canonical_account, finish_task
+from app.account_diagnosis_media import video_input
 from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
 from app.account_diagnosis_profile_publication import CollectedSegment
 from app.account_diagnosis_relative_metrics import RULE_VERSION, RelativeWork, WorkId
 from app.db_portable import BusinessConnection
 from app.generation_worker import run_pg_worker_once
+from app.media_tools import resolve_media_binary
 from app.viral_tikhub import DouyinUserPost, DouyinUserPostPage, ViralSourceClient
 
 pytestmark = pytest.mark.pg
@@ -159,7 +163,7 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
                 if row.kind == "frame" and "middle" in row.covered_fields
             )
             ref = f"format-{key.canonical_video_id}"
-            format_frames[ref] = frame
+            format_frames[ref] = replace(frame, authorized_actor_id=actor_id)
             format_grants.append(grant(key, ref, ("format",), media=True, time_ms=frame.time_ms))
         segments = ()
         if mode != "public":
@@ -406,41 +410,190 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     )
 
 
+def _independent_png(source, output, *, index, actual_seconds):
+    args = [
+        resolve_media_binary("ffmpeg"),
+        "-nostdin",
+        "-v",
+        "info",
+        "-xerror",
+        "-copyts",
+        "-start_at_zero",
+        *video_input(source),
+        "-threads",
+        "2",
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-an",
+        "-sn",
+        "-filter_threads",
+        "1",
+        "-vf",
+        f"select='eq(n,{index})',scale='min(768,iw)':'min(768,ih)'"
+        ":force_original_aspect_ratio=decrease,setsar=1,showinfo",
+        "-frames:v",
+        "1",
+        "-fps_mode",
+        "passthrough",
+        "-pix_fmt",
+        "rgb24",
+        str(output),
+    ]
+    result = subprocess.run(args, capture_output=True, timeout=30, check=True)
+    assert re.search(rb"\bpts_time:" + re.escape(actual_seconds.encode()) + rb"\s", result.stderr)
+    print(next(line.decode() for line in result.stderr.splitlines() if b"pts_time:" in line))
+    print(
+        next(
+            line.decode() for line in result.stderr.splitlines() if b"config in time_base:" in line
+        )
+    )
+    return output.read_bytes()
+
+
 @pytest.mark.parametrize(
     "change",
-    ("replacement_source", "outside_duration", "other_frame", "other_work", "same_source_redecode"),
+    (
+        "same_source_1200",
+        "same_source_redecode",
+        "replacement_source",
+        "outside_duration",
+        "old_100s_replaced",
+        "new_source_reproof",
+        "other_frame",
+        "other_work",
+        "wrong_author",
+        "wrong_actor",
+        "wrong_task",
+        "wrong_report",
+        "wrong_png_bytes",
+        "missing_receipt",
+        "nearby_millisecond",
+        "fractional_millisecond",
+    ),
 )
 def test_paired_peer_format_requires_actual_supporting_frame(
-    client, route_state, diagnosis_principals, monkeypatch, storage, videos, change
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, change
 ):
     actors = diagnosis_principals
     actors.set_sub_scope(client, ["account_diagnosis"])
     paired_analysis, _, _ = _prepare_fixture("public", storage, videos, monkeypatch)
     receipt_ref = "format-201"
     target_receipts = []
+    actual_record = []
+    positive = change in {"same_source_1200", "same_source_redecode", "new_source_reproof"}
 
-    def collect(*args):
-        inputs = paired_analysis.collect(*args)
+    def receipt_from_video(receipt, source, *, index, seconds, declared_ms):
+        data = _independent_png(
+            source, source.with_suffix(".png"), index=index, actual_seconds=seconds
+        )
+        stored = storage.put_object(
+            f"pairing/share-{source.stem}.png", data, content_type="image/png"
+        )
+        assert storage.get_object(stored.key) == data and data.startswith(b"\x89PNG\r\n\x1a\n")
+        digest = hashlib.sha256(data).hexdigest()
+        print(f"captured declared_ms={declared_ms} png_bytes={len(data)} sha256={digest}")
+        return replace(
+            receipt,
+            evidence_id=f"fixture-frame-{source.stem}",
+            asset_key=stored.key,
+            time_ms=declared_ms,
+            content_sha256=digest,
+        )
+
+    def put_original(asset, key, content):
+        original = storage.put_object(key, content, content_type="video/mp4")
+        return replace(asset, storage_uri=original.uri, sha256=hashlib.sha256(content).hexdigest())
+
+    def collect(scope, actor_id, as_of):
+        assert actor_id == actors.sub_id and scope.owner_id == actors.wallet_owner_id
+        inputs = paired_analysis.collect(scope, actor_id, as_of)
         receipt = inputs.format_frames[receipt_ref]
         assert receipt.time_ms == 2700
         key = receipt.work_id
         media = dict(inputs.media)
-        grants = inputs.grants
-        if change == "replacement_source":
-            alternate = storage.put_object(
-                "pairing/replacement-source.mp4", videos["talking"], content_type="video/mp4"
+        if change in {"replacement_source", "old_100s_replaced", "new_source_reproof"}:
+            media[key] = put_original(
+                media[key], "pairing/replacement-source.mp4", videos["talking"]
             )
-            alternate_digest = hashlib.sha256(videos["talking"]).hexdigest()
-            assert alternate_digest != receipt.original_sha256
-            media[key] = replace(media[key], storage_uri=alternate.uri, sha256=alternate_digest)
+            assert media[key].sha256 != receipt.original_sha256
+            if change == "old_100s_replaced":
+                previous = tmp_path / "long-original.mp4"
+                _ffmpeg(
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=128x96:r=10:d=101",
+                    "-c:v",
+                    "mpeg4",
+                    str(previous),
+                )
+                old_asset = put_original(
+                    media[key], "pairing/long-original.mp4", previous.read_bytes()
+                )
+                receipt = receipt_from_video(
+                    replace(
+                        receipt,
+                        original_uri=old_asset.storage_uri,
+                        original_sha256=old_asset.sha256,
+                    ),
+                    previous,
+                    index=1000,
+                    seconds="100",
+                    declared_ms=100_000,
+                )
+            elif change == "new_source_reproof":
+                original = tmp_path / "replacement.mp4"
+                original.write_bytes(videos["talking"])
+                receipt = receipt_from_video(
+                    replace(
+                        receipt,
+                        original_uri=media[key].storage_uri,
+                        original_sha256=media[key].sha256,
+                    ),
+                    original,
+                    index=12,
+                    seconds="1.2",
+                    declared_ms=1200,
+                )
+        elif change in {"same_source_1200", "nearby_millisecond", "fractional_millisecond"}:
+            original = tmp_path / "silent.mp4"
+            original.write_bytes(videos["silent"])
+            actual_seconds = "1.2"
+            if change == "fractional_millisecond":
+                shifted = tmp_path / "shifted.mp4"
+                _ffmpeg(
+                    "-i",
+                    str(original),
+                    "-vf",
+                    "settb=1/10000,setpts=PTS+4*gt(N\\,0)",
+                    "-enc_time_base",
+                    "1:10000",
+                    "-video_track_timescale",
+                    "10000",
+                    "-fps_mode",
+                    "passthrough",
+                    "-c:v",
+                    "mpeg4",
+                    str(shifted),
+                )
+                media[key] = put_original(media[key], "pairing/shifted.mp4", shifted.read_bytes())
+                receipt = replace(
+                    receipt, original_uri=media[key].storage_uri, original_sha256=media[key].sha256
+                )
+                original = shifted
+                actual_seconds = "1.2004"
+            assert hashlib.sha256(original.read_bytes()).hexdigest() == receipt.original_sha256
+            receipt = receipt_from_video(
+                receipt,
+                original,
+                index=12,
+                seconds=actual_seconds,
+                declared_ms=1201 if change == "nearby_millisecond" else 1200,
+            )
         elif change == "outside_duration":
             receipt = replace(receipt, time_ms=100_000)
-            grants = tuple(
-                replace(grant, evidence=grant.evidence.model_copy(update={"timeMs": 100_000}))
-                if grant.evidence.evidenceId == receipt_ref
-                else grant
-                for grant in grants
-            )
         elif change == "other_frame":
             source = analyze_work(
                 key, scope=receipt.scope, media=media[key], storage=storage, visual_only=True
@@ -450,20 +603,41 @@ def test_paired_peer_format_requires_actual_supporting_frame(
             receipt = replace(receipt, content_sha256=opening.content_sha256)
         elif change == "other_work":
             receipt = replace(receipt, work_id=replace(key, canonical_video_id="204"))
-        else:
+        elif change == "wrong_author":
+            receipt = replace(
+                receipt, work_id=replace(key, canonical_account_id=_BENCHMARK_PEERS[0])
+            )
+        elif change == "wrong_actor":
+            receipt = replace(receipt, authorized_actor_id=actors.wallet_owner_id)
+        elif change == "wrong_task":
+            receipt = replace(receipt, scope=replace(scope, task_id="other-task"))
+        elif change == "wrong_report":
+            receipt = replace(receipt, scope=replace(scope, report_id="other-report"))
+        elif change == "wrong_png_bytes":
+            data = storage.get_object(receipt.asset_key)
+            corrupted = data[:-1] + bytes([data[-1] ^ 1])
+            storage.put_object(receipt.asset_key, corrupted, content_type="image/png")
+            assert storage.get_object(receipt.asset_key) == corrupted
+            print(f"receipt_key_png_sha256={hashlib.sha256(corrupted).hexdigest()}")
+        elif change == "same_source_redecode":
             frame = storage.get_object(receipt.asset_key)
             assert hashlib.sha256(frame).hexdigest() == receipt.content_sha256
             saved = storage.put_object(
                 "pairing/earlier-form-frame.png", frame, content_type="image/png"
             )
             receipt = replace(receipt, asset_key=saved.key, evidence_id="fixture-earlier-frame")
-        target_receipts.append(receipt)
-        return replace(
-            inputs,
-            grants=grants,
-            media=media,
-            format_frames={**inputs.format_frames, receipt_ref: receipt},
+        grants = tuple(
+            replace(grant, evidence=grant.evidence.model_copy(update={"timeMs": receipt.time_ms}))
+            if grant.evidence.evidenceId == receipt_ref
+            else grant
+            for grant in inputs.grants
         )
+        receipts = {**inputs.format_frames, receipt_ref: receipt}
+        if change == "missing_receipt":
+            del receipts[receipt_ref]
+        target_receipts.append(receipt)
+        print(f"authorized_original={media[key].sha256} receipt_original={receipt.original_sha256}")
+        return replace(inputs, grants=grants, media=media, format_frames=receipts)
 
     observed = []
     compare = paired.compare_benchmark_works
@@ -477,6 +651,13 @@ def test_paired_peer_format_requires_actual_supporting_frame(
         )
         receipt = target_receipts[0]
         selected = next((key for key in verified_formats if key.canonical_video_id == "201"), None)
+        baselines = [
+            (cohort.baseline.work_count, cohort.baseline.median, cohort.baseline.unavailable_reason)
+            for cohort in comparison.cohorts
+        ]
+        issues = [issue.reason for issue in comparison.issues]
+        print(f"{change}: baselines={baselines} issues={issues}")
+        assert (selected is not None) == positive
         if selected is not None:
             _, decoded = trusted_media[selected]
             record = next(
@@ -484,18 +665,32 @@ def test_paired_peer_format_requires_actual_supporting_frame(
                 for row in decoded.evidence
                 if row.evidence_id == verified_formats[selected].media_evidence_ref
             )
-            assert record.time_ms == receipt.time_ms == 2700
+            assert (
+                record.time_ms
+                == receipt.time_ms
+                == (2700 if change == "same_source_redecode" else 1200)
+            )
             assert (
                 record.asset_key != receipt.asset_key and record.evidence_id != receipt.evidence_id
             )
-            assert (
-                hashlib.sha256(storage.get_object(record.asset_key)).hexdigest()
-                == receipt.content_sha256
+            png = storage.get_object(record.asset_key)
+            assert png == storage.get_object(receipt.asset_key)
+            assert hashlib.sha256(png).hexdigest() == receipt.content_sha256
+            actual_record.append(record)
+            assert any(
+                cohort.baseline.median == pytest.approx(0.3) for cohort in comparison.cohorts
+            )
+            print(
+                f"decoded time_ms={record.time_ms} png_bytes={len(png)} "
+                f"sha256={record.content_sha256}"
             )
         else:
             assert any(
                 issue.id.canonical_video_id == "201" and issue.reason == "unknown_content_form"
                 for issue in comparison.issues
+            )
+            assert baselines and all(
+                count == 4 and reason == "insufficient_works" for count, _, reason in baselines
             )
         observed.append(
             (
@@ -518,11 +713,44 @@ def test_paired_peer_format_requires_actual_supporting_frame(
         )
         == 1
     )
-    task = client.get(f"{V2}/tasks/{response.json()['taskId']}", headers=actors.sub_headers)
+    submitted = response.json()
+    task = client.get(f"{V2}/tasks/{submitted['taskId']}", headers=actors.sub_headers)
     assert task.status_code == 200 and task.json()["status"] == "PARTIAL"
     assert task.json()["billedCredits"] == 0
-    assert observed == ([(5, 5, True)] if change == "same_source_redecode" else [(4, 0, False)])
-    print(f"{change}: measured/comparable/target={observed}; billed=0")
+    assert observed == ([(5, 5, True)] if positive else [(4, 0, False)])
+    path = f"{V2}/reports/{submitted['reportId']}"
+    authorized = client.get(path, headers=actors.sub_headers)
+    forbidden = client.get(path, headers=actors.outsider_headers)
+    assert (authorized.status_code, forbidden.status_code) == (200, 404)
+    payload = authorized.json()
+    report = payload["report"]
+    assert payload["snapshotVersion"] == 2 and report["completeness"] == "partial"
+    references = report["modules"]["referenceWorks"]["data"]
+    if positive:
+        (reference,) = references
+        assert reference["canonicalVideoId"] == "201"
+        assert reference["performance"]["sampleSize"] == 5
+        assert reference["performance"]["median"] == pytest.approx(0.3)
+        (verified,) = actual_record
+        wire = f"{path}/evidence/{verified.evidence_id}?snapshotVersion=2"
+        accepted = client.get(wire, headers=actors.sub_headers)
+        denied = client.get(wire, headers=actors.outsider_headers)
+        assert (accepted.status_code, denied.status_code) == (200, 404)
+        assert accepted.json()["evidence"]["timeMs"] == verified.time_ms
+        print(
+            f"evidence_http={accepted.status_code}/{denied.status_code} time_ms={verified.time_ms}"
+        )
+    else:
+        assert references is None
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in effects.snapshots] == [1, 2]
+    print(
+        f"{change}: measured/comparable/target={observed} reports=partial/v2 "
+        f"report_http={authorized.status_code}/{forbidden.status_code} billed=0 "
+        f"wallet={effects.wallet} ledger={[row[0] for row in effects.ledger]}"
+    )
 
 
 def test_paired_publication_rejects_wrong_scope_work_and_segment_atomically(

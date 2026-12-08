@@ -73,6 +73,7 @@ _PARTIAL = "ACCOUNT_DIAGNOSIS_CORE_STAGES_INCOMPLETE"
 _INVALID_SEGMENTS = "ACCOUNT_DIAGNOSIS_SEGMENT_KEY_INVALID"
 _RECOVERY_EVIDENCE_MISSING = "ACCOUNT_DIAGNOSIS_OWN_RECOVERY_EVIDENCE_UNAVAILABLE"
 _RECOVERY_LATER_STAGES_MISSING = "ACCOUNT_DIAGNOSIS_LATER_STAGES_NOT_RECOVERED"
+_MAX_FORMAT_RECEIPTS_PER_WORK = 8
 
 
 class _OwnAnalysisRecovery(DiagnosisModel):
@@ -98,7 +99,7 @@ class PairingInputs:
     media: Mapping[WorkId, AuthorizedMedia] = field(default_factory=dict)
     model: MediaModel | None = None
     transcribe: Transcribe | None = None
-    # 采集端以形式 Grant 的引用索引原始支撑帧，原片定位与摘要仅在服务端使用。
+    # 采集端须以实际发起者当时的授权取证，以形式 Grant 的引用索引私有原始支撑帧。
     format_frames: Mapping[str, Evidence] = field(default_factory=dict)
 
 
@@ -230,22 +231,24 @@ def _media_grant(scope: EvidenceScope, record: Evidence) -> DiagnosisEvidenceGra
     return _grant(scope, DiagnosisEvidence.model_validate(record.contract_record()))
 
 
-def _supporting_format_frame(
+def _format_receipts(
     refs: Sequence[str],
     grants: Mapping[str, DiagnosisEvidenceGrant],
     format_frames: Mapping[str, Evidence],
     asset: AuthorizedMedia,
-    analysis: WorkAnalysis,
-) -> Evidence | None:
-    if analysis.duration_ms is None:
-        return None
+    actor_id: str,
+) -> tuple[Evidence, ...]:
+    matching = []
     for ref in refs:
         receipt = format_frames.get(ref)
         grant = grants[ref].evidence
         if (
             receipt is None
+            or receipt.authorized_actor_id != actor_id
             or grant.source != "media"
+            or grant.status != "available"
             or "format" not in grant.coveredFields
+            or _evidence_id(grant) != asset.work_id
             or receipt.scope != asset.scope
             or receipt.work_id != asset.work_id
             or receipt.kind != "frame"
@@ -258,22 +261,18 @@ def _supporting_format_frame(
             or receipt.time_ms != grant.timeMs
             or receipt.end_time_ms is not None
             or grant.endTimeMs is not None
-            or not 0 <= receipt.time_ms < analysis.duration_ms
+            or receipt.time_ms < 0
+            # 存储引用定位授权原件，原件摘要同时固定该对象的内容版本。
             or receipt.original_uri != asset.storage_uri
             or receipt.original_sha256 != asset.sha256
+            or not receipt.asset_key
             or not receipt.content_sha256
         ):
             continue
-        # 重解码的资产键可变化；实际帧时点和字节摘要必须与原支撑帧一致。
-        for frame in analysis.evidence:
-            if (
-                frame.kind == "frame"
-                and frame.status == "available"
-                and frame.time_ms == receipt.time_ms
-                and frame.content_sha256 == receipt.content_sha256
-            ):
-                return frame
-    return None
+        matching.append(receipt)
+        if len(matching) == _MAX_FORMAT_RECEIPTS_PER_WORK:
+            break
+    return tuple(matching)
 
 
 def _group_data(baseline: ComparableMedian, window_days: int) -> dict[str, Any]:
@@ -722,14 +721,15 @@ class PairedDiagnosis:
             work_id = WorkId("douyin", candidate.canonical_account_id, candidate.canonical_video_id)
             entry = profiles.get(work_id)
             asset = inputs.media.get(work_id)
-            if entry is None or asset is None:
+            if entry is None or asset is None or asset.kind != "video":
                 continue
             labels = classify_work(entry).formats
-            if (
-                len(labels) != 1
-                or labels[0].value is None
-                or not any(ref in inputs.format_frames for ref in labels[0].evidence_refs)
-            ):
+            if len(labels) != 1 or labels[0].value is None:
+                continue
+            receipts = _format_receipts(
+                labels[0].evidence_refs, grants, inputs.format_frames, asset, lease.actor_id
+            )
+            if not receipts:
                 continue
             # 先读取授权原片确认帧归属，再比较；入选报告复用这一份原始分析。
             analysis = analyze_work(
@@ -741,10 +741,9 @@ class PairedDiagnosis:
                 model=inputs.model,
                 transcribe=inputs.transcribe,
                 visual_only=True,
+                format_receipts=receipts,
             )
-            frame = _supporting_format_frame(
-                labels[0].evidence_refs, grants, inputs.format_frames, asset, analysis
-            )
+            frame = analysis.format_support
             if frame is not None:
                 trusted_media[work_id] = (asset, analysis)
                 formats[work_id] = BenchmarkFormatEvidence(

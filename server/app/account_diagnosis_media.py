@@ -131,7 +131,13 @@ def probe_video(path: Path) -> VideoTracks:
 
 
 def _sample_frames(
-    path: Path, tracks: VideoTracks, *, select: str, limit: int, prefix: str
+    path: Path,
+    tracks: VideoTracks,
+    *,
+    select: str,
+    limit: int,
+    prefix: str,
+    exact_times_ms: frozenset[int] | None = None,
 ) -> tuple[tuple[int, bytes], ...]:
     _, trace = _tool(
         "ffmpeg",
@@ -170,16 +176,52 @@ def _sample_frames(
         ],
     )
     captured = []
-    for index, number in re.findall(
-        rb"\bn:\s*(\d+)\s+pts:\s*-?\d+\s+pts_time:\s*([\d.eE+-]+)", trace
+    time_bases: list[tuple[bytes, bytes]] = []
+    if exact_times_ms is not None:
+        # 只消费解码过滤器的输出。重建过滤链后帧序号和时基可能改写，无法稳定对照 PNG。
+        trace = b"\n".join(
+            re.findall(rb"(?m)^\[Parsed_showinfo_\d+ @ [^\]\r\n]+\] ([^\r\n]*)", trace)
+        )
+        time_bases = re.findall(rb"^config in time_base: ([1-9]\d*)/([1-9]\d*)", trace, re.M)
+        if len(time_bases) != 1:
+            return ()
+    for index, pts, number in re.findall(
+        rb"\bn:\s*(\d+)\s+pts:\s*(-?\d+)\s+pts_time:\s*([\d.eE+-]+)", trace
     ):
-        timestamp = _ms(number.decode("ascii"))
+        if exact_times_ms is None:
+            timestamp = _ms(number.decode("ascii"))
+        else:
+            # select 只定位候选。原生整数 PTS 与实际时基须精确等于收据毫秒。
+            numerator, denominator = time_bases[0]
+            timestamp, remainder = divmod(int(pts) * int(numerator) * 1000, int(denominator))
+            if remainder or timestamp not in exact_times_ms:
+                continue
         if timestamp is None or not 0 <= timestamp < tracks.duration_ms:
             continue
         image = path.parent / f"{prefix}-{int(index)}.png"
         if image.is_file():
             captured.append((timestamp, image.read_bytes()))
     return tuple(captured)
+
+
+def read_exact_frames(
+    path: Path, tracks: VideoTracks, times_ms: frozenset[int]
+) -> tuple[Frame, ...]:
+    times_ms = frozenset(time for time in times_ms if 0 <= time < tracks.duration_ms)
+    if not times_ms:
+        return ()
+    select = "+".join(f"eq(pts,round({time}/(1000*TB)))" for time in sorted(times_ms))
+    return tuple(
+        Frame("keyframe", time, image)
+        for time, image in _sample_frames(
+            path,
+            tracks,
+            select=select,
+            limit=len(times_ms),
+            prefix="format-frame",
+            exact_times_ms=times_ms,
+        )
+    )
 
 
 def read_frames(path: Path, tracks: VideoTracks) -> tuple[Frame, ...]:

@@ -883,6 +883,8 @@ def test_benchmark_media_round_trip_uses_ad06_authorized_frames(
             sort_keys=True,
         )
     )
+
+
 def _benchmark_trusted_media(formats):
     # 指标专项只用受控证据快照，实际解码回归单列在配对树。
     results = {}
