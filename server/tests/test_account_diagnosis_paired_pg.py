@@ -829,7 +829,9 @@ def test_paired_publication_rejects_wrong_scope_work_and_segment_atomically(
     print("伪造发布失败后保留 v1，重领后用已核验的自身阶段发布 v2，预留释放一次。")
 
 
-@pytest.mark.parametrize("failure", ("legacy", "foreign-actor", "missing-raw", "revoked"))
+@pytest.mark.parametrize(
+    "failure", ("legacy", "foreign-actor", "missing-raw", "promoted-pending", "revoked")
+)
 def test_paired_recovery_requires_complete_authorized_stage(
     client, route_state, diagnosis_principals, monkeypatch, storage, videos, failure
 ):
@@ -875,12 +877,23 @@ def test_paired_recovery_requires_complete_authorized_stage(
         ).fetchone()
         assert record is not None and record[:2] == ("succeeded", 4)
         checkpoint = record[2]
+        assert "pending_findings" not in checkpoint["ownAnalysisRecovery"]
         if failure == "legacy":
             checkpoint.pop("ownAnalysisRecovery")
         elif failure == "foreign-actor":
             checkpoint["ownAnalysisRecovery"]["scope"]["actor_id"] = actors.wallet_owner_id
         elif failure == "missing-raw":
             checkpoint["ownMetricEvidence"]["rawEvidence"].pop()
+        elif failure == "promoted-pending":
+            saved = checkpoint["ownAnalysisRecovery"]
+            evidence = next(row for row in saved["evidence"] if row["source"] == "media")
+            saved["pending_findings"] = [
+                {
+                    "text": "未经独立证实的口播",
+                    "kind": "confirmed",
+                    "evidenceRefs": [evidence["evidenceId"]],
+                }
+            ]
         raw.execute(
             "UPDATE account_diagnosis_job_phases SET checkpoint=%s "
             "WHERE task_id=%s AND position=%s",

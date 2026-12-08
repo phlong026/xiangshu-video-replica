@@ -695,7 +695,11 @@ class PairedDiagnosis:
             evidence=[grants[ref].evidence for ref in sorted(own_refs - raw_refs)],
             pending_findings=pending_findings,
         )
-        checkpoint = {"ownAnalysisRecovery": recovery.model_dump(mode="json")}
+        checkpoint = {
+            "ownAnalysisRecovery": recovery.model_dump(
+                mode="json", exclude=None if pending_findings else {"pending_findings"}
+            )
+        }
         if proof is not None:
             checkpoint["ownMetricEvidence"] = {
                 "provenance": proof.model_dump(mode="json"),
