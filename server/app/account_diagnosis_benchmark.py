@@ -34,6 +34,8 @@ from app.viral_store import customer_accessible_viral_sql
 from app.viral_tikhub import (
     DOUYIN_PUBLISH_TIME,
     PLATFORM_DOUYIN,
+    SearchPhysicalAttempt,
+    SearchRequestBudget,
     ViralSourceClient,
     ViralSourceError,
     ViralSourceUnavailable,
@@ -41,10 +43,11 @@ from app.viral_tikhub import (
     account_diagnosis_client_from_settings,
     account_diagnosis_disabled,
     is_irrelevant_viral_video,
+    search_failure_reason,
     strip_highlight,
 )
 
-RULE_VERSION = "douyin-benchmark-v1"
+RULE_VERSION = "douyin-benchmark-v2"
 _VIDEO_ID = re.compile(r"[1-9][0-9]{0,31}")
 _ACCOUNT_ID = re.compile(r"[A-Za-z0-9_-]{20,120}")
 _INDUSTRY_TERMS = ("乡墅", "自建房", "农村建房", "回乡建房", "返乡建房", "乡村别墅", "农村别墅")
@@ -121,6 +124,7 @@ class BenchmarkConfig:
     pool_scan_limit: int = 180
     works_per_account: int = 3
     activity_days: int = 90
+    search_observation_limit: int = 120
 
     def __post_init__(self) -> None:
         if not (
@@ -131,6 +135,7 @@ class BenchmarkConfig:
             and 1 <= self.pool_scan_limit <= 500
             and 1 <= self.works_per_account <= 100
             and 1 <= self.activity_days <= 180
+            and 0 <= self.search_observation_limit <= 500
         ):
             raise ValueError("同行发现配置超出允许范围。")
 
@@ -222,10 +227,18 @@ class CapturedWork:
 @dataclass(frozen=True)
 class SearchAttempt:
     keyword: str
-    status: Literal["succeeded", "failed", "skipped"]
+    status: Literal["succeeded", "partial", "failed", "skipped"]
     work_rows: int
     reason: str | None = None
     more_available: bool | None = None
+    physical_attempts: tuple[SearchPhysicalAttempt, ...] = ()
+    retained_rows: int = 0
+    invalid_work_rows: int = 0
+    capture_limited: bool = False
+
+    @property
+    def physical_requests(self) -> int:
+        return len(self.physical_attempts)
 
 
 @dataclass(frozen=True)
@@ -243,6 +256,10 @@ class BenchmarkCollection:
     pool_status: Literal["read", "empty", "no_keywords"]
     pool_scan_truncated: bool
     rule_version: str = RULE_VERSION
+
+    @property
+    def physical_search_requests(self) -> int:
+        return sum(attempt.physical_requests for attempt in self.search_attempts)
 
 
 def _number(value: object) -> int | None:
@@ -341,6 +358,73 @@ def _read_pool(
     return tuple(facts), len(rows) > limit
 
 
+def _search_keywords(
+    client: ViralSourceClient,
+    plan: QueryPlan,
+    config: BenchmarkConfig,
+    captured_at: datetime,
+) -> tuple[list[CapturedWork], list[SearchAttempt]]:
+    works: list[CapturedWork] = []
+    attempts: list[SearchAttempt] = []
+    budget = SearchRequestBudget(config.search_request_limit)
+    for keyword in plan.keywords:
+        capture_remaining = config.search_observation_limit - len(works)
+        if capture_remaining == 0 or budget.remaining == 0:
+            skipped_reason = (
+                "search_capture_limit" if capture_remaining == 0 else "search_budget_exhausted"
+            )
+            attempts.append(SearchAttempt(keyword, "skipped", 0, skipped_reason))
+            continue
+        used_before = budget.used
+        try:
+            page = client.douyin_search_page(
+                keyword=keyword,
+                publish_time=DOUYIN_PUBLISH_TIME["half_year"],
+                include_diagnosis_facts=True,
+                search_budget=budget,
+            )
+        except (ViralSourceError, TimeoutError) as exc:
+            attempts.append(
+                SearchAttempt(
+                    keyword,
+                    "failed",
+                    0,
+                    search_failure_reason(exc),
+                    physical_attempts=tuple(budget.attempts[used_before:]),
+                )
+            )
+            continue
+        retained = page.videos[:capture_remaining]
+        works.extend(
+            _capture(video, source=CaptureSource.SEARCH, as_of=captured_at, keyword=keyword)
+            for video in retained
+        )
+        limited = len(retained) < len(page.videos)
+        status: Literal["succeeded", "partial", "failed"] = "succeeded"
+        reason: str | None = None
+        if page.invalid_work_rows:
+            reason = "search_unparseable_work_rows"
+            status = "partial" if retained else "failed"
+        elif limited:
+            status, reason = "partial", "search_capture_limit"
+        elif not page.videos:
+            reason = "search_empty_page"
+        attempts.append(
+            SearchAttempt(
+                keyword,
+                status,
+                len(page.videos),
+                reason,
+                page.has_more,
+                tuple(budget.attempts[used_before:]),
+                len(retained),
+                page.invalid_work_rows,
+                limited,
+            )
+        )
+    return works, attempts
+
+
 def collect_benchmark_inputs(
     conn: BusinessConnection,
     *,
@@ -369,6 +453,8 @@ def collect_benchmark_inputs(
         search_status, search_reason = "no_keywords", "profile_keywords_unavailable"
     elif not config.search_request_limit:
         search_status, search_reason = "disabled", "search_budget_exhausted"
+    elif not config.search_observation_limit:
+        search_status, search_reason = "disabled", "search_capture_limit"
     else:
         search_status = "unavailable"
         try:
@@ -379,34 +465,11 @@ def collect_benchmark_inputs(
     works: list[CapturedWork] = []
     attempts: list[SearchAttempt] = []
     if client is not None:
-        for index, keyword in enumerate(plan.keywords):
-            if index >= config.search_request_limit:
-                attempts.append(SearchAttempt(keyword, "skipped", 0, "search_budget_exhausted"))
-                continue
-            try:
-                page = client.douyin_search_page(
-                    keyword=keyword,
-                    publish_time=DOUYIN_PUBLISH_TIME["half_year"],
-                    include_diagnosis_facts=True,
-                )
-            except TimeoutError:
-                attempts.append(SearchAttempt(keyword, "failed", 0, "search_timeout"))
-            except ViralSourceError:
-                attempts.append(SearchAttempt(keyword, "failed", 0, "search_request_failed"))
-            else:
-                attempts.append(
-                    SearchAttempt(
-                        keyword, "succeeded", len(page.videos), more_available=page.has_more
-                    )
-                )
-                works.extend(
-                    _capture(video, source=CaptureSource.SEARCH, as_of=captured_at, keyword=keyword)
-                    for video in page.videos
-                )
+        works, attempts = _search_keywords(client, plan, config, captured_at)
         statuses = {attempt.status for attempt in attempts}
         if statuses == {"succeeded"}:
             search_status = "available"
-        elif "succeeded" in statuses:
+        elif statuses & {"succeeded", "partial"}:
             search_status, search_reason = "partial", "search_incomplete"
         else:
             search_reason = "search_requests_failed"
@@ -450,6 +513,7 @@ class BenchmarkCandidate:
 class RejectedObservation:
     evidence_ref: str
     reason: str
+    identity_issue: str | None = None
 
 
 @dataclass(frozen=True)
@@ -463,6 +527,17 @@ class BenchmarkAccount:
 
 
 @dataclass(frozen=True)
+class SourceCoverage:
+    source: CaptureSource
+    captured_rows: int
+    eligible_works: int
+    eligible_accounts: int
+    shortlisted_works: int
+    shortlisted_accounts: int
+    shortfall_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class BenchmarkShortlist:
     candidates: tuple[BenchmarkCandidate, ...]
     accounts: tuple[BenchmarkAccount, ...]
@@ -471,6 +546,7 @@ class BenchmarkShortlist:
     works_target: int
     accounts_target: int
     missing_reasons: tuple[str, ...]
+    source_coverage: tuple[SourceCoverage, ...]
 
     @property
     def works_found(self) -> int:
@@ -488,11 +564,6 @@ def _match(work: CapturedWork, collection: BenchmarkCollection) -> BenchmarkCand
         return "different_platform"
     if video_id is None:
         return "invalid_video_id"
-    if (
-        work.canonical_account_id == collection.scope.target_account_id
-        or video_id in plan.own_video_ids
-    ):
-        return "own_work"
     text = " ".join((work.title, *work.tags))
     if is_irrelevant_viral_video(text) or any(term in text for term in _IRRELEVANT_TERMS):
         return "irrelevant_content"
@@ -567,22 +638,130 @@ def _size_band(
     return "other"
 
 
+def _interactions(work: CapturedWork) -> tuple[int | None, ...]:
+    return work.likes, work.comments, work.collects, work.shares
+
+
+def _observation_key(
+    item: BenchmarkCandidate, work: CapturedWork
+) -> tuple[bool, bool, bool, int, bool, datetime, str, str, str, str]:
+    interactions = _interactions(work)
+    complete = None not in interactions
+    playable = bool(work.play_count and work.play_definition)
+    return (
+        work.canonical_account_id is not None,
+        complete and work.follower_count is not None,
+        complete and playable,
+        sum(count is not None for count in interactions),
+        work.follower_count is not None,
+        work.captured_at,
+        work.source,
+        work.keyword or "",
+        work.title,
+        item.primary_ref,
+    )
+
+
+def _conflicting_observations(works: list[CapturedWork]) -> bool:
+    measurements = [
+        (
+            work.published_at,
+            work.follower_count,
+            *_interactions(work),
+            work.play_count,
+            work.play_definition,
+        )
+        for work in works
+    ]
+    return any(len(set(values) - {None}) > 1 for values in zip(*measurements))
+
+
+def _source_coverage(
+    collection: BenchmarkCollection,
+    eligible: list[BenchmarkCandidate],
+    candidates: list[BenchmarkCandidate],
+    rejections: list[RejectedObservation],
+) -> tuple[SourceCoverage, ...]:
+    output = []
+    for source in CaptureSource:
+        observed_refs = {work.evidence_ref for work in collection.works if work.source == source}
+        matched = [item for item in eligible if source in item.sources]
+        selected = [item for item in candidates if source in item.sources]
+        shortlisted_ids = {item.canonical_video_id for item in selected}
+        selected_refs = {ref for item in selected for ref in item.evidence_refs}
+        reasons = {
+            entry.reason
+            for entry in rejections
+            if entry.evidence_ref in observed_refs and entry.evidence_ref not in selected_refs
+        }
+        # 限额拦下的是未采集的行，不能将其当作业务拒绝或已浏览过的作品。
+        if source == CaptureSource.SEARCH:
+            reasons.update(
+                attempt.reason
+                for attempt in collection.search_attempts
+                if attempt.reason is not None and attempt.reason != "search_empty_page"
+            )
+            if any(attempt.capture_limited for attempt in collection.search_attempts):
+                reasons.add("search_capture_limit")
+            if collection.search_reason:
+                reasons.add(collection.search_reason)
+            if any(attempt.reason == "search_empty_page" for attempt in collection.search_attempts):
+                reasons.add("search_empty_page")
+            if any(attempt.more_available for attempt in collection.search_attempts):
+                reasons.add("first_page_only")
+        elif collection.pool_scan_truncated:
+            reasons.add("library_scan_limited")
+        output.append(
+            SourceCoverage(
+                source,
+                len(observed_refs),
+                len({item.canonical_video_id for item in matched}),
+                len({item.canonical_account_id for item in matched if item.canonical_account_id}),
+                len(shortlisted_ids),
+                len({item.canonical_account_id for item in selected if item.canonical_account_id}),
+                tuple(sorted(reasons)),
+            )
+        )
+    return tuple(output)
+
+
 def screen_benchmark_candidates(
     collection: BenchmarkCollection, *, target_follower_count: int | None = None
 ) -> BenchmarkShortlist:
     """结构化粗筛按业务依据和多样性取样，热度与媒体精筛由后续阶段负责。"""
     groups: dict[str, list[BenchmarkCandidate]] = defaultdict(list)
-    observed_accounts: dict[str, set[str]] = defaultdict(set)
+    observed_accounts: dict[tuple[str, str], set[str]] = defaultdict(set)
     rejections: list[RejectedObservation] = []
     facts = {fact.evidence_ref: fact for fact in collection.works}
     for work in collection.works:
+        if work.canonical_video_id and work.canonical_account_id:
+            observed_accounts[work.platform, work.canonical_video_id].add(work.canonical_account_id)
+    for work in sorted(collection.works, key=lambda entry: entry.evidence_ref):
+        if work.platform == PLATFORM_DOUYIN and work.canonical_video_id is not None:
+            owners = observed_accounts[work.platform, work.canonical_video_id]
+            conflict = len(owners) > 1
+            if collection.scope.target_account_id in owners or (
+                work.canonical_video_id in collection.plan.own_video_ids
+            ):
+                issue = (
+                    "conflicting_account_id"
+                    if conflict
+                    else "unknown_account_id"
+                    if work.canonical_account_id is None
+                    else None
+                )
+                rejections.append(RejectedObservation(work.evidence_ref, "own_work", issue))
+                continue
+            if conflict:
+                rejections.append(
+                    RejectedObservation(
+                        work.evidence_ref,
+                        "conflicting_account_id",
+                        "unknown_account_id" if work.canonical_account_id is None else None,
+                    )
+                )
+                continue
         match = _match(work, collection)
-        if (
-            work.platform == PLATFORM_DOUYIN
-            and work.canonical_video_id
-            and work.canonical_account_id
-        ):
-            observed_accounts[work.canonical_video_id].add(work.canonical_account_id)
         if isinstance(match, str):
             rejections.append(RejectedObservation(work.evidence_ref, match))
         else:
@@ -603,14 +782,11 @@ def screen_benchmark_candidates(
         )
 
     unique = []
-    for video_id, group in groups.items():
-        if len(observed_accounts[video_id]) > 1:
-            rejections.extend(
-                RejectedObservation(item.primary_ref, "conflicting_account_id") for item in group
-            )
-            continue
-        ordered = sorted(group, key=priority, reverse=True)
-        primary = next((item for item in ordered if item.canonical_account_id), ordered[0])
+    for group in groups.values():
+        ordered = sorted(
+            group, key=lambda item: _observation_key(item, facts[item.primary_ref]), reverse=True
+        )
+        primary = ordered[0]
         # 无法确认作者的副本不能作为已确认账号的证据引用。
         same_identity = [
             item for item in ordered if item.canonical_account_id == primary.canonical_account_id
@@ -625,10 +801,21 @@ def screen_benchmark_candidates(
                 hit_keywords=tuple(
                     dict.fromkeys(word for item in same_identity for word in item.hit_keywords)
                 ),
+                comparability_gaps=(
+                    (*primary.comparability_gaps, "conflicting_observations")
+                    if _conflicting_observations(
+                        [facts[item.primary_ref] for item in same_identity]
+                    )
+                    else primary.comparability_gaps
+                ),
             )
         )
         rejections.extend(
-            RejectedObservation(item.primary_ref, "duplicate_work")
+            RejectedObservation(
+                item.primary_ref,
+                "duplicate_work",
+                "unknown_account_id" if item.canonical_account_id is None else None,
+            )
             for item in ordered
             if item != primary
         )
@@ -647,9 +834,13 @@ def screen_benchmark_candidates(
                 continue
             item = account_works[rank]
             if rank >= collection.config.works_per_account:
-                rejections.append(RejectedObservation(item.primary_ref, "account_work_limit"))
+                rejections.extend(
+                    RejectedObservation(ref, "account_work_limit") for ref in item.evidence_refs
+                )
             elif len(candidates) >= collection.config.candidate_limit:
-                rejections.append(RejectedObservation(item.primary_ref, "candidate_limit"))
+                rejections.extend(
+                    RejectedObservation(ref, "candidate_limit") for ref in item.evidence_refs
+                )
             else:
                 candidates.append(item)
 
@@ -685,11 +876,19 @@ def screen_benchmark_candidates(
     reasons = []
     if collection.search_reason:
         reasons.append(collection.search_reason)
-    if collection.search_status in ("partial", "available") and CaptureSource.SEARCH not in sources:
+    coverage = _source_coverage(
+        collection, [item for group in groups.values() for item in group], candidates, rejections
+    )
+    external, *library = coverage
+    if (
+        collection.search_status in ("partial", "available")
+        and not external.eligible_works
+        and "search_capture_limit" not in external.shortfall_reasons
+    ):
         reasons.append("no_eligible_external_works")
     if collection.pool_scan_truncated:
         reasons.append("library_scan_limited")
-    if collection.pool_status != "no_keywords" and not (sources - {CaptureSource.SEARCH}):
+    if collection.pool_status != "no_keywords" and not any(item.eligible_works for item in library):
         reasons.append("no_eligible_library_works")
     if len(candidates) < collection.config.candidate_limit:
         reasons.append("insufficient_eligible_works")
@@ -705,6 +904,7 @@ def screen_benchmark_candidates(
         collection.config.candidate_limit,
         collection.config.account_target,
         tuple(reasons),
+        coverage,
     )
 
 
@@ -742,31 +942,88 @@ def discover_benchmarks(
     )
 
 
+@dataclass(frozen=True)
+class BenchmarkFormatEvidence:
+    """形式由同一任务的媒体采集侧确认，并绑定同行候选使用的那条观察。"""
+
+    scope: BenchmarkScope
+    work_id: WorkId
+    observation_ref: str
+    media_evidence_ref: str
+    work_format: WorkFormat
+
+
+@dataclass(frozen=True)
+class ComparisonCoverage:
+    measured_works: int
+    measured_accounts: int
+    comparable_works: int
+    comparable_accounts: int
+    shortfall_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BenchmarkComparison(PeerComparison):
+    coverage: ComparisonCoverage
+    coverage_by_source: Mapping[CaptureSource, ComparisonCoverage]
+    excluded_observations: tuple[RejectedObservation, ...]
+
+
+def _comparison_coverage(
+    measured: set[WorkId], comparable: set[WorkId], reasons: set[str]
+) -> ComparisonCoverage:
+    return ComparisonCoverage(
+        len(measured),
+        len({(work.platform, work.canonical_account_id) for work in measured}),
+        len(comparable),
+        len({(work.platform, work.canonical_account_id) for work in comparable}),
+        tuple(sorted(reasons)),
+    )
+
+
 def compare_benchmark_works(
     discovery: BenchmarkDiscovery,
     *,
-    verified_formats: Mapping[WorkId, WorkFormat],
+    verified_formats: Mapping[WorkId, BenchmarkFormatEvidence],
     window_days: Literal[30, 90] = 30,
-) -> PeerComparison:
-    """仅使用已采集候选及同一 WorkId 的证据确认形式，直接保留 AD-05 的分桶和缺口。"""
+) -> BenchmarkComparison:
+    """以采集侧独立证据确认形式，保留 AD-05 的分桶、缺口与可用基准覆盖。"""
     facts = {fact.evidence_ref: fact for fact in discovery.collection.works}
     works = []
+    sources: dict[WorkId, CaptureSource] = {}
+    excluded = []
     for item in discovery.shortlist.candidates:
-        if item.canonical_account_id is None:
-            continue
         fact = facts.get(item.primary_ref)
-        work_id = WorkId(PLATFORM_DOUYIN, item.canonical_account_id, item.canonical_video_id)
         if fact is None or (fact.platform, fact.canonical_account_id, fact.canonical_video_id) != (
-            work_id.platform,
-            work_id.canonical_account_id,
-            work_id.canonical_video_id,
+            PLATFORM_DOUYIN,
+            item.canonical_account_id,
+            item.canonical_video_id,
         ):
             raise ValueError("同行候选缺少匹配的采集证据。")
+        if item.canonical_account_id is None:
+            excluded.append(RejectedObservation(item.primary_ref, "unknown_account_id"))
+            continue
+        work_id = WorkId(PLATFORM_DOUYIN, item.canonical_account_id, item.canonical_video_id)
+        if "conflicting_observations" in item.comparability_gaps:
+            excluded.append(RejectedObservation(item.primary_ref, "conflicting_observations"))
+            continue
+        form = verified_formats.get(work_id)
+        format_matches = (
+            form is not None
+            and form.scope == discovery.collection.scope
+            and form.work_id == work_id
+            and form.observation_ref == fact.evidence_ref
+            and bool(form.media_evidence_ref.strip())
+            and form.media_evidence_ref != fact.evidence_ref
+        )
+        if form is not None and not format_matches:
+            excluded.append(RejectedObservation(item.primary_ref, "format_evidence_mismatch"))
+        sources[work_id] = fact.source
         works.append(
             RelativeWork(
                 id=work_id,
                 published_at=fact.published_at,
-                content_form=verified_formats.get(work_id),
+                content_form=form.work_format if form is not None and format_matches else None,
                 follower_count=fact.follower_count,
                 digg_count=fact.likes,
                 comment_count=fact.comments,
@@ -774,8 +1031,42 @@ def compare_benchmark_works(
                 share_count=fact.shares,
                 play_count=fact.play_count,
                 play_definition=fact.play_definition,
+                play_evidence_ref=fact.evidence_ref
+                if fact.play_count is not None and fact.play_definition is not None
+                else None,
             )
         )
-    return compare_peer_works(
+    comparison = compare_peer_works(
         works, as_of=discovery.collection.captured_at, window_days=window_days
+    )
+    measured = {entry.work.id for group in comparison.cohorts for entry in group.works}
+    comparable = {
+        entry.work.id
+        for group in comparison.cohorts
+        for entry in group.works
+        if entry.relative_index is not None
+    }
+    reasons: dict[CaptureSource, set[str]] = defaultdict(set)
+    for issue in comparison.issues:
+        reasons[sources[issue.id]].add(issue.reason)
+    for rejected in excluded:
+        reasons[facts[rejected.evidence_ref].source].add(rejected.reason)
+    for group in comparison.cohorts:
+        if group.baseline.unavailable_reason is not None:
+            for entry in group.works:
+                reasons[sources[entry.work.id]].add(group.baseline.unavailable_reason)
+    return BenchmarkComparison(
+        window_days=comparison.window_days,
+        cohorts=comparison.cohorts,
+        issues=comparison.issues,
+        coverage=_comparison_coverage(measured, comparable, set().union(*reasons.values())),
+        coverage_by_source={
+            source: _comparison_coverage(
+                {work for work in measured if sources[work] == source},
+                {work for work in comparable if sources[work] == source},
+                reasons[source],
+            )
+            for source in CaptureSource
+        },
+        excluded_observations=tuple(excluded),
     )

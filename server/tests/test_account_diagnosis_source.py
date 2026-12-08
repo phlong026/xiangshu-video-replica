@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+import gzip
 import json
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
+from urllib.error import HTTPError, URLError
 
 import psycopg
 import pytest
+from cryptography.fernet import Fernet
 from test_customer_registration import registration_dsn  # noqa: F401
 
+from app import viral_tikhub
 from app.account_diagnosis_benchmark import (
     BenchmarkConfig,
+    BenchmarkFormatEvidence,
     BenchmarkScope,
     CaptureSource,
     build_benchmark_queries,
@@ -28,7 +36,12 @@ from app.account_diagnosis_profile import (
     resolve_profile,
 )
 from app.account_diagnosis_relative_metrics import WorkId
+from app.auth import CurrentUser
+from app.control_routes import read_external_call_response
+from app.db_pg import DATABASE_URL_ENV, close_pg_pool
 from app.db_portable import BusinessConnection
+from app.external_calls import external_call_context, external_call_model
+from app.settings import SETTINGS_KEY_ENV, SettingsRepository
 from app.viral_tikhub import (
     DOUYIN_GENERAL_SEARCH_PATH,
     DOUYIN_USER_POSTS_PATH,
@@ -283,6 +296,9 @@ def test_benchmark_candidate_and_author_caps_preserve_distinct_account_coverage(
         "account_work_limit",
         "candidate_limit",
     }
+    coverage = result.shortlist.source_coverage[0]
+    assert (coverage.eligible_works, coverage.shortlisted_works) == (7, 3)
+    assert {"account_work_limit", "candidate_limit"} <= set(coverage.shortfall_reasons)
 
 
 @pytest.mark.pg
@@ -292,9 +308,12 @@ def test_benchmark_default_bounds_and_reports_more_than_five_candidate_accounts(
     cards = [_search_card(str(n), account=f"test_douyin_peer_{n:04d}") for n in range(601, 641)]
     transport = _configure_search(monkeypatch, cards)
     result = _benchmark_discover(benchmark_pg)
-    assert len(transport.requests) == 6
-    assert result.collection.search_status == "available"
-    assert len(result.collection.works) == 240
+    assert len(transport.requests) == result.collection.physical_search_requests == 3
+    assert result.collection.search_status == "partial"
+    assert len(result.collection.works) == 120
+    assert {entry.reason for entry in result.collection.search_attempts[3:]} == {
+        "search_capture_limit"
+    }
     assert result.shortlist.works_found == result.shortlist.works_target == 30
     assert (result.shortlist.accounts_found, result.shortlist.accounts_target) == (30, 5)
 
@@ -472,19 +491,18 @@ def test_benchmark_combination_calls_ad05_with_verified_formats_and_honest_denom
         52: WorkFormat.CASE_SHOWCASE,
         53: WorkFormat.FLOOR_PLAN_WALKTHROUGH,
     }
-    formats = {
-        WorkId("douyin", item.canonical_account_id, item.canonical_video_id): formats_by_range[
-            int(item.canonical_video_id) // 10
-        ]
-        for item in result.shortlist.candidates
-        if item.canonical_account_id
-    }
+    formats = _benchmark_formats(result, formats_by_range)
     # 错账号的同作品分类不能进入比较。
     wrong_identity = WorkId("douyin", _BENCHMARK_TARGET, "531")
-    del formats[WorkId("douyin", _BENCHMARK_PEERS[5], "531")]
-    compared = compare_benchmark_works(
-        result, verified_formats={**formats, wrong_identity: WorkFormat.STORY}
-    )
+    correct_identity = WorkId("douyin", _BENCHMARK_PEERS[5], "531")
+    formats[correct_identity] = replace(formats[correct_identity], work_id=wrong_identity)
+    compared = compare_benchmark_works(result, verified_formats=formats)
+    assert (compared.coverage.measured_works, compared.coverage.measured_accounts) == (17, 6)
+    assert (compared.coverage.comparable_works, compared.coverage.comparable_accounts) == (6, 2)
+    assert compared.coverage_by_source[CaptureSource.SEARCH] == compared.coverage
+    assert {issue.reason for issue in compared.excluded_observations} == {
+        "format_evidence_mismatch"
+    }
     groups = {
         (entry.baseline.content_form, entry.baseline.basis.kind): entry
         for entry in compared.cohorts
@@ -502,6 +520,9 @@ def test_benchmark_combination_calls_ad05_with_verified_formats_and_honest_denom
         0.02,
     )
     assert plays.baseline.basis.play_definition == "douyin_search_aweme_play_count_v1"
+    assert all(
+        work.work.play_evidence_ref == formats[work.work.id].observation_ref for work in plays.works
+    )
     assert talks.works[0].relative_index == 2
     assert plays.works[0].relative_index == 2
     for form, issue, count in (
@@ -523,6 +544,394 @@ def test_benchmark_combination_calls_ad05_with_verified_formats_and_honest_denom
     tampered = replace(result, shortlist=replace(result.shortlist, candidates=(bad,)))
     with pytest.raises(ValueError, match="匹配的采集证据"):
         compare_benchmark_works(tampered, verified_formats=formats)
+
+
+def _benchmark_formats(result, by_range=None):
+    records = {}
+    for candidate in result.shortlist.candidates:
+        if candidate.canonical_account_id is None:
+            continue
+        work_id = WorkId("douyin", candidate.canonical_account_id, candidate.canonical_video_id)
+        form = (
+            by_range[int(candidate.canonical_video_id) // 10]
+            if by_range
+            else WorkFormat.REAL_PERSON_TALKING
+        )
+        records[work_id] = BenchmarkFormatEvidence(
+            result.collection.scope, work_id, candidate.primary_ref, "fixture.media", form
+        )
+    return records
+
+
+@pytest.mark.pg
+@pytest.mark.parametrize("include_pool", [False, True])
+def test_benchmark_excludes_all_observations_when_any_row_proves_own_account(
+    benchmark_pg, monkeypatch, include_pool
+):
+    # 目标账号的行即使本身业务不相关也能证明归属。
+    cards = [_search_card("781", account=_BENCHMARK_TARGET, title="测试个人记录")]
+    cards.append(_search_card("781", account=None))
+    if include_pool:
+        _pool_work(benchmark_pg, "781", owner="fixture-user-a")
+        _pool_work(benchmark_pg, "900", public=True)
+    else:
+        cards.append(_search_card("781", account=_BENCHMARK_PEERS[2]))
+    _configure_search(monkeypatch, cards)
+    result = _benchmark_discover(benchmark_pg, config=BenchmarkConfig(search_request_limit=1))
+    assert not result.shortlist.candidates
+    assert len(result.shortlist.rejections) == (4 if include_pool else 3)
+    assert {item.reason for item in result.shortlist.rejections} == {"own_work"}
+    expected_issue = "unknown_account_id" if include_pool else "conflicting_account_id"
+    assert expected_issue in {item.identity_issue for item in result.shortlist.rejections}
+
+
+@pytest.mark.pg
+def test_benchmark_duplicate_playback_is_order_independent_and_never_splices_metrics(
+    benchmark_pg, monkeypatch
+):
+    cards = [
+        _search_card(str(index), account=_BENCHMARK_PEERS[index % 2]) for index in range(801, 806)
+    ]
+    cards.insert(0, _search_card("801", account=_BENCHMARK_PEERS[1], play_count=None))
+    cards.append(cards[-1])
+    _configure_search(monkeypatch, cards)
+    result = _benchmark_discover(benchmark_pg, config=BenchmarkConfig(search_request_limit=1))
+    reversed_collection = replace(result.collection, works=tuple(reversed(result.collection.works)))
+    assert (
+        screen_benchmark_candidates(reversed_collection, target_follower_count=10_000)
+        == result.shortlist
+    )
+    formats = _benchmark_formats(result)
+    compared = compare_benchmark_works(result, verified_formats=formats)
+    plays = next(
+        group for group in compared.cohorts if group.baseline.basis.kind == "interactions_per_play"
+    )
+    assert (
+        plays.baseline.work_count,
+        plays.baseline.account_count,
+        plays.baseline.unavailable_reason,
+    ) == (
+        5,
+        2,
+        None,
+    )
+    facts = {item.evidence_ref: item for item in result.collection.works}
+    assert all(entry.work.play_evidence_ref in facts for entry in plays.works)
+    item = next(
+        candidate
+        for candidate in result.shortlist.candidates
+        if candidate.canonical_video_id == "801"
+    )
+    assert facts[item.primary_ref].play_count == 100
+    wrong_ref = next(ref for ref in item.evidence_refs if ref != item.primary_ref)
+    key = WorkId("douyin", _BENCHMARK_PEERS[1], "801")
+    wrong_formats = {**formats, key: replace(formats[key], observation_ref=wrong_ref)}
+    assert (
+        compare_benchmark_works(result, verified_formats=wrong_formats).coverage.comparable_works
+        == 0
+    )
+    assert (
+        compare_benchmark_works(
+            result,
+            verified_formats={
+                **formats,
+                key: replace(formats[key], scope=_benchmark_scope("other")),
+            },
+        )
+        .excluded_observations[0]
+        .reason
+        == "format_evidence_mismatch"
+    )
+
+    replay = replace(formats[key], media_evidence_ref=formats[key].observation_ref)
+    replayed = compare_benchmark_works(result, verified_formats={**formats, key: replay})
+    assert replayed.excluded_observations[0].reason == "format_evidence_mismatch"
+
+    changed = replace(facts[wrong_ref], likes=123)
+    conflicting = replace(
+        result.collection,
+        works=tuple(changed if fact.evidence_ref == wrong_ref else fact for fact in facts.values()),
+    )
+    screened = screen_benchmark_candidates(conflicting, target_follower_count=10_000)
+    compared = compare_benchmark_works(
+        replace(result, collection=conflicting, shortlist=screened), verified_formats=formats
+    )
+    assert compared.coverage.comparable_works == 0
+    assert compared.coverage.measured_works == 4
+    assert compared.excluded_observations[0].reason == "conflicting_observations"
+
+    split_facts = {
+        **facts,
+        item.primary_ref: replace(facts[item.primary_ref], play_definition=None),
+        wrong_ref: replace(
+            facts[wrong_ref], play_definition=facts[item.primary_ref].play_definition
+        ),
+    }
+    split_collection = replace(result.collection, works=tuple(split_facts.values()))
+    split = replace(
+        result,
+        collection=split_collection,
+        shortlist=screen_benchmark_candidates(split_collection, target_follower_count=10_000),
+    )
+    split_comparison = compare_benchmark_works(split, verified_formats=_benchmark_formats(split))
+    split_plays = next(
+        group
+        for group in split_comparison.cohorts
+        if group.baseline.basis.kind == "interactions_per_play"
+    )
+    assert split_plays.baseline.work_count == 4
+    assert split_plays.baseline.unavailable_reason == "insufficient_works"
+    assert split_comparison.coverage.comparable_works == 5
+
+
+@pytest.mark.pg
+def test_benchmark_source_coverage_distinguishes_duplicate_and_play_only(benchmark_pg, monkeypatch):
+    _pool_work(benchmark_pg, "851", owner="fixture-user-a")
+    cards = [
+        _search_card("851", likes=None, other_metrics=None),
+        _search_card("852", account=_BENCHMARK_PEERS[1], other_metrics=None),
+    ]
+    _configure_search(monkeypatch, cards)
+    result = _benchmark_discover(benchmark_pg, config=BenchmarkConfig(search_request_limit=1))
+    assert (result.shortlist.works_found, result.shortlist.accounts_found) == (2, 2)
+    assert "no_eligible_library_works" not in result.shortlist.missing_reasons
+    source = {item.source: item for item in result.shortlist.source_coverage}
+    pool = source[CaptureSource.PRIVATE_POOL]
+    assert (pool.captured_rows, pool.eligible_works, pool.shortlisted_works) == (1, 1, 0)
+    assert pool.shortfall_reasons == ("duplicate_work",)
+    compared = compare_benchmark_works(result, verified_formats=_benchmark_formats(result))
+    assert compared.coverage.measured_works == compared.coverage.comparable_works == 0
+    assert compared.coverage.comparable_accounts == 0
+    assert {issue.reason for issue in compared.issues} == {"missing_interactions"}
+    assert compared.coverage_by_source[CaptureSource.SEARCH].shortfall_reasons == (
+        "missing_interactions",
+    )
+    assert compared.coverage_by_source[CaptureSource.PRIVATE_POOL].shortfall_reasons == ()
+
+
+@pytest.mark.pg
+def test_benchmark_capture_budget_counts_rejected_rows_and_preserves_pool_reserve(
+    benchmark_pg, monkeypatch
+):
+    _pool_work(benchmark_pg, "861", public=True)
+    cards = [_search_card(str(n), title="城市住宅") for n in range(901, 1202)]
+    transport = _configure_search(monkeypatch, cards)
+    result = _benchmark_discover(benchmark_pg, config=BenchmarkConfig(search_observation_limit=8))
+    assert len(transport.requests) == result.collection.physical_search_requests == 1
+    first, *skipped = result.collection.search_attempts
+    assert first.capture_limited and first.work_rows == 301 and first.retained_rows == 8
+    assert all(
+        entry.status == "skipped" and entry.reason == "search_capture_limit" for entry in skipped
+    )
+    assert len(result.collection.works) == 9 and len(result.shortlist.rejections) == 8
+    assert result.shortlist.source_mode == "library_only"
+    search = result.shortlist.source_coverage[0]
+    assert "search_capture_limit" in search.shortfall_reasons
+
+
+@pytest.mark.pg
+@pytest.mark.parametrize(
+    ("events", "limit", "expected_attempts", "expected_reasons", "expected_backoffs"),
+    [
+        (("success",), 1, 1, (None,), 0),
+        (("gzip",), 1, 1, (None,), 0),
+        (("timeout",), 1, 1, ("search_timeout",), 0),
+        (("http_error",), 1, 1, ("search_request_failed",), 0),
+        (("rate_limit", "rate_limit"), 2, 2, ("search_rate_limited",), 1),
+        (("rate_limit", "success"), 2, 2, (None,), 1),
+        (("backup", "success"), 2, 2, (None,), 0),
+        (("backup",), 1, 1, ("search_request_failed",), 0),
+        (("empty", "invalid_structure"), 2, 2, ("search_empty_page", "search_invalid_payload"), 0),
+        (("invalid_card",), 1, 1, ("search_unparseable_work_rows",), 0),
+        (("mixed_cards",), 1, 1, ("search_unparseable_work_rows",), 0),
+        (("redirect",), 1, 1, ("search_request_failed",), 0),
+    ],
+)
+def test_benchmark_production_recorder_keeps_private_trace_metadata_only(
+    benchmark_pg,
+    registration_dsn,  # noqa: F811
+    monkeypatch,
+    caplog,
+    events,
+    limit,
+    expected_attempts,
+    expected_reasons,
+    expected_backoffs,
+):
+    _pool_work(benchmark_pg, "875", owner="fixture-user-a")
+    marker = "fixture-ad04-private-response-marker"
+    secret_author = "fixture_private_author_4242"
+    card = _search_card("876", account=secret_author, title=f"乡墅设计 户型 {marker}")
+    card["data"]["aweme_info"]["author"]["nickname"] = f"{marker}-nickname"
+    invalid = {"type": 1, "data": {"aweme_info": {"desc": marker}}}
+    headers = {"Content-Type": "application/json", "X-Request-Id": marker}
+
+    class Response:
+        status = 200
+
+        def __init__(self, data):
+            self.headers = headers
+            self.body = json.dumps({"code": 200, "data": data, "task_id": marker}).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return self.body
+
+    requests = []
+    backoffs = []
+    queue = iter(events)
+
+    def opener(request, *, timeout):
+        requests.append((request.full_url, json.loads(request.data)["keyword"]))
+        event = next(queue)
+        if event == "timeout":
+            raise URLError(TimeoutError(marker))
+        error_status = {"http_error": 403, "rate_limit": 429, "backup": 502, "redirect": 302}
+        if event in error_status:
+            raise HTTPError(
+                request.full_url,
+                error_status[event],
+                marker,
+                headers,
+                BytesIO(json.dumps({"message": marker, "task_id": marker}).encode()),
+            )
+        data = {
+            "success": {"business_data": [card]},
+            "gzip": {"business_data": [card]},
+            "empty": {"business_data": []},
+            "invalid_structure": {"business_data": marker},
+            "invalid_card": {"business_data": [invalid]},
+            "mixed_cards": {"business_data": [invalid, card]},
+        }[event]
+        response = Response(data)
+        if event == "gzip":
+            response.headers = {**headers, "Content-Encoding": "gzip"}
+            response.body = gzip.compress(response.body)
+        return response
+
+    settings = {"api_key": "synthetic-fixture-key"}
+    if events[0] == "backup":
+        settings[viral_tikhub.BACKUP_BASE_URL_FIELD] = "https://backup.example.invalid"
+    monkeypatch.setenv(SETTINGS_KEY_ENV, Fernet.generate_key().decode("ascii"))
+    scope = BusinessConnection.postgres(benchmark_pg)
+    SettingsRepository(scope).save_provider_config(
+        "tikhub", settings, actor_user_id="fixture-user-a"
+    )
+    monkeypatch.setattr(viral_tikhub, "_diagnosis_urlopen", opener)
+    monkeypatch.setattr(
+        viral_tikhub, "time", SimpleNamespace(monotonic=time.monotonic, sleep=backoffs.append)
+    )
+    monkeypatch.setenv(DATABASE_URL_ENV, registration_dsn)
+    monkeypatch.setenv("ACCOUNT_DIAGNOSIS_DISABLED", "0")
+    close_pg_pool()
+    viral_tikhub._reset_channel_cooldowns()
+    try:
+        case = "-".join(events) + f"-{limit}"
+        trace_id = f"fixture-ad04-metadata-only-{case}"
+        with (
+            external_call_context("ACCOUNT_DIAGNOSIS", trace_id, attempt=1),
+            external_call_model(marker),
+        ):
+            result = _benchmark_discover(
+                benchmark_pg, config=BenchmarkConfig(search_request_limit=limit)
+            )
+        assert len(requests) == expected_attempts == result.collection.physical_search_requests
+        assert len(backoffs) == expected_backoffs
+        assert (
+            tuple(
+                attempt.reason
+                for attempt in result.collection.search_attempts
+                if attempt.status != "skipped"
+            )
+            == expected_reasons
+        )
+        assert all(
+            attempt.reason == "search_budget_exhausted"
+            for attempt in result.collection.search_attempts
+            if attempt.status == "skipped"
+        )
+        assert result.shortlist.source_mode == (
+            "combined"
+            if {"success", "gzip", "mixed_cards"}.intersection(events)
+            else "library_only"
+        )
+        if events[0] == "backup":
+            assert not requests[0][0].startswith("https://backup.example.invalid")
+            if len(requests) > 1:
+                assert requests[1][0].startswith("https://backup.example.invalid")
+        physical = tuple(
+            entry
+            for search in result.collection.search_attempts
+            for entry in search.physical_attempts
+        )
+        assert len(physical) == len(requests)
+        if len(requests) == 2 and events[0] in ("backup", "rate_limit"):
+            assert physical[0].http_status == (502 if events[0] == "backup" else 429)
+            assert tuple(attempt.channel for attempt in physical) == (
+                "primary",
+                "backup" if events[0] == "backup" else "primary",
+            )
+        logs = benchmark_pg.execute(
+            "SELECT l.id, l.outcome, row_to_json(l)::text, "
+            "l.url_redacted, l.request_summary_json, l.response_headers_json, l.response_body, "
+            "l.response_body_bytes, l.response_storage_uri, l.provider_task_id, "
+            "l.provider_request_id, l.provider_error_code, l.provider_message, "
+            "l.error_message_redacted, l.model "
+            "FROM external_call_logs l JOIN external_call_observations o ON o.id=l.id "
+            "WHERE l.task_id=%s",
+            (trace_id,),
+        ).fetchall()
+        assert len(logs) == expected_attempts
+        if "timeout" in events:
+            assert [row[1] for row in logs] == ["TIMEOUT"]
+        if "gzip" in events:
+            assert [row[1] for row in logs] == ["SUCCEEDED"]
+        if "rate_limit" in events:
+            assert sum(row[1] == "PROVIDER_ERROR" for row in logs) == events.count("rate_limit")
+        assert (
+            benchmark_pg.execute("SELECT count(*) FROM external_call_response_pending").fetchone()[
+                0
+            ]
+            == 0
+        )
+        benchmark_pg.execute(
+            "INSERT INTO users(id, username, display_name, role) "
+            "VALUES ('trace-admin','trace-admin','admin','admin')"
+        )
+        admin = CurrentUser("trace-admin", "trace-admin", "admin", "admin")
+        for call_id, _, serialized, *private_fields in logs:
+            assert all(value is None for value in private_fields)
+            for forbidden in (marker, secret_author, *result.collection.plan.keywords):
+                assert forbidden not in serialized
+                assert forbidden not in caplog.text
+            response = read_external_call_response(scope, admin, call_id)
+            assert response.response_body is None and response.response_headers is None
+            assert response.response_body_bytes is None
+        assert benchmark_pg.execute("SELECT count(*) FROM viral_videos").fetchone()[0] == 1
+
+        # 同一生产 recorder 的普通搜索仍保留原有正文及请求摘要。
+        monkeypatch.setattr(
+            viral_tikhub, "urlopen", lambda *_a, **_k: Response({"business_data": [card]})
+        )
+        ordinary_trace = f"fixture-ordinary-search-{case}"
+        with external_call_context("VIRAL_SEARCH", ordinary_trace, attempt=1):
+            viral_tikhub.ViralSourceClient(api_key="synthetic-fixture-key").douyin_search_page(
+                keyword="fixture-ordinary-keyword"
+            )
+        row = benchmark_pg.execute(
+            "SELECT id, request_summary_json FROM external_call_logs WHERE task_id=%s",
+            (ordinary_trace,),
+        ).fetchone()
+        assert row[1]["keyword"] == "fixture-ordinary-keyword"
+        assert marker in read_external_call_response(scope, admin, row[0]).response_body
+    finally:
+        close_pg_pool()
+        viral_tikhub._reset_channel_cooldowns()
 
 
 class _GetTransport:
