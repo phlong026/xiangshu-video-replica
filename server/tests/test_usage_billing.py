@@ -2971,3 +2971,73 @@ def test_backfill_attempt_usage_costs_rejects_non_admin_actor(pricing_client, ro
     assert "administrator" in captured.err
     with psycopg.connect(route_state) as raw:
         assert raw.execute("SELECT count(*) FROM billing_evidence").fetchone()[0] == 0
+
+
+@pytest.mark.pg
+@pytest.mark.parametrize("succeeded", [True, False])
+def test_pinned_async_diagnosis_wallet_postgres(client, route_state, monkeypatch, succeeded):
+    _, original_owner = account(client)
+    # 测资金链而非开户流程：仅在隔离测试库解除子账号门禁的前置校验。
+    monkeypatch.setattr("app.usage_billing.enforce_sub_account_feature", lambda *a, **kw: None)
+    monkeypatch.setattr("app.usage_billing.enforce_sub_account_quota", lambda *a, **kw: None)
+    employee = "async-diagnosis-employee"
+    new_owner = "async-diagnosis-new-owner"
+    with psycopg.connect(route_state) as raw:
+        for user_id, parent in [(new_owner, None), (employee, original_owner)]:
+            raw.execute(
+                "INSERT INTO users(id,username,display_name,role,parent_user_id) "
+                "VALUES(%s,%s,'合成测试账号','user',%s)",
+                (user_id, user_id, parent),
+            )
+        raw.execute("UPDATE wallets SET available_credits=100 WHERE user_id=%s", (original_owner,))
+        raw.execute(
+            "INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES(%s,80,0)",
+            (new_owner,),
+        )
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES ('account_diagnosis',true,20,0) "
+            "ON CONFLICT(service) DO UPDATE SET enabled=true,unit_credits=20"
+        )
+        conn = BusinessConnection.postgres(raw)
+        args = dict(
+            user_id=employee,
+            service="account_diagnosis",
+            source_id="async-diagnosis-job",
+            units=1,
+            pin_wallet_owner=True,
+        )
+        op = accept_operation(conn, **args)
+        raw.commit()
+        raw.execute("UPDATE users SET parent_user_id=%s WHERE id=%s", (new_owner, employee))
+        raw.commit()
+        assert accept_operation(conn, **args) == op
+        outcome = dict(
+            operation_id=op,
+            units=1,
+            succeeded=succeeded,
+            cancelled=not succeeded,
+            require_pinned_wallet_owner=True,
+        )
+        charged = 20 if succeeded else 0
+        assert finish_operation(conn, **outcome) == charged
+        raw.commit()
+        assert finish_operation(conn, **outcome) == charged
+        assert raw.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
+            (original_owner,),
+        ).fetchone() == (100 - charged, 0)
+        assert raw.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
+            (new_owner,),
+        ).fetchone() == (80, 0)
+        assert set(
+            raw.execute(
+                "SELECT user_id,actor_user_id,type FROM wallet_transactions "
+                "WHERE billing_operation_id=%s",
+                (op,),
+            ).fetchall()
+        ) == {
+            (original_owner, employee, "RESERVE"),
+            (original_owner, employee, "SETTLE" if succeeded else "RELEASE"),
+        }
