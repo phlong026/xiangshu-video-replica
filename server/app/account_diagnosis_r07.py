@@ -296,17 +296,28 @@ def project_reference_stage(
             "actionReferenceRefs": allowed_actions,
         }
     )
-    sources = analysis.private_source_checks()
+    claims = analysis.private_source_checks()
+    source_groups = {_source_group(proof.query) for proof in claims.values()}
+    shown_images = {ref: image for ref, image in images.items() if ref in shown}
+    used_queries = {
+        query: view for query, view in queries.items() if _source_group(query) in source_groups
+    }
+    # 否决与空集仍是存续说明的依赖。缺任一真实展示支撑时整组降级。
+    incomplete = {
+        _source_group(query) for query in used_queries if not _query_has_frames(query, shown_images)
+    }
+    incomplete.update(
+        _source_group(proof.query) for proof in claims.values() if proof.query not in used_queries
+    )
+    sources = {
+        ref: proof for ref, proof in claims.items() if _source_group(proof.query) not in incomplete
+    }
     parents = analysis.private_asr_parents()
     audio = analysis.private_audio_bindings()
     asr = {row.evidence_id: row for row in analysis.trusted_evidence if row.evidence_id in parents}
-    # 退出作品的范围读取没有交付依赖。存续原件的空集、否决和冲突仍参与整组复核。
-    retained_originals = {image.original for image in images.values() if image.frame is not None}
-    retained_originals.update(proof.query.original for proof in sources.values())
-    retained_originals.update(proof.original for proof in audio.values())
     grants = tuple(
         replace(item, evidence=item.evidence.model_copy(update={"inputRefs": ()}))
-        if item.evidence.evidenceId in sources
+        if item.evidence.evidenceId in claims
         else item
         for item in analysis.grants()
     )
@@ -325,8 +336,8 @@ def project_reference_stage(
                     sha256=view.sha256 if view else None,
                     conflict=query in conflicted_queries,
                 )
-                for query, view in queries.items()
-                if query.original in retained_originals
+                for query, view in used_queries.items()
+                if _source_group(query) not in incomplete
             ],
         ),
         cards,
@@ -504,6 +515,18 @@ def verify_peer_delivery(
         )
 
 
+def _query_has_frames(query: ReferenceSourceQuery, images: Mapping[str, PrivatePeerImage]) -> bool:
+    return bool(query.frame_points) and all(
+        (image := images.get(ref)) is not None
+        and image.original == query.original
+        and (frame := image.frame) is not None
+        and (frame.pts, frame.time_base) == (pts, time_base)
+        and (frame.original_version, frame.authorization_id, frame.authorization_version)
+        == (query.original_version, query.authorization_id, query.authorization_version)
+        for ref, pts, time_base in query.frame_points
+    )
+
+
 def verify_source_queries(
     private: PrivatePeerEvidence,
     *,
@@ -518,15 +541,8 @@ def verify_source_queries(
         query = entry.query
         if query.actor_id != actor_id or query.original.scope != scope or query in used:
             raise ValueError("同行来源查询不属于本次固定授权范围")
-        for ref, pts, time_base in query.frame_points:
-            support = private.images.get(ref)
-            if (
-                support is None
-                or support.original != query.original
-                or support.frame is None
-                or (support.frame.pts, support.frame.time_base) != (pts, time_base)
-            ):
-                raise ValueError("同行范围查询缺少原件内的真实帧")
+        if not _query_has_frames(query, private.images):
+            raise ValueError("同行范围查询缺少原件内的真实帧")
         used.add(query)
         current = authority.snapshot(query)
         if (
@@ -549,6 +565,7 @@ def verify_source_queries(
 
 def _source_group(query: ReferenceSourceQuery) -> tuple[object, ...]:
     return (
+        query.actor_id,
         query.original,
         query.original_version,
         query.authorization_id,

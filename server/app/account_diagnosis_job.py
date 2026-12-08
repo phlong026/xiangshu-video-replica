@@ -1426,30 +1426,46 @@ def recover_tasks(
     *,
     limit: int = 100,
     reference_mode: ReferenceResumeMode | None = None,
-    reference_only: bool = False,
+    include_local_reference: bool = False,
 ) -> int:
     """扫描期限耗尽或待对账的到期任务，默认关闭新受理时也收口。"""
-    owners = _resume_owners(reference_mode, only=reference_only)
-    rows = conn.execute(
-        f"""
-        SELECT j.*, EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
-            WHERE c.task_id=j.id AND c.status IN ('started','uncertain')) AS has_uncertain_call
+    owners = [reference_mode] if reference_mode else [""]
+    if include_local_reference:
+        owners.extend(("fixed", "versioned"))
+    eligible = f"""
+        SELECT j.*, calls.has_uncertain_call
         FROM account_diagnosis_jobs j
         LEFT JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s
-        WHERE j.status IN ('QUEUED','RUNNING') AND ({_REFERENCE_OWNER})=ANY(%s) AND (
-            j.deadline<=clock_timestamp() OR (j.lease_until<=clock_timestamp() AND (
-                j.attempts >= %s OR EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
-                    WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
-            ))
-        )
-        ORDER BY j.created_at,j.id LIMIT %s FOR UPDATE OF j SKIP LOCKED
-        """,
-        (_REFERENCE_PHASE, owners, _MAX_CLAIMS, limit),
+        CROSS JOIN LATERAL (SELECT EXISTS (
+            SELECT 1 FROM account_diagnosis_job_calls c
+            WHERE c.task_id=j.id AND c.status IN ('started','uncertain')
+        ) AS has_uncertain_call) calls
+        WHERE j.status IN ('QUEUED','RUNNING') AND ({_REFERENCE_OWNER})=ANY(%s)
+          AND CASE WHEN ({_REFERENCE_OWNER})='' THEN
+              j.deadline<=clock_timestamp() OR (j.lease_until<=clock_timestamp()
+                  AND (j.attempts >= %s OR calls.has_uncertain_call))
+          ELSE
+              (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())
+              AND (j.deadline<=clock_timestamp() OR j.attempts >= %s)
+              AND NOT calls.has_uncertain_call
+              AND EXISTS (SELECT 1 FROM account_diagnosis_job_reports r
+                  WHERE r.id=j.report_snapshot_id AND r.source_task_id=j.id
+                    AND r.version=1 AND r.kind='basic')
+          END
+    """
+    params = (_REFERENCE_PHASE, owners, _MAX_CLAIMS, _MAX_CLAIMS)
+    locked = conn.execute(
+        f"{eligible} ORDER BY j.created_at,j.id LIMIT %s FOR UPDATE OF j SKIP LOCKED",
+        (*params, limit),
     ).fetchall()
-    closed = 0
+    if not locked:
+        return 0
+    # 拿到任务锁后按当前阶段、租约、在途收据及基础指针复核，避免用旧扫描视图收口。
+    rows = conn.execute(
+        f"{eligible} AND j.id=ANY(%s) ORDER BY j.created_at,j.id",
+        (*params, [row["id"] for row in locked]),
+    ).fetchall()
     for job in rows:
-        if _reference_resume_owner(conn, job["id"]) not in owners:
-            continue
         uncertain = bool(job["has_uncertain_call"])
         _close_job(
             conn,
@@ -1462,5 +1478,4 @@ def recover_tasks(
             ),
             retryable=not uncertain,
         )
-        closed += 1
-    return closed
+    return len(rows)

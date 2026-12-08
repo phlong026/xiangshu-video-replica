@@ -1629,6 +1629,7 @@ def run_pg_worker_once(
     sweep_replica_pipelines(storage=storage)
     processed = 0
     from app.account_diagnosis_job import recover_tasks
+    from app.account_diagnosis_r07_authority import reference_loopback_enabled
     from app.usage_billing import reconcile_operations
 
     while True:
@@ -1644,7 +1645,9 @@ def run_pg_worker_once(
                     (_RECONCILE_LOCK_NAMESPACE,),
                 ).fetchone()[0]:
                     reconcile_operations(reconcile_conn)
-                    recover_tasks(reconcile_conn)
+                    recover_tasks(
+                        reconcile_conn, include_local_reference=reference_loopback_enabled()
+                    )
                     # 卡单核对队列（T40）：reconcile 资格条件之外的悬留预留
                     # （成功缺时长、未知超时、孤儿源）在这里入队、重查与升级；
                     # 与主扫描共用节流和 advisory lock，避免双跑。
@@ -2658,15 +2661,21 @@ def _diagnosis_options(analysis: DiagnosisWork | None) -> _DiagnosisOptions:
 def _run_reference_resume(resume: ReferenceResume, *, worker_id: str, max_tasks: int | None) -> int:
     from app.account_diagnosis_basic_worker import run_diagnosis_job_once
     from app.account_diagnosis_job import recover_tasks
-    from app.account_diagnosis_r07_authority import reference_resume_available
+    from app.account_diagnosis_r07_authority import (
+        reference_loopback_enabled,
+        reference_resume_available,
+    )
 
     if max_tasks is not None and max_tasks < 1:
         raise ValueError("max_tasks must be at least 1")
-    if not reference_resume_available(resume.mode):
+    if not reference_loopback_enabled():
         return 0
     with _pg_audio_connection() as conn:
-        recover_tasks(conn, reference_mode=resume.mode, reference_only=True)
-    processed = 0
+        processed = recover_tasks(conn, reference_mode=resume.mode, limit=max_tasks or 100)
+    if max_tasks is not None and processed >= max_tasks:
+        return processed
+    if not reference_resume_available(resume.mode):
+        return processed
     while max_tasks is None or processed < max_tasks:
         if not run_diagnosis_job_once(
             _pg_audio_connection, worker_id=worker_id, paired_analysis=resume
@@ -2890,10 +2899,10 @@ def main() -> None:
     diagnosis_analysis = None
     if args.r07_resume is not None:
         from app.account_diagnosis_basic_worker import ReferenceResume
-        from app.account_diagnosis_r07_authority import reference_resume_available
+        from app.account_diagnosis_r07_authority import reference_loopback_enabled
 
-        if args.viral_collection or not reference_resume_available(args.r07_resume):
-            parser.error("--r07-resume 需要有效的本机权威文件和非生产环回数据库")
+        if args.viral_collection or not reference_loopback_enabled():
+            parser.error("--r07-resume 需要非生产且唯一的环回 PostgreSQL 连接")
         diagnosis_analysis = ReferenceResume(args.r07_resume)
 
     worker_id = new_worker_instance_id("generation-worker", args.worker_id)

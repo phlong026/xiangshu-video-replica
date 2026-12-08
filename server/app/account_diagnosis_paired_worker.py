@@ -82,6 +82,7 @@ from app.account_diagnosis_r07 import (
     fixed_reference_audio,
     fixed_reference_media,
     project_reference_stage,
+    without_source_claims,
 )
 from app.account_diagnosis_r07_authority import (
     FixedReferenceAuthority,
@@ -915,6 +916,9 @@ def _run_fixed_reference(
             report["analysisStage"] = "action_plan"
             report["modules"]["actionCards"] = _section(actions, ["ACTION_PLAN_PARTIAL"])
         publication = _paired_publication(report, base, grants, proof)
+        missing_sources = analysis.private_source_checks().keys() - private.sources.keys()
+        if missing_sources:
+            publication = without_source_claims(publication, missing_sources)
         delivery = {
             "report": publication.report.model_dump(mode="json"),
             "grants": [item.evidence.model_dump(mode="json") for item in publication.grants],

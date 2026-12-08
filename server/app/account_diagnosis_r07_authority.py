@@ -6,10 +6,12 @@ import hashlib
 import json
 import os
 from fractions import Fraction
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit
 
+from psycopg import ProgrammingError
+from psycopg.conninfo import conninfo_to_dict
 from pydantic import Field, model_validator
 
 from app.account_diagnosis_content import (
@@ -21,7 +23,7 @@ from app.account_diagnosis_contract import DiagnosisId, DiagnosisModel
 from app.account_diagnosis_job import ReferenceResumeMode
 from app.account_diagnosis_media_analysis import AuthorizedMedia
 from app.account_diagnosis_peer_evidence import Sha256
-from app.db_pg import DATABASE_URL_ENV, is_customer_production
+from app.db_pg import is_customer_production, resolve_database_config
 from app.storage import storage_object_ref_from_uri
 
 FIXED_AUTHORITY_ENV = "VIDEO_REPLICA_R07_FIXED_AUTHORITY_FILE"
@@ -156,17 +158,38 @@ class FixedReferenceAuthority(DiagnosisModel):
         )
 
 
+def reference_loopback_enabled() -> bool:
+    """只按 libpq 解析的单一有效环回目标开放受控操作。"""
+    if is_customer_production() or os.environ.get("PGSERVICE"):
+        return False
+    try:
+        config = resolve_database_config()
+        params = conninfo_to_dict(config.dsn or "")
+        if "service" in params:
+            return False
+        host = str(params.get("host") or os.environ.get("PGHOST", ""))
+        address = str(params.get("hostaddr") or os.environ.get("PGHOSTADDR", ""))
+        port = str(params.get("port") or os.environ.get("PGPORT", ""))
+        if port and (not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535):
+            return False
+        # hostaddr 生效时仍要求 host 为单一环回标识，避免连接回退与环境歧义。
+        if address and not ip_address(address).is_loopback:
+            return False
+        if host == "localhost":
+            return bool(address)
+        return ip_address(host).is_loopback
+    except (ProgrammingError, RuntimeError, ValueError):
+        return False
+
+
 def fixed_reference_authority(*, versioned: bool = False) -> FixedReferenceAuthority | None:
     configured = os.environ.get(VERSIONED_AUTHORITY_ENV if versioned else FIXED_AUTHORITY_ENV)
-    if not configured or is_customer_production():
+    if not configured or not reference_loopback_enabled():
         return None
     path = Path(configured)
     if not path.is_absolute():
         return None
     try:
-        database = urlsplit(os.environ.get(DATABASE_URL_ENV, ""))
-        if database.hostname not in {"127.0.0.1", "::1", "localhost"}:
-            return None
         with path.open("rb") as file:
             data = file.read(1024 * 1024 + 1)
         return (

@@ -38,6 +38,7 @@ from test_customer_registration import client as registration_client
 from app import account_diagnosis_paired_worker as paired
 from app import account_diagnosis_r07 as r07
 from app import generation_worker
+from app.account_diagnosis_basic_worker import ReferenceResume
 from app.account_diagnosis_content import ReferenceMedia
 from app.account_diagnosis_job import PHASES, acquire_task, bind_canonical_account
 from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
@@ -46,8 +47,10 @@ from app.account_diagnosis_r07_authority import (
     FIXED_AUTHORITY_ENV,
     VERSIONED_AUTHORITY_ENV,
     FixedReferenceAuthority,
+    reference_loopback_enabled,
 )
 from app.asr import TranscriptResult
+from app.db_pg import CUSTOMER_PRODUCTION_ENV, DATABASE_URL_ENV
 from app.db_portable import BusinessConnection
 from app.settings import SETTINGS_KEY_ENV
 from app.storage import STORAGE_ROOT_ENV
@@ -635,9 +638,7 @@ def test_r07_fixed_reference_recovery_and_source_boundary(
         checkpoint = phase[2]
         private = checkpoint["peerPrivate"]
         if mode == "conflict":
-            assert not private["sources"]
-            assert len(private["queries"]) == 2
-            assert {entry["revision"] for entry in private["queries"]} == {"authority-1"}
+            assert not private["sources"] and not private["queries"]
         else:
             assert (basic["snapshotVersion"], held.wallet) == (1, (92, 8))
             queries = private["queries"]
@@ -714,8 +715,7 @@ def test_r07_fixed_reference_recovery_and_source_boundary(
                 (task_id,),
             ).fetchone()[0]
         assert not private["sources"]
-        if mode != "conflict":
-            assert not private["queries"] and private["images"]
+        assert not private["queries"] and private["images"]
     if not valid:
         assert envelope == basic
     task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
@@ -1302,19 +1302,13 @@ def test_r07_committed_stage_only_claimed_by_matching_cli(
     assert lease_state() == live
     with psycopg.connect(route_state) as conn:
         conn.execute(
-            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second', "
-            "deadline=now()-interval '1 second', attempts=3 WHERE id=%s",
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
             (task_id,),
         )
     due = lease_state()
     ordinary = cli()
     assert ordinary.returncode == 0 and "processed 0 task(s)" in ordinary.stderr, ordinary.stderr
     assert lease_state() == due
-    with psycopg.connect(route_state) as conn:
-        conn.execute(
-            "UPDATE account_diagnosis_jobs SET deadline=%s,attempts=1 WHERE id=%s",
-            (live[-1], task_id),
-        )
     ready = lease_state()
     other_mode = "fixed" if versioned else "versioned"
     with monkeypatch.context() as wrong_mode:
@@ -1323,12 +1317,14 @@ def test_r07_committed_stage_only_claimed_by_matching_cli(
         assert other.returncode == 0 and "processed 0 task(s)" in other.stderr, other.stderr
     with monkeypatch.context() as missing:
         missing.delenv(authority_env)
-        assert cli("--r07-resume", mode).returncode == 2
+        result = cli("--r07-resume", mode)
+        assert result.returncode == 0 and "processed 0 task(s)" in result.stderr
     bad_authority = tmp_path / "unusable.json"
     bad_authority.write_text("{", encoding="utf-8")
     with monkeypatch.context() as invalid:
         invalid.setenv(authority_env, str(bad_authority))
-        assert cli("--r07-resume", mode).returncode == 2
+        result = cli("--r07-resume", mode)
+        assert result.returncode == 0 and "processed 0 task(s)" in result.stderr
     assert lease_state() == ready and diagnosis_effects(route_state, actors.wallet_owner_id) == held
     assert client.get(path, headers=actors.sub_headers).json() == baseline
     refresh()
@@ -1381,3 +1377,356 @@ def test_r07_committed_stage_only_claimed_by_matching_cli(
     task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
     assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
     print(f"resume mode={mode} original=1 terminal=2 attempts=2 physical=6 wallet={effects.wallet}")
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize("resume", [False, True])
+def test_r07_audio_only_work_retires_its_source_ranges(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    tmp_path,
+    versioned,
+    resume,
+):
+    actors = diagnosis_principals
+    worker, (_, _, _, transport, calls) = fixed_r07_fixture(
+        client,
+        actors,
+        monkeypatch,
+        storage,
+        videos,
+        tmp_path,
+        source_mode="conflict",
+        versioned=versioned,
+    )
+    collect = worker.collect
+    queried = []
+    snapshot = FixedReferenceAuthority.snapshot
+
+    def track_denial(authority, query):
+        view = snapshot(authority, query)
+        if query.original.work_id.canonical_video_id == "201":
+            assert view is not None
+            assert {receipt.kind for receipt in view.receipts} == {"ai", "real"}
+            queried.append(query.frame_points)
+        return view
+
+    def voice_source_only(*args):
+        inputs = collect(*args)
+        model = inputs.reference_model
+
+        def observe(request):
+            result = model(request)
+            frame = next(row for row in request.evidence if row.kind == "frame")
+            if frame.work_id.canonical_video_id == "201":
+                result["findings"] = [row for row in result["findings"] if "AI 示意" in row["text"]]
+                assert len(result["findings"]) == 2
+            return result
+
+        return replace(inputs, reference_model=observe)
+
+    monkeypatch.setattr(FixedReferenceAuthority, "snapshot", track_denial)
+    worker = replace(worker, collect=voice_source_only)
+    submitted = _submit(client, actors.sub_headers, "r07-audio-only-query")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+    phase_key = (task_id, PHASES.index("reference_analysis"))
+
+    def run(adapter):
+        return generation_worker.run_pg_worker_once(
+            worker_id="r07-audio-only", storage=storage, max_tasks=1, diagnosis_analysis=adapter
+        )
+
+    def interrupt(*args):
+        raise RuntimeError("同行阶段提交后中断发布")
+
+    with monkeypatch.context() as fault:
+        if resume:
+            fault.setattr(paired, "_finish_reference_delivery", interrupt)
+        assert run(worker) == 1
+    with psycopg.connect(route_state) as conn:
+        phase = conn.execute(
+            "SELECT status,processed,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            phase_key,
+        ).fetchone()
+        assert phase[:2] == ("succeeded", 4)
+        assert len(set(queried)) == 2
+        private = phase[2]["peerPrivate"]
+        assert not private["sources"] and not private["queries"]
+        ((audio_ref, audio),) = private["audio"].items()
+        ((transcript_ref, transcript),) = private["asr"].items()
+        parent = audio["segment"]
+        assert parent["work_id"]["canonical_video_id"] == "201"
+        assert transcript["derived_from"] == audio_ref
+        assert transcript["work_id"] == parent["work_id"] and transcript["stream_index"] == 1
+        audio_bytes = b"".join(storage.iter_object(parent["asset_key"], end=audio["size"] - 1))
+        assert len(audio_bytes) == audio["size"]
+        assert hashlib.sha256(audio_bytes).hexdigest() == parent["content_sha256"]
+        if resume:
+            conn.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task_id,),
+            )
+    if resume:
+        assert client.get(path, headers=actors.sub_headers).json()["snapshotVersion"] == 1
+        assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+
+        def no_recollect(*args):
+            pytest.fail("已提交的四件与原音段应直接恢复")
+
+        assert run(replace(worker, collect=no_recollect)) == 1
+    result = client.get(path, headers=actors.sub_headers).json()
+    assert result["snapshotVersion"] == 2
+    doc = result["report"]
+    assert doc["coverage"]["referenceAnalyzed"] == 4
+    assert {work["canonicalVideoId"] for work in doc["modules"]["referenceWorks"]["data"]} == {
+        "202",
+        "203",
+        "204",
+        "205",
+    }
+    for ref in (audio_ref, transcript_ref):
+        response = client.get(f"{path}/evidence/{ref}", headers=actors.sub_headers)
+        assert response.status_code == 200
+        assert response.json()["evidence"]["canonicalVideoId"] == "201"
+    evidence = {row["evidenceId"]: row for row in doc["evidence"]}
+    observed = phase[2]["peerEvidence"]["rawObservations"]
+    assert observed
+    for ref, row in observed.items():
+        assert evidence[ref]["observation"]["values"] == {
+            key: value for key, value in row["counts"].items() if value is not None
+        }
+    actions = doc["modules"]["actionCards"]["data"]
+    assert len(actions) == 4
+    for card in actions:
+        (ref,) = card["referenceEvidenceRefs"]
+        assert evidence[ref]["canonicalVideoId"] in {"202", "203", "204", "205"}
+        response = client.get(f"{path}/evidence/{ref}/png", headers=actors.sub_headers)
+        assert response.status_code == 200
+    with psycopg.connect(route_state) as conn:
+        physical = conn.execute(
+            "SELECT status,result_json->>'physicalRequests' FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND phase_position=%s",
+            phase_key,
+        ).fetchall()
+    assert physical == [("succeeded", "1")] * 6 and len(calls) == 6 and not transport.requests
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0) and [row[0] for row in effects.ledger] == [
+        "RESERVE",
+        "RELEASE",
+    ]
+    print(
+        f"R07 audio-only mode={versioned} resumed={resume} source_ranges=0 version=2 "
+        f"refs=4 physical=6 parent_sha={parent['content_sha256']} wallet={effects.wallet}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "unavailable", "first"),
+    [
+        ("fixed", "empty", "ordinary"),
+        ("fixed", "removed", "restart"),
+        ("versioned", "empty", "active"),
+        ("versioned", "removed", "competing"),
+    ],
+)
+def test_r07_expiry_settles_v1_without_authority(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    tmp_path,
+    mode,
+    unavailable,
+    first,
+):
+    actors = diagnosis_principals
+    monkeypatch.setenv(SETTINGS_KEY_ENV, Fernet.generate_key().decode("ascii"))
+    worker, (manifest, refresh, _, transport, calls) = fixed_r07_fixture(
+        client,
+        actors,
+        monkeypatch,
+        storage,
+        videos,
+        tmp_path,
+        versioned=mode == "versioned",
+    )
+    response = _submit(client, actors.sub_headers, f"r07-expiry-{mode}-{unavailable}")
+    assert response.status_code == 202
+    task_id, report_id = (response.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+    phase_key = (task_id, PHASES.index("reference_analysis"))
+
+    def interrupt(*args):
+        raise RuntimeError("同行检查点已提交，等待受控清理或续租")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "_finish_reference_delivery", interrupt)
+        assert (
+            generation_worker.run_pg_worker_once(
+                worker_id="r07-expiry-first",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=worker,
+            )
+            == 1
+        )
+    original = client.get(path, headers=actors.sub_headers).json()
+    assert original["snapshotVersion"] == 1
+
+    def job_state():
+        with psycopg.connect(route_state) as conn:
+            return conn.execute(
+                "SELECT status,attempts,lease_token,lease_until,report_snapshot_id,billed_credits "
+                "FROM account_diagnosis_jobs WHERE id=%s",
+                (task_id,),
+            ).fetchone()
+
+    def cli(*options):
+        result = subprocess.run(
+            [sys.executable, "-m", "app.generation_worker", "--once", "--max-tasks", "1", *options],
+            env={**os.environ, "PYTHONUTF8": "1"},
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        return next(line for line in reversed(result.stderr.splitlines()) if "processed" in line)
+
+    def active_round():
+        return generation_worker.run_pg_worker_round(
+            worker_id="r07-expiry-live",
+            max_tasks=1,
+            diagnosis_analysis=ReferenceResume(mode),
+        )
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("UPDATE runtime_settings SET active_storage_provider='local' WHERE id=1")
+        phase_before = conn.execute(
+            "SELECT status,processed,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            phase_key,
+        ).fetchone()
+        assert phase_before[:2] == ("succeeded", 5)
+    held = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert held.wallet == (92, 8)
+    owned = job_state()
+    assert owned[:2] == ("RUNNING", 1)
+    if unavailable == "empty":
+        manifest["grants"].clear()
+        refresh()
+    else:
+        authority_env = FIXED_AUTHORITY_ENV if mode == "fixed" else VERSIONED_AUTHORITY_ENV
+        monkeypatch.delenv(authority_env)
+    # 同一个轮次的受控入口也必须保护尚有效的租约。
+    assert active_round() == 0 and job_state() == owned
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "UPDATE account_diagnosis_jobs SET deadline=now()-interval '1 second', "
+            "lease_until=now()-interval '2 seconds',attempts=3 WHERE id=%s",
+            (task_id,),
+        )
+        conn.execute(
+            "INSERT INTO account_diagnosis_job_calls "
+            "(task_id,phase_position,sample_key,operation_key,status) "
+            "VALUES (%s,%s,'r07-in-flight','r07-in-flight','started')",
+            phase_key,
+        )
+    due = job_state()
+    assert active_round() == 0 and job_state() == due
+    assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "DELETE FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND sample_key='r07-in-flight'",
+            (task_id,),
+        )
+    if first == "ordinary":
+        logs = [cli()]
+    elif first == "restart":
+        logs = [cli("--r07-resume", mode)]
+    elif first == "active":
+        logs = [f"active round closed {active_round()}"]
+        assert logs == ["active round closed 1"]
+    else:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            regular = pool.submit(cli)
+            controlled = pool.submit(cli, "--r07-resume", mode)
+            logs = [regular.result(), controlled.result()]
+    end = job_state()
+    assert end == ("PARTIAL", 3, None, None, owned[4], 0)
+    assert client.get(path, headers=actors.sub_headers).json() == original
+    assert active_round() == 0
+    assert "processed 0 task(s)" in cli("--r07-resume", mode)
+    assert "processed 0 task(s)" in cli()
+    with psycopg.connect(route_state) as conn:
+        phase_after = conn.execute(
+            "SELECT status,processed,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            phase_key,
+        ).fetchone()
+        receipts = conn.execute(
+            "SELECT status,result_json->>'physicalRequests' FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND phase_position=%s",
+            phase_key,
+        ).fetchall()
+    assert phase_after == phase_before
+    assert receipts == [("succeeded", "1")] * 6 and len(calls) == 6 and not transport.requests
+    finished = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert finished.wallet == (100, 0) and finished.free_grants == held.free_grants
+    assert finished.snapshots == held.snapshots
+    assert [row[0] for row in finished.ledger] == ["RESERVE", "RELEASE"]
+    print(f"R07 expiry {mode}/{unavailable}/{first}: v1 preserved, calls=6, reserves=1 release=1")
+    print(*logs, sep="\n")
+
+
+def test_r07_controlled_restart_rejects_non_loopback_dsn_before_connect(monkeypatch):
+    local = "postgresql://testuser@127.0.0.1:6543/customer_v3_test"
+    monkeypatch.delenv(CUSTOMER_PRODUCTION_ENV, raising=False)
+    for env in ("PGSERVICE", "PGHOSTADDR", "PGPORT"):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv(DATABASE_URL_ENV, local)
+    assert reference_loopback_enabled()
+    monkeypatch.setenv(DATABASE_URL_ENV, local + "?hostaddr=127.0.0.1")
+    assert reference_loopback_enabled()
+    monkeypatch.setenv(DATABASE_URL_ENV, "postgresql://localhost/demo?hostaddr=127.0.0.1")
+    assert reference_loopback_enabled()
+    for value in (
+        local + "?hostaddr=192.0.2.1",
+        local + "?host=192.0.2.1",
+        "postgresql://localhost/demo",
+        "postgresql://127.0.0.1,127.0.0.2/demo",
+        local + "?service=ambiguous",
+    ):
+        monkeypatch.setenv(DATABASE_URL_ENV, value)
+        assert not reference_loopback_enabled()
+    monkeypatch.setenv(DATABASE_URL_ENV, local)
+    monkeypatch.setenv("PGSERVICE", "ambiguous")
+    assert not reference_loopback_enabled()
+    monkeypatch.delenv("PGSERVICE")
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    assert not reference_loopback_enabled()
+
+    def never_connect():
+        pytest.fail("配置守卫必须先于数据库探活")
+
+    monkeypatch.setattr(generation_worker, "check_pg_ready", never_connect)
+    monkeypatch.setattr(sys, "argv", ["generation_worker", "--r07-resume", "fixed", "--once"])
+    with pytest.raises(SystemExit) as closed:
+        generation_worker.main()
+    assert closed.value.code == 2
+    monkeypatch.delenv("PGHOSTADDR")
+    monkeypatch.setenv(CUSTOMER_PRODUCTION_ENV, "1")
+    assert not reference_loopback_enabled()
