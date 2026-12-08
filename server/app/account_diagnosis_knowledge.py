@@ -348,6 +348,18 @@ class RubricSample:
 
 
 @dataclass(frozen=True)
+class RubricIssue:
+    canonical_video_id: str
+    check: int
+    reason: Literal[
+        "missing_check_evidence", "conflicting_check_evidence", "conflicting_applicability"
+    ]
+    met_refs: tuple[str, ...] = ()
+    unmet_refs: tuple[str, ...] = ()
+    context_refs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class ContentEvaluation:
     dimension: Dimension
     status: Literal["qualitative", "unknown", "not_applicable"]
@@ -359,6 +371,7 @@ class ContentEvaluation:
     missing_reason: str | None
     rubric_version: str = RUBRIC_VERSION
     score: None = None
+    issues: tuple[RubricIssue, ...] = ()
 
 
 def _checklist_anchor(checks: Mapping[int, bool]) -> int | None:
@@ -372,9 +385,9 @@ def evaluate_content(dimension: Dimension, samples: Iterable[RubricSample]) -> C
     seen: set[str] = set()
     anchors: list[int] = []
     evidence: list[ContentEvidence] = []
+    issues: list[RubricIssue] = []
     applicable_count = 0
     assessed = False
-    conflicting = False
     for sample in samples:
         video_id = sample.canonical_video_id
         if not video_id.strip() or video_id in seen:
@@ -385,7 +398,8 @@ def evaluate_content(dimension: Dimension, samples: Iterable[RubricSample]) -> C
             for item in _for_work(video_id, sample.not_applicable_evidence)
             if item.source in rubric.exemption_sources
         ]
-        checks: dict[int, set[bool]] = defaultdict(set)
+        checks: dict[int, dict[bool, list[ContentEvidence]]] = defaultdict(dict)
+        partial_context: dict[int, list[ContentEvidence]] = defaultdict(list)
         for check in sample.checks:
             if (
                 type(check.met) is not bool
@@ -395,46 +409,87 @@ def evaluate_content(dimension: Dimension, samples: Iterable[RubricSample]) -> C
                 raise ValueError("内容评价的检查项或判断结论无效")
             following = _for_work(video_id, check.evidence)
             supporting = [item for item in following if item.source in rubric.sources]
-            if not supporting:
-                continue
-            if check.check == 4 and rubric.comparison_sources:
-                comparing = [item for item in following if item.source in rubric.comparison_sources]
-                if not comparing:
-                    continue
-                supporting.extend(comparing)
-            checks[check.check].add(check.met)
-            evidence.extend(supporting)
+            comparison = rubric.comparison_sources if check.check == 4 else frozenset()
+            comparing = [item for item in following if item.source in comparison]
+            evidence.extend((*supporting, *comparing))
+            if supporting and (not comparison or comparing):
+                checks[check.check].setdefault(check.met, []).extend((*supporting, *comparing))
+            else:
+                partial_context[check.check].extend((*supporting, *comparing))
         evidence.extend(exemptions)
         if exemptions and not checks:
             continue
         applicable_count += 1
+        resolved = {}
+        for index in (1, 2, 3, 4):
+            sides = checks.get(index, {})
+            context_refs = _refs(partial_context[index])
+            if not sides:
+                issues.append(
+                    RubricIssue(
+                        video_id, index, "missing_check_evidence", context_refs=context_refs
+                    )
+                )
+                continue
+            met_refs = _refs(sides.get(True, ()))
+            unmet_refs = _refs(sides.get(False, ()))
+            if exemptions:
+                issues.append(
+                    RubricIssue(
+                        video_id,
+                        index,
+                        "conflicting_applicability",
+                        met_refs,
+                        unmet_refs,
+                        _refs(exemptions),
+                    )
+                )
+            if len(sides) == 2:
+                issues.append(
+                    RubricIssue(
+                        video_id,
+                        index,
+                        "conflicting_check_evidence",
+                        met_refs,
+                        unmet_refs,
+                        context_refs,
+                    )
+                )
+            else:
+                resolved[index] = next(iter(sides))
         if exemptions:
-            # 适用性结论冲突时保留两侧证据，等待重新核对这个样本。
-            conflicting = True
+            # 适用性冲突影响整份样本，复核前不能用其中的局部结果分级。
             continue
-        resolved = {
-            check: next(iter(values)) for check, values in checks.items() if len(values) == 1
-        }
-        conflicting |= len(checks) != len(resolved)
         assessed |= bool(resolved)
         if (anchor := _checklist_anchor(resolved)) is not None:
             anchors.append(anchor)
 
     refs = _refs(evidence)
+    review_reasons = {issue.reason for issue in issues}
+    review_reason = next(
+        (
+            reason
+            for reason in ("conflicting_check_evidence", "conflicting_applicability")
+            if reason in review_reasons
+        ),
+        None,
+    )
     if seen and not applicable_count:
         return ContentEvaluation(
             dimension, "not_applicable", None, len(seen), 0, 0, refs, "no_applicable_samples"
         )
     if not assessed:
-        reason = (
-            "conflicting_check_evidence"
-            if conflicting
-            else "no_check_evidence"
-            if seen
-            else "no_samples"
-        )
+        reason = review_reason or ("no_check_evidence" if seen else "no_samples")
         return ContentEvaluation(
-            dimension, "unknown", None, len(seen), applicable_count, 0, refs, reason
+            dimension,
+            "unknown",
+            None,
+            len(seen),
+            applicable_count,
+            0,
+            refs,
+            reason,
+            issues=tuple(issues),
         )
     if len(anchors) < applicable_count:
         return ContentEvaluation(
@@ -445,7 +500,8 @@ def evaluate_content(dimension: Dimension, samples: Iterable[RubricSample]) -> C
             applicable_count,
             len(anchors),
             refs,
-            "incomplete_check_evidence",
+            review_reason or "incomplete_check_evidence",
+            issues=tuple(issues),
         )
     level = ("未呈现", "较弱", "部分具备", "较充分", "充分")[median_low(anchors)]
     return ContentEvaluation(
