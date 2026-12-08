@@ -4,7 +4,12 @@
 # ruff: noqa: F811, F401
 
 import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from threading import Barrier
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -20,6 +25,7 @@ from test_customer_registration import (
     registration_dsn,
 )
 
+from app import account_diagnosis_job as jobs
 from app.account_diagnosis import (
     _load_prior_actions,
     _load_reference_pool,
@@ -926,3 +932,755 @@ def test_llm_failure_falls_back_to_rules(client, route_state, monkeypatch) -> No
     assert result["narrative"]["generatedBy"] == "rules"
     narrative.assert_called_once()
     enrichment.assert_called_once()
+
+
+_V2_ACCOUNT = "AD01_CANONICAL_DOUYIN_0123456789"
+_V2_URL = "https://www.douyin.com/user/" + _V2_ACCOUNT
+_V2_MISSING = "ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE"
+
+
+@contextmanager
+def _v2_tx(dsn):
+    with psycopg.connect(dsn) as raw:
+        yield BusinessConnection.postgres(raw)
+
+
+def _v2_submit(conn, actor, key, *, input_text=_V2_URL, max_credits=8, options=None):
+    return jobs.submit_task(
+        conn,
+        actor_id=actor,
+        input_text=input_text,
+        platform="douyin",
+        idempotency_key=key,
+        config_version=jobs.DEFAULT_CONFIG_VERSION,
+        max_credits=max_credits,
+        request_options=options,
+    )
+
+
+def _v2_seed_paid(conn, owner, *, credits=100):
+    _seed_tariff(conn.raw)
+    _seed_package_order(conn.raw, owner)
+    _seed_wallet(conn.raw, owner, credits)
+    assert claim_free_quota(conn, owner_id=owner, device_id=None, report_id="v1-used")
+
+
+def _v2_balance(conn, owner):
+    return tuple(
+        conn.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s", (owner,)
+        ).fetchone()
+    )
+
+
+def _v2_effects(conn, owner):
+    return (
+        _v2_balance(conn, owner),
+        [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT report_id FROM account_diagnosis_free_grants WHERE user_id=%s ORDER BY id",
+                (owner,),
+            ).fetchall()
+        ],
+        [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT id,state,charged_credits FROM billing_operations "
+                "WHERE service='account_diagnosis' ORDER BY id"
+            ).fetchall()
+        ],
+        [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT billing_operation_id,type FROM wallet_transactions "
+                "WHERE user_id=%s ORDER BY id",
+                (owner,),
+            ).fetchall()
+        ],
+        conn.execute("SELECT count(*) FROM account_diagnosis_jobs").fetchone()[0],
+        conn.execute("SELECT count(*) FROM account_diagnosis_job_reports").fetchone()[0],
+    )
+
+
+def _v2_document(lease, completeness, **overrides):
+    report = {
+        "schemaVersion": 2,
+        "configVersion": lease.config_version,
+        "account": {"platform": "douyin", "canonicalAccountId": _V2_ACCOUNT},
+        "completeness": completeness,
+        "missingReasons": [] if completeness == "complete" else [_V2_MISSING],
+        "evidence": [],
+    }
+    return {**report, **overrides}
+
+
+def _v2_payload(lease, document, *, evidence_grants=()):
+    # 合成生产器只接受它从采集夹具获得的独立证据，模拟正式序列化的安全边界。
+    def serialize(*, report_id, task_id, owner_id, canonical_account_id, config_version):
+        assert (report_id, task_id, owner_id, canonical_account_id, config_version) == (
+            lease.report_id,
+            lease.task_id,
+            lease.wallet_owner_id,
+            _V2_ACCOUNT,
+            lease.config_version,
+        )
+        if any(evidence not in evidence_grants for evidence in document["evidence"]):
+            raise ValueError("证据归属有误")
+        return document
+
+    return serialize
+
+
+def _v2_acquire(conn, name="test-owner"):
+    lease = jobs.acquire_task(conn, worker_id=name)
+    assert lease is not None
+    return lease
+
+
+def _v2_phase(conn, lease, phase, processed=1):
+    jobs.record_phase(conn, lease=lease, phase=phase, status="running", processed=0)
+    jobs.record_phase(
+        conn, lease=lease, phase=phase, status="succeeded", processed=processed, target=processed
+    )
+
+
+def _v2_ready(conn, lease):
+    task = jobs.bind_canonical_account(
+        conn,
+        lease=lease,
+        canonical_account_id=_V2_ACCOUNT,
+    )
+    assert task.status == "RUNNING"
+    for phase in jobs.PHASES:
+        _v2_phase(conn, lease, phase)
+
+
+def _v2_error(exc, status, code):
+    assert exc.value.status_code == status
+    assert exc.value.detail["code"] == code
+
+
+def _assert_snapshot_rejected(conn, lease, *, actor, publish, report, expected_available, match):
+    before = _v2_effects(conn, lease.wallet_owner_id)
+    task = jobs.get_task(conn, actor_id=actor, task_id=lease.task_id)
+    assert task.report_available is expected_available
+    old = (
+        jobs.get_task_report(conn, actor_id=actor, report_id=task.report_id)
+        if expected_available
+        else None
+    )
+    with pytest.raises(ValueError, match=match):
+        publish(conn, lease=lease, report=_v2_payload(lease, report))
+    assert jobs.get_task(conn, actor_id=actor, task_id=lease.task_id) == task
+    assert _v2_effects(conn, lease.wallet_owner_id) == before
+    if old is not None:
+        assert jobs.get_task_report(conn, actor_id=actor, report_id=task.report_id) == old
+
+
+def test_v2_report_binding_basic_write_pg(client, route_state, monkeypatch):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_basic_write")
+    with _v2_tx(route_state) as conn:
+        _seed_tariff(conn.raw)
+        first = _v2_submit(conn, actor, "first", max_credits=0).task
+        assert first.is_free and not first.report_available
+        with pytest.raises(HTTPException) as exc:
+            jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id)
+        _v2_error(exc, 404, "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND")
+        lease = _v2_acquire(conn)
+        _v2_phase(conn, lease, "snapshot", processed=2)
+
+    with _v2_tx(route_state) as conn:
+        version = _v2_document(lease, "basic_only")
+        for failure in (
+            {"account": None},
+            {"account": {"platform": "douyin", "canonicalAccountId": "other"}},
+            {"configVersion": None},
+            {"configVersion": "stale-version"},
+        ):
+            _assert_snapshot_rejected(
+                conn,
+                lease,
+                actor=actor,
+                publish=jobs.publish_basic_report,
+                report=version | failure,
+                expected_available=False,
+                match="报告账号或配置版本",
+            )
+        _assert_snapshot_rejected(
+            conn,
+            lease,
+            actor=actor,
+            publish=jobs.publish_basic_report,
+            report=version | {"evidence": [{"evidenceId": "foreign-frame"}]},
+            expected_available=False,
+            match="证据归属",
+        )
+        result = jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, version))
+        assert result.report_available and result.report_id == first.report_id
+        saved = jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id)
+        assert saved.version == 1 and saved.kind == "basic"
+        assert (
+            jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, version))
+            == result
+        )
+        assert _v2_effects(conn, actor)[-1] == 1
+
+    with _v2_tx(route_state) as conn:
+        terminal = jobs.finish_task(conn, lease=lease, status="PARTIAL", error_code=_V2_MISSING)
+        assert terminal.report_available and terminal.billed_credits == 0
+        assert not free_quota_claimed(conn, actor)
+        assert jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id) == saved
+
+
+def test_v2_report_binding_terminal_write_rollback_and_cache_pg(client, route_state, monkeypatch):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_terminal_write")
+    with _v2_tx(route_state) as conn:
+        _v2_seed_paid(conn, actor)
+        first = _v2_submit(conn, actor, "paid").task
+        repeated = _v2_submit(conn, actor, "paid")
+        assert repeated.disposition == "idempotent" and repeated.task == first
+        assert _v2_balance(conn, actor) == (92, 8)
+        lease = _v2_acquire(conn)
+        _v2_ready(conn, lease)
+        draft = _v2_document(lease, "basic_only")
+        jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, draft))
+        basic = jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id)
+        evidence = {"evidenceId": "trusted-frame", "timeMs": 0}
+        final = _v2_document(lease, "complete", evidence=[evidence])
+        payload = _v2_payload(lease, final, evidence_grants=(evidence,))
+
+    def publish(conn, *, lease, report):
+        return jobs.finish_task(conn, lease=lease, status="SUCCEEDED", report=report)
+
+    with _v2_tx(route_state) as conn:
+        for failure in (
+            {"account": None, "evidence": []},
+            {"account": {"platform": "douyin", "canonicalAccountId": "other"}, "evidence": []},
+            {"configVersion": None, "evidence": []},
+            {"configVersion": "stale", "evidence": []},
+        ):
+            _assert_snapshot_rejected(
+                conn,
+                lease,
+                actor=actor,
+                publish=publish,
+                report=final | failure,
+                expected_available=True,
+                match="报告账号或配置版本",
+            )
+        _assert_snapshot_rejected(
+            conn,
+            lease,
+            actor=actor,
+            publish=publish,
+            report=final | {"evidence": [{"evidenceId": "forged", "timeMs": 0}]},
+            expected_available=True,
+            match="证据归属",
+        )
+
+    with pytest.raises(RuntimeError, match="模拟终态事务崩溃"), _v2_tx(route_state) as conn:
+        assert publish(conn, lease=lease, report=payload).billed_credits == 8
+        raise RuntimeError("模拟终态事务崩溃")
+
+    with _v2_tx(route_state) as conn:
+        assert jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id) == basic
+        assert jobs.get_task(conn, actor_id=actor, task_id=first.id).status == "RUNNING"
+        assert _v2_balance(conn, actor) == (92, 8)
+        conn.execute("UPDATE billing_tariffs SET unit_credits=19 WHERE service='account_diagnosis'")
+        result = publish(conn, lease=lease, report=payload)
+        assert result.report_id == basic.report_id and result.billed_credits == 8
+        assert publish(conn, lease=lease, report=payload) == result
+        after = jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id)
+        assert after.version == 2 and after.snapshot_id != basic.snapshot_id
+        cached = _v2_submit(conn, actor, "cached", input_text=_V2_URL + "?share=synthetic")
+        assert cached.disposition == "cached" and cached.task == result
+        assert _v2_submit(conn, actor, "cached").disposition == "idempotent"
+        assert _v2_balance(conn, actor) == (92, 0)
+        assert free_quota_claimed(conn, actor)
+        assert _v2_effects(conn, actor)[-2:] == (1, 2)
+
+
+@pytest.mark.parametrize("late_free", [False, True], ids=["paid-hold", "free-hold"])
+def test_v2_late_alias_reuses_immutable_source_pg(client, route_state, monkeypatch, late_free):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_alias")
+    _, other = account(client, "ad01_alias_other")
+    with _v2_tx(route_state) as conn:
+        _v2_seed_paid(conn, actor)
+        source = _v2_submit(conn, actor, "source").task
+        first_lease = _v2_acquire(conn)
+        _v2_ready(conn, first_lease)
+        evidence = {"evidenceId": "source-trusted-frame", "timeMs": 0}
+        document = _v2_document(first_lease, "complete", evidence=[evidence])
+        jobs.finish_task(
+            conn,
+            lease=first_lease,
+            status="SUCCEEDED",
+            report=_v2_payload(first_lease, document, evidence_grants=(evidence,)),
+        )
+        original = jobs.get_task_report(conn, actor_id=actor, report_id=source.report_id)
+        if late_free:
+            release_free_quota(conn, owner_id=actor, report_id="v1-used")
+        late = _v2_submit(conn, actor, "late", input_text="new_alias").task
+        assert late.report_id != source.report_id and not late.report_available
+        assert late.is_free == late_free
+        lease = _v2_acquire(conn)
+        assert _v2_balance(conn, actor) == ((92, 0) if late_free else (84, 8))
+
+    def bind(conn):
+        return jobs.bind_canonical_account(
+            conn, lease=lease, canonical_account_id=_V2_ACCOUNT, account_handle="new_alias"
+        )
+
+    with pytest.raises(RuntimeError, match="回滚缓存关联"), _v2_tx(route_state) as conn:
+        assert bind(conn).report_available
+        raise RuntimeError("回滚缓存关联")
+    with _v2_tx(route_state) as conn:
+        assert not jobs.get_task(conn, actor_id=actor, task_id=late.id).report_available
+        assert _v2_balance(conn, actor) == ((92, 0) if late_free else (84, 8))
+        assert free_quota_claimed(conn, actor)
+
+    def concurrent_bind():
+        with _v2_tx(route_state) as conn:
+            return bind(conn)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: concurrent_bind(), range(2)))
+    assert results[0] == results[1]
+    assert results[0].status == "SUCCEEDED" and results[0].billed_credits == 0
+    assert results[0].report_id == late.report_id
+    with _v2_tx(route_state) as conn:
+        alias = jobs.get_task_report(conn, actor_id=actor, report_id=late.report_id)
+        assert (alias.snapshot_id, alias.source_task_id, alias.version, alias.report) == (
+            original.snapshot_id,
+            source.id,
+            original.version,
+            original.report,
+        )
+        assert alias.report_id == late.report_id and alias.task_id == late.id
+        assert _v2_submit(conn, actor, "next", input_text="new_alias").task.id == source.id
+        assert _v2_submit(conn, actor, "late", input_text="new_alias").task.id == late.id
+        with pytest.raises(HTTPException) as exc:
+            jobs.get_task_report(conn, actor_id=other, report_id=late.report_id)
+        _v2_error(exc, 404, "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND")
+        assert _v2_balance(conn, actor) == (92, 0)
+        assert free_quota_claimed(conn, actor) is not late_free
+        assert _v2_effects(conn, actor)[-2:] == (2, 1)
+        if not late_free:
+            released = conn.execute(
+                "SELECT w.type FROM wallet_transactions w "
+                "JOIN billing_operations b ON b.id=w.billing_operation_id "
+                "WHERE b.source_id=%s ORDER BY w.type",
+                (late.id,),
+            ).fetchall()
+            assert [row[0] for row in released] == ["RELEASE", "RESERVE"]
+
+
+def test_v2_shared_wallet_permissions_real_membership_pg(client, route_state, monkeypatch):
+    from test_sub_account_permissions import _create_sub, _set_permissions, _sub_session
+
+    from app.customer_sub_account_routes import router as sub_router
+    from app.usage_billing import resolve_wallet_owner
+
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    client.app.include_router(sub_router)
+    headers, actor = account(client, "ad01_scope_master")
+    sub_name = "ad01_scope_sub"
+    created = _create_sub(
+        client,
+        headers,
+        username=sub_name,
+        permissions={
+            "businesses": ["viral_data"],
+            "allow_api_keys": False,
+            "allow_publish_accounts": False,
+        },
+    )
+    assert created.status_code == 201, created.text
+    subordinate = created.json()["id"]
+    _, signed_in = _sub_session(client, sub_name)
+    assert signed_in["user_id"] == subordinate
+
+    with _v2_tx(route_state) as conn:
+        _v2_seed_paid(conn, actor)
+        assert resolve_wallet_owner(conn, subordinate) == actor
+        task = _v2_submit(conn, actor, "owner-secret-key").task
+        lease = _v2_acquire(conn)
+        _v2_phase(conn, lease, "snapshot")
+        basic = _v2_document(lease, "basic_only")
+        jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, basic))
+
+    def attempt(conn, operation):
+        if operation == "read":
+            return jobs.get_task(conn, actor_id=subordinate, task_id=task.id)
+        if operation == "cancel":
+            return jobs.cancel_task(conn, actor_id=subordinate, task_id=task.id)
+        if operation == "report":
+            return jobs.get_task_report(conn, actor_id=subordinate, report_id=task.report_id)
+        return _v2_submit(conn, subordinate, "owner-secret-key")
+
+    with _v2_tx(route_state) as conn:
+        before = _v2_effects(conn, actor)
+        for operation in ("read", "cancel", "report", "submit"):
+            with pytest.raises(HTTPException) as exc:
+                attempt(conn, operation)
+            _v2_error(exc, 403, "SUB_ACCOUNT_FEATURE_DISABLED")
+        assert _v2_effects(conn, actor) == before
+
+    updated = _set_permissions(client, headers, subordinate, businesses=["account_diagnosis"])
+    assert updated.status_code == 200, updated.text
+    with _v2_tx(route_state) as conn:
+        for operation in ("read", "cancel", "report", "submit"):
+            with pytest.raises(HTTPException) as exc:
+                attempt(conn, operation)
+            _v2_error(
+                exc,
+                404,
+                "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND"
+                if operation == "report"
+                else "ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND",
+            )
+        assert _v2_effects(conn, actor) == before
+        assert _v2_submit(conn, actor, "owner-secret-key").task.id == task.id
+        assert jobs.cancel_task(conn, actor_id=actor, task_id=task.id).status == "CANCELED"
+        assert _v2_balance(conn, actor) == (100, 0)
+        assert jobs.cancel_task(conn, actor_id=actor, task_id=task.id).report_available
+
+
+def test_v2_concurrent_submission_and_worker_claims_pg(client, route_state, monkeypatch):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    actors = [account(client, f"ad01_parallel_{i}")[1] for i in range(5)]
+    with _v2_tx(route_state) as conn:
+        for actor in actors:
+            _v2_seed_paid(conn, actor)
+    admission_start = Barrier(9)
+
+    def submit(index):
+        actor = actors[max(index - 4, 0)]
+        key = "repeat" if index in (0, 1) else f"parallel-{index}"
+        with _v2_tx(route_state) as conn:
+            admission_start.wait(timeout=10)
+            return actor, _v2_submit(conn, actor, key)
+
+    with ThreadPoolExecutor(max_workers=9) as pool:
+        results = list(pool.map(submit, range(9)))
+    first_payer = [s for actor, s in results if actor == actors[0]]
+    assert len({s.task.id for s in first_payer}) == 1
+    assert set(s.disposition for s in first_payer) == {"created", "in_flight", "idempotent"}
+    claims_start = Barrier(5)
+    hold_claim = Barrier(5)
+
+    def claim(index):
+        with _v2_tx(route_state) as conn:
+            claims_start.wait(timeout=10)
+            lease = _v2_acquire(conn, f"worker-{index}")
+            # 所有工作线程持有已获得行锁，防止测试退化成按顺序领取。
+            hold_claim.wait(timeout=10)
+            return lease
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        leases = list(pool.map(claim, range(5)))
+    assert {lease.task_id for lease in leases} == {s.task.id for _, s in results}
+    with _v2_tx(route_state) as conn:
+        assert jobs.acquire_task(conn, worker_id="extra") is None
+        for lease in leases:
+            assert _v2_balance(conn, lease.wallet_owner_id) == (92, 8)
+            jobs.finish_task(
+                conn, lease=lease, status="FAILED", error_code="SYNTHETIC_SOURCE_FAILED"
+            )
+            assert _v2_balance(conn, lease.wallet_owner_id) == (100, 0)
+        assert _v2_effects(conn, actors[0])[-2:] == (5, 0)
+
+
+def test_v2_worker_real_basic_and_v1_compatibility_when_closed_pg(client, route_state, monkeypatch):
+    from app import account_diagnosis_basic_worker as worker
+
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_background_paid")
+    _, v1_actor = account(client, "ad01_closed_v1")
+    source = _L2Client()
+    monkeypatch.setattr(worker, "account_diagnosis_client_from_settings", lambda conn: source)
+    monkeypatch.setattr(
+        "app.account_diagnosis.account_diagnosis_client_from_settings", lambda conn: source
+    )
+    with _v2_tx(route_state) as conn:
+        _v2_seed_paid(conn, actor)
+        task = _v2_submit(conn, actor, "preserved").task
+        assert _v2_balance(conn, actor) == (92, 8)
+        with pytest.raises(HTTPException) as exc:
+            create_diagnosis(
+                conn, user_id=actor, target=_target("sec-v1-other"), input_url="synthetic"
+            )
+        _v2_error(exc, 409, "ACCOUNT_DIAGNOSIS_IN_PROGRESS")
+
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "0")
+    with _v2_tx(route_state) as conn:
+        assert not jobs.quote_task(conn, actor_id=actor).enabled
+        assert _v2_submit(conn, actor, "preserved").task.id == task.id
+        with pytest.raises(HTTPException) as exc:
+            _v2_submit(conn, actor, "blocked")
+        _v2_error(exc, 503, "ACCOUNT_DIAGNOSIS_V2_DISABLED")
+    assert worker.run_diagnosis_job_once(lambda: _v2_tx(route_state), worker_id="basic")
+    assert not worker.run_diagnosis_job_once(lambda: _v2_tx(route_state), worker_id="idle")
+
+    with _v2_tx(route_state) as conn:
+        current = jobs.get_task(conn, actor_id=actor, task_id=task.id)
+        assert current.status == "PARTIAL" and current.report_id == task.report_id
+        assert current.report_available and current.billed_credits == 0
+        assert current.phases[0].processed == len(_posts().posts)
+        assert current.phases[0].processed == current.phases[0].target
+        assert all(phase.status == "skipped" for phase in current.phases[1:])
+        report = jobs.get_task_report(conn, actor_id=actor, report_id=task.report_id)
+        assert report.report["dataLevel"] == "L2"
+        assert report.report["missingReasons"] == [_V2_MISSING]
+        assert _v2_balance(conn, actor) == (100, 0)
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM account_diagnosis_job_calls "
+                "WHERE task_id=%s AND status='succeeded'",
+                (task.id,),
+            ).fetchone()[0]
+            == 4
+        )
+        v1 = create_diagnosis(
+            conn, user_id=v1_actor, target=_target("sec-v1-active"), input_url="test"
+        )
+        assert (
+            v1["status"] == "SUCCEEDED"
+            and v1["report"]["score"] == report.report["legacyScore"]["score"]
+        )
+
+
+@pytest.mark.parametrize(
+    ("status", "reclaim"),
+    [("SUCCEEDED", False), ("FAILED", False), ("CANCELED", False), ("SUCCEEDED", True)],
+    ids=["success", "failure", "cancellation", "safe-reclaim"],
+)
+def test_v2_pinned_wallet_survives_actor_reassignment_pg(
+    client,
+    route_state,
+    monkeypatch,
+    status,
+    reclaim,
+):
+    from test_sub_account_permissions import _create_sub
+
+    from app.customer_sub_account_routes import router as sub_router
+
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    client.app.include_router(sub_router)
+    owner_headers, original = account(client, "ad01_wallet_original")
+    _, new = account(client, "ad01_wallet_new")
+    created = _create_sub(client, owner_headers, username="ad01_wallet_employee")
+    assert created.status_code == 201, created.text
+    actor = created.json()["id"]
+    with _v2_tx(route_state) as conn:
+        _v2_seed_paid(conn, original)
+        _seed_wallet(conn.raw, new, 80)
+        task = _v2_submit(conn, actor, "pin-owner").task
+        row = conn.execute(
+            "SELECT wallet_owner_id,billing_operation_id FROM account_diagnosis_jobs WHERE id=%s",
+            (task.id,),
+        ).fetchone()
+        operation_id = row["billing_operation_id"]
+        assert row["wallet_owner_id"] == original and operation_id
+        operation = conn.execute(
+            "SELECT user_id,source_id,pricing_snapshot_json FROM billing_operations WHERE id=%s",
+            (operation_id,),
+        ).fetchone()
+        assert operation["user_id"] == actor and operation["source_id"] == task.id
+        assert (
+            json.loads(operation["pricing_snapshot_json"])["reserved_wallet_owner_id"] == original
+        )
+        assert _v2_balance(conn, original) == (92, 8)
+        old_lease = _v2_acquire(conn)
+        _v2_ready(conn, old_lease)
+        conn.execute("UPDATE users SET parent_user_id=%s WHERE id=%s", (new, actor))
+        with pytest.raises(HTTPException) as exc:
+            jobs.cancel_task(conn, actor_id=actor, task_id=task.id)
+        _v2_error(exc, 404, "ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND")
+        if reclaim:
+            conn.execute(
+                "UPDATE account_diagnosis_jobs "
+                "SET lease_until=clock_timestamp()-interval '1 second' WHERE id=%s",
+                (task.id,),
+            )
+
+    with _v2_tx(route_state) as conn:
+        lease = _v2_acquire(conn, "replacement") if reclaim else old_lease
+        if reclaim:
+            assert lease.token != old_lease.token
+            with pytest.raises(jobs.LeaseLost):
+                jobs.heartbeat_task(conn, lease=old_lease)
+            assert (
+                jobs.checkpoint_for(conn, lease=lease, phase="action_plan")[0].status == "succeeded"
+            )
+
+    def settle():
+        with _v2_tx(route_state) as conn:
+            payload = (
+                _v2_payload(lease, _v2_document(lease, "complete"))
+                if status == "SUCCEEDED"
+                else None
+            )
+            return jobs.finish_task(
+                conn,
+                lease=lease,
+                status=status,
+                report=payload,
+                error_code=None if status == "SUCCEEDED" else "SYNTHETIC_INTERRUPTED",
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _: settle(), range(2)))
+    charge = 8 if status == "SUCCEEDED" else 0
+    assert outcomes[0] == outcomes[1] and outcomes[0].billed_credits == charge
+    with _v2_tx(route_state) as conn:
+        assert _v2_balance(conn, original) == (100 - charge, 0)
+        assert _v2_balance(conn, new) == (80, 0)
+        assert free_quota_claimed(conn, original)
+        assert not free_quota_claimed(conn, new)
+        actual = conn.execute(
+            "SELECT user_id,actor_user_id,type FROM wallet_transactions "
+            "WHERE billing_operation_id=%s ORDER BY created_at,id",
+            (operation_id,),
+        ).fetchall()
+        assert sorted(tuple(row) for row in actual) == sorted(
+            [
+                (original, actor, "RESERVE"),
+                (original, actor, "SETTLE" if charge else "RELEASE"),
+            ]
+        )
+        operation = conn.execute(
+            "SELECT state,charged_credits FROM billing_operations WHERE id=%s", (operation_id,)
+        ).fetchone()
+        assert tuple(operation) == ("CANCELLED" if status == "CANCELED" else status, charge)
+
+
+def test_v2_subprocess_crash_unknown_call_releases_original_wallet_pg(
+    client,
+    route_state,
+    monkeypatch,
+):
+    from test_sub_account_permissions import _create_sub
+
+    from app.customer_sub_account_routes import router as sub_router
+
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    client.app.include_router(sub_router)
+    headers, original = account(client, "ad01_crash_master")
+    _, new = account(client, "ad01_crash_new")
+    created = _create_sub(client, headers, username="ad01_crash_employee")
+    assert created.status_code == 201, created.text
+    actor = created.json()["id"]
+    with _v2_tx(route_state) as conn:
+        _v2_seed_paid(conn, original)
+        _seed_wallet(conn.raw, new, 80)
+        task = _v2_submit(conn, actor, "crash").task
+
+    # 子进程提交收据后立即退出，模拟上游可能已经收到请求、应用未保存结果。
+    program = """
+import os
+import sys
+import psycopg
+from app import account_diagnosis_job as jobs
+from app.db_portable import BusinessConnection
+with psycopg.connect(sys.argv[1]) as raw:
+    conn = BusinessConnection.postgres(raw)
+    lease = jobs.acquire_task(conn, worker_id="process-crash")
+    assert lease is not None
+    jobs.record_phase(conn, lease=lease, phase="snapshot", status="running", processed=0)
+    key = jobs.begin_external_operation(conn, lease=lease, phase="snapshot", sample_key="profile")
+    assert key.status == "new"
+print(key.key, flush=True)
+os._exit(71)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", program, route_state],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert child.returncode == 71, child.stderr
+    operation_key = child.stdout.strip()
+    with _v2_tx(route_state) as conn:
+        call = conn.execute(
+            "SELECT status FROM account_diagnosis_job_calls WHERE operation_key=%s",
+            (operation_key,),
+        ).fetchone()
+        assert call[0] == "started"
+        assert _v2_balance(conn, original) == (92, 8)
+        conn.execute("UPDATE users SET parent_user_id=%s WHERE id=%s", (new, actor))
+        conn.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp()-interval '1 second' "
+            "WHERE id=%s",
+            (task.id,),
+        )
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "0")
+
+    def recover():
+        with _v2_tx(route_state) as conn:
+            assert jobs.acquire_task(conn, worker_id="must-not-replay") is None
+            return jobs.recover_tasks(conn)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: recover(), range(2))) == [0, 1]
+    with _v2_tx(route_state) as conn:
+        final = conn.execute(
+            "SELECT status,error_code,billed_credits,billing_operation_id "
+            "FROM account_diagnosis_jobs WHERE id=%s",
+            (task.id,),
+        ).fetchone()
+        assert tuple(final)[:3] == ("FAILED", "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN", 0)
+        receipt = conn.execute(
+            "SELECT status,audit_ref FROM account_diagnosis_job_calls WHERE operation_key=%s",
+            (operation_key,),
+        ).fetchone()
+        assert tuple(receipt) == ("uncertain", operation_key)
+        assert _v2_balance(conn, original) == (100, 0)
+        assert _v2_balance(conn, new) == (80, 0)
+        ledger = conn.execute(
+            "SELECT user_id,type FROM wallet_transactions "
+            "WHERE billing_operation_id=%s ORDER BY type",
+            (final["billing_operation_id"],),
+        ).fetchall()
+        assert [tuple(row) for row in ledger] == [(original, "RELEASE"), (original, "RESERVE")]
+        assert free_quota_claimed(conn, original) and not free_quota_claimed(conn, new)
+
+
+def test_v2_admission_refuses_bad_input_and_stale_quotes_and_daily_limit_pg(
+    client,
+    route_state,
+    monkeypatch,
+):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_admission")
+    with _v2_tx(route_state) as conn:
+        _v2_seed_paid(conn, actor)
+        before = _v2_effects(conn, actor)
+        with pytest.raises(HTTPException) as exc:
+            _v2_submit(conn, actor, "bad", input_text="https://example.com/user/not-douyin")
+        _v2_error(exc, 422, "ACCOUNT_LINK_UNSUPPORTED_PLATFORM")
+        with pytest.raises(HTTPException) as exc:
+            _v2_submit(conn, actor, "low", max_credits=0)
+        _v2_error(exc, 409, "ACCOUNT_DIAGNOSIS_QUOTE_CHANGED")
+        assert _v2_effects(conn, actor) == before
+
+    for i in range(3):
+        with _v2_tx(route_state) as conn:
+            task = _v2_submit(conn, actor, f"attempt-{i}").task
+            with pytest.raises(HTTPException) as exc:
+                _v2_submit(conn, actor, f"attempt-{i}", options={"mode": "other"})
+            _v2_error(exc, 409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT")
+            assert jobs.cancel_task(conn, actor_id=actor, task_id=task.id).status == "CANCELED"
+
+    with _v2_tx(route_state) as conn:
+        with pytest.raises(HTTPException) as exc:
+            _v2_submit(conn, actor, "limited")
+        _v2_error(exc, 429, "ACCOUNT_DIAGNOSIS_DAILY_LIMIT")
+        assert _v2_balance(conn, actor) == (100, 0)
+        assert _v2_effects(conn, actor)[-2:] == (3, 0)
