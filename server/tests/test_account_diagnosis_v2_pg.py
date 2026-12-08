@@ -359,7 +359,11 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
         if "frameText" in record.covered_fields:
             assert record.scope == scope
             assert record.original_sha256 == digest and record.time_ms == 1200
-            assert record.content_sha256 == frame_digests[record.work_id.canonical_video_id]
+            name = record.work_id.canonical_video_id
+            assert record.content_sha256 == frame_digests[name]
+            if record.source == "media":
+                assert record.source_record_ref == repeated_input_ref
+                assert record.derived_from == good_frames[name]
         try:
             return orig_media_grant(scope, record)
         except ValueError as exc:
@@ -382,14 +386,17 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                 "evidence": [row for row in report.report.evidence if row.evidenceId != frame_id]
             }
         )
-        wrong_timestamp = report.report.model_copy(
-            update={
-                "evidence": [
-                    row.model_copy(update={"timeMs": 1300}) if row == text_row else row
-                    for row in report.report.evidence
-                ]
-            }
-        )
+
+        def tamper(changes):
+            return report.report.model_copy(
+                update={
+                    "evidence": [
+                        row.model_copy(update=changes) if row == text_row else row
+                        for row in report.report.evidence
+                    ]
+                }
+            )
+
         wrong_grant = tuple(
             replace(row, owner_id="other-wallet") if row.evidence == text_row else row
             for row in report.grants
@@ -401,7 +408,13 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                 no_frame,
                 tuple(row for row in report.grants if row.evidence.evidenceId != frame_id),
             ),
-            ("wrong-public-time", wrong_timestamp, report.grants),
+            ("wrong-public-time", tamper({"timeMs": 1300}), report.grants),
+            ("wrong-public-work", tamper({"canonicalVideoId": "foreign-video"}), report.grants),
+            (
+                "wrong-public-author",
+                tamper({"canonicalAccountId": "foreign-account"}),
+                report.grants,
+            ),
             ("wrong-wallet-grant", report.report, wrong_grant),
         ):
             with pytest.raises(ValueError):
@@ -427,6 +440,8 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
         "duplicate-public-id",
         "missing-frame",
         "wrong-public-time",
+        "wrong-public-work",
+        "wrong-public-author",
         "wrong-wallet-grant",
     ]
     assert rejected_supports == {"original", "frame", "time", "work", "account", "scope"}
@@ -443,7 +458,12 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     assert len(works) == own_stage["processed"] == document["coverage"]["ownAnalyzed"] == 3
     claim = next(row for row in document["findings"] if row["text"] == quoted_speech)
     assert claim["kind"] == "unknown" and claim["confidence"] == "low"
-    assert {rows[ref]["canonicalVideoId"] for ref in claim["evidenceRefs"]} == {speech_work}
+    speech_rows = [rows[ref] for ref in claim["evidenceRefs"]]
+    assert {row["canonicalVideoId"] for row in speech_rows} == {speech_work}
+    assert {field for row in speech_rows for field in row["coveredFields"]} == {
+        "audio",
+        "transcript",
+    }
     assert not any(
         finding["kind"] != "unknown" and speech in finding["text"]
         for finding in [
@@ -453,7 +473,8 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     )
     text_refs = set()
     observed_refs = set(claim["evidenceRefs"])
-    for name in text_works:
+    readback = {}
+    for name in sorted(text_works):
         finding = next(row for row in works[name]["findings"] if row["text"] == quoted_panel)
         assert finding["kind"] == "observed"
         assert good_frames[name] in finding["evidenceRefs"]
@@ -464,8 +485,18 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
         }
         text_refs.add(text["evidenceId"])
         observed_refs.update(finding["evidenceRefs"])
+        readback[name] = {
+            "time_ms": 1200,
+            "text": quoted_panel,
+            "evidence": finding["evidenceRefs"],
+        }
     assert len(text_refs) == 2 and repeated_input_ref not in text_refs
     assert "OWN_MEDIA_SUPPORT_UNAVAILABLE" in document["missingReasons"]
+    assert client.get(report_path).status_code == 401
+    for foreign in (actors.outsider_headers, actors.master_headers):
+        _assert_error(
+            client.get(report_path, headers=foreign), 404, "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND"
+        )
     for ref in observed_refs:
         path = f"{report_path}/evidence/{ref}"
         response = client.get(path, headers=headers, params={"snapshotVersion": 2})
@@ -481,15 +512,43 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                 404,
                 "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
             )
+    actors.set_sub_scope(client, ["viral_data"])
+    for path in (report_path, f"{report_path}/evidence/{min(text_refs)}"):
+        _assert_error(client.get(path, headers=headers), 403, "SUB_ACCOUNT_FEATURE_DISABLED")
     after = diagnosis_effects(route_state, actors.wallet_owner_id)
     assert after.wallet == (100, 0) and after.free_grants == [(V1_REPORT_ID,)]
     assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
     assert [row[2] for row in after.snapshots] == [1, 2]
     print(
-        "e1466: two scope-specific frame text grants + original frames at 1200 ms; "
-        "one unknown-only speech retained; own coverage 3/6; "
-        "source and publish negatives rejected; "
-        "wallet 92+8 held then 100+0, RESERVE/RELEASE, billing 0"
+        "e1466 "
+        + json.dumps(
+            {
+                "http_report_and_evidence": 200,
+                "denials": {
+                    "version": 404,
+                    "out_of_scope": 404,
+                    "unauthenticated": 401,
+                    "business": 403,
+                },
+                "snapshot_versions": [1, 2],
+                "frame_text": readback,
+                "pending_speech": {
+                    "kind": claim["kind"],
+                    "text": claim["text"],
+                    "work": speech_work,
+                },
+                "own_coverage": [own_stage["processed"], own_stage["target"]],
+                "rejected_inputs": sorted(rejected_supports),
+                "rejected_publications": blocked,
+                "rejected_publications_wallet": [92, 8],
+                "wallet_after": after.wallet,
+                "ledger": [row[0] for row in after.ledger],
+                "status": task["status"],
+                "billed": task["billedCredits"],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
     )
 
 
