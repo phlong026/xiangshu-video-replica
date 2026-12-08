@@ -9,6 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from statistics import median
 
 import psycopg
 import pytest
@@ -223,6 +224,40 @@ def test_six_reference_works_and_same_observation_peer_baseline(storage, videos)
         assert unused.evidence.evidence_id in metric.evidence.input_refs
         assert metric.baseline.work_count == 7 and metric.baseline.account_count == 7
         assert metric.basis.play_definition == unused.play_definition
+    # 锁内持久化所需的落选组成员和显示作品都来自原始可信记录。
+    bindings = batch.private_frame_bindings()
+    group_frame = formats[unused.evidence.work_id][1]
+    assert bindings[group_frame.evidence_id]["role"] == "group_format"
+    assert bindings[group_frame.evidence_id]["sourceObservationId"] == unused.evidence.evidence_id
+    assert {
+        bindings[frame.evidence_id]["role"] for item in batch.works for frame in item.frames
+    } == {"frame"}
+    assert bindings[group_frame.evidence_id]["pngSize"] == len(
+        storage.get_object(group_frame.asset_key)
+    )
+    assert "originalAssetId" not in json.dumps(batch.provenance_checkpoint())
+    if path := os.getenv("AD07_REVIEW_CHECKPOINT"):
+        scrubbed = {
+            ref: {
+                **binding,
+                "originalAssetId": "<private-original>",
+                "frameAssetId": "<private-frame>",
+            }
+            for ref, binding in bindings.items()
+        }
+        Path(path).write_text(
+            json.dumps(
+                {
+                    **batch.provenance_checkpoint(),
+                    "frameBindings": scrubbed,
+                    "actionRefs": batch.action_reference_refs([item.id for item in batch.works]),
+                    "phase": batch.phase,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
     assert len(batch.action_reference_refs([item.id for item in batch.works])) == 4
     assert len(batch.action_reference_refs([batch.works[0].id] * 6)) == 1
     assert not batch.action_reference_refs(
@@ -460,6 +495,255 @@ def test_observations_are_never_reassembled_from_secondary_rows(storage, videos)
     assert (
         not rejected.works and "REFERENCE_SOURCE_OR_IDENTITY_UNVERIFIED" in rejected.missing_reasons
     )
+
+
+@pytest.mark.parametrize(
+    "loss, reason",
+    [
+        ("revoke", "REFERENCE_FORMAT_AUTHORIZATION_UNAVAILABLE"),
+        ("no-grant", "REFERENCE_FORMAT_AUTHORIZATION_UNAVAILABLE"),
+        ("no-original", "REFERENCE_FORMAT_ORIGINAL_UNAVAILABLE"),
+        ("changed-original", "REFERENCE_FORMAT_ORIGINAL_UNAVAILABLE"),
+        ("no-png", "REFERENCE_FORMAT_FRAME_MISSING_OR_CHANGED"),
+        ("changed-png", "REFERENCE_FORMAT_FRAME_MISSING_OR_CHANGED"),
+        ("wrong-pts", "REFERENCE_FORMAT_BINDING_INVALID"),
+        ("borrowed-identical-png", "REFERENCE_FORMAT_BINDING_INVALID"),
+    ],
+)
+def test_revoked_or_unverifiable_seventh_member_recomputes_both_baselines(
+    storage,
+    videos,
+    loss,
+    reason,
+):
+    discovery = _discovery()
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    formats = _formats(discovery, storage, sources)
+    seventh, other = tuple(sources)[:2]
+    fact = discovery.collection.works[0]
+    form, frame = formats[seventh]
+    original = sources[seventh].original
+    no_read = lambda asset: loss != "revoke" or asset.work_id != seventh  # noqa: E731
+    options = dict(
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        formats=formats,
+        model=_model,
+        transcribe=_asr,
+    )
+    if loss == "no-grant":
+        del sources[seventh]
+    elif loss == "no-original":
+        storage.delete_object(f"authorized/{seventh.canonical_video_id}/video")
+    elif loss == "changed-original":
+        storage.put_object(
+            f"authorized/{seventh.canonical_video_id}/video",
+            videos["short"],
+            content_type="video/mp4",
+        )
+    elif loss == "no-png":
+        storage.delete_object(frame.asset_key)
+    elif loss == "changed-png":
+        storage.put_object(frame.asset_key, b"changed image", content_type="image/png")
+    elif loss == "wrong-pts":
+        formats[seventh] = form, replace(frame, time_ms=1)
+    elif loss == "borrowed-identical-png":
+        other_frame = formats[other][1]
+        assert frame.content_sha256 == other_frame.content_sha256
+        formats[seventh] = form, replace(frame, asset_key=other_frame.asset_key)
+
+    batch = content.analyze_reference_works(discovery, authorize_media=no_read, **options)
+    assert batch.phase == ("succeeded", 6, 6)
+    assert dict(batch.comparison_rejections)[fact.evidence_ref] == reason
+    assert fact.evidence_ref in {row.evidence.evidence_id for row in batch.source_observations}
+    assert seventh not in {proof.frame.work_id for proof in batch.frame_proofs}
+    assert frame.evidence_id not in {row.evidence_id for row in batch.trusted_evidence}
+    balances = {
+        _id(row): (row.likes + row.comments + row.collects + row.shares, row.play_count)
+        for row in discovery.collection.works[1:]
+    }
+    for name in ("relativeInteractionIndex", "relativePlayIndex"):
+        relatives = [metric for metric in batch.derived_metrics if metric.name == name]
+        assert len(relatives) == 6
+        values = {
+            work: count / plays if name == "relativePlayIndex" else count
+            for work, (count, plays) in balances.items()
+        }
+        for metric in relatives:
+            assert metric.baseline.work_count == 6 and metric.baseline.median == median(
+                values.values()
+            )
+            assert metric.value == pytest.approx(
+                values[metric.evidence.work_id] / metric.baseline.median
+            )
+            assert (
+                len(metric.evidence.input_refs) == 12
+                and fact.evidence_ref not in metric.evidence.input_refs
+            )
+    if loss == "revoke":
+        with pytest.raises(ValueError, match=reason):
+            content.verify_reference_frame(
+                original,
+                frame,
+                scope=SCOPE,
+                storage=storage,
+                source_observation_id=fact.evidence_ref,
+                authorize_media=no_read,
+            )
+
+
+def test_deleted_selected_comparison_frame_is_not_repaired_before_comparison(storage, videos):
+    discovery = _discovery()
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    formats = _formats(discovery, storage, sources)
+    first = _id(discovery.collection.works[-1])
+    form, frame = formats[first]
+    storage.delete_object(frame.asset_key)
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        formats=formats,
+        model=_model,
+        transcribe=_asr,
+    )
+    assert batch.phase == ("succeeded", 6, 6) and storage.head_object(frame.asset_key) is not None
+    assert (
+        dict(batch.comparison_rejections)[form.observation_ref]
+        == "REFERENCE_FORMAT_FRAME_MISSING_OR_CHANGED"
+    )
+    assert all(
+        frame.evidence_id not in metric.evidence.input_refs for metric in batch.derived_metrics
+    )
+
+
+def test_unselected_frame_lost_during_analysis_cannot_enter_baseline(storage, videos):
+    discovery = _discovery()
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    formats = _formats(discovery, storage, sources)
+    unused = _id(discovery.collection.works[0])
+    form, frame = formats[unused]
+
+    def model(request):
+        if storage.head_object(frame.asset_key) is not None:
+            storage.delete_object(frame.asset_key)
+        return _model(request)
+
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        formats=formats,
+        model=model,
+        transcribe=_asr,
+    )
+    assert batch.phase == ("succeeded", 6, 6)
+    assert (
+        dict(batch.comparison_rejections)[form.observation_ref]
+        == "REFERENCE_FORMAT_FRAME_MISSING_OR_CHANGED"
+    )
+    assert all(
+        frame.evidence_id not in metric.evidence.input_refs for metric in batch.derived_metrics
+    )
+
+
+def test_source_pts_is_not_reconstructed_from_milliseconds(monkeypatch, tmp_path):
+    original = tmp_path / "source"
+    original.write_bytes(b"\x1aE\xdf\xa3")
+    facts = {
+        "format": {"start_time": "2.0"},
+        "streams": [{"time_base": "1/10000"}],
+        "frames": [{"pts": 20001}, {"pts": 20004}, {"pts": 20602}],
+    }
+    monkeypatch.setattr(content, "_tool", lambda *args: (json.dumps(facts).encode(), b""))
+    assert content._original_frame_pts(original, 0, {0, 60}) == ({60: 20602}, "1/10000")
+
+
+def test_private_frame_reader_rechecks_authorization_original_and_png(storage, videos):
+    discovery = _discovery(count=1)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    result = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=_model,
+        transcribe=_asr,
+    )
+    proof = result.frame_proofs[0]
+    assert proof.frame.time_ms == 0 and proof.role == "peer_reference_frame"
+    assert proof.original_size == len(videos["talking"])
+    png = content.read_verified_reference_frame(
+        proof, scope=SCOPE, storage=storage, authorize_media=lambda _: True
+    )
+    assert (
+        len(png) == proof.png_size and hashlib.sha256(png).hexdigest() == proof.frame.content_sha256
+    )
+    with pytest.raises(ValueError, match="AUTHORIZATION"):
+        content.read_verified_reference_frame(
+            proof, scope=SCOPE, storage=storage, authorize_media=lambda _: False
+        )
+    storage.delete_object(f"authorized/{proof.frame.work_id.canonical_video_id}/video")
+    with pytest.raises(ValueError, match="ORIGINAL"):
+        content.read_verified_reference_frame(
+            proof, scope=SCOPE, storage=storage, authorize_media=lambda _: True
+        )
+
+
+@pytest.mark.parametrize("attempt_limit, expected", [(0, 0), (6, 5), (7, 6)])
+def test_backfill_only_spends_approved_attempts_including_provider_failures(
+    storage,
+    videos,
+    monkeypatch,
+    attempt_limit,
+    expected,
+):
+    discovery = _discovery(count=8)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    highest, failing = [_id(row) for row in discovery.collection.works[-1:-3:-1]]
+    sources[highest] = replace(sources[highest], analysis_allowed=False)
+    media_calls = []
+    actual_analysis = content.analyze_work
+
+    def trace_analysis(work, **kwargs):
+        media_calls.append(work)
+        return actual_analysis(work, **kwargs)
+
+    def failing_model(request):
+        if request.evidence[0].work_id == failing:
+            raise TimeoutError("受控模型超时")
+        return _model(request)
+
+    monkeypatch.setattr(content, "analyze_work", trace_analysis)
+    result = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=failing_model,
+        transcribe=_asr,
+        analysis_attempt_limit=attempt_limit,
+    )
+    assert result.phase[1:] == (expected, 6)
+    assert highest not in media_calls
+    assert (
+        result.spend.attempted
+        == result.spend.model_calls
+        == result.spend.asr_calls
+        == attempt_limit
+    )
+    diagnostics = {item.id: item.missing_reasons for item in result.works}
+    assert diagnostics[highest] == ("REFERENCE_ANALYSIS_PERMISSION_UNAVAILABLE",)
+    if attempt_limit:
+        assert failing in media_calls and "REFERENCE_MEDIA_MODEL_INVALID" in diagnostics[failing]
+    if expected == 6:
+        assert result.module.status == "available"
+    else:
+        assert "REFERENCE_ANALYSIS_BUDGET_EXHAUSTED" in result.missing_reasons
+        assert "REFERENCE_SAMPLE_INSUFFICIENT" in result.missing_reasons
 
 
 @pytest.mark.pg
