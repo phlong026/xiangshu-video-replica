@@ -815,7 +815,9 @@ def create_diagnosis(
         "SELECT pg_try_advisory_xact_lock(hashtext(%s))",
         (f"account_diagnosis:owner:{owner}",),
     ).fetchone()
-    if lock_row is None or not lock_row[0]:
+    from app.account_diagnosis_job import active_job
+
+    if lock_row is None or not lock_row[0] or active_job(conn, owner) is not None:
         raise HTTPException(
             409,
             detail={

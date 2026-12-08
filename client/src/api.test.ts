@@ -1,5 +1,6 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { paths } from "./generated/api";
 import { sampleFactsShot } from "./test/shotFacts";
 
 const nativeDownload = vi.hoisted(() => ({
@@ -30,6 +31,7 @@ import {
   completeVideoUpload,
   confirmOralVoice,
   confirmSourceFrame,
+  createAccountDiagnosisV2Task,
   createGenerationBatch,
   createGenerationResultPreviewUrl,
   createGenerationTaskPreviewUrl,
@@ -51,6 +53,8 @@ import {
   fetchReplicaPromptHistory,
   fetchViralVideoSource,
   generateFirstFrames,
+  getAccountDiagnosisEntryAvailability,
+  getAccountDiagnosisV2Evidence,
   getAssetDownloadUrl,
   getCachedCharacterAssetUrl,
   getCharacterReferenceRecommendation,
@@ -127,6 +131,144 @@ import {
   waitForScriptRewriteTask,
   waitForSourceFrameTask,
 } from "./api";
+
+describe("账号诊断 V2 API", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ["报价关闭", 200],
+    ["旧服务端没有报价路由", 404],
+  ])("%s时读取 V1 可用状态", async (_, status) => {
+    const availability = {
+      enabled: true,
+      freeQuota: false,
+      member: true,
+      priceCredits: 20,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ enabled: false }, { status }))
+      .mockResolvedValueOnce(Response.json(availability));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(getAccountDiagnosisEntryAvailability()).resolves.toEqual({
+      version: 1,
+      availability,
+    });
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      "/api/account-diagnosis/v2/quote",
+      "/api/account-diagnosis/availability",
+    ]);
+  });
+
+  it("报价开放时使用 V2 并保留报价", async () => {
+    const quote = {
+      enabled: true,
+      freeQuota: false,
+      member: true,
+      priceCredits: 20,
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json(quote));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(getAccountDiagnosisEntryAvailability()).resolves.toEqual({
+      version: 2,
+      quote,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("V2 准入权限错误保留原错误码", async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      Response.json(
+        {
+          detail: {
+            code: "SUB_ACCOUNT_FEATURE_DISABLED",
+            message: "权限受限",
+          },
+        },
+        { status: 403 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(getAccountDiagnosisEntryAvailability()).rejects.toMatchObject({
+      code: "SUB_ACCOUNT_FEATURE_DISABLED",
+      status: 403,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("V2 兼容请求参数和业务拒绝两类 422", async () => {
+    type SubmissionError =
+      paths["/api/account-diagnosis/v2/tasks"]["post"]["responses"][422]["content"]["application/json"];
+    const invalidRequest: SubmissionError = {
+      detail: [
+        {
+          loc: ["body", "maxCredits"],
+          type: "int_type",
+          msg: "Input should be a valid integer",
+          input: "sample",
+        },
+      ],
+    };
+    const refused: SubmissionError = {
+      detail: {
+        code: "ACCOUNT_DIAGNOSIS_UNSUPPORTED_PLATFORM",
+        message: "目前仅支持抖音账号诊断。",
+      },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(invalidRequest, { status: 422 }))
+      .mockResolvedValueOnce(Response.json(refused, { status: 422 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const payload = { input: "example", maxCredits: 1 };
+    await expect(
+      createAccountDiagnosisV2Task(payload, "validation"),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: "VALIDATION_ERROR",
+      message: "诊断任务提交失败：提交参数：格式不正确，请检查后重试",
+    });
+    await expect(
+      createAccountDiagnosisV2Task(payload, "business"),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: "ACCOUNT_DIAGNOSIS_UNSUPPORTED_PLATFORM",
+      message: expect.stringContaining("目前仅支持抖音账号诊断"),
+    });
+  });
+
+  it("提交保留调用者确认的额度和幂等键，证据读取携带快照版本", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => Response.json({}));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await createAccountDiagnosisV2Task(
+      { input: "example", maxCredits: 20 },
+      "request-key",
+    );
+    await getAccountDiagnosisV2Evidence("report-1", "frame-1", 2);
+
+    const [submissionUrl, submission] = fetchMock.mock.calls[0] ?? [];
+    expect(new URL(submissionUrl).pathname).toBe(
+      "/api/account-diagnosis/v2/tasks",
+    );
+    expect(new Headers(submission.headers).get("Idempotency-Key")).toBe(
+      "request-key",
+    );
+    expect(JSON.parse(submission.body)).toEqual({
+      input: "example",
+      maxCredits: 20,
+    });
+    const evidenceUrl = new URL(fetchMock.mock.calls[1]?.[0]);
+    expect(evidenceUrl.pathname).toBe(
+      "/api/account-diagnosis/v2/reports/report-1/evidence/frame-1",
+    );
+    expect(evidenceUrl.searchParams.get("snapshotVersion")).toBe("2");
+  });
+});
 
 describe("上传复刻发起契约", () => {
   afterEach(() => {

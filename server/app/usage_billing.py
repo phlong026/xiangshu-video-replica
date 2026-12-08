@@ -48,6 +48,7 @@ def accept_operation(
     request_fingerprint: str = "",
     pricing_snapshot: dict[str, Any] | None = None,
     collection_batch_id: str | None = None,
+    pin_wallet_owner: bool = False,
 ) -> str:
     """Called in the task-creation transaction, before any paid upstream submission.
 
@@ -58,7 +59,8 @@ def accept_operation(
     # A user-scoped lock also serializes free requests without a wallet row.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("billing:user:" + user_id,))
     old = conn.execute(
-        "SELECT id, budget_units, request_fingerprint FROM billing_operations WHERE "
+        "SELECT id, budget_units, request_fingerprint, pricing_snapshot_json "
+        "FROM billing_operations WHERE "
         "user_id=%s AND service=%s "
         "AND source_id=%s AND billing_round=%s",
         (user_id, service, source_id, billing_round),
@@ -71,6 +73,13 @@ def accept_operation(
             raise HTTPException(
                 409,
                 detail={"code": "BILLING_REQUEST_CONFLICT", "message": "计费用量与原请求不一致。"},
+            )
+        if pin_wallet_owner and not _pinned_wallet_owner(
+            json.loads(str(old["pricing_snapshot_json"]))
+        ):
+            raise HTTPException(
+                409,
+                detail={"code": "BILLING_REQUEST_CONFLICT", "message": "原请求缺少付款归属。"},
             )
         return str(old["id"])
     # The wallet owner is resolved before pricing so the customer's package
@@ -86,6 +95,10 @@ def accept_operation(
         if pricing_snapshot is not None
         else retail_snapshot(conn, service, units, user_id=wallet_owner_id)
     )
+    # 异步任务付款主体来自实际预留账户，不信任传入的计价字段。
+    snapshot.pop("reserved_wallet_owner_id", None)
+    if pin_wallet_owner:
+        snapshot["reserved_wallet_owner_id"] = wallet_owner_id
     if snapshot["service"] != service or snapshot["unit"] != SERVICES[service].unit:
         raise ValueError("计价快照科目不匹配")
     snapshot.update(units=str(amount(units)), credits=credits_from_snapshot(snapshot, units))
@@ -310,7 +323,9 @@ def _ledger(
             reserved,
             billing_round,
             f"usage:{kind}:{operation_id}",
-            json.dumps(snapshot),
+            json.dumps(
+                {key: value for key, value in snapshot.items() if key != "reserved_wallet_owner_id"}
+            ),
             actor_user_id,
             snapshot_discount_rate(snapshot),
             operation_id,
@@ -329,6 +344,11 @@ def find_operation(
     return str(row["id"]) if row else None
 
 
+def _pinned_wallet_owner(snapshot: dict[str, Any]) -> str | None:
+    owner = snapshot.get("reserved_wallet_owner_id")
+    return owner if isinstance(owner, str) and owner.strip() else None
+
+
 def finish_operation(
     conn: BusinessConnection,
     *,
@@ -336,6 +356,7 @@ def finish_operation(
     units: Decimal | str | int | float,
     succeeded: bool,
     cancelled: bool = False,
+    require_pinned_wallet_owner: bool = False,
 ) -> int:
     operation = conn.execute(
         "SELECT * FROM billing_operations WHERE id=%s FOR UPDATE", (operation_id,)
@@ -356,7 +377,13 @@ def finish_operation(
     if reserved:
         # Always lock the wallet before funding lots, matching acceptance lock
         # order. The payer is the master's wallet when the actor is a sub.
-        wallet_owner_id = resolve_wallet_owner(conn, str(operation["user_id"]))
+        if require_pinned_wallet_owner or "reserved_wallet_owner_id" in snapshot:
+            pinned_owner = _pinned_wallet_owner(snapshot)
+            if pinned_owner is None:
+                raise RuntimeError("预留积分缺少有效原付款账户")
+            wallet_owner_id = pinned_owner
+        else:
+            wallet_owner_id = resolve_wallet_owner(conn, str(operation["user_id"]))
         conn.execute("SELECT user_id FROM wallets WHERE user_id=%s FOR UPDATE", (wallet_owner_id,))
     revenue: Decimal | None = Decimal(0)
     remaining = charged

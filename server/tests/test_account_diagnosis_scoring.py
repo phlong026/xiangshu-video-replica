@@ -287,3 +287,63 @@ def test_diagnose_is_deterministic_and_serializable() -> None:
 
     assert report_to_dict(first) == report_to_dict(second)
     assert json.loads(json.dumps(report_to_dict(first), ensure_ascii=False))["score"] == first.score
+
+
+def test_v1_baseline_for_v2_compatibility() -> None:
+    # 固定 main 3e62a4d7 的输出，不从待测实现动态生成预期值。
+    cases = (
+        (
+            _snapshot(_account(aweme_count=0, total_favorited=0)),
+            (16, "B", "风险", "L1", 0, True),
+            ((8, 8), (0, 15), (1, 30), (0, 20), (0, 15), (5, 10)),
+            (),
+        ),
+        (
+            _snapshot(
+                _account(follower_count=10_000),
+                tuple(_video(i, 600 if i < 2 else 0, days_ago=10 + i) for i in range(10)),
+            ),
+            (60, "B", "待优化", "L1", 10, False),
+            ((8, 8), (14, 15), (15, 30), (9, 20), (4, 10), (6, 10)),
+            (("throttled", "medium"),),
+        ),
+        (
+            _snapshot(
+                videos=tuple(
+                    _video(
+                        i,
+                        3000 + i * 20,
+                        days_ago=10 - i,
+                        comments=150,
+                        shares=150,
+                        collects=100,
+                        play_count=20_000 + i * 100,
+                    )
+                    for i in range(10)
+                ),
+            ),
+            (92, "B", "优质", "L2", 10, False),
+            ((8, 8), (14, 15), (26, 30), (20, 20), (14, 15), (8, 10)),
+            (),
+        ),
+    )
+    for snapshot, summary, dimensions, risks in cases:
+        report = diagnose(snapshot)
+        assert (
+            report.score,
+            report.tier,
+            report.rating,
+            report.data_level,
+            report.sample_size,
+            report.low_confidence,
+        ) == summary
+        assert tuple(d.key for d in report.dimensions) == (
+            "profile",
+            "productivity",
+            "engagement",
+            "quality",
+            "trend",
+            "audience",
+        )
+        assert tuple((d.score, d.effective_full) for d in report.dimensions) == dimensions
+        assert tuple((r.kind, r.level) for r in report.risks) == risks

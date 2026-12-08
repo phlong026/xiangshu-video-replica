@@ -8996,6 +8996,37 @@ export type AccountDiagnosisHistoryItem = {
   account: AccountDiagnosisAccount | null;
 };
 
+export type AccountDiagnosisV2Quote =
+  components["schemas"]["DiagnosisQuoteResponse"];
+type DiagnosisTaskRequest = components["schemas"]["DiagnosisTaskRequest"];
+export type AccountDiagnosisV2Request = Omit<
+  DiagnosisTaskRequest,
+  "platform"
+> & {
+  // 省略时由服务端选择抖音。
+  platform?: DiagnosisTaskRequest["platform"];
+};
+export type AccountDiagnosisV2Task =
+  components["schemas"]["DiagnosisTaskResponse"];
+export type AccountDiagnosisV2Submission =
+  components["schemas"]["DiagnosisTaskSubmissionResponse"];
+export type AccountDiagnosisV2Report =
+  components["schemas"]["DiagnosisReportResponse"];
+export type AccountDiagnosisV2Evidence =
+  components["schemas"]["DiagnosisEvidenceResponse"];
+
+export const ACCOUNT_DIAGNOSIS_V2_TABS = {
+  overview: ["health", "funnel"],
+  content: ["contentMix", "ownComparison", "contentEvaluation"],
+  benchmark: ["benchmarkAccounts", "referenceWorks"],
+  recommendations: ["profile", "commentInsights", "actionCards"],
+  creation: ["topics", "plan"],
+  history: ["plan"],
+} as const satisfies Record<
+  string,
+  readonly (keyof AccountDiagnosisV2Report["report"]["modules"])[]
+>;
+
 export type ViralPlatform = "douyin" | "wechat_channels" | "xiaohongshu";
 export type ViralSort = "hot" | "latest";
 /** 搜索时间范围（跨平台中立枚举；两个平台由服务端映射到各自的取值）。 */
@@ -9212,6 +9243,86 @@ export function getAccountDiagnosis(
     "诊断报告读取失败",
     {},
     10_000,
+  );
+}
+
+const ACCOUNT_DIAGNOSIS_V2_PATH = "/api/account-diagnosis/v2";
+
+export function getAccountDiagnosisV2Quote(): Promise<AccountDiagnosisV2Quote> {
+  return requestApiJson(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/quote`,
+    "诊断报价读取失败",
+  );
+}
+
+export async function getAccountDiagnosisEntryAvailability(): Promise<
+  | { version: 1; availability: AccountDiagnosisAvailability }
+  | { version: 2; quote: AccountDiagnosisV2Quote }
+> {
+  try {
+    const quote = await getAccountDiagnosisV2Quote();
+    if (quote.enabled) return { version: 2, quote };
+  } catch (error) {
+    // 旧服务端没有 V2 报价路由；权限或网络错误仍交给调用者处理。
+    if ((error as RequestError).status !== 404) throw error;
+  }
+  return { version: 1, availability: await getAccountDiagnosisAvailability() };
+}
+
+export function createAccountDiagnosisV2Task(
+  payload: AccountDiagnosisV2Request,
+  idempotencyKey: string,
+): Promise<AccountDiagnosisV2Submission> {
+  return requestApiJson(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/tasks`,
+    "诊断任务提交失败",
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export function getAccountDiagnosisV2Task(
+  taskId: string,
+): Promise<AccountDiagnosisV2Task> {
+  return requestApiJson(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/tasks/${encodeURIComponent(taskId)}`,
+    "诊断任务读取失败",
+  );
+}
+
+export function cancelAccountDiagnosisV2Task(
+  taskId: string,
+): Promise<AccountDiagnosisV2Task> {
+  return requestApiJson(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/tasks/${encodeURIComponent(taskId)}/cancel`,
+    "诊断任务取消失败",
+    { method: "POST" },
+  );
+}
+
+export function getAccountDiagnosisV2Report(
+  reportId: string,
+): Promise<AccountDiagnosisV2Report> {
+  return requestApiJson(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/reports/${encodeURIComponent(reportId)}`,
+    "诊断报告读取失败",
+  );
+}
+
+export function getAccountDiagnosisV2Evidence(
+  reportId: string,
+  evidenceId: string,
+  snapshotVersion: number,
+): Promise<AccountDiagnosisV2Evidence> {
+  const query = new URLSearchParams({
+    snapshotVersion: String(snapshotVersion),
+  });
+  return requestApiJson(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/reports/${encodeURIComponent(reportId)}/evidence/${encodeURIComponent(evidenceId)}?${query}`,
+    "诊断证据读取失败",
   );
 }
 

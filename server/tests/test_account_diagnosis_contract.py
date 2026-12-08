@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+import pytest
+from pydantic import ValidationError
+from test_account_diagnosis_scoring import _snapshot
+
+from app.account_diagnosis_contract import (
+    DiagnosisEvidence,
+    DiagnosisEvidenceGrant,
+    DiagnosisFinding,
+    DiagnosisReportDocumentV2,
+    DiagnosisReportV2,
+    build_basic_report,
+    prepare_report_snapshot,
+    serialize_report_snapshot,
+)
+from app.account_diagnosis_scoring import diagnose, report_to_dict
+
+
+def _evidence() -> DiagnosisEvidence:
+    return DiagnosisEvidence.model_validate(
+        {
+            "evidenceId": "frame-a",
+            "platform": "douyin",
+            "canonicalAccountId": "example-account",
+            "canonicalVideoId": "example-video",
+            "source": "media",
+            "capturedAt": "2026-12-08T00:00:00Z",
+            "timeMs": 0,
+        }
+    )
+
+
+def test_v2_round_trip_keeps_data_level_separate_from_completeness() -> None:
+    report = DiagnosisReportV2(
+        dataLevel="L2",
+        completeness="partial",
+        missingReasons=["BENCHMARK_UNAVAILABLE"],
+        findings=[DiagnosisFinding(text="首帧有标题", kind="observed", evidenceRefs=["frame-a"])],
+        evidence=[_evidence()],
+    )
+    reloaded = DiagnosisReportV2.model_validate_json(report.model_dump_json())
+    assert reloaded == report
+    assert reloaded.schemaVersion == 2
+    assert reloaded.evidence[0].timeMs == 0
+
+
+def test_v2_rejects_unbound_or_ambiguous_facts() -> None:
+    with pytest.raises(ValidationError, match="事实观察必须提供证据"):
+        DiagnosisFinding(text="事实", kind="observed")
+    finding = DiagnosisFinding(text="事实", kind="observed", evidenceRefs=["frame-b"])
+    with pytest.raises(ValidationError, match="只能引用本报告"):
+        DiagnosisReportV2(
+            dataLevel="L1", completeness="complete", findings=[finding], evidence=[_evidence()]
+        )
+    with pytest.raises(ValidationError, match="证据编号不能重复"):
+        DiagnosisReportV2(
+            dataLevel="L1", completeness="complete", evidence=[_evidence(), _evidence()]
+        )
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [{"timeMs": -1}, {"timeMs": "0"}, {"canonicalVideoId": None}, {"source": "public"}],
+)
+def test_v2_rejects_invalid_frame_metadata(patch: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        DiagnosisEvidence.model_validate({**_evidence().model_dump(), **patch})
+
+
+def test_v2_requires_missing_reason_for_partial_report() -> None:
+    with pytest.raises(ValidationError, match="须说明缺项"):
+        DiagnosisReportV2(dataLevel="L1", completeness="basic_only")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["evidence_id_and_ref", "account_id", "frame_video_id", "finding_text", "missing_reason"],
+)
+def test_v2_json_rejects_whitespace_at_each_evidence_field(case: str) -> None:
+    evidence = _evidence().model_dump(mode="json")
+    finding = {"text": "有首帧标题", "kind": "observed", "evidenceRefs": ["frame-a"]}
+    document = {
+        "schemaVersion": 2,
+        "dataLevel": "L1",
+        "completeness": "partial",
+        "missingReasons": ["BENCHMARK_UNAVAILABLE"],
+        "evidence": [evidence],
+        "findings": [finding],
+    }
+    assert DiagnosisReportV2.model_validate_json(json.dumps(document)).evidence[0].timeMs == 0
+    if case == "evidence_id_and_ref":
+        evidence["evidenceId"] = " "
+        finding["evidenceRefs"] = [" "]
+    elif case == "account_id":
+        evidence["canonicalAccountId"] = " \t"
+    elif case == "frame_video_id":
+        evidence["canonicalVideoId"] = " "
+    elif case == "finding_text":
+        finding["text"] = " "
+    elif case == "missing_reason":
+        document["missingReasons"] = [" "]
+    with pytest.raises(ValidationError):
+        DiagnosisReportV2.model_validate_json(json.dumps(document))
+
+
+@pytest.fixture
+def basic_document() -> DiagnosisReportDocumentV2:
+    return build_basic_report(
+        _snapshot(),
+        canonical_account_id="example-account",
+        config_version="test-v2",
+        evidence=[_evidence()],
+    )
+
+
+def test_v2_basic_report_preserves_v1_score_and_explains_missing_fields(
+    basic_document: DiagnosisReportDocumentV2,
+) -> None:
+    legacy = basic_document.legacyScore.model_dump(mode="json", exclude={"rubricVersion"})
+    assert legacy == report_to_dict(diagnose(_snapshot()))
+    assert basic_document.analysisStage == "snapshot"
+    assert basic_document.completeness == "basic_only"
+    assert len(basic_document.modules.model_dump()) == 12
+    assert basic_document.modules.health.evidenceRefs == ["frame-a"]
+    funnel = basic_document.modules.funnel.data
+    assert funnel is not None
+    assert funnel.openingRetention.value is None
+    assert funnel.openingRetention.missingReason
+    assert basic_document.modules.commentInsights.status == "unavailable"
+    assert basic_document.modules.commentInsights.missingReasons == ["评论分析尚未开放。"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"owner_id": "different-wallet"},
+        {"report_id": "different-report"},
+        {"task_id": "different-task"},
+        {"target_account_id": "different-account"},
+        {"evidence": _evidence().model_copy(update={"timeMs": 100})},
+    ],
+)
+def test_v2_rejects_evidence_from_different_scope_or_with_edited_metadata(
+    basic_document: DiagnosisReportDocumentV2, overrides: dict[str, str | DiagnosisEvidence]
+) -> None:
+    grant = DiagnosisEvidenceGrant(
+        report_id="report-a",
+        task_id="task-a",
+        owner_id="wallet-a",
+        target_account_id="example-account",
+        evidence=_evidence(),
+    )
+    scope = {
+        "report_id": grant.report_id,
+        "task_id": grant.task_id,
+        "owner_id": grant.owner_id,
+        "canonical_account_id": grant.target_account_id,
+        "config_version": basic_document.configVersion,
+    }
+    encoded = serialize_report_snapshot(basic_document, **scope, grants=[grant])
+    assert DiagnosisReportDocumentV2.model_validate(encoded) == basic_document
+    with pytest.raises(ValueError, match="授权采集记录"):
+        serialize_report_snapshot(basic_document, **scope, grants=[replace(grant, **overrides)])
+
+
+@pytest.mark.parametrize(
+    ("account_id", "video_id", "finding_refs", "message"),
+    [
+        ("example-account", "other-video", ["frame-a"], "账号或作品不一致"),
+        ("other-account", "example-video", ["frame-a"], "账号或作品不一致"),
+        ("example-account", "example-video", ["unknown-ref"], "只能引用本报告"),
+    ],
+)
+def test_v2_enforces_nested_video_evidence(
+    basic_document: DiagnosisReportDocumentV2,
+    account_id: str,
+    video_id: str,
+    finding_refs: list[str],
+    message: str,
+) -> None:
+    doc = basic_document.model_dump(mode="json")
+    doc["modules"]["ownComparison"] = {
+        "status": "available",
+        "data": {
+            "high": [
+                {
+                    "canonicalAccountId": account_id,
+                    "canonicalVideoId": video_id,
+                    "evidenceRefs": ["frame-a"],
+                    "findings": [
+                        {"kind": "observed", "text": "首帧有文字", "evidenceRefs": finding_refs}
+                    ],
+                },
+            ],
+            "low": [],
+        },
+    }
+    with pytest.raises(ValidationError, match=message):
+        DiagnosisReportDocumentV2.model_validate(doc)
+
+
+def test_v2_peer_evidence_requires_exact_server_grant(
+    basic_document: DiagnosisReportDocumentV2,
+) -> None:
+    doc = basic_document.model_dump(mode="json")
+    peer_evidence = DiagnosisEvidence.model_validate(
+        {
+            **_evidence().model_dump(),
+            "evidenceId": "peer-frame",
+            "canonicalAccountId": "peer-account",
+            "canonicalVideoId": "peer-video",
+        }
+    )
+    doc["evidence"].append(peer_evidence.model_dump(mode="json"))
+    doc.update(completeness="partial", analysisStage="benchmark")
+    doc["coverage"]["benchmarkFound"] = 1
+    doc["modules"]["benchmarkAccounts"] = {
+        "status": "available",
+        "data": [
+            {
+                "canonicalAccountId": "peer-account",
+                "evidenceRefs": ["peer-frame"],
+                "matchReason": {
+                    "kind": "observed",
+                    "text": "样本标题涉及同类建造业务",
+                    "evidenceRefs": ["peer-frame"],
+                },
+            }
+        ],
+    }
+    report = DiagnosisReportDocumentV2.model_validate(doc)
+    scope = dict(
+        report_id="report-a",
+        task_id="task-a",
+        owner_id="wallet-a",
+        canonical_account_id="example-account",
+        config_version=basic_document.configVersion,
+    )
+    grant = DiagnosisEvidenceGrant("report-a", "task-a", "wallet-a", "example-account", _evidence())
+    with pytest.raises(ValueError, match="授权采集记录"):
+        serialize_report_snapshot(report, **scope, grants=[grant])
+    serialized = serialize_report_snapshot(
+        report, **scope, grants=[grant, replace(grant, evidence=peer_evidence)]
+    )
+    assert serialized["evidence"][1]["canonicalVideoId"] == "peer-video"
+
+
+def test_v2_publication_revalidates_mutated_report_json(
+    basic_document: DiagnosisReportDocumentV2,
+) -> None:
+    observed = DiagnosisFinding(text="首帧有文字", kind="observed", evidenceRefs=["frame-a"])
+    basic_document.findings.append(observed)
+    grant = DiagnosisEvidenceGrant("report-a", "task-a", "wallet-a", "example-account", _evidence())
+    publish = prepare_report_snapshot(basic_document, [grant])
+    scope = dict(
+        report_id="report-a",
+        task_id="task-a",
+        owner_id="wallet-a",
+        canonical_account_id="example-account",
+        config_version=basic_document.configVersion,
+    )
+    assert serialize_report_snapshot(publish.report, grants=publish.grants, **scope)["findings"][0][
+        "evidenceRefs"
+    ] == ["frame-a"]
+    observed.evidenceRefs.clear()
+    with pytest.raises(ValidationError, match="事实观察必须提供证据"):
+        serialize_report_snapshot(publish.report, grants=publish.grants, **scope)
+
+
+@pytest.mark.parametrize("succeeded", [True, False])
+def test_async_billing_uses_original_payer_after_reassignment(monkeypatch, succeeded):
+    import json
+    from unittest.mock import Mock
+
+    from app import usage_billing as billing
+
+    snapshot = {
+        "service": "account_diagnosis",
+        "unit": billing.SERVICES["account_diagnosis"].unit,
+        "enabled": True,
+        "unit_credits": "20",
+        "unit_rounding": "exact",
+        "discount_basis_points": 10_000,
+        "consumption_rounding": "ceil",
+        "points_per_yuan": "100",
+        "reserved_wallet_owner_id": "untrusted-input",
+    }
+    operation = {}
+    main = Mock()
+    main.api_key_id = None
+    main.auth_source = "session"
+    amounts = {"wallet-a": [100, 0], "wallet-b": [55, 45]}
+    parent = ["wallet-a"]
+
+    def execute(sql, args=()):
+        result = Mock()
+        result.rowcount = 1
+        if "pg_advisory" in sql:
+            pass
+        elif sql.startswith("SELECT id, budget_units"):
+            result.fetchone.return_value = operation or None
+        elif sql.startswith("SELECT parent_user_id"):
+            result.fetchone.return_value = (parent[0],)
+        elif sql.startswith("SELECT available_credits"):
+            result.fetchone.return_value = (amounts[args[0]][0],)
+        elif "available_credits=available_credits-%s" in sql:
+            available, reserved, owner, _ = args
+            amounts[owner][0] -= available
+            amounts[owner][1] += reserved
+        elif sql.startswith("SELECT id,credits,remaining_credits"):
+            result.fetchall.return_value = []
+        elif sql.startswith("INSERT INTO billing_operations"):
+            operation.update(
+                id=args[0],
+                user_id=args[1],
+                billing_round=args[5],
+                pricing_snapshot_json=args[9],
+                budget_units=args[11],
+                reserved_credits=args[12],
+                funding_json=args[13],
+                request_fingerprint=args[14],
+                state="PENDING",
+            )
+        elif sql.startswith("SELECT * FROM billing_operations"):
+            result.fetchone.return_value = operation
+        elif sql.startswith("SELECT user_id FROM wallets"):
+            assert args == ("wallet-a",)
+        elif "available_credits=available_credits+%s" in sql:
+            refund, reserved, owner, _ = args
+            amounts[owner][0] += refund
+            amounts[owner][1] -= reserved
+        elif sql.startswith("UPDATE billing_operations SET state="):
+            operation.update(state=args[0], actual_units=args[1], charged_credits=args[2])
+        else:
+            pytest.fail(f"Unexpected SQL: {sql}")
+        return result
+
+    main.execute.side_effect = execute
+    monkeypatch.setattr(billing, "enforce_sub_account_feature", Mock())
+    monkeypatch.setattr(billing, "enforce_sub_account_quota", Mock())
+    ledger = Mock()
+    monkeypatch.setattr(billing, "_ledger", ledger)
+    args = dict(
+        user_id="employee",
+        service="account_diagnosis",
+        source_id="example-task",
+        units=1,
+        pricing_snapshot=snapshot,
+        pin_wallet_owner=True,
+    )
+    first = billing.accept_operation(main, **args)
+    assert json.loads(operation["pricing_snapshot_json"])["reserved_wallet_owner_id"] == "wallet-a"
+    assert snapshot["reserved_wallet_owner_id"] == "untrusted-input"
+    assert amounts == {"wallet-a": [80, 20], "wallet-b": [55, 45]}
+    parent[0] = "wallet-b"
+    assert billing.accept_operation(main, **args) == first
+    recorded = operation["pricing_snapshot_json"]
+    operation["pricing_snapshot_json"] = json.dumps(snapshot | {"reserved_wallet_owner_id": None})
+    outcome = dict(
+        operation_id=first,
+        units=1,
+        succeeded=succeeded,
+        cancelled=not succeeded,
+        require_pinned_wallet_owner=True,
+    )
+    with pytest.raises(RuntimeError, match="缺少有效原付款账户"):
+        billing.finish_operation(main, **outcome)
+    assert amounts == {"wallet-a": [80, 20], "wallet-b": [55, 45]}
+    operation["pricing_snapshot_json"] = recorded
+    charged = 20 if succeeded else 0
+    assert billing.finish_operation(main, **outcome) == charged
+    assert billing.finish_operation(main, **outcome) == charged
+    assert amounts == {"wallet-a": [100 - charged, 0], "wallet-b": [55, 45]}
+    assert [call.args[2:5] for call in ledger.call_args_list] == [
+        ("wallet-a", 1, "RESERVE"),
+        ("wallet-a", 1, "SETTLE" if succeeded else "RELEASE"),
+    ]
