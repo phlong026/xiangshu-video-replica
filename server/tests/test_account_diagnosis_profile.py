@@ -276,6 +276,121 @@ def test_ambiguous_voice_reference_keeps_independent_segment_routing_and_counts(
     ]
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["source-order", "reversed-order"])
+def test_shared_voice_reference_across_formats_keeps_located_segments(reverse: bool) -> None:
+    real = WorkFormat.REAL_PERSON_TALKING
+    site = WorkFormat.CONSTRUCTION_FOOTAGE
+    digital = WorkFormat.DIGITAL_HUMAN_TALKING
+    observations = (
+        WorkObservation("media_provenance", "shared-media", format=real, segment_id="clip-a"),
+        WorkObservation("media_provenance", "frame-a", format=real, segment_id="clip-a"),
+        WorkObservation("media_provenance", "shared-media", format=site, segment_id="clip-b"),
+        WorkObservation("media_provenance", "shared-media", format=digital),
+    )
+    work = ProfileWork(
+        "cross-format-shared",
+        NOW - timedelta(days=4),
+        observations[::-1] if reverse else observations,
+    )
+    mix = classify_recent_works((work,), collected_at=NOW)
+    (classified,) = mix.works
+    assert {label.value: label.evidence_refs for label in classified.formats} == {
+        site: ("shared-media",),
+        real: ("frame-a",),
+    }
+    (review,) = classified.format_conflicts
+    assert (review.scope, review.segment_key, review.reason, review.status) == (
+        "evidence_ref",
+        "shared-media",
+        "ambiguous_segment",
+        "review_required",
+    )
+    assert {(item.ref, item.source) for item in review.real_person_evidence} == {
+        ("shared-media", "media_provenance"),
+        ("frame-a", "media_provenance"),
+    }
+    assert [(item.ref, item.source) for item in review.digital_human_evidence] == [
+        ("shared-media", "media_provenance"),
+    ]
+    assert mix.sample_size == mix.format_conflict_count == 1
+    assert {row.label: row.work_count for row in mix.rows if row.dimension == "format"} == {
+        site: 1,
+        real: 1,
+    }
+
+
+@pytest.mark.parametrize("located_voice_ref", ["shared-media", "frame-a"])
+def test_multiple_formats_on_one_segment_allow_unique_binding(located_voice_ref: str) -> None:
+    real = WorkFormat.REAL_PERSON_TALKING
+    site = WorkFormat.CONSTRUCTION_FOOTAGE
+    digital = WorkFormat.DIGITAL_HUMAN_TALKING
+    located = (
+        WorkObservation("media_provenance", located_voice_ref, format=real, segment_id="clip-a"),
+        WorkObservation("media_provenance", "shared-media", format=site, segment_id="clip-a"),
+        WorkObservation("caption", "shared-media", format=site, segment_id="untrusted-clip"),
+        WorkObservation("visual", "shared-media", format=digital, segment_id="untrusted-voice"),
+    )
+    baseline = classify_work(ProfileWork("one", NOW, located))
+    assert {label.value for label in baseline.formats} == {real, site}
+    assert baseline.format_conflicts == ()
+
+    combined = classify_work(
+        ProfileWork(
+            "one",
+            NOW,
+            (
+                *located,
+                WorkObservation("media_provenance", "shared-media", format=digital),
+            ),
+        )
+    )
+    assert [label.value for label in combined.formats] == [site]
+    (conflict,) = combined.format_conflicts
+    assert (conflict.scope, conflict.segment_key, conflict.reason) == (
+        "segment",
+        "clip-a",
+        "conflicting_labels",
+    )
+    assert [item.ref for item in conflict.real_person_evidence] == [located_voice_ref]
+    assert [item.ref for item in conflict.digital_human_evidence] == ["shared-media"]
+
+
+def test_shared_reference_segment_ids_do_not_cross_work_boundaries() -> None:
+    real = WorkFormat.REAL_PERSON_TALKING
+    site = WorkFormat.CONSTRUCTION_FOOTAGE
+    digital = WorkFormat.DIGITAL_HUMAN_TALKING
+    mature = NOW - timedelta(days=4)
+    voice_work = ProfileWork(
+        "voice-work",
+        mature,
+        (
+            WorkObservation("media_provenance", "shared-media", format=real, segment_id="clip-a"),
+            WorkObservation("media_provenance", "shared-media", format=digital),
+        ),
+    )
+    site_work = ProfileWork(
+        "site-work",
+        mature,
+        (WorkObservation("media_provenance", "shared-media", format=site, segment_id="clip-b"),),
+    )
+    mix = classify_recent_works((voice_work, site_work), collected_at=NOW)
+    works = {work.canonical_video_id: work for work in mix.works}
+    assert works["voice-work"].formats == ()
+    (conflict,) = works["voice-work"].format_conflicts
+    assert (conflict.scope, conflict.segment_key, conflict.reason) == (
+        "segment",
+        "clip-a",
+        "conflicting_labels",
+    )
+    assert [label.value for label in works["site-work"].formats] == [site]
+    assert works["site-work"].format_conflicts == ()
+    assert (mix.sample_size, mix.format_conflict_count) == (2, 1)
+    assert {row.label: row.work_count for row in mix.rows if row.dimension == "format"} == {
+        site: 1,
+        None: 1,
+    }
+
+
 @pytest.mark.parametrize(
     "placeholder",
     [" \t", "  UnKnOwN  ", "未公开", "未披露", "N/A", " n / a ", "Ｎ／Ａ", "—", " -- ", "－"],

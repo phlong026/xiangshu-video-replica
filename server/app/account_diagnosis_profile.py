@@ -301,10 +301,11 @@ def classify_work(work: ProfileWork) -> ClassifiedWork:
         form = observation.format
         if form is None or observation.source not in _FORMAT_SOURCES[form]:
             continue
+        # 片段定位取所有可信表达的依据，口播排他判断只处理有效口播。
+        segment_id = (observation.segment_id or "").strip()
+        if segment_id:
+            segment_ids_by_ref[evidence.ref].add(segment_id)
         if form in _VOICE_FORMATS:
-            segment_id = (observation.segment_id or "").strip()
-            if segment_id:
-                segment_ids_by_ref[evidence.ref].add(segment_id)
             voices.append((form, evidence, segment_id))
         else:
             format_evidence[form].append(evidence)
@@ -344,7 +345,7 @@ def classify_work(work: ProfileWork) -> ClassifiedWork:
 
     for ref, legacy in ambiguous.items():
         for segment in sorted(segment_ids_by_ref[ref]):
-            for form, evidence_items in voice_by_segment["segment", segment].items():
+            for form, evidence_items in voice_by_segment.get(("segment", segment), {}).items():
                 legacy.setdefault(form, []).extend(evidence_items)
         conflicts.append(
             WorkFormatConflict(
