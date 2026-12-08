@@ -658,6 +658,15 @@ def _render_report(
         or any(type(grant) is not DiagnosisEvidenceGrant for grant in payload.grants)
     ):
         raise ValueError("缺少可信的报告及证据发布材料")
+    phase_rows = conn.execute(
+        "SELECT position,status,processed,target,"
+        "CASE WHEN position=%s AND status='succeeded' THEN checkpoint END AS own_checkpoint "
+        "FROM account_diagnosis_job_phases WHERE task_id=%s",
+        (PHASES.index("own_analysis"), job["id"]),
+    ).fetchall()
+    own_checkpoint = next(
+        (row["own_checkpoint"] for row in phase_rows if row["own_checkpoint"] is not None), None
+    )
     serialized = serialize_report_snapshot(
         payload.report,
         report_id=job["report_id"],
@@ -666,6 +675,9 @@ def _render_report(
         canonical_account_id=canonical,
         config_version=job["config_version"],
         grants=payload.grants,
+        own_metric_checkpoint=(
+            own_checkpoint.get("ownMetricEvidence") if own_checkpoint is not None else None
+        ),
     )
     report = validate_report_document(serialized)
     if (
@@ -676,11 +688,7 @@ def _render_report(
         raise ValueError("报告版本、平台或完整度与任务不一致")
     phases = {
         PHASES[row["position"]]: (row["status"], row["processed"], row["target"])
-        for row in conn.execute(
-            "SELECT position,status,processed,target FROM account_diagnosis_job_phases "
-            "WHERE task_id=%s",
-            (job["id"],),
-        ).fetchall()
+        for row in phase_rows
     }
     validate_report_delivery(report, phases=phases)
     if report.completeness == "complete":
@@ -699,7 +707,9 @@ def publish_basic_report(
         (lease.task_id,),
     ).fetchone()
     if existing is not None:
-        if existing[0] != document:
+        from app.account_diagnosis_contract import validate_report_document
+
+        if validate_report_document(existing[0]).model_dump(mode="json") != document:
             raise ValueError("基础报告已固定")
         return _read_task(conn, lease.task_id)
     _set_snapshot(conn, job=job, report=document, kind="basic")

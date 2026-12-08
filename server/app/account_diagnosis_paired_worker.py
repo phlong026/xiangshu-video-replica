@@ -23,6 +23,7 @@ from app.account_diagnosis_contract import (
     DiagnosisEvidenceGrant,
     DiagnosisReportPublication,
     _reference_holders,
+    own_metric_evidence_refs,
     prepare_report_snapshot,
     validate_report_document,
 )
@@ -162,6 +163,7 @@ def _own_inputs(
             or evidence.capturedAt != as_of
             or evidence.source not in ("public", "authorized")
             or evidence.status != "available"
+            or evidence.inputRefs
         ):
             raise ValueError("互动观测与诊断作品或快照不一致")
         covered = set(evidence.coveredFields)
@@ -177,6 +179,14 @@ def _own_inputs(
             covered & metric_fields.keys()
         ):
             raise ValueError("指标观测与实际覆盖字段不一致")
+        observation = evidence.observation
+        if observation is not None and (
+            any(metric_fields[name] != value for name, value in observation.values.items())
+            or (
+                "plays" in observation.values and observation.playDefinition != work.play_definition
+            )
+        ):
+            raise ValueError("指标原值与采集证据不一致")
         if work.play_evidence_ref is not None:
             if (
                 work.play_evidence_ref != evidence.evidenceId
@@ -214,7 +224,7 @@ def _group_data(baseline: ComparableMedian, window_days: int) -> dict[str, Any]:
 def _own_fragment(own: OwnMediaAnalysis) -> dict[str, Any]:
     comparison = cast(dict[str, Any], own.report_fragment()["ownComparison"])
     selected = own.selection
-    if comparison["data"] is not None and selected.baseline is not None:
+    if own.metric_provenance is not None and selected.baseline is not None:
         group = _group_data(selected.baseline, selected.window_days)
         comparison["data"]["selection"] = {
             **group,
@@ -499,10 +509,46 @@ class PairedDiagnosis:
             model=inputs.model,
             transcribe=inputs.transcribe,
         )
+        coverage = basic.report.coverage
+        proof = own.metric_provenance
+        raw_evidence = own.metric_raw_evidence
+        checkpoint = (
+            {
+                "ownMetricEvidence": {
+                    "provenance": proof.model_dump(mode="json"),
+                    "rawEvidence": [row.contract_record() for row in raw_evidence],
+                }
+            }
+            if proof is not None
+            else None
+        )
+        processed = own.phase[1]
+        # 可信采集阶段单独提交，发布时才能独立核对已经固定的选组依据。
+        phase_status: Literal["succeeded", "failed", "skipped"] = (
+            "succeeded" if processed else "failed" if own.results else "skipped"
+        )
+        with connection() as conn:
+            record_phase(
+                conn,
+                lease=lease,
+                phase="own_analysis",
+                status=phase_status,
+                processed=processed,
+                target=coverage.ownTarget,
+                checkpoint=checkpoint,
+                error_code=None if phase_status == "succeeded" else _PARTIAL,
+            )
+
+        raw_refs = {row.evidence_id for row in raw_evidence}
         for item in own.trusted_evidence:
             if item.work_id not in captured:
                 raise ValueError("自身媒体证据不属于已采集作品")
-            _remember_grant(grants, _media_grant(scope, item))
+            grant = _media_grant(scope, item)
+            if item.evidence_id in raw_refs:
+                # 同一采集编号只公开本次计算使用的原值，保留原记录的身份和作用域。
+                grants[item.evidence_id] = grant
+            else:
+                _remember_grant(grants, grant)
 
         with connection() as conn:
             discover = discover_benchmarks(
@@ -541,7 +587,6 @@ class PairedDiagnosis:
                         labels[0].value,
                     )
         peers = compare_benchmark_works(discover, verified_formats=formats)
-        coverage = basic.report.coverage
         accounts, references, peer_evidence = _peer_fragments(
             discover,
             peers,
@@ -586,6 +631,7 @@ class PairedDiagnosis:
         report.update(
             analysisStage="synthesis",
             completeness="partial",
+            ownPerformanceProvenance=proof.model_dump(mode="json") if proof is not None else None,
             missingReasons=list(
                 dict.fromkeys(
                     (
@@ -603,6 +649,8 @@ class PairedDiagnosis:
             ref for holder, _ in _reference_holders(document) for ref in holder.referenced_ids()
         }
         referenced.update(row.evidenceId for row in basic.report.evidence)
+        if proof is not None:
+            referenced.update(own_metric_evidence_refs(proof))
         report["evidence"] = [
             item for item in report["evidence"] if item["evidenceId"] in referenced
         ]
@@ -611,12 +659,6 @@ class PairedDiagnosis:
         )
         with connection() as conn:
             phases: tuple[tuple[str, Literal["succeeded", "skipped", "failed"], int, int], ...] = (
-                (
-                    "own_analysis",
-                    "succeeded" if own.phase[1] else "failed" if own.results else "skipped",
-                    own.phase[1],
-                    coverage.ownTarget,
-                ),
                 (
                     "benchmark",
                     "succeeded" if accounts else "skipped",
@@ -632,7 +674,7 @@ class PairedDiagnosis:
                 ("synthesis", "succeeded", 1, 1),
             )
             for name, status, actual, target in phases:
-                if name != "own_analysis" and status != "skipped":
+                if status != "skipped":
                     record_phase(conn, lease=lease, phase=name, status="running", processed=0)
                 record_phase(
                     conn,
