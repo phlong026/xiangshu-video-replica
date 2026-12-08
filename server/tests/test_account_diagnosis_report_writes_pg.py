@@ -2,6 +2,7 @@
 
 # pytest 通过参数名注入导入的夹具。
 # ruff: noqa: F811
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import psycopg
@@ -15,7 +16,7 @@ from account_diagnosis_v2_fixtures import (
 from fastapi import HTTPException
 from pydantic import ValidationError
 from test_account_diagnosis_pg import _FakeClient
-from test_account_diagnosis_scoring import _snapshot
+from test_account_diagnosis_scoring import _snapshot, _video
 from test_customer_registration import (
     client as registration_client,  # noqa: F401
 )
@@ -51,6 +52,14 @@ pytestmark = pytest.mark.pg
 
 CANONICAL_ID = "synthetic_douyin_account_ad02"
 ACCOUNT_LINK = f"https://www.douyin.com/user/{CANONICAL_ID}"
+REPORT_PHASE_SAMPLE_COUNTS = {
+    "snapshot": 2,
+    "own_analysis": 2,
+    "benchmark": 1,
+    "reference_analysis": 1,
+    "synthesis": 1,
+    "action_plan": 1,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -81,8 +90,9 @@ def _acquire(dsn: str) -> DiagnosisLease:
 def _mark_stage(dsn: str, lease: DiagnosisLease, phase: str) -> None:
     with psycopg.connect(dsn) as raw:
         conn = BusinessConnection.postgres(raw)
-        record_phase(conn, lease=lease, phase=phase, status="running", processed=0, target=1)
-        record_phase(conn, lease=lease, phase=phase, status="succeeded", processed=1)
+        count = REPORT_PHASE_SAMPLE_COUNTS[phase]
+        record_phase(conn, lease=lease, phase=phase, status="running", processed=0, target=count)
+        record_phase(conn, lease=lease, phase=phase, status="succeeded", processed=count)
 
 
 def _report_and_grants(
@@ -90,12 +100,13 @@ def _report_and_grants(
     report_id: str,
     *,
     complete: bool = False,
+    canonical_account_id: str = CANONICAL_ID,
 ) -> tuple[DiagnosisReportDocumentV2, list[DiagnosisEvidenceGrant]]:
     collected_at = datetime(2026, 12, 8, tzinfo=UTC)
     own = DiagnosisEvidence(
         evidenceId="own-frame",
         platform="douyin",
-        canonicalAccountId=CANONICAL_ID,
+        canonicalAccountId=canonical_account_id,
         canonicalVideoId="own-video",
         source="media",
         capturedAt=collected_at,
@@ -112,15 +123,31 @@ def _report_and_grants(
         timeMs=1000,
         coveredFields=("openingFrame",),
     )
-    evidence = [own, peer] if complete else [own]
+    own_low = DiagnosisEvidence(
+        evidenceId="own-low-frame",
+        platform="douyin",
+        canonicalAccountId=canonical_account_id,
+        canonicalVideoId="own-low-video",
+        source="media",
+        capturedAt=collected_at,
+        timeMs=300,
+        coveredFields=("openingFrame",),
+    )
+    evidence = [own, peer, own_low] if complete else [own, own_low]
     grants = [
-        DiagnosisEvidenceGrant(report_id, lease.task_id, lease.wallet_owner_id, CANONICAL_ID, entry)
+        DiagnosisEvidenceGrant(
+            report_id, lease.task_id, lease.wallet_owner_id, canonical_account_id, entry
+        )
         for entry in evidence
     ]
+    videos = (
+        replace(_video(1, 300, days_ago=4), aweme_id="own-video"),
+        replace(_video(2, 30, days_ago=4), aweme_id="own-low-video"),
+    )
     report = build_basic_report(
-        _snapshot(),
-        canonical_account_id=CANONICAL_ID,
-        config_version=DEFAULT_CONFIG_VERSION,
+        _snapshot(videos=videos),
+        canonical_account_id=canonical_account_id,
+        config_version=lease.config_version,
         evidence=evidence,
     )
     if complete:
@@ -132,26 +159,44 @@ def _report_and_grants(
         doc = report.model_dump(mode="json")
         doc.update(completeness="complete", analysisStage="action_plan", missingReasons=[])
         doc["coverage"] = {
-            "ownTarget": 1,
-            "ownAnalyzed": 1,
+            "ownTarget": 2,
+            "ownAnalyzed": 2,
             "benchmarkTarget": 1,
             "benchmarkFound": 1,
             "referenceTarget": 1,
             "referenceAnalyzed": 1,
         }
         doc["modules"].update(
-            health={"status": "available", "data": {"coreIssues": [observed]}},
+            health={
+                "status": "available",
+                "evidenceRefs": [own.evidenceId],
+                "data": {"coreIssues": [observed]},
+            },
             ownComparison={
                 "status": "available",
                 "data": {
                     "high": [
                         {
-                            "canonicalAccountId": CANONICAL_ID,
+                            "canonicalAccountId": canonical_account_id,
                             "canonicalVideoId": "own-video",
                             "evidenceRefs": [own.evidenceId],
+                            "findings": [observed],
                         }
                     ],
-                    "low": [],
+                    "low": [
+                        {
+                            "canonicalAccountId": canonical_account_id,
+                            "canonicalVideoId": "own-low-video",
+                            "evidenceRefs": [own_low.evidenceId],
+                            "findings": [
+                                {
+                                    "text": "开头是静止的室内画面",
+                                    "kind": "observed",
+                                    "evidenceRefs": [own_low.evidenceId],
+                                }
+                            ],
+                        }
+                    ],
                 },
             },
             benchmarkAccounts={
@@ -171,6 +216,7 @@ def _report_and_grants(
                         "canonicalAccountId": "peer-account",
                         "canonicalVideoId": "peer-video",
                         "evidenceRefs": [peer.evidenceId],
+                        "structure": [{**observed, "evidenceRefs": [peer.evidenceId]}],
                     }
                 ],
             },
@@ -182,6 +228,8 @@ def _report_and_grants(
                         "priority": "P0",
                         "problem": observed,
                         "steps": ["在开头展示施工场景"],
+                        "before": "大家好，今天来看看。",
+                        "after": "开头先展示现场施工。",
                         "acceptance": "对比开头留存",
                         "referenceEvidenceRefs": [peer.evidenceId],
                     }

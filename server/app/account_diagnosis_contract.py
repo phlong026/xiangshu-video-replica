@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import partial
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Any, Literal, Self, final
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -120,6 +119,14 @@ class DiagnosisReportV2(DiagnosisModel):
 DiagnosisStage = Literal[
     "snapshot", "own_analysis", "benchmark", "reference_analysis", "synthesis", "action_plan"
 ]
+_STAGE_ORDER: tuple[DiagnosisStage, ...] = (
+    "snapshot",
+    "own_analysis",
+    "benchmark",
+    "reference_analysis",
+    "synthesis",
+    "action_plan",
+)
 
 
 class DiagnosisAccountIdentity(DiagnosisModel):
@@ -373,15 +380,49 @@ class DiagnosisReportDocumentV2(DiagnosisReportV2):
         if self.legacyScore.data_level != self.dataLevel:
             raise ValueError("基础评分的数据等级与报告不一致")
         comparison = self.modules.ownComparison.data
-        if comparison is not None:
-            works = [*comparison.high, *comparison.low]
-            if any(work.canonicalAccountId != self.account.canonicalAccountId for work in works):
-                raise ValueError("自身对比作品必须来自诊断账号")
-            if len({work.canonicalVideoId for work in works}) != len(works):
-                raise ValueError("自身对比作品不能重复")
+        works = [*comparison.high, *comparison.low] if comparison is not None else []
+        peers = self.modules.benchmarkAccounts.data or []
+        references = self.modules.referenceWorks.data or []
+        cards = self.modules.actionCards.data or []
+        if any(work.canonicalAccountId != self.account.canonicalAccountId for work in works):
+            raise ValueError("自身对比作品必须来自诊断账号")
+        if len({work.canonicalVideoId for work in works}) != len(works):
+            raise ValueError("自身对比作品不能重复")
+        peer_accounts = {peer.canonicalAccountId for peer in peers}
+        if len(peer_accounts) != len(peers) or self.account.canonicalAccountId in peer_accounts:
+            raise ValueError("同行对标账号必须去重并排除诊断账号")
+        if len({work.canonicalVideoId for work in references}) != len(references):
+            raise ValueError("同行参考作品不能重复")
+        if self.account.canonicalAccountId in {work.canonicalAccountId for work in references}:
+            raise ValueError("同行参考作品不能来自诊断账号")
+        if len({card.actionId for card in cards}) != len(cards):
+            raise ValueError("行动卡不能重复")
+        if (
+            self.coverage.ownAnalyzed,
+            self.coverage.benchmarkFound,
+            self.coverage.referenceAnalyzed,
+        ) != (len(works), len(peers), len(references)) or len(works) > self.legacyScore.sample_size:
+            raise ValueError("报告覆盖数量与实际有效样本不一致")
         if self.modules.contentEvaluation.data and self.contentRubricVersion is None:
             raise ValueError("内容评价须记录评分量表版本")
-        if self.completeness == "complete" and not all(
+        if self.modules.health.data is None:
+            raise ValueError("基础报告须提供健康诊断")
+        if self.completeness == "basic_only" and (
+            self.analysisStage != "snapshot" or works or peers or references or cards
+        ):
+            raise ValueError("基础报告不能声明已交付深度分析")
+        if self.completeness == "complete":
+            self._validate_complete(works, peers, references, cards)
+        return self
+
+    def _validate_complete(
+        self,
+        works: list[DiagnosisWork],
+        peers: list[DiagnosisBenchmarkAccount],
+        references: list[DiagnosisReferenceWork],
+        cards: list[DiagnosisActionCard],
+    ) -> None:
+        if self.analysisStage != "action_plan" or not all(
             module.status == "available"
             for module in (
                 self.modules.health,
@@ -392,7 +433,104 @@ class DiagnosisReportDocumentV2(DiagnosisReportV2):
             )
         ):
             raise ValueError("核心模块缺项时只能交付部分或基础报告")
-        return self
+        comparison = self.modules.ownComparison.data
+        if not (
+            comparison and comparison.high and comparison.low and peers and references and cards
+        ):
+            raise ValueError("完整报告须提供自身高低对比、同行对标、参考拆解和行动卡")
+        coverage = self.coverage
+        if (coverage.ownTarget, coverage.benchmarkTarget, coverage.referenceTarget) != (
+            len(works),
+            len(peers),
+            len(references),
+        ):
+            raise ValueError("完整报告的核心样本须达到采样目标")
+        evidence = {entry.evidenceId: entry for entry in self.evidence}
+        if not any(
+            evidence[ref].canonicalAccountId == self.account.canonicalAccountId
+            for ref in self.modules.health.evidenceRefs
+        ):
+            raise ValueError("完整报告的基础诊断须有本账号证据")
+
+        def has_media_findings(findings: Sequence[DiagnosisFinding]) -> bool:
+            return any(
+                evidence[ref].source == "media" and evidence[ref].timeMs is not None
+                for finding in findings
+                if finding.kind == "observed"
+                for ref in finding.evidenceRefs
+            )
+
+        if any(not has_media_findings(work.findings) for work in works):
+            raise ValueError("自身分析须包含绑定作品时间戳的事实观察")
+        if any(peer.matchReason.kind == "unknown" for peer in peers):
+            raise ValueError("完整报告须说明有效的同行匹配依据")
+        peer_accounts = {peer.canonicalAccountId for peer in peers}
+        ref_ids: set[str] = set()
+        for work in references:
+            if work.canonicalAccountId not in peer_accounts or not has_media_findings(
+                [*work.findings, *work.hooks, *work.structure]
+            ):
+                raise ValueError("同行参考须来自已对标账号，并有绑定作品时间戳的拆解")
+            for holder, _ in _reference_holders(work):
+                ref_ids.update(holder.referenced_ids())
+        for card in cards:
+            if (
+                card.problem.kind not in ("observed", "confirmed")
+                or not any(
+                    evidence[ref].canonicalAccountId == self.account.canonicalAccountId
+                    for ref in card.problem.evidenceRefs
+                )
+                or not card.steps
+                or not (card.before and card.before.strip() and card.after and card.after.strip())
+            ):
+                raise ValueError("行动卡须有本账号问题证据、步骤和前后示例")
+            if (card.priority == "P0" and not card.referenceEvidenceRefs) or (
+                set(card.referenceEvidenceRefs) - ref_ids
+            ):
+                raise ValueError("行动卡参考须引用已验证的同行参考作品")
+
+
+def validate_report_document(raw: object) -> DiagnosisReportDocumentV2:
+    """GET 和写入边界使用同一个显式版本的报告契约。"""
+    if not isinstance(raw, dict) or type(raw.get("schemaVersion")) is not int:
+        raise ValueError("报告版本不可用")
+    return DiagnosisReportDocumentV2.model_validate(raw)
+
+
+def validate_report_delivery(
+    report: DiagnosisReportDocumentV2,
+    *,
+    phases: Mapping[str, tuple[str, int, int | None]],
+) -> None:
+    """在锁定任务时将可读报告的有效内容与同一次写入的进度对齐。"""
+    status, processed, _ = phases.get("snapshot", ("pending", 0, None))
+    if status != "succeeded" or processed != report.legacyScore.sample_size:
+        raise ValueError("基础报告样本数与采集阶段不一致")
+    reported_index = _STAGE_ORDER.index(report.analysisStage)
+    if phases.get(report.analysisStage, ("pending", 0, None))[0] in {"pending", "skipped"}:
+        raise ValueError("报告分析阶段与任务实际进度不一致")
+    coverage = report.coverage
+    counts: tuple[tuple[DiagnosisStage, int, int | None], ...] = (
+        ("own_analysis", coverage.ownAnalyzed, coverage.ownTarget),
+        ("benchmark", coverage.benchmarkFound, coverage.benchmarkTarget),
+        ("reference_analysis", coverage.referenceAnalyzed, coverage.referenceTarget),
+        ("action_plan", len(report.modules.actionCards.data or []), None),
+    )
+    for name, count, goal in counts:
+        phase_status, actual, target = phases.get(name, ("pending", 0, None))
+        if count and (
+            phase_status in {"pending", "skipped"}
+            or _STAGE_ORDER.index(name) > reported_index
+            or count > actual
+        ):
+            raise ValueError("报告有效内容与任务实际进度不一致")
+        if report.completeness == "complete" and (
+            phase_status != "succeeded"
+            or count != actual
+            or count != target
+            or (goal is not None and goal != target)
+        ):
+            raise ValueError("完整报告有效样本与任务阶段目标不一致")
 
 
 @dataclass(frozen=True)
@@ -417,7 +555,7 @@ def serialize_report_snapshot(
     grants: Sequence[DiagnosisEvidenceGrant],
 ) -> dict[str, Any]:
     """入库前核对已选证据和可信采集记录，含跨账号对标证据的授权。"""
-    checked = DiagnosisReportDocumentV2.model_validate_json(report.model_dump_json())
+    checked = validate_report_document(report.model_dump(mode="json"))
     if checked.account.canonicalAccountId != canonical_account_id:
         raise ValueError("报告账号与已解析的诊断账号不一致")
     if checked.configVersion != config_version:
@@ -441,11 +579,18 @@ def serialize_report_snapshot(
     return checked.model_dump(mode="json")
 
 
+@final
+@dataclass(frozen=True)
+class DiagnosisReportPublication:
+    report: DiagnosisReportDocumentV2
+    grants: tuple[DiagnosisEvidenceGrant, ...]
+
+
 def prepare_report_snapshot(
     report: DiagnosisReportDocumentV2, grants: Sequence[DiagnosisEvidenceGrant]
-) -> partial[dict[str, Any]]:
-    """把可信证据交给持久化入口，由该入口提供锁定任务的身份和配置。"""
-    return partial(serialize_report_snapshot, report, grants=tuple(grants))
+) -> DiagnosisReportPublication:
+    """锁内用任务身份和这份独立采集清单重验报告。"""
+    return DiagnosisReportPublication(report, tuple(grants))
 
 
 def build_basic_report(

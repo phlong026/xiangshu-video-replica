@@ -216,6 +216,8 @@ def test_v2_peer_evidence_requires_exact_server_grant(
         }
     )
     doc["evidence"].append(peer_evidence.model_dump(mode="json"))
+    doc.update(completeness="partial", analysisStage="benchmark")
+    doc["coverage"]["benchmarkFound"] = 1
     doc["modules"]["benchmarkAccounts"] = {
         "status": "available",
         "data": [
@@ -261,10 +263,12 @@ def test_v2_publication_revalidates_mutated_report_json(
         canonical_account_id="example-account",
         config_version=basic_document.configVersion,
     )
-    assert publish(**scope)["findings"][0]["evidenceRefs"] == ["frame-a"]
+    assert serialize_report_snapshot(publish.report, grants=publish.grants, **scope)["findings"][0][
+        "evidenceRefs"
+    ] == ["frame-a"]
     observed.evidenceRefs.clear()
     with pytest.raises(ValidationError, match="事实观察必须提供证据"):
-        publish(**scope)
+        serialize_report_snapshot(publish.report, grants=publish.grants, **scope)
 
 
 @pytest.mark.parametrize("succeeded", [True, False])

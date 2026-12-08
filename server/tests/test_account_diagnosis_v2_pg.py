@@ -155,7 +155,7 @@ def test_v2_report_scope_stable_links_and_atomic_delivery(
     assert basic["report"]["modules"]["ownComparison"]["missingReasons"] == ["尚未完成深度分析。"]
     running = client.get(task_path, headers=master).json()
     assert running["status"] == "RUNNING" and running["reportAvailable"]
-    assert running["stages"][0]["processed"] == 1
+    assert running["stages"][0]["processed"] == basic["report"]["legacyScore"]["sample_size"] == 2
     assert client.get(evidence_path, headers=master).json()["evidence"]["timeMs"] == 0
     _assert_error(
         client.get(f"{report_path}/evidence/forged", headers=master),
