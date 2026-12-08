@@ -1033,7 +1033,9 @@ def _invalid_publications(publication):
     wrong_config = report.model_copy(update={"configVersion": "stale-version"})
     yield replace(publication, report=wrong_config), "配置版本"
     yield replace(publication, grants=()), "授权采集"
-    wrong_samples = report.legacyScore.model_copy(update={"sample_size": 1})
+    wrong_samples = report.legacyScore.model_copy(
+        update={"sample_size": report.legacyScore.sample_size + 1}
+    )
     yield (
         replace(publication, report=report.model_copy(update={"legacyScore": wrong_samples})),
         "样本数与采集阶段不一致",
@@ -1043,9 +1045,21 @@ def _invalid_publications(publication):
         zero_coverage = report.coverage.model_copy(
             update=dict.fromkeys(report.coverage.model_dump(), 0)
         )
-        empty_actions = report.modules.actionCards.model_copy(update={"data": []})
-        no_actions = report.modules.model_copy(update={"actionCards": empty_actions})
-        empty_core = report.model_copy(update={"coverage": zero_coverage, "modules": no_actions})
+        comparison = report.modules.ownComparison
+        assert comparison.data is not None
+        empty_modules = report.modules.model_copy(
+            update={
+                "ownComparison": comparison.model_copy(
+                    update={"data": comparison.data.model_copy(update={"high": [], "low": []})}
+                ),
+                "benchmarkAccounts": report.modules.benchmarkAccounts.model_copy(
+                    update={"data": []}
+                ),
+                "referenceWorks": report.modules.referenceWorks.model_copy(update={"data": []}),
+                "actionCards": report.modules.actionCards.model_copy(update={"data": []}),
+            }
+        )
+        empty_core = report.model_copy(update={"coverage": zero_coverage, "modules": empty_modules})
         yield replace(publication, report=empty_core), "完整报告"
 
 
@@ -1080,6 +1094,19 @@ def _v2_ready(conn, lease):
 def _v2_error(exc, status, code):
     assert exc.value.status_code == status
     assert exc.value.detail["code"] == code
+
+
+def _corrupt_serializer_output(monkeypatch):
+    from app import account_diagnosis_contract as contract
+
+    serialize = contract.serialize_report_snapshot
+
+    def without_modules(*args, **kwargs):
+        result = serialize(*args, **kwargs)
+        del result["modules"]
+        return result
+
+    monkeypatch.setattr(contract, "serialize_report_snapshot", without_modules)
 
 
 def _assert_snapshot_rejected(conn, lease, *, actor, publish, report, expected_available, match):
@@ -1127,6 +1154,18 @@ def test_v2_report_binding_basic_write_pg(client, route_state, monkeypatch, repl
                 report=invalid,
                 expected_available=False,
                 match=error,
+            )
+
+        with monkeypatch.context() as corrupted:
+            _corrupt_serializer_output(corrupted)
+            _assert_snapshot_rejected(
+                conn,
+                lease,
+                actor=actor,
+                publish=jobs.publish_basic_report,
+                report=basic,
+                expected_available=False,
+                match="modules",
             )
 
         result = jobs.publish_basic_report(conn, lease=lease, report=basic)
@@ -1192,6 +1231,18 @@ def test_v2_report_binding_terminal_write_rollback_and_cache_pg(client, route_st
                 report=invalid,
                 expected_available=True,
                 match=error,
+            )
+
+        with monkeypatch.context() as corrupted:
+            _corrupt_serializer_output(corrupted)
+            _assert_snapshot_rejected(
+                conn,
+                lease,
+                actor=actor,
+                publish=publish,
+                report=payload,
+                expected_available=True,
+                match="modules",
             )
 
     with pytest.raises(RuntimeError, match="模拟终态事务崩溃"), _v2_tx(route_state) as conn:
