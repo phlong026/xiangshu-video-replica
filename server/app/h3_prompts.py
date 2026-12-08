@@ -72,7 +72,8 @@ _REPLICA_DRAFT_MARKERS = (
     re.compile(r"(?m)^\s*integrated_multimodal_description\s*:"),
     re.compile(r"主讲人绑定"),
     re.compile(r"源视频排除"),
-    re.compile(r"\(S1\)\s*says:"),
+    # 说话人行带普通话锚点后 (S1) 与 (S1, ...) 两种写法都要识别。
+    re.compile(r"\(S1\b[^)]*\)\s*says:"),
     re.compile(r"首帧中的主讲人"),
 )
 
@@ -204,7 +205,7 @@ def mode_rules(mode: Mode) -> str:
     common = (
         "完整正文，不使用代码围栏。镜头依次标记 [Shot 1]、[Shot 2]；"
         "仅真实切镜新增 Shot，切镜标记 At MM:SS.mmm，时间严格递增且小于目标时长。"
-        "对白只出现一次，使用 <d>[Chinese] 原文</d>；无口播时不写对白标签。\n"
+        "对白只出现一次，使用 <d>[Mandarin] 原文</d>；无口播时不写对白标签。\n"
     )
     if mode != "Ref2VA":
         common += (
@@ -435,20 +436,23 @@ def compile_replica_final_text(
             "按分镜还原建筑、空间和镜头运动，全片不添加人物。"
         ]
     speaker = (
-        "The off-screen narrator says:"
+        "The off-screen narrator (speaking standard Mandarin, no regional accent) says:"
         if source_opening
-        else "The on-screen person shown in <Picture 1> (S1) says:"
+        else "The on-screen person shown in <Picture 1> "
+        "(S1, speaking standard Mandarin, no regional accent) says:"
     )
     # 无口播时这两条会和下方的「无口播，不添加台词或人声旁白。」自相矛盾，
     # 只有存在确认文案时才下发；背景人声由 overall_soundscape 一条统一约束。
     if script_text.strip():
         lines.append(
-            "配音一致性：整片仅使用同一位画外旁白，保持同一音色。"
+            "配音一致性：整片仅使用同一位画外旁白，保持同一音色；"
+            "全程使用标准普通话配音，不得使用任何方言口音（如四川话、粤语）。"
             if source_opening
             else "配音一致性：全部清晰口播只属于 <Picture 1> 主讲人；声线的性别呈现、年龄感须与"
             "首帧人物一致，全片保持同一说话者和同一音色。主讲人未出镜时使用同一人的画外音；"
             "背景配角只保留无明确语义的环境人声，不得朗读主讲人台词，不得出现异性声线替换、"
-            "多人同时口播或中途变声。"
+            "多人同时口播或中途变声。全程使用标准普通话配音，不得使用任何方言口音"
+            "（如四川话、粤语）。"
         )
         lines.append(
             "口播完整性：确认文案必须从第一个字到最后一个字全部读出，不得漏句、改写、重复、"
@@ -558,7 +562,7 @@ def compile_replica_final_text(
             )
             spoken = source_spoken_texts[index]
             narration = (
-                f"{speaker} <d>[Chinese] {spoken}</d>"
+                f"{speaker} <d>[Mandarin] {spoken}</d>"
                 if spoken.strip()
                 else "本段无口播，保留动作与环境音，不添加台词。"
             )
@@ -574,7 +578,7 @@ def compile_replica_final_text(
             ", ".join(legacy_without_motion),
         )
     if script_text and not preserve_source_speech_timing:
-        lines.append(f"{speaker} <d>[Chinese] {script_text}</d>")
+        lines.append(f"{speaker} <d>[Mandarin] {script_text}</d>")
     elif not script_text:
         lines.append("无口播，不添加台词或人声旁白。")
     soundscape = (
