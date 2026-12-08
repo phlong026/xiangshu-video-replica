@@ -816,6 +816,27 @@ def _validate_own_media_publication(
         raise ValueError("待核原话及音轨引用与独立阶段的实际作品不一致")
 
 
+def _validate_action_reference_frames(report: DiagnosisReportDocumentV2) -> None:
+    cards = report.modules.actionCards.data or []
+    references = {ref for card in cards for ref in card.referenceEvidenceRefs}
+    if not references:
+        return
+    frames = {
+        (row.evidenceId, row.canonicalAccountId, row.canonicalVideoId)
+        for row in report.evidence
+        if row.source == "media" and row.status == "available" and row.timeMs is not None
+    }
+    eligible = {
+        ref
+        for work in report.modules.referenceWorks.data or []
+        for holder, _ in _reference_holders(work)
+        for ref in holder.referenced_ids()
+        if (ref, work.canonicalAccountId, work.canonicalVideoId) in frames
+    }
+    if not references.issubset(eligible):
+        raise ValueError("行动卡参考须绑定本报告中已验证的同行作品帧")
+
+
 def own_metric_evidence_refs(proof: OwnPerformanceProvenance) -> set[str]:
     return {
         *(value.evidenceRef for member in proof.members for value in member.raw_values().values()),
@@ -1013,6 +1034,7 @@ def serialize_report_snapshot(
     for evidence in checked.evidence:
         if evidence != allowed.get(evidence.evidenceId):
             raise ValueError("证据不是本报告的授权采集记录")
+    _validate_action_reference_frames(checked)
     _validate_own_metric_publication(checked, own_metric_checkpoint)
     _validate_own_media_publication(
         checked,
