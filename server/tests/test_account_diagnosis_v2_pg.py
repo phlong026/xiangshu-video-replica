@@ -34,6 +34,8 @@ from app.account_diagnosis_entitlement import release_free_quota
 from app.account_diagnosis_job import (
     PHASES,
     V2_ENABLED_ENV,
+    LeaseLost,
+    acquire_task,
     bind_canonical_account,
     finish_task,
     publish_basic_report,
@@ -151,14 +153,25 @@ def test_v2_old_basic_snapshot_replays_without_rewriting_or_hiding_conflicts(
             "UPDATE account_diagnosis_job_reports SET report_json=%s WHERE source_task_id=%s",
             (Jsonb(archived), task_id),
         )
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp() WHERE id=%s",
+            (task_id,),
+        )
+    with psycopg.connect(route_state) as raw:
+        recovered = acquire_task(BusinessConnection.postgres(raw), worker_id="basic-recovery")
+        assert recovered is not None and recovered.task_id == task_id
+        assert recovered.token != lease.token
     before = diagnosis_effects(route_state, actors.wallet_owner_id)
     path = f"{V2}/reports/{report_id}"
     original = client.get(path, headers=headers)
     assert original.status_code == 200
     assert original.json()["report"]["ownPerformanceProvenance"] is None
+    assert original.json()["snapshotVersion"] == 1
+    with pytest.raises(LeaseLost), psycopg.connect(route_state) as raw:
+        publish_basic_report(BusinessConnection.postgres(raw), lease=lease, report=publication)
     with psycopg.connect(route_state) as raw:
         ongoing = publish_basic_report(
-            BusinessConnection.postgres(raw), lease=lease, report=publication
+            BusinessConnection.postgres(raw), lease=recovered, report=publication
         )
         assert ongoing.status == "RUNNING" and ongoing.report_available
     conflicting = report.model_copy(deep=True)
@@ -166,7 +179,7 @@ def test_v2_old_basic_snapshot_replays_without_rewriting_or_hiding_conflicts(
     with pytest.raises(ValueError, match="基础报告已固定"), psycopg.connect(route_state) as raw:
         publish_basic_report(
             BusinessConnection.postgres(raw),
-            lease=lease,
+            lease=recovered,
             report=prepare_report_snapshot(conflicting, grants),
         )
     assert client.get(path, headers=headers).json() == original.json()
@@ -301,6 +314,28 @@ def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
         grants = report.grants
         proof = source.ownPerformanceProvenance
         assert proof is not None
+        phase_sql = "WHERE task_id=%s AND position=%s"
+        phase_key = (task_id, PHASES.index("own_analysis"))
+        with psycopg.connect(route_state) as raw:
+            phase = raw.execute(
+                "SELECT status,processed,target,checkpoint FROM account_diagnosis_job_phases "
+                + phase_sql,
+                phase_key,
+            ).fetchone()
+        assert phase is not None and phase[:3] == ("succeeded", 4, 6)
+        stage = phase[3]["ownMetricEvidence"]
+        assert stage["provenance"] == proof.model_dump(mode="json")
+        assert {row["evidenceId"] for row in stage["rawEvidence"]} == cohort_refs
+        # 回滚故障注入，随后仍用同一事务和真实锁内入口验证正常发布。
+        for change in ("checkpoint=NULL", "status='running', completed_at=NULL"):
+            with pytest.raises(ValueError, match="独立的完整选组"), conn.raw.transaction():
+                conn.execute(
+                    f"UPDATE account_diagnosis_job_phases SET {change} " + phase_sql,
+                    phase_key,
+                )
+                original(conn, report=report, **kwargs)
+            assert client.get(report_path, headers=headers).json() == basic
+            assert effects() == before
         assert {member.canonicalVideoId for member in proof.members} == {
             f"own-{i}" for i in range(1, 6)
         }
@@ -315,6 +350,17 @@ def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
             ("grant-only", source, without_grants, "授权采集记录"),
             ("document-only", document, grants, "可信作品观测"),
             ("both", document, without_grants, "可信作品观测"),
+            (
+                "wrong-grant-owner",
+                source,
+                tuple(
+                    replace(g, owner_id="other-owner")
+                    if g.evidence.evidenceId in median_refs
+                    else g
+                    for g in grants
+                ),
+                "授权采集记录",
+            ),
         ]
         discarded = document.model_copy(deep=True)
         discarded.ownPerformanceProvenance = None
@@ -444,9 +490,11 @@ def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
         )
         == 1
     )
-    assert len(rejected) == 12, rejected
+    assert len(rejected) == 13, rejected
     task = client.get(task_path, headers=headers).json()
     assert (task["status"], task["billedCredits"], task["reportId"]) == ("PARTIAL", 0, report_id)
+    own_progress = next(row for row in task["stages"] if row["name"] == "own_analysis")
+    assert (own_progress["processed"], own_progress["target"]) == (4, 6)
     report = client.get(report_path, headers=headers)
     assert (report.status_code, report.headers["cache-control"]) == (200, "no-store")
     snapshot = report.json()
@@ -469,6 +517,7 @@ def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
     }
     assert raw_refs == cohort_refs
     evidence_paths = {}
+    observations = {}
     proof_refs = raw_refs | {row["evidenceRef"] for row in proof["outputs"]}
     for row in document["evidence"]:
         ref = row["evidenceId"]
@@ -484,17 +533,34 @@ def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
         assert read["ownPerformanceProvenanceVersion"] == (1 if ref in proof_refs else None)
         if ref in raw_refs:
             assert row["observation"] and row["capturedAt"] == proof["capturedAt"]
+            observations[ref] = read["evidence"]["observation"]
         elif ref in proof_refs:
             assert set(row["inputRefs"]) == raw_refs
     assert proof_refs <= evidence_paths.keys()
+    recomputed = {}
+    for member in proof["members"]:
+        values = {
+            field: observations[member[field]["evidenceRef"]]["values"][field]
+            for field in ("likes", "comments", "favorites", "shares", "plays")
+        }
+        assert values["comments"] == values["favorites"] == values["shares"] == 0
+        playback = observations[member["plays"]["evidenceRef"]]
+        assert playback["playDefinition"] == proof["playDefinition"]
+        metric = (
+            sum(values[k] for k in ("likes", "comments", "favorites", "shares")) / values["plays"]
+        )
+        assert metric == pytest.approx(member["metricValue"])
+        recomputed[member["canonicalVideoId"]] = metric
     median_member = next(row for row in proof["members"] if row["canonicalVideoId"] == "own-5")
     assert proof["windowDays"] == 90
     assert proof["median"] == pytest.approx(0.17)
+    assert median(recomputed.values()) == pytest.approx(proof["median"])
     assert proof["median"] == pytest.approx(median_member["metricValue"])
     output = next(row for row in proof["outputs"] if row["canonicalVideoId"] == "own-1")
     assert output["selectionMetric"] == pytest.approx(0.32)
     assert output["relativeIndex"] == pytest.approx(1.8823529411764706)
     for output in proof["outputs"]:
+        assert output["selectionMetric"] == pytest.approx(recomputed[output["canonicalVideoId"]])
         assert output["relativeIndex"] == pytest.approx(output["selectionMetric"] / proof["median"])
 
     settled = effects()
