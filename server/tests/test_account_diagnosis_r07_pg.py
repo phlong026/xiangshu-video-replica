@@ -6,9 +6,11 @@ import json
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from io import BytesIO
+from threading import Event
 
 import psycopg
 import pytest
@@ -34,6 +36,7 @@ from test_customer_registration import _alembic_config
 from test_customer_registration import client as registration_client
 
 from app import account_diagnosis_paired_worker as paired
+from app import account_diagnosis_r07 as r07
 from app import generation_worker
 from app.account_diagnosis_content import ReferenceMedia
 from app.account_diagnosis_job import PHASES, acquire_task, bind_canonical_account
@@ -378,7 +381,51 @@ def test_r07_fixed_source_worker_and_png(
         (ref, row) for ref, row in target_frames.items() if row["timeMs"] == 2700
     )
     frame_path = f"{path}/evidence/{frame_ref}/png"
-    png = client.get(frame_path, headers=headers, params={"snapshotVersion": 2})
+    with psycopg.connect(route_state) as witness:
+        session_id, short_lease = witness.execute(
+            "UPDATE customer_session_state SET lease_until=clock_timestamp() + interval '1 hour' "
+            "WHERE user_id=%s RETURNING session_id,lease_until::timestamptz",
+            (actors.sub_id,),
+        ).fetchone()
+
+    # 在原件读取前停住，见证连接必须读到已提交的续期并能立即锁同一个会话。
+    entered, release = Event(), Event()
+    read_image = r07.read_peer_image
+
+    def pause_image_read(*args, **kwargs):
+        entered.set()
+        assert release.wait(20), "PNG 原件读取未获准继续"
+        return read_image(*args, **kwargs)
+
+    session_lock_sql = (
+        "SELECT lease_until::timestamptz FROM customer_session_state "
+        "WHERE session_id=%s AND user_id=%s FOR UPDATE NOWAIT"
+    )
+    session_key = (session_id, actors.sub_id)
+    sqlstate = None
+    during_lease = None
+    with monkeypatch.context() as gate, ThreadPoolExecutor(max_workers=1) as executor:
+        gate.setattr(r07, "read_peer_image", pause_image_read)
+        pending = executor.submit(
+            client.get, frame_path, headers=headers, params={"snapshotVersion": 2}
+        )
+        try:
+            assert entered.wait(20), "GET 未进入 PNG 原件读取"
+            with psycopg.connect(route_state, connect_timeout=5) as witness:
+                assert witness.execute(
+                    "SELECT id FROM account_diagnosis_jobs WHERE id=%s FOR UPDATE NOWAIT",
+                    (task_id,),
+                ).fetchone() == (task_id,)
+            try:
+                with psycopg.connect(route_state, connect_timeout=5) as witness:
+                    (during_lease,) = witness.execute(session_lock_sql, session_key).fetchone()
+            except psycopg.errors.LockNotAvailable as exc:
+                sqlstate = exc.sqlstate
+        finally:
+            release.set()
+        png = pending.result(timeout=30)
+    with psycopg.connect(route_state, connect_timeout=5) as witness:
+        (after_lease,) = witness.execute(session_lock_sql, session_key).fetchone()
     assert png.status_code == 200 and png.headers["content-type"] == "image/png"
     assert png.headers["cache-control"] == "no-store"
     original = tmp_path / "tcp-real-original.mp4"
@@ -392,6 +439,13 @@ def test_r07_fixed_source_worker_and_png(
         frame["pngAsset"]["byteLength"],
         frame["pngAsset"]["sha256"],
     )
+    print(
+        f"PNG GET witness: task lock available, session SQLSTATE during I/O={sqlstate}, "
+        f"renewal visible during I/O={during_lease == after_lease}, "
+        "session lock available after GET"
+    )
+    assert sqlstate is None
+    assert during_lease == after_lease and after_lease > short_lease
     cover_ref = next(
         ref
         for ref, row in refs.items()
@@ -410,6 +464,10 @@ def test_r07_fixed_source_worker_and_png(
     )
     assert format_proof["timeMs"] == 1200 and format_ref not in proof["actionReferenceRefs"]
     assert format_proof["pts"] == {"value": 12288, "timeBase": "1/10240"}
+    assert client.get(frame_path).status_code == 401
+    actors.set_sub_scope(client, [])
+    assert client.get(frame_path, headers=headers).status_code == 403
+    actors.set_sub_scope(client, ["account_diagnosis"])
     assert client.get(frame_path, headers=headers, params={"snapshotVersion": 1}).status_code == 404
     for foreign in (actors.outsider_headers, actors.master_headers):
         assert (

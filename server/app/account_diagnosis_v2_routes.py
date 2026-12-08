@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Annotated, Any, Literal, cast
 
-from fastapi import APIRouter, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 
 from app.account_diagnosis_contract import (
@@ -25,10 +26,11 @@ from app.account_diagnosis_job import (
     cancel_task,
     get_task,
     get_task_report,
+    prepare_authorized_peer_png,
     quote_task,
     submit_task,
 )
-from app.auth import AuthenticatedUser, Database
+from app.auth import AuthenticatedUser, Database, get_current_user, get_database
 from app.db_portable import BusinessConnection
 
 BusinessText = Annotated[
@@ -402,25 +404,30 @@ def get_account_diagnosis_v2_evidence(
 def get_account_diagnosis_v2_evidence_png(
     report_id: DiagnosisId,
     evidence_id: DiagnosisEvidenceId,
-    user: AuthenticatedUser,
-    conn: Database,
+    request: Request,
     snapshot_version: Annotated[int | None, Query(alias="snapshotVersion", ge=1)] = None,
+    dev_user_id: Annotated[str | None, Header(alias="X-Dev-User-Id")] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
 ) -> Response:
-    snapshot, _, evidence = _authorized_evidence(
-        conn,
-        actor_id=user.id,
-        report_id=report_id,
-        evidence_id=evidence_id,
-        snapshot_version=snapshot_version,
-    )
-    if evidence.peerProvenance is None or not evidence.peerProvenance.hasSnapshotPng:
-        raise _evidence_not_found()
+    # 先提交鉴权和会话续期，磁盘读取及解码期间不占会话行锁。
+    with contextmanager(get_database)() as conn:
+        user = get_current_user(request, conn, dev_user_id, authorization)
+        snapshot, _, evidence = _authorized_evidence(
+            conn,
+            actor_id=user.id,
+            report_id=report_id,
+            evidence_id=evidence_id,
+            snapshot_version=snapshot_version,
+        )
+        if evidence.peerProvenance is None or not evidence.peerProvenance.hasSnapshotPng:
+            raise _evidence_not_found()
+        read_png = prepare_authorized_peer_png(
+            conn, actor_id=user.id, snapshot=snapshot, evidence_id=evidence.evidenceId
+        )
+        if read_png is None:
+            raise _evidence_not_found()
 
-    from app.account_diagnosis_job import read_authorized_peer_png
-
-    png = read_authorized_peer_png(
-        conn, actor_id=user.id, snapshot=snapshot, evidence_id=evidence.evidenceId
-    )
+    png = read_png()
     if png is None:
         raise _evidence_not_found()
     return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})

@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -297,9 +297,10 @@ def get_task_report(
     )
 
 
-def read_authorized_peer_png(
+def prepare_authorized_peer_png(
     conn: BusinessConnection, *, actor_id: str, snapshot: DiagnosisReportSnapshot, evidence_id: str
-) -> bytes | None:
+) -> Callable[[], bytes | None] | None:
+    """解析已授权的快照和存储，提交事务后再执行返回的读图操作。"""
     from app.account_diagnosis_media_analysis import EvidenceScope
     from app.account_diagnosis_peer_evidence import DiagnosisPeerEvidenceCheckpoint
     from app.account_diagnosis_r07 import (
@@ -312,6 +313,15 @@ def read_authorized_peer_png(
     from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
     from app.storage import StorageBackendUnavailable
 
+    unreadable = (
+        OSError,
+        ValueError,
+        StorageBackendUnavailable,
+        HTTPException,
+        MediaToolFailed,
+        MediaToolUnavailable,
+        MediaValidationFailed,
+    )
     try:
         authorized = get_task_report(conn, actor_id=actor_id, report_id=snapshot.report_id)
         if (authorized.snapshot_id, authorized.version) != (snapshot.snapshot_id, snapshot.version):
@@ -327,9 +337,6 @@ def read_authorized_peer_png(
             return None
         stage = DiagnosisPeerEvidenceCheckpoint.model_validate(row[0].get("peerEvidence"))
         private = PrivatePeerEvidence.model_validate(row[0].get("peerPrivate"))
-        authority = fixed_reference_authority(versioned=private.versioned)
-        if authority is None:
-            return None
         if (
             stage.actorId,
             stage.taskId,
@@ -361,25 +368,28 @@ def read_authorized_peer_png(
                 ],
             }
         )
-        verify_source_queries(relevant, scope=scope, actor_id=actor_id, authority=authority)
-        return read_peer_image(
-            binding,
-            proof,
-            scope=scope,
-            actor_id=actor_id,
-            authority=authority,
-            resolve_storage=lambda uri: storage_for_asset(conn, uri),
-        )
-    except (
-        OSError,
-        ValueError,
-        StorageBackendUnavailable,
-        HTTPException,
-        MediaToolFailed,
-        MediaToolUnavailable,
-        MediaValidationFailed,
-    ):
+        storage = storage_for_asset(conn, proof.original.storage_uri)
+    except unreadable:
         return None
+
+    def read_png() -> bytes | None:
+        try:
+            authority = fixed_reference_authority(versioned=private.versioned)
+            if authority is None:
+                return None
+            verify_source_queries(relevant, scope=scope, actor_id=actor_id, authority=authority)
+            return read_peer_image(
+                binding,
+                proof,
+                scope=scope,
+                actor_id=actor_id,
+                authority=authority,
+                resolve_storage=lambda _: storage,
+            )
+        except unreadable:
+            return None
+
+    return read_png
 
 
 def active_job(conn: BusinessConnection, owner: str) -> BusinessRow | None:
