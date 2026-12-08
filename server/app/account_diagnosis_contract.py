@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, Self, final
+from typing import Annotated, Any, Literal, Self, cast, final
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from app.account_diagnosis_metric_provenance import OwnPerformanceProvenance
 from app.account_diagnosis_scoring import (
     DataLevel,
     DiagnosisSnapshot,
@@ -24,10 +25,24 @@ DiagnosisEvidenceId = Annotated[
 ]
 NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Count = Annotated[int, Field(ge=0, strict=True)]
+MetricField = Literal["likes", "comments", "favorites", "shares", "plays"]
+_OWN_RAW_METRICS: tuple[MetricField, ...] = ("likes", "comments", "favorites", "shares", "plays")
+_OWN_DERIVED_METRICS = ("selectionMetric", "relativeIndex")
 
 
 class DiagnosisModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class DiagnosisMetricObservation(DiagnosisModel):
+    values: Annotated[dict[MetricField, Count], Field(min_length=1)]
+    playDefinition: DiagnosisId | None = None
+
+    @model_validator(mode="after")
+    def validate_play_definition(self) -> Self:
+        if ("plays" in self.values) != (self.playDefinition is not None):
+            raise ValueError("播放值须携带同次观测的分母定义")
+        return self
 
 
 class DiagnosisEvidence(DiagnosisModel):
@@ -43,6 +58,8 @@ class DiagnosisEvidence(DiagnosisModel):
     endTimeMs: Count | None = None
     coveredFields: tuple[DiagnosisId, ...] = ()
     status: Literal["available", "partial", "unavailable"] = "available"
+    observation: DiagnosisMetricObservation | None = None
+    inputRefs: tuple[DiagnosisEvidenceId, ...] = ()
 
     @model_validator(mode="after")
     def validate_timestamp_source(self) -> Self:
@@ -50,6 +67,24 @@ class DiagnosisEvidence(DiagnosisModel):
             raise ValueError("时间戳必须归属已标识的视频证据")
         if self.endTimeMs is not None and (self.timeMs is None or self.endTimeMs < self.timeMs):
             raise ValueError("证据结束时间不能早于开始时间")
+        if self.observation is not None or self.inputRefs:
+            if (
+                self.source == "media"
+                or self.canonicalVideoId is None
+                or self.status != "available"
+            ):
+                raise ValueError("实测指标证据须归属可用的作品观测")
+        if self.observation is not None and (
+            self.inputRefs
+            or not set(self.observation.values).issubset(self.coveredFields)
+            or (
+                self.observation.playDefinition is not None
+                and "playDefinition" not in self.coveredFields
+            )
+        ):
+            raise ValueError("原始指标值和分母定义须来自本证据的覆盖字段")
+        if len(set(self.inputRefs)) != len(self.inputRefs) or self.evidenceId in self.inputRefs:
+            raise ValueError("派生指标不能重复引用或引用自身")
         return self
 
 
@@ -415,6 +450,9 @@ class DiagnosisReportDocumentV2(DiagnosisReportV2):
     contentRubricVersion: DiagnosisId | None = None
     legacyScore: DiagnosisLegacyScore
     modules: DiagnosisModules
+    ownPerformanceProvenance: OwnPerformanceProvenance | None = Field(
+        default=None, description="自身实测指标的重算依据。历史或无充分依据的报告为 null。"
+    )
 
     @model_validator(mode="after")
     def validate_document(self) -> Self:
@@ -585,6 +623,167 @@ class DiagnosisEvidenceGrant:
     evidence: DiagnosisEvidence
 
 
+def own_metric_evidence_refs(proof: OwnPerformanceProvenance) -> set[str]:
+    return {
+        *(value.evidenceRef for member in proof.members for value in member.raw_values().values()),
+        *(output.evidenceRef for output in proof.outputs),
+    }
+
+
+class _OwnMetricCheckpoint(DiagnosisModel):
+    provenance: OwnPerformanceProvenance
+    rawEvidence: list[DiagnosisEvidence]
+
+
+def _validate_own_metric_publication(
+    report: DiagnosisReportDocumentV2, own_metric_checkpoint: object | None
+) -> None:
+    proof = report.ownPerformanceProvenance
+    comparison = report.modules.ownComparison.data
+    selection = comparison.selection if comparison is not None else None
+    works = [*comparison.high, *comparison.low] if comparison is not None else []
+    evidenced_works = {
+        work.canonicalVideoId: work
+        for work in works
+        if any(
+            (metric := work.metrics.get(name)) is not None and metric.status == "measured"
+            for name in _OWN_DERIVED_METRICS
+        )
+    }
+    enriched_refs = {
+        row.evidenceId for row in report.evidence if row.observation is not None or row.inputRefs
+    }
+    if proof is None and selection is None and not evidenced_works and not enriched_refs:
+        if own_metric_checkpoint is not None:
+            raise ValueError("报告缺少阶段已确认的自身实测指标")
+        return
+    if proof is None or not isinstance(own_metric_checkpoint, dict) or comparison is None:
+        raise ValueError("实测自身派生指标须有独立的完整选组和观测依据")
+
+    stage = _OwnMetricCheckpoint.model_validate(own_metric_checkpoint)
+    if proof != stage.provenance or (
+        proof.platform,
+        proof.canonicalAccountId,
+    ) != (report.account.platform, report.account.canonicalAccountId):
+        raise ValueError("自身实测指标与本次阶段的完整选组不一致")
+
+    evidence = {row.evidenceId: row for row in report.evidence}
+    stage_raw = {row.evidenceId: row for row in stage.rawEvidence}
+    raw_values: dict[str, dict[str, int]] = {}
+    for member in proof.members:
+        for name, raw_value in member.raw_values().items():
+            ref = raw_value.evidenceRef
+            row = evidence.get(ref)
+            if (
+                row is None
+                or row.observation is None
+                or stage_raw.get(ref) != row
+                or (
+                    row.platform,
+                    row.canonicalAccountId,
+                    row.canonicalVideoId,
+                    row.capturedAt,
+                )
+                != (
+                    proof.platform,
+                    proof.canonicalAccountId,
+                    member.canonicalVideoId,
+                    proof.capturedAt,
+                )
+            ):
+                raise ValueError("组成员证据与本次可信作品观测不一致")
+            if row.observation.values.get(cast(MetricField, name)) != raw_value.value or (
+                name == "plays" and row.observation.playDefinition != proof.playDefinition
+            ):
+                raise ValueError("组成员指标原值或播放定义与采集不一致")
+            raw_values.setdefault(ref, {})[name] = raw_value.value
+    raw_refs = set(raw_values)
+    if len(stage_raw) != len(stage.rawEvidence) or raw_refs != stage_raw.keys():
+        raise ValueError("可信选组必须记录全部且仅记录参与计算的原始证据")
+    for ref, values in raw_values.items():
+        observation = evidence[ref].observation
+        if observation is None or observation.values != values:
+            raise ValueError("报告只能读取参与计算的原始观测字段")
+
+    if selection is None or (
+        selection.ruleVersion,
+        selection.basis,
+        selection.playDefinition,
+        selection.windowDays,
+        selection.sampleSize,
+        selection.accountCount,
+        selection.median,
+        set(selection.evidenceRefs),
+    ) != (
+        proof.ruleVersion,
+        proof.basis,
+        proof.playDefinition,
+        proof.windowDays,
+        len(proof.members),
+        1,
+        proof.median,
+        raw_refs,
+    ):
+        raise ValueError("自身对比报告的统计口径与重算依据不一致")
+    if set(evidenced_works) != {output.canonicalVideoId for output in proof.outputs} or (
+        enriched_refs != own_metric_evidence_refs(proof)
+    ):
+        raise ValueError("实测作品及其原始与派生引用须与本次选组证据一致")
+
+    members = {member.canonicalVideoId: member for member in proof.members}
+    source = (
+        "authorized" if any(evidence[ref].source == "authorized" for ref in raw_refs) else "public"
+    )
+    for output in proof.outputs:
+        work = evidenced_works[output.canonicalVideoId]
+        row = evidence.get(output.evidenceRef)
+        expected_values = {
+            "selectionMetric": output.selectionMetric,
+            "relativeIndex": output.relativeIndex,
+        }
+        if row is None or (
+            row.platform,
+            row.canonicalAccountId,
+            row.canonicalVideoId,
+            row.capturedAt,
+            row.source,
+            set(row.inputRefs),
+            set(row.coveredFields),
+        ) != (
+            proof.platform,
+            proof.canonicalAccountId,
+            work.canonicalVideoId,
+            proof.capturedAt,
+            source,
+            raw_refs,
+            {name for name, value in expected_values.items() if value is not None},
+        ):
+            raise ValueError("派生指标须引用同账号同次观测的完整选组")
+        for name, value in expected_values.items():
+            metric = work.metrics.get(name)
+            if value is None:
+                if metric is not None and metric.status == "measured":
+                    raise ValueError("无法估计的相对指数不能作为实测指标")
+            elif metric is None or (metric.status, metric.value, metric.evidenceRefs) != (
+                "measured",
+                value,
+                [output.evidenceRef],
+            ):
+                raise ValueError("报告实测指标与可重算的值或来源不一致")
+
+        member_values = members[work.canonicalVideoId].raw_values()
+        for name in _OWN_RAW_METRICS:
+            metric = work.metrics.get(name)
+            if metric is None or metric.status != "measured":
+                continue
+            raw = member_values.get(name)
+            if raw is None or (metric.value, metric.evidenceRefs) != (
+                raw.value,
+                [raw.evidenceRef],
+            ):
+                raise ValueError("作品的实测原值须与同次选组观测一致")
+
+
 def serialize_report_snapshot(
     report: DiagnosisReportDocumentV2,
     *,
@@ -594,6 +793,7 @@ def serialize_report_snapshot(
     canonical_account_id: str,
     config_version: str,
     grants: Sequence[DiagnosisEvidenceGrant],
+    own_metric_checkpoint: object | None = None,
 ) -> dict[str, Any]:
     """入库前核对已选证据和可信采集记录，含跨账号对标证据的授权。"""
     checked = validate_report_document(report.model_dump(mode="json"))
@@ -617,6 +817,7 @@ def serialize_report_snapshot(
     for evidence in checked.evidence:
         if evidence != allowed.get(evidence.evidenceId):
             raise ValueError("证据不是本报告的授权采集记录")
+    _validate_own_metric_publication(checked, own_metric_checkpoint)
     return checked.model_dump(mode="json")
 
 
