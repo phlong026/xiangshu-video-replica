@@ -8,6 +8,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from threading import Barrier, Event
 from unittest.mock import Mock
@@ -1003,33 +1004,49 @@ def _v2_effects(conn, owner):
     )
 
 
-def _v2_document(lease, completeness, **overrides):
-    report = {
-        "schemaVersion": 2,
-        "configVersion": lease.config_version,
-        "account": {"platform": "douyin", "canonicalAccountId": _V2_ACCOUNT},
-        "completeness": completeness,
-        "missingReasons": [] if completeness == "complete" else [_V2_MISSING],
-        "evidence": [],
-    }
-    return {**report, **overrides}
+def _v2_publication(lease, *, complete=False):
+    from test_account_diagnosis_report_writes_pg import _report_and_grants
+
+    from app.account_diagnosis_contract import prepare_report_snapshot
+
+    document, grants = _report_and_grants(
+        lease, lease.report_id, complete=complete, canonical_account_id=_V2_ACCOUNT
+    )
+    return prepare_report_snapshot(document, grants)
 
 
-def _v2_payload(lease, document, *, evidence_grants=()):
-    # 合成生产器只接受它从采集夹具获得的独立证据，模拟正式序列化的安全边界。
-    def serialize(*, report_id, task_id, owner_id, canonical_account_id, config_version):
-        assert (report_id, task_id, owner_id, canonical_account_id, config_version) == (
-            lease.report_id,
-            lease.task_id,
-            lease.wallet_owner_id,
-            _V2_ACCOUNT,
-            lease.config_version,
+def _invalid_publications(publication):
+    report = publication.report
+
+    def arbitrary_callback(**_binding):
+        pytest.fail("不应调用未封装证据的任意回调")
+
+    yield arbitrary_callback, "缺少可信"
+    missing_modules = report.model_copy(deep=True)
+    del missing_modules.__dict__["modules"]
+    yield replace(publication, report=missing_modules), "modules"
+    wrong_account = report.account.model_copy(update={"canonicalAccountId": "other"})
+    yield (
+        replace(publication, report=report.model_copy(update={"account": wrong_account})),
+        ("账号|证据"),
+    )
+    wrong_config = report.model_copy(update={"configVersion": "stale-version"})
+    yield replace(publication, report=wrong_config), "配置版本"
+    yield replace(publication, grants=()), "授权采集"
+    wrong_samples = report.legacyScore.model_copy(update={"sample_size": 1})
+    yield (
+        replace(publication, report=report.model_copy(update={"legacyScore": wrong_samples})),
+        "样本数与采集阶段不一致",
+    )
+
+    if report.completeness == "complete":
+        zero_coverage = report.coverage.model_copy(
+            update=dict.fromkeys(report.coverage.model_dump(), 0)
         )
-        if any(evidence not in evidence_grants for evidence in document["evidence"]):
-            raise ValueError("证据归属有误")
-        return document
-
-    return serialize
+        empty_actions = report.modules.actionCards.model_copy(update={"data": []})
+        no_actions = report.modules.model_copy(update={"actionCards": empty_actions})
+        empty_core = report.model_copy(update={"coverage": zero_coverage, "modules": no_actions})
+        yield replace(publication, report=empty_core), "完整报告"
 
 
 def _v2_acquire(conn, name="test-owner"):
@@ -1038,7 +1055,11 @@ def _v2_acquire(conn, name="test-owner"):
     return lease
 
 
-def _v2_phase(conn, lease, phase, processed=1):
+def _v2_phase(conn, lease, phase, processed=None):
+    from test_account_diagnosis_report_writes_pg import REPORT_PHASE_SAMPLE_COUNTS
+
+    if processed is None:
+        processed = REPORT_PHASE_SAMPLE_COUNTS[phase]
     jobs.record_phase(conn, lease=lease, phase=phase, status="running", processed=0)
     jobs.record_phase(
         conn, lease=lease, phase=phase, status="succeeded", processed=processed, target=processed
@@ -1071,16 +1092,20 @@ def _assert_snapshot_rejected(conn, lease, *, actor, publish, report, expected_a
         else None
     )
     with pytest.raises(ValueError, match=match):
-        publish(conn, lease=lease, report=_v2_payload(lease, report))
+        publish(conn, lease=lease, report=report)
     assert jobs.get_task(conn, actor_id=actor, task_id=lease.task_id) == task
     assert _v2_effects(conn, lease.wallet_owner_id) == before
     if old is not None:
         assert jobs.get_task_report(conn, actor_id=actor, report_id=task.report_id) == old
 
 
-def test_v2_report_binding_basic_write_pg(client, route_state, monkeypatch):
+@pytest.mark.parametrize("replace_partial", [False, True], ids=["retained", "new-partial"])
+def test_v2_report_binding_basic_write_pg(client, route_state, monkeypatch, replace_partial):
+    from app.account_diagnosis_v2_routes import router
+
     monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
-    _, actor = account(client, "ad01_basic_write")
+    client.app.include_router(router)
+    headers, actor = account(client, "ad01_basic_write")
     with _v2_tx(route_state) as conn:
         _seed_tariff(conn.raw)
         first = _v2_submit(conn, actor, "first", max_credits=0).task
@@ -1092,51 +1117,56 @@ def test_v2_report_binding_basic_write_pg(client, route_state, monkeypatch):
         _v2_phase(conn, lease, "snapshot", processed=2)
 
     with _v2_tx(route_state) as conn:
-        version = _v2_document(lease, "basic_only")
-        for failure in (
-            {"account": None},
-            {"account": {"platform": "douyin", "canonicalAccountId": "other"}},
-            {"configVersion": None},
-            {"configVersion": "stale-version"},
-        ):
+        basic = _v2_publication(lease)
+        for invalid, error in _invalid_publications(basic):
             _assert_snapshot_rejected(
                 conn,
                 lease,
                 actor=actor,
                 publish=jobs.publish_basic_report,
-                report=version | failure,
+                report=invalid,
                 expected_available=False,
-                match="报告账号或配置版本",
+                match=error,
             )
-        _assert_snapshot_rejected(
-            conn,
-            lease,
-            actor=actor,
-            publish=jobs.publish_basic_report,
-            report=version | {"evidence": [{"evidenceId": "foreign-frame"}]},
-            expected_available=False,
-            match="证据归属",
-        )
-        result = jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, version))
+
+        result = jobs.publish_basic_report(conn, lease=lease, report=basic)
         assert result.report_available and result.report_id == first.report_id
         saved = jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id)
         assert saved.version == 1 and saved.kind == "basic"
-        assert (
-            jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, version))
-            == result
-        )
+        assert jobs.publish_basic_report(conn, lease=lease, report=basic) == result
         assert _v2_effects(conn, actor)[-1] == 1
 
+    url = f"/api/account-diagnosis/v2/reports/{first.report_id}"
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200 and response.json()["snapshotVersion"] == 1
+
+    partial = (
+        replace(basic, report=basic.report.model_copy(update={"completeness": "partial"}))
+        if replace_partial
+        else None
+    )
     with _v2_tx(route_state) as conn:
-        terminal = jobs.finish_task(conn, lease=lease, status="PARTIAL", error_code=_V2_MISSING)
+        terminal = jobs.finish_task(
+            conn, lease=lease, status="PARTIAL", report=partial, error_code=_V2_MISSING
+        )
         assert terminal.report_available and terminal.billed_credits == 0
         assert not free_quota_claimed(conn, actor)
-        assert jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id) == saved
+        if not replace_partial:
+            assert jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id) == saved
+    response = client.get(url, headers=headers)
+    assert response.status_code == 200
+    assert response.json()["snapshotVersion"] == (2 if replace_partial else 1)
+    assert response.json()["report"]["completeness"] == (
+        "partial" if replace_partial else "basic_only"
+    )
 
 
 def test_v2_report_binding_terminal_write_rollback_and_cache_pg(client, route_state, monkeypatch):
+    from app.account_diagnosis_v2_routes import router
+
     monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
-    _, actor = account(client, "ad01_terminal_write")
+    client.app.include_router(router)
+    headers, actor = account(client, "ad01_terminal_write")
     with _v2_tx(route_state) as conn:
         _v2_seed_paid(conn, actor)
         first = _v2_submit(conn, actor, "paid").task
@@ -1145,41 +1175,24 @@ def test_v2_report_binding_terminal_write_rollback_and_cache_pg(client, route_st
         assert _v2_balance(conn, actor) == (92, 8)
         lease = _v2_acquire(conn)
         _v2_ready(conn, lease)
-        draft = _v2_document(lease, "basic_only")
-        jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, draft))
+        jobs.publish_basic_report(conn, lease=lease, report=_v2_publication(lease))
         basic = jobs.get_task_report(conn, actor_id=actor, report_id=first.report_id)
-        evidence = {"evidenceId": "trusted-frame", "timeMs": 0}
-        final = _v2_document(lease, "complete", evidence=[evidence])
-        payload = _v2_payload(lease, final, evidence_grants=(evidence,))
+        payload = _v2_publication(lease, complete=True)
 
     def publish(conn, *, lease, report):
         return jobs.finish_task(conn, lease=lease, status="SUCCEEDED", report=report)
 
     with _v2_tx(route_state) as conn:
-        for failure in (
-            {"account": None, "evidence": []},
-            {"account": {"platform": "douyin", "canonicalAccountId": "other"}, "evidence": []},
-            {"configVersion": None, "evidence": []},
-            {"configVersion": "stale", "evidence": []},
-        ):
+        for invalid, error in _invalid_publications(payload):
             _assert_snapshot_rejected(
                 conn,
                 lease,
                 actor=actor,
                 publish=publish,
-                report=final | failure,
+                report=invalid,
                 expected_available=True,
-                match="报告账号或配置版本",
+                match=error,
             )
-        _assert_snapshot_rejected(
-            conn,
-            lease,
-            actor=actor,
-            publish=publish,
-            report=final | {"evidence": [{"evidenceId": "forged", "timeMs": 0}]},
-            expected_available=True,
-            match="证据归属",
-        )
 
     with pytest.raises(RuntimeError, match="模拟终态事务崩溃"), _v2_tx(route_state) as conn:
         assert publish(conn, lease=lease, report=payload).billed_credits == 8
@@ -1202,6 +1215,11 @@ def test_v2_report_binding_terminal_write_rollback_and_cache_pg(client, route_st
         assert free_quota_claimed(conn, actor)
         assert _v2_effects(conn, actor)[-2:] == (1, 2)
 
+    read = client.get(f"/api/account-diagnosis/v2/reports/{first.report_id}", headers=headers)
+    assert read.status_code == 200 and read.json()["snapshotVersion"] == 2
+    assert read.json()["report"]["completeness"] == "complete"
+    assert read.json()["report"]["modules"]["actionCards"]["data"]
+
 
 @pytest.mark.parametrize("late_free", [False, True], ids=["paid-hold", "free-hold"])
 def test_v2_late_alias_reuses_immutable_source_pg(client, route_state, monkeypatch, late_free):
@@ -1213,13 +1231,11 @@ def test_v2_late_alias_reuses_immutable_source_pg(client, route_state, monkeypat
         source = _v2_submit(conn, actor, "source").task
         first_lease = _v2_acquire(conn)
         _v2_ready(conn, first_lease)
-        evidence = {"evidenceId": "source-trusted-frame", "timeMs": 0}
-        document = _v2_document(first_lease, "complete", evidence=[evidence])
         jobs.finish_task(
             conn,
             lease=first_lease,
             status="SUCCEEDED",
-            report=_v2_payload(first_lease, document, evidence_grants=(evidence,)),
+            report=_v2_publication(first_lease, complete=True),
         )
         original = jobs.get_task_report(conn, actor_id=actor, report_id=source.report_id)
         if late_free:
@@ -1310,8 +1326,7 @@ def test_v2_shared_wallet_permissions_real_membership_pg(client, route_state, mo
         task = _v2_submit(conn, actor, "owner-secret-key").task
         lease = _v2_acquire(conn)
         _v2_phase(conn, lease, "snapshot")
-        basic = _v2_document(lease, "basic_only")
-        jobs.publish_basic_report(conn, lease=lease, report=_v2_payload(lease, basic))
+        jobs.publish_basic_report(conn, lease=lease, report=_v2_publication(lease))
 
     def attempt(conn, operation):
         if operation == "read":
@@ -1530,11 +1545,7 @@ def test_v2_pinned_wallet_survives_actor_reassignment_pg(
 
     def settle():
         with _v2_tx(route_state) as conn:
-            payload = (
-                _v2_payload(lease, _v2_document(lease, "complete"))
-                if status == "SUCCEEDED"
-                else None
-            )
+            payload = _v2_publication(lease, complete=True) if status == "SUCCEEDED" else None
             return jobs.finish_task(
                 conn,
                 lease=lease,
@@ -1808,8 +1819,7 @@ def test_v2_free_success_consumes_original_grant_once_pg(client, route_state, mo
         assert task.is_free
         lease = _v2_acquire(conn)
         _v2_ready(conn, lease)
-        document = _v2_document(lease, "complete")
-        report = _v2_payload(lease, document)
+        report = _v2_publication(lease, complete=True)
         first = jobs.finish_task(conn, lease=lease, status="SUCCEEDED", report=report)
         assert first.status == "SUCCEEDED" and first.billed_credits == 0
         assert jobs.finish_task(conn, lease=lease, status="SUCCEEDED", report=report) == first

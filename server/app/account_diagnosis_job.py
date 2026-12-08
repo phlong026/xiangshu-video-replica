@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -15,6 +16,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from app.account_diagnosis import DAILY_TARGET_LIMIT, SERVICE
+from app.account_diagnosis_contract import DiagnosisEvidenceGrant, DiagnosisReportDocumentV2
 from app.account_diagnosis_entitlement import (
     claim_free_quota,
     current_device_id,
@@ -113,15 +115,11 @@ class DiagnosisLease:
 
 
 class ReportPayload(Protocol):
-    def __call__(
-        self,
-        *,
-        report_id: str,
-        task_id: str,
-        owner_id: str,
-        canonical_account_id: str,
-        config_version: str,
-    ) -> dict[str, Any]: ...
+    @property
+    def report(self) -> DiagnosisReportDocumentV2: ...
+
+    @property
+    def grants(self) -> Sequence[DiagnosisEvidenceGrant]: ...
 
 
 class LeaseLost(RuntimeError):
@@ -613,15 +611,6 @@ def _set_snapshot(
     report: dict[str, Any],
     kind: Literal["basic", "final"],
 ) -> None:
-    account = report.get("account")
-    if (
-        not isinstance(account, dict)
-        or account.get("canonicalAccountId") != job["canonical_account_id"]
-        or account.get("platform") != job["platform"]
-        or report.get("configVersion") != job["config_version"]
-        or report.get("reportId", job["report_id"]) != job["report_id"]
-    ):
-        raise ValueError("报告账号或配置版本与任务不一致")
     snapshot_id = str(uuid4())
     version = 1 if kind == "basic" else 2
     conn.execute(
@@ -638,34 +627,60 @@ def _set_snapshot(
 
 
 def _render_report(
-    payload: ReportPayload, job: BusinessRow, allowed: tuple[str, ...]
+    conn: BusinessConnection, payload: ReportPayload, job: BusinessRow, allowed: tuple[str, ...]
 ) -> dict[str, Any]:
+    from app.account_diagnosis_contract import (
+        DiagnosisReportPublication,
+        serialize_report_snapshot,
+        validate_report_delivery,
+        validate_report_document,
+    )
+
     canonical = job["canonical_account_id"]
     if not canonical:
         raise ValueError("规范账号尚未确认")
-    report = payload(
+    if (
+        type(payload) is not DiagnosisReportPublication
+        or type(payload.report) is not DiagnosisReportDocumentV2
+        or type(payload.grants) is not tuple
+        or any(type(grant) is not DiagnosisEvidenceGrant for grant in payload.grants)
+    ):
+        raise ValueError("缺少可信的报告及证据发布材料")
+    serialized = serialize_report_snapshot(
+        payload.report,
         report_id=job["report_id"],
         task_id=job["id"],
         owner_id=job["wallet_owner_id"],
         canonical_account_id=canonical,
         config_version=job["config_version"],
+        grants=payload.grants,
     )
-    _validate_document(report, allowed)
-    return report
-
-
-def _validate_document(report: dict[str, Any], allowed: tuple[str, ...]) -> None:
-    if report.get("schemaVersion") != SCHEMA_VERSION or report.get("completeness") not in allowed:
-        raise ValueError("账号诊断报告版本或完整度不符合任务终态")
-    if report.get("completeness") != "complete" and not report.get("missingReasons"):
-        raise ValueError("账号诊断报告缺少未完成原因")
+    report = validate_report_document(serialized)
+    if (
+        report.schemaVersion != job["schema_version"]
+        or report.account.platform != job["platform"]
+        or report.completeness not in allowed
+    ):
+        raise ValueError("报告版本、平台或完整度与任务不一致")
+    phases = {
+        PHASES[row["position"]]: (row["status"], row["processed"], row["target"])
+        for row in conn.execute(
+            "SELECT position,status,processed,target FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s",
+            (job["id"],),
+        ).fetchall()
+    }
+    validate_report_delivery(report, phases=phases)
+    if report.completeness == "complete":
+        _validate_paid_delivery(conn, job, phases)
+    return report.model_dump(mode="json")
 
 
 def publish_basic_report(
     conn: BusinessConnection, *, lease: DiagnosisLease, report: ReportPayload
 ) -> DiagnosisTask:
     job = lock_lease(conn, lease)
-    document = _render_report(report, job, ("basic_only", "partial"))
+    document = _render_report(conn, report, job, ("basic_only", "partial"))
     existing = conn.execute(
         "SELECT report_json FROM account_diagnosis_job_reports "
         "WHERE source_task_id=%s AND version=1",
@@ -675,31 +690,16 @@ def publish_basic_report(
         if existing[0] != document:
             raise ValueError("基础报告已固定")
         return _read_task(conn, lease.task_id)
-    phase = conn.execute(
-        "SELECT status FROM account_diagnosis_job_phases WHERE task_id=%s AND position=0",
-        (lease.task_id,),
-    ).fetchone()
-    if phase is None or phase[0] != "succeeded":
-        raise ValueError("账号快照尚未采集完成")
     _set_snapshot(conn, job=job, report=document, kind="basic")
     return _read_task(conn, lease.task_id)
 
 
-def _validate_paid_delivery(conn: BusinessConnection, job: BusinessRow) -> None:
-    phases = conn.execute(
-        "SELECT status,processed,target FROM account_diagnosis_job_phases WHERE task_id=%s",
-        (job["id"],),
-    ).fetchall()
-    if (
-        not job["canonical_account_id"]
-        or len(phases) != len(PHASES)
-        or any(
-            row["status"] != "succeeded"
-            or row["processed"] < 1
-            or row["target"] is None
-            or row["processed"] < row["target"]
-            for row in phases
-        )
+def _validate_paid_delivery(
+    conn: BusinessConnection, job: BusinessRow, phases: dict[str, tuple[str, int, int | None]]
+) -> None:
+    if len(phases) != len(PHASES) or any(
+        status != "succeeded" or processed < 1 or target is None or processed != target
+        for status, processed, target in phases.values()
     ):
         raise ValueError("仅完整的核心阶段可以完成计费交付")
     if (
@@ -803,7 +803,6 @@ def finish_task(
     if status == "SUCCEEDED":
         if report is None or error_code is not None or retryable:
             raise ValueError("完成任务需要完整报告")
-        _validate_paid_delivery(conn, job)
     elif status == "PARTIAL":
         if not error_code or (report is None and job["report_snapshot_id"] is None):
             raise ValueError("部分报告需要可读快照与缺项原因")
@@ -811,7 +810,7 @@ def finish_task(
         raise ValueError("未交付终态需要失败或取消原因")
     if report is not None:
         allowed = ("complete",) if status == "SUCCEEDED" else ("partial", "basic_only")
-        document = _render_report(report, job, allowed)
+        document = _render_report(conn, report, job, allowed)
         _set_snapshot(conn, job=job, report=document, kind="final")
     return _close_job(conn, job=job, status=status, error_code=error_code, retryable=retryable)
 
