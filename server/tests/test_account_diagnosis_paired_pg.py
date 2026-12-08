@@ -96,6 +96,11 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
     def observe(request):
         for evidence in request.evidence:
             routes[evidence.work_id] = request.route
+        if any(
+            row.work_id.canonical_video_id in {"202", "203", "204", "205"}
+            for row in request.evidence
+        ):
+            return {"confidence": "low", "conflict": False, "findings": []}
         return _model(request)
 
     def collect(scope, actor_id, as_of):
@@ -233,7 +238,7 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
             segments=segments,
             media={
                 key: AuthorizedMedia(scope, key, stored.uri, media_hash, as_of, "video")
-                for key in [*own, *peers[:1]]
+                for key in [*own, *peers]
             },
             model=observe,
         )
@@ -254,6 +259,22 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     actors = diagnosis_principals
     actors.set_sub_scope(client, ["account_diagnosis"])
     analysis, transport, routes = _prepare_fixture(mode, storage, videos, monkeypatch)
+    compare = paired.compare_benchmark_works
+    checked = []
+
+    def compare_with_frames(discovery, *, verified_formats, trusted_media, media_scope):
+        assert discovery.collection.scope.owner_id == actors.sub_id
+        assert media_scope.owner_id == actors.wallet_owner_id
+        result = compare(
+            discovery,
+            verified_formats=verified_formats,
+            trusted_media=trusted_media,
+            media_scope=media_scope,
+        )
+        checked.append((len(discovery.shortlist.candidates), len(trusted_media), result.coverage))
+        return result
+
+    monkeypatch.setattr(paired, "compare_benchmark_works", compare_with_frames)
     response = _submit(client, actors.sub_headers, f"paired-{mode}")
     assert response.status_code == 202, response.text
     submitted = response.json()
@@ -275,6 +296,9 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
         0,
     )
     progress = {row["name"]: (row["processed"], row["target"]) for row in task["stages"]}
+    assert len(checked) == 1, checked
+    assert checked[0][:2] == (5, 5), checked
+    assert checked[0][2].comparable_works == 5, checked
     assert progress["snapshot"] == (6, 6)
     assert progress["own_analysis"] == (4, 6)
     assert progress["benchmark"] == (2, 5)

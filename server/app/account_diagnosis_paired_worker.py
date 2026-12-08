@@ -46,6 +46,7 @@ from app.account_diagnosis_media_analysis import (
     OwnMediaAnalysis,
     PerformanceObservation,
     Transcribe,
+    WorkAnalysis,
     analyze_own_works,
     analyze_work,
 )
@@ -346,10 +347,8 @@ def _ranked_works(
 def _peer_fragments(
     discovery: BenchmarkDiscovery,
     comparison: PeerComparison,
-    inputs: PairingInputs,
-    profiles: Mapping[WorkId, ProfileWork],
+    trusted_media: Mapping[WorkId, tuple[AuthorizedMedia, WorkAnalysis]],
     scope: EvidenceScope,
-    storage: StorageAdapter,
     grants: dict[str, DiagnosisEvidenceGrant],
     benchmark_target: int,
     reference_target: int,
@@ -394,19 +393,10 @@ def _peer_fragments(
     for work_id, (cohort, performance) in ranked.items():
         if len(references) == reference_target:
             break
-        asset = inputs.media.get(work_id)
-        if asset is None or work_id.canonical_account_id not in peer_ids:
+        media_result = trusted_media.get(work_id)
+        if media_result is None or work_id.canonical_account_id not in peer_ids:
             continue
-        analysis = analyze_work(
-            work_id,
-            scope=scope,
-            media=asset,
-            storage=storage,
-            profile=profiles.get(work_id),
-            model=inputs.model,
-            transcribe=inputs.transcribe,
-            visual_only=True,
-        )
+        _, analysis = media_result
         valid = {
             row.evidence_id
             for row in analysis.evidence
@@ -674,39 +664,63 @@ class PairedDiagnosis:
                 own_video_ids={item.canonical_video_id for item in captured},
             )
         formats: dict[WorkId, BenchmarkFormatEvidence] = {}
+        trusted_media: dict[WorkId, tuple[AuthorizedMedia, WorkAnalysis]] = {}
         for candidate in discover.shortlist.candidates:
-            if candidate.canonical_account_id is None:
+            if (
+                candidate.canonical_account_id is None
+                or "conflicting_observations" in candidate.comparability_gaps
+            ):
                 continue
             work_id = WorkId("douyin", candidate.canonical_account_id, candidate.canonical_video_id)
             entry = profiles.get(work_id)
-            if entry is None:
+            asset = inputs.media.get(work_id)
+            if entry is None or asset is None:
                 continue
             labels = classify_work(entry).formats
-            if len(labels) == 1 and labels[0].value is not None:
-                media_ref = next(
-                    (
-                        ref
-                        for ref in labels[0].evidence_refs
-                        if grants[ref].evidence.source == "media"
-                    ),
-                    None,
+            if (
+                len(labels) != 1
+                or labels[0].value is None
+                or not any(
+                    grants[ref].evidence.source == "media" for ref in labels[0].evidence_refs
                 )
-                if media_ref is not None:
-                    formats[work_id] = BenchmarkFormatEvidence(
-                        discover.collection.scope,
-                        work_id,
-                        candidate.primary_ref,
-                        media_ref,
-                        labels[0].value,
-                    )
-        peers = compare_benchmark_works(discover, verified_formats=formats)
+            ):
+                continue
+            # 先读取授权原片确认帧归属，再比较；入选报告复用这一份原始分析。
+            analysis = analyze_work(
+                work_id,
+                scope=scope,
+                media=asset,
+                storage=self.storage,
+                profile=entry,
+                model=inputs.model,
+                transcribe=inputs.transcribe,
+                visual_only=True,
+            )
+            frame = next(
+                (
+                    row
+                    for row in analysis.evidence
+                    if row.kind == "frame" and row.status == "available"
+                ),
+                None,
+            )
+            if frame is not None:
+                trusted_media[work_id] = (asset, analysis)
+                formats[work_id] = BenchmarkFormatEvidence(
+                    discover.collection.scope,
+                    work_id,
+                    candidate.primary_ref,
+                    frame.evidence_id,
+                    labels[0].value,
+                )
+        peers = compare_benchmark_works(
+            discover, verified_formats=formats, trusted_media=trusted_media, media_scope=scope
+        )
         accounts, references, peer_evidence = _peer_fragments(
             discover,
             peers,
-            inputs,
-            profiles,
+            trusted_media,
             scope,
-            self.storage,
             grants,
             coverage.benchmarkTarget,
             coverage.referenceTarget,

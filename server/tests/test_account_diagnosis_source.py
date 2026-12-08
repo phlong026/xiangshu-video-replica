@@ -675,6 +675,7 @@ def test_benchmark_media_round_trip_uses_ad06_authorized_frames(
     content = benchmark_media_videos["talking"]
     original_digest = sha256(content).hexdigest()
     formats = {}
+    trusted_media = {}
     successful_media = {}
     frame_times = {}
     for candidate in result.shortlist.candidates:
@@ -720,11 +721,14 @@ def test_benchmark_media_round_trip_uses_ad06_authorized_frames(
         assert binding is not None and binding.media_evidence_ref == frame.evidence_id
         assert binding.observation_ref == candidate.primary_ref
         formats[work_id] = binding
+        trusted_media[work_id] = (media, analysis)
         successful_media[video_id] = (fact, media, analysis, profile)
         frame_times[video_id] = [row.time_ms for row in frames]
     assert len(formats) == 6
 
-    compared = compare_benchmark_works(result, verified_formats=formats)
+    compared = compare_benchmark_works(
+        result, verified_formats=formats, trusted_media=trusted_media
+    )
     assert (compared.coverage.measured_works, compared.coverage.measured_accounts) == (5, 2)
     assert (compared.coverage.comparable_works, compared.coverage.comparable_accounts) == (5, 2)
     assert compared.coverage_by_source[CaptureSource.SEARCH].comparable_works == 5
@@ -756,6 +760,7 @@ def test_benchmark_media_round_trip_uses_ad06_authorized_frames(
         compare_benchmark_works(
             replace(result, collection=reordered, shortlist=reordered_shortlist),
             verified_formats=formats,
+            trusted_media=trusted_media,
         )
         == compared
     )
@@ -817,9 +822,16 @@ def test_benchmark_media_round_trip_uses_ad06_authorized_frames(
     wrong_bindings = {
         "observation": replace(formats[work_id], observation_ref=other_fact.evidence_ref),
         "replay": replace(formats[work_id], media_evidence_ref=fact.evidence_ref),
+        "foreign_actual_frame": replace(
+            formats[work_id], media_evidence_ref=formats[other_media.work_id].media_evidence_ref
+        ),
     }
     for wrong in wrong_bindings.values():
-        rejected = compare_benchmark_works(result, verified_formats={**formats, work_id: wrong})
+        rejected = compare_benchmark_works(
+            result,
+            verified_formats={**formats, work_id: wrong},
+            trusted_media=trusted_media,
+        )
         assert ("701", "unknown_content_form") in {
             (issue.id.canonical_video_id, issue.reason) for issue in rejected.issues
         }
@@ -828,6 +840,16 @@ def test_benchmark_media_round_trip_uses_ad06_authorized_frames(
             for issue in rejected.excluded_observations
         )
         assert rejected.coverage.measured_works == 4 and rejected.coverage.comparable_works == 0
+    wrong_scope = compare_benchmark_works(
+        result,
+        verified_formats=formats,
+        trusted_media=trusted_media,
+        media_scope=replace(media_scope, owner_id="other-owner"),
+    )
+    assert wrong_scope.coverage.measured_works == 0
+    assert sum(
+        issue.reason == "format_evidence_mismatch" for issue in wrong_scope.excluded_observations
+    ) == len(formats)
 
     print(
         json.dumps(
