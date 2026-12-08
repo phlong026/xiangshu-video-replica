@@ -67,11 +67,14 @@ class PrivatePeerEvidence(DiagnosisModel):
     queries: list[PrivateSourceQuery]
 
     def retained_source_queries(self) -> PrivatePeerEvidence:
-        # 旧检查点可能为仅剩音段的作品保存了来源查询。保留有公开来源证明的整组查询。
-        groups = {_source_group(proof.query) for proof in self.sources.values()}
+        # 旧检查点可能为仅剩音段的作品保存了来源查询。有来源说明的作品仍须复核全部范围，
+        # 包括其中身份或版本异常的查询。
+        works = {proof.query.original.work_id for proof in self.sources.values()}
         return self.model_copy(
             update={
-                "queries": [entry for entry in self.queries if _source_group(entry.query) in groups]
+                "queries": [
+                    entry for entry in self.queries if entry.query.original.work_id in works
+                ]
             }
         )
 

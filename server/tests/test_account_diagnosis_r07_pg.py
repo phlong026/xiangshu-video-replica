@@ -576,6 +576,7 @@ def test_r07_fixed_source_worker_and_png(
         "mixed-empty",
         "mixed-confirmed",
         "wrong-range",
+        "wrong-retained-actor",
         "audio-lost",
         "audio-changed",
         "audio-revoked",
@@ -658,7 +659,9 @@ def test_r07_fixed_reference_recovery_and_source_boundary(
                 queries[0]["revision"] = "authority-2"
             if mode == "wrong-range":
                 queries[1]["sha256"] = queries[0]["sha256"]
-            if mode in {"mixed-empty", "mixed-confirmed", "wrong-range"}:
+            if mode == "wrong-retained-actor":
+                queries[1]["query"]["actor_id"] = "different-synthetic-actor"
+            if mode in {"mixed-empty", "mixed-confirmed", "wrong-range", "wrong-retained-actor"}:
                 conn.execute(
                     "UPDATE account_diagnosis_job_phases SET checkpoint=%s "
                     "WHERE task_id=%s AND position=%s",
