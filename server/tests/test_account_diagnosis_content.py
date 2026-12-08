@@ -10,11 +10,13 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 from statistics import median
+from uuid import uuid4
 
 import psycopg
 import pytest
 from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals  # noqa: F401
 from PIL import Image
+from psycopg.types.json import Jsonb
 from test_account_diagnosis_media_analysis import storage, videos  # noqa: F401
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
 from test_account_diagnosis_source import _benchmark_profile, _pool_work
@@ -1861,31 +1863,44 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     private_evidence = next(
         item.raw.evidence for item in batch.works if item.origin == CaptureSource.PRIVATE_POOL
     )
-    wrong_grants = [
-        replace(grant, owner_id="someone-else")
-        if grant.evidence.evidenceId == private_evidence.evidence_id
-        else grant
-        for grant in all_grants
-    ]
-    with pytest.raises(ValueError, match="授权采集"), psycopg.connect(route_state) as raw:
+    root = f"{V2}/reports/{scope.report_id}"
+    original = client.get(root, headers=actor.sub_headers).json()
+    prior = diagnosis_effects(route_state, actor.wallet_owner_id)
+    with (
+        pytest.raises(ValueError, match="同行报告缺少本任务已提交的可信阶段"),
+        psycopg.connect(route_state) as raw,
+    ):
         finish_task(
-            BusinessConnection.postgres(raw),
-            lease=lease,
-            status="PARTIAL",
-            report=prepare_report_snapshot(report, wrong_grants),
-            error_code="ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE",
-        )
-    with psycopg.connect(route_state) as raw:
-        finished = finish_task(
             BusinessConnection.postgres(raw),
             lease=lease,
             status="PARTIAL",
             report=prepare_report_snapshot(report, all_grants),
             error_code="ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE",
         )
+    assert client.get(root, headers=actor.sub_headers).json() == original
+    assert original["snapshotVersion"] == 1
+    assert diagnosis_effects(route_state, actor.wallet_owner_id) == prior
+
+    # 模块快照只能作为已发布历史种子；真实 v1 发布由共享 Worker 夹具覆盖。
+    snapshot_id = str(uuid4())
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "INSERT INTO account_diagnosis_job_reports "
+            "(id,source_task_id,version,kind,report_json) VALUES (%s,%s,2,'final',%s)",
+            (snapshot_id, lease.task_id, Jsonb(report.model_dump(mode="json"))),
+        )
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
+            (snapshot_id, lease.task_id),
+        )
+        finished = finish_task(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            status="PARTIAL",
+            error_code="ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE",
+        )
     assert finished.status == "PARTIAL" and finished.billed_credits == 0
     assert diagnosis_effects(route_state, actor.wallet_owner_id).wallet == (100, 0)
-    root = f"{V2}/reports/{scope.report_id}"
     saved = client.get(root, headers=actor.sub_headers)
     assert saved.status_code == 200, saved.text
     assert client.get(root, headers=actor.master_headers).status_code == 404
@@ -1909,6 +1924,8 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
         assert client.get(url, headers=actor.master_headers).status_code == 404
         assert client.get(url).status_code == 401
         assert client.get(f"{url}?snapshotVersion=1", headers=actor.sub_headers).status_code == 404
+        assert client.get(f"{url}/png", headers=actor.sub_headers).status_code == 404
+    print("旧模块检查点拒绝新写；已有快照元数据可读，同版私有 PNG 不存在")
     audit = os.getenv("AD07_TEST_EVIDENCE_PATH")
     if audit:
         Path(audit).write_text(
