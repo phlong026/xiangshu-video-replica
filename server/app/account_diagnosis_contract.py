@@ -664,7 +664,8 @@ def _validate_own_metric_publication(
     if proof != stage.provenance or (
         proof.platform,
         proof.canonicalAccountId,
-    ) != (report.account.platform, report.account.canonicalAccountId):
+        proof.capturedAt,
+    ) != (report.account.platform, report.account.canonicalAccountId, report.account.collectedAt):
         raise ValueError("自身实测指标与本次阶段的完整选组不一致")
 
     evidence = {row.evidenceId: row for row in report.evidence}

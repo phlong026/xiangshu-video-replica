@@ -3,6 +3,9 @@
 # pytest 通过参数名注入导入的夹具。
 # ruff: noqa: F811
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+from statistics import median
 
 import psycopg
 import pytest
@@ -13,6 +16,8 @@ from account_diagnosis_v2_fixtures import (
     diagnosis_principals,  # noqa: F401
 )
 from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+from test_account_diagnosis_media_analysis import storage, videos  # noqa: F401
 from test_account_diagnosis_pg import _L2Client
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
 from test_customer_registration import (
@@ -20,7 +25,11 @@ from test_customer_registration import (
 )
 from test_customer_registration import registration_dsn, route_state  # noqa: F401
 
-from app.account_diagnosis_contract import prepare_report_snapshot, validate_report_document
+from app.account_diagnosis_contract import (
+    DiagnosisEvidenceGrant,
+    prepare_report_snapshot,
+    validate_report_document,
+)
 from app.account_diagnosis_entitlement import release_free_quota
 from app.account_diagnosis_job import (
     PHASES,
@@ -28,6 +37,7 @@ from app.account_diagnosis_job import (
     bind_canonical_account,
     finish_task,
     publish_basic_report,
+    record_phase,
 )
 from app.db_portable import BusinessConnection
 from app.generation_worker import run_pg_worker_once
@@ -103,7 +113,429 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
         report["properties"]["report"]["$ref"] == "#/components/schemas/DiagnosisReportDocumentV2"
     )
     assert len(schema["components"]["schemas"]["DiagnosisModules"]["properties"]) == 12
+    models = schema["components"]["schemas"]
+    assert models["DiagnosisReportDocumentV2"]["properties"]["ownPerformanceProvenance"][
+        "anyOf"
+    ] == [{"$ref": "#/components/schemas/OwnPerformanceProvenance"}, {"type": "null"}]
+    assert models["DiagnosisEvidence"]["properties"]["inputRefs"]["type"] == "array"
+    assert "ownPerformanceProvenanceVersion" in models["DiagnosisEvidenceResponse"]["properties"]
+    assert models["OwnPerformanceProvenance"]["properties"]["ruleVersion"]["const"] == (
+        "relative-performance-v2"
+    )
     assert {"get", "post"} <= paths[V1].keys()
+
+
+def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos
+):
+    from test_account_diagnosis_paired_pg import _prepare_fixture
+
+    from app import account_diagnosis_basic_worker as basic_worker
+    from app import account_diagnosis_paired_worker as paired
+
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    headers = actors.sub_headers
+    analysis, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    collect = analysis.collect
+    numerators = (32, 5, 23, 9, 17, 90)
+    ages = (8, 10, 28, 36, 32, 12)
+    source_client = basic_worker.account_diagnosis_client_from_settings
+
+    def sample_index(video: str) -> int:
+        return int(video.rsplit("-", 1)[1]) - 1
+
+    def capture(settings):
+        source = source_client(settings)
+        posts = source.douyin_user_posts
+
+        def capture_posts(**kwargs):
+            page = posts(**kwargs)
+            rows = []
+            for post in page.posts:
+                i = sample_index(post.aweme_id)
+                rows.append(
+                    replace(
+                        post,
+                        digg_count=numerators[i],
+                        play_count=100 if i < 5 else None,
+                        created_at=post.created_at - (ages[i] - 7) * 86400,
+                    )
+                )
+            return replace(page, posts=rows)
+
+        source.douyin_user_posts = capture_posts
+        return source
+
+    monkeypatch.setattr(basic_worker, "account_diagnosis_client_from_settings", capture)
+
+    def collect_distinct_observations(scope, actor_id, as_of):
+        inputs = collect(scope, actor_id, as_of)
+        observations = []
+        for row in inputs.works:
+            work, grant = row.work, row.grant
+            if grant.evidence.evidenceId in {"split-count", "split-definition"}:
+                continue
+            video = work.id.canonical_video_id
+            i = sample_index(video)
+            work = replace(
+                work,
+                digg_count=numerators[i],
+                play_count=100 if i < 5 else None,
+                published_at=work.published_at - timedelta(days=ages[i] - 7),
+            )
+            if work.play_evidence_ref is None:
+                observations.append(replace(row, work=work))
+                continue
+            plays = f"plays-{video}"
+            observations.append(
+                paired.CapturedPerformance(
+                    replace(work, play_count=None, play_definition=None, play_evidence_ref=None),
+                    replace(
+                        grant,
+                        evidence=grant.evidence.model_copy(
+                            update={"coveredFields": ("likes", "comments", "favorites", "shares")}
+                        ),
+                    ),
+                )
+            )
+            observations.append(
+                paired.CapturedPerformance(
+                    replace(
+                        work,
+                        digg_count=None,
+                        comment_count=None,
+                        collect_count=None,
+                        share_count=None,
+                        play_evidence_ref=plays,
+                    ),
+                    replace(
+                        grant,
+                        evidence=grant.evidence.model_copy(
+                            update={
+                                "evidenceId": plays,
+                                "source": "authorized",
+                                "coveredFields": ("plays", "playDefinition"),
+                            }
+                        ),
+                    ),
+                )
+            )
+        return replace(inputs, works=tuple(observations))
+
+    submitted = _submit(client, headers, "real-metric-proof")
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    report_path = f"{V2}/reports/{report_id}"
+    task_path = f"{V2}/tasks/{task_id}"
+
+    def effects():
+        return diagnosis_effects(route_state, actors.wallet_owner_id)
+
+    original = paired.finish_task
+    rejected = []
+    cohort_refs = {f"{prefix}-own-{i}" for prefix in ("observed", "plays") for i in range(1, 6)}
+    median_refs = {"observed-own-5", "plays-own-5"}
+
+    def verify_failed_publications(conn, *, report=None, **kwargs):
+        if report is None:
+            return original(conn, **kwargs)
+        before = effects()
+        assert before.wallet == (92, 8)
+        basic = client.get(report_path, headers=headers).json()
+        assert (basic["snapshotVersion"], basic["report"]["ownPerformanceProvenance"]) == (1, None)
+        source = report.report
+        grants = report.grants
+        proof = source.ownPerformanceProvenance
+        assert proof is not None
+        assert {member.canonicalVideoId for member in proof.members} == {
+            f"own-{i}" for i in range(1, 6)
+        }
+        assert "own-5" not in {row.canonicalVideoId for row in proof.outputs}
+        without_grants = tuple(g for g in grants if g.evidence.evidenceId not in median_refs)
+        document = source.model_copy(deep=True)
+        document.evidence = [row for row in document.evidence if row.evidenceId not in median_refs]
+        document.modules.ownComparison.data.selection.evidenceRefs = sorted(
+            cohort_refs - median_refs
+        )
+        variants = [
+            ("grant-only", source, without_grants, "授权采集记录"),
+            ("document-only", document, grants, "可信作品观测"),
+            ("both", document, without_grants, "可信作品观测"),
+        ]
+        discarded = document.model_copy(deep=True)
+        discarded.ownPerformanceProvenance = None
+        variants.append(("proof-omitted", discarded, without_grants, "完整选组"))
+
+        rewritten = document.model_copy(deep=True)
+        remaining = tuple(row for row in proof.members if row.canonicalVideoId != "own-5")
+        new_median = median(row.metricValue for row in remaining)
+        rewritten.ownPerformanceProvenance = proof.model_copy(
+            update={
+                "members": remaining,
+                "median": new_median,
+                "outputs": tuple(
+                    row.model_copy(update={"relativeIndex": None}) for row in proof.outputs
+                ),
+            }
+        )
+        own = rewritten.modules.ownComparison.data
+        own.selection.median = new_median
+        own.selection.sampleSize = len(remaining)
+        for work in [*own.high, *own.low]:
+            work.metrics["relativeIndex"] = work.metrics["relativeIndex"].model_copy(
+                update={
+                    "status": "unknown",
+                    "value": None,
+                    "metricSource": None,
+                    "evidenceRefs": [],
+                    "missingReason": "可比组样本不足。",
+                }
+            )
+        rewritten.evidence = [
+            row.model_copy(
+                update={
+                    "inputRefs": tuple(sorted(cohort_refs - median_refs)),
+                    "coveredFields": ("selectionMetric",),
+                }
+            )
+            if row.inputRefs
+            else row
+            for row in rewritten.evidence
+        ]
+        rewritten_grants = tuple(
+            replace(
+                grant,
+                evidence=next(
+                    row for row in rewritten.evidence if row.evidenceId == grant.evidence.evidenceId
+                ),
+            )
+            if grant.evidence.inputRefs
+            else grant
+            for grant in without_grants
+        )
+        variants.append(
+            ("coherent-but-smaller-cohort", rewritten, rewritten_grants, "阶段的完整选组")
+        )
+
+        playback = next(row for row in source.evidence if row.evidenceId == "plays-own-5")
+        for label, update in (
+            (
+                "wrong-raw-value",
+                {"observation": playback.observation.model_copy(update={"values": {"plays": 1}})},
+            ),
+            (
+                "wrong-denominator",
+                {
+                    "observation": playback.observation.model_copy(
+                        update={"playDefinition": "other"}
+                    )
+                },
+            ),
+            ("wrong-account", {"canonicalAccountId": "another-account"}),
+            ("wrong-work", {"canonicalVideoId": "another-work"}),
+            ("wrong-time", {"capturedAt": proof.capturedAt - timedelta(seconds=1)}),
+        ):
+            forged = playback.model_copy(update=update)
+            submitted_report = source.model_copy(
+                update={"evidence": [forged if row == playback else row for row in source.evidence]}
+            )
+            submitted_grants = tuple(
+                replace(grant, evidence=forged) if grant.evidence == playback else grant
+                for grant in grants
+            )
+            variants.append((label, submitted_report, submitted_grants, "可信作品观测"))
+
+        altered_value = source.model_copy(deep=True)
+        work = altered_value.modules.ownComparison.data.high[0]
+        work.metrics["selectionMetric"].value = 99
+        variants.append(("wrong-output-value", altered_value, grants, "可重算的值"))
+        derived = next(row for row in source.evidence if row.inputRefs)
+        wrong_inputs = derived.model_copy(
+            update={"inputRefs": tuple(sorted(cohort_refs - median_refs))}
+        )
+        variants.append(
+            (
+                "wrong-derived-references",
+                source.model_copy(
+                    update={
+                        "evidence": [
+                            wrong_inputs if row == derived else row for row in source.evidence
+                        ]
+                    }
+                ),
+                tuple(
+                    replace(grant, evidence=wrong_inputs) if grant.evidence == derived else grant
+                    for grant in grants
+                ),
+                "同账号同次观测",
+            )
+        )
+
+        for label, attempted, allowance, error in variants:
+            attempted = validate_report_document(attempted.model_dump(mode="json"))
+            with pytest.raises(ValueError, match=error):
+                original(conn, report=prepare_report_snapshot(attempted, allowance), **kwargs)
+            assert client.get(report_path, headers=headers).json() == basic, label
+            assert effects() == before, label
+            rejected.append(label)
+        return original(conn, report=report, **kwargs)
+
+    monkeypatch.setattr(paired, "finish_task", verify_failed_publications)
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-metric-proof",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(analysis, collect=collect_distinct_observations),
+        )
+        == 1
+    )
+    assert len(rejected) == 12, rejected
+    task = client.get(task_path, headers=headers).json()
+    assert (task["status"], task["billedCredits"], task["reportId"]) == ("PARTIAL", 0, report_id)
+    report = client.get(report_path, headers=headers)
+    assert (report.status_code, report.headers["cache-control"]) == (200, "no-store")
+    snapshot = report.json()
+    assert snapshot["snapshotVersion"] == 2
+    document = snapshot["report"]
+    proof = document["ownPerformanceProvenance"]
+    assert (proof["version"], proof["ruleVersion"], proof["unit"], proof["basis"]) == (
+        1,
+        "relative-performance-v2",
+        "ratio",
+        "interactions_per_play",
+    )
+    assert proof["playDefinition"] == "fixture_plays_v1"
+    assert len(proof["members"]) == 5 and len(proof["outputs"]) == 4
+    assert len(cohort_refs) == 10
+    raw_refs = {
+        row[field]["evidenceRef"]
+        for row in proof["members"]
+        for field in ("likes", "comments", "favorites", "shares", "plays")
+    }
+    assert raw_refs == cohort_refs
+    evidence_paths = {}
+    proof_refs = raw_refs | {row["evidenceRef"] for row in proof["outputs"]}
+    for row in document["evidence"]:
+        ref = row["evidenceId"]
+        path = f"{report_path}/evidence/{ref}?snapshotVersion=2"
+        evidence_paths[ref] = path
+        evidence_response = client.get(path, headers=headers)
+        assert (evidence_response.status_code, evidence_response.headers["cache-control"]) == (
+            200,
+            "no-store",
+        )
+        read = evidence_response.json()
+        assert read["evidence"] == row
+        assert read["ownPerformanceProvenanceVersion"] == (1 if ref in proof_refs else None)
+        if ref in raw_refs:
+            assert row["observation"] and row["capturedAt"] == proof["capturedAt"]
+        elif ref in proof_refs:
+            assert set(row["inputRefs"]) == raw_refs
+    assert proof_refs <= evidence_paths.keys()
+    median_member = next(row for row in proof["members"] if row["canonicalVideoId"] == "own-5")
+    assert proof["windowDays"] == 90
+    assert proof["median"] == pytest.approx(0.17)
+    assert proof["median"] == pytest.approx(median_member["metricValue"])
+    output = next(row for row in proof["outputs"] if row["canonicalVideoId"] == "own-1")
+    assert output["selectionMetric"] == pytest.approx(0.32)
+    assert output["relativeIndex"] == pytest.approx(1.8823529411764706)
+    for output in proof["outputs"]:
+        assert output["relativeIndex"] == pytest.approx(output["selectionMetric"] / proof["median"])
+
+    settled = effects()
+    assert settled.wallet == (100, 0) and settled.free_grants == [(V1_REPORT_ID,)]
+    assert [entry[0] for entry in settled.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in settled.snapshots] == [1, 2]
+    median_path = evidence_paths["plays-own-5"]
+    for path in (report_path, median_path):
+        assert client.get(path).status_code == 401
+        _assert_error(
+            client.get(path, headers=actors.outsider_headers),
+            404,
+            "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+        )
+        _assert_error(
+            client.get(path, headers=actors.master_headers),
+            404,
+            "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+        )
+    _assert_error(
+        client.get(median_path.replace("Version=2", "Version=1"), headers=headers),
+        404,
+        "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+    )
+    actors.set_sub_scope(client, ["viral_data"])
+    for path in (report_path, median_path):
+        _assert_error(client.get(path, headers=headers), 403, "SUB_ACCOUNT_FEATURE_DISABLED")
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    assert _submit(client, headers, "real-metric-proof").json()["reportId"] == report_id
+    assert effects() == settled
+    assert client.get(f"{V1}/{V1_REPORT_ID}", headers=actors.master_headers).json()["report"] == {
+        "score": 64
+    }
+
+    # 用历史 JSON 夹具验证读取兼容，保留原实测值且不追加历史推算证据。
+    old = document.copy()
+    old.pop("ownPerformanceProvenance")
+    old["evidence"] = [
+        {key: value for key, value in row.items() if key not in {"observation", "inputRefs"}}
+        for row in old["evidence"]
+    ]
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "UPDATE account_diagnosis_job_reports SET report_json=%s "
+            "WHERE source_task_id=%s AND version=2",
+            (Jsonb(old), task_id),
+        )
+    historic = client.get(report_path, headers=headers).json()["report"]
+    assert historic["ownPerformanceProvenance"] is None
+    assert historic["modules"]["ownComparison"] == document["modules"]["ownComparison"]
+    historic_row = client.get(median_path, headers=headers).json()
+    assert historic_row["ownPerformanceProvenanceVersion"] is None
+    assert historic_row["evidence"]["observation"] is None
+    assert effects() == settled
+
+    monkeypatch.setattr(paired, "finish_task", original)
+
+    def collect_without_metrics(scope, actor_id, as_of):
+        return replace(collect(scope, actor_id, as_of), works=())
+
+    new_job = _submit(client, headers, "real-metric-proof-unavailable")
+    assert new_job.status_code == 202, new_job.text
+    alt_id = new_job.json()["reportId"]
+    assert alt_id != report_id
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-metric-proof-unavailable",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(analysis, collect=collect_without_metrics),
+        )
+        == 1
+    )
+    alternate = f"{V2}/reports/{alt_id}"
+    alternate_report = client.get(alternate, headers=headers).json()["report"]
+    assert alternate_report["completeness"] == "partial"
+    assert alternate_report["ownPerformanceProvenance"] is None
+    assert alternate_report["modules"]["ownComparison"]["data"] is None
+    assert alternate_report["modules"]["ownComparison"]["missingReasons"]
+    without_metrics = effects()
+    assert without_metrics.wallet == (100, 0)
+    assert without_metrics.free_grants == settled.free_grants
+    assert [row[0] for row in without_metrics.ledger] == ["RESERVE", "RELEASE"] * 2
+    _assert_error(
+        client.get(f"{alternate}/evidence/plays-own-5?snapshotVersion=2", headers=headers),
+        404,
+        "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+    )
+    assert effects() == without_metrics
+    print(
+        f"实测组 5/6、原值引用 10、输出 4、中位未入选、报告和证据 HTTP 200；"
+        f"拒绝 {', '.join(rejected)}，保留基础快照及 (92,8)；"
+        "实测与缺项 PARTIAL 均返回 (100,0)，各一次 RESERVE/RELEASE；历史无重算依据"
+    )
 
 
 def test_v2_report_scope_stable_links_and_atomic_delivery(
@@ -362,6 +794,93 @@ def test_v2_report_scope_stable_links_and_atomic_delivery(
     _assert_error(client.get(f"{V2}/reports/{V1_REPORT_ID}", headers=master), 404, report_missing)
 
 
+def _public_cohort_for_cache(report):
+    raw = report.model_dump(mode="json")
+    own = raw["modules"]["ownComparison"]["data"]
+    examples = (own["high"][0], own["low"][0])
+    videos = [row["canonicalVideoId"] for row in examples]
+    refs = [f"public-input:{video}" for video in videos]
+    captured = report.account.collectedAt
+    observations, members, outputs = [], [], []
+    for work, raw_ref, value in zip(examples, refs, (300, 30), strict=True):
+        video = work["canonicalVideoId"]
+        source = {
+            "platform": "douyin",
+            "canonicalAccountId": CANONICAL_ID,
+            "canonicalVideoId": video,
+            "source": "public",
+            "capturedAt": captured.isoformat(),
+        }
+        derived_ref = f"public-output:{video}"
+        values = {"likes": value, "comments": 0, "favorites": 0, "shares": 0}
+        observations.append(
+            {
+                **source,
+                "evidenceId": raw_ref,
+                "coveredFields": list(values),
+                "observation": {"values": values},
+            }
+        )
+        members.append(
+            {
+                "canonicalVideoId": video,
+                "publishedAt": (captured - timedelta(days=4)).isoformat(),
+                "metricValue": value,
+                "plays": None,
+                **{key: {"value": count, "evidenceRef": raw_ref} for key, count in values.items()},
+            }
+        )
+        outputs.append(
+            {
+                "canonicalVideoId": video,
+                "evidenceRef": derived_ref,
+                "selectionMetric": value,
+                "relativeIndex": None,
+            }
+        )
+        raw["evidence"].append(
+            {
+                **source,
+                "evidenceId": derived_ref,
+                "coveredFields": ["selectionMetric"],
+                "inputRefs": refs,
+            }
+        )
+        work["metrics"]["selectionMetric"] = {
+            "status": "measured",
+            "value": value,
+            "metricSource": "public",
+            "evidenceRefs": [derived_ref],
+        }
+    group = {
+        "ruleVersion": "relative-performance-v2",
+        "basis": "public_interactions",
+        "playDefinition": None,
+        "windowDays": 30,
+        "median": 165,
+    }
+    own["selection"] = {
+        **group,
+        "sampleSize": 2,
+        "accountCount": 1,
+        "selectedHigh": videos[:1],
+        "selectedLow": videos[1:],
+        "evidenceRefs": refs,
+    }
+    provenance = {
+        **group,
+        "unit": "count",
+        "canonicalAccountId": CANONICAL_ID,
+        "capturedAt": captured.isoformat(),
+        "contentForm": "case-showcase",
+        "members": members,
+        "outputs": outputs,
+    }
+    raw["ownPerformanceProvenance"] = provenance
+    raw["evidence"].extend(observations)
+    return validate_report_document(raw), {"provenance": provenance, "rawEvidence": observations}
+
+
 @pytest.mark.parametrize("free_alias", [False, True], ids=["paid-hold", "free-hold"])
 def test_v2_late_alias_reuses_source_snapshot_without_charge(
     client,
@@ -379,11 +898,32 @@ def test_v2_late_alias_reuses_source_snapshot_without_charge(
             lease=lease,
             canonical_account_id=CANONICAL_ID,
         )
+    report, grants = _report_and_grants(lease, origin["reportId"], complete=True)
+    proof_checkpoint = None
+    if not free_alias:
+        report, proof_checkpoint = _public_cohort_for_cache(report)
+        grants = [
+            DiagnosisEvidenceGrant(origin["reportId"], lease.task_id, owner, CANONICAL_ID, row)
+            for row in report.evidence
+        ]
     for phase in PHASES:
-        _mark_stage(route_state, lease, phase)
-    publication = prepare_report_snapshot(
-        *_report_and_grants(lease, origin["reportId"], complete=True)
-    )
+        if phase == "own_analysis" and proof_checkpoint is not None:
+            with psycopg.connect(route_state) as raw:
+                conn = BusinessConnection.postgres(raw)
+                record_phase(
+                    conn, lease=lease, phase=phase, status="running", processed=0, target=2
+                )
+                record_phase(
+                    conn,
+                    lease=lease,
+                    phase=phase,
+                    status="succeeded",
+                    processed=2,
+                    checkpoint={"ownMetricEvidence": proof_checkpoint},
+                )
+        else:
+            _mark_stage(route_state, lease, phase)
+    publication = prepare_report_snapshot(report, grants)
     with psycopg.connect(route_state) as raw:
         conn = BusinessConnection.postgres(raw)
         finish_task(conn, lease=lease, status="SUCCEEDED", report=publication)
@@ -436,6 +976,32 @@ def test_v2_late_alias_reuses_source_snapshot_without_charge(
         client.get(path, headers=master).json() for path in (origin_path, alias_path)
     )
     assert alias_doc == {**origin_doc, "reportId": alias["reportId"], "taskId": alias["taskId"]}
+    if not free_alias:
+        group = origin_doc["report"]["ownPerformanceProvenance"]
+        assert (group["version"], group["unit"], group["median"]) == (1, "count", 165)
+        for result in group["outputs"]:
+            assert result["relativeIndex"] is None
+        ref = "public-input:own-video"
+        suffix = f"/evidence/{ref}?snapshotVersion={origin_doc['snapshotVersion']}"
+        original, copied = (
+            client.get(f"{path}{suffix}", headers=master).json()
+            for path in (origin_path, alias_path)
+        )
+        assert copied == {**original, "reportId": alias["reportId"]}
+        assert copied["ownPerformanceProvenanceVersion"] == 1
+        assert copied["evidence"]["observation"]["values"]["comments"] == 0
+        assert (
+            client.get(
+                f"{alias_path}{suffix}", headers=diagnosis_principals.outsider_headers
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"{alias_path}{suffix}", headers=diagnosis_principals.sub_headers
+            ).status_code
+            == 403
+        )
     evidence_path = f"{alias_path}/evidence/peer-frame?snapshotVersion=2"
     assert client.get(evidence_path, headers=master).json()["evidence"]["timeMs"] == 1000
     _assert_error(

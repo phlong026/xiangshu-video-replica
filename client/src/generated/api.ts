@@ -10177,6 +10177,8 @@ export interface components {
       /** Idempotency Key */
       idempotency_key: string;
     };
+    /** @enum {string} */
+    Basis: "interactions_per_play" | "public_interactions";
     /**
      * BatchApiUsageDetail
      * @description Individual API call usage within a collection batch.
@@ -11535,6 +11537,7 @@ export interface components {
       /** Video Id */
       video_id: string;
     };
+    Count: number;
     /** CoverGenerateRequest */
     CoverGenerateRequest: {
       /** Template */
@@ -12302,6 +12305,12 @@ export interface components {
        * @enum {string}
        */
       status: "available" | "partial" | "unavailable";
+      observation?: components["schemas"]["DiagnosisMetricObservation"] | null;
+      /**
+       * Inputrefs
+       * @default []
+       */
+      inputRefs: string[];
     };
     /** DiagnosisEvidenceResponse */
     DiagnosisEvidenceResponse: {
@@ -12310,6 +12319,11 @@ export interface components {
       /** Snapshotversion */
       snapshotVersion: number;
       evidence: components["schemas"]["DiagnosisEvidence"];
+      /**
+       * Ownperformanceprovenanceversion
+       * @description 该条证据参与的自身指标重算契约版本。
+       */
+      ownPerformanceProvenanceVersion?: 1 | null;
     };
     /** DiagnosisFinding */
     DiagnosisFinding: {
@@ -12392,6 +12406,15 @@ export interface components {
       metricSource?: ("public" | "authorized") | null;
       /** Missingreason */
       missingReason?: string | null;
+    };
+    /** DiagnosisMetricObservation */
+    DiagnosisMetricObservation: {
+      /** Values */
+      values: {
+        [key: string]: number;
+      };
+      /** Playdefinition */
+      playDefinition?: string | null;
     };
     /** DiagnosisModule[DiagnosisFunnel] */
     DiagnosisModule_DiagnosisFunnel_: {
@@ -12733,6 +12756,10 @@ export interface components {
       contentRubricVersion?: string | null;
       legacyScore: components["schemas"]["DiagnosisLegacyScore"];
       modules: components["schemas"]["DiagnosisModules"];
+      /** @description 自身实测指标的重算依据。历史或无充分依据的报告为 null。 */
+      ownPerformanceProvenance?:
+        | components["schemas"]["OwnPerformanceProvenance"]
+        | null;
     };
     /** DiagnosisReportResponse */
     DiagnosisReportResponse: {
@@ -13109,6 +13136,7 @@ export interface components {
       /** Idempotency Key */
       idempotency_key: string;
     };
+    EvidenceId: string;
     /** EvidenceUpdate */
     EvidenceUpdate: {
       /**
@@ -13902,6 +13930,7 @@ export interface components {
       /** Request Id */
       request_id: string;
     };
+    Identifier: string;
     /** IdentityRenameRequest */
     IdentityRenameRequest: {
       /** Display Name */
@@ -14458,6 +14487,7 @@ export interface components {
        */
       channel: "email" | null;
     };
+    Number: components["schemas"]["Count"] | number;
     /** OperationEstimateRequest */
     OperationEstimateRequest: {
       /**
@@ -14622,6 +14652,78 @@ export interface components {
       created_at: string;
       /** Updated At */
       updated_at: string;
+    };
+    /** OwnPerformanceMember */
+    OwnPerformanceMember: {
+      canonicalVideoId: components["schemas"]["Identifier"];
+      /**
+       * Publishedat
+       * Format: date-time
+       */
+      publishedAt: string;
+      likes: components["schemas"]["OwnPerformanceValue"];
+      comments: components["schemas"]["OwnPerformanceValue"];
+      favorites: components["schemas"]["OwnPerformanceValue"];
+      shares: components["schemas"]["OwnPerformanceValue"];
+      plays: components["schemas"]["OwnPerformanceValue"] | null;
+      metricValue: components["schemas"]["Number"];
+    };
+    /** OwnPerformanceOutput */
+    OwnPerformanceOutput: {
+      canonicalVideoId: components["schemas"]["Identifier"];
+      evidenceRef: components["schemas"]["EvidenceId"];
+      selectionMetric: components["schemas"]["Number"];
+      relativeIndex: components["schemas"]["Number"] | null;
+    };
+    /** OwnPerformanceProvenance */
+    OwnPerformanceProvenance: {
+      /**
+       * Version
+       * @default 1
+       * @constant
+       */
+      version: 1;
+      /**
+       * Ruleversion
+       * @default relative-performance-v2
+       * @constant
+       */
+      ruleVersion: "relative-performance-v2";
+      /**
+       * Platform
+       * @default douyin
+       * @constant
+       */
+      platform: "douyin";
+      canonicalAccountId: components["schemas"]["Identifier"];
+      /**
+       * Capturedat
+       * Format: date-time
+       */
+      capturedAt: string;
+      basis: components["schemas"]["Basis"];
+      /**
+       * Unit
+       * @enum {string}
+       */
+      unit: "ratio" | "count";
+      playDefinition: components["schemas"]["Identifier"] | null;
+      contentForm: components["schemas"]["Identifier"];
+      /**
+       * Windowdays
+       * @enum {integer}
+       */
+      windowDays: 30 | 90;
+      median: components["schemas"]["Number"];
+      /** Members */
+      members: components["schemas"]["OwnPerformanceMember"][];
+      /** Outputs */
+      outputs: components["schemas"]["OwnPerformanceOutput"][];
+    };
+    /** OwnPerformanceValue */
+    OwnPerformanceValue: {
+      value: components["schemas"]["Count"];
+      evidenceRef: components["schemas"]["EvidenceId"];
     };
     /** PackageGrantRequest */
     PackageGrantRequest: {
