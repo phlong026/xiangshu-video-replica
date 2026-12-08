@@ -417,8 +417,7 @@ def serialize_report_snapshot(
     grants: Sequence[DiagnosisEvidenceGrant],
 ) -> dict[str, Any]:
     """入库前核对已选证据和可信采集记录，含跨账号对标证据的授权。"""
-    document = report.model_dump(mode="json")
-    checked = DiagnosisReportDocumentV2.model_validate(document)
+    checked = DiagnosisReportDocumentV2.model_validate_json(report.model_dump_json())
     if checked.account.canonicalAccountId != canonical_account_id:
         raise ValueError("报告账号与已解析的诊断账号不一致")
     if checked.configVersion != config_version:
@@ -439,7 +438,7 @@ def serialize_report_snapshot(
     for evidence in checked.evidence:
         if evidence != allowed.get(evidence.evidenceId):
             raise ValueError("证据不是本报告的授权采集记录")
-    return document
+    return checked.model_dump(mode="json")
 
 
 def prepare_report_snapshot(
