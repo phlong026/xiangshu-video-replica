@@ -23,12 +23,14 @@ import os
 import re
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
@@ -252,6 +254,10 @@ class UrllibViralHttpTransport(ViralHttpTransport):
             if metadata_only:
                 exc.close()
             raise ViralSourceHttpStatusError(exc.code, retry_after) from exc
+        except IncompleteRead as exc:
+            if not metadata_only:
+                raise
+            raise ViralSourceError("同行搜索响应未完整收到。") from exc
         except (TimeoutError, URLError, OSError) as exc:
             logger.warning("Viral source request failed: %s", type(exc).__name__)
             reason = exc.reason if isinstance(exc, URLError) else exc
@@ -806,7 +812,7 @@ def normalize_wechat_item(item: Mapping[str, Any], category: str) -> ViralVideo 
 # ---------------------------------------------------------------------------
 
 
-def _maybe_gunzip(payload: bytes) -> bytes:
+def _maybe_gunzip(payload: bytes, *, private_search: bool) -> bytes:
     """响应体按 gzip 魔数嗅探解压；未压缩内容原样返回.
 
     请求带 ``Accept-Encoding: gzip`` 后源站可能返回压缩体（urllib 不会自动
@@ -815,12 +821,14 @@ def _maybe_gunzip(payload: bytes) -> bytes:
     if len(payload) >= 2 and payload[:2] == b"\x1f\x8b":
         try:
             return gzip.decompress(payload)
-        except (OSError, EOFError) as exc:
+        except (OSError, EOFError, zlib.error) as exc:
+            if isinstance(exc, zlib.error) and not private_search:
+                raise
             raise ViralSourcePayloadError("爆款数据源返回了无法解析的响应") from exc
     return payload
 
 
-def _parse_viral_envelope(content: bytes) -> dict[str, Any]:
+def _parse_viral_envelope(content: bytes, *, private_search: bool) -> dict[str, Any]:
     """解压并校验响应信封，返回 ``data`` 段；任何异常响应统一抛 ViralSourceError.
 
     除 JSON 解码失败外还兜住 ``UnicodeDecodeError``（非 UTF-8 的网关错误页）：
@@ -828,7 +836,7 @@ def _parse_viral_envelope(content: bytes) -> dict[str, Any]:
     可重试状态（429/5xx）带状态码抛出，供请求层决定"原地重试还是换通道"。
     """
     try:
-        envelope = json.loads(_maybe_gunzip(content))
+        envelope = json.loads(_maybe_gunzip(content, private_search=private_search))
     except (ValueError, UnicodeError) as exc:
         raise ViralSourcePayloadError("爆款数据源返回了无法解析的响应") from exc
     if not isinstance(envelope, dict):
@@ -1191,7 +1199,7 @@ class ViralSourceClient:
                                     method.upper(), url, headers=headers, body=body
                                 )
                             metered_call.record_usage()
-                            return _parse_viral_envelope(content)
+                            return _parse_viral_envelope(content, private_search=private_search)
                 except ViralSourcePayloadError as exc:
                     if private_search:
                         raise

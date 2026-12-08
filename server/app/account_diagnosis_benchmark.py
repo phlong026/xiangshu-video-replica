@@ -6,10 +6,10 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from app.account_diagnosis_profile import (
@@ -47,7 +47,11 @@ from app.viral_tikhub import (
     strip_highlight,
 )
 
-RULE_VERSION = "douyin-benchmark-v2"
+if TYPE_CHECKING:
+    from app.account_diagnosis_media_analysis import AuthorizedMedia, EvidenceScope, WorkAnalysis
+
+
+RULE_VERSION = "douyin-benchmark-v3"
 _VIDEO_ID = re.compile(r"[1-9][0-9]{0,31}")
 _ACCOUNT_ID = re.compile(r"[A-Za-z0-9_-]{20,120}")
 _INDUSTRY_TERMS = ("乡墅", "自建房", "农村建房", "回乡建房", "返乡建房", "乡村别墅", "农村别墅")
@@ -256,6 +260,7 @@ class BenchmarkCollection:
     pool_status: Literal["read", "empty", "no_keywords"]
     pool_scan_truncated: bool
     rule_version: str = RULE_VERSION
+    search_accounts: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
     @property
     def physical_search_requests(self) -> int:
@@ -276,10 +281,14 @@ def _publish_time(value: object) -> datetime | None:
         return None
 
 
+def _canonical_search_account(video: ViralVideo) -> str | None:
+    author_id = video.native.get("_douyin_author_sec_uid")
+    return author_id if isinstance(author_id, str) and _ACCOUNT_ID.fullmatch(author_id) else None
+
+
 def _capture(
     video: ViralVideo, *, source: CaptureSource, as_of: datetime, keyword: str | None = None
 ) -> CapturedWork:
-    author_id = video.native.get("_douyin_author_sec_uid")
     play_count = _number(video.native.get("_douyin_play_count"))
     return CapturedWork(
         evidence_ref=f"ad04.{uuid4().hex}",
@@ -287,9 +296,7 @@ def _capture(
         captured_at=as_of,
         platform=video.platform,
         canonical_video_id=video.video_id if _VIDEO_ID.fullmatch(video.video_id) else None,
-        canonical_account_id=author_id
-        if isinstance(author_id, str) and _ACCOUNT_ID.fullmatch(author_id)
-        else None,
+        canonical_account_id=_canonical_search_account(video),
         keyword=keyword,
         title=strip_highlight(video.title),
         tags=tuple(video.tags),
@@ -363,9 +370,13 @@ def _search_keywords(
     plan: QueryPlan,
     config: BenchmarkConfig,
     captured_at: datetime,
-) -> tuple[list[CapturedWork], list[SearchAttempt]]:
+    *,
+    target_account_id: str,
+    visible_video_ids: set[str],
+) -> tuple[list[CapturedWork], list[SearchAttempt], Mapping[str, frozenset[str]]]:
     works: list[CapturedWork] = []
     attempts: list[SearchAttempt] = []
+    authors: dict[str, set[str]] = defaultdict(set)
     budget = SearchRequestBudget(config.search_request_limit)
     for keyword in plan.keywords:
         capture_remaining = config.search_observation_limit - len(works)
@@ -395,6 +406,19 @@ def _search_keywords(
             )
             continue
         retained = page.videos[:capture_remaining]
+        visible_video_ids.update(
+            video.video_id
+            for video in retained
+            if video.platform == PLATFORM_DOUYIN and _VIDEO_ID.fullmatch(video.video_id)
+        )
+        # 截断观察只贡献归属判定。保留两个不同账号即可识别冲突，目标账号始终保留。
+        for video in page.videos:
+            if video.platform != PLATFORM_DOUYIN or video.video_id not in visible_video_ids:
+                continue
+            if (author := _canonical_search_account(video)) is not None:
+                known = authors[video.video_id]
+                if len(known) < 2 or author == target_account_id:
+                    known.add(author)
         works.extend(
             _capture(video, source=CaptureSource.SEARCH, as_of=captured_at, keyword=keyword)
             for video in retained
@@ -422,7 +446,7 @@ def _search_keywords(
                 limited,
             )
         )
-    return works, attempts
+    return works, attempts, {video_id: frozenset(ids) for video_id, ids in authors.items()}
 
 
 def collect_benchmark_inputs(
@@ -462,10 +486,27 @@ def collect_benchmark_inputs(
         except ViralSourceUnavailable:
             search_reason = "source_configuration_unavailable"
 
+    pool, truncated = (
+        _read_pool(
+            conn, owner_id=scope.owner_id, captured_at=captured_at, limit=config.pool_scan_limit
+        )
+        if plan.keywords
+        else ((), False)
+    )
     works: list[CapturedWork] = []
     attempts: list[SearchAttempt] = []
+    search_accounts: Mapping[str, frozenset[str]] = {}
     if client is not None:
-        works, attempts = _search_keywords(client, plan, config, captured_at)
+        works, attempts, search_accounts = _search_keywords(
+            client,
+            plan,
+            config,
+            captured_at,
+            target_account_id=scope.target_account_id,
+            visible_video_ids={
+                item.canonical_video_id for item in pool if item.canonical_video_id is not None
+            },
+        )
         statuses = {attempt.status for attempt in attempts}
         if statuses == {"succeeded"}:
             search_status = "available"
@@ -474,13 +515,6 @@ def collect_benchmark_inputs(
         else:
             search_reason = "search_requests_failed"
 
-    pool, truncated = (
-        _read_pool(
-            conn, owner_id=scope.owner_id, captured_at=captured_at, limit=config.pool_scan_limit
-        )
-        if plan.keywords
-        else ((), False)
-    )
     return BenchmarkCollection(
         scope=scope,
         captured_at=captured_at,
@@ -492,6 +526,7 @@ def collect_benchmark_inputs(
         search_attempts=tuple(attempts),
         pool_status="read" if pool else "empty" if plan.keywords else "no_keywords",
         pool_scan_truncated=truncated,
+        search_accounts=search_accounts,
     )
 
 
@@ -507,6 +542,7 @@ class BenchmarkCandidate:
     matched_topics: tuple[Topic, ...]
     region_mentioned: str | None
     comparability_gaps: tuple[str, ...]
+    metric_conflict_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -731,11 +767,17 @@ def screen_benchmark_candidates(
     """结构化粗筛按业务依据和多样性取样，热度与媒体精筛由后续阶段负责。"""
     groups: dict[str, list[BenchmarkCandidate]] = defaultdict(list)
     observed_accounts: dict[tuple[str, str], set[str]] = defaultdict(set)
+    retained_observations: dict[tuple[str, str, str | None], list[CapturedWork]] = defaultdict(list)
     rejections: list[RejectedObservation] = []
     facts = {fact.evidence_ref: fact for fact in collection.works}
+    for video_id, parsed_accounts in collection.search_accounts.items():
+        observed_accounts[PLATFORM_DOUYIN, video_id].update(parsed_accounts)
     for work in collection.works:
-        if work.canonical_video_id and work.canonical_account_id:
-            observed_accounts[work.platform, work.canonical_video_id].add(work.canonical_account_id)
+        if work.canonical_video_id is not None:
+            video_key = (work.platform, work.canonical_video_id)
+            retained_observations[*video_key, work.canonical_account_id].append(work)
+            if work.canonical_account_id is not None:
+                observed_accounts[video_key].add(work.canonical_account_id)
     for work in sorted(collection.works, key=lambda entry: entry.evidence_ref):
         if work.platform == PLATFORM_DOUYIN and work.canonical_video_id is not None:
             owners = observed_accounts[work.platform, work.canonical_video_id]
@@ -791,6 +833,14 @@ def screen_benchmark_candidates(
         same_identity = [
             item for item in ordered if item.canonical_account_id == primary.canonical_account_id
         ]
+        observations = retained_observations[
+            PLATFORM_DOUYIN, primary.canonical_video_id, primary.canonical_account_id
+        ]
+        metric_conflict_refs = (
+            tuple(sorted(item.evidence_ref for item in observations))
+            if _conflicting_observations(observations)
+            else ()
+        )
         unique.append(
             replace(
                 primary,
@@ -803,11 +853,10 @@ def screen_benchmark_candidates(
                 ),
                 comparability_gaps=(
                     (*primary.comparability_gaps, "conflicting_observations")
-                    if _conflicting_observations(
-                        [facts[item.primary_ref] for item in same_identity]
-                    )
+                    if metric_conflict_refs
                     else primary.comparability_gaps
                 ),
+                metric_conflict_refs=metric_conflict_refs,
             )
         )
         rejections.extend(
@@ -890,8 +939,12 @@ def screen_benchmark_candidates(
         reasons.append("library_scan_limited")
     if collection.pool_status != "no_keywords" and not any(item.eligible_works for item in library):
         reasons.append("no_eligible_library_works")
-    if len(candidates) < collection.config.candidate_limit:
+    if len(unique) < collection.config.candidate_limit:
         reasons.append("insufficient_eligible_works")
+    if len(candidates) < collection.config.candidate_limit and any(
+        item.reason == "account_work_limit" for item in rejections
+    ):
+        reasons.append("account_work_limit")
     if len(accounts) < collection.config.account_target:
         reasons.append("insufficient_identified_accounts")
     if any(item.canonical_account_id is None for item in candidates):
@@ -953,6 +1006,66 @@ class BenchmarkFormatEvidence:
     work_format: WorkFormat
 
 
+def _matches_authorized_frame(
+    form: BenchmarkFormatEvidence,
+    scope: BenchmarkScope,
+    work_id: WorkId,
+    fact: CapturedWork,
+    media_result: tuple[AuthorizedMedia, WorkAnalysis] | None,
+    media_scope: EvidenceScope | None,
+) -> bool:
+    if (
+        media_result is None
+        or form.scope != scope
+        or form.work_id != work_id
+        or form.observation_ref != fact.evidence_ref
+        or not form.media_evidence_ref.strip()
+        or form.media_evidence_ref == fact.evidence_ref
+    ):
+        return False
+    authorized, analysis = media_result
+    captured_scope = authorized.scope
+    if (
+        (
+            captured_scope.report_id,
+            captured_scope.task_id,
+            captured_scope.target_account_id,
+        )
+        != (scope.report_id, scope.task_id, scope.target_account_id)
+        or captured_scope.owner_id != (media_scope.owner_id if media_scope else scope.owner_id)
+        or authorized.work_id != work_id
+        or authorized.kind != "video"
+        or authorized.captured_at.utcoffset() is None
+        or not authorized.storage_uri.strip()
+        or re.fullmatch(r"[0-9a-fA-F]{64}", authorized.sha256) is None
+        or analysis.work_id != work_id
+        or form.work_format not in analysis.formats
+    ):
+        return False
+    if media_scope is not None and captured_scope != media_scope:
+        return False
+    frames = [row for row in analysis.evidence if row.evidence_id == form.media_evidence_ref]
+    if len(frames) != 1:
+        return False
+    frame = frames[0]
+    return (
+        frame.scope == captured_scope
+        and frame.work_id == work_id
+        and frame.kind == "frame"
+        and frame.source == "media"
+        and frame.status == "available"
+        and "frame" in frame.covered_fields
+        and frame.time_ms is not None
+        and analysis.duration_ms is not None
+        and 0 <= frame.time_ms <= analysis.duration_ms
+        and frame.captured_at == authorized.captured_at
+        and frame.original_uri == authorized.storage_uri
+        and frame.original_sha256 == authorized.sha256
+        and bool(frame.asset_key)
+        and re.fullmatch(r"[0-9a-fA-F]{64}", frame.content_sha256 or "") is not None
+    )
+
+
 @dataclass(frozen=True)
 class ComparisonCoverage:
     measured_works: int
@@ -985,9 +1098,14 @@ def compare_benchmark_works(
     discovery: BenchmarkDiscovery,
     *,
     verified_formats: Mapping[WorkId, BenchmarkFormatEvidence],
+    trusted_media: Mapping[WorkId, tuple[AuthorizedMedia, WorkAnalysis]] | None = None,
+    media_scope: EvidenceScope | None = None,
     window_days: Literal[30, 90] = 30,
 ) -> BenchmarkComparison:
-    """以采集侧独立证据确认形式，保留 AD-05 的分桶、缺口与可用基准覆盖。"""
+    """形式声明须在授权采集和独立分析清单中找到实际帧。
+
+    报告所有人与搜索发起者不同时，由任务编排提供已授权的媒体范围。
+    """
     facts = {fact.evidence_ref: fact for fact in discovery.collection.works}
     works = []
     sources: dict[WorkId, CaptureSource] = {}
@@ -1008,13 +1126,13 @@ def compare_benchmark_works(
             excluded.append(RejectedObservation(item.primary_ref, "conflicting_observations"))
             continue
         form = verified_formats.get(work_id)
-        format_matches = (
-            form is not None
-            and form.scope == discovery.collection.scope
-            and form.work_id == work_id
-            and form.observation_ref == fact.evidence_ref
-            and bool(form.media_evidence_ref.strip())
-            and form.media_evidence_ref != fact.evidence_ref
+        format_matches = form is not None and _matches_authorized_frame(
+            form,
+            discovery.collection.scope,
+            work_id,
+            fact,
+            trusted_media.get(work_id) if trusted_media is not None else None,
+            media_scope,
         )
         if form is not None and not format_matches:
             excluded.append(RejectedObservation(item.primary_ref, "format_evidence_mismatch"))

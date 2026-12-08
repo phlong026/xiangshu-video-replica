@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import time
+import zlib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1030,6 +1031,7 @@ def recorded_urlopen(
     不把文件内容写进日志，也不需要调用方声明。
     """
     import io
+    from http.client import IncompleteRead
     from urllib.error import HTTPError, URLError
     from urllib.request import urlopen
 
@@ -1047,11 +1049,12 @@ def recorded_urlopen(
         "model": model,
         "metadata_only": metadata_only,
     }
+    status: int | None = None
     try:
         with open_url(request, timeout=timeout) as response:
-            body = response.read() if read_limit is None else response.read(read_limit)
-            headers = dict(response.headers.items())
             status = int(getattr(response, "status", 200) or 200)
+            headers = dict(response.headers.items())
+            body = response.read() if read_limit is None else response.read(read_limit)
     except HTTPError as exc:
         if metadata_only:
             record_external_call(
@@ -1094,10 +1097,13 @@ def recorded_urlopen(
             exception_type=type(exc.reason).__name__ if exc.reason else type(exc).__name__,
         )
         raise
-    except OSError as exc:
+    except (OSError, IncompleteRead) as exc:
+        if isinstance(exc, IncompleteRead) and not metadata_only:
+            raise
         record_external_call(
             **common,
             outcome="NETWORK_ERROR",
+            http_status=status if isinstance(exc, IncompleteRead) else None,
             latency_ms=timer.elapsed_ms(),
             error_message=type(exc).__name__,
             exception_type=type(exc).__name__,
@@ -1110,7 +1116,7 @@ def recorded_urlopen(
         # 私有调用只用解压结果判断成功或失败，正文继续原样返回业务传输。
         try:
             inspected_body = gzip.decompress(body)
-        except (OSError, EOFError):
+        except (OSError, EOFError, zlib.error):
             parse_error = True
     failed = (
         not binary_response
