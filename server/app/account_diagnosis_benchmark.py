@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from itertools import islice
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
@@ -261,6 +262,7 @@ class BenchmarkCollection:
     pool_scan_truncated: bool
     rule_version: str = RULE_VERSION
     search_accounts: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    truncated_metric_conflicts: frozenset[tuple[str, str]] = field(default_factory=frozenset)
 
     @property
     def physical_search_requests(self) -> int:
@@ -286,10 +288,40 @@ def _canonical_search_account(video: ViralVideo) -> str | None:
     return author_id if isinstance(author_id, str) and _ACCOUNT_ID.fullmatch(author_id) else None
 
 
+type _Measurements = tuple[
+    datetime | None,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    str | None,
+]
+
+
+def _video_measurements(video: ViralVideo, source: CaptureSource) -> _Measurements:
+    plays = _number(video.native.get("_douyin_play_count"))
+    return (
+        _publish_time(video.published_at),
+        _number(video.native.get("_douyin_author_follower_count")),
+        _number(video.likes),
+        _number(video.comments),
+        _number(video.collects),
+        _number(video.shares),
+        plays,
+        "douyin_search_aweme_play_count_v1"
+        if source == CaptureSource.SEARCH and plays is not None
+        else None,
+    )
+
+
 def _capture(
     video: ViralVideo, *, source: CaptureSource, as_of: datetime, keyword: str | None = None
 ) -> CapturedWork:
-    play_count = _number(video.native.get("_douyin_play_count"))
+    published_at, followers, likes, comments, collects, shares, plays, definition = (
+        _video_measurements(video, source)
+    )
     return CapturedWork(
         evidence_ref=f"ad04.{uuid4().hex}",
         source=source,
@@ -301,17 +333,15 @@ def _capture(
         title=strip_highlight(video.title),
         tags=tuple(video.tags),
         nickname=video.author or None,
-        published_at=_publish_time(video.published_at),
+        published_at=published_at,
         duration_ms=_number(video.duration_ms) or None,
-        follower_count=_number(video.native.get("_douyin_author_follower_count")),
-        likes=_number(video.likes),
-        comments=_number(video.comments),
-        shares=_number(video.shares),
-        collects=_number(video.collects),
-        play_count=play_count,
-        play_definition="douyin_search_aweme_play_count_v1"
-        if source == CaptureSource.SEARCH and play_count is not None
-        else None,
+        follower_count=followers,
+        likes=likes,
+        comments=comments,
+        shares=shares,
+        collects=collects,
+        play_count=plays,
+        play_definition=definition,
     )
 
 
@@ -372,11 +402,20 @@ def _search_keywords(
     captured_at: datetime,
     *,
     target_account_id: str,
-    visible_video_ids: set[str],
-) -> tuple[list[CapturedWork], list[SearchAttempt], Mapping[str, frozenset[str]]]:
+    pool: tuple[CapturedWork, ...],
+) -> tuple[
+    list[CapturedWork],
+    list[SearchAttempt],
+    Mapping[str, frozenset[str]],
+    frozenset[tuple[str, str]],
+]:
     works: list[CapturedWork] = []
     attempts: list[SearchAttempt] = []
     authors: dict[str, set[str]] = defaultdict(set)
+    visible_video_ids = {
+        item.canonical_video_id for item in pool if item.canonical_video_id is not None
+    }
+    truncated_conflicts: frozenset[tuple[str, str]] = frozenset()
     budget = SearchRequestBudget(config.search_request_limit)
     for keyword in plan.keywords:
         capture_remaining = config.search_observation_limit - len(works)
@@ -411,7 +450,7 @@ def _search_keywords(
             for video in retained
             if video.platform == PLATFORM_DOUYIN and _VIDEO_ID.fullmatch(video.video_id)
         )
-        # 截断观察只贡献归属判定。保留两个不同账号即可识别冲突，目标账号始终保留。
+        # 保留两个不同账号即可识别归属冲突，目标账号始终保留。
         for video in page.videos:
             if video.platform != PLATFORM_DOUYIN or video.video_id not in visible_video_ids:
                 continue
@@ -424,6 +463,10 @@ def _search_keywords(
             for video in retained
         )
         limited = len(retained) < len(page.videos)
+        if limited:
+            truncated_conflicts = _truncated_conflicts(
+                (*works, *pool), islice(page.videos, len(retained), None)
+            )
         status: Literal["succeeded", "partial", "failed"] = "succeeded"
         reason: str | None = None
         if page.invalid_work_rows:
@@ -446,7 +489,12 @@ def _search_keywords(
                 limited,
             )
         )
-    return works, attempts, {video_id: frozenset(ids) for video_id, ids in authors.items()}
+    return (
+        works,
+        attempts,
+        {video_id: frozenset(ids) for video_id, ids in authors.items()},
+        truncated_conflicts,
+    )
 
 
 def collect_benchmark_inputs(
@@ -496,16 +544,15 @@ def collect_benchmark_inputs(
     works: list[CapturedWork] = []
     attempts: list[SearchAttempt] = []
     search_accounts: Mapping[str, frozenset[str]] = {}
+    truncated_conflicts: frozenset[tuple[str, str]] = frozenset()
     if client is not None:
-        works, attempts, search_accounts = _search_keywords(
+        works, attempts, search_accounts, truncated_conflicts = _search_keywords(
             client,
             plan,
             config,
             captured_at,
             target_account_id=scope.target_account_id,
-            visible_video_ids={
-                item.canonical_video_id for item in pool if item.canonical_video_id is not None
-            },
+            pool=pool,
         )
         statuses = {attempt.status for attempt in attempts}
         if statuses == {"succeeded"}:
@@ -527,6 +574,7 @@ def collect_benchmark_inputs(
         pool_status="read" if pool else "empty" if plan.keywords else "no_keywords",
         pool_scan_truncated=truncated,
         search_accounts=search_accounts,
+        truncated_metric_conflicts=truncated_conflicts,
     )
 
 
@@ -674,7 +722,7 @@ def _size_band(
     return "other"
 
 
-def _interactions(work: CapturedWork) -> tuple[int | None, ...]:
+def _interactions(work: CapturedWork) -> tuple[int | None, int | None, int | None, int | None]:
     return work.likes, work.comments, work.collects, work.shares
 
 
@@ -698,18 +746,69 @@ def _observation_key(
     )
 
 
+def _work_measurements(work: CapturedWork) -> _Measurements:
+    return (
+        work.published_at,
+        work.follower_count,
+        *_interactions(work),
+        work.play_count,
+        work.play_definition,
+    )
+
+
+def _measurement_disagrees(seen: list[datetime | int | str | None], row: _Measurements) -> bool:
+    for index, value in enumerate(row):
+        if seen[index] is None:
+            seen[index] = value
+        elif value is not None and seen[index] != value:
+            return True
+    return False
+
+
 def _conflicting_observations(works: list[CapturedWork]) -> bool:
-    measurements = [
-        (
-            work.published_at,
-            work.follower_count,
-            *_interactions(work),
-            work.play_count,
-            work.play_definition,
-        )
-        for work in works
-    ]
-    return any(len(set(values) - {None}) > 1 for values in zip(*measurements))
+    if not works:
+        return False
+    seen = list(_work_measurements(works[0]))
+    return any(_measurement_disagrees(seen, _work_measurements(work)) for work in works[1:])
+
+
+def _truncated_conflicts(
+    retained: Iterable[CapturedWork], overflow: Iterable[ViralVideo]
+) -> frozenset[tuple[str, str]]:
+    # 每个实际留存身份最多维护一组已知字段。额外行只留下冲突标记，不生成观测或引用。
+    known: dict[tuple[str, str], list[datetime | int | str | None]] = {}
+    conflicts: set[tuple[str, str]] = set()
+    for work in retained:
+        if (
+            work.platform != PLATFORM_DOUYIN
+            or work.canonical_video_id is None
+            or work.canonical_account_id is None
+        ):
+            continue
+        identity = (work.canonical_video_id, work.canonical_account_id)
+        row = _work_measurements(work)
+        if identity not in known:
+            known[identity] = list(row)
+        elif identity not in conflicts and _measurement_disagrees(known[identity], row):
+            conflicts.add(identity)
+    truncated: set[tuple[str, str]] = set()
+    for video in overflow:
+        if (
+            video.platform != PLATFORM_DOUYIN
+            or (author := _canonical_search_account(video)) is None
+        ):
+            continue
+        identity = (video.video_id, author)
+        if (
+            identity in known
+            and identity not in conflicts
+            and identity not in truncated
+            and _measurement_disagrees(
+                known[identity], _video_measurements(video, CaptureSource.SEARCH)
+            )
+        ):
+            truncated.add(identity)
+    return frozenset(truncated)
 
 
 def _source_coverage(
@@ -838,7 +937,9 @@ def screen_benchmark_candidates(
         ]
         metric_conflict_refs = (
             tuple(sorted(item.evidence_ref for item in observations))
-            if _conflicting_observations(observations)
+            if (primary.canonical_video_id, primary.canonical_account_id)
+            in collection.truncated_metric_conflicts
+            or _conflicting_observations(observations)
             else ()
         )
         unique.append(

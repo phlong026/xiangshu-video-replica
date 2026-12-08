@@ -994,6 +994,56 @@ def test_benchmark_keeps_conflict_from_business_rejected_observation(benchmark_p
 
 
 @pytest.mark.pg
+@pytest.mark.parametrize(
+    ("cap", "conflict_first", "plays", "retained_refs", "measured", "comparable"),
+    [
+        (5, False, 1000, 1, 4, 0),
+        (5, True, 1000, 2, 3, 0),
+        (6, False, 1000, 2, 4, 0),
+        (6, True, 1000, 2, 4, 0),
+        (5, False, 100, 0, 5, 5),
+    ],
+)
+def test_benchmark_keeps_same_page_metric_conflict_at_capture_limit(
+    benchmark_pg, monkeypatch, cap, conflict_first, plays, retained_refs, measured, comparable
+):
+    cards = [_search_card(str(n), account=_BENCHMARK_PEERS[n % 2]) for n in range(811, 816)]
+    extra = _search_card("811", account=_BENCHMARK_PEERS[1], title="城市住宅", play_count=plays)
+    wire = _configure_search(monkeypatch, [extra, *cards] if conflict_first else [*cards, extra])
+    result = _benchmark_discover(
+        benchmark_pg,
+        config=BenchmarkConfig(search_request_limit=1, search_observation_limit=cap),
+    )
+    attempt = result.collection.search_attempts[0]
+    assert (attempt.work_rows, attempt.retained_rows, len(result.collection.works)) == (6, cap, cap)
+    assert result.collection.physical_search_requests == len(wire.requests) == 1
+    candidate = next(
+        item for item in result.shortlist.candidates if item.canonical_video_id == "811"
+    )
+    assert len(candidate.metric_conflict_refs) == retained_refs
+    if retained_refs:
+        assert set(candidate.metric_conflict_refs) == {
+            fact.evidence_ref
+            for fact in result.collection.works
+            if fact.canonical_video_id == "811"
+        }
+        assert "conflicting_observations" in candidate.comparability_gaps
+    assert result.collection.truncated_metric_conflicts == (
+        {("811", _BENCHMARK_PEERS[1])}
+        if (cap, conflict_first, plays) == (5, False, 1000)
+        else set()
+    )
+    forms = _benchmark_formats(result)
+    compared = compare_benchmark_works(
+        result, verified_formats=forms, trusted_media=_benchmark_trusted_media(forms)
+    )
+    assert (compared.coverage.measured_works, compared.coverage.comparable_works) == (
+        measured,
+        comparable,
+    )
+
+
+@pytest.mark.pg
 def test_benchmark_author_cap_retains_correct_global_shortfall(benchmark_pg, monkeypatch):
     cards = [_search_card(str(n)) for n in range(841, 847)]
     _configure_search(monkeypatch, cards)
