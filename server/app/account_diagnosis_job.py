@@ -830,6 +830,7 @@ def _render_report(
             SourceViewChanged,
             reconcile_versioned_sources,
             verify_peer_delivery,
+            verify_source_identity,
             without_source_claims,
         )
         from app.account_diagnosis_r07_authority import (
@@ -845,10 +846,11 @@ def _render_report(
         private = PrivatePeerEvidence.model_validate(
             reference.get("peerPrivate")
         ).retained_source_queries()
+        peer_scope = EvidenceScope(job["report_id"], job["id"], job["wallet_owner_id"], canonical)
+        verify_source_identity(private, scope=peer_scope, actor_id=job["actor_id"])
         authority = fixed_reference_authority(versioned=private.versioned)
         if authority is None or not authority.grants:
             raise ReferenceAuthorityUnavailable("同行报告缺少可用的受控权威来源")
-        peer_scope = EvidenceScope(job["report_id"], job["id"], job["wallet_owner_id"], canonical)
 
         def verify(current: ReportPayload, current_private: PrivatePeerEvidence) -> None:
             verify_peer_delivery(

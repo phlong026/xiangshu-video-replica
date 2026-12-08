@@ -794,6 +794,95 @@ def test_r07_fixed_reference_recovery_and_source_boundary(
         print(f"reauthorized: original={new_sha} authority-2 physical={len(new_calls)}")
 
 
+@pytest.mark.parametrize("mode", ["fixed", "versioned"])
+@pytest.mark.parametrize("changed", ["actor", "proof-report", "query-author"])
+def test_r07_recovery_rejects_mismatched_source_identity_before_authority(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, mode, changed
+):
+    actors = diagnosis_principals
+    worker, (_, _, _, transport, calls) = fixed_r07_fixture(
+        client, actors, monkeypatch, storage, videos, tmp_path, versioned=mode == "versioned"
+    )
+    submitted = _submit(client, actors.sub_headers, "r07-source-identity")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    phase_key = (task_id, PHASES.index("reference_analysis"))
+    path = f"{V2}/reports/{report_id}"
+
+    def run(analysis):
+        return generation_worker.run_pg_worker_once(
+            worker_id=f"r07-identity-{mode}",
+            max_tasks=1,
+            storage=storage,
+            diagnosis_analysis=analysis,
+        )
+
+    def interrupt(*args):
+        raise RuntimeError("同行阶段已提交，等待换租")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "_finish_reference_delivery", interrupt)
+        assert run(worker) == 1
+    basic = client.get(path, headers=actors.sub_headers).json()
+    assert basic["snapshotVersion"] == 1
+    held = diagnosis_effects(route_state, actors.wallet_owner_id)
+    with psycopg.connect(route_state) as conn:
+        status, processed, checkpoint = conn.execute(
+            "SELECT status,processed,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            phase_key,
+        ).fetchone()
+        assert (status, processed) == ("succeeded", 5)
+        private = checkpoint["peerPrivate"]
+        assert len(private["queries"]) == len(private["sources"]) == 2
+        proof = next(iter(private["sources"].values()))
+        stored = next(
+            entry["query"] for entry in private["queries"] if entry["query"] == proof["query"]
+        )
+        assert stored["actor_id"] == actors.sub_id != actors.wallet_owner_id
+        if changed == "actor":
+            stored["actor_id"] = proof["query"]["actor_id"] = actors.wallet_owner_id
+        elif changed == "proof-report":
+            proof["evidence"]["scope"]["report_id"] = "different-synthetic-report"
+        else:
+            assert all(ref in private["images"] for ref, _, _ in stored["frame_points"])
+            stored["original"]["work_id"]["canonical_account_id"] = "different-synthetic-author"
+        conn.execute(
+            "UPDATE account_diagnosis_job_phases SET checkpoint=%s "
+            "WHERE task_id=%s AND position=%s",
+            (Jsonb(checkpoint), *phase_key),
+        )
+        conn.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp()-interval '1 second' "
+            "WHERE id=%s",
+            (task_id,),
+        )
+
+    def unexpected_snapshot(*args):
+        pytest.fail("主体或作用域不一致时不能向权威重查")
+
+    monkeypatch.setattr(FixedReferenceAuthority, "snapshot", unexpected_snapshot)
+    assert run(ReferenceResume(mode)) == 1
+    assert run(ReferenceResume(mode)) == 0
+    assert client.get(path, headers=actors.sub_headers).json() == basic
+    task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    with psycopg.connect(route_state) as conn:
+        physical = conn.execute(
+            "SELECT status,result_json->>'physicalRequests' FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND phase_position=%s",
+            phase_key,
+        ).fetchall()
+    assert physical == [("succeeded", "1")] * 6 and len(calls) == 6 and not transport.requests
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.snapshots == held.snapshots and effects.free_grants == held.free_grants
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    print(
+        f"{mode}/{changed}: pre-authority rejection, snapshot=1, calls=6, wallet={effects.wallet}"
+    )
+
+
 def test_r07_upgrade_historical_report_without_bindings(
     client, route_state, diagnosis_principals, monkeypatch, storage, videos
 ):

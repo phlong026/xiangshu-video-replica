@@ -6,6 +6,7 @@ import hashlib
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from itertools import chain
 
 from app.account_diagnosis_content import (
     ReferenceAnalysis,
@@ -70,10 +71,14 @@ class PrivatePeerEvidence(DiagnosisModel):
         # 旧检查点可能为仅剩音段的作品保存了来源查询。有来源说明的作品仍须复核全部范围，
         # 包括其中身份或版本异常的查询。
         works = {proof.query.original.work_id for proof in self.sources.values()}
+        frames = {ref for ref, image in self.images.items() if image.original.work_id in works}
         return self.model_copy(
             update={
                 "queries": [
-                    entry for entry in self.queries if entry.query.original.work_id in works
+                    entry
+                    for entry in self.queries
+                    if entry.query.original.work_id in works
+                    or any(ref in frames for ref, _, _ in entry.query.frame_points)
                 ]
             }
         )
@@ -445,15 +450,8 @@ def verify_peer_delivery(
     groups: dict[tuple[object, ...], list[ReferenceSourceProof]] = defaultdict(list)
     for ref, proof in private.sources.items():
         query = proof.query
-        if (
-            query.actor_id != actor_id
-            or query.original.scope != scope
-            or proof.receipt.original != query.original
-            or proof.evidence.evidence_id != ref
-            or evidence[ref]
-            != DiagnosisEvidence.model_validate(
-                replace(proof.evidence, input_refs=()).contract_record()
-            )
+        if evidence[ref] != DiagnosisEvidence.model_validate(
+            replace(proof.evidence, input_refs=()).contract_record()
         ):
             raise ValueError("同行来源证明与当前工作或授权主体不一致")
         for frame_ref, pts, time_base in query.frame_points:
@@ -539,6 +537,37 @@ def _query_has_frames(query: ReferenceSourceQuery, images: Mapping[str, PrivateP
     )
 
 
+def verify_source_identity(
+    private: PrivatePeerEvidence, *, scope: EvidenceScope, actor_id: str
+) -> None:
+    """发起者、报告作用域和作品归属不随权威重查变化。"""
+    for query in chain(
+        (entry.query for entry in private.queries),
+        (proof.query for proof in private.sources.values()),
+    ):
+        if (
+            query.actor_id != actor_id
+            or query.original.scope != scope
+            or any(
+                (image := private.images.get(ref)) is not None
+                and (image.original.scope, image.original.work_id)
+                != (scope, query.original.work_id)
+                for ref, _, _ in query.frame_points
+            )
+        ):
+            raise ValueError("同行来源查询不属于本次固定授权范围")
+    for ref, proof in private.sources.items():
+        original = proof.query.original
+        if (
+            proof.receipt.original != original
+            or proof.evidence.evidence_id != ref
+            or proof.evidence.scope != scope
+            or proof.evidence.work_id != original.work_id
+            or proof.evidence.original_sha256 != original.sha256
+        ):
+            raise ValueError("同行来源证明与当前工作或授权主体不一致")
+
+
 def verify_source_queries(
     private: PrivatePeerEvidence,
     *,
@@ -546,12 +575,13 @@ def verify_source_queries(
     actor_id: str,
     authority: FixedReferenceAuthority,
 ) -> None:
+    verify_source_identity(private, scope=scope, actor_id=actor_id)
     used = set()
     confirmed = {proof.query for proof in private.sources.values()}
     revisions: dict[tuple[object, ...], set[str | None]] = defaultdict(set)
     for entry in private.queries:
         query = entry.query
-        if query.actor_id != actor_id or query.original.scope != scope or query in used:
+        if query in used:
             raise ValueError("同行来源查询不属于本次固定授权范围")
         if not _query_has_frames(query, private.images):
             raise ValueError("同行范围查询缺少原件内的真实帧")
