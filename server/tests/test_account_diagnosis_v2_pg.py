@@ -125,6 +125,59 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
     assert {"get", "post"} <= paths[V1].keys()
 
 
+def test_v2_old_basic_snapshot_replays_without_rewriting_or_hiding_conflicts(
+    client, route_state, diagnosis_principals
+):
+    actors = diagnosis_principals
+    headers = actors.master_headers
+    submitted = _submit(client, headers, "legacy-basic-replay")
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    lease = _acquire(route_state)
+    with psycopg.connect(route_state) as raw:
+        bind_canonical_account(
+            BusinessConnection.postgres(raw), lease=lease, canonical_account_id=CANONICAL_ID
+        )
+    _mark_stage(route_state, lease, "snapshot")
+    report, grants = _report_and_grants(lease, report_id)
+    publication = prepare_report_snapshot(report, grants)
+    with psycopg.connect(route_state) as raw:
+        publish_basic_report(BusinessConnection.postgres(raw), lease=lease, report=publication)
+        archived = report.model_dump(mode="json", exclude={"ownPerformanceProvenance"})
+        for row in archived["evidence"]:
+            row.pop("observation")
+            row.pop("inputRefs")
+        raw.execute(
+            "UPDATE account_diagnosis_job_reports SET report_json=%s WHERE source_task_id=%s",
+            (Jsonb(archived), task_id),
+        )
+    before = diagnosis_effects(route_state, actors.wallet_owner_id)
+    path = f"{V2}/reports/{report_id}"
+    original = client.get(path, headers=headers)
+    assert original.status_code == 200
+    assert original.json()["report"]["ownPerformanceProvenance"] is None
+    with psycopg.connect(route_state) as raw:
+        ongoing = publish_basic_report(
+            BusinessConnection.postgres(raw), lease=lease, report=publication
+        )
+        assert ongoing.status == "RUNNING" and ongoing.report_available
+    conflicting = report.model_copy(deep=True)
+    conflicting.account.nickname = "提交内容已经变更"
+    with pytest.raises(ValueError, match="基础报告已固定"), psycopg.connect(route_state) as raw:
+        publish_basic_report(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            report=prepare_report_snapshot(conflicting, grants),
+        )
+    assert client.get(path, headers=headers).json() == original.json()
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == before
+    with psycopg.connect(route_state) as raw:
+        assert raw.execute(
+            "SELECT report_json FROM account_diagnosis_job_reports WHERE source_task_id=%s",
+            (task_id,),
+        ).fetchone() == (archived,)
+
+
 def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
     client, route_state, diagnosis_principals, monkeypatch, storage, videos
 ):
