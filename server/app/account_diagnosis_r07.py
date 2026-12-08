@@ -300,6 +300,10 @@ def project_reference_stage(
     parents = analysis.private_asr_parents()
     audio = analysis.private_audio_bindings()
     asr = {row.evidence_id: row for row in analysis.trusted_evidence if row.evidence_id in parents}
+    # 退出作品的范围读取没有交付依赖。存续原件的空集、否决和冲突仍参与整组复核。
+    retained_originals = {image.original for image in images.values() if image.frame is not None}
+    retained_originals.update(proof.query.original for proof in sources.values())
+    retained_originals.update(proof.original for proof in audio.values())
     grants = tuple(
         replace(item, evidence=item.evidence.model_copy(update={"inputRefs": ()}))
         if item.evidence.evidenceId in sources
@@ -322,6 +326,7 @@ def project_reference_stage(
                     conflict=query in conflicted_queries,
                 )
                 for query, view in queries.items()
+                if query.original in retained_originals
             ],
         ),
         cards,

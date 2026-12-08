@@ -39,6 +39,7 @@ TaskStatus = Literal["QUEUED", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CAN
 TerminalStatus = Literal["SUCCEEDED", "PARTIAL", "FAILED", "CANCELED"]
 PhaseStatus = Literal["pending", "running", "succeeded", "skipped", "failed"]
 Disposition = Literal["created", "in_flight", "idempotent", "cached"]
+ReferenceResumeMode = Literal["fixed", "versioned"]
 ACTIVE = ("QUEUED", "RUNNING")
 _CACHE_HOURS = 24
 _DEADLINE_MINUTES = 20
@@ -112,6 +113,7 @@ class DiagnosisLease:
     wallet_owner_id: str
     config_version: str
     request_options: dict[str, Any]
+    reference_resume_mode: ReferenceResumeMode | None = None
 
 
 class ReportPayload(Protocol):
@@ -820,7 +822,10 @@ def _render_report(
             verify_peer_delivery,
             without_source_claims,
         )
-        from app.account_diagnosis_r07_authority import fixed_reference_authority
+        from app.account_diagnosis_r07_authority import (
+            ReferenceAuthorityUnavailable,
+            fixed_reference_authority,
+        )
         from app.media_routes import storage_for_asset
         from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
         from app.storage import StorageBackendUnavailable
@@ -829,8 +834,8 @@ def _render_report(
         stage = DiagnosisPeerEvidenceCheckpoint.model_validate(peer_checkpoint)
         private = PrivatePeerEvidence.model_validate(reference.get("peerPrivate"))
         authority = fixed_reference_authority(versioned=private.versioned)
-        if authority is None:
-            raise ValueError("同行报告缺少已固定的权威来源")
+        if authority is None or not authority.grants:
+            raise ReferenceAuthorityUnavailable("同行报告缺少可用的受控权威来源")
         peer_scope = EvidenceScope(job["report_id"], job["id"], job["wallet_owner_id"], canonical)
 
         def verify(current: ReportPayload, current_private: PrivatePeerEvidence) -> None:
@@ -1128,6 +1133,29 @@ def bind_canonical_account(
 _MAX_CLAIMS = 3
 _MAX_EXTERNAL_OPERATIONS = 64
 
+# 旧受控检查点已有交付数据和权威模式，无需修改任务或迁移历史阶段。
+_REFERENCE_OWNER = """
+    CASE WHEN p.status='succeeded' AND p.completed_at IS NOT NULL
+        AND p.checkpoint ? 'referenceDelivery' THEN
+        CASE WHEN p.checkpoint #> '{peerPrivate,versioned}' = 'true'::jsonb
+            THEN 'versioned' ELSE 'fixed' END
+    ELSE '' END
+"""
+_REFERENCE_PHASE = PHASES.index("reference_analysis")
+
+
+def _reference_resume_owner(conn: BusinessConnection, task_id: str) -> str:
+    row = conn.execute(
+        f"SELECT {_REFERENCE_OWNER} FROM account_diagnosis_job_phases p "
+        "WHERE p.task_id=%s AND p.position=%s",
+        (task_id, _REFERENCE_PHASE),
+    ).fetchone()
+    return str(row[0]) if row is not None else ""
+
+
+def _resume_owners(mode: ReferenceResumeMode | None, *, only: bool) -> list[str]:
+    return ([] if only else [""]) + ([mode] if mode is not None else [])
+
 
 def _checked_lease_seconds(seconds: int) -> int:
     if not 1 <= seconds <= 180:
@@ -1136,26 +1164,47 @@ def _checked_lease_seconds(seconds: int) -> int:
 
 
 def acquire_task(
-    conn: BusinessConnection, *, worker_id: str, lease_seconds: int = 90
+    conn: BusinessConnection,
+    *,
+    worker_id: str,
+    lease_seconds: int = 90,
+    reference_mode: ReferenceResumeMode | None = None,
+    reference_only: bool = False,
 ) -> DiagnosisLease | None:
     """领取排队或确认可恢复的到期任务，复用既有 PG worker 的短事务模式。"""
     token = str(uuid4())
+    valid_seconds = _checked_lease_seconds(lease_seconds)
+    owners = _resume_owners(reference_mode, only=reference_only)
+    candidate = conn.execute(
+        f"""
+        SELECT j.id FROM account_diagnosis_jobs j
+        LEFT JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s
+        WHERE (j.status='QUEUED' OR (j.status='RUNNING' AND j.lease_until<=clock_timestamp()))
+          AND j.attempts<%s AND j.deadline>clock_timestamp()
+          AND ({_REFERENCE_OWNER})=ANY(%s)
+          AND NOT EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
+              WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
+        ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        """,
+        (_REFERENCE_PHASE, _MAX_CLAIMS, owners),
+    ).fetchone()
+    if candidate is None:
+        return None
+    # 领取快照可能早于上一任提交阶段；持有任务行锁后再按当前阶段确认归属。
+    owner = _reference_resume_owner(conn, candidate["id"])
+    if owner not in owners:
+        return None
     row = conn.execute(
         """
-        WITH candidate AS (
-            SELECT j.id FROM account_diagnosis_jobs j
-            WHERE (j.status='QUEUED' OR (j.status='RUNNING' AND j.lease_until<=clock_timestamp()))
-              AND j.attempts<%s AND j.deadline>clock_timestamp()
-              AND NOT EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
-                  WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
-            ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE SKIP LOCKED
-        )
         UPDATE account_diagnosis_jobs j SET status='RUNNING',lease_token=%s,
             lease_until=LEAST(j.deadline,clock_timestamp()+(%s*interval '1 second')),
             attempts=j.attempts+1
-        FROM candidate WHERE j.id=candidate.id RETURNING j.*
+        WHERE j.id=%s AND j.deadline>clock_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
+              WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
+        RETURNING j.*
         """,
-        (_MAX_CLAIMS, token, _checked_lease_seconds(lease_seconds)),
+        (token, valid_seconds, candidate["id"]),
     ).fetchone()
     if row is None:
         return None
@@ -1175,6 +1224,7 @@ def acquire_task(
         row["wallet_owner_id"],
         row["config_version"],
         row["request_options"],
+        reference_mode if owner else None,
     )
 
 
@@ -1361,23 +1411,35 @@ def complete_external_operation(
     return ExternalOperation(key, status, result)
 
 
-def recover_tasks(conn: BusinessConnection, *, limit: int = 100) -> int:
+def recover_tasks(
+    conn: BusinessConnection,
+    *,
+    limit: int = 100,
+    reference_mode: ReferenceResumeMode | None = None,
+    reference_only: bool = False,
+) -> int:
     """扫描期限耗尽或待对账的到期任务，默认关闭新受理时也收口。"""
+    owners = _resume_owners(reference_mode, only=reference_only)
     rows = conn.execute(
-        """
+        f"""
         SELECT j.*, EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
             WHERE c.task_id=j.id AND c.status IN ('started','uncertain')) AS has_uncertain_call
-        FROM account_diagnosis_jobs j WHERE j.status IN ('QUEUED','RUNNING') AND (
+        FROM account_diagnosis_jobs j
+        LEFT JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s
+        WHERE j.status IN ('QUEUED','RUNNING') AND ({_REFERENCE_OWNER})=ANY(%s) AND (
             j.deadline<=clock_timestamp() OR (j.lease_until<=clock_timestamp() AND (
                 j.attempts >= %s OR EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
                     WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
             ))
         )
-        ORDER BY j.created_at,j.id LIMIT %s FOR UPDATE SKIP LOCKED
+        ORDER BY j.created_at,j.id LIMIT %s FOR UPDATE OF j SKIP LOCKED
         """,
-        (_MAX_CLAIMS, limit),
+        (_REFERENCE_PHASE, owners, _MAX_CLAIMS, limit),
     ).fetchall()
+    closed = 0
     for job in rows:
+        if _reference_resume_owner(conn, job["id"]) not in owners:
+            continue
         uncertain = bool(job["has_uncertain_call"])
         _close_job(
             conn,
@@ -1390,4 +1452,5 @@ def recover_tasks(conn: BusinessConnection, *, limit: int = 100) -> int:
             ),
             retryable=not uncertain,
         )
-    return len(rows)
+        closed += 1
+    return closed

@@ -3,6 +3,10 @@
 # ruff: noqa: F401, F811
 import hashlib
 import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from io import BytesIO
 
@@ -10,6 +14,7 @@ import psycopg
 import pytest
 from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals
 from alembic import command
+from cryptography.fernet import Fernet
 from PIL import Image
 from psycopg.types.json import Jsonb
 from sqlalchemy.exc import DBAPIError
@@ -34,9 +39,14 @@ from app.account_diagnosis_content import ReferenceMedia
 from app.account_diagnosis_job import PHASES, acquire_task, bind_canonical_account
 from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
-from app.account_diagnosis_r07_authority import FIXED_AUTHORITY_ENV, VERSIONED_AUTHORITY_ENV
+from app.account_diagnosis_r07_authority import (
+    FIXED_AUTHORITY_ENV,
+    VERSIONED_AUTHORITY_ENV,
+    FixedReferenceAuthority,
+)
 from app.asr import TranscriptResult
 from app.db_portable import BusinessConnection
+from app.settings import SETTINGS_KEY_ENV
 from app.storage import STORAGE_ROOT_ENV
 
 pytestmark = pytest.mark.pg
@@ -786,7 +796,7 @@ def test_r07_upgrade_historical_report_without_bindings(
         ("resume-wrong-original", 1, 0),
         ("resume-wrong-license-id", 1, 0),
         ("resume-wrong-license-version", 1, 0),
-        ("resume-unavailable", 1, 0),
+        ("resume-unavailable", 2, 2),
     ),
 )
 def test_r07_versioned_authority_and_resume(
@@ -914,8 +924,6 @@ def test_r07_versioned_authority_and_resume(
         }
         voice().update(changes[mode])
         write_manifest()
-        if mode == "resume-unavailable":
-            monkeypatch.delenv(VERSIONED_AUTHORITY_ENV)
         with psycopg.connect(route_state) as conn:
             conn.execute(
                 "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
@@ -926,6 +934,19 @@ def test_r07_versioned_authority_and_resume(
         def no_replay(*args):
             pytest.fail("换租后不得重复采集或发送模型请求")
 
+        if mode == "resume-unavailable":
+            with monkeypatch.context() as unavailable:
+                unavailable.delenv(VERSIONED_AUTHORITY_ENV)
+                assert (
+                    generation_worker.run_pg_worker_once(
+                        worker_id="r07-no-authority",
+                        storage=storage,
+                        diagnosis_analysis=replace(worker, collect=no_replay),
+                    )
+                    == 0
+                )
+                assert client.get(path, headers=headers).json() == baseline
+                assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
         assert (
             generation_worker.run_pg_worker_once(
                 worker_id="r07-versioned-second",
@@ -995,3 +1016,310 @@ def test_r07_versioned_authority_and_resume(
         f"{mode}: views={observed_reads} version={expected_version} "
         f"sources={expected_sources} physical={len(calls)} wallet={effects.wallet}"
     )
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+@pytest.mark.parametrize("resume", [False, True])
+def test_r07_retired_work_discards_only_its_query_scope(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    tmp_path,
+    versioned,
+    resume,
+):
+    actors = diagnosis_principals
+    worker, (_, _, _, transport, calls) = fixed_r07_fixture(
+        client,
+        actors,
+        monkeypatch,
+        storage,
+        videos,
+        tmp_path,
+        versioned=versioned,
+    )
+    collect = worker.collect
+    snapshot = FixedReferenceAuthority.snapshot
+    opening_key = None
+    ranges = []
+
+    def watch_model(*args):
+        inputs = collect(*args)
+        model = inputs.reference_model
+
+        def observe(request):
+            nonlocal opening_key
+            opening = next(row for row in request.evidence if "opening" in row.covered_fields)
+            if opening.work_id.canonical_video_id == "201":
+                opening_key = opening.asset_key
+            return model(request)
+
+        return replace(inputs, reference_model=observe)
+
+    def retire_on_second_range(authority, query):
+        view = snapshot(authority, query)
+        if query.original.work_id.canonical_video_id == "201" and len(ranges) < 2:
+            ranges.append(query.frame_points)
+            if len(ranges) == 2:
+                assert view is not None and opening_key
+                storage.delete_object(opening_key)
+        return view
+
+    monkeypatch.setattr(FixedReferenceAuthority, "snapshot", retire_on_second_range)
+    worker = replace(worker, collect=watch_model)
+    submitted = _submit(client, actors.sub_headers, "r07-retired-query")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+    phase_key = (task_id, PHASES.index("reference_analysis"))
+
+    def run(adapter):
+        return generation_worker.run_pg_worker_once(
+            worker_id="r07-excluded", storage=storage, max_tasks=1, diagnosis_analysis=adapter
+        )
+
+    def interrupted(*args):
+        raise RuntimeError("同行阶段已提交，故障发生于锁内发布前")
+
+    with monkeypatch.context() as fault:
+        if resume:
+            fault.setattr(paired, "_finish_reference_delivery", interrupted)
+        assert run(worker) == 1
+    assert len(ranges) == 2 and ranges[0] != ranges[1]
+    with psycopg.connect(route_state) as conn:
+        phase = conn.execute(
+            "SELECT status,processed,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            phase_key,
+        ).fetchone()
+        assert phase[:2] == ("succeeded", 4)
+        private = phase[2]["peerPrivate"]
+        assert not private["queries"] and not private["sources"]
+        assert not private["audio"] and not private["asr"]
+        frames = phase[2]["peerEvidence"]["frameBindings"]
+        assert "201" not in {frame["canonicalVideoId"] for frame in frames.values()}
+        if resume:
+            conn.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task_id,),
+            )
+    if resume:
+        assert client.get(path, headers=actors.sub_headers).json()["snapshotVersion"] == 1
+        assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+
+        def no_recollect(*args):
+            pytest.fail("已提交阶段只应继续交付")
+
+        assert run(replace(worker, collect=no_recollect)) == 1
+    assert len(calls) == 6 and not transport.requests
+    envelope = client.get(path, headers=actors.sub_headers).json()
+    assert envelope["snapshotVersion"] == 2
+    report = envelope["report"]
+    assert report["coverage"]["referenceAnalyzed"] == 4
+    assert {work["canonicalVideoId"] for work in report["modules"]["referenceWorks"]["data"]} == {
+        "202",
+        "203",
+        "204",
+        "205",
+    }
+    for row in report["evidence"]:
+        if row["canonicalVideoId"] == "201":
+            # 退出的是媒体参考，较早独立采集的对标事实仍有自身依据。
+            assert row["source"] != "media" and row["timeMs"] is None
+            assert "mediaProvenance" not in row["coveredFields"]
+    actions = report["modules"]["actionCards"]["data"]
+    assert len(actions) == 4
+    for card in actions:
+        (evidence_id,) = card["referenceEvidenceRefs"]
+        assert frames[evidence_id]["purpose"] == "frame"
+        assert (
+            client.get(
+                f"{path}/evidence/{evidence_id}/png",
+                headers=actors.sub_headers,
+                params={"snapshotVersion": 2},
+            ).status_code
+            == 200
+        )
+    with psycopg.connect(route_state) as conn:
+        costs = conn.execute(
+            "SELECT status,result_json->>'physicalRequests' FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND phase_position=%s",
+            phase_key,
+        ).fetchall()
+    assert costs == [("succeeded", "1")] * 6
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    print(f"retired=201 mode={versioned} resumed={resume} ranges=0 version=2 works=4 physical=6")
+
+
+@pytest.mark.parametrize("mode", ["fixed", "versioned"])
+def test_r07_committed_stage_only_claimed_by_matching_cli(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, mode
+):
+    actors = diagnosis_principals
+    monkeypatch.setenv(SETTINGS_KEY_ENV, Fernet.generate_key().decode("ascii"))
+    versioned = mode == "versioned"
+    authority_env = VERSIONED_AUTHORITY_ENV if versioned else FIXED_AUTHORITY_ENV
+    other_env = FIXED_AUTHORITY_ENV if versioned else VERSIONED_AUTHORITY_ENV
+    worker, (_, refresh, _, transport, calls) = fixed_r07_fixture(
+        client,
+        actors,
+        monkeypatch,
+        storage,
+        videos,
+        tmp_path,
+        versioned=versioned,
+    )
+    response = _submit(client, actors.sub_headers, f"r07-cli-{mode}")
+    assert response.status_code == 202
+    task_id, report_id = (response.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+    phase_key = (task_id, PHASES.index("reference_analysis"))
+
+    def interrupt(*args):
+        raise RuntimeError("待匹配的 Worker 续租发布")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "_finish_reference_delivery", interrupt)
+        assert (
+            generation_worker.run_pg_worker_once(
+                worker_id="r07-stage", storage=storage, max_tasks=1, diagnosis_analysis=worker
+            )
+            == 1
+        )
+    with psycopg.connect(route_state) as conn:
+        conn.execute("UPDATE runtime_settings SET active_storage_provider='local' WHERE id=1")
+        if not versioned:
+            conn.execute(
+                "UPDATE account_diagnosis_job_phases SET checkpoint=checkpoint #- "
+                "'{peerPrivate,versioned}' WHERE task_id=%s AND position=%s",
+                phase_key,
+            )
+            conn.execute(
+                "UPDATE account_diagnosis_job_phases SET "
+                "checkpoint=checkpoint-'snapshot'-'canonicalAccountId' "
+                "WHERE task_id=%s AND position=0",
+                (task_id,),
+            )
+        phase = conn.execute(
+            "SELECT status,processed FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            phase_key,
+        ).fetchone()
+        assert phase == ("succeeded", 5)
+    held = diagnosis_effects(route_state, actors.wallet_owner_id)
+    baseline = client.get(path, headers=actors.sub_headers).json()
+    assert baseline["snapshotVersion"] == 1 and held.wallet == (92, 8)
+
+    def lease_state():
+        with psycopg.connect(route_state) as conn:
+            return conn.execute(
+                "SELECT status,attempts,lease_token,lease_until,deadline "
+                "FROM account_diagnosis_jobs WHERE id=%s",
+                (task_id,),
+            ).fetchone()
+
+    def cli(*options):
+        return subprocess.run(
+            [sys.executable, "-m", "app.generation_worker", "--once", "--max-tasks", "1", *options],
+            env={**os.environ, "PYTHONUTF8": "1"},
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=45,
+            check=False,
+        )
+
+    live = lease_state()
+    assert live[0:2] == ("RUNNING", 1)
+    early = cli("--r07-resume", mode)
+    assert early.returncode == 0 and "processed 0 task(s)" in early.stderr, early.stderr
+    assert lease_state() == live
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second', "
+            "deadline=now()-interval '1 second', attempts=3 WHERE id=%s",
+            (task_id,),
+        )
+    due = lease_state()
+    ordinary = cli()
+    assert ordinary.returncode == 0 and "processed 0 task(s)" in ordinary.stderr, ordinary.stderr
+    assert lease_state() == due
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "UPDATE account_diagnosis_jobs SET deadline=%s,attempts=1 WHERE id=%s",
+            (live[-1], task_id),
+        )
+    ready = lease_state()
+    other_mode = "fixed" if versioned else "versioned"
+    with monkeypatch.context() as wrong_mode:
+        wrong_mode.setenv(other_env, os.environ[authority_env])
+        other = cli("--r07-resume", other_mode)
+        assert other.returncode == 0 and "processed 0 task(s)" in other.stderr, other.stderr
+    with monkeypatch.context() as missing:
+        missing.delenv(authority_env)
+        assert cli("--r07-resume", mode).returncode == 2
+    bad_authority = tmp_path / "unusable.json"
+    bad_authority.write_text("{", encoding="utf-8")
+    with monkeypatch.context() as invalid:
+        invalid.setenv(authority_env, str(bad_authority))
+        assert cli("--r07-resume", mode).returncode == 2
+    assert lease_state() == ready and diagnosis_effects(route_state, actors.wallet_owner_id) == held
+    assert client.get(path, headers=actors.sub_headers).json() == baseline
+    refresh()
+
+    with subprocess.Popen(
+        [sys.executable, "-m", "app.generation_worker", "--once", "--max-tasks", "1"],
+        env={**os.environ, "PYTHONUTF8": "1"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+    ) as normal:
+        if versioned:
+            rounds = []
+
+            @contextmanager
+            def stop_after_round():
+                def stop():
+                    rounds.append(True)
+                    return len(rounds) > 1
+
+                yield stop
+
+            monkeypatch.setattr(generation_worker, "_shutdown_signals", stop_after_round)
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                ["generation_worker", "--r07-resume", mode, "--concurrency", "2"],
+            )
+            generation_worker.main()
+        else:
+            actual = cli("--r07-resume", mode)
+            assert actual.returncode == 0 and "processed 1 task(s)" in actual.stderr, actual.stderr
+        normal_output, _ = normal.communicate(timeout=45)
+        assert normal.returncode == 0 and "processed 0 task(s)" in normal_output, normal_output
+    assert lease_state()[0:2] == ("PARTIAL", 2)
+    final = client.get(path, headers=actors.sub_headers).json()
+    assert final["snapshotVersion"] == 2 and final["report"]["coverage"]["referenceAnalyzed"] == 5
+    assert len(calls) == 6 and not transport.requests
+    with psycopg.connect(route_state) as conn:
+        costs = conn.execute(
+            "SELECT status,result_json->>'physicalRequests' FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND phase_position=%s",
+            phase_key,
+        ).fetchall()
+    assert costs == [("succeeded", "1")] * 6
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    print(f"resume mode={mode} original=1 terminal=2 attempts=2 physical=6 wallet={effects.wallet}")

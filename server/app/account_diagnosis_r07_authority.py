@@ -18,6 +18,7 @@ from app.account_diagnosis_content import (
     ReferenceSourceSnapshot,
 )
 from app.account_diagnosis_contract import DiagnosisId, DiagnosisModel
+from app.account_diagnosis_job import ReferenceResumeMode
 from app.account_diagnosis_media_analysis import AuthorizedMedia
 from app.account_diagnosis_peer_evidence import Sha256
 from app.db_pg import DATABASE_URL_ENV, is_customer_production
@@ -25,6 +26,10 @@ from app.storage import storage_object_ref_from_uri
 
 FIXED_AUTHORITY_ENV = "VIDEO_REPLICA_R07_FIXED_AUTHORITY_FILE"
 VERSIONED_AUTHORITY_ENV = "VIDEO_REPLICA_R07_VERSIONED_AUTHORITY_FILE"
+
+
+class ReferenceAuthorityUnavailable(RuntimeError):
+    pass
 
 
 class FixedSourceReceipt(DiagnosisModel):
@@ -174,3 +179,8 @@ def fixed_reference_authority(*, versioned: bool = False) -> FixedReferenceAutho
 def read_versioned_source_snapshot(query: ReferenceSourceQuery) -> ReferenceSourceSnapshot | None:
     current = fixed_reference_authority(versioned=True)
     return current.snapshot(query) if current is not None else None
+
+
+def reference_resume_available(mode: ReferenceResumeMode) -> bool:
+    authority = fixed_reference_authority(versioned=mode == "versioned")
+    return authority is not None and bool(authority.grants)

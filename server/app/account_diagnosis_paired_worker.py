@@ -50,11 +50,13 @@ from app.account_diagnosis_contract import (
 from app.account_diagnosis_job import (
     DiagnosisLease,
     DiagnosisPhase,
+    ReferenceResumeMode,
     begin_external_operation,
     checkpoint_for,
     complete_external_operation,
     finish_task,
     heartbeat_task,
+    lock_lease,
     record_phase,
 )
 from app.account_diagnosis_media_analysis import (
@@ -715,6 +717,22 @@ def _finish_reference_delivery(
             )
 
 
+def resume_reference_delivery(connection: Connection, lease: DiagnosisLease) -> None:
+    with connection() as conn:
+        job = lock_lease(conn, lease)
+        phase, checkpoint = checkpoint_for(conn, lease=lease, phase="reference_analysis")
+    if phase.status != "succeeded" or not checkpoint:
+        raise RuntimeError("同行恢复缺少已提交阶段")
+    scope = EvidenceScope(
+        lease.report_id, lease.task_id, lease.wallet_owner_id, job["canonical_account_id"]
+    )
+    try:
+        _finish_reference_delivery(connection, lease, scope, checkpoint["referenceDelivery"])
+    except (KeyError, ValueError):
+        with connection() as conn:
+            finish_task(conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING)
+
+
 def _reference_call[T](
     connection: Connection, lease: DiagnosisLease, key: str, invoke: Callable[[], T]
 ) -> T:
@@ -940,6 +958,12 @@ class PairedDiagnosis:
     fixed_reference: bool = False
     versioned_reference: bool = False
 
+    @property
+    def reference_resume_mode(self) -> ReferenceResumeMode | None:
+        if not self.fixed_reference:
+            return None
+        return "versioned" if self.versioned_reference else "fixed"
+
     def __call__(
         self,
         connection: Connection,
@@ -950,21 +974,6 @@ class PairedDiagnosis:
         account = basic.report.account.canonicalAccountId
         as_of = basic.report.account.collectedAt
         scope = EvidenceScope(lease.report_id, lease.task_id, lease.wallet_owner_id, account)
-        with connection() as conn:
-            peer_phase, peer_checkpoint = checkpoint_for(
-                conn, lease=lease, phase="reference_analysis"
-            )
-        if self.fixed_reference and peer_phase.status == "succeeded" and peer_checkpoint:
-            try:
-                _finish_reference_delivery(
-                    connection, lease, scope, peer_checkpoint["referenceDelivery"]
-                )
-            except (KeyError, ValueError):
-                with connection() as conn:
-                    finish_task(
-                        conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING
-                    )
-            return
         with connection() as conn:
             phase, checkpoint = checkpoint_for(conn, lease=lease, phase="own_analysis")
             if phase.status in ("succeeded", "failed", "skipped"):

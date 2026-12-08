@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from fastapi import HTTPException
 
 if TYPE_CHECKING:
-    from app.account_diagnosis_basic_worker import PairedAnalysis
+    from app.account_diagnosis_basic_worker import DiagnosisWork, ReferenceResume
 
 from app import content_store
 from app.analysis import UrllibApilioChatTransport, VideoAnalysisProvider, VideoCallBudget
@@ -1607,7 +1607,7 @@ def run_pg_worker_once(
     video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
     oral_vendor: HiflyClient | None = None,
     max_tasks: int | None = None,
-    diagnosis_analysis: PairedAnalysis | None = None,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> int:
     """Process all currently eligible tasks on the PostgreSQL lane.
 
@@ -1619,12 +1619,15 @@ def run_pg_worker_once(
     """
     if max_tasks is not None and max_tasks < 1:
         raise ValueError("max_tasks must be at least 1")
+    from app.account_diagnosis_basic_worker import ReferenceResume, run_diagnosis_job_once
+
+    if isinstance(diagnosis_analysis, ReferenceResume):
+        return _run_reference_resume(diagnosis_analysis, worker_id=worker_id, max_tasks=max_tasks)
     _cleanup_audio_objects(_pg_audio_connection, storage)
     # 全自动复刻维护扫描（评审 B-r2#2 接入运行路径）：过期确认 + 开关重开
     # 后的挂起恢复。挂起行按设计不被领取，必须由独立扫描唤醒。
     sweep_replica_pipelines(storage=storage)
     processed = 0
-    from app.account_diagnosis_basic_worker import run_diagnosis_job_once
     from app.account_diagnosis_job import recover_tasks
     from app.usage_billing import reconcile_operations
 
@@ -2645,11 +2648,32 @@ def dispatch_alert_digest_throttled() -> None:
 
 
 class _DiagnosisOptions(TypedDict, total=False):
-    diagnosis_analysis: PairedAnalysis
+    diagnosis_analysis: DiagnosisWork
 
 
-def _diagnosis_options(analysis: PairedAnalysis | None) -> _DiagnosisOptions:
+def _diagnosis_options(analysis: DiagnosisWork | None) -> _DiagnosisOptions:
     return {} if analysis is None else {"diagnosis_analysis": analysis}
+
+
+def _run_reference_resume(resume: ReferenceResume, *, worker_id: str, max_tasks: int | None) -> int:
+    from app.account_diagnosis_basic_worker import run_diagnosis_job_once
+    from app.account_diagnosis_job import recover_tasks
+    from app.account_diagnosis_r07_authority import reference_resume_available
+
+    if max_tasks is not None and max_tasks < 1:
+        raise ValueError("max_tasks must be at least 1")
+    if not reference_resume_available(resume.mode):
+        return 0
+    with _pg_audio_connection() as conn:
+        recover_tasks(conn, reference_mode=resume.mode, reference_only=True)
+    processed = 0
+    while max_tasks is None or processed < max_tasks:
+        if not run_diagnosis_job_once(
+            _pg_audio_connection, worker_id=worker_id, paired_analysis=resume
+        ):
+            break
+        processed += 1
+    return processed
 
 
 def run_pg_worker_round(
@@ -2657,8 +2681,12 @@ def run_pg_worker_round(
     worker_id: str,
     max_tasks: int | None = None,
     viral_collection: bool = False,
-    diagnosis_analysis: PairedAnalysis | None = None,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> int:
+    from app.account_diagnosis_basic_worker import ReferenceResume
+
+    if isinstance(diagnosis_analysis, ReferenceResume):
+        return _run_reference_resume(diagnosis_analysis, worker_id=worker_id, max_tasks=max_tasks)
     try:
         # The media-storage configuration lives in the business database;
         # read it once per round inside a short fenced transaction.
@@ -2701,7 +2729,7 @@ def run_forever_pg(
     viral_collection: bool = False,
     concurrency: int = 1,
     stop_requested: Callable[[], bool] | None = None,
-    diagnosis_analysis: PairedAnalysis | None = None,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> None:
     """常驻循环。
 
@@ -2774,7 +2802,7 @@ def _run_forever_serial(
     idle_seconds: float,
     viral_collection: bool,
     stop_requested: Callable[[], bool] | None = None,
-    diagnosis_analysis: PairedAnalysis | None = None,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> None:
     """历史单线程循环（行为保持不变，仅新增停机开关）。"""
     while stop_requested is None or not stop_requested():
@@ -2829,6 +2857,11 @@ def main() -> None:
     )
     parser.add_argument("--idle-seconds", type=float, default=1.0)
     parser.add_argument(
+        "--r07-resume",
+        choices=("fixed", "versioned"),
+        help="resume committed R07 work only, using a non-production loopback authority",
+    )
+    parser.add_argument(
         "--viral-collection",
         action="store_true",
         help="run only explicitly queued viral archive tasks (scheduled collection is disabled)",
@@ -2854,6 +2887,14 @@ def main() -> None:
         parser.error("--concurrency must be at least 1")
     if args.max_tasks is not None and not args.once:
         parser.error("--max-tasks requires --once")
+    diagnosis_analysis = None
+    if args.r07_resume is not None:
+        from app.account_diagnosis_basic_worker import ReferenceResume
+        from app.account_diagnosis_r07_authority import reference_resume_available
+
+        if args.viral_collection or not reference_resume_available(args.r07_resume):
+            parser.error("--r07-resume 需要有效的本机权威文件和非生产环回数据库")
+        diagnosis_analysis = ReferenceResume(args.r07_resume)
 
     worker_id = new_worker_instance_id("generation-worker", args.worker_id)
     logging.basicConfig(
@@ -2898,6 +2939,7 @@ def main() -> None:
                     worker_id=worker_id,
                     max_tasks=args.max_tasks,
                     viral_collection=args.viral_collection,
+                    **_diagnosis_options(diagnosis_analysis),
                 )
             finally:
                 close_pg_pool()
@@ -2912,6 +2954,7 @@ def main() -> None:
                     viral_collection=args.viral_collection,
                     concurrency=_worker_concurrency(args.concurrency),
                     stop_requested=stop_requested,
+                    **_diagnosis_options(diagnosis_analysis),
                 )
         finally:
             close_pg_pool()
