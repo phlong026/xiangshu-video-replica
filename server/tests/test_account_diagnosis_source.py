@@ -5,6 +5,8 @@ import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from hashlib import sha256
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +15,9 @@ from urllib.error import HTTPError, URLError
 import psycopg
 import pytest
 from cryptography.fernet import Fernet
+from test_account_diagnosis_media_analysis import _model
+from test_account_diagnosis_media_analysis import storage as benchmark_media_storage  # noqa: F401
+from test_account_diagnosis_media_analysis import videos as benchmark_media_videos  # noqa: F401
 from test_customer_registration import registration_dsn  # noqa: F401
 
 from app import viral_tikhub
@@ -20,11 +25,18 @@ from app.account_diagnosis_benchmark import (
     BenchmarkConfig,
     BenchmarkFormatEvidence,
     BenchmarkScope,
+    CapturedWork,
     CaptureSource,
     build_benchmark_queries,
     compare_benchmark_works,
     discover_benchmarks,
     screen_benchmark_candidates,
+)
+from app.account_diagnosis_media_analysis import (
+    AuthorizedMedia,
+    EvidenceScope,
+    WorkAnalysis,
+    analyze_work,
 )
 from app.account_diagnosis_profile import (
     ProfileCorrection,
@@ -32,6 +44,7 @@ from app.account_diagnosis_profile import (
     WorkFormat,
     WorkObservation,
     classify_recent_works,
+    classify_work,
     observations_from_bio,
     resolve_profile,
 )
@@ -561,6 +574,284 @@ def _benchmark_formats(result, by_range=None):
             result.collection.scope, work_id, candidate.primary_ref, "fixture.media", form
         )
     return records
+
+
+def _bind_benchmark_visual_observation(
+    scope: BenchmarkScope,
+    fact: CapturedWork,
+    media: AuthorizedMedia,
+    analysis: WorkAnalysis,
+    profile: ProfileWork,
+) -> BenchmarkFormatEvidence | None:
+    # 只消费独立授权清单里支持该形式的真实帧，标题与指标引用不能作为形式证据。
+    work_id = WorkId(fact.platform, fact.canonical_account_id or "", fact.canonical_video_id or "")
+    expected_scope = EvidenceScope(
+        report_id=scope.report_id,
+        task_id=scope.task_id,
+        owner_id=scope.owner_id,
+        target_account_id=scope.target_account_id,
+    )
+    if (
+        media.scope != expected_scope
+        or media.work_id != work_id
+        or analysis.work_id != work_id
+        or profile.canonical_video_id != work_id.canonical_video_id
+    ):
+        return None
+    supporting = {
+        row.evidence_id
+        for row in analysis.evidence
+        if row.kind == "frame"
+        and row.source == "media"
+        and row.status == "available"
+        and row.scope == expected_scope
+        and row.work_id == work_id
+        and row.captured_at == media.captured_at
+        and row.original_uri == media.storage_uri
+        and row.original_sha256 == media.sha256
+        and row.time_ms is not None
+    }
+    for form in classify_work(profile).formats:
+        if form.value is not None and form.value in analysis.formats:
+            for ref in form.evidence_refs:
+                if ref in supporting and ref != fact.evidence_ref:
+                    return BenchmarkFormatEvidence(
+                        scope, work_id, fact.evidence_ref, ref, form.value
+                    )
+    return None
+
+
+@pytest.mark.pg
+def test_benchmark_media_round_trip_uses_ad06_authorized_frames(
+    benchmark_pg,
+    monkeypatch,
+    benchmark_media_storage,  # noqa: F811
+    benchmark_media_videos,  # noqa: F811
+):
+    _pool_work(benchmark_pg, "708", owner="fixture-user-a")
+    _pool_work(benchmark_pg, "709", owner="fixture-user-b")
+    cards = [
+        _search_card(str(701 + index), account=_BENCHMARK_PEERS[index % 2], likes=2 * (index + 1))
+        for index in range(5)
+    ]
+    cards.extend(
+        [
+            _search_card("706", account=_BENCHMARK_PEERS[0]),
+            _search_card("707", account=_BENCHMARK_PEERS[2], likes=None, other_metrics=None),
+            _search_card("701", likes=2, play_count=None),
+        ]
+    )
+    transport = _configure_search(monkeypatch, cards)
+    result = _benchmark_discover(
+        benchmark_pg, config=BenchmarkConfig(search_request_limit=1, works_per_account=6)
+    )
+    scope = result.collection.scope
+    scope_fields = {
+        "report_id": scope.report_id,
+        "task_id": scope.task_id,
+        "owner_id": scope.owner_id,
+        "target_account_id": scope.target_account_id,
+    }
+    media_scope = EvidenceScope(**scope_fields)
+    facts = {fact.evidence_ref: fact for fact in result.collection.works}
+    assert result.collection.physical_search_requests == len(transport.requests) == 1
+    assert len(facts) == 9
+    assert (result.shortlist.works_found, result.shortlist.accounts_found) == (8, 3)
+    assert {fact.canonical_video_id for fact in facts.values()} == {str(n) for n in range(701, 709)}
+    pool = next(fact for fact in facts.values() if fact.canonical_video_id == "708")
+    assert pool.source == CaptureSource.PRIVATE_POOL and pool.canonical_account_id is None
+
+    storage = benchmark_media_storage
+    analyze = partial(analyze_work, scope=media_scope, storage=storage, visual_only=True)
+    content = benchmark_media_videos["talking"]
+    original_digest = sha256(content).hexdigest()
+    formats = {}
+    successful_media = {}
+    frame_times = {}
+    for candidate in result.shortlist.candidates:
+        fact = facts[candidate.primary_ref]
+        if candidate.canonical_account_id is None:
+            continue
+        assert fact.source == CaptureSource.SEARCH
+        video_id = candidate.canonical_video_id
+        work_id = WorkId(fact.platform, candidate.canonical_account_id, video_id)
+        if video_id == "706":
+            missing = analyze(work_id, media=None)
+            assert missing.missing_reasons == ("OWN_MEDIA_UNAVAILABLE",) and not missing.evidence
+            continue
+        stored = storage.put_object(
+            f"authorized/peer/{video_id}", content, content_type="video/mp4"
+        )
+        media = AuthorizedMedia(
+            media_scope, work_id, stored.uri, original_digest, _BENCHMARK_NOW, "video", fact.title
+        )
+        initial = analyze(work_id, media=media)
+        frames = [row for row in initial.evidence if row.kind == "frame"]
+        assert [(row.covered_fields[1], row.time_ms) for row in frames] == [
+            ("opening", 0),
+            ("middle", 2700),
+            ("closing", 4800),
+        ]
+        for row in frames:
+            assert (row.scope, row.work_id, row.source) == (media_scope, work_id, "media")
+            assert (row.original_uri, row.original_sha256) == (media.storage_uri, original_digest)
+            assert row.asset_key and sha256(storage.get_object(row.asset_key)).hexdigest() == (
+                row.content_sha256
+            )
+        frame = frames[1]
+        # 预置的合成视觉标注指向真实解码帧，语义模型使用已有确定性夹具。
+        observation = WorkObservation(
+            "visual", frame.evidence_id, format=WorkFormat.CASE_SHOWCASE, segment_id="middle"
+        )
+        profile = ProfileWork(video_id, fact.published_at, (observation,))
+        analysis = analyze(work_id, media=media, profile=profile, model=_model)
+        assert analysis.route == "visual" and analysis.formats == (WorkFormat.CASE_SHOWCASE,)
+        assert analysis.duration_ms == 6000 and analysis.usable and not analysis.missing_reasons
+        binding = _bind_benchmark_visual_observation(scope, fact, media, analysis, profile)
+        assert binding is not None and binding.media_evidence_ref == frame.evidence_id
+        assert binding.observation_ref == candidate.primary_ref
+        formats[work_id] = binding
+        successful_media[video_id] = (fact, media, analysis, profile)
+        frame_times[video_id] = [row.time_ms for row in frames]
+    assert len(formats) == 6
+
+    compared = compare_benchmark_works(result, verified_formats=formats)
+    assert (compared.coverage.measured_works, compared.coverage.measured_accounts) == (5, 2)
+    assert (compared.coverage.comparable_works, compared.coverage.comparable_accounts) == (5, 2)
+    assert compared.coverage_by_source[CaptureSource.SEARCH].comparable_works == 5
+    assert compared.coverage_by_source[CaptureSource.PRIVATE_POOL].shortfall_reasons == (
+        "unknown_account_id",
+    )
+    assert {(issue.id.canonical_video_id, issue.reason) for issue in compared.issues} == {
+        ("706", "unknown_content_form"),
+        ("707", "missing_interactions"),
+    }
+    groups = {group.baseline.basis.kind: group for group in compared.cohorts}
+    assert groups["public_interactions"].baseline.median == 6
+    plays = groups["interactions_per_play"]
+    assert plays.baseline.median == pytest.approx(0.06)
+    for row in plays.works:
+        origin = facts[row.work.play_evidence_ref]
+        assert (origin.canonical_video_id, origin.canonical_account_id) == (
+            row.work.id.canonical_video_id,
+            row.work.id.canonical_account_id,
+        )
+        assert (row.work.play_count, row.work.play_definition) == (
+            origin.play_count,
+            origin.play_definition,
+        )
+    reordered = replace(result.collection, works=tuple(reversed(result.collection.works)))
+    reordered_shortlist = screen_benchmark_candidates(reordered, target_follower_count=10_000)
+    assert reordered_shortlist == result.shortlist
+    assert (
+        compare_benchmark_works(
+            replace(result, collection=reordered, shortlist=reordered_shortlist),
+            verified_formats=formats,
+        )
+        == compared
+    )
+
+    fact, media, analysis, profile = successful_media["701"]
+    other_fact, other_media, other_analysis, other_profile = successful_media["702"]
+    work_id = media.work_id
+    media_rejections = {
+        "task": (
+            replace(media, scope=replace(media_scope, task_id="other-task")),
+            "OWN_MEDIA_UNAVAILABLE",
+        ),
+        "report": (
+            replace(media, scope=replace(media_scope, report_id="other-report")),
+            "OWN_MEDIA_UNAVAILABLE",
+        ),
+        "owner": (
+            replace(media, scope=replace(media_scope, owner_id="other-owner")),
+            "OWN_MEDIA_UNAVAILABLE",
+        ),
+        "target": (
+            replace(media, scope=replace(media_scope, target_account_id=_BENCHMARK_PEERS[2])),
+            "OWN_MEDIA_UNAVAILABLE",
+        ),
+        "platform": (
+            replace(media, work_id=replace(work_id, platform="xiaohongshu")),
+            "OWN_MEDIA_UNAVAILABLE",
+        ),
+        "author": (
+            replace(media, work_id=replace(work_id, canonical_account_id=_BENCHMARK_PEERS[2])),
+            "OWN_MEDIA_UNAVAILABLE",
+        ),
+        "work": (other_media, "OWN_MEDIA_UNAVAILABLE"),
+        "source": (
+            replace(media, storage_uri="fake://other-peer-catalog/701"),
+            "OWN_MEDIA_SOURCE_MISMATCH",
+        ),
+        "digest": (replace(media, sha256="0" * 64), "OWN_MEDIA_SOURCE_MISMATCH"),
+    }
+    for untrusted_media, reason in media_rejections.values():
+        rejected = analyze(work_id, media=untrusted_media, profile=profile)
+        assert rejected.missing_reasons == (reason,) and not rejected.evidence
+        assert _bind_benchmark_visual_observation(scope, fact, media, rejected, profile) is None
+    assert _bind_benchmark_visual_observation(scope, fact, media, other_analysis, profile) is None
+    foreign_reference = replace(profile, observations=other_profile.observations)
+    title = next(row for row in analysis.evidence if row.kind == "title")
+    title_reference = replace(
+        profile, observations=(replace(profile.observations[0], evidence_ref=title.evidence_id),)
+    )
+    assert (
+        _bind_benchmark_visual_observation(scope, fact, media, analysis, foreign_reference) is None
+    )
+    assert _bind_benchmark_visual_observation(scope, fact, media, analysis, title_reference) is None
+    wrong_profile = replace(profile, canonical_video_id="702")
+    with pytest.raises(ValueError, match="作品画像与媒体分析目标不一致"):
+        analyze(work_id, media=media, profile=wrong_profile)
+    assert _bind_benchmark_visual_observation(scope, fact, media, analysis, wrong_profile) is None
+
+    wrong_bindings = {
+        "observation": replace(formats[work_id], observation_ref=other_fact.evidence_ref),
+        "replay": replace(formats[work_id], media_evidence_ref=fact.evidence_ref),
+    }
+    for wrong in wrong_bindings.values():
+        rejected = compare_benchmark_works(result, verified_formats={**formats, work_id: wrong})
+        assert ("701", "unknown_content_form") in {
+            (issue.id.canonical_video_id, issue.reason) for issue in rejected.issues
+        }
+        assert any(
+            issue.evidence_ref == fact.evidence_ref and issue.reason == "format_evidence_mismatch"
+            for issue in rejected.excluded_observations
+        )
+        assert rejected.coverage.measured_works == 4 and rejected.coverage.comparable_works == 0
+
+    print(
+        json.dumps(
+            {
+                "cohort_fixture": "AD04_AD06_AD05",
+                "candidate_works": result.shortlist.works_found,
+                "candidate_accounts": result.shortlist.accounts_found,
+                "observations": len(facts),
+                "synthetic_transport_attempts": len(transport.requests),
+                "control_format_count": len(formats),
+                "decoded_frame_times_ms": frame_times,
+                "measured_works": compared.coverage.measured_works,
+                "comparable_works": compared.coverage.comparable_works,
+                "comparable_accounts": compared.coverage.comparable_accounts,
+                "cohort_medians": {kind: group.baseline.median for kind, group in groups.items()},
+                "duplicate_reversal_preserved_comparison": True,
+                "comparison_issues": sorted(
+                    (issue.id.canonical_video_id, issue.reason) for issue in compared.issues
+                ),
+                "excluded_observations": [issue.reason for issue in compared.excluded_observations],
+                "bad_media": {key: reason for key, (_, reason) in media_rejections.items()},
+                "bad_binding": [
+                    "foreign_analysis",
+                    "foreign_frame",
+                    "public_title",
+                    "wrong_profile",
+                    *wrong_bindings,
+                ],
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
 
 
 @pytest.mark.pg
