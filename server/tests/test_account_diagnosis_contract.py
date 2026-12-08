@@ -1,9 +1,23 @@
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+
 import pytest
 from pydantic import ValidationError
+from test_account_diagnosis_scoring import _snapshot
 
-from app.account_diagnosis_contract import DiagnosisEvidence, DiagnosisFinding, DiagnosisReportV2
+from app.account_diagnosis_contract import (
+    DiagnosisEvidence,
+    DiagnosisEvidenceGrant,
+    DiagnosisFinding,
+    DiagnosisReportDocumentV2,
+    DiagnosisReportV2,
+    build_basic_report,
+    prepare_report_snapshot,
+    serialize_report_snapshot,
+)
+from app.account_diagnosis_scoring import diagnose, report_to_dict
 
 
 def _evidence() -> DiagnosisEvidence:
@@ -60,6 +74,197 @@ def test_v2_rejects_invalid_frame_metadata(patch: dict[str, object]) -> None:
 def test_v2_requires_missing_reason_for_partial_report() -> None:
     with pytest.raises(ValidationError, match="须说明缺项"):
         DiagnosisReportV2(dataLevel="L1", completeness="basic_only")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["evidence_id_and_ref", "account_id", "frame_video_id", "finding_text", "missing_reason"],
+)
+def test_v2_json_rejects_whitespace_at_each_evidence_field(case: str) -> None:
+    evidence = _evidence().model_dump(mode="json")
+    finding = {"text": "有首帧标题", "kind": "observed", "evidenceRefs": ["frame-a"]}
+    document = {
+        "schemaVersion": 2,
+        "dataLevel": "L1",
+        "completeness": "partial",
+        "missingReasons": ["BENCHMARK_UNAVAILABLE"],
+        "evidence": [evidence],
+        "findings": [finding],
+    }
+    assert DiagnosisReportV2.model_validate_json(json.dumps(document)).evidence[0].timeMs == 0
+    if case == "evidence_id_and_ref":
+        evidence["evidenceId"] = " "
+        finding["evidenceRefs"] = [" "]
+    elif case == "account_id":
+        evidence["canonicalAccountId"] = " \t"
+    elif case == "frame_video_id":
+        evidence["canonicalVideoId"] = " "
+    elif case == "finding_text":
+        finding["text"] = " "
+    elif case == "missing_reason":
+        document["missingReasons"] = [" "]
+    with pytest.raises(ValidationError):
+        DiagnosisReportV2.model_validate_json(json.dumps(document))
+
+
+@pytest.fixture
+def basic_document() -> DiagnosisReportDocumentV2:
+    return build_basic_report(
+        _snapshot(),
+        canonical_account_id="example-account",
+        config_version="test-v2",
+        evidence=[_evidence()],
+    )
+
+
+def test_v2_basic_report_preserves_v1_score_and_explains_missing_fields(
+    basic_document: DiagnosisReportDocumentV2,
+) -> None:
+    legacy = basic_document.legacyScore.model_dump(mode="json", exclude={"rubricVersion"})
+    assert legacy == report_to_dict(diagnose(_snapshot()))
+    assert basic_document.analysisStage == "snapshot"
+    assert basic_document.completeness == "basic_only"
+    assert len(basic_document.modules.model_dump()) == 12
+    assert basic_document.modules.health.evidenceRefs == ["frame-a"]
+    funnel = basic_document.modules.funnel.data
+    assert funnel is not None
+    assert funnel.openingRetention.value is None
+    assert funnel.openingRetention.missingReason
+    assert basic_document.modules.commentInsights.status == "unavailable"
+    assert basic_document.modules.commentInsights.missingReasons == ["评论分析尚未开放。"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"owner_id": "different-wallet"},
+        {"report_id": "different-report"},
+        {"task_id": "different-task"},
+        {"target_account_id": "different-account"},
+        {"evidence": _evidence().model_copy(update={"timeMs": 100})},
+    ],
+)
+def test_v2_rejects_evidence_from_different_scope_or_with_edited_metadata(
+    basic_document: DiagnosisReportDocumentV2, overrides: dict[str, str | DiagnosisEvidence]
+) -> None:
+    grant = DiagnosisEvidenceGrant(
+        report_id="report-a",
+        task_id="task-a",
+        owner_id="wallet-a",
+        target_account_id="example-account",
+        evidence=_evidence(),
+    )
+    scope = {
+        "report_id": grant.report_id,
+        "task_id": grant.task_id,
+        "owner_id": grant.owner_id,
+        "canonical_account_id": grant.target_account_id,
+        "config_version": basic_document.configVersion,
+    }
+    encoded = serialize_report_snapshot(basic_document, **scope, grants=[grant])
+    assert DiagnosisReportDocumentV2.model_validate(encoded) == basic_document
+    with pytest.raises(ValueError, match="授权采集记录"):
+        serialize_report_snapshot(basic_document, **scope, grants=[replace(grant, **overrides)])
+
+
+@pytest.mark.parametrize(
+    ("account_id", "video_id", "finding_refs", "message"),
+    [
+        ("example-account", "other-video", ["frame-a"], "账号或作品不一致"),
+        ("other-account", "example-video", ["frame-a"], "账号或作品不一致"),
+        ("example-account", "example-video", ["unknown-ref"], "只能引用本报告"),
+    ],
+)
+def test_v2_enforces_nested_video_evidence(
+    basic_document: DiagnosisReportDocumentV2,
+    account_id: str,
+    video_id: str,
+    finding_refs: list[str],
+    message: str,
+) -> None:
+    doc = basic_document.model_dump(mode="json")
+    doc["modules"]["ownComparison"] = {
+        "status": "available",
+        "data": {
+            "high": [
+                {
+                    "canonicalAccountId": account_id,
+                    "canonicalVideoId": video_id,
+                    "evidenceRefs": ["frame-a"],
+                    "findings": [
+                        {"kind": "observed", "text": "首帧有文字", "evidenceRefs": finding_refs}
+                    ],
+                },
+            ],
+            "low": [],
+        },
+    }
+    with pytest.raises(ValidationError, match=message):
+        DiagnosisReportDocumentV2.model_validate(doc)
+
+
+def test_v2_peer_evidence_requires_exact_server_grant(
+    basic_document: DiagnosisReportDocumentV2,
+) -> None:
+    doc = basic_document.model_dump(mode="json")
+    peer_evidence = DiagnosisEvidence.model_validate(
+        {
+            **_evidence().model_dump(),
+            "evidenceId": "peer-frame",
+            "canonicalAccountId": "peer-account",
+            "canonicalVideoId": "peer-video",
+        }
+    )
+    doc["evidence"].append(peer_evidence.model_dump(mode="json"))
+    doc["modules"]["benchmarkAccounts"] = {
+        "status": "available",
+        "data": [
+            {
+                "canonicalAccountId": "peer-account",
+                "evidenceRefs": ["peer-frame"],
+                "matchReason": {
+                    "kind": "observed",
+                    "text": "样本标题涉及同类建造业务",
+                    "evidenceRefs": ["peer-frame"],
+                },
+            }
+        ],
+    }
+    report = DiagnosisReportDocumentV2.model_validate(doc)
+    scope = dict(
+        report_id="report-a",
+        task_id="task-a",
+        owner_id="wallet-a",
+        canonical_account_id="example-account",
+        config_version=basic_document.configVersion,
+    )
+    grant = DiagnosisEvidenceGrant("report-a", "task-a", "wallet-a", "example-account", _evidence())
+    with pytest.raises(ValueError, match="授权采集记录"):
+        serialize_report_snapshot(report, **scope, grants=[grant])
+    serialized = serialize_report_snapshot(
+        report, **scope, grants=[grant, replace(grant, evidence=peer_evidence)]
+    )
+    assert serialized["evidence"][1]["canonicalVideoId"] == "peer-video"
+
+
+def test_v2_publication_revalidates_mutated_report_json(
+    basic_document: DiagnosisReportDocumentV2,
+) -> None:
+    observed = DiagnosisFinding(text="首帧有文字", kind="observed", evidenceRefs=["frame-a"])
+    basic_document.findings.append(observed)
+    grant = DiagnosisEvidenceGrant("report-a", "task-a", "wallet-a", "example-account", _evidence())
+    publish = prepare_report_snapshot(basic_document, [grant])
+    scope = dict(
+        report_id="report-a",
+        task_id="task-a",
+        owner_id="wallet-a",
+        canonical_account_id="example-account",
+        config_version=basic_document.configVersion,
+    )
+    assert publish(**scope)["findings"][0]["evidenceRefs"] == ["frame-a"]
+    observed.evidenceRefs.clear()
+    with pytest.raises(ValidationError, match="事实观察必须提供证据"):
+        publish(**scope)
 
 
 @pytest.mark.parametrize("succeeded", [True, False])
