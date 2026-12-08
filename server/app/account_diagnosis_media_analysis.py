@@ -7,8 +7,8 @@ import json
 import re
 import tempfile
 from base64 import urlsafe_b64encode
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import KW_ONLY, dataclass, field
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
@@ -25,12 +25,21 @@ from app.account_diagnosis_knowledge import (
     assess_claim,
 )
 from app.account_diagnosis_media import (
+    MAX_SCENE_CUTS,
     TOOL_TIMEOUT,
+    Frame,
     probe_video,
     read_frames,
+    read_keyframes,
     read_scene_times,
     read_subtitles,
     video_input,
+)
+from app.account_diagnosis_metric_provenance import (
+    OwnPerformanceMember,
+    OwnPerformanceOutput,
+    OwnPerformanceProvenance,
+    OwnPerformanceValue,
 )
 from app.account_diagnosis_profile import (
     MAX_RECENT_WORKS,
@@ -49,6 +58,7 @@ from app.account_diagnosis_relative_metrics import (
     WorkPerformance,
     _eligibility,
     _measure,
+    _normalize,
     _prepare,
     select_own_works,
 )
@@ -90,6 +100,7 @@ type EvidenceKind = Literal[
 ]
 type Side = Literal["high", "low"]
 type Transcribe = Callable[[bytes, float], TranscriptResult]
+type MediaProvenance = Literal["unknown", "real_footage", "verified_completed_case", "ai", "render"]
 
 _ROUTES: dict[WorkFormat, Route] = {
     WorkFormat.REAL_PERSON_TALKING: "talking",
@@ -120,6 +131,16 @@ _SOURCE_KINDS = {
 _SENSITIVE_FACT = re.compile(
     r"(?i)(?:https?://|(?:^|\D)1[3-9]\d{9}(?:\D|$)|"
     r"[\d一二两三四五六七八九十百千万点.]+\s*(?:元|万元|块钱|平方米|平米|㎡|m²|m2|天|个月|年|公分|毫米))"
+)
+_COMPLETED_CASE = re.compile(
+    r"竣工|(?:已经|业已|确已|实际|已)(?:落地|完工|建成|盖好)|完工(?:案例|工程|项目|实拍|现场)"
+    r"|\b(?:actually built|completed (?:project|case|construction))\b",
+    re.IGNORECASE,
+)
+_REAL_CASE = re.compile(
+    r"真实(?:的)?(?:案例|工程|项目|建筑|房屋|实景|工地)|实景(?:案例|拍摄|影像|照片)|实拍|真人真事"
+    r"|并非(?:效果图|AI|模拟|合成)|\breal (?:case|project|footage|construction)\b",
+    re.IGNORECASE,
 )
 
 
@@ -153,6 +174,7 @@ class AuthorizedMedia:
     captured_at: datetime
     kind: Literal["video", "image"]
     public_title: str | None = field(default=None, repr=False)
+    provenance: MediaProvenance = "unknown"
 
 
 @dataclass(frozen=True)
@@ -174,10 +196,13 @@ class Evidence:
     derived_from: str | None = None
     input_refs: tuple[str, ...] = ()
     status: Literal["available", "partial", "unavailable"] = "available"
+    stream_index: int | None = None
+    observed_values: tuple[tuple[str, int], ...] = ()
+    play_definition: str | None = None
 
     def contract_record(self) -> dict[str, object]:
-        """字段与临时 AD-02 证据 DTO 对齐，正文及内部定位值保留在采集层。"""
-        return {
+        """正文与内部媒体定位保留在采集层，指标投影供授权后的报告重算。"""
+        record: dict[str, object] = {
             "evidenceId": self.evidence_id,
             "platform": self.work_id.platform,
             "canonicalAccountId": self.work_id.canonical_account_id,
@@ -189,6 +214,14 @@ class Evidence:
             "coveredFields": self.covered_fields,
             "status": self.status,
         }
+        if self.observed_values:
+            record["observation"] = {
+                "values": dict(self.observed_values),
+                "playDefinition": self.play_definition,
+            }
+        if self.input_refs:
+            record["inputRefs"] = self.input_refs
+        return record
 
 
 @dataclass(frozen=True)
@@ -203,6 +236,28 @@ class PerformanceObservation:
     share_count: int | None = None
     play_count: int | None = None
     play_definition: str | None = None
+
+    def as_evidence(self, *, fields: Collection[str] | None = None) -> Evidence:
+        values: list[tuple[str, int]] = []
+        for name, attr in (*_INTERACTION_FIELDS, ("plays", "play_count")):
+            value = getattr(self, attr)
+            if (
+                name in self.evidence.covered_fields
+                and (fields is None or name in fields)
+                and type(value) is int
+                and value >= 0
+            ):
+                values.append((name, value))
+        definition = (
+            self.play_definition
+            if _PLAY_FIELDS.issubset(self.evidence.covered_fields)
+            and any(name == "plays" for name, _ in values)
+            else None
+        )
+        return replace(self.evidence, observed_values=tuple(values), play_definition=definition)
+
+    def contract_record(self, *, fields: Collection[str] | None = None) -> dict[str, object]:
+        return self.as_evidence(fields=fields).contract_record()
 
 
 type Aspect = Literal[
@@ -355,6 +410,7 @@ def _save(
     data: bytes | None = None,
     text: str | None = None,
     from_ref: str | None = None,
+    stream_index: int | None = None,
     storage: StorageAdapter,
     source: Literal["media", "public"] = "media",
 ) -> Evidence:
@@ -371,6 +427,7 @@ def _save(
             fields,
             digest,
             from_ref,
+            *((stream_index,) if stream_index is not None else ()),
         )
     )
     digest_id = hashlib.sha256(raw.encode()).digest()
@@ -401,6 +458,7 @@ def _save(
         media.storage_uri,
         text,
         from_ref,
+        stream_index=stream_index,
     )
 
 
@@ -449,6 +507,7 @@ def _collect_audio(
     media: AuthorizedMedia,
     path: Path,
     audio_range: tuple[int, int],
+    stream_index: int,
     *,
     storage: StorageAdapter,
     transcribe: Transcribe,
@@ -472,6 +531,7 @@ def _collect_audio(
                 audio,
                 input_options=video_input(path),
                 clip=(start / 1000, (end - start) / 1000),
+                stream_index=stream_index,
                 timeout_seconds=TOOL_TIMEOUT,
             )
             seconds = probe_duration_seconds(ffprobe, audio)
@@ -482,7 +542,14 @@ def _collect_audio(
             if actual_end <= start:
                 raise MediaValidationFailed("音轨片段时长无法验证。")
             clip = _save(
-                media, "audio", ("audio",), start=start, end=actual_end, data=data, storage=storage
+                media,
+                "audio",
+                ("audio",),
+                start=start,
+                end=actual_end,
+                data=data,
+                storage=storage,
+                stream_index=stream_index,
             )
             evidence.append(clip)
         except (*_MEDIA_ERRORS, StorageBackendUnavailable):
@@ -504,6 +571,7 @@ def _collect_audio(
                     end=actual_end,
                     text=transcript,
                     from_ref=clip.evidence_id,
+                    stream_index=stream_index,
                     storage=storage,
                 )
             )
@@ -517,23 +585,27 @@ def _resolve_findings(
     images: Mapping[str, bytes],
     model: MediaModel | None,
     missing: list[str],
+    *,
+    provenance: MediaProvenance,
 ) -> tuple[tuple[Finding, ...], Literal["low", "medium", "high"], bool]:
     allowed = {row.evidence_id: row for row in evidence if row.kind != "audio"}
     if model is None or not allowed:
         missing.append("OWN_MEDIA_MODEL_UNAVAILABLE")
         return (), "low", False
     reviewed = False
+    review_reason = None
     try:
         result = ModelObservations.model_validate(
             model(ModelMedia(route, tuple(allowed.values()), images))
         )
-        if result.conflict:
+        if result.conflict or (route == "mixed" and result.confidence == "low"):
             reviewed = True
+            review_reason = "OWN_MEDIA_CONFLICT" if result.conflict else "OWN_MEDIA_LOW_CONFIDENCE"
             result = ModelObservations.model_validate(
                 model(ModelMedia(route, tuple(allowed.values()), images, review=True))
             )
     except (AnalysisProviderFailed, ValidationError, ValueError, TimeoutError, OSError):
-        missing.append("OWN_MEDIA_CONFLICT" if reviewed else "OWN_MEDIA_MODEL_INVALID")
+        missing.append(review_reason or "OWN_MEDIA_MODEL_INVALID")
         return (), "low", reviewed
     if result.conflict or result.confidence == "low":
         missing.append("OWN_MEDIA_CONFLICT" if result.conflict else "OWN_MEDIA_LOW_CONFIDENCE")
@@ -555,21 +627,40 @@ def _resolve_findings(
         ):
             missing.append("OWN_MEDIA_INVALID_REFERENCE")
             continue
-        if item.claim is not None:
-            qualified = assess_claim(
-                item.claim,
-                video_id=rows[0].work_id.canonical_video_id,
-                evidence=(
-                    ContentEvidence(
-                        row.evidence_id, row.work_id.canonical_video_id, _SOURCE_KINDS[row.kind]
-                    )
-                    for row in rows
-                ),
-                conflict="clear",
+        completion = bool(_COMPLETED_CASE.search(item.text))
+        claims = {item.claim} if item.claim is not None else set()
+        if completion or _REAL_CASE.search(item.text):
+            claims.add("real_case")
+        if completion and provenance != "verified_completed_case":
+            missing.append("OWN_MEDIA_UNVERIFIED_CLAIM")
+            continue
+        sources = tuple(
+            ContentEvidence(
+                row.evidence_id,
+                row.work_id.canonical_video_id,
+                Source.REAL_MEDIA
+                if row.kind in {"frame", "image"}
+                and provenance in {"real_footage", "verified_completed_case"}
+                else Source.AI_MEDIA
+                if row.kind in {"frame", "image"} and provenance == "ai"
+                else Source.RENDER
+                if row.kind in {"frame", "image"} and provenance == "render"
+                else _SOURCE_KINDS[row.kind],
             )
-            if qualified.status != "supported":
-                missing.append("OWN_MEDIA_UNVERIFIED_CLAIM")
-                continue
+            for row in rows
+        )
+        if any(
+            assess_claim(
+                claim,
+                video_id=rows[0].work_id.canonical_video_id,
+                evidence=sources,
+                conflict="clear",
+            ).status
+            != "supported"
+            for claim in claims
+        ):
+            missing.append("OWN_MEDIA_UNVERIFIED_CLAIM")
+            continue
         if _SENSITIVE_FACT.search(item.text) or redact_text(item.text) != item.text:
             missing.append("OWN_MEDIA_UNVERIFIED_CLAIM")
             continue
@@ -668,6 +759,7 @@ def analyze_work(
                 duration = tracks.duration_ms
                 if duration < 1000:
                     missing.append("OWN_VIDEO_TOO_SHORT")
+                anchors: list[Frame] = []
                 try:
                     for frame in read_frames(path, tracks):
                         record = _save(
@@ -680,13 +772,15 @@ def analyze_work(
                         )
                         evidence.append(record)
                         images[record.evidence_id] = frame.image
+                        anchors.append(frame)
                 except (*_MEDIA_ERRORS, StorageBackendUnavailable):
                     missing.append("OWN_FRAME_EXTRACTION_FAILED")
                 if duration >= 1000 and sum(row.kind == "frame" for row in evidence) < 3:
                     missing.append("OWN_VIDEO_FRAMES_INSUFFICIENT")
-                if route in {"visual", "keyframe", "mixed"} and not visual_only:
+                if route == "keyframe" or (route in {"visual", "mixed"} and not visual_only):
                     try:
-                        for time_ms in read_scene_times(path, tracks):
+                        cuts = read_scene_times(path, tracks)
+                        for time_ms in cuts:
                             evidence.append(
                                 _save(
                                     media,
@@ -698,6 +792,29 @@ def analyze_work(
                             )
                     except _MEDIA_ERRORS:
                         missing.append("OWN_SCENE_ANALYSIS_UNAVAILABLE")
+                        missing.append("OWN_KEYFRAME_COVERAGE_UNVERIFIED")
+                    else:
+                        if len(cuts) >= MAX_SCENE_CUTS:
+                            missing.append("OWN_KEYFRAME_SCENE_LIMIT")
+                        try:
+                            keyframes, incomplete = read_keyframes(
+                                path, tracks, cuts, tuple(anchors)
+                            )
+                            for frame in keyframes:
+                                record = _save(
+                                    media,
+                                    "frame",
+                                    ("frame", frame.slot),
+                                    start=frame.time_ms,
+                                    data=frame.image,
+                                    storage=storage,
+                                )
+                                evidence.append(record)
+                                images[record.evidence_id] = frame.image
+                            if incomplete:
+                                missing.append("OWN_KEYFRAME_SEGMENTS_UNCOVERED")
+                        except (*_MEDIA_ERRORS, StorageBackendUnavailable):
+                            missing.append("OWN_KEYFRAME_EXTRACTION_FAILED")
                 try:
                     cues = read_subtitles(path, tracks)
                     if tracks.subtitle_index is not None and not cues:
@@ -717,7 +834,7 @@ def analyze_work(
                 except (*_MEDIA_ERRORS, ValueError):
                     missing.append("OWN_SUBTITLES_UNAVAILABLE")
                 if route in {"talking", "mixed"} and not visual_only:
-                    if tracks.audio_range_ms is None:
+                    if tracks.audio_range_ms is None or tracks.audio_stream_index is None:
                         missing.append("OWN_AUDIO_MISSING")
                     elif transcribe is None:
                         missing.append("OWN_ASR_UNAVAILABLE")
@@ -726,6 +843,7 @@ def analyze_work(
                             media,
                             path,
                             tracks.audio_range_ms,
+                            tracks.audio_stream_index,
                             storage=storage,
                             transcribe=transcribe,
                             chunk_ms=asr_chunk_ms,
@@ -736,7 +854,15 @@ def analyze_work(
             missing.append("OWN_MEDIA_DECODE_FAILED")
 
     inventory = tuple(evidence)
-    findings, confidence, reviewed = _resolve_findings(route, inventory, images, model, missing)
+    provenance = "ai" if WorkFormat.AI_VISUAL in formats else media.provenance
+    findings, confidence, reviewed = _resolve_findings(
+        route,
+        inventory,
+        images,
+        model,
+        missing,
+        provenance=provenance,
+    )
     if not findings:
         missing.append("OWN_MEDIA_OBSERVATIONS_UNAVAILABLE")
     return WorkAnalysis(
@@ -775,17 +901,31 @@ class OwnMediaAnalysis:
     excluded_over_limit: int = 0
     baseline_evidence_refs: tuple[str, ...] = ()
     source_observations: tuple[PerformanceObservation, ...] = ()
+    metric_provenance: OwnPerformanceProvenance | None = None
     taxonomy_version: str = TAXONOMY_VERSION
     rubric_version: str = RUBRIC_VERSION
     temporary_contract: str = TEMPORARY_CONTRACT
 
     @property
+    def metric_raw_evidence(self) -> tuple[Evidence, ...]:
+        fields: dict[str, set[str]] = {}
+        if self.metric_provenance is not None:
+            for member in self.metric_provenance.members:
+                for name, value in member.raw_values().items():
+                    fields.setdefault(value.evidenceRef, set()).add(name)
+        return tuple(
+            observation.as_evidence(fields=fields[observation.evidence.evidence_id])
+            for observation in self.source_observations
+            if observation.evidence.evidence_id in fields
+        )
+
+    @property
     def trusted_evidence(self) -> tuple[Evidence, ...]:
-        # 证据取自采集和实测快照，不能用模型输出或报告反推授权清单。
-        records = [observation.evidence for observation in self.source_observations]
+        # 发布清单只含报告引用的派生事实，降级作品仍保留独立媒体采集。
+        records = list(self.metric_raw_evidence)
         for item in self.results:
             records.extend(item.analysis.evidence)
-            if item.performance_evidence is not None:
+            if item.performance_evidence is not None and item.report_usable:
                 records.append(item.performance_evidence)
         return tuple(records)
 
@@ -816,6 +956,9 @@ class OwnMediaAnalysis:
                 "data": own if count else None,
             },
             "evidence": [row.contract_record() for row in self.trusted_evidence],
+            "ownPerformanceProvenance": (
+                self.metric_provenance.model_dump(mode="json") if self.metric_provenance else None
+            ),
         }
 
 
@@ -826,11 +969,12 @@ _INTERACTION_FIELDS = (
     ("shares", "share_count"),
 )
 _PLAY_FIELDS = frozenset({"plays", "playDefinition"})
+_OBSERVATION_COUNTS = (*[attr for _, attr in _INTERACTION_FIELDS], "play_count")
 
 
 def _index_observations(
     observations: Iterable[PerformanceObservation], *, scope: EvidenceScope, as_of: datetime
-) -> dict[WorkId, dict[str, PerformanceObservation]]:
+) -> tuple[dict[WorkId, dict[str, PerformanceObservation]], set[str]]:
     by_ref: dict[str, PerformanceObservation] = {}
     conflicts: set[str] = set()
     for observation in observations:
@@ -845,7 +989,7 @@ def _index_observations(
             or record.source not in {"public", "authorized"}
             or record.status != "available"
             or record.captured_at.utcoffset() is None
-            or record.captured_at != as_of
+            or record.captured_at.astimezone(UTC) != as_of
             or record.time_ms is not None
             or record.end_time_ms is not None
             or record.derived_from is not None
@@ -853,15 +997,23 @@ def _index_observations(
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", record.evidence_id)
         ):
             continue
+        observation = replace(observation, evidence=replace(record, captured_at=as_of))
         ref = record.evidence_id
-        if ref in by_ref and by_ref[ref] != observation:
+        prior = by_ref.get(ref)
+        if prior is not None and (
+            prior != observation
+            or any(
+                type(getattr(prior, name)) is not type(getattr(observation, name))
+                for name in _OBSERVATION_COUNTS
+            )
+        ):
             conflicts.add(ref)
         by_ref[ref] = observation
     indexed: dict[WorkId, dict[str, PerformanceObservation]] = {}
     for ref, observation in by_ref.items():
         if ref not in conflicts:
             indexed.setdefault(observation.evidence.work_id, {})[ref] = observation
-    return indexed
+    return indexed, conflicts
 
 
 def _verify_work_observations(
@@ -906,11 +1058,10 @@ def _verify_baseline(
     works: Iterable[RelativeWork],
     observations: Mapping[WorkId, Mapping[str, PerformanceObservation]],
     as_of: datetime,
-) -> tuple[dict[WorkId, dict[str, PerformanceObservation]], tuple[str, ...]]:
+) -> tuple[dict[WorkId, dict[str, PerformanceObservation]], tuple[OwnPerformanceMember, ...]]:
     """AD-05 组按形式、分母及两端发布时间取满窗口，重验组内每条原始指标。"""
     cohort: dict[WorkId, dict[str, PerformanceObservation]] = {}
-    inputs: dict[str, None] = {}
-    values: list[int | float] = []
+    members: list[OwnPerformanceMember] = []
     uses_plays = baseline.basis.kind == "interactions_per_play"
     required = {name for name, _ in _INTERACTION_FIELDS} | ({"plays"} if uses_plays else set())
     for work in _prepare(works, []):
@@ -928,18 +1079,32 @@ def _verify_baseline(
             verified = _verify_work_observations(work, observations.get(work.id, {}))
             cohort[work.id] = verified
             if required <= verified.keys():
-                values.append(row.value)
-                inputs.update(
-                    dict.fromkeys(verified[name].evidence.evidence_id for name in sorted(required))
+                raw: dict[str, OwnPerformanceValue] = {}
+                for name, attr in (*_INTERACTION_FIELDS, ("plays", "play_count")):
+                    if name in required:
+                        raw[name] = OwnPerformanceValue(
+                            value=getattr(verified[name], attr),
+                            evidenceRef=verified[name].evidence.evidence_id,
+                        )
+                members.append(
+                    OwnPerformanceMember(
+                        canonicalVideoId=work.id.canonical_video_id,
+                        publishedAt=published_at,
+                        likes=raw["likes"],
+                        comments=raw["comments"],
+                        favorites=raw["favorites"],
+                        shares=raw["shares"],
+                        plays=raw.get("plays"),
+                        metricValue=row.value,
+                    )
                 )
-    refs = (
-        tuple(inputs)
-        if len(cohort) == len(values) == baseline.work_count
-        and values
-        and median(values) == baseline.median
-        else ()
-    )
-    return cohort, refs
+    if not (
+        len(cohort) == len(members) == baseline.work_count
+        and members
+        and median(row.metricValue for row in members) == baseline.median
+    ):
+        return cohort, ()
+    return cohort, tuple(members)
 
 
 def _work_metrics(
@@ -953,6 +1118,8 @@ def _work_metrics(
     metrics: dict[str, tuple[int | float, Evidence]] = {}
     work = performance.work
     for name, attr in (*_INTERACTION_FIELDS, ("plays", "play_count")):
+        if name == "plays" and (baseline is None or baseline.basis.kind != "interactions_per_play"):
+            continue
         value = getattr(work, attr)
         if name in verified and type(value) is int:
             metrics[name] = (value, verified[name].evidence)
@@ -1053,6 +1220,7 @@ def analyze_own_works(
     """用 AD-05 实际高低样本填充独立阶段数据，交给 M1 组装并写入报告。"""
     if as_of.utcoffset() is None:
         raise ValueError("采集时间必须带时区。")
+    as_of = as_of.astimezone(UTC)
     by_id: dict[WorkId, list[RelativeWork]] = {}
     for work in works:
         if (
@@ -1078,26 +1246,57 @@ def analyze_own_works(
         )
 
     recent_ids = sorted(by_id, key=recent, reverse=True)[:MAX_RECENT_WORKS]
-    eligible_snapshot = tuple(work for identity in recent_ids for work in by_id[identity])
+    observations, conflicts = _index_observations(metric_observations, scope=scope, as_of=as_of)
+    missing: list[str] = []
+    if conflicts:
+        missing.append("OWN_METRIC_OBSERVATION_CONFLICT")
+    eligible_snapshot = []
+    projected_plays: set[WorkId] = set()
+    verified_plays: set[WorkId] = set()
+    for identity in recent_ids:
+        for entry in by_id[identity]:
+            work = _normalize(entry)
+            verified = _verify_work_observations(work, observations.get(identity, {}))
+            if (
+                work.play_count is not None
+                and _eligibility(work, work.published_at, as_of, EXTENDED_DAYS) is None
+            ):
+                projected_plays.add(identity)
+                if "plays" in verified:
+                    verified_plays.add(identity)
+            # 无据播放不能进入选择器并挤掉可信互动。
+            work = replace(
+                work,
+                digg_count=work.digg_count if "likes" in verified else None,
+                comment_count=work.comment_count if "comments" in verified else None,
+                collect_count=work.collect_count if "favorites" in verified else None,
+                share_count=work.share_count if "shares" in verified else None,
+            )
+            if "plays" not in verified:
+                work = replace(work, play_count=None, play_definition=None, play_evidence_ref=None)
+            eligible_snapshot.append(work)
+    if projected_plays - verified_plays:
+        missing.append("OWN_PLAY_OBSERVATION_UNAVAILABLE")
     selection = select_own_works(
         eligible_snapshot,
         platform="douyin",
         canonical_account_id=scope.target_account_id,
         as_of=as_of,
     )
-    missing: list[str] = []
     if selection.limitation:
         missing.append(f"OWN_SELECTION_{selection.limitation.upper()}")
-    observations = _index_observations(metric_observations, scope=scope, as_of=as_of)
-    cohort, baseline_refs = (
+    cohort, members = (
         _verify_baseline(selection.baseline, eligible_snapshot, observations, as_of)
         if selection.baseline is not None and (selection.high or selection.low)
         else ({}, ())
     )
-    source_observations = {
+    cohort_observations = {
         row.evidence.evidence_id: row for metrics in cohort.values() for row in metrics.values()
     }
-    baseline_records = {ref: source_observations[ref] for ref in baseline_refs}
+    baseline_refs = tuple(
+        dict.fromkeys(raw.evidenceRef for member in members for raw in member.raw_values().values())
+    )
+    baseline_records = {ref: cohort_observations[ref] for ref in baseline_refs}
     if (selection.high or selection.low) and not baseline_refs:
         missing.append("OWN_BASELINE_OBSERVATIONS_UNAVAILABLE")
         if any(
@@ -1157,13 +1356,40 @@ def analyze_own_works(
         missing.append("OWN_INTERACTION_OBSERVATION_UNAVAILABLE")
     if any(issue.reason == "conflicting_duplicate" for issue in selection.issues):
         missing.append("OWN_METRIC_OBSERVATION_CONFLICT")
-    if sum(item.report_usable for item in results) < OWN_TARGET:
+    outputs = tuple(
+        OwnPerformanceOutput(
+            canonicalVideoId=item.performance.work.id.canonical_video_id,
+            evidenceRef=item.performance_evidence.evidence_id,
+            selectionMetric=item.performance.metric_value,
+            relativeIndex=item.performance.relative_index,
+        )
+        for item in results
+        if item.performance_evidence is not None and item.report_usable
+    )
+    if len(outputs) < OWN_TARGET:
         missing.append("OWN_SAMPLE_INSUFFICIENT")
+    baseline = selection.baseline
+    provenance = None
+    if baseline is not None and members and outputs:
+        uses_plays = baseline.basis.kind == "interactions_per_play"
+        provenance = OwnPerformanceProvenance(
+            canonicalAccountId=scope.target_account_id,
+            capturedAt=as_of,
+            basis=baseline.basis.kind,
+            unit="ratio" if uses_plays else "count",
+            playDefinition=baseline.basis.play_definition if uses_plays else None,
+            contentForm=baseline.content_form,
+            windowDays=90 if selection.window_days == 90 else 30,
+            median=baseline.median,
+            members=members,
+            outputs=outputs,
+        )
     return OwnMediaAnalysis(
         selection,
         tuple(results),
         tuple(dict.fromkeys(missing)),
         len(by_id) - len(recent_ids),
         baseline_refs,
-        tuple(source_observations.values()),
+        tuple(baseline_records.values()),
+        provenance,
     )

@@ -542,6 +542,7 @@ def extract_audio(
     *,
     input_options: tuple[str, ...] = (),
     clip: tuple[float, float] | None = None,
+    stream_index: int | None = None,
     timeout_seconds: float = FFMPEG_TIMEOUT_SECONDS,
 ) -> None:
     """单声道 16kHz 低码率 AAC 音轨，足够转写且远小于原视频。"""
@@ -552,6 +553,7 @@ def extract_audio(
         "-i",
         str(video_path),
         *(("-ss", str(clip[0]), "-t", str(clip[1])) if clip else ()),
+        *(("-map", f"0:{stream_index}") if stream_index is not None else ()),
         "-vn",
         "-ac",
         "1",

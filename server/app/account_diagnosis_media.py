@@ -14,6 +14,8 @@ from app.media_tools import MediaToolFailed, MediaValidationFailed, resolve_medi
 
 MAX_VIDEO_MS = 180_000
 TOOL_TIMEOUT = 25
+MAX_SCENE_CUTS = 24
+MAX_EXTRA_KEYFRAMES = 4
 # 强制使用单文件容器，并禁止 MOV 容器引用其他文件。
 MOV_INPUT = (
     "-protocol_whitelist",
@@ -42,11 +44,12 @@ class VideoTracks:
     duration_ms: int
     audio_range_ms: tuple[int, int] | None
     subtitle_index: int | None
+    audio_stream_index: int | None = None
 
 
 @dataclass(frozen=True)
 class Frame:
-    slot: Literal["opening", "middle", "closing"]
+    slot: Literal["opening", "middle", "closing", "keyframe"]
     time_ms: int
     image: bytes
 
@@ -104,30 +107,32 @@ def probe_video(path: Path) -> VideoTracks:
             and 0 < video["width"] * video["height"] <= max_pixels
         ):
             raise ValueError
-        audio = next((row for row in streams if row["codec_type"] == "audio"), None)
         audio_range = None
-        if audio is not None:
+        audio_index = None
+        # 诊断沿用探测的首条有效音轨，禁止转码器另选默认或声道更多的流。
+        for audio in (row for row in streams if row["codec_type"] == "audio"):
             audio_origin = _ms(audio.get("start_time"))
             start = max(0, (origin if audio_origin is None else audio_origin) - origin)
             end = min(duration, start + (_ms(audio.get("duration")) or duration - start))
             if end > start:
                 audio_range = (start, end)
+                audio_index = int(audio["index"])
+                break
         subtitles = next((row["index"] for row in streams if row["codec_type"] == "subtitle"), None)
         return VideoTracks(
-            int(video["index"]), min(duration, video_start + video_duration), audio_range, subtitles
+            int(video["index"]),
+            min(duration, video_start + video_duration),
+            audio_range,
+            subtitles,
+            audio_index,
         )
     except (KeyError, ValueError, TypeError, StopIteration) as exc:
         raise MediaValidationFailed("视频轨道、时长或尺寸无法验证。") from exc
 
 
-def read_frames(path: Path, tracks: VideoTracks) -> tuple[Frame, ...]:
-    # 三段取样只认 showinfo 输出的实际 PTS。寻址位置不能用作证据时间。
-    middle = tracks.duration_ms * 0.45 / 1000
-    closing = tracks.duration_ms * 0.8 / 1000
-    select = "eq(n,0)"
-    if tracks.duration_ms >= 1000:
-        select += f"+gte(t,{middle})*lt(prev_selected_t,{middle})"
-        select += f"+gte(t,{closing})*lt(prev_selected_t,{closing})"
+def _sample_frames(
+    path: Path, tracks: VideoTracks, *, select: str, limit: int, prefix: str
+) -> tuple[tuple[int, bytes], ...]:
     _, trace = _tool(
         "ffmpeg",
         [
@@ -154,23 +159,39 @@ def read_frames(path: Path, tracks: VideoTracks) -> tuple[Frame, ...]:
             f"select='{select}',scale='min(768,iw)':'min(768,ih)'"
             ":force_original_aspect_ratio=decrease,setsar=1,showinfo",
             "-frames:v",
-            "3",
+            str(limit),
             "-fps_mode",
             "passthrough",
             "-pix_fmt",
             "rgb24",
             "-start_number",
             "0",
-            str(path.parent / "frame-%d.png"),
+            str(path.parent / f"{prefix}-%d.png"),
         ],
     )
-    frames: list[Frame] = []
+    captured = []
     for index, number in re.findall(
         rb"\bn:\s*(\d+)\s+pts:\s*-?\d+\s+pts_time:\s*([\d.eE+-]+)", trace
     ):
         timestamp = _ms(number.decode("ascii"))
         if timestamp is None or not 0 <= timestamp < tracks.duration_ms:
             continue
+        image = path.parent / f"{prefix}-{int(index)}.png"
+        if image.is_file():
+            captured.append((timestamp, image.read_bytes()))
+    return tuple(captured)
+
+
+def read_frames(path: Path, tracks: VideoTracks) -> tuple[Frame, ...]:
+    # 三段取样只认 showinfo 输出的实际 PTS。寻址位置不能用作证据时间。
+    middle = tracks.duration_ms * 0.45 / 1000
+    closing = tracks.duration_ms * 0.8 / 1000
+    select = "eq(n,0)"
+    if tracks.duration_ms >= 1000:
+        select += f"+gte(t,{middle})*lt(prev_selected_t,{middle})"
+        select += f"+gte(t,{closing})*lt(prev_selected_t,{closing})"
+    frames: list[Frame] = []
+    for timestamp, content in _sample_frames(path, tracks, select=select, limit=3, prefix="frame"):
         slot: Literal["opening", "middle", "closing"] = "opening"
         if tracks.duration_ms >= 1000:
             if timestamp >= round(closing * 1000):
@@ -179,12 +200,47 @@ def read_frames(path: Path, tracks: VideoTracks) -> tuple[Frame, ...]:
                 slot = "middle"
             elif timestamp >= tracks.duration_ms / 3:
                 continue
-        image = path.parent / f"frame-{int(index)}.png"
-        if image.is_file() and all(row.slot != slot and row.time_ms != timestamp for row in frames):
-            content = image.read_bytes()
-            if all(row.image != content for row in frames):
-                frames.append(Frame(slot, timestamp, content))
+        if all(row.slot != slot and row.image != content for row in frames):
+            frames.append(Frame(slot, timestamp, content))
     return tuple(frames)
+
+
+def read_keyframes(
+    path: Path, tracks: VideoTracks, scene_cuts: tuple[int, ...], anchors: tuple[Frame, ...]
+) -> tuple[tuple[Frame, ...], bool]:
+    if not scene_cuts:
+        return (), False
+    boundaries = (0, *sorted(scene_cuts), tracks.duration_ms)
+    uncovered = [
+        (start, end)
+        for start, end in zip(boundaries, boundaries[1:])
+        if not any(start <= frame.time_ms < end for frame in anchors)
+    ]
+    # 短暂出现的板书容易被固定三段取样漏掉，优先补最短的未覆盖镜头。
+    selected = sorted(uncovered, key=lambda interval: (interval[1] - interval[0], interval[0]))
+    selected = selected[:MAX_EXTRA_KEYFRAMES]
+    if not selected:
+        return (), bool(uncovered)
+    select_parts = []
+    for start, end in selected:
+        left, right = (start - 0.5) / 1000, (end - 0.5) / 1000
+        select_parts.append(
+            f"gte(t,{left})*lt(t,{right})*(isnan(prev_selected_t)+lt(prev_selected_t,{left}))"
+        )
+    frames = tuple(
+        Frame("keyframe", timestamp, image)
+        for timestamp, image in _sample_frames(
+            path,
+            tracks,
+            select="+".join(select_parts),
+            limit=len(selected),
+            prefix="keyframe",
+        )
+    )
+    missing = any(
+        not any(start <= frame.time_ms < end for frame in frames) for start, end in uncovered
+    )
+    return frames, missing
 
 
 def read_scene_times(path: Path, tracks: VideoTracks) -> tuple[int, ...]:
@@ -213,7 +269,7 @@ def read_scene_times(path: Path, tracks: VideoTracks) -> tuple[int, ...]:
             "-vf",
             "scale=160:-2,select='gt(scene,0.35)',showinfo",
             "-frames:v",
-            "24",
+            str(MAX_SCENE_CUTS),
             "-f",
             "null",
             "-",
