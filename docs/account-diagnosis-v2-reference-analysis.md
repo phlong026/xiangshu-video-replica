@@ -35,6 +35,8 @@ result = analyze_reference_works(
 1. 将 `result.phase` 交给既有 `record_phase`。`result.provenance_checkpoint()` 保存每条作品缺项、源类别、帧与封面引用、`rawObservations` 的同次原始计数和 `derivedMetrics` 的实际名称、数值、口径、基准及全依赖。`comparisonRejections` 按原始观测 ID 记录基准失效原因。报告实数按可复核的带时间观察统计。
 2. `result.report_fragment()` 返回当前 V2 DTO 可接收的阶段、覆盖、缺项、R07 模块及证据。原作品链接和推荐依据位于 `findings`，四类钩子通过显式标签输出，独立封面由其观察引用。帧证据的 `coveredFields` 含 `frame` 与 `opening`、`middle` 或 `closing`。结果受 AD-06 输入授权、原片哈希、实际 PTS、去重和 AD-08 断言核对约束。
 3. 将问题规则明确匹配的 `WorkId` 按相关度交给 `result.action_reference_refs()`。返回每个可借鉴作品实际引用的一张截图，最多四条。同一作品去重，缺样保留实际数量。
+
+   交付时，若原建议所依据的转写或段落观察失效，只从仍成立、全部依据均为已核对同行帧的可见观察重选。建议、可借鉴项和限制引用同一观察依据。没有独立可见依据时记录缺项，行动卡保留实际可用条数。
 4. `result.private_frame_bindings()` 返回按证据 ID 索引的服务端绑定。`role` 为 `frame` 或仅作基准的 `group_format`。每条包括平台、规范作者和作品、原始观测 ID、许可 ID/版本、原件版本、原件和 PNG 的内部定位、摘要、长度、采集时间及实际 PTS 和时基。对封面使用独立图片证据和独立许可，时间为空。基准和行动卡引用均不能使用封面。用 `result.private_source_bindings()` 取得来源说明证据 ID 对应的 `ReferenceSourceReceipt`，按锁内私有模型序列化。
 5. 合并同报告 `result.grants()` 后调用 M1 发布事务。共同线和 AD-02 锁内绑定实际发起者、任务、报告、钱包和快照版本。任何报告完整度，含 `PARTIAL`，行动卡只接受同版的有效同行原帧。`read_verified_reference_frame(proof, *, scope, storage, authorize_media)` 供已通过同版报告校验的读回服务，重新查授权、原件和 PNG。`verify_reference_frame(original, frame, *, scope, storage, source_observation_id, authorize_media=None, authorization_id=None)` 可用于同一来源的验收。生产读回、锁内生成正式 DTO 和迁移由共享线与 AD-02 接入。原件 URI、存储键、ASR 原文和私有库标题只留服务端私域。
 
@@ -49,3 +51,5 @@ result = analyze_reference_works(
 R07 用受限的可观察句式及媒体类型约束模型文本。结构和画面变化需可定位的多个帧，开头文案、口播与对应开场来源对齐。自然颜色转换句式只在开头和中段实帧的受控像素采样同时支持颜色与顺序时保留。标注的专业断言走 AD-08 `assess_claim`，R07 的帧和音频不构成独立专业证明。未标注的入住、交付、真实竣工、现场摄录及梁体判断也不能成为观察或行动依据。
 
 `ReferenceSourceReceipt` 包含 `receipt_id`、绑定 `scope` 和规范作品作者的 `original`（含原件定位及 SHA）、`source_version`（原件版本）、`authorization_id`、`authorization_version`、`kind`。`kind` 为 `ai`、`render`、`real`、`mixed` 或 `unknown`。覆盖以明确的 `whole_asset` 或 `[start_pts,end_pts)` 与 `time_base` 表达，区间使用原生整数 PTS。生产 `load_source_receipts(ReferenceSourceQuery) -> ReferenceSourceSnapshot | None` 须以实际发起者和锁定租约查询同原件、版本及许可下对实际 `frame_points`（证据 ID、PTS、时基）覆盖范围有交叠的**全部当前权威收据**。`ReferenceSourceSnapshot` 返回非空 `revision`、权威集合 `sha256` 和 `receipts`。`None` 降级。发布过的每条来源说明交付时重新取整组并归纳，迟到冲突使确认和私有来源绑定撤下。锁内、恢复和同版 PNG 读回还需按 `result.private_source_checks()` 中的同一查询及实际帧绑定复核版本与权限。受控调用可用最新 `ReferenceMedia.source_receipts` 加 `validate_source_receipt` 检查整组输入。旧画像和作品级标签只用于路由。换片、版本失配、跨段、冲突或混合来源的说明保持待核。有据的 AI／渲染说明链接同原件收据及实际原帧。仅有这类说明的作品不进入行动引用。
+
+来源换绑先改写每条观察的旧证据 ID，再按当前证据规范化作品和各条观察的引用。同一当前 ID 的证据和私有绑定完全相同时保留其首次出现位置，并只授出一次证据权限。若同一 ID 对应冲突的当前绑定，撤下相应确认和私有绑定。收敛后的作品重新走正式 `DiagnosisReferenceWork` 校验，发往共享发布时仍按整份报告校验关系与授权。

@@ -9,7 +9,7 @@ import re
 import tempfile
 from base64 import urlsafe_b64encode
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
@@ -880,6 +880,32 @@ def _finding(
     return DiagnosisFinding(text=text, evidenceRefs=list(refs), kind=kind)
 
 
+def _reference_advice(
+    aspect: str, refs: Sequence[str], raw_ref: str, candidate: BenchmarkCandidate
+) -> tuple[DiagnosisFinding, DiagnosisFinding, DiagnosisFinding]:
+    mechanism = {
+        "structure": "分段组织和信息展开顺序",
+        "visual_hook": "开场画面如何带入主题",
+        "text_hook": "首段文字如何提示重点",
+        "story_hook": "铺垫如何推进到下一段",
+    }.get(aspect, "关键画面如何辅助说明")
+    risk = next(
+        (
+            KNOWLEDGE_RULES[topic].risk
+            for topic in candidate.matched_topics
+            if topic in KNOWLEDGE_RULES
+        ),
+        None,
+    )
+    return (
+        _finding(f"题材与诊断范围相关，可用来对照{mechanism}。", [raw_ref, *refs], kind="inferred"),
+        _finding(f"复盘{mechanism}，用自己的项目、画面和措辞重新设计。", refs, kind="inferred"),
+        _finding(
+            "原台词、画面、封面设计和项目事实不得照搬。" + (risk or ""), refs, kind="inferred"
+        ),
+    )
+
+
 def _raw_metrics(raw: PerformanceObservation) -> dict[str, DiagnosisMetric]:
     result = {}
     source: Literal["public", "authorized"] = (
@@ -909,6 +935,20 @@ def _raw_metrics(raw: PerformanceObservation) -> dict[str, DiagnosisMetric]:
     return result
 
 
+def _unique_source_proofs(
+    proofs: Iterable[ReferenceSourceProof],
+) -> tuple[dict[str, ReferenceSourceProof], set[str]]:
+    unique: dict[str, ReferenceSourceProof] = {}
+    conflicts: set[str] = set()
+    for proof in proofs:
+        ref = proof.evidence.evidence_id
+        if unique.setdefault(ref, proof) != proof:
+            conflicts.add(ref)
+    for ref in conflicts:
+        del unique[ref]
+    return unique, conflicts
+
+
 def _observations(
     findings: Sequence[Finding],
     media: tuple[Evidence, ...],
@@ -920,7 +960,7 @@ def _observations(
     frame_payloads = {proof.frame.evidence_id: (proof, data) for proof, data in payloads}
     frame_ids = tuple(row.evidence_id for row in media if row.kind == "frame")
     accepted = []
-    used_sources: dict[str, ReferenceSourceProof] = {}
+    source_proofs = []
     refused = False
     for item in findings:
         if item.aspect in {"avoid", "transferable", "title"}:
@@ -951,7 +991,7 @@ def _observations(
                 refused = True
                 continue
             cid = proof.evidence.evidence_id
-            used_sources[cid] = proof
+            source_proofs.append(proof)
             accepted.append(item.model_copy(update={"refs": (*item.refs, cid)}))
             continue
         if item.aspect == "scene" and _color_transition(text, item.refs, frame_payloads):
@@ -984,7 +1024,12 @@ def _observations(
             refused = True
             continue
         accepted.append(item)
-    return accepted, refused, used_sources
+    used_sources, conflicts = _unique_source_proofs(source_proofs)
+    return (
+        [item for item in accepted if conflicts.isdisjoint(item.refs)],
+        refused or bool(conflicts),
+        used_sources,
+    )
 
 
 _TRANSITION = re.compile(
@@ -1732,26 +1777,18 @@ def _analyze(
     if usable:
         timed = [item for item in findings if timed_refs.intersection(item.refs)]
         actionable = [item for item in timed if not used_sources.keys() & set(item.refs)]
-        basis = next(
-            (item for item in actionable if item.aspect == "structure"), (actionable or timed)[0]
-        )
-        mechanism = {
-            "structure": "分段组织和信息展开顺序",
-            "visual_hook": "开场画面如何带入主题",
-            "text_hook": "首段文字如何提示重点",
-            "story_hook": "铺垫如何推进到下一段",
-        }.get(basis.aspect, "关键画面如何辅助说明")
-        recommendation = f"题材与诊断范围相关，可用来对照{mechanism}。"
-        recommendation_refs = [fact.evidence_ref, *basis.refs]
+        recommendations: list[DiagnosisFinding] = []
+        adaptable: list[DiagnosisFinding] = []
+        avoid: list[DiagnosisFinding] = []
+        if actionable:
+            basis = next((item for item in actionable if item.aspect == "structure"), actionable[0])
+            recommendation, adaptation, limitation = _reference_advice(
+                basis.aspect, basis.refs, fact.evidence_ref, candidate
+            )
+            recommendations.append(recommendation)
+            adaptable.append(adaptation)
+            avoid.append(limitation)
         refs = [fact.evidence_ref, *(row.evidence_id for row in inventory)]
-        risk = next(
-            (
-                KNOWLEDGE_RULES[topic].risk
-                for topic in candidate.matched_topics
-                if topic in KNOWLEDGE_RULES
-            ),
-            None,
-        )
         title = (
             redact_text(fact.title)[:300].strip()
             if fact.source != CaptureSource.PRIVATE_POOL
@@ -1765,11 +1802,7 @@ def _analyze(
             metrics=metrics,
             findings=[
                 _finding(f"原作品链接 {url}", [fact.evidence_ref], kind="confirmed"),
-                *(
-                    [_finding(recommendation, recommendation_refs, kind="inferred")]
-                    if actionable
-                    else []
-                ),
+                *recommendations,
                 *(
                     _finding(
                         item.text,
@@ -1790,24 +1823,8 @@ def _analyze(
                 for item in findings
                 if item.aspect == "structure"
             ],
-            adaptable=[
-                _finding(
-                    f"复盘{mechanism}，用自己的项目、画面和措辞重新设计。",
-                    basis.refs,
-                    kind="inferred",
-                )
-            ]
-            if actionable
-            else [],
-            avoid=[
-                _finding(
-                    "原台词、画面、封面设计和项目事实不得照搬。" + (risk or ""),
-                    basis.refs,
-                    kind="inferred",
-                )
-            ]
-            if actionable
-            else [],
+            adaptable=adaptable,
+            avoid=avoid,
         )
     else:
         missing.append("REFERENCE_TIMED_OBSERVATIONS_UNAVAILABLE")
@@ -1868,6 +1885,7 @@ def analyze_reference_work(
     )
     return _recheck_delivery(
         result,
+        selected[0],
         media,
         storage,
         authorize_media,
@@ -2063,8 +2081,37 @@ def _recheck_comparison_inputs(
             del formats[work]
 
 
+def _independent_visual_basis(
+    findings: Sequence[DiagnosisFinding],
+    hooks: Sequence[DiagnosisFinding],
+    structure: Sequence[DiagnosisFinding],
+    frames: Mapping[str, VerifiedReferenceFrame],
+) -> tuple[str, list[str]] | None:
+    for aspect, observations in (
+        ("structure", structure),
+        (
+            "visual_hook",
+            [hook for hook in hooks if hook.text.startswith(f"{_HOOKS['visual_hook']}：")],
+        ),
+        (
+            "story_hook",
+            [hook for hook in hooks if hook.text.startswith(f"{_HOOKS['story_hook']}：")],
+        ),
+        ("scene", findings),
+    ):
+        for observation in observations:
+            if (
+                observation.kind == "observed"
+                and observation.evidenceRefs
+                and set(observation.evidenceRefs) <= frames.keys()
+            ):
+                return aspect, observation.evidenceRefs
+    return None
+
+
 def _recheck_delivery(
     item: ReferenceWork,
+    candidate: BenchmarkCandidate,
     media: ReferenceMedia | None,
     storage: StorageAdapter,
     authorize_media: MediaAuthorization | None,
@@ -2129,23 +2176,41 @@ def _recheck_delivery(
         else:
             sources[previous.evidence.evidence_id] = current
 
+    current_by_ref, conflicts = _unique_source_proofs(sources.values())
+    if conflicts:
+        missing.update(
+            {"REFERENCE_SOURCE_PROVENANCE_CONFLICT", "REFERENCE_SOURCE_PROVENANCE_UNVERIFIED"}
+        )
+        sources = {
+            old: proof
+            for old, proof in sources.items()
+            if proof.evidence.evidence_id in current_by_ref
+        }
     inventory = tuple(row for row in inventory if row.evidence_id not in source_refs) + tuple(
-        proof.evidence for proof in sources.values()
+        proof.evidence for proof in current_by_ref.values()
     )
-    current_sources = tuple(sources.values())
+    current_sources = tuple(current_by_ref.values())
     if inventory == item.media and current_sources == item.source_proofs:
         return item
     report = item.work
     if report is not None:
-        available = {row.evidence_id for row in inventory} | {item.raw.evidence.evidence_id}
+        evidence_refs = list(
+            dict.fromkeys([item.raw.evidence.evidence_id, *(row.evidence_id for row in inventory)])
+        )
+        available = set(evidence_refs)
+        unavailable_sources = source_refs - sources.keys()
 
         def keep(findings: list[DiagnosisFinding]) -> list[DiagnosisFinding]:
             result = []
             for finding in findings:
-                refs = [
-                    sources[ref].evidence.evidence_id if ref in sources else ref
-                    for ref in finding.evidenceRefs
-                ]
+                if not unavailable_sources.isdisjoint(finding.evidenceRefs):
+                    continue
+                refs = list(
+                    dict.fromkeys(
+                        sources[ref].evidence.evidence_id if ref in sources else ref
+                        for ref in finding.evidenceRefs
+                    )
+                )
                 if set(refs) <= available:
                     result.append(finding.model_copy(update={"evidenceRefs": refs}))
             return result
@@ -2153,6 +2218,20 @@ def _recheck_delivery(
         findings = keep(report.findings)
         hooks = keep(report.hooks)
         structure = keep(report.structure)
+        adaptable = keep(report.adaptable)
+        avoid = keep(report.avoid)
+        if report.adaptable and not adaptable:
+            findings = [finding for finding in findings if finding.kind != "inferred"]
+            basis = _independent_visual_basis(findings, hooks, structure, frames)
+            if basis is None:
+                missing.add("REFERENCE_ACTION_BASIS_UNAVAILABLE")
+            else:
+                recommendation, adaptation, limitation = _reference_advice(
+                    *basis, item.raw.evidence.evidence_id, candidate
+                )
+                findings.insert(1, recommendation)
+                adaptable = [adaptation]
+                avoid = [limitation]
         if not any(hook.text.startswith("口播钩子：") for hook in hooks):
             missing.add("REFERENCE_ORAL_HOOK_UNAVAILABLE")
         if not structure:
@@ -2161,18 +2240,17 @@ def _recheck_delivery(
             finding.kind in {"observed", "confirmed"} and frames.keys() & set(finding.evidenceRefs)
             for finding in (*findings, *hooks, *structure)
         ):
-            report = report.model_copy(
-                update={
-                    "evidenceRefs": [
-                        item.raw.evidence.evidence_id,
-                        *(row.evidence_id for row in inventory),
-                    ],
-                    "findings": findings,
-                    "hooks": hooks,
-                    "structure": structure,
-                    "adaptable": keep(report.adaptable),
-                    "avoid": keep(report.avoid),
-                }
+            report = DiagnosisReferenceWork.model_validate(
+                report.model_copy(
+                    update={
+                        "evidenceRefs": evidence_refs,
+                        "findings": findings,
+                        "hooks": hooks,
+                        "structure": structure,
+                        "adaptable": adaptable,
+                        "avoid": avoid,
+                    }
+                ).model_dump(mode="json")
             )
         else:
             report = None
@@ -2234,6 +2312,7 @@ def analyze_reference_works(
         works[:] = [
             _recheck_delivery(
                 item,
+                candidates[item.id][0],
                 media_by_work.get(item.id),
                 storage,
                 authorize_media,

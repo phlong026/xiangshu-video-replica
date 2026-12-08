@@ -1343,6 +1343,166 @@ def test_asr_parent_checked_before_each_use_and_delivery(storage, videos, monkey
         )
 
 
+@pytest.mark.parametrize("case", ["converge", "conflict", "independent"])
+def test_rebound_source_ids_keep_current_proof_and_reference_closure(storage, videos, case):
+    discovery = _discovery(count=1)
+    work = _id(discovery.collection.works[0])
+    initial = _sources(discovery, SCOPE, storage, videos["talking"])[work]
+    media = replace(
+        initial,
+        authorization_id="source-grant",
+        authorization_version="v1",
+        original_version="asset-v1",
+    )
+    earlier = content.ReferenceSourceReceipt(
+        "earlier", media.original, "source-grant", "asset-v1", "ai", "v1", whole_asset=True
+    )
+    current = replace(earlier, receipt_id="current")
+    requests = []
+
+    def source(query):
+        requests.append(query)
+        number = len(requests)
+        if case == "independent":
+            chosen = earlier if query.frame_points[0][1] == 0 else current
+        else:
+            chosen = earlier if number == 1 else current
+        if case == "conflict" and number == 4:
+            return content.ReferenceSourceSnapshot("different-binding", "2" * 64, (chosen,))
+        return content.ReferenceSourceSnapshot(
+            "original" if number <= 2 else "current", "1" * 64, (chosen,)
+        )
+
+    def model(request):
+        frame_ids = {
+            row.covered_fields[1]: row.evidence_id
+            for row in request.evidence
+            if row.kind == "frame"
+        }
+        response = _model(request)
+        response["findings"].extend(
+            {"aspect": "scene", "text": text, "refs": [frame_ids[slot]]}
+            for text, slot in (
+                ("这里是 AI 示意，并非实拍。", "opening"),
+                ("这里是 AI 示意，并非实拍", "middle" if case == "independent" else "opening"),
+            )
+        )
+        return response
+
+    result = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work={work: media},
+        model=model,
+        load_source_receipts=source,
+    )
+    (item,) = result.works
+    report = content.DiagnosisReferenceWork.model_validate(item.work.model_dump(mode="json"))
+    refs = report.evidenceRefs
+    bindings = result.private_source_checks()
+    grants = [grant.evidence.evidenceId for grant in result.grants()]
+    assert len(requests) == 4 and len(grants) == len(set(grants))
+    assert set(refs) <= set(grants) and len(refs) == len(set(refs))
+    assert [ref for ref in refs if ref in bindings] == list(bindings)
+    for finding in (
+        *report.findings,
+        *report.hooks,
+        *report.structure,
+        *report.adaptable,
+        *report.avoid,
+    ):
+        assert set(finding.evidenceRefs) <= set(refs)
+    for ref, proof in bindings.items():
+        assert set(proof.evidence.input_refs) <= set(result.private_frame_bindings())
+        assert any(ref in finding.evidenceRefs for finding in report.findings)
+    assert result.action_reference_refs([work])
+    claims = [finding for finding in report.findings if "AI 示意" in finding.text]
+    if case == "conflict":
+        assert not bindings and not claims
+        assert "REFERENCE_SOURCE_PROVENANCE_CONFLICT" in result.missing_reasons
+    else:
+        assert len(bindings) == (1 if case == "converge" else 2)
+        assert len(claims) == 2 and {finding.evidenceRefs[-1] for finding in claims} == set(
+            bindings
+        )
+
+
+@pytest.mark.parametrize("case", ["healthy", "deleted", "no-independent-visual"])
+def test_delivery_advice_uses_only_an_independent_verified_frame_after_audio_loss(
+    storage, videos, monkeypatch, case
+):
+    discovery = _discovery(count=2)
+    first, second = [_id(row) for row in reversed(discovery.collection.works)]
+    media = _sources(discovery, SCOPE, storage, videos["talking"])
+    put = storage.put_object
+    audio = []
+    retired = set()
+
+    def capture(key, data, *, content_type):
+        obj = put(key, data, content_type=content_type)
+        if content_type == "audio/mp4":
+            audio.append(obj.key)
+        return obj
+
+    def model(request):
+        opening = next(row for row in request.evidence if "opening" in row.covered_fields)
+        if opening.work_id == second:
+            if case != "healthy":
+                storage.delete_object(audio[0])
+            return _model(request)
+        transcript = next(row for row in request.evidence if row.kind == "asr")
+        retired.update([transcript.evidence_id, transcript.derived_from])
+        findings = [
+            {
+                "aspect": "scene",
+                "text": "观察到画面切换。",
+                "refs": [opening.evidence_id, transcript.evidence_id],
+            }
+        ]
+        if case != "no-independent-visual":
+            findings.append(
+                {
+                    "aspect": "visual_hook",
+                    "text": "开头先展示一块红色背景。",
+                    "refs": [opening.evidence_id],
+                }
+            )
+        return {"confidence": "high", "conflict": False, "findings": findings}
+
+    monkeypatch.setattr(storage, "put_object", capture)
+    batch = content.analyze_reference_works(
+        discovery, scope=SCOPE, storage=storage, media_by_work=media, model=model, transcribe=_asr
+    )
+    item = next(row for row in batch.works if row.id == first)
+    action_refs = batch.action_reference_refs([first])
+    assert batch.spend.asr_calls == batch.spend.model_calls == 2
+    if case == "healthy":
+        assert item.work is not None and action_refs
+        assert retired & set(item.work.adaptable[0].evidenceRefs)
+        return
+    assert retired.isdisjoint(row.evidence.evidenceId for row in batch.grants())
+    assert retired.isdisjoint(batch.private_asr_parents()) and retired.isdisjoint(
+        batch.private_audio_bindings()
+    )
+    if case == "no-independent-visual":
+        assert item.work is None and not action_refs and batch.phase[1] == 1
+        assert "REFERENCE_ACTION_BASIS_UNAVAILABLE" in item.missing_reasons
+        return
+    assert batch.phase[1] == 2 and item.work is not None
+    (ref,) = action_refs
+    assert ref == item.frames[0].evidence_id and ref in batch.private_frame_bindings()
+    assert (
+        item.work.hooks[0].evidenceRefs
+        == item.work.adaptable[0].evidenceRefs
+        == item.work.avoid[0].evidenceRefs
+        == [ref]
+    )
+    (recommended,) = [finding for finding in item.work.findings if finding.kind == "inferred"]
+    assert recommended.evidenceRefs == [item.raw.evidence.evidence_id, ref]
+    assert "开场画面" in recommended.text
+
+
 @pytest.mark.pg
 def test_r07_m1_publication_action_refs_http_and_private_evidence(
     client,
@@ -1412,17 +1572,74 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     collection = replace(public.collection, works=(*public.collection.works[:-1], private))
     discovery = BenchmarkDiscovery(collection, screen_benchmark_candidates(collection))
     sources = _sources(discovery, scope, storage, videos["talking"])
+    rebound_work, trigger = [_id(row) for row in collection.works[-2:-4:-1]]
+    rebound_media = replace(
+        sources[rebound_work],
+        authorization_id="pg-grant",
+        authorization_version="v1",
+        original_version="asset-v1",
+    )
+    sources[rebound_work] = rebound_media
+    old_receipt = content.ReferenceSourceReceipt(
+        "pg-old-ai", rebound_media.original, "pg-grant", "asset-v1", "ai", "v1", whole_asset=True
+    )
+    current_receipt = replace(old_receipt, receipt_id="pg-current-ai")
+    source_queries = []
+    parent_key = None
+
+    def load_sources(query):
+        assert query.actor_id == lease.actor_id and query.original == rebound_media.original
+        source_queries.append(query)
+        receipt = old_receipt if len(source_queries) == 1 else current_receipt
+        return content.ReferenceSourceSnapshot(receipt.receipt_id, "1" * 64, (receipt,))
+
+    def authorize_inputs(request):
+        nonlocal parent_key
+        if request.original.work_id == rebound_work and request.operation == "visual":
+            (parent,) = request.audio_proofs
+            parent_key = parent.segment.asset_key
+        return True
+
+    def reference_model(request):
+        model_result = _model(request)
+        opening = next(row for row in request.evidence if "opening" in row.covered_fields)
+        if opening.work_id == trigger:
+            assert parent_key is not None
+            storage.delete_object(parent_key)
+        if opening.work_id == rebound_work:
+            transcript = next(row for row in request.evidence if row.kind == "asr")
+            for finding in model_result["findings"]:
+                if finding["aspect"] == "structure":
+                    finding["refs"].append(transcript.evidence_id)
+            model_result["findings"].extend(
+                {"aspect": "scene", "text": text, "refs": [opening.evidence_id]}
+                for text in ("这里是 AI 示意，并非实拍。", "这里是 AI 示意，并非实拍")
+            )
+        return model_result
+
     batch = content.analyze_reference_works(
         discovery,
         scope=scope,
         actor_id=lease.actor_id,
         storage=storage,
         media_by_work=sources,
-        model=_model,
+        model=reference_model,
         transcribe=_asr,
         formats=_formats(discovery, storage, sources),
+        load_source_receipts=load_sources,
+        authorize_call=authorize_inputs,
     )
     assert batch.phase == ("succeeded", 3, 6)
+    (source_ref,) = batch.private_source_checks()
+    assert (
+        len(source_queries) == 4 and batch.private_source_bindings()[source_ref] == current_receipt
+    )
+    rebound_item = next(row for row in batch.works if row.id == rebound_work)
+    assert rebound_item.work is not None and not rebound_item.work.structure
+    assert rebound_item.work.evidenceRefs.count(source_ref) == 1
+    (visual_ref,) = batch.action_reference_refs([rebound_work])
+    assert visual_ref == rebound_item.frames[0].evidence_id
+    assert rebound_item.work.adaptable[0].evidenceRefs == [visual_ref]
     status, processed, target = batch.phase
     with psycopg.connect(route_state) as raw:
         conn = BusinessConnection.postgres(raw)
@@ -1503,7 +1720,12 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     assert payload["report"]["coverage"]["referenceAnalyzed"] == 3
     assert payload["report"]["modules"]["actionCards"]["data"][0]["referenceEvidenceRefs"] == refs
     assert "乡墅造价私有测试标题" not in saved.text and "authorized/" not in saved.text
-    for ref in (*refs, private_evidence.evidence_id, batch.derived_metrics[0].evidence.evidence_id):
+    for ref in (
+        *refs,
+        source_ref,
+        private_evidence.evidence_id,
+        batch.derived_metrics[0].evidence.evidence_id,
+    ):
         url = f"{root}/evidence/{ref}"
         read = client.get(url, headers=actor.sub_headers)
         assert read.status_code == 200, read.text
@@ -1524,6 +1746,8 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
                     "billedCredits": finished.billed_credits,
                     "phase": batch.phase,
                     "verifiedActions": refs,
+                    "reboundSourceRef": source_ref,
+                    "reselectedVisualRef": visual_ref,
                     "delegatedActorVerified": True,
                     "sameWalletOtherActorDenied": True,
                     "privatePoolWithoutSearch": {"accessibleCount": 1, "usableCount": 0},
