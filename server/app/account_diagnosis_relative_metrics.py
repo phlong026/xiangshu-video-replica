@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from .account_diagnosis_scoring import MIN_RELIABLE_SAMPLE, TREND_MATURE_DAYS, _baseline_for
 
-RULE_VERSION = "relative-performance-v1"
+RULE_VERSION = "relative-performance-v2"
 RECENT_DAYS = 30
 EXTENDED_DAYS = 90
 TARGET_PER_SIDE = 3
@@ -60,6 +60,7 @@ class RelativeWork:
     play_definition: str | None = None
     is_paid: bool | None = None
     is_pinned: bool | None = None
+    play_evidence_ref: str | None = None
 
 
 @dataclass(frozen=True, order=True)
@@ -143,6 +144,8 @@ def _deduplicate(
         rows = groups[key]
         values: dict[str, Any] = {}
         for field in fields(RelativeWork):
+            if field.name == "play_evidence_ref":
+                continue
             observations = {getattr(row, field.name) for row in rows} - {None}
             if field.name in ("is_paid", "is_pinned") and True in observations:
                 # 某次采集确认过的投放或置顶仍是排除依据。
@@ -155,6 +158,21 @@ def _deduplicate(
                 break
             values[field.name] = next(iter(observations), None)
         else:
+            # 播放值、分母定义和证据取自同一行。互补的残缺观测没有共同分母。
+            play = min(
+                rows,
+                key=lambda row: (
+                    row.play_count is None,
+                    row.play_definition is None,
+                    row.play_evidence_ref is None,
+                    row.play_evidence_ref or "",
+                ),
+            )
+            values.update(
+                play_count=play.play_count,
+                play_definition=play.play_definition,
+                play_evidence_ref=play.play_evidence_ref if play.play_count is not None else None,
+            )
             result.append(RelativeWork(**values))
     return tuple(result)
 
@@ -187,6 +205,7 @@ def _normalize(work: RelativeWork) -> RelativeWork:
         play_definition=(work.play_definition or "").strip() or None,
         is_paid=work.is_paid if type(work.is_paid) is bool else None,
         is_pinned=work.is_pinned if type(work.is_pinned) is bool else None,
+        play_evidence_ref=(work.play_evidence_ref or "").strip() or None,
     )
 
 
@@ -327,13 +346,17 @@ def _own_cohorts(
 
 def _cohort_priority(
     candidate: tuple[int, list[_Measurement], ComparableMedian],
-) -> tuple[int, int, bool, bool, int, datetime]:
+) -> tuple[bool, int, int, int, bool, int, datetime]:
     window, group, baseline = candidate
+    count = _pair_count(group, baseline)
+    has_plays = baseline.basis.kind == "interactions_per_play"
+    reliable_plays = has_plays and baseline.unavailable_reason is None and count > 0
     return (
-        _pair_count(group, baseline),
+        reliable_plays,
+        -window if reliable_plays else 0,
+        count if reliable_plays or not has_plays else -1,
         -window,
         baseline.unavailable_reason is None,
-        baseline.basis.kind == "interactions_per_play",
         baseline.work_count,
         baseline.newest_published_at,
     )
@@ -346,7 +369,7 @@ def select_own_works(
     canonical_account_id: str,
     as_of: datetime,
 ) -> OwnComparison:
-    """为一个账号的同口径作品选出高低样本，优先用近 30 天补齐目标。"""
+    """优先在可靠播放组内选高低样本，缺少可用播放组时统一使用公开互动。"""
     as_of = _clock(as_of)
     issues: list[WorkIssue] = []
     groups: dict[tuple[str, MetricBasis], list[_Measurement]] = defaultdict(list)

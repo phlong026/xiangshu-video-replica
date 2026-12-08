@@ -108,6 +108,65 @@ def test_play_definitions_do_not_mix_and_public_fallback_is_uniform() -> None:
     assert _ids(result.low) == ["v00", "v01", "v02"]
 
 
+def test_reliable_play_cohort_beats_larger_public_cohort() -> None:
+    plays = [
+        _work(i, i, play_count=10 * i * i, play_definition="valid-plays-v1") for i in range(1, 7)
+    ]
+    partial = _select([*plays[:5], _work(6, 6)])
+    assert partial.baseline is not None
+    assert partial.baseline.basis == MetricBasis("interactions_per_play", "valid-plays-v1")
+    assert partial.baseline.work_count == 5
+    assert partial.baseline.unavailable_reason is None
+    assert partial.baseline.median == pytest.approx(1 / 30)
+    assert partial.window_days == 30
+    assert partial.limitation == "insufficient_comparable_works"
+    assert _ids(partial.high) == ["v01", "v02"]
+    assert _ids(partial.low) == ["v05", "v04"]
+    assert set(_ids(partial.high)).isdisjoint(_ids(partial.low))
+    assert partial.high[0].relative_index == pytest.approx(3)
+    assert [(issue.id.canonical_video_id, issue.reason) for issue in partial.issues] == [
+        ("v06", "missing_play_count"),
+    ]
+
+    full = _select(plays)
+    assert full.baseline is not None and full.baseline.basis == partial.baseline.basis
+    assert full.baseline.work_count == 6 and full.limitation is None
+    assert _ids(full.high) == ["v01", "v02", "v03"]
+    assert _ids(full.low) == ["v06", "v05", "v04"]
+
+
+def test_recent_reliable_play_cohort_does_not_expand_to_fill_pairs() -> None:
+    works = [
+        _work(i, i, days=22 + i, play_count=10 * i * i, play_definition="valid-plays-v1")
+        for i in range(1, 6)
+    ]
+    older = _work(6, 60, days=31, play_count=100, play_definition="valid-plays-v1")
+
+    recent = _select([*works, older])
+    assert recent.window_days == 30
+    assert recent.baseline is not None and recent.baseline.work_count == 5
+    assert recent.limitation == "insufficient_comparable_works"
+    assert _ids(recent.high) == ["v01", "v02"]
+    assert _ids(recent.low) == ["v05", "v04"]
+
+    # 近期不足五条同口径播放时，允许补到 90 天内与其相近的作品。
+    expanded = _select([*works[:4], older, _work(7, 70), _work(8, 80)])
+    assert expanded.window_days == 90
+    assert expanded.baseline is not None
+    assert expanded.baseline.basis == MetricBasis("interactions_per_play", "valid-plays-v1")
+    assert expanded.baseline.work_count == 5
+    assert _ids(expanded.high) == ["v06", "v01"]
+
+
+def test_own_falls_back_to_public_when_play_rates_have_no_spread() -> None:
+    works = [_work(i, i, play_count=i * 10, play_definition="valid-plays-v1") for i in range(1, 7)]
+    result = _select(works)
+    assert result.baseline is not None
+    assert result.baseline.basis == MetricBasis("public_interactions")
+    assert _ids(result.high) == ["v06", "v05", "v04"]
+    assert _ids(result.low) == ["v01", "v02", "v03"]
+
+
 def test_extended_window_can_join_nearby_works_across_day_30() -> None:
     works = [_work(i, i + 10, days=day) for i, day in enumerate((25, 26, 27, 30, 31, 32))]
     works += [_work(6, 10000, days=70), _work(7, 10000, days=90)]
@@ -290,6 +349,89 @@ def _peer(
     platform: str, account: str, video: int, metric: int, **overrides: object
 ) -> RelativeWork:
     return _work(video, metric, id=WorkId(platform, account, f"v{video:02d}"), **overrides)
+
+
+def test_split_play_observations_do_not_add_work_to_own_or_peer_play_cohorts() -> None:
+    definition = "valid-plays-v1"
+    works = [_work(i, i, play_count=10 * i * i, play_definition=definition) for i in range(1, 6)]
+    works += [_work(6, 6, play_count=360), _work(6, 6, play_definition=definition)]
+
+    peers = [
+        replace(
+            work, id=replace(work.id, canonical_account_id=f"peer-{work.id.canonical_video_id}")
+        )
+        for work in works
+    ]
+    result = compare_peer_works(peers, as_of=AS_OF)
+    play, public = result.cohorts
+    assert play.baseline.basis == MetricBasis("interactions_per_play", definition)
+    assert (play.baseline.work_count, play.baseline.account_count) == (5, 5)
+    assert play.baseline.median == pytest.approx(1 / 30)
+    assert _ids(play.works) == ["v01", "v02", "v03", "v04", "v05"]
+    assert play.works[0].relative_index == pytest.approx(3)
+    assert public.baseline.work_count == 6 and public.baseline.median == 3.5
+    assert public.works[0].work.play_count == 360
+    assert public.works[0].work.play_definition is None
+    assert [(issue.id.canonical_video_id, issue.reason) for issue in result.issues] == [
+        ("v06", "unknown_play_definition"),
+    ]
+
+    own = _select(works)
+    assert own.baseline is not None and own.baseline.basis == play.baseline.basis
+    assert own.baseline.work_count == 5 and own.baseline.median == play.baseline.median
+    assert _ids(own.high) == ["v01", "v02"]
+    assert _ids(own.low) == ["v05", "v04"]
+    assert own.high[0].relative_index == play.works[0].relative_index
+    assert own == _select(list(reversed(works)))
+
+
+def test_play_evidence_is_kept_only_with_the_matching_observation() -> None:
+    definition = "valid-plays-v1"
+    works = [
+        _work(i, i - 1, play_count=100, play_definition=definition, play_evidence_ref=f"ev-{i}")
+        for i in range(1, 7)
+    ]
+    # 无证明的完整观测仍可供内部计算，重复行的残缺观测不能替它补证明。
+    works[1] = replace(works[1], play_evidence_ref=None)
+    works += [
+        replace(works[0], play_definition=None, play_evidence_ref="0-incomplete"),
+        replace(works[1], play_count=None, play_evidence_ref="0-definition-only"),
+        replace(works[2], play_evidence_ref="0-identical-observation"),
+        _work(7, 7, play_count=100, play_definition=definition, play_evidence_ref="ev-7"),
+        _work(7, 7, play_count=101, play_definition=definition, play_evidence_ref="ev-7b"),
+        _work(8, 8, play_count=100, play_definition=definition, play_evidence_ref="ev-8"),
+        _work(8, 8, play_count=100, play_definition="starts-v1", play_evidence_ref="ev-8b"),
+        _work(9, 9, play_count=100, play_definition=definition, collect_count=None),
+    ]
+    own = _select(works)
+    assert own.baseline is not None and own.baseline.work_count == 6
+    assert own == _select(list(reversed(works)))
+    observed = {row.work.id.canonical_video_id: row for row in own.high + own.low}
+    assert observed["v01"].metric_value == observed["v01"].relative_index == 0
+    assert observed["v01"].work.play_evidence_ref == "ev-1"
+    assert observed["v02"].work.play_evidence_ref is None
+    assert observed["v03"].work.play_evidence_ref == "0-identical-observation"
+    assert [(issue.id.canonical_video_id, issue.reason) for issue in own.issues] == [
+        ("v07", "conflicting_duplicate"),
+        ("v08", "conflicting_duplicate"),
+        ("v09", "missing_interactions"),
+    ]
+
+    peers = [
+        replace(
+            work, id=replace(work.id, canonical_account_id=f"peer-{work.id.canonical_video_id}")
+        )
+        for work in works
+    ]
+    peer = compare_peer_works(peers, as_of=AS_OF)
+    assert peer == compare_peer_works(reversed(peers), as_of=AS_OF)
+    play, public = peer.cohorts
+    assert play.baseline.work_count == public.baseline.work_count == 6
+    assert play.baseline.median == own.baseline.median
+    for row in play.works:
+        source = observed[row.work.id.canonical_video_id]
+        assert row.work.play_evidence_ref == source.work.play_evidence_ref
+        assert row.relative_index == source.relative_index
 
 
 def test_peer_baseline_gives_each_account_one_weight() -> None:
