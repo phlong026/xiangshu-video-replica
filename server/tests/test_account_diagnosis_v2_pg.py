@@ -519,6 +519,83 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     assert after.wallet == (100, 0) and after.free_grants == [(V1_REPORT_ID,)]
     assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
     assert [row[2] for row in after.snapshots] == [1, 2]
+
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    retry = _submit(client, headers, "frame-text-e1466-recovery")
+    assert retry.status_code == 202, retry.text
+    retry_id, retry_report = (retry.json()[key] for key in ("taskId", "reportId"))
+    recovery_path = f"{V2}/reports/{retry_report}"
+    monkeypatch.setattr(paired, "finish_task", orig_finish)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("自身阶段 checkpoint 落库后中断")
+
+    def no_replay(*args, **kwargs):
+        pytest.fail("已提交自身阶段的换租约恢复不能再次采集、分析或对标")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "discover_benchmarks", interrupt)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1466-before-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(analysis, collect=collect),
+            )
+            == 1
+        )
+    assert client.get(recovery_path, headers=headers).json()["snapshotVersion"] == 1
+    held = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert held.wallet == (92, 8) and held.free_grants == after.free_grants
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
+            (retry_id,),
+        )
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "analyze_own_works", no_replay)
+        fault.setattr(paired, "discover_benchmarks", no_replay)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1466-after-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(analysis, collect=no_replay),
+            )
+            == 1
+        )
+    recovered = client.get(recovery_path, headers=headers).json()
+    recovered_report = recovered["report"]
+    assert recovered["snapshotVersion"] == 2 and recovered_report["analysisStage"] == "own_analysis"
+    assert recovered_report["coverage"]["ownAnalyzed"] == 3
+    recovered_claim = next(
+        row for row in recovered_report["findings"] if row["text"] == quoted_speech
+    )
+    assert recovered_claim["kind"] == "unknown"
+    recovered_comparison = recovered_report["modules"]["ownComparison"]["data"]
+    verified = [
+        finding
+        for work in recovered_comparison["high"] + recovered_comparison["low"]
+        for finding in work["findings"]
+        if finding["text"] == quoted_panel
+    ]
+    assert len(verified) == 2
+    for finding in (recovered_claim, *verified):
+        for ref in finding["evidenceRefs"]:
+            assert (
+                client.get(
+                    f"{recovery_path}/evidence/{ref}",
+                    headers=headers,
+                    params={"snapshotVersion": 2},
+                ).status_code
+                == 200
+            )
+    recovered_task = client.get(f"{V2}/tasks/{retry_id}", headers=headers).json()
+    assert (recovered_task["status"], recovered_task["billedCredits"]) == ("PARTIAL", 0)
+    settled = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert settled.wallet == (100, 0) and settled.free_grants == held.free_grants
+    assert [row[0] for row in settled.ledger] == ["RESERVE", "RELEASE"] * 2
+    assert sorted(row[2] for row in settled.snapshots) == [1, 1, 2, 2]
     print(
         "e1466 "
         + json.dumps(
@@ -545,6 +622,16 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                 "ledger": [row[0] for row in after.ledger],
                 "status": task["status"],
                 "billed": task["billedCredits"],
+                "checkpoint_recovery": {
+                    "snapshot_version": recovered["snapshotVersion"],
+                    "own_analyzed": recovered_report["coverage"]["ownAnalyzed"],
+                    "verified_frame_text_count": len(verified),
+                    "pending_kind": recovered_claim["kind"],
+                    "wallet_held": held.wallet,
+                    "wallet_settled": settled.wallet,
+                    "ledger": [row[0] for row in settled.ledger],
+                    "billed": recovered_task["billedCredits"],
+                },
             },
             ensure_ascii=False,
             sort_keys=True,
