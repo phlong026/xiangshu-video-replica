@@ -202,6 +202,7 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     from test_account_diagnosis_paired_pg import _prepare_fixture
 
     from app import account_diagnosis_paired_worker as paired
+    from app.account_diagnosis_contract import _reference_holders
     from app.account_diagnosis_media_analysis import Evidence, analyze_work
     from app.asr import TranscriptResult
 
@@ -330,6 +331,8 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                     text = next((item for item in candidates if item.text == quoted_panel), None)
                     if text is not None:
                         selected.append(text)
+                    if work.canonical_video_id == "own-1":
+                        selected.extend(item for item in candidates if item.text == quoted_speech)
                     rejected_supports.update(
                         case
                         for case in ("original", "frame", "time", "work", "account", "scope")
@@ -386,6 +389,24 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                 "evidence": [row for row in report.report.evidence if row.evidenceId != frame_id]
             }
         )
+        orphan = no_frame.model_copy(deep=True)
+        for holder, _ in _reference_holders(orphan):
+            if frame_id in holder.evidenceRefs:
+                holder.evidenceRefs.remove(frame_id)
+        tampered_text = text_row.model_copy(update={"timeMs": 1201})
+        moved_quote = report.report.model_copy(deep=True)
+        root_quote = next(row for row in moved_quote.findings if row.text == quoted_speech)
+        comparison = moved_quote.modules.ownComparison.data
+        assert comparison is not None
+        nested = next(
+            finding
+            for work in (*comparison.high, *comparison.low)
+            if work.canonicalVideoId == "own-1"
+            for finding in work.findings
+            if finding.text == root_quote.text
+        )
+        assert root_quote.evidenceRefs != nested.evidenceRefs
+        root_quote.evidenceRefs = nested.evidenceRefs
 
         def tamper(changes):
             return report.report.model_copy(
@@ -401,6 +422,11 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
             replace(row, owner_id="other-wallet") if row.evidence == text_row else row
             for row in report.grants
         )
+        lineage_errors = {
+            "drop-source-frame": "自身媒体证明的原证据",
+            "document-and-grant-time": "自身媒体证明的原证据",
+            "pending-other-work": "待核原话及音轨引用",
+        }
         for case, document, grants in (
             ("duplicate-public-id", duplicate, report.grants),
             (
@@ -408,6 +434,20 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                 no_frame,
                 tuple(row for row in report.grants if row.evidence.evidenceId != frame_id),
             ),
+            (
+                "drop-source-frame",
+                orphan,
+                tuple(row for row in report.grants if row.evidence.evidenceId != frame_id),
+            ),
+            (
+                "document-and-grant-time",
+                tamper({"timeMs": 1201}),
+                tuple(
+                    replace(row, evidence=tampered_text) if row.evidence == text_row else row
+                    for row in report.grants
+                ),
+            ),
+            ("pending-other-work", moved_quote, report.grants),
             ("wrong-public-time", tamper({"timeMs": 1300}), report.grants),
             ("wrong-public-work", tamper({"canonicalVideoId": "foreign-video"}), report.grants),
             (
@@ -417,7 +457,9 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
             ),
             ("wrong-wallet-grant", report.report, wrong_grant),
         ):
-            with pytest.raises(ValueError):
+            if case in lineage_errors:
+                document = validate_report_document(document.model_dump(mode="json"))
+            with pytest.raises(ValueError, match=lineage_errors.get(case)):
                 orig_finish(conn, report=prepare_report_snapshot(document, grants), **kwargs)
             assert client.get(report_path, headers=headers).json() == basic
             assert diagnosis_effects(route_state, actors.wallet_owner_id) == before
@@ -439,6 +481,9 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     assert blocked == [
         "duplicate-public-id",
         "missing-frame",
+        "drop-source-frame",
+        "document-and-grant-time",
+        "pending-other-work",
         "wrong-public-time",
         "wrong-public-work",
         "wrong-public-author",
@@ -521,6 +566,16 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     assert [row[2] for row in after.snapshots] == [1, 2]
 
     actors.set_sub_scope(client, ["account_diagnosis"])
+    # 历史快照可能在引入独立证明前已公开，读取不回验旧阶段材料。
+    with psycopg.connect(route_state) as raw:
+        removed = raw.execute(
+            "UPDATE account_diagnosis_job_phases SET checkpoint=checkpoint - 'ownMediaEvidence' "
+            "WHERE task_id=%s AND position=%s AND checkpoint ? 'ownMediaEvidence'",
+            (task_id, PHASES.index("own_analysis")),
+        )
+        assert removed.rowcount == 1
+    assert client.get(report_path, headers=headers).json() == root
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
     retry = _submit(client, headers, "frame-text-e1466-recovery")
     assert retry.status_code == 202, retry.text
     retry_id, retry_report = (retry.json()[key] for key in ("taskId", "reportId"))
@@ -637,6 +692,125 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
             sort_keys=True,
         )
     )
+
+
+def test_v2_recovers_committed_pending_speech_without_completed_own_work(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos
+):
+    from test_account_diagnosis_paired_pg import _prepare_fixture
+
+    from app import account_diagnosis_paired_worker as paired
+    from app.asr import TranscriptResult
+
+    actor = diagnosis_principals
+    actor.set_sub_scope(client, ["account_diagnosis"])
+    headers = actor.sub_headers
+    worker, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    speech_bytes = videos["talking"]
+    audio_source = storage.put_object("pending/voice.mp4", speech_bytes, content_type="video/mp4")
+    speech = "口播声称这里曾有人入住。"
+
+    def collect(scope, actor_id, as_of):
+        inputs = worker.collect(scope, actor_id, as_of)
+        return replace(
+            inputs,
+            media={
+                work: replace(media, storage_uri=audio_source.uri, sha256=audio_source.sha256)
+                for work, media in inputs.media.items()
+            },
+            model=lambda request: {
+                "confidence": "high",
+                "conflict": False,
+                "findings": [
+                    item.model_dump(include={"aspect", "text", "refs", "claim"}, exclude_none=True)
+                    for item in request.candidates
+                    if item.kind == "unknown"
+                ],
+            },
+            transcribe=lambda _, seconds: TranscriptResult(speech, seconds, "zh"),
+        )
+
+    requested = _submit(client, headers, "e1622-pending-only")
+    assert requested.status_code == 202, requested.text
+    task_id, report_id = (requested.json()[key] for key in ("taskId", "reportId"))
+    report_path = f"{V2}/reports/{report_id}"
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("纯待核自身阶段已经落库")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "discover_benchmarks", interrupt)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1622-pending-before-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(worker, collect=collect),
+            )
+            == 1
+        )
+
+    held = diagnosis_effects(route_state, actor.wallet_owner_id)
+    assert client.get(report_path, headers=headers).json()["snapshotVersion"] == 1
+    assert held.wallet == (92, 8) and [row[0] for row in held.ledger] == ["RESERVE"]
+    with psycopg.connect(route_state) as raw:
+        status, processed, checkpoint = raw.execute(
+            "SELECT status, processed, checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            (task_id, PHASES.index("own_analysis")),
+        ).fetchone()
+        assert (status, processed) == ("failed", 0) and "ownMetricEvidence" not in checkpoint
+        proof = checkpoint["ownMediaEvidence"]
+        assert not proof["frameText"] and proof["pendingSpeech"]
+        assert {entry["placement"] for entry in proof["pendingSpeech"]} == {"top"}
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
+            (task_id,),
+        )
+
+    def no_replay(*args, **kwargs):
+        pytest.fail("恢复已提交的纯待核阶段不得重新采集、转写或对标")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "analyze_own_works", no_replay)
+        fault.setattr(paired, "discover_benchmarks", no_replay)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1622-pending-after-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(worker, collect=no_replay),
+            )
+            == 1
+        )
+    restored = client.get(report_path, headers=headers).json()
+    assert restored["snapshotVersion"] == 2
+    document = restored["report"]
+    assert document["coverage"]["ownAnalyzed"] == 0
+    assert document["ownPerformanceProvenance"] is None
+    assert document["modules"]["ownComparison"]["data"] is None
+    quotes = [row for row in document["findings"] if speech in row["text"]]
+    assert len(quotes) == len(proof["pendingSpeech"])
+    for quote in quotes:
+        assert quote["kind"] == "unknown"
+        entries = []
+        for ref in quote["evidenceRefs"]:
+            response = client.get(
+                f"{report_path}/evidence/{ref}?snapshotVersion=2", headers=headers
+            )
+            assert response.status_code == 200
+            entries.append(response.json()["evidence"])
+        assert len({entry["canonicalVideoId"] for entry in entries}) == 1
+        assert {name for entry in entries for name in entry["coveredFields"]} == {
+            "transcript",
+            "audio",
+        }
+    task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    after = diagnosis_effects(route_state, actor.wallet_owner_id)
+    assert after.wallet == (100, 0) and after.free_grants == held.free_grants
+    assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
+    print("e1622 pure pending: failed/0 own phase, same-work audio and ASR v2, PARTIAL zero debit")
 
 
 def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
