@@ -45,7 +45,7 @@ from app.account_diagnosis_job import (
     record_phase,
 )
 from app.account_diagnosis_media_analysis import AuthorizedMedia, EvidenceScope, analyze_work
-from app.account_diagnosis_profile import Topic, WorkFormat
+from app.account_diagnosis_profile import ProfileWork, Topic, WorkFormat, WorkObservation
 from app.account_diagnosis_relative_metrics import WorkId
 from app.asr import TranscriptResult
 from app.db_portable import BusinessConnection
@@ -744,6 +744,295 @@ def test_backfill_only_spends_approved_attempts_including_provider_failures(
     else:
         assert "REFERENCE_ANALYSIS_BUDGET_EXHAUSTED" in result.missing_reasons
         assert "REFERENCE_SAMPLE_INSUFFICIENT" in result.missing_reasons
+
+
+@pytest.mark.parametrize("change", ["delete-original", "same-bytes-new-locator"])
+def test_delivery_excludes_changed_selected_asset_and_uses_remaining_budget(
+    storage, videos, change
+):
+    discovery = _discovery()
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    formats = _formats(discovery, storage, sources)
+    first, second = [_id(row) for row in discovery.collection.works[-1:-3:-1]]
+    abandoned = set()
+
+    def model(request):
+        work = request.evidence[0].work_id
+        if work == first:
+            abandoned.update(row.evidence_id for row in request.evidence)
+        if work == second:
+            if change == "delete-original":
+                storage.delete_object(f"authorized/{first.canonical_video_id}/video")
+            else:
+                asset = storage.put_object(
+                    "replacement/same.mp4", videos["talking"], content_type="video/mp4"
+                )
+                sources[first] = replace(
+                    sources[first], original=replace(sources[first].original, storage_uri=asset.uri)
+                )
+        return _model(request)
+
+    result = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        formats=formats,
+        model=model,
+        transcribe=_asr,
+        analysis_attempt_limit=7,
+    )
+    (dropped,) = [item for item in result.works if item.id == first]
+    assert dropped.delivery_excluded and dropped.work is None
+    assert not (dropped.frames or dropped.media or dropped.cover or dropped.frame_proofs)
+    assert result.phase == ("succeeded", 6, 6) and result.spend.attempted == 7
+    assert dropped.raw.evidence.evidence_id not in result.provenance_checkpoint()["works"]
+    assert dropped.raw.evidence.evidence_id in result.provenance_checkpoint()["deliveryRejections"]
+    assert abandoned.isdisjoint(result.private_frame_bindings())
+    assert abandoned.isdisjoint(row.evidence.evidenceId for row in result.grants())
+    assert not result.action_reference_refs([first])
+    relative = [entry for entry in result.derived_metrics if entry.baseline]
+    assert all(entry.baseline.work_count == 6 for entry in relative)
+    assert all(abandoned.isdisjoint(entry.evidence.input_refs) for entry in relative)
+
+
+@pytest.mark.parametrize("outcome", ["healthy", "deny-review", "cover-revoked", "png-changed"])
+def test_per_call_authority_gets_actual_actor_and_bound_payload(storage, videos, outcome):
+    actor = "fixture-actual-r07-actor"
+    discovery = _discovery(replace(SCOPE, owner_id=actor), count=1)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    (work,) = sources
+    media = replace(
+        sources[work],
+        authorization_id="video-grant",
+        authorization_version="permit-1",
+        original_version="original-1",
+        cover_authorization_id="cover-grant",
+        cover_authorization_version="permit-2",
+        cover_version="cover-1",
+    )
+    timeline = []
+    permissions = {media.original, media.cover}
+    checks = []
+
+    def authorize(call):
+        assert call.actor_id == actor and call.original.scope == SCOPE
+        assert call.authorization_id == "video-grant" and call.authorization_version == "permit-1"
+        assert call.original_version == "original-1"
+        checks.append(call)
+        if call.operation == "asr":
+            assert len(call.audio_sha256) == 64 and call.audio_duration_s > 0 and not call.evidence
+            assert call.cover is None
+        else:
+            assert call.cover == media.cover and call.cover_authorization_id == "cover-grant"
+            assert (
+                call.cover_version == "cover-1" and call.cover_authorization_version == "permit-2"
+            )
+            assert len(call.frame_proofs) == 3 and call.frame_proofs[0].pts == 0
+            assert {row.frame.content_sha256 for row in call.frame_proofs} <= {
+                row.content_sha256 for row in call.evidence
+            }
+        return not (call.operation == "review" and outcome == "deny-review")
+
+    def asr(data, seconds):
+        timeline.append("asr")
+        assert checks[-1].audio_sha256 == hashlib.sha256(data).hexdigest()
+        if outcome == "cover-revoked":
+            permissions.remove(media.cover)
+        return _asr(data, seconds)
+
+    def model(request):
+        timeline.append("review" if request.review else "visual")
+        if outcome == "png-changed":
+            frame = checks[-1].frame_proofs[0].frame
+            storage.put_object(frame.asset_key, b"replaced", content_type="image/png")
+        return {**_model(request), "conflict": not request.review}
+
+    result = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        actor_id=actor,
+        storage=storage,
+        media_by_work={work: media},
+        model=model,
+        transcribe=asr,
+        authorize_media=permissions.__contains__,
+        authorize_call=authorize,
+    )
+    assert (
+        timeline
+        == {
+            "healthy": ["asr", "visual", "review"],
+            "deny-review": ["asr", "visual"],
+            "cover-revoked": ["asr"],
+            "png-changed": ["asr", "visual"],
+        }[outcome]
+    )
+    assert result.spend.asr_calls == 1 and result.spend.model_calls == len(timeline) - 1
+    if outcome == "healthy":
+        assert result.phase[1] == 1 and result.action_reference_refs([work])
+    else:
+        assert result.phase[1] == 0 and not result.action_reference_refs([work])
+        assert not result.trusted_evidence and not result.private_frame_bindings()
+    if sample := os.getenv("AD07_REREVIEW_CALLS"):
+        Path(sample, f"calls-{outcome}.json").write_text(
+            json.dumps(
+                {
+                    "authorityChecks": [
+                        {
+                            "operation": call.operation,
+                            "actorId": call.actor_id,
+                            "originalSha256": call.original.sha256,
+                            "originalVersion": call.original_version,
+                            "authorizationId": call.authorization_id,
+                            "authorizationVersion": call.authorization_version,
+                            "coverSha256": call.cover.sha256 if call.cover else None,
+                            "coverAuthorizationId": call.cover_authorization_id,
+                            "audioSha256": call.audio_sha256,
+                            "audioDurationSeconds": call.audio_duration_s,
+                            "frames": [
+                                {
+                                    "ref": proof.frame.evidence_id,
+                                    "pngSha256": proof.frame.content_sha256,
+                                    "pts": proof.pts,
+                                    "timeBase": proof.time_base,
+                                }
+                                for proof in call.frame_proofs
+                            ],
+                            "actuallyInvoked": call.operation in timeline,
+                        }
+                        for call in checks
+                    ],
+                    "actualCalls": timeline,
+                    "spend": result.provenance_checkpoint()["spend"],
+                    "phase": result.phase,
+                    "missing": result.missing_reasons,
+                    "deliveryRejections": result.provenance_checkpoint()["deliveryRejections"],
+                    "workRefs": [
+                        item.raw.evidence.evidence_id
+                        for item in result.works
+                        if item.work is not None
+                    ],
+                    "actionRefs": result.action_reference_refs([work]),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+
+@pytest.mark.parametrize(
+    "form", ["whole", "segment", "cross-segment", "old-version", "unverified", "overlap"]
+)
+def test_source_receipts_use_exact_asset_permission_and_frame_span(storage, videos, form):
+    discovery = _discovery(count=1)
+    work = _id(discovery.collection.works[0])
+    source = _sources(discovery, SCOPE, storage, videos["talking"])[work]
+    profile = ProfileWork(
+        work.canonical_video_id,
+        None,
+        (WorkObservation("media_provenance", "old-ai-profile", format=WorkFormat.AI_VISUAL),),
+    )
+    receipt = content.ReferenceSourceReceipt(
+        "fixture-ai-receipt",
+        source.original,
+        "media-grant",
+        "asset-1",
+        "ai",
+        "permit-1",
+        whole_asset=form not in {"segment", "cross-segment"},
+        start_pts=0 if form in {"segment", "cross-segment"} else None,
+        end_pts=10240 if form in {"segment", "cross-segment"} else None,
+        time_base="1/10240" if form in {"segment", "cross-segment"} else None,
+    )
+    receipts = (receipt,)
+    if form == "overlap":
+        receipts += (replace(receipt, receipt_id="fixture-real-receipt", kind="real"),)
+    media = replace(
+        source,
+        profile=profile,
+        authorization_id="media-grant",
+        authorization_version="permit-1",
+        original_version="asset-2" if form == "old-version" else "asset-1",
+        source_receipts=receipts,
+    )
+
+    def model(request):
+        refs = [row.evidence_id for row in request.evidence if "opening" in row.covered_fields]
+        if form == "cross-segment":
+            refs += [row.evidence_id for row in request.evidence if "middle" in row.covered_fields]
+        return {
+            "confidence": "high",
+            "conflict": False,
+            "findings": [
+                {"aspect": "scene", "text": "这里是 AI 示意，并非实拍。", "refs": refs},
+            ],
+        }
+
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work={work: media},
+        model=model,
+        authorize_media=lambda asset: asset in {media.original, media.cover},
+        validate_source_receipt=lambda source: form != "unverified" and source in receipts,
+    )
+    if form in {"whole", "segment"}:
+        (item,) = batch.works
+        (observed,) = [row for row in item.work.findings if "AI 示意" in row.text]
+        assert (
+            observed.kind == "confirmed" and observed.evidenceRefs[0] == item.frames[0].evidence_id
+        )
+        assert batch.private_source_bindings()[observed.evidenceRefs[1]] == receipt
+    else:
+        assert batch.phase[1] == 0 and not batch.private_source_bindings()
+    assert not batch.action_reference_refs([work])
+
+
+@pytest.mark.parametrize(
+    "description, observed",
+    [
+        ("开头是红色背景，中段变为绿色背景。", True),
+        ("开场背景为红色，到了中段变成绿色。", True),
+        ("开场背景为绿色，到了中段变成红色。", False),
+        ("开头是红色背景，中段变为绿色背景，梁可以拆除。", False),
+    ],
+)
+def test_natural_color_transition_requires_real_frames_and_no_claim(
+    storage, videos, description, observed
+):
+    discovery = _discovery(count=1)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+
+    def model(request):
+        frames = {
+            row.covered_fields[1]: row.evidence_id
+            for row in request.evidence
+            if row.kind == "frame"
+        }
+        return {
+            "confidence": "high",
+            "conflict": False,
+            "findings": [
+                {
+                    "aspect": "scene",
+                    "text": description,
+                    "refs": [frames["opening"], frames["middle"]],
+                }
+            ],
+        }
+
+    batch = content.analyze_reference_works(
+        discovery, scope=SCOPE, storage=storage, media_by_work=sources, model=model
+    )
+    assert (batch.phase[1] == 1) == observed
+    assert bool(batch.action_reference_refs(tuple(sources))) == observed
+    if observed:
+        (item,) = batch.module.data
+        (finding,) = [row for row in item.findings if row.text == description]
+        assert finding.kind == "observed" and len(finding.evidenceRefs) == 2
 
 
 @pytest.mark.pg

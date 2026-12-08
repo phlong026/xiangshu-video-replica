@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import tempfile
@@ -13,6 +14,8 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Literal
+
+from PIL import Image
 
 from app.account_diagnosis_benchmark import (
     BenchmarkCandidate,
@@ -48,12 +51,13 @@ from app.account_diagnosis_media_analysis import (
     PerformanceObservation,
     Transcribe,
     WorkAnalysis,
+    _read_picture,
     _source_bytes,
     analyze_work,
 )
 from app.account_diagnosis_profile import ProfileWork, WorkFormat
 from app.account_diagnosis_relative_metrics import ComparableMedian, MetricBasis, WorkId
-from app.asr import TranscriptResult
+from app.asr import AsrProviderError, TranscriptResult
 from app.external_calls import redact_text
 from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
 from app.storage import StorageAdapter, StorageBackendUnavailable
@@ -108,9 +112,51 @@ _OBSERVATION_PATTERNS = {
     "cover": r"封面(?:使用|采用|包含)(?:留白|单色背景|对比色|局部特写|近景|远景)",
     "scene": rf"(?:观察到|出现|发生)画面切换|(?:开场|开头)画面(?:左侧|右侧|中间)出现{_COLOR}色块",
 }
-_REVIEW_MEDIA_ERRORS = (*_READ_ERRORS, MediaToolUnavailable, MediaToolFailed, MediaValidationFailed)
+_REVIEW_MEDIA_ERRORS = (
+    *_READ_ERRORS,
+    MediaToolUnavailable,
+    MediaToolFailed,
+    MediaValidationFailed,
+    Image.DecompressionBombError,
+)
 
 type MediaAuthorization = Callable[[AuthorizedMedia], bool]
+
+
+@dataclass(frozen=True)
+class ReferenceCallInput:
+    operation: Literal["asr", "visual", "review"]
+    actor_id: str
+    original: AuthorizedMedia
+    authorization_id: str | None
+    cover: AuthorizedMedia | None = None
+    cover_authorization_id: str | None = None
+    evidence: tuple[Evidence, ...] = ()
+    frame_proofs: tuple[VerifiedReferenceFrame, ...] = ()
+    audio_sha256: str | None = None
+    audio_duration_s: float | None = None
+    original_version: str | None = None
+    authorization_version: str | None = None
+    cover_version: str | None = None
+    cover_authorization_version: str | None = None
+
+
+@dataclass(frozen=True)
+class ReferenceSourceReceipt:
+    receipt_id: str
+    original: AuthorizedMedia
+    authorization_id: str
+    source_version: str
+    kind: Literal["ai", "render", "real", "mixed", "unknown"]
+    authorization_version: str
+    whole_asset: bool = False
+    start_pts: int | None = None
+    end_pts: int | None = None
+    time_base: str | None = None
+
+
+type CallAuthorization = Callable[[ReferenceCallInput], bool]
+type SourceAuthorization = Callable[[ReferenceSourceReceipt], bool]
 
 
 @dataclass(frozen=True)
@@ -121,6 +167,12 @@ class ReferenceMedia:
     # 采集端须单独核准送分析的素材；公开作品链接不代表原件可送分析。
     analysis_allowed: bool = False
     authorization_id: str | None = None
+    cover_authorization_id: str | None = None
+    original_version: str | None = None
+    authorization_version: str | None = None
+    cover_version: str | None = None
+    cover_authorization_version: str | None = None
+    source_receipts: tuple[ReferenceSourceReceipt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -144,6 +196,8 @@ class VerifiedReferenceFrame:
     pts: int
     time_base: str
     authorization_id: str | None = None
+    original_version: str | None = None
+    authorization_version: str | None = None
     role: Literal["peer_reference_frame"] = "peer_reference_frame"
 
 
@@ -168,6 +222,9 @@ class ReferenceWork:
     missing_reasons: tuple[str, ...]
     reviewed: bool = False
     frame_proofs: tuple[VerifiedReferenceFrame, ...] = ()
+    source_proofs: tuple[tuple[Evidence, ReferenceSourceReceipt], ...] = ()
+    delivery_excluded: bool = False
+    asset_versions: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -215,6 +272,11 @@ class ReferenceAnalysis:
         return {
             "spend": asdict(self.spend) if self.spend else None,
             "comparisonRejections": dict(self.comparison_rejections),
+            "deliveryRejections": {
+                item.raw.evidence.evidence_id: list(item.missing_reasons)
+                for item in self.works
+                if item.delivery_excluded
+            },
             "works": {
                 item.raw.evidence.evidence_id: {
                     "source": item.origin.value,
@@ -227,6 +289,7 @@ class ReferenceAnalysis:
                     "reviewed": item.reviewed,
                 }
                 for item in self.works
+                if not item.delivery_excluded
             },
             "rawObservations": {
                 item.evidence.evidence_id: {
@@ -275,6 +338,8 @@ class ReferenceAnalysis:
                 "canonicalVideoId": row.work_id.canonical_video_id,
                 "sourceObservationId": proof.source_observation_id,
                 "authorizationId": proof.authorization_id,
+                "originalVersion": proof.original_version,
+                "authorizationVersion": proof.authorization_version,
                 "originalAssetId": proof.original.storage_uri,
                 "frameAssetId": row.asset_key,
                 "originalSha256": proof.original.sha256,
@@ -288,6 +353,12 @@ class ReferenceAnalysis:
             for proof in self.frame_proofs
             for row in (proof.frame,)
             if row.evidence_id in presented or row.evidence_id in baseline
+        }
+
+    def private_source_bindings(self) -> dict[str, ReferenceSourceReceipt]:
+        """已发表来源说明对应的私有来源收据，不暴露授权资产定位。"""
+        return {
+            row.evidence_id: receipt for item in self.works for row, receipt in item.source_proofs
         }
 
     def grants(self) -> tuple[DiagnosisEvidenceGrant, ...]:
@@ -512,6 +583,8 @@ def _verified_frame_payloads(
     storage: StorageAdapter,
     authorize_media: MediaAuthorization | None,
     authorization_id: str | None,
+    original_version: str | None = None,
+    authorization_version: str | None = None,
 ) -> tuple[tuple[tuple[VerifiedReferenceFrame, bytes], ...], str | None]:
     if (
         not _asset_matches(original, original.work_id, scope)
@@ -566,6 +639,8 @@ def _verified_frame_payloads(
                     pts,
                     time_base,
                     authorization_id,
+                    original_version,
+                    authorization_version,
                 ),
                 stored,
             )
@@ -582,6 +657,8 @@ def verify_reference_frame(
     source_observation_id: str,
     authorize_media: MediaAuthorization | None = None,
     authorization_id: str | None = None,
+    original_version: str | None = None,
+    authorization_version: str | None = None,
 ) -> VerifiedReferenceFrame:
     """从当前报告授权原件验证已采集的同行原帧，期间不重建存储对象。"""
     rows, reason = _verified_frame_payloads(
@@ -592,6 +669,8 @@ def verify_reference_frame(
         storage=storage,
         authorize_media=authorize_media,
         authorization_id=authorization_id,
+        original_version=original_version,
+        authorization_version=authorization_version,
     )
     if not rows:
         raise ValueError(reason)
@@ -614,6 +693,8 @@ def read_verified_reference_frame(
         storage=storage,
         authorize_media=authorize_media,
         authorization_id=proof.authorization_id,
+        original_version=proof.original_version,
+        authorization_version=proof.authorization_version,
     )
     if not rows or rows[0][0] != proof:
         raise ValueError(reason or "REFERENCE_FORMAT_BINDING_INVALID")
@@ -756,11 +837,14 @@ def _observations(
     findings: Sequence[Finding],
     media: tuple[Evidence, ...],
     duration: int | None,
-    provenance: Evidence | None,
-) -> tuple[list[Finding], bool]:
+    payloads: tuple[tuple[VerifiedReferenceFrame, bytes], ...],
+    source_receipts: tuple[ReferenceSourceReceipt, ...],
+) -> tuple[list[Finding], bool, dict[str, tuple[Evidence, ReferenceSourceReceipt]]]:
     by_ref = {row.evidence_id: row for row in media}
+    frame_payloads = {proof.frame.evidence_id: (proof, data) for proof, data in payloads}
     frame_ids = tuple(row.evidence_id for row in media if row.kind == "frame")
     accepted = []
+    used_sources: dict[str, tuple[Evidence, ReferenceSourceReceipt]] = {}
     refused = False
     for item in findings:
         if item.aspect in {"avoid", "transferable", "title"}:
@@ -783,19 +867,24 @@ def _observations(
                 refused = True
                 continue
         text = item.text.rstrip("。！.! ")
-        if (
-            item.aspect == "scene"
-            and provenance is not None
-            and any(row.kind == "frame" for row in rows)
-        ):
-            description = (
-                _AI_DESCRIPTION if "ai" in provenance.covered_fields else _RENDER_DESCRIPTION
+        if item.aspect == "scene" and text in {_AI_DESCRIPTION, _RENDER_DESCRIPTION}:
+            proofs = [frame_payloads[ref][0] for ref in item.refs if ref in frame_payloads]
+            kind = "ai" if text == _AI_DESCRIPTION else "render"
+            receipt = (
+                _source_for_frames(kind, proofs, source_receipts)
+                if len(proofs) == len(item.refs)
+                else None
             )
-            if text == description:
-                accepted.append(
-                    item.model_copy(update={"refs": (*item.refs, provenance.evidence_id)})
-                )
+            if receipt is None:
+                refused = True
                 continue
+            provenance = _provenance_evidence(receipt)
+            used_sources[provenance.evidence_id] = (provenance, receipt)
+            accepted.append(item.model_copy(update={"refs": (*item.refs, provenance.evidence_id)}))
+            continue
+        if item.aspect == "scene" and _color_transition(text, item.refs, frame_payloads):
+            accepted.append(item)
+            continue
         if not re.fullmatch(_OBSERVATION_PATTERNS.get(item.aspect, r"(?!)"), text):
             refused = True
             continue
@@ -823,39 +912,127 @@ def _observations(
             refused = True
             continue
         accepted.append(item)
-    return accepted, refused
+    return accepted, refused, used_sources
 
 
-def _provenance_evidence(media: ReferenceMedia, profile: ProfileWork | None) -> Evidence | None:
-    # 采集侧的同作品来源标记独立于模型结果，并与已授权原件摘要绑定。
-    original = media.original
-    declared = getattr(original, "provenance", "unknown")
-    ai_refs = tuple(
-        row.evidence_ref
-        for row in (profile.observations if profile else ())
-        if row.source == "media_provenance"
-        and row.format == WorkFormat.AI_VISUAL
-        and row.evidence_ref.strip()
-    )
-    kind = "ai" if ai_refs or declared == "ai" else "render" if declared == "render" else None
-    if kind is None:
+_TRANSITION = re.compile(
+    r"(?:开头|开场|一开始)(?:画面|的)?(?:是|为|呈现|使用|用)([红绿蓝])色(?:的)?背景[，,；;]"
+    r"(?:到了)?(?:中段|中间)(?:画面|的背景|背景)?(?:变为|变成|换成|切换成|转为|呈现|是|为)"
+    r"([红绿蓝])色(?:的)?(?:背景)?"
+    r"|(?:开头|开场)(?:的)?背景(?:是|为)([红绿蓝])色[，,；;]"
+    r"(?:到了)?(?:中段|中间)(?:背景)?(?:变为|变成|换成|切换成|转为|是|为)([红绿蓝])色"
+)
+
+
+def _color_transition(
+    text: str,
+    refs: Sequence[str],
+    payloads: Mapping[str, tuple[VerifiedReferenceFrame, bytes]],
+) -> bool:
+    match = _TRANSITION.fullmatch(text)
+    if match is None or len(refs) != 2 or not all(ref in payloads for ref in refs):
+        return False
+    colors = tuple(color for color in match.groups() if color)
+    if colors[0] == colors[1]:
+        return False
+    for slot, ref, color in zip(("opening", "middle"), refs, colors, strict=True):
+        proof, png = payloads[ref]
+        if proof.frame.covered_fields != ("frame", slot):
+            return False
+        channel = "红绿蓝".index(color)
+        with Image.open(io.BytesIO(png)) as image:
+            pixels = image.convert("RGB").resize((5, 5))
+            channels = [band.tobytes() for band in pixels.split()]
+            if (
+                sum(
+                    rgb[channel] >= max(value for i, value in enumerate(rgb) if i != channel) + 30
+                    for rgb in zip(*channels, strict=True)
+                )
+                < 16
+            ):
+                return False
+    return True
+
+
+def _source_for_frames(
+    kind: str,
+    frames: Sequence[VerifiedReferenceFrame],
+    receipts: Sequence[ReferenceSourceReceipt],
+) -> ReferenceSourceReceipt | None:
+    if not frames or len({frame.time_base for frame in frames}) != 1:
         return None
-    receipt = (
-        original.scope,
-        original.work_id,
-        original.sha256,
-        original.captured_at,
-        kind,
-        ai_refs,
+    start, end = min(frame.pts for frame in frames), max(frame.pts for frame in frames)
+    time_base = frames[0].time_base
+    covers = []
+    for receipt in receipts:
+        if receipt.whole_asset:
+            touches, contains = True, True
+        elif (
+            receipt.time_base == time_base
+            and receipt.start_pts is not None
+            and receipt.end_pts is not None
+        ):
+            touches = receipt.start_pts <= end and receipt.end_pts > start
+            contains = receipt.start_pts <= start and end < receipt.end_pts
+        else:
+            return None
+        if touches and receipt.kind != kind:
+            return None
+        if contains and receipt.kind == kind:
+            covers.append(receipt)
+    return min(covers, key=lambda receipt: receipt.receipt_id) if covers else None
+
+
+def _authorized_source_receipts(
+    media: ReferenceMedia,
+    validate_source_receipt: SourceAuthorization | None,
+) -> tuple[ReferenceSourceReceipt, ...]:
+    if (
+        validate_source_receipt is None
+        or not media.authorization_id
+        or not media.original_version
+        or not media.authorization_version
+    ):
+        return ()
+    return tuple(
+        receipt
+        for receipt in media.source_receipts
+        if receipt.original == media.original
+        and receipt.authorization_id == media.authorization_id
+        and receipt.source_version == media.original_version
+        and receipt.authorization_version == media.authorization_version
+        and _REF.fullmatch(receipt.receipt_id) is not None
+        and receipt.source_version.strip()
+        and (
+            (
+                receipt.whole_asset
+                and receipt.start_pts is None
+                and receipt.end_pts is None
+                and receipt.time_base is None
+            )
+            or (
+                not receipt.whole_asset
+                and type(receipt.start_pts) is int
+                and type(receipt.end_pts) is int
+                and receipt.start_pts < receipt.end_pts
+                and bool(receipt.time_base)
+            )
+        )
+        and validate_source_receipt(receipt)
     )
+
+
+def _provenance_evidence(receipt: ReferenceSourceReceipt) -> Evidence:
+    original = receipt.original
+    fingerprint = repr((receipt, original.storage_uri))
     return Evidence(
-        "reference:source:" + hashlib.sha256(repr(receipt).encode()).hexdigest(),
+        "reference:source:" + hashlib.sha256(fingerprint.encode()).hexdigest(),
         original.scope,
         original.work_id,
         "performance",
         "authorized",
         original.captured_at,
-        ("mediaProvenance", kind),
+        ("mediaProvenance", receipt.kind),
         original_sha256=original.sha256,
         original_uri=original.storage_uri,
     )
@@ -895,6 +1072,112 @@ def _unavailable_work(
     )
 
 
+def _check_cover_bytes(row: Evidence, cover: AuthorizedMedia, storage: StorageAdapter) -> bytes:
+    if (
+        cover.kind != "image"
+        or row.work_id != cover.work_id
+        or row.scope != cover.scope
+        or row.captured_at != cover.captured_at
+        or row.original_sha256 != cover.sha256
+        or row.original_uri != cover.storage_uri
+        or row.time_ms is not None
+    ):
+        raise ValueError("封面与已授权原件不一致。")
+    with tempfile.TemporaryDirectory(prefix="diagnosis-cover-proof-") as directory:
+        path = Path(directory) / "source"
+        path.write_bytes(_source_bytes(cover, storage))
+        expected = _read_picture(path)
+    actual = read_reference_image(
+        row, report_scope=cover.scope, storage=storage, expected_size=len(expected)
+    )
+    if actual != expected:
+        raise ValueError("封面与已授权原件不一致。")
+    return actual
+
+
+def _asset_versions(media: ReferenceMedia) -> tuple[str | None, ...]:
+    return (
+        media.authorization_id,
+        media.authorization_version,
+        media.original_version,
+        media.cover_authorization_id,
+        media.cover_authorization_version,
+        media.cover_version,
+    )
+
+
+def _check_model_inputs(
+    request: ModelMedia,
+    media: ReferenceMedia,
+    cover: AuthorizedMedia | None,
+    storage: StorageAdapter,
+    raw_ref: str,
+) -> tuple[tuple[VerifiedReferenceFrame, ...], AuthorizedMedia | None]:
+    original = media.original
+    frames = tuple(row for row in request.evidence if row.kind == "frame")
+    images: dict[str, bytes] = {}
+    proofs: tuple[VerifiedReferenceFrame, ...] = ()
+    if frames:
+        checked, gap = _verified_frame_payloads(
+            original,
+            frames,
+            scope=original.scope,
+            source_observation_id=raw_ref,
+            storage=storage,
+            authorize_media=None,
+            authorization_id=media.authorization_id,
+            original_version=media.original_version,
+            authorization_version=media.authorization_version,
+        )
+        if gap or len(checked) != len(frames):
+            raise ValueError("模型输入的原始帧不可用。")
+        proofs = tuple(proof for proof, _ in checked)
+        images.update((proof.frame.evidence_id, png) for proof, png in checked)
+    else:
+        _source_bytes(original, storage)
+    used_cover = None
+    for row in request.evidence:
+        asset = cover if row.kind == "cover" else original
+        if (
+            asset is None
+            or row.scope != original.scope
+            or row.work_id != original.work_id
+            or row.original_uri != asset.storage_uri
+            or row.original_sha256 != asset.sha256
+            or row.captured_at != asset.captured_at
+            or row.status != "available"
+        ):
+            raise ValueError("模型输入来源与授权原件不一致。")
+        if row.kind == "cover":
+            images[row.evidence_id] = _check_cover_bytes(row, asset, storage)
+            used_cover = asset
+        elif row.kind == "image":
+            # 单图拆解沿用同源图片核验，仍不得升级为时间帧或行动引用。
+            images[row.evidence_id] = _check_cover_bytes(replace(row, kind="cover"), asset, storage)
+        elif (
+            row.text is not None
+            and hashlib.sha256(row.text.encode()).hexdigest() != row.content_sha256
+        ):
+            raise ValueError("模型输入的文字与采集摘要不一致。")
+    if images != request.images:
+        raise ValueError("模型接收的图像与已采集字节不一致。")
+    return proofs, used_cover
+
+
+def _exclude_delivery(item: ReferenceWork, reason: str) -> ReferenceWork:
+    return replace(
+        item,
+        work=None,
+        frames=(),
+        media=(),
+        cover=None,
+        frame_proofs=(),
+        source_proofs=(),
+        missing_reasons=tuple(dict.fromkeys((*item.missing_reasons, reason))),
+        delivery_excluded=True,
+    )
+
+
 def _analyze(
     work: WorkId,
     candidate: BenchmarkCandidate,
@@ -906,6 +1189,9 @@ def _analyze(
     model: MediaModel | None,
     transcribe: Transcribe | None,
     authorize_media: MediaAuthorization | None,
+    actor_id: str,
+    authorize_call: CallAuthorization | None,
+    validate_source_receipt: SourceAuthorization | None,
     spend: ReferenceSpend | None = None,
 ) -> ReferenceWork:
     raw = _observation(work, candidate, fact, scope)
@@ -938,14 +1224,93 @@ def _analyze(
     if not allowed:
         missing.append("REFERENCE_ANALYSIS_PERMISSION_UNAVAILABLE")
 
+    blocked: list[str] = []
+
+    def check_authority(inputs: ReferenceCallInput) -> None:
+        if (
+            authorize_media is not None
+            and (
+                not authorize_media(inputs.original)
+                or (inputs.cover is not None and not authorize_media(inputs.cover))
+            )
+        ) or (authorize_call is not None and not authorize_call(inputs)):
+            raise PermissionError("当前发起者已无权使用本次分析输入。")
+
     def metered_model(request: ModelMedia) -> object:
         assert model is not None
+        operation: Literal["review", "visual"] = "review" if request.review else "visual"
+        try:
+            if blocked or (
+                authorize_media is not None
+                and (
+                    not authorize_media(media.original)
+                    or (
+                        cover is not None
+                        and any(row.kind == "cover" for row in request.evidence)
+                        and not authorize_media(cover)
+                    )
+                )
+            ):
+                raise PermissionError("当前发起者已无权使用本次分析输入。")
+            proofs, used_cover = _check_model_inputs(
+                request, media, cover, storage, fact.evidence_ref
+            )
+            check_authority(
+                ReferenceCallInput(
+                    operation,
+                    actor_id,
+                    media.original,
+                    media.authorization_id,
+                    used_cover,
+                    media.cover_authorization_id if used_cover else None,
+                    request.evidence,
+                    proofs,
+                    original_version=media.original_version,
+                    authorization_version=media.authorization_version,
+                    cover_version=media.cover_version if used_cover else None,
+                    cover_authorization_version=media.cover_authorization_version
+                    if used_cover
+                    else None,
+                )
+            )
+        except _REVIEW_MEDIA_ERRORS as exc:
+            code = (
+                "AUTHORIZATION_UNAVAILABLE"
+                if isinstance(exc, PermissionError)
+                else "INPUT_UNAVAILABLE"
+            )
+            blocked.append(f"REFERENCE_{operation.upper()}_{code}")
+            raise ValueError("本次媒体分析输入不可用。") from exc
         if spend is not None:
             spend.model_calls += 1
         return model(request)
 
     def metered_asr(data: bytes, seconds: float) -> TranscriptResult:
         assert transcribe is not None
+        try:
+            if blocked or (authorize_media is not None and not authorize_media(media.original)):
+                raise PermissionError("当前发起者已无权使用本次分析输入。")
+            _source_bytes(media.original, storage)
+            check_authority(
+                ReferenceCallInput(
+                    "asr",
+                    actor_id,
+                    media.original,
+                    media.authorization_id,
+                    audio_sha256=hashlib.sha256(data).hexdigest(),
+                    audio_duration_s=seconds,
+                    original_version=media.original_version,
+                    authorization_version=media.authorization_version,
+                )
+            )
+        except _READ_ERRORS as exc:
+            code = (
+                "AUTHORIZATION_UNAVAILABLE"
+                if isinstance(exc, PermissionError)
+                else "INPUT_UNAVAILABLE"
+            )
+            blocked.append(f"REFERENCE_ASR_{code}")
+            raise AsrProviderError("本次音轨分析输入不可用。") from exc
         if spend is not None:
             spend.asr_calls += 1
         return transcribe(data, seconds)
@@ -960,10 +1325,14 @@ def _analyze(
         model=metered_model if model is not None and allowed else None,
         transcribe=metered_asr if transcribe is not None and allowed else None,
     )
+    if blocked:
+        return _exclude_delivery(
+            _unavailable_work(raw, fact, *missing, *blocked), "REFERENCE_DELIVERY_INPUT_UNAVAILABLE"
+        )
     inventory, frames, media_gaps = _check_media(analysis, work, scope, media.original, cover)
     missing.extend(media_gaps)
     missing.extend(reason.replace("OWN_", "REFERENCE_", 1) for reason in analysis.missing_reasons)
-    frame_proofs: tuple[VerifiedReferenceFrame, ...] = ()
+    payloads: tuple[tuple[VerifiedReferenceFrame, bytes], ...] = ()
     if frames:
         payloads, frame_gap = _verified_frame_payloads(
             media.original,
@@ -973,24 +1342,36 @@ def _analyze(
             storage=storage,
             authorize_media=authorize_media,
             authorization_id=media.authorization_id,
+            original_version=media.original_version,
+            authorization_version=media.authorization_version,
         )
         if frame_gap:
             missing.append(frame_gap)
-        frame_proofs = tuple(proof for proof, _ in payloads)
-        frames = tuple(proof.frame for proof in frame_proofs)
+        frames = tuple(proof.frame for proof, _ in payloads)
         verified_refs = {row.evidence_id for row in frames}
         inventory = tuple(
             row for row in inventory if row.kind != "frame" or row.evidence_id in verified_refs
         )
-    provenance = _provenance_evidence(media, profile) if frames else None
-    findings, refused = _observations(
-        analysis.findings, inventory, analysis.duration_ms, provenance
+    findings, refused, used_sources = _observations(
+        analysis.findings,
+        inventory,
+        analysis.duration_ms,
+        payloads,
+        _authorized_source_receipts(media, validate_source_receipt) if frames else (),
     )
-    provenance_id = provenance.evidence_id if provenance else None
-    if provenance is not None and any(provenance.evidence_id in item.refs for item in findings):
-        inventory += (provenance,)
+    inventory += tuple(row for row, _ in used_sources.values())
     if refused:
         missing.append("REFERENCE_UNVERIFIED_OR_UNATTRIBUTED_CLAIM")
+        if any(
+            item.aspect == "scene"
+            and item.text.rstrip("。！.! ") in {_AI_DESCRIPTION, _RENDER_DESCRIPTION}
+            and not any(
+                checked.text == item.text and used_sources.keys() & set(checked.refs)
+                for checked in findings
+            )
+            for item in analysis.findings
+        ):
+            missing.append("REFERENCE_SOURCE_PROVENANCE_UNVERIFIED")
     if len(frames) < len(_SLOTS):
         missing.append("REFERENCE_REPRESENTATIVE_FRAMES_INSUFFICIENT")
     cover_evidence = next((row for row in inventory if row.kind == "cover"), None)
@@ -1013,7 +1394,7 @@ def _analyze(
     report = None
     if usable:
         timed = [item for item in findings if timed_refs.intersection(item.refs)]
-        actionable = [item for item in timed if provenance_id not in item.refs]
+        actionable = [item for item in timed if not used_sources.keys() & set(item.refs)]
         basis = next(
             (item for item in actionable if item.aspect == "structure"), (actionable or timed)[0]
         )
@@ -1056,7 +1437,7 @@ def _analyze(
                     _finding(
                         item.text,
                         item.refs,
-                        kind="confirmed" if provenance_id in item.refs else "observed",
+                        kind="confirmed" if used_sources.keys() & set(item.refs) else "observed",
                     )
                     for item in findings
                     if item.aspect not in {*_HOOKS, "structure"}
@@ -1104,7 +1485,9 @@ def _analyze(
         cover_evidence,
         tuple(sorted(set(missing))),
         analysis.reviewed,
-        frame_proofs,
+        tuple(proof for proof, _ in payloads),
+        tuple(used_sources.values()),
+        asset_versions=_asset_versions(media),
     )
 
 
@@ -1119,6 +1502,8 @@ def analyze_reference_work(
     transcribe: Transcribe | None = None,
     actor_id: str | None = None,
     authorize_media: MediaAuthorization | None = None,
+    authorize_call: CallAuthorization | None = None,
+    validate_source_receipt: SourceAuthorization | None = None,
 ) -> ReferenceWork | None:
     """单作品入口只消费当前报告已获准的规范候选。未知或别名返回缺位。"""
     _same_scope(discovery, scope, actor_id)
@@ -1126,7 +1511,7 @@ def analyze_reference_work(
     selected = candidates.get(work_id)
     if selected is None:
         return None
-    return _analyze(
+    result = _analyze(
         work_id,
         *selected,
         scope=scope,
@@ -1135,7 +1520,11 @@ def analyze_reference_work(
         model=model,
         transcribe=transcribe,
         authorize_media=authorize_media,
+        actor_id=actor_id or scope.owner_id,
+        authorize_call=authorize_call,
+        validate_source_receipt=validate_source_receipt,
     )
+    return _recheck_delivery(result, media, storage, authorize_media, validate_source_receipt)
 
 
 def _verify_formats(
@@ -1184,6 +1573,8 @@ def _verify_formats(
             storage=storage,
             authorize_media=authorize_media,
             authorization_id=media.authorization_id,
+            original_version=media.original_version,
+            authorization_version=media.authorization_version,
         )
         if not rows:
             rejected[fact.evidence_ref] = gap or "REFERENCE_FORMAT_BINDING_INVALID"
@@ -1281,6 +1672,7 @@ def _comparison_metrics(
 def _recheck_comparison_inputs(
     formats: dict[WorkId, tuple[BenchmarkFormatEvidence, VerifiedReferenceFrame]],
     rejected: dict[str, str],
+    media_by_work: Mapping[WorkId, ReferenceMedia],
     storage: StorageAdapter,
     scope: EvidenceScope,
     authorize_media: MediaAuthorization | None,
@@ -1288,7 +1680,16 @@ def _recheck_comparison_inputs(
     # 深拆可能跨越撤权或删除；重查已核对的字节，避免新增对象重新纳入先前失效的候选。
     for work, (_, proof) in tuple(formats.items()):
         reason = None
-        if authorize_media is not None and not authorize_media(proof.original):
+        current = media_by_work.get(work)
+        if (
+            current is None
+            or not current.analysis_allowed
+            or current.original != proof.original
+            or current.original_version != proof.original_version
+            or current.authorization_id != proof.authorization_id
+            or current.authorization_version != proof.authorization_version
+            or (authorize_media is not None and not authorize_media(proof.original))
+        ):
             reason = "REFERENCE_FORMAT_AUTHORIZATION_UNAVAILABLE"
         else:
             try:
@@ -1311,6 +1712,50 @@ def _recheck_comparison_inputs(
             del formats[work]
 
 
+def _recheck_delivery(
+    item: ReferenceWork,
+    media: ReferenceMedia | None,
+    storage: StorageAdapter,
+    authorize_media: MediaAuthorization | None,
+    validate_source_receipt: SourceAuthorization | None,
+) -> ReferenceWork:
+    if not item.media:
+        return item
+    scope = item.raw.evidence.scope
+    if media is None or _media_blocker(item.id, scope, media, authorize_media):
+        return _exclude_delivery(item, "REFERENCE_DELIVERY_AUTHORIZATION_UNAVAILABLE")
+    if item.asset_versions != _asset_versions(media) or any(
+        row.original_uri != media.original.storage_uri
+        or row.original_sha256 != media.original.sha256
+        or row.captured_at != media.original.captured_at
+        for row in item.media
+        if row.kind != "cover"
+    ):
+        return _exclude_delivery(item, "REFERENCE_DELIVERY_SOURCE_UNAVAILABLE")
+    if item.cover is not None and (
+        media.cover is None or (authorize_media is not None and not authorize_media(media.cover))
+    ):
+        return _exclude_delivery(item, "REFERENCE_DELIVERY_AUTHORIZATION_UNAVAILABLE")
+    try:
+        _source_bytes(media.original, storage)
+    except _READ_ERRORS:
+        return _exclude_delivery(item, "REFERENCE_DELIVERY_ORIGINAL_UNAVAILABLE")
+    try:
+        for proof in item.frame_proofs:
+            read_reference_image(
+                proof.frame, report_scope=scope, storage=storage, expected_size=proof.png_size
+            )
+        if item.cover is not None and media.cover is not None:
+            _check_cover_bytes(item.cover, media.cover, storage)
+    except _REVIEW_MEDIA_ERRORS:
+        return _exclude_delivery(item, "REFERENCE_DELIVERY_FRAME_UNAVAILABLE")
+    if item.source_proofs:
+        available = _authorized_source_receipts(media, validate_source_receipt)
+        if any(receipt not in available for _, receipt in item.source_proofs):
+            return _exclude_delivery(item, "REFERENCE_DELIVERY_SOURCE_UNAVAILABLE")
+    return item
+
+
 def analyze_reference_works(
     discovery: BenchmarkDiscovery,
     *,
@@ -1323,6 +1768,8 @@ def analyze_reference_works(
     actor_id: str | None = None,
     authorize_media: MediaAuthorization | None = None,
     analysis_attempt_limit: int = REFERENCE_TARGET,
+    authorize_call: CallAuthorization | None = None,
+    validate_source_receipt: SourceAuthorization | None = None,
 ) -> ReferenceAnalysis:
     """在当次授权与已批成本内按顺序补位，基准保留未入选的可信观察。"""
     _same_scope(discovery, scope, actor_id)
@@ -1344,8 +1791,21 @@ def analyze_reference_works(
         authorize_media,
     )
     spend = ReferenceSpend(analysis_attempt_limit)
-    works = []
+    works: list[ReferenceWork] = []
     selected: set[WorkId] = set()
+
+    def refresh_delivery() -> set[WorkId]:
+        _recheck_comparison_inputs(
+            verified_formats, comparison_rejections, media_by_work, storage, scope, authorize_media
+        )
+        works[:] = [
+            _recheck_delivery(
+                item, media_by_work.get(item.id), storage, authorize_media, validate_source_receipt
+            )
+            for item in works
+        ]
+        return {item.id for item in works if item.work is not None}
+
     for work, candidate in candidates.items():
         item = _analyze(
             work,
@@ -1356,16 +1816,25 @@ def analyze_reference_works(
             model=model,
             transcribe=transcribe,
             authorize_media=authorize_media,
+            actor_id=actor_id or scope.owner_id,
+            authorize_call=authorize_call,
+            validate_source_receipt=validate_source_receipt,
             spend=spend,
         )
         works.append(item)
         if item.work is not None:
             selected.add(work)
             if len(selected) == REFERENCE_TARGET:
-                break
-    _recheck_comparison_inputs(
-        verified_formats, comparison_rejections, storage, scope, authorize_media
-    )
+                selected = refresh_delivery()
+                if len(selected) == REFERENCE_TARGET:
+                    break
+    else:
+        selected = refresh_delivery()
+
+    excluded = {item.id for item in works if item.delivery_excluded}
+    for work in excluded & verified_formats.keys():
+        _, proof = verified_formats.pop(work)
+        comparison_rejections[proof.source_observation_id] = "REFERENCE_FORMAT_DELIVERY_UNAVAILABLE"
     derived, trace = _comparison_metrics(
         discovery,
         scope,
@@ -1385,7 +1854,7 @@ def analyze_reference_works(
     for item in works:
         if item.work is not None:
             item.work.metrics.update(derived_by_work.get(item.id, {}))
-        if item.work is not None or len(selected) < REFERENCE_TARGET:
+        if item.work is not None or item.delivery_excluded or len(selected) < REFERENCE_TARGET:
             missing.extend(item.missing_reasons)
     if len(selected) < REFERENCE_TARGET:
         if "REFERENCE_ANALYSIS_BUDGET_EXHAUSTED" not in missing:
@@ -1401,8 +1870,14 @@ def analyze_reference_works(
             item.evidence
             for item in raw.values()
             if item.evidence.evidence_id in comparison_rejections
+            and item.evidence.work_id not in excluded
         ),
-        *(row for item in works for row in (item.raw.evidence, *item.media)),
+        *(
+            row
+            for item in works
+            if not item.delivery_excluded
+            for row in (item.raw.evidence, *item.media)
+        ),
         *(metric.evidence for metric in derived),
     ):
         if row.evidence_id in trusted and trusted[row.evidence_id] != row:
