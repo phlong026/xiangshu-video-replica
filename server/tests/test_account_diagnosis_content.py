@@ -1428,6 +1428,180 @@ def test_rebound_source_ids_keep_current_proof_and_reference_closure(storage, vi
         )
 
 
+@pytest.mark.parametrize(
+    ("case", "visual", "expected_claims"),
+    [
+        ("stable", True, 2),
+        ("distinct-range", True, 2),
+        ("consistent-update", True, 2),
+        ("restabilized", True, 2),
+        ("later-denial", True, 0),
+        ("later-denial", False, 0),
+        ("moving", True, 0),
+        ("missing", True, 0),
+        ("invalid-response", True, 0),
+        ("current-empty-range", True, 1),
+        ("same-version-overlap", True, 0),
+    ],
+)
+def test_delivery_source_proofs_share_one_authority_view(
+    storage, videos, case, visual, expected_claims
+):
+    actor = "same-source-view-child"
+    discovery = _discovery(replace(SCOPE, owner_id=actor), count=1)
+    work = _id(discovery.collection.works[0])
+    initial = _sources(discovery, SCOPE, storage, videos["talking"])[work]
+    media = replace(
+        initial,
+        authorization_id="grant",
+        authorization_version="permit-v1",
+        original_version="asset-v1",
+    )
+    historical = content.ReferenceSourceReceipt(
+        "history", media.original, "grant", "asset-v1", "ai", "permit-v1", whole_asset=True
+    )
+    current = replace(historical, receipt_id="current")
+    real = replace(current, receipt_id="real", kind="real")
+    reads = []
+
+    def load(query):
+        assert (query.actor_id, query.original, query.original_version) == (
+            actor,
+            media.original,
+            "asset-v1",
+        )
+        assert (query.authorization_id, query.authorization_version) == ("grant", "permit-v1")
+        ((ref, pts, base),) = query.frame_points
+        assert base == "1/10240"
+        number = len(reads)
+        revision, receipts = "r1", (historical,)
+        if number >= 2 and case != "stable":
+            revision, receipts = "r2", (current,)
+            starting = replace(
+                current,
+                receipt_id="opening-ai",
+                whole_asset=False,
+                start_pts=0,
+                end_pts=10240,
+                time_base=base,
+            )
+            if case in {"distinct-range", "current-empty-range", "same-version-overlap"}:
+                if pts == 0:
+                    receipts = (starting,)
+                elif case == "distinct-range":
+                    receipts = (
+                        replace(starting, receipt_id="middle-ai", start_pts=pts, end_pts=pts + 1),
+                    )
+                else:
+                    receipts = (real,) if case == "same-version-overlap" else ()
+            elif case == "moving":
+                revision = f"r{number}"
+            elif case == "restabilized" and number >= 4:
+                revision, receipts = "r4", (replace(current, receipt_id="settled-ai"),)
+            elif pts != 0 and case in {"later-denial", "restabilized"}:
+                revision = "r3"
+                receipts = (real,) if case == "later-denial" else (current,)
+        digest = hashlib.sha256(repr((query.frame_points, receipts)).encode()).hexdigest()
+        reads.append(
+            {
+                "ref": ref,
+                "pts": pts,
+                "revision": revision,
+                "sha256": digest,
+                "receiptKinds": [receipt.kind for receipt in receipts],
+            }
+        )
+        if len(reads) == 4 and case == "missing":
+            reads[-1]["revision"] = None
+            return None
+        if len(reads) == 4 and case == "invalid-response":
+            digest = "invalid"
+            reads[-1]["sha256"] = digest
+        return content.ReferenceSourceSnapshot(revision, digest, receipts)
+
+    def model(request):
+        frames = {
+            row.covered_fields[1]: row.evidence_id
+            for row in request.evidence
+            if row.kind == "frame"
+        }
+        findings = [
+            {"aspect": "scene", "text": "这里是 AI 示意，并非实拍。", "refs": [frames[slot]]}
+            for slot in ("opening", "middle")
+        ]
+        if visual:
+            findings.append(
+                {
+                    "aspect": "visual_hook",
+                    "text": "开头先展示一块红色背景。",
+                    "refs": [frames["opening"]],
+                }
+            )
+        return {"confidence": "high", "conflict": False, "findings": findings}
+
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        actor_id=actor,
+        storage=storage,
+        media_by_work={work: media},
+        model=model,
+        load_source_receipts=load,
+    )
+    (item,) = batch.works
+    checks = batch.private_source_checks()
+    grants = {
+        grant.evidence.evidenceId
+        for grant in batch.grants()
+        if "mediaProvenance" in grant.evidence.coveredFields
+    }
+    claims = [f for f in item.work.findings if "AI 示意" in f.text] if item.work else []
+    actions = batch.action_reference_refs([work])
+    assert len(reads) == (6 if case in {"restabilized", "moving"} else 4)
+    current_reads = reads[-2:]
+    assert [read["pts"] for read in reads[:2]] == [read["pts"] for read in current_reads]
+    assert current_reads[0]["sha256"] != current_reads[1]["sha256"]
+    assert len(claims) == len(checks) == expected_claims
+    assert set(checks) == grants == {finding.evidenceRefs[-1] for finding in claims}
+    assert {proof.revision for proof in checks.values()} == (
+        {current_reads[0]["revision"]} if expected_claims else set()
+    )
+    assert all(
+        proof.snapshot_sha256 in {read["sha256"] for read in current_reads}
+        for proof in checks.values()
+    )
+    if case == "restabilized":
+        assert {proof.receipt.receipt_id for proof in checks.values()} == {"settled-ai"}
+    assert batch.phase[1] == int(visual or expected_claims != 0)
+    if visual:
+        assert (
+            actions == [item.frames[0].evidence_id] and actions[0] in batch.private_frame_bindings()
+        )
+        content.DiagnosisReferenceWork.model_validate(item.work.model_dump(mode="json"))
+    else:
+        assert not actions and item.work is None
+    if case in {"later-denial", "moving"}:
+        assert "REFERENCE_SOURCE_PROVENANCE_CONFLICT" in item.missing_reasons
+    if case in {"missing", "invalid-response"}:
+        assert "REFERENCE_SOURCE_SNAPSHOT_UNAVAILABLE" in item.missing_reasons
+    if output := os.getenv("AD07_FIFTH77_SAMPLES"):
+        Path(output, f"source-view-{case}-{visual}.json").write_text(
+            json.dumps(
+                {
+                    "reads": reads,
+                    "phase": batch.phase,
+                    "sourceGrants": sorted(grants),
+                    "actions": actions,
+                    "missing": item.missing_reasons,
+                    "spend": batch.provenance_checkpoint()["spend"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+
 @pytest.mark.parametrize("case", ["healthy", "deleted", "no-independent-visual"])
 def test_delivery_advice_uses_only_an_independent_verified_frame_after_audio_loss(
     storage, videos, monkeypatch, case

@@ -1157,6 +1157,8 @@ def _check_source(
     actor_id: str,
     validate_source_receipt: SourceAuthorization | None,
     load_source_receipts: SourceLoader | None,
+    *,
+    source_reads: dict[ReferenceSourceQuery, list[ReferenceSourceSnapshot]] | None = None,
 ) -> ReferenceSourceProof | None:
     if (
         not frames
@@ -1175,12 +1177,16 @@ def _check_source(
     )
     snapshot = None
     if load_source_receipts is not None:
+        reads = source_reads.setdefault(query, []) if source_reads is not None else None
         try:
             snapshot = load_source_receipts(query)
         except _READ_ERRORS:
             return None
         if snapshot is None or not snapshot.revision.strip() or not _SHA.fullmatch(snapshot.sha256):
             return None
+        # 有效快照即使否决当前说明，也给出本次权威读取的版本。
+        if reads is not None:
+            reads.append(snapshot)
         receipts = _authorized_source_receipts(query, snapshot.receipts, None)
     elif validate_source_receipt is not None:
         # 受控兼容调用以本次传入的完整集合为准，交付时也重新归纳冲突。
@@ -2191,26 +2197,72 @@ def _recheck_delivery(
     if inventory != item.media:
         missing.add("REFERENCE_ASR_PARENT_AUDIO_UNAVAILABLE")
     frames = {proof.frame.evidence_id: proof for proof in item.frame_proofs}
-    sources: dict[str, ReferenceSourceProof] = {}
     source_refs = {proof.evidence.evidence_id for proof in item.source_proofs}
-    for previous in item.source_proofs:
-        refs = previous.evidence.input_refs
-        current = (
-            _check_source(
+
+    def recheck_sources(
+        current_media: ReferenceMedia,
+    ) -> tuple[
+        dict[str, ReferenceSourceProof], dict[ReferenceSourceQuery, list[ReferenceSourceSnapshot]]
+    ]:
+        sources: dict[str, ReferenceSourceProof] = {}
+        reads: dict[ReferenceSourceQuery, list[ReferenceSourceSnapshot]] = {}
+        for previous in item.source_proofs:
+            refs = previous.evidence.input_refs
+            if not refs or not all(ref in frames for ref in refs):
+                if load_source_receipts is not None:
+                    reads.setdefault(previous.query, [])
+                continue
+            current = _check_source(
                 previous.receipt.kind,
-                [frames[ref] for ref in refs if ref in frames],
-                media,
+                [frames[ref] for ref in refs],
+                current_media,
                 actor_id,
                 validate_source_receipt,
                 load_source_receipts,
+                source_reads=reads,
             )
-            if refs and all(ref in frames for ref in refs)
-            else None
+            if current is not None:
+                sources[previous.evidence.evidence_id] = current
+        return sources, reads
+
+    sources, source_reads = recheck_sources(media)
+    revisions = {read.revision for reads in source_reads.values() for read in reads}
+    if len(revisions) > 1 and len(source_reads) > 1 and sources.keys() == source_refs:
+        # 首轮只换版、没有拒绝。整轮重读一次并替换，不把上一轮的成功读取混入。
+        sources, source_reads = recheck_sources(media)
+        revisions = {read.revision for reads in source_reads.values() for read in reads}
+    if sources.keys() != source_refs:
+        missing.add("REFERENCE_SOURCE_PROVENANCE_UNVERIFIED")
+    # 摘要按查询范围校验。跨范围只对齐原件与许可下的权威版本。
+    if len(revisions) > 1 or any(
+        len({read.sha256 for read in reads}) > 1 for reads in source_reads.values()
+    ):
+        missing.update(
+            {"REFERENCE_SOURCE_PROVENANCE_CONFLICT", "REFERENCE_SOURCE_PROVENANCE_UNVERIFIED"}
         )
-        if current is None:
-            missing.add("REFERENCE_SOURCE_PROVENANCE_UNVERIFIED")
-        else:
-            sources[previous.evidence.evidence_id] = current
+        sources.clear()
+    elif any(not reads for reads in source_reads.values()):
+        missing.add("REFERENCE_SOURCE_SNAPSHOT_UNAVAILABLE")
+        sources.clear()
+    elif sources and source_reads:
+        # 同版其他范围读到的否决收据也参与归纳，只复验已经单独获准的说明。
+        receipts = tuple(
+            receipt
+            for query, reads in source_reads.items()
+            for read in reads
+            for receipt in _authorized_source_receipts(query, read.receipts, None)
+        )
+        for old, source_proof in tuple(sources.items()):
+            if (
+                _source_for_frames(
+                    source_proof.receipt.kind,
+                    [frames[ref] for ref in source_proof.evidence.input_refs],
+                    receipts,
+                )
+                is None
+            ):
+                del sources[old]
+                missing.add("REFERENCE_SOURCE_PROVENANCE_UNVERIFIED")
 
     current_by_ref, conflicts = _unique_source_proofs(sources.values())
     if conflicts:
