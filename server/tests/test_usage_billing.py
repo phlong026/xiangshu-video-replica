@@ -2985,9 +2985,9 @@ def test_pinned_async_diagnosis_wallet_postgres(client, route_state, monkeypatch
     with psycopg.connect(route_state) as raw:
         for user_id, parent in [(new_owner, None), (employee, original_owner)]:
             raw.execute(
-                "INSERT INTO users(id,username,display_name,role,parent_user_id) "
-                "VALUES(%s,%s,'合成测试账号','user',%s)",
-                (user_id, user_id, parent),
+                "INSERT INTO users(id,username,display_name,role,parent_user_id,account_type) "
+                "VALUES(%s,%s,'合成测试账号','user',%s,%s)",
+                (user_id, user_id, parent, "SUB" if parent else "MASTER"),
             )
         raw.execute("UPDATE wallets SET available_credits=100 WHERE user_id=%s", (original_owner,))
         raw.execute(
@@ -3023,21 +3023,20 @@ def test_pinned_async_diagnosis_wallet_postgres(client, route_state, monkeypatch
         assert finish_operation(conn, **outcome) == charged
         raw.commit()
         assert finish_operation(conn, **outcome) == charged
-        assert raw.execute(
-            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
-            (original_owner,),
-        ).fetchone() == (100 - charged, 0)
-        assert raw.execute(
-            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
-            (new_owner,),
-        ).fetchone() == (80, 0)
-        assert set(
-            raw.execute(
-                "SELECT user_id,actor_user_id,type FROM wallet_transactions "
-                "WHERE billing_operation_id=%s",
-                (op,),
-            ).fetchall()
-        ) == {
-            (original_owner, employee, "RESERVE"),
-            (original_owner, employee, "SETTLE" if succeeded else "RELEASE"),
-        }
+        for owner, expected in ((original_owner, 100 - charged), (new_owner, 80)):
+            balance = raw.execute(
+                "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
+                (owner,),
+            ).fetchone()
+            assert balance is not None and tuple(balance) == (expected, 0)
+        ledger = raw.execute(
+            "SELECT user_id,actor_user_id,type FROM wallet_transactions "
+            "WHERE billing_operation_id=%s",
+            (op,),
+        ).fetchall()
+        assert sorted(tuple(row) for row in ledger) == sorted(
+            [
+                (original_owner, employee, "RESERVE"),
+                (original_owner, employee, "SETTLE" if succeeded else "RELEASE"),
+            ]
+        )
