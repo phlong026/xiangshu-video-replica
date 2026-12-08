@@ -7858,6 +7858,108 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/account-diagnosis/v2/quote": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Account Diagnosis V2 Quote */
+    get: operations["get_account_diagnosis_v2_quote_api_account_diagnosis_v2_quote_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/tasks": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Submit Account Diagnosis V2 Task */
+    post: operations["submit_account_diagnosis_v2_task_api_account_diagnosis_v2_tasks_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/tasks/{task_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Account Diagnosis V2 Task */
+    get: operations["get_account_diagnosis_v2_task_api_account_diagnosis_v2_tasks__task_id__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/tasks/{task_id}/cancel": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Cancel Account Diagnosis V2 Task */
+    post: operations["cancel_account_diagnosis_v2_task_api_account_diagnosis_v2_tasks__task_id__cancel_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/reports/{report_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Account Diagnosis V2 Report */
+    get: operations["get_account_diagnosis_v2_report_api_account_diagnosis_v2_reports__report_id__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/reports/{report_id}/evidence/{evidence_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Account Diagnosis V2 Evidence */
+    get: operations["get_account_diagnosis_v2_evidence_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/control/account-diagnosis/reports": {
     parameters: {
       query?: never;
@@ -11897,6 +11999,576 @@ export interface components {
       /** Is Current */
       is_current: boolean;
     };
+    /** DiagnosisAccountIdentity */
+    DiagnosisAccountIdentity: {
+      /**
+       * Platform
+       * @default douyin
+       * @constant
+       */
+      platform: "douyin";
+      /** Canonicalaccountid */
+      canonicalAccountId: string;
+      /**
+       * Collectedat
+       * Format: date-time
+       */
+      collectedAt: string;
+      /** Nickname */
+      nickname?: string | null;
+    };
+    /** DiagnosisActionCard */
+    DiagnosisActionCard: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Actionid */
+      actionId: string;
+      /**
+       * Priority
+       * @enum {string}
+       */
+      priority: "P0" | "P1" | "P2";
+      problem: components["schemas"]["DiagnosisFinding"];
+      possibleCause?: components["schemas"]["DiagnosisFinding"] | null;
+      /** Steps */
+      steps: string[];
+      /** Before */
+      before?: string | null;
+      /** After */
+      after?: string | null;
+      /** Acceptance */
+      acceptance: string;
+      /** Referenceevidencerefs */
+      referenceEvidenceRefs?: string[];
+    };
+    /** DiagnosisBenchmarkAccount */
+    DiagnosisBenchmarkAccount: {
+      /** Evidencerefs */
+      evidenceRefs: string[];
+      /** Canonicalaccountid */
+      canonicalAccountId: string;
+      /** Canonicalvideoid */
+      canonicalVideoId?: string | null;
+      /** Nickname */
+      nickname?: string | null;
+      /** Followercount */
+      followerCount?: number | null;
+      matchReason: components["schemas"]["DiagnosisFinding"];
+    };
+    /** DiagnosisBusinessProfile */
+    DiagnosisBusinessProfile: {
+      /** Business */
+      business?: string | null;
+      /** Servicearea */
+      serviceArea?: string | null;
+      /** Role */
+      role?: ("owner" | "designer" | "site_manager" | "official") | null;
+      /** Contentgoal */
+      contentGoal?: ("consultation" | "brand" | "case_showcase") | null;
+    };
+    /** DiagnosisCalendarDay */
+    DiagnosisCalendarDay: {
+      /** Day */
+      day: number;
+      /** Tasks */
+      tasks: string[];
+      /** Topicids */
+      topicIds?: string[];
+      /** Experiment */
+      experiment?: string | null;
+    };
+    /** DiagnosisCommentInsight */
+    DiagnosisCommentInsight: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Theme */
+      theme: string;
+      /** Samplesize */
+      sampleSize: number;
+      /** Intent */
+      intent?: string | null;
+      /** Suggestedtopic */
+      suggestedTopic?: string | null;
+    };
+    /** DiagnosisContentEvaluation */
+    DiagnosisContentEvaluation: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Dimension */
+      dimension: string;
+      /** Samplesize */
+      sampleSize: number;
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "qualitative" | "rated" | "unknown" | "not_applicable";
+      /** Score */
+      score?: number | null;
+      explanation: components["schemas"]["DiagnosisFinding"];
+    };
+    /** DiagnosisContentMixRow */
+    DiagnosisContentMixRow: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Label */
+      label: string;
+      /**
+       * Dimension
+       * @enum {string}
+       */
+      dimension: "topic" | "format";
+      /** Samplesize */
+      sampleSize: number;
+      /** Suggestedshare */
+      suggestedShare?: number | null;
+      rationale?: components["schemas"]["DiagnosisFinding"] | null;
+    };
+    /** DiagnosisCoverage */
+    DiagnosisCoverage: {
+      /** Owntarget */
+      ownTarget: number;
+      /** Ownanalyzed */
+      ownAnalyzed: number;
+      /** Benchmarktarget */
+      benchmarkTarget: number;
+      /** Benchmarkfound */
+      benchmarkFound: number;
+      /** Referencetarget */
+      referenceTarget: number;
+      /** Referenceanalyzed */
+      referenceAnalyzed: number;
+    };
+    /** DiagnosisEvidence */
+    DiagnosisEvidence: {
+      /** Evidenceid */
+      evidenceId: string;
+      /**
+       * Platform
+       * @constant
+       */
+      platform: "douyin";
+      /** Canonicalaccountid */
+      canonicalAccountId: string;
+      /** Canonicalvideoid */
+      canonicalVideoId?: string | null;
+      /**
+       * Source
+       * @enum {string}
+       */
+      source: "public" | "authorized" | "media";
+      /**
+       * Capturedat
+       * Format: date-time
+       */
+      capturedAt: string;
+      /** Timems */
+      timeMs?: number | null;
+      /** Endtimems */
+      endTimeMs?: number | null;
+      /**
+       * Coveredfields
+       * @default []
+       */
+      coveredFields: string[];
+      /**
+       * Status
+       * @default available
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable";
+    };
+    /** DiagnosisEvidenceResponse */
+    DiagnosisEvidenceResponse: {
+      /** Reportid */
+      reportId: string;
+      /** Snapshotversion */
+      snapshotVersion: number;
+      evidence: components["schemas"]["DiagnosisEvidence"];
+    };
+    /** DiagnosisFinding */
+    DiagnosisFinding: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Text */
+      text: string;
+      /**
+       * Kind
+       * @enum {string}
+       */
+      kind: "confirmed" | "observed" | "inferred" | "unknown";
+      /** Confidence */
+      confidence?: ("low" | "medium" | "high") | null;
+    };
+    /** DiagnosisFunnel */
+    DiagnosisFunnel: {
+      impressions: components["schemas"]["DiagnosisMetric"];
+      clicks: components["schemas"]["DiagnosisMetric"];
+      openingRetention: components["schemas"]["DiagnosisMetric"];
+      completion: components["schemas"]["DiagnosisMetric"];
+      interaction: components["schemas"]["DiagnosisMetric"];
+      inquiries: components["schemas"]["DiagnosisMetric"];
+    };
+    /** DiagnosisHealth */
+    DiagnosisHealth: {
+      developmentStage?: components["schemas"]["DiagnosisFinding"] | null;
+      /** Coreissues */
+      coreIssues?: components["schemas"]["DiagnosisFinding"][];
+    };
+    /** DiagnosisLegacyScore */
+    DiagnosisLegacyScore: {
+      /**
+       * Rubricversion
+       * @default v1
+       * @constant
+       */
+      rubricVersion: "v1";
+      /** Score */
+      score: number;
+      /** Tier */
+      tier: string;
+      /** Tier Label */
+      tier_label: string;
+      /**
+       * Rating
+       * @enum {string}
+       */
+      rating: "优质" | "正常" | "待优化" | "风险";
+      /** Sample Size */
+      sample_size: number;
+      /** Low Confidence */
+      low_confidence: boolean;
+      /**
+       * Data Level
+       * @enum {string}
+       */
+      data_level: "L1" | "L2";
+      /** Metrics */
+      metrics: {
+        [key: string]: number | null;
+      };
+      /** Risks */
+      risks: components["schemas"]["RiskWarning"][];
+      /** Dimensions */
+      dimensions: components["schemas"]["DimensionScore"][];
+    };
+    /** DiagnosisMetric */
+    DiagnosisMetric: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Value */
+      value: number | null;
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "measured" | "unknown" | "not_applicable";
+      /** Metricsource */
+      metricSource?: ("public" | "authorized") | null;
+      /** Missingreason */
+      missingReason?: string | null;
+    };
+    /** DiagnosisModule[DiagnosisFunnel] */
+    DiagnosisModule_DiagnosisFunnel_: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      data?: components["schemas"]["DiagnosisFunnel"] | null;
+    };
+    /** DiagnosisModule[DiagnosisHealth] */
+    DiagnosisModule_DiagnosisHealth_: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      data?: components["schemas"]["DiagnosisHealth"] | null;
+    };
+    /** DiagnosisModule[DiagnosisOwnComparison] */
+    DiagnosisModule_DiagnosisOwnComparison_: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      data?: components["schemas"]["DiagnosisOwnComparison"] | null;
+    };
+    /** DiagnosisModule[DiagnosisPlan] */
+    DiagnosisModule_DiagnosisPlan_: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      data?: components["schemas"]["DiagnosisPlan"] | null;
+    };
+    /** DiagnosisModule[DiagnosisProfile] */
+    DiagnosisModule_DiagnosisProfile_: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      data?: components["schemas"]["DiagnosisProfile"] | null;
+    };
+    /** DiagnosisModule[list[DiagnosisActionCard]] */
+    DiagnosisModule_list_DiagnosisActionCard__: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Data */
+      data?: components["schemas"]["DiagnosisActionCard"][] | null;
+    };
+    /** DiagnosisModule[list[DiagnosisBenchmarkAccount]] */
+    DiagnosisModule_list_DiagnosisBenchmarkAccount__: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Data */
+      data?: components["schemas"]["DiagnosisBenchmarkAccount"][] | null;
+    };
+    /** DiagnosisModule[list[DiagnosisCommentInsight]] */
+    DiagnosisModule_list_DiagnosisCommentInsight__: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Data */
+      data?: components["schemas"]["DiagnosisCommentInsight"][] | null;
+    };
+    /** DiagnosisModule[list[DiagnosisContentEvaluation]] */
+    DiagnosisModule_list_DiagnosisContentEvaluation__: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Data */
+      data?: components["schemas"]["DiagnosisContentEvaluation"][] | null;
+    };
+    /** DiagnosisModule[list[DiagnosisContentMixRow]] */
+    DiagnosisModule_list_DiagnosisContentMixRow__: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Data */
+      data?: components["schemas"]["DiagnosisContentMixRow"][] | null;
+    };
+    /** DiagnosisModule[list[DiagnosisReferenceWork]] */
+    DiagnosisModule_list_DiagnosisReferenceWork__: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Data */
+      data?: components["schemas"]["DiagnosisReferenceWork"][] | null;
+    };
+    /** DiagnosisModule[list[DiagnosisTopic]] */
+    DiagnosisModule_list_DiagnosisTopic__: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable" | "not_applicable";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Data */
+      data?: components["schemas"]["DiagnosisTopic"][] | null;
+    };
+    /** DiagnosisModules */
+    DiagnosisModules: {
+      health: components["schemas"]["DiagnosisModule_DiagnosisHealth_"];
+      profile: components["schemas"]["DiagnosisModule_DiagnosisProfile_"];
+      funnel: components["schemas"]["DiagnosisModule_DiagnosisFunnel_"];
+      contentMix: components["schemas"]["DiagnosisModule_list_DiagnosisContentMixRow__"];
+      ownComparison: components["schemas"]["DiagnosisModule_DiagnosisOwnComparison_"];
+      benchmarkAccounts: components["schemas"]["DiagnosisModule_list_DiagnosisBenchmarkAccount__"];
+      referenceWorks: components["schemas"]["DiagnosisModule_list_DiagnosisReferenceWork__"];
+      contentEvaluation: components["schemas"]["DiagnosisModule_list_DiagnosisContentEvaluation__"];
+      commentInsights: components["schemas"]["DiagnosisModule_list_DiagnosisCommentInsight__"];
+      actionCards: components["schemas"]["DiagnosisModule_list_DiagnosisActionCard__"];
+      topics: components["schemas"]["DiagnosisModule_list_DiagnosisTopic__"];
+      plan: components["schemas"]["DiagnosisModule_DiagnosisPlan_"];
+    };
+    /** DiagnosisOwnComparison */
+    DiagnosisOwnComparison: {
+      /** High */
+      high: components["schemas"]["DiagnosisWork"][];
+      /** Low */
+      low: components["schemas"]["DiagnosisWork"][];
+    };
+    /** DiagnosisPlan */
+    DiagnosisPlan: {
+      /** Calendar */
+      calendar: components["schemas"]["DiagnosisCalendarDay"][];
+      /** Priorreview */
+      priorReview: components["schemas"]["DiagnosisReview"][];
+    };
+    /** DiagnosisProfile */
+    DiagnosisProfile: {
+      business: components["schemas"]["DiagnosisFinding"];
+      persona: components["schemas"]["DiagnosisFinding"];
+      audience: components["schemas"]["DiagnosisFinding"];
+      serviceArea: components["schemas"]["DiagnosisFinding"];
+      positioning: components["schemas"]["DiagnosisFinding"];
+      homepageSuggestion?: components["schemas"]["DiagnosisFinding"] | null;
+    };
+    /** DiagnosisQuoteResponse */
+    DiagnosisQuoteResponse: {
+      /** Enabled */
+      enabled: boolean;
+      /** Freequota */
+      freeQuota: boolean;
+      /** Member */
+      member: boolean;
+      /** Pricecredits */
+      priceCredits: number | null;
+    };
+    /** DiagnosisReferenceWork */
+    DiagnosisReferenceWork: {
+      /** Evidencerefs */
+      evidenceRefs: string[];
+      /** Canonicalaccountid */
+      canonicalAccountId: string;
+      /** Canonicalvideoid */
+      canonicalVideoId: string;
+      /** Title */
+      title?: string | null;
+      /** Findings */
+      findings?: components["schemas"]["DiagnosisFinding"][];
+      /** Metrics */
+      metrics?: {
+        [key: string]: components["schemas"]["DiagnosisMetric"];
+      };
+      /** Hooks */
+      hooks?: components["schemas"]["DiagnosisFinding"][];
+      /** Structure */
+      structure?: components["schemas"]["DiagnosisFinding"][];
+      /** Adaptable */
+      adaptable?: components["schemas"]["DiagnosisFinding"][];
+      /** Avoid */
+      avoid?: components["schemas"]["DiagnosisFinding"][];
+    };
+    /** DiagnosisReportDocumentV2 */
+    DiagnosisReportDocumentV2: {
+      /**
+       * Schemaversion
+       * @default 2
+       * @constant
+       */
+      schemaVersion: 2;
+      /**
+       * Datalevel
+       * @enum {string}
+       */
+      dataLevel: "L1" | "L2";
+      /**
+       * Completeness
+       * @enum {string}
+       */
+      completeness: "complete" | "partial" | "basic_only";
+      /** Missingreasons */
+      missingReasons?: string[];
+      /** Findings */
+      findings?: components["schemas"]["DiagnosisFinding"][];
+      /** Evidence */
+      evidence?: components["schemas"]["DiagnosisEvidence"][];
+      account: components["schemas"]["DiagnosisAccountIdentity"];
+      /**
+       * Analysisstage
+       * @enum {string}
+       */
+      analysisStage:
+        | "snapshot"
+        | "own_analysis"
+        | "benchmark"
+        | "reference_analysis"
+        | "synthesis"
+        | "action_plan";
+      coverage: components["schemas"]["DiagnosisCoverage"];
+      /** Configversion */
+      configVersion: string;
+      /** Contentrubricversion */
+      contentRubricVersion?: string | null;
+      legacyScore: components["schemas"]["DiagnosisLegacyScore"];
+      modules: components["schemas"]["DiagnosisModules"];
+    };
+    /** DiagnosisReportResponse */
+    DiagnosisReportResponse: {
+      /** Taskid */
+      taskId: string;
+      /** Reportid */
+      reportId: string;
+      /** Snapshotversion */
+      snapshotVersion: number;
+      /**
+       * Kind
+       * @enum {string}
+       */
+      kind: "basic" | "final";
+      /**
+       * Createdat
+       * Format: date-time
+       */
+      createdAt: string;
+      report: components["schemas"]["DiagnosisReportDocumentV2"];
+    };
     /** DiagnosisRequest */
     DiagnosisRequest: {
       /** Input */
@@ -11906,6 +12578,190 @@ export interface components {
        * @default douyin
        */
       platform: string;
+    };
+    /** DiagnosisReview */
+    DiagnosisReview: {
+      /** Score */
+      score: number | null;
+      /**
+       * Recordedat
+       * Format: date-time
+       */
+      recordedAt: string;
+      /** Findings */
+      findings?: components["schemas"]["DiagnosisFinding"][];
+    };
+    /** DiagnosisTaskRequest */
+    DiagnosisTaskRequest: {
+      /** Input */
+      input: string;
+      /**
+       * Platform
+       * @default douyin
+       */
+      platform: string;
+      profile?: components["schemas"]["DiagnosisBusinessProfile"] | null;
+      /** Maxcredits */
+      maxCredits: number;
+    };
+    /** DiagnosisTaskResponse */
+    DiagnosisTaskResponse: {
+      /** Taskid */
+      taskId: string;
+      /** Reportid */
+      reportId: string;
+      /** Reportavailable */
+      reportAvailable: boolean;
+      /**
+       * Status
+       * @enum {string}
+       */
+      status:
+        | "QUEUED"
+        | "RUNNING"
+        | "SUCCEEDED"
+        | "PARTIAL"
+        | "FAILED"
+        | "CANCELED";
+      /** Stages */
+      stages: components["schemas"]["DiagnosisTaskStageResponse"][];
+      /** Missingreasons */
+      missingReasons: string[];
+      /** Errorcode */
+      errorCode: string | null;
+      /** Retryable */
+      retryable: boolean;
+      /** Quotedcredits */
+      quotedCredits: number;
+      /** Billedcredits */
+      billedCredits: number;
+      /** Isfree */
+      isFree: boolean;
+      /** Configversion */
+      configVersion: string;
+      /**
+       * Createdat
+       * Format: date-time
+       */
+      createdAt: string;
+      /** Completedat */
+      completedAt: string | null;
+    };
+    /** DiagnosisTaskStageResponse */
+    DiagnosisTaskStageResponse: {
+      /**
+       * Name
+       * @enum {string}
+       */
+      name:
+        | "snapshot"
+        | "own_analysis"
+        | "benchmark"
+        | "reference_analysis"
+        | "synthesis"
+        | "action_plan";
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "pending" | "running" | "succeeded" | "skipped" | "failed";
+      /** Processed */
+      processed: number;
+      /** Target */
+      target: number | null;
+      /** Startedat */
+      startedAt: string | null;
+      /** Completedat */
+      completedAt: string | null;
+      /** Errorcode */
+      errorCode: string | null;
+      /** Retryable */
+      retryable: boolean;
+    };
+    /** DiagnosisTaskSubmissionResponse */
+    DiagnosisTaskSubmissionResponse: {
+      /** Taskid */
+      taskId: string;
+      /** Reportid */
+      reportId: string;
+      /** Reportavailable */
+      reportAvailable: boolean;
+      /**
+       * Status
+       * @enum {string}
+       */
+      status:
+        | "QUEUED"
+        | "RUNNING"
+        | "SUCCEEDED"
+        | "PARTIAL"
+        | "FAILED"
+        | "CANCELED";
+      /** Stages */
+      stages: components["schemas"]["DiagnosisTaskStageResponse"][];
+      /** Missingreasons */
+      missingReasons: string[];
+      /** Errorcode */
+      errorCode: string | null;
+      /** Retryable */
+      retryable: boolean;
+      /** Quotedcredits */
+      quotedCredits: number;
+      /** Billedcredits */
+      billedCredits: number;
+      /** Isfree */
+      isFree: boolean;
+      /** Configversion */
+      configVersion: string;
+      /**
+       * Createdat
+       * Format: date-time
+       */
+      createdAt: string;
+      /** Completedat */
+      completedAt: string | null;
+      /**
+       * Disposition
+       * @enum {string}
+       */
+      disposition: "created" | "in_flight" | "idempotent" | "cached";
+    };
+    /** DiagnosisTopic */
+    DiagnosisTopic: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Topicid */
+      topicId: string;
+      /** Actionids */
+      actionIds: string[];
+      /** Titlecandidates */
+      titleCandidates: string[];
+      /** Opening */
+      opening: string;
+      /** Format */
+      format: string;
+      /** Durationseconds */
+      durationSeconds?: number | null;
+      /** Materials */
+      materials: string[];
+      rationale: components["schemas"]["DiagnosisFinding"];
+    };
+    /** DiagnosisWork */
+    DiagnosisWork: {
+      /** Evidencerefs */
+      evidenceRefs: string[];
+      /** Canonicalaccountid */
+      canonicalAccountId: string;
+      /** Canonicalvideoid */
+      canonicalVideoId: string;
+      /** Title */
+      title?: string | null;
+      /** Findings */
+      findings?: components["schemas"]["DiagnosisFinding"][];
+      /** Metrics */
+      metrics?: {
+        [key: string]: components["schemas"]["DiagnosisMetric"];
+      };
     };
     /** DiagnosticProviderResult */
     DiagnosticProviderResult: {
@@ -11937,6 +12793,25 @@ export interface components {
       latency_ms?: number | null;
       /** Message */
       message: string;
+    };
+    /** DimensionScore */
+    DimensionScore: {
+      /** Key */
+      key: string;
+      /** Label */
+      label: string;
+      /** Weight */
+      weight: number;
+      /** Score */
+      score: number;
+      /** Effective Full */
+      effective_full: number;
+      /** Full */
+      full: number;
+      /** Sub Scores */
+      sub_scores: components["schemas"]["SubScore"][];
+      /** Comment */
+      comment: string;
     };
     /** DisplaySettingWriteRequest */
     DisplaySettingWriteRequest: {
@@ -14884,6 +15759,20 @@ export interface components {
       /** Expected Version */
       expected_version: number;
     };
+    /** RiskWarning */
+    RiskWarning: {
+      /** Kind */
+      kind: string;
+      /** Label */
+      label: string;
+      /**
+       * Level
+       * @enum {string}
+       */
+      level: "high" | "medium" | "low";
+      /** Evidence */
+      evidence: string;
+    };
     /** RuntimeSettingsRequest */
     RuntimeSettingsRequest: {
       /** Max Generation Count Per Batch */
@@ -15862,6 +16751,21 @@ export interface components {
       needs_attention: number;
       /** Total Completed */
       total_completed: number;
+    };
+    /** SubScore */
+    SubScore: {
+      /** Key */
+      key: string;
+      /** Label */
+      label: string;
+      /** Score */
+      score: number;
+      /** Full */
+      full: number;
+      /** Counted */
+      counted: boolean;
+      /** Detail */
+      detail: string;
     };
     /** SummaryExportRequest */
     SummaryExportRequest: {
@@ -33167,6 +34071,223 @@ export interface operations {
           "application/json": {
             [key: string]: unknown;
           };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_account_diagnosis_v2_quote_api_account_diagnosis_v2_quote_get: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisQuoteResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  submit_account_diagnosis_v2_task_api_account_diagnosis_v2_tasks_post: {
+    parameters: {
+      query?: never;
+      header: {
+        "Idempotency-Key": string;
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DiagnosisTaskRequest"];
+      };
+    };
+    responses: {
+      /** @description OK */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisTaskSubmissionResponse"];
+        };
+      };
+      /** @description Successful Response */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisTaskSubmissionResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_account_diagnosis_v2_task_api_account_diagnosis_v2_tasks__task_id__get: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        task_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisTaskResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  cancel_account_diagnosis_v2_task_api_account_diagnosis_v2_tasks__task_id__cancel_post: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        task_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisTaskResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_account_diagnosis_v2_report_api_account_diagnosis_v2_reports__report_id__get: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        report_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisReportResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  get_account_diagnosis_v2_evidence_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__get: {
+    parameters: {
+      query?: {
+        snapshotVersion?: number | null;
+      };
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        report_id: string;
+        evidence_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisEvidenceResponse"];
         };
       };
       /** @description Validation Error */
