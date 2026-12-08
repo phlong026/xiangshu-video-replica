@@ -473,6 +473,18 @@ def submit_task(
     pricing = _pricing(conn, owner)
     if pricing is None:
         raise _error(503, "ACCOUNT_DIAGNOSIS_NOT_CONFIGURED", "账号诊断暂未开放，请联系管理员。")
+    from app.account_diagnosis_profile_store import stamp_profile_options
+
+    # 原请求指纹固定重试身份，服务端修订只影响新任务的采集与缓存。
+    effective_options = stamp_profile_options(
+        conn,
+        actor_id=actor_id,
+        wallet_owner_id=owner,
+        platform=platform,
+        request_options=request_options or {},
+    )
+    options_json = _json(effective_options)
+    options_hash = _fingerprint(effective_options)
     canonical = _known_canonical(conn, actor_id=actor_id, owner=owner, target=target)
     cached = _cached_task(
         conn,

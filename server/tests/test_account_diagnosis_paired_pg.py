@@ -1,0 +1,518 @@
+"""经生产阶段、PG 发布与真实 HTTP 路由验收配对结果。"""
+
+# pytest fixtures are imported by parameter name.
+# ruff: noqa: F401, F811
+import hashlib
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import psycopg
+import pytest
+from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals
+from test_account_diagnosis_media_analysis import _model, storage, videos
+from test_account_diagnosis_pg import _FakeClient
+from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
+from test_account_diagnosis_source import _BENCHMARK_PEERS, _GetTransport, _search_card
+from test_account_diagnosis_v2_pg import (
+    ACCOUNT_LINK,
+    CANONICAL_ID,
+    V2,
+    _submit,
+    client,
+    registration_dsn,
+    route_state,
+)
+from test_customer_registration import client as registration_client
+
+from app import account_diagnosis_paired_worker as paired
+from app.account_diagnosis_contract import (
+    DiagnosisEvidence,
+    DiagnosisEvidenceGrant,
+    prepare_report_snapshot,
+)
+from app.account_diagnosis_job import PHASES, bind_canonical_account, finish_task
+from app.account_diagnosis_media_analysis import AuthorizedMedia
+from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
+from app.account_diagnosis_profile_publication import CollectedSegment
+from app.account_diagnosis_relative_metrics import RULE_VERSION, RelativeWork, WorkId
+from app.db_portable import BusinessConnection
+from app.generation_worker import run_pg_worker_once
+from app.viral_tikhub import DouyinUserPost, DouyinUserPostPage, ViralSourceClient
+
+pytestmark = pytest.mark.pg
+
+
+def _prepare_fixture(mode, storage, videos, monkeypatch):
+    collected = datetime.now(UTC)
+    published = collected - timedelta(days=7)
+    counts = (0, 10, 20, 30, 40, None) if mode == "public" else (10, 20, 30, 40, 50, 60)
+
+    class AccountCapture(_FakeClient):
+        def douyin_user_profile(self, *, sec_user_id):
+            return replace(
+                super().douyin_user_profile(sec_user_id=sec_user_id),
+                signature="主营：乡墅设计；角色：设计师；服务范围：湖南",
+            )
+
+        def douyin_user_posts(self, **_):
+            rows = [
+                DouyinUserPost(
+                    f"own-{i}",
+                    "湖南乡墅户型及预算",
+                    int(published.timestamp()),
+                    count if count is not None else 0,
+                    0,
+                    0,
+                    0,
+                    100 * i * i if mode != "public" and i < 6 else None,
+                    6000,
+                )
+                for i, count in enumerate(counts, 1)
+            ]
+            return DouyinUserPostPage([*rows, rows[0]], None, False)
+
+    monkeypatch.setattr(
+        "app.account_diagnosis_basic_worker.account_diagnosis_client_from_settings",
+        lambda _: AccountCapture(),
+    )
+    cards = [
+        _search_card(str(200 + i), account=_BENCHMARK_PEERS[i % 2], likes=10 * i)
+        for i in range(1, 6)
+    ]
+    for card in cards:
+        card["data"]["aweme_info"]["create_time"] = int(published.timestamp())
+    transport = _GetTransport({"business_data": cards})
+    monkeypatch.setenv("ACCOUNT_DIAGNOSIS_DISABLED", "0")
+    monkeypatch.setattr(
+        "app.account_diagnosis_benchmark.account_diagnosis_client_from_settings",
+        lambda _: ViralSourceClient(api_key="fixture-only", transport=transport),
+    )
+    asset = videos["silent"]
+    stored = storage.put_object("pairing/synthetic.mp4", asset, content_type="video/mp4")
+    media_hash = hashlib.sha256(asset).hexdigest()
+    routes = {}
+
+    def observe(request):
+        for evidence in request.evidence:
+            routes[evidence.work_id] = request.route
+        return _model(request)
+
+    def collect(scope, actor_id, as_of):
+        assert actor_id != scope.owner_id
+
+        def grant(work_id, identifier, fields, *, media=False):
+            evidence = DiagnosisEvidence(
+                evidenceId=identifier,
+                platform="douyin",
+                canonicalAccountId=work_id.canonical_account_id,
+                canonicalVideoId=work_id.canonical_video_id,
+                capturedAt=as_of,
+                source="media" if media else "public",
+                coveredFields=fields,
+                timeMs=100 if media else None,
+            )
+            return DiagnosisEvidenceGrant(
+                scope.report_id,
+                scope.task_id,
+                scope.owner_id,
+                scope.target_account_id,
+                evidence,
+            )
+
+        own = [WorkId("douyin", scope.target_account_id, f"own-{i}") for i in range(1, 7)]
+        peers = [WorkId("douyin", _BENCHMARK_PEERS[i % 2], str(200 + i)) for i in range(1, 6)]
+        profiles = {
+            key: ProfileWork(
+                key.canonical_video_id,
+                published,
+                (
+                    WorkObservation(
+                        "visual",
+                        f"format-{key.canonical_video_id}",
+                        format=WorkFormat.CASE_SHOWCASE,
+                    ),
+                ),
+            )
+            for key in [*own, *peers]
+        }
+        format_grants = [
+            grant(key, f"format-{key.canonical_video_id}", ("format",), media=True)
+            for key in profiles
+        ]
+        segments = ()
+        if mode != "public":
+            real = WorkFormat.REAL_PERSON_TALKING
+            site = WorkFormat.CONSTRUCTION_FOOTAGE
+            for key in own:
+                voice_ref = f"voice-{key.canonical_video_id}"
+                format_grants.append(grant(key, voice_ref, ("format",), media=True))
+                profiles[key] = ProfileWork(
+                    key.canonical_video_id,
+                    published,
+                    (
+                        WorkObservation("media_provenance", voice_ref, format=real),
+                        WorkObservation(
+                            "media_provenance", f"format-{key.canonical_video_id}", format=site
+                        ),
+                    ),
+                )
+            key = own[0]
+            format_grants.append(grant(key, "shared-own-1", ("format",), media=True))
+            profiles[key] = ProfileWork(
+                key.canonical_video_id,
+                published,
+                (
+                    WorkObservation(
+                        "media_provenance", "shared-own-1", format=real, segment_id="clip-a"
+                    ),
+                    WorkObservation(
+                        "media_provenance", "voice-own-1", format=real, segment_id="clip-a"
+                    ),
+                    WorkObservation(
+                        "media_provenance", "shared-own-1", format=site, segment_id="clip-b"
+                    ),
+                    WorkObservation(
+                        "media_provenance", "shared-own-1", format=WorkFormat.DIGITAL_HUMAN_TALKING
+                    ),
+                ),
+            )
+            segments = (
+                CollectedSegment("own-1", "clip-a", 0, 400),
+                CollectedSegment("own-1", "clip-b", 50, 700),
+            )
+        works = []
+        for i, (key, count) in enumerate(zip(own, counts, strict=True), 1):
+            has_play = mode != "public" and i < 6
+            ref = f"observed-{key.canonical_video_id}"
+            row = RelativeWork(
+                key,
+                published,
+                None,
+                follower_count=50_000,
+                digg_count=count,
+                comment_count=0,
+                collect_count=0,
+                share_count=0,
+                play_count=100 * i * i if has_play else None,
+                play_definition="fixture_plays_v1" if has_play else None,
+                play_evidence_ref=ref if has_play else None,
+            )
+            fields = ["comments", "favorites", "shares"]
+            if count is not None:
+                fields.append("likes")
+            if has_play:
+                fields += ["plays", "playDefinition"]
+            works.append(paired.CapturedPerformance(row, grant(key, ref, tuple(fields))))
+        works.append(works[0])
+        if mode != "public":
+            works.extend(
+                [
+                    paired.CapturedPerformance(
+                        replace(works[5].work, play_count=360),
+                        grant(
+                            own[5],
+                            "split-count",
+                            ("likes", "comments", "favorites", "shares", "plays"),
+                        ),
+                    ),
+                    paired.CapturedPerformance(
+                        replace(works[5].work, play_definition="fixture_plays_v1"),
+                        grant(
+                            own[5],
+                            "split-definition",
+                            ("likes", "comments", "favorites", "shares", "playDefinition"),
+                        ),
+                    ),
+                ]
+            )
+        return paired.PairingInputs(
+            works=tuple(works),
+            grants=tuple(format_grants),
+            profiles=profiles,
+            segments=segments,
+            media={
+                key: AuthorizedMedia(scope, key, stored.uri, media_hash, as_of, "video")
+                for key in [*own, *peers[:1]]
+            },
+            model=observe,
+        )
+
+    return paired.PairedDiagnosis(storage, collect, external_search_allowed=True), transport, routes
+
+
+@pytest.mark.parametrize("mode", ("play", "public"))
+def test_paired_worker_publishes_actual_stages_and_releases_credits(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    mode,
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    analysis, transport, routes = _prepare_fixture(mode, storage, videos, monkeypatch)
+    response = _submit(client, actors.sub_headers, f"paired-{mode}")
+    assert response.status_code == 202, response.text
+    submitted = response.json()
+    report_path = f"{V2}/reports/{submitted['reportId']}"
+    assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-pair",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=analysis,
+        )
+        == 1
+    )
+    task = client.get(f"{V2}/tasks/{submitted['taskId']}", headers=actors.sub_headers).json()
+    assert (task["reportId"], task["status"], task["billedCredits"]) == (
+        submitted["reportId"],
+        "PARTIAL",
+        0,
+    )
+    progress = {row["name"]: (row["processed"], row["target"]) for row in task["stages"]}
+    assert progress["snapshot"] == (6, 6)
+    assert progress["own_analysis"] == (4, 6)
+    assert progress["benchmark"] == (2, 5)
+    assert progress["reference_analysis"] == (1, 6)
+    response = client.get(report_path, headers=actors.sub_headers)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    report = payload["report"]
+    assert payload["snapshotVersion"] == 2
+    assert report["completeness"] == "partial" and report["missingReasons"]
+    assert report["legacyScore"]["sample_size"] == 6
+    assert report["coverage"] == {
+        "ownTarget": 6,
+        "ownAnalyzed": 4,
+        "benchmarkTarget": 5,
+        "benchmarkFound": 2,
+        "referenceTarget": 6,
+        "referenceAnalyzed": 1,
+    }
+    own = report["modules"]["ownComparison"]["data"]
+    selection = own["selection"]
+    assert selection["ruleVersion"] == RULE_VERSION
+    assert selection["basis"] == (
+        "public_interactions" if mode == "public" else "interactions_per_play"
+    )
+    assert selection["sampleSize"] == 5
+    assert selection["limitation"] == "insufficient_comparable_works"
+    assert len(set(selection["selectedHigh"] + selection["selectedLow"])) == 4
+    assert selection["selectedHigh"] == (
+        ["own-5", "own-4"] if mode == "public" else ["own-1", "own-2"]
+    )
+    assert selection["selectedLow"] == (
+        ["own-1", "own-2"] if mode == "public" else ["own-5", "own-4"]
+    )
+    assert {row["canonicalVideoId"] for row in own["high"] + own["low"]} == set(
+        selection["selectedHigh"] + selection["selectedLow"]
+    )
+    if mode == "play":
+        assert selection["playDefinition"] == "fixture_plays_v1"
+        assert own["high"][0]["metrics"]["plays"]["value"] == 100
+        assert set(selection["evidenceRefs"]) == {f"observed-own-{i}" for i in range(1, 6)}
+        own_id = WorkId("douyin", CANONICAL_ID, "own-1")
+        assert routes[own_id] == "mixed"
+        conflict = next(
+            finding for finding in report["findings"] if "无法唯一定位" in finding["text"]
+        )
+        assert set(conflict["evidenceRefs"]) == {"voice-own-1", "shared-own-1"}
+        assert all(
+            row["canonicalVideoId"] == "own-1"
+            for row in report["evidence"]
+            if row["evidenceId"] in conflict["evidenceRefs"]
+        )
+    else:
+        assert own["low"][0]["metrics"]["likes"]["value"] == 0
+        assert own["low"][0]["metrics"]["plays"]["status"] == "unknown"
+        assert "OWN_INTERACTION_OBSERVATION_UNAVAILABLE" in report["missingReasons"]
+    (reference,) = report["modules"]["referenceWorks"]["data"]
+    assert reference["canonicalVideoId"] == "201"
+    assert reference["performance"]["sampleSize"] == 5
+    assert reference["performance"]["median"] == pytest.approx(0.3)
+    assert reference["metrics"]["relativeIndex"]["value"] == pytest.approx(1 / 3)
+    reference_refs = set(report["modules"]["referenceWorks"]["evidenceRefs"])
+    assert {
+        row["canonicalVideoId"] for row in report["evidence"] if row["evidenceId"] in reference_refs
+    } == {"201", "202", "203", "204", "205"}
+    assert transport.requests
+    assert client.get(report_path, headers=actors.outsider_headers).status_code == 404
+    evidence = next(row for row in report["evidence"] if row["timeMs"] is not None)
+    evidence_path = f"{report_path}/evidence/{evidence['evidenceId']}"
+    assert (
+        client.get(f"{evidence_path}?snapshotVersion=1", headers=actors.sub_headers).status_code
+        == 404
+    )
+    assert (
+        client.get(f"{evidence_path}?snapshotVersion=2", headers=actors.sub_headers).json()[
+            "evidence"
+        ]
+        == evidence
+    )
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in effects.snapshots] == [1, 2]
+    assert (
+        _submit(client, actors.sub_headers, f"paired-{mode}").json()["taskId"]
+        == submitted["taskId"]
+    )
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == effects
+    print(
+        f"{mode}: HTTP final v2; own 4/6; peer 2/5; reference 1/6; wallet (100,0); RESERVE/RELEASE"
+    )
+
+
+def test_paired_publication_rejects_wrong_scope_work_and_segment_atomically(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    analysis, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    submitted = _submit(client, actors.sub_headers, "rejected-paired").json()
+    original = paired.finish_task
+    rejected = []
+
+    def invalidate(conn, *, report=None, **kwargs):
+        if report is None:
+            return original(conn, **kwargs)
+        source = next(row for row in report.report.evidence if row.timeMs is not None)
+        for change in (
+            {"canonicalAccountId": "unrelated-account"},
+            {"canonicalVideoId": "unrelated-video"},
+            {"timeMs": (source.timeMs or 0) + 1, "endTimeMs": (source.timeMs or 0) + 2},
+        ):
+            evidence = [
+                row.model_copy(update=change) if row == source else row
+                for row in report.report.evidence
+            ]
+            forged = replace(report, report=report.report.model_copy(update={"evidence": evidence}))
+            with pytest.raises(ValueError):
+                original(conn, report=forged, **kwargs)
+            rejected.append(next(iter(change)))
+        raise RuntimeError("fixture rejects publication and rolls back final transaction")
+
+    monkeypatch.setattr(paired, "finish_task", invalidate)
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-reject", storage=storage, max_tasks=1, diagnosis_analysis=analysis
+        )
+        == 1
+    )
+    assert rejected == ["canonicalAccountId", "canonicalVideoId", "timeMs"]
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (92, 8)
+    assert [row[0] for row in effects.ledger] == ["RESERVE"]
+    assert [row[2] for row in effects.snapshots] == [1]
+    task_path = f"{V2}/tasks/{submitted['taskId']}"
+    report_path = f"{V2}/reports/{submitted['reportId']}"
+    assert client.get(task_path, headers=actors.sub_headers).json()["status"] == "RUNNING"
+    assert client.get(report_path, headers=actors.sub_headers).json()["snapshotVersion"] == 1
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
+            (submitted["taskId"],),
+        )
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-reject-retry", storage=storage, max_tasks=1, diagnosis_analysis=analysis
+        )
+        == 1
+    )
+    assert client.get(task_path, headers=actors.sub_headers).json()["status"] == "PARTIAL"
+    recovered = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert recovered.wallet == (100, 0)
+    assert [row[0] for row in recovered.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in recovered.snapshots] == [1]
+    print("Rejected account/video/segment. Prior snapshot kept and reserve released once on retry.")
+
+
+def test_http_corrections_invalidate_complete_cache_but_keep_original_idempotency(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+):
+    actors = diagnosis_principals
+    headers = actors.master_headers
+    _prepare_fixture("play", storage, videos, monkeypatch)
+    task = _submit(client, headers, "complete-before-revision").json()
+
+    # 使用既有 M1 完整交付夹具验证收费缓存，M2 部分报告另走真实阶段。
+    lease = _acquire(route_state)
+    with psycopg.connect(route_state) as raw:
+        bind_canonical_account(
+            BusinessConnection.postgres(raw), lease=lease, canonical_account_id=CANONICAL_ID
+        )
+    for phase in PHASES:
+        _mark_stage(route_state, lease, phase)
+    document, grants = _report_and_grants(lease, task["reportId"], complete=True)
+    with psycopg.connect(route_state) as raw:
+        finish_task(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            status="SUCCEEDED",
+            report=prepare_report_snapshot(document, grants),
+        )
+    report_path = f"{V2}/reports/{task['reportId']}"
+    old_report = client.get(report_path, headers=headers).json()
+    complete = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert complete.wallet == (92, 0)
+    assert _submit(client, headers, "cache-before-revision").json()["disposition"] == "cached"
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == complete
+
+    correction_path = f"{report_path}/profile-corrections"
+    response = client.patch(correction_path, headers=headers, json={"serviceArea": "湖州市"})
+    assert response.status_code == 200, response.text
+    saved = response.json()[0]
+    assert saved["value"] == "湖州市"
+    original = _submit(client, headers, "complete-before-revision").json()
+    assert (original["disposition"], original["taskId"]) == ("idempotent", task["taskId"])
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == complete
+
+    fresh = _submit(client, headers, "new-after-revision")
+    assert fresh.status_code == 202 and fresh.json()["reportId"] != task["reportId"]
+    assert run_pg_worker_once(worker_id="m2-profile", storage=storage, max_tasks=1) == 1
+    fresh_path = f"{V2}/reports/{fresh.json()['reportId']}"
+    profile = client.get(fresh_path, headers=headers).json()["report"]["modules"]["profile"]["data"]
+    assert profile["serviceArea"]["text"] == "湖州市"
+    assert profile["serviceArea"]["evidenceRefs"] == [saved["evidenceRef"]]
+    assert client.get(report_path, headers=headers).json() == old_report
+
+    inline = client.post(
+        f"{V2}/tasks",
+        headers={**headers, "Idempotency-Key": "inline-null"},
+        json={"input": ACCOUNT_LINK, "maxCredits": 8, "profile": {"serviceArea": None}},
+    )
+    assert inline.status_code == 202, inline.text
+    assert run_pg_worker_once(worker_id="m2-inline", storage=storage, max_tasks=1) == 1
+    inline_path = f"{V2}/reports/{inline.json()['reportId']}"
+    profile = client.get(inline_path, headers=headers).json()["report"]["modules"]["profile"][
+        "data"
+    ]
+    assert profile["serviceArea"]["kind"] == "unknown"
+    assert profile["serviceArea"]["evidenceRefs"] == ["profile-request-service_area"]
+    final = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert final.wallet == (92, 0)
+    assert [row[0] for row in final.ledger] == [
+        "RESERVE",
+        "SETTLE",
+        "RESERVE",
+        "RELEASE",
+        "RESERVE",
+        "RELEASE",
+    ]
+    assert client.get(report_path, headers=headers).json() == old_report
+    print("Profile update bypassed complete cache, preserved idempotency and billed only once.")

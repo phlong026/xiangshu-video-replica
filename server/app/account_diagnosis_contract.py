@@ -224,9 +224,49 @@ class DiagnosisWork(DiagnosisSubject):
     metrics: dict[DiagnosisId, DiagnosisMetric] = Field(default_factory=dict)
 
 
+class DiagnosisPerformanceGroup(DiagnosisModel):
+    ruleVersion: DiagnosisId
+    basis: Literal["public_interactions", "interactions_per_play"]
+    playDefinition: DiagnosisId | None = None
+    windowDays: Literal[30, 90]
+    sampleSize: Count
+    accountCount: Count
+    median: Annotated[float, Field(ge=0)]
+    missingReason: NonEmptyText | None = None
+
+    @model_validator(mode="after")
+    def validate_basis(self) -> Self:
+        if (self.basis == "interactions_per_play") != (self.playDefinition is not None):
+            raise ValueError("播放口径必须包含明确分母定义")
+        return self
+
+
+class DiagnosisOwnSelection(DiagnosisPerformanceGroup, DiagnosisEvidenceRefs):
+    selectedHigh: list[DiagnosisId]
+    selectedLow: list[DiagnosisId]
+    limitation: NonEmptyText | None = None
+
+    @model_validator(mode="after")
+    def validate_selection(self) -> Self:
+        selected = [*self.selectedHigh, *self.selectedLow]
+        if len(set(selected)) != len(selected) or len(selected) > self.sampleSize:
+            raise ValueError("高低样本必须互异且属于实际可比组")
+        return self
+
+
 class DiagnosisOwnComparison(DiagnosisModel):
     high: list[DiagnosisWork]
     low: list[DiagnosisWork]
+    selection: DiagnosisOwnSelection | None = None
+
+    @model_validator(mode="after")
+    def validate_selected_works(self) -> Self:
+        if self.selection is not None and (
+            {work.canonicalVideoId for work in self.high} - set(self.selection.selectedHigh)
+            or {work.canonicalVideoId for work in self.low} - set(self.selection.selectedLow)
+        ):
+            raise ValueError("已分析作品必须属于实际选样结果")
+        return self
 
 
 class DiagnosisBenchmarkAccount(DiagnosisSubject):
@@ -236,6 +276,7 @@ class DiagnosisBenchmarkAccount(DiagnosisSubject):
 
 
 class DiagnosisReferenceWork(DiagnosisWork):
+    performance: DiagnosisPerformanceGroup | None = None
     hooks: list[DiagnosisFinding] = Field(default_factory=list)
     structure: list[DiagnosisFinding] = Field(default_factory=list)
     adaptable: list[DiagnosisFinding] = Field(default_factory=list)

@@ -1,0 +1,628 @@
+"""在 M1 租约内运行 M2 阶段，投影已采集的事实和独立证据清单。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from typing import Any, Literal, cast
+
+from app.account_diagnosis_basic_worker import Connection
+from app.account_diagnosis_benchmark import (
+    BenchmarkDiscovery,
+    BenchmarkFormatEvidence,
+    BenchmarkScope,
+    CapturedWork,
+    CaptureSource,
+    compare_benchmark_works,
+    discover_benchmarks,
+)
+from app.account_diagnosis_contract import (
+    DiagnosisEvidence,
+    DiagnosisEvidenceGrant,
+    DiagnosisReportPublication,
+    _reference_holders,
+    prepare_report_snapshot,
+    validate_report_document,
+)
+from app.account_diagnosis_job import DiagnosisLease, checkpoint_for, finish_task, record_phase
+from app.account_diagnosis_media_analysis import (
+    AuthorizedMedia,
+    Evidence,
+    EvidenceScope,
+    MediaModel,
+    OwnMediaAnalysis,
+    PerformanceObservation,
+    Transcribe,
+    analyze_own_works,
+    analyze_work,
+)
+from app.account_diagnosis_profile import (
+    ProfileWork,
+    classify_work,
+)
+from app.account_diagnosis_profile_publication import CollectedSegment, prepare_profile_publication
+from app.account_diagnosis_profile_store import collect_task_profile_corrections
+from app.account_diagnosis_relative_metrics import (
+    RULE_VERSION,
+    ComparableMedian,
+    PeerComparison,
+    PerformanceCohort,
+    RelativeWork,
+    WorkId,
+    WorkPerformance,
+)
+from app.account_diagnosis_scoring import DiagnosisSnapshot
+from app.storage import StorageAdapter
+
+_PARTIAL = "ACCOUNT_DIAGNOSIS_CORE_STAGES_INCOMPLETE"
+
+
+@dataclass(frozen=True)
+class CapturedPerformance:
+    work: RelativeWork
+    grant: DiagnosisEvidenceGrant
+
+
+@dataclass(frozen=True)
+class PairingInputs:
+    """采集端输入。媒体授权、格式观察及播放观测必须已绑定任务和作品。"""
+
+    works: tuple[CapturedPerformance, ...] = ()
+    grants: tuple[DiagnosisEvidenceGrant, ...] = ()
+    profiles: Mapping[WorkId, ProfileWork] = field(default_factory=dict)
+    segments: tuple[CollectedSegment, ...] = ()
+    media: Mapping[WorkId, AuthorizedMedia] = field(default_factory=dict)
+    model: MediaModel | None = None
+    transcribe: Transcribe | None = None
+
+
+type CollectPairingInputs = Callable[[EvidenceScope, str, datetime], PairingInputs]
+
+
+def _grant(scope: EvidenceScope, evidence: DiagnosisEvidence) -> DiagnosisEvidenceGrant:
+    return DiagnosisEvidenceGrant(
+        scope.report_id, scope.task_id, scope.owner_id, scope.target_account_id, evidence
+    )
+
+
+def _evidence_id(item: DiagnosisEvidence) -> WorkId:
+    return WorkId(item.platform, item.canonicalAccountId, item.canonicalVideoId or "")
+
+
+def _collect_grants(
+    scope: EvidenceScope, grants: Sequence[DiagnosisEvidenceGrant]
+) -> dict[str, DiagnosisEvidenceGrant]:
+    verified: dict[str, DiagnosisEvidenceGrant] = {}
+    for item in grants:
+        if item != _grant(scope, item.evidence):
+            raise ValueError("证据授权与诊断任务不一致")
+        _remember_grant(verified, item)
+    return verified
+
+
+def _remember_grant(
+    grants: dict[str, DiagnosisEvidenceGrant], item: DiagnosisEvidenceGrant
+) -> None:
+    if grants.setdefault(item.evidence.evidenceId, item) != item:
+        raise ValueError("证据记录存在冲突")
+
+
+def _verified_profiles(
+    supplied: Mapping[WorkId, ProfileWork], grants: Mapping[str, DiagnosisEvidenceGrant]
+) -> dict[WorkId, ProfileWork]:
+    result = {}
+    for work_id, profile in supplied.items():
+        if profile.canonical_video_id != work_id.canonical_video_id:
+            raise ValueError("画像作品标识与证据不一致")
+        for observation in profile.observations:
+            item = grants.get(observation.evidence_ref)
+            if (
+                item is None
+                or _evidence_id(item.evidence) != work_id
+                or item.evidence.status != "available"
+            ):
+                raise ValueError("画像观察缺少同作品的有效证据")
+        result[work_id] = profile
+    return result
+
+
+def _own_inputs(
+    inputs: PairingInputs,
+    scope: EvidenceScope,
+    captured: set[WorkId],
+    profiles: Mapping[WorkId, ProfileWork],
+    as_of: datetime,
+) -> list[RelativeWork]:
+    result = []
+    for row in inputs.works:
+        work = row.work
+        evidence = row.grant.evidence
+        if work.id not in captured or work.id.canonical_account_id != scope.target_account_id:
+            raise ValueError("指标作品不属于已采集的诊断账号")
+        if (
+            row.grant != _grant(scope, evidence)
+            or _evidence_id(evidence) != work.id
+            or evidence.capturedAt != as_of
+            or evidence.source not in ("public", "authorized")
+            or evidence.status != "available"
+        ):
+            raise ValueError("互动观测与诊断作品或快照不一致")
+        covered = set(evidence.coveredFields)
+        metric_fields = {
+            "likes": work.digg_count,
+            "comments": work.comment_count,
+            "favorites": work.collect_count,
+            "shares": work.share_count,
+            "plays": work.play_count,
+            "playDefinition": work.play_definition,
+        }
+        if {key for key, value in metric_fields.items() if value is not None} != (
+            covered & metric_fields.keys()
+        ):
+            raise ValueError("指标观测与实际覆盖字段不一致")
+        if work.play_evidence_ref is not None:
+            if (
+                work.play_evidence_ref != evidence.evidenceId
+                or not {"plays", "playDefinition"} <= covered
+            ):
+                raise ValueError("播放数值和分母缺少同作品观测")
+        elif work.play_count is not None and work.play_definition is not None:
+            work = replace(work, play_count=None, play_definition=None)
+        profile = profiles.get(work.id)
+        forms = classify_work(profile).formats if profile is not None else ()
+        form = str(forms[0].value) if len(forms) == 1 else "mixed" if forms else None
+        result.append(replace(work, content_form=form))
+    return result
+
+
+def _media_grant(scope: EvidenceScope, record: Evidence) -> DiagnosisEvidenceGrant:
+    if record.scope != scope:
+        raise ValueError("媒体证据与诊断任务不一致")
+    return _grant(scope, DiagnosisEvidence.model_validate(record.contract_record()))
+
+
+def _group_data(baseline: ComparableMedian, window_days: int) -> dict[str, Any]:
+    return {
+        "ruleVersion": RULE_VERSION,
+        "basis": baseline.basis.kind,
+        "playDefinition": baseline.basis.play_definition or None,
+        "windowDays": window_days,
+        "sampleSize": baseline.work_count,
+        "accountCount": baseline.account_count,
+        "median": baseline.median,
+        "missingReason": baseline.unavailable_reason,
+    }
+
+
+def _own_fragment(own: OwnMediaAnalysis) -> dict[str, Any]:
+    comparison = cast(dict[str, Any], own.report_fragment()["ownComparison"])
+    selected = own.selection
+    if comparison["data"] is not None and selected.baseline is not None:
+        group = _group_data(selected.baseline, selected.window_days)
+        comparison["data"]["selection"] = {
+            **group,
+            "selectedHigh": [item.work.id.canonical_video_id for item in selected.high],
+            "selectedLow": [item.work.id.canonical_video_id for item in selected.low],
+            "limitation": selected.limitation,
+            "evidenceRefs": list(own.baseline_evidence_refs),
+        }
+    return comparison
+
+
+def _performance_observation(
+    scope: EvidenceScope, row: CapturedPerformance
+) -> PerformanceObservation:
+    proof = row.grant.evidence
+    return PerformanceObservation(
+        Evidence(
+            proof.evidenceId,
+            scope,
+            row.work.id,
+            "performance",
+            proof.source,
+            proof.capturedAt,
+            proof.coveredFields,
+        ),
+        digg_count=row.work.digg_count,
+        comment_count=row.work.comment_count,
+        collect_count=row.work.collect_count,
+        share_count=row.work.share_count,
+        play_count=row.work.play_count,
+        play_definition=row.work.play_definition,
+    )
+
+
+def _section(data: object, reasons: Sequence[str]) -> dict[str, Any]:
+    return {
+        "status": "unavailable" if data is None else "partial" if reasons else "available",
+        "missingReasons": list(reasons),
+        "data": data,
+    }
+
+
+def _measured(value: int | float, evidence: DiagnosisEvidence) -> dict[str, Any]:
+    return {
+        "value": value,
+        "status": "measured",
+        "metricSource": evidence.source,
+        "evidenceRefs": [evidence.evidenceId],
+    }
+
+
+def _unknown_metric(reason: str) -> dict[str, Any]:
+    return {"value": None, "status": "unknown", "missingReason": reason}
+
+
+def _benchmark_grant(scope: EvidenceScope, fact: CapturedWork) -> DiagnosisEvidenceGrant:
+    fields = ("benchmarkObservation",) + tuple(
+        field_name
+        for field_name, value in (
+            ("likes", fact.likes),
+            ("comments", fact.comments),
+            ("favorites", fact.collects),
+            ("shares", fact.shares),
+            ("plays", fact.play_count),
+            ("playDefinition", fact.play_definition),
+        )
+        if value is not None
+    )
+    return _grant(
+        scope,
+        DiagnosisEvidence(
+            evidenceId=fact.evidence_ref,
+            platform="douyin",
+            canonicalAccountId=fact.canonical_account_id or "",
+            canonicalVideoId=fact.canonical_video_id,
+            source="authorized" if fact.source == CaptureSource.PRIVATE_POOL else "public",
+            capturedAt=fact.captured_at,
+            coveredFields=fields,
+        ),
+    )
+
+
+def _ranked_works(
+    comparison: PeerComparison,
+) -> dict[WorkId, tuple[PerformanceCohort, WorkPerformance]]:
+    # 对照指标按分桶使用，优先有可靠分母的播放组，同一作品只承担一次参考位。
+    result: dict[WorkId, tuple[PerformanceCohort, WorkPerformance]] = {}
+    for cohort in sorted(
+        comparison.cohorts,
+        key=lambda row: (
+            row.baseline.unavailable_reason is not None,
+            row.baseline.basis.kind != "interactions_per_play",
+        ),
+    ):
+        for performance in cohort.works:
+            result.setdefault(performance.work.id, (cohort, performance))
+    return result
+
+
+def _peer_fragments(
+    discovery: BenchmarkDiscovery,
+    comparison: PeerComparison,
+    inputs: PairingInputs,
+    profiles: Mapping[WorkId, ProfileWork],
+    scope: EvidenceScope,
+    storage: StorageAdapter,
+    grants: dict[str, DiagnosisEvidenceGrant],
+    benchmark_target: int,
+    reference_target: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    facts = {row.evidence_ref: row for row in discovery.collection.works}
+    candidates = {row.canonical_video_id: row for row in discovery.shortlist.candidates}
+    ranked = _ranked_works(comparison)
+    measured_accounts = {work_id.canonical_account_id for work_id in ranked}
+    accounts: list[dict[str, Any]] = []
+    for row in discovery.shortlist.accounts:
+        if len(accounts) == benchmark_target:
+            break
+        if row.canonical_account_id not in measured_accounts:
+            continue
+        matches = [
+            facts[ref]
+            for ref in row.evidence_refs
+            if facts[ref].canonical_account_id == row.canonical_account_id
+        ]
+        if not matches:
+            continue
+        for fact in matches:
+            _remember_grant(grants, _benchmark_grant(scope, fact))
+        refs = list(dict.fromkeys(fact.evidence_ref for fact in matches))
+        accounts.append(
+            {
+                "canonicalAccountId": row.canonical_account_id,
+                "nickname": matches[0].nickname,
+                "followerCount": row.follower_count,
+                "matchReason": {
+                    "text": "候选作品命中本次行业查询条件。",
+                    "kind": "observed",
+                    "evidenceRefs": refs,
+                },
+                "evidenceRefs": refs,
+            }
+        )
+
+    references: list[dict[str, Any]] = []
+    group_refs: dict[str, None] = {}
+    peer_ids = {row["canonicalAccountId"] for row in accounts}
+    for work_id, (cohort, performance) in ranked.items():
+        if len(references) == reference_target:
+            break
+        asset = inputs.media.get(work_id)
+        if asset is None or work_id.canonical_account_id not in peer_ids:
+            continue
+        analysis = analyze_work(
+            work_id,
+            scope=scope,
+            media=asset,
+            storage=storage,
+            profile=profiles.get(work_id),
+            model=inputs.model,
+            transcribe=inputs.transcribe,
+            visual_only=True,
+        )
+        valid = {
+            row.evidence_id
+            for row in analysis.evidence
+            if row.time_ms is not None or row.kind == "image"
+        }
+        if not any(valid.intersection(item.refs) for item in analysis.findings):
+            continue
+        fact = facts[candidates[work_id.canonical_video_id].primary_ref]
+        grant = _benchmark_grant(scope, fact)
+        if _evidence_id(grant.evidence) != work_id:
+            raise ValueError("同行观测与作品不一致")
+        if cohort.baseline.basis.kind == "interactions_per_play" and (
+            performance.work.play_evidence_ref != fact.evidence_ref
+            or performance.work.play_definition != fact.play_definition
+        ):
+            raise ValueError("同行播放口径与原始观测不一致")
+        _remember_grant(grants, grant)
+        refs = [fact.evidence_ref]
+        for record in analysis.evidence:
+            _remember_grant(grants, _media_grant(scope, record))
+            refs.append(record.evidence_id)
+        index = performance.relative_index
+        for member in cohort.works:
+            constituent = facts[candidates[member.work.id.canonical_video_id].primary_ref]
+            member_grant = _benchmark_grant(scope, constituent)
+            if _evidence_id(member_grant.evidence) != member.work.id:
+                raise ValueError("同行基准缺少同作品观测")
+            _remember_grant(grants, member_grant)
+            group_refs[constituent.evidence_ref] = None
+        references.append(
+            {
+                "canonicalAccountId": work_id.canonical_account_id,
+                "canonicalVideoId": work_id.canonical_video_id,
+                "title": fact.title,
+                "evidenceRefs": refs,
+                "findings": [item.contract_record() for item in analysis.findings],
+                "performance": _group_data(cohort.baseline, comparison.window_days),
+                "metrics": {
+                    "plays": _measured(fact.play_count, grant.evidence)
+                    if fact.play_count is not None and fact.play_definition is not None
+                    else _unknown_metric("未取得同次播放观测。"),
+                    "selectionMetric": _measured(performance.metric_value, grant.evidence),
+                    "relativeIndex": _measured(index, grant.evidence)
+                    if index is not None
+                    else _unknown_metric("未取得可靠的同口径比较基准。"),
+                },
+            }
+        )
+    return accounts, references, list(group_refs)
+
+
+@dataclass(frozen=True)
+class PairedDiagnosis:
+    storage: StorageAdapter
+    collect: CollectPairingInputs
+    external_search_allowed: bool = False
+
+    def __call__(
+        self,
+        connection: Connection,
+        lease: DiagnosisLease,
+        basic: DiagnosisReportPublication,
+        snapshot: DiagnosisSnapshot,
+    ) -> None:
+        account = basic.report.account.canonicalAccountId
+        as_of = basic.report.account.collectedAt
+        scope = EvidenceScope(lease.report_id, lease.task_id, lease.wallet_owner_id, account)
+        # 不恢复可能已经外呼但尚未提交的配对阶段，原基础快照和预留可安全收束。
+        with connection() as conn:
+            phase, _ = checkpoint_for(conn, lease=lease, phase="own_analysis")
+            if phase.status != "pending":
+                finish_task(conn, lease=lease, status="PARTIAL", error_code=_PARTIAL)
+                return
+            corrections = collect_task_profile_corrections(conn, lease=lease)
+            record_phase(conn, lease=lease, phase="own_analysis", status="running", processed=0)
+
+        inputs = self.collect(scope, lease.actor_id, as_of)
+        grants = _collect_grants(
+            scope,
+            (
+                *basic.grants,
+                *corrections.grants,
+                *inputs.grants,
+                *(row.grant for row in inputs.works),
+            ),
+        )
+        profiles = _verified_profiles(inputs.profiles, grants)
+        captured = {
+            _evidence_id(item.evidence) for item in basic.grants if item.evidence.canonicalVideoId
+        }
+        profile = prepare_profile_publication(
+            prepare_report_snapshot(basic.report, tuple(grants.values())),
+            lease=lease,
+            snapshot=snapshot,
+            corrections=corrections,
+            work_observations={
+                key.canonical_video_id: entry.observations
+                for key, entry in profiles.items()
+                if key in captured
+            },
+            segments=inputs.segments,
+        )
+        profiles.update(
+            {WorkId("douyin", account, entry.canonical_video_id): entry for entry in profile.works}
+        )
+        rows = _own_inputs(inputs, scope, captured, profiles, as_of)
+        own = analyze_own_works(
+            rows,
+            scope=scope,
+            as_of=as_of,
+            storage=self.storage,
+            media_by_work=inputs.media,
+            profiles=profiles,
+            metric_observations=(_performance_observation(scope, row) for row in inputs.works),
+            model=inputs.model,
+            transcribe=inputs.transcribe,
+        )
+        for item in own.trusted_evidence:
+            if item.work_id not in captured:
+                raise ValueError("自身媒体证据不属于已采集作品")
+            _remember_grant(grants, _media_grant(scope, item))
+
+        with connection() as conn:
+            discover = discover_benchmarks(
+                conn,
+                scope=BenchmarkScope(lease.task_id, lease.report_id, lease.actor_id, account),
+                profile=profile.labels,
+                content_mix=profile.content_mix,
+                external_search_allowed=self.external_search_allowed,
+                now=as_of,
+                own_video_ids={item.canonical_video_id for item in captured},
+            )
+        formats: dict[WorkId, BenchmarkFormatEvidence] = {}
+        for candidate in discover.shortlist.candidates:
+            if candidate.canonical_account_id is None:
+                continue
+            work_id = WorkId("douyin", candidate.canonical_account_id, candidate.canonical_video_id)
+            entry = profiles.get(work_id)
+            if entry is None:
+                continue
+            labels = classify_work(entry).formats
+            if len(labels) == 1 and labels[0].value is not None:
+                media_ref = next(
+                    (
+                        ref
+                        for ref in labels[0].evidence_refs
+                        if grants[ref].evidence.source == "media"
+                    ),
+                    None,
+                )
+                if media_ref is not None:
+                    formats[work_id] = BenchmarkFormatEvidence(
+                        discover.collection.scope,
+                        work_id,
+                        candidate.primary_ref,
+                        media_ref,
+                        labels[0].value,
+                    )
+        peers = compare_benchmark_works(discover, verified_formats=formats)
+        coverage = basic.report.coverage
+        accounts, references, peer_evidence = _peer_fragments(
+            discover,
+            peers,
+            inputs,
+            profiles,
+            scope,
+            self.storage,
+            grants,
+            coverage.benchmarkTarget,
+            coverage.referenceTarget,
+        )
+        report = profile.publication.report.model_dump(mode="json")
+        benchmark_reasons = tuple(
+            dict.fromkeys(
+                (
+                    *discover.shortlist.missing_reasons,
+                    *peers.coverage.shortfall_reasons,
+                    *(() if accounts else ("BENCHMARK_EVIDENCE_UNAVAILABLE",)),
+                )
+            )
+        )
+        reference_reasons = (
+            ("REFERENCE_ANALYSIS_INSUFFICIENT",)
+            if len(references) < coverage.referenceTarget
+            else ()
+        )
+        report["modules"].update(
+            {
+                "ownComparison": _own_fragment(own),
+                "benchmarkAccounts": _section(accounts or None, benchmark_reasons),
+                "referenceWorks": {
+                    **_section(references or None, reference_reasons),
+                    "evidenceRefs": peer_evidence,
+                },
+            }
+        )
+        report["coverage"].update(
+            ownAnalyzed=own.phase[1],
+            benchmarkFound=len(accounts),
+            referenceAnalyzed=len(references),
+        )
+        report.update(
+            analysisStage="synthesis",
+            completeness="partial",
+            missingReasons=list(
+                dict.fromkeys(
+                    (
+                        *own.missing_reasons,
+                        *benchmark_reasons,
+                        *reference_reasons,
+                        "ACTION_PLAN_UNAVAILABLE",
+                    )
+                )
+            ),
+            evidence=[item.evidence.model_dump(mode="json") for item in grants.values()],
+        )
+        document = validate_report_document(report)
+        referenced = {
+            ref for holder, _ in _reference_holders(document) for ref in holder.referenced_ids()
+        }
+        referenced.update(row.evidenceId for row in basic.report.evidence)
+        report["evidence"] = [
+            item for item in report["evidence"] if item["evidenceId"] in referenced
+        ]
+        publication = prepare_report_snapshot(
+            validate_report_document(report), tuple(grants.values())
+        )
+        with connection() as conn:
+            phases: tuple[tuple[str, Literal["succeeded", "skipped", "failed"], int, int], ...] = (
+                (
+                    "own_analysis",
+                    "succeeded" if own.phase[1] else "failed" if own.results else "skipped",
+                    own.phase[1],
+                    coverage.ownTarget,
+                ),
+                (
+                    "benchmark",
+                    "succeeded" if accounts else "skipped",
+                    len(accounts),
+                    coverage.benchmarkTarget,
+                ),
+                (
+                    "reference_analysis",
+                    "succeeded" if references else "skipped",
+                    len(references),
+                    coverage.referenceTarget,
+                ),
+                ("synthesis", "succeeded", 1, 1),
+            )
+            for name, status, actual, target in phases:
+                if name != "own_analysis" and status != "skipped":
+                    record_phase(conn, lease=lease, phase=name, status="running", processed=0)
+                record_phase(
+                    conn,
+                    lease=lease,
+                    phase=name,
+                    status=status,
+                    processed=actual,
+                    target=target,
+                    error_code=None if status == "succeeded" else _PARTIAL,
+                )
+            finish_task(
+                conn, lease=lease, status="PARTIAL", report=publication, error_code=_PARTIAL
+            )

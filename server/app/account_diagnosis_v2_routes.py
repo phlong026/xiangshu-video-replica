@@ -274,7 +274,9 @@ def submit_account_diagnosis_v2_task(
     response: Response,
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
 ) -> DiagnosisTaskSubmissionResponse:
-    profile = payload.profile.model_dump(exclude_none=True) if payload.profile is not None else None
+    profile = (
+        payload.profile.model_dump(exclude_unset=True) if payload.profile is not None else None
+    )
     submission = submit_task(
         conn,
         actor_id=user.id,

@@ -118,7 +118,7 @@ REPO_ROOT = SERVER_DIR.parent
 # 发布域三表平台 CHECK 的快手值，计数不变，digest 随约束定义重算。
 # 20261120T1000_account_diagnosis（账号诊断 P0）再追加两张表并种子价目行，
 # counts/表名集/digest 均按上方 HEAD_SCHEMA_COUNTS 注释重算。
-HEAD_REVISION = "20261205T1000_character_left_45_face_view"
+HEAD_REVISION = "20261208T1200_diagnosis_profile_corrections"
 
 
 @pytest.mark.pg
@@ -470,19 +470,20 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 经营核对与收入凭证新增两张表和一个经营视图。培训素材 COS 迁移再增加
 # storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
 # 索引再增加两个非空部分索引和一个完整索引。
+# M1 诊断任务和 M2 画像修订的最终合并结构在独立 PG 16.15 上重新测量。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
-    "check_constraints": 419,
-    "columns": 1672,
-    "foreign_keys": 232,
-    "identity_columns": 0,
-    "jsonb_columns": 18,
-    "partial_indexes": 54,
-    "primary_keys": 146,
-    "sequences": 8,
-    "tables": 146,
-    "timestamptz_columns": 142,
+    "check_constraints": 440,
+    "columns": 1736,
+    "foreign_keys": 245,
+    "identity_columns": 1,
+    "jsonb_columns": 23,
+    "partial_indexes": 57,
+    "primary_keys": 152,
+    "sequences": 9,
+    "tables": 152,
+    "timestamptz_columns": 152,
     "triggers": 63,
-    "unique_constraints": 47,
+    "unique_constraints": 51,
 }
 
 # head 的表名全集。counts 只能证明「数量没漂」，证明不了「同一批表」：
@@ -505,6 +506,12 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
 # （columns +2=938、check_constraints +3=236，digest b678939f…，表名集不变）。
 HEAD_TABLE_NAMES: tuple[str, ...] = (
     "account_diagnosis_free_grants",
+    "account_diagnosis_job_calls",
+    "account_diagnosis_job_phases",
+    "account_diagnosis_job_reports",
+    "account_diagnosis_job_requests",
+    "account_diagnosis_jobs",
+    "account_diagnosis_profile_corrections",
     "account_diagnosis_reports",
     "activation_code_activations",
     "activation_code_batches",
@@ -761,7 +768,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 2026-11-24 充值最低额与步长列默认值调整后，在隔离 PG16 空库升级至 head 实测。
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
 # 2026-12-03: Recomputed on PostgreSQL 16 after replica pipeline list indexes.
-HEAD_SCHEMA_DIGEST = "be51b5c1e93fd2a2dacf7dbf6a1a430de56566f590bca12781d712a5c510bee8"
+HEAD_SCHEMA_DIGEST = "de4ed966b40e037a1bd948f6d902de8785df2d2c902bdc2b47952766e411ccad"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
