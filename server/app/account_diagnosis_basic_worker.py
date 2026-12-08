@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
@@ -18,6 +18,12 @@ from app.account_diagnosis import (
     _load_profile,
     _merge_xingtu_metrics,
     _snapshot,
+)
+from app.account_diagnosis_contract import (
+    DiagnosisEvidence,
+    DiagnosisEvidenceGrant,
+    build_basic_report,
+    prepare_report_snapshot,
 )
 from app.account_diagnosis_job import (
     DiagnosisLease,
@@ -33,7 +39,7 @@ from app.account_diagnosis_job import (
     publish_basic_report,
     record_phase,
 )
-from app.account_diagnosis_scoring import DiagnosisSnapshot, diagnose, report_to_dict
+from app.account_diagnosis_scoring import DiagnosisSnapshot
 from app.billing_meter import diagnosis_billing_context
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context
@@ -175,47 +181,45 @@ def prepare_basic_payload(
     snapshot: DiagnosisSnapshot, *, lease: DiagnosisLease, canonical_account_id: str
 ) -> ReportPayload:
     """使用真实采集结果准备报告。证据适配应以此快照而非报告 JSON 为来源。"""
-    score = diagnose(snapshot)
-    document = {
-        "schemaVersion": 2,
-        "configVersion": lease.config_version,
-        "dataLevel": score.data_level,
-        "completeness": "basic_only",
-        "missingReasons": [_DEEP_PENDING],
-        "account": {
-            "platform": "douyin",
-            "canonicalAccountId": canonical_account_id,
-            "collectedAt": snapshot.collected_at.isoformat(),
-        },
-        "legacyScore": {**report_to_dict(score), "rubricVersion": "v1"},
-        "findings": [],
-        "evidence": [],
-    }
-    return _BasicReportPayload(document)
-
-
-@dataclass(frozen=True)
-class _BasicReportPayload:
-    document: dict[str, Any]
-
-    def __call__(
-        self,
-        *,
-        report_id: str,
-        task_id: str,
-        owner_id: str,
-        canonical_account_id: str,
-        config_version: str,
-    ) -> dict[str, Any]:
-        # 基础采集没有证据资产。可读分数来自受保护的采集，不接收自报引用。
-        if self.document["evidence"] or self.document["findings"]:
-            raise ValueError("基础采集不能附加未经验证的证据")
-        if (
-            self.document["account"]["canonicalAccountId"] != canonical_account_id
-            or self.document["configVersion"] != config_version
-        ):
-            raise ValueError("基础采集与当前任务不一致")
-        return {**self.document, "reportId": report_id}
+    evidence = [
+        DiagnosisEvidence(
+            evidenceId="snapshot-profile",
+            platform="douyin",
+            canonicalAccountId=canonical_account_id,
+            source="public",
+            capturedAt=snapshot.collected_at,
+            coveredFields=("profileSnapshot",),
+        )
+    ]
+    evidence.extend(
+        DiagnosisEvidence(
+            evidenceId=f"snapshot-work-{index}",
+            platform="douyin",
+            canonicalAccountId=canonical_account_id,
+            canonicalVideoId=video.aweme_id,
+            source="public",
+            capturedAt=snapshot.collected_at,
+            coveredFields=("workSnapshot",),
+        )
+        for index, video in enumerate(snapshot.videos, start=1)
+    )
+    grants = [
+        DiagnosisEvidenceGrant(
+            report_id=lease.report_id,
+            task_id=lease.task_id,
+            owner_id=lease.wallet_owner_id,
+            target_account_id=canonical_account_id,
+            evidence=entry,
+        )
+        for entry in evidence
+    ]
+    report = build_basic_report(
+        snapshot,
+        canonical_account_id=canonical_account_id,
+        config_version=lease.config_version,
+        evidence=evidence,
+    )
+    return prepare_report_snapshot(report, grants)
 
 
 def _run_basic(connection: Connection, lease: DiagnosisLease) -> None:
