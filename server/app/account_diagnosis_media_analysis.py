@@ -8,7 +8,7 @@ import re
 import tempfile
 from base64 import urlsafe_b64encode
 from collections.abc import Callable, Collection, Iterable, Mapping
-from dataclasses import KW_ONLY, dataclass, field, replace
+from dataclasses import KW_ONLY, asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from io import BytesIO
 from itertools import batched
@@ -201,6 +201,7 @@ class Evidence:
     observed_values: tuple[tuple[str, int], ...] = ()
     play_definition: str | None = None
     fact_confirmed: bool | None = None
+    source_record_ref: str | None = None
     # 形式收据由采集端以实际租约发起者的授权生成，保持在私有证据清单里。
     authorized_actor_id: str | None = field(default=None, repr=False)
 
@@ -492,11 +493,13 @@ def _selected_route(
     return route, formats, topics
 
 
-def _source_bytes(media: AuthorizedMedia, storage: StorageAdapter) -> bytes:
-    reference = storage_object_ref_from_uri(media.storage_uri)
+def _source_bytes(
+    uri: str, digest: str, storage: StorageAdapter, max_bytes: int = MAX_MEDIA_BYTES
+) -> bytes:
+    reference = storage_object_ref_from_uri(uri)
     require_storage_match(storage, reference)
     head = storage.head_object(reference.key)
-    if head is None or not 0 < head.size <= MAX_MEDIA_BYTES:
+    if head is None or not 0 < head.size <= max_bytes:
         raise ValueError("已授权媒体已失效或超过体积上限。")
     buffer = bytearray()
     for chunk in storage.iter_object(reference.key, end=head.size - 1):
@@ -504,7 +507,7 @@ def _source_bytes(media: AuthorizedMedia, storage: StorageAdapter) -> bytes:
         if len(buffer) > head.size:
             raise ValueError("媒体与授权采集快照不一致。")
     content = bytes(buffer)
-    if len(content) != head.size or hashlib.sha256(content).hexdigest() != media.sha256:
+    if len(content) != head.size or hashlib.sha256(content).hexdigest() != digest:
         raise ValueError("媒体与授权采集快照不一致。")
     return content
 
@@ -638,19 +641,46 @@ def _collect_audio(
             missing.append("OWN_ASR_EMPTY")
 
 
+def _independent_fact_matches(row: Evidence, storage: StorageAdapter) -> bool:
+    # 采集方只可授权业务原始凭据。视频口播、模型或中间记录均不能授予此资格。
+    if row.derived_from is not None or row.original_uri is None or row.content_sha256 is None:
+        return False
+    try:
+        actual = json.loads(_source_bytes(row.original_uri, row.content_sha256, storage, 64 * 1024))
+    except (*_STORAGE_ERRORS, UnicodeError):
+        return False
+    expected = {
+        "source": "independent_project_record",
+        "scope": asdict(row.scope),
+        "work": asdict(row.work_id),
+        "recordRef": row.evidence_id,
+        "originalSha256": row.original_sha256,
+        "capturedAt": row.captured_at.astimezone(UTC).isoformat(),
+        "fact": row.covered_fields[0],
+        "confirmed": row.fact_confirmed,
+    }
+    return (
+        isinstance(actual, dict)
+        and actual.get("confirmed") is row.fact_confirmed
+        and actual == expected
+    )
+
+
 def _supporting_records(
-    media: AuthorizedMedia, collected: list[Evidence], missing: list[str]
+    media: AuthorizedMedia, collected: list[Evidence], storage: StorageAdapter, missing: list[str]
 ) -> list[Evidence]:
     """只接受授权采集调用方绑定在当前原件上的记录。"""
     occupied = {row.evidence_id for row in collected}
-    frame_keys = {
-        (row.time_ms, row.content_sha256) for row in collected if row.kind in {"frame", "image"}
+    frames = {
+        (row.time_ms, row.content_sha256): row
+        for row in collected
+        if row.kind in {"frame", "image"}
     }
     by_ref: dict[str, set[Evidence]] = {}
     for row in media.supporting_evidence:
         by_ref.setdefault(row.evidence_id, set()).add(row)
     records = []
-    for group in by_ref.values():
+    for raw_ref, group in sorted(by_ref.items()):
         if len(group) != 1:
             missing.append("OWN_MEDIA_SUPPORT_CONFLICT")
             continue
@@ -667,28 +697,51 @@ def _supporting_records(
             or row.input_refs
             or row.observed_values
             or row.play_definition is not None
+            or row.source_record_ref is not None
         ):
             missing.append("OWN_MEDIA_SUPPORT_UNAVAILABLE")
             continue
+        # 采集编号可以在别的作品中重用，公开编号刻入同一任务、作品和原件。
+        identity = (row.scope, row.work_id, row.original_sha256, row.kind, raw_ref)
+        public_ref = "support:" + hashlib.sha256(repr(identity).encode()).hexdigest()
         if row.kind == "media_fact" and (
             len(row.covered_fields) == 1
             and row.covered_fields[0] in _HISTORICAL_FACTS
             and type(row.fact_confirmed) is bool
             and row.time_ms is None
             and row.end_time_ms is None
+            and _independent_fact_matches(row, storage)
         ):
             # 事实记录的正文属于采集侧，报告只需要事件类型及核对状态。
             field_name = row.covered_fields[0]
             status = "confirmed" if row.fact_confirmed else "disputed"
-            records.append(replace(row, covered_fields=(field_name, status), text=None))
+            records.append(
+                replace(
+                    row,
+                    evidence_id=public_ref,
+                    source_record_ref=raw_ref,
+                    covered_fields=(field_name, status),
+                    text=None,
+                )
+            )
         elif (
             row.kind == "frame_text"
             and row.covered_fields == ("frameText",)
             and row.text
-            and (row.time_ms, row.content_sha256) in frame_keys
+            and (frame := frames.get((row.time_ms, row.content_sha256))) is not None
+            and row.derived_from in (None, frame.evidence_id)
             and row.end_time_ms is None
         ):
-            records.append(row)
+            records.append(
+                replace(
+                    row,
+                    evidence_id=public_ref,
+                    source="media",
+                    source_record_ref=raw_ref,
+                    derived_from=frame.evidence_id,
+                    asset_key=None,
+                )
+            )
         else:
             missing.append("OWN_MEDIA_SUPPORT_UNAVAILABLE")
     return records
@@ -831,16 +884,12 @@ def _media_candidates(
         elif row.kind == "title":
             choices.append(PublishedFinding(aspect="title", text=f"标题文字：{quote}", refs=refs))
         else:
-            frame = next(
-                entry
-                for entry in frames
-                if (entry.time_ms, entry.content_sha256) == (row.time_ms, row.content_sha256)
-            )
+            assert row.derived_from is not None
             choices.append(
                 PublishedFinding(
                     aspect="ocr",
                     text=f"画面文字：{quote}",
-                    refs=(frame.evidence_id, row.evidence_id),
+                    refs=(row.derived_from, row.evidence_id),
                 )
             )
     return tuple(choices)
@@ -875,6 +924,7 @@ def _resolve_findings(
         return (), "low", reviewed
     # 模型可选既有候选，公开文本、断言状态和引用均取自服务端投影。
     eligible = {(row.aspect, row.text, frozenset(row.refs)): row for row in candidates}
+    clips = {row.evidence_id: row for row in evidence if row.kind == "audio"}
     findings: dict[PublishedFinding, None] = {}
     for item in result.findings:
         refs = set(item.refs)
@@ -897,7 +947,25 @@ def _resolve_findings(
             missing.append("OWN_MEDIA_UNVERIFIED_CLAIM")
             continue
         if candidate.kind == "unknown":
+            transcript = allowed[candidate.refs[0]]
+            clip = clips.get(transcript.derived_from or "")
+            if clip is None or (
+                clip.scope,
+                clip.work_id,
+                clip.original_sha256,
+                clip.time_ms,
+                clip.end_time_ms,
+            ) != (
+                transcript.scope,
+                transcript.work_id,
+                transcript.original_sha256,
+                transcript.time_ms,
+                transcript.end_time_ms,
+            ):
+                missing.append("OWN_MEDIA_INVALID_REFERENCE")
+                continue
             missing.append("OWN_MEDIA_CLAIM_REQUIRES_VERIFICATION")
+            candidate = candidate.model_copy(update={"refs": (*candidate.refs, clip.evidence_id)})
         findings[candidate] = None
     return tuple(findings), result.confidence, reviewed
 
@@ -944,7 +1012,7 @@ def analyze_work(
             work_id, route, formats, topics, (), (), ("OWN_MEDIA_UNAVAILABLE",), "low", None
         )
     try:
-        original = _source_bytes(media, storage)
+        original = _source_bytes(media.storage_uri, media.sha256, storage)
     except _STORAGE_ERRORS:
         return WorkAnalysis(
             work_id, route, formats, topics, (), (), ("OWN_MEDIA_SOURCE_MISMATCH",), "low", None
@@ -978,7 +1046,7 @@ def analyze_work(
                 ):
                     raise ValueError("封面与已授权作品不一致。")
                 cover_path = path.with_name("cover")
-                cover_path.write_bytes(_source_bytes(cover, storage))
+                cover_path.write_bytes(_source_bytes(cover.storage_uri, cover.sha256, storage))
                 cover_image = _read_picture(cover_path)
                 record = _save(cover, "cover", ("cover",), data=cover_image, storage=storage)
                 evidence.append(record)
@@ -1135,7 +1203,7 @@ def analyze_work(
             origin = replace(origin, status="partial")
             missing.append("OWN_MEDIA_PROVENANCE_CONFLICT")
         evidence.append(origin)
-    evidence.extend(_supporting_records(media, evidence, missing))
+    evidence.extend(_supporting_records(media, evidence, storage, missing))
     inventory = tuple(evidence)
     findings, confidence, reviewed = _resolve_findings(route, inventory, images, model, missing)
     if not findings:
@@ -1214,6 +1282,16 @@ class OwnMediaAnalysis:
             OWN_TARGET,
         )
 
+    @property
+    def pending_findings(self) -> list[dict[str, object]]:
+        return [
+            finding.contract_record()
+            for item in self.results
+            if not item.report_usable
+            for finding in item.analysis.findings
+            if finding.kind == "unknown"
+        ]
+
     def report_fragment(self) -> dict[str, object]:
         phase, count, target = self.phase
         own: dict[str, list[dict[str, object]]] = {"high": [], "low": []}
@@ -1224,6 +1302,7 @@ class OwnMediaAnalysis:
             "analysisStage": "own_analysis" if phase != "skipped" else None,
             "coverage": {"ownTarget": target, "ownAnalyzed": count},
             "missingReasons": list(self.missing_reasons),
+            "findings": self.pending_findings,
             "ownComparison": {
                 "status": ("partial" if self.missing_reasons else "available")
                 if count

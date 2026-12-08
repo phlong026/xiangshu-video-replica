@@ -5,7 +5,7 @@ import json
 import shutil
 import subprocess
 from array import array
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -1013,9 +1013,32 @@ def test_provenance_note_and_visible_observation_require_their_own_support(
         assert cited["provenance"].covered_fields == ("mediaProvenance", "ai")
 
 
-def _fact(media: AuthorizedMedia, fact: str, *, confirmed: bool = True) -> Evidence:
+def _fact(
+    storage: LocalStorageAdapter,
+    media: AuthorizedMedia,
+    fact: str,
+    *,
+    confirmed: bool = True,
+    code: str | None = None,
+) -> Evidence:
+    ref = code or f"fixture-record:{media.work_id.canonical_video_id}:{fact}:{confirmed}"
+    document = {
+        "source": "independent_project_record",
+        "scope": asdict(media.scope),
+        "work": asdict(media.work_id),
+        "recordRef": ref,
+        "originalSha256": media.sha256,
+        "capturedAt": NOW.isoformat(),
+        "fact": fact,
+        "confirmed": confirmed,
+    }
+    stored = storage.put_object(
+        f"authorized/records/{media.work_id.canonical_video_id}/{hashlib.sha256(ref.encode()).hexdigest()}.json",
+        json.dumps(document).encode(),
+        content_type="application/json",
+    )
     return Evidence(
-        f"fixture-record:{media.work_id.canonical_video_id}:{fact}:{confirmed}",
+        ref,
         media.scope,
         media.work_id,
         "media_fact",
@@ -1023,6 +1046,8 @@ def _fact(media: AuthorizedMedia, fact: str, *, confirmed: bool = True) -> Evide
         NOW,
         (fact,),
         original_sha256=media.sha256,
+        content_sha256=stored.sha256,
+        original_uri=stored.uri,
         fact_confirmed=confirmed,
     )
 
@@ -1034,7 +1059,7 @@ def test_real_history_uses_exact_independent_record_not_other_facts(
     media = replace(
         _media(storage, "record", videos["silent"]), provenance="verified_completed_case"
     )
-    record = _fact(media, fact)
+    record = _fact(storage, media, fact)
 
     def model(request: ModelMedia) -> object:
         completion_candidates = [
@@ -1043,12 +1068,13 @@ def test_real_history_uses_exact_independent_record_not_other_facts(
             if row.claim == "real_case"
         ]
         first_frame = next(row for row in request.evidence if row.kind == "frame")
+        verified = next(row for row in request.evidence if row.kind == "media_fact")
         return _submitted(
             *completion_candidates,
             {
                 "text": "交房手续办完后全家住了半年，这是当时在工地录的。",
                 "aspect": "scene",
-                "refs": [first_frame.evidence_id, record.evidence_id],
+                "refs": [first_frame.evidence_id, verified.evidence_id],
                 "claim": "real_case",
             },
         )
@@ -1062,7 +1088,9 @@ def test_real_history_uses_exact_independent_record_not_other_facts(
     )
     assert len(result.findings) == 1
     actual = result.findings[0]
-    assert actual.kind == "confirmed" and record.evidence_id in actual.refs
+    projected = next(row for row in result.evidence if row.kind == "media_fact")
+    assert actual.kind == "confirmed" and projected.evidence_id in actual.refs
+    assert projected.source_record_ref == record.evidence_id
     assert (
         actual.text
         == {
@@ -1085,25 +1113,49 @@ def test_real_history_uses_exact_independent_record_not_other_facts(
         "contradictory",
         "same_ref",
         "source_conflict",
+        "no_receipt",
+        "wrong_receipt",
+        "bad_receipt_hash",
+        "derived",
+        "indirect",
+        "cycle",
+        "unknown_parent",
     ],
 )
 def test_historical_records_cannot_cross_sources_or_hide_a_conflict(
     storage: LocalStorageAdapter, videos: dict[str, bytes], variant: str
 ) -> None:
     media = replace(_media(storage, "real", videos["silent"]), provenance="real_footage")
-    record = _fact(media, "occupancy")
+    record = _fact(storage, media, "occupancy")
+    other = _fact(storage, replace(media, work_id=_id("different")), "occupancy")
+    intermediate = _fact(storage, media, "occupancy", code="second-record")
     records = {
         "unbound": (),
         "wrong_scope": (replace(record, scope=replace(SCOPE, report_id="different")),),
         "wrong_work": (replace(record, work_id=_id("different")),),
         "wrong_sha": (replace(record, original_sha256="0" * 64),),
-        "contradictory": (record, _fact(media, "occupancy", confirmed=False)),
+        "contradictory": (record, _fact(storage, media, "occupancy", confirmed=False)),
         "same_ref": (
             record,
             replace(record, fact_confirmed=False),
-            replace(record, evidence_id="second-record"),
+            intermediate,
         ),
         "source_conflict": (record,),
+        "no_receipt": (replace(record, original_uri=None),),
+        "wrong_receipt": (
+            replace(record, original_uri=other.original_uri, content_sha256=other.content_sha256),
+        ),
+        "bad_receipt_hash": (replace(record, content_sha256="0" * 64),),
+        "derived": (replace(record, derived_from="media:utterance"),),
+        "indirect": (
+            replace(record, derived_from=intermediate.evidence_id),
+            replace(intermediate, derived_from="media:utterance"),
+        ),
+        "cycle": (
+            replace(record, derived_from=intermediate.evidence_id),
+            replace(intermediate, derived_from=record.evidence_id),
+        ),
+        "unknown_parent": (replace(record, input_refs=("unissued-record",)),),
     }[variant]
 
     def model(request: ModelMedia) -> object:
@@ -1147,7 +1199,9 @@ def test_own_report_retains_asr_attribution_without_publishing_it_as_observed(
     real_media = replace(media[subject], provenance="real_footage")
     media = {
         **media,
-        subject: replace(real_media, supporting_evidence=(_fact(real_media, "completion"),)),
+        subject: replace(
+            real_media, supporting_evidence=(_fact(storage, real_media, "completion"),)
+        ),
     }
     speaker = "这套住宅已经交付业主入住，画面为现场摄录。"
 
@@ -1194,13 +1248,103 @@ def test_own_report_retains_asr_attribution_without_publishing_it_as_observed(
         quoted = [row for row in findings if row["text"].startswith("口播声称（内容待核）")]
         assert quoted and all(row["kind"] == "unknown" and speaker in row["text"] for row in quoted)
         for row in quoted:
-            assert all(
-                report_evidence[ref]["coveredFields"] == ("transcript",)
-                for ref in row["evidenceRefs"]
-            )
+            assert [report_evidence[ref]["coveredFields"] for ref in row["evidenceRefs"]] == [
+                ("transcript",),
+                ("audio",),
+            ]
         confirmed = [row for row in findings if row["kind"] == "confirmed"]
         if work["canonicalVideoId"] == subject.canonical_video_id:
             assert [row["text"] for row in confirmed] == ["独立记录证实素材对应的项目已竣工。"]
+        else:
+            assert not confirmed
+
+
+def test_only_quoted_work_stays_out_of_media_coverage(
+    storage: LocalStorageAdapter,
+    playback_samples: tuple[
+        list[RelativeWork], dict[WorkId, AuthorizedMedia], list[PerformanceObservation]
+    ],
+) -> None:
+    works, assets, observations = playback_samples
+    quoted_work = works[0].id
+    speaker = "口播声称已实际竣工。"
+
+    def model(request: ModelMedia) -> object:
+        if request.evidence[0].work_id == quoted_work:
+            return _submitted(
+                *[
+                    finding.model_dump(exclude={"kind"})
+                    for finding in request.candidates
+                    if finding.kind == "unknown"
+                ]
+            )
+        return _model(request)
+
+    stage = analyze_own_works(
+        works,
+        scope=SCOPE,
+        as_of=NOW,
+        storage=storage,
+        media_by_work=assets,
+        metric_observations=observations,
+        model=model,
+        transcribe=lambda _audio, duration: TranscriptResult(speaker, duration, "zh"),
+    )
+    fragment = stage.report_fragment()
+    assert stage.phase == ("succeeded", 3, 6)
+    assert fragment["coverage"] == {"ownTarget": 6, "ownAnalyzed": 3}
+    assert isinstance(fragment["findings"], list) and fragment["findings"]
+    evidence = {row["evidenceId"]: row for row in fragment["evidence"]}
+    for quote in fragment["findings"]:
+        assert quote["kind"] == "unknown" and speaker in quote["text"]
+        refs = [evidence[ref] for ref in quote["evidenceRefs"]]
+        assert [row["coveredFields"] for row in refs] == [("transcript",), ("audio",)]
+        assert {row["canonicalVideoId"] for row in refs} == {quoted_work.canonical_video_id}
+
+
+def test_same_fact_source_number_in_two_works_keeps_both_scoped_refs(
+    storage: LocalStorageAdapter,
+    playback_samples: tuple[
+        list[RelativeWork], dict[WorkId, AuthorizedMedia], list[PerformanceObservation]
+    ],
+) -> None:
+    works, assets, observations = playback_samples
+    subjects = {works[0].id, works[2].id}
+    for identity in subjects:
+        asset = replace(assets[identity], provenance="real_footage")
+        record = _fact(storage, asset, "completion", code="same-independent-reference")
+        assets[identity] = replace(asset, supporting_evidence=(record, record))
+
+    def model(request: ModelMedia) -> object:
+        base = _model(request)
+        return {
+            **base,
+            "findings": [
+                row.model_dump(exclude={"kind"})
+                for row in request.candidates
+                if row.claim == "real_case" or (row.kind == "observed" and row.aspect == "scene")
+            ],
+        }
+
+    stage = analyze_own_works(
+        list(reversed(works)),
+        scope=SCOPE,
+        as_of=NOW,
+        storage=storage,
+        media_by_work=assets,
+        metric_observations=observations,
+        model=model,
+    )
+    evidence = {row.evidence_id: row for row in stage.trusted_evidence}
+    assert len(evidence) == len(stage.trusted_evidence)
+    for item in stage.results:
+        result = item.analysis
+        confirmed = [finding for finding in result.findings if finding.kind == "confirmed"]
+        if result.work_id in subjects:
+            (claim,) = confirmed
+            assert {evidence[ref].work_id for ref in claim.refs} == {result.work_id}
+            (record,) = [evidence[ref] for ref in claim.refs if evidence[ref].kind == "media_fact"]
+            assert record.source_record_ref == "same-independent-reference"
         else:
             assert not confirmed
 
