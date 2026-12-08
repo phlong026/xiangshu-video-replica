@@ -115,6 +115,155 @@ def test_mixed_content_keeps_topics_and_formats_separate() -> None:
     }
 
 
+def test_same_voice_segment_conflict_is_excluded_from_routes_and_counted_once() -> None:
+    mature = NOW - timedelta(days=4)
+    conflict = (
+        WorkObservation("media_provenance", "segment-1", format=WorkFormat.REAL_PERSON_TALKING),
+        WorkObservation("media_provenance", "segment-1", format=WorkFormat.DIGITAL_HUMAN_TALKING),
+    )
+    works = (
+        ProfileWork(
+            "independent-format",
+            mature,
+            (*conflict, WorkObservation("asr", "speech", format=WorkFormat.EXPLAINER)),
+        ),
+        ProfileWork("conflict-only", mature, conflict),
+        ProfileWork("no-evidence", mature),
+    )
+    mix = classify_recent_works(works, collected_at=NOW)
+    classified = {work.canonical_video_id: work for work in mix.works}
+    assert [label.value for label in classified["independent-format"].formats] == [
+        WorkFormat.EXPLAINER
+    ]
+    assert classified["conflict-only"].formats == ()
+    (pending,) = classified["conflict-only"].format_conflicts
+    assert (pending.segment_key, pending.status) == ("segment-1", "review_required")
+    assert [(item.ref, item.source) for item in pending.real_person_evidence] == [
+        ("segment-1", "media_provenance")
+    ]
+    assert [(item.ref, item.source) for item in pending.digital_human_evidence] == [
+        ("segment-1", "media_provenance")
+    ]
+    assert mix.sample_size == 3
+    assert mix.format_conflict_count == 2
+    assert {
+        row.label: (row.work_count, row.evidence_refs)
+        for row in mix.rows
+        if row.dimension == "format"
+    } == {
+        WorkFormat.EXPLAINER: (1, ("speech",)),
+        None: (2, ("segment-1",)),
+    }
+
+
+def test_voice_conflict_keeps_distinct_refs_and_verified_segments_keep_mixed_formats() -> None:
+    real = WorkObservation(
+        "media_provenance", "real-ref", format=WorkFormat.REAL_PERSON_TALKING, segment_id="first"
+    )
+    disputed = WorkObservation(
+        "media_provenance",
+        "digital-ref",
+        format=WorkFormat.DIGITAL_HUMAN_TALKING,
+        segment_id="first",
+    )
+    confirmed_real = WorkObservation(
+        "media_provenance",
+        "verified-real",
+        format=WorkFormat.REAL_PERSON_TALKING,
+        segment_id="second",
+    )
+    confirmed_digital = WorkObservation(
+        "media_provenance",
+        "verified-digital",
+        format=WorkFormat.DIGITAL_HUMAN_TALKING,
+        segment_id="third",
+    )
+    result = classify_work(
+        ProfileWork("mixed", NOW, (real, disputed, confirmed_real, confirmed_digital))
+    )
+    assert {label.value: label.evidence_refs for label in result.formats} == {
+        WorkFormat.REAL_PERSON_TALKING: ("verified-real",),
+        WorkFormat.DIGITAL_HUMAN_TALKING: ("verified-digital",),
+    }
+    (pending,) = result.format_conflicts
+    assert pending.segment_key == "first"
+    assert [item.ref for item in pending.real_person_evidence] == ["real-ref"]
+    assert [item.ref for item in pending.digital_human_evidence] == ["digital-ref"]
+
+
+def test_distinct_voice_segment_refs_remain_mixed_without_explicit_segment_ids() -> None:
+    work = ProfileWork(
+        "mixed",
+        NOW,
+        (
+            WorkObservation("media_provenance", "real-ref", format=WorkFormat.REAL_PERSON_TALKING),
+            WorkObservation(
+                "media_provenance", "digital-ref", format=WorkFormat.DIGITAL_HUMAN_TALKING
+            ),
+        ),
+    )
+    result = classify_work(work)
+    assert {label.value for label in result.formats} == {
+        WorkFormat.REAL_PERSON_TALKING,
+        WorkFormat.DIGITAL_HUMAN_TALKING,
+    }
+    assert result.format_conflicts == ()
+
+
+def test_legacy_voice_evidence_can_conflict_with_explicit_segment_for_same_ref() -> None:
+    work = ProfileWork(
+        "mixed-scopes",
+        NOW,
+        (
+            WorkObservation(
+                "media_provenance", "shared-ref", format=WorkFormat.REAL_PERSON_TALKING
+            ),
+            WorkObservation(
+                "media_provenance",
+                "shared-ref",
+                format=WorkFormat.DIGITAL_HUMAN_TALKING,
+                segment_id="clip-a",
+            ),
+        ),
+    )
+    result = classify_work(work)
+    assert result.formats == ()
+    (conflict,) = result.format_conflicts
+    assert (conflict.segment_key, conflict.scope, conflict.evidence_refs) == (
+        "clip-a",
+        "segment",
+        ("shared-ref",),
+    )
+
+
+@pytest.mark.parametrize(
+    "placeholder",
+    [" \t", "  UnKnOwN  ", "未公开", "未披露", "N/A", " n / a ", "Ｎ／Ａ", "—", " -- ", "－"],
+)
+def test_area_placeholders_are_unknown_with_provenance(placeholder: str) -> None:
+    public = observations_from_bio(f"服务范围：{placeholder}", "bio")
+    authorized = ProfileObservation("service_area", placeholder, "authorized", "manifest")
+    area = resolve_profile((*public, authorized))["service_area"]
+    assert (area.kind, area.value) == ("unknown", None)
+    assert area.missing_reason == "service_area_placeholder"
+    assert [(item.ref, item.source) for item in area.evidence] == [
+        ("bio", "public"),
+        ("manifest", "authorized"),
+    ]
+
+    known = ProfileObservation("service_area", "  浙江省 湖州市 ", "public", "known")
+    assert resolve_profile((known, authorized))["service_area"].value == "浙江省 湖州市"
+    corrected = resolve_profile(
+        (known,), corrections={"service_area": ProfileCorrection(placeholder, "user-edit")}
+    )["service_area"]
+    assert (corrected.kind, corrected.value, corrected.missing_reason) == (
+        "unknown",
+        None,
+        "service_area_placeholder",
+    )
+    assert [(item.ref, item.source) for item in corrected.evidence] == [("user-edit", "user")]
+
+
 def test_caption_and_blank_ref_cannot_assert_expression_or_observation() -> None:
     work = ProfileWork(
         "one",

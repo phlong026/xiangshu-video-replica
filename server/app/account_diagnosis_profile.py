@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Literal
+from unicodedata import normalize
 
 from app.account_diagnosis_scoring import TREND_MATURE_DAYS
 
@@ -81,6 +82,19 @@ _BIO_FIELDS: dict[str, ProfileField] = {
     "角色": "persona",
     "服务范围": "service_area",
 }
+_UNKNOWN_PROFILE_VALUES = {"未知", "不详", "未填写", "待确认", "待定", "暂无", "-", "unknown"}
+_UNDISCLOSED_AREAS = _UNKNOWN_PROFILE_VALUES | {
+    "未公开",
+    "未披露",
+    "不公开",
+    "不披露",
+    "n/a",
+    "na",
+    "n.a.",
+    "none",
+    "null",
+}
+_VOICE_FORMATS = {WorkFormat.REAL_PERSON_TALKING, WorkFormat.DIGITAL_HUMAN_TALKING}
 _FORMAT_SOURCES: dict[WorkFormat, frozenset[WorkSource]] = {
     WorkFormat.REAL_PERSON_TALKING: frozenset({"media_provenance"}),
     WorkFormat.CONSTRUCTION_FOOTAGE: frozenset({"media_provenance"}),
@@ -138,10 +152,13 @@ def observations_from_bio(bio: str, evidence_ref: str) -> tuple[ProfileObservati
 
 def _profile_value(field: ProfileField, value: str) -> str | None:
     value = " ".join(value.split())
-    if not value or value in {"未知", "不详", "未填写", "待确认", "待定", "暂无", "-", "unknown"}:
-        return None
     if field == "service_area":
+        token = "".join(normalize("NFKC", value).casefold().split())
+        if not token or token in _UNDISCLOSED_AREAS or re.fullmatch(r"[-‐‑‒–—―−]+", token):
+            return None
         return value
+    if not value or value in _UNKNOWN_PROFILE_VALUES:
+        return None
     labels = _BUSINESS if field == "business" else _PERSONAS
     return value if value in labels.values() else labels.get(value)
 
@@ -153,15 +170,20 @@ def resolve_profile(
 ) -> dict[ProfileField, Label[str]]:
     """服务范围只接受明确声明，纠正来自已经校验账号归属的用户输入。"""
     candidates: dict[ProfileField, list[tuple[str, ProfileObservation]]] = defaultdict(list)
+    undisclosed_areas: list[EvidenceUse] = []
     for observation in observations:
+        if not observation.evidence_ref.strip():
+            continue
         if observation.field == "service_area" and observation.source not in {
             "authorized",
             "public",
         }:
             continue
         value = _profile_value(observation.field, observation.value)
-        if value is not None and observation.evidence_ref.strip():
+        if value is not None:
             candidates[observation.field].append((value, observation))
+        elif observation.field == "service_area":
+            undisclosed_areas.append(EvidenceUse(observation.evidence_ref, observation.source))
 
     result: dict[ProfileField, Label[str]] = {}
     for field in _BIO_FIELDS.values():
@@ -176,13 +198,26 @@ def resolve_profile(
                 )
             elif (value := _profile_value(field, correction.value)) is not None:
                 result[field] = Label("confirmed", value, correction_evidence)
+            elif field == "service_area":
+                result[field] = Label(
+                    "unknown",
+                    evidence=correction_evidence,
+                    missing_reason="service_area_placeholder",
+                )
             else:
                 raise ValueError("用户纠正的标签不在可用范围内")
             continue
 
         entries = candidates[field]
         if not entries:
-            result[field] = Label("unknown", missing_reason="no_evidence")
+            if field == "service_area" and undisclosed_areas:
+                result[field] = Label(
+                    "unknown",
+                    evidence=tuple(dict.fromkeys(undisclosed_areas)),
+                    missing_reason="service_area_placeholder",
+                )
+            else:
+                result[field] = Label("unknown", missing_reason="no_evidence")
             continue
         priority = max(_PROFILE_PRIORITY[item.source] for _, item in entries)
         best = [(val, item) for val, item in entries if _PROFILE_PRIORITY[item.source] == priority]
@@ -207,6 +242,7 @@ class WorkObservation:
     topic: Topic | None = None
     format: WorkFormat | None = None
     caption: str = ""
+    segment_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -217,15 +253,35 @@ class ProfileWork:
 
 
 @dataclass(frozen=True)
+class WorkFormatConflict:
+    segment_key: str
+    real_person_evidence: tuple[EvidenceUse, ...]
+    digital_human_evidence: tuple[EvidenceUse, ...]
+    scope: Literal["segment", "evidence_ref"]
+    status: Literal["review_required"] = "review_required"
+
+    @property
+    def evidence_refs(self) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                item.ref for item in (*self.real_person_evidence, *self.digital_human_evidence)
+            )
+        )
+
+
+@dataclass(frozen=True)
 class ClassifiedWork:
     canonical_video_id: str
     topics: tuple[Label[Topic], ...]
     formats: tuple[Label[WorkFormat], ...]
+    format_conflicts: tuple[WorkFormatConflict, ...] = ()
 
 
 def classify_work(work: ProfileWork) -> ClassifiedWork:
     topic_evidence: dict[Topic, list[EvidenceUse]] = defaultdict(list)
     format_evidence: dict[WorkFormat, list[EvidenceUse]] = defaultdict(list)
+    voices: list[tuple[WorkFormat, EvidenceUse, str]] = []
+    segment_ids_by_ref: dict[str, set[str]] = defaultdict(set)
     for observation in work.observations:
         if not observation.evidence_ref.strip():
             continue
@@ -236,11 +292,45 @@ def classify_work(work: ProfileWork) -> ClassifiedWork:
                     topic_evidence[topic].append(evidence)
         elif observation.topic is not None:
             topic_evidence[observation.topic].append(evidence)
-        if (
-            observation.format is not None
-            and observation.source in _FORMAT_SOURCES[observation.format]
-        ):
-            format_evidence[observation.format].append(evidence)
+        form = observation.format
+        if form is None or observation.source not in _FORMAT_SOURCES[form]:
+            continue
+        if form in _VOICE_FORMATS:
+            segment_id = (observation.segment_id or "").strip()
+            if segment_id:
+                segment_ids_by_ref[evidence.ref].add(segment_id)
+            voices.append((form, evidence, segment_id))
+        else:
+            format_evidence[form].append(evidence)
+
+    voice_by_segment: dict[
+        tuple[Literal["segment", "evidence_ref"], str], dict[WorkFormat, list[EvidenceUse]]
+    ] = defaultdict(dict)
+    for form, evidence, segment_id in voices:
+        # 无片段 ID 的旧记录按同一引用对齐，避免和带片段 ID 的记录漏判冲突。
+        known_segments = (
+            [segment_id] if segment_id else sorted(segment_ids_by_ref.get(evidence.ref, ()))
+        )
+        keys: list[tuple[Literal["segment", "evidence_ref"], str]] = [
+            ("segment", item) for item in known_segments
+        ] or [("evidence_ref", evidence.ref)]
+        for key in keys:
+            voice_by_segment[key].setdefault(form, []).append(evidence)
+
+    conflicts = []
+    for (scope, segment), by_format in voice_by_segment.items():
+        if len(by_format) == 2:
+            conflicts.append(
+                WorkFormatConflict(
+                    segment,
+                    tuple(dict.fromkeys(by_format[WorkFormat.REAL_PERSON_TALKING])),
+                    tuple(dict.fromkeys(by_format[WorkFormat.DIGITAL_HUMAN_TALKING])),
+                    scope,
+                )
+            )
+        else:
+            for form, evidence_items in by_format.items():
+                format_evidence[form].extend(evidence_items)
 
     topics = tuple(
         Label(
@@ -254,7 +344,7 @@ def classify_work(work: ProfileWork) -> ClassifiedWork:
         Label("observed", form, tuple(dict.fromkeys(evidence)))
         for form, evidence in sorted(format_evidence.items())
     )
-    return ClassifiedWork(work.canonical_video_id, topics, formats)
+    return ClassifiedWork(work.canonical_video_id, topics, formats, tuple(conflicts))
 
 
 @dataclass(frozen=True)
@@ -277,6 +367,10 @@ class ContentMix:
     @property
     def sample_size(self) -> int:
         return len(self.works)
+
+    @property
+    def format_conflict_count(self) -> int:
+        return sum(bool(work.format_conflicts) for work in self.works)
 
 
 def classify_recent_works(
@@ -335,6 +429,9 @@ def classify_recent_works(
             labels = item.topics if dimension == "topic" else item.formats
             if not labels:
                 counts[dimension, None] += 1
+                if dimension == "format":
+                    for conflict in item.format_conflicts:
+                        refs[dimension, None].update(dict.fromkeys(conflict.evidence_refs))
             for label in labels:
                 key = (dimension, label.value)
                 counts[key] += 1
