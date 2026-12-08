@@ -27,6 +27,7 @@ from test_account_diagnosis_v2_pg import (
 )
 from test_customer_registration import client as registration_client
 
+from app import account_diagnosis_contract as contract
 from app import account_diagnosis_paired_worker as paired
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
@@ -39,6 +40,7 @@ from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
 from app.account_diagnosis_profile_publication import CollectedSegment
 from app.account_diagnosis_relative_metrics import RULE_VERSION, RelativeWork, WorkId
+from app.asr import TranscriptResult
 from app.db_portable import BusinessConnection
 from app.generation_worker import run_pg_worker_once
 from app.media_tools import resolve_media_binary
@@ -827,6 +829,175 @@ def test_paired_publication_rejects_wrong_scope_work_and_segment_atomically(
     assert report["report"]["analysisStage"] == "own_analysis"
     assert report["report"]["modules"]["benchmarkAccounts"]["data"] is None
     print("伪造发布失败后保留 v1，重领后用已核验的自身阶段发布 v2，预留释放一次。")
+
+
+@pytest.mark.parametrize("mode", ("ordinary", "legacy-resume", "invalid-resume"))
+def test_paired_pending_speech_requires_committed_media_phase(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, mode
+):
+    actors = diagnosis_principals
+    headers = actors.sub_headers
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    resume = mode != "ordinary"
+    worker, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    asset = storage.put_object(
+        "pending/controlled.mp4", videos["talking"], content_type="video/mp4"
+    )
+    calls = []
+
+    def collect(*args):
+        calls.append("collect")
+        inputs = worker.collect(*args)
+        return replace(
+            inputs,
+            media={
+                work: replace(media, storage_uri=asset.uri, sha256=asset.sha256)
+                for work, media in inputs.media.items()
+            },
+            model=lambda req: {
+                "confidence": "high",
+                "conflict": False,
+                "findings": [
+                    row.model_dump(exclude={"kind"})
+                    for row in req.candidates
+                    if row.kind == "unknown"
+                ],
+            },
+            transcribe=lambda _, seconds: TranscriptResult(
+                "口播声称这里曾有人入住。", seconds, "zh"
+            ),
+        )
+
+    submitted = _submit(client, headers, "own-media-pending-phase")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+    key = (task_id, PHASES.index("own_analysis"))
+    original_finish = paired.finish_task
+    original_serializer = contract.serialize_report_snapshot
+    forwarded = []
+
+    def trace(report, **kwargs):
+        forwarded.append((kwargs["own_metric_checkpoint"], kwargs["own_media_checkpoint"]))
+        return original_serializer(report, **kwargs)
+
+    monkeypatch.setattr(contract, "serialize_report_snapshot", trace)
+
+    class UndoMutation(Exception):
+        pass
+
+    def inspect_phase(conn, *, report, **kwargs):
+        row = conn.execute(
+            "SELECT status,processed,completed_at,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            key,
+        ).fetchone()
+        assert (row["status"], row["processed"]) == ("failed", 0)
+        completed, checkpoint = row["completed_at"], row["checkpoint"]
+        media = checkpoint["ownMediaEvidence"]
+        assert completed is not None and media["pendingSpeech"] and media["frameText"] == []
+        assert {entry["placement"] for entry in media["pendingSpeech"]} == {"top"}
+        assert "ownMetricEvidence" not in checkpoint
+        prior = client.get(path, headers=headers).json()
+        held = diagnosis_effects(route_state, actors.wallet_owner_id)
+        assert prior["snapshotVersion"] == 1 and held.wallet == (92, 8)
+        if resume:
+            raise RuntimeError("纯待核已提交，制造中断后模拟历史异常")
+        moved = [{**media["pendingSpeech"][0], "placement": "work"}]
+        for case, status, stamp, proof in (
+            ("failed-frame-text", "failed", completed, {**media, "frameText": [{}]}),
+            ("failed-work-placement", "failed", completed, {**media, "pendingSpeech": moved}),
+            ("failed-no-speech", "failed", completed, {**media, "pendingSpeech": []}),
+            ("failed-uncommitted", "failed", None, media),
+            ("pending", "pending", None, media),
+            ("running", "running", None, media),
+            ("skipped", "skipped", completed, media),
+        ):
+            with pytest.raises(UndoMutation), conn.raw.transaction():
+                conn.execute(
+                    "UPDATE account_diagnosis_job_phases "
+                    "SET status=%s,completed_at=%s,checkpoint=%s "
+                    "WHERE task_id=%s AND position=%s",
+                    (status, stamp, Jsonb({**checkpoint, "ownMediaEvidence": proof}), *key),
+                )
+                with pytest.raises(ValueError, match="缺少已提交的独立阶段依据"):
+                    original_finish(conn, report=report, **kwargs)
+                assert forwarded[-1] == (None, None)
+                raise UndoMutation
+            assert client.get(path, headers=headers).json() == prior
+            assert diagnosis_effects(route_state, actors.wallet_owner_id) == held
+            print(f"{case}: 无可信媒体输入，报告保持 v1，预留保持 {held.wallet}")
+        return original_finish(conn, report=report, **kwargs)
+
+    def run(collector):
+        return run_pg_worker_once(
+            worker_id="own-media-pending-phase",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(worker, collect=collector),
+        )
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "finish_task", inspect_phase)
+        assert run(collect) == 1
+    if resume:
+        with psycopg.connect(route_state) as raw:
+            if mode == "legacy-resume":
+                raw.execute(
+                    "UPDATE account_diagnosis_job_phases "
+                    "SET checkpoint=checkpoint-'ownMediaEvidence' "
+                    "WHERE task_id=%s AND position=%s",
+                    key,
+                )
+            else:
+                raw.execute(
+                    "UPDATE account_diagnosis_job_phases SET checkpoint=jsonb_set("
+                    "checkpoint,'{ownMediaEvidence,pendingSpeech,0,placement}',%s) "
+                    "WHERE task_id=%s AND position=%s",
+                    (Jsonb("work"), *key),
+                )
+            raw.execute(
+                "UPDATE account_diagnosis_jobs "
+                "SET lease_until=now()-interval '1 second' WHERE id=%s",
+                (task_id,),
+            )
+
+        def no_replay(*args, **kwargs):
+            pytest.fail("缺媒体证明时不得重做已提交阶段或外呼")
+
+        monkeypatch.setattr(paired, "analyze_own_works", no_replay)
+        monkeypatch.setattr(paired, "discover_benchmarks", no_replay)
+        assert run(no_replay) == 1 and forwarded[-1] == (None, None)
+    task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    response = client.get(path, headers=headers)
+    assert (
+        response.status_code,
+        client.get(path, headers=actors.outsider_headers).status_code,
+    ) == (200, 404)
+    payload = response.json()
+    assert payload["snapshotVersion"] == (1 if resume else 2)
+    report = payload["report"]
+    assert report["coverage"]["ownAnalyzed"] == 0 and report["ownPerformanceProvenance"] is None
+    quotes = [row for row in report["findings"] if row["text"].startswith("口播声称（内容待核）")]
+    assert bool(quotes) is not resume
+    for finding in quotes:
+        assert finding["kind"] == "unknown"
+        records = []
+        for ref in finding["evidenceRefs"]:
+            detail = client.get(f"{path}/evidence/{ref}?snapshotVersion=2", headers=headers)
+            assert detail.status_code == 200
+            records.append(detail.json()["evidence"])
+        assert len({row["canonicalVideoId"] for row in records}) == 1
+        assert {tuple(row["coveredFields"]) for row in records} == {("audio",), ("transcript",)}
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0) and [row[0] for row in effects.ledger] == [
+        "RESERVE",
+        "RELEASE",
+    ]
+    assert [row[2] for row in effects.snapshots] == ([1] if resume else [1, 2])
+    assert calls == ["collect"]
+    print(f"{mode}; own=0/6, snapshot_version={payload['snapshotVersion']}")
 
 
 @pytest.mark.parametrize(
