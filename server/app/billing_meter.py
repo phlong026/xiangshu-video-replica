@@ -27,6 +27,7 @@ _source: ContextVar[str | None] = ContextVar("billing_source", default=None)
 _collection: ContextVar[str | None] = ContextVar("billing_collection", default=None)
 _video: ContextVar[tuple[str, str] | None] = ContextVar("billing_video", default=None)
 _api_type: ContextVar[str | None] = ContextVar("billing_api_type", default=None)
+_diagnosis_operation: ContextVar[str | None] = ContextVar("diagnosis_operation", default=None)
 
 
 @dataclass
@@ -87,12 +88,25 @@ def billing_context(source_id: str) -> Iterator[None]:
 
 
 @contextmanager
+def diagnosis_billing_context(operation_key: str) -> Iterator[None]:
+    """给平台承担的实际调用关联诊断收据，保留客户账单的原有语义。"""
+    token = _diagnosis_operation.set(operation_key)
+    try:
+        yield
+    finally:
+        _diagnosis_operation.reset(token)
+
+
+@contextmanager
 def meter_call(service: str, *, units: float | int = 1) -> Iterator[MeteredCall]:
     source = None if service == "viral_data" and _collection.get() else _source.get()
     attempt = None
     platform_operation = None
     api_type = _api_type.get()
     api_metadata = {"api_type": api_type} if api_type else {}
+    diagnosis_operation = _diagnosis_operation.get()
+    if diagnosis_operation is not None:
+        api_metadata["diagnosis_operation_key"] = diagnosis_operation
     if service == "viral_data" and _video.get():
         platform, video_id = _video.get() or ("", "")
         api_metadata.update(video_platform=platform, video_id=video_id)

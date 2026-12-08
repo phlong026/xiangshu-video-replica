@@ -1620,6 +1620,8 @@ def run_pg_worker_once(
     # 后的挂起恢复。挂起行按设计不被领取，必须由独立扫描唤醒。
     sweep_replica_pipelines(storage=storage)
     processed = 0
+    from app.account_diagnosis_basic_worker import run_diagnosis_job_once
+    from app.account_diagnosis_job import recover_tasks
     from app.usage_billing import reconcile_operations
 
     while True:
@@ -1635,6 +1637,7 @@ def run_pg_worker_once(
                     (_RECONCILE_LOCK_NAMESPACE,),
                 ).fetchone()[0]:
                     reconcile_operations(reconcile_conn)
+                    recover_tasks(reconcile_conn)
                     # 卡单核对队列（T40）：reconcile 资格条件之外的悬留预留
                     # （成功缺时长、未知超时、孤儿源）在这里入队、重查与升级；
                     # 与主扫描共用节流和 advisory lock，避免双跑。
@@ -1672,6 +1675,11 @@ def run_pg_worker_once(
         # 支付网关期间不持事务，函数内部自管 autocommit 连接与会话级锁。
         if _recharge_sweep_due():
             _run_recharge_order_sweep_once()
+        if run_diagnosis_job_once(_pg_audio_connection, worker_id=worker_id):
+            processed += 1
+            processed_round = True
+            if max_tasks is not None and processed >= max_tasks:
+                return processed
         from app.prompt_optimizer import run_prompt_task
 
         if run_prompt_task(_pg_audio_connection, worker_id=worker_id, storage=storage):

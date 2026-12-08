@@ -8,7 +8,8 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Literal, cast
+from decimal import Decimal
+from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -110,6 +111,18 @@ class DiagnosisLease:
     request_options: dict[str, Any]
 
 
+class ReportPayload(Protocol):
+    def __call__(
+        self,
+        *,
+        report_id: str,
+        task_id: str,
+        owner_id: str,
+        canonical_account_id: str,
+        config_version: str,
+    ) -> dict[str, Any]: ...
+
+
 class LeaseLost(RuntimeError):
     """过期或被替换的执行者没有任何写权限。"""
 
@@ -159,7 +172,7 @@ def _pricing(conn: BusinessConnection, owner: str) -> dict[str, object] | None:
     if tariff is None or not tariff.enabled or not tariff.unit_credits:
         return None
     snapshot = retail_snapshot(conn, SERVICE, 1, user_id=owner)
-    if not snapshot["enabled"] or not snapshot["unit_credits"]:
+    if not snapshot["enabled"] or Decimal(str(snapshot["unit_credits"])) <= 0:
         return None
     return snapshot
 
@@ -441,7 +454,7 @@ def submit_task(
     conn.execute("SELECT id FROM users WHERE id=%s FOR SHARE", (actor_id,)).fetchone()
     owner = wallet_owner(conn, actor_id)
     conn.execute(
-        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"account_diagnosis:owner:{owner}",)
+        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"account_diagnosis:v2:owner:{owner}",)
     )
     previous = conn.execute(
         "SELECT actor_id, fingerprint, task_id FROM account_diagnosis_job_requests "
@@ -472,6 +485,12 @@ def submit_task(
     if cached is not None:
         _remember_request(conn, actor_id, owner, key, fingerprint, cached["id"])
         return TaskSubmission(_read_task(conn, cached["id"]), "cached")
+    # V1 持同一把锁跨同步外呼；不能让 V2 的受理等这个长事务。
+    legacy_lock = conn.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtext(%s))", (f"account_diagnosis:owner:{owner}",)
+    ).fetchone()
+    if legacy_lock is None or not legacy_lock[0]:
+        raise _in_progress()
     existing = active_job(conn, owner)
     if existing is not None:
         same_target = existing["target_key"] == target.identity or (
@@ -591,6 +610,14 @@ def _set_snapshot(
     report: dict[str, Any],
     kind: Literal["basic", "final"],
 ) -> None:
+    account = report.get("account")
+    if (
+        not isinstance(account, dict)
+        or account.get("canonicalAccountId") != job["canonical_account_id"]
+        or account.get("platform") != job["platform"]
+        or report.get("configVersion") != job["config_version"]
+    ):
+        raise ValueError("报告账号或配置版本与任务不一致")
     snapshot_id = str(uuid4())
     version = 1 if kind == "basic" else 2
     conn.execute(
@@ -606,6 +633,23 @@ def _set_snapshot(
     )
 
 
+def _render_report(
+    payload: ReportPayload, job: BusinessRow, allowed: tuple[str, ...]
+) -> dict[str, Any]:
+    canonical = job["canonical_account_id"]
+    if not canonical:
+        raise ValueError("规范账号尚未确认")
+    report = payload(
+        report_id=job["report_id"],
+        task_id=job["id"],
+        owner_id=job["wallet_owner_id"],
+        canonical_account_id=canonical,
+        config_version=job["config_version"],
+    )
+    _validate_document(report, allowed)
+    return report
+
+
 def _validate_document(report: dict[str, Any], allowed: tuple[str, ...]) -> None:
     if report.get("schemaVersion") != SCHEMA_VERSION or report.get("completeness") not in allowed:
         raise ValueError("账号诊断报告版本或完整度不符合任务终态")
@@ -614,28 +658,26 @@ def _validate_document(report: dict[str, Any], allowed: tuple[str, ...]) -> None
 
 
 def publish_basic_report(
-    conn: BusinessConnection, *, lease: DiagnosisLease, report: dict[str, Any]
+    conn: BusinessConnection, *, lease: DiagnosisLease, report: ReportPayload
 ) -> DiagnosisTask:
     job = lock_lease(conn, lease)
-    _validate_document(report, ("basic_only", "partial"))
+    document = _render_report(report, job, ("basic_only", "partial"))
     existing = conn.execute(
         "SELECT report_json FROM account_diagnosis_job_reports "
         "WHERE source_task_id=%s AND version=1",
         (lease.task_id,),
     ).fetchone()
     if existing is not None:
-        if existing[0] != report:
+        if existing[0] != document:
             raise ValueError("基础报告已固定")
         return _read_task(conn, lease.task_id)
-    if not job["canonical_account_id"]:
-        raise ValueError("规范账号尚未确认")
     phase = conn.execute(
         "SELECT status FROM account_diagnosis_job_phases WHERE task_id=%s AND position=0",
         (lease.task_id,),
     ).fetchone()
     if phase is None or phase[0] != "succeeded":
         raise ValueError("账号快照尚未采集完成")
-    _set_snapshot(conn, job=job, report=report, kind="basic")
+    _set_snapshot(conn, job=job, report=document, kind="basic")
     return _read_task(conn, lease.task_id)
 
 
@@ -696,7 +738,8 @@ def _close_job(
         )
         conn.execute(
             "UPDATE account_diagnosis_job_calls SET status='uncertain', "
-            "completed_at=clock_timestamp() WHERE task_id=%s AND status='started'",
+            "audit_ref=COALESCE(audit_ref,operation_key), completed_at=clock_timestamp() "
+            "WHERE task_id=%s AND status='started'",
             (task_id,),
         )
     charged = 0
@@ -741,7 +784,7 @@ def finish_task(
     *,
     lease: DiagnosisLease,
     status: TerminalStatus,
-    report: dict[str, Any] | None = None,
+    report: ReportPayload | None = None,
     error_code: str | None = None,
     retryable: bool = False,
 ) -> DiagnosisTask:
@@ -757,18 +800,15 @@ def finish_task(
         if report is None or error_code is not None or retryable:
             raise ValueError("完成任务需要完整报告")
         _validate_paid_delivery(conn, job)
-        _validate_document(report, ("complete",))
     elif status == "PARTIAL":
         if not error_code or (report is None and job["report_snapshot_id"] is None):
             raise ValueError("部分报告需要可读快照与缺项原因")
-        if report is not None:
-            _validate_document(report, ("partial", "basic_only"))
     elif status not in ("FAILED", "CANCELED") or report is not None or not error_code:
         raise ValueError("未交付终态需要失败或取消原因")
     if report is not None:
-        if not job["canonical_account_id"]:
-            raise ValueError("规范账号尚未确认")
-        _set_snapshot(conn, job=job, report=report, kind="final")
+        allowed = ("complete",) if status == "SUCCEEDED" else ("partial", "basic_only")
+        document = _render_report(report, job, allowed)
+        _set_snapshot(conn, job=job, report=document, kind="final")
     return _close_job(conn, job=job, status=status, error_code=error_code, retryable=retryable)
 
 
