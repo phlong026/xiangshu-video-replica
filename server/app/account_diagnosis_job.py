@@ -842,7 +842,9 @@ def _render_report(
 
         assert isinstance(reference, dict)
         stage = DiagnosisPeerEvidenceCheckpoint.model_validate(peer_checkpoint)
-        private = PrivatePeerEvidence.model_validate(reference.get("peerPrivate"))
+        private = PrivatePeerEvidence.model_validate(
+            reference.get("peerPrivate")
+        ).retained_source_queries()
         authority = fixed_reference_authority(versioned=private.versioned)
         if authority is None or not authority.grants:
             raise ReferenceAuthorityUnavailable("同行报告缺少可用的受控权威来源")

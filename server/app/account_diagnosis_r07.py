@@ -66,6 +66,15 @@ class PrivatePeerEvidence(DiagnosisModel):
     asr: dict[str, Evidence]
     queries: list[PrivateSourceQuery]
 
+    def retained_source_queries(self) -> PrivatePeerEvidence:
+        # 旧检查点可能为仅剩音段的作品保存了来源查询。保留有公开来源证明的整组查询。
+        groups = {_source_group(proof.query) for proof in self.sources.values()}
+        return self.model_copy(
+            update={
+                "queries": [entry for entry in self.queries if _source_group(entry.query) in groups]
+            }
+        )
+
 
 class SourceViewChanged(ValueError):
     pass

@@ -1404,7 +1404,7 @@ def test_r07_audio_only_work_retires_its_source_ranges(
         versioned=versioned,
     )
     collect = worker.collect
-    queried = []
+    queried = {}
     snapshot = FixedReferenceAuthority.snapshot
 
     def track_denial(authority, query):
@@ -1412,7 +1412,9 @@ def test_r07_audio_only_work_retires_its_source_ranges(
         if query.original.work_id.canonical_video_id == "201":
             assert view is not None
             assert {receipt.kind for receipt in view.receipts} == {"ai", "real"}
-            queried.append(query.frame_points)
+            queried[query] = r07.PrivateSourceQuery(
+                query=query, revision=view.revision, sha256=view.sha256
+            )
         return view
 
     def voice_source_only(*args):
@@ -1456,7 +1458,7 @@ def test_r07_audio_only_work_retires_its_source_ranges(
             phase_key,
         ).fetchone()
         assert phase[:2] == ("succeeded", 4)
-        assert len(set(queried)) == 2
+        assert len({query.frame_points for query in queried}) == 2
         private = phase[2]["peerPrivate"]
         assert not private["sources"] and not private["queries"]
         ((audio_ref, audio),) = private["audio"].items()
@@ -1469,6 +1471,21 @@ def test_r07_audio_only_work_retires_its_source_ranges(
         assert len(audio_bytes) == audio["size"]
         assert hashlib.sha256(audio_bytes).hexdigest() == parent["content_sha256"]
         if resume:
+            assert any(
+                ref not in private["images"]
+                for query in queried
+                for ref, _, _ in query.frame_points
+            )
+            # 模拟升级前已经提交的阶段。范围与摘要来自本次真实查询。
+            checkpoint = phase[2]
+            checkpoint["peerPrivate"]["queries"] = [
+                entry.model_dump(mode="json") for entry in queried.values()
+            ]
+            conn.execute(
+                "UPDATE account_diagnosis_job_phases SET checkpoint=%s "
+                "WHERE task_id=%s AND position=%s",
+                (Jsonb(checkpoint), *phase_key),
+            )
             conn.execute(
                 "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
                 "WHERE id=%s",
@@ -1511,6 +1528,12 @@ def test_r07_audio_only_work_retires_its_source_ranges(
         response = client.get(f"{path}/evidence/{ref}/png", headers=actors.sub_headers)
         assert response.status_code == 200
     with psycopg.connect(route_state) as conn:
+        published_private = conn.execute(
+            "SELECT peer_bindings->'peerPrivate' FROM account_diagnosis_job_reports "
+            "WHERE source_task_id=%s AND version=2",
+            (task_id,),
+        ).fetchone()[0]
+        assert not published_private["queries"] and not published_private["sources"]
         physical = conn.execute(
             "SELECT status,result_json->>'physicalRequests' FROM account_diagnosis_job_calls "
             "WHERE task_id=%s AND phase_position=%s",
