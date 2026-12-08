@@ -95,6 +95,7 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
         ("tasks/{task_id}/cancel", "post"),
         ("reports/{report_id}", "get"),
         ("reports/{report_id}/evidence/{evidence_id}", "get"),
+        ("reports/{report_id}/evidence/{evidence_id}/png", "get"),
     ):
         assert set(paths[f"{V2}/{suffix}"][method]["responses"]) == shared_errors | {"200", "404"}
     assert {
@@ -124,6 +125,9 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
     assert models["OwnPerformanceProvenance"]["properties"]["ruleVersion"]["const"] == (
         "relative-performance-v2"
     )
+    assert paths[f"{V2}/reports/{{report_id}}/evidence/{{evidence_id}}/png"]["get"]["responses"][
+        "200"
+    ]["content"] == {"image/png": {"schema": {"type": "string", "format": "binary"}}}
     assert {"get", "post"} <= paths[V1].keys()
 
 
@@ -149,6 +153,7 @@ def test_v2_old_basic_snapshot_replays_without_rewriting_or_hiding_conflicts(
         for row in archived["evidence"]:
             row.pop("observation")
             row.pop("inputRefs")
+            row.pop("peerProvenance")
         raw.execute(
             "UPDATE account_diagnosis_job_reports SET report_json=%s WHERE source_task_id=%s",
             (Jsonb(archived), task_id),
@@ -873,6 +878,24 @@ def test_r07_partial_action_requires_an_evidenced_reference_work_frame(
     assert client.get(f"{V2}/tasks/{task_id}", headers=headers).json()["status"] == "PARTIAL"
     proof = client.get(f"{report_path}/evidence/peer-frame?snapshotVersion=2", headers=headers)
     assert proof.status_code == 200 and proof.json()["evidence"]["timeMs"] == 1000
+    legacy_png = f"{report_path}/evidence/peer-frame/png"
+    for version in (1, 2):
+        _assert_error(
+            client.get(legacy_png, headers=headers, params={"snapshotVersion": version}),
+            404,
+            "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+        )
+    _assert_error(
+        client.get(legacy_png, headers=actor.outsider_headers),
+        404,
+        "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+    )
+    _assert_error(
+        client.get(legacy_png, headers=actor.sub_headers),
+        403,
+        "SUB_ACCOUNT_FEATURE_DISABLED",
+    )
+    assert client.get(legacy_png).status_code == 401
     saved = diagnosis_effects(route_state, actor.wallet_owner_id)
     assert saved.wallet == (100, 0) and saved.free_grants == prior.free_grants
     assert [row[0] for row in saved.ledger] == ["RESERVE", "RELEASE"]

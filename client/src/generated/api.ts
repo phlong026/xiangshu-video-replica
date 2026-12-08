@@ -8055,6 +8055,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/account-diagnosis/v2/reports/{report_id}/evidence/{evidence_id}/png": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Account Diagnosis V2 Evidence Png */
+    get: operations["get_account_diagnosis_v2_evidence_png_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__png_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/account-diagnosis/v2/reports/{report_id}/profile-corrections": {
     parameters: {
       query?: never;
@@ -12311,6 +12328,7 @@ export interface components {
        * @default []
        */
       inputRefs: string[];
+      peerProvenance?: components["schemas"]["DiagnosisPeerEvidence"] | null;
     };
     /** DiagnosisEvidenceResponse */
     DiagnosisEvidenceResponse: {
@@ -12634,6 +12652,83 @@ export interface components {
       selectedLow: string[];
       /** Limitation */
       limitation?: string | null;
+    };
+    /** DiagnosisPeerBaseline */
+    DiagnosisPeerBaseline: {
+      /** Median */
+      median: number;
+      /** Samplesize */
+      sampleSize: number;
+      /** Accountcount */
+      accountCount: number;
+      /** Contentform */
+      contentForm: string;
+      /** Followertier */
+      followerTier: string | null;
+      /** Agebandenddays */
+      ageBandEndDays: number | null;
+      /**
+       * Oldestpublishedat
+       * Format: date-time
+       */
+      oldestPublishedAt: string;
+      /**
+       * Newestpublishedat
+       * Format: date-time
+       */
+      newestPublishedAt: string;
+    };
+    /** DiagnosisPeerEvidence */
+    DiagnosisPeerEvidence: {
+      /**
+       * Version
+       * @default 1
+       * @constant
+       */
+      version: 1;
+      /**
+       * Role
+       * @enum {string}
+       */
+      role:
+        | "frame"
+        | "cover"
+        | "group_format"
+        | "raw_observation"
+        | "derived_metric";
+      /**
+       * Hassnapshotpng
+       * @description 当前快照有 PNG 绑定，读取时仍须通过实时授权及完整性校验。
+       * @default false
+       */
+      hasSnapshotPng: boolean;
+      metric?: components["schemas"]["DiagnosisPeerMetricProof"] | null;
+    };
+    /** DiagnosisPeerMetricProof */
+    DiagnosisPeerMetricProof: {
+      /**
+       * Ruleversion
+       * @default relative-performance-v2
+       * @constant
+       */
+      ruleVersion: "relative-performance-v2";
+      /**
+       * Metric
+       * @enum {string}
+       */
+      metric:
+        | "publicInteractions"
+        | "interactionsPerPlay"
+        | "relativeInteractionIndex"
+        | "relativePlayIndex";
+      /**
+       * Basis
+       * @enum {string}
+       */
+      basis: "public_interactions" | "interactions_per_play";
+      /** Playdefinition */
+      playDefinition: string | null;
+      baseline: components["schemas"]["DiagnosisPeerBaseline"] | null;
     };
     /** DiagnosisPerformanceGroup */
     DiagnosisPerformanceGroup: {
@@ -35184,7 +35279,94 @@ export interface operations {
             | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
-      /** @description 报告不可读、证据不存在或请求的快照版本不匹配。 */
+      /** @description 报告、证据或请求的快照版本不可读。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 报告版本或数据无效（ACCOUNT_DIAGNOSIS_INVALID_REPORT），或服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+    };
+  };
+  get_account_diagnosis_v2_evidence_png_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__png_get: {
+    parameters: {
+      query?: {
+        snapshotVersion?: number | null;
+      };
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        report_id: string;
+        evidence_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "image/png": string;
+        };
+      };
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 报告、证据或请求的快照版本不可读。 */
       404: {
         headers: {
           [name: string]: unknown;

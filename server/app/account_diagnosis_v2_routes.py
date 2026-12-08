@@ -20,6 +20,7 @@ from app.account_diagnosis_contract import (
 )
 from app.account_diagnosis_job import (
     DEFAULT_CONFIG_VERSION,
+    DiagnosisReportSnapshot,
     DiagnosisTask,
     cancel_task,
     get_task,
@@ -80,6 +81,13 @@ _REPORT_ERRORS: dict[int | str, dict[str, Any]] = {
         **_INTERNAL_ERROR,
         "model": DiagnosisBusinessErrorResponse,
         "description": "报告版本或数据无效（ACCOUNT_DIAGNOSIS_INVALID_REPORT），或服务内部错误。",
+    },
+}
+_EVIDENCE_ERRORS = {
+    **_REPORT_ERRORS,
+    404: {
+        "model": DiagnosisBusinessErrorResponse,
+        "description": "报告、证据或请求的快照版本不可读。",
     },
 }
 router = APIRouter(
@@ -210,18 +218,22 @@ def _report_response(
     conn: BusinessConnection, *, actor_id: str, report_id: str
 ) -> DiagnosisReportResponse:
     snapshot = get_task_report(conn, actor_id=actor_id, report_id=report_id)
+    return DiagnosisReportResponse(
+        taskId=snapshot.task_id,
+        reportId=snapshot.report_id,
+        snapshotVersion=snapshot.version,
+        kind=snapshot.kind,
+        createdAt=snapshot.created_at,
+        report=_snapshot_document(snapshot),
+    )
+
+
+def _snapshot_document(snapshot: DiagnosisReportSnapshot) -> DiagnosisReportDocumentV2:
     try:
         report = validate_report_document(snapshot.report)
         if report.configVersion != snapshot.config_version:
             raise ValueError("报告配置版本与快照不一致")
-        return DiagnosisReportResponse(
-            taskId=snapshot.task_id,
-            reportId=snapshot.report_id,
-            snapshotVersion=snapshot.version,
-            kind=snapshot.kind,
-            createdAt=snapshot.created_at,
-            report=report,
-        )
+        return report
     except ValueError as exc:
         raise HTTPException(
             500,
@@ -324,16 +336,32 @@ def get_account_diagnosis_v2_report(
     return _report_response(conn, actor_id=user.id, report_id=report_id)
 
 
-@router.get(
-    "/reports/{report_id}/evidence/{evidence_id}",
-    responses={
-        **_REPORT_ERRORS,
-        404: {
-            "model": DiagnosisBusinessErrorResponse,
-            "description": "报告不可读、证据不存在或请求的快照版本不匹配。",
-        },
-    },
-)
+def _evidence_not_found() -> HTTPException:
+    return HTTPException(
+        404,
+        detail={"code": "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND", "message": "证据不存在。"},
+    )
+
+
+def _authorized_evidence(
+    conn: BusinessConnection,
+    *,
+    actor_id: str,
+    report_id: str,
+    evidence_id: str,
+    snapshot_version: int | None,
+) -> tuple[DiagnosisReportSnapshot, DiagnosisReportDocumentV2, DiagnosisEvidence]:
+    snapshot = get_task_report(conn, actor_id=actor_id, report_id=report_id)
+    if snapshot_version is not None and snapshot_version != snapshot.version:
+        raise _evidence_not_found()
+    report = _snapshot_document(snapshot)
+    for evidence in report.evidence:
+        if evidence.evidenceId == evidence_id:
+            return snapshot, report, evidence
+    raise _evidence_not_found()
+
+
+@router.get("/reports/{report_id}/evidence/{evidence_id}", responses=_EVIDENCE_ERRORS)
 def get_account_diagnosis_v2_evidence(
     report_id: DiagnosisId,
     evidence_id: DiagnosisEvidenceId,
@@ -342,24 +370,57 @@ def get_account_diagnosis_v2_evidence(
     response: Response,
     snapshot_version: Annotated[int | None, Query(alias="snapshotVersion", ge=1)] = None,
 ) -> DiagnosisEvidenceResponse:
-    # 授权基于服务返回的源快照；晚命中的公开链接也只能读取当前绑定版本。
-    snapshot = _report_response(conn, actor_id=user.id, report_id=report_id)
-    if snapshot_version is None or snapshot_version == snapshot.snapshotVersion:
-        for evidence in snapshot.report.evidence:
-            if evidence.evidenceId == evidence_id:
-                proof = snapshot.report.ownPerformanceProvenance
-                response.headers["Cache-Control"] = "no-store"
-                return DiagnosisEvidenceResponse(
-                    reportId=snapshot.reportId,
-                    snapshotVersion=snapshot.snapshotVersion,
-                    evidence=evidence,
-                    ownPerformanceProvenanceVersion=(
-                        proof.version
-                        if proof is not None and evidence_id in own_metric_evidence_refs(proof)
-                        else None
-                    ),
-                )
-    raise HTTPException(
-        404,
-        detail={"code": "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND", "message": "证据不存在。"},
+    snapshot, report, evidence = _authorized_evidence(
+        conn,
+        actor_id=user.id,
+        report_id=report_id,
+        evidence_id=evidence_id,
+        snapshot_version=snapshot_version,
     )
+    proof = report.ownPerformanceProvenance
+    response.headers["Cache-Control"] = "no-store"
+    return DiagnosisEvidenceResponse(
+        reportId=snapshot.report_id,
+        snapshotVersion=snapshot.version,
+        evidence=evidence,
+        ownPerformanceProvenanceVersion=(
+            proof.version
+            if proof is not None and evidence_id in own_metric_evidence_refs(proof)
+            else None
+        ),
+    )
+
+
+@router.get(
+    "/reports/{report_id}/evidence/{evidence_id}/png",
+    response_class=Response,
+    responses={
+        **_EVIDENCE_ERRORS,
+        200: {"content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}},
+    },
+)
+def get_account_diagnosis_v2_evidence_png(
+    report_id: DiagnosisId,
+    evidence_id: DiagnosisEvidenceId,
+    user: AuthenticatedUser,
+    conn: Database,
+    snapshot_version: Annotated[int | None, Query(alias="snapshotVersion", ge=1)] = None,
+) -> Response:
+    snapshot, _, evidence = _authorized_evidence(
+        conn,
+        actor_id=user.id,
+        report_id=report_id,
+        evidence_id=evidence_id,
+        snapshot_version=snapshot_version,
+    )
+    if evidence.peerProvenance is None or not evidence.peerProvenance.hasSnapshotPng:
+        raise _evidence_not_found()
+
+    from app.account_diagnosis_job import read_authorized_peer_png
+
+    png = read_authorized_peer_png(
+        conn, actor_id=user.id, snapshot=snapshot, evidence_id=evidence.evidenceId
+    )
+    if png is None:
+        raise _evidence_not_found()
+    return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})

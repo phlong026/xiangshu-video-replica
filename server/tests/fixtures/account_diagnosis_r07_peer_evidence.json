@@ -1,0 +1,164 @@
+{
+  "peerEvidence": {
+    "version": 1,
+    "taskId": "00000000-0000-4000-8000-000000000001",
+    "reportId": "00000000-0000-4000-8000-000000000002",
+    "actorId": "00000000-0000-4000-8000-000000000003",
+    "walletOwnerId": "00000000-0000-4000-8000-000000000004",
+    "platform": "douyin",
+    "canonicalAccountId": "r07-target-1",
+    "works": {
+      "r07-observation-1": {
+        "source": "private_pool",
+        "sourceUrl": "https://example.invalid/r07-peer-video-1",
+        "frameRefs": {
+          "middle": "r07-peer-frame-1"
+        },
+        "coverRef": null,
+        "missingReasons": [],
+        "reviewed": true
+      }
+    },
+    "rawObservations": {
+      "r07-observation-1": {
+        "counts": {
+          "likes": 12,
+          "comments": 2,
+          "favorites": 0,
+          "shares": 1,
+          "plays": null
+        },
+        "playDefinition": null
+      }
+    },
+    "derivedMetrics": {
+      "r07-derived-1": {
+        "inputRefs": [
+          "r07-observation-1",
+          "r07-peer-frame-1"
+        ],
+        "basis": {
+          "kind": "public_interactions",
+          "play_definition": ""
+        },
+        "baseline": null
+      }
+    },
+    "frameBindings": {
+      "r07-peer-frame-1": {
+        "role": "peer",
+        "platform": "douyin",
+        "canonicalAccountId": "r07-peer-author-1",
+        "canonicalVideoId": "r07-peer-video-1",
+        "sourceObservationRef": "r07-observation-1",
+        "capturedAt": "2026-12-08T08:30:00Z",
+        "timeMs": 2363,
+        "pts": {
+          "value": 2363,
+          "timeBase": "1/1000"
+        },
+        "authorization": {
+          "status": "authorized",
+          "authorizationId": "r07-source-authorization-1",
+          "actorId": "00000000-0000-4000-8000-000000000003"
+        },
+        "originalAsset": {
+          "assetId": "r07-original-1",
+          "storageUri": "local://r07-fixture/original.webm",
+          "sha256": "f7cbf03f56e0a864ddba057c47b8a67c57f176e10e04995c59e14d8ab00024d7",
+          "byteLength": 6674729
+        },
+        "pngAsset": {
+          "assetId": "r07-png-1",
+          "storageUri": "local://r07-fixture/peer-1.png",
+          "sha256": "d12e55fa92c89361cefca33242d452444fa34303fcad335ed4bd1b98cf8d5514",
+          "byteLength": 3054399
+        },
+        "purpose": "frame"
+      }
+    },
+    "actionReferenceRefs": [
+      "r07-peer-frame-1"
+    ]
+  },
+  "reportFixturePatch": {
+    "snapshotVersion": 2,
+    "evidence": [
+      {
+        "platform": "douyin",
+        "canonicalAccountId": "r07-peer-author-1",
+        "canonicalVideoId": "r07-peer-video-1",
+        "capturedAt": "2026-12-08T08:30:00Z",
+        "status": "available",
+        "evidenceId": "r07-observation-1",
+        "source": "authorized",
+        "coveredFields": [
+          "likes",
+          "comments",
+          "favorites",
+          "shares"
+        ]
+      },
+      {
+        "platform": "douyin",
+        "canonicalAccountId": "r07-peer-author-1",
+        "canonicalVideoId": "r07-peer-video-1",
+        "capturedAt": "2026-12-08T08:30:00Z",
+        "status": "available",
+        "evidenceId": "r07-peer-frame-1",
+        "source": "media",
+        "timeMs": 2363,
+        "coveredFields": [
+          "keyframe",
+          "middle"
+        ]
+      },
+      {
+        "platform": "douyin",
+        "canonicalAccountId": "r07-peer-author-1",
+        "canonicalVideoId": "r07-peer-video-1",
+        "capturedAt": "2026-12-08T08:30:00Z",
+        "status": "available",
+        "evidenceId": "r07-derived-1",
+        "source": "public",
+        "coveredFields": [
+          "publicInteractions"
+        ]
+      }
+    ],
+    "referenceWork": {
+      "canonicalAccountId": "r07-peer-author-1",
+      "canonicalVideoId": "r07-peer-video-1",
+      "metrics": {
+        "publicInteractions": {
+          "value": 15,
+          "status": "measured",
+          "metricSource": "public",
+          "evidenceRefs": [
+            "r07-derived-1"
+          ]
+        }
+      },
+      "adaptable": [
+        {
+          "text": "用有出处的画面引入场景",
+          "kind": "inferred",
+          "evidenceRefs": [
+            "r07-peer-frame-1"
+          ]
+        }
+      ]
+    },
+    "actionCard": {
+      "referenceEvidenceRefs": [
+        "r07-peer-frame-1"
+      ]
+    }
+  },
+  "testSource": {
+    "origin": "Wikimedia Commons construction fixture",
+    "decodeFrameIndex": 59,
+    "ffmpegVideoFilter": "select=eq(n\\,59)",
+    "authorizationIsSynthetic": true
+  }
+}
