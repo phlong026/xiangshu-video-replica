@@ -1,0 +1,618 @@
+from __future__ import annotations
+
+# pytest 通过参数名注入导入的夹具。
+# ruff: noqa: F811
+import hashlib
+import json
+import os
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+
+import psycopg
+import pytest
+from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals  # noqa: F401
+from PIL import Image
+from test_account_diagnosis_media_analysis import storage, videos  # noqa: F401
+from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
+from test_account_diagnosis_v2_pg import V2, _submit, client  # noqa: F401
+from test_customer_registration import client as registration_client  # noqa: F401
+from test_customer_registration import registration_dsn, route_state  # noqa: F401
+
+from app import account_diagnosis_content as content
+from app.account_diagnosis_benchmark import (
+    BenchmarkCollection,
+    BenchmarkConfig,
+    BenchmarkDiscovery,
+    BenchmarkFormatEvidence,
+    BenchmarkScope,
+    CapturedWork,
+    CaptureSource,
+    QueryPlan,
+    screen_benchmark_candidates,
+)
+from app.account_diagnosis_content import ReferenceMedia
+from app.account_diagnosis_contract import prepare_report_snapshot, validate_report_document
+from app.account_diagnosis_job import (
+    bind_canonical_account,
+    finish_task,
+    publish_basic_report,
+    record_phase,
+)
+from app.account_diagnosis_media_analysis import AuthorizedMedia, EvidenceScope, analyze_work
+from app.account_diagnosis_profile import Topic, WorkFormat
+from app.account_diagnosis_relative_metrics import WorkId
+from app.asr import TranscriptResult
+from app.db_portable import BusinessConnection
+
+NOW = datetime(2026, 12, 8, tzinfo=UTC)
+SCOPE = EvidenceScope("ad07-report", "ad07-task", "ad07-owner", "synthetic_douyin_account_ad02")
+
+
+def _discovery(scope=SCOPE, *, count=7, source=CaptureSource.SEARCH):
+    """人工观测行通过实际 AD-04 修后粗筛，无搜索请求和上游播放。"""
+    rows = tuple(
+        CapturedWork(
+            f"ad07.raw.{i}",
+            source,
+            NOW,
+            "douyin",
+            str(9000000000000000000 + i),
+            f"synthetic_peer_account_{i}",
+            None,
+            f"乡墅造价预算模拟样本 {i}",
+            (),
+            None,
+            NOW - timedelta(days=8),
+            6000,
+            1000,
+            i * 10,
+            0,
+            2,
+            3,
+            100 + 10 * i,
+            "douyin_search_aweme_play_count_v1",
+        )
+        for i in range(count)
+    )
+    collection = BenchmarkCollection(
+        BenchmarkScope(scope.task_id, scope.report_id, scope.owner_id, scope.target_account_id),
+        NOW,
+        QueryPlan(("乡墅 造价",), None, None, (Topic.BUDGET,), frozenset()),
+        BenchmarkConfig(search_request_limit=0, search_observation_limit=0),
+        rows,
+        "disabled",
+        "search_disabled",
+        (),
+        "empty",
+        False,
+    )
+    return BenchmarkDiscovery(collection, screen_benchmark_candidates(collection))
+
+
+def _id(row):
+    return WorkId(row.platform, row.canonical_account_id, row.canonical_video_id)
+
+
+def _put(storage, scope, work, data, kind):
+    obj = storage.put_object(
+        f"authorized/{work.canonical_video_id}/{kind}",
+        data,
+        content_type="video/mp4" if kind == "video" else "image/png",
+    )
+    return AuthorizedMedia(scope, work, obj.uri, hashlib.sha256(data).hexdigest(), NOW, kind)
+
+
+def _sources(discovery, scope, storage, video):
+    buffer = BytesIO()
+    Image.new("RGB", (80, 44), "white").save(buffer, format="PNG")
+    return {
+        work: ReferenceMedia(
+            _put(storage, scope, work, video, "video"),
+            _put(storage, scope, work, buffer.getvalue(), "image"),
+            analysis_allowed=True,
+        )
+        for row in discovery.collection.works
+        for work in [_id(row)]
+    }
+
+
+def _model(request):
+    refs = {row.kind: row.evidence_id for row in reversed(request.evidence)}
+    opening = next(
+        (row.evidence_id for row in request.evidence if "opening" in row.covered_fields), None
+    )
+    findings = []
+    if opening:
+        findings.extend(
+            {"aspect": aspect, "text": text, "refs": [opening]}
+            for aspect, text in (
+                ("visual_hook", "开头先展示一块红色背景。"),
+                ("story_hook", "先出现单一画面，随后推进到下一段。"),
+                ("structure", "用不同颜色划分前后段落。"),
+            )
+        )
+    for aspect, kind, text in (
+        ("text_hook", "subtitle", "字幕用于引入第一段画面。"),
+        ("oral_hook", "asr", "开头口播以简短的介绍切入。"),
+        ("cover", "cover", "封面使用留白。"),
+    ):
+        if kind in refs:
+            findings.append({"aspect": aspect, "text": text, "refs": [refs[kind]]})
+    return {"confidence": "high", "conflict": False, "findings": findings}
+
+
+def _asr(audio, seconds):
+    assert audio and seconds > 0
+    return TranscriptResult("合成测试用转写，原音轨为非人声。", seconds, "zh")
+
+
+def _formats(discovery, storage, sources):
+    result = {}
+    for row in discovery.collection.works:
+        work = _id(row)
+        media = sources[work].original
+        result_work = analyze_work(
+            work, scope=media.scope, media=media, storage=storage, visual_only=True
+        )
+        frame = next(entry for entry in result_work.evidence if entry.kind == "frame")
+        result[work] = (
+            BenchmarkFormatEvidence(
+                discovery.collection.scope,
+                work,
+                row.evidence_ref,
+                frame.evidence_id,
+                WorkFormat.REAL_PERSON_TALKING,
+            ),
+            frame,
+        )
+    return result
+
+
+def test_six_reference_works_and_same_observation_peer_baseline(storage, videos):
+    discovery = _discovery()
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    formats = _formats(discovery, storage, sources)
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        formats=formats,
+        model=_model,
+        transcribe=_asr,
+    )
+    assert batch.phase == ("succeeded", 6, 6)
+    assert batch.module.status == "available", batch.missing_reasons
+    assert len({item.id for item in batch.works}) == 6
+    assert len(batch.source_observations) == 7
+    unused = next(
+        item
+        for item in batch.source_observations
+        if item.evidence.work_id not in {row.id for row in batch.works}
+    )
+    for item in batch.works:
+        work = item.work
+        assert work is not None
+        assert item.source_url.endswith(f"/video/{item.id.canonical_video_id}")
+        assert len(work.hooks) == 4 and work.structure and work.adaptable and work.avoid
+        assert 0 == item.frames[0].time_ms < item.frames[1].time_ms < item.frames[2].time_ms < 6000
+        assert {entry.work_id for entry in item.frames} == {item.id}
+        assert {entry.original_sha256 for entry in item.frames} == {
+            sources[item.id].original.sha256
+        }
+        assert item.cover is not None
+        assert item.cover.original_sha256 == sources[item.id].cover.sha256
+        for name in ("likes", "comments", "shares", "favorites", "plays"):
+            assert work.metrics[name].evidenceRefs == [item.raw.evidence.evidence_id]
+        assert work.metrics["comments"].value == 0
+        assert (
+            work.metrics["interactionsPerPlay"].value
+            == (item.raw.digg_count + 5) / item.raw.play_count
+        )
+        assert (
+            work.metrics["interactionsPerPlay"].evidenceRefs != work.metrics["plays"].evidenceRefs
+        )
+    relatives = [metric for metric in batch.derived_metrics if metric.name == "relativePlayIndex"]
+    assert len(relatives) == 6
+    for metric in relatives:
+        assert unused.evidence.evidence_id in metric.evidence.input_refs
+        assert metric.baseline.work_count == 7 and metric.baseline.account_count == 7
+        assert metric.basis.play_definition == unused.play_definition
+    assert len(batch.action_reference_refs([item.id for item in batch.works])) == 4
+    assert len(batch.action_reference_refs([batch.works[0].id] * 6)) == 1
+    assert not batch.action_reference_refs(
+        [WorkId("douyin", "alias", batch.works[0].id.canonical_video_id)]
+    )
+
+
+def test_single_work_public_pool_without_play_and_short_group(storage, videos):
+    discovery = _discovery(count=1, source=CaptureSource.PUBLIC_POOL)
+    sources = _sources(discovery, SCOPE, storage, videos["short"])
+    work = next(iter(sources))
+    single = content.analyze_reference_work(
+        discovery,
+        work,
+        scope=SCOPE,
+        storage=storage,
+        media=sources[work],
+        model=_model,
+        transcribe=_asr,
+    )
+    assert single is not None and single.work is not None
+    assert len(single.frames) == 1
+    assert single.work.metrics["plays"].status == "unknown"
+    assert "REFERENCE_REPRESENTATIVE_FRAMES_INSUFFICIENT" in single.missing_reasons
+    frame = single.frames[0]
+    with Image.open(
+        BytesIO(content.read_reference_image(frame, report_scope=SCOPE, storage=storage))
+    ) as image:
+        assert image.getpixel((10, 10))[0] > 200
+    assert (
+        content.analyze_reference_work(
+            discovery,
+            replace(work, canonical_account_id="wrong_alias"),
+            scope=SCOPE,
+            storage=storage,
+            media=None,
+        )
+        is None
+    )
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=_model,
+    )
+    assert batch.phase == ("succeeded", 1, 6)
+    assert (
+        batch.module.status == "partial"
+        and "REFERENCE_SAMPLE_INSUFFICIENT" in batch.missing_reasons
+    )
+
+
+def test_source_permissions_private_pool_and_stale_observation(storage, videos, caplog):
+    discovery = _discovery(count=1, source=CaptureSource.PRIVATE_POOL)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+
+    def forbidden(*_args):
+        pytest.fail("私有证据不能送外部模型或 ASR")
+
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=forbidden,
+        transcribe=forbidden,
+    )
+    assert batch.phase == ("failed", 0, 6) and batch.module.data is None
+    assert batch.works[0].raw.evidence.source == "authorized"
+    assert batch.works[0].raw.play_count is None
+    assert len(batch.works[0].frames) == 3 and not batch.derived_metrics
+    report = json.dumps(batch.report_fragment(), ensure_ascii=False)
+    assert "乡墅造价预算模拟样本" not in report + caplog.text
+    assert "authorized/" not in report + caplog.text
+    wrong = replace(SCOPE, owner_id="other-owner")
+    with pytest.raises(ValueError, match="授权"):
+        content.analyze_reference_works(
+            discovery, scope=wrong, storage=storage, media_by_work=sources
+        )
+    with pytest.raises(PermissionError):
+        content.read_reference_image(batch.works[0].frames[0], report_scope=wrong, storage=storage)
+    old = replace(discovery.collection.works[0], captured_at=NOW - timedelta(seconds=1))
+    invalid = replace(discovery, collection=replace(discovery.collection, works=(old,)))
+    rejected = content.analyze_reference_works(
+        invalid, scope=SCOPE, storage=storage, media_by_work=sources
+    )
+    assert not rejected.works and not rejected.trusted_evidence
+
+
+def test_conflict_rechecks_once_and_withholds_unverified_claims(storage, videos):
+    discovery = _discovery(count=1)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    seen = []
+
+    def conflict(request):
+        seen.append(request.review)
+        return {**_model(request), "conflict": True}
+
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=conflict,
+        transcribe=_asr,
+    )
+    assert seen == [False, True]
+    assert batch.works[0].reviewed and len(batch.works[0].frames) == 3
+    assert batch.phase == ("failed", 0, 6) and "REFERENCE_MEDIA_CONFLICT" in batch.missing_reasons
+    assert not batch.action_reference_refs(tuple(sources))
+
+    def bad_claims(request):
+        reply = _model(request)
+        ref = next(row.evidence_id for row in request.evidence if row.kind == "frame")
+        for text, claim in (
+            ("保留结构观察。", "technical"),
+            ("这个项目是真实工地。", None),
+            ("预算为20万元。", None),
+            ("工期为90天。", None),
+            ("将示意图确认成真实案例。", "real_case"),
+        ):
+            reply["findings"].append(
+                {"aspect": "scene", "text": text, "refs": [ref], "claim": claim}
+            )
+        return reply
+
+    clean = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=bad_claims,
+        transcribe=_asr,
+    )
+    assert clean.phase == ("succeeded", 1, 6)
+    encoded = json.dumps(clean.report_fragment(), ensure_ascii=False)
+    assert not any(text in encoded for text in ("20万元", "90天", "真实工地", "保留结构观察"))
+    assert "REFERENCE_MEDIA_UNVERIFIED_CLAIM" in clean.missing_reasons
+
+
+def test_no_media_no_screenshot_or_action_and_shared_wallet_actor(storage):
+    actor = replace(SCOPE, owner_id="synthetic_sub_account")
+    discovery = _discovery(actor, count=1)
+    with pytest.raises(ValueError, match="授权"):
+        content.analyze_reference_works(discovery, scope=SCOPE, storage=storage, media_by_work={})
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        actor_id=actor.owner_id,
+        storage=storage,
+        media_by_work={},
+    )
+    assert batch.phase == ("failed", 0, 6)
+    assert not batch.works[0].frames and not batch.action_reference_refs([batch.works[0].id])
+    assert batch.works[0].raw.play_count == 100
+    assert batch.grants()[0].owner_id == SCOPE.owner_id
+    assert "REFERENCE_MEDIA_UNAUTHORIZED_OR_MISSING" in batch.missing_reasons
+
+
+@pytest.mark.parametrize("change", ["author", "video", "time", "slot", "hash", "uri", "scope"])
+def test_media_inventory_refuses_mismatched_screenshots(storage, videos, monkeypatch, change):
+    discovery = _discovery(count=1)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    work = next(iter(sources))
+    media = sources[work]
+    real = analyze_work(
+        work,
+        scope=SCOPE,
+        media=media.original,
+        cover=media.cover,
+        storage=storage,
+        model=_model,
+        transcribe=_asr,
+    )
+    frame = next(row for row in real.evidence if row.kind == "frame")
+    values = {
+        "author": {"work_id": replace(work, canonical_account_id="different_author")},
+        "video": {"work_id": replace(work, canonical_video_id="101")},
+        "time": {"time_ms": 6000},
+        "slot": {"covered_fields": ("frame", "closing")},
+        "hash": {"original_sha256": "b" * 64},
+        "uri": {"original_uri": "local://other"},
+        "scope": {"scope": replace(SCOPE, report_id="other-report")},
+    }
+    monkeypatch.setattr(
+        content,
+        "analyze_work",
+        lambda *args, **kwargs: replace(
+            real,
+            evidence=tuple(
+                replace(row, **values[change]) if row == frame else row for row in real.evidence
+            ),
+        ),
+    )
+    result = content.analyze_reference_work(
+        discovery, work, scope=SCOPE, storage=storage, media=media
+    )
+    assert result is not None and result.work is None
+    assert len(result.frames) == 2 and frame.evidence_id not in {
+        row.evidence_id for row in result.media
+    }
+    assert "REFERENCE_REPRESENTATIVE_FRAMES_INSUFFICIENT" in result.missing_reasons
+
+
+def test_observations_are_never_reassembled_from_secondary_rows(storage, videos):
+    primary = _discovery(count=1)
+    original = primary.collection.works[0]
+    row = replace(original, likes=20, comments=None, play_count=None, play_definition=None)
+    other = replace(original, evidence_ref="ad07.raw.secondary", likes=None, comments=999)
+    collection = replace(primary.collection, works=(row, other))
+    discovery = BenchmarkDiscovery(collection, screen_benchmark_candidates(collection))
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=_model,
+        transcribe=_asr,
+        formats=_formats(primary, storage, sources),
+    )
+    item = batch.works[0]
+    assert item.work is not None and item.raw.evidence.evidence_id in {
+        row.evidence_ref,
+        other.evidence_ref,
+    }
+    assert not (item.raw.digg_count is not None and item.raw.comment_count is not None)
+    assert not batch.derived_metrics
+    conflicting = replace(other, canonical_account_id="different_peer_account")
+    malformed = replace(discovery, collection=replace(collection, works=(row, conflicting)))
+    rejected = content.analyze_reference_works(
+        malformed, scope=SCOPE, storage=storage, media_by_work=sources
+    )
+    assert (
+        not rejected.works and "REFERENCE_SOURCE_OR_IDENTITY_UNVERIFIED" in rejected.missing_reasons
+    )
+
+
+@pytest.mark.pg
+def test_r07_m1_publication_action_refs_http_and_private_evidence(
+    client,
+    route_state,
+    diagnosis_principals,
+    storage,
+    videos,
+):
+    actor = diagnosis_principals
+    response = _submit(client, actor.master_headers, "ad07-reference-proof")
+    assert response.status_code == 202, response.text
+    task = response.json()
+    lease = _acquire(route_state)
+    scope = EvidenceScope(
+        task["reportId"], lease.task_id, actor.wallet_owner_id, SCOPE.target_account_id
+    )
+    with psycopg.connect(route_state) as raw:
+        bind_canonical_account(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            canonical_account_id=scope.target_account_id,
+        )
+    _mark_stage(route_state, lease, "snapshot")
+    with psycopg.connect(route_state) as raw:
+        publish_basic_report(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            report=prepare_report_snapshot(*_report_and_grants(lease, scope.report_id)),
+        )
+    for stage in ("own_analysis", "benchmark"):
+        _mark_stage(route_state, lease, stage)
+
+    public = _discovery(scope, count=4)
+    private = replace(
+        public.collection.works[-1], source=CaptureSource.PRIVATE_POOL, title="乡墅造价私有测试标题"
+    )
+    collection = replace(public.collection, works=(*public.collection.works[:-1], private))
+    discovery = BenchmarkDiscovery(collection, screen_benchmark_candidates(collection))
+    sources = _sources(discovery, scope, storage, videos["talking"])
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=scope,
+        storage=storage,
+        media_by_work=sources,
+        model=_model,
+        transcribe=_asr,
+        formats=_formats(discovery, storage, sources),
+    )
+    assert batch.phase == ("succeeded", 3, 6)
+    status, processed, target = batch.phase
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        record_phase(
+            conn,
+            lease=lease,
+            phase="reference_analysis",
+            status="running",
+            target=target,
+            processed=0,
+        )
+        record_phase(
+            conn,
+            lease=lease,
+            phase="reference_analysis",
+            status=status,
+            processed=processed,
+            checkpoint=batch.provenance_checkpoint(),
+        )
+    for stage in ("synthesis", "action_plan"):
+        _mark_stage(route_state, lease, stage)
+
+    old, grants = _report_and_grants(lease, scope.report_id, complete=True)
+    document = old.model_dump(mode="json")
+    fragment = batch.report_fragment()
+    document.update(completeness="partial", missingReasons=fragment["missingReasons"])
+    document["coverage"].update(fragment["coverage"], benchmarkFound=0)
+    document["modules"]["benchmarkAccounts"] = {
+        "status": "unavailable",
+        "missingReasons": ["本用例只发布参考阶段。"],
+    }
+    document["modules"]["referenceWorks"] = fragment["referenceWorks"]
+    action = document["modules"]["actionCards"]["data"][0]
+    refs = batch.action_reference_refs(tuple(sources))
+    assert len(refs) == 3
+    action["referenceEvidenceRefs"] = refs
+    document["evidence"] = [
+        row for row in document["evidence"] if row["canonicalAccountId"] == scope.target_account_id
+    ] + fragment["evidence"]
+    report = validate_report_document(document)
+    all_grants = (*grants, *batch.grants())
+    private_evidence = next(
+        item.raw.evidence for item in batch.works if item.origin == CaptureSource.PRIVATE_POOL
+    )
+    wrong_grants = [
+        replace(grant, owner_id="someone-else")
+        if grant.evidence.evidenceId == private_evidence.evidence_id
+        else grant
+        for grant in all_grants
+    ]
+    with pytest.raises(ValueError, match="授权采集"), psycopg.connect(route_state) as raw:
+        finish_task(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            status="PARTIAL",
+            report=prepare_report_snapshot(report, wrong_grants),
+            error_code="ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE",
+        )
+    with psycopg.connect(route_state) as raw:
+        finished = finish_task(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            status="PARTIAL",
+            report=prepare_report_snapshot(report, all_grants),
+            error_code="ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE",
+        )
+    assert finished.status == "PARTIAL" and finished.billed_credits == 0
+    assert diagnosis_effects(route_state, actor.wallet_owner_id).wallet == (100, 0)
+    root = f"{V2}/reports/{scope.report_id}"
+    saved = client.get(root, headers=actor.master_headers)
+    assert saved.status_code == 200, saved.text
+    payload = saved.json()
+    assert payload["snapshotVersion"] == 2
+    assert payload["report"]["coverage"]["referenceAnalyzed"] == 3
+    assert payload["report"]["modules"]["actionCards"]["data"][0]["referenceEvidenceRefs"] == refs
+    assert "乡墅造价私有测试标题" not in saved.text and "authorized/" not in saved.text
+    for ref in (*refs, private_evidence.evidence_id, batch.derived_metrics[0].evidence.evidence_id):
+        url = f"{root}/evidence/{ref}"
+        read = client.get(url, headers=actor.master_headers)
+        assert read.status_code == 200, read.text
+        assert read.headers["Cache-Control"] == "no-store"
+        assert read.json()["evidence"]["evidenceId"] == ref
+        assert client.get(url, headers=actor.outsider_headers).status_code == 404
+        assert client.get(url, headers=actor.sub_headers).status_code in (403, 404)
+        assert (
+            client.get(f"{url}?snapshotVersion=1", headers=actor.master_headers).status_code == 404
+        )
+    audit = os.getenv("AD07_TEST_EVIDENCE_PATH")
+    if audit:
+        Path(audit).write_text(
+            json.dumps(
+                {
+                    "report": payload["report"],
+                    "snapshotVersion": 2,
+                    "status": finished.status,
+                    "billedCredits": finished.billed_credits,
+                    "phase": batch.phase,
+                    "verifiedActions": refs,
+                    "inputRefs": {
+                        item.evidence.evidence_id: item.evidence.input_refs
+                        for item in batch.derived_metrics
+                    },
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
