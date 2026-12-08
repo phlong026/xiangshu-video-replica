@@ -34,7 +34,7 @@ from app.account_diagnosis_content import ReferenceMedia
 from app.account_diagnosis_job import PHASES, acquire_task, bind_canonical_account
 from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
-from app.account_diagnosis_r07_authority import FIXED_AUTHORITY_ENV
+from app.account_diagnosis_r07_authority import FIXED_AUTHORITY_ENV, VERSIONED_AUTHORITY_ENV
 from app.asr import TranscriptResult
 from app.db_portable import BusinessConnection
 from app.storage import STORAGE_ROOT_ENV
@@ -43,12 +43,23 @@ pytestmark = pytest.mark.pg
 
 
 def fixed_r07_fixture(
-    client, actors, monkeypatch, storage, videos, tmp_path, *, source_mode="whole", epoch=1
+    client,
+    actors,
+    monkeypatch,
+    storage,
+    videos,
+    tmp_path,
+    *,
+    source_mode="whole",
+    epoch=1,
+    versioned=False,
 ):
     actors.set_sub_scope(client, ["account_diagnosis"])
     worker, transport, _ = _prepare_fixture("play", storage, videos, monkeypatch)
     manifest_file = tmp_path / "trusted-local-authority.json"
-    monkeypatch.setenv(FIXED_AUTHORITY_ENV, str(manifest_file))
+    monkeypatch.setenv(
+        VERSIONED_AUTHORITY_ENV if versioned else FIXED_AUTHORITY_ENV, str(manifest_file)
+    )
     monkeypatch.setenv(STORAGE_ROOT_ENV, str(storage.root))
     manifest = {"version": 1, "grants": []}
     calls = []
@@ -80,6 +91,17 @@ def fixed_r07_fixture(
         }
         if ai and source_mode == "opening":
             grant["receipts"][0].update(start_pts=0, end_pts=2048, time_base="1/10240")
+        elif ai and source_mode == "disjoint":
+            grant["receipts"][0].update(start_pts=0, end_pts=2048, time_base="1/10240")
+            grant["receipts"].append(
+                {
+                    "id": "middle-denial",
+                    "kind": "real",
+                    "start_pts": 20000,
+                    "end_pts": 35200,
+                    "time_base": "1/10240",
+                }
+            )
         elif ai and source_mode == "conflict":
             grant["receipts"].append({"id": "late-conflict", "kind": "real"})
         manifest["grants"].append(grant)
@@ -207,7 +229,13 @@ def fixed_r07_fixture(
         assert content and duration > 0
         return TranscriptResult("合成原片的短语，不构成真实项目结论。", duration, "zh")
 
-    return replace(worker, collect=collect, fixed_reference=True, external_search_allowed=False), (
+    return replace(
+        worker,
+        collect=collect,
+        fixed_reference=True,
+        versioned_reference=versioned,
+        external_search_allowed=False,
+    ), (
         manifest,
         write_manifest,
         media_state,
@@ -737,3 +765,233 @@ def test_r07_upgrade_historical_report_without_bindings(
     assert client.get(f"{path}/evidence/{ref}", headers=headers).json() == metadata.json()
     assert client.get(f"{path}/evidence/{ref}/png", headers=headers).status_code == 404
     print("T1200 → T1300: 历史快照及元数据一致，私有绑定为空")
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_version", "expected_sources"),
+    (
+        ("same-view", 2, 2),
+        ("empty-other-range", 2, 1),
+        ("disjoint-denial", 2, 1),
+        ("same-view-denial", 2, 0),
+        ("converged", 2, 2),
+        ("switch-to-denial", 2, 0),
+        ("still-mixed", 2, 0),
+        ("unavailable-range", 2, 0),
+        ("same-range-changed", 2, 0),
+        ("stage-audio-revoked", 2, 2),
+        ("resume-converged", 2, 2),
+        ("resume-denied", 2, 0),
+        ("resume-wrong-actor", 1, 0),
+        ("resume-wrong-original", 1, 0),
+        ("resume-wrong-license-id", 1, 0),
+        ("resume-wrong-license-version", 1, 0),
+        ("resume-unavailable", 1, 0),
+    ),
+)
+def test_r07_versioned_authority_and_resume(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    tmp_path,
+    mode,
+    expected_version,
+    expected_sources,
+):
+    actors = diagnosis_principals
+    headers = actors.sub_headers
+    worker, (manifest, write_manifest, _, transport, calls) = fixed_r07_fixture(
+        client,
+        actors,
+        monkeypatch,
+        storage,
+        videos,
+        tmp_path,
+        source_mode={
+            "empty-other-range": "opening",
+            "same-view-denial": "conflict",
+            "disjoint-denial": "disjoint",
+        }.get(mode, "whole"),
+        versioned=True,
+    )
+
+    def voice():
+        return next(
+            row for row in manifest["grants"] if row["video_id"] == "201" and row["kind"] == "video"
+        )
+
+    original_receipts = []
+    observed_reads = []
+    load = paired.read_versioned_source_snapshot
+
+    def load_versioned(query):
+        grant = voice()
+        original_receipts[:] = original_receipts or grant["receipts"]
+        index = len(observed_reads)
+        if mode == "converged" and index >= 3:
+            grant["revision"] = "authority-2"
+        elif mode == "switch-to-denial" and index >= 3:
+            grant["revision"] = "authority-2"
+            grant["receipts"] = [{"id": "view-two-denial", "kind": "real"}]
+        elif mode == "still-mixed" and index >= 2:
+            grant["revision"] = f"authority-{2 - index % 2}"
+        elif mode == "same-range-changed" and index >= 2:
+            grant["receipts"] = [
+                *original_receipts,
+                {"id": "supplement-same-version", "kind": "ai"},
+            ]
+        write_manifest()
+        if mode == "unavailable-range" and index in {2, 3}:
+            observed_reads.append((None, query.frame_points))
+            return None
+        view = load(query)
+        observed_reads.append(
+            (view.revision, view.sha256, len(view.receipts), query.frame_points) if view else None
+        )
+        return view
+
+    monkeypatch.setattr(paired, "read_versioned_source_snapshot", load_versioned)
+    if mode == "stage-audio-revoked":
+        collect = worker.collect
+
+        def revoke_after_send(*args):
+            inputs = collect(*args)
+            transcribe = inputs.reference_transcribe
+
+            def revoke(pcm, duration):
+                result = transcribe(pcm, duration)
+                voice()["allow_audio"] = False
+                write_manifest()
+                return result
+
+            return replace(inputs, reference_transcribe=revoke)
+
+        worker = replace(worker, collect=revoke_after_send)
+    submitted = _submit(client, headers, f"r07-versioned-{mode}")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+    resumed = mode.startswith("resume-")
+
+    def crash(*args):
+        raise RuntimeError("同行阶段提交后，锁内发布前结束本次租约")
+
+    with monkeypatch.context() as fault:
+        if resumed:
+            fault.setattr(paired, "_finish_reference_delivery", crash)
+        monkeypatch.setattr(generation_worker, "get_media_storage", lambda conn: storage)
+        rounds = []
+
+        def stop():
+            rounds.append(True)
+            return len(rounds) > 1
+
+        generation_worker.run_forever_pg(
+            worker_id="r07-versioned-first",
+            idle_seconds=0,
+            diagnosis_analysis=worker,
+            stop_requested=stop,
+        )
+    assert len(calls) == 6 and not transport.requests
+    baseline = client.get(path, headers=headers).json()
+    if resumed:
+        assert baseline["snapshotVersion"] == 1
+        assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+        changes = {
+            "resume-converged": {"revision": "authority-2"},
+            "resume-denied": {
+                "revision": "authority-2",
+                "receipts": [{"id": "current-same-interval-denial", "kind": "real"}],
+            },
+            "resume-wrong-actor": {"actor_id": actors.wallet_owner_id},
+            "resume-wrong-original": {"asset_id": "different-original"},
+            "resume-wrong-license-id": {"authorization_id": "different-grant"},
+            "resume-wrong-license-version": {"authorization_version": "replaced-license"},
+            "resume-unavailable": {},
+        }
+        voice().update(changes[mode])
+        write_manifest()
+        if mode == "resume-unavailable":
+            monkeypatch.delenv(VERSIONED_AUTHORITY_ENV)
+        with psycopg.connect(route_state) as conn:
+            conn.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task_id,),
+            )
+
+        def no_replay(*args):
+            pytest.fail("换租后不得重复采集或发送模型请求")
+
+        assert (
+            generation_worker.run_pg_worker_once(
+                worker_id="r07-versioned-second",
+                storage=storage,
+                diagnosis_analysis=replace(worker, collect=no_replay),
+            )
+            == 1
+        )
+    envelope = client.get(path, headers=headers).json()
+    assert envelope["snapshotVersion"] == expected_version, observed_reads
+    assert len(calls) == 6
+    if expected_version == 1:
+        assert envelope == baseline
+    else:
+        report = envelope["report"]
+        assert report["coverage"]["referenceAnalyzed"] == 5
+        assert report["modules"]["actionCards"]["data"]
+        public_sources = {
+            row["evidenceId"]
+            for row in report["evidence"]
+            if "mediaProvenance" in row["coveredFields"]
+        }
+        with psycopg.connect(route_state) as conn:
+            published = conn.execute(
+                "SELECT peer_bindings FROM account_diagnosis_job_reports WHERE source_task_id=%s "
+                "AND version=2",
+                (task_id,),
+            ).fetchone()[0]
+            phase = conn.execute(
+                "SELECT checkpoint FROM account_diagnosis_job_phases "
+                "WHERE task_id=%s AND position=%s",
+                (task_id, PHASES.index("reference_analysis")),
+            ).fetchone()[0]
+        private = published["peerPrivate"]
+        assert private["versioned"]
+        assert len(public_sources) == expected_sources, (observed_reads, phase["peerPrivate"])
+        assert set(private["sources"]) == public_sources
+        expected_audio = 0 if mode == "stage-audio-revoked" else 1
+        assert len(private["audio"]) == len(private["asr"]) == expected_audio
+        if mode in {"converged", "resume-converged"}:
+            assert len(private["queries"]) == 2
+            assert {item["revision"] for item in private["queries"]} == {"authority-2"}
+            assert len({item["sha256"] for item in private["queries"]}) == 2
+        if mode == "converged":
+            assert len(observed_reads) > 5
+        ref, frame = next(
+            (ref, row)
+            for ref, row in published["peerEvidence"]["frameBindings"].items()
+            if row["canonicalVideoId"] == "201" and row["timeMs"] == 2700
+        )
+        png = client.get(f"{path}/evidence/{ref}/png", headers=headers)
+        assert png.status_code == 200 and png.headers["cache-control"] == "no-store"
+        assert hashlib.sha256(png.content).hexdigest() == frame["pngAsset"]["sha256"]
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    with psycopg.connect(route_state) as conn:
+        costs = conn.execute(
+            "SELECT status,result_json->>'physicalRequests' FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND phase_position=%s",
+            (task_id, PHASES.index("reference_analysis")),
+        ).fetchall()
+    assert costs == [("succeeded", "1")] * 6
+    print(
+        f"{mode}: views={observed_reads} version={expected_version} "
+        f"sources={expected_sources} physical={len(calls)} wallet={effects.wallet}"
+    )

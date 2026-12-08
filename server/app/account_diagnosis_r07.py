@@ -16,6 +16,7 @@ from app.account_diagnosis_content import (
     VerifiedReferenceAudio,
     VerifiedReferenceFrame,
     _check_cover_bytes,
+    _source_for_frames,
     read_reference_image,
     read_verified_reference_frame,
     verify_reference_audio,
@@ -54,9 +55,11 @@ class PrivateSourceQuery(DiagnosisModel):
     query: ReferenceSourceQuery
     revision: str | None
     sha256: str | None
+    conflict: bool = False
 
 
 class PrivatePeerEvidence(DiagnosisModel):
+    versioned: bool = False
     images: dict[str, PrivatePeerImage]
     sources: dict[str, ReferenceSourceProof]
     audio: dict[str, VerifiedReferenceAudio]
@@ -69,9 +72,8 @@ class SourceViewChanged(ValueError):
 
 
 def without_source_claims(
-    payload: DiagnosisReportPublication, private: PrivatePeerEvidence
-) -> tuple[DiagnosisReportPublication, PrivatePeerEvidence]:
-    refs = set(private.sources)
+    payload: DiagnosisReportPublication, refs: set[str]
+) -> DiagnosisReportPublication:
     report = payload.report.model_dump(mode="json")
     section = report["modules"]["referenceWorks"]
     for work in section["data"] or []:
@@ -88,13 +90,10 @@ def without_source_claims(
     report["missingReasons"] = list(
         dict.fromkeys((*report["missingReasons"], "REFERENCE_SOURCE_NOT_VERIFIED"))
     )
-    return (
-        replace(
-            payload,
-            report=DiagnosisReportDocumentV2.model_validate(report),
-            grants=tuple(item for item in payload.grants if item.evidence.evidenceId not in refs),
-        ),
-        private.model_copy(update={"sources": {}, "queries": []}),
+    return replace(
+        payload,
+        report=DiagnosisReportDocumentV2.model_validate(report),
+        grants=tuple(item for item in payload.grants if item.evidence.evidenceId not in refs),
     )
 
 
@@ -196,6 +195,8 @@ def project_reference_stage(
     storage: StorageAdapter,
     authority: FixedReferenceAuthority,
     queries: Mapping[ReferenceSourceQuery, ReferenceSourceSnapshot | None],
+    versioned: bool,
+    conflicted_queries: set[ReferenceSourceQuery],
 ) -> tuple[
     DiagnosisPeerEvidenceCheckpoint,
     PrivatePeerEvidence,
@@ -308,6 +309,7 @@ def project_reference_stage(
     return (
         stage,
         PrivatePeerEvidence(
+            versioned=versioned,
             images=images,
             sources=sources,
             audio=audio,
@@ -317,6 +319,7 @@ def project_reference_stage(
                     query=query,
                     revision=view.revision if view else None,
                     sha256=view.sha256 if view else None,
+                    conflict=query in conflicted_queries,
                 )
                 for query, view in queries.items()
             ],
@@ -521,7 +524,11 @@ def verify_source_queries(
                 raise ValueError("同行范围查询缺少原件内的真实帧")
         used.add(query)
         current = authority.snapshot(query)
-        if current is None or (entry.revision, entry.sha256) != (current.revision, current.sha256):
+        if (
+            entry.conflict
+            or current is None
+            or (entry.revision, entry.sha256) != (current.revision, current.sha256)
+        ):
             raise SourceViewChanged("同行来源查询的版本或同范围摘要不一致")
         revisions[
             (
@@ -533,3 +540,82 @@ def verify_source_queries(
         ].add(entry.revision)
     if not confirmed.issubset(used) or any(len(values) != 1 for values in revisions.values()):
         raise SourceViewChanged("同行来源查询不能混用权威版本")
+
+
+def _source_group(query: ReferenceSourceQuery) -> tuple[object, ...]:
+    return (
+        query.original,
+        query.original_version,
+        query.authorization_id,
+        query.authorization_version,
+    )
+
+
+def reconcile_versioned_sources(
+    private: PrivatePeerEvidence, authority: FixedReferenceAuthority, *, actor_id: str
+) -> tuple[PrivatePeerEvidence, set[str]]:
+    """新视图按整组重验。组内任一范围失效都不沿用其旧确认。"""
+    groups: dict[tuple[object, ...], list[PrivateSourceQuery]] = defaultdict(list)
+    for entry in private.queries:
+        groups[_source_group(entry.query)].append(entry)
+    sources: dict[str, ReferenceSourceProof] = {}
+    queries: list[PrivateSourceQuery] = []
+    for group, entries in groups.items():
+        scope_queries = {entry.query: entry for entry in entries}
+        if (
+            len({entry.revision for entry in entries}) != 1
+            or len(scope_queries) != len(entries)
+            or any(entry.conflict or not entry.revision or not entry.sha256 for entry in entries)
+        ):
+            continue
+        views = {query: authority.snapshot(query) for query in scope_queries}
+        points = tuple(sorted({point for query in scope_queries for point in query.frame_points}))
+        combined = authority.snapshot(replace(entries[0].query, frame_points=points))
+        if combined is None or any(
+            view is None
+            or view.revision != combined.revision
+            or (entry.revision == view.revision and entry.sha256 != view.sha256)
+            for query, entry in scope_queries.items()
+            for view in (views[query],)
+        ):
+            continue
+        verified: dict[str, ReferenceSourceProof] = {}
+        for ref, proof in private.sources.items():
+            if _source_group(proof.query) != group:
+                continue
+            previous = scope_queries.get(proof.query)
+            view = views.get(proof.query)
+            frames = [
+                image.frame
+                for frame_ref, _, _ in proof.query.frame_points
+                if (image := private.images.get(frame_ref)) is not None and image.frame is not None
+            ]
+            if (
+                previous is None
+                or view is None
+                or (previous.revision, previous.sha256) != (proof.revision, proof.snapshot_sha256)
+                or proof.receipt not in view.receipts
+                or len(frames) != len(proof.query.frame_points)
+                or _source_for_frames(proof.receipt.kind, frames, combined.receipts)
+                != proof.receipt
+            ):
+                break
+            verified[ref] = replace(proof, revision=view.revision, snapshot_sha256=view.sha256)
+        else:
+            sources.update(verified)
+            queries.extend(
+                PrivateSourceQuery(query=query, revision=view.revision, sha256=view.sha256)
+                for query, view in views.items()
+                if view is not None
+            )
+
+    # 来源说明改版不改变已授权的原片标识，稍后的锁内检查仍须重读每个 PNG 和音段。
+    images = {
+        ref: image.model_copy(update={"revision": current.revision}) if current else image
+        for ref, image in private.images.items()
+        for current in (authority.grant(actor_id, image.original),)
+    }
+    return (
+        private.model_copy(update={"sources": sources, "queries": queries, "images": images}),
+        private.sources.keys() - sources.keys(),
+    )

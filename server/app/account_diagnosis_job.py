@@ -310,9 +310,6 @@ def read_authorized_peer_png(
     from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
     from app.storage import StorageBackendUnavailable
 
-    authority = fixed_reference_authority()
-    if authority is None:
-        return None
     try:
         authorized = get_task_report(conn, actor_id=actor_id, report_id=snapshot.report_id)
         if (authorized.snapshot_id, authorized.version) != (snapshot.snapshot_id, snapshot.version):
@@ -328,6 +325,9 @@ def read_authorized_peer_png(
             return None
         stage = DiagnosisPeerEvidenceCheckpoint.model_validate(row[0].get("peerEvidence"))
         private = PrivatePeerEvidence.model_validate(row[0].get("peerPrivate"))
+        authority = fixed_reference_authority(versioned=private.versioned)
+        if authority is None:
+            return None
         if (
             stage.actorId,
             stage.taskId,
@@ -816,6 +816,7 @@ def _render_report(
         from app.account_diagnosis_r07 import (
             PrivatePeerEvidence,
             SourceViewChanged,
+            reconcile_versioned_sources,
             verify_peer_delivery,
             without_source_claims,
         )
@@ -824,12 +825,12 @@ def _render_report(
         from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
         from app.storage import StorageBackendUnavailable
 
-        authority = fixed_reference_authority()
-        if authority is None:
-            raise ValueError("同行报告缺少已固定的权威来源")
         assert isinstance(reference, dict)
         stage = DiagnosisPeerEvidenceCheckpoint.model_validate(peer_checkpoint)
         private = PrivatePeerEvidence.model_validate(reference.get("peerPrivate"))
+        authority = fixed_reference_authority(versioned=private.versioned)
+        if authority is None:
+            raise ValueError("同行报告缺少已固定的权威来源")
         peer_scope = EvidenceScope(job["report_id"], job["id"], job["wallet_owner_id"], canonical)
 
         def verify(current: ReportPayload, current_private: PrivatePeerEvidence) -> None:
@@ -844,12 +845,21 @@ def _render_report(
             )
 
         try:
+            if private.versioned:
+                private, invalid = reconcile_versioned_sources(
+                    private, authority, actor_id=job["actor_id"]
+                )
+                if invalid:
+                    if payload.report.completeness != "partial":
+                        raise ValueError("同行来源换版尚未通过整组复核")
+                    payload = without_source_claims(payload, invalid)
             try:
                 verify(payload, private)
             except SourceViewChanged:
-                if payload.report.completeness != "partial":
+                if private.versioned or payload.report.completeness != "partial":
                     raise
-                payload, private = without_source_claims(payload, private)
+                payload = without_source_claims(payload, set(private.sources))
+                private = private.model_copy(update={"sources": {}, "queries": []})
                 verify(payload, private)
         except (
             OSError,

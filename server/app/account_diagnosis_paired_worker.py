@@ -26,6 +26,7 @@ from app.account_diagnosis_content import (
     ReferenceMedia,
     ReferenceSourceQuery,
     ReferenceSourceSnapshot,
+    VerifiedReferenceAudio,
     analyze_reference_works,
 )
 from app.account_diagnosis_contract import (
@@ -80,7 +81,11 @@ from app.account_diagnosis_r07 import (
     fixed_reference_media,
     project_reference_stage,
 )
-from app.account_diagnosis_r07_authority import FixedReferenceAuthority, fixed_reference_authority
+from app.account_diagnosis_r07_authority import (
+    FixedReferenceAuthority,
+    fixed_reference_authority,
+    read_versioned_source_snapshot,
+)
 from app.account_diagnosis_relative_metrics import (
     RULE_VERSION,
     ComparableMedian,
@@ -757,6 +762,8 @@ def _run_fixed_reference(
     grants: dict[str, DiagnosisEvidenceGrant],
     proof: OwnPerformanceProvenance | None,
     formats: Mapping[WorkId, tuple[BenchmarkFormatEvidence, Evidence]],
+    *,
+    versioned: bool,
 ) -> None:
     coverage = base.report.coverage
     accounts = report["modules"]["benchmarkAccounts"]["data"] or []
@@ -789,15 +796,30 @@ def _run_fixed_reference(
     model = inputs.reference_model
     transcribe = inputs.reference_transcribe
     queries: dict[ReferenceSourceQuery, ReferenceSourceSnapshot | None] = {}
+    observed: dict[tuple[ReferenceSourceQuery, str], str] = {}
+    conflicted_queries: set[ReferenceSourceQuery] = set()
 
     def source_snapshot(query: ReferenceSourceQuery) -> ReferenceSourceSnapshot | None:
-        if query not in queries:
+        if versioned:
+            view = read_versioned_source_snapshot(query)
+            if view is not None and (
+                observed.setdefault((query, view.revision), view.sha256) != view.sha256
+            ):
+                conflicted_queries.add(query)
+            queries[query] = view
+        elif query not in queries:
             queries[query] = authority.snapshot(query)
         return queries[query]
 
+    def current_authority() -> FixedReferenceAuthority | None:
+        return fixed_reference_authority(versioned=True) if versioned else authority
+
     def authorize(call: ReferenceCallInput) -> bool:
-        original = authority.grant(lease.actor_id, call.original)
-        cover = authority.grant(lease.actor_id, call.cover) if call.cover is not None else None
+        current = current_authority()
+        if current is None:
+            return False
+        original = current.grant(lease.actor_id, call.original)
+        cover = current.grant(lease.actor_id, call.cover) if call.cover is not None else None
         return (
             call.actor_id == lease.actor_id
             and original is not None
@@ -818,6 +840,14 @@ def _run_fixed_reference(
             )
         )
 
+    def authorize_media(original: AuthorizedMedia) -> bool:
+        current = current_authority()
+        return current is not None and current.grant(lease.actor_id, original) is not None
+
+    def authorize_audio(audio: VerifiedReferenceAudio) -> bool:
+        current = current_authority()
+        return current is not None and fixed_reference_audio(current, audio)
+
     analysis = analyze_reference_works(
         discover,
         scope=scope,
@@ -825,9 +855,9 @@ def _run_fixed_reference(
         media_by_work=media,
         formats=formats,
         actor_id=lease.actor_id,
-        authorize_media=lambda original: authority.grant(lease.actor_id, original) is not None,
+        authorize_media=authorize_media,
         authorize_call=authorize,
-        authorize_audio=lambda audio: fixed_reference_audio(authority, audio),
+        authorize_audio=authorize_audio,
         load_source_receipts=source_snapshot,
         model=(
             lambda request: invoke("review" if request.review else "visual", lambda: model(request))
@@ -854,6 +884,8 @@ def _run_fixed_reference(
             storage=storage,
             authority=authority,
             queries=queries,
+            versioned=versioned,
+            conflicted_queries=conflicted_queries,
         )
         for grant in peer_grants:
             # 同一观察的公开格式以独立同行分析收集到的原值为准。
@@ -906,6 +938,7 @@ class PairedDiagnosis:
     collect: CollectPairingInputs
     external_search_allowed: bool = False
     fixed_reference: bool = False
+    versioned_reference: bool = False
 
     def __call__(
         self,
@@ -967,7 +1000,11 @@ class PairedDiagnosis:
             record_phase(conn, lease=lease, phase="own_analysis", status="running", processed=0)
 
         inputs = self.collect(scope, lease.actor_id, as_of)
-        authority = fixed_reference_authority() if self.fixed_reference else None
+        authority = (
+            fixed_reference_authority(versioned=self.versioned_reference)
+            if self.fixed_reference
+            else None
+        )
         if not _valid_segment_keys(inputs):
             with connection() as conn:
                 finish_task(conn, lease=lease, status="PARTIAL", error_code=_INVALID_SEGMENTS)
@@ -1240,6 +1277,7 @@ class PairedDiagnosis:
                     for work, form in formats.items()
                     if (frame := trusted_media[work][1].format_support) is not None
                 },
+                versioned=self.versioned_reference,
             )
             return
         publication = _paired_publication(report, basic, grants, proof)

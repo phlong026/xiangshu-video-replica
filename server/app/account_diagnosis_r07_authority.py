@@ -24,6 +24,7 @@ from app.db_pg import DATABASE_URL_ENV, is_customer_production
 from app.storage import storage_object_ref_from_uri
 
 FIXED_AUTHORITY_ENV = "VIDEO_REPLICA_R07_FIXED_AUTHORITY_FILE"
+VERSIONED_AUTHORITY_ENV = "VIDEO_REPLICA_R07_VERSIONED_AUTHORITY_FILE"
 
 
 class FixedSourceReceipt(DiagnosisModel):
@@ -150,8 +151,8 @@ class FixedReferenceAuthority(DiagnosisModel):
         )
 
 
-def fixed_reference_authority() -> FixedReferenceAuthority | None:
-    configured = os.environ.get(FIXED_AUTHORITY_ENV)
+def fixed_reference_authority(*, versioned: bool = False) -> FixedReferenceAuthority | None:
+    configured = os.environ.get(VERSIONED_AUTHORITY_ENV if versioned else FIXED_AUTHORITY_ENV)
     if not configured or is_customer_production():
         return None
     path = Path(configured)
@@ -168,3 +169,8 @@ def fixed_reference_authority() -> FixedReferenceAuthority | None:
         )
     except (OSError, ValueError, ZeroDivisionError):
         return None
+
+
+def read_versioned_source_snapshot(query: ReferenceSourceQuery) -> ReferenceSourceSnapshot | None:
+    current = fixed_reference_authority(versioned=True)
+    return current.snapshot(query) if current is not None else None
