@@ -535,13 +535,23 @@ def resolve_media_binary(tool: str) -> str:
     raise MediaToolUnavailable(f"未找到 {tool}，请确认安装包完整或配置 {FFMPEG_DIR_ENV}。")
 
 
-def extract_audio(ffmpeg_path: str, video_path: Path, audio_path: Path) -> None:
+def extract_audio(
+    ffmpeg_path: str,
+    video_path: Path,
+    audio_path: Path,
+    *,
+    input_options: tuple[str, ...] = (),
+    clip: tuple[float, float] | None = None,
+    timeout_seconds: float = FFMPEG_TIMEOUT_SECONDS,
+) -> None:
     """单声道 16kHz 低码率 AAC 音轨，足够转写且远小于原视频。"""
     command = [
         ffmpeg_path,
         "-y",
+        *input_options,
         "-i",
         str(video_path),
+        *(("-ss", str(clip[0]), "-t", str(clip[1])) if clip else ()),
         "-vn",
         "-ac",
         "1",
@@ -553,7 +563,7 @@ def extract_audio(ffmpeg_path: str, video_path: Path, audio_path: Path) -> None:
         "32k",
         str(audio_path),
     ]
-    _run(command)
+    _run(command, timeout_seconds=timeout_seconds)
 
 
 def probe_duration_seconds(ffprobe_path: str, media_path: Path) -> float | None:
@@ -925,12 +935,12 @@ def normalize_photo_to_png(
     return completed.stdout
 
 
-def _run(command: list[str]) -> None:
+def _run(command: list[str], *, timeout_seconds: float = FFMPEG_TIMEOUT_SECONDS) -> None:
     try:
         completed = subprocess.run(
             command,
             capture_output=True,
-            timeout=FFMPEG_TIMEOUT_SECONDS,
+            timeout=timeout_seconds,
         )
     except (subprocess.SubprocessError, OSError) as exc:
         raise MediaToolFailed(f"{Path(command[0]).name} 执行失败：{type(exc).__name__}") from exc
