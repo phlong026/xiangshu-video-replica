@@ -433,6 +433,8 @@ def submit_task(
         target = parse_account_target(input_text)
     except AccountLinkError as exc:
         raise _error(exc.status_code, exc.code, exc.message) from exc
+    except ValueError as exc:
+        raise _error(422, "ACCOUNT_DIAGNOSIS_INVALID_INPUT", "账号链接格式不有效。") from exc
     key = idempotency_key.strip()
     if not key or len(key) > 128:
         raise _error(422, "ACCOUNT_DIAGNOSIS_INVALID_IDEMPOTENCY_KEY", "请求标识不有效。")
@@ -617,6 +619,7 @@ def _set_snapshot(
         or account.get("canonicalAccountId") != job["canonical_account_id"]
         or account.get("platform") != job["platform"]
         or report.get("configVersion") != job["config_version"]
+        or report.get("reportId", job["report_id"]) != job["report_id"]
     ):
         raise ValueError("报告账号或配置版本与任务不一致")
     snapshot_id = str(uuid4())

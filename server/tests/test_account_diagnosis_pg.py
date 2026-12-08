@@ -1397,6 +1397,8 @@ def test_v2_concurrent_submission_and_worker_claims_pg(client, route_state, monk
 
 def test_v2_worker_real_basic_and_v1_compatibility_when_closed_pg(client, route_state, monkeypatch):
     from app import account_diagnosis_basic_worker as worker
+    from app.generation_worker import run_pg_worker_once
+    from app.storage import FakeStorageAdapter
 
     monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
     _, actor = account(client, "ad01_background_paid")
@@ -1423,7 +1425,14 @@ def test_v2_worker_real_basic_and_v1_compatibility_when_closed_pg(client, route_
         with pytest.raises(HTTPException) as exc:
             _v2_submit(conn, actor, "blocked")
         _v2_error(exc, 503, "ACCOUNT_DIAGNOSIS_V2_DISABLED")
-    assert worker.run_diagnosis_job_once(lambda: _v2_tx(route_state), worker_id="basic")
+    assert (
+        run_pg_worker_once(
+            worker_id="basic",
+            storage=FakeStorageAdapter(provider="fake", bucket="ad01"),
+            max_tasks=1,
+        )
+        == 1
+    )
     assert not worker.run_diagnosis_job_once(lambda: _v2_tx(route_state), worker_id="idle")
 
     with _v2_tx(route_state) as conn:
@@ -1666,6 +1675,9 @@ def test_v2_admission_refuses_bad_input_and_stale_quotes_and_daily_limit_pg(
             _v2_submit(conn, actor, "bad", input_text="https://example.com/user/not-douyin")
         _v2_error(exc, 422, "ACCOUNT_LINK_UNSUPPORTED_PLATFORM")
         with pytest.raises(HTTPException) as exc:
+            _v2_submit(conn, actor, "malformed", input_text="https://[invalid/user/name")
+        _v2_error(exc, 422, "ACCOUNT_DIAGNOSIS_INVALID_INPUT")
+        with pytest.raises(HTTPException) as exc:
             _v2_submit(conn, actor, "low", max_credits=0)
         _v2_error(exc, 409, "ACCOUNT_DIAGNOSIS_QUOTE_CHANGED")
         assert _v2_effects(conn, actor) == before
@@ -1684,3 +1696,148 @@ def test_v2_admission_refuses_bad_input_and_stale_quotes_and_daily_limit_pg(
         _v2_error(exc, 429, "ACCOUNT_DIAGNOSIS_DAILY_LIMIT")
         assert _v2_balance(conn, actor) == (100, 0)
         assert _v2_effects(conn, actor)[-2:] == (3, 0)
+
+
+def test_v2_safe_external_checkpoint_budget_and_vendor_cost_pg(client, route_state, monkeypatch):
+    from app.billing_meter import diagnosis_billing_context, meter_call
+
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_safe_checkpoint")
+    with _v2_tx(route_state) as conn:
+        _seed_tariff(conn.raw)
+        task = _v2_submit(conn, actor, "checkpoint", max_credits=0).task
+        lease = _v2_acquire(conn)
+        jobs.record_phase(conn, lease=lease, phase="snapshot", status="running", processed=0)
+        first = jobs.begin_external_operation(
+            conn, lease=lease, phase="snapshot", sample_key="profile"
+        )
+        assert first.status == "new"
+        assert (
+            jobs.begin_external_operation(
+                conn, lease=lease, phase="snapshot", sample_key="profile"
+            ).status
+            == "started"
+        )
+
+    with diagnosis_billing_context(first.key), meter_call("viral_data") as cost:
+        cost.record_usage()
+
+    with _v2_tx(route_state) as conn:
+        checkpoint = {"sample": "synthetic"}
+        completed = jobs.complete_external_operation(
+            conn,
+            lease=lease,
+            key=first.key,
+            status="succeeded",
+            result=checkpoint,
+            audit_ref=first.key,
+        )
+        assert (
+            jobs.complete_external_operation(
+                conn,
+                lease=lease,
+                key=first.key,
+                status="succeeded",
+                result=checkpoint,
+                audit_ref=first.key,
+            )
+            == completed
+        )
+        jobs.record_phase(
+            conn,
+            lease=lease,
+            phase="snapshot",
+            status="running",
+            processed=1,
+            checkpoint=checkpoint,
+        )
+        conn.execute(
+            "UPDATE account_diagnosis_jobs "
+            "SET lease_until=clock_timestamp()-interval '1 second' WHERE id=%s",
+            (task.id,),
+        )
+
+    with _v2_tx(route_state) as conn:
+        resumed = _v2_acquire(conn, "after-checkpoint")
+        assert resumed.token != lease.token
+        assert jobs.checkpoint_for(conn, lease=resumed, phase="snapshot")[1] == checkpoint
+        assert (
+            jobs.begin_external_operation(
+                conn, lease=resumed, phase="snapshot", sample_key="profile"
+            )
+            == completed
+        )
+        with pytest.raises(jobs.LeaseLost):
+            jobs.complete_external_operation(
+                conn, lease=lease, key=first.key, status="succeeded", result=checkpoint
+            )
+        for index in range(63):
+            call = jobs.begin_external_operation(
+                conn, lease=resumed, phase="snapshot", sample_key=f"sample:{index}"
+            )
+            jobs.complete_external_operation(conn, lease=resumed, key=call.key, status="failed")
+        with pytest.raises(HTTPException) as exc:
+            jobs.begin_external_operation(
+                conn, lease=resumed, phase="snapshot", sample_key="overflow"
+            )
+        _v2_error(exc, 429, "ACCOUNT_DIAGNOSIS_BUDGET_EXHAUSTED")
+        outcome = jobs.finish_task(
+            conn, lease=resumed, status="FAILED", error_code="ACCOUNT_DIAGNOSIS_BUDGET_EXHAUSTED"
+        )
+        assert not outcome.report_available and not free_quota_claimed(conn, actor)
+        costs = conn.execute(
+            "SELECT user_id,state FROM billing_operations "
+            "WHERE api_metadata->>'diagnosis_operation_key'=%s",
+            (first.key,),
+        ).fetchall()
+        assert [tuple(row) for row in costs] == [(None, "SUCCEEDED")]
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM billing_operations WHERE service='account_diagnosis'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_v2_free_success_consumes_original_grant_once_pg(client, route_state, monkeypatch):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_free_delivered")
+    with _v2_tx(route_state) as conn:
+        _seed_tariff(conn.raw)
+        task = _v2_submit(conn, actor, "free", max_credits=0).task
+        assert task.is_free
+        lease = _v2_acquire(conn)
+        _v2_ready(conn, lease)
+        document = _v2_document(lease, "complete")
+        report = _v2_payload(lease, document)
+        first = jobs.finish_task(conn, lease=lease, status="SUCCEEDED", report=report)
+        assert first.status == "SUCCEEDED" and first.billed_credits == 0
+        assert jobs.finish_task(conn, lease=lease, status="SUCCEEDED", report=report) == first
+        grant = conn.execute(
+            "SELECT report_id FROM account_diagnosis_free_grants WHERE user_id=%s", (actor,)
+        ).fetchall()
+        assert [row[0] for row in grant] == [task.report_id]
+        other = _v2_submit(conn, actor, "cached", max_credits=0)
+        assert other.disposition == "cached" and other.task.id == task.id
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM billing_operations WHERE service='account_diagnosis'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_v2_does_not_wait_on_v1_long_transaction_pg(client, route_state, monkeypatch):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, actor = account(client, "ad01_shared_lock")
+    with _v2_tx(route_state) as conn:
+        _seed_tariff(conn.raw)
+    with _v2_tx(route_state) as v1, _v2_tx(route_state) as v2:
+        v1.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"account_diagnosis:owner:{actor}",)
+        )
+        v2.execute("SET LOCAL statement_timeout = '500ms'")
+        with pytest.raises(HTTPException) as exc:
+            _v2_submit(v2, actor, "v2-while-v1", max_credits=0)
+        _v2_error(exc, 409, "ACCOUNT_DIAGNOSIS_IN_PROGRESS")
+        assert not free_quota_claimed(v2, actor)
