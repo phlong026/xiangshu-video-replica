@@ -86,4 +86,6 @@ AC-06 的确定性断言覆盖窗口、成熟度、重复、缺项、零分母�
 
 在 PostgreSQL Worker 的 `run_pg_worker_once(..., diagnosis_analysis=PairedDiagnosis(...))` 注入服务端采集执行器。执行器接收授权范围、实际任务发起者和采集时钟，按发起者的素材权限读取。`PairingInputs.works` 中的每条 `CapturedPerformance` 把原始指标和该观测的 `DiagnosisEvidenceGrant` 放在一起。采集方同时提交匹配作品的媒体、画像证据和片段范围。公开 HTTP 请求没有这些输入字段。常驻 Worker 未配置可信媒体采集执行器时，仍由基础执行器发布可读报告并收束预留。
 
+片段标识在同一作品内唯一，采集范围和画像观察使用同一个非空、首尾无空白的标识。采集记录携带无效标识时，保留基础报告，以 `ACCOUNT_DIAGNOSIS_SEGMENT_KEY_INVALID` 收束任务并释放预留。
+
 AD-06 根据原始观测确认 R05 高低组、每项指标及基准引用。AD-04 接收带有候选主观测关联的 `BenchmarkFormatEvidence`，用 AD-05 比较同行作品；R07 只包含经实际媒体阶段产生可引用结论的作品，其模块证据关联参与基准的同行观测。报告使用同一 M1 租约发布，核心阶段缺项时保留真实已完成内容并释放预留。完整收费报告仍按 M1 的完整交付规则结算。

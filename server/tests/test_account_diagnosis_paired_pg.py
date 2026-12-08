@@ -516,3 +516,56 @@ def test_http_corrections_invalidate_complete_cache_but_keep_original_idempotenc
     ]
     assert client.get(report_path, headers=headers).json() == old_report
     print("Profile update bypassed complete cache, preserved idempotency and billed only once.")
+
+
+def test_paired_worker_rejects_segment_keys_that_alias_after_trim(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    analysis, transport, routes = _prepare_fixture("play", storage, videos, monkeypatch)
+    submit = _submit(client, actors.sub_headers, "segment-key-alias").json()
+
+    def ambiguous_source(scope, actor_id, as_of):
+        facts = analysis.collect(scope, actor_id, as_of)
+        key = WorkId("douyin", scope.target_account_id, "own-1")
+        profile = facts.profiles[key]
+        padded = replace(profile.observations[1], segment_id="clip-a ")
+        return replace(
+            facts,
+            profiles={
+                **facts.profiles,
+                key: replace(profile, observations=(*profile.observations, padded)),
+            },
+            segments=(*facts.segments, CollectedSegment("own-1", "clip-a ", 90, 800)),
+        )
+
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-segment-keys",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(analysis, collect=ambiguous_source),
+        )
+        == 1
+    )
+    path = f"{V2}/reports/{submit['reportId']}"
+    snapshot = client.get(path, headers=actors.sub_headers).json()
+    assert snapshot["snapshotVersion"] == 1
+    assert snapshot["report"]["completeness"] == "basic_only"
+    task = client.get(f"{V2}/tasks/{submit['taskId']}", headers=actors.sub_headers).json()
+    assert (task["status"], task["errorCode"], task["billedCredits"]) == (
+        "PARTIAL",
+        "ACCOUNT_DIAGNOSIS_SEGMENT_KEY_INVALID",
+        0,
+    )
+    assert not transport.requests and not routes
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    print("Segment alias rejected before analysis. Prior snapshot kept and reserve released once.")

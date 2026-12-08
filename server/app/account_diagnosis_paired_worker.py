@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from itertools import chain
 from typing import Any, Literal, cast
 
 from app.account_diagnosis_basic_worker import Connection
@@ -56,6 +57,7 @@ from app.account_diagnosis_scoring import DiagnosisSnapshot
 from app.storage import StorageAdapter
 
 _PARTIAL = "ACCOUNT_DIAGNOSIS_CORE_STAGES_INCOMPLETE"
+_INVALID_SEGMENTS = "ACCOUNT_DIAGNOSIS_SEGMENT_KEY_INVALID"
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,20 @@ class PairingInputs:
 
 
 type CollectPairingInputs = Callable[[EvidenceScope, str, datetime], PairingInputs]
+
+
+def _valid_segment_keys(inputs: PairingInputs) -> bool:
+    segments = {(row.canonical_video_id, row.segment_id) for row in inputs.segments}
+    observations = (
+        row.segment_id
+        for profile in inputs.profiles.values()
+        for row in profile.observations
+        if row.segment_id is not None
+    )
+    # 画像会去掉首尾空白，原始授权范围必须用相同的规范键定位片段。
+    return len(segments) == len(inputs.segments) and all(
+        key and key == key.strip() for key in chain((key for _, key in segments), observations)
+    )
 
 
 def _grant(scope: EvidenceScope, evidence: DiagnosisEvidence) -> DiagnosisEvidenceGrant:
@@ -439,6 +455,10 @@ class PairedDiagnosis:
             record_phase(conn, lease=lease, phase="own_analysis", status="running", processed=0)
 
         inputs = self.collect(scope, lease.actor_id, as_of)
+        if not _valid_segment_keys(inputs):
+            with connection() as conn:
+                finish_task(conn, lease=lease, status="PARTIAL", error_code=_INVALID_SEGMENTS)
+            return
         grants = _collect_grants(
             scope,
             (
