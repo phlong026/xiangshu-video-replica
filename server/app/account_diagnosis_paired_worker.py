@@ -8,6 +8,8 @@ from datetime import datetime
 from itertools import chain
 from typing import Any, Literal, cast
 
+from pydantic import Field
+
 from app.account_diagnosis_basic_worker import Connection
 from app.account_diagnosis_benchmark import (
     BenchmarkDiscovery,
@@ -21,6 +23,7 @@ from app.account_diagnosis_benchmark import (
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
     DiagnosisEvidenceGrant,
+    DiagnosisFinding,
     DiagnosisModel,
     DiagnosisModule,
     DiagnosisOwnComparison,
@@ -80,6 +83,7 @@ class _OwnAnalysisRecovery(DiagnosisModel):
     scope: dict[str, str]
     comparison: DiagnosisModule[DiagnosisOwnComparison]
     evidence: list[DiagnosisEvidence]
+    pending_findings: list[DiagnosisFinding] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -288,8 +292,8 @@ def _group_data(baseline: ComparableMedian, window_days: int) -> dict[str, Any]:
     }
 
 
-def _own_fragment(own: OwnMediaAnalysis) -> dict[str, Any]:
-    comparison = cast(dict[str, Any], own.report_fragment()["ownComparison"])
+def _own_comparison(own: OwnMediaAnalysis, fragment: dict[str, object]) -> dict[str, Any]:
+    comparison = cast(dict[str, Any], fragment["ownComparison"])
     selected = own.selection
     if own.metric_provenance is not None and selected.baseline is not None:
         group = _group_data(selected.baseline, selected.window_days)
@@ -534,6 +538,8 @@ def _recover_own_publication(
     saved = _OwnAnalysisRecovery.model_validate(checkpoint.get("ownAnalysisRecovery"))
     if saved.scope != _recovery_scope(scope, lease, base.report.account.collectedAt):
         raise ValueError("自身分析检查点不属于本次授权采集")
+    if any(finding.kind != "unknown" for finding in saved.pending_findings):
+        raise ValueError("待核口播不能作为已完成的自身观察恢复")
     metric_data = checkpoint.get("ownMetricEvidence")
     metric = _OwnMetricCheckpoint.model_validate(metric_data) if metric_data is not None else None
     records = [*saved.evidence, *(metric.rawEvidence if metric else ())]
@@ -551,6 +557,7 @@ def _recover_own_publication(
     report.update(
         analysisStage="snapshot" if phase.status == "skipped" else "own_analysis",
         completeness="partial",
+        findings=[*report["findings"], *saved.pending_findings],
         ownPerformanceProvenance=proof,
         missingReasons=[*saved.comparison.missingReasons, _RECOVERY_LATER_STAGES_MISSING],
     )
@@ -666,9 +673,19 @@ class PairedDiagnosis:
             else:
                 _remember_grant(grants, grant)
 
-        comparison = DiagnosisModule[DiagnosisOwnComparison].model_validate(_own_fragment(own))
+        own_fragment = own.report_fragment()
+        comparison = DiagnosisModule[DiagnosisOwnComparison].model_validate(
+            _own_comparison(own, own_fragment)
+        )
+        pending_findings = [
+            DiagnosisFinding.model_validate(item)
+            for item in cast(list[object], own_fragment.get("findings", []))
+        ]
         own_refs = {
-            ref for holder, _ in _reference_holders(comparison) for ref in holder.referenced_ids()
+            ref
+            for item in (comparison, *pending_findings)
+            for holder, _ in _reference_holders(item)
+            for ref in holder.referenced_ids()
         }
         if proof is not None:
             own_refs.update(own_metric_evidence_refs(proof))
@@ -676,6 +693,7 @@ class PairedDiagnosis:
             scope=_recovery_scope(scope, lease, as_of),
             comparison=comparison,
             evidence=[grants[ref].evidence for ref in sorted(own_refs - raw_refs)],
+            pending_findings=pending_findings,
         )
         checkpoint = {"ownAnalysisRecovery": recovery.model_dump(mode="json")}
         if proof is not None:
@@ -798,6 +816,7 @@ class PairedDiagnosis:
         report.update(
             analysisStage="synthesis",
             completeness="partial",
+            findings=[*report["findings"], *pending_findings],
             ownPerformanceProvenance=proof,
             missingReasons=list(
                 dict.fromkeys(

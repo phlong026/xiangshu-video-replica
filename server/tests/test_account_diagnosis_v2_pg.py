@@ -247,6 +247,7 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     text_works = {"own-1", "own-2"}
     speech_work = "own-4"
     good_frames = {}
+    frame_digests = {}
     rejected_supports = set()
 
     def transcribe(data, seconds):
@@ -282,6 +283,7 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
                 assert hashlib.sha256(png).hexdigest() == frame.content_sha256
                 assert png.startswith(b"\x89PNG")
                 good_frames[name] = frame.evidence_id
+                frame_digests[name] = frame.content_sha256
                 text = Evidence(
                     repeated_input_ref,
                     scope,
@@ -349,7 +351,20 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
     task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
     report_path = f"{V2}/reports/{report_id}"
     orig_finish = paired.finish_task
+    orig_media_grant = paired._media_grant
     blocked: list[str] = []
+    projection_errors: list[str] = []
+
+    def media_grant(scope, record):
+        if "frameText" in record.covered_fields:
+            assert record.scope == scope
+            assert record.original_sha256 == digest and record.time_ms == 1200
+            assert record.content_sha256 == frame_digests[record.work_id.canonical_video_id]
+        try:
+            return orig_media_grant(scope, record)
+        except ValueError as exc:
+            projection_errors.append(str(exc))
+            raise
 
     def finish(conn, *, report=None, **kwargs):
         if report is None:
@@ -397,6 +412,7 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
         return orig_finish(conn, report=report, **kwargs)
 
     monkeypatch.setattr(paired, "finish_task", finish)
+    monkeypatch.setattr(paired, "_media_grant", media_grant)
     assert (
         run_pg_worker_once(
             worker_id="e1466-frame-text",
@@ -406,6 +422,7 @@ def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
         )
         == 1
     )
+    assert not projection_errors, projection_errors
     assert blocked == [
         "duplicate-public-id",
         "missing-frame",
