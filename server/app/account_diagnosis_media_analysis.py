@@ -8,9 +8,10 @@ import re
 import tempfile
 from base64 import urlsafe_b64encode
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import KW_ONLY, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 from typing import Annotated, Literal
 
 from PIL import Image, ImageOps
@@ -39,11 +40,16 @@ from app.account_diagnosis_profile import (
     classify_work,
 )
 from app.account_diagnosis_relative_metrics import (
+    EXTENDED_DAYS,
     TARGET_PER_SIDE,
+    ComparableMedian,
     OwnComparison,
     RelativeWork,
     WorkId,
     WorkPerformance,
+    _eligibility,
+    _measure,
+    _prepare,
     select_own_works,
 )
 from app.analysis import AnalysisProviderFailed, ApilioGemini
@@ -166,6 +172,8 @@ class Evidence:
     original_uri: str | None = field(default=None, repr=False)
     text: str | None = field(default=None, repr=False)
     derived_from: str | None = None
+    input_refs: tuple[str, ...] = ()
+    status: Literal["available", "partial", "unavailable"] = "available"
 
     def contract_record(self) -> dict[str, object]:
         """字段与临时 AD-02 证据 DTO 对齐，正文及内部定位值保留在采集层。"""
@@ -179,8 +187,22 @@ class Evidence:
             "timeMs": self.time_ms,
             "endTimeMs": self.end_time_ms,
             "coveredFields": self.covered_fields,
-            "status": "available",
+            "status": self.status,
         }
+
+
+@dataclass(frozen=True)
+class PerformanceObservation:
+    """采集侧原始记录。指标值与覆盖字段必须来自同一授权观测快照。"""
+
+    evidence: Evidence
+    _: KW_ONLY
+    digg_count: int | None = None
+    comment_count: int | None = None
+    collect_count: int | None = None
+    share_count: int | None = None
+    play_count: int | None = None
+    play_definition: str | None = None
 
 
 type Aspect = Literal[
@@ -735,8 +757,14 @@ def analyze_work(
 class AnalyzedSelection:
     side: Side
     performance: WorkPerformance
-    performance_evidence: Evidence
     analysis: WorkAnalysis
+    performance_evidence: Evidence | None
+    metrics: Mapping[str, tuple[int | float, Evidence]]
+    missing_reasons: tuple[str, ...]
+
+    @property
+    def report_usable(self) -> bool:
+        return self.performance_evidence is not None and _report_usable(self.analysis)
 
 
 @dataclass(frozen=True)
@@ -745,6 +773,8 @@ class OwnMediaAnalysis:
     results: tuple[AnalyzedSelection, ...]
     missing_reasons: tuple[str, ...]
     excluded_over_limit: int = 0
+    baseline_evidence_refs: tuple[str, ...] = ()
+    source_observations: tuple[PerformanceObservation, ...] = ()
     taxonomy_version: str = TAXONOMY_VERSION
     rubric_version: str = RUBRIC_VERSION
     temporary_contract: str = TEMPORARY_CONTRACT
@@ -752,15 +782,16 @@ class OwnMediaAnalysis:
     @property
     def trusted_evidence(self) -> tuple[Evidence, ...]:
         # 证据取自采集和实测快照，不能用模型输出或报告反推授权清单。
-        return tuple(
-            record
-            for item in self.results
-            for record in (item.performance_evidence, *item.analysis.evidence)
-        )
+        records = [observation.evidence for observation in self.source_observations]
+        for item in self.results:
+            records.extend(item.analysis.evidence)
+            if item.performance_evidence is not None:
+                records.append(item.performance_evidence)
+        return tuple(records)
 
     @property
     def phase(self) -> tuple[str, int, int]:
-        count = sum(_report_usable(item.analysis) for item in self.results)
+        count = sum(item.report_usable for item in self.results)
         return (
             "succeeded" if count else "failed" if self.results else "skipped",
             count,
@@ -771,7 +802,7 @@ class OwnMediaAnalysis:
         phase, count, target = self.phase
         own: dict[str, list[dict[str, object]]] = {"high": [], "low": []}
         for item in self.results:
-            if _report_usable(item.analysis):
+            if item.report_usable:
                 own[item.side].append(_work_report_record(item))
         return {
             "analysisStage": "own_analysis" if phase != "skipped" else None,
@@ -788,39 +819,207 @@ class OwnMediaAnalysis:
         }
 
 
-def _public_values(performance: WorkPerformance) -> dict[str, int | float]:
-    work = performance.work
-    values = {}
-    for name, value in (
-        ("likes", work.digg_count),
-        ("comments", work.comment_count),
-        ("favorites", work.collect_count),
-        ("shares", work.share_count),
-        ("plays", work.play_count),
-        ("selectionMetric", performance.metric_value),
-        ("relativeIndex", performance.relative_index),
+_INTERACTION_FIELDS = (
+    ("likes", "digg_count"),
+    ("comments", "comment_count"),
+    ("favorites", "collect_count"),
+    ("shares", "share_count"),
+)
+_PLAY_FIELDS = frozenset({"plays", "playDefinition"})
+
+
+def _index_observations(
+    observations: Iterable[PerformanceObservation], *, scope: EvidenceScope, as_of: datetime
+) -> dict[WorkId, dict[str, PerformanceObservation]]:
+    by_ref: dict[str, PerformanceObservation] = {}
+    conflicts: set[str] = set()
+    for observation in observations:
+        record = observation.evidence
+        # 只允许在这次采集快照内拼接原始字段，跨任务或旧观测不能补齐当前分母。
+        if (
+            record.scope != scope
+            or record.work_id.platform != "douyin"
+            or record.work_id.canonical_account_id != scope.target_account_id
+            or not record.work_id.canonical_video_id.strip()
+            or record.kind != "performance"
+            or record.source not in {"public", "authorized"}
+            or record.status != "available"
+            or record.captured_at.utcoffset() is None
+            or record.captured_at != as_of
+            or record.time_ms is not None
+            or record.end_time_ms is not None
+            or record.derived_from is not None
+            or record.input_refs
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}", record.evidence_id)
+        ):
+            continue
+        ref = record.evidence_id
+        if ref in by_ref and by_ref[ref] != observation:
+            conflicts.add(ref)
+        by_ref[ref] = observation
+    indexed: dict[WorkId, dict[str, PerformanceObservation]] = {}
+    for ref, observation in by_ref.items():
+        if ref not in conflicts:
+            indexed.setdefault(observation.evidence.work_id, {})[ref] = observation
+    return indexed
+
+
+def _verify_work_observations(
+    work: RelativeWork, observations: Mapping[str, PerformanceObservation]
+) -> dict[str, PerformanceObservation]:
+    verified: dict[str, PerformanceObservation] = {}
+    for name, attr in _INTERACTION_FIELDS:
+        rows = [row for row in observations.values() if name in row.evidence.covered_fields]
+        expected = getattr(work, attr)
+        if (
+            rows
+            and type(expected) is int
+            and expected >= 0
+            and all(
+                type(getattr(row, attr)) is int and getattr(row, attr) == expected for row in rows
+            )
+        ):
+            verified[name] = min(rows, key=lambda row: row.evidence.evidence_id)
+
+    play = observations.get(work.play_evidence_ref or "")
+    if (
+        play is not None
+        and _PLAY_FIELDS.issubset(play.evidence.covered_fields)
+        and type(play.play_count) is int
+        and play.play_count >= 0
+        and play.play_count == work.play_count
+        and bool(play.play_definition)
+        and play.play_definition == work.play_definition
+        and not any(
+            _PLAY_FIELDS.issubset(row.evidence.covered_fields)
+            and row.play_definition == play.play_definition
+            and (type(row.play_count) is not int or row.play_count != play.play_count)
+            for row in observations.values()
+        )
     ):
-        if value is not None:
-            values[name] = value
-    return values
+        verified["plays"] = play
+    return verified
+
+
+def _verify_baseline(
+    baseline: ComparableMedian,
+    works: Iterable[RelativeWork],
+    observations: Mapping[WorkId, Mapping[str, PerformanceObservation]],
+    as_of: datetime,
+) -> tuple[dict[WorkId, dict[str, PerformanceObservation]], tuple[str, ...]]:
+    """AD-05 组按形式、分母及两端发布时间取满窗口，重验组内每条原始指标。"""
+    cohort: dict[WorkId, dict[str, PerformanceObservation]] = {}
+    inputs: dict[str, None] = {}
+    values: list[int | float] = []
+    uses_plays = baseline.basis.kind == "interactions_per_play"
+    required = {name for name, _ in _INTERACTION_FIELDS} | ({"plays"} if uses_plays else set())
+    for work in _prepare(works, []):
+        published_at = work.published_at
+        if (
+            work.content_form != baseline.content_form
+            or published_at is None
+            or not baseline.oldest_published_at <= published_at <= baseline.newest_published_at
+            or _eligibility(work, published_at, as_of, EXTENDED_DAYS) is not None
+        ):
+            continue
+        for basis, row in _measure(work, published_at, []):
+            if basis != baseline.basis:
+                continue
+            verified = _verify_work_observations(work, observations.get(work.id, {}))
+            cohort[work.id] = verified
+            if required <= verified.keys():
+                values.append(row.value)
+                inputs.update(
+                    dict.fromkeys(verified[name].evidence.evidence_id for name in sorted(required))
+                )
+    refs = (
+        tuple(inputs)
+        if len(cohort) == len(values) == baseline.work_count
+        and values
+        and median(values) == baseline.median
+        else ()
+    )
+    return cohort, refs
+
+
+def _work_metrics(
+    performance: WorkPerformance,
+    verified: Mapping[str, PerformanceObservation],
+    baseline: ComparableMedian | None,
+    baseline_records: Mapping[str, PerformanceObservation],
+    scope: EvidenceScope,
+    as_of: datetime,
+) -> tuple[dict[str, tuple[int | float, Evidence]], Evidence | None]:
+    metrics: dict[str, tuple[int | float, Evidence]] = {}
+    work = performance.work
+    for name, attr in (*_INTERACTION_FIELDS, ("plays", "play_count")):
+        value = getattr(work, attr)
+        if name in verified and type(value) is int:
+            metrics[name] = (value, verified[name].evidence)
+    if not baseline_records or baseline is None:
+        return metrics, None
+
+    fields: tuple[str, ...] = ("selectionMetric",)
+    if performance.relative_index is not None:
+        fields += ("relativeIndex",)
+    refs = tuple(baseline_records)
+    fingerprint = repr(
+        (
+            scope,
+            work.id,
+            as_of.isoformat(),
+            baseline,
+            tuple(baseline_records.values()),
+            performance.metric_value,
+        )
+    )
+    derived = Evidence(
+        "metric:derived:" + hashlib.sha256(fingerprint.encode()).hexdigest(),
+        scope,
+        work.id,
+        "performance",
+        "authorized"
+        if any(row.evidence.source == "authorized" for row in baseline_records.values())
+        else "public",
+        as_of,
+        fields,
+        input_refs=refs,
+    )
+    metrics["selectionMetric"] = (performance.metric_value, derived)
+    if performance.relative_index is not None:
+        metrics["relativeIndex"] = (performance.relative_index, derived)
+    return metrics, derived
 
 
 def _work_report_record(item: AnalyzedSelection) -> dict[str, object]:
-    perf = item.performance_evidence
-    refs = [row.evidence_id for row in item.analysis.evidence]
-    metrics = {
+    work_id = item.performance.work.id
+    refs = list(
+        dict.fromkeys(
+            [
+                *(row.evidence_id for row in item.analysis.evidence),
+                *(record.evidence_id for _, record in item.metrics.values()),
+            ]
+        )
+    )
+    metrics: dict[str, dict[str, object]] = {
         name: {
             "value": value,
             "status": "measured",
-            "metricSource": perf.source,
-            "evidenceRefs": [perf.evidence_id],
+            "metricSource": record.source,
+            "evidenceRefs": [record.evidence_id],
         }
-        for name, value in _public_values(item.performance).items()
+        for name, (value, record) in item.metrics.items()
     }
+    for name, missing_reason in (
+        ("plays", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("relativeIndex", "OWN_RELATIVE_BASELINE_UNRELIABLE"),
+    ):
+        if name not in metrics:
+            metrics[name] = {"value": None, "status": "unknown", "missingReason": missing_reason}
     return {
-        "canonicalAccountId": perf.work_id.canonical_account_id,
-        "canonicalVideoId": perf.work_id.canonical_video_id,
-        "evidenceRefs": [perf.evidence_id, *refs],
+        "canonicalAccountId": work_id.canonical_account_id,
+        "canonicalVideoId": work_id.canonical_video_id,
+        "evidenceRefs": refs,
         "metrics": metrics,
         "findings": [finding.contract_record() for finding in item.analysis.findings],
     }
@@ -846,7 +1045,7 @@ def analyze_own_works(
     media_by_work: Mapping[WorkId, AuthorizedMedia],
     profiles: Mapping[WorkId, ProfileWork] | None = None,
     covers: Mapping[WorkId, AuthorizedMedia] | None = None,
-    metrics_source: Literal["public", "authorized"] = "public",
+    metric_observations: Iterable[PerformanceObservation] = (),
     model: MediaModel | None = None,
     transcribe: Transcribe | None = None,
     asr_chunk_ms: int = 45_000,
@@ -879,8 +1078,9 @@ def analyze_own_works(
         )
 
     recent_ids = sorted(by_id, key=recent, reverse=True)[:MAX_RECENT_WORKS]
+    eligible_snapshot = tuple(work for identity in recent_ids for work in by_id[identity])
     selection = select_own_works(
-        (work for identity in recent_ids for work in by_id[identity]),
+        eligible_snapshot,
         platform="douyin",
         canonical_account_id=scope.target_account_id,
         as_of=as_of,
@@ -888,6 +1088,28 @@ def analyze_own_works(
     missing: list[str] = []
     if selection.limitation:
         missing.append(f"OWN_SELECTION_{selection.limitation.upper()}")
+    observations = _index_observations(metric_observations, scope=scope, as_of=as_of)
+    cohort, baseline_refs = (
+        _verify_baseline(selection.baseline, eligible_snapshot, observations, as_of)
+        if selection.baseline is not None and (selection.high or selection.low)
+        else ({}, ())
+    )
+    source_observations = {
+        row.evidence.evidence_id: row for metrics in cohort.values() for row in metrics.values()
+    }
+    baseline_records = {ref: source_observations[ref] for ref in baseline_refs}
+    if (selection.high or selection.low) and not baseline_refs:
+        missing.append("OWN_BASELINE_OBSERVATIONS_UNAVAILABLE")
+        if any(
+            any(name not in rows for name, _ in _INTERACTION_FIELDS) for rows in cohort.values()
+        ):
+            missing.append("OWN_INTERACTION_OBSERVATION_UNAVAILABLE")
+        if (
+            selection.baseline is not None
+            and selection.baseline.basis.kind == "interactions_per_play"
+            and any("plays" not in rows for rows in cohort.values())
+        ):
+            missing.append("OWN_PLAY_OBSERVATION_UNAVAILABLE")
     results: list[AnalyzedSelection] = []
     seen: set[WorkId] = set()
     groups: tuple[tuple[Side, tuple[WorkPerformance, ...]], ...] = (
@@ -900,16 +1122,14 @@ def analyze_own_works(
             if identity in seen:
                 continue
             seen.add(identity)
-            values = _public_values(performance)
-            snapshot = repr((scope, identity, as_of.isoformat(), metrics_source, values))
-            measurement = Evidence(
-                "metric:" + hashlib.sha256(snapshot.encode()).hexdigest(),
+            verified = cohort.get(identity, {})
+            metrics, proof = _work_metrics(
+                performance,
+                verified,
+                selection.baseline,
+                baseline_records,
                 scope,
-                identity,
-                "performance",
-                metrics_source,
                 as_of,
-                tuple(values),
             )
             analyzed = analyze_work(
                 identity,
@@ -922,12 +1142,28 @@ def analyze_own_works(
                 transcribe=transcribe,
                 asr_chunk_ms=asr_chunk_ms,
             )
-            results.append(AnalyzedSelection(side, performance, measurement, analyzed))
-            missing.extend(analyzed.missing_reasons)
+            work_missing = list(analyzed.missing_reasons)
+            if any(name not in verified for name, _ in _INTERACTION_FIELDS):
+                work_missing.append("OWN_INTERACTION_OBSERVATION_UNAVAILABLE")
+            if "plays" not in verified and performance.work.play_count is not None:
+                work_missing.append("OWN_PLAY_OBSERVATION_UNAVAILABLE")
+            results.append(
+                AnalyzedSelection(side, performance, analyzed, proof, metrics, tuple(work_missing))
+            )
+            missing.extend(work_missing)
             if any(row.kind == "image" for row in analyzed.evidence):
                 missing.append("OWN_IMAGE_HAS_NO_TIMED_VIDEO_EVIDENCE")
-    if sum(_report_usable(item.analysis) for item in results) < OWN_TARGET:
+    if any(issue.reason == "missing_interactions" for issue in selection.issues):
+        missing.append("OWN_INTERACTION_OBSERVATION_UNAVAILABLE")
+    if any(issue.reason == "conflicting_duplicate" for issue in selection.issues):
+        missing.append("OWN_METRIC_OBSERVATION_CONFLICT")
+    if sum(item.report_usable for item in results) < OWN_TARGET:
         missing.append("OWN_SAMPLE_INSUFFICIENT")
     return OwnMediaAnalysis(
-        selection, tuple(results), tuple(dict.fromkeys(missing)), len(by_id) - len(recent_ids)
+        selection,
+        tuple(results),
+        tuple(dict.fromkeys(missing)),
+        len(by_id) - len(recent_ids),
+        baseline_refs,
+        tuple(source_observations.values()),
     )

@@ -15,8 +15,10 @@ from PIL import Image
 
 from app.account_diagnosis_media_analysis import (
     AuthorizedMedia,
+    Evidence,
     EvidenceScope,
     ModelMedia,
+    PerformanceObservation,
     analyze_own_works,
     analyze_work,
     gemini_media_model,
@@ -119,6 +121,42 @@ def storage(tmp_path: Path) -> LocalStorageAdapter:
 
 def _id(name: str) -> WorkId:
     return WorkId("douyin", SCOPE.target_account_id, name)
+
+
+def _observations(work: RelativeWork) -> tuple[PerformanceObservation, ...]:
+    interaction = PerformanceObservation(
+        Evidence(
+            f"fixture:interactions:{work.id.canonical_video_id}",
+            SCOPE,
+            work.id,
+            "performance",
+            "public",
+            NOW,
+            ("likes", "comments", "favorites", "shares"),
+        ),
+        digg_count=work.digg_count,
+        comment_count=work.comment_count,
+        collect_count=work.collect_count,
+        share_count=work.share_count,
+    )
+    if work.play_evidence_ref is None:
+        return (interaction,)
+    return (
+        interaction,
+        PerformanceObservation(
+            Evidence(
+                work.play_evidence_ref,
+                SCOPE,
+                work.id,
+                "performance",
+                "authorized",
+                NOW,
+                ("plays", "playDefinition"),
+            ),
+            play_count=work.play_count,
+            play_definition=work.play_definition,
+        ),
+    )
 
 
 def _media(
@@ -426,6 +464,7 @@ def test_select_own_works_produces_unique_high_low_and_honest_partial_coverage(
         storage=storage,
         media_by_work=media,
         profiles=profiles,
+        metric_observations=[record for work in works for record in _observations(work)],
         model=_model,
     )
     assert [item.performance.work.id for item in result.results] == [
@@ -437,6 +476,184 @@ def test_select_own_works_produces_unique_high_low_and_honest_partial_coverage(
     assert "OWN_SAMPLE_INSUFFICIENT" in result.missing_reasons
     assert result.report_fragment()["coverage"] == {"ownTarget": 6, "ownAnalyzed": 5}
     assert len({row.evidence_id for row in result.trusted_evidence}) == len(result.trusted_evidence)
+
+
+@pytest.fixture
+def playback_samples(
+    storage: LocalStorageAdapter,
+    videos: dict[str, bytes],
+) -> tuple[list[RelativeWork], dict[WorkId, AuthorizedMedia], list[PerformanceObservation]]:
+    works = [
+        RelativeWork(
+            _id(f"playback-{index}"),
+            NOW - timedelta(days=10),
+            "video",
+            digg_count=interactions,
+            comment_count=0,
+            collect_count=0,
+            share_count=0,
+            play_count=100 if index < 5 else None,
+            play_definition="fixture-v1" if index < 5 else None,
+            play_evidence_ref=f"fixture:play:{index}" if index < 5 else None,
+        )
+        for index, interactions in enumerate((20, 4, 12, 30, 15, 100))
+    ]
+    media = {
+        work.id: _media(storage, work.id.canonical_video_id, videos["talking"]) for work in works
+    }
+    return works, media, [record for work in works for record in _observations(work)]
+
+
+def test_playback_metrics_use_original_observations_and_actual_five_work_cohort(
+    storage: LocalStorageAdapter,
+    playback_samples: tuple[
+        list[RelativeWork], dict[WorkId, AuthorizedMedia], list[PerformanceObservation]
+    ],
+) -> None:
+    works, media, observations = playback_samples
+    result = analyze_own_works(
+        [*works, works[0]],
+        scope=SCOPE,
+        as_of=NOW,
+        storage=storage,
+        media_by_work=media,
+        metric_observations=observations,
+        model=_model,
+    )
+    assert result.phase == ("succeeded", 4, 6)
+    selected = [item.performance.work.id.canonical_video_id for item in result.results]
+    assert selected == ["playback-3", "playback-0", "playback-1", "playback-2"]
+    baseline = result.selection.baseline
+    assert baseline and (baseline.basis.play_definition, baseline.work_count, baseline.median) == (
+        "fixture-v1",
+        5,
+        0.15,
+    )
+    expected_refs = {
+        row.evidence.evidence_id for row in observations if row.evidence.work_id != works[5].id
+    }
+    assert set(result.baseline_evidence_refs) == expected_refs
+    assert {"fixture:play:4", "fixture:interactions:playback-4"} <= expected_refs
+    item = result.results[0]
+    assert item.metrics["comments"][0] == 0 and item.metrics["comments"][1].source == "public"
+    assert item.metrics["plays"][1].evidence_id == "fixture:play:3"
+    assert item.metrics["selectionMetric"][0] == 0.3 and item.metrics["relativeIndex"][0] == 2.0
+    proof = item.performance_evidence
+    assert proof and proof.work_id == works[3].id and set(proof.input_refs) == expected_refs
+    assert proof.source == "authorized"
+    assert len({row.evidence_id for row in result.trusted_evidence}) == len(result.trusted_evidence)
+
+
+@pytest.mark.parametrize(
+    ("variant", "gap"),
+    [
+        ("missing_ref", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_ref", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_task", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_report", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_owner", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_target", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_work", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_account", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("wrong_platform", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("different_clock", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("unavailable", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("different_definition", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("conflicting_observation", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+        ("missing_interactions", "OWN_INTERACTION_OBSERVATION_UNAVAILABLE"),
+        ("unselected_median", "OWN_PLAY_OBSERVATION_UNAVAILABLE"),
+    ],
+)
+def test_untrusted_metrics_do_not_claim_verified_comparison_coverage(
+    storage: LocalStorageAdapter,
+    playback_samples: tuple[
+        list[RelativeWork], dict[WorkId, AuthorizedMedia], list[PerformanceObservation]
+    ],
+    variant: str,
+    gap: str,
+) -> None:
+    works, media, observations = playback_samples
+    target = next(row for row in observations if row.evidence.evidence_id == "fixture:play:3")
+    evidence = target.evidence
+    if variant == "missing_ref":
+        observations.remove(target)
+    elif variant == "wrong_ref":
+        works[3] = replace(works[3], play_evidence_ref="fixture:play:2")
+    elif variant == "conflicting_observation":
+        observations.append(replace(target, play_count=42))
+    elif variant == "different_definition":
+        observations[observations.index(target)] = replace(target, play_definition="other")
+    elif variant == "missing_interactions":
+        row = next(
+            row
+            for row in observations
+            if row.evidence.evidence_id == "fixture:interactions:playback-3"
+        )
+        observations[observations.index(row)] = replace(row, comment_count=None)
+    elif variant == "unselected_median":
+        observations = [row for row in observations if row.evidence.evidence_id != "fixture:play:4"]
+    else:
+        changed = {
+            "wrong_task": replace(evidence, scope=replace(SCOPE, task_id="other")),
+            "wrong_report": replace(evidence, scope=replace(SCOPE, report_id="other")),
+            "wrong_owner": replace(evidence, scope=replace(SCOPE, owner_id="other")),
+            "wrong_target": replace(evidence, scope=replace(SCOPE, target_account_id="other")),
+            "wrong_work": replace(evidence, work_id=works[2].id),
+            "wrong_account": replace(
+                evidence, work_id=replace(evidence.work_id, canonical_account_id="other")
+            ),
+            "wrong_platform": replace(
+                evidence, work_id=replace(evidence.work_id, platform="wechat")
+            ),
+            "different_clock": replace(evidence, captured_at=NOW - timedelta(seconds=1)),
+            "unavailable": replace(evidence, status="unavailable"),
+        }[variant]
+        observations[observations.index(target)] = replace(target, evidence=changed)
+
+    result = analyze_own_works(
+        works,
+        scope=SCOPE,
+        as_of=NOW,
+        storage=storage,
+        media_by_work=media,
+        metric_observations=observations,
+        model=_model,
+    )
+    assert result.phase == ("failed", 0, 6)
+    assert {"OWN_BASELINE_OBSERVATIONS_UNAVAILABLE", gap} <= set(result.missing_reasons)
+    assert len(result.results) == 4 and all(item.analysis.usable for item in result.results)
+    assert not result.baseline_evidence_refs
+    assert all(item.performance_evidence is None for item in result.results)
+    assert result.report_fragment()["ownComparison"] == {
+        "status": "unavailable",
+        "missingReasons": list(result.missing_reasons),
+        "data": None,
+    }
+
+
+def test_missing_original_interactions_are_excluded_before_selection(
+    storage: LocalStorageAdapter,
+    playback_samples: tuple[
+        list[RelativeWork], dict[WorkId, AuthorizedMedia], list[PerformanceObservation]
+    ],
+) -> None:
+    works, media, observations = playback_samples
+    works[5] = replace(works[5], share_count=None)
+    result = analyze_own_works(
+        works,
+        scope=SCOPE,
+        as_of=NOW,
+        storage=storage,
+        media_by_work=media,
+        metric_observations=observations,
+        model=_model,
+    )
+    assert result.phase == ("succeeded", 4, 6)
+    assert "OWN_INTERACTION_OBSERVATION_UNAVAILABLE" in result.missing_reasons
+    assert any(
+        issue.id == works[5].id and issue.reason == "missing_interactions"
+        for issue in result.selection.issues
+    )
 
 
 def test_multimodal_gateway_payload_and_request_count(
