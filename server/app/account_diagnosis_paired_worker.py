@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
 from typing import Any, Literal, cast
@@ -21,13 +21,23 @@ from app.account_diagnosis_benchmark import (
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
     DiagnosisEvidenceGrant,
+    DiagnosisModel,
+    DiagnosisModule,
+    DiagnosisOwnComparison,
     DiagnosisReportPublication,
+    _OwnMetricCheckpoint,
     _reference_holders,
     own_metric_evidence_refs,
     prepare_report_snapshot,
     validate_report_document,
 )
-from app.account_diagnosis_job import DiagnosisLease, checkpoint_for, finish_task, record_phase
+from app.account_diagnosis_job import (
+    DiagnosisLease,
+    DiagnosisPhase,
+    checkpoint_for,
+    finish_task,
+    record_phase,
+)
 from app.account_diagnosis_media_analysis import (
     AuthorizedMedia,
     Evidence,
@@ -39,6 +49,7 @@ from app.account_diagnosis_media_analysis import (
     analyze_own_works,
     analyze_work,
 )
+from app.account_diagnosis_metric_provenance import OwnPerformanceProvenance
 from app.account_diagnosis_profile import (
     ProfileWork,
     classify_work,
@@ -59,6 +70,14 @@ from app.storage import StorageAdapter
 
 _PARTIAL = "ACCOUNT_DIAGNOSIS_CORE_STAGES_INCOMPLETE"
 _INVALID_SEGMENTS = "ACCOUNT_DIAGNOSIS_SEGMENT_KEY_INVALID"
+_RECOVERY_EVIDENCE_MISSING = "ACCOUNT_DIAGNOSIS_OWN_RECOVERY_EVIDENCE_UNAVAILABLE"
+_RECOVERY_LATER_STAGES_MISSING = "ACCOUNT_DIAGNOSIS_LATER_STAGES_NOT_RECOVERED"
+
+
+class _OwnAnalysisRecovery(DiagnosisModel):
+    scope: dict[str, str]
+    comparison: DiagnosisModule[DiagnosisOwnComparison]
+    evidence: list[DiagnosisEvidence]
 
 
 @dataclass(frozen=True)
@@ -439,6 +458,68 @@ def _peer_fragments(
     return accounts, references, list(group_refs)
 
 
+def _recovery_scope(scope: EvidenceScope, lease: DiagnosisLease, as_of: datetime) -> dict[str, str]:
+    return {
+        **asdict(scope),
+        "actor_id": lease.actor_id,
+        "config_version": lease.config_version,
+        "captured_at": as_of.isoformat(),
+    }
+
+
+def _paired_publication(
+    report: dict[str, Any],
+    base: DiagnosisReportPublication,
+    grants: Mapping[str, DiagnosisEvidenceGrant],
+    proof: OwnPerformanceProvenance | None,
+) -> DiagnosisReportPublication:
+    report["evidence"] = [item.evidence for item in grants.values()]
+    document = validate_report_document(report)
+    referenced = {
+        ref for holder, _ in _reference_holders(document) for ref in holder.referenced_ids()
+    }
+    referenced.update(row.evidenceId for row in base.report.evidence)
+    if proof is not None:
+        referenced.update(own_metric_evidence_refs(proof))
+    report["evidence"] = [item for item in document.evidence if item.evidenceId in referenced]
+    return prepare_report_snapshot(validate_report_document(report), tuple(grants.values()))
+
+
+def _recover_own_publication(
+    base: DiagnosisReportPublication,
+    phase: DiagnosisPhase,
+    checkpoint: dict[str, Any] | None,
+    scope: EvidenceScope,
+    lease: DiagnosisLease,
+) -> DiagnosisReportPublication:
+    if not isinstance(checkpoint, dict):
+        raise ValueError("自身分析缺少可恢复的阶段材料")
+    saved = _OwnAnalysisRecovery.model_validate(checkpoint.get("ownAnalysisRecovery"))
+    if saved.scope != _recovery_scope(scope, lease, base.report.account.collectedAt):
+        raise ValueError("自身分析检查点不属于本次授权采集")
+    metric_data = checkpoint.get("ownMetricEvidence")
+    metric = _OwnMetricCheckpoint.model_validate(metric_data) if metric_data is not None else None
+    records = [*saved.evidence, *(metric.rawEvidence if metric else ())]
+    captured = {_evidence_id(row.evidence) for row in base.grants if row.evidence.canonicalVideoId}
+    if any(
+        row.canonicalAccountId != scope.target_account_id or _evidence_id(row) not in captured
+        for row in records
+    ):
+        raise ValueError("自身分析恢复证据不属于本次采集作品")
+    grants = _collect_grants(scope, (*base.grants, *(_grant(scope, row) for row in records)))
+    proof = metric.provenance if metric is not None else None
+    report = base.report.model_dump(mode="json")
+    report["modules"]["ownComparison"] = saved.comparison.model_dump(mode="json")
+    report["coverage"]["ownAnalyzed"] = phase.processed
+    report.update(
+        analysisStage="snapshot" if phase.status == "skipped" else "own_analysis",
+        completeness="partial",
+        ownPerformanceProvenance=proof,
+        missingReasons=[*saved.comparison.missingReasons, _RECOVERY_LATER_STAGES_MISSING],
+    )
+    return _paired_publication(report, base, grants, proof)
+
+
 @dataclass(frozen=True)
 class PairedDiagnosis:
     storage: StorageAdapter
@@ -455,9 +536,34 @@ class PairedDiagnosis:
         account = basic.report.account.canonicalAccountId
         as_of = basic.report.account.collectedAt
         scope = EvidenceScope(lease.report_id, lease.task_id, lease.wallet_owner_id, account)
-        # 不恢复可能已经外呼但尚未提交的配对阶段，原基础快照和预留可安全收束。
         with connection() as conn:
-            phase, _ = checkpoint_for(conn, lease=lease, phase="own_analysis")
+            phase, checkpoint = checkpoint_for(conn, lease=lease, phase="own_analysis")
+            if phase.status in ("succeeded", "failed", "skipped"):
+                # 后续阶段未提交时可能已经外呼。恢复只使用已完成且可核验的自身阶段。
+                try:
+                    with conn.raw.transaction():
+                        base = prepare_profile_publication(
+                            basic,
+                            lease=lease,
+                            snapshot=snapshot,
+                            corrections=collect_task_profile_corrections(conn, lease=lease),
+                        ).publication
+                        publication = _recover_own_publication(
+                            base, phase, checkpoint, scope, lease
+                        )
+                        finish_task(
+                            conn,
+                            lease=lease,
+                            status="PARTIAL",
+                            report=publication,
+                            error_code=_PARTIAL,
+                        )
+                except ValueError:
+                    # 旧检查点只有指标组和原值时，无法验证已发布的分析观察及派生授权。
+                    finish_task(
+                        conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING
+                    )
+                return
             if phase.status != "pending":
                 finish_task(conn, lease=lease, status="PARTIAL", error_code=_PARTIAL)
                 return
@@ -512,16 +618,34 @@ class PairedDiagnosis:
         coverage = basic.report.coverage
         proof = own.metric_provenance
         raw_evidence = own.metric_raw_evidence
-        checkpoint = (
-            {
-                "ownMetricEvidence": {
-                    "provenance": proof.model_dump(mode="json"),
-                    "rawEvidence": [row.contract_record() for row in raw_evidence],
-                }
-            }
-            if proof is not None
-            else None
+        raw_refs = {row.evidence_id for row in raw_evidence}
+        for item in own.trusted_evidence:
+            if item.work_id not in captured:
+                raise ValueError("自身媒体证据不属于已采集作品")
+            grant = _media_grant(scope, item)
+            if item.evidence_id in raw_refs:
+                # 同一采集编号只公开本次计算使用的原值，保留原记录的身份和作用域。
+                grants[item.evidence_id] = grant
+            else:
+                _remember_grant(grants, grant)
+
+        comparison = DiagnosisModule[DiagnosisOwnComparison].model_validate(_own_fragment(own))
+        own_refs = {
+            ref for holder, _ in _reference_holders(comparison) for ref in holder.referenced_ids()
+        }
+        if proof is not None:
+            own_refs.update(own_metric_evidence_refs(proof))
+        recovery = _OwnAnalysisRecovery(
+            scope=_recovery_scope(scope, lease, as_of),
+            comparison=comparison,
+            evidence=[grants[ref].evidence for ref in sorted(own_refs - raw_refs)],
         )
+        checkpoint = {"ownAnalysisRecovery": recovery.model_dump(mode="json")}
+        if proof is not None:
+            checkpoint["ownMetricEvidence"] = {
+                "provenance": proof.model_dump(mode="json"),
+                "rawEvidence": [row.contract_record() for row in raw_evidence],
+            }
         processed = own.phase[1]
         # 可信采集阶段单独提交，发布时才能独立核对已经固定的选组依据。
         phase_status: Literal["succeeded", "failed", "skipped"] = (
@@ -538,17 +662,6 @@ class PairedDiagnosis:
                 checkpoint=checkpoint,
                 error_code=None if phase_status == "succeeded" else _PARTIAL,
             )
-
-        raw_refs = {row.evidence_id for row in raw_evidence}
-        for item in own.trusted_evidence:
-            if item.work_id not in captured:
-                raise ValueError("自身媒体证据不属于已采集作品")
-            grant = _media_grant(scope, item)
-            if item.evidence_id in raw_refs:
-                # 同一采集编号只公开本次计算使用的原值，保留原记录的身份和作用域。
-                grants[item.evidence_id] = grant
-            else:
-                _remember_grant(grants, grant)
 
         with connection() as conn:
             discover = discover_benchmarks(
@@ -615,7 +728,7 @@ class PairedDiagnosis:
         )
         report["modules"].update(
             {
-                "ownComparison": _own_fragment(own),
+                "ownComparison": comparison.model_dump(mode="json"),
                 "benchmarkAccounts": _section(accounts or None, benchmark_reasons),
                 "referenceWorks": {
                     **_section(references or None, reference_reasons),
@@ -631,7 +744,7 @@ class PairedDiagnosis:
         report.update(
             analysisStage="synthesis",
             completeness="partial",
-            ownPerformanceProvenance=proof.model_dump(mode="json") if proof is not None else None,
+            ownPerformanceProvenance=proof,
             missingReasons=list(
                 dict.fromkeys(
                     (
@@ -642,21 +755,8 @@ class PairedDiagnosis:
                     )
                 )
             ),
-            evidence=[item.evidence.model_dump(mode="json") for item in grants.values()],
         )
-        document = validate_report_document(report)
-        referenced = {
-            ref for holder, _ in _reference_holders(document) for ref in holder.referenced_ids()
-        }
-        referenced.update(row.evidenceId for row in basic.report.evidence)
-        if proof is not None:
-            referenced.update(own_metric_evidence_refs(proof))
-        report["evidence"] = [
-            item for item in report["evidence"] if item["evidenceId"] in referenced
-        ]
-        publication = prepare_report_snapshot(
-            validate_report_document(report), tuple(grants.values())
-        )
+        publication = _paired_publication(report, basic, grants, proof)
         with connection() as conn:
             phases: tuple[tuple[str, Literal["succeeded", "skipped", "failed"], int, int], ...] = (
                 (
