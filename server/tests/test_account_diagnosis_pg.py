@@ -9,7 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from threading import Barrier
+from threading import Barrier, Event
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -1841,3 +1841,230 @@ def test_v2_does_not_wait_on_v1_long_transaction_pg(client, route_state, monkeyp
             _v2_submit(v2, actor, "v2-while-v1", max_credits=0)
         _v2_error(exc, 409, "ACCOUNT_DIAGNOSIS_IN_PROGRESS")
         assert not free_quota_claimed(v2, actor)
+
+
+_JOB_REVISION = "20261208T1100_account_diagnosis_jobs"
+_JOB_PRIOR = "20261205T1000_character_left_45_face_view"
+_JOB_OLDER = "20261203T1100_replica_pipeline_list_indexes"
+_JOB_TABLES = {
+    "account_diagnosis_jobs",
+    "account_diagnosis_job_calls",
+    "account_diagnosis_job_reports",
+    "account_diagnosis_job_phases",
+    "account_diagnosis_job_requests",
+}
+
+
+def _schema_state(dsn):
+    with psycopg.connect(dsn) as raw:
+        revision = raw.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        tables = raw.execute(
+            "SELECT relname FROM pg_class WHERE relname=ANY(%s)", (list(_JOB_TABLES),)
+        ).fetchall()
+        return revision, {row[0] for row in tables}
+
+
+def _money_state(dsn, owner):
+    with _v2_tx(dsn) as conn:
+        return (
+            _v2_balance(conn, owner),
+            [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT report_id FROM account_diagnosis_free_grants "
+                    "WHERE user_id=%s ORDER BY id",
+                    (owner,),
+                ).fetchall()
+            ],
+            [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT id,state,charged_credits FROM billing_operations "
+                    "WHERE service='account_diagnosis' ORDER BY id"
+                ).fetchall()
+            ],
+            [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT billing_operation_id,type FROM wallet_transactions "
+                    "WHERE user_id=%s ORDER BY created_at,id",
+                    (owner,),
+                ).fetchall()
+            ],
+        )
+
+
+def _migration_user(client, route_state, monkeypatch, paid, username):
+    monkeypatch.setenv(jobs.V2_ENABLED_ENV, "1")
+    _, owner = account(client, username)
+    with _v2_tx(route_state) as conn:
+        if paid:
+            _v2_seed_paid(conn, owner)
+        else:
+            _seed_tariff(conn.raw)
+            _seed_wallet(conn.raw, owner, 100)
+    return owner
+
+
+@pytest.mark.parametrize("paid", [False, True], ids=["free", "paid"])
+def test_v2_downgrade_race_migration_locks_before_admission_pg(
+    client,
+    route_state,
+    monkeypatch,
+    paid,
+):
+    from alembic import command, op
+    from test_customer_registration import _alembic_config
+
+    owner = _migration_user(client, route_state, monkeypatch, paid, "ad01_ddl_first")
+    target_revision = _JOB_OLDER if paid else _JOB_PRIOR
+    before = _money_state(route_state, owner)
+    dropping = Event()
+    writer_attempted = Event()
+    drop_table = op.drop_table
+    held_locks = set()
+
+    def observe_first_drop(table_name, *args, **kwargs):
+        if table_name == "account_diagnosis_job_calls":
+            # 保留 Alembic 的真实连接与 DDL。仅暂停在首个 drop，让受理短事务竞争。
+            held_locks.update(
+                op.get_bind()
+                .exec_driver_sql(
+                    "SELECT c.relname FROM pg_locks l JOIN pg_class c ON l.relation=c.oid "
+                    "WHERE l.pid=pg_backend_pid() AND l.granted AND l.mode='AccessExclusiveLock'"
+                )
+                .scalars()
+            )
+            dropping.set()
+            assert writer_attempted.wait(timeout=10)
+        return drop_table(table_name, *args, **kwargs)
+
+    monkeypatch.setattr(op, "drop_table", observe_first_drop)
+    denied = None
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            downgrade = pool.submit(
+                command.downgrade, _alembic_config(route_state), target_revision
+            )
+            try:
+                assert dropping.wait(timeout=10)
+                with _v2_tx(route_state) as conn:
+                    conn.execute("SET LOCAL lock_timeout='500ms'")
+                    _v2_submit(conn, owner, "raced-admission", max_credits=8 if paid else 0)
+            except psycopg.errors.LockNotAvailable as exc:
+                denied = exc.sqlstate
+            finally:
+                writer_attempted.set()
+            downgrade.result(timeout=10)
+        dropped = _schema_state(route_state)
+        money = _money_state(route_state, owner)
+        print(
+            f"DDL_FIRST paid={paid} writer_sqlstate={denied} "
+            f"locked={sorted(held_locks & _JOB_TABLES)} "
+            f"revision={dropped[0]} tables={sorted(dropped[1])} before={before} after={money}"
+        )
+        assert dropped == (target_revision, set())
+        assert money == before
+        assert denied == "55P03" and held_locks >= _JOB_TABLES
+    finally:
+        command.upgrade(_alembic_config(route_state), "head")
+
+    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    with _v2_tx(route_state) as conn:
+        task = _v2_submit(conn, owner, "raced-admission", max_credits=8 if paid else 0)
+        assert task.disposition == "created" and task.task.is_free is not paid
+        assert jobs.cancel_task(conn, actor_id=owner, task_id=task.task.id).status == "CANCELED"
+    after = _money_state(route_state, owner)
+    assert after[:2] == before[:2]
+    if paid:
+        assert len(after[2]) == 1 and after[2][0][1:] == ("CANCELLED", 0)
+        assert sorted(kind for _, kind in after[3]) == ["RELEASE", "RESERVE"]
+    else:
+        assert after == before
+
+
+@pytest.mark.parametrize("paid", [False, True], ids=["free", "paid"])
+def test_v2_downgrade_race_writer_wins_without_losing_history_pg(
+    client,
+    route_state,
+    monkeypatch,
+    paid,
+):
+    from alembic import command, op
+    from sqlalchemy.exc import DBAPIError
+    from test_customer_registration import _alembic_config
+
+    owner = _migration_user(client, route_state, monkeypatch, paid, "ad01_writer_first")
+    seen_drops = []
+    real_drop = op.drop_table
+
+    def observe_drop(table_name, *args, **kwargs):
+        seen_drops.append(table_name)
+        return real_drop(table_name, *args, **kwargs)
+
+    monkeypatch.setattr(op, "drop_table", observe_drop)
+    monkeypatch.setenv("PGOPTIONS", "-c lock_timeout=1200ms")
+    with _v2_tx(route_state) as conn:
+        sql = []
+        conn.set_trace_callback(sql.append)
+        task = _v2_submit(conn, owner, "writer-holds-lock", max_credits=8 if paid else 0).task
+        conn.set_trace_callback(None)
+        task_read = next(
+            index for index, query in enumerate(sql) if "FROM account_diagnosis_jobs" in query
+        )
+        free_attempt = next(
+            index
+            for index, query in enumerate(sql)
+            if "INSERT INTO account_diagnosis_free_grants" in query
+        )
+        assert task_read < free_attempt
+        if paid:
+            reserve = next(
+                index
+                for index, query in enumerate(sql)
+                if "UPDATE wallets SET available_credits=available_credits-" in query
+            )
+            assert free_attempt < reserve
+        locks = {
+            row[0]
+            for row in conn.execute(
+                "SELECT c.relname FROM pg_locks l JOIN pg_class c ON l.relation=c.oid "
+                "WHERE l.pid=pg_backend_pid() AND l.granted AND l.mode='RowExclusiveLock'"
+            ).fetchall()
+        }
+        assert (
+            _JOB_TABLES - {"account_diagnosis_job_reports", "account_diagnosis_job_calls"} <= locks
+        )
+        assert _v2_balance(conn, owner) == ((92, 8) if paid else (100, 0))
+        with pytest.raises(DBAPIError) as blocked:
+            command.downgrade(_alembic_config(route_state), _JOB_PRIOR)
+        assert blocked.value.orig.sqlstate == "55P03"
+        assert seen_drops == []
+    reserved = _money_state(route_state, owner)
+    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    with pytest.raises(DBAPIError, match="account diagnosis V2 history must be kept") as history:
+        command.downgrade(_alembic_config(route_state), _JOB_PRIOR)
+    assert history.value.orig.sqlstate == "P0001"
+    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    assert _money_state(route_state, owner) == reserved
+    with _v2_tx(route_state) as conn:
+        with psycopg.connect(route_state) as observer:
+            row = observer.execute(
+                "SELECT status,billing_operation_id FROM account_diagnosis_jobs WHERE id=%s",
+                (task.id,),
+            ).fetchone()
+            assert row[0] == "QUEUED"
+            assert (row[1] is not None) is paid
+        assert jobs.cancel_task(conn, actor_id=owner, task_id=task.id).status == "CANCELED"
+    closed = _money_state(route_state, owner)
+    assert closed[0] == (100, 0)
+    assert closed[1] == ([("v1-used",)] if paid else [])
+    assert [entry[1] for entry in closed[3]] == (["RESERVE", "RELEASE"] if paid else [])
+    with pytest.raises(DBAPIError, match="account diagnosis V2 history must be kept"):
+        command.downgrade(_alembic_config(route_state), _JOB_OLDER)
+    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    assert _money_state(route_state, owner) == closed
+    print(
+        f"WRITER_FIRST paid={paid} early_sqlstate=55P03 history_sqlstate=P0001 "
+        f"revision={_JOB_REVISION} reserved={reserved} closed={closed}"
+    )

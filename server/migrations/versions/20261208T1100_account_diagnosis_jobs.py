@@ -128,6 +128,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # 受理先读任务表，随后才预约免费资格或积分。必须在检查前挡住业务事务，
+    # 并将锁保留到 DDL 和 Alembic 版本号一起提交，避免删除带预约的任务。
+    # 按父表、子表取锁；遇到活跃事务立即回滚，避免等待旧应用拿锁的反序。
+    op.execute("""
+        LOCK TABLE account_diagnosis_jobs, account_diagnosis_job_calls,
+                   account_diagnosis_job_reports, account_diagnosis_job_phases,
+                   account_diagnosis_job_requests
+        IN ACCESS EXCLUSIVE MODE NOWAIT
+    """)
     op.execute("""
         DO $$ BEGIN
             IF EXISTS (SELECT 1 FROM account_diagnosis_jobs) THEN
