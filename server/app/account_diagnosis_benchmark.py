@@ -1,0 +1,781 @@
+"""账号诊断 V2 抖音同行发现，供已授权的诊断任务内部调用。"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import defaultdict
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Literal
+from uuid import uuid4
+
+from app.account_diagnosis_profile import (
+    ContentMix,
+    Label,
+    ProfileField,
+    ProfileWork,
+    Topic,
+    WorkFormat,
+    WorkObservation,
+    classify_work,
+)
+from app.account_diagnosis_relative_metrics import (
+    PeerComparison,
+    RelativeWork,
+    WorkId,
+    compare_peer_works,
+)
+from app.db_portable import BusinessConnection
+from app.viral_content_state import customer_visible_sql
+from app.viral_store import customer_accessible_viral_sql
+from app.viral_tikhub import (
+    DOUYIN_PUBLISH_TIME,
+    PLATFORM_DOUYIN,
+    ViralSourceClient,
+    ViralSourceError,
+    ViralSourceUnavailable,
+    ViralVideo,
+    account_diagnosis_client_from_settings,
+    account_diagnosis_disabled,
+    is_irrelevant_viral_video,
+    strip_highlight,
+)
+
+RULE_VERSION = "douyin-benchmark-v1"
+_VIDEO_ID = re.compile(r"[1-9][0-9]{0,31}")
+_ACCOUNT_ID = re.compile(r"[A-Za-z0-9_-]{20,120}")
+_INDUSTRY_TERMS = ("乡墅", "自建房", "农村建房", "回乡建房", "返乡建房", "乡村别墅", "农村别墅")
+_OLD_HOUSE_TERMS = ("农村旧房", "乡村旧房", "农村老房", "乡村老房")
+_BUSINESS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "villa_design": ("乡墅设计", ("设计", "图纸", "户型", "动线")),
+    "villa_construction": ("自建房施工", ("施工", "工地", "地基", "工程验收")),
+    "design_and_build": ("乡墅设计施工", ("设计", "施工", "地基", "工地")),
+    "renovation": ("农村旧房改造", ("改造", "翻新", "修缮")),
+    "building_materials": ("自建房建材", ("建材", "材料", "钢筋", "板材", "混凝土")),
+}
+_TOPIC_SEARCH = {
+    Topic.BUDGET: "造价",
+    Topic.CONSTRUCTION: "施工工艺",
+    Topic.PITFALLS: "避坑",
+    Topic.FLOOR_PLAN: "户型",
+    Topic.CASE_STUDY: "完工案例",
+    Topic.RENOVATION: "翻新",
+    Topic.TRUST: "工程验收",
+    Topic.HOMECOMING: "回乡建房",
+}
+_PERSONA_SEARCH = {
+    "owner": "工程交付",
+    "designer": "设计师",
+    "construction_lead": "工地现场",
+    "official_account": "项目案例",
+    "homeowner": "业主经验",
+}
+_FORMAT_SEARCH = {
+    WorkFormat.REAL_PERSON_TALKING: "真人讲解",
+    WorkFormat.CONSTRUCTION_FOOTAGE: "工地实拍",
+    WorkFormat.CASE_SHOWCASE: "案例展示",
+    WorkFormat.FLOOR_PLAN_WALKTHROUGH: "户型讲解",
+    WorkFormat.BEFORE_AFTER: "改造前后",
+    WorkFormat.EXPLAINER: "知识讲解",
+    WorkFormat.STORY: "建房故事",
+}
+# 服务范围标签可以包含详细地址，只发预置地名。
+_REGIONS = frozenset(
+    "北京 天津 河北 山西 内蒙古 辽宁 吉林 黑龙江 上海 江苏 浙江 安徽 福建 江西 山东 "
+    "河南 湖北 湖南 广东 广西 海南 重庆 四川 贵州 云南 西藏 陕西 甘肃 青海 宁夏 新疆".split()
+)
+_IRRELEVANT_TERMS = ("游戏攻略", "游戏解说", "手游", "信用卡代办", "影视剪辑", "商品推广")
+
+
+class CaptureSource(StrEnum):
+    SEARCH = "external_search"
+    PUBLIC_POOL = "public_pool"
+    PRIVATE_POOL = "private_pool"
+
+
+@dataclass(frozen=True)
+class BenchmarkScope:
+    """来自已认证任务，owner_id 必须是任务发起者而非钱包归属人。"""
+
+    task_id: str
+    report_id: str
+    owner_id: str
+    target_account_id: str
+
+    def __post_init__(self) -> None:
+        if not self.task_id.strip() or not self.report_id.strip() or not self.owner_id.strip():
+            raise ValueError("同行采集必须绑定诊断任务、报告和发起者。")
+        if _ACCOUNT_ID.fullmatch(self.target_account_id) is None:
+            raise ValueError("同行采集需要已解析的抖音目标账号标识。")
+
+
+@dataclass(frozen=True)
+class BenchmarkConfig:
+    candidate_limit: int = 30
+    account_target: int = 5
+    keyword_limit: int = 6
+    search_request_limit: int = 6
+    pool_scan_limit: int = 180
+    works_per_account: int = 3
+    activity_days: int = 90
+
+    def __post_init__(self) -> None:
+        if not (
+            1 <= self.candidate_limit <= 100
+            and 1 <= self.account_target <= 100
+            and 4 <= self.keyword_limit <= 6
+            and 0 <= self.search_request_limit <= 6
+            and 1 <= self.pool_scan_limit <= 500
+            and 1 <= self.works_per_account <= 100
+            and 1 <= self.activity_days <= 180
+        ):
+            raise ValueError("同行发现配置超出允许范围。")
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    keywords: tuple[str, ...]
+    business: str | None
+    region: str | None
+    topics: tuple[Topic, ...]
+    own_video_ids: frozenset[str]
+
+
+def build_benchmark_queries(
+    profile: Mapping[ProfileField, Label[str]],
+    content_mix: ContentMix,
+    *,
+    keyword_limit: int = 6,
+    own_video_ids: Collection[str] = (),
+) -> QueryPlan:
+    business = profile.get("business", Label("unknown")).value
+    persona = profile.get("persona", Label("unknown")).value
+    region = profile.get("service_area", Label("unknown")).value
+    region = region if region in _REGIONS else None
+    rows = sorted(content_mix.rows, key=lambda row: (-row.work_count, row.label or ""))
+    topics = tuple(
+        row.label
+        for row in rows
+        if row.dimension == "topic" and row.work_count > 0 and isinstance(row.label, Topic)
+    )
+    formats = tuple(
+        _FORMAT_SEARCH[row.label]
+        for row in rows
+        if row.dimension == "format"
+        and row.work_count > 0
+        and isinstance(row.label, WorkFormat)
+        and row.label in _FORMAT_SEARCH
+    )
+    business = business if business in _BUSINESS else None
+    keywords: list[str] = []
+    if business or topics or formats or region:
+        stem = _BUSINESS[business][0] if business else "乡墅"
+        keywords.append(stem)
+        if region:
+            keywords.append(f"{region}{stem}")
+        keywords.extend(f"{stem} {_TOPIC_SEARCH[topic]}" for topic in topics)
+        keywords.extend(f"{stem} {form}" for form in formats)
+        if persona in _PERSONA_SEARCH:
+            keywords.append(f"{stem} {_PERSONA_SEARCH[persona]}")
+        keywords.extend(f"{stem} {suffix}" for suffix in ("案例", "造价", "避坑", "工地"))
+    return QueryPlan(
+        tuple(dict.fromkeys(keywords))[:keyword_limit],
+        business,
+        region,
+        topics,
+        frozenset(own_video_ids).union(item.canonical_video_id for item in content_mix.works),
+    )
+
+
+@dataclass(frozen=True)
+class CapturedWork:
+    evidence_ref: str
+    source: CaptureSource
+    captured_at: datetime
+    platform: str
+    canonical_video_id: str | None
+    canonical_account_id: str | None
+    keyword: str | None
+    title: str
+    tags: tuple[str, ...]
+    nickname: str | None
+    published_at: datetime | None
+    duration_ms: int | None
+    follower_count: int | None
+    likes: int | None
+    comments: int | None
+    shares: int | None
+    collects: int | None
+    play_count: int | None
+    play_definition: str | None
+
+    @property
+    def canonical_url(self) -> str | None:
+        if self.platform == PLATFORM_DOUYIN and self.canonical_video_id is not None:
+            return f"https://www.douyin.com/video/{self.canonical_video_id}"
+        return None
+
+
+@dataclass(frozen=True)
+class SearchAttempt:
+    keyword: str
+    status: Literal["succeeded", "failed", "skipped"]
+    work_rows: int
+    reason: str | None = None
+    more_available: bool | None = None
+
+
+@dataclass(frozen=True)
+class BenchmarkCollection:
+    """筛选前记录的私有采集事实，报告引用从这些记录取证。"""
+
+    scope: BenchmarkScope
+    captured_at: datetime
+    plan: QueryPlan
+    config: BenchmarkConfig
+    works: tuple[CapturedWork, ...]
+    search_status: Literal["disabled", "no_keywords", "unavailable", "partial", "available"]
+    search_reason: str | None
+    search_attempts: tuple[SearchAttempt, ...]
+    pool_status: Literal["read", "empty", "no_keywords"]
+    pool_scan_truncated: bool
+    rule_version: str = RULE_VERSION
+
+
+def _number(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _publish_time(value: object) -> datetime | None:
+    epoch = _number(value)
+    if not epoch:
+        return None
+    try:
+        return datetime.fromtimestamp(epoch, UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _capture(
+    video: ViralVideo, *, source: CaptureSource, as_of: datetime, keyword: str | None = None
+) -> CapturedWork:
+    author_id = video.native.get("_douyin_author_sec_uid")
+    play_count = _number(video.native.get("_douyin_play_count"))
+    return CapturedWork(
+        evidence_ref=f"ad04.{uuid4().hex}",
+        source=source,
+        captured_at=as_of,
+        platform=video.platform,
+        canonical_video_id=video.video_id if _VIDEO_ID.fullmatch(video.video_id) else None,
+        canonical_account_id=author_id
+        if isinstance(author_id, str) and _ACCOUNT_ID.fullmatch(author_id)
+        else None,
+        keyword=keyword,
+        title=strip_highlight(video.title),
+        tags=tuple(video.tags),
+        nickname=video.author or None,
+        published_at=_publish_time(video.published_at),
+        duration_ms=_number(video.duration_ms) or None,
+        follower_count=_number(video.native.get("_douyin_author_follower_count")),
+        likes=_number(video.likes),
+        comments=_number(video.comments),
+        shares=_number(video.shares),
+        collects=_number(video.collects),
+        play_count=play_count,
+        play_definition="douyin_search_aweme_play_count_v1"
+        if source == CaptureSource.SEARCH and play_count is not None
+        else None,
+    )
+
+
+def _pool_tags(value: str) -> list[str]:
+    try:
+        tags = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [tag for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else []
+
+
+def _read_pool(
+    conn: BusinessConnection, *, owner_id: str, captured_at: datetime, limit: int
+) -> tuple[tuple[CapturedWork, ...], bool]:
+    # 只在发起者已能读取的范围内搜标题和标签，使用钱包的身份会扩大私有池。
+    rows = conn.execute(
+        "SELECT v.platform, v.video_id, v.title, v.author, v.duration_ms, "
+        "v.likes, v.comments, v.shares, v.collects, v.published_at, v.tags_json, "
+        f"{customer_visible_sql('v')} AS public_pool "
+        "FROM viral_videos v WHERE v.platform=%s "
+        f"AND {customer_accessible_viral_sql('v')} "
+        "AND EXISTS (SELECT 1 FROM unnest(%s::text[]) AS search(term) "
+        "WHERE strpos(concat_ws(' ', v.title, v.tags_json), search.term)>0) "
+        "ORDER BY v.published_at DESC NULLS LAST, v.video_id LIMIT %s",
+        (PLATFORM_DOUYIN, owner_id, [*_INDUSTRY_TERMS, *_OLD_HOUSE_TERMS], limit + 1),
+    ).fetchall()
+    facts = []
+    for row in rows[:limit]:
+        # 现有库未采集规范作者标识和播放口径，不能用昵称或扩展字段反推。
+        video = ViralVideo(
+            platform=row["platform"],
+            video_id=row["video_id"],
+            category="",
+            title=row["title"] or "",
+            author=row["author"] or "",
+            author_avatar=None,
+            verified=False,
+            cover_url=None,
+            duration_ms=row["duration_ms"],
+            likes=row["likes"],
+            comments=row["comments"],
+            shares=row["shares"],
+            collects=row["collects"],
+            published_at=row["published_at"],
+            published_display=None,
+            like_display=None,
+            tags=_pool_tags(row["tags_json"]),
+        )
+        source = CaptureSource.PUBLIC_POOL if row["public_pool"] else CaptureSource.PRIVATE_POOL
+        facts.append(_capture(video, source=source, as_of=captured_at))
+    return tuple(facts), len(rows) > limit
+
+
+def collect_benchmark_inputs(
+    conn: BusinessConnection,
+    *,
+    scope: BenchmarkScope,
+    profile: Mapping[ProfileField, Label[str]],
+    content_mix: ContentMix,
+    external_search_allowed: bool,
+    config: BenchmarkConfig = BenchmarkConfig(),
+    now: datetime | None = None,
+    own_video_ids: Collection[str] = (),
+) -> BenchmarkCollection:
+    """采集层从平台传输和授权池读取，筛选、报告和公开请求均不负责构造这些事实。"""
+    captured_at = now if now is not None else datetime.now(UTC)
+    if captured_at.utcoffset() is None:
+        raise ValueError("同行采集时间必须带时区。")
+    captured_at = captured_at.astimezone(UTC)
+    plan = build_benchmark_queries(
+        profile, content_mix, keyword_limit=config.keyword_limit, own_video_ids=own_video_ids
+    )
+    search_status: Literal["disabled", "no_keywords", "unavailable", "partial", "available"]
+    search_reason = None
+    client: ViralSourceClient | None = None
+    if not external_search_allowed or account_diagnosis_disabled():
+        search_status, search_reason = "disabled", "search_disabled"
+    elif not plan.keywords:
+        search_status, search_reason = "no_keywords", "profile_keywords_unavailable"
+    elif not config.search_request_limit:
+        search_status, search_reason = "disabled", "search_budget_exhausted"
+    else:
+        search_status = "unavailable"
+        try:
+            client = account_diagnosis_client_from_settings(conn)
+        except ViralSourceUnavailable:
+            search_reason = "source_configuration_unavailable"
+
+    works: list[CapturedWork] = []
+    attempts: list[SearchAttempt] = []
+    if client is not None:
+        for index, keyword in enumerate(plan.keywords):
+            if index >= config.search_request_limit:
+                attempts.append(SearchAttempt(keyword, "skipped", 0, "search_budget_exhausted"))
+                continue
+            try:
+                page = client.douyin_search_page(
+                    keyword=keyword,
+                    publish_time=DOUYIN_PUBLISH_TIME["half_year"],
+                    include_diagnosis_facts=True,
+                )
+            except TimeoutError:
+                attempts.append(SearchAttempt(keyword, "failed", 0, "search_timeout"))
+            except ViralSourceError:
+                attempts.append(SearchAttempt(keyword, "failed", 0, "search_request_failed"))
+            else:
+                attempts.append(
+                    SearchAttempt(
+                        keyword, "succeeded", len(page.videos), more_available=page.has_more
+                    )
+                )
+                works.extend(
+                    _capture(video, source=CaptureSource.SEARCH, as_of=captured_at, keyword=keyword)
+                    for video in page.videos
+                )
+        statuses = {attempt.status for attempt in attempts}
+        if statuses == {"succeeded"}:
+            search_status = "available"
+        elif "succeeded" in statuses:
+            search_status, search_reason = "partial", "search_incomplete"
+        else:
+            search_reason = "search_requests_failed"
+
+    pool, truncated = (
+        _read_pool(
+            conn, owner_id=scope.owner_id, captured_at=captured_at, limit=config.pool_scan_limit
+        )
+        if plan.keywords
+        else ((), False)
+    )
+    return BenchmarkCollection(
+        scope=scope,
+        captured_at=captured_at,
+        plan=plan,
+        config=config,
+        works=(*works, *pool),
+        search_status=search_status,
+        search_reason=search_reason,
+        search_attempts=tuple(attempts),
+        pool_status="read" if pool else "empty" if plan.keywords else "no_keywords",
+        pool_scan_truncated=truncated,
+    )
+
+
+@dataclass(frozen=True)
+class BenchmarkCandidate:
+    canonical_video_id: str
+    canonical_account_id: str | None
+    primary_ref: str
+    evidence_refs: tuple[str, ...]
+    sources: tuple[CaptureSource, ...]
+    hit_keywords: tuple[str, ...]
+    business_terms: tuple[str, ...]
+    matched_topics: tuple[Topic, ...]
+    region_mentioned: str | None
+    comparability_gaps: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RejectedObservation:
+    evidence_ref: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class BenchmarkAccount:
+    canonical_account_id: str
+    work_ids: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    follower_count: int | None
+    follower_evidence_ref: str | None
+    size_band: Literal["partner", "growth", "other", "unknown"]
+
+
+@dataclass(frozen=True)
+class BenchmarkShortlist:
+    candidates: tuple[BenchmarkCandidate, ...]
+    accounts: tuple[BenchmarkAccount, ...]
+    rejections: tuple[RejectedObservation, ...]
+    source_mode: Literal["external_only", "library_only", "combined", "none"]
+    works_target: int
+    accounts_target: int
+    missing_reasons: tuple[str, ...]
+
+    @property
+    def works_found(self) -> int:
+        return len(self.candidates)
+
+    @property
+    def accounts_found(self) -> int:
+        return len(self.accounts)
+
+
+def _match(work: CapturedWork, collection: BenchmarkCollection) -> BenchmarkCandidate | str:
+    video_id = work.canonical_video_id
+    plan = collection.plan
+    if work.platform != PLATFORM_DOUYIN:
+        return "different_platform"
+    if video_id is None:
+        return "invalid_video_id"
+    if (
+        work.canonical_account_id == collection.scope.target_account_id
+        or video_id in plan.own_video_ids
+    ):
+        return "own_work"
+    text = " ".join((work.title, *work.tags))
+    if is_irrelevant_viral_video(text) or any(term in text for term in _IRRELEVANT_TERMS):
+        return "irrelevant_content"
+    anchors: tuple[str, ...] = _INDUSTRY_TERMS
+    if plan.business in (None, "renovation"):
+        anchors = (*anchors, *_OLD_HOUSE_TERMS)
+    industry_terms = tuple(term for term in anchors if term in text)
+    business_terms = (
+        tuple(term for term in _BUSINESS[plan.business][1] if term in text) if plan.business else ()
+    )
+    if not industry_terms or (plan.business and not business_terms):
+        return "unrelated_business"
+    if work.published_at is None:
+        return "unknown_publish_time"
+    age = collection.captured_at - work.published_at
+    if age < timedelta(0):
+        return "future_publish_time"
+    if age > timedelta(days=collection.config.activity_days):
+        return "inactive_work"
+    if all(
+        value is None
+        for value in (work.likes, work.comments, work.collects, work.shares, work.play_count)
+    ):
+        return "no_comparable_metrics"
+
+    observed = classify_work(
+        ProfileWork(
+            video_id,
+            work.published_at,
+            (WorkObservation("caption", work.evidence_ref, caption=text),),
+        )
+    )
+    observed_topics = frozenset(label.value for label in observed.topics)
+    hit_keywords = (
+        (work.keyword,)
+        if work.keyword
+        else tuple(
+            keyword for keyword in plan.keywords if all(term in text for term in keyword.split())
+        )
+        or industry_terms
+    )
+    gaps = ["content_format_unverified"]
+    if work.canonical_account_id is None:
+        gaps.append("unknown_account_id")
+    if work.follower_count is None:
+        gaps.append("unknown_follower_count")
+    if None in (work.likes, work.comments, work.collects, work.shares):
+        gaps.append("incomplete_public_interactions")
+    return BenchmarkCandidate(
+        video_id,
+        work.canonical_account_id,
+        work.evidence_ref,
+        (work.evidence_ref,),
+        (work.source,),
+        hit_keywords,
+        business_terms or industry_terms,
+        tuple(topic for topic in plan.topics if topic in observed_topics),
+        plan.region if plan.region and plan.region in text else None,
+        tuple(gaps),
+    )
+
+
+def _size_band(
+    follower_count: int | None, target_follower_count: int | None
+) -> Literal["partner", "growth", "other", "unknown"]:
+    if follower_count is None or not target_follower_count or target_follower_count < 0:
+        return "unknown"
+    if target_follower_count <= follower_count <= 3 * target_follower_count:
+        return "partner"
+    if 5 * target_follower_count <= follower_count <= 10 * target_follower_count:
+        return "growth"
+    return "other"
+
+
+def screen_benchmark_candidates(
+    collection: BenchmarkCollection, *, target_follower_count: int | None = None
+) -> BenchmarkShortlist:
+    """结构化粗筛按业务依据和多样性取样，热度与媒体精筛由后续阶段负责。"""
+    groups: dict[str, list[BenchmarkCandidate]] = defaultdict(list)
+    observed_accounts: dict[str, set[str]] = defaultdict(set)
+    rejections: list[RejectedObservation] = []
+    facts = {fact.evidence_ref: fact for fact in collection.works}
+    for work in collection.works:
+        match = _match(work, collection)
+        if (
+            work.platform == PLATFORM_DOUYIN
+            and work.canonical_video_id
+            and work.canonical_account_id
+        ):
+            observed_accounts[work.canonical_video_id].add(work.canonical_account_id)
+        if isinstance(match, str):
+            rejections.append(RejectedObservation(work.evidence_ref, match))
+        else:
+            groups[match.canonical_video_id].append(match)
+
+    def priority(item: BenchmarkCandidate) -> tuple[int, bool, int, int, int, bool, datetime, str]:
+        fact = facts[item.primary_ref]
+        size_band = _size_band(fact.follower_count, target_follower_count)
+        return (
+            len(item.matched_topics),
+            item.region_mentioned is not None,
+            len(item.business_terms),
+            {"partner": 2, "growth": 1, "other": 0, "unknown": 0}[size_band],
+            -len(item.comparability_gaps),
+            fact.source == CaptureSource.SEARCH,
+            fact.published_at or collection.captured_at,
+            item.canonical_video_id,
+        )
+
+    unique = []
+    for video_id, group in groups.items():
+        if len(observed_accounts[video_id]) > 1:
+            rejections.extend(
+                RejectedObservation(item.primary_ref, "conflicting_account_id") for item in group
+            )
+            continue
+        ordered = sorted(group, key=priority, reverse=True)
+        primary = next((item for item in ordered if item.canonical_account_id), ordered[0])
+        # 无法确认作者的副本不能作为已确认账号的证据引用。
+        same_identity = [
+            item for item in ordered if item.canonical_account_id == primary.canonical_account_id
+        ]
+        unique.append(
+            replace(
+                primary,
+                evidence_refs=tuple(item.primary_ref for item in same_identity),
+                sources=tuple(
+                    dict.fromkeys(source for item in same_identity for source in item.sources)
+                ),
+                hit_keywords=tuple(
+                    dict.fromkeys(word for item in same_identity for word in item.hit_keywords)
+                ),
+            )
+        )
+        rejections.extend(
+            RejectedObservation(item.primary_ref, "duplicate_work")
+            for item in ordered
+            if item != primary
+        )
+
+    by_account: dict[tuple[bool, str], list[BenchmarkCandidate]] = defaultdict(list)
+    for item in sorted(unique, key=priority, reverse=True):
+        by_account[
+            item.canonical_account_id is None, item.canonical_account_id or item.canonical_video_id
+        ].append(item)
+    candidates: list[BenchmarkCandidate] = []
+    diverse_groups = sorted(by_account, key=lambda key: key[0])
+    for rank in range(max(map(len, by_account.values()), default=0)):
+        for key in diverse_groups:
+            account_works = by_account[key]
+            if rank >= len(account_works):
+                continue
+            item = account_works[rank]
+            if rank >= collection.config.works_per_account:
+                rejections.append(RejectedObservation(item.primary_ref, "account_work_limit"))
+            elif len(candidates) >= collection.config.candidate_limit:
+                rejections.append(RejectedObservation(item.primary_ref, "candidate_limit"))
+            else:
+                candidates.append(item)
+
+    account_candidates: dict[str, list[BenchmarkCandidate]] = defaultdict(list)
+    for item in candidates:
+        if item.canonical_account_id is not None:
+            account_candidates[item.canonical_account_id].append(item)
+    accounts = []
+    for account_id, items in account_candidates.items():
+        refs = tuple(ref for item in items for ref in item.evidence_refs)
+        follower_fact = next(
+            (facts[ref] for ref in refs if facts[ref].follower_count is not None), None
+        )
+        followers = follower_fact.follower_count if follower_fact else None
+        accounts.append(
+            BenchmarkAccount(
+                account_id,
+                tuple(item.canonical_video_id for item in items),
+                refs,
+                followers,
+                follower_fact.evidence_ref if follower_fact else None,
+                _size_band(followers, target_follower_count),
+            )
+        )
+
+    sources = {source for item in candidates for source in item.sources}
+    source_mode: Literal["external_only", "library_only", "combined", "none"] = "none"
+    if sources:
+        if CaptureSource.SEARCH not in sources:
+            source_mode = "library_only"
+        else:
+            source_mode = "external_only" if len(sources) == 1 else "combined"
+    reasons = []
+    if collection.search_reason:
+        reasons.append(collection.search_reason)
+    if collection.search_status in ("partial", "available") and CaptureSource.SEARCH not in sources:
+        reasons.append("no_eligible_external_works")
+    if collection.pool_scan_truncated:
+        reasons.append("library_scan_limited")
+    if collection.pool_status != "no_keywords" and not (sources - {CaptureSource.SEARCH}):
+        reasons.append("no_eligible_library_works")
+    if len(candidates) < collection.config.candidate_limit:
+        reasons.append("insufficient_eligible_works")
+    if len(accounts) < collection.config.account_target:
+        reasons.append("insufficient_identified_accounts")
+    if any(item.canonical_account_id is None for item in candidates):
+        reasons.append("candidate_accounts_unverified")
+    return BenchmarkShortlist(
+        tuple(candidates),
+        tuple(accounts),
+        tuple(rejections),
+        source_mode,
+        collection.config.candidate_limit,
+        collection.config.account_target,
+        tuple(reasons),
+    )
+
+
+@dataclass(frozen=True)
+class BenchmarkDiscovery:
+    collection: BenchmarkCollection
+    shortlist: BenchmarkShortlist
+
+
+def discover_benchmarks(
+    conn: BusinessConnection,
+    *,
+    scope: BenchmarkScope,
+    profile: Mapping[ProfileField, Label[str]],
+    content_mix: ContentMix,
+    external_search_allowed: bool,
+    config: BenchmarkConfig = BenchmarkConfig(),
+    now: datetime | None = None,
+    own_video_ids: Collection[str] = (),
+    target_follower_count: int | None = None,
+) -> BenchmarkDiscovery:
+    collection = collect_benchmark_inputs(
+        conn,
+        scope=scope,
+        profile=profile,
+        content_mix=content_mix,
+        external_search_allowed=external_search_allowed,
+        config=config,
+        now=now,
+        own_video_ids=own_video_ids,
+    )
+    return BenchmarkDiscovery(
+        collection,
+        screen_benchmark_candidates(collection, target_follower_count=target_follower_count),
+    )
+
+
+def compare_benchmark_works(
+    discovery: BenchmarkDiscovery,
+    *,
+    verified_formats: Mapping[WorkId, WorkFormat],
+    window_days: Literal[30, 90] = 30,
+) -> PeerComparison:
+    """仅使用已采集候选及同一 WorkId 的证据确认形式，直接保留 AD-05 的分桶和缺口。"""
+    facts = {fact.evidence_ref: fact for fact in discovery.collection.works}
+    works = []
+    for item in discovery.shortlist.candidates:
+        if item.canonical_account_id is None:
+            continue
+        fact = facts.get(item.primary_ref)
+        work_id = WorkId(PLATFORM_DOUYIN, item.canonical_account_id, item.canonical_video_id)
+        if fact is None or (fact.platform, fact.canonical_account_id, fact.canonical_video_id) != (
+            work_id.platform,
+            work_id.canonical_account_id,
+            work_id.canonical_video_id,
+        ):
+            raise ValueError("同行候选缺少匹配的采集证据。")
+        works.append(
+            RelativeWork(
+                id=work_id,
+                published_at=fact.published_at,
+                content_form=verified_formats.get(work_id),
+                follower_count=fact.follower_count,
+                digg_count=fact.likes,
+                comment_count=fact.comments,
+                collect_count=fact.collects,
+                share_count=fact.shares,
+                play_count=fact.play_count,
+                play_definition=fact.play_definition,
+            )
+        )
+    return compare_peer_works(
+        works, as_of=discovery.collection.captured_at, window_days=window_days
+    )

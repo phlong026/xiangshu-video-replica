@@ -519,6 +519,15 @@ def _optional_count(value: Any) -> int | None:
     return parsed if parsed is not None and parsed >= 0 else None
 
 
+def _exact_douyin_count(value: Any) -> int | None:
+    # 诊断比较需要实测整数，展示用的「万+」无法还原原始计数。
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and len(value) <= 20 and value.isascii() and value.isdecimal():
+        return int(value)
+    return None
+
+
 def _first_url(block: Mapping[str, Any] | None) -> str | None:
     if not isinstance(block, Mapping):
         return None
@@ -592,10 +601,12 @@ def _wechat_nonce(item: Mapping[str, Any]) -> str | None:
     return None
 
 
-def normalize_douyin_aweme(aweme: Mapping[str, Any], category: str) -> ViralVideo | None:
+def normalize_douyin_aweme(
+    aweme: Mapping[str, Any], category: str, *, include_diagnosis_facts: bool = False
+) -> ViralVideo | None:
     """把抖音综合搜索的 aweme_info 规范化为平台无关 DTO."""
     video_id = str(aweme.get("aweme_id") or "").strip()
-    if not video_id:
+    if not video_id and not include_diagnosis_facts:
         return None
     video_block = aweme.get("video")
     if not isinstance(video_block, Mapping):
@@ -628,6 +639,19 @@ def normalize_douyin_aweme(aweme: Mapping[str, Any], category: str) -> ViralVide
     play_url_block = music_block.get("play_url")
     audio_url = _first_url(play_url_block if isinstance(play_url_block, Mapping) else None)
     duration_ms = duration if isinstance(duration, int) else 0
+    read_count = _exact_douyin_count if include_diagnosis_facts else _optional_count
+    native = {
+        "aweme_id": video_id,
+        "source_description": str(aweme.get("desc") or "").strip(),
+        "_playback_version": 1,
+    }
+    if include_diagnosis_facts:
+        # 诊断按稳定账号归并且区分指标口径，爆款搜索和落库沿用原有字段。
+        native.update(
+            _douyin_author_sec_uid=_as_text(author_block.get("sec_uid")),
+            _douyin_author_follower_count=read_count(author_block.get("follower_count")),
+            _douyin_play_count=read_count(stats.get("play_count")),
+        )
     return ViralVideo(
         platform=PLATFORM_DOUYIN,
         video_id=video_id,
@@ -638,21 +662,17 @@ def normalize_douyin_aweme(aweme: Mapping[str, Any], category: str) -> ViralVide
         verified=bool(author_block.get("is_verified")),
         cover_url=pick_douyin_cover(video_block),
         duration_ms=max(duration_ms, 0),
-        likes=_optional_count(stats.get("digg_count")),
-        comments=_optional_count(stats.get("comment_count")),
-        shares=_optional_count(stats.get("share_count")),
-        collects=_optional_count(stats.get("collect_count")),
-        published_at=_optional_count(aweme.get("create_time")),
+        likes=read_count(stats.get("digg_count")),
+        comments=read_count(stats.get("comment_count")),
+        shares=read_count(stats.get("share_count")),
+        collects=read_count(stats.get("collect_count")),
+        published_at=read_count(aweme.get("create_time")),
         published_display=None,
         like_display=None,
         tags=tags,
         play_url=pick_douyin_play_url(video_block),
         audio_url=audio_url,
-        native={
-            "aweme_id": video_id,
-            "source_description": str(aweme.get("desc") or "").strip(),
-            "_playback_version": 1,
-        },
+        native=native,
     )
 
 
@@ -1107,6 +1127,7 @@ class ViralSourceClient:
         sort_type: str = "1",
         publish_time: str = "7",
         cursor: str | None = None,
+        include_diagnosis_facts: bool = False,
     ) -> DouyinSearchPage:
         """一次综合搜索 = 一页；翻页传回上一页响应派生的不透明游标."""
         payload: dict[str, Any] = {
@@ -1124,14 +1145,20 @@ class ViralSourceClient:
             if page_state["backtrace"]:
                 payload["backtrace"] = page_state["backtrace"]
         data = self._request(self._transport, DOUYIN_GENERAL_SEARCH_PATH, payload)
+        if include_diagnosis_facts and not isinstance(data.get("business_data"), list):
+            raise ViralSourceError("同行搜索返回的数据结构不可识别。")
         next_cursor, has_more = _douyin_next_page_state(data)
         return DouyinSearchPage(
-            videos=self._douyin_videos_from_data(data, category),
+            videos=self._douyin_videos_from_data(
+                data, category, include_diagnosis_facts=include_diagnosis_facts
+            ),
             cursor=next_cursor,
             has_more=has_more,
         )
 
-    def _douyin_videos_from_data(self, data: Mapping[str, Any], category: str) -> list[ViralVideo]:
+    def _douyin_videos_from_data(
+        self, data: Mapping[str, Any], category: str, *, include_diagnosis_facts: bool = False
+    ) -> list[ViralVideo]:
         """把综合搜索响应的 ``business_data`` 卡片解析成 DTO（搜索与刷新共用）."""
         cards = data.get("business_data")
         videos: list[ViralVideo] = []
@@ -1145,8 +1172,12 @@ class ViralSourceClient:
                 aweme = card_data.get("aweme_info")
                 if not isinstance(aweme, Mapping):
                     continue
-                normalized = normalize_douyin_aweme(aweme, category)
-                if normalized and not is_irrelevant_viral_video(normalized.title):
+                normalized = normalize_douyin_aweme(
+                    aweme, category, include_diagnosis_facts=include_diagnosis_facts
+                )
+                if normalized and (
+                    include_diagnosis_facts or not is_irrelevant_viral_video(normalized.title)
+                ):
                     videos.append(normalized)
         return videos
 
