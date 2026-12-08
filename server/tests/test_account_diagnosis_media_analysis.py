@@ -194,15 +194,14 @@ def _profile(name: str, *observations: tuple[WorkFormat, WorkSource]) -> Profile
 
 
 def _model(request: ModelMedia) -> dict[str, object]:
-    frames = [row for row in request.evidence if row.kind in {"frame", "image"}]
+    visual = next(
+        (row for row in request.candidates if row.aspect == "scene" and row.kind == "observed"),
+        None,
+    )
     return {
         "confidence": "high",
         "conflict": False,
-        "findings": [
-            {"aspect": "visual_hook", "text": "观察到画面切换。", "refs": [frames[0].evidence_id]}
-        ]
-        if frames
-        else [],
+        "findings": [visual.model_dump(exclude={"kind"})] if visual else [],
     }
 
 
@@ -761,16 +760,16 @@ def test_multimodal_gateway_payload_and_request_count(
             first = json.loads(content[1]["text"])
             assert "canonicalVideoId" not in first
             assert content[2]["image_url"]["url"].startswith("data:image/png;base64,")
+            choice = next(
+                row
+                for row in json.loads(content[-1]["text"])["candidates"]
+                if row["text"] == "开场有一张彩色画面。"
+            )
+            assert choice["refs"] == [first["ref"]]
             reply = {
                 "confidence": "high",
                 "conflict": False,
-                "findings": [
-                    {
-                        "aspect": "scene",
-                        "text": "开场有一张彩色画面。",
-                        "refs": [first["ref"]],
-                    }
-                ],
+                "findings": [choice],
             }
             return json.dumps(
                 {"choices": [{"message": {"content": json.dumps(reply)}}]}
@@ -840,7 +839,7 @@ def test_original_cover_is_independent_and_cannot_be_replaced_by_opening_frame(
             "confidence": "medium",
             "conflict": False,
             "findings": [
-                {"aspect": "title", "text": "标题提出案例预告。", "refs": [row.evidence_id]}
+                {"aspect": "title", "text": '标题文字："案例预告"', "refs": [row.evidence_id]}
                 for row in request.evidence
                 if row.kind == "title"
             ]
@@ -929,24 +928,24 @@ def test_unknown_mixed_confidence_is_reviewed_once(
     assert ("OWN_MEDIA_LOW_CONFIDENCE" in result.missing_reasons) is not recovers
 
 
+@pytest.mark.parametrize("claim", [None, "real_case"])
 @pytest.mark.parametrize(
-    ("provenance", "illustrative", "expected"),
+    "text",
     [
-        ("unknown", True, False),
-        ("verified_completed_case", True, False),
-        ("real_footage", False, False),
-        ("verified_completed_case", False, True),
+        "这是真实竣工案例，并非效果图或 AI 示意。",
+        "这套住宅已经交付业主入住，画面为现场摄录。",
+        "视频记录了业主入住后的现场，这套房不是电脑渲染的。",
+        "建好后家人搬进来才录下这一段，镜头对着的就是那栋楼。",
+        "画面左侧出现红色色块。那是业主住进去后的样子。",
     ],
 )
-def test_untagged_completion_claim_requires_independent_verified_source(
+def test_media_observations_do_not_accept_untethered_wording(
     storage: LocalStorageAdapter,
     videos: dict[str, bytes],
-    provenance: MediaProvenance,
-    illustrative: bool,
-    expected: bool,
+    claim: Literal["real_case"] | None,
+    text: str,
 ) -> None:
-    media = replace(_media(storage, "case", videos["silent"]), provenance=provenance)
-    profile = _profile("case", (WorkFormat.AI_VISUAL, "media_provenance")) if illustrative else None
+    media = replace(_media(storage, "case", videos["silent"]), provenance="ai")
 
     def model(request: ModelMedia) -> object:
         frame = next(row for row in request.evidence if row.kind == "frame")
@@ -954,12 +953,7 @@ def test_untagged_completion_claim_requires_independent_verified_source(
             "confidence": "high",
             "conflict": False,
             "findings": [
-                {
-                    "aspect": "scene",
-                    "text": "这是真实竣工案例，并非效果图或 AI 示意。",
-                    "refs": [frame.evidence_id],
-                },
-                {"aspect": "scene", "text": "画面展示外立面的颜色。", "refs": [frame.evidence_id]},
+                {"aspect": "scene", "text": text, "refs": [frame.evidence_id], "claim": claim}
             ],
         }
 
@@ -969,11 +963,246 @@ def test_untagged_completion_claim_requires_independent_verified_source(
         media=media,
         storage=storage,
         model=model,
-        profile=profile,
     )
-    assert any("竣工" in row.text for row in result.findings) is expected
-    assert any("外立面" in row.text for row in result.findings)
-    assert ("OWN_MEDIA_UNVERIFIED_CLAIM" in result.missing_reasons) is not expected
+    assert not result.findings
+    assert "OWN_MEDIA_UNVERIFIED_CLAIM" in result.missing_reasons
+    assert any(
+        row.kind == "provenance" and row.original_sha256 == media.sha256 for row in result.evidence
+    )
+
+
+def _submitted(*rows: dict[str, object]) -> dict[str, object]:
+    return {"confidence": "high", "conflict": False, "findings": list(rows)}
+
+
+@pytest.mark.parametrize("provenance", ["ai", "unknown", "real_footage"])
+def test_provenance_note_and_visible_observation_require_their_own_support(
+    storage: LocalStorageAdapter,
+    videos: dict[str, bytes],
+    provenance: MediaProvenance,
+) -> None:
+    media = replace(_media(storage, "case", videos["silent"]), provenance=provenance)
+    source_note = "这里是 AI 示意，并非实拍。"
+
+    def model(request: ModelMedia) -> object:
+        frame = next(row for row in request.evidence if "opening" in row.covered_fields)
+        source_ref = next(
+            (row.evidence_id for row in request.evidence if row.kind == "provenance"), None
+        )
+        refs = [frame.evidence_id, source_ref] if source_ref else [frame.evidence_id]
+        return _submitted(
+            {"aspect": "scene", "text": source_note, "refs": refs},
+            {"aspect": "scene", "text": "开场画面左侧出现红色色块。", "refs": [frame.evidence_id]},
+            {"aspect": "scene", "text": "电脑模拟的房子，镜头一次都没有去现场。", "refs": refs},
+            {"aspect": "scene", "text": "开场画面右侧出现绿色色块。", "refs": [frame.evidence_id]},
+        )
+
+    result = analyze_work(media.work_id, scope=SCOPE, media=media, storage=storage, model=model)
+    assert [row.kind for row in result.findings] == (
+        ["confirmed", "observed"] if provenance == "ai" else ["observed"]
+    )
+    assert result.findings[-1].text == "开场画面左侧出现红色色块。"
+    assert "OWN_MEDIA_UNVERIFIED_CLAIM" in result.missing_reasons
+    if provenance == "ai":
+        note = result.findings[0]
+        assert note.text == source_note
+        cited = {row.kind: row for row in result.evidence if row.evidence_id in note.refs}
+        assert set(cited) == {"frame", "provenance"}
+        assert cited["frame"].time_ms == 0
+        assert cited["frame"].original_sha256 == cited["provenance"].original_sha256 == media.sha256
+        assert cited["provenance"].covered_fields == ("mediaProvenance", "ai")
+
+
+def _fact(media: AuthorizedMedia, fact: str, *, confirmed: bool = True) -> Evidence:
+    return Evidence(
+        f"fixture-record:{media.work_id.canonical_video_id}:{fact}:{confirmed}",
+        media.scope,
+        media.work_id,
+        "media_fact",
+        "authorized",
+        NOW,
+        (fact,),
+        original_sha256=media.sha256,
+        fact_confirmed=confirmed,
+    )
+
+
+@pytest.mark.parametrize("fact", ["completion", "handover", "occupancy", "on_site_recording"])
+def test_real_history_uses_exact_independent_record_not_other_facts(
+    storage: LocalStorageAdapter, videos: dict[str, bytes], fact: str
+) -> None:
+    media = replace(
+        _media(storage, "record", videos["silent"]), provenance="verified_completed_case"
+    )
+    record = _fact(media, fact)
+
+    def model(request: ModelMedia) -> object:
+        completion_candidates = [
+            row.model_dump(exclude={"kind"})
+            for row in request.candidates
+            if row.claim == "real_case"
+        ]
+        first_frame = next(row for row in request.evidence if row.kind == "frame")
+        return _submitted(
+            *completion_candidates,
+            {
+                "text": "交房手续办完后全家住了半年，这是当时在工地录的。",
+                "aspect": "scene",
+                "refs": [first_frame.evidence_id, record.evidence_id],
+                "claim": "real_case",
+            },
+        )
+
+    result = analyze_work(
+        media.work_id,
+        scope=SCOPE,
+        media=replace(media, supporting_evidence=(record,)),
+        storage=storage,
+        model=model,
+    )
+    assert len(result.findings) == 1
+    actual = result.findings[0]
+    assert actual.kind == "confirmed" and record.evidence_id in actual.refs
+    assert (
+        actual.text
+        == {
+            "completion": "独立记录证实素材对应的项目已竣工。",
+            "handover": "独立记录证实素材对应的项目已交付。",
+            "occupancy": "独立记录证实素材对应的住户已入住。",
+            "on_site_recording": "独立记录证实这段素材为项目现场摄录。",
+        }[fact]
+    )
+    assert "OWN_MEDIA_UNVERIFIED_CLAIM" in result.missing_reasons
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "unbound",
+        "wrong_scope",
+        "wrong_work",
+        "wrong_sha",
+        "contradictory",
+        "same_ref",
+        "source_conflict",
+    ],
+)
+def test_historical_records_cannot_cross_sources_or_hide_a_conflict(
+    storage: LocalStorageAdapter, videos: dict[str, bytes], variant: str
+) -> None:
+    media = replace(_media(storage, "real", videos["silent"]), provenance="real_footage")
+    record = _fact(media, "occupancy")
+    records = {
+        "unbound": (),
+        "wrong_scope": (replace(record, scope=replace(SCOPE, report_id="different")),),
+        "wrong_work": (replace(record, work_id=_id("different")),),
+        "wrong_sha": (replace(record, original_sha256="0" * 64),),
+        "contradictory": (record, _fact(media, "occupancy", confirmed=False)),
+        "same_ref": (
+            record,
+            replace(record, fact_confirmed=False),
+            replace(record, evidence_id="second-record"),
+        ),
+        "source_conflict": (record,),
+    }[variant]
+
+    def model(request: ModelMedia) -> object:
+        frame = next(row for row in request.evidence if row.kind == "frame")
+        return _submitted(
+            *[row.model_dump(exclude={"kind"}) for row in request.candidates if row.claim],
+            {
+                "text": "独立记录证实素材对应的住户已入住。",
+                "aspect": "scene",
+                "refs": [frame.evidence_id],
+            },
+        )
+
+    result = analyze_work(
+        media.work_id,
+        scope=SCOPE,
+        media=replace(media, supporting_evidence=records),
+        storage=storage,
+        model=model,
+        profile=_profile("real", (WorkFormat.AI_VISUAL, "media_provenance"))
+        if variant == "source_conflict"
+        else None,
+    )
+    assert not result.findings
+    assert "OWN_MEDIA_UNVERIFIED_CLAIM" in result.missing_reasons
+    if variant in {"contradictory", "same_ref"}:
+        assert "OWN_MEDIA_SUPPORT_CONFLICT" in result.missing_reasons
+    if variant == "source_conflict":
+        assert "OWN_MEDIA_PROVENANCE_CONFLICT" in result.missing_reasons
+        assert next(row for row in result.evidence if row.kind == "provenance").status == "partial"
+
+
+def test_own_report_retains_asr_attribution_without_publishing_it_as_observed(
+    storage: LocalStorageAdapter,
+    playback_samples: tuple[
+        list[RelativeWork], dict[WorkId, AuthorizedMedia], list[PerformanceObservation]
+    ],
+) -> None:
+    works, media, observations = playback_samples
+    subject = works[0].id
+    real_media = replace(media[subject], provenance="real_footage")
+    media = {
+        **media,
+        subject: replace(real_media, supporting_evidence=(_fact(real_media, "completion"),)),
+    }
+    speaker = "这套住宅已经交付业主入住，画面为现场摄录。"
+
+    def model(request: ModelMedia) -> object:
+        verified = [
+            candidate
+            for candidate in request.candidates
+            if candidate.claim == "real_case" or candidate.kind == "unknown"
+        ]
+        voice = next(row for row in request.evidence if row.kind == "asr")
+        frame = next(row for row in request.evidence if row.kind == "frame")
+        return _submitted(
+            *[row.model_dump(exclude={"kind"}) for row in verified],
+            {"aspect": "oral_hook", "text": speaker, "refs": [voice.evidence_id]},
+            {
+                "aspect": "oral_hook",
+                "text": speaker,
+                "refs": [voice.evidence_id],
+                "claim": "real_case",
+            },
+            {"aspect": "scene", "text": "观察素材的开场构图。", "refs": [frame.evidence_id]},
+        )
+
+    stage = analyze_own_works(
+        works,
+        scope=SCOPE,
+        as_of=NOW,
+        storage=storage,
+        media_by_work=media,
+        metric_observations=observations,
+        model=model,
+        transcribe=lambda _audio, duration: TranscriptResult(speaker, duration, "zh"),
+    )
+    report = stage.report_fragment()
+    comparison = report["ownComparison"]["data"]
+    assert report["coverage"] == {"ownAnalyzed": 4, "ownTarget": 6}
+    assert {"OWN_MEDIA_UNVERIFIED_CLAIM", "OWN_MEDIA_CLAIM_REQUIRES_VERIFICATION"} <= set(
+        report["missingReasons"]
+    )
+    report_evidence = {row["evidenceId"]: row for row in report["evidence"]}
+    for work in [*comparison["high"], *comparison["low"]]:
+        findings = work["findings"]
+        assert all(row["text"] != speaker for row in findings)
+        quoted = [row for row in findings if row["text"].startswith("口播声称（内容待核）")]
+        assert quoted and all(row["kind"] == "unknown" and speaker in row["text"] for row in quoted)
+        for row in quoted:
+            assert all(
+                report_evidence[ref]["coveredFields"] == ("transcript",)
+                for ref in row["evidenceRefs"]
+            )
+        confirmed = [row for row in findings if row["kind"] == "confirmed"]
+        if work["canonicalVideoId"] == subject.canonical_video_id:
+            assert [row["text"] for row in confirmed] == ["独立记录证实素材对应的项目已竣工。"]
+        else:
+            assert not confirmed
 
 
 def test_default_second_audio_track_never_changes_diagnosis_time_axis(
