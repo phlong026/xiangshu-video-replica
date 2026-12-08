@@ -102,6 +102,7 @@ class DiagnosisReportSnapshot:
 @dataclass(frozen=True)
 class DiagnosisLease:
     task_id: str
+    report_id: str
     token: str
     worker_id: str
     target: AccountTarget
@@ -934,6 +935,7 @@ def acquire_task(
     )
     return DiagnosisLease(
         row["id"],
+        row["report_id"],
         token,
         worker_id,
         target,

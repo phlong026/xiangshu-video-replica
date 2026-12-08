@@ -33,7 +33,7 @@ from app.account_diagnosis_job import (
     publish_basic_report,
     record_phase,
 )
-from app.account_diagnosis_scoring import diagnose, report_to_dict
+from app.account_diagnosis_scoring import DiagnosisSnapshot, diagnose, report_to_dict
 from app.billing_meter import diagnosis_billing_context
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context
@@ -107,13 +107,13 @@ def _fetch_page(client: ViralSourceClient, canonical: str, cursor: int) -> dict[
     return asdict(page)
 
 
-def _basic_document(
+def _collect_basic_snapshot(
     connection: Connection,
     lease: DiagnosisLease,
     client: ViralSourceClient,
     profile: DouyinUserProfile,
     collected_at: datetime,
-) -> dict[str, Any]:
+) -> DiagnosisSnapshot:
     unique_posts: dict[str, DouyinUserPost] = {}
     cursor = 0
     for index in range(POSTS_MAX_PAGES):
@@ -168,8 +168,15 @@ def _basic_document(
             # 可选的增强调用保留收据，缺少增强时仍交付基础评分。
             pass
     posts = _merge_xingtu_metrics(list(unique_posts.values()), metrics)
-    score = diagnose(_snapshot(profile, posts, collected_at=collected_at))
-    return {
+    return _snapshot(profile, posts, collected_at=collected_at)
+
+
+def prepare_basic_payload(
+    snapshot: DiagnosisSnapshot, *, lease: DiagnosisLease, canonical_account_id: str
+) -> ReportPayload:
+    """使用真实采集结果准备报告。证据适配应以此快照而非报告 JSON 为来源。"""
+    score = diagnose(snapshot)
+    document = {
         "schemaVersion": 2,
         "configVersion": lease.config_version,
         "dataLevel": score.data_level,
@@ -177,13 +184,14 @@ def _basic_document(
         "missingReasons": [_DEEP_PENDING],
         "account": {
             "platform": "douyin",
-            "canonicalAccountId": profile.sec_user_id,
-            "collectedAt": collected_at.isoformat(),
+            "canonicalAccountId": canonical_account_id,
+            "collectedAt": snapshot.collected_at.isoformat(),
         },
         "legacyScore": {**report_to_dict(score), "rubricVersion": "v1"},
         "findings": [],
         "evidence": [],
     }
+    return _BasicReportPayload(document)
 
 
 @dataclass(frozen=True)
@@ -252,8 +260,11 @@ def _run_basic(connection: Connection, lease: DiagnosisLease) -> None:
         if task.status != "RUNNING":
             return
         assert checkpoint is not None
-        document = _basic_document(
+        snapshot = _collect_basic_snapshot(
             connection, lease, client, profile, datetime.fromisoformat(checkpoint["collectedAt"])
+        )
+        payload = prepare_basic_payload(
+            snapshot, lease=lease, canonical_account_id=profile.sec_user_id
         )
         # 报告与完成检查点一起提交。刷新页面时不需要等待任务终态。
         with connection() as conn:
@@ -265,9 +276,8 @@ def _run_basic(connection: Connection, lease: DiagnosisLease) -> None:
                 status="succeeded",
                 processed=phase.processed,
                 target=phase.processed,
-                checkpoint=document,
+                checkpoint=checkpoint,
             )
-            payload: ReportPayload = _BasicReportPayload(document)
             publish_basic_report(conn, lease=lease, report=payload)
 
     # M1 只有基础采集执行器，后续深度阶段接入前保留基础版并释放积分。
