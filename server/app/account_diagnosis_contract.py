@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Self, cast, final
@@ -623,6 +624,198 @@ class DiagnosisEvidenceGrant:
     evidence: DiagnosisEvidence
 
 
+_SHA256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+
+
+class DiagnosisOwnMediaScope(DiagnosisModel):
+    task_id: DiagnosisId
+    report_id: DiagnosisId
+    actor_id: DiagnosisId
+    owner_id: DiagnosisId
+    target_account_id: DiagnosisId
+    config_version: DiagnosisId
+    captured_at: AwareDatetime
+
+
+class DiagnosisFrameTextProof(DiagnosisModel):
+    originalSha256: _SHA256
+    frameSha256: _SHA256
+    sourceRecordRef: DiagnosisEvidenceId
+    frame: DiagnosisEvidence
+    textEvidence: DiagnosisEvidence
+    finding: DiagnosisFinding
+
+
+class DiagnosisPendingSpeechProof(DiagnosisModel):
+    placement: Literal["top", "work"]
+    originalSha256: _SHA256
+    transcript: DiagnosisEvidence
+    audio: DiagnosisEvidence
+    finding: DiagnosisFinding
+
+
+class DiagnosisOwnMediaCheckpoint(DiagnosisModel):
+    """独立媒体阶段的原件版本、证据和观察；只用于锁内发布。"""
+
+    version: Annotated[int, Field(strict=True, ge=1, le=1)]
+    scope: DiagnosisOwnMediaScope
+    frameText: list[DiagnosisFrameTextProof]
+    pendingSpeech: list[DiagnosisPendingSpeechProof]
+
+
+type _OwnFindingKey = tuple[str | None, str, str, str | None, tuple[str, ...]]
+
+
+def _own_finding_key(video: str | None, finding: DiagnosisFinding) -> _OwnFindingKey:
+    return (
+        video,
+        finding.text,
+        finding.kind,
+        finding.confidence,
+        tuple(sorted(finding.evidenceRefs)),
+    )
+
+
+def _validate_own_media_publication(
+    report: DiagnosisReportDocumentV2,
+    checkpoint: object | None,
+    *,
+    report_id: str,
+    task_id: str,
+    owner_id: str,
+    actor_id: str | None,
+) -> None:
+    account = report.account
+    evidence = {row.evidenceId: row for row in report.evidence}
+    frame_text_ids = {
+        row.evidenceId
+        for row in evidence.values()
+        if row.canonicalAccountId == account.canonicalAccountId and "frameText" in row.coveredFields
+    }
+    transcript_ids = {
+        row.evidenceId
+        for row in evidence.values()
+        if row.canonicalAccountId == account.canonicalAccountId
+        and "transcript" in row.coveredFields
+    }
+    comparison = report.modules.ownComparison.data
+    published: list[tuple[str | None, DiagnosisFinding]] = [
+        (None, finding) for finding in report.findings
+    ]
+    if comparison is not None:
+        published.extend(
+            (work.canonicalVideoId, finding)
+            for work in (*comparison.high, *comparison.low)
+            for finding in work.findings
+        )
+    frame_findings = Counter(
+        _own_finding_key(video, finding)
+        for video, finding in published
+        if finding.text.startswith("画面文字：")
+        or frame_text_ids.intersection(finding.evidenceRefs)
+    )
+    pending_findings = Counter(
+        _own_finding_key(video, finding)
+        for video, finding in published
+        if finding.text.startswith("口播声称（内容待核）")
+        or transcript_ids.intersection(finding.evidenceRefs)
+    )
+    if checkpoint is None and not (frame_text_ids or frame_findings or pending_findings):
+        return
+    if not isinstance(checkpoint, dict):
+        raise ValueError("自身媒体文字和待核口播缺少已提交的独立阶段依据")
+    stage = DiagnosisOwnMediaCheckpoint.model_validate(checkpoint)
+    scope = stage.scope
+    if (
+        scope.report_id,
+        scope.task_id,
+        scope.owner_id,
+        scope.actor_id,
+        scope.target_account_id,
+        scope.config_version,
+        scope.captured_at,
+    ) != (
+        report_id,
+        task_id,
+        owner_id,
+        actor_id,
+        account.canonicalAccountId,
+        report.configVersion,
+        account.collectedAt,
+    ):
+        raise ValueError("自身媒体证明与锁定任务或授权主体不一致")
+
+    def verify_pair(first: DiagnosisEvidence, second: DiagnosisEvidence) -> tuple[str, ...]:
+        for row in (first, second):
+            if (
+                evidence.get(row.evidenceId) != row
+                or row.source != "media"
+                or row.status != "available"
+                or row.platform != account.platform
+                or row.canonicalAccountId != account.canonicalAccountId
+                or row.canonicalVideoId is None
+            ):
+                raise ValueError("自身媒体证明的原证据与报告不一致或不可读")
+        if (
+            first.canonicalVideoId,
+            first.capturedAt,
+            first.timeMs,
+            first.endTimeMs,
+        ) != (
+            second.canonicalVideoId,
+            second.capturedAt,
+            second.timeMs,
+            second.endTimeMs,
+        ) or first.evidenceId == second.evidenceId:
+            raise ValueError("自身媒体证据须属于同一作品和实际时点")
+        return tuple(sorted((first.evidenceId, second.evidenceId)))
+
+    expected_text_ids: set[str] = set()
+    expected_frames: Counter[_OwnFindingKey] = Counter()
+    for entry in stage.frameText:
+        frame, text = entry.frame, entry.textEvidence
+        refs = verify_pair(frame, text)
+        key = _own_finding_key(text.canonicalVideoId, entry.finding)
+        actual_frame = ("frame" in frame.coveredFields and frame.timeMs is not None) or (
+            "image" in frame.coveredFields and frame.timeMs is None
+        )
+        if (
+            text.evidenceId in expected_text_ids
+            or text.coveredFields != ("frameText",)
+            or not actual_frame
+            or frame.endTimeMs is not None
+            or entry.finding.kind != "observed"
+            or key[-1] != refs
+        ):
+            raise ValueError("画面文字必须绑定同作品可读的实际原帧和观察引用")
+        expected_text_ids.add(text.evidenceId)
+        expected_frames[key] += 1
+    if frame_text_ids != expected_text_ids or frame_findings != expected_frames:
+        raise ValueError("画面文字及原帧引用与独立阶段的实际观察不一致")
+
+    expected_pending: Counter[_OwnFindingKey] = Counter()
+    for pending in stage.pendingSpeech:
+        transcript, audio = pending.transcript, pending.audio
+        refs = verify_pair(transcript, audio)
+        work = transcript.canonicalVideoId if pending.placement == "work" else None
+        key = _own_finding_key(work, pending.finding)
+        if (
+            transcript.coveredFields != ("transcript",)
+            or audio.coveredFields != ("audio",)
+            or audio.timeMs is None
+            or audio.endTimeMs is None
+            or audio.endTimeMs <= audio.timeMs
+            or pending.finding.kind != "unknown"
+            or pending.finding.confidence != "low"
+            or key[-1] != refs
+            or key in expected_pending
+        ):
+            raise ValueError("待核口播必须引用同作品同一时段的实际转写和音轨")
+        expected_pending[key] += 1
+    if pending_findings != expected_pending:
+        raise ValueError("待核原话及音轨引用与独立阶段的实际作品不一致")
+
+
 def own_metric_evidence_refs(proof: OwnPerformanceProvenance) -> set[str]:
     return {
         *(value.evidenceRef for member in proof.members for value in member.raw_values().values()),
@@ -795,6 +988,8 @@ def serialize_report_snapshot(
     config_version: str,
     grants: Sequence[DiagnosisEvidenceGrant],
     own_metric_checkpoint: object | None = None,
+    actor_id: str | None = None,
+    own_media_checkpoint: object | None = None,
 ) -> dict[str, Any]:
     """入库前核对已选证据和可信采集记录，含跨账号对标证据的授权。"""
     checked = validate_report_document(report.model_dump(mode="json"))
@@ -819,6 +1014,14 @@ def serialize_report_snapshot(
         if evidence != allowed.get(evidence.evidenceId):
             raise ValueError("证据不是本报告的授权采集记录")
     _validate_own_metric_publication(checked, own_metric_checkpoint)
+    _validate_own_media_publication(
+        checked,
+        own_media_checkpoint,
+        report_id=report_id,
+        task_id=task_id,
+        owner_id=owner_id,
+        actor_id=actor_id,
+    )
     return checked.model_dump(mode="json")
 
 
