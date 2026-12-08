@@ -479,7 +479,7 @@ def build_basic_report(
             "dataLevel": score.data_level,
             "legacyScore": report_to_dict(score),
             "completeness": "basic_only",
-            "missingReasons": ["尚未完成深度分析。"],
+            "missingReasons": ["ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE"],
             "coverage": {
                 "ownTarget": 6,
                 "ownAnalyzed": 0,
