@@ -638,6 +638,26 @@ def _set_snapshot(
     )
 
 
+def _own_media_from_phase(status: PhaseStatus, processed: int, checkpoint: object) -> object | None:
+    if not isinstance(checkpoint, dict):
+        return None
+    media = checkpoint.get("ownMediaEvidence")
+    if status == "succeeded":
+        return media
+    if status != "failed" or processed != 0 or not isinstance(media, dict):
+        return None
+    speech = media.get("pendingSpeech")
+    # 没有完成作品的阶段只可提交顶层待核原话，后续仍由报告契约验证整份证明。
+    if (
+        media.get("frameText") == []
+        and isinstance(speech, list)
+        and speech
+        and all(isinstance(entry, dict) and entry.get("placement") == "top" for entry in speech)
+    ):
+        return media
+    return None
+
+
 def _render_report(
     conn: BusinessConnection, payload: ReportPayload, job: BusinessRow, allowed: tuple[str, ...]
 ) -> dict[str, Any]:
@@ -658,15 +678,24 @@ def _render_report(
         or any(type(grant) is not DiagnosisEvidenceGrant for grant in payload.grants)
     ):
         raise ValueError("缺少可信的报告及证据发布材料")
+    own_position = PHASES.index("own_analysis")
     phase_rows = conn.execute(
-        "SELECT position,status,processed,target,"
-        "CASE WHEN position=%s AND status='succeeded' THEN checkpoint END AS own_checkpoint "
+        "SELECT position,status,processed,target,completed_at,"
+        "CASE WHEN position=%s THEN checkpoint END AS own_checkpoint "
         "FROM account_diagnosis_job_phases WHERE task_id=%s",
-        (PHASES.index("own_analysis"), job["id"]),
+        (own_position, job["id"]),
     ).fetchall()
-    own_checkpoint = next(
-        (row["own_checkpoint"] for row in phase_rows if row["own_checkpoint"] is not None), None
-    )
+    own_phase = next((row for row in phase_rows if row["position"] == own_position), None)
+    metric_checkpoint = None
+    media_checkpoint = None
+    if own_phase is not None:
+        own_checkpoint = own_phase["own_checkpoint"]
+        if own_phase["status"] == "succeeded" and isinstance(own_checkpoint, dict):
+            metric_checkpoint = own_checkpoint.get("ownMetricEvidence")
+        if own_phase["completed_at"] is not None:
+            media_checkpoint = _own_media_from_phase(
+                own_phase["status"], own_phase["processed"], own_checkpoint
+            )
     serialized = serialize_report_snapshot(
         payload.report,
         report_id=job["report_id"],
@@ -675,9 +704,9 @@ def _render_report(
         canonical_account_id=canonical,
         config_version=job["config_version"],
         grants=payload.grants,
-        own_metric_checkpoint=(
-            own_checkpoint.get("ownMetricEvidence") if own_checkpoint is not None else None
-        ),
+        own_metric_checkpoint=metric_checkpoint,
+        actor_id=job["actor_id"],
+        own_media_checkpoint=media_checkpoint,
     )
     report = validate_report_document(serialized)
     if (
@@ -1032,6 +1061,14 @@ def record_phase(
         raise ValueError("阶段状态与错误码不一致")
     if old.status == "pending" and status in ("succeeded", "failed"):
         raise ValueError("阶段须开始后才能完成")
+    if (
+        checkpoint is not None
+        and "ownMediaEvidence" in checkpoint
+        and (
+            phase != "own_analysis" or _own_media_from_phase(status, processed, checkpoint) is None
+        )
+    ):
+        raise ValueError("该阶段不能提交自身媒体证明")
     if (
         conn.execute(
             "SELECT 1 FROM account_diagnosis_job_phases WHERE task_id=%s "

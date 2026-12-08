@@ -24,9 +24,13 @@ from app.account_diagnosis_contract import (
     DiagnosisEvidence,
     DiagnosisEvidenceGrant,
     DiagnosisFinding,
+    DiagnosisFrameTextProof,
     DiagnosisModel,
     DiagnosisModule,
     DiagnosisOwnComparison,
+    DiagnosisOwnMediaCheckpoint,
+    DiagnosisOwnMediaScope,
+    DiagnosisPendingSpeechProof,
     DiagnosisReportPublication,
     _OwnMetricCheckpoint,
     _reference_holders,
@@ -292,8 +296,15 @@ def _group_data(baseline: ComparableMedian, window_days: int) -> dict[str, Any]:
     }
 
 
-def _own_comparison(own: OwnMediaAnalysis, fragment: dict[str, object]) -> dict[str, Any]:
+def _own_comparison(
+    own: OwnMediaAnalysis, fragment: dict[str, object], private_frame_text: set[str]
+) -> dict[str, Any]:
     comparison = cast(dict[str, Any], fragment["ownComparison"])
+    if private_frame_text and comparison["data"] is not None:
+        for work in (*comparison["data"]["high"], *comparison["data"]["low"]):
+            work["evidenceRefs"] = [
+                ref for ref in work["evidenceRefs"] if ref not in private_frame_text
+            ]
     selected = own.selection
     if own.metric_provenance is not None and selected.baseline is not None:
         group = _group_data(selected.baseline, selected.window_days)
@@ -508,6 +519,89 @@ def _recovery_scope(scope: EvidenceScope, lease: DiagnosisLease, as_of: datetime
     }
 
 
+def _own_media_checkpoint(
+    own: OwnMediaAnalysis, scope: EvidenceScope, lease: DiagnosisLease, as_of: datetime
+) -> DiagnosisOwnMediaCheckpoint | None:
+    frames: list[DiagnosisFrameTextProof] = []
+    speech: list[DiagnosisPendingSpeechProof] = []
+    # 从经核验的分析和原始依赖构造材料，报告只消费将公开的观察及其证据闭包。
+    for item in own.results:
+        records = {row.evidence_id: row for row in item.analysis.evidence}
+        work = item.performance.work.id
+        publish_work = item.report_usable
+        for finding in item.analysis.findings:
+            frame_text = finding.aspect == "ocr" and publish_work
+            pending = finding.kind == "unknown"
+            if not (frame_text or pending):
+                continue
+            refs = finding.refs
+            if len(refs) != 2 or refs[0] == refs[1] or any(ref not in records for ref in refs):
+                raise ValueError("自身媒体观察缺少独立的原始证据与派生记录")
+            origin, derived = (records[ref] for ref in (refs if frame_text else refs[::-1]))
+            original_sha = origin.original_sha256
+            if (
+                origin.scope != scope
+                or derived.scope != scope
+                or origin.work_id != work
+                or derived.work_id != work
+                or not original_sha
+                or derived.original_sha256 != original_sha
+                or derived.derived_from != origin.evidence_id
+                or origin.captured_at != derived.captured_at
+                or (origin.time_ms, origin.end_time_ms) != (derived.time_ms, derived.end_time_ms)
+                or not origin.asset_key
+                or not origin.content_sha256
+                or not derived.text
+            ):
+                raise ValueError("自身媒体观察与原件、作品或实测时点不一致")
+            source = DiagnosisEvidence.model_validate(origin.contract_record())
+            observation = DiagnosisEvidence.model_validate(derived.contract_record())
+            projected = DiagnosisFinding.model_validate(finding.contract_record())
+            if frame_text:
+                if (
+                    origin.kind not in {"frame", "image"}
+                    or derived.kind != "frame_text"
+                    or not derived.source_record_ref
+                    or derived.content_sha256 != origin.content_sha256
+                ):
+                    raise ValueError("画面文字缺少匹配的授权实际帧收据")
+                frames.append(
+                    DiagnosisFrameTextProof(
+                        originalSha256=original_sha,
+                        frameSha256=origin.content_sha256,
+                        sourceRecordRef=derived.source_record_ref,
+                        frame=source,
+                        textEvidence=observation,
+                        finding=projected,
+                    )
+                )
+            else:
+                if (
+                    origin.kind != "audio"
+                    or derived.kind != "asr"
+                    or origin.stream_index is None
+                    or derived.stream_index != origin.stream_index
+                ):
+                    raise ValueError("待核口播缺少同作品的原始音轨与转写")
+                speech.append(
+                    DiagnosisPendingSpeechProof(
+                        placement="work" if publish_work else "top",
+                        originalSha256=original_sha,
+                        transcript=observation,
+                        audio=source,
+                        finding=projected,
+                    )
+                )
+    if not (frames or speech):
+        return None
+    return DiagnosisOwnMediaCheckpoint(
+        version=1,
+        scope=DiagnosisOwnMediaScope.model_validate(_recovery_scope(scope, lease, as_of)),
+        frameText=frames,
+        pendingSpeech=speech,
+    )
+
+
 def _paired_publication(
     report: dict[str, Any],
     base: DiagnosisReportPublication,
@@ -540,7 +634,7 @@ def _recover_own_publication(
         raise ValueError("自身分析检查点不属于本次授权采集")
     if any(finding.kind != "unknown" for finding in saved.pending_findings):
         raise ValueError("待核口播不能作为已完成的自身观察恢复")
-    metric_data = checkpoint.get("ownMetricEvidence")
+    metric_data = checkpoint.get("ownMetricEvidence") if phase.status == "succeeded" else None
     metric = _OwnMetricCheckpoint.model_validate(metric_data) if metric_data is not None else None
     records = [*saved.evidence, *(metric.rawEvidence if metric else ())]
     captured = {_evidence_id(row.evidence) for row in base.grants if row.evidence.canonicalVideoId}
@@ -659,13 +753,30 @@ class PairedDiagnosis:
             model=inputs.model,
             transcribe=inputs.transcribe,
         )
+        try:
+            media_checkpoint = _own_media_checkpoint(own, scope, lease, as_of)
+        except ValueError:
+            with connection() as conn:
+                finish_task(
+                    conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING
+                )
+            return
+        published_frame_text = (
+            {entry.textEvidence.evidenceId for entry in media_checkpoint.frameText}
+            if media_checkpoint is not None
+            else set()
+        )
         coverage = basic.report.coverage
         proof = own.metric_provenance
         raw_evidence = own.metric_raw_evidence
         raw_refs = {row.evidence_id for row in raw_evidence}
+        private_frame_text = set()
         for item in own.trusted_evidence:
             if item.work_id not in captured:
                 raise ValueError("自身媒体证据不属于已采集作品")
+            if item.kind == "frame_text" and item.evidence_id not in published_frame_text:
+                private_frame_text.add(item.evidence_id)
+                continue
             grant = _media_grant(scope, item)
             if item.evidence_id in raw_refs:
                 # 同一采集编号只公开本次计算使用的原值，保留原记录的身份和作用域。
@@ -675,7 +786,7 @@ class PairedDiagnosis:
 
         own_fragment = own.report_fragment()
         comparison = DiagnosisModule[DiagnosisOwnComparison].model_validate(
-            _own_comparison(own, own_fragment)
+            _own_comparison(own, own_fragment, private_frame_text)
         )
         pending_findings = [
             DiagnosisFinding.model_validate(item)
@@ -705,6 +816,8 @@ class PairedDiagnosis:
                 "provenance": proof.model_dump(mode="json"),
                 "rawEvidence": [row.contract_record() for row in raw_evidence],
             }
+        if media_checkpoint is not None:
+            checkpoint["ownMediaEvidence"] = media_checkpoint.model_dump(mode="json")
         processed = own.phase[1]
         # 可信采集阶段单独提交，发布时才能独立核对已经固定的选组依据。
         phase_status: Literal["succeeded", "failed", "skipped"] = (
