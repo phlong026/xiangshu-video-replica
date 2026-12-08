@@ -42,6 +42,7 @@ from app.account_diagnosis_knowledge import (
 )
 from app.account_diagnosis_media import _tool, probe_video, read_frames, video_input
 from app.account_diagnosis_media_analysis import (
+    MAX_MEDIA_BYTES,
     AuthorizedMedia,
     Evidence,
     EvidenceScope,
@@ -52,6 +53,7 @@ from app.account_diagnosis_media_analysis import (
     Transcribe,
     WorkAnalysis,
     _read_picture,
+    _resolve_findings,
     _source_bytes,
     analyze_work,
 )
@@ -60,7 +62,7 @@ from app.account_diagnosis_relative_metrics import ComparableMedian, MetricBasis
 from app.asr import AsrProviderError, TranscriptResult
 from app.external_calls import redact_text
 from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
-from app.storage import StorageAdapter, StorageBackendUnavailable
+from app.storage import StorageAdapter, StorageBackendUnavailable, storage_object_ref_from_uri
 
 REFERENCE_TARGET = 6
 _ACCOUNT = re.compile(r"[A-Za-z0-9_-]{20,120}")
@@ -139,6 +141,7 @@ class ReferenceCallInput:
     authorization_version: str | None = None
     cover_version: str | None = None
     cover_authorization_version: str | None = None
+    audio_proofs: tuple[VerifiedReferenceAudio, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -157,6 +160,36 @@ class ReferenceSourceReceipt:
 
 type CallAuthorization = Callable[[ReferenceCallInput], bool]
 type SourceAuthorization = Callable[[ReferenceSourceReceipt], bool]
+
+
+@dataclass(frozen=True)
+class ReferenceSourceQuery:
+    actor_id: str
+    original: AuthorizedMedia
+    original_version: str
+    authorization_id: str
+    authorization_version: str
+    # 证据编号、原生 PTS、时基。查询范围包含最早至最晚实际引用帧。
+    frame_points: tuple[tuple[str, int, str], ...]
+
+
+@dataclass(frozen=True)
+class ReferenceSourceSnapshot:
+    revision: str
+    sha256: str
+    receipts: tuple[ReferenceSourceReceipt, ...]
+
+
+type SourceLoader = Callable[[ReferenceSourceQuery], ReferenceSourceSnapshot | None]
+
+
+@dataclass(frozen=True)
+class ReferenceSourceProof:
+    evidence: Evidence
+    receipt: ReferenceSourceReceipt
+    query: ReferenceSourceQuery
+    revision: str | None
+    snapshot_sha256: str | None
 
 
 @dataclass(frozen=True)
@@ -201,6 +234,23 @@ class VerifiedReferenceFrame:
     role: Literal["peer_reference_frame"] = "peer_reference_frame"
 
 
+@dataclass(frozen=True)
+class VerifiedReferenceAudio:
+    actor_id: str
+    original: AuthorizedMedia
+    segment: Evidence
+    storage_uri: str
+    size: int
+    stream_index: int | None
+    source_observation_id: str
+    original_version: str | None
+    authorization_id: str | None
+    authorization_version: str | None
+
+
+type AudioAuthorization = Callable[[VerifiedReferenceAudio], bool]
+
+
 @dataclass
 class ReferenceSpend:
     attempt_limit: int
@@ -222,9 +272,10 @@ class ReferenceWork:
     missing_reasons: tuple[str, ...]
     reviewed: bool = False
     frame_proofs: tuple[VerifiedReferenceFrame, ...] = ()
-    source_proofs: tuple[tuple[Evidence, ReferenceSourceReceipt], ...] = ()
+    source_proofs: tuple[ReferenceSourceProof, ...] = ()
     delivery_excluded: bool = False
     asset_versions: tuple[str | None, ...] = ()
+    audio_proofs: tuple[VerifiedReferenceAudio, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -357,8 +408,25 @@ class ReferenceAnalysis:
 
     def private_source_bindings(self) -> dict[str, ReferenceSourceReceipt]:
         """已发表来源说明对应的私有来源收据，不暴露授权资产定位。"""
+        return {ref: proof.receipt for ref, proof in self.private_source_checks().items()}
+
+    def private_source_checks(self) -> dict[str, ReferenceSourceProof]:
         return {
-            row.evidence_id: receipt for item in self.works for row, receipt in item.source_proofs
+            proof.evidence.evidence_id: proof for item in self.works for proof in item.source_proofs
+        }
+
+    def private_audio_bindings(self) -> dict[str, VerifiedReferenceAudio]:
+        """父音段以自身证据编号索引，转写以 derived_from 回链。"""
+        return {
+            proof.segment.evidence_id: proof for item in self.works for proof in item.audio_proofs
+        }
+
+    def private_asr_parents(self) -> dict[str, str]:
+        return {
+            row.evidence_id: row.derived_from
+            for item in self.works
+            for row in item.media
+            if row.kind == "asr" and row.derived_from is not None
         }
 
     def grants(self) -> tuple[DiagnosisEvidenceGrant, ...]:
@@ -512,25 +580,33 @@ def _frame_asset_matches(row: Evidence, original: AuthorizedMedia) -> bool:
         or not row.asset_key
     ):
         return False
-    # 沿用 AD-06 媒体证据命名，禁止用另一个作品的同像素对象替换实际帧定位。
+    key = _captured_asset_key(row, original, "png")
+    return key is not None and (row.asset_key == key or row.asset_key.endswith(f"/{key}"))
+
+
+def _captured_asset_key(row: Evidence, original: AuthorizedMedia, extension: str) -> str | None:
+    # 定位和证据编号都须绑定 AD-06 实际采集的原件、时段与内容。
+    stream = getattr(row, "stream_index", None)
     identity = (
         original.scope,
         original.work_id,
         original.sha256,
         original.captured_at.isoformat(),
-        "frame",
+        row.kind,
         row.time_ms,
-        None,
+        row.end_time_ms,
         row.covered_fields,
         row.content_sha256,
-        None,
+        row.derived_from,
+        *((stream,) if stream is not None else ()),
     )
     digest = hashlib.sha256(repr(identity).encode()).digest()
     namespace = hashlib.sha256(repr(original.scope).encode()).hexdigest()[:32]
     object_id = urlsafe_b64encode(digest).decode("ascii").rstrip("=")
-    suffix = f"diagnosis/{namespace}/{object_id}.png"
-    return row.evidence_id == f"media:{digest.hex()}" and (
-        row.asset_key == suffix or row.asset_key.endswith(f"/{suffix}")
+    return (
+        f"diagnosis/{namespace}/{object_id}.{extension}"
+        if row.evidence_id == f"media:{digest.hex()}"
+        else None
     )
 
 
@@ -838,13 +914,13 @@ def _observations(
     media: tuple[Evidence, ...],
     duration: int | None,
     payloads: tuple[tuple[VerifiedReferenceFrame, bytes], ...],
-    source_receipts: tuple[ReferenceSourceReceipt, ...],
-) -> tuple[list[Finding], bool, dict[str, tuple[Evidence, ReferenceSourceReceipt]]]:
+    source_check: Callable[[str, Sequence[VerifiedReferenceFrame]], ReferenceSourceProof | None],
+) -> tuple[list[Finding], bool, dict[str, ReferenceSourceProof]]:
     by_ref = {row.evidence_id: row for row in media}
     frame_payloads = {proof.frame.evidence_id: (proof, data) for proof, data in payloads}
     frame_ids = tuple(row.evidence_id for row in media if row.kind == "frame")
     accepted = []
-    used_sources: dict[str, tuple[Evidence, ReferenceSourceReceipt]] = {}
+    used_sources: dict[str, ReferenceSourceProof] = {}
     refused = False
     for item in findings:
         if item.aspect in {"avoid", "transferable", "title"}:
@@ -870,17 +946,13 @@ def _observations(
         if item.aspect == "scene" and text in {_AI_DESCRIPTION, _RENDER_DESCRIPTION}:
             proofs = [frame_payloads[ref][0] for ref in item.refs if ref in frame_payloads]
             kind = "ai" if text == _AI_DESCRIPTION else "render"
-            receipt = (
-                _source_for_frames(kind, proofs, source_receipts)
-                if len(proofs) == len(item.refs)
-                else None
-            )
-            if receipt is None:
+            proof = source_check(kind, proofs) if len(proofs) == len(item.refs) else None
+            if proof is None:
                 refused = True
                 continue
-            provenance = _provenance_evidence(receipt)
-            used_sources[provenance.evidence_id] = (provenance, receipt)
-            accepted.append(item.model_copy(update={"refs": (*item.refs, provenance.evidence_id)}))
+            cid = proof.evidence.evidence_id
+            used_sources[cid] = proof
+            accepted.append(item.model_copy(update={"refs": (*item.refs, cid)}))
             continue
         if item.aspect == "scene" and _color_transition(text, item.refs, frame_payloads):
             accepted.append(item)
@@ -984,23 +1056,17 @@ def _source_for_frames(
 
 
 def _authorized_source_receipts(
-    media: ReferenceMedia,
+    query: ReferenceSourceQuery,
+    receipts: Sequence[ReferenceSourceReceipt],
     validate_source_receipt: SourceAuthorization | None,
 ) -> tuple[ReferenceSourceReceipt, ...]:
-    if (
-        validate_source_receipt is None
-        or not media.authorization_id
-        or not media.original_version
-        or not media.authorization_version
-    ):
-        return ()
     return tuple(
         receipt
-        for receipt in media.source_receipts
-        if receipt.original == media.original
-        and receipt.authorization_id == media.authorization_id
-        and receipt.source_version == media.original_version
-        and receipt.authorization_version == media.authorization_version
+        for receipt in receipts
+        if receipt.original == query.original
+        and receipt.authorization_id == query.authorization_id
+        and receipt.source_version == query.original_version
+        and receipt.authorization_version == query.authorization_version
         and _REF.fullmatch(receipt.receipt_id) is not None
         and receipt.source_version.strip()
         and (
@@ -1018,14 +1084,55 @@ def _authorized_source_receipts(
                 and bool(receipt.time_base)
             )
         )
-        and validate_source_receipt(receipt)
+        and (validate_source_receipt is None or validate_source_receipt(receipt))
     )
 
 
-def _provenance_evidence(receipt: ReferenceSourceReceipt) -> Evidence:
+def _check_source(
+    kind: str,
+    frames: Sequence[VerifiedReferenceFrame],
+    media: ReferenceMedia,
+    actor_id: str,
+    validate_source_receipt: SourceAuthorization | None,
+    load_source_receipts: SourceLoader | None,
+) -> ReferenceSourceProof | None:
+    if (
+        not frames
+        or not media.authorization_id
+        or not media.original_version
+        or not media.authorization_version
+    ):
+        return None
+    query = ReferenceSourceQuery(
+        actor_id,
+        media.original,
+        media.original_version,
+        media.authorization_id,
+        media.authorization_version,
+        tuple(sorted((frame.frame.evidence_id, frame.pts, frame.time_base) for frame in frames)),
+    )
+    snapshot = None
+    if load_source_receipts is not None:
+        try:
+            snapshot = load_source_receipts(query)
+        except _READ_ERRORS:
+            return None
+        if snapshot is None or not snapshot.revision.strip() or not _SHA.fullmatch(snapshot.sha256):
+            return None
+        receipts = _authorized_source_receipts(query, snapshot.receipts, None)
+    elif validate_source_receipt is not None:
+        # 受控兼容调用以本次传入的完整集合为准，交付时也重新归纳冲突。
+        receipts = _authorized_source_receipts(
+            query, media.source_receipts, validate_source_receipt
+        )
+    else:
+        return None
+    receipt = _source_for_frames(kind, frames, receipts)
+    if receipt is None:
+        return None
     original = receipt.original
-    fingerprint = repr((receipt, original.storage_uri))
-    return Evidence(
+    fingerprint = repr((receipt, original.storage_uri, query.frame_points))
+    evidence = Evidence(
         "reference:source:" + hashlib.sha256(fingerprint.encode()).hexdigest(),
         original.scope,
         original.work_id,
@@ -1035,6 +1142,14 @@ def _provenance_evidence(receipt: ReferenceSourceReceipt) -> Evidence:
         ("mediaProvenance", receipt.kind),
         original_sha256=original.sha256,
         original_uri=original.storage_uri,
+        input_refs=tuple(ref for ref, _, _ in query.frame_points),
+    )
+    return ReferenceSourceProof(
+        evidence,
+        receipt,
+        query,
+        snapshot.revision if snapshot else None,
+        snapshot.sha256 if snapshot else None,
     )
 
 
@@ -1106,6 +1221,162 @@ def _asset_versions(media: ReferenceMedia) -> tuple[str | None, ...]:
     )
 
 
+def _audio_proofs(
+    inventory: tuple[Evidence, ...],
+    media: ReferenceMedia,
+    actor_id: str,
+    raw_ref: str,
+    sent_lengths: Mapping[str, int],
+    storage: StorageAdapter,
+) -> tuple[VerifiedReferenceAudio, ...]:
+    proofs = []
+    for row in inventory:
+        digest = row.content_sha256
+        if row.kind != "audio" or digest is None or digest not in sent_lengths or not row.asset_key:
+            continue
+        key = _captured_asset_key(row, media.original, "m4a")
+        if key is None:
+            continue
+        try:
+            obj = storage.head_object(key)
+        except _READ_ERRORS:
+            continue
+        if obj is not None and (obj.key, obj.provider, obj.bucket) == (
+            row.asset_key,
+            storage.provider,
+            storage.bucket,
+        ):
+            proofs.append(
+                VerifiedReferenceAudio(
+                    actor_id,
+                    media.original,
+                    row,
+                    obj.uri,
+                    sent_lengths[digest],
+                    getattr(row, "stream_index", None),
+                    raw_ref,
+                    media.original_version,
+                    media.authorization_id,
+                    media.authorization_version,
+                )
+            )
+    return tuple(proofs)
+
+
+def _check_audio_bytes(proof: VerifiedReferenceAudio, storage: StorageAdapter) -> None:
+    row = proof.segment
+    ref = storage_object_ref_from_uri(proof.storage_uri)
+    key = _captured_asset_key(row, proof.original, "m4a")
+    if (
+        row.kind != "audio"
+        or not row.asset_key
+        or ref.key != row.asset_key
+        or (ref.provider, ref.bucket) != (storage.provider, storage.bucket)
+        or row.scope != proof.original.scope
+        or row.work_id != proof.original.work_id
+        or row.original_uri != proof.original.storage_uri
+        or row.original_sha256 != proof.original.sha256
+        or row.captured_at != proof.original.captured_at
+        or row.status != "available"
+        or type(row.time_ms) is not int
+        or type(row.end_time_ms) is not int
+        or not 0 <= row.time_ms < row.end_time_ms
+        or getattr(row, "stream_index", None) != proof.stream_index
+        or key is None
+        or not 0 < proof.size <= MAX_MEDIA_BYTES
+    ):
+        raise ValueError("父音段不属于本次采集。")
+    obj = storage.head_object(key)
+    if obj is None or (obj.key, obj.uri, obj.size) != (
+        row.asset_key,
+        proof.storage_uri,
+        proof.size,
+    ):
+        raise ValueError("父音段已失效或长度不符。")
+    digest = hashlib.sha256()
+    received = 0
+    for chunk in storage.iter_object(row.asset_key, end=proof.size - 1):
+        received += len(chunk)
+        if received > proof.size:
+            raise ValueError("父音段长度不符。")
+        digest.update(chunk)
+    if received != proof.size or digest.hexdigest() != row.content_sha256:
+        raise ValueError("父音段与采集摘要不一致。")
+
+
+def _transcript_matches(row: Evidence, proof: VerifiedReferenceAudio) -> bool:
+    parent = proof.segment
+    return (
+        row.scope == parent.scope
+        and row.work_id == parent.work_id
+        and row.original_uri == parent.original_uri
+        and row.original_sha256 == parent.original_sha256
+        and row.captured_at == parent.captured_at
+        and row.status == "available"
+        and type(row.time_ms) is int
+        and type(row.end_time_ms) is int
+        and (row.time_ms, row.end_time_ms) == (parent.time_ms, parent.end_time_ms)
+        and 0 <= row.time_ms < row.end_time_ms
+        and getattr(row, "stream_index", None) == proof.stream_index
+        and row.text is not None
+        and hashlib.sha256(row.text.encode()).hexdigest() == row.content_sha256
+    )
+
+
+def _filter_audio(
+    inventory: tuple[Evidence, ...],
+    proofs: tuple[VerifiedReferenceAudio, ...],
+    storage: StorageAdapter,
+    authorize_audio: AudioAuthorization | None,
+) -> tuple[tuple[Evidence, ...], tuple[VerifiedReferenceAudio, ...]]:
+    valid: dict[str, VerifiedReferenceAudio] = {}
+    for proof in proofs:
+        try:
+            if authorize_audio is not None and not authorize_audio(proof):
+                continue
+            _check_audio_bytes(proof, storage)
+        except _READ_ERRORS:
+            continue
+        valid[proof.segment.evidence_id] = proof
+    return (
+        tuple(
+            row
+            for row in inventory
+            if (row.kind != "audio" or row.evidence_id in valid)
+            and (
+                row.kind != "asr"
+                or (
+                    row.derived_from is not None
+                    and row.derived_from in valid
+                    and _transcript_matches(row, valid[row.derived_from])
+                )
+            )
+        ),
+        tuple(valid.values()),
+    )
+
+
+def verify_reference_audio(
+    proof: VerifiedReferenceAudio,
+    *,
+    scope: EvidenceScope,
+    actor_id: str,
+    storage: StorageAdapter,
+    authorize_media: MediaAuthorization,
+    authorize_audio: AudioAuthorization,
+) -> None:
+    """供服务端同版复查使用。当前许可须包含本次父音段和原件版本。"""
+    if (
+        proof.actor_id != actor_id
+        or proof.original.scope != scope
+        or not authorize_media(proof.original)
+        or not authorize_audio(proof)
+    ):
+        raise PermissionError("当前发起者无权使用父音段。")
+    _source_bytes(proof.original, storage)
+    _check_audio_bytes(proof, storage)
+
+
 def _check_model_inputs(
     request: ModelMedia,
     media: ReferenceMedia,
@@ -1173,6 +1444,7 @@ def _exclude_delivery(item: ReferenceWork, reason: str) -> ReferenceWork:
         cover=None,
         frame_proofs=(),
         source_proofs=(),
+        audio_proofs=(),
         missing_reasons=tuple(dict.fromkeys((*item.missing_reasons, reason))),
         delivery_excluded=True,
     )
@@ -1192,6 +1464,8 @@ def _analyze(
     actor_id: str,
     authorize_call: CallAuthorization | None,
     validate_source_receipt: SourceAuthorization | None,
+    load_source_receipts: SourceLoader | None,
+    authorize_audio: AudioAuthorization | None,
     spend: ReferenceSpend | None = None,
 ) -> ReferenceWork:
     raw = _observation(work, candidate, fact, scope)
@@ -1225,6 +1499,8 @@ def _analyze(
         missing.append("REFERENCE_ANALYSIS_PERMISSION_UNAVAILABLE")
 
     blocked: list[str] = []
+    sent_lengths: dict[str, int] = {}
+    audio_proofs: tuple[VerifiedReferenceAudio, ...] = ()
 
     def check_authority(inputs: ReferenceCallInput) -> None:
         if (
@@ -1237,6 +1513,7 @@ def _analyze(
             raise PermissionError("当前发起者已无权使用本次分析输入。")
 
     def metered_model(request: ModelMedia) -> object:
+        nonlocal audio_proofs
         assert model is not None
         operation: Literal["review", "visual"] = "review" if request.review else "visual"
         try:
@@ -1252,6 +1529,14 @@ def _analyze(
                 )
             ):
                 raise PermissionError("当前发起者已无权使用本次分析输入。")
+            evidence, audio_proofs = _filter_audio(
+                request.evidence, audio_proofs, storage, authorize_audio
+            )
+            if evidence != request.evidence:
+                missing.append("REFERENCE_ASR_PARENT_AUDIO_UNAVAILABLE")
+                request = replace(request, evidence=evidence)
+            if not evidence:
+                raise ValueError("本次媒体分析输入不可用。")
             proofs, used_cover = _check_model_inputs(
                 request, media, cover, storage, fact.evidence_ref
             )
@@ -1271,6 +1556,11 @@ def _analyze(
                     cover_authorization_version=media.cover_authorization_version
                     if used_cover
                     else None,
+                    audio_proofs=tuple(
+                        proof
+                        for proof in audio_proofs
+                        if proof.segment.evidence_id in {row.derived_from for row in evidence}
+                    ),
                 )
             )
         except _REVIEW_MEDIA_ERRORS as exc:
@@ -1287,6 +1577,7 @@ def _analyze(
 
     def metered_asr(data: bytes, seconds: float) -> TranscriptResult:
         assert transcribe is not None
+        digest = hashlib.sha256(data).hexdigest()
         try:
             if blocked or (authorize_media is not None and not authorize_media(media.original)):
                 raise PermissionError("当前发起者已无权使用本次分析输入。")
@@ -1297,7 +1588,7 @@ def _analyze(
                     actor_id,
                     media.original,
                     media.authorization_id,
-                    audio_sha256=hashlib.sha256(data).hexdigest(),
+                    audio_sha256=digest,
                     audio_duration_s=seconds,
                     original_version=media.original_version,
                     authorization_version=media.authorization_version,
@@ -1313,6 +1604,7 @@ def _analyze(
             raise AsrProviderError("本次音轨分析输入不可用。") from exc
         if spend is not None:
             spend.asr_calls += 1
+        sent_lengths[digest] = len(data)
         return transcribe(data, seconds)
 
     analysis = analyze_work(
@@ -1322,7 +1614,7 @@ def _analyze(
         storage=storage,
         profile=profile,
         cover=cover,
-        model=metered_model if model is not None and allowed else None,
+        model=None,
         transcribe=metered_asr if transcribe is not None and allowed else None,
     )
     if blocked:
@@ -1331,7 +1623,13 @@ def _analyze(
         )
     inventory, frames, media_gaps = _check_media(analysis, work, scope, media.original, cover)
     missing.extend(media_gaps)
-    missing.extend(reason.replace("OWN_", "REFERENCE_", 1) for reason in analysis.missing_reasons)
+    run_model = model is not None and allowed
+    missing.extend(
+        reason.replace("OWN_", "REFERENCE_", 1)
+        for reason in analysis.missing_reasons
+        if not run_model
+        or reason not in {"OWN_MEDIA_MODEL_UNAVAILABLE", "OWN_MEDIA_OBSERVATIONS_UNAVAILABLE"}
+    )
     payloads: tuple[tuple[VerifiedReferenceFrame, bytes], ...] = ()
     if frames:
         payloads, frame_gap = _verified_frame_payloads(
@@ -1352,14 +1650,56 @@ def _analyze(
         inventory = tuple(
             row for row in inventory if row.kind != "frame" or row.evidence_id in verified_refs
         )
+    audio_proofs = _audio_proofs(
+        inventory, media, actor_id, fact.evidence_ref, sent_lengths, storage
+    )
+    observed, confidence, reviewed = analysis.findings, analysis.confidence, analysis.reviewed
+    if run_model:
+        images = {proof.frame.evidence_id: png for proof, png in payloads}
+        model_gaps: list[str] = []
+        try:
+            for row in inventory:
+                if row.kind in {"cover", "image"}:
+                    asset = cover if row.kind == "cover" else media.original
+                    if asset is None or (
+                        authorize_media is not None and not authorize_media(asset)
+                    ):
+                        raise PermissionError("当前发起者已无权使用本次分析输入。")
+                    images[row.evidence_id] = _check_cover_bytes(
+                        replace(row, kind="cover"), asset, storage
+                    )
+        except _REVIEW_MEDIA_ERRORS as exc:
+            blocked.append(
+                "REFERENCE_VISUAL_AUTHORIZATION_UNAVAILABLE"
+                if isinstance(exc, PermissionError)
+                else "REFERENCE_VISUAL_INPUT_UNAVAILABLE"
+            )
+        if not blocked:
+            observed, confidence, reviewed = _resolve_findings(
+                analysis.route, inventory, images, metered_model, model_gaps
+            )
+        if blocked:
+            return _exclude_delivery(
+                _unavailable_work(raw, fact, *missing, *blocked),
+                "REFERENCE_DELIVERY_INPUT_UNAVAILABLE",
+            )
+        missing.extend(reason.replace("OWN_", "REFERENCE_", 1) for reason in model_gaps)
+        if not observed:
+            missing.append("REFERENCE_MEDIA_OBSERVATIONS_UNAVAILABLE")
+    clean_inventory, audio_proofs = _filter_audio(inventory, audio_proofs, storage, authorize_audio)
+    if clean_inventory != inventory:
+        missing.append("REFERENCE_ASR_PARENT_AUDIO_UNAVAILABLE")
+    inventory = clean_inventory
     findings, refused, used_sources = _observations(
-        analysis.findings,
+        observed,
         inventory,
         analysis.duration_ms,
         payloads,
-        _authorized_source_receipts(media, validate_source_receipt) if frames else (),
+        lambda kind, proofs: _check_source(
+            kind, proofs, media, actor_id, validate_source_receipt, load_source_receipts
+        ),
     )
-    inventory += tuple(row for row, _ in used_sources.values())
+    inventory += tuple(proof.evidence for proof in used_sources.values())
     if refused:
         missing.append("REFERENCE_UNVERIFIED_OR_UNATTRIBUTED_CLAIM")
         if any(
@@ -1369,7 +1709,7 @@ def _analyze(
                 checked.text == item.text and used_sources.keys() & set(checked.refs)
                 for checked in findings
             )
-            for item in analysis.findings
+            for item in observed
         ):
             missing.append("REFERENCE_SOURCE_PROVENANCE_UNVERIFIED")
     if len(frames) < len(_SLOTS):
@@ -1387,10 +1727,7 @@ def _analyze(
 
     # 冲突或只有封面时，保留来源和帧，作品不占据有效参考数。
     timed_refs = {row.evidence_id for row in frames}
-    usable = (
-        any(timed_refs.intersection(item.refs) for item in findings)
-        and analysis.confidence != "low"
-    )
+    usable = any(timed_refs.intersection(item.refs) for item in findings) and confidence != "low"
     report = None
     if usable:
         timed = [item for item in findings if timed_refs.intersection(item.refs)]
@@ -1484,10 +1821,11 @@ def _analyze(
         frames,
         cover_evidence,
         tuple(sorted(set(missing))),
-        analysis.reviewed,
+        reviewed,
         tuple(proof for proof, _ in payloads),
         tuple(used_sources.values()),
         asset_versions=_asset_versions(media),
+        audio_proofs=audio_proofs,
     )
 
 
@@ -1504,6 +1842,8 @@ def analyze_reference_work(
     authorize_media: MediaAuthorization | None = None,
     authorize_call: CallAuthorization | None = None,
     validate_source_receipt: SourceAuthorization | None = None,
+    load_source_receipts: SourceLoader | None = None,
+    authorize_audio: AudioAuthorization | None = None,
 ) -> ReferenceWork | None:
     """单作品入口只消费当前报告已获准的规范候选。未知或别名返回缺位。"""
     _same_scope(discovery, scope, actor_id)
@@ -1523,8 +1863,19 @@ def analyze_reference_work(
         actor_id=actor_id or scope.owner_id,
         authorize_call=authorize_call,
         validate_source_receipt=validate_source_receipt,
+        load_source_receipts=load_source_receipts,
+        authorize_audio=authorize_audio,
     )
-    return _recheck_delivery(result, media, storage, authorize_media, validate_source_receipt)
+    return _recheck_delivery(
+        result,
+        media,
+        storage,
+        authorize_media,
+        validate_source_receipt,
+        load_source_receipts,
+        actor_id or scope.owner_id,
+        authorize_audio,
+    )
 
 
 def _verify_formats(
@@ -1718,6 +2069,9 @@ def _recheck_delivery(
     storage: StorageAdapter,
     authorize_media: MediaAuthorization | None,
     validate_source_receipt: SourceAuthorization | None,
+    load_source_receipts: SourceLoader | None,
+    actor_id: str,
+    authorize_audio: AudioAuthorization | None,
 ) -> ReferenceWork:
     if not item.media:
         return item
@@ -1749,11 +2103,88 @@ def _recheck_delivery(
             _check_cover_bytes(item.cover, media.cover, storage)
     except _REVIEW_MEDIA_ERRORS:
         return _exclude_delivery(item, "REFERENCE_DELIVERY_FRAME_UNAVAILABLE")
-    if item.source_proofs:
-        available = _authorized_source_receipts(media, validate_source_receipt)
-        if any(receipt not in available for _, receipt in item.source_proofs):
-            return _exclude_delivery(item, "REFERENCE_DELIVERY_SOURCE_UNAVAILABLE")
-    return item
+    inventory, audio_proofs = _filter_audio(item.media, item.audio_proofs, storage, authorize_audio)
+    missing = set(item.missing_reasons)
+    if inventory != item.media:
+        missing.add("REFERENCE_ASR_PARENT_AUDIO_UNAVAILABLE")
+    frames = {proof.frame.evidence_id: proof for proof in item.frame_proofs}
+    sources: dict[str, ReferenceSourceProof] = {}
+    source_refs = {proof.evidence.evidence_id for proof in item.source_proofs}
+    for previous in item.source_proofs:
+        refs = previous.evidence.input_refs
+        current = (
+            _check_source(
+                previous.receipt.kind,
+                [frames[ref] for ref in refs if ref in frames],
+                media,
+                actor_id,
+                validate_source_receipt,
+                load_source_receipts,
+            )
+            if refs and all(ref in frames for ref in refs)
+            else None
+        )
+        if current is None:
+            missing.add("REFERENCE_SOURCE_PROVENANCE_UNVERIFIED")
+        else:
+            sources[previous.evidence.evidence_id] = current
+
+    inventory = tuple(row for row in inventory if row.evidence_id not in source_refs) + tuple(
+        proof.evidence for proof in sources.values()
+    )
+    current_sources = tuple(sources.values())
+    if inventory == item.media and current_sources == item.source_proofs:
+        return item
+    report = item.work
+    if report is not None:
+        available = {row.evidence_id for row in inventory} | {item.raw.evidence.evidence_id}
+
+        def keep(findings: list[DiagnosisFinding]) -> list[DiagnosisFinding]:
+            result = []
+            for finding in findings:
+                refs = [
+                    sources[ref].evidence.evidence_id if ref in sources else ref
+                    for ref in finding.evidenceRefs
+                ]
+                if set(refs) <= available:
+                    result.append(finding.model_copy(update={"evidenceRefs": refs}))
+            return result
+
+        findings = keep(report.findings)
+        hooks = keep(report.hooks)
+        structure = keep(report.structure)
+        if not any(hook.text.startswith("口播钩子：") for hook in hooks):
+            missing.add("REFERENCE_ORAL_HOOK_UNAVAILABLE")
+        if not structure:
+            missing.add("REFERENCE_STRUCTURE_UNAVAILABLE")
+        if any(
+            finding.kind in {"observed", "confirmed"} and frames.keys() & set(finding.evidenceRefs)
+            for finding in (*findings, *hooks, *structure)
+        ):
+            report = report.model_copy(
+                update={
+                    "evidenceRefs": [
+                        item.raw.evidence.evidence_id,
+                        *(row.evidence_id for row in inventory),
+                    ],
+                    "findings": findings,
+                    "hooks": hooks,
+                    "structure": structure,
+                    "adaptable": keep(report.adaptable),
+                    "avoid": keep(report.avoid),
+                }
+            )
+        else:
+            report = None
+            missing.add("REFERENCE_TIMED_OBSERVATIONS_UNAVAILABLE")
+    return replace(
+        item,
+        work=report,
+        media=inventory,
+        audio_proofs=audio_proofs,
+        source_proofs=current_sources,
+        missing_reasons=tuple(sorted(missing)),
+    )
 
 
 def analyze_reference_works(
@@ -1770,6 +2201,8 @@ def analyze_reference_works(
     analysis_attempt_limit: int = REFERENCE_TARGET,
     authorize_call: CallAuthorization | None = None,
     validate_source_receipt: SourceAuthorization | None = None,
+    load_source_receipts: SourceLoader | None = None,
+    authorize_audio: AudioAuthorization | None = None,
 ) -> ReferenceAnalysis:
     """在当次授权与已批成本内按顺序补位，基准保留未入选的可信观察。"""
     _same_scope(discovery, scope, actor_id)
@@ -1800,7 +2233,14 @@ def analyze_reference_works(
         )
         works[:] = [
             _recheck_delivery(
-                item, media_by_work.get(item.id), storage, authorize_media, validate_source_receipt
+                item,
+                media_by_work.get(item.id),
+                storage,
+                authorize_media,
+                validate_source_receipt,
+                load_source_receipts,
+                actor_id or scope.owner_id,
+                authorize_audio,
             )
             for item in works
         ]
@@ -1819,6 +2259,8 @@ def analyze_reference_works(
             actor_id=actor_id or scope.owner_id,
             authorize_call=authorize_call,
             validate_source_receipt=validate_source_receipt,
+            load_source_receipts=load_source_receipts,
+            authorize_audio=authorize_audio,
             spend=spend,
         )
         works.append(item)

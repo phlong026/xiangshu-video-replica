@@ -1035,6 +1035,314 @@ def test_natural_color_transition_requires_real_frames_and_no_claim(
         assert finding.kind == "observed" and len(finding.evidenceRefs) == 2
 
 
+@pytest.mark.parametrize(
+    "change", ["unchanged", "overlap", "disjoint", "unavailable", "replacement"]
+)
+def test_delivery_reloads_current_source_set_for_exact_frames(storage, videos, change):
+    actor = "delegated-source-actor"
+    discovery = _discovery(replace(SCOPE, owner_id=actor), count=2)
+    first, second = [_id(row) for row in reversed(discovery.collection.works)]
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    media = replace(
+        sources[first], authorization_id="grant", authorization_version="p1", original_version="v1"
+    )
+    sources[first] = media
+    ai = content.ReferenceSourceReceipt(
+        "ai-start",
+        media.original,
+        "grant",
+        "v1",
+        "ai",
+        "p1",
+        start_pts=0,
+        end_pts=10240,
+        time_base="1/10240",
+    )
+    captured = (ai,)
+    advanced = False
+    queries = []
+
+    def current(query):
+        assert (query.actor_id, query.original, query.original_version) == (
+            actor,
+            media.original,
+            "v1",
+        )
+        assert (query.authorization_id, query.authorization_version) == ("grant", "p1")
+        ((_, pts, base),) = query.frame_points
+        assert (pts, base) == (0, "1/10240")
+        queries.append(query)
+        if advanced and change == "unavailable":
+            return None
+        return content.ReferenceSourceSnapshot(
+            "revision-2" if advanced else "revision-1", "d" * 64, captured
+        )
+
+    def model(request):
+        nonlocal advanced, captured
+        if request.evidence[0].work_id == second:
+            advanced = True
+            if change == "overlap":
+                captured = (ai, replace(ai, receipt_id="real-start", kind="real"))
+            elif change == "disjoint":
+                captured = (
+                    ai,
+                    replace(
+                        ai, receipt_id="real-later", kind="real", start_pts=10240, end_pts=20480
+                    ),
+                )
+            elif change == "replacement":
+                captured = (replace(ai, receipt_id="new-ai"),)
+            return _model(request)
+        opening = next(row for row in request.evidence if "opening" in row.covered_fields)
+        result = _model(request)
+        result["findings"].append(
+            {"aspect": "scene", "text": "这里是 AI 示意，并非实拍", "refs": [opening.evidence_id]}
+        )
+        return result
+
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        actor_id=actor,
+        storage=storage,
+        media_by_work=sources,
+        model=model,
+        load_source_receipts=current,
+    )
+    displayed = next(row for row in batch.works if row.id == first)
+    assert (
+        displayed.work is not None and batch.phase[1] == 2 and batch.action_reference_refs([first])
+    )
+    assert len(queries) == 2 and queries[0] == queries[1]
+    assert any(finding.kind == "observed" for finding in displayed.work.hooks)
+    if change in {"overlap", "unavailable"}:
+        assert not batch.private_source_checks()
+        assert not any("AI 示意" in row.text for row in displayed.work.findings)
+        assert not any("mediaProvenance" in row.covered_fields for row in batch.trusted_evidence)
+        assert "REFERENCE_SOURCE_PROVENANCE_UNVERIFIED" in displayed.missing_reasons
+    else:
+        (check,) = batch.private_source_checks().values()
+        assert check.revision == "revision-2" and check.snapshot_sha256 == "d" * 64
+        assert check.receipt.receipt_id == ("new-ai" if change == "replacement" else "ai-start")
+    if output := os.getenv("AD07_THIRD77_SAMPLES"):
+        Path(output, f"source-{change}.json").write_text(
+            json.dumps(
+                {
+                    "queries": [
+                        {
+                            "actorId": query.actor_id,
+                            "taskId": query.original.scope.task_id,
+                            "reportId": query.original.scope.report_id,
+                            "walletId": query.original.scope.owner_id,
+                            "originalUri": "<private-original>",
+                            "originalSha256": query.original.sha256,
+                            "originalVersion": query.original_version,
+                            "authorizationId": query.authorization_id,
+                            "authorizationVersion": query.authorization_version,
+                            "framePoints": query.frame_points,
+                        }
+                        for query in queries
+                    ],
+                    "currentKinds": [receipt.kind for receipt in captured],
+                    "privateSourceChecks": {
+                        ref: {
+                            "revision": proof.revision,
+                            "snapshotSha256": proof.snapshot_sha256,
+                            "receiptId": proof.receipt.receipt_id,
+                        }
+                        for ref, proof in batch.private_source_checks().items()
+                    },
+                    "missing": displayed.missing_reasons,
+                    "actionRefs": batch.action_reference_refs([first]),
+                    "coverage": batch.phase,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+
+@pytest.mark.parametrize("limit", [6, 7])
+def test_delivery_source_conflict_removes_coverage_and_allows_backfill(storage, videos, limit):
+    discovery = _discovery(count=7)
+    first, second = [_id(row) for row in discovery.collection.works[-1:-3:-1]]
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    first_media = replace(
+        sources[first], authorization_id="grant", authorization_version="p1", original_version="v1"
+    )
+    ai = content.ReferenceSourceReceipt(
+        "ai", first_media.original, "grant", "v1", "ai", "p1", whole_asset=True
+    )
+    real = replace(ai, receipt_id="real", kind="real")
+    sources[first] = replace(first_media, source_receipts=(ai,))
+
+    def model(request):
+        opening = next(row for row in request.evidence if "opening" in row.covered_fields)
+        if opening.work_id == first:
+            return {
+                "confidence": "high",
+                "conflict": False,
+                "findings": [
+                    {
+                        "aspect": "scene",
+                        "text": "这里是 AI 示意，并非实拍",
+                        "refs": [opening.evidence_id],
+                    }
+                ],
+            }
+        if opening.work_id == second:
+            sources[first] = replace(first_media, source_receipts=(ai, real))
+        return _model(request)
+
+    batch = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=model,
+        analysis_attempt_limit=limit,
+        validate_source_receipt=lambda receipt: receipt in (ai, real),
+    )
+    assert batch.phase[1] == limit - 1 and batch.spend.attempted == limit
+    first_item = next(item for item in batch.works if item.id == first)
+    assert first_item.work is None and not batch.private_source_checks()
+    assert "REFERENCE_SOURCE_PROVENANCE_UNVERIFIED" in first_item.missing_reasons
+    assert not any("mediaProvenance" in row.evidence.coveredFields for row in batch.grants())
+    assert not batch.action_reference_refs([first])
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["none", "asr-delete", "asr-change", "visual-delete", "review-change", "alias", "audio-revoke"],
+)
+def test_asr_parent_checked_before_each_use_and_delivery(storage, videos, monkeypatch, change):
+    discovery = _discovery(count=1)
+    sources = _sources(discovery, SCOPE, storage, videos["talking"])
+    (work,) = sources
+    put = storage.put_object
+    captured = {}
+    requests = {}
+    allowed = True
+    actual_analysis = content.analyze_work
+
+    def capture(key, data, *, content_type):
+        obj = put(key, data, content_type=content_type)
+        if content_type == "audio/mp4":
+            captured[obj.key] = data
+        return obj
+
+    def mutate(action):
+        (key,) = captured
+        if action.endswith("delete"):
+            storage.delete_object(key)
+        else:
+            put(key, b"changed", content_type="audio/mp4")
+
+    def collect(*args, **kwargs):
+        inventory = actual_analysis(*args, **kwargs)
+        if change == "alias":
+            ((key, data),) = captured.items()
+            alias = put(f"alias/{key}", data, content_type="audio/mp4")
+            inventory = replace(
+                inventory,
+                evidence=tuple(
+                    replace(row, asset_key=alias.key) if row.kind == "audio" else row
+                    for row in inventory.evidence
+                ),
+            )
+        return inventory
+
+    def asr(data, seconds):
+        assert (data,) == tuple(captured.values())
+        if change.startswith("asr-"):
+            mutate(change)
+        return _asr(data, seconds)
+
+    def model(request):
+        nonlocal allowed
+        operation = "review" if request.review else "visual"
+        requests[operation] = [row.evidence_id for row in request.evidence if row.kind == "asr"]
+        if change.startswith(operation + "-"):
+            mutate(change)
+        if operation == "visual" and change == "audio-revoke":
+            allowed = False
+        return {**_model(request), "conflict": not request.review}
+
+    def authorize_audio(proof):
+        assert proof.actor_id == SCOPE.owner_id and proof.original == sources[work].original
+        return allowed
+
+    monkeypatch.setattr(storage, "put_object", capture)
+    monkeypatch.setattr(content, "analyze_work", collect)
+    result = content.analyze_reference_works(
+        discovery,
+        scope=SCOPE,
+        storage=storage,
+        media_by_work=sources,
+        model=model,
+        transcribe=asr,
+        authorize_audio=authorize_audio,
+    )
+    (item,) = result.works
+    assert result.phase[1] == 1 and result.action_reference_refs([work])
+    assert (result.spend.asr_calls, result.spend.model_calls) == (1, 2)
+    assert bool(requests["visual"]) == (
+        change in {"none", "visual-delete", "review-change", "audio-revoke"}
+    )
+    assert bool(requests["review"]) == (change in {"none", "review-change"})
+    assert bool(result.private_asr_parents()) == (change == "none")
+    assert bool(result.private_audio_bindings()) == (change == "none")
+    assert any(hook.text.startswith("口播钩子") for hook in item.work.hooks) == (change == "none")
+    if change != "none":
+        assert "REFERENCE_ASR_PARENT_AUDIO_UNAVAILABLE" in item.missing_reasons
+        assert not any(row.kind in {"audio", "asr"} for row in result.trusted_evidence)
+        assert not any(
+            row.evidence.coveredFields in (["audio"], ["transcript"]) for row in result.grants()
+        )
+    else:
+        (audio_ref,) = result.private_asr_parents().values()
+        proof = result.private_audio_bindings()[audio_ref]
+        content.verify_reference_audio(
+            proof,
+            scope=SCOPE,
+            actor_id=SCOPE.owner_id,
+            storage=storage,
+            authorize_media=lambda asset: asset == sources[work].original,
+            authorize_audio=authorize_audio,
+        )
+        assert proof.size == len(captured[proof.segment.asset_key])
+    if output := os.getenv("AD07_THIRD77_SAMPLES"):
+        Path(output, f"audio-{change}.json").write_text(
+            json.dumps(
+                {
+                    "requests": requests,
+                    "spend": result.provenance_checkpoint()["spend"],
+                    "missing": item.missing_reasons,
+                    "parents": result.private_asr_parents(),
+                    "audioBindings": {
+                        ref: {
+                            "storageUri": "<private-audio>",
+                            "originalUri": "<private-original>",
+                            "size": proof.size,
+                            "sha256": proof.segment.content_sha256,
+                            "originalSha256": proof.original.sha256,
+                            "timeMs": proof.segment.time_ms,
+                            "endTimeMs": proof.segment.end_time_ms,
+                            "streamIndex": proof.stream_index,
+                        }
+                        for ref, proof in result.private_audio_bindings().items()
+                    },
+                    "actionRefs": result.action_reference_refs([work]),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+
 @pytest.mark.pg
 def test_r07_m1_publication_action_refs_http_and_private_evidence(
     client,

@@ -14,7 +14,8 @@ result = analyze_reference_works(
     transcribe=asr,
     authorize_media=authorize_current_asset,
     authorize_call=authorize_current_call,
-    validate_source_receipt=verify_current_source_receipt,
+    authorize_audio=authorize_current_audio_segment,
+    load_source_receipts=load_current_source_receipts,
     analysis_attempt_limit=approved_attempt_limit,
 )
 ```
@@ -25,7 +26,9 @@ result = analyze_reference_works(
 
 `authorize_media(AuthorizedMedia) -> bool` 从实际发起者的当前许可回查。`authorize_call(ReferenceCallInput) -> bool` 仅在同次原件及所用输入完成核验后于回调前执行。`operation` 为 `asr`、`visual` 或 `review`，含 `actor_id`、原件及其版本、授权 ID/版本。视觉和每次复核另外传 `evidence`、实际 `frame_proofs`、独立封面及其版本和许可。ASR 传实际音轨摘要及秒数；旧媒体回调未提供片段 PTS，只能由权威许可确认整件原片可用于 ASR，片段限定许可应拒绝。当前发起者或具体输入失效时不给后续模型或 ASR 回调发送素材。此前已调用的尝试计数保留，共享网关以实际物理调用收据计费。
 
-交付前再次查验入选和已采作品的当次许可、原件、已用帧、封面以及已输出的来源收据，先撤掉失效作品及所有语义、媒体、可信清单和行动引用，再按剩余批准额度补位。`provenance_checkpoint().deliveryRejections` 保留按观测 ID 记录的缺项，失效作品及其原始指标不再进入交付证据。组基准在相同收敛过程中重算。阶段内部不重放已调用的候选；恢复由共享 Worker 用新查证据、剩余额度与既有调用收据决定，权限恢复前不得补发旧请求。无剩余额度时保留实际覆盖及已发生消耗。
+交付前再次查验入选和已采作品的当次许可、原件、已用帧与封面。媒体资产失效时撤掉整条作品及关联证据和行动，`provenance_checkpoint().deliveryRejections` 按观测记录缺项。若失效仅涉及父音段或来源说明，撤掉相应转写、断言及其依赖，保留独立有效的观察。按实际仍有时间帧依据的作品重算覆盖、组基准和补位。阶段内部不重放已调用的候选。恢复由共享 Worker 用新查证据、剩余额度与既有调用收据决定，权限恢复前不得补发旧请求。无剩余额度时保留实际覆盖及已发生消耗。
+
+`authorize_audio(VerifiedReferenceAudio) -> bool` 由适配器核当次实际发起者、原件和许可版本、报告范围、私有父音段以及适用区间。模块采集完 `WorkAnalysis.evidence` 才调视觉。每次视觉、复核以及交付前按 `asr.derived_from` 回查父段，核对规范作品和作者、原件、起止毫秒、音轨（新 AD-06 提供 `stream_index`）、实际私有定位、发送字节长度与 SHA-256，并屏蔽失效转写及其派生。旧受控媒体没有音轨字段和音频原生 PTS，限已授权整件 ASR，区间保留 AD-06 给出的归一化起止毫秒。`ReferenceCallInput.audio_proofs` 对应每次视觉或复核实际收到的转写。`result.private_audio_bindings()` 用 `audioEvidenceId` 索引父段证明，`result.private_asr_parents()` 用转写证据 ID 索引父段 ID。发布锁、恢复和同版授权可用 `verify_reference_audio(proof, *, scope, actor_id, storage, authorize_media, authorize_audio)` 重查；应绑定锁定租约中的实际发起者及原件/许可版本。仅服务端持有私库定位和音段取证。
 
 ## R07 与行动卡装配
 
@@ -45,4 +48,4 @@ result = analyze_reference_works(
 
 R07 用受限的可观察句式及媒体类型约束模型文本。结构和画面变化需可定位的多个帧，开头文案、口播与对应开场来源对齐。自然颜色转换句式只在开头和中段实帧的受控像素采样同时支持颜色与顺序时保留。标注的专业断言走 AD-08 `assess_claim`，R07 的帧和音频不构成独立专业证明。未标注的入住、交付、真实竣工、现场摄录及梁体判断也不能成为观察或行动依据。
 
-`ReferenceSourceReceipt` 包含 `receipt_id`、绑定 `scope` 和规范作品作者的 `original`（含原件定位及 SHA）、`source_version`（原件版本）、`authorization_id`、`authorization_version`、`kind`。`kind` 为 `ai`、`render`、`real`、`mixed` 或 `unknown`。覆盖以明确的 `whole_asset` 或 `[start_pts,end_pts)` 与 `time_base` 表达，区间使用原生整数 PTS。`ReferenceMedia.source_receipts` 由当次可信采集提供，`validate_source_receipt(ReferenceSourceReceipt) -> bool` 由共享 Worker 按锁定租约的实际发起者回查。旧画像和作品级标签只用于路由。换片、版本失配、跨段、冲突或混合来源的说明保持待核。有据的 AI／渲染说明链接同原件收据及实际原帧；仅有这类说明的作品不进入行动引用。锁内持久化、恢复和同版 PNG 读取继续施行当前授权，原件定位及版本凭证只留私有域。
+`ReferenceSourceReceipt` 包含 `receipt_id`、绑定 `scope` 和规范作品作者的 `original`（含原件定位及 SHA）、`source_version`（原件版本）、`authorization_id`、`authorization_version`、`kind`。`kind` 为 `ai`、`render`、`real`、`mixed` 或 `unknown`。覆盖以明确的 `whole_asset` 或 `[start_pts,end_pts)` 与 `time_base` 表达，区间使用原生整数 PTS。生产 `load_source_receipts(ReferenceSourceQuery) -> ReferenceSourceSnapshot | None` 须以实际发起者和锁定租约查询同原件、版本及许可下对实际 `frame_points`（证据 ID、PTS、时基）覆盖范围有交叠的**全部当前权威收据**。`ReferenceSourceSnapshot` 返回非空 `revision`、权威集合 `sha256` 和 `receipts`。`None` 降级。发布过的每条来源说明交付时重新取整组并归纳，迟到冲突使确认和私有来源绑定撤下。锁内、恢复和同版 PNG 读回还需按 `result.private_source_checks()` 中的同一查询及实际帧绑定复核版本与权限。受控调用可用最新 `ReferenceMedia.source_receipts` 加 `validate_source_receipt` 检查整组输入。旧画像和作品级标签只用于路由。换片、版本失配、跨段、冲突或混合来源的说明保持待核。有据的 AI／渲染说明链接同原件收据及实际原帧。仅有这类说明的作品不进入行动引用。
