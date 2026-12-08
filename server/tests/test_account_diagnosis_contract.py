@@ -65,6 +65,29 @@ def test_v2_rejects_unbound_or_ambiguous_facts() -> None:
         )
 
 
+def test_frame_text_uses_existing_media_timing_and_references() -> None:
+    frame = _evidence().model_copy(update={"timeMs": 1200, "coveredFields": ("frame",)})
+    text = frame.model_copy(update={"evidenceId": "text-a", "coveredFields": ("frameText",)})
+    report = DiagnosisReportV2(
+        dataLevel="L1",
+        completeness="partial",
+        missingReasons=["OWN_SAMPLE_INSUFFICIENT"],
+        findings=[
+            DiagnosisFinding(
+                text='画面文字："ROOM A7"', kind="observed", evidenceRefs=["frame-a", "text-a"]
+            )
+        ],
+        evidence=[frame, text],
+    )
+    loaded = DiagnosisReportV2.model_validate_json(report.model_dump_json())
+    assert loaded.findings[0].evidenceRefs == [frame.evidenceId, text.evidenceId]
+    assert {(row.source, row.canonicalVideoId, row.timeMs) for row in loaded.evidence} == {
+        ("media", "example-video", 1200)
+    }
+    with pytest.raises(ValidationError, match="时间戳必须归属"):
+        DiagnosisEvidence.model_validate({**text.model_dump(), "source": "authorized"})
+
+
 @pytest.mark.parametrize(
     "patch",
     [{"timeMs": -1}, {"timeMs": "0"}, {"canonicalVideoId": None}, {"source": "public"}],

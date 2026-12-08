@@ -191,6 +191,291 @@ def test_v2_old_basic_snapshot_replays_without_rewriting_or_hiding_conflicts(
         ).fetchone() == (archived,)
 
 
+def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path
+):
+    import hashlib
+    import json
+
+    from PIL import Image, ImageDraw
+    from test_account_diagnosis_media_analysis import _ffmpeg
+    from test_account_diagnosis_paired_pg import _prepare_fixture
+
+    from app import account_diagnosis_paired_worker as paired
+    from app.account_diagnosis_media_analysis import Evidence, analyze_work
+    from app.asr import TranscriptResult
+
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    headers = actors.sub_headers
+    analysis, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    panel = tmp_path / "panel.png"
+    picture = Image.new("RGB", (128, 96), "white")
+    ImageDraw.Draw(picture).text((20, 40), "ROOM A7", fill="black")
+    picture.save(panel)
+    original = tmp_path / "panel.mp4"
+    _ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=128x96:r=10:d=6",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=16000:duration=6",
+        "-i",
+        str(panel),
+        "-filter_complex",
+        "[0:v][2:v]overlay=enable='gte(t,1.2)*lt(t,1.8)'[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "1:a",
+        "-c:v",
+        "mpeg4",
+        "-c:a",
+        "aac",
+        str(original),
+    )
+    video = original.read_bytes()
+    asset = storage.put_object("frame-text/authorized-panel.mp4", video, content_type="video/mp4")
+    digest = hashlib.sha256(video).hexdigest()
+    speech = "画面为住户搬入后到场摄录，现场已经有人居住。"
+    quoted_speech = "口播声称（内容待核）：" + json.dumps(speech, ensure_ascii=False)
+    quoted_panel = '画面文字："ROOM A7"'
+    repeated_input_ref = "same-collector-receipt"
+    text_works = {"own-1", "own-2"}
+    speech_work = "own-4"
+    good_frames = {}
+    rejected_supports = set()
+
+    def transcribe(data, seconds):
+        assert data and seconds > 0
+        return TranscriptResult(speech, seconds, "zh")
+
+    def collect(scope, actor_id, as_of):
+        inputs = analysis.collect(scope, actor_id, as_of)
+        supplied = dict(inputs.media)
+        for key, media in inputs.media.items():
+            name = key.canonical_video_id
+            if key.canonical_account_id != scope.target_account_id or (
+                name not in text_works and name != speech_work
+            ):
+                continue
+            media = replace(media, storage_uri=asset.uri, sha256=digest)
+            if name in text_works:
+                capture = analyze_work(
+                    key,
+                    scope=scope,
+                    media=media,
+                    storage=storage,
+                    profile=inputs.profiles[key],
+                )
+                frame = next(
+                    row for row in capture.evidence if row.kind == "frame" and row.time_ms == 1200
+                )
+                opening = next(
+                    row for row in capture.evidence if row.kind == "frame" and row.time_ms == 0
+                )
+                assert frame.asset_key
+                png = storage.get_object(frame.asset_key)
+                assert hashlib.sha256(png).hexdigest() == frame.content_sha256
+                assert png.startswith(b"\x89PNG")
+                good_frames[name] = frame.evidence_id
+                text = Evidence(
+                    repeated_input_ref,
+                    scope,
+                    key,
+                    "frame_text",
+                    "authorized",
+                    as_of,
+                    ("frameText",),
+                    time_ms=1200,
+                    original_sha256=digest,
+                    content_sha256=frame.content_sha256,
+                    text="ROOM A7",
+                )
+                invalid = (
+                    ("original", {"original_sha256": "0" * 64}),
+                    ("frame", {"content_sha256": opening.content_sha256}),
+                    ("time", {"time_ms": 1300}),
+                    ("work", {"work_id": replace(key, canonical_video_id="other-video")}),
+                    ("account", {"work_id": replace(key, canonical_account_id="other-account")}),
+                    ("scope", {"scope": replace(scope, report_id="other-report")}),
+                )
+                bad_records = tuple(
+                    replace(text, evidence_id=f"invalid-{case}", text=f"INVALID {case}", **fields)
+                    for case, fields in invalid
+                )
+                media = replace(media, supporting_evidence=(text, *bad_records))
+            supplied[key] = media
+
+        def model(request):
+            work = next(iter(request.evidence)).work_id
+            candidates = getattr(request, "candidates", ())
+            if work.canonical_video_id == speech_work and any(
+                row.kind == "asr" for row in request.evidence
+            ):
+                quote = next(item for item in candidates if item.text == quoted_speech)
+                selected = [quote]
+            else:
+                visual = next(
+                    (item for item in candidates if item.aspect == "scene" and item.claim is None),
+                    None,
+                )
+                selected = [visual] if visual else []
+                if work.canonical_video_id in text_works:
+                    text = next((item for item in candidates if item.text == quoted_panel), None)
+                    if text is not None:
+                        selected.append(text)
+                    rejected_supports.update(
+                        case
+                        for case in ("original", "frame", "time", "work", "account", "scope")
+                        if all(f"INVALID {case}" not in item.text for item in candidates)
+                    )
+            return {
+                "confidence": "high",
+                "conflict": False,
+                "findings": [
+                    item.model_dump(include={"aspect", "text", "refs", "claim"}, exclude_none=True)
+                    for item in selected
+                ],
+            }
+
+        return replace(inputs, media=supplied, model=model, transcribe=transcribe)
+
+    submitted = _submit(client, headers, "frame-text-e1466")
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    report_path = f"{V2}/reports/{report_id}"
+    orig_finish = paired.finish_task
+    blocked: list[str] = []
+
+    def finish(conn, *, report=None, **kwargs):
+        if report is None:
+            return orig_finish(conn, **kwargs)
+        basic = client.get(report_path, headers=headers).json()
+        before = diagnosis_effects(route_state, actors.wallet_owner_id)
+        assert basic["snapshotVersion"] == 1 and before.wallet == (92, 8)
+        text_row = next(row for row in report.report.evidence if "frameText" in row.coveredFields)
+        frame_id = good_frames[text_row.canonicalVideoId]
+        duplicate = report.report.model_copy(
+            update={"evidence": [*report.report.evidence, text_row]}
+        )
+        no_frame = report.report.model_copy(
+            update={
+                "evidence": [row for row in report.report.evidence if row.evidenceId != frame_id]
+            }
+        )
+        wrong_timestamp = report.report.model_copy(
+            update={
+                "evidence": [
+                    row.model_copy(update={"timeMs": 1300}) if row == text_row else row
+                    for row in report.report.evidence
+                ]
+            }
+        )
+        wrong_grant = tuple(
+            replace(row, owner_id="other-wallet") if row.evidence == text_row else row
+            for row in report.grants
+        )
+        for case, document, grants in (
+            ("duplicate-public-id", duplicate, report.grants),
+            (
+                "missing-frame",
+                no_frame,
+                tuple(row for row in report.grants if row.evidence.evidenceId != frame_id),
+            ),
+            ("wrong-public-time", wrong_timestamp, report.grants),
+            ("wrong-wallet-grant", report.report, wrong_grant),
+        ):
+            with pytest.raises(ValueError):
+                orig_finish(conn, report=prepare_report_snapshot(document, grants), **kwargs)
+            assert client.get(report_path, headers=headers).json() == basic
+            assert diagnosis_effects(route_state, actors.wallet_owner_id) == before
+            blocked.append(case)
+        return orig_finish(conn, report=report, **kwargs)
+
+    monkeypatch.setattr(paired, "finish_task", finish)
+    assert (
+        run_pg_worker_once(
+            worker_id="e1466-frame-text",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(analysis, collect=collect),
+        )
+        == 1
+    )
+    assert blocked == [
+        "duplicate-public-id",
+        "missing-frame",
+        "wrong-public-time",
+        "wrong-wallet-grant",
+    ]
+    assert rejected_supports == {"original", "frame", "time", "work", "account", "scope"}
+    task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
+    assert (task["status"], task["billedCredits"], task["reportAvailable"]) == ("PARTIAL", 0, True)
+    own_stage = next(row for row in task["stages"] if row["name"] == "own_analysis")
+    root = client.get(report_path, headers=headers).json()
+    assert root["snapshotVersion"] == 2
+    document = root["report"]
+    rows = {row["evidenceId"]: row for row in document["evidence"]}
+    comparison = document["modules"]["ownComparison"]["data"]
+    works = {row["canonicalVideoId"]: row for row in comparison["high"] + comparison["low"]}
+    assert speech_work not in works
+    assert len(works) == own_stage["processed"] == document["coverage"]["ownAnalyzed"] == 3
+    claim = next(row for row in document["findings"] if row["text"] == quoted_speech)
+    assert claim["kind"] == "unknown" and claim["confidence"] == "low"
+    assert {rows[ref]["canonicalVideoId"] for ref in claim["evidenceRefs"]} == {speech_work}
+    assert not any(
+        finding["kind"] != "unknown" and speech in finding["text"]
+        for finding in [
+            *document["findings"],
+            *(f for work in works.values() for f in work["findings"]),
+        ]
+    )
+    text_refs = set()
+    observed_refs = set(claim["evidenceRefs"])
+    for name in text_works:
+        finding = next(row for row in works[name]["findings"] if row["text"] == quoted_panel)
+        assert finding["kind"] == "observed"
+        assert good_frames[name] in finding["evidenceRefs"]
+        linked = [rows[ref] for ref in finding["evidenceRefs"]]
+        text = next(row for row in linked if "frameText" in row["coveredFields"])
+        assert {(row["source"], row["canonicalVideoId"], row["timeMs"]) for row in linked} == {
+            ("media", name, 1200)
+        }
+        text_refs.add(text["evidenceId"])
+        observed_refs.update(finding["evidenceRefs"])
+    assert len(text_refs) == 2 and repeated_input_ref not in text_refs
+    assert "OWN_MEDIA_SUPPORT_UNAVAILABLE" in document["missingReasons"]
+    for ref in observed_refs:
+        path = f"{report_path}/evidence/{ref}"
+        response = client.get(path, headers=headers, params={"snapshotVersion": 2})
+        assert response.status_code == 200 and response.json()["evidence"] == rows[ref]
+        _assert_error(
+            client.get(path, headers=headers, params={"snapshotVersion": 1}),
+            404,
+            "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+        )
+        for foreign in (actors.outsider_headers, actors.master_headers):
+            _assert_error(
+                client.get(path, headers=foreign),
+                404,
+                "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+            )
+    after = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert after.wallet == (100, 0) and after.free_grants == [(V1_REPORT_ID,)]
+    assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in after.snapshots] == [1, 2]
+    print(
+        "e1466: two scope-specific frame text grants + original frames at 1200 ms; "
+        "one unknown-only speech retained; own coverage 3/6; "
+        "source and publish negatives rejected; "
+        "wallet 92+8 held then 100+0, RESERVE/RELEASE, billing 0"
+    )
+
+
 def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
     client, route_state, diagnosis_principals, monkeypatch, storage, videos
 ):
