@@ -16,6 +16,7 @@ from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principal
 from PIL import Image
 from test_account_diagnosis_media_analysis import storage, videos  # noqa: F401
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
+from test_account_diagnosis_source import _benchmark_profile, _pool_work
 from test_account_diagnosis_v2_pg import V2, _submit, client  # noqa: F401
 from test_customer_registration import client as registration_client  # noqa: F401
 from test_customer_registration import registration_dsn, route_state  # noqa: F401
@@ -30,12 +31,14 @@ from app.account_diagnosis_benchmark import (
     CapturedWork,
     CaptureSource,
     QueryPlan,
+    discover_benchmarks,
     screen_benchmark_candidates,
 )
 from app.account_diagnosis_content import ReferenceMedia
 from app.account_diagnosis_contract import prepare_report_snapshot, validate_report_document
 from app.account_diagnosis_job import (
     bind_canonical_account,
+    checkpoint_for,
     finish_task,
     publish_basic_report,
     record_phase,
@@ -468,10 +471,12 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     videos,
 ):
     actor = diagnosis_principals
-    response = _submit(client, actor.master_headers, "ad07-reference-proof")
+    actor.set_sub_scope(client, ["account_diagnosis"])
+    response = _submit(client, actor.sub_headers, "ad07-reference-proof")
     assert response.status_code == 202, response.text
     task = response.json()
     lease = _acquire(route_state)
+    assert lease.actor_id == actor.sub_id and lease.wallet_owner_id == actor.wallet_owner_id
     scope = EvidenceScope(
         task["reportId"], lease.task_id, actor.wallet_owner_id, SCOPE.target_account_id
     )
@@ -491,7 +496,35 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     for stage in ("own_analysis", "benchmark"):
         _mark_stage(route_state, lease, stage)
 
-    public = _discovery(scope, count=4)
+    profile, mix = _benchmark_profile()
+    capture_scope = BenchmarkScope(
+        lease.task_id, scope.report_id, lease.actor_id, scope.target_account_id
+    )
+    with psycopg.connect(route_state) as raw:
+        _pool_work(raw, "911011", owner=actor.sub_id)
+        _pool_work(raw, "911012", owner=actor.wallet_owner_id)
+        pool = discover_benchmarks(
+            BusinessConnection.postgres(raw),
+            scope=capture_scope,
+            profile=profile,
+            content_mix=mix,
+            external_search_allowed=False,
+            now=NOW,
+        )
+    assert pool.collection.physical_search_requests == 0
+    assert {row.canonical_video_id for row in pool.collection.works} == {"911011"}
+    assert pool.collection.works[0].source == CaptureSource.PRIVATE_POOL
+    pool_result = content.analyze_reference_works(
+        pool,
+        scope=scope,
+        actor_id=lease.actor_id,
+        storage=storage,
+        media_by_work={},
+    )
+    assert pool_result.phase == ("skipped", 0, 6)
+    assert "REFERENCE_SOURCE_OR_IDENTITY_UNVERIFIED" in pool_result.missing_reasons
+
+    public = _discovery(replace(scope, owner_id=lease.actor_id), count=4)
     private = replace(
         public.collection.works[-1], source=CaptureSource.PRIVATE_POOL, title="乡墅造价私有测试标题"
     )
@@ -501,6 +534,7 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     batch = content.analyze_reference_works(
         discovery,
         scope=scope,
+        actor_id=lease.actor_id,
         storage=storage,
         media_by_work=sources,
         model=_model,
@@ -527,6 +561,9 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
             processed=processed,
             checkpoint=batch.provenance_checkpoint(),
         )
+        phase, checkpoint = checkpoint_for(conn, lease=lease, phase="reference_analysis")
+        assert (phase.status, phase.processed, phase.target) == batch.phase
+        assert checkpoint == batch.provenance_checkpoint()
     for stage in ("synthesis", "action_plan"):
         _mark_stage(route_state, lease, stage)
 
@@ -577,8 +614,9 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     assert finished.status == "PARTIAL" and finished.billed_credits == 0
     assert diagnosis_effects(route_state, actor.wallet_owner_id).wallet == (100, 0)
     root = f"{V2}/reports/{scope.report_id}"
-    saved = client.get(root, headers=actor.master_headers)
+    saved = client.get(root, headers=actor.sub_headers)
     assert saved.status_code == 200, saved.text
+    assert client.get(root, headers=actor.master_headers).status_code == 404
     payload = saved.json()
     assert payload["snapshotVersion"] == 2
     assert payload["report"]["coverage"]["referenceAnalyzed"] == 3
@@ -586,15 +624,14 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
     assert "乡墅造价私有测试标题" not in saved.text and "authorized/" not in saved.text
     for ref in (*refs, private_evidence.evidence_id, batch.derived_metrics[0].evidence.evidence_id):
         url = f"{root}/evidence/{ref}"
-        read = client.get(url, headers=actor.master_headers)
+        read = client.get(url, headers=actor.sub_headers)
         assert read.status_code == 200, read.text
         assert read.headers["Cache-Control"] == "no-store"
         assert read.json()["evidence"]["evidenceId"] == ref
         assert client.get(url, headers=actor.outsider_headers).status_code == 404
-        assert client.get(url, headers=actor.sub_headers).status_code in (403, 404)
-        assert (
-            client.get(f"{url}?snapshotVersion=1", headers=actor.master_headers).status_code == 404
-        )
+        assert client.get(url, headers=actor.master_headers).status_code == 404
+        assert client.get(url).status_code == 401
+        assert client.get(f"{url}?snapshotVersion=1", headers=actor.sub_headers).status_code == 404
     audit = os.getenv("AD07_TEST_EVIDENCE_PATH")
     if audit:
         Path(audit).write_text(
@@ -606,6 +643,10 @@ def test_r07_m1_publication_action_refs_http_and_private_evidence(
                     "billedCredits": finished.billed_credits,
                     "phase": batch.phase,
                     "verifiedActions": refs,
+                    "delegatedActorVerified": True,
+                    "sameWalletOtherActorDenied": True,
+                    "privatePoolWithoutSearch": {"accessibleCount": 1, "usableCount": 0},
+                    "provenance": checkpoint,
                     "inputRefs": {
                         item.evidence.evidence_id: item.evidence.input_refs
                         for item in batch.derived_metrics
