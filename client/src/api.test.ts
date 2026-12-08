@@ -1,5 +1,6 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { paths } from "./generated/api";
 import { sampleFactsShot } from "./test/shotFacts";
 
 const nativeDownload = vi.hoisted(() => ({
@@ -196,6 +197,48 @@ describe("账号诊断 V2 API", () => {
       status: 403,
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("V2 兼容请求参数和业务拒绝两类 422", async () => {
+    type SubmissionError =
+      paths["/api/account-diagnosis/v2/tasks"]["post"]["responses"][422]["content"]["application/json"];
+    const invalidRequest: SubmissionError = {
+      detail: [
+        {
+          loc: ["body", "maxCredits"],
+          type: "int_type",
+          msg: "Input should be a valid integer",
+          input: "sample",
+        },
+      ],
+    };
+    const refused: SubmissionError = {
+      detail: {
+        code: "ACCOUNT_DIAGNOSIS_UNSUPPORTED_PLATFORM",
+        message: "目前仅支持抖音账号诊断。",
+      },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(invalidRequest, { status: 422 }))
+      .mockResolvedValueOnce(Response.json(refused, { status: 422 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const payload = { input: "example", maxCredits: 1 };
+    await expect(
+      createAccountDiagnosisV2Task(payload, "validation"),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: "VALIDATION_ERROR",
+      message: "诊断任务提交失败：提交参数：格式不正确，请检查后重试",
+    });
+    await expect(
+      createAccountDiagnosisV2Task(payload, "business"),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: "ACCOUNT_DIAGNOSIS_UNSUPPORTED_PLATFORM",
+      message: expect.stringContaining("目前仅支持抖音账号诊断"),
+    });
   });
 
   it("提交保留调用者确认的额度和幂等键，证据读取携带快照版本", async () => {

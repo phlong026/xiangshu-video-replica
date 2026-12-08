@@ -12055,6 +12055,10 @@ export interface components {
       followerCount?: number | null;
       matchReason: components["schemas"]["DiagnosisFinding"];
     };
+    /** DiagnosisBusinessErrorResponse */
+    DiagnosisBusinessErrorResponse: {
+      detail: components["schemas"]["DiagnosisErrorDetail"];
+    };
     /** DiagnosisBusinessProfile */
     DiagnosisBusinessProfile: {
       /** Business */
@@ -12138,6 +12142,13 @@ export interface components {
       referenceTarget: number;
       /** Referenceanalyzed */
       referenceAnalyzed: number;
+    };
+    /** DiagnosisErrorDetail */
+    DiagnosisErrorDetail: {
+      /** Code */
+      code: string;
+      /** Message */
+      message: string;
     };
     /** DiagnosisEvidence */
     DiagnosisEvidence: {
@@ -12745,6 +12756,22 @@ export interface components {
       /** Materials */
       materials: string[];
       rationale: components["schemas"]["DiagnosisFinding"];
+    };
+    /** DiagnosisValidationErrorResponse */
+    DiagnosisValidationErrorResponse: {
+      /** Detail */
+      detail: components["schemas"]["DiagnosisValidationIssue"][];
+    };
+    /** DiagnosisValidationIssue */
+    DiagnosisValidationIssue: {
+      /** Loc */
+      loc: (string | number)[];
+      /** Msg */
+      msg: string;
+      /** Type */
+      type: string;
+    } & {
+      [key: string]: unknown;
     };
     /** DiagnosisWork */
     DiagnosisWork: {
@@ -34105,13 +34132,53 @@ export interface operations {
           "application/json": components["schemas"]["DiagnosisQuoteResponse"];
         };
       };
-      /** @description Validation Error */
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
     };
@@ -34151,13 +34218,91 @@ export interface operations {
           "application/json": components["schemas"]["DiagnosisTaskSubmissionResponse"];
         };
       };
-      /** @description Validation Error */
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 付费资格或可用积分不足。 */
+      402: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 任务不存在或不在访问范围（ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND）。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 已有任务进行中、幂等键已用于其他诊断或报价变动。 */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败，或账号链接、平台、报价或幂等键不满足业务规则。 */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
+          "application/json":
+            | components["schemas"]["DiagnosisValidationErrorResponse"]
+            | components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 达到同一目标账号的当日诊断上限（ACCOUNT_DIAGNOSIS_DAILY_LIMIT）。 */
+      429: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description V2 已关闭、报价未配置、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
     };
@@ -34185,13 +34330,62 @@ export interface operations {
           "application/json": components["schemas"]["DiagnosisTaskResponse"];
         };
       };
-      /** @description Validation Error */
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 任务不存在或不在访问范围（ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND）。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
     };
@@ -34219,13 +34413,62 @@ export interface operations {
           "application/json": components["schemas"]["DiagnosisTaskResponse"];
         };
       };
-      /** @description Validation Error */
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 任务不存在或不在访问范围（ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND）。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
     };
@@ -34253,13 +34496,63 @@ export interface operations {
           "application/json": components["schemas"]["DiagnosisReportResponse"];
         };
       };
-      /** @description Validation Error */
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 报告不存在、未就绪或不在访问范围（ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND）。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 报告版本或数据无效（ACCOUNT_DIAGNOSIS_INVALID_REPORT），或服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
     };
@@ -34290,13 +34583,63 @@ export interface operations {
           "application/json": components["schemas"]["DiagnosisEvidenceResponse"];
         };
       };
-      /** @description Validation Error */
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 报告不可读、证据不存在或请求的快照版本不匹配。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
       422: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 报告版本或数据无效（ACCOUNT_DIAGNOSIS_INVALID_REPORT），或服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
     };

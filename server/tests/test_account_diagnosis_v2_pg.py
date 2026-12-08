@@ -20,7 +20,7 @@ from test_customer_registration import (
 )
 from test_customer_registration import registration_dsn, route_state  # noqa: F401
 
-from app.account_diagnosis_contract import prepare_report_snapshot
+from app.account_diagnosis_contract import prepare_report_snapshot, validate_report_document
 from app.account_diagnosis_entitlement import release_free_quota
 from app.account_diagnosis_job import (
     PHASES,
@@ -75,6 +75,27 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
         "$ref": "#/components/schemas/DiagnosisTaskRequest",
     }
     assert any(p["name"] == "Idempotency-Key" and p["required"] for p in post["parameters"])
+    shared_errors = {"401", "403", "422", "500", "503"}
+    assert set(post["responses"]) == shared_errors | {"200", "202", "402", "404", "409", "429"}
+    assert set(paths[f"{V2}/quote"]["get"]["responses"]) == shared_errors | {"200"}
+    for suffix, method in (
+        ("tasks/{task_id}", "get"),
+        ("tasks/{task_id}/cancel", "post"),
+        ("reports/{report_id}", "get"),
+        ("reports/{report_id}/evidence/{evidence_id}", "get"),
+    ):
+        assert set(paths[f"{V2}/{suffix}"][method]["responses"]) == shared_errors | {"200", "404"}
+    assert {
+        entry["$ref"]
+        for entry in post["responses"]["422"]["content"]["application/json"]["schema"]["anyOf"]
+    } == {
+        "#/components/schemas/DiagnosisValidationErrorResponse",
+        "#/components/schemas/DiagnosisBusinessErrorResponse",
+    }
+    assert set(paths[f"{V2}/reports/{{report_id}}"]["get"]["responses"]["500"]["content"]) == {
+        "application/json",
+        "text/plain",
+    }
     assert f"{V2}/quote" in paths and f"{V2}/tasks/{{task_id}}/cancel" in paths
     assert f"{V2}/reports/{{report_id}}/evidence/{{evidence_id}}" in paths
     report = schema["components"]["schemas"]["DiagnosisReportResponse"]
@@ -113,6 +134,25 @@ def test_v2_report_scope_stable_links_and_atomic_delivery(
         422,
         "ACCOUNT_LINK_UNSUPPORTED",
     )
+    validation = client.post(
+        f"{V2}/tasks",
+        headers=master,
+        json={"input": ACCOUNT_LINK, "maxCredits": "8"},
+    )
+    assert validation.status_code == 422
+    assert {tuple(issue["loc"]) for issue in validation.json()["detail"]} == {
+        ("header", "Idempotency-Key"),
+        ("body", "maxCredits"),
+    }
+    _assert_error(
+        client.post(
+            f"{V2}/tasks",
+            headers={**master, "Idempotency-Key": "invalid-platform"},
+            json={"input": ACCOUNT_LINK, "platform": "unsupported", "maxCredits": 8},
+        ),
+        422,
+        "ACCOUNT_DIAGNOSIS_UNSUPPORTED_PLATFORM",
+    )
     assert effects() == original
     submitted = _submit(client, master, "original-key")
     assert submitted.status_code == 202, submitted.text
@@ -140,11 +180,26 @@ def test_v2_report_scope_stable_links_and_atomic_delivery(
             canonical_account_id=CANONICAL_ID,
         )
     _mark_stage(route_state, lease, "snapshot")
+    basic_doc, grants = _report_and_grants(lease, task["reportId"])
+    broken_basic = basic_doc.model_copy(deep=True)
+    del broken_basic.modules
+    unready = effects()
+    with pytest.raises(ValueError, match="modules"), psycopg.connect(route_state) as raw:
+        publish_basic_report(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            report=prepare_report_snapshot(broken_basic, grants),
+        )
+    assert effects() == unready
+    assert not client.get(task_path, headers=master).json()["reportAvailable"]
+    _assert_error(
+        client.get(report_path, headers=master), 404, "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND"
+    )
     with psycopg.connect(route_state) as raw:
         publish_basic_report(
             BusinessConnection.postgres(raw),
             lease=lease,
-            report=prepare_report_snapshot(*_report_and_grants(lease, task["reportId"])),
+            report=prepare_report_snapshot(basic_doc, grants),
         )
     basic_response = client.get(report_path, headers=master)
     assert basic_response.status_code == 200, basic_response.text
@@ -157,6 +212,9 @@ def test_v2_report_scope_stable_links_and_atomic_delivery(
     assert running["status"] == "RUNNING" and running["reportAvailable"]
     assert running["stages"][0]["processed"] == basic["report"]["legacyScore"]["sample_size"] == 2
     assert client.get(evidence_path, headers=master).json()["evidence"]["timeMs"] == 0
+    invalid_version = client.get(evidence_path, headers=master, params={"snapshotVersion": 0})
+    assert invalid_version.status_code == 422
+    assert invalid_version.json()["detail"][0]["loc"] == ["query", "snapshotVersion"]
     _assert_error(
         client.get(f"{report_path}/evidence/forged", headers=master),
         404,
@@ -195,17 +253,53 @@ def test_v2_report_scope_stable_links_and_atomic_delivery(
         _mark_stage(route_state, lease, phase)
     final_doc, grants = _report_and_grants(lease, task["reportId"], complete=True)
     publication = prepare_report_snapshot(final_doc, grants)
-    invalid = final_doc.model_copy(deep=True)
-    invalid.evidence[0] = invalid.evidence[0].model_copy(update={"timeMs": 20})
-    with pytest.raises(ValueError, match="授权采集记录"), psycopg.connect(route_state) as raw:
-        finish_task(
-            BusinessConnection.postgres(raw),
-            lease=lease,
-            status="SUCCEEDED",
-            report=prepare_report_snapshot(invalid, grants),
+    missing_modules = final_doc.model_copy(deep=True)
+    del missing_modules.modules
+    empty = final_doc.model_copy(deep=True)
+    empty.legacyScore.sample_size = 0
+    empty.coverage = empty.coverage.model_copy(
+        update=dict.fromkeys(
+            (
+                "ownTarget",
+                "ownAnalyzed",
+                "benchmarkTarget",
+                "benchmarkFound",
+                "referenceTarget",
+                "referenceAnalyzed",
+            ),
+            0,
         )
-    assert client.get(report_path, headers=master).json() == basic
-    assert effects() == before
+    )
+    comparison = empty.modules.ownComparison.data
+    assert comparison is not None
+    comparison.high.clear()
+    comparison.low.clear()
+    for module in (
+        empty.modules.benchmarkAccounts,
+        empty.modules.referenceWorks,
+        empty.modules.actionCards,
+    ):
+        assert module.data is not None
+        module.data.clear()
+    mismatched = final_doc.model_copy(deep=True)
+    mismatched.legacyScore.sample_size += 1
+    wrong_evidence = final_doc.model_copy(deep=True)
+    wrong_evidence.evidence[0] = wrong_evidence.evidence[0].model_copy(update={"timeMs": 20})
+    for invalid, reason in (
+        (missing_modules, "modules"),
+        (empty, "完整报告须提供自身高低对比"),
+        (mismatched, "基础报告样本数与采集阶段不一致"),
+        (wrong_evidence, "授权采集记录"),
+    ):
+        with pytest.raises(ValueError, match=reason), psycopg.connect(route_state) as raw:
+            finish_task(
+                BusinessConnection.postgres(raw),
+                lease=lease,
+                status="SUCCEEDED",
+                report=prepare_report_snapshot(invalid, grants),
+            )
+        assert client.get(report_path, headers=master).json() == basic
+        assert effects() == before
     with pytest.raises(RuntimeError, match="测试回滚"), psycopg.connect(route_state) as raw:
         finish_task(
             BusinessConnection.postgres(raw), lease=lease, status="SUCCEEDED", report=publication
@@ -458,3 +552,93 @@ def test_v2_http_cancels_accepted_task_while_disabled(
     assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
     assert client.post(path, headers=master).json() == canceled
     assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
+
+
+@pytest.mark.parametrize("free", [False, True], ids=["paid-hold", "free-hold"])
+def test_v2_partial_with_evidenced_content_releases_reservation(
+    client,
+    route_state,
+    diagnosis_principals: DiagnosisPrincipals,
+    free: bool,
+):
+    actor = diagnosis_principals
+    owner = actor.wallet_owner_id
+    headers = actor.master_headers
+    if free:
+        with psycopg.connect(route_state) as raw:
+            release_free_quota(
+                BusinessConnection.postgres(raw), owner_id=owner, report_id=V1_REPORT_ID
+            )
+    submitted = _submit(client, headers, "insufficient-peer-samples")
+    assert submitted.status_code == 202, submitted.text
+    task = submitted.json()
+    assert task["isFree"] == free
+    report_path = f"{V2}/reports/{task['reportId']}"
+    lease = _acquire(route_state)
+    with psycopg.connect(route_state) as raw:
+        bind_canonical_account(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            canonical_account_id=CANONICAL_ID,
+        )
+    _mark_stage(route_state, lease, "snapshot")
+    with psycopg.connect(route_state) as raw:
+        publish_basic_report(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            report=prepare_report_snapshot(*_report_and_grants(lease, task["reportId"])),
+        )
+    _mark_stage(route_state, lease, "own_analysis")
+    full, grants = _report_and_grants(lease, task["reportId"], complete=True)
+    doc = full.model_dump(mode="json")
+    doc.update(
+        completeness="partial",
+        analysisStage="own_analysis",
+        missingReasons=["ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE"],
+    )
+    doc["coverage"].update(benchmarkFound=0, referenceAnalyzed=0)
+    doc["evidence"] = [
+        entry for entry in doc["evidence"] if entry["canonicalAccountId"] == CANONICAL_ID
+    ]
+    for module in ("benchmarkAccounts", "referenceWorks", "actionCards"):
+        doc["modules"][module] = {
+            "status": "unavailable",
+            "missingReasons": ["未找到可验证的同行样本。"],
+        }
+    partial = validate_report_document(doc)
+    before = diagnosis_effects(route_state, owner)
+    assert before.wallet == ((100, 0) if free else (92, 8))
+    assert before.free_grants == ([(task["reportId"],)] if free else [(V1_REPORT_ID,)])
+    broken = partial.model_copy(deep=True)
+    del broken.modules
+    with pytest.raises(ValueError, match="modules"), psycopg.connect(route_state) as raw:
+        finish_task(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            status="PARTIAL",
+            report=prepare_report_snapshot(broken, grants),
+            error_code="ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE",
+        )
+    assert diagnosis_effects(route_state, owner) == before
+    assert client.get(report_path, headers=headers).json()["snapshotVersion"] == 1
+    with psycopg.connect(route_state) as raw:
+        finished = finish_task(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            status="PARTIAL",
+            report=prepare_report_snapshot(partial, grants),
+            error_code="ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE",
+        )
+    response = client.get(report_path, headers=headers)
+    assert response.status_code == 200, response.text
+    assert finished.status == "PARTIAL" and finished.billed_credits == 0
+    saved = response.json()
+    assert saved["reportId"] == task["reportId"] and saved["snapshotVersion"] == 2
+    assert saved["report"]["coverage"]["ownAnalyzed"] == 2
+    assert saved["report"]["modules"]["referenceWorks"]["missingReasons"] == [
+        "未找到可验证的同行样本。"
+    ]
+    after = diagnosis_effects(route_state, owner)
+    assert after.wallet == (100, 0)
+    assert after.free_grants == ([] if free else [(V1_REPORT_ID,)])
+    assert [entry[0] for entry in after.ledger] == ([] if free else ["RESERVE", "RELEASE"])

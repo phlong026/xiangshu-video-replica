@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Header, HTTPException, Query, Response
-from pydantic import AwareDatetime, Field, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 
 from app.account_diagnosis_contract import (
     Count,
@@ -15,6 +15,7 @@ from app.account_diagnosis_contract import (
     DiagnosisModel,
     DiagnosisReportDocumentV2,
     DiagnosisStage,
+    validate_report_document,
 )
 from app.account_diagnosis_job import (
     DEFAULT_CONFIG_VERSION,
@@ -28,13 +29,78 @@ from app.account_diagnosis_job import (
 from app.auth import AuthenticatedUser, Database
 from app.db_portable import BusinessConnection
 
-router = APIRouter(prefix="/api/account-diagnosis/v2", tags=["account-diagnosis"])
-
 BusinessText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)
 ]
 TaskStatus = Literal["QUEUED", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELED"]
 TaskDisposition = Literal["created", "in_flight", "idempotent", "cached"]
+
+
+class DiagnosisErrorDetail(DiagnosisModel):
+    code: str
+    message: str
+
+
+class DiagnosisBusinessErrorResponse(DiagnosisModel):
+    detail: DiagnosisErrorDetail
+
+
+class DiagnosisValidationIssue(BaseModel):
+    # FastAPI 会按错误类型附带 input、ctx 等信息。
+    model_config = ConfigDict(extra="allow")
+
+    loc: list[str | int]
+    msg: str
+    type: str
+
+
+class DiagnosisValidationErrorResponse(DiagnosisModel):
+    detail: list[DiagnosisValidationIssue]
+
+
+_INTERNAL_ERROR = {
+    "description": "服务内部错误。",
+    "content": {"text/plain": {"schema": {"type": "string"}}},
+}
+_INVALID_ARGUMENTS = {
+    "model": DiagnosisValidationErrorResponse,
+    "description": "请求参数校验失败。",
+}
+_TASK_NOT_FOUND = {
+    "model": DiagnosisBusinessErrorResponse,
+    "description": "任务不存在或不在访问范围（ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND）。",
+}
+_REPORT_ERRORS: dict[int | str, dict[str, Any]] = {
+    404: {
+        "model": DiagnosisBusinessErrorResponse,
+        "description": "报告不存在、未就绪或不在访问范围（ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND）。",
+    },
+    500: {
+        **_INTERNAL_ERROR,
+        "model": DiagnosisBusinessErrorResponse,
+        "description": "报告版本或数据无效（ACCOUNT_DIAGNOSIS_INVALID_REPORT），或服务内部错误。",
+    },
+}
+router = APIRouter(
+    prefix="/api/account-diagnosis/v2",
+    tags=["account-diagnosis"],
+    responses={
+        401: {
+            "model": DiagnosisBusinessErrorResponse,
+            "description": "会话缺失、无效或已失效。",
+        },
+        403: {
+            "model": DiagnosisBusinessErrorResponse | DiagnosisErrorDetail,
+            "description": "业务权限不足或请求未通过服务入口限制。",
+        },
+        422: _INVALID_ARGUMENTS,
+        500: _INTERNAL_ERROR,
+        503: {
+            "model": DiagnosisBusinessErrorResponse | DiagnosisErrorDetail,
+            "description": "数据库、会话服务或服务入口暂不可用。",
+        },
+    },
+)
 
 
 class DiagnosisBusinessProfile(DiagnosisModel):
@@ -141,9 +207,7 @@ def _report_response(
 ) -> DiagnosisReportResponse:
     snapshot = get_task_report(conn, actor_id=actor_id, report_id=report_id)
     try:
-        if snapshot.report.get("schemaVersion") != 2:
-            raise ValueError("报告版本不可用")
-        report = DiagnosisReportDocumentV2.model_validate(snapshot.report)
+        report = validate_report_document(snapshot.report)
         if report.configVersion != snapshot.config_version:
             raise ValueError("报告配置版本与快照不一致")
         return DiagnosisReportResponse(
@@ -178,7 +242,31 @@ def get_account_diagnosis_v2_quote(
     )
 
 
-@router.post("/tasks", status_code=202, responses={200: {"model": DiagnosisTaskSubmissionResponse}})
+@router.post(
+    "/tasks",
+    status_code=202,
+    responses={
+        200: {"model": DiagnosisTaskSubmissionResponse},
+        402: {"model": DiagnosisBusinessErrorResponse, "description": "付费资格或可用积分不足。"},
+        404: _TASK_NOT_FOUND,
+        409: {
+            "model": DiagnosisBusinessErrorResponse,
+            "description": "已有任务进行中、幂等键已用于其他诊断或报价变动。",
+        },
+        422: {
+            "model": DiagnosisValidationErrorResponse | DiagnosisBusinessErrorResponse,
+            "description": "请求参数校验失败，或账号链接、平台、报价或幂等键不满足业务规则。",
+        },
+        429: {
+            "model": DiagnosisBusinessErrorResponse,
+            "description": "达到同一目标账号的当日诊断上限（ACCOUNT_DIAGNOSIS_DAILY_LIMIT）。",
+        },
+        503: {
+            "model": DiagnosisBusinessErrorResponse | DiagnosisErrorDetail,
+            "description": "V2 已关闭、报价未配置、会话服务或服务入口暂不可用。",
+        },
+    },
+)
 def submit_account_diagnosis_v2_task(
     payload: DiagnosisTaskRequest,
     user: AuthenticatedUser,
@@ -206,7 +294,7 @@ def submit_account_diagnosis_v2_task(
     return DiagnosisTaskSubmissionResponse(**task.model_dump(), disposition=submission.disposition)
 
 
-@router.get("/tasks/{task_id}")
+@router.get("/tasks/{task_id}", responses={404: _TASK_NOT_FOUND})
 def get_account_diagnosis_v2_task(
     task_id: DiagnosisId, user: AuthenticatedUser, conn: Database, response: Response
 ) -> DiagnosisTaskResponse:
@@ -214,7 +302,7 @@ def get_account_diagnosis_v2_task(
     return _task_response(get_task(conn, actor_id=user.id, task_id=task_id))
 
 
-@router.post("/tasks/{task_id}/cancel")
+@router.post("/tasks/{task_id}/cancel", responses={404: _TASK_NOT_FOUND})
 def cancel_account_diagnosis_v2_task(
     task_id: DiagnosisId, user: AuthenticatedUser, conn: Database, response: Response
 ) -> DiagnosisTaskResponse:
@@ -222,7 +310,7 @@ def cancel_account_diagnosis_v2_task(
     return _task_response(cancel_task(conn, actor_id=user.id, task_id=task_id))
 
 
-@router.get("/reports/{report_id}")
+@router.get("/reports/{report_id}", responses=_REPORT_ERRORS)
 def get_account_diagnosis_v2_report(
     report_id: DiagnosisId, user: AuthenticatedUser, conn: Database, response: Response
 ) -> DiagnosisReportResponse:
@@ -230,7 +318,16 @@ def get_account_diagnosis_v2_report(
     return _report_response(conn, actor_id=user.id, report_id=report_id)
 
 
-@router.get("/reports/{report_id}/evidence/{evidence_id}")
+@router.get(
+    "/reports/{report_id}/evidence/{evidence_id}",
+    responses={
+        **_REPORT_ERRORS,
+        404: {
+            "model": DiagnosisBusinessErrorResponse,
+            "description": "报告不可读、证据不存在或请求的快照版本不匹配。",
+        },
+    },
+)
 def get_account_diagnosis_v2_evidence(
     report_id: DiagnosisId,
     evidence_id: DiagnosisEvidenceId,
