@@ -50,7 +50,7 @@ class CustomerTargetTests(unittest.TestCase):
             ("admin_customer_routes.py", {"suspend_customer", "resume_customer"}),
             ("admin_customer_annotation_routes.py", {"_require_customer"}),
         ]:
-            tree = ast.parse((APP / filename).read_text())
+            tree = ast.parse((APP / filename).read_text(encoding="utf-8"))
             for node in tree.body:
                 if isinstance(node, ast.FunctionDef) and node.name in names:
                     self.assertTrue(
@@ -101,7 +101,7 @@ class RefundDirectionTests(unittest.TestCase):
         self.assertEqual(writes, [])
 
     def test_list_and_count_share_refund_fact_join(self):
-        source = (APP / "admin_refund_routes.py").read_text()
+        source = (APP / "admin_refund_routes.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         method = next(
             n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "list_refunds"
