@@ -98,6 +98,8 @@ class PairingInputs:
     media: Mapping[WorkId, AuthorizedMedia] = field(default_factory=dict)
     model: MediaModel | None = None
     transcribe: Transcribe | None = None
+    # 采集端以形式 Grant 的引用索引原始支撑帧，原片定位与摘要仅在服务端使用。
+    format_frames: Mapping[str, Evidence] = field(default_factory=dict)
 
 
 type CollectPairingInputs = Callable[[EvidenceScope, str, datetime], PairingInputs]
@@ -226,6 +228,52 @@ def _media_grant(scope: EvidenceScope, record: Evidence) -> DiagnosisEvidenceGra
     if record.scope != scope:
         raise ValueError("媒体证据与诊断任务不一致")
     return _grant(scope, DiagnosisEvidence.model_validate(record.contract_record()))
+
+
+def _supporting_format_frame(
+    refs: Sequence[str],
+    grants: Mapping[str, DiagnosisEvidenceGrant],
+    format_frames: Mapping[str, Evidence],
+    asset: AuthorizedMedia,
+    analysis: WorkAnalysis,
+) -> Evidence | None:
+    if analysis.duration_ms is None:
+        return None
+    for ref in refs:
+        receipt = format_frames.get(ref)
+        grant = grants[ref].evidence
+        if (
+            receipt is None
+            or grant.source != "media"
+            or "format" not in grant.coveredFields
+            or receipt.scope != asset.scope
+            or receipt.work_id != asset.work_id
+            or receipt.kind != "frame"
+            or receipt.source != "media"
+            or receipt.status != "available"
+            or "frame" not in receipt.covered_fields
+            or receipt.captured_at != asset.captured_at
+            or receipt.captured_at != grant.capturedAt
+            or receipt.time_ms is None
+            or receipt.time_ms != grant.timeMs
+            or receipt.end_time_ms is not None
+            or grant.endTimeMs is not None
+            or not 0 <= receipt.time_ms < analysis.duration_ms
+            or receipt.original_uri != asset.storage_uri
+            or receipt.original_sha256 != asset.sha256
+            or not receipt.content_sha256
+        ):
+            continue
+        # 重解码的资产键可变化；实际帧时点和字节摘要必须与原支撑帧一致。
+        for frame in analysis.evidence:
+            if (
+                frame.kind == "frame"
+                and frame.status == "available"
+                and frame.time_ms == receipt.time_ms
+                and frame.content_sha256 == receipt.content_sha256
+            ):
+                return frame
+    return None
 
 
 def _group_data(baseline: ComparableMedian, window_days: int) -> dict[str, Any]:
@@ -680,9 +728,7 @@ class PairedDiagnosis:
             if (
                 len(labels) != 1
                 or labels[0].value is None
-                or not any(
-                    grants[ref].evidence.source == "media" for ref in labels[0].evidence_refs
-                )
+                or not any(ref in inputs.format_frames for ref in labels[0].evidence_refs)
             ):
                 continue
             # 先读取授权原片确认帧归属，再比较；入选报告复用这一份原始分析。
@@ -696,13 +742,8 @@ class PairedDiagnosis:
                 transcribe=inputs.transcribe,
                 visual_only=True,
             )
-            frame = next(
-                (
-                    row
-                    for row in analysis.evidence
-                    if row.kind == "frame" and row.status == "available"
-                ),
-                None,
+            frame = _supporting_format_frame(
+                labels[0].evidence_refs, grants, inputs.format_frames, asset, analysis
             )
             if frame is not None:
                 trusted_media[work_id] = (asset, analysis)

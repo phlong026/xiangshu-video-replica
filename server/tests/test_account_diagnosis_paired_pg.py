@@ -32,7 +32,7 @@ from app.account_diagnosis_contract import (
     prepare_report_snapshot,
 )
 from app.account_diagnosis_job import PHASES, bind_canonical_account, finish_task
-from app.account_diagnosis_media_analysis import AuthorizedMedia
+from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
 from app.account_diagnosis_profile_publication import CollectedSegment
 from app.account_diagnosis_relative_metrics import RULE_VERSION, RelativeWork, WorkId
@@ -106,7 +106,7 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
     def collect(scope, actor_id, as_of):
         assert actor_id != scope.owner_id
 
-        def grant(work_id, identifier, fields, *, media=False):
+        def grant(work_id, identifier, fields, *, media=False, time_ms=100):
             evidence = DiagnosisEvidence(
                 evidenceId=identifier,
                 platform="douyin",
@@ -115,7 +115,7 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
                 capturedAt=as_of,
                 source="media" if media else "public",
                 coveredFields=fields,
-                timeMs=100 if media else None,
+                timeMs=time_ms if media else None,
             )
             return DiagnosisEvidenceGrant(
                 scope.report_id,
@@ -127,6 +127,10 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
 
         own = [WorkId("douyin", scope.target_account_id, f"own-{i}") for i in range(1, 7)]
         peers = [WorkId("douyin", _BENCHMARK_PEERS[i % 2], str(200 + i)) for i in range(1, 6)]
+        media = {
+            key: AuthorizedMedia(scope, key, stored.uri, media_hash, as_of, "video")
+            for key in [*own, *peers]
+        }
         profiles = {
             key: ProfileWork(
                 key.canonical_video_id,
@@ -142,9 +146,21 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
             for key in [*own, *peers]
         }
         format_grants = [
-            grant(key, f"format-{key.canonical_video_id}", ("format",), media=True)
-            for key in profiles
+            grant(key, f"format-{key.canonical_video_id}", ("format",), media=True) for key in own
         ]
+        format_frames = {}
+        for key in peers:
+            source = analyze_work(
+                key, scope=scope, media=media[key], storage=storage, visual_only=True
+            )
+            frame = next(
+                row
+                for row in source.evidence
+                if row.kind == "frame" and "middle" in row.covered_fields
+            )
+            ref = f"format-{key.canonical_video_id}"
+            format_frames[ref] = frame
+            format_grants.append(grant(key, ref, ("format",), media=True, time_ms=frame.time_ms))
         segments = ()
         if mode != "public":
             real = WorkFormat.REAL_PERSON_TALKING
@@ -236,11 +252,9 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
             grants=tuple(format_grants),
             profiles=profiles,
             segments=segments,
-            media={
-                key: AuthorizedMedia(scope, key, stored.uri, media_hash, as_of, "video")
-                for key in [*own, *peers]
-            },
+            media=media,
             model=observe,
+            format_frames=format_frames,
         )
 
     return paired.PairedDiagnosis(storage, collect, external_search_allowed=True), transport, routes
@@ -390,6 +404,125 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     print(
         f"{mode}: HTTP final v2; own 4/6; peer 2/5; reference 1/6; wallet (100,0); RESERVE/RELEASE"
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    ("replacement_source", "outside_duration", "other_frame", "other_work", "same_source_redecode"),
+)
+def test_paired_peer_format_requires_actual_supporting_frame(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, change
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    paired_analysis, _, _ = _prepare_fixture("public", storage, videos, monkeypatch)
+    receipt_ref = "format-201"
+    target_receipts = []
+
+    def collect(*args):
+        inputs = paired_analysis.collect(*args)
+        receipt = inputs.format_frames[receipt_ref]
+        assert receipt.time_ms == 2700
+        key = receipt.work_id
+        media = dict(inputs.media)
+        grants = inputs.grants
+        if change == "replacement_source":
+            alternate = storage.put_object(
+                "pairing/replacement-source.mp4", videos["talking"], content_type="video/mp4"
+            )
+            alternate_digest = hashlib.sha256(videos["talking"]).hexdigest()
+            assert alternate_digest != receipt.original_sha256
+            media[key] = replace(media[key], storage_uri=alternate.uri, sha256=alternate_digest)
+        elif change == "outside_duration":
+            receipt = replace(receipt, time_ms=100_000)
+            grants = tuple(
+                replace(grant, evidence=grant.evidence.model_copy(update={"timeMs": 100_000}))
+                if grant.evidence.evidenceId == receipt_ref
+                else grant
+                for grant in grants
+            )
+        elif change == "other_frame":
+            source = analyze_work(
+                key, scope=receipt.scope, media=media[key], storage=storage, visual_only=True
+            )
+            opening = next(row for row in source.evidence if "opening" in row.covered_fields)
+            assert opening.content_sha256 != receipt.content_sha256
+            receipt = replace(receipt, content_sha256=opening.content_sha256)
+        elif change == "other_work":
+            receipt = replace(receipt, work_id=replace(key, canonical_video_id="204"))
+        else:
+            frame = storage.get_object(receipt.asset_key)
+            assert hashlib.sha256(frame).hexdigest() == receipt.content_sha256
+            saved = storage.put_object(
+                "pairing/earlier-form-frame.png", frame, content_type="image/png"
+            )
+            receipt = replace(receipt, asset_key=saved.key, evidence_id="fixture-earlier-frame")
+        target_receipts.append(receipt)
+        return replace(
+            inputs,
+            grants=grants,
+            media=media,
+            format_frames={**inputs.format_frames, receipt_ref: receipt},
+        )
+
+    observed = []
+    compare = paired.compare_benchmark_works
+
+    def trace(discovery, *, verified_formats, trusted_media, media_scope):
+        comparison = compare(
+            discovery,
+            verified_formats=verified_formats,
+            trusted_media=trusted_media,
+            media_scope=media_scope,
+        )
+        receipt = target_receipts[0]
+        selected = next((key for key in verified_formats if key.canonical_video_id == "201"), None)
+        if selected is not None:
+            _, decoded = trusted_media[selected]
+            record = next(
+                row
+                for row in decoded.evidence
+                if row.evidence_id == verified_formats[selected].media_evidence_ref
+            )
+            assert record.time_ms == receipt.time_ms == 2700
+            assert (
+                record.asset_key != receipt.asset_key and record.evidence_id != receipt.evidence_id
+            )
+            assert (
+                hashlib.sha256(storage.get_object(record.asset_key)).hexdigest()
+                == receipt.content_sha256
+            )
+        else:
+            assert any(
+                issue.id.canonical_video_id == "201" and issue.reason == "unknown_content_form"
+                for issue in comparison.issues
+            )
+        observed.append(
+            (
+                comparison.coverage.measured_works,
+                comparison.coverage.comparable_works,
+                selected is not None,
+            )
+        )
+        return comparison
+
+    monkeypatch.setattr(paired, "compare_benchmark_works", trace)
+    response = _submit(client, actors.sub_headers, f"supporting-peer-frame-{change}")
+    assert response.status_code == 202
+    assert (
+        run_pg_worker_once(
+            worker_id="supporting-peer-frame",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(paired_analysis, collect=collect),
+        )
+        == 1
+    )
+    task = client.get(f"{V2}/tasks/{response.json()['taskId']}", headers=actors.sub_headers)
+    assert task.status_code == 200 and task.json()["status"] == "PARTIAL"
+    assert task.json()["billedCredits"] == 0
+    assert observed == ([(5, 5, True)] if change == "same_source_redecode" else [(4, 0, False)])
+    print(f"{change}: measured/comparable/target={observed}; billed=0")
 
 
 def test_paired_publication_rejects_wrong_scope_work_and_segment_atomically(
