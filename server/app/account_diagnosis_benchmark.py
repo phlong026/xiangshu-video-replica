@@ -541,38 +541,47 @@ def collect_benchmark_inputs(
         if plan.keywords
         else ((), False)
     )
-    works: list[CapturedWork] = []
-    attempts: list[SearchAttempt] = []
-    search_accounts: Mapping[str, frozenset[str]] = {}
-    truncated_conflicts: frozenset[tuple[str, str]] = frozenset()
-    if client is not None:
-        works, attempts, search_accounts, truncated_conflicts = _search_keywords(
-            client,
-            plan,
-            config,
-            captured_at,
-            target_account_id=scope.target_account_id,
-            pool=pool,
-        )
-        statuses = {attempt.status for attempt in attempts}
-        if statuses == {"succeeded"}:
-            search_status = "available"
-        elif statuses & {"succeeded", "partial"}:
-            search_status, search_reason = "partial", "search_incomplete"
-        else:
-            search_reason = "search_requests_failed"
-
-    return BenchmarkCollection(
+    collection = BenchmarkCollection(
         scope=scope,
         captured_at=captured_at,
         plan=plan,
         config=config,
-        works=(*works, *pool),
+        works=pool,
         search_status=search_status,
         search_reason=search_reason,
-        search_attempts=tuple(attempts),
+        search_attempts=(),
         pool_status="read" if pool else "empty" if plan.keywords else "no_keywords",
         pool_scan_truncated=truncated,
+    )
+    return search_benchmark_collection(collection, client) if client is not None else collection
+
+
+def search_benchmark_collection(
+    collection: BenchmarkCollection, client: ViralSourceClient
+) -> BenchmarkCollection:
+    """在授权池已读完毕后，用原物理调用上限采集粗筛候选。"""
+    works, attempts, search_accounts, truncated_conflicts = _search_keywords(
+        client,
+        collection.plan,
+        collection.config,
+        collection.captured_at,
+        target_account_id=collection.scope.target_account_id,
+        pool=collection.works,
+    )
+    statuses = {attempt.status for attempt in attempts}
+    status: Literal["available", "partial", "unavailable"]
+    if statuses == {"succeeded"}:
+        status, reason = "available", None
+    elif statuses & {"succeeded", "partial"}:
+        status, reason = "partial", "search_incomplete"
+    else:
+        status, reason = "unavailable", "search_requests_failed"
+    return replace(
+        collection,
+        works=(*works, *collection.works),
+        search_status=status,
+        search_reason=reason,
+        search_attempts=tuple(attempts),
         search_accounts=search_accounts,
         truncated_metric_conflicts=truncated_conflicts,
     )

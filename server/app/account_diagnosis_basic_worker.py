@@ -148,7 +148,10 @@ def _fetch_page(client: ViralSourceClient, canonical: str, cursor: int) -> dict[
     page = client.douyin_user_posts(
         sec_user_id=canonical, max_cursor=cursor, count=POSTS_PAGE_SIZE, sort_type=0
     )
-    return asdict(page)
+    result = asdict(page)
+    if not result.get("own_interactions"):
+        result.pop("own_interactions", None)
+    return result
 
 
 def _collect_basic_snapshot(

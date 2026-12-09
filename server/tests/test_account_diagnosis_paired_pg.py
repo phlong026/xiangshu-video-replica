@@ -3,19 +3,24 @@
 # pytest fixtures are imported by parameter name.
 # ruff: noqa: F401, F811
 import hashlib
+import json
 import re
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Barrier, Lock
+from time import monotonic
+from uuid import uuid4
 
 import psycopg
 import pytest
 from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals
+from cryptography.fernet import Fernet
 from psycopg.types.json import Jsonb
 from test_account_diagnosis_media_analysis import _ffmpeg, _model, storage, videos
 from test_account_diagnosis_pg import _FakeClient
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
-from test_account_diagnosis_source import _BENCHMARK_PEERS, _GetTransport, _search_card
+from test_account_diagnosis_source import _BENCHMARK_PEERS, _GetTransport, _pool_work, _search_card
 from test_account_diagnosis_v2_pg import (
     ACCOUNT_LINK,
     CANONICAL_ID,
@@ -29,7 +34,9 @@ from test_customer_registration import client as registration_client
 
 from app import account_diagnosis_basic_worker as basic_worker
 from app import account_diagnosis_contract as contract
+from app import account_diagnosis_job as diagnosis_job
 from app import account_diagnosis_paired_worker as paired
+from app import generation_worker
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
     DiagnosisEvidenceGrant,
@@ -42,13 +49,306 @@ from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
 from app.account_diagnosis_profile_publication import CollectedSegment
 from app.account_diagnosis_relative_metrics import RULE_VERSION, RelativeWork, WorkId
+from app.analysis import UrllibApilioChatTransport
 from app.asr import TranscriptResult
 from app.db_portable import BusinessConnection
 from app.generation_worker import run_pg_worker_once
 from app.media_tools import resolve_media_binary
-from app.viral_tikhub import DouyinUserPost, DouyinUserPostPage, ViralSourceClient
+from app.settings import SettingsRepository
+from app.storage import FakeStorageAdapter
+from app.viral_media_preparation import ViralMediaPreparation
+from app.viral_tikhub import (
+    DOUYIN_GENERAL_SEARCH_PATH,
+    DOUYIN_USER_POSTS_PATH,
+    DOUYIN_USER_PROFILE_PATH,
+    DouyinUserPost,
+    DouyinUserPostPage,
+    UrllibViralHttpTransport,
+    ViralSourceClient,
+)
 
 pytestmark = pytest.mark.pg
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "serial",
+        "concurrent",
+        "unauthorized",
+        "unconfigured",
+        "budget",
+        "resume",
+        "uncertain",
+        "coarse",
+    ],
+)
+def test_resident_m2_round_uses_normal_http_receipts_and_asset_permission(
+    client, route_state, diagnosis_principals, monkeypatch, videos, mode
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    media_owner = actors.wallet_owner_id if mode == "unauthorized" else actors.sub_id
+    seed = uuid4().int % 10**12
+    ids = [str(seed * 10 + index) for index in range(6)]
+    authored_at = int((datetime.now(UTC) - timedelta(days=7)).timestamp())
+    source_calls = []
+    model_calls = []
+    search_calls = []
+    shortlists = []
+    contenders = set()
+    storage = FakeStorageAdapter(provider="fake", bucket="resident")
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", Fernet.generate_key().decode())
+    with psycopg.connect(route_state) as raw:
+        raw.execute("DELETE FROM provider_settings WHERE provider IN ('apilio','tikhub')")
+        settings = SettingsRepository(BusinessConnection.postgres(raw))
+        if mode != "unconfigured":
+            settings.save_provider_config(
+                "apilio",
+                {"api_key": "synthetic-resident-test"},
+                actor_user_id=actors.wallet_owner_id,
+            )
+        if mode == "coarse":
+            settings.save_provider_config(
+                "tikhub", {"api_key": "synthetic-source-test"}, actor_user_id=actors.wallet_owner_id
+            )
+        for video_id in ids:
+            _pool_work(raw, video_id, owner=media_owner)
+    preparation = ViralMediaPreparation(storage=storage)
+
+    def local_original(key, _renew):
+        return storage.put_object(key, videos["talking"], content_type="video/mp4")
+
+    for video_id in ids:
+        _, hit = preparation.fetch(
+            platform="douyin", video_id=video_id, kind="video", prepare=local_original
+        )
+        assert not hit
+
+    class Source(_GetTransport):
+        def request(self, method, url, *, headers, body=None):
+            if DOUYIN_USER_PROFILE_PATH in url:
+                source_calls.append("profile")
+                self.data = {
+                    "user": {
+                        "sec_uid": CANONICAL_ID,
+                        "follower_count": 3000,
+                        "signature": "主营：乡墅设计；角色：设计师；服务范围：湖南",
+                    }
+                }
+            elif DOUYIN_USER_POSTS_PATH in url:
+                source_calls.append("posts")
+                self.data = {
+                    "aweme_list": [
+                        {
+                            "aweme_id": video_id,
+                            "desc": "湖南乡墅户型及建房预算",
+                            "author": {"sec_uid": CANONICAL_ID},
+                            "create_time": authored_at,
+                            "statistics": {
+                                "digg_count": (index + 1) * 10,
+                                "comment_count": 0,
+                                "collect_count": 0,
+                                "share_count": 0,
+                            },
+                        }
+                        for index, video_id in enumerate(ids)
+                    ]
+                }
+            elif "xingtu" in url:
+                source_calls.append("optional-enhancement")
+                self.data = {}
+            elif DOUYIN_GENERAL_SEARCH_PATH in url and mode == "coarse":
+                search_calls.append(url)
+                peers = [
+                    _search_card(str(850_001 + index), account=account)
+                    for index, account in enumerate(_BENCHMARK_PEERS[:2])
+                ]
+                for card in peers:
+                    post = card["data"]["aweme_info"]
+                    post["create_time"] = authored_at
+                    post["author"]["follower_count"] = 15_000
+                self.data = {"business_data": peers}
+            else:
+                raise AssertionError("生产执行器没有许可进行其他采集调用")
+            return super().request(method, url, headers=headers, body=body)
+
+    def model_post(_transport, _url, *, headers, body):
+        request = json.loads(body)["messages"][0]["content"]
+        candidates = (
+            json.loads(request[-1]["text"]).get("candidates")
+            if request[-1]["type"] == "text"
+            else None
+        )
+        if candidates is None:
+            model_calls.append("format")
+            if mode == "uncertain":
+                raise RuntimeError("模拟回包前进程中断")
+            payload = {"format": "case_showcase"}
+        else:
+            model_calls.append("observations")
+            frame = next(item for item in candidates if item["aspect"] == "scene")
+            payload = {"confidence": "high", "conflict": False, "findings": [frame]}
+        return json.dumps({"choices": [{"message": {"content": json.dumps(payload)}}]}).encode(), {}
+
+    source = Source({})
+    if mode == "coarse":
+        screen = paired.screen_benchmark_candidates
+
+        def record_shortlist(collection, **kwargs):
+            shortlist = screen(collection, **kwargs)
+            shortlists.append(shortlist)
+            return shortlist
+
+        monkeypatch.setattr(paired, "screen_benchmark_candidates", record_shortlist)
+
+        def source_request(_transport, method, url, *, headers, body=None, metadata_only=False):
+            return source.request(method, url, headers=headers, body=body)
+
+        monkeypatch.setattr(UrllibViralHttpTransport, "request", source_request)
+    else:
+        monkeypatch.setattr(
+            basic_worker,
+            "account_diagnosis_client_from_settings",
+            lambda _: ViralSourceClient(api_key="fixture-only", transport=source),
+        )
+    monkeypatch.setattr(UrllibApilioChatTransport, "post", model_post)
+    monkeypatch.setattr(generation_worker, "get_media_storage", lambda _: storage)
+    monkeypatch.setattr(
+        generation_worker, "reclaim_expired_content_objects_throttled", lambda _: None
+    )
+    monkeypatch.setattr(generation_worker, "dispatch_alert_digest_throttled", lambda: None)
+    monkeypatch.setattr(generation_worker, "_recharge_sweep_due", lambda: False)
+    monkeypatch.setattr(generation_worker, "_reconcile_due", lambda: False)
+    monkeypatch.setattr(generation_worker, "sweep_replica_pipelines", lambda **_: None)
+    if mode == "concurrent":
+        acquire = basic_worker.acquire_task
+        gate = Barrier(2, timeout=10)
+        seen = Lock()
+
+        def compete(conn, *, worker_id):
+            with seen:
+                first_attempt = worker_id not in contenders
+                contenders.add(worker_id)
+            if first_attempt:
+                gate.wait()
+            return acquire(conn, worker_id=worker_id)
+
+        monkeypatch.setattr(basic_worker, "acquire_task", compete)
+    reply = _submit(client, actors.sub_headers, f"resident-m2-{mode}")
+    assert reply.status_code == 202
+    task = reply.json()
+    monkeypatch.delenv("VIDEO_REPLICA_ACCOUNT_DIAGNOSIS_V2_ENABLED")
+    assert _submit(client, actors.sub_headers, "new-admission").status_code == 503
+    if mode == "budget":
+        monkeypatch.setattr(diagnosis_job, "_MAX_EXTERNAL_OPERATIONS", 3)
+    if mode == "resume":
+        from app import account_diagnosis_resident as resident
+
+        receipt = resident._external_receipt
+
+        def interrupt_after_commit(*args, **kwargs):
+            receipt(*args, **kwargs)
+            raise RuntimeError("模拟模型成功收据提交后退出")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(resident, "_external_receipt", interrupt_after_commit)
+            assert (
+                generation_worker.run_pg_worker_round(worker_id="resident-interrupted", max_tasks=1)
+                == 1
+            )
+        assert model_calls == ["format"]
+    elif mode == "uncertain":
+        assert (
+            generation_worker.run_pg_worker_round(worker_id="resident-interrupted", max_tasks=1)
+            == 1
+        )
+        assert model_calls == ["format"]
+    if mode in {"resume", "uncertain"}:
+        with psycopg.connect(route_state) as raw:
+            raw.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task["taskId"],),
+            )
+        if mode == "uncertain":
+            monkeypatch.setattr(generation_worker, "_reconcile_due", lambda: True)
+
+    def terminal():
+        with psycopg.connect(route_state) as raw:
+            state = raw.execute(
+                "SELECT status FROM account_diagnosis_jobs WHERE id=%s", (task["taskId"],)
+            ).fetchone()
+            return state[0] in {"PARTIAL", "FAILED", "SUCCEEDED"}
+
+    until = monotonic() + 60
+    generation_worker.run_forever_pg(
+        worker_id="resident",
+        idle_seconds=0.02,
+        concurrency=2 if mode == "concurrent" else 1,
+        stop_requested=lambda: terminal() or monotonic() >= until,
+    )
+    assert terminal()
+    if mode == "concurrent":
+        assert contenders == {"resident-0", "resident-1"}
+    path = f"{V2}/reports/{task['reportId']}"
+    response = client.get(path, headers=actors.sub_headers)
+    assert response.status_code == 200
+    doc = response.json()
+    assert doc["reportId"] == task["reportId"]
+    assert client.get(path, headers=actors.outsider_headers).status_code == 404
+    with psycopg.connect(route_state) as raw:
+        receipts = raw.execute(
+            "SELECT sample_key,status FROM account_diagnosis_job_calls WHERE task_id=%s",
+            (task["taskId"],),
+        ).fetchall()
+        state = raw.execute(
+            "SELECT status,error_code,attempts FROM account_diagnosis_jobs WHERE id=%s",
+            (task["taskId"],),
+        ).fetchone()
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0) and [row[0] for row in effects.ledger] == [
+        "RESERVE",
+        "RELEASE",
+    ]
+    assert source_calls == ["profile", "posts", "optional-enhancement"]
+    assert state[0] == "PARTIAL"
+    if mode in {"budget", "uncertain"}:
+        assert doc["snapshotVersion"] == 1
+        assert state[1] == (
+            "ACCOUNT_DIAGNOSIS_BUDGET_EXHAUSTED"
+            if mode == "budget"
+            else "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
+        )
+    elif mode in {"unauthorized", "unconfigured"}:
+        assert not model_calls and doc["report"]["coverage"]["ownAnalyzed"] == 0
+        assert not any(row["source"] == "media" for row in doc["report"]["evidence"])
+    else:
+        assert doc["snapshotVersion"] == 2
+        assert state[2] == (2 if mode == "resume" else 1)
+        report = doc["report"]
+        evaluation = report["modules"]["contentEvaluation"]["data"]
+        assert evaluation and all(row["score"] is None for row in evaluation)
+        media_rows = [row for row in report["evidence"] if row["source"] == "media"]
+        assert media_rows and all(
+            row["canonicalAccountId"] == CANONICAL_ID and row["canonicalVideoId"] in ids
+            for row in media_rows
+        )
+        evidence_path = f"{path}/evidence/{media_rows[0]['evidenceId']}?snapshotVersion=2"
+        assert client.get(evidence_path, headers=actors.sub_headers).status_code == 200
+        assert client.get(evidence_path, headers=actors.outsider_headers).status_code == 404
+        assert model_calls.count("format") == len(ids)
+        assert model_calls.count("observations") == report["coverage"]["ownAnalyzed"] >= 2
+        assert all(status == "succeeded" for _, status in receipts)
+        assert len(receipts) == len(model_calls) + len(source_calls) + int(mode == "coarse")
+        if mode == "coarse":
+            assert 0 < len(search_calls) <= 6
+            [shortlist] = shortlists
+            assert {
+                (account.canonical_account_id, account.size_band) for account in shortlist.accounts
+            } == {(account, "growth") for account in _BENCHMARK_PEERS[:2]}
+            assert report["coverage"]["benchmarkFound"] == 0  # 粗筛没有同行形式或媒体证明。
+            assert ("coarse-search-v1", "succeeded") in receipts
 
 
 def _prepare_fixture(

@@ -412,6 +412,7 @@ class DouyinUserPostPage:
     posts: list[DouyinUserPost]
     max_cursor: int | None
     has_more: bool
+    own_interactions: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -917,12 +918,16 @@ def _parse_douyin_user_profile(
     )
 
 
-def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
+def _parse_douyin_user_posts(
+    data: Mapping[str, Any], *, sec_user_id: str = ""
+) -> DouyinUserPostPage:
     items: Any = data.get("aweme_list")
     if not isinstance(items, list):
         nested = data.get("data")
         items = nested.get("aweme_list") if isinstance(nested, Mapping) else None
     posts: list[DouyinUserPost] = []
+    interactions: dict[str, dict[str, int]] = {}
+    seen: set[str] = set()
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, Mapping):
             continue
@@ -931,6 +936,20 @@ def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
             continue
         statistics = item.get("statistics")
         stats = statistics if isinstance(statistics, Mapping) else {}
+        author = item.get("author")
+        if (
+            aweme_id not in seen
+            and sec_user_id
+            and isinstance(author, Mapping)
+            and _as_text(author.get("sec_uid")) == sec_user_id
+        ):
+            # 旧评分保留默认零；深度阶段只取同次应答证实的原始计数。
+            interactions[aweme_id] = {
+                name: count
+                for name in ("digg_count", "comment_count", "collect_count", "share_count")
+                if (count := _exact_douyin_count(stats.get(name))) is not None
+            }
+        seen.add(aweme_id)
         video = item.get("video")
         video_block = video if isinstance(video, Mapping) else {}
         duration = _as_optional_int(video_block.get("duration"))
@@ -949,7 +968,9 @@ def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
         )
     max_cursor = _as_optional_int(data.get("max_cursor"))
     has_more = bool(_as_int(data.get("has_more")))
-    return DouyinUserPostPage(posts=posts, max_cursor=max_cursor, has_more=has_more)
+    return DouyinUserPostPage(
+        posts=posts, max_cursor=max_cursor, has_more=has_more, own_interactions=interactions
+    )
 
 
 def _as_optional_rate(value: Any) -> float | None:
@@ -1403,7 +1424,7 @@ class ViralSourceClient:
                 "sort_type": 0 if sort_type == 0 else 1,
             },
         )
-        return _parse_douyin_user_posts(data)
+        return _parse_douyin_user_posts(data, sec_user_id=identifier)
 
     def douyin_xingtu_kol_id(self, *, sec_user_id: str) -> str | None:
         """sec_uid → 星图达人 ID；未收录星图的账号返回 None（调用方回落 L1）."""

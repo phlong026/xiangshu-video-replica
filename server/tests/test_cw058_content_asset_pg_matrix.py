@@ -4577,7 +4577,8 @@ def test_viral_list_reads_only_and_weekly_worker_prepares_cloud_media_on_pg(
     PG 通道半边：is_postgres 分支把冷列表转为刷新任务入队（scope 去重），
     run_pg_worker_once 以独立连接消费——上游外呼不持有请求事务，结果落库后
     任务 SUCCEEDED、列表可从库中读出。"""
-    from app.generation_worker import run_pg_collection_once, run_pg_worker_once
+    from app import generation_worker
+    from app.generation_worker import run_pg_worker_once
     from app.viral_collection import enqueue_due_viral_collections
     from app.viral_store import fetch_state_is_fresh
 
@@ -4683,9 +4684,14 @@ def test_viral_list_reads_only_and_weekly_worker_prepares_cloud_media_on_pg(
     )
     assert advanced == ["queued-generation"]
     assert stub.calls == 0
-    processed = run_pg_collection_once(
-        worker_id="cw058-worker",
-        storage=FakeStorageAdapter(provider="fake", bucket="cw058-tests"),
+    collection_storage = FakeStorageAdapter(provider="fake", bucket="cw058-tests")
+    monkeypatch.setattr(generation_worker, "get_media_storage", lambda _: collection_storage)
+    monkeypatch.setattr(
+        generation_worker, "reclaim_expired_content_objects_throttled", lambda _: None
+    )
+    monkeypatch.setattr(generation_worker, "dispatch_alert_digest_throttled", lambda: None)
+    processed = generation_worker.run_pg_worker_round(
+        worker_id="cw058-worker", viral_collection=True
     )
     assert processed >= 1
     task_row = pg.execute(

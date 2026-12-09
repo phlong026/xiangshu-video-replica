@@ -12,6 +12,7 @@ from pydantic import Field
 
 from app.account_diagnosis_basic_worker import Connection
 from app.account_diagnosis_benchmark import (
+    BenchmarkCollection,
     BenchmarkDiscovery,
     BenchmarkFormatEvidence,
     BenchmarkScope,
@@ -19,6 +20,7 @@ from app.account_diagnosis_benchmark import (
     CaptureSource,
     compare_benchmark_works,
     discover_benchmarks,
+    screen_benchmark_candidates,
 )
 from app.account_diagnosis_contract import (
     DiagnosisContentEvaluation,
@@ -87,6 +89,7 @@ from app.account_diagnosis_relative_metrics import (
     WorkPerformance,
 )
 from app.account_diagnosis_scoring import DiagnosisSnapshot
+from app.db_portable import BusinessConnection
 from app.storage import StorageAdapter
 
 _PARTIAL = "ACCOUNT_DIAGNOSIS_CORE_STAGES_INCOMPLETE"
@@ -757,6 +760,22 @@ class PairedDiagnosis:
     storage: StorageAdapter
     collect: CollectPairingInputs
     external_search_allowed: bool = False
+    authorize_own: Callable[[BusinessConnection, set[WorkId]], None] | None = None
+    resume_own: bool = False
+    search_benchmark: Callable[[BenchmarkCollection], BenchmarkCollection] | None = None
+
+    def _verify_own(
+        self, conn: BusinessConnection, publication: DiagnosisReportPublication
+    ) -> None:
+        if self.authorize_own is not None:
+            self.authorize_own(
+                conn,
+                {
+                    _evidence_id(row.evidence)
+                    for row in publication.grants
+                    if row.evidence.source == "media" and row.evidence.canonicalVideoId
+                },
+            )
 
     def __call__(
         self,
@@ -783,6 +802,7 @@ class PairedDiagnosis:
                         publication = _recover_own_publication(
                             base, phase, checkpoint, scope, lease
                         )
+                        self._verify_own(conn, publication)
                         finish_task(
                             conn,
                             lease=lease,
@@ -796,11 +816,12 @@ class PairedDiagnosis:
                         conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING
                     )
                 return
-            if phase.status != "pending":
+            if phase.status != "pending" and not (phase.status == "running" and self.resume_own):
                 finish_task(conn, lease=lease, status="PARTIAL", error_code=_PARTIAL)
                 return
             corrections = collect_task_profile_corrections(conn, lease=lease)
-            record_phase(conn, lease=lease, phase="own_analysis", status="running", processed=0)
+            if phase.status == "pending":
+                record_phase(conn, lease=lease, phase="own_analysis", status="running", processed=0)
 
         inputs = self.collect(scope, lease.actor_id, as_of)
         if not _valid_segment_keys(inputs):
@@ -957,6 +978,14 @@ class PairedDiagnosis:
                 own_video_ids={item.canonical_video_id for item in captured},
                 target_follower_count=snapshot.observed_follower_count,
             )
+        if self.search_benchmark is not None:
+            collection = self.search_benchmark(discover.collection)
+            discover = BenchmarkDiscovery(
+                collection,
+                screen_benchmark_candidates(
+                    collection, target_follower_count=snapshot.observed_follower_count
+                ),
+            )
         formats: dict[WorkId, BenchmarkFormatEvidence] = {}
         trusted_media: dict[WorkId, tuple[AuthorizedMedia, WorkAnalysis]] = {}
         for candidate in discover.shortlist.candidates:
@@ -1063,6 +1092,13 @@ class PairedDiagnosis:
         )
         publication = _paired_publication(report, basic, grants, proof)
         with connection() as conn:
+            try:
+                self._verify_own(conn, publication)
+            except ValueError:
+                finish_task(
+                    conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING
+                )
+                return
             phases: tuple[tuple[str, Literal["succeeded", "skipped", "failed"], int, int], ...] = (
                 (
                     "benchmark",
