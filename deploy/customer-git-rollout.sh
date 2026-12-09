@@ -157,6 +157,32 @@ verify_running_image_snapshot() {
   done
 }
 
+require_m2_rollback_reader() {
+  if [[ "$OLD_IMAGE_DB_HEAD" != "20261208T1100_account_diagnosis_jobs" ||
+        "$EXPECTED_DB_HEAD" != "20261208T1200_diagnosis_profile_corrections" ]]; then
+    return 0
+  fi
+
+  # 回滚保留已升级的库，因此先让所有会被恢复的服务使用已验的兼容镜像。
+  local bridge_sha="7669523052b8224dd10b9e315f1129b3734eb6ff"
+  local service revision
+  for service in "${ROLLBACK_SERVICES[@]}"; do
+    revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
+      "${ROLLBACK_IMAGE_IDS[$service]}") || return 1
+    if [[ "$revision" != "$bridge_sha" ]]; then
+      echo "PRECHECK_FAILED: deploy the compatible diagnosis rollback image $bridge_sha before M2: $service" >&2
+      return 1
+    fi
+  done
+  for service in api-1 api-2; do
+    if ! compose exec -T "$service" python -c \
+      'from app.account_diagnosis_job import v2_enabled; raise SystemExit(v2_enabled())'; then
+      echo "PRECHECK_FAILED: disable diagnosis V2 admission and profile writes before M2 migration: $service" >&2
+      return 1
+    fi
+  done
+}
+
 write_rollback_images() {
   printf '%s' "$ROLLBACK_IMAGE_ROWS" | python3 -c '
 import json
@@ -423,6 +449,7 @@ if [[ "$CURRENT_HEAD_BEFORE" != "$OLD_IMAGE_DB_HEAD" && "$CURRENT_HEAD_BEFORE" !
   echo "PRECHECK_FAILED: database revision is neither the active image head nor the target release head" >&2
   exit 1
 fi
+require_m2_rollback_reader
 
 mark BACKUP
 mkdir -p "$BACKUP"

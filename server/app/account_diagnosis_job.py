@@ -156,6 +156,11 @@ def v2_enabled() -> bool:
     return os.environ.get(V2_ENABLED_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def require_v2_enabled() -> None:
+    if not v2_enabled():
+        raise _error(503, "ACCOUNT_DIAGNOSIS_V2_DISABLED", "新版账号诊断暂未开放。")
+
+
 def _json(value: object) -> str:
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")
@@ -421,6 +426,7 @@ def submit_task(
     config_version: str,
     max_credits: int,
     request_options: dict[str, Any] | None = None,
+    legacy_request_options: dict[str, Any] | None = None,
 ) -> TaskSubmission:
     """受理、钱包和任务都在 API 的同一个短事务，解析不产生外呼。"""
     if platform != "douyin":
@@ -465,11 +471,21 @@ def submit_task(
     if previous is not None:
         if previous["actor_id"] != actor_id:
             raise _task_not_found()
-        if previous["fingerprint"] != fingerprint:
+        saved_fingerprint = previous["fingerprint"]
+        if saved_fingerprint.startswith("m1:") and legacy_request_options is not None:
+            # 仅对迁移确认的 M1 请求沿用旧规范，保留 M2 的显式未知。
+            legacy_hash = _fingerprint(legacy_request_options)
+            expected = _fingerprint(
+                (platform, target.identity, SCHEMA_VERSION, config_version, legacy_hash)
+            )
+            matches = saved_fingerprint == f"m1:{expected}"
+        else:
+            matches = saved_fingerprint in (fingerprint, f"m1:{fingerprint}", f"m2:{fingerprint}")
+        if not matches:
             raise _error(409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT", "请求标识已用于其他诊断。")
         return TaskSubmission(_read_task(conn, previous["task_id"]), "idempotent")
-    if not v2_enabled():
-        raise _error(503, "ACCOUNT_DIAGNOSIS_V2_DISABLED", "新版账号诊断暂未开放。")
+    require_v2_enabled()
+    versioned_fingerprint = f"m2:{fingerprint}"
     pricing = _pricing(conn, owner)
     if pricing is None:
         raise _error(503, "ACCOUNT_DIAGNOSIS_NOT_CONFIGURED", "账号诊断暂未开放，请联系管理员。")
@@ -496,7 +512,7 @@ def submit_task(
         options_hash=options_hash,
     )
     if cached is not None:
-        _remember_request(conn, actor_id, owner, key, fingerprint, cached["id"])
+        _remember_request(conn, actor_id, owner, key, versioned_fingerprint, cached["id"])
         return TaskSubmission(_read_task(conn, cached["id"]), "cached")
     # V1 持同一把锁跨同步外呼；不能让 V2 的受理等这个长事务。
     legacy_lock = conn.execute(
@@ -518,7 +534,7 @@ def submit_task(
             raise _in_progress()
         if existing["quoted_credits"] > max_credits:
             raise _price_changed()
-        _remember_request(conn, actor_id, owner, key, fingerprint, existing["id"])
+        _remember_request(conn, actor_id, owner, key, versioned_fingerprint, existing["id"])
         return TaskSubmission(_read_task(conn, existing["id"]), "in_flight")
     if (
         _target_count(
@@ -588,7 +604,7 @@ def submit_task(
         "SELECT %s,generate_series(0,%s)",
         (task_id, len(PHASES) - 1),
     )
-    _remember_request(conn, actor_id, owner, key, fingerprint, task_id)
+    _remember_request(conn, actor_id, owner, key, versioned_fingerprint, task_id)
     return TaskSubmission(_read_task(conn, task_id), "created")
 
 

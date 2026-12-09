@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any, Literal, cast
 
 from fastapi import HTTPException
+from psycopg.errors import LockNotAvailable, UndefinedTable
 
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
@@ -16,7 +17,12 @@ from app.account_diagnosis_contract import (
     validate_report_document,
 )
 from app.account_diagnosis_entitlement import wallet_owner
-from app.account_diagnosis_job import DiagnosisLease, get_task_report, lock_lease
+from app.account_diagnosis_job import (
+    DiagnosisLease,
+    get_task_report,
+    lock_lease,
+    require_v2_enabled,
+)
 from app.account_diagnosis_profile import (
     EvidenceUse,
     Label,
@@ -117,6 +123,7 @@ def save_profile_corrections(
 ) -> tuple[SavedProfileCorrection, ...]:
     conn.execute("SELECT id FROM users WHERE id=%s FOR SHARE", (actor_id,)).fetchone()
     scope = _report_scope(conn, actor_id, report_id)
+    require_v2_enabled()
     # 与任务受理共用锁，保证新任务的修订截止点有明确顺序。
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
@@ -132,20 +139,31 @@ def save_profile_corrections(
             422,
             detail={"code": "ACCOUNT_DIAGNOSIS_INVALID_PROFILE_CORRECTION", "message": str(exc)},
         ) from exc
-    conn.execute(
-        """
-        INSERT INTO account_diagnosis_profile_corrections
-            (actor_id,wallet_owner_id,platform,canonical_account_id,changes)
-        VALUES (%s,%s,%s,%s,%s::jsonb)
-        """,
-        (
-            scope.actor_id,
-            scope.wallet_owner_id,
-            scope.platform,
-            scope.canonical_account_id,
-            json.dumps(dict(changes), ensure_ascii=False),
-        ),
-    )
+    try:
+        # 回退删外键还需锁住用户表。已鉴权的请求持有用户锁，不能排队等画像表。
+        conn.execute(
+            "LOCK TABLE account_diagnosis_profile_corrections IN ROW EXCLUSIVE MODE NOWAIT"
+        )
+        conn.execute(
+            """
+            INSERT INTO account_diagnosis_profile_corrections
+                (actor_id,wallet_owner_id,platform,canonical_account_id,changes)
+            VALUES (%s,%s,%s,%s,%s::jsonb)
+            """,
+            (
+                scope.actor_id,
+                scope.wallet_owner_id,
+                scope.platform,
+                scope.canonical_account_id,
+                json.dumps(dict(changes), ensure_ascii=False),
+            ),
+        )
+    except (LockNotAvailable, UndefinedTable) as exc:
+        # 回退已持锁或已删除空表时，交由请求事务完整回滚。
+        raise HTTPException(
+            503,
+            detail={"code": "ACCOUNT_DIAGNOSIS_PROFILE_UNAVAILABLE", "message": "画像暂不可写。"},
+        ) from exc
     return _read_corrections(conn, scope)
 
 

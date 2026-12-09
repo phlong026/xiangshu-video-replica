@@ -2,19 +2,25 @@
 
 # pytest 通过参数名注入导入的夹具。
 # ruff: noqa: F811
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 
 import psycopg
 import pytest
 from account_diagnosis_v2_fixtures import (
     DiagnosisPrincipals,
+    diagnosis_effects,
     diagnosis_principals,  # noqa: F401
 )
+from alembic import op
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import DBAPIError
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage
 from test_account_diagnosis_scoring import _account, _snapshot, _video
 from test_customer_registration import client as registration_client  # noqa: F401
 from test_customer_registration import registration_dsn, route_state  # noqa: F401
+from test_cw056_supported_head_matrix import HEAD_REVISION, _downgrade, _upgrade
 
 from app.account_diagnosis_basic_worker import prepare_basic_payload
 from app.account_diagnosis_contract import (
@@ -56,6 +62,7 @@ ACCOUNT = "synth_profile_paired_account"
 LINK = f"https://www.douyin.com/user/{ACCOUNT}"
 ALIAS = "synth_profile_alias"
 ERR = "ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE"
+M1 = "20261208T1100_account_diagnosis_jobs"
 
 
 @pytest.fixture
@@ -140,6 +147,107 @@ def _write_basic(dsn, lease, published):
         conn = BusinessConnection.postgres(raw)
         publish_basic_report(conn, lease=lease, report=published)
         finish_task(conn, lease=lease, status="PARTIAL", error_code=ERR)
+
+
+@pytest.mark.parametrize("first", ["patch", "ddl"])
+def test_profile_correction_downgrade_preserves_history_and_fences_writes(
+    client, route_state, diagnosis_principals, monkeypatch, first
+):
+    actor = diagnosis_principals
+    headers = actor.master_headers
+    report_id = _submit_http(client, headers, f"profile-rollback-{first}")
+    lease = _start(route_state)
+    basic, _ = _basic(route_state, lease, _snapshot_input())
+    _write_basic(route_state, lease, basic)
+    report = _read(client, headers, report_id)
+    effects = diagnosis_effects(route_state, actor.wallet_owner_id)
+    path = f"{V2}/reports/{report_id}/profile-corrections"
+
+    def patch():
+        return client.patch(path, headers=headers, json={"serviceArea": None})
+
+    with monkeypatch.context() as stopped:
+        stopped.delenv(V2_ENABLED_ENV)
+        assert patch().status_code == 503
+        assert client.get(path, headers=headers).json() == []
+        assert client.patch(path, headers=actor.outsider_headers, json={}).status_code == 404
+
+    acquired, writer, allow_commit = Event(), Event(), Event()
+    execute = BusinessConnection.execute
+    migration_execute = op.execute
+
+    def observe_write(conn, sql, params=()):
+        if "IN ROW EXCLUSIVE MODE NOWAIT" in sql and "account_diagnosis_profile_corrections" in sql:
+            writer.set()
+        if "INSERT INTO account_diagnosis_profile_corrections" not in sql:
+            return execute(conn, sql, params)
+        result = execute(conn, sql, params)
+        if first == "patch":
+            acquired.set()
+            assert allow_commit.wait(10)
+        return result
+
+    def observe_ddl(sql, *args, **kwargs):
+        result = migration_execute(sql, *args, **kwargs)
+        if first == "ddl" and str(sql).startswith(
+            "LOCK TABLE account_diagnosis_profile_corrections"
+        ):
+            acquired.set()
+            assert writer.wait(10)
+        return result
+
+    with monkeypatch.context() as observed, ThreadPoolExecutor(max_workers=1) as pool:
+        observed.setattr(BusinessConnection, "execute", observe_write)
+        observed.setattr(op, "execute", observe_ddl)
+        if first == "patch":
+            response = pool.submit(patch)
+            try:
+                assert acquired.wait(10)
+                with pytest.raises(DBAPIError) as blocked:
+                    _downgrade(route_state, M1)
+                assert blocked.value.orig.sqlstate == "55P03"
+            finally:
+                allow_commit.set()
+            assert response.result(timeout=10).status_code == 200
+        else:
+            migration = pool.submit(_downgrade, route_state, M1)
+            try:
+                assert acquired.wait(10)
+                denied = patch()
+                assert denied.status_code == 503
+                assert denied.json()["detail"]["code"] == "ACCOUNT_DIAGNOSIS_PROFILE_UNAVAILABLE"
+                migration.result(timeout=10)
+                with psycopg.connect(route_state) as raw:
+                    assert raw.execute("SELECT version_num FROM alembic_version").fetchall() == [
+                        (M1,)
+                    ]
+            finally:
+                writer.set()
+                try:
+                    migration.result(timeout=10)
+                finally:
+                    _upgrade(route_state, HEAD_REVISION)
+            assert client.get(path, headers=headers).json() == []
+            assert patch().status_code == 200
+
+    saved = client.get(path, headers=headers).json()
+    assert [(row["field"], row["kind"], row["value"]) for row in saved] == [
+        ("service_area", "unknown", None)
+    ]
+    with pytest.raises(DBAPIError, match="画像纠正历史必须保留") as history:
+        _downgrade(route_state, M1)
+    assert history.value.orig.sqlstate == "P0001"
+    with psycopg.connect(route_state) as raw:
+        assert raw.execute("SELECT version_num FROM alembic_version").fetchall() == [
+            (HEAD_REVISION,)
+        ]
+    _upgrade(route_state, HEAD_REVISION)
+    with monkeypatch.context() as stopped:
+        stopped.delenv(V2_ENABLED_ENV)
+        assert client.get(path, headers=headers).json() == saved
+        assert patch().status_code == 503
+    assert _read(client, headers, report_id) == report
+    assert diagnosis_effects(route_state, actor.wallet_owner_id) == effects
 
 
 def test_authorized_corrections_reach_next_bound_task_and_old_report_stays_stable(

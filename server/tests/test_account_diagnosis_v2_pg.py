@@ -74,6 +74,52 @@ def _assert_error(response, status, code):
     assert response.json()["detail"]["code"] == code, response.text
 
 
+def test_v2_keeps_omitted_and_explicit_unknown_profiles_distinct(
+    client, route_state, diagnosis_principals
+):
+    actor = diagnosis_principals
+    path = f"{V2}/tasks"
+    original = {"input": ACCOUNT_LINK, "maxCredits": 8}
+    unknown = {**original, "profile": {"serviceArea": None}}
+    changed = {**original, "profile": {"serviceArea": "湖州市"}}
+
+    def post(key, body):
+        return client.post(
+            path, headers={**actor.master_headers, "Idempotency-Key": key}, json=body
+        )
+
+    for key, request, conflicts in (
+        ("profile-omitted", original, (unknown, changed)),
+        ("profile-unknown", unknown, (original, changed)),
+    ):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = list(pool.map(lambda _: post(key, request), range(2)))
+        assert first.status_code == second.status_code == 202
+        accepted = first.json()
+        assert accepted["taskId"] == second.json()["taskId"]
+        assert {accepted["disposition"], second.json()["disposition"]} == {"created", "idempotent"}
+        held = diagnosis_effects(route_state, actor.wallet_owner_id)
+        assert held.wallet == (92, 8)
+        for conflicting in conflicts:
+            _assert_error(post(key, conflicting), 409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT")
+        assert diagnosis_effects(route_state, actor.wallet_owner_id) == held
+        cancelled = client.post(f"{path}/{accepted['taskId']}/cancel", headers=actor.master_headers)
+        assert cancelled.status_code == 200 and cancelled.json()["billedCredits"] == 0
+        closed = diagnosis_effects(route_state, actor.wallet_owner_id)
+        assert closed.wallet == (100, 0)
+        assert len(closed.operations) == len(closed.jobs) == len(closed.ledger) // 2
+
+    from test_cw056_supported_head_matrix import HEAD_REVISION, _downgrade, _upgrade
+
+    _downgrade(route_state, "20261208T1100_account_diagnosis_jobs")
+    _upgrade(route_state, HEAD_REVISION)
+    assert post("profile-omitted", original).status_code == 200
+    assert post("profile-unknown", unknown).status_code == 200
+    _assert_error(post("profile-omitted", unknown), 409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT")
+    _assert_error(post("profile-unknown", original), 409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT")
+    assert diagnosis_effects(route_state, actor.wallet_owner_id) == closed
+
+
 def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
     schema = client.get("/openapi.json").json()
     paths = schema["paths"]

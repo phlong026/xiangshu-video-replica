@@ -1042,7 +1042,7 @@
     },
     "20261208T1200_diagnosis_profile_corrections": {
       "file": "versions/20261208T1200_account_diagnosis_profile_corrections.py",
-      "sha256": "f997f7a1d6aa759cba984dd3a61c74fdb45a437e020ec8f991739cca7ee4142e"
+      "sha256": "061d0c234ef827dc46cdf80826da94b6c0a5f7d2b0c628590b292a3efeb63239"
     }
   },
   "task": "MIGRATION-GUARD-20260912"
