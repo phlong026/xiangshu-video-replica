@@ -111,7 +111,20 @@ def _report_scope(conn: BusinessConnection, actor_id: str, report_id: str) -> _P
 def get_profile_corrections(
     conn: BusinessConnection, *, actor_id: str, report_id: str
 ) -> tuple[SavedProfileCorrection, ...]:
-    return _read_corrections(conn, _report_scope(conn, actor_id, report_id))
+    scope = _report_scope(conn, actor_id, report_id)
+    _lock_corrections_for_read(conn)
+    return _read_corrections(conn, scope)
+
+
+def _lock_corrections_for_read(conn: BusinessConnection) -> None:
+    try:
+        conn.execute("LOCK TABLE account_diagnosis_profile_corrections IN ACCESS SHARE MODE NOWAIT")
+    except (LockNotAvailable, UndefinedTable) as exc:
+        # 与实际读同一事务，避免等回退提交后再访问已删除的表。
+        raise HTTPException(
+            503,
+            detail={"code": "ACCOUNT_DIAGNOSIS_PROFILE_UNAVAILABLE", "message": "画像暂不可读。"},
+        ) from exc
 
 
 def save_profile_corrections(
@@ -176,6 +189,7 @@ def stamp_profile_options(
     request_options: Mapping[str, Any],
 ) -> dict[str, Any]:
     """受理锁内、原请求幂等核对之后调用，支持尚无规范账号的别名。"""
+    _lock_corrections_for_read(conn)
     row = conn.execute(
         """
         SELECT max(revision) FROM account_diagnosis_profile_corrections

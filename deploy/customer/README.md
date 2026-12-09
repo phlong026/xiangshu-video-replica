@@ -6,6 +6,36 @@
 部署不再依赖任何未登记的主机文件（旧 `/opt/video-replica-candidate/compose.yaml`
 由 `customer-git-rollout.sh` 的 `CUSTOMER_COMPOSE` 覆盖通道兼容，但不再是必需品）。
 
+### 账号诊断 M2 保留库切换
+
+使用评审冻结的执行器检出，保持全部 API 和 Worker 的
+`VIDEO_REPLICA_ACCOUNT_DIAGNOSIS_V2_ENABLED=0`。先在固定 M1 的 T1100 上装兼容桥，再从桥发布
+M2。执行器核对检出 SHA、实际脚本、Compose 拓扑、每个角色的镜像 SHA 和树、有效开关以及
+应用连接的同一 Compose 数据库。仍在 T1100 的在途兼容桥事务携带自己的请求来源，T1200
+在同一个事务内标记历史键并安装写入屏障。已经插入且未提交的请求会使迁移可重试。
+
+```bash
+# 使用评审冻结的完整 SHA 和本机鉴权验收程序的绝对路径。
+bash /path/to/executor/deploy/customer-git-rollout.sh --executor "$executor_sha" \
+  --commit "$bridge_sha" --business-check "$authorized_check"
+bash /path/to/executor/deploy/customer-git-rollout.sh --executor "$executor_sha" \
+  --commit "$m2_sha" --business-check "$authorized_check"
+# 应用切回兼容桥时，保留 T1200。后续可从桥用上面的 M2 命令恢复。
+bash /path/to/executor/deploy/customer-git-rollout.sh --executor "$executor_sha" \
+  --commit "$bridge_sha" --retain-t1200-from "$m2_sha" --business-check "$authorized_check"
+```
+
+`--business-check` 的三个参数依次为阶段（`before`、`switched` 或 `recovered`）、实际应用
+源码 SHA 和实际数据库 revision。值守提供本机可执行程序，使用普通授权身份读取两个 API 的
+报价、既有报告与证据以及钱包。报告与证据以同一快照版本核对，已入队任务的合法单次收口按
+账务明细核对。程序以状态码报告结果，日志不输出凭据。切换或业务核验失败会尝试恢复原精确
+角色、保持关闭的开关及原业务检查，检查失败记为恢复未完成。
+
+创建和恢复使用同一份进程内解析配置。受保护的覆盖文件持续固定镜像和关闭的开关，Compose
+`migrate` 角色在保留库上只验证版本和来源。客户新环境从批准的 M1/T1100 布署路线进入，随后
+按上述顺序切换。早于 T1100 的库、旧预览同名 T1200、混合角色和未经评审的拓扑由执行器拒绝。
+旧预览保留原库和应用用于读取及另行评估。表级空库往返仅用于隔离验证。
+
 正式部署产物排除项（PG-08/PG-09）：internal P0 systemd 单元
 （`deploy/systemd/video-replica-api*.service` 等内部单元）与 SQLite backup
 timer（`video-replica-backup.*`）不属于本包；历史 operator 工具由 CW-060 的

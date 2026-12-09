@@ -3,17 +3,24 @@
 set -Eeuo pipefail
 
 usage() {
-  echo "usage: $0 --commit <40-character-git-sha>" >&2
+  echo "usage: $0 --commit <git-sha> [--executor <git-sha> --business-check <executable>]" >&2
+  echo "       for retained T1200: add --retain-t1200-from <active-m2-git-sha>" >&2
   exit 2
 }
 
 RELEASE_SHA=""
+EXECUTOR_SHA=""
+BUSINESS_CHECK=""
+RETAIN_FROM_SHA=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --commit)
       RELEASE_SHA="${2:-}"
       shift 2
       ;;
+    --executor) EXECUTOR_SHA="${2:-}"; shift 2 ;;
+    --business-check) BUSINESS_CHECK="${2:-}"; shift 2 ;;
+    --retain-t1200-from) RETAIN_FROM_SHA="${2:-}"; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -37,6 +44,7 @@ ADMIN_SITE="${SITE}-admin"
 # unregistered /opt/video-replica-candidate host file. Legacy hosts may still
 # redirect via CUSTOMER_COMPOSE=, but no longer need to.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+EXECUTOR_PATH="$SCRIPT_DIR/${BASH_SOURCE[0]##*/}"
 # Installed, reviewed topology is independent of the not-yet-fetched release.
 COMPOSE="${CUSTOMER_COMPOSE:-$SCRIPT_DIR/customer/compose.yaml}"
 COMPOSE_ENV="${CUSTOMER_COMPOSE_ENV:-/etc/video-replica/compose.env}"
@@ -65,9 +73,22 @@ ROLLBACK_PINNED=0
 ROLLOUT_STARTED=0
 IMAGE_SWITCHED=0
 SITE_SWITCHED=0
+M1_HEAD="20261208T1100_account_diagnosis_jobs"
+M2_HEAD="20261208T1200_diagnosis_profile_corrections"
+M1_SHA="ddfdc748feca12c4fceac0676f2b180a43037345"
+BRIDGE_SHA="01440b81a30534985f2f8b59a887d355dde03932"
+GUARDED_DIAGNOSIS=0
+GUARDED_MUTATION=0
+FROZEN_COMPOSE=""
 umask 077
 
 compose() {
+  if [[ -n "${FROZEN_COMPOSE:-}" ]]; then
+    # 已解析的配置只留在进程中，创建和故障恢复均不再读取可变 env_file。
+    docker compose --env-file /dev/null --project-directory "$(dirname "$COMPOSE")" \
+      -f - "$@" <<< "$FROZEN_COMPOSE"
+    return
+  fi
   local files=(-f "$COMPOSE")
   if [[ -f "$IMAGE_OVERRIDE" ]]; then
     files+=(-f "$IMAGE_OVERRIDE")
@@ -157,30 +178,195 @@ verify_running_image_snapshot() {
   done
 }
 
-require_m2_rollback_reader() {
-  if [[ "$OLD_IMAGE_DB_HEAD" != "20261208T1100_account_diagnosis_jobs" ||
-        "$EXPECTED_DB_HEAD" != "20261208T1200_diagnosis_profile_corrections" ]]; then
+verify_diagnosis_executor() {
+  [[ "$EXECUTOR_SHA" =~ ^[0-9a-f]{40}$ &&
+     "$(git -C "$SCRIPT_DIR" rev-parse HEAD)" == "$EXECUTOR_SHA" &&
+     -f "$BUSINESS_CHECK" && -x "$BUSINESS_CHECK" && "$BUSINESS_CHECK" == /* ]] &&
+    cmp -- "$EXECUTOR_PATH" <(git -C "$SCRIPT_DIR" show \
+      "$EXECUTOR_SHA:deploy/customer-git-rollout.sh")
+}
+
+diagnosis_database_state() {
+  compose exec -T db sh -lc 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "$1"' sh \
+    "SELECT version_num || ':' || EXISTS (
+       SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('account_diagnosis_job_requests')
+       AND tgname='account_diagnosis_m2_request_origin' AND tgenabled='O'
+     )::text FROM alembic_version"
+}
+
+verify_diagnosis_roles() {
+  local expected_sha="$1" expected_tree="$2" service cid image
+  local expected_image="${3:-}"
+  for service in "${SERVICES[@]}"; do
+    cid=$(compose ps -q "$service") && [[ -n "$cid" ]] || return 1
+    image=$(docker inspect -f '{{.Image}}' "$cid") || return 1
+    if [[ "$image" != "${expected_image:-${ROLLBACK_IMAGE_IDS[$service]:-}}" ||
+          "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" != "$expected_sha" ||
+          "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.source-tree"}}' "$image")" != "$expected_tree" ]] ||
+       ! docker inspect -f '{{json .Config.Env}}' "$cid" | python3 -c '
+import hashlib, json, sys
+env = dict(value.split("=", 1) for value in json.load(sys.stdin))
+truthy = ("1", "true", "yes", "on")
+if (env.get("VIDEO_REPLICA_ACCOUNT_DIAGNOSIS_V2_ENABLED", "").strip().lower() in truthy
+    or env.get("VIDEO_REPLICA_CUSTOMER_PRODUCTION", "").strip().lower() not in truthy
+    or hashlib.sha256(env.get("VIDEO_REPLICA_DATABASE_URL", "").encode()).hexdigest() != sys.argv[1]):
+    sys.exit(1)
+' "$DIAGNOSIS_DSN_HASH"; then
+      echo "PRECHECK_FAILED: unexpected diagnosis image or running environment: $service" >&2
+      return 1
+    fi
+  done
+}
+
+freeze_diagnosis_compose() {
+  compose config --format json | python3 -c '
+import json, sys
+from urllib.parse import unquote, urlsplit
+
+config = json.load(sys.stdin)
+database = config["services"]["db"]["environment"]["POSTGRES_DB"]
+db_url = config["services"]["migrate"]["environment"].get("VIDEO_REPLICA_DATABASE_URL") or ""
+dsn = urlsplit(db_url)
+if (dsn.scheme not in ("postgresql", "postgres") or dsn.hostname != "db"
+    or dsn.port not in (None, 5432) or unquote(dsn.path[1:]) != database):
+    sys.exit("PRECHECK_FAILED: diagnosis DSN must resolve to the configured Compose database")
+for name, service in config["services"].items():
+    service.pop("env_file", None)
+    if name in sys.argv[1:]:
+        env = service.get("environment", {})
+        truthy = ("1", "true", "yes", "on")
+        if ((env.get("VIDEO_REPLICA_ACCOUNT_DIAGNOSIS_V2_ENABLED") or "").strip().lower() in truthy
+            or (env.get("VIDEO_REPLICA_CUSTOMER_PRODUCTION") or "").strip().lower() not in truthy
+            or env.get("VIDEO_REPLICA_DATABASE_URL") != db_url):
+            sys.exit("PRECHECK_FAILED: unexpected diagnosis create environment: " + name)
+
+json.dump(config, sys.stdout)
+' "${SERVICES[@]}" migrate
+}
+
+require_guarded_diagnosis_route() {
+  if [[ "$EXPECTED_DB_HEAD" != "$M2_HEAD" && "$CURRENT_HEAD_BEFORE" != "$M2_HEAD" &&
+        "$RELEASE_SHA" != "$BRIDGE_SHA" && -z "$RETAIN_FROM_SHA$EXECUTOR_SHA$BUSINESS_CHECK" ]]; then
     return 0
   fi
+  GUARDED_DIAGNOSIS=1
+  verify_diagnosis_executor || {
+    echo "PRECHECK_FAILED: use the exact reviewed diagnosis executor and an authorized business check" >&2
+    return 1
+  }
+  if ! cmp -- "$COMPOSE" <(git -C "$SCRIPT_DIR" show "$EXECUTOR_SHA:deploy/customer/compose.yaml"); then
+    echo "PRECHECK_FAILED: guarded diagnosis requires the reviewed Compose topology" >&2
+    return 1
+  fi
+  local state service
+  state=$(diagnosis_database_state) || return 1
+  if [[ -n "$RETAIN_FROM_SHA" && "$RETAIN_FROM_SHA" =~ ^[0-9a-f]{40}$ &&
+        "$RELEASE_SHA" == "$BRIDGE_SHA" && "$EXPECTED_DB_HEAD" == "$M1_HEAD" &&
+        "$OLD_IMAGE_DB_HEAD" == "$M2_HEAD" && "$state" == "$M2_HEAD:true" ]]; then
+    PREVIOUS_DIAGNOSIS_SHA="$RETAIN_FROM_SHA"
+    RETAINED_SCHEMA=m2
+  elif [[ -z "$RETAIN_FROM_SHA" && "$EXPECTED_DB_HEAD" == "$M2_HEAD" &&
+          "$OLD_IMAGE_DB_HEAD" == "$M1_HEAD" &&
+          ( "$state" == "$M1_HEAD:false" || "$state" == "$M2_HEAD:true" ) ]] &&
+       cmp -- "$EXECUTOR_PATH" "$SOURCE/deploy/customer-git-rollout.sh"; then
+    PREVIOUS_DIAGNOSIS_SHA="$BRIDGE_SHA"
+    RETAINED_SCHEMA=m2
+  elif [[ -z "$RETAIN_FROM_SHA" && "$RELEASE_SHA" == "$BRIDGE_SHA" &&
+          "$EXPECTED_DB_HEAD" == "$M1_HEAD" && "$OLD_IMAGE_DB_HEAD" == "$M1_HEAD" &&
+          "$state" == "$M1_HEAD:false" ]]; then
+    PREVIOUS_DIAGNOSIS_SHA="$M1_SHA"
+    RETAINED_SCHEMA=m1
+  else
+    echo "PRECHECK_FAILED: unsupported diagnosis source, target or preview database" >&2
+    return 1
+  fi
+  for service in "${CONFIGURED_SERVICES[@]}"; do
+    case "$service" in
+      api-*|worker-*)
+        printf '%s\n' "${SERVICES[@]}" | grep -Fxq "$service" || return 1
+        ;;
+    esac
+  done
+  printf '%s\n' "${CONFIGURED_SERVICES[@]}" | grep -Fxq migrate || return 1
+  PREVIOUS_DIAGNOSIS_TREE=$(git -C "$SCRIPT_DIR" rev-parse "$PREVIOUS_DIAGNOSIS_SHA^{tree}") || return 1
+  BEFORE_COMPOSE=$(freeze_diagnosis_compose) || return 1
+  DIAGNOSIS_DSN_HASH=$(python3 -c '
+import hashlib, json, sys
+url = json.load(sys.stdin)["services"]["migrate"]["environment"]["VIDEO_REPLICA_DATABASE_URL"]
+print(hashlib.sha256(url.replace("$$", "$").encode()).hexdigest())
+' <<< "$BEFORE_COMPOSE") || return 1
+  verify_diagnosis_roles "$PREVIOUS_DIAGNOSIS_SHA" "$PREVIOUS_DIAGNOSIS_TREE" || return 1
+  DIAGNOSIS_STATE_BEFORE="$state"
+  "$BUSINESS_CHECK" before "$PREVIOUS_DIAGNOSIS_SHA" "${state%%:*}"
+}
 
-  # 回滚保留已升级的库，因此先让所有会被恢复的服务使用已验的兼容镜像。
-  local bridge_sha="7669523052b8224dd10b9e315f1129b3734eb6ff"
-  local service revision
-  for service in "${ROLLBACK_SERVICES[@]}"; do
-    revision=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' \
-      "${ROLLBACK_IMAGE_IDS[$service]}") || return 1
-    if [[ "$revision" != "$bridge_sha" ]]; then
-      echo "PRECHECK_FAILED: deploy the compatible diagnosis rollback image $bridge_sha before M2: $service" >&2
-      return 1
+apply_diagnosis_config() {
+  local schema="$1" image="$2" service
+  local images=()
+  for service in "${SERVICES[@]}" migrate; do
+    if [[ -n "$image" ]]; then
+      images+=("$service=$image")
+    elif [[ "$service" == migrate ]]; then
+      images+=("migrate=${ROLLBACK_IMAGE_IDS[api-1]}")
+    else
+      images+=("$service=${ROLLBACK_IMAGE_IDS[$service]}")
     fi
   done
-  for service in api-1 api-2; do
-    if ! compose exec -T "$service" python -c \
-      'from app.account_diagnosis_job import v2_enabled; raise SystemExit(v2_enabled())'; then
-      echo "PRECHECK_FAILED: disable diagnosis V2 admission and profile writes before M2 migration: $service" >&2
-      return 1
-    fi
+  FROZEN_COMPOSE=$(python3 -c '
+import json, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+command = (
+    ["sh", "-lc", "cd /opt/video-replica/server && python -m app.account_diagnosis_schema " + sys.argv[2]]
+    if sys.argv[2] != "legacy-m1" else
+    ["sh", "-lc", "cd /opt/video-replica/server && alembic current | grep -Fw 20261208T1100_account_diagnosis_jobs"]
+)
+config = json.load(sys.stdin)
+services = {}
+for argument in sys.argv[3:]:
+    name, image = argument.split("=", 1)
+    service = config["services"][name]
+    patch = {"image": image, "pull_policy": "never",
+             "environment": {"VIDEO_REPLICA_ACCOUNT_DIAGNOSIS_V2_ENABLED": "0"}}
+    if name == "migrate":
+        patch["command"] = command
+    services[name] = patch
+    env = {**service.get("environment", {}), **patch["environment"]}
+    service.update(patch)
+    service["environment"] = env
+temporary = path.with_suffix(".tmp")
+temporary.write_text(json.dumps({"services": services}) + "\n")
+temporary.replace(path)
+json.dump(config, sys.stdout)
+' "$IMAGE_OVERRIDE" "$schema" "${images[@]}" <<< "$BEFORE_COMPOSE"
+  ) || return 1
+  compose config --quiet
+}
+
+restore_diagnosis_roles() {
+  local state schema service
+  state=$(diagnosis_database_state) || return 1
+  case "$state" in
+    "$M2_HEAD:true") schema=m2 ;;
+    "$M1_HEAD:false")
+      schema=m1
+      if [[ "$PREVIOUS_DIAGNOSIS_SHA" == "$M1_SHA" ]]; then
+        schema=legacy-m1
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+  apply_diagnosis_config "$schema" "" || return 1
+  compose run --rm --no-deps --pull never migrate || return 1
+  compose up -d --no-deps --pull never "${SERVICES[@]}" || return 1
+  for service in "${SERVICES[@]}"; do
+    wait_ready "$service" || return 1
   done
+  verify_diagnosis_roles "$PREVIOUS_DIAGNOSIS_SHA" "$PREVIOUS_DIAGNOSIS_TREE" || return 1
+  [[ "$(diagnosis_database_state)" == "$state" ]] || return 1
+  RECOVERY_DB_HEAD="${state%%:*}"
+  "$BUSINESS_CHECK" recovered "$PREVIOUS_DIAGNOSIS_SHA" "$RECOVERY_DB_HEAD"
 }
 
 write_rollback_images() {
@@ -280,7 +466,7 @@ rollback() {
       fi
     done
   fi
-  if [[ "$IMAGE_SWITCHED" == "1" ]]; then
+  if [[ "$IMAGE_SWITCHED" == "1" && "${GUARDED_MUTATION:-0}" != "1" ]]; then
     if [[ -f "$BACKUP/image-before.json" ]]; then
       cp -a "$BACKUP/image-before.json" "$IMAGE_OVERRIDE" || recovery_failed=1
     else
@@ -298,7 +484,9 @@ rollback() {
       tar -xzf "$BACKUP/admin-site-before.tar.gz" -C "$ADMIN_SITE" || recovery_failed=1
     fi
   fi
-  if [[ "$ROLLOUT_STARTED" == "1" ]]; then
+  if [[ "${GUARDED_MUTATION:-0}" == "1" ]]; then
+    restore_diagnosis_roles || recovery_failed=1
+  elif [[ "$ROLLOUT_STARTED" == "1" ]]; then
     # 恢复原覆盖文件后，额外用只读快照固定每个角色的真实镜像 ID。
     ROLLBACK_PINNED=1
     if [[ ! -s "$BACKUP/rollback-images.json" ]] ||
@@ -320,7 +508,8 @@ rollback() {
   fi
   mark FAILED_ROLLED_BACK
   printf 'ROLLBACK_IMAGES=%s\nDATABASE_BACKUP=%s\nDATABASE_HEAD_LEFT_FORWARD_COMPATIBLE=%s\n' \
-    "$BACKUP/running-images-before.json" "$BACKUP/database-before.dump" "${IMAGE_DB_HEAD:-unknown}"
+    "$BACKUP/running-images-before.json" "$BACKUP/database-before.dump" \
+    "${RECOVERY_DB_HEAD:-${IMAGE_DB_HEAD:-unknown}}"
   exit "$code"
 }
 trap 'rollback "$?" "$LINENO" "$BASH_COMMAND"' ERR
@@ -449,7 +638,7 @@ if [[ "$CURRENT_HEAD_BEFORE" != "$OLD_IMAGE_DB_HEAD" && "$CURRENT_HEAD_BEFORE" !
   echo "PRECHECK_FAILED: database revision is neither the active image head nor the target release head" >&2
   exit 1
 fi
-require_m2_rollback_reader
+require_guarded_diagnosis_route
 
 mark BACKUP
 mkdir -p "$BACKUP"
@@ -552,15 +741,30 @@ if printf '%s\n' "${CONFIGURED_SERVICES[@]}" | grep -Fxq migrate; then
   IMAGE_SERVICES+=(migrate)
   MIGRATION_SERVICE=migrate
 fi
-write_image_override "$IMAGE_OVERRIDE" "$NEW_IMAGE" "${IMAGE_SERVICES[@]}"
-IMAGE_SWITCHED=1
-compose config --quiet
-# Same fail-fast lock policy as deploy/postgres/migrate.sh: a DDL wait queued
-# behind peak traffic blocks wallet requests behind itself. Re-run at low peak
-# if this aborts on lock contention. The timeout variable expands inside the
-# container, so set it in the compose env file, not the host shell.
-compose run --rm --no-deps "$MIGRATION_SERVICE" \
-  sh -lc 'cd /opt/video-replica/server && PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lock_timeout=${VIDEO_REPLICA_MIGRATION_LOCK_TIMEOUT:-5s}" alembic upgrade head'
+if [[ "$GUARDED_DIAGNOSIS" == "1" ]]; then
+  NEW_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$NEW_IMAGE")
+  [[ "$NEW_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+  [[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$NEW_IMAGE_ID")" == "$RELEASE_SHA" ]]
+  [[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.source-tree"}}' "$NEW_IMAGE_ID")" == "$RELEASE_TREE" ]]
+  verify_diagnosis_roles "$PREVIOUS_DIAGNOSIS_SHA" "$PREVIOUS_DIAGNOSIS_TREE"
+  [[ "$(diagnosis_database_state)" == "$DIAGNOSIS_STATE_BEFORE" ]]
+  [[ "$(freeze_diagnosis_compose)" == "$BEFORE_COMPOSE" ]]
+  # 先安装停靠覆盖，迁移若已提交而应用切换失败，恢复也只读该保留库。
+  GUARDED_MUTATION=1
+  apply_diagnosis_config "$RETAINED_SCHEMA" "$NEW_IMAGE_ID"
+  if [[ "$EXPECTED_DB_HEAD" == "$M2_HEAD" && "$DIAGNOSIS_STATE_BEFORE" == "$M1_HEAD:false" ]]; then
+    compose run --rm --no-deps --pull never migrate sh -lc \
+      'cd /opt/video-replica/server && PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lock_timeout=${VIDEO_REPLICA_MIGRATION_LOCK_TIMEOUT:-5s}" alembic -x diagnosis_m2=guarded-rollout-v2 upgrade head'
+  fi
+  compose run --rm --no-deps --pull never migrate
+else
+  write_image_override "$IMAGE_OVERRIDE" "$NEW_IMAGE" "${IMAGE_SERVICES[@]}"
+  IMAGE_SWITCHED=1
+  compose config --quiet
+  # DDL 等待的上限由容器环境提供，避免锁队列抵住正常钱包请求。
+  compose run --rm --no-deps "$MIGRATION_SERVICE" \
+    sh -lc 'cd /opt/video-replica/server && PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lock_timeout=${VIDEO_REPLICA_MIGRATION_LOCK_TIMEOUT:-5s}" alembic upgrade head'
+fi
 
 mark ROLL_API
 ROLLOUT_STARTED=1
@@ -577,10 +781,22 @@ for service in "${WORKER_SERVICES[@]}"; do
   wait_ready "$service"
 done
 
-CURRENT_DB_HEAD=$(compose exec -T api-1 \
-  sh -lc 'cd /opt/video-replica/server && alembic current' \
-  | awk '/\(head\)/ {print $1}' | tail -n 1)
-[[ "$CURRENT_DB_HEAD" == "$IMAGE_DB_HEAD" ]]
+if [[ "$GUARDED_DIAGNOSIS" == "1" ]]; then
+  STATE_AFTER=$(diagnosis_database_state)
+  if [[ "$RETAINED_SCHEMA" == m2 ]]; then
+    [[ "$STATE_AFTER" == "$M2_HEAD:true" ]]
+  else
+    [[ "$STATE_AFTER" == "$M1_HEAD:false" ]]
+  fi
+  CURRENT_DB_HEAD="${STATE_AFTER%%:*}"
+  verify_diagnosis_roles "$RELEASE_SHA" "$RELEASE_TREE" "$NEW_IMAGE_ID"
+  "$BUSINESS_CHECK" switched "$RELEASE_SHA" "$CURRENT_DB_HEAD"
+else
+  CURRENT_DB_HEAD=$(compose exec -T api-1 \
+    sh -lc 'cd /opt/video-replica/server && alembic current' \
+    | awk '/\(head\)/ {print $1}' | tail -n 1)
+  [[ "$CURRENT_DB_HEAD" == "$IMAGE_DB_HEAD" ]]
+fi
 
 mark SITE
 mkdir -p "$STAGE_SITE" "$STAGE_ADMIN_SITE"
@@ -599,12 +815,16 @@ find "$ADMIN_SITE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 cp -a "$STAGE_ADMIN_SITE"/. "$ADMIN_SITE"/
 
 mark VERIFY
-for service in "${SERVICES[@]}"; do
-  cid=$(compose ps -q "$service")
-  [[ -n "$cid" ]]
-  [[ "$(docker inspect -f '{{.Config.Image}}' "$cid")" == "$NEW_IMAGE" ]]
-  [[ "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")" == "$RELEASE_SHA" ]]
-done
+if [[ "$GUARDED_DIAGNOSIS" == "1" ]]; then
+  verify_diagnosis_roles "$RELEASE_SHA" "$RELEASE_TREE" "$NEW_IMAGE_ID"
+else
+  for service in "${SERVICES[@]}"; do
+    cid=$(compose ps -q "$service")
+    [[ -n "$cid" ]]
+    [[ "$(docker inspect -f '{{.Config.Image}}' "$cid")" == "$NEW_IMAGE" ]]
+    [[ "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")" == "$RELEASE_SHA" ]]
+  done
+fi
 grep -q "$EXPECTED_ASSET" "$SITE/index.html"
 grep -q "$EXPECTED_ADMIN_ASSET" "$ADMIN_SITE/index.html"
 # 容器 running 不等于应用已能服务：uvicorn 启动窗口内 nginx 一律回 502，单次

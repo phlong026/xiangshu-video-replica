@@ -213,6 +213,10 @@ def test_profile_correction_downgrade_preserves_history_and_fences_writes(
             migration = pool.submit(_downgrade, route_state, M1)
             try:
                 assert acquired.wait(10)
+                reads = client.get(path, headers=headers)
+                assert reads.status_code == 503
+                assert reads.json()["detail"]["code"] == "ACCOUNT_DIAGNOSIS_PROFILE_UNAVAILABLE"
+                assert client.get(path, headers=actor.outsider_headers).status_code == 404
                 denied = patch()
                 assert denied.status_code == 503
                 assert denied.json()["detail"]["code"] == "ACCOUNT_DIAGNOSIS_PROFILE_UNAVAILABLE"
@@ -221,6 +225,7 @@ def test_profile_correction_downgrade_preserves_history_and_fences_writes(
                     assert raw.execute("SELECT version_num FROM alembic_version").fetchall() == [
                         (M1,)
                     ]
+                assert client.get(path, headers=headers).status_code == 503
             finally:
                 writer.set()
                 try:

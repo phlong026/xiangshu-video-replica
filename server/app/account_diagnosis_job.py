@@ -25,6 +25,7 @@ from app.account_diagnosis_entitlement import (
     release_free_quota,
     wallet_owner,
 )
+from app.account_diagnosis_schema import diagnosis_schema, require_diagnosis_schema
 from app.account_link import AccountLinkError, AccountTarget, parse_account_target
 from app.billing_catalog import credits_from_snapshot, read_tariff, retail_snapshot
 from app.db_portable import BusinessConnection, BusinessRow
@@ -183,6 +184,7 @@ def _pricing(conn: BusinessConnection, owner: str) -> dict[str, object] | None:
 
 def quote_task(conn: BusinessConnection, *, actor_id: str) -> DiagnosisQuote:
     enforce_sub_account_feature(conn, actor_id=actor_id, service=SERVICE)
+    schema = require_diagnosis_schema(conn)
     owner = wallet_owner(conn, actor_id)
     device = current_device_id(conn, actor_id)
     held = conn.execute(
@@ -191,7 +193,7 @@ def quote_task(conn: BusinessConnection, *, actor_id: str) -> DiagnosisQuote:
     ).fetchone()
     snapshot = _pricing(conn, owner)
     return DiagnosisQuote(
-        enabled=v2_enabled() and snapshot is not None,
+        enabled=schema == "m2" and v2_enabled() and snapshot is not None,
         free_quota=held is None,
         member=has_paid_package(conn, owner),
         price_credits=credits_from_snapshot(snapshot, 1) if snapshot is not None else None,
@@ -257,6 +259,7 @@ def _scoped_task(
     row = conn.execute(sql + " FOR UPDATE" if lock else sql, params).fetchone()
     if row is None:
         raise _task_not_found()
+    require_diagnosis_schema(conn)
     return cast(BusinessRow, row)
 
 
@@ -286,6 +289,7 @@ def get_task_report(
     ).fetchone()
     if row is None:
         raise _report_not_found()
+    require_diagnosis_schema(conn)
     return DiagnosisReportSnapshot(
         row["task_id"],
         report_id,
@@ -460,6 +464,7 @@ def submit_task(
     # 禁用或转挂账户时，已预留的款仍应由原付款账户收尾。
     conn.execute("SELECT id FROM users WHERE id=%s FOR SHARE", (actor_id,)).fetchone()
     owner = wallet_owner(conn, actor_id)
+    schema = require_diagnosis_schema(conn)
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"account_diagnosis:v2:owner:{owner}",)
     )
@@ -480,11 +485,13 @@ def submit_task(
             )
             matches = saved_fingerprint == f"m1:{expected}"
         else:
-            matches = saved_fingerprint in (fingerprint, f"m1:{fingerprint}", f"m2:{fingerprint}")
+            matches = saved_fingerprint in (f"m1:{fingerprint}", f"m2:{fingerprint}")
         if not matches:
             raise _error(409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT", "请求标识已用于其他诊断。")
         return TaskSubmission(_read_task(conn, previous["task_id"]), "idempotent")
     require_v2_enabled()
+    if schema != "m2":
+        raise _error(503, "ACCOUNT_DIAGNOSIS_SCHEMA_UNAVAILABLE", "诊断库暂不可用。")
     versioned_fingerprint = f"m2:{fingerprint}"
     pricing = _pricing(conn, owner)
     if pricing is None:
@@ -976,6 +983,8 @@ def acquire_task(
     conn: BusinessConnection, *, worker_id: str, lease_seconds: int = 90
 ) -> DiagnosisLease | None:
     """领取排队或确认可恢复的到期任务，复用既有 PG worker 的短事务模式。"""
+    if diagnosis_schema(conn) != "m2":
+        return None
     token = str(uuid4())
     row = conn.execute(
         """
@@ -1200,6 +1209,8 @@ def complete_external_operation(
 
 def recover_tasks(conn: BusinessConnection, *, limit: int = 100) -> int:
     """扫描期限耗尽或待对账的到期任务，默认关闭新受理时也收口。"""
+    if diagnosis_schema(conn) != "m2":
+        return 0
     rows = conn.execute(
         """
         SELECT j.*, EXISTS (SELECT 1 FROM account_diagnosis_job_calls c

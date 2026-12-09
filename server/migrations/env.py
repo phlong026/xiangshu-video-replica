@@ -6,6 +6,9 @@ from pathlib import Path
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool, text
+from sqlalchemy.engine import Connection
+
+from app.account_diagnosis_schema import M1_HEAD, M2_HEAD, M2_PROVENANCE_SQL
 
 config = context.config
 
@@ -103,7 +106,7 @@ def ensure_sqlite_parent_directory(url: str) -> None:
     Path(url.removeprefix(prefix)).parent.mkdir(parents=True, exist_ok=True)
 
 
-def widen_postgres_version_table(connection) -> None:
+def widen_postgres_version_table(connection: Connection) -> None:
     """Pre-create/width the alembic_version table on PostgreSQL.
 
     Alembic creates ``alembic_version.version_num`` as VARCHAR(32), but this
@@ -116,6 +119,14 @@ def widen_postgres_version_table(connection) -> None:
     """
     if connection.dialect.name != "postgresql":
         return
+    width = connection.execute(
+        text("""
+        SELECT format_type(atttypid, atttypmod) FROM pg_attribute
+        WHERE attrelid=to_regclass('alembic_version') AND attname='version_num'
+    """)
+    ).scalar()
+    if width == "character varying(64)":
+        return
     connection.execute(
         text(
             "CREATE TABLE IF NOT EXISTS alembic_version ("
@@ -126,6 +137,23 @@ def widen_postgres_version_table(connection) -> None:
     connection.execute(
         text("ALTER TABLE alembic_version ALTER COLUMN version_num TYPE VARCHAR(64)")
     )
+
+
+def verify_diagnosis_migration_entry(connection: Connection) -> None:
+    if connection.dialect.name != "postgresql":
+        return
+    revisions = []
+    if connection.execute(text("SELECT to_regclass('alembic_version')")).scalar() is not None:
+        query = text(f"SELECT version_num, {M2_PROVENANCE_SQL} FROM alembic_version")
+        revisions = connection.execute(query).all()
+    if any(version == M2_HEAD and not marked for version, marked in revisions):
+        raise RuntimeError("旧预览 T1200 缺少请求来源证明，拒绝升级或降级")
+    if _is_customer_production():
+        # 旧执行器即使构建了新镜像也不会传入配套发布约定。
+        entry = context.get_x_argument(as_dictionary=True).get("diagnosis_m2")
+        supported = revisions in ([(M1_HEAD, False)], [(M2_HEAD, True)])
+        if entry != "guarded-rollout-v2" or not supported:
+            raise RuntimeError("客户诊断迁移须从已验 T1100 或 T1200 使用配套发布执行器")
 
 
 def run_migrations_offline() -> None:
@@ -177,6 +205,7 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        verify_diagnosis_migration_entry(connection)
         widen_postgres_version_table(connection)
         # Commit the DDL explicitly: otherwise the connection stays inside an
         # implicit autobegin transaction, Alembic then reuses that "external"

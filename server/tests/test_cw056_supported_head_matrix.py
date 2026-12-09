@@ -481,7 +481,7 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "sequences": 9,
     "tables": 152,
     "timestamptz_columns": 152,
-    "triggers": 63,
+    "triggers": 64,  # T1200：在途 M1 插入的来源标记
     "unique_constraints": 51,
 }
 
@@ -768,7 +768,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
 # 账号诊断 V2 追加任务及关联的四张表，M2 再追加画像修订表。PG 16.15 实测空库、
 # M1 和已支持历史起点升级至 M2 的目录一致。
-HEAD_SCHEMA_DIGEST = "de4ed966b40e037a1bd948f6d902de8785df2d2c902bdc2b47952766e411ccad"
+HEAD_SCHEMA_DIGEST = "0f752a80540f512e0c72b04a77d55dbf687bd5bfc846f6f5ab2ee671e5433937"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
