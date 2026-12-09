@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -69,6 +69,18 @@ _UNCERTAIN = "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
 _DEEP_PENDING = "ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE"
 
 
+def _observed_follower_count(checkpoint: dict[str, Any], canonical_account_id: str) -> int | None:
+    # 旧检查点只保存数字，无法确认来源账号。新任务和换租均使用带归属的观测。
+    observation = checkpoint.get("observedFollowerCount")
+    if (
+        not isinstance(observation, dict)
+        or observation.get("canonicalAccountId") != canonical_account_id
+    ):
+        return None
+    count = observation.get("count")
+    return count if type(count) is int and count >= 0 else None
+
+
 class _SnapshotFailed(RuntimeError):
     def __init__(self, code: str, *, retryable: bool = False) -> None:
         super().__init__(code)
@@ -107,6 +119,25 @@ def _external_snapshot_call(
             )
         raise _SnapshotFailed(_UNCERTAIN) from exc
     with connection() as conn:
+        if sample_key == "profile":
+            # 兼容回退应用直接解包旧形状资料收据，精确观测与收据同事务保存。
+            count = result.pop("observed_follower_count", None)
+            if count is not None:
+                phase, checkpoint = checkpoint_for(conn, lease=lease, phase="snapshot")
+                record_phase(
+                    conn,
+                    lease=lease,
+                    phase="snapshot",
+                    status="running",
+                    processed=phase.processed,
+                    checkpoint={
+                        **(checkpoint or {}),
+                        "observedFollowerCount": {
+                            "canonicalAccountId": result["sec_user_id"],
+                            "count": count,
+                        },
+                    },
+                )
         complete_external_operation(
             conn, lease=lease, key=call.key, status="succeeded", result=result, audit_ref=call.key
         )
@@ -286,11 +317,16 @@ def _run_basic(
                 canonical_account_id=profile.sec_user_id,
                 account_handle=profile.unique_id,
             )
-        if task.status != "RUNNING":
-            return
+            if task.status != "RUNNING":
+                return
+            _, checkpoint = checkpoint_for(conn, lease=lease, phase="snapshot")
         assert checkpoint is not None
         snapshot = _collect_basic_snapshot(
             connection, lease, client, profile, datetime.fromisoformat(checkpoint["collectedAt"])
+        )
+        snapshot = replace(
+            snapshot,
+            observed_follower_count=_observed_follower_count(checkpoint, profile.sec_user_id),
         )
         payload = prepare_basic_payload(
             snapshot, lease=lease, canonical_account_id=profile.sec_user_id
@@ -324,8 +360,13 @@ def _run_basic(
     if paired_analysis is not None:
         if payload is None and checkpoint is not None and "snapshot" in checkpoint:
             snapshot = _SNAPSHOT.validate_python(checkpoint["snapshot"])
+            canonical_account_id = checkpoint["canonicalAccountId"]
+            snapshot = replace(
+                snapshot,
+                observed_follower_count=_observed_follower_count(checkpoint, canonical_account_id),
+            )
             payload = prepare_basic_payload(
-                snapshot, lease=lease, canonical_account_id=checkpoint["canonicalAccountId"]
+                snapshot, lease=lease, canonical_account_id=canonical_account_id
             )
         if payload is not None and snapshot is not None:
             paired_analysis(connection, lease, payload, snapshot)

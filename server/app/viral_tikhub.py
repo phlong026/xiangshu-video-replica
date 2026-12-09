@@ -391,6 +391,7 @@ class DouyinUserProfile:
     following_count: int
     total_favorited: int
     aweme_count: int
+    observed_follower_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -883,7 +884,7 @@ def _douyin_user_block(data: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _parse_douyin_user_profile(
-    data: Mapping[str, Any], *, fallback_sec_user_id: str
+    data: Mapping[str, Any], *, fallback_sec_user_id: str, requested_unique_id: str | None = None
 ) -> DouyinUserProfile:
     block = _douyin_user_block(data)
     # 请求标识只能补全有效资料；空块或仅有坏账号块的信封都不能变成零作品账号。
@@ -892,9 +893,11 @@ def _parse_douyin_user_profile(
     avatar = _pick_image_url(block.get("avatar_larger")) or _pick_image_url(
         block.get("avatar_medium")
     )
+    response_id = _as_text(block.get("sec_uid"))
+    handle = _as_text(block.get("unique_id")) or _as_text(block.get("short_id"))
     return DouyinUserProfile(
-        sec_user_id=_as_text(block.get("sec_uid")) or fallback_sec_user_id,
-        unique_id=_as_text(block.get("unique_id")) or _as_text(block.get("short_id")),
+        sec_user_id=response_id or fallback_sec_user_id,
+        unique_id=handle,
         nickname=_as_text(block.get("nickname")) or "",
         avatar_url=avatar,
         signature=_as_text(block.get("signature")),
@@ -905,6 +908,12 @@ def _parse_douyin_user_profile(
         following_count=_as_int(block.get("following_count")),
         total_favorited=_as_int(block.get("total_favorited")),
         aweme_count=_as_int(block.get("aweme_count")),
+        # 请求补位仅供旧资料读回，精确计数须由同一响应证明账号归属。
+        observed_follower_count=_exact_douyin_count(block.get("follower_count"))
+        if response_id
+        and (not fallback_sec_user_id or response_id == fallback_sec_user_id)
+        and (requested_unique_id is None or handle == requested_unique_id)
+        else None,
     )
 
 
@@ -1364,7 +1373,9 @@ class ViralSourceClient:
             method="GET",
             query={"unique_id": identifier},
         )
-        return _parse_douyin_user_profile(data, fallback_sec_user_id="")
+        return _parse_douyin_user_profile(
+            data, fallback_sec_user_id="", requested_unique_id=identifier
+        )
 
     def douyin_user_posts(
         self,

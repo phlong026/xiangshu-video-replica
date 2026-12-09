@@ -27,6 +27,7 @@ from test_account_diagnosis_v2_pg import (
 )
 from test_customer_registration import client as registration_client
 
+from app import account_diagnosis_basic_worker as basic_worker
 from app import account_diagnosis_contract as contract
 from app import account_diagnosis_paired_worker as paired
 from app.account_diagnosis_contract import (
@@ -35,6 +36,7 @@ from app.account_diagnosis_contract import (
     prepare_report_snapshot,
 )
 from app.account_diagnosis_job import PHASES, bind_canonical_account, finish_task
+from app.account_diagnosis_knowledge import RUBRIC_VERSION
 from app.account_diagnosis_media import video_input
 from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
@@ -49,16 +51,26 @@ from app.viral_tikhub import DouyinUserPost, DouyinUserPostPage, ViralSourceClie
 pytestmark = pytest.mark.pg
 
 
-def _prepare_fixture(mode, storage, videos, monkeypatch):
+def _prepare_fixture(
+    mode, storage, videos, monkeypatch, *, with_subtitle=False, target_fields=None
+):
     collected = datetime.now(UTC)
     published = collected - timedelta(days=7)
     counts = (0, 10, 20, 30, 40, None) if mode == "public" else (10, 20, 30, 40, 50, 60)
 
     class AccountCapture(_FakeClient):
         def douyin_user_profile(self, *, sec_user_id):
+            signature = "主营：乡墅设计；角色：设计师；服务范围：湖南"
+            if target_fields is not None:
+                transport = _GetTransport(
+                    {"user": {"sec_uid": sec_user_id, "signature": signature, **target_fields}}
+                )
+                return ViralSourceClient(
+                    api_key="fixture-only", transport=transport
+                ).douyin_user_profile(sec_user_id=sec_user_id)
             return replace(
                 super().douyin_user_profile(sec_user_id=sec_user_id),
-                signature="主营：乡墅设计；角色：设计师；服务范围：湖南",
+                signature=signature,
             )
 
         def douyin_user_posts(self, **_):
@@ -107,7 +119,12 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
             for row in request.evidence
         ):
             return {"confidence": "low", "conflict": False, "findings": []}
-        return _model(request)
+        result = _model(request)
+        if with_subtitle and (
+            subtitle := next((row for row in request.candidates if row.aspect == "text_hook"), None)
+        ):
+            result["findings"] = [*result["findings"], subtitle.model_dump(exclude={"kind"})]
+        return result
 
     def collect(scope, actor_id, as_of):
         assert actor_id != scope.owner_id
@@ -137,6 +154,13 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
             key: AuthorizedMedia(scope, key, stored.uri, media_hash, as_of, "video")
             for key in [*own, *peers]
         }
+        if with_subtitle:
+            data = videos["talking"]
+            subtitled = storage.put_object("pairing/subtitle.mp4", data, content_type="video/mp4")
+            key = own[4]
+            media[key] = replace(
+                media[key], storage_uri=subtitled.uri, sha256=hashlib.sha256(data).hexdigest()
+            )
         profiles = {
             key: ProfileWork(
                 key.canonical_video_id,
@@ -278,7 +302,9 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
 ):
     actors = diagnosis_principals
     actors.set_sub_scope(client, ["account_diagnosis"])
-    analysis, transport, routes = _prepare_fixture(mode, storage, videos, monkeypatch)
+    analysis, transport, routes = _prepare_fixture(
+        mode, storage, videos, monkeypatch, with_subtitle=mode == "public"
+    )
     compare = paired.compare_benchmark_works
     checked = []
 
@@ -356,6 +382,25 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     assert {row["canonicalVideoId"] for row in own["high"] + own["low"]} == set(
         selection["selectedHigh"] + selection["selectedLow"]
     )
+    evaluation = report["modules"]["contentEvaluation"]
+    assert report["contentRubricVersion"] == RUBRIC_VERSION
+    assert evaluation["status"] == "partial"
+    ratings = {row["dimension"]: row for row in evaluation["data"]}
+    assert all(row["score"] is None and row["sampleSize"] == 4 for row in ratings.values())
+    assert ratings["editing"]["status"] == "unknown" and ratings["editing"]["evidenceRefs"] == []
+    assert ratings["title"]["status"] == ratings["topic"]["status"] == "qualitative"
+    assert set(ratings["title"]["evidenceRefs"]) == {
+        f"snapshot-work-{key[-1]}" for key in selection["selectedHigh"] + selection["selectedLow"]
+    }
+    if mode == "public":
+        assert ratings["subtitle"]["status"] == "qualitative"
+        (ref,) = ratings["subtitle"]["evidenceRefs"]
+        endpoint = f"{report_path}/evidence/{ref}?snapshotVersion=2"
+        saved = client.get(endpoint, headers=actors.sub_headers).json()["evidence"]
+        assert saved["canonicalVideoId"] == "own-5" and saved["coveredFields"] == ["subtitle"]
+        assert client.get(endpoint, headers=actors.outsider_headers).status_code == 404
+    else:
+        assert ratings["subtitle"]["status"] == "unknown"
     if mode == "play":
         assert selection["playDefinition"] == "fixture_plays_v1"
         assert own["high"][0]["metrics"]["plays"]["value"] == 100
@@ -410,6 +455,149 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     print(
         f"{mode}: HTTP final v2; own 4/6; peer 2/5; reference 1/6; wallet (100,0); RESERVE/RELEASE"
     )
+
+
+@pytest.mark.parametrize(
+    ("target_fields", "expected_count", "band", "interruption"),
+    [
+        ({"follower_count": "5000"}, 5000, "partner", None),
+        ({"follower_count": 3000}, 3000, "growth", "profile"),
+        ({"follower_count": 0}, 0, "unknown", None),
+        ({}, None, "unknown", None),
+        ({"follower_count": "1.5万"}, None, "unknown", None),
+        (
+            {"sec_uid": None, "unique_id": "alternate_display_handle", "follower_count": 3000},
+            None,
+            "unknown",
+            None,
+        ),
+        ({"follower_count": 3000}, None, "unknown", "old-profile"),
+        ({"follower_count": 3000}, 3000, "growth", "snapshot"),
+        ({"follower_count": 3000}, None, "unknown", "old-snapshot"),
+    ],
+    ids=(
+        "partner-upper",
+        "growth-lower",
+        "actual-zero",
+        "missing",
+        "display-only",
+        "requested-id-fallback",
+        "old-profile-checkpoint",
+        "bound-snapshot",
+        "old-snapshot",
+    ),
+)
+def test_paired_uses_only_same_capture_target_followers(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    target_fields,
+    expected_count,
+    band,
+    interruption,
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    analysis, transport, _ = _prepare_fixture(
+        "play", storage, videos, monkeypatch, target_fields=target_fields
+    )
+    discover = paired.discover_benchmarks
+    calls = []
+
+    def observe(*args, **kwargs):
+        result = discover(*args, **kwargs)
+        calls.append((kwargs.get("target_follower_count"), kwargs["scope"], kwargs["now"], result))
+        return result
+
+    monkeypatch.setattr(paired, "discover_benchmarks", observe)
+    response = _submit(client, actors.sub_headers, "m2-target-follower-capture")
+    assert response.status_code == 202
+    task = response.json()
+
+    def run(executor=analysis):
+        return run_pg_worker_once(
+            worker_id="target-follower-capture",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=executor,
+        )
+
+    if interruption:
+
+        def interrupt(*args, **kwargs):
+            raise RuntimeError("资料提交后中断")
+
+        if interruption.endswith("profile"):
+            with monkeypatch.context() as fault:
+                fault.setattr(basic_worker, "_collect_basic_snapshot", interrupt)
+                assert run() == 1
+        else:
+            assert run(interrupt) == 1
+        assert not calls
+        with psycopg.connect(route_state) as pg:
+            if interruption.startswith("old-"):
+                pg.execute(
+                    "UPDATE account_diagnosis_job_phases SET checkpoint="
+                    "jsonb_set(checkpoint,'{observedFollowerCount}','3000'::jsonb) "
+                    "WHERE task_id=%s AND position=0",
+                    (task["taskId"],),
+                )
+            pg.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task["taskId"],),
+            )
+
+        def reject_reload(*args, **kwargs):
+            raise AssertionError("已提交资料回执应在换租后复用")
+
+        monkeypatch.setattr(basic_worker, "_load_profile", reject_reload)
+    assert run() == 1
+    [(count, scope, captured_at, result)] = calls
+    assert count == expected_count
+    with psycopg.connect(route_state) as pg:
+        receipt = pg.execute(
+            "SELECT result_json FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND sample_key='profile'",
+            (task["taskId"],),
+        ).fetchone()[0]
+        checkpoint = pg.execute(
+            "SELECT checkpoint FROM account_diagnosis_job_phases WHERE task_id=%s AND position=0",
+            (task["taskId"],),
+        ).fetchone()[0]
+    assert "observed_follower_count" not in receipt
+    assert receipt["sec_user_id"] == CANONICAL_ID
+    stored_count = 3000 if interruption == "old-snapshot" else expected_count
+    assert checkpoint["snapshot"]["observed_follower_count"] == stored_count
+    if interruption and interruption.startswith("old-"):
+        assert checkpoint["observedFollowerCount"] == 3000
+    elif expected_count is not None:
+        assert checkpoint["observedFollowerCount"] == {
+            "canonicalAccountId": CANONICAL_ID,
+            "count": expected_count,
+        }
+    else:
+        assert "observedFollowerCount" not in checkpoint
+    assert (scope.owner_id, scope.target_account_id, scope.report_id) == (
+        actors.sub_id,
+        CANONICAL_ID,
+        task["reportId"],
+    )
+    assert result.collection.scope == scope
+    assert {item.size_band for item in result.shortlist.accounts} == {band}
+    assert result.collection.search_status == "available" and transport.requests
+    path = f"{V2}/reports/{task['reportId']}"
+    report = client.get(path, headers=actors.sub_headers).json()["report"]
+    assert datetime.fromisoformat(report["account"]["collectedAt"]) == captured_at
+    assert report["legacyScore"]["metrics"]["followers"] == receipt["follower_count"]
+    assert report["coverage"]["benchmarkFound"] == len(result.shortlist.accounts) == 2
+    assert client.get(path, headers=actors.outsider_headers).status_code == 404
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
 
 
 def _independent_png(source, output, *, index, actual_seconds):
@@ -1001,7 +1189,16 @@ def test_paired_pending_speech_requires_committed_media_phase(
 
 
 @pytest.mark.parametrize(
-    "failure", ("legacy", "foreign-actor", "missing-raw", "promoted-pending", "revoked")
+    "failure",
+    (
+        "intact",
+        "without-rubric",
+        "legacy",
+        "foreign-actor",
+        "missing-raw",
+        "promoted-pending",
+        "revoked",
+    ),
 )
 def test_paired_recovery_requires_complete_authorized_stage(
     client, route_state, diagnosis_principals, monkeypatch, storage, videos, failure
@@ -1049,7 +1246,11 @@ def test_paired_recovery_requires_complete_authorized_stage(
         assert record is not None and record[:2] == ("succeeded", 4)
         checkpoint = record[2]
         assert "pending_findings" not in checkpoint["ownAnalysisRecovery"]
-        if failure == "legacy":
+        saved_rubric = checkpoint["ownAnalysisRecovery"]["content_evaluation"]
+        if failure == "without-rubric":
+            checkpoint["ownAnalysisRecovery"].pop("content_evaluation")
+            checkpoint["ownAnalysisRecovery"].pop("rubric_version")
+        elif failure == "legacy":
             checkpoint.pop("ownAnalysisRecovery")
         elif failure == "foreign-actor":
             checkpoint["ownAnalysisRecovery"]["scope"]["actor_id"] = actors.wallet_owner_id
@@ -1082,17 +1283,29 @@ def test_paired_recovery_requires_complete_authorized_stage(
         actors.set_sub_scope(client, ["account_diagnosis"])
     task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
     assert (task["status"], task["reportId"], task["billedCredits"]) == ("PARTIAL", report_id, 0)
-    assert task["errorCode"] == (
-        "SUB_ACCOUNT_FEATURE_DISABLED"
-        if failure == "revoked"
-        else "ACCOUNT_DIAGNOSIS_OWN_RECOVERY_EVIDENCE_UNAVAILABLE"
-    )
-    assert client.get(path, headers=headers).json() == original
+    recovered = failure in {"intact", "without-rubric"}
+    report = client.get(path, headers=headers).json()
+    if recovered:
+        assert report["snapshotVersion"] == 2
+        data = report["report"]
+        if failure == "intact":
+            assert data["contentRubricVersion"] == RUBRIC_VERSION
+            assert data["modules"]["contentEvaluation"] == saved_rubric
+        else:
+            assert data["contentRubricVersion"] is None
+            assert data["modules"]["contentEvaluation"]["data"] is None
+    else:
+        assert task["errorCode"] == (
+            "SUB_ACCOUNT_FEATURE_DISABLED"
+            if failure == "revoked"
+            else "ACCOUNT_DIAGNOSIS_OWN_RECOVERY_EVIDENCE_UNAVAILABLE"
+        )
+        assert report == original
     assert collected == [True] and not transport.requests
     effects = diagnosis_effects(route_state, actors.wallet_owner_id)
     assert effects.wallet == (100, 0)
     assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
-    assert [row[2] for row in effects.snapshots] == [1]
+    assert [row[2] for row in effects.snapshots] == ([1, 2] if recovered else [1])
     assert run() == 0 and diagnosis_effects(route_state, actors.wallet_owner_id) == effects
 
 

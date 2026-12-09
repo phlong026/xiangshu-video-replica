@@ -7,9 +7,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 from app.account_diagnosis_contract import (
+    DiagnosisContentEvaluation,
     DiagnosisEvidence,
     DiagnosisEvidenceGrant,
     DiagnosisFinding,
+    DiagnosisModule,
     DiagnosisReportPublication,
     prepare_report_snapshot,
     validate_report_document,
@@ -98,6 +100,85 @@ def _require_own_evidence(
     ):
         raise ValueError("画像或评价证据与报告授权的账号、作品或来源不一致")
     return entry
+
+
+def evaluate_profile_content(
+    entries: Mapping[str, DiagnosisEvidence],
+    *,
+    account_id: str,
+    video_ids: set[str],
+    rubric_samples: Mapping[Dimension, Sequence[RubricSample]],
+) -> tuple[tuple[ContentEvaluation, ...], DiagnosisModule[list[DiagnosisContentEvaluation]] | None]:
+    """定性显示与证据校验共用同一份量表，按已授权的本次作品范围发布。"""
+    evaluations = []
+    for dimension, samples in rubric_samples.items():
+        for sample in samples:
+            if sample.canonical_video_id not in video_ids:
+                raise ValueError("评价样本超出本次采集快照")
+            evidence = (
+                *sample.not_applicable_evidence,
+                *(item for check in sample.checks for item in check.evidence),
+            )
+            for item in evidence:
+                if item.canonical_video_id != sample.canonical_video_id:
+                    raise ValueError("评价证据与作品不一致")
+                sources: tuple[Literal["public", "authorized", "media"], ...]
+                if item.source == Source.TITLE:
+                    sources = ("public",)
+                elif item.source in _AUTHORIZED_RECORDS:
+                    sources = ("authorized",)
+                elif item.source == Source.CONTEXT:
+                    sources = ("public", "authorized")
+                else:
+                    sources = ("media",)
+                _require_own_evidence(
+                    entries,
+                    item.ref,
+                    account_id=account_id,
+                    video_id=sample.canonical_video_id,
+                    sources=sources,
+                )
+        evaluations.append(evaluate_content(dimension, samples))
+
+    if not evaluations:
+        return (), None
+
+    reasons: dict[str, None] = {}
+    for evaluation in evaluations:
+        reason = evaluation.missing_reason
+        if reason and evaluation.status != "not_applicable":
+            reasons[reason] = None
+        if reason in {"conflicting_applicability", "conflicting_check_evidence"}:
+            reasons.update(dict.fromkeys(issue.reason for issue in evaluation.issues))
+    levels = {"unknown": "证据不足", "not_applicable": "此项不适用", "qualitative": "定性评价"}
+    module = DiagnosisModule[list[DiagnosisContentEvaluation]].model_validate(
+        {
+            "status": "partial" if reasons else "available",
+            "missingReasons": list(reasons),
+            "data": [
+                {
+                    "dimension": item.dimension,
+                    "status": item.status,
+                    "score": item.score,
+                    "sampleSize": item.sample_size,
+                    "evidenceRefs": item.evidence_refs,
+                    "explanation": DiagnosisFinding(
+                        kind="observed"
+                        if item.status == "qualitative" and item.evidence_refs
+                        else "unknown",
+                        text=(
+                            f"{item.level or levels[item.status]}，"
+                            f"适用 {item.applicable_count} 条，"
+                            f"完整核验 {item.complete_count} 条。"
+                        ),
+                        evidenceRefs=list(item.evidence_refs),
+                    ),
+                }
+                for item in evaluations
+            ],
+        }
+    )
+    return tuple(evaluations), module
 
 
 def prepare_profile_publication(
@@ -219,34 +300,9 @@ def prepare_profile_publication(
         )
     mix = classify_recent_works(works, collected_at=snapshot.collected_at)
 
-    evaluations = []
-    for dimension, samples in (rubric_samples or {}).items():
-        for sample in samples:
-            if sample.canonical_video_id not in video_ids:
-                raise ValueError("评价样本超出本次采集快照")
-            evidence = (
-                *sample.not_applicable_evidence,
-                *(item for check in sample.checks for item in check.evidence),
-            )
-            for item in evidence:
-                if item.canonical_video_id != sample.canonical_video_id:
-                    raise ValueError("评价证据与作品不一致")
-                if item.source == Source.TITLE:
-                    sources = ("public",)
-                elif item.source in _AUTHORIZED_RECORDS:
-                    sources = ("authorized",)
-                elif item.source == Source.CONTEXT:
-                    sources = ("public", "authorized")
-                else:
-                    sources = ("media",)
-                _require_own_evidence(
-                    entries,
-                    item.ref,
-                    account_id=account_id,
-                    video_id=sample.canonical_video_id,
-                    sources=sources,
-                )
-        evaluations.append(evaluate_content(dimension, samples))
+    evaluations, content_evaluation = evaluate_profile_content(
+        entries, account_id=account_id, video_ids=video_ids, rubric_samples=rubric_samples or {}
+    )
 
     raw = base.report.model_dump(mode="json")
     modules = raw["modules"]
@@ -332,41 +388,9 @@ def prepare_profile_publication(
         )
         selected.update((ref, entries[ref]) for ref in mix_refs)
 
-    if evaluations:
+    if content_evaluation is not None:
         raw["contentRubricVersion"] = RUBRIC_VERSION
-        reasons: dict[str, None] = {}
-        for evaluation in evaluations:
-            reason = evaluation.missing_reason
-            if reason and evaluation.status != "not_applicable":
-                reasons[reason] = None
-            if reason in {"conflicting_applicability", "conflicting_check_evidence"}:
-                reasons.update(dict.fromkeys(issue.reason for issue in evaluation.issues))
-        levels = {"unknown": "证据不足", "not_applicable": "此项不适用", "qualitative": "定性评价"}
-        modules["contentEvaluation"] = {
-            "status": "partial" if reasons else "available",
-            "missingReasons": list(reasons),
-            "data": [
-                {
-                    "dimension": item.dimension,
-                    "status": item.status,
-                    "score": item.score,
-                    "sampleSize": item.sample_size,
-                    "evidenceRefs": item.evidence_refs,
-                    "explanation": DiagnosisFinding(
-                        kind="observed"
-                        if item.status == "qualitative" and item.evidence_refs
-                        else "unknown",
-                        text=(
-                            f"{item.level or levels[item.status]}，"
-                            f"适用 {item.applicable_count} 条，"
-                            f"完整核验 {item.complete_count} 条。"
-                        ),
-                        evidenceRefs=list(item.evidence_refs),
-                    ),
-                }
-                for item in evaluations
-            ],
-        }
+        modules["contentEvaluation"] = content_evaluation
         selected.update((ref, entries[ref]) for item in evaluations for ref in item.evidence_refs)
 
     raw["evidence"] = list(selected.values())
@@ -375,5 +399,5 @@ def prepare_profile_publication(
         labels,
         tuple(works),
         mix,
-        tuple(evaluations),
+        evaluations,
     )
