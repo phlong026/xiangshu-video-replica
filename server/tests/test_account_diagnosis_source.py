@@ -1552,6 +1552,7 @@ def test_user_profile_uses_get_without_body() -> None:
     assert profile.province == "浙江"
     assert profile.ip_location == "浙江"
     assert profile.follower_count == 12345
+    assert profile.observed_follower_count == 12345
     assert profile.total_favorited == 89012
     assert profile.aweme_count == 345
 
@@ -1629,7 +1630,17 @@ def test_zero_statistics_do_not_make_a_profile_empty(wrapper: str | None) -> Non
     assert profile.sec_user_id == SEC_UID
     assert profile.nickname == "合法新账号"
     assert profile.follower_count == profile.following_count == 0
+    assert profile.observed_follower_count == 0
     assert profile.total_favorited == profile.aweme_count == 0
+
+
+@pytest.mark.parametrize("raw", [None, True, -1, 10.5, "1.5万", "+123"])
+def test_user_profile_retains_unknown_exact_follower_count(raw) -> None:
+    transport = _GetTransport({"user": {"sec_uid": SEC_UID, "follower_count": raw}})
+    profile = ViralSourceClient(api_key="test-key", transport=transport).douyin_user_profile(
+        sec_user_id=SEC_UID
+    )
+    assert profile.observed_follower_count is None
 
 
 def test_user_posts_parse_statistics_and_missing_play_count() -> None:

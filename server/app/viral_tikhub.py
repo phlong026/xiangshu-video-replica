@@ -391,6 +391,7 @@ class DouyinUserProfile:
     following_count: int
     total_favorited: int
     aweme_count: int
+    observed_follower_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -892,8 +893,9 @@ def _parse_douyin_user_profile(
     avatar = _pick_image_url(block.get("avatar_larger")) or _pick_image_url(
         block.get("avatar_medium")
     )
+    canonical_id = _as_text(block.get("sec_uid")) or fallback_sec_user_id
     return DouyinUserProfile(
-        sec_user_id=_as_text(block.get("sec_uid")) or fallback_sec_user_id,
+        sec_user_id=canonical_id,
         unique_id=_as_text(block.get("unique_id")) or _as_text(block.get("short_id")),
         nickname=_as_text(block.get("nickname")) or "",
         avatar_url=avatar,
@@ -905,6 +907,10 @@ def _parse_douyin_user_profile(
         following_count=_as_int(block.get("following_count")),
         total_favorited=_as_int(block.get("total_favorited")),
         aweme_count=_as_int(block.get("aweme_count")),
+        # 对标量级只接受已归属的原始整数，旧评分仍读原展示口径。
+        observed_follower_count=_exact_douyin_count(block.get("follower_count"))
+        if canonical_id
+        else None,
     )
 
 

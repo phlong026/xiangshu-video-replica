@@ -27,6 +27,7 @@ from test_account_diagnosis_v2_pg import (
 )
 from test_customer_registration import client as registration_client
 
+from app import account_diagnosis_basic_worker as basic_worker
 from app import account_diagnosis_contract as contract
 from app import account_diagnosis_paired_worker as paired
 from app.account_diagnosis_contract import (
@@ -50,16 +51,26 @@ from app.viral_tikhub import DouyinUserPost, DouyinUserPostPage, ViralSourceClie
 pytestmark = pytest.mark.pg
 
 
-def _prepare_fixture(mode, storage, videos, monkeypatch, *, with_subtitle=False):
+def _prepare_fixture(
+    mode, storage, videos, monkeypatch, *, with_subtitle=False, target_fields=None
+):
     collected = datetime.now(UTC)
     published = collected - timedelta(days=7)
     counts = (0, 10, 20, 30, 40, None) if mode == "public" else (10, 20, 30, 40, 50, 60)
 
     class AccountCapture(_FakeClient):
         def douyin_user_profile(self, *, sec_user_id):
+            signature = "主营：乡墅设计；角色：设计师；服务范围：湖南"
+            if target_fields is not None:
+                transport = _GetTransport(
+                    {"user": {"sec_uid": sec_user_id, "signature": signature, **target_fields}}
+                )
+                return ViralSourceClient(
+                    api_key="fixture-only", transport=transport
+                ).douyin_user_profile(sec_user_id=sec_user_id)
             return replace(
                 super().douyin_user_profile(sec_user_id=sec_user_id),
-                signature="主营：乡墅设计；角色：设计师；服务范围：湖南",
+                signature=signature,
             )
 
         def douyin_user_posts(self, **_):
@@ -444,6 +455,102 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     print(
         f"{mode}: HTTP final v2; own 4/6; peer 2/5; reference 1/6; wallet (100,0); RESERVE/RELEASE"
     )
+
+
+@pytest.mark.parametrize(
+    ("target_fields", "expected_count", "band"),
+    [
+        ({"follower_count": "5000"}, 5000, "partner"),
+        ({"follower_count": 3000}, 3000, "growth"),
+        ({"follower_count": 0}, 0, "unknown"),
+        ({}, None, "unknown"),
+        ({"follower_count": "1.5万"}, None, "unknown"),
+    ],
+    ids=("partner-upper", "growth-lower", "actual-zero", "missing", "display-only"),
+)
+def test_paired_uses_only_same_capture_target_followers(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    target_fields,
+    expected_count,
+    band,
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    analysis, transport, _ = _prepare_fixture(
+        "play", storage, videos, monkeypatch, target_fields=target_fields
+    )
+    discover = paired.discover_benchmarks
+    calls = []
+
+    def observe(*args, **kwargs):
+        result = discover(*args, **kwargs)
+        calls.append((kwargs.get("target_follower_count"), kwargs["scope"], kwargs["now"], result))
+        return result
+
+    monkeypatch.setattr(paired, "discover_benchmarks", observe)
+    response = _submit(client, actors.sub_headers, "m2-target-follower-capture")
+    assert response.status_code == 202
+    task = response.json()
+
+    def run():
+        return run_pg_worker_once(
+            worker_id="target-follower-capture",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=analysis,
+        )
+
+    if band == "growth":
+
+        def interrupt(*args, **kwargs):
+            raise RuntimeError("资料收据提交后中断")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(basic_worker, "_collect_basic_snapshot", interrupt)
+            assert run() == 1
+        assert not calls
+        with psycopg.connect(route_state) as pg:
+            pg.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task["taskId"],),
+            )
+    assert run() == 1
+    [(count, scope, captured_at, result)] = calls
+    assert count == expected_count
+    with psycopg.connect(route_state) as pg:
+        receipt = pg.execute(
+            "SELECT result_json FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND sample_key='profile'",
+            (task["taskId"],),
+        ).fetchone()[0]
+        checkpoint = pg.execute(
+            "SELECT checkpoint FROM account_diagnosis_job_phases WHERE task_id=%s AND position=0",
+            (task["taskId"],),
+        ).fetchone()[0]
+    assert "observed_follower_count" not in receipt
+    assert checkpoint["snapshot"]["observed_follower_count"] == expected_count
+    assert (scope.owner_id, scope.target_account_id, scope.report_id) == (
+        actors.sub_id,
+        CANONICAL_ID,
+        task["reportId"],
+    )
+    assert result.collection.scope == scope
+    assert {item.size_band for item in result.shortlist.accounts} == {band}
+    assert result.collection.search_status == "available" and transport.requests
+    path = f"{V2}/reports/{task['reportId']}"
+    report = client.get(path, headers=actors.sub_headers).json()["report"]
+    assert datetime.fromisoformat(report["account"]["collectedAt"]) == captured_at
+    assert report["coverage"]["benchmarkFound"] == len(result.shortlist.accounts) == 2
+    assert client.get(path, headers=actors.outsider_headers).status_code == 404
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
 
 
 def _independent_png(source, output, *, index, actual_seconds):

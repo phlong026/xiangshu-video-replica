@@ -955,6 +955,7 @@ class PairedDiagnosis:
                 external_search_allowed=self.external_search_allowed,
                 now=as_of,
                 own_video_ids={item.canonical_video_id for item in captured},
+                target_follower_count=snapshot.observed_follower_count,
             )
         formats: dict[WorkId, BenchmarkFormatEvidence] = {}
         trusted_media: dict[WorkId, tuple[AuthorizedMedia, WorkAnalysis]] = {}

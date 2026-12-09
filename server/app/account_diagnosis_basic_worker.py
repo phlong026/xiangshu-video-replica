@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -107,6 +107,19 @@ def _external_snapshot_call(
             )
         raise _SnapshotFailed(_UNCERTAIN) from exc
     with connection() as conn:
+        if sample_key == "profile":
+            # 兼容回退应用直接解包资料收据。精确计数随同一次事务写入阶段检查点。
+            count = result.pop("observed_follower_count", None)
+            if count is not None:
+                phase, checkpoint = checkpoint_for(conn, lease=lease, phase="snapshot")
+                record_phase(
+                    conn,
+                    lease=lease,
+                    phase="snapshot",
+                    status="running",
+                    processed=phase.processed,
+                    checkpoint={**(checkpoint or {}), "observedFollowerCount": count},
+                )
         complete_external_operation(
             conn, lease=lease, key=call.key, status="succeeded", result=result, audit_ref=call.key
         )
@@ -286,12 +299,15 @@ def _run_basic(
                 canonical_account_id=profile.sec_user_id,
                 account_handle=profile.unique_id,
             )
-        if task.status != "RUNNING":
-            return
+            if task.status != "RUNNING":
+                return
+            _, checkpoint = checkpoint_for(conn, lease=lease, phase="snapshot")
         assert checkpoint is not None
         snapshot = _collect_basic_snapshot(
             connection, lease, client, profile, datetime.fromisoformat(checkpoint["collectedAt"])
         )
+        count = checkpoint.get("observedFollowerCount")
+        snapshot = replace(snapshot, observed_follower_count=count if type(count) is int else None)
         payload = prepare_basic_payload(
             snapshot, lease=lease, canonical_account_id=profile.sec_user_id
         )
