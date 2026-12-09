@@ -25,13 +25,14 @@ from pydantic import (
     model_validator,
 )
 
-from app.billing_meter import meter_call
+from app.billing_meter import diagnosis_physical_request, diagnosis_requests_budgeted, meter_call
 from app.db_portable import BusinessConnection, BusinessRow
 from app.external_calls import (
     endpoint_from_url,
     external_call_context,
     external_call_model,
     recorded_urlopen,
+    single_request_urlopen,
 )
 from app.llm_json import parse_llm_json
 from app.storyboard_consistency import (
@@ -599,7 +600,7 @@ class UrllibApilioChatTransport:
                 timeout=self.timeout_seconds,
                 provider="apilio_gemini",
                 endpoint=endpoint_from_url(url),
-                opener=urlopen,
+                opener=single_request_urlopen if diagnosis_requests_budgeted() else urlopen,
             )
             return response_body, response_headers
         except HTTPError as exc:
@@ -1189,15 +1190,16 @@ class ApilioGemini:
     def _complete_once(
         self, payload: dict[str, Any], *, transport: ApilioChatTransport | None = None
     ) -> tuple[str, dict[str, Any]]:
-        raw_body, _ = (transport or self.transport).post(
-            f"{self.base_url}/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            body=json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(),
-        )
+        with diagnosis_physical_request():
+            raw_body, _ = (transport or self.transport).post(
+                f"{self.base_url}/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                body=json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode(),
+            )
         try:
             response, body_salvaged = _parse_completion_body(raw_body)
             choice = response["choices"][0]

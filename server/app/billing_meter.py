@@ -7,8 +7,8 @@ Extends with API metadata tracking for TikTok Hub calls:
 """
 
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import uuid4
@@ -28,6 +28,22 @@ _collection: ContextVar[str | None] = ContextVar("billing_collection", default=N
 _video: ContextVar[tuple[str, str] | None] = ContextVar("billing_video", default=None)
 _api_type: ContextVar[str | None] = ContextVar("billing_api_type", default=None)
 _diagnosis_operation: ContextVar[str | None] = ContextVar("diagnosis_operation", default=None)
+_diagnosis_request: ContextVar[Callable[[], AbstractContextManager[None]] | None] = ContextVar(
+    "diagnosis_request", default=None
+)
+
+
+class DiagnosisRequestBudgetExhausted(RuntimeError):
+    pass
+
+
+def diagnosis_requests_budgeted() -> bool:
+    return _diagnosis_request.get() is not None
+
+
+def diagnosis_physical_request() -> AbstractContextManager[None]:
+    request = _diagnosis_request.get()
+    return request() if request is not None else nullcontext()
 
 
 @dataclass
@@ -88,12 +104,16 @@ def billing_context(source_id: str) -> Iterator[None]:
 
 
 @contextmanager
-def diagnosis_billing_context(operation_key: str) -> Iterator[None]:
+def diagnosis_billing_context(
+    operation_key: str, *, request: Callable[[], AbstractContextManager[None]] | None = None
+) -> Iterator[None]:
     """给平台承担的实际调用关联诊断收据，保留客户账单的原有语义。"""
     token = _diagnosis_operation.set(operation_key)
+    budget = _diagnosis_request.set(request)
     try:
         yield
     finally:
+        _diagnosis_request.reset(budget)
         _diagnosis_operation.reset(token)
 
 

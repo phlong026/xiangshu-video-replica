@@ -11,9 +11,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import FrameType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
+
+if TYPE_CHECKING:
+    from app.account_diagnosis_basic_worker import PairedAnalysis
 
 from app import content_store
 from app.analysis import UrllibApilioChatTransport, VideoAnalysisProvider, VideoCallBudget
@@ -1604,6 +1607,7 @@ def run_pg_worker_once(
     video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
     oral_vendor: HiflyClient | None = None,
     max_tasks: int | None = None,
+    diagnosis_analysis: PairedAnalysis | None = None,
 ) -> int:
     """Process all currently eligible tasks on the PostgreSQL lane.
 
@@ -1675,7 +1679,9 @@ def run_pg_worker_once(
         # 支付网关期间不持事务，函数内部自管 autocommit 连接与会话级锁。
         if _recharge_sweep_due():
             _run_recharge_order_sweep_once()
-        if run_diagnosis_job_once(_pg_audio_connection, worker_id=worker_id):
+        if run_diagnosis_job_once(
+            _pg_audio_connection, worker_id=worker_id, paired_analysis=diagnosis_analysis
+        ):
             processed += 1
             processed_round = True
             if max_tasks is not None and processed >= max_tasks:
@@ -2651,12 +2657,15 @@ def run_pg_worker_round(
         dispatch_alert_digest_throttled()
         if viral_collection:
             return run_pg_collection_once(worker_id=worker_id, storage=asset_storage)
+        from app.account_diagnosis_resident import resident_diagnosis
+
         return run_pg_worker_once(
             worker_id=worker_id,
             storage=asset_storage,
             generation_storage=asset_storage,
             first_frame_storage=asset_storage,
             max_tasks=max_tasks,
+            diagnosis_analysis=resident_diagnosis(asset_storage),
         )
     except HTTPException as exc:
         if not _is_quality_settings_failure(exc):

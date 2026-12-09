@@ -3,6 +3,9 @@
 # pytest 通过参数名注入导入的夹具。
 # ruff: noqa: F811
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+from statistics import median
 
 import psycopg
 import pytest
@@ -13,6 +16,8 @@ from account_diagnosis_v2_fixtures import (
     diagnosis_principals,  # noqa: F401
 )
 from fastapi.testclient import TestClient
+from psycopg.types.json import Jsonb
+from test_account_diagnosis_media_analysis import storage, videos  # noqa: F401
 from test_account_diagnosis_pg import _L2Client
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
 from test_customer_registration import (
@@ -20,14 +25,21 @@ from test_customer_registration import (
 )
 from test_customer_registration import registration_dsn, route_state  # noqa: F401
 
-from app.account_diagnosis_contract import prepare_report_snapshot, validate_report_document
+from app.account_diagnosis_contract import (
+    DiagnosisEvidenceGrant,
+    prepare_report_snapshot,
+    validate_report_document,
+)
 from app.account_diagnosis_entitlement import release_free_quota
 from app.account_diagnosis_job import (
     PHASES,
     V2_ENABLED_ENV,
+    LeaseLost,
+    acquire_task,
     bind_canonical_account,
     finish_task,
     publish_basic_report,
+    record_phase,
 )
 from app.db_portable import BusinessConnection
 from app.generation_worker import run_pg_worker_once
@@ -60,6 +72,52 @@ def _submit(client, headers, key, input_text=ACCOUNT_LINK, max_credits=8):
 def _assert_error(response, status, code):
     assert response.status_code == status, response.text
     assert response.json()["detail"]["code"] == code, response.text
+
+
+def test_v2_keeps_omitted_and_explicit_unknown_profiles_distinct(
+    client, route_state, diagnosis_principals
+):
+    actor = diagnosis_principals
+    path = f"{V2}/tasks"
+    original = {"input": ACCOUNT_LINK, "maxCredits": 8}
+    unknown = {**original, "profile": {"serviceArea": None}}
+    changed = {**original, "profile": {"serviceArea": "湖州市"}}
+
+    def post(key, body):
+        return client.post(
+            path, headers={**actor.master_headers, "Idempotency-Key": key}, json=body
+        )
+
+    for key, request, conflicts in (
+        ("profile-omitted", original, (unknown, changed)),
+        ("profile-unknown", unknown, (original, changed)),
+    ):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = list(pool.map(lambda _: post(key, request), range(2)))
+        assert first.status_code == second.status_code == 202
+        accepted = first.json()
+        assert accepted["taskId"] == second.json()["taskId"]
+        assert {accepted["disposition"], second.json()["disposition"]} == {"created", "idempotent"}
+        held = diagnosis_effects(route_state, actor.wallet_owner_id)
+        assert held.wallet == (92, 8)
+        for conflicting in conflicts:
+            _assert_error(post(key, conflicting), 409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT")
+        assert diagnosis_effects(route_state, actor.wallet_owner_id) == held
+        cancelled = client.post(f"{path}/{accepted['taskId']}/cancel", headers=actor.master_headers)
+        assert cancelled.status_code == 200 and cancelled.json()["billedCredits"] == 0
+        closed = diagnosis_effects(route_state, actor.wallet_owner_id)
+        assert closed.wallet == (100, 0)
+        assert len(closed.operations) == len(closed.jobs) == len(closed.ledger) // 2
+
+    from test_cw056_supported_head_matrix import HEAD_REVISION, _downgrade, _upgrade
+
+    _downgrade(route_state, "20261208T1100_account_diagnosis_jobs")
+    _upgrade(route_state, HEAD_REVISION)
+    assert post("profile-omitted", original).status_code == 200
+    assert post("profile-unknown", unknown).status_code == 200
+    _assert_error(post("profile-omitted", unknown), 409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT")
+    _assert_error(post("profile-unknown", original), 409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT")
+    assert diagnosis_effects(route_state, actor.wallet_owner_id) == closed
 
 
 def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
@@ -103,7 +161,1168 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
         report["properties"]["report"]["$ref"] == "#/components/schemas/DiagnosisReportDocumentV2"
     )
     assert len(schema["components"]["schemas"]["DiagnosisModules"]["properties"]) == 12
+    models = schema["components"]["schemas"]
+    assert models["DiagnosisReportDocumentV2"]["properties"]["ownPerformanceProvenance"][
+        "anyOf"
+    ] == [{"$ref": "#/components/schemas/OwnPerformanceProvenance"}, {"type": "null"}]
+    assert models["DiagnosisEvidence"]["properties"]["inputRefs"]["type"] == "array"
+    assert "ownPerformanceProvenanceVersion" in models["DiagnosisEvidenceResponse"]["properties"]
+    assert models["OwnPerformanceProvenance"]["properties"]["ruleVersion"]["const"] == (
+        "relative-performance-v2"
+    )
     assert {"get", "post"} <= paths[V1].keys()
+
+
+def test_v2_old_basic_snapshot_replays_without_rewriting_or_hiding_conflicts(
+    client, route_state, diagnosis_principals
+):
+    actors = diagnosis_principals
+    headers = actors.master_headers
+    submitted = _submit(client, headers, "legacy-basic-replay")
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    lease = _acquire(route_state)
+    with psycopg.connect(route_state) as raw:
+        bind_canonical_account(
+            BusinessConnection.postgres(raw), lease=lease, canonical_account_id=CANONICAL_ID
+        )
+    _mark_stage(route_state, lease, "snapshot")
+    report, grants = _report_and_grants(lease, report_id)
+    publication = prepare_report_snapshot(report, grants)
+    with psycopg.connect(route_state) as raw:
+        publish_basic_report(BusinessConnection.postgres(raw), lease=lease, report=publication)
+        archived = report.model_dump(mode="json", exclude={"ownPerformanceProvenance"})
+        for row in archived["evidence"]:
+            row.pop("observation")
+            row.pop("inputRefs")
+        raw.execute(
+            "UPDATE account_diagnosis_job_reports SET report_json=%s WHERE source_task_id=%s",
+            (Jsonb(archived), task_id),
+        )
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp() WHERE id=%s",
+            (task_id,),
+        )
+    with psycopg.connect(route_state) as raw:
+        recovered = acquire_task(BusinessConnection.postgres(raw), worker_id="basic-recovery")
+        assert recovered is not None and recovered.task_id == task_id
+        assert recovered.token != lease.token
+    before = diagnosis_effects(route_state, actors.wallet_owner_id)
+    path = f"{V2}/reports/{report_id}"
+    original = client.get(path, headers=headers)
+    assert original.status_code == 200
+    assert original.json()["report"]["ownPerformanceProvenance"] is None
+    assert original.json()["snapshotVersion"] == 1
+    with pytest.raises(LeaseLost), psycopg.connect(route_state) as raw:
+        publish_basic_report(BusinessConnection.postgres(raw), lease=lease, report=publication)
+    with psycopg.connect(route_state) as raw:
+        ongoing = publish_basic_report(
+            BusinessConnection.postgres(raw), lease=recovered, report=publication
+        )
+        assert ongoing.status == "RUNNING" and ongoing.report_available
+    conflicting = report.model_copy(deep=True)
+    conflicting.account.nickname = "提交内容已经变更"
+    with pytest.raises(ValueError, match="基础报告已固定"), psycopg.connect(route_state) as raw:
+        publish_basic_report(
+            BusinessConnection.postgres(raw),
+            lease=recovered,
+            report=prepare_report_snapshot(conflicting, grants),
+        )
+    assert client.get(path, headers=headers).json() == original.json()
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == before
+    with psycopg.connect(route_state) as raw:
+        assert raw.execute(
+            "SELECT report_json FROM account_diagnosis_job_reports WHERE source_task_id=%s",
+            (task_id,),
+        ).fetchone() == (archived,)
+
+
+def test_v2_publishes_verified_frame_text_and_keeps_unverified_speech_separate(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path
+):
+    import hashlib
+    import json
+
+    from PIL import Image, ImageDraw
+    from test_account_diagnosis_media_analysis import _ffmpeg
+    from test_account_diagnosis_paired_pg import _prepare_fixture
+
+    from app import account_diagnosis_paired_worker as paired
+    from app.account_diagnosis_contract import _reference_holders
+    from app.account_diagnosis_media_analysis import Evidence, analyze_work
+    from app.asr import TranscriptResult
+
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    headers = actors.sub_headers
+    analysis, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    panel = tmp_path / "panel.png"
+    picture = Image.new("RGB", (128, 96), "white")
+    ImageDraw.Draw(picture).text((20, 40), "ROOM A7", fill="black")
+    picture.save(panel)
+    original = tmp_path / "panel.mp4"
+    _ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=128x96:r=10:d=6",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=16000:duration=6",
+        "-i",
+        str(panel),
+        "-filter_complex",
+        "[0:v][2:v]overlay=enable='gte(t,1.2)*lt(t,1.8)'[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "1:a",
+        "-c:v",
+        "mpeg4",
+        "-c:a",
+        "aac",
+        str(original),
+    )
+    video = original.read_bytes()
+    asset = storage.put_object("frame-text/authorized-panel.mp4", video, content_type="video/mp4")
+    digest = hashlib.sha256(video).hexdigest()
+    speech = "画面为住户搬入后到场摄录，现场已经有人居住。"
+    quoted_speech = "口播声称（内容待核）：" + json.dumps(speech, ensure_ascii=False)
+    quoted_panel = '画面文字："ROOM A7"'
+    repeated_input_ref = "same-collector-receipt"
+    text_works = {"own-1", "own-2"}
+    speech_work = "own-4"
+    good_frames = {}
+    frame_digests = {}
+    rejected_supports = set()
+
+    def transcribe(data, seconds):
+        assert data and seconds > 0
+        return TranscriptResult(speech, seconds, "zh")
+
+    def collect(scope, actor_id, as_of):
+        inputs = analysis.collect(scope, actor_id, as_of)
+        supplied = dict(inputs.media)
+        for key, media in inputs.media.items():
+            name = key.canonical_video_id
+            if key.canonical_account_id != scope.target_account_id or (
+                name not in text_works and name != speech_work
+            ):
+                continue
+            media = replace(media, storage_uri=asset.uri, sha256=digest)
+            if name in text_works:
+                capture = analyze_work(
+                    key,
+                    scope=scope,
+                    media=media,
+                    storage=storage,
+                    profile=inputs.profiles[key],
+                )
+                frame = next(
+                    row for row in capture.evidence if row.kind == "frame" and row.time_ms == 1200
+                )
+                opening = next(
+                    row for row in capture.evidence if row.kind == "frame" and row.time_ms == 0
+                )
+                assert frame.asset_key
+                png = storage.get_object(frame.asset_key)
+                assert hashlib.sha256(png).hexdigest() == frame.content_sha256
+                assert png.startswith(b"\x89PNG")
+                good_frames[name] = frame.evidence_id
+                frame_digests[name] = frame.content_sha256
+                text = Evidence(
+                    repeated_input_ref,
+                    scope,
+                    key,
+                    "frame_text",
+                    "authorized",
+                    as_of,
+                    ("frameText",),
+                    time_ms=1200,
+                    original_sha256=digest,
+                    content_sha256=frame.content_sha256,
+                    text="ROOM A7",
+                )
+                invalid = (
+                    ("original", {"original_sha256": "0" * 64}),
+                    ("frame", {"content_sha256": opening.content_sha256}),
+                    ("time", {"time_ms": 1300}),
+                    ("work", {"work_id": replace(key, canonical_video_id="other-video")}),
+                    ("account", {"work_id": replace(key, canonical_account_id="other-account")}),
+                    ("scope", {"scope": replace(scope, report_id="other-report")}),
+                )
+                bad_records = tuple(
+                    replace(text, evidence_id=f"invalid-{case}", text=f"INVALID {case}", **fields)
+                    for case, fields in invalid
+                )
+                media = replace(media, supporting_evidence=(text, *bad_records))
+            supplied[key] = media
+
+        def model(request):
+            work = next(iter(request.evidence)).work_id
+            candidates = getattr(request, "candidates", ())
+            if work.canonical_video_id == speech_work and any(
+                row.kind == "asr" for row in request.evidence
+            ):
+                quote = next(item for item in candidates if item.text == quoted_speech)
+                selected = [quote]
+            else:
+                visual = next(
+                    (item for item in candidates if item.aspect == "scene" and item.claim is None),
+                    None,
+                )
+                selected = [visual] if visual else []
+                if work.canonical_video_id in text_works:
+                    text = next((item for item in candidates if item.text == quoted_panel), None)
+                    if text is not None:
+                        selected.append(text)
+                    if work.canonical_video_id == "own-1":
+                        selected.extend(item for item in candidates if item.text == quoted_speech)
+                    rejected_supports.update(
+                        case
+                        for case in ("original", "frame", "time", "work", "account", "scope")
+                        if all(f"INVALID {case}" not in item.text for item in candidates)
+                    )
+            return {
+                "confidence": "high",
+                "conflict": False,
+                "findings": [
+                    item.model_dump(include={"aspect", "text", "refs", "claim"}, exclude_none=True)
+                    for item in selected
+                ],
+            }
+
+        return replace(inputs, media=supplied, model=model, transcribe=transcribe)
+
+    submitted = _submit(client, headers, "frame-text-e1466")
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    report_path = f"{V2}/reports/{report_id}"
+    orig_finish = paired.finish_task
+    orig_media_grant = paired._media_grant
+    blocked: list[str] = []
+    projection_errors: list[str] = []
+
+    def media_grant(scope, record):
+        if "frameText" in record.covered_fields:
+            assert record.scope == scope
+            assert record.original_sha256 == digest and record.time_ms == 1200
+            name = record.work_id.canonical_video_id
+            assert record.content_sha256 == frame_digests[name]
+            if record.source == "media":
+                assert record.source_record_ref == repeated_input_ref
+                assert record.derived_from == good_frames[name]
+        try:
+            return orig_media_grant(scope, record)
+        except ValueError as exc:
+            projection_errors.append(str(exc))
+            raise
+
+    def finish(conn, *, report=None, **kwargs):
+        if report is None:
+            return orig_finish(conn, **kwargs)
+        basic = client.get(report_path, headers=headers).json()
+        before = diagnosis_effects(route_state, actors.wallet_owner_id)
+        assert basic["snapshotVersion"] == 1 and before.wallet == (92, 8)
+        text_row = next(row for row in report.report.evidence if "frameText" in row.coveredFields)
+        frame_id = good_frames[text_row.canonicalVideoId]
+        duplicate = report.report.model_copy(
+            update={"evidence": [*report.report.evidence, text_row]}
+        )
+        no_frame = report.report.model_copy(
+            update={
+                "evidence": [row for row in report.report.evidence if row.evidenceId != frame_id]
+            }
+        )
+        orphan = no_frame.model_copy(deep=True)
+        for holder, _ in _reference_holders(orphan):
+            if frame_id in holder.evidenceRefs:
+                holder.evidenceRefs.remove(frame_id)
+        tampered_text = text_row.model_copy(update={"timeMs": 1201})
+        moved_quote = report.report.model_copy(deep=True)
+        root_quote = next(row for row in moved_quote.findings if row.text == quoted_speech)
+        comparison = moved_quote.modules.ownComparison.data
+        assert comparison is not None
+        nested = next(
+            finding
+            for work in (*comparison.high, *comparison.low)
+            if work.canonicalVideoId == "own-1"
+            for finding in work.findings
+            if finding.text == root_quote.text
+        )
+        assert root_quote.evidenceRefs != nested.evidenceRefs
+        root_quote.evidenceRefs = nested.evidenceRefs
+
+        def tamper(changes):
+            return report.report.model_copy(
+                update={
+                    "evidence": [
+                        row.model_copy(update=changes) if row == text_row else row
+                        for row in report.report.evidence
+                    ]
+                }
+            )
+
+        wrong_grant = tuple(
+            replace(row, owner_id="other-wallet") if row.evidence == text_row else row
+            for row in report.grants
+        )
+        lineage_errors = {
+            "drop-source-frame": "自身媒体证明的原证据",
+            "document-and-grant-time": "自身媒体证明的原证据",
+            "pending-other-work": "待核原话及音轨引用",
+        }
+        for case, document, grants in (
+            ("duplicate-public-id", duplicate, report.grants),
+            (
+                "missing-frame",
+                no_frame,
+                tuple(row for row in report.grants if row.evidence.evidenceId != frame_id),
+            ),
+            (
+                "drop-source-frame",
+                orphan,
+                tuple(row for row in report.grants if row.evidence.evidenceId != frame_id),
+            ),
+            (
+                "document-and-grant-time",
+                tamper({"timeMs": 1201}),
+                tuple(
+                    replace(row, evidence=tampered_text) if row.evidence == text_row else row
+                    for row in report.grants
+                ),
+            ),
+            ("pending-other-work", moved_quote, report.grants),
+            ("wrong-public-time", tamper({"timeMs": 1300}), report.grants),
+            ("wrong-public-work", tamper({"canonicalVideoId": "foreign-video"}), report.grants),
+            (
+                "wrong-public-author",
+                tamper({"canonicalAccountId": "foreign-account"}),
+                report.grants,
+            ),
+            ("wrong-wallet-grant", report.report, wrong_grant),
+        ):
+            if case in lineage_errors:
+                document = validate_report_document(document.model_dump(mode="json"))
+            with pytest.raises(ValueError, match=lineage_errors.get(case)):
+                orig_finish(conn, report=prepare_report_snapshot(document, grants), **kwargs)
+            assert client.get(report_path, headers=headers).json() == basic
+            assert diagnosis_effects(route_state, actors.wallet_owner_id) == before
+            blocked.append(case)
+        return orig_finish(conn, report=report, **kwargs)
+
+    monkeypatch.setattr(paired, "finish_task", finish)
+    monkeypatch.setattr(paired, "_media_grant", media_grant)
+    assert (
+        run_pg_worker_once(
+            worker_id="e1466-frame-text",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(analysis, collect=collect),
+        )
+        == 1
+    )
+    assert not projection_errors, projection_errors
+    assert blocked == [
+        "duplicate-public-id",
+        "missing-frame",
+        "drop-source-frame",
+        "document-and-grant-time",
+        "pending-other-work",
+        "wrong-public-time",
+        "wrong-public-work",
+        "wrong-public-author",
+        "wrong-wallet-grant",
+    ]
+    assert rejected_supports == {"original", "frame", "time", "work", "account", "scope"}
+    task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
+    assert (task["status"], task["billedCredits"], task["reportAvailable"]) == ("PARTIAL", 0, True)
+    own_stage = next(row for row in task["stages"] if row["name"] == "own_analysis")
+    root = client.get(report_path, headers=headers).json()
+    assert root["snapshotVersion"] == 2
+    document = root["report"]
+    rows = {row["evidenceId"]: row for row in document["evidence"]}
+    comparison = document["modules"]["ownComparison"]["data"]
+    works = {row["canonicalVideoId"]: row for row in comparison["high"] + comparison["low"]}
+    assert speech_work not in works
+    assert len(works) == own_stage["processed"] == document["coverage"]["ownAnalyzed"] == 3
+    claim = next(row for row in document["findings"] if row["text"] == quoted_speech)
+    assert claim["kind"] == "unknown" and claim["confidence"] == "low"
+    speech_rows = [rows[ref] for ref in claim["evidenceRefs"]]
+    assert {row["canonicalVideoId"] for row in speech_rows} == {speech_work}
+    assert {field for row in speech_rows for field in row["coveredFields"]} == {
+        "audio",
+        "transcript",
+    }
+    assert not any(
+        finding["kind"] != "unknown" and speech in finding["text"]
+        for finding in [
+            *document["findings"],
+            *(f for work in works.values() for f in work["findings"]),
+        ]
+    )
+    text_refs = set()
+    observed_refs = set(claim["evidenceRefs"])
+    readback = {}
+    for name in sorted(text_works):
+        finding = next(row for row in works[name]["findings"] if row["text"] == quoted_panel)
+        assert finding["kind"] == "observed"
+        assert good_frames[name] in finding["evidenceRefs"]
+        linked = [rows[ref] for ref in finding["evidenceRefs"]]
+        text = next(row for row in linked if "frameText" in row["coveredFields"])
+        assert {(row["source"], row["canonicalVideoId"], row["timeMs"]) for row in linked} == {
+            ("media", name, 1200)
+        }
+        text_refs.add(text["evidenceId"])
+        observed_refs.update(finding["evidenceRefs"])
+        readback[name] = {
+            "time_ms": 1200,
+            "text": quoted_panel,
+            "evidence": finding["evidenceRefs"],
+        }
+    assert len(text_refs) == 2 and repeated_input_ref not in text_refs
+    assert "OWN_MEDIA_SUPPORT_UNAVAILABLE" in document["missingReasons"]
+    assert client.get(report_path).status_code == 401
+    for foreign in (actors.outsider_headers, actors.master_headers):
+        _assert_error(
+            client.get(report_path, headers=foreign), 404, "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND"
+        )
+    for ref in observed_refs:
+        path = f"{report_path}/evidence/{ref}"
+        response = client.get(path, headers=headers, params={"snapshotVersion": 2})
+        assert response.status_code == 200 and response.json()["evidence"] == rows[ref]
+        _assert_error(
+            client.get(path, headers=headers, params={"snapshotVersion": 1}),
+            404,
+            "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+        )
+        for foreign in (actors.outsider_headers, actors.master_headers):
+            _assert_error(
+                client.get(path, headers=foreign),
+                404,
+                "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+            )
+    actors.set_sub_scope(client, ["viral_data"])
+    for path in (report_path, f"{report_path}/evidence/{min(text_refs)}"):
+        _assert_error(client.get(path, headers=headers), 403, "SUB_ACCOUNT_FEATURE_DISABLED")
+    after = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert after.wallet == (100, 0) and after.free_grants == [(V1_REPORT_ID,)]
+    assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in after.snapshots] == [1, 2]
+
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    # 历史快照可能在引入独立证明前已公开，读取不回验旧阶段材料。
+    with psycopg.connect(route_state) as raw:
+        removed = raw.execute(
+            "UPDATE account_diagnosis_job_phases SET checkpoint=checkpoint - 'ownMediaEvidence' "
+            "WHERE task_id=%s AND position=%s AND checkpoint ? 'ownMediaEvidence'",
+            (task_id, PHASES.index("own_analysis")),
+        )
+        assert removed.rowcount == 1
+    assert client.get(report_path, headers=headers).json() == root
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
+    retry = _submit(client, headers, "frame-text-e1466-recovery")
+    assert retry.status_code == 202, retry.text
+    retry_id, retry_report = (retry.json()[key] for key in ("taskId", "reportId"))
+    recovery_path = f"{V2}/reports/{retry_report}"
+    monkeypatch.setattr(paired, "finish_task", orig_finish)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("自身阶段 checkpoint 落库后中断")
+
+    def no_replay(*args, **kwargs):
+        pytest.fail("已提交自身阶段的换租约恢复不能再次采集、分析或对标")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "discover_benchmarks", interrupt)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1466-before-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(analysis, collect=collect),
+            )
+            == 1
+        )
+    assert client.get(recovery_path, headers=headers).json()["snapshotVersion"] == 1
+    held = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert held.wallet == (92, 8) and held.free_grants == after.free_grants
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
+            (retry_id,),
+        )
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "analyze_own_works", no_replay)
+        fault.setattr(paired, "discover_benchmarks", no_replay)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1466-after-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(analysis, collect=no_replay),
+            )
+            == 1
+        )
+    recovered = client.get(recovery_path, headers=headers).json()
+    recovered_report = recovered["report"]
+    assert recovered["snapshotVersion"] == 2 and recovered_report["analysisStage"] == "own_analysis"
+    assert recovered_report["coverage"]["ownAnalyzed"] == 3
+    recovered_claim = next(
+        row for row in recovered_report["findings"] if row["text"] == quoted_speech
+    )
+    assert recovered_claim["kind"] == "unknown"
+    recovered_comparison = recovered_report["modules"]["ownComparison"]["data"]
+    verified = [
+        finding
+        for work in recovered_comparison["high"] + recovered_comparison["low"]
+        for finding in work["findings"]
+        if finding["text"] == quoted_panel
+    ]
+    assert len(verified) == 2
+    for finding in (recovered_claim, *verified):
+        for ref in finding["evidenceRefs"]:
+            assert (
+                client.get(
+                    f"{recovery_path}/evidence/{ref}",
+                    headers=headers,
+                    params={"snapshotVersion": 2},
+                ).status_code
+                == 200
+            )
+    recovered_task = client.get(f"{V2}/tasks/{retry_id}", headers=headers).json()
+    assert (recovered_task["status"], recovered_task["billedCredits"]) == ("PARTIAL", 0)
+    settled = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert settled.wallet == (100, 0) and settled.free_grants == held.free_grants
+    assert [row[0] for row in settled.ledger] == ["RESERVE", "RELEASE"] * 2
+    assert sorted(row[2] for row in settled.snapshots) == [1, 1, 2, 2]
+    print(
+        "e1466 "
+        + json.dumps(
+            {
+                "http_report_and_evidence": 200,
+                "denials": {
+                    "version": 404,
+                    "out_of_scope": 404,
+                    "unauthenticated": 401,
+                    "business": 403,
+                },
+                "snapshot_versions": [1, 2],
+                "frame_text": readback,
+                "pending_speech": {
+                    "kind": claim["kind"],
+                    "text": claim["text"],
+                    "work": speech_work,
+                },
+                "own_coverage": [own_stage["processed"], own_stage["target"]],
+                "rejected_inputs": sorted(rejected_supports),
+                "rejected_publications": blocked,
+                "rejected_publications_wallet": [92, 8],
+                "wallet_after": after.wallet,
+                "ledger": [row[0] for row in after.ledger],
+                "status": task["status"],
+                "billed": task["billedCredits"],
+                "checkpoint_recovery": {
+                    "snapshot_version": recovered["snapshotVersion"],
+                    "own_analyzed": recovered_report["coverage"]["ownAnalyzed"],
+                    "verified_frame_text_count": len(verified),
+                    "pending_kind": recovered_claim["kind"],
+                    "wallet_held": held.wallet,
+                    "wallet_settled": settled.wallet,
+                    "ledger": [row[0] for row in settled.ledger],
+                    "billed": recovered_task["billedCredits"],
+                },
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    )
+
+
+def test_v2_recovers_committed_pending_speech_without_completed_own_work(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos
+):
+    from test_account_diagnosis_paired_pg import _prepare_fixture
+
+    from app import account_diagnosis_paired_worker as paired
+    from app.asr import TranscriptResult
+
+    actor = diagnosis_principals
+    actor.set_sub_scope(client, ["account_diagnosis"])
+    headers = actor.sub_headers
+    worker, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    speech_bytes = videos["talking"]
+    audio_source = storage.put_object("pending/voice.mp4", speech_bytes, content_type="video/mp4")
+    speech = "口播声称这里曾有人入住。"
+
+    def collect(scope, actor_id, as_of):
+        inputs = worker.collect(scope, actor_id, as_of)
+        return replace(
+            inputs,
+            media={
+                work: replace(media, storage_uri=audio_source.uri, sha256=audio_source.sha256)
+                for work, media in inputs.media.items()
+            },
+            model=lambda request: {
+                "confidence": "high",
+                "conflict": False,
+                "findings": [
+                    item.model_dump(include={"aspect", "text", "refs", "claim"}, exclude_none=True)
+                    for item in request.candidates
+                    if item.kind == "unknown"
+                ],
+            },
+            transcribe=lambda _, seconds: TranscriptResult(speech, seconds, "zh"),
+        )
+
+    requested = _submit(client, headers, "e1622-pending-only")
+    assert requested.status_code == 202, requested.text
+    task_id, report_id = (requested.json()[key] for key in ("taskId", "reportId"))
+    report_path = f"{V2}/reports/{report_id}"
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("纯待核自身阶段已经落库")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "discover_benchmarks", interrupt)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1622-pending-before-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(worker, collect=collect),
+            )
+            == 1
+        )
+
+    held = diagnosis_effects(route_state, actor.wallet_owner_id)
+    assert client.get(report_path, headers=headers).json()["snapshotVersion"] == 1
+    assert held.wallet == (92, 8) and [row[0] for row in held.ledger] == ["RESERVE"]
+    with psycopg.connect(route_state) as raw:
+        status, processed, checkpoint = raw.execute(
+            "SELECT status, processed, checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            (task_id, PHASES.index("own_analysis")),
+        ).fetchone()
+        assert (status, processed) == ("failed", 0) and "ownMetricEvidence" not in checkpoint
+        proof = checkpoint["ownMediaEvidence"]
+        assert not proof["frameText"] and proof["pendingSpeech"]
+        assert {entry["placement"] for entry in proof["pendingSpeech"]} == {"top"}
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' WHERE id=%s",
+            (task_id,),
+        )
+
+    def no_replay(*args, **kwargs):
+        pytest.fail("恢复已提交的纯待核阶段不得重新采集、转写或对标")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(paired, "analyze_own_works", no_replay)
+        fault.setattr(paired, "discover_benchmarks", no_replay)
+        assert (
+            run_pg_worker_once(
+                worker_id="e1622-pending-after-recovery",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=replace(worker, collect=no_replay),
+            )
+            == 1
+        )
+    restored = client.get(report_path, headers=headers).json()
+    assert restored["snapshotVersion"] == 2
+    document = restored["report"]
+    assert document["coverage"]["ownAnalyzed"] == 0
+    assert document["ownPerformanceProvenance"] is None
+    assert document["modules"]["ownComparison"]["data"] is None
+    quotes = [row for row in document["findings"] if speech in row["text"]]
+    assert len(quotes) == len(proof["pendingSpeech"])
+    for quote in quotes:
+        assert quote["kind"] == "unknown"
+        entries = []
+        for ref in quote["evidenceRefs"]:
+            response = client.get(
+                f"{report_path}/evidence/{ref}?snapshotVersion=2", headers=headers
+            )
+            assert response.status_code == 200
+            entries.append(response.json()["evidence"])
+        assert len({entry["canonicalVideoId"] for entry in entries}) == 1
+        assert {name for entry in entries for name in entry["coveredFields"]} == {
+            "transcript",
+            "audio",
+        }
+    task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    after = diagnosis_effects(route_state, actor.wallet_owner_id)
+    assert after.wallet == (100, 0) and after.free_grants == held.free_grants
+    assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
+    print("e1622 pure pending: failed/0 own phase, same-work audio and ASR v2, PARTIAL zero debit")
+
+
+def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos
+):
+    from test_account_diagnosis_paired_pg import _prepare_fixture
+
+    from app import account_diagnosis_basic_worker as basic_worker
+    from app import account_diagnosis_paired_worker as paired
+
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    headers = actors.sub_headers
+    analysis, _, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    collect = analysis.collect
+    numerators = (32, 5, 23, 9, 17, 90)
+    ages = (8, 10, 28, 36, 32, 12)
+    source_client = basic_worker.account_diagnosis_client_from_settings
+
+    def sample_index(video: str) -> int:
+        return int(video.rsplit("-", 1)[1]) - 1
+
+    def capture(settings):
+        source = source_client(settings)
+        posts = source.douyin_user_posts
+
+        def capture_posts(**kwargs):
+            page = posts(**kwargs)
+            rows = []
+            for post in page.posts:
+                i = sample_index(post.aweme_id)
+                rows.append(
+                    replace(
+                        post,
+                        digg_count=numerators[i],
+                        play_count=100 if i < 5 else None,
+                        created_at=post.created_at - (ages[i] - 7) * 86400,
+                    )
+                )
+            return replace(page, posts=rows)
+
+        source.douyin_user_posts = capture_posts
+        return source
+
+    monkeypatch.setattr(basic_worker, "account_diagnosis_client_from_settings", capture)
+
+    def collect_distinct_observations(scope, actor_id, as_of):
+        inputs = collect(scope, actor_id, as_of)
+        observations = []
+        for row in inputs.works:
+            work, grant = row.work, row.grant
+            if grant.evidence.evidenceId in {"split-count", "split-definition"}:
+                continue
+            video = work.id.canonical_video_id
+            i = sample_index(video)
+            work = replace(
+                work,
+                digg_count=numerators[i],
+                play_count=100 if i < 5 else None,
+                published_at=work.published_at - timedelta(days=ages[i] - 7),
+            )
+            if work.play_evidence_ref is None:
+                observations.append(replace(row, work=work))
+                continue
+            plays = f"plays-{video}"
+            observations.append(
+                paired.CapturedPerformance(
+                    replace(work, play_count=None, play_definition=None, play_evidence_ref=None),
+                    replace(
+                        grant,
+                        evidence=grant.evidence.model_copy(
+                            update={"coveredFields": ("likes", "comments", "favorites", "shares")}
+                        ),
+                    ),
+                )
+            )
+            observations.append(
+                paired.CapturedPerformance(
+                    replace(
+                        work,
+                        digg_count=None,
+                        comment_count=None,
+                        collect_count=None,
+                        share_count=None,
+                        play_evidence_ref=plays,
+                    ),
+                    replace(
+                        grant,
+                        evidence=grant.evidence.model_copy(
+                            update={
+                                "evidenceId": plays,
+                                "source": "authorized",
+                                "coveredFields": ("plays", "playDefinition"),
+                            }
+                        ),
+                    ),
+                )
+            )
+        return replace(inputs, works=tuple(observations))
+
+    submitted = _submit(client, headers, "real-metric-proof")
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    report_path = f"{V2}/reports/{report_id}"
+    task_path = f"{V2}/tasks/{task_id}"
+
+    def effects():
+        return diagnosis_effects(route_state, actors.wallet_owner_id)
+
+    original = paired.finish_task
+    rejected = []
+    cohort_refs = {f"{prefix}-own-{i}" for prefix in ("observed", "plays") for i in range(1, 6)}
+    median_refs = {"observed-own-5", "plays-own-5"}
+
+    def verify_failed_publications(conn, *, report=None, **kwargs):
+        if report is None:
+            return original(conn, **kwargs)
+        before = effects()
+        assert before.wallet == (92, 8)
+        basic = client.get(report_path, headers=headers).json()
+        assert (basic["snapshotVersion"], basic["report"]["ownPerformanceProvenance"]) == (1, None)
+        source = report.report
+        grants = report.grants
+        proof = source.ownPerformanceProvenance
+        assert proof is not None
+        phase_sql = "WHERE task_id=%s AND position=%s"
+        phase_key = (task_id, PHASES.index("own_analysis"))
+        with psycopg.connect(route_state) as raw:
+            phase = raw.execute(
+                "SELECT status,processed,target,checkpoint FROM account_diagnosis_job_phases "
+                + phase_sql,
+                phase_key,
+            ).fetchone()
+        assert phase is not None and phase[:3] == ("succeeded", 4, 6)
+        stage = phase[3]["ownMetricEvidence"]
+        assert stage["provenance"] == proof.model_dump(mode="json")
+        assert {row["evidenceId"] for row in stage["rawEvidence"]} == cohort_refs
+        # 回滚故障注入，随后仍用同一事务和真实锁内入口验证正常发布。
+        for change in ("checkpoint=NULL", "status='running', completed_at=NULL"):
+            with pytest.raises(ValueError, match="独立的完整选组"), conn.raw.transaction():
+                conn.execute(
+                    f"UPDATE account_diagnosis_job_phases SET {change} " + phase_sql,
+                    phase_key,
+                )
+                original(conn, report=report, **kwargs)
+            assert client.get(report_path, headers=headers).json() == basic
+            assert effects() == before
+        assert {member.canonicalVideoId for member in proof.members} == {
+            f"own-{i}" for i in range(1, 6)
+        }
+        assert "own-5" not in {row.canonicalVideoId for row in proof.outputs}
+        without_grants = tuple(g for g in grants if g.evidence.evidenceId not in median_refs)
+        document = source.model_copy(deep=True)
+        document.evidence = [row for row in document.evidence if row.evidenceId not in median_refs]
+        document.modules.ownComparison.data.selection.evidenceRefs = sorted(
+            cohort_refs - median_refs
+        )
+        variants = [
+            ("grant-only", source, without_grants, "授权采集记录"),
+            ("document-only", document, grants, "可信作品观测"),
+            ("both", document, without_grants, "可信作品观测"),
+            (
+                "wrong-grant-owner",
+                source,
+                tuple(
+                    replace(g, owner_id="other-owner")
+                    if g.evidence.evidenceId in median_refs
+                    else g
+                    for g in grants
+                ),
+                "授权采集记录",
+            ),
+        ]
+        discarded = document.model_copy(deep=True)
+        discarded.ownPerformanceProvenance = None
+        variants.append(("proof-omitted", discarded, without_grants, "完整选组"))
+
+        rewritten = document.model_copy(deep=True)
+        remaining = tuple(row for row in proof.members if row.canonicalVideoId != "own-5")
+        new_median = median(row.metricValue for row in remaining)
+        rewritten.ownPerformanceProvenance = proof.model_copy(
+            update={
+                "members": remaining,
+                "median": new_median,
+                "outputs": tuple(
+                    row.model_copy(update={"relativeIndex": None}) for row in proof.outputs
+                ),
+            }
+        )
+        own = rewritten.modules.ownComparison.data
+        own.selection.median = new_median
+        own.selection.sampleSize = len(remaining)
+        for work in [*own.high, *own.low]:
+            work.metrics["relativeIndex"] = work.metrics["relativeIndex"].model_copy(
+                update={
+                    "status": "unknown",
+                    "value": None,
+                    "metricSource": None,
+                    "evidenceRefs": [],
+                    "missingReason": "可比组样本不足。",
+                }
+            )
+        rewritten.evidence = [
+            row.model_copy(
+                update={
+                    "inputRefs": tuple(sorted(cohort_refs - median_refs)),
+                    "coveredFields": ("selectionMetric",),
+                }
+            )
+            if row.inputRefs
+            else row
+            for row in rewritten.evidence
+        ]
+        rewritten_grants = tuple(
+            replace(
+                grant,
+                evidence=next(
+                    row for row in rewritten.evidence if row.evidenceId == grant.evidence.evidenceId
+                ),
+            )
+            if grant.evidence.inputRefs
+            else grant
+            for grant in without_grants
+        )
+        variants.append(
+            ("coherent-but-smaller-cohort", rewritten, rewritten_grants, "阶段的完整选组")
+        )
+
+        playback = next(row for row in source.evidence if row.evidenceId == "plays-own-5")
+        for label, update in (
+            (
+                "wrong-raw-value",
+                {"observation": playback.observation.model_copy(update={"values": {"plays": 1}})},
+            ),
+            (
+                "wrong-denominator",
+                {
+                    "observation": playback.observation.model_copy(
+                        update={"playDefinition": "other"}
+                    )
+                },
+            ),
+            ("wrong-account", {"canonicalAccountId": "another-account"}),
+            ("wrong-work", {"canonicalVideoId": "another-work"}),
+            ("wrong-time", {"capturedAt": proof.capturedAt - timedelta(seconds=1)}),
+        ):
+            forged = playback.model_copy(update=update)
+            submitted_report = source.model_copy(
+                update={"evidence": [forged if row == playback else row for row in source.evidence]}
+            )
+            submitted_grants = tuple(
+                replace(grant, evidence=forged) if grant.evidence == playback else grant
+                for grant in grants
+            )
+            variants.append((label, submitted_report, submitted_grants, "可信作品观测"))
+
+        altered_value = source.model_copy(deep=True)
+        work = altered_value.modules.ownComparison.data.high[0]
+        work.metrics["selectionMetric"].value = 99
+        variants.append(("wrong-output-value", altered_value, grants, "可重算的值"))
+        derived = next(row for row in source.evidence if row.inputRefs)
+        wrong_inputs = derived.model_copy(
+            update={"inputRefs": tuple(sorted(cohort_refs - median_refs))}
+        )
+        variants.append(
+            (
+                "wrong-derived-references",
+                source.model_copy(
+                    update={
+                        "evidence": [
+                            wrong_inputs if row == derived else row for row in source.evidence
+                        ]
+                    }
+                ),
+                tuple(
+                    replace(grant, evidence=wrong_inputs) if grant.evidence == derived else grant
+                    for grant in grants
+                ),
+                "同账号同次观测",
+            )
+        )
+
+        for label, attempted, allowance, error in variants:
+            attempted = validate_report_document(attempted.model_dump(mode="json"))
+            with pytest.raises(ValueError, match=error):
+                original(conn, report=prepare_report_snapshot(attempted, allowance), **kwargs)
+            assert client.get(report_path, headers=headers).json() == basic, label
+            assert effects() == before, label
+            rejected.append(label)
+        return original(conn, report=report, **kwargs)
+
+    monkeypatch.setattr(paired, "finish_task", verify_failed_publications)
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-metric-proof",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(analysis, collect=collect_distinct_observations),
+        )
+        == 1
+    )
+    assert len(rejected) == 13, rejected
+    task = client.get(task_path, headers=headers).json()
+    assert (task["status"], task["billedCredits"], task["reportId"]) == ("PARTIAL", 0, report_id)
+    own_progress = next(row for row in task["stages"] if row["name"] == "own_analysis")
+    assert (own_progress["processed"], own_progress["target"]) == (4, 6)
+    report = client.get(report_path, headers=headers)
+    assert (report.status_code, report.headers["cache-control"]) == (200, "no-store")
+    snapshot = report.json()
+    assert snapshot["snapshotVersion"] == 2
+    document = snapshot["report"]
+    proof = document["ownPerformanceProvenance"]
+    assert (proof["version"], proof["ruleVersion"], proof["unit"], proof["basis"]) == (
+        1,
+        "relative-performance-v2",
+        "ratio",
+        "interactions_per_play",
+    )
+    assert proof["playDefinition"] == "fixture_plays_v1"
+    assert len(proof["members"]) == 5 and len(proof["outputs"]) == 4
+    assert len(cohort_refs) == 10
+    raw_refs = {
+        row[field]["evidenceRef"]
+        for row in proof["members"]
+        for field in ("likes", "comments", "favorites", "shares", "plays")
+    }
+    assert raw_refs == cohort_refs
+    evidence_paths = {}
+    observations = {}
+    proof_refs = raw_refs | {row["evidenceRef"] for row in proof["outputs"]}
+    for row in document["evidence"]:
+        ref = row["evidenceId"]
+        path = f"{report_path}/evidence/{ref}?snapshotVersion=2"
+        evidence_paths[ref] = path
+        evidence_response = client.get(path, headers=headers)
+        assert (evidence_response.status_code, evidence_response.headers["cache-control"]) == (
+            200,
+            "no-store",
+        )
+        read = evidence_response.json()
+        assert read["evidence"] == row
+        assert read["ownPerformanceProvenanceVersion"] == (1 if ref in proof_refs else None)
+        if ref in raw_refs:
+            assert row["observation"] and row["capturedAt"] == proof["capturedAt"]
+            observations[ref] = read["evidence"]["observation"]
+        elif ref in proof_refs:
+            assert set(row["inputRefs"]) == raw_refs
+    assert proof_refs <= evidence_paths.keys()
+    recomputed = {}
+    for member in proof["members"]:
+        values = {
+            field: observations[member[field]["evidenceRef"]]["values"][field]
+            for field in ("likes", "comments", "favorites", "shares", "plays")
+        }
+        assert values["comments"] == values["favorites"] == values["shares"] == 0
+        playback = observations[member["plays"]["evidenceRef"]]
+        assert playback["playDefinition"] == proof["playDefinition"]
+        metric = (
+            sum(values[k] for k in ("likes", "comments", "favorites", "shares")) / values["plays"]
+        )
+        assert metric == pytest.approx(member["metricValue"])
+        recomputed[member["canonicalVideoId"]] = metric
+    median_member = next(row for row in proof["members"] if row["canonicalVideoId"] == "own-5")
+    assert proof["windowDays"] == 90
+    assert proof["median"] == pytest.approx(0.17)
+    assert median(recomputed.values()) == pytest.approx(proof["median"])
+    assert proof["median"] == pytest.approx(median_member["metricValue"])
+    output = next(row for row in proof["outputs"] if row["canonicalVideoId"] == "own-1")
+    assert output["selectionMetric"] == pytest.approx(0.32)
+    assert output["relativeIndex"] == pytest.approx(1.8823529411764706)
+    for output in proof["outputs"]:
+        assert output["selectionMetric"] == pytest.approx(recomputed[output["canonicalVideoId"]])
+        assert output["relativeIndex"] == pytest.approx(output["selectionMetric"] / proof["median"])
+
+    settled = effects()
+    assert settled.wallet == (100, 0) and settled.free_grants == [(V1_REPORT_ID,)]
+    assert [entry[0] for entry in settled.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in settled.snapshots] == [1, 2]
+    median_path = evidence_paths["plays-own-5"]
+    for path in (report_path, median_path):
+        assert client.get(path).status_code == 401
+        _assert_error(
+            client.get(path, headers=actors.outsider_headers),
+            404,
+            "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+        )
+        _assert_error(
+            client.get(path, headers=actors.master_headers),
+            404,
+            "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+        )
+    _assert_error(
+        client.get(median_path.replace("Version=2", "Version=1"), headers=headers),
+        404,
+        "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+    )
+    actors.set_sub_scope(client, ["viral_data"])
+    for path in (report_path, median_path):
+        _assert_error(client.get(path, headers=headers), 403, "SUB_ACCOUNT_FEATURE_DISABLED")
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    assert _submit(client, headers, "real-metric-proof").json()["reportId"] == report_id
+    assert effects() == settled
+    assert client.get(f"{V1}/{V1_REPORT_ID}", headers=actors.master_headers).json()["report"] == {
+        "score": 64
+    }
+
+    # 用历史 JSON 夹具验证读取兼容，保留原实测值且不追加历史推算证据。
+    old = document.copy()
+    old.pop("ownPerformanceProvenance")
+    old["evidence"] = [
+        {key: value for key, value in row.items() if key not in {"observation", "inputRefs"}}
+        for row in old["evidence"]
+    ]
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "UPDATE account_diagnosis_job_reports SET report_json=%s "
+            "WHERE source_task_id=%s AND version=2",
+            (Jsonb(old), task_id),
+        )
+    historic = client.get(report_path, headers=headers).json()["report"]
+    assert historic["ownPerformanceProvenance"] is None
+    assert historic["modules"]["ownComparison"] == document["modules"]["ownComparison"]
+    historic_row = client.get(median_path, headers=headers).json()
+    assert historic_row["ownPerformanceProvenanceVersion"] is None
+    assert historic_row["evidence"]["observation"] is None
+    assert effects() == settled
+
+    monkeypatch.setattr(paired, "finish_task", original)
+
+    def collect_without_metrics(scope, actor_id, as_of):
+        return replace(collect(scope, actor_id, as_of), works=())
+
+    new_job = _submit(client, headers, "real-metric-proof-unavailable")
+    assert new_job.status_code == 202, new_job.text
+    alt_id = new_job.json()["reportId"]
+    assert alt_id != report_id
+    assert (
+        run_pg_worker_once(
+            worker_id="m2-metric-proof-unavailable",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=replace(analysis, collect=collect_without_metrics),
+        )
+        == 1
+    )
+    alternate = f"{V2}/reports/{alt_id}"
+    alternate_report = client.get(alternate, headers=headers).json()["report"]
+    assert alternate_report["completeness"] == "partial"
+    assert alternate_report["ownPerformanceProvenance"] is None
+    assert alternate_report["modules"]["ownComparison"]["data"] is None
+    assert alternate_report["modules"]["ownComparison"]["missingReasons"]
+    without_metrics = effects()
+    assert without_metrics.wallet == (100, 0)
+    assert without_metrics.free_grants == settled.free_grants
+    assert [row[0] for row in without_metrics.ledger] == ["RESERVE", "RELEASE"] * 2
+    _assert_error(
+        client.get(f"{alternate}/evidence/plays-own-5?snapshotVersion=2", headers=headers),
+        404,
+        "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+    )
+    assert effects() == without_metrics
+    print(
+        f"实测组 5/6、原值引用 10、输出 4、中位未入选、报告和证据 HTTP 200；"
+        f"拒绝 {', '.join(rejected)}，保留基础快照及 (92,8)；"
+        "实测与缺项 PARTIAL 均返回 (100,0)，各一次 RESERVE/RELEASE；历史无重算依据"
+    )
 
 
 def test_v2_report_scope_stable_links_and_atomic_delivery(
@@ -362,6 +1581,93 @@ def test_v2_report_scope_stable_links_and_atomic_delivery(
     _assert_error(client.get(f"{V2}/reports/{V1_REPORT_ID}", headers=master), 404, report_missing)
 
 
+def _public_cohort_for_cache(report):
+    raw = report.model_dump(mode="json")
+    own = raw["modules"]["ownComparison"]["data"]
+    examples = (own["high"][0], own["low"][0])
+    videos = [row["canonicalVideoId"] for row in examples]
+    refs = [f"public-input:{video}" for video in videos]
+    captured = report.account.collectedAt
+    observations, members, outputs = [], [], []
+    for work, raw_ref, value in zip(examples, refs, (300, 30), strict=True):
+        video = work["canonicalVideoId"]
+        source = {
+            "platform": "douyin",
+            "canonicalAccountId": CANONICAL_ID,
+            "canonicalVideoId": video,
+            "source": "public",
+            "capturedAt": captured.isoformat(),
+        }
+        derived_ref = f"public-output:{video}"
+        values = {"likes": value, "comments": 0, "favorites": 0, "shares": 0}
+        observations.append(
+            {
+                **source,
+                "evidenceId": raw_ref,
+                "coveredFields": list(values),
+                "observation": {"values": values},
+            }
+        )
+        members.append(
+            {
+                "canonicalVideoId": video,
+                "publishedAt": (captured - timedelta(days=4)).isoformat(),
+                "metricValue": value,
+                "plays": None,
+                **{key: {"value": count, "evidenceRef": raw_ref} for key, count in values.items()},
+            }
+        )
+        outputs.append(
+            {
+                "canonicalVideoId": video,
+                "evidenceRef": derived_ref,
+                "selectionMetric": value,
+                "relativeIndex": None,
+            }
+        )
+        raw["evidence"].append(
+            {
+                **source,
+                "evidenceId": derived_ref,
+                "coveredFields": ["selectionMetric"],
+                "inputRefs": refs,
+            }
+        )
+        work["metrics"]["selectionMetric"] = {
+            "status": "measured",
+            "value": value,
+            "metricSource": "public",
+            "evidenceRefs": [derived_ref],
+        }
+    group = {
+        "ruleVersion": "relative-performance-v2",
+        "basis": "public_interactions",
+        "playDefinition": None,
+        "windowDays": 30,
+        "median": 165,
+    }
+    own["selection"] = {
+        **group,
+        "sampleSize": 2,
+        "accountCount": 1,
+        "selectedHigh": videos[:1],
+        "selectedLow": videos[1:],
+        "evidenceRefs": refs,
+    }
+    provenance = {
+        **group,
+        "unit": "count",
+        "canonicalAccountId": CANONICAL_ID,
+        "capturedAt": captured.isoformat(),
+        "contentForm": "case-showcase",
+        "members": members,
+        "outputs": outputs,
+    }
+    raw["ownPerformanceProvenance"] = provenance
+    raw["evidence"].extend(observations)
+    return validate_report_document(raw), {"provenance": provenance, "rawEvidence": observations}
+
+
 @pytest.mark.parametrize("free_alias", [False, True], ids=["paid-hold", "free-hold"])
 def test_v2_late_alias_reuses_source_snapshot_without_charge(
     client,
@@ -379,11 +1685,32 @@ def test_v2_late_alias_reuses_source_snapshot_without_charge(
             lease=lease,
             canonical_account_id=CANONICAL_ID,
         )
+    report, grants = _report_and_grants(lease, origin["reportId"], complete=True)
+    proof_checkpoint = None
+    if not free_alias:
+        report, proof_checkpoint = _public_cohort_for_cache(report)
+        grants = [
+            DiagnosisEvidenceGrant(origin["reportId"], lease.task_id, owner, CANONICAL_ID, row)
+            for row in report.evidence
+        ]
     for phase in PHASES:
-        _mark_stage(route_state, lease, phase)
-    publication = prepare_report_snapshot(
-        *_report_and_grants(lease, origin["reportId"], complete=True)
-    )
+        if phase == "own_analysis" and proof_checkpoint is not None:
+            with psycopg.connect(route_state) as raw:
+                conn = BusinessConnection.postgres(raw)
+                record_phase(
+                    conn, lease=lease, phase=phase, status="running", processed=0, target=2
+                )
+                record_phase(
+                    conn,
+                    lease=lease,
+                    phase=phase,
+                    status="succeeded",
+                    processed=2,
+                    checkpoint={"ownMetricEvidence": proof_checkpoint},
+                )
+        else:
+            _mark_stage(route_state, lease, phase)
+    publication = prepare_report_snapshot(report, grants)
     with psycopg.connect(route_state) as raw:
         conn = BusinessConnection.postgres(raw)
         finish_task(conn, lease=lease, status="SUCCEEDED", report=publication)
@@ -436,6 +1763,32 @@ def test_v2_late_alias_reuses_source_snapshot_without_charge(
         client.get(path, headers=master).json() for path in (origin_path, alias_path)
     )
     assert alias_doc == {**origin_doc, "reportId": alias["reportId"], "taskId": alias["taskId"]}
+    if not free_alias:
+        group = origin_doc["report"]["ownPerformanceProvenance"]
+        assert (group["version"], group["unit"], group["median"]) == (1, "count", 165)
+        for result in group["outputs"]:
+            assert result["relativeIndex"] is None
+        ref = "public-input:own-video"
+        suffix = f"/evidence/{ref}?snapshotVersion={origin_doc['snapshotVersion']}"
+        original, copied = (
+            client.get(f"{path}{suffix}", headers=master).json()
+            for path in (origin_path, alias_path)
+        )
+        assert copied == {**original, "reportId": alias["reportId"]}
+        assert copied["ownPerformanceProvenanceVersion"] == 1
+        assert copied["evidence"]["observation"]["values"]["comments"] == 0
+        assert (
+            client.get(
+                f"{alias_path}{suffix}", headers=diagnosis_principals.outsider_headers
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                f"{alias_path}{suffix}", headers=diagnosis_principals.sub_headers
+            ).status_code
+            == 403
+        )
     evidence_path = f"{alias_path}/evidence/peer-frame?snapshotVersion=2"
     assert client.get(evidence_path, headers=master).json()["evidence"]["timeMs"] == 1000
     _assert_error(

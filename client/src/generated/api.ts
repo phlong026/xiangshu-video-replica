@@ -802,6 +802,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/studio/publish/copy/optimize": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Optimize Publish Copy */
+    post: operations["optimize_publish_copy_api_studio_publish_copy_optimize_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/studio/publish/accounts": {
     parameters: {
       query?: never;
@@ -1732,6 +1749,23 @@ export interface paths {
     put?: never;
     /** Create Oral Generation Task */
     post: operations["create_oral_generation_task_api_oral_tasks_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/oral/tasks/resolve-submission": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Resolve Oral Submission */
+    post: operations["resolve_oral_submission_api_oral_tasks_resolve_submission_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4558,6 +4592,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-guide/seen": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Mark Replica Guide Seen
+     * @description 同账号共用一次引导回执，兼容已在旧客户端看过的用户。
+     */
+    post: operations["mark_replica_guide_seen_api_viral_replica_guide_seen_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/viral/replica-total-quote": {
     parameters: {
       query?: never;
@@ -4585,7 +4639,11 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    get?: never;
+    /**
+     * List Replica Pipelines
+     * @description 账号级复刻任务列表：从受理到交付始终只有一条主记录。
+     */
+    get: operations["list_replica_pipelines_api_viral_replica_pipelines_get"];
     put?: never;
     /**
      * Initiate Replica Pipeline
@@ -4663,6 +4721,43 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-preflight": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Estimate Replica Preprocessing */
+    post: operations["estimate_replica_preprocessing_api_viral_replica_preflight_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/viral/replica-pipelines/{pipeline_id}/title": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /**
+     * Rename Replica Pipeline
+     * @description 改名仅影响这次复刻，同步已建立的成片批次。
+     */
+    patch: operations["rename_replica_pipeline_api_viral_replica_pipelines__pipeline_id__title_patch"];
+    trace?: never;
+  };
   "/api/viral/replica-pipelines/active": {
     parameters: {
       query?: never;
@@ -4672,7 +4767,7 @@ export interface paths {
     };
     /**
      * Find Active Replica Pipeline
-     * @description 从服务端恢复当前账号、当前视频的未完成任务，不信任本地缓存。
+     * @description 恢复当前视频的未完成任务或上一次可从原项目接手的首帧失败。
      */
     get: operations["find_active_replica_pipeline_api_viral_replica_pipelines_active_get"];
     put?: never;
@@ -7960,6 +8055,24 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/account-diagnosis/v2/reports/{report_id}/profile-corrections": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Diagnosis Profile Corrections */
+    get: operations["get_diagnosis_profile_corrections_api_account_diagnosis_v2_reports__report_id__profile_corrections_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Patch Diagnosis Profile Corrections */
+    patch: operations["patch_diagnosis_profile_corrections_api_account_diagnosis_v2_reports__report_id__profile_corrections_patch"];
+    trace?: never;
+  };
   "/api/control/account-diagnosis/reports": {
     parameters: {
       query?: never;
@@ -10064,6 +10177,8 @@ export interface components {
       /** Idempotency Key */
       idempotency_key: string;
     };
+    /** @enum {string} */
+    Basis: "interactions_per_play" | "public_interactions";
     /**
      * BatchApiUsageDetail
      * @description Individual API call usage within a collection batch.
@@ -10530,6 +10645,7 @@ export interface components {
         | "FRONT_FULL"
         | "LEFT_45"
         | "LEFT_SIDE"
+        | "LEFT_45_FACE"
         | "RIGHT_45"
         | "RIGHT_SIDE"
         | "IMPORTED_REFERENCE";
@@ -11421,6 +11537,7 @@ export interface components {
       /** Video Id */
       video_id: string;
     };
+    Count: number;
     /** CoverGenerateRequest */
     CoverGenerateRequest: {
       /** Template */
@@ -12188,6 +12305,12 @@ export interface components {
        * @enum {string}
        */
       status: "available" | "partial" | "unavailable";
+      observation?: components["schemas"]["DiagnosisMetricObservation"] | null;
+      /**
+       * Inputrefs
+       * @default []
+       */
+      inputRefs: string[];
     };
     /** DiagnosisEvidenceResponse */
     DiagnosisEvidenceResponse: {
@@ -12196,6 +12319,11 @@ export interface components {
       /** Snapshotversion */
       snapshotVersion: number;
       evidence: components["schemas"]["DiagnosisEvidence"];
+      /**
+       * Ownperformanceprovenanceversion
+       * @description 该条证据参与的自身指标重算契约版本。
+       */
+      ownPerformanceProvenanceVersion?: 1 | null;
     };
     /** DiagnosisFinding */
     DiagnosisFinding: {
@@ -12278,6 +12406,15 @@ export interface components {
       metricSource?: ("public" | "authorized") | null;
       /** Missingreason */
       missingReason?: string | null;
+    };
+    /** DiagnosisMetricObservation */
+    DiagnosisMetricObservation: {
+      /** Values */
+      values: {
+        [key: string]: number;
+      };
+      /** Playdefinition */
+      playDefinition?: string | null;
     };
     /** DiagnosisModule[DiagnosisFunnel] */
     DiagnosisModule_DiagnosisFunnel_: {
@@ -12463,6 +12600,65 @@ export interface components {
       high: components["schemas"]["DiagnosisWork"][];
       /** Low */
       low: components["schemas"]["DiagnosisWork"][];
+      selection?: components["schemas"]["DiagnosisOwnSelection"] | null;
+    };
+    /** DiagnosisOwnSelection */
+    DiagnosisOwnSelection: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Ruleversion */
+      ruleVersion: string;
+      /**
+       * Basis
+       * @enum {string}
+       */
+      basis: "public_interactions" | "interactions_per_play";
+      /** Playdefinition */
+      playDefinition?: string | null;
+      /**
+       * Windowdays
+       * @enum {integer}
+       */
+      windowDays: 30 | 90;
+      /** Samplesize */
+      sampleSize: number;
+      /** Accountcount */
+      accountCount: number;
+      /** Median */
+      median: number;
+      /** Missingreason */
+      missingReason?: string | null;
+      /** Selectedhigh */
+      selectedHigh: string[];
+      /** Selectedlow */
+      selectedLow: string[];
+      /** Limitation */
+      limitation?: string | null;
+    };
+    /** DiagnosisPerformanceGroup */
+    DiagnosisPerformanceGroup: {
+      /** Ruleversion */
+      ruleVersion: string;
+      /**
+       * Basis
+       * @enum {string}
+       */
+      basis: "public_interactions" | "interactions_per_play";
+      /** Playdefinition */
+      playDefinition?: string | null;
+      /**
+       * Windowdays
+       * @enum {integer}
+       */
+      windowDays: 30 | 90;
+      /** Samplesize */
+      sampleSize: number;
+      /** Accountcount */
+      accountCount: number;
+      /** Median */
+      median: number;
+      /** Missingreason */
+      missingReason?: string | null;
     };
     /** DiagnosisPlan */
     DiagnosisPlan: {
@@ -12507,6 +12703,7 @@ export interface components {
       metrics?: {
         [key: string]: components["schemas"]["DiagnosisMetric"];
       };
+      performance?: components["schemas"]["DiagnosisPerformanceGroup"] | null;
       /** Hooks */
       hooks?: components["schemas"]["DiagnosisFinding"][];
       /** Structure */
@@ -12559,6 +12756,10 @@ export interface components {
       contentRubricVersion?: string | null;
       legacyScore: components["schemas"]["DiagnosisLegacyScore"];
       modules: components["schemas"]["DiagnosisModules"];
+      /** @description 自身实测指标的重算依据。历史或无充分依据的报告为 null。 */
+      ownPerformanceProvenance?:
+        | components["schemas"]["OwnPerformanceProvenance"]
+        | null;
     };
     /** DiagnosisReportResponse */
     DiagnosisReportResponse: {
@@ -12935,6 +13136,7 @@ export interface components {
       /** Idempotency Key */
       idempotency_key: string;
     };
+    EvidenceId: string;
     /** EvidenceUpdate */
     EvidenceUpdate: {
       /**
@@ -13382,6 +13584,8 @@ export interface components {
       updated_at: string;
       /** Display Name */
       display_name?: string | null;
+      /** Replica Pipeline Id */
+      replica_pipeline_id?: string | null;
       /** Source Batch Id */
       source_batch_id?: string | null;
       /** Source Task Id */
@@ -13726,6 +13930,7 @@ export interface components {
       /** Request Id */
       request_id: string;
     };
+    Identifier: string;
     /** IdentityRenameRequest */
     IdentityRenameRequest: {
       /** Display Name */
@@ -13894,6 +14099,8 @@ export interface components {
       expected: components["schemas"]["ViralKeywordConfig"];
       replacement: components["schemas"]["ViralKeywordConfig"];
     };
+    /** @enum {string} */
+    LabelKind: "confirmed" | "observed" | "inferred" | "unknown";
     /** LegacyPolicy */
     LegacyPolicy: {
       /** Version */
@@ -14280,6 +14487,7 @@ export interface components {
        */
       channel: "email" | null;
     };
+    Number: components["schemas"]["Count"] | number;
     /** OperationEstimateRequest */
     OperationEstimateRequest: {
       /**
@@ -14344,6 +14552,11 @@ export interface components {
        * @enum {string}
        */
       purpose: "AVATAR" | "VOICE" | "AVATAR_CLONE" | "VOICE_CLONE";
+    };
+    /** OralSubmissionResolutionRequest */
+    OralSubmissionResolutionRequest: {
+      /** Idempotency Key */
+      idempotency_key: string;
     };
     /** OralTaskPageResponse */
     OralTaskPageResponse: {
@@ -14439,6 +14652,78 @@ export interface components {
       created_at: string;
       /** Updated At */
       updated_at: string;
+    };
+    /** OwnPerformanceMember */
+    OwnPerformanceMember: {
+      canonicalVideoId: components["schemas"]["Identifier"];
+      /**
+       * Publishedat
+       * Format: date-time
+       */
+      publishedAt: string;
+      likes: components["schemas"]["OwnPerformanceValue"];
+      comments: components["schemas"]["OwnPerformanceValue"];
+      favorites: components["schemas"]["OwnPerformanceValue"];
+      shares: components["schemas"]["OwnPerformanceValue"];
+      plays: components["schemas"]["OwnPerformanceValue"] | null;
+      metricValue: components["schemas"]["Number"];
+    };
+    /** OwnPerformanceOutput */
+    OwnPerformanceOutput: {
+      canonicalVideoId: components["schemas"]["Identifier"];
+      evidenceRef: components["schemas"]["EvidenceId"];
+      selectionMetric: components["schemas"]["Number"];
+      relativeIndex: components["schemas"]["Number"] | null;
+    };
+    /** OwnPerformanceProvenance */
+    OwnPerformanceProvenance: {
+      /**
+       * Version
+       * @default 1
+       * @constant
+       */
+      version: 1;
+      /**
+       * Ruleversion
+       * @default relative-performance-v2
+       * @constant
+       */
+      ruleVersion: "relative-performance-v2";
+      /**
+       * Platform
+       * @default douyin
+       * @constant
+       */
+      platform: "douyin";
+      canonicalAccountId: components["schemas"]["Identifier"];
+      /**
+       * Capturedat
+       * Format: date-time
+       */
+      capturedAt: string;
+      basis: components["schemas"]["Basis"];
+      /**
+       * Unit
+       * @enum {string}
+       */
+      unit: "ratio" | "count";
+      playDefinition: components["schemas"]["Identifier"] | null;
+      contentForm: components["schemas"]["Identifier"];
+      /**
+       * Windowdays
+       * @enum {integer}
+       */
+      windowDays: 30 | 90;
+      median: components["schemas"]["Number"];
+      /** Members */
+      members: components["schemas"]["OwnPerformanceMember"][];
+      /** Outputs */
+      outputs: components["schemas"]["OwnPerformanceOutput"][];
+    };
+    /** OwnPerformanceValue */
+    OwnPerformanceValue: {
+      value: components["schemas"]["Count"];
+      evidenceRef: components["schemas"]["EvidenceId"];
     };
     /** PackageGrantRequest */
     PackageGrantRequest: {
@@ -14753,6 +15038,35 @@ export interface components {
       expected_version: number;
       config: components["schemas"]["PricingConfig"];
     };
+    /** ProfileCorrectionPatch */
+    ProfileCorrectionPatch: {
+      /** Business */
+      business?: string | null;
+      /** Role */
+      role?: string | null;
+      /** Servicearea */
+      serviceArea?: string | null;
+    };
+    /** ProfileCorrectionResponse */
+    ProfileCorrectionResponse: {
+      field: components["schemas"]["ProfileField"];
+      /** Value */
+      value: string | null;
+      kind: components["schemas"]["LabelKind"];
+      /** Missingreason */
+      missingReason: string | null;
+      /** Evidenceref */
+      evidenceRef: string;
+      /**
+       * Correctedat
+       * Format: date-time
+       */
+      correctedAt: string;
+      /** Revision */
+      revision: number;
+    };
+    /** @enum {string} */
+    ProfileField: "business" | "persona" | "service_area";
     /** ProjectCharacterAssetOption */
     ProjectCharacterAssetOption: {
       /** Character Asset Id */
@@ -15066,6 +15380,34 @@ export interface components {
       security_sdk_required: boolean;
       /** Created At */
       created_at: string;
+    };
+    /** PublishCopyRequest */
+    PublishCopyRequest: {
+      /**
+       * Field
+       * @enum {string}
+       */
+      field: "title" | "description";
+      /**
+       * Platform
+       * @enum {string}
+       */
+      platform: "抖音" | "视频号" | "快手" | "小红书";
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /**
+       * Description
+       * @default
+       */
+      description: string;
+    };
+    /** PublishCopySuggestion */
+    PublishCopySuggestion: {
+      /** Text */
+      text: string;
     };
     /** PublishReconcileRequest */
     PublishReconcileRequest: {
@@ -15566,6 +15908,14 @@ export interface components {
       /** Replace Device Id */
       replace_device_id: string;
     };
+    /** ReplicaGuideSeenRequest */
+    ReplicaGuideSeenRequest: {
+      /**
+       * Previously Seen
+       * @default false
+       */
+      previously_seen: boolean;
+    };
     /** ReplicaPipelineConfirmRequest */
     ReplicaPipelineConfirmRequest: {
       /** Quote Token */
@@ -15604,6 +15954,21 @@ export interface components {
       quote_token: string;
       /** Max Credits */
       max_credits: number;
+    };
+    /** ReplicaPipelineRenameRequest */
+    ReplicaPipelineRenameRequest: {
+      /** Title */
+      title: string;
+    };
+    /** ReplicaPreflightRequest */
+    ReplicaPreflightRequest: {
+      /**
+       * Mode
+       * @enum {string}
+       */
+      mode: "video" | "oral";
+      /** Duration Ms */
+      duration_ms: number;
     };
     /** ReplicaPromptTaskResponse */
     ReplicaPromptTaskResponse: {
@@ -16320,7 +16685,7 @@ export interface components {
        * Model
        * @description 发布该版本时使用的绘图模式；重新生成默认沿用。
        */
-      model: string | null;
+      model?: string | null;
       /** Scene Look Count */
       scene_look_count: number;
       /** Views */
@@ -17258,6 +17623,8 @@ export interface components {
       character_version_id: string;
       /** Idempotency Key */
       idempotency_key: string;
+      /** Source Filename */
+      source_filename?: string | null;
     };
     /** UserResponse */
     UserResponse: {
@@ -20349,6 +20716,39 @@ export interface operations {
       };
     };
   };
+  optimize_publish_copy_api_studio_publish_copy_optimize_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PublishCopyRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PublishCopySuggestion"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   read_publish_accounts_api_studio_publish_accounts_get: {
     parameters: {
       query?: never;
@@ -22431,6 +22831,43 @@ export interface operations {
         content: {
           "application/json": {
             [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  resolve_oral_submission_api_oral_tasks_resolve_submission_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OralSubmissionResolutionRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: {
+              [key: string]: string;
+            } | null;
           };
         };
       };
@@ -27982,6 +28419,41 @@ export interface operations {
       };
     };
   };
+  mark_replica_guide_seen_api_viral_replica_guide_seen_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaGuideSeenRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: boolean;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   quote_replica_total_api_viral_replica_total_quote_post: {
     parameters: {
       query?: never;
@@ -28002,6 +28474,43 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["ReplicaTotalQuoteResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_replica_pipelines_api_viral_replica_pipelines_get: {
+    parameters: {
+      query?: {
+        limit?: number;
+        cursor?: string | null;
+      };
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
         };
       };
       /** @description Validation Error */
@@ -28138,6 +28647,78 @@ export interface operations {
         content: {
           "application/json": {
             [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  estimate_replica_preprocessing_api_viral_replica_preflight_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaPreflightRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  rename_replica_pipeline_api_viral_replica_pipelines__pipeline_id__title_patch: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        pipeline_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaPipelineRenameRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: string;
           };
         };
       };
@@ -34640,6 +35221,78 @@ export interface operations {
           "application/json":
             | components["schemas"]["DiagnosisBusinessErrorResponse"]
             | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+    };
+  };
+  get_diagnosis_profile_corrections_api_account_diagnosis_v2_reports__report_id__profile_corrections_get: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        report_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ProfileCorrectionResponse"][];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  patch_diagnosis_profile_corrections_api_account_diagnosis_v2_reports__report_id__profile_corrections_patch: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        report_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ProfileCorrectionPatch"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ProfileCorrectionResponse"][];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
         };
       };
     };

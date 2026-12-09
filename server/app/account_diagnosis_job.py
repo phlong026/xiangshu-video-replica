@@ -25,6 +25,7 @@ from app.account_diagnosis_entitlement import (
     release_free_quota,
     wallet_owner,
 )
+from app.account_diagnosis_schema import diagnosis_schema, require_diagnosis_schema
 from app.account_link import AccountLinkError, AccountTarget, parse_account_target
 from app.billing_catalog import credits_from_snapshot, read_tariff, retail_snapshot
 from app.db_portable import BusinessConnection, BusinessRow
@@ -156,6 +157,11 @@ def v2_enabled() -> bool:
     return os.environ.get(V2_ENABLED_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def require_v2_enabled() -> None:
+    if not v2_enabled():
+        raise _error(503, "ACCOUNT_DIAGNOSIS_V2_DISABLED", "新版账号诊断暂未开放。")
+
+
 def _json(value: object) -> str:
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")
@@ -178,6 +184,7 @@ def _pricing(conn: BusinessConnection, owner: str) -> dict[str, object] | None:
 
 def quote_task(conn: BusinessConnection, *, actor_id: str) -> DiagnosisQuote:
     enforce_sub_account_feature(conn, actor_id=actor_id, service=SERVICE)
+    schema = require_diagnosis_schema(conn)
     owner = wallet_owner(conn, actor_id)
     device = current_device_id(conn, actor_id)
     held = conn.execute(
@@ -186,7 +193,7 @@ def quote_task(conn: BusinessConnection, *, actor_id: str) -> DiagnosisQuote:
     ).fetchone()
     snapshot = _pricing(conn, owner)
     return DiagnosisQuote(
-        enabled=v2_enabled() and snapshot is not None,
+        enabled=schema == "m2" and v2_enabled() and snapshot is not None,
         free_quota=held is None,
         member=has_paid_package(conn, owner),
         price_credits=credits_from_snapshot(snapshot, 1) if snapshot is not None else None,
@@ -252,6 +259,7 @@ def _scoped_task(
     row = conn.execute(sql + " FOR UPDATE" if lock else sql, params).fetchone()
     if row is None:
         raise _task_not_found()
+    require_diagnosis_schema(conn)
     return cast(BusinessRow, row)
 
 
@@ -281,6 +289,7 @@ def get_task_report(
     ).fetchone()
     if row is None:
         raise _report_not_found()
+    require_diagnosis_schema(conn)
     return DiagnosisReportSnapshot(
         row["task_id"],
         report_id,
@@ -421,6 +430,7 @@ def submit_task(
     config_version: str,
     max_credits: int,
     request_options: dict[str, Any] | None = None,
+    legacy_request_options: dict[str, Any] | None = None,
 ) -> TaskSubmission:
     """受理、钱包和任务都在 API 的同一个短事务，解析不产生外呼。"""
     if platform != "douyin":
@@ -454,6 +464,7 @@ def submit_task(
     # 禁用或转挂账户时，已预留的款仍应由原付款账户收尾。
     conn.execute("SELECT id FROM users WHERE id=%s FOR SHARE", (actor_id,)).fetchone()
     owner = wallet_owner(conn, actor_id)
+    schema = require_diagnosis_schema(conn)
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"account_diagnosis:v2:owner:{owner}",)
     )
@@ -465,14 +476,38 @@ def submit_task(
     if previous is not None:
         if previous["actor_id"] != actor_id:
             raise _task_not_found()
-        if previous["fingerprint"] != fingerprint:
+        saved_fingerprint = previous["fingerprint"]
+        if saved_fingerprint.startswith("m1:") and legacy_request_options is not None:
+            # 仅对迁移确认的 M1 请求沿用旧规范，保留 M2 的显式未知。
+            legacy_hash = _fingerprint(legacy_request_options)
+            expected = _fingerprint(
+                (platform, target.identity, SCHEMA_VERSION, config_version, legacy_hash)
+            )
+            matches = saved_fingerprint == f"m1:{expected}"
+        else:
+            matches = saved_fingerprint in (f"m1:{fingerprint}", f"m2:{fingerprint}")
+        if not matches:
             raise _error(409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT", "请求标识已用于其他诊断。")
         return TaskSubmission(_read_task(conn, previous["task_id"]), "idempotent")
-    if not v2_enabled():
-        raise _error(503, "ACCOUNT_DIAGNOSIS_V2_DISABLED", "新版账号诊断暂未开放。")
+    require_v2_enabled()
+    if schema != "m2":
+        raise _error(503, "ACCOUNT_DIAGNOSIS_SCHEMA_UNAVAILABLE", "诊断库暂不可用。")
+    versioned_fingerprint = f"m2:{fingerprint}"
     pricing = _pricing(conn, owner)
     if pricing is None:
         raise _error(503, "ACCOUNT_DIAGNOSIS_NOT_CONFIGURED", "账号诊断暂未开放，请联系管理员。")
+    from app.account_diagnosis_profile_store import stamp_profile_options
+
+    # 原请求指纹固定重试身份，服务端修订只影响新任务的采集与缓存。
+    effective_options = stamp_profile_options(
+        conn,
+        actor_id=actor_id,
+        wallet_owner_id=owner,
+        platform=platform,
+        request_options=request_options or {},
+    )
+    options_json = _json(effective_options)
+    options_hash = _fingerprint(effective_options)
     canonical = _known_canonical(conn, actor_id=actor_id, owner=owner, target=target)
     cached = _cached_task(
         conn,
@@ -484,7 +519,7 @@ def submit_task(
         options_hash=options_hash,
     )
     if cached is not None:
-        _remember_request(conn, actor_id, owner, key, fingerprint, cached["id"])
+        _remember_request(conn, actor_id, owner, key, versioned_fingerprint, cached["id"])
         return TaskSubmission(_read_task(conn, cached["id"]), "cached")
     # V1 持同一把锁跨同步外呼；不能让 V2 的受理等这个长事务。
     legacy_lock = conn.execute(
@@ -506,7 +541,7 @@ def submit_task(
             raise _in_progress()
         if existing["quoted_credits"] > max_credits:
             raise _price_changed()
-        _remember_request(conn, actor_id, owner, key, fingerprint, existing["id"])
+        _remember_request(conn, actor_id, owner, key, versioned_fingerprint, existing["id"])
         return TaskSubmission(_read_task(conn, existing["id"]), "in_flight")
     if (
         _target_count(
@@ -576,7 +611,7 @@ def submit_task(
         "SELECT %s,generate_series(0,%s)",
         (task_id, len(PHASES) - 1),
     )
-    _remember_request(conn, actor_id, owner, key, fingerprint, task_id)
+    _remember_request(conn, actor_id, owner, key, versioned_fingerprint, task_id)
     return TaskSubmission(_read_task(conn, task_id), "created")
 
 
@@ -626,6 +661,26 @@ def _set_snapshot(
     )
 
 
+def _own_media_from_phase(status: PhaseStatus, processed: int, checkpoint: object) -> object | None:
+    if not isinstance(checkpoint, dict):
+        return None
+    media = checkpoint.get("ownMediaEvidence")
+    if status == "succeeded":
+        return media
+    if status != "failed" or processed != 0 or not isinstance(media, dict):
+        return None
+    speech = media.get("pendingSpeech")
+    # 没有完成作品的阶段只可提交顶层待核原话，后续仍由报告契约验证整份证明。
+    if (
+        media.get("frameText") == []
+        and isinstance(speech, list)
+        and speech
+        and all(isinstance(entry, dict) and entry.get("placement") == "top" for entry in speech)
+    ):
+        return media
+    return None
+
+
 def _render_report(
     conn: BusinessConnection, payload: ReportPayload, job: BusinessRow, allowed: tuple[str, ...]
 ) -> dict[str, Any]:
@@ -646,6 +701,24 @@ def _render_report(
         or any(type(grant) is not DiagnosisEvidenceGrant for grant in payload.grants)
     ):
         raise ValueError("缺少可信的报告及证据发布材料")
+    own_position = PHASES.index("own_analysis")
+    phase_rows = conn.execute(
+        "SELECT position,status,processed,target,completed_at,"
+        "CASE WHEN position=%s THEN checkpoint END AS own_checkpoint "
+        "FROM account_diagnosis_job_phases WHERE task_id=%s",
+        (own_position, job["id"]),
+    ).fetchall()
+    own_phase = next((row for row in phase_rows if row["position"] == own_position), None)
+    metric_checkpoint = None
+    media_checkpoint = None
+    if own_phase is not None:
+        own_checkpoint = own_phase["own_checkpoint"]
+        if own_phase["status"] == "succeeded" and isinstance(own_checkpoint, dict):
+            metric_checkpoint = own_checkpoint.get("ownMetricEvidence")
+        if own_phase["completed_at"] is not None:
+            media_checkpoint = _own_media_from_phase(
+                own_phase["status"], own_phase["processed"], own_checkpoint
+            )
     serialized = serialize_report_snapshot(
         payload.report,
         report_id=job["report_id"],
@@ -654,6 +727,9 @@ def _render_report(
         canonical_account_id=canonical,
         config_version=job["config_version"],
         grants=payload.grants,
+        own_metric_checkpoint=metric_checkpoint,
+        actor_id=job["actor_id"],
+        own_media_checkpoint=media_checkpoint,
     )
     report = validate_report_document(serialized)
     if (
@@ -664,11 +740,7 @@ def _render_report(
         raise ValueError("报告版本、平台或完整度与任务不一致")
     phases = {
         PHASES[row["position"]]: (row["status"], row["processed"], row["target"])
-        for row in conn.execute(
-            "SELECT position,status,processed,target FROM account_diagnosis_job_phases "
-            "WHERE task_id=%s",
-            (job["id"],),
-        ).fetchall()
+        for row in phase_rows
     }
     validate_report_delivery(report, phases=phases)
     if report.completeness == "complete":
@@ -687,7 +759,9 @@ def publish_basic_report(
         (lease.task_id,),
     ).fetchone()
     if existing is not None:
-        if existing[0] != document:
+        from app.account_diagnosis_contract import validate_report_document
+
+        if validate_report_document(existing[0]).model_dump(mode="json") != document:
             raise ValueError("基础报告已固定")
         return _read_task(conn, lease.task_id)
     _set_snapshot(conn, job=job, report=document, kind="basic")
@@ -909,6 +983,8 @@ def acquire_task(
     conn: BusinessConnection, *, worker_id: str, lease_seconds: int = 90
 ) -> DiagnosisLease | None:
     """领取排队或确认可恢复的到期任务，复用既有 PG worker 的短事务模式。"""
+    if diagnosis_schema(conn) != "m2":
+        return None
     token = str(uuid4())
     row = conn.execute(
         """
@@ -1010,6 +1086,14 @@ def record_phase(
         raise ValueError("阶段状态与错误码不一致")
     if old.status == "pending" and status in ("succeeded", "failed"):
         raise ValueError("阶段须开始后才能完成")
+    if (
+        checkpoint is not None
+        and "ownMediaEvidence" in checkpoint
+        and (
+            phase != "own_analysis" or _own_media_from_phase(status, processed, checkpoint) is None
+        )
+    ):
+        raise ValueError("该阶段不能提交自身媒体证明")
     if (
         conn.execute(
             "SELECT 1 FROM account_diagnosis_job_phases WHERE task_id=%s "
@@ -1125,6 +1209,8 @@ def complete_external_operation(
 
 def recover_tasks(conn: BusinessConnection, *, limit: int = 100) -> int:
     """扫描期限耗尽或待对账的到期任务，默认关闭新受理时也收口。"""
+    if diagnosis_schema(conn) != "m2":
+        return 0
     rows = conn.execute(
         """
         SELECT j.*, EXISTS (SELECT 1 FROM account_diagnosis_job_calls c

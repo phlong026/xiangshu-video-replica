@@ -23,19 +23,23 @@ import os
 import re
 import threading
 import time
+import zlib
 from collections import OrderedDict
-from collections.abc import Mapping
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from app.billing_meter import diagnosis_physical_request, diagnosis_requests_budgeted
 from app.db_portable import BusinessConnection
 from app.external_calls import endpoint_from_url, recorded_urlopen
+from app.external_calls import single_request_urlopen as _diagnosis_urlopen
 from app.settings import SettingsRepository, SettingsUnavailableError
 
 TIKHUB_BASE_URL = "https://api.tikhub.io"
@@ -121,6 +125,14 @@ class ViralSourceUnavailable(ViralSourceError):
     """爆款数据源未配置或不可读。"""
 
 
+class ViralSourceTimeout(ViralSourceError):
+    """私有搜索未在传输时限内收到结果。"""
+
+
+class ViralSourcePayloadError(ViralSourceError):
+    """数据源没有返回可解析的结构。"""
+
+
 class ViralSourceHttpStatusError(ViralSourceError):
     """数据源返回了可分类的 HTTP 状态（429/5xx 驱动重试决策）."""
 
@@ -128,6 +140,48 @@ class ViralSourceHttpStatusError(ViralSourceError):
         super().__init__("爆款数据源暂时不可用，请稍后重试")
         self.status = status
         self.retry_after = retry_after
+
+
+def search_failure_reason(exc: ViralSourceError | TimeoutError) -> str:
+    if isinstance(exc, (ViralSourceTimeout, TimeoutError)):
+        return "search_timeout"
+    if isinstance(exc, ViralSourcePayloadError):
+        return "search_invalid_payload"
+    if isinstance(exc, ViralSourceHttpStatusError) and exc.status == 429:
+        return "search_rate_limited"
+    return "search_request_failed"
+
+
+@dataclass(frozen=True)
+class SearchPhysicalAttempt:
+    channel: str
+    outcome: str
+    http_status: int | None = None
+
+
+@dataclass
+class SearchRequestBudget:
+    limit: int
+    attempts: list[SearchPhysicalAttempt] = field(default_factory=list)
+
+    @property
+    def used(self) -> int:
+        return len(self.attempts)
+
+    @property
+    def remaining(self) -> int:
+        return self.limit - self.used
+
+    @contextmanager
+    def attempt(self, channel: str) -> Iterator[None]:
+        try:
+            yield
+        except (ViralSourceError, TimeoutError) as exc:
+            status = exc.status if isinstance(exc, ViralSourceHttpStatusError) else None
+            self.attempts.append(SearchPhysicalAttempt(channel, search_failure_reason(exc), status))
+            raise
+        else:
+            self.attempts.append(SearchPhysicalAttempt(channel, "response_received"))
 
 
 def _retry_after_seconds(headers: Any) -> float | None:
@@ -172,6 +226,7 @@ class UrllibViralHttpTransport(ViralHttpTransport):
         *,
         headers: Mapping[str, str],
         body: bytes | None = None,
+        metadata_only: bool = False,
     ) -> bytes:
         try:
             # 上游网关（Cloudflare 1010）拦截默认 Python-urllib UA，必须伪装浏览器。
@@ -187,7 +242,10 @@ class UrllibViralHttpTransport(ViralHttpTransport):
                 timeout=self.timeout_seconds,
                 provider="tikhub",
                 endpoint=endpoint_from_url(url),
-                opener=urlopen,
+                opener=_diagnosis_urlopen
+                if metadata_only or diagnosis_requests_budgeted()
+                else urlopen,
+                metadata_only=metadata_only,
             )
             return response_body
         except HTTPError as exc:
@@ -196,9 +254,19 @@ class UrllibViralHttpTransport(ViralHttpTransport):
                 exc.code,
                 type(exc).__name__,
             )
-            raise ViralSourceHttpStatusError(exc.code, _retry_after_seconds(exc.headers)) from exc
+            retry_after = _retry_after_seconds(exc.headers)
+            if metadata_only:
+                exc.close()
+            raise ViralSourceHttpStatusError(exc.code, retry_after) from exc
+        except IncompleteRead as exc:
+            if not metadata_only:
+                raise
+            raise ViralSourceError("同行搜索响应未完整收到。") from exc
         except (TimeoutError, URLError, OSError) as exc:
             logger.warning("Viral source request failed: %s", type(exc).__name__)
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            if metadata_only and isinstance(reason, TimeoutError):
+                raise ViralSourceTimeout("同行搜索超时。") from exc
             raise ViralSourceError("爆款数据源网络异常，请稍后重试") from exc
 
 
@@ -291,6 +359,7 @@ class DouyinSearchPage:
     videos: list[ViralVideo]
     cursor: str | None
     has_more: bool
+    invalid_work_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -316,6 +385,7 @@ class DouyinUserProfile:
     following_count: int
     total_favorited: int
     aweme_count: int
+    observed_follower_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -336,6 +406,7 @@ class DouyinUserPostPage:
     posts: list[DouyinUserPost]
     max_cursor: int | None
     has_more: bool
+    own_interactions: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -519,6 +590,15 @@ def _optional_count(value: Any) -> int | None:
     return parsed if parsed is not None and parsed >= 0 else None
 
 
+def _exact_douyin_count(value: Any) -> int | None:
+    # 诊断比较需要实测整数，展示用的「万+」无法还原原始计数。
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and len(value) <= 20 and value.isascii() and value.isdecimal():
+        return int(value)
+    return None
+
+
 def _first_url(block: Mapping[str, Any] | None) -> str | None:
     if not isinstance(block, Mapping):
         return None
@@ -592,10 +672,12 @@ def _wechat_nonce(item: Mapping[str, Any]) -> str | None:
     return None
 
 
-def normalize_douyin_aweme(aweme: Mapping[str, Any], category: str) -> ViralVideo | None:
+def normalize_douyin_aweme(
+    aweme: Mapping[str, Any], category: str, *, include_diagnosis_facts: bool = False
+) -> ViralVideo | None:
     """把抖音综合搜索的 aweme_info 规范化为平台无关 DTO."""
     video_id = str(aweme.get("aweme_id") or "").strip()
-    if not video_id:
+    if not video_id and not include_diagnosis_facts:
         return None
     video_block = aweme.get("video")
     if not isinstance(video_block, Mapping):
@@ -628,6 +710,19 @@ def normalize_douyin_aweme(aweme: Mapping[str, Any], category: str) -> ViralVide
     play_url_block = music_block.get("play_url")
     audio_url = _first_url(play_url_block if isinstance(play_url_block, Mapping) else None)
     duration_ms = duration if isinstance(duration, int) else 0
+    read_count = _exact_douyin_count if include_diagnosis_facts else _optional_count
+    native = {
+        "aweme_id": video_id,
+        "source_description": str(aweme.get("desc") or "").strip(),
+        "_playback_version": 1,
+    }
+    if include_diagnosis_facts:
+        # 诊断按稳定账号归并且区分指标口径，爆款搜索和落库沿用原有字段。
+        native.update(
+            _douyin_author_sec_uid=_as_text(author_block.get("sec_uid")),
+            _douyin_author_follower_count=read_count(author_block.get("follower_count")),
+            _douyin_play_count=read_count(stats.get("play_count")),
+        )
     return ViralVideo(
         platform=PLATFORM_DOUYIN,
         video_id=video_id,
@@ -638,22 +733,30 @@ def normalize_douyin_aweme(aweme: Mapping[str, Any], category: str) -> ViralVide
         verified=bool(author_block.get("is_verified")),
         cover_url=pick_douyin_cover(video_block),
         duration_ms=max(duration_ms, 0),
-        likes=_optional_count(stats.get("digg_count")),
-        comments=_optional_count(stats.get("comment_count")),
-        shares=_optional_count(stats.get("share_count")),
-        collects=_optional_count(stats.get("collect_count")),
-        published_at=_optional_count(aweme.get("create_time")),
+        likes=read_count(stats.get("digg_count")),
+        comments=read_count(stats.get("comment_count")),
+        shares=read_count(stats.get("share_count")),
+        collects=read_count(stats.get("collect_count")),
+        published_at=read_count(aweme.get("create_time")),
         published_display=None,
         like_display=None,
         tags=tags,
         play_url=pick_douyin_play_url(video_block),
         audio_url=audio_url,
-        native={
-            "aweme_id": video_id,
-            "source_description": str(aweme.get("desc") or "").strip(),
-            "_playback_version": 1,
-        },
+        native=native,
     )
+
+
+def _douyin_video_from_card(
+    card: object, category: str, *, include_diagnosis_facts: bool = False
+) -> ViralVideo | None:
+    if not isinstance(card, Mapping) or card.get("type") != 1:
+        return None
+    card_data = card.get("data")
+    aweme = card_data.get("aweme_info") if isinstance(card_data, Mapping) else None
+    if not isinstance(aweme, Mapping):
+        return None
+    return normalize_douyin_aweme(aweme, category, include_diagnosis_facts=include_diagnosis_facts)
 
 
 def normalize_wechat_item(item: Mapping[str, Any], category: str) -> ViralVideo | None:
@@ -705,7 +808,7 @@ def normalize_wechat_item(item: Mapping[str, Any], category: str) -> ViralVideo 
 # ---------------------------------------------------------------------------
 
 
-def _maybe_gunzip(payload: bytes) -> bytes:
+def _maybe_gunzip(payload: bytes, *, private_search: bool) -> bytes:
     """响应体按 gzip 魔数嗅探解压；未压缩内容原样返回.
 
     请求带 ``Accept-Encoding: gzip`` 后源站可能返回压缩体（urllib 不会自动
@@ -714,12 +817,14 @@ def _maybe_gunzip(payload: bytes) -> bytes:
     if len(payload) >= 2 and payload[:2] == b"\x1f\x8b":
         try:
             return gzip.decompress(payload)
-        except OSError as exc:
-            raise ViralSourceError("爆款数据源返回了无法解析的响应") from exc
+        except (OSError, EOFError, zlib.error) as exc:
+            if isinstance(exc, zlib.error) and not private_search:
+                raise
+            raise ViralSourcePayloadError("爆款数据源返回了无法解析的响应") from exc
     return payload
 
 
-def _parse_viral_envelope(content: bytes) -> dict[str, Any]:
+def _parse_viral_envelope(content: bytes, *, private_search: bool) -> dict[str, Any]:
     """解压并校验响应信封，返回 ``data`` 段；任何异常响应统一抛 ViralSourceError.
 
     除 JSON 解码失败外还兜住 ``UnicodeDecodeError``（非 UTF-8 的网关错误页）：
@@ -727,11 +832,11 @@ def _parse_viral_envelope(content: bytes) -> dict[str, Any]:
     可重试状态（429/5xx）带状态码抛出，供请求层决定"原地重试还是换通道"。
     """
     try:
-        envelope = json.loads(_maybe_gunzip(content))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise ViralSourceError("爆款数据源返回了无法解析的响应") from exc
+        envelope = json.loads(_maybe_gunzip(content, private_search=private_search))
+    except (ValueError, UnicodeError) as exc:
+        raise ViralSourcePayloadError("爆款数据源返回了无法解析的响应") from exc
     if not isinstance(envelope, dict):
-        raise ViralSourceError("爆款数据源响应结构异常")
+        raise ViralSourcePayloadError("爆款数据源响应结构异常")
     code = envelope.get("code")
     if isinstance(code, int) and not isinstance(code, bool) and code != 200:
         if _is_retryable_status(code):
@@ -739,7 +844,7 @@ def _parse_viral_envelope(content: bytes) -> dict[str, Any]:
         raise ViralSourceError("爆款数据源暂时不可用，请稍后重试")
     data = envelope.get("data")
     if not isinstance(data, dict):
-        raise ViralSourceError("爆款数据源响应缺少数据")
+        raise ViralSourcePayloadError("爆款数据源响应缺少数据")
     if data.get("ret") not in (None, 0) or data.get("error"):
         raise ViralSourceError("爆款内容暂时无法获取，请稍后重试")
     return data
@@ -774,7 +879,7 @@ def _douyin_user_block(data: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _parse_douyin_user_profile(
-    data: Mapping[str, Any], *, fallback_sec_user_id: str
+    data: Mapping[str, Any], *, fallback_sec_user_id: str, requested_unique_id: str | None = None
 ) -> DouyinUserProfile:
     block = _douyin_user_block(data)
     # 请求标识只能补全有效资料；空块或仅有坏账号块的信封都不能变成零作品账号。
@@ -783,9 +888,11 @@ def _parse_douyin_user_profile(
     avatar = _pick_image_url(block.get("avatar_larger")) or _pick_image_url(
         block.get("avatar_medium")
     )
+    response_id = _as_text(block.get("sec_uid"))
+    handle = _as_text(block.get("unique_id")) or _as_text(block.get("short_id"))
     return DouyinUserProfile(
-        sec_user_id=_as_text(block.get("sec_uid")) or fallback_sec_user_id,
-        unique_id=_as_text(block.get("unique_id")) or _as_text(block.get("short_id")),
+        sec_user_id=response_id or fallback_sec_user_id,
+        unique_id=handle,
         nickname=_as_text(block.get("nickname")) or "",
         avatar_url=avatar,
         signature=_as_text(block.get("signature")),
@@ -796,15 +903,25 @@ def _parse_douyin_user_profile(
         following_count=_as_int(block.get("following_count")),
         total_favorited=_as_int(block.get("total_favorited")),
         aweme_count=_as_int(block.get("aweme_count")),
+        # 请求补位仅供旧资料读回，精确计数须由同一响应证明账号归属。
+        observed_follower_count=_exact_douyin_count(block.get("follower_count"))
+        if response_id
+        and (not fallback_sec_user_id or response_id == fallback_sec_user_id)
+        and (requested_unique_id is None or handle == requested_unique_id)
+        else None,
     )
 
 
-def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
+def _parse_douyin_user_posts(
+    data: Mapping[str, Any], *, sec_user_id: str = ""
+) -> DouyinUserPostPage:
     items: Any = data.get("aweme_list")
     if not isinstance(items, list):
         nested = data.get("data")
         items = nested.get("aweme_list") if isinstance(nested, Mapping) else None
     posts: list[DouyinUserPost] = []
+    interactions: dict[str, dict[str, int]] = {}
+    seen: set[str] = set()
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, Mapping):
             continue
@@ -813,6 +930,20 @@ def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
             continue
         statistics = item.get("statistics")
         stats = statistics if isinstance(statistics, Mapping) else {}
+        author = item.get("author")
+        if (
+            aweme_id not in seen
+            and sec_user_id
+            and isinstance(author, Mapping)
+            and _as_text(author.get("sec_uid")) == sec_user_id
+        ):
+            # 旧评分保留默认零；深度阶段只取同次应答证实的原始计数。
+            interactions[aweme_id] = {
+                name: count
+                for name in ("digg_count", "comment_count", "collect_count", "share_count")
+                if (count := _exact_douyin_count(stats.get(name))) is not None
+            }
+        seen.add(aweme_id)
         video = item.get("video")
         video_block = video if isinstance(video, Mapping) else {}
         duration = _as_optional_int(video_block.get("duration"))
@@ -831,7 +962,9 @@ def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
         )
     max_cursor = _as_optional_int(data.get("max_cursor"))
     has_more = bool(_as_int(data.get("has_more")))
-    return DouyinUserPostPage(posts=posts, max_cursor=max_cursor, has_more=has_more)
+    return DouyinUserPostPage(
+        posts=posts, max_cursor=max_cursor, has_more=has_more, own_interactions=interactions
+    )
 
 
 def _as_optional_rate(value: Any) -> float | None:
@@ -984,6 +1117,8 @@ class ViralSourceClient:
         billing_units: int = 1,
         method: str = "POST",
         query: Mapping[str, Any] | None = None,
+        private_search: bool = False,
+        search_budget: SearchRequestBudget | None = None,
     ) -> dict[str, Any]:
         """按主→备顺序请求；单次失败自动切下一通道，成功立即返回.
 
@@ -993,6 +1128,8 @@ class ViralSourceClient:
         channels = self._candidate_channels()
         last_error: ViralSourceError | None = None
         for index, channel in enumerate(channels):
+            if search_budget is not None and search_budget.remaining <= 0:
+                break
             try:
                 data = self._request_once(
                     transport,
@@ -1002,10 +1139,19 @@ class ViralSourceClient:
                     billing_units=billing_units,
                     method=method,
                     query=query,
+                    private_search=private_search,
+                    search_budget=search_budget,
                 )
             except ViralSourceError as exc:
                 last_error = exc
                 _mark_channel_failed(channel, now=time.monotonic())
+                if diagnosis_requests_budgeted() and not isinstance(
+                    exc, (ViralSourceHttpStatusError, ViralSourcePayloadError)
+                ):
+                    # 未收到确定响应时，换节点也会重复发出同一计费请求。
+                    raise
+                if search_budget is not None and search_budget.remaining <= 0:
+                    break
                 if index + 1 < len(channels):
                     logger.warning(
                         "Viral source %s channel failed (%s), falling back to %s channel",
@@ -1032,6 +1178,8 @@ class ViralSourceClient:
         billing_units: int,
         method: str = "POST",
         query: Mapping[str, Any] | None = None,
+        private_search: bool = False,
+        search_budget: SearchRequestBudget | None = None,
     ) -> dict[str, Any]:
         url = f"{channel.base_url}{path}"
         if query:
@@ -1063,12 +1211,37 @@ class ViralSourceClient:
         with set_api_type(api_type) if api_type else nullcontext():
             for attempt in range(1, max_attempts + 1):
                 try:
-                    with meter_call("viral_data", units=billing_units) as metered_call:
-                        content = transport.request(method.upper(), url, headers=headers, body=body)
-                        metered_call.record_usage()
-                        return _parse_viral_envelope(content)
+                    with (
+                        diagnosis_physical_request(),
+                        meter_call("viral_data", units=billing_units) as metered_call,
+                    ):
+                        with (
+                            search_budget.attempt(channel.name) if search_budget else nullcontext()
+                        ):
+                            if private_search and isinstance(transport, UrllibViralHttpTransport):
+                                content = transport.request(
+                                    method.upper(),
+                                    url,
+                                    headers=headers,
+                                    body=body,
+                                    metadata_only=True,
+                                )
+                            else:
+                                content = transport.request(
+                                    method.upper(), url, headers=headers, body=body
+                                )
+                            metered_call.record_usage()
+                            return _parse_viral_envelope(content, private_search=private_search)
+                except ViralSourcePayloadError as exc:
+                    if private_search:
+                        raise
+                    raise ViralSourceError(str(exc)) from exc
                 except ViralSourceHttpStatusError as exc:
-                    if attempt >= max_attempts or not _is_retryable_status(exc.status):
+                    if (
+                        attempt >= max_attempts
+                        or not _is_retryable_status(exc.status)
+                        or (search_budget is not None and search_budget.remaining <= 0)
+                    ):
                         raise
                     delay = _retry_backoff_delay(attempt, exc.retry_after)
                     logger.warning(
@@ -1107,6 +1280,8 @@ class ViralSourceClient:
         sort_type: str = "1",
         publish_time: str = "7",
         cursor: str | None = None,
+        include_diagnosis_facts: bool = False,
+        search_budget: SearchRequestBudget | None = None,
     ) -> DouyinSearchPage:
         """一次综合搜索 = 一页；翻页传回上一页响应派生的不透明游标."""
         payload: dict[str, Any] = {
@@ -1123,8 +1298,29 @@ class ViralSourceClient:
                 payload["search_id"] = page_state["search_id"]
             if page_state["backtrace"]:
                 payload["backtrace"] = page_state["backtrace"]
-        data = self._request(self._transport, DOUYIN_GENERAL_SEARCH_PATH, payload)
+        data = self._request(
+            self._transport,
+            DOUYIN_GENERAL_SEARCH_PATH,
+            payload,
+            private_search=include_diagnosis_facts,
+            search_budget=search_budget,
+        )
         next_cursor, has_more = _douyin_next_page_state(data)
+        if include_diagnosis_facts:
+            cards = data.get("business_data")
+            if not isinstance(cards, list):
+                raise ViralSourcePayloadError("同行搜索返回的数据结构不可识别。")
+            videos = []
+            invalid = 0
+            for card in cards:
+                if isinstance(card, Mapping) and card.get("type") != 1:
+                    continue
+                video = _douyin_video_from_card(card, category, include_diagnosis_facts=True)
+                if video is None:
+                    invalid += 1
+                else:
+                    videos.append(video)
+            return DouyinSearchPage(videos, next_cursor, has_more, invalid)
         return DouyinSearchPage(
             videos=self._douyin_videos_from_data(data, category),
             cursor=next_cursor,
@@ -1137,15 +1333,7 @@ class ViralSourceClient:
         videos: list[ViralVideo] = []
         if isinstance(cards, list):
             for card in cards:
-                if not isinstance(card, Mapping) or card.get("type") != 1:
-                    continue
-                card_data = card.get("data")
-                if not isinstance(card_data, Mapping):
-                    continue
-                aweme = card_data.get("aweme_info")
-                if not isinstance(aweme, Mapping):
-                    continue
-                normalized = normalize_douyin_aweme(aweme, category)
+                normalized = _douyin_video_from_card(card, category)
                 if normalized and not is_irrelevant_viral_video(normalized.title):
                     videos.append(normalized)
         return videos
@@ -1208,7 +1396,9 @@ class ViralSourceClient:
             method="GET",
             query={"unique_id": identifier},
         )
-        return _parse_douyin_user_profile(data, fallback_sec_user_id="")
+        return _parse_douyin_user_profile(
+            data, fallback_sec_user_id="", requested_unique_id=identifier
+        )
 
     def douyin_user_posts(
         self,
@@ -1236,7 +1426,7 @@ class ViralSourceClient:
                 "sort_type": 0 if sort_type == 0 else 1,
             },
         )
-        return _parse_douyin_user_posts(data)
+        return _parse_douyin_user_posts(data, sec_user_id=identifier)
 
     def douyin_xingtu_kol_id(self, *, sec_user_id: str) -> str | None:
         """sec_uid → 星图达人 ID；未收录星图的账号返回 None（调用方回落 L1）."""
