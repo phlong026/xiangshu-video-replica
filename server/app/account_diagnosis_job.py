@@ -473,6 +473,18 @@ def submit_task(
     pricing = _pricing(conn, owner)
     if pricing is None:
         raise _error(503, "ACCOUNT_DIAGNOSIS_NOT_CONFIGURED", "账号诊断暂未开放，请联系管理员。")
+    from app.account_diagnosis_profile_store import stamp_profile_options
+
+    # 原请求指纹固定重试身份，服务端修订只影响新任务的采集与缓存。
+    effective_options = stamp_profile_options(
+        conn,
+        actor_id=actor_id,
+        wallet_owner_id=owner,
+        platform=platform,
+        request_options=request_options or {},
+    )
+    options_json = _json(effective_options)
+    options_hash = _fingerprint(effective_options)
     canonical = _known_canonical(conn, actor_id=actor_id, owner=owner, target=target)
     cached = _cached_task(
         conn,
@@ -626,6 +638,26 @@ def _set_snapshot(
     )
 
 
+def _own_media_from_phase(status: PhaseStatus, processed: int, checkpoint: object) -> object | None:
+    if not isinstance(checkpoint, dict):
+        return None
+    media = checkpoint.get("ownMediaEvidence")
+    if status == "succeeded":
+        return media
+    if status != "failed" or processed != 0 or not isinstance(media, dict):
+        return None
+    speech = media.get("pendingSpeech")
+    # 没有完成作品的阶段只可提交顶层待核原话，后续仍由报告契约验证整份证明。
+    if (
+        media.get("frameText") == []
+        and isinstance(speech, list)
+        and speech
+        and all(isinstance(entry, dict) and entry.get("placement") == "top" for entry in speech)
+    ):
+        return media
+    return None
+
+
 def _render_report(
     conn: BusinessConnection, payload: ReportPayload, job: BusinessRow, allowed: tuple[str, ...]
 ) -> dict[str, Any]:
@@ -646,6 +678,24 @@ def _render_report(
         or any(type(grant) is not DiagnosisEvidenceGrant for grant in payload.grants)
     ):
         raise ValueError("缺少可信的报告及证据发布材料")
+    own_position = PHASES.index("own_analysis")
+    phase_rows = conn.execute(
+        "SELECT position,status,processed,target,completed_at,"
+        "CASE WHEN position=%s THEN checkpoint END AS own_checkpoint "
+        "FROM account_diagnosis_job_phases WHERE task_id=%s",
+        (own_position, job["id"]),
+    ).fetchall()
+    own_phase = next((row for row in phase_rows if row["position"] == own_position), None)
+    metric_checkpoint = None
+    media_checkpoint = None
+    if own_phase is not None:
+        own_checkpoint = own_phase["own_checkpoint"]
+        if own_phase["status"] == "succeeded" and isinstance(own_checkpoint, dict):
+            metric_checkpoint = own_checkpoint.get("ownMetricEvidence")
+        if own_phase["completed_at"] is not None:
+            media_checkpoint = _own_media_from_phase(
+                own_phase["status"], own_phase["processed"], own_checkpoint
+            )
     serialized = serialize_report_snapshot(
         payload.report,
         report_id=job["report_id"],
@@ -654,6 +704,9 @@ def _render_report(
         canonical_account_id=canonical,
         config_version=job["config_version"],
         grants=payload.grants,
+        own_metric_checkpoint=metric_checkpoint,
+        actor_id=job["actor_id"],
+        own_media_checkpoint=media_checkpoint,
     )
     report = validate_report_document(serialized)
     if (
@@ -664,11 +717,7 @@ def _render_report(
         raise ValueError("报告版本、平台或完整度与任务不一致")
     phases = {
         PHASES[row["position"]]: (row["status"], row["processed"], row["target"])
-        for row in conn.execute(
-            "SELECT position,status,processed,target FROM account_diagnosis_job_phases "
-            "WHERE task_id=%s",
-            (job["id"],),
-        ).fetchall()
+        for row in phase_rows
     }
     validate_report_delivery(report, phases=phases)
     if report.completeness == "complete":
@@ -687,7 +736,9 @@ def publish_basic_report(
         (lease.task_id,),
     ).fetchone()
     if existing is not None:
-        if existing[0] != document:
+        from app.account_diagnosis_contract import validate_report_document
+
+        if validate_report_document(existing[0]).model_dump(mode="json") != document:
             raise ValueError("基础报告已固定")
         return _read_task(conn, lease.task_id)
     _set_snapshot(conn, job=job, report=document, kind="basic")
@@ -1010,6 +1061,14 @@ def record_phase(
         raise ValueError("阶段状态与错误码不一致")
     if old.status == "pending" and status in ("succeeded", "failed"):
         raise ValueError("阶段须开始后才能完成")
+    if (
+        checkpoint is not None
+        and "ownMediaEvidence" in checkpoint
+        and (
+            phase != "own_analysis" or _own_media_from_phase(status, processed, checkpoint) is None
+        )
+    ):
+        raise ValueError("该阶段不能提交自身媒体证明")
     if (
         conn.execute(
             "SELECT 1 FROM account_diagnosis_job_phases WHERE task_id=%s "

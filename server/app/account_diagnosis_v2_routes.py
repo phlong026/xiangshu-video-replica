@@ -15,6 +15,7 @@ from app.account_diagnosis_contract import (
     DiagnosisModel,
     DiagnosisReportDocumentV2,
     DiagnosisStage,
+    own_metric_evidence_refs,
     validate_report_document,
 )
 from app.account_diagnosis_job import (
@@ -169,6 +170,9 @@ class DiagnosisEvidenceResponse(DiagnosisModel):
     reportId: str
     snapshotVersion: Annotated[int, Field(ge=1, strict=True)]
     evidence: DiagnosisEvidence
+    ownPerformanceProvenanceVersion: Literal[1] | None = Field(
+        default=None, description="该条证据参与的自身指标重算契约版本。"
+    )
 
 
 def _task_response(task: DiagnosisTask) -> DiagnosisTaskResponse:
@@ -274,7 +278,9 @@ def submit_account_diagnosis_v2_task(
     response: Response,
     idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
 ) -> DiagnosisTaskSubmissionResponse:
-    profile = payload.profile.model_dump(exclude_none=True) if payload.profile is not None else None
+    profile = (
+        payload.profile.model_dump(exclude_unset=True) if payload.profile is not None else None
+    )
     submission = submit_task(
         conn,
         actor_id=user.id,
@@ -341,11 +347,17 @@ def get_account_diagnosis_v2_evidence(
     if snapshot_version is None or snapshot_version == snapshot.snapshotVersion:
         for evidence in snapshot.report.evidence:
             if evidence.evidenceId == evidence_id:
+                proof = snapshot.report.ownPerformanceProvenance
                 response.headers["Cache-Control"] = "no-store"
                 return DiagnosisEvidenceResponse(
                     reportId=snapshot.reportId,
                     snapshotVersion=snapshot.snapshotVersion,
                     evidence=evidence,
+                    ownPerformanceProvenanceVersion=(
+                        proof.version
+                        if proof is not None and evidence_id in own_metric_evidence_refs(proof)
+                        else None
+                    ),
                 )
     raise HTTPException(
         404,

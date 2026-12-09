@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import timedelta
+from statistics import median
 
 import pytest
 from pydantic import ValidationError
-from test_account_diagnosis_scoring import _snapshot
+from test_account_diagnosis_scoring import _snapshot, _video
 
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
@@ -16,6 +18,7 @@ from app.account_diagnosis_contract import (
     build_basic_report,
     prepare_report_snapshot,
     serialize_report_snapshot,
+    validate_report_document,
 )
 from app.account_diagnosis_scoring import diagnose, report_to_dict
 
@@ -60,6 +63,29 @@ def test_v2_rejects_unbound_or_ambiguous_facts() -> None:
         DiagnosisReportV2(
             dataLevel="L1", completeness="complete", evidence=[_evidence(), _evidence()]
         )
+
+
+def test_frame_text_uses_existing_media_timing_and_references() -> None:
+    frame = _evidence().model_copy(update={"timeMs": 1200, "coveredFields": ("frame",)})
+    text = frame.model_copy(update={"evidenceId": "text-a", "coveredFields": ("frameText",)})
+    report = DiagnosisReportV2(
+        dataLevel="L1",
+        completeness="partial",
+        missingReasons=["OWN_SAMPLE_INSUFFICIENT"],
+        findings=[
+            DiagnosisFinding(
+                text='画面文字："ROOM A7"', kind="observed", evidenceRefs=["frame-a", "text-a"]
+            )
+        ],
+        evidence=[frame, text],
+    )
+    loaded = DiagnosisReportV2.model_validate_json(report.model_dump_json())
+    assert loaded.findings[0].evidenceRefs == [frame.evidenceId, text.evidenceId]
+    assert {(row.source, row.canonicalVideoId, row.timeMs) for row in loaded.evidence} == {
+        ("media", "example-video", 1200)
+    }
+    with pytest.raises(ValidationError, match="时间戳必须归属"):
+        DiagnosisEvidence.model_validate({**text.model_dump(), "source": "authorized"})
 
 
 @pytest.mark.parametrize(
@@ -115,6 +141,358 @@ def basic_document() -> DiagnosisReportDocumentV2:
         config_version="test-v2",
         evidence=[_evidence()],
     )
+
+
+@pytest.fixture
+def own_media_publication():
+    snapshot = _snapshot(videos=tuple(_video(i, 10 * i, days_ago=5) for i in (1, 2)))
+    raw = build_basic_report(
+        snapshot, canonical_account_id="example-account", config_version="test-v2", evidence=[]
+    ).model_dump(mode="json")
+    raw.update(completeness="partial", analysisStage="own_analysis")
+    raw["coverage"]["ownAnalyzed"] = 1
+    captured = raw["account"]["collectedAt"]
+
+    def evidence(ref, work, fields, start, end=None):
+        return {
+            "evidenceId": ref,
+            "platform": "douyin",
+            "canonicalAccountId": "example-account",
+            "canonicalVideoId": work,
+            "source": "media",
+            "capturedAt": captured,
+            "timeMs": start,
+            "endTimeMs": end,
+            "coveredFields": fields,
+        }
+
+    frame = evidence("frame-2", "video-2", ["frame"], 1200)
+    text = evidence("ocr-2", "video-2", ["frameText"], 1200)
+    observation = {
+        "text": '画面文字："ROOM A7"',
+        "kind": "observed",
+        "confidence": "medium",
+        "evidenceRefs": ["frame-2", "ocr-2"],
+    }
+    speech = []
+    for number, placement in ((1, "top"), (2, "work")):
+        transcript = evidence(f"asr-{number}", f"video-{number}", ["transcript"], 0, 2600)
+        audio = evidence(f"audio-{number}", f"video-{number}", ["audio"], 0, 2600)
+        speech.append(
+            {
+                "placement": placement,
+                "originalSha256": str(number) * 64,
+                "transcript": transcript,
+                "audio": audio,
+                "finding": {
+                    "text": '口播声称（内容待核）："住户已经搬入。"',
+                    "kind": "unknown",
+                    "confidence": "low",
+                    "evidenceRefs": [f"asr-{number}", f"audio-{number}"],
+                },
+            }
+        )
+    raw["findings"] = [speech[0]["finding"].copy()]
+    raw["modules"]["ownComparison"] = {
+        "status": "partial",
+        "missingReasons": ["OWN_SAMPLE_INSUFFICIENT"],
+        "data": {
+            "high": [
+                {
+                    "canonicalAccountId": "example-account",
+                    "canonicalVideoId": "video-2",
+                    "evidenceRefs": ["frame-2", "ocr-2"],
+                    "findings": [observation.copy(), speech[1]["finding"].copy()],
+                }
+            ],
+            "low": [],
+        },
+    }
+    raw["evidence"] = [
+        row.copy()
+        for row in (
+            frame,
+            text,
+            *(entry[key] for entry in speech for key in ("audio", "transcript")),
+        )
+    ]
+    checkpoint = {
+        "version": 1,
+        "scope": {
+            "task_id": "task",
+            "report_id": "report",
+            "actor_id": "actor",
+            "owner_id": "wallet",
+            "target_account_id": "example-account",
+            "config_version": "test-v2",
+            "captured_at": captured,
+        },
+        "frameText": [
+            {
+                "originalSha256": "2" * 64,
+                "frameSha256": "4" * 64,
+                "sourceRecordRef": "frame-collection-receipt",
+                "frame": frame,
+                "textEvidence": text,
+                "finding": observation,
+            }
+        ],
+        "pendingSpeech": speech,
+    }
+    return raw, checkpoint
+
+
+def _serialize_own_media(raw, checkpoint):
+    report = validate_report_document(raw)
+    return serialize_report_snapshot(
+        report,
+        report_id="report",
+        task_id="task",
+        actor_id="actor",
+        owner_id="wallet",
+        canonical_account_id="example-account",
+        config_version="test-v2",
+        own_media_checkpoint=checkpoint,
+        grants=[
+            DiagnosisEvidenceGrant("report", "task", "wallet", "example-account", row)
+            for row in report.evidence
+        ],
+    )
+
+
+def test_valid_media_publication_preserves_timed_frame_and_quote(own_media_publication):
+    raw, checkpoint = own_media_publication
+    assert _serialize_own_media(raw, checkpoint) == validate_report_document(raw).model_dump(
+        mode="json"
+    )
+    raw["coverage"]["ownAnalyzed"] = 0
+    raw["modules"]["ownComparison"] = {
+        "status": "unavailable",
+        "missingReasons": ["OWN_SAMPLE_INSUFFICIENT"],
+    }
+    raw["evidence"] = [row for row in raw["evidence"] if row["canonicalVideoId"] == "video-1"]
+    checkpoint["frameText"] = []
+    checkpoint["pendingSpeech"] = checkpoint["pendingSpeech"][:1]
+    published = _serialize_own_media(raw, checkpoint)
+    assert published["coverage"]["ownAnalyzed"] == 0
+    assert published["findings"][0]["kind"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "drop-source-frame",
+        "document-and-grant-time",
+        "pending-other-work",
+        "missing-checkpoint",
+        "wrong-actor",
+        "bad-digest",
+        "quote-promoted",
+        "quote-relabeled",
+    ],
+)
+def test_media_publication_rejects_rebound_evidence_but_saved_json_remains_readable(
+    own_media_publication,
+    case,
+):
+    raw, checkpoint = own_media_publication
+    work = raw["modules"]["ownComparison"]["data"]["high"][0]
+    if case == "drop-source-frame":
+        raw["evidence"] = [row for row in raw["evidence"] if row["evidenceId"] != "frame-2"]
+        work["evidenceRefs"] = ["ocr-2"]
+        work["findings"][0]["evidenceRefs"] = ["ocr-2"]
+    elif case == "document-and-grant-time":
+        text = next(row for row in raw["evidence"] if row["evidenceId"] == "ocr-2")
+        text["timeMs"] = 1201
+    elif case == "pending-other-work":
+        raw["findings"][0]["evidenceRefs"] = ["asr-2", "audio-2"]
+    elif case == "missing-checkpoint":
+        checkpoint = None
+    elif case == "wrong-actor":
+        checkpoint["scope"]["actor_id"] = "other-actor"
+    elif case == "bad-digest":
+        checkpoint["frameText"][0]["frameSha256"] = "invalid"
+    elif case == "quote-promoted":
+        raw["findings"][0]["kind"] = "confirmed"
+    else:
+        raw["findings"][0]["text"] = "已经交付"
+        checkpoint = None
+    # 历史 GET 只验证原公开报告形状，写入另外要求可信阶段依据。
+    assert validate_report_document(raw).schemaVersion == 2
+    with pytest.raises(ValueError):
+        _serialize_own_media(raw, checkpoint)
+
+
+def test_r05_cannot_hide_the_unselected_median_in_both_publication_inputs() -> None:
+    # 与评审反例相同的可解释比率，中位作品从未入选展示。
+    likes_by_video = (32, 9, 11, 17, 20)
+    snapshot = _snapshot(
+        videos=tuple(
+            _video(i, likes, days_ago=4, play_count=100) for i, likes in enumerate(likes_by_video)
+        )
+    )
+    collected_at = snapshot.collected_at.isoformat()
+    report = build_basic_report(
+        snapshot,
+        canonical_account_id="example-account",
+        config_version="test-v2",
+        evidence=[],
+    ).model_dump(mode="json")
+    report.update(completeness="partial", analysisStage="own_analysis")
+    report["coverage"]["ownAnalyzed"] = 1
+    interaction_fields = ("likes", "comments", "favorites", "shares")
+    members, raw = [], []
+    for i, likes in enumerate(likes_by_video):
+        member = {
+            "canonicalVideoId": f"video-{i}",
+            "publishedAt": (snapshot.collected_at - timedelta(days=4)).isoformat(),
+            "metricValue": likes / 100,
+        }
+        for ref, values, play_definition in (
+            (f"interactions:{i}", dict.fromkeys(interaction_fields, 0) | {"likes": likes}, None),
+            (f"play:{i}", {"plays": 100}, "qualified-play"),
+        ):
+            raw.append(
+                {
+                    "evidenceId": ref,
+                    "platform": "douyin",
+                    "canonicalAccountId": "example-account",
+                    "canonicalVideoId": f"video-{i}",
+                    "source": "public" if play_definition is None else "authorized",
+                    "capturedAt": collected_at,
+                    "coveredFields": [
+                        *values,
+                        *([] if play_definition is None else ["playDefinition"]),
+                    ],
+                    "observation": {"values": values, "playDefinition": play_definition},
+                }
+            )
+            member.update({key: {"value": val, "evidenceRef": ref} for key, val in values.items()})
+        members.append(member)
+    raw_refs = [row["evidenceId"] for row in raw]
+    common = {
+        "ruleVersion": "relative-performance-v2",
+        "basis": "interactions_per_play",
+        "playDefinition": "qualified-play",
+        "windowDays": 30,
+        "median": median(likes_by_video) / 100,
+    }
+    output = {
+        "canonicalVideoId": "video-0",
+        "evidenceRef": "derived:0",
+        "selectionMetric": 0.32,
+        "relativeIndex": 0.32 / 0.17,
+    }
+    proof = {
+        **common,
+        "version": 1,
+        "platform": "douyin",
+        "canonicalAccountId": "example-account",
+        "capturedAt": collected_at,
+        "unit": "ratio",
+        "contentForm": "case-showcase",
+        "members": members,
+        "outputs": [output],
+    }
+    report["ownPerformanceProvenance"] = proof
+    report["modules"]["ownComparison"] = {
+        "status": "partial",
+        "missingReasons": ["OWN_MEDIA_INSUFFICIENT"],
+        "data": {
+            "high": [
+                {
+                    "canonicalAccountId": "example-account",
+                    "canonicalVideoId": "video-0",
+                    "evidenceRefs": ["derived:0"],
+                    "metrics": {
+                        key: {
+                            "status": "measured",
+                            "value": output[key],
+                            "metricSource": "authorized",
+                            "evidenceRefs": ["derived:0"],
+                        }
+                        for key in ("selectionMetric", "relativeIndex")
+                    },
+                }
+            ],
+            "low": [],
+            "selection": {
+                **common,
+                "sampleSize": 5,
+                "accountCount": 1,
+                "selectedHigh": ["video-0"],
+                "selectedLow": [],
+                "evidenceRefs": raw_refs,
+            },
+        },
+    }
+    report["evidence"] = [
+        *raw,
+        {
+            "evidenceId": "derived:0",
+            "platform": "douyin",
+            "canonicalAccountId": "example-account",
+            "canonicalVideoId": "video-0",
+            "source": "authorized",
+            "capturedAt": collected_at,
+            "coveredFields": ["selectionMetric", "relativeIndex"],
+            "inputRefs": raw_refs,
+        },
+    ]
+    before_publication = {"provenance": proof, "rawEvidence": raw}
+    document = validate_report_document(report)
+    grants = tuple(
+        DiagnosisEvidenceGrant("report", "task", "wallet", "example-account", row)
+        for row in document.evidence
+    )
+
+    def serialize(attempt, allowances=grants, checkpoint=before_publication):
+        return serialize_report_snapshot(
+            attempt,
+            report_id="report",
+            task_id="task",
+            owner_id="wallet",
+            canonical_account_id="example-account",
+            config_version="test-v2",
+            grants=allowances,
+            own_metric_checkpoint=checkpoint,
+        )
+
+    serialized = serialize(document)
+    assert serialized["ownPerformanceProvenance"]["median"] == 0.17
+    assert serialized["ownPerformanceProvenance"]["members"][3]["comments"]["value"] == 0
+    assert serialized["ownPerformanceProvenance"]["outputs"][0]["relativeIndex"] == pytest.approx(
+        1.8823529411764706
+    )
+    trimmed = document.model_copy(deep=True)
+    deleted = {"interactions:3", "play:3"}
+    trimmed.modules.ownComparison.data.selection.evidenceRefs = [
+        ref for ref in raw_refs if ref not in deleted
+    ]
+    trimmed.evidence = [row for row in document.evidence if row.evidenceId not in deleted]
+    with pytest.raises(ValueError, match="可信作品观测"):
+        serialize(
+            trimmed, tuple(grant for grant in grants if grant.evidence.evidenceId not in deleted)
+        )
+    with pytest.raises(ValueError, match="完整选组"):
+        serialize(document, checkpoint=None)
+    trimmed.ownPerformanceProvenance = None
+    trimmed.evidence = [
+        row.model_copy(update={"observation": None, "inputRefs": ()}) for row in trimmed.evidence
+    ]
+    historical = validate_report_document(
+        trimmed.model_dump(mode="json", exclude={"ownPerformanceProvenance"})
+    )
+    assert historical.ownPerformanceProvenance is None
+    with pytest.raises(ValueError, match="完整选组"):
+        serialize(
+            historical,
+            tuple(
+                DiagnosisEvidenceGrant("report", "task", "wallet", "example-account", row)
+                for row in historical.evidence
+            ),
+            checkpoint=None,
+        )
 
 
 def test_v2_basic_report_preserves_v1_score_and_explains_missing_fields(

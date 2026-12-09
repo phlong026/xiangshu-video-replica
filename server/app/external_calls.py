@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import logging
 import re
 import time
+import zlib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -565,7 +567,12 @@ def prepare_external_call(
     error_message: str | None = None,
     exception_type: str | None = None,
     model: str | None = None,
+    metadata_only: bool = False,
 ) -> PreparedCall:
+    if metadata_only:
+        # 私有诊断不能从日志字段或外部请求标识还原本次查询和响应。
+        url = request_summary = response_headers = response_body = None
+        provider_task_id = error_code = error_message = exception_type = None
     raw_bytes: int | None = None
     body_text: str | None = None
     truncated = False
@@ -610,9 +617,9 @@ def prepare_external_call(
         error_code=error_code,
         error_message=_clean_message(error_message) if error_message else None,
         exception_type=exception_type,
-        model=model or _MODEL.get(),
+        model=None if metadata_only else model or _MODEL.get(),
         context=context,
-        request_id=_request_id(),
+        request_id=f"call_{uuid4().hex[:16]}" if metadata_only else _request_id(),
     )
 
 
@@ -1013,6 +1020,7 @@ def recorded_urlopen(
     read_limit: int | None = None,
     model: str | None = None,
     expected_json: bool = False,
+    metadata_only: bool = False,
 ) -> tuple[bytes, dict[str, str], int]:
     """``urlopen`` 的记录版：返回 (响应体, 响应头, 状态码)，异常与原来一致。
 
@@ -1023,28 +1031,39 @@ def recorded_urlopen(
     不把文件内容写进日志，也不需要调用方声明。
     """
     import io
+    from http.client import IncompleteRead
     from urllib.error import HTTPError, URLError
     from urllib.request import urlopen
 
     open_url = opener or urlopen
     url = request.full_url if hasattr(request, "full_url") else str(request)
     method = request.get_method() if hasattr(request, "get_method") else "GET"
-    summary = summarize_request_body(getattr(request, "data", None))
+    summary = None if metadata_only else summarize_request_body(getattr(request, "data", None))
     timer = CallTimer()
     common = {
         "provider": provider,
         "endpoint": endpoint,
         "method": method,
-        "url": url,
+        "url": None if metadata_only else url,
         "request_summary": summary,
         "model": model,
+        "metadata_only": metadata_only,
     }
+    status: int | None = None
     try:
         with open_url(request, timeout=timeout) as response:
-            body = response.read() if read_limit is None else response.read(read_limit)
-            headers = dict(response.headers.items())
             status = int(getattr(response, "status", 200) or 200)
+            headers = dict(response.headers.items())
+            body = response.read() if read_limit is None else response.read(read_limit)
     except HTTPError as exc:
+        if metadata_only:
+            record_external_call(
+                **common,
+                outcome="PROVIDER_ERROR",
+                http_status=exc.code,
+                latency_ms=timer.elapsed_ms(),
+            )
+            raise
         try:
             # 失败正文需要全文留存，脱敏后按大小转存，不能在传输入口先丢掉尾部。
             error_body = exc.read()
@@ -1078,32 +1097,46 @@ def recorded_urlopen(
             exception_type=type(exc.reason).__name__ if exc.reason else type(exc).__name__,
         )
         raise
-    except OSError as exc:
+    except (OSError, IncompleteRead) as exc:
+        if isinstance(exc, IncompleteRead) and not metadata_only:
+            raise
         record_external_call(
             **common,
             outcome="NETWORK_ERROR",
+            http_status=status if isinstance(exc, IncompleteRead) else None,
             latency_ms=timer.elapsed_ms(),
             error_message=type(exc).__name__,
             exception_type=type(exc).__name__,
         )
         raise
     binary_response = _is_binary_content(headers)
-    failed = not binary_response and _is_business_failure(body, provider=provider)
+    inspected_body = body
     parse_error = False
+    if metadata_only and body.startswith(b"\x1f\x8b"):
+        # 私有调用只用解压结果判断成功或失败，正文继续原样返回业务传输。
+        try:
+            inspected_body = gzip.decompress(body)
+        except (OSError, EOFError, zlib.error):
+            parse_error = True
+    failed = (
+        not binary_response
+        and not parse_error
+        and _is_business_failure(inspected_body, provider=provider)
+    )
     if expected_json and not binary_response:
         try:
-            json.loads(body)
+            json.loads(inspected_body)
         except (ValueError, UnicodeError):
             parse_error = True
     record_external_call(
         **common,
         outcome="PARSE_ERROR" if parse_error else "PROVIDER_ERROR" if failed else "SUCCEEDED",
         http_status=status,
-        response_headers=headers,
-        response_body=body,
+        response_headers=None if metadata_only else headers,
+        response_body=None if metadata_only else body,
         binary_response=binary_response,
         latency_ms=timer.elapsed_ms(),
-        provider_task_id=None if binary_response else provider_task_id_from(body),
+        provider_task_id=None if metadata_only or binary_response else provider_task_id_from(body),
         error_message="服务响应不是有效 JSON" if parse_error else None,
     )
     return body, headers, status

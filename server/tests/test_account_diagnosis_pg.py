@@ -1904,7 +1904,7 @@ def test_v2_does_not_wait_on_v1_long_transaction_pg(client, route_state, monkeyp
         assert not free_quota_claimed(v2, actor)
 
 
-_JOB_REVISION = "20261208T1100_account_diagnosis_jobs"
+_JOB_HEAD = "20261208T1200_diagnosis_profile_corrections"
 _JOB_PRIOR = "20261205T1000_character_left_45_face_view"
 _JOB_OLDER = "20261203T1100_replica_pipeline_list_indexes"
 _JOB_TABLES = {
@@ -1914,15 +1914,18 @@ _JOB_TABLES = {
     "account_diagnosis_job_phases",
     "account_diagnosis_job_requests",
 }
+_JOB_HEAD_TABLES = _JOB_TABLES | {"account_diagnosis_profile_corrections"}
 
 
 def _schema_state(dsn):
     with psycopg.connect(dsn) as raw:
-        revision = raw.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        versions = raw.execute("SELECT version_num FROM alembic_version").fetchall()
+        assert len(versions) == 1
         tables = raw.execute(
-            "SELECT relname FROM pg_class WHERE relname=ANY(%s)", (list(_JOB_TABLES),)
+            "SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename=ANY(%s)",
+            (list(_JOB_HEAD_TABLES),),
         ).fetchall()
-        return revision, {row[0] for row in tables}
+        return versions[0][0], {row[0] for row in tables}
 
 
 def _money_state(dsn, owner):
@@ -2030,7 +2033,8 @@ def test_v2_downgrade_race_migration_locks_before_admission_pg(
     finally:
         command.upgrade(_alembic_config(route_state), "head")
 
-    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    restored = _schema_state(route_state)
+    assert restored == (_JOB_HEAD, _JOB_HEAD_TABLES)
     with _v2_tx(route_state) as conn:
         task = _v2_submit(conn, owner, "raced-admission", max_credits=8 if paid else 0)
         assert task.disposition == "created" and task.task.is_free is not paid
@@ -2040,8 +2044,16 @@ def test_v2_downgrade_race_migration_locks_before_admission_pg(
     if paid:
         assert len(after[2]) == 1 and after[2][0][1:] == ("CANCELLED", 0)
         assert sorted(kind for _, kind in after[3]) == ["RELEASE", "RESERVE"]
+        assert {operation_id for operation_id, _ in after[3]} == {after[2][0][0]}
     else:
         assert after == before
+    with _v2_tx(route_state) as conn:
+        saved = jobs.get_task(conn, actor_id=owner, task_id=task.task.id)
+        assert saved.status == "CANCELED" and saved.billed_credits == 0
+    print(
+        f"DDL_FIRST_RETRY paid={paid} revision={restored[0]} "
+        f"tables={sorted(restored[1])} task={saved.status} closed={after}"
+    )
 
 
 @pytest.mark.parametrize("paid", [False, True], ids=["free", "paid"])
@@ -2099,14 +2111,16 @@ def test_v2_downgrade_race_writer_wins_without_losing_history_pg(
         assert _v2_balance(conn, owner) == ((92, 8) if paid else (100, 0))
         with pytest.raises(DBAPIError) as blocked:
             command.downgrade(_alembic_config(route_state), _JOB_PRIOR)
-        assert blocked.value.orig.sqlstate == "55P03"
+        early_sqlstate = blocked.value.orig.sqlstate
+        assert early_sqlstate == "55P03"
         assert seen_drops == []
     reserved = _money_state(route_state, owner)
-    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    assert reserved[1] == ([("v1-used",)] if paid else [(task.report_id,)])
+    assert _schema_state(route_state) == (_JOB_HEAD, _JOB_HEAD_TABLES)
     with pytest.raises(DBAPIError, match="account diagnosis V2 history must be kept") as history:
         command.downgrade(_alembic_config(route_state), _JOB_PRIOR)
     assert history.value.orig.sqlstate == "P0001"
-    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    assert _schema_state(route_state) == (_JOB_HEAD, _JOB_HEAD_TABLES)
     assert _money_state(route_state, owner) == reserved
     with _v2_tx(route_state) as conn:
         with psycopg.connect(route_state) as observer:
@@ -2115,17 +2129,26 @@ def test_v2_downgrade_race_writer_wins_without_losing_history_pg(
                 (task.id,),
             ).fetchone()
             assert row[0] == "QUEUED"
-            assert (row[1] is not None) is paid
+            operation_id = row[1]
+            assert (operation_id is not None) is paid
+            assert reserved[2] == ([(operation_id, "PENDING", 0)] if paid else [])
         assert jobs.cancel_task(conn, actor_id=owner, task_id=task.id).status == "CANCELED"
     closed = _money_state(route_state, owner)
     assert closed[0] == (100, 0)
     assert closed[1] == ([("v1-used",)] if paid else [])
-    assert [entry[1] for entry in closed[3]] == (["RESERVE", "RELEASE"] if paid else [])
+    assert closed[2] == ([(operation_id, "CANCELLED", 0)] if paid else [])
+    assert closed[3] == ([(operation_id, "RESERVE"), (operation_id, "RELEASE")] if paid else [])
     with pytest.raises(DBAPIError, match="account diagnosis V2 history must be kept"):
         command.downgrade(_alembic_config(route_state), _JOB_OLDER)
-    assert _schema_state(route_state) == (_JOB_REVISION, _JOB_TABLES)
+    preserved = _schema_state(route_state)
+    assert preserved == (_JOB_HEAD, _JOB_HEAD_TABLES)
     assert _money_state(route_state, owner) == closed
+    with _v2_tx(route_state) as conn:
+        saved = jobs.get_task(conn, actor_id=owner, task_id=task.id)
+        assert saved.status == "CANCELED" and saved.billed_credits == 0
     print(
-        f"WRITER_FIRST paid={paid} early_sqlstate=55P03 history_sqlstate=P0001 "
-        f"revision={_JOB_REVISION} reserved={reserved} closed={closed}"
+        f"WRITER_FIRST paid={paid} early_sqlstate={early_sqlstate} "
+        f"history_sqlstate={history.value.orig.sqlstate} locks={sorted(locks & _JOB_TABLES)} "
+        f"revision={preserved[0]} tables={sorted(preserved[1])} task={saved.status} "
+        f"reserved={reserved} closed={closed}"
     )

@@ -118,7 +118,7 @@ REPO_ROOT = SERVER_DIR.parent
 # 发布域三表平台 CHECK 的快手值，计数不变，digest 随约束定义重算。
 # 20261120T1000_account_diagnosis（账号诊断 P0）再追加两张表并种子价目行，
 # counts/表名集/digest 均按上方 HEAD_SCHEMA_COUNTS 注释重算。
-HEAD_REVISION = "20261208T1100_account_diagnosis_jobs"
+HEAD_REVISION = "20261208T1200_diagnosis_profile_corrections"
 
 
 @pytest.mark.pg
@@ -471,16 +471,16 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
 # 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
-    "check_constraints": 437,
-    "columns": 1729,
-    "foreign_keys": 243,
-    "identity_columns": 0,
-    "jsonb_columns": 22,
+    "check_constraints": 440,
+    "columns": 1736,
+    "foreign_keys": 245,
+    "identity_columns": 1,
+    "jsonb_columns": 23,
     "partial_indexes": 57,
-    "primary_keys": 151,
-    "sequences": 8,
-    "tables": 151,
-    "timestamptz_columns": 151,
+    "primary_keys": 152,
+    "sequences": 9,
+    "tables": 152,
+    "timestamptz_columns": 152,
     "triggers": 63,
     "unique_constraints": 51,
 }
@@ -510,6 +510,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "account_diagnosis_job_reports",
     "account_diagnosis_job_requests",
     "account_diagnosis_jobs",
+    "account_diagnosis_profile_corrections",
     "account_diagnosis_reports",
     "activation_code_activations",
     "activation_code_batches",
@@ -765,8 +766,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 重算；表名集与计数完全相同，仅三条平台 CHECK 的定义变化。
 # 2026-11-24 充值最低额与步长列默认值调整后，在隔离 PG16 空库升级至 head 实测。
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
-# 账号诊断 V2 追加任务及关联的四张表。PG16 实测空库与旧头升级的目录一致。
-HEAD_SCHEMA_DIGEST = "13a4880dceb31b421eadbdd27ecbe50d42f23d4d437f323157b101e3d0b1aea0"
+# 账号诊断 V2 追加任务及关联的四张表，M2 再追加画像修订表。PG 16.15 实测空库、
+# M1 和已支持历史起点升级至 M2 的目录一致。
+HEAD_SCHEMA_DIGEST = "de4ed966b40e037a1bd948f6d902de8785df2d2c902bdc2b47952766e411ccad"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
