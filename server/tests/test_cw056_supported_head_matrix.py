@@ -1121,6 +1121,56 @@ def test_customer_production_rejects_sqlite_migration_target() -> None:
     assert "VIDEO_REPLICA_DATABASE_URL" in result.stderr
 
 
+@pytest.mark.pg
+def test_customer_diagnosis_migration_checks_identity_on_ddl_connection() -> None:
+    from psycopg.conninfo import conninfo_to_dict
+
+    from app.account_diagnosis_schema import M1_HEAD
+    from app.diagnosis_database_identity import IDENTITY_SQL, REVISIONS_SQL
+
+    require_pg_or_explicit_skip()
+    first = create_test_database(MATRIX_DATABASE)
+    try:
+        second = create_test_database(FAILSTATE_DATABASE)
+        try:
+            for dsn in (first, second):
+                _upgrade(dsn, M1_HEAD)
+            with psycopg.connect(first) as conn:
+                identity = conn.execute(IDENTITY_SQL).fetchone()[0]
+            # 保持 URL 路径不变，libpq 实际使用 query 指定的另一个库。
+            redirected = (
+                f"{first}{'&' if '?' in first else '?'}dbname={conninfo_to_dict(second)['dbname']}"
+            )
+            paired = [
+                "-x",
+                "diagnosis_m2=guarded-rollout-v3",
+                "-x",
+                f"diagnosis_database_identity={identity}",
+                "upgrade",
+                "head",
+            ]
+            for args, dsn in (
+                (paired, redirected),
+                (["-x", "diagnosis_m2=guarded-rollout-v2", "upgrade", "head"], first),
+            ):
+                denied = _run_alembic_cli(args=args, database_url=dsn, customer_production="true")
+                assert denied.returncode != 0
+                assert "DIAGNOSIS_DATABASE_IDENTITY_MISMATCH" in denied.stderr
+            for dsn in (first, second):
+                with psycopg.connect(dsn) as conn:
+                    assert conn.execute(REVISIONS_SQL).fetchall() == [(M1_HEAD, False)]
+            allowed = _run_alembic_cli(args=paired, database_url=first, customer_production="true")
+            assert allowed.returncode == 0, allowed.stderr
+            with psycopg.connect(first) as conn:
+                assert conn.execute(REVISIONS_SQL).fetchall() == [(HEAD_REVISION, True)]
+            with psycopg.connect(second) as conn:
+                assert conn.execute(REVISIONS_SQL).fetchall() == [(M1_HEAD, False)]
+        finally:
+            drop_test_database(FAILSTATE_DATABASE)
+    finally:
+        drop_test_database(MATRIX_DATABASE)
+
+
 def test_migrate_sh_verifies_head_after_upgrade() -> None:
     """deploy/postgres/migrate.sh 必须在升级后校验 head。 # RED
 

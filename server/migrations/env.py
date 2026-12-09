@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from logging.config import fileConfig
 from pathlib import Path
 
@@ -8,7 +9,8 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool, text
 from sqlalchemy.engine import Connection
 
-from app.account_diagnosis_schema import M1_HEAD, M2_HEAD, M2_PROVENANCE_SQL
+from app.account_diagnosis_schema import M1_HEAD, M2_HEAD
+from app.diagnosis_database_identity import IDENTITY_SQL, REVISIONS_SQL
 
 config = context.config
 
@@ -61,8 +63,8 @@ def _reject_non_postgres_migration_target(url: str) -> None:
     if not _is_customer_production() or _is_postgres_url(url):
         return
     raise RuntimeError(
-        "customer production requires PostgreSQL: the migration target resolved to "
-        f"{url!r}. Set {DATABASE_URL_ENV} to the customer PostgreSQL DSN. The "
+        "customer production requires PostgreSQL: "
+        f"set {DATABASE_URL_ENV} to the customer PostgreSQL DSN. The "
         "alembic.ini SQLite default exists only for the internal/desktop lane and "
         "must never be the customer migration target."
     )
@@ -92,8 +94,7 @@ def resolve_migration_url() -> str:
     """
     env_url = os.environ.get(DATABASE_URL_ENV, "").strip()
     raw_url = env_url or (config.get_main_option("sqlalchemy.url") or "")
-    # Checked on the raw URL, before the driver suffix is rewritten, so the
-    # rejection names exactly what the operator (or the ini default) supplied.
+    # Check the target before rewriting the driver suffix, without logging its URL.
     _reject_non_postgres_migration_target(raw_url)
     return _to_psycopg_url(raw_url)
 
@@ -142,18 +143,31 @@ def widen_postgres_version_table(connection: Connection) -> None:
 def verify_diagnosis_migration_entry(connection: Connection) -> None:
     if connection.dialect.name != "postgresql":
         return
+    customer = _is_customer_production()
+    if customer:
+        # 在执行 DDL 的同一连接上检查身份，独立的版本探针不能代替这个检查。
+        arguments = context.get_x_argument(as_dictionary=True)
+        expected = arguments.get("diagnosis_database_identity", "")
+        if (
+            arguments.get("diagnosis_m2") != "guarded-rollout-v3"
+            or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+", expected)
+            or connection.execute(text(IDENTITY_SQL)).scalar() != expected
+        ):
+            raise RuntimeError(
+                "DIAGNOSIS_DATABASE_IDENTITY_MISMATCH: "
+                "客户诊断迁移缺少当前数据库身份或与配套发布执行器不匹配"
+            )
     revisions = []
-    if connection.execute(text("SELECT to_regclass('alembic_version')")).scalar() is not None:
-        query = text(f"SELECT version_num, {M2_PROVENANCE_SQL} FROM alembic_version")
-        revisions = connection.execute(query).all()
+    version_table = "public.alembic_version" if customer else "alembic_version"
+    if connection.execute(text("SELECT to_regclass(:name)"), {"name": version_table}).scalar():
+        # 非客户迁移测试继续支持自己的 search_path。
+        revisions = connection.execute(
+            text(REVISIONS_SQL if customer else REVISIONS_SQL.replace("public.", ""))
+        ).all()
     if any(version == M2_HEAD and not marked for version, marked in revisions):
         raise RuntimeError("旧预览 T1200 缺少请求来源证明，拒绝升级或降级")
-    if _is_customer_production():
-        # 旧执行器即使构建了新镜像也不会传入配套发布约定。
-        entry = context.get_x_argument(as_dictionary=True).get("diagnosis_m2")
-        supported = revisions in ([(M1_HEAD, False)], [(M2_HEAD, True)])
-        if entry != "guarded-rollout-v2" or not supported:
-            raise RuntimeError("客户诊断迁移须从已验 T1100 或 T1200 使用配套发布执行器")
+    if customer and revisions not in ([(M1_HEAD, False)], [(M2_HEAD, True)]):
+        raise RuntimeError("客户诊断迁移须从已验 T1100 或 T1200 使用配套发布执行器")
 
 
 def run_migrations_offline() -> None:
@@ -183,10 +197,10 @@ def run_migrations_offline() -> None:
     SQLite-target refusal is the more actionable diagnosis and must not be masked
     by this generic offline refusal.
     """
-    url = resolve_migration_url()
+    resolve_migration_url()
     raise RuntimeError(
         "offline mode (alembic upgrade --sql) is not a deliverable upgrade script "
-        f"for this chain (resolved target: {url!r}). Alembic hardcodes the offline "
+        "for this chain. Alembic hardcodes the offline "
         "alembic_version column as VARCHAR(32) while these revision ids exceed it, "
         "and table-reflecting revisions cannot run against a MockConnection, so the "
         "emitted SQL is partial and cannot be applied. Run the online path instead: "
