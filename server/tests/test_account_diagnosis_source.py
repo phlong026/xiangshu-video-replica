@@ -1571,6 +1571,7 @@ def test_user_profile_by_unique_id_hits_the_v2_path() -> None:
     assert profile.nickname == "另一个号"
     # 上游没回 sec_uid 时保留空串，由上层决定是否二次解析。
     assert profile.sec_user_id == ""
+    assert profile.observed_follower_count is None
     assert DOUYIN_USER_PROFILE_BY_UNIQUE_ID_PATH in transport.requests[0]["url"]
     assert "unique_id=abc_123" in transport.requests[0]["url"]
 
@@ -1615,7 +1616,10 @@ def test_empty_profile_is_rejected_before_falling_back_to_the_requested_id(
 
 
 @pytest.mark.parametrize("wrapper", [None, "user", "user_info"])
-def test_zero_statistics_do_not_make_a_profile_empty(wrapper: str | None) -> None:
+@pytest.mark.parametrize("has_identity", [False, True])
+def test_zero_statistics_do_not_make_a_profile_empty(
+    wrapper: str | None, has_identity: bool
+) -> None:
     profile_data = {
         "nickname": "合法新账号",
         "follower_count": 0,
@@ -1623,6 +1627,8 @@ def test_zero_statistics_do_not_make_a_profile_empty(wrapper: str | None) -> Non
         "total_favorited": 0,
         "aweme_count": 0,
     }
+    if has_identity:
+        profile_data["sec_uid"] = SEC_UID
     transport = _GetTransport(profile_data if wrapper is None else {wrapper: profile_data})
     profile = ViralSourceClient(api_key="test-key", transport=transport).douyin_user_profile(
         sec_user_id=SEC_UID
@@ -1630,8 +1636,22 @@ def test_zero_statistics_do_not_make_a_profile_empty(wrapper: str | None) -> Non
     assert profile.sec_user_id == SEC_UID
     assert profile.nickname == "合法新账号"
     assert profile.follower_count == profile.following_count == 0
-    assert profile.observed_follower_count == 0
+    assert profile.observed_follower_count == (0 if has_identity else None)
     assert profile.total_favorited == profile.aweme_count == 0
+
+
+@pytest.mark.parametrize("handle", [None, "different_display_handle", "abc_123"])
+def test_unique_id_profile_uses_exact_followers_only_with_matching_handle(
+    handle: str | None,
+) -> None:
+    transport = _GetTransport(
+        {"user": {"sec_uid": SEC_UID, "unique_id": handle, "follower_count": 3000}}
+    )
+    profile = ViralSourceClient(
+        api_key="test-key", transport=transport
+    ).douyin_user_profile_by_unique_id(unique_id="@abc_123")
+    assert profile.sec_user_id == SEC_UID and profile.follower_count == 3000
+    assert profile.observed_follower_count == (3000 if handle == "abc_123" else None)
 
 
 @pytest.mark.parametrize("raw", [None, True, -1, 10.5, "1.5万", "+123"])

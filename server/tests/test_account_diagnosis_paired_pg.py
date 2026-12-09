@@ -458,15 +458,34 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
 
 
 @pytest.mark.parametrize(
-    ("target_fields", "expected_count", "band"),
+    ("target_fields", "expected_count", "band", "interruption"),
     [
-        ({"follower_count": "5000"}, 5000, "partner"),
-        ({"follower_count": 3000}, 3000, "growth"),
-        ({"follower_count": 0}, 0, "unknown"),
-        ({}, None, "unknown"),
-        ({"follower_count": "1.5万"}, None, "unknown"),
+        ({"follower_count": "5000"}, 5000, "partner", None),
+        ({"follower_count": 3000}, 3000, "growth", "profile"),
+        ({"follower_count": 0}, 0, "unknown", None),
+        ({}, None, "unknown", None),
+        ({"follower_count": "1.5万"}, None, "unknown", None),
+        (
+            {"sec_uid": None, "unique_id": "alternate_display_handle", "follower_count": 3000},
+            None,
+            "unknown",
+            None,
+        ),
+        ({"follower_count": 3000}, None, "unknown", "old-profile"),
+        ({"follower_count": 3000}, 3000, "growth", "snapshot"),
+        ({"follower_count": 3000}, None, "unknown", "old-snapshot"),
     ],
-    ids=("partner-upper", "growth-lower", "actual-zero", "missing", "display-only"),
+    ids=(
+        "partner-upper",
+        "growth-lower",
+        "actual-zero",
+        "missing",
+        "display-only",
+        "requested-id-fallback",
+        "old-profile-checkpoint",
+        "bound-snapshot",
+        "old-snapshot",
+    ),
 )
 def test_paired_uses_only_same_capture_target_followers(
     client,
@@ -478,6 +497,7 @@ def test_paired_uses_only_same_capture_target_followers(
     target_fields,
     expected_count,
     band,
+    interruption,
 ):
     actors = diagnosis_principals
     actors.set_sub_scope(client, ["account_diagnosis"])
@@ -497,29 +517,44 @@ def test_paired_uses_only_same_capture_target_followers(
     assert response.status_code == 202
     task = response.json()
 
-    def run():
+    def run(executor=analysis):
         return run_pg_worker_once(
             worker_id="target-follower-capture",
             storage=storage,
             max_tasks=1,
-            diagnosis_analysis=analysis,
+            diagnosis_analysis=executor,
         )
 
-    if band == "growth":
+    if interruption:
 
         def interrupt(*args, **kwargs):
-            raise RuntimeError("资料收据提交后中断")
+            raise RuntimeError("资料提交后中断")
 
-        with monkeypatch.context() as fault:
-            fault.setattr(basic_worker, "_collect_basic_snapshot", interrupt)
-            assert run() == 1
+        if interruption.endswith("profile"):
+            with monkeypatch.context() as fault:
+                fault.setattr(basic_worker, "_collect_basic_snapshot", interrupt)
+                assert run() == 1
+        else:
+            assert run(interrupt) == 1
         assert not calls
         with psycopg.connect(route_state) as pg:
+            if interruption.startswith("old-"):
+                pg.execute(
+                    "UPDATE account_diagnosis_job_phases SET checkpoint="
+                    "jsonb_set(checkpoint,'{observedFollowerCount}','3000'::jsonb) "
+                    "WHERE task_id=%s AND position=0",
+                    (task["taskId"],),
+                )
             pg.execute(
                 "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
                 "WHERE id=%s",
                 (task["taskId"],),
             )
+
+        def reject_reload(*args, **kwargs):
+            raise AssertionError("已提交资料回执应在换租后复用")
+
+        monkeypatch.setattr(basic_worker, "_load_profile", reject_reload)
     assert run() == 1
     [(count, scope, captured_at, result)] = calls
     assert count == expected_count
@@ -534,7 +569,18 @@ def test_paired_uses_only_same_capture_target_followers(
             (task["taskId"],),
         ).fetchone()[0]
     assert "observed_follower_count" not in receipt
-    assert checkpoint["snapshot"]["observed_follower_count"] == expected_count
+    assert receipt["sec_user_id"] == CANONICAL_ID
+    stored_count = 3000 if interruption == "old-snapshot" else expected_count
+    assert checkpoint["snapshot"]["observed_follower_count"] == stored_count
+    if interruption and interruption.startswith("old-"):
+        assert checkpoint["observedFollowerCount"] == 3000
+    elif expected_count is not None:
+        assert checkpoint["observedFollowerCount"] == {
+            "canonicalAccountId": CANONICAL_ID,
+            "count": expected_count,
+        }
+    else:
+        assert "observedFollowerCount" not in checkpoint
     assert (scope.owner_id, scope.target_account_id, scope.report_id) == (
         actors.sub_id,
         CANONICAL_ID,
@@ -546,6 +592,7 @@ def test_paired_uses_only_same_capture_target_followers(
     path = f"{V2}/reports/{task['reportId']}"
     report = client.get(path, headers=actors.sub_headers).json()["report"]
     assert datetime.fromisoformat(report["account"]["collectedAt"]) == captured_at
+    assert report["legacyScore"]["metrics"]["followers"] == receipt["follower_count"]
     assert report["coverage"]["benchmarkFound"] == len(result.shortlist.accounts) == 2
     assert client.get(path, headers=actors.outsider_headers).status_code == 404
     effects = diagnosis_effects(route_state, actors.wallet_owner_id)
