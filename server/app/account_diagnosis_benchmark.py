@@ -29,6 +29,7 @@ from app.account_diagnosis_relative_metrics import (
     WorkId,
     compare_peer_works,
 )
+from app.billing_meter import DiagnosisRequestBudgetExhausted
 from app.db_portable import BusinessConnection
 from app.viral_content_state import customer_visible_sql
 from app.viral_store import customer_accessible_viral_sql
@@ -408,6 +409,7 @@ def _search_keywords(
     list[SearchAttempt],
     Mapping[str, frozenset[str]],
     frozenset[tuple[str, str]],
+    bool,
 ]:
     works: list[CapturedWork] = []
     attempts: list[SearchAttempt] = []
@@ -417,9 +419,10 @@ def _search_keywords(
     }
     truncated_conflicts: frozenset[tuple[str, str]] = frozenset()
     budget = SearchRequestBudget(config.search_request_limit)
+    task_exhausted = False
     for keyword in plan.keywords:
         capture_remaining = config.search_observation_limit - len(works)
-        if capture_remaining == 0 or budget.remaining == 0:
+        if capture_remaining == 0 or budget.remaining == 0 or task_exhausted:
             skipped_reason = (
                 "search_capture_limit" if capture_remaining == 0 else "search_budget_exhausted"
             )
@@ -433,6 +436,19 @@ def _search_keywords(
                 include_diagnosis_facts=True,
                 search_budget=budget,
             )
+        except DiagnosisRequestBudgetExhausted:
+            task_exhausted = True
+            physical = tuple(budget.attempts[used_before:])
+            attempts.append(
+                SearchAttempt(
+                    keyword,
+                    "failed" if physical else "skipped",
+                    0,
+                    "search_budget_exhausted",
+                    physical_attempts=physical,
+                )
+            )
+            continue
         except (ViralSourceError, TimeoutError) as exc:
             attempts.append(
                 SearchAttempt(
@@ -494,6 +510,7 @@ def _search_keywords(
         attempts,
         {video_id: frozenset(ids) for video_id, ids in authors.items()},
         truncated_conflicts,
+        task_exhausted,
     )
 
 
@@ -560,7 +577,7 @@ def search_benchmark_collection(
     collection: BenchmarkCollection, client: ViralSourceClient
 ) -> BenchmarkCollection:
     """在授权池已读完毕后，用原物理调用上限采集粗筛候选。"""
-    works, attempts, search_accounts, truncated_conflicts = _search_keywords(
+    works, attempts, search_accounts, truncated_conflicts, task_exhausted = _search_keywords(
         client,
         collection.plan,
         collection.config,
@@ -576,6 +593,8 @@ def search_benchmark_collection(
         status, reason = "partial", "search_incomplete"
     else:
         status, reason = "unavailable", "search_requests_failed"
+    if task_exhausted:
+        reason = "search_budget_exhausted"
     return replace(
         collection,
         works=(*works, *collection.works),

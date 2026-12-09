@@ -34,10 +34,12 @@ from http.client import IncompleteRead
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 
+from app.billing_meter import diagnosis_physical_request, diagnosis_requests_budgeted
 from app.db_portable import BusinessConnection
 from app.external_calls import endpoint_from_url, recorded_urlopen
+from app.external_calls import single_request_urlopen as _diagnosis_urlopen
 from app.settings import SettingsRepository, SettingsUnavailableError
 
 TIKHUB_BASE_URL = "https://api.tikhub.io"
@@ -240,7 +242,9 @@ class UrllibViralHttpTransport(ViralHttpTransport):
                 timeout=self.timeout_seconds,
                 provider="tikhub",
                 endpoint=endpoint_from_url(url),
-                opener=_diagnosis_urlopen if metadata_only else urlopen,
+                opener=_diagnosis_urlopen
+                if metadata_only or diagnosis_requests_budgeted()
+                else urlopen,
                 metadata_only=metadata_only,
             )
             return response_body
@@ -264,16 +268,6 @@ class UrllibViralHttpTransport(ViralHttpTransport):
             if metadata_only and isinstance(reason, TimeoutError):
                 raise ViralSourceTimeout("同行搜索超时。") from exc
             raise ViralSourceError("爆款数据源网络异常，请稍后重试") from exc
-
-
-class _NoSearchRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        # urllib 内部重定向会绕过每次物理调用的诊断额度和计量。
-        return None
-
-
-def _diagnosis_urlopen(request: Request, *, timeout: float) -> Any:
-    return build_opener(_NoSearchRedirect()).open(request, timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -1151,6 +1145,11 @@ class ViralSourceClient:
             except ViralSourceError as exc:
                 last_error = exc
                 _mark_channel_failed(channel, now=time.monotonic())
+                if diagnosis_requests_budgeted() and not isinstance(
+                    exc, (ViralSourceHttpStatusError, ViralSourcePayloadError)
+                ):
+                    # 未收到确定响应时，换节点也会重复发出同一计费请求。
+                    raise
                 if search_budget is not None and search_budget.remaining <= 0:
                     break
                 if index + 1 < len(channels):
@@ -1212,7 +1211,10 @@ class ViralSourceClient:
         with set_api_type(api_type) if api_type else nullcontext():
             for attempt in range(1, max_attempts + 1):
                 try:
-                    with meter_call("viral_data", units=billing_units) as metered_call:
+                    with (
+                        diagnosis_physical_request(),
+                        meter_call("viral_data", units=billing_units) as metered_call,
+                    ):
                         with (
                             search_budget.attempt(channel.name) if search_budget else nullcontext()
                         ):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from itertools import chain
@@ -106,6 +106,7 @@ class _OwnAnalysisRecovery(DiagnosisModel):
     pending_findings: list[DiagnosisFinding] = Field(default_factory=list)
     content_evaluation: DiagnosisModule[list[DiagnosisContentEvaluation]] | None = None
     rubric_version: str | None = None
+    media_versions: dict[str, str] = Field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -700,7 +701,7 @@ def _recover_own_publication(
     checkpoint: dict[str, Any] | None,
     scope: EvidenceScope,
     lease: DiagnosisLease,
-) -> DiagnosisReportPublication:
+) -> tuple[DiagnosisReportPublication, dict[str, str]]:
     if not isinstance(checkpoint, dict):
         raise ValueError("自身分析缺少可恢复的阶段材料")
     saved = _OwnAnalysisRecovery.model_validate(checkpoint.get("ownAnalysisRecovery"))
@@ -752,7 +753,7 @@ def _recover_own_publication(
         ownPerformanceProvenance=proof,
         missingReasons=[*saved.comparison.missingReasons, _RECOVERY_LATER_STAGES_MISSING],
     )
-    return _paired_publication(report, base, grants, proof)
+    return _paired_publication(report, base, grants, proof), saved.media_versions
 
 
 @dataclass(frozen=True)
@@ -760,20 +761,23 @@ class PairedDiagnosis:
     storage: StorageAdapter
     collect: CollectPairingInputs
     external_search_allowed: bool = False
-    authorize_own: Callable[[BusinessConnection, set[WorkId]], None] | None = None
+    authorize_own: Callable[[BusinessConnection, Mapping[WorkId, str]], None] | None = None
     resume_own: bool = False
     search_benchmark: Callable[[BenchmarkCollection], BenchmarkCollection] | None = None
 
     def _verify_own(
-        self, conn: BusinessConnection, publication: DiagnosisReportPublication
+        self,
+        conn: BusinessConnection,
+        evidence: Iterable[DiagnosisEvidence],
+        versions: Mapping[str, str],
     ) -> None:
         if self.authorize_own is not None:
             self.authorize_own(
                 conn,
                 {
-                    _evidence_id(row.evidence)
-                    for row in publication.grants
-                    if row.evidence.source == "media" and row.evidence.canonicalVideoId
+                    _evidence_id(row): versions.get(row.canonicalVideoId, "")
+                    for row in evidence
+                    if row.source == "media" and row.canonicalVideoId
                 },
             )
 
@@ -799,10 +803,10 @@ class PairedDiagnosis:
                             snapshot=snapshot,
                             corrections=collect_task_profile_corrections(conn, lease=lease),
                         ).publication
-                        publication = _recover_own_publication(
+                        publication, versions = _recover_own_publication(
                             base, phase, checkpoint, scope, lease
                         )
-                        self._verify_own(conn, publication)
+                        self._verify_own(conn, publication.report.evidence, versions)
                         finish_task(
                             conn,
                             lease=lease,
@@ -928,6 +932,11 @@ class PairedDiagnosis:
             pending_findings=pending_findings,
             content_evaluation=content_evaluation,
             rubric_version=RUBRIC_VERSION if content_evaluation is not None else None,
+            media_versions={
+                work.canonical_video_id: asset.source_version
+                for work, asset in inputs.media.items()
+                if self.authorize_own is not None
+            },
         )
         checkpoint = {
             "ownAnalysisRecovery": recovery.model_dump(
@@ -938,6 +947,7 @@ class PairedDiagnosis:
                         ("pending_findings", pending_findings),
                         ("content_evaluation", content_evaluation),
                         ("rubric_version", recovery.rubric_version),
+                        ("media_versions", recovery.media_versions),
                     )
                     if not value
                 },
@@ -948,14 +958,26 @@ class PairedDiagnosis:
                 "provenance": proof.model_dump(mode="json"),
                 "rawEvidence": [row.contract_record() for row in raw_evidence],
             }
+        checkpoint_sources: list[DiagnosisEvidence] = []
         if media_checkpoint is not None:
             checkpoint["ownMediaEvidence"] = media_checkpoint.model_dump(mode="json")
+            checkpoint_sources.extend(entry.frame for entry in media_checkpoint.frameText)
+            checkpoint_sources.extend(entry.audio for entry in media_checkpoint.pendingSpeech)
         processed = own.phase[1]
         # 可信采集阶段单独提交，发布时才能独立核对已经固定的选组依据。
         phase_status: Literal["succeeded", "failed", "skipped"] = (
             "succeeded" if processed else "failed" if own.results else "skipped"
         )
         with connection() as conn:
+            try:
+                self._verify_own(
+                    conn, chain(recovery.evidence, checkpoint_sources), recovery.media_versions
+                )
+            except ValueError:
+                finish_task(
+                    conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING
+                )
+                return
             record_phase(
                 conn,
                 lease=lease,
@@ -1093,7 +1115,7 @@ class PairedDiagnosis:
         publication = _paired_publication(report, basic, grants, proof)
         with connection() as conn:
             try:
-                self._verify_own(conn, publication)
+                self._verify_own(conn, publication.report.evidence, recovery.media_versions)
             except ValueError:
                 finish_task(
                     conn, lease=lease, status="PARTIAL", error_code=_RECOVERY_EVIDENCE_MISSING

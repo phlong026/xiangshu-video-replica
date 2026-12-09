@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -37,13 +37,14 @@ from app.account_diagnosis_job import (
     complete_external_operation,
     finish_task,
     heartbeat_task,
+    lock_lease,
     publish_basic_report,
     record_phase,
 )
 from app.account_diagnosis_profile_publication import prepare_profile_publication
 from app.account_diagnosis_profile_store import collect_task_profile_corrections
 from app.account_diagnosis_scoring import DiagnosisSnapshot
-from app.billing_meter import diagnosis_billing_context
+from app.billing_meter import DiagnosisRequestBudgetExhausted, diagnosis_billing_context
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context
 from app.sub_account_permissions import enforce_sub_account_feature
@@ -54,6 +55,8 @@ from app.viral_tikhub import (
     DouyinXingtuVideoMetrics,
     ViralSourceClient,
     ViralSourceError,
+    ViralSourceHttpStatusError,
+    ViralSourcePayloadError,
     ViralSourceUnavailable,
     account_diagnosis_client_from_settings,
 )
@@ -67,6 +70,7 @@ _SNAPSHOT = TypeAdapter(DiagnosisSnapshot)
 _SOURCE_FAILED = "ACCOUNT_DIAGNOSIS_SOURCE_FAILED"
 _UNCERTAIN = "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
 _DEEP_PENDING = "ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE"
+_BUDGET = "ACCOUNT_DIAGNOSIS_BUDGET_EXHAUSTED"
 
 
 def _observed_follower_count(checkpoint: dict[str, Any], canonical_account_id: str) -> int | None:
@@ -88,6 +92,65 @@ class _SnapshotFailed(RuntimeError):
         self.retryable = retryable
 
 
+def _request_slots(
+    connection: Connection, lease: DiagnosisLease, phase: str, operation_key: str
+) -> Callable[[], AbstractContextManager[None]]:
+    ordinal = 0
+
+    @contextmanager
+    def reserve() -> Iterator[None]:
+        nonlocal ordinal
+        ordinal += 1
+        if ordinal == 1:
+            # 逻辑收据已为第一个请求留额，出网前再确认租约。
+            with connection() as conn:
+                lock_lease(conn, lease)
+            yield
+            return
+        try:
+            with connection() as conn:
+                slot = begin_external_operation(
+                    conn, lease=lease, phase=phase, sample_key=f"wire:{operation_key}:{ordinal}"
+                )
+                if slot.status != "new":
+                    raise _SnapshotFailed(_UNCERTAIN)
+                conn.execute(
+                    "UPDATE account_diagnosis_job_calls SET audit_ref=%s WHERE operation_key=%s",
+                    (operation_key, slot.key),
+                )
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict) and exc.detail.get("code") == _BUDGET:
+                raise DiagnosisRequestBudgetExhausted from exc
+            raise
+        try:
+            yield
+        except (ViralSourceHttpStatusError, ViralSourcePayloadError):
+            with connection() as conn:
+                complete_external_operation(
+                    conn, lease=lease, key=slot.key, status="failed", audit_ref=operation_key
+                )
+            raise
+        except (ViralSourceError, TimeoutError, OSError):
+            with connection() as conn:
+                complete_external_operation(
+                    conn, lease=lease, key=slot.key, status="uncertain", audit_ref=operation_key
+                )
+            raise
+        else:
+            # 成功内容由原逻辑收据保存，附属收据只记物理请求和对账关系。
+            with connection() as conn:
+                complete_external_operation(
+                    conn,
+                    lease=lease,
+                    key=slot.key,
+                    status="succeeded",
+                    result={},
+                    audit_ref=operation_key,
+                )
+
+    return reserve
+
+
 def _external_snapshot_call(
     connection: Connection,
     lease: DiagnosisLease,
@@ -96,15 +159,30 @@ def _external_snapshot_call(
 ) -> dict[str, Any]:
     with connection() as conn:
         heartbeat_task(conn, lease=lease)
-        call = begin_external_operation(conn, lease=lease, phase="snapshot", sample_key=sample_key)
+        try:
+            call = begin_external_operation(
+                conn, lease=lease, phase="snapshot", sample_key=sample_key
+            )
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict) and exc.detail.get("code") == _BUDGET:
+                raise _SnapshotFailed(_BUDGET) from exc
+            raise
     if call.status == "succeeded" and call.result is not None:
         return call.result
     if call.status != "new":
         raise _SnapshotFailed(_SOURCE_FAILED if call.status == "failed" else _UNCERTAIN)
     try:
         with external_call_context("account_diagnosis_v2", lease.task_id):
-            with diagnosis_billing_context(call.key):
+            with diagnosis_billing_context(
+                call.key, request=_request_slots(connection, lease, "snapshot", call.key)
+            ):
                 result = fetch()
+    except DiagnosisRequestBudgetExhausted as exc:
+        with connection() as conn:
+            complete_external_operation(
+                conn, lease=lease, key=call.key, status="failed", audit_ref=call.key
+            )
+        raise _SnapshotFailed(_BUDGET) from exc
     except HTTPException as exc:
         with connection() as conn:
             complete_external_operation(

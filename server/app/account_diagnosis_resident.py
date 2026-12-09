@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, TypeAdapter
 
 from app.account_diagnosis import POSTS_MAX_PAGES, SERVICE
-from app.account_diagnosis_basic_worker import Connection, _SnapshotFailed
+from app.account_diagnosis_basic_worker import Connection, _request_slots, _SnapshotFailed
 from app.account_diagnosis_benchmark import BenchmarkCollection, search_benchmark_collection
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
@@ -43,7 +43,7 @@ from app.account_diagnosis_relative_metrics import EXTENDED_DAYS, RelativeWork, 
 from app.account_diagnosis_scoring import DiagnosisSnapshot
 from app.analysis import AnalysisProviderFailed, ApilioGemini, UrllibApilioChatTransport
 from app.analysis_routes import get_video_analysis_provider
-from app.billing_meter import diagnosis_billing_context
+from app.billing_meter import DiagnosisRequestBudgetExhausted, diagnosis_billing_context
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context, external_call_model
 from app.first_frames import _chat_image_item
@@ -75,8 +75,10 @@ class _VisualFormat(BaseModel):
     format: Literal["case_showcase", "floor_plan_walkthrough", "before_after", "unknown"]
 
 
-def _verify_actor(conn: BusinessConnection, lease: DiagnosisLease) -> None:
-    active = conn.execute("SELECT is_active FROM users WHERE id=%s", (lease.actor_id,)).fetchone()
+def _verify_actor(conn: BusinessConnection, lease: DiagnosisLease, *, lock: bool = False) -> None:
+    sql = "SELECT is_active FROM users WHERE id=%s"
+    # 普通子账号授权编辑锁同一个 users 行，包含原权限行不存在的情况。
+    active = conn.execute(sql + (" FOR SHARE" if lock else ""), (lease.actor_id,)).fetchone()
     if (
         not active
         or not active[0]
@@ -89,10 +91,37 @@ def _verify_actor(conn: BusinessConnection, lease: DiagnosisLease) -> None:
         raise ValueError("诊断发起者权限已变化") from exc
 
 
-def _visible(conn: BusinessConnection, actor: str, work: WorkId) -> bool:
+def _visible(conn: BusinessConnection, actor: str, work: WorkId, *, lock: bool = False) -> bool:
     return is_customer_visible_viral_video(
-        conn, platform=work.platform, video_id=work.canonical_video_id, user_id=actor
+        conn,
+        platform=work.platform,
+        video_id=work.canonical_video_id,
+        user_id=actor,
+        lock_video=lock,
     )
+
+
+def _lock_authorized_media(
+    conn: BusinessConnection, lease: DiagnosisLease, versions: Mapping[WorkId, str]
+) -> None:
+    _verify_actor(conn, lease, lock=True)
+    if versions:
+        # 下架、恢复及运营发布独占同一锁。即使 visibility 尚无记录，也能排定提交先后。
+        conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", (202609260001,))
+    for work, expected in sorted(versions.items(), key=lambda item: item[0].canonical_video_id):
+        source = conn.execute(
+            "SELECT storage_uri FROM viral_media_preparations "
+            "WHERE platform=%s AND video_id=%s AND media_kind='video' "
+            "AND status='SUCCEEDED' FOR SHARE",
+            (work.platform, work.canonical_video_id),
+        ).fetchone()
+        if (
+            not source
+            or not source[0]
+            or hashlib.sha256(source[0].encode()).hexdigest() != expected
+            or not _visible(conn, lease.actor_id, work, lock=True)
+        ):
+            raise ValueError("诊断作品授权或原件版本已变化")
 
 
 def _external_receipt(
@@ -103,15 +132,20 @@ def _external_receipt(
     request: Callable[[], dict[str, Any]],
     *,
     phase: Literal["own_analysis", "benchmark"] = "own_analysis",
+    media_version: str = "",
 ) -> dict[str, Any] | None:
     with connection() as conn:
+        if work is not None:
+            try:
+                _lock_authorized_media(conn, lease, {work: media_version})
+            except ValueError:
+                return None
+        else:
+            try:
+                _verify_actor(conn, lease)
+            except ValueError as exc:
+                raise _SnapshotFailed(_ACCESS) from exc
         heartbeat_task(conn, lease=lease, lease_seconds=180)
-        try:
-            _verify_actor(conn, lease)
-        except ValueError as exc:
-            raise _SnapshotFailed(_ACCESS) from exc
-        if work is not None and not _visible(conn, lease.actor_id, work):
-            return None
         if phase == "benchmark":
             state, _ = checkpoint_for(conn, lease=lease, phase=phase)
             if state.status == "pending":
@@ -123,7 +157,12 @@ def _external_receipt(
                 raise _SnapshotFailed(_BUDGET) from exc
             raise
     if call.status == "succeeded":
-        return call.result
+        if work is None:
+            return call.result
+        if call.result is None or call.result.get("mediaVersion") != media_version:
+            # 历史成功收据无法证明原件版本时，不恢复观察，也不重发原调用。
+            return None
+        return {key: value for key, value in call.result.items() if key != "mediaVersion"}
     if call.status == "failed":
         return None
     if call.status != "new":
@@ -131,7 +170,9 @@ def _external_receipt(
     try:
         with (
             external_call_context("account_diagnosis_v2", lease.task_id),
-            diagnosis_billing_context(call.key),
+            diagnosis_billing_context(
+                call.key, request=_request_slots(connection, lease, phase, call.key)
+            ),
         ):
             result = request()
     except (AnalysisProviderFailed, TimeoutError, OSError) as exc:
@@ -140,6 +181,12 @@ def _external_receipt(
                 conn, lease=lease, key=call.key, status="uncertain", audit_ref=call.key
             )
         raise _SnapshotFailed(_UNCERTAIN) from exc
+    except DiagnosisRequestBudgetExhausted as exc:
+        with connection() as conn:
+            complete_external_operation(
+                conn, lease=lease, key=call.key, status="failed", audit_ref=call.key
+            )
+        raise _SnapshotFailed(_BUDGET) from exc
     except ValueError:
         with connection() as conn:
             complete_external_operation(
@@ -147,8 +194,21 @@ def _external_receipt(
             )
         return None
     with connection() as conn:
+        if work is not None:
+            try:
+                _lock_authorized_media(conn, lease, {work: media_version})
+            except ValueError:
+                complete_external_operation(
+                    conn, lease=lease, key=call.key, status="failed", audit_ref=call.key
+                )
+                return None
         complete_external_operation(
-            conn, lease=lease, key=call.key, status="succeeded", result=result, audit_ref=call.key
+            conn,
+            lease=lease,
+            key=call.key,
+            status="succeeded",
+            result={**result, "mediaVersion": media_version} if work is not None else result,
+            audit_ref=call.key,
         )
     return result
 
@@ -254,6 +314,10 @@ def _capture_inputs(
             break
         with connection() as conn:
             heartbeat_task(conn, lease=lease, lease_seconds=180)
+            try:
+                _verify_actor(conn, lease)
+            except ValueError as exc:
+                raise _SnapshotFailed(_ACCESS) from exc
             if not _visible(conn, lease.actor_id, work_id):
                 continue
         try:
@@ -293,6 +357,7 @@ def _capture_inputs(
             work_id,
             _sample_key("format", [frame.evidence_id]),
             lambda: _detect_format(provider, image),
+            media_version=asset.source_version,
         )
         if result is None or result["format"] == "unknown":
             continue
@@ -350,7 +415,10 @@ def _capture_inputs(
 
         kind = "review" if request.review else "observe"
         key = _sample_key(kind, [request.route, *(row.evidence_id for row in request.evidence)])
-        return _external_receipt(connection, lease, request.evidence[0].work_id, key, select)
+        work = request.evidence[0].work_id
+        return _external_receipt(
+            connection, lease, work, key, select, media_version=media[work].source_version
+        )
 
     return PairingInputs(
         works=tuple(works), grants=tuple(grants), profiles=profiles, media=media, model=observe
@@ -362,6 +430,13 @@ def _capture_benchmarks(
 ) -> BenchmarkCollection:
     if account_diagnosis_disabled() or not collection.plan.keywords:
         return collection
+    if not (collection.config.search_request_limit and collection.config.search_observation_limit):
+        reason = (
+            "search_capture_limit"
+            if collection.config.search_request_limit
+            else "search_budget_exhausted"
+        )
+        return replace(collection, search_status="disabled", search_reason=reason)
     with connection() as conn:
         try:
             client = account_diagnosis_client_from_settings(conn)
@@ -371,18 +446,25 @@ def _capture_benchmarks(
                 search_status="unavailable",
                 search_reason="source_configuration_unavailable",
             )
-    result = _external_receipt(
-        connection,
-        lease,
-        None,
-        "coarse-search-v1",
-        lambda: {
-            "collection": _BENCHMARK.dump_python(
-                search_benchmark_collection(collection, client), mode="json"
-            )
-        },
-        phase="benchmark",
-    )
+    try:
+        result = _external_receipt(
+            connection,
+            lease,
+            None,
+            "coarse-search-v1",
+            lambda: {
+                "collection": _BENCHMARK.dump_python(
+                    search_benchmark_collection(collection, client), mode="json"
+                )
+            },
+            phase="benchmark",
+        )
+    except _SnapshotFailed as exc:
+        if exc.code != _BUDGET:
+            raise
+        return replace(
+            collection, search_status="unavailable", search_reason="search_budget_exhausted"
+        )
     return _BENCHMARK.validate_python(result["collection"]) if result is not None else collection
 
 
@@ -395,17 +477,12 @@ def resident_diagnosis(
         report: DiagnosisReportPublication,
         snapshot: DiagnosisSnapshot,
     ) -> None:
-        def authorize(conn: BusinessConnection, works: set[WorkId]) -> None:
-            _verify_actor(conn, lease)
-            if any(not _visible(conn, lease.actor_id, work) for work in works):
-                raise ValueError("诊断作品授权已变化")
-
         PairedDiagnosis(
             storage,
             collect=lambda scope, _actor, _as_of: _capture_inputs(
                 connection, lease, scope, snapshot, storage
             ),
-            authorize_own=authorize,
+            authorize_own=lambda conn, versions: _lock_authorized_media(conn, lease, versions),
             resume_own=True,
             search_benchmark=lambda collection: _capture_benchmarks(connection, lease, collection),
         )(connection, lease, report, snapshot)
