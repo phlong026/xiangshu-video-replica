@@ -3,19 +3,26 @@
 # pytest fixtures are imported by parameter name.
 # ruff: noqa: F401, F811
 import hashlib
+import json
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Barrier, Event, Lock
+from time import monotonic, sleep
+from uuid import uuid4
 
 import psycopg
 import pytest
 from account_diagnosis_v2_fixtures import diagnosis_effects, diagnosis_principals
+from cryptography.fernet import Fernet
+from pg_test_kit import password_admin_session
 from psycopg.types.json import Jsonb
 from test_account_diagnosis_media_analysis import _ffmpeg, _model, storage, videos
 from test_account_diagnosis_pg import _FakeClient
 from test_account_diagnosis_report_writes_pg import _acquire, _mark_stage, _report_and_grants
-from test_account_diagnosis_source import _BENCHMARK_PEERS, _GetTransport, _search_card
+from test_account_diagnosis_source import _BENCHMARK_PEERS, _GetTransport, _pool_work, _search_card
 from test_account_diagnosis_v2_pg import (
     ACCOUNT_LINK,
     CANONICAL_ID,
@@ -25,40 +32,612 @@ from test_account_diagnosis_v2_pg import (
     registration_dsn,
     route_state,
 )
+from test_admin_session_routes import _managed_video_source
 from test_customer_registration import client as registration_client
 
+from app import account_diagnosis_basic_worker as basic_worker
 from app import account_diagnosis_contract as contract
+from app import account_diagnosis_job as diagnosis_job
 from app import account_diagnosis_paired_worker as paired
+from app import admin_runtime_routes, generation_worker, viral_tikhub
+from app.account_diagnosis_benchmark import BenchmarkConfig
 from app.account_diagnosis_contract import (
     DiagnosisEvidence,
     DiagnosisEvidenceGrant,
     prepare_report_snapshot,
 )
 from app.account_diagnosis_job import PHASES, bind_canonical_account, finish_task
+from app.account_diagnosis_knowledge import RUBRIC_VERSION
 from app.account_diagnosis_media import video_input
 from app.account_diagnosis_media_analysis import AuthorizedMedia, analyze_work
 from app.account_diagnosis_profile import ProfileWork, WorkFormat, WorkObservation
 from app.account_diagnosis_profile_publication import CollectedSegment
 from app.account_diagnosis_relative_metrics import RULE_VERSION, RelativeWork, WorkId
+from app.admin_auth_routes import ADMIN_CSRF_HEADER
+from app.analysis import UrllibApilioChatTransport
 from app.asr import TranscriptResult
 from app.db_portable import BusinessConnection
 from app.generation_worker import run_pg_worker_once
 from app.media_tools import resolve_media_binary
-from app.viral_tikhub import DouyinUserPost, DouyinUserPostPage, ViralSourceClient
+from app.settings import SettingsRepository
+from app.storage import FakeStorageAdapter
+from app.viral_media_preparation import ViralMediaPreparation
+from app.viral_tikhub import (
+    DOUYIN_GENERAL_SEARCH_PATH,
+    DOUYIN_USER_POSTS_PATH,
+    DOUYIN_USER_PROFILE_PATH,
+    DouyinUserPost,
+    DouyinUserPostPage,
+    UrllibViralHttpTransport,
+    ViralSourceClient,
+    ViralSourceHttpStatusError,
+)
 
 pytestmark = pytest.mark.pg
 
 
-def _prepare_fixture(mode, storage, videos, monkeypatch):
+def _waiting_for_visibility(dsn, mode):
+    deadline = monotonic() + 5
+    with psycopg.connect(dsn) as raw:
+        while monotonic() < deadline:
+            if raw.execute(
+                "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND mode=%s "
+                "AND classid=(202609260001::bigint >> 32)::oid "
+                "AND objid=(202609260001::bigint & 4294967295)::oid AND objsubid=1",
+                (mode,),
+            ).fetchone():
+                return True
+            sleep(0.01)
+    return False
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "serial",
+        "concurrent",
+        "unauthorized",
+        "unconfigured",
+        "budget",
+        "resume",
+        "uncertain",
+        "coarse",
+        "coarse_task_limit",
+        "coarse_retry_limit",
+        "coarse_stage_limit",
+        "coarse_uncertain",
+        "hide_first",
+        "publish_first",
+        "receipt_revoked",
+        "checkpoint_revoked",
+        "checkpoint_resumed",
+        "legacy_checkpoint",
+        "actor_revoked",
+        "version_changed",
+    ],
+)
+def test_resident_m2_round_uses_normal_http_receipts_and_asset_permission(
+    client, route_state, diagnosis_principals, monkeypatch, videos, mode
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    coarse = mode.startswith("coarse")
+    competing = mode in {"concurrent", "coarse_task_limit"}
+    uses_hide = mode in {"hide_first", "publish_first", "receipt_revoked", "checkpoint_revoked"}
+    media_owner = actors.wallet_owner_id if mode == "unauthorized" else actors.sub_id
+    seed = uuid4().int % 10**12
+    ids = [str(seed * 10 + index) for index in range(6)]
+    authored_at = int((datetime.now(UTC) - timedelta(days=7)).timestamp())
+    source_calls = []
+    model_calls = []
+    search_calls = []
+    shortlists = []
+    contenders = set()
+    storage = FakeStorageAdapter(provider="fake", bucket="resident")
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", Fernet.generate_key().decode())
+    with psycopg.connect(route_state) as raw:
+        raw.execute("DELETE FROM provider_settings WHERE provider IN ('apilio','tikhub')")
+        settings = SettingsRepository(BusinessConnection.postgres(raw))
+        if mode != "unconfigured":
+            settings.save_provider_config(
+                "apilio",
+                {"api_key": "synthetic-resident-test"},
+                actor_user_id=actors.wallet_owner_id,
+            )
+        if coarse:
+            settings.save_provider_config(
+                "tikhub", {"api_key": "synthetic-source-test"}, actor_user_id=actors.wallet_owner_id
+            )
+        for video_id in ids:
+            _pool_work(raw, video_id, owner=media_owner)
+            if uses_hide:
+                _managed_video_source(raw, video_id)
+        if uses_hide:
+            raw.execute(
+                "INSERT INTO users(id,username,display_name,role) "
+                "VALUES ('diag-media-admin','diag-media-admin','测试管理员','admin')"
+            )
+    if uses_hide:
+        admin_session = password_admin_session(client, "diag-media-admin")
+        assert admin_session.status_code == 201
+        admin_headers = {ADMIN_CSRF_HEADER: admin_session.json()["csrf_token"]}
+
+    def hide_media(video_ids=ids):
+        for video_id in video_ids:
+            hidden = client.patch(
+                f"/api/control/viral/videos/douyin/{video_id}/availability",
+                headers={**admin_headers, "Idempotency-Key": f"hide-{video_id}"},
+                json={"status": "HIDDEN", "confirm": True, "reason": "合成素材下架"},
+            )
+            assert hidden.status_code == 200, hidden.text
+
+    preparation = ViralMediaPreparation(storage=storage)
+
+    def local_original(key, _renew):
+        return storage.put_object(key, videos["talking"], content_type="video/mp4")
+
+    for video_id in ids:
+        _, hit = preparation.fetch(
+            platform="douyin", video_id=video_id, kind="video", prepare=local_original
+        )
+        assert not hit
+
+    class Source(_GetTransport):
+        def request(self, method, url, *, headers, body=None):
+            if DOUYIN_USER_PROFILE_PATH in url:
+                source_calls.append("profile")
+                self.data = {
+                    "user": {
+                        "sec_uid": CANONICAL_ID,
+                        "follower_count": 3000,
+                        "signature": "主营：乡墅设计；角色：设计师；服务范围：湖南",
+                    }
+                }
+            elif DOUYIN_USER_POSTS_PATH in url:
+                source_calls.append("posts")
+                self.data = {
+                    "aweme_list": [
+                        {
+                            "aweme_id": video_id,
+                            "desc": "湖南乡墅户型及建房预算",
+                            "author": {"sec_uid": CANONICAL_ID},
+                            "create_time": authored_at,
+                            "statistics": {
+                                "digg_count": (index + 1) * 10,
+                                "comment_count": 0,
+                                "collect_count": 0,
+                                "share_count": 0,
+                            },
+                        }
+                        for index, video_id in enumerate(ids)
+                    ]
+                }
+            elif "xingtu" in url:
+                source_calls.append("optional-enhancement")
+                self.data = {}
+            elif DOUYIN_GENERAL_SEARCH_PATH in url and coarse:
+                search_calls.append(url)
+                if len(search_calls) == 1 and mode in {"coarse_retry_limit", "coarse_stage_limit"}:
+                    raise ViralSourceHttpStatusError(429)
+                if mode == "coarse_uncertain":
+                    raise RuntimeError("模拟粗筛请求出网后 Worker 中断")
+                peers = [
+                    _search_card(str(850_001 + index), account=account)
+                    for index, account in enumerate(_BENCHMARK_PEERS[:2])
+                ]
+                for card in peers:
+                    post = card["data"]["aweme_info"]
+                    post["create_time"] = authored_at
+                    post["author"]["follower_count"] = 15_000
+                self.data = {"business_data": peers}
+            else:
+                raise AssertionError("生产执行器没有许可进行其他采集调用")
+            return super().request(method, url, headers=headers, body=body)
+
+    def model_post(_transport, _url, *, headers, body):
+        request = json.loads(body)["messages"][0]["content"]
+        candidates = (
+            json.loads(request[-1]["text"]).get("candidates")
+            if request[-1]["type"] == "text"
+            else None
+        )
+        if candidates is None:
+            model_calls.append("format")
+            if mode == "uncertain":
+                raise RuntimeError("模拟回包前进程中断")
+            if mode == "actor_revoked" and len(model_calls) == 1:
+                actors.set_sub_scope(client, [])
+            payload = {"format": "case_showcase"}
+        else:
+            model_calls.append("observations")
+            frame = next(item for item in candidates if item["aspect"] == "scene")
+            payload = {"confidence": "high", "conflict": False, "findings": [frame]}
+        return json.dumps({"choices": [{"message": {"content": json.dumps(payload)}}]}).encode(), {}
+
+    source = Source({})
+    if coarse:
+        screen = paired.screen_benchmark_candidates
+
+        def record_shortlist(collection, **kwargs):
+            shortlist = screen(collection, **kwargs)
+            shortlists.append(shortlist)
+            return shortlist
+
+        monkeypatch.setattr(paired, "screen_benchmark_candidates", record_shortlist)
+
+        def source_request(_transport, method, url, *, headers, body=None, metadata_only=False):
+            return source.request(method, url, headers=headers, body=body)
+
+        monkeypatch.setattr(UrllibViralHttpTransport, "request", source_request)
+        monkeypatch.setattr(viral_tikhub, "_retry_backoff_delay", lambda *_: 0)
+        if mode == "coarse_stage_limit":
+            discover = paired.discover_benchmarks
+            monkeypatch.setattr(
+                paired,
+                "discover_benchmarks",
+                lambda conn, **kwargs: discover(
+                    conn, config=BenchmarkConfig(search_request_limit=2), **kwargs
+                ),
+            )
+    else:
+        monkeypatch.setattr(
+            basic_worker,
+            "account_diagnosis_client_from_settings",
+            lambda _: ViralSourceClient(api_key="fixture-only", transport=source),
+        )
+    monkeypatch.setattr(UrllibApilioChatTransport, "post", model_post)
+    monkeypatch.setattr(generation_worker, "get_media_storage", lambda _: storage)
+    monkeypatch.setattr(
+        generation_worker, "reclaim_expired_content_objects_throttled", lambda _: None
+    )
+    monkeypatch.setattr(generation_worker, "dispatch_alert_digest_throttled", lambda: None)
+    monkeypatch.setattr(generation_worker, "_recharge_sweep_due", lambda: False)
+    monkeypatch.setattr(generation_worker, "_reconcile_due", lambda: False)
+    monkeypatch.setattr(generation_worker, "sweep_replica_pipelines", lambda **_: None)
+    if competing:
+        acquire = basic_worker.acquire_task
+        gate = Barrier(2, timeout=10)
+        seen = Lock()
+
+        def compete(conn, *, worker_id):
+            with seen:
+                first_attempt = worker_id not in contenders
+                contenders.add(worker_id)
+            if first_attempt:
+                gate.wait()
+            return acquire(conn, worker_id=worker_id)
+
+        monkeypatch.setattr(basic_worker, "acquire_task", compete)
+    reply = _submit(client, actors.sub_headers, f"resident-m2-{mode}")
+    assert reply.status_code == 202
+    task = reply.json()
+    from app import account_diagnosis_resident as resident
+
+    if mode in {"coarse_task_limit", "coarse_retry_limit"}:
+        invoke = resident._external_receipt
+
+        def last_request(conn, lease, work, sample, request, **kwargs):
+            if sample == "coarse-search-v1":
+                with psycopg.connect(route_state) as raw:
+                    used = raw.execute(
+                        "SELECT count(*) FROM account_diagnosis_job_calls WHERE task_id=%s",
+                        (task["taskId"],),
+                    ).fetchone()[0]
+                monkeypatch.setattr(diagnosis_job, "_MAX_EXTERNAL_OPERATIONS", used + 1)
+            return invoke(conn, lease, work, sample, request, **kwargs)
+
+        monkeypatch.setattr(resident, "_external_receipt", last_request)
+    monkeypatch.delenv("VIDEO_REPLICA_ACCOUNT_DIAGNOSIS_V2_ENABLED")
+    assert _submit(client, actors.sub_headers, "new-admission").status_code == 503
+    if mode == "budget":
+        monkeypatch.setattr(diagnosis_job, "_MAX_EXTERNAL_OPERATIONS", 3)
+    if mode in {"resume", "receipt_revoked"}:
+        receipt = resident._external_receipt
+
+        def interrupt_after_commit(*args, **kwargs):
+            receipt(*args, **kwargs)
+            raise RuntimeError("模拟模型成功收据提交后退出")
+
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(resident, "_external_receipt", interrupt_after_commit)
+            assert (
+                generation_worker.run_pg_worker_round(worker_id="resident-interrupted", max_tasks=1)
+                == 1
+            )
+        assert model_calls == ["format"]
+    elif mode in {"checkpoint_revoked", "checkpoint_resumed", "legacy_checkpoint"}:
+        with monkeypatch.context() as interrupted:
+
+            def interrupt_after_checkpoint(*args, **kwargs):
+                raise RuntimeError("模拟自身阶段检查点提交后退出")
+
+            interrupted.setattr(paired, "discover_benchmarks", interrupt_after_checkpoint)
+            assert (
+                generation_worker.run_pg_worker_round(worker_id="resident-interrupted", max_tasks=1)
+                == 1
+            )
+        with psycopg.connect(route_state) as raw:
+            assert raw.execute(
+                "SELECT status FROM account_diagnosis_job_phases WHERE task_id=%s AND position=1",
+                (task["taskId"],),
+            ).fetchone() == ("succeeded",)
+            if mode == "legacy_checkpoint":
+                raw.execute(
+                    "UPDATE account_diagnosis_job_phases SET checkpoint="
+                    "checkpoint #- '{ownAnalysisRecovery,media_versions}' "
+                    "WHERE task_id=%s AND position=1",
+                    (task["taskId"],),
+                )
+    elif mode in {"uncertain", "coarse_uncertain"}:
+        assert (
+            generation_worker.run_pg_worker_round(worker_id="resident-interrupted", max_tasks=1)
+            == 1
+        )
+        if mode == "uncertain":
+            assert model_calls == ["format"]
+        else:
+            assert len(search_calls) == 1
+    if mode in {"receipt_revoked", "checkpoint_revoked"}:
+        hide_media()
+    if mode in {
+        "resume",
+        "uncertain",
+        "receipt_revoked",
+        "checkpoint_revoked",
+        "checkpoint_resumed",
+        "legacy_checkpoint",
+        "coarse_uncertain",
+    }:
+        with psycopg.connect(route_state) as raw:
+            raw.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task["taskId"],),
+            )
+        if mode in {"uncertain", "coarse_uncertain"}:
+            monkeypatch.setattr(generation_worker, "_reconcile_due", lambda: True)
+
+    def terminal():
+        with psycopg.connect(route_state) as raw:
+            state = raw.execute(
+                "SELECT status FROM account_diagnosis_jobs WHERE id=%s", (task["taskId"],)
+            ).fetchone()
+            return state[0] in {"PARTIAL", "FAILED", "SUCCEEDED"}
+
+    def run_worker():
+        until = monotonic() + 60
+        generation_worker.run_forever_pg(
+            worker_id="resident",
+            idle_seconds=0.02,
+            concurrency=2 if competing else 1,
+            stop_requested=lambda: terminal() or monotonic() >= until,
+        )
+
+    if mode in {"hide_first", "publish_first", "version_changed"}:
+        verify = paired.PairedDiagnosis._verify_own
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            hidden = []
+            changed = Event()
+            commit_visibility = Event()
+
+            if mode == "hide_first":
+                write = admin_runtime_routes.write_with_idempotency
+
+                def hold_admin_write(request, response, actor, payload, business, **kwargs):
+                    def pause(raw, request_id):
+                        result = business(raw, request_id)
+                        changed.set()
+                        assert commit_visibility.wait(12)
+                        return result
+
+                    return write(request, response, actor, payload, pause, **kwargs)
+
+                monkeypatch.setattr(
+                    admin_runtime_routes, "write_with_idempotency", hold_admin_write
+                )
+
+            def verify_with_visibility(stage, conn, *args):
+                phase = conn.execute(
+                    "SELECT status FROM account_diagnosis_job_phases "
+                    "WHERE task_id=%s AND position=1",
+                    (task["taskId"],),
+                ).fetchone()
+                if phase is None or phase[0] != "succeeded":
+                    return verify(stage, conn, *args)
+                if mode == "hide_first":
+                    evidence = args[0]
+                    rows = evidence.report.evidence if hasattr(evidence, "report") else evidence
+                    victim = next(row.canonicalVideoId for row in rows if row.source == "media")
+                    writer = workers.submit(hide_media, [victim])
+                    assert changed.wait(8)
+
+                    def release_on_wait():
+                        if _waiting_for_visibility(route_state, "ShareLock"):
+                            commit_visibility.set()
+
+                    observer = workers.submit(release_on_wait)
+                    try:
+                        return verify(stage, conn, *args)
+                    finally:
+                        commit_visibility.set()
+                        writer.result(timeout=12)
+                        observer.result(timeout=8)
+                if mode == "version_changed":
+                    for video_id in ids:
+                        original = preparation.cached(
+                            platform="douyin", video_id=video_id, kind="video"
+                        )
+                        storage.delete_object(original.key)
+                        new, hit = preparation.fetch(
+                            platform="douyin",
+                            video_id=video_id,
+                            kind="video",
+                            prepare=local_original,
+                        )
+                        assert not hit and new.uri != original.uri and new.sha256 == original.sha256
+                verify(stage, conn, *args)
+                if mode == "publish_first":
+                    hidden.append(workers.submit(hide_media))
+                    assert _waiting_for_visibility(route_state, "ExclusiveLock")
+
+            monkeypatch.setattr(paired.PairedDiagnosis, "_verify_own", verify_with_visibility)
+            run_worker()
+            for done in hidden:
+                done.result(timeout=10)
+    else:
+        run_worker()
+    assert terminal()
+    if competing:
+        assert contenders == {"resident-0", "resident-1"}
+    path = f"{V2}/reports/{task['reportId']}"
+    response = client.get(path, headers=actors.sub_headers)
+    if mode == "actor_revoked":
+        assert response.status_code in (403, 404)
+        actors.set_sub_scope(client, ["account_diagnosis"])
+        response = client.get(path, headers=actors.sub_headers)
+    assert response.status_code == 200
+    doc = response.json()
+    assert doc["reportId"] == task["reportId"]
+    assert client.get(path, headers=actors.outsider_headers).status_code == 404
+    with psycopg.connect(route_state) as raw:
+        receipts = raw.execute(
+            "SELECT sample_key,status FROM account_diagnosis_job_calls WHERE task_id=%s",
+            (task["taskId"],),
+        ).fetchall()
+        state = raw.execute(
+            "SELECT status,error_code,attempts FROM account_diagnosis_jobs WHERE id=%s",
+            (task["taskId"],),
+        ).fetchone()
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0) and [row[0] for row in effects.ledger] == [
+        "RESERVE",
+        "RELEASE",
+    ]
+    assert source_calls == ["profile", "posts", "optional-enhancement"]
+    assert state[0] == "PARTIAL"
+    public = next(row for row in doc["report"]["evidence"] if row["source"] == "public")
+    assert (
+        client.get(
+            f"{path}/evidence/{public['evidenceId']}?snapshotVersion={doc['snapshotVersion']}",
+            headers=actors.sub_headers,
+        ).status_code
+        == 200
+    )
+    if mode in {"budget", "uncertain", "coarse_uncertain"}:
+        assert doc["snapshotVersion"] == 1
+        assert state[1] == (
+            "ACCOUNT_DIAGNOSIS_BUDGET_EXHAUSTED"
+            if mode == "budget"
+            else "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
+        )
+        if mode == "coarse_uncertain":
+            assert len(search_calls) == 1 and ("coarse-search-v1", "uncertain") in receipts
+    elif mode in {"unauthorized", "unconfigured"}:
+        assert not model_calls and doc["report"]["coverage"]["ownAnalyzed"] == 0
+        assert not any(row["source"] == "media" for row in doc["report"]["evidence"])
+    elif mode in {
+        "hide_first",
+        "receipt_revoked",
+        "checkpoint_revoked",
+        "legacy_checkpoint",
+        "actor_revoked",
+        "version_changed",
+    }:
+        assert not any(row["source"] == "media" for row in doc["report"]["evidence"])
+        if mode != "receipt_revoked":
+            assert doc["snapshotVersion"] == 1
+        if mode in {"receipt_revoked", "actor_revoked"}:
+            assert model_calls == ["format"]
+        if mode == "actor_revoked":
+            assert all(
+                status != "succeeded" for key, status in receipts if key.startswith("format:")
+            )
+    else:
+        assert doc["snapshotVersion"] == 2
+        assert state[2] == (2 if mode in {"resume", "checkpoint_resumed"} else 1)
+        report = doc["report"]
+        evaluation = report["modules"]["contentEvaluation"]["data"]
+        assert evaluation and all(row["score"] is None for row in evaluation)
+        media_rows = [row for row in report["evidence"] if row["source"] == "media"]
+        assert media_rows and all(
+            row["canonicalAccountId"] == CANONICAL_ID and row["canonicalVideoId"] in ids
+            for row in media_rows
+        )
+        evidence_path = f"{path}/evidence/{media_rows[0]['evidenceId']}?snapshotVersion=2"
+        assert client.get(evidence_path, headers=actors.sub_headers).status_code == 200
+        assert client.get(evidence_path, headers=actors.outsider_headers).status_code == 404
+        assert model_calls.count("format") == len(ids)
+        assert model_calls.count("observations") == report["coverage"]["ownAnalyzed"] >= 2
+        assert all(status == "succeeded" for _, status in receipts)
+        assert len(receipts) == len(model_calls) + len(source_calls) + len(search_calls)
+        if coarse:
+            assert 0 < len(search_calls) <= 6
+            if mode != "coarse":
+                assert len(search_calls) == (2 if mode == "coarse_stage_limit" else 1)
+            with psycopg.connect(route_state) as raw:
+                metered = raw.execute(
+                    "SELECT count(*) FROM billing_attempts a JOIN billing_operations b "
+                    "ON a.operation_id=b.id WHERE "
+                    "b.api_metadata::jsonb->>'diagnosis_operation_key'="
+                    "(SELECT operation_key FROM account_diagnosis_job_calls "
+                    "WHERE task_id=%s AND sample_key='coarse-search-v1')",
+                    (task["taskId"],),
+                ).fetchone()[0]
+                assert metered == len(search_calls)
+                if mode != "coarse":
+                    result = raw.execute(
+                        "SELECT result_json FROM account_diagnosis_job_calls "
+                        "WHERE task_id=%s AND sample_key='coarse-search-v1'",
+                        (task["taskId"],),
+                    ).fetchone()[0]["collection"]
+                    if mode != "coarse_stage_limit":
+                        assert result["search_reason"] == "search_budget_exhausted"
+                    assert any(
+                        row["reason"] == "search_budget_exhausted"
+                        for row in result["search_attempts"]
+                    )
+                    assert (
+                        sum(len(row["physical_attempts"]) for row in result["search_attempts"])
+                        == metered
+                    )
+            [shortlist] = shortlists
+            if mode == "coarse_retry_limit":
+                assert not shortlist.accounts
+            else:
+                assert {
+                    (account.canonical_account_id, account.size_band)
+                    for account in shortlist.accounts
+                } == {(account, "growth") for account in _BENCHMARK_PEERS[:2]}
+            assert report["coverage"]["benchmarkFound"] == 0  # 粗筛没有同行形式或媒体证明。
+            assert ("coarse-search-v1", "succeeded") in receipts
+    media = sum(row["source"] == "media" for row in doc["report"]["evidence"])
+    print(
+        f"{mode}: snapshot={doc['snapshotVersion']} media={media} "
+        f"search_transport={len(search_calls)} model_transport={len(model_calls)} "
+        f"receipts={len(receipts)} lease_claims={state[2]} wallet={effects.wallet}"
+    )
+
+
+def _prepare_fixture(
+    mode, storage, videos, monkeypatch, *, with_subtitle=False, target_fields=None
+):
     collected = datetime.now(UTC)
     published = collected - timedelta(days=7)
     counts = (0, 10, 20, 30, 40, None) if mode == "public" else (10, 20, 30, 40, 50, 60)
 
     class AccountCapture(_FakeClient):
         def douyin_user_profile(self, *, sec_user_id):
+            signature = "主营：乡墅设计；角色：设计师；服务范围：湖南"
+            if target_fields is not None:
+                transport = _GetTransport(
+                    {"user": {"sec_uid": sec_user_id, "signature": signature, **target_fields}}
+                )
+                return ViralSourceClient(
+                    api_key="fixture-only", transport=transport
+                ).douyin_user_profile(sec_user_id=sec_user_id)
             return replace(
                 super().douyin_user_profile(sec_user_id=sec_user_id),
-                signature="主营：乡墅设计；角色：设计师；服务范围：湖南",
+                signature=signature,
             )
 
         def douyin_user_posts(self, **_):
@@ -107,7 +686,12 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
             for row in request.evidence
         ):
             return {"confidence": "low", "conflict": False, "findings": []}
-        return _model(request)
+        result = _model(request)
+        if with_subtitle and (
+            subtitle := next((row for row in request.candidates if row.aspect == "text_hook"), None)
+        ):
+            result["findings"] = [*result["findings"], subtitle.model_dump(exclude={"kind"})]
+        return result
 
     def collect(scope, actor_id, as_of):
         assert actor_id != scope.owner_id
@@ -137,6 +721,13 @@ def _prepare_fixture(mode, storage, videos, monkeypatch):
             key: AuthorizedMedia(scope, key, stored.uri, media_hash, as_of, "video")
             for key in [*own, *peers]
         }
+        if with_subtitle:
+            data = videos["talking"]
+            subtitled = storage.put_object("pairing/subtitle.mp4", data, content_type="video/mp4")
+            key = own[4]
+            media[key] = replace(
+                media[key], storage_uri=subtitled.uri, sha256=hashlib.sha256(data).hexdigest()
+            )
         profiles = {
             key: ProfileWork(
                 key.canonical_video_id,
@@ -278,7 +869,9 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
 ):
     actors = diagnosis_principals
     actors.set_sub_scope(client, ["account_diagnosis"])
-    analysis, transport, routes = _prepare_fixture(mode, storage, videos, monkeypatch)
+    analysis, transport, routes = _prepare_fixture(
+        mode, storage, videos, monkeypatch, with_subtitle=mode == "public"
+    )
     compare = paired.compare_benchmark_works
     checked = []
 
@@ -356,6 +949,25 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     assert {row["canonicalVideoId"] for row in own["high"] + own["low"]} == set(
         selection["selectedHigh"] + selection["selectedLow"]
     )
+    evaluation = report["modules"]["contentEvaluation"]
+    assert report["contentRubricVersion"] == RUBRIC_VERSION
+    assert evaluation["status"] == "partial"
+    ratings = {row["dimension"]: row for row in evaluation["data"]}
+    assert all(row["score"] is None and row["sampleSize"] == 4 for row in ratings.values())
+    assert ratings["editing"]["status"] == "unknown" and ratings["editing"]["evidenceRefs"] == []
+    assert ratings["title"]["status"] == ratings["topic"]["status"] == "qualitative"
+    assert set(ratings["title"]["evidenceRefs"]) == {
+        f"snapshot-work-{key[-1]}" for key in selection["selectedHigh"] + selection["selectedLow"]
+    }
+    if mode == "public":
+        assert ratings["subtitle"]["status"] == "qualitative"
+        (ref,) = ratings["subtitle"]["evidenceRefs"]
+        endpoint = f"{report_path}/evidence/{ref}?snapshotVersion=2"
+        saved = client.get(endpoint, headers=actors.sub_headers).json()["evidence"]
+        assert saved["canonicalVideoId"] == "own-5" and saved["coveredFields"] == ["subtitle"]
+        assert client.get(endpoint, headers=actors.outsider_headers).status_code == 404
+    else:
+        assert ratings["subtitle"]["status"] == "unknown"
     if mode == "play":
         assert selection["playDefinition"] == "fixture_plays_v1"
         assert own["high"][0]["metrics"]["plays"]["value"] == 100
@@ -410,6 +1022,149 @@ def test_paired_worker_publishes_actual_stages_and_releases_credits(
     print(
         f"{mode}: HTTP final v2; own 4/6; peer 2/5; reference 1/6; wallet (100,0); RESERVE/RELEASE"
     )
+
+
+@pytest.mark.parametrize(
+    ("target_fields", "expected_count", "band", "interruption"),
+    [
+        ({"follower_count": "5000"}, 5000, "partner", None),
+        ({"follower_count": 3000}, 3000, "growth", "profile"),
+        ({"follower_count": 0}, 0, "unknown", None),
+        ({}, None, "unknown", None),
+        ({"follower_count": "1.5万"}, None, "unknown", None),
+        (
+            {"sec_uid": None, "unique_id": "alternate_display_handle", "follower_count": 3000},
+            None,
+            "unknown",
+            None,
+        ),
+        ({"follower_count": 3000}, None, "unknown", "old-profile"),
+        ({"follower_count": 3000}, 3000, "growth", "snapshot"),
+        ({"follower_count": 3000}, None, "unknown", "old-snapshot"),
+    ],
+    ids=(
+        "partner-upper",
+        "growth-lower",
+        "actual-zero",
+        "missing",
+        "display-only",
+        "requested-id-fallback",
+        "old-profile-checkpoint",
+        "bound-snapshot",
+        "old-snapshot",
+    ),
+)
+def test_paired_uses_only_same_capture_target_followers(
+    client,
+    route_state,
+    diagnosis_principals,
+    monkeypatch,
+    storage,
+    videos,
+    target_fields,
+    expected_count,
+    band,
+    interruption,
+):
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+    analysis, transport, _ = _prepare_fixture(
+        "play", storage, videos, monkeypatch, target_fields=target_fields
+    )
+    discover = paired.discover_benchmarks
+    calls = []
+
+    def observe(*args, **kwargs):
+        result = discover(*args, **kwargs)
+        calls.append((kwargs.get("target_follower_count"), kwargs["scope"], kwargs["now"], result))
+        return result
+
+    monkeypatch.setattr(paired, "discover_benchmarks", observe)
+    response = _submit(client, actors.sub_headers, "m2-target-follower-capture")
+    assert response.status_code == 202
+    task = response.json()
+
+    def run(executor=analysis):
+        return run_pg_worker_once(
+            worker_id="target-follower-capture",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=executor,
+        )
+
+    if interruption:
+
+        def interrupt(*args, **kwargs):
+            raise RuntimeError("资料提交后中断")
+
+        if interruption.endswith("profile"):
+            with monkeypatch.context() as fault:
+                fault.setattr(basic_worker, "_collect_basic_snapshot", interrupt)
+                assert run() == 1
+        else:
+            assert run(interrupt) == 1
+        assert not calls
+        with psycopg.connect(route_state) as pg:
+            if interruption.startswith("old-"):
+                pg.execute(
+                    "UPDATE account_diagnosis_job_phases SET checkpoint="
+                    "jsonb_set(checkpoint,'{observedFollowerCount}','3000'::jsonb) "
+                    "WHERE task_id=%s AND position=0",
+                    (task["taskId"],),
+                )
+            pg.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task["taskId"],),
+            )
+
+        def reject_reload(*args, **kwargs):
+            raise AssertionError("已提交资料回执应在换租后复用")
+
+        monkeypatch.setattr(basic_worker, "_load_profile", reject_reload)
+    assert run() == 1
+    [(count, scope, captured_at, result)] = calls
+    assert count == expected_count
+    with psycopg.connect(route_state) as pg:
+        receipt = pg.execute(
+            "SELECT result_json FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND sample_key='profile'",
+            (task["taskId"],),
+        ).fetchone()[0]
+        checkpoint = pg.execute(
+            "SELECT checkpoint FROM account_diagnosis_job_phases WHERE task_id=%s AND position=0",
+            (task["taskId"],),
+        ).fetchone()[0]
+    assert "observed_follower_count" not in receipt
+    assert receipt["sec_user_id"] == CANONICAL_ID
+    stored_count = 3000 if interruption == "old-snapshot" else expected_count
+    assert checkpoint["snapshot"]["observed_follower_count"] == stored_count
+    if interruption and interruption.startswith("old-"):
+        assert checkpoint["observedFollowerCount"] == 3000
+    elif expected_count is not None:
+        assert checkpoint["observedFollowerCount"] == {
+            "canonicalAccountId": CANONICAL_ID,
+            "count": expected_count,
+        }
+    else:
+        assert "observedFollowerCount" not in checkpoint
+    assert (scope.owner_id, scope.target_account_id, scope.report_id) == (
+        actors.sub_id,
+        CANONICAL_ID,
+        task["reportId"],
+    )
+    assert result.collection.scope == scope
+    assert {item.size_band for item in result.shortlist.accounts} == {band}
+    assert result.collection.search_status == "available" and transport.requests
+    path = f"{V2}/reports/{task['reportId']}"
+    report = client.get(path, headers=actors.sub_headers).json()["report"]
+    assert datetime.fromisoformat(report["account"]["collectedAt"]) == captured_at
+    assert report["legacyScore"]["metrics"]["followers"] == receipt["follower_count"]
+    assert report["coverage"]["benchmarkFound"] == len(result.shortlist.accounts) == 2
+    assert client.get(path, headers=actors.outsider_headers).status_code == 404
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
 
 
 def _independent_png(source, output, *, index, actual_seconds):
@@ -1001,7 +1756,16 @@ def test_paired_pending_speech_requires_committed_media_phase(
 
 
 @pytest.mark.parametrize(
-    "failure", ("legacy", "foreign-actor", "missing-raw", "promoted-pending", "revoked")
+    "failure",
+    (
+        "intact",
+        "without-rubric",
+        "legacy",
+        "foreign-actor",
+        "missing-raw",
+        "promoted-pending",
+        "revoked",
+    ),
 )
 def test_paired_recovery_requires_complete_authorized_stage(
     client, route_state, diagnosis_principals, monkeypatch, storage, videos, failure
@@ -1049,7 +1813,11 @@ def test_paired_recovery_requires_complete_authorized_stage(
         assert record is not None and record[:2] == ("succeeded", 4)
         checkpoint = record[2]
         assert "pending_findings" not in checkpoint["ownAnalysisRecovery"]
-        if failure == "legacy":
+        saved_rubric = checkpoint["ownAnalysisRecovery"]["content_evaluation"]
+        if failure == "without-rubric":
+            checkpoint["ownAnalysisRecovery"].pop("content_evaluation")
+            checkpoint["ownAnalysisRecovery"].pop("rubric_version")
+        elif failure == "legacy":
             checkpoint.pop("ownAnalysisRecovery")
         elif failure == "foreign-actor":
             checkpoint["ownAnalysisRecovery"]["scope"]["actor_id"] = actors.wallet_owner_id
@@ -1082,17 +1850,29 @@ def test_paired_recovery_requires_complete_authorized_stage(
         actors.set_sub_scope(client, ["account_diagnosis"])
     task = client.get(f"{V2}/tasks/{task_id}", headers=headers).json()
     assert (task["status"], task["reportId"], task["billedCredits"]) == ("PARTIAL", report_id, 0)
-    assert task["errorCode"] == (
-        "SUB_ACCOUNT_FEATURE_DISABLED"
-        if failure == "revoked"
-        else "ACCOUNT_DIAGNOSIS_OWN_RECOVERY_EVIDENCE_UNAVAILABLE"
-    )
-    assert client.get(path, headers=headers).json() == original
+    recovered = failure in {"intact", "without-rubric"}
+    report = client.get(path, headers=headers).json()
+    if recovered:
+        assert report["snapshotVersion"] == 2
+        data = report["report"]
+        if failure == "intact":
+            assert data["contentRubricVersion"] == RUBRIC_VERSION
+            assert data["modules"]["contentEvaluation"] == saved_rubric
+        else:
+            assert data["contentRubricVersion"] is None
+            assert data["modules"]["contentEvaluation"]["data"] is None
+    else:
+        assert task["errorCode"] == (
+            "SUB_ACCOUNT_FEATURE_DISABLED"
+            if failure == "revoked"
+            else "ACCOUNT_DIAGNOSIS_OWN_RECOVERY_EVIDENCE_UNAVAILABLE"
+        )
+        assert report == original
     assert collected == [True] and not transport.requests
     effects = diagnosis_effects(route_state, actors.wallet_owner_id)
     assert effects.wallet == (100, 0)
     assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
-    assert [row[2] for row in effects.snapshots] == [1]
+    assert [row[2] for row in effects.snapshots] == ([1, 2] if recovered else [1])
     assert run() == 0 and diagnosis_effects(route_state, actors.wallet_owner_id) == effects
 
 

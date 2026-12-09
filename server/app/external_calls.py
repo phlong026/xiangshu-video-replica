@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 if TYPE_CHECKING:
@@ -1008,6 +1009,16 @@ def _is_business_failure(body: bytes | str | None, *, provider: str = "") -> boo
     """HTTP 200 但业务失败：视频任务的失败原因就在这类响应里。"""
     code, message = parse_provider_error(body, allow_plain_text=False, provider=provider)
     return bool(code or message)
+
+
+class _SingleRequestRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        # 自动重定向会绕过逐次请求的预算与计量。
+        return None
+
+
+def single_request_urlopen(request: Request, *, timeout: float) -> Any:
+    return build_opener(_SingleRequestRedirect()).open(request, timeout=timeout)
 
 
 def recorded_urlopen(

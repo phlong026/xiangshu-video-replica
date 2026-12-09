@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
-from dataclasses import asdict
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -37,13 +37,14 @@ from app.account_diagnosis_job import (
     complete_external_operation,
     finish_task,
     heartbeat_task,
+    lock_lease,
     publish_basic_report,
     record_phase,
 )
 from app.account_diagnosis_profile_publication import prepare_profile_publication
 from app.account_diagnosis_profile_store import collect_task_profile_corrections
 from app.account_diagnosis_scoring import DiagnosisSnapshot
-from app.billing_meter import diagnosis_billing_context
+from app.billing_meter import DiagnosisRequestBudgetExhausted, diagnosis_billing_context
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context
 from app.sub_account_permissions import enforce_sub_account_feature
@@ -54,6 +55,8 @@ from app.viral_tikhub import (
     DouyinXingtuVideoMetrics,
     ViralSourceClient,
     ViralSourceError,
+    ViralSourceHttpStatusError,
+    ViralSourcePayloadError,
     ViralSourceUnavailable,
     account_diagnosis_client_from_settings,
 )
@@ -67,6 +70,19 @@ _SNAPSHOT = TypeAdapter(DiagnosisSnapshot)
 _SOURCE_FAILED = "ACCOUNT_DIAGNOSIS_SOURCE_FAILED"
 _UNCERTAIN = "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
 _DEEP_PENDING = "ACCOUNT_DIAGNOSIS_DEEP_ANALYSIS_UNAVAILABLE"
+_BUDGET = "ACCOUNT_DIAGNOSIS_BUDGET_EXHAUSTED"
+
+
+def _observed_follower_count(checkpoint: dict[str, Any], canonical_account_id: str) -> int | None:
+    # 旧检查点只保存数字，无法确认来源账号。新任务和换租均使用带归属的观测。
+    observation = checkpoint.get("observedFollowerCount")
+    if (
+        not isinstance(observation, dict)
+        or observation.get("canonicalAccountId") != canonical_account_id
+    ):
+        return None
+    count = observation.get("count")
+    return count if type(count) is int and count >= 0 else None
 
 
 class _SnapshotFailed(RuntimeError):
@@ -74,6 +90,65 @@ class _SnapshotFailed(RuntimeError):
         super().__init__(code)
         self.code = code
         self.retryable = retryable
+
+
+def _request_slots(
+    connection: Connection, lease: DiagnosisLease, phase: str, operation_key: str
+) -> Callable[[], AbstractContextManager[None]]:
+    ordinal = 0
+
+    @contextmanager
+    def reserve() -> Iterator[None]:
+        nonlocal ordinal
+        ordinal += 1
+        if ordinal == 1:
+            # 逻辑收据已为第一个请求留额，出网前再确认租约。
+            with connection() as conn:
+                lock_lease(conn, lease)
+            yield
+            return
+        try:
+            with connection() as conn:
+                slot = begin_external_operation(
+                    conn, lease=lease, phase=phase, sample_key=f"wire:{operation_key}:{ordinal}"
+                )
+                if slot.status != "new":
+                    raise _SnapshotFailed(_UNCERTAIN)
+                conn.execute(
+                    "UPDATE account_diagnosis_job_calls SET audit_ref=%s WHERE operation_key=%s",
+                    (operation_key, slot.key),
+                )
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict) and exc.detail.get("code") == _BUDGET:
+                raise DiagnosisRequestBudgetExhausted from exc
+            raise
+        try:
+            yield
+        except (ViralSourceHttpStatusError, ViralSourcePayloadError):
+            with connection() as conn:
+                complete_external_operation(
+                    conn, lease=lease, key=slot.key, status="failed", audit_ref=operation_key
+                )
+            raise
+        except (ViralSourceError, TimeoutError, OSError):
+            with connection() as conn:
+                complete_external_operation(
+                    conn, lease=lease, key=slot.key, status="uncertain", audit_ref=operation_key
+                )
+            raise
+        else:
+            # 成功内容由原逻辑收据保存，附属收据只记物理请求和对账关系。
+            with connection() as conn:
+                complete_external_operation(
+                    conn,
+                    lease=lease,
+                    key=slot.key,
+                    status="succeeded",
+                    result={},
+                    audit_ref=operation_key,
+                )
+
+    return reserve
 
 
 def _external_snapshot_call(
@@ -84,15 +159,30 @@ def _external_snapshot_call(
 ) -> dict[str, Any]:
     with connection() as conn:
         heartbeat_task(conn, lease=lease)
-        call = begin_external_operation(conn, lease=lease, phase="snapshot", sample_key=sample_key)
+        try:
+            call = begin_external_operation(
+                conn, lease=lease, phase="snapshot", sample_key=sample_key
+            )
+        except HTTPException as exc:
+            if isinstance(exc.detail, dict) and exc.detail.get("code") == _BUDGET:
+                raise _SnapshotFailed(_BUDGET) from exc
+            raise
     if call.status == "succeeded" and call.result is not None:
         return call.result
     if call.status != "new":
         raise _SnapshotFailed(_SOURCE_FAILED if call.status == "failed" else _UNCERTAIN)
     try:
         with external_call_context("account_diagnosis_v2", lease.task_id):
-            with diagnosis_billing_context(call.key):
+            with diagnosis_billing_context(
+                call.key, request=_request_slots(connection, lease, "snapshot", call.key)
+            ):
                 result = fetch()
+    except DiagnosisRequestBudgetExhausted as exc:
+        with connection() as conn:
+            complete_external_operation(
+                conn, lease=lease, key=call.key, status="failed", audit_ref=call.key
+            )
+        raise _SnapshotFailed(_BUDGET) from exc
     except HTTPException as exc:
         with connection() as conn:
             complete_external_operation(
@@ -107,6 +197,25 @@ def _external_snapshot_call(
             )
         raise _SnapshotFailed(_UNCERTAIN) from exc
     with connection() as conn:
+        if sample_key == "profile":
+            # 兼容回退应用直接解包旧形状资料收据，精确观测与收据同事务保存。
+            count = result.pop("observed_follower_count", None)
+            if count is not None:
+                phase, checkpoint = checkpoint_for(conn, lease=lease, phase="snapshot")
+                record_phase(
+                    conn,
+                    lease=lease,
+                    phase="snapshot",
+                    status="running",
+                    processed=phase.processed,
+                    checkpoint={
+                        **(checkpoint or {}),
+                        "observedFollowerCount": {
+                            "canonicalAccountId": result["sec_user_id"],
+                            "count": count,
+                        },
+                    },
+                )
         complete_external_operation(
             conn, lease=lease, key=call.key, status="succeeded", result=result, audit_ref=call.key
         )
@@ -117,7 +226,10 @@ def _fetch_page(client: ViralSourceClient, canonical: str, cursor: int) -> dict[
     page = client.douyin_user_posts(
         sec_user_id=canonical, max_cursor=cursor, count=POSTS_PAGE_SIZE, sort_type=0
     )
-    return asdict(page)
+    result = asdict(page)
+    if not result.get("own_interactions"):
+        result.pop("own_interactions", None)
+    return result
 
 
 def _collect_basic_snapshot(
@@ -286,11 +398,16 @@ def _run_basic(
                 canonical_account_id=profile.sec_user_id,
                 account_handle=profile.unique_id,
             )
-        if task.status != "RUNNING":
-            return
+            if task.status != "RUNNING":
+                return
+            _, checkpoint = checkpoint_for(conn, lease=lease, phase="snapshot")
         assert checkpoint is not None
         snapshot = _collect_basic_snapshot(
             connection, lease, client, profile, datetime.fromisoformat(checkpoint["collectedAt"])
+        )
+        snapshot = replace(
+            snapshot,
+            observed_follower_count=_observed_follower_count(checkpoint, profile.sec_user_id),
         )
         payload = prepare_basic_payload(
             snapshot, lease=lease, canonical_account_id=profile.sec_user_id
@@ -324,8 +441,13 @@ def _run_basic(
     if paired_analysis is not None:
         if payload is None and checkpoint is not None and "snapshot" in checkpoint:
             snapshot = _SNAPSHOT.validate_python(checkpoint["snapshot"])
+            canonical_account_id = checkpoint["canonicalAccountId"]
+            snapshot = replace(
+                snapshot,
+                observed_follower_count=_observed_follower_count(checkpoint, canonical_account_id),
+            )
             payload = prepare_basic_payload(
-                snapshot, lease=lease, canonical_account_id=checkpoint["canonicalAccountId"]
+                snapshot, lease=lease, canonical_account_id=canonical_account_id
             )
         if payload is not None and snapshot is not None:
             paired_analysis(connection, lease, payload, snapshot)

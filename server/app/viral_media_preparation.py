@@ -76,7 +76,9 @@ class ViralMediaPreparation:
         identity = hashlib.sha256(str(row["id"]).encode()).hexdigest()
         return f"viral/prepared/{scope or self.scope}/{identity}/{row['attempt']}.{extension}"
 
-    def cached(self, *, platform: str, video_id: str, kind: str) -> StoredObject | None:
+    def cached(
+        self, *, platform: str, video_id: str, kind: str, migrate_legacy: bool = True
+    ) -> StoredObject | None:
         with _connection() as conn:
             row = conn.execute(
                 "SELECT * FROM viral_media_preparations "
@@ -84,7 +86,11 @@ class ViralMediaPreparation:
                 (platform, video_id, kind),
             ).fetchone()
         stored = self._cached(row, kind)
-        return stored if stored is not None else self._migrate_local_cache(row, kind)
+        return (
+            stored
+            if stored is not None or not migrate_legacy
+            else self._migrate_local_cache(row, kind)
+        )
 
     def _migrate_local_cache(self, row: Any, kind: str) -> StoredObject | None:
         """Copy a verified development-era object before atomically moving its pointer.
