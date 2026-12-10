@@ -214,9 +214,7 @@ class MetasoH3ImageClient:
         except H3ProviderFailed as exc:
             if exc.provider_task_id is not None:
                 raise
-            raise H3ProviderFailed(
-                str(exc), provider_task_id=provider_task_id
-            ) from exc
+            raise H3ProviderFailed(str(exc), provider_task_id=provider_task_id) from exc
         status = item.get("status")
         if status == "succeeded":
             return H3ImageQueryResult(

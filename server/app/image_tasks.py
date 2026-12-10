@@ -1442,9 +1442,7 @@ def perform_character_sheet_task(
     if prepared.scene_description is None or prepared.costume_description is None:
         raise _task_error(409, "SCENE_LOOK_INPUTS_MISSING", "场景造型参数不完整。")
     # H3-Image 主路径 prompt 上限 2000 字符：按 provider 选择精简版场景提示词。
-    using_h3_provider = (
-        getattr(prepared.provider, "provider_name", "") == "metaso_h3_image"
-    )
+    using_h3_provider = getattr(prepared.provider, "provider_name", "") == "metaso_h3_image"
     return prepare_simple_character_generation(
         source_content=prepared.source_content,
         source_content_type=prepared.source_content_type,

@@ -312,9 +312,7 @@ def prepare_simple_character_generation(
     normalized_content_type = source_content_type.split(";", 1)[0].strip().lower()
     # H3-Image 主路径的 prompt 上限 2000 字符：默认提示词按 provider 切换精简版；
     # prompt_override（异步任务链）由 perform_character_sheet_task 按 provider 选择。
-    using_h3_provider = (
-        getattr(image_provider, "provider_name", "") == "metaso_h3_image"
-    )
+    using_h3_provider = getattr(image_provider, "provider_name", "") == "metaso_h3_image"
     contact_content, contact_content_type, contact_source = _generate_contact_sheet_content(
         image_provider,
         source_content=source_content,

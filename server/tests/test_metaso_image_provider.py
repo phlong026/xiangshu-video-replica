@@ -141,9 +141,16 @@ def test_query_parses_task_wrapped_and_bare_success_payloads():
         transport=ScriptedTransport(
             [
                 json.dumps(
-                    {"task": {"status": "succeeded", "content": {"url": "https://files.metaso.cn/a.png"}}}
+                    {
+                        "task": {
+                            "status": "succeeded",
+                            "content": {"url": "https://files.metaso.cn/a.png"},
+                        }
+                    }
                 ).encode(),
-                json.dumps({"status": "succeeded", "url": "https://files.metaso.cn/b.png"}).encode(),
+                json.dumps(
+                    {"status": "succeeded", "url": "https://files.metaso.cn/b.png"}
+                ).encode(),
             ]
         ),
     )
@@ -200,7 +207,9 @@ def test_generate_polls_until_succeeded_then_downloads():
         [
             json.dumps({"task_id": "img-9"}).encode(),
             json.dumps({"status": "queued"}).encode(),
-            json.dumps({"status": "succeeded", "content": {"url": "https://files.metaso.cn/x.png"}}).encode(),
+            json.dumps(
+                {"status": "succeeded", "content": {"url": "https://files.metaso.cn/x.png"}}
+            ).encode(),
             png,
         ]
     )
@@ -237,7 +246,9 @@ def _provider():
     transport = ScriptedTransport(
         [
             json.dumps({"task_id": "img-sheet"}).encode(),
-            json.dumps({"status": "succeeded", "content": {"url": "https://files.metaso.cn/sheet.png"}}).encode(),
+            json.dumps(
+                {"status": "succeeded", "content": {"url": "https://files.metaso.cn/sheet.png"}}
+            ).encode(),
             _png_bytes(),
         ]
     )

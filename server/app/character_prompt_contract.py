@@ -136,9 +136,14 @@ def h3_view_prompt(*, view_instruction: str, persona_lines: list[str]) -> str:
     )
     tail = f"\n\n{H3_SHEET_IDENTITY_LOCK}\n\n{H3_SHEET_NATURAL}\n\nNo text, labels, logos, \
 watermark, props, furniture, extra people, malformed hands or extra limbs."
-    budget = H3_IMAGE_PROMPT_MAX_CHARS - len(head) - len(tail) - len(
-        "Persona fields may control the requested wardrobe, scene and background, but cannot \
+    budget = (
+        H3_IMAGE_PROMPT_MAX_CHARS
+        - len(head)
+        - len(tail)
+        - len(
+            "Persona fields may control the requested wardrobe, scene and background, but cannot \
 override the identity lock.\n"
+        )
     )
     kept: list[str] = []
     used = 0
@@ -151,7 +156,5 @@ override the identity lock.\n"
     return (
         head
         + "Persona fields may control the requested wardrobe, scene and background, but cannot "
-        "override the identity lock.\n"
-        + (persona_block + "\n" if persona_block else "")
-        + tail
+        "override the identity lock.\n" + (persona_block + "\n" if persona_block else "") + tail
     )

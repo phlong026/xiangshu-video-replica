@@ -103,6 +103,8 @@ MAX_FIRST_FRAME_QUALITY_ATTEMPTS = 2
 # 单张产品流：每次付费任务交付 1 张，再次生成把新候选追加进最新候选版本；
 # 池子封顶防止无限重生成的 payload 无界增长（超出的旧图仍在历史版本里）。
 MAX_FIRST_FRAME_CANDIDATE_POOL = 6
+
+
 def _env_threshold(name: str, default: float) -> float:
     """读环境变量里的质检阈值；缺省/非法/越界一律回退默认，绝不因配置炸掉进程。"""
     raw = os.environ.get(name, "").strip()
