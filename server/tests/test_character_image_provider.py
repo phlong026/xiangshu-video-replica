@@ -246,9 +246,7 @@ class _FailingThenOkTransport(FakeApilioTransport):
 
         if self.fail_next_post:
             self.fail_next_post = False
-            self.requests.append(
-                namedtuple("Rec", ["url", "headers", "body"])(url, headers, body)
-            )
+            self.requests.append(namedtuple("Rec", ["url", "headers", "body"])(url, headers, body))
             raise RetryableImageProviderFailed("apilio HTTP 502", rate_limited=False)
         return super().post(url, headers=headers, body=body)
 
@@ -280,9 +278,7 @@ def test_generate_view_reports_fallback_model_error_when_both_fail() -> None:
         def post(self, url, *, headers, body):
             from collections import namedtuple
 
-            self.requests.append(
-                namedtuple("Rec", ["url", "headers", "body"])(url, headers, body)
-            )
+            self.requests.append(namedtuple("Rec", ["url", "headers", "body"])(url, headers, body))
             raise ImageProviderFailed("Apilio returned invalid JSON")
 
     provider = _character_provider(AlwaysFailTransport(response_body=_b64_response(PNG_VIEW)))
