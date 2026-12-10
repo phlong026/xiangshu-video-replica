@@ -181,20 +181,22 @@ def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
 
 
 def get_character_sheet_image_provider(conn: BusinessReadConn) -> ImageProvider:
-    """人物五视图/场景造型专用注入：H3-Image 主路径优先，Apilio 回退。
+    """人物五视图/场景造型专用注入：Apilio sunburst 主备（2026-12-10 用户选定）。
 
-    2026-12-10 起 H3 生图密钥与视频共用同一账号池/单 key 配置；密钥可解析时
-    人物出图统一走 metaso ``image_generation``。首帧管线不受影响，继续走
-    ``get_image_provider``（Apilio），两条管线独立演进。
+    主 gpt-image-2.6-sunburst、备 gpt-image-2.5-sunburst；Apilio 配置缺失时
+    回退 ``get_image_provider``（原 gpt-image-2 通道）。H3-Image 生图代码保留
+    （app/metaso_image.py 与对应 Provider 类），但从默认装配中移除，需要时
+    可重新接入。首帧管线不受影响。
     """
     # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
     from app.character_image_provider import (
-        load_metaso_h3_image_character_provider,
+        ApilioSunburstSheetProvider,
+        load_apilio_character_provider,
     )
 
-    h3_provider = load_metaso_h3_image_character_provider(conn)
-    if h3_provider is not None:
-        return h3_provider
+    apilio_character = load_apilio_character_provider(conn)
+    if apilio_character is not None:
+        return ApilioSunburstSheetProvider(client=apilio_character.client)
     return get_image_provider(conn)
 
 
