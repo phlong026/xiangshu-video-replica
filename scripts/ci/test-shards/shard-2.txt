@@ -12,6 +12,7 @@ server/tests/test_analysis_model_failover.py
 server/tests/test_analysis_scene_boundaries.py
 server/tests/test_async_compat.py
 server/tests/test_character_image_provider.py
+server/tests/test_metaso_image_provider.py
 server/tests/test_character_sheet_admission_contract.py
 server/tests/test_consumption_logs_b3.py
 server/tests/test_customer_center.py

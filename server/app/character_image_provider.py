@@ -22,7 +22,11 @@ from app.character_image_generation import (
     CharacterImageRequest,
     CharacterImageResult,
 )
-from app.character_prompt_contract import CHARACTER_IDENTITY_LOCK, CHARACTER_NATURAL_PHOTO
+from app.character_prompt_contract import (
+    CHARACTER_IDENTITY_LOCK,
+    CHARACTER_NATURAL_PHOTO,
+    h3_view_prompt,
+)
 from app.db_portable import BusinessConnection
 from app.first_frames import (
     APILIO_DEFAULT_BASE_URL,
@@ -30,13 +34,23 @@ from app.first_frames import (
     FIRST_FRAME_MODELS,
     ApilioImageProvider,
     FirstFrameModel,
+    GeneratedImage,
     ImageInput,
     ImageProviderFailed,
     RetryableImageProviderFailed,
 )
+from app.generation import H3ProviderFailed
+from app.metaso_image import (
+    H3_IMAGE_CONTACT_SHEET_SIZE,
+    H3_IMAGE_VIEW_SIZE,
+    MetasoH3ImageClient,
+    h3_image_size_for_aspect,
+    metaso_h3_image_client_from_settings,
+)
 from app.settings import SettingsRepository, SettingsUnavailableError
 
 APILIO_CHARACTER_PROVIDER = "apilio"
+METASO_H3_IMAGE_PROVIDER = "metaso_h3_image"
 
 # 单视角竖版 2:3。取 1024x1536：宽高都能被 16 整除、总像素落在网关非实验
 # 档位内（见 first_frames.FIRST_FRAME_IMAGE_SIZES 注释里的硬约束），且与假
@@ -160,6 +174,112 @@ def apilio_character_model_parameters(model: str) -> tuple[str | None, str | Non
     if model == "nano-banana-pro-2k":
         return CHARACTER_VIEW_ASPECT_RATIO, None
     return None, CHARACTER_VIEW_PIXEL_SIZE
+
+
+class MetasoH3ImageCharacterProvider:
+    """H3-Image 生图主路径：同一实现同时覆盖拼合五视图（edit）与单视角。
+
+    ``edit`` 与 ``generate_view`` 的 model 参数沿用任务/版本上记录的
+    gpt-image-2 / nano-banana-pro-2k，仅作为尺寸语义来源；实际出图统一是
+    MiniMax-H3-Image（供应商只有一个生图模型），provider_task_id 以
+    ``h3img-`` 前缀区分，管理端据此识别真实通道。
+    """
+
+    provider_name = METASO_H3_IMAGE_PROVIDER
+
+    def __init__(self, *, client: MetasoH3ImageClient) -> None:
+        self.client = client
+
+    def edit(
+        self,
+        *,
+        model: FirstFrameModel,
+        prompt: str,
+        source_image: ImageInput,
+        character_reference_images: list[ImageInput],
+        output_count: int,
+        aspect_ratio: str | None = None,
+        size_override: str | None = None,
+    ) -> list[GeneratedImage]:
+        del model  # H3 只有一个生图模型；请求模型名仅保留在任务记录里。
+        if output_count != 1:
+            raise CharacterImageProviderFailed(
+                "CHARACTER_PROVIDER_INVALID_RESPONSE",
+                "character image provider supports output_count=1 only",
+                retriable=False,
+            )
+        size = h3_image_size_for_aspect(aspect_ratio, size_override) or H3_IMAGE_CONTACT_SHEET_SIZE
+        content = self._generate_png(
+            prompt=prompt,
+            source_image=source_image,
+            reference_images=character_reference_images,
+            size=size,
+        )
+        return [GeneratedImage(content=content, content_type="image/png")]
+
+    def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+        # 白名单校验保持与 Apilio 通道一致：未知模型名在付费前明确失败。
+        if str(request.model or "").strip() not in FIRST_FRAME_MODELS:
+            raise CharacterImageProviderFailed(
+                "CHARACTER_PROVIDER_MODEL_UNSUPPORTED",
+                "character image model is not supported",
+                retriable=False,
+            )
+        content = self._generate_png(
+            prompt=h3_view_prompt(
+                view_instruction=CHARACTER_VIEW_PROMPT_FRAGMENTS[request.view_type],
+                persona_lines=character_persona_prompt_lines(request.persona_snapshot),
+            ),
+            source_image=character_source_image(request.source_content),
+            reference_images=[],
+            size=H3_IMAGE_VIEW_SIZE,
+        )
+        return CharacterImageResult(
+            content=content,
+            content_type="image/png",
+            provider_task_id=f"h3img-{hashlib.sha256(content).hexdigest()[:24]}",
+            cost_amount=0.0,
+        )
+
+    def _generate_png(
+        self,
+        *,
+        prompt: str,
+        source_image: ImageInput,
+        reference_images: list[ImageInput],
+        size: str,
+    ) -> bytes:
+        images = [source_image, *reference_images][:3]
+        try:
+            return self.client.generate(
+                prompt=prompt,
+                images=images,
+                size=size,
+                output_format="png",
+            )
+        except H3ProviderFailed as exc:
+            raise CharacterImageProviderFailed(
+                "CHARACTER_PROVIDER_FAILED",
+                "character image provider rejected the request",
+                retriable=bool(getattr(exc, "http_status", None) == 429),
+                http_status=getattr(exc, "http_status", None),
+            ) from exc
+
+
+def load_metaso_h3_image_character_provider(
+    conn: BusinessConnection,
+) -> MetasoH3ImageCharacterProvider | None:
+    """读取 H3 生图密钥构造 Provider；密钥与 H3 视频共用账号池/单 key 配置。
+
+    取不到密钥时返回 None，由装配层回退 Apilio；本函数不做 HTTP 语义。
+    """
+    try:
+        client = metaso_h3_image_client_from_settings(conn)
+    except Exception:
+        return None
+    if client is None:
+        return None
+    return MetasoH3ImageCharacterProvider(client=client)
 
 
 def character_source_image(content: bytes) -> ImageInput:

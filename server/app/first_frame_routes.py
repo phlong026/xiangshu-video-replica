@@ -180,6 +180,24 @@ def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
     )
 
 
+def get_character_sheet_image_provider(conn: BusinessReadConn) -> ImageProvider:
+    """人物五视图/场景造型专用注入：H3-Image 主路径优先，Apilio 回退。
+
+    2026-12-10 起 H3 生图密钥与视频共用同一账号池/单 key 配置；密钥可解析时
+    人物出图统一走 metaso ``image_generation``。首帧管线不受影响，继续走
+    ``get_image_provider``（Apilio），两条管线独立演进。
+    """
+    # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
+    from app.character_image_provider import (
+        load_metaso_h3_image_character_provider,
+    )
+
+    h3_provider = load_metaso_h3_image_character_provider(conn)
+    if h3_provider is not None:
+        return h3_provider
+    return get_image_provider(conn)
+
+
 def get_first_frame_quality_inspector(conn: BusinessReadConn) -> FirstFrameQualityInspector:
     if os.environ.get("VIDEO_REPLICA_FAKE_FIRST_FRAME_QUALITY_INSPECTOR") == "1":
         if is_customer_production():

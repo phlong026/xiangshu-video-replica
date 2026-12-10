@@ -1170,7 +1170,9 @@ def require_character_provider_configured(
     # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
     from app.character_image_provider import (
         APILIO_CHARACTER_PROVIDER,
+        METASO_H3_IMAGE_PROVIDER,
         load_apilio_character_provider,
+        load_metaso_h3_image_character_provider,
     )
 
     if provider_name == APILIO_CHARACTER_PROVIDER:
@@ -1180,6 +1182,14 @@ def require_character_provider_configured(
             503,
             "CHARACTER_PROVIDER_NOT_CONFIGURED",
             "当前角色图片 Provider 尚未配置，请先在管理端保存图像服务配置。",
+        )
+    if provider_name == METASO_H3_IMAGE_PROVIDER:
+        if load_metaso_h3_image_character_provider(conn) is not None:
+            return
+        raise character_error(
+            503,
+            "CHARACTER_PROVIDER_NOT_CONFIGURED",
+            "H3 生图服务尚未配置密钥，请先在管理端保存 H3 API Key。",
         )
     raise character_error(
         503,
@@ -1222,7 +1232,9 @@ def character_provider_for_name(
     # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
     from app.character_image_provider import (
         APILIO_CHARACTER_PROVIDER,
+        METASO_H3_IMAGE_PROVIDER,
         load_apilio_character_provider,
+        load_metaso_h3_image_character_provider,
     )
 
     if provider_name == APILIO_CHARACTER_PROVIDER:
@@ -1233,6 +1245,15 @@ def character_provider_for_name(
             "CHARACTER_PROVIDER_NOT_CONFIGURED",
             "character image provider is not configured",
             # 配置是可恢复状态：任务回队列等管理员补齐，而不是立即判死。
+            retriable=True,
+        )
+    if provider_name == METASO_H3_IMAGE_PROVIDER:
+        h3_configured = load_metaso_h3_image_character_provider(conn) if conn is not None else None
+        if h3_configured is not None:
+            return h3_configured
+        raise CharacterImageProviderFailed(
+            "CHARACTER_PROVIDER_NOT_CONFIGURED",
+            "character image provider is not configured",
             retriable=True,
         )
     raise CharacterImageProviderFailed(
