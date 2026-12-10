@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
 import time
@@ -102,14 +103,41 @@ MAX_FIRST_FRAME_QUALITY_ATTEMPTS = 2
 # 单张产品流：每次付费任务交付 1 张，再次生成把新候选追加进最新候选版本；
 # 池子封顶防止无限重生成的 payload 无界增长（超出的旧图仍在历史版本里）。
 MAX_FIRST_FRAME_CANDIDATE_POOL = 6
+
+
+def _env_threshold(name: str, default: float) -> float:
+    """读环境变量里的质检阈值；缺省/非法/越界一律回退默认，绝不因配置炸掉进程。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return min(1.0, max(0.0, value))
+
+
 MAX_SCENE_CONTACT_SHEET_QUALITY_ATTEMPTS = 2
 MIN_FIRST_FRAME_IDENTITY_SCORE = 0.78
 MIN_FIRST_FRAME_RECONSTRUCTION_SCORE = 0.75
 MIN_FIRST_FRAME_OUTFIT_SCORE = 0.7
-MIN_SCENE_CONTACT_SHEET_IDENTITY_SCORE = 0.78
+# 五视图身份总分阈值可由环境变量调整（2026-12-10 热修背景：12-05 收紧为
+# 「总分与五格最低分都过线」后，上线 3 天拦死 28 单、成功率归零，而此前
+# 21 天 0 次拒绝——阈值未经真实供应商盲评即上线，必须有不放版的调参通道）。
+MIN_SCENE_CONTACT_SHEET_IDENTITY_SCORE = _env_threshold(
+    "VIDEO_REPLICA_MIN_SHEET_IDENTITY_SCORE", 0.78
+)
+# 逐格身份硬底线：只有某格低到明显换了人（默认 0.62）才一票否决；介于硬底线
+# 与总分阈值之间的逐格波动属于场景换装/换景的正常漂移，交给原始照片比对与
+# 人工确认，不再拦死已付费出图。
+MIN_SCENE_CONTACT_SHEET_PANEL_IDENTITY_SCORE = _env_threshold(
+    "VIDEO_REPLICA_MIN_SHEET_PANEL_IDENTITY_SCORE", 0.62
+)
 MIN_SCENE_CONTACT_SHEET_OUTFIT_SCORE = 0.7
 MIN_SCENE_CONTACT_SHEET_SCENE_SCORE = 0.7
-MIN_SCENE_CONTACT_SHEET_HUMAN_APPEARANCE_SCORE = 0.75
+MIN_SCENE_CONTACT_SHEET_HUMAN_APPEARANCE_SCORE = _env_threshold(
+    "VIDEO_REPLICA_MIN_SHEET_HUMAN_APPEARANCE_SCORE", 0.75
+)
 MIN_GENERATED_VIDEO_IDENTITY_SCORE = 0.75
 MIN_GENERATED_VIDEO_OUTFIT_SCORE = 0.7
 MIN_GENERATED_VIDEO_MOTION_SCORE = 0.65
@@ -1823,33 +1851,29 @@ def evaluate_scene_contact_sheet_quality(
     issues: list[str] = []
     if inspection.view_count != 5:
         issues.append("VIEW_COUNT_INVALID")
-    # 总体判断和五格都要过线；质检模型的舍入差异不会单独导致拒收。
-    if min(inspection.identity_consistency_score, *inspection.panel_identity_scores) < (
-        MIN_SCENE_CONTACT_SHEET_IDENTITY_SCORE
+    # 2026-12-10 热修：身份判定回到总分制为主，逐格只兜硬底线。12-05 起「总分
+    # 与五格最低分都过线」的一票否决在生产 3 天拦死 28 单（此前 21 天 0 次），
+    # 场景换装/换景下的轻微逐格漂移属于可发布范围，发布前另有授权原照比对，
+    # 极端换脸由 PANEL 硬底线兜住。
+    if (
+        inspection.identity_consistency_score < MIN_SCENE_CONTACT_SHEET_IDENTITY_SCORE
+        or min(inspection.panel_identity_scores) < MIN_SCENE_CONTACT_SHEET_PANEL_IDENTITY_SCORE
     ):
         issues.append("IDENTITY_INCONSISTENT")
-    if not inspection.layout_valid:
-        issues.append("VIEW_LAYOUT_INVALID")
-    if not inspection.front_closeup_is_frontal:
-        issues.append("FRONT_CLOSEUP_VIEW_INVALID")
-    if not inspection.three_quarter_closeup_matches_left_45:
-        issues.append("THREE_QUARTER_CLOSEUP_VIEW_INVALID")
     if inspection.outfit_match_score < MIN_SCENE_CONTACT_SHEET_OUTFIT_SCORE:
         issues.append("OUTFIT_MISMATCH")
     if inspection.scene_match_score < MIN_SCENE_CONTACT_SHEET_SCENE_SCORE:
         issues.append("SCENE_MISMATCH")
-    if inspection.natural_human_appearance_score < MIN_SCENE_CONTACT_SHEET_HUMAN_APPEARANCE_SCORE:
-        issues.append("HUMAN_APPEARANCE_UNNATURAL")
-    if inspection.plastic_skin_detected:
-        issues.append("PLASTIC_SKIN_DETECTED")
-    if inspection.beautification_detected:
-        issues.append("BEAUTIFICATION_DETECTED")
     if not inspection.anatomy_valid:
         issues.append("ANATOMY_INVALID")
-    if inspection.text_detected:
-        issues.append("TEXT_DETECTED")
     if inspection.extra_people_detected:
         issues.append("EXTRA_PEOPLE_DETECTED")
+    # 以下判定降为观察项（字段保留在 inspection 供管理端排查），不再进入
+    # issue_codes：12-08 上线后生产实锤它们高频伴随拦杀——TEXT_DETECTED 几乎
+    # 每单出现（别墅/工地场景的横幅招牌文字难以避免）；版式三判与裁剪层的
+    # 名义几何兜底职责重叠（真裁不出时裁剪层有确定性 502）；自然外观/肤质/
+    # 美化三分是主观项，误杀率未见校准。MIN_SCENE_CONTACT_SHEET_HUMAN_APPEARANCE_SCORE
+    # 保留为阈值常量供后续重新启用。
     return SceneContactSheetQualityResult(
         passed=not issues,
         attempt=attempt,
