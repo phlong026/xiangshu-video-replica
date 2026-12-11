@@ -1879,9 +1879,19 @@ def test_fixed_delivery_rechecks_own_authority(
 ):
     from types import SimpleNamespace
 
+    from fastapi import Request, Response
+    from httpx import Response as HttpResponse
     from test_account_diagnosis_source import _pool_work
+    from test_admin_session_routes import _managed_video_source
 
     from app.account_diagnosis_resident import _lock_authorized_media
+    from app.admin_auth_routes import (
+        ADMIN_CSRF_HEADER,
+        _exchange_response,
+        _set_admin_session_cookie,
+        create_password_admin_session,
+    )
+    from app.viral_media_preparation import ViralMediaPreparation
 
     actors = diagnosis_principals
     worker, (_, _, _, _, calls) = fixed_r07_fixture(
@@ -1890,6 +1900,36 @@ def test_fixed_delivery_rechecks_own_authority(
     collect = worker.collect
     actor_lease = SimpleNamespace(actor_id=actors.sub_id, wallet_owner_id=actors.wallet_owner_id)
     checked = []
+    admin_headers = {}
+    if mode == "normal_revoked":
+        with psycopg.connect(route_state) as raw:
+            raw.execute(
+                "INSERT INTO users(id,username,display_name,role) "
+                "VALUES ('r07-authority-admin','r07-authority-admin','测试管理员','admin')"
+            )
+        outgoing = client.build_request("POST", "/api/control/admin/session/password")
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": outgoing.url.path,
+                "headers": [(key.lower(), value) for key, value in outgoing.headers.raw],
+                "client": ("127.0.0.1", 50000),
+                "scheme": outgoing.url.scheme,
+                "server": (outgoing.url.host, outgoing.url.port or 80),
+            }
+        )
+        actor, token, csrf, ttl = create_password_admin_session("r07-authority-admin", request)
+        response = Response(status_code=201)
+        _set_admin_session_cookie(response, token, ttl)
+        session = HttpResponse(
+            201,
+            json=_exchange_response(actor, csrf).model_dump(),
+            headers=dict(response.headers),
+            request=outgoing,
+        )
+        client.cookies.extract_cookies(session)
+        admin_headers = {ADMIN_CSRF_HEADER: session.json()["csrf_token"]}
 
     def authorize(conn, versions):
         checked.append(dict(versions))
@@ -1902,6 +1942,10 @@ def test_fixed_delivery_rechecks_own_authority(
                 if work.canonical_account_id != scope.target_account_id:
                     continue
                 raw.execute(
+                    "DELETE FROM viral_content_sources WHERE platform=%s AND video_id=%s",
+                    (work.platform, work.canonical_video_id),
+                )
+                raw.execute(
                     "DELETE FROM viral_media_preparations WHERE platform=%s AND video_id=%s",
                     (work.platform, work.canonical_video_id),
                 )
@@ -1910,6 +1954,8 @@ def test_fixed_delivery_rechecks_own_authority(
                     (work.platform, work.canonical_video_id),
                 )
                 _pool_work(raw, work.canonical_video_id, owner=actor_id)
+                if mode == "normal_revoked" and work.canonical_video_id == "own-1":
+                    _managed_video_source(raw, work.canonical_video_id)
                 raw.execute(
                     "INSERT INTO viral_media_preparations "
                     "(id,platform,video_id,media_kind,status,storage_uri) "
@@ -1931,14 +1977,23 @@ def test_fixed_delivery_rechecks_own_authority(
     delivery = paired._finish_reference_delivery
 
     def revoke_or_replace():
-        with psycopg.connect(route_state) as raw:
-            if mode == "normal_revoked":
-                raw.execute("UPDATE viral_videos SET deleted_at=now() WHERE video_id='own-1'")
-            elif mode == "resume_replaced":
-                raw.execute(
-                    "UPDATE viral_media_preparations SET storage_uri='fake://new-version' "
-                    "WHERE video_id='own-1' AND media_kind='video'"
-                )
+        if mode == "normal_revoked":
+            hidden = client.patch(
+                "/api/control/viral/videos/douyin/own-1/availability",
+                headers={**admin_headers, "Idempotency-Key": "r07-own-hide"},
+                json={"status": "HIDDEN", "confirm": True, "reason": "合成素材下架"},
+            )
+            assert hidden.status_code == 200, hidden.text
+        elif mode == "resume_replaced":
+            prepared, cached = ViralMediaPreparation(storage=storage).fetch(
+                platform="douyin",
+                video_id="own-1",
+                kind="video",
+                prepare=lambda key, _renew: storage.put_object(
+                    key, videos["silent"], content_type="video/mp4"
+                ),
+            )
+            assert not cached and prepared.size > 0
 
     def intercepted(*args):
         revoke_or_replace()
