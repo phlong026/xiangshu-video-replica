@@ -837,24 +837,23 @@ def _finish_reference_delivery(
     with connection() as conn:
         with conn.raw.transaction():
             _verify_reference_own(conn, lease, scope, publication, authorize_own)
-            for name, count in (
-                ("synthesis", 1),
-                ("action_plan", len(publication.report.modules.actionCards.data or [])),
-            ):
-                phase, _ = checkpoint_for(conn, lease=lease, phase=name)
-                if count and phase.status == "pending":
-                    record_phase(conn, lease=lease, phase=name, status="running", processed=0)
-                    record_phase(
-                        conn,
-                        lease=lease,
-                        phase=name,
-                        status="succeeded",
-                        processed=count,
-                        target=phase.target if phase.target is not None else count,
-                    )
-            finish_task(
-                conn, lease=lease, status="PARTIAL", report=publication, error_code=_PARTIAL
-            )
+            from app.account_diagnosis_r10_worker import finish_r10_peer_partial
+            from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
+            from app.storage import StorageBackendUnavailable
+
+            try:
+                finish_r10_peer_partial(
+                    conn, lease=lease, publication=publication, error_code=_PARTIAL
+                )
+            except (
+                OSError,
+                HTTPException,
+                StorageBackendUnavailable,
+                MediaToolFailed,
+                MediaToolUnavailable,
+                MediaValidationFailed,
+            ) as exc:
+                raise ValueError("同行行动的授权或证据不可用") from exc
 
 
 def resume_reference_delivery(
@@ -1148,8 +1147,10 @@ def _run_fixed_reference(
             try:
                 with conn.raw.transaction():
                     _verify_reference_own(conn, lease, scope, publication, authorize_own)
-                    finish_task(
-                        conn, lease=lease, status="PARTIAL", report=publication, error_code=_PARTIAL
+                    from app.account_diagnosis_r10_worker import finish_r10_partial
+
+                    finish_r10_partial(
+                        conn, lease=lease, publication=publication, error_code=_PARTIAL
                     )
             except ValueError:
                 finish_task(
@@ -1217,12 +1218,10 @@ class PairedDiagnosis:
                             base, phase, checkpoint, scope, lease
                         )
                         self._verify_own(conn, publication.report.evidence, versions)
-                        finish_task(
-                            conn,
-                            lease=lease,
-                            status="PARTIAL",
-                            report=publication,
-                            error_code=_PARTIAL,
+                        from app.account_diagnosis_r10_worker import finish_r10_partial
+
+                        finish_r10_partial(
+                            conn, lease=lease, publication=publication, error_code=_PARTIAL
                         )
                 except ValueError:
                     # 旧检查点只有指标组和原值时，无法验证已发布的分析观察及派生授权。
@@ -1608,6 +1607,6 @@ class PairedDiagnosis:
                     target=target,
                     error_code=None if status == "succeeded" else _PARTIAL,
                 )
-            finish_task(
-                conn, lease=lease, status="PARTIAL", report=publication, error_code=_PARTIAL
-            )
+            from app.account_diagnosis_r10_worker import finish_r10_partial
+
+            finish_r10_partial(conn, lease=lease, publication=publication, error_code=_PARTIAL)

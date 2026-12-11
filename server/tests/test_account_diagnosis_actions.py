@@ -20,7 +20,6 @@ from test_account_diagnosis_v2_pg import (
     route_state,  # noqa: F401
 )
 
-from app import account_diagnosis_paired_worker as paired
 from app.account_diagnosis_actions import (
     ActionCard,
     CalendarWeek,
@@ -50,7 +49,7 @@ from app.account_diagnosis_r10_publication import (
     prepare_r10,
     read_r10,
 )
-from app.account_diagnosis_r10_worker import finish_r10_partial, read_published_r10
+from app.account_diagnosis_r10_worker import read_published_r10
 from app.account_diagnosis_scoring import DiagnosisAccount, DiagnosisSnapshot, DiagnosisVideo
 from app.account_link import AccountTarget
 from app.db_portable import BusinessConnection
@@ -409,7 +408,9 @@ def test_r10_m2_worker_persists_authorized_action_report(
                 requested=R10ReportVersion(reportId=report_id, snapshotVersion=version),
             )
 
-    partial = paired.finish_task
+    from app import account_diagnosis_r10_worker as r10_worker
+
+    partial = r10_worker.finish_r10_partial
     attempts = []
     recovering = path.startswith("resume")
     prior_error = "ACCOUNT_DIAGNOSIS_FIXTURE_BENCHMARK_FAILED"
@@ -455,17 +456,8 @@ def test_r10_m2_worker_persists_authorized_action_report(
         task = client.get(task_path, headers=headers).json()
         return {stage["name"]: stage for stage in task["stages"]}
 
-    def finish(conn, *, lease, status, report=None, error_code=None, retryable=False):
-        if status != "PARTIAL" or report is None:
-            return partial(
-                conn,
-                lease=lease,
-                status=status,
-                report=report,
-                error_code=error_code,
-                retryable=retryable,
-            )
-        attempts.append(report.report.analysisStage)
+    def finish(conn, *, lease, publication, error_code, retryable=False):
+        attempts.append(publication.report.analysisStage)
         with conn.raw.transaction():
             if path == "no-source":
                 conn.execute(
@@ -473,10 +465,10 @@ def test_r10_m2_worker_persists_authorized_action_report(
                     "WHERE task_id=%s AND position=%s",
                     (lease.task_id, PHASES.index("snapshot")),
                 )
-            delivered = finish_r10_partial(
+            delivered = partial(
                 conn,
                 lease=lease,
-                publication=report,
+                publication=publication,
                 error_code=error_code,
                 retryable=retryable or path != "normal",
             )
@@ -492,7 +484,7 @@ def test_r10_m2_worker_persists_authorized_action_report(
             diagnosis_analysis=run_pair,
         )
 
-    monkeypatch.setattr(paired, "finish_task", finish)
+    monkeypatch.setattr(r10_worker, "finish_r10_partial", finish)
     assert run() == 1
     if recovering:
         basic = client.get(report_path, headers=headers).json()

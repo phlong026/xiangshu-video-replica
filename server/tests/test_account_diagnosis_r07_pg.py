@@ -292,7 +292,9 @@ def test_r07_fixed_source_worker_and_png(
     assert submitted.status_code == 202
     task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
     path = f"{V2}/reports/{report_id}"
-    finish = paired.finish_task
+    from app import account_diagnosis_r10_worker as r10_worker
+
+    finish = r10_worker.finish_task
     rejected = []
 
     def test_action_boundary(conn, **kwargs):
@@ -323,7 +325,7 @@ def test_r07_fixed_source_worker_and_png(
         assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
         return finish(conn, **kwargs)
 
-    monkeypatch.setattr(paired, "finish_task", test_action_boundary)
+    monkeypatch.setattr(r10_worker, "finish_task", test_action_boundary)
     monkeypatch.setattr(generation_worker, "get_media_storage", lambda conn: storage)
     stopped = []
 
@@ -1288,9 +1290,10 @@ def test_r07_retired_work_discards_only_its_query_scope(
             assert row["source"] != "media" and row["timeMs"] is None
             assert "mediaProvenance" not in row["coveredFields"]
     actions = report["modules"]["actionCards"]["data"]
-    assert len(actions) == 4
-    for card in actions:
-        (evidence_id,) = card["referenceEvidenceRefs"]
+    assert actions and envelope["actionPlan"]
+    action_refs = {ref for card in actions for ref in card["referenceEvidenceRefs"]}
+    assert len(action_refs) == 4
+    for evidence_id in action_refs:
         assert frames[evidence_id]["purpose"] == "frame"
         assert (
             client.get(
@@ -1619,9 +1622,10 @@ def test_r07_audio_only_work_retires_its_source_ranges(
             key: value for key, value in row["counts"].items() if value is not None
         }
     actions = doc["modules"]["actionCards"]["data"]
-    assert len(actions) == 4
-    for card in actions:
-        (ref,) = card["referenceEvidenceRefs"]
+    assert actions and result["actionPlan"]
+    action_refs = {ref for card in actions for ref in card["referenceEvidenceRefs"]}
+    assert len(action_refs) == 4
+    for ref in action_refs:
         assert evidence[ref]["canonicalVideoId"] in {"202", "203", "204", "205"}
         response = client.get(f"{path}/evidence/{ref}/png", headers=actors.sub_headers)
         assert response.status_code == 200
@@ -2333,3 +2337,250 @@ def test_r07_default_asr_real_transport_budget_and_recovery(
         server.shutdown()
         thread.join(timeout=10)
         server.server_close()
+
+
+@pytest.mark.parametrize("recover", (False, True))
+def test_r10_r07_public_report_rechecks_authorized_reference(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, recover
+):
+    actors = diagnosis_principals
+    worker, (manifest, refresh, _, _, calls) = fixed_r07_fixture(
+        client, actors, monkeypatch, storage, videos, tmp_path
+    )
+    submitted = _submit(client, actors.sub_headers, f"shared-r07-r10-{recover}")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+
+    def interrupt(*_args):
+        raise RuntimeError("合成同行阶段已提交，等待重领")
+
+    with monkeypatch.context() as fault:
+        if recover:
+            fault.setattr(paired, "_finish_reference_delivery", interrupt)
+        assert (
+            generation_worker.run_pg_worker_once(
+                worker_id="shared-r07-r10", storage=storage, max_tasks=1, diagnosis_analysis=worker
+            )
+            == 1
+        )
+    if recover:
+        assert client.get(path, headers=actors.sub_headers).json()["snapshotVersion"] == 1
+        with psycopg.connect(route_state) as raw:
+            raw.execute(
+                "UPDATE account_diagnosis_jobs "
+                "SET lease_until=now()-interval '1 second' WHERE id=%s",
+                (task_id,),
+            )
+        assert (
+            generation_worker.run_pg_worker_once(
+                worker_id="shared-r07-r10-resume",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=ReferenceResume("fixed"),
+            )
+            == 1
+        )
+    assert len(calls) == 6
+    response = client.get(path, headers=actors.sub_headers)
+    assert response.status_code == 200, response.text
+    wire = response.json()
+    assert wire["snapshotVersion"] == 2
+    plan = wire["actionPlan"]
+    assert plan and (plan["reportId"], plan["snapshotVersion"]) == (report_id, 2)
+    assert wire["report"]["modules"]["actionCards"]["data"] == [
+        {
+            key: card[key]
+            for key in (
+                "evidenceRefs",
+                "actionId",
+                "priority",
+                "problem",
+                "possibleCause",
+                "steps",
+                "before",
+                "after",
+                "acceptance",
+                "referenceEvidenceRefs",
+            )
+        }
+        for card in plan["actionCards"]
+    ]
+    refs = [ref for card in plan["actionCards"] for ref in card["referenceEvidenceRefs"]]
+    assert refs, [(c["actionId"], c["referenceCoverage"]) for c in plan["actionCards"]]
+    for card in plan["actionCards"]:
+        for own_ref in card["problem"]["evidenceRefs"]:
+            own = client.get(
+                f"{path}/evidence/{own_ref}",
+                headers=actors.sub_headers,
+                params={"snapshotVersion": 2},
+            )
+            assert own.status_code == 200
+            assert (
+                own.json()["evidence"]["canonicalAccountId"]
+                == wire["report"]["account"]["canonicalAccountId"]
+            )
+        for reference in card["references"]:
+            for frame_ref in reference["basisEvidenceRefs"]:
+                evidence = client.get(
+                    f"{path}/evidence/{frame_ref}",
+                    headers=actors.sub_headers,
+                    params={"snapshotVersion": 2},
+                )
+                assert evidence.status_code == 200
+                frame = evidence.json()["evidence"]
+                assert (frame["canonicalAccountId"], frame["canonicalVideoId"]) == (
+                    reference["canonicalAccountId"],
+                    reference["canonicalVideoId"],
+                )
+                assert frame["peerProvenance"]["hasSnapshotPng"] is True
+                assert (
+                    client.get(
+                        f"{path}/evidence/{frame_ref}/png",
+                        headers=actors.sub_headers,
+                        params={"snapshotVersion": 2},
+                    ).status_code
+                    == 200
+                )
+    ref = refs[0]
+    if not recover:
+        entered, release = Event(), Event()
+        read_image = r07.read_peer_image
+
+        def pause_image(*args, **kwargs):
+            entered.set()
+            assert release.wait(20)
+            return read_image(*args, **kwargs)
+
+        with monkeypatch.context() as gate, ThreadPoolExecutor(max_workers=1) as pool:
+            gate.setattr(r07, "read_peer_image", pause_image)
+            pending = pool.submit(client.get, path, headers=actors.sub_headers)
+            try:
+                assert entered.wait(20)
+                with psycopg.connect(route_state, connect_timeout=5) as witness:
+                    assert witness.execute(
+                        "SELECT session_id FROM customer_session_state WHERE user_id=%s "
+                        "FOR UPDATE NOWAIT",
+                        (actors.sub_id,),
+                    ).fetchone()
+            finally:
+                release.set()
+            assert pending.result(timeout=30).status_code == 200
+    with psycopg.connect(route_state) as raw:
+        before = raw.execute(
+            "SELECT r.report_json, r.peer_bindings, p.checkpoint FROM account_diagnosis_jobs j "
+            "JOIN account_diagnosis_job_reports r ON r.id=j.report_snapshot_id "
+            "JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s "
+            "WHERE j.id=%s",
+            (PHASES.index("action_plan"), task_id),
+        ).fetchone()
+        binding = before[1]["peerEvidence"]["frameBindings"][ref]
+        record = before[2]["r10"]
+        assert (record["taskId"], record["actorId"], record["walletOwnerId"]) == (
+            task_id,
+            actors.sub_id,
+            actors.wallet_owner_id,
+        )
+        assert (record["ownSource"]["reportId"], record["ownSource"]["snapshotVersion"]) == (
+            report_id,
+            2,
+        )
+    image = client.get(
+        f"{path}/evidence/{ref}/png", headers=actors.sub_headers, params={"snapshotVersion": 2}
+    )
+    assert image.status_code == 200 and image.content.startswith(b"\x89PNG\r\n\x1a\n")
+    assert client.get(path, headers=actors.outsider_headers).status_code == 404
+    assert (
+        client.get(
+            f"{path}/evidence/{ref}/png", headers=actors.sub_headers, params={"snapshotVersion": 1}
+        ).status_code
+        == 404
+    )
+    permit = next(
+        item
+        for item in manifest["grants"]
+        if item["authorization_id"] == binding["authorization"]["authorizationId"]
+    )
+    permit["authorization_version"] = "synthetic-revoked"
+    refresh()
+    after = client.get(path, headers=actors.sub_headers).json()
+    assert after["snapshotVersion"] == 2 and after["actionPlan"]
+    assert ref not in [
+        v for card in after["actionPlan"]["actionCards"] for v in card["referenceEvidenceRefs"]
+    ]
+    assert ref not in [
+        v
+        for card in after["report"]["modules"]["actionCards"]["data"] or []
+        for v in card["referenceEvidenceRefs"]
+    ]
+    assert (
+        client.get(
+            f"{path}/evidence/{ref}/png", headers=actors.sub_headers, params={"snapshotVersion": 2}
+        ).status_code
+        == 404
+    )
+    with psycopg.connect(route_state) as raw:
+        final = raw.execute(
+            "SELECT r.report_json, r.peer_bindings, p.checkpoint FROM account_diagnosis_jobs j "
+            "JOIN account_diagnosis_job_reports r ON r.id=j.report_snapshot_id "
+            "JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s "
+            "WHERE j.id=%s",
+            (PHASES.index("action_plan"), task_id),
+        ).fetchone()
+    assert final == before
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    actors.set_sub_scope(client, ["viral_data"])
+    assert client.get(path, headers=actors.sub_headers).status_code == 403
+
+
+def test_r10_source_change_after_action_before_publish_fails_closed(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path
+):
+    from app import account_diagnosis_r10_worker as r10_worker
+
+    actors = diagnosis_principals
+    worker, (manifest, refresh, _, _, _) = fixed_r07_fixture(
+        client, actors, monkeypatch, storage, videos, tmp_path, versioned=True
+    )
+    submitted = _submit(client, actors.sub_headers, "shared-r10-source-change")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    original = r10_worker.record_r10_delivery
+    changes = []
+
+    def change_after_action(conn, **kwargs):
+        original(conn, **kwargs)
+        assert kwargs["delivery"].action_reference_refs
+        grant = next(
+            row for row in manifest["grants"] if row["video_id"] == "201" and row["allow_audio"]
+        )
+        grant["receipts"][0]["kind"] = "real"
+        refresh()
+        changes.append(True)
+
+    monkeypatch.setattr(r10_worker, "record_r10_delivery", change_after_action)
+    assert (
+        generation_worker.run_pg_worker_once(
+            worker_id="shared-r10-source-change",
+            storage=storage,
+            max_tasks=1,
+            diagnosis_analysis=worker,
+        )
+        == 1
+    )
+    assert changes == [True]
+    path = f"{V2}/reports/{report_id}"
+    report = client.get(path, headers=actors.sub_headers).json()
+    assert report["snapshotVersion"] == 1 and report["actionPlan"] is None
+    task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    with psycopg.connect(route_state) as raw:
+        assert raw.execute(
+            "SELECT checkpoint FROM account_diagnosis_job_phases WHERE task_id=%s AND position=%s",
+            (task_id, PHASES.index("action_plan")),
+        ).fetchone() == (None,)
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]

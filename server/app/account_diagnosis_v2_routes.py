@@ -21,6 +21,7 @@ from app.account_diagnosis_contract import (
 )
 from app.account_diagnosis_job import (
     DEFAULT_CONFIG_VERSION,
+    PHASES,
     DiagnosisReportSnapshot,
     DiagnosisTask,
     cancel_task,
@@ -30,7 +31,16 @@ from app.account_diagnosis_job import (
     quote_task,
     submit_task,
 )
-from app.auth import AuthenticatedUser, Database, get_current_user, get_database
+from app.account_diagnosis_r10 import R10ActionPlan, R10ReportVersion
+from app.account_diagnosis_r10_worker import read_published_r10
+from app.auth import (
+    AuthenticatedUser,
+    Database,
+    ReadDatabase,
+    ShortAuthUser,
+    get_current_user,
+    get_database,
+)
 from app.db_portable import BusinessConnection
 
 BusinessText = Annotated[
@@ -174,6 +184,7 @@ class DiagnosisReportResponse(DiagnosisModel):
     kind: Literal["basic", "final"]
     createdAt: AwareDatetime
     report: DiagnosisReportDocumentV2
+    actionPlan: R10ActionPlan | None = None
 
 
 class DiagnosisEvidenceResponse(DiagnosisModel):
@@ -220,13 +231,59 @@ def _report_response(
     conn: BusinessConnection, *, actor_id: str, report_id: str
 ) -> DiagnosisReportResponse:
     snapshot = get_task_report(conn, actor_id=actor_id, report_id=report_id)
+    report = _snapshot_document(snapshot)
+
+    def read_reference(
+        conn: BusinessConnection,
+        actor: str,
+        current: DiagnosisReportSnapshot,
+        evidence: DiagnosisEvidence,
+    ) -> bool:
+        read_png = prepare_authorized_peer_png(
+            conn, actor_id=actor, snapshot=current, evidence_id=evidence.evidenceId
+        )
+        return read_png is not None and read_png() is not None
+
+    plan = read_published_r10(
+        conn,
+        actor_id=actor_id,
+        requested=R10ReportVersion(reportId=report_id, snapshotVersion=snapshot.version),
+        read_reference=read_reference,
+    )
+    if plan is not None:
+        from app.account_diagnosis_r10_publication import _module
+
+        document = report.model_dump(mode="json")
+        document["modules"]["actionCards"] = _module(plan).model_dump(mode="json")
+        report = validate_report_document(document)
+    elif snapshot.kind == "final":
+        # 无法恢复同版私有计划时不把旧的行动参考当成当前授权。
+        row = conn.execute(
+            "SELECT checkpoint->'r10' FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            (snapshot.source_task_id, PHASES.index("action_plan")),
+        ).fetchone()
+        if row and row[0] is not None:
+            document = report.model_dump(mode="json")
+            section = document["modules"]["actionCards"]
+            for card in section["data"] or []:
+                card["referenceEvidenceRefs"] = []
+            if section["data"]:
+                section["status"] = "partial"
+                section["missingReasons"] = list(
+                    dict.fromkeys(
+                        (*section["missingReasons"], "R10_REFERENCE_AUTHORIZATION_UNVERIFIED")
+                    )
+                )
+            report = validate_report_document(document)
     return DiagnosisReportResponse(
         taskId=snapshot.task_id,
         reportId=snapshot.report_id,
         snapshotVersion=snapshot.version,
         kind=snapshot.kind,
         createdAt=snapshot.created_at,
-        report=_snapshot_document(snapshot),
+        report=report,
+        actionPlan=plan,
     )
 
 
@@ -334,7 +391,7 @@ def cancel_account_diagnosis_v2_task(
 
 @router.get("/reports/{report_id}", responses=_REPORT_ERRORS)
 def get_account_diagnosis_v2_report(
-    report_id: DiagnosisId, user: AuthenticatedUser, conn: Database, response: Response
+    report_id: DiagnosisId, user: ShortAuthUser, conn: ReadDatabase, response: Response
 ) -> DiagnosisReportResponse:
     response.headers["Cache-Control"] = "no-store"
     return _report_response(conn, actor_id=user.id, report_id=report_id)

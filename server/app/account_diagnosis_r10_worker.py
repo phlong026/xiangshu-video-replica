@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError, model_validator
 
 from app.account_diagnosis_contract import (
+    DiagnosisEvidence,
     DiagnosisId,
     DiagnosisModel,
     DiagnosisReportPublication,
@@ -168,6 +169,168 @@ def finish_r10_partial(
             report=delivery.publication,
             error_code=error_code,
             retryable=retryable,
+        )
+
+
+def finish_r10_peer_partial(
+    conn: BusinessConnection,
+    *,
+    lease: DiagnosisLease,
+    publication: DiagnosisReportPublication,
+    error_code: str = _PARTIAL,
+) -> DiagnosisTask:
+    """在同一租约事务中核对同行来源、生成行动并发布。"""
+    import json
+
+    from app.account_diagnosis_peer_evidence import DiagnosisPeerEvidenceCheckpoint
+    from app.account_diagnosis_r07 import (
+        PrivatePeerEvidence,
+        SourceViewChanged,
+        read_peer_image,
+        reconcile_versioned_sources,
+        verify_peer_delivery,
+        verify_source_identity,
+        verify_source_queries,
+        without_source_claims,
+    )
+    from app.account_diagnosis_r07_authority import fixed_reference_authority
+    from app.account_diagnosis_r10_publication import R10PeerInputs
+    from app.media_routes import storage_for_asset
+
+    with conn.raw.transaction():
+        capture = load_r10_capture(conn, lease=lease, publication=publication)
+        phase, checkpoint = checkpoint_for(conn, lease=lease, phase="reference_analysis")
+        if phase.status != "succeeded" or not isinstance(checkpoint, dict):
+            raise ValueError("同行阶段尚未固定")
+        stage = DiagnosisPeerEvidenceCheckpoint.model_validate(checkpoint.get("peerEvidence"))
+        private = PrivatePeerEvidence.model_validate(checkpoint.get("peerPrivate"))
+        private = private.retained_source_queries()
+        if (
+            stage.taskId,
+            stage.reportId,
+            stage.actorId,
+            stage.walletOwnerId,
+            stage.canonicalAccountId,
+        ) != (
+            lease.task_id,
+            lease.report_id,
+            lease.actor_id,
+            lease.wallet_owner_id,
+            capture.scope.target_account_id,
+        ):
+            raise ValueError("同行证据不属于当前任务")
+        # 身份或报告范围异常时不能向外部权威查询。
+        verify_source_identity(private, scope=capture.scope, actor_id=lease.actor_id)
+        authority = fixed_reference_authority(versioned=private.versioned)
+        if authority is None or not authority.grants:
+            raise ValueError("同行权威不可用")
+        if private.versioned:
+            private, invalid = reconcile_versioned_sources(
+                private, authority, actor_id=lease.actor_id
+            )
+            if invalid:
+                publication = without_source_claims(publication, invalid)
+        try:
+            verify_peer_delivery(
+                stage,
+                private,
+                publication.report,
+                scope=capture.scope,
+                actor_id=lease.actor_id,
+                authority=authority,
+                resolve_storage=lambda uri: storage_for_asset(conn, uri),
+            )
+        except SourceViewChanged:
+            if private.versioned:
+                raise
+            publication = without_source_claims(publication, set(private.sources))
+            private = private.model_copy(update={"sources": {}, "queries": []})
+            verify_peer_delivery(
+                stage,
+                private,
+                publication.report,
+                scope=capture.scope,
+                actor_id=lease.actor_id,
+                authority=authority,
+                resolve_storage=lambda uri: storage_for_asset(conn, uri),
+            )
+
+        def verify_frame(frame: DiagnosisEvidence, raw: DiagnosisEvidence) -> bool:
+            binding = stage.frameBindings.get(frame.evidenceId)
+            image = private.images.get(frame.evidenceId)
+            if (
+                binding is None
+                or image is None
+                or binding.purpose != "frame"
+                or binding.sourceObservationRef != raw.evidenceId
+            ):
+                return False
+            verify_source_queries(
+                private, scope=capture.scope, actor_id=lease.actor_id, authority=authority
+            )
+            return bool(
+                read_peer_image(
+                    binding,
+                    image,
+                    scope=capture.scope,
+                    actor_id=lease.actor_id,
+                    authority=authority,
+                    resolve_storage=lambda uri: storage_for_asset(conn, uri),
+                )
+            )
+
+        peers = R10PeerInputs(
+            scope=capture.scope,
+            actor_id=lease.actor_id,
+            version=capture.version,
+            frame_sources={
+                ref: row.sourceObservationRef
+                for ref, row in stage.frameBindings.items()
+                if row.purpose == "frame"
+            },
+            verify_frame=verify_frame,
+        )
+        delivery = prepare_r10(
+            publication,
+            capture.snapshot,
+            version=capture.version,
+            scope=capture.scope,
+            actor_id=lease.actor_id,
+            own_source=capture.own_source,
+            peers=peers,
+        )
+        # 行动帧授权清单与同版投影及最终快照一起提交。
+        checkpoint["peerEvidence"]["actionReferenceRefs"] = list(delivery.action_reference_refs)
+        checkpoint["peerPrivate"] = private.model_dump(mode="json")
+        conn.execute(
+            "UPDATE account_diagnosis_job_phases SET checkpoint=%s::jsonb "
+            "WHERE task_id=%s AND position=%s",
+            (
+                json.dumps(checkpoint, ensure_ascii=False),
+                lease.task_id,
+                PHASES.index("reference_analysis"),
+            ),
+        )
+        synthesis, _ = checkpoint_for(conn, lease=lease, phase="synthesis")
+        if synthesis.status == "pending":
+            record_phase(conn, lease=lease, phase="synthesis", status="running", processed=0)
+            record_phase(
+                conn,
+                lease=lease,
+                phase="synthesis",
+                status="succeeded",
+                processed=1,
+                target=synthesis.target if synthesis.target is not None else 1,
+            )
+        record_r10_delivery(
+            conn,
+            lease=lease,
+            delivery=delivery,
+            own_source=capture.own_source,
+            error_code=error_code,
+        )
+        return finish_task(
+            conn, lease=lease, status="PARTIAL", report=delivery.publication, error_code=error_code
         )
 
 

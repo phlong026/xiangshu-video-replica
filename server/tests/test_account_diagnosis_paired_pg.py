@@ -554,6 +554,12 @@ def test_resident_m2_round_uses_normal_http_receipts_and_asset_permission(
             )
     else:
         assert doc["snapshotVersion"] == 2
+        if mode in {"serial", "resume", "checkpoint_resumed"}:
+            assert doc["actionPlan"] is not None
+            assert (doc["actionPlan"]["reportId"], doc["actionPlan"]["snapshotVersion"]) == (
+                task["reportId"],
+                2,
+            )
         assert state[2] == (2 if mode in {"resume", "checkpoint_resumed"} else 1)
         report = doc["report"]
         evaluation = report["modules"]["contentEvaluation"]["data"]

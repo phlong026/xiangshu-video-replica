@@ -886,18 +886,29 @@ def _render_report(
                 resolve_storage=lambda uri: storage_for_asset(conn, uri),
             )
 
+        # R10 参考已依据当前来源挑选；最终校验再换版时不可沿用旧行动。
+        action_row = conn.execute(
+            "SELECT checkpoint->'r10' FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            (job["id"], PHASES.index("action_plan")),
+        ).fetchone()
+        r10_references = bool(action_row and action_row[0] and stage.actionReferenceRefs)
         try:
             if private.versioned:
                 private, invalid = reconcile_versioned_sources(
                     private, authority, actor_id=job["actor_id"]
                 )
                 if invalid:
+                    if r10_references:
+                        raise ValueError("行动参考的同行来源已经变化")
                     if payload.report.completeness != "partial":
                         raise ValueError("同行来源换版尚未通过整组复核")
                     payload = without_source_claims(payload, invalid)
             try:
                 verify(payload, private)
             except SourceViewChanged:
+                if r10_references:
+                    raise ValueError("行动参考的同行来源已经变化") from None
                 if private.versioned or payload.report.completeness != "partial":
                     raise
                 payload = without_source_claims(payload, set(private.sources))
@@ -916,6 +927,32 @@ def _render_report(
             "peerEvidence": peer_checkpoint,
             "peerPrivate": private.model_dump(mode="json"),
         }
+    action_row = conn.execute(
+        "SELECT checkpoint->'r10' FROM account_diagnosis_job_phases "
+        "WHERE task_id=%s AND position=%s",
+        (job["id"], PHASES.index("action_plan")),
+    ).fetchone()
+    if action_row and action_row[0] is not None:
+        from app.account_diagnosis_r10_publication import _module
+        from app.account_diagnosis_r10_worker import _R10Checkpoint
+
+        saved = _R10Checkpoint.model_validate(action_row[0])
+        if (
+            saved.taskId,
+            saved.actorId,
+            saved.walletOwnerId,
+            saved.canonicalAccountId,
+            saved.plan.reportId,
+            saved.plan.snapshotVersion,
+        ) != (
+            job["id"],
+            job["actor_id"],
+            job["wallet_owner_id"],
+            canonical,
+            job["report_id"],
+            2,
+        ) or payload.report.modules.actionCards != _module(saved.plan):
+            raise ValueError("行动检查点与当前报告不一致")
     serialized = serialize_report_snapshot(
         payload.report,
         report_id=job["report_id"],
