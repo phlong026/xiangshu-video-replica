@@ -118,7 +118,7 @@ REPO_ROOT = SERVER_DIR.parent
 # 发布域三表平台 CHECK 的快手值，计数不变，digest 随约束定义重算。
 # 20261120T1000_account_diagnosis（账号诊断 P0）再追加两张表并种子价目行，
 # counts/表名集/digest 均按上方 HEAD_SCHEMA_COUNTS 注释重算。
-HEAD_REVISION = "20261211T1100_m2_cover_merge"
+HEAD_REVISION = "20261211T1200_r07_cover_merge"
 
 
 @pytest.mark.pg
@@ -471,11 +471,11 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
 # 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
-    "check_constraints": 440,
-    "columns": 1737,
+    "check_constraints": 441,
+    "columns": 1738,
     "foreign_keys": 245,
     "identity_columns": 1,
-    "jsonb_columns": 23,
+    "jsonb_columns": 24,
     "partial_indexes": 57,
     "primary_keys": 152,
     "sequences": 9,
@@ -768,7 +768,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
 # 账号诊断 V2 追加任务及关联的四张表，M2 再追加画像修订表。PG 16.15 实测空库、
 # M1 和已支持历史起点升级至 M2 的目录一致。
-HEAD_SCHEMA_DIGEST = "7ad937dbed95b71bbad0bbeb28a870f15506d3fbfa33f9e5a427c941fb6b1eac"
+HEAD_SCHEMA_DIGEST = "ca50fd6c533f11ffba9c32b8f36d0fb419d3050d613284fd00672fc44d347a31"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

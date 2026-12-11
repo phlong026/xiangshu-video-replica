@@ -29,7 +29,7 @@ ACTIVATIONS_TABLE = "activation_code_activations"
 EVENTS_TABLE = "activation_code_events"
 
 # 固定迁移链尾，升级和拒绝有损降级后均须保留唯一版本行。
-_HEAD_REVISION = "20261211T1100_m2_cover_merge"
+_HEAD_REVISION = "20261211T1200_r07_cover_merge"
 
 
 def _pg_dsn() -> str:

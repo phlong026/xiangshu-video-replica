@@ -52,6 +52,8 @@ from app.first_frames import (
     GeneratedVideoQualityResult,
     ImageInput,
     evaluate_generated_video_quality,
+    latest_ordinary_first_frame_candidates,
+    latest_ordinary_first_frame_selection,
 )
 from app.h3_prompts import (
     FORMATTER_VERSION,
@@ -80,7 +82,15 @@ from app.permissions import (
     require_project_access,
     write_audit,
 )
+from app.replica_continuation import continuation_shot_card
 from app.settings import SettingsRepository, SettingsUnavailableError
+from app.source_frames import (
+    current_project_reference_asset_id,
+    latest_scoped_source_selection,
+    project_source_selections,
+    require_source_video_access,
+)
+from app.source_frames import latest_version as latest_matching_version
 from app.storage import (
     StorageAdapter,
     StorageBackendUnavailable,
@@ -220,6 +230,7 @@ class ScriptRequest(BaseModel):
     source: Literal["original", "custom", "no_narration"]
     text: str = Field(max_length=8000)
     shot_card_version_id: str = Field(min_length=1)
+    analysis_id: str | None = Field(default=None, min_length=1)
 
 
 class PromptCompileRequest(BaseModel):
@@ -228,6 +239,8 @@ class PromptCompileRequest(BaseModel):
     script_version_id: str = Field(min_length=1)
     shot_card_version_id: str = Field(min_length=1)
     first_frame_asset_id: str = Field(min_length=1)
+    analysis_id: str | None = Field(default=None, min_length=1)
+    first_frame_selection_version_id: str | None = Field(default=None, min_length=1)
     # 编译/预览的时长上限与 CUSTOMER_DURATION_OPTIONS 同源（4–30）；复刻流调用方
     # 的源片 ≤15 秒，实际取值仍 ≤15，这里放宽只为独立创作长档可用。
     output_duration_seconds: int = Field(ge=4, le=30)
@@ -235,6 +248,12 @@ class PromptCompileRequest(BaseModel):
     ratio: Literal["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"] = "adaptive"
     timeline_policy: Literal["preserve", "scale_confirmed"] = "preserve"
     opening_action: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_final_scope(self) -> PromptCompileRequest:
+        if (self.analysis_id is None) != (self.first_frame_selection_version_id is None):
+            raise ValueError("诊断拆解版本和首帧选定版本必须同时提供。")
+        return self
 
 
 class PromptPreviewRequest(BaseModel):
@@ -1138,8 +1157,17 @@ def require_latest_version(
     code: str,
     message: str,
     extra: dict[str, Any] | None = None,
+    source_asset_id: str | None = None,
 ) -> None:
-    latest = latest_version(conn, project_id=project_id, kind=kind)
+    if source_asset_id is not None and kind in {"shot_card", SCRIPT_KIND}:
+        shot_card = latest_ordinary_shot_card(conn, project_id, source_asset_id)
+        latest = (
+            _latest_script_for_shot(conn, project_id, shot_card)
+            if kind == SCRIPT_KIND
+            else shot_card
+        )
+    else:
+        latest = latest_version(conn, project_id=project_id, kind=kind)
     if latest is None or str(latest["id"]) != str(row["id"]):
         raise generation_error(409, code, message, extra=extra)
 
@@ -1157,10 +1185,20 @@ def version_state(
         project_id=project_id,
         action=f"{kind}.read",
     )
-    row = latest_version(conn, project_id=project_id, kind=kind)
+    source_asset_id = (
+        current_project_reference_asset_id(conn, project_id)
+        if kind in {H3_PROMPT_KIND, SCRIPT_KIND}
+        else None
+    )
+    if source_asset_id is None:
+        row = latest_version(conn, project_id=project_id, kind=kind)
+    elif kind == SCRIPT_KIND:
+        row = _latest_script_for_source(conn, project_id, source_asset_id)
+    else:
+        row = _latest_prompt_for_source(conn, project_id, source_asset_id)
     if row is None:
         return VersionState(version=None, stale=False, stale_reasons=[])
-    reasons = version_stale_reasons(conn, row=row)
+    reasons = version_stale_reasons(conn, row=row, source_asset_id=source_asset_id)
     return VersionState(
         version=version_result(row),
         stale=bool(reasons),
@@ -1168,24 +1206,107 @@ def version_state(
     )
 
 
-def version_stale_reasons(conn: BusinessConnection, *, row: BusinessRow) -> list[str]:
+def latest_ordinary_shot_card(
+    conn: BusinessConnection, project_id: str, source_asset_id: str | None
+) -> BusinessRow | None:
+    if source_asset_id is None:
+        return latest_version(conn, project_id=project_id, kind="shot_card")
+    analysis = latest_matching_version(conn, project_id, "analysis", asset_id=source_asset_id)
+    if analysis is None:
+        return None
+    return latest_matching_version(
+        conn,
+        project_id,
+        "shot_card",
+        asset_id=source_asset_id,
+        match={"source_analysis_version_id": str(analysis["id"])},
+    )
+
+
+def _latest_script_for_shot(
+    conn: BusinessConnection, project_id: str, shot_card: BusinessRow | None
+) -> BusinessRow | None:
+    if shot_card is None:
+        return None
+    return latest_matching_version(
+        conn, project_id, SCRIPT_KIND, match={"shot_card_version_id": str(shot_card["id"])}
+    )
+
+
+def _latest_script_for_source(
+    conn: BusinessConnection, project_id: str, source_asset_id: str
+) -> BusinessRow | None:
+    current = _latest_script_for_shot(
+        conn, project_id, latest_ordinary_shot_card(conn, project_id, source_asset_id)
+    )
+    if current is not None:
+        return current
+    # 口播版本没有 asset_id，以保存时所关联的分镜确定源视频。
+    row = conn.execute(
+        """
+        SELECT script.* FROM versions script
+        JOIN versions shot ON shot.project_id=script.project_id
+          AND shot.kind='shot_card'
+          AND shot.id=script.payload_json::jsonb ->> 'shot_card_version_id'
+        WHERE script.project_id=%s AND script.kind=%s AND shot.asset_id=%s
+        ORDER BY script.version_number DESC LIMIT 1
+        """,
+        (project_id, SCRIPT_KIND, source_asset_id),
+    ).fetchone()
+    return cast(BusinessRow, row) if row is not None else None
+
+
+def _latest_prompt_for_source(
+    conn: BusinessConnection, project_id: str, source_asset_id: str
+) -> BusinessRow | None:
+    source_ids = [
+        str(row["id"]) for row in project_source_selections(conn, project_id, source_asset_id)
+    ]
+    # 较早的终稿可通过已保存的首帧选定补回源画面身份。
+    row = conn.execute(
+        """
+        SELECT prompt.* FROM versions prompt
+        LEFT JOIN versions selected ON selected.project_id=prompt.project_id
+          AND selected.kind='first_frame_selection'
+          AND selected.id=prompt.payload_json::jsonb ->> 'first_frame_selection_version_id'
+        LEFT JOIN versions candidates ON candidates.project_id=prompt.project_id
+          AND candidates.kind='first_frame_candidates'
+          AND candidates.id=selected.payload_json::jsonb ->> 'first_frame_candidates_version_id'
+        WHERE prompt.project_id=%s AND prompt.kind=%s AND COALESCE(
+            prompt.payload_json::jsonb ->> 'source_frame_selection_version_id',
+            candidates.payload_json::jsonb ->> 'source_frame_selection_version_id'
+        )=ANY(%s::text[])
+        ORDER BY prompt.version_number DESC LIMIT 1
+        """,
+        (project_id, H3_PROMPT_KIND, source_ids),
+    ).fetchone()
+    return cast(BusinessRow, row) if row is not None else None
+
+
+def version_stale_reasons(
+    conn: BusinessConnection, *, row: BusinessRow, source_asset_id: str | None = None
+) -> list[str]:
     project_id = str(row["project_id"])
     kind = str(row["kind"])
     payload = json.loads(str(row["payload_json"]))
     reasons: list[str] = []
 
     if kind == SCRIPT_KIND:
-        shot_card = latest_version(conn, project_id=project_id, kind="shot_card")
+        shot_card = latest_ordinary_shot_card(conn, project_id, source_asset_id)
         if shot_card is None or payload.get("shot_card_version_id") != str(shot_card["id"]):
             reasons.append("SHOT_CARD_SUPERSEDED")
         else:
-            reasons.extend(shot_card_stale_reasons(conn, row=shot_card))
+            reasons.extend(
+                shot_card_stale_reasons(conn, row=shot_card, source_asset_id=source_asset_id)
+            )
         return reasons
 
     if kind != H3_PROMPT_KIND:
         return reasons
 
-    current_prompt = latest_version(conn, project_id=project_id, kind=H3_PROMPT_KIND)
+    current_prompt = (
+        row if source_asset_id else latest_version(conn, project_id=project_id, kind=H3_PROMPT_KIND)
+    )
     if current_prompt is None or str(current_prompt["id"]) != str(row["id"]):
         reasons.append("PROMPT_SUPERSEDED")
 
@@ -1205,26 +1326,31 @@ def version_stale_reasons(conn: BusinessConnection, *, row: BusinessRow) -> list
         reasons.append("TEMPLATE_SUPERSEDED")
 
     source_context = payload.get("prompt_context") or {}
+    shot_card = latest_ordinary_shot_card(conn, project_id, source_asset_id)
     frozen_script_id = payload.get("script_version_id") or source_context.get("script_version_id")
     if isinstance(frozen_script_id, str):
-        script = latest_version(conn, project_id=project_id, kind=SCRIPT_KIND)
+        if source_asset_id is None:
+            script = latest_version(conn, project_id=project_id, kind=SCRIPT_KIND)
+        else:
+            script = _latest_script_for_shot(conn, project_id, shot_card)
         if script is None or frozen_script_id != str(script["id"]):
             reasons.append("SCRIPT_SUPERSEDED")
-        else:
+        elif source_asset_id is None:
             reasons.extend(version_stale_reasons(conn, row=script))
 
     frozen_shot_card_id = payload.get("shot_card_version_id") or source_context.get(
         "shot_card_version_id"
     )
     if isinstance(frozen_shot_card_id, str):
-        shot_card = latest_version(conn, project_id=project_id, kind="shot_card")
         if shot_card is None or frozen_shot_card_id != str(shot_card["id"]):
             if "SHOT_CARD_SUPERSEDED" not in reasons:
                 reasons.append("SHOT_CARD_SUPERSEDED")
         else:
             reasons.extend(
                 reason
-                for reason in shot_card_stale_reasons(conn, row=shot_card)
+                for reason in shot_card_stale_reasons(
+                    conn, row=shot_card, source_asset_id=source_asset_id
+                )
                 if reason not in reasons
             )
 
@@ -1241,6 +1367,14 @@ def version_stale_reasons(conn: BusinessConnection, *, row: BusinessRow) -> list
     except HTTPException:
         reasons.append("FIRST_FRAME_SUPERSEDED")
         return reasons
+
+    if source_asset_id is not None:
+        current_source = latest_scoped_source_selection(conn, project_id, source_asset_id)
+        if current_source is None or current_source["id"] != current_sources.get(
+            "source_frame_selection_version_id"
+        ):
+            reasons.append("FIRST_FRAME_SUPERSEDED")
+            return reasons
 
     for key in (
         "first_frame_candidates_version_id",
@@ -1261,15 +1395,14 @@ def shot_card_stale_reasons(
     conn: BusinessConnection,
     *,
     row: BusinessRow,
+    source_asset_id: str | None = None,
 ) -> list[str]:
     payload = json.loads(str(row["payload_json"]))
     source_analysis_version_id = payload.get("source_analysis_version_id")
     if not isinstance(source_analysis_version_id, str):
         return []
-    analysis = latest_version(
-        conn,
-        project_id=str(row["project_id"]),
-        kind="analysis",
+    analysis = latest_matching_version(
+        conn, str(row["project_id"]), "analysis", asset_id=source_asset_id
     )
     if analysis is None or source_analysis_version_id != str(analysis["id"]):
         return ["ANALYSIS_SUPERSEDED"]
@@ -1281,23 +1414,14 @@ def confirmed_first_frame_sources(
     *,
     project_id: str,
     first_frame_asset_id: str,
+    selection_version_id: str | None = None,
 ) -> dict[str, Any]:
-    require_confirmed_first_frame(
+    selection = require_confirmed_first_frame(
         conn,
         project_id=project_id,
         first_frame_asset_id=first_frame_asset_id,
+        selection_version_id=selection_version_id,
     )
-    selection = latest_version(
-        conn,
-        project_id=project_id,
-        kind="first_frame_selection",
-    )
-    if selection is None:
-        raise generation_error(
-            409,
-            "FIRST_FRAME_CONFIRMATION_REQUIRED",
-            "Confirm a first-frame candidate before compiling or submitting H3 generation.",
-        )
     # 历史版本放开：来源绑定与确认记录同源——从 selection 指向的候选版本读取，
     # 而不是最新版本（用户可能显式选择了历史图，其输入绑定属于旧版本）。
     selection_payload = json.loads(str(selection["payload_json"]))
@@ -1349,6 +1473,113 @@ def confirmed_first_frame_sources(
     }
 
 
+def scoped_prompt_first_frame_sources(
+    conn: BusinessConnection,
+    *,
+    actor: CurrentUser,
+    project_id: str,
+    analysis_id: str,
+    first_frame_asset_id: str,
+    selection_id: str | None,
+) -> dict[str, Any]:
+    from app.first_frames import (
+        FIRST_FRAME_CANDIDATES_KIND,
+        current_first_frame_candidates,
+        first_frame_scope,
+        latest_scoped_first_frame_selection,
+        matches_first_frame_scope,
+        require_first_frame_scope,
+    )
+
+    if selection_id is None:
+        raise generation_error(409, "FIRST_FRAME_CONFIRMATION_REQUIRED", "请先确认首帧。")
+    sources = confirmed_first_frame_sources(
+        conn,
+        project_id=project_id,
+        first_frame_asset_id=first_frame_asset_id,
+        selection_version_id=selection_id,
+    )
+    source_id = sources.get("source_frame_selection_version_id")
+    if not isinstance(source_id, str):
+        raise generation_error(409, "FIRST_FRAME_CONFIRMATION_REQUIRED", "首帧缺少源画面。")
+    source_asset_id = require_first_frame_scope(conn, actor, project_id, analysis_id, source_id)
+    candidate = require_version(
+        conn,
+        version_id=sources["first_frame_candidates_version_id"],
+        project_id=project_id,
+        kind=FIRST_FRAME_CANDIDATES_KIND,
+    )
+    payload = json.loads(str(candidate["payload_json"]))
+    if not matches_first_frame_scope(payload, analysis_id, source_id):
+        raise generation_error(
+            409, "FIRST_FRAME_SHOT_CARD_MISMATCH", "首帧与确认的拆解版本不一致。"
+        )
+    current_selection = latest_scoped_first_frame_selection(
+        conn, project_id, analysis_id, source_id
+    )
+    if current_selection is None or current_selection["id"] != selection_id:
+        raise generation_error(
+            409, "FIRST_FRAME_SELECTION_SUPERSEDED", "首帧选定已更新，请重新核对并合成终稿。"
+        )
+    scoped_latest = latest_matching_version(
+        conn,
+        project_id,
+        FIRST_FRAME_CANDIDATES_KIND,
+        match=first_frame_scope(analysis_id, source_id),
+    )
+    if scoped_latest is not None and scoped_latest["id"] == candidate["id"]:
+        current_first_frame_candidates(
+            conn,
+            project_id=project_id,
+            analysis_id=analysis_id,
+            source_selection_id=source_id,
+            source_asset_id=source_asset_id,
+        )
+    return sources
+
+
+def read_scoped_replica_prompt(
+    conn: BusinessConnection,
+    *,
+    project_id: str,
+    actor: CurrentUser,
+    analysis_id: str,
+    shot_card_id: str,
+    first_frame_selection_id: str,
+) -> VersionState:
+    require_project_access(conn, actor=actor, project_id=project_id, action="h3_prompt.read")
+    shots = continuation_shot_card(conn, project_id, analysis_id, shot_card_id)
+    require_source_video_access(conn, actor, project_id, str(shots["asset_id"]))
+    row = latest_matching_version(
+        conn,
+        project_id,
+        H3_PROMPT_KIND,
+        match={
+            "final_composition": True,
+            "source_analysis_version_id": analysis_id,
+            "shot_card_version_id": shot_card_id,
+            "first_frame_selection_version_id": first_frame_selection_id,
+        },
+    )
+    if row is None:
+        return VersionState(version=None, stale=False, stale_reasons=[])
+    payload = json.loads(str(row["payload_json"]))
+    scoped_prompt_first_frame_sources(
+        conn,
+        actor=actor,
+        project_id=project_id,
+        analysis_id=analysis_id,
+        first_frame_asset_id=str(payload.get("first_frame_asset_id")),
+        selection_id=first_frame_selection_id,
+    )
+    template_stale = payload.get("template_hash") != FINAL_REPLICA_TEMPLATE_HASH
+    return VersionState(
+        version=version_result(row),
+        stale=template_stale,
+        stale_reasons=["TEMPLATE_SUPERSEDED"] if template_stale else [],
+    )
+
+
 def create_script_version(
     conn: BusinessConnection,
     *,
@@ -1371,16 +1602,29 @@ def create_script_version(
             project_id=project_id,
             kind="shot_card",
         )
-        require_latest_version(
-            conn,
-            row=shot_card,
-            project_id=project_id,
-            kind="shot_card",
-            code="SHOT_CARD_STALE",
-            message="Save the script against the latest shot-card version.",
-            extra={"stale_reasons": ["SHOT_CARD_SUPERSEDED"]},
-        )
-        stale_reasons = shot_card_stale_reasons(conn, row=shot_card)
+        if request.analysis_id is not None:
+            continuation_shot_card(
+                conn, project_id, request.analysis_id, request.shot_card_version_id
+            )
+            require_source_video_access(conn, actor, project_id, str(shot_card["asset_id"]))
+            stale_reasons = []
+        else:
+            source_asset_id = current_project_reference_asset_id(conn, project_id)
+            if source_asset_id is not None:
+                require_source_video_access(conn, actor, project_id, source_asset_id)
+            require_latest_version(
+                conn,
+                row=shot_card,
+                project_id=project_id,
+                kind="shot_card",
+                code="SHOT_CARD_STALE",
+                message="Save the script against the latest shot-card version.",
+                extra={"stale_reasons": ["SHOT_CARD_SUPERSEDED"]},
+                source_asset_id=source_asset_id,
+            )
+            stale_reasons = shot_card_stale_reasons(
+                conn, row=shot_card, source_asset_id=source_asset_id
+            )
         if stale_reasons:
             raise generation_error(
                 409,
@@ -1458,22 +1702,35 @@ def compile_prompt_version(
             "Customer generation duration must be an integer from 4 to 30 seconds.",
         )
     try:
+        source_asset_id = (
+            current_project_reference_asset_id(conn, project_id)
+            if request.analysis_id is None
+            else None
+        )
+        if source_asset_id is not None:
+            require_source_video_access(conn, actor, project_id, source_asset_id)
         script = require_version(
             conn,
             version_id=request.script_version_id,
             project_id=project_id,
             kind=SCRIPT_KIND,
         )
-        require_latest_version(
-            conn,
-            row=script,
-            project_id=project_id,
-            kind=SCRIPT_KIND,
-            code="SCRIPT_STALE",
-            message="Compile the prompt from the latest script version.",
-            extra={"stale_reasons": ["SCRIPT_SUPERSEDED"]},
+        if request.analysis_id is None:
+            require_latest_version(
+                conn,
+                row=script,
+                project_id=project_id,
+                kind=SCRIPT_KIND,
+                code="SCRIPT_STALE",
+                message="Compile the prompt from the latest script version.",
+                extra={"stale_reasons": ["SCRIPT_SUPERSEDED"]},
+                source_asset_id=source_asset_id,
+            )
+        stale_reasons = (
+            []
+            if request.analysis_id
+            else version_stale_reasons(conn, row=script, source_asset_id=source_asset_id)
         )
-        stale_reasons = version_stale_reasons(conn, row=script)
         if stale_reasons:
             raise generation_error(
                 409,
@@ -1487,16 +1744,27 @@ def compile_prompt_version(
             project_id=project_id,
             kind="shot_card",
         )
-        require_latest_version(
-            conn,
-            row=shot_card,
-            project_id=project_id,
-            kind="shot_card",
-            code="SHOT_CARD_STALE",
-            message="Compile the prompt from the latest shot-card version.",
-            extra={"stale_reasons": ["SHOT_CARD_SUPERSEDED"]},
+        if request.analysis_id is not None:
+            continuation_shot_card(
+                conn, project_id, request.analysis_id, request.shot_card_version_id
+            )
+            require_source_video_access(conn, actor, project_id, str(shot_card["asset_id"]))
+        else:
+            require_latest_version(
+                conn,
+                row=shot_card,
+                project_id=project_id,
+                kind="shot_card",
+                code="SHOT_CARD_STALE",
+                message="Compile the prompt from the latest shot-card version.",
+                extra={"stale_reasons": ["SHOT_CARD_SUPERSEDED"]},
+                source_asset_id=source_asset_id,
+            )
+        shot_stale_reasons = (
+            []
+            if request.analysis_id
+            else shot_card_stale_reasons(conn, row=shot_card, source_asset_id=source_asset_id)
         )
-        shot_stale_reasons = shot_card_stale_reasons(conn, row=shot_card)
         if shot_stale_reasons:
             raise generation_error(
                 409,
@@ -1523,10 +1791,19 @@ def compile_prompt_version(
                 "ASSET_PROJECT_MISMATCH",
                 "First frame is not in this project.",
             )
-        first_frame_sources = confirmed_first_frame_sources(
-            conn,
-            project_id=project_id,
-            first_frame_asset_id=request.first_frame_asset_id,
+        first_frame_sources = (
+            scoped_prompt_first_frame_sources(
+                conn,
+                actor=actor,
+                project_id=project_id,
+                analysis_id=request.analysis_id,
+                first_frame_asset_id=request.first_frame_asset_id,
+                selection_id=request.first_frame_selection_version_id,
+            )
+            if request.analysis_id is not None
+            else confirmed_first_frame_sources(
+                conn, project_id=project_id, first_frame_asset_id=request.first_frame_asset_id
+            )
         )
         first_frame_shot_card = first_frame_sources.get("first_frame_shot_card_version_id")
         if (
@@ -2907,6 +3184,7 @@ def regenerate_generation_batch(
             require_matching_idempotent_batch(existing, request_hash=request_hash)
             return get_generation_batch(conn, batch_id=str(existing["id"]), actor=actor)
 
+        _require_regeneration_without_diagnosis_receipt(request_snapshot)
         # R0（深审 P0）：批级重生成此前绕过任务级终态门禁与 supersede 写入，
         # 对 RUNNING/SUBMISSION_UNCERTAIN 批次会双份生成 + 双份扣费。此处逐任务
         # 复用与任务级相同的门禁；进行中/未对账的源任务在此被 409 拦截。
@@ -3151,6 +3429,7 @@ def regenerate_generation_task(
             require_matching_idempotent_batch(existing, request_hash=request_hash)
             return get_generation_batch(conn, batch_id=str(existing["id"]), actor=actor)
 
+        _require_regeneration_without_diagnosis_receipt(request_snapshot)
         if source["superseded_by_task_id"] is not None:
             raise generation_error(
                 409,
@@ -3279,6 +3558,22 @@ def regenerate_generation_task(
         conn.rollback()
         raise
     return get_generation_batch(conn, batch_id=new_batch_id, actor=actor)
+
+
+def _require_regeneration_without_diagnosis_receipt(request_snapshot: str) -> None:
+    from app.account_diagnosis_video_receipt import SNAPSHOT_FIELD
+
+    snapshot = json.loads(request_snapshot)
+    if isinstance(snapshot, dict) and SNAPSHOT_FIELD in snapshot:
+        raise _diagnosis_video_reconfirmation_error()
+
+
+def _diagnosis_video_reconfirmation_error() -> HTTPException:
+    return generation_error(
+        409,
+        "DIAGNOSIS_VIDEO_RECONFIRM_REQUIRED",
+        "请回到诊断工作台，核对素材、终稿和报价，重新确认生成。",
+    )
 
 
 def _regeneration_quote_parameters(
@@ -3543,28 +3838,24 @@ def require_confirmed_first_frame(
     *,
     project_id: str,
     first_frame_asset_id: str,
-) -> None:
-    selection = conn.execute(
-        """
-        SELECT id, payload_json, created_by_user_id
-        FROM versions
-        WHERE project_id = %s AND kind = 'first_frame_selection'
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id,),
-    ).fetchone()
-    latest_candidates = conn.execute(
-        """
-        SELECT id, payload_json
-        FROM versions
-        WHERE project_id = %s AND kind = 'first_frame_candidates'
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id,),
-    ).fetchone()
-    if selection is None or latest_candidates is None:
+    selection_version_id: str | None = None,
+) -> BusinessRow:
+    selection = (
+        require_version(
+            conn,
+            version_id=selection_version_id,
+            project_id=project_id,
+            kind="first_frame_selection",
+        )
+        if selection_version_id is not None
+        else latest_ordinary_first_frame_selection(conn, project_id)
+    )
+    latest_candidates = (
+        latest_ordinary_first_frame_candidates(conn, project_id)
+        if selection_version_id is None
+        else None
+    )
+    if selection is None or (selection_version_id is None and latest_candidates is None):
         raise generation_error(
             409,
             "FIRST_FRAME_CONFIRMATION_REQUIRED",
@@ -3667,10 +3958,12 @@ def require_confirmed_first_frame(
             or opening_frame_requires_alignment(timestamp)
         ):
             raise generation_error(409, "FIRST_FRAME_ALIGNMENT_REQUIRED", "原片开场帧已失效。")
-        return
-    is_current_confirmation = confirmed_candidates is not None and str(
-        latest_candidates["id"]
-    ) == str(confirmed_candidates["id"])
+        return selection
+    is_current_confirmation = (
+        latest_candidates is not None
+        and confirmed_candidates is not None
+        and latest_candidates["id"] == confirmed_candidates["id"]
+    )
     quality = selected_candidate.get("quality") if isinstance(selected_candidate, dict) else None
     quality_passed = isinstance(quality, dict) and quality.get("passed") is True
     quality_override = (
@@ -3690,7 +3983,8 @@ def require_confirmed_first_frame(
             "generate and confirm it again.",
         )
     if (
-        is_current_confirmation
+        selection_version_id is None
+        and is_current_confirmation
         and isinstance(candidate_payload, dict)
         and candidate_payload.get("schema_version") == "b5.first-frame.v1"
     ):
@@ -3704,6 +3998,7 @@ def require_confirmed_first_frame(
                 "FIRST_FRAME_CONFIRMATION_REQUIRED",
                 "The confirmed first frame is stale; generate and confirm it again before H3.",
             ) from exc
+    return selection
 
 
 def require_cos_first_frame_storage(
@@ -3766,6 +4061,8 @@ def _run_leased_generation_task(
     first_frame_storage: StorageAdapter | None,
     lease: dict[str, Any],
 ) -> TaskResult | None:
+    from app.account_diagnosis_video_receipt import check_worker_video_receipt
+
     task_id = str(lease["id"])
     source_storage = first_frame_storage or storage
     archive_retry = bool(
@@ -3773,6 +4070,11 @@ def _run_leased_generation_task(
     )
     if archive_retry:
         return _retry_archive(conn, lease=lease)
+    try:
+        check_worker_video_receipt(conn, lease)
+    except ProviderRequestContractError:
+        mark_task_provider_request_contract_failed(conn, lease=lease)
+        return get_task_result(conn, task_id)
     if str(lease["provider"]) == "metaso" and source_storage.provider != "cos":
         mark_task_provider_settings_unavailable(
             conn,
@@ -4220,6 +4522,25 @@ def _batch_uses_single_total_authorization(conn: BusinessConnection, *, batch_id
     return row is not None
 
 
+def _require_diagnosis_retry_receipt(
+    conn: BusinessConnection, task_id: str, request_snapshot: str
+) -> None:
+    from app.account_diagnosis_video_receipt import SNAPSHOT_FIELD, check_worker_video_receipt
+
+    try:
+        snapshot = json.loads(request_snapshot)
+    except json.JSONDecodeError as exc:
+        if f'"{SNAPSHOT_FIELD}"' in request_snapshot:
+            raise _diagnosis_video_reconfirmation_error() from exc
+        return
+    if not isinstance(snapshot, dict) or SNAPSHOT_FIELD not in snapshot:
+        return
+    try:
+        check_worker_video_receipt(conn, load_worker_task(conn, task_id))
+    except (LookupError, ValueError) as exc:
+        raise _diagnosis_video_reconfirmation_error() from exc
+
+
 def retry_generation_task(
     conn: BusinessConnection,
     *,
@@ -4263,7 +4584,8 @@ def retry_generation_task(
                 task.error_code,
                 task.submitted_at,
                 task.superseded_by_task_id,
-                task.prompt_snapshot_json
+                task.prompt_snapshot_json,
+                batch.request_snapshot_json
             FROM generation_tasks AS task
             JOIN generation_batches AS batch ON batch.id = task.batch_id
             WHERE task.id = %s
@@ -4375,6 +4697,7 @@ def retry_generation_task(
                     "REPLICA_NEW_AUTHORIZATION_REQUIRED",
                     "一次总价授权不允许创建新的付费重试，请重新发起。",
                 )
+            _require_diagnosis_retry_receipt(conn, task_id, str(row["request_snapshot_json"]))
             retry_seconds = _seconds_from_prompt_snapshot(row["prompt_snapshot_json"])
             retry_pricing = _pre_provider_retry_pricing_snapshot(
                 conn,
@@ -5961,6 +6284,7 @@ def load_worker_task(conn: BusinessConnection, task_id: str) -> dict[str, Any]:
             generation_tasks.actual_output_seconds,
             generation_batches.project_id,
             generation_batches.created_by_user_id,
+            generation_batches.request_hash,
             generation_batches.request_snapshot_json,
             generation_tasks.prompt_snapshot_json
         FROM generation_tasks
@@ -5996,7 +6320,9 @@ def prepare_generation_submission(
     provider: H3Provider | None = None,
 ) -> GenerationSubmissionWork:
     """Build a paid request while the caller owns only a short DB transaction."""
+    from app.account_diagnosis_video_receipt import check_worker_video_receipt
 
+    check_worker_video_receipt(conn, lease)
     provider_name = str(lease["provider"])
     if provider_name == "metaso" and first_frame_storage.provider != "cos":
         raise H3ProviderSettingsUnavailable("H3 generation requires COS first-frame storage")

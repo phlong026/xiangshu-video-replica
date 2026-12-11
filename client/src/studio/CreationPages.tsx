@@ -71,6 +71,11 @@ import { persistViralDetailUrl } from "./CopyExtractionControls";
 import { CreationNavigation } from "./CreationNavigation";
 import { useStudio } from "./context";
 import { useCopyExtractionProgress } from "./copyExtractionProgress";
+import { DiagnosisTopicDetails } from "./DiagnosisCreationConfirmation";
+import {
+  diagnosisVideoPromptScope,
+  readDiagnosisReplicaAnalysis,
+} from "./diagnosisReplicaAnalysis";
 import {
   fallbackCopyTitle,
   loadDraftMaterials,
@@ -1029,6 +1034,12 @@ export function CopyPage() {
           </Button>
         ) : null}
       </header>
+      {state.diagnosisTopicBrief?.actorId === user.id ? (
+        <Panel>
+          <h2>账号诊断选题</h2>
+          <DiagnosisTopicDetails brief={state.diagnosisTopicBrief} />
+        </Panel>
+      ) : null}
       {copyMedia && (
         <SourceStrip
           title={
@@ -1855,8 +1866,28 @@ export function ReplicaPage() {
   const project = data.projects.find(
     (item) => item.id === state.draft.projectId,
   );
+  const diagnosisBinding = state.draft.diagnosisAnalysis;
+  const diagnosisScope = diagnosisBinding
+    ? JSON.stringify([
+        user.id,
+        state.draft.id,
+        diagnosisBinding.projectId,
+        diagnosisBinding.assetId,
+        diagnosisBinding.taskId,
+      ])
+    : "";
+  const diagnosisBindingRef = useRef(diagnosisBinding);
+  diagnosisBindingRef.current = diagnosisBinding;
+  const [diagnosisSource, setDiagnosisSource] = useState<{
+    scope: string;
+    asset: StudioAsset;
+  }>();
+  const [diagnosisReadRevision, setDiagnosisReadRevision] = useState(0);
+  const diagnosisReady = diagnosisSource?.scope === diagnosisScope;
   const referenceAssetId =
-    project?.reference_asset_id ?? state.draft.sourceAssetId;
+    diagnosisBinding?.assetId ??
+    project?.reference_asset_id ??
+    state.draft.sourceAssetId;
   const { analysisTaskId, analysisTaskStatus } = state.draft;
   const inFlightAnalysisId =
     analysisTaskId &&
@@ -1869,11 +1900,15 @@ export function ReplicaPage() {
     state.storyboardReviewProjectId &&
       state.storyboardReviewProjectId === state.draft.projectId,
   );
-  const source = findSource(
-    data.assets,
-    data.videos,
-    state.draft.sourceId ?? referenceAssetId ?? state.selectedVideoId,
-  );
+  const source = diagnosisBinding
+    ? diagnosisReady
+      ? diagnosisSource.asset
+      : undefined
+    : findSource(
+        data.assets,
+        data.videos,
+        state.draft.sourceId ?? referenceAssetId ?? state.selectedVideoId,
+      );
   const [measuredSource, setMeasuredSource] = useState<{
     assetId: string;
     seconds: number;
@@ -1887,7 +1922,8 @@ export function ReplicaPage() {
       : undefined) ??
     (source?.id === referenceAssetId ? source?.durationSeconds : undefined);
   useEffect(() => {
-    if (review || !referenceAssetId || knownSourceDuration) return;
+    if (review || diagnosisScope || !referenceAssetId || knownSourceDuration)
+      return;
     let active = true;
     void resolveMaterials([`asset:${referenceAssetId}`])
       .then(({ items }) => {
@@ -1903,7 +1939,7 @@ export function ReplicaPage() {
     return () => {
       active = false;
     };
-  }, [knownSourceDuration, referenceAssetId, review]);
+  }, [diagnosisScope, knownSourceDuration, referenceAssetId, review]);
   const sourceMediaKey = source?.url || source?.poster || source?.id || "";
   const [sourceRatio, setSourceRatio] = useState<{
     source: string;
@@ -1964,6 +2000,17 @@ export function ReplicaPage() {
     useState<FinalReplicaSnapshot | null>(() =>
       state.draft.projectId ? (state.draft.finalSnapshot ?? null) : null,
     );
+  const [verifiedDiagnosisFirstFrame, setVerifiedDiagnosisFirstFrame] =
+    useState("");
+  const [verifiedDiagnosisPromptId, setVerifiedDiagnosisPromptId] =
+    useState("");
+  const diagnosisFirstFrameReady = Boolean(
+    diagnosisBinding &&
+      analysisVersionId &&
+      state.draft.firstFrameSelectionVersionId &&
+      verifiedDiagnosisFirstFrame ===
+        `${analysisVersionId}:${state.draft.firstFrameSelectionVersionId}`,
+  );
   // 16–30s 源片走长档（video_768p_long 价目启用后 capabilities 放开到 30；
   // 2K 恒为 15——上游契约，价目启用也不放开）。档位未启用时钳回 15。
   // 终稿编译（finalInput）与生成上下文（PromptEditor duration_seconds）必须
@@ -1980,7 +2027,10 @@ export function ReplicaPage() {
   const finalInput = {
     projectId: state.draft.projectId ?? "",
     scriptText: state.draft.script.text,
-    firstFrameAssetId: state.draft.firstFrameId ?? "",
+    firstFrameAssetId:
+      !diagnosisBinding || diagnosisFirstFrameReady
+        ? (state.draft.firstFrameId ?? "")
+        : "",
     // 时长逐秒下发。早期 H3 只支持 4/15 两档，这里曾折叠成
     // `duration <= 9 ? 4 : 15`；PR #160 把契约放开到 4–15 每秒后该映射即失效，
     // 默认 8 秒会被悄悄发成 4 秒。与 generation_context 共用同一个归一函数，
@@ -1989,14 +2039,40 @@ export function ReplicaPage() {
     resolution: (state.draft.resolution === "2K" ? "2K" : "768P") as
       | "768P"
       | "2K",
-    ratio: state.draft.ratio as GenerationRatio,
+    ratio: diagnosisBinding
+      ? ("adaptive" as const)
+      : (state.draft.ratio as GenerationRatio),
     shotCardVersionId,
+    ...(diagnosisBinding && {
+      analysisVersionId,
+      firstFrameSelectionVersionId: diagnosisFirstFrameReady
+        ? state.draft.firstFrameSelectionVersionId
+        : undefined,
+    }),
   };
   // 正文为空时不算就绪：快照还在、文本被清空（或草稿恢复出脱节数据）时，
   // 「已完成」徽标与「去 AI 视频创作」不能凭空放行一个空交付物。
   const finalReady =
     Boolean(promptText.trim()) &&
-    finalSnapshot?.inputKey === replicaInputKey(finalInput);
+    finalSnapshot?.inputKey === replicaInputKey(finalInput) &&
+    (!diagnosisBinding ||
+      Boolean(
+        diagnosisFirstFrameReady &&
+          verifiedDiagnosisPromptId === finalSnapshot.versionId &&
+          !shotsDirty &&
+          shotCardVersionId &&
+          finalSnapshot.promptVersion?.payload.source_analysis_version_id ===
+            analysisVersionId &&
+          finalSnapshot.promptVersion?.payload
+            .first_frame_selection_version_id ===
+            state.draft.firstFrameSelectionVersionId &&
+          finalSnapshot.shotCardVersionId === shotCardVersionId &&
+          diagnosisVideoPromptScope({
+            ...state.draft,
+            prompt: promptText,
+            finalSnapshot,
+          }),
+      ));
   // finalSnapshot 只在挂载时读一次草稿：草稿是异步恢复的，挂载时 projectId 还没到，
   // 刷新后草稿里的快照就再也读不进来，「已完成」状态凭空消失。项目 id 变化时补读一次。
   // 不能无差别跟随草稿：改镜头会就地清空快照（不落库），跟随会把清空结果复原。
@@ -2105,17 +2181,21 @@ export function ReplicaPage() {
 
   // hasShots 前置计算以避免前向引用问题（用于满足 biome 的完整性检查）
   const displayShots =
-    shots.length > 0
-      ? shots
-      : review && stage === "ready"
-        ? REVIEW_SAMPLE_SHOTS
-        : [];
+    diagnosisBinding && !diagnosisReady
+      ? []
+      : shots.length > 0
+        ? shots
+        : review && stage === "ready"
+          ? REVIEW_SAMPLE_SHOTS
+          : [];
   const hasShots = stage === "ready" && displayShots.length > 0;
   // 上一版已就绪时，重新拆解不卸载首帧与文案编辑器。
   const analysisAvailable = Boolean(
-    project &&
-      (displayShots.length > 0 ||
-        (!analysisBusy && project.analysis_status === "READY")),
+    diagnosisBinding
+      ? diagnosisReady && hasShots
+      : project &&
+          (displayShots.length > 0 ||
+            (!analysisBusy && project.analysis_status === "READY")),
   );
   const analysisPhase = analysisBusy
     ? analysisStatus === "FAILED"
@@ -2458,9 +2538,138 @@ export function ReplicaPage() {
   };
 
   useEffect(() => {
-    if (review || !project) return;
+    if (review || diagnosisScope || !project) return;
     void restoreSavedProject(project);
-  }, [project, restoreSavedProject, review]);
+  }, [diagnosisScope, project, restoreSavedProject, review]);
+
+  useEffect(() => {
+    void diagnosisReadRevision;
+    const binding = diagnosisBindingRef.current;
+    if (review || !diagnosisScope || !binding) return;
+    const controller = new AbortController();
+    const operation = ++restoreOperationRef.current;
+    analysisSessionRef.current += 1;
+    shotSaveOperationRef.current += 1;
+    const isCurrent = () =>
+      !controller.signal.aborted && restoreOperationRef.current === operation;
+    setDiagnosisSource(undefined);
+    setRestoreError("");
+    setRestoreBusy(true);
+    setAnalysisError("");
+    setAnalysisStatus(undefined);
+    setAnalysisBusy(false);
+    setSavingShots(false);
+    analysisWaitStartedRef.current = undefined;
+    setAnalysisElapsed(0);
+    const draft = latestDraftRef.current;
+    if (
+      draft.projectId !== binding.projectId ||
+      draft.sourceAssetId !== binding.assetId ||
+      draft.analysisTaskId !== binding.taskId
+    ) {
+      setRestoreBusy(false);
+      setRestoreError("草稿来源与已确认的拆解不一致，请返回诊断报告重新选择。");
+      return;
+    }
+    void readDiagnosisReplicaAnalysis(binding, controller.signal, (task) => {
+      if (!isCurrent()) return;
+      setAnalysisStatus(task.status);
+      if (task.status === "PENDING" || task.status === "RUNNING") {
+        setAnalysisBusy(true);
+        if (latestDraftRef.current.analysisTaskStatus !== task.status) {
+          patchDraftRef.current({ analysisTaskStatus: task.status });
+        }
+      }
+    })
+      .then(({ version, shotVersion, shotCards, analysis, url }) => {
+        if (!isCurrent()) return;
+        const content = shotCards ?? analysis;
+        const original = content.original_script ?? analysis.original_script;
+        const currentDraft = latestDraftRef.current;
+        const sameVersion =
+          currentDraft.diagnosisAnalysis?.resultVersionId === version.id;
+        const keepScript =
+          sameVersion &&
+          currentDraft.script.original === original &&
+          (currentDraft.scriptEdited || currentDraft.script.confirmed);
+        const script = keepScript
+          ? currentDraft.script
+          : {
+              ...createDraft().script,
+              title: "参考视频拆解",
+              original,
+              text: original,
+            };
+        setShots(content.shots);
+        setShotIssues(content.consistency_issues ?? []);
+        setSourceReview(content.source_review ?? null);
+        setShotTableContext(shotVersion?.payload ?? version.payload);
+        setShotCardVersionId(shotVersion?.id);
+        setAnalysisVersionId(version.id);
+        setAnalysisVersionCreatedAt(version.created_at);
+        setOriginalScript(original);
+        setShotsDirty(false);
+        setShotSaveError("");
+        setAnalysisStatus("SUCCEEDED");
+        setStage("ready");
+        if (!sameVersion) {
+          setPromptText("");
+          promptTextRef.current = "";
+          promptEditedRef.current = false;
+          setFinalSnapshot(null);
+        }
+        setDiagnosisSource({
+          scope: diagnosisScope,
+          asset: {
+            id: binding.assetId,
+            name: "已确认的参考视频",
+            kind: "video",
+            group: "参考视频",
+            source: "项目素材",
+            saved: false,
+            url,
+            durationSeconds: analysis.duration_seconds,
+          },
+        });
+        patchDraftRef.current(
+          {
+            projectId: binding.projectId,
+            sourceId: binding.assetId,
+            sourceAssetId: binding.assetId,
+            sourceDurationSeconds: analysis.duration_seconds,
+            analysisTaskId: binding.taskId,
+            analysisTaskStatus: "SUCCEEDED",
+            diagnosisAnalysis: { ...binding, resultVersionId: version.id },
+            script,
+            scriptEdited: Boolean(keepScript && currentDraft.scriptEdited),
+            ...(!sameVersion && {
+              prompt: "",
+              promptEdited: false,
+              firstFrameId: undefined,
+              firstFrameSelectionVersionId: undefined,
+              sourceFrameSelectionVersionId: undefined,
+              sourceFrameTimestampSeconds: undefined,
+              frameConfirmed: false,
+              finalSnapshot: undefined,
+            }),
+          },
+          { persistNow: true },
+        );
+      })
+      .catch((cause: unknown) => {
+        if (!isCurrent()) return;
+        setAnalysisStatus(undefined);
+        setRestoreError(
+          customerVisibleErrorMessage(cause, "暂时无法读取已确认的拆解结果。"),
+        );
+      })
+      .finally(() => {
+        if (!isCurrent()) return;
+        setAnalysisBusy(false);
+        setRestoreBusy(false);
+      });
+    return () => controller.abort();
+  }, [diagnosisReadRevision, diagnosisScope, review]);
 
   useEffect(
     () => () => {
@@ -2661,6 +2870,7 @@ export function ReplicaPage() {
   // 再次发起先问「复用现有结果」还是「重新拆解」，避免重复计费的无感重拆。
   const [dedupeDialogOpen, setDedupeDialogOpen] = useState(false);
   const startAnalysis = async (options?: { skipDedupe?: boolean }) => {
+    if (diagnosisScope) return;
     if (review || readOnly) {
       notify("审核示例不调用真实接口。");
       return;
@@ -2865,6 +3075,7 @@ export function ReplicaPage() {
   useEffect(() => {
     if (
       review ||
+      diagnosisScope ||
       readOnly ||
       analysisBusy ||
       restoreBusy ||
@@ -2881,6 +3092,7 @@ export function ReplicaPage() {
     void startAnalysisRef.current();
   }, [
     analysisBusy,
+    diagnosisScope,
     inFlightAnalysisId,
     project,
     readOnly,
@@ -2997,7 +3209,10 @@ export function ReplicaPage() {
       readOnly ||
       savingShots ||
       !analysisVersionId ||
-      (!shotsDirty && !storyboardReview && shotIssues.length === 0)
+      (!shotsDirty &&
+        !storyboardReview &&
+        shotIssues.length === 0 &&
+        !(diagnosisBinding && !shotCardVersionId))
     )
       return;
     if (shots.some((shot) => shot.end_time < shot.start_time)) {
@@ -3015,6 +3230,14 @@ export function ReplicaPage() {
         latestDraftRef.current.projectId !== projectId
       )
         return;
+      if (
+        diagnosisBinding &&
+        (saved.project_id !== diagnosisBinding.projectId ||
+          saved.asset_id !== diagnosisBinding.assetId ||
+          saved.payload.source_analysis_version_id !== analysisVersionId)
+      ) {
+        throw new Error("保存返回的分镜与已确认的拆解版本不一致。");
+      }
       setShotCardVersionId(saved.id);
       // 保存端会按事实重新派生旧字段；页面和后续复制都使用同一份已保存结果。
       if (Array.isArray(saved.payload?.shots))
@@ -3205,10 +3428,12 @@ export function ReplicaPage() {
   // 项目列表首屏可能尚未拉到这个项目，已恢复的文案和首帧仍可预览。
   const narrationAvailable =
     replicaProjectId &&
-    (analysisAvailable ||
-      displayShots.length > 0 ||
-      state.draft.firstFrameId ||
-      promptText.trim());
+    (diagnosisBinding
+      ? diagnosisReady
+      : analysisAvailable ||
+        displayShots.length > 0 ||
+        state.draft.firstFrameId ||
+        promptText.trim());
   return (
     <section className="creation-page creation-replica">
       <CreationNavigation />
@@ -3245,7 +3470,7 @@ export function ReplicaPage() {
               「拆解控制」面板标题行里，任何滚动位置都能直达。 */}
           <div className="creation-section-header">
             <h2>1 视频拆解</h2>
-            {project ? (
+            {project && !diagnosisBinding ? (
               <Button
                 variant="quiet"
                 disabled={readOnly}
@@ -3379,17 +3604,19 @@ export function ReplicaPage() {
                     </div>
                   </div>
                   <div className="creation-upload-row">
-                    <Button
-                      variant="primary"
-                      disabled={readOnly || analysisBusy}
-                      onClick={() => void startAnalysis()}
-                    >
-                      {analysisBusy
-                        ? "AI 拆解进行中…"
-                        : displayShots.length > 0
-                          ? "重新拆解"
-                          : "启动 AI 拆解"}
-                    </Button>
+                    {!diagnosisBinding ? (
+                      <Button
+                        variant="primary"
+                        disabled={readOnly || analysisBusy}
+                        onClick={() => void startAnalysis()}
+                      >
+                        {analysisBusy
+                          ? "AI 拆解进行中…"
+                          : displayShots.length > 0
+                            ? "重新拆解"
+                            : "启动 AI 拆解"}
+                      </Button>
+                    ) : null}
                     {/* 换源 / 重来可在拆解期间使用；云端取消需另行确认，
                         只有拆解按钮自身禁用以防重复提交。 */}
                     <Button
@@ -3493,7 +3720,11 @@ export function ReplicaPage() {
                     </StudioDialog>
                   ) : null}
                   {restoreBusy && (
-                    <Hint>正在读取已保存的分镜、文案和 Prompt…</Hint>
+                    <Hint>
+                      {diagnosisBinding
+                        ? "正在读取已确认的拆解结果…"
+                        : "正在读取已保存的分镜、文案和 Prompt…"}
+                    </Hint>
                   )}
                   {analysisPhase && (
                     <ReplicaAnalysisProgress
@@ -3512,10 +3743,17 @@ export function ReplicaPage() {
                       <Button
                         variant="outline"
                         onClick={() => {
-                          if (project) void restoreSavedProject(project, true);
+                          if (diagnosisBinding)
+                            setDiagnosisReadRevision(
+                              (revision) => revision + 1,
+                            );
+                          else if (project)
+                            void restoreSavedProject(project, true);
                         }}
                       >
-                        重试读取历史分镜
+                        {diagnosisBinding
+                          ? "重试读取拆解结果"
+                          : "重试读取历史分镜"}
                       </Button>
                     </div>
                   )}
@@ -3548,7 +3786,8 @@ export function ReplicaPage() {
                           savingShots ||
                           (!shotsDirty &&
                             !storyboardReview &&
-                            shotIssues.length === 0)
+                            shotIssues.length === 0 &&
+                            !(diagnosisBinding && !shotCardVersionId))
                         }
                         onClick={() => void saveShotEdits()}
                         variant="outline"
@@ -3592,7 +3831,20 @@ export function ReplicaPage() {
           <h2>2 首帧置换</h2>
           {project && analysisAvailable ? (
             <ReplicaFirstFrameSection
+              key={
+                diagnosisBinding
+                  ? `${diagnosisScope}:${analysisVersionId}`
+                  : undefined
+              }
               project={project}
+              diagnosisSourceAssetId={diagnosisBinding?.assetId}
+              diagnosisAnalysisId={
+                diagnosisBinding ? analysisVersionId : undefined
+              }
+              diagnosisShotCardId={
+                diagnosisBinding ? shotCardVersionId : undefined
+              }
+              onVerifiedDiagnosisFirstFrame={setVerifiedDiagnosisFirstFrame}
               ratio={firstFramePreviewRatio}
               videoDurationSeconds={referenceVideoDuration || null}
             />
@@ -3636,6 +3888,11 @@ export function ReplicaPage() {
                 返回视频拆解
               </Button>
             </div>
+          ) : diagnosisBinding && (!hasShots || readOnly) ? (
+            <Panel>
+              <h3>拆解原文</h3>
+              <p>{originalScript}</p>
+            </Panel>
           ) : (
             <>
               <ReplicaMediaRow ratio={firstFramePreviewRatio}>
@@ -3645,7 +3902,11 @@ export function ReplicaPage() {
                   </div>
                   <div className="media-frame">
                     <Media
-                      asset={selectedFirstFrame}
+                      asset={
+                        !diagnosisBinding || diagnosisFirstFrameReady
+                          ? selectedFirstFrame
+                          : undefined
+                      }
                       alt="已选首帧"
                       aspectRatio="adaptive"
                       className="creation-final-preview__media"
@@ -3711,7 +3972,7 @@ export function ReplicaPage() {
                     }}
                     placeholder="确认文案和新首帧后合成最终提示词。"
                   />
-                  {state.draft.firstFrameId ? (
+                  {finalInput.firstFrameAssetId ? (
                     <ReplicaFinalPromptControls
                       key={finalInput.projectId}
                       input={finalInput}
@@ -3726,6 +3987,10 @@ export function ReplicaPage() {
                       snapshot={finalSnapshot}
                       onPrepared={(snapshot) => {
                         compiledPromptRef.current = true;
+                        if (diagnosisBinding)
+                          setVerifiedDiagnosisPromptId(
+                            snapshot?.versionId ?? "",
+                          );
                         applyFinalSnapshot(snapshot);
                       }}
                       readOnly={readOnly || review}
@@ -3850,10 +4115,18 @@ export function ReplicaPage() {
 
 function ReplicaFirstFrameSection({
   project,
+  diagnosisSourceAssetId,
+  diagnosisAnalysisId,
+  diagnosisShotCardId,
+  onVerifiedDiagnosisFirstFrame,
   ratio,
   videoDurationSeconds,
 }: {
   project: Project;
+  diagnosisSourceAssetId?: string;
+  diagnosisAnalysisId?: string;
+  diagnosisShotCardId?: string;
+  onVerifiedDiagnosisFirstFrame?: (selection: string) => void;
   /** 首帧素材宽高比，供媒体行推算左栏宽度；未知时为 9:16。 */
   ratio: number;
   videoDurationSeconds: number | null;
@@ -3908,6 +4181,7 @@ function ReplicaFirstFrameSection({
     : null;
 
   const clearConfirmedFirstFrame = useCallback(() => {
+    if (diagnosisAnalysisId) onVerifiedDiagnosisFirstFrame?.("");
     if (readOnlyRef.current) return;
     confirmedSelectionKeyRef.current = undefined;
     patchDraftRef.current({
@@ -3915,11 +4189,14 @@ function ReplicaFirstFrameSection({
       firstFrameSelectionVersionId: undefined,
       frameConfirmed: false,
     } as Partial<StudioDraft>);
-  }, []);
+  }, [diagnosisAnalysisId, onVerifiedDiagnosisFirstFrame]);
 
   const projectId = project.id;
   const referenceAssetId =
-    project.reference_asset_id ?? state.draft.sourceAssetId ?? null;
+    diagnosisSourceAssetId ??
+    project.reference_asset_id ??
+    state.draft.sourceAssetId ??
+    null;
   // 换项目时重置全部下游状态与草稿中的旧首帧。
   useEffect(() => {
     const projectChanged =
@@ -3980,6 +4257,9 @@ function ReplicaFirstFrameSection({
         : selectCharacterReferences(projectId, {
             character_version_id: characterVersionId,
             source_frame_selection_version_id: sourceFrameSelectionId,
+            ...(diagnosisSourceAssetId && {
+              source_asset_id: diagnosisSourceAssetId,
+            }),
           });
     referenceMatchPromiseRef.current = { key: requestKey, promise };
     promise
@@ -4019,6 +4299,7 @@ function ReplicaFirstFrameSection({
     referenceSelectionId,
     referenceInputRevision,
     referenceMatchRevision,
+    diagnosisSourceAssetId,
   ]);
 
   // 叶子组件的 effect 依赖回调身份：必须 useCallback 保持稳定，否则引发重取风暴。
@@ -4073,6 +4354,10 @@ function ReplicaFirstFrameSection({
         return;
       }
       const selectionKey = `${selection.id}:${assetId}`;
+      if (diagnosisAnalysisId)
+        onVerifiedDiagnosisFirstFrame?.(
+          `${diagnosisAnalysisId}:${selection.id}`,
+        );
       if (confirmedSelectionKeyRef.current === selectionKey) return;
       confirmedSelectionKeyRef.current = selectionKey;
       const firstFramePatch = {
@@ -4101,7 +4386,11 @@ function ReplicaFirstFrameSection({
           notifyRef.current("首帧预览暂时加载失败，重新选择首帧可重试。");
         });
     },
-    [clearConfirmedFirstFrame],
+    [
+      clearConfirmedFirstFrame,
+      diagnosisAnalysisId,
+      onVerifiedDiagnosisFirstFrame,
+    ],
   );
 
   const retryReferenceMatch = () => {
@@ -4270,8 +4559,12 @@ function ReplicaFirstFrameSection({
             <div className="creation-panel-title-row">
               <span>源画面</span>
             </div>
+            {diagnosisSourceAssetId && (
+              <Hint>沿用本次诊断确认的参考视频。</Hint>
+            )}
             <SourceFrameSelection
               candidatesAlwaysVisible
+              confirmedSourceOnly={Boolean(diagnosisSourceAssetId)}
               onBusyChange={setLeafBusy}
               onSelectionChange={handleSourceFrameChange}
               projectId={projectId}
@@ -4323,6 +4616,8 @@ function ReplicaFirstFrameSection({
                   referenceSelection={referenceSelection}
                   simplified
                   sourceFrameSelectionId={sourceFrameSelection.id}
+                  diagnosisAnalysisId={diagnosisAnalysisId}
+                  diagnosisShotCardId={diagnosisShotCardId}
                 />
               ) : (
                 <Empty

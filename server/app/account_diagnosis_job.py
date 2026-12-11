@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -40,6 +40,7 @@ TaskStatus = Literal["QUEUED", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CAN
 TerminalStatus = Literal["SUCCEEDED", "PARTIAL", "FAILED", "CANCELED"]
 PhaseStatus = Literal["pending", "running", "succeeded", "skipped", "failed"]
 Disposition = Literal["created", "in_flight", "idempotent", "cached"]
+ReferenceResumeMode = Literal["fixed", "versioned"]
 ACTIVE = ("QUEUED", "RUNNING")
 _CACHE_HOURS = 24
 _DEADLINE_MINUTES = 20
@@ -113,6 +114,7 @@ class DiagnosisLease:
     wallet_owner_id: str
     config_version: str
     request_options: dict[str, Any]
+    reference_resume_mode: ReferenceResumeMode | None = None
 
 
 class ReportPayload(Protocol):
@@ -274,7 +276,8 @@ def get_task_report(
     enforce_sub_account_feature(conn, actor_id=actor_id, service=SERVICE)
     row = conn.execute(
         """
-        SELECT j.id AS task_id, r.*, source.config_version
+        SELECT j.id AS task_id, r.id, r.source_task_id, r.version, r.kind, r.report_json,
+               r.created_at, source.config_version
         FROM account_diagnosis_jobs j
         JOIN account_diagnosis_job_reports r ON r.id=j.report_snapshot_id
         JOIN account_diagnosis_jobs source ON source.id=r.source_task_id
@@ -301,6 +304,101 @@ def get_task_report(
         row["config_version"],
         row["created_at"],
     )
+
+
+def prepare_authorized_peer_png(
+    conn: BusinessConnection, *, actor_id: str, snapshot: DiagnosisReportSnapshot, evidence_id: str
+) -> Callable[[], bytes | None] | None:
+    """解析已授权的快照和存储，提交事务后再执行返回的读图操作。"""
+    from app.account_diagnosis_media_analysis import EvidenceScope
+    from app.account_diagnosis_peer_evidence import DiagnosisPeerEvidenceCheckpoint
+    from app.account_diagnosis_r07 import (
+        PrivatePeerEvidence,
+        read_peer_image,
+        verify_source_queries,
+    )
+    from app.account_diagnosis_r07_authority import fixed_reference_authority
+    from app.media_routes import storage_for_asset
+    from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
+    from app.storage import StorageBackendUnavailable
+
+    unreadable = (
+        OSError,
+        ValueError,
+        StorageBackendUnavailable,
+        HTTPException,
+        MediaToolFailed,
+        MediaToolUnavailable,
+        MediaValidationFailed,
+    )
+    try:
+        authorized = get_task_report(conn, actor_id=actor_id, report_id=snapshot.report_id)
+        if (authorized.snapshot_id, authorized.version) != (snapshot.snapshot_id, snapshot.version):
+            return None
+        row = conn.execute(
+            "SELECT r.peer_bindings, j.report_id, j.wallet_owner_id, j.canonical_account_id "
+            "FROM account_diagnosis_job_reports r "
+            "JOIN account_diagnosis_jobs j ON j.id=r.source_task_id "
+            "WHERE r.id=%s AND r.source_task_id=%s AND r.version=%s AND j.actor_id=%s",
+            (authorized.snapshot_id, authorized.source_task_id, authorized.version, actor_id),
+        ).fetchone()
+        if row is None or not isinstance(row[0], dict):
+            return None
+        stage = DiagnosisPeerEvidenceCheckpoint.model_validate(row[0].get("peerEvidence"))
+        private = PrivatePeerEvidence.model_validate(row[0].get("peerPrivate"))
+        if (
+            stage.actorId,
+            stage.taskId,
+            stage.reportId,
+            stage.walletOwnerId,
+            stage.canonicalAccountId,
+        ) != (
+            actor_id,
+            authorized.source_task_id,
+            row[1],
+            row[2],
+            row[3],
+        ):
+            return None
+        binding = stage.frameBindings.get(evidence_id)
+        proof = private.images.get(evidence_id)
+        if binding is None or proof is None or proof.evidence.evidence_id != evidence_id:
+            return None
+        scope = EvidenceScope(row[1], authorized.source_task_id, row[2], row[3])
+        relevant = private.model_copy(
+            update={
+                "sources": {
+                    ref: source
+                    for ref, source in private.sources.items()
+                    if source.query.original == proof.original
+                },
+                "queries": [
+                    entry for entry in private.queries if entry.query.original == proof.original
+                ],
+            }
+        )
+        storage = storage_for_asset(conn, proof.original.storage_uri)
+    except unreadable:
+        return None
+
+    def read_png() -> bytes | None:
+        try:
+            authority = fixed_reference_authority(versioned=private.versioned)
+            if authority is None:
+                return None
+            verify_source_queries(relevant, scope=scope, actor_id=actor_id, authority=authority)
+            return read_peer_image(
+                binding,
+                proof,
+                scope=scope,
+                actor_id=actor_id,
+                authority=authority,
+                resolve_storage=lambda _: storage,
+            )
+        except unreadable:
+            return None
+
+    return read_png
 
 
 def active_job(conn: BusinessConnection, owner: str) -> BusinessRow | None:
@@ -645,15 +743,24 @@ def _set_snapshot(
     job: BusinessRow,
     report: dict[str, Any],
     kind: Literal["basic", "final"],
+    peer_bindings: dict[str, Any] | None = None,
 ) -> None:
     snapshot_id = str(uuid4())
     version = 1 if kind == "basic" else 2
     conn.execute(
         """
-        INSERT INTO account_diagnosis_job_reports (id,source_task_id,version,kind,report_json)
-        VALUES (%s,%s,%s,%s,%s::jsonb)
+        INSERT INTO account_diagnosis_job_reports
+            (id,source_task_id,version,kind,report_json,peer_bindings)
+        VALUES (%s,%s,%s,%s,%s::jsonb,%s::jsonb)
         """,
-        (snapshot_id, job["id"], version, kind, _json(report)),
+        (
+            snapshot_id,
+            job["id"],
+            version,
+            kind,
+            _json(report),
+            _json(peer_bindings) if peer_bindings is not None else None,
+        ),
     )
     conn.execute(
         "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
@@ -683,7 +790,7 @@ def _own_media_from_phase(status: PhaseStatus, processed: int, checkpoint: objec
 
 def _render_report(
     conn: BusinessConnection, payload: ReportPayload, job: BusinessRow, allowed: tuple[str, ...]
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     from app.account_diagnosis_contract import (
         DiagnosisReportPublication,
         serialize_report_snapshot,
@@ -702,23 +809,150 @@ def _render_report(
     ):
         raise ValueError("缺少可信的报告及证据发布材料")
     own_position = PHASES.index("own_analysis")
+    reference_position = PHASES.index("reference_analysis")
     phase_rows = conn.execute(
         "SELECT position,status,processed,target,completed_at,"
-        "CASE WHEN position=%s THEN checkpoint END AS own_checkpoint "
+        "CASE WHEN position=ANY(%s) THEN checkpoint END AS stage_checkpoint "
         "FROM account_diagnosis_job_phases WHERE task_id=%s",
-        (own_position, job["id"]),
+        ([own_position, reference_position], job["id"]),
     ).fetchall()
     own_phase = next((row for row in phase_rows if row["position"] == own_position), None)
     metric_checkpoint = None
     media_checkpoint = None
     if own_phase is not None:
-        own_checkpoint = own_phase["own_checkpoint"]
+        own_checkpoint = own_phase["stage_checkpoint"]
         if own_phase["status"] == "succeeded" and isinstance(own_checkpoint, dict):
             metric_checkpoint = own_checkpoint.get("ownMetricEvidence")
         if own_phase["completed_at"] is not None:
             media_checkpoint = _own_media_from_phase(
                 own_phase["status"], own_phase["processed"], own_checkpoint
             )
+    reference = next(
+        (
+            row["stage_checkpoint"]
+            for row in phase_rows
+            if row["position"] == reference_position
+            and row["status"] == "succeeded"
+            and row["completed_at"] is not None
+        ),
+        None,
+    )
+    peer_checkpoint = reference.get("peerEvidence") if isinstance(reference, dict) else None
+    if peer_checkpoint is None and any(
+        row.canonicalAccountId != canonical
+        and ("rawObservation" in row.coveredFields or "mediaProvenance" in row.coveredFields)
+        for row in payload.report.evidence
+    ):
+        raise ValueError("同行报告缺少本任务已提交的可信阶段")
+    peer_bindings = None
+    if peer_checkpoint is not None:
+        from app.account_diagnosis_media_analysis import EvidenceScope
+        from app.account_diagnosis_peer_evidence import DiagnosisPeerEvidenceCheckpoint
+        from app.account_diagnosis_r07 import (
+            PrivatePeerEvidence,
+            SourceViewChanged,
+            reconcile_versioned_sources,
+            verify_peer_delivery,
+            verify_source_identity,
+            without_source_claims,
+        )
+        from app.account_diagnosis_r07_authority import (
+            ReferenceAuthorityUnavailable,
+            fixed_reference_authority,
+        )
+        from app.media_routes import storage_for_asset
+        from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
+        from app.storage import StorageBackendUnavailable
+
+        assert isinstance(reference, dict)
+        stage = DiagnosisPeerEvidenceCheckpoint.model_validate(peer_checkpoint)
+        private = PrivatePeerEvidence.model_validate(
+            reference.get("peerPrivate")
+        ).retained_source_queries()
+        peer_scope = EvidenceScope(job["report_id"], job["id"], job["wallet_owner_id"], canonical)
+        verify_source_identity(private, scope=peer_scope, actor_id=job["actor_id"])
+        authority = fixed_reference_authority(versioned=private.versioned)
+        if authority is None or not authority.grants:
+            raise ReferenceAuthorityUnavailable("同行报告缺少可用的受控权威来源")
+
+        def verify(current: ReportPayload, current_private: PrivatePeerEvidence) -> None:
+            verify_peer_delivery(
+                stage,
+                current_private,
+                current.report,
+                scope=peer_scope,
+                actor_id=job["actor_id"],
+                authority=authority,
+                resolve_storage=lambda uri: storage_for_asset(conn, uri),
+            )
+
+        # R10 参考已依据当前来源挑选；最终校验再换版时不可沿用旧行动。
+        action_row = conn.execute(
+            "SELECT checkpoint->'r10' FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            (job["id"], PHASES.index("action_plan")),
+        ).fetchone()
+        r10_references = bool(action_row and action_row[0] and stage.actionReferenceRefs)
+        try:
+            if private.versioned:
+                private, invalid = reconcile_versioned_sources(
+                    private, authority, actor_id=job["actor_id"]
+                )
+                if invalid:
+                    if r10_references:
+                        raise ValueError("行动参考的同行来源已经变化")
+                    if payload.report.completeness != "partial":
+                        raise ValueError("同行来源换版尚未通过整组复核")
+                    payload = without_source_claims(payload, invalid)
+            try:
+                verify(payload, private)
+            except SourceViewChanged:
+                if r10_references:
+                    raise ValueError("行动参考的同行来源已经变化") from None
+                if private.versioned or payload.report.completeness != "partial":
+                    raise
+                payload = without_source_claims(payload, set(private.sources))
+                private = private.model_copy(update={"sources": {}, "queries": []})
+                verify(payload, private)
+        except (
+            OSError,
+            StorageBackendUnavailable,
+            HTTPException,
+            MediaToolFailed,
+            MediaToolUnavailable,
+            MediaValidationFailed,
+        ) as exc:
+            raise ValueError("同行报告的权威来源或私有证据已经失效") from exc
+        peer_bindings = {
+            "peerEvidence": peer_checkpoint,
+            "peerPrivate": private.model_dump(mode="json"),
+        }
+    action_row = conn.execute(
+        "SELECT checkpoint->'r10' FROM account_diagnosis_job_phases "
+        "WHERE task_id=%s AND position=%s",
+        (job["id"], PHASES.index("action_plan")),
+    ).fetchone()
+    if action_row and action_row[0] is not None:
+        from app.account_diagnosis_r10_publication import _module
+        from app.account_diagnosis_r10_worker import _R10Checkpoint
+
+        saved = _R10Checkpoint.model_validate(action_row[0])
+        if (
+            saved.taskId,
+            saved.actorId,
+            saved.walletOwnerId,
+            saved.canonicalAccountId,
+            saved.plan.reportId,
+            saved.plan.snapshotVersion,
+        ) != (
+            job["id"],
+            job["actor_id"],
+            job["wallet_owner_id"],
+            canonical,
+            job["report_id"],
+            2,
+        ) or payload.report.modules.actionCards != _module(saved.plan):
+            raise ValueError("行动检查点与当前报告不一致")
     serialized = serialize_report_snapshot(
         payload.report,
         report_id=job["report_id"],
@@ -730,6 +964,7 @@ def _render_report(
         own_metric_checkpoint=metric_checkpoint,
         actor_id=job["actor_id"],
         own_media_checkpoint=media_checkpoint,
+        peer_evidence_checkpoint=peer_checkpoint,
     )
     report = validate_report_document(serialized)
     if (
@@ -745,14 +980,14 @@ def _render_report(
     validate_report_delivery(report, phases=phases)
     if report.completeness == "complete":
         _validate_paid_delivery(conn, job, phases)
-    return report.model_dump(mode="json")
+    return report.model_dump(mode="json"), peer_bindings
 
 
 def publish_basic_report(
     conn: BusinessConnection, *, lease: DiagnosisLease, report: ReportPayload
 ) -> DiagnosisTask:
     job = lock_lease(conn, lease)
-    document = _render_report(conn, report, job, ("basic_only", "partial"))
+    document, bindings = _render_report(conn, report, job, ("basic_only", "partial"))
     existing = conn.execute(
         "SELECT report_json FROM account_diagnosis_job_reports "
         "WHERE source_task_id=%s AND version=1",
@@ -764,7 +999,7 @@ def publish_basic_report(
         if validate_report_document(existing[0]).model_dump(mode="json") != document:
             raise ValueError("基础报告已固定")
         return _read_task(conn, lease.task_id)
-    _set_snapshot(conn, job=job, report=document, kind="basic")
+    _set_snapshot(conn, job=job, report=document, kind="basic", peer_bindings=bindings)
     return _read_task(conn, lease.task_id)
 
 
@@ -884,8 +1119,8 @@ def finish_task(
         raise ValueError("未交付终态需要失败或取消原因")
     if report is not None:
         allowed = ("complete",) if status == "SUCCEEDED" else ("partial", "basic_only")
-        document = _render_report(conn, report, job, allowed)
-        _set_snapshot(conn, job=job, report=document, kind="final")
+        document, bindings = _render_report(conn, report, job, allowed)
+        _set_snapshot(conn, job=job, report=document, kind="final", peer_bindings=bindings)
     return _close_job(conn, job=job, status=status, error_code=error_code, retryable=retryable)
 
 
@@ -972,6 +1207,29 @@ def bind_canonical_account(
 _MAX_CLAIMS = 3
 _MAX_EXTERNAL_OPERATIONS = 64
 
+# 旧受控检查点已有交付数据和权威模式，无需修改任务或迁移历史阶段。
+_REFERENCE_OWNER = """
+    CASE WHEN p.status='succeeded' AND p.completed_at IS NOT NULL
+        AND p.checkpoint ? 'referenceDelivery' THEN
+        CASE WHEN p.checkpoint #> '{peerPrivate,versioned}' = 'true'::jsonb
+            THEN 'versioned' ELSE 'fixed' END
+    ELSE '' END
+"""
+_REFERENCE_PHASE = PHASES.index("reference_analysis")
+
+
+def _reference_resume_owner(conn: BusinessConnection, task_id: str) -> str:
+    row = conn.execute(
+        f"SELECT {_REFERENCE_OWNER} FROM account_diagnosis_job_phases p "
+        "WHERE p.task_id=%s AND p.position=%s",
+        (task_id, _REFERENCE_PHASE),
+    ).fetchone()
+    return str(row[0]) if row is not None else ""
+
+
+def _resume_owners(mode: ReferenceResumeMode | None, *, only: bool) -> list[str]:
+    return ([] if only else [""]) + ([mode] if mode is not None else [])
+
 
 def _checked_lease_seconds(seconds: int) -> int:
     if not 1 <= seconds <= 180:
@@ -980,28 +1238,49 @@ def _checked_lease_seconds(seconds: int) -> int:
 
 
 def acquire_task(
-    conn: BusinessConnection, *, worker_id: str, lease_seconds: int = 90
+    conn: BusinessConnection,
+    *,
+    worker_id: str,
+    lease_seconds: int = 90,
+    reference_mode: ReferenceResumeMode | None = None,
+    reference_only: bool = False,
 ) -> DiagnosisLease | None:
     """领取排队或确认可恢复的到期任务，复用既有 PG worker 的短事务模式。"""
     if diagnosis_schema(conn) != "m2":
         return None
     token = str(uuid4())
+    valid_seconds = _checked_lease_seconds(lease_seconds)
+    owners = _resume_owners(reference_mode, only=reference_only)
+    candidate = conn.execute(
+        f"""
+        SELECT j.id FROM account_diagnosis_jobs j
+        LEFT JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s
+        WHERE (j.status='QUEUED' OR (j.status='RUNNING' AND j.lease_until<=clock_timestamp()))
+          AND j.attempts<%s AND j.deadline>clock_timestamp()
+          AND ({_REFERENCE_OWNER})=ANY(%s)
+          AND NOT EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
+              WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
+        ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        """,
+        (_REFERENCE_PHASE, _MAX_CLAIMS, owners),
+    ).fetchone()
+    if candidate is None:
+        return None
+    # 领取快照可能早于上一任提交阶段；持有任务行锁后再按当前阶段确认归属。
+    owner = _reference_resume_owner(conn, candidate["id"])
+    if owner not in owners:
+        return None
     row = conn.execute(
         """
-        WITH candidate AS (
-            SELECT j.id FROM account_diagnosis_jobs j
-            WHERE (j.status='QUEUED' OR (j.status='RUNNING' AND j.lease_until<=clock_timestamp()))
-              AND j.attempts<%s AND j.deadline>clock_timestamp()
-              AND NOT EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
-                  WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
-            ORDER BY j.created_at,j.id LIMIT 1 FOR UPDATE SKIP LOCKED
-        )
         UPDATE account_diagnosis_jobs j SET status='RUNNING',lease_token=%s,
             lease_until=LEAST(j.deadline,clock_timestamp()+(%s*interval '1 second')),
             attempts=j.attempts+1
-        FROM candidate WHERE j.id=candidate.id RETURNING j.*
+        WHERE j.id=%s AND j.deadline>clock_timestamp()
+          AND NOT EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
+              WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
+        RETURNING j.*
         """,
-        (_MAX_CLAIMS, token, _checked_lease_seconds(lease_seconds)),
+        (token, valid_seconds, candidate["id"]),
     ).fetchone()
     if row is None:
         return None
@@ -1021,6 +1300,7 @@ def acquire_task(
         row["wallet_owner_id"],
         row["config_version"],
         row["request_options"],
+        reference_mode if owner else None,
     )
 
 
@@ -1207,23 +1487,52 @@ def complete_external_operation(
     return ExternalOperation(key, status, result)
 
 
-def recover_tasks(conn: BusinessConnection, *, limit: int = 100) -> int:
+def recover_tasks(
+    conn: BusinessConnection,
+    *,
+    limit: int = 100,
+    reference_mode: ReferenceResumeMode | None = None,
+    include_local_reference: bool = False,
+) -> int:
     """扫描期限耗尽或待对账的到期任务，默认关闭新受理时也收口。"""
     if diagnosis_schema(conn) != "m2":
         return 0
+    owners = [reference_mode] if reference_mode else [""]
+    if include_local_reference:
+        owners.extend(("fixed", "versioned"))
+    eligible = f"""
+        SELECT j.*, calls.has_uncertain_call
+        FROM account_diagnosis_jobs j
+        LEFT JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s
+        CROSS JOIN LATERAL (SELECT EXISTS (
+            SELECT 1 FROM account_diagnosis_job_calls c
+            WHERE c.task_id=j.id AND c.status IN ('started','uncertain')
+        ) AS has_uncertain_call) calls
+        WHERE j.status IN ('QUEUED','RUNNING') AND ({_REFERENCE_OWNER})=ANY(%s)
+          AND CASE WHEN ({_REFERENCE_OWNER})='' THEN
+              j.deadline<=clock_timestamp() OR (j.lease_until<=clock_timestamp()
+                  AND (j.attempts >= %s OR calls.has_uncertain_call))
+          ELSE
+              (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())
+              AND (j.deadline<=clock_timestamp() OR j.attempts >= %s)
+              AND NOT calls.has_uncertain_call
+              AND EXISTS (SELECT 1 FROM account_diagnosis_job_reports r
+                  WHERE r.id=j.report_snapshot_id AND r.source_task_id=j.id
+                    AND r.version=1 AND r.kind='basic')
+          END
+    """
+    params = (_REFERENCE_PHASE, owners, _MAX_CLAIMS, _MAX_CLAIMS)
+    locked = conn.execute(
+        f"{eligible} ORDER BY j.created_at,j.id LIMIT %s FOR UPDATE OF j SKIP LOCKED",
+        (*params, limit),
+    ).fetchall()
+    if not locked:
+        return 0
+    # 拿到任务锁后按当前阶段、租约、在途收据及基础指针复核，避免用旧扫描视图收口。
+
     rows = conn.execute(
-        """
-        SELECT j.*, EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
-            WHERE c.task_id=j.id AND c.status IN ('started','uncertain')) AS has_uncertain_call
-        FROM account_diagnosis_jobs j WHERE j.status IN ('QUEUED','RUNNING') AND (
-            j.deadline<=clock_timestamp() OR (j.lease_until<=clock_timestamp() AND (
-                j.attempts >= %s OR EXISTS (SELECT 1 FROM account_diagnosis_job_calls c
-                    WHERE c.task_id=j.id AND c.status IN ('started','uncertain'))
-            ))
-        )
-        ORDER BY j.created_at,j.id LIMIT %s FOR UPDATE SKIP LOCKED
-        """,
-        (_MAX_CLAIMS, limit),
+        f"{eligible} AND j.id=ANY(%s) ORDER BY j.created_at,j.id",
+        (*params, [row["id"] for row in locked]),
     ).fetchall()
     for job in rows:
         uncertain = bool(job["has_uncertain_call"])

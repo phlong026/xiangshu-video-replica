@@ -89,6 +89,8 @@ export function replicaInputKey(input: {
   resolution: "768P" | "2K";
   ratio: GenerationRatio;
   shotCardVersionId?: string;
+  analysisVersionId?: string;
+  firstFrameSelectionVersionId?: string;
 }) {
   return JSON.stringify(input);
 }
@@ -133,16 +135,30 @@ export function ReplicaFinalPromptControls({
   upstreamChecks?: ReplicaPreflightCheck[];
 }) {
   const key = replicaInputKey(input);
+  const { analysisVersionId, firstFrameSelectionVersionId } = input;
+  const promptScope =
+    analysisVersionId && firstFrameSelectionVersionId && input.shotCardVersionId
+      ? {
+          analysis_id: analysisVersionId,
+          shot_card_version_id: input.shotCardVersionId,
+          first_frame_selection_version_id: firstFrameSelectionVersionId,
+        }
+      : undefined;
   // 分镜版本还在异步读取时，先用草稿里的版本比对指纹，避免误选项目最新稿。
-  const savedSnapshot =
-    snapshot?.inputKey ===
-      replicaInputKey({
-        ...input,
-        shotCardVersionId:
-          input.shotCardVersionId ?? snapshot?.shotCardVersionId,
-      }) || snapshot?.promptVersion?.project_id === input.projectId
-      ? snapshot
-      : null;
+  const savedSnapshot = (
+    analysisVersionId
+      ? snapshot?.inputKey === key &&
+        snapshot.promptVersion?.payload.source_analysis_version_id ===
+          analysisVersionId
+      : snapshot?.inputKey ===
+          replicaInputKey({
+            ...input,
+            shotCardVersionId:
+              input.shotCardVersionId ?? snapshot?.shotCardVersionId,
+          }) || snapshot?.promptVersion?.project_id === input.projectId
+  )
+    ? snapshot
+    : null;
   const snapshotPayload = savedSnapshot?.promptVersion?.payload;
   const [confirmedKey, setConfirmedKey] = useState(
     savedSnapshot?.inputKey ?? "",
@@ -247,6 +263,8 @@ export function ReplicaFinalPromptControls({
   );
   const preparedCallback = useRef(onPrepared);
   preparedCallback.current = onPrepared;
+  const changeCallback = useRef(onChange);
+  changeCallback.current = onChange;
   // 默认开场衔接只在「用户没动过这个框」时生效：用户一旦改过就永不再覆盖；
   // 从草稿恢复的值（用户之前写的）也视为已动过，不进默认填充。
   const openingTouched = useRef(Boolean(snapshotPayload));
@@ -280,25 +298,41 @@ export function ReplicaFinalPromptControls({
       !restoreEnabled ||
       !input.projectId ||
       !input.firstFrameAssetId ||
-      current.current.snapshot?.promptVersion
+      (analysisVersionId &&
+        (!input.shotCardVersionId || !firstFrameSelectionVersionId)) ||
+      (!analysisVersionId && current.current.snapshot?.promptVersion)
     )
       return;
     void Promise.resolve()
-      .then(() => getLatestGenerationPrompt(input.projectId))
+      .then(() =>
+        analysisVersionId &&
+        input.shotCardVersionId &&
+        firstFrameSelectionVersionId
+          ? getLatestGenerationPrompt(input.projectId, {
+              analysis_id: analysisVersionId,
+              shot_card_version_id: input.shotCardVersionId,
+              first_frame_selection_version_id: firstFrameSelectionVersionId,
+            })
+          : getLatestGenerationPrompt(input.projectId),
+      )
       .then((state) => {
         const version = state.version;
         const payload = version?.payload;
         if (
           !active ||
           revision !== operation.current ||
-          current.current.snapshot?.promptVersion ||
+          (!analysisVersionId && current.current.snapshot?.promptVersion) ||
           !version ||
           state.stale ||
           !payload?.final_composition
         )
           return;
         const restoredSnapshot = current.current.snapshot;
-        if (restoredSnapshot && restoredSnapshot.versionId !== version.id)
+        if (
+          !analysisVersionId &&
+          restoredSnapshot &&
+          restoredSnapshot.versionId !== version.id
+        )
           return;
         if (
           payload.confirmed_script_text !== input.scriptText.trim() ||
@@ -306,6 +340,11 @@ export function ReplicaFinalPromptControls({
           payload.output_duration_seconds !== input.duration ||
           payload.resolution !== input.resolution ||
           payload.ratio !== input.ratio ||
+          (analysisVersionId &&
+            (version.project_id !== input.projectId ||
+              payload.source_analysis_version_id !== analysisVersionId ||
+              payload.first_frame_selection_version_id !==
+                firstFrameSelectionVersionId)) ||
           (input.shotCardVersionId &&
             payload.shot_card_version_id !== input.shotCardVersionId)
         )
@@ -313,18 +352,32 @@ export function ReplicaFinalPromptControls({
         setConfirmedKey(restoredSnapshot?.inputKey ?? key);
         setScale(payload.timeline_policy === "scale_confirmed");
         setOpeningAction(String(payload.opening_action ?? ""));
-        if (restoredSnapshot) {
-          // 补回控件选择不是产生新终稿，避免父层把手写正文标为编译结果。
-          openingTouched.current = true;
-          return;
-        }
-        preparedCallback.current({
+        const prepared = {
           inputKey: key,
           versionId: version.id,
           promptVersion: version,
           scriptVersionId: String(payload.script_version_id),
           shotCardVersionId: String(payload.shot_card_version_id),
-        });
+        };
+        if (analysisVersionId) {
+          // 诊断回执按服务端保存的正文核对，界面展示和提交必须使用同一文本。
+          const text = String(payload.prompt_text ?? "");
+          if (!text.trim()) return;
+          if (current.current.value.trim() && current.current.value !== text) {
+            setPending({ text, snapshot: prepared });
+            setMessage("已找到同版终稿，请核对后采用。");
+            return;
+          }
+          if (!current.current.value.trim()) changeCallback.current(text);
+          preparedCallback.current(prepared);
+          return;
+        }
+        if (restoredSnapshot) {
+          // 补回控件选择不是产生新终稿，避免父层把手写正文标为编译结果。
+          openingTouched.current = true;
+          return;
+        }
+        preparedCallback.current(prepared);
       })
       .catch((error: unknown) => {
         if (
@@ -351,10 +404,18 @@ export function ReplicaFinalPromptControls({
     input.resolution,
     input.ratio,
     input.shotCardVersionId,
+    analysisVersionId,
+    firstFrameSelectionVersionId,
     restoreEnabled,
   ]);
   async function compose() {
-    if (busy || readOnly || blockingChecks.length > 0) return;
+    if (
+      busy ||
+      readOnly ||
+      blockingChecks.length > 0 ||
+      (analysisVersionId && !promptScope)
+    )
+      return;
     operation.current += 1;
     // S6：清空前的终稿与候选稿留档——重新合成失败时本次没有产出新稿，
     // 不能把用户手里已经就绪的稿子被一次失败的尝试抹掉。
@@ -367,13 +428,16 @@ export function ReplicaFinalPromptControls({
     try {
       const shots =
         input.shotCardVersionId ||
-        (await getLatestProjectShotCards(input.projectId))?.id;
+        (!analysisVersionId
+          ? (await getLatestProjectShotCards(input.projectId))?.id
+          : undefined);
       if (!shots) throw new Error("请先完成视频拆解和分镜准备。");
       if (!mounted.current || current.current.key !== start.key) return;
       const script = await createScriptVersion(input.projectId, {
         source: input.scriptText.trim() ? "custom" : "no_narration",
         text: input.scriptText,
         shot_card_version_id: shots,
+        ...(analysisVersionId && { analysis_id: analysisVersionId }),
       });
       if (!mounted.current || current.current.key !== start.key) return;
       const result = await compileGenerationPrompt(input.projectId, {
@@ -385,11 +449,25 @@ export function ReplicaFinalPromptControls({
         ratio: input.ratio,
         timeline_policy: scale ? "scale_confirmed" : "preserve",
         opening_action: openingAction,
+        ...promptScope,
       });
       if (!mounted.current || current.current.key !== start.key) return;
-      const text = anchorReplicaPromptToFirstFrame(
-        String(result.payload.prompt_text ?? ""),
-      );
+      if (
+        promptScope &&
+        (result.project_id !== input.projectId ||
+          result.payload.source_analysis_version_id !==
+            promptScope.analysis_id ||
+          result.payload.first_frame_selection_version_id !==
+            promptScope.first_frame_selection_version_id ||
+          result.payload.shot_card_version_id !==
+            promptScope.shot_card_version_id ||
+          result.payload.first_frame_asset_id !== input.firstFrameAssetId)
+      )
+        throw new Error("终稿与已确认的拆解、分镜或首帧不一致。");
+      const compiledText = String(result.payload.prompt_text ?? "");
+      const text = promptScope
+        ? compiledText
+        : anchorReplicaPromptToFirstFrame(compiledText);
       const prepared = {
         inputKey: key,
         versionId: result.id,

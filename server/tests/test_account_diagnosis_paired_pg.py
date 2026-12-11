@@ -299,13 +299,13 @@ def test_resident_m2_round_uses_normal_http_receipts_and_asset_permission(
         gate = Barrier(2, timeout=10)
         seen = Lock()
 
-        def compete(conn, *, worker_id):
+        def compete(conn, *, worker_id, **kwargs):
             with seen:
                 first_attempt = worker_id not in contenders
                 contenders.add(worker_id)
             if first_attempt:
                 gate.wait()
-            return acquire(conn, worker_id=worker_id)
+            return acquire(conn, worker_id=worker_id, **kwargs)
 
         monkeypatch.setattr(basic_worker, "acquire_task", compete)
     reply = _submit(client, actors.sub_headers, f"resident-m2-{mode}")
@@ -554,6 +554,12 @@ def test_resident_m2_round_uses_normal_http_receipts_and_asset_permission(
             )
     else:
         assert doc["snapshotVersion"] == 2
+        if mode in {"serial", "resume", "checkpoint_resumed"}:
+            assert doc["actionPlan"] is not None
+            assert (doc["actionPlan"]["reportId"], doc["actionPlan"]["snapshotVersion"]) == (
+                task["reportId"],
+                2,
+            )
         assert state[2] == (2 if mode in {"resume", "checkpoint_resumed"} else 1)
         report = doc["report"]
         evaluation = report["modules"]["contentEvaluation"]["data"]
@@ -623,6 +629,8 @@ def _prepare_fixture(
 ):
     collected = datetime.now(UTC)
     published = collected - timedelta(days=7)
+    if mode == "complete":
+        published = published.replace(microsecond=0)
     counts = (0, 10, 20, 30, 40, None) if mode == "public" else (10, 20, 30, 40, 50, 60)
 
     class AccountCapture(_FakeClient):
@@ -650,7 +658,7 @@ def _prepare_fixture(
                     0,
                     0,
                     0,
-                    100 * i * i if mode != "public" and i < 6 else None,
+                    100 * i * i if mode == "complete" or mode != "public" and i < 6 else None,
                     6000,
                 )
                 for i, count in enumerate(counts, 1)
@@ -717,6 +725,11 @@ def _prepare_fixture(
 
         own = [WorkId("douyin", scope.target_account_id, f"own-{i}") for i in range(1, 7)]
         peers = [WorkId("douyin", _BENCHMARK_PEERS[i % 2], str(200 + i)) for i in range(1, 6)]
+        if mode == "complete":
+            peers = [
+                WorkId("douyin", f"synthetic_peer_account_{i % 5}", str(9000000000000000000 + i))
+                for i in range(6)
+            ]
         media = {
             key: AuthorizedMedia(scope, key, stored.uri, media_hash, as_of, "video")
             for key in [*own, *peers]
@@ -759,7 +772,7 @@ def _prepare_fixture(
             format_frames[ref] = replace(frame, authorized_actor_id=actor_id)
             format_grants.append(grant(key, ref, ("format",), media=True, time_ms=frame.time_ms))
         segments = ()
-        if mode != "public":
+        if mode == "play":
             real = WorkFormat.REAL_PERSON_TALKING
             site = WorkFormat.CONSTRUCTION_FOOTAGE
             for key in own:
@@ -801,7 +814,7 @@ def _prepare_fixture(
             )
         works = []
         for i, (key, count) in enumerate(zip(own, counts, strict=True), 1):
-            has_play = mode != "public" and i < 6
+            has_play = mode == "complete" or mode != "public" and i < 6
             ref = f"observed-{key.canonical_video_id}"
             row = RelativeWork(
                 key,
@@ -823,7 +836,7 @@ def _prepare_fixture(
                 fields += ["plays", "playDefinition"]
             works.append(paired.CapturedPerformance(row, grant(key, ref, tuple(fields))))
         works.append(works[0])
-        if mode != "public":
+        if mode == "play":
             works.extend(
                 [
                     paired.CapturedPerformance(

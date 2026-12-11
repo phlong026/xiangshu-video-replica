@@ -141,6 +141,7 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
         ("tasks/{task_id}/cancel", "post"),
         ("reports/{report_id}", "get"),
         ("reports/{report_id}/evidence/{evidence_id}", "get"),
+        ("reports/{report_id}/evidence/{evidence_id}/png", "get"),
     ):
         assert set(paths[f"{V2}/{suffix}"][method]["responses"]) == shared_errors | {"200", "404"}
     assert {
@@ -170,6 +171,9 @@ def test_v2_openapi_exposes_typed_reports_quotes_and_task_replays(client):
     assert models["OwnPerformanceProvenance"]["properties"]["ruleVersion"]["const"] == (
         "relative-performance-v2"
     )
+    assert paths[f"{V2}/reports/{{report_id}}/evidence/{{evidence_id}}/png"]["get"]["responses"][
+        "200"
+    ]["content"] == {"image/png": {"schema": {"type": "string", "format": "binary"}}}
     assert {"get", "post"} <= paths[V1].keys()
 
 
@@ -195,6 +199,7 @@ def test_v2_old_basic_snapshot_replays_without_rewriting_or_hiding_conflicts(
         for row in archived["evidence"]:
             row.pop("observation")
             row.pop("inputRefs")
+            row.pop("peerProvenance")
         raw.execute(
             "UPDATE account_diagnosis_job_reports SET report_json=%s WHERE source_task_id=%s",
             (Jsonb(archived), task_id),
@@ -857,6 +862,90 @@ def test_v2_recovers_committed_pending_speech_without_completed_own_work(
     assert after.wallet == (100, 0) and after.free_grants == held.free_grants
     assert [row[0] for row in after.ledger] == ["RESERVE", "RELEASE"]
     print("e1622 pure pending: failed/0 own phase, same-work audio and ASR v2, PARTIAL zero debit")
+
+
+def test_r07_partial_action_requires_an_evidenced_reference_work_frame(
+    client, route_state, diagnosis_principals
+):
+    actor = diagnosis_principals
+    headers = actor.master_headers
+    submitted = _submit(client, headers, "r07-partial-actions")
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    report_path = f"{V2}/reports/{report_id}"
+    lease = _acquire(route_state)
+    with psycopg.connect(route_state) as raw:
+        bind_canonical_account(
+            BusinessConnection.postgres(raw), lease=lease, canonical_account_id=CANONICAL_ID
+        )
+    _mark_stage(route_state, lease, "snapshot")
+    basic = prepare_report_snapshot(*_report_and_grants(lease, report_id))
+    with psycopg.connect(route_state) as raw:
+        publish_basic_report(BusinessConnection.postgres(raw), lease=lease, report=basic)
+    for phase in PHASES[1:]:
+        _mark_stage(route_state, lease, phase)
+    document, grants = _report_and_grants(lease, report_id, complete=True)
+    partial = document.model_copy(
+        update={"completeness": "partial", "missingReasons": ["REFERENCE_COVERAGE_INSUFFICIENT"]}
+    )
+    prior = diagnosis_effects(route_state, actor.wallet_owner_id)
+    baseline = client.get(report_path, headers=headers).json()
+
+    def finish(report, proof):
+        with psycopg.connect(route_state) as raw:
+            return finish_task(
+                BusinessConnection.postgres(raw),
+                lease=lease,
+                status="PARTIAL",
+                error_code="REFERENCE_COVERAGE_INSUFFICIENT",
+                report=prepare_report_snapshot(report, proof),
+            )
+
+    own_frame = partial.model_copy(deep=True)
+    own_frame.modules.actionCards.data[0].referenceEvidenceRefs = ["own-low-frame"]
+    incomplete_frame = partial.model_copy(deep=True)
+    entry = next(row for row in incomplete_frame.evidence if row.evidenceId == "peer-frame")
+    without_timestamp = entry.model_copy(update={"timeMs": None})
+    incomplete_frame.evidence = [
+        without_timestamp if row == entry else row for row in incomplete_frame.evidence
+    ]
+    incomplete_grants = [
+        replace(grant, evidence=without_timestamp) if grant.evidence == entry else grant
+        for grant in grants
+    ]
+    for rejected, proof in ((own_frame, grants), (incomplete_frame, incomplete_grants)):
+        with pytest.raises(ValueError, match="已验证的同行作品帧"):
+            finish(rejected, proof)
+        assert client.get(report_path, headers=headers).json() == baseline
+        assert diagnosis_effects(route_state, actor.wallet_owner_id) == prior
+
+    delivered = finish(partial, grants)
+    assert delivered.status == "PARTIAL" and delivered.billed_credits == 0
+    assert client.get(f"{V2}/tasks/{task_id}", headers=headers).json()["status"] == "PARTIAL"
+    proof = client.get(f"{report_path}/evidence/peer-frame?snapshotVersion=2", headers=headers)
+    assert proof.status_code == 200 and proof.json()["evidence"]["timeMs"] == 1000
+    legacy_png = f"{report_path}/evidence/peer-frame/png"
+    for version in (1, 2):
+        _assert_error(
+            client.get(legacy_png, headers=headers, params={"snapshotVersion": version}),
+            404,
+            "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+        )
+    _assert_error(
+        client.get(legacy_png, headers=actor.outsider_headers),
+        404,
+        "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+    )
+    _assert_error(
+        client.get(legacy_png, headers=actor.sub_headers),
+        403,
+        "SUB_ACCOUNT_FEATURE_DISABLED",
+    )
+    assert client.get(legacy_png).status_code == 401
+    saved = diagnosis_effects(route_state, actor.wallet_owner_id)
+    assert saved.wallet == (100, 0) and saved.free_grants == prior.free_grants
+    assert [row[0] for row in saved.ledger] == ["RESERVE", "RELEASE"]
+    assert [row[2] for row in saved.snapshots] == [1, 2]
 
 
 def test_v2_metric_proof_publishes_and_reads_the_entire_trusted_group(

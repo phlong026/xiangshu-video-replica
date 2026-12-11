@@ -7,11 +7,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.account_diagnosis_creation import (
+    CreationBinding,
+    CreationSelection,
+    ReadBinding,
+    confirm_creation,
+    get_creation_binding_reader,
+)
 from app.analysis import (
     ANALYSIS_KIND,
     APILIO_ANALYSIS_MODEL,
@@ -67,6 +74,9 @@ from app.source_frames import (
     FFmpegSceneBoundaryDetector,
     SceneBoundaryDetectionFailed,
     SourceFrameExtractorUnavailable,
+    current_project_reference_asset_id,
+    latest_version,
+    require_source_video_access,
 )
 from app.storage import (
     StorageAdapter,
@@ -81,6 +91,7 @@ from app.task_lease import recover_analysis_interrupted
 
 router = APIRouter(prefix="/api", tags=["analysis"])
 logger = logging.getLogger(__name__)
+_DIAGNOSIS_CONFIRMATION_PREFIX = "diagnosis-creation:"
 
 # Must track the upload precheck: a video that passed upload at 15.05s has to stay
 # analysable instead of being rejected as an invalid request.
@@ -456,6 +467,9 @@ def create_project_analysis_task(
     request: CreateAnalysisRequest,
     db: BusinessDbDep,
     http_request: Request,
+    read_creation_binding: Annotated[
+        ReadBinding, Depends(get_creation_binding_reader)
+    ] = get_creation_binding_reader(),
 ) -> AnalysisTaskResponse:
     """Validate quickly and persist work for the generation worker.
 
@@ -467,53 +481,128 @@ def create_project_analysis_task(
     desktop failure card can show both numbers without a log lookup (P1-4).
     """
     request_id = get_or_create_request_id(http_request)
+    confirmation_key = http_request.headers.get("Idempotency-Key", "")
     with db.write() as (conn, actor):
-        asset, measured_duration = validate_analysis_enqueue(
+        if not confirmation_key.startswith(_DIAGNOSIS_CONFIRMATION_PREFIX):
+            return _accept_project_analysis(conn, actor, project_id, request, request_id)
+        try:
+            draft_id = UUID(confirmation_key.removeprefix(_DIAGNOSIS_CONFIRMATION_PREFIX))
+        except ValueError as exc:
+            raise HTTPException(
+                422,
+                detail={
+                    "code": "DIAGNOSIS_CREATION_INVALID_DRAFT",
+                    "message": "创作草稿编号无效，请返回诊断报告。",
+                },
+            ) from exc
+
+        def read_reference(
+            db_conn: BusinessConnection, requester: CurrentUser, selection: CreationSelection
+        ) -> CreationBinding | None:
+            binding = read_creation_binding(db_conn, requester, selection)
+            if binding is None or selection.kind != "reference" or binding.reference is None:
+                return None
+            ref = binding.reference
+            if (ref.projectId, ref.assetId) != (project_id, request.asset_id):
+                return None
+            asset = require_asset_access(
+                db_conn, actor=requester, asset_id=ref.assetId, action="analysis.task.create"
+            )
+            return binding if str(asset["project_id"]) == project_id else None
+
+        def accept(
+            db_conn: BusinessConnection,
+            requester: CurrentUser,
+            _selection: CreationSelection,
+            _binding: CreationBinding,
+        ) -> str:
+            return _accept_project_analysis(
+                db_conn, requester, project_id, request, request_id, diagnosis_creation=True
+            ).id
+
+        task_id, _, _ = confirm_creation(
             conn,
             actor=actor,
-            project_id=project_id,
-            request=request,
+            draft_id=draft_id,
+            read_binding=read_reference,
+            accept=accept,
         )
-        if request.reuse_existing:
-            existing = find_latest_analysis_task(
-                conn, project_id=project_id, asset_id=request.asset_id
-            )
-            if existing is not None:
-                return analysis_task_response(existing)
-        provider = get_video_analysis_provider(conn)
-        if provider.requires_https_video_url and str(asset["storage_uri"]).startswith("local://"):
+        return analysis_task_response(load_analysis_task(conn, task_id))
+
+
+def _accept_project_analysis(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    project_id: str,
+    request: CreateAnalysisRequest,
+    request_id: str,
+    *,
+    diagnosis_creation: bool = False,
+) -> AnalysisTaskResponse:
+    asset, measured_duration = validate_analysis_enqueue(
+        conn,
+        actor=actor,
+        project_id=project_id,
+        request=request,
+    )
+    if request.reuse_existing:
+        existing = find_latest_analysis_task(
+            conn, project_id=project_id, asset_id=request.asset_id, for_update=diagnosis_creation
+        )
+        if existing is not None and (
+            not diagnosis_creation or _diagnosis_analysis_usable(existing)
+        ):
+            return analysis_task_response(existing)
+    provider = get_video_analysis_provider(conn)
+    if provider.requires_https_video_url and str(asset["storage_uri"]).startswith("local://"):
+        raise HTTPException(
+            503,
+            detail={
+                "code": "ANALYSIS_VIDEO_URL_UNAVAILABLE",
+                "message": "当前视频位于本地，云端分析无法读取。请配置云端素材存储后重新上传。",
+            },
+        )
+    row, created = enqueue_analysis_task(
+        conn,
+        project_id=project_id,
+        asset_id=request.asset_id,
+        created_by_user_id=actor.id,
+        duration_seconds=measured_duration,
+        request_id=request_id,
+    )
+    if diagnosis_creation and not created:
+        # 另一份草稿并发受理时，也要等该任务的终态更新事务结束再保存回执。
+        row = load_analysis_task(conn, str(row["id"]), for_update=True)
+        if not _diagnosis_analysis_usable(row):
             raise HTTPException(
-                503,
+                409,
                 detail={
-                    "code": "ANALYSIS_VIDEO_URL_UNAVAILABLE",
-                    "message": "当前视频位于本地，云端分析无法读取。请配置云端素材存储后重新上传。",
+                    "code": "DIAGNOSIS_ANALYSIS_RETRY",
+                    "message": "拆解任务状态已变化，请重新确认。",
                 },
             )
-        row, created = enqueue_analysis_task(
-            conn,
-            project_id=project_id,
-            asset_id=request.asset_id,
-            created_by_user_id=actor.id,
-            duration_seconds=measured_duration,
-            request_id=request_id,
-        )
-        if not created:
-            return analysis_task_response(row)
-        task_id = str(row["id"])
+    if created:
         write_audit(
             conn,
             actor=actor,
             action="analysis.task_enqueued",
             entity_type="analysis_task",
-            entity_id=task_id,
+            entity_id=str(row["id"]),
             metadata={
                 "project_id": project_id,
                 "asset_id": request.asset_id,
                 "asset_sha256": str(asset["sha256"]),
                 "request_id": request_id,
             },
+            commit=False,
         )
-        return analysis_task_response(row)
+    return analysis_task_response(row)
+
+
+def _diagnosis_analysis_usable(row: BusinessRow) -> bool:
+    return row["status"] in ("PENDING", "RUNNING") or (
+        row["status"] == "SUCCEEDED" and row["result_version_id"] is not None
+    )
 
 
 @router.get("/analysis-tasks/{task_id}", response_model=AnalysisTaskResponse)
@@ -586,17 +675,10 @@ def read_latest_project_analysis(
     actor: ShortAuthUser,
 ) -> VersionResponse:
     require_project_access(conn, actor=actor, project_id=project_id, action="analysis.read")
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
-               created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id, ANALYSIS_KIND),
-    ).fetchone()
+    asset_id = current_project_reference_asset_id(conn, project_id)
+    if asset_id is not None:
+        require_source_video_access(conn, actor, project_id, asset_id)
+    row = latest_version(conn, project_id, ANALYSIS_KIND, asset_id=asset_id)
     if row is None:
         raise HTTPException(
             status_code=404,
@@ -647,18 +729,42 @@ def read_latest_project_shot_card(
     project_id: str,
     conn: ReadDatabase,
     actor: ShortAuthUser,
+    analysis_id: Annotated[str | None, Query(min_length=1)] = None,
 ) -> VersionResponse | None:
     require_project_access(conn, actor=actor, project_id=project_id, action="shot_card.read")
+    if analysis_id is None:
+        from app.generation import latest_ordinary_shot_card
+
+        asset_id = current_project_reference_asset_id(conn, project_id)
+        if asset_id is not None:
+            require_source_video_access(conn, actor, project_id, asset_id)
+        row = latest_ordinary_shot_card(conn, project_id, asset_id)
+        return version_response(row) if row is not None else None
+
+    analysis = load_analysis_version(conn, analysis_id)
+    if analysis["project_id"] != project_id or analysis["asset_id"] is None:
+        raise HTTPException(status_code=404, detail={"code": "ANALYSIS_NOT_FOUND"})
+    asset_id = str(analysis["asset_id"])
+    asset = require_asset_access(conn, actor=actor, asset_id=asset_id, action="shot_card.read")
+    if asset["project_id"] != project_id:
+        raise HTTPException(status_code=404, detail={"code": "ANALYSIS_NOT_FOUND"})
     row = conn.execute(
         """
         SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
                created_at
         FROM versions
         WHERE project_id = %s AND kind = %s
+            AND asset_id = %s
+            AND (payload_json::jsonb ->> 'source_analysis_version_id') = %s
+            AND EXISTS (
+                SELECT 1 FROM analysis_tasks task
+                WHERE task.project_id = versions.project_id AND task.asset_id = versions.asset_id
+                  AND task.status = 'SUCCEEDED' AND task.result_version_id = %s
+            )
         ORDER BY version_number DESC
         LIMIT 1
         """,
-        (project_id, SHOT_CARD_KIND),
+        (project_id, SHOT_CARD_KIND, asset_id, analysis_id, analysis_id),
     ).fetchone()
     if row is None:
         return None
@@ -1529,8 +1635,13 @@ def load_task_actor(conn: BusinessConnection, user_id: str) -> CurrentUser:
     )
 
 
-def load_analysis_task(conn: BusinessConnection, task_id: str) -> BusinessRow:
-    row = conn.execute("SELECT * FROM analysis_tasks WHERE id = %s", (task_id,)).fetchone()
+def load_analysis_task(
+    conn: BusinessConnection, task_id: str, *, for_update: bool = False
+) -> BusinessRow:
+    row = conn.execute(
+        "SELECT * FROM analysis_tasks WHERE id = %s" + (" FOR UPDATE" if for_update else ""),
+        (task_id,),
+    ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail={"code": "ANALYSIS_TASK_NOT_FOUND"})
     return cast(BusinessRow, row)

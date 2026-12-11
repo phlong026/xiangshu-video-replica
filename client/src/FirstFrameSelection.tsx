@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type AnalysisVersion,
   type CharacterReferenceSelection,
@@ -38,6 +38,8 @@ export function FirstFrameSelection({
   referenceSelection,
   simplified = false,
   sourceFrameSelectionId,
+  diagnosisAnalysisId,
+  diagnosisShotCardId,
 }: {
   /** 三带布局（控制带 / 媒体带 / 操作带）：供复刻页第 2 节与左栏媒体框对齐。 */
   banded?: boolean;
@@ -51,6 +53,8 @@ export function FirstFrameSelection({
   // 隐藏编辑提示词，生成参数全部走内置默认值。
   simplified?: boolean;
   sourceFrameSelectionId: string | null;
+  diagnosisAnalysisId?: string;
+  diagnosisShotCardId?: string;
 }) {
   const [version, setVersion] = useState<AnalysisVersion | null>(null);
   // 数据库里版本号最大的候选版本：输入过期时 latest 端点为 null，前端以历史
@@ -111,6 +115,8 @@ export function FirstFrameSelection({
   const referenceSelectionId = referenceSelection?.id ?? "";
   const inputContext = [
     projectId,
+    diagnosisAnalysisId ?? "",
+    diagnosisShotCardId ?? "",
     sourceFrameSelectionId ?? "",
     referenceSelectionId,
     legacyCharacterSelected ? "legacy" : "versioned",
@@ -134,7 +140,39 @@ export function FirstFrameSelection({
   confirmationBindingKeyRef.current = confirmationBindingKey;
   const canGenerate =
     Boolean(sourceFrameSelectionId) &&
+    (!diagnosisAnalysisId || Boolean(diagnosisShotCardId)) &&
     Boolean(referenceSelection || legacyCharacterSelected);
+  const scope = useMemo(
+    () =>
+      diagnosisAnalysisId && sourceFrameSelectionId
+        ? {
+            analysis_id: diagnosisAnalysisId,
+            source_frame_selection_version_id: sourceFrameSelectionId,
+          }
+        : undefined,
+    [diagnosisAnalysisId, sourceFrameSelectionId],
+  );
+  const matchesScope = useCallback(
+    (item: AnalysisVersion | null | undefined) => {
+      if (!scope) return Boolean(item);
+      const appearance = item?.payload.project_appearance as
+        | {
+            source_analysis_version_id?: unknown;
+            shot_card_version_id?: unknown;
+          }
+        | undefined;
+      return (
+        item?.project_id === projectId &&
+        item.kind === "first_frame_candidates" &&
+        item.payload.source_frame_selection_version_id ===
+          scope.source_frame_selection_version_id &&
+        appearance?.source_analysis_version_id === scope.analysis_id &&
+        (appearance.shot_card_version_id === undefined ||
+          appearance.shot_card_version_id === diagnosisShotCardId)
+      );
+    },
+    [scope, projectId, diagnosisShotCardId],
+  );
 
   const load = useCallback(
     async (
@@ -149,23 +187,31 @@ export function FirstFrameSelection({
       setIsLoading(true);
       setError("");
       try {
-        const [latestState, selection, versions] = await Promise.all([
-          getLatestProjectFirstFrames(projectId),
-          getLatestProjectFirstFrameSelection(projectId),
-          getProjectFirstFrameHistory(projectId),
+        const args = scope ? ([scope] as const) : [];
+        const [latestState, selection, historyVersions] = await Promise.all([
+          getLatestProjectFirstFrames(projectId, ...args),
+          getLatestProjectFirstFrameSelection(projectId, ...args),
+          getProjectFirstFrameHistory(projectId, ...args),
         ]);
         if (!isCurrentRequest()) {
           return;
         }
         setVersionInputContext(inputContext);
-        const latest = latestState.version;
+        const versions = scope
+          ? historyVersions.filter(matchesScope)
+          : historyVersions;
+        const latest = matchesScope(latestState.version)
+          ? latestState.version
+          : null;
         // 历史列表按版本号倒序，首项即数据库里最新的候选版本；latest 端点在
         // 输入过期时返回 null，此时仍以历史首项判定“最新版本”。
         const newestCandidatesVersionId = versions[0]?.id ?? latest?.id ?? "";
         currentCandidateVersionId.current = latestState.stale
           ? null
           : (latest?.id ?? null);
-        const displayVersion = preferredVersion ?? latest;
+        const displayVersion = matchesScope(preferredVersion)
+          ? (preferredVersion ?? latest)
+          : latest;
         const confirmedSelection = selection.version
           ? readFirstFrameSelectionPayload(selection.version)
           : null;
@@ -194,6 +240,11 @@ export function FirstFrameSelection({
           confirmedCandidatesVersionId === newestCandidatesVersionId;
         const currentSelection =
           !selection.stale &&
+          (!scope ||
+            (selection.version?.project_id === projectId &&
+              selection.version.kind === "first_frame_selection" &&
+              selection.version.asset_id === confirmedAssetId &&
+              Boolean(confirmedCandidatesPayload))) &&
           typeof confirmedAssetId === "string" &&
           typeof confirmedCandidatesVersionId === "string" &&
           (confirmedCandidatesPayload === null ||
@@ -340,6 +391,8 @@ export function FirstFrameSelection({
       simplified,
       sourceFrameSelectionId,
       banded,
+      scope,
+      matchesScope,
     ],
   );
 
@@ -399,7 +452,10 @@ export function FirstFrameSelection({
       await load();
       if (cancelled) return;
       try {
-        const task = await getLatestFirstFrameTask(projectId);
+        const task = await getLatestFirstFrameTask(
+          projectId,
+          ...(scope ? ([scope] as const) : []),
+        );
         if (cancelled) return;
         if (task && (task.status === "PENDING" || task.status === "RUNNING")) {
           setGenerationTask(task);
@@ -408,6 +464,7 @@ export function FirstFrameSelection({
               projectId,
               task.id,
               setGenerationTask,
+              ...(scope ? ([scope] as const) : []),
             ),
             startedAt: Date.parse(task.started_at ?? task.created_at),
           });
@@ -440,7 +497,7 @@ export function FirstFrameSelection({
       loadRequestId.current += 1;
       generationWatchId.current += 1;
     };
-  }, [followGeneration, load, projectId]);
+  }, [followGeneration, load, projectId, scope]);
 
   useEffect(
     () => () => {
@@ -529,6 +586,7 @@ export function FirstFrameSelection({
           replace_scene: replaceScene,
           ...(aspectRatio === "source" ? {} : { aspect_ratio: aspectRatio }),
           ...binding,
+          ...(scope && { ...scope, shot_card_version_id: diagnosisShotCardId }),
         },
         setGenerationTask,
       ),
@@ -562,13 +620,24 @@ export function FirstFrameSelection({
       // 问题3：历史版本确认向后端指明候选版本（该图基于旧输入生成，上方已
       // 给警示）；最新版本确认保持原有默认契约（不额外传参）。
       const selection =
-        isHistoryVersion && version
+        (scope || isHistoryVersion) && version
           ? await confirmFirstFrame(projectId, selectedAssetId, {
               candidatesVersionId: version.id,
+              ...(scope && { scope }),
             })
           : await confirmFirstFrame(projectId, selectedAssetId);
       if (!isCurrentConfirmation()) {
         return;
+      }
+      if (
+        scope &&
+        (selection.project_id !== projectId ||
+          selection.kind !== "first_frame_selection" ||
+          selection.asset_id !== selectedAssetId ||
+          selection.payload.first_frame_asset_id !== selectedAssetId ||
+          selection.payload.first_frame_candidates_version_id !== version?.id)
+      ) {
+        throw new Error("确认返回的首帧与当前候选不一致。");
       }
       const selectedIndex = payload?.candidates.findIndex(
         (candidate) => candidate.asset_id === selectedAssetId,

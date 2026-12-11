@@ -973,6 +973,8 @@ def confirm_source_frame(
     source_frame_asset_id: str,
     actor: CurrentUser,
     character_features: dict[str, object] | None = None,
+    source_asset_id: str | None = None,
+    candidates_version_id: str | None = None,
 ) -> BusinessRow:
     require_not_auditor(
         conn,
@@ -982,7 +984,11 @@ def confirm_source_frame(
         entity_id=project_id,
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="source_frame.confirm")
-    candidate_version = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
+    if source_asset_id is not None:
+        require_source_video_access(conn, actor, project_id, source_asset_id)
+    candidate_version = latest_source_candidates(
+        conn, project_id, source_asset_id or current_project_reference_asset_id(conn, project_id)
+    )
     if candidate_version is None:
         raise source_frame_error(
             409,
@@ -990,6 +996,8 @@ def confirm_source_frame(
             "Extract source frame candidates before confirming one.",
         )
     payload = json.loads(str(candidate_version["payload_json"]))
+    if source_asset_id is not None and str(candidate_version["id"]) != candidates_version_id:
+        raise source_frame_error(409, "SOURCE_FRAME_SELECTION_STALE", "请从当前候选中选择源画面。")
     candidates = payload.get("candidates")
     if not isinstance(candidates, list):
         raise source_frame_error(
@@ -1056,19 +1064,128 @@ def latest_version(
     conn: BusinessConnection,
     project_id: str,
     kind: str,
+    *,
+    match: dict[str, Any] | None = None,
+    asset_id: str | None = None,
 ) -> BusinessRow | None:
+    where = ""
+    params: tuple[str, ...] = (project_id, kind)
+    if match is not None:
+        where += " AND payload_json::jsonb @> %s::jsonb"
+        params += (json.dumps(match),)
+    if asset_id is not None:
+        where += " AND asset_id = %s"
+        params += (asset_id,)
     row = conn.execute(
-        """
+        f"""
         SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
                created_at
         FROM versions
-        WHERE project_id = %s AND kind = %s
+        WHERE project_id = %s AND kind = %s {where}
         ORDER BY version_number DESC
         LIMIT 1
         """,
-        (project_id, kind),
+        params,
     ).fetchone()
     return None if row is None else cast(BusinessRow, row)
+
+
+def require_source_video_access(
+    conn: BusinessConnection, actor: CurrentUser, project_id: str, asset_id: str
+) -> None:
+    asset = require_asset_access(conn, actor=actor, asset_id=asset_id, action="source_frame.read")
+    if asset["project_id"] != project_id or not is_reference_video_asset(asset):
+        raise source_frame_error(404, "SOURCE_FRAME_SOURCE_NOT_FOUND", "参考视频不存在。")
+
+
+def current_project_reference_asset_id(conn: BusinessConnection, project_id: str) -> str | None:
+    # 与项目详情的当前参考素材使用同一口径，包含早期上传的 video。
+    row = conn.execute(
+        """
+        SELECT id FROM assets
+        WHERE project_id = %s AND (
+            kind = 'reference_video'
+            OR (kind = 'video' AND storage_uri LIKE '%%/projects/' || %s || '/uploads/%%')
+        )
+        ORDER BY created_at DESC, id DESC LIMIT 1
+        """,
+        (project_id, project_id),
+    ).fetchone()
+    return str(row["id"]) if row is not None else None
+
+
+def latest_source_candidates(
+    conn: BusinessConnection, project_id: str, source_asset_id: str | None
+) -> BusinessRow | None:
+    row = latest_version(
+        conn,
+        project_id,
+        SOURCE_FRAME_CANDIDATES_KIND,
+        asset_id=source_asset_id,
+    )
+    if row is not None and source_asset_id is not None:
+        payload = json.loads(str(row["payload_json"]))
+        if payload.get("source_asset_id", source_asset_id) != source_asset_id:
+            return None
+    return row
+
+
+def project_source_selections(
+    conn: BusinessConnection, project_id: str, asset_id: str
+) -> list[BusinessRow]:
+    return cast(
+        list[BusinessRow],
+        conn.execute(
+            """
+            SELECT selected.* FROM versions selected JOIN versions candidates
+              ON candidates.project_id = selected.project_id
+             AND candidates.id =
+                 selected.payload_json::jsonb ->> 'source_frame_candidates_version_id'
+             AND candidates.kind = 'source_frame_candidates'
+            WHERE selected.project_id = %s AND selected.kind = 'source_frame_selection'
+              AND candidates.asset_id = %s
+              AND COALESCE(candidates.payload_json::jsonb ->> 'source_asset_id',
+                           candidates.asset_id) = %s
+            ORDER BY selected.version_number DESC
+            """,
+            (project_id, asset_id, asset_id),
+        ).fetchall(),
+    )
+
+
+def project_source_selection_ids(conn: BusinessConnection, project_id: str) -> list[str] | None:
+    asset_id = current_project_reference_asset_id(conn, project_id)
+    if asset_id is None:
+        return None
+    return [str(row["id"]) for row in project_source_selections(conn, project_id, asset_id)]
+
+
+def ordinary_source_frame_versions(
+    conn: BusinessConnection, project_id: str
+) -> tuple[BusinessRow | None, BusinessRow | None]:
+    asset_id = current_project_reference_asset_id(conn, project_id)
+    if asset_id is None:
+        return (
+            latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND),
+            latest_version(conn, project_id, SOURCE_FRAME_SELECTION_KIND),
+        )
+    candidates = latest_source_candidates(conn, project_id, asset_id)
+    selections = project_source_selections(conn, project_id, asset_id)
+    return candidates, selections[0] if selections else None
+
+
+def latest_scoped_source_selection(
+    conn: BusinessConnection, project_id: str, source_asset_id: str
+) -> BusinessRow | None:
+    candidates = latest_source_candidates(conn, project_id, source_asset_id)
+    if candidates is None:
+        return None
+    return latest_version(
+        conn,
+        project_id,
+        SOURCE_FRAME_SELECTION_KIND,
+        match={"source_frame_candidates_version_id": str(candidates["id"])},
+    )
 
 
 def source_frame_error(status_code: int, code: str, message: str) -> HTTPException:

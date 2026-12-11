@@ -11,6 +11,7 @@ import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationPriceQuote, ViralVideoItem } from "../api";
 import { createReviewData, createReviewState, reviewUser } from "./fixtures";
+import { anchorReplicaPromptToFirstFrame } from "./promptIdentity";
 import {
   constrainReferenceVideoPrompt,
   REFERENCE_VIDEO_DIALOGUE_RULE,
@@ -244,6 +245,10 @@ const api = vi.hoisted(() => ({
   })),
   createOralTask: vi.fn(),
   createIndependentVideoTask: vi.fn(),
+  readDiagnosisVideoRecovery: vi.fn(),
+  registerDiagnosisVideoReceipt: vi.fn(),
+  resolveDiagnosisVideoRecovery: vi.fn(),
+  submitDiagnosisVideoReceipt: vi.fn(),
   listUserSavedPrompts: vi.fn(async (): Promise<unknown[]> => []),
   listMaterials: vi.fn(
     async (): Promise<{
@@ -259,10 +264,12 @@ const api = vi.hoisted(() => ({
   getLatestScriptRewriteTask: vi.fn(async (): Promise<unknown> => null),
   getLatestProjectShotCards: vi.fn(async () => null),
   getLatestProjectAnalysis: vi.fn(async () => null),
-  getLatestGenerationPrompt: vi.fn(async () => ({
-    version: null,
-    stale: false,
-  })),
+  getLatestGenerationPrompt: vi.fn(
+    async (): Promise<{ version: unknown; stale: boolean }> => ({
+      version: null,
+      stale: false,
+    }),
+  ),
   getLatestScriptVersion: vi.fn(async () => ({ version: null, stale: false })),
 }));
 vi.mock("../api", async (importOriginal) => ({
@@ -5363,6 +5370,397 @@ describe("视频生成（C2 独立创作）", () => {
 
     expect(window.location.hash).toBe(previousHash);
   });
+
+  const diagnosisConfirmationScenarios = [
+    "稳定回执",
+    "旧首帧",
+    "点击前更新",
+    "读回中更新",
+    "授权撤回",
+    "登记拒绝",
+    "受理撤权",
+    "登记时取消",
+    "登记超时",
+    "受理响应丢失",
+    "旧草稿无确认",
+  ];
+  it.each(diagnosisConfirmationScenarios)(
+    "诊断视频费用确认绑定打开时的内容（%s）",
+    async (scenario) => {
+      const initial = createState("video");
+      const projectId = "diagnosis-confirmed-project";
+      const firstFrameId = "diagnosis-first-a";
+      const scope = {
+        analysis_id: "analysis-a1",
+        shot_card_version_id: "shots-a1",
+        first_frame_selection_version_id: "selection-first-a",
+      };
+      const raw = "已确认 A 的提示词";
+      const prompt = {
+        id: "diagnosis-prompt-a1",
+        project_id: projectId,
+        payload: {
+          source_analysis_version_id: scope.analysis_id,
+          shot_card_version_id: scope.shot_card_version_id,
+          first_frame_selection_version_id:
+            scope.first_frame_selection_version_id,
+          first_frame_asset_id: firstFrameId,
+          prompt_text: raw,
+          output_duration_seconds: 8,
+          resolution: "768P",
+          ratio: "adaptive",
+        },
+      };
+      const versionMetadata = {
+        kind: "h3_prompt",
+        version_number: 1,
+        created_at: "2030-01-01T00:00:00Z",
+        created_by_user_id: "employee_1",
+      };
+      initial.draft = {
+        ...initial.draft,
+        projectId,
+        duration: 8,
+        resolution: "768P",
+        sourceId: "confirmed-a",
+        sourceAssetId: "confirmed-a",
+        analysisTaskId: "task-a1",
+        diagnosisAnalysis: {
+          confirmationDraftId:
+            scenario === "旧草稿无确认" ? undefined : "confirmed-reference-a",
+          projectId,
+          assetId: "confirmed-a",
+          taskId: "task-a1",
+          resultVersionId: scope.analysis_id,
+        },
+        firstFrameId,
+        firstFrameSelectionVersionId: scope.first_frame_selection_version_id,
+        frameConfirmed: true,
+        prompt: anchorReplicaPromptToFirstFrame(raw),
+        videoName: "受控 A1 检查",
+        finalSnapshot: {
+          inputKey: "当前绑定",
+          versionId: prompt.id,
+          scriptVersionId: "script-a1",
+          shotCardVersionId: scope.shot_card_version_id,
+          promptVersion: {
+            ...prompt,
+            ...versionMetadata,
+            asset_id: firstFrameId,
+          },
+        },
+      };
+      const revisedFrame = "diagnosis-first-a-next";
+      const revisedScope = {
+        ...scope,
+        shot_card_version_id: "shots-a1-next",
+        first_frame_selection_version_id: "selection-first-a-next",
+      };
+      const revisedPrompt = {
+        ...prompt,
+        id: "diagnosis-prompt-a1-next",
+        payload: {
+          ...prompt.payload,
+          ...revisedScope,
+          first_frame_asset_id: revisedFrame,
+          prompt_text: "重新选定首帧后的提示词",
+        },
+      };
+      const revisedDraft = {
+        firstFrameId: revisedFrame,
+        frameConfirmed: true,
+        firstFrameSelectionVersionId:
+          revisedScope.first_frame_selection_version_id,
+        prompt: anchorReplicaPromptToFirstFrame(
+          revisedPrompt.payload.prompt_text,
+        ),
+        finalSnapshot: {
+          inputKey: "更新后的绑定",
+          versionId: revisedPrompt.id,
+          scriptVersionId: "script-a1-next",
+          shotCardVersionId: revisedScope.shot_card_version_id,
+          promptVersion: {
+            ...revisedPrompt,
+            ...versionMetadata,
+            asset_id: revisedFrame,
+          },
+        },
+      };
+      live.loadStudioData.mockResolvedValue({
+        ...emptyStudioData,
+        assets: [firstFrameId, revisedFrame].map((id) => ({
+          id,
+          name: id === firstFrameId ? "A 原首帧" : "A 新首帧",
+          kind: "image",
+          group: "首帧",
+          source: "项目素材",
+          saved: false,
+          url: "https://example.test/first-a.png",
+        })),
+      });
+      let resolvePrompt = (_result: { version: unknown; stale: boolean }) => {};
+      if (scenario === "读回中更新") {
+        api.getLatestGenerationPrompt.mockReturnValueOnce(
+          new Promise((resolve) => {
+            resolvePrompt = resolve;
+          }),
+        );
+      } else if (scenario === "授权撤回") {
+        api.getLatestGenerationPrompt.mockRejectedValue(
+          Object.assign(new Error("素材访问已失效"), { status: 404 }),
+        );
+      } else if (scenario === "点击前更新") {
+        api.getLatestGenerationPrompt.mockResolvedValue({
+          version: revisedPrompt,
+          stale: false,
+        });
+      } else {
+        api.getLatestGenerationPrompt.mockResolvedValue({
+          version: prompt,
+          stale: scenario === "旧首帧",
+        });
+      }
+      api.getAssetDownloadUrl.mockResolvedValue({
+        url: "https://example.test/first-a.png",
+      });
+      const batch = {
+        id: "controlled-submit",
+        project_id: null,
+        creation_kind: "independent",
+        stale: false,
+        progress: { total_count: 1, terminal_count: 0, progress_percent: 0 },
+        tasks: [],
+      };
+      const receipt = {
+        receipt_id: "receipt-a",
+        expires_at: "2030-01-01T00:00:00Z",
+      };
+      api.registerDiagnosisVideoReceipt.mockReset().mockResolvedValue(receipt);
+      api.submitDiagnosisVideoReceipt.mockReset().mockResolvedValue(batch);
+      const recovery = {
+        status: "pending",
+        receipt_id: receipt.receipt_id,
+        display_name: initial.draft.videoName,
+        max_credits: 8,
+        batch_id: null,
+      };
+      api.readDiagnosisVideoRecovery.mockReset().mockResolvedValue({
+        status: "empty",
+      });
+      api.resolveDiagnosisVideoRecovery.mockReset().mockResolvedValue({
+        ...recovery,
+        status: "accepted",
+        batch_id: batch.id,
+      });
+      let finishRegistration = () => {};
+      let finishRevocationRecovery = () => {};
+      if (scenario === "登记拒绝") {
+        api.registerDiagnosisVideoReceipt.mockRejectedValueOnce(
+          Object.assign(new Error("参考作品的视频创作用途许可已不可用。"), {
+            code: "DIAGNOSIS_VIDEO_USE_UNAVAILABLE",
+            status: 404,
+          }),
+        );
+      } else if (scenario === "受理撤权") {
+        api.readDiagnosisVideoRecovery
+          .mockResolvedValueOnce({ status: "empty" })
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              finishRevocationRecovery = () => resolve({ status: "empty" });
+            }),
+          );
+        api.submitDiagnosisVideoReceipt.mockRejectedValueOnce(
+          Object.assign(new Error("参考作品的视频创作用途许可已不可用。"), {
+            code: "DIAGNOSIS_VIDEO_USE_UNAVAILABLE",
+            status: 404,
+          }),
+        );
+      } else if (scenario === "登记时取消") {
+        api.registerDiagnosisVideoReceipt.mockReturnValueOnce(
+          new Promise((resolve) => {
+            finishRegistration = () => resolve(receipt);
+          }),
+        );
+      } else if (scenario === "登记超时") {
+        api.registerDiagnosisVideoReceipt.mockRejectedValueOnce(
+          new Error("登记超时"),
+        );
+        api.readDiagnosisVideoRecovery
+          .mockResolvedValueOnce({ status: "empty" })
+          .mockResolvedValue(recovery);
+      } else if (scenario === "受理响应丢失") {
+        api.submitDiagnosisVideoReceipt.mockRejectedValueOnce(
+          new Error("提交响应丢失"),
+        );
+        api.readDiagnosisVideoRecovery
+          .mockResolvedValueOnce({ status: "empty" })
+          .mockResolvedValue(recovery);
+      }
+      const view = render(
+        <StudioWorkspace currentUser={reviewUser} initialState={initial} />,
+      );
+      fireEvent.click(await findEnabledButton("生成视频"));
+      const dialog = await screen.findByRole("dialog", {
+        name: "生成确认 · 视频生成",
+      });
+      if (scenario === "旧草稿无确认") {
+        expect(
+          await screen.findByText(/此草稿缺少诊断作品确认/),
+        ).toBeInTheDocument();
+        expect(
+          within(dialog).getByRole("button", { name: "确认费用并提交" }),
+        ).toBeDisabled();
+        expect(api.registerDiagnosisVideoReceipt).not.toHaveBeenCalled();
+        expect(api.submitDiagnosisVideoReceipt).not.toHaveBeenCalled();
+        return;
+      }
+      const confirm = await findEnabledButton("确认费用并提交", dialog);
+      expect(api.getLatestGenerationPrompt).not.toHaveBeenCalled();
+      expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+      expect(api.registerDiagnosisVideoReceipt).not.toHaveBeenCalled();
+      expect(api.submitDiagnosisVideoReceipt).not.toHaveBeenCalled();
+      expect(within(dialog).getByText("A 原首帧")).toBeInTheDocument();
+      if (scenario === "点击前更新") {
+        act(() => currentExtractionContext().patchDraft(revisedDraft));
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        fireEvent.click(confirm);
+        expect(api.getLatestGenerationPrompt).not.toHaveBeenCalled();
+        expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+        expect(screen.getByText(/创作内容已更新/)).toBeInTheDocument();
+        fireEvent.click(await findEnabledButton("生成视频"));
+        const fresh = await screen.findByRole("dialog", {
+          name: "生成确认 · 视频生成",
+        });
+        expect(within(fresh).getByText("A 新首帧")).toBeInTheDocument();
+        expect(
+          within(fresh).getByText(revisedDraft.prompt),
+        ).toBeInTheDocument();
+        const freshConfirm = await findEnabledButton("确认费用并提交", fresh);
+        fireEvent.click(freshConfirm);
+        fireEvent.click(freshConfirm);
+        await waitFor(() =>
+          expect(
+            api.submitDiagnosisVideoReceipt,
+          ).toHaveBeenCalledExactlyOnceWith(
+            "receipt-a",
+            expect.objectContaining({
+              first_frame_asset_id: revisedFrame,
+              prompt_text: revisedDraft.prompt,
+            }),
+          ),
+        );
+        expect(api.getLatestGenerationPrompt).toHaveBeenCalledExactlyOnceWith(
+          projectId,
+          revisedScope,
+        );
+        return;
+      }
+      fireEvent.click(confirm);
+      await waitFor(() =>
+        expect(api.getLatestGenerationPrompt).toHaveBeenCalledWith(
+          projectId,
+          scope,
+        ),
+      );
+      if (scenario === "读回中更新") {
+        act(() => currentExtractionContext().patchDraft(revisedDraft));
+        await waitFor(() => expect(dialog).not.toBeInTheDocument());
+        await act(() => resolvePrompt({ version: prompt, stale: false }));
+        expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+      } else if (scenario === "授权撤回") {
+        expect(await screen.findByText(/素材访问已失效/)).toBeInTheDocument();
+        expect(screen.getByText(/未创建任务 · 未扣费/)).toBeInTheDocument();
+        view.unmount();
+        api.getLatestGenerationPrompt.mockClear();
+        render(
+          <StudioWorkspace currentUser={reviewUser} initialState={initial} />,
+        );
+        fireEvent.click(await findEnabledButton("生成视频"));
+        fireEvent.click(await findEnabledButton("确认费用并提交"));
+        expect(await screen.findByText(/素材访问已失效/)).toBeInTheDocument();
+        expect(api.getLatestGenerationPrompt).toHaveBeenCalledExactlyOnceWith(
+          projectId,
+          scope,
+        );
+        expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+      } else if (scenario === "旧首帧") {
+        expect(
+          await screen.findByText(/已确认的终稿或规格已变化/),
+        ).toBeInTheDocument();
+        expect(screen.getByText(/未创建任务 · 未扣费/)).toBeInTheDocument();
+        expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+      } else if (scenario === "登记拒绝" || scenario === "受理撤权") {
+        expect(
+          await screen.findByText(/视频创作用途许可已不可用/),
+        ).toBeInTheDocument();
+        if (scenario === "受理撤权") {
+          expect(
+            await within(dialog).findByText("正在核对原提交…"),
+          ).toBeInTheDocument();
+          expect(
+            await within(dialog).findByRole("button", {
+              name: "确认费用并提交",
+            }),
+          ).toBeDisabled();
+          expect(within(dialog).queryByText(/未创建任务 · 未扣费/)).toBeNull();
+          await act(() => finishRevocationRecovery());
+        }
+        expect(
+          await within(dialog).findByText(/未创建任务 · 未扣费/),
+        ).toBeInTheDocument();
+        expect(api.registerDiagnosisVideoReceipt).toHaveBeenCalledTimes(1);
+        expect(api.submitDiagnosisVideoReceipt).toHaveBeenCalledTimes(
+          scenario === "登记拒绝" ? 0 : 1,
+        );
+      } else if (scenario === "登记时取消") {
+        await waitFor(() =>
+          expect(api.registerDiagnosisVideoReceipt).toHaveBeenCalledTimes(1),
+        );
+        fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+        await act(() => finishRegistration());
+        expect(dialog).not.toBeInTheDocument();
+        expect(api.submitDiagnosisVideoReceipt).not.toHaveBeenCalled();
+      } else if (scenario === "登记超时" || scenario === "受理响应丢失") {
+        expect(await screen.findByText(/请核对任务及流水/)).toBeInTheDocument();
+        fireEvent.click(await findEnabledButton("重试原提交", dialog));
+        await waitFor(() =>
+          expect(
+            api.resolveDiagnosisVideoRecovery,
+          ).toHaveBeenCalledExactlyOnceWith(
+            "confirmed-reference-a",
+            prompt.id,
+            receipt.receipt_id,
+            "retry",
+          ),
+        );
+        expect(api.submitDiagnosisVideoReceipt).toHaveBeenCalledTimes(
+          scenario === "登记超时" ? 0 : 1,
+        );
+        expect(api.registerDiagnosisVideoReceipt).toHaveBeenCalledTimes(1);
+      } else {
+        await waitFor(() =>
+          expect(api.submitDiagnosisVideoReceipt).toHaveBeenCalledTimes(1),
+        );
+        expect(api.submitDiagnosisVideoReceipt).toHaveBeenCalledWith(
+          "receipt-a",
+          expect.objectContaining({
+            mode: "i2v",
+            first_frame_asset_id: firstFrameId,
+            prompt_text: initial.draft.prompt,
+            output_duration_seconds: 8,
+          }),
+        );
+        expect(
+          api.registerDiagnosisVideoReceipt,
+        ).toHaveBeenCalledExactlyOnceWith(
+          "confirmed-reference-a",
+          prompt.id,
+          api.submitDiagnosisVideoReceipt.mock.calls[0]?.[1],
+        );
+      }
+      expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+    },
+  );
 
   it("确认弹窗展示按秒报价并可提交任务、预览区进入进度视图", async () => {
     api.getIndependentCapabilities.mockResolvedValue({

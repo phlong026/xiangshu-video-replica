@@ -46,6 +46,7 @@ const {
   loadMoreReplicaTasks,
   loadStudioTaskDetail,
   createViralImportTask,
+  startVideoAnalysis,
   resolveViralLink,
   getViralImportTask,
   getMaterialBatchPreviews,
@@ -124,6 +125,7 @@ const {
   loadMoreReplicaTasks: vi.fn(),
   loadStudioTaskDetail: vi.fn(),
   createViralImportTask: vi.fn(),
+  startVideoAnalysis: vi.fn(),
   resolveViralLink: vi.fn(),
   getViralImportTask: vi.fn(),
   getMaterialBatchPreviews: vi.fn(async () => ({
@@ -187,6 +189,7 @@ vi.mock("../api", async (importOriginal) => ({
   listReplicaPipelineCharacters,
   fetchReplicaPipeline,
   createViralImportTask,
+  startVideoAnalysis,
   resolveViralLink,
   getViralImportTask,
   getMaterialBatchPreviews,
@@ -1751,7 +1754,230 @@ describe("V1.4 工作台上传与创作入口", () => {
     extractLocalVideoAudio.mockReset();
     resolveViralLink.mockReset();
     createViralImportTask.mockReset();
+    startVideoAnalysis.mockReset();
     getViralImportTask.mockReset();
+  });
+
+  function diagnosisReference() {
+    return {
+      kind: "reference" as const,
+      actorId: "diagnosis-user",
+      draftId: "controlled-draft",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      title: "受控参考作品",
+      canonicalVideoId: "1000000000000000001",
+      projectId: "authorized-project",
+      assetId: "authorized-asset",
+      cancel: vi.fn(async () => {}),
+    };
+  }
+
+  it("在工作台显示参考来源，只有确认时才受理一次既有拆解", async () => {
+    const intent = diagnosisReference();
+    const context = workbench({
+      user: {
+        id: intent.actorId,
+        role: "customer",
+      } as StudioContextValue["user"],
+      state: { ...createState("workbench"), diagnosisCreationIntent: intent },
+    });
+    useStudio.mockReturnValue(context);
+    const request = deferred<{ id: string; status: string }>();
+    startVideoAnalysis.mockReturnValue(request.promise);
+    render(<WorkbenchPage />);
+
+    expect(screen.getByRole("link", { name: intent.title })).toHaveAttribute(
+      "href",
+      `https://www.douyin.com/video/${intent.canonicalVideoId}`,
+    );
+    expect(resolveViralLink).not.toHaveBeenCalled();
+    expect(createViralImportTask).not.toHaveBeenCalled();
+    expect(startVideoAnalysis).not.toHaveBeenCalled();
+    const accept = screen.getByRole("button", { name: "确认并提交拆解" });
+    fireEvent.click(accept);
+    fireEvent.click(accept);
+    expect(startVideoAnalysis).toHaveBeenCalledExactlyOnceWith(
+      intent.projectId,
+      intent.assetId,
+      undefined,
+      false,
+      intent.draftId,
+    );
+    await act(() => request.resolve({ id: "analysis-1", status: "PENDING" }));
+    expect(context.navigate).toHaveBeenCalledWith(
+      "replica",
+      expect.objectContaining({
+        draft: expect.objectContaining({
+          analysisTaskId: "analysis-1",
+          sourceAssetId: intent.assetId,
+          diagnosisAnalysis: {
+            confirmationDraftId: intent.draftId,
+            projectId: intent.projectId,
+            assetId: intent.assetId,
+            taskId: "analysis-1",
+            resultVersionId: undefined,
+          },
+        }),
+      }),
+    );
+    expect(initiateUploadedReplicaPipeline).not.toHaveBeenCalled();
+  });
+
+  it("已完成的诊断回执把准确结果版本交给复刻页", async () => {
+    const intent = diagnosisReference();
+    const context = workbench({
+      user: {
+        id: intent.actorId,
+        role: "customer",
+      } as StudioContextValue["user"],
+      state: { ...createState("workbench"), diagnosisCreationIntent: intent },
+    });
+    useStudio.mockReturnValue(context);
+    startVideoAnalysis.mockResolvedValue({
+      id: "analysis-task-a",
+      status: "SUCCEEDED",
+      result_version_id: "result-a",
+    });
+    render(<WorkbenchPage />);
+    fireEvent.click(screen.getByRole("button", { name: "确认并提交拆解" }));
+    await waitFor(() =>
+      expect(context.navigate).toHaveBeenCalledWith(
+        "replica",
+        expect.objectContaining({
+          draft: expect.objectContaining({
+            diagnosisAnalysis: {
+              confirmationDraftId: intent.draftId,
+              projectId: intent.projectId,
+              assetId: intent.assetId,
+              taskId: "analysis-task-a",
+              resultVersionId: "result-a",
+            },
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("取消或过期的诊断草稿不会提交，换账号后也不会显示", async () => {
+    const intent = diagnosisReference();
+    const context = workbench({
+      user: {
+        id: intent.actorId,
+        role: "customer",
+      } as StudioContextValue["user"],
+      state: { ...createState("workbench"), diagnosisCreationIntent: intent },
+    });
+    useStudio.mockReturnValue(context);
+    const { rerender } = render(<WorkbenchPage />);
+    fireEvent.click(screen.getByRole("button", { name: /^取消$/ }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "确认参考作品拆解" }),
+      ).toBeNull(),
+    );
+    expect(intent.cancel).toHaveBeenCalledExactlyOnceWith(intent.draftId);
+    context.state = {
+      ...context.state,
+      diagnosisCreationIntent: {
+        ...intent,
+        draftId: "expired-draft",
+        expiresAt: "2000-01-01T00:00:00Z",
+      },
+    };
+    rerender(<WorkbenchPage />);
+    expect(
+      screen.getByRole("button", { name: "确认并提交拆解" }),
+    ).toBeDisabled();
+    useStudio.mockReturnValue(
+      workbench({
+        user: {
+          id: "other-user",
+          role: "customer",
+        } as StudioContextValue["user"],
+        state: { ...context.state, diagnosisCreationIntent: intent },
+      }),
+    );
+    rerender(<WorkbenchPage />);
+    expect(
+      screen.queryByRole("dialog", { name: "确认参考作品拆解" }),
+    ).toBeNull();
+    expect(startVideoAnalysis).not.toHaveBeenCalled();
+    expect(context.navigate).not.toHaveBeenCalled();
+  });
+
+  it("取消终态的旧回执不作为新拆解进入复刻页", async () => {
+    const intent = diagnosisReference();
+    const context = workbench({
+      user: {
+        id: intent.actorId,
+        role: "customer",
+      } as StudioContextValue["user"],
+      state: { ...createState("workbench"), diagnosisCreationIntent: intent },
+    });
+    useStudio.mockReturnValue(context);
+    startVideoAnalysis.mockResolvedValue({
+      id: "canceled-analysis",
+      status: "FAILED",
+      error_code: "ANALYSIS_TASK_CANCELLED",
+    });
+    render(<WorkbenchPage />);
+    fireEvent.click(screen.getByRole("button", { name: "确认并提交拆解" }));
+    await waitFor(() =>
+      expect(context.notify).toHaveBeenCalledWith(
+        "此前的拆解已取消，请返回诊断报告重新选择。",
+      ),
+    );
+    expect(context.navigate).not.toHaveBeenCalled();
+    expect(startVideoAnalysis).toHaveBeenCalledTimes(1);
+  });
+
+  it("选题确认只把已复核的简报带入文案工坊", async () => {
+    const intent = diagnosisReference();
+    const context = workbench({
+      user: {
+        id: intent.actorId,
+        role: "customer",
+      } as StudioContextValue["user"],
+    });
+    useStudio.mockReturnValue(context);
+    const brief = {
+      actorId: intent.actorId,
+      reportId: "budget-report",
+      snapshotVersion: 4,
+      topicId: "villa-budget-1",
+      actionIds: ["topic-pool"],
+      evidenceRefs: ["snapshot-work-1"],
+      titleCandidates: ["如何读预算", "先核对范围", "对照计价单位"],
+      opening: "展示已脱敏的费用清单",
+      format: "清单解读",
+      durationSeconds: 35,
+      materials: ["缺项，请补充：可公开的清单"],
+      rationale: {
+        kind: "inferred" as const,
+        text: "配合已记录的选题行动。个案报价不可外推到其他项目。",
+        evidenceRefs: ["snapshot-work-1"],
+      },
+    };
+    const confirm = vi.fn(async () => brief);
+    context.state = {
+      ...context.state,
+      diagnosisCreationIntent: { ...intent, kind: "topic", brief, confirm },
+    };
+    render(<WorkbenchPage />);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(screen.getByText("报告 budget-report · 版本 4")).toBeInTheDocument();
+    expect(screen.getByText("行动 topic-pool")).toBeInTheDocument();
+    expect(screen.getByText("证据 snapshot-work-1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "确认并进入文案工坊" }));
+    await waitFor(() =>
+      expect(context.navigate).toHaveBeenCalledWith("copy", {
+        diagnosisTopicBrief: brief,
+        returnTo: "workbench",
+      }),
+    );
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(intent.draftId);
+    expect(startVideoAnalysis).not.toHaveBeenCalled();
+    expect(createViralImportTask).not.toHaveBeenCalled();
   });
 
   function workbench(

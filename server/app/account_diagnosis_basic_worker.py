@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -30,6 +30,7 @@ from app.account_diagnosis_contract import (
 from app.account_diagnosis_job import (
     DiagnosisLease,
     LeaseLost,
+    ReferenceResumeMode,
     acquire_task,
     begin_external_operation,
     bind_canonical_account,
@@ -66,6 +67,14 @@ Connection = Callable[[], AbstractContextManager[BusinessConnection]]
 type PairedAnalysis = Callable[
     [Connection, DiagnosisLease, DiagnosisReportPublication, DiagnosisSnapshot], None
 ]
+
+
+@dataclass(frozen=True)
+class ReferenceResume:
+    mode: ReferenceResumeMode
+
+
+type DiagnosisWork = PairedAnalysis | ReferenceResume
 _SNAPSHOT = TypeAdapter(DiagnosisSnapshot)
 _SOURCE_FAILED = "ACCOUNT_DIAGNOSIS_SOURCE_FAILED"
 _UNCERTAIN = "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
@@ -130,7 +139,8 @@ def _request_slots(
                     conn, lease=lease, key=slot.key, status="failed", audit_ref=operation_key
                 )
             raise
-        except (ViralSourceError, TimeoutError, OSError):
+        except Exception:
+            # 未知异常也可能发生在出网后，保留不确定收据避免重复调用。
             with connection() as conn:
                 complete_external_operation(
                     conn, lease=lease, key=slot.key, status="uncertain", audit_ref=operation_key
@@ -355,16 +365,20 @@ def prepare_basic_payload(
     return prepare_report_snapshot(report, grants)
 
 
+def _check_task_scope(conn: BusinessConnection, lease: DiagnosisLease) -> None:
+    try:
+        enforce_sub_account_feature(conn, actor_id=lease.actor_id, service=SERVICE)
+    except HTTPException as exc:
+        raise _SnapshotFailed("SUB_ACCOUNT_FEATURE_DISABLED") from exc
+    if resolve_wallet_owner(conn, lease.actor_id) != lease.wallet_owner_id:
+        raise _SnapshotFailed("ACCOUNT_DIAGNOSIS_SCOPE_CHANGED")
+
+
 def _run_basic(
     connection: Connection, lease: DiagnosisLease, paired_analysis: PairedAnalysis | None
 ) -> None:
     with connection() as conn:
-        try:
-            enforce_sub_account_feature(conn, actor_id=lease.actor_id, service=SERVICE)
-        except HTTPException as exc:
-            raise _SnapshotFailed("SUB_ACCOUNT_FEATURE_DISABLED") from exc
-        if resolve_wallet_owner(conn, lease.actor_id) != lease.wallet_owner_id:
-            raise _SnapshotFailed("ACCOUNT_DIAGNOSIS_SCOPE_CHANGED")
+        _check_task_scope(conn, lease)
         phase, checkpoint = checkpoint_for(conn, lease=lease, phase="snapshot")
         if phase.status == "succeeded":
             if checkpoint is None:
@@ -471,16 +485,49 @@ def _end_failed(connection: Connection, lease: DiagnosisLease, error: _SnapshotF
 
 
 def run_diagnosis_job_once(
-    connection: Connection, *, worker_id: str, paired_analysis: PairedAnalysis | None = None
+    connection: Connection, *, worker_id: str, paired_analysis: DiagnosisWork | None = None
 ) -> bool:
     """开关仅限制受理，已排队任务由常驻 Worker 继续执行。"""
+    reference_only = isinstance(paired_analysis, ReferenceResume)
+    mode = None
+    if isinstance(paired_analysis, ReferenceResume):
+        mode = paired_analysis.mode
+    elif paired_analysis is not None:
+        from app.account_diagnosis_paired_worker import PairedDiagnosis
+
+        if isinstance(paired_analysis, PairedDiagnosis):
+            mode = paired_analysis.reference_resume_mode
+    if mode is not None:
+        from app.account_diagnosis_r07_authority import reference_resume_available
+
+        if not reference_resume_available(mode):
+            mode = None
+    if reference_only and mode is None:
+        return False
     with connection() as conn:
-        lease = acquire_task(conn, worker_id=worker_id)
+        lease = acquire_task(
+            conn, worker_id=worker_id, reference_mode=mode, reference_only=reference_only
+        )
     if lease is None:
         return False
     try:
         try:
-            _run_basic(connection, lease, paired_analysis)
+            if lease.reference_resume_mode is not None:
+                from app.account_diagnosis_paired_worker import resume_reference_delivery
+
+                with connection() as conn:
+                    _check_task_scope(conn, lease)
+                from app.account_diagnosis_paired_worker import PairedDiagnosis
+
+                authorize = (
+                    paired_analysis.authorize_own
+                    if isinstance(paired_analysis, PairedDiagnosis)
+                    else None
+                )
+                resume_reference_delivery(connection, lease, authorize)
+            else:
+                assert not isinstance(paired_analysis, ReferenceResume)
+                _run_basic(connection, lease, paired_analysis)
         except ViralSourceUnavailable:
             _end_failed(
                 connection, lease, _SnapshotFailed("ACCOUNT_DIAGNOSIS_UNAVAILABLE", retryable=True)

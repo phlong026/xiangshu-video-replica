@@ -1904,7 +1904,7 @@ def test_v2_does_not_wait_on_v1_long_transaction_pg(client, route_state, monkeyp
         assert not free_quota_claimed(v2, actor)
 
 
-_JOB_HEAD = "20261208T1200_diagnosis_profile_corrections"
+_JOB_HEAD = "20261211T1200_r07_cover_merge"
 _JOB_PRIOR = "20261205T1000_character_left_45_face_view"
 _JOB_OLDER = "20261203T1100_replica_pipeline_list_indexes"
 _JOB_TABLES = {

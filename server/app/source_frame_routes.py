@@ -14,16 +14,18 @@ from app.db_portable import BusinessRow
 from app.media_routes import get_media_storage
 from app.permissions import remap_security_denial, require_project_access
 from app.source_frames import (
-    SOURCE_FRAME_CANDIDATES_KIND,
-    SOURCE_FRAME_SELECTION_KIND,
     FFmpegSourceFrameExtractor,
     SourceFrameExtractor,
     cancel_source_frame_task,
     confirm_source_frame,
+    current_project_reference_asset_id,
     enqueue_source_frame_task,
+    latest_scoped_source_selection,
+    latest_source_candidates,
     latest_source_frame_task,
-    latest_version,
     load_source_frame_task,
+    ordinary_source_frame_versions,
+    require_source_video_access,
 )
 from app.storage import StorageAdapter
 
@@ -64,6 +66,14 @@ class ConfirmSourceFrameRequest(BaseModel):
 
     source_frame_asset_id: str = Field(min_length=1)
     character_features: SourceFrameCharacterFeatures | None = None
+    source_asset_id: str | None = Field(default=None, min_length=1)
+    source_frame_candidates_version_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_source_binding(self) -> ConfirmSourceFrameRequest:
+        if (self.source_asset_id is None) != (self.source_frame_candidates_version_id is None):
+            raise ValueError("源素材和候选版本必须同时提供。")
+        return self
 
 
 class VersionResponse(BaseModel):
@@ -198,9 +208,14 @@ def read_latest_source_frames(
     project_id: str,
     conn: ReadDatabase,
     actor: ShortAuthUser,
+    asset_id: str | None = None,
 ) -> VersionResponse | None:
     require_project_access(conn, actor=actor, project_id=project_id, action="source_frame.read")
-    row = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
+    if asset_id is not None:
+        require_source_video_access(conn, actor, project_id, asset_id)
+    row = latest_source_candidates(
+        conn, project_id, asset_id or current_project_reference_asset_id(conn, project_id)
+    )
     if row is None:
         return None
     return version_response(row)
@@ -218,6 +233,8 @@ def confirm_project_source_frame(
             project_id=project_id,
             source_frame_asset_id=request.source_frame_asset_id,
             actor=actor,
+            source_asset_id=request.source_asset_id,
+            candidates_version_id=request.source_frame_candidates_version_id,
             character_features=(
                 None
                 if request.character_features is None
@@ -235,14 +252,18 @@ def read_latest_source_frame_selection(
     project_id: str,
     conn: ReadDatabase,
     actor: ShortAuthUser,
+    asset_id: str | None = None,
 ) -> VersionResponse | None:
     require_project_access(conn, actor=actor, project_id=project_id, action="source_frame.read")
-    row = latest_version(conn, project_id, SOURCE_FRAME_SELECTION_KIND)
+    if asset_id is not None:
+        require_source_video_access(conn, actor, project_id, asset_id)
+        scoped = latest_scoped_source_selection(conn, project_id, asset_id)
+        return version_response(scoped) if scoped is not None else None
+    current_candidates, row = ordinary_source_frame_versions(conn, project_id)
     if row is None:
         return None
     payload = json.loads(str(row["payload_json"]))
     candidate_version_id = payload.get("source_frame_candidates_version_id")
-    current_candidates = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
     if current_candidates is None or candidate_version_id != str(current_candidates["id"]):
         raise HTTPException(
             status_code=409,

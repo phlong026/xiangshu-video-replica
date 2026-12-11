@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Annotated, Any, Literal, cast
+from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 
 from app.account_diagnosis_contract import (
@@ -18,16 +20,40 @@ from app.account_diagnosis_contract import (
     own_metric_evidence_refs,
     validate_report_document,
 )
+from app.account_diagnosis_creation import (
+    ConfirmedTopicBrief,
+    CreationDraftRequest,
+    CreationDraftResponse,
+    CreationSelection,
+    ReadBinding,
+    cancel_creation,
+    confirm_topic_creation,
+    get_creation_binding_reader,
+    prepare_creation,
+)
+from app.account_diagnosis_creation_source import current_plan, current_topics
 from app.account_diagnosis_job import (
     DEFAULT_CONFIG_VERSION,
+    PHASES,
+    DiagnosisReportSnapshot,
     DiagnosisTask,
     cancel_task,
     get_task,
     get_task_report,
+    prepare_authorized_peer_png,
     quote_task,
     submit_task,
 )
-from app.auth import AuthenticatedUser, Database
+from app.account_diagnosis_r10 import R10ActionPlan
+from app.auth import (
+    AuthenticatedUser,
+    Database,
+    ReadDatabase,
+    ShortAuthUser,
+    get_current_user,
+    get_database,
+)
+from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection
 
 BusinessText = Annotated[
@@ -80,6 +106,13 @@ _REPORT_ERRORS: dict[int | str, dict[str, Any]] = {
         **_INTERNAL_ERROR,
         "model": DiagnosisBusinessErrorResponse,
         "description": "报告版本或数据无效（ACCOUNT_DIAGNOSIS_INVALID_REPORT），或服务内部错误。",
+    },
+}
+_EVIDENCE_ERRORS = {
+    **_REPORT_ERRORS,
+    404: {
+        "model": DiagnosisBusinessErrorResponse,
+        "description": "报告、证据或请求的快照版本不可读。",
     },
 }
 router = APIRouter(
@@ -164,6 +197,7 @@ class DiagnosisReportResponse(DiagnosisModel):
     kind: Literal["basic", "final"]
     createdAt: AwareDatetime
     report: DiagnosisReportDocumentV2
+    actionPlan: R10ActionPlan | None = None
 
 
 class DiagnosisEvidenceResponse(DiagnosisModel):
@@ -210,18 +244,61 @@ def _report_response(
     conn: BusinessConnection, *, actor_id: str, report_id: str
 ) -> DiagnosisReportResponse:
     snapshot = get_task_report(conn, actor_id=actor_id, report_id=report_id)
+    report = _snapshot_document(snapshot)
+
+    plan = current_plan(conn, actor_id, snapshot)
+    if plan is not None:
+        from app.account_diagnosis_r10_publication import _module
+
+        document = report.model_dump(mode="json")
+        document["modules"]["actionCards"] = _module(plan).model_dump(mode="json")
+        document["modules"]["topics"] = current_topics(conn, snapshot, report, plan).model_dump(
+            mode="json"
+        )
+        if plan.status != "available" and report.completeness == "complete":
+            document["completeness"] = "partial"
+            document["missingReasons"] = plan.missingReasons
+        report = validate_report_document(document)
+    elif snapshot.kind == "final":
+        # 无法恢复同版私有计划时不把旧的行动参考当成当前授权。
+        row = conn.execute(
+            "SELECT checkpoint->'r10' FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            (snapshot.source_task_id, PHASES.index("action_plan")),
+        ).fetchone()
+        if row and row[0] is not None:
+            document = report.model_dump(mode="json")
+            section = document["modules"]["actionCards"]
+            for card in section["data"] or []:
+                card["referenceEvidenceRefs"] = []
+            if section["data"]:
+                section["status"] = "partial"
+                section["missingReasons"] = list(
+                    dict.fromkeys(
+                        (*section["missingReasons"], "R10_REFERENCE_AUTHORIZATION_UNVERIFIED")
+                    )
+                )
+                if report.completeness == "complete":
+                    document["completeness"] = "partial"
+                    document["missingReasons"] = section["missingReasons"]
+            report = validate_report_document(document)
+    return DiagnosisReportResponse(
+        taskId=snapshot.task_id,
+        reportId=snapshot.report_id,
+        snapshotVersion=snapshot.version,
+        kind=snapshot.kind,
+        createdAt=snapshot.created_at,
+        report=report,
+        actionPlan=plan,
+    )
+
+
+def _snapshot_document(snapshot: DiagnosisReportSnapshot) -> DiagnosisReportDocumentV2:
     try:
         report = validate_report_document(snapshot.report)
         if report.configVersion != snapshot.config_version:
             raise ValueError("报告配置版本与快照不一致")
-        return DiagnosisReportResponse(
-            taskId=snapshot.task_id,
-            reportId=snapshot.report_id,
-            snapshotVersion=snapshot.version,
-            kind=snapshot.kind,
-            createdAt=snapshot.created_at,
-            report=report,
-        )
+        return report
     except ValueError as exc:
         raise HTTPException(
             500,
@@ -320,22 +397,90 @@ def cancel_account_diagnosis_v2_task(
 
 @router.get("/reports/{report_id}", responses=_REPORT_ERRORS)
 def get_account_diagnosis_v2_report(
-    report_id: DiagnosisId, user: AuthenticatedUser, conn: Database, response: Response
+    report_id: DiagnosisId, user: ShortAuthUser, conn: ReadDatabase, response: Response
 ) -> DiagnosisReportResponse:
     response.headers["Cache-Control"] = "no-store"
     return _report_response(conn, actor_id=user.id, report_id=report_id)
 
 
-@router.get(
-    "/reports/{report_id}/evidence/{evidence_id}",
-    responses={
-        **_REPORT_ERRORS,
-        404: {
-            "model": DiagnosisBusinessErrorResponse,
-            "description": "报告不可读、证据不存在或请求的快照版本不匹配。",
-        },
-    },
-)
+_CREATION_ERRORS: dict[int | str, dict[str, Any]] = {
+    404: {"model": DiagnosisBusinessErrorResponse, "description": "同版来源或确认回执不可用。"},
+    409: {"model": DiagnosisBusinessErrorResponse, "description": "确认状态或授权版本已变化。"},
+}
+CreationReader = Annotated[ReadBinding, Depends(get_creation_binding_reader)]
+
+
+@router.post("/creation-drafts", responses=_CREATION_ERRORS)
+def prepare_diagnosis_creation(
+    payload: CreationDraftRequest,
+    db: BusinessDbDep,
+    response: Response,
+    read_binding: CreationReader,
+) -> CreationDraftResponse:
+    response.headers["Cache-Control"] = "no-store"
+    selection = CreationSelection.model_validate(payload.model_dump(exclude={"draftId"}))
+    with db.write() as (conn, actor):
+        return prepare_creation(
+            conn,
+            actor=actor,
+            selection=selection,
+            draft_id=payload.draftId,
+            read_binding=read_binding,
+        )
+
+
+@router.delete("/creation-drafts/{draft_id}", responses=_CREATION_ERRORS)
+def cancel_diagnosis_creation(
+    draft_id: UUID,
+    db: BusinessDbDep,
+    response: Response,
+) -> dict[str, Literal[True]]:
+    with db.write() as (conn, actor):
+        cancel_creation(conn, actor=actor, draft_id=draft_id)
+    response.headers["Cache-Control"] = "no-store"
+    return {"canceled": True}
+
+
+@router.post("/creation-drafts/{draft_id}/confirm-topic", responses=_CREATION_ERRORS)
+def confirm_diagnosis_topic(
+    draft_id: UUID,
+    db: BusinessDbDep,
+    response: Response,
+    read_binding: CreationReader,
+) -> ConfirmedTopicBrief:
+    response.headers["Cache-Control"] = "no-store"
+    with db.write() as (conn, actor):
+        return confirm_topic_creation(
+            conn, actor=actor, draft_id=draft_id, read_binding=read_binding
+        )
+
+
+def _evidence_not_found() -> HTTPException:
+    return HTTPException(
+        404,
+        detail={"code": "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND", "message": "证据不存在。"},
+    )
+
+
+def _authorized_evidence(
+    conn: BusinessConnection,
+    *,
+    actor_id: str,
+    report_id: str,
+    evidence_id: str,
+    snapshot_version: int | None,
+) -> tuple[DiagnosisReportSnapshot, DiagnosisReportDocumentV2, DiagnosisEvidence]:
+    snapshot = get_task_report(conn, actor_id=actor_id, report_id=report_id)
+    if snapshot_version is not None and snapshot_version != snapshot.version:
+        raise _evidence_not_found()
+    report = _snapshot_document(snapshot)
+    for evidence in report.evidence:
+        if evidence.evidenceId == evidence_id:
+            return snapshot, report, evidence
+    raise _evidence_not_found()
+
+
+@router.get("/reports/{report_id}/evidence/{evidence_id}", responses=_EVIDENCE_ERRORS)
 def get_account_diagnosis_v2_evidence(
     report_id: DiagnosisId,
     evidence_id: DiagnosisEvidenceId,
@@ -344,24 +489,62 @@ def get_account_diagnosis_v2_evidence(
     response: Response,
     snapshot_version: Annotated[int | None, Query(alias="snapshotVersion", ge=1)] = None,
 ) -> DiagnosisEvidenceResponse:
-    # 授权基于服务返回的源快照；晚命中的公开链接也只能读取当前绑定版本。
-    snapshot = _report_response(conn, actor_id=user.id, report_id=report_id)
-    if snapshot_version is None or snapshot_version == snapshot.snapshotVersion:
-        for evidence in snapshot.report.evidence:
-            if evidence.evidenceId == evidence_id:
-                proof = snapshot.report.ownPerformanceProvenance
-                response.headers["Cache-Control"] = "no-store"
-                return DiagnosisEvidenceResponse(
-                    reportId=snapshot.reportId,
-                    snapshotVersion=snapshot.snapshotVersion,
-                    evidence=evidence,
-                    ownPerformanceProvenanceVersion=(
-                        proof.version
-                        if proof is not None and evidence_id in own_metric_evidence_refs(proof)
-                        else None
-                    ),
-                )
-    raise HTTPException(
-        404,
-        detail={"code": "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND", "message": "证据不存在。"},
+    snapshot, report, evidence = _authorized_evidence(
+        conn,
+        actor_id=user.id,
+        report_id=report_id,
+        evidence_id=evidence_id,
+        snapshot_version=snapshot_version,
     )
+    proof = report.ownPerformanceProvenance
+    response.headers["Cache-Control"] = "no-store"
+    return DiagnosisEvidenceResponse(
+        reportId=snapshot.report_id,
+        snapshotVersion=snapshot.version,
+        evidence=evidence,
+        ownPerformanceProvenanceVersion=(
+            proof.version
+            if proof is not None and evidence_id in own_metric_evidence_refs(proof)
+            else None
+        ),
+    )
+
+
+@router.get(
+    "/reports/{report_id}/evidence/{evidence_id}/png",
+    response_class=Response,
+    responses={
+        **_EVIDENCE_ERRORS,
+        200: {"content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}},
+    },
+)
+def get_account_diagnosis_v2_evidence_png(
+    report_id: DiagnosisId,
+    evidence_id: DiagnosisEvidenceId,
+    request: Request,
+    snapshot_version: Annotated[int | None, Query(alias="snapshotVersion", ge=1)] = None,
+    dev_user_id: Annotated[str | None, Header(alias="X-Dev-User-Id")] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> Response:
+    # 先提交鉴权和会话续期，磁盘读取及解码期间不占会话行锁。
+    with contextmanager(get_database)() as conn:
+        user = get_current_user(request, conn, dev_user_id, authorization)
+        snapshot, _, evidence = _authorized_evidence(
+            conn,
+            actor_id=user.id,
+            report_id=report_id,
+            evidence_id=evidence_id,
+            snapshot_version=snapshot_version,
+        )
+        if evidence.peerProvenance is None or not evidence.peerProvenance.hasSnapshotPng:
+            raise _evidence_not_found()
+        read_png = prepare_authorized_peer_png(
+            conn, actor_id=user.id, snapshot=snapshot, evidence_id=evidence.evidenceId
+        )
+        if read_png is None:
+            raise _evidence_not_found()
+
+    png = read_png()
+    if png is None:
+        raise _evidence_not_found()
+    return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})

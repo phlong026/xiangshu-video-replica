@@ -11,7 +11,7 @@ import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { sampleFactsShot } from "../test/shotFacts";
 import { replicaInputKey } from "./PromptEditor";
-import { createState } from "./state";
+import { createState, navigateStudioState } from "./state";
 import type { StudioAsset, StudioContextValue } from "./types";
 
 const { useStudio } = vi.hoisted(() => ({
@@ -27,6 +27,7 @@ const replicaApi = vi.hoisted(() => ({
   selectCharacterReferences: vi.fn(),
   startVideoAnalysis: vi.fn(),
   getAnalysisTask: vi.fn(),
+  fetchAnalysisVersionById: vi.fn(),
   cancelAnalysisTask: vi.fn(),
   waitForAnalysisTask: vi.fn(),
   getLatestProjectShotCards: vi.fn(),
@@ -553,6 +554,36 @@ describe("V1.4 创作页面", () => {
     expect(
       screen.queryByRole("button", { name: "确认终稿" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("文案工坊读回同版选题、行动、证据和个案预算限制", () => {
+    const value = studio();
+    value.state = navigateStudioState(value.state, "copy", {
+      diagnosisTopicBrief: {
+        actorId: value.user.id,
+        reportId: "budget-report",
+        snapshotVersion: 4,
+        topicId: "villa-budget-1",
+        actionIds: ["topic-pool"],
+        evidenceRefs: ["snapshot-work-1"],
+        titleCandidates: ["预算怎么读", "先核范围", "对照计价单位"],
+        opening: "展示已脱敏的费用清单",
+        format: "清单解读",
+        durationSeconds: 35,
+        materials: ["缺项，请补充：可公开的清单"],
+        rationale: {
+          kind: "inferred",
+          text: "关联当前预算行动。个案报价不可外推到其他项目。",
+          evidenceRefs: ["snapshot-work-1"],
+        },
+      },
+    });
+    useStudio.mockReturnValue(value);
+    render(<CopyPage />);
+    expect(screen.getByText(/个案报价不可外推到其他项目/)).toBeInTheDocument();
+    expect(screen.getByText("报告 budget-report · 版本 4")).toBeInTheDocument();
+    expect(screen.getByText("行动 topic-pool")).toBeInTheDocument();
+    expect(screen.getByText("证据 snapshot-work-1")).toBeInTheDocument();
   });
 
   // 有来源视频的项目记录：二创提交的来源 ID 从项目记录取（不再信任草稿残留）。
@@ -4477,8 +4508,10 @@ describe("V1.4 创作页面", () => {
 describe("视频复刻（模块①）", () => {
   beforeEach(() => {
     useStudio.mockReset();
+    replicaApi.selectCharacterReferences.mockReset().mockResolvedValue(null);
     replicaApi.startVideoAnalysis.mockClear();
     replicaApi.getAnalysisTask.mockReset();
+    replicaApi.fetchAnalysisVersionById.mockReset();
     replicaApi.cancelAnalysisTask.mockReset();
     // S10 本地预检会探测参考视频时长：上一个用例残留的「超长」mock 会误拦截
     // 后续上传用例，这里显式清回默认（未设置时探测得 undefined，预检跳过）。
@@ -4602,6 +4635,388 @@ describe("视频复刻（模块①）", () => {
     };
     return value;
   }
+
+  function confirmedDiagnosisReplica(status: "PENDING" | "SUCCEEDED") {
+    const value = replicaStudio();
+    const analysis = {
+      id: "analysis-a",
+      project_id: "project-1",
+      asset_id: "asset-a",
+      kind: "analysis",
+      payload: {
+        analysis: {
+          summary: "素材 A 的拆解",
+          duration_seconds: 8,
+          original_script: "素材 A 的原文",
+          shots: [{ ...shot, shot_id: "a", action: "素材 A 的原始分镜" }],
+        },
+      },
+    };
+    const task = {
+      id: "task-a",
+      project_id: "project-1",
+      asset_id: "asset-a",
+      status,
+      result_version_id: status === "SUCCEEDED" ? analysis.id : null,
+    };
+    value.state.draft = {
+      ...createState("replica").draft,
+      projectId: task.project_id,
+      sourceId: task.asset_id,
+      sourceAssetId: task.asset_id,
+      analysisTaskId: task.id,
+      analysisTaskStatus: task.status,
+      diagnosisAnalysis: {
+        projectId: task.project_id,
+        assetId: task.asset_id,
+        taskId: task.id,
+        resultVersionId: task.result_version_id ?? undefined,
+      },
+    };
+    value.data.projects[0].reference_asset_id = "asset-b";
+    value.data.assets.push({
+      id: "asset-b",
+      name: "后来素材 B",
+      kind: "video",
+      group: "参考视频",
+      source: "项目素材",
+      saved: false,
+      url: "https://example.test/b.mp4",
+    });
+    replicaApi.getAnalysisTask.mockResolvedValue(task);
+    replicaApi.fetchAnalysisVersionById.mockResolvedValue(analysis);
+    replicaApi.getAssetDownloadUrl.mockResolvedValueOnce({
+      url: "https://example.test/a.mp4",
+    });
+    replicaApi.getLatestProjectAnalysis.mockResolvedValue({
+      ...analysis,
+      id: "analysis-b",
+      asset_id: "asset-b",
+    });
+    replicaApi.getLatestProjectShotCards.mockImplementation(
+      async (_projectId, analysisId) => ({
+        id: analysisId === analysis.id ? "shots-a" : "shots-b",
+        project_id: "project-1",
+        asset_id: analysisId === analysis.id ? "asset-a" : "asset-b",
+        kind: "shot_card",
+        payload: {
+          source_analysis_version_id: analysisId ?? "analysis-b",
+          duration_seconds: 8,
+          original_script:
+            analysisId === analysis.id ? "素材 A 的原文" : "素材 B 的原文",
+          shots: [
+            {
+              ...shot,
+              shot_id: analysisId === analysis.id ? "a" : "b",
+              action:
+                analysisId === analysis.id
+                  ? "素材 A 的已保存分镜"
+                  : "素材 B 的分镜",
+            },
+          ],
+        },
+      }),
+    );
+    vi.mocked(value.patchDraft).mockImplementation((patch) => {
+      value.state = {
+        ...value.state,
+        draft: { ...value.state.draft, ...patch },
+      };
+    });
+    useStudio.mockReturnValue(value);
+    return { value, analysis, task };
+  }
+
+  async function expectConfirmedA() {
+    expect(await screen.findByText("素材 A 的原文")).toBeInTheDocument();
+    expect(screen.getByLabelText("a 动作")).toHaveValue("素材 A 的已保存分镜");
+    expect(screen.queryByText("素材 B 的原文")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("b 动作")).not.toBeInTheDocument();
+    expect(replicaApi.getAnalysisTask).toHaveBeenCalledWith("task-a");
+    expect(replicaApi.fetchAnalysisVersionById).toHaveBeenCalledWith(
+      "analysis-a",
+    );
+    expect(replicaApi.getLatestProjectShotCards).toHaveBeenCalledWith(
+      "project-1",
+      "analysis-a",
+    );
+    expect(replicaApi.getAssetDownloadUrl).toHaveBeenCalledWith("asset-a", {
+      fresh: true,
+    });
+    expect(replicaApi.getLatestProjectAnalysis).not.toHaveBeenCalled();
+    expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole("button", { name: "启动 AI 拆解" }),
+    ).not.toBeInTheDocument();
+  }
+
+  it("完成回执与稍后重进都读取原任务 A 的版本、视频和分镜", async () => {
+    const { value } = confirmedDiagnosisReplica("SUCCEEDED");
+    const view = render(<ReplicaPage />);
+    await expectConfirmedA();
+    expect(view.container.querySelector("video")).toHaveAttribute(
+      "src",
+      "https://example.test/a.mp4",
+    );
+    expect(value.state.draft.diagnosisAnalysis).toEqual({
+      projectId: "project-1",
+      assetId: "asset-a",
+      taskId: "task-a",
+      resultVersionId: "analysis-a",
+    });
+    view.unmount();
+    replicaApi.getAnalysisTask.mockClear();
+    replicaApi.getAssetDownloadUrl.mockResolvedValueOnce({
+      url: "https://example.test/a.mp4",
+    });
+    render(<ReplicaPage />);
+    await expectConfirmedA();
+    expect(replicaApi.getAnalysisTask).toHaveBeenCalledTimes(1);
+  });
+
+  it("项目已读到 B 完成时仍等待已确认的在途任务 A 自己的结果", async () => {
+    const { value, analysis, task } = confirmedDiagnosisReplica("PENDING");
+    const finished = {
+      ...task,
+      status: "SUCCEEDED",
+      result_version_id: analysis.id,
+    };
+    let complete = (_task: typeof finished) => {};
+    replicaApi.waitForAnalysisTask.mockReturnValue(
+      new Promise((resolve) => {
+        complete = resolve;
+      }),
+    );
+    render(<ReplicaPage />);
+    await waitFor(() =>
+      expect(replicaApi.waitForAnalysisTask).toHaveBeenCalledWith(
+        "task-a",
+        expect.any(Function),
+      ),
+    );
+    expect(replicaApi.fetchAnalysisVersionById).not.toHaveBeenCalled();
+    expect(screen.queryByText("素材 B 的原文")).not.toBeInTheDocument();
+    await act(() => complete(finished));
+    await expectConfirmedA();
+    expect(value.state.draft.diagnosisAnalysis?.resultVersionId).toBe(
+      "analysis-a",
+    );
+  });
+
+  it("普通复刻仍以项目当前素材恢复历史", async () => {
+    const { value } = confirmedDiagnosisReplica("SUCCEEDED");
+    value.state.draft.diagnosisAnalysis = undefined;
+    render(<ReplicaPage />);
+    await waitFor(() =>
+      expect(value.state.draft.sourceAssetId).toBe("asset-b"),
+    );
+    expect(replicaApi.getLatestProjectShotCards).toHaveBeenCalledWith(
+      "project-1",
+    );
+    expect(replicaApi.fetchAnalysisVersionById).not.toHaveBeenCalled();
+    expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+  });
+
+  it("诊断版本无已保存分镜时使用同版原始分镜", async () => {
+    confirmedDiagnosisReplica("SUCCEEDED");
+    replicaApi.getLatestProjectShotCards.mockResolvedValue(null);
+    render(<ReplicaPage />);
+    expect(await screen.findByLabelText("a 动作")).toHaveValue(
+      "素材 A 的原始分镜",
+    );
+    expect(screen.queryByLabelText("b 动作")).not.toBeInTheDocument();
+    expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+  });
+
+  it("同素材 A1 可保存内嵌分镜并合成与首帧同版的终稿，重进后仍可交接", async () => {
+    const { value, analysis } = confirmedDiagnosisReplica("SUCCEEDED");
+    const { project_id, asset_id, id } = analysis;
+    const a1Shots = {
+      id: "saved-shots-a1",
+      project_id,
+      asset_id,
+      kind: "shot_card",
+      payload: {
+        source_analysis_version_id: id,
+        duration_seconds: 8,
+        original_script: "素材 A 的原文",
+        shots: analysis.payload.analysis.shots,
+      },
+    };
+    const scope = {
+      analysis_id: id,
+      shot_card_version_id: a1Shots.id,
+      first_frame_selection_version_id: "ffv-1",
+    };
+    const prompt = {
+      id: "prompt-a1",
+      project_id,
+      payload: {
+        final_composition: true,
+        prompt_text:
+          "integrated_multimodal_description: [Shot 1]\n已核对的素材 A1 最终稿。",
+        confirmed_script_text: "素材 A 的原文",
+        first_frame_asset_id: "ff-asset-1",
+        first_frame_selection_version_id: "ffv-1",
+        source_analysis_version_id: id,
+        shot_card_version_id: a1Shots.id,
+        script_version_id: "script-a1",
+        output_duration_seconds: 8,
+        resolution: "768P",
+        ratio: "adaptive",
+      },
+    };
+    replicaApi.getLatestProjectShotCards.mockResolvedValue(null);
+    replicaApi.saveShotCards.mockResolvedValue(a1Shots);
+    replicaApi.selectCharacterReferences.mockResolvedValue({
+      id: "character-reference-a",
+    });
+    replicaApi.getLatestGenerationPrompt.mockResolvedValue({
+      stale: false,
+      version: {
+        ...prompt,
+        id: "prompt-a2",
+        payload: {
+          ...prompt.payload,
+          source_analysis_version_id: "analysis-a2",
+          shot_card_version_id: "shots-a2",
+        },
+      },
+    });
+    replicaApi.createScriptVersion.mockResolvedValue({ id: "script-a1" });
+    replicaApi.compileGenerationPrompt.mockResolvedValue(prompt);
+    const view = render(<ReplicaPage />);
+    await screen.findByLabelText("a 动作");
+    fireEvent.click(screen.getByRole("button", { name: "保存为自定义" }));
+    await waitFor(() =>
+      expect(replicaApi.saveShotCards).toHaveBeenCalledWith(
+        id,
+        expect.any(Array),
+      ),
+    );
+    const confirmFrames = async () => {
+      fireEvent.click(
+        await screen.findByRole("button", { name: "stub-选择人物" }),
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "stub-确认源画面" }),
+      );
+      fireEvent.click(
+        await screen.findByRole("button", { name: "stub-确认置换首帧" }),
+      );
+    };
+    await confirmFrames();
+    await waitFor(() =>
+      expect(replicaApi.getLatestGenerationPrompt).toHaveBeenCalledWith(
+        project_id,
+        scope,
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "去 AI 视频创作" }),
+    ).toBeDisabled();
+    expect(screen.getByLabelText("最终提示词")).not.toHaveValue(
+      expect.stringContaining("A2"),
+    );
+    const narration = screen.queryByRole("button", { name: /^确认$/ });
+    if (narration) fireEvent.click(narration);
+    view.rerender(<ReplicaPage />);
+    const compose = screen.getByRole("button", { name: "合成最终提示词" });
+    await waitFor(() => expect(compose).toBeEnabled());
+    fireEvent.click(compose);
+    await waitFor(() =>
+      expect(replicaApi.compileGenerationPrompt).toHaveBeenCalledWith(
+        project_id,
+        expect.objectContaining({
+          ...scope,
+          first_frame_asset_id: "ff-asset-1",
+        }),
+      ),
+    );
+    const go = screen.getByRole("button", { name: "去 AI 视频创作" });
+    await waitFor(() => expect(go).toBeEnabled());
+    expect(screen.getByLabelText("最终提示词")).toHaveValue(
+      prompt.payload.prompt_text,
+    );
+    fireEvent.click(go);
+    expect(value.navigate).toHaveBeenCalledWith("video");
+    expect(value.requestGeneration).not.toHaveBeenCalled();
+
+    view.unmount();
+    value.data.projects[0].reference_asset_id = "asset-a";
+    replicaApi.getAssetDownloadUrl.mockResolvedValueOnce({
+      url: "https://example.test/a.mp4",
+    });
+    replicaApi.getLatestProjectShotCards.mockResolvedValue(a1Shots);
+    replicaApi.getLatestGenerationPrompt.mockResolvedValue({
+      stale: false,
+      version: prompt,
+    });
+    render(<ReplicaPage />);
+    await confirmFrames();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "去 AI 视频创作" }),
+      ).toBeEnabled(),
+    );
+    expect(value.state.draft.finalSnapshot).toMatchObject({
+      versionId: prompt.id,
+      shotCardVersionId: a1Shots.id,
+    });
+    expect(replicaApi.compileGenerationPrompt).toHaveBeenCalledTimes(1);
+    expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+  });
+
+  it.each(["缺少版本", "任务串源", "分析版本串源", "分镜串版本", "素材撤回"])(
+    "诊断恢复遇到%s时仅提供读取重试",
+    async (problem) => {
+      const { analysis, task } = confirmedDiagnosisReplica("SUCCEEDED");
+      if (problem === "缺少版本")
+        replicaApi.getAnalysisTask.mockResolvedValue({
+          ...task,
+          result_version_id: null,
+        });
+      if (problem === "任务串源")
+        replicaApi.getAnalysisTask.mockResolvedValue({
+          ...task,
+          asset_id: "asset-b",
+        });
+      if (problem === "分析版本串源")
+        replicaApi.fetchAnalysisVersionById.mockResolvedValue({
+          ...analysis,
+          asset_id: "asset-b",
+        });
+      if (problem === "分镜串版本")
+        replicaApi.getLatestProjectShotCards.mockResolvedValue({
+          kind: "shot_card",
+          project_id: "project-1",
+          asset_id: "asset-a",
+          payload: {
+            source_analysis_version_id: "analysis-b",
+            duration_seconds: 8,
+            shots: [shot],
+          },
+        });
+      if (problem === "素材撤回") {
+        replicaApi.getAssetDownloadUrl.mockReset();
+        replicaApi.getAssetDownloadUrl.mockRejectedValueOnce(
+          new Error("素材不可用"),
+        );
+      }
+      const view = render(<ReplicaPage />);
+      const retry = await screen.findByRole("button", {
+        name: "重试读取拆解结果",
+      });
+      expect(view.container.querySelector("video")).toBeNull();
+      expect(screen.queryByLabelText("a 动作")).not.toBeInTheDocument();
+      expect(replicaApi.getLatestProjectAnalysis).not.toHaveBeenCalled();
+      fireEvent.click(retry);
+      await waitFor(() =>
+        expect(replicaApi.getAnalysisTask).toHaveBeenCalledTimes(2),
+      );
+      expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+    },
+  );
 
   it("恢复分镜问题，保存拒绝显示新问题，修正保存后清除提醒", async () => {
     const value = replicaStudio();
@@ -6320,6 +6735,70 @@ describe("视频复刻（模块①）", () => {
         }),
       ),
     );
+  });
+
+  it("普通复刻重进同时恢复当前素材的已保存分镜、口播与终稿", async () => {
+    const value = replicaStudio();
+    mockSavedReplicaVersions();
+    replicaApi.getLatestProjectShotCards.mockResolvedValue({
+      id: "shot-b",
+      asset_id: "asset-1",
+      payload: {
+        source_analysis_version_id: "av-saved",
+        duration_seconds: 4,
+        shots: [{ ...shot, action: "当前素材 B 已保存的分镜" }],
+      },
+    });
+    replicaApi.getLatestScriptVersion.mockResolvedValue({
+      stale: false,
+      stale_reasons: [],
+      version: {
+        id: "script-b",
+        version_number: 3,
+        payload: {
+          shot_card_version_id: "shot-b",
+          full_text: "当前素材 B 已确认的口播",
+        },
+      },
+    });
+    replicaApi.getLatestGenerationPrompt.mockResolvedValue({
+      stale: false,
+      stale_reasons: [],
+      version: {
+        id: "prompt-b",
+        version_number: 4,
+        payload: {
+          shot_card_version_id: "shot-b",
+          script_version_id: "script-b",
+          prompt_text: "当前素材 B 已保存的终稿",
+        },
+      },
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    expect(await screen.findByLabelText("s1 动作")).toHaveValue(
+      "当前素材 B 已保存的分镜",
+    );
+    await waitFor(() =>
+      expect(value.patchDraft).toHaveBeenCalledWith(
+        expect.objectContaining({
+          script: expect.objectContaining({
+            id: "script-b",
+            text: "当前素材 B 已确认的口播",
+          }),
+          prompt: "当前素材 B 已保存的终稿",
+        }),
+      ),
+    );
+    expect(
+      replicaApi.getLatestProjectShotCards,
+    ).toHaveBeenCalledExactlyOnceWith("project-1");
+    expect(replicaApi.getLatestScriptVersion).toHaveBeenCalledWith("project-1");
+    expect(replicaApi.getLatestGenerationPrompt).toHaveBeenCalledWith(
+      "project-1",
+    );
+    expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
   });
 
   async function openReplicaAndAnalyze(

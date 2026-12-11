@@ -464,3 +464,147 @@ def test_only_confirmed_provider_terminal_status_allows_explicit_new_round(statu
     with pytest.raises(AsrConfirmedFailure):
         provider.resume("known-receipt")
     assert all(method == "GET" for method, _ in transport.calls)
+
+
+def test_default_asr_transport_counts_polls_and_resumes_without_resubmission(monkeypatch):
+    from contextlib import contextmanager
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from app import external_calls
+    from app.asr import AsrTaskPending
+    from app.billing_meter import diagnosis_billing_context
+
+    monkeypatch.setattr(external_calls, "record_external_call", lambda **_: None)
+    observed = []
+    waits = []
+    polls = 0
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            observed.append("submit")
+            self.reply({"output": {"task_id": "synthetic-task"}})
+
+        def do_GET(self):
+            nonlocal polls
+            if self.path.startswith("/api/v1/tasks/"):
+                polls += 1
+                observed.append("poll")
+                if polls == 1:
+                    self.reply({"output": {"task_status": "RUNNING"}})
+                else:
+                    self.reply(
+                        {
+                            "output": {
+                                "task_status": "SUCCEEDED",
+                                "results": [
+                                    {
+                                        "subtask_status": "SUCCEEDED",
+                                        "transcription_url": f"http://127.0.0.1:{self.server.server_port}/text",
+                                    }
+                                ],
+                            }
+                        }
+                    )
+            else:
+                observed.append("download")
+                self.reply({"transcripts": [{"text": "合成语音"}]})
+
+        def reply(self, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    physical = []
+
+    @contextmanager
+    def slot():
+        physical.append("reserved")
+        yield
+
+    try:
+        provider = DashScopeFunAsr(
+            make_config(base_url=f"http://127.0.0.1:{server.server_port}", poll_max_attempts=1),
+            sleep=lambda seconds: waits.append(seconds),
+        )
+        receipts = []
+        with diagnosis_billing_context("synthetic-asr", request=slot):
+            with pytest.raises(AsrTaskPending):
+                provider.transcribe(
+                    "https://media.example/synthetic",
+                    duration_sec=301,
+                    on_submitted=receipts.append,
+                )
+            result = provider.resume(receipts[0])
+        assert result.text == "合成语音"
+        assert receipts == ["synthetic-task"]
+        assert observed == ["submit", "poll", "poll", "download"]
+        assert len(physical) == 4 and len(waits) == 2
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+        server.server_close()
+
+
+def test_default_asr_diagnosis_refuses_redirect_without_changing_independent_asr(monkeypatch):
+    from contextlib import contextmanager
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from app import external_calls
+    from app.asr import AsrSubmissionUncertain, _default_transport
+    from app.billing_meter import diagnosis_billing_context
+
+    monkeypatch.setattr(external_calls, "record_external_call", lambda **_: None)
+    observed = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            observed.append(self.path)
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/final")
+                self.end_headers()
+            else:
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    physical = []
+
+    @contextmanager
+    def slot():
+        physical.append("reserved")
+        yield
+
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/redirect"
+        with diagnosis_billing_context("synthetic-asr", request=slot):
+            with pytest.raises(AsrSubmissionUncertain):
+                _default_transport("GET", url, headers={}, body=None, timeout_seconds=5)
+        assert observed == ["/redirect"] and len(physical) == 1
+        status, body = _default_transport("GET", url, headers={}, body=None, timeout_seconds=5)
+        assert status == 200 and body == b"{}"
+        assert observed == ["/redirect", "/redirect", "/final"]
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+        server.server_close()

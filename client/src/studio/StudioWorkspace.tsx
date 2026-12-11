@@ -12,6 +12,7 @@ import {
   createPromptOptimization,
   customerGetWallet,
   customerVisibleErrorMessage,
+  type DiagnosisVideoRecovery,
   defaultBatchProvider,
   type GenerationBatch,
   type GenerationPriceQuote,
@@ -20,6 +21,7 @@ import {
   getGenerationBatch,
   getGenerationPriceQuote,
   getIndependentCapabilities,
+  getLatestGenerationPrompt,
   getOralPrice,
   getPromptOptimization,
   getWallet,
@@ -27,6 +29,10 @@ import {
   listMaterials,
   type OralPrice,
   type Project,
+  readDiagnosisVideoRecovery,
+  registerDiagnosisVideoReceipt,
+  resolveDiagnosisVideoRecovery,
+  submitDiagnosisVideoReceipt,
 } from "../api";
 import { BrandIdentity } from "../BrandIdentity";
 import { CustomerCenterPage } from "../customer/CustomerCenterPage";
@@ -60,6 +66,7 @@ import {
   beginCopyExtractionProgress,
   endCopyExtractionProgress,
 } from "./copyExtractionProgress";
+import { diagnosisVideoPromptScope } from "./diagnosisReplicaAnalysis";
 import { clearCreationDraftResidue } from "./draftResidue";
 import { LiveWorkspacePanel } from "./LiveWorkspacePanel";
 import { LongReplicaPage } from "./LongReplicaPage";
@@ -228,6 +235,54 @@ function videoQuoteInput(
   };
 }
 
+function diagnosisVideoConfirmationKey(
+  userId: string,
+  page: StudioState["page"],
+  draft: StudioDraft,
+  quote: GenerationQuoteInput,
+): string | undefined {
+  const binding = draft.diagnosisAnalysis;
+  if (!binding) return undefined;
+  const mode = resolveVideoMode(
+    page,
+    Boolean(draft.firstFrameId),
+    Boolean(draft.tailFrameId),
+  );
+  return JSON.stringify([
+    userId,
+    page,
+    draft.id,
+    draft.projectId,
+    binding.confirmationDraftId,
+    binding.projectId,
+    binding.assetId,
+    binding.taskId,
+    binding.resultVersionId,
+    draft.sourceAssetId,
+    draft.analysisTaskId,
+    draft.sourceFrameSelectionVersionId,
+    draft.firstFrameId,
+    draft.firstFrameSelectionVersionId,
+    draft.tailFrameId,
+    draft.frameConfirmed,
+    draft.finalSnapshot?.shotCardVersionId,
+    draft.finalSnapshot?.scriptVersionId,
+    draft.finalSnapshot?.versionId,
+    draft.finalSnapshot?.inputKey,
+    draft.prompt,
+    draft.videoName?.trim(),
+    draft.promptBindingsStale,
+    mode,
+    resolveSubmittedRatio(mode, draft.ratio),
+    quote.resolution,
+    quote.duration_seconds,
+    quote.quantity,
+  ]);
+}
+
+const DIAGNOSIS_CONFIRMATION_CHANGED =
+  "创作内容已更新，请核对新草稿后重新确认费用。";
+
 const emptyData: StudioData = {
   people: [],
   assets: [],
@@ -385,6 +440,9 @@ export function StudioWorkspace({
   const [generation, setGeneration] = useState<StudioTask["type"]>();
   const generationRef = useRef<StudioTask["type"] | undefined>(undefined);
   const generationDialogRevisionRef = useRef(0);
+  const videoConfirmationRef = useRef<
+    { diagnosisKey: string | undefined } | undefined
+  >(undefined);
   const mountedRef = useRef(true);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
@@ -459,6 +517,11 @@ export function StudioWorkspace({
   const [videoSubmitting, setVideoSubmitting] = useState(false);
   const [videoSubmitError, setVideoSubmitError] = useState("");
   const [videoSubmitRejected, setVideoSubmitRejected] = useState(false);
+  const [videoRecovery, setVideoRecovery] =
+    useState<DiagnosisVideoRecovery | null>(null);
+  const [videoRecoveryError, setVideoRecoveryError] = useState("");
+  const [videoRecoveryRevision, setVideoRecoveryRevision] = useState(0);
+  const [generationVideoName, setGenerationVideoName] = useState("");
   const operationRef = useRef(0);
   const loadedPeopleRef = useRef(new Set<string>());
   const dataAccountRef = useRef(workspaceUser.id);
@@ -586,6 +649,7 @@ export function StudioWorkspace({
   const closeGenerationDialog = useCallback(() => {
     generationDialogRevisionRef.current += 1;
     generationRef.current = undefined;
+    videoConfirmationRef.current = undefined;
     setGeneration(undefined);
   }, []);
   useEffect(() => {
@@ -730,6 +794,7 @@ export function StudioWorkspace({
     generationRef.current = undefined;
     oralSubmissionRef.current = null;
     videoSubmissionRef.current = null;
+    setVideoRecovery(null);
     oralSubmittingRef.current = false;
     videoSubmittingRef.current = false;
     setPicker(undefined);
@@ -1061,9 +1126,74 @@ export function StudioWorkspace({
     duration_seconds: videoDuration,
     quantity: videoCount,
   };
+  const displayedDiagnosisVideoKey = diagnosisVideoConfirmationKey(
+    currentUser.id,
+    state.page,
+    state.draft,
+    currentVideoQuoteInput,
+  );
+  const diagnosisVideoConfirmationChanged =
+    generation === "视频生成" &&
+    videoConfirmationRef.current?.diagnosisKey !== displayedDiagnosisVideoKey;
+  useEffect(() => {
+    if (!diagnosisVideoConfirmationChanged) return;
+    closeGenerationDialog();
+    notify(DIAGNOSIS_CONFIRMATION_CHANGED);
+  }, [closeGenerationDialog, diagnosisVideoConfirmationChanged, notify]);
   const videoQuoteReady =
     videoQuoteStatus === "ready" &&
     quoteMatchesInput(videoQuote, currentVideoQuoteInput);
+  const diagnosisDraftId = state.draft.diagnosisAnalysis?.confirmationDraftId;
+  const diagnosisPromptId = state.draft.finalSnapshot?.versionId;
+  const canQuoteVideo =
+    displayedDiagnosisVideoKey === undefined ||
+    videoRecovery?.status === "empty";
+  const canReplayDiagnosisVideo = videoRecovery?.status === "pending";
+  const recoveredVideo = videoRecovery?.status === "accepted";
+  const refreshVideoRecovery = useCallback(() => {
+    setVideoRecovery(null);
+    setVideoRecoveryError("");
+    setVideoRecoveryRevision((value) => value + 1);
+  }, []);
+  useEffect(() => {
+    void videoRecoveryRevision;
+    if (
+      review ||
+      generation !== "视频生成" ||
+      !displayedDiagnosisVideoKey ||
+      diagnosisVideoConfirmationChanged
+    )
+      return;
+    if (!diagnosisDraftId || !diagnosisPromptId) {
+      setVideoRecoveryError("此草稿缺少诊断作品确认，请返回诊断报告重新确认。");
+      return;
+    }
+    let active = true;
+    void readDiagnosisVideoRecovery(diagnosisDraftId, diagnosisPromptId)
+      .then((recovery) => {
+        if (active) setVideoRecovery(recovery);
+      })
+      .catch((cause: unknown) => {
+        if (active)
+          setVideoRecoveryError(
+            customerVisibleErrorMessage(
+              cause,
+              "暂时无法核对原视频提交，请重试。",
+            ),
+          );
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    diagnosisDraftId,
+    diagnosisPromptId,
+    diagnosisVideoConfirmationChanged,
+    displayedDiagnosisVideoKey,
+    generation,
+    review,
+    videoRecoveryRevision,
+  ]);
   // 套餐折扣（后端「取更优」后随报价带出）：费用行标注折后口径。
   const videoQuoteDiscountZhe = videoQuoteReady
     ? formatDiscountZhe(videoQuote?.discount_rate)
@@ -1081,7 +1211,7 @@ export function StudioWorkspace({
     : null;
   useEffect(() => {
     void videoQuoteRevision;
-    if (review || generation !== "视频生成") {
+    if (review || generation !== "视频生成" || !canQuoteVideo) {
       setVideoQuote(null);
       setVideoQuoteStatus("idle");
       setVideoQuoteError("");
@@ -1120,6 +1250,7 @@ export function StudioWorkspace({
       active = false;
     };
   }, [
+    canQuoteVideo,
     review,
     generation,
     videoDuration,
@@ -1333,10 +1464,12 @@ export function StudioWorkspace({
     const dialogRevision = generationDialogRevisionRef.current;
     const permissionGeneration = permissionGenerationRef.current;
     const attempt = ++videoSubmitAttemptRef.current;
+    const accountGeneration = draftAccountGenerationRef.current;
     const stillAuthorized = () =>
       mountedRef.current &&
       currentUserRoleRef.current !== "auditor" &&
-      permissionGenerationRef.current === permissionGeneration;
+      permissionGenerationRef.current === permissionGeneration &&
+      draftAccountGenerationRef.current === accountGeneration;
     const isCurrent = () =>
       stillAuthorized() &&
       generationDialogRevisionRef.current === dialogRevision &&
@@ -1354,10 +1487,23 @@ export function StudioWorkspace({
         draft.resolution === "2K" ? "2K" : "768P",
       ),
     );
-    if (
-      videoQuoteStatus !== "ready" ||
-      !quoteMatchesInput(videoQuote, quoteInput)
-    ) {
+    const diagnosisKey = diagnosisVideoConfirmationKey(
+      currentUser.id,
+      page,
+      draft,
+      quoteInput,
+    );
+    if (videoConfirmationRef.current?.diagnosisKey !== diagnosisKey) {
+      closeGenerationDialog();
+      notify(DIAGNOSIS_CONFIRMATION_CHANGED);
+      return;
+    }
+    if (!canQuoteVideo) return;
+    const currentQuote =
+      videoQuoteStatus === "ready" && quoteMatchesInput(videoQuote, quoteInput)
+        ? videoQuote
+        : null;
+    if (!currentQuote) {
       setVideoQuoteStatus("error");
       setVideoQuoteError("请重新获取并确认当前参数的视频报价后再提交。");
       notify("请先取得与当前参数一致的视频报价后再提交。");
@@ -1367,6 +1513,8 @@ export function StudioWorkspace({
     setVideoSubmitting(true);
     setVideoSubmitError("");
     setVideoSubmitRejected(false);
+    let submissionStarted = false;
+    let registrationStarted = false;
     try {
       const mode = resolveVideoMode(
         state.page,
@@ -1380,7 +1528,7 @@ export function StudioWorkspace({
         if (error) throw new Error(error);
       }
       const request = {
-        display_name: draft.videoName?.trim() || "未命名视频",
+        display_name: generationVideoName.trim() || "未命名视频",
         mode,
         prompt_text:
           mode === "r2v"
@@ -1406,24 +1554,86 @@ export function StudioWorkspace({
         quantity: draft.count === 2 || draft.count === 4 ? draft.count : 1,
         provider: defaultBatchProvider(),
       };
-      const fingerprint = JSON.stringify(request);
-      if (videoSubmissionRef.current?.fingerprint !== fingerprint) {
-        videoSubmissionRef.current = {
-          fingerprint,
-          key: crypto.randomUUID(),
+      let result: GenerationBatch;
+      if (draft.diagnosisAnalysis) {
+        const originId = draft.diagnosisAnalysis.confirmationDraftId;
+        if (!originId || !diagnosisKey)
+          throw new Error("此草稿缺少诊断作品确认，请返回诊断报告重新确认。");
+        const scope = diagnosisVideoPromptScope(draft);
+        if (!scope || mode !== "i2v") {
+          throw new Error("请回到复刻台核对本次诊断的首帧、分镜和终稿。");
+        }
+        const saved = await getLatestGenerationPrompt(
+          draft.diagnosisAnalysis.projectId,
+          scope,
+        );
+        if (!isCurrent()) return;
+        const version = saved.version;
+        const snapshot = draft.finalSnapshot;
+        if (
+          saved.stale ||
+          !version ||
+          !snapshot ||
+          version.id !== snapshot.versionId ||
+          !diagnosisVideoPromptScope({
+            ...draft,
+            finalSnapshot: { ...snapshot, promptVersion: version },
+          }) ||
+          version.payload.output_duration_seconds !==
+            request.output_duration_seconds ||
+          version.payload.resolution !== request.resolution ||
+          version.payload.ratio !== request.ratio
+        ) {
+          throw new Error("已确认的终稿或规格已变化，请回到复刻台重新合成。");
+        }
+        const video = {
+          ...request,
+          idempotency_key: crypto.randomUUID(),
+          quote_token: currentQuote.quote_token,
+          max_credits: currentQuote.max_credits,
         };
+        // 恢复云稿时需要能找到原回执，先保存绑定和名称再登记付费确认。
+        await persistCloudDraftForScope(
+          { ...draft, videoName: request.display_name },
+          currentUser.id,
+          isCurrent,
+        );
+        if (!isCurrent()) return;
+        registrationStarted = true;
+        const receipt = await registerDiagnosisVideoReceipt(
+          originId,
+          version.id,
+          video,
+        );
+        if (!receipt.receipt_id)
+          throw new Error("视频确认凭证未返回，请核对原提交。");
+        if (!isCurrent()) return;
+        submissionStarted = true;
+        result = await submitDiagnosisVideoReceipt(receipt.receipt_id, video);
+      } else {
+        const fingerprint = JSON.stringify(request);
+        if (videoSubmissionRef.current?.fingerprint !== fingerprint) {
+          videoSubmissionRef.current = {
+            fingerprint,
+            key: crypto.randomUUID(),
+          };
+        }
+        submissionStarted = true;
+        result = await createIndependentVideoTask({
+          ...request,
+          idempotency_key: videoSubmissionRef.current.key,
+          quote_token: currentQuote.quote_token,
+          max_credits: currentQuote.max_credits,
+        });
       }
-      const result = await createIndependentVideoTask({
-        ...request,
-        idempotency_key: videoSubmissionRef.current.key,
-        quote_token: videoQuote.quote_token,
-        max_credits: videoQuote.max_credits,
-      });
       if (!stillAuthorized()) return;
       if (isCurrent()) {
         videoSubmissionRef.current = null;
         closeGenerationDialog();
-        patchDraft({ videoBatchId: result.id });
+        patchDraft({
+          videoBatchId: result.id,
+          videoName: request.display_name,
+        });
         notify("视频生成任务已提交，可在预览区查看进度。");
         refresh();
       } else {
@@ -1442,8 +1652,10 @@ export function StudioWorkspace({
           Boolean(draft.firstFrameId),
           Boolean(draft.tailFrameId),
         );
-        const errorCode = (cause as { code?: string }).code;
-        const errorStatus = (cause as { status?: number }).status;
+        const { code: errorCode, status: errorStatus } = (cause ?? {}) as {
+          code?: string;
+          status?: number;
+        };
         if (
           !autoOptimizeRetried &&
           retryMode === "r2v" &&
@@ -1485,13 +1697,32 @@ export function StudioWorkspace({
         setVideoSubmitError(message);
         // Validation runs before task creation and billing; transport errors
         // remain uncertain and keep the existing idempotent retry guidance.
-        if (isQuoteRejection(cause)) {
+        const receiptExpired = errorCode === "DIAGNOSIS_VIDEO_RECEIPT_EXPIRED";
+        const receiptRejection =
+          Boolean(diagnosisKey) &&
+          (errorStatus === 404 || errorStatus === 409 || errorStatus === 422) &&
+          (errorCode?.startsWith("DIAGNOSIS_VIDEO_") ||
+            errorCode?.startsWith("DIAGNOSIS_CREATION_") ||
+            errorCode === "FIRST_FRAME_SELECTION_SUPERSEDED" ||
+            errorCode === "SHOT_CARD_STALE" ||
+            errorCode === "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND");
+        const definitelyRejected = isQuoteRejection(cause) || receiptRejection;
+        if (
+          diagnosisKey &&
+          (submissionStarted ||
+            (registrationStarted &&
+              (!definitelyRejected ||
+                errorCode === "DIAGNOSIS_VIDEO_RECOVERY_REQUIRED")))
+        )
+          refreshVideoRecovery();
+        if (isQuoteRejection(cause) || receiptExpired) {
           setVideoQuote(null);
           setVideoQuoteStatus("error");
           setVideoQuoteError("报价已改变或过期，请重新获取并确认后再提交。");
         }
         setVideoSubmitRejected(
-          isQuoteRejection(cause) ||
+          !submissionStarted ||
+            definitelyRejected ||
             (cause instanceof Error &&
               "status" in cause &&
               cause.status === 422),
@@ -1499,6 +1730,78 @@ export function StudioWorkspace({
       }
     } finally {
       if (videoSubmitAttemptRef.current === attempt) {
+        videoSubmittingRef.current = false;
+        setVideoSubmitting(false);
+      }
+    }
+  };
+
+  const openRecoveredVideo = (recovery: DiagnosisVideoRecovery) => {
+    if (!recovery.batch_id) return;
+    closeGenerationDialog();
+    patchDraft({
+      videoBatchId: recovery.batch_id,
+      ...(recovery.display_name ? { videoName: recovery.display_name } : {}),
+    });
+    notify("已恢复原视频生成任务，可在预览区查看进度。");
+    refresh();
+  };
+
+  const resolveRecoveredVideo = async (action: "retry" | "discard") => {
+    if (
+      currentUserRoleRef.current === "auditor" ||
+      videoSubmittingRef.current ||
+      generationRef.current !== "视频生成" ||
+      !videoRecovery?.receipt_id ||
+      !diagnosisDraftId ||
+      !diagnosisPromptId
+    )
+      return;
+    const dialog = generationDialogRevisionRef.current;
+    const account = draftAccountGenerationRef.current;
+    const permission = permissionGenerationRef.current;
+    const draft = latestDraftRef.current;
+    const page = studioPageRef.current;
+    const attempt = ++videoSubmitAttemptRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      dialog === generationDialogRevisionRef.current &&
+      account === draftAccountGenerationRef.current &&
+      permission === permissionGenerationRef.current &&
+      latestDraftRef.current === draft &&
+      studioPageRef.current === page;
+    videoSubmittingRef.current = true;
+    setVideoSubmitting(true);
+    setVideoSubmitError("");
+    setVideoSubmitRejected(false);
+    try {
+      const recovery = await resolveDiagnosisVideoRecovery(
+        diagnosisDraftId,
+        diagnosisPromptId,
+        videoRecovery.receipt_id,
+        action,
+      );
+      if (!isCurrent()) return;
+      setVideoRecovery(recovery);
+      if (recovery.status === "accepted") openRecoveredVideo(recovery);
+      if (recovery.status === "empty") {
+        setGenerationVideoName(
+          videoRecovery.display_name ?? generationVideoName,
+        );
+        notify("原确认未受理，可以重新核对费用并确认。");
+      }
+    } catch (cause) {
+      if (isCurrent()) {
+        setVideoSubmitError(
+          customerVisibleErrorMessage(
+            cause,
+            "原视频提交暂时无法核对，请重试。",
+          ),
+        );
+        refreshVideoRecovery();
+      }
+    } finally {
+      if (attempt === videoSubmitAttemptRef.current) {
         videoSubmittingRef.current = false;
         setVideoSubmitting(false);
       }
@@ -1678,6 +1981,7 @@ export function StudioWorkspace({
 
   const navigate: StudioContextValue["navigate"] = (page, patch = {}) => {
     operationRef.current += 1;
+    if (patch.draft?.diagnosisAnalysis) draftTouchedRef.current = true;
     setState((previous) => {
       const nextState = navigateStudioState(previous, page, patch);
       window.history.pushState(null, "", studioHashForState(nextState));
@@ -1998,6 +2302,12 @@ export function StudioWorkspace({
           throw new Error("请选择当前人物已确认的声音");
       }
       if (kind === "视频生成") {
+        if (
+          state.draft.diagnosisAnalysis &&
+          !diagnosisVideoPromptScope(state.draft)
+        ) {
+          throw new Error("请回到复刻台核对本次诊断的首帧、分镜和终稿。");
+        }
         const mode = resolveVideoMode(
           state.page,
           Boolean(state.draft.firstFrameId),
@@ -2055,6 +2365,12 @@ export function StudioWorkspace({
         setOralQuoteError("");
       }
       if (kind === "视频生成") {
+        videoConfirmationRef.current = {
+          diagnosisKey: displayedDiagnosisVideoKey,
+        };
+        setVideoRecovery(null);
+        setVideoRecoveryError("");
+        setGenerationVideoName(state.draft.videoName ?? "");
         setVideoQuote(null);
         setVideoQuoteStatus("loading");
         setVideoQuoteError("");
@@ -2764,7 +3080,7 @@ export function StudioWorkspace({
         {picker && (
           <StudioPicker kind={picker} onClose={() => setPicker(undefined)} />
         )}
-        {generation && (
+        {generation && !diagnosisVideoConfirmationChanged && (
           <StudioDialog
             title={`生成确认 · ${generation}`}
             onClose={closeGenerationDialog}
@@ -2784,20 +3100,57 @@ export function StudioWorkspace({
                 <input
                   aria-label="视频名称"
                   maxLength={120}
-                  value={state.draft.videoName ?? ""}
+                  disabled={videoSubmitting || !canQuoteVideo}
+                  value={videoRecovery?.display_name ?? generationVideoName}
                   onChange={(event) =>
-                    patchDraft({ videoName: event.target.value })
+                    setGenerationVideoName(event.target.value)
                   }
                   placeholder="请输入视频名称"
                 />
               </label>
             ) : null}
             <dl className="studio-details">
+              {generation === "视频生成" &&
+              displayedDiagnosisVideoKey !== undefined ? (
+                <>
+                  <div>
+                    <dt>已确认首帧</dt>
+                    <dd>
+                      {data.assets.find(
+                        (asset) => asset.id === state.draft.firstFrameId,
+                      )?.name ??
+                        data.materials.find(
+                          (asset) => asset.id === state.draft.firstFrameId,
+                        )?.name ??
+                        "诊断复刻首帧"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>生成规格</dt>
+                    <dd>
+                      {videoRecovery?.spec
+                        ? `${videoRecovery.spec.resolution} · ${videoRecovery.spec.output_duration_seconds} 秒 · ${videoRecovery.spec.quantity} 条 · ${videoRecovery.spec.ratio}`
+                        : `${videoResolution} · ${videoDuration} 秒 · ${videoCount} 条`}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>终稿</dt>
+                    <dd>
+                      <details>
+                        <summary>查看本次提交的提示词</summary>
+                        <p>{state.draft.prompt}</p>
+                      </details>
+                    </dd>
+                  </div>
+                </>
+              ) : null}
               <div>
                 <dt>作品</dt>
                 <dd>
                   {generation === "视频生成" ? (
-                    state.draft.videoName?.trim() || "未命名视频"
+                    (
+                      videoRecovery?.display_name ?? generationVideoName
+                    ).trim() || "未命名视频"
                   ) : generation === "数字人口播" ? (
                     <input
                       aria-label="作品名称"
@@ -2828,24 +3181,35 @@ export function StudioWorkspace({
                     ? oralPriceCredits !== null
                       ? `${oralPriceCredits} 积分/秒${oralBudget ? `，预计 ${oralBudget.seconds} 秒，预留 ${oralBudget.credits} 积分` : ""}（按成功时长结算，多余退回，最高不超过本次预留）`
                       : `${(oralPriceFen / 100).toFixed(2)} 元/秒`
-                    : generation === "视频生成" && videoQuoteReady
-                      ? videoQuote.estimated_credits !== undefined
-                        ? `${videoQuote.estimated_credits} 积分（${videoQuote.unit_credits} 积分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
-                        : `${(videoQuote.estimated_price_fen / 100).toFixed(2)} 元（${videoQuote.unit_price_fen_per_second} 分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
-                      : oralQuoteStatus === "loading" ||
-                          videoQuoteStatus === "loading"
-                        ? "正在读取服务端报价…"
-                        : "待服务端报价"}
+                    : generation === "视频生成" &&
+                        (canReplayDiagnosisVideo || recoveredVideo)
+                      ? `原确认 ${videoRecovery?.max_credits} 积分`
+                      : generation === "视频生成" && videoQuoteReady
+                        ? videoQuote.estimated_credits !== undefined
+                          ? `${videoQuote.estimated_credits} 积分（${videoQuote.unit_credits} 积分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
+                          : `${(videoQuote.estimated_price_fen / 100).toFixed(2)} 元（${videoQuote.unit_price_fen_per_second} 分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
+                        : oralQuoteStatus === "loading" ||
+                            videoQuoteStatus === "loading"
+                          ? "正在读取服务端报价…"
+                          : "待服务端报价"}
                 </dd>
               </div>
               <div>
                 <dt>提交状态</dt>
                 <dd>
-                  {generation === "视频生成" && videoSubmitError
-                    ? videoSubmitRejected
-                      ? "提交被拒绝 · 未创建任务 · 未扣费"
-                      : "提交未成功确认，请核对任务及流水"
-                    : "尚未提交 · 未扣费"}
+                  {generation === "视频生成" && recoveredVideo
+                    ? "原提交已受理"
+                    : generation === "视频生成" && canReplayDiagnosisVideo
+                      ? "原提交结果待核对 · 请核对任务及流水"
+                      : generation === "视频生成" && !canQuoteVideo
+                        ? videoRecoveryError
+                          ? "原提交暂时无法核对"
+                          : "正在核对原提交…"
+                        : generation === "视频生成" && videoSubmitError
+                          ? videoSubmitRejected
+                            ? "提交被拒绝 · 未创建任务 · 未扣费"
+                            : "提交未成功确认，请核对任务及流水"
+                          : "尚未提交 · 未扣费"}
                 </dd>
               </div>
             </dl>
@@ -2853,6 +3217,23 @@ export function StudioWorkspace({
               <div className="settings-error" role="alert">
                 {videoSubmitError}
               </div>
+            ) : null}
+            {generation === "视频生成" && videoRecoveryError ? (
+              <div className="settings-error" role="alert">
+                <p>{videoRecoveryError}</p>
+                <Button onClick={refreshVideoRecovery} variant="outline">
+                  重新核对原提交
+                </Button>
+              </div>
+            ) : null}
+            {generation === "视频生成" && canReplayDiagnosisVideo ? (
+              <Button
+                variant="outline"
+                disabled={videoSubmitting}
+                onClick={() => void resolveRecoveredVideo("discard")}
+              >
+                核对并放弃未受理的原提交
+              </Button>
             ) : null}
             {generation === "数字人口播" && oralQuoteError ? (
               <div className="settings-error" role="alert">
@@ -2876,17 +3257,35 @@ export function StudioWorkspace({
               <Button variant="primary" disabled>
                 确认费用并提交
               </Button>
+            ) : generation === "视频生成" && recoveredVideo && videoRecovery ? (
+              <Button
+                variant="primary"
+                onClick={() => openRecoveredVideo(videoRecovery)}
+              >
+                查看原任务
+              </Button>
             ) : generation === "视频生成" ? (
               <Button
                 variant="primary"
                 disabled={
                   videoSubmitting ||
-                  !videoQuoteReady ||
-                  !state.draft.videoName?.trim()
+                  (canReplayDiagnosisVideo
+                    ? false
+                    : !canQuoteVideo ||
+                      !videoQuoteReady ||
+                      !generationVideoName.trim())
                 }
-                onClick={() => void submitVideoTask()}
+                onClick={() =>
+                  canReplayDiagnosisVideo
+                    ? void resolveRecoveredVideo("retry")
+                    : void submitVideoTask()
+                }
               >
-                {videoSubmitting ? "提交中…" : "确认费用并提交"}
+                {videoSubmitting
+                  ? "提交中…"
+                  : canReplayDiagnosisVideo
+                    ? "重试原提交"
+                    : "确认费用并提交"}
               </Button>
             ) : (
               <Button

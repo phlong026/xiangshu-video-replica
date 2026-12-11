@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261211T1100_m2_cover_merge"
+      "20261211T1200_r07_cover_merge"
     ],
     "parents": {
       "001_core": null,
@@ -224,13 +224,18 @@
       "20261205T1000_character_left_45_face_view": "20261203T1100_replica_pipeline_list_indexes",
       "20261208T1100_account_diagnosis_jobs": "20261205T1000_character_left_45_face_view",
       "20261208T1200_diagnosis_profile_corrections": "20261208T1100_account_diagnosis_jobs",
+      "20261208T1300_diagnosis_peer_bindings": "20261208T1200_diagnosis_profile_corrections",
       "20261211T1000_training_material_cover": "20261205T1000_character_left_45_face_view",
       "20261211T1100_m2_cover_merge": [
         "20261208T1200_diagnosis_profile_corrections",
         "20261211T1000_training_material_cover"
+      ],
+      "20261211T1200_r07_cover_merge": [
+        "20261208T1300_diagnosis_peer_bindings",
+        "20261211T1100_m2_cover_merge"
       ]
     },
-    "revision_count": 203
+    "revision_count": 205
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1049,6 +1054,10 @@
       "file": "versions/20261208T1200_account_diagnosis_profile_corrections.py",
       "sha256": "4f53cd698f570227e1322459880ce0b3bec785651571b7f188c09952e7050756"
     },
+    "20261208T1300_diagnosis_peer_bindings": {
+      "file": "versions/20261208T1300_account_diagnosis_peer_bindings.py",
+      "sha256": "22bcca77ac375791d8954b70ef82ad1e87e7c839600542b9b0b91cd9a98708e7"
+    },
     "20261211T1000_training_material_cover": {
       "file": "versions/20261211T1000_training_material_cover.py",
       "sha256": "3d6f855530db0c5d987f3f415ff6d0b8d2ac57d4cccf0a8c85c487e7b55e5864"
@@ -1056,6 +1065,10 @@
     "20261211T1100_m2_cover_merge": {
       "file": "versions/20261211T1100_m2_cover_merge.py",
       "sha256": "bac9a063f34f423a1cdb9ab65bbf5d396563e19912b5c93fe6c84676b336972b"
+    },
+    "20261211T1200_r07_cover_merge": {
+      "file": "versions/20261211T1200_r07_cover_merge.py",
+      "sha256": "4e8ce40a3b8c3f7e09e50126dc2a96aea3d7417cdefec122a48ce46c3d3e94e3"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

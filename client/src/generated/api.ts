@@ -1878,6 +1878,50 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/independent/video-confirmation-receipts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Confirm Diagnosis Video
+     * @description 登记本次显示并明确确认的诊断终稿与报价，不受理生成。
+     */
+    post: operations["confirm_diagnosis_video_api_independent_video_confirmation_receipts_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/independent/video-confirmation-receipts/recovery": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Read Video Confirmation Recovery
+     * @description 核对原回执及受理结果，保持已确认的报价。
+     */
+    get: operations["read_video_confirmation_recovery_api_independent_video_confirmation_receipts_recovery_get"];
+    put?: never;
+    /**
+     * Resolve Video Confirmation Recovery
+     * @description 明确重试或放弃原确认，操作期间复用受理事务和原幂等键。
+     */
+    post: operations["resolve_video_confirmation_recovery_api_independent_video_confirmation_receipts_recovery_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/independent/video-tasks": {
     parameters: {
       query?: never;
@@ -3528,12 +3572,56 @@ export interface paths {
     put?: never;
     /**
      * Create Training Material Download Url
-     * @description 签发短时效防盗链直链（30 分钟）；仅统计成功签发的下载链接。
+     * @description 签发短时效防盗链直链（30 分钟）；仅保留预览用途。
      *
-     *     直链为「持有即访问」的公开 URL——过期自动失效；界面在媒体 error 时
-     *     重签一次（方案 §5.2）。签发需登录会话。
+     *     下载功能已对客户下线（2026-12-11 拍板）：``purpose=download`` 显式拒绝，
+     *     旧版桌面端点「下载」会得到明确的业务错误而非静默失败；``download_count``
+     *     停止递增，字段保留仅供管理端查看历史。直链为「持有即访问」的公开 URL——
+     *     过期自动失效；界面在媒体 error 时重签一次（方案 §5.2）。签发需登录会话。
      */
     post: operations["create_training_material_download_url_api_training_materials__material_id__download_url_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/training-materials/cover-urls": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create Training Material Cover Urls
+     * @description 客户侧批量封面直链：仅上架素材；需登录会话。
+     */
+    post: operations["create_training_material_cover_urls_api_training_materials_cover_urls_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/training-materials/cover-urls": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List Training Material Cover Urls Admin
+     * @description 管理端批量封面直链：不限上下架状态，供运营核对封面生成结果。
+     *
+     *     只读签发走 GET（逗号分隔 ids），与 CW-027 权限矩阵的读路由语义一致。
+     */
+    get: operations["list_training_material_cover_urls_admin_api_control_training_materials_cover_urls_get"];
+    put?: never;
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -8038,6 +8126,57 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/account-diagnosis/v2/creation-drafts": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Prepare Diagnosis Creation */
+    post: operations["prepare_diagnosis_creation_api_account_diagnosis_v2_creation_drafts_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/creation-drafts/{draft_id}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Cancel Diagnosis Creation */
+    delete: operations["cancel_diagnosis_creation_api_account_diagnosis_v2_creation_drafts__draft_id__delete"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/creation-drafts/{draft_id}/confirm-topic": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Confirm Diagnosis Topic */
+    post: operations["confirm_diagnosis_topic_api_account_diagnosis_v2_creation_drafts__draft_id__confirm_topic_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/account-diagnosis/v2/reports/{report_id}/evidence/{evidence_id}": {
     parameters: {
       query?: never;
@@ -8047,6 +8186,23 @@ export interface paths {
     };
     /** Get Account Diagnosis V2 Evidence */
     get: operations["get_account_diagnosis_v2_evidence_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/account-diagnosis/v2/reports/{report_id}/evidence/{evidence_id}/png": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Get Account Diagnosis V2 Evidence Png */
+    get: operations["get_account_diagnosis_v2_evidence_png_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__png_get"];
     put?: never;
     post?: never;
     delete?: never;
@@ -11165,6 +11321,10 @@ export interface components {
       allow_unverified: boolean;
       /** First Frame Candidates Version Id */
       first_frame_candidates_version_id?: string | null;
+      /** Analysis Id */
+      analysis_id?: string | null;
+      /** Source Frame Selection Version Id */
+      source_frame_selection_version_id?: string | null;
     };
     /** ConfirmNotChargedRequest */
     ConfirmNotChargedRequest: {
@@ -11180,6 +11340,36 @@ export interface components {
       character_features?:
         | components["schemas"]["SourceFrameCharacterFeatures"]
         | null;
+      /** Source Asset Id */
+      source_asset_id?: string | null;
+      /** Source Frame Candidates Version Id */
+      source_frame_candidates_version_id?: string | null;
+    };
+    /** ConfirmedTopicBrief */
+    ConfirmedTopicBrief: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Topicid */
+      topicId: string;
+      /** Actionids */
+      actionIds: string[];
+      /** Titlecandidates */
+      titleCandidates: string[];
+      /** Opening */
+      opening: string;
+      /** Format */
+      format: string;
+      /** Durationseconds */
+      durationSeconds?: number | null;
+      /** Materials */
+      materials: string[];
+      rationale: components["schemas"]["DiagnosisFinding"];
+      /** Actorid */
+      actorId: string;
+      /** Reportid */
+      reportId: string;
+      /** Snapshotversion */
+      snapshotVersion: number;
     };
     /** ConsumptionByBusinessItem */
     ConsumptionByBusinessItem: {
@@ -11697,6 +11887,80 @@ export interface components {
       };
       /** Expires At */
       expires_at: string;
+    };
+    /** CreationDraftReference */
+    CreationDraftReference: {
+      /** Projectid */
+      projectId: string;
+      /** Assetid */
+      assetId: string;
+      /** Canonicalvideoid */
+      canonicalVideoId: string;
+    };
+    /** CreationDraftRequest */
+    CreationDraftRequest: {
+      /** Reportid */
+      reportId: string;
+      /** Snapshotversion */
+      snapshotVersion: number;
+      /**
+       * Kind
+       * @enum {string}
+       */
+      kind: "topic" | "reference";
+      /** Itemid */
+      itemId: string;
+      /**
+       * Materialids
+       * @default []
+       */
+      materialIds: string[];
+      /**
+       * Draftid
+       * Format: uuid
+       */
+      draftId: string;
+    };
+    /** CreationDraftResponse */
+    CreationDraftResponse: {
+      /**
+       * Draftid
+       * Format: uuid
+       */
+      draftId: string;
+      selection: components["schemas"]["CreationSelection"];
+      /**
+       * Expiresat
+       * Format: date-time
+       */
+      expiresAt: string;
+      /** Actorid */
+      actorId: string;
+      reference?: components["schemas"]["CreationDraftReference"] | null;
+      topic?: components["schemas"]["DiagnosisTopic"] | null;
+    };
+    /** @enum {string} */
+    CreationSampleGap:
+      | "R10_OWN_SAMPLE_INSUFFICIENT"
+      | "R10_SAMPLE_TOPIC_EVIDENCE_UNAVAILABLE";
+    /** CreationSelection */
+    CreationSelection: {
+      /** Reportid */
+      reportId: string;
+      /** Snapshotversion */
+      snapshotVersion: number;
+      /**
+       * Kind
+       * @enum {string}
+       */
+      kind: "topic" | "reference";
+      /** Itemid */
+      itemId: string;
+      /**
+       * Materialids
+       * @default []
+       */
+      materialIds: string[];
     };
     /** CustomerActivationRequest */
     CustomerActivationRequest: {
@@ -12311,6 +12575,7 @@ export interface components {
        * @default []
        */
       inputRefs: string[];
+      peerProvenance?: components["schemas"]["DiagnosisPeerEvidence"] | null;
     };
     /** DiagnosisEvidenceResponse */
     DiagnosisEvidenceResponse: {
@@ -12635,6 +12900,83 @@ export interface components {
       /** Limitation */
       limitation?: string | null;
     };
+    /** DiagnosisPeerBaseline */
+    DiagnosisPeerBaseline: {
+      /** Median */
+      median: number;
+      /** Samplesize */
+      sampleSize: number;
+      /** Accountcount */
+      accountCount: number;
+      /** Contentform */
+      contentForm: string;
+      /** Followertier */
+      followerTier: string | null;
+      /** Agebandenddays */
+      ageBandEndDays: number | null;
+      /**
+       * Oldestpublishedat
+       * Format: date-time
+       */
+      oldestPublishedAt: string;
+      /**
+       * Newestpublishedat
+       * Format: date-time
+       */
+      newestPublishedAt: string;
+    };
+    /** DiagnosisPeerEvidence */
+    DiagnosisPeerEvidence: {
+      /**
+       * Version
+       * @default 1
+       * @constant
+       */
+      version: 1;
+      /**
+       * Role
+       * @enum {string}
+       */
+      role:
+        | "frame"
+        | "cover"
+        | "group_format"
+        | "raw_observation"
+        | "derived_metric";
+      /**
+       * Hassnapshotpng
+       * @description 当前快照有 PNG 绑定，读取时仍须通过实时授权及完整性校验。
+       * @default false
+       */
+      hasSnapshotPng: boolean;
+      metric?: components["schemas"]["DiagnosisPeerMetricProof"] | null;
+    };
+    /** DiagnosisPeerMetricProof */
+    DiagnosisPeerMetricProof: {
+      /**
+       * Ruleversion
+       * @default relative-performance-v2
+       * @constant
+       */
+      ruleVersion: "relative-performance-v2";
+      /**
+       * Metric
+       * @enum {string}
+       */
+      metric:
+        | "publicInteractions"
+        | "interactionsPerPlay"
+        | "relativeInteractionIndex"
+        | "relativePlayIndex";
+      /**
+       * Basis
+       * @enum {string}
+       */
+      basis: "public_interactions" | "interactions_per_play";
+      /** Playdefinition */
+      playDefinition: string | null;
+      baseline: components["schemas"]["DiagnosisPeerBaseline"] | null;
+    };
     /** DiagnosisPerformanceGroup */
     DiagnosisPerformanceGroup: {
       /** Ruleversion */
@@ -12780,6 +13122,7 @@ export interface components {
        */
       createdAt: string;
       report: components["schemas"]["DiagnosisReportDocumentV2"];
+      actionPlan?: components["schemas"]["R10ActionPlan"] | null;
     };
     /** DiagnosisRequest */
     DiagnosisRequest: {
@@ -13133,6 +13476,12 @@ export interface components {
       character_version_id?: string | null;
       /** Character Reference Selection Id */
       character_reference_selection_id?: string | null;
+      /** Analysis Id */
+      analysis_id?: string | null;
+      /** Shot Card Version Id */
+      shot_card_version_id?: string | null;
+      /** Source Frame Selection Version Id */
+      source_frame_selection_version_id?: string | null;
       /** Idempotency Key */
       idempotency_key: string;
     };
@@ -13539,6 +13888,12 @@ export interface components {
       character_version_id?: string | null;
       /** Character Reference Selection Id */
       character_reference_selection_id?: string | null;
+      /** Analysis Id */
+      analysis_id?: string | null;
+      /** Shot Card Version Id */
+      shot_card_version_id?: string | null;
+      /** Source Frame Selection Version Id */
+      source_frame_selection_version_id?: string | null;
     };
     /** GenerateRequest */
     GenerateRequest: {
@@ -14046,6 +14401,12 @@ export interface components {
        */
       provider: "fake_h3" | "metaso";
     };
+    /** @enum {string} */
+    InteractionGap:
+      | "R10_INTERACTION_NO_COMPARABLE_GROUP"
+      | "R10_INTERACTION_EVIDENCE_UNVERIFIED"
+      | "R10_INTERACTION_SOURCE_UNVERIFIED"
+      | "R10_INTERACTION_ZERO_LIKES";
     /** IssueSoftwareLicense */
     IssueSoftwareLicense: {
       /**
@@ -15179,6 +15540,10 @@ export interface components {
       shot_card_version_id: string;
       /** First Frame Asset Id */
       first_frame_asset_id: string;
+      /** Analysis Id */
+      analysis_id?: string | null;
+      /** First Frame Selection Version Id */
+      first_frame_selection_version_id?: string | null;
       /** Output Duration Seconds */
       output_duration_seconds: number;
       /**
@@ -15584,6 +15949,226 @@ export interface components {
       /** Fair Queue Enabled */
       fair_queue_enabled: boolean;
     };
+    /** R10AcceptanceMetric */
+    R10AcceptanceMetric: {
+      /** Metric */
+      metric: string;
+      /**
+       * Operator
+       * @enum {string}
+       */
+      operator: "gte" | "lt";
+      /** Target */
+      target: number;
+      /**
+       * Unit
+       * @enum {string}
+       */
+      unit: "percent" | "works" | "checks";
+      /** Minsamples */
+      minSamples: number;
+      /** Basis */
+      basis: string;
+      baseline?: components["schemas"]["R10MetricBaseline"] | null;
+    };
+    /** R10ActionCard */
+    R10ActionCard: {
+      /** Evidencerefs */
+      evidenceRefs?: string[];
+      /** Actionid */
+      actionId: string;
+      /**
+       * Priority
+       * @enum {string}
+       */
+      priority: "P0" | "P1" | "P2";
+      problem: components["schemas"]["DiagnosisFinding"];
+      possibleCause?: components["schemas"]["DiagnosisFinding"] | null;
+      /** Steps */
+      steps: string[];
+      /** Before */
+      before?: string | null;
+      /** After */
+      after?: string | null;
+      /** Acceptance */
+      acceptance: string;
+      /** Referenceevidencerefs */
+      referenceEvidenceRefs?: string[];
+      /** Selfchecks */
+      selfChecks: string[];
+      /**
+       * Examplekind
+       * @default demonstration
+       * @constant
+       */
+      exampleKind: "demonstration";
+      /** Testwindowdays */
+      testWindowDays: number;
+      acceptanceMetric: components["schemas"]["R10AcceptanceMetric"];
+      creationIntent: components["schemas"]["R10CreationIntent"];
+      referenceCoverage: components["schemas"]["R10ReferenceCoverage"];
+      /** References */
+      references: components["schemas"]["R10Reference"][];
+    };
+    /** R10ActionPlan */
+    R10ActionPlan: {
+      /** Reportid */
+      reportId: string;
+      /** Snapshotversion */
+      snapshotVersion: number;
+      /**
+       * Ruleversion
+       * @default r10-actions-v2
+       * @enum {string}
+       */
+      ruleVersion: "r10-actions-v1" | "r10-actions-v2";
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "available" | "partial" | "unavailable";
+      /** Missingreasons */
+      missingReasons: string[];
+      /** Actioncards */
+      actionCards: components["schemas"]["R10ActionCard"][];
+      interactionAssessment?:
+        | components["schemas"]["R10InteractionAssessment"]
+        | null;
+    };
+    /** R10CreationIntent */
+    R10CreationIntent: {
+      /**
+       * Kind
+       * @enum {string}
+       */
+      kind:
+        | "short_video"
+        | "publishing_plan"
+        | "profile_edit"
+        | "baseline_collection";
+      /** Brief */
+      brief: string;
+      topic?: components["schemas"]["Topic"] | null;
+      /** Templateid */
+      templateId?: string | null;
+      /** Templateversion */
+      templateVersion?: string | null;
+      /** Topicevidencerefs */
+      topicEvidenceRefs?: string[];
+      /** Topicmissingreason */
+      topicMissingReason?: "R10_TRIGGER_TOPIC_UNVERIFIED" | null;
+      /** Samplehints */
+      sampleHints?: components["schemas"]["R10SampleHint"][];
+      sampleCoverage?:
+        | components["schemas"]["R10CreationSampleCoverage"]
+        | null;
+    };
+    /** R10CreationSampleCoverage */
+    R10CreationSampleCoverage: {
+      /**
+       * Target
+       * @default 5
+       * @constant
+       */
+      target: 5;
+      /** Actual */
+      actual: number;
+      /** Missingreasons */
+      missingReasons: components["schemas"]["CreationSampleGap"][];
+    };
+    /** R10InteractionAssessment */
+    R10InteractionAssessment: {
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "triggered" | "checked" | "unassessed";
+      missingReason?: components["schemas"]["InteractionGap"] | null;
+      baseline?: components["schemas"]["R10MetricBaseline"] | null;
+    };
+    /** R10MetricBaseline */
+    R10MetricBaseline: {
+      /**
+       * Capturedat
+       * Format: date-time
+       */
+      capturedAt: string;
+      /**
+       * Metric
+       * @enum {string}
+       */
+      metric: "title_bigram_similarity" | "comments_per_like";
+      /**
+       * Unit
+       * @default percent
+       * @constant
+       */
+      unit: "percent";
+      /** Value */
+      value: number;
+      /** Samplesize */
+      sampleSize: number;
+      /** Windowdays */
+      windowDays: number;
+      /** Maturityhours */
+      maturityHours: number;
+      /** Evidencerefs */
+      evidenceRefs: string[];
+      /** Contentform */
+      contentForm?: string | null;
+      /** Sampleagesus */
+      sampleAgesUs?: number[];
+    };
+    /** R10Reference */
+    R10Reference: {
+      /** Evidenceref */
+      evidenceRef: string;
+      /**
+       * Platform
+       * @constant
+       */
+      platform: "douyin";
+      /** Canonicalaccountid */
+      canonicalAccountId: string;
+      /** Canonicalvideoid */
+      canonicalVideoId: string;
+      use: components["schemas"]["ReferenceUse"];
+      /** Basisevidencerefs */
+      basisEvidenceRefs: string[];
+    };
+    /** R10ReferenceCoverage */
+    R10ReferenceCoverage: {
+      /**
+       * Target
+       * @enum {integer}
+       */
+      target: 0 | 3;
+      /** Actual */
+      actual: number;
+      /** Missingreasons */
+      missingReasons: components["schemas"]["ReferenceGap"][];
+    };
+    /** R10SampleHint */
+    R10SampleHint: {
+      /**
+       * Platform
+       * @constant
+       */
+      platform: "douyin";
+      /** Canonicalaccountid */
+      canonicalAccountId: string;
+      /** Canonicalvideoid */
+      canonicalVideoId: string;
+      /** Evidenceref */
+      evidenceRef: string;
+      topic: components["schemas"]["Topic"];
+      /**
+       * Confidence
+       * @default low
+       * @constant
+       */
+      confidence: "low";
+    };
     /** RechargeOrderPage */
     RechargeOrderPage: {
       /** Items */
@@ -15820,6 +16405,13 @@ export interface components {
       /** Purpose */
       purpose: string;
     };
+    /** @enum {string} */
+    ReferenceGap:
+      | "R10_RELATED_REFERENCES_INSUFFICIENT"
+      | "R10_REFERENCE_AUTHORIZATION_UNVERIFIED"
+      | "R10_REFERENCE_TOPIC_UNVERIFIED";
+    /** @enum {string} */
+    ReferenceUse: "opening_visual" | "segment_structure";
     /** RefreshRequest */
     RefreshRequest: {
       /** Videoids */
@@ -16359,6 +16951,8 @@ export interface components {
       text: string;
       /** Shot Card Version Id */
       shot_card_version_id: string;
+      /** Analysis Id */
+      analysis_id?: string | null;
     };
     /** ScriptRewriteIpProfileSummary */
     ScriptRewriteIpProfileSummary: {
@@ -16474,6 +17068,8 @@ export interface components {
       source_frame_selection_version_id: string;
       /** Character Version Id */
       character_version_id: string;
+      /** Source Asset Id */
+      source_asset_id?: string | null;
       /** Selected Asset Ids */
       selected_asset_ids?: string[] | null;
     };
@@ -17481,6 +18077,30 @@ export interface components {
        */
       priority: string;
     };
+    /**
+     * Topic
+     * @enum {string}
+     */
+    Topic:
+      | "budget"
+      | "construction"
+      | "pitfalls"
+      | "floor_plan"
+      | "case_study"
+      | "renovation"
+      | "trust"
+      | "homecoming";
+    /**
+     * TrainingMaterialCoverUrlsRequest
+     * @description 批量封面签发的请求体；只读签发，不走管理写契约。
+     */
+    TrainingMaterialCoverUrlsRequest: {
+      /**
+       * Ids
+       * @default []
+       */
+      ids: string[];
+    };
     /** TrainingMaterialUpdateRequest */
     TrainingMaterialUpdateRequest: {
       /**
@@ -17707,6 +18327,35 @@ export interface components {
       /** Stale Reasons */
       stale_reasons: string[];
     };
+    /** VideoConfirmationReceipt */
+    VideoConfirmationReceipt: {
+      /**
+       * Receipt Id
+       * Format: uuid
+       */
+      receipt_id: string;
+      /**
+       * Expires At
+       * Format: date-time
+       */
+      expires_at: string;
+    };
+    /** VideoConfirmationRequest */
+    VideoConfirmationRequest: {
+      /**
+       * Confirmation Draft Id
+       * Format: uuid
+       */
+      confirmation_draft_id: string;
+      /** Prompt Version Id */
+      prompt_version_id: string;
+      video: components["schemas"]["IndependentVideoRequest"];
+      /**
+       * Recoverable
+       * @default false
+       */
+      recoverable: boolean;
+    };
     /** VideoMetadata */
     VideoMetadata: {
       /** Duration Seconds */
@@ -17717,6 +18366,43 @@ export interface components {
       height?: number | null;
       /** Fps */
       fps?: number | null;
+    };
+    /** VideoReceiptRecovery */
+    VideoReceiptRecovery: {
+      /**
+       * Status
+       * @enum {string}
+       */
+      status: "empty" | "pending" | "accepted";
+      /** Receipt Id */
+      receipt_id?: string | null;
+      /** Batch Id */
+      batch_id?: string | null;
+      /** Display Name */
+      display_name?: string | null;
+      /** Max Credits */
+      max_credits?: number | null;
+      spec?: components["schemas"]["_VideoRecoverySpec"] | null;
+    };
+    /** VideoRecoveryRequest */
+    VideoRecoveryRequest: {
+      /**
+       * Confirmation Draft Id
+       * Format: uuid
+       */
+      confirmation_draft_id: string;
+      /** Prompt Version Id */
+      prompt_version_id: string;
+      /**
+       * Receipt Id
+       * Format: uuid
+       */
+      receipt_id: string;
+      /**
+       * Action
+       * @enum {string}
+       */
+      action: "retry" | "discard";
     };
     /** ViralAdminLinkImportRequest */
     ViralAdminLinkImportRequest: {
@@ -18910,6 +19596,17 @@ export interface components {
        */
       rotation_acknowledged: boolean;
     };
+    /** _VideoRecoverySpec */
+    _VideoRecoverySpec: {
+      /** Output Duration Seconds */
+      output_duration_seconds: number;
+      /** Resolution */
+      resolution: string;
+      /** Ratio */
+      ratio: string;
+      /** Quantity */
+      quantity: number;
+    };
   };
   responses: never;
   parameters: never;
@@ -19394,7 +20091,11 @@ export interface operations {
   };
   read_latest_project_prompt_api_projects__project_id__prompts_latest_get: {
     parameters: {
-      query?: never;
+      query?: {
+        analysis_id?: string | null;
+        shot_card_version_id?: string | null;
+        first_frame_selection_version_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -23111,10 +23812,111 @@ export interface operations {
       };
     };
   };
-  create_video_task_api_independent_video_tasks_post: {
+  confirm_diagnosis_video_api_independent_video_confirmation_receipts_post: {
     parameters: {
       query?: never;
       header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["VideoConfirmationRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VideoConfirmationReceipt"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  read_video_confirmation_recovery_api_independent_video_confirmation_receipts_recovery_get: {
+    parameters: {
+      query: {
+        confirmation_draft_id: string;
+        prompt_version_id: string;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VideoReceiptRecovery"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  resolve_video_confirmation_recovery_api_independent_video_confirmation_receipts_recovery_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["VideoRecoveryRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VideoReceiptRecovery"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  create_video_task_api_independent_video_tasks_post: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description 诊断视频确认使用 diagnosis-video:<receipt_id> */
+        "Idempotency-Key"?: string | null;
+      };
       path?: never;
       cookie?: never;
     };
@@ -26377,7 +27179,7 @@ export interface operations {
   create_training_material_download_url_api_training_materials__material_id__download_url_post: {
     parameters: {
       query?: {
-        purpose?: "download" | "preview";
+        purpose?: string;
       };
       header?: {
         "X-Dev-User-Id"?: string | null;
@@ -26386,6 +27188,77 @@ export interface operations {
       path: {
         material_id: string;
       };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  create_training_material_cover_urls_api_training_materials_cover_urls_post: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TrainingMaterialCoverUrlsRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_training_material_cover_urls_admin_api_control_training_materials_cover_urls_get: {
+    parameters: {
+      query?: {
+        ids?: string;
+      };
+      header?: never;
+      path?: never;
       cookie?: never;
     };
     requestBody?: never;
@@ -34480,7 +35353,9 @@ export interface operations {
   };
   read_latest_project_shot_card_api_projects__project_id__shot_cards_latest_get: {
     parameters: {
-      query?: never;
+      query?: {
+        analysis_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -35138,6 +36013,277 @@ export interface operations {
       };
     };
   };
+  prepare_diagnosis_creation_api_account_diagnosis_v2_creation_drafts_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreationDraftRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["CreationDraftResponse"];
+        };
+      };
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 同版来源或确认回执不可用。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 确认状态或授权版本已变化。 */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+    };
+  };
+  cancel_diagnosis_creation_api_account_diagnosis_v2_creation_drafts__draft_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        draft_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: true;
+          };
+        };
+      };
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 同版来源或确认回执不可用。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 确认状态或授权版本已变化。 */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+    };
+  };
+  confirm_diagnosis_topic_api_account_diagnosis_v2_creation_drafts__draft_id__confirm_topic_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        draft_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ConfirmedTopicBrief"];
+        };
+      };
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 同版来源或确认回执不可用。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 确认状态或授权版本已变化。 */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+    };
+  };
   get_account_diagnosis_v2_evidence_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__get: {
     parameters: {
       query?: {
@@ -35184,7 +36330,94 @@ export interface operations {
             | components["schemas"]["DiagnosisErrorDetail"];
         };
       };
-      /** @description 报告不可读、证据不存在或请求的快照版本不匹配。 */
+      /** @description 报告、证据或请求的快照版本不可读。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求参数校验失败。 */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisValidationErrorResponse"];
+        };
+      };
+      /** @description 报告版本或数据无效（ACCOUNT_DIAGNOSIS_INVALID_REPORT），或服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+    };
+  };
+  get_account_diagnosis_v2_evidence_png_api_account_diagnosis_v2_reports__report_id__evidence__evidence_id__png_get: {
+    parameters: {
+      query?: {
+        snapshotVersion?: number | null;
+      };
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path: {
+        report_id: string;
+        evidence_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "image/png": string;
+        };
+      };
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 报告、证据或请求的快照版本不可读。 */
       404: {
         headers: {
           [name: string]: unknown;
@@ -37306,7 +38539,9 @@ export interface operations {
   };
   read_latest_source_frames_api_projects__project_id__source_frames_latest_get: {
     parameters: {
-      query?: never;
+      query?: {
+        asset_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -37375,7 +38610,9 @@ export interface operations {
   };
   read_latest_source_frame_selection_api_projects__project_id__source_frames_selection_latest_get: {
     parameters: {
-      query?: never;
+      query?: {
+        asset_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -37513,7 +38750,10 @@ export interface operations {
   };
   read_latest_first_frame_task_api_projects__project_id__first_frame_tasks_active_or_latest_get: {
     parameters: {
-      query?: never;
+      query?: {
+        analysis_id?: string | null;
+        source_frame_selection_version_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -37549,7 +38789,10 @@ export interface operations {
   };
   read_latest_first_frames_api_projects__project_id__first_frames_latest_get: {
     parameters: {
-      query?: never;
+      query?: {
+        analysis_id?: string | null;
+        source_frame_selection_version_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -37583,7 +38826,10 @@ export interface operations {
   };
   read_first_frame_history_api_projects__project_id__first_frames_history_get: {
     parameters: {
-      query?: never;
+      query?: {
+        analysis_id?: string | null;
+        source_frame_selection_version_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -37652,7 +38898,10 @@ export interface operations {
   };
   read_latest_first_frame_selection_api_projects__project_id__first_frames_selection_latest_get: {
     parameters: {
-      query?: never;
+      query?: {
+        analysis_id?: string | null;
+        source_frame_selection_version_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;

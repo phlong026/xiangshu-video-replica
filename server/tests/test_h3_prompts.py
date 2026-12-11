@@ -240,8 +240,6 @@ def test_confirmed_first_frame_sources_preserve_scene_replacement_flag(monkeypat
 
     from app import generation
 
-    monkeypatch.setattr(generation, "require_confirmed_first_frame", lambda *args, **kwargs: None)
-
     # 历史版本放开：候选版本按 selection 指向的 id 查询（不再回落最新版本），
     # 本测试让 selection 指向 candidates-v1，并让连接返回它的 payload。
     candidates_row = {
@@ -250,8 +248,8 @@ def test_confirmed_first_frame_sources_preserve_scene_replacement_flag(monkeypat
     }
     monkeypatch.setattr(
         generation,
-        "latest_version",
-        lambda _conn, project_id, kind: {
+        "require_confirmed_first_frame",
+        lambda *_args, **_kwargs: {
             "id": "selection-v1",
             "payload_json": json.dumps({"first_frame_candidates_version_id": "candidates-v1"}),
         },
@@ -739,6 +737,7 @@ def test_compilation_freezes_review_inputs_and_revision_tracks_the_actual_prompt
         "require_not_auditor",
         "require_project_access",
         "require_latest_version",
+        "current_project_reference_asset_id",
         "write_audit",
         "insert_audit",
     ):

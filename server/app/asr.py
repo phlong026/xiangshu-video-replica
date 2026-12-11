@@ -24,8 +24,9 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import UUID
 
+from app.billing_meter import diagnosis_physical_request, diagnosis_requests_budgeted
 from app.db_portable import BusinessConnection
-from app.external_calls import endpoint_from_url, recorded_urlopen
+from app.external_calls import endpoint_from_url, recorded_urlopen, single_request_urlopen
 from app.settings import SettingsRepository, SettingsUnavailableError
 
 logger = logging.getLogger("app.asr")
@@ -148,22 +149,26 @@ def _default_transport(
     timeout_seconds: float,
 ) -> tuple[int, bytes]:
     request = Request(url, data=body, headers=headers, method=method)  # noqa: S310
-    try:
-        # 语音转写（口播稿识别）的原始响应落调用日志（方案 P0-9）。
-        response_body, _headers, status = recorded_urlopen(
-            request,
-            expected_json=True,
-            timeout=timeout_seconds,
-            provider="asr",
-            endpoint=endpoint_from_url(url),
-            opener=urlopen,
-        )
-        return status, response_body
-    except HTTPError as exc:
-        return exc.code, exc.read()
-    except (TimeoutError, URLError, OSError) as exc:
-        logger.warning("ASR transport failed: %s", type(exc).__name__)
-        raise AsrSubmissionUncertain("语音转写服务连接暂时中断。") from exc
+    # 诊断任务每次实际传输前都先核租约并预留收据；普通 ASR 保持原有传输。
+    with diagnosis_physical_request():
+        try:
+            response_body, _headers, status = recorded_urlopen(
+                request,
+                expected_json=True,
+                timeout=timeout_seconds,
+                provider="asr",
+                endpoint=endpoint_from_url(url),
+                opener=single_request_urlopen if diagnosis_requests_budgeted() else urlopen,
+            )
+            return status, response_body
+        except HTTPError as exc:
+            # 自动重定向会形成未预约的第二次请求；诊断中拒绝而不转发凭据。
+            if diagnosis_requests_budgeted() and 300 <= exc.code < 400:
+                raise AsrSubmissionUncertain("语音转写服务返回重定向，无法确认本次请求。") from exc
+            return exc.code, exc.read()
+        except (TimeoutError, URLError, OSError) as exc:
+            logger.warning("ASR transport failed: %s", type(exc).__name__)
+            raise AsrSubmissionUncertain("语音转写服务连接暂时中断。") from exc
 
 
 class FakeAsrProvider:

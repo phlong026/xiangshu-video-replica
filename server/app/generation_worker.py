@@ -11,12 +11,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import FrameType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from fastapi import HTTPException
 
 if TYPE_CHECKING:
-    from app.account_diagnosis_basic_worker import PairedAnalysis
+    from app.account_diagnosis_basic_worker import DiagnosisWork, ReferenceResume
 
 from app import content_store
 from app.analysis import UrllibApilioChatTransport, VideoAnalysisProvider, VideoCallBudget
@@ -1611,7 +1611,7 @@ def run_pg_worker_once(
     video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
     oral_vendor: HiflyClient | None = None,
     max_tasks: int | None = None,
-    diagnosis_analysis: PairedAnalysis | None = None,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> int:
     """Process all currently eligible tasks on the PostgreSQL lane.
 
@@ -1623,13 +1623,17 @@ def run_pg_worker_once(
     """
     if max_tasks is not None and max_tasks < 1:
         raise ValueError("max_tasks must be at least 1")
+    from app.account_diagnosis_basic_worker import ReferenceResume, run_diagnosis_job_once
+
+    if isinstance(diagnosis_analysis, ReferenceResume):
+        return _run_reference_resume(diagnosis_analysis, worker_id=worker_id, max_tasks=max_tasks)
     _cleanup_audio_objects(_pg_audio_connection, storage)
     # 全自动复刻维护扫描（评审 B-r2#2 接入运行路径）：过期确认 + 开关重开
     # 后的挂起恢复。挂起行按设计不被领取，必须由独立扫描唤醒。
     sweep_replica_pipelines(storage=storage)
     processed = 0
-    from app.account_diagnosis_basic_worker import run_diagnosis_job_once
     from app.account_diagnosis_job import recover_tasks
+    from app.account_diagnosis_r07_authority import reference_loopback_enabled
     from app.usage_billing import reconcile_operations
 
     while True:
@@ -1645,7 +1649,9 @@ def run_pg_worker_once(
                     (_RECONCILE_LOCK_NAMESPACE,),
                 ).fetchone()[0]:
                     reconcile_operations(reconcile_conn)
-                    recover_tasks(reconcile_conn)
+                    recover_tasks(
+                        reconcile_conn, include_local_reference=reference_loopback_enabled()
+                    )
                     # 卡单核对队列（T40）：reconcile 资格条件之外的悬留预留
                     # （成功缺时长、未知超时、孤儿源）在这里入队、重查与升级；
                     # 与主扫描共用节流和 advisory lock，避免双跑。
@@ -2648,9 +2654,52 @@ def dispatch_alert_digest_throttled() -> None:
         logger.warning("alert digest dispatch failed", exc_info=True)
 
 
+class _DiagnosisOptions(TypedDict, total=False):
+    diagnosis_analysis: DiagnosisWork
+
+
+def _diagnosis_options(analysis: DiagnosisWork | None) -> _DiagnosisOptions:
+    return {} if analysis is None else {"diagnosis_analysis": analysis}
+
+
+def _run_reference_resume(resume: ReferenceResume, *, worker_id: str, max_tasks: int | None) -> int:
+    from app.account_diagnosis_basic_worker import run_diagnosis_job_once
+    from app.account_diagnosis_job import recover_tasks
+    from app.account_diagnosis_r07_authority import (
+        reference_loopback_enabled,
+        reference_resume_available,
+    )
+
+    if max_tasks is not None and max_tasks < 1:
+        raise ValueError("max_tasks must be at least 1")
+    if not reference_loopback_enabled():
+        return 0
+    with _pg_audio_connection() as conn:
+        processed = recover_tasks(conn, reference_mode=resume.mode, limit=max_tasks or 100)
+    if max_tasks is not None and processed >= max_tasks:
+        return processed
+    if not reference_resume_available(resume.mode):
+        return processed
+    while max_tasks is None or processed < max_tasks:
+        if not run_diagnosis_job_once(
+            _pg_audio_connection, worker_id=worker_id, paired_analysis=resume
+        ):
+            break
+        processed += 1
+    return processed
+
+
 def run_pg_worker_round(
-    *, worker_id: str, max_tasks: int | None = None, viral_collection: bool = False
+    *,
+    worker_id: str,
+    max_tasks: int | None = None,
+    viral_collection: bool = False,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> int:
+    from app.account_diagnosis_basic_worker import ReferenceResume
+
+    if isinstance(diagnosis_analysis, ReferenceResume):
+        return _run_reference_resume(diagnosis_analysis, worker_id=worker_id, max_tasks=max_tasks)
     try:
         # The media-storage configuration lives in the business database;
         # read it once per round inside a short fenced transaction.
@@ -2669,7 +2718,7 @@ def run_pg_worker_round(
             generation_storage=asset_storage,
             first_frame_storage=asset_storage,
             max_tasks=max_tasks,
-            diagnosis_analysis=resident_diagnosis(asset_storage),
+            diagnosis_analysis=diagnosis_analysis or resident_diagnosis(asset_storage),
         )
     except HTTPException as exc:
         if not _is_quality_settings_failure(exc):
@@ -2695,6 +2744,7 @@ def run_forever_pg(
     viral_collection: bool = False,
     concurrency: int = 1,
     stop_requested: Callable[[], bool] | None = None,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> None:
     """常驻循环。
 
@@ -2722,6 +2772,7 @@ def run_forever_pg(
             idle_seconds=idle_seconds,
             viral_collection=viral_collection,
             stop_requested=_stopping,
+            **_diagnosis_options(diagnosis_analysis),
         )
         return
 
@@ -2733,6 +2784,7 @@ def run_forever_pg(
                     run_pg_worker_round,
                     worker_id=f"{worker_id}-{slot}",
                     viral_collection=viral_collection,
+                    **_diagnosis_options(diagnosis_analysis),
                 )
                 for slot in range(concurrency)
             ]
@@ -2765,11 +2817,16 @@ def _run_forever_serial(
     idle_seconds: float,
     viral_collection: bool,
     stop_requested: Callable[[], bool] | None = None,
+    diagnosis_analysis: DiagnosisWork | None = None,
 ) -> None:
     """历史单线程循环（行为保持不变，仅新增停机开关）。"""
     while stop_requested is None or not stop_requested():
         try:
-            processed = run_pg_worker_round(worker_id=worker_id, viral_collection=viral_collection)
+            processed = run_pg_worker_round(
+                worker_id=worker_id,
+                viral_collection=viral_collection,
+                **_diagnosis_options(diagnosis_analysis),
+            )
         except HTTPException as exc:
             code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
             logger.error("generation worker configuration unavailable: %s", code)
@@ -2815,6 +2872,11 @@ def main() -> None:
     )
     parser.add_argument("--idle-seconds", type=float, default=1.0)
     parser.add_argument(
+        "--r07-resume",
+        choices=("fixed", "versioned"),
+        help="resume committed R07 work only, using a non-production loopback authority",
+    )
+    parser.add_argument(
         "--viral-collection",
         action="store_true",
         help="run only explicitly queued viral archive tasks (scheduled collection is disabled)",
@@ -2840,6 +2902,14 @@ def main() -> None:
         parser.error("--concurrency must be at least 1")
     if args.max_tasks is not None and not args.once:
         parser.error("--max-tasks requires --once")
+    diagnosis_analysis = None
+    if args.r07_resume is not None:
+        from app.account_diagnosis_basic_worker import ReferenceResume
+        from app.account_diagnosis_r07_authority import reference_loopback_enabled
+
+        if args.viral_collection or not reference_loopback_enabled():
+            parser.error("--r07-resume 需要非生产且唯一的环回 PostgreSQL 连接")
+        diagnosis_analysis = ReferenceResume(args.r07_resume)
 
     worker_id = new_worker_instance_id("generation-worker", args.worker_id)
     logging.basicConfig(
@@ -2884,6 +2954,7 @@ def main() -> None:
                     worker_id=worker_id,
                     max_tasks=args.max_tasks,
                     viral_collection=args.viral_collection,
+                    **_diagnosis_options(diagnosis_analysis),
                 )
             finally:
                 close_pg_pool()
@@ -2898,6 +2969,7 @@ def main() -> None:
                     viral_collection=args.viral_collection,
                     concurrency=_worker_concurrency(args.concurrency),
                     stop_requested=stop_requested,
+                    **_diagnosis_options(diagnosis_analysis),
                 )
         finally:
             close_pg_pool()

@@ -12,6 +12,8 @@ from app.db_portable import BusinessConnection
 M1_HEAD = "20261208T1100_account_diagnosis_jobs"
 M2_HEAD = "20261208T1200_diagnosis_profile_corrections"
 M2_COVER_MERGE_HEAD = "20261211T1100_m2_cover_merge"
+R07_HEAD = "20261208T1300_diagnosis_peer_bindings"
+R07_COVER_MERGE_HEAD = "20261211T1200_r07_cover_merge"
 # 同名预览 revision 没有原子来源标记。检查实际生效的触发器，不信镜像标签或版本号本身。
 M2_PROVENANCE_SQL = """
     EXISTS (
@@ -23,12 +25,22 @@ M2_PROVENANCE_SQL = """
 
 
 def diagnosis_schema(conn: BusinessConnection) -> Literal["m1", "m2"] | None:
-    rows = conn.execute(f"SELECT version_num, {M2_PROVENANCE_SQL} FROM alembic_version").fetchall()
+    rows = conn.execute(
+        f"""SELECT version_num, {M2_PROVENANCE_SQL}, EXISTS (
+            SELECT 1 FROM pg_attribute
+            WHERE attrelid=to_regclass('account_diagnosis_job_reports')
+              AND attname='peer_bindings' AND NOT attisdropped
+              AND atttypid='jsonb'::regtype
+        ) FROM alembic_version"""
+    ).fetchall()
     if len(rows) == 1:
-        version, marked = rows[0]
+        version, marked, peer_bindings = rows[0]
         if version == M1_HEAD and not marked:
             return "m1"
-        if version in (M2_HEAD, M2_COVER_MERGE_HEAD) and marked:
+        if marked and (
+            version in (M2_HEAD, M2_COVER_MERGE_HEAD)
+            or (version in (R07_HEAD, R07_COVER_MERGE_HEAD) and peer_bindings)
+        ):
             return "m2"
     return None
 

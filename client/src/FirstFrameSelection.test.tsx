@@ -131,6 +131,75 @@ describe("FirstFrameSelection", () => {
     vi.mocked(generateFirstFrames).mockResolvedValue(candidatesVersion);
   });
 
+  it("只读回和确认本次诊断分析与源画面绑定的候选", async () => {
+    const a = {
+      ...candidatesVersion,
+      payload: {
+        ...candidatesVersion.payload,
+        source_frame_selection_version_id: "source-selection-1",
+        project_appearance: {
+          source_analysis_version_id: "analysis-a1",
+          shot_card_version_id: "shots-a1",
+        },
+      },
+    };
+    const b = {
+      ...a,
+      id: "first-b",
+      payload: {
+        ...a.payload,
+        project_appearance: { source_analysis_version_id: "analysis-a2" },
+      },
+    };
+    const selected = {
+      ...a,
+      id: "first-selection-a",
+      asset_id: "first-1",
+      kind: "first_frame_selection",
+      payload: {
+        first_frame_asset_id: "first-1",
+        first_frame_candidates_version_id: a.id,
+      },
+    };
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      stale: false,
+      version: a,
+    });
+    vi.mocked(getProjectFirstFrameHistory).mockResolvedValue([b, a]);
+    vi.mocked(confirmFirstFrame).mockResolvedValue(selected);
+    const onSelectionChange = vi.fn();
+    render(
+      <FirstFrameSelection
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+        diagnosisAnalysisId="analysis-a1"
+        diagnosisShotCardId="shots-a1"
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const scope = {
+      analysis_id: "analysis-a1",
+      source_frame_selection_version_id: "source-selection-1",
+    };
+    await waitFor(() =>
+      expect(getLatestFirstFrameTask).toHaveBeenCalledWith("project-1", scope),
+    );
+    expect(generateFirstFrames).not.toHaveBeenCalled();
+    const candidate = await screen.findByRole("radio", { name: /首帧候选 1/ });
+    fireEvent.click(candidate);
+    const useFrame = screen.getByRole("button", { name: "使用这张首帧" });
+    await waitFor(() => expect(useFrame).toBeEnabled());
+    fireEvent.click(useFrame);
+    expect(confirmFirstFrame).toHaveBeenCalledWith("project-1", "first-1", {
+      candidatesVersionId: a.id,
+      scope,
+    });
+    await waitFor(() =>
+      expect(onSelectionChange).toHaveBeenCalledWith(selected),
+    );
+  });
+
   it("restores the saved scene setting with the candidate version", async () => {
     vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
       version: {

@@ -14,6 +14,7 @@ import {
   isResultUrlExpired,
   RESULT_URL_EXPIRED_MESSAGE,
   resolveViralLink,
+  startVideoAnalysis,
   updateStudioNotificationPreferences,
   type ViralImportTask,
 } from "../api";
@@ -27,6 +28,7 @@ import {
   viralCopySource,
 } from "./CopyExtractionControls";
 import { useStudio } from "./context";
+import { DiagnosisCreationConfirmation } from "./DiagnosisCreationConfirmation";
 import { LocalPublishAccountsPanel as PublishAccountsPanel } from "./LocalPublishAccountsPanel";
 import {
   cancelStudioTask,
@@ -482,6 +484,14 @@ export function WorkbenchPage() {
     refresh,
   } = useStudio();
   const accountId = user.id || "anonymous";
+  const diagnosisCreation = state.diagnosisCreationIntent;
+  const diagnosisIntent =
+    !review &&
+    !requireLogin &&
+    user.role !== "auditor" &&
+    diagnosisCreation?.actorId === accountId
+      ? diagnosisCreation
+      : undefined;
   const accountGenerationRef = useRef({ accountId, generation: 0 });
   if (accountGenerationRef.current.accountId !== accountId) {
     accountGenerationRef.current = {
@@ -1093,6 +1103,7 @@ export function WorkbenchPage() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: 直达意图只在链接值变化时消费一次；begin/patchState 是当帧闭包，纳入依赖会重复发起拆解
   useEffect(() => {
     if (
+      diagnosisCreation ||
       !replicateIntentLink ||
       consumedReplicateIntentRef.current === replicateIntentLink
     ) {
@@ -1110,7 +1121,7 @@ export function WorkbenchPage() {
     return () => {
       cancelled = true;
     };
-  }, [replicateIntentLink]);
+  }, [diagnosisCreation, replicateIntentLink]);
   // 账号主页链接粘进"视频复刻"输入框时，直接引导到账号诊断，避免"没有可用视频"的报错。
   const accountLinkInInput = /douyin\.com\/user\/[A-Za-z0-9_-]{20,}/.test(
     sourceLink,
@@ -1118,6 +1129,86 @@ export function WorkbenchPage() {
   return (
     <section className="studio-home">
       <h2 className="studio-home-page-title">工作台</h2>
+      {diagnosisIntent ? (
+        <DiagnosisCreationConfirmation
+          key={`${accountContextKey}:${diagnosisIntent.draftId}`}
+          intent={diagnosisIntent}
+          onDismiss={() =>
+            patchState({
+              diagnosisCreationIntent: undefined,
+              replicateIntentLink: undefined,
+            })
+          }
+          submit={async () =>
+            diagnosisIntent.kind === "reference"
+              ? {
+                  task: await startVideoAnalysis(
+                    diagnosisIntent.projectId,
+                    diagnosisIntent.assetId,
+                    undefined,
+                    false,
+                    diagnosisIntent.draftId,
+                  ),
+                }
+              : {
+                  brief: await diagnosisIntent.confirm(diagnosisIntent.draftId),
+                }
+          }
+          onAccepted={(result) => {
+            if (diagnosisIntent.kind === "topic") {
+              if (
+                result.brief?.actorId !== accountId ||
+                result.brief.topicId !== diagnosisIntent.brief.topicId ||
+                result.brief.reportId !== diagnosisIntent.brief.reportId ||
+                result.brief.snapshotVersion !==
+                  diagnosisIntent.brief.snapshotVersion
+              ) {
+                throw new Error("选题已变化，请返回诊断报告重新选择。");
+              }
+              navigate("copy", {
+                diagnosisTopicBrief: result.brief,
+                returnTo: "workbench",
+              });
+            } else if (result.task) {
+              if (
+                result.task.status === "FAILED" ||
+                (result.task.status === "SUCCEEDED" &&
+                  !result.task.result_version_id)
+              ) {
+                notify(
+                  result.task.error_code === "ANALYSIS_TASK_CANCELLED"
+                    ? "此前的拆解已取消，请返回诊断报告重新选择。"
+                    : "此前的拆解没有可用结果，请返回诊断报告重新选择。",
+                );
+                patchState({
+                  diagnosisCreationIntent: undefined,
+                  replicateIntentLink: undefined,
+                });
+                return;
+              }
+              // 拆解已通过既有受理接口确认，复刻页恢复这条任务的状态。
+              navigate("replica", {
+                draft: {
+                  ...createDraft(),
+                  projectId: diagnosisIntent.projectId,
+                  sourceId: diagnosisIntent.assetId,
+                  sourceAssetId: diagnosisIntent.assetId,
+                  analysisTaskId: result.task.id,
+                  analysisTaskStatus: result.task.status,
+                  diagnosisAnalysis: {
+                    confirmationDraftId: diagnosisIntent.draftId,
+                    projectId: diagnosisIntent.projectId,
+                    assetId: diagnosisIntent.assetId,
+                    taskId: result.task.id,
+                    resultVersionId: result.task.result_version_id ?? undefined,
+                  },
+                },
+                returnTo: "workbench",
+              });
+            }
+          }}
+        />
+      ) : null}
       <div className="studio-home-creation">
         <header className="studio-hero">
           <h1>

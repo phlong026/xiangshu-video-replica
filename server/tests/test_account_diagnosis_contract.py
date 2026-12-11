@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from statistics import median
 
 import pytest
@@ -493,6 +495,217 @@ def test_r05_cannot_hide_the_unselected_median_in_both_publication_inputs() -> N
             ),
             checkpoint=None,
         )
+
+
+@pytest.fixture
+def r07_peer_fixture():
+    fixture = json.loads(
+        Path(__file__)
+        .with_name("fixtures")
+        .joinpath("account_diagnosis_r07_peer_evidence.json")
+        .read_text(encoding="utf-8")
+    )
+    checkpoint = fixture["peerEvidence"]
+    patch = fixture["reportFixturePatch"]
+    report = build_basic_report(
+        _snapshot(),
+        canonical_account_id=checkpoint["canonicalAccountId"],
+        config_version="test-v2",
+        evidence=[],
+    ).model_dump(mode="json")
+    report.update(analysisStage="action_plan", completeness="partial", evidence=patch["evidence"])
+    report["coverage"]["referenceAnalyzed"] = 1
+    report["modules"]["referenceWorks"] = {
+        "status": "available",
+        "data": [{**patch["referenceWork"], "evidenceRefs": ["r07-observation-1"]}],
+    }
+    report["modules"]["actionCards"] = {
+        "status": "available",
+        "data": [
+            {
+                "actionId": "evidenced-action",
+                "priority": "P1",
+                "problem": {"text": "开头尚待核对", "kind": "unknown"},
+                "steps": ["核对有出处的画面"],
+                "acceptance": "比对开场画面",
+                **patch["actionCard"],
+            }
+        ],
+    }
+    return report, checkpoint
+
+
+def _serialize_r07_fixture(raw, checkpoint, *, actor=None):
+    report = validate_report_document(raw)
+    return serialize_report_snapshot(
+        report,
+        report_id=checkpoint["reportId"],
+        task_id=checkpoint["taskId"],
+        actor_id=actor or checkpoint["actorId"],
+        owner_id=checkpoint["walletOwnerId"],
+        canonical_account_id=checkpoint["canonicalAccountId"],
+        config_version="test-v2",
+        grants=[
+            DiagnosisEvidenceGrant(
+                checkpoint["reportId"],
+                checkpoint["taskId"],
+                checkpoint["walletOwnerId"],
+                checkpoint["canonicalAccountId"],
+                row,
+            )
+            for row in report.evidence
+        ],
+        peer_evidence_checkpoint=checkpoint,
+    )
+
+
+def test_r07_snapshot_projects_raw_evidence_without_exposing_asset_locators(r07_peer_fixture):
+    report, checkpoint = r07_peer_fixture
+    serialized = _serialize_r07_fixture(report, checkpoint)
+    rows = {row["evidenceId"]: row for row in serialized["evidence"]}
+    assert rows["r07-peer-frame-1"]["peerProvenance"] == {
+        "version": 1,
+        "role": "frame",
+        "hasSnapshotPng": True,
+        "metric": None,
+    }
+    assert rows["r07-observation-1"]["observation"]["values"]["favorites"] == 0
+    derived = rows["r07-derived-1"]
+    assert set(derived["inputRefs"]) == {"r07-observation-1", "r07-peer-frame-1"}
+    assert derived["peerProvenance"]["metric"]["metric"] == "publicInteractions"
+    assert derived["peerProvenance"]["metric"]["baseline"] is None
+    assert all(
+        key not in json.dumps(serialized)
+        for key in ("storageUri", "authorizationId", "pngAsset", "originalAsset", "local://")
+    )
+
+
+def test_r07_relative_index_anchors_unselected_group_members_and_account_weights(r07_peer_fixture):
+    report, checkpoint = r07_peer_fixture
+    template_raw, template_image, template_output = report["evidence"]
+    template_binding = checkpoint["frameBindings"]["r07-peer-frame-1"]
+    template_value = checkpoint["rawObservations"]["r07-observation-1"]
+    derived_ref = "r07-peer-relative"
+    cohort = ["r07-observation-1", "r07-peer-frame-1"]
+    for i, (author, likes) in enumerate(
+        (
+            ("r07-peer-author-1", 10),
+            ("r07-peer-author-1", 20),
+            ("r07-other", 30),
+            ("r07-other", 50),
+        ),
+        start=2,
+    ):
+        raw_ref, frame_ref = f"r07-observation-{i}", f"r07-peer-frame-{i}"
+        identity = {"canonicalAccountId": author, "canonicalVideoId": f"r07-peer-video-{i}"}
+        cohort.extend((raw_ref, frame_ref))
+        report["evidence"].extend(
+            (
+                {**template_raw, **identity, "evidenceId": raw_ref},
+                {**template_image, **identity, "evidenceId": frame_ref},
+            )
+        )
+        checkpoint["rawObservations"][raw_ref] = {
+            **template_value,
+            "counts": {"likes": likes, "comments": 0, "favorites": 0, "shares": 0},
+        }
+        checkpoint["frameBindings"][frame_ref] = {
+            **deepcopy(template_binding),
+            **identity,
+            "sourceObservationRef": raw_ref,
+            "purpose": "group_format",
+        }
+    report["evidence"].append(
+        {
+            **template_output,
+            "evidenceId": derived_ref,
+            "coveredFields": ["relativeInteractionIndex"],
+        }
+    )
+    basis = checkpoint["derivedMetrics"]["r07-derived-1"]["basis"]
+    checkpoint["derivedMetrics"][derived_ref] = {
+        "inputRefs": cohort,
+        "basis": basis,
+        "baseline": {
+            "platform": "douyin",
+            "basis": basis,
+            "content_form": "case-showcase",
+            "follower_tier": "B",
+            "age_band_end_days": 30,
+            "oldest_published_at": "2026-11-19T08:30:00Z",
+            "newest_published_at": "2026-12-04T08:30:00Z",
+            "work_count": 5,
+            "account_count": 2,
+            "median": 27.5,
+            "unavailable_reason": None,
+        },
+    }
+    report["modules"]["referenceWorks"]["data"][0]["metrics"]["relativeInteractionIndex"] = {
+        "value": 15 / 27.5,
+        "status": "measured",
+        "metricSource": "public",
+        "evidenceRefs": [derived_ref],
+    }
+    result = _serialize_r07_fixture(report, checkpoint)
+    rows = {row["evidenceId"]: row for row in result["evidence"]}
+    assert len(rows[derived_ref]["inputRefs"]) == 10
+    assert rows[derived_ref]["peerProvenance"]["metric"]["baseline"]["median"] == 27.5
+    assert rows["r07-peer-frame-5"]["peerProvenance"]["role"] == "group_format"
+    report["evidence"] = [row for row in report["evidence"] if row["evidenceId"] not in cohort[-2:]]
+    with pytest.raises(ValueError, match="作品证据"):
+        _serialize_r07_fixture(report, checkpoint)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "actor",
+        "pts",
+        "version",
+        "digest",
+        "value",
+        "author",
+        "video",
+        "source",
+        "missing_approval",
+        "wrong_purpose",
+        "omit_frame",
+    ],
+)
+def test_r07_rejects_invalid_peer_checkpoint_or_result(r07_peer_fixture, case):
+    report, checkpoint = r07_peer_fixture
+    binding = checkpoint["frameBindings"]["r07-peer-frame-1"]
+    actor = None
+    if case == "actor":
+        actor = "other-actor"
+    elif case == "pts":
+        binding["pts"]["value"] += 1
+    elif case == "version":
+        checkpoint["version"] = 2
+    elif case == "digest":
+        binding["pngAsset"]["sha256"] = "invalid"
+    elif case == "value":
+        report["modules"]["referenceWorks"]["data"][0]["metrics"]["publicInteractions"]["value"] = (
+            16
+        )
+    elif case == "author":
+        binding["canonicalAccountId"] = "other-author"
+    elif case == "video":
+        binding["canonicalVideoId"] = "other-video"
+    elif case == "source":
+        binding["sourceObservationRef"] = "missing-observation"
+    elif case == "missing_approval":
+        checkpoint["actionReferenceRefs"] = []
+    elif case == "wrong_purpose":
+        binding["purpose"] = "group_format"
+    else:
+        report["modules"]["actionCards"]["data"][0]["referenceEvidenceRefs"] = []
+        report["modules"]["referenceWorks"]["data"][0]["adaptable"] = []
+        report["evidence"] = [
+            row for row in report["evidence"] if row["evidenceId"] != "r07-peer-frame-1"
+        ]
+    with pytest.raises(ValueError):
+        _serialize_r07_fixture(report, checkpoint, actor=actor)
 
 
 def test_v2_basic_report_preserves_v1_score_and_explains_missing_fields(

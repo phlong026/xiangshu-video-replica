@@ -46,6 +46,47 @@ class DiagnosisMetricObservation(DiagnosisModel):
         return self
 
 
+class DiagnosisPeerBaseline(DiagnosisModel):
+    median: Annotated[float, Field(ge=0)]
+    sampleSize: Count
+    accountCount: Count
+    contentForm: DiagnosisId
+    followerTier: DiagnosisId | None
+    ageBandEndDays: Count | None
+    oldestPublishedAt: AwareDatetime
+    newestPublishedAt: AwareDatetime
+
+
+PeerMetricName = Literal[
+    "publicInteractions", "interactionsPerPlay", "relativeInteractionIndex", "relativePlayIndex"
+]
+
+
+class DiagnosisPeerMetricProof(DiagnosisModel):
+    ruleVersion: Literal["relative-performance-v2"] = "relative-performance-v2"
+    metric: PeerMetricName
+    basis: Literal["public_interactions", "interactions_per_play"]
+    playDefinition: DiagnosisId | None
+    baseline: DiagnosisPeerBaseline | None
+
+
+class DiagnosisPeerEvidence(DiagnosisModel):
+    version: Literal[1] = 1
+    role: Literal["frame", "cover", "group_format", "raw_observation", "derived_metric"]
+    hasSnapshotPng: bool = Field(
+        default=False, description="当前快照有 PNG 绑定，读取时仍须通过实时授权及完整性校验。"
+    )
+    metric: DiagnosisPeerMetricProof | None = None
+
+    @model_validator(mode="after")
+    def validate_png_role(self) -> Self:
+        if self.hasSnapshotPng and self.role not in ("frame", "cover", "group_format"):
+            raise ValueError("只有已绑定的同行图像证据可提供 PNG")
+        if (self.metric is not None) != (self.role == "derived_metric"):
+            raise ValueError("同行派生证据须提供同口径计算依据")
+        return self
+
+
 class DiagnosisEvidence(DiagnosisModel):
     model_config = ConfigDict(frozen=True)
 
@@ -61,6 +102,7 @@ class DiagnosisEvidence(DiagnosisModel):
     status: Literal["available", "partial", "unavailable"] = "available"
     observation: DiagnosisMetricObservation | None = None
     inputRefs: tuple[DiagnosisEvidenceId, ...] = ()
+    peerProvenance: DiagnosisPeerEvidence | None = None
 
     @model_validator(mode="after")
     def validate_timestamp_source(self) -> Self:
@@ -816,6 +858,27 @@ def _validate_own_media_publication(
         raise ValueError("待核原话及音轨引用与独立阶段的实际作品不一致")
 
 
+def _validate_action_reference_frames(report: DiagnosisReportDocumentV2) -> None:
+    cards = report.modules.actionCards.data or []
+    references = {ref for card in cards for ref in card.referenceEvidenceRefs}
+    if not references:
+        return
+    frames = {
+        (row.evidenceId, row.canonicalAccountId, row.canonicalVideoId)
+        for row in report.evidence
+        if row.source == "media" and row.status == "available" and row.timeMs is not None
+    }
+    eligible = {
+        ref
+        for work in report.modules.referenceWorks.data or []
+        for holder, _ in _reference_holders(work)
+        for ref in holder.referenced_ids()
+        if (ref, work.canonicalAccountId, work.canonicalVideoId) in frames
+    }
+    if not references.issubset(eligible):
+        raise ValueError("行动卡参考须绑定本报告中已验证的同行作品帧")
+
+
 def own_metric_evidence_refs(proof: OwnPerformanceProvenance) -> set[str]:
     return {
         *(value.evidenceRef for member in proof.members for value in member.raw_values().values()),
@@ -844,7 +907,9 @@ def _validate_own_metric_publication(
         )
     }
     enriched_refs = {
-        row.evidenceId for row in report.evidence if row.observation is not None or row.inputRefs
+        row.evidenceId
+        for row in report.evidence
+        if row.peerProvenance is None and (row.observation is not None or row.inputRefs)
     }
     if proof is None and selection is None and not evidenced_works and not enriched_refs:
         if own_metric_checkpoint is not None:
@@ -990,6 +1055,7 @@ def serialize_report_snapshot(
     own_metric_checkpoint: object | None = None,
     actor_id: str | None = None,
     own_media_checkpoint: object | None = None,
+    peer_evidence_checkpoint: object | None = None,
 ) -> dict[str, Any]:
     """入库前核对已选证据和可信采集记录，含跨账号对标证据的授权。"""
     checked = validate_report_document(report.model_dump(mode="json"))
@@ -1013,6 +1079,18 @@ def serialize_report_snapshot(
     for evidence in checked.evidence:
         if evidence != allowed.get(evidence.evidenceId):
             raise ValueError("证据不是本报告的授权采集记录")
+    _validate_action_reference_frames(checked)
+    if peer_evidence_checkpoint is not None or any(row.peerProvenance for row in checked.evidence):
+        from app.account_diagnosis_peer_evidence import bind_peer_evidence_publication
+
+        checked = bind_peer_evidence_publication(
+            checked,
+            checkpoint=peer_evidence_checkpoint,
+            task_id=task_id,
+            report_id=report_id,
+            actor_id=actor_id,
+            owner_id=owner_id,
+        )
     _validate_own_metric_publication(checked, own_metric_checkpoint)
     _validate_own_media_publication(
         checked,
