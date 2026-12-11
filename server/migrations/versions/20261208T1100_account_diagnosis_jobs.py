@@ -9,6 +9,10 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # SQLite 兼容链继续推进版本，异步任务和账务表只用于 PostgreSQL。
+    if op.get_bind().dialect.name != "postgresql":
+        return
+
     op.execute("""
         CREATE TABLE account_diagnosis_jobs (
             id text PRIMARY KEY,
@@ -128,6 +132,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if op.get_bind().dialect.name != "postgresql":
+        return
+
     # 受理先读任务表，随后才预约免费资格或积分。必须在检查前挡住业务事务，
     # 并将锁保留到 DDL 和 Alembic 版本号一起提交，避免删除带预约的任务。
     # 按父表、子表取锁；遇到活跃事务立即回滚，避免等待旧应用拿锁的反序。

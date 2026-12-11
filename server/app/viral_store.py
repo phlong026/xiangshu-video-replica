@@ -572,12 +572,15 @@ def is_customer_visible_viral_video(
     video_id: str,
     user_id: str,
     public_only: bool = False,
+    lock_video: bool = False,
 ) -> bool:
     predicate = customer_visible_sql("v") if public_only else customer_accessible_viral_sql("v")
     params = (platform, video_id) if public_only else (platform, video_id, user_id)
     return (
         conn.execute(
-            "SELECT 1 FROM viral_videos v WHERE v.platform=%s AND v.video_id=%s AND " + predicate,
+            "SELECT 1 FROM viral_videos v WHERE v.platform=%s AND v.video_id=%s AND "
+            + predicate
+            + (" FOR SHARE OF v" if lock_video else ""),
             params,
         ).fetchone()
         is not None

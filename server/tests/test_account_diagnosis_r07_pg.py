@@ -1845,3 +1845,23 @@ def test_r07_controlled_restart_rejects_non_loopback_dsn_before_connect(monkeypa
     monkeypatch.delenv("PGHOSTADDR")
     monkeypatch.setenv(CUSTOMER_PRODUCTION_ENV, "1")
     assert not reference_loopback_enabled()
+
+
+def test_r07_schema_requires_origin_and_peer_bindings(route_state):
+    from app.account_diagnosis_schema import diagnosis_schema
+
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        assert diagnosis_schema(conn) == "m2"
+        raw.execute(
+            "ALTER TABLE account_diagnosis_job_requests DISABLE TRIGGER "
+            "account_diagnosis_m2_request_origin"
+        )
+        assert diagnosis_schema(conn) is None
+        raw.rollback()
+        raw.execute("ALTER TABLE account_diagnosis_job_reports DROP COLUMN peer_bindings")
+        assert diagnosis_schema(conn) is None
+        raw.rollback()
+        raw.execute("UPDATE alembic_version SET version_num='unknown_revision'")
+        assert diagnosis_schema(conn) is None
+        raw.rollback()

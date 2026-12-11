@@ -118,7 +118,7 @@ REPO_ROOT = SERVER_DIR.parent
 # 发布域三表平台 CHECK 的快手值，计数不变，digest 随约束定义重算。
 # 20261120T1000_account_diagnosis（账号诊断 P0）再追加两张表并种子价目行，
 # counts/表名集/digest 均按上方 HEAD_SCHEMA_COUNTS 注释重算。
-HEAD_REVISION = "20261208T1200_diagnosis_profile_corrections"
+HEAD_REVISION = "20261208T1300_diagnosis_peer_bindings"
 
 
 @pytest.mark.pg
@@ -470,7 +470,6 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 经营核对与收入凭证新增两张表和一个经营视图。培训素材 COS 迁移再增加
 # storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
 # 索引再增加两个非空部分索引和一个完整索引。
-# M1 诊断任务和 M2 画像修订的最终合并结构在独立 PG 16.15 上重新测量。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "check_constraints": 440,
     "columns": 1736,
@@ -482,7 +481,7 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "sequences": 9,
     "tables": 152,
     "timestamptz_columns": 152,
-    "triggers": 63,
+    "triggers": 64,  # T1200：在途 M1 插入的来源标记
     "unique_constraints": 51,
 }
 
@@ -767,8 +766,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 重算；表名集与计数完全相同，仅三条平台 CHECK 的定义变化。
 # 2026-11-24 充值最低额与步长列默认值调整后，在隔离 PG16 空库升级至 head 实测。
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
-# 2026-12-03: Recomputed on PostgreSQL 16 after replica pipeline list indexes.
-HEAD_SCHEMA_DIGEST = "de4ed966b40e037a1bd948f6d902de8785df2d2c902bdc2b47952766e411ccad"
+# 账号诊断 V2 追加任务及关联的四张表，M2 再追加画像修订表。PG 16.15 实测空库、
+# M1 和已支持历史起点升级至 M2 的目录一致。
+HEAD_SCHEMA_DIGEST = "0f752a80540f512e0c72b04a77d55dbf687bd5bfc846f6f5ab2ee671e5433937"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
@@ -1119,6 +1119,56 @@ def test_customer_production_rejects_sqlite_migration_target() -> None:
         f"variable, got stderr tail: {result.stderr.strip()[-400:]!r}"
     )
     assert "VIDEO_REPLICA_DATABASE_URL" in result.stderr
+
+
+@pytest.mark.pg
+def test_customer_diagnosis_migration_checks_identity_on_ddl_connection() -> None:
+    from psycopg.conninfo import conninfo_to_dict
+
+    from app.account_diagnosis_schema import M1_HEAD
+    from app.diagnosis_database_identity import IDENTITY_SQL, REVISIONS_SQL
+
+    require_pg_or_explicit_skip()
+    first = create_test_database(MATRIX_DATABASE)
+    try:
+        second = create_test_database(FAILSTATE_DATABASE)
+        try:
+            for dsn in (first, second):
+                _upgrade(dsn, M1_HEAD)
+            with psycopg.connect(first) as conn:
+                identity = conn.execute(IDENTITY_SQL).fetchone()[0]
+            # 保持 URL 路径不变，libpq 实际使用 query 指定的另一个库。
+            redirected = (
+                f"{first}{'&' if '?' in first else '?'}dbname={conninfo_to_dict(second)['dbname']}"
+            )
+            paired = [
+                "-x",
+                "diagnosis_m2=guarded-rollout-v3",
+                "-x",
+                f"diagnosis_database_identity={identity}",
+                "upgrade",
+                "head",
+            ]
+            for args, dsn in (
+                (paired, redirected),
+                (["-x", "diagnosis_m2=guarded-rollout-v2", "upgrade", "head"], first),
+            ):
+                denied = _run_alembic_cli(args=args, database_url=dsn, customer_production="true")
+                assert denied.returncode != 0
+                assert "DIAGNOSIS_DATABASE_IDENTITY_MISMATCH" in denied.stderr
+            for dsn in (first, second):
+                with psycopg.connect(dsn) as conn:
+                    assert conn.execute(REVISIONS_SQL).fetchall() == [(M1_HEAD, False)]
+            allowed = _run_alembic_cli(args=paired, database_url=first, customer_production="true")
+            assert allowed.returncode == 0, allowed.stderr
+            with psycopg.connect(first) as conn:
+                assert conn.execute(REVISIONS_SQL).fetchall() == [(HEAD_REVISION, True)]
+            with psycopg.connect(second) as conn:
+                assert conn.execute(REVISIONS_SQL).fetchall() == [(M1_HEAD, False)]
+        finally:
+            drop_test_database(FAILSTATE_DATABASE)
+    finally:
+        drop_test_database(MATRIX_DATABASE)
 
 
 def test_migrate_sh_verifies_head_after_upgrade() -> None:

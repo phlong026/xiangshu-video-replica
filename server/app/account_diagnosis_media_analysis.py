@@ -177,6 +177,11 @@ class AuthorizedMedia:
     # 记录由采集方逐项核对并绑定原件，模型回包不能补写这个清单。
     supporting_evidence: tuple[Evidence, ...] = field(default=(), repr=False)
 
+    @property
+    def source_version(self) -> str:
+        # 原件键包含准备记录的不可变版本，检查点只保存摘要。
+        return hashlib.sha256(self.storage_uri.encode()).hexdigest()
+
 
 @dataclass(frozen=True)
 class Evidence:

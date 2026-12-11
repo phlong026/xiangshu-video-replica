@@ -2706,13 +2706,15 @@ def run_pg_worker_round(
         dispatch_alert_digest_throttled()
         if viral_collection:
             return run_pg_collection_once(worker_id=worker_id, storage=asset_storage)
+        from app.account_diagnosis_resident import resident_diagnosis
+
         return run_pg_worker_once(
             worker_id=worker_id,
             storage=asset_storage,
             generation_storage=asset_storage,
             first_frame_storage=asset_storage,
             max_tasks=max_tasks,
-            **_diagnosis_options(diagnosis_analysis),
+            diagnosis_analysis=diagnosis_analysis or resident_diagnosis(asset_storage),
         )
     except HTTPException as exc:
         if not _is_quality_settings_failure(exc):

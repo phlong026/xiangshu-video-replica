@@ -25,6 +25,7 @@ from app.account_diagnosis_entitlement import (
     release_free_quota,
     wallet_owner,
 )
+from app.account_diagnosis_schema import diagnosis_schema, require_diagnosis_schema
 from app.account_link import AccountLinkError, AccountTarget, parse_account_target
 from app.billing_catalog import credits_from_snapshot, read_tariff, retail_snapshot
 from app.db_portable import BusinessConnection, BusinessRow
@@ -158,6 +159,11 @@ def v2_enabled() -> bool:
     return os.environ.get(V2_ENABLED_ENV, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def require_v2_enabled() -> None:
+    if not v2_enabled():
+        raise _error(503, "ACCOUNT_DIAGNOSIS_V2_DISABLED", "新版账号诊断暂未开放。")
+
+
 def _json(value: object) -> str:
     return json.dumps(
         value, ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":")
@@ -180,6 +186,7 @@ def _pricing(conn: BusinessConnection, owner: str) -> dict[str, object] | None:
 
 def quote_task(conn: BusinessConnection, *, actor_id: str) -> DiagnosisQuote:
     enforce_sub_account_feature(conn, actor_id=actor_id, service=SERVICE)
+    schema = require_diagnosis_schema(conn)
     owner = wallet_owner(conn, actor_id)
     device = current_device_id(conn, actor_id)
     held = conn.execute(
@@ -188,7 +195,7 @@ def quote_task(conn: BusinessConnection, *, actor_id: str) -> DiagnosisQuote:
     ).fetchone()
     snapshot = _pricing(conn, owner)
     return DiagnosisQuote(
-        enabled=v2_enabled() and snapshot is not None,
+        enabled=schema == "m2" and v2_enabled() and snapshot is not None,
         free_quota=held is None,
         member=has_paid_package(conn, owner),
         price_credits=credits_from_snapshot(snapshot, 1) if snapshot is not None else None,
@@ -254,6 +261,7 @@ def _scoped_task(
     row = conn.execute(sql + " FOR UPDATE" if lock else sql, params).fetchone()
     if row is None:
         raise _task_not_found()
+    require_diagnosis_schema(conn)
     return cast(BusinessRow, row)
 
 
@@ -284,6 +292,7 @@ def get_task_report(
     ).fetchone()
     if row is None:
         raise _report_not_found()
+    require_diagnosis_schema(conn)
     return DiagnosisReportSnapshot(
         row["task_id"],
         report_id,
@@ -519,6 +528,7 @@ def submit_task(
     config_version: str,
     max_credits: int,
     request_options: dict[str, Any] | None = None,
+    legacy_request_options: dict[str, Any] | None = None,
 ) -> TaskSubmission:
     """受理、钱包和任务都在 API 的同一个短事务，解析不产生外呼。"""
     if platform != "douyin":
@@ -552,6 +562,7 @@ def submit_task(
     # 禁用或转挂账户时，已预留的款仍应由原付款账户收尾。
     conn.execute("SELECT id FROM users WHERE id=%s FOR SHARE", (actor_id,)).fetchone()
     owner = wallet_owner(conn, actor_id)
+    schema = require_diagnosis_schema(conn)
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"account_diagnosis:v2:owner:{owner}",)
     )
@@ -563,11 +574,23 @@ def submit_task(
     if previous is not None:
         if previous["actor_id"] != actor_id:
             raise _task_not_found()
-        if previous["fingerprint"] != fingerprint:
+        saved_fingerprint = previous["fingerprint"]
+        if saved_fingerprint.startswith("m1:") and legacy_request_options is not None:
+            # 仅对迁移确认的 M1 请求沿用旧规范，保留 M2 的显式未知。
+            legacy_hash = _fingerprint(legacy_request_options)
+            expected = _fingerprint(
+                (platform, target.identity, SCHEMA_VERSION, config_version, legacy_hash)
+            )
+            matches = saved_fingerprint == f"m1:{expected}"
+        else:
+            matches = saved_fingerprint in (f"m1:{fingerprint}", f"m2:{fingerprint}")
+        if not matches:
             raise _error(409, "ACCOUNT_DIAGNOSIS_IDEMPOTENCY_CONFLICT", "请求标识已用于其他诊断。")
         return TaskSubmission(_read_task(conn, previous["task_id"]), "idempotent")
-    if not v2_enabled():
-        raise _error(503, "ACCOUNT_DIAGNOSIS_V2_DISABLED", "新版账号诊断暂未开放。")
+    require_v2_enabled()
+    if schema != "m2":
+        raise _error(503, "ACCOUNT_DIAGNOSIS_SCHEMA_UNAVAILABLE", "诊断库暂不可用。")
+    versioned_fingerprint = f"m2:{fingerprint}"
     pricing = _pricing(conn, owner)
     if pricing is None:
         raise _error(503, "ACCOUNT_DIAGNOSIS_NOT_CONFIGURED", "账号诊断暂未开放，请联系管理员。")
@@ -594,7 +617,7 @@ def submit_task(
         options_hash=options_hash,
     )
     if cached is not None:
-        _remember_request(conn, actor_id, owner, key, fingerprint, cached["id"])
+        _remember_request(conn, actor_id, owner, key, versioned_fingerprint, cached["id"])
         return TaskSubmission(_read_task(conn, cached["id"]), "cached")
     # V1 持同一把锁跨同步外呼；不能让 V2 的受理等这个长事务。
     legacy_lock = conn.execute(
@@ -616,7 +639,7 @@ def submit_task(
             raise _in_progress()
         if existing["quoted_credits"] > max_credits:
             raise _price_changed()
-        _remember_request(conn, actor_id, owner, key, fingerprint, existing["id"])
+        _remember_request(conn, actor_id, owner, key, versioned_fingerprint, existing["id"])
         return TaskSubmission(_read_task(conn, existing["id"]), "in_flight")
     if (
         _target_count(
@@ -686,7 +709,7 @@ def submit_task(
         "SELECT %s,generate_series(0,%s)",
         (task_id, len(PHASES) - 1),
     )
-    _remember_request(conn, actor_id, owner, key, fingerprint, task_id)
+    _remember_request(conn, actor_id, owner, key, versioned_fingerprint, task_id)
     return TaskSubmission(_read_task(conn, task_id), "created")
 
 
@@ -1186,6 +1209,8 @@ def acquire_task(
     reference_only: bool = False,
 ) -> DiagnosisLease | None:
     """领取排队或确认可恢复的到期任务，复用既有 PG worker 的短事务模式。"""
+    if diagnosis_schema(conn) != "m2":
+        return None
     token = str(uuid4())
     valid_seconds = _checked_lease_seconds(lease_seconds)
     owners = _resume_owners(reference_mode, only=reference_only)
@@ -1433,6 +1458,8 @@ def recover_tasks(
     include_local_reference: bool = False,
 ) -> int:
     """扫描期限耗尽或待对账的到期任务，默认关闭新受理时也收口。"""
+    if diagnosis_schema(conn) != "m2":
+        return 0
     owners = [reference_mode] if reference_mode else [""]
     if include_local_reference:
         owners.extend(("fixed", "versioned"))
@@ -1465,6 +1492,7 @@ def recover_tasks(
     if not locked:
         return 0
     # 拿到任务锁后按当前阶段、租约、在途收据及基础指针复核，避免用旧扫描视图收口。
+
     rows = conn.execute(
         f"{eligible} AND j.id=ANY(%s) ORDER BY j.created_at,j.id",
         (*params, [row["id"] for row in locked]),

@@ -23,6 +23,7 @@ class Source(StrEnum):
     ASR = "asr"
     AUDIO = "audio"
     OCR = "ocr"
+    SUBTITLE = "subtitle"
     VISUAL = "visual"
     CONTEXT = "context"
     TECHNICAL_RECORD = "technical_record"
@@ -301,7 +302,7 @@ RUBRICS: Mapping[Dimension, Rubric] = MappingProxyType(
         ),
         Dimension.SUBTITLE: Rubric(
             ("关键内容有文字辅助", "字幕清晰可读", "重点信息表达准确", "字幕与口播或画面对齐"),
-            frozenset({Source.OCR, Source.VISUAL}),
+            frozenset({Source.SUBTITLE, Source.OCR, Source.VISUAL}),
             frozenset({Source.VISUAL, Source.AUDIO}),
         ),
         Dimension.CREDIBILITY: Rubric(

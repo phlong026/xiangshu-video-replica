@@ -68,6 +68,7 @@ class DiagnosisSnapshot:
     account: DiagnosisAccount
     videos: tuple[DiagnosisVideo, ...]
     collected_at: datetime
+    observed_follower_count: int | None = None
 
 
 @dataclass(frozen=True)

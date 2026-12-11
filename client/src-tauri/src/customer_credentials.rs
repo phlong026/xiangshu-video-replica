@@ -345,6 +345,7 @@ mod durable_identity {
 
     type HKey = isize;
 
+    #[cfg(not(test))]
     const HKEY_CURRENT_USER: HKey = 0x80000001_u32 as i32 as HKey;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_PATH_NOT_FOUND: i32 = 3;
@@ -389,10 +390,38 @@ mod durable_identity {
         fn RegCloseKey(hkey: HKey) -> i32;
         #[cfg(test)]
         fn RegDeleteKeyValueW(hkey: HKey, subkey: *const u16, value: *const u16) -> i32;
+        #[cfg(test)]
+        fn RegLoadAppKeyW(
+            file: *const u16,
+            result: *mut HKey,
+            desired_access: u32,
+            options: u32,
+            reserved: u32,
+        ) -> i32;
     }
 
     fn wide(value: &str) -> Vec<u16> {
         OsStr::new(value).encode_wide().chain(Some(0)).collect()
+    }
+
+    #[cfg(not(test))]
+    fn registry_root() -> HKey {
+        HKEY_CURRENT_USER
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static TEST_HIVE: std::cell::Cell<HKey> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    fn registry_root() -> HKey {
+        let handle = TEST_HIVE.get();
+        assert_ne!(
+            handle, 0,
+            "durable identity tests require a synthetic registry hive"
+        );
+        handle
     }
 
     pub fn read() -> Result<Option<String>, VaultError> {
@@ -401,7 +430,7 @@ mod durable_identity {
         let mut byte_count = 0_u32;
         let status = unsafe {
             RegGetValueW(
-                HKEY_CURRENT_USER,
+                registry_root(),
                 subkey.as_ptr(),
                 value_name.as_ptr(),
                 RRF_RT_REG_SZ,
@@ -425,7 +454,7 @@ mod durable_identity {
         let mut buffer = vec![0_u16; byte_count as usize / 2];
         let status = unsafe {
             RegGetValueW(
-                HKEY_CURRENT_USER,
+                registry_root(),
                 subkey.as_ptr(),
                 value_name.as_ptr(),
                 RRF_RT_REG_SZ,
@@ -454,7 +483,7 @@ mod durable_identity {
         let mut key = 0_isize;
         let status = unsafe {
             RegCreateKeyExW(
-                HKEY_CURRENT_USER,
+                registry_root(),
                 subkey.as_ptr(),
                 0,
                 ptr::null_mut(),
@@ -491,15 +520,62 @@ mod durable_identity {
         Ok(())
     }
 
-    /// CW-022 test-only: remove the durable identity value so the upgrade
-    /// migration path can be exercised from the exact first-upgraded-launch
-    /// state on a shared runner. Never compiled outside `cargo test`.
+    // The test process never maps HKCU. Each thread must explicitly own
+    // a freshly created application hive before using the Win32 identity code.
     #[cfg(test)]
-    pub fn clear() -> Result<(), VaultError> {
+    pub(super) fn with_test_hive(dir: &std::path::Path, run: impl FnOnce()) {
+        const KEY_READ_WRITE: u32 = 0x0002_001f;
+        const REG_PROCESS_APPKEY: u32 = 1;
+
+        struct TestHive<'a> {
+            dir: &'a std::path::Path,
+            handle: HKey,
+        }
+
+        impl Drop for TestHive<'_> {
+            fn drop(&mut self) {
+                if self.handle != 0 {
+                    TEST_HIVE.set(0);
+                    unsafe { RegCloseKey(self.handle) };
+                }
+                let _ = std::fs::remove_dir_all(self.dir);
+            }
+        }
+
+        assert_eq!(
+            TEST_HIVE.get(),
+            0,
+            "test hive already installed on this thread"
+        );
+        std::fs::create_dir(dir).expect("create fresh registry test directory");
+        let mut hive = TestHive { dir, handle: 0 };
+        let path = dir.join("device-identity.hiv");
+        let file = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let status = unsafe {
+            RegLoadAppKeyW(
+                file.as_ptr(),
+                &mut hive.handle,
+                KEY_READ_WRITE,
+                REG_PROCESS_APPKEY,
+                0,
+            )
+        };
+        assert_eq!(status, 0, "load fresh synthetic registry hive");
+        TEST_HIVE.set(hive.handle);
+        run();
+    }
+
+    // Exercise the original Win32 deletion path only on the scoped test hive.
+    #[cfg(test)]
+    pub(super) fn clear() -> Result<(), VaultError> {
         let subkey = wide(REGISTRY_SUBKEY);
         let value_name = wide(REGISTRY_VALUE);
         let status =
-            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey.as_ptr(), value_name.as_ptr()) };
+            unsafe { RegDeleteKeyValueW(registry_root(), subkey.as_ptr(), value_name.as_ptr()) };
         // A missing value is the clean state the caller asked for.
         if status == 0 || status == ERROR_FILE_NOT_FOUND {
             return Ok(());
@@ -1348,15 +1424,20 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_durable_identity_migrates_the_legacy_id_into_the_registry_once() {
-        // Preserve whatever a previous run (or a real install on this
-        // machine) left behind, exercise the first-upgraded-launch path from
-        // a clean registry, then restore. This is the only test touching the
-        // registry key, so parallel test threads cannot race on it.
-        let backup = durable_identity::read().expect("read backup");
-        durable_identity::clear().expect("clear registry value");
+        let scratch = temp_vault();
+        durable_identity::with_test_hive(&scratch.dir, || {
+            assert_eq!(durable_identity::read().expect("fresh hive"), None);
+            durable_identity::write("synthetic-device-marker").expect("seed synthetic marker");
+            assert_eq!(
+                durable_identity::read()
+                    .expect("read synthetic marker")
+                    .as_deref(),
+                Some("synthetic-device-marker")
+            );
+            durable_identity::clear().expect("clear synthetic registry value");
+            assert_eq!(durable_identity::read().expect("verify deletion"), None);
 
-        let result = (|| -> Result<(), VaultError> {
-            let legacy = temp_vault();
+            let legacy = CustomerCredentialVault::new(scratch.dir.join("legacy"));
             let legacy_id = legacy.device_instance_id().expect("legacy id");
             // First upgraded launch: no registry value yet, so the legacy
             // app-data identifier is migrated and mirrored into the registry.
@@ -1376,20 +1457,67 @@ mod tests {
                     .expect("durable again"),
                 legacy_id.as_str()
             );
-            let reinstalled = temp_vault();
+            let reinstalled = CustomerCredentialVault::new(scratch.dir.join("reinstalled"));
             assert_eq!(
                 reinstalled.durable_device_instance_id().expect("reinstall"),
                 legacy_id.as_str()
             );
-            Ok(())
-        })();
+        });
+        assert!(!scratch.dir.exists());
+    }
 
-        // Restore the pre-test state regardless of the outcome.
-        let restore = match backup {
-            Some(value) => durable_identity::write(&value),
-            None => durable_identity::clear(),
-        };
-        restore.expect("restore registry value");
-        result.expect("migration scenario");
+    #[cfg(windows)]
+    #[test]
+    fn durable_identity_test_hives_are_thread_local_and_close_on_unwind() {
+        fn assert_unscoped_access_panics() {
+            assert!(std::panic::catch_unwind(durable_identity::read).is_err());
+            assert!(std::panic::catch_unwind(|| durable_identity::write("unscoped")).is_err());
+            assert!(std::panic::catch_unwind(durable_identity::clear).is_err());
+        }
+
+        assert_unscoped_access_panics();
+        let first = temp_vault();
+        durable_identity::with_test_hive(&first.dir, || {
+            durable_identity::write("first-synthetic-device").expect("write first hive");
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert_unscoped_access_panics();
+                        let second = temp_vault();
+                        let result = std::panic::catch_unwind(|| {
+                            durable_identity::with_test_hive(&second.dir, || {
+                                assert_eq!(
+                                    durable_identity::read().expect("read second hive"),
+                                    None
+                                );
+                                durable_identity::write("second-synthetic-device")
+                                    .expect("write second hive");
+                                panic!("exercise scoped hive cleanup");
+                            });
+                        });
+                        let panic = result.expect_err("exercise scoped hive cleanup");
+                        assert_eq!(
+                            panic.downcast_ref::<&str>(),
+                            Some(&"exercise scoped hive cleanup")
+                        );
+                        assert!(!second.dir.exists());
+                        assert_unscoped_access_panics();
+                        durable_identity::with_test_hive(&second.dir, || {
+                            assert_eq!(durable_identity::read().expect("reopen fresh hive"), None);
+                        });
+                        assert!(!second.dir.exists());
+                    })
+                    .join()
+                    .expect("isolated registry test thread");
+            });
+            assert_eq!(
+                durable_identity::read()
+                    .expect("read first hive")
+                    .as_deref(),
+                Some("first-synthetic-device")
+            );
+        });
+        assert!(!first.dir.exists());
+        assert_unscoped_access_panics();
     }
 }

@@ -34,10 +34,12 @@ from http.client import IncompleteRead
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+from urllib.request import Request, urlopen
 
+from app.billing_meter import diagnosis_physical_request, diagnosis_requests_budgeted
 from app.db_portable import BusinessConnection
 from app.external_calls import endpoint_from_url, recorded_urlopen
+from app.external_calls import single_request_urlopen as _diagnosis_urlopen
 from app.settings import SettingsRepository, SettingsUnavailableError
 
 TIKHUB_BASE_URL = "https://api.tikhub.io"
@@ -240,7 +242,9 @@ class UrllibViralHttpTransport(ViralHttpTransport):
                 timeout=self.timeout_seconds,
                 provider="tikhub",
                 endpoint=endpoint_from_url(url),
-                opener=_diagnosis_urlopen if metadata_only else urlopen,
+                opener=_diagnosis_urlopen
+                if metadata_only or diagnosis_requests_budgeted()
+                else urlopen,
                 metadata_only=metadata_only,
             )
             return response_body
@@ -264,16 +268,6 @@ class UrllibViralHttpTransport(ViralHttpTransport):
             if metadata_only and isinstance(reason, TimeoutError):
                 raise ViralSourceTimeout("同行搜索超时。") from exc
             raise ViralSourceError("爆款数据源网络异常，请稍后重试") from exc
-
-
-class _NoSearchRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        # urllib 内部重定向会绕过每次物理调用的诊断额度和计量。
-        return None
-
-
-def _diagnosis_urlopen(request: Request, *, timeout: float) -> Any:
-    return build_opener(_NoSearchRedirect()).open(request, timeout=timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +385,7 @@ class DouyinUserProfile:
     following_count: int
     total_favorited: int
     aweme_count: int
+    observed_follower_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -411,6 +406,7 @@ class DouyinUserPostPage:
     posts: list[DouyinUserPost]
     max_cursor: int | None
     has_more: bool
+    own_interactions: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -883,7 +879,7 @@ def _douyin_user_block(data: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _parse_douyin_user_profile(
-    data: Mapping[str, Any], *, fallback_sec_user_id: str
+    data: Mapping[str, Any], *, fallback_sec_user_id: str, requested_unique_id: str | None = None
 ) -> DouyinUserProfile:
     block = _douyin_user_block(data)
     # 请求标识只能补全有效资料；空块或仅有坏账号块的信封都不能变成零作品账号。
@@ -892,9 +888,11 @@ def _parse_douyin_user_profile(
     avatar = _pick_image_url(block.get("avatar_larger")) or _pick_image_url(
         block.get("avatar_medium")
     )
+    response_id = _as_text(block.get("sec_uid"))
+    handle = _as_text(block.get("unique_id")) or _as_text(block.get("short_id"))
     return DouyinUserProfile(
-        sec_user_id=_as_text(block.get("sec_uid")) or fallback_sec_user_id,
-        unique_id=_as_text(block.get("unique_id")) or _as_text(block.get("short_id")),
+        sec_user_id=response_id or fallback_sec_user_id,
+        unique_id=handle,
         nickname=_as_text(block.get("nickname")) or "",
         avatar_url=avatar,
         signature=_as_text(block.get("signature")),
@@ -905,15 +903,25 @@ def _parse_douyin_user_profile(
         following_count=_as_int(block.get("following_count")),
         total_favorited=_as_int(block.get("total_favorited")),
         aweme_count=_as_int(block.get("aweme_count")),
+        # 请求补位仅供旧资料读回，精确计数须由同一响应证明账号归属。
+        observed_follower_count=_exact_douyin_count(block.get("follower_count"))
+        if response_id
+        and (not fallback_sec_user_id or response_id == fallback_sec_user_id)
+        and (requested_unique_id is None or handle == requested_unique_id)
+        else None,
     )
 
 
-def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
+def _parse_douyin_user_posts(
+    data: Mapping[str, Any], *, sec_user_id: str = ""
+) -> DouyinUserPostPage:
     items: Any = data.get("aweme_list")
     if not isinstance(items, list):
         nested = data.get("data")
         items = nested.get("aweme_list") if isinstance(nested, Mapping) else None
     posts: list[DouyinUserPost] = []
+    interactions: dict[str, dict[str, int]] = {}
+    seen: set[str] = set()
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, Mapping):
             continue
@@ -922,6 +930,20 @@ def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
             continue
         statistics = item.get("statistics")
         stats = statistics if isinstance(statistics, Mapping) else {}
+        author = item.get("author")
+        if (
+            aweme_id not in seen
+            and sec_user_id
+            and isinstance(author, Mapping)
+            and _as_text(author.get("sec_uid")) == sec_user_id
+        ):
+            # 旧评分保留默认零；深度阶段只取同次应答证实的原始计数。
+            interactions[aweme_id] = {
+                name: count
+                for name in ("digg_count", "comment_count", "collect_count", "share_count")
+                if (count := _exact_douyin_count(stats.get(name))) is not None
+            }
+        seen.add(aweme_id)
         video = item.get("video")
         video_block = video if isinstance(video, Mapping) else {}
         duration = _as_optional_int(video_block.get("duration"))
@@ -940,7 +962,9 @@ def _parse_douyin_user_posts(data: Mapping[str, Any]) -> DouyinUserPostPage:
         )
     max_cursor = _as_optional_int(data.get("max_cursor"))
     has_more = bool(_as_int(data.get("has_more")))
-    return DouyinUserPostPage(posts=posts, max_cursor=max_cursor, has_more=has_more)
+    return DouyinUserPostPage(
+        posts=posts, max_cursor=max_cursor, has_more=has_more, own_interactions=interactions
+    )
 
 
 def _as_optional_rate(value: Any) -> float | None:
@@ -1121,6 +1145,11 @@ class ViralSourceClient:
             except ViralSourceError as exc:
                 last_error = exc
                 _mark_channel_failed(channel, now=time.monotonic())
+                if diagnosis_requests_budgeted() and not isinstance(
+                    exc, (ViralSourceHttpStatusError, ViralSourcePayloadError)
+                ):
+                    # 未收到确定响应时，换节点也会重复发出同一计费请求。
+                    raise
                 if search_budget is not None and search_budget.remaining <= 0:
                     break
                 if index + 1 < len(channels):
@@ -1182,7 +1211,10 @@ class ViralSourceClient:
         with set_api_type(api_type) if api_type else nullcontext():
             for attempt in range(1, max_attempts + 1):
                 try:
-                    with meter_call("viral_data", units=billing_units) as metered_call:
+                    with (
+                        diagnosis_physical_request(),
+                        meter_call("viral_data", units=billing_units) as metered_call,
+                    ):
                         with (
                             search_budget.attempt(channel.name) if search_budget else nullcontext()
                         ):
@@ -1364,7 +1396,9 @@ class ViralSourceClient:
             method="GET",
             query={"unique_id": identifier},
         )
-        return _parse_douyin_user_profile(data, fallback_sec_user_id="")
+        return _parse_douyin_user_profile(
+            data, fallback_sec_user_id="", requested_unique_id=identifier
+        )
 
     def douyin_user_posts(
         self,
@@ -1392,7 +1426,7 @@ class ViralSourceClient:
                 "sort_type": 0 if sort_type == 0 else 1,
             },
         )
-        return _parse_douyin_user_posts(data)
+        return _parse_douyin_user_posts(data, sec_user_id=identifier)
 
     def douyin_xingtu_kol_id(self, *, sec_user_id: str) -> str | None:
         """sec_uid → 星图达人 ID；未收录星图的账号返回 None（调用方回落 L1）."""

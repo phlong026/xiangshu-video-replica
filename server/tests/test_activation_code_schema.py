@@ -28,12 +28,8 @@ EXPORTS_TABLE = "activation_code_exports"
 ACTIVATIONS_TABLE = "activation_code_activations"
 EVENTS_TABLE = "activation_code_events"
 
-# 重挂后链尾：#188 recharge_packages 之后是 Phase 3a sub_account_quotas、
-# Phase 3b sub_account_permissions，再叠加 BILLING-OBS-20260922 三个 analysis 迁移
-# 及其后的 REFUND 调账、1800 部署垫片、20260924T0000 交易号唯一索引、20260924T0100
-# 口播提交时刻列、20260924T0200 口播隐藏偏好表、20260926T0000 爆款首页策展排行与
-# 20260925T1400 计费触发器追加修复。
-_HEAD_REVISION = "20261205T1000_character_left_45_face_view"
+# 固定迁移链尾，升级和拒绝有损降级后均须保留唯一版本行。
+_HEAD_REVISION = "20261208T1200_diagnosis_profile_corrections"
 
 
 def _pg_dsn() -> str:
@@ -155,8 +151,8 @@ def test_catalog_tables_and_columns(catalog_dsn: str) -> None:
     """ACT-01 red line: exact column sets — no plaintext code column, digest
     and key version mandatory, every operation traceable to a real actor."""
     with psycopg.connect(catalog_dsn, autocommit=True) as conn:
-        version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == _HEAD_REVISION
+        versions = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+        assert versions == [(_HEAD_REVISION,)]
 
         tables = {
             row[0]
@@ -286,11 +282,11 @@ def test_archive_migration_refuses_to_drop_archived_history(catalog_dsn: str) ->
         command.downgrade(config, "052_character_scene_look_tasks")
 
     with psycopg.connect(catalog_dsn) as conn:
-        version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        versions = conn.execute("SELECT version_num FROM alembic_version").fetchall()
         archived_at = conn.execute(
             "SELECT archived_at FROM activation_codes WHERE id = 'code-1'"
         ).fetchone()[0]
-    assert version == _HEAD_REVISION
+    assert versions == [(_HEAD_REVISION,)]
     assert archived_at == "2026-08-22T02:00:00+00:00"
 
 

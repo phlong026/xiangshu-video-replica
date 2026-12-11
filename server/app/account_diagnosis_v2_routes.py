@@ -295,6 +295,7 @@ def submit_account_diagnosis_v2_task(
     profile = (
         payload.profile.model_dump(exclude_unset=True) if payload.profile is not None else None
     )
+    legacy_profile = payload.profile.model_dump(exclude_none=True) if payload.profile else None
     submission = submit_task(
         conn,
         actor_id=user.id,
@@ -304,6 +305,7 @@ def submit_account_diagnosis_v2_task(
         config_version=DEFAULT_CONFIG_VERSION,
         max_credits=payload.maxCredits,
         request_options={"profile": profile} if profile else None,
+        legacy_request_options={"profile": legacy_profile} if legacy_profile else {},
     )
     task = _task_response(submission.task)
     if submission.disposition == "cached" or (

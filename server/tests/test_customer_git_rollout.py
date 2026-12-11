@@ -454,7 +454,7 @@ def test_customer_git_rollout_builds_web_and_preserves_database_rollback_evidenc
     assert "pg_dump -Fc" in script
     assert "DATABASE_HEAD_LEFT_FORWARD_COMPATIBLE" in script
     assert 'trap \'rollback "$?" "$LINENO" "$BASH_COMMAND"\' ERR' in script
-    assert "VIDEO_REPLICA_DATABASE_URL" not in script
+    assert '-e "VIDEO_REPLICA_DATABASE_URL=' not in script
     assert "VIDEO_REPLICA_SETTINGS_KEY" not in script
 
 

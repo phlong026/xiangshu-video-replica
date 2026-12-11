@@ -502,7 +502,7 @@ def test_macos_tauri_overlay_builds_dmg_without_distribution_signing() -> None:
 
 
 def test_desktop_release_is_tag_only_and_build_has_no_write_token() -> None:
-    workflow = (REPO_ROOT / ".github/workflows/desktop-build.yml").read_text()
+    workflow = (REPO_ROOT / ".github/workflows/desktop-build.yml").read_text(encoding="utf-8")
     build, release = workflow.split("\n  release:\n", 1)
     assert "contents: write" not in build
     assert "gh release" not in build
