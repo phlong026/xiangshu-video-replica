@@ -1229,48 +1229,135 @@ def test_r07_recovery_rejects_mismatched_source_identity_before_authority(
     )
 
 
-def test_r07_upgrade_historical_report_without_bindings(
-    client, route_state, diagnosis_principals, monkeypatch, storage, videos
-):
-    actors = diagnosis_principals
-    actors.set_sub_scope(client, ["account_diagnosis"])
-    _prepare_fixture("play", storage, videos, monkeypatch)
-    headers = actors.sub_headers
-    submitted = _submit(client, headers, "r07-historical")
-    assert submitted.status_code == 202
-    report_id = submitted.json()["reportId"]
-    assert generation_worker.run_pg_worker_once(worker_id="r07-historical", storage=storage) == 1
-    path = f"{V2}/reports/{report_id}"
-    response = client.get(path, headers=headers)
-    assert response.status_code == 200
-    before = response.json()
-    ref = before["report"]["evidence"][0]["evidenceId"]
-    metadata = client.get(f"{path}/evidence/{ref}", headers=headers)
-    assert metadata.status_code == 200
-    con = _alembic_config(route_state)
-    command.downgrade(con, "20261208T1200_diagnosis_profile_corrections")
-    try:
-        with psycopg.connect(route_state) as conn:
-            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
-                "20261208T1200_diagnosis_profile_corrections",
-            )
-            assert conn.execute(
-                "SELECT count(*) FROM account_diagnosis_job_reports"
-            ).fetchone() == (1,)
-        assert client.get(path, headers=headers).json() == before
-    finally:
-        command.upgrade(con, "head")
-    with psycopg.connect(route_state) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "20261208T1300_diagnosis_peer_bindings",
+def test_r07_upgrade_historical_report_without_bindings(monkeypatch):
+    """从实际旧头正向升级；不通过删列或回退构造历史数据。"""
+    import base64
+    import secrets
+
+    from fastapi.testclient import TestClient
+    from pg_test_kit import create_test_database, drop_test_database, require_pg_or_explicit_skip
+    from test_account_diagnosis_report_writes_pg import _report_and_grants
+    from test_customer_center import account
+
+    from app.account_diagnosis_job import DiagnosisLease
+    from app.account_link import AccountTarget
+    from app.db_pg import close_pg_pool
+    from app.main import app
+
+    database = "r07_forward_history_test"
+    require_pg_or_explicit_skip()
+    dsn = create_test_database(database)
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    monkeypatch.delenv(CUSTOMER_PRODUCTION_ENV, raising=False)
+    for name in (
+        "VIDEO_REPLICA_ACTIVATION_CODE_HMAC_KEY",
+        "VIDEO_REPLICA_ADMIN_SESSION_HMAC_KEY",
+        "VIDEO_REPLICA_DEVICE_FINGERPRINT_HMAC_KEY",
+    ):
+        monkeypatch.setenv(name, secrets.token_urlsafe(48))
+    for name in (
+        "VIDEO_REPLICA_CUSTOMER_IDEMPOTENCY_AEAD_KEY",
+        "VIDEO_REPLICA_ACTIVATION_EXPORT_AEAD_KEY",
+    ):
+        monkeypatch.setenv(
+            name, base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
         )
-        assert conn.execute(
-            "SELECT peer_bindings FROM account_diagnosis_job_reports"
-        ).fetchone() == (None,)
-    assert client.get(path, headers=headers).json() == before
-    assert client.get(f"{path}/evidence/{ref}", headers=headers).json() == metadata.json()
-    assert client.get(f"{path}/evidence/{ref}/png", headers=headers).status_code == 404
-    print("T1200 → T1300: 历史快照及元数据一致，私有绑定为空")
+
+    close_pg_pool()
+    try:
+        config = _alembic_config(dsn)
+        command.upgrade(config, "20261208T1200_diagnosis_profile_corrections")
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            headers, owner = account(client, "r07_history_owner")
+            lease = DiagnosisLease(
+                "old_job",
+                "old_report",
+                "fixture",
+                "fixture",
+                AccountTarget(platform="douyin", sec_uid="fixture_target", unique_id=None),
+                owner,
+                owner,
+                "v2-m1",
+                {},
+            )
+            document, _ = _report_and_grants(lease, "old_report")
+            report_json = document.model_dump(mode="json")
+            for item in report_json["evidence"]:
+                item.pop("peerProvenance", None)
+            with psycopg.connect(dsn) as raw:
+                raw.execute(
+                    "UPDATE wallets SET available_credits=73,reserved_credits=4 WHERE user_id=%s",
+                    (owner,),
+                )
+                raw.execute(
+                    "INSERT INTO training_materials "
+                    "(id,title,kind,object_key,content_type,file_suffix,size_bytes,sha256,"
+                    "created_by_user_id,storage_uri) "
+                    "VALUES ('old_material','合成素材','video','fixture/a.mp4','video/mp4',"
+                    "'.mp4',64,%s,%s,'cos://fixture/a.mp4')",
+                    ("a" * 64, owner),
+                )
+                raw.execute(
+                    "INSERT INTO account_diagnosis_jobs "
+                    "(id,report_id,actor_id,wallet_owner_id,platform,schema_version,"
+                    "config_version,options_hash,request_options,target_key,status,deadline,"
+                    "completed_at,is_free,quoted_credits) "
+                    "VALUES ('old_job','old_report',%s,%s,'douyin',2,'v2-m1','fixture',"
+                    "'{}'::jsonb,'fixture_target','FAILED',now(),now(),true,0)",
+                    (owner, owner),
+                )
+                raw.execute(
+                    "INSERT INTO account_diagnosis_job_reports "
+                    "(id,source_task_id,version,kind,report_json) "
+                    "VALUES ('old_snapshot','old_job',1,'basic',%s)",
+                    (Jsonb(report_json),),
+                )
+                raw.execute(
+                    "UPDATE account_diagnosis_jobs SET report_snapshot_id='old_snapshot' "
+                    "WHERE id='old_job'"
+                )
+            path = f"{V2}/reports/old_report"
+            before = client.get(path, headers=headers)
+            evidence = client.get(f"{path}/evidence/own-frame?snapshotVersion=1", headers=headers)
+            assert before.status_code == evidence.status_code == 200
+            assert before.json()["snapshotVersion"] == evidence.json()["snapshotVersion"] == 1
+
+            command.upgrade(config, "head")
+
+            after = client.get(path, headers=headers)
+            after_evidence = client.get(
+                f"{path}/evidence/own-frame?snapshotVersion=1", headers=headers
+            )
+            assert after.status_code == after_evidence.status_code == 200
+            assert after.json() == before.json() and after_evidence.json() == evidence.json()
+            with psycopg.connect(dsn) as raw:
+                assert raw.execute("SELECT version_num FROM alembic_version").fetchall() == [
+                    ("20261211T1200_r07_cover_merge",)
+                ]
+                assert raw.execute(
+                    "SELECT tgenabled FROM pg_trigger "
+                    "WHERE tgrelid='account_diagnosis_job_requests'::regclass "
+                    "AND tgname='account_diagnosis_m2_request_origin'"
+                ).fetchone() == ("O",)
+                assert raw.execute(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema='public' AND table_name='account_diagnosis_job_reports' "
+                    "AND column_name='peer_bindings'"
+                ).fetchone() == ("jsonb",)
+                assert raw.execute(
+                    "SELECT report_json,peer_bindings FROM account_diagnosis_job_reports "
+                    "WHERE id='old_snapshot'"
+                ).fetchone() == (report_json, None)
+                assert raw.execute(
+                    "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
+                    (owner,),
+                ).fetchone() == (73, 4)
+                assert raw.execute(
+                    "SELECT storage_uri FROM training_materials WHERE id='old_material'"
+                ).fetchone() == ("cos://fixture/a.mp4",)
+    finally:
+        close_pg_pool()
+        drop_test_database(database)
 
 
 @pytest.mark.parametrize(
