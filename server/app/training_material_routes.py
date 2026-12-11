@@ -255,12 +255,38 @@ def extract_video_cover(source: Path, target: Path) -> bool:
     scale_filter = f"scale='min({_COVER_MAX_DIMENSION},iw)':-2"
     attempts: list[list[str]] = [
         # 先取 1 秒处帧（常见片头黑场/标题卡之后），视频过短时退回首帧。
-        [ffmpeg, "-y", "-loglevel", "error", "-ss", "1",
-         "-i", str(source), "-frames:v", "1", "-vf", scale_filter, "-q:v", "3",
-         str(target)],
-        [ffmpeg, "-y", "-loglevel", "error",
-         "-i", str(source), "-frames:v", "1", "-vf", scale_filter, "-q:v", "3",
-         str(target)],
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            "1",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-vf",
+            scale_filter,
+            "-q:v",
+            "3",
+            str(target),
+        ],
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-vf",
+            scale_filter,
+            "-q:v",
+            "3",
+            str(target),
+        ],
     ]
     for command in attempts:
         try:
@@ -396,9 +422,7 @@ def _material_row(row: Any) -> dict[str, object]:
         "created_at": _ts(row["created_at"]),
         "updated_at": _ts(row["updated_at"]),
         # 迁移前的旧库没有 cover_uri 列（滚动更新窗口），缺列按无封面降级。
-        "has_cover": (
-            bool(row["cover_uri"]) if "cover_uri" in row.keys() else False
-        ),
+        "has_cover": (bool(row["cover_uri"]) if "cover_uri" in row.keys() else False),
     }
 
 
@@ -543,14 +567,11 @@ def _cover_url_rows(material_ids: list[str], visible_only: bool) -> dict[str, st
         try:
             url, _expire = _cos_download_link(str(row["cover_uri"]))
         except HTTPException as exc:
-            detail: dict[str, object] = (
-                exc.detail if isinstance(exc.detail, dict) else {}
-            )
+            detail: dict[str, object] = exc.detail if isinstance(exc.detail, dict) else {}
             if detail.get("code") == "TRAINING_MATERIAL_REMOTE_MISSING":
                 # 封面对象已不存在：跳过该条，其余照常签发。
                 logger.warning(
-                    "training material cover object missing; "
-                    "skipped material_id=%s",
+                    "training material cover object missing; skipped material_id=%s",
                     row["id"],
                 )
                 continue
