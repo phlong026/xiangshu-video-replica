@@ -2107,3 +2107,235 @@ def test_v2_partial_with_evidenced_content_releases_reservation(
     assert after.wallet == (100, 0)
     assert after.free_grants == ([] if free else [(V1_REPORT_ID,)])
     assert [entry[0] for entry in after.ledger] == ([] if free else ["RESERVE", "RELEASE"])
+
+@pytest.fixture
+def checkpoint_settlement_task(client, route_state, diagnosis_principals):
+    """用正常写入保存合成检查点和对账数据，只推进隔离库的任务时钟。"""
+    from app.account_diagnosis_job import begin_external_operation, complete_external_operation
+
+    actors = diagnosis_principals
+    actors.set_sub_scope(client, ["account_diagnosis"])
+
+    def prepare(mode, call_status, *, publish=True):
+        key = "checkpoint-settlement"
+        response = _submit(client, actors.sub_headers, key)
+        assert response.status_code == 202, response.text
+        task_id, report_id = (response.json()[field] for field in ("taskId", "reportId"))
+        lease = _acquire(route_state)
+        assert (lease.task_id, lease.actor_id, lease.wallet_owner_id) == (
+            task_id,
+            actors.sub_id,
+            actors.wallet_owner_id,
+        )
+        report, grants = _report_and_grants(lease, report_id)
+        checkpoint = {
+            "referenceDelivery": {
+                "report": report.model_dump(mode="json"),
+                "grants": [row.evidence.model_dump(mode="json") for row in grants],
+            },
+            "peerPrivate": {"versioned": mode == "versioned"},
+        }
+        with psycopg.connect(route_state) as raw:
+            conn = BusinessConnection.postgres(raw)
+            bind_canonical_account(conn, lease=lease, canonical_account_id=CANONICAL_ID)
+            record_phase(conn, lease=lease, phase="snapshot", status="running", processed=0)
+            for sample_key, status, result, audit in (
+                ("profile-bookkeeping", "succeeded", {"fixture": True}, "local-profile-record"),
+                ("optional-bookkeeping", call_status, None, "local-reconciliation-record"),
+            ):
+                call = begin_external_operation(
+                    conn, lease=lease, phase="snapshot", sample_key=sample_key
+                )
+                assert call.status == "new"
+                if status != "started":
+                    complete_external_operation(
+                        conn,
+                        lease=lease,
+                        key=call.key,
+                        status=status,
+                        result=result,
+                        audit_ref=audit,
+                    )
+            count = report.legacyScore.sample_size
+            record_phase(
+                conn, lease=lease, phase="snapshot", status="succeeded", processed=count, target=count
+            )
+            if publish:
+                publish_basic_report(
+                    conn, lease=lease, report=prepare_report_snapshot(report, grants)
+                )
+            if mode is not None:
+                for phase in ("own_analysis", "benchmark"):
+                    record_phase(
+                        conn,
+                        lease=lease,
+                        phase=phase,
+                        status="skipped",
+                        processed=0,
+                        error_code="ACCOUNT_DIAGNOSIS_PARTIAL",
+                    )
+                record_phase(
+                    conn, lease=lease, phase="reference_analysis", status="running", processed=0
+                )
+                record_phase(
+                    conn,
+                    lease=lease,
+                    phase="reference_analysis",
+                    status="succeeded",
+                    processed=1,
+                    target=6,
+                    checkpoint=checkpoint,
+                )
+        return key, lease, checkpoint
+
+    return prepare
+
+
+@pytest.mark.parametrize(
+    ("mode", "call_status", "publish"),
+    [
+        pytest.param("fixed", "uncertain", True, id="fixed-uncertain"),
+        pytest.param("versioned", "started", True, id="versioned-started"),
+        pytest.param("fixed", "uncertain", False, id="fixed-no-report"),
+    ],
+)
+def test_v2_recovery_releases_committed_reference_with_pending_call(
+    client, route_state, diagnosis_principals, checkpoint_settlement_task, mode, call_status, publish
+):
+    from app.account_diagnosis_job import recover_tasks
+
+    actors = diagnosis_principals
+    key, lease, checkpoint = checkpoint_settlement_task(mode, call_status, publish=publish)
+    task_id, report_id = lease.task_id, lease.report_id
+    report_path = f"{V2}/reports/{report_id}"
+    initial_report = client.get(report_path, headers=actors.sub_headers)
+    assert initial_report.status_code == (200 if publish else 404)
+    before = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert before.wallet == (92, 8)
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        assert recover_tasks(conn, reference_mode=mode) == 0
+        previous_calls = raw.execute(
+            "SELECT sample_key,status,operation_key,result_json,audit_ref,completed_at "
+            "FROM account_diagnosis_job_calls WHERE task_id=%s ORDER BY sample_key",
+            (task_id,),
+        ).fetchall()
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp()-interval '1 second', "
+            "deadline=clock_timestamp()-interval '1 second' WHERE id=%s",
+            (task_id,),
+        )
+        assert recover_tasks(conn) == 0
+        assert acquire_task(conn, worker_id="recovery-check", reference_mode=mode) is None
+
+    def recover(specific_mode):
+        with psycopg.connect(route_state) as raw:
+            return recover_tasks(
+                BusinessConnection.postgres(raw),
+                reference_mode=mode if specific_mode else None,
+                include_local_reference=not specific_mode,
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(recover, (True, False))) == [0, 1]
+    assert recover(True) == 0
+    result = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers)
+    assert result.status_code == 200, result.text
+    task = result.json()
+    status = "PARTIAL" if publish else "FAILED"
+    assert (task["status"], task["billedCredits"], task["reportAvailable"], task["retryable"]) == (
+        status,
+        0,
+        publish,
+        False,
+    )
+    assert task["errorCode"] == "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
+    final_report = client.get(report_path, headers=actors.sub_headers)
+    assert final_report.status_code == initial_report.status_code
+    assert final_report.json() == initial_report.json()
+    if publish:
+        assert final_report.json()["snapshotVersion"] == 1
+    after = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert after.snapshots == before.snapshots
+    assert after.wallet == (100, 0)
+    assert after.ledger == [("RESERVE", -8, 8), ("RELEASE", 8, -8)]
+    replay = _submit(client, actors.sub_headers, key)
+    assert replay.status_code == 200 and replay.json()["taskId"] == task_id
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
+    with psycopg.connect(route_state) as raw:
+        stage = raw.execute(
+            "SELECT status,processed,checkpoint FROM account_diagnosis_job_phases "
+            "WHERE task_id=%s AND position=%s",
+            (task_id, PHASES.index("reference_analysis")),
+        ).fetchone()
+        assert stage == ("succeeded", 1, checkpoint)
+        calls = raw.execute(
+            "SELECT sample_key,status,operation_key,result_json,audit_ref,completed_at "
+            "FROM account_diagnosis_job_calls WHERE task_id=%s ORDER BY sample_key",
+            (task_id,),
+        ).fetchall()
+        if call_status == "started":
+            previous, settled = previous_calls[0], calls[0]
+            assert settled[:5] == (previous[0], "uncertain", previous[2], None, previous[2])
+            assert settled[5] is not None
+            assert calls[1:] == previous_calls[1:]
+        else:
+            assert calls == previous_calls
+    print(
+        "R07_SETTLEMENT",
+        mode,
+        call_status,
+        status,
+        "snapshot",
+        int(publish),
+        "billed",
+        task["billedCredits"],
+        "ledger",
+        [row[0] for row in after.ledger],
+        "durable_receipts", len(calls),
+    )
+
+
+@pytest.mark.parametrize("mode", [pytest.param(None, id="ordinary"), pytest.param("fixed", id="fixed")])
+def test_v2_recovery_keeps_known_failure_reclaim_and_expiry(
+    client, route_state, diagnosis_principals, checkpoint_settlement_task, mode
+):
+    from app.account_diagnosis_job import recover_tasks
+
+    actors = diagnosis_principals
+    _, lease, _ = checkpoint_settlement_task(mode, "failed")
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp()-interval '1 second' "
+            "WHERE id=%s", (lease.task_id,),
+        )
+        assert recover_tasks(conn, reference_mode=mode) == 0
+        if mode is not None:
+            assert acquire_task(conn, worker_id="ordinary-worker") is None
+        claimed = acquire_task(conn, worker_id="retry-worker", reference_mode=mode)
+        assert claimed is not None and claimed.task_id == lease.task_id
+        assert claimed.token != lease.token and claimed.reference_resume_mode == mode
+    assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp()-interval '1 second', "
+            "deadline=clock_timestamp()-interval '1 second' WHERE id=%s",
+            (lease.task_id,),
+        )
+        assert recover_tasks(conn, reference_mode=mode) == 1
+        assert recover_tasks(conn, reference_mode=mode) == 0
+    response = client.get(f"{V2}/tasks/{lease.task_id}", headers=actors.sub_headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["status"], body["errorCode"], body["billedCredits"], body["retryable"]) == (
+        "PARTIAL",
+        "ACCOUNT_DIAGNOSIS_TASK_EXPIRED",
+        0,
+        True,
+    )
+    after = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert after.wallet == (100, 0)
+    assert after.ledger == [("RESERVE", -8, 8), ("RELEASE", 8, -8)]
+    print("R07_EXPIRY", mode or "ordinary", "reclaimed", True, "retryable", body["retryable"])

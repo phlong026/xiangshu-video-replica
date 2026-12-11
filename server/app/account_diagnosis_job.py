@@ -1501,9 +1501,13 @@ def recover_tasks(
     if include_local_reference:
         owners.extend(("fixed", "versioned"))
     eligible = f"""
-        SELECT j.*, calls.has_uncertain_call
+        SELECT j.*, calls.has_uncertain_call,
+            CASE WHEN ({_REFERENCE_OWNER})='' THEN j.report_snapshot_id IS NOT NULL
+                ELSE basic.id IS NOT NULL END AS has_delivered_report
         FROM account_diagnosis_jobs j
         LEFT JOIN account_diagnosis_job_phases p ON p.task_id=j.id AND p.position=%s
+        LEFT JOIN account_diagnosis_job_reports basic ON basic.id=j.report_snapshot_id
+            AND basic.source_task_id=j.id AND basic.version=1 AND basic.kind='basic'
         CROSS JOIN LATERAL (SELECT EXISTS (
             SELECT 1 FROM account_diagnosis_job_calls c
             WHERE c.task_id=j.id AND c.status IN ('started','uncertain')
@@ -1515,10 +1519,7 @@ def recover_tasks(
           ELSE
               (j.lease_until IS NULL OR j.lease_until<=clock_timestamp())
               AND (j.deadline<=clock_timestamp() OR j.attempts >= %s)
-              AND NOT calls.has_uncertain_call
-              AND EXISTS (SELECT 1 FROM account_diagnosis_job_reports r
-                  WHERE r.id=j.report_snapshot_id AND r.source_task_id=j.id
-                    AND r.version=1 AND r.kind='basic')
+              AND (calls.has_uncertain_call OR basic.id IS NOT NULL)
           END
     """
     params = (_REFERENCE_PHASE, owners, _MAX_CLAIMS, _MAX_CLAIMS)
@@ -1536,10 +1537,11 @@ def recover_tasks(
     ).fetchall()
     for job in rows:
         uncertain = bool(job["has_uncertain_call"])
+        # 私有同行检查点只供恢复和对账，客户继续读取已发布的基础快照。
         _close_job(
             conn,
             job=job,
-            status="PARTIAL" if job["report_snapshot_id"] else "FAILED",
+            status="PARTIAL" if job["has_delivered_report"] else "FAILED",
             error_code=(
                 "ACCOUNT_DIAGNOSIS_EXTERNAL_UNCERTAIN"
                 if uncertain
