@@ -2171,3 +2171,165 @@ def test_fixed_physical_attempts_and_task_budget(
         assert sum(row[2].get("physicalRequests", 0) for row in receipts) == 7
         assert phase["spend"]["physical_requests"] == 7
         assert phase["spend"]["attempted"] == 5
+
+
+@pytest.mark.parametrize("mode", ("initial", "resume", "busy", "budget", "stale"))
+def test_r07_default_asr_real_transport_budget_and_recovery(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, mode
+):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    from app import account_diagnosis_job as job
+    from app import external_calls
+    from app.account_diagnosis_media_analysis import inline_media_asr
+    from app.asr import AsrConfiguration, DashScopeFunAsr
+
+    monkeypatch.setattr(external_calls, "record_external_call", lambda **_: None)
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            assert b"input_audio" in body
+            requests.append("flash")
+            payload = json.dumps({"output": {"text": "合成原片的短语"}}).encode()
+            self.send_response(503 if mode == "busy" else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        actors = diagnosis_principals
+        worker, (_, _, _, _, _) = fixed_r07_fixture(
+            client, actors, monkeypatch, storage, videos, tmp_path
+        )
+        config = AsrConfiguration(
+            base_url=f"http://127.0.0.1:{server.server_port}",
+            api_key="synthetic",
+            model="fake-model",
+            flash_model="fake-flash",
+            flash_threshold_sec=300,
+            poll_interval_sec=0,
+            poll_max_attempts=2,
+        )
+        transcribe = inline_media_asr(DashScopeFunAsr(config))
+        collect = worker.collect
+        task_id = ""
+
+        def with_default_asr(scope, actor_id, as_of):
+            inputs = collect(scope, actor_id, as_of)
+
+            def invoke(audio, seconds):
+                if mode == "stale":
+                    with psycopg.connect(route_state) as raw:
+                        raw.execute(
+                            "UPDATE account_diagnosis_jobs "
+                            "SET lease_until=now()-interval '1 second' WHERE id=%s",
+                            (task_id,),
+                        )
+                return transcribe(audio, seconds)
+
+            return replace(inputs, reference_transcribe=invoke)
+
+        worker = replace(worker, collect=with_default_asr)
+        submitted = _submit(client, actors.sub_headers, f"default-asr-{mode}")
+        assert submitted.status_code == 202
+        task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+        begin = paired.begin_external_operation
+
+        def begin_with_budget(conn, *, lease, phase, sample_key):
+            if mode == "budget" and phase == "reference_analysis" and sample_key.startswith("asr:"):
+                used = conn.execute(
+                    "SELECT count(*) FROM account_diagnosis_job_calls WHERE task_id=%s", (task_id,)
+                ).fetchone()[0]
+                monkeypatch.setattr(job, "_MAX_EXTERNAL_OPERATIONS", used)
+            return begin(conn, lease=lease, phase=phase, sample_key=sample_key)
+
+        monkeypatch.setattr(paired, "begin_external_operation", begin_with_budget)
+
+        def interrupt(*_args):
+            raise RuntimeError("合成任务在已提交同行检查点后等待恢复")
+
+        with monkeypatch.context() as fault:
+            if mode == "resume":
+                fault.setattr(paired, "_finish_reference_delivery", interrupt)
+            assert (
+                generation_worker.run_pg_worker_once(
+                    worker_id="default-asr-test",
+                    storage=storage,
+                    max_tasks=1,
+                    diagnosis_analysis=worker,
+                )
+                == 1
+            )
+        path = f"{V2}/reports/{report_id}"
+        if mode in {"resume", "stale"}:
+            assert client.get(path, headers=actors.sub_headers).json()["snapshotVersion"] == 1
+            with psycopg.connect(route_state) as raw:
+                raw.execute(
+                    "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                    "WHERE id=%s",
+                    (task_id,),
+                )
+            if mode == "resume":
+                assert (
+                    generation_worker.run_pg_worker_once(
+                        worker_id="default-asr-resume",
+                        storage=storage,
+                        max_tasks=1,
+                        diagnosis_analysis=ReferenceResume("fixed"),
+                    )
+                    == 1
+                )
+            else:
+                # 未确认收据阻止重领，正常对账扫描负责关闭并释放预留。
+                assert (
+                    generation_worker.run_pg_worker_once(
+                        worker_id="default-asr-no-replay",
+                        storage=storage,
+                        max_tasks=1,
+                        diagnosis_analysis=worker,
+                    )
+                    == 0
+                )
+                assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+                monkeypatch.setattr(generation_worker, "_reconcile_due", lambda: True)
+                generation_worker.run_pg_worker_once(
+                    worker_id="default-asr-reconcile",
+                    storage=storage,
+                    max_tasks=1,
+                    diagnosis_analysis=worker,
+                )
+        task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+        assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+        effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+        assert effects.wallet == (100, 0)
+        assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+        assert len(requests) == (0 if mode in {"budget", "stale"} else 1)
+        with psycopg.connect(route_state) as raw:
+            rows = raw.execute(
+                "SELECT status,result_json FROM account_diagnosis_job_calls "
+                "WHERE task_id=%s AND phase_position=%s AND sample_key LIKE 'asr:%%'",
+                (task_id, PHASES.index("reference_analysis")),
+            ).fetchall()
+        if mode in {"initial", "resume"}:
+            assert rows == [("succeeded", {"physicalRequests": 1})]
+            assert client.get(path, headers=actors.sub_headers).json()["snapshotVersion"] == 2
+        elif mode == "busy":
+            assert rows == [("uncertain", None)]
+        elif mode == "budget":
+            assert not rows
+        else:
+            assert rows == [("uncertain", None)]
+    finally:
+        server.shutdown()
+        thread.join(timeout=10)
+        server.server_close()
