@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   deleteTrainingMaterial,
+  fetchTrainingMaterialCoverUrls,
   fetchTrainingMaterialDirectLink,
   listTrainingMaterials,
   type TrainingMaterialItem,
@@ -22,6 +23,8 @@ import { formatDateTime } from "./ui/vocabulary";
  * 这里是唯一上传口：视频 / 音频 / 图片 / 文档四组白名单格式，标签必填
  * （1-5 个，驱动客户侧的分类筛选），支持格式分组与标签筛选，可复制分享用
  * 直链（30 分钟时效）。kind 由文件类型推导，上传侧不提供手填，避免栏目错位。
+ * 上传时服务端自动生成封面（视频抽帧/图片复用原文件）；客户侧下载已下线
+ * （2026-12-11），只保留在线预览。
  */
 const PAGE_SIZE = 20;
 
@@ -69,6 +72,9 @@ export function TrainingMaterialsPage({
   const [pendingDelete, setPendingDelete] =
     useState<TrainingMaterialItem | null>(null);
   const [saving, setSaving] = useState(false);
+  // 自动封面直链（30 分钟防盗链）：按当前页批量签发，供运营核对生成结果。
+  const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
+  const coverRequestInFlight = useRef(false);
 
   const load = useCallback(async () => {
     try {
@@ -94,6 +100,26 @@ export function TrainingMaterialsPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  // 当前页带封面的素材批量签发直链；失败静默（封面区回退类型占位）。
+  useEffect(() => {
+    if (loading || coverRequestInFlight.current) return;
+    const needed = items.filter(
+      (item) => item.has_cover && !coverUrls[item.id],
+    );
+    if (needed.length === 0) return;
+    coverRequestInFlight.current = true;
+    fetchTrainingMaterialCoverUrls(needed.map((item) => item.id))
+      .then((urls) => {
+        setCoverUrls((current) => ({ ...current, ...urls }));
+      })
+      .catch(() => {
+        // 签发失败不打断管理列表：封面区保持占位，刷新重试。
+      })
+      .finally(() => {
+        coverRequestInFlight.current = false;
+      });
+  }, [items, coverUrls, loading]);
 
   function openEdit(item: TrainingMaterialItem) {
     setEditing({
@@ -217,8 +243,9 @@ export function TrainingMaterialsPage({
           <header className="admin-training-toolbar">
             <p className="admin-hint">
               工作台「素材库」页面展示本库内容：这里统一上传培训视频、音频、
-              图片与文档，客户只能浏览与下载。数字越大排在越前（同序按新→旧）；
-              标签必填，客户按标签筛选内容。
+              图片与文档，客户只能在线预览（下载已下线）；上传时自动生成封面
+              （视频抽帧/图片复用原文件），无封面的行会以类型图标展示。数字越大
+              排在越前（同序按新→旧）；标签必填，客户按标签筛选内容。
             </p>
             <div className="admin-training-toolbar__row">
               <div
@@ -305,12 +332,16 @@ export function TrainingMaterialsPage({
               key={item.id}
             >
               <div className="admin-training-card__cover" data-kind={item.kind}>
-                <span
-                  aria-hidden="true"
-                  className="admin-training-card__cover-mark"
-                >
-                  {item.kind_label}
-                </span>
+                {coverUrls[item.id] ? (
+                  <img alt="" loading="lazy" src={coverUrls[item.id]} />
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="admin-training-card__cover-mark"
+                  >
+                    {item.kind_label}
+                  </span>
+                )}
               </div>
               <div className="admin-training-card__body">
                 <strong>{item.title}</strong>
@@ -333,7 +364,10 @@ export function TrainingMaterialsPage({
                   <StatusBadge tone={item.visible ? "good" : "neutral"}>
                     {item.visible ? "上架" : "已下架"}
                   </StatusBadge>
-                  <small>{item.download_count} 次下载链接签发</small>
+                  <StatusBadge tone={item.has_cover ? "good" : "neutral"}>
+                    {item.has_cover ? "已生成封面" : "无封面"}
+                  </StatusBadge>
+                  <small>历史签发下载链接 {item.download_count} 次</small>
                 </span>
               </div>
               {readOnly ? null : (

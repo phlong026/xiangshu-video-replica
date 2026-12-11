@@ -2,8 +2,10 @@
 
 覆盖：管理端 multipart 上传（四组白名单/超限/写契约/标签必填/幂等重放/
 审计员只读）、部分更新（含 tags）与软删、客户只读列表的可见性/类型与标签
-筛选/标签面/分页、防盗链直链签发与下载计数、管理端 direct-link 不计数、
-上传提交时的配置指纹复核（换配置拒绝入库）、CHECK 放宽迁移的带行回滚。
+筛选/标签面/分页、防盗链直链签发（下载功能已下线：purpose=download 显式
+422 且计数不再递增）、上传自动封面（视频抽帧成功入库/失败降级/图片复用
+原文件）与客户+管理端批量封面签发、管理端 direct-link 不计数、上传提交时
+的配置指纹复核（换配置拒绝入库）、CHECK 放宽迁移的带行回滚。
 存储全部走 FakeTrainingCosStorage（离线替身），不触网。
 """
 
@@ -725,11 +727,17 @@ def test_customer_listing_tag_filter_facet_and_direct_link(
         == 422
     )
 
-    # 直链签发：防盗链签名 URL + 到期时间；下载计数自增。
+    # 直链签发：防盗链签名 URL + 到期时间；下载功能已下线（2026-12-11），
+    # purpose=preview 正常签发且不再递增计数，purpose=download 显式 422。
     before_page = client.get("/api/control/training-materials", headers=headers).json()
     before = {item["title"]: item["download_count"] for item in before_page["items"]}
     address = f"/api/training-materials/{video_id}/download-url"
-    assert client.post(address, params={"purpose": "preview"}, headers=auth).status_code == 200
+    preview = client.post(address, params={"purpose": "preview"}, headers=auth)
+    assert preview.status_code == 200, preview.text
+    assert "x-storage-provider=cos" in preview.json()["url"]
+    assert int(preview.json()["expires_at"]) > int(time.time())
+    assert len(storage.signed_keys) == 1
+    assert all(key.startswith("private/training-materials/") for key in storage.signed_keys)
 
     def signing_failed(key: str, *, expires_in, can_read: bool):
         raise RuntimeError("offline signing fixture")
@@ -738,16 +746,16 @@ def test_customer_listing_tag_filter_facet_and_direct_link(
         patch.setattr(storage, "create_download_intent", signing_failed)
         assert client.post(address, headers=auth).status_code == 503
 
-    download = client.post(f"/api/training-materials/{video_id}/download-url", headers=auth)
-    assert download.status_code == 200, download.text
-    body = download.json()
-    assert "x-storage-provider=cos" in body["url"]
-    assert int(body["expires_at"]) > int(time.time())
-    assert len(storage.signed_keys) == 2
-    assert all(key.startswith("private/training-materials/") for key in storage.signed_keys)
+    download = client.post(
+        f"/api/training-materials/{video_id}/download-url",
+        params={"purpose": "download"},
+        headers=auth,
+    )
+    assert download.status_code == 422, download.text
+    assert download.json()["detail"]["code"] == "TRAINING_MATERIAL_PURPOSE_UNSUPPORTED"
     after = client.get("/api/control/training-materials", headers=headers).json()
     after_counts = {item["title"]: item["download_count"] for item in after["items"]}
-    assert after_counts["封面视频"] == before["封面视频"] + 1
+    assert after_counts["封面视频"] == before["封面视频"]
 
     # 管理端 direct-link：可签（AdminReader 权限）、不递增计数。
     direct = client.get(f"/api/control/training-materials/{video_id}/direct-link", headers=headers)
@@ -820,6 +828,114 @@ def test_customer_listing_tag_filter_facet_and_direct_link(
         headers=write_headers,
     )
     assert legacy_delete.status_code == 404
+
+
+def test_upload_generates_cover_and_batch_signs_cover_urls(
+    client: TestClient,
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """视频上传自动抽帧生成封面；客户/管理端按页批量签发封面直链。"""
+    from app import training_material_routes
+
+    def fake_extract(source: Path, target: Path) -> bool:
+        target.write_bytes(b"\xff\xd8-fake-jpeg")
+        return True
+
+    monkeypatch.setattr(training_material_routes, "extract_video_cover", fake_extract)
+    storage = app_under_test[1]
+    headers = _admin_session(client)
+    video_id = _upload_material(client, headers, title="封面视频").json()["id"]
+    cover_keys = [key for key in storage.uploaded_keys if key.endswith("/cover.jpg")]
+    assert cover_keys == [f"training-materials/{video_id}/cover.jpg"]
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        row = conn.execute(
+            "SELECT cover_uri FROM training_materials WHERE id = %s", (video_id,)
+        ).fetchone()
+        assert row[0] == f"cos://training-test/private/training-materials/{video_id}/cover.jpg"
+
+    token = _customer_token(client)
+    auth = {"Authorization": f"Bearer {token}"}
+    listing = client.get("/api/training-materials", headers=auth).json()
+    target = next(item for item in listing["items"] if item["id"] == video_id)
+    assert target["has_cover"] is True
+
+    # 客户批量签发：带封面的签出直链；无封面/未知 id 静默跳过。
+    signed = client.post(
+        "/api/training-materials/cover-urls",
+        json={"ids": [video_id, "tm-missing", "tm-unknown"]},
+        headers=auth,
+    )
+    assert signed.status_code == 200, signed.text
+    urls = signed.json()["urls"]
+    assert list(urls) == [video_id]
+    assert "x-storage-provider=cos" in urls[video_id]
+
+    # 图片素材复用原文件做封面（不额外上传对象）。
+    image_id = _upload_material(
+        client,
+        headers,
+        filename="讲义图.png",
+        content=PNG_BYTES,
+        content_type="image/png",
+        title="讲义图",
+        tags='["配图"]',
+    ).json()["id"]
+    assert [key for key in storage.uploaded_keys if key.endswith("/cover.jpg")] == [
+        f"training-materials/{video_id}/cover.jpg"
+    ]
+    image_urls = client.post(
+        "/api/training-materials/cover-urls",
+        json={"ids": [image_id]},
+        headers=auth,
+    ).json()["urls"]
+    assert list(image_urls) == [image_id]
+
+    # 未登录拒绝；管理端签发不限上下架。
+    assert (
+        client.post("/api/training-materials/cover-urls", json={"ids": [video_id]}).status_code
+        == 401
+    )
+    admin_signed = client.post(
+        "/api/control/training-materials/cover-urls",
+        json={"ids": [video_id, image_id]},
+        headers=headers,
+    )
+    assert admin_signed.status_code == 200, admin_signed.text
+    assert set(admin_signed.json()["urls"]) == {video_id, image_id}
+
+
+def test_upload_cover_extraction_failure_degrades_without_blocking(
+    client: TestClient,
+    app_under_test: tuple[FastAPI, FakeTrainingCosStorage, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """抽帧失败/ffmpeg 缺失：上传成功但保持无封面，批量签发跳过。"""
+    from app import training_material_routes
+
+    monkeypatch.setattr(
+        training_material_routes, "extract_video_cover", lambda _source, _target: False
+    )
+    storage = app_under_test[1]
+    headers = _admin_session(client)
+    video_id = _upload_material(client, headers, title="降级视频").json()["id"]
+    assert [key for key in storage.uploaded_keys if key.endswith("/cover.jpg")] == []
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        row = conn.execute(
+            "SELECT cover_uri FROM training_materials WHERE id = %s", (video_id,)
+        ).fetchone()
+        assert row[0] is None
+    token = _customer_token(client)
+    auth = {"Authorization": f"Bearer {token}"}
+    listing = client.get("/api/training-materials", headers=auth).json()
+    target = next(item for item in listing["items"] if item["id"] == video_id)
+    assert target["has_cover"] is False
+    signed = client.post(
+        "/api/training-materials/cover-urls",
+        json={"ids": [video_id]},
+        headers=auth,
+    ).json()["urls"]
+    assert signed == {}
 
 
 def test_update_soft_delete_blocks_resign(

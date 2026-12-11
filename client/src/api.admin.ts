@@ -1751,6 +1751,8 @@ export interface TrainingMaterialItem {
   sort_order: number;
   visible: boolean;
   download_count: number;
+  /** 上传时已生成自动封面；无封面行在列表卡上回退类型占位。 */
+  has_cover: boolean;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -1869,6 +1871,30 @@ export async function fetchTrainingMaterialDirectLink(
     `/api/control/training-materials/${encodeURIComponent(materialId)}/direct-link`,
     "获取直链失败",
   );
+}
+
+/** 管理端批量封面直链（30 分钟时效）：核对上传素材的自动封面生成结果。
+ *
+ * 只读签发不走 adminWrite 的写契约信封，但管理端 POST 仍必须显式携带
+ * CSRF（历史事故：裸 POST 被 CSRF 中间件拒为「请重新登录」）。
+ */
+export async function fetchTrainingMaterialCoverUrls(
+  materialIds: string[],
+): Promise<Record<string, string>> {
+  if (materialIds.length === 0) return {};
+  const response = await requestControl(
+    "/api/control/training-materials/cover-urls",
+    {
+      method: "POST",
+      headers: { [CSRF_HEADER]: requireCsrfToken() },
+      body: JSON.stringify({ ids: materialIds }),
+    },
+  );
+  if (!response.ok) {
+    throw await parseActivationError(response, "获取封面地址失败");
+  }
+  const result = (await response.json()) as { urls?: Record<string, string> };
+  return result.urls ?? {};
 }
 
 // 浏览器上传要覆盖慢速办公网络以及服务端接收完文件后转存 COS 的时间。
