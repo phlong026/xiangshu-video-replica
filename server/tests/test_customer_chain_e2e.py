@@ -753,6 +753,17 @@ def test_customer_source_opening_compiles_and_reserves_once(
     )
     assert replay.status_code == 200 and replay.json()["id"] == batch.json()["id"]
     with psycopg.connect(chain_dsn) as conn:
+        provenance = conn.execute(
+            "SELECT payload_json::jsonb ->> 'first_frame_candidates_version_id', "
+            "payload_json::jsonb ->> 'first_frame_selection_version_id', "
+            "payload_json::jsonb ->> 'source_frame_selection_version_id' "
+            "FROM versions WHERE id=%s AND project_id=%s",
+            (prompt_id, project_id),
+        ).fetchone()
+        assert provenance == ("ff-candidates-1", "ff-selection-1", "opening-source-selection")
+        assert conn.execute(
+            "SELECT count(*) FROM first_frame_tasks WHERE project_id=%s", (project_id,)
+        ).fetchone() == (0,)
         ledger = conn.execute(
             "SELECT type,available_delta,reserved_delta FROM wallet_transactions "
             "WHERE task_id=(SELECT id FROM generation_tasks WHERE batch_id=%s)",
