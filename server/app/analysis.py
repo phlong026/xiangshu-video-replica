@@ -2760,6 +2760,7 @@ def find_latest_analysis_task(
     *,
     project_id: str,
     asset_id: str,
+    for_update: bool = False,
 ) -> BusinessRow | None:
     row = conn.execute(
         """
@@ -2767,7 +2768,8 @@ def find_latest_analysis_task(
         WHERE project_id = %s AND asset_id = %s
         ORDER BY created_at DESC, id DESC
         LIMIT 1
-        """,
+        """
+        + (" FOR UPDATE" if for_update else ""),
         (project_id, asset_id),
     ).fetchone()
     return None if row is None else cast(BusinessRow, row)

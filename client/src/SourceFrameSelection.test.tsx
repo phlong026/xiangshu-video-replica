@@ -75,8 +75,16 @@ const sourceFrameTask = {
 describe("SourceFrameSelection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(getLatestProjectSourceFrames).mockResolvedValue(
-      candidatesVersion,
+    vi.mocked(getLatestProjectSourceFrames).mockImplementation(
+      async (projectId) =>
+        projectId === "project-2"
+          ? {
+              ...candidatesVersion,
+              id: "source-candidates-2",
+              project_id: projectId,
+              asset_id: "reference-2",
+            }
+          : candidatesVersion,
     );
     vi.mocked(getLatestProjectSourceFrameSelection).mockResolvedValue({
       version: null,
@@ -113,6 +121,142 @@ describe("SourceFrameSelection", () => {
       status: "SUCCEEDED",
       result_version_id: candidatesVersion.id,
     });
+  });
+
+  it.each([false, true])(
+    "普通 B 入口只展示与确认 B（有候选=%s）",
+    async (hasB) => {
+      const a = {
+        ...candidatesVersion,
+        payload: {
+          ...candidatesVersion.payload,
+          source_asset_id: "reference-1",
+        },
+      };
+      const b = {
+        ...a,
+        id: "candidates-b",
+        asset_id: "reference-b",
+        payload: {
+          ...a.payload,
+          source_asset_id: "reference-b",
+          candidates: [
+            { asset_id: "source-b", timestamp_seconds: 0, score: 1 },
+          ],
+        },
+      };
+      vi.mocked(getLatestProjectSourceFrames).mockResolvedValue(hasB ? b : a);
+      vi.mocked(extractSourceFrames).mockImplementation(
+        () => new Promise(() => {}),
+      );
+      render(
+        <SourceFrameSelection
+          projectId="project-1"
+          referenceAssetId="reference-b"
+        />,
+      );
+      await waitFor(() =>
+        expect(getLatestProjectSourceFrames).toHaveBeenCalledWith("project-1"),
+      );
+      expect(getAssetDownloadUrl).not.toHaveBeenCalledWith("source-1");
+      if (hasB) {
+        const confirm = await screen.findByRole("button", {
+          name: "使用这张画面",
+        });
+        await waitFor(() => expect(confirm).toBeEnabled());
+        fireEvent.click(confirm);
+        expect(confirmSourceFrame).toHaveBeenCalledExactlyOnceWith(
+          "project-1",
+          "source-b",
+          null,
+        );
+        expect(extractSourceFrames).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() =>
+          expect(extractSourceFrames).toHaveBeenCalledExactlyOnceWith(
+            "project-1",
+            "reference-b",
+            expect.any(Array),
+          ),
+        );
+        expect(
+          screen.queryByRole("button", { name: "使用这张画面" }),
+        ).toBeNull();
+        expect(confirmSourceFrame).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("同项目只确认当前作用域的候选，丢弃另一个素材迟到的读取", async () => {
+    let receiveOld: (value: typeof candidatesVersion) => void = () => {};
+    const a = {
+      ...candidatesVersion,
+      payload: { ...candidatesVersion.payload, source_asset_id: "reference-1" },
+    };
+    const b = {
+      ...a,
+      id: "source-candidates-b",
+      asset_id: "reference-b",
+      payload: {
+        ...a.payload,
+        source_asset_id: "reference-b",
+        candidates: [{ asset_id: "source-b", timestamp_seconds: 0, score: 1 }],
+      },
+    };
+    vi.mocked(getLatestProjectSourceFrames)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            receiveOld = resolve;
+          }),
+      )
+      .mockResolvedValue(a);
+    const selected = {
+      ...a,
+      id: "selected-a",
+      kind: "source_frame_selection",
+      asset_id: "source-1",
+      payload: {
+        source_frame_asset_id: "source-1",
+        source_frame_candidates_version_id: a.id,
+      },
+    };
+    vi.mocked(confirmSourceFrame).mockResolvedValue(selected);
+    const onSelectionChange = vi.fn();
+    const view = render(
+      <SourceFrameSelection
+        projectId="project-1"
+        referenceAssetId="reference-b"
+        confirmedSourceOnly
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    view.rerender(
+      <SourceFrameSelection
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        confirmedSourceOnly
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const confirm = await screen.findByRole("button", { name: "使用这张画面" });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await act(() => receiveOld(b));
+    expect(getAssetDownloadUrl).not.toHaveBeenCalledWith("source-b");
+    expect(extractSourceFrames).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    expect(confirmSourceFrame).toHaveBeenCalledWith(
+      "project-1",
+      "source-1",
+      null,
+      {
+        sourceAssetId: "reference-1",
+        candidatesVersionId: a.id,
+      },
+    );
+    await waitFor(() =>
+      expect(onSelectionChange).toHaveBeenCalledWith(selected),
+    );
   });
 
   it("recommends the best candidate but requires the user to confirm it", async () => {

@@ -67,6 +67,7 @@ from app.generation import (
     preview_prompt_text,
     provider_result_url_expired,
     provider_result_url_needs_refresh,
+    read_scoped_replica_prompt,
     regenerate_generation_batch,
     regenerate_generation_task,
     release_generation_result_archive_claim,
@@ -562,7 +563,24 @@ def read_latest_project_prompt(
     project_id: str,
     conn: ReadDatabase,
     actor: ShortAuthUser,
+    analysis_id: str | None = None,
+    shot_card_version_id: str | None = None,
+    first_frame_selection_version_id: str | None = None,
 ) -> VersionState:
+    if any(
+        value is not None
+        for value in (analysis_id, shot_card_version_id, first_frame_selection_version_id)
+    ):
+        if not analysis_id or not shot_card_version_id or not first_frame_selection_version_id:
+            raise HTTPException(status_code=422, detail={"code": "REPLICA_PROMPT_SCOPE_REQUIRED"})
+        return read_scoped_replica_prompt(
+            conn,
+            project_id=project_id,
+            actor=actor,
+            analysis_id=analysis_id,
+            shot_card_id=shot_card_version_id,
+            first_frame_selection_id=first_frame_selection_version_id,
+        )
     return version_state(
         conn,
         project_id=project_id,

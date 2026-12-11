@@ -4247,6 +4247,30 @@ describe("startVideoAnalysis", () => {
     );
   });
 
+  it("sends a confirmed diagnosis draft through the existing analysis endpoint", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "analysis-1" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await startVideoAnalysis(
+      "project-1",
+      "asset-1",
+      undefined,
+      false,
+      "draft-1",
+    );
+
+    const [url, request] = fetchMock.mock.calls[0];
+    expect(url).toBe(
+      "http://127.0.0.1:8000/api/projects/project-1/analysis-tasks",
+    );
+    expect((request.headers as Headers).get("Idempotency-Key")).toBe(
+      "diagnosis-creation:draft-1",
+    );
+  });
+
   it("shares one analysis task poller across concurrent recovery callers", async () => {
     vi.useFakeTimers();
     const pending = { id: "analysis-task-shared", status: "RUNNING" };

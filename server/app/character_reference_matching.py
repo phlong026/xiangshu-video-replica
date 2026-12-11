@@ -28,9 +28,10 @@ from app.character_policy import identity_values_are_current
 from app.db_portable import BusinessConnection, BusinessRow
 from app.permissions import require_not_auditor, require_project_access
 from app.source_frames import (
-    SOURCE_FRAME_CANDIDATES_KIND,
-    SOURCE_FRAME_SELECTION_KIND,
-    latest_version,
+    current_project_reference_asset_id,
+    latest_scoped_source_selection,
+    ordinary_source_frame_versions,
+    require_source_video_access,
 )
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,7 @@ def create_character_reference_selection(
     expected_source_frame_version_id: str,
     expected_character_version_id: str,
     selected_asset_ids: list[str] | None,
+    source_asset_id: str | None = None,
 ) -> CharacterReferenceSelection:
     require_not_auditor(
         conn,
@@ -130,10 +132,13 @@ def create_character_reference_selection(
     )
 
     try:
+        if source_asset_id is not None:
+            require_source_video_access(conn, actor, project_id, source_asset_id)
         inputs = load_reference_selection_inputs(
             conn,
             project_id=project_id,
             requested_asset_ids=selected_asset_ids,
+            source_asset_id=source_asset_id,
         )
         if (
             inputs.source_frame_version_id != expected_source_frame_version_id
@@ -144,7 +149,15 @@ def create_character_reference_selection(
                 "CHARACTER_REFERENCE_INPUT_BINDING_STALE",
                 "源画面或角色版本已变化，请重新查看并确认人物参考图。",
             )
-        latest = latest_character_reference_selection_row(conn, project_id=project_id)
+        latest = latest_character_reference_selection_row(
+            conn,
+            project_id=project_id,
+            source_frame_version_id=(
+                expected_source_frame_version_id
+                if source_asset_id or current_project_reference_asset_id(conn, project_id)
+                else None
+            ),
+        )
         if latest is not None and selection_row_matches(latest, inputs):
             conn.commit()
             return character_reference_selection_from_row(latest)
@@ -242,8 +255,17 @@ def current_character_reference_selection_for_generation(
     source_frame_version_id: str,
     expected_selection_id: str | None = None,
     require_usable_character: bool = True,
+    scoped: bool = False,
 ) -> CharacterReferenceSelection | None:
-    row = latest_character_reference_selection_row(conn, project_id=project_id)
+    row = latest_character_reference_selection_row(
+        conn,
+        project_id=project_id,
+        source_frame_version_id=(
+            source_frame_version_id
+            if scoped or current_project_reference_asset_id(conn, project_id)
+            else None
+        ),
+    )
     if row is None:
         if expected_selection_id is None:
             return None
@@ -306,8 +328,15 @@ def load_reference_selection_inputs(
     *,
     project_id: str,
     requested_asset_ids: list[str] | None,
+    source_asset_id: str | None = None,
 ) -> ReferenceSelectionInputs:
-    source_selection = current_source_selection(conn, project_id=project_id)
+    if source_asset_id is None:
+        source_selection = current_source_selection(conn, project_id=project_id)
+    else:
+        row = latest_scoped_source_selection(conn, project_id, source_asset_id)
+        if row is None:
+            raise reference_error(409, "SOURCE_FRAME_SELECTION_REQUIRED", "请先确认源画面。")
+        source_selection = decode_object(row["payload_json"]) | {"id": str(row["id"])}
     source_features = parse_source_frame_features(source_selection)
     main_character = current_main_character_binding(conn, project_id=project_id)
     character_version_id = str(main_character["character_version_id"])
@@ -407,8 +436,7 @@ def current_source_selection(
     *,
     project_id: str,
 ) -> dict[str, object]:
-    selection = latest_version(conn, project_id, SOURCE_FRAME_SELECTION_KIND)
-    candidates = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
+    candidates, selection = ordinary_source_frame_versions(conn, project_id)
     if selection is None or candidates is None:
         raise reference_error(
             409,
@@ -641,15 +669,20 @@ def latest_character_reference_selection_row(
     conn: BusinessConnection,
     *,
     project_id: str,
+    source_frame_version_id: str | None = None,
 ) -> BusinessRow | None:
+    scope = "" if source_frame_version_id is None else "AND source_frame_version_id = %s"
+    params = (
+        (project_id,) if source_frame_version_id is None else (project_id, source_frame_version_id)
+    )
     row = conn.execute(
-        """
+        f"""
         SELECT * FROM character_reference_selections
-        WHERE project_id = %s
+        WHERE project_id = %s {scope}
         ORDER BY selected_at DESC, id DESC
         LIMIT 1
         """,
-        (project_id,),
+        params,
     ).fetchone()
     return None if row is None else cast(BusinessRow, row)
 

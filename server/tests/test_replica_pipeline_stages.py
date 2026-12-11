@@ -1578,7 +1578,22 @@ def test_fractional_timeline_compiles_quotes_and_queues_same_duration(
             payload=payload,
         )
 
-    source = version("source_frame_selection", {"timestamp_seconds": 0})
+    source_candidates = insert_version(
+        biz,
+        project_id=project_id,
+        asset_id=source_id,
+        kind="source_frame_candidates",
+        created_by_user_id=user_id,
+        payload={"source_asset_id": source_id, "candidates": [{"asset_id": frame_id}]},
+    )
+    source = version(
+        "source_frame_selection",
+        {
+            "source_frame_candidates_version_id": source_candidates["id"],
+            "source_frame_asset_id": frame_id,
+            "timestamp_seconds": 0,
+        },
+    )
     candidates = version(
         "first_frame_candidates",
         {

@@ -20,6 +20,7 @@ class SelectCharacterReferencesRequest(BaseModel):
 
     source_frame_selection_version_id: str = Field(min_length=1)
     character_version_id: str = Field(min_length=1)
+    source_asset_id: str | None = Field(default=None, min_length=1)
     selected_asset_ids: list[str] | None = Field(default=None, min_length=1, max_length=4)
 
 
@@ -57,6 +58,7 @@ def select_character_references(
             expected_source_frame_version_id=request.source_frame_selection_version_id,
             expected_character_version_id=request.character_version_id,
             selected_asset_ids=request.selected_asset_ids,
+            source_asset_id=request.source_asset_id,
         )
 
 

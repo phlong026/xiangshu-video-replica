@@ -9,6 +9,10 @@ import type {
 } from "../api";
 
 import type { WorkspaceShellProps } from "../workspace-shell";
+import type {
+  DiagnosisCreationIntent,
+  DiagnosisTopicBrief,
+} from "./DiagnosisCreationConfirmation";
 
 export type StudioPage =
   | "workbench"
@@ -322,6 +326,14 @@ export type CopyExtractionOptions = {
   restart?: boolean;
 };
 
+export type DiagnosisReplicaAnalysis = {
+  confirmationDraftId?: string;
+  projectId: string;
+  assetId: string;
+  taskId: string;
+  resultVersionId?: string;
+};
+
 export type StudioDraft = {
   /** 兼容历史音频任务快照；进入创作工作区时统一使用文案驱动。 */
   driverMode?: "text" | "audio";
@@ -356,6 +368,7 @@ export type StudioDraft = {
   sourceDurationSeconds?: number;
   analysisTaskId?: string;
   analysisTaskStatus?: string;
+  diagnosisAnalysis?: DiagnosisReplicaAnalysis;
   projectId?: string;
   selectedShotId: string;
   originalImageId?: string;
@@ -473,6 +486,9 @@ export type StudioState = {
   accountDiagnosisInput?: string;
   /** 诊断报告「一键拆解」直达意图：带上作品链接进工作台自动发起复刻导入。 */
   replicateIntentLink?: string;
+  // 一次性确认上下文只用于当前导航，不跟随云端草稿保存。
+  diagnosisCreationIntent?: DiagnosisCreationIntent;
+  diagnosisTopicBrief?: DiagnosisTopicBrief;
   selectedPersonId?: string;
   savedScripts: StudioScript[];
   favorites: string[];

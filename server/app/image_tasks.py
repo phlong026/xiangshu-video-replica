@@ -337,6 +337,8 @@ def enqueue_first_frame_task(
     shot_card_version_id: str | None = None,
     pricing_snapshot: dict[str, Any] | None = None,
     pipeline_id: str | None = None,
+    analysis_id: str | None = None,
+    source_selection_id: str | None = None,
 ) -> BusinessRow:
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
@@ -367,6 +369,8 @@ def enqueue_first_frame_task(
         request_parameters["aspect_ratio"] = aspect_ratio
     if shot_card_version_id is not None:
         request_parameters["shot_card_version_id"] = shot_card_version_id
+    if analysis_id is not None:
+        request_parameters["analysis_id"] = analysis_id
     if pipeline_id is not None:
         request_parameters["pipeline_id"] = pipeline_id
     replay = conn.execute(
@@ -375,6 +379,13 @@ def enqueue_first_frame_task(
     ).fetchone()
     if replay is not None:
         stored_payload = json.loads(str(replay["request_json"]))
+        if stored_payload.get("analysis_id") != analysis_id or (
+            analysis_id is not None
+            and stored_payload.get("source_frame_selection_version_id") != source_selection_id
+        ):
+            raise _task_error(
+                409, "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT", "确认的拆解来源已变化。"
+            )
         stored_parameters = {key: stored_payload.get(key) for key in request_parameters}
         if bool(stored_payload.get("replace_scene", False)) != replace_scene:
             raise _task_error(
@@ -406,6 +417,8 @@ def enqueue_first_frame_task(
         aspect_ratio=aspect_ratio,
         replace_scene=replace_scene,
         shot_card_version_id=shot_card_version_id,
+        analysis_id=analysis_id,
+        expected_source_selection_id=source_selection_id,
     )
     request_payload = {
         **request_parameters,
@@ -1004,6 +1017,10 @@ def prepare_first_frame_task(
                 str | None, payload.get("character_reference_selection_id")
             ),
             shot_card_version_id=cast(str | None, payload.get("shot_card_version_id")),
+            analysis_id=cast(str | None, payload.get("analysis_id")),
+            expected_source_selection_id=cast(
+                str | None, payload.get("source_frame_selection_version_id")
+            ),
         )
     except HTTPException as exc:
         if exc.status_code == 409:
@@ -1031,6 +1048,8 @@ def prepare_first_frame_task(
         current_payload["aspect_ratio"] = payload["aspect_ratio"]
     if payload.get("shot_card_version_id") is not None:
         current_payload["shot_card_version_id"] = payload["shot_card_version_id"]
+    if payload.get("analysis_id") is not None:
+        current_payload["analysis_id"] = payload["analysis_id"]
     if payload.get("pipeline_id") is not None:
         current_payload["pipeline_id"] = payload["pipeline_id"]
     if canonical_request_hash(current_payload) != str(row["request_hash"]):

@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 
+from app.account_diagnosis_contract import (
+    DiagnosisActionCard,
+    DiagnosisEvidence,
+    DiagnosisFinding,
+)
 from app.account_diagnosis_knowledge import (
     KNOWLEDGE_RULES,
     RUBRIC_VERSION,
@@ -18,6 +25,14 @@ from app.account_diagnosis_knowledge import (
     evaluate_content,
 )
 from app.account_diagnosis_profile import Topic
+from app.account_diagnosis_topics import (
+    TopicAction,
+    TopicMaterial,
+    TopicSampleCoverage,
+    TopicSampleHint,
+    TopicWork,
+    build_topics,
+)
 
 
 def ev(source: Source, *, video: str = "own-1") -> ContentEvidence:
@@ -356,3 +371,298 @@ def test_missing_comparison_keeps_only_same_work_context() -> None:
 def test_duplicate_rubric_sample_is_rejected() -> None:
     with pytest.raises(ValueError, match="唯一作品标识"):
         evaluate_content(Dimension.VISUAL, [RubricSample("same"), RubricSample("same")])
+
+
+TOPIC_EVIDENCE_DATE = datetime(2026, 11, 22, 12, tzinfo=UTC)
+
+
+def _topic_action(
+    topic: Topic,
+    action_id: str,
+    *,
+    problem_ref: str = "own-problem",
+    peer_refs: list[str] | None = None,
+) -> TopicAction:
+    rule = KNOWLEDGE_RULES[topic]
+    return TopicAction(
+        card=DiagnosisActionCard(
+            actionId=action_id,
+            priority="P0",
+            problem=DiagnosisFinding(
+                kind="observed", text="证据样本内已观察的问题", evidenceRefs=[problem_ref]
+            ),
+            steps=["核对并试拍"],
+            acceptance="核对试拍记录",
+            referenceEvidenceRefs=peer_refs or [],
+        ),
+        topic=topic,
+        template_id=rule.template_id,
+        template_version=rule.version,
+    )
+
+
+def _topic_evidence(
+    ref: str, account: str, video: str, *, media: bool = False
+) -> DiagnosisEvidence:
+    return DiagnosisEvidence(
+        evidenceId=ref,
+        platform="douyin",
+        canonicalAccountId=account,
+        canonicalVideoId=video,
+        capturedAt=TOPIC_EVIDENCE_DATE,
+        source="media" if media else "authorized",
+        timeMs=1000 if media else None,
+    )
+
+
+def test_topics_cap_at_twelve_and_keep_action_order() -> None:
+    actions = [
+        _topic_action(topic, f"action-{i}", problem_ref=f"own-{i}") for i, topic in enumerate(Topic)
+    ]
+    works = [TopicWork(topic, "own", f"video-{i}", (f"own-{i}",)) for i, topic in enumerate(Topic)]
+    rows = [
+        _topic_evidence("own-problem", "own", "video-problem"),
+        *(_topic_evidence(f"own-{i}", "own", f"video-{i}") for i, _ in enumerate(Topic)),
+    ]
+
+    module = build_topics(account_id="own", actions=actions, works=works, evidence=rows)
+
+    assert module.status == "available"
+    assert module.missingReasons == []
+    assert module.data is not None
+    assert len({topic.topicId for topic in module.data}) == len(module.data) == 12
+    assert len({title for topic in module.data for title in topic.titleCandidates}) == 36
+    for i, topic in enumerate(module.data):
+        assert topic.actionIds == [f"action-{i // 2}"]
+        assert topic.evidenceRefs == [f"own-{i // 2}"]
+        assert topic.rationale.evidenceRefs == topic.evidenceRefs
+        assert topic.rationale.kind == "inferred"
+        assert topic.opening and topic.format and topic.durationSeconds
+        assert all("缺项" in material for material in topic.materials)
+
+
+def test_topics_keep_actual_count_and_do_not_repeat_a_theme_across_cards() -> None:
+    actions = [
+        _topic_action(Topic.BUDGET, "topic-pool", peer_refs=["peer-frame"]),
+        _topic_action(Topic.BUDGET, "cadence"),
+    ]
+    works = [
+        TopicWork(Topic.BUDGET, "own", "own-video", ("own-budget",)),
+        TopicWork(Topic.BUDGET, "peer", "peer-video", ("peer-topic",)),
+    ]
+    rows = [
+        _topic_evidence("own-problem", "own", "own-video"),
+        _topic_evidence("own-budget", "own", "own-video"),
+        _topic_evidence("peer-topic", "peer", "peer-video"),
+        _topic_evidence("peer-frame", "peer", "peer-video", media=True),
+    ]
+
+    module = build_topics(
+        account_id="own",
+        actions=actions,
+        works=works,
+        evidence=rows,
+        authorized_peer_frames={"peer-frame"},
+        authorized_materials=[
+            TopicMaterial("own-budget", Source.PRICE_RECORD, "own-quote"),
+            TopicMaterial("peer-topic", Source.PRICE_RECORD, "peer-quote"),
+        ],
+    )
+
+    assert module.status == "partial"
+    assert module.missingReasons == ["有行动和作品证据支持的不同选题共 2 个，目标 12 个。"]
+    assert module.data is not None
+    for topic in module.data:
+        assert topic.actionIds == ["topic-pool"]
+        assert topic.evidenceRefs == ["own-problem", "own-budget", "peer-topic", "peer-frame"]
+    assert module.data[0].materials == ["已有授权：可核对的预算或报价记录"]
+    assert module.data[1].materials == ["缺项，需 2 份且已有 1 份授权：可核对的预算或报价记录"]
+
+
+@pytest.mark.parametrize("has_primary", [True, False])
+def test_single_baseline_action_can_support_twelve_grounded_topics(has_primary: bool) -> None:
+    # R10 主创作意图只携带一个题材，其他题材必须仍有该行动的作品证据。
+    seed = _topic_action(Topic.BUDGET, "baseline-experiment")
+    works = [TopicWork(topic, "own", f"video-{i}", (f"own-{i}",)) for i, topic in enumerate(Topic)]
+    evidence = [_topic_evidence(f"own-{i}", "own", f"video-{i}") for i, _ in enumerate(Topic)]
+    problem = DiagnosisFinding(
+        kind="observed",
+        text="已取得用于试拍的标题样本",
+        evidenceRefs=[row.evidenceId for row in evidence[:6]],
+    )
+    action = TopicAction(
+        seed.card.model_copy(update={"problem": problem}),
+        seed.topic if has_primary else None,
+        seed.template_id if has_primary else None,
+        seed.template_version if has_primary else None,
+        topic_evidence_refs=(evidence[0].evidenceId,) if has_primary else (),
+        topic_missing_reason=None if has_primary else "R10_TRIGGER_TOPIC_UNVERIFIED",
+    )
+
+    module = build_topics(account_id="own", actions=[action], works=works, evidence=evidence)
+
+    assert module.status == "available"
+    assert module.data is not None
+    assert len(module.data) == 12
+    assert all(topic.actionIds == ["baseline-experiment"] for topic in module.data)
+    assert all("own-6" not in topic.evidenceRefs for topic in module.data)
+
+
+def test_current_primary_topic_requires_the_explicit_same_action_witness() -> None:
+    seed = _topic_action(Topic.BUDGET, "topic-pool", problem_ref="budget")
+    module = build_topics(
+        account_id="own",
+        actions=[
+            TopicAction(
+                seed.card,
+                seed.topic,
+                seed.template_id,
+                seed.template_version,
+                topic_evidence_refs=("outside-trigger",),
+            )
+        ],
+        works=[TopicWork(Topic.BUDGET, "own", "recent", ("budget",))],
+        evidence=[
+            _topic_evidence("budget", "own", "recent"),
+            _topic_evidence("outside-trigger", "own", "old"),
+        ],
+    )
+    assert module.status == "unavailable"
+
+
+def test_topics_drop_revoked_unbound_and_cross_work_sources() -> None:
+    action = _topic_action(Topic.PITFALLS, "topic-pool", peer_refs=["peer-frame", "other-work"])
+    rows = [
+        _topic_evidence("own-problem", "own", "own-video"),
+        _topic_evidence("peer-topic", "peer", "peer-video"),
+        _topic_evidence("peer-frame", "peer", "peer-video", media=True),
+        _topic_evidence("other-work", "peer", "different-video", media=True),
+        _topic_evidence("unbound-frame", "peer", "peer-video", media=True),
+    ]
+    params = {
+        "account_id": "own",
+        "actions": [action],
+        "works": [TopicWork(Topic.PITFALLS, "peer", "peer-video", ("peer-topic",))],
+        "evidence": rows,
+    }
+
+    module = build_topics(**params, authorized_peer_frames={"other-work", "unbound-frame"})
+
+    assert module.status == "unavailable"
+    assert module.data is None
+    assert module.missingReasons == ["有行动和作品证据支持的不同选题共 0 个，目标 12 个。"]
+
+
+def test_topics_require_current_template_and_own_problem_evidence() -> None:
+    action = _topic_action(Topic.PITFALLS, "topic-pool", problem_ref="peer-problem")
+    rows = [
+        _topic_evidence("peer-problem", "peer", "peer-video"),
+        _topic_evidence("own-topic", "own", "own-video"),
+    ]
+    module = build_topics(
+        account_id="own",
+        actions=[action, TopicAction(action.card, Topic.PITFALLS, "villa-pitfalls", "old")],
+        works=[TopicWork(Topic.PITFALLS, "own", "own-video", ("own-topic",))],
+        evidence=rows,
+    )
+
+    assert module.status == "unavailable"
+
+
+def test_topics_drop_primary_template_whose_works_do_not_support_this_action() -> None:
+    action = _topic_action(Topic.RENOVATION, "topic-pool", problem_ref="budget")
+    module = build_topics(
+        account_id="own",
+        actions=[action],
+        works=[
+            TopicWork(Topic.BUDGET, "own", "recent", ("budget",)),
+            TopicWork(Topic.RENOVATION, "own", "old", ("renovation",)),
+        ],
+        evidence=[
+            _topic_evidence("budget", "own", "recent"),
+            _topic_evidence("renovation", "own", "old"),
+        ],
+    )
+    assert [topic.topicId for topic in module.data or []] == ["villa-budget-1", "villa-budget-2"]
+    assert all(topic.evidenceRefs == ["budget"] for topic in module.data or [])
+
+
+def test_budget_brief_keeps_individual_quote_constraint() -> None:
+    module = build_topics(
+        account_id="own",
+        actions=[_topic_action(Topic.BUDGET, "topic-pool", problem_ref="budget")],
+        works=[TopicWork(Topic.BUDGET, "own", "recent", ("budget",))],
+        evidence=[_topic_evidence("budget", "own", "recent")],
+    )
+    assert module.data
+    assert all(KNOWLEDGE_RULES[Topic.BUDGET].risk in topic.rationale.text for topic in module.data)
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+def test_budget_comparison_counts_authorized_originals_not_evidence_aliases(
+    distinct: bool,
+) -> None:
+    module = build_topics(
+        account_id="own",
+        actions=[_topic_action(Topic.BUDGET, "topic-pool", problem_ref="budget")],
+        works=[TopicWork(Topic.BUDGET, "own", "recent", ("budget", "quote-a", "quote-alias", "b"))],
+        evidence=[
+            _topic_evidence(ref, "own", "recent")
+            for ref in ("budget", "quote-a", "quote-alias", "b")
+        ],
+        authorized_materials=[
+            TopicMaterial(ref, Source.PRICE_RECORD, "one-quote")
+            for ref in ("quote-a", "quote-alias", "quote-a")
+        ]
+        + ([TopicMaterial("b", Source.PRICE_RECORD, "second-quote")] if distinct else []),
+    )
+    assert module.data
+    expected = (
+        "已有授权：可核对的预算或报价记录"
+        if distinct
+        else "缺项，需 2 份且已有 1 份授权：可核对的预算或报价记录"
+    )
+    assert module.data[1].materials == [expected]
+
+
+@pytest.mark.parametrize("withheld", [False, True])
+def test_sparse_topics_use_only_the_current_hints_for_this_action(withheld: bool) -> None:
+    seed = _topic_action(Topic.BUDGET, "collect-baseline", problem_ref="own-budget")
+    action = TopicAction(
+        seed.card,
+        None,
+        None,
+        None,
+        sample_hints=(
+            TopicSampleHint(
+                platform="douyin",
+                canonicalAccountId="own",
+                canonicalVideoId="other" if withheld else "recent",
+                evidenceRef="own-budget",
+                topic=Topic.BUDGET,
+                confidence="low",
+            ),
+        ),
+        sample_coverage=TopicSampleCoverage(
+            target=5, actual=1, missingReasons=("R10_OWN_SAMPLE_INSUFFICIENT",)
+        ),
+    )
+    module = build_topics(
+        account_id="own",
+        actions=[action],
+        works=[TopicWork(Topic.RENOVATION, "own", "old", ("unrelated",))],
+        evidence=[
+            _topic_evidence("own-budget", "own", "recent"),
+            _topic_evidence("unrelated", "own", "old"),
+        ],
+    )
+    assert module.status == ("unavailable" if withheld else "partial")
+    assert "目标 12 个" in module.missingReasons[0]
+    if withheld:
+        assert module.data is None
+    else:
+        (topic,) = module.data or []
+        assert topic.actionIds == ["collect-baseline"]
+        assert topic.evidenceRefs == ["own-budget"]
+        assert topic.rationale.confidence == "low"
+        assert "低置信试拍" in topic.rationale.text

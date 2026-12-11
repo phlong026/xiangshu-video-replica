@@ -194,6 +194,8 @@ export function navigateStudioState(
     viralExtractIntent: false,
     // 直达意图是单发的：不在 patch 里就清掉，避免残留旧意图在换页时误触发。
     replicateIntentLink: undefined,
+    diagnosisCreationIntent: undefined,
+    diagnosisTopicBrief: undefined,
     selectedVideoId: undefined,
     copyAnchor: undefined,
     selectedTaskId: keepTaskContext ? state.selectedTaskId : undefined,
@@ -395,6 +397,17 @@ export function patchStudioDraft(
     if (!Object.hasOwn(patch, "tailFrameId")) next.tailFrameId = undefined;
     if (!Object.hasOwn(patch, "audioId")) next.audioId = undefined;
     if (!Object.hasOwn(patch, "referenceIds")) next.referenceIds = [];
+  }
+  if (
+    !Object.hasOwn(patch, "diagnosisAnalysis") &&
+    (projectChanged ||
+      sourceChanged ||
+      (Object.hasOwn(patch, "sourceAssetId") &&
+        patch.sourceAssetId !== draft.sourceAssetId) ||
+      (Object.hasOwn(patch, "analysisTaskId") &&
+        patch.analysisTaskId !== draft.analysisTaskId))
+  ) {
+    next.diagnosisAnalysis = undefined;
   }
   if (projectChanged || sourceChanged) {
     const blank = createDraft();

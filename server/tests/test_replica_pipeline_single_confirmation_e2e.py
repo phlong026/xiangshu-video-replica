@@ -13,15 +13,19 @@ import io
 import json
 import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from cryptography.fernet import Fernet
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from pg_test_kit import (
     create_test_database,
@@ -30,7 +34,19 @@ from pg_test_kit import (
     upgrade_test_database_to_head,
 )
 from PIL import Image, ImageDraw
+from starlette.types import Message, Receive, Scope, Send
 
+from app.account_diagnosis_contract import DiagnosisFinding, DiagnosisTopic
+from app.account_diagnosis_creation import (
+    CreationBinding,
+    CreationReference,
+    CreationSelection,
+    cancel_creation,
+    confirm_topic_creation,
+    get_creation_binding_reader,
+    prepare_creation,
+)
+from app.analysis_routes import router as analysis_router
 from app.auth import CurrentUser, get_current_user_short_tx, get_read_database
 from app.character_identity import REQUIRED_CHARACTER_VIEW_TYPES, encode_json
 from app.customer_fence import get_business_db
@@ -297,6 +313,2273 @@ def _wallet(dsn: str) -> tuple[int, int]:
         ).fetchone()
     assert row is not None
     return int(row[0]), int(row[1])
+
+
+def test_diagnosis_draft_confirm_uses_project_analysis_and_one_wallet_reservation(
+    dsn: str,
+    client: TestClient,
+    actor: CurrentUser,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id, asset_id, _ = _seed_uploaded_source(
+        dsn, duration_seconds=12, source_content=b"controlled analysis upload"
+    )
+    selection = CreationSelection(
+        reportId="controlled-report",
+        snapshotVersion=3,
+        kind="reference",
+        itemId="peer-frame-1",
+        materialIds=(f"asset:{asset_id}",),
+    )
+    binding: CreationBinding | None = CreationBinding(
+        snapshotId="controlled-snapshot",
+        taskId="controlled-task",
+        actorId=actor.id,
+        accountId="controlled-own-account",
+        walletOwnerId=actor.id,
+        authorizationVersion="controlled-grant-v1",
+        reference=CreationReference(
+            evidenceId=selection.itemId,
+            platform="douyin",
+            purpose="creative_breakdown",
+            accountId="controlled-peer-account",
+            videoId="1000000000000000001",
+            originalId="controlled-original",
+            projectId=project_id,
+            assetId=asset_id,
+        ),
+    )
+    monkeypatch.setenv(
+        "VIDEO_REPLICA_CUSTOMER_IDEMPOTENCY_AEAD_KEY", Fernet.generate_key().decode("ascii")
+    )
+
+    def read_binding(
+        _conn: BusinessConnection, requester: CurrentUser, selected: CreationSelection
+    ) -> CreationBinding | None:
+        if requester.id == actor.id and (
+            selected.reportId,
+            selected.snapshotVersion,
+            selected.itemId,
+        ) == (selection.reportId, selection.snapshotVersion, selection.itemId):
+            return binding
+        return None
+
+    client.app.include_router(analysis_router)
+    client.app.dependency_overrides[get_creation_binding_reader] = lambda: read_binding
+    path = f"/api/projects/{project_id}/analysis-tasks"
+
+    def prepare() -> UUID:
+        draft_id = uuid4()
+        with psycopg.connect(dsn) as raw:
+            draft = prepare_creation(
+                BusinessConnection.postgres(raw),
+                actor=actor,
+                selection=selection,
+                draft_id=draft_id,
+                read_binding=read_binding,
+            )
+        return draft.draftId
+
+    def confirm(draft_id: UUID, source: str = asset_id):
+        return client.post(
+            path,
+            headers={"Idempotency-Key": f"diagnosis-creation:{draft_id}"},
+            json={"asset_id": source, "reuse_existing": True},
+        )
+
+    def effects() -> tuple[int, int, int]:
+        with psycopg.connect(dsn) as raw:
+            row = raw.execute(
+                "SELECT (SELECT count(*) FROM analysis_tasks WHERE project_id=%s), "
+                "(SELECT count(*) FROM billing_operations "
+                "WHERE user_id=%s AND service='analysis'), "
+                "(SELECT count(*) FROM publish_records WHERE user_id=%s)",
+                (project_id, actor.id, actor.id),
+            ).fetchone()
+        assert row is not None
+        return row
+
+    baseline = effects()
+    initial_wallet = _wallet(dsn)
+    canceled = prepare()
+    with psycopg.connect(dsn) as raw:
+        cancel_creation(BusinessConnection.postgres(raw), actor=actor, draft_id=canceled)
+    response = confirm(canceled)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "DIAGNOSIS_CREATION_CANCELED"
+
+    expired = prepare()
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes "
+            "SET created_at='2000-01-01', recovery_expires_at='2000-01-02' "
+            "WHERE scope=%s AND operation='account_diagnosis_creation' "
+            "AND key_digest=%s",
+            (actor.id, hashlib.sha256(expired.bytes).hexdigest()),
+        )
+    response = confirm(expired)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "DIAGNOSIS_CREATION_EXPIRED"
+
+    draft_id = prepare()
+    assert confirm(draft_id, "cross-account-source").status_code == 404
+    previous_binding = binding
+    assert previous_binding is not None
+    client.app.dependency_overrides.pop(get_creation_binding_reader)
+    assert confirm(draft_id).status_code == 404
+    client.app.dependency_overrides[get_creation_binding_reader] = lambda: read_binding
+    binding = previous_binding.model_copy(update={"snapshotId": "new-snapshot"})
+    response = confirm(draft_id)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "DIAGNOSIS_CREATION_DRAFT_CHANGED"
+    binding = None
+    assert confirm(draft_id).status_code == 404
+    binding = previous_binding
+    outsider_id = "diagnosis-other-customer"
+    other_material = "diagnosis-other-material"
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO users (id, username, display_name, role) "
+            "VALUES (%s,%s,'另一个账号','customer')",
+            (outsider_id, outsider_id),
+        )
+        raw.execute(
+            "INSERT INTO assets (id, kind, storage_uri, sha256, size_bytes, content_type, "
+            "metadata_json, created_by_user_id) VALUES "
+            "(%s,'material_image','local://fixture/other.png',%s,4,'image/png','{}',%s)",
+            (other_material, hashlib.sha256(b"fake").hexdigest(), outsider_id),
+        )
+        forbidden = selection.model_copy(update={"materialIds": (f"asset:{other_material}",)})
+        with pytest.raises(HTTPException) as denied:
+            prepare_creation(
+                BusinessConnection.postgres(raw),
+                actor=actor,
+                selection=forbidden,
+                draft_id=uuid4(),
+                read_binding=read_binding,
+            )
+        assert denied.value.detail["code"] == "DIAGNOSIS_CREATION_MATERIAL_UNAVAILABLE"
+    outsider = CurrentUser(
+        id=outsider_id, username=outsider_id, display_name="另一个账号", role="customer"
+    )
+    client.app.dependency_overrides[get_business_db] = lambda: _RouteDb(dsn, outsider)
+    assert confirm(draft_id).status_code == 404
+    client.app.dependency_overrides[get_business_db] = lambda: _RouteDb(dsn, actor)
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE projects SET owner_user_id=%s WHERE id=%s", (outsider_id, project_id))
+    try:
+        assert confirm(draft_id).status_code == 404
+    finally:
+        with psycopg.connect(dsn) as raw:
+            raw.execute("UPDATE projects SET owner_user_id=%s WHERE id=%s", (actor.id, project_id))
+    assert effects() == baseline
+    assert _wallet(dsn) == initial_wallet
+
+    def fail_receipt_write(*_args: object, **_kwargs: object) -> None:
+        raise HTTPException(503, detail={"code": "CONTROLLED_RECEIPT_WRITE_FAILURE"})
+
+    with monkeypatch.context() as receipt_failure:
+        receipt_failure.setattr("app.account_diagnosis_creation._store", fail_receipt_write)
+        assert confirm(draft_id).status_code == 503
+    assert effects() == baseline
+    assert _wallet(dsn) == initial_wallet
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(confirm, [draft_id, draft_id]))
+    accepted_ids = {entry.json()["id"] for entry in responses if entry.status_code == 202}
+    try:
+        assert [entry.status_code for entry in responses] == [202, 202], [
+            entry.text for entry in responses
+        ]
+        (task_id,) = accepted_ids
+        assert confirm(draft_id).json()["id"] == task_id
+        assert effects() == (baseline[0] + 1, baseline[1] + 1, baseline[2])
+        assert _wallet(dsn) == (initial_wallet[0] - 3, initial_wallet[1] + 3)
+
+        binding = None
+        assert confirm(draft_id).status_code == 404
+        assert effects() == (baseline[0] + 1, baseline[1] + 1, baseline[2])
+    finally:
+        # 此套件后续会启动 worker，先用正常入口释放本用例的预留并取消任务。
+        for task_id in accepted_ids:
+            response = client.post(f"/api/analysis-tasks/{task_id}/cancel")
+            assert response.status_code == 200, response.text
+            assert response.json()["error_code"] == "ANALYSIS_TASK_CANCELLED"
+    assert _wallet(dsn) == initial_wallet
+
+    binding = previous_binding
+    old_receipt = confirm(draft_id)
+    assert old_receipt.status_code == 202, old_receipt.text
+    assert old_receipt.json()["id"] == task_id
+    assert old_receipt.json()["error_code"] == "ANALYSIS_TASK_CANCELLED"
+    fresh_draft = prepare()
+    assert _wallet(dsn) == initial_wallet
+    fresh = confirm(fresh_draft)
+    assert fresh.status_code == 202, fresh.text
+    fresh_id = fresh.json()["id"]
+    try:
+        assert fresh_id != task_id, fresh.text
+        assert fresh.json()["status"] == "PENDING", fresh.text
+        assert confirm(fresh_draft).json()["id"] == fresh_id
+        assert effects() == (baseline[0] + 2, baseline[1] + 2, baseline[2])
+        assert _wallet(dsn) == (initial_wallet[0] - 3, initial_wallet[1] + 3)
+    finally:
+        if fresh_id != task_id:
+            assert client.post(f"/api/analysis-tasks/{fresh_id}/cancel").status_code == 200
+    assert _wallet(dsn) == initial_wallet
+
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO versions "
+            "(id,project_id,asset_id,kind,version_number,payload_json,created_by_user_id) "
+            "VALUES ('controlled-version',%s,%s,'analysis',1,'{}',%s)",
+            (project_id, asset_id, actor.id),
+        )
+        raw.execute(
+            "INSERT INTO analysis_tasks "
+            "(id,project_id,asset_id,created_by_user_id,duration_seconds,status,result_version_id) "
+            "VALUES ('controlled-succeeded',%s,%s,%s,12,'SUCCEEDED','controlled-version')",
+            (project_id, asset_id, actor.id),
+        )
+    finished_effects = effects()
+    reused = confirm(prepare())
+    regular = client.post(path, json={"asset_id": asset_id, "reuse_existing": True})
+    for response in (reused, regular):
+        assert response.status_code == 202, response.text
+        assert response.json()["id"] == "controlled-succeeded"
+        assert response.json()["result_version_id"] == "controlled-version"
+    assert effects() == finished_effects
+    assert _wallet(dsn) == initial_wallet
+
+
+def test_diagnosis_restore_reads_shots_for_the_selected_analysis(
+    dsn: str, client: TestClient, actor: CurrentUser
+) -> None:
+    project_id, asset_a, _ = _seed_uploaded_source(
+        dsn, duration_seconds=22, source_content=b"controlled restore input a"
+    )
+    asset_b = "controlled-restore-asset-b"
+    other_project = "controlled-other-restore-project"
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO assets "
+            "(id, project_id, kind, storage_uri, sha256, size_bytes, "
+            "content_type, created_by_user_id) "
+            "VALUES (%s,%s,'reference_video','local://b.mp4','b',1,'video/mp4',%s)",
+            (asset_b, project_id, actor.id),
+        )
+        raw.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES (%s,%s,'另一个测试项目')",
+            (other_project, actor.id),
+        )
+        for version_id, scope_project, asset_id, number in (
+            ("restore-analysis-a", project_id, asset_a, 1),
+            ("restore-analysis-b", project_id, asset_b, 2),
+            ("restore-analysis-other", other_project, None, 1),
+        ):
+            raw.execute(
+                "INSERT INTO versions "
+                "(id,project_id,asset_id,kind,version_number,payload_json,created_by_user_id) "
+                "VALUES (%s,%s,%s,'analysis',%s,'{}',%s)",
+                (version_id, scope_project, asset_id, number, actor.id),
+            )
+        for task_id, asset_id, task_status, result in (
+            ("restore-task-a", asset_a, "SUCCEEDED", "restore-analysis-a"),
+            ("restore-task-b", asset_b, "SUCCEEDED", "restore-analysis-b"),
+            ("restore-task-a-next", asset_a, "RUNNING", None),
+        ):
+            raw.execute(
+                "INSERT INTO analysis_tasks "
+                "(id,project_id,asset_id,created_by_user_id,duration_seconds,"
+                "status,result_version_id) "
+                "VALUES (%s,%s,%s,%s,22,%s,%s)",
+                (task_id, project_id, asset_id, actor.id, task_status, result),
+            )
+        for version_id, asset_id, number, source in (
+            ("restore-shots-a", asset_a, 1, "restore-analysis-a"),
+            ("restore-shots-a-edited", asset_a, 2, "restore-analysis-a"),
+            ("restore-shots-b", asset_b, 3, "restore-analysis-b"),
+            ("restore-shots-wrong-asset", asset_b, 4, "restore-analysis-a"),
+        ):
+            raw.execute(
+                "INSERT INTO versions "
+                "(id,project_id,asset_id,kind,version_number,payload_json,created_by_user_id) "
+                "VALUES (%s,%s,%s,'shot_card',%s,%s,%s)",
+                (
+                    version_id,
+                    project_id,
+                    asset_id,
+                    number,
+                    json.dumps({"source_analysis_version_id": source}),
+                    actor.id,
+                ),
+            )
+
+    def effects() -> tuple[Any, ...] | None:
+        with psycopg.connect(dsn) as raw:
+            return raw.execute(
+                "SELECT (SELECT count(*) FROM analysis_tasks WHERE project_id = %s), "
+                "(SELECT count(*) FROM billing_operations WHERE user_id = %s), "
+                "(SELECT count(*) FROM publish_records WHERE user_id = %s)",
+                (project_id, actor.id, actor.id),
+            ).fetchone()
+
+    client.app.include_router(analysis_router)
+    baseline = effects()
+    wallet = _wallet(dsn)
+    path = f"/api/projects/{project_id}/shot-cards/latest"
+    a_task_path = "/api/analysis-tasks/restore-task-a"
+    pending_path = "/api/analysis-tasks/restore-task-a-next"
+    regular = client.get(path)
+    assert regular.status_code == 200, regular.text
+    assert regular.json()["asset_id"] == asset_b
+    assert regular.json()["id"] == "restore-shots-b"
+    task = client.get(a_task_path).json()
+    assert (task["id"], task["project_id"], task["asset_id"], task["result_version_id"]) == (
+        "restore-task-a",
+        project_id,
+        asset_a,
+        "restore-analysis-a",
+    )
+    assert client.get("/api/analysis/restore-analysis-a").json()["asset_id"] == asset_a
+    selected = client.get(path, params={"analysis_id": task["result_version_id"]})
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["id"] == "restore-shots-a-edited"
+    assert selected.json()["asset_id"] == asset_a
+    assert client.get(path, params={"analysis_id": "restore-analysis-other"}).status_code == 404
+    assert client.get(path, params={"analysis_id": "restore-analysis-missing"}).status_code == 404
+
+    pending = client.get(pending_path).json()
+    assert pending["status"] == "RUNNING"
+    assert pending["result_version_id"] is None
+    assert client.get(path, params={"analysis_id": "restore-analysis-b"}).json()["id"] == (
+        "restore-shots-b"
+    )
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO versions "
+            "(id,project_id,asset_id,kind,version_number,payload_json,created_by_user_id) "
+            "VALUES ('restore-analysis-a-next',%s,%s,'analysis',3,'{}',%s)",
+            (project_id, asset_a, actor.id),
+        )
+        raw.execute(
+            "UPDATE analysis_tasks SET status='SUCCEEDED', result_version_id=%s WHERE id=%s",
+            ("restore-analysis-a-next", pending["id"]),
+        )
+    finished = client.get(pending_path).json()
+    assert (finished["status"], finished["asset_id"], finished["result_version_id"]) == (
+        "SUCCEEDED",
+        asset_a,
+        "restore-analysis-a-next",
+    )
+    assert client.get("/api/analysis/restore-analysis-a-next").json()["asset_id"] == asset_a
+    absent = client.get(path, params={"analysis_id": finished["result_version_id"]})
+    assert absent.status_code == 200, absent.text
+    assert absent.json() is None
+    assert client.get(path).json()["id"] == "restore-shots-b"
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO versions "
+            "(id,project_id,asset_id,kind,version_number,payload_json,created_by_user_id) "
+            "VALUES ('restore-shots-a-next',%s,%s,'shot_card',5,%s,%s)",
+            (
+                project_id,
+                asset_a,
+                json.dumps({"source_analysis_version_id": finished["result_version_id"]}),
+                actor.id,
+            ),
+        )
+    saved = client.get(path, params={"analysis_id": finished["result_version_id"]}).json()
+    assert (saved["id"], saved["asset_id"]) == ("restore-shots-a-next", asset_a)
+    client.app.dependency_overrides[get_current_user_short_tx] = lambda: replace(
+        actor, id="different-restore-actor"
+    )
+    assert client.get(path).status_code == 404
+    assert client.get(f"/api/projects/{project_id}/analysis/latest").status_code == 404
+    assert (
+        client.get(path, params={"analysis_id": finished["result_version_id"]}).status_code == 404
+    )
+    assert effects() == baseline
+    assert _wallet(dsn) == wallet
+
+
+def _exercise_paid_regeneration_receipts(
+    dsn: str,
+    client: TestClient,
+    actor: CurrentUser,
+    outsider: CurrentUser,
+    new_source: Callable[..., dict[str, Any]],
+) -> None:
+    from app.generation import PaidRegenerationRequest, paid_regeneration_request_hash
+
+    def count_effects():
+        with psycopg.connect(dsn) as raw:
+            return raw.execute(
+                "SELECT (SELECT count(*) FROM generation_batches),"
+                " (SELECT count(*) FROM generation_tasks),"
+                " (SELECT count(*) FROM billing_operations),"
+                " (SELECT count(*) FROM wallet_transactions)"
+            ).fetchone(), _wallet(dsn)
+
+    def request_for(root: str) -> dict[str, Any]:
+        quote = client.get(f"{root}/regeneration-quote")
+        assert quote.status_code == 200, quote.text
+        return {
+            "idempotency_key": str(uuid4()),
+            "generation_reason": "用户明确确认重新生成",
+            "quote_token": quote.json()["quote_token"],
+            "max_credits": quote.json()["max_credits"],
+        }
+
+    diagnosed = {}
+    ordinary = {}
+    for kind, api_resource in (
+        ("task", "/api/generation-tasks"),
+        ("batch", "/api/generation-batches"),
+    ):
+        original = new_source(diagnosed=True)
+        legacy = new_source(diagnosed=False)
+        diagnosed_id = original["tasks"][0]["id"] if kind == "task" else original["id"]
+        legacy_id = legacy["tasks"][0]["id"] if kind == "task" else legacy["id"]
+        diagnosed_root = f"{api_resource}/{diagnosed_id}"
+        ordinary_root = f"{api_resource}/{legacy_id}"
+        diagnosed[kind] = original, diagnosed_root, request_for(diagnosed_root)
+        ordinary[kind] = ordinary_root, request_for(ordinary_root)
+
+    before = count_effects()
+    denials = {}
+    messages = []
+    for kind, (_, root, request) in diagnosed.items():
+        with pytest.MonkeyPatch.context() as foreign:
+            foreign.setitem(
+                client.app.dependency_overrides, get_business_db, lambda: _RouteDb(dsn, outsider)
+            )
+            response = client.post(f"{root}/regenerate", json=request)
+            assert response.status_code == 404, response.text
+        response = client.post(f"{root}/regenerate", json=request)
+        detail = response.json().get("detail", {})
+        denials[kind] = (response.status_code, detail.get("code"))
+        messages.append(detail.get("message", ""))
+    after = count_effects()
+    assert denials == {
+        "task": (409, "DIAGNOSIS_VIDEO_RECONFIRM_REQUIRED"),
+        "batch": (409, "DIAGNOSIS_VIDEO_RECONFIRM_REQUIRED"),
+    }, {"responses": denials, "before": before, "after": after}
+    assert all("重新确认生成" in message for message in messages)
+    assert after == before
+
+    for kind, (original, root, request) in diagnosed.items():
+        source_batch, source_task = original["id"], original["tasks"][0]["id"]
+        historical_batch, historical_task = str(uuid4()), str(uuid4())
+        # 冻结头允许复制回执。保留一次这种历史受理的结构，复验同键回放。
+        with psycopg.connect(dsn) as raw:
+            snapshot = raw.execute(
+                "SELECT request_snapshot_json FROM generation_batches WHERE id=%s", (source_batch,)
+            ).fetchone()[0]
+            prompt_snapshot = raw.execute(
+                "SELECT prompt_snapshot_json FROM generation_tasks WHERE id=%s", (source_task,)
+            ).fetchone()[0]
+            request_hash = paid_regeneration_request_hash(
+                PaidRegenerationRequest.model_validate(request),
+                operation_kind="TASK_PAID_REGENERATE"
+                if kind == "task"
+                else "MANUAL_BATCH_REGENERATE",
+                source_batch_id=source_batch,
+                source_task_ids=[source_task],
+                request_snapshot=snapshot,
+                prompt_snapshots=[prompt_snapshot],
+            )
+            raw.execute(
+                "INSERT INTO generation_batches (id,created_by_user_id,idempotency_key,"
+                "request_hash,request_snapshot_json,creation_kind,status,source_batch_id,"
+                "source_task_id,generation_reason) "
+                "VALUES (%s,%s,%s,%s,%s,'independent','QUEUED',%s,%s,%s)",
+                (
+                    historical_batch,
+                    actor.id,
+                    request["idempotency_key"],
+                    request_hash,
+                    snapshot,
+                    source_batch,
+                    source_task if kind == "task" else None,
+                    request["generation_reason"],
+                ),
+            )
+            raw.execute(
+                "INSERT INTO generation_tasks (id,batch_id,generation_mode,provider,model,"
+                "status,archive_status,quality_status,prompt_snapshot_json,retry_of_task_id) "
+                "SELECT %s,%s,generation_mode,provider,model,'PENDING','PENDING','PENDING',"
+                "prompt_snapshot_json,id FROM generation_tasks WHERE id=%s",
+                (historical_task, historical_batch, source_task),
+            )
+            raw.execute(
+                "UPDATE generation_tasks SET superseded_by_task_id=%s,superseded_at=now() "
+                "WHERE id=%s",
+                (historical_task, source_task),
+            )
+        before = count_effects()
+        retry = {key: request[key] for key in ("idempotency_key", "generation_reason")}
+        replay = client.post(f"{root}/regenerate", json=retry)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["id"] == historical_batch
+        with pytest.MonkeyPatch.context() as foreign:
+            foreign.setitem(
+                client.app.dependency_overrides, get_business_db, lambda: _RouteDb(dsn, outsider)
+            )
+            assert client.post(f"{root}/regenerate", json=retry).status_code == 404
+        conflict = client.post(
+            f"{root}/regenerate", json={**retry, "generation_reason": "另一个付费请求"}
+        )
+        assert conflict.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+        fresh = client.post(f"{root}/regenerate", json={**request, "idempotency_key": str(uuid4())})
+        assert fresh.status_code == 409
+        assert fresh.json()["detail"]["code"] == "DIAGNOSIS_VIDEO_RECONFIRM_REQUIRED"
+        assert count_effects() == before
+
+    for root, request in ordinary.values():
+        wallet = _wallet(dsn)
+        response = client.post(f"{root}/regenerate", json=request)
+        assert response.status_code == 200, response.text
+        replacement = response.json()["id"]
+        assert client.post(f"{root}/regenerate", json=request).json()["id"] == replacement
+        with psycopg.connect(dsn) as raw:
+            assert raw.execute(
+                "SELECT count(*) FROM wallet_transactions w JOIN generation_tasks t "
+                "ON t.id=w.task_id WHERE t.batch_id=%s AND w.type='RESERVE'",
+                (replacement,),
+            ).fetchone() == (1,)
+        canceled = client.post(f"/api/generation-batches/{replacement}/cancel")
+        assert canceled.status_code == 200, canceled.text
+        assert _wallet(dsn) == wallet
+
+
+def _exercise_diagnosis_video_receipt(
+    dsn: str,
+    client: TestClient,
+    actor: CurrentUser,
+    storage: FakeStorageAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    project_id: str,
+    source_id: str,
+    analysis_id: str,
+    wrong_asset_id: str,
+    wrong_prompt_id: str,
+    prompt: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    from app import account_diagnosis_creation, account_diagnosis_video_receipt
+    from app.generation import (
+        FakeH3Provider,
+        GenerationTaskSupersededError,
+        ProviderRequestContractError,
+        acquire_generation_task_lease,
+        prepare_generation_submission,
+    )
+    from app.generation_worker import _run_pg_generation_step
+    from app.independent_routes import router as independent_router
+    from app.studio_draft_routes import router as draft_router
+
+    client.app.include_router(independent_router)
+    client.app.include_router(draft_router)
+    report_id, job_id, snapshot_id, next_snapshot = [str(uuid4()) for _ in range(4)]
+    selection = CreationSelection(
+        reportId=report_id, snapshotVersion=1, kind="reference", itemId="controlled-action"
+    )
+    reference = CreationReference(
+        evidenceId=selection.itemId,
+        platform="douyin",
+        purpose="creative_breakdown",
+        accountId="controlled-peer",
+        videoId="controlled-video",
+        originalId="controlled-original",
+        projectId=project_id,
+        assetId=source_id,
+    )
+    origin = CreationBinding(
+        snapshotId=snapshot_id,
+        taskId=job_id,
+        actorId=actor.id,
+        accountId="controlled-account",
+        walletOwnerId=actor.id,
+        authorizationVersion="controlled-breakdown-v1",
+        reference=reference,
+    )
+    outsider = replace(actor, id="diagnosis-receipt-outsider")
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE analysis_tasks SET created_at=clock_timestamp() WHERE result_version_id=%s",
+            (analysis_id,),
+        )
+        raw.execute(
+            "INSERT INTO users (id,username,display_name,role) VALUES (%s,%s,%s,'customer')",
+            (outsider.id, outsider.id, outsider.id),
+        )
+        raw.execute(
+            "INSERT INTO account_diagnosis_jobs "
+            "(id,report_id,actor_id,wallet_owner_id,platform,schema_version,config_version,"
+            "options_hash,request_options,target_key,status,deadline,is_free,quoted_credits) "
+            "VALUES (%s,%s,%s,%s,'douyin',2,'fixture','fixture','{}','fixture','QUEUED',"
+            "now(),true,0)",
+            (job_id, report_id, actor.id, actor.id),
+        )
+        raw.execute(
+            "INSERT INTO account_diagnosis_job_reports "
+            "(id,source_task_id,version,kind,report_json) "
+            "VALUES (%s,%s,1,'basic','{}'),(%s,%s,2,'final','{}')",
+            (snapshot_id, job_id, next_snapshot, job_id),
+        )
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET status='PARTIAL',completed_at=now(),"
+            "report_snapshot_id=%s WHERE id=%s",
+            (snapshot_id, job_id),
+        )
+    grant = "controlled-video-v1"
+
+    def read_origin(_conn, requester, selected):
+        return origin if (requester.id, selected) == (actor.id, selection) else None
+
+    def read_use(_conn, requester, asset):
+        return grant if (requester.id, asset) == (actor.id, reference) else None
+
+    monkeypatch.setenv(
+        "VIDEO_REPLICA_CUSTOMER_IDEMPOTENCY_AEAD_KEY", Fernet.generate_key().decode("ascii")
+    )
+    monkeypatch.setattr(
+        account_diagnosis_creation, "get_creation_binding_reader", lambda: read_origin
+    )
+    client.app.dependency_overrides[get_creation_binding_reader] = lambda: read_origin
+    with psycopg.connect(dsn) as raw:
+        draft_id = uuid4()
+        prepare_creation(
+            BusinessConnection.postgres(raw),
+            actor=actor,
+            selection=selection,
+            draft_id=draft_id,
+            read_binding=read_origin,
+        )
+
+    baseline = _wallet(dsn)
+    quote = client.get(
+        "/api/generation/price-quote",
+        params={"duration_seconds": 8, "resolution": "768P", "quantity": 1},
+    )
+    assert quote.status_code == 200, quote.text
+    payload = prompt["payload"]
+    video = {
+        "first_frame_asset_id": payload["first_frame_asset_id"],
+        "mode": "i2v",
+        "prompt_text": payload["prompt_text"],
+        "output_duration_seconds": payload["output_duration_seconds"],
+        "resolution": payload["resolution"],
+        "ratio": payload["ratio"],
+        "quantity": 1,
+        "idempotency_key": str(uuid4()),
+        "quote_token": quote.json()["quote_token"],
+        "max_credits": quote.json()["max_credits"],
+    }
+    quote_credits = video["max_credits"]
+    assert quote_credits > 0
+    request = {
+        "confirmation_draft_id": str(draft_id),
+        "prompt_version_id": prompt["id"],
+        "video": video,
+    }
+
+    def mint(body=request):
+        return client.post("/api/independent/video-confirmation-receipts", json=body)
+
+    def submit(body=video, headers=None):
+        return client.post("/api/independent/video-tasks", json=body, headers=headers)
+
+    assert mint().status_code == 409
+    confirmed = client.post(
+        f"/api/projects/{project_id}/analysis-tasks",
+        headers={"Idempotency-Key": f"diagnosis-creation:{draft_id}"},
+        json={"asset_id": source_id, "reuse_existing": True},
+    )
+    assert confirmed.status_code in {200, 202}, confirmed.text
+    assert confirmed.json()["result_version_id"] == analysis_id
+    assert mint().status_code == 404
+    monkeypatch.setattr(account_diagnosis_video_receipt, "get_video_use_reader", lambda: read_use)
+    assert mint({**request, "prompt_version_id": wrong_prompt_id}).status_code == 409
+    assert (
+        mint({**request, "video": {**video, "first_frame_asset_id": wrong_asset_id}}).status_code
+        == 409
+    )
+
+    # 更改已签报价的密文，保持费率与规格表面完全相同。
+    signature = video["quote_token"]
+    altered_signature = signature[:12] + ("A" if signature[12] != "A" else "B") + signature[13:]
+    forged = {**request, "video": {**video, "quote_token": altered_signature}}
+    assert mint(forged).json()["detail"]["code"] == "QUOTE_INVALID"
+    receipt = mint()
+    assert receipt.status_code == 201, receipt.text
+    assert mint().json() == receipt.json()
+    receipt_id = receipt.json()["receipt_id"]
+    headers = {"Idempotency-Key": f"diagnosis-video:{receipt_id}"}
+    assert _wallet(dsn) == baseline
+    assert submit().json()["detail"]["code"] == "DIAGNOSIS_VIDEO_RECEIPT_REQUIRED"
+    assert submit(video, {"Idempotency-Key": "diagnosis-video:invalid"}).status_code == 422
+    assert submit({**video, "ratio": "1:1"}, headers).status_code == 409
+    assert submit({**video, "idempotency_key": str(uuid4())}, headers).status_code == 409
+
+    client.app.dependency_overrides[get_business_db] = lambda: _RouteDb(dsn, outsider)
+    assert submit(video, headers).status_code == 404
+    client.app.dependency_overrides[get_business_db] = lambda: _RouteDb(dsn, actor)
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE projects SET owner_user_id=%s WHERE id=%s", (outsider.id, project_id))
+    assert submit(video, headers).status_code == 404
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE projects SET owner_user_id=%s WHERE id=%s", (actor.id, project_id))
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
+            (next_snapshot, job_id),
+        )
+    assert submit(video, headers).status_code == 409
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
+            (snapshot_id, job_id),
+        )
+    grant = "controlled-video-v2"
+    assert submit(video, headers).status_code == 409
+    grant = "controlled-video-v1"
+    assert _wallet(dsn) == baseline
+    with psycopg.connect(dsn) as raw:
+        # 同一素材 ID 与对象地址的内容身份变化也必须让旧确认失效。
+        row = raw.execute(
+            "SELECT sha256 FROM assets WHERE id=%s", (video["first_frame_asset_id"],)
+        ).fetchone()
+        assert row is not None
+        raw.execute(
+            "UPDATE assets SET sha256=%s WHERE id=%s",
+            ("a" * 64, video["first_frame_asset_id"]),
+        )
+    assert submit(video, headers).status_code == 409
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE assets SET sha256=%s WHERE id=%s",
+            (row[0], video["first_frame_asset_id"]),
+        )
+        raw.execute("UPDATE wallets SET available_credits=0 WHERE user_id=%s", (actor.id,))
+    assert submit(video, headers).json()["detail"]["code"] == "INSUFFICIENT_CREDITS"
+    with psycopg.connect(dsn) as raw:
+        assert (
+            raw.execute(
+                "SELECT id FROM generation_batches WHERE idempotency_key=%s",
+                (video["idempotency_key"],),
+            ).fetchone()
+            is None
+        )
+        raw.execute(
+            "UPDATE wallets SET available_credits=%s WHERE user_id=%s", (baseline[0], actor.id)
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        submissions = list(executor.map(lambda _: submit(video, headers), range(2)))
+    assert all(item.status_code == 201 for item in submissions), [item.text for item in submissions]
+    batch = submissions[0].json()
+    assert batch["id"] == submissions[1].json()["id"]
+    task_id = batch["tasks"][0]["id"]
+    assert _wallet(dsn) == (baseline[0] - quote_credits, baseline[1] + quote_credits)
+    with psycopg.connect(dsn) as raw:
+        frozen = raw.execute(
+            "SELECT request_snapshot_json FROM generation_batches WHERE id=%s", (batch["id"],)
+        ).fetchone()
+        assert frozen is not None
+        recorded = json.loads(frozen[0])["diagnosis_video_receipt"]
+        assert recorded["receipt_id"] == receipt_id
+        assert recorded["binding"]["origin"]["actorId"] == actor.id
+        assert recorded["binding"]["analysis_version_id"] == analysis_id
+        assert recorded["binding"]["prompt_version_id"] == prompt["id"]
+        assert video["quote_token"] not in frozen[0]
+        # 受理后 Worker 从批次复核，短时凭证的清理不影响正常回放。
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes "
+            "SET created_at='2000-01-01', recovery_expires_at='2000-01-02' "
+            "WHERE id=%s",
+            (recorded["receipt_id"],),
+        )
+    assert submit(video, headers).json()["id"] == batch["id"]
+
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        lease = acquire_generation_task_lease(conn, worker_id="receipt")
+        assert lease is not None and lease["id"] == task_id
+        with pytest.raises(ProviderRequestContractError):
+            prepare_generation_submission(
+                conn,
+                lease={**lease, "request_hash": "different-batch"},
+                first_frame_storage=storage,
+            )
+        work = prepare_generation_submission(conn, lease=lease, first_frame_storage=storage)
+        assert work.provider_request["duration"] == video["output_duration_seconds"]
+        assert work.provider_request["ratio"] == video["ratio"]
+    grant = ""
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    close_pg_pool()
+    try:
+        with monkeypatch.context() as deny_calls:
+
+            def unexpected_call(*args, **kwargs):
+                pytest.fail("撤权任务及重试受理阶段不得读素材或调用生成提供方。")
+
+            deny_calls.setattr(storage, "create_download_intent", unexpected_call)
+            deny_calls.setattr(FakeH3Provider, "create_image_to_video", unexpected_call)
+            _run_pg_generation_step(
+                lease=lease,
+                storage=storage,
+                first_frame_storage=storage,
+                provider_override=FakeH3Provider(),
+            )
+            with pytest.raises(GenerationTaskSupersededError):
+                _run_pg_generation_step(
+                    lease=lease,
+                    storage=storage,
+                    first_frame_storage=storage,
+                    provider_override=FakeH3Provider(),
+                )
+    finally:
+        close_pg_pool()
+    with psycopg.connect(dsn) as raw:
+        assert raw.execute(
+            "SELECT status,provider_task_id FROM generation_tasks WHERE id=%s", (task_id,)
+        ).fetchone() == ("FAILED", None)
+        assert raw.execute(
+            "SELECT type,available_delta FROM wallet_transactions WHERE task_id=%s ORDER BY type",
+            (task_id,),
+        ).fetchall() == [("RELEASE", quote_credits), ("RESERVE", -quote_credits)]
+    assert _wallet(dsn) == baseline
+    assert submit(video, headers).json()["id"] == batch["id"]
+    retry_url = f"/api/generation-tasks/{task_id}/retry"
+    retry_body = {"idempotency_key": str(uuid4()), "retry_reason": "安全重试"}
+
+    with monkeypatch.context() as no_retry_use:
+        no_retry_use.setattr(storage, "create_download_intent", unexpected_call)
+        no_retry_use.setattr(storage, "get_object", unexpected_call)
+        no_retry_use.setattr(FakeH3Provider, "create_image_to_video", unexpected_call)
+
+        def assert_retry_requires_confirmation() -> None:
+            response = client.post(retry_url, json=retry_body)
+            assert response.status_code == 409, response.text
+            assert response.json()["detail"]["code"] == "DIAGNOSIS_VIDEO_RECONFIRM_REQUIRED"
+            assert _wallet(dsn) == baseline
+
+        assert_retry_requires_confirmation()
+        grant = "controlled-video-v1"
+        with psycopg.connect(dsn) as raw:
+            raw.execute(
+                "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
+                (next_snapshot, job_id),
+            )
+        assert_retry_requires_confirmation()
+        with psycopg.connect(dsn) as raw:
+            raw.execute(
+                "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
+                (snapshot_id, job_id),
+            )
+            assert raw.execute(
+                "SELECT status,error_code FROM generation_tasks WHERE id=%s", (task_id,)
+            ).fetchone() == ("FAILED", "PROVIDER_REQUEST_CONTRACT")
+            assert raw.execute(
+                "SELECT type,count(*) FROM wallet_transactions WHERE task_id=%s "
+                "GROUP BY type ORDER BY type",
+                (task_id,),
+            ).fetchall() == [("RELEASE", 1), ("RESERVE", 1)]
+            # 用同一已释放的轮次模拟可安全重试的签名故障。
+            raw.execute(
+                "UPDATE generation_tasks SET error_code='FIRST_FRAME_URL_SIGN_FAILED' WHERE id=%s",
+                (task_id,),
+            )
+        with monkeypatch.context() as foreign:
+            foreign.setitem(
+                client.app.dependency_overrides, get_business_db, lambda: _RouteDb(dsn, outsider)
+            )
+            assert client.post(retry_url, json=retry_body).status_code == 404
+        retried = client.post(retry_url, json=retry_body)
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["id"] == task_id and retried.json()["status"] == "PENDING"
+        assert _wallet(dsn) == (baseline[0] - quote_credits, baseline[1] + quote_credits)
+        grant = ""
+        replay = client.post(retry_url, json=retry_body)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["id"] == task_id
+        assert _wallet(dsn) == (baseline[0] - quote_credits, baseline[1] + quote_credits)
+        canceled = client.post(f"/api/generation-batches/{batch['id']}/cancel")
+        assert canceled.status_code == 200, canceled.text
+        assert _wallet(dsn) == baseline
+        with psycopg.connect(dsn) as raw:
+            assert raw.execute(
+                "SELECT type,count(*) FROM wallet_transactions WHERE task_id=%s "
+                "GROUP BY type ORDER BY type",
+                (task_id,),
+            ).fetchall() == [("RELEASE", 2), ("RESERVE", 2)]
+
+    grant = "controlled-video-v1"
+
+    def confirm_new_scope():
+        new_draft_id = uuid4()
+        with psycopg.connect(dsn) as raw:
+            prepare_creation(
+                BusinessConnection.postgres(raw),
+                actor=actor,
+                selection=selection,
+                draft_id=new_draft_id,
+                read_binding=read_origin,
+            )
+        analysis_confirmation = client.post(
+            f"/api/projects/{project_id}/analysis-tasks",
+            headers={"Idempotency-Key": f"diagnosis-creation:{new_draft_id}"},
+            json={"asset_id": source_id, "reuse_existing": True},
+        )
+        assert analysis_confirmation.status_code == 202, analysis_confirmation.text
+        return {"confirmation_draft_id": str(new_draft_id), "prompt_version_id": prompt["id"]}
+
+    recovery_scope = confirm_new_scope()
+    recovery_path = "/api/independent/video-confirmation-receipts/recovery"
+    copy_path = "/api/studio/drafts/copy"
+    cloud = {
+        "projectId": project_id,
+        "diagnosisAnalysis": {"confirmationDraftId": recovery_scope["confirmation_draft_id"]},
+        "finalSnapshot": {"versionId": prompt["id"]},
+    }
+    assert client.put(copy_path, json={"payload": cloud}).status_code == 200
+    assert client.get(recovery_path, params=recovery_scope).json()["status"] == "empty"
+
+    def recoverable_video(name):
+        return {**video, "display_name": name, "idempotency_key": str(uuid4())}
+
+    def register_recovery(body):
+        return mint({**recovery_scope, "video": body, "recoverable": True})
+
+    def act_on_recovery(receipt_id, action):
+        return client.post(
+            recovery_path,
+            json={**recovery_scope, "receipt_id": receipt_id, "action": action},
+        )
+
+    not_sent = recoverable_video("明确未受理")
+    unsubmitted = register_recovery(not_sent)
+    assert unsubmitted.status_code == 201, unsubmitted.text
+    old_id = unsubmitted.json()["receipt_id"]
+    old_headers = {"Idempotency-Key": f"diagnosis-video:{old_id}"}
+    with psycopg.connect(dsn) as raw:
+        later_envelope = raw.execute(
+            "SELECT ciphertext, key_version, recovery_expires_at "
+            "FROM customer_idempotency_envelopes WHERE id=%s",
+            (old_id,),
+        ).fetchone()
+        assert later_envelope is not None
+    pending = client.get(recovery_path, params=recovery_scope).json()
+    assert pending["status"] == "pending" and pending["max_credits"] == quote_credits
+    assert pending["spec"] == {
+        "output_duration_seconds": video["output_duration_seconds"],
+        "resolution": video["resolution"],
+        "ratio": video["ratio"],
+        "quantity": video["quantity"],
+    }
+    assert video["quote_token"] not in json.dumps(pending)
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes SET result_ref=%s WHERE id=%s",
+            (str(uuid4()), old_id),
+        )
+    assert client.get(recovery_path, params=recovery_scope).status_code == 409
+    assert (
+        submit(not_sent, old_headers).json()["detail"]["code"]
+        == "DIAGNOSIS_VIDEO_RECOVERY_REQUIRED"
+    )
+    assert _wallet(dsn) == baseline
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes SET result_ref=NULL WHERE id=%s", (old_id,)
+        )
+    assert act_on_recovery(old_id, "discard").json()["status"] == "empty"
+    assert submit(not_sent, old_headers).status_code == 409
+    assert _wallet(dsn) == baseline
+
+    # 两个窗口均先读到空态，只有一个能登记此诊断确认。
+    candidates = [recoverable_video("完整视频名称") for _ in range(2)]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        registrations = list(executor.map(register_recovery, candidates))
+    assert sorted(item.status_code for item in registrations) == [201, 409]
+    winner = next(
+        index for index, response in enumerate(registrations) if response.status_code == 201
+    )
+    recovery_id = registrations[winner].json()["receipt_id"]
+    recovered_video = candidates[winner]
+    recovery_headers = {"Idempotency-Key": f"diagnosis-video:{recovery_id}"}
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE wallets SET available_credits=0 WHERE user_id=%s", (actor.id,))
+    failed_retry = act_on_recovery(recovery_id, "retry")
+    assert failed_retry.json()["detail"]["code"] == "INSUFFICIENT_CREDITS"
+    assert client.get(recovery_path, params=recovery_scope).json()["status"] == "pending"
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE wallets SET available_credits=%s WHERE user_id=%s", (baseline[0], actor.id)
+        )
+    assert _wallet(dsn) == baseline
+
+    async def drop_admission_response(scope: Scope, receive: Receive, send: Send) -> None:
+        async def withhold_success(message: Message) -> None:
+            if message["type"] == "http.response.start" and message["status"] == 201:
+                raise ConnectionResetError("受理响应未到达客户端")
+            await send(message)
+
+        await client.app(scope, receive, withhold_success)
+
+    # 真受理路由已提交事务，响应在传输层被丢弃。刷新只使用云稿的非凭证字段。
+    with TestClient(drop_admission_response) as first_window:
+        with pytest.raises(ConnectionResetError, match="受理响应未到达客户端"):
+            first_window.post(
+                "/api/independent/video-tasks", json=recovered_video, headers=recovery_headers
+            )
+    for _ in range(2):
+        with TestClient(client.app) as refreshed:
+            restored = refreshed.get(copy_path)
+            assert restored.status_code == 200, restored.text
+            restored_payload = restored.json()["payload"]
+            assert restored_payload == cloud
+            status = refreshed.get(
+                recovery_path,
+                params={
+                    "confirmation_draft_id": restored_payload["diagnosisAnalysis"][
+                        "confirmationDraftId"
+                    ],
+                    "prompt_version_id": restored_payload["finalSnapshot"]["versionId"],
+                },
+            )
+            assert status.status_code == 200, status.text
+            history = status.json()
+            assert history["status"] == "accepted"
+            assert history["max_credits"] == quote_credits
+            assert history["display_name"] == "完整视频名称"
+    assert register_recovery(recoverable_video("重复确认")).status_code == 409
+    assert act_on_recovery(recovery_id, "discard").json()["batch_id"] == history["batch_id"]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        attempts = list(executor.map(lambda _: act_on_recovery(recovery_id, "retry"), range(2)))
+    assert all(item.json()["batch_id"] == history["batch_id"] for item in attempts)
+    assert _wallet(dsn) == (baseline[0] - quote_credits, baseline[1] + quote_credits)
+    with psycopg.connect(dsn) as raw:
+        from app.customer_idempotency import purge_expired_envelopes
+
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes "
+            "SET created_at='2000-01-01', recovery_expires_at='2000-01-02' WHERE id=%s",
+            (recovery_id,),
+        )
+        assert purge_expired_envelopes(raw, now=datetime.now(UTC)) >= 1
+    assert client.get(recovery_path, params=recovery_scope).json() == history
+
+    def assert_private_recovery(status_code):
+        denied = client.get(recovery_path, params=recovery_scope)
+        assert denied.status_code == status_code, denied.text
+        assert history["batch_id"] not in denied.text
+        assert act_on_recovery(recovery_id, "retry").status_code == status_code
+
+    with monkeypatch.context() as other_actor:
+        other_actor.setitem(
+            client.app.dependency_overrides, get_business_db, lambda: _RouteDb(dsn, outsider)
+        )
+        assert_private_recovery(404)
+    grant = ""
+    assert_private_recovery(404)
+    grant = "controlled-video-v2"
+    assert_private_recovery(409)
+    grant = "controlled-video-v1"
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
+            (next_snapshot, job_id),
+        )
+    assert_private_recovery(409)
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE account_diagnosis_jobs SET report_snapshot_id=%s WHERE id=%s",
+            (snapshot_id, job_id),
+        )
+    wrong_recovery = client.get(
+        recovery_path, params={**recovery_scope, "prompt_version_id": wrong_prompt_id}
+    )
+    assert wrong_recovery.status_code in {404, 409}
+    assert history["batch_id"] not in wrong_recovery.text
+    with psycopg.connect(dsn) as raw:
+        written = raw.execute(
+            "SELECT request_snapshot_json FROM generation_batches WHERE idempotency_key=%s",
+            (recovered_video["idempotency_key"],),
+        ).fetchall()
+        assert len(written) == 1 and video["quote_token"] not in written[0][0]
+        assert raw.execute(
+            "SELECT count(*) FROM wallet_transactions w JOIN generation_tasks t ON t.id=w.task_id "
+            "WHERE t.batch_id=%s AND w.type='RESERVE'",
+            (history["batch_id"],),
+        ).fetchone() == (1,)
+    assert client.post(f"/api/generation-batches/{history['batch_id']}/cancel").status_code == 200
+    assert _wallet(dsn) == baseline
+
+    # 旧版批次先成立，随后 e2556 登记的回执占据旧索引，但这笔登记没有受理。
+    with psycopg.connect(dsn) as raw:
+        assert (
+            raw.execute(
+                "UPDATE customer_idempotency_envelopes SET request_hash=key_digest, result_ref=%s "
+                "WHERE operation='account_diagnosis_video_recovery' AND scope=%s AND result_ref=%s",
+                (old_id, actor.id, recovery_id),
+            ).rowcount
+            == 1
+        )
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes SET result_ref=NULL WHERE id=%s", (recovery_id,)
+        )
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes SET ciphertext=%s, key_version=%s, "
+            "recovery_expires_at=%s, purged_at=NULL WHERE id=%s",
+            (*later_envelope, old_id),
+        )
+    assert client.get(copy_path).json()["payload"] == cloud
+    assert client.get(recovery_path, params=recovery_scope).json() == history
+    assert act_on_recovery(old_id, "retry").json() == history
+    assert act_on_recovery(old_id, "discard").json() == history
+    assert act_on_recovery(str(uuid4()), "discard").status_code == 409
+    assert (
+        register_recovery(not_sent).json()["detail"]["code"] == "DIAGNOSIS_VIDEO_RECOVERY_REQUIRED"
+    )
+    assert (
+        submit(not_sent, old_headers).json()["detail"]["code"]
+        == "DIAGNOSIS_VIDEO_RECOVERY_REQUIRED"
+    )
+    assert register_recovery(recoverable_video("不得用新键登记")).status_code == 409
+    assert client.get(recovery_path, params=recovery_scope).json() == history
+    assert _wallet(dsn) == baseline
+
+    with psycopg.connect(dsn) as raw:
+        # 先前放弃或过期清理留下的旧索引也不遮挡原批。
+        raw.execute(
+            "UPDATE customer_idempotency_envelopes SET ciphertext=NULL, key_version=NULL, "
+            "recovery_expires_at=NULL, purged_at=clock_timestamp()::text WHERE id=%s",
+            (old_id,),
+        )
+    assert client.get(recovery_path, params=recovery_scope).json() == history
+    assert act_on_recovery(old_id, "discard").json() == history
+    assert register_recovery(recoverable_video("清理后也不得再次确认")).status_code == 409
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "DELETE FROM customer_idempotency_envelopes "
+            "WHERE operation='account_diagnosis_video_recovery' AND scope=%s AND result_ref=%s",
+            (actor.id, old_id),
+        )
+    assert client.get(copy_path).json()["payload"] == cloud
+    assert client.get(recovery_path, params=recovery_scope).json() == history
+    assert (
+        client.get(f"/api/generation-batches/{history['batch_id']}").json()["id"]
+        == history["batch_id"]
+    )
+    assert act_on_recovery(recovery_id, "retry").json() == history
+    assert act_on_recovery(recovery_id, "discard").json() == history
+    assert register_recovery(recoverable_video("不能再次确认")).status_code == 409
+    with monkeypatch.context() as other_actor:
+        other_actor.setitem(
+            client.app.dependency_overrides, get_business_db, lambda: _RouteDb(dsn, outsider)
+        )
+        assert_private_recovery(404)
+    grant = ""
+    assert_private_recovery(404)
+    grant = "controlled-video-v1"
+
+    # 无索引且无可靠批次时，即使原拆解确认重放，也不能误认为从未提交。
+    with monkeypatch.context() as historical:
+        historical.setattr(
+            account_diagnosis_video_receipt,
+            "track_new_reference_confirmation",
+            lambda *args, **kwargs: None,
+        )
+        unknown_scope = confirm_new_scope()
+    assert (
+        client.post(
+            f"/api/projects/{project_id}/analysis-tasks",
+            headers={
+                "Idempotency-Key": f"diagnosis-creation:{unknown_scope['confirmation_draft_id']}"
+            },
+            json={"asset_id": source_id, "reuse_existing": True},
+        ).status_code
+        == 202
+    )
+    unknown = client.get(recovery_path, params=unknown_scope)
+    assert (
+        unknown.status_code == 409
+        and unknown.json()["detail"]["code"] == "DIAGNOSIS_VIDEO_HISTORY_UNCERTAIN"
+    )
+    for use_index in (True, False):
+        assert (
+            mint(
+                {
+                    **unknown_scope,
+                    "video": recoverable_video("历史仍未知"),
+                    "recoverable": use_index,
+                }
+            ).json()["detail"]["code"]
+            == "DIAGNOSIS_VIDEO_HISTORY_UNCERTAIN"
+        )
+    # e2556 的原键登记重放可能留下旧占位，仍不能当作新确认。
+    with psycopg.connect(dsn) as raw:
+        from app.customer_idempotency import insert_envelope
+
+        unknown_key = hashlib.sha256(unknown_scope["confirmation_draft_id"].encode()).hexdigest()
+        assert insert_envelope(
+            raw,
+            operation="account_diagnosis_video_recovery",
+            scope=actor.id,
+            key_digest=unknown_key,
+            request_hash=unknown_key,
+        )
+    assert client.get(recovery_path, params=unknown_scope).json() == unknown.json()
+    assert _wallet(dsn) == baseline
+    with psycopg.connect(dsn) as raw:
+        assert raw.execute(
+            "SELECT count(*) FROM wallet_transactions w JOIN generation_tasks t ON t.id=w.task_id "
+            "WHERE t.batch_id=%s AND w.type='RESERVE'",
+            (history["batch_id"],),
+        ).fetchone() == (1,)
+
+    def new_regeneration_source(*, diagnosed: bool) -> dict[str, Any]:
+        body = {**video, "idempotency_key": str(uuid4())}
+        if diagnosed:
+            fresh = confirm_new_scope()
+            assert client.get(recovery_path, params=fresh).json()["status"] == "empty"
+            result = mint({**fresh, "video": body})
+            assert result.status_code == 201, result.text
+            supplied_headers = {"Idempotency-Key": f"diagnosis-video:{result.json()['receipt_id']}"}
+        else:
+            supplied_headers = {}
+        created = submit(body, supplied_headers)
+        assert created.status_code == 201, created.text
+        original = created.json()
+        canceled = client.post(f"/api/generation-batches/{original['id']}/cancel")
+        assert canceled.status_code == 200, canceled.text
+        # 模拟历史上曾提交的失败任务，以通过既有终态门禁。
+        with psycopg.connect(dsn) as raw:
+            raw.execute(
+                "UPDATE generation_tasks SET status='FAILED',submitted_at=now() WHERE id=%s",
+                (original["tasks"][0]["id"],),
+            )
+        return original
+
+    with monkeypatch.context() as no_regeneration_use:
+
+        def unexpected_use(*args, **kwargs):
+            pytest.fail("重生成受理和历史回放阶段不得读取素材或调用生成提供方。")
+
+        no_regeneration_use.setattr(storage, "create_download_intent", unexpected_use)
+        no_regeneration_use.setattr(storage, "get_object", unexpected_use)
+        no_regeneration_use.setattr(FakeH3Provider, "create_image_to_video", unexpected_use)
+        _exercise_paid_regeneration_receipts(dsn, client, actor, outsider, new_regeneration_source)
+
+    stale_video = {**video, "idempotency_key": str(uuid4())}
+    stale_receipt = mint({**confirm_new_scope(), "video": stale_video})
+    assert stale_receipt.status_code == 201, stale_receipt.text
+    return stale_video, {"Idempotency-Key": f"diagnosis-video:{stale_receipt.json()['receipt_id']}"}
+
+
+def test_diagnosis_continuation_scopes_source_first_frame_and_prompt(
+    dsn: str,
+    client: TestClient,
+    actor: CurrentUser,
+    storage: FakeStorageAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.analysis import default_replica_storyboard_payload
+    from app.character_reference_routes import router as references
+    from app.character_routes import router as characters
+    from app.first_frame_routes import router as first_frames
+    from app.first_frames import FakeImageProvider
+    from app.generation_routes import router as generation
+    from app.image_tasks import (
+        acquire_first_frame_task,
+        complete_first_frame_task,
+        prepare_first_frame_task,
+        run_first_frame_task_outside_transaction,
+    )
+    from app.rbac_routes import router as projects
+    from app.source_frame_routes import router as source_frames
+
+    for router in (
+        analysis_router,
+        references,
+        characters,
+        first_frames,
+        generation,
+        source_frames,
+        projects,
+    ):
+        client.app.include_router(router)
+    project_id, asset_a, character = _seed_uploaded_source(
+        dsn, duration_seconds=8, source_content=b"e2172 approved fixture A"
+    )
+    asset_b = "continuation-source-b"
+    analysis_a = "continuation-analysis-a1"
+    later_analysis = "continuation-analysis-a2"
+    analysis_b = "continuation-analysis-b"
+    root = f"/api/projects/{project_id}"
+    body = default_replica_storyboard_payload(8)
+    body["summary"] = "隔离验收摘要"
+    body["duration_seconds"] = 8
+    body["original_script"] = "测试口播一句。"
+    frame = _group_picture(count=1, replace_lead=False)
+    for view in REQUIRED_CHARACTER_VIEW_TYPES:
+        storage.put_object(
+            f"characters/{character}/{view.lower()}.png", frame, content_type="image/png"
+        )
+    frame_uri = storage.put_object("continuation/source-a.png", frame, content_type="image/png").uri
+
+    def seed_asset(raw: Any, name: str, kind: str, uri: str, mime: str) -> None:
+        raw.execute(
+            "INSERT INTO assets (id,project_id,kind,storage_uri,sha256,size_bytes,"
+            "content_type,created_by_user_id) VALUES (%s,%s,%s,%s,%s,16,%s,%s)",
+            (
+                name,
+                project_id,
+                kind,
+                uri,
+                hashlib.sha256(name.encode()).hexdigest(),
+                mime,
+                actor.id,
+            ),
+        )
+
+    def seed_version(
+        raw: Any, name: str, asset: str, kind: str, number: int, payload: dict[str, Any]
+    ) -> None:
+        raw.execute(
+            "INSERT INTO versions "
+            "(id,project_id,asset_id,kind,version_number,payload_json,created_by_user_id) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+            (name, project_id, asset, kind, number, json.dumps(payload), actor.id),
+        )
+
+    def response_data(response: Any, expected_status: int = 200) -> Any:
+        assert response.status_code == expected_status, response.text
+        return response.json()
+
+    with psycopg.connect(dsn) as raw:
+        seed_asset(raw, asset_b, "reference_video", "cos://single-confirmation/b.mp4", "video/mp4")
+        seed_asset(raw, "continuation-frame-b", "source_frame", frame_uri, "image/png")
+        seed_version(
+            raw,
+            "continuation-candidates-b",
+            asset_b,
+            "source_frame_candidates",
+            1,
+            {
+                "source_asset_id": asset_b,
+                "candidates": [{"asset_id": "continuation-frame-b", "timestamp_seconds": 0}],
+            },
+        )
+        for version_id, source_id, number in (
+            (analysis_a, asset_a, 1),
+            (later_analysis, asset_a, 2),
+            (analysis_b, asset_b, 3),
+        ):
+            seed_version(raw, version_id, source_id, "analysis", number, {"analysis": body})
+            raw.execute(
+                "INSERT INTO analysis_tasks "
+                "(id,project_id,asset_id,created_by_user_id,duration_seconds,status,result_version_id)"
+                " VALUES (%s,%s,%s,%s,8,'SUCCEEDED',%s)",
+                (f"{version_id}-task", project_id, source_id, actor.id, version_id),
+            )
+        seed_version(
+            raw,
+            "continuation-shots-a2",
+            asset_a,
+            "shot_card",
+            1,
+            {
+                "source_analysis_version_id": later_analysis,
+                "duration_seconds": 8,
+                "shots": body["shots"],
+            },
+        )
+
+    wallet = _wallet(dsn)
+    source = {"asset_id": asset_a}
+    assert response_data(client.get(f"{root}/source-frames/latest"))["asset_id"] == asset_b
+    assert response_data(client.get(f"{root}/source-frames/latest", params=source)) is None
+    assert response_data(client.get(f"{root}/source-frame-tasks/latest", params=source)) is None
+    assert (
+        response_data(client.get(f"{root}/shot-cards/latest", params={"analysis_id": analysis_a}))
+        is None
+    )
+    a_shot = response_data(
+        client.put(f"/api/analysis/{analysis_a}/shots", json={"shots": body["shots"]})
+    )
+    assert a_shot["asset_id"] == asset_a
+    assert a_shot["payload"]["source_analysis_version_id"] == analysis_a
+
+    source_task = response_data(
+        client.post(
+            f"{root}/source-frames/extract",
+            json={**source, "timestamps_seconds": [0]},
+        ),
+        202,
+    )
+    assert source_task["asset_id"] == asset_a
+    with psycopg.connect(dsn) as raw:
+        # 替身只归档已知帧，HTTP 受理、授权和确认继续使用生产实现。
+        seed_asset(raw, "continuation-frame-a", "source_frame", frame_uri, "image/png")
+        for number, source_id, suffix in ((2, asset_a, "a"), (3, asset_b, "b-new")):
+            seed_version(
+                raw,
+                f"continuation-candidates-{suffix}",
+                source_id,
+                "source_frame_candidates",
+                number,
+                {
+                    "source_asset_id": source_id,
+                    "candidates": [
+                        {
+                            "asset_id": "continuation-frame-a"
+                            if suffix == "a"
+                            else "continuation-frame-b",
+                            "timestamp_seconds": 0,
+                        }
+                    ],
+                },
+            )
+        raw.execute(
+            "UPDATE source_frame_tasks SET status='SUCCEEDED', result_version_id=%s WHERE id=%s",
+            ("continuation-candidates-a", source_task["id"]),
+        )
+    assert response_data(client.get(f"{root}/source-frames/latest", params=source))["id"] == (
+        "continuation-candidates-a"
+    )
+    assert (
+        response_data(client.get(f"{root}/source-frame-tasks/latest", params=source))["id"]
+        == source_task["id"]
+    )
+    confirm_source = {
+        "source_asset_id": asset_a,
+        "source_frame_candidates_version_id": "continuation-candidates-a",
+        "source_frame_asset_id": "continuation-frame-a",
+        "character_features": {
+            "orientation": "FRONT",
+            "shot_size": "FULL_BODY",
+            "face_visible": True,
+            "body_completeness": "FULL_BODY",
+        },
+    }
+    assert (
+        client.post(
+            f"{root}/source-frames/confirm",
+            json={
+                **confirm_source,
+                "source_frame_asset_id": "continuation-frame-b",
+            },
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            f"{root}/source-frames/confirm",
+            json={
+                **confirm_source,
+                "source_frame_candidates_version_id": "continuation-candidates-b",
+            },
+        ).status_code
+        == 409
+    )
+    selected = response_data(client.post(f"{root}/source-frames/confirm", json=confirm_source))
+    assert selected["asset_id"] == "continuation-frame-a"
+    b_selection = response_data(
+        client.post(
+            f"{root}/source-frames/confirm",
+            json={
+                "source_frame_asset_id": "continuation-frame-b",
+            },
+        )
+    )
+    assert (
+        response_data(client.get(f"{root}/source-frames/selection/latest", params=source))["id"]
+        == selected["id"]
+    )
+    response_data(client.put(f"{root}/main-character", json={"character_version_id": character}))
+    source_scope = {"source_frame_selection_version_id": selected["id"]}
+    reference = response_data(
+        client.post(
+            f"{root}/character-reference-selection",
+            json={
+                **source_scope,
+                "source_asset_id": asset_a,
+                "character_version_id": character,
+            },
+        ),
+        201,
+    )
+    assert reference["source_frame_version_id"] == selected["id"]
+    first_scope = {"analysis_id": analysis_a, **source_scope}
+    first_data = {
+        **first_scope,
+        "shot_card_version_id": a_shot["id"],
+        "quantity": 2,
+        "character_version_id": character,
+        "character_reference_selection_id": reference["id"],
+        "idempotency_key": "continuation-a1-first-frame",
+    }
+    assert (
+        response_data(client.get(f"{root}/first-frame-tasks/active-or-latest", params=first_scope))
+        is None
+    )
+    assert _wallet(dsn) == wallet
+    assert (
+        client.post(
+            f"{root}/first-frame-tasks",
+            json={
+                **first_data,
+                "shot_card_version_id": "continuation-shots-a2",
+            },
+        ).status_code
+        == 409
+    )
+    assert _wallet(dsn) == wallet
+    first_task = response_data(client.post(f"{root}/first-frame-tasks", json=first_data), 202)
+    replay = response_data(client.post(f"{root}/first-frame-tasks", json=first_data), 202)
+    assert first_task["id"] == replay["id"]
+    assert _wallet(dsn) == (wallet[0] - 4, wallet[1] + 4)
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        lease = acquire_first_frame_task(conn, worker_id="controlled-continuation")
+        assert lease is not None and lease.id == first_task["id"]
+        prepared = prepare_first_frame_task(
+            conn,
+            lease=lease,
+            provider=FakeImageProvider(),
+            quality_inspector=FakeFirstFrameQualityInspector(),
+        )
+        assert prepared.plan.source_frame_asset_id == "continuation-frame-a"
+        assert prepared.plan.project_appearance.source_analysis_version_id == analysis_a
+        assert prepared.plan.project_appearance.shot_card_version_id == a_shot["id"]
+    work, stored = run_first_frame_task_outside_transaction(prepared, storage=storage)
+    with psycopg.connect(dsn) as raw:
+        complete_first_frame_task(
+            BusinessConnection.postgres(raw),
+            prepared=prepared,
+            work=work,
+            stored=stored,
+        )
+    candidate = response_data(client.get(f"{root}/first-frames/latest", params=first_scope))
+    image, next_image = candidate["payload"]["candidates"]
+    select_first = {
+        **first_scope,
+        "first_frame_candidates_version_id": candidate["id"],
+        "first_frame_asset_id": image["asset_id"],
+    }
+    assert (
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                **select_first,
+                "analysis_id": later_analysis,
+            },
+        ).status_code
+        == 409
+    )
+    first = response_data(client.post(f"{root}/first-frames/confirm", json=select_first))
+    assert (
+        response_data(client.get(f"{root}/first-frames/selection/latest", params=first_scope))["id"]
+        == first["id"]
+    )
+    final_scope = {
+        "analysis_id": analysis_a,
+        "shot_card_version_id": a_shot["id"],
+        "first_frame_selection_version_id": first["id"],
+    }
+    with psycopg.connect(dsn) as raw:
+        seed_version(
+            raw,
+            "continuation-prompt-a2",
+            image["asset_id"],
+            "h3_prompt",
+            1,
+            {
+                "final_composition": True,
+                "shot_card_version_id": "continuation-shots-a2",
+                "first_frame_asset_id": image["asset_id"],
+                "first_frame_selection_version_id": first["id"],
+                "source_analysis_version_id": later_analysis,
+            },
+        )
+    assert response_data(client.get(f"{root}/prompts/latest")) == {
+        "version": None,
+        "stale": False,
+        "stale_reasons": [],
+    }
+    assert (
+        response_data(client.get(f"{root}/prompts/latest", params=final_scope))["version"] is None
+    )
+    script = response_data(
+        client.post(
+            f"{root}/scripts",
+            json={
+                "analysis_id": analysis_a,
+                "shot_card_version_id": a_shot["id"],
+                "source": "custom",
+                "text": "测试口播一句。",
+            },
+        )
+    )
+    final_payload = {
+        **final_scope,
+        "script_version_id": script["id"],
+        "first_frame_asset_id": image["asset_id"],
+        "resolution": "768P",
+        "ratio": "adaptive",
+        "output_duration_seconds": 8,
+    }
+    assert (
+        client.post(
+            f"{root}/prompts/compile",
+            json={
+                **final_payload,
+                "analysis_id": later_analysis,
+            },
+        ).status_code
+        == 409
+    )
+    final = response_data(client.post(f"{root}/prompts/compile", json=final_payload))
+    assert final["payload"]["source_analysis_version_id"] == analysis_a
+    assert final["payload"]["first_frame_asset_id"] == image["asset_id"]
+    assert final["payload"]["shot_card_version_id"] == a_shot["id"]
+    restored = response_data(client.get(f"{root}/prompts/latest", params=final_scope))
+    assert not restored["stale"] and restored["version"]["id"] == final["id"]
+    assert response_data(client.get(f"{root}/scripts/latest")) == {
+        "version": None,
+        "stale": False,
+        "stale_reasons": [],
+    }
+    stale_video, stale_headers = _exercise_diagnosis_video_receipt(
+        dsn,
+        client,
+        actor,
+        storage,
+        monkeypatch,
+        project_id=project_id,
+        source_id=asset_a,
+        analysis_id=analysis_a,
+        wrong_asset_id=next_image["asset_id"],
+        wrong_prompt_id="continuation-prompt-a2",
+        prompt=final,
+    )
+
+    a2_scope = {**first_scope, "analysis_id": later_analysis}
+    with psycopg.connect(dsn) as raw:
+        seed_version(
+            raw,
+            "a2-frame-candidates",
+            candidate["asset_id"],
+            "first_frame_candidates",
+            candidate["version_number"] + 1,
+            {
+                **candidate["payload"],
+                "project_appearance": {"source_analysis_version_id": later_analysis},
+            },
+        )
+    a2_first = response_data(
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                **select_first,
+                **a2_scope,
+                "first_frame_candidates_version_id": "a2-frame-candidates",
+            },
+        )
+    )
+    assert not response_data(client.get(f"{root}/prompts/latest", params=final_scope))["stale"]
+    replaced = response_data(
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                **select_first,
+                "first_frame_asset_id": next_image["asset_id"],
+            },
+        )
+    )
+    assert (
+        response_data(client.get(f"{root}/first-frames/selection/latest", params=a2_scope))["id"]
+        == a2_first["id"]
+    )
+    old = client.get(f"{root}/prompts/latest", params=final_scope)
+    assert old.status_code == 409
+    assert old.json()["detail"]["code"] == "FIRST_FRAME_SELECTION_SUPERSEDED"
+    stale_submit = client.post(
+        "/api/independent/video-tasks", json=stale_video, headers=stale_headers
+    )
+    assert stale_submit.status_code == 409
+    assert stale_submit.json()["detail"]["code"] == "FIRST_FRAME_SELECTION_SUPERSEDED"
+    assert client.post(f"{root}/prompts/compile", json=final_payload).status_code == 409
+    next_scope = {**final_scope, "first_frame_selection_version_id": replaced["id"]}
+    assert response_data(client.get(f"{root}/prompts/latest", params=next_scope))["version"] is None
+    new_final = response_data(
+        client.post(
+            f"{root}/prompts/compile",
+            json={
+                **final_payload,
+                **next_scope,
+                "first_frame_asset_id": next_image["asset_id"],
+            },
+        )
+    )
+    assert (
+        response_data(client.get(f"{root}/prompts/latest", params=next_scope))["version"]["id"]
+        == new_final["id"]
+    )
+
+    # A 重取帧产生项目最新候选，普通链路仍按当前参考 B 读取和确认。
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE assets SET created_at='2030-01-01' WHERE id=%s", (asset_b,))
+        seed_version(
+            raw,
+            "continuation-candidates-a-next",
+            asset_a,
+            "source_frame_candidates",
+            4,
+            {
+                "source_asset_id": asset_a,
+                "candidates": [
+                    {"asset_id": "continuation-frame-a", "timestamp_seconds": 0},
+                ],
+            },
+        )
+    assert response_data(client.get(root))["reference_asset_id"] == asset_b
+    assert client.get(f"{root}/prompts/latest", params=next_scope).status_code == 409
+    assert (
+        response_data(client.get(f"{root}/source-frames/latest", params=source))["id"]
+        == "continuation-candidates-a-next"
+    )
+    assert response_data(client.get(f"{root}/source-frames/latest"))["asset_id"] == asset_b
+    assert (
+        response_data(client.get(f"{root}/source-frames/selection/latest"))["id"]
+        == b_selection["id"]
+    )
+    assert (
+        client.post(
+            f"{root}/source-frames/confirm",
+            json={
+                "source_frame_asset_id": "continuation-frame-a",
+            },
+        ).status_code
+        == 422
+    )
+    ordinary_b = response_data(
+        client.post(
+            f"{root}/source-frames/confirm",
+            json={
+                "source_frame_asset_id": "continuation-frame-b",
+            },
+        )
+    )
+    b_reference = response_data(
+        client.post(
+            f"{root}/character-reference-selection",
+            json={
+                "source_frame_selection_version_id": ordinary_b["id"],
+                "character_version_id": character,
+            },
+        ),
+        201,
+    )
+    assert b_reference["source_frame_version_id"] == ordinary_b["id"]
+    assert response_data(client.get(f"{root}/first-frames/latest")) is None
+    assert response_data(client.get(f"{root}/first-frames/history")) == []
+    assert response_data(client.get(f"{root}/first-frames/selection/latest")) is None
+    assert response_data(client.get(f"{root}/first-frame-tasks/active-or-latest")) is None
+    assert (
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                "first_frame_candidates_version_id": candidate["id"],
+                "first_frame_asset_id": image["asset_id"],
+            },
+        ).status_code
+        == 409
+    )
+
+    b_shots = response_data(
+        client.put(f"/api/analysis/{analysis_b}/shots", json={"shots": body["shots"]})
+    )
+    b_main = response_data(client.get(f"{root}/main-character"))
+    with psycopg.connect(dsn) as raw:
+        seed_asset(raw, "first-frame-b", "first_frame", frame_uri, "image/png")
+        seed_version(
+            raw,
+            "b-frame-candidates",
+            ordinary_b["asset_id"],
+            "first_frame_candidates",
+            candidate["version_number"] + 2,
+            {
+                "source_frame_selection_version_id": ordinary_b["id"],
+                "main_character_version_id": b_main["version_id"],
+                "character_reference_selection_id": b_reference["id"],
+                "character_version_id": character,
+                "candidates": [{"asset_id": "first-frame-b", "quality": {"passed": True}}],
+            },
+        )
+    assert response_data(client.get(f"{root}/first-frames/latest"))["id"] == "b-frame-candidates"
+    b_first = response_data(
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                "first_frame_asset_id": "first-frame-b",
+            },
+        )
+    )
+    assert response_data(client.get(f"{root}/first-frames/selection/latest"))["id"] == b_first["id"]
+    b_script = response_data(
+        client.post(
+            f"{root}/scripts",
+            json={
+                "shot_card_version_id": b_shots["id"],
+                "source": "custom",
+                "text": "测试口播一句。",
+            },
+        )
+    )
+    b_final = response_data(
+        client.post(
+            f"{root}/prompts/compile",
+            json={
+                "shot_card_version_id": b_shots["id"],
+                "script_version_id": b_script["id"],
+                "first_frame_asset_id": "first-frame-b",
+                "output_duration_seconds": 8,
+            },
+        )
+    )
+    ordinary_prompt = response_data(client.get(f"{root}/prompts/latest"))
+    assert not ordinary_prompt["stale"] and ordinary_prompt["version"]["id"] == b_final["id"]
+    assert response_data(client.get(f"{root}/shot-cards/latest"))["id"] == b_shots["id"]
+    with psycopg.connect(dsn) as raw:
+        generation_counts_before = raw.execute(
+            "SELECT (SELECT count(*) FROM generation_batches),"
+            " (SELECT count(*) FROM generation_tasks),"
+            " (SELECT count(*) FROM wallet_transactions)"
+        ).fetchone()
+
+    # 显式 A 在普通 B 之后保存，项目当前参考素材仍是 B。
+    selected_again = response_data(
+        client.post(
+            f"{root}/source-frames/confirm",
+            json={
+                **confirm_source,
+                "source_frame_candidates_version_id": "continuation-candidates-a-next",
+            },
+        )
+    )
+    assert selected_again["id"] != selected["id"]
+    new_first_scope = {
+        **first_scope,
+        "source_frame_selection_version_id": selected_again["id"],
+    }
+    with psycopg.connect(dsn) as raw:
+        seed_version(
+            raw,
+            "a1-after-b-first-candidates",
+            candidate["asset_id"],
+            "first_frame_candidates",
+            candidate["version_number"] + 3,
+            {
+                **candidate["payload"],
+                "source_frame_selection_version_id": selected_again["id"],
+            },
+        )
+    next_a_reference = response_data(
+        client.post(
+            f"{root}/character-reference-selection",
+            json={
+                "source_frame_selection_version_id": selected_again["id"],
+                "source_asset_id": asset_a,
+                "character_version_id": character,
+            },
+        ),
+        201,
+    )
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "UPDATE versions SET payload_json=jsonb_set(payload_json::jsonb,"
+            " '{character_reference_selection_id}', to_jsonb(%s::text))::text WHERE id=%s",
+            (next_a_reference["id"], "a1-after-b-first-candidates"),
+        )
+    next_a_first = response_data(
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                **select_first,
+                **new_first_scope,
+                "first_frame_candidates_version_id": "a1-after-b-first-candidates",
+            },
+        )
+    )
+    next_a_scope = {
+        **final_scope,
+        "first_frame_selection_version_id": next_a_first["id"],
+    }
+    next_a_script = response_data(
+        client.post(
+            f"{root}/scripts",
+            json={
+                "analysis_id": analysis_a,
+                "shot_card_version_id": a_shot["id"],
+                "source": "custom",
+                "text": "显式 A 再次确认的口播。",
+            },
+        )
+    )
+    next_a_final = response_data(
+        client.post(
+            f"{root}/prompts/compile",
+            json={**final_payload, **next_a_scope, "script_version_id": next_a_script["id"]},
+        )
+    )
+    assert response_data(client.get(root))["reference_asset_id"] == asset_b
+    a_state = response_data(client.get(f"{root}/prompts/latest", params=next_a_scope))
+    assert a_state["version"]["id"] == next_a_final["id"]
+    assert a_state["version"]["payload"]["script_version_id"] == next_a_script["id"]
+    assert not a_state["stale"]
+    late_a_shot = response_data(
+        client.put(f"/api/analysis/{analysis_a}/shots", json={"shots": body["shots"]})
+    )
+    assert late_a_shot["id"] != a_shot["id"]
+    with psycopg.connect(dsn) as raw:
+        seed_version(raw, "continuation-analysis-a3", asset_a, "analysis", 4, {"analysis": body})
+    assert response_data(client.get(f"{root}/analysis/latest"))["id"] == analysis_b
+    restored_b_shots = response_data(client.get(f"{root}/shot-cards/latest"))
+    assert restored_b_shots["id"] == b_shots["id"]
+    assert restored_b_shots["asset_id"] == asset_b
+    assert (
+        response_data(client.get(f"{root}/shot-cards/latest", params={"analysis_id": analysis_a}))[
+            "id"
+        ]
+        == late_a_shot["id"]
+    )
+    assert response_data(client.get(f"{root}/first-frames/selection/latest"))["id"] == b_first["id"]
+    b_script_state = response_data(client.get(f"{root}/scripts/latest"))
+    assert b_script_state["version"]["id"] == b_script["id"]
+    assert not b_script_state["stale"]
+    ordinary_after_a = response_data(client.get(f"{root}/prompts/latest"))
+    with psycopg.connect(dsn) as raw:
+        assert raw.execute(
+            "SELECT count(*) FROM generation_batches WHERE project_id = %s", (project_id,)
+        ).fetchone() == (0,)
+        assert raw.execute(
+            "SELECT count(*) FROM publish_records WHERE user_id = %s", (actor.id,)
+        ).fetchone() == (0,)
+    assert _wallet(dsn) == (wallet[0] - 4, wallet[1])
+    assert ordinary_after_a["version"]["id"] == b_final["id"], {
+        "returned_asset": ordinary_after_a["version"]["asset_id"],
+        "expected_asset": "first-frame-b",
+        "returned_is_latest_a": ordinary_after_a["version"]["id"] == next_a_final["id"],
+        "stale": ordinary_after_a["stale"],
+        "reasons": ordinary_after_a["stale_reasons"],
+    }
+    assert not ordinary_after_a["stale"]
+    assert (
+        client.post(
+            f"{root}/scripts",
+            json={
+                "shot_card_version_id": late_a_shot["id"],
+                "source": "custom",
+                "text": "错误来源",
+            },
+        ).json()["detail"]["code"]
+        == "SHOT_CARD_STALE"
+    )
+
+    revised_b_script = response_data(
+        client.post(
+            f"{root}/scripts",
+            json={
+                "shot_card_version_id": restored_b_shots["id"],
+                "source": "custom",
+                "text": "普通 B 更新后的口播。",
+            },
+        )
+    )
+    stale_b = response_data(client.get(f"{root}/prompts/latest"))
+    assert stale_b["version"]["id"] == b_final["id"]
+    assert stale_b["stale_reasons"] == ["SCRIPT_SUPERSEDED"]
+    final_b_again = response_data(
+        client.post(
+            f"{root}/prompts/compile",
+            json={
+                "shot_card_version_id": b_shots["id"],
+                "script_version_id": revised_b_script["id"],
+                "first_frame_asset_id": "first-frame-b",
+                "output_duration_seconds": 8,
+            },
+        )
+    )
+    restored_b = response_data(client.get(f"{root}/prompts/latest"))
+    assert restored_b["version"]["id"] == final_b_again["id"] and not restored_b["stale"]
+    assert (
+        b_final["version_number"] < next_a_final["version_number"] < final_b_again["version_number"]
+    )
+    assert final_b_again["payload"]["shot_card_version_id"] == restored_b_shots["id"]
+    assert final_b_again["payload"]["confirmed_script_text"] == "普通 B 更新后的口播。"
+    with psycopg.connect(dsn) as raw:
+        assert (
+            raw.execute(
+                "SELECT (SELECT count(*) FROM generation_batches),"
+                " (SELECT count(*) FROM generation_tasks),"
+                " (SELECT count(*) FROM wallet_transactions)"
+            ).fetchone()
+            == generation_counts_before
+        )
+    a_state = client.get(f"{root}/prompts/latest", params=next_a_scope)
+    assert a_state.status_code == 409 and a_state.json()["detail"]["code"] == "SHOT_CARD_STALE"
+    with psycopg.connect(dsn) as raw:
+        seed_version(
+            raw,
+            "continuation-candidates-b-next",
+            asset_b,
+            "source_frame_candidates",
+            20,
+            {
+                "source_asset_id": asset_b,
+                "candidates": [{"asset_id": "continuation-frame-b", "timestamp_seconds": 1}],
+            },
+        )
+        seed_version(
+            raw,
+            "continuation-shots-b-next",
+            asset_b,
+            "shot_card",
+            20,
+            {"source_analysis_version_id": analysis_b, "shots": body["shots"]},
+        )
+    stale_b = response_data(client.get(f"{root}/prompts/latest"))
+    assert stale_b["version"]["id"] == final_b_again["id"]
+    assert set(stale_b["stale_reasons"]) == {
+        "SCRIPT_SUPERSEDED",
+        "SHOT_CARD_SUPERSEDED",
+        "FIRST_FRAME_SUPERSEDED",
+    }
+    b_script_state = response_data(client.get(f"{root}/scripts/latest"))
+    assert b_script_state["version"]["id"] == revised_b_script["id"]
+    assert b_script_state["stale"] and b_script_state["stale_reasons"] == ["SHOT_CARD_SUPERSEDED"]
+    assert (
+        response_data(client.get(f"{root}/shot-cards/latest"))["id"] == "continuation-shots-b-next"
+    )
+    assert (
+        client.post(
+            f"{root}/scripts",
+            json={"shot_card_version_id": b_shots["id"], "source": "custom", "text": "旧分镜"},
+        ).json()["detail"]["code"]
+        == "SHOT_CARD_STALE"
+    )
+    with psycopg.connect(dsn) as raw:
+        seed_version(
+            raw, "continuation-analysis-b-next", asset_b, "analysis", 5, {"analysis": body}
+        )
+    assert (
+        response_data(client.get(f"{root}/analysis/latest"))["id"] == "continuation-analysis-b-next"
+    )
+    assert response_data(client.get(f"{root}/shot-cards/latest")) is None
+
+    with psycopg.connect(dsn) as raw:
+        seed_asset(
+            raw,
+            "current-without-frames",
+            "reference_video",
+            "cos://single-confirmation/new.mp4",
+            "video/mp4",
+        )
+        raw.execute("UPDATE assets SET created_at='2031-01-01' WHERE id='current-without-frames'")
+    assert response_data(client.get(f"{root}/source-frames/latest")) is None
+    assert response_data(client.get(f"{root}/source-frames/selection/latest")) is None
+    assert client.get(f"{root}/analysis/latest").status_code == 404
+    assert response_data(client.get(f"{root}/shot-cards/latest")) is None
+    assert response_data(client.get(f"{root}/prompts/latest")) == {
+        "version": None,
+        "stale": False,
+        "stale_reasons": [],
+    }
+    assert response_data(client.get(f"{root}/scripts/latest")) == {
+        "version": None,
+        "stale": False,
+        "stale_reasons": [],
+    }
+    assert (
+        client.post(
+            f"{root}/source-frames/confirm",
+            json={
+                "source_frame_asset_id": "continuation-frame-b",
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        response_data(client.get(f"{root}/source-frames/latest", params=source))["asset_id"]
+        == asset_a
+    )
+    with psycopg.connect(dsn) as raw:
+        assert raw.execute(
+            "SELECT count(*) FROM analysis_tasks WHERE project_id = %s", (project_id,)
+        ).fetchone() == (3,)
+        assert raw.execute(
+            "SELECT count(*) FROM generation_batches WHERE project_id = %s", (project_id,)
+        ).fetchone() == (0,)
+        assert raw.execute(
+            "SELECT count(*) FROM publish_records WHERE user_id = %s", (actor.id,)
+        ).fetchone() == (0,)
+    assert _wallet(dsn) == (wallet[0] - 4, wallet[1])
+
+
+def test_ordinary_prompt_restores_legacy_project_without_current_reference(
+    dsn: str, client: TestClient, actor: CurrentUser
+) -> None:
+    from app.analysis import default_replica_storyboard_payload
+    from app.generation_routes import router as generation
+
+    client.app.include_router(generation)
+    client.app.include_router(analysis_router)
+    project_id = "legacy-unscoped-prompt-project"
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO users (id,username,display_name,role) VALUES (%s,%s,%s,'customer') "
+            "ON CONFLICT (id) DO NOTHING",
+            (actor.id, actor.id, actor.id),
+        )
+        raw.execute(
+            "INSERT INTO projects (id,owner_user_id,name) VALUES (%s,%s,'旧普通项目')",
+            (project_id, actor.id),
+        )
+        for version_id, kind, payload in (
+            (
+                "legacy-prompt-candidates",
+                "first_frame_candidates",
+                {"candidates": [{"asset_id": "legacy-frame", "quality": {"passed": True}}]},
+            ),
+            (
+                "legacy-prompt-first",
+                "first_frame_selection",
+                {
+                    "first_frame_asset_id": "legacy-frame",
+                    "first_frame_candidates_version_id": "legacy-prompt-candidates",
+                },
+            ),
+            (
+                "legacy-final-prompt",
+                "h3_prompt",
+                {"first_frame_asset_id": "legacy-frame", "prompt_text": "已保存的旧项目终稿"},
+            ),
+            ("legacy-analysis", "analysis", {"analysis": default_replica_storyboard_payload(8)}),
+            (
+                "legacy-shot-card",
+                "shot_card",
+                {
+                    "source_analysis_version_id": "legacy-analysis",
+                    "shots": default_replica_storyboard_payload(8)["shots"],
+                },
+            ),
+            (
+                "legacy-script",
+                "script",
+                {"shot_card_version_id": "legacy-shot-card", "full_text": "已保存的旧项目口播"},
+            ),
+        ):
+            raw.execute(
+                "INSERT INTO versions (id,project_id,kind,version_number,payload_json) "
+                "VALUES (%s,%s,%s,1,%s)",
+                (version_id, project_id, kind, json.dumps(payload)),
+            )
+    response = client.get(f"/api/projects/{project_id}/prompts/latest")
+    assert response.status_code == 200, response.text
+    assert response.json()["version"]["id"] == "legacy-final-prompt"
+    assert not response.json()["stale"]
+    script = client.get(f"/api/projects/{project_id}/scripts/latest")
+    assert script.status_code == 200, script.text
+    assert script.json()["version"]["id"] == "legacy-script"
+    assert not script.json()["stale"]
+    assert (
+        client.get(f"/api/projects/{project_id}/analysis/latest").json()["id"] == "legacy-analysis"
+    )
+    assert (
+        client.get(f"/api/projects/{project_id}/shot-cards/latest").json()["id"]
+        == "legacy-shot-card"
+    )
+    saved = client.post(
+        f"/api/projects/{project_id}/scripts",
+        json={"shot_card_version_id": "legacy-shot-card", "source": "custom", "text": "旧项目续写"},
+    )
+    assert saved.status_code == 200, saved.text
+
+
+def test_diagnosis_topic_confirmation_hands_off_only_the_authorized_brief(
+    dsn: str,
+    actor: CurrentUser,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", SETTINGS_KEY)
+    _seed_case(dsn, duration_seconds=13, case_kind="topic-handoff")
+    monkeypatch.setenv(
+        "VIDEO_REPLICA_CUSTOMER_IDEMPOTENCY_AEAD_KEY", Fernet.generate_key().decode("ascii")
+    )
+    brief = DiagnosisTopic(
+        topicId="villa-budget-1",
+        actionIds=["topic-pool"],
+        titleCandidates=["读预算", "看范围", "查单位"],
+        opening="展示已获授权的脱敏清单。",
+        format="清单解读",
+        durationSeconds=35,
+        materials=["缺项，请补充：可公开的预算清单"],
+        rationale=DiagnosisFinding(
+            kind="inferred", text="回应同版选题行动", evidenceRefs=["own-topic"]
+        ),
+        evidenceRefs=["own-topic"],
+    )
+    selection = CreationSelection(
+        reportId="controlled-topic-report",
+        snapshotVersion=2,
+        kind="topic",
+        itemId=brief.topicId,
+    )
+    binding = CreationBinding(
+        snapshotId="controlled-topic-snapshot",
+        taskId="controlled-topic-task",
+        actorId=actor.id,
+        accountId="controlled-own-account",
+        walletOwnerId=actor.id,
+        authorizationVersion="controlled-topic-version",
+        topic=brief,
+    )
+
+    def read_binding(
+        _conn: BusinessConnection, requester: CurrentUser, selected: CreationSelection
+    ) -> CreationBinding | None:
+        return binding if requester.id == actor.id and selected == selection else None
+
+    draft_id = uuid4()
+    initial_wallet = _wallet(dsn)
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        first = prepare_creation(
+            conn, actor=actor, selection=selection, draft_id=draft_id, read_binding=read_binding
+        )
+        repeated = prepare_creation(
+            conn, actor=actor, selection=selection, draft_id=draft_id, read_binding=read_binding
+        )
+        assert first == repeated
+    for _ in range(2):
+        with psycopg.connect(dsn) as raw:
+            confirmed = confirm_topic_creation(
+                BusinessConnection.postgres(raw),
+                actor=actor,
+                draft_id=draft_id,
+                read_binding=read_binding,
+            )
+            assert confirmed.reportId == selection.reportId
+            assert confirmed.snapshotVersion == selection.snapshotVersion
+            assert confirmed.actorId == actor.id
+            assert confirmed.model_dump(exclude={"reportId", "snapshotVersion", "actorId"}) == (
+                brief.model_dump()
+            )
+    assert _wallet(dsn) == initial_wallet
 
 
 @pytest.mark.parametrize(

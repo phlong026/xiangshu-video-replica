@@ -26,6 +26,7 @@ export function SourceFrameSelection({
   projectId,
   readOnly = false,
   referenceAssetId,
+  confirmedSourceOnly = false,
   simplified = false,
   videoDurationSeconds = null,
 }: {
@@ -39,11 +40,13 @@ export function SourceFrameSelection({
   projectId: string;
   readOnly?: boolean;
   referenceAssetId: string | null;
+  confirmedSourceOnly?: boolean;
   // 详情页默认只呈现自动处理状态；候选预览与更换入口收进低频操作区。
   simplified?: boolean;
   videoDurationSeconds?: number | null;
 }) {
   const [candidates, setCandidates] = useState<SourceFrameCandidate[]>([]);
+  const [candidatesVersionId, setCandidatesVersionId] = useState("");
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const [failedPreviewAssetIds, setFailedPreviewAssetIds] = useState<string[]>(
     [],
@@ -52,7 +55,7 @@ export function SourceFrameSelection({
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
-  const inputContext = `${projectId}\0${referenceAssetId ?? ""}`;
+  const inputContext = `${projectId}\0${referenceAssetId ?? ""}\0${confirmedSourceOnly}`;
   const [loadedInputContext, setLoadedInputContext] = useState(inputContext);
   const [candidateInputContext, setCandidateInputContext] =
     useState(inputContext);
@@ -97,9 +100,13 @@ export function SourceFrameSelection({
     setError("");
     setStatus("");
     try {
-      const [version, selection, latestTask] = await Promise.all([
-        getLatestProjectSourceFrames(projectId),
-        getLatestProjectSourceFrameSelection(projectId),
+      const scope =
+        confirmedSourceOnly && referenceAssetId
+          ? ([referenceAssetId] as const)
+          : [];
+      const [receivedVersion, selection, receivedTask] = await Promise.all([
+        getLatestProjectSourceFrames(projectId, ...scope),
+        getLatestProjectSourceFrameSelection(projectId, ...scope),
         referenceAssetId
           ? getLatestProjectSourceFrameTask(projectId, referenceAssetId)
           : Promise.resolve(null),
@@ -107,6 +114,23 @@ export function SourceFrameSelection({
       if (!isCurrentRequest()) {
         return;
       }
+      const version =
+        referenceAssetId &&
+        (receivedVersion?.project_id !== projectId ||
+          receivedVersion?.asset_id !== referenceAssetId ||
+          receivedVersion?.kind !== "source_frame_candidates" ||
+          ((confirmedSourceOnly ||
+            receivedVersion?.payload.source_asset_id !== undefined) &&
+            receivedVersion?.payload.source_asset_id !== referenceAssetId))
+          ? null
+          : receivedVersion;
+      const latestTask =
+        confirmedSourceOnly &&
+        (receivedTask?.project_id !== projectId ||
+          receivedTask?.asset_id !== referenceAssetId)
+          ? null
+          : receivedTask;
+      setCandidatesVersionId(version?.id ?? "");
       setLoadedInputContext(inputContext);
       setCandidateInputContext(inputContext);
       if (
@@ -157,7 +181,13 @@ export function SourceFrameSelection({
         setFailedPreviewAssetIds([]);
         setSelectedAssetId("");
         onSelectionChange?.(null);
-        setStatus(selection.stale ? "候选已更新，正在自动选择源画面。" : "");
+        setStatus(
+          confirmedSourceOnly
+            ? "已确认素材还没有候选，请取出画面。"
+            : selection.stale
+              ? "候选已更新，正在自动选择源画面。"
+              : "",
+        );
         if (latestTask?.status === "FAILED") {
           setActiveTask(null);
           setError(
@@ -174,6 +204,7 @@ export function SourceFrameSelection({
         // 候选生成后由下方流程自动选取并确认；readOnly 不触发写操作（契约红线 6）。
         if (
           !readOnly &&
+          !confirmedSourceOnly &&
           referenceAssetId &&
           autoExtractProjectRef.current !== projectId
         ) {
@@ -240,7 +271,20 @@ export function SourceFrameSelection({
       setPreviewUrls({});
       setFailedPreviewAssetIds([]);
       const confirmedAssetId = selection.version?.payload.source_frame_asset_id;
-      if (typeof confirmedAssetId === "string" && !selection.stale) {
+      if (
+        typeof confirmedAssetId === "string" &&
+        !selection.stale &&
+        (!referenceAssetId ||
+          payload.candidates.some(
+            (candidate) => candidate.asset_id === confirmedAssetId,
+          )) &&
+        (!confirmedSourceOnly ||
+          (selection.version?.project_id === projectId &&
+            selection.version?.kind === "source_frame_selection" &&
+            selection.version?.payload.source_frame_candidates_version_id ===
+              version.id &&
+            selection.version?.asset_id === confirmedAssetId))
+      ) {
         setSelectedAssetId(confirmedAssetId);
         setStatus("已确认源画面，将保留原视频的构图与动作。");
         onSelectionChange?.(selection.version);
@@ -297,6 +341,7 @@ export function SourceFrameSelection({
       }
     }
   }, [
+    confirmedSourceOnly,
     onSelectionChange,
     inputContext,
     projectId,
@@ -346,6 +391,12 @@ export function SourceFrameSelection({
       enqueuePending = false;
       setBusy(false);
       setStatus(sourceFrameTaskStatus(task));
+      if (
+        confirmedSourceOnly &&
+        (task.project_id !== projectId || task.asset_id !== referenceAssetId)
+      ) {
+        throw new Error("取帧任务与已确认的素材不一致。");
+      }
       await waitForSourceFrameTask(task.id);
       if (requestId !== loadRequestId.current) {
         return;
@@ -418,7 +469,11 @@ export function SourceFrameSelection({
   }
 
   async function handleConfirm() {
-    if (readOnly || contextLoading) {
+    if (
+      readOnly ||
+      !materialReady ||
+      (confirmedSourceOnly && (!referenceAssetId || !candidatesVersionId))
+    ) {
       return;
     }
     if (!selectedAssetId || !previewUrls[selectedAssetId]) {
@@ -434,9 +489,25 @@ export function SourceFrameSelection({
         projectId,
         selectedAssetId,
         featureSuggestionRef.current,
+        ...(confirmedSourceOnly && referenceAssetId
+          ? ([
+              { sourceAssetId: referenceAssetId, candidatesVersionId },
+            ] as const)
+          : []),
       );
       if (requestId !== loadRequestId.current) {
         return;
+      }
+      if (
+        confirmedSourceOnly &&
+        (selection.project_id !== projectId ||
+          selection.kind !== "source_frame_selection" ||
+          selection.asset_id !== selectedAssetId ||
+          selection.payload.source_frame_asset_id !== selectedAssetId ||
+          selection.payload.source_frame_candidates_version_id !==
+            candidatesVersionId)
+      ) {
+        throw new Error("确认返回的源画面与当前候选不一致。");
       }
       const selectedIndex = candidates.findIndex(
         (candidate) => candidate.asset_id === selectedAssetId,

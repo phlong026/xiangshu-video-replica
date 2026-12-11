@@ -17,10 +17,12 @@ import json
 import math
 import re
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app import account_diagnosis_creation, account_diagnosis_video_receipt
+from app.auth import CurrentUser
 from app.db_pg import is_customer_production
 from app.db_portable import (
     BusinessConnection,
@@ -289,8 +291,9 @@ def _validate_reference_kind_limits(
 def create_independent_batch(
     conn: BusinessConnection,
     *,
-    actor: Any,
+    actor: CurrentUser,
     request: IndependentVideoRequest,
+    receipt_id: UUID | None = None,
 ) -> BatchResult:
     require_not_auditor(
         conn,
@@ -303,7 +306,11 @@ def create_independent_batch(
     mode_upper = _MODE_UPPPER[request.mode]
     _validate_independent_mode_assets(request)
 
-    request_hash = _independent_request_hash(request)
+    request_hash = (
+        account_diagnosis_video_receipt.submission_fingerprint(receipt_id, request)
+        if receipt_id is not None
+        else _independent_request_hash(request)
+    )
     existing = _find_independent_batch(conn, actor_id=actor.id, key=request.idempotency_key)
     if existing is not None:
         if str(existing["request_hash"]) != request_hash:
@@ -313,6 +320,32 @@ def create_independent_batch(
                 "This idempotency key was already used for a different request.",
             )
         return get_generation_batch(conn, batch_id=str(existing["id"]), actor=actor)
+
+    receipt = None
+    if receipt_id is not None:
+        receipt, accepted_batch_id = account_diagnosis_video_receipt.check_video_receipt(
+            conn,
+            actor=actor,
+            receipt_id=receipt_id,
+            request=request,
+            read_binding=account_diagnosis_creation.get_creation_binding_reader(),
+            read_video_use=account_diagnosis_video_receipt.get_video_use_reader(),
+        )
+        if accepted_batch_id is not None:
+            # 等锁时同键受理可能已提交。结果引用缺失或不一致时不重新预留。
+            accepted = _find_independent_batch(conn, actor_id=actor.id, key=request.idempotency_key)
+            if accepted is None or (accepted["id"], accepted["request_hash"]) != (
+                accepted_batch_id,
+                request_hash,
+            ):
+                raise generation_error(
+                    409, "DIAGNOSIS_VIDEO_RECOVERY_REQUIRED", "请先核对原视频提交，再确认新费用。"
+                )
+            return get_generation_batch(conn, batch_id=accepted_batch_id, actor=actor)
+    else:
+        account_diagnosis_video_receipt.require_receipt_for_confirmed_key(
+            conn, actor=actor, idempotency_key=request.idempotency_key
+        )
 
     # 长档（16-30 秒）双重前置闸：2K 不支持超 15 秒（上游契约）；768P 长档必须
     # 已在后台启用价目——没有启用的价目就没有可冻结的单价，绝不能让长任务按
@@ -528,7 +561,7 @@ def create_independent_batch(
         )
 
         batch_id = str(uuid4())
-        request_snapshot = {
+        request_snapshot: dict[str, Any] = {
             "schema_version": "independent.v1",
             "display_name": request.display_name,
             "generation_mode": mode_upper,
@@ -543,6 +576,10 @@ def create_independent_batch(
             "last_frame_asset_id": request.last_frame_asset_id,
             "reference_asset_ids": list(request.reference_asset_ids),
         }
+        if receipt is not None:
+            request_snapshot[account_diagnosis_video_receipt.SNAPSHOT_FIELD] = receipt.model_dump(
+                mode="json", exclude={"replay"}
+            )
         task_prompt_snapshot: dict[str, Any] = {
             "schema_version": "independent.v1",
             "generation_mode": mode_upper,
@@ -625,6 +662,8 @@ def create_independent_batch(
                 pricing_snapshot=pricing_snapshot,
             )
         ensure_user_queue_cursor(conn, user_id=actor.id)
+        if receipt is not None:
+            account_diagnosis_video_receipt.record_recoverable_batch(conn, receipt, batch_id)
         conn.commit()
     except IntegrityConstraintError as exc:
         # 鉴别闸（r3 P1）：只有 075 独立批次幂等键部分唯一索引的冲突才按

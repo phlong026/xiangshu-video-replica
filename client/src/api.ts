@@ -170,7 +170,9 @@ export type GenerationVersionState = Omit<
   components["schemas"]["VersionState"],
   "version"
 > & { version: GenerationVersion | null };
-export type ScriptVersionInput = components["schemas"]["ScriptRequest"];
+export type ScriptVersionInput = components["schemas"]["ScriptRequest"] & {
+  analysis_id?: string;
+};
 export type PromptCompileInput = Omit<
   components["schemas"]["PromptCompileRequest"],
   "timeline_policy" | "opening_action"
@@ -178,6 +180,8 @@ export type PromptCompileInput = Omit<
   ratio?: GenerationRatio;
   timeline_policy?: "preserve" | "scale_confirmed";
   opening_action?: string;
+  analysis_id?: string;
+  first_frame_selection_version_id?: string;
 };
 export type PromptRevisionInput =
   components["schemas"]["PromptRevisionRequest"];
@@ -713,12 +717,20 @@ export type CharacterReferenceSelection = Omit<
 };
 
 export type SelectCharacterReferencesInput =
-  components["schemas"]["SelectCharacterReferencesRequest"];
+  components["schemas"]["SelectCharacterReferencesRequest"] & {
+    source_asset_id?: string;
+  };
 
 export type FirstFrameModel = "gpt-image-2" | "nano-banana-pro-2k";
 
+export type ReplicaFirstFrameScope = {
+  analysis_id: string;
+  source_frame_selection_version_id: string;
+};
+
 export type GenerateFirstFramesInput =
-  components["schemas"]["GenerateFirstFramesRequest"];
+  components["schemas"]["GenerateFirstFramesRequest"] &
+    Partial<ReplicaFirstFrameScope> & { shot_card_version_id?: string };
 
 export type FirstFrameTaskStage =
   components["schemas"]["FirstFrameTaskResponse"]["stage"];
@@ -2139,9 +2151,14 @@ function previewRequestError(error: unknown): Error {
 
 export async function getLatestGenerationPrompt(
   projectId: string,
+  scope?: {
+    analysis_id: string;
+    shot_card_version_id: string;
+    first_frame_selection_version_id: string;
+  },
 ): Promise<GenerationVersionState> {
   return requestGenerationJson<GenerationVersionState>(
-    `/api/projects/${encodeURIComponent(projectId)}/prompts/latest`,
+    `/api/projects/${encodeURIComponent(projectId)}/prompts/latest${scope ? `?${new URLSearchParams(scope)}` : ""}`,
     "读取视频生成提示词失败",
   );
 }
@@ -2245,6 +2262,96 @@ export async function createIndependentVideoTask(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
+    },
+  );
+}
+
+/** 诊断创作的两步确认沿用普通独立视频请求体及业务错误合同。 */
+export function registerDiagnosisVideoReceipt(
+  confirmationDraftId: string,
+  promptVersionId: string,
+  video: IndependentVideoTaskInput,
+): Promise<{ receipt_id: string; expires_at: string }> {
+  return requestApiJson(
+    "/api/independent/video-confirmation-receipts",
+    "登记诊断视频确认失败",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        confirmation_draft_id: confirmationDraftId,
+        prompt_version_id: promptVersionId,
+        video,
+        recoverable: true,
+      }),
+    },
+  );
+}
+
+export type DiagnosisVideoRecovery = {
+  status: "empty" | "pending" | "accepted";
+  receipt_id: string | null;
+  batch_id: string | null;
+  display_name: string | null;
+  max_credits: number | null;
+  spec: {
+    output_duration_seconds: number;
+    resolution: string;
+    ratio: string;
+    quantity: number;
+  } | null;
+};
+
+const diagnosisVideoRecoveryPath =
+  "/api/independent/video-confirmation-receipts/recovery";
+
+export function readDiagnosisVideoRecovery(
+  draftId: string,
+  promptVersionId: string,
+): Promise<DiagnosisVideoRecovery> {
+  const query = new URLSearchParams({
+    confirmation_draft_id: draftId,
+    prompt_version_id: promptVersionId,
+  });
+  return requestApiJson(
+    `${diagnosisVideoRecoveryPath}?${query}`,
+    "原视频提交暂时无法核对",
+    { cache: "no-store" },
+  );
+}
+
+export function resolveDiagnosisVideoRecovery(
+  draftId: string,
+  promptVersionId: string,
+  receiptId: string,
+  action: "retry" | "discard",
+): Promise<DiagnosisVideoRecovery> {
+  return requestApiJson(diagnosisVideoRecoveryPath, "原视频提交核对失败", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      confirmation_draft_id: draftId,
+      prompt_version_id: promptVersionId,
+      receipt_id: receiptId,
+      action,
+    }),
+  });
+}
+
+export function submitDiagnosisVideoReceipt(
+  receiptId: string,
+  video: IndependentVideoTaskInput,
+): Promise<GenerationBatch> {
+  return requestApiJson(
+    "/api/independent/video-tasks",
+    "诊断视频任务提交失败",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Idempotency-Key": `diagnosis-video:${receiptId}`,
+      },
+      body: JSON.stringify(video),
     },
   );
 }
@@ -3536,6 +3643,7 @@ export async function startVideoAnalysis(
   assetId: string,
   generationContext?: PromptGenerationContext,
   forceReanalysis = false,
+  diagnosisDraftId?: string,
 ): Promise<AnalysisTask> {
   const errorPrefix = "启动视频拆解失败";
   try {
@@ -3544,6 +3652,9 @@ export async function startVideoAnalysis(
       errorPrefix,
       {
         method: "POST",
+        headers: diagnosisDraftId
+          ? { "Idempotency-Key": `diagnosis-creation:${diagnosisDraftId}` }
+          : undefined,
         // Clicking “重新拆解” must publish a fresh immutable analysis version;
         // existing versions are loaded separately when the workspace opens.
         body: JSON.stringify({
@@ -4097,9 +4208,13 @@ async function pollReplicaPromptTask(
 
 export async function getLatestProjectShotCards(
   projectId: string,
+  analysisId?: string,
 ): Promise<AnalysisVersion | null> {
+  const query = analysisId
+    ? `?${new URLSearchParams({ analysis_id: analysisId })}`
+    : "";
   const response = await requestApi(
-    `/api/projects/${encodeURIComponent(projectId)}/shot-cards/latest`,
+    `/api/projects/${encodeURIComponent(projectId)}/shot-cards/latest${query}`,
     {},
   );
   if (response.status === 404) {
@@ -5002,9 +5117,10 @@ export async function chooseProjectMainCharacterVersion(
 
 export async function getLatestProjectSourceFrames(
   projectId: string,
+  assetId?: string,
 ): Promise<AnalysisVersion | null> {
   const response = await requestApi(
-    `/api/projects/${encodeURIComponent(projectId)}/source-frames/latest`,
+    `/api/projects/${encodeURIComponent(projectId)}/source-frames/latest${assetId ? `?asset_id=${encodeURIComponent(assetId)}` : ""}`,
     { method: "GET" },
   );
   if (response.status === 404) {
@@ -5019,9 +5135,10 @@ export async function getLatestProjectSourceFrames(
 
 export async function getLatestProjectSourceFrameSelection(
   projectId: string,
+  assetId?: string,
 ): Promise<SourceFrameSelectionState> {
   const response = await requestApi(
-    `/api/projects/${encodeURIComponent(projectId)}/source-frames/selection/latest`,
+    `/api/projects/${encodeURIComponent(projectId)}/source-frames/selection/latest${assetId ? `?asset_id=${encodeURIComponent(assetId)}` : ""}`,
     { method: "GET" },
   );
   if (response.status === 404) {
@@ -5133,6 +5250,7 @@ export async function confirmSourceFrame(
   projectId: string,
   sourceFrameAssetId: string,
   characterFeatures?: SourceFrameCharacterFeatures | null,
+  scope?: { sourceAssetId: string; candidatesVersionId: string },
 ): Promise<AnalysisVersion> {
   return requestApiJson<AnalysisVersion>(
     `/api/projects/${encodeURIComponent(projectId)}/source-frames/confirm`,
@@ -5142,6 +5260,10 @@ export async function confirmSourceFrame(
       body: JSON.stringify({
         source_frame_asset_id: sourceFrameAssetId,
         ...(characterFeatures ? { character_features: characterFeatures } : {}),
+        ...(scope && {
+          source_asset_id: scope.sourceAssetId,
+          source_frame_candidates_version_id: scope.candidatesVersionId,
+        }),
       }),
     },
   );
@@ -5188,9 +5310,10 @@ export async function selectCharacterReferences(
 
 export async function getLatestProjectFirstFrames(
   projectId: string,
+  scope?: ReplicaFirstFrameScope,
 ): Promise<FirstFrameSelectionState> {
   const response = await requestApi(
-    `/api/projects/${encodeURIComponent(projectId)}/first-frames/latest`,
+    `/api/projects/${encodeURIComponent(projectId)}/first-frames/latest${scope ? `?${new URLSearchParams(scope)}` : ""}`,
     { method: "GET" },
   );
   if (response.status === 404) {
@@ -5211,9 +5334,10 @@ export async function getLatestProjectFirstFrames(
 
 export async function getProjectFirstFrameHistory(
   projectId: string,
+  scope?: ReplicaFirstFrameScope,
 ): Promise<AnalysisVersion[]> {
   const versions = await requestApiJson<unknown>(
-    `/api/projects/${encodeURIComponent(projectId)}/first-frames/history`,
+    `/api/projects/${encodeURIComponent(projectId)}/first-frames/history${scope ? `?${new URLSearchParams(scope)}` : ""}`,
     "读取首帧历史失败",
   );
   return Array.isArray(versions) && versions.every(isAnalysisVersion)
@@ -5223,9 +5347,10 @@ export async function getProjectFirstFrameHistory(
 
 export async function getLatestProjectFirstFrameSelection(
   projectId: string,
+  scope?: ReplicaFirstFrameScope,
 ): Promise<FirstFrameSelectionState> {
   const response = await requestApi(
-    `/api/projects/${encodeURIComponent(projectId)}/first-frames/selection/latest`,
+    `/api/projects/${encodeURIComponent(projectId)}/first-frames/selection/latest${scope ? `?${new URLSearchParams(scope)}` : ""}`,
     { method: "GET" },
   );
   if (response.status === 404) {
@@ -5261,16 +5386,28 @@ export async function generateFirstFrames(
     },
   );
   onTaskUpdate?.(task);
-  return resumeFirstFrameGeneration(projectId, task.id, onTaskUpdate);
+  return resumeFirstFrameGeneration(
+    projectId,
+    task.id,
+    onTaskUpdate,
+    input.analysis_id && input.source_frame_selection_version_id
+      ? {
+          analysis_id: input.analysis_id,
+          source_frame_selection_version_id:
+            input.source_frame_selection_version_id,
+        }
+      : undefined,
+  );
 }
 
 export async function resumeFirstFrameGeneration(
   projectId: string,
   taskId: string,
   onTaskUpdate?: FirstFrameTaskObserver,
+  scope?: ReplicaFirstFrameScope,
 ): Promise<AnalysisVersion> {
   const completed = await waitForFirstFrameTask(taskId, onTaskUpdate);
-  const latest = await getLatestProjectFirstFrames(projectId);
+  const latest = await getLatestProjectFirstFrames(projectId, scope);
   if (
     !completed.result_version_id ||
     !latest.version ||
@@ -5292,9 +5429,10 @@ export async function getFirstFrameTask(
 
 export async function getLatestFirstFrameTask(
   projectId: string,
+  scope?: ReplicaFirstFrameScope,
 ): Promise<FirstFrameTask | null> {
   return requestApiJson<FirstFrameTask | null>(
-    `/api/projects/${encodeURIComponent(projectId)}/first-frame-tasks/active-or-latest`,
+    `/api/projects/${encodeURIComponent(projectId)}/first-frame-tasks/active-or-latest${scope ? `?${new URLSearchParams(scope)}` : ""}`,
     "读取首帧生成任务失败",
   );
 }
@@ -5355,7 +5493,11 @@ async function pollFirstFrameTask(
 export async function confirmFirstFrame(
   projectId: string,
   firstFrameAssetId: string,
-  options?: { allowUnverified?: boolean; candidatesVersionId?: string },
+  options?: {
+    allowUnverified?: boolean;
+    candidatesVersionId?: string;
+    scope?: ReplicaFirstFrameScope;
+  },
 ): Promise<AnalysisVersion> {
   return requestApiJson<AnalysisVersion>(
     `/api/projects/${encodeURIComponent(projectId)}/first-frames/confirm`,
@@ -5364,6 +5506,7 @@ export async function confirmFirstFrame(
       method: "POST",
       body: JSON.stringify({
         first_frame_asset_id: firstFrameAssetId,
+        ...options?.scope,
         ...(options?.allowUnverified ? { allow_unverified: true } : {}),
         // 问题3：历史版本确认显式指明候选版本，后端按该版本校验并放行。
         ...(options?.candidatesVersionId

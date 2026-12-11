@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 from decimal import Decimal
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
 
@@ -361,8 +362,14 @@ def test_accepted_oral_replay_needs_no_new_quote_or_reservation(
 class AdmissionConnection:
     """隔离受理入口的只读替身；任何任务落库或钱包写入都会立即失败。"""
 
+    INDEPENDENT_RECEIPT_LOOKUP = (
+        "SELECT 1 FROM customer_idempotency_envelopes "
+        "WHERE operation=%s AND scope=%s AND key_digest=%s"
+    )
+
     def __init__(self, rows: dict[str, Any] | None = None) -> None:
         self.rows = rows or {}
+        self.empty_independent_receipt: tuple[str, str, str] | None = None
         self.statements: list[str] = []
         self.rollbacks = 0
         self.raw = self
@@ -372,6 +379,12 @@ class AdmissionConnection:
         self.statements.append(statement)
         if statement == "BEGIN IMMEDIATE" or statement.startswith("SELECT pg_advisory_xact_lock"):
             return SimpleNamespace()
+        if (
+            self.empty_independent_receipt is not None
+            and statement == self.INDEPENDENT_RECEIPT_LOOKUP
+            and params == self.empty_independent_receipt
+        ):
+            return SimpleNamespace(fetchone=lambda: None)
         for table, row in self.rows.items():
             if statement.startswith("SELECT ") and f"FROM {table} " in statement:
                 return SimpleNamespace(fetchone=lambda: row)
@@ -534,6 +547,11 @@ def test_new_paid_entrypoints_reject_legacy_request_before_task_or_wallet_write(
             independent_request = independent.IndependentVideoRequest(
                 **fields, prompt_text="有效提示词", mode="t2v", ratio="16:9"
             )
+            conn.empty_independent_receipt = (
+                "account_diagnosis_video_receipt",
+                actor.id,
+                sha256(independent_request.idempotency_key.encode()).hexdigest(),
+            )
 
             def create() -> Any:
                 return independent.create_independent_batch(
@@ -545,6 +563,8 @@ def test_new_paid_entrypoints_reject_legacy_request_before_task_or_wallet_write(
     assert error.value.status_code == 409
     assert error.value.detail["code"] == "QUOTE_REQUIRED"
     assert conn.rollbacks == 1
+    if kind == "independent":
+        assert conn.statements == [conn.INDEPENDENT_RECEIPT_LOOKUP]
 
 
 class BillingConnection:

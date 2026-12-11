@@ -37,13 +37,16 @@ from app.permissions import (
     require_project_access,
     write_audit,
 )
+from app.replica_continuation import continuation_analysis, continuation_shot_card
 from app.source_frames import (
-    SOURCE_FRAME_CANDIDATES_KIND,
-    SOURCE_FRAME_SELECTION_KIND,
     ExtractedSourceFrame,
     SourceFrameCandidateAssessment,
     SourceFrameSemanticInspection,
+    latest_scoped_source_selection,
     latest_version,
+    ordinary_source_frame_versions,
+    project_source_selection_ids,
+    require_source_video_access,
 )
 from app.storage import (
     StorageAdapter,
@@ -310,6 +313,7 @@ class FirstFrameGenerationWork:
     effective_prompt: str
     aspect_ratio: str | None = None
     replace_scene: bool = False
+    analysis_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -329,6 +333,7 @@ class FirstFrameGenerationPlan:
     effective_prompt: str
     aspect_ratio: str | None = None
     replace_scene: bool = False
+    analysis_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1645,10 +1650,19 @@ def resolve_project_appearance_spec(
     project_id: str,
     source_timestamp_seconds: float | None,
     shot_card_version_id: str | None = None,
+    analysis_id: str | None = None,
 ) -> ProjectAppearanceSpec:
-    analysis_version = latest_version(conn, project_id, "analysis")
+    analysis_version = (
+        continuation_analysis(conn, project_id, analysis_id)
+        if analysis_id is not None
+        else latest_version(conn, project_id, "analysis")
+    )
     if shot_card_version_id is not None:
-        shot_card = latest_version(conn, project_id, "shot_card")
+        shot_card = (
+            continuation_shot_card(conn, project_id, analysis_id, shot_card_version_id)
+            if analysis_id is not None
+            else latest_version(conn, project_id, "shot_card")
+        )
         if shot_card is None or str(shot_card["id"]) != shot_card_version_id:
             raise stale_first_frame_inputs()
         shot_payload = json.loads(str(shot_card["payload_json"]))
@@ -1666,7 +1680,7 @@ def resolve_project_appearance_spec(
             _appearance_number(opening.get("start_time")),
             _appearance_number(opening.get("end_time")),
         )
-        if (
+        if analysis_id is None and (
             source_timestamp_seconds is None
             or opening_frame_requires_alignment(source_timestamp_seconds)
             or start is None
@@ -1719,10 +1733,15 @@ def require_readable_video_analysis(
     conn: BusinessConnection,
     *,
     project_id: str,
+    analysis_id: str | None = None,
 ) -> None:
     """Refuse damaged analysis while keeping readable legacy rows usable."""
 
-    analysis_version = latest_version(conn, project_id, "analysis")
+    analysis_version = (
+        continuation_analysis(conn, project_id, analysis_id)
+        if analysis_id is not None
+        else latest_version(conn, project_id, "analysis")
+    )
     if analysis_version is None:
         return
     try:
@@ -1924,6 +1943,8 @@ def prepare_first_frame_generation(
     aspect_ratio: str | None = None,
     replace_scene: bool = False,
     shot_card_version_id: str | None = None,
+    analysis_id: str | None = None,
+    expected_source_selection_id: str | None = None,
 ) -> FirstFrameGenerationPlan:
     require_not_auditor(
         conn,
@@ -1932,8 +1953,8 @@ def prepare_first_frame_generation(
         entity_type="project",
         entity_id=project_id,
     )
-    require_readable_video_analysis(conn, project_id=project_id)
     require_project_access(conn, actor=actor, project_id=project_id, action="first_frame.generate")
+    require_readable_video_analysis(conn, project_id=project_id, analysis_id=analysis_id)
     if model not in FIRST_FRAME_MODELS:
         raise first_frame_error(
             422, "FIRST_FRAME_MODEL_UNSUPPORTED", "The requested image model is unavailable."
@@ -1947,7 +1968,20 @@ def prepare_first_frame_generation(
             f"Generate between 1 and {MAX_FIRST_FRAME_CANDIDATES} candidates.",
         )
 
-    source_selection = current_source_frame_selection(conn, project_id=project_id)
+    source_asset_id = (
+        str(continuation_analysis(conn, project_id, analysis_id)["asset_id"])
+        if analysis_id is not None
+        else None
+    )
+    if source_asset_id is not None:
+        require_source_video_access(conn, actor, project_id, source_asset_id)
+    source_selection = current_source_frame_selection(
+        conn, project_id=project_id, source_asset_id=source_asset_id
+    )
+    if analysis_id is not None and (
+        source_selection["id"] != expected_source_selection_id or shot_card_version_id is None
+    ):
+        raise stale_first_frame_inputs()
     source_frame_asset_id = str(source_selection["source_frame_asset_id"])
     source_frame = require_asset_access(
         conn,
@@ -1966,6 +2000,7 @@ def prepare_first_frame_generation(
         source_frame_selection_version_id=str(source_selection["id"]),
         expected_character_version_id=character_version_id,
         expected_reference_selection_id=character_reference_selection_id,
+        scoped=analysis_id is not None,
     )
     raw_source_timestamp = source_selection.get("timestamp_seconds")
     source_timestamp_seconds = (
@@ -1980,6 +2015,7 @@ def prepare_first_frame_generation(
             project_id=project_id,
             source_timestamp_seconds=source_timestamp_seconds,
             shot_card_version_id=shot_card_version_id,
+            analysis_id=analysis_id,
         ),
         character_inputs=character_inputs,
     )
@@ -2014,6 +2050,7 @@ def prepare_first_frame_generation(
         effective_prompt=effective_prompt,
         aspect_ratio=aspect_ratio,
         replace_scene=replace_scene,
+        analysis_id=analysis_id,
     )
 
 
@@ -2045,6 +2082,7 @@ def load_first_frame_generation_work(
         effective_prompt=effective_prompt,
         aspect_ratio=plan.aspect_ratio,
         replace_scene=plan.replace_scene,
+        analysis_id=plan.analysis_id,
     )
 
 
@@ -2328,6 +2366,13 @@ def complete_first_frame_generation(
 ) -> BusinessRow:
     """Revalidate inputs and atomically publish the already-archived images."""
 
+    source_asset_id = (
+        str(continuation_analysis(conn, work.project_id, work.analysis_id)["asset_id"])
+        if work.analysis_id is not None
+        else None
+    )
+    if source_asset_id is not None:
+        require_source_video_access(conn, work.actor, work.project_id, source_asset_id)
     require_current_first_frame_inputs(
         conn,
         project_id=work.project_id,
@@ -2336,6 +2381,7 @@ def complete_first_frame_generation(
         character_reference_selection_id=(work.character_inputs.character_reference_selection_id),
         character_version_id=work.character_inputs.character_version_id,
         require_usable_character=True,
+        source_asset_id=source_asset_id,
     )
     current_appearance = apply_selected_scene_look(
         resolve_project_appearance_spec(
@@ -2343,6 +2389,7 @@ def complete_first_frame_generation(
             project_id=work.project_id,
             source_timestamp_seconds=work.project_appearance.source_timestamp_seconds,
             shot_card_version_id=work.project_appearance.shot_card_version_id,
+            analysis_id=work.analysis_id,
         ),
         character_inputs=work.character_inputs,
     )
@@ -2404,7 +2451,14 @@ def complete_first_frame_generation(
         # 单张重生成：同输入绑定的上一池候选仍必须可确认（确认与 H3 围栏
         # 只读最新候选版本），随新版本一并携带；绑定变化则从空池开始。
         previous_candidates_version = latest_version(
-            conn, work.project_id, FIRST_FRAME_CANDIDATES_KIND
+            conn,
+            work.project_id,
+            FIRST_FRAME_CANDIDATES_KIND,
+            match=(
+                first_frame_scope(work.analysis_id, work.source_frame_selection_version_id)
+                if work.analysis_id is not None
+                else {"source_frame_selection_version_id": work.source_frame_selection_version_id}
+            ),
         )
         if previous_candidates_version is not None:
             try:
@@ -2469,6 +2523,8 @@ def confirm_first_frame(
     first_frame_candidates_version_id: str | None = None,
     review_mode: str = "HUMAN_CONFIRMATION",
     quality_override: bool = False,
+    analysis_id: str | None = None,
+    source_selection_id: str | None = None,
 ) -> BusinessRow:
     """记录首帧选定.
 
@@ -2484,10 +2540,20 @@ def confirm_first_frame(
         entity_id=project_id,
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="first_frame.confirm")
-    if first_frame_candidates_version_id is None:
+    if analysis_id is not None:
+        if source_selection_id is None or first_frame_candidates_version_id is None:
+            raise stale_first_frame_inputs()
+        require_first_frame_scope(conn, actor, project_id, analysis_id, source_selection_id)
+        candidate_version = first_frame_candidates_version_by_id(
+            conn, project_id=project_id, version_id=first_frame_candidates_version_id
+        )
+        scope_payload = json.loads(str(candidate_version["payload_json"]))
+        if not matches_first_frame_scope(scope_payload, analysis_id, source_selection_id):
+            raise stale_first_frame_inputs()
+    elif first_frame_candidates_version_id is None:
         candidate_version = current_first_frame_candidates(conn, project_id=project_id)
     else:
-        latest = latest_version(conn, project_id=project_id, kind=FIRST_FRAME_CANDIDATES_KIND)
+        latest = latest_ordinary_first_frame_candidates(conn, project_id)
         if latest is not None and str(latest["id"]) == first_frame_candidates_version_id:
             # 显式指向当前（最新）候选版本：保持严格契约，输入新鲜度校验照跑。
             candidate_version = current_first_frame_candidates(conn, project_id=project_id)
@@ -2499,6 +2565,13 @@ def confirm_first_frame(
                 conn, project_id=project_id, version_id=first_frame_candidates_version_id
             )
     payload = json.loads(str(candidate_version["payload_json"]))
+    if analysis_id is None and first_frame_candidates_version_id is not None:
+        source_ids = project_source_selection_ids(conn, project_id)
+        if (
+            source_ids is not None
+            and payload.get("source_frame_selection_version_id") not in source_ids
+        ):
+            raise stale_first_frame_inputs()
     candidates = payload.get("candidates")
     if not isinstance(candidates, list):
         raise first_frame_error(
@@ -2560,10 +2633,16 @@ def confirm_first_frame(
 
 
 def current_source_frame_selection(
-    conn: BusinessConnection, *, project_id: str
+    conn: BusinessConnection, *, project_id: str, source_asset_id: str | None = None
 ) -> dict[str, object]:
-    selection = latest_version(conn, project_id, SOURCE_FRAME_SELECTION_KIND)
-    candidates = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
+    if source_asset_id is not None:
+        row = latest_scoped_source_selection(conn, project_id, source_asset_id)
+        if row is None:
+            raise first_frame_error(409, "SOURCE_FRAME_SELECTION_REQUIRED", "请先确认源画面。")
+        return cast(
+            dict[str, object], json.loads(str(row["payload_json"])) | {"id": str(row["id"])}
+        )
+    candidates, selection = ordinary_source_frame_versions(conn, project_id)
     if selection is None or candidates is None:
         raise first_frame_error(
             409, "SOURCE_FRAME_SELECTION_REQUIRED", "Confirm a source frame first."
@@ -2657,12 +2736,14 @@ def resolve_first_frame_character_inputs(
     source_frame_selection_version_id: str,
     expected_character_version_id: str | None = None,
     expected_reference_selection_id: str | None = None,
+    scoped: bool = False,
 ) -> FirstFrameCharacterInputs:
     try:
         reference_selection = current_character_reference_selection_for_generation(
             conn,
             project_id=project_id,
             source_frame_version_id=source_frame_selection_version_id,
+            scoped=scoped,
         )
     except HTTPException as exc:
         if exc.status_code in {404, 409}:
@@ -2750,8 +2831,121 @@ def resolve_first_frame_character_inputs(
     )
 
 
-def current_first_frame_candidates(conn: BusinessConnection, *, project_id: str) -> BusinessRow:
-    candidates = latest_version(conn, project_id, FIRST_FRAME_CANDIDATES_KIND)
+def first_frame_scope(analysis_id: str, source_selection_id: str) -> dict[str, Any]:
+    return {
+        "source_frame_selection_version_id": source_selection_id,
+        "project_appearance": {"source_analysis_version_id": analysis_id},
+    }
+
+
+def latest_scoped_first_frame_selection(
+    conn: BusinessConnection, project_id: str, analysis_id: str, source_selection_id: str
+) -> BusinessRow | None:
+    row = conn.execute(
+        """
+        SELECT selected.* FROM versions selected JOIN versions candidates
+          ON candidates.project_id = selected.project_id
+         AND candidates.id = selected.payload_json::jsonb ->> 'first_frame_candidates_version_id'
+         AND candidates.kind = 'first_frame_candidates'
+        WHERE selected.project_id = %s AND selected.kind = 'first_frame_selection'
+          AND candidates.payload_json::jsonb @> %s::jsonb
+        ORDER BY selected.version_number DESC LIMIT 1
+        """,
+        (project_id, json.dumps(first_frame_scope(analysis_id, source_selection_id))),
+    ).fetchone()
+    return None if row is None else cast(BusinessRow, row)
+
+
+def ordinary_first_frame_candidate_versions(
+    conn: BusinessConnection, project_id: str, *, limit: int
+) -> list[BusinessRow]:
+    source_ids = project_source_selection_ids(conn, project_id)
+    return cast(
+        list[BusinessRow],
+        conn.execute(
+            """
+            SELECT * FROM versions WHERE project_id = %s AND kind = 'first_frame_candidates'
+              AND (%s::text[] IS NULL OR
+                   payload_json::jsonb ->> 'source_frame_selection_version_id' = ANY(%s::text[]))
+            ORDER BY version_number DESC LIMIT %s
+            """,
+            (project_id, source_ids, source_ids, limit),
+        ).fetchall(),
+    )
+
+
+def latest_ordinary_first_frame_candidates(
+    conn: BusinessConnection, project_id: str
+) -> BusinessRow | None:
+    rows = ordinary_first_frame_candidate_versions(conn, project_id, limit=1)
+    return rows[0] if rows else None
+
+
+def latest_ordinary_first_frame_selection(
+    conn: BusinessConnection, project_id: str
+) -> BusinessRow | None:
+    source_ids = project_source_selection_ids(conn, project_id)
+    if source_ids is None:
+        return latest_version(conn, project_id, FIRST_FRAME_SELECTION_KIND)
+    row = conn.execute(
+        """
+        SELECT selected.* FROM versions selected JOIN versions candidates
+          ON candidates.project_id = selected.project_id
+         AND candidates.id = selected.payload_json::jsonb ->> 'first_frame_candidates_version_id'
+         AND candidates.kind = 'first_frame_candidates'
+        WHERE selected.project_id = %s AND selected.kind = 'first_frame_selection'
+          AND candidates.payload_json::jsonb ->> 'source_frame_selection_version_id' = ANY(%s)
+        ORDER BY selected.version_number DESC LIMIT 1
+        """,
+        (project_id, source_ids),
+    ).fetchone()
+    return None if row is None else cast(BusinessRow, row)
+
+
+def matches_first_frame_scope(payload: dict[str, Any], analysis_id: str, source_id: str) -> bool:
+    appearance = payload.get("project_appearance")
+    return (
+        payload.get("source_frame_selection_version_id") == source_id
+        and isinstance(appearance, dict)
+        and appearance.get("source_analysis_version_id") == analysis_id
+    )
+
+
+def require_first_frame_scope(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    project_id: str,
+    analysis_id: str,
+    source_selection_id: str,
+) -> str:
+    asset_id = str(continuation_analysis(conn, project_id, analysis_id)["asset_id"])
+    require_source_video_access(conn, actor, project_id, asset_id)
+    selection = current_source_frame_selection(
+        conn, project_id=project_id, source_asset_id=asset_id
+    )
+    if selection["id"] != source_selection_id:
+        raise stale_first_frame_inputs()
+    return asset_id
+
+
+def current_first_frame_candidates(
+    conn: BusinessConnection,
+    *,
+    project_id: str,
+    analysis_id: str | None = None,
+    source_selection_id: str | None = None,
+    source_asset_id: str | None = None,
+) -> BusinessRow:
+    candidates = (
+        latest_version(
+            conn,
+            project_id,
+            FIRST_FRAME_CANDIDATES_KIND,
+            match=first_frame_scope(analysis_id, source_selection_id),
+        )
+        if analysis_id is not None and source_selection_id is not None
+        else latest_ordinary_first_frame_candidates(conn, project_id)
+    )
     if candidates is None:
         raise first_frame_error(
             409, "FIRST_FRAME_CANDIDATES_NOT_FOUND", "Generate first-frame candidates first."
@@ -2785,6 +2979,7 @@ def current_first_frame_candidates(conn: BusinessConnection, *, project_id: str)
         main_character_version_id=main_character_version_id,
         character_reference_selection_id=reference_selection_id,
         character_version_id=character_version_id,
+        source_asset_id=source_asset_id,
     )
     project_appearance = payload.get("project_appearance")
     if isinstance(project_appearance, dict):
@@ -2801,6 +2996,7 @@ def current_first_frame_candidates(conn: BusinessConnection, *, project_id: str)
             project_id=project_id,
             source_timestamp_seconds=source_timestamp_seconds,
             shot_card_version_id=shot_version if isinstance(shot_version, str) else None,
+            analysis_id=analysis_id,
         )
         character_snapshot = payload.get("character_snapshot")
         if isinstance(character_snapshot, Mapping):
@@ -2864,16 +3060,20 @@ def require_current_first_frame_inputs(
     character_reference_selection_id: str | None = None,
     character_version_id: str | None = None,
     require_usable_character: bool = False,
+    source_asset_id: str | None = None,
 ) -> None:
     if character_reference_selection_id is not None and character_version_id is not None:
         try:
-            source_selection = current_source_frame_selection(conn, project_id=project_id)
+            source_selection = current_source_frame_selection(
+                conn, project_id=project_id, source_asset_id=source_asset_id
+            )
             reference_selection = current_character_reference_selection_for_generation(
                 conn,
                 project_id=project_id,
                 source_frame_version_id=source_frame_selection_version_id,
                 expected_selection_id=character_reference_selection_id,
                 require_usable_character=require_usable_character,
+                scoped=source_asset_id is not None,
             )
         except HTTPException as exc:
             if exc.status_code in {404, 409}:
@@ -2892,7 +3092,9 @@ def require_current_first_frame_inputs(
         raise stale_first_frame_inputs()
 
     try:
-        source_selection = current_source_frame_selection(conn, project_id=project_id)
+        source_selection = current_source_frame_selection(
+            conn, project_id=project_id, source_asset_id=source_asset_id
+        )
         main_character = get_project_main_character(conn, project_id=project_id)
         character = read_character(conn, str(main_character["character_id"]))
     except HTTPException as exc:
