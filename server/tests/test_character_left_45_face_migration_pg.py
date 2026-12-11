@@ -99,7 +99,9 @@ def test_check_accepts_new_view_type_only_after_upgrade_and_refuses_lossy_downgr
         pg.execute("DELETE FROM character_assets WHERE id = 'asset-mig-new'")
 
     command.downgrade(_config(migration_dsn), PRIOR_REVISION)
-    command.upgrade(_config(migration_dsn), "head")
+    # 往返目标锚定本迁移自身而非 "head"：head 会随后续迁移前移（例如
+    # 20261211T1000_training_material_cover），断言只关心本迁移的往返语义。
+    command.upgrade(_config(migration_dsn), NEW_REVISION)
     with psycopg.connect(migration_dsn, autocommit=True) as pg:
         version = pg.execute("SELECT version_num FROM alembic_version").fetchone()
     assert version is not None and version[0] == NEW_REVISION
