@@ -13,28 +13,62 @@ BRIDGE = "01440b81a30534985f2f8b59a887d355dde03932"
 
 
 def read_graph(server: str) -> dict[str, Any]:
+    import warnings
+
+    from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    script = ScriptDirectory(str(Path(server) / "migrations"))
-    heads = script.get_heads()
-    if len(heads) != 1:
-        raise ValueError("迁移图必须具有唯一头")
-    parents: dict[str, list[str]] = {}
-    for revision in script.walk_revisions():
-        edges = []
-        for group in (revision.down_revision, revision.dependencies):
+    root = Path(server).resolve()
+    config_path = root / "alembic.ini"
+    if not config_path.is_file():
+        raise ValueError("缺少 Alembic 配置")
+    config = Config(str(config_path))
+    location = config.get_main_option("script_location")
+    if not location:
+        raise ValueError("缺少迁移目录配置")
+    if not Path(location).is_absolute() and ":" not in location:
+        config.set_main_option("script_location", str(root / location))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        script = ScriptDirectory.from_config(config)
+        seen: set[str] = set()
+        # Alembic revision map 默认只警告重复标识；装载前明确拒绝。
+        for revision in script._load_revisions():
+            if revision.revision in seen:
+                raise ValueError("迁移 revision 标识重复")
+            seen.add(revision.revision)
+        heads = script.get_heads()
+        if len(heads) != 1:
+            raise ValueError("迁移图必须具有唯一头")
+        parents: dict[str, list[str]] = {}
+        dependencies: dict[str, list[str]] = {}
+
+        def resolve(group: str | tuple[str, ...] | None) -> list[str]:
+            edges = []
             for edge in (
                 () if group is None else (group,) if isinstance(group, str) else group
             ):
                 resolved = script.get_revision(edge)
                 if resolved is None:
-                    raise ValueError("迁移父节点不存在")
+                    raise ValueError("迁移边指向不存在的版本")
                 edges.append(resolved.revision)
-        parents[revision.revision] = sorted(set(edges))
-    return {"head": heads[0], "parents": parents}
+            if len(edges) != len(set(edges)):
+                raise ValueError("迁移边重复")
+            return sorted(edges)
+
+        for revision in script.walk_revisions():
+            parents[revision.revision] = resolve(revision.down_revision)
+            dependencies[revision.revision] = resolve(revision.dependencies)
+    if seen != set(parents):
+        raise ValueError("迁移图包含不可达节点")
+    graph = {"head": heads[0], "parents": parents, "dependencies": dependencies}
+    validate_graph(graph)
+    return graph
 
 
-def ancestors(graph: dict[str, Any], head: str) -> set[str]:
+def ancestors(
+    graph: dict[str, Any], head: str, *, include_dependencies: bool = False
+) -> set[str]:
     parents = graph["parents"]
     if head not in parents:
         raise ValueError("版本不在迁移图中")
@@ -49,15 +83,36 @@ def ancestors(graph: dict[str, Any], head: str) -> set[str]:
         if revision not in parents:
             raise ValueError("迁移父节点不存在")
         active.add(revision)
-        for parent in parents[revision]:
+        edges = parents[revision]
+        if include_dependencies:
+            edges = edges + graph["dependencies"][revision]
+        for parent in edges:
             visit(parent)
         active.remove(revision)
         found.add(revision)
 
     visit(head)
-    if found != set(parents):
-        raise ValueError("迁移图包含不可达节点")
     return found
+
+
+def validate_graph(graph: dict[str, Any]) -> None:
+    parents, dependencies, head = graph["parents"], graph["dependencies"], graph["head"]
+    if not isinstance(parents, dict) or not isinstance(dependencies, dict):
+        raise TypeError("迁移图格式无效")
+    if set(parents) != set(dependencies) or not isinstance(head, str):
+        raise ValueError("迁移节点与依赖不一致")
+    for revision in parents:
+        if not isinstance(revision, str) or not revision:
+            raise ValueError("迁移 revision 标识无效")
+        for edges in (parents[revision], dependencies[revision]):
+            if not isinstance(edges, list) or any(
+                not isinstance(edge, str) for edge in edges
+            ):
+                raise ValueError("迁移边格式无效")
+            if edges != sorted(set(edges)):
+                raise ValueError("迁移边未规范化")
+    if ancestors(graph, head, include_dependencies=True) != set(parents):
+        raise ValueError("迁移图包含不可达节点")
 
 
 def check_graphs(
@@ -69,16 +124,21 @@ def check_graphs(
 ) -> None:
     if target["head"] != target_head or running["head"] != running_head:
         raise ValueError("镜像或目标迁移头与实际图不一致")
+    validate_graph(target)
+    validate_graph(running)
     target_ancestors = ancestors(target, target_head)
     running_ancestors = ancestors(running, running_head)
-    for revision in target_ancestors & running_ancestors:
+    for revision in target["parents"].keys() & running["parents"].keys():
         if target["parents"][revision] != running["parents"][revision]:
             raise ValueError("同一迁移的父关系不一致")
-    for head, nodes in (
-        (target_head, target_ancestors),
-        (running_head, running_ancestors),
+        if target["dependencies"][revision] != running["dependencies"][revision]:
+            raise ValueError("同一迁移的依赖关系不一致")
+    for head, nodes, graph in (
+        (target_head, target_ancestors, target),
+        (running_head, running_ancestors, running),
     ):
-        if M1 in nodes and head not in (M1, M2):
+        # 依赖边引入的诊断节点也不能走普通发布，但不能冒充父链祖先。
+        if M1 in graph["parents"] and head not in (M1, M2):
             raise ValueError("诊断后继缺少经评审的发布路线及兼容桥")
         if head == M2 and M1 not in nodes:
             raise ValueError("M2 迁移图缺少 M1 祖先")
@@ -100,7 +160,7 @@ def main() -> int:
             check_graphs(target, running, *sys.argv[2:])
         else:
             raise ValueError("参数无效")
-    except (KeyError, TypeError, ValueError, ImportError) as exc:
+    except Exception as exc:  # noqa: BLE001 -- 发布预检遇到任何图加载异常都必须关闭。
         print(f"PRECHECK_FAILED: 迁移图校验失败: {exc}", file=sys.stderr)
         return 1
     return 0

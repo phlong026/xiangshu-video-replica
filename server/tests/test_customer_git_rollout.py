@@ -90,7 +90,11 @@ def test_structured_migration_graph_preserves_reviewed_routes() -> None:
             if revision not in nodes:
                 nodes.add(revision)
                 pending.extend(graph["parents"][revision])
-        return {"head": head, "parents": {key: graph["parents"][key] for key in nodes}}
+        return {
+            "head": head,
+            "parents": {key: graph["parents"][key] for key in nodes},
+            "dependencies": {key: graph["dependencies"][key] for key in nodes},
+        }
 
     m1 = at(guard.M1)
     m2 = at(guard.M2)
@@ -105,6 +109,66 @@ def test_structured_migration_graph_preserves_reviewed_routes() -> None:
         guard.check_graphs(m1, graph, guard.M1, graph["head"], guard.BRIDGE)
     assert guard.M2 in graph["parents"][graph["head"]]
     assert guard.M1 in guard.ancestors(graph, graph["head"])
+
+
+def test_configured_alembic_graph_keeps_parents_and_dependencies_distinct(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "diagnosis_migration_graph", REPO_ROOT / "deploy/diagnosis_migration_graph.py"
+    )
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    root = tmp_path / "server"
+    versions = root / "custom_migrations" / "versions"
+    versions.mkdir(parents=True)
+    (root / "alembic.ini").write_text(
+        "[alembic]\nscript_location = custom_migrations\n", encoding="utf-8"
+    )
+    for name, parent, dependency in (
+        ("root", None, None),
+        ("left", "root", "right"),
+        ("right", "root", None),
+        ("merge", ("left", "right"), None),
+    ):
+        (versions / f"{name}.py").write_text(
+            f"revision = {name!r}\ndown_revision = {parent!r}\n"
+            f"depends_on = {dependency!r}\nbranch_labels = None\n",
+            encoding="utf-8",
+        )
+    graph = guard.read_graph(str(root))
+    assert graph["parents"]["left"] == ["root"]
+    assert graph["dependencies"]["left"] == ["right"]
+    assert guard.ancestors(graph, "left") == {"left", "root"}
+    assert guard.ancestors(graph, "left", include_dependencies=True) == {"left", "root", "right"}
+    guard.check_graphs(graph, graph, "merge", "merge", "site")
+
+    # 正常配置变更不能被误当作同一迁移的等价结构。
+    (versions / "left.py").write_text(
+        'revision = "left"\ndown_revision = "root"\ndepends_on = None\nbranch_labels = None\n',
+        encoding="utf-8",
+    )
+    changed = guard.read_graph(str(root))
+    with pytest.raises(ValueError, match="依赖关系"):
+        guard.check_graphs(graph, changed, "merge", "merge", "site")
+    (versions / "left.py").write_text(
+        'revision = "left"\ndown_revision = "right"\ndepends_on = None\nbranch_labels = None\n',
+        encoding="utf-8",
+    )
+    (versions / "merge.py").write_text(
+        'revision = "merge"\ndown_revision = "left"\ndepends_on = None\nbranch_labels = None\n',
+        encoding="utf-8",
+    )
+    changed_parent = guard.read_graph(str(root))
+    with pytest.raises(ValueError, match="父关系"):
+        guard.check_graphs(graph, changed_parent, "merge", "merge", "site")
+    (versions / "duplicate.py").write_text(
+        'revision = "root"\ndown_revision = None\ndepends_on = None\nbranch_labels = None\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="标识重复"):
+        guard.read_graph(str(root))
 
 
 _API_IMAGE = "sha256:" + "a" * 64
