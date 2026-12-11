@@ -76,6 +76,16 @@ class FakeTrainingCosStorage(FakeStorageAdapter):
         return super().create_download_intent(key, expires_in=expires_in, can_read=can_read)
 
 
+def test_normalize_tags_removes_all_whitespace_variants() -> None:
+    """「AI 即创」与「AI即创」归一为同一标签，避免 tag_facet 重复 chip。"""
+    from app.training_material_routes import _normalize_tags
+
+    assert _normalize_tags(["AI 即创", "AI即创", "  IP 克隆 ", "IP克隆"]) == [
+        "AI即创",
+        "IP克隆",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_cancelled_upload_closes_and_removes_temporary_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

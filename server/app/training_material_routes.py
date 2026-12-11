@@ -188,13 +188,15 @@ _TAG_CHARS = re.compile(r"^[\w\u4e00-\u9fa5 \-]+$", re.UNICODE)
 
 
 def _normalize_tags(raw: list[str] | None) -> list[str]:
-    """标签规范化：strip → 折叠空白 → 去空 → 保序去重；数量与单长超限 422。
+    """标签规范化：去除全部空白 → 去空 → 保序去重；数量与单长超限 422。
 
-    必填：空列表同样拒绝（上传必填；编辑传 tags = 修改，不传 = 不动）。
+    去除所有空白（不只折叠）让「AI 即创」与「AI即创」归一为同一标签，
+    避免 tag_facet 出现仅空格差异的重复标签。必填：空列表同样拒绝
+    （上传必填；编辑传 tags = 修改，不传 = 不动）。
     """
     seen: list[str] = []
     for item in raw or []:
-        tag = re.sub(r"\s+", " ", str(item)).strip()
+        tag = re.sub(r"\s+", "", str(item)).strip()
         if not tag or tag in seen:
             continue
         if len(tag) > MAX_TAG_CHARS:
