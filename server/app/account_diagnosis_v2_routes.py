@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 
+from app.account_diagnosis import SERVICE
 from app.account_diagnosis_contract import (
     Count,
     DiagnosisEvidence,
@@ -32,6 +37,7 @@ from app.account_diagnosis_creation import (
     prepare_creation,
 )
 from app.account_diagnosis_creation_source import current_plan, current_topics
+from app.account_diagnosis_entitlement import wallet_owner
 from app.account_diagnosis_job import (
     DEFAULT_CONFIG_VERSION,
     PHASES,
@@ -55,6 +61,7 @@ from app.auth import (
 )
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection
+from app.sub_account_permissions import enforce_sub_account_feature
 
 BusinessText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)
@@ -188,6 +195,34 @@ class DiagnosisTaskResponse(DiagnosisModel):
 
 class DiagnosisTaskSubmissionResponse(DiagnosisTaskResponse):
     disposition: TaskDisposition
+
+
+class DiagnosisTaskLookupResponse(DiagnosisModel):
+    taskId: str
+    reportId: str
+    reportAvailable: bool
+    status: TaskStatus
+
+
+class _NoStoreLookupRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        original = super().get_route_handler()
+
+        async def no_store(request: Request) -> Response:
+            try:
+                response = await original(request)
+            except HTTPException as exc:
+                exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
+                raise
+            except RequestValidationError as exc:
+                response = await request_validation_exception_handler(request, exc)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return no_store
+
+
+_lookup_router = APIRouter(route_class=_NoStoreLookupRoute)
 
 
 class DiagnosisReportResponse(DiagnosisModel):
@@ -377,6 +412,56 @@ def submit_account_diagnosis_v2_task(
         response.status_code = 200
     response.headers["Cache-Control"] = "no-store"
     return DiagnosisTaskSubmissionResponse(**task.model_dump(), disposition=submission.disposition)
+
+
+@_lookup_router.get(
+    "/task-lookup",
+    responses={
+        404: _TASK_NOT_FOUND,
+        422: {
+            "model": DiagnosisValidationErrorResponse | DiagnosisBusinessErrorResponse,
+            "description": "请求头缺失、格式无效或请求标识为空。",
+        },
+    },
+)
+def lookup_account_diagnosis_v2_task(
+    user: AuthenticatedUser,
+    conn: Database,
+    response: Response,
+    idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
+) -> DiagnosisTaskLookupResponse:
+    response.headers["Cache-Control"] = "no-store"
+    key = idempotency_key.strip()
+    if not key:
+        raise HTTPException(
+            422,
+            detail={
+                "code": "ACCOUNT_DIAGNOSIS_INVALID_IDEMPOTENCY_KEY",
+                "message": "请求标识不有效。",
+            },
+        )
+    enforce_sub_account_feature(conn, actor_id=user.id, service=SERVICE)
+    owner = wallet_owner(conn, user.id)
+    row = conn.execute(
+        "SELECT task_id FROM account_diagnosis_job_requests "
+        "WHERE wallet_owner_id=%s AND actor_id=%s AND request_key=%s",
+        (owner, user.id, key),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            404,
+            detail={"code": "ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND", "message": "任务不存在。"},
+        )
+    task = get_task(conn, actor_id=user.id, task_id=str(row[0]))
+    return DiagnosisTaskLookupResponse(
+        taskId=task.id,
+        reportId=task.report_id,
+        reportAvailable=task.report_available,
+        status=task.status,
+    )
+
+
+router.include_router(_lookup_router)
 
 
 @router.get("/tasks/{task_id}", responses={404: _TASK_NOT_FOUND})

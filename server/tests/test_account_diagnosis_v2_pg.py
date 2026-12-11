@@ -74,6 +74,29 @@ def _assert_error(response, status, code):
     assert response.json()["detail"]["code"] == code, response.text
 
 
+def test_v2_authorized_request_key_lookup_preserves_business_state(
+    client, route_state, diagnosis_principals
+):
+    actor = diagnosis_principals
+    key = "synthetic-lookup"
+    submitted = _submit(client, actor.master_headers, key)
+    assert submitted.status_code == 202
+    accepted = submitted.json()
+    before = diagnosis_effects(route_state, actor.wallet_owner_id)
+    headers = {**actor.master_headers, "Idempotency-Key": key}
+    for _ in range(2):
+        response = client.get(f"{V2}/task-lookup", headers=headers)
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json() == {
+            "taskId": accepted["taskId"],
+            "reportId": accepted["reportId"],
+            "reportAvailable": accepted["reportAvailable"],
+            "status": accepted["status"],
+        }
+    assert diagnosis_effects(route_state, actor.wallet_owner_id) == before
+
+
 def test_v2_keeps_omitted_and_explicit_unknown_profiles_distinct(
     client, route_state, diagnosis_principals
 ):
