@@ -1004,12 +1004,15 @@ def screen_benchmark_candidates(
             item.canonical_account_id is None, item.canonical_account_id or item.canonical_video_id
         ].append(item)
     candidates: list[BenchmarkCandidate] = []
-    diverse_groups = sorted(by_account, key=lambda key: key[0])
     for rank in range(max(map(len, by_account.values()), default=0)):
+        # 每轮仍优先覆盖不同账号，有限名额按匹配依据而非账号 ID 排序。
+        diverse_groups = sorted(
+            (key for key in by_account if rank < len(by_account[key])),
+            key=lambda key: (not key[0], priority(by_account[key][rank])),
+            reverse=True,
+        )
         for key in diverse_groups:
             account_works = by_account[key]
-            if rank >= len(account_works):
-                continue
             item = account_works[rank]
             if rank >= collection.config.works_per_account:
                 rejections.extend(

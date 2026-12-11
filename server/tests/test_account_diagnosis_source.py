@@ -24,6 +24,7 @@ from test_customer_registration import registration_dsn  # noqa: F401
 
 from app import viral_tikhub
 from app.account_diagnosis_benchmark import (
+    BenchmarkCollection,
     BenchmarkConfig,
     BenchmarkFormatEvidence,
     BenchmarkScope,
@@ -192,6 +193,63 @@ def test_benchmark_keywords_use_ad03_corrections_and_controlled_vocabulary():
     )
     no_works = classify_recent_works([], collected_at=_BENCHMARK_NOW)
     assert build_benchmark_queries(resolve_profile([]), no_works).keywords == ()
+
+
+def test_benchmark_cap_prioritizes_matching_accounts_before_id_order():
+    profile, mix = _benchmark_profile()
+    plan = build_benchmark_queries(profile, mix)
+
+    def observed(video_id, account, title):
+        return CapturedWork(
+            evidence_ref=f"fixture.{video_id}",
+            source=CaptureSource.SEARCH,
+            captured_at=_BENCHMARK_NOW,
+            platform="douyin",
+            canonical_video_id=video_id,
+            canonical_account_id=account,
+            keyword=plan.keywords[0],
+            title=title,
+            tags=(),
+            nickname=None,
+            published_at=_BENCHMARK_NOW - timedelta(days=8),
+            duration_ms=10000,
+            follower_count=15000,
+            likes=4,
+            comments=0,
+            shares=0,
+            collects=0,
+            play_count=100,
+            play_definition="fixture",
+        )
+
+    works = (
+        observed("101", _BENCHMARK_PEERS[0], "乡墅设计"),
+        observed("102", _BENCHMARK_PEERS[1], "湖南乡墅设计 户型及预算"),
+        observed("103", _BENCHMARK_PEERS[2], "湖南乡墅设计 户型及预算"),
+        observed("104", _BENCHMARK_PEERS[1], "湖南乡墅设计 户型及预算"),
+    )
+    collection = BenchmarkCollection(
+        scope=_benchmark_scope(),
+        captured_at=_BENCHMARK_NOW,
+        plan=plan,
+        config=BenchmarkConfig(candidate_limit=2),
+        works=works,
+        search_status="available",
+        search_reason=None,
+        search_attempts=(),
+        pool_status="empty",
+        pool_scan_truncated=False,
+    )
+    shortlist = screen_benchmark_candidates(collection, target_follower_count=10000)
+    assert {item.canonical_account_id for item in shortlist.candidates} == set(
+        _BENCHMARK_PEERS[1:3]
+    )
+    assert (
+        screen_benchmark_candidates(
+            replace(collection, works=tuple(reversed(works))), target_follower_count=10000
+        ).candidates
+        == shortlist.candidates
+    )
 
 
 def test_benchmark_transport_preserves_diagnosis_facts_only_when_requested():
