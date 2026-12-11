@@ -3857,7 +3857,7 @@ def require_confirmed_first_frame(
         if selection_version_id is None
         else None
     )
-    if selection is None or (selection_version_id is None and latest_candidates is None):
+    if selection is None:
         raise generation_error(
             409,
             "FIRST_FRAME_CONFIRMATION_REQUIRED",
@@ -3948,19 +3948,29 @@ def require_confirmed_first_frame(
         )
         source_payload = json.loads(str(original["payload_json"]))
         from app.h3_prompts import opening_frame_requires_alignment
+        from app.source_frames import project_source_selection_ids
 
         timestamp = (
             source_payload.get("timestamp_seconds") if isinstance(source_payload, dict) else None
         )
+        source_ids = project_source_selection_ids(conn, project_id)
         if (
             not isinstance(source_payload, dict)
             or source_payload.get("source_frame_asset_id") != first_frame_asset_id
+            or source_ids is None
+            or source_version not in source_ids
             or not isinstance(timestamp, int | float)
             or isinstance(timestamp, bool)
             or opening_frame_requires_alignment(timestamp)
         ):
             raise generation_error(409, "FIRST_FRAME_ALIGNMENT_REQUIRED", "原片开场帧已失效。")
         return selection
+    if selection_version_id is None and latest_candidates is None:
+        raise generation_error(
+            409,
+            "FIRST_FRAME_CONFIRMATION_REQUIRED",
+            "Confirm a first-frame candidate before compiling or submitting H3 generation.",
+        )
     is_current_confirmation = (
         latest_candidates is not None
         and confirmed_candidates is not None

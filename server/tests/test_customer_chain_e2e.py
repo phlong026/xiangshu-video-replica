@@ -658,6 +658,109 @@ def test_customer_chain_activation_to_direct_task(
 # ---------------------------------------------------------------------------
 
 
+def test_customer_source_opening_compiles_and_reserves_once(
+    client: TestClient, chain_dsn: str
+) -> None:
+    """普通旧开场候选走有权编译和受理，不执行生成 worker。"""
+    code = generate_activation_code()
+    customer = _activated_customer(client, code=code, fingerprint="fp-opening", suffix="opening")
+    token = _business_login(client, customer, "idem-login-opening")
+    project = client.post(PROJECTS_PATH, json={"name": "合成开场项目"}, headers=_bearer(token))
+    assert project.status_code == 201, project.text
+    project_id = str(project.json()["id"])
+    shot_id, frame_id = _seed_chain_assets(project_id=project_id, user_id=customer["user_id"])
+    with psycopg.connect(chain_dsn, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO assets (id,project_id,kind,storage_uri,sha256,size_bytes,"
+            "content_type,created_by_user_id) "
+            "VALUES ('opening-video',%s,'reference_video','fake://opening/video',%s,1,"
+            "'video/mp4',%s)",
+            (project_id, "a" * 64, customer["user_id"]),
+        )
+        for version_id, asset_id, kind, payload in (
+            ("opening-analysis", "opening-video", "analysis", '{"analysis":{"shots":[]}}'),
+            (
+                "opening-source-candidates",
+                "opening-video",
+                "source_frame_candidates",
+                '{"source_asset_id":"opening-video","candidates":[]}',
+            ),
+            (
+                "opening-source-selection",
+                frame_id,
+                "source_frame_selection",
+                '{"source_frame_candidates_version_id":"opening-source-candidates",'
+                '"source_frame_asset_id":"ff-1","timestamp_seconds":0.25}',
+            ),
+        ):
+            conn.execute(
+                "INSERT INTO versions (id,project_id,asset_id,kind,version_number,payload_json,"
+                "created_by_user_id) VALUES (%s,%s,%s,%s,1,%s,%s)",
+                (version_id, project_id, asset_id, kind, payload, customer["user_id"]),
+            )
+        conn.execute(
+            "UPDATE versions SET asset_id='opening-video', "
+            "payload_json=(payload_json::jsonb || %s::jsonb)::text WHERE id=%s",
+            ('{"source_analysis_version_id":"opening-analysis"}', shot_id),
+        )
+        conn.execute(
+            "UPDATE versions SET payload_json=%s WHERE id='ff-candidates-1'",
+            (
+                '{"reconstruction_mode":"source_opening.v1",'
+                '"source_frame_selection_version_id":"opening-source-selection",'
+                '"source_frame_asset_id":"ff-1","project_appearance":{"shot_card_version_id":"sc-1"},'
+                '"candidates":[{"asset_id":"ff-1"}]}',
+            ),
+        )
+        conn.execute(
+            "UPDATE versions SET payload_json=%s WHERE id='ff-selection-1'",
+            (
+                '{"first_frame_candidates_version_id":"ff-candidates-1",'
+                '"first_frame_asset_id":"ff-1","review_mode":"SOURCE_OPENING"}',
+            ),
+        )
+    prompt_id = _create_locked_prompt(
+        client,
+        session_token=token,
+        project_id=project_id,
+        shot_card_version_id=shot_id,
+        first_frame_asset_id=frame_id,
+    )
+    quote = client.get(
+        "/api/generation/price-quote",
+        headers=_bearer(token),
+        params={"resolution": "768P", "duration_seconds": 4, "quantity": 1},
+    )
+    assert quote.status_code == 200, quote.text
+    request = {
+        "quantity": 1,
+        "prompt_version_id": prompt_id,
+        "first_frame_asset_id": frame_id,
+        "output_duration_seconds": 4,
+        "resolution": "768P",
+        "idempotency_key": "opening-batch",
+        "provider": "fake_h3",
+        "quote_token": quote.json()["quote_token"],
+        "max_credits": quote.json()["max_credits"],
+    }
+    batch = client.post(
+        f"{PROJECTS_PATH}/{project_id}/generation-batches", headers=_bearer(token), json=request
+    )
+    assert batch.status_code == 200, batch.text
+    assert batch.json()["status"] == "QUEUED"
+    replay = client.post(
+        f"{PROJECTS_PATH}/{project_id}/generation-batches", headers=_bearer(token), json=request
+    )
+    assert replay.status_code == 200 and replay.json()["id"] == batch.json()["id"]
+    with psycopg.connect(chain_dsn) as conn:
+        ledger = conn.execute(
+            "SELECT type,available_delta,reserved_delta FROM wallet_transactions "
+            "WHERE task_id=(SELECT id FROM generation_tasks WHERE batch_id=%s)",
+            (batch.json()["id"],),
+        ).fetchall()
+        assert ledger == [("RESERVE", -4, 4)]
+
+
 def test_customer_chain_second_device_conflict_switch_recharge(
     client: TestClient,
     chain_dsn: str,
