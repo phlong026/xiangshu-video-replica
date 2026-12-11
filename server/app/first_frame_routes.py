@@ -509,7 +509,9 @@ def read_first_frame_history(
     if scope is None:
         return [
             version_response(row)
-            for row in ordinary_first_frame_candidate_versions(conn, project_id, limit=20)
+            for row in ordinary_first_frame_candidate_versions(
+                conn, project_id, limit=20, include_history=True
+            )
         ]
     rows = conn.execute(
         """

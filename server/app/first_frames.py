@@ -2598,7 +2598,26 @@ def confirm_first_frame(
         source_ids = project_source_selection_ids(conn, project_id)
         analysis = latest_version(conn, project_id, "analysis")
         if not ordinary_first_frame_payload_matches(payload, source_ids, analysis):
-            raise stale_first_frame_inputs()
+            historical_ordinary = conn.execute(
+                "SELECT 1 FROM first_frame_tasks WHERE project_id=%s AND result_version_id=%s "
+                "AND request_json::jsonb ->> 'analysis_id' IS NULL "
+                "AND request_json::jsonb ->> 'source_frame_selection_version_id'=%s LIMIT 1",
+                (
+                    project_id,
+                    str(candidate_version["id"]),
+                    payload.get("source_frame_selection_version_id"),
+                ),
+            ).fetchone()
+            if (
+                historical_ordinary is None
+                or payload.get("diagnosis_analysis_id") is not None
+                or source_ids == []
+                or (
+                    source_ids is not None
+                    and payload.get("source_frame_selection_version_id") not in source_ids
+                )
+            ):
+                raise stale_first_frame_inputs()
         scoped_task = conn.execute(
             "SELECT 1 FROM first_frame_tasks WHERE project_id=%s AND result_version_id=%s "
             "AND request_json::jsonb ->> 'analysis_id' IS NOT NULL LIMIT 1",
@@ -2891,22 +2910,32 @@ def latest_scoped_first_frame_selection(
 
 
 def ordinary_first_frame_candidate_versions(
-    conn: BusinessConnection, project_id: str, *, limit: int
+    conn: BusinessConnection, project_id: str, *, limit: int, include_history: bool = False
 ) -> list[BusinessRow]:
     source_ids = project_source_selection_ids(conn, project_id)
     analysis = latest_version(conn, project_id, "analysis")
     if source_ids == []:
         return []
+    history = (
+        "OR EXISTS (SELECT 1 FROM first_frame_tasks ordinary_task "
+        "WHERE ordinary_task.project_id=candidate.project_id "
+        "AND ordinary_task.result_version_id=candidate.id "
+        "AND ordinary_task.request_json::jsonb ->> 'analysis_id' IS NULL "
+        "AND ordinary_task.request_json::jsonb ->> 'source_frame_selection_version_id' "
+        "= candidate.payload_json::jsonb ->> 'source_frame_selection_version_id')"
+        if include_history
+        else ""
+    )
     return cast(
         list[BusinessRow],
         conn.execute(
-            """
+            f"""
             SELECT candidate.* FROM versions candidate
             WHERE candidate.project_id = %s AND candidate.kind = 'first_frame_candidates'
               AND (%s::text[] IS NULL OR candidate.payload_json::jsonb
                    ->> 'source_frame_selection_version_id' = ANY(%s::text[]))
-              AND candidate.payload_json::jsonb -> 'project_appearance'
-                  ->> 'source_analysis_version_id' IS NOT DISTINCT FROM %s
+              AND (candidate.payload_json::jsonb -> 'project_appearance'
+                  ->> 'source_analysis_version_id' IS NOT DISTINCT FROM %s {history})
               AND candidate.payload_json::jsonb ->> 'diagnosis_analysis_id' IS NULL
               AND NOT EXISTS (
                 SELECT 1 FROM first_frame_tasks task
@@ -2943,8 +2972,15 @@ def latest_ordinary_first_frame_selection(
         WHERE selected.project_id = %s AND selected.kind = 'first_frame_selection'
           AND (%s::text[] IS NULL OR candidates.payload_json::jsonb
                ->> 'source_frame_selection_version_id' = ANY(%s))
-          AND candidates.payload_json::jsonb -> 'project_appearance'
-              ->> 'source_analysis_version_id' IS NOT DISTINCT FROM %s
+          AND (candidates.payload_json::jsonb -> 'project_appearance'
+              ->> 'source_analysis_version_id' IS NOT DISTINCT FROM %s OR EXISTS (
+                SELECT 1 FROM first_frame_tasks ordinary_task
+                WHERE ordinary_task.project_id=candidates.project_id
+                  AND ordinary_task.result_version_id=candidates.id
+                  AND ordinary_task.request_json::jsonb ->> 'analysis_id' IS NULL
+                  AND ordinary_task.request_json::jsonb ->> 'source_frame_selection_version_id'
+                      = candidates.payload_json::jsonb ->> 'source_frame_selection_version_id'
+              ))
           AND candidates.payload_json::jsonb ->> 'diagnosis_analysis_id' IS NULL
           AND NOT EXISTS (
             SELECT 1 FROM first_frame_tasks task

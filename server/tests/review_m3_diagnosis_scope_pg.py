@@ -419,3 +419,37 @@ def test_unscoped_legacy_payload_without_analysis_remains_eligible() -> None:
     assert not ordinary_first_frame_payload_matches(
         {**payload, "diagnosis_analysis_id": "analysis"}, None, None
     )
+
+
+def test_ordinary_linked_history_survives_new_analysis(
+    scope_case: tuple[TestClient, str, dict[str, str]],
+) -> None:
+    client, root, ids = scope_case
+    dsn = os.environ["M3_DIAG_SCOPE_TEST_DSN"]
+    with psycopg.connect(dsn) as raw:
+        row = raw.execute(
+            "SELECT request_json FROM first_frame_tasks WHERE id=%s", (ids["task_b"],)
+        ).fetchone()
+        assert row is not None
+        request = json.loads(row[0])
+        request.pop("analysis_id")
+        raw.execute(
+            "UPDATE first_frame_tasks SET request_json=%s,status='SUCCEEDED',result_version_id=%s "
+            "WHERE id=%s",
+            (json.dumps(request), ids["candidate_b"], ids["task_b"]),
+        )
+    assert client.get(f"{root}/first-frames/latest").json()["id"] == ids["candidate_a"]
+    assert [row["id"] for row in client.get(f"{root}/first-frames/history").json()] == [
+        ids["candidate_b"],
+        ids["candidate_a"],
+        ids["candidate_old"],
+    ]
+    selected = client.post(
+        f"{root}/first-frames/confirm",
+        json={
+            "first_frame_candidates_version_id": ids["candidate_b"],
+            "first_frame_asset_id": ids["frame_b"],
+        },
+    )
+    assert selected.status_code == 200
+    assert client.get(f"{root}/first-frames/selection/latest").json()["id"] == selected.json()["id"]
