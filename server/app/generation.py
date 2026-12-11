@@ -1485,7 +1485,8 @@ def scoped_prompt_first_frame_sources(
     from app.first_frames import (
         FIRST_FRAME_CANDIDATES_KIND,
         current_first_frame_candidates,
-        first_frame_scope,
+        diagnosis_first_frame_candidate_proven,
+        latest_diagnosis_first_frame_candidates,
         latest_scoped_first_frame_selection,
         matches_first_frame_scope,
         require_first_frame_scope,
@@ -1510,7 +1511,11 @@ def scoped_prompt_first_frame_sources(
         kind=FIRST_FRAME_CANDIDATES_KIND,
     )
     payload = json.loads(str(candidate["payload_json"]))
-    if not matches_first_frame_scope(payload, analysis_id, source_id):
+    if not matches_first_frame_scope(
+        payload, analysis_id, source_id
+    ) or not diagnosis_first_frame_candidate_proven(
+        conn, project_id, str(candidate["id"]), analysis_id, source_id
+    ):
         raise generation_error(
             409, "FIRST_FRAME_SHOT_CARD_MISMATCH", "首帧与确认的拆解版本不一致。"
         )
@@ -1521,11 +1526,8 @@ def scoped_prompt_first_frame_sources(
         raise generation_error(
             409, "FIRST_FRAME_SELECTION_SUPERSEDED", "首帧选定已更新，请重新核对并合成终稿。"
         )
-    scoped_latest = latest_matching_version(
-        conn,
-        project_id,
-        FIRST_FRAME_CANDIDATES_KIND,
-        match=first_frame_scope(analysis_id, source_id),
+    scoped_latest = latest_diagnosis_first_frame_candidates(
+        conn, project_id, analysis_id, source_id
     )
     if scoped_latest is not None and scoped_latest["id"] == candidate["id"]:
         current_first_frame_candidates(

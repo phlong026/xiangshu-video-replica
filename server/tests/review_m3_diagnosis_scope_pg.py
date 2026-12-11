@@ -272,6 +272,7 @@ def scope_case(
                     "main_character_version_id": ids["main"],
                     "project_appearance": appearance.as_payload(),
                     "candidates": [{"asset_id": ids[frame]}],
+                    **({"diagnosis_analysis_id": ids[analysis]} if key == "candidate_b" else {}),
                 },
             )
         for task, analysis, number in (("task_a", "analysis_a", 1), ("task_b", "analysis_b", 2)):
@@ -388,6 +389,9 @@ def test_ordinary_reads_exclude_same_analysis_diagnosis_marker(
             "UPDATE versions SET payload_json=%s WHERE id=%s",
             (json.dumps(payload), ids["candidate_a"]),
         )
+        raw.execute(
+            "UPDATE first_frame_tasks SET result_version_id=NULL WHERE id=%s", (ids["task_a"],)
+        )
     assert client.get(f"{root}/first-frames/latest").json()["id"] == ids["candidate_old"]
     assert [row["id"] for row in client.get(f"{root}/first-frames/history").json()] == [
         ids["candidate_old"]
@@ -433,6 +437,16 @@ def test_ordinary_linked_history_survives_new_analysis(
         assert row is not None
         request = json.loads(row[0])
         request.pop("analysis_id")
+        candidate = raw.execute(
+            "SELECT payload_json FROM versions WHERE id=%s", (ids["candidate_b"],)
+        ).fetchone()
+        assert candidate is not None
+        candidate_payload = json.loads(candidate[0])
+        candidate_payload.pop("diagnosis_analysis_id")
+        raw.execute(
+            "UPDATE versions SET payload_json=%s WHERE id=%s",
+            (json.dumps(candidate_payload), ids["candidate_b"]),
+        )
         raw.execute(
             "UPDATE first_frame_tasks SET request_json=%s,status='SUCCEEDED',result_version_id=%s "
             "WHERE id=%s",
@@ -453,3 +467,139 @@ def test_ordinary_linked_history_survives_new_analysis(
     )
     assert selected.status_code == 200
     assert client.get(f"{root}/first-frames/selection/latest").json()["id"] == selected.json()["id"]
+
+
+def test_diagnosis_scope_does_not_consume_unmarked_ordinary_candidates(
+    scope_case: tuple[TestClient, str, dict[str, str]],
+) -> None:
+    client, root, ids = scope_case
+    scope = {
+        "analysis_id": ids["analysis_a"],
+        "source_frame_selection_version_id": ids["source_selection"],
+    }
+    assert client.get(f"{root}/first-frames/latest", params=scope).json() is None
+    assert client.get(f"{root}/first-frames/history", params=scope).json() == []
+    assert (
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                **scope,
+                "first_frame_candidates_version_id": ids["candidate_old"],
+                "first_frame_asset_id": ids["frame_old"],
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            f"{root}/first-frames/confirm",
+            json={
+                "first_frame_candidates_version_id": ids["candidate_old"],
+                "first_frame_asset_id": ids["frame_old"],
+            },
+        ).status_code
+        == 200
+    )
+
+
+def test_ordinary_history_survives_reference_change(
+    scope_case: tuple[TestClient, str, dict[str, str]],
+) -> None:
+    client, root, ids = scope_case
+    with psycopg.connect(os.environ["M3_DIAG_SCOPE_TEST_DSN"]) as raw:
+        raw.execute(
+            "INSERT INTO assets (id,project_id,kind,storage_uri,sha256,size_bytes,"
+            "content_type,created_by_user_id,created_at) "
+            "VALUES (%s,%s,'reference_video',%s,%s,1,'video/mp4',%s,'2099-01-01')",
+            (
+                ids["video"] + "-replacement",
+                ids["project"],
+                "local://synthetic/replacement",
+                "a" * 64,
+                ids["user"],
+            ),
+        )
+    assert client.get(f"{root}/first-frames/latest").json() is None
+    assert [row["id"] for row in client.get(f"{root}/first-frames/history").json()] == [
+        ids["candidate_a"],
+        ids["candidate_old"],
+    ]
+    for version, asset in (("candidate_a", "frame_a"), ("candidate_old", "frame_old")):
+        assert (
+            client.post(
+                f"{root}/first-frames/confirm",
+                json={
+                    "first_frame_candidates_version_id": ids[version],
+                    "first_frame_asset_id": ids[asset],
+                },
+            ).status_code
+            == 200
+        )
+
+
+def test_authorized_source_opening_selection_remains_readable(
+    scope_case: tuple[TestClient, str, dict[str, str]],
+) -> None:
+    client, root, ids = scope_case
+    candidate_id = ids["candidate_a"] + "-opening"
+    selection_id = ids["candidate_a"] + "-selection"
+    pipeline_id = ids["candidate_a"] + "-pipeline"
+    with psycopg.connect(os.environ["M3_DIAG_SCOPE_TEST_DSN"]) as raw:
+        raw.execute(
+            "INSERT INTO versions(id,project_id,asset_id,kind,version_number,payload_json,"
+            "created_by_user_id) VALUES (%s,%s,%s,'first_frame_candidates',4,%s,%s)",
+            (
+                candidate_id,
+                ids["project"],
+                ids["source"],
+                json.dumps(
+                    {
+                        "reconstruction_mode": "source_opening.v1",
+                        "source_frame_selection_version_id": ids["source_selection"],
+                        "project_appearance": {"shot_card_version_id": "old-shot"},
+                        "candidates": [{"asset_id": ids["source"]}],
+                    }
+                ),
+                ids["user"],
+            ),
+        )
+        raw.execute(
+            "INSERT INTO versions(id,project_id,asset_id,kind,version_number,payload_json,"
+            "created_by_user_id) VALUES (%s,%s,%s,'first_frame_selection',1,%s,%s)",
+            (
+                selection_id,
+                ids["project"],
+                ids["source"],
+                json.dumps(
+                    {
+                        "first_frame_candidates_version_id": candidate_id,
+                        "first_frame_asset_id": ids["source"],
+                        "review_mode": "SOURCE_OPENING",
+                    }
+                ),
+                ids["user"],
+            ),
+        )
+        detail = {
+            "firstFrame": {
+                "preservedOpening": True,
+                "firstFrameSelectionVersionId": selection_id,
+                "firstFrameAssetId": ids["source"],
+                "sourceFrameSelectionVersionId": ids["source_selection"],
+            }
+        }
+        raw.execute(
+            "INSERT INTO replica_pipeline_tasks(id,owner_user_id,project_id,platform,video_id,"
+            "request_hash,status,stage,idempotency_key,next_poll_at,stage_detail) "
+            "VALUES (%s,%s,%s,'upload',%s,'synthetic','DELIVERED','deliver',%s,now(),%s::jsonb)",
+            (
+                pipeline_id,
+                ids["user"],
+                ids["project"],
+                ids["video"],
+                pipeline_id,
+                json.dumps(detail),
+            ),
+        )
+    response = client.get(f"{root}/first-frames/selection/latest")
+    assert response.status_code == 200 and response.json()["id"] == selection_id

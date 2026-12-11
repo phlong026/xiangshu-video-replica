@@ -24,7 +24,7 @@ from app.first_frames import (
     confirm_first_frame,
     current_first_frame_candidates,
     delete_created_first_frames,
-    first_frame_scope,
+    diagnosis_first_frame_candidate_versions,
     latest_ordinary_first_frame_selection,
     latest_scoped_first_frame_selection,
     load_first_frame_generation_work,
@@ -513,18 +513,7 @@ def read_first_frame_history(
                 conn, project_id, limit=20, include_history=True
             )
         ]
-    rows = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json,
-               created_by_user_id, created_at
-        FROM versions
-        WHERE project_id = %s AND kind = 'first_frame_candidates'
-          AND payload_json::jsonb @> %s::jsonb
-        ORDER BY version_number DESC
-        LIMIT 20
-        """,
-        (project_id, json.dumps(first_frame_scope(scope[0], scope[1]))),
-    ).fetchall()
+    rows = diagnosis_first_frame_candidate_versions(conn, project_id, scope[0], scope[1], limit=20)
     return [version_response(row) for row in rows]
 
 

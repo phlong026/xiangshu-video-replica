@@ -2480,11 +2480,8 @@ def complete_first_frame_generation(
         # 单张重生成：同输入绑定的上一池候选仍必须可确认（确认与 H3 围栏
         # 只读最新候选版本），随新版本一并携带；绑定变化则从空池开始。
         previous_candidates_version = (
-            latest_version(
-                conn,
-                work.project_id,
-                FIRST_FRAME_CANDIDATES_KIND,
-                match=first_frame_scope(work.analysis_id, work.source_frame_selection_version_id),
+            latest_diagnosis_first_frame_candidates(
+                conn, work.project_id, work.analysis_id, work.source_frame_selection_version_id
             )
             if work.analysis_id is not None
             else latest_ordinary_first_frame_candidates(conn, work.project_id)
@@ -2577,7 +2574,11 @@ def confirm_first_frame(
             conn, project_id=project_id, version_id=first_frame_candidates_version_id
         )
         scope_payload = json.loads(str(candidate_version["payload_json"]))
-        if not matches_first_frame_scope(scope_payload, analysis_id, source_selection_id):
+        if not matches_first_frame_scope(
+            scope_payload, analysis_id, source_selection_id
+        ) or not diagnosis_first_frame_candidate_proven(
+            conn, project_id, str(candidate_version["id"]), analysis_id, source_selection_id
+        ):
             raise stale_first_frame_inputs()
     elif first_frame_candidates_version_id is None:
         candidate_version = current_first_frame_candidates(conn, project_id=project_id)
@@ -2595,29 +2596,8 @@ def confirm_first_frame(
             )
     payload = json.loads(str(candidate_version["payload_json"]))
     if analysis_id is None and first_frame_candidates_version_id is not None:
-        source_ids = project_source_selection_ids(conn, project_id)
-        analysis = latest_version(conn, project_id, "analysis")
-        if not ordinary_first_frame_payload_matches(payload, source_ids, analysis):
-            historical_ordinary = conn.execute(
-                "SELECT 1 FROM first_frame_tasks WHERE project_id=%s AND result_version_id=%s "
-                "AND request_json::jsonb ->> 'analysis_id' IS NULL "
-                "AND request_json::jsonb ->> 'source_frame_selection_version_id'=%s LIMIT 1",
-                (
-                    project_id,
-                    str(candidate_version["id"]),
-                    payload.get("source_frame_selection_version_id"),
-                ),
-            ).fetchone()
-            if (
-                historical_ordinary is None
-                or payload.get("diagnosis_analysis_id") is not None
-                or source_ids == []
-                or (
-                    source_ids is not None
-                    and payload.get("source_frame_selection_version_id") not in source_ids
-                )
-            ):
-                raise stale_first_frame_inputs()
+        if payload.get("diagnosis_analysis_id") is not None:
+            raise stale_first_frame_inputs()
         scoped_task = conn.execute(
             "SELECT 1 FROM first_frame_tasks WHERE project_id=%s AND result_version_id=%s "
             "AND request_json::jsonb ->> 'analysis_id' IS NOT NULL LIMIT 1",
@@ -2659,6 +2639,9 @@ def confirm_first_frame(
         "first_frame_asset_id": first_frame_asset_id,
     }
     selection_payload["review_mode"] = review_mode
+    if analysis_id is not None:
+        selection_payload["diagnosis_analysis_id"] = analysis_id
+        selection_payload["source_frame_selection_version_id"] = source_selection_id
     selection_payload["reviewed_by_user_id"] = actor.id
     if quality_override:
         # 显式授权无质检（生成域既有语义：quality_override 允许无质检证据的
@@ -2891,6 +2874,78 @@ def first_frame_scope(analysis_id: str, source_selection_id: str) -> dict[str, A
     }
 
 
+def diagnosis_first_frame_candidate_versions(
+    conn: BusinessConnection,
+    project_id: str,
+    analysis_id: str,
+    source_selection_id: str,
+    *,
+    limit: int,
+    candidate_id: str | None = None,
+) -> list[BusinessRow]:
+    # 历史无标记记录仅在原任务能证明诊断范围时可用于诊断。
+    return cast(
+        list[BusinessRow],
+        conn.execute(
+            """
+        SELECT candidate.* FROM versions candidate
+        WHERE candidate.project_id=%s AND candidate.kind='first_frame_candidates'
+          AND (%s::text IS NULL OR candidate.id=%s)
+          AND candidate.payload_json::jsonb @> %s::jsonb
+          AND (candidate.payload_json::jsonb ->> 'diagnosis_analysis_id'=%s OR (
+            candidate.payload_json::jsonb ->> 'diagnosis_analysis_id' IS NULL AND EXISTS (
+              SELECT 1 FROM first_frame_tasks task
+              WHERE task.project_id=candidate.project_id AND task.result_version_id=candidate.id
+                AND task.request_json::jsonb ->> 'analysis_id'=%s
+                AND task.request_json::jsonb ->> 'source_frame_selection_version_id'=%s
+            )
+          ))
+          AND NOT EXISTS (SELECT 1 FROM first_frame_tasks task
+            WHERE task.project_id=candidate.project_id AND task.result_version_id=candidate.id
+              AND (task.request_json::jsonb ->> 'analysis_id' IS DISTINCT FROM %s
+                OR task.request_json::jsonb ->> 'source_frame_selection_version_id'
+                   IS DISTINCT FROM %s))
+        ORDER BY candidate.version_number DESC LIMIT %s
+        """,
+            (
+                project_id,
+                candidate_id,
+                candidate_id,
+                json.dumps(first_frame_scope(analysis_id, source_selection_id)),
+                analysis_id,
+                analysis_id,
+                source_selection_id,
+                analysis_id,
+                source_selection_id,
+                limit,
+            ),
+        ).fetchall(),
+    )
+
+
+def latest_diagnosis_first_frame_candidates(
+    conn: BusinessConnection, project_id: str, analysis_id: str, source_selection_id: str
+) -> BusinessRow | None:
+    rows = diagnosis_first_frame_candidate_versions(
+        conn, project_id, analysis_id, source_selection_id, limit=1
+    )
+    return rows[0] if rows else None
+
+
+def diagnosis_first_frame_candidate_proven(
+    conn: BusinessConnection,
+    project_id: str,
+    candidate_id: str,
+    analysis_id: str,
+    source_selection_id: str,
+) -> bool:
+    # 不以最新版本代替显式历史版本的来源证明。
+    rows = diagnosis_first_frame_candidate_versions(
+        conn, project_id, analysis_id, source_selection_id, limit=1, candidate_id=candidate_id
+    )
+    return bool(rows)
+
+
 def latest_scoped_first_frame_selection(
     conn: BusinessConnection, project_id: str, analysis_id: str, source_selection_id: str
 ) -> BusinessRow | None:
@@ -2902,16 +2957,48 @@ def latest_scoped_first_frame_selection(
          AND candidates.kind = 'first_frame_candidates'
         WHERE selected.project_id = %s AND selected.kind = 'first_frame_selection'
           AND candidates.payload_json::jsonb @> %s::jsonb
+          AND selected.payload_json::jsonb ->> 'diagnosis_analysis_id' = %s
+          AND selected.payload_json::jsonb ->> 'source_frame_selection_version_id' = %s
         ORDER BY selected.version_number DESC LIMIT 1
         """,
-        (project_id, json.dumps(first_frame_scope(analysis_id, source_selection_id))),
+        (
+            project_id,
+            json.dumps(first_frame_scope(analysis_id, source_selection_id)),
+            analysis_id,
+            source_selection_id,
+        ),
     ).fetchone()
-    return None if row is None else cast(BusinessRow, row)
+    if row is None:
+        return None
+    payload = json.loads(str(row["payload_json"]))
+    if not diagnosis_first_frame_candidate_proven(
+        conn,
+        project_id,
+        str(payload.get("first_frame_candidates_version_id")),
+        analysis_id,
+        source_selection_id,
+    ):
+        return None
+    return cast(BusinessRow, row)
 
 
 def ordinary_first_frame_candidate_versions(
     conn: BusinessConnection, project_id: str, *, limit: int, include_history: bool = False
 ) -> list[BusinessRow]:
+    if include_history:
+        return cast(
+            list[BusinessRow],
+            conn.execute(
+                """SELECT candidate.* FROM versions candidate
+            WHERE candidate.project_id=%s AND candidate.kind='first_frame_candidates'
+              AND candidate.payload_json::jsonb ->> 'diagnosis_analysis_id' IS NULL
+              AND NOT EXISTS (SELECT 1 FROM first_frame_tasks task
+                WHERE task.project_id=candidate.project_id AND task.result_version_id=candidate.id
+                  AND task.request_json::jsonb ->> 'analysis_id' IS NOT NULL)
+            ORDER BY candidate.version_number DESC LIMIT %s""",
+                (project_id, limit),
+            ).fetchall(),
+        )
     source_ids = project_source_selection_ids(conn, project_id)
     analysis = latest_version(conn, project_id, "analysis")
     if source_ids == []:
@@ -2959,37 +3046,21 @@ def latest_ordinary_first_frame_candidates(
 def latest_ordinary_first_frame_selection(
     conn: BusinessConnection, project_id: str
 ) -> BusinessRow | None:
-    source_ids = project_source_selection_ids(conn, project_id)
-    analysis = latest_version(conn, project_id, "analysis")
-    if source_ids == []:
-        return None
     row = conn.execute(
         """
         SELECT selected.* FROM versions selected JOIN versions candidates
-          ON candidates.project_id = selected.project_id
-         AND candidates.id = selected.payload_json::jsonb ->> 'first_frame_candidates_version_id'
-         AND candidates.kind = 'first_frame_candidates'
-        WHERE selected.project_id = %s AND selected.kind = 'first_frame_selection'
-          AND (%s::text[] IS NULL OR candidates.payload_json::jsonb
-               ->> 'source_frame_selection_version_id' = ANY(%s))
-          AND (candidates.payload_json::jsonb -> 'project_appearance'
-              ->> 'source_analysis_version_id' IS NOT DISTINCT FROM %s OR EXISTS (
-                SELECT 1 FROM first_frame_tasks ordinary_task
-                WHERE ordinary_task.project_id=candidates.project_id
-                  AND ordinary_task.result_version_id=candidates.id
-                  AND ordinary_task.request_json::jsonb ->> 'analysis_id' IS NULL
-                  AND ordinary_task.request_json::jsonb ->> 'source_frame_selection_version_id'
-                      = candidates.payload_json::jsonb ->> 'source_frame_selection_version_id'
-              ))
+          ON candidates.project_id=selected.project_id
+         AND candidates.id=selected.payload_json::jsonb ->> 'first_frame_candidates_version_id'
+         AND candidates.kind='first_frame_candidates'
+        WHERE selected.project_id=%s AND selected.kind='first_frame_selection'
+          AND selected.payload_json::jsonb ->> 'diagnosis_analysis_id' IS NULL
           AND candidates.payload_json::jsonb ->> 'diagnosis_analysis_id' IS NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM first_frame_tasks task
+          AND NOT EXISTS (SELECT 1 FROM first_frame_tasks task
             WHERE task.project_id=candidates.project_id AND task.result_version_id=candidates.id
-              AND task.request_json::jsonb ->> 'analysis_id' IS NOT NULL
-          )
+              AND task.request_json::jsonb ->> 'analysis_id' IS NOT NULL)
         ORDER BY selected.version_number DESC LIMIT 1
         """,
-        (project_id, source_ids, source_ids, str(analysis["id"]) if analysis else None),
+        (project_id,),
     ).fetchone()
     return None if row is None else cast(BusinessRow, row)
 
@@ -3042,12 +3113,7 @@ def current_first_frame_candidates(
     source_asset_id: str | None = None,
 ) -> BusinessRow:
     candidates = (
-        latest_version(
-            conn,
-            project_id,
-            FIRST_FRAME_CANDIDATES_KIND,
-            match=first_frame_scope(analysis_id, source_selection_id),
-        )
+        latest_diagnosis_first_frame_candidates(conn, project_id, analysis_id, source_selection_id)
         if analysis_id is not None and source_selection_id is not None
         else latest_ordinary_first_frame_candidates(conn, project_id)
     )
