@@ -537,9 +537,10 @@ def test_ordinary_history_survives_reference_change(
         )
 
 
-def test_authorized_source_opening_selection_remains_readable(
+@pytest.fixture
+def source_opening_case(
     scope_case: tuple[TestClient, str, dict[str, str]],
-) -> None:
+) -> tuple[TestClient, str, dict[str, str], str]:
     client, root, ids = scope_case
     candidate_id = ids["candidate_a"] + "-opening"
     selection_id = ids["candidate_a"] + "-selection"
@@ -556,6 +557,7 @@ def test_authorized_source_opening_selection_remains_readable(
                     {
                         "reconstruction_mode": "source_opening.v1",
                         "source_frame_selection_version_id": ids["source_selection"],
+                        "source_frame_asset_id": ids["source"],
                         "project_appearance": {"shot_card_version_id": "old-shot"},
                         "candidates": [{"asset_id": ids["source"]}],
                     }
@@ -601,5 +603,54 @@ def test_authorized_source_opening_selection_remains_readable(
                 json.dumps(detail),
             ),
         )
+        raw.execute(
+            "UPDATE versions SET payload_json=(payload_json::jsonb || %s::jsonb)::text WHERE id=%s",
+            (json.dumps({"timestamp_seconds": 0.25}), ids["source_selection"]),
+        )
+    return client, root, ids, selection_id
+
+
+def test_authorized_source_opening_selection_remains_readable(
+    source_opening_case: tuple[TestClient, str, dict[str, str], str],
+) -> None:
+    client, root, _, selection_id = source_opening_case
     response = client.get(f"{root}/first-frames/selection/latest")
     assert response.status_code == 200 and response.json()["id"] == selection_id
+
+
+def test_authorized_historical_opening_explicit_selection_after_reference_change(
+    source_opening_case: tuple[TestClient, str, dict[str, str], str],
+) -> None:
+    from fastapi import HTTPException
+
+    from app.generation import require_confirmed_first_frame
+
+    client, root, ids, selection_id = source_opening_case
+    assert client.get(f"{root}/first-frames/selection/latest").status_code == 200
+    with psycopg.connect(os.environ["M3_DIAG_SCOPE_TEST_DSN"]) as raw:
+        raw.execute(
+            "INSERT INTO assets(id,project_id,kind,storage_uri,sha256,size_bytes,"
+            "content_type,created_by_user_id,created_at) "
+            "VALUES (%s,%s,'reference_video',%s,%s,1,'video/mp4',%s,'2099-01-01')",
+            (ids["video"] + "-new", ids["project"], "local://synthetic/new", "a" * 64, ids["user"]),
+        )
+        conn = BusinessConnection.postgres(raw)
+        with pytest.raises(HTTPException) as expired:
+            require_confirmed_first_frame(
+                conn, project_id=ids["project"], first_frame_asset_id=ids["source"]
+            )
+        assert expired.value.status_code == 409
+        result = require_confirmed_first_frame(
+            conn,
+            project_id=ids["project"],
+            first_frame_asset_id=ids["source"],
+            selection_version_id=selection_id,
+        )
+        assert result["id"] == selection_id
+        with pytest.raises(HTTPException):
+            require_confirmed_first_frame(
+                conn,
+                project_id=ids["project"],
+                first_frame_asset_id=ids["frame_a"],
+                selection_version_id=selection_id,
+            )

@@ -3953,12 +3953,16 @@ def require_confirmed_first_frame(
         timestamp = (
             source_payload.get("timestamp_seconds") if isinstance(source_payload, dict) else None
         )
-        source_ids = project_source_selection_ids(conn, project_id)
+        source_ids = (
+            project_source_selection_ids(conn, project_id) if selection_version_id is None else None
+        )
         if (
             not isinstance(source_payload, dict)
             or source_payload.get("source_frame_asset_id") != first_frame_asset_id
-            or source_ids is None
-            or source_version not in source_ids
+            or (
+                selection_version_id is None
+                and (source_ids is None or source_version not in source_ids)
+            )
             or not isinstance(timestamp, int | float)
             or isinstance(timestamp, bool)
             or opening_frame_requires_alignment(timestamp)
