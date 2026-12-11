@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 
-from app.analysis import parse_analysis_response
+from app.analysis import analysis_instruction, parse_analysis_response, storyboard_facts_instruction
 from app.h3_prompts import RULES
 
 # 示例自带的虚构媒体事实：示例时间轴必须恰好覆盖这个时长。
@@ -82,3 +82,22 @@ def test_example_transition_matches_segment_kind() -> None:
     assert first["transition"] == "视频开始"
     assert last["segment_kind"] == "SHOT_CUT"
     assert "切" in last["transition"]
+
+
+def test_all_analysis_prompts_require_locatable_opening_subject() -> None:
+    """一键复刻首帧置换靠 subject 在画面里定位人物，三条提示词路径都要强制可定位线索。
+
+    subject 由 facts.primary_subject_id 指向的 label 派生，因此主模板、facts 合同、
+    代码内备用指令都必须写明该要求，缺一条就可能产出“讲解者”这类泛称导致
+    FIRST_FRAME_OPENING_UNVERIFIED 失败。
+    """
+    sources = {
+        "analysis.txt": _instruction_text(),
+        "replica_storyboard.txt": (RULES / "replica_storyboard.txt").read_text(encoding="utf-8"),
+        "storyboard_facts_instruction": storyboard_facts_instruction(),
+        "analysis_instruction": analysis_instruction(duration_seconds=12.0),
+    }
+    for name, text in sources.items():
+        assert "第一镜头" in text, f"{name} 未强调第一镜头"
+        assert "身穿" in text or "左侧" in text, f"{name} 未要求位置/穿着定位线索"
+
