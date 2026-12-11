@@ -139,7 +139,8 @@ def _request_slots(
                     conn, lease=lease, key=slot.key, status="failed", audit_ref=operation_key
                 )
             raise
-        except (ViralSourceError, TimeoutError, OSError):
+        except Exception:
+            # 未知异常也可能发生在出网后，保留不确定收据避免重复调用。
             with connection() as conn:
                 complete_external_operation(
                     conn, lease=lease, key=slot.key, status="uncertain", audit_ref=operation_key
@@ -516,7 +517,14 @@ def run_diagnosis_job_once(
 
                 with connection() as conn:
                     _check_task_scope(conn, lease)
-                resume_reference_delivery(connection, lease)
+                from app.account_diagnosis_paired_worker import PairedDiagnosis
+
+                authorize = (
+                    paired_analysis.authorize_own
+                    if isinstance(paired_analysis, PairedDiagnosis)
+                    else None
+                )
+                resume_reference_delivery(connection, lease, authorize)
             else:
                 assert not isinstance(paired_analysis, ReferenceResume)
                 _run_basic(connection, lease, paired_analysis)

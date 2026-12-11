@@ -50,6 +50,7 @@ from app.account_diagnosis_r07_authority import (
     reference_loopback_enabled,
 )
 from app.asr import TranscriptResult
+from app.billing_meter import diagnosis_physical_request
 from app.db_pg import CUSTOMER_PRODUCTION_ENV, DATABASE_URL_ENV
 from app.db_portable import BusinessConnection
 from app.settings import SETTINGS_KEY_ENV
@@ -69,9 +70,12 @@ def fixed_r07_fixture(
     source_mode="whole",
     epoch=1,
     versioned=False,
+    target_fields=None,
 ):
     actors.set_sub_scope(client, ["account_diagnosis"])
-    worker, transport, _ = _prepare_fixture("play", storage, videos, monkeypatch)
+    worker, transport, _ = _prepare_fixture(
+        "play", storage, videos, monkeypatch, target_fields=target_fields
+    )
     manifest_file = tmp_path / "trusted-local-authority.json"
     monkeypatch.setenv(
         VERSIONED_AUTHORITY_ENV if versioned else FIXED_AUTHORITY_ENV, str(manifest_file)
@@ -227,7 +231,8 @@ def fixed_r07_fixture(
 
     def model(request):
         calls.append("review" if request.review else "visual")
-        reply = _model(request)
+        with diagnosis_physical_request():
+            reply = _model(request)
         if request.evidence[0].work_id.canonical_video_id == "201":
             for slot in ("opening", "middle"):
                 frame = next(row for row in request.evidence if slot in row.covered_fields)
@@ -243,7 +248,8 @@ def fixed_r07_fixture(
     def asr(content, duration):
         calls.append("asr")
         assert content and duration > 0
-        return TranscriptResult("合成原片的短语，不构成真实项目结论。", duration, "zh")
+        with diagnosis_physical_request():
+            return TranscriptResult("合成原片的短语，不构成真实项目结论。", duration, "zh")
 
     return replace(
         worker,
@@ -1865,3 +1871,248 @@ def test_r07_schema_requires_origin_and_peer_bindings(route_state):
         raw.execute("UPDATE alembic_version SET version_num='unknown_revision'")
         assert diagnosis_schema(conn) is None
         raw.rollback()
+
+
+@pytest.mark.parametrize("mode", ("normal", "resume", "normal_revoked", "resume_replaced"))
+def test_fixed_delivery_rechecks_own_authority(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, mode
+):
+    from types import SimpleNamespace
+
+    from test_account_diagnosis_source import _pool_work
+
+    from app.account_diagnosis_resident import _lock_authorized_media
+
+    actors = diagnosis_principals
+    worker, (_, _, _, _, calls) = fixed_r07_fixture(
+        client, actors, monkeypatch, storage, videos, tmp_path
+    )
+    collect = worker.collect
+    actor_lease = SimpleNamespace(actor_id=actors.sub_id, wallet_owner_id=actors.wallet_owner_id)
+    checked = []
+
+    def authorize(conn, versions):
+        checked.append(dict(versions))
+        _lock_authorized_media(conn, actor_lease, versions)
+
+    def seeded(scope, actor_id, as_of):
+        inputs = collect(scope, actor_id, as_of)
+        with psycopg.connect(route_state) as raw:
+            for work, asset in inputs.media.items():
+                if work.canonical_account_id != scope.target_account_id:
+                    continue
+                raw.execute(
+                    "DELETE FROM viral_media_preparations WHERE platform=%s AND video_id=%s",
+                    (work.platform, work.canonical_video_id),
+                )
+                raw.execute(
+                    "DELETE FROM viral_videos WHERE platform=%s AND video_id=%s",
+                    (work.platform, work.canonical_video_id),
+                )
+                _pool_work(raw, work.canonical_video_id, owner=actor_id)
+                raw.execute(
+                    "INSERT INTO viral_media_preparations "
+                    "(id,platform,video_id,media_kind,status,storage_uri) "
+                    "VALUES (%s,%s,%s,'video','SUCCEEDED',%s)",
+                    (
+                        f"own-{work.canonical_video_id}",
+                        work.platform,
+                        work.canonical_video_id,
+                        asset.storage_uri,
+                    ),
+                )
+        return inputs
+
+    worker = replace(worker, collect=seeded, authorize_own=authorize)
+    submitted = _submit(client, actors.sub_headers, f"own-authority-{mode}")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    path = f"{V2}/reports/{report_id}"
+    delivery = paired._finish_reference_delivery
+
+    def revoke_or_replace():
+        with psycopg.connect(route_state) as raw:
+            if mode == "normal_revoked":
+                raw.execute("UPDATE viral_videos SET deleted_at=now() WHERE video_id='own-1'")
+            elif mode == "resume_replaced":
+                raw.execute(
+                    "UPDATE viral_media_preparations SET storage_uri='fake://new-version' "
+                    "WHERE video_id='own-1' AND media_kind='video'"
+                )
+
+    def intercepted(*args):
+        revoke_or_replace()
+        return delivery(*args)
+
+    def interrupted(*args):
+        raise RuntimeError("合成环境的正常恢复断点")
+
+    with monkeypatch.context() as patch:
+        if mode in {"resume", "resume_replaced"}:
+            patch.setattr(paired, "_finish_reference_delivery", interrupted)
+        elif mode == "normal_revoked":
+            patch.setattr(paired, "_finish_reference_delivery", intercepted)
+        assert (
+            generation_worker.run_pg_worker_once(
+                worker_id="authority-test", storage=storage, max_tasks=1, diagnosis_analysis=worker
+            )
+            == 1
+        )
+    if mode in {"resume", "resume_replaced"}:
+        from app.account_diagnosis_r07_authority import reference_resume_available
+
+        assert client.get(path, headers=actors.sub_headers).json()["snapshotVersion"] == 1
+        with psycopg.connect(route_state) as raw:
+            assert raw.execute(
+                "SELECT status FROM account_diagnosis_job_phases WHERE task_id=%s AND position=%s",
+                (task_id, PHASES.index("reference_analysis")),
+            ).fetchone() == ("succeeded",)
+        assert reference_loopback_enabled() and reference_resume_available("fixed")
+        revoke_or_replace()
+        with psycopg.connect(route_state) as raw:
+            raw.execute(
+                "UPDATE account_diagnosis_jobs SET lease_until=now()-interval '1 second' "
+                "WHERE id=%s",
+                (task_id,),
+            )
+        assert (
+            generation_worker.run_pg_worker_once(
+                worker_id="authority-resume",
+                storage=storage,
+                max_tasks=1,
+                diagnosis_analysis=ReferenceResume("fixed"),
+            )
+            == 1
+        )
+    expected_version = 1 if mode in {"normal_revoked", "resume_replaced"} else 2
+    envelope = client.get(path, headers=actors.sub_headers).json()
+    assert envelope["snapshotVersion"] == expected_version
+    task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    assert checked and len(calls) == 6
+    if mode == "normal":
+        ref = next(
+            row["evidenceId"]
+            for row in envelope["report"]["evidence"]
+            if (row.get("peerProvenance") or {}).get("hasSnapshotPng")
+            and row.get("canonicalVideoId") == "201"
+            and row.get("timeMs") == 2700
+        )
+        png = client.get(
+            f"{path}/evidence/{ref}/png", headers=actors.sub_headers, params={"snapshotVersion": 2}
+        )
+        original = tmp_path / "authority-original.mp4"
+        original.write_bytes(videos["talking"])
+        expected = _independent_png(
+            original, tmp_path / "authority-2700.png", index=27, actual_seconds="2.7"
+        )
+        assert png.status_code == 200 and png.content == expected
+
+
+@pytest.mark.parametrize("target", (None, 0, 50000))
+def test_fixed_reselection_keeps_follower_observation(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, target
+):
+    actors = diagnosis_principals
+    fields = {} if target is None else {"follower_count": target}
+    worker, _ = fixed_r07_fixture(
+        client, actors, monkeypatch, storage, videos, tmp_path, target_fields=fields
+    )
+    screen = paired.screen_benchmark_candidates
+    seen = []
+
+    def capture(collection, **kwargs):
+        seen.append(kwargs.get("target_follower_count"))
+        return screen(collection, **kwargs)
+
+    monkeypatch.setattr(paired, "screen_benchmark_candidates", capture)
+    response = _submit(client, actors.sub_headers, f"follower-{target}")
+    assert response.status_code == 202
+    assert (
+        generation_worker.run_pg_worker_once(
+            worker_id="follower-test", storage=storage, max_tasks=1, diagnosis_analysis=worker
+        )
+        == 1
+    )
+    assert seen and seen[-1] == target
+    report_id = response.json()["reportId"]
+    assert (
+        client.get(f"{V2}/reports/{report_id}", headers=actors.sub_headers).json()[
+            "snapshotVersion"
+        ]
+        == 2
+    )
+
+
+@pytest.mark.parametrize("exhaust", (False, True))
+def test_fixed_physical_attempts_and_task_budget(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, exhaust
+):
+    from app import account_diagnosis_job as job
+
+    actors = diagnosis_principals
+    worker, _ = fixed_r07_fixture(client, actors, monkeypatch, storage, videos, tmp_path)
+    collect = worker.collect
+    wire_calls = []
+    task_id = ""
+
+    def with_retries(scope, actor_id, as_of):
+        inputs = collect(scope, actor_id, as_of)
+        model = inputs.reference_model
+        assert model is not None
+
+        def attempt(request):
+            if not wire_calls:
+                with diagnosis_physical_request():
+                    wire_calls.append("first")
+                if exhaust:
+                    with psycopg.connect(route_state) as raw:
+                        used = raw.execute(
+                            "SELECT count(*) FROM account_diagnosis_job_calls WHERE task_id=%s",
+                            (task_id,),
+                        ).fetchone()[0]
+                    monkeypatch.setattr(job, "_MAX_EXTERNAL_OPERATIONS", used)
+            return model(request)
+
+        return replace(inputs, reference_model=attempt)
+
+    worker = replace(worker, collect=with_retries)
+    submitted = _submit(client, actors.sub_headers, f"physical-budget-{exhaust}")
+    assert submitted.status_code == 202
+    task_id, report_id = (submitted.json()[key] for key in ("taskId", "reportId"))
+    assert (
+        generation_worker.run_pg_worker_once(
+            worker_id="physical-budget", storage=storage, max_tasks=1, diagnosis_analysis=worker
+        )
+        == 1
+    )
+    path = f"{V2}/reports/{report_id}"
+    report = client.get(path, headers=actors.sub_headers).json()
+    task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+    assert (task["status"], task["billedCredits"]) == ("PARTIAL", 0)
+    effects = diagnosis_effects(route_state, actors.wallet_owner_id)
+    assert effects.wallet == (100, 0)
+    assert [row[0] for row in effects.ledger] == ["RESERVE", "RELEASE"]
+    with psycopg.connect(route_state) as raw:
+        receipts = raw.execute(
+            "SELECT sample_key,status,result_json FROM account_diagnosis_job_calls "
+            "WHERE task_id=%s AND phase_position=%s ORDER BY sample_key",
+            (task_id, PHASES.index("reference_analysis")),
+        ).fetchall()
+        phase = raw.execute(
+            "SELECT checkpoint FROM account_diagnosis_job_phases WHERE task_id=%s AND position=%s",
+            (task_id, PHASES.index("reference_analysis")),
+        ).fetchone()[0]
+    if exhaust:
+        assert report["snapshotVersion"] == 1
+        assert len(receipts) == 1 and receipts[0][1] == "failed"
+        assert phase["physicalRequests"] == 1
+    else:
+        assert report["snapshotVersion"] == 2
+        assert len(receipts) == 7
+        assert sum(row[2].get("physicalRequests", 0) for row in receipts) == 7
+        assert phase["spend"]["physical_requests"] == 7
+        assert phase["spend"]["attempted"] == 5
