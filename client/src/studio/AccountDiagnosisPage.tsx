@@ -5,17 +5,25 @@ import {
   type AccountDiagnosisHistoryItem,
   type AccountDiagnosisResult,
   type AccountDiagnosisV2Quote,
+  type AccountDiagnosisV2Evidence,
   type AccountDiagnosisV2Report,
   type AccountDiagnosisV2Task,
+  CUSTOMER_SESSION_EXPIRED_EVENT,
+  CUSTOMER_SESSION_REPLACED_EVENT,
+  CUSTOMER_SESSION_REVOKED_EVENT,
+  SESSION_EXPIRED_EVENT,
   cancelDiagnosisCreationDraft,
   confirmDiagnosisTopic,
   createAccountDiagnosis,
   createAccountDiagnosisV2Task,
   getAccountDiagnosis,
   getAccountDiagnosisEntryAvailability,
+  getAccountDiagnosisV2Evidence,
+  getAccountDiagnosisV2EvidencePng,
   getAccountDiagnosisV2Report,
   getAccountDiagnosisV2Task,
   listAccountDiagnoses,
+  lookupAccountDiagnosisV2Task,
   prepareDiagnosisCreationDraft,
 } from "../api";
 import { CustomerRechargeDialog } from "../customer/CustomerRechargeDialog";
@@ -223,9 +231,189 @@ function errorCode(cause: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
+type Recovery = {
+  key: string;
+  fingerprint: string;
+  maxCredits: number;
+  taskId?: string;
+  reportId?: string;
+};
+
+function readRecovery(storageKey: string): Recovery | null {
+  try {
+    const value = JSON.parse(
+      localStorage.getItem(storageKey) ?? "null",
+    ) as Recovery | null;
+    if (
+      !value ||
+      typeof value.key !== "string" ||
+      typeof value.fingerprint !== "string" ||
+      typeof value.maxCredits !== "number"
+    )
+      return null;
+    if (value.taskId !== undefined && typeof value.taskId !== "string")
+      return null;
+    if (value.reportId !== undefined && typeof value.reportId !== "string")
+      return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+async function inputFingerprint(value: string): Promise<string> {
+  const bytes = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value),
+  );
+  return Array.from(new Uint8Array(bytes), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function EvidenceView({
+  reportId,
+  snapshotVersion,
+  evidenceId,
+  hasPng,
+  onRevoked,
+}: {
+  reportId: string;
+  snapshotVersion: number;
+  evidenceId: string;
+  hasPng: boolean;
+  onRevoked: () => void;
+}) {
+  const [evidence, setEvidence] = useState<AccountDiagnosisV2Evidence | null>(
+    null,
+  );
+  const [image, setImage] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    let url: string | null = null;
+    const controller = new AbortController();
+    setEvidence(null);
+    setImage(null);
+    setError("");
+    void (async () => {
+      try {
+        const detail = await getAccountDiagnosisV2Evidence(
+          reportId,
+          evidenceId,
+          snapshotVersion,
+          controller.signal,
+        );
+        if (!active) return;
+        if (
+          detail.reportId !== reportId ||
+          detail.snapshotVersion !== snapshotVersion ||
+          detail.evidence.evidenceId !== evidenceId
+        )
+          throw new Error("证据版本不匹配。");
+        setEvidence(detail);
+        if (hasPng && detail.evidence.peerProvenance?.hasSnapshotPng) {
+          const blob = await getAccountDiagnosisV2EvidencePng(
+            reportId,
+            evidenceId,
+            snapshotVersion,
+            controller.signal,
+          );
+          if (!active) return;
+          url = URL.createObjectURL(blob);
+          setImage(url);
+        }
+      } catch (cause) {
+        if (active) {
+          const status = (cause as { status?: number })?.status;
+          if (status === 401 || status === 403) {
+            onRevoked();
+            return;
+          }
+          setEvidence(null);
+          setImage(null);
+          setError(cause instanceof Error ? cause.message : "证据读取失败。");
+        }
+      }
+    })();
+    return () => {
+      active = false;
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [reportId, snapshotVersion, evidenceId, hasPng, onRevoked]);
+  return (
+    <div>
+      {error ? <p role="alert">{error}</p> : null}
+      {evidence ? (
+        <p>
+          证据状态：{evidence.evidence.status}；覆盖字段：
+          {evidence.evidence.coveredFields.join("、") || "无"}
+        </p>
+      ) : null}
+      {image ? <img src={image} alt="证据原帧" /> : null}
+      {evidence && !hasPng ? <p>当前证据没有原帧。</p> : null}
+    </div>
+  );
+}
+
 export function AccountDiagnosisPage() {
+  const { user, requireLogin, review, navigate } = useStudio();
+  const [sessionEnded, setSessionEnded] = useState(false);
+  const [recheck, setRecheck] = useState(0);
+  useEffect(() => {
+    setSessionEnded(false);
+    const end = () => setSessionEnded(true);
+    const events = [
+      SESSION_EXPIRED_EVENT,
+      CUSTOMER_SESSION_EXPIRED_EVENT,
+      CUSTOMER_SESSION_REPLACED_EVENT,
+      CUSTOMER_SESSION_REVOKED_EVENT,
+    ];
+    for (const event of events) window.addEventListener(event, end);
+    return () => {
+      for (const event of events) window.removeEventListener(event, end);
+    };
+  }, [user?.id, user?.role]);
+  if (sessionEnded)
+    return (
+      <section>
+        <p role="alert">登录状态已变化，请重新登录。</p>
+        <Button onClick={() => navigate("workbench")}>返回工作台</Button>
+      </section>
+    );
+  const scope = `${user?.id ?? ""}:${user?.role ?? ""}:${Boolean(requireLogin)}:${review}`;
+  return (
+    <AccountDiagnosisContent
+      key={`${scope}:${recheck}`}
+      scope={scope}
+      canRecover={Boolean(user?.id) && !requireLogin && !review}
+      onRecheck={() => setRecheck((value) => value + 1)}
+    />
+  );
+}
+
+function AccountDiagnosisContent({
+  scope,
+  canRecover,
+  onRecheck,
+}: {
+  scope: string;
+  canRecover: boolean;
+  onRecheck: () => void;
+}) {
   const { requireLogin, review, notify, navigate, customerAccount, state } =
     useStudio();
+  const storageKey = `account-diagnosis-v2:${scope}`;
+  const mounted = useRef(true);
+  const submitController = useRef<AbortController | null>(null);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      submitController.current?.abort();
+    };
+  }, []);
   const [input, setInput] = useState(state.accountDiagnosisInput ?? "");
   const [availability, setAvailability] =
     useState<AccountDiagnosisAvailability | null>(null);
@@ -235,16 +423,41 @@ export function AccountDiagnosisPage() {
   const [v2Report, setV2Report] = useState<AccountDiagnosisV2Report | null>(
     null,
   );
+  const [reportRevision, setReportRevision] = useState(0);
+  const reportGeneration = useRef(0);
   const [preparing, setPreparing] = useState(false);
-  const pendingSubmission = useRef<{ input: string; key: string } | null>(null);
+  const [recovery, setRecovery] = useState<Recovery | null>(() =>
+    canRecover ? readRecovery(storageKey) : null,
+  );
+  const recoveryRef = useRef(recovery);
+  const [checkingRecovery, setCheckingRecovery] = useState(
+    Boolean(recovery && !recovery.taskId),
+  );
+  const [recoveryBlocked, setRecoveryBlocked] = useState(false);
+  const [selectedEvidence, setSelectedEvidence] = useState<string | null>(null);
+  const saveRecovery = (next: Recovery) => {
+    localStorage.setItem(storageKey, JSON.stringify(next));
+    recoveryRef.current = next;
+    setRecovery(next);
+  };
   const [history, setHistory] = useState<AccountDiagnosisHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [rechargeOpen, setRechargeOpen] = useState(false);
+  const clearRevokedReport = useCallback(() => {
+    reportGeneration.current += 1;
+    setTask(null);
+    setV2Report(null);
+    setSelectedEvidence(null);
+    setPreparing(false);
+    setRecoveryBlocked(true);
+    setError("当前账号无权查看该报告或报告已变更。");
+  }, []);
 
   const refreshAvailability = useCallback(async () => {
     try {
       const entry = await getAccountDiagnosisEntryAvailability();
+      if (!mounted.current) return;
       setAvailability(entry.version === 2 ? entry.quote : entry.availability);
       setQuote(entry.version === 2 ? entry.quote : null);
     } catch {
@@ -254,7 +467,8 @@ export function AccountDiagnosisPage() {
 
   const refreshHistory = useCallback(async () => {
     try {
-      setHistory((await listAccountDiagnoses()).items);
+      const items = (await listAccountDiagnoses()).items;
+      if (mounted.current) setHistory(items);
     } catch {
       // 历史列表是辅助信息，失败时保持上一次结果。
     }
@@ -266,26 +480,90 @@ export function AccountDiagnosisPage() {
   }, [refreshAvailability, refreshHistory]);
 
   useEffect(() => {
+    const saved = recoveryRef.current;
+    if (!canRecover || !saved) return;
+    const controller = new AbortController();
+    void (async () => {
+      let lookingUp = !saved.taskId;
+      try {
+        let taskId = saved.taskId;
+        let reportId = saved.reportId;
+        if (!taskId) {
+          const found = await lookupAccountDiagnosisV2Task(
+            saved.key,
+            controller.signal,
+          );
+          if (!mounted.current || controller.signal.aborted) return;
+          saveRecovery({
+            ...saved,
+            taskId: found.taskId,
+            reportId: found.reportId,
+          });
+          taskId = found.taskId;
+          reportId = found.reportId;
+        }
+        lookingUp = false;
+        const next = await getAccountDiagnosisV2Task(taskId, controller.signal);
+        if (next.taskId !== taskId || (reportId && next.reportId !== reportId))
+          throw new Error("任务身份不匹配。");
+        if (mounted.current && !controller.signal.aborted) setTask(next);
+      } catch (cause) {
+        if (
+          mounted.current &&
+          !controller.signal.aborted &&
+          !(lookingUp && (cause as { status?: number })?.status === 404)
+        ) {
+          setRecoveryBlocked(true);
+          setError(cause instanceof Error ? cause.message : "任务读取失败。");
+        }
+      } finally {
+        if (mounted.current && !controller.signal.aborted)
+          setCheckingRecovery(false);
+      }
+    })();
+    return () => controller.abort();
+  }, [canRecover]);
+
+  useEffect(() => {
     if (!task) return;
     let active = true;
+    const generation = reportGeneration.current;
+    const controller = new AbortController();
     const running = task.status === "QUEUED" || task.status === "RUNNING";
     const timer = window.setTimeout(
       async () => {
         try {
           if (running) {
-            const next = await getAccountDiagnosisV2Task(task.taskId);
-            if (active) {
+            const next = await getAccountDiagnosisV2Task(
+              task.taskId,
+              controller.signal,
+            );
+            if (next.taskId !== task.taskId || next.reportId !== task.reportId)
+              throw new Error("任务身份不匹配。");
+            if (active && generation === reportGeneration.current) {
               setError("");
               setTask(next);
             }
           } else if (task.reportAvailable) {
-            const report = await getAccountDiagnosisV2Report(task.reportId);
-            if (active) setV2Report(report);
+            const report = await getAccountDiagnosisV2Report(
+              task.reportId,
+              controller.signal,
+            );
+            if (report.reportId !== task.reportId)
+              throw new Error("报告身份不匹配。");
+            if (active && generation === reportGeneration.current)
+              setV2Report(report);
           }
         } catch (cause) {
-          if (active) {
+          if (active && generation === reportGeneration.current) {
             setError(cause instanceof Error ? cause.message : "报告读取失败。");
-            if (running) setTask({ ...task });
+            const status = (cause as { status?: number })?.status;
+            if (status === 401 || status === 403 || status === 404) {
+              setTask(null);
+              setV2Report(null);
+              setSelectedEvidence(null);
+              setRecoveryBlocked(true);
+            } else if (running) setTask({ ...task });
           }
         }
       },
@@ -293,9 +571,10 @@ export function AccountDiagnosisPage() {
     );
     return () => {
       active = false;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [task]);
+  }, [task, reportRevision]);
 
   const pending = task?.status === "QUEUED" || task?.status === "RUNNING";
 
@@ -315,10 +594,13 @@ export function AccountDiagnosisPage() {
     }
     setLoading(true);
     setError("");
+    const controller = new AbortController();
+    submitController.current = controller;
     try {
       let submissionQuote = quote;
       if (availability === null) {
         const entry = await getAccountDiagnosisEntryAvailability();
+        if (!mounted.current) return;
         setAvailability(entry.version === 2 ? entry.quote : entry.availability);
         submissionQuote = entry.version === 2 ? entry.quote : null;
         setQuote(submissionQuote);
@@ -329,17 +611,28 @@ export function AccountDiagnosisPage() {
           : submissionQuote.priceCredits;
         if (maxCredits == null)
           throw new Error("诊断报价暂不可用，请稍后重试。");
-        if (pendingSubmission.current?.input !== value) {
-          pendingSubmission.current = {
-            input: value,
-            key: crypto.randomUUID(),
-          };
+        if (!canRecover) throw new Error("请先登录后再诊断。");
+        const fingerprint = await inputFingerprint(value);
+        if (!mounted.current) return;
+        let saved = recoveryRef.current;
+        if (saved?.taskId) throw new Error("请先选择新任务。");
+        if (saved && saved.fingerprint !== fingerprint)
+          throw new Error("存在未确认的诊断，请输入原账号核对。");
+        if (!saved) {
+          saved = { fingerprint, key: crypto.randomUUID(), maxCredits };
+          saveRecovery(saved);
         }
         const next = await createAccountDiagnosisV2Task(
-          { input: value, maxCredits },
-          pendingSubmission.current.key,
+          { input: value, maxCredits: saved.maxCredits },
+          saved.key,
+          controller.signal,
         );
-        pendingSubmission.current = null;
+        if (!mounted.current) return;
+        saveRecovery({
+          ...saved,
+          taskId: next.taskId,
+          reportId: next.reportId,
+        });
         setResult(null);
         setV2Report(null);
         setTask(next);
@@ -352,6 +645,12 @@ export function AccountDiagnosisPage() {
       await refreshAvailability();
       await refreshHistory();
     } catch (cause) {
+      if (!mounted.current) return;
+      const status = (cause as { status?: number })?.status;
+      if (status === 401 || status === 403) {
+        clearRevokedReport();
+        return;
+      }
       const code = errorCode(cause);
       const message =
         cause instanceof Error ? cause.message : "账号诊断失败，请稍后重试。";
@@ -364,18 +663,27 @@ export function AccountDiagnosisPage() {
         setRechargeOpen(true);
       }
     } finally {
-      setLoading(false);
+      if (submitController.current === controller)
+        submitController.current = null;
+      if (mounted.current) setLoading(false);
     }
   }
 
   async function openHistory(item: AccountDiagnosisHistoryItem) {
     if (item.status !== "SUCCEEDED") return;
+    reportGeneration.current += 1;
+    const generation = reportGeneration.current;
+    setPreparing(false);
+    setTask(null);
     try {
-      setResult(await getAccountDiagnosis(item.id));
+      const report = await getAccountDiagnosis(item.id);
+      if (!mounted.current || generation !== reportGeneration.current) return;
+      setResult(report);
       setV2Report(null);
       setTask(null);
       setError("");
     } catch (cause) {
+      if (!mounted.current || generation !== reportGeneration.current) return;
       setError(cause instanceof Error ? cause.message : "报告读取失败。");
     }
   }
@@ -386,6 +694,7 @@ export function AccountDiagnosisPage() {
     title: string,
   ) {
     if (!v2Report || preparing) return;
+    const generation = reportGeneration.current;
     setPreparing(true);
     setError("");
     try {
@@ -397,6 +706,7 @@ export function AccountDiagnosisPage() {
         itemId,
         materialIds: [],
       });
+      if (!mounted.current || generation !== reportGeneration.current) return;
       const common = {
         actorId: draft.actorId,
         draftId: draft.draftId,
@@ -438,9 +748,11 @@ export function AccountDiagnosisPage() {
         });
       }
     } catch (cause) {
+      if (!mounted.current || generation !== reportGeneration.current) return;
       setError(cause instanceof Error ? cause.message : "创作草稿准备失败。");
     } finally {
-      setPreparing(false);
+      if (mounted.current && generation === reportGeneration.current)
+        setPreparing(false);
     }
   }
 
@@ -532,12 +844,19 @@ export function AccountDiagnosisPage() {
           value={input}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !loading && !pending) void submit();
+            if (
+              event.key === "Enter" &&
+              !loading &&
+              !pending &&
+              !checkingRecovery &&
+              !recoveryBlocked
+            )
+              void submit();
           }}
         />
         <Button
           variant="primary"
-          disabled={loading || pending}
+          disabled={loading || pending || checkingRecovery || recoveryBlocked}
           onClick={() => void submit()}
         >
           {loading || pending ? "正在诊断…" : "开始诊断"}
@@ -554,14 +873,49 @@ export function AccountDiagnosisPage() {
           {error}
         </p>
       ) : null}
+      {recoveryBlocked ? (
+        <Button onClick={onRecheck}>重新核对诊断</Button>
+      ) : null}
 
       {pending ? <p role="status">诊断正在处理，完成后将显示报告。</p> : null}
+      {recovery && !recovery.taskId ? (
+        <p>上次提交尚未确认，请输入原账号重新核对。</p>
+      ) : null}
+      {recovery?.taskId && !pending && task ? (
+        <Button
+          onClick={() => {
+            reportGeneration.current += 1;
+            setPreparing(false);
+            localStorage.removeItem(storageKey);
+            recoveryRef.current = null;
+            setRecovery(null);
+            setTask(null);
+            setV2Report(null);
+            setSelectedEvidence(null);
+            setError("");
+          }}
+        >
+          新建诊断
+        </Button>
+      ) : null}
       {task && !pending && !task.reportAvailable ? (
         <p role="status">这次诊断未生成报告。</p>
       ) : null}
       {v2Report ? (
         <article className="diag-report">
           <h3>{v2Report.report.account.nickname || "账号诊断报告"}</h3>
+          <Button
+            onClick={() => {
+              reportGeneration.current += 1;
+              setPreparing(false);
+              setSelectedEvidence(null);
+              setV2Report(null);
+              setError("");
+              setReportRevision((value) => value + 1);
+            }}
+          >
+            重新核对报告
+          </Button>
           <p>
             综合评分 {v2Report.report.legacyScore.score} · 样本{" "}
             {v2Report.report.legacyScore.sample_size} 条
@@ -569,6 +923,36 @@ export function AccountDiagnosisPage() {
           {v2Report.report.completeness !== "complete" ? (
             <p>当前报告仅包含已有证据支持的结果。</p>
           ) : null}
+          {v2Report.report.missingReasons?.map((reason) => (
+            <p key={reason}>{reason}</p>
+          ))}
+          <section>
+            <h4>报告证据</h4>
+            {v2Report.report.evidence?.length ? (
+              v2Report.report.evidence.map((item) => (
+                <div key={item.evidenceId}>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedEvidence(item.evidenceId)}
+                  >
+                    查看证据 {item.evidenceId}
+                  </button>
+                  {selectedEvidence === item.evidenceId ? (
+                    <EvidenceView
+                      key={`${v2Report.reportId}:${v2Report.snapshotVersion}:${item.evidenceId}`}
+                      reportId={v2Report.reportId}
+                      snapshotVersion={v2Report.snapshotVersion}
+                      evidenceId={item.evidenceId}
+                      hasPng={Boolean(item.peerProvenance?.hasSnapshotPng)}
+                      onRevoked={clearRevokedReport}
+                    />
+                  ) : null}
+                </div>
+              ))
+            ) : (
+              <p>当前报告没有可查看的证据。</p>
+            )}
+          </section>
           {v2Report.actionPlan?.actionCards.map((card) => (
             <section key={card.actionId}>
               <h4>{card.problem.text}</h4>

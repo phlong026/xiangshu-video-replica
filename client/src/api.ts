@@ -9464,6 +9464,7 @@ export async function getAccountDiagnosisEntryAvailability(): Promise<
 export function createAccountDiagnosisV2Task(
   payload: AccountDiagnosisV2Request,
   idempotencyKey: string,
+  signal?: AbortSignal,
 ): Promise<AccountDiagnosisV2Submission> {
   return requestApiJson(
     `${ACCOUNT_DIAGNOSIS_V2_PATH}/tasks`,
@@ -9472,16 +9473,39 @@ export function createAccountDiagnosisV2Task(
       method: "POST",
       headers: { "Idempotency-Key": idempotencyKey },
       body: JSON.stringify(payload),
+      signal,
     },
   );
 }
 
 export function getAccountDiagnosisV2Task(
   taskId: string,
+  signal?: AbortSignal,
 ): Promise<AccountDiagnosisV2Task> {
   return requestApiJson(
     `${ACCOUNT_DIAGNOSIS_V2_PATH}/tasks/${encodeURIComponent(taskId)}`,
     "诊断任务读取失败",
+    { signal },
+  );
+}
+
+export function lookupAccountDiagnosisV2Task(
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<
+  Pick<
+    AccountDiagnosisV2Task,
+    "taskId" | "reportId" | "reportAvailable" | "status"
+  >
+> {
+  return requestApiJson(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/task-lookup`,
+    "诊断提交核对失败",
+    {
+      headers: { "Idempotency-Key": idempotencyKey },
+      signal,
+      cache: "no-store",
+    },
   );
 }
 
@@ -9497,10 +9521,12 @@ export function cancelAccountDiagnosisV2Task(
 
 export function getAccountDiagnosisV2Report(
   reportId: string,
+  signal?: AbortSignal,
 ): Promise<AccountDiagnosisV2Report> {
   return requestApiJson(
     `${ACCOUNT_DIAGNOSIS_V2_PATH}/reports/${encodeURIComponent(reportId)}`,
     "诊断报告读取失败",
+    { signal },
   );
 }
 
@@ -9508,6 +9534,7 @@ export function getAccountDiagnosisV2Evidence(
   reportId: string,
   evidenceId: string,
   snapshotVersion: number,
+  signal?: AbortSignal,
 ): Promise<AccountDiagnosisV2Evidence> {
   const query = new URLSearchParams({
     snapshotVersion: String(snapshotVersion),
@@ -9515,7 +9542,37 @@ export function getAccountDiagnosisV2Evidence(
   return requestApiJson(
     `${ACCOUNT_DIAGNOSIS_V2_PATH}/reports/${encodeURIComponent(reportId)}/evidence/${encodeURIComponent(evidenceId)}?${query}`,
     "诊断证据读取失败",
+    { signal },
   );
+}
+
+export async function getAccountDiagnosisV2EvidencePng(
+  reportId: string,
+  evidenceId: string,
+  snapshotVersion: number,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const verifyCredential = captureWorkspaceCredentialContext();
+  const query = new URLSearchParams({
+    snapshotVersion: String(snapshotVersion),
+  });
+  const response = await requestApi(
+    `${ACCOUNT_DIAGNOSIS_V2_PATH}/reports/${encodeURIComponent(reportId)}/evidence/${encodeURIComponent(evidenceId)}/png?${query}`,
+    { signal, cache: "no-store" },
+  );
+  if (!response.ok) {
+    const details = await responseErrorDetails(
+      response,
+      "诊断证据图片读取失败",
+    );
+    const error = new Error(details.message) as RequestError;
+    error.status = response.status;
+    error.code = details.code;
+    throw error;
+  }
+  const blob = await response.blob();
+  verifyCredential();
+  return blob;
 }
 
 /**
