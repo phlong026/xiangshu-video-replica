@@ -2158,7 +2158,12 @@ def checkpoint_settlement_task(client, route_state, diagnosis_principals):
                     )
             count = report.legacyScore.sample_size
             record_phase(
-                conn, lease=lease, phase="snapshot", status="succeeded", processed=count, target=count
+                conn,
+                lease=lease,
+                phase="snapshot",
+                status="succeeded",
+                processed=count,
+                target=count,
             )
             if publish:
                 publish_basic_report(
@@ -2200,7 +2205,8 @@ def checkpoint_settlement_task(client, route_state, diagnosis_principals):
     ],
 )
 def test_v2_recovery_releases_committed_reference_with_pending_call(
-    client, route_state, diagnosis_principals, checkpoint_settlement_task, mode, call_status, publish
+    client, route_state, diagnosis_principals, checkpoint_settlement_task, mode, call_status,
+    publish,
 ):
     from app.account_diagnosis_job import recover_tasks
 
@@ -2296,7 +2302,9 @@ def test_v2_recovery_releases_committed_reference_with_pending_call(
     )
 
 
-@pytest.mark.parametrize("mode", [pytest.param(None, id="ordinary"), pytest.param("fixed", id="fixed")])
+@pytest.mark.parametrize(
+    "mode", [pytest.param(None, id="ordinary"), pytest.param("fixed", id="fixed")]
+)
 def test_v2_recovery_keeps_known_failure_reclaim_and_expiry(
     client, route_state, diagnosis_principals, checkpoint_settlement_task, mode
 ):
