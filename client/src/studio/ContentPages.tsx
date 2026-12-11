@@ -57,6 +57,7 @@ import {
   resolveMaterials,
   saveStudioDraft,
   saveViralFavorite,
+  trainingMaterialCoverUrls,
   trainingMaterialDownloadUrl,
 } from "../api";
 import { openWalletIfInsufficientCredits } from "../insufficientCredits";
@@ -3445,8 +3446,12 @@ export function ViralDetailPage() {
 
 // --- 平台培训素材库（IA 改版第 5 项）-------------------------------------------
 // 素材库从「用户自传素材」整体替换为后台统一上传的培训/视频素材（产品拍板
-// 彻底替换，2026-11-01）。页面只读：浏览、播放与下载，没有上传/整理入口；
-// 用户自传链路（参考视频、人物图、发布封面）不经此页，仍走各自创作页。
+// 彻底替换，2026-11-01）。页面只读：仅浏览与在线预览——下载功能已下线
+// （2026-12-11 拍板：卡片底部预览/下载按钮行与预览弹窗「下载文件」一并移除，
+// 预览统一通过点击封面打开）；没有上传/整理入口。用户自传链路（参考视频、
+// 人物图、发布封面）不经此页，仍走各自创作页。
+// 封面：上传时服务端已自动生成（视频抽帧/图片复用原文件），列表页按当前页
+// 批量签发封面直链直接渲染；无封面的素材回退类型占位图标。
 
 const TRAINING_TABS: Array<{ id: string; label: string }> = [
   { id: "", label: "全部" },
@@ -3486,15 +3491,21 @@ export function MaterialsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   // 预览地址按需签发（30 分钟防盗链直链），会话内已签的复用；弹层内取链，
-  // 封面同理。直链过期由媒体 error 事件触发重签一次（§5.2）。
+  // 直链过期由媒体 error 事件触发重签一次（§5.2）。
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState("");
-  // 封面/弹层媒体加载失败的记录：只有失败的卡才显示「重试」，正常卡不暴露
+  // 弹层媒体加载失败的记录：只有失败的弹层才显示「重试」，正常卡不暴露
   // 「重新加载」这类实现细节词汇（MATERIAL-UX P0，2026-11-15）。
   const [failedIds, setFailedIds] = useState<string[]>([]);
   const renewedMedia = useRef(new Set<string>());
   const [previewItem, setPreviewItem] =
     useState<TrainingMaterialPublicItem | null>(null);
+  // 卡片封面直链：列表加载后按当前页批量签发（服务端单批 ≤100），会话内
+  // 复用；img error 视为直链过期，单次重签后仍失败则回退占位图标。
+  const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
+  const [coverFailedIds, setCoverFailedIds] = useState<string[]>([]);
+  const coverRenewed = useRef(new Set<string>());
+  const coverRequestInFlight = useRef(false);
 
   const load = useCallback(async (tagFilter: string[]) => {
     const revision = ++loadRevision.current;
@@ -3582,26 +3593,25 @@ export function MaterialsPage() {
     if (url) setPreviewItem(item);
   }
 
-  async function download(item: TrainingMaterialPublicItem) {
-    let url: string;
-    try {
-      url = await trainingMaterialDownloadUrl(item.id, "download");
-    } catch (cause) {
-      notify(
-        customerVisibleErrorMessage(cause, "获取下载链接失败，请稍后重试。"),
+  // 封面直链过期（img error）：单次重签；仍失败回退占位图标。
+  async function resignCover(item: TrainingMaterialPublicItem) {
+    if (coverRenewed.current.has(item.id)) {
+      setCoverFailedIds((current) =>
+        current.includes(item.id) ? current : [...current, item.id],
       );
       return;
     }
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `${item.title}${item.file_suffix}`;
-    // 跨域直链可能按预览打开，新页兜底避免替换工作台；下载时始终重新签发。
-    anchor.target = "_blank";
-    anchor.rel = "noopener noreferrer";
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
-    notify("文件将在新窗口打开；若浏览器显示预览，请使用另存为保存。");
+    coverRenewed.current.add(item.id);
+    try {
+      const urls = await trainingMaterialCoverUrls([item.id]);
+      const url = urls[item.id];
+      if (!url) throw new Error("cover missing");
+      setCoverUrls((current) => ({ ...current, [item.id]: url }));
+    } catch {
+      setCoverFailedIds((current) =>
+        current.includes(item.id) ? current : [...current, item.id],
+      );
+    }
   }
 
   // 类型页签 + 站内搜索：先按类型（空 tab=全部）再按关键词命中
@@ -3631,6 +3641,37 @@ export function MaterialsPage() {
     return counts;
   }, [library]);
   const previewUrl = previewItem ? previewUrls[previewItem.id] : undefined;
+
+  // 当前页带封面的素材批量签发直链：一次往返渲染整页封面，不再逐卡请求。
+  // 整批失败静默回退占位图标（标记失败避免同批无限重试）；刷新页面重试。
+  useEffect(() => {
+    if (loading || coverRequestInFlight.current) return;
+    const needed = items.filter(
+      (item) =>
+        item.has_cover &&
+        !coverUrls[item.id] &&
+        !coverFailedIds.includes(item.id),
+    );
+    if (needed.length === 0) return;
+    coverRequestInFlight.current = true;
+    const ids = needed.map((item) => item.id);
+    trainingMaterialCoverUrls(ids)
+      .then((urls) => {
+        setCoverUrls((current) => ({ ...current, ...urls }));
+        const missing = ids.filter((id) => !urls[id]);
+        if (missing.length > 0) {
+          setCoverFailedIds((current) => [
+            ...new Set([...current, ...missing]),
+          ]);
+        }
+      })
+      .catch(() => {
+        setCoverFailedIds((current) => [...new Set([...current, ...ids])]);
+      })
+      .finally(() => {
+        coverRequestInFlight.current = false;
+      });
+  }, [items, coverUrls, coverFailedIds, loading]);
 
   return (
     <section className="content-page content-materials">
@@ -3759,14 +3800,15 @@ export function MaterialsPage() {
       ) : (
         <div className="content-material-grid">
           {items.map((item) => {
-            const url = previewUrls[item.id];
-            const failed = failedIds.includes(item.id);
+            const coverUrl = coverUrls[item.id];
             return (
               <article
                 className="content-material-card"
                 data-kind={item.kind}
                 key={item.id}
               >
+                {/* 预览的唯一入口：点击封面打开弹层（下载已下线，卡片不再
+                    有按钮行）。封面是服务端上传时自动生成的直链图。 */}
                 <button
                   aria-label={`预览${item.title}`}
                   className="content-material-card__cover"
@@ -3774,19 +3816,12 @@ export function MaterialsPage() {
                   onClick={() => void openPreview(item)}
                   type="button"
                 >
-                  {item.kind === "image" && url ? (
+                  {coverUrl && !coverFailedIds.includes(item.id) ? (
                     <img
-                      alt={item.title}
+                      alt=""
                       loading="lazy"
-                      onError={() => void resignOnMediaError(item)}
-                      src={url}
-                    />
-                  ) : item.kind === "video" && url ? (
-                    <video
-                      muted
-                      preload="metadata"
-                      src={url}
-                      onError={() => void resignOnMediaError(item)}
+                      onError={() => void resignCover(item)}
+                      src={coverUrl}
                     />
                   ) : (
                     <span
@@ -3809,7 +3844,9 @@ export function MaterialsPage() {
                       <small>{item.kind_label}</small>
                     </span>
                   )}
-                  {item.kind === "video" && url ? (
+                  {item.kind === "video" &&
+                  coverUrl &&
+                  !coverFailedIds.includes(item.id) ? (
                     <span
                       aria-hidden="true"
                       className="content-material-card__play"
@@ -3827,31 +3864,6 @@ export function MaterialsPage() {
                     {formatTaskTime(item.created_at)}
                   </span>
                 </div>
-                <footer className="content-material-card__actions">
-                  <button
-                    disabled={busyId === item.id}
-                    onClick={() => void openPreview(item)}
-                    type="button"
-                  >
-                    预览
-                  </button>
-                  <button
-                    disabled={busyId === item.id}
-                    onClick={() => void download(item)}
-                    type="button"
-                  >
-                    {busyId === item.id ? "获取链接…" : "下载"}
-                  </button>
-                  {failed ? (
-                    // 直链过期且自动重签失败：仅此时给「重试」，正常卡不暴露。
-                    <button
-                      onClick={() => void retryPreview(item)}
-                      type="button"
-                    >
-                      重试
-                    </button>
-                  ) : null}
-                </footer>
               </article>
             );
           })}
@@ -3866,23 +3878,13 @@ export function MaterialsPage() {
           <div className="content-material-dialog__panel">
             <header className="content-material-dialog__head">
               <strong>{previewItem.title}</strong>
-              <button
-                type="button"
-                onClick={() => {
-                  if (previewItem) void download(previewItem);
-                }}
-              >
-                下载文件
-              </button>
               <button type="button" onClick={() => setPreviewItem(null)}>
                 关闭
               </button>
             </header>
             <div className="content-material-dialog__body">
               {isOfficeDoc(previewItem) ? (
-                <p className="le-hint">
-                  此格式仅提供下载，请使用本机应用打开。
-                </p>
+                <p className="le-hint">此格式暂不支持在线预览。</p>
               ) : previewUrl ? (
                 previewItem.kind === "video" ? (
                   // biome-ignore lint/a11y/useMediaCaption: 平台培训视频不提供字幕轨。
@@ -3924,7 +3926,6 @@ export function MaterialsPage() {
                   >
                     重试
                   </button>
-                  或直接使用「下载文件」。
                 </p>
               ) : null}
             </div>

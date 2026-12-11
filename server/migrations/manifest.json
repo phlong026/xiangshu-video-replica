@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261208T1200_diagnosis_profile_corrections"
+      "20261211T1100_m2_cover_merge"
     ],
     "parents": {
       "001_core": null,
@@ -223,9 +223,14 @@
       "20261203T1100_replica_pipeline_list_indexes": "20261203T1000_training_material_cos",
       "20261205T1000_character_left_45_face_view": "20261203T1100_replica_pipeline_list_indexes",
       "20261208T1100_account_diagnosis_jobs": "20261205T1000_character_left_45_face_view",
-      "20261208T1200_diagnosis_profile_corrections": "20261208T1100_account_diagnosis_jobs"
+      "20261208T1200_diagnosis_profile_corrections": "20261208T1100_account_diagnosis_jobs",
+      "20261211T1000_training_material_cover": "20261205T1000_character_left_45_face_view",
+      "20261211T1100_m2_cover_merge": [
+        "20261208T1200_diagnosis_profile_corrections",
+        "20261211T1000_training_material_cover"
+      ]
     },
-    "revision_count": 201
+    "revision_count": 203
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1043,6 +1048,14 @@
     "20261208T1200_diagnosis_profile_corrections": {
       "file": "versions/20261208T1200_account_diagnosis_profile_corrections.py",
       "sha256": "4f53cd698f570227e1322459880ce0b3bec785651571b7f188c09952e7050756"
+    },
+    "20261211T1000_training_material_cover": {
+      "file": "versions/20261211T1000_training_material_cover.py",
+      "sha256": "3d6f855530db0c5d987f3f415ff6d0b8d2ac57d4cccf0a8c85c487e7b55e5864"
+    },
+    "20261211T1100_m2_cover_merge": {
+      "file": "versions/20261211T1100_m2_cover_merge.py",
+      "sha256": "bac9a063f34f423a1cdb9ab65bbf5d396563e19912b5c93fe6c84676b336972b"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

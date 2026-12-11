@@ -21,6 +21,7 @@ const LIST_PAYLOAD = {
       sort_order: 10,
       visible: true,
       download_count: 7,
+      has_cover: true,
       created_by: "honor",
       created_at: "2026-11-01T02:00:00Z",
       updated_at: "2026-11-01T02:00:00Z",
@@ -38,6 +39,7 @@ const LIST_PAYLOAD = {
       sort_order: 5,
       visible: false,
       download_count: 0,
+      has_cover: false,
       created_by: "honor",
       created_at: "2026-11-01T01:00:00Z",
       updated_at: "2026-11-01T01:00:00Z",
@@ -160,8 +162,10 @@ it("培训素材页：渲染清单与上下架状态，下架走确认原因提�
   expect(screen.getByText("已下架")).toBeInTheDocument();
   expect(screen.getByText(/12\.00 MB/)).toBeInTheDocument();
   expect(screen.getByText(/300\.0 KB/)).toBeInTheDocument();
-  // 卡片视图：下载次数与排序并入信息行。
-  expect(screen.getByText(/7 次下载/)).toBeInTheDocument();
+  // 卡片视图：封面状态徽标、历史签发计数与排序并入信息行。
+  expect(screen.getByText("已生成封面")).toBeInTheDocument();
+  expect(screen.getByText("无封面")).toBeInTheDocument();
+  expect(screen.getByText(/历史签发下载链接 7 次/)).toBeInTheDocument();
   expect(screen.getByText(/排序 10/)).toBeInTheDocument();
   // 卡片标签逐枚渲染 + 筛选 chips（分页前聚合面）。
   expect(screen.getAllByText("#入门教程").length).toBeGreaterThan(1);

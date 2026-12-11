@@ -11,6 +11,7 @@ from app.db_portable import BusinessConnection
 
 M1_HEAD = "20261208T1100_account_diagnosis_jobs"
 M2_HEAD = "20261208T1200_diagnosis_profile_corrections"
+M2_COVER_MERGE_HEAD = "20261211T1100_m2_cover_merge"
 # 同名预览 revision 没有原子来源标记。检查实际生效的触发器，不信镜像标签或版本号本身。
 M2_PROVENANCE_SQL = """
     EXISTS (
@@ -27,7 +28,7 @@ def diagnosis_schema(conn: BusinessConnection) -> Literal["m1", "m2"] | None:
         version, marked = rows[0]
         if version == M1_HEAD and not marked:
             return "m1"
-        if version == M2_HEAD and marked:
+        if version in (M2_HEAD, M2_COVER_MERGE_HEAD) and marked:
             return "m2"
     return None
 

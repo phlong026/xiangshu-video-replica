@@ -105,6 +105,13 @@
   justify-content: center;
 }
 
+/* 自动封面直链图：与客户侧素材卡同口径（16:9、cover 裁齐）。 */
+.admin-training-card__cover img {
+  height: 100%;
+  object-fit: cover;
+  width: 100%;
+}
+
 .admin-training-card__cover-mark {
   border: 1px solid #33342f;
   border-radius: 999px;

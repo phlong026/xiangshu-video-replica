@@ -23,6 +23,7 @@ from app import content_store
 from app.auth import CurrentUser, Role
 from app.character_asset_review import cleanup_publication_objects
 from app.character_identity import read_identity_row, require_identity_active
+from app.character_prompt_contract import h3_scene_contact_sheet_prompt
 from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frames import (
     FIRST_FRAME_IMAGE_CONTENT_TYPES,
@@ -1440,6 +1441,8 @@ def perform_character_sheet_task(
         )
     if prepared.scene_description is None or prepared.costume_description is None:
         raise _task_error(409, "SCENE_LOOK_INPUTS_MISSING", "场景造型参数不完整。")
+    # H3-Image 主路径 prompt 上限 2000 字符：按 provider 选择精简版场景提示词。
+    using_h3_provider = getattr(prepared.provider, "provider_name", "") == "metaso_h3_image"
     return prepare_simple_character_generation(
         source_content=prepared.source_content,
         source_content_type=prepared.source_content_type,
@@ -1448,9 +1451,16 @@ def perform_character_sheet_task(
         scene_description=prepared.scene_description,
         costume_description=prepared.costume_description,
         model=prepared.model,
-        prompt_override=scene_contact_sheet_prompt(
-            scene_description=prepared.scene_description,
-            costume_description=prepared.costume_description,
+        prompt_override=(
+            h3_scene_contact_sheet_prompt(
+                scene_description=prepared.scene_description,
+                costume_description=prepared.costume_description,
+            )
+            if using_h3_provider
+            else scene_contact_sheet_prompt(
+                scene_description=prepared.scene_description,
+                costume_description=prepared.costume_description,
+            )
         ),
     )
 

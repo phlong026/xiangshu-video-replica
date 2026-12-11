@@ -9,7 +9,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool, text
 from sqlalchemy.engine import Connection
 
-from app.account_diagnosis_schema import M1_HEAD, M2_HEAD
+from app.account_diagnosis_schema import M1_HEAD, M2_COVER_MERGE_HEAD, M2_HEAD
 from app.diagnosis_database_identity import IDENTITY_SQL, REVISIONS_SQL
 
 config = context.config
@@ -164,7 +164,9 @@ def verify_diagnosis_migration_entry(connection: Connection) -> None:
         revisions = connection.execute(
             text(REVISIONS_SQL if customer else REVISIONS_SQL.replace("public.", ""))
         ).all()
-    if any(version == M2_HEAD and not marked for version, marked in revisions):
+    if any(
+        version in (M2_HEAD, M2_COVER_MERGE_HEAD) and not marked for version, marked in revisions
+    ):
         raise RuntimeError("旧预览 T1200 缺少请求来源证明，拒绝升级或降级")
     if customer and revisions not in ([(M1_HEAD, False)], [(M2_HEAD, True)]):
         raise RuntimeError("客户诊断迁移须从已验 T1100 或 T1200 使用配套发布执行器")

@@ -50,6 +50,7 @@ const {
   listMaterials,
   listTrainingMaterials,
   trainingMaterialDownloadUrl,
+  trainingMaterialCoverUrls,
   listMaterialGroups,
   listMaterialTags,
   bulkUpdateMaterials,
@@ -176,6 +177,7 @@ const {
         file_suffix: ".mp4",
         size_bytes: 12 * 1024 * 1024,
         tags: ["入门教程"],
+        has_cover: false,
         created_at: "2026-11-01T02:00:00Z",
       },
       {
@@ -188,6 +190,7 @@ const {
         file_suffix: ".pdf",
         size_bytes: 300 * 1024,
         tags: ["结算"],
+        has_cover: false,
         created_at: "2026-11-01T01:00:00Z",
       },
     ],
@@ -197,6 +200,9 @@ const {
     total: 2,
   })),
   trainingMaterialDownloadUrl: vi.fn(async () => "https://signed/tm-1"),
+  trainingMaterialCoverUrls: vi.fn(
+    async (): Promise<Record<string, string>> => ({}),
+  ),
   getStudioDraft: vi.fn(
     async (): Promise<{
       revision: number;
@@ -281,6 +287,7 @@ vi.mock("../api", async (importOriginal) => ({
   listMaterials,
   listTrainingMaterials,
   trainingMaterialDownloadUrl,
+  trainingMaterialCoverUrls,
   listMaterialGroups,
   listMaterialTags,
   bulkUpdateMaterials,
@@ -924,6 +931,7 @@ describe("V1.4 内容与运营页面", () => {
           file_suffix: ".mp4",
           size_bytes: 12 * 1024 * 1024,
           tags: ["入门教程"],
+          has_cover: false,
           created_at: "2026-11-01T02:00:00Z",
         },
         {
@@ -936,6 +944,7 @@ describe("V1.4 内容与运营页面", () => {
           file_suffix: ".pdf",
           size_bytes: 300 * 1024,
           tags: ["结算"],
+          has_cover: false,
           created_at: "2026-11-01T01:00:00Z",
         },
       ],
@@ -947,6 +956,7 @@ describe("V1.4 内容与运营页面", () => {
     trainingMaterialDownloadUrl
       .mockReset()
       .mockResolvedValue("https://signed/tm-1");
+    trainingMaterialCoverUrls.mockReset().mockResolvedValue({});
     listMaterials.mockReset();
     listMaterialGroups.mockReset().mockResolvedValue({ items: [] });
     listMaterialTags.mockReset().mockResolvedValue([]);
@@ -6223,6 +6233,7 @@ describe("全自动复刻入口（M8 v1）", () => {
           file_suffix: ".pdf",
           size_bytes: 1024,
           tags: ["资料"],
+          has_cover: false,
           created_at: "2026-11-01T01:00:00Z",
         })),
         tag_facet: ["资料"],
@@ -6248,7 +6259,7 @@ describe("全自动复刻入口（M8 v1）", () => {
     expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
   });
 
-  it("培训 Office 文档默认不请求外部预览或签发，需显式下载", async () => {
+  it("培训 Office 文档不请求外部预览或签发，仅提示暂不支持在线预览", async () => {
     useStudio.mockReturnValue(studio());
     listTrainingMaterials.mockResolvedValueOnce({
       items: [
@@ -6262,6 +6273,7 @@ describe("全自动复刻入口（M8 v1）", () => {
           file_suffix: ".doc",
           size_bytes: 24,
           tags: ["资料"],
+          has_cover: false,
           created_at: "2026-11-01T01:00:00Z",
         },
       ],
@@ -6271,19 +6283,21 @@ describe("全自动复刻入口（M8 v1）", () => {
       total: 1,
     });
     render(<MaterialsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "预览" }));
+    // 预览的唯一入口是封面按钮（aria-label 前缀「预览」）。
+    fireEvent.click(
+      await screen.findByRole("button", { name: "预览内部演示测试件" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "素材预览" });
     expect(dialog.querySelector("iframe")).toBeNull();
-    expect(within(dialog).getByText(/仅提供下载/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/暂不支持在线预览/)).toBeInTheDocument();
     expect(trainingMaterialDownloadUrl).not.toHaveBeenCalled();
   });
 
-  it("培训下载重新签发地址并保留工作台页面", async () => {
+  it("素材卡不再提供下载入口，预览通过点击封面打开", async () => {
     useStudio.mockReturnValue(studio());
     trainingMaterialDownloadUrl
       .mockReset()
-      .mockResolvedValueOnce("https://signed/old")
-      .mockResolvedValueOnce("https://signed/new");
+      .mockResolvedValue("https://signed/old");
     const links: { href: string; target: string; rel: string }[] = [];
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, "click")
@@ -6291,13 +6305,18 @@ describe("全自动复刻入口（M8 v1）", () => {
         links.push({ href: this.href, target: this.target, rel: this.rel });
       });
     try {
-      const view = render(<MaterialsPage />);
-      // 播放进弹层（MATERIAL-UX P0）：卡内不再嵌原生播放器；两张卡各有
-      // 一个「预览」，点第一张（视频卡）。
-      const previewButtons = await screen.findAllByRole("button", {
-        name: "预览",
-      });
-      fireEvent.click(previewButtons[0]);
+      render(<MaterialsPage />);
+      // 下载功能下线：卡片不再有底部按钮行，也没有「下载」入口。
+      expect(
+        screen.queryByRole("button", { name: "下载" }),
+      ).not.toBeInTheDocument();
+      expect(
+        document.querySelector(".content-material-card__actions"),
+      ).toBeNull();
+      // 预览的唯一入口：点击封面（aria-label=「预览」+ 标题）。
+      fireEvent.click(
+        await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
+      );
       const dialog = await screen.findByRole("dialog", {
         name: "素材预览",
       });
@@ -6307,29 +6326,13 @@ describe("全自动复刻入口（M8 v1）", () => {
           "https://signed/old",
         ),
       );
-      fireEvent.click(
-        view.container.querySelector(
-          ".content-material-card__actions button:nth-child(2)",
-        ) as HTMLButtonElement,
-      );
-      await waitFor(() =>
-        expect(links).toEqual([
-          {
-            href: "https://signed/new",
-            target: "_blank",
-            rel: "noopener noreferrer",
-          },
-        ]),
-      );
-      expect(trainingMaterialDownloadUrl).toHaveBeenNthCalledWith(
-        1,
+      // 弹层同样不提供下载；也不应产生任何下载锚点行为。
+      expect(within(dialog).queryByText("下载文件")).toBeNull();
+      expect(links).toEqual([]);
+      expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(1);
+      expect(trainingMaterialDownloadUrl).toHaveBeenCalledWith(
         "tm-1",
         "preview",
-      );
-      expect(trainingMaterialDownloadUrl).toHaveBeenNthCalledWith(
-        2,
-        "tm-1",
-        "download",
       );
     } finally {
       click.mockRestore();
@@ -6342,10 +6345,9 @@ describe("全自动复刻入口（M8 v1）", () => {
       .mockResolvedValueOnce("https://signed/old")
       .mockResolvedValueOnce("https://signed/new");
     const _view = render(<MaterialsPage />);
-    const previewButtons = await screen.findAllByRole("button", {
-      name: "预览",
-    });
-    fireEvent.click(previewButtons[0]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "素材预览" });
     await waitFor(() =>
       expect(dialog.querySelector("video")).toHaveAttribute(
@@ -6389,6 +6391,68 @@ describe("全自动复刻入口（M8 v1）", () => {
     expect(screen.getByText("共 2 个素材")).toBeInTheDocument();
   });
 
+  it("上传时生成的封面按页批量签发并直接渲染在卡片上", async () => {
+    useStudio.mockReturnValue(studio());
+    // 本页视频素材带自动封面：列表加载后一次批量签发，封面直链直接上图，
+    // 不再回退到逐卡签发视频首帧（下载入口已下线）。
+    listTrainingMaterials.mockResolvedValueOnce({
+      items: [
+        {
+          id: "tm-cover-1",
+          title: "带封面的培训视频",
+          description: "",
+          kind: "video",
+          kind_label: "视频",
+          content_type: "video/mp4",
+          file_suffix: ".mp4",
+          size_bytes: 5 * 1024 * 1024,
+          tags: ["入门教程"],
+          has_cover: true,
+          created_at: "2026-12-11T01:00:00Z",
+        },
+        {
+          id: "tm-cover-2",
+          title: "无封面的音频",
+          description: "",
+          kind: "audio",
+          kind_label: "音频",
+          content_type: "audio/mpeg",
+          file_suffix: ".mp3",
+          size_bytes: 1024,
+          tags: ["入门教程"],
+          has_cover: false,
+          created_at: "2026-12-11T00:00:00Z",
+        },
+      ],
+      tag_facet: ["入门教程"],
+      page: 1,
+      page_size: 24,
+      total: 2,
+    });
+    trainingMaterialCoverUrls.mockReset().mockResolvedValue({
+      "tm-cover-1": "https://cover/tm-cover-1.jpg",
+    });
+    render(<MaterialsPage />);
+    // 封面是装饰性图（alt=""），可访问名由封面按钮的 aria-label 承载。
+    await waitFor(() =>
+      expect(
+        document.querySelector(".content-material-card__cover img"),
+      ).toHaveAttribute("src", "https://cover/tm-cover-1.jpg"),
+    );
+    // 视频卡带播放角标；无封面的音频卡回退类型占位（不发起无谓签发）。
+    expect(
+      document.querySelector(".content-material-card__play"),
+    ).not.toBeNull();
+    expect(
+      document.querySelector(
+        '.content-material-card__placeholder[data-kind="audio"]',
+      ),
+    ).not.toBeNull();
+    expect(trainingMaterialCoverUrls).toHaveBeenCalledWith(["tm-cover-1"]);
+    // 带封面的卡片不再有下载按钮行。
+    expect(screen.queryByRole("button", { name: "下载" })).toBeNull();
+  });
+
   it("站内搜索按标题与标签过滤并更新总数", async () => {
     useStudio.mockReturnValue(studio());
     render(<MaterialsPage />);
@@ -6407,17 +6471,16 @@ describe("全自动复刻入口（M8 v1）", () => {
     expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
   });
 
-  it("自动重签失败后仅在失败卡上提供重试入口", async () => {
+  it("自动重签失败后仅在预览弹层提供重试入口", async () => {
     useStudio.mockReturnValue(studio());
     trainingMaterialDownloadUrl
       .mockReset()
       .mockResolvedValueOnce("https://signed/old")
       .mockRejectedValueOnce(new Error("签名服务暂不可用"));
     render(<MaterialsPage />);
-    const previewButtons = await screen.findAllByRole("button", {
-      name: "预览",
-    });
-    fireEvent.click(previewButtons[0]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "素材预览" });
     await waitFor(() =>
       expect(dialog.querySelector("video")).toHaveAttribute(
@@ -6426,15 +6489,12 @@ describe("全自动复刻入口（M8 v1）", () => {
       ),
     );
     fireEvent.error(dialog.querySelector("video") as HTMLVideoElement);
-    // 重签失败：弹层提示行与失败卡动作区各有一个「重试」入口（双入口），
-    // 正常卡不暴露该按钮。
+    // 下载按钮行已移除：重试只存在于弹层提示行，卡片不再有动作区入口。
     const retries = await screen.findAllByRole("button", { name: "重试" });
-    expect(retries).toHaveLength(2);
+    expect(retries).toHaveLength(1);
     expect(
-      retries.some((button) =>
-        button.closest(".content-material-card__actions"),
-      ),
-    ).toBe(true);
+      document.querySelector(".content-material-card__actions"),
+    ).toBeNull();
   });
 });
 

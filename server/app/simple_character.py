@@ -53,6 +53,8 @@ from app.character_prompt_contract import (
     CHARACTER_CONTACT_SHEET_LAYOUT,
     CHARACTER_IDENTITY_LOCK,
     CHARACTER_NATURAL_PHOTO,
+    H3_CONTACT_SHEET_PROMPT,
+    h3_scene_contact_sheet_prompt,
 )
 from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frames import (
@@ -308,6 +310,9 @@ def prepare_simple_character_generation(
     validate_simple_character_source(source_content, source_content_type, display_name)
     version_id = str(uuid.uuid4())
     normalized_content_type = source_content_type.split(";", 1)[0].strip().lower()
+    # H3-Image 主路径的 prompt 上限 2000 字符：默认提示词按 provider 切换精简版；
+    # prompt_override（异步任务链）由 perform_character_sheet_task 按 provider 选择。
+    using_h3_provider = getattr(image_provider, "provider_name", "") == "metaso_h3_image"
     contact_content, contact_content_type, contact_source = _generate_contact_sheet_content(
         image_provider,
         source_content=source_content,
@@ -322,6 +327,15 @@ def prepare_simple_character_generation(
             )
             if scene_description is not None and costume_description is not None
             else SIMPLE_CONTACT_SHEET_PROMPT
+        )
+        if not using_h3_provider
+        else (
+            h3_scene_contact_sheet_prompt(
+                scene_description=scene_description,
+                costume_description=costume_description,
+            )
+            if scene_description is not None and costume_description is not None
+            else H3_CONTACT_SHEET_PROMPT
         ),
     )
     return PreparedSimpleCharacterGeneration(
@@ -3698,18 +3712,27 @@ def _contact_sheet_panels_from_pixels(
         panels = _panels_from_dividers(width, height, rows, left_edge, right_edge, internal_columns)
     else:
         panels = _nominal_contact_sheet_panels(width, height)
-    for rect in (
-        panels.front_full,
-        panels.left_45,
-        panels.left_side,
-        panels.front_face,
-        panels.left_45_face,
-    ):
-        if (
+
+    def _panels_too_small(candidate: _ContactSheetPanels) -> bool:
+        return any(
             rect[2] - rect[0] < CONTACT_SHEET_MIN_PANEL_SIZE
             or rect[3] - rect[1] < CONTACT_SHEET_MIN_PANEL_SIZE
-        ):
+            for rect in (
+                candidate.front_full,
+                candidate.left_45,
+                candidate.left_side,
+                candidate.front_face,
+                candidate.left_45_face,
+            )
+        )
+
+    if _panels_too_small(panels):
+        # 分隔线定位出的格子异常小（浅色背景干扰、版式漂移）：退回名义几何再
+        # 裁一次，仍不达标才判定不可裁切。2026-12-10 生产实锤（CAA14379）：归
+        # 一化成功后的 PNG 在这里返回 None 会以 502 终结一次已付费出图。
+        if _panels_too_small(_nominal_contact_sheet_panels(width, height)):
             return None
+        panels = _nominal_contact_sheet_panels(width, height)
     return panels
 
 
