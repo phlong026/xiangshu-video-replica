@@ -3891,6 +3891,7 @@ export function MaterialsPage() {
                   <video
                     autoPlay
                     controls
+                    controlsList="nodownload"
                     src={previewUrl}
                     onError={() => void resignOnMediaError(previewItem)}
                   />
@@ -3899,6 +3900,7 @@ export function MaterialsPage() {
                   <audio
                     autoPlay
                     controls
+                    controlsList="nodownload"
                     src={previewUrl}
                     onError={() => void resignOnMediaError(previewItem)}
                   />
