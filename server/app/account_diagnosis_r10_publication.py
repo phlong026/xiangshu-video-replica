@@ -12,6 +12,7 @@ from app.account_diagnosis_contract import (
     DiagnosisActionCard,
     DiagnosisEvidence,
     DiagnosisFinding,
+    DiagnosisHealth,
     DiagnosisLegacyScore,
     DiagnosisModule,
     DiagnosisReferenceWork,
@@ -422,6 +423,7 @@ def prepare_r10(
     own_source: R10SnapshotSource | None = None,
     peers: R10PeerInputs | None = None,
     choose_demo: ModelChoice | None = None,
+    allow_complete: bool = False,
 ) -> R10Delivery:
     """基于锁定的采集快照与当前 R07 证据生成候选报告，交共享发布层终验。"""
     if version.reportId != scope.report_id or not actor_id.strip():
@@ -473,10 +475,50 @@ def prepare_r10(
         choose_demo=choose_demo if not reasons and not any(gaps.values()) else None,
     )
     plan = _plan(version, cards, reasons, interaction)
-    return _project_plan(publication, plan)
+    health_refs = [
+        ref
+        for ref, row in evidence.items()
+        if row.canonicalVideoId is None and "profileSnapshot" in row.coveredFields
+    ]
+    if (
+        allow_complete
+        and plan.status == "available"
+        and snapshot.observed_follower_count is not None
+        and not report.legacyScore.low_confidence
+        and len(health_refs) == 1
+    ):
+        core_issues = [card.problem for card in cards[:3]]
+        score = report.legacyScore
+        health = DiagnosisModule[DiagnosisHealth](
+            status="available",
+            evidenceRefs=list(
+                dict.fromkeys(
+                    (*health_refs, *(ref for issue in core_issues for ref in issue.evidenceRefs))
+                )
+            ),
+            data=DiagnosisHealth(
+                developmentStage=DiagnosisFinding(
+                    kind="inferred",
+                    text=f"本次采集显示账号规模为{score.tier_label}，用于选择诊断对照口径。",
+                    evidenceRefs=health_refs,
+                ),
+                coreIssues=core_issues,
+            ),
+        )
+        publication = replace(
+            publication,
+            report=report.model_copy(
+                update={
+                    "modules": report.modules.model_copy(update={"health": health}),
+                }
+            ),
+        )
+    return _project_plan(publication, plan, allow_complete=allow_complete)
 
 
-def _project_plan(publication: DiagnosisReportPublication, plan: R10ActionPlan) -> R10Delivery:
+def _project_plan(
+    publication: DiagnosisReportPublication, plan: R10ActionPlan, *, allow_complete: bool = False
+) -> R10Delivery:
     report = publication.report
     cards = plan.actionCards
     document = report.model_dump(mode="json")
@@ -508,6 +550,15 @@ def _project_plan(publication: DiagnosisReportPublication, plan: R10ActionPlan) 
             )
         )
     refs_used = tuple(sorted({ref for card in cards for ref in card.referenceEvidenceRefs}))
+    if document["completeness"] == "partial" and not document["missingReasons"]:
+        if allow_complete:
+            try:
+                complete = validate_report_document({**document, "completeness": "complete"})
+            except ValueError:
+                pass
+            else:
+                return R10Delivery(plan, replace(publication, report=complete), refs_used)
+        document["missingReasons"] = ["ACCOUNT_DIAGNOSIS_COMPLETE_DELIVERY_UNAVAILABLE"]
     return R10Delivery(
         plan, replace(publication, report=validate_report_document(document)), refs_used
     )

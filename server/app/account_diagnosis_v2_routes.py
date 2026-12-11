@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from typing import Annotated, Any, Literal, cast
+from uuid import UUID
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints
 
 from app.account_diagnosis_contract import (
@@ -19,6 +20,18 @@ from app.account_diagnosis_contract import (
     own_metric_evidence_refs,
     validate_report_document,
 )
+from app.account_diagnosis_creation import (
+    ConfirmedTopicBrief,
+    CreationDraftRequest,
+    CreationDraftResponse,
+    CreationSelection,
+    ReadBinding,
+    cancel_creation,
+    confirm_topic_creation,
+    get_creation_binding_reader,
+    prepare_creation,
+)
+from app.account_diagnosis_creation_source import current_plan, current_topics
 from app.account_diagnosis_job import (
     DEFAULT_CONFIG_VERSION,
     PHASES,
@@ -31,8 +44,7 @@ from app.account_diagnosis_job import (
     quote_task,
     submit_task,
 )
-from app.account_diagnosis_r10 import R10ActionPlan, R10ReportVersion
-from app.account_diagnosis_r10_worker import read_published_r10
+from app.account_diagnosis_r10 import R10ActionPlan
 from app.auth import (
     AuthenticatedUser,
     Database,
@@ -41,6 +53,7 @@ from app.auth import (
     get_current_user,
     get_database,
 )
+from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection
 
 BusinessText = Annotated[
@@ -233,28 +246,18 @@ def _report_response(
     snapshot = get_task_report(conn, actor_id=actor_id, report_id=report_id)
     report = _snapshot_document(snapshot)
 
-    def read_reference(
-        conn: BusinessConnection,
-        actor: str,
-        current: DiagnosisReportSnapshot,
-        evidence: DiagnosisEvidence,
-    ) -> bool:
-        read_png = prepare_authorized_peer_png(
-            conn, actor_id=actor, snapshot=current, evidence_id=evidence.evidenceId
-        )
-        return read_png is not None and read_png() is not None
-
-    plan = read_published_r10(
-        conn,
-        actor_id=actor_id,
-        requested=R10ReportVersion(reportId=report_id, snapshotVersion=snapshot.version),
-        read_reference=read_reference,
-    )
+    plan = current_plan(conn, actor_id, snapshot)
     if plan is not None:
         from app.account_diagnosis_r10_publication import _module
 
         document = report.model_dump(mode="json")
         document["modules"]["actionCards"] = _module(plan).model_dump(mode="json")
+        document["modules"]["topics"] = current_topics(conn, snapshot, report, plan).model_dump(
+            mode="json"
+        )
+        if plan.status != "available" and report.completeness == "complete":
+            document["completeness"] = "partial"
+            document["missingReasons"] = plan.missingReasons
         report = validate_report_document(document)
     elif snapshot.kind == "final":
         # 无法恢复同版私有计划时不把旧的行动参考当成当前授权。
@@ -275,6 +278,9 @@ def _report_response(
                         (*section["missingReasons"], "R10_REFERENCE_AUTHORIZATION_UNVERIFIED")
                     )
                 )
+                if report.completeness == "complete":
+                    document["completeness"] = "partial"
+                    document["missingReasons"] = section["missingReasons"]
             report = validate_report_document(document)
     return DiagnosisReportResponse(
         taskId=snapshot.task_id,
@@ -395,6 +401,58 @@ def get_account_diagnosis_v2_report(
 ) -> DiagnosisReportResponse:
     response.headers["Cache-Control"] = "no-store"
     return _report_response(conn, actor_id=user.id, report_id=report_id)
+
+
+_CREATION_ERRORS: dict[int | str, dict[str, Any]] = {
+    404: {"model": DiagnosisBusinessErrorResponse, "description": "同版来源或确认回执不可用。"},
+    409: {"model": DiagnosisBusinessErrorResponse, "description": "确认状态或授权版本已变化。"},
+}
+CreationReader = Annotated[ReadBinding, Depends(get_creation_binding_reader)]
+
+
+@router.post("/creation-drafts", responses=_CREATION_ERRORS)
+def prepare_diagnosis_creation(
+    payload: CreationDraftRequest,
+    db: BusinessDbDep,
+    response: Response,
+    read_binding: CreationReader,
+) -> CreationDraftResponse:
+    response.headers["Cache-Control"] = "no-store"
+    selection = CreationSelection.model_validate(payload.model_dump(exclude={"draftId"}))
+    with db.write() as (conn, actor):
+        return prepare_creation(
+            conn,
+            actor=actor,
+            selection=selection,
+            draft_id=payload.draftId,
+            read_binding=read_binding,
+        )
+
+
+@router.delete("/creation-drafts/{draft_id}", responses=_CREATION_ERRORS)
+def cancel_diagnosis_creation(
+    draft_id: UUID,
+    db: BusinessDbDep,
+    response: Response,
+) -> dict[str, Literal[True]]:
+    with db.write() as (conn, actor):
+        cancel_creation(conn, actor=actor, draft_id=draft_id)
+    response.headers["Cache-Control"] = "no-store"
+    return {"canceled": True}
+
+
+@router.post("/creation-drafts/{draft_id}/confirm-topic", responses=_CREATION_ERRORS)
+def confirm_diagnosis_topic(
+    draft_id: UUID,
+    db: BusinessDbDep,
+    response: Response,
+    read_binding: CreationReader,
+) -> ConfirmedTopicBrief:
+    response.headers["Cache-Control"] = "no-store"
+    with db.write() as (conn, actor):
+        return confirm_topic_creation(
+            conn, actor=actor, draft_id=draft_id, read_binding=read_binding
+        )
 
 
 def _evidence_not_found() -> HTTPException:

@@ -71,10 +71,17 @@ def fixed_r07_fixture(
     epoch=1,
     versioned=False,
     target_fields=None,
+    complete=False,
 ):
+    from app.account_diagnosis_benchmark import CaptureSource
+
     actors.set_sub_scope(client, ["account_diagnosis"])
     worker, transport, _ = _prepare_fixture(
-        "play", storage, videos, monkeypatch, target_fields=target_fields
+        "complete" if complete else "play",
+        storage,
+        videos,
+        monkeypatch,
+        target_fields=target_fields,
     )
     manifest_file = tmp_path / "trusted-local-authority.json"
     monkeypatch.setenv(
@@ -132,13 +139,17 @@ def fixed_r07_fixture(
         inputs = worker.collect(scope, actor_id, as_of)
         media, receipts = dict(inputs.media), dict(inputs.format_frames)
         fixed_media, rows = {}, []
-        seeds = _discovery(count=5).collection.works
+        seeds = (
+            _discovery(count=6, source=CaptureSource.PUBLIC_POOL).collection.works
+            if complete
+            else _discovery(count=5).collection.works
+        )
         peers = sorted(key for key in media if key.canonical_account_id != scope.target_account_id)
         cover = BytesIO()
         Image.new("RGB", (84, 44), "white").save(cover, format="PNG")
         manifest["grants"].clear()
         for seed, key in zip(seeds, peers, strict=True):
-            is_voice = key.canonical_video_id == "201"
+            is_voice = complete or key.canonical_video_id == "201"
             original = media[key]
             if is_voice:
                 stored = storage.put_object(
@@ -227,7 +238,19 @@ def fixed_r07_fixture(
             reference_media=fixed_media,
             reference_model=model,
             reference_transcribe=asr,
+            model=own_model if complete else inputs.model,
         )
+
+    def own_model(request):
+        return {
+            "confidence": "high",
+            "conflict": False,
+            "findings": [
+                row.model_dump(exclude={"kind"})
+                for row in request.candidates
+                if row.aspect == "scene"
+            ],
+        }
 
     def model(request):
         calls.append("review" if request.review else "visual")
@@ -264,6 +287,321 @@ def fixed_r07_fixture(
         transport,
         calls,
     )
+
+
+@pytest.mark.parametrize("complete", (True, False))
+def test_resident_settles_only_complete_r07_report(
+    client, route_state, diagnosis_principals, monkeypatch, storage, videos, tmp_path, complete
+):
+    import socket
+    from time import monotonic
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from test_account_diagnosis_source import _pool_work
+
+    from app.account_diagnosis_resident import _external_receipt, _lock_authorized_media
+
+    connect = socket.socket.connect
+
+    def loopback(sock, address):
+        if isinstance(address, tuple) and address[0] not in {"127.0.0.1", "::1", "localhost"}:
+            raise AssertionError("隔离验收仅允许回环连接")
+        return connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", loopback)
+    actors = diagnosis_principals
+    worker, (manifest, write_manifest, _, _, calls) = fixed_r07_fixture(
+        client,
+        actors,
+        monkeypatch,
+        storage,
+        videos,
+        tmp_path,
+        complete=complete,
+        target_fields={"follower_count": 1000},
+    )
+    collect = worker.collect
+    actor = SimpleNamespace(actor_id=actors.sub_id, wallet_owner_id=actors.wallet_owner_id)
+
+    def seeded(scope, actor_id, as_of):
+        inputs = collect(scope, actor_id, as_of)
+        with psycopg.connect(route_state) as raw:
+            for work, asset in inputs.media.items():
+                if work.canonical_account_id != scope.target_account_id:
+                    continue
+                raw.execute(
+                    "DELETE FROM viral_media_preparations WHERE id=%s",
+                    (f"resident-{work.canonical_video_id}",),
+                )
+                raw.execute(
+                    "DELETE FROM viral_videos WHERE platform=%s AND video_id=%s",
+                    (work.platform, work.canonical_video_id),
+                )
+                _pool_work(raw, work.canonical_video_id, owner=actor_id)
+                raw.execute(
+                    "INSERT INTO viral_media_preparations "
+                    "(id,platform,video_id,media_kind,status,storage_uri) "
+                    "VALUES (%s,%s,%s,'video','SUCCEEDED',%s)",
+                    (
+                        f"resident-{work.canonical_video_id}",
+                        work.platform,
+                        work.canonical_video_id,
+                        asset.storage_uri,
+                    ),
+                )
+            if complete:
+                raw.execute(
+                    "INSERT INTO billing_tariffs (service,enabled,unit_credits,unit_rounding) "
+                    "VALUES ('analysis',true,2,'ceil') ON CONFLICT (service) DO NOTHING"
+                )
+                for grant in manifest["grants"]:
+                    if grant["kind"] != "video":
+                        continue
+                    video_id = grant["video_id"]
+                    project_id = f"resident-creative-project-{video_id}"
+                    asset_id = f"resident-creative-asset-{video_id}"
+                    raw.execute(
+                        "INSERT INTO projects (id,owner_user_id,name) "
+                        "VALUES (%s,%s,'合成创作项目')",
+                        (project_id, actor_id),
+                    )
+                    raw.execute(
+                        "INSERT INTO assets (id,project_id,kind,storage_uri,sha256,size_bytes,"
+                        "content_type,metadata_json,created_by_user_id) "
+                        "VALUES (%s,%s,'reference_video',%s,%s,%s,'video/mp4',%s,%s)",
+                        (
+                            asset_id,
+                            project_id,
+                            grant["uri"],
+                            grant["sha256"],
+                            len(videos["talking"]),
+                            json.dumps({"duration_seconds": 6}),
+                            actor_id,
+                        ),
+                    )
+                    grant.update(
+                        creative_project_id=project_id,
+                        creative_asset_id=asset_id,
+                        breakdown_version="synthetic-breakdown-v1",
+                    )
+                write_manifest()
+        return inputs
+
+    class MeteredFixtureWorker(paired.PairedDiagnosis):
+        def __call__(self, connection, lease, basic, snapshot):
+            def collect_metered(scope, actor_id, as_of):
+                inputs = seeded(scope, actor_id, as_of)
+
+                def observe(request):
+                    work = request.evidence[0].work_id
+
+                    def invoke():
+                        with diagnosis_physical_request():
+                            return inputs.model(request)
+
+                    return _external_receipt(
+                        connection,
+                        lease,
+                        work,
+                        f"fixture-own:{work.canonical_video_id}",
+                        invoke,
+                        media_version=inputs.media[work].source_version,
+                    )
+
+                return replace(inputs, model=observe)
+
+            paired.PairedDiagnosis.__call__(
+                replace(self, collect=collect_metered), connection, lease, basic, snapshot
+            )
+
+    worker = MeteredFixtureWorker(
+        storage,
+        collect=seeded,
+        fixed_reference=True,
+        authorize_own=lambda conn, versions: _lock_authorized_media(conn, actor, versions),
+    )
+    monkeypatch.setattr(generation_worker, "get_media_storage", lambda _: storage)
+    monkeypatch.setattr(
+        generation_worker, "reclaim_expired_content_objects_throttled", lambda _: None
+    )
+    monkeypatch.setattr(generation_worker, "dispatch_alert_digest_throttled", lambda: None)
+    monkeypatch.setattr(generation_worker, "_recharge_sweep_due", lambda: False)
+    monkeypatch.setattr(generation_worker, "_reconcile_due", lambda: False)
+    monkeypatch.setattr(generation_worker, "sweep_replica_pipelines", lambda **_: None)
+    publish = paired._finish_reference_delivery
+
+    def observe_publish(*args, **kwargs):
+        try:
+            return publish(*args, **kwargs)
+        except ValueError as exc:
+            print("RESIDENT_PUBLICATION_REJECTED", str(exc), flush=True)
+            raise
+
+    monkeypatch.setattr(paired, "_finish_reference_delivery", observe_publish)
+    key = f"resident-shared-{complete}"
+    initial = diagnosis_effects(route_state, actors.wallet_owner_id)
+    submitted = _submit(client, actors.sub_headers, key)
+    assert submitted.status_code == 202, submitted.text
+    task_id, report_id = (submitted.json()[field] for field in ("taskId", "reportId"))
+    assert diagnosis_effects(route_state, actors.wallet_owner_id).wallet == (92, 8)
+    deadline = monotonic() + 120
+
+    def terminal():
+        with psycopg.connect(route_state) as raw:
+            result = raw.execute(
+                "SELECT status FROM account_diagnosis_jobs WHERE id=%s", (task_id,)
+            ).fetchone()
+            return result[0] in {"PARTIAL", "FAILED", "SUCCEEDED"} or monotonic() > deadline
+
+    generation_worker.run_forever_pg(
+        worker_id="shared-resident",
+        idle_seconds=0.05,
+        stop_requested=terminal,
+        diagnosis_analysis=worker,
+    )
+    task = client.get(f"{V2}/tasks/{task_id}", headers=actors.sub_headers).json()
+    path = f"{V2}/reports/{report_id}"
+    response = client.get(path, headers=actors.sub_headers)
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["snapshotVersion"] == 2, (task["status"], task["errorCode"], task["stages"])
+    reference = next(row for row in report["report"]["evidence"] if row["source"] == "public")
+    evidence = client.get(
+        f"{path}/evidence/{reference['evidenceId']}",
+        headers=actors.sub_headers,
+        params={"snapshotVersion": 2},
+    )
+    assert evidence.status_code == 200 and evidence.json()["snapshotVersion"] == 2
+    after = diagnosis_effects(route_state, actors.wallet_owner_id)
+    with psycopg.connect(route_state) as raw:
+        receipts = raw.execute(
+            "SELECT sample_key,status FROM account_diagnosis_job_calls WHERE task_id=%s "
+            "ORDER BY sample_key",
+            (task_id,),
+        ).fetchall()
+        attempts = raw.execute(
+            "SELECT count(*) FROM billing_attempts a "
+            "JOIN billing_operations b ON a.operation_id=b.id "
+            "WHERE b.api_metadata::jsonb->>'diagnosis_operation_key' IN "
+            "(SELECT operation_key FROM account_diagnosis_job_calls WHERE task_id=%s)",
+            (task_id,),
+        ).fetchone()[0]
+        physical = raw.execute(
+            "SELECT COALESCE(sum((result_json->>'physicalRequests')::int),0) "
+            "FROM account_diagnosis_job_calls WHERE task_id=%s",
+            (task_id,),
+        ).fetchone()[0]
+        saved = raw.execute(
+            "SELECT j.actor_id,j.wallet_owner_id,j.report_id,r.version "
+            "FROM account_diagnosis_jobs j JOIN account_diagnosis_job_reports r "
+            "ON r.id=j.report_snapshot_id WHERE j.id=%s",
+            (task_id,),
+        ).fetchone()
+        assert saved == (actors.sub_id, actors.wallet_owner_id, report_id, 2)
+    ledger = [row[0] for row in after.ledger]
+    print(
+        "RESIDENT_OBSERVED",
+        {
+            "complete_input": complete,
+            "status": task["status"],
+            "billed": task["billedCredits"],
+            "snapshot": report["snapshotVersion"],
+            "coverage": report["report"]["coverage"],
+            "gaps": report["report"]["missingReasons"],
+            "module_gaps": {
+                key: report["report"]["modules"][key]["missingReasons"]
+                for key in ("ownComparison", "benchmarkAccounts", "referenceWorks", "actionCards")
+            },
+            "ledger": ledger,
+            "before": initial.wallet,
+            "after": after.wallet,
+            "receipts": receipts,
+            "billing_attempts": attempts,
+            "reference_requests": calls,
+            "reference_physical_receipts": physical,
+        },
+        flush=True,
+    )
+    assert all(status == "succeeded" for _, status in receipts) and attempts > 0
+    assert physical == len(calls) > 0
+    assert task["status"] == ("SUCCEEDED" if complete else "PARTIAL")
+    assert task["billedCredits"] == (8 if complete else 0)
+    assert ledger == ["RESERVE", "SETTLE" if complete else "RELEASE"]
+    assert after.wallet == ((92, 0) if complete else (100, 0))
+    assert report["report"]["completeness"] == ("complete" if complete else "partial")
+    replay = _submit(client, actors.sub_headers, key)
+    assert replay.status_code == 200 and replay.json()["taskId"] == task_id
+    assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
+    if complete:
+        plan = report["actionPlan"]
+        assert plan["status"] == "available" and plan["snapshotVersion"] == 2
+        topic = report["report"]["modules"]["topics"]["data"][0]
+        draft_path = f"{V2}/creation-drafts"
+        draft_id = str(uuid4())
+        draft_body = {
+            "draftId": draft_id,
+            "reportId": report_id,
+            "snapshotVersion": 2,
+            "kind": "topic",
+            "itemId": topic["topicId"],
+        }
+        old = client.post(
+            draft_path, headers=actors.sub_headers, json={**draft_body, "snapshotVersion": 1}
+        )
+        assert old.status_code == 404
+        response = client.post(draft_path, headers=actors.sub_headers, json=draft_body)
+        assert response.status_code == 200, response.text
+        assert response.json()["topic"]["topicId"] == topic["topicId"]
+        confirm_path = f"{draft_path}/{draft_id}/confirm-topic"
+        receipt = client.post(confirm_path, headers=actors.sub_headers)
+        assert receipt.status_code == 200, receipt.text
+        repeated = client.post(confirm_path, headers=actors.sub_headers)
+        assert repeated.status_code == 200 and repeated.json() == receipt.json()
+        assert receipt.json()["actorId"] == actors.sub_id
+        assert receipt.json()["reportId"] == report_id and receipt.json()["snapshotVersion"] == 2
+        assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
+
+        peer_ref = next(ref for card in plan["actionCards"] for ref in card["references"])
+        response = client.get(
+            f"{path}/evidence/{peer_ref['evidenceRef']}/png",
+            headers=actors.sub_headers,
+            params={"snapshotVersion": 2},
+        )
+        assert response.status_code == 200 and response.content.startswith(b"\x89PNG")
+        reference_id = str(uuid4())
+        response = client.post(
+            draft_path,
+            headers=actors.sub_headers,
+            json={
+                **draft_body,
+                "draftId": reference_id,
+                "kind": "reference",
+                "itemId": peer_ref["evidenceRef"],
+            },
+        )
+        assert response.status_code == 200, response.text
+        reference = response.json()["reference"]
+        assert reference["canonicalVideoId"] == peer_ref["canonicalVideoId"]
+        confirm_headers = {
+            **actors.sub_headers,
+            "Idempotency-Key": f"diagnosis-creation:{reference_id}",
+        }
+        analysis_path = f"/api/projects/{reference['projectId']}/analysis-tasks"
+        analysis_body = {"asset_id": reference["assetId"], "reuse_existing": True}
+        restricted = client.post(analysis_path, headers=confirm_headers, json=analysis_body)
+        assert restricted.status_code == 403, restricted.text
+        assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
+        actors.set_sub_scope(client, ["account_diagnosis", "analysis"])
+        first = client.post(analysis_path, headers=confirm_headers, json=analysis_body)
+        again = client.post(analysis_path, headers=confirm_headers, json=analysis_body)
+        assert first.status_code == again.status_code == 202, (first.text, again.text)
+        assert first.json()["id"] == again.json()["id"]
+        print(
+            "RESIDENT_CREATION",
+            {"topic": 200, "old_snapshot": 404, "original_png": 200, "analysis": [403, 202, 202]},
+            flush=True,
+        )
 
 
 def test_r07_fixed_source_worker_and_png(

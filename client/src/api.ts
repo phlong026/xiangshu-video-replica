@@ -9390,6 +9390,36 @@ export function getAccountDiagnosis(
 }
 
 const ACCOUNT_DIAGNOSIS_V2_PATH = "/api/account-diagnosis/v2";
+const DIAGNOSIS_CREATION_DRAFTS_PATH = `${ACCOUNT_DIAGNOSIS_V2_PATH}/creation-drafts`;
+
+export function prepareDiagnosisCreationDraft(
+  request: components["schemas"]["CreationDraftRequest"],
+): Promise<components["schemas"]["CreationDraftResponse"]> {
+  return requestApiJson(DIAGNOSIS_CREATION_DRAFTS_PATH, "创作草稿准备失败", {
+    method: "POST",
+    body: JSON.stringify(request),
+  });
+}
+
+export async function cancelDiagnosisCreationDraft(
+  draftId: string,
+): Promise<void> {
+  await requestApiJson(
+    `${DIAGNOSIS_CREATION_DRAFTS_PATH}/${encodeURIComponent(draftId)}`,
+    "创作草稿取消失败",
+    { method: "DELETE" },
+  );
+}
+
+export function confirmDiagnosisTopic(
+  draftId: string,
+): Promise<components["schemas"]["ConfirmedTopicBrief"]> {
+  return requestApiJson(
+    `${DIAGNOSIS_CREATION_DRAFTS_PATH}/${encodeURIComponent(draftId)}/confirm-topic`,
+    "诊断选题确认失败",
+    { method: "POST" },
+  );
+}
 
 export function getAccountDiagnosisV2Quote(): Promise<AccountDiagnosisV2Quote> {
   return requestApiJson(

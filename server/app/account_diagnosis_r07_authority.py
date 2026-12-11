@@ -69,6 +69,10 @@ class FixedPeerGrant(DiagnosisModel):
     authorization_version: DiagnosisId
     revision: DiagnosisId
     allow_audio: bool = False
+    creative_project_id: DiagnosisId | None = None
+    creative_asset_id: DiagnosisId | None = None
+    breakdown_version: DiagnosisId | None = None
+    independent_video_version: DiagnosisId | None = None
     receipts: list[FixedSourceReceipt] = Field(default_factory=list, max_length=128)
 
     @model_validator(mode="after")
@@ -77,6 +81,11 @@ class FixedPeerGrant(DiagnosisModel):
             {receipt.id for receipt in self.receipts}
         ) != len(self.receipts):
             raise ValueError("固定来源必须使用本机资产与唯一原始收据")
+        creative = (self.creative_project_id, self.creative_asset_id, self.breakdown_version)
+        if (any(creative) and (not all(creative) or self.kind != "video")) or (
+            self.independent_video_version is not None and not all(creative)
+        ):
+            raise ValueError("创作用途许可须绑定完整且可验证的原件")
         return self
 
 

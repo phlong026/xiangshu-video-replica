@@ -1,13 +1,22 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type AccountDiagnosisAvailability,
   type AccountDiagnosisDimension,
   type AccountDiagnosisHistoryItem,
   type AccountDiagnosisResult,
+  type AccountDiagnosisV2Quote,
+  type AccountDiagnosisV2Report,
+  type AccountDiagnosisV2Task,
+  cancelDiagnosisCreationDraft,
+  confirmDiagnosisTopic,
   createAccountDiagnosis,
+  createAccountDiagnosisV2Task,
   getAccountDiagnosis,
-  getAccountDiagnosisAvailability,
+  getAccountDiagnosisEntryAvailability,
+  getAccountDiagnosisV2Report,
+  getAccountDiagnosisV2Task,
   listAccountDiagnoses,
+  prepareDiagnosisCreationDraft,
 } from "../api";
 import { CustomerRechargeDialog } from "../customer/CustomerRechargeDialog";
 import { useStudio } from "./context";
@@ -221,6 +230,13 @@ export function AccountDiagnosisPage() {
   const [availability, setAvailability] =
     useState<AccountDiagnosisAvailability | null>(null);
   const [result, setResult] = useState<AccountDiagnosisResult | null>(null);
+  const [quote, setQuote] = useState<AccountDiagnosisV2Quote | null>(null);
+  const [task, setTask] = useState<AccountDiagnosisV2Task | null>(null);
+  const [v2Report, setV2Report] = useState<AccountDiagnosisV2Report | null>(
+    null,
+  );
+  const [preparing, setPreparing] = useState(false);
+  const pendingSubmission = useRef<{ input: string; key: string } | null>(null);
   const [history, setHistory] = useState<AccountDiagnosisHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -228,7 +244,9 @@ export function AccountDiagnosisPage() {
 
   const refreshAvailability = useCallback(async () => {
     try {
-      setAvailability(await getAccountDiagnosisAvailability());
+      const entry = await getAccountDiagnosisEntryAvailability();
+      setAvailability(entry.version === 2 ? entry.quote : entry.availability);
+      setQuote(entry.version === 2 ? entry.quote : null);
     } catch {
       // 可用状态读取失败不阻塞输入；真正的门禁由服务端在提交时给出。
     }
@@ -247,6 +265,40 @@ export function AccountDiagnosisPage() {
     void refreshHistory();
   }, [refreshAvailability, refreshHistory]);
 
+  useEffect(() => {
+    if (!task) return;
+    let active = true;
+    const running = task.status === "QUEUED" || task.status === "RUNNING";
+    const timer = window.setTimeout(
+      async () => {
+        try {
+          if (running) {
+            const next = await getAccountDiagnosisV2Task(task.taskId);
+            if (active) {
+              setError("");
+              setTask(next);
+            }
+          } else if (task.reportAvailable) {
+            const report = await getAccountDiagnosisV2Report(task.reportId);
+            if (active) setV2Report(report);
+          }
+        } catch (cause) {
+          if (active) {
+            setError(cause instanceof Error ? cause.message : "报告读取失败。");
+            if (running) setTask({ ...task });
+          }
+        }
+      },
+      running ? 1500 : 0,
+    );
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [task]);
+
+  const pending = task?.status === "QUEUED" || task?.status === "RUNNING";
+
   async function submit() {
     const value = input.trim();
     if (!value) {
@@ -264,7 +316,38 @@ export function AccountDiagnosisPage() {
     setLoading(true);
     setError("");
     try {
+      let submissionQuote = quote;
+      if (availability === null) {
+        const entry = await getAccountDiagnosisEntryAvailability();
+        setAvailability(entry.version === 2 ? entry.quote : entry.availability);
+        submissionQuote = entry.version === 2 ? entry.quote : null;
+        setQuote(submissionQuote);
+      }
+      if (submissionQuote) {
+        const maxCredits = submissionQuote.freeQuota
+          ? 0
+          : submissionQuote.priceCredits;
+        if (maxCredits == null)
+          throw new Error("诊断报价暂不可用，请稍后重试。");
+        if (pendingSubmission.current?.input !== value) {
+          pendingSubmission.current = {
+            input: value,
+            key: crypto.randomUUID(),
+          };
+        }
+        const next = await createAccountDiagnosisV2Task(
+          { input: value, maxCredits },
+          pendingSubmission.current.key,
+        );
+        pendingSubmission.current = null;
+        setResult(null);
+        setV2Report(null);
+        setTask(next);
+        return;
+      }
       const next = await createAccountDiagnosis(value);
+      setTask(null);
+      setV2Report(null);
       setResult(next);
       await refreshAvailability();
       await refreshHistory();
@@ -289,9 +372,75 @@ export function AccountDiagnosisPage() {
     if (item.status !== "SUCCEEDED") return;
     try {
       setResult(await getAccountDiagnosis(item.id));
+      setV2Report(null);
+      setTask(null);
       setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "报告读取失败。");
+    }
+  }
+
+  async function prepareCreation(
+    kind: "topic" | "reference",
+    itemId: string,
+    title: string,
+  ) {
+    if (!v2Report || preparing) return;
+    setPreparing(true);
+    setError("");
+    try {
+      const draft = await prepareDiagnosisCreationDraft({
+        draftId: crypto.randomUUID(),
+        reportId: v2Report.reportId,
+        snapshotVersion: v2Report.snapshotVersion,
+        kind,
+        itemId,
+        materialIds: [],
+      });
+      const common = {
+        actorId: draft.actorId,
+        draftId: draft.draftId,
+        expiresAt: draft.expiresAt,
+        cancel: cancelDiagnosisCreationDraft,
+      };
+      if (kind === "reference" && draft.reference) {
+        navigate("workbench", {
+          diagnosisCreationIntent: {
+            ...common,
+            ...draft.reference,
+            kind,
+            title,
+          },
+        });
+      } else if (kind === "topic" && draft.topic) {
+        const identify = {
+          actorId: draft.actorId,
+          reportId: draft.selection.reportId,
+          snapshotVersion: draft.selection.snapshotVersion,
+        };
+        navigate("workbench", {
+          diagnosisCreationIntent: {
+            ...common,
+            kind,
+            brief: {
+              ...draft.topic,
+              ...identify,
+              evidenceRefs: draft.topic.evidenceRefs ?? [],
+            },
+            confirm: async (draftId) => {
+              const confirmed = await confirmDiagnosisTopic(draftId);
+              return {
+                ...confirmed,
+                evidenceRefs: confirmed.evidenceRefs ?? [],
+              };
+            },
+          },
+        });
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "创作草稿准备失败。");
+    } finally {
+      setPreparing(false);
     }
   }
 
@@ -383,15 +532,15 @@ export function AccountDiagnosisPage() {
           value={input}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !loading) void submit();
+            if (event.key === "Enter" && !loading && !pending) void submit();
           }}
         />
         <Button
           variant="primary"
-          disabled={loading}
+          disabled={loading || pending}
           onClick={() => void submit()}
         >
-          {loading ? "正在诊断…" : "开始诊断"}
+          {loading || pending ? "正在诊断…" : "开始诊断"}
         </Button>
       </div>
 
@@ -404,6 +553,66 @@ export function AccountDiagnosisPage() {
         <p className="diag-error" role="alert">
           {error}
         </p>
+      ) : null}
+
+      {pending ? <p role="status">诊断正在处理，完成后将显示报告。</p> : null}
+      {task && !pending && !task.reportAvailable ? (
+        <p role="status">这次诊断未生成报告。</p>
+      ) : null}
+      {v2Report ? (
+        <article className="diag-report">
+          <h3>{v2Report.report.account.nickname || "账号诊断报告"}</h3>
+          <p>
+            综合评分 {v2Report.report.legacyScore.score} · 样本{" "}
+            {v2Report.report.legacyScore.sample_size} 条
+          </p>
+          {v2Report.report.completeness !== "complete" ? (
+            <p>当前报告仅包含已有证据支持的结果。</p>
+          ) : null}
+          {v2Report.actionPlan?.actionCards.map((card) => (
+            <section key={card.actionId}>
+              <h4>{card.problem.text}</h4>
+              <ul>
+                {card.steps.map((step) => (
+                  <li key={step}>{step}</li>
+                ))}
+              </ul>
+              {card.references.map((reference) => (
+                <Button
+                  key={reference.evidenceRef}
+                  disabled={preparing}
+                  onClick={() =>
+                    void prepareCreation(
+                      "reference",
+                      reference.evidenceRef,
+                      card.problem.text,
+                    )
+                  }
+                >
+                  核对参考作品并准备拆解
+                </Button>
+              ))}
+            </section>
+          ))}
+          {v2Report.report.modules.topics.data?.map((topic) => (
+            <section key={topic.topicId}>
+              <h4>{topic.titleCandidates[0]}</h4>
+              <p>{topic.opening}</p>
+              <Button
+                disabled={preparing}
+                onClick={() =>
+                  void prepareCreation(
+                    "topic",
+                    topic.topicId,
+                    topic.titleCandidates[0],
+                  )
+                }
+              >
+                使用此选题
+              </Button>
+            </section>
+          ))}
+        </article>
       ) : null}
 
       {reportDoc ? (

@@ -46,15 +46,11 @@ type ReadVideoUse = Callable[
 ]
 
 
-def _unavailable_video_use(
-    conn: BusinessConnection, actor: CurrentUser, reference: creation.CreationReference
-) -> None:
-    return None
-
-
 def get_video_use_reader() -> ReadVideoUse:
     """接收实际发起者和原件，查回当前视频生成用途许可的固定版本。"""
-    return _unavailable_video_use
+    from app.account_diagnosis_creation_source import read_video_use
+
+    return read_video_use
 
 
 class VideoConfirmationReceipt(DiagnosisModel):

@@ -795,7 +795,7 @@ def _verify_reference_own(
     scope: EvidenceScope,
     publication: DiagnosisReportPublication,
     authorize_own: Callable[[BusinessConnection, Mapping[WorkId, str]], None] | None,
-) -> None:
+) -> bool:
     phase, checkpoint = checkpoint_for(conn, lease=lease, phase="own_analysis")
     if phase.status not in ("succeeded", "failed", "skipped") or not isinstance(checkpoint, dict):
         raise ValueError("自身分析检查点不可用")
@@ -821,6 +821,8 @@ def _verify_reference_own(
             _lock_authorized_media(conn, lease, versions)
         else:
             authorize_own(conn, versions)
+        return bool(versions)
+    return False
 
 
 def _finish_reference_delivery(
@@ -836,14 +838,20 @@ def _finish_reference_delivery(
     )
     with connection() as conn:
         with conn.raw.transaction():
-            _verify_reference_own(conn, lease, scope, publication, authorize_own)
-            from app.account_diagnosis_r10_worker import finish_r10_peer_partial
+            own_authority_verified = _verify_reference_own(
+                conn, lease, scope, publication, authorize_own
+            )
+            from app.account_diagnosis_r10_worker import finish_r10_peer_delivery
             from app.media_tools import MediaToolFailed, MediaToolUnavailable, MediaValidationFailed
             from app.storage import StorageBackendUnavailable
 
             try:
-                finish_r10_peer_partial(
-                    conn, lease=lease, publication=publication, error_code=_PARTIAL
+                finish_r10_peer_delivery(
+                    conn,
+                    lease=lease,
+                    publication=publication,
+                    own_authority_verified=own_authority_verified,
+                    error_code=_PARTIAL,
                 )
             except (
                 OSError,
@@ -970,6 +978,7 @@ def _run_fixed_reference(
             status="succeeded" if accounts else "skipped",
             processed=len(accounts),
             target=coverage.benchmarkTarget,
+            checkpoint={"discoveryNotes": list(discover.shortlist.missing_reasons)},
             error_code=None if accounts else _PARTIAL,
         )
         record_phase(conn, lease=lease, phase="reference_analysis", status="running", processed=0)
@@ -1079,9 +1088,12 @@ def _run_fixed_reference(
     _, count, _ = analysis.phase
     report["modules"]["referenceWorks"] = analysis.module.model_dump(mode="json")
     report["coverage"]["referenceAnalyzed"] = count
-    report["missingReasons"] = list(
-        dict.fromkeys((*report["missingReasons"], *analysis.missing_reasons))
-    )
+    provisional_gaps = [
+        reason
+        for reason in report["missingReasons"]
+        if reason != "REFERENCE_ANALYSIS_INSUFFICIENT" or count < coverage.referenceTarget
+    ]
+    report["missingReasons"] = list(dict.fromkeys((*provisional_gaps, *analysis.missing_reasons)))
     checkpoint = None
     if count:
         stage, private, actions, peer_grants = project_reference_stage(
@@ -1504,10 +1516,24 @@ class PairedDiagnosis:
         if content_evaluation is not None:
             report["contentRubricVersion"] = RUBRIC_VERSION
             report["modules"]["contentEvaluation"] = content_evaluation
+        discovery_reasons = discover.shortlist.missing_reasons
+        if (
+            authority is not None
+            and len(accounts) == coverage.benchmarkTarget
+            and peers.coverage.comparable_accounts >= coverage.benchmarkTarget
+            and peers.coverage.comparable_works >= coverage.referenceTarget
+        ):
+            # 搜索未启用及候选池未达扫描上限仍记入发现检查点。完整的同口径受控样本
+            # 已覆盖核心对标目标时，这两项不代表报告缺项。
+            discovery_reasons = tuple(
+                reason
+                for reason in discovery_reasons
+                if reason not in {"search_disabled", "insufficient_eligible_works"}
+            )
         benchmark_reasons = tuple(
             dict.fromkeys(
                 (
-                    *discover.shortlist.missing_reasons,
+                    *discovery_reasons,
                     *peers.coverage.shortfall_reasons,
                     *(() if accounts else ("BENCHMARK_EVIDENCE_UNAVAILABLE",)),
                 )

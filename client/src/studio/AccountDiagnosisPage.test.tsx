@@ -34,6 +34,10 @@ vi.mock("./context", () => ({
 
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
+  getAccountDiagnosisEntryAvailability: async () => ({
+    version: 1,
+    availability: await mocks.getAvailability(),
+  }),
   getAccountDiagnosisAvailability: mocks.getAvailability,
   listAccountDiagnoses: mocks.listHistory,
   createAccountDiagnosis: mocks.createDiagnosis,

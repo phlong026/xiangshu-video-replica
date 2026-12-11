@@ -172,11 +172,12 @@ def finish_r10_partial(
         )
 
 
-def finish_r10_peer_partial(
+def finish_r10_peer_delivery(
     conn: BusinessConnection,
     *,
     lease: DiagnosisLease,
     publication: DiagnosisReportPublication,
+    own_authority_verified: bool,
     error_code: str = _PARTIAL,
 ) -> DiagnosisTask:
     """在同一租约事务中核对同行来源、生成行动并发布。"""
@@ -298,6 +299,7 @@ def finish_r10_peer_partial(
             actor_id=lease.actor_id,
             own_source=capture.own_source,
             peers=peers,
+            allow_complete=own_authority_verified,
         )
         # 行动帧授权清单与同版投影及最终快照一起提交。
         checkpoint["peerEvidence"]["actionReferenceRefs"] = list(delivery.action_reference_refs)
@@ -329,8 +331,12 @@ def finish_r10_peer_partial(
             own_source=capture.own_source,
             error_code=error_code,
         )
+        published = delivery.publication
+        if published.report.completeness == "complete":
+            # 完整样本、阶段和外呼收口仍由支付发布边界在同一租约事务严格校验。
+            return finish_task(conn, lease=lease, status="SUCCEEDED", report=published)
         return finish_task(
-            conn, lease=lease, status="PARTIAL", report=delivery.publication, error_code=error_code
+            conn, lease=lease, status="PARTIAL", report=published, error_code=error_code
         )
 
 

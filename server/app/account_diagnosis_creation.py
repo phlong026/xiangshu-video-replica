@@ -74,6 +74,22 @@ class CreationDraft(DiagnosisModel):
     expiresAt: AwareDatetime
 
 
+class CreationDraftRequest(CreationSelection):
+    draftId: UUID
+
+
+class CreationDraftReference(DiagnosisModel):
+    projectId: DiagnosisId
+    assetId: DiagnosisId
+    canonicalVideoId: DiagnosisId
+
+
+class CreationDraftResponse(CreationDraft):
+    actorId: DiagnosisId
+    reference: CreationDraftReference | None = None
+    topic: DiagnosisTopic | None = None
+
+
 class ConfirmedTopicBrief(DiagnosisTopic):
     actorId: DiagnosisId
     reportId: DiagnosisId
@@ -94,15 +110,10 @@ type AcceptCreation = Callable[
 ]
 
 
-def _unavailable_binding(
-    conn: BusinessConnection, actor: CurrentUser, selection: CreationSelection
-) -> None:
-    return None
-
-
 def get_creation_binding_reader() -> ReadBinding:
-    # 诊断取证许可不足以导入视频，创作授权适配接入前此入口从严拒绝。
-    return _unavailable_binding
+    from app.account_diagnosis_creation_source import read_creation_binding
+
+    return read_creation_binding
 
 
 def _error(status: int, code: str, message: str) -> HTTPException:
@@ -243,7 +254,7 @@ def prepare_creation(
     selection: CreationSelection,
     draft_id: UUID,
     read_binding: ReadBinding,
-) -> CreationDraft:
+) -> CreationDraftResponse:
     """仅保存短时确认回执。草稿编号由界面为当前确认请求生成并重用。"""
     binding = require_current_creation_binding(
         conn, actor=actor, selection=selection, read_binding=read_binding
@@ -273,7 +284,21 @@ def prepare_creation(
                 draftId=draft_id, selection=selection, binding=binding, expiresAt=expires_at
             ),
         )
-    return CreationDraft(draftId=draft_id, selection=selection, expiresAt=expires_at)
+    reference = binding.reference
+    return CreationDraftResponse(
+        draftId=draft_id,
+        selection=selection,
+        expiresAt=expires_at,
+        actorId=actor.id,
+        reference=CreationDraftReference(
+            projectId=reference.projectId,
+            assetId=reference.assetId,
+            canonicalVideoId=reference.videoId,
+        )
+        if reference
+        else None,
+        topic=binding.topic,
+    )
 
 
 def cancel_creation(conn: BusinessConnection, *, actor: CurrentUser, draft_id: UUID) -> None:
