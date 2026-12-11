@@ -299,13 +299,13 @@ def test_resident_m2_round_uses_normal_http_receipts_and_asset_permission(
         gate = Barrier(2, timeout=10)
         seen = Lock()
 
-        def compete(conn, *, worker_id):
+        def compete(conn, *, worker_id, **kwargs):
             with seen:
                 first_attempt = worker_id not in contenders
                 contenders.add(worker_id)
             if first_attempt:
                 gate.wait()
-            return acquire(conn, worker_id=worker_id)
+            return acquire(conn, worker_id=worker_id, **kwargs)
 
         monkeypatch.setattr(basic_worker, "acquire_task", compete)
     reply = _submit(client, actors.sub_headers, f"resident-m2-{mode}")
