@@ -592,15 +592,19 @@ def create_training_material_cover_urls(
     return {"urls": _cover_url_rows(ids, visible_only=True)}
 
 
-@router.post("/control/training-materials/cover-urls")
-def create_training_material_cover_urls_admin(
-    body: TrainingMaterialCoverUrlsRequest,
+@router.get("/control/training-materials/cover-urls")
+def list_training_material_cover_urls_admin(
     actor: AdminReader,
+    ids: str = "",
 ) -> dict[str, object]:
-    """管理端批量封面直链：不限上下架状态，供运营核对封面生成结果。"""
+    """管理端批量封面直链：不限上下架状态，供运营核对封面生成结果。
+
+    只读签发走 GET（逗号分隔 ids），与 CW-027 权限矩阵的读路由语义一致。
+    """
     del actor
-    ids = list(dict.fromkeys(body.ids))[:_COVER_BATCH_LIMIT]
-    return {"urls": _cover_url_rows(ids, visible_only=False)}
+    material_ids = [part.strip() for part in ids.split(",") if part.strip()]
+    deduped = list(dict.fromkeys(material_ids))[:_COVER_BATCH_LIMIT]
+    return {"urls": _cover_url_rows(deduped, visible_only=False)}
 
 
 # --- 管理端 -------------------------------------------------------------------

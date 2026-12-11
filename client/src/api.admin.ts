@@ -1875,25 +1875,17 @@ export async function fetchTrainingMaterialDirectLink(
 
 /** 管理端批量封面直链（30 分钟时效）：核对上传素材的自动封面生成结果。
  *
- * 只读签发不走 adminWrite 的写契约信封，但管理端 POST 仍必须显式携带
- * CSRF（历史事故：裸 POST 被 CSRF 中间件拒为「请重新登录」）。
+ * 只读签发走 GET（CW-027 权限矩阵按读路由核销），无需写契约或 CSRF。
  */
 export async function fetchTrainingMaterialCoverUrls(
   materialIds: string[],
 ): Promise<Record<string, string>> {
   if (materialIds.length === 0) return {};
-  const response = await requestControl(
-    "/api/control/training-materials/cover-urls",
-    {
-      method: "POST",
-      headers: { [CSRF_HEADER]: requireCsrfToken() },
-      body: JSON.stringify({ ids: materialIds }),
-    },
+  const query = encodeURIComponent(materialIds.join(","));
+  const result = await adminRead<{ urls?: Record<string, string> }>(
+    `/api/control/training-materials/cover-urls?ids=${query}`,
+    "获取封面地址失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "获取封面地址失败");
-  }
-  const result = (await response.json()) as { urls?: Record<string, string> };
   return result.urls ?? {};
 }
 

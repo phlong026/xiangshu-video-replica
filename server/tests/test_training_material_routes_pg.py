@@ -896,9 +896,9 @@ def test_upload_generates_cover_and_batch_signs_cover_urls(
         client.post("/api/training-materials/cover-urls", json={"ids": [video_id]}).status_code
         == 401
     )
-    admin_signed = client.post(
+    admin_signed = client.get(
         "/api/control/training-materials/cover-urls",
-        json={"ids": [video_id, image_id]},
+        params={"ids": f"{video_id},{image_id}"},
         headers=headers,
     )
     assert admin_signed.status_code == 200, admin_signed.text
