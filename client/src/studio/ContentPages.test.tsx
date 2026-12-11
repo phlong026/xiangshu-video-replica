@@ -6326,6 +6326,12 @@ describe("全自动复刻入口（M8 v1）", () => {
           "https://signed/old",
         ),
       );
+      // 浏览器原生 controls 菜单的下载项也要隐藏（服务端 purpose=download 已 422，
+      // 但界面上不该出现点了必然失败的入口）。
+      expect(dialog.querySelector("video")).toHaveAttribute(
+        "controlsList",
+        "nodownload",
+      );
       // 弹层同样不提供下载；也不应产生任何下载锚点行为。
       expect(within(dialog).queryByText("下载文件")).toBeNull();
       expect(links).toEqual([]);
