@@ -279,6 +279,24 @@ json.dump(config, sys.stdout)
 ' "${SERVICES[@]}" migrate
 }
 
+require_reviewed_diagnosis_heads() {
+  local history="$1"
+  # 单头不意味着可由旧桥恢复：诊断后继必须先冻结对应执行器及兼容桥。
+  if [[ "$EXPECTED_DB_HEAD" != "$M1_HEAD" && "$EXPECTED_DB_HEAD" != "$M2_HEAD" ]] &&
+     grep -Fwq -- "$M1_HEAD" <<< "$history"; then
+    echo "PRECHECK_FAILED: diagnosis successor requires a reviewed rollout and compatible bridge" >&2
+    return 1
+  fi
+  # 旧桥检出不含 T1200，只有原有受保护的保留库回退路线可例外。
+  if ! grep -Fwq -- "$OLD_IMAGE_DB_HEAD" <<< "$history"; then
+    if [[ "$RELEASE_SHA" != "$BRIDGE_SHA" || "$EXPECTED_DB_HEAD" != "$M1_HEAD" ||
+          "$OLD_IMAGE_DB_HEAD" != "$M2_HEAD" ]]; then
+      echo "PRECHECK_FAILED: running image database head is absent from release migration history" >&2
+      return 1
+    fi
+  fi
+}
+
 require_guarded_diagnosis_route() {
   if [[ "$EXPECTED_DB_HEAD" != "$M2_HEAD" && "$CURRENT_HEAD_BEFORE" != "$M2_HEAD" &&
         "$RELEASE_SHA" != "$BRIDGE_SHA" && -z "$RETAIN_FROM_SHA$EXECUTOR_SHA$BUSINESS_CHECK" ]]; then
@@ -682,6 +700,11 @@ HEADS_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro" --entrypoint sh "$
 HEAD_COUNT=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {count++} END {print count + 0}')
 EXPECTED_DB_HEAD=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {print $1}' | tail -n 1)
 [[ "$HEAD_COUNT" == "1" && -n "$EXPECTED_DB_HEAD" ]]
+# 从同一源码树和运行镜像读取迁移图；无法读取时保持关闭。
+HISTORY_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro" --entrypoint sh "$OLD_IMAGE" -lc \
+  'cd /source && alembic history')
+[[ -n "$HISTORY_OUTPUT" ]]
+require_reviewed_diagnosis_heads "$HISTORY_OUTPUT"
 CURRENT_HEAD_BEFORE=""
 if [[ "$EXPECTED_DB_HEAD" != "$M2_HEAD" && "$OLD_IMAGE_DB_HEAD" != "$M2_HEAD" &&
       "$RELEASE_SHA" != "$BRIDGE_SHA" && -z "$RETAIN_FROM_SHA$EXECUTOR_SHA$BUSINESS_CHECK" ]]; then
