@@ -15,8 +15,16 @@
   用直链（不递增下载计数）。写走四段契约（真实管理员会话、Idempotency-Key、
   confirm、reason），审计 ``training_material.*``。
 - **客户侧** ``/api/training-materials``：上架素材分页列表（kind/tag 筛选，
-  响应带分页前聚合的标签面）；``POST /{id}/download-url`` 签发短时效防盗链
-  直链（30 分钟）并递增下载计数。
+  响应带分页前聚合的标签面与 ``has_cover`` 封面标记）；``POST /{id}/download-url``
+  只保留 ``purpose=preview``（下载功能已对客户下线，2026-12-11 拍板：
+  素材仅在线预览，卡片底部预览/下载按钮行与预览弹窗「下载文件」入口一并移除，
+  预览统一通过点击封面打开）；``POST /cover-urls`` 为带封面的素材批量签发
+  30 分钟封面直链，供列表页直接渲染封面图。
+
+视频上传时由服务端 ffmpeg 抽帧生成封面（``training-materials/{id}/cover.jpg``），
+图片素材复用原文件做封面；生成失败降级为无封面（``has_cover=false``），前端
+回退占位图标，不阻塞上传。存量视频由 ``scripts/backfill_training_material_covers``
+回填。
 
 上传先写 COS、后写业务行。业务提交前重读 COS 配置指纹，配置已变化时拒绝
 入库并留下孤儿对象日志。幂等重放在上传前读取已完成快照，避免重复 COS PUT；
@@ -33,12 +41,14 @@ import hashlib
 import json
 import logging
 import re
+import shutil
+import subprocess
 import tempfile
 import uuid
 from collections.abc import Callable, Coroutine
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
 import psycopg
 from fastapi import (
@@ -46,12 +56,14 @@ from fastapi import (
     File,
     Form,
     Header,
+    HTTPException,
     Query,
     Request,
     Response,
     UploadFile,
 )
 from fastapi.routing import APIRoute
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from app.admin_auth_routes import (
@@ -160,6 +172,14 @@ DOWNLOAD_URL_TTL_SECONDS = 30 * 60
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 COS_PROVIDER_NAME = "cos"
 
+# 自动封面：视频上传后 ffmpeg 抽帧（先取 1 秒处帧避开黑场，短于 1 秒退回首帧），
+# 图片直接复用原文件。抽帧失败不阻塞上传，行保持无封面由前端降级占位图标。
+COVER_SUFFIX = ".jpg"
+COVER_CONTENT_TYPE = "image/jpeg"
+_COVER_MAX_DIMENSION = 1280
+_COVER_FFMPEG_TIMEOUT_SECONDS = 120
+_COVER_BATCH_LIMIT = 100
+
 _UNAVAILABLE_CODE = "TRAINING_MATERIAL_SERVICE_UNAVAILABLE"
 _UNAVAILABLE_MESSAGE = "培训素材库需要 PostgreSQL 运行时。"
 _STORAGE_UNAVAILABLE_CODE = "TRAINING_MATERIAL_STORAGE_UNAVAILABLE"
@@ -219,6 +239,68 @@ async def _stage_training_upload(file: UploadFile, suffix: str) -> tuple[Path, s
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def extract_video_cover(source: Path, target: Path) -> bool:
+    """ffmpeg 从视频抽一帧写入 ``target``（JPEG）；成功返回 True。
+
+    「尽力而为」语义：ffmpeg 不存在、抽帧超时、输出为空一律返回 False，
+    调用方保持无封面降级，上传主流程不受影响。抽帧在线程池中执行，
+    不阻塞事件循环。
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return False
+    # scale 只在超宽高清时降采样，短边自动按比例；-q:v 3 视觉无损级 JPEG。
+    scale_filter = f"scale='min({_COVER_MAX_DIMENSION},iw)':-2"
+    attempts: list[list[str]] = [
+        # 先取 1 秒处帧（常见片头黑场/标题卡之后），视频过短时退回首帧。
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            "1",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-vf",
+            scale_filter,
+            "-q:v",
+            "3",
+            str(target),
+        ],
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            "-vf",
+            scale_filter,
+            "-q:v",
+            "3",
+            str(target),
+        ],
+    ]
+    for command in attempts:
+        try:
+            completed = subprocess.run(  # noqa: S603 - 固定参数白名单，无用户可控 shell
+                command,
+                capture_output=True,
+                timeout=_COVER_FFMPEG_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if completed.returncode == 0 and target.exists() and target.stat().st_size > 0:
+            return True
+    return False
 
 
 def get_training_material_cos_storage(storage_uri: str | None = None) -> tuple[StorageAdapter, str]:
@@ -339,6 +421,8 @@ def _material_row(row: Any) -> dict[str, object]:
         "created_by": str(row["created_by"] or "") if "created_by" in row.keys() else "",
         "created_at": _ts(row["created_at"]),
         "updated_at": _ts(row["updated_at"]),
+        # 迁移前的旧库没有 cover_uri 列（滚动更新窗口），缺列按无封面降级。
+        "has_cover": (bool(row["cover_uri"]) if "cover_uri" in row.keys() else False),
     }
 
 
@@ -417,14 +501,22 @@ def create_training_material_download_url(
     material_id: str,
     conn: Database,
     actor: AuthenticatedUser,
-    purpose: Literal["download", "preview"] = "download",
+    purpose: str = "preview",
 ) -> dict[str, object]:
-    """签发短时效防盗链直链（30 分钟）；仅统计成功签发的下载链接。
+    """签发短时效防盗链直链（30 分钟）；仅保留预览用途。
 
-    直链为「持有即访问」的公开 URL——过期自动失效；界面在媒体 error 时
-    重签一次（方案 §5.2）。签发需登录会话。
+    下载功能已对客户下线（2026-12-11 拍板）：``purpose=download`` 显式拒绝，
+    旧版桌面端点「下载」会得到明确的业务错误而非静默失败；``download_count``
+    停止递增，字段保留仅供管理端查看历史。直链为「持有即访问」的公开 URL——
+    过期自动失效；界面在媒体 error 时重签一次（方案 §5.2）。签发需登录会话。
     """
     del conn, actor  # 鉴权由依赖完成
+    if purpose != "preview":
+        raise _http(
+            422,
+            "TRAINING_MATERIAL_PURPOSE_UNSUPPORTED",
+            "下载功能已下线，素材仅支持在线预览。",
+        )
     try:
         with pg_transaction() as pg:
             business = BusinessConnection.postgres(pg)
@@ -439,21 +531,80 @@ def create_training_material_download_url(
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
     url, expire = _cos_download_link(str(row["storage_uri"]))
-    if purpose == "download":
-        with pg_transaction() as pg:
-            updated = (
-                BusinessConnection.postgres(pg)
-                .execute(
-                    "UPDATE training_materials SET download_count = download_count + 1 "
-                    "WHERE id = %s AND deleted_at IS NULL AND visible = 1 "
-                    "AND storage_uri IS NOT NULL RETURNING id",
-                    (material_id,),
-                )
-                .fetchone()
-            )
-            if updated is None:
-                raise _http(404, "TRAINING_MATERIAL_NOT_FOUND", "素材不存在或已下架。")
     return {"url": url, "expires_at": str(expire)}
+
+
+class TrainingMaterialCoverUrlsRequest(BaseModel):
+    """批量封面签发的请求体；只读签发，不走管理写契约。"""
+
+    ids: list[str] = []
+
+
+def _cover_url_rows(material_ids: list[str], visible_only: bool) -> dict[str, str]:
+    """对带封面的素材批量签发 30 分钟直链；缺失/无封面的 id 静默跳过。
+
+    客户列表按本页 has_cover 项整页请求，一次签名往返即可渲染整页封面；
+    单条封面对象缺失只跳过该条，存储通道不可用仍整批失败。
+    """
+    if not material_ids:
+        return {}
+    clauses = ["deleted_at IS NULL", "cover_uri IS NOT NULL"]
+    if visible_only:
+        clauses.append("visible = 1")
+    placeholders = ", ".join(["%s"] * len(material_ids))
+    try:
+        with pg_transaction() as pg:
+            business = BusinessConnection.postgres(pg)
+            rows = business.execute(
+                f"SELECT id, cover_uri FROM training_materials "  # noqa: S608
+                f"WHERE {' AND '.join(clauses)} AND id IN ({placeholders})",
+                tuple(material_ids),
+            ).fetchall()
+    except (RuntimeError, MissingDatabaseConfigError) as exc:
+        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    urls: dict[str, str] = {}
+    for row in rows:
+        try:
+            url, _expire = _cos_download_link(str(row["cover_uri"]))
+        except HTTPException as exc:
+            detail: dict[str, object] = exc.detail if isinstance(exc.detail, dict) else {}
+            if detail.get("code") == "TRAINING_MATERIAL_REMOTE_MISSING":
+                # 封面对象已不存在：跳过该条，其余照常签发。
+                logger.warning(
+                    "training material cover object missing; skipped material_id=%s",
+                    row["id"],
+                )
+                continue
+            raise
+        urls[str(row["id"])] = url
+    return urls
+
+
+@router.post("/training-materials/cover-urls")
+def create_training_material_cover_urls(
+    body: TrainingMaterialCoverUrlsRequest,
+    conn: Database,
+    actor: AuthenticatedUser,
+) -> dict[str, object]:
+    """客户侧批量封面直链：仅上架素材；需登录会话。"""
+    del conn, actor  # 鉴权由依赖完成
+    ids = list(dict.fromkeys(body.ids))[:_COVER_BATCH_LIMIT]
+    return {"urls": _cover_url_rows(ids, visible_only=True)}
+
+
+@router.get("/control/training-materials/cover-urls")
+def list_training_material_cover_urls_admin(
+    actor: AdminReader,
+    ids: str = "",
+) -> dict[str, object]:
+    """管理端批量封面直链：不限上下架状态，供运营核对封面生成结果。
+
+    只读签发走 GET（逗号分隔 ids），与 CW-027 权限矩阵的读路由语义一致。
+    """
+    del actor
+    material_ids = [part.strip() for part in ids.split(",") if part.strip()]
+    deduped = list(dict.fromkeys(material_ids))[:_COVER_BATCH_LIMIT]
+    return {"urls": _cover_url_rows(deduped, visible_only=False)}
 
 
 # --- 管理端 -------------------------------------------------------------------
@@ -669,6 +820,39 @@ async def create_training_material(
                 503, "TRAINING_MATERIAL_STORAGE_FAILED", "素材上传通道暂不可用，请稍后重试。"
             ) from exc
 
+        # 自动封面（2026-12-11）：视频抽帧、图片复用原对象；失败保持无封面降级，
+        # 上传不因此失败。封面键与主文件同样稳定，幂等重放/并发重试覆盖同一对象。
+        cover_uri: str | None = None
+        if kind == "image":
+            cover_uri = uploaded.uri
+        elif kind == "video":
+            cover_object_key = f"training-materials/{material_id}/cover{COVER_SUFFIX}"
+            with tempfile.TemporaryDirectory(prefix="training-cover-") as cover_dir:
+                cover_tmp = Path(cover_dir) / f"cover{COVER_SUFFIX}"
+                if await run_in_threadpool(extract_video_cover, tmp_path, cover_tmp):
+                    try:
+                        cover_upload = await run_in_threadpool(
+                            storage.put_file,
+                            cover_object_key,
+                            cover_tmp,
+                            content_type=COVER_CONTENT_TYPE,
+                        )
+                        cover_uri = cover_upload.uri
+                    except RuntimeError as exc:
+                        logger.warning(
+                            "training material cover upload failed; "
+                            "kept without cover bucket=%s key=%s error=%s",
+                            uploaded.bucket,
+                            cover_object_key,
+                            exc,
+                        )
+                else:
+                    logger.warning(
+                        "training material cover extraction failed; "
+                        "kept without cover material_id=%s",
+                        material_id,
+                    )
+
         def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
             # FOR SHARE 与设置保存的 UPDATE 行锁互斥，版本复核和素材入库处于
             # 同一短事务，配置不会在复核通过后、提交前切换桶或密钥。
@@ -686,9 +870,9 @@ async def create_training_material(
                 )
             conn.execute(
                 "INSERT INTO training_materials (id, title, description, kind, object_key, "
-                "storage_uri, remote_file_id, content_type, file_suffix, size_bytes, sha256, tags, "
-                "sort_order, visible, created_by_user_id) "
-                "VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)",
+                "storage_uri, cover_uri, remote_file_id, content_type, file_suffix, size_bytes, "
+                "sha256, tags, sort_order, visible, created_by_user_id) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,%s,%s::jsonb,%s,%s,%s)",
                 (
                     material_id,
                     clean_title,
@@ -696,6 +880,7 @@ async def create_training_material(
                     kind,
                     object_key,
                     uploaded.uri,
+                    cover_uri,
                     content_type,
                     normalized_suffix,
                     total,
@@ -723,6 +908,7 @@ async def create_training_material(
                             "sha256": sha256,
                             "object_bucket": uploaded.bucket,
                             "object_key": uploaded.key,
+                            "cover_generated": cover_uri is not None,
                             "reason": reason.strip(),
                             "request_id": request_id,
                         },
