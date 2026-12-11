@@ -8075,6 +8075,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/account-diagnosis/v2/task-lookup": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Lookup Account Diagnosis V2 Task */
+    get: operations["lookup_account_diagnosis_v2_task_api_account_diagnosis_v2_task_lookup_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/account-diagnosis/v2/tasks/{task_id}": {
     parameters: {
       query?: never;
@@ -13145,6 +13162,26 @@ export interface components {
       recordedAt: string;
       /** Findings */
       findings?: components["schemas"]["DiagnosisFinding"][];
+    };
+    /** DiagnosisTaskLookupResponse */
+    DiagnosisTaskLookupResponse: {
+      /** Taskid */
+      taskId: string;
+      /** Reportid */
+      reportId: string;
+      /** Reportavailable */
+      reportAvailable: boolean;
+      /**
+       * Status
+       * @enum {string}
+       */
+      status:
+        | "QUEUED"
+        | "RUNNING"
+        | "SUCCEEDED"
+        | "PARTIAL"
+        | "FAILED"
+        | "CANCELED";
     };
     /** DiagnosisTaskRequest */
     DiagnosisTaskRequest: {
@@ -35751,6 +35788,90 @@ export interface operations {
         };
       };
       /** @description V2 已关闭、报价未配置、会话服务或服务入口暂不可用。 */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+    };
+  };
+  lookup_account_diagnosis_v2_task_api_account_diagnosis_v2_task_lookup_get: {
+    parameters: {
+      query?: never;
+      header: {
+        "Idempotency-Key": string;
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisTaskLookupResponse"];
+        };
+      };
+      /** @description 会话缺失、无效或已失效。 */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 业务权限不足或请求未通过服务入口限制。 */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisBusinessErrorResponse"]
+            | components["schemas"]["DiagnosisErrorDetail"];
+        };
+      };
+      /** @description 任务不存在或不在访问范围（ACCOUNT_DIAGNOSIS_TASK_NOT_FOUND）。 */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 请求头缺失、格式无效或请求标识为空。 */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json":
+            | components["schemas"]["DiagnosisValidationErrorResponse"]
+            | components["schemas"]["DiagnosisBusinessErrorResponse"];
+        };
+      };
+      /** @description 服务内部错误。 */
+      500: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "text/plain": string;
+        };
+      };
+      /** @description 数据库、会话服务或服务入口暂不可用。 */
       503: {
         headers: {
           [name: string]: unknown;
