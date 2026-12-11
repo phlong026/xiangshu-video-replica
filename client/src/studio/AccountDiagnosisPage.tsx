@@ -276,13 +276,19 @@ function EvidenceView({
   snapshotVersion,
   evidenceId,
   hasPng,
+  generation,
   onRevoked,
 }: {
   reportId: string;
   snapshotVersion: number;
   evidenceId: string;
   hasPng: boolean;
-  onRevoked: () => void;
+  generation: number;
+  onRevoked: (
+    reportId: string,
+    snapshotVersion: number,
+    generation: number,
+  ) => void;
 }) {
   const [evidence, setEvidence] = useState<AccountDiagnosisV2Evidence | null>(
     null,
@@ -326,8 +332,13 @@ function EvidenceView({
       } catch (cause) {
         if (active) {
           const status = (cause as { status?: number })?.status;
-          if (status === 401 || status === 403) {
-            onRevoked();
+          if (
+            status === 401 ||
+            status === 403 ||
+            (status === 404 &&
+              errorCode(cause) === "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND")
+          ) {
+            onRevoked(reportId, snapshotVersion, generation);
             return;
           }
           setEvidence(null);
@@ -341,7 +352,7 @@ function EvidenceView({
       controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [reportId, snapshotVersion, evidenceId, hasPng, onRevoked]);
+  }, [reportId, snapshotVersion, evidenceId, hasPng, generation, onRevoked]);
   return (
     <div>
       {error ? <p role="alert">{error}</p> : null}
@@ -428,6 +439,8 @@ function AccountDiagnosisContent({
   );
   const [reportRevision, setReportRevision] = useState(0);
   const reportGeneration = useRef(0);
+  const currentReport = useRef(v2Report);
+  currentReport.current = v2Report;
   const [preparing, setPreparing] = useState(false);
   const [recovery, setRecovery] = useState<Recovery | null>(() =>
     canRecover ? readRecovery(storageKey) : null,
@@ -459,6 +472,20 @@ function AccountDiagnosisContent({
     setRecoveryBlocked(true);
     setError("当前账号无权查看该报告或报告已变更。");
   }, []);
+  const revokeEvidenceReport = useCallback(
+    (reportId: string, snapshotVersion: number, generation: number) => {
+      const report = currentReport.current;
+      if (
+        !mounted.current ||
+        generation !== reportGeneration.current ||
+        report?.reportId !== reportId ||
+        report.snapshotVersion !== snapshotVersion
+      )
+        return;
+      clearRevokedReport();
+    },
+    [clearRevokedReport],
+  );
 
   const refreshAvailability = useCallback(async () => {
     try {
@@ -951,7 +978,8 @@ function AccountDiagnosisContent({
                       snapshotVersion={v2Report.snapshotVersion}
                       evidenceId={item.evidenceId}
                       hasPng={Boolean(item.peerProvenance?.hasSnapshotPng)}
-                      onRevoked={clearRevokedReport}
+                      generation={reportGeneration.current}
+                      onRevoked={revokeEvidenceReport}
                     />
                   ) : null}
                 </div>

@@ -74,10 +74,12 @@ const report = {
 };
 const deferred = <T,>() => {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 };
 function record(extra: object = {}) {
   return JSON.stringify({
@@ -442,7 +444,10 @@ describe("V2 恢复与证据", () => {
       record({ taskId: "task-a", reportId: "report-a" }),
     );
     mocks.evidence.mockRejectedValue(
-      Object.assign(new Error("证据不存在"), { status: 404 }),
+      Object.assign(new Error("证据不存在"), {
+        status: 404,
+        code: "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+      }),
     );
     render(<AccountDiagnosisPage />);
     await screen.findByText("合成账号");
@@ -486,7 +491,10 @@ describe("V2 恢复与证据", () => {
     mocks.png
       .mockResolvedValueOnce(new Blob(["synthetic"]))
       .mockRejectedValueOnce(
-        Object.assign(new Error("原帧不存在"), { status: 404 }),
+        Object.assign(new Error("原帧不存在"), {
+          status: 404,
+          code: "ACCOUNT_DIAGNOSIS_EVIDENCE_NOT_FOUND",
+        }),
       );
     const revoke = vi.fn();
     vi.stubGlobal(
@@ -510,6 +518,162 @@ describe("V2 恢复与证据", () => {
     expect(revoke).toHaveBeenCalledWith("blob:shown");
     expect(screen.getByText("合成账号")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "新建诊断" })).toBeEnabled();
+  });
+
+  it("证据 JSON 的报告级 404 清除当前报告并保留恢复身份", async () => {
+    localStorage.setItem(
+      storageKey,
+      record({ taskId: "task-a", reportId: "report-a" }),
+    );
+    mocks.evidence.mockRejectedValue(
+      Object.assign(new Error("报告不可用"), {
+        status: 404,
+        code: "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+      }),
+    );
+    render(<AccountDiagnosisPage />);
+    await screen.findByText("合成账号");
+    fireEvent.click(
+      screen.getByRole("button", { name: "查看证据 evidence-a" }),
+    );
+    await screen.findByText("当前账号无权查看该报告或报告已变更。");
+    expect(screen.queryByText("合成账号")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "重新核对诊断" }),
+    ).toBeInTheDocument();
+    expect(JSON.parse(localStorage.getItem(storageKey) ?? "{}").taskId).toBe(
+      "task-a",
+    );
+  });
+
+  it("证据 PNG 的报告级 404 清除当前报告和证据", async () => {
+    localStorage.setItem(
+      storageKey,
+      record({ taskId: "task-a", reportId: "report-a" }),
+    );
+    mocks.evidence.mockResolvedValue({
+      reportId: "report-a",
+      snapshotVersion: 7,
+      evidence: {
+        evidenceId: "evidence-a",
+        status: "available",
+        coveredFields: [],
+        peerProvenance: { hasSnapshotPng: true },
+      },
+    });
+    mocks.png.mockRejectedValue(
+      Object.assign(new Error("报告不可用"), {
+        status: 404,
+        code: "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+      }),
+    );
+    render(<AccountDiagnosisPage />);
+    await screen.findByText("合成账号");
+    fireEvent.click(
+      screen.getByRole("button", { name: "查看证据 evidence-a" }),
+    );
+    await screen.findByText("当前账号无权查看该报告或报告已变更。");
+    expect(screen.queryByText("合成账号")).not.toBeInTheDocument();
+    expect(screen.queryByAltText("证据原帧")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "重新核对诊断" }),
+    ).toBeInTheDocument();
+  });
+
+  it("旧报告的证据 JSON 报告级 404 迟到不能清除另一份报告", async () => {
+    localStorage.setItem(
+      storageKey,
+      record({ taskId: "task-a", reportId: "report-a" }),
+    );
+    const late = deferred<never>();
+    mocks.evidence.mockReturnValue(late.promise);
+    render(<AccountDiagnosisPage />);
+    await screen.findByText("合成账号");
+    fireEvent.click(
+      screen.getByRole("button", { name: "查看证据 evidence-a" }),
+    );
+    await waitFor(() => expect(mocks.evidence).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "新建诊断" }));
+    mocks.submit.mockResolvedValue({
+      ...task,
+      taskId: "task-b",
+      reportId: "report-b",
+    });
+    mocks.report.mockResolvedValue({
+      ...report,
+      reportId: "report-b",
+      report: { ...report.report, account: { nickname: "新报告" } },
+    });
+    await enter();
+    await screen.findByText("新报告");
+    await act(async () => {
+      late.reject(
+        Object.assign(new Error("报告不可用"), {
+          status: 404,
+          code: "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+        }),
+      );
+    });
+    expect(screen.getByText("新报告")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "重新核对诊断" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("旧快照的 PNG 报告级 404 迟到不能清除同报告新快照", async () => {
+    localStorage.setItem(
+      storageKey,
+      record({ taskId: "task-a", reportId: "report-a" }),
+    );
+    mocks.evidence.mockImplementation(async (_report, _id, version) => ({
+      reportId: "report-a",
+      snapshotVersion: version,
+      evidence: {
+        evidenceId: "evidence-a",
+        status: "available",
+        coveredFields: [],
+        peerProvenance: { hasSnapshotPng: true },
+      },
+    }));
+    const late = deferred<Blob>();
+    mocks.png
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(new Blob(["new"]));
+    vi.stubGlobal(
+      "URL",
+      Object.assign(URL, {
+        createObjectURL: vi.fn(() => "blob:new"),
+        revokeObjectURL: vi.fn(),
+      }),
+    );
+    render(<AccountDiagnosisPage />);
+    await screen.findByText("合成账号");
+    fireEvent.click(
+      screen.getByRole("button", { name: "查看证据 evidence-a" }),
+    );
+    await waitFor(() => expect(mocks.png).toHaveBeenCalledTimes(1));
+    mocks.report.mockResolvedValue({ ...report, snapshotVersion: 8 });
+    fireEvent.click(screen.getByRole("button", { name: "重新核对报告" }));
+    await screen.findByText("合成账号");
+    fireEvent.click(
+      screen.getByRole("button", { name: "查看证据 evidence-a" }),
+    );
+    await screen.findByAltText("证据原帧");
+    await act(async () => {
+      late.reject(
+        Object.assign(new Error("报告不可用"), {
+          status: 404,
+          code: "ACCOUNT_DIAGNOSIS_REPORT_NOT_FOUND",
+        }),
+      );
+    });
+    expect(screen.getByText("合成账号")).toBeInTheDocument();
+    expect(screen.getByAltText("证据原帧")).toBeInTheDocument();
+    expect(mocks.png.mock.calls[1].slice(0, 3)).toEqual([
+      "report-a",
+      "evidence-a",
+      8,
+    ]);
   });
 
   it("V2 关闭时保留 V1 默认入口", async () => {
