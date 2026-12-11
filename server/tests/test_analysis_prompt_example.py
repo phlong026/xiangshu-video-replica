@@ -100,4 +100,3 @@ def test_all_analysis_prompts_require_locatable_opening_subject() -> None:
     for name, text in sources.items():
         assert "第一镜头" in text, f"{name} 未强调第一镜头"
         assert "身穿" in text or "左侧" in text, f"{name} 未要求位置/穿着定位线索"
-
