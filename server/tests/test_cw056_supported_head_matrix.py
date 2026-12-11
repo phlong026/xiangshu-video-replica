@@ -1005,7 +1005,19 @@ def test_migration_chain_has_single_head_with_registered_merge() -> None:
         for rev in revisions
         if isinstance(rev.down_revision, tuple)
     ]
-    assert branch_points == [
+    assert len(branch_points) == 7, f"unexpected migration merges: {branch_points}"
+    assert set(branch_points) == {
+        (
+            "20261211T1200_r07_cover_merge",
+            ("20261208T1300_diagnosis_peer_bindings", "20261211T1100_m2_cover_merge"),
+        ),
+        (
+            "20261211T1100_m2_cover_merge",
+            (
+                "20261208T1200_diagnosis_profile_corrections",
+                "20261211T1000_training_material_cover",
+            ),
+        ),
         (
             "20261112T1200_merge_training_pan123_pipeline",
             (
@@ -1035,7 +1047,7 @@ def test_migration_chain_has_single_head_with_registered_merge() -> None:
             "20260914T0000_local_joint_merge",
             ("20260913T1600_shared_viral_media", "20260913T1825_h3_account_pool"),
         ),
-    ], f"unregistered migration merge: {branch_points}"
+    }, f"unregistered migration merge: {branch_points}"
 
     roots = [rev.revision for rev in revisions if rev.down_revision is None]
     assert len(roots) == 1, f"expected exactly one base revision, got {roots}"

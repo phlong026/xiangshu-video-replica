@@ -107,9 +107,14 @@ def test_structured_migration_graph_preserves_reviewed_routes() -> None:
         guard.check_graphs(graph, m2, graph["head"], guard.M2, "combined")
     with pytest.raises(ValueError, match="兼容桥"):
         guard.check_graphs(m1, graph, guard.M1, graph["head"], guard.BRIDGE)
+    assert graph["head"] == "20261211T1200_r07_cover_merge"
     assert set(graph["parents"][graph["head"]]) == {
         "20261208T1300_diagnosis_peer_bindings",
         "20261211T1100_m2_cover_merge",
+    }
+    assert set(graph["parents"]["20261211T1100_m2_cover_merge"]) == {
+        "20261208T1200_diagnosis_profile_corrections",
+        "20261211T1000_training_material_cover",
     }
     assert guard.M2 in guard.ancestors(graph, graph["head"])
     assert guard.M1 in guard.ancestors(graph, graph["head"])

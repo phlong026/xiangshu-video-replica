@@ -36,14 +36,13 @@ from app.first_frames import (
 )
 from app.image_tasks import (
     enqueue_first_frame_task,
-    latest_image_task,
     load_image_task,
     require_first_frame_task_access,
 )
 from app.media_routes import get_media_storage
 from app.permissions import remap_security_denial, require_project_access
 from app.settings import SettingsRepository, SettingsUnavailableError
-from app.source_frames import project_source_selection_ids
+from app.source_frames import latest_version, project_source_selection_ids
 from app.storage import StorageAdapter
 
 router = APIRouter(prefix="/api", tags=["first-frames"])
@@ -439,23 +438,36 @@ def read_latest_first_frame_task(
         ).fetchone()
         return None if row is None else first_frame_task_response(row)
     source_ids = project_source_selection_ids(conn, project_id)
-    if source_ids is not None:
-        row = conn.execute(
-            """
-            SELECT * FROM first_frame_tasks WHERE project_id = %s
-              AND request_json::jsonb ->> 'source_frame_selection_version_id' = ANY(%s)
-            ORDER BY CASE WHEN status IN ('PENDING','RUNNING') THEN 0 ELSE 1 END,
-                     created_at DESC, id DESC LIMIT 1
-            """,
-            (project_id, source_ids),
-        ).fetchone()
-        return None if row is None else first_frame_task_response(row)
-    row = latest_image_task(
-        conn,
-        table="first_frame_tasks",
-        owner_column="project_id",
-        owner_id=project_id,
-    )
+    analysis = latest_version(conn, project_id, "analysis")
+    if source_ids == []:
+        return None
+    row = conn.execute(
+        """
+        SELECT task.* FROM first_frame_tasks task
+        LEFT JOIN versions candidates ON candidates.project_id = task.project_id
+          AND candidates.id = task.result_version_id AND candidates.kind = 'first_frame_candidates'
+        WHERE task.project_id = %s
+          AND task.request_json::jsonb ->> 'analysis_id' IS NULL
+          AND (%s::text[] IS NULL OR
+               task.request_json::jsonb ->> 'source_frame_selection_version_id' = ANY(%s))
+          AND COALESCE(task.request_json::jsonb ->> 'source_analysis_version_id',
+              candidates.payload_json::jsonb -> 'project_appearance'
+                  ->> 'source_analysis_version_id') IS NOT DISTINCT FROM %s
+          AND (task.request_json::jsonb ->> 'source_analysis_version_id' IS NOT NULL OR
+              candidates.payload_json::jsonb ->> 'source_frame_selection_version_id' =
+              task.request_json::jsonb ->> 'source_frame_selection_version_id' OR
+              (%s::text IS NULL AND task.result_version_id IS NULL))
+        ORDER BY CASE WHEN task.status IN ('PENDING','RUNNING') THEN 0 ELSE 1 END,
+                 task.created_at DESC, task.id DESC LIMIT 1
+        """,
+        (
+            project_id,
+            source_ids,
+            source_ids,
+            str(analysis["id"]) if analysis else None,
+            str(analysis["id"]) if analysis else None,
+        ),
+    ).fetchone()
     return None if row is None else first_frame_task_response(row)
 
 
