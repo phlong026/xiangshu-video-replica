@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from contextlib import contextmanager
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
@@ -205,7 +205,7 @@ class DiagnosisTaskLookupResponse(DiagnosisModel):
 
 
 class _NoStoreLookupRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         original = super().get_route_handler()
 
         async def no_store(request: Request) -> Response:

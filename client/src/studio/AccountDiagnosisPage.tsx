@@ -4,14 +4,13 @@ import {
   type AccountDiagnosisDimension,
   type AccountDiagnosisHistoryItem,
   type AccountDiagnosisResult,
-  type AccountDiagnosisV2Quote,
   type AccountDiagnosisV2Evidence,
+  type AccountDiagnosisV2Quote,
   type AccountDiagnosisV2Report,
   type AccountDiagnosisV2Task,
   CUSTOMER_SESSION_EXPIRED_EVENT,
   CUSTOMER_SESSION_REPLACED_EVENT,
   CUSTOMER_SESSION_REVOKED_EVENT,
-  SESSION_EXPIRED_EVENT,
   cancelDiagnosisCreationDraft,
   confirmDiagnosisTopic,
   createAccountDiagnosis,
@@ -25,6 +24,7 @@ import {
   listAccountDiagnoses,
   lookupAccountDiagnosisV2Task,
   prepareDiagnosisCreationDraft,
+  SESSION_EXPIRED_EVENT,
 } from "../api";
 import { CustomerRechargeDialog } from "../customer/CustomerRechargeDialog";
 import { useStudio } from "./context";
@@ -362,6 +362,9 @@ export function AccountDiagnosisPage() {
   const [sessionEnded, setSessionEnded] = useState(false);
   const [recheck, setRecheck] = useState(0);
   useEffect(() => {
+    // 账号切换时重置失效状态，并重新绑定本次会话监听。
+    void user?.id;
+    void user?.role;
     setSessionEnded(false);
     const end = () => setSessionEnded(true);
     const events = [
@@ -435,11 +438,14 @@ function AccountDiagnosisContent({
   );
   const [recoveryBlocked, setRecoveryBlocked] = useState(false);
   const [selectedEvidence, setSelectedEvidence] = useState<string | null>(null);
-  const saveRecovery = (next: Recovery) => {
-    localStorage.setItem(storageKey, JSON.stringify(next));
-    recoveryRef.current = next;
-    setRecovery(next);
-  };
+  const saveRecovery = useCallback(
+    (next: Recovery) => {
+      localStorage.setItem(storageKey, JSON.stringify(next));
+      recoveryRef.current = next;
+      setRecovery(next);
+    },
+    [storageKey],
+  );
   const [history, setHistory] = useState<AccountDiagnosisHistoryItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -522,9 +528,10 @@ function AccountDiagnosisContent({
       }
     })();
     return () => controller.abort();
-  }, [canRecover]);
+  }, [canRecover, saveRecovery]);
 
   useEffect(() => {
+    void reportRevision;
     if (!task) return;
     let active = true;
     const generation = reportGeneration.current;

@@ -49,6 +49,7 @@ vi.mock("../api", () => ({
   confirmDiagnosisTopic: vi.fn(),
   prepareDiagnosisCreationDraft: vi.fn(),
 }));
+
 import { AccountDiagnosisPage } from "./AccountDiagnosisPage";
 
 const storageKey = "account-diagnosis-v2:synthetic-user-a:customer:false:false";
@@ -107,7 +108,7 @@ describe("V2 恢复与证据", () => {
       mocks.evidence,
       mocks.png,
     ])
-      fn.reset();
+      fn.mockReset();
     mocks.quote.mockResolvedValue({
       version: 2,
       quote: { enabled: true, freeQuota: true, member: true, priceCredits: 0 },
