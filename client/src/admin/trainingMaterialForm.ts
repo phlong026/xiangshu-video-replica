@@ -1,8 +1,8 @@
-/** 表单输入的标签串 → 数组：逗号/顿号/换行分隔，strip、去空、保序去重。 */
+/** 表单输入的标签串 → 数组：逗号/顿号/换行分隔，去除全部空白、去空、保序去重。 */
 export function parseTagInput(raw: string): string[] {
   const seen: string[] = [];
   for (const piece of raw.split(/[,，、\n]/)) {
-    const tag = piece.trim().replace(/\s+/g, " ");
+    const tag = piece.trim().replace(/\s+/g, "");
     if (tag && !seen.includes(tag)) seen.push(tag);
   }
   return seen;
