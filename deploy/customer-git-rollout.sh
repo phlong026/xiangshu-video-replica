@@ -77,6 +77,8 @@ M1_HEAD="20261208T1100_account_diagnosis_jobs"
 M2_HEAD="20261208T1200_diagnosis_profile_corrections"
 M1_SHA="ddfdc748feca12c4fceac0676f2b180a43037345"
 BRIDGE_SHA="01440b81a30534985f2f8b59a887d355dde03932"
+# 图校验代码与执行器一起冻结，避免单独替换图读取或策略。
+GRAPH_PROGRAM_SHA256="9f7197de9ad1fa5bc8569dd0d920d0192e5670c48eda47f8c8392dbc70c9f7f5"
 GUARDED_DIAGNOSIS=0
 GUARDED_MUTATION=0
 FROZEN_COMPOSE=""
@@ -277,24 +279,6 @@ for name, service in config["services"].items():
 
 json.dump(config, sys.stdout)
 ' "${SERVICES[@]}" migrate
-}
-
-require_reviewed_diagnosis_heads() {
-  local history="$1"
-  # 单头不意味着可由旧桥恢复：诊断后继必须先冻结对应执行器及兼容桥。
-  if [[ "$EXPECTED_DB_HEAD" != "$M1_HEAD" && "$EXPECTED_DB_HEAD" != "$M2_HEAD" ]] &&
-     grep -Fwq -- "$M1_HEAD" <<< "$history"; then
-    echo "PRECHECK_FAILED: diagnosis successor requires a reviewed rollout and compatible bridge" >&2
-    return 1
-  fi
-  # 旧桥检出不含 T1200，只有原有受保护的保留库回退路线可例外。
-  if ! grep -Fwq -- "$OLD_IMAGE_DB_HEAD" <<< "$history"; then
-    if [[ "$RELEASE_SHA" != "$BRIDGE_SHA" || "$EXPECTED_DB_HEAD" != "$M1_HEAD" ||
-          "$OLD_IMAGE_DB_HEAD" != "$M2_HEAD" ]]; then
-      echo "PRECHECK_FAILED: running image database head is absent from release migration history" >&2
-      return 1
-    fi
-  fi
 }
 
 require_guarded_diagnosis_route() {
@@ -695,16 +679,20 @@ for dependency_file in server/pyproject.toml server/uv.lock; do
     exit 1
   }
 done
-HEADS_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro" --entrypoint sh "$OLD_IMAGE" -lc \
-  'cd /source && alembic heads')
-HEAD_COUNT=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {count++} END {print count + 0}')
-EXPECTED_DB_HEAD=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {print $1}' | tail -n 1)
-[[ "$HEAD_COUNT" == "1" && -n "$EXPECTED_DB_HEAD" ]]
-# 从同一源码树和运行镜像读取迁移图；无法读取时保持关闭。
-HISTORY_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro" --entrypoint sh "$OLD_IMAGE" -lc \
-  'cd /source && alembic history')
-[[ -n "$HISTORY_OUTPUT" ]]
-require_reviewed_diagnosis_heads "$HISTORY_OUTPUT"
+# 在实际运行镜像内分别加载目标源码和镜像自带的完整迁移图。
+[[ "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
+  "$SCRIPT_DIR/diagnosis_migration_graph.py")" == "$GRAPH_PROGRAM_SHA256" ]]
+TARGET_GRAPH=$(docker run --rm -v "$SOURCE/server:/source:ro" \
+  -v "$SCRIPT_DIR/diagnosis_migration_graph.py:/guard.py:ro" --entrypoint python "$OLD_IMAGE" \
+  /guard.py graph /source)
+RUNNING_GRAPH=$(docker run --rm -v "$SCRIPT_DIR/diagnosis_migration_graph.py:/guard.py:ro" \
+  --entrypoint python "$OLD_IMAGE" /guard.py graph /opt/video-replica/server)
+EXPECTED_DB_HEAD=$(printf '%s\n' "$TARGET_GRAPH" | python3 -c \
+  'import json, sys; print(json.load(sys.stdin)["head"])')
+[[ -n "$EXPECTED_DB_HEAD" ]]
+printf '%s\n%s\n' "$TARGET_GRAPH" "$RUNNING_GRAPH" | \
+  python3 "$SCRIPT_DIR/diagnosis_migration_graph.py" check \
+    "$EXPECTED_DB_HEAD" "$OLD_IMAGE_DB_HEAD" "$RELEASE_SHA"
 CURRENT_HEAD_BEFORE=""
 if [[ "$EXPECTED_DB_HEAD" != "$M2_HEAD" && "$OLD_IMAGE_DB_HEAD" != "$M2_HEAD" &&
       "$RELEASE_SHA" != "$BRIDGE_SHA" && -z "$RETAIN_FROM_SHA$EXECUTOR_SHA$BUSINESS_CHECK" ]]; then
@@ -825,10 +813,10 @@ docker build \
   --label "video-replica.database-head=$EXPECTED_DB_HEAD" \
   -t "$NEW_IMAGE" \
   "$BUILD_CTX"
-HEADS_OUTPUT=$(docker run --rm --entrypoint sh "$NEW_IMAGE" -lc 'cd /opt/video-replica/server && alembic heads')
-HEAD_COUNT=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {count++} END {print count + 0}')
-IMAGE_DB_HEAD=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {print $1}' | tail -n 1)
-[[ "$HEAD_COUNT" == "1" && "$IMAGE_DB_HEAD" == "$EXPECTED_DB_HEAD" ]]
+IMAGE_GRAPH=$(docker run --rm -v "$SCRIPT_DIR/diagnosis_migration_graph.py:/guard.py:ro" \
+  --entrypoint python "$NEW_IMAGE" /guard.py graph /opt/video-replica/server)
+[[ "$IMAGE_GRAPH" == "$TARGET_GRAPH" ]]
+IMAGE_DB_HEAD="$EXPECTED_DB_HEAD"
 
 # 构建期间发生其他发布时，不以过期快照覆盖或回滚新的线上版本。
 verify_running_image_snapshot

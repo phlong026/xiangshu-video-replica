@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tarfile
@@ -17,6 +16,17 @@ def test_rollout_uses_installed_topology_before_fetching_new_release() -> None:
     assert 'COMPOSE="${CUSTOMER_COMPOSE:-$SCRIPT_DIR/customer/compose.yaml}"' in script
     assert 'COMPOSE_ENV="${CUSTOMER_COMPOSE_ENV:-/etc/video-replica/compose.env}"' in script
     assert "text.replace(old, new)" not in script
+
+
+def test_graph_program_is_pinned_to_the_executor() -> None:
+    import hashlib
+    import re
+
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    match = re.search(r'^GRAPH_PROGRAM_SHA256="([0-9a-f]{64})"$', script, re.MULTILINE)
+    assert match is not None
+    graph_program = (REPO_ROOT / "deploy/diagnosis_migration_graph.py").read_bytes()
+    assert hashlib.sha256(graph_program).hexdigest() == match.group(1)
 
 
 @pytest.mark.skipif(
@@ -61,91 +71,40 @@ def _rollout_function(name: str) -> str:
     return script[start : script.index("\n}\n", start) + 3]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 发布脚本验证需要 bash")
-@pytest.mark.parametrize(
-    ("target", "running", "release", "history", "accepted"),
-    [
-        ("base2", "base1", "site", "base1 -> base2 (head)", True),
-        ("m1", "m1", "site", "base -> m1 (head)", True),
-        ("m2", "m1", "m2-release", "m1 -> m2 (head)\nbase -> m1", True),
-        ("m1", "m2", "bridge", "base -> m1 (head)", True),
-        ("merge", "m2", "merged-release", "m2, cover -> merge (head)\nm1 -> m2", False),
-        ("future", "merge", "future-release", "merge -> future (head)\nm1 -> m2", False),
-        ("m1", "merge", "bridge", "base -> m1 (head)", False),
-    ],
-)
-def test_diagnosis_successor_requires_a_reviewed_compatible_bridge(
-    target: str, running: str, release: str, history: str, accepted: bool
-) -> None:
-    function = _rollout_function("require_reviewed_diagnosis_heads")
-    result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            function + '\nrequire_reviewed_diagnosis_heads "$1"',
-            "test",
-            history,
-        ],
-        env={
-            **os.environ,
-            "EXPECTED_DB_HEAD": target,
-            "OLD_IMAGE_DB_HEAD": running,
-            "RELEASE_SHA": release,
-            "M1_HEAD": "m1",
-            "M2_HEAD": "m2",
-            "BRIDGE_SHA": "bridge",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert (result.returncode == 0) is accepted
-    if not accepted:
-        assert "PRECHECK_FAILED" in result.stderr
+def test_structured_migration_graph_preserves_reviewed_routes() -> None:
+    import importlib.util
 
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX 发布脚本验证需要 bash")
-def test_actual_combined_migration_history_is_not_a_generic_release() -> None:
-    history = subprocess.run(
-        [sys.executable, "-m", "alembic", "history"],
-        cwd=REPO_ROOT / "server",
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    heads = subprocess.run(
-        [sys.executable, "-m", "alembic", "heads"],
-        cwd=REPO_ROOT / "server",
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.splitlines()
-    assert len(heads) == 1
-    target = heads[0].split()[0]
-    result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            _rollout_function("require_reviewed_diagnosis_heads")
-            + '\nrequire_reviewed_diagnosis_heads "$1"',
-            "test",
-            history,
-        ],
-        env={
-            **os.environ,
-            "EXPECTED_DB_HEAD": target,
-            "OLD_IMAGE_DB_HEAD": "20261208T1200_diagnosis_profile_corrections",
-            "RELEASE_SHA": "current-release",
-            "M1_HEAD": "20261208T1100_account_diagnosis_jobs",
-            "M2_HEAD": "20261208T1200_diagnosis_profile_corrections",
-            "BRIDGE_SHA": "reviewed-bridge",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
+    spec = importlib.util.spec_from_file_location(
+        "diagnosis_migration_graph", REPO_ROOT / "deploy/diagnosis_migration_graph.py"
     )
-    assert result.returncode != 0
-    assert "compatible bridge" in result.stderr
+    assert spec is not None and spec.loader is not None
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    graph = guard.read_graph(str(REPO_ROOT / "server"))
+
+    def at(head: str) -> dict:
+        nodes = set()
+        pending = [head]
+        while pending:
+            revision = pending.pop()
+            if revision not in nodes:
+                nodes.add(revision)
+                pending.extend(graph["parents"][revision])
+        return {"head": head, "parents": {key: graph["parents"][key] for key in nodes}}
+
+    m1 = at(guard.M1)
+    m2 = at(guard.M2)
+    old = at(graph["parents"][guard.M1][0])
+    guard.check_graphs(old, old, old["head"], old["head"], "site")
+    guard.check_graphs(m1, m1, guard.M1, guard.M1, "site")
+    guard.check_graphs(m2, m1, guard.M2, guard.M1, "m2-release")
+    guard.check_graphs(m1, m2, guard.M1, guard.M2, guard.BRIDGE)
+    with pytest.raises(ValueError, match="兼容桥"):
+        guard.check_graphs(graph, m2, graph["head"], guard.M2, "combined")
+    with pytest.raises(ValueError, match="兼容桥"):
+        guard.check_graphs(m1, graph, guard.M1, graph["head"], guard.BRIDGE)
+    assert guard.M2 in graph["parents"][graph["head"]]
+    assert guard.M1 in guard.ancestors(graph, graph["head"])
 
 
 _API_IMAGE = "sha256:" + "a" * 64
@@ -374,7 +333,7 @@ pin_build_base_image
 """
         script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text()
         start = script.index("{\n  printf 'FROM ")
-        end = script.index('HEADS_OUTPUT=$(docker run --rm --entrypoint sh "$NEW_IMAGE"')
+        end = script.index("IMAGE_GRAPH=$(docker run --rm")
         invocation += script[start:end]
     if mode == "site-rollback":
         invocation += "\nSITE_SWITCHED=1\n"
