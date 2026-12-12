@@ -276,6 +276,10 @@ describe("FirstFrameSelection", () => {
     );
     await screen.findByText("上游输入已更新，请重新生成首帧。");
     await waitFor(() => expect(getLatestFirstFrameTask).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "生成1张首帧" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "重试读取首帧任务" }),
+    ).toBeNull();
     expect(resumeFirstFrameGeneration).not.toHaveBeenCalled();
   });
 
@@ -500,7 +504,287 @@ describe("FirstFrameSelection", () => {
     );
   });
 
-  it("re-signs an expired first-frame preview once and then disables it", async () => {
+  it("质检未通过的候选保留预览，必须人工选定，未选场景形象不允许新生成", async () => {
+    const candidate = candidatesVersion.payload.candidates[0];
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      version: {
+        ...candidatesVersion,
+        payload: {
+          ...candidatesVersion.payload,
+          candidates: [
+            { ...candidate, quality: { ...candidate.quality, passed: false } },
+          ],
+        },
+      },
+      stale: false,
+    });
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={null}
+        sourceFrameSelectionId="source-selection-1"
+      />,
+    );
+    expect(await screen.findByAltText("首帧候选 1")).toBeInTheDocument();
+    expect(screen.getByText(/未通过自动质检/)).toBeInTheDocument();
+    const select = screen.getByRole("radio");
+    expect(select).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "确认此首帧" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "重新生成候选" })).toBeDisabled();
+    fireEvent.click(select);
+    expect(screen.getByRole("button", { name: "确认此首帧" })).toBeEnabled();
+    expect(confirmFirstFrame).not.toHaveBeenCalled();
+    expect(generateFirstFrames).not.toHaveBeenCalled();
+  });
+
+  it("原项目首帧回执待核对时保留已有预览，不允许重新生成", async () => {
+    let finish!: () => void;
+    vi.mocked(getLatestFirstFrameTask).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              ...pendingFirstFrameTask,
+              status: "SUBMISSION_UNCERTAIN",
+              stage: "NEEDS_REVIEW",
+            });
+        }),
+    );
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+      />,
+    );
+    await screen.findByAltText("首帧候选 1");
+    expect(screen.getByRole("button", { name: "重新生成候选" })).toBeDisabled();
+    await act(async () => finish());
+    expect(screen.getByText(/首帧结果待核对/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重新生成候选" })).toBeDisabled();
+    expect(generateFirstFrames).not.toHaveBeenCalled();
+  });
+
+  it("待核对且没有候选时不展示可以继续付费的提示", async () => {
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValueOnce({
+      version: null,
+      stale: false,
+    });
+    vi.mocked(getLatestFirstFrameTask).mockResolvedValueOnce({
+      ...pendingFirstFrameTask,
+      status: "SUBMISSION_UNCERTAIN",
+      stage: "NEEDS_REVIEW",
+    });
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+      />,
+    );
+    expect(await screen.findByText(/首帧结果待核对/)).toBeInTheDocument();
+    expect(screen.queryByText(/可以生成首帧/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "生成候选首帧" })).toBeDisabled();
+  });
+
+  it("查询原首帧任务失败时只重试读取，确认无在途任务后才能付费生成", async () => {
+    vi.mocked(getLatestFirstFrameTask).mockRejectedValueOnce(
+      new Error("offline"),
+    );
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+      />,
+    );
+    await screen.findByAltText("首帧候选 1");
+    const regenerate = screen.getByRole("button", { name: "重新生成候选" });
+    expect(regenerate).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "重试读取首帧任务" }));
+    await waitFor(() => expect(regenerate).toBeEnabled());
+    expect(generateFirstFrames).not.toHaveBeenCalled();
+  });
+
+  it("手动首帧接回后轮询断线，仅可核对原任务，不得另开付费任务", async () => {
+    vi.mocked(getLatestFirstFrameTask).mockResolvedValueOnce(
+      pendingFirstFrameTask,
+    );
+    vi.mocked(resumeFirstFrameGeneration).mockRejectedValueOnce(
+      new Error("offline"),
+    );
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+      />,
+    );
+    await waitFor(() =>
+      expect(resumeFirstFrameGeneration).toHaveBeenCalledOnce(),
+    );
+    const regenerate = screen.getByRole("button", { name: "重新生成候选" });
+    expect(regenerate).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "重试读取首帧任务" }));
+    await waitFor(() => expect(regenerate).toBeEnabled());
+    expect(generateFirstFrames).not.toHaveBeenCalled();
+  });
+
+  it.each(["未生成过", "旧任务失败", "旧任务已成功"])(
+    "首次提交丢失回执时必须先核对项目，不能重复付费（%s）",
+    async (previous) => {
+      if (previous !== "未生成过") {
+        vi.mocked(getLatestFirstFrameTask).mockResolvedValueOnce({
+          ...pendingFirstFrameTask,
+          id: "previous",
+          status: previous === "旧任务失败" ? "FAILED" : "SUCCEEDED",
+          stage: previous === "旧任务失败" ? "FAILED" : "SUCCEEDED",
+          result_version_id:
+            previous === "旧任务失败" ? null : candidatesVersion.id,
+        });
+      }
+      vi.mocked(generateFirstFrames).mockRejectedValueOnce(
+        new Error("连接中断"),
+      );
+      render(
+        <FirstFrameSelection
+          banded
+          simplified
+          projectId="project-1"
+          referenceSelection={referenceSelection}
+          sourceFrameSelectionId="source-selection-1"
+        />,
+      );
+      const generate = await screen.findByRole("button", {
+        name: "重新生成候选",
+      });
+      await waitFor(() => expect(generate).toBeEnabled());
+      await act(async () => {
+        fireEvent.click(generate);
+      });
+      expect(generate).toBeDisabled();
+      expect(screen.getByText(/请先核对原任务/)).toBeVisible();
+      expect(getLatestFirstFrameTask).toHaveBeenCalledOnce();
+      vi.mocked(getLatestFirstFrameTask).mockResolvedValueOnce(
+        pendingFirstFrameTask,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "重试读取首帧任务" }));
+      await waitFor(() =>
+        expect(resumeFirstFrameGeneration).toHaveBeenCalledWith(
+          "project-1",
+          pendingFirstFrameTask.id,
+          expect.any(Function),
+        ),
+      );
+      await waitFor(() => expect(generate).toBeEnabled());
+      expect(generateFirstFrames).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["任务成功回读", "候选加载", "历史恢复", "首帧同步", "版本同步"])(
+    "首帧已生成但%s失败时只重读结果，不另行生成",
+    async (failure) => {
+      const completed = {
+        ...pendingFirstFrameTask,
+        stage: "SUCCEEDED" as const,
+        status: "SUCCEEDED" as const,
+        result_version_id: candidatesVersion.id,
+      };
+      const recovering =
+        failure === "历史恢复" ||
+        failure === "首帧同步" ||
+        failure === "版本同步";
+      if (recovering) {
+        vi.mocked(getLatestFirstFrameTask).mockResolvedValue(completed);
+        if (failure === "历史恢复") {
+          vi.mocked(getLatestProjectFirstFrames).mockRejectedValueOnce(
+            new Error("加载候选失败"),
+          );
+        } else {
+          vi.mocked(getLatestProjectFirstFrames).mockResolvedValueOnce({
+            version:
+              failure === "版本同步"
+                ? { ...candidatesVersion, id: "previous-candidates" }
+                : null,
+            stale: false,
+          });
+        }
+      }
+      render(
+        <FirstFrameSelection
+          banded
+          simplified
+          projectId="project-1"
+          referenceSelection={referenceSelection}
+          sourceFrameSelectionId="source-selection-1"
+        />,
+      );
+      await waitFor(() =>
+        expect(getLatestFirstFrameTask).toHaveBeenCalledOnce(),
+      );
+      if (!recovering) {
+        if (failure === "任务成功回读") {
+          vi.mocked(generateFirstFrames).mockImplementationOnce(
+            async (_, __, onTaskUpdate) => {
+              onTaskUpdate?.(completed);
+              throw new Error("首帧任务已完成，但最新版本尚未同步。");
+            },
+          );
+        } else {
+          vi.mocked(getProjectFirstFrameHistory).mockRejectedValueOnce(
+            new Error("读取历史失败"),
+          );
+        }
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "重新生成候选" }));
+        });
+      }
+      expect(screen.getByRole("button", { name: /生成候选/ })).toBeDisabled();
+      vi.mocked(getLatestFirstFrameTask).mockResolvedValueOnce(completed);
+      fireEvent.click(screen.getByRole("button", { name: "重试读取首帧任务" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "重新生成候选" }),
+        ).toBeEnabled(),
+      );
+      expect(screen.getByAltText("首帧候选 1")).toBeInTheDocument();
+      expect(generateFirstFrames).toHaveBeenCalledTimes(recovering ? 0 : 1);
+    },
+  );
+
+  it("人工修正分镜版本随新首帧排队请求传递", async () => {
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+        shotCardVersionId="scv-edited"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "重新生成候选" }),
+    );
+    expect(generateFirstFrames).toHaveBeenCalledWith(
+      "project-1",
+      expect.objectContaining({ shot_card_version_id: "scv-edited" }),
+      expect.any(Function),
+    );
+    await screen.findByText("已自动预选最新候选，请查看后确认。");
+  });
+
+  it("预览自动重签一次后允许手动重试，无须付费重新生成", async () => {
     let firstAssetCalls = 0;
     vi.mocked(getAssetDownloadUrl).mockImplementation(async (assetId) => {
       if (assetId === "first-1") {
@@ -529,11 +813,15 @@ describe("FirstFrameSelection", () => {
       ),
     );
     fireEvent.error(screen.getByAltText("首帧候选 1"));
-    expect(
-      await screen.findByText("预览加载失败，请重新生成"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("预览加载失败")).toBeInTheDocument();
     expect(firstAssetCalls).toBe(2);
     expect(screen.getByRole("radio", { name: /首帧候选 1/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "重试预览" }));
+    expect(await screen.findByAltText("首帧候选 1")).toHaveAttribute(
+      "src",
+      "https://private.example/first-1-3.png",
+    );
+    expect(generateFirstFrames).not.toHaveBeenCalled();
   });
 
   it("allows the employee to change the model, edit the prompt, and regenerate candidates", async () => {

@@ -1231,6 +1231,10 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(screen.getByRole("heading", { name: "费用汇总" })).toBeVisible();
     expect(screen.getByText("8 积分")).toBeVisible();
     expect(screen.getByText("3 积分")).toBeVisible();
+    expect(screen.getByText(/不会自动.*扣费/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /调整脚本|更换素材|新建草稿/ }),
+    ).toBeNull();
     expect(
       screen.getByText(
         "仅汇总视频拆解与人物首帧处理费用；成片生成费用按生成批次另行结算。",

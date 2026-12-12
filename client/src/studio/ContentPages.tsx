@@ -1594,6 +1594,16 @@ function ReplicaPipelineControl({
               ? status.stageDetail.failureMessage
               : "任务已结束，可在项目里转手动继续处理。"}
           </p>
+          {fees && (
+            <p className="admin-hint">
+              拆解与首帧已结算 {fees.settledCredits} 积分，仍预占{" "}
+              {fees.reservedCredits} 积分。
+            </p>
+          )}
+          <p className="admin-hint">
+            原任务已停止，不会自动重试或新增扣费。打开原项目可查看已有成果。
+            重新发起会重新报价，确认后将重新拆解并按新任务计费。
+          </p>
           <Button
             variant="primary"
             disabled={busy}

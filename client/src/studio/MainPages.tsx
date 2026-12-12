@@ -2251,9 +2251,14 @@ export function TaskDetailPage() {
     );
   const person = data.people.find((item) => item.id === task.ipId);
   const deliverySyncLabel = replicaDeliverySyncLabel(task);
+  const failedBeforeBatch =
+    task.backendKind === "replica_pipeline" &&
+    task.status === "failed" &&
+    !task.batchId;
   const hideRecreate =
     task.backendKind === "replica_pipeline" &&
     (task.submissionUncertain ||
+      (failedBeforeBatch && !task.draftSnapshot) ||
       deliverySyncLabel ||
       (task.backendStatus === "NEEDS_REVIEW_SETTLED" &&
         task.canRegenerate === false));
@@ -2441,6 +2446,11 @@ export function TaskDetailPage() {
         <p className="studio-task-failure" role="alert">
           {task.failure.message}
         </p>
+      )}
+      {failedBeforeBatch && (
+        <Hint>
+          原任务已停止，不会自动重试或新增扣费。打开原项目可查看已有成果。
+        </Hint>
       )}
       <p>
         {task.submissionUncertain

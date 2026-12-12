@@ -717,8 +717,10 @@ export type SelectCharacterReferencesInput =
 
 export type FirstFrameModel = "gpt-image-2" | "nano-banana-pro-2k";
 
-export type GenerateFirstFramesInput =
-  components["schemas"]["GenerateFirstFramesRequest"];
+export type GenerateFirstFramesInput = Omit<
+  components["schemas"]["EnqueueFirstFramesRequest"],
+  "idempotency_key"
+>;
 
 export type FirstFrameTaskStage =
   components["schemas"]["FirstFrameTaskResponse"]["stage"];
@@ -2886,6 +2888,13 @@ export async function listProjects(
   return requestApiJson<Project[]>(
     `/api/projects${query.size ? `?${query}` : ""}`,
     "项目列表暂不可用",
+  );
+}
+
+export async function getProject(projectId: string): Promise<Project> {
+  return requestApiJson<Project>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    "读取原项目失败",
   );
 }
 

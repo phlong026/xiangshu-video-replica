@@ -29,6 +29,7 @@ import {
   getLatestScriptRewriteTask,
   getLatestScriptVersion,
   getMaterialBatchPreviews,
+  getProject,
   getScriptRewriteTask,
   type H3Mode,
   type IndependentCapabilities,
@@ -1703,15 +1704,18 @@ export function CopyPage() {
 
 type ReplicaStage = "source" | "analyzing" | "ready";
 
-function sourceFrameTimestamp(selection: AnalysisVersion | null): number {
-  if (!selection) return 0;
+function sourceFrameTimestamp(
+  selection: AnalysisVersion | null,
+): number | undefined {
+  if (!selection) return undefined;
+  const timestamp = selection.payload.timestamp_seconds;
+  if (typeof timestamp === "number" && Number.isFinite(timestamp))
+    return timestamp;
   const assetId = selection.payload.source_frame_asset_id;
-  if (typeof assetId !== "string") return 0;
-  return (
-    readSourceFrameCandidates(selection)?.candidates.find(
-      (candidate) => candidate.asset_id === assetId,
-    )?.timestamp_seconds ?? 0
-  );
+  if (typeof assetId !== "string") return undefined;
+  return readSourceFrameCandidates(selection)?.candidates.find(
+    (candidate) => candidate.asset_id === assetId,
+  )?.timestamp_seconds;
 }
 
 // 审核包样例分镜：仅 review 视觉演示，不参与真实拆解流程。
@@ -1852,9 +1856,48 @@ export function ReplicaPage() {
     videoCapabilities,
   } = useStudio();
   const readOnly = user.role === "auditor";
-  const project = data.projects.find(
+  const listedProject = data.projects.find(
     (item) => item.id === state.draft.projectId,
   );
+  // 首屏只列最近的项目。从任务详情返回时，按当前账号和项目单独读取。
+  const missingProjectId =
+    !review && !listedProject ? state.draft.projectId : undefined;
+  const [projectLookup, setProjectLookup] = useState<{
+    userId: string;
+    id: string;
+    project?: Project;
+    error?: string;
+  }>();
+  const lookup =
+    projectLookup?.userId === user.id && projectLookup.id === missingProjectId
+      ? projectLookup
+      : undefined;
+  useEffect(() => {
+    if (!missingProjectId || lookup) return;
+    let active = true;
+    const key = { userId: user.id, id: missingProjectId };
+    void getProject(missingProjectId)
+      .then((project) => {
+        if (!active) return;
+        if (project?.id !== missingProjectId)
+          throw new Error("原项目暂不可用。");
+        setProjectLookup({ ...key, project });
+      })
+      .catch((cause) => {
+        if (active)
+          setProjectLookup({
+            ...key,
+            error: customerVisibleErrorMessage(
+              cause,
+              "读取原项目失败，请重试。",
+            ),
+          });
+      });
+    return () => {
+      active = false;
+    };
+  }, [missingProjectId, lookup, user.id]);
+  const project = listedProject ?? lookup?.project;
   const referenceAssetId =
     project?.reference_asset_id ?? state.draft.sourceAssetId;
   const { analysisTaskId, analysisTaskStatus } = state.draft;
@@ -3255,7 +3298,22 @@ export function ReplicaPage() {
               </Button>
             ) : null}
           </div>
-          {stage === "source" && !project ? (
+          {missingProjectId && !project ? (
+            lookup?.error ? (
+              <div className="creation-inline-error" role="alert">
+                <span>{lookup.error}</span>
+                <Button
+                  variant="outline"
+                  onClick={() => setProjectLookup(undefined)}
+                >
+                  重试读取原项目
+                </Button>
+              </div>
+            ) : (
+              <Hint>正在读取原项目…</Hint>
+            )
+          ) : null}
+          {stage === "source" && !project && !missingProjectId ? (
             <Panel className="creation-empty-workspace">
               <Empty
                 title="先导入参考视频"
@@ -3381,7 +3439,16 @@ export function ReplicaPage() {
                   <div className="creation-upload-row">
                     <Button
                       variant="primary"
-                      disabled={readOnly || analysisBusy}
+                      disabled={
+                        readOnly ||
+                        analysisBusy ||
+                        Boolean(
+                          missingProjectId &&
+                            (!project ||
+                              restoreBusy ||
+                              (restoreError && !hasShots)),
+                        )
+                      }
                       onClick={() => void startAnalysis()}
                     >
                       {analysisBusy
@@ -3594,6 +3661,20 @@ export function ReplicaPage() {
             <ReplicaFirstFrameSection
               project={project}
               ratio={firstFramePreviewRatio}
+              savedOpening={
+                shotTableContext.manually_reviewed === true &&
+                shotTableContext.source_analysis_version_id ===
+                  analysisVersionId &&
+                shotCardVersionId &&
+                shots[0] &&
+                !shotsDirty &&
+                !savingShots &&
+                !shotSaveError &&
+                !restoreBusy &&
+                !analysisBusy
+                  ? { versionId: shotCardVersionId, shot: shots[0] }
+                  : undefined
+              }
               videoDurationSeconds={referenceVideoDuration || null}
             />
           ) : (
@@ -3851,9 +3932,11 @@ export function ReplicaPage() {
 function ReplicaFirstFrameSection({
   project,
   ratio,
+  savedOpening,
   videoDurationSeconds,
 }: {
   project: Project;
+  savedOpening?: { versionId: string; shot: ShotCard };
   /** 首帧素材宽高比，供媒体行推算左栏宽度；未知时为 9:16。 */
   ratio: number;
   videoDurationSeconds: number | null;
@@ -3952,6 +4035,17 @@ function ReplicaFirstFrameSection({
 
   const characterVersionId = characterSelection?.character_version_id ?? "";
   const sourceFrameSelectionId = sourceFrameSelection?.id ?? "";
+  const timestamp = sourceFrameTimestamp(sourceFrameSelection);
+  // 手动选择的后段帧仍使用开场衔接，不能套用第一镜头的人物描述。
+  const openingVersionId =
+    savedOpening &&
+    timestamp !== undefined &&
+    timestamp >= 0 &&
+    timestamp <= 0.25 &&
+    timestamp >= savedOpening.shot.start_time &&
+    timestamp < savedOpening.shot.end_time
+      ? savedOpening.versionId
+      : undefined;
   const referenceSelectionId = referenceSelection?.id ?? "";
 
   // 人物参考自动匹配：仅业务输入或明确重试变化时重新请求。
@@ -4313,7 +4407,7 @@ function ReplicaFirstFrameSection({
               <div className="creation-panel-title-row">
                 <span>置换首帧</span>
               </div>
-              {characterSelection && sourceFrameSelection ? (
+              {sourceFrameSelection ? (
                 <FirstFrameSelection
                   banded
                   onBusyChange={setLeafBusy}
@@ -4321,6 +4415,7 @@ function ReplicaFirstFrameSection({
                   projectId={projectId}
                   readOnly={readOnly}
                   referenceSelection={referenceSelection}
+                  shotCardVersionId={openingVersionId}
                   simplified
                   sourceFrameSelectionId={sourceFrameSelection.id}
                 />

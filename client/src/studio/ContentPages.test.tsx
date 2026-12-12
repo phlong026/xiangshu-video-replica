@@ -5716,6 +5716,37 @@ describe("全自动复刻入口（M8 v1）", () => {
       expect(fetchReplicaPipeline).toHaveBeenCalledTimes(1);
     });
 
+    it("首帧失败后展示原任务费用和另行发起的代价，打开原项目不重拆", async () => {
+      const value = studio({ review: false });
+      useStudio.mockReturnValue(value);
+      fetchReplicaPipeline.mockResolvedValue({
+        id: "pipe",
+        status: "FAILED",
+        projectId: "original",
+        stageDetail: {
+          sourceAssetId: "source-1",
+          failureMessage: "首帧候选未通过质检，请在原项目查看。",
+        },
+        feeSummary: { settledCredits: 30, reservedCredits: 2, newCredits: 0 },
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.getByText(/已结算 30 积分.*仍预占 2 积分/)).toBeVisible();
+      expect(screen.getByText(/不会自动.*扣费/)).toBeVisible();
+      expect(screen.getByText(/重新发起.*重新报价.*重新拆解/)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "打开原项目继续" }));
+      expect(value.navigate).toHaveBeenCalledWith(
+        "replica",
+        expect.objectContaining({
+          draft: expect.objectContaining({
+            projectId: "original",
+            sourceAssetId: "source-1",
+          }),
+        }),
+      );
+      expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+    });
+
     it("待处理仍检查原任务，断网保留上次状态并冻结付费动作，恢复后清除提示", async () => {
       fetchReplicaPipeline
         .mockResolvedValueOnce(settled)
