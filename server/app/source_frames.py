@@ -40,6 +40,8 @@ SOURCE_FRAME_CANDIDATES_KIND = "source_frame_candidates"
 SOURCE_FRAME_SELECTION_KIND = "source_frame_selection"
 SOURCE_FRAME_SCHEMA_VERSION = "b4.source-frame.v2"
 SOURCE_FRAME_TIMESTAMPS_SECONDS = (0.5, 1.5, 2.5)
+# 自动复刻只接受开场 0.25 秒内的画面。一次最多抽五张，手动选帧仍沿用原时点。
+REPLICA_OPENING_TIMESTAMPS = (0.0, 0.06, 0.12, 0.18, 0.24)
 FFMPEG_TIMEOUT_SECONDS = 15
 SCENE_BOUNDARY_THRESHOLD = 0.35
 MAX_SCENE_BOUNDARY_CANDIDATES = 24
@@ -235,26 +237,44 @@ class FFmpegSourceFrameExtractor:
                 directory_path / f"frame-{index}.gray" for index in range(len(timestamps_seconds))
             ]
             command = [ffmpeg, "-v", "error", "-y"]
-            for timestamp in timestamps_seconds:
-                command.extend(["-ss", str(timestamp), "-i", video_path])
+            opening = timestamps_seconds == REPLICA_OPENING_TIMESTAMPS
+            if opening:
+                # 只解码一次。trim 保留源帧时间，避免输入端跳转把下一镜当成请求时刻。
+                command.extend(["-i", video_path])
+            else:
+                for timestamp in timestamps_seconds:
+                    command.extend(["-ss", str(timestamp), "-i", video_path])
             for index, (image_path, grayscale_path) in enumerate(
                 zip(image_paths, grayscale_paths, strict=True)
             ):
+                stream = "0:v:0" if opening else f"{index}:v:0"
+                command.extend(["-map", stream, "-frames:v", "1", "-q:v", "2"])
+                gray_filter = "scale=160:-2,format=gray"
+                if opening:
+                    trim = f"trim=start={timestamps_seconds[index]}"
+                    image_path = directory_path / f"frame-{index}-%d.jpg"
+                    gray_filter = f"{trim},{gray_filter}"
+                    command.extend(
+                        [
+                            "-vf",
+                            trim,
+                            "-fps_mode",
+                            "passthrough",
+                            "-enc_time_base",
+                            "1:1000000",
+                            "-frame_pts",
+                            "1",
+                        ]
+                    )
                 command.extend(
                     [
-                        "-map",
-                        f"{index}:v:0",
-                        "-frames:v",
-                        "1",
-                        "-q:v",
-                        "2",
                         str(image_path),
                         "-map",
-                        f"{index}:v:0",
+                        stream,
                         "-frames:v",
                         "1",
                         "-vf",
-                        "scale=160:-2,format=gray",
+                        gray_filter,
                         "-f",
                         "rawvideo",
                         "-pix_fmt",
@@ -276,12 +296,21 @@ class FFmpegSourceFrameExtractor:
             if result.returncode != 0:
                 raise SourceFrameExtractionFailed("ffmpeg could not extract source frames")
             frames: list[ExtractedSourceFrame] = []
-            for timestamp, image_path, grayscale_path in zip(
-                timestamps_seconds,
-                image_paths,
-                grayscale_paths,
-                strict=True,
+            seen_times: set[float] = set()
+            for index, (timestamp, image_path, grayscale_path) in enumerate(
+                zip(timestamps_seconds, image_paths, grayscale_paths, strict=True)
             ):
+                if opening:
+                    # image2 将实际显示时间（微秒）写入文件名。低帧率时多个请求会落在同一帧。
+                    prefix = f"frame-{index}-"
+                    decoded_path = next(directory_path.glob(f"{prefix}*.jpg"), None)
+                    if decoded_path is None:
+                        continue
+                    image_path = decoded_path
+                    timestamp = int(image_path.stem.removeprefix(prefix)) / 1_000_000
+                    if not 0 <= timestamp <= 0.25 or timestamp in seen_times:
+                        continue
+                    seen_times.add(timestamp)
                 image = image_path.read_bytes() if image_path.exists() else b""
                 grayscale = grayscale_path.read_bytes() if grayscale_path.exists() else b""
                 if not image or not grayscale:

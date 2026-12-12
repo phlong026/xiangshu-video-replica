@@ -384,6 +384,50 @@ def _picture_people(content: bytes) -> int:
         return sum(pixels.getpixel((40 + index * 80, 263))[0] > 190 for index in range(4))
 
 
+@pytest.mark.parametrize("fps", [7, 24, 30])
+def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
+    tmp_path: Path, fps: int
+) -> None:
+    from app.source_frames import REPLICA_OPENING_TIMESTAMPS, FFmpegSourceFrameExtractor
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("本地抽帧验收需要 ffmpeg")
+    clip = tmp_path / "opening.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=red:s=160x96:r={fps}:d=1",
+            "-vf",
+            "drawbox=c=blue:t=fill:enable='gte(t,0.26)'",
+            "-vcodec",
+            "mpeg4",
+            str(clip),
+        ],
+        check=True,
+        timeout=15,
+    )
+    frames = FFmpegSourceFrameExtractor().extract(
+        clip.read_bytes(), filename=clip.name, timestamps_seconds=REPLICA_OPENING_TIMESTAMPS
+    )
+    times = [frame.timestamp_seconds for frame in frames]
+    assert 2 <= len(times) <= 5
+    assert times == sorted(set(times))
+    assert times[0] == 0
+    assert all(0 <= t <= 0.25 for t in times)
+    for frame in frames:
+        t = frame.timestamp_seconds
+        assert abs(t - round(t * fps) / fps) < 0.000001
+        with Image.open(io.BytesIO(frame.image)) as image:
+            red, _, blue = image.convert("RGB").getpixel((10, 10))
+            assert red > blue
+
+
 def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int, picture: bytes) -> bytes:
     """只生成本地可播放夹具，供应商响应内容不来自网络。"""
     ffmpeg = shutil.which("ffmpeg")

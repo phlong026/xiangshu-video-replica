@@ -1211,6 +1211,112 @@ def test_group_target_resolves_only_a_distinguishable_visible_primary() -> None:
     assert not stages._opening_subject_is_specific(shot)
 
 
+@pytest.mark.parametrize(
+    ("label", "other", "specific"),
+    [
+        ("穿白色衬衫的男讲解员", "穿蓝色衬衫的男讲解员", True),
+        ("穿红外套的女子", "穿灰西装的男子", True),
+        ("画面偏左的主讲人", "画面偏右的游客", True),
+        ("穿黑色上衣的男士", "穿黑色上衣的讲解员", False),
+        ("穿白色衬衫的男讲解员", "白衬衫的同事", False),
+        ("穿白色上衣的两个人", "穿灰衣的男子", False),
+        ("穿红色外套的男子和同事", "游客", False),
+        ("穿上衣的男子", "游客", False),
+        ("穿蓝色衬衫的男讲解员", "穿蓝色衬衫的男讲解员", False),
+        ("白色建筑前的男子", "游客", False),
+        ("穿黑色外套的男子", "一名黑衣游客", False),
+        ("穿白衬衫的男子", "穿同款同色衬衫的另一名男子", False),
+        ("画面偏左的白衣男子", "画面偏左穿白衣的男子", False),
+        ("画面偏左的男子", "左侧的游客", False),
+        ("画面居中的讲解员", "中间的讲解员", False),
+        ("穿红外套的两位讲解员", "游客", False),
+        ("穿红外套的两名讲解员", "游客", False),
+        ("穿红外套的三位导游", "游客", False),
+        ("穿红外套的两位", "游客", False),
+        ("穿白色上衣的男士", "穿白色短袖的男子", False),
+        ("最左侧穿白色上衣的男士", "右侧穿白色短袖的男子", True),
+    ],
+)
+def test_opening_subject_accepts_only_unambiguous_visual_cues(
+    label: str, other: str, specific: bool
+) -> None:
+    shot = {
+        "subject": label,
+        "person_count": 2,
+        "facts": {
+            "primary_subject_id": "p1",
+            "subjects": [
+                {"subject_id": "p1", "kind": "PERSON", "visibility": "VISIBLE", "label": label},
+                {"subject_id": "p2", "kind": "PERSON", "visibility": "PARTIAL", "label": other},
+            ],
+        },
+    }
+    assert stages._opening_subject_is_specific(shot) is specific
+    shot["facts"]["primary_subject_id"] = "p2"
+    assert not stages._opening_subject_is_specific(shot)
+
+
+def test_first_framing_tries_clear_aligned_opening_in_same_extraction(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = "ff-opening-selection"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    opening = _stub_domains["version_payload"]["shot-1"]["shots"][0]
+    opening.update(person_count=2, subject="最左侧的主讲人", end_time=0.21)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    requested = _stub_domains["source_enqueue_kwargs"]["timestamps_seconds"]
+    assert requested and len(requested) <= 5
+    assert len({t for t in requested if 0 <= t < 0.21}) >= 3
+    assert requested[0] == 0
+    _release_for_next_round(biz, pipeline_id)
+    versions = _stub_domains["version_payload"]
+    versions["sfc-1"] = {
+        "semantic_quality_status": "VERIFIED",
+        "candidates": [
+            {
+                "asset_id": key,
+                "timestamp_seconds": t,
+                "semantic_assessment": {
+                    "person_count": people,
+                    "motion_blur_detected": blurred,
+                    "face_clarity_score": clarity,
+                    "unobstructed_score": clarity,
+                    "person_visibility_score": clarity,
+                    "pose_suitability_score": clarity,
+                },
+            }
+            for key, t, people, blurred, clarity in [
+                ("missing", 0, 1, False, 1.0),
+                ("blur", 0.06, 2, True, 1.0),
+                ("unclear", 0.12, 2, False, 0.38),
+                ("best", 0.18, 2, False, 0.88),
+                ("cut", 0.24, 2, False, 1.0),
+                ("late", 0.5, 2, False, 1.0),
+            ]
+        ],
+    }
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    assert _stub_domains["source_confirm_kwargs"]["source_frame_asset_id"] == "best"
+    assert _stub_domains["first_frame_enqueue_kwargs"]["quantity"] == 3
+
+
+@pytest.mark.parametrize("quality", ["UNAVAILABLE", "NOT_REQUESTED"])
+def test_partial_inspection_cannot_authorize_first_frame(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], quality: str
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = "ff-partial-check"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    _stub_domains["version_payload"]["sfc-1"]["semantic_quality_status"] = quality
+    stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    _release_for_next_round(biz, pipeline_id)
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    assert "source_confirm_kwargs" not in _stub_domains
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
+
+
 def test_first_framing_requires_person_count_evidence_before_paid_generation(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:

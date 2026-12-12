@@ -565,6 +565,10 @@ def test_quality_chat_json_coerces_string_notes_into_lists():
 
     assert result.provider == "apilio_gemini"
     assert result.candidates[0].notes == ["人物完整，脸部清晰"]
+    prompt = json.loads(transport.requests[0].body)["messages"][0]["content"][0]["text"]
+    assert "逐张独立" in prompt and "跨帧" in prompt
+    assert "可见真人" in prompt and "局部露出" in prompt
+    assert "镜面反射不重复计数" in prompt and "海报、屏幕和照片" in prompt
 
 
 def test_source_frame_quality_budget_covers_real_vision_latency():
@@ -923,13 +927,17 @@ def test_replica_opening_preflight_runs_before_first_frame_charge(
 
     versions = {
         "source-frames": {
+            "semantic_quality_status": "VERIFIED",
             "candidates": [
                 {
                     "asset_id": "source-image",
                     "timestamp_seconds": timestamp,
-                    "semantic_assessment": {"person_count": detected_count},
+                    "semantic_assessment": {
+                        "person_count": detected_count,
+                        "motion_blur_detected": False,
+                    },
                 }
-            ]
+            ],
         },
         "shots": {
             "shots": [
@@ -1178,7 +1186,8 @@ def test_scene_replacement_requires_authored_scene_look():
     assert error.value.detail["code"] == "FIRST_FRAME_SCENE_LOOK_REQUIRED"
 
 
-def test_legacy_reference_prompt_targets_only_the_analysed_primary_subject():
+@pytest.mark.parametrize("roles", [["contact_sheet", "source_photo"], ["legacy_view"]])
+def test_legacy_reference_prompt_targets_only_the_analysed_primary_subject(roles):
     from app.first_frames import derive_project_appearance_spec, normalize_prompt
 
     appearance = derive_project_appearance_spec(
@@ -1201,13 +1210,20 @@ def test_legacy_reference_prompt_targets_only_the_analysed_primary_subject():
     prompt = normalize_prompt(
         None,
         character_name="林夏",
-        reference_roles=["contact_sheet", "source_photo"],
+        reference_roles=roles,
         project_appearance=appearance,
     )
 
     assert "目标替换对象仅为源画面中承担“主讲人”角色的主要人物" in prompt
     assert "其他人物的身份、服装、数量、位置、动作和遮挡关系均保持不变" in prompt
     assert "不得把目标人物外观扩散到旁人" in prompt
+    assert "只用于定位" in prompt and "身份以角色参考图为准" in prompt
+    assert "人物身份为“主讲人”" not in prompt and "严格保留原画面一切要素" not in prompt
+    assert "项目人物造型优先于参考图服装" in prompt
+    if "contact_sheet" in roles:
+        assert "第 3 张输入图是该角色的原始照片" in prompt
+    else:
+        assert "第 3 张输入图" not in prompt
 
 
 def test_multi_person_appearance_carries_confirmed_opening_person_count():
@@ -1345,16 +1361,25 @@ def test_first_frame_inspection_and_retry_distinguish_overlays_from_scene_text()
     inspector = ApilioFirstFrameQualityInspector(api_key="test-key", transport=transport)
     candidate = inspector.inspect_candidate(
         source_image=image(b"source", "image/jpeg", "source.jpg"),
-        character_reference_images=[image(b"reference", "image/jpeg", "reference.jpg")],
+        character_reference_images=[
+            image(b"sheet", "image/png", "sheet.png"),
+            image(b"photo", "image/jpeg", "photo.jpg"),
+        ],
+        reference_roles=["contact_sheet", "source_photo"],
         candidate=GeneratedImage(content=b"candidate", content_type="image/png"),
         expected_outfit="带标识的工装",
         expected_person_count=1,
-        expected_subject="主讲人",
+        expected_subject="左侧穿红衣的主讲人",
     )
     quality = evaluate_first_frame_candidate_quality(candidate, attempt=1)
     assert not quality.passed and quality.issue_codes == ["TEXT_DETECTED"]
-    prompt = json.loads(transport.requests[0].body)["messages"][0]["content"][0]["text"]
+    content = json.loads(transport.requests[0].body)["messages"][0]["content"]
+    prompt = content[0]["text"]
     assert "叠加字幕" in prompt and "不计入 text_detected" in prompt
+    assert "左侧穿红衣的主讲人" in prompt and "只用于定位" in prompt
+    assert "实际可见真人" in prompt and "镜面反射不重复计数" in prompt
+    assert "五视图" in content[3]["text"] and "原始照片" in content[5]["text"]
+    assert "面部特征以此图为准" in content[5]["text"]
     correction = quality_retry_prompt("保留原画面", quality.issue_codes, attempt=2)
     assert "叠加字幕" in correction and "移除所有文字" not in correction
     assert "招牌" in correction and "工装" in correction
@@ -2065,6 +2090,7 @@ def test_automatic_first_frames_resume_inspection_without_regenerating_images():
 
     class Inspector(FakeFirstFrameQualityInspector):
         def inspect_candidate(self, **kwargs):
+            assert kwargs["reference_roles"] == ["scene_image"]
             candidate = kwargs["candidate"]
             seen.append(candidate.content)
             if seen == [b"0", b"1"]:
@@ -2076,6 +2102,7 @@ def test_automatic_first_frames_resume_inspection_without_regenerating_images():
         model="gpt-image-2",
         effective_prompt="选定人物",
         quantity=3,
+        character_inputs=SimpleNamespace(reference_asset_roles=["scene_image"]),
         source_image=image(b"source", "image/png", "source.png"),
         reference_images=[image(b"reference", "image/png", "reference.png")],
         project_appearance=SimpleNamespace(

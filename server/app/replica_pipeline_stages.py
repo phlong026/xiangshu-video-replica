@@ -43,7 +43,12 @@ from app.h3_prompts import opening_frame_requires_alignment
 from app.image_tasks import enqueue_first_frame_task
 from app.project_character_selection import choose_project_character_version
 from app.replica_pipeline_authorization import has_total_authorization, load_total_authorization
-from app.source_frames import confirm_source_frame, enqueue_source_frame_task, latest_version
+from app.source_frames import (
+    REPLICA_OPENING_TIMESTAMPS,
+    confirm_source_frame,
+    enqueue_source_frame_task,
+    latest_version,
+)
 from app.storyboard_consistency import storyboard_consistency_issues
 from app.viral_import import ViralImportError, ViralImportRequest, enqueue_viral_import_task
 from app.viral_store import apply_customer_resolution, get_viral_video
@@ -69,6 +74,19 @@ _GENERIC_OPENING_SUBJECTS = frozenset(
 )
 
 
+_OPENING_POSITIONS = (
+    ("左侧", "左边", "最左", "画面偏左"),
+    ("右侧", "右边", "最右", "画面偏右"),
+    ("正中", "中间", "中央", "居中"),
+    ("前排", "前景"),
+    ("后排",),
+)
+_OPENING_OUTFIT = re.compile(
+    r"穿着?[深浅]?([黑白红黄蓝橙紫灰粉绿棕褐青])色?"
+    r"(?:衬衫|上衣|外套|西装|夹克|短袖|长袖|衣|裙|裤|背心|马甲|T恤)"
+)
+
+
 def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
     subject = shot.get("subject")
     count = shot.get("person_count")
@@ -77,25 +95,26 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
     subject = subject.strip()
     if not subject or subject in _GENERIC_OPENING_SUBJECTS:
         return False
-    if re.search(r"[两二三四五六七八九十2-9]([个位名]?(人|男|女)|口)", subject):
+    if re.search(r"(?:[两二三四五六七八九十几2-9]|[1-9][0-9]{1,2})\s*[个位名口人男女]", subject):
         return False
     if count == 1:
         return True
 
     facts = shot.get("facts")
+    other_labels: list[str] = []
     if isinstance(facts, dict):
         people = facts.get("subjects")
         if not isinstance(people, list):
             return False
-        # 主体 ID 能区分同名记录，但视觉检查收到的是标签，标签也必须可区分。
-        matches = [
+        # 内部 ID 在图像中不可见；主角标签也必须唯一，且能在画面中定位。
+        visible = [
             person
             for person in people
             if isinstance(person, dict)
             and person.get("kind") == "PERSON"
             and person.get("visibility") != "OFFSCREEN"
-            and person.get("label") == subject
         ]
+        matches = [person for person in visible if person.get("label") == subject]
         if not (
             len(matches) == 1
             and bool(facts.get("primary_subject_id"))
@@ -103,33 +122,47 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
             and matches[0].get("visibility") in {"VISIBLE", "PARTIAL"}
         ):
             return False
+        other_labels = [
+            str(person.get("label") or "") for person in visible if person is not matches[0]
+        ]
 
-    # 内部主体 ID 不在图像中，给生图与质检的同一段描述还必须能在画面中定位。
-    if any(joiner in subject for joiner in ("以及", "、", "和", "与")):
+    if any(joiner in subject for joiner in ("以及", "、", "和", "与", "一群", "一对", "们")):
         return False
-    return any(
-        cue in subject
-        for cue in (
-            "左侧",
-            "右侧",
-            "左边",
-            "右边",
-            "最左",
-            "最右",
-            "正中",
-            "中间",
-            "中央",
-            "前排",
-            "后排",
-            "前景",
-            "身穿",
-            "身着",
-            "穿着",
-            "戴着",
-            "手持",
-            "手拿",
+    for position in _OPENING_POSITIONS:
+        if any(cue in subject for cue in position) and not any(
+            cue in label for label in other_labels for cue in position
+        ):
+            return True
+    # “穿白衬衫”与“身穿白衬衫”含义相同。只有衣着可以定位时，排除同色或同款。
+    outfit = _OPENING_OUTFIT.search(subject)
+    if outfit and isinstance(facts, dict):
+        color = outfit.group(1)
+        return (
+            len(other_labels) == count - 1
+            and all(other_labels)
+            and not any(
+                color in label or "同色" in label or "同款" in label for label in other_labels
+            )
         )
-    )
+    return any(cue in subject for cue in ("身穿", "身着", "穿着", "戴着", "手持", "手拿"))
+
+
+def _opening_frame_rank(candidate: dict[str, Any]) -> tuple[float, float]:
+    """在已对齐的源帧中优先选看得清的人，分数相同时取较早一帧。"""
+    assessment = candidate.get("semantic_assessment")
+    score = 0.0
+    if isinstance(assessment, dict):
+        # 通用源帧分数对多人恒为零，这里按原始逐项评价比较，不改人数要求。
+        for key in (
+            "face_clarity_score",
+            "unobstructed_score",
+            "person_visibility_score",
+            "pose_suitability_score",
+        ):
+            value = assessment.get(key)
+            if isinstance(value, int | float) and not isinstance(value, bool) and 0 <= value <= 1:
+                score += value
+    return (score, -float(candidate["timestamp_seconds"]))
 
 
 def auto_confirm_authorized_pipeline(conn: BusinessConnection, **kwargs: Any) -> dict[str, object]:
@@ -731,7 +764,7 @@ def _first_frame_source_frames(
             actor=actor,
             project_id=lease.project_id,
             asset_id=source_asset_id,
-            timestamps_seconds=None,
+            timestamps_seconds=REPLICA_OPENING_TIMESTAMPS,
             idempotency_key=key,
         )
         first_frame["sourceFrameTaskId"] = str(task["id"])
@@ -775,6 +808,10 @@ def _first_frame_source_frames(
             "FIRST_FRAME_OPENING_UNVERIFIED",
             "请在原项目的第一镜头中标明要替换的人物，例如位置或穿着，再继续准备首帧。",
         )
+    if not source_only and payload.get("semantic_quality_status", "VERIFIED") != "VERIFIED":
+        return _failed(
+            "FIRST_FRAME_ALIGNMENT_REQUIRED", "开场画面未完成逐帧检查，请在原项目核对人数和清晰度。"
+        )
     start, end = opening.get("start_time"), opening.get("end_time")
     candidates = payload.get("candidates")
     valid = []
@@ -799,7 +836,9 @@ def _first_frame_source_frames(
             if not isinstance(assessment, dict) and not source_only:
                 continue
             if isinstance(assessment, dict) and (
-                assessment.get("person_count") != count or assessment.get("motion_blur_detected")
+                type(assessment.get("person_count")) is not int
+                or assessment.get("person_count") != count
+                or assessment.get("motion_blur_detected") is not False
             ):
                 continue
             valid.append(candidate)
@@ -807,7 +846,11 @@ def _first_frame_source_frames(
         return _failed(
             "FIRST_FRAME_ALIGNMENT_REQUIRED", "没有与第一镜头一致的开场帧，请在原项目重选源画面。"
         )
-    selected = min(valid, key=lambda candidate: candidate["timestamp_seconds"])
+    selected = (
+        min(valid, key=lambda candidate: candidate["timestamp_seconds"])
+        if source_only
+        else max(valid, key=_opening_frame_rank)
+    )
     opening_asset_id = str(selected["asset_id"])
     selection = confirm_source_frame(
         conn,
