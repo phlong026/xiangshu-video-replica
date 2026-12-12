@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 
 const actor = "ad10-browser-fixture";
@@ -61,15 +62,19 @@ const draft = {
 const emptyPage = { items: [], next_cursor: null, total: 0, has_more: false };
 
 async function installFixture(page, scenario) {
+  const credentials = {
+    device_token: randomUUID(),
+    session_token: randomUUID(),
+  };
+  const quoteTokens = { original: randomUUID(), changed: randomUUID() };
   // 使用客户正式入口。隔离会话与全部 API，真实权限及账务另由 PG 测试执行。
-  await page.addInitScript(() => {
+  await page.addInitScript((credentials) => {
     window.isTauri = true;
     window.__TAURI_INTERNALS__ = {
       invoke: async (command) => {
         if (command === "customer_load_credentials") {
           return {
-            device_token: "fixture-device",
-            session_token: "fixture-session",
+            ...credentials,
             identity: { account_type: "MASTER" },
           };
         }
@@ -80,8 +85,9 @@ async function installFixture(page, scenario) {
         throw new Error(`未提供此桌面操作夹具：${command}`);
       },
     };
-  });
+  }, credentials);
   const observed = {
+    quoteTokens,
     registration: [],
     admissions: [],
     promptReads: [],
@@ -106,8 +112,7 @@ async function installFixture(page, scenario) {
   const session = {
     user_id: actor,
     username: actor,
-    device_token: "fixture-device",
-    session_token: "fixture-session",
+    ...credentials,
     session_epoch: 1,
     session_lease_expires_at: new Date(Date.now() + 3_600_000).toISOString(),
     account_type: "MASTER",
@@ -164,7 +169,7 @@ async function installFixture(page, scenario) {
         unit_credits: original ? 1 : 2,
         estimated_credits: original ? 8 : 16,
         max_credits: original ? 8 : 16,
-        quote_token: original ? "fixture-quote" : "changed-quote",
+        quote_token: original ? quoteTokens.original : quoteTokens.changed,
         quote_expires_at: Math.floor(Date.now() / 1000) + 300,
       };
     } else if (pathname.endsWith("/prompts/latest")) {
@@ -385,7 +390,7 @@ for (const scenario of ["replay", "deny-registration", "deny-admission"]) {
       video: {
         first_frame_asset_id: "frame-a",
         prompt_text: prompt.payload.prompt_text,
-        quote_token: "fixture-quote",
+        quote_token: observed.quoteTokens.original,
         max_credits: 8,
       },
     });
