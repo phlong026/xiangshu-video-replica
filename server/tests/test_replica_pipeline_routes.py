@@ -614,11 +614,101 @@ def test_pipeline_list_marks_uncertain_first_frame_as_review_only(
     assert item["progress"] == {"step": 3, "total": 5, "label": "首帧结果待核对"}
     assert item["firstFrame"]["reviewState"] == "submission_uncertain"
     assert item["firstFrame"]["generatedCount"] == 0
+    checkpoint = {"checkpoint": {"candidates": [{"quality": {"passed": True}}, {}]}}
+    biz.execute(
+        "UPDATE first_frame_tasks SET result_json = %s WHERE id = %s",
+        (json.dumps(checkpoint), task_id),
+    )
+    item = list_replica_pipelines(biz, actor)["items"][0]
+    assert item["progress"]["label"] == "首帧结果待核对"
+    assert item["firstFrame"]["checkedCount"] == 1
+    assert item["firstFrame"]["generatedCount"] == 2
     biz.execute(
         "UPDATE replica_pipeline_tasks SET status = 'FAILED', stage = 'first_frame:failed' "
         "WHERE id = %s",
         (pipeline_id,),
     )
+    item = list_replica_pipelines(biz, actor)["items"][0]
+    assert item["progress"]["label"] == "待处理"
+    assert "reviewState" not in item["firstFrame"]
+
+
+@pytest.mark.parametrize("status", ["GENERATING", "NEEDS_REVIEW"])
+def test_uncertain_generation_is_visible_until_resolved(
+    biz: BusinessConnection, status: str
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines, read_replica_pipeline
+
+    owner = f"generation-review-{status}"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    pipeline_id = _seed_pipeline_list_item(
+        biz, owner=owner, suffix=owner, status=status, detail={"uncertain": True}
+    )
+    for item in (
+        list_replica_pipelines(biz, actor)["items"][0],
+        read_replica_pipeline(pipeline_id, biz, actor),
+    ):
+        assert item["progress"] == {"step": 4, "total": 5, "label": "成片结果待核对"}
+        assert item["reviewState"] == "submission_uncertain"
+    biz.execute("UPDATE replica_pipeline_tasks SET status='DELIVERED' WHERE id=%s", (pipeline_id,))
+    delivered = read_replica_pipeline(pipeline_id, biz, actor)
+    assert delivered["progress"]["label"] == "已交付"
+    assert "reviewState" not in delivered
+
+
+def test_settled_pipeline_regeneration_matches_all_current_tasks(biz: BusinessConnection) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines, read_replica_pipeline
+
+    owner = "settled-regeneration"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    pipeline_id = _seed_pipeline_list_item(
+        biz, owner=owner, suffix=owner, status=rp.STATUS_NEEDS_REVIEW_SETTLED
+    )
+    biz.execute(
+        "INSERT INTO generation_batches (id, project_id, created_by_user_id, idempotency_key, "
+        "request_hash, request_snapshot_json, status, created_at, updated_at) "
+        "VALUES ('can-regen', %s, %s, 'regen-key', 'h', '{}', 'COMPLETED_WITH_FAILURES', "
+        "now(), now())",
+        (f"list-project-{owner}", owner),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET batch_id='can-regen', quote_snapshot='{}' WHERE id=%s",
+        (pipeline_id,),
+    )
+
+    def can_regenerate() -> object:
+        return read_replica_pipeline(pipeline_id, biz, actor)["canRegenerate"]
+
+    assert can_regenerate() is False
+    biz.execute(
+        "INSERT INTO generation_tasks (id, batch_id, provider, model, status, archive_status, "
+        "created_at, updated_at) VALUES ('regen-ready', 'can-regen', 'fake_h3', 'stub', "
+        "'SUCCEEDED', 'DIRECT', now(), now()), ('regen-failed', 'can-regen', 'fake_h3', "
+        "'stub', 'FAILED', 'PENDING', now(), now())"
+    )
+    assert can_regenerate() is False
+    biz.execute("UPDATE generation_tasks SET submitted_at=now() WHERE id='regen-failed'")
+    # 归档已恢复，但主任务还没收到下一次轮询。此时不得诱导再次付费。
+    for item in (
+        list_replica_pipelines(biz, actor)["items"][0],
+        read_replica_pipeline(pipeline_id, biz, actor),
+    ):
+        assert item["quantity"] == item["deliverableCount"] == 1
+        assert item["canRegenerate"] is False
+        assert item["progress"]["label"] == "成片已恢复，正在同步"
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET quote_snapshot=%s WHERE id=%s",
+        (json.dumps({"quantity": 2}), pipeline_id),
+    )
+    assert can_regenerate() is True
+    assert list_replica_pipelines(biz, actor)["items"][0]["canRegenerate"] is True
+    biz.execute(
+        "UPDATE generation_tasks SET superseded_by_task_id='regen-ready' WHERE id='regen-failed'"
+    )
+    assert can_regenerate() is False
+    biz.execute("UPDATE replica_pipeline_tasks SET status='CANCELLED' WHERE id=%s", (pipeline_id,))
 
 
 def test_pipeline_list_projects_running_first_frame_checkpoint_counts(

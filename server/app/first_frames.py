@@ -986,6 +986,8 @@ class ApilioFirstFrameQualityInspector:
                     f"源画面已确认人数为 {expected_person_count}，目标主体是“{expected_subject}”。"
                     "other_people_preserved 只在候选图保留了其余人物的身份、"
                     "服装、数量、位置、动作和遮挡关系时为 true。"
+                    "text_detected 只标记残留或新增的叠加字幕、标题、贴纸、水印等后期覆盖层。"
+                    "原有工装、随身物品的标识和场景招牌等实物文字不计入 text_detected。"
                     "候选服装要求为："
                     f"{expected_outfit}"
                 ),
@@ -1808,7 +1810,7 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
         "OTHER_PEOPLE_CHANGED": (
             "只替换目标主体，其他人的身份、服装、位置、动作和遮挡关系保持不变。"
         ),
-        "TEXT_DETECTED": "移除所有文字、水印、Logo、数字和符号。",
+        "TEXT_DETECTED": "清除叠加字幕、标题、贴纸和水印，保留工装、物品和场景招牌原有文字。",
     }
     unique_codes = list(dict.fromkeys(issue_codes))
     corrections = "\n".join(f"- {guidance[code]}" for code in unique_codes if code in guidance)

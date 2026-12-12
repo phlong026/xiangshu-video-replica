@@ -5751,6 +5751,9 @@ def _acquire_fair_queue_lease(
                     -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取
                     -- 防热循环与槽位抖动；开关恢复由 resume_from_suspension 清标记。
                     AND (t.error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
+                    -- 旧记录可能用排队态标记未知提交，核对前不能再次发送。
+                    AND (t.status <> 'PENDING'
+                         OR t.error_code IS DISTINCT FROM 'SUBMISSION_UNCERTAIN')
                     AND (t.next_poll_at IS NULL OR t.next_poll_at::timestamptz <= now())
                     AND EXISTS (
                         SELECT 1
@@ -5847,6 +5850,7 @@ def _acquire_global_fifo_lease(
                 AND {eligible_task_sql(conn, "generation_tasks")}
                 -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取。
                 AND (error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
+                AND (status <> 'PENDING' OR error_code IS DISTINCT FROM 'SUBMISSION_UNCERTAIN')
                 AND (next_poll_at IS NULL OR next_poll_at::timestamptz <= now())
                 AND NOT EXISTS (
                     SELECT 1

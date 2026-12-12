@@ -629,6 +629,41 @@ def test_uploaded_worker_rechecks_source_before_first_analysis_and_retry(
     assert "analysis_enqueue_kwargs" not in _stub_domains
 
 
+def test_uploaded_pipeline_never_adopts_manual_analysis_in_progress(
+    biz: BusinessConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.analysis import enqueue_analysis_task
+
+    slot = "manual-analysis"
+    pipeline_id, asset_id = _seed_uploaded_pipeline(biz, slot=slot, status=rp.STATUS_IMPORTING)
+    monkeypatch.setattr(stages, "enqueue_analysis_task", enqueue_analysis_task)
+    manual, created = enqueue_analysis_task(
+        biz,
+        project_id=f"p-{slot}",
+        asset_id=asset_id,
+        created_by_user_id=f"u-{slot}",
+        duration_seconds=8.123456,
+        request_id="manual-request",
+    )
+    assert created
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "failed"
+    row = biz.execute(
+        "SELECT status, stage_detail, analysis_task_id FROM replica_pipeline_tasks WHERE id=%s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_FAILED
+    assert row["analysis_task_id"] is None
+    assert row["stage_detail"]["failureCode"] == "ANALYSIS_CONTEXT_CONFLICT"
+    tasks = biz.execute(
+        "SELECT id, status FROM analysis_tasks WHERE project_id=%s", (f"p-{slot}",)
+    ).fetchall()
+    assert [(task["id"], task["status"]) for task in tasks] == [(manual["id"], "PENDING")]
+    receipts = biz.execute(
+        "SELECT source_id FROM billing_operations WHERE user_id=%s", (f"u-{slot}",)
+    ).fetchall()
+    assert [receipt["source_id"] for receipt in receipts] == [manual["id"]]
+
+
 def test_uploaded_analysis_credit_rejection_rolls_back_unfunded_child(
     biz: BusinessConnection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -645,6 +680,7 @@ def test_uploaded_analysis_credit_rejection_rolls_back_unfunded_child(
     ).fetchone()
     assert row is not None and row["status"] == rp.STATUS_FAILED
     assert row["stage_detail"]["failureCode"] == "INSUFFICIENT_CREDITS"
+    assert "积分不足" in row["stage_detail"]["failureMessage"]
     assert (
         biz.execute(
             "SELECT count(*) FROM analysis_tasks WHERE project_id = %s", (f"p-{slot}",)
@@ -956,6 +992,37 @@ def test_script_bridge_uses_original_script(
     assert row["status"] == rp.STATUS_FIRST_FRAMING and row["script_version_id"] == "scr-1"
 
 
+def test_script_bridge_conflict_stops_without_repeating_paid_work(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    pipeline_id = _seed_pipeline(
+        biz,
+        status=rp.STATUS_SCRIPT_VERSIONING,
+        slot="script-conflict",
+        stage_detail={"shotCardVersionId": "shot-1", "analysisVersionId": "ana-ver-1"},
+    )
+    _stub_domains["version_payload"] = {"ana-ver-1": {"analysis": {"original_script": "文案"}}}
+
+    def stale_script(conn: BusinessConnection, **kwargs: Any) -> None:
+        raise HTTPException(409, detail={"code": "SHOT_CARD_STALE", "message": "internal detail"})
+
+    monkeypatch.setattr(stages, "create_script_version", stale_script)
+    lease = _acquire(biz, slot="script-conflict")
+    assert stages.drive_pipeline_once(biz, lease) == "failed"
+    row = biz.execute(
+        "SELECT * FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_FAILED
+    assert row["stage_detail"]["failureCode"] == "SHOT_CARD_STALE"
+    assert "分镜" in row["stage_detail"]["failureMessage"]
+    assert row["stage_detail"]["retryable"] is False
+    assert row["locked_by"] is None and row["finished_at"] is not None
+    assert row["script_version_id"] is None and row["first_frame_task_id"] is None
+    assert rp.acquire_replica_pipeline(biz, worker_id="w2") is None
+
+
 def test_script_bridge_empty_copy_uses_no_narration(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:
@@ -1022,6 +1089,54 @@ def _seed_first_framing_done_stages(
         },
     }
     return pipeline_id
+
+
+@pytest.mark.parametrize(
+    ("function_name", "code"),
+    [
+        ("enqueue_source_frame_task", "SOURCE_FRAME_TASK_IDEMPOTENCY_CONFLICT"),
+        ("confirm_source_frame", "SOURCE_FRAME_CANDIDATE_NOT_FOUND"),
+        ("confirm_first_frame", "FIRST_FRAME_CANDIDATES_STALE"),
+    ],
+)
+def test_first_frame_input_changes_stop_without_repeating_work(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    function_name: str,
+    code: str,
+) -> None:
+    from fastapi import HTTPException
+
+    slot = f"ff-stale-{function_name}"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+
+    def stale(*args: Any, **kwargs: Any) -> None:
+        raise HTTPException(409, detail={"code": code, "message": "internal stale input"})
+
+    monkeypatch.setattr(stages, function_name, stale)
+    if function_name != "enqueue_source_frame_task":
+        assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    if function_name == "confirm_first_frame":
+        assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+        _stub_domains["sub_status"][("first_frame_tasks", "ff-1")] = (
+            "SUCCEEDED",
+            {"result_version_id": "ffc-1"},
+        )
+        _stub_domains["version_payload"]["ffc-1"] = {
+            "candidates": [{"asset_id": "first", "quality": {"passed": True}}]
+        }
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "failed"
+    result = biz.execute(
+        "SELECT status, stage_detail, locked_by FROM replica_pipeline_tasks WHERE id=%s",
+        (pipeline_id,),
+    ).fetchone()
+    assert result["status"] == rp.STATUS_FAILED and result["locked_by"] is None
+    assert result["stage_detail"]["failureCode"] == code
+    assert "internal" not in result["stage_detail"]["failureMessage"]
+    assert "compile_request" not in _stub_domains
 
 
 def test_first_framing_source_stage_picks_opening_frame(
@@ -1793,13 +1908,31 @@ def test_compose_conflict_fails_with_domain_code(
     assert result.failure_code == code
 
 
-def test_needs_review_without_batch_fails_loudly(biz: BusinessConnection) -> None:
-    """观察态由 M5 分派：无批次引用时显式失败而非静默空转."""
-    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_NEEDS_REVIEW, slot="obs")
-    assert pipeline_id == "rplc-stg-obs"
+@pytest.mark.parametrize("status", [rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW])
+@pytest.mark.parametrize("batch_id", [None, "deleted-batch"])
+def test_missing_generation_batch_freezes_and_backs_off(
+    biz: BusinessConnection, status: str, batch_id: str | None
+) -> None:
+    pipeline_id = _seed_pipeline(biz, status=status, slot="obs")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET batch_id = %s WHERE id = %s", (batch_id, pipeline_id)
+    )
     lease = _acquire(biz, slot="obs")
-    result = stages.run_pipeline_stage(biz, lease)
-    assert result.kind == "failed" and result.failure_code == "GENERATION_BATCH_MISSING"
+    assert stages.drive_pipeline_once(biz, lease) == "waiting"
+    row = biz.execute(
+        "SELECT *, EXTRACT(EPOCH FROM (next_poll_at - clock_timestamp())) AS delay "
+        "FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewCode"] == "GENERATION_BATCH_MISSING"
+    assert row["stage_detail"]["uncertain"] is True and row["batch_id"] == batch_id
+    assert row["finished_at"] is None and row["locked_until"] is None
+    assert rp.POLL_BACKOFF_CAP_SECONDS - 5 <= row["delay"] <= rp.POLL_BACKOFF_CAP_SECONDS
+    assert not rp.issue_submit_intent(
+        biz, pipeline_id=pipeline_id, domain="generation", sub_task_id="unverified", attempt=1
+    )
+    assert rp.acquire_replica_pipeline(biz, worker_id="w2") is None
 
 
 def test_first_frame_retry_resets_json_breakpoint_in_real_pg(

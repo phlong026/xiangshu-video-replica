@@ -36,7 +36,12 @@ from app.character_identity import REQUIRED_CHARACTER_VIEW_TYPES, encode_json
 from app.customer_fence import get_business_db
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool
 from app.db_portable import BusinessConnection
-from app.first_frames import ApilioImageProvider, FakeFirstFrameQualityInspector, GeneratedImage
+from app.first_frames import (
+    ApilioImageProvider,
+    FakeFirstFrameQualityInspector,
+    GeneratedImage,
+    RetryableImageProviderFailed,
+)
 from app.storage import FakeStorageAdapter
 
 DATABASE = "replica_single_confirmation_e2e_test"
@@ -550,10 +555,11 @@ class _GroupQualityInspector(FakeFirstFrameQualityInspector):
 class _GroupImageProvider(ApilioImageProvider):
     """本地模拟异步生图，只接受已知回执；重复 POST 能由调用次数查出。"""
 
-    def __init__(self, picture: bytes, *, interrupt_polling: bool) -> None:
+    def __init__(self, picture: bytes, *, frame_case: str) -> None:
         self.picture = picture
         self.calls = 0
-        self.interrupt_polling = interrupt_polling
+        self.frame_case = frame_case
+        self.interrupt_polling = frame_case == "receipt"
 
     @property
     def account_fingerprint(self) -> str:
@@ -562,6 +568,12 @@ class _GroupImageProvider(ApilioImageProvider):
     def submit_edit(self, **kwargs: Any) -> str:
         self.calls += 1
         assert _picture_people(kwargs["source_image"].content) == 4
+        if self.calls == 1 and self.frame_case == "unknown":
+            raise RetryableImageProviderFailed("提交后连接中断")
+        if self.calls == 1 and self.frame_case in {"rate-limit", "changed"}:
+            if self.frame_case == "changed":
+                self.provider_name = "other-image-service"
+            raise RetryableImageProviderFailed("HTTP 429", rate_limited=True)
         return "isolated-original-receipt"
 
     def poll_edit(self, task_id: str, *, output_count: int) -> list[GeneratedImage]:
@@ -588,16 +600,21 @@ def _fake_video_frames(_content: bytes) -> list[Any]:
 
 
 @pytest.mark.parametrize(
-    ("source_kind", "duration_seconds", "candidate_people"),
+    ("source_kind", "duration_seconds", "candidate_people", "frame_case"),
     [
-        ("upload", 15, 4),
-        ("upload", 24, 4),
-        ("catalog", 15, 4),
-        ("catalog", 24, 4),
-        ("catalog", 15, 3),
+        ("upload", 15, 4, "normal"),
+        ("upload", 24, 4, "receipt"),
+        ("catalog", 15, 4, "normal"),
+        ("catalog", 24, 4, "normal"),
+        ("catalog", 15, 3, "normal"),
+        ("catalog", 15, 4, "insufficient-total"),
+        ("catalog", 15, 4, "insufficient-legacy"),
+        ("catalog", 15, 4, "rate-limit"),
+        ("catalog", 15, 4, "changed"),
+        ("catalog", 15, 4, "unknown"),
     ],
 )
-def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
+def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     dsn: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -605,9 +622,10 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
     source_kind: str,
     duration_seconds: int,
     candidate_people: int,
+    frame_case: str,
     storage: FakeStorageAdapter,
 ) -> None:
-    """同一总价授权的 pipeline 自动出片；仅媒体/模型边界使用隔离 Fake。"""
+    """真实编排验证成片、质检拒绝和首帧费用准入，仅媒体与模型边界使用隔离 Fake。"""
     from app.analysis import FakeGemini
     from app.generation import FakeH3Provider
     from app.generation_worker import run_pg_worker_once
@@ -621,8 +639,10 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
             person_count=4, subject="最左侧穿红衣的讲解者", composition="四人同框，主讲人居左"
         )
     candidate = _group_picture(count=candidate_people, replace_lead=True)
-    exercise_recovery = source_kind == "upload" and duration_seconds == 24
-    image_provider = _GroupImageProvider(candidate, interrupt_polling=exercise_recovery)
+    exercise_recovery = frame_case == "receipt"
+    insufficient_balance = frame_case.startswith("insufficient-")
+    image_provider = _GroupImageProvider(candidate, frame_case=frame_case)
+    monkeypatch.setattr("app.generation_worker._sleep_rate_limit_backoff", lambda *_args: None)
     recovered = False
     inspector = _GroupQualityInspector()
     reference_content = _write_mp4_fixture(
@@ -647,7 +667,9 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
         video_id = source_asset_id
     else:
         video_id, character_version_id = _seed_case(
-            dsn, duration_seconds=duration_seconds, case_kind=f"catalog-{candidate_people}"
+            dsn,
+            duration_seconds=duration_seconds,
+            case_kind=f"catalog-{candidate_people}-{frame_case}",
         )
         project_id = None
         source_asset_id = None
@@ -679,9 +701,9 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
         "character_version_id": character_version_id,
         "idempotency_key": idempotency_key,
         "preprocess_acknowledged": True,
-        "total_quote_token": quote.json()["quoteToken"],
-        "max_total_credits": total,
     }
+    if frame_case != "insufficient-legacy":
+        start_payload.update(total_quote_token=quote.json()["quoteToken"], max_total_credits=total)
     if source_kind == "upload":
         start_path = "/api/viral/replica-pipelines/upload"
         start_payload.update(project_id=project_id, source_asset_id=source_asset_id)
@@ -705,6 +727,13 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
     assert initial["status"] == "ENQUEUED" and not initial.get("batchId")
     replay = client.post(start_path, json=start_payload)
     assert replay.status_code == 202 and replay.json()["id"] == pipeline_id
+    if insufficient_balance:
+        # 受理后另一笔消费用掉余额，剩余积分仅够拆解。旧客户端和总价授权均应安全停止。
+        with psycopg.connect(dsn) as raw:
+            raw.execute(
+                "UPDATE wallets SET available_credits = %s WHERE user_id = %s",
+                (quote.json()["analysisCredits"], ACTOR_ID),
+            )
 
     monkeypatch.setenv(DATABASE_URL_ENV, dsn)
     monkeypatch.delenv("VIDEO_REPLICA_CUSTOMER_PRODUCTION", raising=False)
@@ -782,6 +811,17 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
                         saw_uncertain = True
                 if status == "FIRST_FRAMING":
                     assert listed_task()["status"] == "FIRST_FRAMING"
+                    if frame_case == "unknown" and image_provider.calls:
+                        assert listed_task()["firstFrame"]["reviewState"] == "submission_uncertain"
+                        if saw_uncertain:
+                            break
+                        saw_uncertain = True
+                if frame_case == "changed" and status == "FAILED":
+                    assert row[1]["failureCode"] == "IMAGE_TASK_PROVIDER_CHANGED"
+                    break
+                if insufficient_balance and status == "FAILED":
+                    assert row[1]["failureCode"] == "INSUFFICIENT_CREDITS"
+                    break
                 if candidate_people != 4 and status == "FAILED":
                     assert row[1]["failureCode"] == "FIRST_FRAME_QUALITY_REJECTED"
                     break
@@ -806,7 +846,30 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
     assert recovered == exercise_recovery
     final_item = listed_task()
     assert final_item["title"] == initial["title"]
-    assert image_provider.calls == 1
+    if insufficient_balance:
+        assert "积分不足" in final_item["failure"]["message"]
+        assert final_item["status"] == "FAILED" and not final_item.get("batchId")
+        assert _wallet(dsn) == (0, 0)
+        with psycopg.connect(dsn) as raw:
+            assert raw.execute(
+                "SELECT count(*) FROM first_frame_tasks WHERE project_id = %s",
+                (final_item["projectId"],),
+            ).fetchone() == (0,)
+        assert image_provider.calls == 0
+        return
+    assert image_provider.calls == (2 if frame_case == "rate-limit" else 1)
+    if frame_case in {"changed", "unknown"}:
+        assert not final_item.get("batchId")
+        assert _wallet(dsn) == ((9991, 6) if frame_case == "unknown" else (9997, 0))
+        return
+    if frame_case == "rate-limit":
+        with psycopg.connect(dsn) as raw:
+            assert raw.execute(
+                "SELECT f.attempt, b.state FROM first_frame_tasks f "
+                "LEFT JOIN billing_operations b ON b.source_id=f.id AND b.service='first_frame' "
+                "WHERE f.project_id = %s",
+                (final_item["projectId"],),
+            ).fetchall() == [(2, "SUCCEEDED")]
     response = client.get(f"/api/viral/replica-pipelines/{pipeline_id}")
     assert response.status_code == 200, response.text
     detail = response.json()

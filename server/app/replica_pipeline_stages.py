@@ -7,6 +7,7 @@
 每次被领取执行一个 handler：
 - ``StageResult(kind="advanced")``：已按转换表迁移到下一状态（含子任务引用回填）；
 - ``StageResult(kind="waiting")``：子任务未完成/需下轮再观察（调用方 set_next_poll）；
+- ``StageResult(kind="review")``：成片收据或提交结果待核对，保留在途资格；
 - ``StageResult(kind="failed")``：失败出口（调用方 settle_failure，DRAINING 由
   ``_failure_exit_status`` 裁决）。
 """
@@ -19,6 +20,8 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
+
+from fastapi import HTTPException
 
 from app import replica_pipeline as rp
 from app.analysis import enqueue_analysis_task, insert_version
@@ -138,7 +141,7 @@ def auto_confirm_authorized_pipeline(conn: BusinessConnection, **kwargs: Any) ->
 
 @dataclass(frozen=True)
 class StageResult:
-    kind: str  # "advanced" | "waiting" | "failed"
+    kind: str  # "advanced" | "waiting" | "review" | "failed"
     failure_code: str = ""
     failure_message: str = ""
     retryable: bool = False
@@ -240,8 +243,6 @@ def _version_payload(conn: BusinessConnection, version_id: str) -> dict[str, obj
 
 def _shot_output_duration(conn: BusinessConnection, detail: dict[str, object]) -> int:
     """和编译器使用同一分镜时间轴，避免目录估算时长覆盖实际媒体时长。"""
-    from fastapi import HTTPException
-
     version_id = detail.get("shotCardVersionId")
     payload = _version_payload(conn, version_id) if isinstance(version_id, str) else None
     if payload is None:
@@ -296,10 +297,8 @@ def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease)
     # 生成域与观察态（M5）。
     from app import replica_pipeline_generation as generation
 
-    if status == rp.STATUS_GENERATING:
+    if status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW}:
         return generation.observe_generation(conn, lease, row)
-    if status == rp.STATUS_NEEDS_REVIEW:
-        return generation.observe_needs_review(conn, lease, row)
     if status == rp.STATUS_NEEDS_REVIEW_SETTLED:
         return generation.observe_settled_recovery(conn, lease, row)
     return _failed("STAGE_UNSUPPORTED", f"状态 {status} 无执行器。")
@@ -397,8 +396,6 @@ def _enqueue_source_analysis(
     *,
     advance: bool = True,
 ) -> StageResult:
-    from fastapi import HTTPException
-
     if lease.platform == "upload" and asset_id != lease.video_id:
         return _failed("REPLICA_SOURCE_INVALID", "上传来源与受理记录不一致。")
     detail = _stage_detail(row)
@@ -460,7 +457,7 @@ def _enqueue_source_analysis(
                     quantity=1,
                     user_id=lease.owner_user_id,
                 )
-            analysis_task, _created = enqueue_analysis_task(
+            analysis_task, created = enqueue_analysis_task(
                 conn,
                 project_id=lease.project_id,
                 asset_id=asset_id,
@@ -471,6 +468,17 @@ def _enqueue_source_analysis(
                     None if authorization is None else authorization["analysisSnapshot"]
                 ),
             )
+            # 拆解域按项目和素材复用在途任务。不能把手动拆解挂到编排上，
+            # 否则停机挂起、取消和费用汇总都会错误地作用到别的请求。
+            if not created and (
+                analysis_task["request_id"] != analyze_key
+                or analysis_task["created_by_user_id"] != lease.owner_user_id
+            ):
+                raise rp.ReplicaPipelineError(
+                    409,
+                    "ANALYSIS_CONTEXT_CONFLICT",
+                    "该素材已有其他拆解任务，请等待原任务完成后再发起复刻。",
+                )
         except rp.ReplicaPipelineError as exc:
             conn.execute("ROLLBACK TO SAVEPOINT replica_analysis_enqueue")
             conn.execute("RELEASE SAVEPOINT replica_analysis_enqueue")
@@ -481,6 +489,8 @@ def _enqueue_source_analysis(
             code = "ANALYSIS_PRECHECK_FAILED"
             if isinstance(exc.detail, dict) and isinstance(exc.detail.get("code"), str):
                 code = exc.detail["code"]
+            if code == "INSUFFICIENT_CREDITS":
+                return _failed(code, "可用积分不足，拆解未开始。请核对账户余额。")
             return _failed(code, "素材或生成档位当前不可用，请检查后重试。")
         conn.execute("RELEASE SAVEPOINT replica_analysis_enqueue")
     _save_stage_detail(conn, lease.id, detail)
@@ -638,9 +648,19 @@ def _stage_bridge_script(
         text=text,
         shot_card_version_id=shot_card_version_id,
     )
-    script_version = create_script_version(
-        conn, project_id=lease.project_id, actor=actor, request=request
-    )
+    try:
+        script_version = create_script_version(
+            conn, project_id=lease.project_id, actor=actor, request=request
+        )
+    except HTTPException as exc:
+        # 人工修改分镜后，反复用旧版本保存只会等到执行超时。保留原项目供复核。
+        if exc.status_code not in {400, 403, 404, 409, 422}:
+            raise
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else None
+        return _failed(
+            code if isinstance(code, str) and code else "SCRIPT_SAVE_FAILED",
+            "文案保存失败，请在原项目核对最新分镜和文案。",
+        )
     detail["scriptSource"] = request.source
     _save_stage_detail(conn, lease.id, detail)
     rp.advance_status(
@@ -671,11 +691,21 @@ def _stage_first_framing(
     detail = _stage_detail(row)
     first_frame = cast(dict[str, object], detail.setdefault("firstFrame", {}))
     substage = str(first_frame.get("substage") or "source_frames")
-    if substage == "source_frames":
-        return _first_frame_source_frames(conn, lease, row, detail, first_frame)
-    if substage == "candidates":
-        return _first_frame_candidates(conn, lease, row, detail, first_frame)
-    return _failed("FIRST_FRAME_SUBSTAGE_INVALID", "首帧子步骤异常。")
+    try:
+        if substage == "source_frames":
+            return _first_frame_source_frames(conn, lease, row, detail, first_frame)
+        if substage == "candidates":
+            return _first_frame_candidates(conn, lease, row, detail, first_frame)
+        return _failed("FIRST_FRAME_SUBSTAGE_INVALID", "首帧子步骤异常。")
+    except HTTPException as exc:
+        # 原项目重新抽帧或更换素材后，旧候选不再有效。不能持旧版本反复确认。
+        if exc.status_code not in {400, 403, 404, 409, 422}:
+            raise
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else None
+        return _failed(
+            code if isinstance(code, str) and code else "FIRST_FRAME_INPUT_INVALID",
+            "开场画面或首帧候选已不可用，请在原项目核对素材和选图。",
+        )
 
 
 def _first_frame_source_frames(
@@ -857,12 +887,12 @@ def _first_frame_candidates(
         return _failed("FIRST_FRAME_NO_SELECTION", "缺少源帧选定。")
     task_id = first_frame.get("candidateTaskId")
     if not isinstance(task_id, str) or not task_id:
-        from fastapi import HTTPException
-
+        shot_version = detail.get("shotCardVersionId")
+        if not isinstance(shot_version, str):
+            return _failed("FIRST_FRAME_OPENING_UNVERIFIED", "缺少已确认分镜，请在原项目继续。")
+        # 首帧域先插任务再预占。准入被拒时须撤销子任务，避免父任务记录失败后仍有生图工作出队。
+        conn.execute("SAVEPOINT replica_first_frame_enqueue")
         try:
-            shot_version = detail.get("shotCardVersionId")
-            if not isinstance(shot_version, str):
-                return _failed("FIRST_FRAME_OPENING_UNVERIFIED", "缺少已确认分镜，请在原项目继续。")
             # 拆解会用实际媒体时长校正目录估算；新付费首帧前复查，
             # 已有在途候选只观察，不因价目变化重复提交或丢弃产物。
             duration_seconds = _shot_output_duration(conn, detail)
@@ -884,8 +914,10 @@ def _first_frame_candidates(
                     user_id=lease.owner_user_id,
                 )
             if "sourceFrameTimeSeconds" not in first_frame:
-                return _failed(
-                    "FIRST_FRAME_ALIGNMENT_REQUIRED", "原开场帧未通过对齐检查，请在原项目继续。"
+                raise rp.ReplicaPipelineError(
+                    409,
+                    "FIRST_FRAME_ALIGNMENT_REQUIRED",
+                    "原开场帧未通过对齐检查，请在原项目继续。",
                 )
             character_version_id, reference_selection_id = _resolve_character_binding(
                 conn, lease, selection_id, actor=actor
@@ -909,21 +941,22 @@ def _first_frame_candidates(
                 ),
                 pipeline_id=lease.id if authorization is not None else None,
             )
-        except rp.ReplicaPipelineError as exc:
-            # 确定性业务失败转失败出口（不重试、转手动），而不是让异常穿透
-            # driver（评审 A-r2#7：穿透就不会 settle_failure，「转手动」不落库）。
-            return _failed(exc.code, exc.message, retryable=False)
-        except HTTPException as exc:
-            # 档位不可用或参考选择过期等域异常不能穿透 driver，
-            # 否则失败状态不落库。
+        except (rp.ReplicaPipelineError, HTTPException) as exc:
+            conn.execute("ROLLBACK TO SAVEPOINT replica_first_frame_enqueue")
+            conn.execute("RELEASE SAVEPOINT replica_first_frame_enqueue")
+            if isinstance(exc, rp.ReplicaPipelineError):
+                return _failed(exc.code, exc.message, retryable=False)
             detail_code = exc.detail
             code = "REPLICA_PIPELINE_CHARACTER_STALE"
             message = "生成前置检查未通过，请转手动处理。"
             if isinstance(detail_code, dict) and isinstance(detail_code.get("code"), str):
                 code = detail_code["code"]
-            if code == "LONG_DURATION_TIER_DISABLED":
+            if code == "INSUFFICIENT_CREDITS":
+                message = "可用积分不足，首帧未生成。请核对账户余额和已结算的拆解费用。"
+            elif code == "LONG_DURATION_TIER_DISABLED":
                 message = "当前未开放 16–30 秒生成，请转手动处理。"
             return _failed(code, message, retryable=False)
+        conn.execute("RELEASE SAVEPOINT replica_first_frame_enqueue")
         first_frame["candidateTaskId"] = str(task["id"])
         first_frame["characterVersionId"] = character_version_id
         first_frame["characterReferenceSelectionId"] = reference_selection_id
@@ -1148,8 +1181,6 @@ def _stage_compose(
     （TIMELINE_CONFIRMATION_REQUIRED / FIRST_FRAME_ALIGNMENT_REQUIRED）
     不自动代答——落失败出口转手动（人工链路本就有对应交互分支）。
     """
-    from fastapi import HTTPException
-
     detail = _stage_detail(row)
     script_version_id = detail.get("scriptVersionId")
     shot_card_version_id = detail.get("shotCardVersionId")
@@ -1286,9 +1317,10 @@ def _enqueue_analysis_again(
 
 
 def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease) -> str:
-    """worker 侧一次驱动：advanced/waiting/failed 的统一收尾（评审 A-r1#8）.
+    """worker 侧一次驱动：统一处理阶段结果与租约释放。
 
     - waiting → set_next_poll（退避，等待期不占执行槽）；
+    - review → 待核对并退避，不得按失败结清或重新生成；
     - failed → 业务重试预算内：原子递增 stage_retry_no、清理本阶段子任务引用、
       下一轮同状态重新入队（操作键换新键，首帧域不会重放失败终态）；
       预算耗尽 → settle_failure（DRAINING/终态由 _failure_exit_status 裁决）。
@@ -1312,6 +1344,9 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
         )
         return "failed"
     result = run_pipeline_stage(conn, lease)
+    if result.kind == "review":
+        rp.defer_generation_review(conn, lease, code=result.failure_code)
+        return "waiting"
     if result.kind == "waiting":
         rp.set_next_poll(conn, lease, wait_failures=1)
         return "waiting"

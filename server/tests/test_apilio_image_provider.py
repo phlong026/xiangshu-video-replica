@@ -1317,6 +1317,49 @@ def test_multi_person_quality_accepts_target_replacement_with_bystanders_preserv
     assert quality.issue_codes == []
 
 
+def test_first_frame_inspection_and_retry_distinguish_overlays_from_scene_text():
+    from app.first_frames import (
+        ApilioFirstFrameQualityInspector,
+        GeneratedImage,
+        evaluate_first_frame_candidate_quality,
+        quality_retry_prompt,
+    )
+
+    inspection = {
+        "person_count": 1,
+        "identity_match_score": 0.95,
+        "full_person_reconstruction_score": 0.95,
+        "outfit_match_score": 0.95,
+        "pose_preserved": True,
+        "framing_preserved": True,
+        "scene_preserved": True,
+        "anatomy_valid": True,
+        "head_only_replacement_detected": False,
+        "original_body_retained": False,
+        "other_people_preserved": True,
+        "text_detected": True,
+        "notes": [],
+    }
+    response = {"choices": [{"message": {"content": json.dumps(inspection)}}]}
+    transport = FakeApilioTransport(response_body=json.dumps(response).encode())
+    inspector = ApilioFirstFrameQualityInspector(api_key="test-key", transport=transport)
+    candidate = inspector.inspect_candidate(
+        source_image=image(b"source", "image/jpeg", "source.jpg"),
+        character_reference_images=[image(b"reference", "image/jpeg", "reference.jpg")],
+        candidate=GeneratedImage(content=b"candidate", content_type="image/png"),
+        expected_outfit="带标识的工装",
+        expected_person_count=1,
+        expected_subject="主讲人",
+    )
+    quality = evaluate_first_frame_candidate_quality(candidate, attempt=1)
+    assert not quality.passed and quality.issue_codes == ["TEXT_DETECTED"]
+    prompt = json.loads(transport.requests[0].body)["messages"][0]["content"][0]["text"]
+    assert "叠加字幕" in prompt and "不计入 text_detected" in prompt
+    correction = quality_retry_prompt("保留原画面", quality.issue_codes, attempt=2)
+    assert "叠加字幕" in correction and "移除所有文字" not in correction
+    assert "招牌" in correction and "工装" in correction
+
+
 def test_multi_person_resume_rechecks_legacy_quality_without_bystander_evidence():
     from types import SimpleNamespace
 
