@@ -83,6 +83,7 @@ import {
 import { updateCopyExtractionProgress } from "./copyExtractionProgress";
 import { hasRef2vaStructure } from "./referencePrompt";
 import { createDraft } from "./state";
+import { replicaSubmissionReviewLabel } from "./taskResults";
 import type {
   StudioAsset,
   StudioAvatar,
@@ -899,6 +900,10 @@ export function sameTasks(a: StudioTask[], b: StudioTask[]): boolean {
       task.id === other.id &&
       task.title === other.title &&
       task.status === other.status &&
+      task.backendStatus === other.backendStatus &&
+      task.submissionUncertain === other.submissionUncertain &&
+      task.canRegenerate === other.canRegenerate &&
+      task.quantity === other.quantity &&
       task.progress === other.progress &&
       task.progressLabel === other.progressLabel &&
       task.updatedAt === other.updatedAt &&
@@ -1002,6 +1007,7 @@ function replicaTask(
   batch?: GenerationBatchListItem,
 ): StudioTask {
   const batchTask = batch ? studioTask(batch) : undefined;
+  const reviewLabel = replicaSubmissionReviewLabel(pipeline);
   return {
     ...batchTask,
     id: pipeline.id,
@@ -1009,12 +1015,16 @@ function replicaTask(
     backendId: pipeline.id,
     backendStatus: pipeline.status,
     batchId: pipeline.batchId,
+    canRegenerate: pipeline.canRegenerate,
+    quantity: pipeline.quantity ?? batch?.quantity,
+    deliverableCount: pipeline.deliverableCount ?? batchTask?.deliverableCount,
     projectId: pipeline.projectId,
     title: pipeline.title,
     type: "视频复刻",
-    status: replicaTaskStatus(pipeline.status),
+    status: reviewLabel ? "uncertain" : replicaTaskStatus(pipeline.status),
+    submissionUncertain: Boolean(reviewLabel),
     progress: undefined,
-    progressLabel: pipeline.progress.label,
+    progressLabel: reviewLabel ?? pipeline.progress.label,
     progressStep: pipeline.progress.step,
     progressTotal: pipeline.progress.total,
     submitted: pipeline.createdAt,
@@ -1045,22 +1055,11 @@ function replicaTaskFromStatus(
 ): StudioTask {
   const stageSourceAssetId = pipeline.stageDetail?.sourceAssetId;
   const pipelineTask = replicaTask({
-    id: pipeline.id,
-    projectId: pipeline.projectId,
-    platform: pipeline.platform,
-    videoId: pipeline.videoId,
+    ...pipeline,
     title: pipeline.title || pipeline.sourceTitle || "复刻视频",
     sourceTitle: pipeline.sourceTitle || "",
-    status: pipeline.status,
-    stage: pipeline.stage,
-    createdAt: pipeline.createdAt,
     updatedAt: pipeline.updatedAt || pipeline.createdAt,
-    batchId: pipeline.batchId,
-    durationSeconds: pipeline.durationSeconds,
-    coverUrl: pipeline.coverUrl,
-    failure: pipeline.failure,
     progress: pipeline.progress || { step: 0, total: 5, label: "读取任务状态" },
-    firstFrame: pipeline.firstFrame,
   });
   pipelineTask.sourceAssetId =
     typeof stageSourceAssetId === "string" && stageSourceAssetId
@@ -1075,7 +1074,8 @@ function replicaTaskFromStatus(
   return {
     ...batchTask,
     ...pipelineTask,
-    deliverableCount: batchTask.deliverableCount,
+    quantity: pipeline.quantity ?? batch.quantity,
+    deliverableCount: pipeline.deliverableCount ?? batchTask.deliverableCount,
     credits: batchTask.credits,
     resultId: batchTask.resultId,
   };

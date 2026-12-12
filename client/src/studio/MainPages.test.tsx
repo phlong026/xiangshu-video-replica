@@ -1036,6 +1036,156 @@ describe("V1.4 任务详情真实成片预览", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("首帧结果不明时核对原复刻详情，不跳到没有该任务的成片批次列表", async () => {
+    const pending: StudioTask = {
+      id: "pipe-uncertain",
+      backendId: "pipe-uncertain",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "uncertain",
+      title: "原首帧待核对",
+      submitted: "2026-12-03T12:00:00Z",
+      progressLabel: "首帧结果待核对",
+      submissionUncertain: true,
+    };
+    const value = studio(pending.id, {
+      state: {
+        ...createState("task-detail"),
+        selectedTaskId: pending.id,
+        selectedTaskKind: "replica_pipeline",
+        selectedTaskBackendId: pending.id,
+      },
+      data: data([pending]),
+    });
+    loadStudioTaskDetail.mockResolvedValue(pending);
+    useStudio.mockReturnValue(value);
+    render(<TaskDetailPage />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "核对任务状态" }),
+    );
+    expect(value.openLive).not.toHaveBeenCalled();
+    expect(loadStudioTaskDetail).toHaveBeenCalledTimes(2);
+    expect(
+      await screen.findByText(/首帧结果待核对.*无需重复提交/),
+    ).toBeVisible();
+    expect(retryStudioTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["FIRST_FRAMING", true, undefined, false],
+    ["GENERATING", true, undefined, false],
+    ["NEEDS_REVIEW_SETTLED", false, false, false],
+    ["NEEDS_REVIEW_SETTLED", false, true, true],
+    ["NEEDS_REVIEW_SETTLED", false, undefined, true],
+  ] as const)(
+    "复刻再创作入口遵守回执和重做许可，%s / %s / %s",
+    (backendStatus, submissionUncertain, canRegenerate, visible) => {
+      const task: StudioTask = {
+        ...taskA,
+        type: "视频复刻",
+        backendKind: "replica_pipeline",
+        status: "uncertain",
+        backendStatus,
+        submissionUncertain,
+        canRegenerate,
+      };
+      useStudio.mockReturnValue(studio(task.id, { data: data([task]) }));
+      render(<TaskDetailPage />);
+      for (const name of ["调整脚本", "更换素材", "新建草稿"])
+        expect(Boolean(screen.queryByRole("button", { name }))).toBe(visible);
+    },
+  );
+
+  it("成片恢复同步时，列表与详情只保留查看结果，不再引导重做", () => {
+    const task: StudioTask = {
+      ...taskA,
+      type: "视频复刻",
+      backendKind: "replica_pipeline",
+      backendStatus: "NEEDS_REVIEW_SETTLED",
+      status: "uncertain",
+      progressLabel: "待核对",
+      progressStep: 4,
+      progressTotal: 5,
+      deliverableCount: 2,
+      quantity: 2,
+    };
+    useStudio.mockReturnValue(studio(task.id, { data: data([task]) }));
+    loadTaskPreview.mockReturnValue(new Promise(() => {}));
+    const view = render(<TasksPage />);
+    expect(screen.getByText(/成片已恢复，正在同步/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "查看结果" })).toBeVisible();
+    view.rerender(<TaskDetailPage />);
+    expect(screen.getByText(/成片已恢复，正在同步/)).toBeVisible();
+    expect(screen.queryByText(/其余任务的提交结果待核对/)).toBeNull();
+    expect(
+      screen.queryByRole("button", {
+        name: /调整脚本|更换素材|新建草稿|核对任务状态/,
+      }),
+    ).toBeNull();
+  });
+
+  it("打开复刻详情后阶段推进会更新预占、结算和原项目入口", async () => {
+    const initial: StudioTask = {
+      id: "pipe-live",
+      backendId: "pipe-live",
+      backendKind: "replica_pipeline",
+      backendStatus: "IMPORTING",
+      status: "running",
+      type: "视频复刻",
+      title: "复刻进度更新",
+      submitted: "2026-12-03T12:00:00Z",
+      feeSummary: { settledCredits: 0, reservedCredits: 6, newCredits: 0 },
+    };
+    const failed: StudioTask = {
+      ...initial,
+      status: "failed",
+      backendStatus: "FAILED",
+      projectId: "real-project",
+    };
+    const value = studio(initial.id, {
+      state: {
+        ...createState("task-detail"),
+        selectedTaskId: initial.id,
+        selectedTaskKind: "replica_pipeline",
+        selectedTaskBackendId: initial.id,
+      },
+      data: data([initial]),
+      updateData: (update) => {
+        value.data = update(value.data);
+      },
+    });
+    loadStudioTaskDetail.mockResolvedValueOnce(initial).mockResolvedValue({
+      ...failed,
+      sourceAssetId: "imported-video",
+      feeSummary: { settledCredits: 30, reservedCredits: 0, newCredits: 0 },
+    });
+    useStudio.mockReturnValue(value);
+    const view = render(<TaskDetailPage />);
+    expect(await screen.findByText("6 积分")).toBeVisible();
+    value.data = data([failed]);
+    view.rerender(<TaskDetailPage />);
+    expect(await screen.findByText("30 积分")).toBeVisible();
+    expect(screen.queryByText("6 积分")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "打开原项目继续" }),
+    ).toBeVisible();
+    value.data = data([
+      { ...value.data.tasks[0], updatedAt: "2026-12-03T12:00:01Z" },
+    ]);
+    view.rerender(<TaskDetailPage />);
+    expect(loadStudioTaskDetail).toHaveBeenCalledTimes(2);
+    // 深链先取到详情、工作区首屏列表后返回，同一终态的列表没有详情专属字段。
+    value.data = data([{ ...failed, feeSummary: undefined }]);
+    view.rerender(<TaskDetailPage />);
+    expect(await screen.findByText("30 积分")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "打开原项目继续" }),
+    ).toBeVisible();
+    view.rerender(<TaskDetailPage />);
+    expect(loadStudioTaskDetail.mock.calls.length).toBeLessThanOrEqual(3);
+  });
+
   it("失败复刻无生成批次时仍显示预处理账单、首帧对照并可回原项目", async () => {
     const failedReplica: StudioTask = {
       id: "pipeline-failed-billing",
@@ -2987,6 +3137,8 @@ describe("V1.4 任务中心列表", () => {
 
     const row = screen.getByText(queuedReplica.title).closest("tr");
     expect(within(row as HTMLElement).getByText("等待调度")).toBeVisible();
+    expect(screen.getByRole("button", { name: "查看详情" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "取消任务" })).toBeNull();
     expect(
       within(row as HTMLElement).queryByRole("progressbar"),
     ).not.toBeInTheDocument();

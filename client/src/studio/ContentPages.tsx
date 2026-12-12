@@ -101,7 +101,11 @@ import {
   PublishRecordsPanel,
 } from "./PublishRecordsPanel";
 import { createDraft } from "./state";
-import { taskHasDeliverable } from "./taskResults";
+import {
+  replicaDeliverySyncLabel,
+  replicaSubmissionReviewLabel,
+  taskHasDeliverable,
+} from "./taskResults";
 import type {
   ReplicaSource,
   StudioAsset,
@@ -586,6 +590,15 @@ export const REPLICA_STAGE_LABELS: Record<string, string> = {
   EXPIRED: "已过期",
 };
 
+// NEEDS_REVIEW_SETTLED 仍有可能通过原任务的结果恢复而交付。
+const REPLICA_TERMINAL_STATUSES = new Set([
+  "DELIVERED",
+  "DELIVERED_PARTIAL",
+  "FAILED",
+  "CANCELLED",
+  "EXPIRED",
+]);
+
 /**
  * 全自动复刻入口与状态控制（M8 v1）.
  *
@@ -679,6 +692,8 @@ function ReplicaPipelineControl({
   const sourceId = uploadedSource?.assetId ?? video.nativeId;
   const [pipelineId, setPipelineId] = useState<string | null>(null);
   const [status, setStatus] = useState<ReplicaPipelineStatus | null>(null);
+  const [progressUnavailable, setProgressUnavailable] = useState(false);
+  const terminal = REPLICA_TERMINAL_STATUSES.has(status?.status ?? "");
   const [quote, setQuote] = useState<ReplicaPipelineQuote | null>(null);
   const [reviewedVersion, setReviewedVersion] = useState<string>();
   const [quoteError, setQuoteError] = useState<string | null>(null);
@@ -806,13 +821,17 @@ function ReplicaPipelineControl({
   }, [sourcePlatform, sourceId, recoveryAttempt]);
 
   useEffect(() => {
-    if (!pipelineId) return;
+    // 操作期间停下轮询，清理函数会丢弃操作前发出、操作后才抵达的旧响应。
+    if (!pipelineId || busy || terminal) return;
     let cancelled = false;
+    let timer: number | undefined;
     const tick = async () => {
       try {
         const next = await fetchReplicaPipeline(pipelineId);
         if (cancelled) return;
+        if (next?.id !== pipelineId) throw new Error("复刻任务响应不匹配。");
         setStatus(next);
+        setProgressUnavailable(false);
         if (next.acceptedAttempt) {
           const { characterVersionId, key } = next.acceptedAttempt;
           const scope = `adaptive-short:${next.platform}:${next.videoId}:${characterVersionId}`;
@@ -842,27 +861,29 @@ function ReplicaPipelineControl({
             }
           }
         }
+        if (REPLICA_TERMINAL_STATUSES.has(next.status)) return;
       } catch {
-        // 轮询失败静默重试（页面离开由 cleanup 停止）。
+        if (cancelled) return;
+        setProgressUnavailable(true);
       }
+      if (!cancelled) timer = window.setTimeout(tick, 5000);
     };
     void tick();
-    const timer = window.setInterval(tick, 5000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [pipelineId, quote, user.id]);
+  }, [pipelineId, quote, user.id, busy, terminal]);
 
   // 报价 300 秒有效期：倒计时用于置灰确认。
   useEffect(() => {
-    if (!quote) return;
+    if (!quote || status?.status !== "AWAIT_CONFIRM") return;
     const timer = window.setInterval(
       () => setQuoteAgeMs((age) => age + 1000),
       1000,
     );
     return () => window.clearInterval(timer);
-  }, [quote]);
+  }, [quote, status?.status]);
 
   const submitPreparation = async (characterVersionId: string) => {
     if (
@@ -1028,20 +1049,36 @@ function ReplicaPipelineControl({
   }, [requested, recovering, preflight]);
 
   const confirmGeneration = async () => {
-    if (!pipelineId || !quote) return;
+    if (!pipelineId || !quote || startRef.current || progressUnavailable)
+      return;
     if (quoteAgeMs > 300_000) {
       notify("报价已过期，请点击「重新核价」");
       return;
     }
+    startRef.current = true;
     setBusy(true);
     try {
-      await confirmReplicaPipeline(pipelineId, quote);
+      const accepted = await confirmReplicaPipeline(pipelineId, quote);
+      if (!mounted.current) return;
+      setStatus(
+        (current) =>
+          current && {
+            ...current,
+            status: accepted.status,
+            batchId: accepted.batchId,
+          },
+      );
       notify("已确认，开始生成视频");
       setQuote(null);
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : "确认失败，请刷新重试");
+      if (!mounted.current) return;
+      setProgressUnavailable(true);
+      notify(
+        customerVisibleErrorMessage(cause, "确认结果待核对，正在同步原任务。"),
+      );
     } finally {
-      setBusy(false);
+      startRef.current = false;
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -1050,13 +1087,15 @@ function ReplicaPipelineControl({
     setBusy(true);
     try {
       const fresh = await quoteReplicaPipeline(pipelineId);
+      if (!mounted.current) return;
       setQuote(fresh);
       setQuoteError(null);
       setQuoteAgeMs(0);
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : "报价刷新失败");
+      if (mounted.current)
+        notify(cause instanceof Error ? cause.message : "报价刷新失败");
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -1065,6 +1104,7 @@ function ReplicaPipelineControl({
     setBusy(true);
     try {
       await cancelReplicaPipeline(pipelineId);
+      if (!mounted.current) return;
       notify("已放弃全自动复刻（已产出内容保留在项目中）");
       setPipelineId(null);
       setStatus(null);
@@ -1072,9 +1112,10 @@ function ReplicaPipelineControl({
       setQuoteError(null);
       setRecoveryAttempt((attempt) => attempt + 1);
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : "放弃失败");
+      if (mounted.current)
+        notify(cause instanceof Error ? cause.message : "放弃失败");
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -1233,6 +1274,9 @@ function ReplicaPipelineControl({
       </>
     );
   }
+  const reviewLabel = status && replicaSubmissionReviewLabel(status);
+  const deliverySyncLabel = status && replicaDeliverySyncLabel(status);
+  const canRegenerate = status?.batchId && status.canRegenerate !== false;
   const rawFirstFrame = status?.stageDetail?.firstFrame;
   const firstFrame =
     rawFirstFrame && typeof rawFirstFrame === "object"
@@ -1240,6 +1284,7 @@ function ReplicaPipelineControl({
       : null;
   const rawFrameReview = firstFrame?.review;
   const frameReview =
+    !reviewLabel &&
     status?.status === "FIRST_FRAMING" &&
     rawFrameReview &&
     typeof rawFrameReview === "object"
@@ -1308,11 +1353,19 @@ function ReplicaPipelineControl({
     }
   };
   const recoverGeneration = async (action: "regenerate" | "accept") => {
-    if (!pipelineId || !status?.batchId || startRef.current) return;
+    if (
+      !pipelineId ||
+      !status?.batchId ||
+      deliverySyncLabel ||
+      startRef.current ||
+      progressUnavailable
+    )
+      return;
     startRef.current = true;
     setBusy(true);
     try {
       if (action === "regenerate") {
+        if (!canRegenerate) return;
         const price = await getRegenerationQuote("batch", status.batchId);
         if (
           !mounted.current ||
@@ -1321,18 +1374,25 @@ function ReplicaPipelineControl({
           )
         )
           return;
-        await regenerateReplicaPipeline(pipelineId, price);
+        const accepted = await regenerateReplicaPipeline(pipelineId, price);
+        if (!mounted.current) return;
+        setStatus({
+          ...status,
+          status: accepted.status,
+          batchId: accepted.batchId,
+        });
       } else {
-        await acceptPartialReplicaPipeline(pipelineId);
+        const accepted = await acceptPartialReplicaPipeline(pipelineId);
+        if (!mounted.current) return;
+        setStatus({ ...status, status: accepted.status });
       }
-      const next = await fetchReplicaPipeline(pipelineId);
-      if (mounted.current) {
-        setStatus(next);
-        refresh();
-      }
+      refresh();
     } catch (cause) {
-      if (mounted.current)
-        notify(customerVisibleErrorMessage(cause, "恢复复刻失败，请重试。"));
+      if (!mounted.current) return;
+      setProgressUnavailable(true);
+      notify(
+        customerVisibleErrorMessage(cause, "操作结果待核对，正在同步原任务。"),
+      );
     } finally {
       startRef.current = false;
       if (mounted.current) setBusy(false);
@@ -1375,7 +1435,13 @@ function ReplicaPipelineControl({
           </Button>
         </div>
       )}
-      <p role="status">全自动复刻：{label}</p>
+      <p role="status">
+        全自动复刻：{deliverySyncLabel ?? reviewLabel ?? label}
+      </p>
+      {progressUnavailable && (
+        <p role="alert">复刻进度暂未同步，正在自动核对原任务。请勿重新提交。</p>
+      )}
+      {reviewLabel && <p>已保留原任务，核对期间无需重复提交。</p>}
       {pipelineId && (
         <Button variant="quiet" onClick={() => navigate("tasks")}>
           查看任务进度
@@ -1425,7 +1491,10 @@ function ReplicaPipelineControl({
                     reviewedVersion === candidatesVersionId
                       ? "已提交确认"
                       : `使用候选 ${index + 1}`,
-                  disabled: busy || reviewedVersion === candidatesVersionId,
+                  disabled:
+                    busy ||
+                    progressUnavailable ||
+                    reviewedVersion === candidatesVersionId,
                   onClick: () => void selectFrame(assetId),
                 }}
               />
@@ -1499,7 +1568,7 @@ function ReplicaPipelineControl({
           ) : null}
           <div className="replica-pipeline-actions">
             <Button
-              disabled={busy || quoteStale || !quote}
+              disabled={busy || progressUnavailable || quoteStale || !quote}
               variant="primary"
               onClick={confirmGeneration}
             >
@@ -1549,23 +1618,27 @@ function ReplicaPipelineControl({
           </Button>
         </div>
       ) : null}
-      {status?.status === "NEEDS_REVIEW_SETTLED" && (
+      {status?.status === "NEEDS_REVIEW_SETTLED" && !deliverySyncLabel && (
         <div className="replica-pipeline-review">
-          <p>本次生成未交付全部成果。可打开原项目，或核对价格后重新生成。</p>
+          <p>
+            {canRegenerate
+              ? "本次生成未交付全部成果。可打开原项目，或核对价格后重新生成。"
+              : "本次生成未交付全部成果，暂不能付费重新生成。可打开原项目查看。"}
+          </p>
           <div className="replica-pipeline-actions">
             {Boolean(status.deliverableCount) && (
               <Button
                 variant="primary"
-                disabled={busy}
+                disabled={busy || progressUnavailable}
                 onClick={() => void recoverGeneration("accept")}
               >
                 接受已有成果
               </Button>
             )}
-            {status.batchId && (
+            {canRegenerate && (
               <Button
                 variant="outline"
-                disabled={busy}
+                disabled={busy || progressUnavailable}
                 onClick={() => void recoverGeneration("regenerate")}
               >
                 重新生成
@@ -1587,6 +1660,7 @@ function ReplicaPipelineControl({
       {presentation === "detail" &&
         secondaryAction &&
         !candidatesVersionId &&
+        !deliverySyncLabel &&
         status?.status !== "FAILED" && (
           <div className="replica-detail-actions">{secondaryAction}</div>
         )}
@@ -2984,6 +3058,7 @@ export function AdaptiveReplicaControl({
           />
         ) : (
           <ReplicaPipelineControl
+            key={`${user.id}:${video.id}`}
             video={video}
             presentation={presentation}
             secondaryAction={secondaryAction}

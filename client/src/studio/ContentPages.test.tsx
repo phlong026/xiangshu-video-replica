@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import { useCallback, useLayoutEffect, useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   MaterialItem,
   MaterialUsagesResponse,
@@ -63,6 +63,9 @@ const {
   getAssetDownloadUrl,
   initiateReplicaPipeline,
   fetchReplicaPipeline,
+  regenerateReplicaPipeline,
+  confirmReplicaPipeline,
+  quoteReplicaPipeline,
   findActiveReplicaPipeline,
   listReplicaPipelineCharacters,
   markReplicaGuideSeen,
@@ -103,6 +106,9 @@ const {
   openViralVideoDetail: vi.fn(),
   initiateReplicaPipeline: vi.fn(),
   fetchReplicaPipeline: vi.fn(),
+  regenerateReplicaPipeline: vi.fn(),
+  confirmReplicaPipeline: vi.fn(),
+  quoteReplicaPipeline: vi.fn(),
   findActiveReplicaPipeline: vi.fn(
     async (): Promise<{
       pipelineId: string | null;
@@ -251,9 +257,11 @@ vi.mock("../api", async (importOriginal) => ({
   listReplicaPipelineCharacters,
   markReplicaGuideSeen,
   confirmFirstFrame,
-  confirmReplicaPipeline: vi.fn(),
+  confirmReplicaPipeline,
   cancelReplicaPipeline: vi.fn(),
-  quoteReplicaPipeline: vi.fn(),
+  quoteReplicaPipeline,
+  getRegenerationQuote: vi.fn(async () => ({ estimated_credits: 20 })),
+  regenerateReplicaPipeline,
   quoteReplicaTotal: vi.fn(async () => ({
     analysisCredits: 8,
     firstFrameCredits: 12,
@@ -5646,6 +5654,226 @@ describe("全自动复刻入口（M8 v1）", () => {
     fetchReplicaPipeline.mockReset();
   });
 
+  describe("复刻进度轮询", () => {
+    const source = {
+      id: "sample",
+      title: "轮询素材",
+      durationMs: 12000,
+      platformKey: "douyin",
+      nativeId: "1",
+    } as const;
+    const settled = {
+      id: "pipe",
+      status: "NEEDS_REVIEW_SETTLED",
+      batchId: "initial",
+    };
+    const delivered = { id: "pipe", status: "DELIVERED" };
+    const advance = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    beforeEach(() => {
+      vi.useFakeTimers();
+      useStudio.mockReturnValue(studio({ review: false }));
+      findActiveReplicaPipeline.mockResolvedValue({ pipelineId: "pipe" });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("慢请求完成后再计时，离页终止下一轮", async () => {
+      fetchReplicaPipeline.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(
+              () => resolve({ id: "pipe", status: "ANALYZING" }),
+              8000,
+            );
+          }),
+      );
+      const view = render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(12_999);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(1);
+      await advance(1);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(2);
+      view.unmount();
+      await advance(20_000);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      "DELIVERED",
+      "DELIVERED_PARTIAL",
+      "FAILED",
+      "EXPIRED",
+      "CANCELLED",
+    ])("%s 终态停止读取", async (status) => {
+      fetchReplicaPipeline.mockResolvedValue({ id: "pipe", status });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(15_000);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(1);
+    });
+
+    it("待处理仍检查原任务，断网保留上次状态并冻结付费动作，恢复后清除提示", async () => {
+      fetchReplicaPipeline
+        .mockResolvedValueOnce(settled)
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue(delivered);
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(5000);
+      expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+      expect(screen.getByText("全自动复刻：待核对（已收口）")).toBeVisible();
+      expect(screen.getByRole("button", { name: "重新生成" })).toBeDisabled();
+      expect(
+        screen.queryByRole("button", { name: /重新发起|全自动复刻/ }),
+      ).toBeNull();
+      await advance(5000);
+      expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [1, undefined, false],
+      [1, 1, false],
+      [3, 2, true],
+    ] as const)(
+      "成片恢复同步时隐藏重做及接受部分成果入口，已恢复 %s 条 / 共 %s 条",
+      async (deliverableCount, quantity, canRegenerate) => {
+        fetchReplicaPipeline
+          .mockResolvedValueOnce({
+            ...settled,
+            deliverableCount,
+            quantity,
+            canRegenerate,
+          })
+          .mockResolvedValue(delivered);
+        render(
+          <AdaptiveReplicaControl
+            video={source}
+            presentation="detail"
+            secondaryAction={<button type="button">手动复刻</button>}
+          />,
+        );
+        await advance(0);
+        expect(screen.getByText(/成片已恢复，正在同步/)).toBeVisible();
+        expect(screen.queryByText(/未交付全部成果/)).toBeNull();
+        expect(
+          screen.queryByRole("button", {
+            name: /重新生成|接受已有成果|打开原项目|手动复刻/,
+          }),
+        ).toBeNull();
+        await advance(5000);
+        expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      },
+    );
+
+    it("多条成片仅部分恢复时保留允许的重做及接受部分成果入口", async () => {
+      fetchReplicaPipeline.mockResolvedValue({
+        ...settled,
+        deliverableCount: 1,
+        quantity: 2,
+        canRegenerate: true,
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.queryByText(/成片已恢复，正在同步/)).toBeNull();
+      expect(screen.getByRole("button", { name: "重新生成" })).toBeEnabled();
+      expect(
+        screen.getByRole("button", { name: "接受已有成果" }),
+      ).toBeEnabled();
+    });
+
+    it("重生成受理后不被晚到的旧状态覆盖，补读失败也不会提示重复付费", async () => {
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      try {
+        fetchReplicaPipeline
+          .mockResolvedValueOnce(settled)
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                setTimeout(() => resolve(settled), 3000);
+              }),
+          )
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockResolvedValue(delivered);
+        regenerateReplicaPipeline.mockResolvedValueOnce({
+          pipelineId: "pipe",
+          status: "GENERATING",
+          batchId: "new",
+        });
+        render(<AdaptiveReplicaControl video={source} />);
+        await advance(0);
+        await advance(5000);
+        fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+        await advance(0);
+        await advance(3000);
+        expect(screen.getByText("全自动复刻：生成视频中")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
+        expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+        await advance(2000);
+        expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+        expect(regenerateReplicaPipeline).toHaveBeenCalledOnce();
+      } finally {
+        confirm.mockRestore();
+      }
+    });
+
+    it("旧版费用确认只发一次，确认响应丢失时先核对原任务", async () => {
+      fetchReplicaPipeline.mockResolvedValue({
+        id: "pipe",
+        status: "AWAIT_CONFIRM",
+      });
+      quoteReplicaPipeline.mockResolvedValueOnce({ estimatedCredits: 20 });
+      confirmReplicaPipeline.mockRejectedValueOnce(new Error("offline"));
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      fetchReplicaPipeline
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue(delivered);
+      const button = screen.getByRole("button", { name: /确认并生成/ });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      await advance(0);
+      expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+      expect(button).toBeDisabled();
+      await advance(5000);
+      expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      expect(confirmReplicaPipeline).toHaveBeenCalledOnce();
+      expect(quoteReplicaPipeline).toHaveBeenCalledOnce();
+    });
+
+    it("同一视频换号后仅轮询新账号任务，忽略旧响应", async () => {
+      fetchReplicaPipeline
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              setTimeout(() => resolve({ id: "pipe", status: "FAILED" }), 1000);
+            }),
+        )
+        .mockResolvedValue({ id: "pipe-new", status: "ANALYZING" });
+      const view = render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      const base = studio();
+      useStudio.mockReturnValue(
+        studio({ review: false, user: { ...base.user, id: "new-owner" } }),
+      );
+      findActiveReplicaPipeline.mockResolvedValue({ pipelineId: "pipe-new" });
+      view.rerender(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(6000);
+      expect(fetchReplicaPipeline.mock.calls.map(([id]) => id)).toEqual([
+        "pipe",
+        "pipe-new",
+        "pipe-new",
+      ]);
+      expect(screen.getByText("全自动复刻：拆解分镜与文案")).toBeVisible();
+    });
+  });
+
   it("分镜冲突停在待确认，并直接进入对应项目修正", async () => {
     const value = studio({ review: false });
     value.state.draft.projectId = "old-project";
@@ -6137,6 +6365,78 @@ describe("全自动复刻入口（M8 v1）", () => {
     ).toBeInTheDocument();
     expect(initiateReplicaPipeline).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [
+      "FIRST_FRAMING",
+      { firstFrame: { reviewState: "submission_uncertain" } },
+      "首帧结果待核对",
+    ],
+    ["GENERATING", { reviewState: "submission_uncertain" }, "成片结果待核对"],
+    ["NEEDS_REVIEW", { stageDetail: { uncertain: true } }, "成片结果待核对"],
+  ] as const)(
+    "%s 回执未明时只提示核对原任务",
+    async (status, review, label) => {
+      const base = studio();
+      useStudio.mockReturnValue(
+        studio({
+          review: false,
+          state: { ...base.state, selectedVideoId: "dy-1" },
+        }),
+      );
+      openViralVideoDetail.mockResolvedValue(
+        viralDetailView(viralItem(1, { durationMs: 12_000 })),
+      );
+      findActiveReplicaPipeline.mockResolvedValueOnce({
+        pipelineId: "pending",
+      });
+      fetchReplicaPipeline.mockResolvedValueOnce({
+        id: "pending",
+        status,
+        ...review,
+      });
+
+      render(<ViralDetailPage />);
+      expect(await screen.findByText(`全自动复刻：${label}`)).toBeVisible();
+      expect(screen.getByText(/无需重复提交/)).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: /重新生成|重新发起/ }),
+      ).toBeNull();
+    },
+  );
+
+  it.each([false, true, undefined])(
+    "只在明确禁止时隐藏成片重生成，canRegenerate=%s",
+    async (canRegenerate) => {
+      const base = studio();
+      useStudio.mockReturnValue(
+        studio({
+          review: false,
+          state: { ...base.state, selectedVideoId: "dy-1" },
+        }),
+      );
+      openViralVideoDetail.mockResolvedValue(
+        viralDetailView(viralItem(1, { durationMs: 12_000 })),
+      );
+      findActiveReplicaPipeline.mockResolvedValueOnce({
+        pipelineId: "settled",
+      });
+      fetchReplicaPipeline.mockResolvedValueOnce({
+        id: "settled",
+        status: "NEEDS_REVIEW_SETTLED",
+        batchId: "batch-1",
+        canRegenerate,
+      });
+
+      render(<ViralDetailPage />);
+      await screen.findByRole("button", { name: "打开原项目" });
+      expect(Boolean(screen.queryByRole("button", { name: "重新生成" }))).toBe(
+        canRegenerate !== false,
+      );
+      if (canRegenerate === false)
+        expect(screen.queryByText(/核对价格后重新生成/)).toBeNull();
+    },
+  );
 
   it("首帧候选可见后提交原批次确认，打开的是已拆解项目", async () => {
     const base = studio();
