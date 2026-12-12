@@ -31,11 +31,13 @@ class AdmissionConnection:
         self.store = store
         self.held = False
         self.row: dict[str, Any] | None = None
+        self.rows: list[dict[str, Any]] = []
         self.rowcount = 0
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> AdmissionConnection:
         sql = " ".join(sql.split())
         self.row = None
+        self.rows = []
         self.rowcount = 0
         if "pg_advisory_xact_lock" in sql:
             self.store.lock.acquire()
@@ -75,10 +77,14 @@ class AdmissionConnection:
                 ),
                 None,
             )
-        elif sql.startswith("UPDATE character_sheet_tasks"):
+        elif sql.startswith("SELECT id, result_json, attempt FROM character_sheet_tasks"):
+            self.rows = [
+                row for row in self.store.rows if row["status"] == "RUNNING" and row.get("expired")
+            ]
+        elif "UPDATE character_sheet_tasks" in sql:
             if "SET status = 'SUBMISSION_UNCERTAIN'" in sql:
                 for row in self.store.rows:
-                    if row["status"] == "RUNNING" and row.get("expired"):
+                    if row["id"] in params[0] and row["status"] == "RUNNING" and row.get("expired"):
                         row["status"] = "SUBMISSION_UNCERTAIN"
             elif "SET status = 'FAILED'" in sql and "IMAGE_TASK_SUBMISSION_EXPIRED" in sql:
                 # UNCERTAIN 超窗自动转失败：fake 里的行都是「刚落库」（无时间
@@ -87,7 +93,14 @@ class AdmissionConnection:
             elif "SET status = 'RUNNING'" in sql:
                 self.row = next((r for r in self.store.rows if r["status"] == "PENDING"), None)
                 if self.row:
-                    self.row.update(status="RUNNING", attempt=1, locked_by=params[0])
+                    previous_error = self.row.get("error_code")
+                    self.row.update(
+                        status="RUNNING",
+                        attempt=self.row.get("attempt", 0) + 1,
+                        locked_by=params[0],
+                        error_code=None,
+                    )
+                    self.row = {**self.row, "previous_error_code": previous_error}
             else:
                 raise AssertionError(sql)
         elif sql.startswith("INSERT INTO character_sheet_tasks"):
@@ -114,6 +127,9 @@ class AdmissionConnection:
 
     def fetchone(self) -> dict[str, Any] | None:
         return self.row
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return self.rows
 
     def commit(self) -> None:
         if self.held:

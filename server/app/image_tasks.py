@@ -121,6 +121,7 @@ class ImageTaskLease:
     created_by_user_id: str
     worker_id: str
     attempt: int
+    retry_after_rate_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,13 +160,27 @@ def canonical_request_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _first_frame_checkpoint_candidates(row: BusinessRow) -> list[dict[str, object]]:
+def _first_frame_checkpoint_candidates(
+    row: BusinessRow, *, retry_after_rate_limit: bool = False
+) -> list[dict[str, object]]:
     raw = row["result_json"]
     if raw is None:
         return []
     candidates = _parse_first_frame_checkpoint(raw)
     if candidates is None and _parse_first_frame_submission(raw) is not None:
         return []
+    if candidates is None and retry_after_rate_limit:
+        # 明确拒绝的提交只留下来源绑定。保留原记录，付费前仍须核验服务与模型。
+        try:
+            payload = json.loads(str(raw))
+        except json.JSONDecodeError:
+            payload = None
+        if (
+            isinstance(payload, dict)
+            and set(payload) == {"execution"}
+            and isinstance(payload["execution"], dict)
+        ):
+            return []
     if candidates is None:
         raise _task_error(
             409,
@@ -729,49 +744,55 @@ def _acquire_image_task(
     table: Literal["first_frame_tasks", "character_sheet_tasks"],
     worker_id: str,
 ) -> ImageTaskLease | None:
-    if table == "first_frame_tasks":
-        expired = conn.execute(
-            """
-            SELECT id, result_json, attempt FROM first_frame_tasks
-            WHERE status = 'RUNNING'
-              AND locked_until IS NOT NULL
-              AND locked_until::timestamptz <= now()
-            """
-        ).fetchall()
-        for task in expired:
-            if int(task["attempt"]) >= 3 or not _has_recoverable_first_frame_checkpoint(
-                task["result_json"]
-            ):
-                continue
-            conn.execute(
-                """
-                UPDATE first_frame_tasks
-                SET status = 'PENDING',
-                    error_code = 'FIRST_FRAME_CHECKPOINT_RESUME',
-                    error_message_redacted = '生成图片已保存，正在恢复后续处理。',
-                    retryable = 1, locked_by = NULL, locked_until = NULL,
-                    completed_at = NULL, updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s AND status = 'RUNNING'
-                """,
-                (str(task["id"]),),
-            )
-            logger.warning(
-                "resuming expired first-frame task from archived checkpoint",
-                extra={"task_id": str(task["id"]), "attempt": int(task["attempt"])},
-            )
-    conn.execute(
+    # 只回收本次锁定的过期租约，避免另一 worker 刚续租或重领的任务再被改写。
+    expired = conn.execute(
         f"""
-        UPDATE {table}
-        SET status = 'SUBMISSION_UNCERTAIN',
-            error_code = 'IMAGE_TASK_LEASE_EXPIRED',
-            error_message_redacted = '任务执行中断，已停止自动重试，请联系管理员核对。',
-            retryable = 0, locked_by = NULL, locked_until = NULL,
-            completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+        SELECT id, result_json, attempt FROM {table}
         WHERE status = 'RUNNING'
           AND locked_until IS NOT NULL
           AND locked_until::timestamptz <= now()
+        FOR UPDATE SKIP LOCKED
         """
-    )
+    ).fetchall()
+    uncertain_ids = []
+    for task in expired:
+        if (
+            table != "first_frame_tasks"
+            or int(task["attempt"]) >= 3
+            or not _has_recoverable_first_frame_checkpoint(task["result_json"])
+        ):
+            uncertain_ids.append(str(task["id"]))
+            continue
+        conn.execute(
+            """
+            UPDATE first_frame_tasks
+            SET status = 'PENDING',
+                error_code = 'FIRST_FRAME_CHECKPOINT_RESUME',
+                error_message_redacted = '生成图片已保存，正在恢复后续处理。',
+                retryable = 1, locked_by = NULL, locked_until = NULL,
+                completed_at = NULL, updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND status = 'RUNNING' AND attempt = %s
+              AND locked_until::timestamptz <= now()
+            """,
+            (str(task["id"]), int(task["attempt"])),
+        )
+        logger.warning(
+            "resuming expired first-frame task from archived checkpoint",
+            extra={"task_id": str(task["id"]), "attempt": int(task["attempt"])},
+        )
+    if uncertain_ids:
+        conn.execute(
+            f"""
+            UPDATE {table}
+            SET status = 'SUBMISSION_UNCERTAIN',
+                error_code = 'IMAGE_TASK_LEASE_EXPIRED',
+                error_message_redacted = '任务执行中断，已停止自动重试，请联系管理员核对。',
+                retryable = 0, locked_by = NULL, locked_until = NULL,
+                completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ANY(%s) AND status = 'RUNNING' AND locked_until::timestamptz <= now()
+            """,
+            (uncertain_ids,),
+        )
     if table == "character_sheet_tasks":
         # 首帧不适用：上游有任务号，回执续查/人工核对仍可能拯救已付费产出。
         conn.execute(
@@ -789,23 +810,25 @@ def _acquire_image_task(
         )
     row = conn.execute(
         f"""
-        UPDATE {table}
+        WITH candidate AS (
+            SELECT id, error_code FROM {table}
+            WHERE status = 'PENDING'
+              -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取防
+              -- 热循环烧 attempt（首帧 checkpoint/429 重试预算按 attempt 判定）；
+              -- 开关恢复由 resume_from_suspension 清标记重新开放。
+              AND (error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
+            ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+        )
+        UPDATE {table} AS task
         SET status = 'RUNNING', attempt = attempt + 1,
             locked_by = %s,
             locked_until = now() + interval '{IMAGE_TASK_LEASE_MINUTES} minutes',
             started_at = COALESCE(started_at::timestamptz, CURRENT_TIMESTAMP),
             updated_at = CURRENT_TIMESTAMP,
             error_code = NULL, error_message_redacted = NULL, retryable = 0
-        WHERE id = (
-            SELECT id FROM {table}
-            WHERE status = 'PENDING'
-              -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取防
-              -- 热循环烧 attempt（首帧 checkpoint/429 重试预算按 attempt 判定）；
-              -- 开关恢复由 resume_from_suspension 清标记重新开放。
-              AND (error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
-            ORDER BY created_at, id LIMIT 1
-        ) AND status = 'PENDING'
-        RETURNING *
+        FROM candidate
+        WHERE task.id = candidate.id AND task.status = 'PENDING'
+        RETURNING task.*, candidate.error_code AS previous_error_code
         """,
         (worker_id,),
     ).fetchone()
@@ -817,6 +840,7 @@ def _acquire_image_task(
         created_by_user_id=str(row["created_by_user_id"]),
         worker_id=worker_id,
         attempt=int(row["attempt"]),
+        retry_after_rate_limit=row["previous_error_code"] == "IMAGE_TASK_PROVIDER_BUSY",
     )
 
 
@@ -1098,7 +1122,9 @@ def prepare_first_frame_task(
         provider=provider,
         quality_inspector=inspector or FakeFirstFrameQualityInspector(),
         auto_inspect=auto_inspect,
-        checkpoint_candidates=_first_frame_checkpoint_candidates(row),
+        checkpoint_candidates=_first_frame_checkpoint_candidates(
+            row, retry_after_rate_limit=lease.retry_after_rate_limit
+        ),
         provider_submission=submission,
     )
 

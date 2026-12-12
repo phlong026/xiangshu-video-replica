@@ -608,6 +608,41 @@ def test_first_frame_expired_with_checkpoint_resumes(pg_state: str) -> None:
     assert lease is not None and lease.id == "ff-1"
 
 
+def test_first_frame_expiry_scan_does_not_steal_a_new_lease(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两条真实连接在读取过期检查点与回收之间交错，原任务只能被恢复一次。"""
+    from app import image_tasks
+
+    _seed_base(pg_state)
+    _seed_image_task(
+        pg_state,
+        table="first_frame_tasks",
+        task_id="ff-race",
+        status="RUNNING",
+        attempt=1,
+        result_json=_FIRST_FRAME_CHECKPOINT_JSON,
+    )
+    _expire_running_lease(pg_state, "first_frame_tasks", "ff-race")
+    check = image_tasks._has_recoverable_first_frame_checkpoint
+    claims = []
+
+    def concurrent_claim(payload: object) -> bool:
+        monkeypatch.setattr(image_tasks, "_has_recoverable_first_frame_checkpoint", check)
+        with psycopg.connect(pg_state) as other:
+            other.execute("SET LOCAL lock_timeout = '1s'")
+            claims.append(
+                acquire_first_frame_task(BusinessConnection.postgres(other), worker_id="b")
+            )
+        return check(payload)
+
+    monkeypatch.setattr(image_tasks, "_has_recoverable_first_frame_checkpoint", concurrent_claim)
+    with pg_transaction() as raw:
+        claims.append(acquire_first_frame_task(BusinessConnection.postgres(raw), worker_id="a"))
+    assert len(claims) == 2
+    assert [claim.attempt for claim in claims if claim is not None] == [2]
+
+
 def test_first_frame_stale_lease_failure_is_a_noop(pg_state: str) -> None:
     _seed_base(pg_state)
     _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-1")
@@ -3288,6 +3323,22 @@ def test_character_sheet_rate_limit_requeues_until_attempts_exhausted(pg_state: 
     assert final["status"] == "FAILED"
     assert final["error_code"] == "IMAGE_TASK_PROVIDER_BUSY"
     assert int(final["retryable"]) == 1
+
+
+def test_first_frame_rate_limit_cannot_discard_an_unknown_or_invalid_receipt() -> None:
+    from app.image_tasks import _first_frame_checkpoint_candidates
+
+    binding = {"execution": {"provider": "apilio", "model": "gpt-image-2"}}
+    for rate_limited, payload in (
+        (False, binding),
+        (True, {**binding, "provider_submission": {"task_id": "unverified"}}),
+        (True, {**binding, "checkpoint": {}}),
+    ):
+        with pytest.raises(HTTPException) as error:
+            _first_frame_checkpoint_candidates(
+                {"result_json": json.dumps(payload)}, retry_after_rate_limit=rate_limited
+            )
+        assert error.value.detail["code"] == "FIRST_FRAME_CHECKPOINT_INVALID"
 
 
 def test_first_frame_rate_limit_transport_requeues_then_fails_busy(pg_state: str) -> None:
