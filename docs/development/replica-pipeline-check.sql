@@ -126,4 +126,33 @@ WHERE f.status IN ('PENDING', 'RUNNING', 'SUBMISSION_UNCERTAIN')
        OR NOT EXISTS (SELECT 1 FROM billing_operations o WHERE o.source_id = f.id
                       AND o.service = 'first_frame'))
 GROUP BY f.status ORDER BY f.status;
+
+-- 只核对当前主任务直接绑定的拆解与首帧。用户实际结算、在途预占和内部调用成本分开。
+WITH sources AS (
+    SELECT p.owner_user_id, s.service, s.source_id
+    FROM replica_pipeline_tasks p
+    CROSS JOIN LATERAL (VALUES ('analysis', p.analysis_task_id),
+                               ('first_frame', p.first_frame_task_id)) AS s(service, source_id)
+    WHERE p.created_at >= now() - interval '7 days' AND s.source_id IS NOT NULL
+    GROUP BY 1, 2, 3
+)
+SELECT o.service, o.state, count(*) AS operations, count(DISTINCT o.source_id) AS child_tasks,
+       COALESCE(sum(o.charged_credits) FILTER (WHERE o.state = 'SUCCEEDED'), 0) AS settled,
+       COALESCE(sum(o.reserved_credits) FILTER (WHERE o.state = 'PENDING'), 0) AS reserved
+FROM sources s JOIN billing_operations o ON o.user_id = s.owner_user_id
+    AND o.source_id = s.source_id AND o.service = s.service
+GROUP BY 1, 2 ORDER BY 1, 2;
+
+-- 已结束的首帧仍挂着待确认的调用成本。不可据此补扣客户积分或把未知用量算成零。
+SELECT f.status AS frame_status, o.status AS cost_status, a.state AS attempt_status,
+       count(DISTINCT f.id) AS affected_frames, count(DISTINCT o.id) AS cost_records
+FROM replica_pipeline_tasks p
+JOIN first_frame_tasks f ON f.id = p.first_frame_task_id AND f.project_id = p.project_id
+    AND f.created_by_user_id = p.owner_user_id
+JOIN operation_cost_records o ON o.source_type = 'first_frame_task'
+    AND o.user_id = p.owner_user_id AND split_part(o.source_id, ':', 1) = f.id
+LEFT JOIN billing_attempts a ON a.id = o.billing_attempt_id
+WHERE p.created_at >= now() - interval '7 days' AND f.status IN ('FAILED', 'SUCCEEDED', 'CANCELLED')
+  AND (o.status = 'PENDING' OR a.state = 'PENDING')
+GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 ROLLBACK;
