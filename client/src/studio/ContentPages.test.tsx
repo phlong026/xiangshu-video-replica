@@ -6,7 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { useCallback, useLayoutEffect, useState } from "react";
+import { Profiler, useCallback, useLayoutEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   MaterialItem,
@@ -420,6 +420,7 @@ import {
   visiblePageButtons,
 } from "./ContentPages";
 import { readAudioDuration } from "./live";
+import { PUBLISH_ACCOUNTS_CHANGED } from "./localPublishAccounts";
 import { OralReplicaControl } from "./OralReplicaControl";
 import { navigateStudioState } from "./state";
 
@@ -6888,6 +6889,213 @@ describe("发布封面标题与确认", () => {
     });
     listPublishRecords.mockReset().mockResolvedValue([]);
     optimizePublishCopy.mockReset();
+  });
+
+  it("发布表单首次开放编辑时已经显示云端标题和描述", async () => {
+    getStudioDraft.mockResolvedValueOnce({
+      revision: 7,
+      payload: { drafts: [{ ...drafts[0], description: "云端描述" }] },
+    });
+    const opened: string[][] = [];
+    render(
+      <Profiler
+        id="publish"
+        onRender={() => {
+          const title = screen.queryByLabelText<HTMLInputElement>("发布标题");
+          const description =
+            screen.queryByLabelText<HTMLTextAreaElement>("发布描述");
+          if (title && description && !description.disabled) {
+            opened.push([title.value, description.value]);
+          }
+        }}
+      >
+        <StatefulPublishPage value={workspace()} />
+      </Profiler>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布描述")).toHaveValue("云端描述"),
+    );
+    expect(opened[0]).toEqual(["发布 A", "云端描述"]);
+    expect(getStudioDraft).toHaveBeenCalledTimes(1);
+    expect(resolveMaterials).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["成片信息", "草稿副本", "发布账号"])(
+    "刷新%s不覆盖当前未保存的发布文案",
+    async (source) => {
+      optimizePublishCopy.mockResolvedValueOnce({ text: "新建议" });
+      render(<StatefulPublishPage value={workspace()} />);
+      await waitFor(() =>
+        expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+      );
+      fireEvent.change(screen.getByLabelText("发布描述"), {
+        target: { value: "编辑中的描述" },
+      });
+      expect(screen.getByLabelText("发布描述")).toHaveValue("编辑中的描述");
+      const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+      await act(async () => {
+        if (source === "发布账号") {
+          window.dispatchEvent(new Event(PUBLISH_ACCOUNTS_CHANGED));
+        } else if (source === "草稿副本") {
+          ctx.patchState({
+            publishDrafts: drafts.map((draft) => ({ ...draft })),
+          });
+        } else {
+          ctx.updateData((current) => ({
+            ...current,
+            assets: current.assets.map((asset) => ({ ...asset })),
+          }));
+        }
+      });
+      expect(screen.getByLabelText("发布描述")).toHaveValue("编辑中的描述");
+      expect(getStudioDraft).toHaveBeenCalledTimes(1);
+      if (source === "发布账号") {
+        expect(publishAccounts.listCloudPublishAccounts).toHaveBeenCalledTimes(
+          2,
+        );
+      }
+      fireEvent.click(screen.getByRole("button", { name: "AI 优化发布标题" }));
+      await screen.findByRole("button", { name: "采用建议" });
+      expect(optimizePublishCopy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "发布 A",
+          description: "编辑中的描述",
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(createPublishRecord).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["失败", "成功"])(
+    "主动重读云端草稿%s时只应用已经取得的版本",
+    async (outcome) => {
+      render(<StatefulPublishPage value={workspace()} />);
+      await waitFor(() =>
+        expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+      );
+      fireEvent.change(screen.getByLabelText("发布描述"), {
+        target: { value: "未保存的手写描述" },
+      });
+      if (outcome === "失败") {
+        getStudioDraft.mockRejectedValueOnce(new Error("重读失败"));
+      } else {
+        getStudioDraft.mockResolvedValueOnce({
+          revision: 1,
+          payload: { drafts },
+        });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "发布工具" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: "重新加载云端草稿与本机账号" }),
+      );
+      if (outcome === "失败") {
+        await screen.findByText("重读失败");
+        expect(screen.getByLabelText("发布描述")).toHaveValue(
+          "未保存的手写描述",
+        );
+      } else {
+        await waitFor(() => {
+          expect(screen.getByLabelText("发布描述")).toBeEnabled();
+          expect(screen.getByLabelText("发布描述")).toHaveValue("");
+        });
+      }
+      expect(getStudioDraft).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("成片暂时不可用再恢复时保留当前输入", async () => {
+    render(<StatefulPublishPage value={workspace()} />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+    );
+    fireEvent.change(screen.getByLabelText("发布描述"), {
+      target: { value: "尚未保存" },
+    });
+    const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+    const assets = ctx.data.assets;
+    act(() => ctx.updateData((current) => ({ ...current, assets: [] })));
+    expect(
+      screen.getByRole("button", { name: "AI 优化发布标题" }),
+    ).toBeDisabled();
+    act(() => ctx.updateData((current) => ({ ...current, assets })));
+    expect(screen.getByLabelText("发布描述")).toHaveValue("尚未保存");
+    expect(
+      screen.getByRole("button", { name: "AI 优化发布标题" }),
+    ).toBeEnabled();
+  });
+
+  it("打开素材不可用的草稿再返回时只发布和保存当前成片的文案", async () => {
+    getStudioDraft.mockResolvedValueOnce({
+      revision: 1,
+      payload: {
+        drafts: [
+          { ...drafts[0], description: "成片 A 的描述" },
+          { ...drafts[1], description: "成片 B 的描述" },
+        ],
+      },
+    });
+    resolveMaterials.mockResolvedValueOnce({
+      items: [
+        material("video-A", { media_type: "video", content_type: "video/mp4" }),
+      ],
+    });
+    render(<StatefulPublishPage value={workspace()} />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "草稿" }));
+    fireEvent.click(screen.getByRole("button", { name: /发布 B/ }));
+    expect(screen.getByLabelText("发布标题")).toHaveValue("发布 B");
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "立即发布" })).toBeDisabled();
+
+    const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+    act(() => ctx.patchState({ selectedAssetId: "video-A" }));
+    expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A");
+    fireEvent.click(screen.getByRole("button", { name: "立即发布" }));
+    await waitFor(() =>
+      expect(createPublishRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          video_material_id: "asset:video-A",
+          title: "发布 A",
+          description: "成片 A 的描述",
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "保存草稿" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await screen.findByText("已保存到云端，可在刷新后继续编辑。");
+    expect(saveStudioDraft.mock.calls[0][1].drafts).toMatchObject([
+      { assetId: "video-A", title: "发布 A", description: "成片 A 的描述" },
+      { assetId: "video-B", title: "发布 B", description: "成片 B 的描述" },
+    ]);
+    expect(createPublishRecord).toHaveBeenCalledOnce();
+  });
+
+  it("切换用户后不沿用上个用户正在编辑的描述", async () => {
+    const value = workspace();
+    const view = render(<StatefulPublishPage value={value} />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+    );
+    fireEvent.change(screen.getByLabelText("发布描述"), {
+      target: { value: "仅用户 A 可见" },
+    });
+    getStudioDraft.mockRejectedValueOnce(new Error("新用户加载失败"));
+    view.rerender(
+      <StatefulPublishPage
+        value={{ ...value, user: { ...value.user, id: "user-B" } }}
+      />,
+    );
+    await screen.findByText("新用户加载失败");
+    expect(screen.getByLabelText("发布描述")).toHaveValue("");
+    expect(screen.getByLabelText("发布描述")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "草稿" }));
+    expect(screen.queryByText("发布 A")).not.toBeInTheDocument();
+    expect(screen.queryByText("发布 B")).not.toBeInTheDocument();
   });
 
   it("发布文案分别生成建议，采用时只回填对应字段", async () => {

@@ -4208,13 +4208,22 @@ export function PublishPage() {
       .filter((task) => taskHasDeliverable(task) && task.resultId)
       .map((task) => task.resultId),
   );
-  const [cloudRevision, setCloudRevision] = useState<number | null>(
-    review ? 0 : null,
-  );
+  const [reload, setReload] = useState(0);
+  const [loadedDraft, setLoadedDraft] = useState<{
+    userId: string;
+    reload: number;
+    revision: number;
+  } | null>(null);
+  // 重读失败时保留手写文案，不能用上一次响应解锁本次编辑。
+  const currentDraft =
+    loadedDraft?.userId === user.id && loadedDraft?.reload === reload
+      ? loadedDraft
+      : null;
+  const cloudRevision = review ? 0 : (currentDraft?.revision ?? null);
   const [cloudError, setCloudError] = useState("");
   const [actionError, setActionError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
-  const [reload, setReload] = useState(0);
+  const [accountReload, setAccountReload] = useState(0);
   // Delivery accounts live on the server (cloud QR logins + imported desktop logins);
   // local WebView2 profiles only back the manual "前往官方发布" fallback on desktop.
   const [accounts, setAccounts] = useState<CloudPublishAccount[]>([]);
@@ -4261,11 +4270,9 @@ export function PublishPage() {
     };
   }, [coverContextKey]);
   useEffect(() => {
-    void reload;
-    void user.id;
     const current = ++operation.current;
     if (review) return;
-    setCloudRevision(null);
+    setLoadedDraft(null);
     setCloudError("");
     setCloudVideos({ requested: [], available: [] });
     void (async () => {
@@ -4328,12 +4335,12 @@ export function PublishPage() {
           ],
         }));
         patchState({ publishDrafts: drafts });
-        setCloudRevision(record.revision);
+        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
       } catch (cause) {
         if (operation.current !== current) return;
         if (apiErrorCode(cause) === "STUDIO_DRAFT_NOT_FOUND") {
           patchState({ publishDrafts: [] });
-          setCloudRevision(0);
+          setLoadedDraft({ userId: user.id, reload, revision: 0 });
         } else
           setCloudError(
             cause instanceof Error
@@ -4347,11 +4354,13 @@ export function PublishPage() {
     };
   }, [review, user.id, reload, patchState, updateData]);
   useEffect(
-    () => onPublishAccountsChanged(() => setReload((value) => value + 1)),
+    () =>
+      onPublishAccountsChanged(() => setAccountReload((value) => value + 1)),
     [],
   );
   useEffect(() => {
     void reload;
+    void accountReload;
     let active = true;
     setAccounts([]);
     setLocalProfiles([]);
@@ -4377,7 +4386,10 @@ export function PublishPage() {
     return () => {
       active = false;
     };
-  }, [user.id, review, reload]);
+  }, [user.id, review, reload, accountReload]);
+  // 工作台可能还保留着上个用户的草稿，当前用户读取成功后才能显示。
+  const publishDrafts =
+    cloudRevision === null ? undefined : state.publishDrafts;
   const selectedAsset = data.assets.find(
     (asset) =>
       asset.id === state.selectedAssetId &&
@@ -4392,17 +4404,17 @@ export function PublishPage() {
       (asset) =>
         asset.id !== selectedAsset?.id &&
         asset.kind === "image" &&
-        (asset.id === formCoverId(state.publishDrafts, state.selectedAssetId) ||
+        (asset.id === formCoverId(publishDrafts, state.selectedAssetId) ||
           Boolean(asset.personId) ||
           asset.group.includes("场景") ||
           asset.group === "发布封面"),
     ),
   ];
-  const savedDraftForAsset = state.publishDrafts?.find(
+  const savedDraftForAsset = publishDrafts?.find(
     (draft) => draft.assetId === selectedAsset?.id,
   );
   const visibleDrafts =
-    state.publishDrafts ??
+    publishDrafts ??
     (review && selectedAsset ? [newPublishDraft(selectedAsset, review)] : []);
   const [form, setForm] = useState<StudioPublishDraft>(
     () => savedDraftForAsset ?? newPublishDraft(selectedAsset, review),
@@ -4497,13 +4509,35 @@ export function PublishPage() {
     coverCandidates.find((asset) => asset.id === form.coverId) ??
     coverCandidates[0];
 
-  useEffect(() => {
-    const next = savedDraftForAsset ?? newPublishDraft(selectedAsset, review);
+  // 切换或重读草稿后先同步表单。刷新素材、保存后递增版本号都不应再次回填。
+  const formSource = JSON.stringify([
+    review,
+    state.selectedAssetId,
+    savedDraftForAsset?.id,
+    reload,
+  ]);
+  const [appliedForm, setAppliedForm] = useState({
+    userId: user.id,
+    source: "",
+  });
+  const formReady =
+    cloudRevision !== null &&
+    (!state.selectedAssetId || Boolean(selectedAsset));
+  // 点开素材暂缺的草稿也会切换表单，返回时必须再核对实际成片。
+  const formMatchesAsset = form.assetId === (selectedAsset?.id ?? "");
+  if (
+    appliedForm.userId !== user.id ||
+    (formReady && (!formMatchesAsset || appliedForm.source !== formSource))
+  ) {
+    setAppliedForm({ userId: user.id, source: formReady ? formSource : "" });
+    const next = formReady
+      ? (savedDraftForAsset ?? newPublishDraft(selectedAsset, review))
+      : newPublishDraft(undefined, review);
     const scheduledAt = next.platform === "快手" ? undefined : next.scheduledAt;
     setForm(next);
     setScheduleMode(scheduledAt ? "later" : "now");
     setScheduleInput(localDateTimeInputFromIso(scheduledAt));
-  }, [review, savedDraftForAsset, selectedAsset]);
+  }
 
   const updateForm = (patch: Partial<StudioPublishDraft>) => {
     setSaveNotice(false);
@@ -4514,7 +4548,7 @@ export function PublishPage() {
     .trim()
     .replace(/^[#＃]+/u, "")
     .trim();
-  const editorDisabled = actionBusy || cloudRevision === null;
+  const editorDisabled = actionBusy || !formReady;
   const tagInputDisabled = editorDisabled || form.tags.length >= tagLimit;
   const coverPoster =
     selectedCover?.kind === "image" ? selectedCover.url : selectedCover?.poster;
@@ -4564,7 +4598,7 @@ export function PublishPage() {
       assetId: selectedAsset.id,
       coverId: selectedCover?.id,
     };
-    const currentDrafts = state.publishDrafts ?? [];
+    const currentDrafts = publishDrafts ?? [];
     const drafts = savedDraftForAsset
       ? currentDrafts.map((draft) =>
           draft.id === savedDraftForAsset.id ? savedDraft : draft,
@@ -4587,7 +4621,7 @@ export function PublishPage() {
           cloudRevision,
         );
         if (current !== operation.current) return;
-        setCloudRevision(record.revision);
+        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
       }
       patchState({ publishDrafts: drafts });
       setForm(savedDraft);
@@ -4855,7 +4889,7 @@ export function PublishPage() {
     )
       return;
     const current = operation.current;
-    const drafts = (state.publishDrafts ?? []).filter(
+    const drafts = (publishDrafts ?? []).filter(
       (draft) => draft.id !== savedDraftForAsset.id,
     );
     await perform(async () => {
@@ -4867,7 +4901,7 @@ export function PublishPage() {
           cloudRevision,
         );
         if (current !== operation.current) return;
-        setCloudRevision(record.revision);
+        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
       }
       patchState({ publishDrafts: drafts });
       setForm(newPublishDraft(selectedAsset, review));
@@ -4917,7 +4951,7 @@ export function PublishPage() {
               const draftAsset = data.assets.find(
                 (asset) => asset.id === draft.assetId,
               );
-              const isReviewSample = !state.publishDrafts;
+              const isReviewSample = !publishDrafts;
               return (
                 <button
                   className="content-publish-draft-card"
