@@ -2108,6 +2108,7 @@ def test_v2_partial_with_evidenced_content_releases_reservation(
     assert after.free_grants == ([] if free else [(V1_REPORT_ID,)])
     assert [entry[0] for entry in after.ledger] == ([] if free else ["RESERVE", "RELEASE"])
 
+
 @pytest.fixture
 def checkpoint_settlement_task(client, route_state, diagnosis_principals):
     """用正常写入保存合成检查点和对账数据，只推进隔离库的任务时钟。"""
@@ -2205,7 +2206,12 @@ def checkpoint_settlement_task(client, route_state, diagnosis_principals):
     ],
 )
 def test_v2_recovery_releases_committed_reference_with_pending_call(
-    client, route_state, diagnosis_principals, checkpoint_settlement_task, mode, call_status,
+    client,
+    route_state,
+    diagnosis_principals,
+    checkpoint_settlement_task,
+    mode,
+    call_status,
     publish,
 ):
     from app.account_diagnosis_job import recover_tasks
@@ -2299,7 +2305,8 @@ def test_v2_recovery_releases_committed_reference_with_pending_call(
         task["billedCredits"],
         "ledger",
         [row[0] for row in after.ledger],
-        "durable_receipts", len(calls),
+        "durable_receipts",
+        len(calls),
     )
 
 
@@ -2317,7 +2324,8 @@ def test_v2_recovery_keeps_known_failure_reclaim_and_expiry(
         conn = BusinessConnection.postgres(raw)
         raw.execute(
             "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp()-interval '1 second' "
-            "WHERE id=%s", (lease.task_id,),
+            "WHERE id=%s",
+            (lease.task_id,),
         )
         assert recover_tasks(conn, reference_mode=mode) == 0
         if mode is not None:
