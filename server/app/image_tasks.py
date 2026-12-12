@@ -399,6 +399,10 @@ def enqueue_first_frame_task(
             raise _task_error(
                 409, "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT", "图片画幅已变化，请重新提交。"
             )
+        if stored_payload.get("shot_card_version_id") != shot_card_version_id:
+            raise _task_error(
+                409, "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT", "分镜版本已变化，请重新提交。"
+            )
         if canonical_request_hash(stored_parameters) != canonical_request_hash(request_parameters):
             raise _task_error(
                 409,

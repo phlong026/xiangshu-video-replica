@@ -2591,6 +2591,94 @@ def test_first_frame_candidate_pool_is_capped_to_newest_six(pg_state, monkeypatc
     assert candidates == [f"ff-c{index}" for index in range(3, MAX_FIRST_FRAME_CANDIDATE_POOL + 3)]
 
 
+def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from pydantic import ValidationError
+
+    from app import first_frame_routes as routes
+    from app.customer_fence import get_business_db
+    from app.first_frames import FakeImageProvider, FirstFrameCharacterInputs
+    from app.image_tasks import load_image_task_actor, prepare_first_frame_task
+
+    _seed_base(pg_state)
+    _seed_source_frame_asset(pg_state)
+    original = {"start_time": 0, "end_time": 3, "subject": "讲解者", "person_count": 2}
+    saved = {**original, "subject": "最右侧穿蓝衣的讲解者"}
+    selection = {
+        "source_frame_candidates_version_id": "frames",
+        "source_frame_asset_id": "source-asset",
+        "timestamp_seconds": 0.1,
+    }
+
+    def version(kind, version_id, payload, number=1):
+        _exec(
+            pg_state,
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json) "
+            "VALUES (%s, 'proj-1', %s, %s, %s)",
+            (version_id, kind, number, json.dumps(payload)),
+        )
+
+    analysis = {"analysis": {"shots": [original]}}
+    version("analysis", "analysis-1", analysis)
+    version("shot_card", "card-1", {"source_analysis_version_id": "analysis-1", "shots": [saved]})
+    version("source_frame_candidates", "frames", {})
+    version("source_frame_selection", "late", {**selection, "timestamp_seconds": 0.5})
+    monkeypatch.setattr(
+        "app.first_frames.resolve_first_frame_character_inputs",
+        lambda *a, **kw: FirstFrameCharacterInputs("char-v1", {}, [], "张工", ["proj-1"]),
+    )
+
+    @contextmanager
+    def write():
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            yield conn, load_image_task_actor(conn, "u1")
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[get_business_db] = lambda: SimpleNamespace(write=write)
+    url = "/api/projects/proj-1/first-frame-tasks"
+    base = {"idempotency_key": "manual-card-key", "quantity": 1}
+    request = {**base, "shot_card_version_id": "card-1"}
+    with pytest.raises(ValidationError):
+        routes.GenerateFirstFramesRequest(shot_card_version_id="card-1")
+    with TestClient(app) as client:
+        late = client.post(url, json=request)
+        assert late.status_code == 409
+        assert late.json()["detail"]["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+        version("source_frame_selection", "opening", selection, 2)
+        stale = client.post(url, json={**base, "shot_card_version_id": "another-card"})
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "FIRST_FRAME_CANDIDATES_STALE"
+        accepted = client.post(url, json=request)
+        assert accepted.status_code == 202
+        assert client.post(url, json=request).json()["id"] == accepted.json()["id"]
+        for changed in (base, {**base, "shot_card_version_id": "another-card"}):
+            conflict = client.post(url, json=changed)
+            assert conflict.status_code == 409
+            assert conflict.json()["detail"]["code"] == "FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT"
+        assert _one(pg_state, "SELECT count(*) FROM first_frame_tasks") == 1
+
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        lease = acquire_first_frame_task(conn, worker_id="manual-card-worker")
+        prepared = prepare_first_frame_task(conn, lease=lease, provider=FakeImageProvider())
+        assert prepared.plan.project_appearance.shot_card_version_id == "card-1"
+        assert saved["subject"] in prepared.plan.effective_prompt
+
+    # 排队后若重新拆解，即使分镜编号没变，也不能套用旧版画面。
+    version("analysis", "analysis-2", analysis, 2)
+    with pg_transaction() as raw, pytest.raises(HTTPException) as changed_input:
+        prepare_first_frame_task(
+            BusinessConnection.postgres(raw), lease=lease, provider=FakeImageProvider()
+        )
+    assert changed_input.value.detail["code"] == "FIRST_FRAME_TASK_INPUTS_CHANGED"
+
+
 @pytest.mark.parametrize("replace_scene", [False, True])
 def test_first_frame_ratio_is_frozen_in_request_and_idempotency(
     pg_state, monkeypatch, replace_scene

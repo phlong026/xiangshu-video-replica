@@ -65,6 +65,7 @@ class GenerateFirstFramesRequest(BaseModel):
 
 class EnqueueFirstFramesRequest(GenerateFirstFramesRequest):
     idempotency_key: str = Field(min_length=8, max_length=200)
+    shot_card_version_id: str | None = Field(default=None, min_length=1)
 
 
 FirstFrameTaskStage = Literal[
@@ -323,6 +324,7 @@ def create_project_first_frame_task(
             idempotency_key=request.idempotency_key,
             aspect_ratio=request.aspect_ratio,
             replace_scene=request.replace_scene,
+            shot_card_version_id=request.shot_card_version_id,
         )
         return first_frame_task_response(row)
 

@@ -13,6 +13,13 @@
 - `NEEDS_REVIEW_SETTLED` 额外返回目标条数 `quantity`、有效交付条数 `deliverableCount`、当前是否允许重做 `canRegenerate`。已全部恢复时先等待主任务同步。此时旧页面调用 `POST …/regenerate` 或 `POST …/accept-partial` 将收到 HTTP 409 和 `REPLICA_PIPELINE_ALREADY_RECOVERED`，应刷新原任务。
 - `PATCH /api/viral/replica-pipelines/{id}/title` 接受 `{"title": "新作品名"}`，返回 `id` 和 `title`。标题长度为 1 至 120 个字符。
 
+## 人工修订分镜后生成首帧
+
+在原项目保存分镜后，调用 `POST /api/projects/{project_id}/first-frame-tasks` 时将保存结果的版本 ID 放入可选字段 `shot_card_version_id`。只有异步排队接口支持该字段。未指定版本的旧请求沿用原拆解结果。
+
+- 指定版本必须是本项目最新分镜，且关联最新拆解。版本过期返回 HTTP 409 和 `FIRST_FRAME_CANDIDATES_STALE`。所选源画面须在第一段分镜内且时间为 0 至 0.25 秒，超出范围返回 HTTP 409 和 `FIRST_FRAME_ALIGNMENT_REQUIRED`。
+- 网络重试应复用原 `idempotency_key` 和所有原参数。对同一键增加、更改或省略原有分镜版本会返回 HTTP 409 和 `FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT`。排队后若分镜或拆解已更新，后台准备生成时会停止本次任务，返回 `FIRST_FRAME_TASK_INPUTS_CHANGED`。
+
 ## 目录职责
 
 | 目录 | 内容与使用方式 |
