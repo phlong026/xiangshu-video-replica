@@ -353,7 +353,9 @@ def test_resident_settles_only_complete_r07_report(
             if complete:
                 raw.execute(
                     "INSERT INTO billing_tariffs (service,enabled,unit_credits,unit_rounding) "
-                    "VALUES ('analysis',true,2,'ceil') ON CONFLICT (service) DO NOTHING"
+                    "VALUES ('analysis',true,2,'ceil') ON CONFLICT (service) DO UPDATE SET "
+                    "enabled=EXCLUDED.enabled,unit_credits=EXCLUDED.unit_credits,"
+                    "unit_rounding=EXCLUDED.unit_rounding"
                 )
                 for grant in manifest["grants"]:
                     if grant["kind"] != "video":
@@ -593,10 +595,61 @@ def test_resident_settles_only_complete_r07_report(
         assert restricted.status_code == 403, restricted.text
         assert diagnosis_effects(route_state, actors.wallet_owner_id) == after
         actors.set_sub_scope(client, ["account_diagnosis", "analysis"])
+
+        def analysis_effects():
+            with psycopg.connect(route_state) as raw:
+                wallet = raw.execute(
+                    "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
+                    (actors.wallet_owner_id,),
+                ).fetchone()
+                tasks = raw.execute(
+                    "SELECT id,status FROM analysis_tasks WHERE project_id=%s ORDER BY id",
+                    (reference["projectId"],),
+                ).fetchall()
+                bills = raw.execute(
+                    "SELECT id,source_id,state,billing_round,reserved_credits "
+                    "FROM billing_operations WHERE user_id=%s AND service='analysis' ORDER BY id",
+                    (actors.sub_id,),
+                ).fetchall()
+                ledger = raw.execute(
+                    "SELECT t.billing_operation_id,t.type,t.available_delta,t.reserved_delta "
+                    "FROM wallet_transactions t JOIN billing_operations b "
+                    "ON b.id=t.billing_operation_id "
+                    "WHERE t.user_id=%s AND b.user_id=%s AND b.service='analysis' "
+                    "ORDER BY t.created_at,t.id",
+                    (actors.wallet_owner_id, actors.sub_id),
+                ).fetchall()
+            return wallet, tasks, bills, ledger
+
+        baseline = analysis_effects()
         first = client.post(analysis_path, headers=confirm_headers, json=analysis_body)
+        assert first.status_code == 202, first.text
+        task_id = first.json()["id"]
+        accepted = analysis_effects()
+        assert len(accepted[1]) == len(baseline[1]) + 1
+        assert (task_id, "PENDING") in accepted[1]
+        assert len(accepted[2]) == len(baseline[2]) + 1
+        bill = next(row for row in accepted[2] if row[1] == task_id)
+        assert bill[2:4] == ("PENDING", 1)
+        credits = bill[4]
+        assert credits > 0
+        assert accepted[0] == (baseline[0][0] - credits, baseline[0][1] + credits)
+        assert len(accepted[3]) == len(baseline[3]) + 1
+        assert accepted[3][-1] == (bill[0], "RESERVE", -credits, credits)
         again = client.post(analysis_path, headers=confirm_headers, json=analysis_body)
-        assert first.status_code == again.status_code == 202, (first.text, again.text)
-        assert first.json()["id"] == again.json()["id"]
+        assert again.status_code == 202, again.text
+        assert again.json()["id"] == task_id
+        assert analysis_effects() == accepted
+        actors.set_sub_scope(client, ["account_diagnosis"])
+        revoked = client.post(analysis_path, headers=confirm_headers, json=analysis_body)
+        assert revoked.status_code == 403, revoked.text
+        assert revoked.json()["detail"]["code"] == "SUB_ACCOUNT_FEATURE_DISABLED"
+        assert analysis_effects() == accepted
+        print(
+            "AD10_REFERENCE_REPLAY",
+            {"task_delta": 1, "operation_delta": 1, "reserve": credits, "revoked": 403},
+            flush=True,
+        )
         print(
             "RESIDENT_CREATION",
             {"topic": 200, "old_snapshot": 404, "original_png": 200, "analysis": [403, 202, 202]},

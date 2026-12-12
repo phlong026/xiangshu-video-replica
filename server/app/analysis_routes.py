@@ -87,6 +87,7 @@ from app.storage import (
     storage_object_ref_from_uri,
 )
 from app.storyboard_consistency import StoryboardConsistencyError
+from app.sub_account_permissions import enforce_sub_account_feature
 from app.task_lease import recover_analysis_interrupted
 
 router = APIRouter(prefix="/api", tags=["analysis"])
@@ -508,7 +509,11 @@ def create_project_analysis_task(
             asset = require_asset_access(
                 db_conn, actor=requester, asset_id=ref.assetId, action="analysis.task.create"
             )
-            return binding if str(asset["project_id"]) == project_id else None
+            if str(asset["project_id"]) != project_id:
+                return None
+            # 重放也要检查当前拆解权限；回执不能延续已撤销的授权。
+            enforce_sub_account_feature(db_conn, actor_id=requester.id, service="analysis")
+            return binding
 
         def accept(
             db_conn: BusinessConnection,
