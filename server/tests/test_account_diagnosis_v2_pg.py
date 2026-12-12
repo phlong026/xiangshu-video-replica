@@ -2221,11 +2221,12 @@ def test_v2_recovery_releases_committed_reference_with_pending_call(
     with psycopg.connect(route_state) as raw:
         conn = BusinessConnection.postgres(raw)
         assert recover_tasks(conn, reference_mode=mode) == 0
-        previous_calls = raw.execute(
+        previous_rows = raw.execute(
             "SELECT sample_key,status,operation_key,result_json,audit_ref,completed_at "
             "FROM account_diagnosis_job_calls WHERE task_id=%s ORDER BY sample_key",
             (task_id,),
         ).fetchall()
+        previous_calls = [tuple(row) for row in previous_rows]
         raw.execute(
             "UPDATE account_diagnosis_jobs SET lease_until=clock_timestamp()-interval '1 second', "
             "deadline=clock_timestamp()-interval '1 second' WHERE id=%s",
