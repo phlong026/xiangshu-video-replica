@@ -1694,6 +1694,20 @@ def complete_character_sheet_task(
             pass
 
 
+def image_provider_failure_is_definitive(cause: Exception) -> bool:
+    """任务和成本必须对同一回执作出相同判断，避免任务结束后成本仍在等待。"""
+    if isinstance(cause, HTTPException):
+        detail: dict[str, Any] = cause.detail if isinstance(cause.detail, dict) else {}
+        return (
+            cause.status_code < 500
+            or detail.get("code") == "FIRST_FRAME_PROVIDER_RESPONSE_INVALID"
+            or str(detail.get("failure_kind")) in {"definitive", "rate_limited"}
+        )
+    return isinstance(cause, ImageProviderFailed) and not isinstance(
+        cause, RetryableImageProviderFailed
+    )
+
+
 def fail_image_task(
     conn: BusinessConnection,
     *,
@@ -1705,7 +1719,7 @@ def fail_image_task(
     code = "IMAGE_TASK_FAILED"
     message = "图像生成失败，请稍后重试。"
     retryable = True
-    known_failure = False
+    known_failure = image_provider_failure_is_definitive(cause)
     if isinstance(cause, HTTPException):
         detail: dict[str, Any] = cause.detail if isinstance(cause.detail, dict) else {}
         code = str(detail.get("code") or code)
@@ -1714,20 +1728,17 @@ def fail_image_task(
         # A validation/business rejection is a known outcome. A 5xx after a
         # paid provider call is not: the upstream may have accepted or even
         # completed the request before the transport/quality/storage failure.
-        known_failure = cause.status_code < 500
         if str(detail.get("code")) == "FIRST_FRAME_PROVIDER_RESPONSE_INVALID":
             # The provider answered successfully but the payload is unusable
             # (e.g. a count mismatch). Retrying the same task deterministically
             # yields the same answer, so this is a known failure — the user
             # regenerates a new task instead of hitting the reconcile desk.
-            known_failure = True
             retryable = True
         # 人物五视图包装层（simple_character）把供应商异常包成 502，同时在
         # detail 里携带真实失败类别。上游明确回答的失败没有"未知"可言；
         # 429 限流未受理，可安全重试——只有 transport_uncertain 保持未知。
         failure_kind = str(detail.get("failure_kind") or "")
         if failure_kind in {"definitive", "rate_limited"}:
-            known_failure = True
             retryable = True
     elif isinstance(cause, (StorageBackendUnavailable, OSError, ValueError)):
         code = "IMAGE_TASK_STORAGE_UNAVAILABLE"
@@ -1745,7 +1756,6 @@ def fail_image_task(
         code = "IMAGE_TASK_PROVIDER_FAILED"
         message = "图像服务返回了不可用的结果，请重新生成。"
         retryable = True
-        known_failure = True
     current = conn.execute(
         f"SELECT result_json FROM {table} WHERE id = %s AND status = 'RUNNING' AND "
         "locked_by = %s AND attempt = %s",
