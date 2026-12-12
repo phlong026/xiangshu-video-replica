@@ -4,9 +4,13 @@
 
 ## 复刻任务列表接口
 
+[一键自动复刻业务流程与故障处理](一键自动复刻业务流程与故障处理.md)说明时长分流、费用确认、任务恢复和上线验收，可配合[只读巡检 SQL](replica-pipeline-check.sql)排查。
+
 - `GET /api/viral/replica-pipelines?limit=20&cursor=…` 返回当前账号的 `items`、`nextCursor` 和 `total`，包含尚未创建成片批次的复刻。按提交时间与任务 ID 倒序翻页，首次请求省略游标。每行提供 `id`、`title`、`status`、`progress` 和可选的首帧质检数据、失败原因。已有站内封面或已抽取源开场时，分别提供 `coverUrl` 和 `sourceFrameAssetId`。无法确定历史失败阶段时，`progress.step` 为 0。
 - `POST /api/viral/replica-pipelines/upload` 支持可选的 `source_filename`，用于在受理时保存本次上传文件的标题。相同幂等键再次发起沿用首次受理的标题。
 - `GET /api/viral/replica-pipelines/{id}` 可从任一登录设备恢复同一条任务的进度与费用摘要。关联批次的 `batchId` 用于读取交付详情。普通生成批次列表仅向对应复刻的所有者返回 `replica_pipeline_id` 以合并展示。
+- 列表与详情用 `firstFrame.reviewState` 或顶层 `reviewState` 的 `submission_uncertain` 标记首帧或成片待核对。仅在对应的在途状态下展示，核对期间保留原任务。
+- `NEEDS_REVIEW_SETTLED` 额外返回目标条数 `quantity`、有效交付条数 `deliverableCount`、当前是否允许重做 `canRegenerate`。已全部恢复时先等待主任务同步。此时旧页面调用 `POST …/regenerate` 或 `POST …/accept-partial` 将收到 HTTP 409 和 `REPLICA_PIPELINE_ALREADY_RECOVERED`，应刷新原任务。
 - `PATCH /api/viral/replica-pipelines/{id}/title` 接受 `{"title": "新作品名"}`，返回 `id` 和 `title`。标题长度为 1 至 120 个字符。
 
 ## 目录职责
