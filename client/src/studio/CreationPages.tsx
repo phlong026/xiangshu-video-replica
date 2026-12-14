@@ -1986,6 +1986,7 @@ export function ReplicaPage() {
   const [shotSaveError, setShotSaveError] = useState("");
   const [originalScript, setOriginalScript] = useState("");
   const [analysisBusy, setAnalysisBusy] = useState(false);
+  const [firstFrameBusy, setFirstFrameBusy] = useState(false);
   const [analysisStatus, setAnalysisStatus] =
     useState<AnalysisTask["status"]>();
   const [analysisError, setAnalysisError] = useState("");
@@ -2731,6 +2732,10 @@ export function ReplicaPage() {
   /** 去重确认后的实际执行体：S9 未保存修改确认 → 发起/接回拆解。
    * 独立成函数让「复用现有结果」完全绕开计费路径。 */
   const runAnalysis = async () => {
+    if (firstFrameBusy && !inFlightAnalysisId) {
+      notify("首帧正在生成，请完成后再重新拆解。");
+      return;
+    }
     const projectId = state.draft.projectId;
     const assetId =
       state.draft.sourceAssetId ?? project?.reference_asset_id ?? null;
@@ -3460,6 +3465,7 @@ export function ReplicaPage() {
                       disabled={
                         readOnly ||
                         analysisBusy ||
+                        firstFrameBusy ||
                         Boolean(
                           missingProjectId &&
                             (!project ||
@@ -3678,6 +3684,9 @@ export function ReplicaPage() {
           {project && analysisAvailable ? (
             <ReplicaFirstFrameSection
               project={project}
+              analysisBusy={analysisBusy}
+              firstFrameBusy={firstFrameBusy}
+              onFirstFrameBusyChange={setFirstFrameBusy}
               ratio={firstFramePreviewRatio}
               savedOpening={openingBlockedReason ? undefined : savedOpening}
               openingBlockedReason={openingBlockedReason}
@@ -3937,12 +3946,18 @@ export function ReplicaPage() {
 
 function ReplicaFirstFrameSection({
   project,
+  analysisBusy,
+  firstFrameBusy,
+  onFirstFrameBusyChange,
   ratio,
   savedOpening,
   openingBlockedReason,
   videoDurationSeconds,
 }: {
   project: Project;
+  analysisBusy: boolean;
+  firstFrameBusy: boolean;
+  onFirstFrameBusyChange: (busy: boolean) => void;
   savedOpening?: { versionId: string; shot: ShotCard };
   openingBlockedReason?: string;
   /** 首帧素材宽高比，供媒体行推算左栏宽度；未知时为 9:16。 */
@@ -3964,7 +3979,7 @@ function ReplicaFirstFrameSection({
   const [referenceInputRevision, setReferenceInputRevision] = useState(0);
   const [firstFrameSelection, setFirstFrameSelection] =
     useState<AnalysisVersion | null>(null);
-  const [, setLeafBusy] = useState(false);
+  const [sourceFrameBusy, setSourceFrameBusy] = useState(false);
   const referenceMatchInFlightRef = useRef<string | undefined>(undefined);
   const referenceRetryScheduledRef = useRef(false);
   const readOnlyRef = useRef(readOnly);
@@ -4372,16 +4387,25 @@ function ReplicaFirstFrameSection({
             <div className="creation-panel-title-row">
               <span>源画面</span>
             </div>
-            <SourceFrameSelection
-              candidatesAlwaysVisible
-              onBusyChange={setLeafBusy}
-              onSelectionChange={handleSourceFrameChange}
-              projectId={projectId}
-              readOnly={readOnly}
-              referenceAssetId={referenceAssetId}
-              simplified
-              videoDurationSeconds={videoDurationSeconds}
-            />
+            {firstFrameBusy && (
+              <Hint>首帧正在生成，完成后可以更换源画面或重新拆解。</Hint>
+            )}
+            <fieldset
+              disabled={firstFrameBusy}
+              style={{ display: "contents" }}
+              aria-label="源画面取帧与确认"
+            >
+              <SourceFrameSelection
+                candidatesAlwaysVisible
+                onProcessingChange={setSourceFrameBusy}
+                onSelectionChange={handleSourceFrameChange}
+                projectId={projectId}
+                readOnly={readOnly}
+                referenceAssetId={referenceAssetId}
+                simplified
+                videoDurationSeconds={videoDurationSeconds}
+              />
+            </fieldset>
           </Panel>
           {/* 两栏媒体框统一按参考视频画幅取形状：场景图不再跟随素材自身比例
               （竖长细条），与首帧一栏同形；行与面板取同一比例，列宽推导
@@ -4400,7 +4424,6 @@ function ReplicaFirstFrameSection({
               </div>
               <CharacterSelection
                 banded
-                onBusyChange={setLeafBusy}
                 onVersionChange={handleCharacterChange}
                 projectId={projectId}
                 readOnly={readOnly}
@@ -4418,14 +4441,20 @@ function ReplicaFirstFrameSection({
               {sourceFrameSelection ? (
                 <FirstFrameSelection
                   banded
-                  onBusyChange={setLeafBusy}
+                  onBusyChange={onFirstFrameBusyChange}
                   onSelectionChange={handleFirstFrameChange}
                   projectId={projectId}
                   readOnly={readOnly}
                   referenceSelection={referenceSelection}
                   shotCardVersionId={openingVersionId}
                   generationBlockedReason={
-                    isOpening ? openingBlockedReason : undefined
+                    analysisBusy
+                      ? "视频正在拆解，请完成后再生成首帧。"
+                      : sourceFrameBusy
+                        ? "源画面正在更新，请完成后再生成首帧。"
+                        : isOpening
+                          ? openingBlockedReason
+                          : undefined
                   }
                   simplified
                   sourceFrameSelectionId={sourceFrameSelection.id}

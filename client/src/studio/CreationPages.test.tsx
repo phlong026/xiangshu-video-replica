@@ -102,6 +102,7 @@ vi.mock("../CharacterSelection", () => ({
 }));
 vi.mock("../SourceFrameSelection", () => ({
   SourceFrameSelection: (props: {
+    onProcessingChange?: (busy: boolean) => void;
     onSelectionChange?: (s: unknown) => void;
     readOnly?: boolean;
   }) => (
@@ -117,6 +118,12 @@ vi.mock("../SourceFrameSelection", () => ({
         }
       >
         stub-确认源画面
+      </button>
+      <button type="button" onClick={() => props.onProcessingChange?.(true)}>
+        stub-开始取帧
+      </button>
+      <button type="button" onClick={() => props.onProcessingChange?.(false)}>
+        stub-结束取帧
       </button>
       <button
         type="button"
@@ -140,6 +147,7 @@ vi.mock("../SourceFrameSelection", () => ({
 }));
 vi.mock("../FirstFrameSelection", () => ({
   FirstFrameSelection: (props: {
+    onBusyChange?: (busy: boolean) => void;
     onSelectionChange?: (s: unknown) => void;
     shotCardVersionId?: string;
     generationBlockedReason?: string;
@@ -166,6 +174,12 @@ vi.mock("../FirstFrameSelection", () => ({
         }
       >
         stub-确认置换首帧
+      </button>
+      <button type="button" onClick={() => props.onBusyChange?.(true)}>
+        stub-开始出图
+      </button>
+      <button type="button" onClick={() => props.onBusyChange?.(false)}>
+        stub-结束出图
       </button>
       <button
         type="button"
@@ -5795,6 +5809,66 @@ describe("视频复刻（模块①）", () => {
     );
     // 确认继续后流程照常走完：拆解结果覆盖分镜并回到「已保存」态。
     await screen.findByText("已保存为自定义 ✓");
+  });
+
+  it("重拆解尚未完成时不允许从旧分镜的非开场帧出图", async () => {
+    const value = replicaStudio();
+    mockSavedReplicaVersions();
+    replicaApi.startVideoAnalysis.mockResolvedValue({
+      id: "task-1",
+      status: "RUNNING",
+    });
+    let finish!: (result: unknown) => void;
+    replicaApi.waitForAnalysisTask.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    await screen.findByText("已保存为自定义 ✓");
+    fireEvent.click(screen.getByText("stub-切换源画面"));
+    expect(screen.getByText("stub-确认置换首帧")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "重新拆解" }));
+    const dialog = await screen.findByRole("dialog", { name: "已有拆解结果" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "重新拆解" }));
+    await waitFor(() => expect(finish).toBeDefined());
+    const submit = screen.getByText("stub-确认置换首帧");
+    expect(submit).toHaveAttribute(
+      "data-blocked",
+      expect.stringContaining("拆解"),
+    );
+    finish({ id: "task-1", status: "SUCCEEDED" });
+    await waitFor(() => expect(submit).not.toHaveAttribute("data-blocked"));
+  });
+
+  it("重取帧和付费出图互斥，出图结束后允许换帧和重新拆解", async () => {
+    const value = replicaStudio();
+    mockSavedReplicaVersions();
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    await screen.findByText("已保存为自定义 ✓");
+    const refresh = screen.getByText("stub-开始取帧");
+    const change = screen.getByText("stub-切换源画面");
+    const analyze = screen.getByRole("button", { name: "重新拆解" });
+    fireEvent.click(change);
+    const submit = screen.getByText("stub-确认置换首帧");
+    fireEvent.click(refresh);
+    expect(submit).toHaveAttribute(
+      "data-blocked",
+      expect.stringContaining("源画面"),
+    );
+    fireEvent.click(screen.getByText("stub-结束取帧"));
+    expect(submit).not.toHaveAttribute("data-blocked");
+    fireEvent.click(screen.getByText("stub-开始出图"));
+    expect(refresh).toBeDisabled();
+    expect(change).toBeDisabled();
+    expect(analyze).toBeDisabled();
+    fireEvent.click(screen.getByText("stub-结束出图"));
+    expect(refresh).toBeEnabled();
+    expect(change).toBeEnabled();
+    expect(analyze).toBeEnabled();
   });
 
   it("分镜没有未保存修改时重新拆解不弹确认", async () => {

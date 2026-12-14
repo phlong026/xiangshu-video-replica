@@ -393,8 +393,16 @@ export function FirstFrameSelection({
         if (watchId !== generationWatchId.current) {
           return;
         }
-        // 提交可能已被受理，但尚未收到任务编号。复核前不能用新键再开一笔。
-        setTaskRead({ key: taskReadKey, failed: true });
+        // 输入更新中是建单前明确拒绝。其余异常可能已受理，复核前不能用新键再开一笔。
+        const rejectedBeforeEnqueue =
+          requestError instanceof Error &&
+          "status" in requestError &&
+          requestError.status === 409 &&
+          "code" in requestError &&
+          requestError.code === "FIRST_FRAME_INPUTS_UPDATING";
+        if (!rejectedBeforeEnqueue) {
+          setTaskRead({ key: taskReadKey, failed: true });
+        }
         setError(
           requestError instanceof Error
             ? requestError.message

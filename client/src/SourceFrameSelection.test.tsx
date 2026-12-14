@@ -868,9 +868,11 @@ describe("SourceFrameSelection", () => {
     });
     vi.mocked(waitForSourceFrameTask).mockReturnValue(pendingTask);
     const onBusyChange = vi.fn();
+    const onProcessingChange = vi.fn();
     render(
       <SourceFrameSelection
         onBusyChange={onBusyChange}
+        onProcessingChange={onProcessingChange}
         projectId="project-1"
         referenceAssetId="reference-1"
       />,
@@ -881,6 +883,7 @@ describe("SourceFrameSelection", () => {
 
     await waitFor(() => expect(extractSourceFrames).toHaveBeenCalledOnce());
     await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
+    expect(onProcessingChange).toHaveBeenLastCalledWith(true);
     expect(
       screen.getByText("已进入处理队列，后台即将开始取帧。"),
     ).toBeInTheDocument();
@@ -893,6 +896,9 @@ describe("SourceFrameSelection", () => {
       });
       await pendingTask;
     });
+    await waitFor(() =>
+      expect(onProcessingChange).toHaveBeenLastCalledWith(false),
+    );
   });
 
   it("resumes a pending extraction task after remount without enqueueing again", async () => {

@@ -21,6 +21,7 @@ from app import content_store
 from app.analysis import insert_version
 from app.auth import CurrentUser, Role
 from app.db_portable import BusinessConnection, BusinessRow
+from app.first_frame_guards import require_first_frame_idle
 from app.media import is_reference_video_asset
 from app.permissions import (
     require_asset_access,
@@ -654,6 +655,7 @@ def enqueue_source_frame_task(
     if active is not None:
         return cast(BusinessRow, active)
 
+    require_first_frame_idle(conn, project_id)
     task_id = str(uuid4())
     conn.execute(
         """
@@ -1011,6 +1013,7 @@ def confirm_source_frame(
         entity_id=project_id,
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="source_frame.confirm")
+    require_first_frame_idle(conn, project_id)
     candidate_version = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
     if candidate_version is None:
         raise source_frame_error(

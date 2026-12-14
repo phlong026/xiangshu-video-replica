@@ -640,6 +640,34 @@ describe("FirstFrameSelection", () => {
     expect(generateFirstFrames).not.toHaveBeenCalled();
   });
 
+  it("其他窗口正在拆解时提示等待，明确拒绝的提交不需要核对回执", async () => {
+    const message = "分镜或源画面正在更新，请完成后确认源画面，再生成首帧。";
+    vi.mocked(generateFirstFrames).mockRejectedValueOnce(
+      Object.assign(new Error(message), {
+        status: 409,
+        code: "FIRST_FRAME_INPUTS_UPDATING",
+      }),
+    );
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+      />,
+    );
+    const generate = await screen.findByRole("button", {
+      name: "重新生成候选",
+    });
+    await waitFor(() => expect(generate).toBeEnabled());
+    fireEvent.click(generate);
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByText(/请先核对原任务/)).toBeNull();
+    expect(generate).toBeEnabled();
+    expect(generateFirstFrames).toHaveBeenCalledOnce();
+  });
+
   it.each(["未生成过", "旧任务失败", "旧任务已成功"])(
     "首次提交丢失回执时必须先核对项目，不能重复付费（%s）",
     async (previous) => {
