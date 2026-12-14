@@ -2006,6 +2006,44 @@ describe("V1.4 内容与运营页面", () => {
     expect(value.notify).toHaveBeenCalledWith("积分不足，本次需要 6 积分。");
   });
 
+  it("爆款详情首次允许提取文案时，立即点击也使用当前视频且只导入一次", async () => {
+    openViralVideoDetail.mockResolvedValue(viralDetailView(viralItem(1)));
+    useStudio.mockReturnValue(
+      studio({
+        review: false,
+        state: {
+          ...studio().state,
+          page: "viral-detail",
+          selectedVideoId: "dy-1",
+        },
+      }),
+    );
+    let clicked = false;
+    render(
+      <Profiler
+        id="extract"
+        onRender={() => {
+          if (clicked) return;
+          const extract = screen.queryByRole<HTMLButtonElement>("button", {
+            name: "提取文案",
+          });
+          if (!extract || extract.disabled) return;
+          clicked = true;
+          extract.click();
+        }}
+      >
+        <ViralDetailPage />
+      </Profiler>,
+    );
+    await waitFor(() => expect(clicked).toBe(true));
+    expect(createViralImportTask).toHaveBeenCalledExactlyOnceWith(
+      "douyin",
+      "native-dy-1",
+      "copy",
+      expect.any(String),
+    );
+  });
+
   it.each([true, false])(
     "爆款详情确认后直接导入提取文案（桌面：%s）",
     async (desktop) => {

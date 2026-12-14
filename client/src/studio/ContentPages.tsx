@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -2879,7 +2880,8 @@ function useViralImport(sourceId?: string, accountId = "anonymous") {
   const sourceRef = useRef(sourceId);
   const accountRef = useRef(accountId);
   const idempotencyKeysRef = useRef(new Map<string, string>());
-  useEffect(() => {
+  // 详情返回后视频 ID 可能改变，按钮首次可点击前必须切换归属并失效旧请求。
+  useLayoutEffect(() => {
     sourceRef.current = sourceId;
     accountRef.current = accountId;
     setState({ status: "idle" });
