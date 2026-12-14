@@ -2449,7 +2449,8 @@ export function TaskDetailPage() {
       )}
       {failedBeforeBatch && (
         <Hint>
-          原任务已停止，不会自动重试或新增扣费。打开原项目可查看已有成果。
+          原任务已停止，不会自动重试或新增扣费。
+          {task.projectId ? "打开原项目可查看已有成果。" : "原项目暂不可用。"}
         </Hint>
       )}
       <p>

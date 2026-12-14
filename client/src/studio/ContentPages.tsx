@@ -1314,7 +1314,7 @@ function ReplicaPipelineControl({
       ? firstFrame.sourceFrameTimeSeconds.toFixed(2)
       : undefined;
   const openOriginalProject = (forStoryboard = false) => {
-    if (!status) return;
+    if (!status?.projectId) return;
     const importedAssetId =
       (followingBlocking ? undefined : uploadedSource?.assetId) ??
       (typeof status.stageDetail?.sourceAssetId === "string"
@@ -1336,7 +1336,7 @@ function ReplicaPipelineControl({
     });
   };
   const selectFrame = async (assetId: string) => {
-    if (!status || !candidatesVersionId || startRef.current) return;
+    if (!status?.projectId || !candidatesVersionId || startRef.current) return;
     startRef.current = true;
     setBusy(true);
     try {
@@ -1448,7 +1448,7 @@ function ReplicaPipelineControl({
           查看任务进度
         </Button>
       )}
-      {waitingForStoryboard && status ? (
+      {waitingForStoryboard && status?.projectId ? (
         <div className="replica-pipeline-review">
           <ul>
             {storyboardIssues.map((issue) => (
@@ -1471,7 +1471,7 @@ function ReplicaPipelineControl({
           <p className="admin-hint">修正并保存后会自动继续，无需重新拆解。</p>
         </div>
       ) : null}
-      {candidatesVersionId && (
+      {candidatesVersionId && status?.projectId && (
         <div className="replica-pipeline-review">
           {openingShot && <p>第一镜头 · {openingShot}</p>}
           {sourceFrameAssetId && (
@@ -1593,7 +1593,9 @@ function ReplicaPipelineControl({
           <p className="admin-hint">
             {typeof status.stageDetail?.failureMessage === "string"
               ? status.stageDetail.failureMessage
-              : "任务已结束，可在项目里转手动继续处理。"}
+              : status.projectId
+                ? "任务已结束，可在项目里转手动继续处理。"
+                : "任务已结束。"}
           </p>
           {fees && (
             <p className="admin-hint">
@@ -1602,16 +1604,21 @@ function ReplicaPipelineControl({
             </p>
           )}
           <p className="admin-hint">
-            原任务已停止，不会自动重试或新增扣费。打开原项目可查看已有成果。
+            原任务已停止，不会自动重试或新增扣费。
+            {status.projectId
+              ? "打开原项目可查看已有成果。"
+              : "原项目暂不可用。"}
             重新发起会重新报价，确认后将重新拆解并按新任务计费。
           </p>
-          <Button
-            variant="primary"
-            disabled={busy}
-            onClick={() => openOriginalProject()}
-          >
-            打开原项目继续
-          </Button>
+          {status.projectId && (
+            <Button
+              variant="primary"
+              disabled={busy}
+              onClick={() => openOriginalProject()}
+            >
+              打开原项目继续
+            </Button>
+          )}
           <Button
             disabled={busy}
             variant="outline"
@@ -1632,9 +1639,9 @@ function ReplicaPipelineControl({
       {status?.status === "NEEDS_REVIEW_SETTLED" && !deliverySyncLabel && (
         <div className="replica-pipeline-review">
           <p>
-            {canRegenerate
-              ? "本次生成未交付全部成果。可打开原项目，或核对价格后重新生成。"
-              : "本次生成未交付全部成果，暂不能付费重新生成。可打开原项目查看。"}
+            本次生成未交付全部成果。
+            {status.projectId && "可打开原项目查看。"}
+            {canRegenerate ? "可核对价格后重新生成。" : "暂不能付费重新生成。"}
           </p>
           <div className="replica-pipeline-actions">
             {Boolean(status.deliverableCount) && (
@@ -1655,13 +1662,15 @@ function ReplicaPipelineControl({
                 重新生成
               </Button>
             )}
-            <Button
-              variant="outline"
-              disabled={busy}
-              onClick={() => openOriginalProject()}
-            >
-              打开原项目
-            </Button>
+            {status.projectId && (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => openOriginalProject()}
+              >
+                打开原项目
+              </Button>
+            )}
           </div>
         </div>
       )}

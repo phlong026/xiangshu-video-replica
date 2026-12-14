@@ -10286,9 +10286,9 @@ export function quoteReplicaTotal(input: {
 
 export interface ReplicaPipelineStatus {
   id: string;
-  projectId: string;
+  projectId: string | null;
   platform: string;
-  videoId: string;
+  videoId: string | null;
   status: string;
   stage: string;
   createdAt: string;
@@ -10328,9 +10328,9 @@ export interface ReplicaPipelineStatus {
 
 export interface ReplicaPipelineListItem {
   id: string;
-  projectId: string;
+  projectId: string | null;
   platform: string;
-  videoId: string;
+  videoId: string | null;
   title: string;
   sourceTitle: string;
   status: string;

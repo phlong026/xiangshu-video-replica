@@ -1065,7 +1065,7 @@ function replicaTaskFromStatus(
     typeof stageSourceAssetId === "string" && stageSourceAssetId
       ? stageSourceAssetId
       : pipeline.platform === "upload"
-        ? pipeline.videoId
+        ? (pipeline.videoId ?? undefined)
         : undefined;
   pipelineTask.feeSummary = pipeline.feeSummary;
   pipelineTask.sourceFrameAssetId = pipeline.sourceFrameAssetId;

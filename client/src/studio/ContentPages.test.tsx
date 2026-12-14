@@ -5727,6 +5727,19 @@ describe("全自动复刻入口（M8 v1）", () => {
       expect(fetchReplicaPipeline).toHaveBeenCalledTimes(1);
     });
 
+    it("无可访问的原项目时不提供空白项目入口", async () => {
+      fetchReplicaPipeline.mockResolvedValue({
+        id: "pipe",
+        status: "FAILED",
+        projectId: null,
+        videoId: null,
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.getByText(/不会自动.*扣费/)).toBeVisible();
+      expect(screen.queryByText(/打开原项目|转手动继续/)).toBeNull();
+    });
+
     it("首帧失败后展示原任务费用和另行发起的代价，打开原项目不重拆", async () => {
       const value = studio({ review: false });
       useStudio.mockReturnValue(value);
@@ -6466,6 +6479,7 @@ describe("全自动复刻入口（M8 v1）", () => {
       fetchReplicaPipeline.mockResolvedValueOnce({
         id: "settled",
         status: "NEEDS_REVIEW_SETTLED",
+        projectId: "original-project",
         batchId: "batch-1",
         canRegenerate,
       });
