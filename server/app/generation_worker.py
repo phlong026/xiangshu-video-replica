@@ -43,7 +43,11 @@ from app.db_pg import (
 )
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context
-from app.first_frame_routes import get_first_frame_quality_inspector, get_image_provider
+from app.first_frame_routes import (
+    get_character_sheet_image_provider,
+    get_first_frame_quality_inspector,
+    get_image_provider,
+)
 from app.first_frames import (
     FirstFrameQualityInspector,
     ImageInput,
@@ -90,6 +94,7 @@ from app.image_tasks import (
     complete_first_frame_task,
     fail_image_task,
     hold_first_frame_task_submission,
+    image_provider_failure_is_definitive,
     inspect_character_sheet_task,
     log_image_task_failure,
     perform_character_sheet_task,
@@ -925,7 +930,7 @@ def run_worker_once(
                     conn,
                     lease=character_sheet_lease,
                     storage=storage,
-                    provider=image_provider or get_image_provider(conn),
+                    provider=image_provider or get_character_sheet_image_provider(conn),
                     quality_inspector=(
                         first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
                     ),
@@ -2342,7 +2347,7 @@ def run_pg_worker_once(
                     conn = BusinessConnection.postgres(raw_conn)
                     # The same receipt can resume after transient polling/storage failures.
                     # Keep its original cost pending until that recovery settles.
-                    known_failure = isinstance(exc, HTTPException) and exc.status_code < 500
+                    known_failure = image_provider_failure_is_definitive(exc)
                     if not (
                         has_provider_receipt and first_frame_lease.attempt < 2 and not known_failure
                     ):
@@ -2375,7 +2380,7 @@ def run_pg_worker_once(
                         conn,
                         lease=character_sheet_lease,
                         storage=storage,
-                        provider=image_provider or get_image_provider(conn),
+                        provider=image_provider or get_character_sheet_image_provider(conn),
                         quality_inspector=(
                             first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
                         ),

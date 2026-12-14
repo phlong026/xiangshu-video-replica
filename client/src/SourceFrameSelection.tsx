@@ -49,6 +49,7 @@ export function SourceFrameSelection({
     [],
   );
   const [selectedAssetId, setSelectedAssetId] = useState("");
+  const [confirmedAssetId, setConfirmedAssetId] = useState("");
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [isLoading, setIsLoading] = useState(true);
@@ -239,12 +240,14 @@ export function SourceFrameSelection({
       setManualConfirmationRequired(false);
       setPreviewUrls({});
       setFailedPreviewAssetIds([]);
-      const confirmedAssetId = selection.version?.payload.source_frame_asset_id;
-      if (typeof confirmedAssetId === "string" && !selection.stale) {
-        setSelectedAssetId(confirmedAssetId);
+      const confirmed = selection.version?.payload.source_frame_asset_id;
+      if (typeof confirmed === "string" && !selection.stale) {
+        setConfirmedAssetId(confirmed);
+        setSelectedAssetId(confirmed);
         setStatus("已确认源画面，将保留原视频的构图与动作。");
         onSelectionChange?.(selection.version);
       } else {
+        setConfirmedAssetId("");
         const preferredAssetId = preferredCandidateAssetId(payload.candidates);
         setSelectedAssetId(preferredAssetId);
         onSelectionChange?.(null);
@@ -417,8 +420,18 @@ export function SourceFrameSelection({
     await runExtraction(adaptiveSourceFrameTimestamps(videoDurationSeconds));
   }
 
+  function selectCandidate(assetId: string) {
+    setSelectedAssetId(assetId);
+    setManualConfirmationRequired(assetId !== confirmedAssetId);
+    setStatus(
+      assetId === confirmedAssetId
+        ? "已确认源画面，将保留原视频的构图与动作。"
+        : "已选择其他源画面，点击下方按钮应用。",
+    );
+  }
+
   async function handleConfirm() {
-    if (readOnly || contextLoading) {
+    if (readOnly || contextLoading || selectedAssetId === confirmedAssetId) {
       return;
     }
     if (!selectedAssetId || !previewUrls[selectedAssetId]) {
@@ -442,6 +455,7 @@ export function SourceFrameSelection({
         (candidate) => candidate.asset_id === selectedAssetId,
       );
       setManualConfirmationRequired(false);
+      setConfirmedAssetId(selectedAssetId);
       setStatus(`已确认源画面 ${selectedIndex + 1}，正在匹配人物参考。`);
       onSelectionChange?.(selection);
       onConfirmed?.();
@@ -469,6 +483,7 @@ export function SourceFrameSelection({
         !materialReady ||
         isSubmitting ||
         !selectedAssetId ||
+        selectedAssetId === confirmedAssetId ||
         !previewUrls[selectedAssetId]
       }
       onClick={handleConfirm}
@@ -554,11 +569,7 @@ export function SourceFrameSelection({
                 readOnly || isSubmitting || !previewUrls[candidate.asset_id]
               }
               name="source-frame"
-              onChange={() => {
-                setSelectedAssetId(candidate.asset_id);
-                setManualConfirmationRequired(true);
-                setStatus("已选择其他源画面，点击下方按钮应用。");
-              }}
+              onChange={() => selectCandidate(candidate.asset_id)}
               type="radio"
               value={candidate.asset_id}
             />
@@ -694,11 +705,7 @@ export function SourceFrameSelection({
                     readOnly || isSubmitting || !previewUrls[candidate.asset_id]
                   }
                   name="source-frame"
-                  onChange={() => {
-                    setSelectedAssetId(candidate.asset_id);
-                    setManualConfirmationRequired(true);
-                    setStatus("已选择其他源画面，点击下方按钮应用。");
-                  }}
+                  onChange={() => selectCandidate(candidate.asset_id)}
                   type="radio"
                   value={candidate.asset_id}
                 />

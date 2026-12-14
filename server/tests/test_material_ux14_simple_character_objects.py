@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from uuid import uuid4
 
 import psycopg
@@ -34,6 +34,7 @@ from pg_test_kit import (
     upgrade_test_database_to_head,
 )
 
+from app import content_store
 from app.auth import CurrentUser
 from app.character_identity import (
     CHARACTER_PUBLISHED_VIEW_TYPES,
@@ -47,13 +48,19 @@ from app.simple_character import (
     SimpleCharacterCreationResult,
     cleanup_deleted_character_objects,
     create_simple_character,
+    create_simple_scene_look,
     delete_simple_character_identity,
     list_simple_library_page,
     prepare_simple_character_generation,
     regenerate_simple_character_contact_sheet,
     store_simple_character_publication,
 )
-from app.storage import FakeStorageAdapter, StorageBackendUnavailable, StoredObject
+from app.storage import (
+    FakeStorageAdapter,
+    StorageBackendUnavailable,
+    StorageObjectNotFound,
+    StoredObject,
+)
 
 # 新发布版本的单图数：五个真视图 + 右下 45° 特写。
 VIEW_COUNT = len(CHARACTER_PUBLISHED_VIEW_TYPES)
@@ -657,9 +664,11 @@ def test_delete_cleanup_dedupes_objects_shared_by_approved_and_generated_rows(
     assert len(set(identities)) == OBJECT_BUDGET
 
     result = cleanup_deleted_character_objects(plan)
-    assert result.deleted_count == OBJECT_BUDGET
+    # 原照由内容登记表持有，留给回收器在宽限期后删除；其余未登记对象直接清理。
+    assert result.deleted_count == OBJECT_BUDGET - 1
     assert result.failed_count == 0
-    assert storage._objects == {}
+    assert len(storage._objects) == 1
+    assert "/source/" in next(iter(storage._objects))
 
     # 审计同步记录唯一对象数（planned），而不是资产行数。
     audit = pg.execute(
@@ -672,6 +681,233 @@ def test_delete_cleanup_dedupes_objects_shared_by_approved_and_generated_rows(
     assert metadata["deleted_asset_count"] == 2 * VIEW_COUNT + 2
     assert metadata["storage_cleanup_planned_count"] == OBJECT_BUDGET
     assert metadata["shared_storage_object_count"] == 0
+    assert metadata["registry_reclaim_count"] == 1
+
+
+def _create_character(
+    bus: BusinessConnection, *, actor: CurrentUser, storage: FakeStorageAdapter, source: bytes
+) -> SimpleCharacterCreationResult:
+    return create_simple_character(
+        bus,
+        actor=actor,
+        project_id=None,
+        storage=storage,
+        source_content=source,
+        source_content_type="image/png",
+        display_name=DISPLAY_NAME,
+        persona_name=PERSONA_NAME,
+        image_provider=None,
+    )
+
+
+def _delete_identity(
+    bus: BusinessConnection, *, actor: CurrentUser, storage: FakeStorageAdapter, identity_id: str
+) -> None:
+    plan = delete_simple_character_identity(
+        bus, actor=actor, identity_id=identity_id, storage_for_uri=lambda _conn, _uri: storage
+    )
+    cleanup_deleted_character_objects(plan)
+
+
+def _source_asset_row(pg: psycopg.Connection, *, identity_id: str) -> psycopg.DictRow:
+    row = pg.execute(
+        "SELECT asset.id, asset.storage_uri, asset.content_object_id, asset.metadata_json "
+        "FROM assets AS asset "
+        "JOIN person_identities AS identity ON identity.source_asset_id = asset.id "
+        "WHERE identity.id = %s",
+        (identity_id,),
+    ).fetchone()
+    assert row is not None
+    return row
+
+
+def test_registered_source_bytes_outlive_identity_deletion_until_the_sweeper_runs(
+    pg: psycopg.Connection, bus: BusinessConnection
+) -> None:
+    """删人物不再直接物理删除已登记的原照：引用计数排期，回收器在宽限期后收走。
+
+    登记行与字节曾经不同步——行还在 24 小时宽限期内，字节已被删——这正是
+    2026-12 生产事故的起点（见下一个用例）。
+    """
+    user_id = _new_user("sweep")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _storage()
+    source = _create_source_png(b"ux14-sweep-source")
+    created = _create_character(bus, actor=actor, storage=storage, source=source)
+    source_key = next(key for key in storage._objects if "/source/" in key)
+
+    _delete_identity(bus, actor=actor, storage=storage, identity_id=created.identity_id)
+
+    registry = pg.execute(
+        "SELECT ref_count, reclaim_after FROM content_objects WHERE object_key = %s", (source_key,)
+    ).fetchone()
+    assert registry is not None
+    assert registry["ref_count"] == 0
+    assert registry["reclaim_after"] is not None, "排期回收，而不是当场删字节"
+    assert storage.get_object(source_key) == source
+
+    # 宽限期过后回收器收走字节与登记行；两阶段回收至此闭合。
+    pg.execute(
+        "UPDATE content_objects SET reclaim_after = now() - interval '1 hour' "
+        "WHERE object_key = %s",
+        (source_key,),
+    )
+    reclaimed = content_store.reclaim_expired_content_objects(bus, storage)
+    assert reclaimed["deleted"] == 1
+    assert storage._objects == {}
+    left = pg.execute(
+        "SELECT count(*) FROM content_objects WHERE object_key = %s", (source_key,)
+    ).fetchone()
+    assert left is not None and left[0] == 0
+
+
+def test_bytes_a_registry_row_does_not_name_are_still_cleaned_up(
+    pg: psycopg.Connection, bus: BusinessConnection
+) -> None:
+    """存量回填只登记不搬迁：资产行可能挂在一个指向别的键的登记行上。
+
+    这类字节回收器永远不会碰（它只删登记行自己指的那个对象），删除清理
+    必须照旧自己删，否则删了人物、照片却永久留在存储里。
+    """
+    user_id = _new_user("backfill")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _storage()
+    created = _create_character(
+        bus, actor=actor, storage=storage, source=_create_source_png(b"ux14-backfill-source")
+    )
+    row = _source_asset_row(pg, identity_id=created.identity_id)
+    source_key = storage_key_from_uri(str(row["storage_uri"]))
+    pg.execute(
+        "UPDATE content_objects SET object_key = %s WHERE id = %s",
+        ("users/legacy/identities/other/source/old.png", row["content_object_id"]),
+    )
+
+    _delete_identity(bus, actor=actor, storage=storage, identity_id=created.identity_id)
+
+    assert source_key not in storage._objects, "登记行并不指向这份字节，清理必须自己删"
+    assert storage._objects == {}
+
+
+def test_second_character_with_the_same_portrait_reuses_the_registered_bytes(
+    pg: psycopg.Connection, bus: BusinessConnection
+) -> None:
+    """对照：登记对象还在时，同一张照片的第二个人物照常复用同一份字节。"""
+    user_id = _new_user("reuse")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _storage()
+    source = _create_source_png(b"ux14-reuse-source")
+    _create_character(bus, actor=actor, storage=storage, source=source)
+    second = _create_character(bus, actor=actor, storage=storage, source=source)
+
+    row = _source_asset_row(pg, identity_id=second.identity_id)
+    reused_key = storage_key_from_uri(str(row["storage_uri"]))
+    assert [key for key in storage._objects if "/source/" in key].count(reused_key) == 1
+    assert json.loads(str(row["metadata_json"]))["content_deduplicated"] is True
+    registry = pg.execute(
+        "SELECT ref_count FROM content_objects WHERE id = %s", (row["content_object_id"],)
+    ).fetchone()
+    assert registry is not None and registry["ref_count"] == 2
+
+
+def test_reuploaded_portrait_survives_a_registry_row_whose_bytes_are_gone(
+    pg: psycopg.Connection, bus: BusinessConnection
+) -> None:
+    """生产事故复现（2026-12）：去重命中一条字节已被删除的登记行。
+
+    删掉人物 A 后、登记行仍在宽限期内，字节却已不在。此时用同一张照片新建
+    人物 B，B 的原照不能被「去重」到那个空对象上——场景造型、重新生成都要
+    重新读原照，指到空对象就永远报「素材库暂不可用」。
+    """
+    user_id = _new_user("reupload")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _storage()
+    source = _create_source_png(b"ux14-reupload-source")
+    first = _create_character(bus, actor=actor, storage=storage, source=source)
+    first_row = _source_asset_row(pg, identity_id=first.identity_id)
+    dead_key = storage_key_from_uri(str(first_row["storage_uri"]))
+    registry_id = str(first_row["content_object_id"])
+    _delete_identity(bus, actor=actor, storage=storage, identity_id=first.identity_id)
+    # 制造旧缺陷留下的状态：字节没了，登记行还在宽限期内。
+    del storage._objects[dead_key]
+
+    second = _create_character(bus, actor=actor, storage=storage, source=source)
+
+    row = _source_asset_row(pg, identity_id=second.identity_id)
+    live_key = storage_key_from_uri(str(row["storage_uri"]))
+    assert live_key != dead_key
+    assert storage.get_object(live_key) == source, "新人物的原照必须读得回原字节"
+    metadata = json.loads(str(row["metadata_json"]))
+    assert metadata["content_deduplicated"] is False
+    assert metadata["object_key"] == live_key, "元数据里镜像的键也要跟着改"
+    assert str(row["content_object_id"]) == registry_id
+    registry = pg.execute(
+        "SELECT object_key, ref_count FROM content_objects WHERE id = %s", (registry_id,)
+    ).fetchone()
+    assert registry is not None
+    assert registry["object_key"] == live_key, "登记行必须改指真正存活的字节"
+    assert registry["ref_count"] == 1
+    assert [key for key in storage._objects if "/source/" in key] == [live_key], "不留第二份源图"
+
+
+class _CloudLikeStorage(FakeStorageAdapter):
+    """读不存在的对象时像云存储一样抛 StorageObjectNotFound，而不是 KeyError。"""
+
+    def get_object(self, key: str) -> bytes:
+        if self._object_key(key) not in self._objects:
+            raise StorageObjectNotFound("cloud object is missing")
+        return super().get_object(key)
+
+
+def _regenerate_sheet(
+    bus: BusinessConnection, *, actor: CurrentUser, storage: FakeStorageAdapter, identity_id: str
+) -> None:
+    regenerate_simple_character_contact_sheet(
+        bus, actor=actor, identity_id=identity_id, storage=storage, image_provider=None
+    )
+
+
+def _create_scene_look(
+    bus: BusinessConnection, *, actor: CurrentUser, storage: FakeStorageAdapter, identity_id: str
+) -> None:
+    create_simple_scene_look(
+        bus,
+        actor=actor,
+        identity_id=identity_id,
+        scene_name="工地巡检",
+        scene_description="乡村别墅现场，白天自然光",
+        costume_description="黄色施工马甲",
+        storage=storage,
+        image_provider=None,
+    )
+
+
+@pytest.mark.parametrize("entry", [_regenerate_sheet, _create_scene_look])
+def test_reading_a_portrait_whose_object_is_gone_names_the_real_problem(
+    pg: psycopg.Connection, bus: BusinessConnection, entry: Callable[..., None]
+) -> None:
+    """原照对象确实不在了：不说「请稍后重试」，直接说丢了什么、下一步做什么。"""
+    user_id = _new_user("lostsrc")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _CloudLikeStorage(provider="fake", bucket=BUCKET)
+    created = _create_character(
+        bus, actor=actor, storage=storage, source=_create_source_png(b"ux14-lost-source")
+    )
+    row = _source_asset_row(pg, identity_id=created.identity_id)
+    del storage._objects[storage_key_from_uri(str(row["storage_uri"]))]
+
+    with pytest.raises(HTTPException) as excinfo:
+        entry(bus, actor=actor, storage=storage, identity_id=created.identity_id)
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.detail["code"] == "SIMPLE_CHARACTER_SOURCE_FILE_MISSING"
+    assert "原照文件已丢失" in str(excinfo.value.detail["message"])
+    # 读原照发生在任何写操作之前：库里没有多出半成品对象。
+    assert len(storage._objects) == OBJECT_BUDGET - 1
 
 
 # ---------------------------------------------------------------------------

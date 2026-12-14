@@ -3494,12 +3494,56 @@ export interface paths {
     put?: never;
     /**
      * Create Training Material Download Url
-     * @description 签发短时效防盗链直链（30 分钟）；仅统计成功签发的下载链接。
+     * @description 签发短时效防盗链直链（30 分钟）；仅保留预览用途。
      *
-     *     直链为「持有即访问」的公开 URL——过期自动失效；界面在媒体 error 时
-     *     重签一次（方案 §5.2）。签发需登录会话。
+     *     下载功能已对客户下线（2026-12-11 拍板）：``purpose=download`` 显式拒绝，
+     *     旧版桌面端点「下载」会得到明确的业务错误而非静默失败；``download_count``
+     *     停止递增，字段保留仅供管理端查看历史。直链为「持有即访问」的公开 URL——
+     *     过期自动失效；界面在媒体 error 时重签一次（方案 §5.2）。签发需登录会话。
      */
     post: operations["create_training_material_download_url_api_training_materials__material_id__download_url_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/training-materials/cover-urls": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Create Training Material Cover Urls
+     * @description 客户侧批量封面直链：仅上架素材；需登录会话。
+     */
+    post: operations["create_training_material_cover_urls_api_training_materials_cover_urls_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/training-materials/cover-urls": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List Training Material Cover Urls Admin
+     * @description 管理端批量封面直链：不限上下架状态，供运营核对封面生成结果。
+     *
+     *     只读签发走 GET（逗号分隔 ids），与 CW-027 权限矩阵的读路由语义一致。
+     */
+    get: operations["list_training_material_cover_urls_admin_api_control_training_materials_cover_urls_get"];
+    put?: never;
+    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -12032,6 +12076,8 @@ export interface components {
       character_reference_selection_id?: string | null;
       /** Idempotency Key */
       idempotency_key: string;
+      /** Shot Card Version Id */
+      shot_card_version_id?: string | null;
     };
     /** EvidenceUpdate */
     EvidenceUpdate: {
@@ -16184,6 +16230,17 @@ export interface components {
        * @default
        */
       priority: string;
+    };
+    /**
+     * TrainingMaterialCoverUrlsRequest
+     * @description 批量封面签发的请求体；只读签发，不走管理写契约。
+     */
+    TrainingMaterialCoverUrlsRequest: {
+      /**
+       * Ids
+       * @default []
+       */
+      ids: string[];
     };
     /** TrainingMaterialUpdateRequest */
     TrainingMaterialUpdateRequest: {
@@ -25009,7 +25066,7 @@ export interface operations {
   create_training_material_download_url_api_training_materials__material_id__download_url_post: {
     parameters: {
       query?: {
-        purpose?: "download" | "preview";
+        purpose?: string;
       };
       header?: {
         "X-Dev-User-Id"?: string | null;
@@ -25018,6 +25075,77 @@ export interface operations {
       path: {
         material_id: string;
       };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  create_training_material_cover_urls_api_training_materials_cover_urls_post: {
+    parameters: {
+      query?: never;
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TrainingMaterialCoverUrlsRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_training_material_cover_urls_admin_api_control_training_materials_cover_urls_get: {
+    parameters: {
+      query?: {
+        ids?: string;
+      };
+      header?: never;
+      path?: never;
       cookie?: never;
     };
     requestBody?: never;

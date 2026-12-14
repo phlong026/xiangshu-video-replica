@@ -16,6 +16,7 @@ from fastapi import HTTPException
 
 from app import image_tasks, usage_billing
 from app.auth import CurrentUser
+from app.storage import StorageBackendUnavailable, StorageObjectNotFound
 
 
 class AdmissionStore:
@@ -31,11 +32,13 @@ class AdmissionConnection:
         self.store = store
         self.held = False
         self.row: dict[str, Any] | None = None
+        self.rows: list[dict[str, Any]] = []
         self.rowcount = 0
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> AdmissionConnection:
         sql = " ".join(sql.split())
         self.row = None
+        self.rows = []
         self.rowcount = 0
         if "pg_advisory_xact_lock" in sql:
             self.store.lock.acquire()
@@ -75,10 +78,14 @@ class AdmissionConnection:
                 ),
                 None,
             )
-        elif sql.startswith("UPDATE character_sheet_tasks"):
+        elif sql.startswith("SELECT id, result_json, attempt FROM character_sheet_tasks"):
+            self.rows = [
+                row for row in self.store.rows if row["status"] == "RUNNING" and row.get("expired")
+            ]
+        elif "UPDATE character_sheet_tasks" in sql:
             if "SET status = 'SUBMISSION_UNCERTAIN'" in sql:
                 for row in self.store.rows:
-                    if row["status"] == "RUNNING" and row.get("expired"):
+                    if row["id"] in params[0] and row["status"] == "RUNNING" and row.get("expired"):
                         row["status"] = "SUBMISSION_UNCERTAIN"
             elif "SET status = 'FAILED'" in sql and "IMAGE_TASK_SUBMISSION_EXPIRED" in sql:
                 # UNCERTAIN 超窗自动转失败：fake 里的行都是「刚落库」（无时间
@@ -87,7 +94,14 @@ class AdmissionConnection:
             elif "SET status = 'RUNNING'" in sql:
                 self.row = next((r for r in self.store.rows if r["status"] == "PENDING"), None)
                 if self.row:
-                    self.row.update(status="RUNNING", attempt=1, locked_by=params[0])
+                    previous_error = self.row.get("error_code")
+                    self.row.update(
+                        status="RUNNING",
+                        attempt=self.row.get("attempt", 0) + 1,
+                        locked_by=params[0],
+                        error_code=None,
+                    )
+                    self.row = {**self.row, "previous_error_code": previous_error}
             else:
                 raise AssertionError(sql)
         elif sql.startswith("INSERT INTO character_sheet_tasks"):
@@ -114,6 +128,9 @@ class AdmissionConnection:
 
     def fetchone(self) -> dict[str, Any] | None:
         return self.row
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return self.rows
 
     def commit(self) -> None:
         if self.held:
@@ -454,6 +471,68 @@ def test_submission_boundary_classifies_retry_safety(
         submission_started=started,
     )
     assert states == [expected]
+
+
+def _fail_and_capture(
+    monkeypatch: pytest.MonkeyPatch, *, table: str, cause: Exception
+) -> tuple[Any, ...]:
+    written: list[tuple[Any, ...]] = []
+
+    class FailureConnection:
+        def execute(self, sql: str, params: tuple[Any, ...]) -> Any:
+            if "SET status = %s" in sql:
+                written.append(params)
+            return SimpleNamespace(fetchone=lambda: {"result_json": None}, rowcount=1)
+
+        def commit(self) -> None:
+            pass
+
+    monkeypatch.setattr(usage_billing, "finish_source", lambda *args, **kwargs: None)
+    image_tasks.fail_image_task(
+        FailureConnection(),
+        table=table,  # type: ignore[arg-type]
+        lease=image_tasks.ImageTaskLease("task", "owner", "worker", 1),
+        cause=cause,
+        submission_started=False,
+    )
+    assert len(written) == 1
+    return written[0]
+
+
+@pytest.mark.parametrize(
+    "table,expected_fragment",
+    [
+        ("character_sheet_tasks", "人物原照文件已丢失"),
+        ("first_frame_tasks", "参考素材文件已丢失"),
+    ],
+)
+def test_missing_source_object_is_not_reported_as_a_storage_outage(
+    monkeypatch: pytest.MonkeyPatch, table: str, expected_fragment: str
+) -> None:
+    """读源文件时对象已不存在：重试不会变好，不能报「素材库暂不可用，请稍后重试」。"""
+    status, code, message, retryable = _fail_and_capture(
+        monkeypatch, table=table, cause=StorageObjectNotFound("cloud object is missing")
+    )[:4]
+    assert status == "FAILED"
+    assert code == "IMAGE_TASK_SOURCE_MISSING"
+    assert expected_fragment in str(message)
+    assert "本次未扣除积分" in str(message)
+    assert retryable == 0
+
+
+def test_storage_outage_before_submission_keeps_the_retryable_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真正的存储故障（超时、5xx）仍是可重试的「素材库暂不可用」。"""
+    status, code, message, retryable = _fail_and_capture(
+        monkeypatch,
+        table="character_sheet_tasks",
+        cause=StorageBackendUnavailable("cloud object download failed"),
+    )[:4]
+    assert status == "FAILED"
+    assert code == "IMAGE_TASK_STORAGE_UNAVAILABLE"
+    assert "素材库暂不可用，请稍后重试" in str(message)
+    assert retryable == 1
 
 
 def test_expired_lease_stays_unknown_and_cannot_start_another_paid_attempt(

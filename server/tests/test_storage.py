@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from qcloud_cos import CosConfig, CosS3Client
+from qcloud_cos.cos_exception import CosServiceError
 
 from app.storage import (
     ArchiveSource,
@@ -18,6 +19,7 @@ from app.storage import (
     LocalStorageAdapter,
     SourceUrlExpired,
     StorageBackendUnavailable,
+    StorageObjectNotFound,
     StoragePermissionError,
     cloud_storage_config_from_settings,
     require_storage_match,
@@ -465,6 +467,63 @@ def test_cloud_stream_releases_response_when_consumer_cancels() -> None:
     chunks.close()
     assert body.closed is True
     assert body.released is True
+
+
+def _cos_error_body(code: str, message: str) -> str:
+    """COS 真实报文形态：SDK 只在 Code/Message/Resource/RequestId 齐全时才解出错误码."""
+    return (
+        "<?xml version='1.0' encoding='utf-8' ?>"
+        f"<Error><Code>{code}</Code><Message>{message}</Message>"
+        "<Resource>users/a/identities/b/source/c.png</Resource>"
+        "<RequestId>NTg5ZjBiZGFfOTQxYV84NDBhOV8xMjM0</RequestId></Error>"
+    )
+
+
+def test_cloud_read_of_a_missing_object_is_not_reported_as_an_outage() -> None:
+    """NoSuchKey 不是「稍后就好」的存储故障：单独成类，调用方才能停止让客户重试。"""
+
+    class MissingClient(FakeCosClient):
+        def get_object(self, **kwargs: object) -> dict[str, object]:
+            raise CosServiceError(
+                "GET",
+                _cos_error_body("NoSuchKey", "The specified key does not exist."),
+                404,
+            )
+
+    adapter = CloudStorageAdapter(
+        CloudStorageConfig(
+            provider="cos", bucket="test", access_key_id="test", secret_access_key="test"
+        ),
+        client=MissingClient(),
+    )
+    with pytest.raises(StorageObjectNotFound) as missing:
+        adapter.get_object("users/a/identities/b/source/c.png")
+    # 既有调用方按 StorageBackendUnavailable 捕获的分支继续生效。
+    assert isinstance(missing.value, StorageBackendUnavailable)
+    with pytest.raises(StorageObjectNotFound):
+        next(adapter.iter_object("users/a/identities/b/source/c.png"))
+
+
+@pytest.mark.parametrize(
+    "code,status",
+    [("NoSuchBucket", 404), ("AccessDenied", 403), ("SlowDown", 503)],
+)
+def test_cloud_read_keeps_other_failures_as_plain_unavailable(code: str, status: int) -> None:
+    """桶不存在、无权限、限流仍是存储不可用，不能被误报成「文件已丢失」。"""
+
+    class FailingClient(FakeCosClient):
+        def get_object(self, **kwargs: object) -> dict[str, object]:
+            raise CosServiceError("GET", _cos_error_body(code, "request failed"), status)
+
+    adapter = CloudStorageAdapter(
+        CloudStorageConfig(
+            provider="cos", bucket="test", access_key_id="test", secret_access_key="test"
+        ),
+        client=FailingClient(),
+    )
+    with pytest.raises(StorageBackendUnavailable) as raised:
+        adapter.get_object("users/a/identities/b/source/c.png")
+    assert not isinstance(raised.value, StorageObjectNotFound)
 
 
 def test_cloud_upload_signature_binds_size_without_forbidden_browser_header() -> None:

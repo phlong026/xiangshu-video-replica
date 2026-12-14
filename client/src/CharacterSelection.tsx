@@ -74,6 +74,9 @@ export function CharacterSelection({
   const [autoSelected, setAutoSelected] = useState(false);
   const [guidance, setGuidance] = useState("");
   const [restoredEmpty, setRestoredEmpty] = useState(false);
+  // 可用版本列表是否已成功加载：只有加载完成后仍找不到当前选择，才能断言
+  // 快照绑定已失效；加载中的空列表只是竞态窗口，不能据此标注。
+  const [hasLoadedVersions, setHasLoadedVersions] = useState(false);
   const [isAutoSelecting, setIsAutoSelecting] = useState(false);
   const [scenePreview, setScenePreview] = useState<{
     contextKey: string;
@@ -109,6 +112,7 @@ export function CharacterSelection({
     setAutoSelected(false);
     setGuidance("");
     setRestoredEmpty(false);
+    setHasLoadedVersions(false);
     getProjectMainCharacter(projectId)
       .then((selection) => {
         if (!active) {
@@ -237,10 +241,13 @@ export function CharacterSelection({
       .then((availableVersions) => {
         if (active) {
           setVersions(availableVersions);
+          setHasLoadedVersions(true);
         }
       })
       .catch(() => {
         if (active) {
+          // 列表加载失败时不标注失效：快照绑定是否真的失效未知，
+          // 只降级为空列表提示，下次打开/切换项目会重试。
           setGuidance("读取可用角色版本失败，请稍后重试。");
         }
       });
@@ -438,6 +445,11 @@ export function CharacterSelection({
     const hasCurrentOption = inlineVersions.some(
       (version) => version.character_version_id === selectedVersionId,
     );
+    // 快照绑定不在已加载的可用列表里：人物被删除、归档或授权失效后，
+    // 可用列表不再包含其版本，但项目绑定行的冻结快照仍在，需显式标注
+    // 失效而不是让用户对着一个无法使用的幽灵选项误操作。
+    const selectionMissingFromList =
+      selectedVersionId !== "" && hasLoadedVersions && !hasCurrentOption;
     const visibleScenePreview =
       scenePreview?.contextKey === scenePreviewContext ? scenePreview : null;
     const scenePreviewError = scenePreviewErrorContext === scenePreviewContext;
@@ -492,7 +504,10 @@ export function CharacterSelection({
               请选择场景形象
             </option>
           ) : null}
-          {isRestoring || (!hasCurrentOption && !inlineVersions.length) ? (
+          {isRestoring ||
+          (!hasCurrentOption &&
+            !inlineVersions.length &&
+            !selectedVersionId) ? (
             <option value="">
               {isRestoring
                 ? "恢复中…"
@@ -504,7 +519,7 @@ export function CharacterSelection({
           {selectedVersionId && !hasCurrentOption ? (
             <option value={selectedVersionId}>
               {currentSummary
-                ? `${currentSummary.identityName} · V${currentSummary.versionNumber}`
+                ? `${currentSummary.identityName} · V${currentSummary.versionNumber}${selectionMissingFromList ? "（已失效）" : ""}`
                 : "当前角色"}
             </option>
           ) : null}
@@ -522,6 +537,13 @@ export function CharacterSelection({
     );
     const inlineNotices = (
       <>
+        {selectionMissingFromList ? (
+          <span className="status-note" role="status">
+            {sceneOnly
+              ? "原场景形象已被删除或授权失效，请重新选择场景形象。"
+              : "原角色版本已被删除或授权失效，请重新选择角色版本。"}
+          </span>
+        ) : null}
         {sceneOnly && !isRestoring && inlineVersions.length === 0 ? (
           <span className="status-note" role="status">
             请到人物库创建并发布人物场景形象。

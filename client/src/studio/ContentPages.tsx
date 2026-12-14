@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -57,6 +58,7 @@ import {
   resolveMaterials,
   saveStudioDraft,
   saveViralFavorite,
+  trainingMaterialCoverUrls,
   trainingMaterialDownloadUrl,
 } from "../api";
 import { openWalletIfInsufficientCredits } from "../insufficientCredits";
@@ -101,7 +103,11 @@ import {
   PublishRecordsPanel,
 } from "./PublishRecordsPanel";
 import { createDraft } from "./state";
-import { taskHasDeliverable } from "./taskResults";
+import {
+  replicaDeliverySyncLabel,
+  replicaSubmissionReviewLabel,
+  taskHasDeliverable,
+} from "./taskResults";
 import type {
   ReplicaSource,
   StudioAsset,
@@ -586,6 +592,15 @@ export const REPLICA_STAGE_LABELS: Record<string, string> = {
   EXPIRED: "已过期",
 };
 
+// NEEDS_REVIEW_SETTLED 仍有可能通过原任务的结果恢复而交付。
+const REPLICA_TERMINAL_STATUSES = new Set([
+  "DELIVERED",
+  "DELIVERED_PARTIAL",
+  "FAILED",
+  "CANCELLED",
+  "EXPIRED",
+]);
+
 /**
  * 全自动复刻入口与状态控制（M8 v1）.
  *
@@ -679,6 +694,8 @@ function ReplicaPipelineControl({
   const sourceId = uploadedSource?.assetId ?? video.nativeId;
   const [pipelineId, setPipelineId] = useState<string | null>(null);
   const [status, setStatus] = useState<ReplicaPipelineStatus | null>(null);
+  const [progressUnavailable, setProgressUnavailable] = useState(false);
+  const terminal = REPLICA_TERMINAL_STATUSES.has(status?.status ?? "");
   const [quote, setQuote] = useState<ReplicaPipelineQuote | null>(null);
   const [reviewedVersion, setReviewedVersion] = useState<string>();
   const [quoteError, setQuoteError] = useState<string | null>(null);
@@ -806,13 +823,17 @@ function ReplicaPipelineControl({
   }, [sourcePlatform, sourceId, recoveryAttempt]);
 
   useEffect(() => {
-    if (!pipelineId) return;
+    // 操作期间停下轮询，清理函数会丢弃操作前发出、操作后才抵达的旧响应。
+    if (!pipelineId || busy || terminal) return;
     let cancelled = false;
+    let timer: number | undefined;
     const tick = async () => {
       try {
         const next = await fetchReplicaPipeline(pipelineId);
         if (cancelled) return;
+        if (next?.id !== pipelineId) throw new Error("复刻任务响应不匹配。");
         setStatus(next);
+        setProgressUnavailable(false);
         if (next.acceptedAttempt) {
           const { characterVersionId, key } = next.acceptedAttempt;
           const scope = `adaptive-short:${next.platform}:${next.videoId}:${characterVersionId}`;
@@ -842,27 +863,29 @@ function ReplicaPipelineControl({
             }
           }
         }
+        if (REPLICA_TERMINAL_STATUSES.has(next.status)) return;
       } catch {
-        // 轮询失败静默重试（页面离开由 cleanup 停止）。
+        if (cancelled) return;
+        setProgressUnavailable(true);
       }
+      if (!cancelled) timer = window.setTimeout(tick, 5000);
     };
     void tick();
-    const timer = window.setInterval(tick, 5000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
-  }, [pipelineId, quote, user.id]);
+  }, [pipelineId, quote, user.id, busy, terminal]);
 
   // 报价 300 秒有效期：倒计时用于置灰确认。
   useEffect(() => {
-    if (!quote) return;
+    if (!quote || status?.status !== "AWAIT_CONFIRM") return;
     const timer = window.setInterval(
       () => setQuoteAgeMs((age) => age + 1000),
       1000,
     );
     return () => window.clearInterval(timer);
-  }, [quote]);
+  }, [quote, status?.status]);
 
   const submitPreparation = async (characterVersionId: string) => {
     if (
@@ -1028,20 +1051,36 @@ function ReplicaPipelineControl({
   }, [requested, recovering, preflight]);
 
   const confirmGeneration = async () => {
-    if (!pipelineId || !quote) return;
+    if (!pipelineId || !quote || startRef.current || progressUnavailable)
+      return;
     if (quoteAgeMs > 300_000) {
       notify("报价已过期，请点击「重新核价」");
       return;
     }
+    startRef.current = true;
     setBusy(true);
     try {
-      await confirmReplicaPipeline(pipelineId, quote);
+      const accepted = await confirmReplicaPipeline(pipelineId, quote);
+      if (!mounted.current) return;
+      setStatus(
+        (current) =>
+          current && {
+            ...current,
+            status: accepted.status,
+            batchId: accepted.batchId,
+          },
+      );
       notify("已确认，开始生成视频");
       setQuote(null);
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : "确认失败，请刷新重试");
+      if (!mounted.current) return;
+      setProgressUnavailable(true);
+      notify(
+        customerVisibleErrorMessage(cause, "确认结果待核对，正在同步原任务。"),
+      );
     } finally {
-      setBusy(false);
+      startRef.current = false;
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -1050,13 +1089,15 @@ function ReplicaPipelineControl({
     setBusy(true);
     try {
       const fresh = await quoteReplicaPipeline(pipelineId);
+      if (!mounted.current) return;
       setQuote(fresh);
       setQuoteError(null);
       setQuoteAgeMs(0);
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : "报价刷新失败");
+      if (mounted.current)
+        notify(cause instanceof Error ? cause.message : "报价刷新失败");
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -1065,6 +1106,7 @@ function ReplicaPipelineControl({
     setBusy(true);
     try {
       await cancelReplicaPipeline(pipelineId);
+      if (!mounted.current) return;
       notify("已放弃全自动复刻（已产出内容保留在项目中）");
       setPipelineId(null);
       setStatus(null);
@@ -1072,9 +1114,10 @@ function ReplicaPipelineControl({
       setQuoteError(null);
       setRecoveryAttempt((attempt) => attempt + 1);
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : "放弃失败");
+      if (mounted.current)
+        notify(cause instanceof Error ? cause.message : "放弃失败");
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   };
 
@@ -1233,6 +1276,9 @@ function ReplicaPipelineControl({
       </>
     );
   }
+  const reviewLabel = status && replicaSubmissionReviewLabel(status);
+  const deliverySyncLabel = status && replicaDeliverySyncLabel(status);
+  const canRegenerate = status?.batchId && status.canRegenerate !== false;
   const rawFirstFrame = status?.stageDetail?.firstFrame;
   const firstFrame =
     rawFirstFrame && typeof rawFirstFrame === "object"
@@ -1240,6 +1286,7 @@ function ReplicaPipelineControl({
       : null;
   const rawFrameReview = firstFrame?.review;
   const frameReview =
+    !reviewLabel &&
     status?.status === "FIRST_FRAMING" &&
     rawFrameReview &&
     typeof rawFrameReview === "object"
@@ -1268,7 +1315,7 @@ function ReplicaPipelineControl({
       ? firstFrame.sourceFrameTimeSeconds.toFixed(2)
       : undefined;
   const openOriginalProject = (forStoryboard = false) => {
-    if (!status) return;
+    if (!status?.projectId) return;
     const importedAssetId =
       (followingBlocking ? undefined : uploadedSource?.assetId) ??
       (typeof status.stageDetail?.sourceAssetId === "string"
@@ -1290,7 +1337,7 @@ function ReplicaPipelineControl({
     });
   };
   const selectFrame = async (assetId: string) => {
-    if (!status || !candidatesVersionId || startRef.current) return;
+    if (!status?.projectId || !candidatesVersionId || startRef.current) return;
     startRef.current = true;
     setBusy(true);
     try {
@@ -1308,11 +1355,19 @@ function ReplicaPipelineControl({
     }
   };
   const recoverGeneration = async (action: "regenerate" | "accept") => {
-    if (!pipelineId || !status?.batchId || startRef.current) return;
+    if (
+      !pipelineId ||
+      !status?.batchId ||
+      deliverySyncLabel ||
+      startRef.current ||
+      progressUnavailable
+    )
+      return;
     startRef.current = true;
     setBusy(true);
     try {
       if (action === "regenerate") {
+        if (!canRegenerate) return;
         const price = await getRegenerationQuote("batch", status.batchId);
         if (
           !mounted.current ||
@@ -1321,18 +1376,25 @@ function ReplicaPipelineControl({
           )
         )
           return;
-        await regenerateReplicaPipeline(pipelineId, price);
+        const accepted = await regenerateReplicaPipeline(pipelineId, price);
+        if (!mounted.current) return;
+        setStatus({
+          ...status,
+          status: accepted.status,
+          batchId: accepted.batchId,
+        });
       } else {
-        await acceptPartialReplicaPipeline(pipelineId);
+        const accepted = await acceptPartialReplicaPipeline(pipelineId);
+        if (!mounted.current) return;
+        setStatus({ ...status, status: accepted.status });
       }
-      const next = await fetchReplicaPipeline(pipelineId);
-      if (mounted.current) {
-        setStatus(next);
-        refresh();
-      }
+      refresh();
     } catch (cause) {
-      if (mounted.current)
-        notify(customerVisibleErrorMessage(cause, "恢复复刻失败，请重试。"));
+      if (!mounted.current) return;
+      setProgressUnavailable(true);
+      notify(
+        customerVisibleErrorMessage(cause, "操作结果待核对，正在同步原任务。"),
+      );
     } finally {
       startRef.current = false;
       if (mounted.current) setBusy(false);
@@ -1375,13 +1437,19 @@ function ReplicaPipelineControl({
           </Button>
         </div>
       )}
-      <p role="status">全自动复刻：{label}</p>
+      <p role="status">
+        全自动复刻：{deliverySyncLabel ?? reviewLabel ?? label}
+      </p>
+      {progressUnavailable && (
+        <p role="alert">复刻进度暂未同步，正在自动核对原任务。请勿重新提交。</p>
+      )}
+      {reviewLabel && <p>已保留原任务，核对期间无需重复提交。</p>}
       {pipelineId && (
         <Button variant="quiet" onClick={() => navigate("tasks")}>
           查看任务进度
         </Button>
       )}
-      {waitingForStoryboard && status ? (
+      {waitingForStoryboard && status?.projectId ? (
         <div className="replica-pipeline-review">
           <ul>
             {storyboardIssues.map((issue) => (
@@ -1404,7 +1472,7 @@ function ReplicaPipelineControl({
           <p className="admin-hint">修正并保存后会自动继续，无需重新拆解。</p>
         </div>
       ) : null}
-      {candidatesVersionId && (
+      {candidatesVersionId && status?.projectId && (
         <div className="replica-pipeline-review">
           {openingShot && <p>第一镜头 · {openingShot}</p>}
           {sourceFrameAssetId && (
@@ -1425,7 +1493,10 @@ function ReplicaPipelineControl({
                     reviewedVersion === candidatesVersionId
                       ? "已提交确认"
                       : `使用候选 ${index + 1}`,
-                  disabled: busy || reviewedVersion === candidatesVersionId,
+                  disabled:
+                    busy ||
+                    progressUnavailable ||
+                    reviewedVersion === candidatesVersionId,
                   onClick: () => void selectFrame(assetId),
                 }}
               />
@@ -1499,7 +1570,7 @@ function ReplicaPipelineControl({
           ) : null}
           <div className="replica-pipeline-actions">
             <Button
-              disabled={busy || quoteStale || !quote}
+              disabled={busy || progressUnavailable || quoteStale || !quote}
               variant="primary"
               onClick={confirmGeneration}
             >
@@ -1523,15 +1594,32 @@ function ReplicaPipelineControl({
           <p className="admin-hint">
             {typeof status.stageDetail?.failureMessage === "string"
               ? status.stageDetail.failureMessage
-              : "任务已结束，可在项目里转手动继续处理。"}
+              : status.projectId
+                ? "任务已结束，可在项目里转手动继续处理。"
+                : "任务已结束。"}
           </p>
-          <Button
-            variant="primary"
-            disabled={busy}
-            onClick={() => openOriginalProject()}
-          >
-            打开原项目继续
-          </Button>
+          {fees && (
+            <p className="admin-hint">
+              拆解与首帧已结算 {fees.settledCredits} 积分，仍预占{" "}
+              {fees.reservedCredits} 积分。
+            </p>
+          )}
+          <p className="admin-hint">
+            原任务已停止，不会自动重试或新增扣费。
+            {status.projectId
+              ? "打开原项目可查看已有成果。"
+              : "原项目暂不可用。"}
+            重新发起会重新报价，确认后将重新拆解并按新任务计费。
+          </p>
+          {status.projectId && (
+            <Button
+              variant="primary"
+              disabled={busy}
+              onClick={() => openOriginalProject()}
+            >
+              打开原项目继续
+            </Button>
+          )}
           <Button
             disabled={busy}
             variant="outline"
@@ -1549,35 +1637,41 @@ function ReplicaPipelineControl({
           </Button>
         </div>
       ) : null}
-      {status?.status === "NEEDS_REVIEW_SETTLED" && (
+      {status?.status === "NEEDS_REVIEW_SETTLED" && !deliverySyncLabel && (
         <div className="replica-pipeline-review">
-          <p>本次生成未交付全部成果。可打开原项目，或核对价格后重新生成。</p>
+          <p>
+            本次生成未交付全部成果。
+            {status.projectId && "可打开原项目查看。"}
+            {canRegenerate ? "可核对价格后重新生成。" : "暂不能付费重新生成。"}
+          </p>
           <div className="replica-pipeline-actions">
             {Boolean(status.deliverableCount) && (
               <Button
                 variant="primary"
-                disabled={busy}
+                disabled={busy || progressUnavailable}
                 onClick={() => void recoverGeneration("accept")}
               >
                 接受已有成果
               </Button>
             )}
-            {status.batchId && (
+            {canRegenerate && (
               <Button
                 variant="outline"
-                disabled={busy}
+                disabled={busy || progressUnavailable}
                 onClick={() => void recoverGeneration("regenerate")}
               >
                 重新生成
               </Button>
             )}
-            <Button
-              variant="outline"
-              disabled={busy}
-              onClick={() => openOriginalProject()}
-            >
-              打开原项目
-            </Button>
+            {status.projectId && (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => openOriginalProject()}
+              >
+                打开原项目
+              </Button>
+            )}
           </div>
         </div>
       )}
@@ -1587,6 +1681,7 @@ function ReplicaPipelineControl({
       {presentation === "detail" &&
         secondaryAction &&
         !candidatesVersionId &&
+        !deliverySyncLabel &&
         status?.status !== "FAILED" && (
           <div className="replica-detail-actions">{secondaryAction}</div>
         )}
@@ -2785,7 +2880,8 @@ function useViralImport(sourceId?: string, accountId = "anonymous") {
   const sourceRef = useRef(sourceId);
   const accountRef = useRef(accountId);
   const idempotencyKeysRef = useRef(new Map<string, string>());
-  useEffect(() => {
+  // 详情返回后视频 ID 可能改变，按钮首次可点击前必须切换归属并失效旧请求。
+  useLayoutEffect(() => {
     sourceRef.current = sourceId;
     accountRef.current = accountId;
     setState({ status: "idle" });
@@ -2984,6 +3080,7 @@ export function AdaptiveReplicaControl({
           />
         ) : (
           <ReplicaPipelineControl
+            key={`${user.id}:${video.id}`}
             video={video}
             presentation={presentation}
             secondaryAction={secondaryAction}
@@ -3445,8 +3542,12 @@ export function ViralDetailPage() {
 
 // --- 平台培训素材库（IA 改版第 5 项）-------------------------------------------
 // 素材库从「用户自传素材」整体替换为后台统一上传的培训/视频素材（产品拍板
-// 彻底替换，2026-11-01）。页面只读：浏览、播放与下载，没有上传/整理入口；
-// 用户自传链路（参考视频、人物图、发布封面）不经此页，仍走各自创作页。
+// 彻底替换，2026-11-01）。页面只读：仅浏览与在线预览——下载功能已下线
+// （2026-12-11 拍板：卡片底部预览/下载按钮行与预览弹窗「下载文件」一并移除，
+// 预览统一通过点击封面打开）；没有上传/整理入口。用户自传链路（参考视频、
+// 人物图、发布封面）不经此页，仍走各自创作页。
+// 封面：上传时服务端已自动生成（视频抽帧/图片复用原文件），列表页按当前页
+// 批量签发封面直链直接渲染；无封面的素材回退类型占位图标。
 
 const TRAINING_TABS: Array<{ id: string; label: string }> = [
   { id: "", label: "全部" },
@@ -3486,15 +3587,21 @@ export function MaterialsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   // 预览地址按需签发（30 分钟防盗链直链），会话内已签的复用；弹层内取链，
-  // 封面同理。直链过期由媒体 error 事件触发重签一次（§5.2）。
+  // 直链过期由媒体 error 事件触发重签一次（§5.2）。
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState("");
-  // 封面/弹层媒体加载失败的记录：只有失败的卡才显示「重试」，正常卡不暴露
+  // 弹层媒体加载失败的记录：只有失败的弹层才显示「重试」，正常卡不暴露
   // 「重新加载」这类实现细节词汇（MATERIAL-UX P0，2026-11-15）。
   const [failedIds, setFailedIds] = useState<string[]>([]);
   const renewedMedia = useRef(new Set<string>());
   const [previewItem, setPreviewItem] =
     useState<TrainingMaterialPublicItem | null>(null);
+  // 卡片封面直链：列表加载后按当前页批量签发（服务端单批 ≤100），会话内
+  // 复用；img error 视为直链过期，单次重签后仍失败则回退占位图标。
+  const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
+  const [coverFailedIds, setCoverFailedIds] = useState<string[]>([]);
+  const coverRenewed = useRef(new Set<string>());
+  const coverRequestInFlight = useRef(false);
 
   const load = useCallback(async (tagFilter: string[]) => {
     const revision = ++loadRevision.current;
@@ -3560,7 +3667,11 @@ export function MaterialsPage() {
 
   // 媒体加载/播放失败多半是直链过期：清缓存重签一次（有界，不做循环重试）。
   async function resignOnMediaError(item: TrainingMaterialPublicItem) {
-    if (renewedMedia.current.has(item.id)) return;
+    if (busyId === item.id || failedIds.includes(item.id)) return;
+    if (renewedMedia.current.has(item.id)) {
+      setFailedIds((current) => [...current, item.id]);
+      return;
+    }
     renewedMedia.current.add(item.id);
     const url = await ensurePreviewUrl(item, true);
     if (!url) setFailedIds((current) => [...current, item.id]);
@@ -3568,9 +3679,10 @@ export function MaterialsPage() {
 
   async function retryPreview(item: TrainingMaterialPublicItem) {
     // 用户主动重试开启新一轮，自动重签每轮仍只允许一次。
+    const url = await ensurePreviewUrl(item, true);
+    if (!url) return;
     renewedMedia.current.delete(item.id);
     setFailedIds((current) => current.filter((id) => id !== item.id));
-    await ensurePreviewUrl(item, true);
   }
 
   async function openPreview(item: TrainingMaterialPublicItem) {
@@ -3582,26 +3694,25 @@ export function MaterialsPage() {
     if (url) setPreviewItem(item);
   }
 
-  async function download(item: TrainingMaterialPublicItem) {
-    let url: string;
-    try {
-      url = await trainingMaterialDownloadUrl(item.id, "download");
-    } catch (cause) {
-      notify(
-        customerVisibleErrorMessage(cause, "获取下载链接失败，请稍后重试。"),
+  // 封面直链过期（img error）：单次重签；仍失败回退占位图标。
+  async function resignCover(item: TrainingMaterialPublicItem) {
+    if (coverRenewed.current.has(item.id)) {
+      setCoverFailedIds((current) =>
+        current.includes(item.id) ? current : [...current, item.id],
       );
       return;
     }
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `${item.title}${item.file_suffix}`;
-    // 跨域直链可能按预览打开，新页兜底避免替换工作台；下载时始终重新签发。
-    anchor.target = "_blank";
-    anchor.rel = "noopener noreferrer";
-    document.body.append(anchor);
-    anchor.click();
-    anchor.remove();
-    notify("文件将在新窗口打开；若浏览器显示预览，请使用另存为保存。");
+    coverRenewed.current.add(item.id);
+    try {
+      const urls = await trainingMaterialCoverUrls([item.id]);
+      const url = urls[item.id];
+      if (!url) throw new Error("cover missing");
+      setCoverUrls((current) => ({ ...current, [item.id]: url }));
+    } catch {
+      setCoverFailedIds((current) =>
+        current.includes(item.id) ? current : [...current, item.id],
+      );
+    }
   }
 
   // 类型页签 + 站内搜索：先按类型（空 tab=全部）再按关键词命中
@@ -3631,6 +3742,37 @@ export function MaterialsPage() {
     return counts;
   }, [library]);
   const previewUrl = previewItem ? previewUrls[previewItem.id] : undefined;
+
+  // 当前页带封面的素材批量签发直链：一次往返渲染整页封面，不再逐卡请求。
+  // 整批失败静默回退占位图标（标记失败避免同批无限重试）；刷新页面重试。
+  useEffect(() => {
+    if (loading || coverRequestInFlight.current) return;
+    const needed = items.filter(
+      (item) =>
+        item.has_cover &&
+        !coverUrls[item.id] &&
+        !coverFailedIds.includes(item.id),
+    );
+    if (needed.length === 0) return;
+    coverRequestInFlight.current = true;
+    const ids = needed.map((item) => item.id);
+    trainingMaterialCoverUrls(ids)
+      .then((urls) => {
+        setCoverUrls((current) => ({ ...current, ...urls }));
+        const missing = ids.filter((id) => !urls[id]);
+        if (missing.length > 0) {
+          setCoverFailedIds((current) => [
+            ...new Set([...current, ...missing]),
+          ]);
+        }
+      })
+      .catch(() => {
+        setCoverFailedIds((current) => [...new Set([...current, ...ids])]);
+      })
+      .finally(() => {
+        coverRequestInFlight.current = false;
+      });
+  }, [items, coverUrls, coverFailedIds, loading]);
 
   return (
     <section className="content-page content-materials">
@@ -3759,14 +3901,15 @@ export function MaterialsPage() {
       ) : (
         <div className="content-material-grid">
           {items.map((item) => {
-            const url = previewUrls[item.id];
-            const failed = failedIds.includes(item.id);
+            const coverUrl = coverUrls[item.id];
             return (
               <article
                 className="content-material-card"
                 data-kind={item.kind}
                 key={item.id}
               >
+                {/* 预览的唯一入口：点击封面打开弹层（下载已下线，卡片不再
+                    有按钮行）。封面是服务端上传时自动生成的直链图。 */}
                 <button
                   aria-label={`预览${item.title}`}
                   className="content-material-card__cover"
@@ -3774,19 +3917,12 @@ export function MaterialsPage() {
                   onClick={() => void openPreview(item)}
                   type="button"
                 >
-                  {item.kind === "image" && url ? (
+                  {coverUrl && !coverFailedIds.includes(item.id) ? (
                     <img
-                      alt={item.title}
+                      alt=""
                       loading="lazy"
-                      onError={() => void resignOnMediaError(item)}
-                      src={url}
-                    />
-                  ) : item.kind === "video" && url ? (
-                    <video
-                      muted
-                      preload="metadata"
-                      src={url}
-                      onError={() => void resignOnMediaError(item)}
+                      onError={() => void resignCover(item)}
+                      src={coverUrl}
                     />
                   ) : (
                     <span
@@ -3809,7 +3945,9 @@ export function MaterialsPage() {
                       <small>{item.kind_label}</small>
                     </span>
                   )}
-                  {item.kind === "video" && url ? (
+                  {item.kind === "video" &&
+                  coverUrl &&
+                  !coverFailedIds.includes(item.id) ? (
                     <span
                       aria-hidden="true"
                       className="content-material-card__play"
@@ -3827,31 +3965,6 @@ export function MaterialsPage() {
                     {formatTaskTime(item.created_at)}
                   </span>
                 </div>
-                <footer className="content-material-card__actions">
-                  <button
-                    disabled={busyId === item.id}
-                    onClick={() => void openPreview(item)}
-                    type="button"
-                  >
-                    预览
-                  </button>
-                  <button
-                    disabled={busyId === item.id}
-                    onClick={() => void download(item)}
-                    type="button"
-                  >
-                    {busyId === item.id ? "获取链接…" : "下载"}
-                  </button>
-                  {failed ? (
-                    // 直链过期且自动重签失败：仅此时给「重试」，正常卡不暴露。
-                    <button
-                      onClick={() => void retryPreview(item)}
-                      type="button"
-                    >
-                      重试
-                    </button>
-                  ) : null}
-                </footer>
               </article>
             );
           })}
@@ -3866,29 +3979,20 @@ export function MaterialsPage() {
           <div className="content-material-dialog__panel">
             <header className="content-material-dialog__head">
               <strong>{previewItem.title}</strong>
-              <button
-                type="button"
-                onClick={() => {
-                  if (previewItem) void download(previewItem);
-                }}
-              >
-                下载文件
-              </button>
               <button type="button" onClick={() => setPreviewItem(null)}>
                 关闭
               </button>
             </header>
             <div className="content-material-dialog__body">
               {isOfficeDoc(previewItem) ? (
-                <p className="le-hint">
-                  此格式仅提供下载，请使用本机应用打开。
-                </p>
+                <p className="le-hint">此格式暂不支持在线预览。</p>
               ) : previewUrl ? (
                 previewItem.kind === "video" ? (
                   // biome-ignore lint/a11y/useMediaCaption: 平台培训视频不提供字幕轨。
                   <video
                     autoPlay
                     controls
+                    controlsList="nodownload"
                     src={previewUrl}
                     onError={() => void resignOnMediaError(previewItem)}
                   />
@@ -3897,6 +4001,7 @@ export function MaterialsPage() {
                   <audio
                     autoPlay
                     controls
+                    controlsList="nodownload"
                     src={previewUrl}
                     onError={() => void resignOnMediaError(previewItem)}
                   />
@@ -3920,11 +4025,11 @@ export function MaterialsPage() {
                   预览地址已失效。
                   <button
                     type="button"
+                    disabled={busyId === previewItem.id}
                     onClick={() => void retryPreview(previewItem)}
                   >
                     重试
                   </button>
-                  或直接使用「下载文件」。
                 </p>
               ) : null}
             </div>
@@ -4123,13 +4228,22 @@ export function PublishPage() {
       .filter((task) => taskHasDeliverable(task) && task.resultId)
       .map((task) => task.resultId),
   );
-  const [cloudRevision, setCloudRevision] = useState<number | null>(
-    review ? 0 : null,
-  );
+  const [reload, setReload] = useState(0);
+  const [loadedDraft, setLoadedDraft] = useState<{
+    userId: string;
+    reload: number;
+    revision: number;
+  } | null>(null);
+  // 重读失败时保留手写文案，不能用上一次响应解锁本次编辑。
+  const currentDraft =
+    loadedDraft?.userId === user.id && loadedDraft?.reload === reload
+      ? loadedDraft
+      : null;
+  const cloudRevision = review ? 0 : (currentDraft?.revision ?? null);
   const [cloudError, setCloudError] = useState("");
   const [actionError, setActionError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
-  const [reload, setReload] = useState(0);
+  const [accountReload, setAccountReload] = useState(0);
   // Delivery accounts live on the server (cloud QR logins + imported desktop logins);
   // local WebView2 profiles only back the manual "前往官方发布" fallback on desktop.
   const [accounts, setAccounts] = useState<CloudPublishAccount[]>([]);
@@ -4176,11 +4290,9 @@ export function PublishPage() {
     };
   }, [coverContextKey]);
   useEffect(() => {
-    void reload;
-    void user.id;
     const current = ++operation.current;
     if (review) return;
-    setCloudRevision(null);
+    setLoadedDraft(null);
     setCloudError("");
     setCloudVideos({ requested: [], available: [] });
     void (async () => {
@@ -4243,12 +4355,12 @@ export function PublishPage() {
           ],
         }));
         patchState({ publishDrafts: drafts });
-        setCloudRevision(record.revision);
+        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
       } catch (cause) {
         if (operation.current !== current) return;
         if (apiErrorCode(cause) === "STUDIO_DRAFT_NOT_FOUND") {
           patchState({ publishDrafts: [] });
-          setCloudRevision(0);
+          setLoadedDraft({ userId: user.id, reload, revision: 0 });
         } else
           setCloudError(
             cause instanceof Error
@@ -4262,11 +4374,13 @@ export function PublishPage() {
     };
   }, [review, user.id, reload, patchState, updateData]);
   useEffect(
-    () => onPublishAccountsChanged(() => setReload((value) => value + 1)),
+    () =>
+      onPublishAccountsChanged(() => setAccountReload((value) => value + 1)),
     [],
   );
   useEffect(() => {
     void reload;
+    void accountReload;
     let active = true;
     setAccounts([]);
     setLocalProfiles([]);
@@ -4292,7 +4406,10 @@ export function PublishPage() {
     return () => {
       active = false;
     };
-  }, [user.id, review, reload]);
+  }, [user.id, review, reload, accountReload]);
+  // 工作台可能还保留着上个用户的草稿，当前用户读取成功后才能显示。
+  const publishDrafts =
+    cloudRevision === null ? undefined : state.publishDrafts;
   const selectedAsset = data.assets.find(
     (asset) =>
       asset.id === state.selectedAssetId &&
@@ -4307,17 +4424,17 @@ export function PublishPage() {
       (asset) =>
         asset.id !== selectedAsset?.id &&
         asset.kind === "image" &&
-        (asset.id === formCoverId(state.publishDrafts, state.selectedAssetId) ||
+        (asset.id === formCoverId(publishDrafts, state.selectedAssetId) ||
           Boolean(asset.personId) ||
           asset.group.includes("场景") ||
           asset.group === "发布封面"),
     ),
   ];
-  const savedDraftForAsset = state.publishDrafts?.find(
+  const savedDraftForAsset = publishDrafts?.find(
     (draft) => draft.assetId === selectedAsset?.id,
   );
   const visibleDrafts =
-    state.publishDrafts ??
+    publishDrafts ??
     (review && selectedAsset ? [newPublishDraft(selectedAsset, review)] : []);
   const [form, setForm] = useState<StudioPublishDraft>(
     () => savedDraftForAsset ?? newPublishDraft(selectedAsset, review),
@@ -4412,13 +4529,35 @@ export function PublishPage() {
     coverCandidates.find((asset) => asset.id === form.coverId) ??
     coverCandidates[0];
 
-  useEffect(() => {
-    const next = savedDraftForAsset ?? newPublishDraft(selectedAsset, review);
+  // 切换或重读草稿后先同步表单。刷新素材、保存后递增版本号都不应再次回填。
+  const formSource = JSON.stringify([
+    review,
+    state.selectedAssetId,
+    savedDraftForAsset?.id,
+    reload,
+  ]);
+  const [appliedForm, setAppliedForm] = useState({
+    userId: user.id,
+    source: "",
+  });
+  const formReady =
+    cloudRevision !== null &&
+    (!state.selectedAssetId || Boolean(selectedAsset));
+  // 点开素材暂缺的草稿也会切换表单，返回时必须再核对实际成片。
+  const formMatchesAsset = form.assetId === (selectedAsset?.id ?? "");
+  if (
+    appliedForm.userId !== user.id ||
+    (formReady && (!formMatchesAsset || appliedForm.source !== formSource))
+  ) {
+    setAppliedForm({ userId: user.id, source: formReady ? formSource : "" });
+    const next = formReady
+      ? (savedDraftForAsset ?? newPublishDraft(selectedAsset, review))
+      : newPublishDraft(undefined, review);
     const scheduledAt = next.platform === "快手" ? undefined : next.scheduledAt;
     setForm(next);
     setScheduleMode(scheduledAt ? "later" : "now");
     setScheduleInput(localDateTimeInputFromIso(scheduledAt));
-  }, [review, savedDraftForAsset, selectedAsset]);
+  }
 
   const updateForm = (patch: Partial<StudioPublishDraft>) => {
     setSaveNotice(false);
@@ -4429,7 +4568,7 @@ export function PublishPage() {
     .trim()
     .replace(/^[#＃]+/u, "")
     .trim();
-  const editorDisabled = actionBusy || cloudRevision === null;
+  const editorDisabled = actionBusy || !formReady;
   const tagInputDisabled = editorDisabled || form.tags.length >= tagLimit;
   const coverPoster =
     selectedCover?.kind === "image" ? selectedCover.url : selectedCover?.poster;
@@ -4479,7 +4618,7 @@ export function PublishPage() {
       assetId: selectedAsset.id,
       coverId: selectedCover?.id,
     };
-    const currentDrafts = state.publishDrafts ?? [];
+    const currentDrafts = publishDrafts ?? [];
     const drafts = savedDraftForAsset
       ? currentDrafts.map((draft) =>
           draft.id === savedDraftForAsset.id ? savedDraft : draft,
@@ -4502,7 +4641,7 @@ export function PublishPage() {
           cloudRevision,
         );
         if (current !== operation.current) return;
-        setCloudRevision(record.revision);
+        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
       }
       patchState({ publishDrafts: drafts });
       setForm(savedDraft);
@@ -4770,7 +4909,7 @@ export function PublishPage() {
     )
       return;
     const current = operation.current;
-    const drafts = (state.publishDrafts ?? []).filter(
+    const drafts = (publishDrafts ?? []).filter(
       (draft) => draft.id !== savedDraftForAsset.id,
     );
     await perform(async () => {
@@ -4782,7 +4921,7 @@ export function PublishPage() {
           cloudRevision,
         );
         if (current !== operation.current) return;
-        setCloudRevision(record.revision);
+        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
       }
       patchState({ publishDrafts: drafts });
       setForm(newPublishDraft(selectedAsset, review));
@@ -4832,7 +4971,7 @@ export function PublishPage() {
               const draftAsset = data.assets.find(
                 (asset) => asset.id === draft.assetId,
               );
-              const isReviewSample = !state.publishDrafts;
+              const isReviewSample = !publishDrafts;
               return (
                 <button
                   className="content-publish-draft-card"

@@ -6,8 +6,8 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { useCallback, useLayoutEffect, useState } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Profiler, useCallback, useLayoutEffect, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   MaterialItem,
   MaterialUsagesResponse,
@@ -50,6 +50,7 @@ const {
   listMaterials,
   listTrainingMaterials,
   trainingMaterialDownloadUrl,
+  trainingMaterialCoverUrls,
   listMaterialGroups,
   listMaterialTags,
   bulkUpdateMaterials,
@@ -63,6 +64,9 @@ const {
   getAssetDownloadUrl,
   initiateReplicaPipeline,
   fetchReplicaPipeline,
+  regenerateReplicaPipeline,
+  confirmReplicaPipeline,
+  quoteReplicaPipeline,
   findActiveReplicaPipeline,
   listReplicaPipelineCharacters,
   markReplicaGuideSeen,
@@ -103,6 +107,9 @@ const {
   openViralVideoDetail: vi.fn(),
   initiateReplicaPipeline: vi.fn(),
   fetchReplicaPipeline: vi.fn(),
+  regenerateReplicaPipeline: vi.fn(),
+  confirmReplicaPipeline: vi.fn(),
+  quoteReplicaPipeline: vi.fn(),
   findActiveReplicaPipeline: vi.fn(
     async (): Promise<{
       pipelineId: string | null;
@@ -176,6 +183,7 @@ const {
         file_suffix: ".mp4",
         size_bytes: 12 * 1024 * 1024,
         tags: ["入门教程"],
+        has_cover: false,
         created_at: "2026-11-01T02:00:00Z",
       },
       {
@@ -188,6 +196,7 @@ const {
         file_suffix: ".pdf",
         size_bytes: 300 * 1024,
         tags: ["结算"],
+        has_cover: false,
         created_at: "2026-11-01T01:00:00Z",
       },
     ],
@@ -197,6 +206,9 @@ const {
     total: 2,
   })),
   trainingMaterialDownloadUrl: vi.fn(async () => "https://signed/tm-1"),
+  trainingMaterialCoverUrls: vi.fn(
+    async (): Promise<Record<string, string>> => ({}),
+  ),
   getStudioDraft: vi.fn(
     async (): Promise<{
       revision: number;
@@ -251,9 +263,11 @@ vi.mock("../api", async (importOriginal) => ({
   listReplicaPipelineCharacters,
   markReplicaGuideSeen,
   confirmFirstFrame,
-  confirmReplicaPipeline: vi.fn(),
+  confirmReplicaPipeline,
   cancelReplicaPipeline: vi.fn(),
-  quoteReplicaPipeline: vi.fn(),
+  quoteReplicaPipeline,
+  getRegenerationQuote: vi.fn(async () => ({ estimated_credits: 20 })),
+  regenerateReplicaPipeline,
   quoteReplicaTotal: vi.fn(async () => ({
     analysisCredits: 8,
     firstFrameCredits: 12,
@@ -281,6 +295,7 @@ vi.mock("../api", async (importOriginal) => ({
   listMaterials,
   listTrainingMaterials,
   trainingMaterialDownloadUrl,
+  trainingMaterialCoverUrls,
   listMaterialGroups,
   listMaterialTags,
   bulkUpdateMaterials,
@@ -412,6 +427,7 @@ import {
   visiblePageButtons,
 } from "./ContentPages";
 import { readAudioDuration } from "./live";
+import { PUBLISH_ACCOUNTS_CHANGED } from "./localPublishAccounts";
 import { OralReplicaControl } from "./OralReplicaControl";
 import { navigateStudioState } from "./state";
 
@@ -924,6 +940,7 @@ describe("V1.4 内容与运营页面", () => {
           file_suffix: ".mp4",
           size_bytes: 12 * 1024 * 1024,
           tags: ["入门教程"],
+          has_cover: false,
           created_at: "2026-11-01T02:00:00Z",
         },
         {
@@ -936,6 +953,7 @@ describe("V1.4 内容与运营页面", () => {
           file_suffix: ".pdf",
           size_bytes: 300 * 1024,
           tags: ["结算"],
+          has_cover: false,
           created_at: "2026-11-01T01:00:00Z",
         },
       ],
@@ -947,6 +965,7 @@ describe("V1.4 内容与运营页面", () => {
     trainingMaterialDownloadUrl
       .mockReset()
       .mockResolvedValue("https://signed/tm-1");
+    trainingMaterialCoverUrls.mockReset().mockResolvedValue({});
     listMaterials.mockReset();
     listMaterialGroups.mockReset().mockResolvedValue({ items: [] });
     listMaterialTags.mockReset().mockResolvedValue([]);
@@ -1985,6 +2004,44 @@ describe("V1.4 内容与运营页面", () => {
 
     await waitFor(() => expect(value.openLive).toHaveBeenCalledWith("wallet"));
     expect(value.notify).toHaveBeenCalledWith("积分不足，本次需要 6 积分。");
+  });
+
+  it("爆款详情首次允许提取文案时，立即点击也使用当前视频且只导入一次", async () => {
+    openViralVideoDetail.mockResolvedValue(viralDetailView(viralItem(1)));
+    useStudio.mockReturnValue(
+      studio({
+        review: false,
+        state: {
+          ...studio().state,
+          page: "viral-detail",
+          selectedVideoId: "dy-1",
+        },
+      }),
+    );
+    let clicked = false;
+    render(
+      <Profiler
+        id="extract"
+        onRender={() => {
+          if (clicked) return;
+          const extract = screen.queryByRole<HTMLButtonElement>("button", {
+            name: "提取文案",
+          });
+          if (!extract || extract.disabled) return;
+          clicked = true;
+          extract.click();
+        }}
+      >
+        <ViralDetailPage />
+      </Profiler>,
+    );
+    await waitFor(() => expect(clicked).toBe(true));
+    expect(createViralImportTask).toHaveBeenCalledExactlyOnceWith(
+      "douyin",
+      "native-dy-1",
+      "copy",
+      expect.any(String),
+    );
   });
 
   it.each([true, false])(
@@ -5646,6 +5703,270 @@ describe("全自动复刻入口（M8 v1）", () => {
     fetchReplicaPipeline.mockReset();
   });
 
+  describe("复刻进度轮询", () => {
+    const source = {
+      id: "sample",
+      title: "轮询素材",
+      durationMs: 12000,
+      platformKey: "douyin",
+      nativeId: "1",
+    } as const;
+    const settled = {
+      id: "pipe",
+      status: "NEEDS_REVIEW_SETTLED",
+      batchId: "initial",
+    };
+    const delivered = { id: "pipe", status: "DELIVERED" };
+    const advance = (ms: number) =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    beforeEach(() => {
+      vi.useFakeTimers();
+      useStudio.mockReturnValue(studio({ review: false }));
+      findActiveReplicaPipeline.mockResolvedValue({ pipelineId: "pipe" });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("慢请求完成后再计时，离页终止下一轮", async () => {
+      fetchReplicaPipeline.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            setTimeout(
+              () => resolve({ id: "pipe", status: "ANALYZING" }),
+              8000,
+            );
+          }),
+      );
+      const view = render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(12_999);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(1);
+      await advance(1);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(2);
+      view.unmount();
+      await advance(20_000);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      "DELIVERED",
+      "DELIVERED_PARTIAL",
+      "FAILED",
+      "EXPIRED",
+      "CANCELLED",
+    ])("%s 终态停止读取", async (status) => {
+      fetchReplicaPipeline.mockResolvedValue({ id: "pipe", status });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(15_000);
+      expect(fetchReplicaPipeline).toHaveBeenCalledTimes(1);
+    });
+
+    it("无可访问的原项目时不提供空白项目入口", async () => {
+      fetchReplicaPipeline.mockResolvedValue({
+        id: "pipe",
+        status: "FAILED",
+        projectId: null,
+        videoId: null,
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.getByText(/不会自动.*扣费/)).toBeVisible();
+      expect(screen.queryByText(/打开原项目|转手动继续/)).toBeNull();
+    });
+
+    it("首帧失败后展示原任务费用和另行发起的代价，打开原项目不重拆", async () => {
+      const value = studio({ review: false });
+      useStudio.mockReturnValue(value);
+      fetchReplicaPipeline.mockResolvedValue({
+        id: "pipe",
+        status: "FAILED",
+        projectId: "original",
+        stageDetail: {
+          sourceAssetId: "source-1",
+          failureMessage: "首帧候选未通过质检，请在原项目查看。",
+        },
+        feeSummary: { settledCredits: 30, reservedCredits: 2, newCredits: 0 },
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.getByText(/已结算 30 积分.*仍预占 2 积分/)).toBeVisible();
+      expect(screen.getByText(/不会自动.*扣费/)).toBeVisible();
+      expect(screen.getByText(/重新发起.*重新报价.*重新拆解/)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "打开原项目继续" }));
+      expect(value.navigate).toHaveBeenCalledWith(
+        "replica",
+        expect.objectContaining({
+          draft: expect.objectContaining({
+            projectId: "original",
+            sourceAssetId: "source-1",
+          }),
+        }),
+      );
+      expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+    });
+
+    it("待处理仍检查原任务，断网保留上次状态并冻结付费动作，恢复后清除提示", async () => {
+      fetchReplicaPipeline
+        .mockResolvedValueOnce(settled)
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue(delivered);
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(5000);
+      expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+      expect(screen.getByText("全自动复刻：待核对（已收口）")).toBeVisible();
+      expect(screen.getByRole("button", { name: "重新生成" })).toBeDisabled();
+      expect(
+        screen.queryByRole("button", { name: /重新发起|全自动复刻/ }),
+      ).toBeNull();
+      await advance(5000);
+      expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [1, undefined, false],
+      [1, 1, false],
+      [3, 2, true],
+    ] as const)(
+      "成片恢复同步时隐藏重做及接受部分成果入口，已恢复 %s 条 / 共 %s 条",
+      async (deliverableCount, quantity, canRegenerate) => {
+        fetchReplicaPipeline
+          .mockResolvedValueOnce({
+            ...settled,
+            deliverableCount,
+            quantity,
+            canRegenerate,
+          })
+          .mockResolvedValue(delivered);
+        render(
+          <AdaptiveReplicaControl
+            video={source}
+            presentation="detail"
+            secondaryAction={<button type="button">手动复刻</button>}
+          />,
+        );
+        await advance(0);
+        expect(screen.getByText(/成片已恢复，正在同步/)).toBeVisible();
+        expect(screen.queryByText(/未交付全部成果/)).toBeNull();
+        expect(
+          screen.queryByRole("button", {
+            name: /重新生成|接受已有成果|打开原项目|手动复刻/,
+          }),
+        ).toBeNull();
+        await advance(5000);
+        expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      },
+    );
+
+    it("多条成片仅部分恢复时保留允许的重做及接受部分成果入口", async () => {
+      fetchReplicaPipeline.mockResolvedValue({
+        ...settled,
+        deliverableCount: 1,
+        quantity: 2,
+        canRegenerate: true,
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.queryByText(/成片已恢复，正在同步/)).toBeNull();
+      expect(screen.getByRole("button", { name: "重新生成" })).toBeEnabled();
+      expect(
+        screen.getByRole("button", { name: "接受已有成果" }),
+      ).toBeEnabled();
+    });
+
+    it("重生成受理后不被晚到的旧状态覆盖，补读失败也不会提示重复付费", async () => {
+      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+      try {
+        fetchReplicaPipeline
+          .mockResolvedValueOnce(settled)
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                setTimeout(() => resolve(settled), 3000);
+              }),
+          )
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockResolvedValue(delivered);
+        regenerateReplicaPipeline.mockResolvedValueOnce({
+          pipelineId: "pipe",
+          status: "GENERATING",
+          batchId: "new",
+        });
+        render(<AdaptiveReplicaControl video={source} />);
+        await advance(0);
+        await advance(5000);
+        fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+        await advance(0);
+        await advance(3000);
+        expect(screen.getByText("全自动复刻：生成视频中")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
+        expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+        await advance(2000);
+        expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+        expect(regenerateReplicaPipeline).toHaveBeenCalledOnce();
+      } finally {
+        confirm.mockRestore();
+      }
+    });
+
+    it("旧版费用确认只发一次，确认响应丢失时先核对原任务", async () => {
+      fetchReplicaPipeline.mockResolvedValue({
+        id: "pipe",
+        status: "AWAIT_CONFIRM",
+      });
+      quoteReplicaPipeline.mockResolvedValueOnce({ estimatedCredits: 20 });
+      confirmReplicaPipeline.mockRejectedValueOnce(new Error("offline"));
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      fetchReplicaPipeline
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue(delivered);
+      const button = screen.getByRole("button", { name: /确认并生成/ });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      await advance(0);
+      expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+      expect(button).toBeDisabled();
+      await advance(5000);
+      expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      expect(confirmReplicaPipeline).toHaveBeenCalledOnce();
+      expect(quoteReplicaPipeline).toHaveBeenCalledOnce();
+    });
+
+    it("同一视频换号后仅轮询新账号任务，忽略旧响应", async () => {
+      fetchReplicaPipeline
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              setTimeout(() => resolve({ id: "pipe", status: "FAILED" }), 1000);
+            }),
+        )
+        .mockResolvedValue({ id: "pipe-new", status: "ANALYZING" });
+      const view = render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      const base = studio();
+      useStudio.mockReturnValue(
+        studio({ review: false, user: { ...base.user, id: "new-owner" } }),
+      );
+      findActiveReplicaPipeline.mockResolvedValue({ pipelineId: "pipe-new" });
+      view.rerender(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(6000);
+      expect(fetchReplicaPipeline.mock.calls.map(([id]) => id)).toEqual([
+        "pipe",
+        "pipe-new",
+        "pipe-new",
+      ]);
+      expect(screen.getByText("全自动复刻：拆解分镜与文案")).toBeVisible();
+    });
+  });
+
   it("分镜冲突停在待确认，并直接进入对应项目修正", async () => {
     const value = studio({ review: false });
     value.state.draft.projectId = "old-project";
@@ -6138,6 +6459,79 @@ describe("全自动复刻入口（M8 v1）", () => {
     expect(initiateReplicaPipeline).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      "FIRST_FRAMING",
+      { firstFrame: { reviewState: "submission_uncertain" } },
+      "首帧结果待核对",
+    ],
+    ["GENERATING", { reviewState: "submission_uncertain" }, "成片结果待核对"],
+    ["NEEDS_REVIEW", { stageDetail: { uncertain: true } }, "成片结果待核对"],
+  ] as const)(
+    "%s 回执未明时只提示核对原任务",
+    async (status, review, label) => {
+      const base = studio();
+      useStudio.mockReturnValue(
+        studio({
+          review: false,
+          state: { ...base.state, selectedVideoId: "dy-1" },
+        }),
+      );
+      openViralVideoDetail.mockResolvedValue(
+        viralDetailView(viralItem(1, { durationMs: 12_000 })),
+      );
+      findActiveReplicaPipeline.mockResolvedValueOnce({
+        pipelineId: "pending",
+      });
+      fetchReplicaPipeline.mockResolvedValueOnce({
+        id: "pending",
+        status,
+        ...review,
+      });
+
+      render(<ViralDetailPage />);
+      expect(await screen.findByText(`全自动复刻：${label}`)).toBeVisible();
+      expect(screen.getByText(/无需重复提交/)).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: /重新生成|重新发起/ }),
+      ).toBeNull();
+    },
+  );
+
+  it.each([false, true, undefined])(
+    "只在明确禁止时隐藏成片重生成，canRegenerate=%s",
+    async (canRegenerate) => {
+      const base = studio();
+      useStudio.mockReturnValue(
+        studio({
+          review: false,
+          state: { ...base.state, selectedVideoId: "dy-1" },
+        }),
+      );
+      openViralVideoDetail.mockResolvedValue(
+        viralDetailView(viralItem(1, { durationMs: 12_000 })),
+      );
+      findActiveReplicaPipeline.mockResolvedValueOnce({
+        pipelineId: "settled",
+      });
+      fetchReplicaPipeline.mockResolvedValueOnce({
+        id: "settled",
+        status: "NEEDS_REVIEW_SETTLED",
+        projectId: "original-project",
+        batchId: "batch-1",
+        canRegenerate,
+      });
+
+      render(<ViralDetailPage />);
+      await screen.findByRole("button", { name: "打开原项目" });
+      expect(Boolean(screen.queryByRole("button", { name: "重新生成" }))).toBe(
+        canRegenerate !== false,
+      );
+      if (canRegenerate === false)
+        expect(screen.queryByText(/核对价格后重新生成/)).toBeNull();
+    },
+  );
+
   it("首帧候选可见后提交原批次确认，打开的是已拆解项目", async () => {
     const base = studio();
     const value = studio({
@@ -6223,6 +6617,7 @@ describe("全自动复刻入口（M8 v1）", () => {
           file_suffix: ".pdf",
           size_bytes: 1024,
           tags: ["资料"],
+          has_cover: false,
           created_at: "2026-11-01T01:00:00Z",
         })),
         tag_facet: ["资料"],
@@ -6248,7 +6643,7 @@ describe("全自动复刻入口（M8 v1）", () => {
     expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
   });
 
-  it("培训 Office 文档默认不请求外部预览或签发，需显式下载", async () => {
+  it("培训 Office 文档不请求外部预览或签发，仅提示暂不支持在线预览", async () => {
     useStudio.mockReturnValue(studio());
     listTrainingMaterials.mockResolvedValueOnce({
       items: [
@@ -6262,6 +6657,7 @@ describe("全自动复刻入口（M8 v1）", () => {
           file_suffix: ".doc",
           size_bytes: 24,
           tags: ["资料"],
+          has_cover: false,
           created_at: "2026-11-01T01:00:00Z",
         },
       ],
@@ -6271,19 +6667,21 @@ describe("全自动复刻入口（M8 v1）", () => {
       total: 1,
     });
     render(<MaterialsPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "预览" }));
+    // 预览的唯一入口是封面按钮（aria-label 前缀「预览」）。
+    fireEvent.click(
+      await screen.findByRole("button", { name: "预览内部演示测试件" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "素材预览" });
     expect(dialog.querySelector("iframe")).toBeNull();
-    expect(within(dialog).getByText(/仅提供下载/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/暂不支持在线预览/)).toBeInTheDocument();
     expect(trainingMaterialDownloadUrl).not.toHaveBeenCalled();
   });
 
-  it("培训下载重新签发地址并保留工作台页面", async () => {
+  it("素材卡不再提供下载入口，预览通过点击封面打开", async () => {
     useStudio.mockReturnValue(studio());
     trainingMaterialDownloadUrl
       .mockReset()
-      .mockResolvedValueOnce("https://signed/old")
-      .mockResolvedValueOnce("https://signed/new");
+      .mockResolvedValue("https://signed/old");
     const links: { href: string; target: string; rel: string }[] = [];
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, "click")
@@ -6291,13 +6689,18 @@ describe("全自动复刻入口（M8 v1）", () => {
         links.push({ href: this.href, target: this.target, rel: this.rel });
       });
     try {
-      const view = render(<MaterialsPage />);
-      // 播放进弹层（MATERIAL-UX P0）：卡内不再嵌原生播放器；两张卡各有
-      // 一个「预览」，点第一张（视频卡）。
-      const previewButtons = await screen.findAllByRole("button", {
-        name: "预览",
-      });
-      fireEvent.click(previewButtons[0]);
+      render(<MaterialsPage />);
+      // 下载功能下线：卡片不再有底部按钮行，也没有「下载」入口。
+      expect(
+        screen.queryByRole("button", { name: "下载" }),
+      ).not.toBeInTheDocument();
+      expect(
+        document.querySelector(".content-material-card__actions"),
+      ).toBeNull();
+      // 预览的唯一入口：点击封面（aria-label=「预览」+ 标题）。
+      fireEvent.click(
+        await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
+      );
       const dialog = await screen.findByRole("dialog", {
         name: "素材预览",
       });
@@ -6307,29 +6710,19 @@ describe("全自动复刻入口（M8 v1）", () => {
           "https://signed/old",
         ),
       );
-      fireEvent.click(
-        view.container.querySelector(
-          ".content-material-card__actions button:nth-child(2)",
-        ) as HTMLButtonElement,
+      // 浏览器原生 controls 菜单的下载项也要隐藏（服务端 purpose=download 已 422，
+      // 但界面上不该出现点了必然失败的入口）。
+      expect(dialog.querySelector("video")).toHaveAttribute(
+        "controlsList",
+        "nodownload",
       );
-      await waitFor(() =>
-        expect(links).toEqual([
-          {
-            href: "https://signed/new",
-            target: "_blank",
-            rel: "noopener noreferrer",
-          },
-        ]),
-      );
-      expect(trainingMaterialDownloadUrl).toHaveBeenNthCalledWith(
-        1,
+      // 弹层同样不提供下载；也不应产生任何下载锚点行为。
+      expect(within(dialog).queryByText("下载文件")).toBeNull();
+      expect(links).toEqual([]);
+      expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(1);
+      expect(trainingMaterialDownloadUrl).toHaveBeenCalledWith(
         "tm-1",
         "preview",
-      );
-      expect(trainingMaterialDownloadUrl).toHaveBeenNthCalledWith(
-        2,
-        "tm-1",
-        "download",
       );
     } finally {
       click.mockRestore();
@@ -6342,10 +6735,9 @@ describe("全自动复刻入口（M8 v1）", () => {
       .mockResolvedValueOnce("https://signed/old")
       .mockResolvedValueOnce("https://signed/new");
     const _view = render(<MaterialsPage />);
-    const previewButtons = await screen.findAllByRole("button", {
-      name: "预览",
-    });
-    fireEvent.click(previewButtons[0]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "素材预览" });
     await waitFor(() =>
       expect(dialog.querySelector("video")).toHaveAttribute(
@@ -6362,6 +6754,14 @@ describe("全自动复刻入口（M8 v1）", () => {
     );
     fireEvent.error(dialog.querySelector("video") as HTMLVideoElement);
     expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
+    trainingMaterialDownloadUrl.mockRejectedValueOnce(new Error("签发失败"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "重试" }));
+    await waitFor(() =>
+      expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(3),
+    );
+    expect(
+      await within(dialog).findByRole("button", { name: "重试" }),
+    ).toBeEnabled();
   });
 
   it("素材卡标题与元信息随封面常显，类型页签带计数", async () => {
@@ -6389,6 +6789,68 @@ describe("全自动复刻入口（M8 v1）", () => {
     expect(screen.getByText("共 2 个素材")).toBeInTheDocument();
   });
 
+  it("上传时生成的封面按页批量签发并直接渲染在卡片上", async () => {
+    useStudio.mockReturnValue(studio());
+    // 本页视频素材带自动封面：列表加载后一次批量签发，封面直链直接上图，
+    // 不再回退到逐卡签发视频首帧（下载入口已下线）。
+    listTrainingMaterials.mockResolvedValueOnce({
+      items: [
+        {
+          id: "tm-cover-1",
+          title: "带封面的培训视频",
+          description: "",
+          kind: "video",
+          kind_label: "视频",
+          content_type: "video/mp4",
+          file_suffix: ".mp4",
+          size_bytes: 5 * 1024 * 1024,
+          tags: ["入门教程"],
+          has_cover: true,
+          created_at: "2026-12-11T01:00:00Z",
+        },
+        {
+          id: "tm-cover-2",
+          title: "无封面的音频",
+          description: "",
+          kind: "audio",
+          kind_label: "音频",
+          content_type: "audio/mpeg",
+          file_suffix: ".mp3",
+          size_bytes: 1024,
+          tags: ["入门教程"],
+          has_cover: false,
+          created_at: "2026-12-11T00:00:00Z",
+        },
+      ],
+      tag_facet: ["入门教程"],
+      page: 1,
+      page_size: 24,
+      total: 2,
+    });
+    trainingMaterialCoverUrls.mockReset().mockResolvedValue({
+      "tm-cover-1": "https://cover/tm-cover-1.jpg",
+    });
+    render(<MaterialsPage />);
+    // 封面是装饰性图（alt=""），可访问名由封面按钮的 aria-label 承载。
+    await waitFor(() =>
+      expect(
+        document.querySelector(".content-material-card__cover img"),
+      ).toHaveAttribute("src", "https://cover/tm-cover-1.jpg"),
+    );
+    // 视频卡带播放角标；无封面的音频卡回退类型占位（不发起无谓签发）。
+    expect(
+      document.querySelector(".content-material-card__play"),
+    ).not.toBeNull();
+    expect(
+      document.querySelector(
+        '.content-material-card__placeholder[data-kind="audio"]',
+      ),
+    ).not.toBeNull();
+    expect(trainingMaterialCoverUrls).toHaveBeenCalledWith(["tm-cover-1"]);
+    // 带封面的卡片不再有下载按钮行。
+    expect(screen.queryByRole("button", { name: "下载" })).toBeNull();
+  });
+
   it("站内搜索按标题与标签过滤并更新总数", async () => {
     useStudio.mockReturnValue(studio());
     render(<MaterialsPage />);
@@ -6407,17 +6869,16 @@ describe("全自动复刻入口（M8 v1）", () => {
     expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
   });
 
-  it("自动重签失败后仅在失败卡上提供重试入口", async () => {
+  it("自动重签失败后仅在预览弹层提供重试入口", async () => {
     useStudio.mockReturnValue(studio());
     trainingMaterialDownloadUrl
       .mockReset()
       .mockResolvedValueOnce("https://signed/old")
       .mockRejectedValueOnce(new Error("签名服务暂不可用"));
     render(<MaterialsPage />);
-    const previewButtons = await screen.findAllByRole("button", {
-      name: "预览",
-    });
-    fireEvent.click(previewButtons[0]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
+    );
     const dialog = await screen.findByRole("dialog", { name: "素材预览" });
     await waitFor(() =>
       expect(dialog.querySelector("video")).toHaveAttribute(
@@ -6426,15 +6887,12 @@ describe("全自动复刻入口（M8 v1）", () => {
       ),
     );
     fireEvent.error(dialog.querySelector("video") as HTMLVideoElement);
-    // 重签失败：弹层提示行与失败卡动作区各有一个「重试」入口（双入口），
-    // 正常卡不暴露该按钮。
+    // 下载按钮行已移除：重试只存在于弹层提示行，卡片不再有动作区入口。
     const retries = await screen.findAllByRole("button", { name: "重试" });
-    expect(retries).toHaveLength(2);
+    expect(retries).toHaveLength(1);
     expect(
-      retries.some((button) =>
-        button.closest(".content-material-card__actions"),
-      ),
-    ).toBe(true);
+      document.querySelector(".content-material-card__actions"),
+    ).toBeNull();
   });
 });
 
@@ -6557,6 +7015,213 @@ describe("发布封面标题与确认", () => {
     });
     listPublishRecords.mockReset().mockResolvedValue([]);
     optimizePublishCopy.mockReset();
+  });
+
+  it("发布表单首次开放编辑时已经显示云端标题和描述", async () => {
+    getStudioDraft.mockResolvedValueOnce({
+      revision: 7,
+      payload: { drafts: [{ ...drafts[0], description: "云端描述" }] },
+    });
+    const opened: string[][] = [];
+    render(
+      <Profiler
+        id="publish"
+        onRender={() => {
+          const title = screen.queryByLabelText<HTMLInputElement>("发布标题");
+          const description =
+            screen.queryByLabelText<HTMLTextAreaElement>("发布描述");
+          if (title && description && !description.disabled) {
+            opened.push([title.value, description.value]);
+          }
+        }}
+      >
+        <StatefulPublishPage value={workspace()} />
+      </Profiler>,
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布描述")).toHaveValue("云端描述"),
+    );
+    expect(opened[0]).toEqual(["发布 A", "云端描述"]);
+    expect(getStudioDraft).toHaveBeenCalledTimes(1);
+    expect(resolveMaterials).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["成片信息", "草稿副本", "发布账号"])(
+    "刷新%s不覆盖当前未保存的发布文案",
+    async (source) => {
+      optimizePublishCopy.mockResolvedValueOnce({ text: "新建议" });
+      render(<StatefulPublishPage value={workspace()} />);
+      await waitFor(() =>
+        expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+      );
+      fireEvent.change(screen.getByLabelText("发布描述"), {
+        target: { value: "编辑中的描述" },
+      });
+      expect(screen.getByLabelText("发布描述")).toHaveValue("编辑中的描述");
+      const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+      await act(async () => {
+        if (source === "发布账号") {
+          window.dispatchEvent(new Event(PUBLISH_ACCOUNTS_CHANGED));
+        } else if (source === "草稿副本") {
+          ctx.patchState({
+            publishDrafts: drafts.map((draft) => ({ ...draft })),
+          });
+        } else {
+          ctx.updateData((current) => ({
+            ...current,
+            assets: current.assets.map((asset) => ({ ...asset })),
+          }));
+        }
+      });
+      expect(screen.getByLabelText("发布描述")).toHaveValue("编辑中的描述");
+      expect(getStudioDraft).toHaveBeenCalledTimes(1);
+      if (source === "发布账号") {
+        expect(publishAccounts.listCloudPublishAccounts).toHaveBeenCalledTimes(
+          2,
+        );
+      }
+      fireEvent.click(screen.getByRole("button", { name: "AI 优化发布标题" }));
+      await screen.findByRole("button", { name: "采用建议" });
+      expect(optimizePublishCopy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "发布 A",
+          description: "编辑中的描述",
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(createPublishRecord).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["失败", "成功"])(
+    "主动重读云端草稿%s时只应用已经取得的版本",
+    async (outcome) => {
+      render(<StatefulPublishPage value={workspace()} />);
+      await waitFor(() =>
+        expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+      );
+      fireEvent.change(screen.getByLabelText("发布描述"), {
+        target: { value: "未保存的手写描述" },
+      });
+      if (outcome === "失败") {
+        getStudioDraft.mockRejectedValueOnce(new Error("重读失败"));
+      } else {
+        getStudioDraft.mockResolvedValueOnce({
+          revision: 1,
+          payload: { drafts },
+        });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "发布工具" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: "重新加载云端草稿与本机账号" }),
+      );
+      if (outcome === "失败") {
+        await screen.findByText("重读失败");
+        expect(screen.getByLabelText("发布描述")).toHaveValue(
+          "未保存的手写描述",
+        );
+      } else {
+        await waitFor(() => {
+          expect(screen.getByLabelText("发布描述")).toBeEnabled();
+          expect(screen.getByLabelText("发布描述")).toHaveValue("");
+        });
+      }
+      expect(getStudioDraft).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("成片暂时不可用再恢复时保留当前输入", async () => {
+    render(<StatefulPublishPage value={workspace()} />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+    );
+    fireEvent.change(screen.getByLabelText("发布描述"), {
+      target: { value: "尚未保存" },
+    });
+    const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+    const assets = ctx.data.assets;
+    act(() => ctx.updateData((current) => ({ ...current, assets: [] })));
+    expect(
+      screen.getByRole("button", { name: "AI 优化发布标题" }),
+    ).toBeDisabled();
+    act(() => ctx.updateData((current) => ({ ...current, assets })));
+    expect(screen.getByLabelText("发布描述")).toHaveValue("尚未保存");
+    expect(
+      screen.getByRole("button", { name: "AI 优化发布标题" }),
+    ).toBeEnabled();
+  });
+
+  it("打开素材不可用的草稿再返回时只发布和保存当前成片的文案", async () => {
+    getStudioDraft.mockResolvedValueOnce({
+      revision: 1,
+      payload: {
+        drafts: [
+          { ...drafts[0], description: "成片 A 的描述" },
+          { ...drafts[1], description: "成片 B 的描述" },
+        ],
+      },
+    });
+    resolveMaterials.mockResolvedValueOnce({
+      items: [
+        material("video-A", { media_type: "video", content_type: "video/mp4" }),
+      ],
+    });
+    render(<StatefulPublishPage value={workspace()} />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "草稿" }));
+    fireEvent.click(screen.getByRole("button", { name: /发布 B/ }));
+    expect(screen.getByLabelText("发布标题")).toHaveValue("发布 B");
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "立即发布" })).toBeDisabled();
+
+    const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+    act(() => ctx.patchState({ selectedAssetId: "video-A" }));
+    expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A");
+    fireEvent.click(screen.getByRole("button", { name: "立即发布" }));
+    await waitFor(() =>
+      expect(createPublishRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          video_material_id: "asset:video-A",
+          title: "发布 A",
+          description: "成片 A 的描述",
+        }),
+      ),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "保存草稿" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "保存草稿" }));
+    await screen.findByText("已保存到云端，可在刷新后继续编辑。");
+    expect(saveStudioDraft.mock.calls[0][1].drafts).toMatchObject([
+      { assetId: "video-A", title: "发布 A", description: "成片 A 的描述" },
+      { assetId: "video-B", title: "发布 B", description: "成片 B 的描述" },
+    ]);
+    expect(createPublishRecord).toHaveBeenCalledOnce();
+  });
+
+  it("切换用户后不沿用上个用户正在编辑的描述", async () => {
+    const value = workspace();
+    const view = render(<StatefulPublishPage value={value} />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A"),
+    );
+    fireEvent.change(screen.getByLabelText("发布描述"), {
+      target: { value: "仅用户 A 可见" },
+    });
+    getStudioDraft.mockRejectedValueOnce(new Error("新用户加载失败"));
+    view.rerender(
+      <StatefulPublishPage
+        value={{ ...value, user: { ...value.user, id: "user-B" } }}
+      />,
+    );
+    await screen.findByText("新用户加载失败");
+    expect(screen.getByLabelText("发布描述")).toHaveValue("");
+    expect(screen.getByLabelText("发布描述")).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "草稿" }));
+    expect(screen.queryByText("发布 A")).not.toBeInTheDocument();
+    expect(screen.queryByText("发布 B")).not.toBeInTheDocument();
   });
 
   it("发布文案分别生成建议，采用时只回填对应字段", async () => {

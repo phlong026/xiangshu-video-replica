@@ -974,6 +974,71 @@ def test_material_upload_never_reuses_another_owners_bytes(pg_state: str) -> Non
     _with_conn(pg_state, run)
 
 
+def test_material_upload_repairs_a_registry_row_whose_bytes_are_gone(pg_state: str) -> None:
+    """The bytes just transferred are kept when the registered copy is gone.
+
+    Same regression as the authorization case, through the material entry
+    point: the intent asks for a real upload, and persisting it must move the
+    registry row onto the new copy instead of deleting it as an "orphan" and
+    leaving the asset pointing at nothing.
+    """
+    import json
+
+    def run(conn: BusinessConnection) -> None:
+        storage = FakeStorageAdapter(provider="fake", bucket="cas")
+        payload, digest = _material_payload()
+        first = _upload_material_once(
+            conn, owner="owner_a", storage=storage, payload=payload, digest=digest
+        )
+        assert first.storage_key is not None
+        dead_key = first.storage_key
+        del storage._objects[dead_key]  # noqa: SLF001
+
+        second = create_material_upload_intent(
+            conn,
+            actor=_actor("owner_a"),
+            storage=storage,
+            request=_material_request(payload, digest, "shot-again.png"),
+        )
+        assert second.upload_required is True, "登记的字节已丢，必须重新传输"
+        assert second.storage_key is not None and second.storage_key != dead_key
+        storage.put_object(second.storage_key, payload, content_type="image/png")
+        prepared = prepare_material_upload(conn, actor=_actor("owner_a"), asset_id=second.asset_id)
+        persist_material_upload(
+            conn,
+            actor=_actor("owner_a"),
+            probed=ProbedMaterialUpload(
+                prepared=prepared,
+                storage_uri=prepared.storage_uri,
+                sha256=digest,
+                size_bytes=len(payload),
+            ),
+            storage=storage,
+        )
+        live_uri = prepared.storage_uri
+
+        assert dead_key not in storage._objects  # noqa: SLF001
+        assert storage.get_object(second.storage_key) == payload, "新传的那份必须留下"
+        rows = conn.execute(
+            "SELECT storage_uri, metadata_json, content_object_id FROM assets "
+            "WHERE sha256 = %s ORDER BY created_at",
+            (digest,),
+        ).fetchall()
+        assert len(rows) == 2
+        assert {str(row["storage_uri"]) for row in rows} == {live_uri}, (
+            "旧资产也要一起改指，否则它还指着已丢的字节"
+        )
+        assert json.loads(rows[1]["metadata_json"])["content_deduplicated"] is False
+        registered = content_store.find_content_object_by_id(
+            conn, str(rows[1]["content_object_id"])
+        )
+        assert registered is not None
+        assert registered.object_key == second.storage_key
+        assert registered.ref_count == 2
+
+    _with_conn(pg_state, run)
+
+
 # ---------------------------------------------------------------------------
 # 9. 阶段 1：存量回填
 # ---------------------------------------------------------------------------
@@ -1179,6 +1244,48 @@ def test_authorization_upload_never_reuses_another_owners_bytes(pg_state: str) -
         ).fetchall()
         assert [str(row["scope_owner"]) for row in owners] == ["owner_a", "owner_b"]
         assert [int(row["ref_count"]) for row in owners] == [1, 1]
+
+    _with_conn(pg_state, run)
+
+
+def test_authorization_upload_repairs_a_registry_row_whose_bytes_are_gone(pg_state: str) -> None:
+    """A dedup hit on a registry row whose object is gone must not be trusted.
+
+    Regression target: identity cleanup deleted bytes directly while the row
+    sat out its grace window. Within that window a re-upload of the same file
+    hit the dangling row, and the asset then named an object that did not
+    exist — every later read answered 「素材库暂不可用」. The new upload's copy
+    must repair the row, and take the stranded asset along with it.
+    """
+
+    def run(conn: BusinessConnection) -> None:
+        storage = FakeStorageAdapter(provider="fake", bucket="cas")
+        identity_id = _new_identity(conn, "owner_a")
+        first = _complete_authorization_once(
+            conn, owner="owner_a", storage=storage, identity_id=identity_id
+        )
+        dead_uri = next(iter(_asset_uris(conn, [first])))
+        del storage._objects[dead_uri.removeprefix("fake://cas/")]  # noqa: SLF001
+
+        second = _complete_authorization_once(
+            conn, owner="owner_a", storage=storage, identity_id=identity_id
+        )
+
+        uris = _asset_uris(conn, [first, second])
+        assert len(uris) == 1, "登记行只有一条，两份资产必须跟着它走"
+        live_uri = next(iter(uris))
+        assert live_uri != dead_uri, "不能继续指向字节已丢的旧对象"
+        assert storage.get_object(live_uri.removeprefix("fake://cas/")) == _AUTHORIZATION_PDF
+        registered_id = conn.execute(
+            "SELECT content_object_id FROM assets WHERE id = %s", (second,)
+        ).fetchone()
+        assert registered_id is not None
+        registered = content_store.find_content_object_by_id(
+            conn, str(registered_id["content_object_id"])
+        )
+        assert registered is not None
+        assert registered.object_key == live_uri.removeprefix("fake://cas/")
+        assert registered.ref_count == 2, "换的是字节的位置，不是引用"
 
     _with_conn(pg_state, run)
 

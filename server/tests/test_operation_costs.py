@@ -25,7 +25,17 @@ DB_NAME = "operation_costs_test"
 
 
 @pytest.mark.parametrize(
-    "mode", ["success", "quality_failure", "checkpoint_resume", "provider_retry", "receipt_resume"]
+    "mode",
+    [
+        "success",
+        "quality_failure",
+        "checkpoint_resume",
+        "provider_retry",
+        "receipt_resume",
+        "unusable_receipt",
+        "transient_receipt",
+        "invalid_response",
+    ],
 )
 def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
     cost_dsn: str, monkeypatch: pytest.MonkeyPatch, mode: str
@@ -55,7 +65,8 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
         "_run_pg_source_frame_once",
     ):
         monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
-    lease = SimpleNamespace(id=task_id, attempt=2, created_by_user_id=user_id)
+    first_try = mode in {"unusable_receipt", "transient_receipt", "invalid_response"}
+    lease = SimpleNamespace(id=task_id, attempt=1 if first_try else 2, created_by_user_id=user_id)
     monkeypatch.setattr(worker, "acquire_first_frame_task", lambda *args, **kwargs: lease)
     provider = SimpleNamespace(provider_name="fake")
     receipt = None
@@ -76,7 +87,23 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
     for name in ("record_image_task_provider", "complete_first_frame_task", "fail_image_task"):
         monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
 
+    monkeypatch.setattr(
+        worker, "save_first_frame_provider_submission", lambda *args, **kwargs: None
+    )
+
     def generate(*args, **kwargs):
+        if first_try:
+            from fastapi import HTTPException
+
+            from app.first_frames import ImageProviderFailed, RetryableImageProviderFailed
+
+            kwargs["before_provider_call"]()
+            kwargs["save_provider_submission"]({"task_id": "accepted"})
+            if mode == "transient_receipt":
+                raise RetryableImageProviderFailed("poll timed out")
+            if mode == "invalid_response":
+                raise HTTPException(502, detail={"code": "FIRST_FRAME_PROVIDER_RESPONSE_INVALID"})
+            raise ImageProviderFailed("unexpected number of image outputs")
         if mode != "checkpoint_resume":
             if mode != "receipt_resume":
                 kwargs["before_provider_call"]()
@@ -108,6 +135,8 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
     expected = [] if mode == "checkpoint_resume" else [("ACTUAL", 2, 10)]
     if mode == "provider_retry":
         expected.insert(0, ("UNKNOWN", None, None))
+    if first_try:
+        expected = [("PENDING" if mode == "transient_receipt" else "UNKNOWN", None, None)]
     assert rows == expected
 
 

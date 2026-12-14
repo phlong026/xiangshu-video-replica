@@ -501,7 +501,12 @@ def set_next_poll(
     wait_failures: int = 1,
 ) -> None:
     """子任务未完成：置退避后的下次可领时间并立即释放租约（方案 §3.3）."""
-    delay = _backoff_seconds(wait_failures)
+    # 已结清的待处理任务只需观察原产物是否恢复。主动重生成会单独重置调度时间。
+    delay = (
+        POLL_BACKOFF_CAP_SECONDS
+        if lease.status == STATUS_NEEDS_REVIEW_SETTLED
+        else _backoff_seconds(wait_failures)
+    )
     moved = conn.execute(
         "UPDATE replica_pipeline_tasks SET next_poll_at = clock_timestamp() "
         "+ (%s || ' seconds')::interval, "
@@ -509,6 +514,34 @@ def set_next_poll(
         "WHERE id = %s AND attempt = %s AND locked_by = %s "
         "AND locked_until IS NOT NULL AND locked_until > clock_timestamp()",
         (str(delay), lease.id, lease.attempt, lease.worker_id),
+    ).rowcount
+    _assert_lease_write_applied(moved)
+
+
+def defer_generation_review(
+    conn: BusinessConnection, lease: ReplicaPipelineLease, *, code: str
+) -> None:
+    """批次或提交结果待核对，保留在途资格，禁止重提和按失败结算。"""
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks SET status = %s, stage = %s,
+            stage_detail = COALESCE(stage_detail, '{}'::jsonb) || %s::jsonb,
+            next_poll_at = clock_timestamp() + (%s || ' seconds')::interval,
+            locked_by = NULL, locked_until = NULL, updated_at = now()
+        WHERE id = %s AND attempt = %s AND locked_by = %s
+            AND locked_until > clock_timestamp() AND status IN (%s, %s)
+        """,
+        (
+            STATUS_NEEDS_REVIEW,
+            STAGE_GENERATE,
+            json.dumps({"uncertain": True, "generationReviewCode": code}),
+            str(POLL_BACKOFF_CAP_SECONDS),
+            lease.id,
+            lease.attempt,
+            lease.worker_id,
+            STATUS_GENERATING,
+            STATUS_NEEDS_REVIEW,
+        ),
     ).rowcount
     _assert_lease_write_applied(moved)
 
@@ -539,6 +572,8 @@ def advance_status(
         "locked_until = NULL",
     ]
     params: list[object] = [decision.next_status]
+    if decision.next_status in TERMINAL_STATUSES:
+        updates.append("finished_at = now()")
     if decision.next_stage:
         updates.insert(1, "stage = %s")
         params.append(decision.next_stage)
@@ -818,6 +853,14 @@ def pipeline_id_for_sub_task(
     return str(row["id"]) if row is not None else None
 
 
+# 老任务可能仍处于排队态，错误码才是提交未知的证据。观察、签发必须一致。
+GENERATION_UNCERTAIN_SQL = """(
+    t.status IN ('SUBMISSION_UNCERTAIN', 'NEEDS_ATTENTION')
+    OR (t.status = 'PENDING' AND t.error_code = 'SUBMISSION_UNCERTAIN')
+    OR t.error_code = 'LEASE_EXPIRED_NEEDS_ATTENTION'
+)"""
+
+
 def _pipeline_generation_uncertain(conn: BusinessConnection, pipeline_id: str) -> bool:
     """生成域提交未知/待核对的**签发侧实时复核**（Codex r-P1）.
 
@@ -826,13 +869,12 @@ def _pipeline_generation_uncertain(conn: BusinessConnection, pipeline_id: str) -
     继续付费。签发侧直接按关联批次任务行的真实状态判定，不依赖延迟标志。
     """
     row = conn.execute(
-        """
+        f"""
         SELECT 1
         FROM replica_pipeline_tasks p
         JOIN generation_tasks t ON t.batch_id = p.batch_id
         WHERE p.id = %s AND p.batch_id IS NOT NULL
-          AND (t.status IN ('SUBMISSION_UNCERTAIN', 'NEEDS_ATTENTION')
-               OR t.error_code = 'LEASE_EXPIRED_NEEDS_ATTENTION')
+          AND {GENERATION_UNCERTAIN_SQL}
         LIMIT 1
         """,
         (pipeline_id,),

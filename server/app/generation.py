@@ -146,13 +146,13 @@ H3_PROMPT_TEMPLATE_HASH = hashlib.sha256(
 ).hexdigest()
 
 # Final replica compilation is a separate contract from the retained preview API.
-FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v6"
+FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v7"
 FINAL_REPLICA_TEMPLATE_HASH = hashlib.sha256(
-    b"h3.replica.final.v6:confirmed-script:first-frame-presenter-authority:"
+    b"h3.replica.final.v7:confirmed-script:first-frame-presenter-authority:"
     b"voice-gender-continuity:multi-person-role-separation:frame-scene-authority:"
     b"complete-narration:source-video-exclusion:real-cuts:action-beat-timing:human-opening:"
     b"storyboard-consistency:compound-motion:source-fixture-review:original-speech-timing:"
-    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics"
+    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics:mandarin-voice-lock"
 ).hexdigest()
 PROMPT_STATUSES = {"SAVED", "LOCKED", "USED"}
 TERMINAL_STATUSES = {"FAILED", "CANCELLED"}
@@ -5751,6 +5751,9 @@ def _acquire_fair_queue_lease(
                     -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取
                     -- 防热循环与槽位抖动；开关恢复由 resume_from_suspension 清标记。
                     AND (t.error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
+                    -- 旧记录可能用排队态标记未知提交，核对前不能再次发送。
+                    AND (t.status <> 'PENDING'
+                         OR t.error_code IS DISTINCT FROM 'SUBMISSION_UNCERTAIN')
                     AND (t.next_poll_at IS NULL OR t.next_poll_at::timestamptz <= now())
                     AND EXISTS (
                         SELECT 1
@@ -5847,6 +5850,7 @@ def _acquire_global_fifo_lease(
                 AND {eligible_task_sql(conn, "generation_tasks")}
                 -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取。
                 AND (error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
+                AND (status <> 'PENDING' OR error_code IS DISTINCT FROM 'SUBMISSION_UNCERTAIN')
                 AND (next_poll_at IS NULL OR next_poll_at::timestamptz <= now())
                 AND NOT EXISTS (
                     SELECT 1

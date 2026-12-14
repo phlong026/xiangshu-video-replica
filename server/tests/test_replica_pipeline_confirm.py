@@ -464,9 +464,10 @@ def test_observe_generation_delivers_when_direct_ready(
     result = generation.observe_generation(biz, lease, _row(biz, pipeline_id))
     assert result.kind == "advanced"
     row = biz.execute(
-        "SELECT status FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+        "SELECT status, finished_at FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
     ).fetchone()
     assert row is not None and row["status"] == rp.STATUS_DELIVERED
+    assert row["finished_at"] is not None
 
 
 def test_observe_generation_partial_failure_settles(
@@ -479,9 +480,10 @@ def test_observe_generation_partial_failure_settles(
     result = generation.observe_generation(biz, lease, _row(biz, pipeline_id))
     assert result.kind == "advanced"
     row = biz.execute(
-        "SELECT status FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+        "SELECT status, finished_at FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
     ).fetchone()
     assert row is not None and row["status"] == rp.STATUS_NEEDS_REVIEW_SETTLED
+    assert row["finished_at"] is None
 
 
 def test_observe_generation_waits_while_task_open(
@@ -495,10 +497,127 @@ def test_observe_generation_waits_while_task_open(
     assert result.kind == "waiting"
 
 
+@pytest.mark.parametrize(
+    ("task_status", "error_code"),
+    [
+        ("SUBMISSION_UNCERTAIN", None),
+        ("PENDING", "SUBMISSION_UNCERTAIN"),
+        (None, None),
+    ],
+)
+def test_generation_review_keeps_original_batch_until_reconciled(
+    biz: BusinessConnection, task_status: str | None, error_code: str | None
+) -> None:
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    biz.execute("INSERT INTO runtime_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+    biz.execute("UPDATE runtime_settings SET replica_pipeline_enabled = true WHERE id = 1")
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="gen-review")
+    _seed_batch_with_tasks(
+        biz, pipeline_id, task_statuses=[(task_status, None)] if task_status else []
+    )
+    if task_status:
+        biz.execute(
+            "UPDATE generation_tasks SET error_code = %s, attempt = 1 WHERE id = 'gt-0'",
+            (error_code,),
+        )
+        # 父任务尚未轮询时，同批次的提交也必须被实时拦住。
+        assert not rp.issue_submit_intent(
+            biz, pipeline_id=pipeline_id, domain="generation", sub_task_id="gt-0", attempt=2
+        )
+    for _ in range(2):
+        lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+        assert lease is not None
+        assert drive_pipeline_once(biz, lease) == "waiting"
+        row = _row(biz, pipeline_id)
+        assert row["status"] == rp.STATUS_NEEDS_REVIEW
+        assert row["batch_id"] == "batch-obs" and row["finished_at"] is None
+        assert row["stage_detail"]["uncertain"] is True
+        expected_code = "SUBMISSION_UNCERTAIN" if task_status else "GENERATION_BATCH_MISSING"
+        assert row["stage_detail"]["generationReviewCode"] == expected_code
+        assert row["stage_detail"]["promptVersionId"] == "pv-1"
+        biz.execute(
+            "UPDATE replica_pipeline_tasks SET next_poll_at = now() WHERE id = %s", (pipeline_id,)
+        )
+
+    if task_status:
+        biz.execute(
+            "UPDATE generation_tasks SET status = 'SUCCEEDED', archive_status = 'DIRECT', "
+            "error_code = NULL WHERE id = 'gt-0'"
+        )
+    else:
+        _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("SUCCEEDED", "DIRECT")])
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "advanced"
+    recovered = _row(biz, pipeline_id)
+    assert recovered["status"] == rp.STATUS_DELIVERED
+    assert recovered["finished_at"] is not None
+    assert recovered["stage_detail"]["uncertain"] is False
+    assert "generationReviewCode" not in recovered["stage_detail"]
+    assert recovered["batch_id"] == "batch-obs"
+    assert biz.execute("SELECT id FROM replica_pipeline_submit_intents").fetchone() is None
+
+
+@pytest.mark.parametrize("mismatch", ["project", "creator", "project_owner"])
+def test_generation_review_rejects_unrelated_batch(biz: BusinessConnection, mismatch: str) -> None:
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    biz.execute("INSERT INTO runtime_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+    biz.execute("UPDATE runtime_settings SET replica_pipeline_enabled = true WHERE id = 1")
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="scope")
+    _seed_pipeline(biz, status=rp.STATUS_FAILED, slot="other")
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("SUCCEEDED", "DIRECT")])
+    if mismatch == "project":
+        biz.execute("UPDATE generation_batches SET project_id = 'p-other' WHERE id = 'batch-obs'")
+    elif mismatch == "creator":
+        biz.execute(
+            "UPDATE generation_batches SET created_by_user_id = 'u-other' WHERE id = 'batch-obs'"
+        )
+    else:
+        biz.execute("UPDATE projects SET owner_user_id = 'u-other' WHERE id = 'p-scope'")
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None
+    assert drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewCode"] == "GENERATION_BATCH_MISSING"
+    assert generation.deliverable_count(biz, row) == 0
+
+
+def test_generation_history_only_counts_own_project_and_subaccount(biz: BusinessConnection) -> None:
+    _seed_user(biz, "billing-parent")
+    pipeline_id = _seed_pipeline(
+        biz,
+        status=rp.STATUS_GENERATING,
+        slot="child",
+        detail={"generation": {"batchHistory": ["history-own", "history-parent"]}},
+    )
+    biz.execute(
+        "UPDATE users SET account_type = 'SUB', parent_user_id = 'billing-parent' "
+        "WHERE id = 'u-child'"
+    )
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("FAILED", None)])
+    for batch, actor in [("history-own", "u-child"), ("history-parent", "billing-parent")]:
+        biz.execute(
+            "INSERT INTO generation_batches (id, project_id, created_by_user_id, "
+            "idempotency_key, request_hash, request_snapshot_json, status) "
+            "VALUES (%s, 'p-child', %s, %s, 'h', '{}', 'SUCCEEDED')",
+            (batch, actor, batch),
+        )
+        biz.execute(
+            "INSERT INTO generation_tasks (id, batch_id, provider, model, status, archive_status) "
+            "VALUES (%s, %s, 'fake_h3', 'h3-stub', 'SUCCEEDED', 'DIRECT')",
+            (f"task-{batch}", batch),
+        )
+    assert generation.deliverable_count(biz, _row(biz, pipeline_id)) == 1
+
+
 def test_accept_partial_requires_settled_and_deliverable(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:
-    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_NEEDS_REVIEW_SETTLED, slot="acc")
+    pipeline_id = _seed_pipeline(
+        biz, status=rp.STATUS_NEEDS_REVIEW_SETTLED, slot="acc", snapshot={"quantity": 2}
+    )
     _seed_batch_with_tasks(
         biz, pipeline_id, task_statuses=[("SUCCEEDED", "DIRECT"), ("FAILED", None)]
     )
@@ -515,6 +634,34 @@ def _row(biz: BusinessConnection, pipeline_id: str) -> Any:
     return biz.execute(
         "SELECT * FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
     ).fetchone()
+
+
+@pytest.mark.parametrize("action", ["regenerate", "accept_partial"])
+def test_auto_recovered_settled_task_rejects_stale_actions(
+    biz: BusinessConnection, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    import app.generation as generation_module
+
+    pipeline_id = _seed_pipeline(
+        biz, status=rp.STATUS_NEEDS_REVIEW_SETTLED, slot="recovered", snapshot={"quantity": 1}
+    )
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("SUCCEEDED", "ARCHIVED")])
+    monkeypatch.setattr(
+        generation_module, "regenerate_generation_batch", lambda *a, **kw: pytest.fail("重复付费")
+    )
+    with pytest.raises(rp.ReplicaPipelineError) as excinfo:
+        if action == "accept_partial":
+            generation.accept_partial(biz, pipeline_id=pipeline_id, owner_user_id="u-recovered")
+        else:
+            generation.regenerate_pipeline(
+                biz,
+                pipeline_id=pipeline_id,
+                owner_user_id="u-recovered",
+                quote_token="stale",
+                max_credits=16,
+            )
+    assert excinfo.value.code == "REPLICA_PIPELINE_ALREADY_RECOVERED"
+    assert _row(biz, pipeline_id)["status"] == rp.STATUS_NEEDS_REVIEW_SETTLED
 
 
 def test_regenerate_uses_paid_regeneration_primitive(

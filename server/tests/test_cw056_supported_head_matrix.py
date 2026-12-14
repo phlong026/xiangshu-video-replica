@@ -118,7 +118,10 @@ REPO_ROOT = SERVER_DIR.parent
 # 发布域三表平台 CHECK 的快手值，计数不变，digest 随约束定义重算。
 # 20261120T1000_account_diagnosis（账号诊断 P0）再追加两张表并种子价目行，
 # counts/表名集/digest 均按上方 HEAD_SCHEMA_COUNTS 注释重算。
-HEAD_REVISION = "20261205T1000_character_left_45_face_view"
+# 20261211T1000_training_material_cover（素材自动封面）追加
+# training_materials.cover_uri（TEXT 可空）：columns +1，表名集与其余计数不变；
+# digest 在空库→新 head 的 PG16 探针库重算。
+HEAD_REVISION = "20261211T1000_training_material_cover"
 
 
 @pytest.mark.pg
@@ -472,7 +475,7 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "check_constraints": 419,
-    "columns": 1672,
+    "columns": 1673,
     "foreign_keys": 232,
     "identity_columns": 0,
     "jsonb_columns": 18,
@@ -761,7 +764,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 2026-11-24 充值最低额与步长列默认值调整后，在隔离 PG16 空库升级至 head 实测。
 # 表名及计数均保持一致，仅 column_default 进入摘要后产生变化。
 # 2026-12-03: Recomputed on PostgreSQL 16 after replica pipeline list indexes.
-HEAD_SCHEMA_DIGEST = "be51b5c1e93fd2a2dacf7dbf6a1a430de56566f590bca12781d712a5c510bee8"
+# 2026-12-11: Recomputed on PostgreSQL 16 (postgres:16-alpine 探针容器) after
+# training_materials.cover_uri —— columns 1672→1673，其余计数不变。
+HEAD_SCHEMA_DIGEST = "d0f671b7d6055d085dbacd96ad056940afe436e2934dc03597ea0a941483cb62"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

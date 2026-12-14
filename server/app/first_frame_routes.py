@@ -65,6 +65,7 @@ class GenerateFirstFramesRequest(BaseModel):
 
 class EnqueueFirstFramesRequest(GenerateFirstFramesRequest):
     idempotency_key: str = Field(min_length=8, max_length=200)
+    shot_card_version_id: str | None = Field(default=None, min_length=1)
 
 
 FirstFrameTaskStage = Literal[
@@ -178,6 +179,26 @@ def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
         # receiving the configured bearer token (same policy as the analysis path).
         base_url=APILIO_DEFAULT_BASE_URL,
     )
+
+
+def get_character_sheet_image_provider(conn: BusinessReadConn) -> ImageProvider:
+    """人物五视图/场景造型专用注入：Apilio sunburst 主备（2026-12-10 用户选定）。
+
+    主 gpt-image-2.6-sunburst、备 gpt-image-2.5-sunburst；Apilio 配置缺失时
+    回退 ``get_image_provider``（原 gpt-image-2 通道）。H3-Image 生图代码保留
+    （app/metaso_image.py 与对应 Provider 类），但从默认装配中移除，需要时
+    可重新接入。首帧管线不受影响。
+    """
+    # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
+    from app.character_image_provider import (
+        ApilioSunburstSheetProvider,
+        load_apilio_character_provider,
+    )
+
+    apilio_character = load_apilio_character_provider(conn)
+    if apilio_character is not None:
+        return ApilioSunburstSheetProvider(client=apilio_character.client)
+    return get_image_provider(conn)
 
 
 def get_first_frame_quality_inspector(conn: BusinessReadConn) -> FirstFrameQualityInspector:
@@ -323,6 +344,7 @@ def create_project_first_frame_task(
             idempotency_key=request.idempotency_key,
             aspect_ratio=request.aspect_ratio,
             replace_scene=request.replace_scene,
+            shot_card_version_id=request.shot_card_version_id,
         )
         return first_frame_task_response(row)
 

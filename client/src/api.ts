@@ -717,8 +717,10 @@ export type SelectCharacterReferencesInput =
 
 export type FirstFrameModel = "gpt-image-2" | "nano-banana-pro-2k";
 
-export type GenerateFirstFramesInput =
-  components["schemas"]["GenerateFirstFramesRequest"];
+export type GenerateFirstFramesInput = Omit<
+  components["schemas"]["EnqueueFirstFramesRequest"],
+  "idempotency_key"
+>;
 
 export type FirstFrameTaskStage =
   components["schemas"]["FirstFrameTaskResponse"]["stage"];
@@ -2889,6 +2891,13 @@ export async function listProjects(
   );
 }
 
+export async function getProject(projectId: string): Promise<Project> {
+  return requestApiJson<Project>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    "读取原项目失败",
+  );
+}
+
 export async function createProject(name: string): Promise<Project> {
   return requestApiJson<Project>("/api/projects", "创建项目失败", {
     method: "POST",
@@ -3033,6 +3042,8 @@ export interface TrainingMaterialPublicItem {
   file_suffix: string;
   size_bytes: number;
   tags: string[];
+  /** 上传时已生成自动封面（视频抽帧/图片复用原文件）；无封面回退占位图标。 */
+  has_cover: boolean;
   created_at: string;
 }
 
@@ -3068,14 +3079,31 @@ export async function listTrainingMaterials(
 
 export async function trainingMaterialDownloadUrl(
   materialId: string,
-  purpose: "download" | "preview" = "download",
+  purpose: "preview" = "preview",
 ): Promise<string> {
   const result = await requestApiJson<{ url: string }>(
     `/api/training-materials/${encodeURIComponent(materialId)}/download-url?purpose=${purpose}`,
-    "获取下载链接失败",
+    "获取预览地址失败",
     { method: "POST" },
   );
   return resolveManagedMediaUrl(result.url);
+}
+
+/** 批量签发封面直链（30 分钟防盗链）；无封面/已下架的 id 不出现在结果里。 */
+export async function trainingMaterialCoverUrls(
+  materialIds: string[],
+): Promise<Record<string, string>> {
+  if (materialIds.length === 0) return {};
+  const result = await requestApiJson<{ urls: Record<string, string> }>(
+    "/api/training-materials/cover-urls",
+    "获取封面地址失败",
+    { method: "POST", body: JSON.stringify({ ids: materialIds }) },
+  );
+  const resolved: Record<string, string> = {};
+  for (const [id, url] of Object.entries(result.urls ?? {})) {
+    resolved[id] = resolveManagedMediaUrl(url);
+  }
+  return resolved;
 }
 
 export async function resolveMaterials(
@@ -10258,9 +10286,9 @@ export function quoteReplicaTotal(input: {
 
 export interface ReplicaPipelineStatus {
   id: string;
-  projectId: string;
+  projectId: string | null;
   platform: string;
-  videoId: string;
+  videoId: string | null;
   status: string;
   stage: string;
   createdAt: string;
@@ -10270,6 +10298,9 @@ export interface ReplicaPipelineStatus {
   firstFrameAssetId?: string;
   batchId?: string;
   deliverableCount?: number;
+  quantity?: number;
+  canRegenerate?: boolean;
+  reviewState?: string;
   quoteReady?: boolean;
   /** 新总报价契约已在发起时确认，避免旧 AWAIT_CONFIRM UI 再次收费确认。 */
   totalQuoteConfirmed?: boolean;
@@ -10297,9 +10328,9 @@ export interface ReplicaPipelineStatus {
 
 export interface ReplicaPipelineListItem {
   id: string;
-  projectId: string;
+  projectId: string | null;
   platform: string;
-  videoId: string;
+  videoId: string | null;
   title: string;
   sourceTitle: string;
   status: string;
@@ -10307,6 +10338,10 @@ export interface ReplicaPipelineListItem {
   createdAt: string;
   updatedAt: string;
   batchId?: string;
+  deliverableCount?: number;
+  quantity?: number;
+  canRegenerate?: boolean;
+  reviewState?: string;
   durationSeconds?: number;
   coverUrl?: string;
   failure?: { code: string; message: string; retryable: boolean };

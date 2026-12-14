@@ -54,6 +54,7 @@ from app.character_image_provider import (
     APILIO_CHARACTER_PROVIDER,
     CHARACTER_VIEW_PIXEL_SIZE,
     ApilioCharacterImageProvider,
+    ApilioSunburstSheetProvider,
     apilio_character_model_parameters,
     build_character_view_prompt,
     character_persona_prompt_lines,
@@ -200,7 +201,8 @@ class StubApilioProvider:
 # ---------------------------------------------------------------------------
 
 
-def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
+def test_generate_view_uses_sunburst_primary_model_and_reports_result() -> None:
+    """2026-12-10 用户选定：出图固定主 gpt-image-2.6-sunburst（任务记录仍为原 model）。"""
     transport = FakeApilioTransport(response_body=_b64_response(PNG_VIEW))
     provider = _character_provider(transport)
 
@@ -216,10 +218,11 @@ def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
     url, headers, body = transport.requests[0]
     assert url == "https://api.apilio.ai/v1/images/edits"
     assert headers["Authorization"] == "Bearer test-key"
-    assert b'name="model"\r\n\r\ngpt-image-2' in body
-    # gpt-image-2 只认 size：aspect_ratio 必须缺席，尺寸由 size 兑现。
-    assert b'name="size"\r\n\r\n1024x1536' in body
-    assert b'name="aspect_ratio"' not in body
+    assert b'name="model"\r\n\r\ngpt-image-2.6-sunburst' in body
+    # sunburst 与 nano 同协议：aspect_ratio 兑现尺寸，不走 size 字段。
+    assert b'name="aspect_ratio"\r\n\r\n2:3' in body
+    assert b'name="image_size"\r\n\r\n2K' in body
+    assert b'name="size"\r\n' not in body
     assert b'name="response_format"\r\n\r\nb64_json' in body
     assert b'name="n"\r\n\r\n1' in body
     assert b'filename="character-source.jpg"' in body
@@ -232,24 +235,78 @@ def test_generate_view_uses_gpt_size_override_and_reports_result() -> None:
     assert b"visible facial asymmetry" in body
 
 
-def test_generate_view_uses_nano_aspect_ratio_and_accepts_jpeg_output() -> None:
-    view = jpeg_with_dimensions(1024, 1536)
-    transport = FakeApilioTransport(response_body=_b64_response(view, mime_type="image/jpeg"))
+class _FailingThenOkTransport(FakeApilioTransport):
+    """主模型请求注入一次失败，随后走正常响应，用于验证主备切换。"""
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.fail_next_post = True
+
+    def post(self, url, *, headers, body):
+        from collections import namedtuple
+
+        if self.fail_next_post:
+            self.fail_next_post = False
+            self.requests.append(namedtuple("Rec", ["url", "headers", "body"])(url, headers, body))
+            raise RetryableImageProviderFailed("Apilio returned HTTP 429", rate_limited=True)
+        return super().post(url, headers=headers, body=body)
+
+
+def test_generate_view_falls_back_to_2_5_sunburst_when_primary_is_rate_limited() -> None:
+    transport = _FailingThenOkTransport(response_body=_b64_response(PNG_VIEW))
     provider = _character_provider(transport)
 
-    result = provider.generate_view(_view_request(model="nano-banana-pro-2k"))
+    result = provider.generate_view(_view_request(model="gpt-image-2"))
 
-    assert result.content == view
-    assert result.content_type == "image/jpeg"
-    body = transport.requests[0][2]
-    assert b'name="aspect_ratio"\r\n\r\n2:3' in body
-    assert b'name="image_size"\r\n\r\n2K' in body
-    assert b'name="size"\r\n' not in body
+    assert result.content == PNG_VIEW
+    assert len(transport.requests) == 2
+    first_body = transport.requests[0][2]
+    second_body = transport.requests[1][2]
+    assert b'name="model"\r\n\r\ngpt-image-2.6-sunburst' in first_body
+    assert b'name="model"\r\n\r\ngpt-image-2.5-sunburst' in second_body
+    # 两次都是同一 prompt 与同一源图：备用是一次全新的等价调用。
+    # （boundary 随机，只比较 prompt 字段值。）
+
+    def _prompt_field(body):
+        crlf = b"\r\n"
+        return body.split(b'name="prompt"')[1].split(crlf, 1)[0]
+
+    assert _prompt_field(first_body) == _prompt_field(second_body)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RetryableImageProviderFailed("Apilio returned HTTP 502"),
+        RetryableImageProviderFailed("Apilio image request failed"),
+        ImageProviderFailed("Apilio returned invalid JSON"),
+    ],
+)
+def test_uncertain_character_submission_never_switches_models(failure: ImageProviderFailed) -> None:
+    transport = FakeApilioTransport(post_error=failure)
+    provider = _character_provider(transport)
+    with pytest.raises(CharacterImageProviderFailed) as caught:
+        provider.generate_view(_view_request())
+    assert not caught.value.retriable
+    assert len(transport.requests) == 1
+
+    transport.requests.clear()
+    with pytest.raises(type(failure)):
+        ApilioSunburstSheetProvider(client=provider.client).edit(
+            model="gpt-image-2",
+            prompt="五视图",
+            source_image=character_source_image(_SOURCE_JPEG),
+            character_reference_images=[],
+            output_count=1,
+        )
+    assert len(transport.requests) == 1
 
 
 def test_apilio_character_model_parameters_map_each_model() -> None:
     assert apilio_character_model_parameters("nano-banana-pro-2k") == ("2:3", None)
     assert apilio_character_model_parameters("gpt-image-2") == (None, CHARACTER_VIEW_PIXEL_SIZE)
+    assert apilio_character_model_parameters("gpt-image-2.6-sunburst") == ("2:3", None)
+    assert apilio_character_model_parameters("gpt-image-2.5-sunburst") == ("2:3", None)
 
 
 def test_unsupported_model_is_rejected_before_transport() -> None:
@@ -280,13 +337,14 @@ def test_provider_transport_failures_map_to_stable_codes() -> None:
     request = _view_request()
 
     retryable_transport = FakeApilioTransport(
-        post_error=RetryableImageProviderFailed("Apilio returned HTTP 429")
+        post_error=RetryableImageProviderFailed("Apilio returned HTTP 429", rate_limited=True)
     )
     with pytest.raises(CharacterImageProviderFailed) as retryable:
         _character_provider(retryable_transport).generate_view(request)
     assert retryable.value.code == "CHARACTER_PROVIDER_UNAVAILABLE"
     assert retryable.value.retriable is True
     assert retryable.value.http_status == 429
+    assert len(retryable_transport.requests) == 2
 
     terminal_transport = FakeApilioTransport(
         post_error=ImageProviderFailed("Apilio returned HTTP 400")
@@ -931,6 +989,28 @@ def test_missing_config_requeues_running_task_until_config_returns(pg_state: str
     assert recovered.id == stalled.id
     assert recovered.status == "SUCCEEDED"
     assert len(stub.requests) == 1
+
+
+def test_unknown_view_receipt_is_not_returned_to_the_paid_queue(pg_state: str) -> None:
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    transport = FakeApilioTransport(
+        post_error=RetryableImageProviderFailed("Apilio returned HTTP 502")
+    )
+    result = _run_character_round(
+        storage=cast(StorageAdapter, graph["storage"]), provider=_character_provider(transport)
+    )
+    assert result is not None
+    assert len(transport.requests) == 1
+    row = _rows(
+        pg_state,
+        "SELECT status, next_poll_at FROM character_generation_tasks WHERE id = %s",
+        (result.id,),
+    )[0]
+    assert row["status"] == "FAILED"
+    assert row["next_poll_at"] is None
 
 
 def test_terminal_provider_failure_settles_billing_and_fails_version_after_drain(

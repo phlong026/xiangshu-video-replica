@@ -229,6 +229,41 @@ class QueueTransport:
         ).encode(), {}
 
 
+def test_opening_person_is_locatable_in_both_analysis_and_review_prompts() -> None:
+    # 顶层 subject 会被规范化覆盖，只有主角自己的 label 能把定位信息带到首帧。
+    initial = source_payload()
+    opening = initial["shots"][0]
+    opening["subject"] = "画面右侧身穿蓝色上衣的主讲人"
+    facts = opening["facts"]
+    facts["subjects"].insert(
+        0, {"subject_id": "p2", "label": "左侧游客", "kind": "PERSON", "visibility": "PARTIAL"}
+    )
+    facts["actions"].append(
+        {**facts["actions"][0], "subject_id": "p2", "description": "左侧游客随主讲人前行"}
+    )
+    opening["person_count"] = 2
+    reviewed = reviewed_payload(copy.deepcopy(initial))
+    reviewed["analysis"]["shots"][0]["facts"]["subjects"][1]["label"] = opening["subject"]
+    transport = QueueTransport([initial, reviewed])
+    result = analyze_video(
+        video_uri="https://example.com/source.mp4",
+        video_duration_seconds=4,
+        provider=ApilioGemini(api_key="test", transport=transport),
+        analysis_guidance={"status": "AVAILABLE", "candidate_cut_times_seconds": []},
+    )
+
+    assert len(transport.requests) == 2
+    for request in transport.requests:
+        prompt = request["messages"][0]["content"]
+        assert "primary_subject_id 对应的 facts.subjects[].label" in prompt
+        assert "位置或衣着" in prompt and "与 subject 逐字一致" in prompt
+        assert "不得为突出主角而减少人数" in prompt
+        assert "无法确认时保留未知" in prompt
+    assert result.analysis.source_review.status == "PASSED"
+    assert result.analysis.shots[0].subject == opening["subject"]
+    assert result.analysis.shots[0].person_count == 2
+
+
 def test_source_review_never_retries_or_falls_back_after_a_physical_call() -> None:
     transport = QueueTransport(
         [

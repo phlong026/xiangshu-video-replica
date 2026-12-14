@@ -36,6 +36,8 @@ export function FirstFrameSelection({
   projectId,
   readOnly = false,
   referenceSelection,
+  shotCardVersionId,
+  generationBlockedReason,
   simplified = false,
   sourceFrameSelectionId,
 }: {
@@ -47,6 +49,8 @@ export function FirstFrameSelection({
   projectId: string;
   readOnly?: boolean;
   referenceSelection: CharacterReferenceSelection | null;
+  shotCardVersionId?: string;
+  generationBlockedReason?: string;
   // 详情页简化模式：模型固定 gpt-image-2（Nano 仅保留为后端备选）、
   // 隐藏编辑提示词，生成参数全部走内置默认值。
   simplified?: boolean;
@@ -101,8 +105,11 @@ export function FirstFrameSelection({
   const [generationTask, setGenerationTask] = useState<FirstFrameTask | null>(
     null,
   );
+  const [taskReadAttempt, setTaskReadAttempt] = useState(0);
+  const [taskRead, setTaskRead] = useState<{ key: string; failed: boolean }>();
+  const [candidateReadFailed, setCandidateReadFailed] = useState(false);
   const loadRequestId = useRef(0);
-  const currentCandidateVersionId = useRef<string | null>(null);
+  const currentCandidateVersionId = useRef<string | null | undefined>(null);
   const previewRetryCounts = useRef(new Map<string, number>());
   const generationWatchId = useRef(0);
   const confirmationLifecycleId = useRef(0);
@@ -132,7 +139,21 @@ export function FirstFrameSelection({
   ].join("\0");
   const confirmationBindingKeyRef = useRef(confirmationBindingKey);
   confirmationBindingKeyRef.current = confirmationBindingKey;
+  const taskStatus =
+    generationTask?.project_id === projectId
+      ? generationTask.status
+      : undefined;
+  const taskActive = taskStatus === "PENDING" || taskStatus === "RUNNING";
+  const submissionUncertain = taskStatus === "SUBMISSION_UNCERTAIN";
+  // 预览可能早于在途任务查询返回。先核实原任务，再放开新一笔生成。
+  const taskReadKey = `${inputContext}\0${taskReadAttempt}`;
   const canGenerate =
+    !generationBlockedReason &&
+    taskRead?.key === taskReadKey &&
+    !taskRead.failed &&
+    !candidateReadFailed &&
+    !taskActive &&
+    !submissionUncertain &&
     Boolean(sourceFrameSelectionId) &&
     Boolean(referenceSelection || legacyCharacterSelected);
 
@@ -158,12 +179,14 @@ export function FirstFrameSelection({
           return;
         }
         setVersionInputContext(inputContext);
+        setCandidateReadFailed(false);
         const latest = latestState.version;
         // 历史列表按版本号倒序，首项即数据库里最新的候选版本；latest 端点在
         // 输入过期时返回 null，此时仍以历史首项判定“最新版本”。
         const newestCandidatesVersionId = versions[0]?.id ?? latest?.id ?? "";
+        // 上游已变更时允许重新生成。未过期却没读到已完成的候选，需先补读。
         currentCandidateVersionId.current = latestState.stale
-          ? null
+          ? undefined
           : (latest?.id ?? null);
         const displayVersion = preferredVersion ?? latest;
         const confirmedSelection = selection.version
@@ -229,7 +252,8 @@ export function FirstFrameSelection({
         const payload = readFirstFrameCandidates(displayVersion);
         if (!payload) {
           setSelectedAssetId("");
-          setError("首帧候选数据格式无效，请重新生成。");
+          setCandidateReadFailed(true);
+          setError("首帧候选数据暂不可用，请重新读取。");
           return;
         }
         setModel(payload.model);
@@ -246,8 +270,10 @@ export function FirstFrameSelection({
         const newestConfirmationIsCurrent =
           currentSelection !== null &&
           confirmedCandidatesVersionId === newestCandidatesVersionId;
+        const latestCandidate = payload.candidates.at(-1);
         const canAutoSelect =
           (autoSelectFirstCandidate || banded) &&
+          latestCandidate?.quality?.passed !== false &&
           !(latestState.stale || selection.stale) &&
           displayVersion.id === latest?.id &&
           !newestConfirmationIsCurrent;
@@ -257,9 +283,7 @@ export function FirstFrameSelection({
         setSelectedAssetId((currentAssetId) => {
           if (canAutoSelect) {
             // 单张流：最新生成的候选排在最后，默认预选它供用户查看确认。
-            return (
-              payload.candidates[payload.candidates.length - 1]?.asset_id ?? ""
-            );
+            return latestCandidate?.asset_id ?? "";
           }
           return canPreserveSelection &&
             payload.candidates.some(
@@ -318,6 +342,8 @@ export function FirstFrameSelection({
       } catch (requestError) {
         if (isCurrentRequest()) {
           onSelectionChange?.(null);
+          setCandidateReadFailed(true);
+          setStatus("");
           setError(
             requestError instanceof Error
               ? requestError.message
@@ -362,10 +388,13 @@ export function FirstFrameSelection({
         }
         setStatus("候选首帧已更新，正在读取候选…");
         await load(generated, true);
+        if (watchId === generationWatchId.current) setGenerationTask(null);
       } catch (requestError) {
         if (watchId !== generationWatchId.current) {
           return;
         }
+        // 提交可能已被受理，但尚未收到任务编号。复核前不能用新键再开一笔。
+        setTaskRead({ key: taskReadKey, failed: true });
         setError(
           requestError instanceof Error
             ? requestError.message
@@ -379,7 +408,7 @@ export function FirstFrameSelection({
         }
       }
     },
-    [load],
+    [load, taskReadKey],
   );
 
   useEffect(() => {
@@ -401,8 +430,16 @@ export function FirstFrameSelection({
       try {
         const task = await getLatestFirstFrameTask(projectId);
         if (cancelled) return;
+        const currentVersion = currentCandidateVersionId.current;
+        setGenerationTask(task);
+        setTaskRead({
+          key: taskReadKey,
+          failed:
+            task?.status === "SUCCEEDED" &&
+            currentVersion !== undefined &&
+            (!currentVersion || currentVersion !== task.result_version_id),
+        });
         if (task && (task.status === "PENDING" || task.status === "RUNNING")) {
-          setGenerationTask(task);
           void followGeneration({
             promise: resumeFirstFrameGeneration(
               projectId,
@@ -414,25 +451,16 @@ export function FirstFrameSelection({
         } else if (
           task?.status === "SUCCEEDED" &&
           task.result_version_id !== null &&
-          task.result_version_id === currentCandidateVersionId.current
+          task.result_version_id === currentVersion
         ) {
           // Restore the selection suggestion without toggling upstream inputs
           // read-only; that toggle reloads their bindings and restarts this effect.
           await load(undefined, true);
-        } else if (
-          task &&
-          (task.status === "FAILED" || task.status === "SUBMISSION_UNCERTAIN")
-        ) {
-          setError(
-            task.error_message ??
-              (task.status === "SUBMISSION_UNCERTAIN"
-                ? "云端任务状态需要确认，请重试。"
-                : "云端首帧生成失败，请重试。"),
-          );
+        } else if (task?.status === "FAILED") {
+          setError(task.error_message ?? "云端首帧生成失败，请重试。");
         }
       } catch {
-        // The normal page load already reports API availability. A separate
-        // recovery probe must not replace valid candidate/history content.
+        if (!cancelled) setTaskRead({ key: taskReadKey, failed: true });
       }
     })();
     return () => {
@@ -440,7 +468,7 @@ export function FirstFrameSelection({
       loadRequestId.current += 1;
       generationWatchId.current += 1;
     };
-  }, [followGeneration, load, projectId]);
+  }, [followGeneration, load, projectId, taskReadKey]);
 
   useEffect(
     () => () => {
@@ -515,6 +543,7 @@ export function FirstFrameSelection({
           character_reference_selection_id: referenceSelection.id,
         }
       : {};
+    setGenerationTask(null);
     const pending: PendingFirstFrameGeneration = {
       startedAt: Date.now(),
       promise: generateFirstFrames(
@@ -528,6 +557,9 @@ export function FirstFrameSelection({
           quantity,
           replace_scene: replaceScene,
           ...(aspectRatio === "source" ? {} : { aspect_ratio: aspectRatio }),
+          ...(shotCardVersionId
+            ? { shot_card_version_id: shotCardVersionId }
+            : {}),
           ...binding,
         },
         setGenerationTask,
@@ -646,6 +678,36 @@ export function FirstFrameSelection({
       </select>
     </label>
   );
+  const taskNotice = submissionUncertain ? (
+    <p className="status-note">
+      首帧结果待核对，请稍后返回原项目查看，无需重复提交。
+    </p>
+  ) : taskRead?.key === taskReadKey &&
+    (taskRead.failed ||
+      candidateReadFailed ||
+      (taskActive && !isSubmitting)) ? (
+    <p className="settings-error">
+      {error ? <span>{error} </span> : null}
+      {candidateReadFailed || taskStatus === "SUCCEEDED"
+        ? "首帧候选暂未同步，请先读取已有成果，无需重新生成。"
+        : "首帧任务状态暂未同步，请先核对原任务。"}
+      <button
+        type="button"
+        disabled={contextLoading || isSubmitting}
+        onClick={() => setTaskReadAttempt((attempt) => attempt + 1)}
+      >
+        重试读取首帧任务
+      </button>
+    </p>
+  ) : !contextLoading && error ? (
+    <p className="settings-error">{error}</p>
+  ) : null;
+  // 读取原任务前，素材就绪不代表可以再次付费。不要同时显示互相矛盾的指引。
+  const showStatus =
+    !contextLoading &&
+    !taskNotice &&
+    !taskActive &&
+    taskRead?.key === taskReadKey;
   const generateButton = (
     <button
       disabled={
@@ -798,6 +860,21 @@ export function FirstFrameSelection({
           readOnly={readOnly}
         />
       ))}
+      {!contextLoading &&
+      !readOnly &&
+      version &&
+      (!comparisonReady ||
+        payload.candidates.some(
+          (candidate) => !previewUrls[candidate.asset_id],
+        )) ? (
+        <button
+          type="button"
+          disabled={isSubmitting}
+          onClick={() => void load(version)}
+        >
+          重试预览
+        </button>
+      ) : null}
     </fieldset>
   ) : null;
   const historyBlock =
@@ -881,10 +958,11 @@ export function FirstFrameSelection({
         {contextLoading ? (
           <p className="status-note">正在读取首帧候选</p>
         ) : null}
-        {!contextLoading && error ? (
-          <p className="settings-error">{error}</p>
-        ) : null}
-        {!contextLoading && status ? (
+        {taskNotice}
+        {generationBlockedReason && (
+          <p className="status-note">{generationBlockedReason}</p>
+        )}
+        {showStatus && status ? (
           <p className="setup-success">{status}</p>
         ) : null}
         {progressBlock}
@@ -980,12 +1058,11 @@ export function FirstFrameSelection({
       {aspectChangedNote}
       {progressBlock}
       {contextLoading ? <p className="status-note">正在读取首帧候选</p> : null}
-      {!contextLoading && error ? (
-        <p className="settings-error">{error}</p>
-      ) : null}
-      {!contextLoading && status ? (
-        <p className="setup-success">{status}</p>
-      ) : null}
+      {taskNotice}
+      {generationBlockedReason && (
+        <p className="status-note">{generationBlockedReason}</p>
+      )}
+      {showStatus && status ? <p className="setup-success">{status}</p> : null}
       {!contextLoading && materialReady && payload ? (
         <>
           {payload.project_appearance && !simplified ? (
@@ -1084,11 +1161,15 @@ function FirstFrameOption({
         alt={`首帧候选 ${index + 1}`}
         onPosterError={onPreviewError}
         poster={previewUrl}
-        fallback={readOnly ? "预览不可用" : "预览加载失败，请重新生成"}
+        fallback={readOnly ? "预览不可用" : "预览加载失败"}
       />
       <span>
         <strong>首帧候选 {index + 1}</strong>
-        <small>检查人物、服装和肢体。</small>
+        <small>
+          {candidate.quality?.passed === false
+            ? "未通过自动质检，请仔细核对人物、服装和肢体后再选择。"
+            : "检查人物、服装和肢体。"}
+        </small>
       </span>
     </label>
   );

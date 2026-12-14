@@ -213,11 +213,14 @@ export type StudioTask = {
     | "cancelled";
   /** 生成批次中已可交付（已归档或直链可用）的成片条数；口播任务不填。 */
   deliverableCount?: number;
+  quantity?: number;
+  canRegenerate?: boolean;
   /** 批次提交者；委派项目里可见他人提交的批次，但只有提交者本人能取消。 */
   createdByUserId?: string;
   progress?: number;
   /** 后台复刻主任务的真实阶段，不用虚构百分比。 */
   progressLabel?: string;
+  submissionUncertain?: boolean;
   progressStep?: number;
   progressTotal?: number;
   updatedAt?: string;
