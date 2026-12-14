@@ -3033,6 +3033,8 @@ export interface TrainingMaterialPublicItem {
   file_suffix: string;
   size_bytes: number;
   tags: string[];
+  /** 上传时已生成自动封面（视频抽帧/图片复用原文件）；无封面回退占位图标。 */
+  has_cover: boolean;
   created_at: string;
 }
 
@@ -3068,14 +3070,31 @@ export async function listTrainingMaterials(
 
 export async function trainingMaterialDownloadUrl(
   materialId: string,
-  purpose: "download" | "preview" = "download",
+  purpose: "preview" = "preview",
 ): Promise<string> {
   const result = await requestApiJson<{ url: string }>(
     `/api/training-materials/${encodeURIComponent(materialId)}/download-url?purpose=${purpose}`,
-    "获取下载链接失败",
+    "获取预览地址失败",
     { method: "POST" },
   );
   return resolveManagedMediaUrl(result.url);
+}
+
+/** 批量签发封面直链（30 分钟防盗链）；无封面/已下架的 id 不出现在结果里。 */
+export async function trainingMaterialCoverUrls(
+  materialIds: string[],
+): Promise<Record<string, string>> {
+  if (materialIds.length === 0) return {};
+  const result = await requestApiJson<{ urls: Record<string, string> }>(
+    "/api/training-materials/cover-urls",
+    "获取封面地址失败",
+    { method: "POST", body: JSON.stringify({ ids: materialIds }) },
+  );
+  const resolved: Record<string, string> = {};
+  for (const [id, url] of Object.entries(result.urls ?? {})) {
+    resolved[id] = resolveManagedMediaUrl(url);
+  }
+  return resolved;
 }
 
 export async function resolveMaterials(

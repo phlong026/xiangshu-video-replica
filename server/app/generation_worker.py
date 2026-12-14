@@ -43,7 +43,11 @@ from app.db_pg import (
 )
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context
-from app.first_frame_routes import get_first_frame_quality_inspector, get_image_provider
+from app.first_frame_routes import (
+    get_character_sheet_image_provider,
+    get_first_frame_quality_inspector,
+    get_image_provider,
+)
 from app.first_frames import (
     FirstFrameQualityInspector,
     ImageInput,
@@ -925,7 +929,7 @@ def run_worker_once(
                     conn,
                     lease=character_sheet_lease,
                     storage=storage,
-                    provider=image_provider or get_image_provider(conn),
+                    provider=image_provider or get_character_sheet_image_provider(conn),
                     quality_inspector=(
                         first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
                     ),
@@ -2375,7 +2379,7 @@ def run_pg_worker_once(
                         conn,
                         lease=character_sheet_lease,
                         storage=storage,
-                        provider=image_provider or get_image_provider(conn),
+                        provider=image_provider or get_character_sheet_image_provider(conn),
                         quality_inspector=(
                             first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
                         ),

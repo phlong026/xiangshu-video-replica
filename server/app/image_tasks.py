@@ -23,6 +23,7 @@ from app import content_store
 from app.auth import CurrentUser, Role
 from app.character_asset_review import cleanup_publication_objects
 from app.character_identity import read_identity_row, require_identity_active
+from app.character_prompt_contract import h3_scene_contact_sheet_prompt
 from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frames import (
     FIRST_FRAME_IMAGE_CONTENT_TYPES,
@@ -66,6 +67,7 @@ from app.simple_character import (
 from app.storage import (
     StorageAdapter,
     StorageBackendUnavailable,
+    StorageObjectNotFound,
     require_storage_match,
     storage_object_ref_from_uri,
 )
@@ -1440,6 +1442,8 @@ def perform_character_sheet_task(
         )
     if prepared.scene_description is None or prepared.costume_description is None:
         raise _task_error(409, "SCENE_LOOK_INPUTS_MISSING", "场景造型参数不完整。")
+    # H3-Image 主路径 prompt 上限 2000 字符：按 provider 选择精简版场景提示词。
+    using_h3_provider = getattr(prepared.provider, "provider_name", "") == "metaso_h3_image"
     return prepare_simple_character_generation(
         source_content=prepared.source_content,
         source_content_type=prepared.source_content_type,
@@ -1448,9 +1452,16 @@ def perform_character_sheet_task(
         scene_description=prepared.scene_description,
         costume_description=prepared.costume_description,
         model=prepared.model,
-        prompt_override=scene_contact_sheet_prompt(
-            scene_description=prepared.scene_description,
-            costume_description=prepared.costume_description,
+        prompt_override=(
+            h3_scene_contact_sheet_prompt(
+                scene_description=prepared.scene_description,
+                costume_description=prepared.costume_description,
+            )
+            if using_h3_provider
+            else scene_contact_sheet_prompt(
+                scene_description=prepared.scene_description,
+                costume_description=prepared.costume_description,
+            )
         ),
     )
 
@@ -1707,6 +1718,17 @@ def fail_image_task(
         code = "IMAGE_TASK_STORAGE_UNAVAILABLE"
         message = "素材库暂不可用，请稍后重试。"
         known_failure = not submission_started
+        if isinstance(cause, StorageObjectNotFound) and not submission_started:
+            # The object read before any paid call is gone, not the storage:
+            # retrying cannot succeed, and 「请稍后重试」 sent one customer in
+            # circles for two months over a deleted source photo.
+            code = "IMAGE_TASK_SOURCE_MISSING"
+            message = (
+                "人物原照文件已丢失，本次未扣除积分。请重新创建该人物，或联系客服恢复原照。"
+                if table == "character_sheet_tasks"
+                else "参考素材文件已丢失，本次未扣除积分，请重新上传后再生成。"
+            )
+            retryable = False
     elif isinstance(cause, RetryableImageProviderFailed):
         # Transport timeouts/429/5xx stay "unknown": the provider receipt may
         # still complete, and a receipt resume keeps polling the same task.

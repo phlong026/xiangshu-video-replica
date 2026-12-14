@@ -146,13 +146,13 @@ H3_PROMPT_TEMPLATE_HASH = hashlib.sha256(
 ).hexdigest()
 
 # Final replica compilation is a separate contract from the retained preview API.
-FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v6"
+FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v7"
 FINAL_REPLICA_TEMPLATE_HASH = hashlib.sha256(
-    b"h3.replica.final.v6:confirmed-script:first-frame-presenter-authority:"
+    b"h3.replica.final.v7:confirmed-script:first-frame-presenter-authority:"
     b"voice-gender-continuity:multi-person-role-separation:frame-scene-authority:"
     b"complete-narration:source-video-exclusion:real-cuts:action-beat-timing:human-opening:"
     b"storyboard-consistency:compound-motion:source-fixture-review:original-speech-timing:"
-    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics"
+    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics:mandarin-voice-lock"
 ).hexdigest()
 PROMPT_STATUSES = {"SAVED", "LOCKED", "USED"}
 TERMINAL_STATUSES = {"FAILED", "CANCELLED"}

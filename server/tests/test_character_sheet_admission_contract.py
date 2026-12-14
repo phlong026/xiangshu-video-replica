@@ -16,6 +16,7 @@ from fastapi import HTTPException
 
 from app import image_tasks, usage_billing
 from app.auth import CurrentUser
+from app.storage import StorageBackendUnavailable, StorageObjectNotFound
 
 
 class AdmissionStore:
@@ -454,6 +455,68 @@ def test_submission_boundary_classifies_retry_safety(
         submission_started=started,
     )
     assert states == [expected]
+
+
+def _fail_and_capture(
+    monkeypatch: pytest.MonkeyPatch, *, table: str, cause: Exception
+) -> tuple[Any, ...]:
+    written: list[tuple[Any, ...]] = []
+
+    class FailureConnection:
+        def execute(self, sql: str, params: tuple[Any, ...]) -> Any:
+            if "SET status = %s" in sql:
+                written.append(params)
+            return SimpleNamespace(fetchone=lambda: {"result_json": None}, rowcount=1)
+
+        def commit(self) -> None:
+            pass
+
+    monkeypatch.setattr(usage_billing, "finish_source", lambda *args, **kwargs: None)
+    image_tasks.fail_image_task(
+        FailureConnection(),
+        table=table,  # type: ignore[arg-type]
+        lease=image_tasks.ImageTaskLease("task", "owner", "worker", 1),
+        cause=cause,
+        submission_started=False,
+    )
+    assert len(written) == 1
+    return written[0]
+
+
+@pytest.mark.parametrize(
+    "table,expected_fragment",
+    [
+        ("character_sheet_tasks", "人物原照文件已丢失"),
+        ("first_frame_tasks", "参考素材文件已丢失"),
+    ],
+)
+def test_missing_source_object_is_not_reported_as_a_storage_outage(
+    monkeypatch: pytest.MonkeyPatch, table: str, expected_fragment: str
+) -> None:
+    """读源文件时对象已不存在：重试不会变好，不能报「素材库暂不可用，请稍后重试」。"""
+    status, code, message, retryable = _fail_and_capture(
+        monkeypatch, table=table, cause=StorageObjectNotFound("cloud object is missing")
+    )[:4]
+    assert status == "FAILED"
+    assert code == "IMAGE_TASK_SOURCE_MISSING"
+    assert expected_fragment in str(message)
+    assert "本次未扣除积分" in str(message)
+    assert retryable == 0
+
+
+def test_storage_outage_before_submission_keeps_the_retryable_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """真正的存储故障（超时、5xx）仍是可重试的「素材库暂不可用」。"""
+    status, code, message, retryable = _fail_and_capture(
+        monkeypatch,
+        table="character_sheet_tasks",
+        cause=StorageBackendUnavailable("cloud object download failed"),
+    )[:4]
+    assert status == "FAILED"
+    assert code == "IMAGE_TASK_STORAGE_UNAVAILABLE"
+    assert "素材库暂不可用，请稍后重试" in str(message)
+    assert retryable == 1
 
 
 def test_expired_lease_stays_unknown_and_cannot_start_another_paid_attempt(

@@ -58,7 +58,10 @@ def test_replica_final_prompt_uses_confirmed_script_frame_and_real_cuts() -> Non
     assert "[Shot 2] At 00:02.000" in text
     assert "At 00:02.000 [Shot 2]" not in text
     assert text.count("[Shot ") == 3  # first-frame instruction plus two shot markers
-    assert "(S1) says: <d>[Chinese] 今天带你看庭院</d>" in text
+    assert (
+        "(S1, speaking standard Mandarin, no regional accent) says:"
+        " <d>[Mandarin] 今天带你看庭院</d>" in text
+    )
     assert text.count("今天带你看庭院") == 1
     # 动作+motion 合成中文叙事句，裸枚举不再泄漏进正文（官方指南写法）。
     assert "动作与运动：抬手；人物朝镜头方向行走；镜头拉远，主体占比保持不变" in text
@@ -1618,8 +1621,8 @@ def test_final_original_dialogue_keeps_cross_sentence_timing_and_silent_beat(
     first = f"本段口播时间：00:00.000–00:0{factor}.000"
     silent = f"本段口播时间：00:0{factor}.000–00:0{2 * factor}.000；本段无口播"
     last = f"本段口播时间：00:0{2 * factor}.000–00:{duration:02d}.000"
-    assert text.index(first) < text.index("<d>[Chinese] 大家好，</d>") < text.index(silent)
-    assert text.index(silent) < text.index(last) < text.index("<d>[Chinese] 今天带你看院子。</d>")
+    assert text.index(first) < text.index("<d>[Mandarin] 大家好，</d>") < text.index(silent)
+    assert text.index(silent) < text.index(last) < text.index("<d>[Mandarin] 今天带你看院子。</d>")
     assert dialogue(text) == "".join(script.split())
     assert text.count("<d>") == 2
     assert text.count("大家好，") == text.count("今天带你看院子。") == 1
@@ -1971,5 +1974,5 @@ def test_source_opening_uses_offscreen_voice_without_a_person_anchor() -> None:
         source_opening=True,
     )
     assert "全片不添加人物" in text
-    assert "The off-screen narrator says:" in text
+    assert "The off-screen narrator (speaking standard Mandarin, no regional accent) says:" in text
     assert "主讲人绑定" not in text

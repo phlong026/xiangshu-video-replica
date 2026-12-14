@@ -1751,6 +1751,8 @@ export interface TrainingMaterialItem {
   sort_order: number;
   visible: boolean;
   download_count: number;
+  /** 上传时已生成自动封面；无封面行在列表卡上回退类型占位。 */
+  has_cover: boolean;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -1869,6 +1871,22 @@ export async function fetchTrainingMaterialDirectLink(
     `/api/control/training-materials/${encodeURIComponent(materialId)}/direct-link`,
     "获取直链失败",
   );
+}
+
+/** 管理端批量封面直链（30 分钟时效）：核对上传素材的自动封面生成结果。
+ *
+ * 只读签发走 GET（CW-027 权限矩阵按读路由核销），无需写契约或 CSRF。
+ */
+export async function fetchTrainingMaterialCoverUrls(
+  materialIds: string[],
+): Promise<Record<string, string>> {
+  if (materialIds.length === 0) return {};
+  const query = encodeURIComponent(materialIds.join(","));
+  const result = await adminRead<{ urls?: Record<string, string> }>(
+    `/api/control/training-materials/cover-urls?ids=${query}`,
+    "获取封面地址失败",
+  );
+  return result.urls ?? {};
 }
 
 // 浏览器上传要覆盖慢速办公网络以及服务端接收完文件后转存 COS 的时间。

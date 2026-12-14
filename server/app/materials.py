@@ -26,6 +26,8 @@ from app.content_store import (
     delete_object_if_unreferenced,
     delete_object_outside_content_namespace,
     find_content_object,
+    registered_bytes_present,
+    repoint_content_object,
     retain_content_object,
     retain_existing_content_object,
 )
@@ -2104,6 +2106,23 @@ def persist_material_upload(
     # transferred is an orphan. Deleting it is best-effort: leaving it costs
     # storage but never breaks a reference, and upload_cleanup reaps it later.
     orphan_key = ref.key if ref.key != content.object_key else None
+    if (
+        orphan_key is not None
+        and storage is not None
+        and not registered_bytes_present(storage, content)
+    ):
+        # The registry row names an object that is gone: keep the copy this
+        # request transferred and move the row onto it, instead of deleting the
+        # only remaining bytes and leaving the asset pointing at nothing.
+        content = repoint_content_object(
+            conn,
+            content=content,
+            object_key=ref.key,
+            storage_uri=probed.storage_uri,
+            content_type=prepared.content_type,
+        )
+        deduplicated = False
+        orphan_key = None
     metadata["content_deduplicated"] = deduplicated
     if probed.compatible_asset_id is not None:
         if (

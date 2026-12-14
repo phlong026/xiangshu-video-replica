@@ -1394,22 +1394,27 @@ def test_multi_person_resume_rechecks_legacy_quality_without_bystander_evidence(
 
 
 @pytest.mark.parametrize(
-    ("overrides", "issue_code"),
+    "overrides",
     [
-        ({"natural_human_appearance_score": 0.4}, "HUMAN_APPEARANCE_UNNATURAL"),
-        ({"plastic_skin_detected": True}, "PLASTIC_SKIN_DETECTED"),
-        ({"beautification_detected": True}, "BEAUTIFICATION_DETECTED"),
+        {"natural_human_appearance_score": 0.4},
+        {"plastic_skin_detected": True},
+        {"beautification_detected": True},
     ],
 )
-def test_character_sheet_quality_rejects_artificial_human_appearance(overrides, issue_code):
+def test_character_sheet_quality_treats_artificial_appearance_as_observation(overrides):
+    """2026-12-10 热修：自然外观/肤质/美化降为观察项，不再拦截付费出图。"""
     from app.first_frames import evaluate_scene_contact_sheet_quality
 
     quality = evaluate_scene_contact_sheet_quality(
         _scene_contact_sheet_inspection(**overrides), attempt=1
     )
 
-    assert quality.passed is False
-    assert issue_code in quality.issue_codes
+    assert quality.passed is True
+    assert quality.issue_codes == []
+    # 观察字段保留在 inspection 里，管理端排查口径不变。
+    assert quality.inspection.natural_human_appearance_score == overrides.get(
+        "natural_human_appearance_score", 0.95
+    )
 
 
 def test_character_sheet_inspection_attaches_real_quality_without_regeneration():
@@ -1460,17 +1465,13 @@ def test_character_sheet_inspection_rejects_identity_drift_without_regeneration(
             {"identity_consistency_score": 0.95, "panel_identity_scores": [0.95] * 4 + [0.4]},
             "IDENTITY_INCONSISTENT",
         ),
-        ({"layout_valid": False}, "VIEW_LAYOUT_INVALID"),
-        ({"front_closeup_is_frontal": False}, "FRONT_CLOSEUP_VIEW_INVALID"),
-        (
-            {"three_quarter_closeup_matches_left_45": False},
-            "THREE_QUARTER_CLOSEUP_VIEW_INVALID",
-        ),
+        ({"identity_consistency_score": 0.5}, "IDENTITY_INCONSISTENT"),
     ],
 )
-def test_character_sheet_quality_uses_worst_panel_and_required_view_angles(
+def test_character_sheet_quality_identity_gate_total_score_and_panel_floor(
     inspection_update, issue_code
 ):
+    """总分制为主 + 逐格硬底线：总分掉线或某格明显换脸都拦；轻微逐格波动放行。"""
     from app.first_frames import evaluate_scene_contact_sheet_quality
 
     inspection = _scene_contact_sheet_inspection().model_copy(update=inspection_update)
@@ -1479,6 +1480,31 @@ def test_character_sheet_quality_uses_worst_panel_and_required_view_angles(
 
     assert quality.passed is False
     assert issue_code in quality.issue_codes
+
+
+@pytest.mark.parametrize(
+    "inspection_update",
+    [
+        # 单格轻微漂移（介于硬底线 0.62 与总分阈值 0.78 之间）不再一票否决。
+        {"identity_consistency_score": 0.9, "panel_identity_scores": [0.9] * 4 + [0.7]},
+        {"layout_valid": False},
+        {"front_closeup_is_frontal": False},
+        {"three_quarter_closeup_matches_left_45": False},
+        {"text_detected": True},
+    ],
+)
+def test_character_sheet_quality_demotes_layout_text_and_mild_drift_to_observations(
+    inspection_update,
+):
+    """2026-12-10 热修：版式三判/文字检测降为观察项，由裁剪层名义几何兜底。"""
+    from app.first_frames import evaluate_scene_contact_sheet_quality
+
+    inspection = _scene_contact_sheet_inspection().model_copy(update=inspection_update)
+
+    quality = evaluate_scene_contact_sheet_quality(inspection, attempt=1)
+
+    assert quality.passed is True
+    assert quality.issue_codes == []
 
 
 def test_character_sheet_quality_allows_independent_passing_scores_with_rounding():

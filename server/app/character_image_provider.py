@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from typing import cast
 
@@ -22,7 +23,11 @@ from app.character_image_generation import (
     CharacterImageRequest,
     CharacterImageResult,
 )
-from app.character_prompt_contract import CHARACTER_IDENTITY_LOCK, CHARACTER_NATURAL_PHOTO
+from app.character_prompt_contract import (
+    CHARACTER_IDENTITY_LOCK,
+    CHARACTER_NATURAL_PHOTO,
+    h3_view_prompt,
+)
 from app.db_portable import BusinessConnection
 from app.first_frames import (
     APILIO_DEFAULT_BASE_URL,
@@ -30,13 +35,32 @@ from app.first_frames import (
     FIRST_FRAME_MODELS,
     ApilioImageProvider,
     FirstFrameModel,
+    GeneratedImage,
     ImageInput,
     ImageProviderFailed,
     RetryableImageProviderFailed,
 )
+from app.generation import H3ProviderFailed
+from app.metaso_image import (
+    H3_IMAGE_CONTACT_SHEET_SIZE,
+    H3_IMAGE_VIEW_SIZE,
+    MetasoH3ImageClient,
+    h3_image_size_for_aspect,
+    metaso_h3_image_client_from_settings,
+)
 from app.settings import SettingsRepository, SettingsUnavailableError
 
+logger = logging.getLogger(__name__)
+
 APILIO_CHARACTER_PROVIDER = "apilio"
+METASO_H3_IMAGE_PROVIDER = "metaso_h3_image"
+
+# 2026-12-10 用户对比 5 模型出图后选定：主 gpt-image-2.6-sunburst、备
+# gpt-image-2.5-sunburst。两者同走 Apilio 网关的 aspect_ratio 协议分支，
+# 主模型调用失败（网关拒绝/限流/无效结果）时整体换备用重出一次。
+SUNBURST_PRIMARY_MODEL = "gpt-image-2.6-sunburst"
+SUNBURST_FALLBACK_MODEL = "gpt-image-2.5-sunburst"
+SUNBURST_MODEL_SEQUENCE = (SUNBURST_PRIMARY_MODEL, SUNBURST_FALLBACK_MODEL)
 
 # 单视角竖版 2:3。取 1024x1536：宽高都能被 16 整除、总像素落在网关非实验
 # 档位内（见 first_frames.FIRST_FRAME_IMAGE_SIZES 注释里的硬约束），且与假
@@ -99,33 +123,16 @@ class ApilioCharacterImageProvider:
                 "character image model is not supported",
                 retriable=False,
             )
-        # 白名单校验后把 str 收敛回协议字面量类型，供 edit 的类型签名使用。
-        typed_model = cast(FirstFrameModel, model)
-        aspect_ratio, size_override = apilio_character_model_parameters(typed_model)
-        try:
-            generated = self.client.edit(
-                model=typed_model,
-                prompt=build_character_view_prompt(request),
-                source_image=character_source_image(request.source_content),
-                character_reference_images=[],
-                output_count=1,
-                aspect_ratio=aspect_ratio,
-                size_override=size_override,
-            )
-        except RetryableImageProviderFailed as exc:
-            raise CharacterImageProviderFailed(
-                "CHARACTER_PROVIDER_UNAVAILABLE",
-                "character image provider request failed",
-                retriable=True,
-                http_status=provider_http_status(str(exc)),
-            ) from exc
-        except ImageProviderFailed as exc:
-            raise CharacterImageProviderFailed(
-                "CHARACTER_PROVIDER_FAILED",
-                "character image provider rejected the request",
-                retriable=False,
-                http_status=provider_http_status(str(exc)),
-            ) from exc
+        # 出图模型与任务记录的 model 解耦：2026-12-10 用户对比选定主
+        # gpt-image-2.6-sunburst、备 gpt-image-2.5-sunburst；任务记录保留原
+        # model 字段作为尺寸/归档语义（见 apilio_character_model_parameters）。
+        aspect_ratio, size_override = apilio_character_model_parameters(SUNBURST_PRIMARY_MODEL)
+        generated = self._edit_with_fallback(
+            prompt=build_character_view_prompt(request),
+            source_image=character_source_image(request.source_content),
+            aspect_ratio=aspect_ratio,
+            size_override=size_override,
+        )
         if not generated:
             raise CharacterImageProviderFailed(
                 "CHARACTER_PROVIDER_INVALID_RESPONSE",
@@ -148,18 +155,220 @@ class ApilioCharacterImageProvider:
             cost_amount=0.0,
         )
 
+    def _edit_with_fallback(
+        self,
+        *,
+        prompt: str,
+        source_image: ImageInput,
+        aspect_ratio: str | None,
+        size_override: str | None,
+    ) -> list[GeneratedImage]:
+        """按用户选定的主备模型出图：主 gpt-image-2.6-sunburst，失败换 2.5。
+
+        两个模型共用同一 Apilio 网关与鉴权，主模型被网关明确拒绝（含 429 未
+        受理）或返回无效结果时，备用模型是一次全新的等价调用，不产生重复计费；
+        两个都失败时抛出**备用模型**的错误——它是最新的失败证据。
+        """
+        last_error: ImageProviderFailed | None = None
+        for index, model in enumerate(SUNBURST_MODEL_SEQUENCE):
+            if index > 0:
+                # 主模型失败后换备用：记录一次降级事实供外呼日志追溯。
+                logger.warning(
+                    "Apilio character model %s failed (%s); falling back to %s",
+                    SUNBURST_PRIMARY_MODEL,
+                    type(last_error).__name__ if last_error else "?",
+                    model,
+                )
+            try:
+                return self.client.edit(
+                    model=cast(FirstFrameModel, model),
+                    prompt=prompt,
+                    source_image=source_image,
+                    character_reference_images=[],
+                    output_count=1,
+                    aspect_ratio=aspect_ratio,
+                    size_override=size_override,
+                )
+            except (RetryableImageProviderFailed, ImageProviderFailed) as exc:
+                last_error = exc
+        assert last_error is not None
+        raise CharacterImageProviderFailed(
+            "CHARACTER_PROVIDER_FAILED"
+            if not isinstance(last_error, RetryableImageProviderFailed)
+            else "CHARACTER_PROVIDER_UNAVAILABLE",
+            "character image provider rejected the request",
+            retriable=isinstance(last_error, RetryableImageProviderFailed),
+            http_status=provider_http_status(str(last_error)),
+        ) from last_error
+
 
 def apilio_character_model_parameters(model: str) -> tuple[str | None, str | None]:
     """把版本上的模型名映射成 Apilio 编辑请求的尺寸参数。
 
-    两个模型的尺寸入口不同（见 build_apilio_edit_multipart）：gpt-image-2 只认
+    尺寸入口分两族（见 build_apilio_edit_multipart）：gpt-image-2 只认
     ``size``（且白名单里没有 2:3 档位，所以 aspect_ratio 必须留空由 size 兑现，
-    否则会在拼装阶段被拒）；nano-banana-pro-2k 走 ``aspect_ratio``，size_override
-    会被忽略。
+    否则会在拼装阶段被拒）；nano-banana-pro-2k 与 sunburst 系列走
+    ``aspect_ratio``，size_override 会被忽略——sunburst 的参数族与
+    2026-12-10 的五模型对比出图一致。
     """
-    if model == "nano-banana-pro-2k":
+    if model in ("nano-banana-pro-2k", SUNBURST_PRIMARY_MODEL, SUNBURST_FALLBACK_MODEL):
         return CHARACTER_VIEW_ASPECT_RATIO, None
     return None, CHARACTER_VIEW_PIXEL_SIZE
+
+
+class ApilioSunburstSheetProvider:
+    """拼合五视图（contact sheet）的出图通道：Apilio 网关 + sunburst 主备。
+
+    实现与 :class:`ApilioImageProvider` 相同的 ``edit`` 协议（含 model 形参），
+    但 model 形参仅保留调用兼容——实际出图固定主 gpt-image-2.6-sunburst、
+    备 gpt-image-2.5-sunburst。
+    """
+
+    provider_name = APILIO_CHARACTER_PROVIDER
+
+    def __init__(self, *, client: ApilioImageProvider) -> None:
+        self.client = client
+
+    def edit(
+        self,
+        *,
+        model: FirstFrameModel,
+        prompt: str,
+        source_image: ImageInput,
+        character_reference_images: list[ImageInput],
+        output_count: int,
+        aspect_ratio: str | None = None,
+        size_override: str | None = None,
+    ) -> list[GeneratedImage]:
+        del model, size_override  # sunburst 走 aspect_ratio 协议（16:9，与对比出图一致）。
+        if output_count != 1:
+            raise ImageProviderFailed("Apilio sunburst provider supports output_count=1 only")
+        last_error: ImageProviderFailed | None = None
+        for model_name in SUNBURST_MODEL_SEQUENCE:
+            try:
+                return self.client.edit(
+                    model=cast(FirstFrameModel, model_name),
+                    prompt=prompt,
+                    source_image=source_image,
+                    character_reference_images=character_reference_images,
+                    output_count=output_count,
+                    aspect_ratio=aspect_ratio or "16:9",
+                )
+            except (RetryableImageProviderFailed, ImageProviderFailed) as exc:
+                last_error = exc
+                logger.warning(
+                    "Apilio sheet model %s failed (%s); trying fallback",
+                    model_name,
+                    exc,
+                )
+        assert last_error is not None
+        raise last_error
+
+
+class MetasoH3ImageCharacterProvider:
+    """H3-Image 生图主路径：同一实现同时覆盖拼合五视图（edit）与单视角。
+
+    ``edit`` 与 ``generate_view`` 的 model 参数沿用任务/版本上记录的
+    gpt-image-2 / nano-banana-pro-2k，仅作为尺寸语义来源；实际出图统一是
+    MiniMax-H3-Image（供应商只有一个生图模型），provider_task_id 以
+    ``h3img-`` 前缀区分，管理端据此识别真实通道。
+    """
+
+    provider_name = METASO_H3_IMAGE_PROVIDER
+
+    def __init__(self, *, client: MetasoH3ImageClient) -> None:
+        self.client = client
+
+    def edit(
+        self,
+        *,
+        model: FirstFrameModel,
+        prompt: str,
+        source_image: ImageInput,
+        character_reference_images: list[ImageInput],
+        output_count: int,
+        aspect_ratio: str | None = None,
+        size_override: str | None = None,
+    ) -> list[GeneratedImage]:
+        del model  # H3 只有一个生图模型；请求模型名仅保留在任务记录里。
+        if output_count != 1:
+            raise CharacterImageProviderFailed(
+                "CHARACTER_PROVIDER_INVALID_RESPONSE",
+                "character image provider supports output_count=1 only",
+                retriable=False,
+            )
+        size = h3_image_size_for_aspect(aspect_ratio, size_override) or H3_IMAGE_CONTACT_SHEET_SIZE
+        content = self._generate_png(
+            prompt=prompt,
+            source_image=source_image,
+            reference_images=character_reference_images,
+            size=size,
+        )
+        return [GeneratedImage(content=content, content_type="image/png")]
+
+    def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+        # 白名单校验保持与 Apilio 通道一致：未知模型名在付费前明确失败。
+        if str(request.model or "").strip() not in FIRST_FRAME_MODELS:
+            raise CharacterImageProviderFailed(
+                "CHARACTER_PROVIDER_MODEL_UNSUPPORTED",
+                "character image model is not supported",
+                retriable=False,
+            )
+        content = self._generate_png(
+            prompt=h3_view_prompt(
+                view_instruction=CHARACTER_VIEW_PROMPT_FRAGMENTS[request.view_type],
+                persona_lines=character_persona_prompt_lines(request.persona_snapshot),
+            ),
+            source_image=character_source_image(request.source_content),
+            reference_images=[],
+            size=H3_IMAGE_VIEW_SIZE,
+        )
+        return CharacterImageResult(
+            content=content,
+            content_type="image/png",
+            provider_task_id=f"h3img-{hashlib.sha256(content).hexdigest()[:24]}",
+            cost_amount=0.0,
+        )
+
+    def _generate_png(
+        self,
+        *,
+        prompt: str,
+        source_image: ImageInput,
+        reference_images: list[ImageInput],
+        size: str,
+    ) -> bytes:
+        images = [source_image, *reference_images][:3]
+        try:
+            return self.client.generate(
+                prompt=prompt,
+                images=images,
+                size=size,
+                output_format="png",
+            )
+        except H3ProviderFailed as exc:
+            raise CharacterImageProviderFailed(
+                "CHARACTER_PROVIDER_FAILED",
+                "character image provider rejected the request",
+                retriable=bool(getattr(exc, "http_status", None) == 429),
+                http_status=getattr(exc, "http_status", None),
+            ) from exc
+
+
+def load_metaso_h3_image_character_provider(
+    conn: BusinessConnection,
+) -> MetasoH3ImageCharacterProvider | None:
+    """读取 H3 生图密钥构造 Provider；密钥与 H3 视频共用账号池/单 key 配置。
+
+    取不到密钥时返回 None，由装配层回退 Apilio；本函数不做 HTTP 语义。
+    """
+    try:
+        client = metaso_h3_image_client_from_settings(conn)
+    except Exception:
+        return None
+    if client is None:
+        return None
+    return MetasoH3ImageCharacterProvider(client=client)
 
 
 def character_source_image(content: bytes) -> ImageInput:

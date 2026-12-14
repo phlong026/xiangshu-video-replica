@@ -114,7 +114,12 @@ FAILURE_RUNBOOK: dict[str, str] = {
         "请重新生成；持续出现时对照调用记录里的原始响应排查。"
     ),
     "IMAGE_TASK_STORAGE_UNAVAILABLE": (
-        "图片已生成但保存到素材库失败。检查对象存储配置与网络后重新生成。"
+        "素材库读写失败（读取原图，或图片生成后保存）。未扣费的直接重新生成；"
+        "持续出现时检查对象存储配置与网络。"
+    ),
+    "IMAGE_TASK_SOURCE_MISSING": (
+        "生成要用的原图在素材库里已丢失（未扣费），重试无用。请客户重新创建该人物或重新上传素材；"
+        "需要找回原图时由技术核对素材存储。"
     ),
     "IMAGE_TASK_SUBMISSION_UNCERTAIN": (
         "图像任务提交结果未确认，已停止自动重试。先在生成记录里「重新核对」，确认服务商是否受理，"
@@ -292,6 +297,7 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "IMAGE_TASK_FAILED": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_PROVIDER_FAILED": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_STORAGE_UNAVAILABLE": ("DEFECT", "ENGINEERING"),
+    "IMAGE_TASK_SOURCE_MISSING": ("CUSTOMER_ASSET", "SUPPORT"),
     "IMAGE_TASK_SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_SUBMISSION_EXPIRED": ("PROVIDER_FAULT", "SUPPORT"),
     "CHARACTER_PROVIDER_TIMEOUT": ("PROVIDER_BUSY", "OPS"),

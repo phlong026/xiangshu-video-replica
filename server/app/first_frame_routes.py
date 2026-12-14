@@ -180,6 +180,26 @@ def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
     )
 
 
+def get_character_sheet_image_provider(conn: BusinessReadConn) -> ImageProvider:
+    """人物五视图/场景造型专用注入：Apilio sunburst 主备（2026-12-10 用户选定）。
+
+    主 gpt-image-2.6-sunburst、备 gpt-image-2.5-sunburst；Apilio 配置缺失时
+    回退 ``get_image_provider``（原 gpt-image-2 通道）。H3-Image 生图代码保留
+    （app/metaso_image.py 与对应 Provider 类），但从默认装配中移除，需要时
+    可重新接入。首帧管线不受影响。
+    """
+    # 延迟导入：character_image_provider 顶层引用本模块的类型，避免成环。
+    from app.character_image_provider import (
+        ApilioSunburstSheetProvider,
+        load_apilio_character_provider,
+    )
+
+    apilio_character = load_apilio_character_provider(conn)
+    if apilio_character is not None:
+        return ApilioSunburstSheetProvider(client=apilio_character.client)
+    return get_image_provider(conn)
+
+
 def get_first_frame_quality_inspector(conn: BusinessReadConn) -> FirstFrameQualityInspector:
     if os.environ.get("VIDEO_REPLICA_FAKE_FIRST_FRAME_QUALITY_INSPECTOR") == "1":
         if is_customer_production():

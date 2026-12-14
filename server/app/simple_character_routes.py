@@ -36,7 +36,7 @@ from app.character_identity import (
 from app.character_identity_routes import get_character_storage
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessRow
-from app.first_frame_routes import get_image_provider
+from app.first_frame_routes import get_character_sheet_image_provider
 from app.first_frames import FirstFrameModel, ImageProvider
 from app.image_tasks import (
     enqueue_character_sheet_task,
@@ -77,7 +77,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/simple-characters", tags=["simple characters"])
 
-InjectedImageProvider = Annotated[ImageProvider, Depends(get_image_provider)]
+InjectedImageProvider = Annotated[ImageProvider, Depends(get_character_sheet_image_provider)]
 
 
 def _best_effort_delete_task_input(storage: StorageAdapter, storage_uri: str) -> None:
