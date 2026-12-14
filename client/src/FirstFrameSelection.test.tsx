@@ -762,6 +762,27 @@ describe("FirstFrameSelection", () => {
     },
   );
 
+  it("开场分镜尚未确定时可查看已有候选，但不能再付费生成", async () => {
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+        generationBlockedReason="请先保存分镜。"
+      />,
+    );
+    expect(await screen.findByAltText("首帧候选 1")).toBeInTheDocument();
+    const generate = await screen.findByRole("button", {
+      name: "重新生成候选",
+    });
+    expect(generate).toBeDisabled();
+    expect(screen.getByText("请先保存分镜。")).toBeVisible();
+    fireEvent.click(generate);
+    expect(generateFirstFrames).not.toHaveBeenCalled();
+  });
+
   it("人工修正分镜版本随新首帧排队请求传递", async () => {
     render(
       <FirstFrameSelection

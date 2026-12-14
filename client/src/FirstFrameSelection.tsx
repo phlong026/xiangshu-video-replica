@@ -37,6 +37,7 @@ export function FirstFrameSelection({
   readOnly = false,
   referenceSelection,
   shotCardVersionId,
+  generationBlockedReason,
   simplified = false,
   sourceFrameSelectionId,
 }: {
@@ -49,6 +50,7 @@ export function FirstFrameSelection({
   readOnly?: boolean;
   referenceSelection: CharacterReferenceSelection | null;
   shotCardVersionId?: string;
+  generationBlockedReason?: string;
   // 详情页简化模式：模型固定 gpt-image-2（Nano 仅保留为后端备选）、
   // 隐藏编辑提示词，生成参数全部走内置默认值。
   simplified?: boolean;
@@ -146,6 +148,7 @@ export function FirstFrameSelection({
   // 预览可能早于在途任务查询返回。先核实原任务，再放开新一笔生成。
   const taskReadKey = `${inputContext}\0${taskReadAttempt}`;
   const canGenerate =
+    !generationBlockedReason &&
     taskRead?.key === taskReadKey &&
     !taskRead.failed &&
     !candidateReadFailed &&
@@ -956,6 +959,9 @@ export function FirstFrameSelection({
           <p className="status-note">正在读取首帧候选</p>
         ) : null}
         {taskNotice}
+        {generationBlockedReason && (
+          <p className="status-note">{generationBlockedReason}</p>
+        )}
         {showStatus && status ? (
           <p className="setup-success">{status}</p>
         ) : null}
@@ -1053,6 +1059,9 @@ export function FirstFrameSelection({
       {progressBlock}
       {contextLoading ? <p className="status-note">正在读取首帧候选</p> : null}
       {taskNotice}
+      {generationBlockedReason && (
+        <p className="status-note">{generationBlockedReason}</p>
+      )}
       {showStatus && status ? <p className="setup-success">{status}</p> : null}
       {!contextLoading && materialReady && payload ? (
         <>

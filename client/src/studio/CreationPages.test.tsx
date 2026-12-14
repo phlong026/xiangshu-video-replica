@@ -142,6 +142,7 @@ vi.mock("../FirstFrameSelection", () => ({
   FirstFrameSelection: (props: {
     onSelectionChange?: (s: unknown) => void;
     shotCardVersionId?: string;
+    generationBlockedReason?: string;
     referenceSelection?: { id: string } | null;
     readOnly?: boolean;
   }) => (
@@ -151,6 +152,7 @@ vi.mock("../FirstFrameSelection", () => ({
       ) : null}
       <button
         data-shot-card={props.shotCardVersionId}
+        data-blocked={props.generationBlockedReason}
         data-read-only={String(Boolean(props.readOnly))}
         type="button"
         onClick={() =>
@@ -4672,6 +4674,26 @@ describe("视频复刻（模块①）", () => {
     );
   });
 
+  it("原项目分镜未读取完时只阻止开场新生成，读取失败仍可查看候选", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess();
+    let rejectRead!: (error: Error) => void;
+    replicaApi.getLatestProjectShotCards.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectRead = reject;
+      }),
+    );
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    fireEvent.click(await screen.findByText("stub-确认源画面"));
+    const candidate = screen.getByText("stub-确认置换首帧");
+    expect(candidate).toHaveAttribute("data-blocked");
+    await act(async () => rejectRead(new Error("分镜读取失败")));
+    expect(candidate).toHaveAttribute("data-blocked");
+    fireEvent.click(screen.getByText("stub-切换源画面"));
+    expect(candidate).not.toHaveAttribute("data-blocked");
+  });
+
   it("未选择新场景形象时可查看已有候选，人工保存分镜仅绑定开场画面", async () => {
     const value = replicaStudio();
     mockAnalysisSuccess();
@@ -4689,13 +4711,17 @@ describe("视频复刻（模块①）", () => {
     fireEvent.click(screen.getByText("stub-确认源画面"));
     const candidate = screen.getByText("stub-确认置换首帧");
     expect(candidate).not.toHaveAttribute("data-shot-card");
+    expect(candidate).not.toHaveAttribute("data-blocked");
     fireEvent.change(screen.getByLabelText("s1 动作"), {
       target: { value: "庭院里的人物向前走" },
     });
+    expect(candidate).toHaveAttribute("data-blocked");
     fireEvent.click(screen.getByRole("button", { name: "保存为自定义" }));
+    expect(candidate).toHaveAttribute("data-blocked");
     await waitFor(() =>
       expect(candidate).toHaveAttribute("data-shot-card", "scv-manual"),
     );
+    expect(candidate).not.toHaveAttribute("data-blocked");
     fireEvent.click(screen.getByText("stub-切换源画面"));
     expect(candidate).not.toHaveAttribute("data-shot-card");
     expect(value.patchDraft).toHaveBeenCalledWith(

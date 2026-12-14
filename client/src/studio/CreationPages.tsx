@@ -3157,6 +3157,24 @@ export function ReplicaPage() {
           ? "分镜有未保存修改，请先点击“保存为自定义”。"
           : "尚无有效分镜版本，请先完成视频拆解。"),
   };
+  const manualOpening = shotTableContext.manually_reviewed === true;
+  const savedOpening =
+    manualOpening &&
+    analysisVersionId &&
+    shotTableContext.source_analysis_version_id === analysisVersionId &&
+    shotCardVersionId &&
+    shots[0]
+      ? { versionId: shotCardVersionId, shot: shots[0] }
+      : undefined;
+  // 版本缺省会让服务端按原始拆解出图，人工开场尚未确定时只暂停新生成。
+  const openingBlockedReason =
+    restoreBusy || analysisBusy
+      ? "正在读取分镜，请稍后再生成开场首帧。"
+      : savingShots || shotsDirty || shotSaveError
+        ? shotSaveCheck.reason
+        : (restoreError && !hasShots) || (manualOpening && !savedOpening)
+          ? "暂时无法确认开场分镜，请先重新读取分镜。"
+          : undefined;
   const workflowChecks: ReplicaPreflightCheck[] = [
     {
       id: "workflow-source",
@@ -3661,20 +3679,8 @@ export function ReplicaPage() {
             <ReplicaFirstFrameSection
               project={project}
               ratio={firstFramePreviewRatio}
-              savedOpening={
-                shotTableContext.manually_reviewed === true &&
-                shotTableContext.source_analysis_version_id ===
-                  analysisVersionId &&
-                shotCardVersionId &&
-                shots[0] &&
-                !shotsDirty &&
-                !savingShots &&
-                !shotSaveError &&
-                !restoreBusy &&
-                !analysisBusy
-                  ? { versionId: shotCardVersionId, shot: shots[0] }
-                  : undefined
-              }
+              savedOpening={openingBlockedReason ? undefined : savedOpening}
+              openingBlockedReason={openingBlockedReason}
               videoDurationSeconds={referenceVideoDuration || null}
             />
           ) : (
@@ -3933,10 +3939,12 @@ function ReplicaFirstFrameSection({
   project,
   ratio,
   savedOpening,
+  openingBlockedReason,
   videoDurationSeconds,
 }: {
   project: Project;
   savedOpening?: { versionId: string; shot: ShotCard };
+  openingBlockedReason?: string;
   /** 首帧素材宽高比，供媒体行推算左栏宽度；未知时为 9:16。 */
   ratio: number;
   videoDurationSeconds: number | null;
@@ -4037,11 +4045,11 @@ function ReplicaFirstFrameSection({
   const sourceFrameSelectionId = sourceFrameSelection?.id ?? "";
   const timestamp = sourceFrameTimestamp(sourceFrameSelection);
   // 手动选择的后段帧仍使用开场衔接，不能套用第一镜头的人物描述。
+  const isOpening =
+    timestamp !== undefined && timestamp >= 0 && timestamp <= 0.25;
   const openingVersionId =
     savedOpening &&
-    timestamp !== undefined &&
-    timestamp >= 0 &&
-    timestamp <= 0.25 &&
+    isOpening &&
     timestamp >= savedOpening.shot.start_time &&
     timestamp < savedOpening.shot.end_time
       ? savedOpening.versionId
@@ -4416,6 +4424,9 @@ function ReplicaFirstFrameSection({
                   readOnly={readOnly}
                   referenceSelection={referenceSelection}
                   shotCardVersionId={openingVersionId}
+                  generationBlockedReason={
+                    isOpening ? openingBlockedReason : undefined
+                  }
                   simplified
                   sourceFrameSelectionId={sourceFrameSelection.id}
                 />
