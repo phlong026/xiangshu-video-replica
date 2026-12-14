@@ -154,6 +154,10 @@ FIRST_FRAME_NO_TEXT_CONSTRAINT = (
     "最终采用的人物衣物、随身物品和最终场景本身的文字与 Logo 保持原样，"
     "不得抹除或改写。"
 )
+_VISIBLE_PERSON_COUNT_RULE = (
+    "person_count 只统计该图中不同的实际可见真人，包括局部露出的人。"
+    "同一个人的镜面反射不重复计数，海报、屏幕和照片中的人物不计数。"
+)
 
 FirstFrameModel = Literal["gpt-image-2", "nano-banana-pro-2k"]
 
@@ -396,6 +400,7 @@ class FirstFrameQualityInspector(Protocol):
         expected_outfit: str,
         expected_person_count: int,
         expected_subject: str,
+        reference_roles: list[str] | None = None,
     ) -> FirstFrameCandidateInspection: ...
 
     def inspect_scene_contact_sheet(
@@ -463,6 +468,7 @@ class FakeFirstFrameQualityInspector:
         expected_outfit: str,
         expected_person_count: int,
         expected_subject: str,
+        reference_roles: list[str] | None = None,
     ) -> FirstFrameCandidateInspection:
         if (
             not source_image.content
@@ -964,8 +970,8 @@ class ApilioFirstFrameQualityInspector:
                 "type": "text",
                 "text": (
                     "这是准备进行人物重构的原视频源画面。只返回 JSON 对象，字段必须严格为："
-                    "person_count（整数）、notes（中文短句数组）。统计画面中不同的真实人物，"
-                    "包括局部露出的人；同一个人的镜面反射不重复计数，海报、屏幕和照片中的人物不计数。"
+                    "person_count（整数）、notes（中文短句数组）。"
+                    f"{_VISIBLE_PERSON_COUNT_RULE}"
                 ),
             },
             _chat_image_item(source_image.content, source_image.content_type),
@@ -989,6 +995,7 @@ class ApilioFirstFrameQualityInspector:
         expected_outfit: str,
         expected_person_count: int,
         expected_subject: str,
+        reference_roles: list[str] | None = None,
     ) -> FirstFrameCandidateInspection:
         _validate_quality_images(
             (
@@ -1014,9 +1021,14 @@ class ApilioFirstFrameQualityInspector:
                     "只换脸或只覆盖头部必须低分。identity_match_score 以角色参考图为准；"
                     "姿态、构图、"
                     "场景以源画面为准。"
-                    f"源画面已确认人数为 {expected_person_count}，目标主体是“{expected_subject}”。"
+                    f"源画面中“{expected_subject}”这段描述只用于定位待替换的人。"
+                    "原人物的长相与衣着不能作为目标身份或服装的依据。"
+                    f"源画面已确认人数为 {expected_person_count}，请独立统计生成候选图中的人数。"
+                    f"{_VISIBLE_PERSON_COUNT_RULE}"
                     "other_people_preserved 只在候选图保留了其余人物的身份、"
                     "服装、数量、位置、动作和遮挡关系时为 true。"
+                    "text_detected 只标记残留或新增的叠加字幕、标题、贴纸、水印等后期覆盖层。"
+                    "原有工装、随身物品的标识和场景招牌等实物文字不计入 text_detected。"
                     "候选服装要求为："
                     f"{expected_outfit}"
                 ),
@@ -1024,10 +1036,18 @@ class ApilioFirstFrameQualityInspector:
             {"type": "text", "text": "原视频源画面："},
             _chat_image_item(source_image.content, source_image.content_type),
         ]
+        labels = {
+            "contact_sheet": "五视图参考板，核对同一人的多角度外观和身材比例",
+            "source_photo": "角色原始照片，面部特征以此图为准",
+            "scene_image": "选定的场景形象，核对人物身份和服装造型",
+        }
         for index, reference in enumerate(character_reference_images, start=1):
+            label = f"角色身份参考图 {index}"
+            if reference_roles and len(reference_roles) == len(character_reference_images):
+                label = labels.get(reference_roles[index - 1], label)
             content.extend(
                 [
-                    {"type": "text", "text": f"角色身份参考图 {index}："},
+                    {"type": "text", "text": f"{label}："},
                     _chat_image_item(reference.content, reference.content_type),
                 ]
             )
@@ -1117,7 +1137,8 @@ class ApilioFirstFrameQualityInspector:
                     "unobstructed_score、pose_suitability_score、motion_blur_detected、notes。"
                     "四项分数均为0到1。优先选择人物完整、脸部清晰、无遮挡、姿态自然、"
                     "没有运动模糊并且适合进行整个人物重构的画面。"
-                    "海报、屏幕和照片中的人物不计入 person_count。"
+                    "逐张独立统计人数，不得跨帧合并，也不要根据相邻画面补人数。"
+                    f"{_VISIBLE_PERSON_COUNT_RULE}"
                 ),
             }
         ]
@@ -1827,19 +1848,19 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
         "PERSON_COUNT_INVALID": "保持源画面的人数，不得新增、复制或删除人物。",
         "IDENTITY_MISMATCH": "人物身份必须严格遵循角色参考图，修正脸型、五官和发型漂移。",
         "FULL_PERSON_RECONSTRUCTION_INCOMPLETE": (
-            "重新生成所有可见人物区域，确保头、颈、身体、服装、手脚属于同一人物。"
+            "只重构目标人物的全部可见区域，确保头、颈、身体、服装、手脚属于同一人物。"
         ),
         "OUTFIT_MISMATCH": "服装必须完整符合项目场景造型，不得保留原人物服装。",
         "POSE_CHANGED": "严格恢复源画面人物姿态和动作。",
         "FRAMING_CHANGED": "严格恢复源画面构图、人物位置和画面比例。",
         "SCENE_CHANGED": "严格恢复源画面场景、道具、光线和色调。",
         "ANATOMY_INVALID": "修正手指、四肢、颈部和身体连接，保证真实人体结构。",
-        "HEAD_ONLY_REPLACEMENT": "禁止局部换脸或只覆盖头部，必须完整重构所有可见人物区域。",
+        "HEAD_ONLY_REPLACEMENT": "禁止只换脸或只覆盖头部，必须完整重构目标人物的可见区域。",
         "ORIGINAL_BODY_RETAINED": "不得保留原视频人物的身体、肤色或服装。",
         "OTHER_PEOPLE_CHANGED": (
             "只替换目标主体，其他人的身份、服装、位置、动作和遮挡关系保持不变。"
         ),
-        "TEXT_DETECTED": "移除所有文字、水印、Logo、数字和符号。",
+        "TEXT_DETECTED": "清除叠加字幕、标题、贴纸和水印，保留工装、物品和场景招牌原有文字。",
     }
     unique_codes = list(dict.fromkeys(issue_codes))
     corrections = "\n".join(f"- {guidance[code]}" for code in unique_codes if code in guidance)
@@ -2113,6 +2134,7 @@ def perform_first_frame_generation(
             return candidates
         expected_person_count = cast(int, raw_expected_person_count)
         expected_subject = getattr(work.project_appearance, "subject", "主讲人物")
+        character_inputs = getattr(work, "character_inputs", None)
         for index, candidate in enumerate(candidates):
             quality = candidate.quality
             legacy_multi_person_quality = (
@@ -2130,6 +2152,7 @@ def perform_first_frame_generation(
                     expected_outfit=work.project_appearance.outfit_description,
                     expected_person_count=expected_person_count,
                     expected_subject=expected_subject,
+                    reference_roles=getattr(character_inputs, "reference_asset_roles", None),
                 )
                 quality = evaluate_first_frame_candidate_quality(
                     inspection,
@@ -3013,6 +3036,30 @@ def asset_snapshot(asset: BusinessRow | Mapping[str, object]) -> dict[str, objec
     }
 
 
+def _transient_input_read_error(exc: OSError | StorageBackendUnavailable) -> bool:
+    from qcloud_cos.cos_exception import (  # type: ignore[import-untyped]
+        CosClientError,
+        CosServiceError,
+    )
+    from requests import exceptions as request_errors
+    from urllib3.exceptions import ProtocolError, ReadTimeoutError
+
+    # 存储适配器保留原异常。客户端异常也可能是配置或解析错误，不能靠文案猜测。
+    cause = exc.__cause__ if isinstance(exc, StorageBackendUnavailable) else exc
+    if isinstance(cause, CosServiceError):
+        return cause.get_status_code() in {500, 502, 503, 504}
+    if isinstance(cause, CosClientError):
+        cause = cause.__cause__ or cause.__context__
+    # 响应头返回后，底层流也会把普通 I/O 错误包装为协议错误，只接受明确的连接中断。
+    if isinstance(cause, ProtocolError):
+        return isinstance(cause.__cause__, ConnectionError)
+    # 证书和代理配置错误也继承自 requests.ConnectionError，不能一概重试。
+    return (
+        isinstance(cause, (TimeoutError, ConnectionError, request_errors.Timeout, ReadTimeoutError))
+        or type(cause) is request_errors.ConnectionError
+    )
+
+
 def read_asset_image(storage: StorageAdapter, asset: Mapping[str, object]) -> ImageInput:
     content_type = str(asset["content_type"])
     if content_type not in FIRST_FRAME_IMAGE_CONTENT_TYPES:
@@ -3037,7 +3084,13 @@ def read_asset_image(storage: StorageAdapter, asset: Mapping[str, object]) -> Im
             else storage
         )
         require_storage_match(source_storage, reference)
-        content = source_storage.get_object(reference.key)
+        try:
+            content = source_storage.get_object(reference.key)
+        except (OSError, StorageBackendUnavailable) as exc:
+            if reference.provider != "cos" or not _transient_input_read_error(exc):
+                raise
+            logger.warning("首帧输入读取遇到临时故障，将重读同一素材一次。")
+            content = source_storage.get_object(reference.key)
     except (KeyError, OSError, StorageBackendUnavailable, ValueError) as exc:
         raise first_frame_error(
             503,
@@ -3178,6 +3231,7 @@ def normalize_prompt(
     )
     primary_subject_contract = (
         f"目标替换对象仅为源画面中承担“{appearance.subject}”角色的主要人物。"
+        "这段源人物描述只用于定位，不沿用原人物的长相、体型或衣着。"
         "如果画面中有多人，只重构这一名主要人物；"
         "其他人物的身份、服装、数量、位置、动作和遮挡关系均保持不变，"
         "不得把目标人物外观扩散到旁人。"
@@ -3223,7 +3277,7 @@ def normalize_prompt(
     else:
         appearance_contract = (
             f"项目人物造型（后台自动匹配）：场景为“{appearance.scene}”，"
-            f"人物身份为“{appearance.subject}”；服装要求：{appearance.outfit_description}\n"
+            f"目标人物身份以角色参考图为准，服装要求：{appearance.outfit_description}\n"
             "项目人物造型优先于参考图服装；人物身份特征必须稳定，但不得机械复制参考图的服装。\n"
             f"{primary_subject_contract}"
         )
@@ -3233,9 +3287,9 @@ def normalize_prompt(
         clothing_rule = "参考图中的服装只用于理解人物体型，不得直接照搬。"
     if reference_roles and "contact_sheet" in reference_roles:
         server_template = (
-            f"把原视频中的人物完整重构为角色库人物“{character_name}”，严格保留原画面一切要素。\n"
-            "第 1 张输入图是原视频源帧，是构图、机位、人物姿态、动作、场景、道具、"
-            "光线与色调的唯一模板，不得改动。\n"
+            f"只将原视频中的目标人物完整重构为角色库人物“{character_name}”。\n"
+            "第 1 张输入图约束构图、机位、人物位置、姿态、动作和遮挡关系，"
+            "保留场景、道具、光线与色调。\n"
             f"{contact_sheet_role}"
             "参考板中的白色分格线、边框与多面板布局只属于参考板本身，严禁以任何形式出现在结果图中。\n"
             "第 3 张输入图是该角色的原始照片，是面部特征最权威的依据，以它为准还原面部细节。\n"

@@ -268,6 +268,10 @@ describe("V1.4 交接合同", () => {
     const draft = {
       ...createDraft(),
       projectId: "project-a",
+      analysisTaskId: "task-project-a",
+      analysisTaskStatus: "RUNNING",
+      sourceFrameSelectionVersionId: "frame-project-a",
+      sourceFrameTimestampSeconds: 0.2,
       prompt: "A Prompt",
       promptEdited: true,
       script: {
@@ -285,6 +289,10 @@ describe("V1.4 交接合同", () => {
     expect(next.promptEdited).toBe(false);
     expect(next.script).toMatchObject({ title: "", original: "", text: "" });
     expect(next.scriptEdited).toBe(false);
+    expect(next.analysisTaskId).toBeUndefined();
+    expect(next.analysisTaskStatus).toBeUndefined();
+    expect(next.sourceFrameSelectionVersionId).toBeUndefined();
+    expect(next.sourceFrameTimestampSeconds).toBeUndefined();
   });
 
   it("项目、人物或目标图变化时使旧首帧确认与版本失效", () => {

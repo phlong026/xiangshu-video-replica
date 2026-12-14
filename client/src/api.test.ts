@@ -70,6 +70,7 @@ import {
   getMaterialCachedPreviews,
   getMaterialCacheUsage,
   getOralTask,
+  getProject,
   getScriptFromAudioTask,
   getSettings,
   hideMaterial,
@@ -3765,6 +3766,7 @@ describe("character reference and first-frame binding", () => {
       replace_scene: false,
       character_version_id: "character-version-1",
       character_reference_selection_id: "reference-selection-1",
+      shot_card_version_id: "saved-opening-1",
     });
 
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -3783,6 +3785,7 @@ describe("character reference and first-frame binding", () => {
       quantity: 1,
       character_version_id: "character-version-1",
       character_reference_selection_id: "reference-selection-1",
+      shot_card_version_id: "saved-opening-1",
     });
     expect(submitted.idempotency_key).toMatch(/^first-frame-/);
   });
@@ -4042,6 +4045,21 @@ describe("listGenerationBatches", () => {
 describe("createProject", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("按项目 ID 补读首屏外的项目，不创建副本", async () => {
+    const project = { id: "project/old", reference_asset_id: "original" };
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => project,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getProject(project.id)).resolves.toEqual(project);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toMatch(
+      /\/api\/projects\/project%2Fold$/,
+    );
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
   });
 
   it("creates a project through the authenticated API without X-Dev-User-Id (CW-015)", async () => {

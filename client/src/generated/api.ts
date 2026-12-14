@@ -12032,6 +12032,8 @@ export interface components {
       character_reference_selection_id?: string | null;
       /** Idempotency Key */
       idempotency_key: string;
+      /** Shot Card Version Id */
+      shot_card_version_id?: string | null;
     };
     /** EvidenceUpdate */
     EvidenceUpdate: {

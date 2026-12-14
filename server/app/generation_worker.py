@@ -94,6 +94,7 @@ from app.image_tasks import (
     complete_first_frame_task,
     fail_image_task,
     hold_first_frame_task_submission,
+    image_provider_failure_is_definitive,
     inspect_character_sheet_task,
     log_image_task_failure,
     perform_character_sheet_task,
@@ -2346,7 +2347,7 @@ def run_pg_worker_once(
                     conn = BusinessConnection.postgres(raw_conn)
                     # The same receipt can resume after transient polling/storage failures.
                     # Keep its original cost pending until that recovery settles.
-                    known_failure = isinstance(exc, HTTPException) and exc.status_code < 500
+                    known_failure = image_provider_failure_is_definitive(exc)
                     if not (
                         has_provider_receipt and first_frame_lease.attempt < 2 and not known_failure
                     ):

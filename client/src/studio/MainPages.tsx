@@ -44,7 +44,7 @@ import {
   uploadWorkbenchSourceVideo,
 } from "./live";
 import { createDraft, draftFromTask } from "./state";
-import { taskHasDeliverable } from "./taskResults";
+import { replicaDeliverySyncLabel, taskHasDeliverable } from "./taskResults";
 import type {
   CopyExtractionOptions,
   ReplicaSource,
@@ -122,7 +122,7 @@ const statusIcons: Record<StudioTask["status"], string> = {
 function Status({ task }: { task: StudioTask }) {
   return (
     <span className={`studio-status studio-status--${task.status}`}>
-      {statusNames[task.status]}
+      {replicaDeliverySyncLabel(task) ?? statusNames[task.status]}
       {task.progress !== undefined && task.status === "running"
         ? ` ${task.progress}%`
         : ""}
@@ -131,6 +131,7 @@ function Status({ task }: { task: StudioTask }) {
 }
 
 function StatusCell({ task }: { task: StudioTask }) {
+  if (replicaDeliverySyncLabel(task)) return <Status task={task} />;
   const lastUpdate = task.updatedAt ? Date.parse(task.updatedAt) : Number.NaN;
   const syncDelayed =
     ["running", "queued", "uncertain"].includes(task.status) &&
@@ -1733,6 +1734,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                       )
                     )}
                     {task.status === "queued" &&
+                    task.backendKind !== "replica_pipeline" &&
                     (task.backendKind !== "oral_task" ||
                       task.backendStatus === "QUEUED") &&
                     // 委派项目里他人提交的批次只能查看，取消（释放对方预扣）仅限提交者。
@@ -1982,6 +1984,20 @@ function ReplicaCandidateGallery({ task }: { task: StudioTask }) {
   );
 }
 
+// 深链详情可能先于首屏列表到达。列表覆盖详情专属字段时，即使阶段没变也要补读。
+function replicaDetailRevision(task?: StudioTask) {
+  if (task?.backendKind !== "replica_pipeline") return undefined;
+  return JSON.stringify([
+    task.backendStatus,
+    task.batchId,
+    task.firstFrame?.checkedCount,
+    task.submissionUncertain,
+    Boolean(task.feeSummary),
+    task.sourceAssetId,
+    task.sourceFrameAssetId,
+  ]);
+}
+
 export function TaskDetailPage() {
   const {
     state,
@@ -2014,11 +2030,12 @@ export function TaskDetailPage() {
   const previewRequestRef = useRef(0);
   const detailRequestRef = useRef(0);
   const detailUserIdRef = useRef(user.id);
-  const verifiedDetailRef = useRef<{ key: string; userId: string } | undefined>(
-    undefined,
-  );
+  const verifiedDetailRef = useRef<
+    { key: string; userId: string; replicaRevision?: string } | undefined
+  >(undefined);
   detailUserIdRef.current = user.id;
   const task = data.tasks.find((item) => item.id === state.selectedTaskId);
+  const replicaRevision = replicaDetailRevision(task);
   const currentResultIdRef = useRef(task?.resultId);
   currentResultIdRef.current = task?.resultId;
   const currentPreviewUrlRef = useRef<string | undefined>(undefined);
@@ -2053,7 +2070,8 @@ export function TaskDetailPage() {
     if (
       taskMatchesRoute &&
       verifiedDetailRef.current?.key === detailContextKey &&
-      verifiedDetailRef.current?.userId === user.id
+      verifiedDetailRef.current?.userId === user.id &&
+      verifiedDetailRef.current?.replicaRevision === replicaRevision
     )
       return;
     const requestId = ++detailRequestRef.current;
@@ -2071,6 +2089,7 @@ export function TaskDetailPage() {
         verifiedDetailRef.current = {
           key: detailContextKey as string,
           userId: requestedUserId,
+          replicaRevision: replicaDetailRevision(loaded),
         };
         updateData((current) => ({
           ...current,
@@ -2107,6 +2126,7 @@ export function TaskDetailPage() {
     detailContextKey,
     detailKind,
     detailRetry,
+    replicaRevision,
     review,
     taskMatchesRoute,
     updateData,
@@ -2230,6 +2250,18 @@ export function TaskDetailPage() {
       />
     );
   const person = data.people.find((item) => item.id === task.ipId);
+  const deliverySyncLabel = replicaDeliverySyncLabel(task);
+  const failedBeforeBatch =
+    task.backendKind === "replica_pipeline" &&
+    task.status === "failed" &&
+    !task.batchId;
+  const hideRecreate =
+    task.backendKind === "replica_pipeline" &&
+    (task.submissionUncertain ||
+      (failedBeforeBatch && !task.draftSnapshot) ||
+      deliverySyncLabel ||
+      (task.backendStatus === "NEEDS_REVIEW_SETTLED" &&
+        task.canRegenerate === false));
   const info = [
     ["任务类型", task.type],
     [
@@ -2410,19 +2442,28 @@ export function TaskDetailPage() {
         <span className="studio-tag">{task.type}</span>
         <Status task={task} />
       </header>
-      {task.failure && (
+      {task.failure && !deliverySyncLabel && (
         <p className="studio-task-failure" role="alert">
           {task.failure.message}
         </p>
       )}
+      {failedBeforeBatch && (
+        <Hint>
+          原任务已停止，不会自动重试或新增扣费。打开原项目可查看已有成果。
+        </Hint>
+      )}
       <p>
-        {task.status === "partial"
-          ? `本批已有 ${task.deliverableCount ?? 0} 条成片可查看，其余未生成成功，失败部分暂扣的积分会自动退回。`
-          : task.status === "uncertain" && taskDeliverable
-            ? "已生成的成片可正常查看；其余任务的提交结果待核对，暂扣的积分会在核对后结算或退回。"
-            : taskDeliverable
-              ? "作品已生成完成，可查看与管理生成结果"
-              : "任务状态实时以服务端记录为准"}
+        {task.submissionUncertain
+          ? `${task.progressLabel}。已保留原任务，核对期间无需重复提交。`
+          : task.status === "partial"
+            ? `本批已有 ${task.deliverableCount ?? 0} 条成片可查看，其余未生成成功，失败部分暂扣的积分会自动退回。`
+            : task.status === "uncertain" &&
+                taskDeliverable &&
+                !deliverySyncLabel
+              ? "已生成的成片可正常查看；其余任务的提交结果待核对，暂扣的积分会在核对后结算或退回。"
+              : taskDeliverable
+                ? "作品已生成完成，可查看与管理生成结果"
+                : "任务状态实时以服务端记录为准"}
       </p>
       <div className="studio-result-grid">
         {showFirstFrameComparisonFirst ? (
@@ -2595,9 +2636,24 @@ export function TaskDetailPage() {
               重试归档
             </Button>
           )}
-          {task.status === "uncertain" && !task.retryAction && (
-            <Button onClick={() => openLive("tasks")}>核对任务状态</Button>
-          )}
+          {task.status === "uncertain" &&
+            !task.retryAction &&
+            !deliverySyncLabel && (
+              <Button
+                onClick={() => {
+                  if (
+                    task.submissionUncertain &&
+                    !task.batchId &&
+                    detailContextKey
+                  ) {
+                    verifiedDetailRef.current = undefined;
+                    setDetailRetry((value) => value + 1);
+                  } else openLive("tasks");
+                }}
+              >
+                核对任务状态
+              </Button>
+            )}
           {task.status === "failed" &&
             task.backendKind === "replica_pipeline" &&
             task.projectId &&
@@ -2619,47 +2675,49 @@ export function TaskDetailPage() {
               </Button>
             )}
         </Panel>
-        <Panel>
-          <h2>基于此任务再创作</h2>
-          <div className="studio-recreate">
-            <Button
-              onClick={() => recreate("copy")}
-              disabled={
-                !review &&
-                task.backendKind === "oral_task" &&
-                !task.scriptText?.trim() &&
-                !task.draftSnapshot?.script.text.trim()
-              }
-            >
-              <Icon name="pen" />
-              调整脚本
-            </Button>
-            <Button
-              disabled={user.role === "auditor"}
-              onClick={() => {
-                if (task.backendKind === "oral_task")
-                  recreate("oral", "avatar");
-                else if (task.type === "人物置换")
-                  recreate("replacement", "image");
-                else if (task.type === "视频生成") {
-                  const hasReferences =
-                    (task.draftSnapshot?.referenceIds.length ?? 0) > 0;
-                  recreate(
-                    hasReferences ? "reference" : "video",
-                    hasReferences ? "reference" : "first-frame",
-                  );
-                } else recreate("replica", "first-frame");
-              }}
-            >
-              <Icon name="image" />
-              更换素材
-            </Button>
-            <Button onClick={() => recreate(creationPage)}>
-              <Icon name="refresh" />
-              新建草稿
-            </Button>
-          </div>
-        </Panel>
+        {!hideRecreate && (
+          <Panel>
+            <h2>基于此任务再创作</h2>
+            <div className="studio-recreate">
+              <Button
+                onClick={() => recreate("copy")}
+                disabled={
+                  !review &&
+                  task.backendKind === "oral_task" &&
+                  !task.scriptText?.trim() &&
+                  !task.draftSnapshot?.script.text.trim()
+                }
+              >
+                <Icon name="pen" />
+                调整脚本
+              </Button>
+              <Button
+                disabled={user.role === "auditor"}
+                onClick={() => {
+                  if (task.backendKind === "oral_task")
+                    recreate("oral", "avatar");
+                  else if (task.type === "人物置换")
+                    recreate("replacement", "image");
+                  else if (task.type === "视频生成") {
+                    const hasReferences =
+                      (task.draftSnapshot?.referenceIds.length ?? 0) > 0;
+                    recreate(
+                      hasReferences ? "reference" : "video",
+                      hasReferences ? "reference" : "first-frame",
+                    );
+                  } else recreate("replica", "first-frame");
+                }}
+              >
+                <Icon name="image" />
+                更换素材
+              </Button>
+              <Button onClick={() => recreate(creationPage)}>
+                <Icon name="refresh" />
+                新建草稿
+              </Button>
+            </div>
+          </Panel>
+        )}
       </div>
     </section>
   );

@@ -481,6 +481,34 @@ describe("SourceFrameSelection", () => {
     expect(confirmSourceFrame).not.toHaveBeenCalled();
   });
 
+  it("已确认的源画面不能重复写入同一版本，切换后仍能确认其他画面", async () => {
+    vi.mocked(getLatestProjectSourceFrameSelection).mockResolvedValue({
+      stale: false,
+      version: {
+        ...candidatesVersion,
+        id: "source-selection-existing",
+        kind: "source_frame_selection",
+        payload: { source_frame_asset_id: "source-1" },
+      },
+    });
+    render(
+      <SourceFrameSelection
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        simplified
+        candidatesAlwaysVisible
+      />,
+    );
+    await screen.findByAltText("当前原画面");
+    const confirm = screen.getByRole("button", { name: "使用这张画面" });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(screen.getByDisplayValue("source-2"));
+    expect(confirm).toBeEnabled();
+    fireEvent.click(screen.getByDisplayValue("source-1"));
+    expect(confirm).toBeDisabled();
+    expect(confirmSourceFrame).not.toHaveBeenCalled();
+  });
+
   it("accepts a legacy selection without character features", async () => {
     const onSelectionChange = vi.fn();
     vi.mocked(getLatestProjectSourceFrameSelection).mockResolvedValue({

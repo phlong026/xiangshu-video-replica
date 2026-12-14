@@ -23,6 +23,7 @@ vi.mock("./context", () => ({ useStudio }));
 // 复刻模块（模块①）：部分 mock api/live，其余保持原实现。
 const replicaApi = vi.hoisted(() => ({
   getAssetDownloadUrl: vi.fn(),
+  getProject: vi.fn().mockResolvedValue(null),
   getMaterialBatchPreviews: vi.fn(),
   selectCharacterReferences: vi.fn(),
   startVideoAnalysis: vi.fn(),
@@ -108,15 +109,31 @@ vi.mock("../SourceFrameSelection", () => ({
       <button
         data-read-only={String(Boolean(props.readOnly))}
         type="button"
-        onClick={() => props.onSelectionChange?.({ id: "sfv-1", payload: {} })}
+        onClick={() =>
+          props.onSelectionChange?.({
+            id: "sfv-1",
+            payload: { timestamp_seconds: 0.1 },
+          })
+        }
       >
         stub-确认源画面
       </button>
       <button
         type="button"
-        onClick={() => props.onSelectionChange?.({ id: "sfv-2", payload: {} })}
+        onClick={() =>
+          props.onSelectionChange?.({
+            id: "sfv-2",
+            payload: { timestamp_seconds: 1.5 },
+          })
+        }
       >
         stub-切换源画面
+      </button>
+      <button
+        type="button"
+        onClick={() => props.onSelectionChange?.({ id: "sfv-3", payload: {} })}
+      >
+        stub-未知时间源画面
       </button>
     </>
   ),
@@ -124,6 +141,7 @@ vi.mock("../SourceFrameSelection", () => ({
 vi.mock("../FirstFrameSelection", () => ({
   FirstFrameSelection: (props: {
     onSelectionChange?: (s: unknown) => void;
+    shotCardVersionId?: string;
     referenceSelection?: { id: string } | null;
     readOnly?: boolean;
   }) => (
@@ -132,6 +150,7 @@ vi.mock("../FirstFrameSelection", () => ({
         <span>stub-参考匹配-{props.referenceSelection.id}</span>
       ) : null}
       <button
+        data-shot-card={props.shotCardVersionId}
         data-read-only={String(Boolean(props.readOnly))}
         type="button"
         onClick={() =>
@@ -4477,6 +4496,7 @@ describe("V1.4 创作页面", () => {
 describe("视频复刻（模块①）", () => {
   beforeEach(() => {
     useStudio.mockReset();
+    replicaApi.getProject.mockReset().mockResolvedValue(null);
     replicaApi.startVideoAnalysis.mockClear();
     replicaApi.getAnalysisTask.mockReset();
     replicaApi.cancelAnalysisTask.mockReset();
@@ -4602,6 +4622,92 @@ describe("视频复刻（模块①）", () => {
     };
     return value;
   }
+
+  it("首屏外的原项目按 ID 补读，失败后可重试，恢复分镜不重拆", async () => {
+    const value = replicaStudio();
+    const original = value.data.projects[0];
+    value.data.projects = [];
+    mockAnalysisSuccess();
+    replicaApi.getProject
+      .mockRejectedValueOnce(new Error("读取原项目失败"))
+      .mockResolvedValueOnce(original);
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "重试读取原项目" }),
+    );
+    await screen.findByText(/已拆解/);
+    expect(replicaApi.getProject).toHaveBeenCalledWith("project-1");
+    expect(replicaApi.getProject).toHaveBeenCalledTimes(2);
+    expect(replicaApi.getLatestProjectShotCards).toHaveBeenCalledWith(
+      "project-1",
+    );
+    expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+    expect(screen.getByText("stub-确认源画面")).toBeVisible();
+  });
+
+  it("切项目后忽略迟到的补读，首屏已有项目无需另取", async () => {
+    const value = replicaStudio();
+    const original = value.data.projects[0];
+    value.data.projects = [];
+    let finish!: (project: typeof original) => void;
+    replicaApi.getProject.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    mockAnalysisSuccess();
+    useStudio.mockReturnValue(value);
+    const view = render(<ReplicaPage />);
+    expect(replicaApi.getProject).toHaveBeenCalledWith("project-1");
+    value.state.draft.projectId = "project-2";
+    value.data.projects = [{ ...original, id: "project-2" }];
+    view.rerender(<ReplicaPage />);
+    await act(async () => finish(original));
+    expect(replicaApi.getProject).toHaveBeenCalledTimes(1);
+    expect(replicaApi.getLatestProjectShotCards).toHaveBeenCalledTimes(1);
+    expect(replicaApi.getLatestProjectShotCards).toHaveBeenCalledWith(
+      "project-2",
+    );
+  });
+
+  it("未选择新场景形象时可查看已有候选，人工保存分镜仅绑定开场画面", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess();
+    replicaApi.saveShotCards.mockResolvedValue({
+      id: "scv-manual",
+      payload: {
+        manually_reviewed: true,
+        source_analysis_version_id: "av-1",
+        shots: [shot],
+      },
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    await screen.findByText(/已拆解/);
+    fireEvent.click(screen.getByText("stub-确认源画面"));
+    const candidate = screen.getByText("stub-确认置换首帧");
+    expect(candidate).not.toHaveAttribute("data-shot-card");
+    fireEvent.change(screen.getByLabelText("s1 动作"), {
+      target: { value: "庭院里的人物向前走" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存为自定义" }));
+    await waitFor(() =>
+      expect(candidate).toHaveAttribute("data-shot-card", "scv-manual"),
+    );
+    fireEvent.click(screen.getByText("stub-切换源画面"));
+    expect(candidate).not.toHaveAttribute("data-shot-card");
+    expect(value.patchDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceFrameTimestampSeconds: 1.5 }),
+    );
+    fireEvent.click(screen.getByText("stub-未知时间源画面"));
+    expect(candidate).not.toHaveAttribute("data-shot-card");
+    expect(value.patchDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceFrameTimestampSeconds: undefined }),
+    );
+    expect(replicaApi.selectCharacterReferences).not.toHaveBeenCalled();
+  });
 
   it("恢复分镜问题，保存拒绝显示新问题，修正保存后清除提醒", async () => {
     const value = replicaStudio();
@@ -5041,20 +5147,24 @@ describe("视频复刻（模块①）", () => {
 
   it("拆解完成返回旧来源镜头卡时不写入任何旧卡内容", async () => {
     const value = replicaStudio();
-    value.data.projects = [];
     mockAnalysisSuccess();
-    replicaApi.getLatestProjectShotCards.mockResolvedValue({
-      id: "scv-old",
-      payload: {
-        source_analysis_version_id: "av-old",
-        duration_seconds: 8,
-        original_script: "旧卡原文",
-        shots: [{ ...shot, action: "旧卡动作" }],
-        consistency_issues: [{ code: "OLD_ISSUE", message: "旧卡问题" }],
-      },
-    });
+    replicaApi.getLatestProjectShotCards
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({
+        id: "scv-old",
+        payload: {
+          source_analysis_version_id: "av-old",
+          duration_seconds: 8,
+          original_script: "旧卡原文",
+          shots: [{ ...shot, action: "旧卡动作" }],
+          consistency_issues: [{ code: "OLD_ISSUE", message: "旧卡问题" }],
+        },
+      });
     useStudio.mockReturnValue(value);
     render(<ReplicaPage />);
+    await waitFor(() =>
+      expect(screen.queryByText(/正在读取已保存/)).toBeNull(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "启动 AI 拆解" }));
     expect(await screen.findByText(/分镜尚未就绪/)).toBeInTheDocument();
     expect(screen.queryByDisplayValue("旧卡动作")).toBeNull();

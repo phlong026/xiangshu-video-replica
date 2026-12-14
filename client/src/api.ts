@@ -717,8 +717,10 @@ export type SelectCharacterReferencesInput =
 
 export type FirstFrameModel = "gpt-image-2" | "nano-banana-pro-2k";
 
-export type GenerateFirstFramesInput =
-  components["schemas"]["GenerateFirstFramesRequest"];
+export type GenerateFirstFramesInput = Omit<
+  components["schemas"]["EnqueueFirstFramesRequest"],
+  "idempotency_key"
+>;
 
 export type FirstFrameTaskStage =
   components["schemas"]["FirstFrameTaskResponse"]["stage"];
@@ -2886,6 +2888,13 @@ export async function listProjects(
   return requestApiJson<Project[]>(
     `/api/projects${query.size ? `?${query}` : ""}`,
     "项目列表暂不可用",
+  );
+}
+
+export async function getProject(projectId: string): Promise<Project> {
+  return requestApiJson<Project>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    "读取原项目失败",
   );
 }
 
@@ -10289,6 +10298,9 @@ export interface ReplicaPipelineStatus {
   firstFrameAssetId?: string;
   batchId?: string;
   deliverableCount?: number;
+  quantity?: number;
+  canRegenerate?: boolean;
+  reviewState?: string;
   quoteReady?: boolean;
   /** 新总报价契约已在发起时确认，避免旧 AWAIT_CONFIRM UI 再次收费确认。 */
   totalQuoteConfirmed?: boolean;
@@ -10326,6 +10338,10 @@ export interface ReplicaPipelineListItem {
   createdAt: string;
   updatedAt: string;
   batchId?: string;
+  deliverableCount?: number;
+  quantity?: number;
+  canRegenerate?: boolean;
+  reviewState?: string;
   durationSeconds?: number;
   coverUrl?: string;
   failure?: { code: string; message: string; retryable: boolean };

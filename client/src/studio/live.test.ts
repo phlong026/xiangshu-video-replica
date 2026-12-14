@@ -236,6 +236,67 @@ describe("一键复刻任务进入统一任务列表", () => {
     );
   });
 
+  it.each([
+    ["FIRST_FRAMING", "首帧结果待核对"],
+    ["GENERATING", "成片结果待核对"],
+    ["NEEDS_REVIEW", "成片结果待核对"],
+  ])("%s 提交回执不明时进入待处理并保留真实进度", async (status, label) => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    if (!pipeline?.firstFrame) throw new Error("测试首帧缺失");
+    api.listReplicaPipelines.mockResolvedValue({
+      ...page,
+      items: [
+        {
+          ...pipeline,
+          status,
+          ...(status === "FIRST_FRAMING"
+            ? {
+                firstFrame: {
+                  ...pipeline.firstFrame,
+                  reviewState: "submission_uncertain",
+                },
+              }
+            : { reviewState: "submission_uncertain" }),
+        },
+      ],
+    });
+
+    const [task] = await reloadTasks(user);
+    expect(task).toMatchObject({
+      status: "uncertain",
+      progressLabel: label,
+      firstFrame: { checkedCount: 2, generatedCount: 3 },
+    });
+    expect(task?.retryAction).toBeUndefined();
+  });
+
+  it("旧详情的成片回执只在生成期间标为待核对，终态不回退", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    api.fetchReplicaPipeline
+      .mockResolvedValueOnce({
+        ...pipeline,
+        status: "GENERATING",
+        stageDetail: { uncertain: true },
+      })
+      .mockResolvedValueOnce({
+        ...pipeline,
+        status: "DELIVERED",
+        stageDetail: { uncertain: true },
+      });
+    await expect(
+      loadStudioTaskDetail("replica_pipeline", "pipe-1"),
+    ).resolves.toMatchObject({
+      status: "uncertain",
+      progressLabel: "成片结果待核对",
+    });
+    await expect(
+      loadStudioTaskDetail("replica_pipeline", "pipe-1"),
+    ).resolves.toMatchObject({
+      status: "completed",
+    });
+  });
+
   it("关联成片批次后合并为同一行并沿用原视频标题", async () => {
     const batch = batchPage.items[0];
     if (!batch) throw new Error("测试批次缺失");
@@ -267,6 +328,41 @@ describe("一键复刻任务进入统一任务列表", () => {
         progressLabel: "生成视频",
       }),
     );
+  });
+
+  it("列表和详情都保留复刻重做许可与恢复数量，批次快照不会覆盖主任务", async () => {
+    const page = await api.listReplicaPipelines();
+    const original = page.items[0];
+    if (!original) throw new Error("测试复刻任务缺失");
+    const pipeline = {
+      ...original,
+      batchId: "batch-1",
+      status: "NEEDS_REVIEW_SETTLED",
+      deliverableCount: 1,
+      quantity: 1,
+      canRegenerate: false,
+    };
+    api.listReplicaPipelines.mockResolvedValue({ ...page, items: [pipeline] });
+    api.listGenerationBatches.mockResolvedValue(batchPage);
+    api.fetchReplicaPipeline.mockResolvedValue({
+      ...pipeline,
+      awaitingSince: null,
+    });
+    api.getGenerationBatch.mockResolvedValue(
+      generationBatch([], { quantity: 2 }),
+    );
+    const [listed] = await reloadTasks(user);
+    const detail = await loadStudioTaskDetail("replica_pipeline", pipeline.id);
+    for (const task of [listed, detail])
+      expect(task).toMatchObject({
+        canRegenerate: false,
+        deliverableCount: 1,
+        quantity: 1,
+      });
+    expect(sameTasks([detail], [{ ...detail, canRegenerate: true }])).toBe(
+      false,
+    );
+    expect(sameTasks([detail], [{ ...detail, quantity: 2 }])).toBe(false);
   });
 
   it("复刻列表暂不可用时仍用批次关联号保持同一主任务", async () => {
