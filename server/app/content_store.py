@@ -477,6 +477,31 @@ def object_referenced_by_content_registry(
     return conn.execute(sql, params).fetchone() is not None
 
 
+def content_object_names_key(
+    conn: SqlConnection,
+    *,
+    content_object_id: str,
+    provider: str,
+    bucket: str,
+    object_key: str,
+) -> bool:
+    """Whether one registry row is the one that names these bytes.
+
+    Backfill links a legacy asset to a row without moving anything, and the
+    row keeps the key of the first asset it saw. So an asset can carry a
+    ``content_object_id`` for bytes the row does not point at — the sweeper
+    never touches those, and only this predicate tells them apart.
+    """
+    return (
+        conn.execute(
+            "SELECT 1 FROM content_objects WHERE id = %s AND provider = %s AND bucket = %s "
+            "AND object_key = %s LIMIT 1",
+            (content_object_id, provider, bucket, object_key),
+        ).fetchone()
+        is not None
+    )
+
+
 def registered_bytes_present(storage: StorageAdapter, content: ContentObject) -> bool:
     """Whether the object a registry row names still exists.
 

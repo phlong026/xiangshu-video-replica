@@ -1987,14 +1987,21 @@ def _plan_character_storage_cleanup(
                 storage=storage,
                 key=key,
                 still_referenced=still_referenced,
-                # Registered bytes belong to the two-phase sweeper. Releasing
-                # only schedules them and the sweeper deletes after re-checking
-                # the count, so a registry row can never name an object that is
-                # gone. Deleting them here did exactly that: the row sat out its
-                # grace window with the bytes already removed, and a portrait
-                # re-uploaded within those 24 hours was deduplicated onto
-                # nothing (2026-12).
-                registry_owned=own_content_id is not None,
+                # Bytes the rows' own registry row names belong to the two-phase
+                # sweeper. Releasing only schedules them and the sweeper deletes
+                # after re-checking the count, so a registry row can never name
+                # an object that is gone. Deleting them here did exactly that:
+                # the row sat out its grace window with the bytes already
+                # removed, and a portrait re-uploaded within those 24 hours was
+                # deduplicated onto nothing (2026-12).
+                registry_owned=own_content_id is not None
+                and content_store.content_object_names_key(
+                    conn,
+                    content_object_id=str(own_content_id),
+                    provider=storage.provider,
+                    bucket=storage.bucket,
+                    object_key=key,
+                ),
             )
             object_identity = (storage.provider, storage.bucket, key)
             existing_target = cleanup_targets_by_object.get(object_identity)

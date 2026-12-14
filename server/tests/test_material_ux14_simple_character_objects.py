@@ -762,6 +762,34 @@ def test_registered_source_bytes_outlive_identity_deletion_until_the_sweeper_run
     assert left is not None and left[0] == 0
 
 
+def test_bytes_a_registry_row_does_not_name_are_still_cleaned_up(
+    pg: psycopg.Connection, bus: BusinessConnection
+) -> None:
+    """存量回填只登记不搬迁：资产行可能挂在一个指向别的键的登记行上。
+
+    这类字节回收器永远不会碰（它只删登记行自己指的那个对象），删除清理
+    必须照旧自己删，否则删了人物、照片却永久留在存储里。
+    """
+    user_id = _new_user("backfill")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _storage()
+    created = _create_character(
+        bus, actor=actor, storage=storage, source=_create_source_png(b"ux14-backfill-source")
+    )
+    row = _source_asset_row(pg, identity_id=created.identity_id)
+    source_key = storage_key_from_uri(str(row["storage_uri"]))
+    pg.execute(
+        "UPDATE content_objects SET object_key = %s WHERE id = %s",
+        ("users/legacy/identities/other/source/old.png", row["content_object_id"]),
+    )
+
+    _delete_identity(bus, actor=actor, storage=storage, identity_id=created.identity_id)
+
+    assert source_key not in storage._objects, "登记行并不指向这份字节，清理必须自己删"
+    assert storage._objects == {}
+
+
 def test_second_character_with_the_same_portrait_reuses_the_registered_bytes(
     pg: psycopg.Connection, bus: BusinessConnection
 ) -> None:
