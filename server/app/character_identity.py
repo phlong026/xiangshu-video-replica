@@ -459,6 +459,9 @@ def _retain_identity_content(
     The scope is always ``user``. Identity material is private, so two customers
     who happen to upload byte-identical files must never share one object — the
     hash matching is exactly the case we have to keep apart.
+
+    A dedup hit is only trusted once the registered object is confirmed to
+    exist; the row is repaired from this request's bytes when it is not.
     """
     registered, deduplicated = content_store.retain_content_object(
         conn,
@@ -474,9 +477,32 @@ def _retain_identity_content(
         owner_user_id=_identity_owner_user_id(identity, actor=actor),
     )
     if deduplicated:
-        # This owner already holds these bytes; point the asset at that copy
-        # instead of writing a second one.
-        return True, registered.storage_uri, registered
+        if content_store.registered_bytes_present(storage, registered):
+            # This owner already holds these bytes; point the asset at that copy
+            # instead of writing a second one.
+            return True, registered.storage_uri, registered
+        # The registry row names an object that is gone (identity cleanup once
+        # deleted the bytes before the row left its grace window). Write this
+        # request's copy and move the row onto it rather than pointing at nothing.
+        stored = store_verified_upload(
+            storage,
+            asset_id=asset_id,
+            source_key=source_key,
+            content=content,
+            content_type=content_type,
+        )
+        registered = content_store.repoint_content_object(
+            conn,
+            content=registered,
+            object_key=stored.key,
+            storage_uri=stored.uri,
+            content_type=stored.content_type,
+        )
+        logger.warning(
+            "content registry row pointed at a missing object; repointed to the fresh upload",
+            extra={"content_object_id": registered.id, "sha256_prefix": sha256[:12]},
+        )
+        return False, stored.uri, registered
     stored = store_verified_upload(
         storage,
         asset_id=asset_id,

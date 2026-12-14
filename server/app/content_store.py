@@ -48,6 +48,7 @@ from uuid import uuid4
 from app.db_portable import BusinessConnection
 from app.storage import (
     StorageAdapter,
+    StorageBackendUnavailable,
     storage_object_ref_from_uri,
 )
 
@@ -474,6 +475,71 @@ def object_referenced_by_content_registry(
         params.append(excluding_content_object_id)
     sql += " LIMIT 1"
     return conn.execute(sql, params).fetchone() is not None
+
+
+def registered_bytes_present(storage: StorageAdapter, content: ContentObject) -> bool:
+    """Whether the object a registry row names still exists.
+
+    A row must never outlive its bytes — removal belongs to the two-phase
+    sweeper — but identity cleanup used to delete the bytes directly while the
+    row sat out its grace window. A re-upload of the same photo was then
+    "deduplicated" onto a key that no longer existed (2026-12: one portrait
+    could not generate a scene look for two months). Every dedup hit is
+    confirmed here before it is trusted. A storage error is not evidence of
+    absence, so it reads as present and leaves the caller's old behaviour.
+    """
+    try:
+        return storage.head_object(content.object_key) is not None
+    except (StorageBackendUnavailable, OSError):
+        return True
+
+
+def repoint_content_object(
+    conn: BusinessConnection,
+    *,
+    content: ContentObject,
+    object_key: str,
+    storage_uri: str,
+    content_type: str | None,
+) -> ContentObject:
+    """Move a registry row onto a key that really holds its bytes.
+
+    ``storage_uri`` is the copy the caller just wrote. Every asset still
+    pointing at the dead URI through this row is taken along: they all hold
+    the same bytes by construction, so one fresh copy repairs them all.
+    """
+    conn.execute(
+        "UPDATE content_objects SET object_key = %s, content_type = %s WHERE id = %s",
+        (object_key, content_type, content.id),
+    )
+    conn.execute(
+        "UPDATE assets SET storage_uri = %s WHERE content_object_id = %s AND storage_uri = %s",
+        (storage_uri, content.id, content.storage_uri),
+    )
+    # Asset rows mirror the key in their metadata; leave no stale copy behind.
+    moved = conn.execute(
+        "SELECT id, metadata_json FROM assets WHERE content_object_id = %s AND storage_uri = %s",
+        (content.id, storage_uri),
+    ).fetchall()
+    for row in moved:
+        try:
+            metadata = json.loads(str(row["metadata_json"]))
+        except ValueError:
+            continue
+        if not isinstance(metadata, dict) or metadata.get("object_key") != content.object_key:
+            continue
+        metadata["object_key"] = object_key
+        conn.execute(
+            "UPDATE assets SET metadata_json = %s WHERE id = %s",
+            (
+                json.dumps(metadata, ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+                row["id"],
+            ),
+        )
+    refreshed = find_content_object_by_id(conn, content.id)
+    if refreshed is None:  # pragma: no cover - retain locked the row for this caller
+        raise RuntimeError("content object disappeared during repoint")
+    return refreshed
 
 
 def is_content_object_key(object_key: str) -> bool:
