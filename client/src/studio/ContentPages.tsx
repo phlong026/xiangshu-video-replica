@@ -3665,7 +3665,11 @@ export function MaterialsPage() {
 
   // 媒体加载/播放失败多半是直链过期：清缓存重签一次（有界，不做循环重试）。
   async function resignOnMediaError(item: TrainingMaterialPublicItem) {
-    if (renewedMedia.current.has(item.id)) return;
+    if (busyId === item.id || failedIds.includes(item.id)) return;
+    if (renewedMedia.current.has(item.id)) {
+      setFailedIds((current) => [...current, item.id]);
+      return;
+    }
     renewedMedia.current.add(item.id);
     const url = await ensurePreviewUrl(item, true);
     if (!url) setFailedIds((current) => [...current, item.id]);
@@ -3673,9 +3677,10 @@ export function MaterialsPage() {
 
   async function retryPreview(item: TrainingMaterialPublicItem) {
     // 用户主动重试开启新一轮，自动重签每轮仍只允许一次。
+    const url = await ensurePreviewUrl(item, true);
+    if (!url) return;
     renewedMedia.current.delete(item.id);
     setFailedIds((current) => current.filter((id) => id !== item.id));
-    await ensurePreviewUrl(item, true);
   }
 
   async function openPreview(item: TrainingMaterialPublicItem) {
@@ -4018,6 +4023,7 @@ export function MaterialsPage() {
                   预览地址已失效。
                   <button
                     type="button"
+                    disabled={busyId === previewItem.id}
                     onClick={() => void retryPreview(previewItem)}
                   >
                     重试

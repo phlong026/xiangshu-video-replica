@@ -60,6 +60,9 @@ function stubFetch(
   const writes = overrides.writes ?? [];
   return vi.fn(async (url: string, init?: RequestInit) => {
     const method = init?.method ?? "GET";
+    if (String(url).includes("/training-materials/cover-urls")) {
+      return { ok: true, status: 200, json: async () => ({ urls: {} }) };
+    }
     if (
       String(url).includes("/api/control/training-materials") &&
       method === "GET" &&
@@ -147,6 +150,21 @@ function fillRequiredUploadFields() {
     target: { value: "新增培训资料" },
   });
 }
+
+it("封面对象缺失时本页只请求一次签名，保留素材列表", async () => {
+  const fetchMock = stubFetch();
+  vi.stubGlobal("fetch", fetchMock);
+  render(<TrainingMaterialsPage />);
+  expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
+  await waitFor(() =>
+    expect(
+      fetchMock.mock.calls.some(([url]) => String(url).includes("/cover-urls")),
+    ).toBe(true),
+  );
+  expect(
+    fetchMock.mock.calls.filter(([url]) => String(url).includes("/cover-urls")),
+  ).toHaveLength(1);
+});
 
 it("培训素材页：渲染清单与上下架状态，下架走确认原因提交", async () => {
   const fetchMock = stubFetch({ writes: [] });

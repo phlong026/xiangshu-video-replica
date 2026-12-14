@@ -6716,6 +6716,14 @@ describe("全自动复刻入口（M8 v1）", () => {
     );
     fireEvent.error(dialog.querySelector("video") as HTMLVideoElement);
     expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
+    trainingMaterialDownloadUrl.mockRejectedValueOnce(new Error("签发失败"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "重试" }));
+    await waitFor(() =>
+      expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(3),
+    );
+    expect(
+      await within(dialog).findByRole("button", { name: "重试" }),
+    ).toBeEnabled();
   });
 
   it("素材卡标题与元信息随封面常显，类型页签带计数", async () => {
