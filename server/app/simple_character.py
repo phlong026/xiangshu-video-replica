@@ -16,8 +16,8 @@ import logging
 import struct
 import uuid
 import zlib
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Literal, cast
 
@@ -78,6 +78,7 @@ from app.sql_pagination import PAGE_CLAUSE
 from app.storage import (
     StorageAdapter,
     StorageBackendUnavailable,
+    StorageObjectNotFound,
     StoragePermissionError,
     StoredObject,
 )
@@ -1357,6 +1358,8 @@ def regenerate_simple_character_contact_sheet(
             source_content = storage.get_object(
                 storage_key_from_uri(str(source_asset["storage_uri"]))
             )
+        except StorageObjectNotFound as exc:
+            raise _source_file_missing_error() from exc
         except (StorageBackendUnavailable, OSError, ValueError, KeyError) as exc:
             raise character_error(
                 503,
@@ -1544,6 +1547,8 @@ def create_simple_scene_look(
             source_content = storage.get_object(
                 storage_key_from_uri(str(source_asset["storage_uri"]))
             )
+        except StorageObjectNotFound as exc:
+            raise _source_file_missing_error() from exc
         except (StorageBackendUnavailable, OSError, ValueError, KeyError) as exc:
             raise character_error(
                 503,
@@ -1838,6 +1843,9 @@ class CharacterStorageCleanupTarget:
     # asset rows still existed, which is the only moment the question can be
     # answered — after the cascade they are indistinguishable from "someone else's".
     still_referenced: bool = False
+    # True when a content_objects row owns the bytes: this cleanup leaves them
+    # alone and the registry sweeper removes them once the grace window passes.
+    registry_owned: bool = False
 
 
 @dataclass(frozen=True)
@@ -1925,6 +1933,92 @@ def _lock_character_versions_for_delete(conn: BusinessConnection, identity_id: s
         """,
         (identity_id,),
     ).fetchall()
+
+
+def _plan_character_storage_cleanup(
+    conn: BusinessConnection,
+    *,
+    asset_rows: Sequence[BusinessRow],
+    deletable_asset_ids: set[str],
+    storage_for_uri: StorageResolver,
+) -> tuple[dict[tuple[str, str, str], CharacterStorageCleanupTarget], int]:
+    """Group the asset rows being deleted into one cleanup target per object.
+
+    Keyed by object identity (provider/bucket/key): the approved row reuses the
+    generated row's key and one image can back several views, so targets must
+    be deduplicated or planned/deleted counts inflate to asset-row counts.
+
+    Returns the targets and the number of rows whose storage could not be
+    resolved; those are reported and never deleted blind.
+    """
+    cleanup_targets_by_object: dict[tuple[str, str, str], CharacterStorageCleanupTarget] = {}
+    storage_resolution_failed_count = 0
+    for asset in asset_rows:
+        uri = str(asset["storage_uri"])
+        try:
+            storage = storage_for_uri(conn, uri)
+            key = storage_key_from_uri(uri)
+            # Two ways these bytes outlive the deleted rows: another asset still
+            # points at the same URI (the same portrait backing a second
+            # identity), or a content_objects row owns them with no asset row of
+            # its own. Both are checked while the deleted rows still exist — in
+            # keep mode the kept rows share storage keys with deleted rows
+            # (approved reuses generated keys), so they must count as live
+            # references here.
+            own_content_id = asset["content_object_id"]
+            still_referenced = content_store.object_referenced_by_another_asset(
+                conn,
+                storage_uri=uri,
+                excluding_asset_ids=sorted(deletable_asset_ids),
+            ) or content_store.object_referenced_by_content_registry(
+                conn,
+                provider=storage.provider,
+                bucket=storage.bucket,
+                object_key=key,
+                # The rows' own registration is released in the caller's
+                # transaction, so it is no reference. Its bytes are not deleted
+                # by this cleanup either — see registry_owned.
+                excluding_content_object_id=(
+                    None if own_content_id is None else str(own_content_id)
+                ),
+            )
+            target = CharacterStorageCleanupTarget(
+                asset_id=str(asset["id"]),
+                storage=storage,
+                key=key,
+                still_referenced=still_referenced,
+                # Bytes the rows' own registry row names belong to the two-phase
+                # sweeper. Releasing only schedules them and the sweeper deletes
+                # after re-checking the count, so a registry row can never name
+                # an object that is gone. Deleting them here did exactly that:
+                # the row sat out its grace window with the bytes already
+                # removed, and a portrait re-uploaded within those 24 hours was
+                # deduplicated onto nothing (2026-12).
+                registry_owned=own_content_id is not None
+                and content_store.content_object_names_key(
+                    conn,
+                    content_object_id=str(own_content_id),
+                    provider=storage.provider,
+                    bucket=storage.bucket,
+                    object_key=key,
+                ),
+            )
+            object_identity = (storage.provider, storage.bucket, key)
+            existing_target = cleanup_targets_by_object.get(object_identity)
+            if existing_target is None:
+                cleanup_targets_by_object[object_identity] = target
+            elif (target.still_referenced or target.registry_owned) and not (
+                existing_target.still_referenced or existing_target.registry_owned
+            ):
+                # 保留标记一旦为真就保持为真（宁可把字节留给回收器）。
+                cleanup_targets_by_object[object_identity] = replace(
+                    target,
+                    still_referenced=target.still_referenced or existing_target.still_referenced,
+                    registry_owned=target.registry_owned or existing_target.registry_owned,
+                )
+        except (HTTPException, StorageBackendUnavailable, OSError, ValueError):
+            storage_resolution_failed_count += 1
+    return cleanup_targets_by_object, storage_resolution_failed_count
 
 
 def delete_simple_character_identity(
@@ -2149,10 +2243,9 @@ def delete_simple_character_identity(
     placeholders = ",".join("%s" for _ in deletable_asset_ids)
     asset_rows = (
         conn.execute(
-            # content_object_id is selected so the registry check below can exclude
-            # this identity's own registration: without it, once character uploads
-            # are content-addressed every identity would look "still referenced" by
-            # itself and its bytes would never be reclaimed.
+            # content_object_id is selected so the plan below can tell registry-owned
+            # bytes (reclaimed by the sweeper) from legacy uploads this cleanup
+            # still deletes itself.
             f"SELECT id, storage_uri, content_object_id FROM assets WHERE id IN ({placeholders})",  # noqa: S608,E501
             tuple(deletable_asset_ids),
         ).fetchall()
@@ -2160,54 +2253,12 @@ def delete_simple_character_identity(
         else []
     )
 
-    # Keyed by object identity (provider/bucket/key): the approved row reuses
-    # the generated row's key and one image can back several views, so targets
-    # must be deduped or planned/deleted counts inflate to asset-row counts.
-    cleanup_targets_by_object: dict[tuple[str, str, str], CharacterStorageCleanupTarget] = {}
-    storage_resolution_failed_count = 0
-    for asset in asset_rows:
-        uri = str(asset["storage_uri"])
-        try:
-            storage = storage_for_uri(conn, uri)
-            key = storage_key_from_uri(uri)
-            # Two ways these bytes outlive the identity: another asset still points
-            # at the same URI (the same portrait backing a second identity), or a
-            # content_objects row owns them with no asset row of its own. Both are
-            # checked now, excluding exactly the rows being deleted — in keep mode
-            # the kept rows share storage keys with delete rows (approved reuses
-            # generated keys), so they must count as live references here.
-            own_content_id = asset["content_object_id"]
-            still_referenced = content_store.object_referenced_by_another_asset(
-                conn,
-                storage_uri=uri,
-                excluding_asset_ids=sorted(deletable_asset_ids),
-            ) or content_store.object_referenced_by_content_registry(
-                conn,
-                provider=storage.provider,
-                bucket=storage.bucket,
-                object_key=key,
-                # Exclude this identity's own registration. It is released in the
-                # transaction below, and the row survives until the sweeper runs —
-                # so counting it here would report every character upload as shared
-                # and leak the bytes forever.
-                excluding_content_object_id=(
-                    None if own_content_id is None else str(own_content_id)
-                ),
-            )
-            object_identity = (storage.provider, storage.bucket, key)
-            existing_target = cleanup_targets_by_object.get(object_identity)
-            if existing_target is None or (
-                still_referenced and not existing_target.still_referenced
-            ):
-                # still_referenced 一旦为真就保持为真（宁可保留共享字节）。
-                cleanup_targets_by_object[object_identity] = CharacterStorageCleanupTarget(
-                    asset_id=str(asset["id"]),
-                    storage=storage,
-                    key=key,
-                    still_referenced=still_referenced,
-                )
-        except (HTTPException, StorageBackendUnavailable, OSError, ValueError):
-            storage_resolution_failed_count += 1
+    cleanup_targets_by_object, storage_resolution_failed_count = _plan_character_storage_cleanup(
+        conn,
+        asset_rows=asset_rows,
+        deletable_asset_ids=deletable_asset_ids,
+        storage_for_uri=storage_for_uri,
+    )
 
     version_ids_sql = """
         SELECT version.id
@@ -2301,6 +2352,7 @@ def delete_simple_character_identity(
 
     cleanup_targets = tuple(cleanup_targets_by_object.values())
     shared_object_count = sum(1 for target in cleanup_targets if target.still_referenced)
+    registry_reclaim_count = sum(1 for target in cleanup_targets if target.registry_owned)
     write_audit(
         conn,
         actor=actor,
@@ -2311,6 +2363,7 @@ def delete_simple_character_identity(
             "deleted_asset_count": len(asset_rows),
             "storage_cleanup_planned_count": len(cleanup_targets),
             "shared_storage_object_count": shared_object_count,
+            "registry_reclaim_count": registry_reclaim_count,
             "storage_resolution_failed_count": storage_resolution_failed_count,
             "asset_mode": asset_mode,
             "kept_asset_count": len(kept_asset_ids),
@@ -2333,8 +2386,9 @@ def cleanup_deleted_character_objects(
     deleted_count = 0
     failed_count = plan.resolution_failed_count
     for target in plan.targets:
-        if target.still_referenced:
-            # Another identity or the content registry still serves these bytes.
+        if target.still_referenced or target.registry_owned:
+            # Another identity still serves these bytes, or the registry owns
+            # them and its sweeper deletes them once the grace window passes.
             continue
         try:
             if content_store.delete_object_outside_content_namespace(
@@ -2560,40 +2614,12 @@ def delete_simple_scene_look(
     )
 
     # 与 identity 删除同一把扫帚：按对象去重、共享引用不回收、解析失败计数。
-    cleanup_targets_by_object: dict[tuple[str, str, str], CharacterStorageCleanupTarget] = {}
-    storage_resolution_failed_count = 0
-    for asset in asset_rows:
-        uri = str(asset["storage_uri"])
-        try:
-            storage = storage_for_uri(conn, uri)
-            key = storage_key_from_uri(uri)
-            own_content_id = asset["content_object_id"]
-            still_referenced = content_store.object_referenced_by_another_asset(
-                conn,
-                storage_uri=uri,
-                excluding_asset_ids=sorted(scene_asset_ids),
-            ) or content_store.object_referenced_by_content_registry(
-                conn,
-                provider=storage.provider,
-                bucket=storage.bucket,
-                object_key=key,
-                excluding_content_object_id=(
-                    None if own_content_id is None else str(own_content_id)
-                ),
-            )
-            object_identity = (storage.provider, storage.bucket, key)
-            existing_target = cleanup_targets_by_object.get(object_identity)
-            if existing_target is None or (
-                still_referenced and not existing_target.still_referenced
-            ):
-                cleanup_targets_by_object[object_identity] = CharacterStorageCleanupTarget(
-                    asset_id=str(asset["id"]),
-                    storage=storage,
-                    key=key,
-                    still_referenced=still_referenced,
-                )
-        except (HTTPException, StorageBackendUnavailable, OSError, ValueError):
-            storage_resolution_failed_count += 1
+    cleanup_targets_by_object, storage_resolution_failed_count = _plan_character_storage_cleanup(
+        conn,
+        asset_rows=asset_rows,
+        deletable_asset_ids=scene_asset_ids,
+        storage_for_uri=storage_for_uri,
+    )
 
     persona_versions_sql = """
         SELECT version.id FROM character_versions AS version
@@ -2638,6 +2664,7 @@ def delete_simple_scene_look(
 
     cleanup_targets = tuple(cleanup_targets_by_object.values())
     shared_object_count = sum(1 for target in cleanup_targets if target.still_referenced)
+    registry_reclaim_count = sum(1 for target in cleanup_targets if target.registry_owned)
     write_audit(
         conn,
         actor=actor,
@@ -2651,6 +2678,7 @@ def delete_simple_scene_look(
             "deleted_asset_count": len(asset_rows),
             "storage_cleanup_planned_count": len(cleanup_targets),
             "shared_storage_object_count": shared_object_count,
+            "registry_reclaim_count": registry_reclaim_count,
             "storage_resolution_failed_count": storage_resolution_failed_count,
         },
     )
@@ -3184,6 +3212,15 @@ def _tiff_orientation(tiff: bytes) -> int:
     return 1
 
 
+def _source_file_missing_error() -> HTTPException:
+    """原照对象已不在存储里：重试不会变好，直接告诉客户下一步。"""
+    return character_error(
+        409,
+        "SIMPLE_CHARACTER_SOURCE_FILE_MISSING",
+        "人物原照文件已丢失，请重新创建该人物，或联系客服恢复原照。",
+    )
+
+
 def _store_source_asset(
     conn: BusinessConnection,
     *,
@@ -3225,7 +3262,26 @@ def _store_source_asset(
         scope="user",
         owner_user_id=actor.id,
     )
-    if deduplicated and stored.key != registered.object_key:
+    reuse_registered = deduplicated and stored.key != registered.object_key
+    if reuse_registered and not content_store.registered_bytes_present(storage, registered):
+        # The registry row names an object that is gone (identity cleanup once
+        # deleted the bytes before the row left its grace window). Keep the copy
+        # this request wrote and move the row, and any asset still on the dead
+        # key, onto it: pointing at nothing is how one portrait lost its source.
+        registered = content_store.repoint_content_object(
+            conn,
+            content=registered,
+            object_key=stored.key,
+            storage_uri=stored.uri,
+            content_type=stored.content_type,
+        )
+        reuse_registered = False
+        deduplicated = False
+        logger.warning(
+            "content registry row pointed at a missing object; repointed to the fresh upload",
+            extra={"content_object_id": registered.id, "sha256_prefix": stored.sha256[:12]},
+        )
+    if reuse_registered:
         # An earlier copy already holds these bytes for this user, so this asset
         # points at that copy. The object this request just wrote is an orphan.
         # Leaving it costs storage but never breaks a reference; deleting it

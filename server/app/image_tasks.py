@@ -67,6 +67,7 @@ from app.simple_character import (
 from app.storage import (
     StorageAdapter,
     StorageBackendUnavailable,
+    StorageObjectNotFound,
     require_storage_match,
     storage_object_ref_from_uri,
 )
@@ -1717,6 +1718,17 @@ def fail_image_task(
         code = "IMAGE_TASK_STORAGE_UNAVAILABLE"
         message = "素材库暂不可用，请稍后重试。"
         known_failure = not submission_started
+        if isinstance(cause, StorageObjectNotFound) and not submission_started:
+            # The object read before any paid call is gone, not the storage:
+            # retrying cannot succeed, and 「请稍后重试」 sent one customer in
+            # circles for two months over a deleted source photo.
+            code = "IMAGE_TASK_SOURCE_MISSING"
+            message = (
+                "人物原照文件已丢失，本次未扣除积分。请重新创建该人物，或联系客服恢复原照。"
+                if table == "character_sheet_tasks"
+                else "参考素材文件已丢失，本次未扣除积分，请重新上传后再生成。"
+            )
+            retryable = False
     elif isinstance(cause, RetryableImageProviderFailed):
         # Transport timeouts/429/5xx stay "unknown": the provider receipt may
         # still complete, and a receipt resume keeps polling the same task.
