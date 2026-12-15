@@ -1325,7 +1325,8 @@ def confirmed_first_frame_sources(
             "Confirm a first-frame candidate before compiling or submitting H3 generation.",
         )
     candidate_payload = json.loads(str(candidates["payload_json"]))
-    appearance = candidate_payload.get("project_appearance")
+    # 生成时的外观快照保持不变，复用后的编译绑定本次人工复核的分镜。
+    appearance = selection_payload.get("reuse") or candidate_payload.get("project_appearance")
     return {
         "first_frame_candidates_version_id": str(candidates["id"]),
         "first_frame_selection_version_id": str(selection["id"]),
@@ -3671,6 +3672,10 @@ def require_confirmed_first_frame(
     is_current_confirmation = confirmed_candidates is not None and str(
         latest_candidates["id"]
     ) == str(confirmed_candidates["id"])
+    if selection_payload.get("reuse") is not None and not is_current_confirmation:
+        raise generation_error(
+            409, "FIRST_FRAME_CONFIRMATION_REQUIRED", "候选首帧已更新，请重新确认。"
+        )
     quality = selected_candidate.get("quality") if isinstance(selected_candidate, dict) else None
     quality_passed = isinstance(quality, dict) and quality.get("passed") is True
     quality_override = (

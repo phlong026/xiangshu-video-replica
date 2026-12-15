@@ -780,12 +780,20 @@ export type ProjectAppearanceSpec = {
   selection_reason: string;
 };
 
+export type FirstFrameReuse = {
+  candidates_version_id: string;
+  analysis_version_id: string;
+  shot_card_version_id: string;
+};
+
 export type FirstFrameSelectionState = {
+  reuse?: FirstFrameReuse;
   version: AnalysisVersion | null;
   stale: boolean;
 };
 
 export type FirstFrameSelectionPayload = {
+  reuse?: FirstFrameReuse;
   first_frame_candidates_version_id: string;
   first_frame_asset_id: string;
 };
@@ -5214,6 +5222,17 @@ export async function selectCharacterReferences(
   );
 }
 
+function isFirstFrameReuse(value: unknown): value is FirstFrameReuse {
+  return (
+    isRecord(value) &&
+    [
+      value.analysis_version_id,
+      value.candidates_version_id,
+      value.shot_card_version_id,
+    ].every((id) => typeof id === "string" && id.trim().length > 0)
+  );
+}
+
 export async function getLatestProjectFirstFrames(
   projectId: string,
 ): Promise<FirstFrameSelectionState> {
@@ -5225,6 +5244,16 @@ export async function getLatestProjectFirstFrames(
     return { version: null, stale: false };
   }
   if (response.status === 409) {
+    // 旧服务和网关可能只返回状态码。缺少完整凭据时保留原来的过期提示。
+    const body: unknown = await response.json?.().catch(() => null);
+    const detail = isRecord(body) ? body.detail : null;
+    if (
+      isRecord(detail) &&
+      detail.code === "FIRST_FRAME_CANDIDATES_STALE" &&
+      isFirstFrameReuse(detail.reuse)
+    ) {
+      return { version: null, stale: true, reuse: detail.reuse };
+    }
     return { version: null, stale: true };
   }
   if (!response.ok) {
@@ -5383,7 +5412,11 @@ async function pollFirstFrameTask(
 export async function confirmFirstFrame(
   projectId: string,
   firstFrameAssetId: string,
-  options?: { allowUnverified?: boolean; candidatesVersionId?: string },
+  options?: {
+    allowUnverified?: boolean;
+    candidatesVersionId?: string;
+    reuse?: FirstFrameReuse;
+  },
 ): Promise<AnalysisVersion> {
   return requestApiJson<AnalysisVersion>(
     `/api/projects/${encodeURIComponent(projectId)}/first-frames/confirm`,
@@ -5393,10 +5426,10 @@ export async function confirmFirstFrame(
       body: JSON.stringify({
         first_frame_asset_id: firstFrameAssetId,
         ...(options?.allowUnverified ? { allow_unverified: true } : {}),
-        // 问题3：历史版本确认显式指明候选版本，后端按该版本校验并放行。
-        ...(options?.candidatesVersionId
-          ? { first_frame_candidates_version_id: options.candidatesVersionId }
-          : {}),
+        first_frame_candidates_version_id:
+          options?.reuse?.candidates_version_id ?? options?.candidatesVersionId,
+        reuse_analysis_version_id: options?.reuse?.analysis_version_id,
+        reuse_shot_card_version_id: options?.reuse?.shot_card_version_id,
       }),
     },
   );
@@ -6255,6 +6288,7 @@ export function readFirstFrameSelectionPayload(
   return {
     first_frame_candidates_version_id:
       payload.first_frame_candidates_version_id,
+    ...(isFirstFrameReuse(payload.reuse) ? { reuse: payload.reuse } : {}),
     first_frame_asset_id: payload.first_frame_asset_id,
   };
 }

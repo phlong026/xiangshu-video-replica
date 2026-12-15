@@ -106,6 +106,19 @@ class ConfirmFirstFrameRequest(BaseModel):
     # 历史版本放开：显式指定候选版本（可指向历史版本）时，该图从此版本里
     # 选定；缺省时仍只接受当前（最新）候选集。
     first_frame_candidates_version_id: str | None = Field(default=None, min_length=1)
+    reuse_analysis_version_id: str | None = Field(default=None, min_length=1)
+    reuse_shot_card_version_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def require_complete_reuse_target(self) -> ConfirmFirstFrameRequest:
+        if self.reuse_analysis_version_id or self.reuse_shot_card_version_id:
+            if not (
+                self.first_frame_candidates_version_id
+                and self.reuse_analysis_version_id
+                and self.reuse_shot_card_version_id
+            ):
+                raise ValueError("复用首帧必须指定候选、拆解和分镜版本。")
+        return self
 
 
 class VersionResponse(BaseModel):
@@ -444,6 +457,8 @@ def confirm_project_first_frame(
                 actor=actor,
                 allow_unverified=request.allow_unverified,
                 first_frame_candidates_version_id=request.first_frame_candidates_version_id,
+                reuse_analysis_version_id=request.reuse_analysis_version_id,
+                reuse_shot_card_version_id=request.reuse_shot_card_version_id,
             )
         )
 
