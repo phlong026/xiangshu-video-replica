@@ -49,15 +49,6 @@ function Harness({
   });
   mocks.useStudio.mockReturnValue({
     state: { draft },
-    data: {
-      projects: [
-        {
-          id: draft.projectId,
-          name: "复刻项目",
-          reference_asset_id: referenceAssetId,
-        },
-      ],
-    },
     user: { id: "u1", role: "customer" },
     review: false,
     patchDraft: (patch: Partial<StudioDraft>) =>
@@ -65,7 +56,7 @@ function Harness({
   });
   return (
     <>
-      <ReplicaNarration />
+      <ReplicaNarration referenceAssetId={referenceAssetId ?? undefined} />
       <button
         type="button"
         onClick={() =>

@@ -29,6 +29,7 @@ from app.character_reference_matching import (
 from app.characters import character_is_available, get_project_main_character, read_character
 from app.db_portable import BusinessConnection, BusinessRow
 from app.external_calls import CallTimer, endpoint_from_url, record_external_call, recorded_urlopen
+from app.first_frame_guards import require_first_frame_idle, require_stable_first_frame_inputs
 from app.h3_prompts import opening_frame_requires_alignment
 from app.image_dimensions import scan_jpeg_dimensions
 from app.net_safety import FAKE_IP_NETWORK
@@ -1677,7 +1678,23 @@ def resolve_project_appearance_spec(
     source_timestamp_seconds: float | None,
     shot_card_version_id: str | None = None,
 ) -> ProjectAppearanceSpec:
-    analysis_version = latest_version(conn, project_id, "analysis")
+    return _appearance_for_analysis(
+        conn,
+        project_id=project_id,
+        analysis_version=latest_version(conn, project_id, "analysis"),
+        source_timestamp_seconds=source_timestamp_seconds,
+        shot_card_version_id=shot_card_version_id,
+    )
+
+
+def _appearance_for_analysis(
+    conn: BusinessConnection,
+    *,
+    project_id: str,
+    analysis_version: BusinessRow | None,
+    source_timestamp_seconds: float | None,
+    shot_card_version_id: str | None,
+) -> ProjectAppearanceSpec:
     if shot_card_version_id is not None:
         shot_card = latest_version(conn, project_id, "shot_card")
         if shot_card is None or str(shot_card["id"]) != shot_card_version_id:
@@ -2494,6 +2511,8 @@ def confirm_first_frame(
     actor: CurrentUser,
     allow_unverified: bool = False,
     first_frame_candidates_version_id: str | None = None,
+    reuse_analysis_version_id: str | None = None,
+    reuse_shot_card_version_id: str | None = None,
     review_mode: str = "HUMAN_CONFIRMATION",
     quality_override: bool = False,
 ) -> BusinessRow:
@@ -2511,17 +2530,38 @@ def confirm_first_frame(
         entity_id=project_id,
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="first_frame.confirm")
-    if first_frame_candidates_version_id is None:
-        candidate_version = current_first_frame_candidates(conn, project_id=project_id)
+    reuse = None
+    if reuse_analysis_version_id is not None or reuse_shot_card_version_id is not None:
+        if not (
+            review_mode == "HUMAN_CONFIRMATION"
+            and first_frame_candidates_version_id
+            and reuse_analysis_version_id
+            and reuse_shot_card_version_id
+        ):
+            raise stale_first_frame_inputs()
+        require_stable_first_frame_inputs(conn, project_id)
+        require_first_frame_idle(conn, project_id)
+        reuse = {
+            "candidates_version_id": first_frame_candidates_version_id,
+            "analysis_version_id": reuse_analysis_version_id,
+            "shot_card_version_id": reuse_shot_card_version_id,
+        }
+        # 即使别的窗口已生成新图，也不能退回宽松的历史版本确认路径。
+        candidate_version = current_first_frame_candidates(
+            conn, project_id=project_id, requested_reuse=reuse
+        )
+    elif first_frame_candidates_version_id is None:
+        candidate_version = current_first_frame_candidates(
+            conn, project_id=project_id, accept_reviewed_reuse=False
+        )
     else:
         latest = latest_version(conn, project_id=project_id, kind=FIRST_FRAME_CANDIDATES_KIND)
         if latest is not None and str(latest["id"]) == first_frame_candidates_version_id:
-            # 显式指向当前（最新）候选版本：保持严格契约，输入新鲜度校验照跑。
-            candidate_version = current_first_frame_candidates(conn, project_id=project_id)
+            candidate_version = current_first_frame_candidates(
+                conn, project_id=project_id, accept_reviewed_reuse=False
+            )
         else:
-            # 历史候选版本放开：用户显式选择了旧版本里已付费生成的图，只校验
-            # 版本存在且属于本项目；不再要求“仍是最新”或输入未变化——历史图
-            # 天然基于旧输入，「基于旧输入生成」的警示由前端承担。
+            # 历史图保留原有的显式确认入口；重新拆解复用必须走上面的严格校验。
             candidate_version = first_frame_candidates_version_by_id(
                 conn, project_id=project_id, version_id=first_frame_candidates_version_id
             )
@@ -2567,6 +2607,11 @@ def confirm_first_frame(
         # 三选一）。全自动链路在候选无质检结果时必须显式传此标记——
         # review_mode=AUTO_PIPELINE 不构成人工确认，不能冒充（评审 A-r2#2）。
         selection_payload["quality_override"] = True
+    if reuse is not None:
+        selection_payload["reuse"] = reuse
+        previous = latest_version(conn, project_id, FIRST_FRAME_SELECTION_KIND)
+        if previous is not None and json.loads(str(previous["payload_json"])) == selection_payload:
+            return previous
     row = insert_version(
         conn,
         project_id=project_id,
@@ -2581,7 +2626,11 @@ def confirm_first_frame(
         action="first_frame.confirm",
         entity_type="version",
         entity_id=str(row["id"]),
-        metadata={"project_id": project_id, "first_frame_asset_id": first_frame_asset_id},
+        metadata={
+            "project_id": project_id,
+            "first_frame_asset_id": first_frame_asset_id,
+            **({"reuse": reuse} if reuse else {}),
+        },
     )
     return row
 
@@ -2777,7 +2826,77 @@ def resolve_first_frame_character_inputs(
     )
 
 
-def current_first_frame_candidates(conn: BusinessConnection, *, project_id: str) -> BusinessRow:
+def _first_frame_reuse_target(
+    conn: BusinessConnection,
+    *,
+    project_id: str,
+    candidates: BusinessRow,
+    payload: dict[str, Any],
+    selection: dict[str, object],
+    analysis: BusinessRow,
+) -> dict[str, str]:
+    """允许人工复核同一原片和同一源画面上的旧图，保留生成时的原始证据。"""
+    appearance = payload["project_appearance"]
+    source = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
+    shot = latest_version(conn, project_id, "shot_card")
+    if (
+        payload.get("schema_version") != FIRST_FRAME_SCHEMA_VERSION
+        or payload.get("reconstruction_mode") != FIRST_FRAME_RECONSTRUCTION_MODE
+        or not appearance.get("fingerprint")
+        or not payload.get("source_frame_asset_id")
+        or payload["source_frame_asset_id"] != selection.get("source_frame_asset_id")
+        or payload["source_frame_asset_id"] != candidates["asset_id"]
+        or _appearance_number(selection.get("timestamp_seconds")) is None
+        or selection["timestamp_seconds"] != appearance.get("source_timestamp_seconds")
+        or source is None
+        or source["id"] != selection.get("source_frame_candidates_version_id")
+        or source["asset_id"] != analysis["asset_id"]
+        or not analysis["asset_id"]
+        or shot is None
+        or shot["asset_id"] != analysis["asset_id"]
+    ):
+        raise stale_first_frame_inputs()
+    source_payload = json.loads(str(source["payload_json"]))
+    shot_payload = json.loads(str(shot["payload_json"]))
+    if (
+        not isinstance(source_payload, dict)
+        or source_payload.get("source_asset_id") != analysis["asset_id"]
+        or not isinstance(shot_payload, dict)
+        or shot_payload.get("source_analysis_version_id") != analysis["id"]
+        or not shot_payload.get("shots")
+    ):
+        raise stale_first_frame_inputs()
+    # 重新上传过参考视频时，即便新视频尚未拆解，也不能继续使用旧片的确认。
+    original = conn.execute(
+        """
+        SELECT 1 FROM versions
+        WHERE id = %s AND project_id = %s AND kind = 'analysis' AND asset_id = %s
+          AND asset_id = (
+              SELECT id FROM assets
+              WHERE project_id = %s AND (kind = 'reference_video' OR
+                  (kind = 'video'
+                   AND storage_uri LIKE '%%/projects/' || project_id || '/uploads/%%'))
+              ORDER BY created_at DESC, id DESC LIMIT 1
+          )
+        """,
+        (appearance["source_analysis_version_id"], project_id, analysis["asset_id"], project_id),
+    ).fetchone()
+    if original is None:
+        raise stale_first_frame_inputs()
+    return {
+        "candidates_version_id": str(candidates["id"]),
+        "analysis_version_id": str(analysis["id"]),
+        "shot_card_version_id": str(shot["id"]),
+    }
+
+
+def current_first_frame_candidates(
+    conn: BusinessConnection,
+    *,
+    project_id: str,
+    requested_reuse: dict[str, str] | None = None,
+    accept_reviewed_reuse: bool = True,
+) -> BusinessRow:
     candidates = latest_version(conn, project_id, FIRST_FRAME_CANDIDATES_KIND)
     if candidates is None:
         raise first_frame_error(
@@ -2805,15 +2924,66 @@ def current_first_frame_candidates(conn: BusinessConnection, *, project_id: str)
         raise first_frame_error(
             409, "FIRST_FRAME_CANDIDATES_INVALID", "Generate first-frame candidates again."
         )
-    require_current_first_frame_inputs(
+    project_appearance = payload.get("project_appearance")
+    original_analysis_id = (
+        project_appearance.get("source_analysis_version_id")
+        if isinstance(project_appearance, dict)
+        else None
+    )
+    analysis = (
+        latest_version(conn, project_id, "analysis")
+        if isinstance(project_appearance, dict)
+        else None
+    )
+    reanalyzed = (
+        isinstance(original_analysis_id, str)
+        and analysis is not None
+        and analysis["id"] != original_analysis_id
+    )
+    source_selection = require_current_first_frame_inputs(
         conn,
         project_id=project_id,
         source_frame_selection_version_id=source_version_id,
         main_character_version_id=main_character_version_id,
         character_reference_selection_id=reference_selection_id,
         character_version_id=character_version_id,
+        require_usable_character=reanalyzed,
     )
-    project_appearance = payload.get("project_appearance")
+    if analysis is not None and reanalyzed:
+        target = _first_frame_reuse_target(
+            conn,
+            project_id=project_id,
+            candidates=candidates,
+            payload=payload,
+            selection=source_selection,
+            analysis=analysis,
+        )
+        if requested_reuse == target:
+            return candidates
+        if requested_reuse is None and accept_reviewed_reuse:
+            review = latest_version(conn, project_id, FIRST_FRAME_SELECTION_KIND)
+            if review is not None:
+                reviewed = json.loads(str(review["payload_json"]))
+                if (
+                    isinstance(reviewed, dict)
+                    and reviewed.get("review_mode") == "HUMAN_CONFIRMATION"
+                    and review["created_by_user_id"]
+                    and reviewed.get("reviewed_by_user_id") == review["created_by_user_id"]
+                    and reviewed.get("first_frame_candidates_version_id") == candidates["id"]
+                    and reviewed.get("first_frame_asset_id") == review["asset_id"]
+                    and reviewed.get("reuse") == target
+                ):
+                    return candidates
+        raise HTTPException(
+            409,
+            detail={
+                "code": "FIRST_FRAME_CANDIDATES_STALE",
+                "message": "分镜已更新，请核对后免费复用已有首帧。",
+                "reuse": target,
+            },
+        )
+    if requested_reuse is not None:
+        raise stale_first_frame_inputs()
     if isinstance(project_appearance, dict):
         stored_fingerprint = project_appearance.get("fingerprint")
         raw_timestamp = project_appearance.get("source_timestamp_seconds")
@@ -2823,9 +2993,10 @@ def current_first_frame_candidates(conn: BusinessConnection, *, project_id: str)
             else None
         )
         shot_version = project_appearance.get("shot_card_version_id")
-        current_appearance = resolve_project_appearance_spec(
+        current_appearance = _appearance_for_analysis(
             conn,
             project_id=project_id,
+            analysis_version=analysis,
             source_timestamp_seconds=source_timestamp_seconds,
             shot_card_version_id=shot_version if isinstance(shot_version, str) else None,
         )
@@ -2891,7 +3062,7 @@ def require_current_first_frame_inputs(
     character_reference_selection_id: str | None = None,
     character_version_id: str | None = None,
     require_usable_character: bool = False,
-) -> None:
+) -> dict[str, object]:
     if character_reference_selection_id is not None and character_version_id is not None:
         try:
             source_selection = current_source_frame_selection(conn, project_id=project_id)
@@ -2914,7 +3085,7 @@ def require_current_first_frame_inputs(
             != main_character_version_id
         ):
             raise stale_first_frame_inputs()
-        return
+        return source_selection
     if character_reference_selection_id is not None or character_version_id is not None:
         raise stale_first_frame_inputs()
 
@@ -2941,6 +3112,7 @@ def require_current_first_frame_inputs(
             "FIRST_FRAME_CANDIDATES_STALE",
             "Generate first-frame candidates again using the current source frame and character.",
         )
+    return source_selection
 
 
 def stale_first_frame_inputs() -> HTTPException:
