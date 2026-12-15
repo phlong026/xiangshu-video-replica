@@ -58,6 +58,10 @@ const candidatesVersion = {
     provider: "apilio",
     model: "nano-banana-pro-2k",
     prompt: "replace the person",
+    source_frame_selection_version_id:
+      referenceSelection.source_frame_version_id,
+    character_reference_selection_id: referenceSelection.id,
+    character_version_id: referenceSelection.character_version_id,
     candidates: [
       {
         asset_id: "first-1",
@@ -638,6 +642,34 @@ describe("FirstFrameSelection", () => {
     fireEvent.click(screen.getByRole("button", { name: "重试读取首帧任务" }));
     await waitFor(() => expect(regenerate).toBeEnabled());
     expect(generateFirstFrames).not.toHaveBeenCalled();
+  });
+
+  it("其他窗口正在拆解时提示等待，明确拒绝的提交不需要核对回执", async () => {
+    const message = "分镜或源画面正在更新，请完成后确认源画面，再生成首帧。";
+    vi.mocked(generateFirstFrames).mockRejectedValueOnce(
+      Object.assign(new Error(message), {
+        status: 409,
+        code: "FIRST_FRAME_INPUTS_UPDATING",
+      }),
+    );
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+      />,
+    );
+    const generate = await screen.findByRole("button", {
+      name: "重新生成候选",
+    });
+    await waitFor(() => expect(generate).toBeEnabled());
+    fireEvent.click(generate);
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByText(/请先核对原任务/)).toBeNull();
+    expect(generate).toBeEnabled();
+    expect(generateFirstFrames).toHaveBeenCalledOnce();
   });
 
   it.each(["未生成过", "旧任务失败", "旧任务已成功"])(
@@ -1238,6 +1270,313 @@ describe("FirstFrameSelection", () => {
     expect(getAssetDownloadUrl).toHaveBeenCalledTimes(2);
     expect(generateFirstFrames).not.toHaveBeenCalled();
     expect(confirmFirstFrame).not.toHaveBeenCalled();
+  });
+
+  const reuse = {
+    candidates_version_id: candidatesVersion.id,
+    analysis_version_id: "analysis-3",
+    shot_card_version_id: "shot-3",
+  };
+  const reuseProps = {
+    projectId: "project-1",
+    sourceFrameSelectionId: "source-selection-1",
+    referenceSelection,
+    analysisVersionId: reuse.analysis_version_id,
+    currentShotCardVersionId: reuse.shot_card_version_id,
+    simplified: true,
+    banded: true,
+  };
+  const oldSelection = {
+    ...candidatesVersion,
+    id: "selection-2",
+    kind: "first_frame_selection",
+    payload: {
+      first_frame_candidates_version_id: candidatesVersion.id,
+      first_frame_asset_id: "first-1",
+    },
+  };
+  const reusedSelection = {
+    ...oldSelection,
+    id: "selection-3",
+    payload: { ...oldSelection.payload, reuse },
+  };
+
+  it("重新拆解后保留原图供核对，明确免费确认后才能继续，不发起生图", async () => {
+    const onSelectionChange = vi.fn();
+    vi.mocked(getLatestProjectFirstFrameSelection).mockResolvedValue({
+      version: oldSelection,
+      stale: false,
+    });
+    const { rerender } = render(
+      <FirstFrameSelection
+        {...reuseProps}
+        analysisVersionId="analysis-2"
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    await waitFor(() =>
+      expect(onSelectionChange).toHaveBeenCalledWith(oldSelection),
+    );
+    onSelectionChange.mockClear();
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      version: null,
+      stale: true,
+      reuse,
+    });
+    vi.mocked(confirmFirstFrame).mockResolvedValue(reusedSelection);
+    vi.mocked(getLatestFirstFrameTask).mockResolvedValue({
+      ...pendingFirstFrameTask,
+      status: "SUCCEEDED",
+      stage: "SUCCEEDED",
+      result_version_id: candidatesVersion.id,
+    });
+    rerender(
+      <FirstFrameSelection
+        {...reuseProps}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const confirm = await screen.findByRole("button", {
+      name: "免费复用此首帧",
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    expect(screen.getByRole("radio", { name: /首帧候选 1/ })).toBeChecked();
+    expect(screen.getByText(/请核对.*新分镜/)).toBeVisible();
+    expect(screen.getByText("重新生成预计 2 积分/次")).toBeVisible();
+    expect(onSelectionChange).toHaveBeenLastCalledWith(null);
+    expect(onSelectionChange).not.toHaveBeenCalledWith(oldSelection);
+    expect(screen.getByRole("button", { name: /付费重新生成/ })).toBeEnabled();
+    fireEvent.click(confirm);
+    await waitFor(() =>
+      expect(onSelectionChange).toHaveBeenLastCalledWith(reusedSelection),
+    );
+    expect(confirmFirstFrame).toHaveBeenCalledWith("project-1", "first-1", {
+      reuse,
+    });
+    fireEvent.click(screen.getByRole("radio", { name: /首帧候选 2/ }));
+    fireEvent.click(screen.getByRole("button", { name: "免费复用此首帧" }));
+    expect(confirmFirstFrame).toHaveBeenLastCalledWith("project-1", "first-2", {
+      reuse,
+    });
+    expect(generateFirstFrames).not.toHaveBeenCalled();
+  });
+
+  it("再进项目可从已确认记录恢复免费复用关系，允许改选同批候选", async () => {
+    vi.mocked(getLatestProjectFirstFrameSelection).mockResolvedValue({
+      version: reusedSelection,
+      stale: false,
+    });
+    const onSelectionChange = vi.fn();
+    render(
+      <FirstFrameSelection
+        {...reuseProps}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const confirm = await screen.findByRole("button", {
+      name: "免费复用此首帧",
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    expect(onSelectionChange).toHaveBeenLastCalledWith(reusedSelection);
+    fireEvent.click(screen.getByRole("radio", { name: /首帧候选 2/ }));
+    fireEvent.click(confirm);
+    expect(confirmFirstFrame).toHaveBeenCalledWith("project-1", "first-2", {
+      reuse,
+    });
+  });
+
+  it.each([
+    "analysis_version_id",
+    "shot_card_version_id",
+    "candidates_version_id",
+  ] as const)("复用提示与当前 %s 不一致时不允许确认旧图", async (field) => {
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      version: null,
+      stale: true,
+      reuse: { ...reuse, [field]: "outdated" },
+    });
+    render(<FirstFrameSelection {...reuseProps} />);
+    await waitFor(() => expect(getLatestFirstFrameTask).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: "免费复用此首帧" })).toBeNull();
+    expect(screen.getByRole("button", { name: "确认此首帧" })).toBeDisabled();
+  });
+
+  it.each(["只读", "在途", "待核对", "拆解中", "查询失败"])(
+    "%s时保留免费复用预览并禁用确认",
+    async (mode) => {
+      vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+        version: null,
+        stale: true,
+        reuse,
+      });
+      if (mode === "待核对")
+        vi.mocked(getLatestFirstFrameTask).mockResolvedValue({
+          ...pendingFirstFrameTask,
+          status: "SUBMISSION_UNCERTAIN",
+          stage: "NEEDS_REVIEW",
+        });
+      if (mode === "在途") {
+        vi.mocked(getLatestFirstFrameTask).mockResolvedValue(
+          pendingFirstFrameTask,
+        );
+        vi.mocked(resumeFirstFrameGeneration).mockReturnValueOnce(
+          new Promise(() => undefined),
+        );
+      }
+      if (mode === "查询失败")
+        vi.mocked(getLatestFirstFrameTask).mockRejectedValueOnce(
+          new Error("offline"),
+        );
+      render(
+        <FirstFrameSelection
+          {...reuseProps}
+          readOnly={mode === "只读"}
+          generationBlockedReason={mode === "拆解中" ? "正在拆解" : undefined}
+        />,
+      );
+      await screen.findByAltText("首帧候选 1");
+      const confirm = screen.getByRole("button", { name: "免费复用此首帧" });
+      expect(confirm).toBeDisabled();
+      fireEvent.click(confirm);
+      expect(confirmFirstFrame).not.toHaveBeenCalled();
+    },
+  );
+
+  it("浏览历史再切回最新候选，仍可免费复用，取消付费确认不生图", async () => {
+    const older = {
+      ...candidatesVersion,
+      id: "candidates-1",
+      version_number: 1,
+    };
+    vi.mocked(getProjectFirstFrameHistory).mockResolvedValue([
+      candidatesVersion,
+      older,
+    ]);
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      version: null,
+      stale: true,
+      reuse,
+    });
+    render(<FirstFrameSelection {...reuseProps} />);
+    fireEvent.click(await screen.findByRole("button", { name: "版本 #1" }));
+    await screen.findByText(/正在查看历史版本/);
+    expect(screen.queryByRole("button", { name: "免费复用此首帧" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "版本 #2" }));
+    const free = await screen.findByRole("button", { name: "免费复用此首帧" });
+    await waitFor(() => expect(free).toBeEnabled());
+    const paid = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "付费重新生成" }));
+      expect(paid).toHaveBeenCalledWith(expect.stringContaining("2 积分"));
+      expect(generateFirstFrames).not.toHaveBeenCalled();
+    } finally {
+      paid.mockRestore();
+    }
+    fireEvent.click(free);
+    expect(confirmFirstFrame).toHaveBeenCalledWith("project-1", "first-2", {
+      reuse,
+    });
+  });
+
+  it("新一批候选产生后，不用原复用确认解锁生成", async () => {
+    const newer = {
+      ...candidatesVersion,
+      id: "candidates-3",
+      version_number: 3,
+    };
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      version: newer,
+      stale: false,
+    });
+    vi.mocked(getLatestProjectFirstFrameSelection).mockResolvedValue({
+      version: reusedSelection,
+      stale: false,
+    });
+    vi.mocked(getProjectFirstFrameHistory).mockResolvedValue([
+      newer,
+      candidatesVersion,
+    ]);
+    const onSelectionChange = vi.fn();
+    render(
+      <FirstFrameSelection
+        {...reuseProps}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    await waitFor(() => expect(getLatestFirstFrameTask).toHaveBeenCalled());
+    expect(onSelectionChange).toHaveBeenLastCalledWith(null);
+    expect(onSelectionChange).not.toHaveBeenCalledWith(reusedSelection);
+    expect(screen.queryByRole("button", { name: "免费复用此首帧" })).toBeNull();
+  });
+
+  it.each([
+    "source_frame_selection_version_id",
+    "character_version_id",
+    "character_reference_selection_id",
+  ] as const)("复用的 %s 与页面不符时清空上游并拒绝确认", async (field) => {
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      version: null,
+      stale: true,
+      reuse,
+    });
+    vi.mocked(getLatestProjectFirstFrameSelection).mockResolvedValue({
+      version: oldSelection,
+      stale: false,
+    });
+    vi.mocked(getProjectFirstFrameHistory).mockResolvedValue([
+      {
+        ...candidatesVersion,
+        payload: { ...candidatesVersion.payload, [field]: "outdated" },
+      },
+    ]);
+    const onSelectionChange = vi.fn();
+    render(
+      <FirstFrameSelection
+        {...reuseProps}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    await waitFor(() => expect(getLatestFirstFrameTask).toHaveBeenCalled());
+    expect(onSelectionChange).toHaveBeenLastCalledWith(null);
+    expect(screen.queryByRole("button", { name: "免费复用此首帧" })).toBeNull();
+    expect(screen.getByRole("button", { name: "确认此首帧" })).toBeDisabled();
+  });
+
+  it("防止复用确认连点，分镜切换后丢弃旧确认回包", async () => {
+    const onSelectionChange = vi.fn();
+    vi.mocked(getLatestProjectFirstFrames).mockResolvedValue({
+      version: null,
+      stale: true,
+      reuse,
+    });
+    let finish!: (value: typeof reusedSelection) => void;
+    vi.mocked(confirmFirstFrame).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const { rerender } = render(
+      <FirstFrameSelection
+        {...reuseProps}
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    const confirm = await screen.findByRole("button", {
+      name: "免费复用此首帧",
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    expect(confirmFirstFrame).toHaveBeenCalledOnce();
+    rerender(
+      <FirstFrameSelection
+        {...reuseProps}
+        currentShotCardVersionId="shot-4"
+        onSelectionChange={onSelectionChange}
+      />,
+    );
+    await act(async () => finish(reusedSelection));
+    expect(onSelectionChange).not.toHaveBeenCalledWith(reusedSelection);
   });
 
   it("treats a stale latest generation as an upstream gate instead of a load error", async () => {

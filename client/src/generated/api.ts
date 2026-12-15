@@ -10991,6 +10991,10 @@ export interface components {
       allow_unverified: boolean;
       /** First Frame Candidates Version Id */
       first_frame_candidates_version_id?: string | null;
+      /** Reuse Analysis Version Id */
+      reuse_analysis_version_id?: string | null;
+      /** Reuse Shot Card Version Id */
+      reuse_shot_card_version_id?: string | null;
     };
     /** ConfirmNotChargedRequest */
     ConfirmNotChargedRequest: {

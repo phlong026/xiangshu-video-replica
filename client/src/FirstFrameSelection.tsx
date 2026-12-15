@@ -5,6 +5,7 @@ import {
   confirmFirstFrame,
   type FirstFrameCandidate,
   type FirstFrameModel,
+  type FirstFrameReuse,
   type FirstFrameTask,
   type GenerateFirstFramesInput,
   generateFirstFrames,
@@ -29,6 +30,8 @@ type PendingFirstFrameGeneration = {
 };
 
 export function FirstFrameSelection({
+  analysisVersionId,
+  currentShotCardVersionId,
   banded = false,
   legacyCharacterSelected = false,
   onBusyChange,
@@ -43,6 +46,9 @@ export function FirstFrameSelection({
 }: {
   /** 三带布局（控制带 / 媒体带 / 操作带）：供复刻页第 2 节与左栏媒体框对齐。 */
   banded?: boolean;
+  // 复用核对的是本次拆解及其完整分镜，生成时的开场修订仍单独传入。
+  analysisVersionId?: string;
+  currentShotCardVersionId?: string;
   legacyCharacterSelected?: boolean;
   onBusyChange?: (isBusy: boolean) => void;
   onSelectionChange?: (selection: AnalysisVersion | null) => void;
@@ -60,8 +66,8 @@ export function FirstFrameSelection({
   // 数据库里版本号最大的候选版本：输入过期时 latest 端点为 null，前端以历史
   // 列表首项为准，用于区分“浏览历史版本”与“浏览最新版本”。
   const [latestVersionId, setLatestVersionId] = useState("");
-  // 最新候选相对上游输入是否已过期（b5 输入新鲜度）：过期后最新候选不可确认，
-  // 历史版本确认不受影响（问题3：历史版本全面放开+警示）。
+  // 只允许服务端明确标为可复用的过期候选重新确认。查看历史不改变当前绑定。
+  const [reuse, setReuse] = useState<FirstFrameReuse>();
   const [candidatesStale, setCandidatesStale] = useState(false);
   const [history, setHistory] = useState<AnalysisVersion[]>([]);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
@@ -116,10 +122,14 @@ export function FirstFrameSelection({
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
   const referenceSelectionId = referenceSelection?.id ?? "";
+  const characterVersionId = referenceSelection?.character_version_id;
   const inputContext = [
     projectId,
+    analysisVersionId ?? "",
+    currentShotCardVersionId ?? "",
     sourceFrameSelectionId ?? "",
     referenceSelectionId,
+    characterVersionId ?? "",
     legacyCharacterSelected ? "legacy" : "versioned",
   ].join("\0");
   const [loadedInputContext, setLoadedInputContext] = useState(inputContext);
@@ -128,10 +138,7 @@ export function FirstFrameSelection({
   const contextLoading = isLoading || loadedInputContext !== inputContext;
   const materialReady = versionInputContext === inputContext;
   const confirmationBindingKey = [
-    projectId,
-    sourceFrameSelectionId ?? "",
-    referenceSelectionId,
-    legacyCharacterSelected ? "legacy" : "versioned",
+    inputContext,
     version?.id ?? "",
     selectedAssetId,
     aspectRatio,
@@ -188,13 +195,47 @@ export function FirstFrameSelection({
         currentCandidateVersionId.current = latestState.stale
           ? undefined
           : (latest?.id ?? null);
-        const displayVersion = preferredVersion ?? latest;
         const confirmedSelection = selection.version
           ? readFirstFrameSelectionPayload(selection.version)
           : null;
         const confirmedAssetId = confirmedSelection?.first_frame_asset_id;
         const confirmedCandidatesVersionId =
           confirmedSelection?.first_frame_candidates_version_id;
+        // 首次使用 409 中的复用信息。确认后 latest 恢复正常，改选同批图片
+        // 仍要从已确认记录带回版本，不能用普通确认覆盖复用关系。
+        const offeredReuse = latestState.stale
+          ? latestState.reuse
+          : confirmedCandidatesVersionId === latest?.id
+            ? confirmedSelection?.reuse
+            : undefined;
+        const latestInputs = versions[0]?.payload;
+        if (
+          offeredReuse &&
+          (offeredReuse.analysis_version_id !== analysisVersionId ||
+            offeredReuse.shot_card_version_id !== currentShotCardVersionId ||
+            offeredReuse.candidates_version_id !== versions[0]?.id ||
+            versions[0].project_id !== projectId ||
+            latestInputs.source_frame_selection_version_id !==
+              sourceFrameSelectionId ||
+            (referenceSelectionId &&
+              (latestInputs.character_reference_selection_id !==
+                referenceSelectionId ||
+                latestInputs.character_version_id !== characterVersionId)) ||
+            (latest && latest.id !== offeredReuse.candidates_version_id))
+        ) {
+          setReuse(undefined);
+          setVersion(null);
+          setSelectedAssetId("");
+          throw new Error("分镜或首帧候选已变化，请重新读取项目。");
+        }
+        const displayVersion =
+          preferredVersion ?? latest ?? (offeredReuse ? versions[0] : null);
+        const displayedReuse =
+          offeredReuse &&
+          displayVersion?.id === offeredReuse.candidates_version_id
+            ? offeredReuse
+            : undefined;
+        setReuse(displayedReuse);
         // 问题3（历史版本全面放开+警示）：确认可能指向历史候选版本（用户
         // 显式选了旧版本里已付费的图）。在历史列表里按 id 定位该版本做候选
         // 校验，而不是强求等于最新版本；版本超出最近历史窗口时不再深校验，
@@ -209,12 +250,15 @@ export function FirstFrameSelection({
         const confirmedCandidatesPayload = confirmedCandidatesVersion
           ? readFirstFrameCandidates(confirmedCandidatesVersion)
           : null;
-        // 最新候选的确认仍受输入新鲜度约束：输入更新后原确认失效，需重新
-        // 生成并确认；指向历史版本的确认不受影响。
-        const confirmationSuperseded =
-          latestState.stale &&
-          typeof confirmedCandidatesVersionId === "string" &&
-          confirmedCandidatesVersionId === newestCandidatesVersionId;
+        // 可以预览旧图不代表已按新分镜确认，不能提前解锁后续合成。
+        // 复用确认只针对最新候选。后续出了新图，旧复用记录不能作为历史确认继续使用。
+        const confirmationSuperseded = confirmedSelection?.reuse
+          ? latestState.stale ||
+            !offeredReuse ||
+            (!referenceSelectionId && !legacyCharacterSelected)
+          : latestState.stale &&
+            (Boolean(offeredReuse) ||
+              confirmedCandidatesVersionId === newestCandidatesVersionId);
         const currentSelection =
           !selection.stale &&
           typeof confirmedAssetId === "string" &&
@@ -295,6 +339,22 @@ export function FirstFrameSelection({
         if (displayVersion.id !== newestCandidatesVersionId) {
           // 问题3：历史版本放开为可选、可确认；确认时给出“基于旧输入生成”警示。
           setStatus("正在查看历史版本（基于旧输入），可选中后确认。");
+        } else if (displayedReuse && latestState.stale) {
+          const previous =
+            confirmedCandidatesVersionId === displayVersion.id
+              ? payload.candidates.find(
+                  (candidate) => candidate.asset_id === confirmedAssetId,
+                )
+              : undefined;
+          setSelectedAssetId(
+            previous?.asset_id ??
+              (latestCandidate?.quality?.passed === false
+                ? ""
+                : (latestCandidate?.asset_id ?? "")),
+          );
+          setStatus(
+            "视频已重新拆解。请核对首帧中的人物、场景和动作是否符合新分镜，确认复用不扣积分。",
+          );
         } else if (latestState.stale || selection.stale) {
           setStatus("上游输入已更新，请重新生成首帧。");
         } else if (currentSelection !== null) {
@@ -358,6 +418,9 @@ export function FirstFrameSelection({
       }
     },
     [
+      analysisVersionId,
+      characterVersionId,
+      currentShotCardVersionId,
       legacyCharacterSelected,
       inputContext,
       onSelectionChange,
@@ -393,8 +456,16 @@ export function FirstFrameSelection({
         if (watchId !== generationWatchId.current) {
           return;
         }
-        // 提交可能已被受理，但尚未收到任务编号。复核前不能用新键再开一笔。
-        setTaskRead({ key: taskReadKey, failed: true });
+        // 输入更新中是建单前明确拒绝。其余异常可能已受理，复核前不能用新键再开一笔。
+        const rejectedBeforeEnqueue =
+          requestError instanceof Error &&
+          "status" in requestError &&
+          requestError.status === 409 &&
+          "code" in requestError &&
+          requestError.code === "FIRST_FRAME_INPUTS_UPDATING";
+        if (!rejectedBeforeEnqueue) {
+          setTaskRead({ key: taskReadKey, failed: true });
+        }
         setError(
           requestError instanceof Error
             ? requestError.message
@@ -500,6 +571,13 @@ export function FirstFrameSelection({
   const isHistoryVersion = Boolean(version && version.id !== latestVersionId);
   // 输入过期（b5）只锁最新候选的确认：历史版本仍可选可确认（问题3）。
   const isStaleLatestVersion = candidatesStale && !isHistoryVersion;
+  const displayedReuse =
+    materialReady && version?.id === reuse?.candidates_version_id
+      ? reuse
+      : undefined;
+  const confirmationBlocked =
+    candidateReadFailed ||
+    (displayedReuse ? !canGenerate : isStaleLatestVersion);
   const selectedPreview = previewUrls[selectedAssetId];
   const comparisonReady =
     payload?.review_mode !== "HUMAN_CONFIRMATION" ||
@@ -537,6 +615,13 @@ export function FirstFrameSelection({
       setError("请先确认当前源画面和人物参考图，再生成新的置换首帧。");
       return;
     }
+    if (
+      displayedReuse &&
+      !window.confirm(
+        `可以免费复用现有首帧。重新生成一张预计消耗 ${batchCredits} 积分，确定继续吗？`,
+      )
+    )
+      return;
     const binding = referenceSelection
       ? {
           character_version_id: referenceSelection.character_version_id,
@@ -569,15 +654,20 @@ export function FirstFrameSelection({
   }
 
   async function handleConfirm() {
-    if (readOnly || contextLoading || !materialReady) {
+    if (
+      readOnly ||
+      contextLoading ||
+      !materialReady ||
+      isSubmitting ||
+      confirmationBlocked
+    ) {
       return;
     }
     if (
       !selectedAssetId ||
       !selectedPreview ||
       !comparisonReady ||
-      !aspectMatchesVersion ||
-      isStaleLatestVersion
+      !aspectMatchesVersion
     ) {
       setError("请先加载候选首帧预览再确认。");
       return;
@@ -591,10 +681,11 @@ export function FirstFrameSelection({
     setIsSubmitting(true);
     setError("");
     try {
-      // 问题3：历史版本确认向后端指明候选版本（该图基于旧输入生成，上方已
-      // 给警示）；最新版本确认保持原有默认契约（不额外传参）。
-      const selection =
-        isHistoryVersion && version
+      const selection = displayedReuse
+        ? await confirmFirstFrame(projectId, selectedAssetId, {
+            reuse: displayedReuse,
+          })
+        : isHistoryVersion && version
           ? await confirmFirstFrame(projectId, selectedAssetId, {
               candidatesVersionId: version.id,
             })
@@ -605,10 +696,13 @@ export function FirstFrameSelection({
       const selectedIndex = payload?.candidates.findIndex(
         (candidate) => candidate.asset_id === selectedAssetId,
       );
+      if (displayedReuse) setCandidatesStale(false);
       setStatus(
-        isHistoryVersion
-          ? `已确认首帧候选 ${(selectedIndex ?? 0) + 1}（基于旧输入生成），可继续生成视频。`
-          : `已确认首帧候选 ${(selectedIndex ?? 0) + 1}，可继续生成视频。`,
+        displayedReuse
+          ? "已按新分镜确认首帧，本次复用未扣积分。"
+          : isHistoryVersion
+            ? `已确认首帧候选 ${(selectedIndex ?? 0) + 1}（基于旧输入生成），可继续生成视频。`
+            : `已确认首帧候选 ${(selectedIndex ?? 0) + 1}，可继续生成视频。`,
       );
       onSelectionChange?.(selection);
     } catch (requestError) {
@@ -708,8 +802,13 @@ export function FirstFrameSelection({
     !taskNotice &&
     !taskActive &&
     taskRead?.key === taskReadKey;
+  const generationPrice =
+    batchCredits === null
+      ? pricingError || "正在读取费用…"
+      : `${displayedReuse ? "重新生成" : ""}预计 ${batchCredits} 积分/次`;
   const generateButton = (
     <button
+      className={displayedReuse ? "secondary-button" : undefined}
       disabled={
         readOnly ||
         contextLoading ||
@@ -721,20 +820,22 @@ export function FirstFrameSelection({
       onClick={handleGenerate}
       type="button"
     >
-      {isSubmitting
+      {generationStartedAt !== null
         ? "正在生成"
-        : payload
-          ? banded
-            ? "重新生成候选"
-            : "再生成1张"
-          : banded
-            ? "生成候选首帧"
-            : "生成1张首帧"}
+        : displayedReuse
+          ? "付费重新生成"
+          : payload
+            ? banded
+              ? "重新生成候选"
+              : "再生成1张"
+            : banded
+              ? "生成候选首帧"
+              : "生成1张首帧"}
     </button>
   );
   const confirmButton = (
     <button
-      className="secondary-button"
+      className={displayedReuse ? undefined : "secondary-button"}
       disabled={
         readOnly ||
         contextLoading ||
@@ -744,12 +845,16 @@ export function FirstFrameSelection({
         !selectedPreview ||
         !comparisonReady ||
         !aspectMatchesVersion ||
-        isStaleLatestVersion
+        confirmationBlocked
       }
       onClick={handleConfirm}
       type="button"
     >
-      {banded ? "确认此首帧" : "使用这张首帧"}
+      {displayedReuse
+        ? "免费复用此首帧"
+        : banded
+          ? "确认此首帧"
+          : "使用这张首帧"}
     </button>
   );
   const aspectChangedNote =
@@ -947,11 +1052,7 @@ export function FirstFrameSelection({
         <div className="band-act">
           {confirmButton}
           {generateButton}
-          <span className="band-act__price">
-            {batchCredits === null
-              ? pricingError || "正在读取费用…"
-              : `预计 ${batchCredits} 积分/次`}
-          </span>
+          <span className="band-act__price">{generationPrice}</span>
         </div>
         {aspectChangedNote}
         {fakeProviderNote}
@@ -1045,11 +1146,7 @@ export function FirstFrameSelection({
       ) : null}
       <div className="source-frame-actions">
         <p>每次生成1张；选定1张用于视频合成。</p>
-        <p>
-          {batchCredits === null
-            ? pricingError || "正在读取费用…"
-            : `预计 ${batchCredits} 积分/次`}
-        </p>
+        <p>{generationPrice}</p>
         {sceneSettings}
         {aspectSettings}
         {generateButton}

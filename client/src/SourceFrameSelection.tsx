@@ -21,6 +21,7 @@ export function SourceFrameSelection({
   candidatesAlwaysVisible = false,
   featureSuggestion = null,
   onBusyChange,
+  onProcessingChange,
   onConfirmed,
   onSelectionChange,
   projectId,
@@ -34,6 +35,8 @@ export function SourceFrameSelection({
   candidatesAlwaysVisible?: boolean;
   featureSuggestion?: SourceFrameCharacterFeatures | null;
   onBusyChange?: (isBusy: boolean) => void;
+  // 取帧被受理后允许离开页面，但新候选就绪前不能凭旧源画面付费出图。
+  onProcessingChange?: (processing: boolean) => void;
   onConfirmed?: () => void;
   onSelectionChange?: (selection: AnalysisVersion | null) => void;
   projectId: string;
@@ -65,6 +68,10 @@ export function SourceFrameSelection({
   const [manualConfirmationRequired, setManualConfirmationRequired] =
     useState(false);
   const [activeTask, setActiveTask] = useState<SourceFrameTask | null>(null);
+  const processing = contextLoading || isSubmitting || activeTask !== null;
+  useEffect(() => {
+    onProcessingChange?.(processing);
+  }, [onProcessingChange, processing]);
   const [manualTimestamp, setManualTimestamp] = useState(() =>
     defaultManualTimestamp(videoDurationSeconds),
   );

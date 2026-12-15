@@ -33,6 +33,7 @@ from app.external_calls import (
     external_call_model,
     recorded_urlopen,
 )
+from app.first_frame_guards import require_first_frame_idle
 from app.llm_json import parse_llm_json
 from app.storyboard_consistency import (
     SUBJECT_MOTION_STATES,
@@ -2852,6 +2853,7 @@ def enqueue_analysis_task(
             )
         return existing, False
 
+    require_first_frame_idle(conn, project_id)
     task_id = str(uuid4())
     conn.execute(
         """

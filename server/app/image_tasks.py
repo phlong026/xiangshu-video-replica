@@ -25,6 +25,7 @@ from app.character_asset_review import cleanup_publication_objects
 from app.character_identity import read_identity_row, require_identity_active
 from app.character_prompt_contract import h3_scene_contact_sheet_prompt
 from app.db_portable import BusinessConnection, BusinessRow
+from app.first_frame_guards import require_stable_first_frame_inputs
 from app.first_frames import (
     FIRST_FRAME_IMAGE_CONTENT_TYPES,
     FIRST_FRAME_MODELS,
@@ -413,6 +414,7 @@ def enqueue_first_frame_task(
             )
         return cast(BusinessRow, replay)
 
+    require_stable_first_frame_inputs(conn, project_id)
     # Preparation is read-only and gives the request hash the exact upstream
     # versions/assets the provider will consume.
     plan = prepare_first_frame_generation(
@@ -1017,6 +1019,9 @@ def prepare_first_frame_task(
     quality_inspector_factory: Callable[[], FirstFrameQualityInspector] | None = None,
 ) -> FirstFrameTaskPrepared:
     row = _require_owned_task(conn, "first_frame_tasks", lease)
+    # 已受理的外部回执和已归档候选应继续恢复，不能因另一任务排队而丢弃。
+    if not _has_recoverable_first_frame_checkpoint(row["result_json"]):
+        require_stable_first_frame_inputs(conn, str(row["project_id"]))
     payload = json.loads(str(row["request_json"]))
     actor = load_image_task_actor(conn, lease.created_by_user_id)
     try:
