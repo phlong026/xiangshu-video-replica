@@ -41,6 +41,7 @@ from app.publish import (
     finalize_account_verify,
 )
 from app.publish_browser import (
+    PROBE_PLATFORMS,
     BrowserProbeLease,
     BrowserProbeLeaseLostError,
     claim_browser_probe_work,
@@ -196,13 +197,24 @@ def _perform_browser_probe(lease: BrowserProbeLease, key: Any) -> tuple[bool | N
     except Exception as exc:  # noqa: BLE001 - credential boundary
         logger.warning("browser probe credential decode failed: %s", type(exc).__name__)
         return False, "登录态材料无法读取，请重新扫码连接账号"
+    if lease.platform not in PROBE_PLATFORMS:
+        # 未接入探测适配器的平台（如仅支持扫码绑定的小红书）不是登录态失效，
+        # 返回值未知让上层延后，绝不据此把账号标成 invalid。
+        logger.info("browser probe skipped (platform not probeable): %s", lease.platform)
+        return None, "该平台暂不支持登录态探测"
     if lease.platform == "kuaishou":
         from app.publishers import kuaishou_adapter
 
         return kuaishou_adapter.probe_kuaishou(
             storage, expected_platform_user_id=lease.platform_user_id
         )
-    credentials = credentials_for_platform(lease.platform, storage)
+    try:
+        credentials = credentials_for_platform(lease.platform, storage)
+    except ValueError:
+        # 支持探测但登录态里没有可用 Cookie：按登录态材料不可读处理，避免
+        # 把单条坏账号变成打断整个 worker 轮的未捕获异常。
+        logger.info("browser probe credentials unavailable: platform=%s", lease.platform)
+        return False, "登录态材料无法读取，请重新扫码连接账号"
     if not credentials.cookie:
         return False, "登录态材料无法读取，请重新扫码连接账号"
     return _dispatch_probe(lease.platform, credentials.cookie, credentials.security_sdk)
@@ -254,7 +266,15 @@ def run_publish_round(
         probe_lease = claim_browser_probe_work(conn, worker_id=worker_id)
     if probe_lease is not None:
         processed += 1
-        probe_ok, probe_message = _perform_browser_probe(probe_lease, key)
+        try:
+            probe_ok, probe_message = _perform_browser_probe(probe_lease, key)
+        except Exception as exc:  # noqa: BLE001 - 单账号探测异常不得中断整轮
+            logger.warning(
+                "browser probe failed: platform=%s error=%s",
+                probe_lease.platform,
+                type(exc).__name__,
+            )
+            probe_ok, probe_message = None, "登录态探测异常，稍后重试"
         # 未知结果推进到期时间后释放租约；只等旧租约过期会让慢账号反复占队首。
         if probe_ok is None:
             with open_txn() as conn:
