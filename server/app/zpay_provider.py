@@ -157,7 +157,11 @@ class ZPayProvider(PaymentProvider):
                 merchant_order_no=merchant_order_no,
             )
         except ZPayOrderQueryError as exc:
-            raise OrderQueryError(str(exc), status_code=exc.status_code) from exc
+            raise OrderQueryError(
+                str(exc),
+                status_code=exc.status_code,
+                reason_code=exc.reason_code,
+            ) from exc
         return OrderQueryResult(
             paid=result.paid,
             merchant_order_no=result.merchant_order_no,
