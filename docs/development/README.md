@@ -9,6 +9,14 @@
 - `GET /api/viral/replica-pipelines/{id}` 可从任一登录设备恢复同一条任务的进度与费用摘要。关联批次的 `batchId` 用于读取交付详情。普通生成批次列表仅向对应复刻的所有者返回 `replica_pipeline_id` 以合并展示。
 - `PATCH /api/viral/replica-pipelines/{id}/title` 接受 `{"title": "新作品名"}`，返回 `id` 和 `title`。标题长度为 1 至 120 个字符。
 
+## 手动复刻与拆解后的首帧复用
+
+导入项目未出现在最近项目列表时，用当前账号按项目 ID 补查。首帧和文案共同使用项目的 `reference_asset_id`。优先复用拆解结果，主动重新拆解仍按原规则计费。
+
+1. `GET /api/projects/{project_id}/first-frames/latest` 对过期候选仍返回 HTTP 409 和 `FIRST_FRAME_CANDIDATES_STALE`。同一原片重新拆解后，源画面、人物版本、参考图绑定及授权仍有效时，响应附带 `detail.reuse`。客户端将其 `analysis_version_id`、`shot_card_version_id` 和 `candidates_version_id` 分别与当前拆解、分镜及历史列表首项核对，再展示旧图。旧确认不能直接用于新分镜。
+2. 用户核对图片并点击「免费复用此首帧」后，向 `POST /api/projects/{project_id}/first-frames/confirm` 提交 `first_frame_asset_id`，同时携带 `reuse_analysis_version_id`、`reuse_shot_card_version_id` 和 `first_frame_candidates_version_id`。服务端重新校验三项版本以及素材、人物和项目权限。部分传参返回 422，输入变化或相关任务在途返回 409，需要重新读取。
+3. 成功后只记录人工确认和审计，返回的 `first_frame_selection.payload.reuse` 保存复核的版本。重复确认同一选择返回原记录。原候选和图片保持不变，复用不会创建生图任务或预占积分。编译必须使用新分镜。主动选择「付费重新生成」按正常生图流程报价和计费。
+
 ## 目录职责
 
 | 目录 | 内容与使用方式 |

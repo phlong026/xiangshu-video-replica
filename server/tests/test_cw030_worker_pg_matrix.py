@@ -2556,6 +2556,201 @@ def test_first_frame_candidate_pool_is_capped_to_newest_six(pg_state, monkeypatc
     assert candidates == [f"ff-c{index}" for index in range(3, MAX_FIRST_FRAME_CANDIDATE_POOL + 3)]
 
 
+@pytest.mark.parametrize("upstream", ["analysis", "source"])
+def test_first_frame_waits_for_active_inputs_before_reserving_or_submitting(
+    pg_state, monkeypatch, upstream
+):
+    from app.first_frames import FakeImageProvider, FirstFrameCharacterInputs
+    from app.image_tasks import (
+        enqueue_first_frame_task,
+        load_image_task_actor,
+        prepare_first_frame_task,
+    )
+
+    _seed_base(pg_state)
+    _seed_source_frame_asset(pg_state)
+    _seed_source_frame_task(pg_state, task_id="source", status="SUCCEEDED")
+    _exec(
+        pg_state,
+        "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES('first_frame',true,8)",
+    )
+    for kind, version_id, payload in (
+        (
+            "analysis",
+            "analysis-1",
+            {
+                "analysis": {
+                    "shots": [
+                        {"start_time": 0, "end_time": 3, "subject": "讲解者", "person_count": 1}
+                    ]
+                }
+            },
+        ),
+        ("source_frame_candidates", "frames", {}),
+        (
+            "source_frame_selection",
+            "selected",
+            {
+                "source_frame_candidates_version_id": "frames",
+                "source_frame_asset_id": "source-asset",
+                "timestamp_seconds": 0.5,
+            },
+        ),
+    ):
+        _exec(
+            pg_state,
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json) "
+            "VALUES (%s, 'proj-1', %s, 1, %s)",
+            (version_id, kind, json.dumps(payload)),
+        )
+    monkeypatch.setattr(
+        "app.first_frames.resolve_first_frame_character_inputs",
+        lambda *a, **kw: FirstFrameCharacterInputs("char-v1", {}, [], "张工", ["proj-1"]),
+    )
+    if upstream == "analysis":
+        _exec(
+            pg_state,
+            "INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,"
+            "duration_seconds,status) VALUES('refresh','proj-1','asset-ref','u1',4,'RUNNING')",
+        )
+        table = "analysis_tasks"
+    else:
+        _exec(pg_state, "UPDATE source_frame_tasks SET status='PENDING'")
+        table = "source_frame_tasks"
+
+    def enqueue(conn):
+        return enqueue_first_frame_task(
+            conn,
+            actor=load_image_task_actor(conn, "u1"),
+            project_id="proj-1",
+            model="gpt-image-2",
+            prompt=None,
+            quantity=1,
+            character_version_id=None,
+            character_reference_selection_id=None,
+            idempotency_key="first-frame-key",
+        )
+
+    with pg_transaction() as raw, pytest.raises(HTTPException) as blocked:
+        enqueue(BusinessConnection.postgres(raw))
+    assert blocked.value.status_code == 409
+    assert blocked.value.detail["code"] == "FIRST_FRAME_INPUTS_UPDATING"
+    assert _one(pg_state, "SELECT count(*) FROM first_frame_tasks") == 0
+    assert (
+        _one(pg_state, "SELECT count(*) FROM billing_operations WHERE service='first_frame'") == 0
+    )
+
+    _exec(pg_state, f"UPDATE {table} SET status='SUCCEEDED'")
+    with pg_transaction() as raw:
+        accepted = enqueue(BusinessConnection.postgres(raw))
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'") == 8
+    # 模拟升级前已交叉入队的任务，原键重放仍能取回任务，Worker 不应发起付费调用。
+    _exec(pg_state, f"UPDATE {table} SET status='RUNNING'")
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        assert enqueue(conn)["id"] == accepted["id"]
+        lease = acquire_first_frame_task(conn, worker_id="frame-worker")
+        with pytest.raises(HTTPException) as changed:
+            prepare_first_frame_task(conn, lease=lease, provider=FakeImageProvider())
+        assert changed.value.detail["code"] == "FIRST_FRAME_INPUTS_UPDATING"
+        fail_image_task(
+            conn,
+            table="first_frame_tasks",
+            lease=lease,
+            cause=changed.value,
+            submission_started=False,
+        )
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'") == 0
+    assert _one(pg_state, "SELECT available_credits FROM wallets WHERE user_id='u1'") == 1000
+    assert (
+        _one(pg_state, "SELECT state FROM billing_operations WHERE service='first_frame'")
+        == "FAILED"
+    )
+
+
+@pytest.mark.parametrize("operation", ["extract", "select", "analyze"])
+@pytest.mark.parametrize("status", ["RUNNING", "SUBMISSION_UNCERTAIN"])
+def test_active_first_frame_protects_its_inputs(pg_state, operation, status):
+    from app.analysis import enqueue_analysis_task
+    from app.image_tasks import load_image_task_actor
+    from app.source_frames import confirm_source_frame, enqueue_source_frame_task
+
+    _seed_base(pg_state)
+    _seed_source_frame_asset(pg_state)
+    _seed_source_frame_task(pg_state, task_id="old", status="SUCCEEDED")
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="paid", status=status)
+    _exec(
+        pg_state,
+        "INSERT INTO versions (id,project_id,kind,version_number,payload_json) "
+        "VALUES ('frames','proj-1','source_frame_candidates',1,%s)",
+        (json.dumps({"candidates": [{"asset_id": "source-asset", "timestamp_seconds": 0.5}]}),),
+    )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        actor = load_image_task_actor(conn, "u1")
+        with pytest.raises(HTTPException) as blocked:
+            if operation == "extract":
+                enqueue_source_frame_task(
+                    conn,
+                    actor=actor,
+                    project_id="proj-1",
+                    asset_id="asset-ref",
+                    timestamps_seconds=(1.0,),
+                    idempotency_key="new-frames",
+                )
+            elif operation == "select":
+                confirm_source_frame(
+                    conn, actor=actor, project_id="proj-1", source_frame_asset_id="source-asset"
+                )
+            else:
+                enqueue_analysis_task(
+                    conn,
+                    project_id="proj-1",
+                    asset_id="asset-ref",
+                    created_by_user_id="u1",
+                    duration_seconds=4,
+                    generation_context={},
+                )
+        assert blocked.value.status_code == 409
+        assert blocked.value.detail["code"] == "FIRST_FRAME_IN_PROGRESS"
+    assert _one(pg_state, "SELECT count(*) FROM analysis_tasks") == 0
+    assert _one(pg_state, "SELECT count(*) FROM source_frame_tasks") == 1
+    assert _one(pg_state, "SELECT count(*) FROM versions WHERE kind='source_frame_selection'") == 0
+
+
+def test_source_refresh_serializes_first_frame_checks_only_for_the_same_project(pg_state):
+    from app.first_frame_guards import require_stable_first_frame_inputs
+    from app.image_tasks import load_image_task_actor
+    from app.source_frames import enqueue_source_frame_task
+
+    _seed_base(pg_state)
+    _seed_source_frame_task(pg_state, task_id="old", status="SUCCEEDED")
+    _exec(
+        pg_state, "INSERT INTO projects (id, name, owner_user_id) VALUES ('other', 'other', 'u1')"
+    )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        enqueue_source_frame_task(
+            conn,
+            actor=load_image_task_actor(conn, "u1"),
+            project_id="proj-1",
+            asset_id="asset-ref",
+            timestamps_seconds=(1.0,),
+            idempotency_key="new-frames",
+        )
+        # 第一笔尚未提交，另一连接看不到新任务。互斥必须覆盖这段窗口，不能只查任务表。
+        with psycopg.connect(pg_state) as other:
+            other.execute("SET LOCAL lock_timeout = '250ms'")
+            second = BusinessConnection.postgres(other)
+            require_stable_first_frame_inputs(second, "other")
+            with pytest.raises(psycopg.errors.LockNotAvailable), other.transaction():
+                require_stable_first_frame_inputs(second, "proj-1")
+
+    with pg_transaction() as raw, pytest.raises(HTTPException) as blocked:
+        require_stable_first_frame_inputs(BusinessConnection.postgres(raw), "proj-1")
+    assert blocked.value.detail["code"] == "FIRST_FRAME_INPUTS_UPDATING"
+
+
 @pytest.mark.parametrize("replace_scene", [False, True])
 def test_first_frame_ratio_is_frozen_in_request_and_idempotency(
     pg_state, monkeypatch, replace_scene
@@ -3614,6 +3809,7 @@ def test_first_frame_reconcile_resumes_when_provider_task_alive(pg_state: str) -
 def test_first_frame_reconcile_fails_when_provider_task_failed(pg_state: str) -> None:
     from types import SimpleNamespace
 
+    from app.first_frame_guards import require_first_frame_idle
     from app.image_tasks import (
         apply_first_frame_reconcile,
         first_frame_reconcile_decision,
@@ -3643,6 +3839,8 @@ def test_first_frame_reconcile_fails_when_provider_task_failed(pg_state: str) ->
     )[0]
     assert row["status"] == "FAILED"
     assert row["error_code"] == "FIRST_FRAME_PROVIDER_REJECTED"
+    with pg_transaction() as raw:
+        require_first_frame_idle(BusinessConnection.postgres(raw), "proj-1")
 
 
 def test_first_frame_reconcile_running_provider_task_resumes(pg_state: str) -> None:
