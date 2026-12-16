@@ -88,10 +88,12 @@ def actor() -> CurrentUser:
 def client(dsn: str, actor: CurrentUser, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     # 只挂本次验收涉及的真实路由。认证与 fenced DB 注入换成测试专用、同样
     # 事务化的实现，业务处理函数、SQL、报价和钱包逻辑仍走生产代码。
+    from app.first_frame_routes import router as first_frame_router
     from app.replica_pipeline_routes import router
 
     app = FastAPI()
     app.include_router(router)
+    app.include_router(first_frame_router)
     monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", SETTINGS_KEY)
     app.dependency_overrides[get_current_user_short_tx] = lambda: actor
     app.dependency_overrides[get_business_db] = lambda: _RouteDb(dsn, actor)
@@ -880,3 +882,187 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
         != hashlib.sha256(reference_content).digest()
     )
     assert _mp4_duration_seconds(delivered) == pytest.approx(duration_seconds, abs=0.05)
+    if source_kind == "catalog" and duration_seconds == 15:
+        _check_reanalysis_reuse(dsn, client, str(pipeline[3]), character_version_id)
+        assert image_provider.calls == 1
+
+
+def _check_reanalysis_reuse(
+    dsn: str, client: TestClient, project_id: str, character_version_id: str
+) -> None:
+    """用真实编排已付费的首帧复现二次拆解，复核后应能直接编译且不再扣费。"""
+    from fastapi import HTTPException
+
+    from app.analysis import insert_version
+    from app.first_frames import confirm_first_frame
+    from app.generation import (
+        PromptCompileRequest,
+        ScriptRequest,
+        compile_prompt_version,
+        create_script_version,
+        require_confirmed_first_frame,
+    )
+    from app.source_frames import latest_version
+
+    base = f"/api/projects/{project_id}/first-frames"
+    previous = client.get(f"{base}/latest").json()
+    asset_id = client.get(f"{base}/selection/latest").json()["payload"]["first_frame_asset_id"]
+    original = {
+        "first_frame_asset_id": asset_id,
+        "first_frame_candidates_version_id": previous["id"],
+    }
+    assert client.post(f"{base}/confirm", json=original).status_code == 200
+
+    def balances_and_counts():
+        with psycopg.connect(dsn) as raw:
+            return _wallet(dsn), raw.execute(
+                """SELECT (SELECT count(*) FROM first_frame_tasks),
+                          (SELECT count(*) FROM assets),
+                          (SELECT count(*) FROM versions WHERE kind='first_frame_candidates'),
+                          (SELECT count(*) FROM wallet_transactions),
+                          (SELECT count(*) FROM billing_operations)"""
+            ).fetchone()
+
+    before = balances_and_counts()
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        analysis = latest_version(conn, project_id, "analysis")
+        shot = latest_version(conn, project_id, "shot_card")
+        assert analysis and shot
+        analysis_payload = json.loads(str(analysis["payload_json"]))
+        shot_payload = json.loads(str(shot["payload_json"]))
+        for data in (analysis_payload["analysis"], shot_payload):
+            data["shots"][0]["subject"] = "左侧正在讲解的人物"
+        updated = insert_version(
+            conn,
+            project_id=project_id,
+            asset_id=analysis["asset_id"],
+            kind="analysis",
+            created_by_user_id=ACTOR_ID,
+            payload=analysis_payload,
+        )
+        shot_payload["source_analysis_version_id"] = updated["id"]
+        card = insert_version(
+            conn,
+            project_id=project_id,
+            asset_id=analysis["asset_id"],
+            kind="shot_card",
+            created_by_user_id=ACTOR_ID,
+            payload=shot_payload,
+        )
+        with pytest.raises(HTTPException) as stale:
+            require_confirmed_first_frame(
+                conn, project_id=project_id, first_frame_asset_id=asset_id
+            )
+        assert stale.value.detail["code"] == "FIRST_FRAME_CONFIRMATION_REQUIRED"
+
+    latest = client.get(f"{base}/latest")
+    assert latest.status_code == 409
+    assert latest.json()["detail"]["code"] == "FIRST_FRAME_CANDIDATES_STALE"
+    target = {
+        "analysis_version_id": updated["id"],
+        "shot_card_version_id": card["id"],
+        "candidates_version_id": previous["id"],
+    }
+    assert latest.json()["detail"]["reuse"] == target
+    request = {
+        **original,
+        "reuse_analysis_version_id": updated["id"],
+        "reuse_shot_card_version_id": card["id"],
+    }
+    assert client.post(f"{base}/confirm", json=original).status_code == 409
+    for key in (
+        "reuse_analysis_version_id",
+        "reuse_shot_card_version_id",
+        "first_frame_candidates_version_id",
+    ):
+        assert client.post(f"{base}/confirm", json={**request, key: "expired"}).status_code == 409
+        partial = {k: v for k, v in request.items() if k != key}
+        assert client.post(f"{base}/confirm", json=partial).status_code == 422
+    wrong_asset = {**request, "first_frame_asset_id": "not-in-set"}
+    assert client.post(f"{base}/confirm", json=wrong_asset).status_code == 422
+    selected = client.post(f"{base}/confirm", json=request)
+    assert selected.status_code == 200, selected.text
+    assert selected.json()["payload"]["reuse"] == target
+    assert selected.json()["payload"]["review_mode"] == "HUMAN_CONFIRMATION"
+    assert client.post(f"{base}/confirm", json=request).json()["id"] == selected.json()["id"]
+    assert client.get(f"{base}/latest").json()["id"] == previous["id"]
+
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        user = CurrentUser(id=ACTOR_ID, username=ACTOR_ID, display_name="用户", role="customer")
+        text = shot_payload["original_script"]
+        script = create_script_version(
+            conn,
+            project_id=project_id,
+            actor=user,
+            request=ScriptRequest(
+                source="original" if text else "no_narration",
+                text=text,
+                shot_card_version_id=card["id"],
+            ),
+        )
+        prompt = compile_prompt_version(
+            conn,
+            project_id=project_id,
+            actor=user,
+            request=PromptCompileRequest(
+                script_version_id=script["id"],
+                shot_card_version_id=card["id"],
+                first_frame_asset_id=asset_id,
+                output_duration_seconds=15,
+            ),
+        )
+        compiled = json.loads(str(prompt["payload_json"]))
+        assert compiled["first_frame_shot_card_version_id"] == card["id"]
+        assert compiled["first_frame_asset_id"] == asset_id
+
+        # 模拟另一个窗口换片、重选画面、生成新候选或再次保存分镜。
+        # 每次回滚到同一已确认状态，旧请求不能降级成历史图确认。
+        for kind in ("source_frame_selection", "first_frame_candidates", "shot_card"):
+            with raw.transaction(force_rollback=True):
+                previous_version = latest_version(conn, project_id, kind)
+                assert previous_version is not None
+                insert_version(
+                    conn,
+                    project_id=project_id,
+                    kind=kind,
+                    created_by_user_id=ACTOR_ID,
+                    asset_id=previous_version["asset_id"],
+                    payload=json.loads(str(previous_version["payload_json"])),
+                    commit=False,
+                )
+                with pytest.raises(HTTPException) as stale:
+                    confirm_first_frame(conn, project_id=project_id, actor=user, **request)
+                assert stale.value.detail["code"] == "FIRST_FRAME_CANDIDATES_STALE"
+                with pytest.raises(HTTPException) as blocked:
+                    require_confirmed_first_frame(
+                        conn, project_id=project_id, first_frame_asset_id=asset_id
+                    )
+                assert blocked.value.detail["code"] == "FIRST_FRAME_CONFIRMATION_REQUIRED"
+        with raw.transaction(force_rollback=True):
+            raw.execute(
+                """INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes,
+                    content_type, created_by_user_id) VALUES ('other-video', %s, 'reference_video',
+                    'fake://other.mp4', %s, 1024, 'video/mp4', %s)""",
+                (project_id, "a" * 64, ACTOR_ID),
+            )
+            with pytest.raises(HTTPException) as replaced:
+                confirm_first_frame(conn, project_id=project_id, actor=user, **request)
+            assert replaced.value.detail["code"] == "FIRST_FRAME_CANDIDATES_STALE"
+        with raw.transaction(force_rollback=True):
+            raw.execute(
+                """INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id,
+                   duration_seconds, status) VALUES ('refresh', %s, %s, %s, 15, 'RUNNING')""",
+                (project_id, analysis["asset_id"], ACTOR_ID),
+            )
+            with pytest.raises(HTTPException) as busy:
+                confirm_first_frame(conn, project_id=project_id, actor=user, **request)
+            assert busy.value.detail["code"] == "FIRST_FRAME_INPUTS_UPDATING"
+        raw.execute(
+            "UPDATE character_versions SET status='ARCHIVED' WHERE id=%s", (character_version_id,)
+        )
+    unavailable = client.get(f"{base}/latest")
+    assert unavailable.status_code == 409 and "reuse" not in unavailable.json()["detail"]
+    assert client.post(f"{base}/confirm", json=request).status_code == 409
+    assert balances_and_counts() == before

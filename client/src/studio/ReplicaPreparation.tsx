@@ -85,16 +85,18 @@ function replicaRewriteTaskMatches(
   );
 }
 
-export function ReplicaNarration() {
-  const { state, user, review, patchDraft, data } = useStudio();
+// 由复刻页统一解析项目。草稿来源也可能是提取文案的音轨或爆款视频 ID，
+// 只有项目上的 reference_asset_id 能作为改写来源。
+export function ReplicaNarration({
+  referenceAssetId,
+  referencePending = false,
+}: {
+  referenceAssetId?: string;
+  referencePending?: boolean;
+}) {
+  const { state, user, review, patchDraft } = useStudio();
   const draft = state.draft;
   const readOnly = user.role === "auditor";
-  // 改写来源只认项目当前的复刻参考视频：服务端只接受 reference_video，草稿里的来源
-  // 可能是提取文案用的音轨或爆款视频 ID，带上它会被判成「来源素材不存在」而直接拒绝。
-  // 项目记录尚未刷新时取不到视频，就按纯文本改写提交（服务端同样接受）。
-  const referenceAssetId =
-    data.projects.find((project) => project.id === draft.projectId)
-      ?.reference_asset_id ?? undefined;
   const key = JSON.stringify([
     user.id,
     draft.id,
@@ -156,7 +158,13 @@ export function ReplicaNarration() {
   // 等待期间被编辑过时不覆盖；来源/身份/正文不匹配一律不动。
   // biome-ignore lint/correctness/useExhaustiveDependencies: 恢复检查按项目范围仅执行一次（recoveryCheckedRef 保证），依赖列表覆盖 effect 内实际读取的草稿字段。
   useEffect(() => {
-    if (review || readOnly || !draft.projectId || !draft.script.text.trim())
+    if (
+      review ||
+      readOnly ||
+      referencePending ||
+      !draft.projectId ||
+      !draft.script.text.trim()
+    )
       return;
     const checkKey = JSON.stringify([
       user.id,
@@ -302,6 +310,7 @@ export function ReplicaNarration() {
     draft.script.id,
     draft.script.text,
     referenceAssetId,
+    referencePending,
     key,
     readOnly,
     review,
@@ -311,6 +320,7 @@ export function ReplicaNarration() {
     if (
       review ||
       readOnly ||
+      referencePending ||
       inFlight.current ||
       !draft.projectId ||
       !draft.script.text.trim()
@@ -414,6 +424,7 @@ export function ReplicaNarration() {
           disabled={
             readOnly ||
             review ||
+            referencePending ||
             busy ||
             !draft.projectId ||
             !draft.script.text.trim()

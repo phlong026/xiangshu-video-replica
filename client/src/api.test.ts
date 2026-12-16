@@ -28,6 +28,7 @@ import {
   compileGenerationPrompt,
   completeMaterialUpload,
   completeVideoUpload,
+  confirmFirstFrame,
   confirmOralVoice,
   confirmSourceFrame,
   createGenerationBatch,
@@ -70,6 +71,7 @@ import {
   getMaterialCachedPreviews,
   getMaterialCacheUsage,
   getOralTask,
+  getProject,
   getScriptFromAudioTask,
   getSettings,
   hideMaterial,
@@ -92,6 +94,7 @@ import {
   REQUEST_TIMEOUT_MS,
   readAnalysisPayload,
   readFirstFrameCandidates,
+  readFirstFrameSelectionPayload,
   readReplicaPromptShots,
   readReplicaPromptSpokenScript,
   readShotCardPayload,
@@ -3722,6 +3725,54 @@ describe("character reference and first-frame binding", () => {
     );
   });
 
+  it("仅接受首帧过期响应里的完整复用提示，并在确认时提交三个版本", async () => {
+    const reuse = {
+      analysis_version_id: "analysis-3",
+      candidates_version_id: "candidates-2",
+      shot_card_version_id: "shot-3",
+    };
+    const payload = {
+      first_frame_candidates_version_id: "candidates-2",
+      first_frame_asset_id: "frame-1",
+      reuse,
+    };
+    const stale = (code: string, value: unknown) =>
+      Response.json({ detail: { code, reuse: value } }, { status: 409 });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("unavailable", { status: 409 }))
+      .mockResolvedValueOnce(stale("OTHER", reuse))
+      .mockResolvedValueOnce(
+        stale("FIRST_FRAME_CANDIDATES_STALE", {
+          ...reuse,
+          shot_card_version_id: "",
+        }),
+      )
+      .mockResolvedValueOnce(stale("FIRST_FRAME_CANDIDATES_STALE", reuse))
+      .mockResolvedValueOnce(Response.json({ payload }));
+    vi.stubGlobal("fetch", fetchMock);
+    for (let i = 0; i < 3; i++) {
+      await expect(getLatestProjectFirstFrames("p")).resolves.toEqual({
+        version: null,
+        stale: true,
+      });
+    }
+    await expect(getLatestProjectFirstFrames("p")).resolves.toEqual({
+      version: null,
+      stale: true,
+      reuse,
+    });
+    const result = await confirmFirstFrame("p", "frame-1", { reuse });
+    expect(readFirstFrameSelectionPayload(result)).toEqual(payload);
+    expect(fetchMock.mock.calls[4][0]).toMatch(/first-frames\/confirm$/);
+    expect(JSON.parse(fetchMock.mock.calls[4][1].body)).toEqual({
+      first_frame_asset_id: "frame-1",
+      first_frame_candidates_version_id: "candidates-2",
+      reuse_analysis_version_id: "analysis-3",
+      reuse_shot_card_version_id: "shot-3",
+    });
+  });
+
   it("maps a stale latest generation and sends the frozen binding on regeneration", async () => {
     const generatedVersion = {
       id: "first-frame-candidates-1",
@@ -4042,6 +4093,21 @@ describe("listGenerationBatches", () => {
 describe("createProject", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("按项目 ID 补读首屏外的项目，不创建副本", async () => {
+    const project = { id: "project/old", reference_asset_id: "original" };
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => project,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(getProject(project.id)).resolves.toEqual(project);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toMatch(
+      /\/api\/projects\/project%2Fold$/,
+    );
+    expect(fetchMock.mock.calls[0]?.[1]?.method ?? "GET").toBe("GET");
   });
 
   it("creates a project through the authenticated API without X-Dev-User-Id (CW-015)", async () => {
