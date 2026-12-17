@@ -59,7 +59,7 @@ def test_replica_final_prompt_uses_confirmed_script_frame_and_real_cuts() -> Non
     assert "At 00:02.000 [Shot 2]" not in text
     assert text.count("[Shot ") == 3  # first-frame instruction plus two shot markers
     assert (
-        "(S1, speaking standard Mandarin, no regional accent) says:"
+        "Speaking standard Mandarin, the presenter from <Picture 1> (S1) says:"
         " <d>[Mandarin] 今天带你看庭院</d>" in text
     )
     assert text.count("今天带你看庭院") == 1
@@ -809,6 +809,32 @@ def test_compilation_freezes_review_inputs_and_revision_tracks_the_actual_prompt
     assert expected["replace_scene"] is False
     assert expected["prompt_text"] == payload["prompt_text"]
 
+    from fastapi import HTTPException
+
+    text = payload["prompt_text"]
+    assert payload["context_ir_enabled"] is False
+    assert payload["template_version"] == "h3.replica.final.v8"
+    for changed in (
+        text.replace("[Mandarin]", "[English]"),
+        text.replace("[Mandarin]", ""),
+        text.replace("(S1)", "(S2)"),
+        text.replace("标准普通话", "四川话"),
+        text + "\n用户确认：保留原片语调。",
+        text + "\n用户确认：切换主讲人为来源的另一位女性。",
+        text + "\n用户确认：把第一镜切开成两镜。",
+    ):
+        with pytest.raises(HTTPException) as blocked:
+            generation.revise_prompt_version(
+                conn,
+                project_id="project-1",
+                actor=actor,
+                request=generation.PromptRevisionRequest(
+                    base_prompt_version_id=row["id"],
+                    prompt_text=changed,
+                ),
+            )
+        assert blocked.value.detail["code"] in {"REPLICA_CONTROL_CHANGED", "REPLICA_VOICE_CONFLICT"}
+    assert len(saved) == 1
     revised_text = payload["prompt_text"] + "\n用户确认：行进中抬左手示意。"
     revised = generation.revise_prompt_version(
         conn,
@@ -1974,5 +2000,139 @@ def test_source_opening_uses_offscreen_voice_without_a_person_anchor() -> None:
         source_opening=True,
     )
     assert "全片不添加人物" in text
-    assert "The off-screen narrator (speaking standard Mandarin, no regional accent) says:" in text
+    assert "Speaking standard Mandarin, the narrator (S1) says in an off-screen voiceover:" in text
+    assert "</d> 画内无人代为说话或对口型。" in text
     assert "主讲人绑定" not in text
+
+
+@pytest.mark.parametrize(
+    "cue",
+    [
+        "四川话",
+        "四川方言",
+        "成都腔",
+        "本地话",
+        "英语",
+        "原声",
+        "a Sichuan dialect",
+    ],
+)
+def test_replica_voice_directions_in_source_motion_require_manual_review(cue: str):
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(
+            shot_payload={
+                "shots": [{"start_time": 0, "end_time": 4, "action": f"女主持人用{cue}讲解并抬手"}]
+            },
+            script_text="在四川成都看院子。",
+            duration=4,
+            source_duration=4,
+            timeline_policy="preserve",
+            source_frame_time=0,
+        )
+    assert blocked.value.detail["code"] == "REPLICA_VOICE_CONFLICT"
+
+
+def test_replica_spoken_place_and_dialect_are_not_commands_and_cuts_keep_same_speaker():
+    from app.h3_prompts import compile_replica_final_text, dialogue, replica_prompt_guard
+
+    text = compile_replica_final_text(
+        shot_payload={
+            "shots": [
+                {
+                    "start_time": 0,
+                    "end_time": 2,
+                    "person_count": 1,
+                    "action": "女主持人抬手",
+                    "scene": "四川省成都市",
+                    "spoken_text": "四川话，",
+                },
+                {
+                    "start_time": 2,
+                    "end_time": 4,
+                    "person_count": 0,
+                    "segment_kind": "SHOT_CUT",
+                    "spoken_text": "你听过吗？",
+                },
+            ]
+        },
+        script_text="四川话，你听过吗？",
+        duration=4,
+        source_duration=4,
+        timeline_policy="preserve",
+        source_frame_time=0,
+    )
+    assert dialogue(text) == "四川话，你听过吗？"
+    assert text.count("四川话") == 1 and "四川省成都市" in text
+    assert text.count("(S1)") == text.count("<d>[Mandarin]") == 2
+    assert text.index("四川话") < text.index("[Shot 2] At 00:02.000") < text.index("你听过吗")
+    assert "(S1) says in an off-screen voiceover:" in text
+    assert replica_prompt_guard(text) != replica_prompt_guard(text.replace("02.000", "02.500"))
+    assert replica_prompt_guard(text) == replica_prompt_guard(text.replace("抬手", "挥手"))
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_worker_submission_disables_expansion_only_on_frozen_strict_replica(strict: bool):
+    import json
+    from types import SimpleNamespace
+
+    from app import generation
+    from app.storage import FakeStorageAdapter
+
+    snapshot = {
+        "prompt_text": "确认稿",
+        "final_composition": True,
+        "first_frame_uri": "cos://bucket/frame.png",
+    }
+    if strict:
+        snapshot.update(context_ir_enabled=False, replica_guard_hash="original-guard")
+    lease = {
+        **snapshot,
+        "prompt_snapshot_json": json.dumps(snapshot),
+        "provider": "metaso",
+        "output_duration_seconds": 8,
+        "resolution": "768P",
+        "ratio": "adaptive",
+    }
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    work = generation.prepare_generation_submission(
+        None,
+        lease=lease,
+        provider=SimpleNamespace(),
+        first_frame_storage=storage,
+    )
+    # 替换下载地址和 HTTP 传输，不发真实请求；断言最终序列化的请求体。
+    from unittest.mock import Mock
+
+    transport = Mock()
+    transport.request.return_value = b'{"task_id":"offline-1"}'
+    provider = generation.MetasoH3Provider(api_key="test", transport=transport)
+    work.provider_request["content"][1]["image_url"]["url"] = "https://example.test/frame.png"
+    assert provider.submit_image_to_video(work.provider_request) == "offline-1"
+    transport.request.assert_called_once()
+    request = json.loads(transport.request.call_args.kwargs["body"])
+    assert [entry["type"] for entry in request["content"]] == ["text", "image_url"]
+    assert request["content"][1]["role"] == "first_frame"
+    assert request["content"][0]["text"] == "确认稿"
+    if strict:
+        assert request["context_ir_enabled"] is False
+    else:
+        assert "context_ir_enabled" not in request
+    assert not generation._strict_replica_request(
+        {
+            "prompt_snapshot_json": {
+                "final_composition": False,
+                "context_ir_enabled": False,
+                "replica_guard_hash": "guard",
+            }
+        }
+    )
+    assert "context_ir_enabled" not in generation.build_h3_request(
+        prompt_text="自由创作",
+        duration_seconds=8,
+        resolution="768P",
+        ratio="16:9",
+    )

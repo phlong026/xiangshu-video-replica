@@ -21,7 +21,7 @@ from app.db_portable import BusinessConnection, BusinessRow
 from app.replica_pipeline_stages import ADVANCED, WAITING, StageResult, _failed
 
 # 有效交付：成功且成片直链/归档就绪（generation.py:3417 同款口径）。
-_DELIVERABLE_SQL = "status = 'SUCCEEDED' AND archive_status IN ('DIRECT','ARCHIVED')"
+_DELIVERABLE_SQL = "t.status = 'SUCCEEDED' AND t.archive_status IN ('DIRECT','ARCHIVED')"
 _TERMINAL_TASK_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED")
 
 
@@ -90,7 +90,7 @@ def deliverable_count(conn: BusinessConnection, row: BusinessRow) -> int:
     counted = conn.execute(
         f"""
         SELECT count(*) AS n FROM generation_tasks t
-        WHERE t.batch_id = ANY(%s) AND t.{_DELIVERABLE_SQL}
+        WHERE t.batch_id = ANY(%s) AND {_DELIVERABLE_SQL}
             AND t.superseded_by_task_id IS NULL
         """,
         (batch_ids,),
@@ -98,6 +98,22 @@ def deliverable_count(conn: BusinessConnection, row: BusinessRow) -> int:
     if counted is None:
         return 0
     return int(counted["n"])
+
+
+def has_review_required_result(conn: BusinessConnection, row: BusinessRow) -> bool:
+    """成片可用不等于核对通过；仅提示，不改变交付、报价和重生成资格。"""
+    found = conn.execute(
+        f"""
+        SELECT 1 FROM generation_tasks t JOIN generation_batches b ON b.id = t.batch_id
+        WHERE t.batch_id = ANY(%s) AND {_DELIVERABLE_SQL}
+            AND b.project_id = %s AND b.created_by_user_id = %s
+            AND t.superseded_by_task_id IS NULL
+            AND t.quality_status = 'REPLICA_REVIEW_REQUIRED'
+        LIMIT 1
+        """,
+        (_batch_ids(conn, row), row["project_id"], row["owner_user_id"]),
+    ).fetchone()
+    return found is not None
 
 
 def _expected_quantity(row: BusinessRow) -> int:

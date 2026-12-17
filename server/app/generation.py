@@ -59,6 +59,7 @@ from app.h3_prompts import (
     anchor_storyboard_presenter,
     normalize_consistent_storyboard,
     render_first_frame_motion,
+    replica_prompt_guard,
     require_consistent_storyboard,
 )
 from app.internal_billing import (
@@ -146,13 +147,14 @@ H3_PROMPT_TEMPLATE_HASH = hashlib.sha256(
 ).hexdigest()
 
 # Final replica compilation is a separate contract from the retained preview API.
-FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v7"
+FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v8"
 FINAL_REPLICA_TEMPLATE_HASH = hashlib.sha256(
-    b"h3.replica.final.v7:confirmed-script:first-frame-presenter-authority:"
+    b"h3.replica.final.v8:confirmed-script:first-frame-presenter-authority:"
     b"voice-gender-continuity:multi-person-role-separation:frame-scene-authority:"
     b"complete-narration:source-video-exclusion:real-cuts:action-beat-timing:human-opening:"
     b"storyboard-consistency:compound-motion:source-fixture-review:original-speech-timing:"
-    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics:mandarin-voice-lock"
+    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics:mandarin-s1:"
+    b"protected-replica-prompt:no-expansion:original-audio-review"
 ).hexdigest()
 PROMPT_STATUSES = {"SAVED", "LOCKED", "USED"}
 TERMINAL_STATUSES = {"FAILED", "CANCELLED"}
@@ -1615,6 +1617,9 @@ def compile_prompt_version(
             "source_frame_time": source_frame_time,
             "opening_action": request.opening_action,
             "final_composition": True,
+            # 身份、口播和节拍只信原编译稿；手改稿的 content_hash 会随每次保存改变。
+            "replica_guard_hash": replica_prompt_guard(prompt_text),
+            "context_ir_enabled": False,
             "confirmed_script_text": str(script_payload["full_text"]),
             "output_duration_seconds": request.output_duration_seconds,
             "resolution": request.resolution,
@@ -1786,6 +1791,27 @@ def preview_prompt_text(
     )
 
 
+def _check_final_replica(payload: Mapping[str, Any], text: str | None = None) -> None:
+    """覆盖另存、锁稿和两个建批入口；不改写已付费任务的旧快照。"""
+    if payload.get("final_composition") is not True:
+        return
+    if text is None:
+        text = payload.get("prompt_text")
+    if (
+        not isinstance(text, str)
+        or payload.get("template_version") != FINAL_REPLICA_TEMPLATE_VERSION
+        or payload.get("template_hash") != FINAL_REPLICA_TEMPLATE_HASH
+        or payload.get("context_ir_enabled") is not False
+        or not isinstance(payload.get("replica_expectations"), dict)
+        or payload.get("replica_guard_hash") != replica_prompt_guard(text)
+    ):
+        raise generation_error(
+            409,
+            "REPLICA_CONTROL_CHANGED",
+            "首帧、主讲人、普通话、台词或镜头节拍已变化，请重新合成最终稿。",
+        )
+
+
 def revise_prompt_version(
     conn: BusinessConnection,
     *,
@@ -1834,6 +1860,7 @@ def revise_prompt_version(
                 "Prompt text cannot be blank.",
             )
         payload = json.loads(str(base["payload_json"]))
+        _check_final_replica(payload, prompt_text)
         payload.update(
             {
                 "status": "SAVED",
@@ -2112,6 +2139,7 @@ def lock_prompt_version(
             return row
         if payload["status"] not in {"SAVED", "LOCKED"}:
             raise generation_error(409, "PROMPT_STATUS_INVALID", "Prompt cannot be locked.")
+        _check_final_replica(payload)
         payload["status"] = "LOCKED"
         conn.execute(
             "UPDATE versions SET payload_json = %s WHERE id = %s",
@@ -2490,6 +2518,7 @@ def create_generation_batch(
                 )
                 if final_issues:
                     raise generation_error(422, final_issues[0].code, final_issues[0].message)
+                _check_final_replica(final_payload, request.prompt_text)
                 expectations = final_payload.get("replica_expectations")
                 if isinstance(expectations, dict):
                     # 直接提交编辑稿也会绕过 revise；复核必须跟随实际发出的最终正文。
@@ -2560,6 +2589,7 @@ def create_generation_batch(
                 kind="shot_card",
             )
             require_consistent_storyboard(json.loads(str(bound_shots["payload_json"])))
+        _check_final_replica(prompt_snapshot)
         frozen_duration = prompt_snapshot.get("output_duration_seconds")
         frozen_resolution = prompt_snapshot.get("resolution")
         frozen_ratio = prompt_snapshot.get("ratio", "adaptive")
@@ -3851,6 +3881,7 @@ def _run_leased_generation_task(
         )
         return get_task_result(conn, task_id)
     provider_request = build_h3_request(
+        strict_replica=_strict_replica_request(lease),
         prompt_text=str(lease["prompt_text"]),
         first_frame_url=first_frame_url,
         last_frame_url=last_frame_url,
@@ -6024,6 +6055,7 @@ def prepare_generation_submission(
     reference_videos = lease.get("reference_videos") or []
     reference_audios = lease.get("reference_audios") or []
     provider_request = build_h3_request(
+        strict_replica=_strict_replica_request(lease),
         prompt_text=str(lease["prompt_text"]),
         first_frame_url=_signed_url(str(first_frame_uri))
         if isinstance(first_frame_uri, str) and first_frame_uri
@@ -7704,6 +7736,18 @@ def cancel_generation_batch(
     return get_generation_batch(conn, batch_id=batch_id, actor=actor)
 
 
+def _strict_replica_request(lease: Mapping[str, Any]) -> bool:
+    # 原单重试、付费重生成都按原快照，不能随当前模板升级改变已确认请求。
+    raw = lease.get("prompt_snapshot_json")
+    snapshot = json.loads(raw) if isinstance(raw, str) else raw
+    return (
+        isinstance(snapshot, dict)
+        and snapshot.get("final_composition") is True
+        and bool(snapshot.get("replica_guard_hash"))
+        and snapshot.get("context_ir_enabled") is False
+    )
+
+
 def build_h3_request(
     *,
     prompt_text: str,
@@ -7715,6 +7759,7 @@ def build_h3_request(
     reference_images: Sequence[Mapping[str, str]] = (),
     reference_videos: Sequence[Mapping[str, str]] = (),
     reference_audios: Sequence[Mapping[str, str]] = (),
+    strict_replica: bool = False,
 ) -> dict[str, Any]:
     """Build an H3 request for any generation mode.
 
@@ -7733,6 +7778,8 @@ def build_h3_request(
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
     has_reference = bool(reference_images or reference_videos or reference_audios)
     has_frame = bool(first_frame_url or last_frame_url)
+    if strict_replica and (not first_frame_url or last_frame_url or has_reference):
+        raise ProviderRequestContractError("复刻只能提交最终提示词与已确认首帧。")
     # 供应商 ratio 契约（2026-09-19 对 MiniMax-H3 真实付费核对，见
     # 离线比例探针实测）：
     #   T2VA（仅文本）：ratio 必填且不能为 adaptive，否则供应商 400（err 2013）。
@@ -7796,6 +7843,7 @@ def build_h3_request(
     return {
         "model": H3_MODEL,
         "content": content,
+        **({"context_ir_enabled": False} if strict_replica else {}),
         "resolution": resolution,
         "duration": duration_seconds,
         "ratio": effective_ratio,

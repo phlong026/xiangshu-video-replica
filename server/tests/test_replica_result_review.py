@@ -64,6 +64,12 @@ def result_payload() -> dict:
             for shot_id, start, end in [("s1", 0.1, 3.9), ("s2", 4.1, 7.9)]
         ],
         "speech": {**observation(0.1, 7.9), "observed": "实际台词为看看院子，没有额外人声"},
+        "pronunciation": {
+            **observation(0.1, 7.9),
+            "source": "ORIGINAL_AUDIO",
+            "word": "院",
+            "observed": "原音中“院”字去声清楚，“子”读轻声。",
+        },
     }
 
 
@@ -389,3 +395,131 @@ def test_invalid_json_is_incomplete_not_a_positive_verdict():
 
     result = review(InvalidProvider())
     assert result.issue_codes == ["REPLICA_REVIEW_INCOMPLETE"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"status": "UNKNOWN"},
+        {"source": "ASR"},
+        {"source": None},
+        {"timestamps": [2, 2]},
+        {"timestamps": [0.5, 9]},
+        {"word": "错词"},
+        {"observed": "全片标准普通话"},
+        {"observed": "仅核对字幕，“院”字应该是去声。"},
+        {"observed": "听不出“院”的声调。"},
+        {"observed": "“院”声调正确，四川口音明显。"},
+        {"observed": "“院”字的韵母听不清。"},
+        {"observed": "没法分辨口音，“院”是去声。"},
+    ],
+)
+def test_transcription_match_cannot_stand_in_for_listening(change):
+    payload = result_payload()
+    if change is None:
+        payload.pop("pronunciation")
+    else:
+        payload["pronunciation"].update(change)
+    provider = Provider(payload)
+    result = review(provider)
+    assert len(provider.calls) == 1
+    assert context(provider)["pronunciation_required"] is True
+    assert result.quality_status == "REPLICA_REVIEW_REQUIRED"
+    assert "REPLICA_PRONUNCIATION_UNVERIFIED" in result.issue_codes
+
+
+def test_regional_accent_with_correct_words_never_passes_or_causes_a_second_call():
+    payload = result_payload()
+    payload["speech"]["observed"] = "实际按字说了看看院子，但发音带明显的四川口音"
+    payload["pronunciation"].update(status="MISMATCH", observed="院字声调有明显地方口音")
+    provider = Provider(payload)
+    result = review(provider)
+    assert result.issue_codes == ["REPLICA_PRONUNCIATION_MISMATCH"]
+    assert len(provider.calls) == 1
+    payload["pronunciation"] = result_payload()["pronunciation"]
+    assert review(Provider(payload)).quality_status == "REPLICA_REVIEW_REQUIRED"
+
+
+def test_silence_does_not_require_pronunciation_evidence():
+    expected = expectations()
+    expected.update(script_text="", prompt_text="无口播")
+    payload = result_payload()
+    payload.pop("pronunciation")
+    payload["speech"]["observed"] = "全片只有环境声，没有人声。"
+    provider = Provider(payload)
+    assert review(provider, expected).quality_status == "REPLICA_REVIEW_PASSED"
+    assert context(provider)["pronunciation_required"] is False
+
+
+@pytest.mark.parametrize(
+    "heard",
+    [
+        "实听‘川’的声母读错，典型四川腔。",
+        "‘川’的声母平翘不分，川普。",
+        "‘川’的声调明显错误。",
+        "‘川’的声母清晰，平翘舌不分。",
+        "‘川’的声调不符合普通话。",
+        "‘川’使用重庆腔，声母有偏差。",
+        "‘川’的声调是根据分镜猜的。",
+    ],
+)
+def test_a_quoted_character_must_not_erase_an_accent_observation(heard):
+    expected = expectations()
+    expected["script_text"] = "到四川看院子，咱们上楼。"
+    payload = result_payload()
+    payload["pronunciation"].update(word="川", observed=heard)
+    assert review(Provider(payload), expected).quality_status == "REPLICA_REVIEW_REQUIRED"
+    payload["pronunciation"]["observed"] = "实听‘川’翘舌声母准确，未听到地方口音。"
+    assert review(Provider(payload), expected).quality_status == "REPLICA_REVIEW_PASSED"
+
+
+@pytest.mark.parametrize("heard", ["仅有字幕，未听到声音。", "ASR 正确", "整段无人说话。"])
+def test_speech_must_not_contradict_original_voice(heard):
+    payload = result_payload()
+    payload["speech"]["observed"] = heard
+    assert review(Provider(payload)).quality_status == "REPLICA_REVIEW_REQUIRED"
+
+
+def test_no_narration_must_not_exempt_a_revised_spoken_prompt_or_extra_voice():
+    expected = expectations()
+    expected.update(script_text="", prompt_text="无口播")
+    payload = result_payload()
+    payload["speech"]["observed"] = "听到一声“来这里”。"
+    assert review(Provider(payload), expected).quality_status == "REPLICA_REVIEW_REQUIRED"
+    provider = Provider(payload)
+    result = review(provider, expected, prompt_text="<d>[Mandarin] 今天出门 </d>")
+    assert result.quality_status == "REPLICA_REVIEW_REQUIRED"
+    assert provider.calls == []
+
+
+def test_listening_evidence_covers_each_spoken_interval_and_never_just_silence():
+    expected = expectations()
+    first, last = expected["shots"]
+    first.update(spoken_text="看看", end_time=1)
+    last.update(spoken_text="院子")
+    expected["shots"].insert(1, {"shot_id": "silent", "start_time": 1, "end_time": 2})
+    payload = result_payload()
+    payload["shots"][0].update(dict.fromkeys(("action", "camera", "timing"), observation(0.1, 1.9)))
+    payload["shots"].insert(
+        1,
+        {
+            "shot_id": "silent",
+            **dict.fromkeys(("action", "camera", "timing"), observation(2.1, 3.9)),
+        },
+    )
+    for points in ([2.2, 2.8], [0.1, 1.8], [0.1, 2.5, 5.5]):
+        payload["pronunciation"]["timestamps"] = points
+        assert review(Provider(payload), expected).quality_status == "REPLICA_REVIEW_REQUIRED"
+    payload["pronunciation"]["timestamps"] = [0.1, 5.5]
+    provider = Provider(payload)
+    assert review(provider, expected).quality_status == "REPLICA_REVIEW_PASSED"
+    assert context(provider)["spoken_ranges"] == [[0, 2], [4, 8]]
+
+
+def test_a_punctuation_mark_cannot_substitute_for_a_spoken_word():
+    expected = expectations()
+    expected["script_text"] += "。"
+    payload = result_payload()
+    payload["pronunciation"].update(word="。", observed="声调清楚。")
+    assert review(Provider(payload), expected).quality_status == "REPLICA_REVIEW_REQUIRED"

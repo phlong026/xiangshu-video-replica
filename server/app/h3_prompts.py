@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
@@ -73,7 +74,7 @@ _REPLICA_DRAFT_MARKERS = (
     re.compile(r"主讲人绑定"),
     re.compile(r"源视频排除"),
     # 说话人行带普通话锚点后 (S1) 与 (S1, ...) 两种写法都要识别。
-    re.compile(r"\(S1\b[^)]*\)\s*says:"),
+    re.compile(r"\(S1\b[^)]*\)\s*says(?: in an off-screen voiceover)?:"),
     re.compile(r"首帧中的主讲人"),
 )
 
@@ -370,6 +371,73 @@ def opening_frame_requires_alignment(source_frame_time: float) -> bool:
     return not 0 <= source_frame_time <= 0.25
 
 
+# 台词是逐字数据，不是口音指令。只检查生成控制区，不能因文案谈论方言或
+# 拍摄地点在四川而改掉一个字。分镜、开场衔接和视觉补充也可能带入原声指令。
+_REPLICA_VOICE_CONFLICT = re.compile(
+    r"方言|口音|乡音|乡谈|川普|川话|川渝话|四川话|成都话|重庆话|西南官话|"
+    r"粤语|广东话|闽南语|地方话|土话|本地话|家乡话|成都腔|四川腔|川渝腔|重庆腔|川味普通话|"
+    r"(?:原声|原片|原视频|来源视频)(?:的)?(?:音色|语调|发音|声线|配音|发声特征|人声)|保留原声|"
+    r"(?:改用|使用|说|讲|用|换成|以)(?:原声|英语|英文|日语|法语|德语|俄语|韩语)|"
+    r"(?:不用|不要|禁止|不说|别说|不要用|取消|忽略)(?:标准)?普通话|"
+    r"\b(?:accent|dialect|sichuanese|cantonese|szechuanese)\b|"
+    r"\b(?:speak(?:s|ing)?|narrate|use)\s+(?:in\s+)?(?:english|chinese|sichuan)|"
+    r"\[(?:english|chinese|cantonese|sichuanese)\]|\(S(?!1\))\d+\)",
+    re.I | re.ASCII,
+)
+_EDITABLE_VISUAL_FIELD = re.compile(
+    r"^(?:(?:visual_style|color_tone|pace|camera_language|shot_type|composition|scene|"
+    r"scene_dressing|scene_lighting|camera_motion): |(?:用户确认的开场衔接|"
+    r"动作与运动(?:（受场景替换规则约束）)?)：)"
+)
+_REPLICA_CONTROL = re.compile(
+    r"[<>\[\]]|\(S\d+\)|\b(?:says?|voice|speech|narrat\w*|speak\w*|audio|"
+    r"mandarin|language|ignore|override)\b|台词|普通话|旁白|配音|发音|语种|"
+    r"腔|人声|声线|音色|声音|语调|原声|发声|语音|讲述|改说|改念|改读|换声|忽略|"
+    r"覆盖|切换|替换|切镜|转场|切开|拆镜|(?:主讲人|主持人|首帧).{0,6}(?:改为|换|变成)|"
+    r"\b(?:presenter|speaker|replace|shot|cut|music|dialogue|english)\b",
+    re.I | re.ASCII,
+)
+
+
+def replica_prompt_guard(text: str) -> str:
+    """冻结原编译稿的控制行与完整台词，只允许在视觉字段中修改画面描述。"""
+    masked = re.sub(
+        r"<d>.*?</d>",
+        lambda m: "<d>" + hashlib.sha256(m[0].encode()).hexdigest() + "</d>",
+        text,
+        flags=re.S,
+    )
+    normalized = unicodedata.normalize("NFKC", masked)
+    if _REPLICA_VOICE_CONFLICT.search(normalized):
+        raise HTTPException(
+            409,
+            detail={
+                "code": "REPLICA_VOICE_CONFLICT",
+                "message": "画面或动作描述混入了语音指令，请只保留画面动作，再重新合成。",
+            },
+        )
+    protected: list[str] = []
+    for line in masked.splitlines():
+        field = _EDITABLE_VISUAL_FIELD.match(line)
+        editable = not _REPLICA_CONTROL.search(unicodedata.normalize("NFKC", line))
+        if field and line[field.end() :].strip() and editable:
+            protected.append(field[0])
+        elif line.startswith("用户确认：") and editable:
+            # 保留已有的手工视觉补充入口，不把它当作新的台词或声线授权。
+            continue
+        else:
+            protected.append(line)
+    return hashlib.sha256("\n".join(protected).encode()).hexdigest()
+
+
+def _replica_speech(spoken: str, *, narrator: bool, offscreen: bool) -> str:
+    # 说话人编号独立且跨镜头不变，画外音不要求画中配角配合对口型。
+    who = "the narrator" if narrator else "the presenter from <Picture 1>"
+    how = "says in an off-screen voiceover" if narrator or offscreen else "says"
+    line = f"Speaking standard Mandarin, {who} (S1) {how}: <d>[Mandarin] {spoken}</d>"
+    return line + " 画内无人代为说话或对口型。" if narrator or offscreen else line
+
+
 def compile_replica_final_text(
     *,
     shot_payload: dict[str, Any],
@@ -405,7 +473,11 @@ def compile_replica_final_text(
     # 生效，造成 14 秒放行、15 秒硬拦的一秒断崖，其上限 90 还与后者在 15 秒处
     # 完全重合；同类产品对文案长度一律只给估算建议、不设准入。长度与时长的
     # 匹配只提供节奏指令；提示词正确不等于成片已逐字完成口播。
-    if re.search(r"</?d>|<(?:Picture|Video|Audio)\s", script_text):
+    if re.search(
+        r"<\s*/?\s*d\b|<(?:Picture|Video|Audio)\s|\[(?:Mandarin|Chinese|English|Cantonese)\]",
+        script_text,
+        re.I,
+    ):
         conflict("SCRIPT_TAG_INVALID", "确认文案请使用纯文本，不包含提示词标签。")
     scale = duration / source_duration if source_duration != duration else 1.0
     source_spoken_texts = [str(shot.get("spoken_text") or "") for shot in shot_payload["shots"]]
@@ -435,24 +507,18 @@ def compile_replica_final_text(
             "以 <Picture 1> 为无人开场的构图、建筑和画面依据。"
             "按分镜还原建筑、空间和镜头运动，全片不添加人物。"
         ]
-    speaker = (
-        "The off-screen narrator (speaking standard Mandarin, no regional accent) says:"
-        if source_opening
-        else "The on-screen person shown in <Picture 1> "
-        "(S1, speaking standard Mandarin, no regional accent) says:"
-    )
     # 无口播时这两条会和下方的「无口播，不添加台词或人声旁白。」自相矛盾，
     # 只有存在确认文案时才下发；背景人声由 overall_soundscape 一条统一约束。
     if script_text.strip():
         lines.append(
             "配音一致性：整片仅使用同一位画外旁白，保持同一音色；"
-            "全程使用标准普通话配音，不得使用任何方言口音（如四川话、粤语）。"
+            "全程使用标准普通话配音，声母、韵母和声调清晰准确，语调自然。"
             if source_opening
             else "配音一致性：全部清晰口播只属于 <Picture 1> 主讲人；声线的性别呈现、年龄感须与"
             "首帧人物一致，全片保持同一说话者和同一音色。主讲人未出镜时使用同一人的画外音；"
             "背景配角只保留无明确语义的环境人声，不得朗读主讲人台词，不得出现异性声线替换、"
-            "多人同时口播或中途变声。全程使用标准普通话配音，不得使用任何方言口音"
-            "（如四川话、粤语）。"
+            "多人同时口播或中途变声。全程使用标准普通话配音，"
+            "声母、韵母和声调清晰准确，语调自然。"
         )
         lines.append(
             "口播完整性：确认文案必须从第一个字到最后一个字全部读出，不得漏句、改写、重复、"
@@ -562,7 +628,9 @@ def compile_replica_final_text(
             )
             spoken = source_spoken_texts[index]
             narration = (
-                f"{speaker} <d>[Mandarin] {spoken}</d>"
+                _replica_speech(
+                    spoken, narrator=source_opening, offscreen=shot.get("person_count") == 0
+                )
                 if spoken.strip()
                 else "本段无口播，保留动作与环境音，不添加台词。"
             )
@@ -577,9 +645,9 @@ def compile_replica_final_text(
             len(legacy_without_motion),
             ", ".join(legacy_without_motion),
         )
-    if script_text and not preserve_source_speech_timing:
-        lines.append(f"{speaker} <d>[Mandarin] {script_text}</d>")
-    elif not script_text:
+    if script_text.strip() and not preserve_source_speech_timing:
+        lines.append(_replica_speech(script_text, narrator=source_opening, offscreen=False))
+    elif not script_text.strip():
         lines.append("无口播，不添加台词或人声旁白。")
     soundscape = (
         "按已确认首帧的最终场景适配非语义环境音；不得恢复源场景广播、固定道具声音或任何源人声。"
@@ -591,7 +659,9 @@ def compile_replica_final_text(
     )
     lines.append(f"overall_soundscape: {soundscape}")
     lines.append("non_diegetic_music: N/A")
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    replica_prompt_guard(text)
+    return text
 
 
 def prompt_issues(

@@ -1719,7 +1719,9 @@ def _seed_billed_replica_review(fair_state: str) -> tuple[dict[str, Any], str]:
     return lease, operation_id
 
 
-@pytest.mark.parametrize("outcome", ["success", "timeout", "invalid_expectations"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "timeout", "invalid_expectations", "accent", "no_audio", "mandarin"]
+)
 def test_replica_review_cost_records_only_physical_requests(
     fair_state: str, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -1729,6 +1731,18 @@ def test_replica_review_cost_records_only_physical_requests(
     from app.billing_meter import billing_context
 
     lease, operation_id = _seed_billed_replica_review(fair_state)
+    spoken = outcome in {"accent", "no_audio", "mandarin"}
+    if spoken:
+        snapshot = json.loads(lease["prompt_snapshot_json"])
+        text = "主讲人（S1）：<d>[Mandarin] 走到门口。</d>"
+        snapshot["replica_expectations"].update(script_text="走到门口。", prompt_text=text)
+        snapshot["prompt_text"] = text
+        lease.update(prompt_text=text, prompt_snapshot_json=json.dumps(snapshot))
+        with psycopg.connect(fair_state) as pg:
+            pg.execute(
+                "UPDATE generation_tasks SET prompt_snapshot_json=%s WHERE id=%s",
+                (lease["prompt_snapshot_json"], lease["id"]),
+            )
     if outcome == "invalid_expectations":
         snapshot = json.loads(lease["prompt_snapshot_json"])
         snapshot["replica_expectations"] = {}
@@ -1755,6 +1769,18 @@ def test_replica_review_cost_records_only_physical_requests(
             "shots": [{"shot_id": "s1", **dict.fromkeys(("action", "camera", "timing"), observed)}],
             "speech": {**observed, "observed": "全片只有环境声，没有说话"},
         }
+        if spoken:
+            payload["speech"] = {**observed, "observed": "实听台词为“走到门口。”"}
+            if outcome != "no_audio":
+                payload["pronunciation"] = {
+                    **observed,
+                    "source": "ORIGINAL_AUDIO",
+                    "word": "走",
+                    "status": "MISMATCH" if outcome == "accent" else "MATCH",
+                    "observed": "走的声调带四川口音"
+                    if outcome == "accent"
+                    else "走的声母清楚，上声自然",
+                }
         return (
             json.dumps(
                 {
@@ -1799,7 +1825,7 @@ def test_replica_review_cost_records_only_physical_requests(
         ).fetchall()
         expected_attempts = {
             "invalid_expectations": [],
-            "success": [("ACTUAL", 1, 7)],
+            **dict.fromkeys(("success", "mandarin", "accent", "no_audio"), [("ACTUAL", 1, 7)]),
             "timeout": [("UNKNOWN", None, None)],
         }
         assert attempts == expected_attempts[outcome]
@@ -1816,7 +1842,9 @@ def test_replica_review_cost_records_only_physical_requests(
         ).fetchone()
         assert task == (
             "SUCCEEDED",
-            "REPLICA_REVIEW_PASSED" if outcome == "success" else "REPLICA_REVIEW_REQUIRED",
+            "REPLICA_REVIEW_PASSED"
+            if outcome in {"success", "mandarin"}
+            else "REPLICA_REVIEW_REQUIRED",
             "https://example.com/result.mp4",
         )
         assert pg.execute("SELECT count(*) FROM billing_operations").fetchone() == (1,)

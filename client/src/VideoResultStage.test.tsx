@@ -117,6 +117,11 @@ describe("VideoResultStage", () => {
     ["REPLICA_CAMERA_MISMATCH:s1", "s1：运镜与分镜不一致"],
     ["REPLICA_TIMING_MISMATCH:s1", "s1：时间与分镜不一致"],
     ["REPLICA_SPEECH_MISMATCH", "台词与确认文案不一致"],
+    [
+      "REPLICA_PRONUNCIATION_MISMATCH",
+      "口播疑似有地方口音或未使用标准普通话，请试听",
+    ],
+    ["REPLICA_PRONUNCIATION_UNVERIFIED", "普通话发音核对证据不足，请试听原声"],
     ["REPLICA_REVIEW_UNAVAILABLE", "自动核对暂不可用，请人工检查"],
     ["REPLICA_REVIEW_INCOMPLETE", "自动核对未完成，请人工检查"],
   ])("复刻核对 %s 提醒人工检查但保留成片操作", (code, message) => {

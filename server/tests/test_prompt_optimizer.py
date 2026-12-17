@@ -297,6 +297,47 @@ def test_final_replica_preview_submission_and_stale_script_on_pg(
             output_duration_seconds=4,
             idempotency_key="final-click",
         )
+        from app.generation import lock_prompt_version
+
+        changed = text.replace("[Mandarin]", "[English]")
+        with pytest.raises(HTTPException) as edited:
+            create_generation_batch(
+                conn,
+                project_id="final-project",
+                actor=actor,
+                request=request.model_copy(update={"prompt_text": changed}),
+            )
+        assert edited.value.detail["code"] in {"REPLICA_CONTROL_CHANGED", "REPLICA_VOICE_CONFLICT"}
+        lock_prompt_version(
+            conn, project_id="final-project", actor=actor, prompt_version_id=final["id"]
+        )
+        # 损坏的已锁稿即使同时改写了可变的复核正文，也不能靠这些字段自证通过。
+        tampered = json.loads(final["payload_json"])
+        tampered.update(status="LOCKED", prompt_text=changed)
+        tampered["replica_expectations"]["prompt_text"] = changed
+        raw.execute(
+            "UPDATE versions SET payload_json=%s WHERE id=%s", (json.dumps(tampered), final["id"])
+        )
+        with pytest.raises(HTTPException) as locked:
+            create_generation_batch(
+                conn,
+                project_id="final-project",
+                actor=actor,
+                request=GenerationBatchRequest(
+                    quantity=1,
+                    prompt_version_id=final["id"],
+                    first_frame_asset_id="final-frame",
+                    output_duration_seconds=4,
+                    idempotency_key="invalid-locked",
+                ),
+            )
+        assert locked.value.detail["code"] in {"REPLICA_CONTROL_CHANGED", "REPLICA_VOICE_CONFLICT"}
+        assert (
+            raw.execute(
+                "SELECT 1 FROM generation_batches WHERE project_id='final-project'"
+            ).fetchone()
+            is None
+        )
         batch = create_generation_batch(
             conn, project_id="final-project", actor=actor, request=request
         )

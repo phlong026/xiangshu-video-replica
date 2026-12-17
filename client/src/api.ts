@@ -10330,6 +10330,8 @@ export interface ReplicaPipelineStatus {
   firstFrameAssetId?: string;
   batchId?: string;
   deliverableCount?: number;
+  /** 仅反映成片需复核，不改变交付和计费状态。 */
+  reviewRequired?: boolean;
   quoteReady?: boolean;
   /** 新总报价契约已在发起时确认，避免旧 AWAIT_CONFIRM UI 再次收费确认。 */
   totalQuoteConfirmed?: boolean;
