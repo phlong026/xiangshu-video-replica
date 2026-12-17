@@ -1318,7 +1318,7 @@ function ReplicaPipelineControl({
         if (
           !mounted.current ||
           !window.confirm(
-            `本次重新生成预估 ${price.estimated_credits} 积分，是否继续？`,
+            `将沿用原提示词。要使用最新普通话规则，请先重新合成最终稿。本次重新生成预估 ${price.estimated_credits} 积分，是否继续？`,
           )
         )
           return;
@@ -1583,7 +1583,11 @@ function ReplicaPipelineControl({
         </div>
       )}
       {status && ["DELIVERED", "DELIVERED_PARTIAL"].includes(status.status) ? (
-        <p className="admin-hint">成片已生成，可在任务中心查看与下载</p>
+        <p className="admin-hint" role="status">
+          {status.reviewRequired
+            ? "成片已生成，仍需人工复核。请到任务详情检查画面并试听原声。"
+            : "成片已生成，可在任务中心查看与下载。请在任务详情核对成片。"}
+        </p>
       ) : null}
       {presentation === "detail" &&
         secondaryAction &&

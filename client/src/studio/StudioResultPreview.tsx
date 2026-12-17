@@ -16,7 +16,9 @@ import {
   isResultUrlExpired,
   RESULT_URL_EXPIRED_MESSAGE,
 } from "../api";
+import { ReplicaReviewNotice } from "../ReplicaReviewNotice";
 import { VideoPreview } from "../VideoPreview";
+import { currentBatchResult } from "./taskResults";
 import { Button, Hint, Icon } from "./ui";
 
 /**
@@ -25,14 +27,6 @@ import { Button, Hint, Icon } from "./ui";
  * 再由服务端按需签发播放地址（直链交付走任务级接口，归档交付走资产级
  * 接口），下载同样复用那两条既有通道，不新增后端契约。
  */
-
-function deliverableTask(tasks: GenerationTask[]): GenerationTask | undefined {
-  return tasks.find(
-    (task) =>
-      task.status === "SUCCEEDED" &&
-      (task.direct_result_available || Boolean(task.result_asset_id)),
-  );
-}
 
 async function taskPreviewUrl(task: GenerationTask): Promise<string> {
   if (task.direct_result_available) {
@@ -51,7 +45,12 @@ export type StudioResultPreviewProps = {
   onOpenTasks: () => void;
 };
 
-export function StudioResultPreview({
+export function StudioResultPreview(props: StudioResultPreviewProps) {
+  // 切批次必须原子地换掉旧视频、复核结论和下载目标。
+  return <BatchResultPreview key={props.batchId} {...props} />;
+}
+
+function BatchResultPreview({
   batchId,
   poster,
   onOpenTasks,
@@ -71,7 +70,7 @@ export function StudioResultPreview({
     setError("");
     try {
       const batch = await getGenerationBatch(batchId);
-      const next = deliverableTask(batch.tasks);
+      const next = currentBatchResult(batch.tasks);
       if (!next) throw new Error("成片还在归档，请稍后重试。");
       if (ticket !== request.current) return;
       setTask(next);
@@ -163,6 +162,7 @@ export function StudioResultPreview({
           </div>
         </div>
       )}
+      {task && <ReplicaReviewNotice task={task} />}
       <div className="creation-result-actions">
         <Button
           disabled={!task || downloading}

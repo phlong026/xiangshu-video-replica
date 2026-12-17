@@ -325,6 +325,10 @@ describe("V1.4 任务详情真实成片预览", () => {
     loadTaskPreview.mockResolvedValue({
       id: "direct-1",
       name: "临时成片",
+      replicaReview: {
+        quality_status: "REPLICA_REVIEW_REQUIRED",
+        quality_issue_codes: ["REPLICA_PRONUNCIATION_UNVERIFIED"],
+      },
       kind: "video",
       url: "/signed/direct",
       source: "任务中心",
@@ -339,12 +343,14 @@ describe("V1.4 任务详情真实成片预览", () => {
     createGenerationResultPreviewUrl.mockResolvedValueOnce("/signed/archive");
     render(<TaskDetailPage />);
     const save = await screen.findByRole("button", { name: "保存成片" });
+    expect(screen.getByText(/普通话发音核对证据不足/)).toBeVisible();
     expect(screen.getByRole("button", { name: "去发布管理" })).toBeDisabled();
     fireEvent.click(save);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "去发布管理" })).toBeEnabled(),
     );
     fireEvent.click(screen.getByRole("button", { name: "去发布管理" }));
+    expect(screen.getByText(/普通话发音核对证据不足/)).toBeVisible();
     expect(archiveGenerationTask).toHaveBeenCalledExactlyOnceWith(
       "generation-1",
     );
@@ -735,6 +741,48 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(next.tasks.find((item) => item.id === taskB.id)?.resultId).toBe(
       undefined,
     );
+  });
+
+  it("同一复刻任务切换重生成批次后清空旧视频和旧核对提示", async () => {
+    const task = { ...taskA, backendKind: "replica_pipeline" as const };
+    let value = studio(task.id, { data: data([task]) });
+    useStudio.mockImplementation(() => value);
+    loadTaskPreview
+      .mockResolvedValueOnce({
+        id: "direct-task-original",
+        name: "旧片",
+        kind: "video",
+        url: "/signed/original",
+        source: "任务中心",
+        group: "任务结果",
+        saved: false,
+        replicaReview: {
+          quality_status: "REPLICA_REVIEW_REQUIRED",
+          quality_issue_codes: ["REPLICA_PRONUNCIATION_UNVERIFIED"],
+        },
+      })
+      .mockResolvedValueOnce({
+        id: "direct-task-new",
+        name: "新片",
+        kind: "video",
+        url: "/signed/new-result",
+        source: "任务中心",
+        group: "任务结果",
+        saved: false,
+      });
+    const view = render(<TaskDetailPage />);
+    expect(await screen.findByText(/普通话发音核对证据不足/)).toBeVisible();
+    value = { ...value, data: data([{ ...task, batchId: "new-batch" }]) };
+    view.rerender(<TaskDetailPage />);
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/new-result",
+      ),
+    );
+    expect(
+      screen.queryByText(/普通话发音核对证据不足/),
+    ).not.toBeInTheDocument();
   });
 
   it("后台归档后轮询得到的新资产取代已加载的供应商直链", async () => {

@@ -853,13 +853,21 @@ def test_single_total_confirmation_pipeline_reaches_delivered_with_readable_mp4(
         ).fetchone()
         assert batch_count is not None and int(batch_count[0]) == 1
         task_row = raw.execute(
-            "SELECT id, status, archive_status, provider, provider_result_url "
+            "SELECT id, status, archive_status, provider, provider_result_url, "
+            "quality_status, prompt_snapshot_json "
             "FROM generation_tasks "
             "WHERE batch_id = %s",
             (str(pipeline[1]),),
         ).fetchone()
         assert task_row is not None
         assert task_row[1:4] == ("SUCCEEDED", "DIRECT", "metaso")
+        # 本地夹具没有原音复核能力，自动出片不得冒充核对通过，也不能自动再生成。
+        assert task_row[5] == "REPLICA_REVIEW_REQUIRED"
+        assert detail["reviewRequired"] is True
+        snapshot = json.loads(task_row[6])
+        assert snapshot["template_version"] == "h3.replica.final.v8"
+        assert snapshot["context_ir_enabled"] is False
+        assert snapshot["replica_guard_hash"]
         generation_intent = raw.execute(
             "SELECT count(*) FROM replica_pipeline_submit_intents "
             "WHERE pipeline_id = %s AND sub_task_id = %s AND domain = 'generation'",

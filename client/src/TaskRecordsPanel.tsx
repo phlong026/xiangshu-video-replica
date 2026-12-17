@@ -1340,7 +1340,7 @@ export function TaskRecordsPanel({
           regenerationConfirmation
             ? {
                 title: "确认重新生成报价",
-                description: `本次新增 ${regenerationConfirmation.quote.quantity} 个生成任务，最多预留 ${regenerationConfirmation.quote.max_credits} 积分。原任务保留。`,
+                description: `本次新增 ${regenerationConfirmation.quote.quantity} 个生成任务，最多预留 ${regenerationConfirmation.quote.max_credits} 积分。原任务保留，沿用原提示词。复刻如需最新普通话规则，请先重新合成最终稿。`,
                 confirmLabel: regenerationConfirmation.submitted
                   ? "重试核对原请求"
                   : "确认报价并生成",

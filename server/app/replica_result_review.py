@@ -139,7 +139,7 @@ _INSTRUCTIONS = (
     "分镜只辅助定位，不得把旧分镜或预期文字当成已经看到的事实。"
     "expected_facts仅是按主体编号归属的预期，必须重新观察成片取证；"
     "主体编号只用于区分本段人物或物体，不是现实人物身份。"
-    "只检查动作、摄影机运动、动作与切镜节拍、台词；人物位置与画面占比不变不能证明静止，"
+    "检查动作、摄影机运动、动作与切镜节拍、台词和发音；人物位置与画面占比不变不能证明静止，"
     "固定机位也不能证明人物不动，行走与手势可以同时发生。"
     "开场衔接已替代首段旧动作；换景时不得要求恢复源场景、原道具或源人物身份。"
     "prompt_revised为true时，分镜编号仅作为观察索引，动作和时间均以最终稿为准；"
@@ -153,6 +153,13 @@ _INSTRUCTIONS = (
     "action、camera、timing证据必须在对应分镜提供的时间范围内，speech证据须在全片范围内。"
     "timing检查动作先后与真实切镜，ACTION_BEAT不能要求额外切镜。"
     "speech检查实际完整台词有无漏字、加字、重复或额外说话；无台词也必须检查未生成额外人声。"
+    "pronunciation_required为true时，顶层必须另有pronunciation对象。"
+    "直接听成片原音，逐段判断S1是否全程使用标准普通话；不凭画面、字幕、ASR或提示词猜测。"
+    "台词正确不等于发音达标。任何一段有明显地方口音、方言、换语言都标MISMATCH。"
+    "该对象同样包含status、observed、timestamps（实际听到人声的时间点，覆盖各口播段）；"
+    "另写source（确实听到原音才填ORIGINAL_AUDIO，否则UNKNOWN），"
+    "word（实际听到的代表性原词），observed要说明该词的声母、韵母或声调等具体听感。"
+    "无口播不要求pronunciation。没获得音轨、只有转写或无法判断口音必须UNKNOWN。"
     "无法观看、无法听清、遮挡、证据不够或要求含糊时必须UNKNOWN；"
     "可以留空证据表示未完成，严禁为了补齐JSON编造时间点或假报MATCH。\n"
     "REVIEW_CONTEXT_JSON="
@@ -204,6 +211,82 @@ def _observation_status(value: Any, start: float, end: float) -> str | None:
     return str(status)
 
 
+_UNHEARD = re.compile(
+    r"没(?:有|能|法)?听|未(?:能|曾)?(?:实际)?听|(?:无法|没法|不能|难以)(?:辨|听|判|确|分)|"
+    r"不确定|听不[出清]|仅凭|仅据|字幕|转[录写]|文字|ASR|推[测断]|无音[轨频]|猜|"
+    r"no audio|not heard|unable to hear|cannot hear|transcript|subtitle",
+    re.I,
+)
+_NONSTANDARD = re.compile(
+    r"四川(?:话|腔|口音|方言)|(?:成都|重庆|川渝)(?:话|腔|口音)|川普|非标准|不标准|"
+    r"读错|错误|平翘舌?不分|不分平翘|混淆|不符合(?:标准)?普通话|有偏差|口音|方言|乡音|"
+    r"sichuanese|regional accent|non.standard|dialect",
+    re.I,
+)
+_NO_ACCENT = re.compile(
+    r"(?:无|没有|未听到|没听到|不带|未见)(?:明显的?)?(?:地方|地域|方言)?(?:口音|方言|乡音)"
+)
+_SILENCE = re.compile(
+    r"(?:无|没有|未听到|没听到|未出现)(?:任何|清晰的?)?(?:人声|口播|台词|说话|人说话|对白|旁白)|"
+    r"只有环境声|全程安静|无人发声|全片静音"
+)
+_PHONETIC_DETAIL = re.compile(
+    r"声母|韵母|平舌|翘舌|卷舌|鼻音|鼻韵|声调|轻声|去声|上声|阴平|阳平|"
+    r"[一二三四]声|变调|送气|儿化|舌尖|舌面|舌根"
+)
+
+
+def _spoken_ranges(expected: dict[str, Any], script: str, duration: float) -> list[list[float]]:
+    # 与编译时的原稿判断一致。改写稿不套旧台词的时间；只有原稿检查每个有声段。
+    shots = expected["shots"]
+    texts = [str(shot.get("spoken_text") or "").strip() for shot in shots]
+    if not script or "".join(script.split()) != "".join("".join(texts).split()):
+        return []
+    scale = duration / _number(expected["source_duration_seconds"])
+    return [
+        [_number(shot["start_time"]) * scale, _number(shot["end_time"]) * scale]
+        for shot, text in zip(shots, texts, strict=True)
+        if text
+    ]
+
+
+def _pronunciation_issue(
+    value: Any, *, speech: Any, script: str, duration: float, ranges: list[list[float]]
+) -> str | None:
+    # 原音证据和转写必须独立。无法实听、证据自相矛盾时只请人工复核，不猜口音。
+    unknown = "REPLICA_PRONUNCIATION_UNVERIFIED"
+    status = _observation_status(value, 0, duration)
+    if status is None or value.get("source") != "ORIGINAL_AUDIO":
+        return unknown
+    heard = _NO_ACCENT.sub("", value["observed"])
+    if _UNHEARD.search(heard):
+        return unknown
+    if status == "MISMATCH":
+        return "REPLICA_PRONUNCIATION_MISMATCH"
+    word = value.get("word")
+    if (
+        not isinstance(word, str)
+        or not any(char.isalnum() for char in word)
+        or word not in script
+        or word not in heard
+        or not _PHONETIC_DETAIL.search(heard.replace(word, ""))
+    ):
+        return unknown
+    # 只排除引号内被读的词，不能把整段描述中同名的口音证据一起删掉。
+    transcript = str(speech.get("observed", "")) if isinstance(speech, dict) else ""
+    for note, quote in ((heard, word), (_NO_ACCENT.sub("", transcript), script)):
+        evidence = re.sub(r"""[“‘「"']""" + re.escape(quote) + r"""[”’」"']""", "", note)
+        if _UNHEARD.search(evidence) or _NONSTANDARD.search(evidence) or _SILENCE.search(evidence):
+            return unknown
+    times = value["timestamps"]
+    if ranges and (
+        not all(any(start <= t < end for t in times) for start, end in ranges)
+        or not all(any(start <= t <= end for start, end in ranges) for t in times)
+    ):
+        return unknown
+    return None
+
+
 def review_generated_replica(
     *,
     provider: object,
@@ -216,9 +299,15 @@ def review_generated_replica(
     try:
         duration = _number(output_duration_seconds)
         segments, revised = _target_segments(expectations, prompt_text, duration)
+        script = expectations["script_text"].strip()
+        if not script and re.search(r"<d>.*?</d>", prompt_text, re.S | re.I):
+            return _incomplete_review()
+        ranges = _spoken_ranges(expectations, script, duration)
         instructions = _INSTRUCTIONS + json.dumps(
             {
                 "final_prompt": prompt_text,
+                "pronunciation_required": bool(script),
+                "spoken_ranges": ranges,
                 "confirmed_script": None if revised else expectations["script_text"],
                 "target_duration_seconds": duration,
                 "scene_replaced": expectations["replace_scene"],
@@ -274,6 +363,18 @@ def review_generated_replica(
         incomplete = True
     if speech_status == "MISMATCH":
         issues.append("REPLICA_SPEECH_MISMATCH")
+    if script:
+        issue = _pronunciation_issue(
+            payload.get("pronunciation"),
+            speech=payload.get("speech"),
+            script=script,
+            duration=duration,
+            ranges=ranges,
+        )
+        if issue:
+            issues.append(issue)
+    elif speech_status == "MATCH" and not _SILENCE.search(payload["speech"]["observed"]):
+        incomplete = True
     if incomplete:
         issues.append("REPLICA_REVIEW_INCOMPLETE")
     return ReplicaResultReview(

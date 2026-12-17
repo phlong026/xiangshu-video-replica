@@ -1182,6 +1182,8 @@ def _stage_compose(
         detail_obj = exc.detail
         if isinstance(detail_obj, dict) and isinstance(detail_obj.get("code"), str):
             code = detail_obj["code"]
+        if code == "REPLICA_VOICE_CONFLICT":
+            return _failed(code, "分镜中混入语音指令，请手动核对动作描述后重新合成。")
         return _failed(code, "提示词编译冲突，请转手动处理。")
     detail["scriptVersionId"] = script_version_id
     detail["promptVersionId"] = str(prompt_version["id"])

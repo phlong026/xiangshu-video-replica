@@ -1172,6 +1172,12 @@ def read_replica_pipeline(
         payload["batchId"] = str(row["authorized_batch_id"])
     if row["status"] == rp.STATUS_NEEDS_REVIEW_SETTLED and row["authorized_batch_id"]:
         payload["deliverableCount"] = generation.deliverable_count(conn, row)
+    if row["authorized_batch_id"] and row["status"] in (
+        rp.STATUS_DELIVERED,
+        rp.STATUS_DELIVERED_PARTIAL,
+        rp.STATUS_NEEDS_REVIEW_SETTLED,
+    ):
+        payload["reviewRequired"] = generation.has_review_required_result(conn, row)
     # 确认卡核对内容（评审 M8-r1#2）：提示词/文案正文 + 三栏费用。
     _attach_review_material(conn, row, detail, payload)
     return payload
