@@ -24,6 +24,9 @@ import { VideoPreview } from "./VideoPreview";
 const DEFAULT_PROMPT =
   "保留原图的镜头位置、人物姿态、动作、场景、构图、道具、光线与色调，只将原人物身份替换为角色库人物；保持自然皮肤、正确肢体和真实透视；不得增加或删除主体。";
 
+const SOURCE_FRAME_SELECTION_STALE_MESSAGE =
+  "源画面候选已更新，请先重新确认源画面，再生成候选首帧。";
+
 type PendingFirstFrameGeneration = {
   promise: Promise<AnalysisVersion>;
   startedAt: number;
@@ -36,6 +39,7 @@ export function FirstFrameSelection({
   legacyCharacterSelected = false,
   onBusyChange,
   onSelectionChange,
+  onSourceFrameRefresh,
   projectId,
   readOnly = false,
   referenceSelection,
@@ -51,6 +55,7 @@ export function FirstFrameSelection({
   legacyCharacterSelected?: boolean;
   onBusyChange?: (isBusy: boolean) => void;
   onSelectionChange?: (selection: AnalysisVersion | null) => void;
+  onSourceFrameRefresh?: () => void;
   projectId: string;
   readOnly?: boolean;
   referenceSelection: CharacterReferenceSelection | null;
@@ -119,6 +124,8 @@ export function FirstFrameSelection({
   const confirmationLifecycleId = useRef(0);
   const onBusyChangeRef = useRef(onBusyChange);
   onBusyChangeRef.current = onBusyChange;
+  const onSourceFrameRefreshRef = useRef(onSourceFrameRefresh);
+  onSourceFrameRefreshRef.current = onSourceFrameRefresh;
   const referenceSelectionId = referenceSelection?.id ?? "";
   const characterVersionId = referenceSelection?.character_version_id;
   const inputContext = [
@@ -453,20 +460,28 @@ export function FirstFrameSelection({
         if (watchId !== generationWatchId.current) {
           return;
         }
-        // 输入更新中是建单前明确拒绝。其余异常可能已受理，复核前不能用新键再开一笔。
-        const rejectedBeforeEnqueue =
+        // 输入更新中/源画面确认过期都是建单前明确拒绝。其余异常可能已受理，复核前不能用新键再开一笔。
+        const errorCode =
           requestError instanceof Error &&
-          "status" in requestError &&
-          requestError.status === 409 &&
           "code" in requestError &&
-          requestError.code === "FIRST_FRAME_INPUTS_UPDATING";
+          typeof requestError.code === "string"
+            ? requestError.code
+            : undefined;
+        const sourceFrameStale = errorCode === "SOURCE_FRAME_SELECTION_STALE";
+        const sourceFrameUpdating = errorCode === "FIRST_FRAME_INPUTS_UPDATING";
+        const rejectedBeforeEnqueue = sourceFrameUpdating || sourceFrameStale;
+        if (sourceFrameStale || sourceFrameUpdating) {
+          onSourceFrameRefreshRef.current?.();
+        }
         if (!rejectedBeforeEnqueue) {
           setTaskRead({ key: taskReadKey, failed: true });
         }
         setError(
-          requestError instanceof Error
-            ? requestError.message
-            : "生成人物置换首帧失败。",
+          sourceFrameStale
+            ? SOURCE_FRAME_SELECTION_STALE_MESSAGE
+            : requestError instanceof Error
+              ? requestError.message
+              : "生成人物置换首帧失败。",
         );
       } finally {
         if (watchId === generationWatchId.current) {

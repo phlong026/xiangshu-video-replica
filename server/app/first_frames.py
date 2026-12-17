@@ -2649,7 +2649,7 @@ def current_source_frame_selection(
         raise first_frame_error(
             409,
             "SOURCE_FRAME_SELECTION_STALE",
-            "Select a source frame from the latest candidate set.",
+            "源画面候选已更新，请重新确认源画面后再生成候选首帧。",
         )
     return cast(dict[str, object], payload | {"id": str(selection["id"])})
 

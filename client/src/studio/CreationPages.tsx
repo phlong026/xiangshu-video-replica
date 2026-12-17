@@ -4100,6 +4100,7 @@ function ReplicaFirstFrameSection({
   const [firstFrameSelection, setFirstFrameSelection] =
     useState<AnalysisVersion | null>(null);
   const [sourceFrameBusy, setSourceFrameBusy] = useState(false);
+  const [sourceFrameRefreshToken, setSourceFrameRefreshToken] = useState(0);
   const referenceMatchInFlightRef = useRef<string | undefined>(undefined);
   const referenceRetryScheduledRef = useRef(false);
   const readOnlyRef = useRef(readOnly);
@@ -4280,6 +4281,10 @@ function ReplicaFirstFrameSection({
     },
     [clearConfirmedFirstFrame],
   );
+
+  const handleSourceFrameRefresh = useCallback(() => {
+    setSourceFrameRefreshToken((token) => token + 1);
+  }, []);
 
   const handleSourceFrameChange = useCallback(
     (selection: AnalysisVersion | null) => {
@@ -4529,6 +4534,7 @@ function ReplicaFirstFrameSection({
                 projectId={projectId}
                 readOnly={readOnly}
                 referenceAssetId={referenceAssetId}
+                refreshToken={sourceFrameRefreshToken}
                 simplified
                 videoDurationSeconds={videoDurationSeconds}
               />
@@ -4572,6 +4578,7 @@ function ReplicaFirstFrameSection({
                   banded
                   onBusyChange={onFirstFrameBusyChange}
                   onSelectionChange={handleFirstFrameChange}
+                  onSourceFrameRefresh={handleSourceFrameRefresh}
                   projectId={projectId}
                   readOnly={readOnly}
                   referenceSelection={referenceSelection}
