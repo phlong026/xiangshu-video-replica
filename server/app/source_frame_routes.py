@@ -248,7 +248,7 @@ def read_latest_source_frame_selection(
             status_code=409,
             detail={
                 "code": "SOURCE_FRAME_SELECTION_STALE",
-                "message": "Select a source frame from the latest candidate set.",
+                "message": "源画面候选已更新，请重新确认源画面。",
             },
         )
     return version_response(row)

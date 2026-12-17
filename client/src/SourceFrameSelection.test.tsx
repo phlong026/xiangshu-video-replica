@@ -1204,6 +1204,32 @@ describe("SourceFrameSelection", () => {
     expect(confirmSourceFrame).not.toHaveBeenCalled();
   });
 
+  it("refreshToken 变化时重新读取候选与已确认源画面", async () => {
+    const { rerender } = render(
+      <SourceFrameSelection
+        projectId="project-1"
+        referenceAssetId="reference-1"
+      />,
+    );
+    expect(await screen.findByText("原视频画面")).toBeInTheDocument();
+    const initialLoadCount = vi.mocked(getLatestProjectSourceFrames).mock.calls
+      .length;
+
+    rerender(
+      <SourceFrameSelection
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        refreshToken={1}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(getLatestProjectSourceFrames).toHaveBeenCalledTimes(
+        initialLoadCount + 1,
+      ),
+    );
+  });
+
   it("keeps an existing confirmed source frame over incoming suggestions", async () => {
     vi.mocked(getLatestProjectSourceFrameSelection).mockResolvedValue({
       stale: false,

@@ -609,6 +609,45 @@ describe("FirstFrameSelection", () => {
     expect(generateFirstFrames).not.toHaveBeenCalled();
   });
 
+  it("源画面候选过期时提示重新确认并刷新源画面，不锁定为需核对回执", async () => {
+    const onSourceFrameRefresh = vi.fn();
+    vi.mocked(generateFirstFrames).mockRejectedValueOnce(
+      Object.assign(
+        new Error(
+          "生成人物置换首帧失败：源画面候选已更新，请重新确认源画面后再生成候选首帧。（409）",
+        ),
+        {
+          status: 409,
+          code: "SOURCE_FRAME_SELECTION_STALE",
+        },
+      ),
+    );
+    render(
+      <FirstFrameSelection
+        banded
+        simplified
+        projectId="project-1"
+        referenceSelection={referenceSelection}
+        sourceFrameSelectionId="source-selection-1"
+        onSourceFrameRefresh={onSourceFrameRefresh}
+      />,
+    );
+    const generate = await screen.findByRole("button", {
+      name: "重新生成候选",
+    });
+    await waitFor(() => expect(generate).toBeEnabled());
+    fireEvent.click(generate);
+    expect(
+      await screen.findByText(
+        "源画面候选已更新，请先重新确认源画面，再生成候选首帧。",
+      ),
+    ).toBeVisible();
+    expect(onSourceFrameRefresh).toHaveBeenCalledOnce();
+    expect(screen.queryByText(/请先核对原任务/)).toBeNull();
+    expect(generate).toBeEnabled();
+    expect(generateFirstFrames).toHaveBeenCalledOnce();
+  });
+
   it("其他窗口正在拆解时提示等待，明确拒绝的提交不需要核对回执", async () => {
     const message = "分镜或源画面正在更新，请完成后确认源画面，再生成首帧。";
     vi.mocked(generateFirstFrames).mockRejectedValueOnce(

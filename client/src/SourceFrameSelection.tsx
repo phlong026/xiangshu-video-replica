@@ -27,6 +27,7 @@ export function SourceFrameSelection({
   projectId,
   readOnly = false,
   referenceAssetId,
+  refreshToken = 0,
   simplified = false,
   videoDurationSeconds = null,
 }: {
@@ -42,6 +43,8 @@ export function SourceFrameSelection({
   projectId: string;
   readOnly?: boolean;
   referenceAssetId: string | null;
+  // 首帧生成遇到源画面正在更新/确认过期时，由宿主递增此令牌，触发候选与任务状态重读。
+  refreshToken?: number;
   // 详情页默认只呈现自动处理状态；候选预览与更换入口收进低频操作区。
   simplified?: boolean;
   videoDurationSeconds?: number | null;
@@ -94,6 +97,7 @@ export function SourceFrameSelection({
     onBusyChangeRef.current?.(busy);
   }, []);
   const autoExtractProjectRef = useRef<string | null>(null);
+  const appliedRefreshTokenRef = useRef(refreshToken);
 
   const loadCandidates = useCallback(async () => {
     const requestId = loadRequestId.current + 1;
@@ -323,6 +327,12 @@ export function SourceFrameSelection({
       setBusy(false);
     };
   }, [loadCandidates, setBusy]);
+
+  useEffect(() => {
+    if (appliedRefreshTokenRef.current === refreshToken) return;
+    appliedRefreshTokenRef.current = refreshToken;
+    void loadCandidates();
+  }, [loadCandidates, refreshToken]);
 
   useEffect(() => {
     setManualTimestamp(defaultManualTimestamp(videoDurationSeconds));

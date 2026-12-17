@@ -118,10 +118,12 @@ vi.mock("../SourceFrameSelection", () => ({
     onProcessingChange?: (busy: boolean) => void;
     onSelectionChange?: (s: unknown) => void;
     readOnly?: boolean;
+    refreshToken?: number;
   }) => (
     <>
       <button
         data-read-only={String(Boolean(props.readOnly))}
+        data-refresh-token={String(props.refreshToken ?? 0)}
         type="button"
         onClick={() => props.onSelectionChange?.({ id: "sfv-1", payload: {} })}
       >
@@ -159,6 +161,7 @@ vi.mock("../FirstFrameSelection", () => ({
     currentShotCardVersionId?: string;
     onBusyChange?: (busy: boolean) => void;
     onSelectionChange?: (s: unknown) => void;
+    onSourceFrameRefresh?: () => void;
     generationBlockedReason?: string;
     referenceSelection?: { id: string } | null;
     readOnly?: boolean;
@@ -207,6 +210,9 @@ vi.mock("../FirstFrameSelection", () => ({
       </button>
       <button type="button" onClick={() => props.onSelectionChange?.(null)}>
         stub-撤销置换首帧
+      </button>
+      <button type="button" onClick={() => props.onSourceFrameRefresh?.()}>
+        stub-触发源画面刷新
       </button>
     </>
   ),
@@ -2074,6 +2080,32 @@ describe("V1.4 创作页面", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /下一步/ })).toBeNull();
     expect(value.navigate).not.toHaveBeenCalled();
+  });
+
+  it("人物替换：首帧提交遇源画面过期后让源画面面板重读", async () => {
+    const value = replacementStudio();
+    replicaApi.selectCharacterReferences.mockResolvedValue({
+      id: "crs-1",
+      payload: {},
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplacementPage />);
+
+    fireEvent.click(screen.getByRole("button", { name: "stub-选择人物" }));
+    fireEvent.click(screen.getByRole("button", { name: "stub-确认源画面" }));
+    await waitFor(() =>
+      expect(replicaApi.selectCharacterReferences).toHaveBeenCalled(),
+    );
+    const sourcePanel = screen.getByRole("button", {
+      name: "stub-确认源画面",
+    });
+    expect(sourcePanel).toHaveAttribute("data-refresh-token", "0");
+    fireEvent.click(
+      screen.getByRole("button", { name: "stub-触发源画面刷新" }),
+    );
+    await waitFor(() =>
+      expect(sourcePanel).toHaveAttribute("data-refresh-token", "1"),
+    );
   });
 
   it("人物替换：同资产新确认版本会更新，撤销后清空交接", async () => {
