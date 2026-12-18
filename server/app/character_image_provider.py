@@ -57,7 +57,7 @@ METASO_H3_IMAGE_PROVIDER = "metaso_h3_image"
 
 # 2026-12-10 用户对比 5 模型出图后选定：主 gpt-image-2.6-sunburst、备
 # gpt-image-2.5-sunburst。两者同走 Apilio 网关的 aspect_ratio 协议分支，
-# 主模型调用失败（网关拒绝/限流/无效结果）时整体换备用重出一次。
+# 仅提交阶段明确限流、请求未被受理时切换一次备用模型。
 SUNBURST_PRIMARY_MODEL = "gpt-image-2.6-sunburst"
 SUNBURST_FALLBACK_MODEL = "gpt-image-2.5-sunburst"
 SUNBURST_MODEL_SEQUENCE = (SUNBURST_PRIMARY_MODEL, SUNBURST_FALLBACK_MODEL)
@@ -163,22 +163,12 @@ class ApilioCharacterImageProvider:
         aspect_ratio: str | None,
         size_override: str | None,
     ) -> list[GeneratedImage]:
-        """按用户选定的主备模型出图：主 gpt-image-2.6-sunburst，失败换 2.5。
-
-        两个模型共用同一 Apilio 网关与鉴权，主模型被网关明确拒绝（含 429 未
-        受理）或返回无效结果时，备用模型是一次全新的等价调用，不产生重复计费；
-        两个都失败时抛出**备用模型**的错误——它是最新的失败证据。
-        """
+        """仅明确未受理可换备用。回执丢失或输出无效时重发可能产生第二笔费用。"""
         last_error: ImageProviderFailed | None = None
         for index, model in enumerate(SUNBURST_MODEL_SEQUENCE):
             if index > 0:
                 # 主模型失败后换备用：记录一次降级事实供外呼日志追溯。
-                logger.warning(
-                    "Apilio character model %s failed (%s); falling back to %s",
-                    SUNBURST_PRIMARY_MODEL,
-                    type(last_error).__name__ if last_error else "?",
-                    model,
-                )
+                logger.warning("人物单视角生成请求被限流，切换备用模型")
             try:
                 return self.client.edit(
                     model=cast(FirstFrameModel, model),
@@ -189,15 +179,18 @@ class ApilioCharacterImageProvider:
                     aspect_ratio=aspect_ratio,
                     size_override=size_override,
                 )
-            except (RetryableImageProviderFailed, ImageProviderFailed) as exc:
+            except ImageProviderFailed as exc:
                 last_error = exc
+                if not isinstance(exc, RetryableImageProviderFailed) or not exc.rate_limited:
+                    break
         assert last_error is not None
         raise CharacterImageProviderFailed(
             "CHARACTER_PROVIDER_FAILED"
             if not isinstance(last_error, RetryableImageProviderFailed)
             else "CHARACTER_PROVIDER_UNAVAILABLE",
-            "character image provider rejected the request",
-            retriable=isinstance(last_error, RetryableImageProviderFailed),
+            "character image request failed",
+            retriable=isinstance(last_error, RetryableImageProviderFailed)
+            and last_error.rate_limited,
             http_status=provider_http_status(str(last_error)),
         ) from last_error
 
@@ -254,13 +247,12 @@ class ApilioSunburstSheetProvider:
                     output_count=output_count,
                     aspect_ratio=aspect_ratio or "16:9",
                 )
-            except (RetryableImageProviderFailed, ImageProviderFailed) as exc:
+            except RetryableImageProviderFailed as exc:
+                if not exc.rate_limited:
+                    raise
                 last_error = exc
-                logger.warning(
-                    "Apilio sheet model %s failed (%s); trying fallback",
-                    model_name,
-                    exc,
-                )
+                if model_name == SUNBURST_PRIMARY_MODEL:
+                    logger.warning("人物五视图生成请求被限流，切换备用模型")
         assert last_error is not None
         raise last_error
 

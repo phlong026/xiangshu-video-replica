@@ -131,7 +131,7 @@ _FIRST_FRAME_ISSUE_MESSAGES = {
     "ANATOMY_INVALID": "人体结构异常",
     "HEAD_ONLY_REPLACEMENT": "只替换了局部头脸",
     "ORIGINAL_BODY_RETAINED": "仍保留原人物身体或服装",
-    "TEXT_DETECTED": "候选首帧出现了文字或标识",
+    "TEXT_DETECTED": "候选首帧疑似有叠加字幕、标题或水印",
     "BYSTANDER_COUNT_CHANGED": "其他人物数量发生变化",
     "BYSTANDER_IDENTITY_CHANGED": "其他人物外观发生变化",
     "BYSTANDER_POSITION_CHANGED": "其他人物位置发生变化",
@@ -419,7 +419,9 @@ def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[st
     return public
 
 
-def _pipeline_summary(row: BusinessRow) -> dict[str, object]:
+def _pipeline_summary(
+    row: BusinessRow, review: generation.SettledReview | None = None
+) -> dict[str, object]:
     detail = dict(row["stage_detail"] or {})
     title, source_title = _pipeline_title(row, detail)
     status = str(row["status"])
@@ -428,8 +430,6 @@ def _pipeline_summary(row: BusinessRow) -> dict[str, object]:
     if status == rp.STATUS_FAILED:
         step, label = _failed_progress(row["stage"], failure_code)
     first_frame_status = _clean_title(row["first_frame_status"])
-    if first_frame_status == "SUBMISSION_UNCERTAIN":
-        step, label = 3, "首帧结果待核对"
     first_frame = detail.get("firstFrame")
     authorized_first_frame = row["authorized_first_frame_task_id"] is not None
     rendered_first_frame = _first_frame_candidates(
@@ -462,7 +462,12 @@ def _pipeline_summary(row: BusinessRow) -> dict[str, object]:
         )
         if status == rp.STATUS_FIRST_FRAMING:
             label = f"首帧已检查 {checkpoint_checked}/{checkpoint_generated}"
-    if first_frame_status == "SUBMISSION_UNCERTAIN":
+    # 已归档的候选数量不能覆盖仍有请求待核对的事实。
+    if first_frame_status == "SUBMISSION_UNCERTAIN" and status in {
+        rp.STATUS_FIRST_FRAMING,
+        rp.STATUS_DRAINING,
+    }:
+        step, label = 3, "首帧结果待核对"
         rendered_first_frame = rendered_first_frame or {
             "substage": "candidates",
             "generatedCount": 0,
@@ -472,6 +477,13 @@ def _pipeline_summary(row: BusinessRow) -> dict[str, object]:
             "candidates": [],
         }
         rendered_first_frame["reviewState"] = "submission_uncertain"
+    generation_uncertain = (
+        status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW} and detail.get("uncertain") is True
+    )
+    if generation_uncertain:
+        step, label = 4, "成片结果待核对"
+    if review and review.deliverable >= review.quantity:
+        step, label = 4, "成片已恢复，正在同步"
     payload: dict[str, object] = {
         "id": str(row["id"]),
         "projectId": (
@@ -495,6 +507,12 @@ def _pipeline_summary(row: BusinessRow) -> dict[str, object]:
         ),
         "progress": {"step": step, "total": 5, "label": label},
     }
+    if review:
+        payload["quantity"] = review.quantity
+        payload["deliverableCount"] = review.deliverable
+        payload["canRegenerate"] = review.can_regenerate
+    if generation_uncertain:
+        payload["reviewState"] = "submission_uncertain"
     if row["catalog_cover_key"]:
         payload["coverUrl"] = CoverEnricher.stable_url(str(row["platform"]), str(row["video_id"]))
     if isinstance(first_frame, dict) and first_frame.get("sourceFrameAssetId"):
@@ -1023,8 +1041,9 @@ def list_replica_pipelines(
     if len(rows) > limit:
         last = page[-1]
         next_cursor = _encode_pipeline_cursor(last["created_at"], last["id"])
+    reviews = generation.settled_reviews(conn, page)
     return {
-        "items": [_pipeline_summary(row) for row in page],
+        "items": [_pipeline_summary(row, reviews.get(str(row["id"]))) for row in page],
         "nextCursor": next_cursor,
         "total": int(total_row["total"] if total_row is not None else 0),
     }
@@ -1143,7 +1162,7 @@ def read_replica_pipeline(
 
     detail = dict(_stage_detail(row))
     total_confirmed = detail.pop("totalAuthorization", None) is not None
-    payload = _pipeline_summary(row)
+    payload = _pipeline_summary(row, generation.settled_reviews(conn, [row]).get(pipeline_id))
     payload.update(
         {
             "awaitingSince": (
@@ -1167,11 +1186,13 @@ def read_replica_pipeline(
         and first_frame.get("firstFrameAssetId")
     ):
         payload["firstFrameAssetId"] = first_frame.get("firstFrameAssetId")
-    payload.update(confirm.confirm_quote_payload(row))
+    quote = confirm.confirm_quote_payload(row)
+    if "quantity" in payload:
+        # 老报价快照可能没有数量，不能覆盖已按交付规则归一化的名额。
+        quote.pop("quantity", None)
+    payload.update(quote)
     if row["authorized_batch_id"]:
         payload["batchId"] = str(row["authorized_batch_id"])
-    if row["status"] == rp.STATUS_NEEDS_REVIEW_SETTLED and row["authorized_batch_id"]:
-        payload["deliverableCount"] = generation.deliverable_count(conn, row)
     if row["authorized_batch_id"] and row["status"] in (
         rp.STATUS_DELIVERED,
         rp.STATUS_DELIVERED_PARTIAL,

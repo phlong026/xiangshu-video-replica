@@ -125,7 +125,12 @@ vi.mock("../SourceFrameSelection", () => ({
         data-read-only={String(Boolean(props.readOnly))}
         data-refresh-token={String(props.refreshToken ?? 0)}
         type="button"
-        onClick={() => props.onSelectionChange?.({ id: "sfv-1", payload: {} })}
+        onClick={() =>
+          props.onSelectionChange?.({
+            id: "sfv-1",
+            payload: { timestamp_seconds: 0.1 },
+          })
+        }
       >
         stub-确认源画面
       </button>
@@ -152,6 +157,12 @@ vi.mock("../SourceFrameSelection", () => ({
       >
         stub-切换源画面
       </button>
+      <button
+        type="button"
+        onClick={() => props.onSelectionChange?.({ id: "sfv-3", payload: {} })}
+      >
+        stub-未知时间源画面
+      </button>
     </>
   ),
 }));
@@ -162,6 +173,7 @@ vi.mock("../FirstFrameSelection", () => ({
     onBusyChange?: (busy: boolean) => void;
     onSelectionChange?: (s: unknown) => void;
     onSourceFrameRefresh?: () => void;
+    shotCardVersionId?: string;
     generationBlockedReason?: string;
     referenceSelection?: { id: string } | null;
     readOnly?: boolean;
@@ -173,6 +185,7 @@ vi.mock("../FirstFrameSelection", () => ({
       <button
         data-analysis={props.analysisVersionId}
         data-current-shot-card={props.currentShotCardVersionId}
+        data-shot-card={props.shotCardVersionId}
         data-blocked={props.generationBlockedReason}
         data-read-only={String(Boolean(props.readOnly))}
         type="button"
@@ -4939,6 +4952,67 @@ describe("视频复刻（模块①）", () => {
     expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
   });
 
+  it("原项目分镜未读取完时只阻止开场新生成，读取失败仍可查看候选", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess();
+    let rejectRead!: (error: Error) => void;
+    replicaApi.getLatestProjectShotCards.mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectRead = reject;
+      }),
+    );
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    fireEvent.click(await screen.findByText("stub-确认源画面"));
+    const candidate = screen.getByText("stub-确认置换首帧");
+    expect(candidate).toHaveAttribute("data-blocked");
+    await act(async () => rejectRead(new Error("分镜读取失败")));
+    expect(candidate).toHaveAttribute("data-blocked");
+    fireEvent.click(screen.getByText("stub-切换源画面"));
+    expect(candidate).not.toHaveAttribute("data-blocked");
+  });
+
+  it("未选择新场景形象时可查看已有候选，人工保存分镜仅绑定开场画面", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess();
+    replicaApi.saveShotCards.mockResolvedValue({
+      id: "scv-manual",
+      payload: {
+        manually_reviewed: true,
+        source_analysis_version_id: "av-1",
+        shots: [shot],
+      },
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    await screen.findByText(/已拆解/);
+    fireEvent.click(screen.getByText("stub-确认源画面"));
+    const candidate = screen.getByText("stub-确认置换首帧");
+    expect(candidate).not.toHaveAttribute("data-shot-card");
+    expect(candidate).not.toHaveAttribute("data-blocked");
+    fireEvent.change(screen.getByLabelText("s1 动作"), {
+      target: { value: "庭院里的人物向前走" },
+    });
+    expect(candidate).toHaveAttribute("data-blocked");
+    fireEvent.click(screen.getByRole("button", { name: "保存为自定义" }));
+    expect(candidate).toHaveAttribute("data-blocked");
+    await waitFor(() =>
+      expect(candidate).toHaveAttribute("data-shot-card", "scv-manual"),
+    );
+    expect(candidate).not.toHaveAttribute("data-blocked");
+    fireEvent.click(screen.getByText("stub-切换源画面"));
+    expect(candidate).not.toHaveAttribute("data-shot-card");
+    expect(value.patchDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceFrameTimestampSeconds: 1.5 }),
+    );
+    fireEvent.click(screen.getByText("stub-未知时间源画面"));
+    expect(candidate).not.toHaveAttribute("data-shot-card");
+    expect(value.patchDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceFrameTimestampSeconds: undefined }),
+    );
+    expect(replicaApi.selectCharacterReferences).not.toHaveBeenCalled();
+  });
+
   it("恢复分镜问题，保存拒绝显示新问题，修正保存后清除提醒", async () => {
     const value = replicaStudio();
     value.state.storyboardReviewProjectId = "project-1";
@@ -6061,6 +6135,7 @@ describe("视频复刻（模块①）", () => {
     const submit = screen.getByText("stub-确认置换首帧");
     expect(submit).toHaveAttribute("data-analysis", "av-1");
     expect(submit).toHaveAttribute("data-current-shot-card", "scv-1");
+    expect(submit).not.toHaveAttribute("data-shot-card");
     await waitFor(() => expect(screen.queryByText("首帧已确认")).toBeNull());
     expect(screen.queryByDisplayValue("保存的复刻 Prompt")).toBeNull();
     expect(value.patchDraft).toHaveBeenCalledWith(

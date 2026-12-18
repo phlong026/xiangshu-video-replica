@@ -54,6 +54,7 @@ from app.character_image_provider import (
     APILIO_CHARACTER_PROVIDER,
     CHARACTER_VIEW_PIXEL_SIZE,
     ApilioCharacterImageProvider,
+    ApilioSunburstSheetProvider,
     apilio_character_model_parameters,
     build_character_view_prompt,
     character_persona_prompt_lines,
@@ -247,11 +248,11 @@ class _FailingThenOkTransport(FakeApilioTransport):
         if self.fail_next_post:
             self.fail_next_post = False
             self.requests.append(namedtuple("Rec", ["url", "headers", "body"])(url, headers, body))
-            raise RetryableImageProviderFailed("apilio HTTP 502", rate_limited=False)
+            raise RetryableImageProviderFailed("Apilio returned HTTP 429", rate_limited=True)
         return super().post(url, headers=headers, body=body)
 
 
-def test_generate_view_falls_back_to_2_5_sunburst_when_primary_fails() -> None:
+def test_generate_view_falls_back_to_2_5_sunburst_when_primary_is_rate_limited() -> None:
     transport = _FailingThenOkTransport(response_body=_b64_response(PNG_VIEW))
     provider = _character_provider(transport)
 
@@ -273,21 +274,32 @@ def test_generate_view_falls_back_to_2_5_sunburst_when_primary_fails() -> None:
     assert _prompt_field(first_body) == _prompt_field(second_body)
 
 
-def test_generate_view_reports_fallback_model_error_when_both_fail() -> None:
-    class AlwaysFailTransport(FakeApilioTransport):
-        def post(self, url, *, headers, body):
-            from collections import namedtuple
-
-            self.requests.append(namedtuple("Rec", ["url", "headers", "body"])(url, headers, body))
-            raise ImageProviderFailed("Apilio returned invalid JSON")
-
-    provider = _character_provider(AlwaysFailTransport(response_body=_b64_response(PNG_VIEW)))
-
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RetryableImageProviderFailed("Apilio returned HTTP 502"),
+        RetryableImageProviderFailed("Apilio image request failed"),
+        ImageProviderFailed("Apilio returned invalid JSON"),
+    ],
+)
+def test_uncertain_character_submission_never_switches_models(failure: ImageProviderFailed) -> None:
+    transport = FakeApilioTransport(post_error=failure)
+    provider = _character_provider(transport)
     with pytest.raises(CharacterImageProviderFailed) as caught:
-        provider.generate_view(_view_request(model="gpt-image-2"))
+        provider.generate_view(_view_request())
+    assert not caught.value.retriable
+    assert len(transport.requests) == 1
 
-    assert caught.value.code == "CHARACTER_PROVIDER_FAILED"
-    assert len(provider.client.transport.requests) == 2
+    transport.requests.clear()
+    with pytest.raises(type(failure)):
+        ApilioSunburstSheetProvider(client=provider.client).edit(
+            model="gpt-image-2",
+            prompt="五视图",
+            source_image=character_source_image(_SOURCE_JPEG),
+            character_reference_images=[],
+            output_count=1,
+        )
+    assert len(transport.requests) == 1
 
 
 def test_apilio_character_model_parameters_map_each_model() -> None:
@@ -325,13 +337,14 @@ def test_provider_transport_failures_map_to_stable_codes() -> None:
     request = _view_request()
 
     retryable_transport = FakeApilioTransport(
-        post_error=RetryableImageProviderFailed("Apilio returned HTTP 429")
+        post_error=RetryableImageProviderFailed("Apilio returned HTTP 429", rate_limited=True)
     )
     with pytest.raises(CharacterImageProviderFailed) as retryable:
         _character_provider(retryable_transport).generate_view(request)
     assert retryable.value.code == "CHARACTER_PROVIDER_UNAVAILABLE"
     assert retryable.value.retriable is True
     assert retryable.value.http_status == 429
+    assert len(retryable_transport.requests) == 2
 
     terminal_transport = FakeApilioTransport(
         post_error=ImageProviderFailed("Apilio returned HTTP 400")
@@ -976,6 +989,28 @@ def test_missing_config_requeues_running_task_until_config_returns(pg_state: str
     assert recovered.id == stalled.id
     assert recovered.status == "SUCCEEDED"
     assert len(stub.requests) == 1
+
+
+def test_unknown_view_receipt_is_not_returned_to_the_paid_queue(pg_state: str) -> None:
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    transport = FakeApilioTransport(
+        post_error=RetryableImageProviderFailed("Apilio returned HTTP 502")
+    )
+    result = _run_character_round(
+        storage=cast(StorageAdapter, graph["storage"]), provider=_character_provider(transport)
+    )
+    assert result is not None
+    assert len(transport.requests) == 1
+    row = _rows(
+        pg_state,
+        "SELECT status, next_poll_at FROM character_generation_tasks WHERE id = %s",
+        (result.id,),
+    )[0]
+    assert row["status"] == "FAILED"
+    assert row["next_poll_at"] is None
 
 
 def test_terminal_provider_failure_settles_billing_and_fails_version_after_drain(

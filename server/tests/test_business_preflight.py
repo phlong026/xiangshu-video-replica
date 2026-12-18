@@ -1,9 +1,16 @@
 from contextlib import contextmanager
+from io import BytesIO
+from ssl import SSLCertVerificationError
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from fastapi import HTTPException
+from qcloud_cos.cos_exception import CosClientError, CosServiceError
+from qcloud_cos.streambody import StreamBody
+from requests import exceptions as request_errors
+from urllib3.exceptions import ProtocolError
+from urllib3.response import HTTPResponse
 
 from app import analysis_routes, rbac_routes
 
@@ -73,6 +80,115 @@ def test_first_frame_can_read_existing_local_reference_after_cloud_switch(tmp_pa
     )
     assert image.content == b"existing-image"
     assert cloud._objects == {}
+
+
+def _wrapped_storage_client_error(cause):
+    # SDK 将请求层异常包装为客户端异常，原始类型仍保留在异常上下文中。
+    error = CosClientError("client failure")
+    error.__context__ = cause
+    return error
+
+
+@pytest.mark.parametrize(
+    ("failure", "retry"),
+    [
+        (TimeoutError(), True),
+        (ConnectionResetError(), True),
+        (_wrapped_storage_client_error(request_errors.ReadTimeout()), True),
+        (_wrapped_storage_client_error(request_errors.ConnectionError()), True),
+        (_wrapped_storage_client_error(request_errors.SSLError()), False),
+        (_wrapped_storage_client_error(request_errors.ProxyError()), False),
+        (CosServiceError("GET", {}, 503), True),
+        (CosServiceError("GET", {}, 403), False),
+        (CosServiceError("GET", {}, 404), False),
+        (CosServiceError("GET", {}, 429), False),
+        (PermissionError(), False),
+        (FileNotFoundError(), False),
+        (CosClientError("timeout"), False),
+        (OSError(), False),
+    ],
+)
+def test_first_frame_cloud_input_only_retries_transient_reads(failure, retry):
+    from app.first_frames import read_asset_image
+    from app.storage import CloudStorageAdapter, CloudStorageConfig
+
+    client = Mock()
+    body = Mock()
+    body.get_raw_stream.return_value = BytesIO(b"image")
+    client.get_object.side_effect = [failure, {"Body": body}]
+    storage = CloudStorageAdapter(CloudStorageConfig("cos", "bucket", "", ""), client=client)
+    asset = {"id": "reference", "content_type": "image/png", "storage_uri": "cos://bucket/ref.png"}
+    if retry:
+        assert read_asset_image(storage, asset).content == b"image"
+    else:
+        with pytest.raises(HTTPException) as caught:
+            read_asset_image(storage, asset)
+        assert caught.value.detail["code"] == "FIRST_FRAME_INPUT_STORAGE_UNAVAILABLE"
+    expected = call.get_object(Bucket="bucket", Key="ref.png")
+    assert client.mock_calls == [expected] * (2 if retry else 1)
+
+
+@pytest.mark.parametrize(
+    ("failure", "retry"),
+    [
+        (TimeoutError(), True),
+        (ConnectionResetError(), True),
+        (PermissionError(), False),
+        (FileNotFoundError(), False),
+        (SSLCertVerificationError(), False),
+        (request_errors.ProxyError(), False),
+        (OSError(), False),
+        (ProtocolError("connection reset"), False),
+    ],
+)
+def test_first_frame_cloud_stream_retries_only_timeouts_and_broken_connections(failure, retry):
+    from app.first_frames import read_asset_image
+    from app.storage import CloudStorageAdapter, CloudStorageConfig
+
+    class InterruptedBody(BytesIO):
+        def read(self, *args):
+            raise failure
+
+    def response(stream):
+        raw = HTTPResponse(body=stream, headers={"Content-Length": "5"}, preload_content=False)
+        return {"Body": StreamBody(SimpleNamespace(raw=raw, headers=raw.headers))}
+
+    # SDK 已返回成功，读取响应体时才中断，由实际 HTTPResponse 包装底层异常。
+    first = InterruptedBody()
+    client = Mock()
+    client.get_object.side_effect = [response(first), response(BytesIO(b"image"))]
+    storage = CloudStorageAdapter(CloudStorageConfig("cos", "bucket", "", ""), client=client)
+    asset = {"id": "source", "content_type": "image/png", "storage_uri": "cos://bucket/frame.png"}
+    if retry:
+        assert read_asset_image(storage, asset).content == b"image"
+    else:
+        with pytest.raises(HTTPException) as caught:
+            read_asset_image(storage, asset)
+        assert caught.value.detail["code"] == "FIRST_FRAME_INPUT_STORAGE_UNAVAILABLE"
+    assert first.closed
+    expected = call.get_object(Bucket="bucket", Key="frame.png")
+    assert client.mock_calls == [expected] * (2 if retry else 1)
+
+
+@pytest.mark.parametrize(("provider", "calls"), [("cos", 2), ("local", 1)])
+def test_first_frame_input_read_has_a_bounded_retry_and_never_retries_local(
+    monkeypatch, provider, calls
+):
+    from app import db_pg
+    from app.first_frames import read_asset_image
+    from app.storage import FakeStorageAdapter
+
+    monkeypatch.setattr(db_pg, "is_customer_production", lambda: False)
+    storage = FakeStorageAdapter(provider=provider, bucket="bucket")
+    read = Mock(side_effect=TimeoutError())
+    monkeypatch.setattr(storage, "get_object", read)
+    with pytest.raises(HTTPException) as caught:
+        read_asset_image(
+            storage,
+            {"id": "source", "content_type": "image/png", "storage_uri": f"{provider}://bucket/a"},
+        )
+    assert caught.value.detail["code"] == "FIRST_FRAME_INPUT_STORAGE_UNAVAILABLE"
+    assert read.call_count == calls
 
 
 def test_first_frame_cloud_bucket_mismatch_cannot_fall_back_to_local(monkeypatch):

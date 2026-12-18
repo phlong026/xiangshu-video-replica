@@ -3816,6 +3816,7 @@ describe("character reference and first-frame binding", () => {
       replace_scene: false,
       character_version_id: "character-version-1",
       character_reference_selection_id: "reference-selection-1",
+      shot_card_version_id: "saved-opening-1",
     });
 
     expect(fetchMock).toHaveBeenNthCalledWith(
@@ -3834,6 +3835,7 @@ describe("character reference and first-frame binding", () => {
       quantity: 1,
       character_version_id: "character-version-1",
       character_reference_selection_id: "reference-selection-1",
+      shot_card_version_id: "saved-opening-1",
     });
     expect(submitted.idempotency_key).toMatch(/^first-frame-/);
   });

@@ -271,6 +271,19 @@ def test_set_next_poll_backs_off_and_releases_lease(biz: BusinessConnection) -> 
     assert 25 <= gap.total_seconds() <= 35
 
 
+def test_settled_recovery_checks_less_often_than_active_work(biz: BusinessConnection) -> None:
+    pipeline_id = _seed(biz, slot="settled-backoff", status=rp.STATUS_NEEDS_REVIEW_SETTLED)
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+    rp.set_next_poll(biz, lease)
+    row = biz.execute(
+        "SELECT next_poll_at, locked_by FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row is not None and row["locked_by"] is None
+    gap = (row["next_poll_at"] - datetime.now(UTC)).total_seconds()
+    assert abs(gap - rp.POLL_BACKOFF_CAP_SECONDS) < 5
+
+
 def test_set_next_poll_rejects_stale_worker(biz: BusinessConnection) -> None:
     pipeline_id = _seed(biz, slot="stale")
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
@@ -674,15 +687,16 @@ def test_deadline_exempts_post_confirm_stages(biz: BusinessConnection) -> None:
 
 @pytest.mark.parametrize(
     "writer",
-    ["release_lease", "set_next_poll", "advance_status", "settle_failure"],
+    ["release_lease", "set_next_poll", "advance_status", "settle_failure", "defer_review"],
 )
 def test_lease_expiry_enforced_across_transaction_boundary(
     biz: BusinessConnection, writer: str
 ) -> None:
     """租约过期判定用 clock_timestamp（m2-r2#2）：同事务跨过到期点后，
-    四个写入口的预检查/条件 UPDATE 都必须拒绝，且数据库保持不变（m2-r2#4）."""
+    各写入口的预检查/条件 UPDATE 都必须拒绝，且数据库保持不变（m2-r2#4）."""
     biz.execute("DELETE FROM replica_pipeline_tasks")
-    pipeline_id = _seed(biz, status=rp.STATUS_IMPORTING, slot="expiry")
+    status = rp.STATUS_GENERATING if writer == "defer_review" else rp.STATUS_IMPORTING
+    pipeline_id = _seed(biz, status=status, slot="expiry")
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease is not None
     # 租约拨到 1.5 秒后：预检查此刻通过，pg_sleep(2) 跨过到期点后判定必须翻转。
@@ -701,6 +715,8 @@ def test_lease_expiry_enforced_across_transaction_boundary(
             rp.release_lease(biz, lease)
         elif writer == "set_next_poll":
             rp.set_next_poll(biz, lease, wait_failures=1)
+        elif writer == "defer_review":
+            rp.defer_generation_review(biz, lease, code="GENERATION_BATCH_MISSING")
         elif writer == "advance_status":
             rp.advance_status(
                 biz,

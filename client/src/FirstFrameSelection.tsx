@@ -43,13 +43,14 @@ export function FirstFrameSelection({
   projectId,
   readOnly = false,
   referenceSelection,
+  shotCardVersionId,
   generationBlockedReason,
   simplified = false,
   sourceFrameSelectionId,
 }: {
   /** 三带布局（控制带 / 媒体带 / 操作带）：供复刻页第 2 节与左栏媒体框对齐。 */
   banded?: boolean;
-  // 复用需核对当前拆解与已保存的分镜。
+  // 复用核对的是本次拆解及其完整分镜，生成时的开场修订仍单独传入。
   analysisVersionId?: string;
   currentShotCardVersionId?: string;
   legacyCharacterSelected?: boolean;
@@ -59,6 +60,7 @@ export function FirstFrameSelection({
   projectId: string;
   readOnly?: boolean;
   referenceSelection: CharacterReferenceSelection | null;
+  shotCardVersionId?: string;
   generationBlockedReason?: string;
   // 详情页简化模式：模型固定 gpt-image-2（Nano 仅保留为后端备选）、
   // 隐藏编辑提示词，生成参数全部走内置默认值。
@@ -322,6 +324,7 @@ export function FirstFrameSelection({
         const latestCandidate = payload.candidates.at(-1);
         const canAutoSelect =
           (autoSelectFirstCandidate || banded) &&
+          latestCandidate?.quality?.passed !== false &&
           !(latestState.stale || selection.stale) &&
           displayVersion.id === latest?.id &&
           !newestConfirmationIsCurrent;
@@ -654,6 +657,9 @@ export function FirstFrameSelection({
           quantity,
           replace_scene: replaceScene,
           ...(aspectRatio === "source" ? {} : { aspect_ratio: aspectRatio }),
+          ...(shotCardVersionId
+            ? { shot_card_version_id: shotCardVersionId }
+            : {}),
           ...binding,
         },
         setGenerationTask,
@@ -974,6 +980,21 @@ export function FirstFrameSelection({
           readOnly={readOnly}
         />
       ))}
+      {!contextLoading &&
+      !readOnly &&
+      version &&
+      (!comparisonReady ||
+        payload.candidates.some(
+          (candidate) => !previewUrls[candidate.asset_id],
+        )) ? (
+        <button
+          type="button"
+          disabled={isSubmitting}
+          onClick={() => void load(version)}
+        >
+          重试预览
+        </button>
+      ) : null}
     </fieldset>
   ) : null;
   const historyBlock =
@@ -1252,11 +1273,15 @@ function FirstFrameOption({
         alt={`首帧候选 ${index + 1}`}
         onPosterError={onPreviewError}
         poster={previewUrl}
-        fallback={readOnly ? "预览不可用" : "预览加载失败，请重新生成"}
+        fallback={readOnly ? "预览不可用" : "预览加载失败"}
       />
       <span>
         <strong>首帧候选 {index + 1}</strong>
-        <small>检查人物、服装和肢体。</small>
+        <small>
+          {candidate.quality?.passed === false
+            ? "未通过自动质检，请仔细核对人物、服装和肢体后再选择。"
+            : "检查人物、服装和肢体。"}
+        </small>
       </span>
     </label>
   );

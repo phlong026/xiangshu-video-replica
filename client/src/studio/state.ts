@@ -398,6 +398,11 @@ export function patchStudioDraft(
   }
   if (projectChanged || sourceChanged) {
     const blank = createDraft();
+    // 原任务和源画面版本只对所属项目有效，不能接回上一项目的在途拆解。
+    next.analysisTaskId = patch.analysisTaskId;
+    next.analysisTaskStatus = patch.analysisTaskStatus;
+    next.sourceFrameSelectionVersionId = patch.sourceFrameSelectionVersionId;
+    next.sourceFrameTimestampSeconds = patch.sourceFrameTimestampSeconds;
     if (!Object.hasOwn(patch, "copyExtractionSource"))
       next.copyExtractionSource = undefined;
     next.copyExtractionReceipt = patch.copyExtractionReceipt;

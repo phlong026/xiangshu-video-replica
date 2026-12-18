@@ -717,8 +717,10 @@ export type SelectCharacterReferencesInput =
 
 export type FirstFrameModel = "gpt-image-2" | "nano-banana-pro-2k";
 
-export type GenerateFirstFramesInput =
-  components["schemas"]["GenerateFirstFramesRequest"];
+export type GenerateFirstFramesInput = Omit<
+  components["schemas"]["EnqueueFirstFramesRequest"],
+  "idempotency_key"
+>;
 
 export type FirstFrameTaskStage =
   components["schemas"]["FirstFrameTaskResponse"]["stage"];
@@ -10318,9 +10320,9 @@ export function quoteReplicaTotal(input: {
 
 export interface ReplicaPipelineStatus {
   id: string;
-  projectId: string;
+  projectId: string | null;
   platform: string;
-  videoId: string;
+  videoId: string | null;
   status: string;
   stage: string;
   createdAt: string;
@@ -10332,6 +10334,9 @@ export interface ReplicaPipelineStatus {
   deliverableCount?: number;
   /** 仅反映成片需复核，不改变交付和计费状态。 */
   reviewRequired?: boolean;
+  quantity?: number;
+  canRegenerate?: boolean;
+  reviewState?: string;
   quoteReady?: boolean;
   /** 新总报价契约已在发起时确认，避免旧 AWAIT_CONFIRM UI 再次收费确认。 */
   totalQuoteConfirmed?: boolean;
@@ -10359,9 +10364,9 @@ export interface ReplicaPipelineStatus {
 
 export interface ReplicaPipelineListItem {
   id: string;
-  projectId: string;
+  projectId: string | null;
   platform: string;
-  videoId: string;
+  videoId: string | null;
   title: string;
   sourceTitle: string;
   status: string;
@@ -10369,6 +10374,10 @@ export interface ReplicaPipelineListItem {
   createdAt: string;
   updatedAt: string;
   batchId?: string;
+  deliverableCount?: number;
+  quantity?: number;
+  canRegenerate?: boolean;
+  reviewState?: string;
   durationSeconds?: number;
   coverUrl?: string;
   failure?: { code: string; message: string; retryable: boolean };

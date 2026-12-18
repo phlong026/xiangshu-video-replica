@@ -1706,15 +1706,18 @@ export function CopyPage() {
 
 type ReplicaStage = "source" | "analyzing" | "ready";
 
-function sourceFrameTimestamp(selection: AnalysisVersion | null): number {
-  if (!selection) return 0;
+function sourceFrameTimestamp(
+  selection: AnalysisVersion | null,
+): number | undefined {
+  if (!selection) return undefined;
+  const timestamp = selection.payload.timestamp_seconds;
+  if (typeof timestamp === "number" && Number.isFinite(timestamp))
+    return timestamp;
   const assetId = selection.payload.source_frame_asset_id;
-  if (typeof assetId !== "string") return 0;
-  return (
-    readSourceFrameCandidates(selection)?.candidates.find(
-      (candidate) => candidate.asset_id === assetId,
-    )?.timestamp_seconds ?? 0
-  );
+  if (typeof assetId !== "string") return undefined;
+  return readSourceFrameCandidates(selection)?.candidates.find(
+    (candidate) => candidate.asset_id === assetId,
+  )?.timestamp_seconds;
 }
 
 // 审核包样例分镜：仅 review 视觉演示，不参与真实拆解流程。
@@ -3294,6 +3297,24 @@ export function ReplicaPage() {
           ? "分镜有未保存修改，请先点击“保存为自定义”。"
           : "尚无有效分镜版本，请先完成视频拆解。"),
   };
+  const manualOpening = shotTableContext.manually_reviewed === true;
+  const savedOpening =
+    manualOpening &&
+    analysisVersionId &&
+    shotTableContext.source_analysis_version_id === analysisVersionId &&
+    shotCardVersionId &&
+    shots[0]
+      ? { versionId: shotCardVersionId, shot: shots[0] }
+      : undefined;
+  // 版本缺省会让服务端按原始拆解出图，人工开场尚未确定时只暂停新生成。
+  const openingBlockedReason =
+    restoreBusy || analysisBusy
+      ? "正在读取分镜，请稍后再生成开场首帧。"
+      : savingShots || shotsDirty || shotSaveError
+        ? shotSaveCheck.reason
+        : (restoreError && !hasShots) || (manualOpening && !savedOpening)
+          ? "暂时无法确认开场分镜，请先重新读取分镜。"
+          : undefined;
   const workflowChecks: ReplicaPreflightCheck[] = [
     {
       id: "workflow-source",
@@ -3802,6 +3823,8 @@ export function ReplicaPage() {
               firstFrameBusy={firstFrameBusy}
               onFirstFrameBusyChange={setFirstFrameBusy}
               ratio={firstFramePreviewRatio}
+              savedOpening={openingBlockedReason ? undefined : savedOpening}
+              openingBlockedReason={openingBlockedReason}
               videoDurationSeconds={referenceVideoDuration || null}
             />
           ) : (
@@ -4072,6 +4095,8 @@ function ReplicaFirstFrameSection({
   firstFrameBusy,
   onFirstFrameBusyChange,
   ratio,
+  savedOpening,
+  openingBlockedReason,
   videoDurationSeconds,
 }: {
   project: Project;
@@ -4080,6 +4105,8 @@ function ReplicaFirstFrameSection({
   currentShotCardVersionId?: string;
   firstFrameBusy: boolean;
   onFirstFrameBusyChange: (busy: boolean) => void;
+  savedOpening?: { versionId: string; shot: ShotCard };
+  openingBlockedReason?: string;
   /** 首帧素材宽高比，供媒体行推算左栏宽度；未知时为 9:16。 */
   ratio: number;
   videoDurationSeconds: number | null;
@@ -4197,6 +4224,17 @@ function ReplicaFirstFrameSection({
 
   const characterVersionId = characterSelection?.character_version_id ?? "";
   const sourceFrameSelectionId = sourceFrameSelection?.id ?? "";
+  const timestamp = sourceFrameTimestamp(sourceFrameSelection);
+  // 手动选择的后段帧仍使用开场衔接，不能套用第一镜头的人物描述。
+  const isOpening =
+    timestamp !== undefined && timestamp >= 0 && timestamp <= 0.25;
+  const openingVersionId =
+    savedOpening &&
+    isOpening &&
+    timestamp >= savedOpening.shot.start_time &&
+    timestamp < savedOpening.shot.end_time
+      ? savedOpening.versionId
+      : undefined;
   const referenceSelectionId = referenceSelection?.id ?? "";
 
   // 人物参考自动匹配：仅业务输入或明确重试变化时重新请求。
@@ -4582,12 +4620,15 @@ function ReplicaFirstFrameSection({
                   projectId={projectId}
                   readOnly={readOnly}
                   referenceSelection={referenceSelection}
+                  shotCardVersionId={openingVersionId}
                   generationBlockedReason={
                     analysisBusy
                       ? "视频正在拆解，请完成后再生成首帧。"
                       : sourceFrameBusy
                         ? "源画面正在更新，请完成后再生成首帧。"
-                        : undefined
+                        : isOpening
+                          ? openingBlockedReason
+                          : undefined
                   }
                   simplified
                   sourceFrameSelectionId={sourceFrameSelection.id}

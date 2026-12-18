@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   deleteTrainingMaterial,
   fetchTrainingMaterialCoverUrls,
@@ -74,7 +74,6 @@ export function TrainingMaterialsPage({
   const [saving, setSaving] = useState(false);
   // 自动封面直链（30 分钟防盗链）：按当前页批量签发，供运营核对生成结果。
   const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
-  const coverRequestInFlight = useRef(false);
 
   const load = useCallback(async () => {
     try {
@@ -101,25 +100,23 @@ export function TrainingMaterialsPage({
     void load();
   }, [load]);
 
-  // 当前页带封面的素材批量签发直链；失败静默（封面区回退类型占位）。
+  // 每次列表加载只签发一批。平台可能跳过已丢失的封面，缺项保持占位到下次刷新。
   useEffect(() => {
-    if (loading || coverRequestInFlight.current) return;
-    const needed = items.filter(
-      (item) => item.has_cover && !coverUrls[item.id],
-    );
-    if (needed.length === 0) return;
-    coverRequestInFlight.current = true;
-    fetchTrainingMaterialCoverUrls(needed.map((item) => item.id))
+    if (loading) return;
+    const ids = items.filter((item) => item.has_cover).map((item) => item.id);
+    if (!ids.length) return;
+    let cancelled = false;
+    fetchTrainingMaterialCoverUrls(ids)
       .then((urls) => {
-        setCoverUrls((current) => ({ ...current, ...urls }));
+        if (!cancelled) setCoverUrls(urls);
       })
       .catch(() => {
-        // 签发失败不打断管理列表：封面区保持占位，刷新重试。
-      })
-      .finally(() => {
-        coverRequestInFlight.current = false;
+        if (!cancelled) setCoverUrls({});
       });
-  }, [items, coverUrls, loading]);
+    return () => {
+      cancelled = true;
+    };
+  }, [items, loading]);
 
   function openEdit(item: TrainingMaterialItem) {
     setEditing({
