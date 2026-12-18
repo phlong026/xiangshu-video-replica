@@ -129,6 +129,9 @@ FAILURE_RUNBOOK: dict[str, str] = {
         "人物五视图生成结果未按时返回，系统已自动转为失败并释放额度（人物五视图上游"
         "无任务号可查，无法人工核对）。无需处理，等待客户重新生成即可。"
     ),
+    "GENERATION_TASK_ABANDONED": (
+        "管理员核对后放弃了这条无回执的生成任务，费用已全额释放。无需排查，告知客户可重新发起。"
+    ),
     # ---- 人物视图（character_generation_tasks.error_code）----
     "CHARACTER_PROVIDER_TIMEOUT": "人物图片服务超时。系统会自动重试；持续超时检查服务状态与并发。",
     "CHARACTER_PROVIDER_RATE_LIMITED": (
@@ -300,6 +303,7 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "IMAGE_TASK_SOURCE_MISSING": ("CUSTOMER_ASSET", "SUPPORT"),
     "IMAGE_TASK_SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_SUBMISSION_EXPIRED": ("PROVIDER_FAULT", "SUPPORT"),
+    "GENERATION_TASK_ABANDONED": ("NOT_A_FAILURE", "SUPPORT"),
     "CHARACTER_PROVIDER_TIMEOUT": ("PROVIDER_BUSY", "OPS"),
     "CHARACTER_PROVIDER_RATE_LIMITED": ("PROVIDER_BUSY", "OPS"),
     "CHARACTER_PROVIDER_UNAVAILABLE": ("PROVIDER_FAULT", "OPS"),
