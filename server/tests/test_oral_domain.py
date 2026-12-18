@@ -836,6 +836,51 @@ def test_avatar_compatibility_http_preserves_legacy_clone_and_reuses_derivative(
     assert storage.get_object("legacy/avatar-source.mp4") == oral_test_media.video
 
 
+def test_avatar_compatibility_transcodes_within_hd_canvas(
+    scene: str, oral_test_media: OralTestMedia, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """分身视频的兼容转码收在「长边 ≤1920、短边 ≤1080」内并改用快预设。
+
+    2026-12-04 生产实测：约 40MB 的 4K 素材按原分辨率转码，ffmpeg 被内核 OOM 杀
+    （1.75GB），随后 API 连接池耗尽。兼容预览没有成片级画幅需求。
+    """
+    from dataclasses import replace
+
+    from app import oral
+
+    storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
+    _seed_legacy_ready_video_avatar(storage, oral_test_media)
+    real_inspect = oral.inspect_media_bytes
+    real_normalize = oral.normalize_generated_video
+    calls: list[dict[str, object]] = []
+
+    def oversized_inspect(content: bytes, **kwargs: object):
+        return replace(real_inspect(content, **kwargs), width=3840, height=2160)
+
+    def record_normalize(content: bytes, **kwargs: object):
+        calls.append(kwargs)
+        # 夹具视频本身很小：按原尺寸真实转码即可，这里只核对调用参数。
+        inspected = real_inspect(content, suffix=".mp4", expected_type="video")
+        return real_normalize(
+            content,
+            target_width=inspected.width,
+            target_height=inspected.height,
+            max_duration_seconds=None,
+        )
+
+    monkeypatch.setattr(oral, "inspect_media_bytes", oversized_inspect)
+    monkeypatch.setattr(oral, "normalize_generated_video", record_normalize)
+
+    with _avatar_compatibility_client(actor(), storage) as (client, _holder):
+        response = client.post("/api/oral/avatars/avatar-ready/compatibility")
+
+    assert response.status_code == 200, response.text
+    # 画幅收窄交给转码函数按显示方向完成，调用方只开关，不自行预算 1080p。
+    assert [(call["target_width"], call["target_height"]) for call in calls] == [(3840, 2160)]
+    assert [call["cap_within_hd"] for call in calls] == [True]
+    assert [call["preset"] for call in calls] == ["veryfast"]
+
+
 def test_avatar_compatibility_http_records_storage_failure_and_retries(
     scene: str, oral_test_media: OralTestMedia
 ) -> None:

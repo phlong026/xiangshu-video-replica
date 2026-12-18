@@ -4735,11 +4735,20 @@ def test_material_video_completion_persists_probed_duration(
         )
 
     def normalize(
-        content_bytes: bytes, *, target_width: int, target_height: int, max_bytes: int
+        content_bytes: bytes,
+        *,
+        target_width: int,
+        target_height: int,
+        max_bytes: int,
+        cap_within_hd: bool,
+        preset: str,
     ) -> NormalizedGeneratedVideo:
         assert content_bytes == content
         assert (target_width, target_height) == (720, 1372)
         assert max_bytes == materials.MAX_UPLOAD_BYTES
+        # 兼容件收在 1080p 档并用快预设；画幅由转码函数按显示方向处理。
+        assert cap_within_hd is True
+        assert preset == "veryfast"
         return NormalizedGeneratedVideo(
             content=content,
             duration_seconds=12.066667,

@@ -1381,12 +1381,16 @@ def _rebuild_registered_video_derivative(
         )
         if inspection.width is None or inspection.height is None:
             return None
+        # 兼容件只用于播放与口播输入，不需要原画幅：收在 1080p 档（见
+        # media_tools.COMPATIBLE_VIDEO_MAX_LONG_EDGE），免得 4K 原片拖垮 API 进程。
         normalized = normalize_generated_video(
             content,
             target_width=inspection.width,
             target_height=inspection.height,
             max_bytes=MAX_UPLOAD_BYTES,
             max_duration_seconds=GENERATED_VIDEO_MAX_SECONDS,
+            cap_within_hd=True,
+            preset="veryfast",
         )
         compatible_asset_id = str(uuid4())
         stored = storage.put_object(
@@ -1869,11 +1873,15 @@ def probe_material_upload(
         try:
             # 预算跟上传上限而非 GENERATED_VIDEO_MAX_BYTES（成片默认 50MB）：
             # 200MB 源的兼容件输入/输出都可能超过 50MB，否则派生必然失败。
+            # 兼容件只用于播放与口播输入，不需要原画幅：收在 1080p 档（见
+            # media_tools.COMPATIBLE_VIDEO_MAX_LONG_EDGE），免得 4K 原片拖垮 API 进程。
             normalized = normalize_generated_video(
                 content,
                 target_width=inspection.width,
                 target_height=inspection.height,
                 max_bytes=MAX_UPLOAD_BYTES,
+                cap_within_hd=True,
+                preset="veryfast",
             )
         except MediaValidationFailed as exc:
             raise material_error(

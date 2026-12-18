@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import tempfile
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -167,3 +168,175 @@ def test_invalid_target_duration_fails_before_media_io(seconds):
             target_height=96,
             target_duration_seconds=seconds,
         )
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [
+        (1920, 1080, (1920, 1080)),
+        (1080, 1920, (1080, 1920)),
+        (3840, 2160, (1920, 1080)),
+        (2160, 3840, (1080, 1920)),
+        (2880, 2160, (1440, 1080)),
+        (2160, 2160, (1080, 1080)),
+        (1280, 720, (1280, 720)),
+    ],
+)
+def test_compatible_video_size_fits_hd_canvas_without_upscaling(width, height, expected):
+    """兼容件的画幅上限：长边 ≤1920、短边 ≤1080，等比缩小、不放大、宽高保持偶数。
+
+    竖屏与横屏同等对待——按外接框（宽 ≤1920 且高 ≤1080）收窄会把竖屏 4K 压成
+    608×1080。上限取口播接口既有的 1920×1080 画幅约定（用户 2026-12-04 拍板）。
+    """
+    from app.media_tools import compatible_video_size
+
+    assert compatible_video_size(width, height) == expected
+
+
+def test_compatible_video_size_rejects_degenerate_dimensions():
+    """探测不到有效尺寸时按媒体校验失败上抛，不得除零崩溃成 500。"""
+    from app.media_tools import compatible_video_size
+
+    with pytest.raises(MediaValidationFailed, match="尺寸"):
+        compatible_video_size(0, 1080)
+
+
+def test_normalize_rejects_unknown_preset_before_media_io():
+    """编码预设只放开已实测过的两档，防止调用方传入成片级慢预设绕回内存问题。"""
+    with pytest.raises(MediaValidationFailed, match="资源限制"):
+        normalize_generated_video(b"invalid", target_width=160, target_height=96, preset="veryslow")
+
+
+def _solid_video(width: int, height: int, *, rotate: int | None = None) -> bytes:
+    """纯色测试片（编码快、内存小）；给出 rotate 时写成「横向编码 + 旋转元数据」。"""
+    with tempfile.TemporaryDirectory(prefix="hd-cap-") as directory:
+        base = Path(directory) / "base.mp4"
+        subprocess.run(
+            [
+                resolve_media_binary("ffmpeg"),
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=red:size={width}x{height}:rate=10:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(base),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        if rotate is None:
+            return base.read_bytes()
+        rotated = Path(directory) / "rotated.mp4"
+        subprocess.run(
+            [
+                resolve_media_binary("ffmpeg"),
+                "-v",
+                "error",
+                "-display_rotation",
+                str(rotate),
+                "-i",
+                str(base),
+                "-c",
+                "copy",
+                str(rotated),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return rotated.read_bytes()
+
+
+def _mean_luma_of_left_edge(content: bytes) -> int:
+    """画面最左侧 8 列的平均亮度：竖屏内容被塞进横屏画布时这里会是黑边（≈16）。"""
+    with tempfile.TemporaryDirectory(prefix="hd-cap-") as directory:
+        path = Path(directory) / "out.mp4"
+        path.write_bytes(content)
+        raw = subprocess.check_output(
+            [
+                resolve_media_binary("ffmpeg"),
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-vf",
+                "crop=8:ih:0:0,scale=1:1",
+                "-frames:v",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ]
+        )
+        return raw[0]
+
+
+@pytest.mark.parametrize(
+    ("coded", "rotate", "expected"),
+    [((3840, 2160), None, (1920, 1080)), ((3840, 2160), 90, (1080, 1920))],
+    ids=["landscape-4k", "phone-portrait-4k"],
+)
+def test_cap_within_hd_fits_display_orientation_without_letterbox(coded, rotate, expected):
+    """cap_within_hd 按显示方向把画幅收在长边 ≤1920、短边 ≤1080。
+
+    手机竖拍视频以「横向编码 + 旋转元数据」存储，收窄必须发生在宽高交换之后；
+    由调用方预先算好 1080p 再传入，画面会被塞进横屏画布、两侧留黑边。
+    """
+    if rotate is not None:
+        options = subprocess.check_output([resolve_media_binary("ffmpeg"), "-h", "full"])
+        if b"display_rotation" not in options:
+            pytest.skip("本机 ffmpeg 不支持 -display_rotation，无法构造竖拍测试片")
+    normalized = normalize_generated_video(
+        _solid_video(*coded, rotate=rotate),
+        target_width=coded[0],
+        target_height=coded[1],
+        cap_within_hd=True,
+        preset="veryfast",
+    )
+
+    assert (normalized.width, normalized.height) == expected
+    assert normalized.transformed is True
+    assert _mean_luma_of_left_edge(normalized.content) > 30
+
+
+def test_cap_within_hd_leaves_small_videos_untouched():
+    """不超过上限的视频不因开关而被重编码，保持既有行为。"""
+    content = _solid_video(640, 360)
+
+    normalized = normalize_generated_video(
+        content, target_width=640, target_height=360, cap_within_hd=True
+    )
+
+    assert normalized.transformed is False
+    assert normalized.content == content
+
+
+def test_preset_reaches_the_encoder(monkeypatch: pytest.MonkeyPatch):
+    """快预设必须真正传给编码器，而不只是通过参数校验。"""
+    from app import media_tools
+
+    commands: list[list[str]] = []
+    real_run = media_tools._run_generated_tool
+
+    def recording_run(command: list[str], deadline: float, **kwargs: object) -> bytes:
+        commands.append(command)
+        return real_run(command, deadline, **kwargs)
+
+    monkeypatch.setattr(media_tools, "_run_generated_tool", recording_run)
+
+    normalize_generated_video(
+        _solid_video(3840, 2160),
+        target_width=3840,
+        target_height=2160,
+        cap_within_hd=True,
+        preset="veryfast",
+    )
+
+    encode = next(command for command in commands if "libx264" in command)
+    assert encode[encode.index("-preset") + 1] == "veryfast"

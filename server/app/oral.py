@@ -1822,11 +1822,15 @@ def repair_avatar_video_compatibility(
         inspected = inspect_media_bytes(content, suffix=".mp4", expected_type="video")
         if inspected.width is None or inspected.height is None:
             raise OralDomainError("原始视频尺寸无效")
+        # 兼容预览没有成片级画幅需求：按口播接口既有的 1920×1080 约定收窄并改用
+        # 快预设。按原分辨率转码 4K 素材时 ffmpeg 曾被内核 OOM 杀（2026-12-04）。
         normalized = normalize_generated_video(
             content,
             target_width=inspected.width,
             target_height=inspected.height,
             max_duration_seconds=None,
+            cap_within_hd=True,
+            preset="veryfast",
         )
         compatible_id = str(uuid4())
         stored = storage.put_object(
