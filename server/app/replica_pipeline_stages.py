@@ -109,7 +109,7 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
         people = facts.get("subjects")
         if not isinstance(people, list):
             return False
-        # 内部 ID 在图像中不可见；主角标签也必须唯一，且能在画面中定位。
+        # 内部 ID 在图像中不可见；主角标签必须在画面可见人物里唯一。
         visible = [
             person
             for person in people
@@ -129,16 +129,24 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
             str(person.get("label") or "") for person in visible if person is not matches[0]
         ]
 
-    if any(joiner in subject for joiner in ("以及", "、", "和", "与", "一群", "一对", "们")):
+    structured = isinstance(facts, dict)
+    # 顿号常用来并列同一个人的穿着（「西装套装、系领巾」），结构化事实已确认是
+    # 单个主体时不算多人并列；没有事实背书时它是这条路径上唯一的并列守卫。
+    joiners: tuple[str, ...] = ("以及", "和", "与", "一群", "一对", "们")
+    if not structured:
+        joiners = ("以及", "、", *joiners)
+    if any(joiner in subject for joiner in joiners):
         return False
+    shared_position = False
     for position in _OPENING_POSITIONS:
-        if any(cue in subject for cue in position) and not any(
-            cue in label for label in other_labels for cue in position
-        ):
-            return True
+        if any(cue in subject for cue in position):
+            if not any(cue in label for label in other_labels for cue in position):
+                return True
+            shared_position = True
     # “穿白衬衫”与“身穿白衬衫”含义相同。只有衣着可以定位时，排除同色或同款。
+    # 同色同款只认得出服饰表里的款式（帽子、开衫不在内），边界由这张表决定。
     outfit = _OPENING_OUTFIT.search(subject)
-    if outfit and isinstance(facts, dict):
+    if outfit and structured:
         color = outfit.group(1)
         return (
             len(other_labels) == count - 1
@@ -147,7 +155,16 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
                 color in label or "同色" in label or "同款" in label for label in other_labels
             )
         )
-    return any(cue in subject for cue in ("身穿", "身着", "穿着", "戴着", "手持", "手拿"))
+    # 词表里的视觉线索仍然算数：与他人共用位置词，不能把它一票否决。
+    if any(cue in subject for cue in ("身穿", "身着", "穿着", "戴着", "手持", "手拿")):
+        return True
+    if shared_position:
+        # 与他人共用同一个位置词，描述里又没有任何可核对的区分点。
+        return False
+    # 结构化事实已确认主角标签唯一、可见且就是本人，描述不必再命中固定词表：
+    # 2026-12 生产 15 条多人开场全部败在词表（「戴白色安全帽」「骑车男子」「左前方」）。
+    # 没有结构化事实就没有背书，只认上面的词表线索。
+    return structured
 
 
 def _opening_frame_rank(candidate: dict[str, Any]) -> tuple[float, float]:

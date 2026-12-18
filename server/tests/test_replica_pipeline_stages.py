@@ -1259,7 +1259,12 @@ def test_group_target_resolves_only_a_distinguishable_visible_primary() -> None:
             ],
         },
     }
+    # 角色称呼没有视觉线索，但标签在画面里唯一，结构化事实足以定位（2026-12-19 口径）。
+    assert stages._opening_subject_is_specific(shot)
+    # 标签重复时结构化事实分不出主角指谁。
+    shot["facts"]["subjects"][1]["label"] = "讲解者"
     assert not stages._opening_subject_is_specific(shot)
+    shot["facts"]["subjects"][1]["label"] = "游客"
     shot["subject"] = "最左侧的讲解者"
     shot["facts"]["subjects"][0]["label"] = shot["subject"]
     assert stages._opening_subject_is_specific(shot)
@@ -1277,12 +1282,16 @@ def test_group_target_resolves_only_a_distinguishable_visible_primary() -> None:
         ("穿红外套的女子", "穿灰西装的男子", True),
         ("画面偏左的主讲人", "画面偏右的游客", True),
         ("穿黑色上衣的男士", "穿黑色上衣的讲解员", False),
+        # 同色同款的否决只认得出服饰表里的款式：上一行被拒，而「穿黄色反光背心的
+        # 骑车男子」对同款女子放行（见下一个用例），边界由 _OPENING_OUTFIT 决定。
         ("穿白色衬衫的男讲解员", "白衬衫的同事", False),
         ("穿白色上衣的两个人", "穿灰衣的男子", False),
         ("穿红色外套的男子和同事", "游客", False),
-        ("穿上衣的男子", "游客", False),
+        # 结构化事实已确认主角标签唯一后，弱描述也算可定位（2026-12-19 口径变更）：
+        # 「穿上衣的男子」靠标签区分角色，「白色建筑前的男子」本身就是位置描述。
+        ("穿上衣的男子", "游客", True),
         ("穿蓝色衬衫的男讲解员", "穿蓝色衬衫的男讲解员", False),
-        ("白色建筑前的男子", "游客", False),
+        ("白色建筑前的男子", "游客", True),
         ("穿黑色外套的男子", "一名黑衣游客", False),
         ("穿白衬衫的男子", "穿同款同色衬衫的另一名男子", False),
         ("画面偏左的白衣男子", "画面偏左穿白衣的男子", False),
@@ -1294,9 +1303,12 @@ def test_group_target_resolves_only_a_distinguishable_visible_primary() -> None:
         ("穿红外套的两位", "游客", False),
         ("穿白色上衣的男士", "穿白色短袖的男子", False),
         ("最左侧穿白色上衣的男士", "右侧穿白色短袖的男子", True),
+        # 共用位置词不是一票否决：描述里还有词表线索，或衣着颜色能区分，照样可定位。
+        ("中间戴着安全帽的主持人", "中间的游客", True),
+        ("画面偏左穿红色外套的男子", "画面偏左的游客", True),
     ],
 )
-def test_opening_subject_accepts_only_unambiguous_visual_cues(
+def test_opening_subject_rejects_only_true_ambiguity(
     label: str, other: str, specific: bool
 ) -> None:
     shot = {
@@ -1313,6 +1325,127 @@ def test_opening_subject_accepts_only_unambiguous_visual_cues(
     assert stages._opening_subject_is_specific(shot) is specific
     shot["facts"]["primary_subject_id"] = "p2"
     assert not stages._opening_subject_is_specific(shot)
+
+
+@pytest.mark.parametrize(
+    ("label", "others"),
+    [
+        # 2026-12 生产取证：一键复刻 15 条「主体未确认」全部满足结构化唯一主角条件，
+        # 却被词表误拒——动词表只认「穿着/戴着」、服饰表只认固定款式、定位表不含「左前方」。
+        ("主讲人", ["后景施工工人"]),
+        ("戴白色安全帽的女性主讲人", ["右后方背景中的施工人员"]),
+        ("戴白色安全帽的女主持", ["背景戴安全帽工人"]),
+        ("骑车男子", ["后座女子"]),
+        ("驾驶电动车的男子", ["电动车后座的女子"]),
+        ("穿黄色反光背心的骑车男子", ["坐在后座穿黄色反光背心的女子"]),
+        ("穿驼色西装的主讲女性", ["背景穿橙色工装的工人"]),
+        (
+            "穿棕色外套米色短裙的主讲女子",
+            ["左侧墙根下坐着的老人甲", "左侧墙根下坐着的老人乙", "左侧更边缘处坐着的老人丙"],
+        ),
+        ("穿棕色短外套的讲解女子", ["背景路边坐着的老人甲", "背景路边坐着的老人乙"]),
+        ("穿格子长袖衬衫的年轻村民", ["穿深绿色外套的老年村民"]),
+        ("穿黄色反光背心的主讲男子", ["左后方施工现场工人"]),
+        (
+            "主讲人（穿深色西装男子）",
+            [
+                "主讲人左后方中年男子甲",
+                "主讲人左后方中年男子乙",
+                "主讲人右后方中年男子丙",
+                "主讲人右后方中年男子丁",
+                "画面右边缘中年男子戊",
+            ],
+        ),
+        (
+            "画面左前方穿深灰色开衫的老妇人",
+            [
+                "中间穿米色盘扣上衣的老妇人",
+                "右后方穿蓝色短袖衬衫的男子",
+                "右前景穿橙色短袖的男士背影",
+            ],
+        ),
+        ("画面中央身穿驼色西装套装、系领巾的女士", ["主讲人身后身穿橙色连体工装的施工人员"]),
+    ],
+)
+def test_opening_subject_trusts_unique_primary_from_structured_facts(
+    label: str, others: list[str]
+) -> None:
+    subjects = [{"subject_id": "p1", "kind": "PERSON", "visibility": "VISIBLE", "label": label}]
+    subjects += [
+        {
+            "subject_id": f"p{i + 2}",
+            "kind": "PERSON",
+            "visibility": "PARTIAL" if i == len(others) - 1 else "VISIBLE",
+            "label": other,
+        }
+        for i, other in enumerate(others)
+    ]
+    shot = {
+        "subject": label,
+        "person_count": len(subjects),
+        "facts": {"primary_subject_id": "p1", "subjects": subjects},
+    }
+    assert stages._opening_subject_is_specific(shot)
+    # 主角不是画面里标签对应的那个人时，结构化事实不再背书。
+    shot["facts"]["primary_subject_id"] = "p2"
+    assert not stages._opening_subject_is_specific(shot)
+
+
+def test_opening_subject_without_facts_still_requires_listed_visual_cue() -> None:
+    shot = {"subject": "戴白色安全帽的主讲人", "person_count": 2}
+    assert not stages._opening_subject_is_specific(shot)
+    shot["subject"] = "戴着安全帽的主讲人"
+    assert stages._opening_subject_is_specific(shot)
+    # 没有结构化事实时没有「单个主体」的背书，顿号是这条路径上唯一的多人并列守卫。
+    shot["subject"] = "左侧的男子、女子"
+    assert not stages._opening_subject_is_specific(shot)
+
+
+@pytest.mark.parametrize("with_facts", [True, False])
+def test_first_framing_gate_follows_structured_facts(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], with_facts: bool
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = f"ff-structured-subject-{int(with_facts)}"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    label = "戴白色安全帽的女性主讲人"
+    opening = _stub_domains["version_payload"]["shot-1"]["shots"][0]
+    opening.update(person_count=2, subject=label)
+    if with_facts:
+        opening["facts"] = {
+            "primary_subject_id": "p1",
+            "subjects": [
+                {"subject_id": "p1", "kind": "PERSON", "visibility": "VISIBLE", "label": label},
+                {
+                    "subject_id": "p2",
+                    "kind": "PERSON",
+                    "visibility": "VISIBLE",
+                    "label": "右后方背景中的施工人员",
+                },
+            ],
+        }
+    _stub_domains["version_payload"]["sfc-1"]["candidates"] = [
+        {
+            "asset_id": "sfa",
+            "timestamp_seconds": 0.0,
+            "semantic_assessment": {"person_count": 2, "motion_blur_detected": False},
+        }
+    ]
+
+    # 第一轮只入队源帧抽取；第二轮源帧完成，才轮到主体闸门。
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    if with_facts:
+        # 描述没命中任何词表，但结构化事实已确认主角：闸门放行，确认开场帧继续准备首帧。
+        assert result.kind == "waiting", result
+        assert _stub_domains["source_confirm_kwargs"]["source_frame_asset_id"] == "sfa"
+    else:
+        # 同一段描述没有结构化事实背书时，闸门仍在付费前拦住。
+        assert result.kind == "failed"
+        assert result.failure_code == "FIRST_FRAME_OPENING_UNVERIFIED"
+        assert "source_confirm_kwargs" not in _stub_domains
 
 
 def test_first_framing_tries_clear_aligned_opening_in_same_extraction(
