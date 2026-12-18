@@ -340,6 +340,23 @@ def test_readme_documents_log_rotation_and_retention() -> None:
     assert "logs --since" in readme and "logs -f" in readme
 
 
+def test_api_services_carry_memory_ceiling_but_data_store_does_not() -> None:
+    """2026-12-18：API 进程内同步转码 4K 素材，ffmpeg 被内核 OOM 杀时占 1.78–2.12GB；
+    两个转码并行时整机进入交换分区抖动，两台 API 连接池耗尽、全站 500。API 容器
+    设上限后，失控的转码只死在自己的容器内，由重启策略拉起；数据库不设上限——
+    它是唯一真源，绝不能被 OOM 杀。"""
+    for service in ("api-1", "api-2"):
+        limit = re.search(r"(?m)^    mem_limit: (\d+)m$", _service_block(service))
+        assert limit is not None, f"{service} 必须声明 mem_limit"
+        # 2048m 的依据：api 常驻实测 0.4–0.63GB，加一次 2K 成片归档规范化 709MB
+        # （本机实测），再留 HDR 浮点管线的余量；低于此会把合法归档误杀。
+        assert int(limit.group(1)) == 2048, service
+    assert "mem_limit" not in _service_block("db")
+    # 上限是运维口径的一部分：手册必须写明数值与调整方法。
+    readme = README.read_text(encoding="utf-8")
+    assert "mem_limit" in readme and "2048m" in readme
+
+
 def test_customer_rollout_excludes_historical_sqlite_tooling() -> None:
     """客户交付链对历史 SQLite 工具的防回流闸门（原 CW-060 用例迁入）。
 
