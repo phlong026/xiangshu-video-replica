@@ -36,7 +36,7 @@ from app.image_tasks import (
     load_image_task,
     require_first_frame_task_access,
 )
-from app.media_routes import get_media_storage
+from app.media_routes import get_request_media_storage
 from app.permissions import remap_security_denial, require_project_access
 from app.settings import SettingsRepository, SettingsUnavailableError
 from app.source_frames import latest_version
@@ -269,7 +269,7 @@ def get_first_frame_quality_inspector(conn: BusinessReadConn) -> FirstFrameQuali
     )
 
 
-FirstFrameStorage = Annotated[StorageAdapter, Depends(get_media_storage)]
+FirstFrameStorage = Annotated[StorageAdapter, Depends(get_request_media_storage)]
 InjectedImageProvider = Annotated[ImageProvider, Depends(get_image_provider)]
 
 

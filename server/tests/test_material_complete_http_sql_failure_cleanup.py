@@ -31,7 +31,7 @@ from app.auth import CurrentUser
 from app.customer_fence import get_business_db
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
 from app.db_portable import BusinessConnection
-from app.media_routes import get_media_storage
+from app.media_routes import get_request_media_storage
 from app.storage import FakeStorageAdapter
 
 ORAL_VIDEO_COMPAT_TEST_DB = "oral_video_compat_test"
@@ -99,7 +99,7 @@ def _material_client(
 
     db = _RouteBusinessDb(actor_id)
     app.dependency_overrides[get_business_db] = lambda: db
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         yield TestClient(app, raise_server_exceptions=False), db
     finally:

@@ -88,7 +88,7 @@ from app.internal_billing import (
     reconcile_oral_billing_by_evidence,
 )
 from app.main import app
-from app.media_routes import get_media_storage
+from app.media_routes import get_request_media_storage
 from app.media_tools import resolve_media_binary
 from app.oral import (
     ORAL_CONSENT_TEXT_VERSION,
@@ -789,7 +789,7 @@ def _avatar_compatibility_client(
 ) -> Iterator[tuple[TestClient, _PgBusinessDb]]:
     db_override, holder = _make_business_db_override(current_actor)
     app.dependency_overrides[get_business_db] = db_override
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         yield TestClient(app, raise_server_exceptions=False), holder
     finally:
@@ -890,7 +890,7 @@ def test_avatar_compatibility_http_records_storage_failure_and_retries(
     db_override, _holder = _make_business_db_override(actor())
     active_storage = [wrong_backend]
     app.dependency_overrides[get_business_db] = db_override
-    app.dependency_overrides[get_media_storage] = lambda: active_storage[0]
+    app.dependency_overrides[get_request_media_storage] = lambda: active_storage[0]
     try:
         client = TestClient(app, raise_server_exceptions=False)
         failed = client.post("/api/oral/avatars/avatar-ready/compatibility")
@@ -1112,7 +1112,7 @@ def test_avatar_compatibility_http_reconciles_ambiguous_write_exit(
     before_wallet_entries = _count("SELECT COUNT(*) FROM wallet_transactions")
     before_tasks = _count("SELECT COUNT(*) FROM oral_tasks")
     app.dependency_overrides[get_business_db] = lambda: db
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         response = TestClient(app, raise_server_exceptions=False).post(
             "/api/oral/avatars/avatar-ready/compatibility"

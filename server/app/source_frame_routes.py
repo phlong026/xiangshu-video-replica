@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.auth import ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessRow
-from app.media_routes import get_media_storage
+from app.media_routes import get_request_media_storage
 from app.permissions import remap_security_denial, require_project_access
 from app.source_frames import (
     SOURCE_FRAME_CANDIDATES_KIND,
@@ -100,7 +100,7 @@ def get_source_frame_extractor() -> SourceFrameExtractor:
     return FFmpegSourceFrameExtractor()
 
 
-SourceFrameStorage = Annotated[StorageAdapter, Depends(get_media_storage)]
+SourceFrameStorage = Annotated[StorageAdapter, Depends(get_request_media_storage)]
 InjectedSourceFrameExtractor = Annotated[SourceFrameExtractor, Depends(get_source_frame_extractor)]
 
 

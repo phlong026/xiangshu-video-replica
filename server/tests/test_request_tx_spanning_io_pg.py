@@ -593,7 +593,7 @@ def test_local_object_upload_stream_outside_tx(
     import json as _json
     from uuid import uuid4
 
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     headers, uid = account(batch2_client, "tx_upload_user")
     project_id = f"tx-proj-{uuid4().hex[:8]}"
@@ -616,7 +616,9 @@ def test_local_object_upload_stream_outside_tx(
         )
         raw.commit()
 
-    batch2_client.app.dependency_overrides[get_media_storage] = lambda: _UploadSpyStorage(tx_depth)
+    batch2_client.app.dependency_overrides[get_request_media_storage] = lambda: _UploadSpyStorage(
+        tx_depth
+    )
 
     response = batch2_client.put(
         f"/api/assets/local-objects/{object_key}",
@@ -637,7 +639,7 @@ def test_local_material_upload_stream_outside_tx(
     """素材本地上传：落盘时刻事务深度必须为 0（认证+意图校验走前置短事务）."""
     import json as _json
 
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     headers, uid = account(batch2_client, "tx_material_user")
     with psycopg.connect(route_state) as raw:
@@ -650,7 +652,9 @@ def test_local_material_upload_stream_outside_tx(
         )
         raw.commit()
 
-    batch2_client.app.dependency_overrides[get_media_storage] = lambda: _UploadSpyStorage(tx_depth)
+    batch2_client.app.dependency_overrides[get_request_media_storage] = lambda: _UploadSpyStorage(
+        tx_depth
+    )
 
     response = batch2_client.put(
         "/api/studio/materials/uploads/tx-asset-mat/content",
@@ -755,3 +759,62 @@ def test_refresh_cover_archive_timeout_degrades_gracefully(
         json={"platform": "douyin", "videoId": "v-tx-cvto"},
     )
     assert response.status_code == 200, response.text
+
+
+def test_request_storage_dependency_returns_connection_before_handler(
+    route_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """存储依赖只借一条连接读配置，读完立即归还.
+
+    直接把 ``get_media_storage`` 做成请求级依赖时，它借的读事务活到响应发完；
+    素材上传、口播兼容转码以分钟计，闲置超 60 秒被护栏击杀，依赖清理阶段提交失败，
+    已经成功的请求以 500 收场（2026-12-04、2026-12-18 两次事故的残余路径）。
+    上面两条上传用例用覆盖替掉了存储依赖，测不到这层接线，所以在这里直接盯住它。
+    """
+    from app import media_routes
+    from app.db_pg import DATABASE_URL_ENV
+
+    monkeypatch.setenv(DATABASE_URL_ENV, route_state)
+    backend_pids: list[int] = []
+
+    def fake_storage(conn):  # noqa: ANN001
+        backend_pids.append(
+            int(conn.execute("SELECT pg_backend_pid()").fetchone()["pg_backend_pid"])
+        )
+        return _CoverStubStorage()
+
+    monkeypatch.setattr(media_routes, "get_media_storage", fake_storage)
+
+    storage = media_routes.get_request_media_storage()
+
+    assert isinstance(storage, _CoverStubStorage)
+    assert len(backend_pids) == 1
+    with psycopg.connect(route_state) as probe:
+        states = [
+            row[0]
+            for row in probe.execute(
+                "SELECT state FROM pg_stat_activity WHERE pid = %s", (backend_pids[0],)
+            ).fetchall()
+        ]
+    assert "idle in transaction" not in states, states
+
+
+def test_storage_dependencies_do_not_borrow_request_transaction() -> None:
+    """三个存储依赖的依赖链里不得再出现请求级读事务（活到响应发完的那条）."""
+    from typing import get_args
+
+    from fastapi.dependencies.utils import get_dependant
+
+    from app.customer_fence import get_business_read_conn
+    from app.first_frame_routes import FirstFrameStorage
+    from app.media_routes import MediaStorage
+    from app.source_frame_routes import SourceFrameStorage
+
+    for alias in (MediaStorage, SourceFrameStorage, FirstFrameStorage):
+        pending = [get_dependant(path="guard", call=get_args(alias)[1].dependency)]
+        calls: list[object] = []
+        while pending:
+            dependant = pending.pop()
+            calls.append(dependant.call)
+            pending.extend(dependant.dependencies)
+        assert get_business_read_conn not in calls, alias

@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import Receive, Scope, Send
 
 from app.auth import CurrentUser, Database, ShortAuthUser, authenticate_user
-from app.customer_fence import BusinessDbDep, BusinessReadConn
+from app.customer_fence import BusinessDbDep, read_in_short_business_transaction
 from app.db_pg import DATABASE_URL_ENV, pg_transaction
 from app.db_portable import BusinessConnection
 from app.material_thumbs import (
@@ -164,9 +164,9 @@ class CompleteUploadResponse(BaseModel):
     analysis_task_status: str | None
 
 
-def get_media_storage(conn: BusinessReadConn) -> StorageAdapter:
+def get_media_storage(conn: BusinessConnection) -> StorageAdapter:
     """业务主存储：源参考视频（拆解需要 HTTPS URL）、人物图片、多视角
-    图与首帧。
+    图与首帧。API 与 Worker 共用的入口，调用方自己决定连接的借法。
 
     CW-031：正式服务（``active_storage_provider="cos"`` 或客户生产）只允许
     云端存储，缺配置/配置不完整一律 503，绝不回退本地持久盘。本函数是 API
@@ -292,7 +292,18 @@ def get_video_probe() -> VideoProbe:
     return FFprobeVideoProbe()
 
 
-MediaStorage = Annotated[StorageAdapter, Depends(get_media_storage)]
+def get_request_media_storage() -> StorageAdapter:
+    """请求级存储依赖：只借一条连接读配置，读完立即归还。
+
+    不能把 ``get_media_storage`` 直接做成请求级依赖——它借的那条读事务会横跨
+    整个请求，素材上传、口播兼容转码以分钟计，闲置超 60 秒被护栏击杀，依赖清理
+    阶段提交失败，已经成功的请求以 500 收场（2026-12-04、2026-12-18 两次事故的
+    残余路径）。
+    """
+    return read_in_short_business_transaction(get_media_storage)
+
+
+MediaStorage = Annotated[StorageAdapter, Depends(get_request_media_storage)]
 InjectedVideoProbe = Annotated[VideoProbe, Depends(get_video_probe)]
 
 
