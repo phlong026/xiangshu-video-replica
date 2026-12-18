@@ -440,7 +440,10 @@ def _is_timeout_failure(exc: Exception) -> bool:
 @dataclass(frozen=True)
 class VideoCallBudget:
     attempt_deadline: float
-    max_provider_calls: int = 4
+    # 主流程必须容得下「主模型首发 + 同模型重试 2 次 + 备选模型 1 次」：源片复核
+    # 预留一次调用后，上限取 4 时主流程只剩 3 次，恰好被主模型自己的重试耗尽，
+    # 主模型持续限流时备选模型一次请求都发不出去（2026-12-18，24 个拆解任务全失败）。
+    max_provider_calls: int = 5
     max_retries_per_model: int = 2
     retry_backoff_seconds: tuple[float, ...] = (2.0, 8.0)
     source_review_timeout_seconds: float = 0.0
@@ -1132,7 +1135,6 @@ class ApilioGemini:
                     model,
                 )
                 self.failover_pause(FAILOVER_RETRY_WAIT_SECONDS)
-            attempted.append(model)
             model_calls = 0
             while True:
                 if tracker is not None and not tracker.can_start(
@@ -1145,6 +1147,11 @@ class ApilioGemini:
                     )
                     stop = True
                     break
+                # 只有真正发出请求的模型才算「已尝试」：预算在换道后耗尽时，对外
+                # 备注不得把没调用过的备选模型写成「均未成功」，那会让客户和排障
+                # 都以为换道救不回来。同模型重试不重复记名。
+                if not attempted or attempted[-1] != model:
+                    attempted.append(model)
                 if tracker is not None:
                     tracker.calls_used += 1
                 model_calls += 1

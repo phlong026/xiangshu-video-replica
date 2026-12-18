@@ -359,7 +359,7 @@ def test_rate_limited_retries_same_model_before_falling_over() -> None:
 
 
 def test_global_call_cap_limits_total_provider_requests() -> None:
-    """物理请求总数封顶：主模型重试用尽后换道，备选只拿到最后一个名额。"""
+    """物理请求总数封顶：主模型重试用尽后换道，备选模型至多再拿到两次。"""
     provider, transport = _provider(
         [_rate_limited(), _rate_limited(), _rate_limited(), _rate_limited(), _rate_limited()],
         video_call_budget=VideoCallBudget(attempt_deadline=float("inf")),
@@ -368,9 +368,9 @@ def test_global_call_cap_limits_total_provider_requests() -> None:
     with pytest.raises(AnalysisProviderFailed) as caught:
         provider.analyze(video_uri="https://example.com/v.mp4", duration_seconds=15.0)
 
-    assert len(transport.requested_models) == 4
-    assert transport.requested_models[:3] == [PRIMARY, PRIMARY, PRIMARY]
-    assert transport.requested_models[3] == BACKUP
+    # 上限 5 = 主模型「首发 + 2 次重试」+ 备选模型「首发 + 1 次重试」；备选的第二
+    # 次重试被上限挡住，总数不得突破。
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY, BACKUP, BACKUP]
     assert caught.value.retryable is True
 
 

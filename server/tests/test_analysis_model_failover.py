@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -22,6 +22,7 @@ from app.analysis import (
     REQUEST_FAILURE_PHASE,
     AnalysisProviderFailed,
     ApilioGemini,
+    VideoCallBudget,
     parse_analysis_fallback_models,
 )
 from app.settings import validate_provider_config
@@ -87,6 +88,105 @@ def _provider(
         failover_pause=(lambda _seconds: None) if pause is None else pause,
     )
     return provider, transport
+
+
+def _budgeted_provider(
+    script: list[bytes | Exception],
+    *,
+    budget: VideoCallBudget,
+) -> tuple[ApilioGemini, _ScriptedTransport]:
+    """带调用预算的 provider——视频任务工厂领取租约后走的就是这条路径。"""
+    transport = _ScriptedTransport(script)
+    provider = ApilioGemini(
+        api_key="k",
+        model=PRIMARY,
+        fallback_models=(BACKUP,),
+        transport=transport,
+        failover_pause=lambda _seconds: None,
+        video_call_budget=budget,
+    )
+    return provider, transport
+
+
+def test_budgeted_primary_rate_limited_three_times_still_reaches_backup() -> None:
+    """带预算时主模型连续 3 次 429，备选模型仍须拿到一次请求。
+
+    2026-12-18 生产事故：源片复核预留一次调用后，主流程上限（4−1=3）恰好等于
+    主模型「首发 + 2 次同模型重试」，主模型持续限流时预算被它自己耗尽，备选
+    模型一次请求都没发出，当天 24 个拆解任务全部失败——而备选模型当时可用。
+    """
+    provider, transport = _budgeted_provider(
+        [_rate_limited(), _rate_limited(), _rate_limited(), _success_body()],
+        budget=VideoCallBudget(attempt_deadline=float("inf"), source_review_timeout_seconds=120),
+    )
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
+
+
+def _storyboard_lane_budget(monkeypatch: pytest.MonkeyPatch) -> VideoCallBudget:
+    """长视频分镜车道的真实预算（同样预留源片复核，主备与拆解车道相反）。"""
+    from unittest.mock import Mock
+
+    from app import replica_prompt
+
+    monkeypatch.setenv(replica_prompt.REPLICA_PROMPT_TIMEOUT_ENV, "99999")
+    monkeypatch.setattr(
+        replica_prompt, "get_video_analysis_provider", lambda conn, **kwargs: kwargs
+    )
+    built = replica_prompt.build_long_video_provider(Mock(), mode="storyboard")
+    return cast(VideoCallBudget, built["video_call_budget"])
+
+
+@pytest.mark.parametrize("lane", ["analysis", "storyboard"])
+def test_production_lane_budgets_reach_backup_after_three_rate_limits(
+    lane: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两条预留源片复核的生产车道，拿各自的真实预算：主模型连续 3 次 429 后备选须轮得到。
+
+    预算是车道工厂构造的，这里不手搭预算，防止将来有人在工厂里把上限改回去。
+    """
+    budget = (
+        analysis_routes.analysis_call_budget()
+        if lane == "analysis"
+        else (_storyboard_lane_budget(monkeypatch))
+    )
+    provider, transport = _budgeted_provider(
+        [_rate_limited(), _rate_limited(), _rate_limited(), _success_body()],
+        budget=budget,
+    )
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
+
+
+def test_budget_exhausted_before_backup_request_does_not_claim_backup_was_tried() -> None:
+    """预算在备选模型发出请求前耗尽时，失败备注不得谎称已尝试备选模型。
+
+    对外文案「已自动依次尝试模型 A、B，均未成功」是客户判断「换过模型吗」的
+    唯一依据；12-18 的失败卡片据此误导了排障与客户。
+    """
+    provider, transport = _budgeted_provider(
+        [_rate_limited(), _rate_limited(), _rate_limited()],
+        budget=VideoCallBudget(
+            attempt_deadline=float("inf"), max_provider_calls=4, source_review_timeout_seconds=120
+        ),
+    )
+
+    with pytest.raises(AnalysisProviderFailed) as caught:
+        provider.analyze(video_uri="https://example.com/reference.mp4", duration_seconds=15.0)
+
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY]
+    assert BACKUP not in str(caught.value)
+    assert caught.value.failover_note is None
 
 
 def test_rate_limited_primary_falls_over_to_the_backup_model() -> None:
