@@ -357,6 +357,24 @@ def test_api_services_carry_memory_ceiling_but_data_store_does_not() -> None:
     assert "mem_limit" in readme and "2048m" in readme
 
 
+def test_api_memory_ceiling_also_caps_swap() -> None:
+    """只设 mem_limit 时，Docker 默认还允许容器再用等量的 swap。事故宿主有 2GB
+    swap，空闲时就用着 1.4GB——超限的转码会先进交换分区抖动而不是被杀，正是要
+    消除的现象。memswap_limit 与 mem_limit 相等即对该容器禁用 swap，超限时立刻
+    OOM，只死自己。宿主是 cgroup v2 且 docker info 的 SwapLimit 为 true（2026-12-18
+    实查），该字段可生效。"""
+    for service in ("api-1", "api-2"):
+        block = _service_block(service)
+        limit = re.search(r"(?m)^    mem_limit: (\d+)m$", block)
+        swap = re.search(r"(?m)^    memswap_limit: (\d+)m$", block)
+        assert swap is not None, f"{service} 必须声明 memswap_limit，否则超限转码先进 swap"
+        assert limit is not None and swap.group(1) == limit.group(1), service
+    for service in ("db", "worker-1"):
+        assert "memswap_limit" not in _service_block(service)
+    readme = README.read_text(encoding="utf-8")
+    assert "memswap_limit" in readme
+
+
 def test_customer_rollout_excludes_historical_sqlite_tooling() -> None:
     """客户交付链对历史 SQLite 工具的防回流闸门（原 CW-060 用例迁入）。
 

@@ -2961,7 +2961,8 @@ export interface AlertNotificationPolicy {
     | "unconfigured_rates"
     | "reconciliation"
     | "sensitive_events"
-    | "collection_budget";
+    | "collection_budget"
+    | "provider_balance_error";
   enabled: boolean;
   threshold_count: number;
   window_minutes: number;

@@ -278,6 +278,56 @@ def test_admin_upload_validates_video_before_storage(monkeypatch):
         assert caught.value.status_code == 422
 
 
+def test_admin_upload_transcode_stays_within_hd_canvas(monkeypatch):
+    """管理员上传的爆款视频同样在 API 进程内转码。按原画幅加 medium 时，4K 片单个
+    ffmpeg 约 1.5GB，而 API 容器上限是 2048m——上传大概率把容器打爆，报的还是
+    「请更换文件」。这份归档是客户做复刻的参考素材，不需要 4K：收在 1080p 档。
+    预设保持 medium，不用更快的预设去放大归档体积。"""
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from fastapi import Request, Response, UploadFile
+    from starlette.datastructures import Headers
+
+    from app import admin_viral_upload
+
+    seen: dict[str, object] = {}
+
+    class _ReachedTranscode(Exception):
+        pass
+
+    def fake_normalize(content, **kwargs):
+        seen.update(kwargs)
+        raise _ReachedTranscode
+
+    monkeypatch.setattr(
+        admin_viral_upload,
+        "probe_video",
+        lambda *args, **kwargs: SimpleNamespace(width=3840, height=2160),
+    )
+    monkeypatch.setattr(admin_viral_upload, "normalize_generated_video", fake_normalize)
+    with pytest.raises(_ReachedTranscode):
+        admin_viral_upload.upload_viral_video(
+            Request({"type": "http", "headers": [(b"idempotency-key", b"hd-cap-admin-upload")]}),
+            Response(),
+            SimpleNamespace(user_id="admin"),
+            UploadFile(
+                BytesIO(b"fake-4k"),
+                filename="clip.mp4",
+                size=7,
+                headers=Headers({"content-type": "video/mp4"}),
+            ),
+            "douyin",
+            "视频",
+            "",
+            True,
+            "测试",
+        )
+    assert seen["cap_within_hd"] is True
+    # 不显式传更快的预设：沿用默认的 medium，归档体积不因预设变大。
+    assert seen.get("preset", "medium") == "medium"
+
+
 def test_upload_mov_normalizes_legacy_container_without_relaxing_generated_video():
     import subprocess
 

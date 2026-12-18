@@ -23,7 +23,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import psycopg
 from fastapi import APIRouter, Request, Response
@@ -34,7 +34,13 @@ from app.admin_dates import utc_timestamp_sql
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
 from app.admin_write_contract import write_with_idempotency
-from app.alert_policy import FailureRule, NotificationPolicy, load_alert_rules, policy_for
+from app.alert_policy import (
+    AlertKey,
+    FailureRule,
+    NotificationPolicy,
+    load_alert_rules,
+    policy_for,
+)
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.failure_runbook import failure_explanation
@@ -688,7 +694,9 @@ class AlertSettingsUpdate(AdminWriteRequest):
     failure_rate_window_minutes: int = Field(ge=1, le=10080)
     failure_rate_threshold_percent: float = Field(ge=0, le=100)
     failure_rate_min_sample: int = Field(ge=1)
-    notification_policies: list[NotificationPolicy] | None = Field(default=None, max_length=5)
+    notification_policies: list[NotificationPolicy] | None = Field(
+        default=None, max_length=len(get_args(AlertKey))
+    )
     failure_rules: list[FailureRule] | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
@@ -887,13 +895,9 @@ def read_alert_deliveries(response: Response, _actor: AdminReader) -> dict[str, 
         except Exception:  # noqa: BLE001 — 无效配置只展示待配置。
             channel_ready = False
         configuration = []
-        for key in [
-            "failure_rate",
-            "unconfigured_rates",
-            "reconciliation",
-            "sensitive_events",
-            "collection_budget",
-        ]:
+        # 类别清单以 AlertKey 为唯一来源：新增类别时这里与策略条数上限自动跟随，
+        # 不再有「漏抄一类、值守看不到也暂停不了」的缺口。
+        for key in get_args(AlertKey):
             policy = policy_for(key, policies)
             recipient = policy.recipient_user_id or (
                 str(default[0]) if default and default[0] else None

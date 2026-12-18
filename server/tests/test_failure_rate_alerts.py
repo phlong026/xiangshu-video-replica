@@ -662,6 +662,49 @@ def test_provider_balance_error_becomes_danger_alert(api: TestClient, seeded: st
     assert "余额不足" in item["headline"]
 
 
+def test_provider_balance_error_policy_defaults_to_an_hour_and_fixed_count() -> None:
+    """余额不足按「窗口内出现过几次」统计：充值后不再新增错误，告警应在一小时内
+    自行消退，而不是沿用 24 小时默认窗口、被每小时一封的摘要持续重发一天。
+    这类错误出现一次就该报，数量阈值固定为 1。"""
+    from pydantic import ValidationError
+
+    from app.alert_policy import NotificationPolicy, policy_for
+
+    assert policy_for("provider_balance_error", []).window_minutes == 60
+    explicit = NotificationPolicy(key="provider_balance_error", window_minutes=30)
+    assert explicit.window_minutes == 30
+    with pytest.raises(ValidationError):
+        NotificationPolicy(key="provider_balance_error", threshold_count=5)
+    # 其余类别的默认窗口不受影响。
+    assert policy_for("failure_rate", []).window_minutes == 1440
+
+
+def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
+    """告警已有六类：策略列表上限若停在 5，管理端补上第六行就会 422。"""
+    saved = _put_settings(
+        api,
+        notification_policies=[
+            {"key": key, "threshold_count": 1}
+            for key in (
+                "failure_rate",
+                "unconfigured_rates",
+                "reconciliation",
+                "sensitive_events",
+                "collection_budget",
+                "provider_balance_error",
+            )
+        ],
+    )
+    assert saved.status_code == 200, saved.text
+    assert "provider_balance_error" in saved.text
+
+
+def test_alert_delivery_configuration_lists_balance_alert(api: TestClient) -> None:
+    """投递状态页的「各类别配置」若漏掉余额不足，值守就看不到也暂停不了这一类告警。"""
+    report = api.get("/api/control/alerts/deliveries").json()
+    assert "provider_balance_error" in {item["key"] for item in report["configuration"]}
+
+
 def test_recent_internal_usage_without_cost_rate_is_included_in_alert(seeded: str) -> None:
     from app.billing_catalog import unconfigured_cost_services
     from app.failure_rate_alerts import build_alerts_overview
