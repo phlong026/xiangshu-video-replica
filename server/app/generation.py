@@ -3997,7 +3997,7 @@ def _idempotent_task_operation(
 ) -> BusinessRow | None:
     row = conn.execute(
         """
-        SELECT request_hash, result_status
+        SELECT request_hash, result_status, response_snapshot_json
         FROM generation_task_operations
         WHERE actor_user_id = %s AND task_id = %s AND action = %s AND idempotency_key = %s
         """,
@@ -6164,6 +6164,7 @@ def abandon_uncertain_generation_task(
     task_id: str,
     actor: CurrentUser,
     reason: str,
+    idempotency_key: str,
 ) -> dict[str, Any]:
     """管理端放弃一条无回执的 ``SUBMISSION_UNCERTAIN`` 僵尸任务并全额释放预占。
 
@@ -6173,6 +6174,23 @@ def abandon_uncertain_generation_task(
     「提交结果未知且没有任何服务商回执」的任务——有回执必须走对账
     （``reconcile_generation_task``），否则会把可能已受理的付费提交判死。
     """
+    action = "ABANDON"
+    request_hash = generation_task_operation_hash(
+        action=action, task_id=task_id, payload={"reason": reason}
+    )
+    existing = _idempotent_task_operation(
+        conn,
+        actor_id=actor.id,
+        task_id=task_id,
+        action=action,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+    )
+    if existing is not None:
+        # 响应丢失后的重放：原样返回第一次的结果。任务已收口，再按新请求处理
+        # 会被入口条件报成 409，还会让管理员误以为退费没成功。
+        conn.commit()
+        return cast(dict[str, Any], json.loads(str(existing["response_snapshot_json"])))
     locked = conn.execute(
         """
         SELECT t.id, t.status, t.provider_task_id, t.batch_id, b.created_by_user_id
@@ -6221,12 +6239,12 @@ def abandon_uncertain_generation_task(
 
     finalization = finalize_internal_billing(conn, task_id=task_id, outcome="failed")
     # 收口行的 reserved_credits 就是本次释放的预占额（释放给客户展示金额）。
+    # 不按科目过滤：16–30 秒的任务走 video_768p_long 长档，按科目白名单查会漏掉。
     settled = (
         conn.execute(
             """
             SELECT billing_round, reserved_credits FROM billing_operations
-            WHERE source_id = %s AND service IN ('video_768p', 'video_2k')
-              AND billing_round = %s
+            WHERE source_id = %s AND billing_round = %s
             """,
             (task_id, finalization.billing_round),
         ).fetchone()
@@ -6252,11 +6270,10 @@ def abandon_uncertain_generation_task(
         },
         commit=False,
     )
-    conn.commit()
     batch_row = conn.execute(
         "SELECT status FROM generation_batches WHERE id = %s", (batch_id,)
     ).fetchone()
-    return {
+    result = {
         "task_id": task_id,
         "status": "CANCELLED",
         "released_credits": released_credits,
@@ -6264,6 +6281,18 @@ def abandon_uncertain_generation_task(
         "batch_id": batch_id,
         "batch_status": str(batch_row["status"]) if batch_row else None,
     }
+    # 响应快照与放弃本身同一事务落库，重放时才能原样返回释放金额。
+    _record_completed_task_operation(
+        conn,
+        actor=actor,
+        task_id=task_id,
+        action=action,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+        response=result,
+    )
+    conn.commit()
+    return result
 
 
 def mark_generation_task_running(

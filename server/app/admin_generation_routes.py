@@ -116,6 +116,7 @@ _ABANDON_ERROR_MESSAGES: dict[str, str] = {
     "TASK_NOT_FOUND": "任务不存在，或该记录不是视频生成任务。",
     "TASK_NOT_ABANDONABLE": "只有没有任何服务商回执的待核对任务可以放弃。",
     "BILLING_INVARIANT_VIOLATION": "任务计费状态异常，放弃已被阻止，请交技术排查。",
+    "IDEMPOTENCY_CONFLICT": "这次请求的标识此前用于另一条放弃请求，请刷新后重新提交。",
 }
 
 
@@ -131,8 +132,9 @@ def abandon_generation_record(
     只收 ``SUBMISSION_UNCERTAIN`` 且没有任何服务商回执的任务——有回执必须走
     对账，否则可能把已受理的付费提交判死。资金收尾复用生成域实战路径
     （终态 CAS + 内部账单失败收口 + 公平队列槽归还），批次状态同事务收口。
+    同一把幂等钥匙重放时原样返回第一次的结果，不重复释放。
     """
-    _, reason = require_write_contract(request, body)
+    idempotency_key, reason = require_write_contract(request, body)
     try:
         with pg_transaction() as raw:
             result = abandon_uncertain_generation_task(
@@ -140,6 +142,7 @@ def abandon_generation_record(
                 task_id=record_id,
                 actor=admin_to_current_user(actor),
                 reason=reason,
+                idempotency_key=idempotency_key,
             )
     except HTTPException as exc:
         detail = exc.detail

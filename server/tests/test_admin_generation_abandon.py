@@ -70,7 +70,7 @@ def _reset(dsn: str) -> None:
         conn.execute("SET session_replication_role = DEFAULT")
         conn.execute(
             "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES "
-            "('video_768p',true,1),('video_2k',true,1)"
+            "('video_768p',true,1),('video_768p_long',true,1),('video_2k',true,1)"
         )
         conn.execute(
             "INSERT INTO users (id, username, display_name, role) VALUES "
@@ -120,7 +120,14 @@ def api(abandon_dsn: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClien
     close_pg_pool()
 
 
-def _seed_uncertain(dsn: str, task_id: str, *, with_provider_id: bool, units: int = 2) -> None:
+def _seed_uncertain(
+    dsn: str,
+    task_id: str,
+    *,
+    with_provider_id: bool,
+    units: int = 2,
+    service: str = "video_768p",
+) -> None:
     """插入一条 SUBMISSION_UNCERTAIN 任务并按真实路径预占费用。"""
     import psycopg
 
@@ -140,7 +147,7 @@ def _seed_uncertain(dsn: str, task_id: str, *, with_provider_id: bool, units: in
         accept_operation(
             conn,
             user_id="u-owner",
-            service="video_768p",
+            service=service,
             source_id=task_id,
             units=units,
         )
@@ -230,6 +237,64 @@ def test_abandon_releases_uncertain_task_without_receipt(api: TestClient, abando
         ).fetchone()
     assert operation is not None and operation[0] == "FAILED" and int(operation[1]) == 0
     assert audit is not None and int(audit[0]) == 1
+
+
+def test_abandon_reports_released_credits_for_long_tier(api: TestClient, abandon_dsn: str) -> None:
+    """16–30 秒的任务走 video_768p_long 长档科目，释放金额不能报成 0."""
+    _seed_uncertain(
+        abandon_dsn, "t-long", with_provider_id=False, units=3, service="video_768p_long"
+    )
+
+    response = _abandon(api, "t-long")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["released_credits"] == 3
+    assert _wallet(abandon_dsn) == (100, 0)
+    import psycopg
+
+    with psycopg.connect(abandon_dsn) as conn:
+        audit = conn.execute(
+            "SELECT metadata_json FROM audit_logs WHERE action = 'generation_task.abandon'"
+            " AND entity_id = 't-long'"
+        ).fetchone()
+    assert audit is not None and '"released_credits": 3' in str(audit[0])
+
+
+def test_abandon_replays_original_response_for_same_idempotency_key(
+    api: TestClient, abandon_dsn: str
+) -> None:
+    """响应丢失后重放同一请求：原样返回第一次的结果，不重复释放，也不报 409."""
+    _seed_uncertain(abandon_dsn, "t-replay", with_provider_id=False)
+
+    first = _abandon(api, "t-replay")
+    assert first.status_code == 200, first.text
+
+    replay = _abandon(api, "t-replay")
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == first.json()
+    assert _wallet(abandon_dsn) == (100, 0)
+    import psycopg
+
+    with psycopg.connect(abandon_dsn) as conn:
+        audit = conn.execute(
+            "SELECT count(*) FROM audit_logs WHERE action = 'generation_task.abandon'"
+            " AND entity_id = 't-replay'"
+        ).fetchone()
+    assert audit is not None and int(audit[0]) == 1
+    # 同一把钥匙换了理由：不是重放，如实报冲突。
+    changed_reason = _abandon(api, "t-replay", reason="换个理由再试")
+    assert changed_reason.status_code == 409, changed_reason.text
+    assert changed_reason.json()["detail"]["code"] == "IDEMPOTENCY_CONFLICT"
+    # 换一把钥匙再来是一次新的放弃：任务已收口，如实拒绝。
+    other_key = api.post(
+        ABANDON_URL.format(task="t-replay"),
+        headers={"Idempotency-Key": "abandon-other"},
+        json={"confirm": True, "reason": "客户报障：生成结果未知，放弃并退费"},
+    )
+    assert other_key.status_code == 409, other_key.text
+    assert other_key.json()["detail"]["code"] == "TASK_NOT_ABANDONABLE"
+    assert _wallet(abandon_dsn) == (100, 0)
 
 
 def test_abandon_rejects_task_with_provider_receipt(api: TestClient, abandon_dsn: str) -> None:
