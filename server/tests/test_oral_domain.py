@@ -882,8 +882,11 @@ def test_avatar_compatibility_transcodes_within_hd_canvas(
 
 
 def test_avatar_compatibility_http_records_storage_failure_and_retries(
-    scene: str, oral_test_media: OralTestMedia
+    scene: str, oral_test_media: OralTestMedia, caplog: pytest.LogCaptureFixture
 ) -> None:
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="app.oral")
     storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
     _seed_legacy_ready_video_avatar(storage, oral_test_media)
     wrong_backend = FakeStorageAdapter(provider="fake", bucket="other-bucket")
@@ -895,6 +898,14 @@ def test_avatar_compatibility_http_records_storage_failure_and_retries(
         client = TestClient(app, raise_server_exceptions=False)
         failed = client.post("/api/oral/avatars/avatar-ready/compatibility")
         assert failed.status_code == 422, failed.text
+        # 底层原因不外泄给客户，但必须落日志：否则线上只能看到一句「请重试」。
+        transcode_warnings = [
+            record
+            for record in caplog.records
+            if "oral avatar compatibility transcode failed" in record.getMessage()
+        ]
+        assert len(transcode_warnings) == 1
+        assert transcode_warnings[0].args and transcode_warnings[0].args[0]
         failed_relation = _fetch(
             "SELECT compatible_asset_id, status FROM video_compat_derivatives "
             "WHERE original_asset_id = 'asset-src'"

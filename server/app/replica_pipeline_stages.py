@@ -1019,8 +1019,6 @@ def _enqueue_first_frame_candidate(
     总价授权链路逐张入队（首张通过即停）；付费预算内全部未通过后，平台承担
     再生成一轮（不向客户预占）。存量二次确认链路沿用一次三张。
     """
-    from fastapi import HTTPException
-
     shot_version = detail.get("shotCardVersionId")
     if not isinstance(shot_version, str):
         return _failed("FIRST_FRAME_OPENING_UNVERIFIED", "缺少已确认分镜，请在原项目继续。")

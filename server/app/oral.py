@@ -89,19 +89,8 @@ class OralDomainError(Exception):
 class OralCompatibilityRepairError(OralDomainError):
     """A repair failed after the route needs a fresh transaction to record it."""
 
-    def __init__(self, original_asset_id: str, compatible_object_key: str | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__("视频兼容处理失败，请重试。")
-        self.original_asset_id = original_asset_id
-        self.compatible_object_key = compatible_object_key
-
-
-@dataclass(frozen=True)
-class AvatarCompatibilityRepairResult:
-    """Durable repair result plus the object whose commit outcome may be unknown."""
-
-    avatar: dict[str, Any]
-    original_asset_id: str
-    compatible_object_key: str | None
 
 
 class OralConflictError(OralDomainError):
@@ -1681,12 +1670,13 @@ class AvatarCompatibilityPrepared:
 def prepare_avatar_video_compatibility(
     conn: BusinessConnection, *, actor: CurrentUser, avatar_id: str, storage: StorageAdapter
 ) -> AvatarCompatibilityPrepared:
-    """事务一：校验与占位，不做任何媒体处理。
+    """事务一：校验与加锁，不写任何行，也不做任何媒体处理。
 
     转码（读对象、probe、重编码、上传）全部移到事务外：它一吃满
     idle-in-transaction 护栏，连接池会被整批拖垮（2026-12-04 生产事故）。
-    并发互斥沿用衍生品行语义——只有 ``READY`` 之外的行可以被覆盖，
-    崩溃后行停在 FAILED，下一次请求照常重新转码。
+    这里的行锁随本事务结束即释放，不横跨转码；真正的互斥在落库事务里
+    （见 ``complete_avatar_video_compatibility``）。已有 ``READY`` 衍生品时
+    直接改指并返回，不再转码。
     """
     require_not_auditor(
         conn,
@@ -1712,7 +1702,8 @@ def prepare_avatar_video_compatibility(
         raise OralDomainError("原始素材不是视频")
 
     # Avatar rows are distinct for old clones.  Locking their common original
-    # serializes repairs and material-side conversion, leaving one derivative.
+    # keeps concurrent repairs' reuse checks consistent inside this transaction;
+    # the lock is released when it ends and does not span the transcode.
     conn.execute("SELECT id FROM assets WHERE id = %s FOR UPDATE", (original_id,)).fetchone()
     compatible_id = _ready_video_compatible_asset(
         conn,
@@ -1752,6 +1743,8 @@ def transcode_avatar_video_compatibility(
     """事务外：读原始对象、probe、收画幅重编码并上传衍生品。
 
     此段不持有任何数据库连接；失败只是「没有产出」，不会留下半写状态。
+    上传成功之后、落库之前出错，只会多出一个没有对应行的存储对象，
+    由路由的对账事务按引用门控清理。
     """
     try:
         content = read_uploaded_object(
@@ -1781,11 +1774,13 @@ def transcode_avatar_video_compatibility(
             content_type="video/mp4",
         )
     except OralDomainError as exc:
-        raise OralCompatibilityRepairError(prepared.original_asset_id) from exc
+        raise OralCompatibilityRepairError() from exc
     except Exception as exc:
         # 存储后端不匹配、解码失败等底层异常统一转成可重试的领域失败，
         # 由路由打开独立事务记 FAILED——与旧行为保持一致（422 可重试）。
-        raise OralCompatibilityRepairError(prepared.original_asset_id) from exc
+        # 原因不外泄给客户，但必须落日志，否则线上只能看到一句「请重试」。
+        logger.warning("oral avatar compatibility transcode failed: %s", type(exc).__name__)
+        raise OralCompatibilityRepairError() from exc
     return AvatarCompatibilityTranscoded(
         compatible_asset_id=compatible_id,
         object_key=stored.key,
@@ -1802,16 +1797,17 @@ def complete_avatar_video_compatibility(
     prepared: AvatarCompatibilityPrepared,
     transcoded: AvatarCompatibilityTranscoded,
     storage: StorageAdapter,
-) -> AvatarCompatibilityRepairResult:
-    """事务二：凭已上传产物原子落库（资产、衍生品、分身引用）。
+) -> dict[str, Any]:
+    """事务二：凭已上传产物原子落库（资产、衍生品、分身引用），返回落库后的分身行。
 
-    转码移出事务后，两个并发修复可能各自转出一份产物。落库前对衍生品行
-    加锁并检查：已有 ``READY`` 赢家则放弃自己的产物（引用门控删除）并
-    指向赢家的资产——同一原始素材永远只保留一份衍生品。
+    转码移出事务后，两个并发修复可能各自转出一份产物。落库前先取锁再检查：
+    已有 ``READY`` 赢家则放弃自己的产物（引用门控删除）并指向赢家的资产
+    ——同一原始素材永远只保留一份衍生品。
     """
     # 行不存在时 FOR UPDATE 锁不到任何东西，检查-插入会竞态；事务级咨询锁
-    # 按原始素材串行化所有落库者（计费层同款先例），后到者在锁上等到赢家
-    # 提交后再读，必然看到 READY。
+    # 按原始素材串行化走这条路径的落库者（计费层同款先例），后到者在锁上
+    # 等到赢家提交后再读，必然看到 READY。素材上传侧的兼容转存不取这把锁；
+    # 下面的 upsert 带 ``WHERE status <> 'READY'``，不会覆盖它们写好的行。
     conn.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
         (f"oral-compat:{prepared.original_asset_id}",),
@@ -1836,11 +1832,7 @@ def complete_avatar_video_compatibility(
             "SELECT * FROM oral_avatars WHERE id = %s", (prepared.avatar_id,)
         ).fetchone()
         assert row is not None
-        return AvatarCompatibilityRepairResult(
-            avatar=dict(row),
-            original_asset_id=prepared.original_asset_id,
-            compatible_object_key=None,
-        )
+        return dict(row)
     conn.execute(
         "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
         "content_type, metadata_json, created_by_user_id) VALUES "
@@ -1871,11 +1863,7 @@ def complete_avatar_video_compatibility(
     )
     row = conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (prepared.avatar_id,)).fetchone()
     assert row is not None
-    return AvatarCompatibilityRepairResult(
-        avatar=dict(row),
-        original_asset_id=prepared.original_asset_id,
-        compatible_object_key=transcoded.object_key,
-    )
+    return dict(row)
 
 
 def reconcile_avatar_video_compatibility_after_write_error(

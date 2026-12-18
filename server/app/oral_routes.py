@@ -361,8 +361,8 @@ def repair_avatar_compatibility(
     avatar_id: str, db: BusinessDbDep, storage: MediaStorage
 ) -> dict[str, Any]:
     # 三段式：事务内校验 → 事务外转码 → 事务内落库。转码是最长的一段，
-    # 必须不持有任何写事务（2026-12-04：事务内转码被 idle-in-transaction
-    # 护栏断连后拖垮连接池）。
+    # 期间不得持有任何数据库连接（2026-12-04：事务内转码被 idle-in-transaction
+    # 护栏断连后拖垮连接池）。存储依赖同样只在短事务里读配置，不横跨转码。
     try:
         with db.write() as (conn, actor):
             prepared = prepare_avatar_video_compatibility(
@@ -413,7 +413,7 @@ def repair_avatar_compatibility(
             raise write_error from reconciliation_error
         # 落库出口异常不是业务失败：如实冒泡（对账已记下可重试的 FAILED）。
         raise write_error
-    return _serialize(result.avatar)
+    return _serialize(result)
 
 
 @router.post("/avatars/{avatar_id}/refresh")
