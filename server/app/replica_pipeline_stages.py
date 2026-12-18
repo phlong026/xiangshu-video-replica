@@ -144,7 +144,9 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
                 return True
             shared_position = True
     # “穿白衬衫”与“身穿白衬衫”含义相同。只有衣着可以定位时，排除同色或同款。
-    # 同色同款只认得出服饰表里的款式（帽子、开衫不在内），边界由这张表决定。
+    # 同色同款只认「穿 + 颜色紧接款式」这一种形态：中间夹字（「黄色反光背心」）、
+    # 换了动词（「戴白色安全帽」）或省略「穿」字（「白衣男子」）都认不出，这类
+    # 同色描述不会被否决。边界由 _OPENING_OUTFIT 决定，用对称用例钉住。
     outfit = _OPENING_OUTFIT.search(subject)
     if outfit and structured:
         color = outfit.group(1)
@@ -159,7 +161,8 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
     if any(cue in subject for cue in ("身穿", "身着", "穿着", "戴着", "手持", "手拿")):
         return True
     if shared_position:
-        # 与他人共用同一个位置词，描述里又没有任何可核对的区分点。
+        # 与他人共用同一个位置词，描述里又没有任何可核对的区分点。区分点不在词表
+        # 里时（「中间偏左的主持人」对「中间的游客」）也会落在这里，属保守拒绝。
         return False
     # 结构化事实已确认主角标签唯一、可见且就是本人，描述不必再命中固定词表：
     # 2026-12 生产 15 条多人开场全部败在词表（「戴白色安全帽」「骑车男子」「左前方」）。

@@ -1670,13 +1670,13 @@ class AvatarCompatibilityPrepared:
 def prepare_avatar_video_compatibility(
     conn: BusinessConnection, *, actor: CurrentUser, avatar_id: str, storage: StorageAdapter
 ) -> AvatarCompatibilityPrepared:
-    """事务一：校验与加锁，不写任何行，也不做任何媒体处理。
+    """事务一：校验与加锁，不写任何衍生品资产行，也不做任何媒体处理。
 
     转码（读对象、probe、重编码、上传）全部移到事务外：它一吃满
     idle-in-transaction 护栏，连接池会被整批拖垮（2026-12-04 生产事故）。
     这里的行锁随本事务结束即释放，不横跨转码；真正的互斥在落库事务里
-    （见 ``complete_avatar_video_compatibility``）。已有 ``READY`` 衍生品时
-    直接改指并返回，不再转码。
+    （见 ``complete_avatar_video_compatibility``）。唯一会写的时刻是已有
+    ``READY`` 衍生品：直接把分身改指过去并返回，不再转码。
     """
     require_not_auditor(
         conn,
