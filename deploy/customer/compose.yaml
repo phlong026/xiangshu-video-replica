@@ -123,6 +123,9 @@ services:
     # 709MB（本机实测）+ HDR 管线余量。worker 刻意暂不设：口播成片归档仍按原画幅
     # 转码，峰值未实测，贸然设限会误杀正常归档。契约见 test_cw032_delivery_package。
     mem_limit: 2048m
+    # 只设 mem_limit 时 Docker 默认还允许容器再用等量 swap：超限的转码会先进交换
+    # 分区抖动而不是被杀，正是要消除的现象。两者相等即对该容器禁用 swap。
+    memswap_limit: 2048m
     logging: *default-logging
     env_file:
       - ${CUSTOMER_ENV_FILE:-/etc/video-replica/customer.env}
@@ -150,6 +153,7 @@ services:
     restart: unless-stopped
     # 与 api-1 同值同理由（内存上限），两者须一起调整。
     mem_limit: 2048m
+    memswap_limit: 2048m
     logging: *default-logging
     env_file:
       - ${CUSTOMER_ENV_FILE:-/etc/video-replica/customer.env}

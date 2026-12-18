@@ -89,11 +89,16 @@ docker compose --env-file /etc/video-replica/compose.env -f deploy/customer/comp
 
 ### 3.2 容器内存上限
 
-两台 API 容器在 compose 里声明 `mem_limit: 2048m`；`db` 与各 worker 刻意不设。
+两台 API 容器在 compose 里声明 `mem_limit: 2048m` 与同值的 `memswap_limit: 2048m`；
+`db` 与各 worker 刻意不设。
 
 - API 进程内会同步跑 ffmpeg（素材兼容件、口播兼容修复、成片归档规范化）。
   设上限后，失控的转码只死在自己的容器内，由 `restart: unless-stopped` 拉起，
   不会再把宿主拖进 OOM、连带同机其他服务（2026-12-18 事故即由此而来）。
+- 必须同时设 `memswap_limit`：只设 `mem_limit` 时，Docker 默认还允许容器再用等量的
+  swap，超限的转码会先进交换分区抖动而不是被杀——事故宿主正是这样整机卡死的。
+  两者相等即对该容器禁用 swap。前提是宿主支持交换限制（`docker info` 的
+  `SwapLimit` 为 true；cgroup v2 宿主默认支持），上线前先核对。
 - 2048m 的依据：API 常驻 0.4–0.63GB，加一次 2K 成片归档规范化约 709MB（实测），
   再留 HDR 管线的余量。**调低前先复测成片归档的峰值**，否则会误杀正常归档。
 - worker 内的口播成片归档仍按原画幅转码，峰值尚未实测；在上限测算完成前不设，
@@ -102,7 +107,8 @@ docker compose --env-file /etc/video-replica/compose.env -f deploy/customer/comp
 - 上限只拦「单个容器失控」，**不保证**多个容器同时冲顶时主机不触发 OOM；真正的
   约束仍是单容器内媒体处理的画幅与并发（兼容件统一收在 1080p 档）。
 - 调整上限须同步改契约测试
-  `server/tests/test_cw032_delivery_package.py::test_api_services_carry_memory_ceiling_but_data_store_does_not`，
+  `server/tests/test_cw032_delivery_package.py::test_api_services_carry_memory_ceiling_but_data_store_does_not`
+  与 `test_api_memory_ceiling_also_caps_swap`，
   改动在下次发布时随 compose 一起生效（`docker compose up -d` 会重建受影响的容器）。
 
 ## 4. 备份与恢复（backup 角色）
