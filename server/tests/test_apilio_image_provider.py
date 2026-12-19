@@ -1066,8 +1066,52 @@ def test_person_free_replica_still_stops_when_the_opening_frame_shows_a_person(m
     )
     assert result.kind == "failed"
     assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    assert result.failure_message == "没有与第一镜头一致的开场帧，请在原项目重选源画面。"
     created.assert_not_called()
     image_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "candidates_payload",
+    [
+        # 选定的那一帧不在候选版本里
+        json.dumps({"candidates": [{"asset_id": "other-frame", "timestamp_seconds": 0.1}]}),
+        # 候选结构损坏
+        json.dumps({"candidates": {"asset_id": "picked-frame"}}),
+        # 布尔值不是人数
+        json.dumps(
+            {
+                "candidates": [
+                    {"asset_id": "picked-frame", "semantic_assessment": {"person_count": True}}
+                ]
+            }
+        ),
+        "not json",
+    ],
+)
+def test_selected_source_frame_person_count_falls_back_when_record_is_unusable(candidates_payload):
+    from types import SimpleNamespace
+
+    from app.first_frames import selected_source_frame_person_count
+
+    conn = SimpleNamespace(
+        execute=lambda *_args: SimpleNamespace(
+            fetchone=lambda: {"payload_json": candidates_payload}
+        )
+    )
+
+    # 读不到可用的实测人数就返回 None，由调用方回落到分镜人数。
+    assert (
+        selected_source_frame_person_count(
+            conn,
+            project_id="project",
+            selection={
+                "source_frame_candidates_version_id": "frames",
+                "source_frame_asset_id": "picked-frame",
+            },
+        )
+        is None
+    )
 
 
 def test_scene_prompt_uses_images_even_without_scene_text():

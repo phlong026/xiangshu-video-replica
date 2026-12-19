@@ -175,7 +175,7 @@ def _opening_frame_rank(candidate: dict[str, Any]) -> tuple[float, float]:
     assessment = candidate.get("semantic_assessment")
     score = 0.0
     if isinstance(assessment, dict):
-        # 通用源帧分数对多人恒为零，这里按原始逐项评价比较，不改人数要求。
+        # 通用源帧分数对多人恒为零，这里按原始逐项评价比较；人数门槛由上方的选帧过滤保证。
         for key in (
             "face_clarity_score",
             "unobstructed_score",

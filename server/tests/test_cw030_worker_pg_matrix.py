@@ -2874,9 +2874,12 @@ def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state
     assert changed_input.value.detail["code"] == "FIRST_FRAME_TASK_INPUTS_CHANGED"
 
 
-@pytest.mark.parametrize(("measured", "expected"), [(1, 1), (2, 2), (0, 0), (None, 4)])
+@pytest.mark.parametrize(
+    ("storyboard", "measured", "expected"),
+    [(4, 1, 1), (4, 2, 2), (4, 0, 0), (4, None, 4), (1, 3, 3)],
+)
 def test_first_frame_plan_counts_people_in_the_selected_frame(
-    pg_state, monkeypatch, measured, expected
+    pg_state, monkeypatch, storyboard, measured, expected
 ):
     """首帧人数以选定源画面的实测人数为准：分镜统计整段镜头，有人稍后才入镜。"""
     from app.first_frames import FakeImageProvider, FirstFrameCharacterInputs
@@ -2892,7 +2895,12 @@ def test_first_frame_plan_counts_people_in_the_selected_frame(
         pg_state,
         "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES('first_frame',true,8)",
     )
-    shot = {"start_time": 0, "end_time": 3, "subject": "最右侧穿蓝衣的讲解者", "person_count": 4}
+    shot = {
+        "start_time": 0,
+        "end_time": 3,
+        "subject": "最右侧穿蓝衣的讲解者",
+        "person_count": storyboard,
+    }
     candidate = {"asset_id": "source-asset", "timestamp_seconds": 0.1}
     if measured is not None:
         candidate["semantic_assessment"] = {"person_count": measured, "motion_blur_detected": False}
@@ -2939,7 +2947,8 @@ def test_first_frame_plan_counts_people_in_the_selected_frame(
         lease = acquire_first_frame_task(conn, worker_id="frame-count-worker")
         prepared = prepare_first_frame_task(conn, lease=lease, provider=FakeImageProvider())
 
-    # 逐帧人数缺失（抽帧时没有逐帧评估）才回落到分镜的 4 人。
+    # 逐帧人数缺失（抽帧时没有逐帧评估）才回落到分镜人数。分镜写 1 人、画面实测
+    # 3 人时按 3 人走多人保护——这一项靠的就是这里的覆盖值大于 1。
     assert prepared.plan.project_appearance.expected_person_count == expected
 
 

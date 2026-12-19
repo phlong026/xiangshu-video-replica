@@ -2166,7 +2166,8 @@ def perform_first_frame_generation(
     if auto_inspect and (
         type(raw_expected_person_count) is not int or raw_expected_person_count < 1
     ):
-        # 人数是多人生成与质检的共同契约，缺失时必须在付费调用前停止。
+        # 人数是质检核对多人画面的依据（生成提示词不读它），缺失时必须在付费调用前停止。
+        # 这个异常走任务通用失败出口，下面的文案只进日志，客户看到的是通用失败提示。
         raise FirstFrameQualityInspectorFailed(
             "所选源画面的人数未确认或画面中无人，无法安全生成首帧。"
         )
