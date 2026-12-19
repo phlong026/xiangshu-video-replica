@@ -384,20 +384,18 @@ def _inside_first_shot(shot_payload: dict[str, Any], source_frame_time: float) -
     手动流程里，不在第一镜头内的选帧不会带分镜版本去出图（见前端的
     ``openingVersionId``），所以合成是这条路径上唯一能把关的地方：否则第二镜头
     的画面会被声明成第一镜头的 0.00 秒。一键复刻在选帧时已强制落在第一镜头内。
+    时间字段按数值读而不按类型判，与下面的切镜时间同一种读法：两处一致，校验
+    放过的画面和编译稿用的时间才不会各说各话。读不出数值时照旧不做判断。
     """
     shots = shot_payload.get("shots")
     first = shots[0] if isinstance(shots, list) and shots and isinstance(shots[0], dict) else None
     if first is None:
         return True
-    start, end = first.get("start_time"), first.get("end_time")
-    if not (
-        isinstance(start, int | float)
-        and not isinstance(start, bool)
-        and isinstance(end, int | float)
-        and not isinstance(end, bool)
-    ):
+    try:
+        start, end = float(first["start_time"]), float(first["end_time"])
+    except (KeyError, TypeError, ValueError):
         return True
-    return float(start) <= source_frame_time < float(end)
+    return start <= source_frame_time < end
 
 
 # 台词是逐字数据，不是口音指令。只检查生成控制区，不能因文案谈论方言或

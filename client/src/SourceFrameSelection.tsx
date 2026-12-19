@@ -672,7 +672,7 @@ export function SourceFrameSelection({
             <div className="source-frame-toolbar">
               <p>
                 开场 {OPENING_FRAME_TOLERANCE_SECONDS}{" "}
-                秒内以外的画面也能作为人物与构图参考；确认后需在最终提示词中填写开场衔接。
+                秒内、且仍在第一镜头里的画面可以直接作为首帧；其余画面也能作为人物与构图参考，确认后需在最终提示词中填写开场衔接。
               </p>
               <button
                 className="secondary-button"

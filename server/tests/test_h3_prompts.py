@@ -1057,18 +1057,16 @@ def test_first_frame_offset_within_tolerance_leaves_the_timeline_untouched() -> 
     assert "00:00.000–00:01.500" in opening
 
 
-def test_opening_frame_inside_tolerance_but_outside_first_shot_still_needs_plan() -> None:
-    """第一镜头比开场容差还短时，容差内却已落在后一镜头的画面仍要人工衔接。
-
-    手动流程里这种画面不带分镜版本就能出图；合成是唯一能把关的地方。
-    """
-    from fastapi import HTTPException
-
-    from app.h3_prompts import compile_replica_final_text
-
+def _short_first_shot_compile_kwargs(first_start: Any = 0, first_end: Any = 0.8) -> dict[str, Any]:
+    """第一镜头 0.8 秒就结束的两镜头分镜；时间字段允许传字符串等其他形态。"""
     shot_payload = {
         "shots": [
-            {"shot_id": "s1", "start_time": 0, "end_time": 0.8, "action": "人物走入画面"},
+            {
+                "shot_id": "s1",
+                "start_time": first_start,
+                "end_time": first_end,
+                "action": "人物走入画面",
+            },
             {
                 "shot_id": "s2",
                 "start_time": 0.8,
@@ -1078,13 +1076,25 @@ def test_opening_frame_inside_tolerance_but_outside_first_shot_still_needs_plan(
             },
         ]
     }
-    compile_kwargs = dict(
+    return dict(
         shot_payload=shot_payload,
         script_text="看看这栋房子。",
         duration=4,
         source_duration=4,
         timeline_policy="preserve",
     )
+
+
+def test_opening_frame_inside_tolerance_but_outside_first_shot_still_needs_plan() -> None:
+    """第一镜头比开场容差还短时，容差内却已落在后一镜头的画面仍要人工衔接。
+
+    手动流程里这种画面不带分镜版本就能出图；合成是唯一能把关的地方。
+    """
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    compile_kwargs = _short_first_shot_compile_kwargs()
 
     # 0.5 秒仍在第一镜头里：照常合成，不需要开场衔接。
     compile_replica_final_text(source_frame_time=0.5, **compile_kwargs)
@@ -1097,6 +1107,58 @@ def test_opening_frame_inside_tolerance_but_outside_first_shot_still_needs_plan(
     compile_replica_final_text(
         source_frame_time=0.9, opening_action="从人物已在画面中开始讲解", **compile_kwargs
     )
+
+
+def test_opening_frame_check_reads_numeric_string_shot_times() -> None:
+    """镜头时间若以数字字符串的形态出现，校验要和成片编译一样读得出数值。
+
+    只认数值类型的话，校验整段放过，而编译稿照常把它当时间用——第二镜头的
+    画面会被声明成第一镜头的 0.00 秒。同文件的切镜时间本来就是按 float() 读的。
+    """
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    compile_kwargs = _short_first_shot_compile_kwargs(first_start="0", first_end="0.8")
+
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(source_frame_time=0.9, **compile_kwargs)
+    assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    compile_replica_final_text(
+        source_frame_time=0.9, opening_action="从人物已在画面中开始讲解", **compile_kwargs
+    )
+
+
+@pytest.mark.parametrize(
+    "first_shot_fields",
+    [{}, {"start_time": "abc", "end_time": 0.8}, {"start_time": 0}],
+)
+def test_opening_frame_check_skips_unreadable_first_shot_window(
+    first_shot_fields: dict[str, Any],
+) -> None:
+    """分镜没有可读的首镜头时间窗时不做判断：缺字段或字段损坏不该把合成拦下。"""
+    from app.h3_prompts import compile_replica_final_text
+
+    compile_kwargs = _short_first_shot_compile_kwargs()
+    compile_kwargs["shot_payload"]["shots"][0] = {
+        "shot_id": "s1",
+        "action": "人物走入画面",
+    } | first_shot_fields
+
+    compile_replica_final_text(source_frame_time=0.9, **compile_kwargs)
+
+
+def test_source_opening_reuse_keeps_the_first_shot_check() -> None:
+    """沿用原片开场的首帧同样要落在第一镜头里，复用模式不是绕过校验的口子。"""
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(
+            source_frame_time=0.9, source_opening=True, **_short_first_shot_compile_kwargs()
+        )
+    assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
 
 
 def test_client_opening_tolerance_matches_the_server_constant() -> None:

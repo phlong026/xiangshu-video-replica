@@ -185,6 +185,8 @@ export function ReplicaFinalPromptControls({
     sourceDuration > 0 && sourceDuration < input.duration - 0.25;
   // 服务端把「未知时间戳」(-1) 与「后段帧」(超过开场容差) 一起判为必须填开场衔接。草稿里的
   // 时间戳没有恢复路径，未知是常态；把未知当成 0（视频开头）会在该必填时藏起输入框。
+  // 容差内但已不在第一镜头里的选帧服务端同样要衔接，这里判断不了，靠合成返回的 409
+  // 记下 alignmentConflictKey 后补出输入框。
   const requiresOpeningAction =
     alignmentConflictKey === key || !isOpeningFrame(sourceFrameTimestamp);
   // 后段画面给默认开场衔接：用户不写也能合成，写了就按用户版本走。

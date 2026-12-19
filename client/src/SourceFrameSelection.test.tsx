@@ -319,8 +319,13 @@ describe("SourceFrameSelection", () => {
     expect(
       await screen.findByText(/选择人物清晰、无遮挡的画面/),
     ).toBeInTheDocument();
+    // 说明文案与服务端的合成规则一致：直接当首帧的是「1 秒内且仍在第一镜头里」的画面。
+    // 第一镜头不足 1 秒就结束时，1 秒内却已到第二镜头的画面也要补开场衔接。
     expect(
-      screen.getByText(/开场 1 秒内以外的画面也能作为人物与构图参考/),
+      screen.getByText(/开场 1 秒内、且仍在第一镜头里的画面可以直接作为首帧/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/其余画面也能作为人物与构图参考/),
     ).toBeInTheDocument();
     // 候选标签与合成步骤共用同一个开场容差：0.5 秒算开场，1.5 秒才需要补开场衔接。
     // 否则这里写「需补开场衔接」，合成步骤却显示「开场衔接（可选）」，客户无所适从。
