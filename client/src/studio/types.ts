@@ -8,7 +8,6 @@ import type {
   ScriptFromAudioTask,
 } from "../api";
 
-import type { ReplicaReview } from "../ReplicaReviewNotice";
 import type { WorkspaceShellProps } from "../workspace-shell";
 
 export type StudioPage =
@@ -41,7 +40,6 @@ export type StudioAsset = {
   materialId?: string;
   assetId?: string;
   generationTaskId?: string;
-  replicaReview?: ReplicaReview;
   name: string;
   kind: AssetKind;
   url?: string;
@@ -215,7 +213,6 @@ export type StudioTask = {
     | "cancelled";
   /** 生成批次中已可交付（已归档或直链可用）的成片条数；口播任务不填。 */
   deliverableCount?: number;
-  replicaReview?: ReplicaReview;
   quantity?: number;
   canRegenerate?: boolean;
   /** 批次提交者；委派项目里可见他人提交的批次，但只有提交者本人能取消。 */

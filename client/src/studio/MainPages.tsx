@@ -17,7 +17,6 @@ import {
   updateStudioNotificationPreferences,
   type ViralImportTask,
 } from "../api";
-import { ReplicaReviewNotice } from "../ReplicaReviewNotice";
 import { VideoPreview } from "../VideoPreview";
 import { AdaptiveReplicaControl } from "./ContentPages";
 import {
@@ -234,7 +233,6 @@ function mergePaginatedTasks(
         ...pipeline,
         deliverableCount: pipeline.deliverableCount ?? batch?.deliverableCount,
         resultId: pipeline.resultId ?? batch?.resultId,
-        replicaReview: pipeline.replicaReview ?? batch?.replicaReview,
         poster: pipeline.poster ?? batch?.poster,
         credits: pipeline.credits ?? batch?.credits,
         createdByUserId: pipeline.createdByUserId ?? batch?.createdByUserId,
@@ -2147,9 +2145,6 @@ export function TaskDetailPage() {
     (cachedPreview && (!task?.resultId || cachedPreview.id === task?.resultId)
       ? cachedPreview
       : undefined) ?? data.assets.find((asset) => asset.id === task?.resultId);
-  const currentReview =
-    result?.replicaReview ??
-    (!result || task?.resultId === result.id ? task?.replicaReview : undefined);
   currentPreviewUrlRef.current = result?.url;
   const previewStatus =
     previewLoad.key === previewContextKey ? previewLoad.status : "idle";
@@ -2615,7 +2610,6 @@ export function TaskDetailPage() {
               去发布管理
             </Button>
           </div>
-          {currentReview && <ReplicaReviewNotice task={currentReview} />}
           {previewStatus === "empty" && (
             <Hint>该批次暂时没有可预览的成功结果。</Hint>
           )}

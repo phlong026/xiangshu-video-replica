@@ -686,20 +686,6 @@ it("sameTasks 判定任务清单是否无实质变化（P1-3）", () => {
     false,
   );
   expect(sameTasks([task], [{ ...task, batchId: "new-batch" }])).toBe(false);
-  expect(
-    sameTasks(
-      [task],
-      [
-        {
-          ...task,
-          replicaReview: {
-            quality_status: "REPLICA_REVIEW_REQUIRED",
-            quality_issue_codes: [],
-          },
-        },
-      ],
-    ),
-  ).toBe(false);
   expect(sameTasks([task], [{ ...task, deliverableCount: 1 }])).toBe(false);
   expect(sameTasks([task], [{ ...task, title: "已重命名视频" }])).toBe(false);
   expect(sameTasks([task], [])).toBe(false);
@@ -1312,11 +1298,7 @@ describe("真实 Studio 只读适配器", () => {
     expect(result.unavailableIds).toEqual(["missing-audio"]);
   });
 
-  it("复核结论跟随实际预览，不取已替换成片或同批另一条", async () => {
-    const review = {
-      quality_status: "REPLICA_REVIEW_REQUIRED",
-      quality_issue_codes: ["REPLICA_PRONUNCIATION_MISMATCH"],
-    };
+  it("详情取已替换后的新成片，不取旧片或同批另一条", async () => {
     api.getGenerationBatch.mockResolvedValue(
       generationBatch([
         generationTask({
@@ -1332,19 +1314,14 @@ describe("真实 Studio 只读适配器", () => {
         generationTask({
           id: "new",
           result_asset_id: "archived-new",
-          ...review,
         }),
       ]),
     );
     expect(
       await loadStudioTaskDetail("generation_batch", "batch-1"),
-    ).toMatchObject({
-      resultId: "archived-new",
-      replicaReview: review,
-    });
+    ).toMatchObject({ resultId: "archived-new" });
     expect(await loadTaskPreview(studioTask)).toMatchObject({
       id: "archived-new",
-      replicaReview: review,
     });
   });
 

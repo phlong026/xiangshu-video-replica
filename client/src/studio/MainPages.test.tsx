@@ -325,10 +325,6 @@ describe("V1.4 任务详情真实成片预览", () => {
     loadTaskPreview.mockResolvedValue({
       id: "direct-1",
       name: "临时成片",
-      replicaReview: {
-        quality_status: "REPLICA_REVIEW_REQUIRED",
-        quality_issue_codes: ["REPLICA_PRONUNCIATION_UNVERIFIED"],
-      },
       kind: "video",
       url: "/signed/direct",
       source: "任务中心",
@@ -341,16 +337,28 @@ describe("V1.4 任务详情真实成片预览", () => {
       result_asset_id: "archived-1",
     });
     createGenerationResultPreviewUrl.mockResolvedValueOnce("/signed/archive");
-    render(<TaskDetailPage />);
+    const view = render(<TaskDetailPage />);
     const save = await screen.findByRole("button", { name: "保存成片" });
-    expect(screen.getByText(/普通话发音核对证据不足/)).toBeVisible();
+    // 自动核对的结论不在任务详情的成片上展示。
+    expect(
+      screen.queryByText(/普通话发音核对证据不足/),
+    ).not.toBeInTheDocument();
+    expect(view.container.querySelector("video")).toHaveAttribute(
+      "src",
+      "/signed/direct",
+    );
     expect(screen.getByRole("button", { name: "去发布管理" })).toBeDisabled();
     fireEvent.click(save);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "去发布管理" })).toBeEnabled(),
     );
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/archive",
+      ),
+    );
     fireEvent.click(screen.getByRole("button", { name: "去发布管理" }));
-    expect(screen.getByText(/普通话发音核对证据不足/)).toBeVisible();
     expect(archiveGenerationTask).toHaveBeenCalledExactlyOnceWith(
       "generation-1",
     );
@@ -743,7 +751,7 @@ describe("V1.4 任务详情真实成片预览", () => {
     );
   });
 
-  it("同一复刻任务切换重生成批次后清空旧视频和旧核对提示", async () => {
+  it("同一复刻任务切换重生成批次后换成新视频", async () => {
     const task = { ...taskA, backendKind: "replica_pipeline" as const };
     let value = studio(task.id, { data: data([task]) });
     useStudio.mockImplementation(() => value);
@@ -756,10 +764,6 @@ describe("V1.4 任务详情真实成片预览", () => {
         source: "任务中心",
         group: "任务结果",
         saved: false,
-        replicaReview: {
-          quality_status: "REPLICA_REVIEW_REQUIRED",
-          quality_issue_codes: ["REPLICA_PRONUNCIATION_UNVERIFIED"],
-        },
       })
       .mockResolvedValueOnce({
         id: "direct-task-new",
@@ -771,7 +775,12 @@ describe("V1.4 任务详情真实成片预览", () => {
         saved: false,
       });
     const view = render(<TaskDetailPage />);
-    expect(await screen.findByText(/普通话发音核对证据不足/)).toBeVisible();
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/original",
+      ),
+    );
     value = { ...value, data: data([{ ...task, batchId: "new-batch" }]) };
     view.rerender(<TaskDetailPage />);
     await waitFor(() =>
@@ -780,9 +789,6 @@ describe("V1.4 任务详情真实成片预览", () => {
         "/signed/new-result",
       ),
     );
-    expect(
-      screen.queryByText(/普通话发音核对证据不足/),
-    ).not.toBeInTheDocument();
   });
 
   it("后台归档后轮询得到的新资产取代已加载的供应商直链", async () => {

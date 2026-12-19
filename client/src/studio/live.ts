@@ -86,7 +86,6 @@ import { createDraft } from "./state";
 import {
   currentBatchResult,
   replicaSubmissionReviewLabel,
-  resultReview,
 } from "./taskResults";
 import type {
   StudioAsset,
@@ -431,7 +430,6 @@ export async function loadTaskPreview(
     ? await createGenerationTaskPreviewUrl(result.id)
     : await createGenerationResultPreviewUrl(assetId as string);
   return {
-    replicaReview: resultReview(result),
     id: direct ? `direct-task-${result.id}` : (assetId as string),
     ...(direct
       ? { generationTaskId: result.id, delivery: "direct" as const }
@@ -899,10 +897,6 @@ export function sameTasks(a: StudioTask[], b: StudioTask[]): boolean {
       task.id === other.id &&
       task.batchId === other.batchId &&
       task.resultId === other.resultId &&
-      task.replicaReview?.quality_status ===
-        other.replicaReview?.quality_status &&
-      task.replicaReview?.quality_issue_codes?.join(",") ===
-        other.replicaReview?.quality_issue_codes?.join(",") &&
       task.title === other.title &&
       task.status === other.status &&
       task.backendStatus === other.backendStatus &&
@@ -956,7 +950,6 @@ function studioTask(batch: GenerationBatchListItem): StudioTask {
     progress: batch.progress.progress_percent,
     submitted: batch.created_at,
     resultId: result?.result_asset_id ?? undefined,
-    replicaReview: resultReview(result),
   };
 }
 
@@ -978,7 +971,6 @@ function studioTaskFromBatch(batch: GenerationBatch): StudioTask {
     submitted:
       batch.tasks.find((task) => task.submitted_at)?.submitted_at ?? "—",
     resultId: result?.result_asset_id ?? undefined,
-    replicaReview: resultReview(result),
   };
 }
 

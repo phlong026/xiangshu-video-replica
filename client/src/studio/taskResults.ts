@@ -1,5 +1,4 @@
 import type { GenerationTaskSummary, ReplicaPipelineStatus } from "../api";
-import type { ReplicaReview } from "../ReplicaReviewNotice";
 import type { StudioTask } from "./types";
 
 /** 成片可能先于主任务状态恢复。旧版单条复刻没有返回生成数量。 */
@@ -51,7 +50,7 @@ export function taskHasDeliverable(
   );
 }
 
-/** 轮询、任务详情和就地预览必须选择同一条成片，复核结论不能跨结果复用。 */
+/** 轮询、任务详情和就地预览必须选择同一条成片。 */
 export function currentBatchResult<T extends GenerationTaskSummary>(
   tasks: T[],
 ): T | undefined {
@@ -62,18 +61,4 @@ export function currentBatchResult<T extends GenerationTaskSummary>(
       (item.result_asset_id || item.direct_result_available),
   );
   return live.find((item) => item.result_asset_id) ?? live[0];
-}
-
-export function resultReview(
-  item?: GenerationTaskSummary,
-): ReplicaReview | undefined {
-  if (
-    item?.quality_status !== "REPLICA_REVIEW_PASSED" &&
-    item?.quality_status !== "REPLICA_REVIEW_REQUIRED"
-  )
-    return undefined;
-  return {
-    quality_status: item.quality_status,
-    quality_issue_codes: item.quality_issue_codes,
-  };
 }

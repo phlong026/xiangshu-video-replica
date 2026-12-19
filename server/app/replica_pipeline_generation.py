@@ -107,24 +107,6 @@ def deliverable_count(conn: BusinessConnection, row: BusinessRow) -> int:
     return int(counted["n"])
 
 
-def has_review_required_result(conn: BusinessConnection, row: BusinessRow) -> bool:
-    """成片可用不等于核对通过；仅提示，不改变交付、报价和重生成资格。"""
-    batch_ids = _batch_ids(row)
-    if not batch_ids:
-        return False
-    found = conn.execute(
-        f"""
-        SELECT 1 {_OWNED_TASKS_SQL}
-            AND t.batch_id = ANY(%s)
-            AND {_DELIVERABLE_SQL}
-            AND t.quality_status = 'REPLICA_REVIEW_REQUIRED'
-        LIMIT 1
-        """,
-        (row["project_id"], row["owner_user_id"], batch_ids),
-    ).fetchone()
-    return found is not None
-
-
 def _expected_quantity(row: BusinessRow) -> int:
     snapshot = row["quote_snapshot"] if isinstance(row["quote_snapshot"], dict) else {}
     quantity = snapshot.get("quantity")

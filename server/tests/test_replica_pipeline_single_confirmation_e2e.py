@@ -1015,7 +1015,8 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
         assert task_row[1:4] == ("SUCCEEDED", "DIRECT", "metaso")
         # 本地夹具没有原音复核能力，自动出片不得冒充核对通过，也不能自动再生成。
         assert task_row[5] == "REPLICA_REVIEW_REQUIRED"
-        assert detail["reviewRequired"] is True
+        # 自动核对的结论只留在库里，不再随状态接口下发给客户界面。
+        assert "reviewRequired" not in detail
         snapshot = json.loads(task_row[6])
         assert snapshot["template_version"] == "h3.replica.final.v8"
         assert snapshot["context_ir_enabled"] is False

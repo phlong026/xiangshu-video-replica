@@ -124,7 +124,7 @@ describe("VideoResultStage", () => {
     ["REPLICA_PRONUNCIATION_UNVERIFIED", "普通话发音核对证据不足，请试听原声"],
     ["REPLICA_REVIEW_UNAVAILABLE", "自动核对暂不可用，请人工检查"],
     ["REPLICA_REVIEW_INCOMPLETE", "自动核对未完成，请人工检查"],
-  ])("复刻核对 %s 提醒人工检查但保留成片操作", (code, message) => {
+  ])("复刻核对 %s 不在成片上提示复核，成片操作照常", (code, message) => {
     const result = task({
       quality_status: "REPLICA_REVIEW_REQUIRED",
       quality_issue_codes: [code],
@@ -134,8 +134,9 @@ describe("VideoResultStage", () => {
       batch: batch({ quantity: 1, tasks: [result] }),
       previewUrls: { "task-ok": "https://preview.example/result.mp4" },
     });
-    expect(screen.getByText("成片需复核")).toBeInTheDocument();
-    expect(screen.getByText(message)).toBeInTheDocument();
+    // 自动核对的结论不对客户展示：成片已经交付，再提示复核只会让人以为没做完。
+    expect(screen.queryByText("成片需复核")).not.toBeInTheDocument();
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
     expect(screen.getByLabelText("结果预览 task-ok")).toBeInTheDocument();
     expect(screen.getByText("已完成")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "下载 MP4" }));
@@ -144,14 +145,14 @@ describe("VideoResultStage", () => {
     expect(props.onRegenerate).not.toHaveBeenCalled();
   });
 
-  it("通过复刻核对只显示核对结果，不承诺逐帧一致", () => {
+  it("通过复刻核对也不展示核对结论", () => {
     renderStage({
       batch: batch({
         quantity: 1,
         tasks: [task({ quality_status: "REPLICA_REVIEW_PASSED" })],
       }),
     });
-    expect(screen.getByText("复刻核对通过")).toBeInTheDocument();
+    expect(screen.queryByText("复刻核对通过")).not.toBeInTheDocument();
     expect(screen.queryByText("成片需复核")).not.toBeInTheDocument();
   });
 

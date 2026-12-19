@@ -10332,8 +10332,6 @@ export interface ReplicaPipelineStatus {
   firstFrameAssetId?: string;
   batchId?: string;
   deliverableCount?: number;
-  /** 仅反映成片需复核，不改变交付和计费状态。 */
-  reviewRequired?: boolean;
   quantity?: number;
   canRegenerate?: boolean;
   reviewState?: string;

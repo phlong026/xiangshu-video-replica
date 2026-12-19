@@ -16,7 +16,6 @@ import {
   isResultUrlExpired,
   RESULT_URL_EXPIRED_MESSAGE,
 } from "../api";
-import { ReplicaReviewNotice } from "../ReplicaReviewNotice";
 import { VideoPreview } from "../VideoPreview";
 import { currentBatchResult } from "./taskResults";
 import { Button, Hint, Icon } from "./ui";
@@ -162,7 +161,6 @@ function BatchResultPreview({
           </div>
         </div>
       )}
-      {task && <ReplicaReviewNotice task={task} />}
       <div className="creation-result-actions">
         <Button
           disabled={!task || downloading}

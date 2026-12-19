@@ -8,7 +8,6 @@ import {
   type GenerationTaskSummary,
   type VideoDownloadResult,
 } from "./api";
-import { ReplicaReviewNotice } from "./ReplicaReviewNotice";
 import { formatTaskStatus } from "./taskStatusLabels";
 import { VideoPreview } from "./VideoPreview";
 
@@ -288,8 +287,6 @@ export function VideoResultStage({
           onOpenDownloadFolder?.(activeTask, downloadId)
         }
       />
-
-      {hasPreviewSource ? <ReplicaReviewNotice task={activeTask} /> : null}
 
       <div className="video-stage-result-grid">
         <div className="video-stage-player">

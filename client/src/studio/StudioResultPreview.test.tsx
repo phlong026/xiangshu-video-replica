@@ -36,7 +36,7 @@ describe("StudioResultPreview 媒体播放失败恢复", () => {
     api.archived.mockResolvedValue("https://cdn.example/first.mp4");
   });
 
-  it("切换批次时不把旧片的口音复核结论贴到新片", async () => {
+  it("切换批次时不把旧片的预览贴到新片", async () => {
     api.batch.mockResolvedValueOnce({
       tasks: [
         {
@@ -51,14 +51,14 @@ describe("StudioResultPreview 媒体播放失败恢复", () => {
     const view = render(
       <StudioResultPreview batchId="old" onOpenTasks={vi.fn()} />,
     );
-    expect(await screen.findByText(/疑似有地方口音/)).toBeVisible();
     expect(await screen.findByLabelText("成片预览")).toBeVisible();
+    // 自动核对的结论（比如口音提醒）不在成片预览上展示。
+    expect(screen.queryByText(/疑似有地方口音/)).not.toBeInTheDocument();
     api.batch.mockRejectedValueOnce(new Error("unavailable"));
     view.rerender(<StudioResultPreview batchId="new" onOpenTasks={vi.fn()} />);
     expect(
       await screen.findByRole("button", { name: "重新获取" }),
     ).toBeVisible();
-    expect(screen.queryByText(/疑似有地方口音/)).not.toBeInTheDocument();
     expect(screen.queryByLabelText("成片预览")).not.toBeInTheDocument();
   });
 

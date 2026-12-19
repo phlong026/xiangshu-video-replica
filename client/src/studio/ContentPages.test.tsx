@@ -5765,6 +5765,22 @@ describe("全自动复刻入口（M8 v1）", () => {
       expect(fetchReplicaPipeline).toHaveBeenCalledTimes(1);
     });
 
+    it("成片已交付时只提示查看与下载，状态带着复核标记也不提示复核", async () => {
+      // 旧版状态接口会带 reviewRequired；自动核对的结论不对客户展示。
+      const legacyDelivered = {
+        id: "pipe",
+        status: "DELIVERED",
+        reviewRequired: true,
+      };
+      fetchReplicaPipeline.mockResolvedValue(legacyDelivered);
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(
+        screen.getByText(/成片已生成，可在任务中心查看与下载/),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/需人工复核/)).not.toBeInTheDocument();
+    });
+
     it("无可访问的原项目时不提供空白项目入口", async () => {
       fetchReplicaPipeline.mockResolvedValue({
         id: "pipe",
