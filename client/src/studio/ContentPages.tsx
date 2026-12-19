@@ -1,5 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { ReactNode, RefObject } from "react";
+import type { ReactNode, RefObject, SyntheticEvent } from "react";
 import {
   useCallback,
   useEffect,
@@ -3561,6 +3561,9 @@ const TRAINING_TABS: Array<{ id: string; label: string }> = [
   { id: "doc", label: "文档" },
 ];
 const TRAINING_PAGE_SIZE = 24;
+// 每次打开弹层允许的自动续播次数。直链 2 小时而最长课 89 分钟，正常用不到上限；
+// 封顶是为了坏文件（播几秒就确定性出错）不会「出错→续播→重播→再出错」无限续签。
+const MAX_AUTO_RESUME_PER_OPEN = 3;
 // 骨架屏占位卡数量：静态键名数组，避免数组索引 key（biome noArrayIndexKey）。
 const SKELETON_KEYS = ["s1", "s2", "s3", "s4", "s5", "s6"];
 function formatMaterialSizeBytes(bytes: number): string {
@@ -3590,14 +3593,22 @@ export function MaterialsPage() {
   const [tagFacet, setTagFacet] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  // 预览地址按需签发（30 分钟防盗链直链），会话内已签的复用；弹层内取链，
-  // 直链过期由媒体 error 事件触发重签一次（§5.2）。
+  // 预览地址按需签发（短时效防盗链直链，有效期由服务端统一定义），会话内已签
+  // 的复用；弹层内取链，直链过期由媒体 error 事件触发重签并从断点续播。
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState("");
   // 弹层媒体加载失败的记录：只有失败的弹层才显示「重试」，正常卡不暴露
   // 「重新加载」这类实现细节词汇（MATERIAL-UX P0，2026-11-15）。
   const [failedIds, setFailedIds] = useState<string[]>([]);
   const renewedMedia = useRef(new Set<string>());
+  // 播放中途断流（直链过期）的续播位置：播到一半才出现的 error 记下位置，
+  // 重签后回到原位继续。长课配上久开不关的桌面端，同一条会多次过期。
+  const lastPlaybackPosition = useRef(0);
+  const resumePlayback = useRef<{ id: string; seconds: number } | null>(null);
+  // 已做续播定位、但播放位置尚未越过续播点：这期间再出错不算过期，否则坏文件
+  // 会在新地址上「出错→续签→定位→再出错」无上限循环。
+  const resumeAttempted = useRef<{ id: string; seconds: number } | null>(null);
+  const autoResumeCount = useRef(0);
   const [previewItem, setPreviewItem] =
     useState<TrainingMaterialPublicItem | null>(null);
   // 卡片封面直链：列表加载后按当前页批量签发（服务端单批 ≤100），会话内
@@ -3669,16 +3680,71 @@ export function MaterialsPage() {
     }
   }
 
-  // 媒体加载/播放失败多半是直链过期：清缓存重签一次（有界，不做循环重试）。
-  async function resignOnMediaError(item: TrainingMaterialPublicItem) {
-    if (busyId === item.id || failedIds.includes(item.id)) return;
-    if (renewedMedia.current.has(item.id)) {
-      setFailedIds((current) => [...current, item.id]);
-      return;
+  // 媒体 error 分两种来由，都必须有界。从未播起来的失败多半是地址不可用：
+  // 重签一次，再失败就交给人（显示「重试」）。播到一半才断的是直链过期：记下
+  // 播放位置，重签后回到原位续播；每次打开弹层的自动续播次数有上限，用完后
+  // 同样走有界分支。
+  async function resignOnMediaError(
+    item: TrainingMaterialPublicItem,
+    position = 0,
+  ) {
+    if (busyId === item.id) return;
+    if (position > 0 && autoResumeCount.current < MAX_AUTO_RESUME_PER_OPEN) {
+      autoResumeCount.current += 1;
+      resumePlayback.current = { id: item.id, seconds: position };
+      renewedMedia.current.delete(item.id);
+      setFailedIds((current) => current.filter((id) => id !== item.id));
+    } else {
+      if (failedIds.includes(item.id)) return;
+      if (renewedMedia.current.has(item.id)) {
+        setFailedIds((current) => [...current, item.id]);
+        return;
+      }
+      renewedMedia.current.add(item.id);
     }
-    renewedMedia.current.add(item.id);
     const url = await ensurePreviewUrl(item, true);
     if (!url) setFailedIds((current) => [...current, item.id]);
+  }
+
+  function trackPlaybackPosition(event: SyntheticEvent<HTMLMediaElement>) {
+    const element = event.currentTarget;
+    const attempt = resumeAttempted.current;
+    // 续播定位一完成浏览器就会派发一次 timeupdate（位置停在续播点、尚未向前
+    // 播），这不算真实播放进度。要等播放位置真的越过续播点，下一次过期才允许
+    // 再次续播。
+    if (attempt && element.currentTime <= attempt.seconds + 0.5) return;
+    resumeAttempted.current = null;
+    lastPlaybackPosition.current = element.currentTime;
+  }
+
+  function handlePreviewMediaError(
+    event: SyntheticEvent<HTMLMediaElement>,
+    item: TrainingMaterialPublicItem,
+  ) {
+    const element = event.currentTarget;
+    const relinkPending = resumeAttempted.current?.id === item.id;
+    // 位置为 0 有两种来由：浏览器报错后把它归零了（回退到播放期间记录的
+    // 位置），或用户正把进度条拖回开头（目标位置就是 0，照此续播）。
+    const position = relinkPending
+      ? 0
+      : element.currentTime ||
+        (element.seeking ? 0 : lastPlaybackPosition.current);
+    // 只消费一次：此后若没有真实播放进度，再出错就回到有界分支。
+    lastPlaybackPosition.current = 0;
+    void resignOnMediaError(item, position);
+  }
+
+  function resumeAfterRelink(
+    event: SyntheticEvent<HTMLMediaElement>,
+    item: TrainingMaterialPublicItem,
+  ) {
+    const pending = resumePlayback.current;
+    // 新的一次加载：上一轮的续播定位不再有效，哪怕这一轮从头播放。
+    resumeAttempted.current = null;
+    if (!pending || pending.id !== item.id) return;
+    resumePlayback.current = null;
+    resumeAttempted.current = { id: item.id, seconds: pending.seconds };
+    event.currentTarget.currentTime = pending.seconds;
   }
 
   async function retryPreview(item: TrainingMaterialPublicItem) {
@@ -3687,9 +3753,15 @@ export function MaterialsPage() {
     if (!url) return;
     renewedMedia.current.delete(item.id);
     setFailedIds((current) => current.filter((id) => id !== item.id));
+    autoResumeCount.current = 0;
   }
 
   async function openPreview(item: TrainingMaterialPublicItem) {
+    // 每次打开从头播放：不沿用上一轮播到一半或等待续播的位置。
+    lastPlaybackPosition.current = 0;
+    resumePlayback.current = null;
+    resumeAttempted.current = null;
+    autoResumeCount.current = 0;
     if (isOfficeDoc(item)) {
       setPreviewItem(item);
       return;
@@ -3998,7 +4070,13 @@ export function MaterialsPage() {
                     controls
                     controlsList="nodownload"
                     src={previewUrl}
-                    onError={() => void resignOnMediaError(previewItem)}
+                    onError={(event) =>
+                      handlePreviewMediaError(event, previewItem)
+                    }
+                    onLoadedMetadata={(event) =>
+                      resumeAfterRelink(event, previewItem)
+                    }
+                    onTimeUpdate={trackPlaybackPosition}
                   />
                 ) : previewItem.kind === "audio" ? (
                   // biome-ignore lint/a11y/useMediaCaption: 平台培训音频不提供字幕轨。
@@ -4007,7 +4085,13 @@ export function MaterialsPage() {
                     controls
                     controlsList="nodownload"
                     src={previewUrl}
-                    onError={() => void resignOnMediaError(previewItem)}
+                    onError={(event) =>
+                      handlePreviewMediaError(event, previewItem)
+                    }
+                    onLoadedMetadata={(event) =>
+                      resumeAfterRelink(event, previewItem)
+                    }
+                    onTimeUpdate={trackPlaybackPosition}
                   />
                 ) : previewItem.kind === "image" ? (
                   <img
