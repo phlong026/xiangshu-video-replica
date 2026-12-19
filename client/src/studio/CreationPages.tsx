@@ -86,6 +86,7 @@ import {
 } from "./live";
 import {
   type FinalReplicaSnapshot,
+  isOpeningFrame,
   PromptEditor,
   ReplicaFinalPromptControls,
   type ReplicaPreflightCheck,
@@ -4226,8 +4227,7 @@ function ReplicaFirstFrameSection({
   const sourceFrameSelectionId = sourceFrameSelection?.id ?? "";
   const timestamp = sourceFrameTimestamp(sourceFrameSelection);
   // 手动选择的后段帧仍使用开场衔接，不能套用第一镜头的人物描述。
-  const isOpening =
-    timestamp !== undefined && timestamp >= 0 && timestamp <= 0.25;
+  const isOpening = isOpeningFrame(timestamp);
   const openingVersionId =
     savedOpening &&
     isOpening &&

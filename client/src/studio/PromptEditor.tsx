@@ -104,6 +104,26 @@ export function replicaInputKey(input: {
 export const DEFAULT_OPENING_ACTION =
   "人物从所选画面中的姿态自然起步，镜头沿用原片的运动方向与节奏，平滑衔接到之后的动作，不出现跳变或瞬移。";
 
+/**
+ * 开场容差（秒），必须与服务端 `app/h3_prompts.py` 的同名常量一致：首帧取自开场
+ * 这段时间内时，成片直接把它当作 0.00 秒的画面，不需要开场衔接。
+ */
+export const OPENING_FRAME_TOLERANCE_SECONDS = 1;
+
+/**
+ * 首帧是否取自开场；时间戳未知或为负（历史选帧没有记录）不算。
+ * 写成类型谓词：调用方据此继续使用时间戳时不必再判空。
+ */
+export function isOpeningFrame(
+  timestamp: number | undefined,
+): timestamp is number {
+  return (
+    timestamp !== undefined &&
+    timestamp >= 0 &&
+    timestamp <= OPENING_FRAME_TOLERANCE_SECONDS
+  );
+}
+
 /** Shared final step for all replica entry points; compilation is always explicit. */
 export function ReplicaFinalPromptControls({
   input,
@@ -182,13 +202,10 @@ export function ReplicaFinalPromptControls({
     compressionConflictKey === key || sourceDuration > input.duration + 0.25;
   const extendsEnding =
     sourceDuration > 0 && sourceDuration < input.duration - 0.25;
-  // 服务端把「未知时间戳」(-1) 与「中段帧」(>0.25) 一起判为必须填开场衔接。草稿里的
+  // 服务端把「未知时间戳」(-1) 与「后段帧」(超过开场容差) 一起判为必须填开场衔接。草稿里的
   // 时间戳没有恢复路径，未知是常态；把未知当成 0（视频开头）会在该必填时藏起输入框。
   const requiresOpeningAction =
-    alignmentConflictKey === key ||
-    sourceFrameTimestamp === undefined ||
-    sourceFrameTimestamp < 0 ||
-    sourceFrameTimestamp > 0.25;
+    alignmentConflictKey === key || !isOpeningFrame(sourceFrameTimestamp);
   // 后段画面给默认开场衔接：用户不写也能合成，写了就按用户版本走。
   const defaultOpeningAction = requiresOpeningAction
     ? DEFAULT_OPENING_ACTION

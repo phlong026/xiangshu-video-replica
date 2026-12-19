@@ -387,12 +387,8 @@ def _picture_people(content: bytes) -> int:
         return sum(pixels.getpixel((40 + index * 80, 263))[0] > 190 for index in range(4))
 
 
-@pytest.mark.parametrize("fps", [7, 24, 30])
-def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
-    tmp_path: Path, fps: int
-) -> None:
-    from app.source_frames import REPLICA_OPENING_TIMESTAMPS, FFmpegSourceFrameExtractor
-
+def _write_opening_clip(tmp_path: Path, fps: int) -> Path:
+    """1 秒的测试片：0.26 秒之前纯红，之后整幅变蓝，用来区分开场与靠后的画面。"""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("本地抽帧验收需要 ffmpeg")
@@ -415,6 +411,16 @@ def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
         check=True,
         timeout=15,
     )
+    return clip
+
+
+@pytest.mark.parametrize("fps", [7, 24, 30])
+def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
+    tmp_path: Path, fps: int
+) -> None:
+    from app.source_frames import REPLICA_OPENING_TIMESTAMPS, FFmpegSourceFrameExtractor
+
+    clip = _write_opening_clip(tmp_path, fps)
     frames = FFmpegSourceFrameExtractor().extract(
         clip.read_bytes(), filename=clip.name, timestamps_seconds=REPLICA_OPENING_TIMESTAMPS
     )
@@ -429,6 +435,29 @@ def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
         with Image.open(io.BytesIO(frame.image)) as image:
             red, _, blue = image.convert("RGB").getpixel((10, 10))
             assert red > blue
+
+
+@pytest.mark.parametrize("fps", [7, 24, 30])
+def test_later_opening_frames_keep_decoded_time_within_one_second(tmp_path: Path, fps: int) -> None:
+    """补抽的 0.3–0.9 秒画面：解码时间落在这段里，取到的确实是 0.26 秒之后变蓝的画面。"""
+    from app.source_frames import REPLICA_OPENING_FALLBACK_TIMESTAMPS, FFmpegSourceFrameExtractor
+
+    clip = _write_opening_clip(tmp_path, fps)
+    frames = FFmpegSourceFrameExtractor().extract(
+        clip.read_bytes(),
+        filename=clip.name,
+        timestamps_seconds=REPLICA_OPENING_FALLBACK_TIMESTAMPS,
+    )
+    times = [frame.timestamp_seconds for frame in frames]
+    assert 2 <= len(times) <= 5
+    assert times == sorted(set(times))
+    assert all(0.25 < t <= 0.91 for t in times)
+    for frame in frames:
+        t = frame.timestamp_seconds
+        assert abs(t - round(t * fps) / fps) < 0.000001
+        with Image.open(io.BytesIO(frame.image)) as image:
+            red, _, blue = image.convert("RGB").getpixel((10, 10))
+            assert blue > red
 
 
 def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int, picture: bytes) -> bytes:

@@ -15,6 +15,7 @@ import type {
 import {
   DEFAULT_OPENING_ACTION,
   type FinalReplicaSnapshot,
+  isOpeningFrame,
   PromptEditor,
   ReplicaFinalPromptControls,
   replicaInputKey,
@@ -765,7 +766,7 @@ describe("最终提示词后置", () => {
     expect(screen.getByLabelText("开场衔接")).toBeInTheDocument();
   });
 
-  // 服务端把「未知时间戳」(-1) 与「中段帧」(>0.25) 一起判为必须填开场衔接。前端曾把
+  // 服务端把「未知时间戳」(-1) 与「后段帧」(超过开场容差) 一起判为必须填开场衔接。前端曾把
   // 未知当成 0（视频开头），于是该必填时输入框折叠进高级设置，用户点合成必然撞 409
   // 却看不到修正入口。草稿里的时间戳没有恢复路径，未知是常态而非边缘情况。
   it("时间戳未知时按服务端口径要求开场衔接，不折叠进高级设置", () => {
@@ -804,6 +805,28 @@ describe("最终提示词后置", () => {
 
     view.rerender(<FinalHarness sourceFrameTimestamp={0} />);
     expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
+  });
+
+  // 开场容差放宽到 1 秒，与服务端一致：0.5 秒的画面仍算开场，不要求开场衔接。
+  it("开场 1 秒内的画面不要求开场衔接", () => {
+    const view = render(<FinalHarness sourceFrameTimestamp={0.5} />);
+    expect(screen.getByLabelText("开场衔接（可选）")).toHaveValue("");
+
+    view.rerender(<FinalHarness sourceFrameTimestamp={1.2} />);
+    expect(screen.getByLabelText("开场衔接")).toHaveValue(
+      DEFAULT_OPENING_ACTION,
+    );
+  });
+
+  it.each([
+    [0, true],
+    [0.5, true],
+    [1, true],
+    [1.2, false],
+    [-1, false],
+    [undefined, false],
+  ])("开场帧判定：%s 秒 → %s", (timestamp, expected) => {
+    expect(isOpeningFrame(timestamp)).toBe(expected);
   });
 
   it("执行前逐项显示缺失原因，并在补齐前不调用服务端", () => {

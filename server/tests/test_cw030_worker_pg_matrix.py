@@ -2803,10 +2803,11 @@ def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state
     _seed_source_frame_asset(pg_state)
     original = {"start_time": 0, "end_time": 3, "subject": "讲解者", "person_count": 2}
     saved = {**original, "subject": "最右侧穿蓝衣的讲解者"}
+    # 开场容差 1 秒：0.5 秒的源画面可以直接用，1.5 秒的仍要对齐。
     selection = {
         "source_frame_candidates_version_id": "frames",
         "source_frame_asset_id": "source-asset",
-        "timestamp_seconds": 0.1,
+        "timestamp_seconds": 0.5,
     }
 
     def version(kind, version_id, payload, number=1):
@@ -2821,7 +2822,7 @@ def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state
     version("analysis", "analysis-1", analysis)
     version("shot_card", "card-1", {"source_analysis_version_id": "analysis-1", "shots": [saved]})
     version("source_frame_candidates", "frames", {})
-    version("source_frame_selection", "late", {**selection, "timestamp_seconds": 0.5})
+    version("source_frame_selection", "late", {**selection, "timestamp_seconds": 1.5})
     monkeypatch.setattr(
         "app.first_frames.resolve_first_frame_character_inputs",
         lambda *a, **kw: FirstFrameCharacterInputs("char-v1", {}, [], "张工", ["proj-1"]),

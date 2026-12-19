@@ -983,6 +983,37 @@ def test_sitting_frame_requires_and_uses_human_opening_plan(source_time: float) 
     assert dialogue(text) == "今天介绍[庭院]"
 
 
+@pytest.mark.parametrize(
+    ("source_frame_time", "requires_plan"),
+    [(0, False), (0.25, False), (0.5, False), (1, False), (1.01, True), (7, True), (-1, True)],
+)
+def test_opening_frame_within_one_second_needs_no_human_plan(
+    source_frame_time: float, requires_plan: bool
+) -> None:
+    """开场 1 秒内的首帧直接当作 0.00 秒的画面；再往后仍要人工写开场衔接。"""
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text, opening_frame_requires_alignment
+
+    assert opening_frame_requires_alignment(source_frame_time) is requires_plan
+    compile_kwargs = dict(
+        shot_payload={"shots": [{"start_time": 0, "end_time": 4, "action": "讲解并抬手"}]},
+        script_text="今天介绍乡墅。",
+        duration=4,
+        source_duration=4,
+        timeline_policy="preserve",
+        source_frame_time=source_frame_time,
+    )
+    if requires_plan:
+        with pytest.raises(HTTPException) as blocked:
+            compile_replica_final_text(**compile_kwargs)
+        assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+        return
+    text = compile_replica_final_text(**compile_kwargs)
+    # 时间轴不变：首帧仍声明为 0.00 秒，切镜与口播时间照原片。
+    assert "at 0.00 seconds into the target video" in text
+
+
 def test_optimizer_protects_plain_dialogue_and_explicit_silence() -> None:
     import json
 

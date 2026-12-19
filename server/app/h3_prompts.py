@@ -367,8 +367,15 @@ def _motion_timestamp(seconds: float) -> str:
     return f"{minutes:02d}:{whole_seconds:02d}.{milliseconds:03d}"
 
 
+# 开场容差：首帧取自开场这段时间内时，成片直接把它当作 0.00 秒的画面，不需要人工
+# 写开场衔接方案。原值 0.25 秒——开头镜头晃动或人物稍晚入镜时，这一段常常没有可用
+# 的画面，任务在付费前就停下。放宽到 1 秒：开头画面最多比原片晚 1 秒，切镜与口播
+# 时间不受影响；再往后仍按原规则要求人工衔接。
+OPENING_FRAME_TOLERANCE_SECONDS = 1.0
+
+
 def opening_frame_requires_alignment(source_frame_time: float) -> bool:
-    return not 0 <= source_frame_time <= 0.25
+    return not 0 <= source_frame_time <= OPENING_FRAME_TOLERANCE_SECONDS
 
 
 # 台词是逐字数据，不是口音指令。只检查生成控制区，不能因文案谈论方言或

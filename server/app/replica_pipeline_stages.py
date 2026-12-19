@@ -39,11 +39,12 @@ from app.generation import (
     create_script_version,
     shot_timeline_duration,
 )
-from app.h3_prompts import opening_frame_requires_alignment
+from app.h3_prompts import OPENING_FRAME_TOLERANCE_SECONDS, opening_frame_requires_alignment
 from app.image_tasks import enqueue_first_frame_task
 from app.project_character_selection import choose_project_character_version
 from app.replica_pipeline_authorization import has_total_authorization, load_total_authorization
 from app.source_frames import (
+    REPLICA_OPENING_FALLBACK_TIMESTAMPS,
     REPLICA_OPENING_TIMESTAMPS,
     confirm_source_frame,
     enqueue_source_frame_task,
@@ -771,7 +772,7 @@ def _first_frame_source_frames(
     detail: dict[str, object],
     first_frame: dict[str, object],
 ) -> StageResult:
-    """只在已确认的第一段分镜内选取可衔接的开场帧。"""
+    """只在已确认的第一段分镜内选取可衔接的开场帧；开场 0.25 秒内没有可用画面时往后补抽一次。"""
 
     actor = _pipeline_actor(conn, lease.owner_user_id)
     source_asset_id = detail.get("sourceAssetId")
@@ -793,7 +794,13 @@ def _first_frame_source_frames(
         first_frame["sourceFrameTaskId"] = str(task["id"])
         _save_stage_detail(conn, lease.id, detail)
         return WAITING
-    observed = _sub_task_status(conn, "source_frame_tasks", task_id)
+    # 补抽过一次之后以补抽任务为准：它产出新的候选版本，确认选帧只认最新那一版。
+    fallback_task_id = first_frame.get("sourceFrameFallbackTaskId")
+    observed = _sub_task_status(
+        conn,
+        "source_frame_tasks",
+        fallback_task_id if isinstance(fallback_task_id, str) else task_id,
+    )
     if observed is None:
         return _failed("SOURCE_FRAME_TASK_MISSING", "源帧任务不存在。")
     status, task = observed
@@ -874,6 +881,28 @@ def _first_frame_source_frames(
             ):
                 continue
             valid.append(candidate)
+    if not valid and not source_only and not isinstance(fallback_task_id, str):
+        # 开场 0.25 秒内没有清晰且有人的画面（常见于开头镜头晃动、人物稍晚入镜）：
+        # 往后到 0.9 秒补抽一次再判。第一镜头本身不足 0.25 秒时没有可补抽的区间。
+        if (
+            isinstance(end, int | float)
+            and not isinstance(end, bool)
+            and end > REPLICA_OPENING_TIMESTAMPS[-1]
+        ):
+            task = enqueue_source_frame_task(
+                conn,
+                actor=actor,
+                project_id=lease.project_id,
+                asset_id=source_asset_id,
+                timestamps_seconds=REPLICA_OPENING_FALLBACK_TIMESTAMPS,
+                # 与首次抽取分开记键：崩溃后重放找回同一次补抽，阶段级重试换新键重抽。
+                idempotency_key=rp.stage_operation_key(
+                    lease.id, f"{rp.STAGE_FIRST_FRAME}:source:fallback", lease.stage_retry_no
+                ),
+            )
+            first_frame["sourceFrameFallbackTaskId"] = str(task["id"])
+            _save_stage_detail(conn, lease.id, detail)
+            return WAITING
     if not valid:
         if source_only:
             return _failed(
@@ -882,7 +911,8 @@ def _first_frame_source_frames(
             )
         return _failed(
             "FIRST_FRAME_ALIGNMENT_REQUIRED",
-            "开场 0.25 秒内没有画面清晰且有人的源画面，请在原项目重选。",
+            f"开场 {OPENING_FRAME_TOLERANCE_SECONDS:g} 秒内没有画面清晰且有人的源画面，"
+            "请在原项目重选。",
         )
     selected = (
         min(valid, key=lambda candidate: candidate["timestamp_seconds"])
@@ -1662,7 +1692,8 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
             detail_expr = (
                 f"jsonb_set({inner}, '{{firstFrame}}', "
                 "(COALESCE(stage_detail, '{}'::jsonb) #> '{firstFrame}') "
-                "- 'candidateTaskId' - 'sourceFrameTaskId' - 'review', true)"
+                "- 'candidateTaskId' - 'sourceFrameTaskId' - 'sourceFrameFallbackTaskId' "
+                "- 'review', true)"
             )
         for column in clear_columns:
             sets.append(f"{column} = NULL")

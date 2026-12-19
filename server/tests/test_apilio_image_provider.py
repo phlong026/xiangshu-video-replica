@@ -912,7 +912,10 @@ def test_automatic_first_frame_uses_the_confirmed_storyboard(monkeypatch):
     [
         (0, 0, None, "FIRST_FRAME_NO_OPENING_PERSON", None),
         (None, 0, None, "FIRST_FRAME_OPENING_UNVERIFIED", None),
-        (1, 0.5, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
+        # 开场容差 1 秒：0.5 秒的画面可以直接用，超过 1 秒的仍然排除。
+        (1, 0.5, 1, "", 1),
+        (1, 1.2, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
+        # 开场这一帧没有人：先补抽一次，补抽到的画面同样没有人时才停下。
         (1, 0, 0, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
         (1, 0.25, 1, "", 1),
         # 分镜统计整段镜头的人数；开场这一帧有人且清晰即可，人数以画面实测为准。
@@ -927,19 +930,25 @@ def test_replica_opening_preflight_runs_before_first_frame_charge(
 
     from app import replica_pipeline_stages as stages
 
+    def candidate(frame_timestamp: float) -> dict[str, object]:
+        return {
+            "asset_id": "source-image",
+            "timestamp_seconds": frame_timestamp,
+            "semantic_assessment": {
+                "person_count": detected_count,
+                "motion_blur_detected": False,
+            },
+        }
+
     versions = {
         "source-frames": {
             "semantic_quality_status": "VERIFIED",
-            "candidates": [
-                {
-                    "asset_id": "source-image",
-                    "timestamp_seconds": timestamp,
-                    "semantic_assessment": {
-                        "person_count": detected_count,
-                        "motion_blur_detected": False,
-                    },
-                }
-            ],
+            "candidates": [candidate(timestamp)],
+        },
+        # 补抽到的画面与开场那一帧评估相同，只是晚 0.3 秒。
+        "later-frames": {
+            "semantic_quality_status": "VERIFIED",
+            "candidates": [candidate(timestamp + 0.3)],
         },
         "shots": {
             "shots": [
@@ -955,6 +964,7 @@ def test_replica_opening_preflight_runs_before_first_frame_charge(
     if opening_count == 0:
         versions["shots"]["shots"].append({"start_time": 4, "end_time": 5, "person_count": 1})
     enqueue = Mock(return_value=stages.WAITING)
+    monkeypatch.setattr(stages, "enqueue_source_frame_task", Mock(return_value={"id": "later"}))
     monkeypatch.setattr(stages, "_pipeline_actor", Mock())
     monkeypatch.setattr(
         stages,
@@ -965,14 +975,32 @@ def test_replica_opening_preflight_runs_before_first_frame_charge(
     monkeypatch.setattr(stages, "confirm_source_frame", Mock(return_value={"id": "selected"}))
     monkeypatch.setattr(stages, "_save_stage_detail", Mock())
     monkeypatch.setattr(stages, "_first_frame_candidates", enqueue)
-    first_frame = {"sourceFrameTaskId": "extract"}
-    result = stages._first_frame_source_frames(
-        object(),
-        SimpleNamespace(id="pipeline", owner_user_id="owner", project_id="project"),
-        {},
-        {"sourceAssetId": "input-video", "shotCardVersionId": "shots"},
-        first_frame,
+    lease = SimpleNamespace(
+        id="pipeline", owner_user_id="owner", project_id="project", stage_retry_no=0
     )
+    first_frame = {"sourceFrameTaskId": "extract"}
+
+    def run() -> stages.StageResult:
+        return stages._first_frame_source_frames(
+            object(),
+            lease,
+            {},
+            {"sourceAssetId": "input-video", "shotCardVersionId": "shots"},
+            first_frame,
+        )
+
+    result = run()
+    if "sourceFrameFallbackTaskId" in first_frame:
+        # 开场 0.25 秒内没有可用画面：先免费补抽一次，再看补抽的结果。
+        assert result.kind == "waiting"
+        assert error == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+        monkeypatch.setattr(
+            stages,
+            "_sub_task_status",
+            Mock(return_value=("SUCCEEDED", {"result_version_id": "later-frames"})),
+        )
+        result = run()
+
     assert result.failure_code == error
     if error:
         enqueue.assert_not_called()
