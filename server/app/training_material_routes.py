@@ -5,7 +5,7 @@
 本表，仍由 ``materials``/``media`` 域承载。
 
 2026-12-03 存储改造：培训素材以平台现有 COS 为唯一车道。新上传保存完整
-``cos://bucket/key``，客户与管理端按已持久化 URI 签发 30 分钟下载链接。
+``cos://bucket/key``，客户与管理端按已持久化 URI 签发 2 小时预览链接。
 没有 COS URI 的旧行不会进入列表、取链或管理写操作。
 
 两组端点、同一张表（与公告同构的「admin 管理 + 客户只读」范式）：
@@ -19,7 +19,7 @@
   只保留 ``purpose=preview``（下载功能已对客户下线，2026-12-11 拍板：
   素材仅在线预览，卡片底部预览/下载按钮行与预览弹窗「下载文件」入口一并移除，
   预览统一通过点击封面打开）；``POST /cover-urls`` 为带封面的素材批量签发
-  30 分钟封面直链，供列表页直接渲染封面图。
+  短时效封面直链，供列表页直接渲染封面图。
 
 视频上传时由服务端 ffmpeg 抽帧生成封面（``training-materials/{id}/cover.jpg``），
 图片素材复用原文件做封面；生成失败降级为无封面（``has_cover=false``），前端
@@ -168,7 +168,10 @@ TRAINING_UPLOADS: dict[tuple[str, str], tuple[str, str]] = {
     (".ppt", "application/vnd.ms-powerpoint"): ("doc", ".ppt"),
 }
 TRAINING_MATERIAL_MAX_BYTES = 2 * 1024 * 1024 * 1024
-DOWNLOAD_URL_TTL_SECONDS = 30 * 60
+# 预览直链有效期须覆盖最长一节课（现库最长 89 分钟）并留余量，否则长课看到一半
+# 直链过期、播放中断。直链「持有即访问」，有效期越长被转发的窗口越大，所以不取
+# 更长。
+DOWNLOAD_URL_TTL_SECONDS = 2 * 60 * 60
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 COS_PROVIDER_NAME = "cos"
 
@@ -505,12 +508,12 @@ def create_training_material_download_url(
     actor: AuthenticatedUser,
     purpose: str = "preview",
 ) -> dict[str, object]:
-    """签发短时效防盗链直链（30 分钟）；仅保留预览用途。
+    """签发 2 小时防盗链直链；仅保留预览用途。
 
     下载功能已对客户下线（2026-12-11 拍板）：``purpose=download`` 显式拒绝，
     旧版桌面端点「下载」会得到明确的业务错误而非静默失败；``download_count``
     停止递增，字段保留仅供管理端查看历史。直链为「持有即访问」的公开 URL——
-    过期自动失效；界面在媒体 error 时重签一次（方案 §5.2）。签发需登录会话。
+    过期自动失效；界面在媒体 error 时重签并从断点续播。签发需登录会话。
     """
     del conn, actor  # 鉴权由依赖完成
     if purpose != "preview":
@@ -543,7 +546,7 @@ class TrainingMaterialCoverUrlsRequest(BaseModel):
 
 
 def _cover_url_rows(material_ids: list[str], visible_only: bool) -> dict[str, str]:
-    """对带封面的素材批量签发 30 分钟直链；缺失/无封面的 id 静默跳过。
+    """对带封面的素材批量签发短时效直链（有效期同预览直链）；缺失/无封面的 id 静默跳过。
 
     客户列表按本页 has_cover 项整页请求，一次签名往返即可渲染整页封面；
     单条封面对象缺失只跳过该条，存储通道不可用仍整批失败。

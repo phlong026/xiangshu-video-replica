@@ -746,6 +746,10 @@ def test_customer_listing_tag_filter_facet_and_direct_link(
     assert preview.status_code == 200, preview.text
     assert "x-storage-provider=cos" in preview.json()["url"]
     assert int(preview.json()["expires_at"]) > int(time.time())
+    # 有效期须覆盖最长一节课并留出余量：原本 30 分钟，长课看到一半直链过期、
+    # 播放中断。
+    remaining_seconds = int(preview.json()["expires_at"]) - int(time.time())
+    assert 2 * 3600 - 60 <= remaining_seconds <= 2 * 3600 + 60
     assert len(storage.signed_keys) == 1
     assert all(key.startswith("private/training-materials/") for key in storage.signed_keys)
 

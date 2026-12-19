@@ -3097,7 +3097,7 @@ export async function trainingMaterialDownloadUrl(
   return resolveManagedMediaUrl(result.url);
 }
 
-/** 批量签发封面直链（30 分钟防盗链）；无封面/已下架的 id 不出现在结果里。 */
+/** 批量签发封面直链（短时效防盗链，有效期由服务端统一定义）；无封面/已下架的 id 不出现在结果里。 */
 export async function trainingMaterialCoverUrls(
   materialIds: string[],
 ): Promise<Record<string, string>> {
