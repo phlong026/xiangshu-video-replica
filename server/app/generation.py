@@ -550,7 +550,6 @@ class PreparedReconcileOperation:
     provider_task_id: str | None
     provider: H3Provider | None
     first_frame_uri: str
-    replica_review_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -1624,7 +1623,10 @@ def compile_prompt_version(
             "output_duration_seconds": request.output_duration_seconds,
             "resolution": request.resolution,
             "ratio": request.ratio,
-            # 仅新编译稿启用成片复核；输入冻结在版本内，不读取之后可能改过的分镜。
+            # 成片自动核对已于 2026-12-19 停掉：这份为核对冻结的数据，现在只有改稿与直接提交
+            # 两条路径还会读写其中的 prompt_text、prompt_revised（把实际发出的正文记进去），
+            # 其余键已没有读取方。字段本身不能删：_check_final_replica 要求它是 dict（缺失即判
+            # REPLICA_CONTROL_CHANGED），改稿、锁稿、建批与报价都要过这道校验。
             "replica_expectations": {
                 "shots": shot_payload["shots"],
                 "source_duration_seconds": source_duration_seconds,
@@ -1871,7 +1873,8 @@ def revise_prompt_version(
         )
         expectations = payload.get("replica_expectations")
         if isinstance(expectations, dict):
-            # 手改后最终提交稿是动作真源，旧分镜仅辅助复核，不能覆盖用户的新要求。
+            # 成片自动核对已停掉，这两个键现在只做留痕：改稿后把实际提交的正文记进去，与直接
+            # 提交路径同一口径；回滚到带核对的旧版本时，核对的对象也仍是实际发出的正文。
             expectations.update(prompt_text=prompt_text, prompt_revised=True)
         row = insert_version(
             conn,
@@ -2521,7 +2524,8 @@ def create_generation_batch(
                 _check_final_replica(final_payload, request.prompt_text)
                 expectations = final_payload.get("replica_expectations")
                 if isinstance(expectations, dict):
-                    # 直接提交编辑稿也会绕过 revise；复核必须跟随实际发出的最终正文。
+                    # 与 revise 路径同一口径：成片自动核对已停掉，这两个键只做留痕，
+                    # 随实际发出的最终正文更新。
                     revised = request.prompt_text != expectations.get("prompt_text")
                     expectations.update(
                         prompt_text=request.prompt_text,
@@ -3926,11 +3930,7 @@ def _run_leased_generation_task(
         )
         mark_generation_task_archiving(conn, lease=lease, result_url=provider_result.result_url)
         return finalize_generation_direct_result(
-            conn,
-            lease=lease,
-            quality_status="NOT_REQUIRED",
-            quality_issue_codes=[],
-            output_seconds=provider_result.output_seconds,
+            conn, lease=lease, output_seconds=provider_result.output_seconds
         )
 
 
@@ -3956,12 +3956,7 @@ def _retry_archive(
     try:
         with conn:
             mark_generation_task_archiving(conn, lease=lease, result_url=result_url)
-            return finalize_generation_direct_result(
-                conn,
-                lease=lease,
-                quality_status="NOT_REQUIRED",
-                quality_issue_codes=[],
-            )
+            return finalize_generation_direct_result(conn, lease=lease)
     except Exception as exc:
         logger.warning(
             "direct result retry finalization failed for task %s: %s", task_id, type(exc).__name__
@@ -4885,7 +4880,6 @@ def prepare_generation_reconcile_operation(
         provider_task_id=provider_task_id,
         provider=provider,
         first_frame_uri=str(prompt_snapshot.get("first_frame_uri") or ""),
-        replica_review_required="replica_expectations" in prompt_snapshot,
     )
 
 
@@ -4927,10 +4921,8 @@ def perform_generation_reconcile_operation(
     return ReconcileOperationOutcome(
         status="SUCCEEDED",
         result_url=query.result_url,
-        audio_quality_status="REPLICA_REVIEW_REQUIRED"
-        if work.replica_review_required
-        else "NOT_REQUIRED",
-        quality_issue_codes=["REPLICA_REVIEW_UNAVAILABLE"] if work.replica_review_required else [],
+        audio_quality_status="NOT_REQUIRED",
+        quality_issue_codes=[],
         output_seconds=query.output_seconds,
     )
 
@@ -5415,9 +5407,6 @@ def reconcile_submission_uncertain_task(
     status = item.get("status")
     if status == "succeeded":
         result_url = _metaso_content_url(item, provider_task_id=str(provider_task_id))
-        replica_review_required = "replica_expectations" in json.loads(
-            str(row["prompt_snapshot_json"])
-        )
         _renew_reconcile_reservation(conn, reservation=reconcile_reservation)
         task_state_guard = (
             "AND status = 'SUBMISSION_UNCERTAIN' AND result_asset_id IS NULL"
@@ -5451,8 +5440,8 @@ def reconcile_submission_uncertain_task(
                 """,
                 (
                     result_url,
-                    "REPLICA_REVIEW_REQUIRED" if replica_review_required else "NOT_REQUIRED",
-                    '["REPLICA_REVIEW_UNAVAILABLE"]' if replica_review_required else "[]",
+                    "NOT_REQUIRED",
+                    "[]",
                     task_id,
                 ),
             )
@@ -6464,18 +6453,13 @@ def finalize_generation_direct_result(
     conn: BusinessConnection,
     *,
     lease: dict[str, Any],
-    quality_status: str,
-    quality_issue_codes: list[str],
     output_seconds: float | None = None,
 ) -> TaskResult:
-    """Settle a provider-hosted result without copying video bytes to storage."""
+    """Settle a provider-hosted result without copying video bytes to storage.
 
-    from app.replica_result_review import replica_expectations
-
-    if quality_status == "NOT_REQUIRED" and replica_expectations(lease) is not None:
-        # 旧工作入口/对账恢复未执行成片复核时，保留交付但不能伪装已验收。
-        quality_status = "REPLICA_REVIEW_REQUIRED"
-        quality_issue_codes = ["REPLICA_REVIEW_UNAVAILABLE"]
+    直接交付的成片一律落「无需质检」：成片自动核对已于 2026-12-19 停掉，不再有
+    「未经复核」这一状态，账单核验按无需质检处理。
+    """
     task_id = str(lease["id"])
     update = conn.execute(
         """
@@ -6483,8 +6467,8 @@ def finalize_generation_direct_result(
         SET
             status = 'SUCCEEDED',
             archive_status = 'DIRECT',
-            quality_status = %s,
-            quality_issue_codes = %s,
+            quality_status = 'NOT_REQUIRED',
+            quality_issue_codes = '[]',
             result_asset_id = NULL,
             error_code = NULL,
             error_message_redacted = NULL,
@@ -6498,14 +6482,7 @@ def finalize_generation_direct_result(
           AND (%s <> 'ARCHIVING' OR (locked_by = %s AND locked_until = %s))
           AND superseded_by_task_id IS NULL
         """,
-        (
-            quality_status,
-            json.dumps(quality_issue_codes, ensure_ascii=True),
-            task_id,
-            str(lease["status"]),
-            str(lease["locked_by"]),
-            str(lease["locked_until"]),
-        ),
+        (task_id, str(lease["status"]), str(lease["locked_by"]), str(lease["locked_until"])),
     )
     if update.rowcount != 1:
         row = conn.execute(

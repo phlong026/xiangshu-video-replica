@@ -720,7 +720,11 @@ def test_compilation_freezes_review_inputs_and_revision_tracks_the_actual_prompt
     monkeypatch,
     use_facts: bool,
 ) -> None:
-    """成片复核读取当次输入快照；手改提示词后不能再拿旧稿判定新成片。"""
+    """编译稿冻结当次输入；改稿与直接提交后，其中记录的正文跟着实际发出的提示词走。
+
+    成片自动核对已停掉，这份数据现在只做留痕，但 _check_final_replica 仍要求它存在，
+    所以编译写入与两条改写路径都保留。
+    """
     import json
     from types import SimpleNamespace
 

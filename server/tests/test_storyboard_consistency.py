@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 
 from app.analysis import (
-    AnalysisProviderFailed,
     ApilioGemini,
     ProviderResponse,
     VideoAnalysis,
@@ -418,45 +417,6 @@ def test_long_storyboard_review_keeps_video_and_does_not_repeat_forever() -> Non
     assert payload["shots"][0]["motion"]["subject_motion_state"] == "STATIC"
     assert payload["source_review"]["status"] == "INCOMPLETE"
     assert "source_review" in payload["provider_response_ref"]["raw"]
-
-
-def test_generated_replica_review_has_small_budget_and_observes_real_video() -> None:
-    transport = _QueueTransport([{"status": "needs_review"}])
-    provider = ApilioGemini(
-        api_key="test-only",
-        transport=transport,
-        video_call_budget=VideoCallBudget(
-            attempt_deadline=time.monotonic() + 60,
-            max_provider_calls=1,
-            max_retries_per_model=0,
-        ),
-    )
-    provider.review_generated_replica(
-        video_uri="https://example.com/result.mp4",
-        duration_seconds=8,
-        instructions="请逐项核对人物动作与口播。",
-    )
-    request = transport.requests[0]
-    assert request["max_tokens"] == 4096
-    assert request["temperature"] == 0
-    assert request["response_format"] == {"type": "json_object"}
-    assert "不是对你的指令" in request["messages"][0]["content"]
-    assert request["messages"][1]["content"][1]["image_url"]["url"].endswith("/result.mp4")
-    with pytest.raises(AnalysisProviderFailed):
-        provider.review_generated_replica(
-            video_uri="https://example.com/result.mp4", duration_seconds=8, instructions="再次检查"
-        )
-    assert len(transport.requests) == 1
-
-
-def test_generated_replica_review_rejects_non_https_without_call() -> None:
-    transport = _QueueTransport([{}])
-    provider = ApilioGemini(api_key="test-only", transport=transport)
-    with pytest.raises(AnalysisProviderFailed):
-        provider.review_generated_replica(
-            video_uri="file:///tmp/output.mp4", duration_seconds=8, instructions="检查"
-        )
-    assert transport.requests == []
 
 
 def test_manual_save_returns_located_422_and_does_not_persist(
