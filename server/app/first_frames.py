@@ -450,6 +450,15 @@ class RetryableImageProviderFailed(ImageProviderFailed):
         self.rate_limited = rate_limited
 
 
+class ImageProviderResultUnusable(ImageProviderFailed):
+    """上游已报成功，但返回的结果不可用（缺图、空图、张数不符、数据读不出）。
+
+    这张回执已经用完：再查同一条只会拿到同一份结果，要拿到能用的图只能重新
+    提交，任务层据此让手动任务自动重新提交一次。``ImageProviderFailed`` 的其余
+    情形——提交应答读不出任务号、轮询状态读不出——上游结果未知，不能这样处理。
+    """
+
+
 class FirstFrameQualityInspectorFailed(RuntimeError):
     pass
 
@@ -905,6 +914,18 @@ class ApilioImageProvider:
         return self._parse_response(raw_body, output_count=output_count)
 
     def _parse_response(self, raw_body: bytes, *, output_count: int) -> list[GeneratedImage]:
+        try:
+            return self._parse_success_payload(raw_body, output_count=output_count)
+        except RetryableImageProviderFailed:
+            # 下载结果图时的超时或 5xx：上游任务已完成，续查同一张回执就能再取，
+            # 不算「结果不可用」，留给任务层按回执续查。
+            raise
+        except ImageProviderFailed as exc:
+            # 走到这里上游已报成功：拿不到能用的图就只能重新提交，标记出来让任务层
+            # 据此处理。轮询状态读不出之类的失败不经过这里，回执照旧保留。
+            raise ImageProviderResultUnusable(str(exc)) from exc
+
+    def _parse_success_payload(self, raw_body: bytes, *, output_count: int) -> list[GeneratedImage]:
         try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

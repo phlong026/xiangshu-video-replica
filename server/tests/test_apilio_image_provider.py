@@ -15,6 +15,8 @@ from app.first_frames import (
     ApilioImageProvider,
     ImageInput,
     ImageProviderFailed,
+    ImageProviderResultUnusable,
+    RetryableImageProviderFailed,
     image_aspect_ratio,
     require_safe_provider_download_url,
     valid_provider_output_url,
@@ -2034,6 +2036,68 @@ def test_async_edit_pending_failure_and_mismatched_receipt():
         provider.poll_edit("t1", output_count=1)
     assert failed.value.status_code == 422
     assert "secret" not in str(failed.value.detail)
+
+
+def test_unusable_success_payload_is_told_apart_from_unreadable_status():
+    """上游已报成功、但应答里没有可用图片：这张回执已经用完，任务层据此让手动任务
+    自动重新提交一次（2026-12-19）。轮询状态读不出则不能这样标记——上游结果未知，
+    回执要留着续查，清掉重发等于放弃一张可能已经出图的回执。"""
+    transport = FakeApilioTransport(response_body=b"{}")
+    provider = ApilioImageProvider(api_key="test-key", transport=transport)
+
+    transport.response_body = (
+        b'{"code":"success","data":{"task_id":"t1","status":"SUCCESS","data":{}}}'
+    )
+    with pytest.raises(ImageProviderResultUnusable):
+        provider.poll_edit("t1", output_count=1)
+
+    for status in ("WEIRD", None):
+        transport.response_body = json.dumps(
+            {"code": "success", "data": {"task_id": "t1", "status": status}}
+        ).encode()
+        with pytest.raises(ImageProviderFailed) as unreadable:
+            provider.poll_edit("t1", output_count=1)
+        assert not isinstance(unreadable.value, ImageProviderResultUnusable)
+
+
+def test_retryable_result_download_failure_is_not_marked_as_unusable_result():
+    """下载结果图时的超时或 5xx：上游任务已完成，续查同一张回执就能再取，
+    不算「结果不可用」，留给任务层按回执续查。"""
+
+    class FlakyDownloadTransport(FakeApilioTransport):
+        def get(self, url: str):
+            raise RetryableImageProviderFailed("Apilio image request failed")
+
+    transport = FlakyDownloadTransport(
+        response_body=(
+            b'{"code":"success","data":{"task_id":"t1","status":"SUCCESS",'
+            b'"data":{"data":[{"url":"https://cdn.example/async.png"}]}}}'
+        )
+    )
+    provider = ApilioImageProvider(api_key="test-key", transport=transport)
+    with pytest.raises(RetryableImageProviderFailed):
+        provider.poll_edit("t1", output_count=1)
+
+
+def test_rejected_result_download_is_marked_as_unusable_result():
+    """下载结果图时被明确拒绝（如 404、地址未通过校验）：这张回执同样已经结束，
+    算「结果不可用」。对这一张图的拒绝，重发是唯一出路；环境类原因（地址未通过
+    校验）重发同样会失败。两种都每个任务最多多付一次——这是有意的取舍
+    （2026-12-19 独立评审确认），与上一条「可重试失败透传给续查」一起划出边界。"""
+
+    class RejectedDownloadTransport(FakeApilioTransport):
+        def get(self, url: str):
+            raise ImageProviderFailed("Apilio returned HTTP 404")
+
+    transport = RejectedDownloadTransport(
+        response_body=(
+            b'{"code":"success","data":{"task_id":"t1","status":"SUCCESS",'
+            b'"data":{"data":[{"url":"https://cdn.example/async.png"}]}}}'
+        )
+    )
+    provider = ApilioImageProvider(api_key="test-key", transport=transport)
+    with pytest.raises(ImageProviderResultUnusable):
+        provider.poll_edit("t1", output_count=1)
 
 
 def test_async_scene_persists_receipt_before_poll_and_resume_never_posts(monkeypatch):

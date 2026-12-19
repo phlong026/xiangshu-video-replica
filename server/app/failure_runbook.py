@@ -109,9 +109,13 @@ FAILURE_RUNBOOK: dict[str, str] = {
     "IMAGE_TASK_FAILED": (
         "图像生成失败。查看接口调用记录里的服务商原话；可重试一次，持续失败携任务编号报障。"
     ),
+    "IMAGE_TASK_RESULT_UNUSABLE": (
+        "出图结果不可用，手动任务已放回队列自动重新提交一次。无需操作，等待继续推进。"
+    ),
     "IMAGE_TASK_PROVIDER_FAILED": (
-        "图像服务返回了不可用的结果（张数不符、状态不可读等），重试同一任务结果相同。"
-        "请重新生成；持续出现时对照调用记录里的原始响应排查。"
+        "图像服务返回了不可用的结果（上游报成功后缺图、张数不符、图片校验不过，或轮询"
+        "状态读不出）。上游已报成功的手动任务会先自动重新提交一次；落到这里说明重试后"
+        "仍不可用，或本就不适用自动重试。请重新生成，持续出现时对照调用记录排查。"
     ),
     "IMAGE_TASK_STORAGE_UNAVAILABLE": (
         "素材库读写失败（读取原图，或图片生成后保存）。未扣费的直接重新生成；"
@@ -296,6 +300,7 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "FIRST_FRAME_CHECKPOINT_RESUME": ("NOT_A_FAILURE", "OPS"),
     "IMAGE_TASK_LEASE_EXPIRED": ("DEFECT", "OPS"),
     "IMAGE_TASK_PROVIDER_BUSY": ("PROVIDER_BUSY", "OPS"),
+    "IMAGE_TASK_RESULT_UNUSABLE": ("NOT_A_FAILURE", "OPS"),
     "IMAGE_TASK_RECONCILE_RESUMED": ("NOT_A_FAILURE", "OPS"),
     "IMAGE_TASK_FAILED": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_PROVIDER_FAILED": ("PROVIDER_FAULT", "OPS"),
