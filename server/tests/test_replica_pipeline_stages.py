@@ -1481,7 +1481,7 @@ def test_first_framing_tries_clear_aligned_opening_in_same_extraction(
                 },
             }
             for key, t, people, blurred, clarity in [
-                ("missing", 0, 1, False, 1.0),
+                ("empty", 0, 0, False, 1.0),
                 ("blur", 0.06, 2, True, 1.0),
                 ("unclear", 0.12, 2, False, 0.38),
                 ("best", 0.18, 2, False, 0.88),
@@ -1493,6 +1493,80 @@ def test_first_framing_tries_clear_aligned_opening_in_same_extraction(
     assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
     assert _stub_domains["source_confirm_kwargs"]["source_frame_asset_id"] == "best"
     assert _stub_domains["first_frame_enqueue_kwargs"]["quantity"] == 3
+
+
+def test_first_framing_counts_people_in_the_selected_frame(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """分镜统计整段镜头的人数；开场这一帧有人且清晰即可，人数以画面实测为准。"""
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = "ff-frame-count"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    _stub_domains["version_payload"]["shot-1"]["shots"][0].update(
+        person_count=4, subject="最左侧穿红衣的讲解者"
+    )
+    _stub_domains["version_payload"]["sfc-1"] = {
+        "semantic_quality_status": "VERIFIED",
+        "candidates": [
+            {
+                "asset_id": key,
+                "timestamp_seconds": timestamp,
+                "semantic_assessment": {
+                    "person_count": people,
+                    "motion_blur_detected": blurred,
+                    "face_clarity_score": clarity,
+                },
+            }
+            for key, timestamp, people, blurred, clarity in [
+                ("crowded", 0.0, 6, False, 0.3),
+                ("empty", 0.06, 0, False, 0.9),
+                ("blurred", 0.12, 2, True, 0.9),
+                ("fewer", 0.18, 2, False, 0.9),
+            ]
+        ],
+    }
+    stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    _release_for_next_round(biz, pipeline_id)
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    # 分镜 4 人，画面实测 6 人或 2 人都可用（选更清晰的）；无人和模糊的画面仍然排除。
+    assert result.kind == "waiting", result
+    assert _stub_domains["source_confirm_kwargs"]["source_frame_asset_id"] == "fewer"
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["stage_detail"]["firstFrame"]["expectedPersonCount"] == 2
+
+
+def test_first_framing_explains_when_no_clear_frame_shows_a_person(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    slot = "ff-no-clear-person"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    _stub_domains["version_payload"]["sfc-1"]["candidates"] = [
+        {
+            "asset_id": "empty",
+            "timestamp_seconds": 0.0,
+            "semantic_assessment": {"person_count": 0, "motion_blur_detected": False},
+        },
+        {
+            "asset_id": "blurred",
+            "timestamp_seconds": 0.06,
+            "semantic_assessment": {"person_count": 1, "motion_blur_detected": True},
+        },
+    ]
+    stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    _release_for_next_round(biz, pipeline_id)
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    assert "清晰" in result.failure_message and "有人" in result.failure_message
+    assert "source_confirm_kwargs" not in _stub_domains
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
 
 
 @pytest.mark.parametrize("quality", ["UNAVAILABLE", "NOT_REQUESTED"])
@@ -1701,6 +1775,61 @@ def test_authorized_multi_person_candidate_requires_current_quality_evidence(
     assert row["status"] == rp.STATUS_FIRST_FRAMING
     first_frame = row["stage_detail"]["firstFrame"]
     assert first_frame["review"]["assetIds"] == ["legacy-pass"]
+
+
+def test_authorized_candidate_count_follows_the_selected_frame(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """候选人数跟选定源画面的实测人数核对，不再按分镜对整段镜头的统计。"""
+    slot = "ff-measured-evidence"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(pipeline_id, f"u-{slot}", duration=8)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+    # 分镜记 4 人（另两人稍后才入镜），开场这一帧实测只有 2 人。
+    _stub_domains["version_payload"]["shot-1"]["shots"][0].update(
+        person_count=4, subject="最左侧穿红衣的讲解者"
+    )
+    for candidate in _stub_domains["version_payload"]["sfc-1"]["candidates"]:
+        candidate["semantic_assessment"]["person_count"] = 2
+    for _ in range(2):
+        assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["stage_detail"]["firstFrame"]["expectedPersonCount"] == 2
+
+    # 按画面人数画的候选通过；按分镜人数多画两个人的候选不通过。
+    _candidate_succeeded(
+        _stub_domains,
+        1,
+        [
+            {
+                "asset_id": "drawn-to-storyboard",
+                "quality": {
+                    "passed": True,
+                    "inspection": {"person_count": 4, "other_people_preserved": True},
+                },
+            },
+            {
+                "asset_id": "matches-frame",
+                "quality": {
+                    "passed": True,
+                    "inspection": {"person_count": 2, "other_people_preserved": True},
+                },
+            },
+        ],
+    )
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "advanced", result
+    assert _stub_domains["first_frame_confirm_kwargs"]["first_frame_asset_id"] == "matches-frame"
 
 
 def test_first_framing_without_quality_requires_human_selection(

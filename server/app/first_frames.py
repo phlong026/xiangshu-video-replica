@@ -2052,14 +2052,24 @@ def prepare_first_frame_generation(
         and not isinstance(raw_source_timestamp, bool)
         else None
     )
+    project_appearance = resolve_project_appearance_spec(
+        conn,
+        project_id=project_id,
+        source_timestamp_seconds=source_timestamp_seconds,
+        shot_card_version_id=shot_card_version_id,
+    )
+    measured_person_count = selected_source_frame_person_count(
+        conn, project_id=project_id, selection=source_selection
+    )
+    if measured_person_count is not None:
+        # 人数以选定这一帧的画面为准，而不是分镜对整段镜头的统计：有人稍后才入镜时，
+        # 按分镜人数核对会把只画了主角的正确首帧判成「人数不符」。分镜人数只在抽帧
+        # 没有留下逐帧评估记录时兜底。
+        project_appearance = replace(
+            project_appearance, expected_person_count=measured_person_count
+        )
     project_appearance = apply_selected_scene_look(
-        resolve_project_appearance_spec(
-            conn,
-            project_id=project_id,
-            source_timestamp_seconds=source_timestamp_seconds,
-            shot_card_version_id=shot_card_version_id,
-        ),
-        character_inputs=character_inputs,
+        project_appearance, character_inputs=character_inputs
     )
     reference_assets = [
         read_character_reference_asset(
@@ -2157,7 +2167,9 @@ def perform_first_frame_generation(
         type(raw_expected_person_count) is not int or raw_expected_person_count < 1
     ):
         # 人数是多人生成与质检的共同契约，缺失时必须在付费调用前停止。
-        raise FirstFrameQualityInspectorFailed("第一镜头人数未确认，无法安全生成首帧。")
+        raise FirstFrameQualityInspectorFailed(
+            "所选源画面的人数未确认或画面中无人，无法安全生成首帧。"
+        )
 
     def inspect(candidates: list[GeneratedImage]) -> list[GeneratedImage]:
         if inspector is None:
@@ -2688,6 +2700,34 @@ def current_source_frame_selection(
             "源画面候选已更新，请重新确认源画面后再生成候选首帧。",
         )
     return cast(dict[str, object], payload | {"id": str(selection["id"])})
+
+
+def selected_source_frame_person_count(
+    conn: BusinessConnection, *, project_id: str, selection: Mapping[str, object]
+) -> int | None:
+    """已确认源画面里实际有的人数；没有逐帧评估记录时返回 None，由调用方回落到分镜人数。"""
+    candidates_version_id = selection.get("source_frame_candidates_version_id")
+    asset_id = selection.get("source_frame_asset_id")
+    if not isinstance(candidates_version_id, str) or not isinstance(asset_id, str):
+        return None
+    row = conn.execute(
+        "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s AND kind = %s",
+        (candidates_version_id, project_id, SOURCE_FRAME_CANDIDATES_KIND),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(str(row["payload_json"]))
+    except json.JSONDecodeError:
+        return None
+    candidates = payload.get("candidates") if isinstance(payload, dict) else None
+    for candidate in candidates if isinstance(candidates, list) else []:
+        if not isinstance(candidate, dict) or candidate.get("asset_id") != asset_id:
+            continue
+        assessment = candidate.get("semantic_assessment")
+        count = assessment.get("person_count") if isinstance(assessment, dict) else None
+        return count if type(count) is int and count >= 0 else None
+    return None
 
 
 def effective_reference_asset_ids(

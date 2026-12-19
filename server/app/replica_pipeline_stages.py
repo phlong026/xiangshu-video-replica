@@ -858,16 +858,31 @@ def _first_frame_source_frames(
             assessment = candidate.get("semantic_assessment")
             if not isinstance(assessment, dict) and not source_only:
                 continue
+            # 分镜人数是整段镜头的统计，开场这一帧常有人还没入镜或已经离场（2026-12
+            # 生产的对齐失败样本里，开场帧人数比分镜少、比分镜多的都有）。要换人的视频
+            # 只要求画面清晰且确实有人，生成首帧时再按选中这一帧的实测人数核对。
+            # 全片确认无人的视频沿用原开场、不付费换人，不在此列：画面里检出人说明
+            # 分镜漏了人，仍按分镜人数拦下供核对。
             if isinstance(assessment, dict) and (
                 type(assessment.get("person_count")) is not int
-                or assessment.get("person_count") != count
                 or assessment.get("motion_blur_detected") is not False
+                or (
+                    assessment["person_count"] != count
+                    if source_only
+                    else assessment["person_count"] < 1
+                )
             ):
                 continue
             valid.append(candidate)
     if not valid:
+        if source_only:
+            return _failed(
+                "FIRST_FRAME_ALIGNMENT_REQUIRED",
+                "没有与第一镜头一致的开场帧，请在原项目重选源画面。",
+            )
         return _failed(
-            "FIRST_FRAME_ALIGNMENT_REQUIRED", "没有与第一镜头一致的开场帧，请在原项目重选源画面。"
+            "FIRST_FRAME_ALIGNMENT_REQUIRED",
+            "开场 0.25 秒内没有画面清晰且有人的源画面，请在原项目重选。",
         )
     selected = (
         min(valid, key=lambda candidate: candidate["timestamp_seconds"])
@@ -887,7 +902,10 @@ def _first_frame_source_frames(
     first_frame["openingShot"] = {
         key: opening[key] for key in ("scene", "subject", "action") if key in opening
     }
-    first_frame["expectedPersonCount"] = count
+    selected_assessment = selected.get("semantic_assessment")
+    first_frame["expectedPersonCount"] = (
+        selected_assessment["person_count"] if isinstance(selected_assessment, dict) else count
+    )
     if source_only:
         candidates_version = insert_version(
             conn,
@@ -1170,7 +1188,7 @@ def _decide_authorized_first_frame(
     if expected_person_count is None or expected_person_count < 1:
         return _failed(
             "FIRST_FRAME_QUALITY_UNAVAILABLE",
-            "缺少第一镜头的已确认人数，已安全停止自动推进。",
+            "缺少开场画面的已确认人数，已安全停止自动推进。",
         )
     chosen_asset_id, quality_available = _choose_first_frame_candidate(
         payload.get("candidates"), expected_person_count, require_multi_person_evidence=True

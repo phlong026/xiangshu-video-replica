@@ -908,17 +908,19 @@ def test_automatic_first_frame_uses_the_confirmed_storyboard(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("opening_count", "timestamp", "detected_count", "error"),
+    ("opening_count", "timestamp", "detected_count", "error", "expected_count"),
     [
-        (0, 0, None, "FIRST_FRAME_NO_OPENING_PERSON"),
-        (None, 0, None, "FIRST_FRAME_OPENING_UNVERIFIED"),
-        (1, 0.5, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED"),
-        (1, 0, 0, "FIRST_FRAME_ALIGNMENT_REQUIRED"),
-        (1, 0.25, 1, ""),
+        (0, 0, None, "FIRST_FRAME_NO_OPENING_PERSON", None),
+        (None, 0, None, "FIRST_FRAME_OPENING_UNVERIFIED", None),
+        (1, 0.5, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
+        (1, 0, 0, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
+        (1, 0.25, 1, "", 1),
+        # 分镜统计整段镜头的人数；开场这一帧有人且清晰即可，人数以画面实测为准。
+        (1, 0.12, 3, "", 3),
     ],
 )
 def test_replica_opening_preflight_runs_before_first_frame_charge(
-    monkeypatch, opening_count, timestamp, detected_count, error
+    monkeypatch, opening_count, timestamp, detected_count, error, expected_count
 ):
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -976,7 +978,8 @@ def test_replica_opening_preflight_runs_before_first_frame_charge(
         enqueue.assert_not_called()
     else:
         enqueue.assert_called_once()
-        assert first_frame["sourceFrameTimeSeconds"] == 0.25
+        assert first_frame["sourceFrameTimeSeconds"] == timestamp
+        assert first_frame["expectedPersonCount"] == expected_count
 
 
 def test_person_free_replica_keeps_source_opening_without_creating_image_task(monkeypatch):
@@ -1017,6 +1020,53 @@ def test_person_free_replica_keeps_source_opening_without_creating_image_task(mo
     assert first_frame["firstFrameAssetId"] == "original-frame"
     assert first_frame["preservedOpening"] is True
     assert created.call_count == 2
+    image_task.assert_not_called()
+
+
+def test_person_free_replica_still_stops_when_the_opening_frame_shows_a_person(monkeypatch):
+    """全片确认无人时沿用原开场、不付费换人；画面里检出人说明分镜漏了人，先停下核对。"""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app import replica_pipeline_stages as stages
+
+    versions = {
+        "source-frames": {
+            "candidates": [
+                {
+                    "asset_id": "original-frame",
+                    "timestamp_seconds": 0,
+                    "semantic_assessment": {"person_count": 1, "motion_blur_detected": False},
+                }
+            ]
+        },
+        "shots": {"shots": [{"start_time": 0, "end_time": 4, "person_count": 0}]},
+    }
+    created = Mock()
+    image_task = Mock()
+    monkeypatch.setattr(stages, "_pipeline_actor", Mock(return_value=SimpleNamespace(id="owner")))
+    monkeypatch.setattr(
+        stages,
+        "_sub_task_status",
+        Mock(return_value=("SUCCEEDED", {"result_version_id": "source-frames"})),
+    )
+    monkeypatch.setattr(stages, "_version_payload", lambda _, version: versions[version])
+    monkeypatch.setattr(
+        stages, "confirm_source_frame", Mock(return_value={"id": "source-selection"})
+    )
+    monkeypatch.setattr(stages, "_save_stage_detail", Mock())
+    monkeypatch.setattr(stages, "_first_frame_candidates", image_task)
+    monkeypatch.setattr(stages, "insert_version", created)
+    result = stages._first_frame_source_frames(
+        object(),
+        SimpleNamespace(id="pipeline", owner_user_id="owner", project_id="project"),
+        {},
+        {"sourceAssetId": "input-video", "shotCardVersionId": "shots"},
+        {"sourceFrameTaskId": "extract"},
+    )
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    created.assert_not_called()
     image_task.assert_not_called()
 
 
@@ -1785,7 +1835,10 @@ def test_quality_image_limit_accepts_full_provider_output_size():
         _validate_quality_images((large_sheet,))
 
 
-def test_automatic_first_frame_requires_confirmed_person_count_before_provider_call():
+@pytest.mark.parametrize("expected_person_count", [None, 0])
+def test_automatic_first_frame_requires_confirmed_person_count_before_provider_call(
+    expected_person_count,
+):
     from types import SimpleNamespace
 
     from app.first_frames import (
@@ -1806,7 +1859,8 @@ def test_automatic_first_frame_requires_confirmed_person_count_before_provider_c
         reference_images=[image(b"reference", "image/png", "reference.png")],
         project_appearance=SimpleNamespace(
             outfit_description="深色工作服",
-            expected_person_count=None,
+            # None = 人数没有记录；0 = 选定的源画面里没有人，同样没有主角可换。
+            expected_person_count=expected_person_count,
             subject="主讲人",
         ),
     )

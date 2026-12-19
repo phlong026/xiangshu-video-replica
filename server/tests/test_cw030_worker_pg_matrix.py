@@ -2874,6 +2874,75 @@ def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state
     assert changed_input.value.detail["code"] == "FIRST_FRAME_TASK_INPUTS_CHANGED"
 
 
+@pytest.mark.parametrize(("measured", "expected"), [(1, 1), (2, 2), (0, 0), (None, 4)])
+def test_first_frame_plan_counts_people_in_the_selected_frame(
+    pg_state, monkeypatch, measured, expected
+):
+    """首帧人数以选定源画面的实测人数为准：分镜统计整段镜头，有人稍后才入镜。"""
+    from app.first_frames import FakeImageProvider, FirstFrameCharacterInputs
+    from app.image_tasks import (
+        enqueue_first_frame_task,
+        load_image_task_actor,
+        prepare_first_frame_task,
+    )
+
+    _seed_base(pg_state)
+    _seed_source_frame_asset(pg_state)
+    _exec(
+        pg_state,
+        "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES('first_frame',true,8)",
+    )
+    shot = {"start_time": 0, "end_time": 3, "subject": "最右侧穿蓝衣的讲解者", "person_count": 4}
+    candidate = {"asset_id": "source-asset", "timestamp_seconds": 0.1}
+    if measured is not None:
+        candidate["semantic_assessment"] = {"person_count": measured, "motion_blur_detected": False}
+    versions = (
+        ("analysis", "analysis-1", {"analysis": {"shots": [shot]}}),
+        ("shot_card", "card-1", {"source_analysis_version_id": "analysis-1", "shots": [shot]}),
+        ("source_frame_candidates", "frames", {"candidates": [candidate]}),
+        (
+            "source_frame_selection",
+            "selected",
+            {
+                "source_frame_candidates_version_id": "frames",
+                "source_frame_asset_id": "source-asset",
+                "timestamp_seconds": 0.1,
+            },
+        ),
+    )
+    for kind, version_id, payload in versions:
+        _exec(
+            pg_state,
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json) "
+            "VALUES (%s, 'proj-1', %s, 1, %s)",
+            (version_id, kind, json.dumps(payload)),
+        )
+    monkeypatch.setattr(
+        "app.first_frames.resolve_first_frame_character_inputs",
+        lambda *a, **kw: FirstFrameCharacterInputs("char-v1", {}, [], "张工", ["proj-1"]),
+    )
+
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        enqueue_first_frame_task(
+            conn,
+            actor=load_image_task_actor(conn, "u1"),
+            project_id="proj-1",
+            model="gpt-image-2",
+            prompt=None,
+            quantity=1,
+            character_version_id=None,
+            character_reference_selection_id=None,
+            shot_card_version_id="card-1",
+            idempotency_key="frame-count-key",
+        )
+        lease = acquire_first_frame_task(conn, worker_id="frame-count-worker")
+        prepared = prepare_first_frame_task(conn, lease=lease, provider=FakeImageProvider())
+
+    # 逐帧人数缺失（抽帧时没有逐帧评估）才回落到分镜的 4 人。
+    assert prepared.plan.project_appearance.expected_person_count == expected
+
+
 @pytest.mark.parametrize("replace_scene", [False, True])
 def test_first_frame_ratio_is_frozen_in_request_and_idempotency(
     pg_state, monkeypatch, replace_scene
