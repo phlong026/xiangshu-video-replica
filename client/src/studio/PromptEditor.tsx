@@ -9,6 +9,7 @@ import {
   type PromptGenerationContext,
   type PromptReferencePlanItem,
 } from "../api";
+import { isOpeningFrame } from "../openingFrame";
 import { anchorReplicaPromptToFirstFrame } from "./promptIdentity";
 import { hasRef2vaStructure } from "./referencePrompt";
 import { Button, Icon } from "./ui";
@@ -98,31 +99,11 @@ export function replicaInputKey(input: {
  *
  * 选了后段画面时服务端必然要求填写开场衔接，空框会让用户面对「请说明如何从该
  * 画面开始」却无从下手，合成直接被卡在 409；给一段描述源片动作连续性的默认值，
- * 用户认可就能直接合成，不认可再改写。只用于「后段画面」分支——开场画面
- * （≈0 秒）本身不需要衔接说明，保持可选且为空。
+ * 用户认可就能直接合成，不认可再改写。只用于「后段画面」分支——开场容差内的
+ * 画面本身不需要衔接说明，保持可选且为空。
  */
 export const DEFAULT_OPENING_ACTION =
   "人物从所选画面中的姿态自然起步，镜头沿用原片的运动方向与节奏，平滑衔接到之后的动作，不出现跳变或瞬移。";
-
-/**
- * 开场容差（秒），必须与服务端 `app/h3_prompts.py` 的同名常量一致：首帧取自开场
- * 这段时间内时，成片直接把它当作 0.00 秒的画面，不需要开场衔接。
- */
-export const OPENING_FRAME_TOLERANCE_SECONDS = 1;
-
-/**
- * 首帧是否取自开场；时间戳未知或为负（历史选帧没有记录）不算。
- * 写成类型谓词：调用方据此继续使用时间戳时不必再判空。
- */
-export function isOpeningFrame(
-  timestamp: number | undefined,
-): timestamp is number {
-  return (
-    timestamp !== undefined &&
-    timestamp >= 0 &&
-    timestamp <= OPENING_FRAME_TOLERANCE_SECONDS
-  );
-}
 
 /** Shared final step for all replica entry points; compilation is always explicit. */
 export function ReplicaFinalPromptControls({

@@ -12,10 +12,10 @@ import type {
   GenerationVersionState,
   PromptOptimizeResult,
 } from "../api";
+import { isOpeningFrame } from "../openingFrame";
 import {
   DEFAULT_OPENING_ACTION,
   type FinalReplicaSnapshot,
-  isOpeningFrame,
   PromptEditor,
   ReplicaFinalPromptControls,
   replicaInputKey,

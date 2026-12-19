@@ -368,7 +368,7 @@ def _motion_timestamp(seconds: float) -> str:
 
 
 # 开场容差：首帧取自开场这段时间内时，成片直接把它当作 0.00 秒的画面，不需要人工
-# 写开场衔接方案。原值 0.25 秒——开头镜头晃动或人物稍晚入镜时，这一段常常没有可用
+# 写开场衔接方案。原值 0.25 秒——开头镜头晃动或人物稍晚入镜时，这一段有时没有可用
 # 的画面，任务在付费前就停下。放宽到 1 秒：开头画面最多比原片晚 1 秒，切镜与口播
 # 时间不受影响；再往后仍按原规则要求人工衔接。
 OPENING_FRAME_TOLERANCE_SECONDS = 1.0
@@ -376,6 +376,28 @@ OPENING_FRAME_TOLERANCE_SECONDS = 1.0
 
 def opening_frame_requires_alignment(source_frame_time: float) -> bool:
     return not 0 <= source_frame_time <= OPENING_FRAME_TOLERANCE_SECONDS
+
+
+def _inside_first_shot(shot_payload: dict[str, Any], source_frame_time: float) -> bool:
+    """容差内的首帧还要落在第一镜头里；分镜没有可读的首镜头时间窗时不做判断。
+
+    手动流程里，不在第一镜头内的选帧不会带分镜版本去出图（见前端的
+    ``openingVersionId``），所以合成是这条路径上唯一能把关的地方：否则第二镜头
+    的画面会被声明成第一镜头的 0.00 秒。一键复刻在选帧时已强制落在第一镜头内。
+    """
+    shots = shot_payload.get("shots")
+    first = shots[0] if isinstance(shots, list) and shots and isinstance(shots[0], dict) else None
+    if first is None:
+        return True
+    start, end = first.get("start_time"), first.get("end_time")
+    if not (
+        isinstance(start, int | float)
+        and not isinstance(start, bool)
+        and isinstance(end, int | float)
+        and not isinstance(end, bool)
+    ):
+        return True
+    return float(start) <= source_frame_time < float(end)
 
 
 # 台词是逐字数据，不是口音指令。只检查生成控制区，不能因文案谈论方言或
@@ -467,7 +489,10 @@ def compile_replica_final_text(
             "TIMELINE_CONFIRMATION_REQUIRED",
             "源时间轴超过目标时长，请调整时长或明确确认压缩动作节奏。",
         )
-    if opening_frame_requires_alignment(source_frame_time) and not opening_action.strip():
+    if not opening_action.strip() and (
+        opening_frame_requires_alignment(source_frame_time)
+        or not _inside_first_shot(shot_payload, source_frame_time)
+    ):
         conflict(
             "FIRST_FRAME_ALIGNMENT_REQUIRED",
             "首帧来自视频中段或缺少开场时间记录，请选择开场帧或填写动作衔接方案。",

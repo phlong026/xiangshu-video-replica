@@ -15,6 +15,10 @@ import {
   SourceFrameTaskFailedError,
   waitForSourceFrameTask,
 } from "./api";
+import {
+  isOpeningFrame,
+  OPENING_FRAME_TOLERANCE_SECONDS,
+} from "./openingFrame";
 import { VideoPreview } from "./VideoPreview";
 
 export function SourceFrameSelection({
@@ -667,7 +671,8 @@ export function SourceFrameSelection({
           {!readOnly ? (
             <div className="source-frame-toolbar">
               <p>
-                后段画面也能作为人物与构图参考；确认后请在最终提示词中填写开场衔接。
+                开场 {OPENING_FRAME_TOLERANCE_SECONDS}{" "}
+                秒内以外的画面也能作为人物与构图参考；确认后需在最终提示词中填写开场衔接。
               </p>
               <button
                 className="secondary-button"
@@ -751,7 +756,7 @@ export function SourceFrameSelection({
                   </strong>
                   <small>
                     {candidate.timestamp_seconds.toFixed(1)} 秒
-                    {candidate.timestamp_seconds <= 0.25
+                    {isOpeningFrame(candidate.timestamp_seconds)
                       ? " · 开场画面"
                       : " · 后段画面，需补开场衔接"}
                   </small>

@@ -882,12 +882,15 @@ def _first_frame_source_frames(
                 continue
             valid.append(candidate)
     if not valid and not source_only and not isinstance(fallback_task_id, str):
-        # 开场 0.25 秒内没有清晰且有人的画面（常见于开头镜头晃动、人物稍晚入镜）：
-        # 往后到 0.9 秒补抽一次再判。第一镜头本身不足 0.25 秒时没有可补抽的区间。
+        # 开场 0.25 秒内没有清晰且有人的画面（有时是开头镜头晃动、人物稍晚入镜）：
+        # 往后到 0.9 秒补抽一次再判。第一镜头在补抽的最早一帧（0.3 秒）之前就
+        # 结束时没有可补抽的区间，不白抽一次、白检一次。
+        # 补抽这一轮仍按清晰度优先而不是取最早：能过首帧质检比少零点几秒的偏移
+        # 更要紧，不过质检的代价是白付一次出图。
         if (
             isinstance(end, int | float)
             and not isinstance(end, bool)
-            and end > REPLICA_OPENING_TIMESTAMPS[-1]
+            and end > REPLICA_OPENING_FALLBACK_TIMESTAMPS[0]
         ):
             task = enqueue_source_frame_task(
                 conn,

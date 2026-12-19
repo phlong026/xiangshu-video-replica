@@ -1014,6 +1014,110 @@ def test_opening_frame_within_one_second_needs_no_human_plan(
     assert "at 0.00 seconds into the target video" in text
 
 
+def test_first_frame_offset_within_tolerance_leaves_the_timeline_untouched() -> None:
+    """开场容差内晚取首帧，编译稿逐字不变：切镜时间与口播时间都照原片。"""
+    from copy import deepcopy
+
+    from app.h3_prompts import compile_replica_final_text
+
+    shot_payload = {
+        "shots": [
+            {
+                "shot_id": "s1",
+                "start_time": 0,
+                "end_time": 1.5,
+                "action": "讲解并抬手",
+                "spoken_text": "先看院子。",
+                "motion": {"subject_motion_state": "STATIC", "subject_direction": "none"},
+            },
+            {
+                "shot_id": "s2",
+                "start_time": 1.5,
+                "end_time": 4,
+                "segment_kind": "SHOT_CUT",
+                "action": "镜头转向大门",
+                "spoken_text": "再看大门。",
+            },
+        ]
+    }
+
+    def compile_at(source_frame_time: float) -> str:
+        return compile_replica_final_text(
+            shot_payload=deepcopy(shot_payload),
+            script_text="先看院子。再看大门。",
+            duration=4,
+            source_duration=4,
+            timeline_policy="preserve",
+            source_frame_time=source_frame_time,
+        )
+
+    opening, mid, late = (compile_at(value) for value in (0, 0.5, 0.9))
+    assert opening == mid == late
+    assert "[Shot 2] At 00:01.500" in opening
+    assert "00:00.000–00:01.500" in opening
+
+
+def test_opening_frame_inside_tolerance_but_outside_first_shot_still_needs_plan() -> None:
+    """第一镜头比开场容差还短时，容差内却已落在后一镜头的画面仍要人工衔接。
+
+    手动流程里这种画面不带分镜版本就能出图；合成是唯一能把关的地方。
+    """
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    shot_payload = {
+        "shots": [
+            {"shot_id": "s1", "start_time": 0, "end_time": 0.8, "action": "人物走入画面"},
+            {
+                "shot_id": "s2",
+                "start_time": 0.8,
+                "end_time": 4,
+                "segment_kind": "SHOT_CUT",
+                "action": "人物讲解",
+            },
+        ]
+    }
+    compile_kwargs = dict(
+        shot_payload=shot_payload,
+        script_text="看看这栋房子。",
+        duration=4,
+        source_duration=4,
+        timeline_policy="preserve",
+    )
+
+    # 0.5 秒仍在第一镜头里：照常合成，不需要开场衔接。
+    compile_replica_final_text(source_frame_time=0.5, **compile_kwargs)
+
+    # 0.9 秒已属第二镜头：不能把第二镜头的画面说成第一镜头的 0.00 秒。
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(source_frame_time=0.9, **compile_kwargs)
+    assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    # 补了开场衔接就按用户确认的版本走，与超过容差的后段画面同一套规则。
+    compile_replica_final_text(
+        source_frame_time=0.9, opening_action="从人物已在画面中开始讲解", **compile_kwargs
+    )
+
+
+def test_client_opening_tolerance_matches_the_server_constant() -> None:
+    """前后端开场容差必须一致。
+
+    前端比服务端宽：合成时被 409，带分镜版本的首帧生成也会被拒。前端比服务端窄：
+    前端强行填入默认开场衔接，顶掉第一镜头原本的动作描述，无声降质。
+    """
+    import re
+    from pathlib import Path
+
+    from app.h3_prompts import OPENING_FRAME_TOLERANCE_SECONDS
+
+    source = (Path(__file__).resolve().parents[2] / "client/src/openingFrame.ts").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"OPENING_FRAME_TOLERANCE_SECONDS\s*=\s*([0-9.]+)\s*;", source)
+    assert match is not None, "client/src/openingFrame.ts 里找不到开场容差常量"
+    assert float(match.group(1)) == OPENING_FRAME_TOLERANCE_SECONDS
+
+
 def test_optimizer_protects_plain_dialogue_and_explicit_silence() -> None:
     import json
 

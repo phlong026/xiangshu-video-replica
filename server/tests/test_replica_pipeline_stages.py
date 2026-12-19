@@ -1552,12 +1552,13 @@ def _blurred_candidate(key: str, timestamp: float, people: int = 1) -> dict[str,
     }
 
 
-def _clear_candidate(key: str, timestamp: float, people: int = 1) -> dict[str, Any]:
-    return {
-        "asset_id": key,
-        "timestamp_seconds": timestamp,
-        "semantic_assessment": {"person_count": people, "motion_blur_detected": False},
-    }
+def _clear_candidate(
+    key: str, timestamp: float, people: int = 1, clarity: float | None = None
+) -> dict[str, Any]:
+    assessment: dict[str, Any] = {"person_count": people, "motion_blur_detected": False}
+    if clarity is not None:
+        assessment["face_clarity_score"] = clarity
+    return {"asset_id": key, "timestamp_seconds": timestamp, "semantic_assessment": assessment}
 
 
 def test_first_framing_extracts_later_frames_when_the_opening_has_no_usable_frame(
@@ -1597,9 +1598,10 @@ def test_first_framing_extracts_later_frames_when_the_opening_has_no_usable_fram
         "candidates": [
             _blurred_candidate("still-blurred", 0.3),
             _clear_candidate("later", 0.45),
-            # 补抽的画面同样要落在第一镜头内、不晚于 1 秒。
-            _clear_candidate("past-the-tolerance", 1.2),
-            _clear_candidate("past-the-shot", 9.0),
+            # 补抽的画面同样要落在第一镜头内、不晚于 1 秒。给它们最高的清晰度：
+            # 排序按清晰度优先，没被排除的话胜出的会是它们而不是 0.45 秒这一帧。
+            _clear_candidate("past-the-tolerance", 1.2, clarity=0.99),
+            _clear_candidate("past-the-shot", 9.0, clarity=0.99),
         ],
     }
     _release_for_next_round(biz, pipeline_id)
@@ -1617,14 +1619,15 @@ def test_first_framing_extracts_later_frames_when_the_opening_has_no_usable_fram
     assert first_frame["expectedPersonCount"] == 1
 
 
+@pytest.mark.parametrize("end_time", [0.2, 0.28])
 def test_first_framing_skips_later_frames_when_the_first_shot_is_too_short(
-    biz: BusinessConnection, _stub_domains: dict[str, Any]
+    biz: BusinessConnection, _stub_domains: dict[str, Any], end_time: float
 ) -> None:
-    """第一镜头本身不足 0.25 秒时没有可补抽的区间，直接停下。"""
+    """第一镜头还没到补抽的最早一帧（0.3 秒）就结束时，没有可补抽的区间，不白抽白检。"""
     biz.execute("DELETE FROM replica_pipeline_tasks")
-    slot = "ff-short-opening"
+    slot = f"ff-short-opening-{end_time}"
     pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
-    _stub_domains["version_payload"]["shot-1"]["shots"][0]["end_time"] = 0.2
+    _stub_domains["version_payload"]["shot-1"]["shots"][0]["end_time"] = end_time
     _stub_domains["version_payload"]["sfc-1"]["candidates"] = [_blurred_candidate("blurred", 0.0)]
     stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
     _release_for_next_round(biz, pipeline_id)

@@ -320,7 +320,13 @@ describe("SourceFrameSelection", () => {
       await screen.findByText(/选择人物清晰、无遮挡的画面/),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/后段画面也能作为人物与构图参考/),
+      screen.getByText(/开场 1 秒内以外的画面也能作为人物与构图参考/),
+    ).toBeInTheDocument();
+    // 候选标签与合成步骤共用同一个开场容差：0.5 秒算开场，1.5 秒才需要补开场衔接。
+    // 否则这里写「需补开场衔接」，合成步骤却显示「开场衔接（可选）」，客户无所适从。
+    expect(screen.getByText(/0\.5 秒 · 开场画面/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/1\.5 秒 · 后段画面，需补开场衔接/),
     ).toBeInTheDocument();
   });
 

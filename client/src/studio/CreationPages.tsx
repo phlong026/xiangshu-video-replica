@@ -62,6 +62,7 @@ import {
 import { CharacterSelection } from "../CharacterSelection";
 import { FirstFrameSelection } from "../FirstFrameSelection";
 import { isInsufficientCredits } from "../insufficientCredits";
+import { isOpeningFrame } from "../openingFrame";
 import {
   formatShotCardsForClipboard,
   promptTextFromShotTableClipboard,
@@ -86,7 +87,6 @@ import {
 } from "./live";
 import {
   type FinalReplicaSnapshot,
-  isOpeningFrame,
   PromptEditor,
   ReplicaFinalPromptControls,
   type ReplicaPreflightCheck,

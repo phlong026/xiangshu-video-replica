@@ -42,9 +42,10 @@ SOURCE_FRAME_SELECTION_KIND = "source_frame_selection"
 SOURCE_FRAME_SCHEMA_VERSION = "b4.source-frame.v2"
 SOURCE_FRAME_TIMESTAMPS_SECONDS = (0.5, 1.5, 2.5)
 # 自动复刻先抽开场 0.25 秒内的画面，一次最多五张；这一段没有清晰且有人的画面时，
-# 再从 0.3 秒到 0.9 秒补抽一次。逐帧检查要把每张画面送给视觉模型看（2026-10 生产
-# 实测每张约 8 秒，预算 60 秒），五张已接近上限，所以分两次抽而不是一次抽完。
-# 手动选帧仍沿用原时点。
+# 再从 0.3 秒到 0.9 秒补抽一次。分两次而不是一次抽完：逐帧检查要把每张画面都
+# 送给视觉模型看，多抽就多花调用成本和等待时间，而多数任务在第一步就有可用画面
+# （2026-12 生产 29 条开场失败样本回放，25 条只凭 0 秒那一帧就能过）；分开抽还能
+# 让已有任务的行为保持不变。手动选帧仍沿用原时点。
 REPLICA_OPENING_TIMESTAMPS = (0.0, 0.06, 0.12, 0.18, 0.24)
 REPLICA_OPENING_FALLBACK_TIMESTAMPS = (0.3, 0.45, 0.6, 0.75, 0.9)
 FFMPEG_TIMEOUT_SECONDS = 15
