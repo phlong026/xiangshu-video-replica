@@ -9,7 +9,7 @@ import {
   type PromptGenerationContext,
   type PromptReferencePlanItem,
 } from "../api";
-import { isOpeningFrame } from "../openingFrame";
+import { isOpeningFrame, type OpeningShotWindow } from "../openingFrame";
 import { anchorReplicaPromptToFirstFrame } from "./promptIdentity";
 import { hasRef2vaStructure } from "./referencePrompt";
 import { Button, Icon } from "./ui";
@@ -110,6 +110,7 @@ export function ReplicaFinalPromptControls({
   input,
   sourceDuration = 0,
   sourceFrameTimestamp,
+  firstShotWindow = null,
   showScriptPreview = true,
   scriptConfirmed,
   value,
@@ -123,6 +124,10 @@ export function ReplicaFinalPromptControls({
   input: Parameters<typeof replicaInputKey>[0];
   sourceDuration?: number;
   sourceFrameTimestamp?: number;
+  // 分镜第一镜头的时间窗。服务端合成时要求首帧「开场容差内且仍在第一镜头里」，
+  // 第一镜头不足 1 秒时，1 秒内的画面也要补开场衔接；传入后这里按同一规则提前显示
+  // 输入框，不必等客户点了合成才被拦。
+  firstShotWindow?: OpeningShotWindow | null;
   showScriptPreview?: boolean;
   scriptConfirmed?: boolean;
   value: string;
@@ -183,12 +188,13 @@ export function ReplicaFinalPromptControls({
     compressionConflictKey === key || sourceDuration > input.duration + 0.25;
   const extendsEnding =
     sourceDuration > 0 && sourceDuration < input.duration - 0.25;
-  // 服务端把「未知时间戳」(-1) 与「后段帧」(超过开场容差) 一起判为必须填开场衔接。草稿里的
-  // 时间戳没有恢复路径，未知是常态；把未知当成 0（视频开头）会在该必填时藏起输入框。
-  // 容差内但已不在第一镜头里的选帧服务端同样要衔接，这里判断不了，靠合成返回的 409
+  // 服务端把「未知时间戳」(-1)、「超过开场容差」和「容差内但不在第一镜头里」的选帧一起判为
+  // 必须填开场衔接。草稿里的时间戳没有恢复路径，未知是常态；把未知当成 0（视频开头）
+  // 会在该必填时藏起输入框。分镜还没读出时这里判断不了第一镜头，靠合成返回的 409
   // 记下 alignmentConflictKey 后补出输入框。
   const requiresOpeningAction =
-    alignmentConflictKey === key || !isOpeningFrame(sourceFrameTimestamp);
+    alignmentConflictKey === key ||
+    !isOpeningFrame(sourceFrameTimestamp, firstShotWindow);
   // 后段画面给默认开场衔接：用户不写也能合成，写了就按用户版本走。
   const defaultOpeningAction = requiresOpeningAction
     ? DEFAULT_OPENING_ACTION
@@ -239,7 +245,9 @@ export function ReplicaFinalPromptControls({
       reason:
         sourceFrameTimestamp === undefined || sourceFrameTimestamp < 0
           ? "首帧时间点未知，请说明如何从该画面开始。"
-          : "所选首帧不是视频开头，请填写开场衔接。",
+          : isOpeningFrame(sourceFrameTimestamp)
+            ? "所选首帧不在视频开头的第一镜头里，请填写开场衔接。"
+            : "所选首帧不是视频开头，请填写开场衔接。",
     },
   ];
   const blockingChecks = preflightChecks.filter(

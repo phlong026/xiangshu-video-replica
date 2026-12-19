@@ -6825,8 +6825,10 @@ async function requestGenerationJson<T>(
 // 改文案、重存分镜）。通用兜底文案（"上游内容已变化"）描述的是版本级联过期，套到
 // 这些 code 上会丢掉服务端已经给出的可行动原因，用户看不出该补哪一步。
 const GENERATION_CONFLICT_MESSAGES: Readonly<Record<string, string>> = {
+  // 不写「首帧不是视频开头」：第一镜头不足 1 秒时，1 秒内的画面也会被拦，客户对照
+  // 自己选的时间会以为系统判错。改成说结果和两条出路，对哪一种被拦原因都成立。
   FIRST_FRAME_ALIGNMENT_REQUIRED:
-    "首帧不是视频开头，请在「开场衔接」里写明如何从这张画面开始，再合成。",
+    "这张画面不能直接当作开场：请在「开场衔接」里写明如何从这张画面开始，或改选视频开头第一镜头里的画面，再合成。",
   TIMELINE_CONFIRMATION_REQUIRED:
     "源视频长于目标时长，请勾选压缩确认或调整目标时长，再合成。",
   SCRIPT_TAG_INVALID: "确认文案需为纯文本，请删除其中的提示词标签后重试。",

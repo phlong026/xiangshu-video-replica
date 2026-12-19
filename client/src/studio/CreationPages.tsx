@@ -62,7 +62,11 @@ import {
 import { CharacterSelection } from "../CharacterSelection";
 import { FirstFrameSelection } from "../FirstFrameSelection";
 import { isInsufficientCredits } from "../insufficientCredits";
-import { isOpeningFrame } from "../openingFrame";
+import {
+  isOpeningFrame,
+  type OpeningShotWindow,
+  openingShotWindow,
+} from "../openingFrame";
 import {
   formatShotCardsForClipboard,
   promptTextFromShotTableClipboard,
@@ -3299,6 +3303,10 @@ export function ReplicaPage() {
           : "尚无有效分镜版本，请先完成视频拆解。"),
   };
   const manualOpening = shotTableContext.manually_reviewed === true;
+  // 分镜第一镜头的时间窗：选帧面板的推荐与最后一步的开场衔接判定都用它，和服务端
+  // 合成时的判断同源（开场容差内还要落在第一镜头里）。分镜没读出时为空，两处退回
+  // 只看开场容差，仍由服务端在合成时把关。
+  const firstShotWindow = openingShotWindow(displayShots[0]);
   const savedOpening =
     manualOpening &&
     analysisVersionId &&
@@ -3822,6 +3830,7 @@ export function ReplicaPage() {
               analysisVersionId={analysisVersionId}
               currentShotCardVersionId={shotCardVersionId}
               firstFrameBusy={firstFrameBusy}
+              firstShotWindow={firstShotWindow}
               onFirstFrameBusyChange={setFirstFrameBusy}
               ratio={firstFramePreviewRatio}
               savedOpening={openingBlockedReason ? undefined : savedOpening}
@@ -3954,6 +3963,7 @@ export function ReplicaPage() {
                       sourceFrameTimestamp={
                         state.draft.sourceFrameTimestampSeconds
                       }
+                      firstShotWindow={firstShotWindow}
                       showScriptPreview={false}
                       scriptConfirmed={state.draft.script.confirmed}
                       upstreamChecks={[analysisCheck, shotSaveCheck]}
@@ -4094,6 +4104,7 @@ function ReplicaFirstFrameSection({
   analysisVersionId,
   currentShotCardVersionId,
   firstFrameBusy,
+  firstShotWindow,
   onFirstFrameBusyChange,
   ratio,
   savedOpening,
@@ -4105,6 +4116,9 @@ function ReplicaFirstFrameSection({
   analysisVersionId?: string;
   currentShotCardVersionId?: string;
   firstFrameBusy: boolean;
+  // 分镜第一镜头的时间窗，由页面算好传入：选帧面板按它推荐，出图前也按它判断
+  // 所选画面能否套用第一镜头的人物描述。
+  firstShotWindow: OpeningShotWindow | null;
   onFirstFrameBusyChange: (busy: boolean) => void;
   savedOpening?: { versionId: string; shot: ShotCard };
   openingBlockedReason?: string;
@@ -4226,8 +4240,9 @@ function ReplicaFirstFrameSection({
   const characterVersionId = characterSelection?.character_version_id ?? "";
   const sourceFrameSelectionId = sourceFrameSelection?.id ?? "";
   const timestamp = sourceFrameTimestamp(sourceFrameSelection);
-  // 手动选择的后段帧仍使用开场衔接，不能套用第一镜头的人物描述。
-  const isOpening = isOpeningFrame(timestamp);
+  // 手动选择的后段帧仍使用开场衔接，不能套用第一镜头的人物描述；第一镜头之外的画面
+  // 同理，哪怕它还在开场容差内（合成时服务端会要求补开场衔接）。
+  const isOpening = isOpeningFrame(timestamp, firstShotWindow);
   const openingVersionId =
     savedOpening &&
     isOpening &&
@@ -4567,6 +4582,7 @@ function ReplicaFirstFrameSection({
             >
               <SourceFrameSelection
                 candidatesAlwaysVisible
+                firstShotWindow={firstShotWindow}
                 onProcessingChange={setSourceFrameBusy}
                 onSelectionChange={handleSourceFrameChange}
                 projectId={projectId}

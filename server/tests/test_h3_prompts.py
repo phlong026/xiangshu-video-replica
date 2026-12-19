@@ -1107,6 +1107,11 @@ def test_opening_frame_inside_tolerance_but_outside_first_shot_still_needs_plan(
     with pytest.raises(HTTPException) as blocked:
         compile_replica_final_text(source_frame_time=0.9, **compile_kwargs)
     assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    # 0.9 秒在开场容差内，被拦的原因是「不在第一镜头」。提示要说清这一点并给出两条
+    # 出路；笼统写成「首帧来自视频中段」时，客户对照自己选的 0.9 秒会以为系统判错。
+    assert blocked.value.detail["message"] == (
+        "这张画面不能直接当作开场：请改选视频开头第一镜头里的画面，或填写开场衔接后再合成。"
+    )
     # 补了开场衔接就按用户确认的版本走，与超过容差的后段画面同一套规则。
     compile_replica_final_text(
         source_frame_time=0.9, opening_action="从人物已在画面中开始讲解", **compile_kwargs

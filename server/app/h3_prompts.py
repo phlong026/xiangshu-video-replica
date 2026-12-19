@@ -491,9 +491,11 @@ def compile_replica_final_text(
         opening_frame_requires_alignment(source_frame_time)
         or not _inside_first_shot(shot_payload, source_frame_time)
     ):
+        # 不写「首帧来自视频中段」：第一镜头不足开场容差时，1 秒内的画面也会走到这里，
+        # 客户对照自己选的时间会以为系统判错。改成说结果和两条出路，对哪一种原因都成立。
         conflict(
             "FIRST_FRAME_ALIGNMENT_REQUIRED",
-            "首帧来自视频中段或缺少开场时间记录，请选择开场帧或填写动作衔接方案。",
+            "这张画面不能直接当作开场：请改选视频开头第一镜头里的画面，或填写开场衔接后再合成。",
         )
     shot_payload = normalize_consistent_storyboard(shot_payload)
     if replace_scene:
