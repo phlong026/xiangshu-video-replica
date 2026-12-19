@@ -99,7 +99,7 @@ APILIO_REPLICA_PROMPT_MODEL = "gemini-4-carbon"
 APILIO_REPLICA_PROMPT_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.8-flash",)
 MAX_ANALYSIS_FALLBACK_MODELS = 1
 # 限流切换前只留礼貌性停顿；是否有独立配额仍需真实账户验证。
-# 租约 10 分钟、单次调用上限 240s，因此最多只尝试一个备选。
+# 租约 13 分钟（主流程可用约 555 秒）、单次调用上限 240s，因此最多只尝试一个备选。
 FAILOVER_RETRY_WAIT_SECONDS = 2.0
 
 # 结构化运动枚举：拆解结果必须对“人物是否在动、机位是否在动”显式表态，
@@ -422,8 +422,9 @@ def _analysis_payload_is_empty(payload: dict[str, Any]) -> bool:
 def _is_timeout_failure(exc: Exception) -> bool:
     """区分网络超时与连接失败——仅作诊断分类（``failure_kind``）。
 
-    两者都不可自动重试（决策 D5 经评审 #1 修订）：断连可能发生在请求已提交
-    之后，异常本身无法证明「请求未到达对端」。
+    两者都不在同模型上自动重试（决策 D5 经评审 #1 修订）：断连可能发生在请求
+    已提交之后，异常本身无法证明「请求未到达对端」。视频入口对超时会换备选
+    模型，连接失败仍不自动重发，见 ``_should_switch_video_model``。
     """
     if isinstance(exc, TimeoutError):
         return True
@@ -475,11 +476,13 @@ class _BudgetTracker:
 
 
 def _is_auto_retryable(failure: AnalysisProviderFailed) -> bool:
-    """同模型自动重试的白名单；换道与否仍由 ``_should_try_fallback`` 决定。
+    """同模型自动重试的白名单；换道与否另由换道判定决定（``_should_try_fallback``
+    与视频入口的 ``_should_switch_video_model``）。
 
-    网络类失败一律不自动重试（评审变更集 #1）：``RemoteDisconnected`` 等断连
-    可能发生在请求已提交之后，无法从异常证明「请求未到达对端」，盲目重发会
-    叠加一次结果不确定的付费调用；这类失败交由用户重新提交。
+    网络类失败一律不在同模型上自动重试（评审变更集 #1）：``RemoteDisconnected``
+    等断连可能发生在请求已提交之后，无法从异常证明「请求未到达对端」，盲目重发
+    会叠加一次结果不确定的付费调用。视频入口的超时失败改为换备选模型
+    （``_should_switch_video_model``），其余仍交由用户重新提交。
     """
     if failure.failure_phase == HTTP_FAILURE_PHASE:
         status = failure.http_status
@@ -640,9 +643,10 @@ class UrllibApilioChatTransport:
             raise AnalysisProviderFailed(
                 f"视频分析请求失败（{reason}）",
                 failure_phase=NETWORK_FAILURE_PHASE,
-                # 对用户「可重试」；但自动重试一律关闭（决策 D5 经评审 #1 修订）：
+                # 对用户「可重试」；同模型不自动重试（决策 D5 经评审 #1 修订）：
                 # 断连可能发生在请求已提交之后，重发会叠加一次结果不确定的付费
-                # 调用。failure_kind 仅作诊断，不再驱动任何重试分支。
+                # 调用。failure_kind 区分超时与连接失败：视频入口对超时换备选
+                # 模型，连接失败不自动重发。
                 retryable=True,
                 upstream_diagnostic={
                     "http_status": None,
@@ -1106,10 +1110,10 @@ class ApilioGemini:
         *,
         tracker: _BudgetTracker | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """按「主模型 → 备选模型」顺序尝试，把限流/下线从任务失败降级为换道。
+        """按「主模型 → 备选模型」顺序尝试，把上游故障从任务失败降级为换道。
 
-        只对 429 和上游明确报告模型不可用的 400/404 切换。网络超时可能
-        已被上游受理，盲目换模型会重复一次结果不确定的付费调用。
+        不带预算的入口只对 429 和上游明确报告模型不可用的 400/404 切换；带预算
+        的视频入口（生产任务）另对 5xx 与超时切换，见 ``_should_switch_video_model``。
 
         传入 ``tracker``（仅视频入口）时额外获得：每次发起新请求前的截止
         时间校验（剩余租约不足一次完整调用就停）、全局物理请求次数上限、
@@ -1123,8 +1127,13 @@ class ApilioGemini:
         for index, model in enumerate(models):
             payload["model"] = model
             if last_failure is not None:
-                # 换道仍按既有语义：只有 429 / 明确下线才允许尝试备选模型。
-                if not _should_try_fallback(last_failure, model=models[index - 1]):
+                # 换道：文本入口只认 429 / 明确下线；视频入口（带预算）另加 5xx 与超时。
+                allowed = (
+                    _should_switch_video_model(last_failure, model=models[index - 1])
+                    if tracker is not None
+                    else _should_try_fallback(last_failure, model=models[index - 1])
+                )
+                if not allowed:
                     break
                 logger.warning(
                     "%s 视频拆解模型 %s 请求失败（phase=%s status=%s），切换备选模型 %s",
@@ -1329,6 +1338,24 @@ def _should_try_fallback(failure: AnalysisProviderFailed, *, model: str) -> bool
         r"(?:not available|unavailable|not found|does not exist|deprecated|retired)\b"
     )
     return bool(re.search(model_unavailable, reason, re.IGNORECASE))
+
+
+def _should_switch_video_model(failure: AnalysisProviderFailed, *, model: str) -> bool:
+    """视频入口的换道判定：通用规则之外，5xx 与超时也换备选模型（2026-12-19 用户拍板）。
+
+    5xx 是上游明确报错、没有产出结果，换道不会多付。超时那一次请求可能已被
+    上游受理并计费，换道等于接受「平台多付一次」来换任务不整条失败；同模型
+    不重发（``_is_auto_retryable`` 对网络类失败仍为假），直接换道。连接失败
+    （断连、拒绝连接）不是超时，沿用「结果未知不自动重发」。只对带调用预算的
+    视频入口生效，文本入口与优化器仍用 ``_should_try_fallback``。
+    """
+    if _should_try_fallback(failure, model=model):
+        return True
+    if failure.failure_phase == HTTP_FAILURE_PHASE:
+        return failure.http_status is not None and failure.http_status >= 500
+    return failure.failure_phase == NETWORK_FAILURE_PHASE and (
+        (failure.upstream_diagnostic or {}).get("failure_kind") == "timeout"
+    )
 
 
 def _with_failover_note(

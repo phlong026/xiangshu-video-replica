@@ -85,8 +85,12 @@ logger = logging.getLogger(__name__)
 # Must track the upload precheck: a video that passed upload at 15.05s has to stay
 # analysable instead of being rejected as an invalid request.
 MAX_ANALYSIS_DURATION_SECONDS = MAX_DURATION_SECONDS + DURATION_ROUNDING_TOLERANCE_SECONDS
-ANALYSIS_TASK_LEASE_MINUTES = 10
-# 拆解任务调用预算（方案 T4/T6）：租约 10 分钟 − 预处理与落库缓冲。预算在
+# 13 分钟：主模型一次外呼超时（240 秒）之后，要容得下备选模型再发一次完整调用，
+# 并给源片复核留出预留时间。10 分钟时一次超时之后剩余时间不够再发一次，「超时
+# 换道」永远发不出去（2026-12-19）。代价是 worker 崩溃后，任务要等 13 分钟
+# （原 10 分钟）才被判为执行中断、提示客户重新拆解。
+ANALYSIS_TASK_LEASE_MINUTES = 13
+# 拆解任务调用预算（方案 T4/T6）：租约时长 − 预处理与落库缓冲。预算在
 # 发起每个 provider 请求前校验，重试、换道、token 回退都被同一截止线约束；
 # 初稿/格式修复须给独立源片复核保留时间和一次请求机会。
 ANALYSIS_CALL_BUDGET_SECONDS = ANALYSIS_TASK_LEASE_MINUTES * 60 - 90

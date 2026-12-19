@@ -3,11 +3,15 @@
 背景：gemini-3.8-flash 是当前拆解主模型，线上频繁 429 限流；任务一旦失败
 只能等用户手动重试。另据 2026-09-20 事故复盘，上游下线某个模型时表现为
 HTTP 400 全量失败。这两类「换个模型就能活」的失败都不该烧掉一次用户任务。
+
+2026-12-19 起视频入口（带调用预算）在 5xx 与超时后也换备选模型；不带预算的
+文本类入口保持「只在明确被拒或模型不可用时切换」。
 """
 
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Mapping
 from typing import Any, cast
 
@@ -19,9 +23,12 @@ from app.analysis import (
     APILIO_ANALYSIS_MODEL,
     FAILOVER_RETRY_WAIT_SECONDS,
     HTTP_FAILURE_PHASE,
+    NETWORK_FAILURE_PHASE,
     REQUEST_FAILURE_PHASE,
+    SOURCE_REVIEW_HANDOFF_SECONDS,
     AnalysisProviderFailed,
     ApilioGemini,
+    UrllibApilioChatTransport,
     VideoCallBudget,
     parse_analysis_fallback_models,
 )
@@ -286,7 +293,10 @@ def test_auth_failure_does_not_waste_backup_attempts() -> None:
     ],
 )
 def test_non_model_http_failure_does_not_try_backup(status: int, reason: str) -> None:
-    """非模型类 400/404/500 不换道，也不降级重发（视频入口本就发 json_object）。"""
+    """不带预算的入口里，非模型类 400/404/500 不换道，也不降级重发（视频入口本就发 json_object）。
+
+    视频入口（带预算）的 5xx 换道见 test_budgeted_primary_server_error_reaches_backup。
+    """
     failure = AnalysisProviderFailed(
         reason,
         http_status=status,
@@ -305,6 +315,7 @@ def test_non_model_http_failure_does_not_try_backup(status: int, reason: str) ->
 
 
 def test_network_timeout_does_not_repeat_ambiguous_paid_call() -> None:
+    """不带调用预算的入口（文本类）保持原行为：超时后不重发、不换道。"""
     failure = AnalysisProviderFailed("upstream timeout", failure_phase="network", retryable=True)
     provider, transport = _provider([failure, _success_body()])
 
@@ -313,6 +324,115 @@ def test_network_timeout_does_not_repeat_ambiguous_paid_call() -> None:
 
     assert caught.value is failure
     assert transport.requested_models == [PRIMARY]
+
+
+def _server_error() -> AnalysisProviderFailed:
+    return AnalysisProviderFailed(
+        "视频拆解服务拒绝了请求（HTTP 500）：server error",
+        http_status=500,
+        failure_phase=HTTP_FAILURE_PHASE,
+        retryable=True,
+        upstream_diagnostic={
+            "http_status": 500,
+            "failure_phase": HTTP_FAILURE_PHASE,
+            "reason": "server error",
+        },
+    )
+
+
+def _network_failure(kind: str, reason: str) -> AnalysisProviderFailed:
+    return AnalysisProviderFailed(
+        f"视频分析请求失败（{reason}）",
+        failure_phase=NETWORK_FAILURE_PHASE,
+        retryable=True,
+        upstream_diagnostic={
+            "http_status": None,
+            "failure_phase": NETWORK_FAILURE_PHASE,
+            "reason": reason,
+            "failure_kind": kind,
+        },
+    )
+
+
+def test_budgeted_primary_server_error_reaches_backup() -> None:
+    """视频入口主模型 5xx：同模型重试用尽后换备选模型（2026-12-19 用户拍板）。
+
+    5xx 是上游明确报错、没有产出结果，换道不会叠加一次结果不确定的付费调用。
+    """
+    provider, transport = _budgeted_provider(
+        [_server_error(), _server_error(), _server_error(), _success_body()],
+        budget=VideoCallBudget(attempt_deadline=float("inf")),
+    )
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
+
+
+def test_budgeted_primary_timeout_switches_straight_to_backup() -> None:
+    """视频入口主模型超时：不在同模型上重发，直接换备选模型（2026-12-19 用户拍板）。
+
+    超时那一次可能已被上游受理，换道等于接受「平台多付一次」来换任务不整条
+    失败；客户仍只结算一次。
+    """
+    provider, transport = _budgeted_provider(
+        [_network_failure("timeout", "TimeoutError"), _success_body()],
+        budget=VideoCallBudget(attempt_deadline=float("inf")),
+    )
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
+
+
+def test_budgeted_connect_failure_does_not_switch_models() -> None:
+    """连接失败（断连、拒绝连接）不是超时：请求未必送达、结果未知，沿用不自动重发。"""
+    provider, transport = _budgeted_provider(
+        [_network_failure("connect", "RemoteDisconnected"), _success_body()],
+        budget=VideoCallBudget(attempt_deadline=float("inf")),
+    )
+
+    with pytest.raises(AnalysisProviderFailed) as caught:
+        provider.analyze(video_uri="https://example.com/reference.mp4", duration_seconds=15.0)
+
+    assert transport.requested_models == [PRIMARY]
+    assert BACKUP not in str(caught.value)
+
+
+def test_budget_exhausted_after_timeout_does_not_claim_backup_was_tried() -> None:
+    provider, transport = _budgeted_provider(
+        [_network_failure("timeout", "TimeoutError"), _success_body()],
+        budget=VideoCallBudget(attempt_deadline=float("inf"), max_provider_calls=1),
+    )
+
+    with pytest.raises(AnalysisProviderFailed) as caught:
+        provider.analyze(video_uri="https://example.com/reference.mp4", duration_seconds=15.0)
+
+    assert transport.requested_models == [PRIMARY]
+    assert caught.value.failover_note is None
+
+
+def test_production_budget_leaves_room_for_a_timeout_then_the_backup() -> None:
+    """拿主拆解链路的真实预算：主模型一次外呼超时后，剩余时间要够备选模型再发一次完整调用。
+
+    租约 10 分钟时主流程截止线只有 375 秒，一次 240 秒的超时之后不够再发一次，
+    「超时换道」永远发不出去。
+    """
+    budget = analysis_routes.analysis_call_budget()
+    main_flow_seconds = (
+        budget.attempt_deadline
+        - time.monotonic()
+        - (budget.source_review_timeout_seconds + SOURCE_REVIEW_HANDOFF_SECONDS)
+    )
+    one_call = UrllibApilioChatTransport().timeout_seconds
+    # 60 秒留给 ffprobe、场景检测与签名等预处理。
+    assert main_flow_seconds >= 2 * one_call + 60
 
 
 def test_request_phase_failure_does_not_try_backups() -> None:
