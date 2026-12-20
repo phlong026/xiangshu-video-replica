@@ -189,10 +189,14 @@ def test_review_budget_reserves_time_and_one_request(monkeypatch: pytest.MonkeyP
     assert not tracker.can_start(240)
     assert tracker.can_start(120, source_review=True)
     tracker.calls_used = 3
+    # 主模型「首发 + 2 次重试」用满后，主流程仍须给备选模型留出一次请求；
+    # 预留只压缩上限，不能把备选模型的名单一起挤掉。
+    assert tracker.can_start(1)
+    tracker.calls_used = 4
     assert not tracker.can_start(1)
     assert tracker.can_start(120, source_review=True)
-    tracker.calls_used = 4
-    assert not tracker.can_start(1, source_review=True)
+    tracker.calls_used = 5
+    assert not tracker.can_start(120, source_review=True)
 
 
 def test_long_storyboard_reserves_review_without_changing_prompt_mode(

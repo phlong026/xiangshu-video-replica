@@ -89,19 +89,8 @@ class OralDomainError(Exception):
 class OralCompatibilityRepairError(OralDomainError):
     """A repair failed after the route needs a fresh transaction to record it."""
 
-    def __init__(self, original_asset_id: str, compatible_object_key: str | None = None) -> None:
+    def __init__(self) -> None:
         super().__init__("视频兼容处理失败，请重试。")
-        self.original_asset_id = original_asset_id
-        self.compatible_object_key = compatible_object_key
-
-
-@dataclass(frozen=True)
-class AvatarCompatibilityRepairResult:
-    """Durable repair result plus the object whose commit outcome may be unknown."""
-
-    avatar: dict[str, Any]
-    original_asset_id: str
-    compatible_object_key: str | None
 
 
 class OralConflictError(OralDomainError):
@@ -1655,113 +1644,40 @@ def _clean_clone_title(title: str) -> str:
     return clean
 
 
-def _repair_avatar_video_compatibility_prototype(
-    conn: BusinessConnection, *, actor: CurrentUser, avatar_id: str, storage: StorageAdapter
-) -> dict[str, Any]:
-    """Create/reuse a local preview derivative without touching vendor or billing."""
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="oral.avatar.compatibility",
-        entity_type="oral_avatar",
-        entity_id=avatar_id,
-    )
-    avatar = conn.execute(
-        "SELECT * FROM oral_avatars WHERE id = %s AND owner_user_id = %s FOR UPDATE",
-        (avatar_id, actor.id),
-    ).fetchone()
-    if avatar is None or avatar["deleted_at"] is not None:
-        raise OralResourceNotFoundError("口播分身不存在")
-    if avatar["status"] != "READY" or avatar["source_kind"] != "VIDEO":
-        raise OralDomainError("仅已就绪的视频分身可修复预览")
-    original_id = str(avatar["original_source_asset_id"] or avatar["source_asset_id"])
-    compatible_id = _ready_video_compatible_asset(
-        conn,
-        actor=actor,
-        original_asset_id=original_id,
-        storage=storage,
-    )
-    if compatible_id is not None:
-        conn.execute(
-            "UPDATE oral_avatars SET source_asset_id = %s WHERE id = %s",
-            (compatible_id, avatar_id),
-        )
-        return dict(
-            conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone()
-        )
-    asset = require_asset_access(
-        conn, actor=actor, asset_id=original_id, action="oral.avatar.compatibility"
-    )
-    if not str(asset["content_type"]).startswith("video/"):
-        raise OralDomainError("原始素材不是视频")
-    try:
-        ref = storage_object_ref_from_uri(str(asset["storage_uri"]))
-        require_storage_match(storage, ref)
-        content = read_uploaded_object(
-            storage,
-            ref.key,
-            expected_size=int(asset["size_bytes"]),
-            max_bytes=ORAL_SOURCE_MAX_BYTES["video"],
-        )
-        inspected = inspect_media_bytes(content, suffix=".mp4", expected_type="video")
-        if inspected.width is None or inspected.height is None:
-            raise OralDomainError("原始视频尺寸无效")
-        normalized = normalize_generated_video(
-            content,
-            target_width=inspected.width,
-            target_height=inspected.height,
-            max_duration_seconds=None,
-        )
-        compatible_id = str(uuid4())
-        stored = storage.put_object(
-            f"materials/compatible/{actor.id}/{original_id}/{compatible_id}.mp4",
-            normalized.content,
-            content_type="video/mp4",
-        )
-    except Exception as exc:
-        conn.execute(
-            "INSERT INTO video_compat_derivatives "
-            "(original_asset_id, compatible_asset_id, status, error_message) "
-            "VALUES (%s, NULL, 'FAILED', %s) ON CONFLICT (original_asset_id) "
-            "DO UPDATE SET compatible_asset_id = NULL, status = 'FAILED', "
-            "error_message = EXCLUDED.error_message "
-            "WHERE video_compat_derivatives.status <> 'READY'",
-            (original_id, "视频兼容处理失败，请重试。"),
-        )
-        if isinstance(exc, OralDomainError):
-            raise
-        raise OralDomainError("视频兼容处理失败，请重试。") from exc
-    conn.execute(
-        "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
-        "content_type, metadata_json, created_by_user_id) VALUES "
-        "(%s, NULL, 'oral_compatible_video', %s, %s, %s, 'video/mp4', %s, %s)",
-        (
-            compatible_id,
-            stored.uri,
-            hashlib.sha256(normalized.content).hexdigest(),
-            stored.size,
-            json.dumps({"compatibility_derived_from": original_id}),
-            actor.id,
-        ),
-    )
-    conn.execute(
-        "INSERT INTO video_compat_derivatives "
-        "(original_asset_id, compatible_asset_id, status, error_message) "
-        "VALUES (%s, %s, 'READY', NULL) ON CONFLICT (original_asset_id) "
-        "DO UPDATE SET compatible_asset_id = EXCLUDED.compatible_asset_id, "
-        "status = 'READY', error_message = NULL",
-        (original_id, compatible_id),
-    )
-    conn.execute(
-        "UPDATE oral_avatars SET source_asset_id = %s WHERE id = %s", (compatible_id, avatar_id)
-    )
-    return dict(conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone())
+@dataclass(frozen=True)
+class AvatarCompatibilityTranscoded:
+    """事务外转码产物；落库前的所有事实都只存在这一份快照里。"""
+
+    compatible_asset_id: str
+    object_key: str
+    storage_uri: str
+    size_bytes: int
+    sha256: str
 
 
-def repair_avatar_video_compatibility(
+@dataclass(frozen=True)
+class AvatarCompatibilityPrepared:
+    """事务一校验通过、等待转码的快照；``reused_avatar`` 非空表示已复用现成衍生品。"""
+
+    avatar_id: str
+    actor_id: str
+    original_asset_id: str
+    storage_uri: str
+    expected_size_bytes: int
+    reused_avatar: dict[str, Any] | None = None
+
+
+def prepare_avatar_video_compatibility(
     conn: BusinessConnection, *, actor: CurrentUser, avatar_id: str, storage: StorageAdapter
-) -> AvatarCompatibilityRepairResult:
-    """Create or reuse a local preview derivative without vendor or billing work."""
+) -> AvatarCompatibilityPrepared:
+    """事务一：校验与加锁，不写任何衍生品资产行，也不做任何媒体处理。
+
+    转码（读对象、probe、重编码、上传）全部移到事务外：它一吃满
+    idle-in-transaction 护栏，连接池会被整批拖垮（2026-12-04 生产事故）。
+    这里的行锁随本事务结束即释放，不横跨转码；真正的互斥在落库事务里
+    （见 ``complete_avatar_video_compatibility``）。唯一会写的时刻是已有
+    ``READY`` 衍生品：直接把分身改指过去并返回，不再转码。
+    """
     require_not_auditor(
         conn,
         actor=actor,
@@ -1786,7 +1702,8 @@ def repair_avatar_video_compatibility(
         raise OralDomainError("原始素材不是视频")
 
     # Avatar rows are distinct for old clones.  Locking their common original
-    # serializes repairs and material-side conversion, leaving one derivative.
+    # keeps concurrent repairs' reuse checks consistent inside this transaction;
+    # the lock is released when it ends and does not span the transcode.
     conn.execute("SELECT id FROM assets WHERE id = %s FOR UPDATE", (original_id,)).fetchone()
     compatible_id = _ready_video_compatible_asset(
         conn,
@@ -1803,80 +1720,150 @@ def repair_avatar_video_compatibility(
         )
         row = conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone()
         assert row is not None
-        return AvatarCompatibilityRepairResult(
-            avatar=dict(row),
+        return AvatarCompatibilityPrepared(
+            avatar_id=avatar_id,
+            actor_id=actor.id,
             original_asset_id=original_id,
-            compatible_object_key=None,
+            storage_uri=str(asset["storage_uri"]),
+            expected_size_bytes=int(asset["size_bytes"]),
+            reused_avatar=dict(row),
         )
+    return AvatarCompatibilityPrepared(
+        avatar_id=avatar_id,
+        actor_id=actor.id,
+        original_asset_id=original_id,
+        storage_uri=str(asset["storage_uri"]),
+        expected_size_bytes=int(asset["size_bytes"]),
+    )
 
-    stored_key: str | None = None
+
+def transcode_avatar_video_compatibility(
+    prepared: AvatarCompatibilityPrepared, *, storage: StorageAdapter
+) -> AvatarCompatibilityTranscoded:
+    """事务外：读原始对象、probe、收画幅重编码并上传衍生品。
+
+    此段不持有任何数据库连接；失败只是「没有产出」，不会留下半写状态。
+    上传成功之后、落库之前出错，只会多出一个没有对应行的存储对象，
+    由路由的对账事务按引用门控清理。
+    """
     try:
-        ref = storage_object_ref_from_uri(str(asset["storage_uri"]))
-        require_storage_match(storage, ref)
         content = read_uploaded_object(
             storage,
-            ref.key,
-            expected_size=int(asset["size_bytes"]),
+            storage_object_ref_from_uri(prepared.storage_uri).key,
+            expected_size=prepared.expected_size_bytes,
             max_bytes=ORAL_SOURCE_MAX_BYTES["video"],
         )
         inspected = inspect_media_bytes(content, suffix=".mp4", expected_type="video")
         if inspected.width is None or inspected.height is None:
             raise OralDomainError("原始视频尺寸无效")
+        # 兼容预览没有成片级画幅需求：按口播接口既有的 1920×1080 约定收窄并改用
+        # 快预设。按原分辨率转码 4K 素材时 ffmpeg 曾被内核 OOM 杀（2026-12-04）。
         normalized = normalize_generated_video(
             content,
             target_width=inspected.width,
             target_height=inspected.height,
             max_duration_seconds=None,
+            cap_within_hd=True,
+            preset="veryfast",
         )
         compatible_id = str(uuid4())
         stored = storage.put_object(
-            f"materials/compatible/{actor.id}/{original_id}/{compatible_id}.mp4",
+            f"materials/compatible/{prepared.actor_id}/{prepared.original_asset_id}/"
+            f"{compatible_id}.mp4",
             normalized.content,
             content_type="video/mp4",
         )
-        stored_key = stored.key
-        conn.execute(
-            "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
-            "content_type, metadata_json, created_by_user_id) VALUES "
-            "(%s, NULL, 'oral_compatible_video', %s, %s, %s, 'video/mp4', %s, %s)",
-            (
-                compatible_id,
-                stored.uri,
-                hashlib.sha256(normalized.content).hexdigest(),
-                stored.size,
-                json.dumps({"compatibility_derived_from": original_id}),
-                actor.id,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO video_compat_derivatives "
-            "(original_asset_id, compatible_asset_id, status, error_message) "
-            "VALUES (%s, %s, 'READY', NULL) ON CONFLICT (original_asset_id) "
-            "DO UPDATE SET compatible_asset_id = EXCLUDED.compatible_asset_id, "
-            "status = 'READY', error_message = NULL "
-            "WHERE video_compat_derivatives.status <> 'READY'",
-            (original_id, compatible_id),
+    except OralDomainError as exc:
+        raise OralCompatibilityRepairError() from exc
+    except Exception as exc:
+        # 存储后端不匹配、解码失败等底层异常统一转成可重试的领域失败，
+        # 由路由打开独立事务记 FAILED——与旧行为保持一致（422 可重试）。
+        # 原因不外泄给客户，但必须落日志，否则线上只能看到一句「请重试」。
+        logger.warning("oral avatar compatibility transcode failed: %s", type(exc).__name__)
+        raise OralCompatibilityRepairError() from exc
+    return AvatarCompatibilityTranscoded(
+        compatible_asset_id=compatible_id,
+        object_key=stored.key,
+        storage_uri=stored.uri,
+        size_bytes=stored.size,
+        sha256=hashlib.sha256(normalized.content).hexdigest(),
+    )
+
+
+def complete_avatar_video_compatibility(
+    conn: BusinessConnection,
+    *,
+    actor: CurrentUser,
+    prepared: AvatarCompatibilityPrepared,
+    transcoded: AvatarCompatibilityTranscoded,
+    storage: StorageAdapter,
+) -> dict[str, Any]:
+    """事务二：凭已上传产物原子落库（资产、衍生品、分身引用），返回落库后的分身行。
+
+    转码移出事务后，两个并发修复可能各自转出一份产物。落库前先取锁再检查：
+    已有 ``READY`` 赢家则放弃自己的产物（引用门控删除）并指向赢家的资产
+    ——同一原始素材永远只保留一份衍生品。
+    """
+    # 行不存在时 FOR UPDATE 锁不到任何东西，检查-插入会竞态；事务级咨询锁
+    # 按原始素材串行化走这条路径的落库者（计费层同款先例），后到者在锁上
+    # 等到赢家提交后再读，必然看到 READY。素材上传侧的兼容转存不取这把锁；
+    # 下面的 upsert 带 ``WHERE status <> 'READY'``，不会覆盖它们写好的行。
+    conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+        (f"oral-compat:{prepared.original_asset_id}",),
+    )
+    relation = conn.execute(
+        "SELECT compatible_asset_id, status FROM video_compat_derivatives "
+        "WHERE original_asset_id = %s",
+        (prepared.original_asset_id,),
+    ).fetchone()
+    if relation is not None and relation["status"] == "READY" and relation["compatible_asset_id"]:
+        winner_id = str(relation["compatible_asset_id"])
+        content_store.delete_object_if_unreferenced(
+            conn, storage, transcoded.object_key, actor_id=prepared.actor_id
         )
         conn.execute(
             "UPDATE oral_avatars SET source_asset_id = %s, "
             "original_source_asset_id = COALESCE(original_source_asset_id, %s), "
             "updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-            (compatible_id, original_id, avatar_id),
+            (winner_id, prepared.original_asset_id, prepared.avatar_id),
         )
-    except Exception as exc:
-        # The enclosing writer may now be aborted.  The route opens one fresh
-        # transaction to check references, delete only an orphan, and record a
-        # retryable failure.  Deleting here could race a commit whose outcome is
-        # no longer observable from this connection.
-        raise OralCompatibilityRepairError(original_id, stored_key) from exc
-
-    row = conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (avatar_id,)).fetchone()
-    assert row is not None
-    return AvatarCompatibilityRepairResult(
-        avatar=dict(row),
-        original_asset_id=original_id,
-        compatible_object_key=stored_key,
+        row = conn.execute(
+            "SELECT * FROM oral_avatars WHERE id = %s", (prepared.avatar_id,)
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+    conn.execute(
+        "INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes, "
+        "content_type, metadata_json, created_by_user_id) VALUES "
+        "(%s, NULL, 'oral_compatible_video', %s, %s, %s, 'video/mp4', %s, %s)",
+        (
+            transcoded.compatible_asset_id,
+            transcoded.storage_uri,
+            transcoded.sha256,
+            transcoded.size_bytes,
+            json.dumps({"compatibility_derived_from": prepared.original_asset_id}),
+            prepared.actor_id,
+        ),
     )
+    conn.execute(
+        "INSERT INTO video_compat_derivatives "
+        "(original_asset_id, compatible_asset_id, status, error_message) "
+        "VALUES (%s, %s, 'READY', NULL) ON CONFLICT (original_asset_id) "
+        "DO UPDATE SET compatible_asset_id = EXCLUDED.compatible_asset_id, "
+        "status = 'READY', error_message = NULL "
+        "WHERE video_compat_derivatives.status <> 'READY'",
+        (prepared.original_asset_id, transcoded.compatible_asset_id),
+    )
+    conn.execute(
+        "UPDATE oral_avatars SET source_asset_id = %s, "
+        "original_source_asset_id = COALESCE(original_source_asset_id, %s), "
+        "updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+        (transcoded.compatible_asset_id, prepared.original_asset_id, prepared.avatar_id),
+    )
+    row = conn.execute("SELECT * FROM oral_avatars WHERE id = %s", (prepared.avatar_id,)).fetchone()
+    assert row is not None
+    return dict(row)
 
 
 def reconcile_avatar_video_compatibility_after_write_error(

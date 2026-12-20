@@ -185,11 +185,11 @@ def customer_app(monkeypatch: pytest.MonkeyPatch, route_state: str) -> Iterator[
     # so inert fakes are enough for dependency resolution.
     from app.character_identity_routes import get_character_storage
     from app.first_frame_routes import get_image_provider
-    from app.media_routes import get_media_storage, get_video_probe
+    from app.media_routes import get_request_media_storage, get_video_probe
     from app.source_frame_routes import get_source_frame_extractor
 
     for dep in (
-        get_media_storage,
+        get_request_media_storage,
         get_image_provider,
         get_character_storage,
         get_source_frame_extractor,

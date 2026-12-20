@@ -119,7 +119,10 @@ def _env_threshold(name: str, default: float) -> float:
 
 
 MAX_SCENE_CONTACT_SHEET_QUALITY_ATTEMPTS = 2
+# 自动采用线：达到即由全自动复刻直接确认首帧。
 MIN_FIRST_FRAME_IDENTITY_SCORE = 0.78
+# 人工确认线：0.70~0.78 相似度中等，不自动采用也不判死，留给人工选图。
+MIN_FIRST_FRAME_IDENTITY_REVIEW_SCORE = 0.70
 MIN_FIRST_FRAME_RECONSTRUCTION_SCORE = 0.75
 MIN_FIRST_FRAME_OUTFIT_SCORE = 0.7
 # 五视图身份总分阈值可由环境变量调整（2026-12-10 热修背景：12-05 收紧为
@@ -149,11 +152,15 @@ APILIO_OUTPUT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"
 )
+# 生图与质检对「文字」必须用同一口径：叠加字幕要清除，场景招牌要保留；目标人物
+# 工装上的品牌字不要求渲染——图片模型写不对中文，工装写着品牌名时会把字渲成
+# 错字或别家公司名（2026-12-04 生产实测）。
 FIRST_FRAME_NO_TEXT_CONSTRAINT = (
     "硬性输出约束（优先级最高）：去除原图中的叠加字幕、叠加标题和后期文字标签，"
     "不得新增这些覆盖文字。只清除后期叠加层，并用周围场景的自然纹理补全；"
-    "最终采用的人物衣物、随身物品和最终场景本身的文字与 Logo 保持原样，"
-    "不得抹除或改写。"
+    "目标人物的衣物、鞋履、安全帽、背心和随身物品上不要渲染品牌名、公司名、标语或"
+    "文字标识，参考造型上如有这类文字则省略文字，只保留款式与配色；"
+    "最终场景本身的招牌文字与 Logo 保持原样，不得抹除或改写。"
 )
 _VISIBLE_PERSON_COUNT_RULE = (
     "person_count 只统计该图中不同的实际可见真人，包括局部露出的人。"
@@ -441,6 +448,15 @@ class RetryableImageProviderFailed(ImageProviderFailed):
     def __init__(self, message: str, *, rate_limited: bool = False) -> None:
         super().__init__(message)
         self.rate_limited = rate_limited
+
+
+class ImageProviderResultUnusable(ImageProviderFailed):
+    """上游已报成功，但返回的结果不可用（缺图、空图、张数不符、数据读不出）。
+
+    这张回执已经用完：再查同一条只会拿到同一份结果，要拿到能用的图只能重新
+    提交，任务层据此让手动任务自动重新提交一次。``ImageProviderFailed`` 的其余
+    情形——提交应答读不出任务号、轮询状态读不出——上游结果未知，不能这样处理。
+    """
 
 
 class FirstFrameQualityInspectorFailed(RuntimeError):
@@ -899,6 +915,18 @@ class ApilioImageProvider:
 
     def _parse_response(self, raw_body: bytes, *, output_count: int) -> list[GeneratedImage]:
         try:
+            return self._parse_success_payload(raw_body, output_count=output_count)
+        except RetryableImageProviderFailed:
+            # 下载结果图时的超时或 5xx：上游任务已完成，续查同一张回执就能再取，
+            # 不算「结果不可用」，留给任务层按回执续查。
+            raise
+        except ImageProviderFailed as exc:
+            # 走到这里上游已报成功：拿不到能用的图就只能重新提交，标记出来让任务层
+            # 据此处理。轮询状态读不出之类的失败不经过这里，回执照旧保留。
+            raise ImageProviderResultUnusable(str(exc)) from exc
+
+    def _parse_success_payload(self, raw_body: bytes, *, output_count: int) -> list[GeneratedImage]:
+        try:
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ImageProviderFailed("Apilio returned invalid JSON") from exc
@@ -1030,6 +1058,8 @@ class ApilioFirstFrameQualityInspector:
                     "服装、数量、位置、动作和遮挡关系时为 true。"
                     "text_detected 只标记残留或新增的叠加字幕、标题、贴纸、水印等后期覆盖层。"
                     "原有工装、随身物品的标识和场景招牌等实物文字不计入 text_detected。"
+                    "outfit_match_score 只比对服装款式、配色和配饰类型，不要求出现品牌名"
+                    "或文字标识，服饰上没有文字不算不符。"
                     "候选服装要求为："
                     f"{expected_outfit}"
                 ),
@@ -1829,8 +1859,11 @@ def evaluate_first_frame_candidate_quality(
     issues: list[str] = []
     if inspection.person_count != expected_person_count:
         issues.append("PERSON_COUNT_INVALID")
-    if inspection.identity_match_score < MIN_FIRST_FRAME_IDENTITY_SCORE:
+    if inspection.identity_match_score < MIN_FIRST_FRAME_IDENTITY_REVIEW_SCORE:
         issues.append("IDENTITY_MISMATCH")
+    elif inspection.identity_match_score < MIN_FIRST_FRAME_IDENTITY_SCORE:
+        # 不自动采用，也不判死：留给人工选图环节决定。
+        issues.append("IDENTITY_REVIEW")
     if inspection.full_person_reconstruction_score < MIN_FIRST_FRAME_RECONSTRUCTION_SCORE:
         issues.append("FULL_PERSON_RECONSTRUCTION_INCOMPLETE")
     if inspection.outfit_match_score < MIN_FIRST_FRAME_OUTFIT_SCORE:
@@ -2040,14 +2073,24 @@ def prepare_first_frame_generation(
         and not isinstance(raw_source_timestamp, bool)
         else None
     )
+    project_appearance = resolve_project_appearance_spec(
+        conn,
+        project_id=project_id,
+        source_timestamp_seconds=source_timestamp_seconds,
+        shot_card_version_id=shot_card_version_id,
+    )
+    measured_person_count = selected_source_frame_person_count(
+        conn, project_id=project_id, selection=source_selection
+    )
+    if measured_person_count is not None:
+        # 人数以选定这一帧的画面为准，而不是分镜对整段镜头的统计：有人稍后才入镜时，
+        # 按分镜人数核对会把只画了主角的正确首帧判成「人数不符」。分镜人数只在抽帧
+        # 没有留下逐帧评估记录时兜底。
+        project_appearance = replace(
+            project_appearance, expected_person_count=measured_person_count
+        )
     project_appearance = apply_selected_scene_look(
-        resolve_project_appearance_spec(
-            conn,
-            project_id=project_id,
-            source_timestamp_seconds=source_timestamp_seconds,
-            shot_card_version_id=shot_card_version_id,
-        ),
-        character_inputs=character_inputs,
+        project_appearance, character_inputs=character_inputs
     )
     reference_assets = [
         read_character_reference_asset(
@@ -2144,8 +2187,11 @@ def perform_first_frame_generation(
     if auto_inspect and (
         type(raw_expected_person_count) is not int or raw_expected_person_count < 1
     ):
-        # 人数是多人生成与质检的共同契约，缺失时必须在付费调用前停止。
-        raise FirstFrameQualityInspectorFailed("第一镜头人数未确认，无法安全生成首帧。")
+        # 人数是质检核对多人画面的依据（生成提示词不读它），缺失时必须在付费调用前停止。
+        # 这个异常走任务通用失败出口，下面的文案只进日志，客户看到的是通用失败提示。
+        raise FirstFrameQualityInspectorFailed(
+            "所选源画面的人数未确认或画面中无人，无法安全生成首帧。"
+        )
 
     def inspect(candidates: list[GeneratedImage]) -> list[GeneratedImage]:
         if inspector is None:
@@ -2673,9 +2719,37 @@ def current_source_frame_selection(
         raise first_frame_error(
             409,
             "SOURCE_FRAME_SELECTION_STALE",
-            "Select a source frame from the latest candidate set.",
+            "源画面候选已更新，请重新确认源画面后再生成候选首帧。",
         )
     return cast(dict[str, object], payload | {"id": str(selection["id"])})
+
+
+def selected_source_frame_person_count(
+    conn: BusinessConnection, *, project_id: str, selection: Mapping[str, object]
+) -> int | None:
+    """已确认源画面里实际有的人数；没有逐帧评估记录时返回 None，由调用方回落到分镜人数。"""
+    candidates_version_id = selection.get("source_frame_candidates_version_id")
+    asset_id = selection.get("source_frame_asset_id")
+    if not isinstance(candidates_version_id, str) or not isinstance(asset_id, str):
+        return None
+    row = conn.execute(
+        "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s AND kind = %s",
+        (candidates_version_id, project_id, SOURCE_FRAME_CANDIDATES_KIND),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(str(row["payload_json"]))
+    except json.JSONDecodeError:
+        return None
+    candidates = payload.get("candidates") if isinstance(payload, dict) else None
+    for candidate in candidates if isinstance(candidates, list) else []:
+        if not isinstance(candidate, dict) or candidate.get("asset_id") != asset_id:
+            continue
+        assessment = candidate.get("semantic_assessment")
+        count = assessment.get("person_count") if isinstance(assessment, dict) else None
+        return count if type(count) is int and count >= 0 else None
+    return None
 
 
 def effective_reference_asset_ids(

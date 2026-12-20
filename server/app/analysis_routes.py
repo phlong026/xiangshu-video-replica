@@ -85,8 +85,12 @@ logger = logging.getLogger(__name__)
 # Must track the upload precheck: a video that passed upload at 15.05s has to stay
 # analysable instead of being rejected as an invalid request.
 MAX_ANALYSIS_DURATION_SECONDS = MAX_DURATION_SECONDS + DURATION_ROUNDING_TOLERANCE_SECONDS
-ANALYSIS_TASK_LEASE_MINUTES = 10
-# 拆解任务调用预算（方案 T4/T6）：租约 10 分钟 − 预处理与落库缓冲。预算在
+# 13 分钟：主模型一次外呼超时（240 秒）之后，要容得下备选模型再发一次完整调用，
+# 并给源片复核留出预留时间。10 分钟时一次超时之后剩余时间不够再发一次，「超时
+# 换道」永远发不出去（2026-12-19）。代价是 worker 崩溃后，任务要等 13 分钟
+# （原 10 分钟）才被判为执行中断、提示客户重新拆解。
+ANALYSIS_TASK_LEASE_MINUTES = 13
+# 拆解任务调用预算（方案 T4/T6）：租约时长 − 预处理与落库缓冲。预算在
 # 发起每个 provider 请求前校验，重试、换道、token 回退都被同一截止线约束；
 # 初稿/格式修复须给独立源片复核保留时间和一次请求机会。
 ANALYSIS_CALL_BUDGET_SECONDS = ANALYSIS_TASK_LEASE_MINUTES * 60 - 90
@@ -1560,6 +1564,14 @@ def analysis_task_response(row: BusinessRow) -> AnalysisTaskResponse:
     )
 
 
+def _is_file_size_rejection(failure: AnalysisProviderFailed) -> bool:
+    """上游因参考视频过大而拒绝：要么直接回 413，要么把原因写进错误正文。"""
+    if failure.http_status == 413:
+        return True
+    reason = str((failure.upstream_diagnostic or {}).get("reason") or "")
+    return "file size exceeds" in reason.lower()
+
+
 def analysis_provider_error(failure: AnalysisProviderFailed) -> HTTPException:
     """Translate a provider failure into an actionable, secret-free desktop error."""
     if failure.http_status == 429:
@@ -1569,7 +1581,20 @@ def analysis_provider_error(failure: AnalysisProviderFailed) -> HTTPException:
     elif failure.failure_phase == NETWORK_FAILURE_PHASE:
         status_code = 503
         code = "ANALYSIS_PROVIDER_UNREACHABLE"
-        message = "无法连接视频拆解服务，请检查网络后重试。"
+        # 拆解请求由服务端发起，超时或断连是服务端到上游的问题，与客户网络无关；
+        # 让客户「检查网络」只会白折腾（近 30 天 8 个任务因上游 240 秒无响应而失败）。
+        timed_out = (failure.upstream_diagnostic or {}).get("failure_kind") == "timeout"
+        message = (
+            "视频拆解服务响应超时，请稍后重试。"
+            if timed_out
+            else "暂时无法连接视频拆解服务，请稍后重试。"
+        )
+    elif _is_file_size_rejection(failure):
+        status_code = 502
+        code = "ANALYSIS_PROVIDER_FAILED"
+        # 不写具体体积上限：上游对多大算过大没有稳定阈值（39MB 被拒、43.6MB 却成功过）。
+        # 原始状态码与原因仍随 upstream_diagnostic 落库，不靠这句话诊断。
+        message = "参考视频文件过大，云端无法拆解；请压缩或剪辑视频后重试。"
     else:
         status_code = 502
         code = "ANALYSIS_PROVIDER_FAILED"

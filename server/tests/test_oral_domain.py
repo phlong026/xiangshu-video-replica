@@ -88,7 +88,7 @@ from app.internal_billing import (
     reconcile_oral_billing_by_evidence,
 )
 from app.main import app
-from app.media_routes import get_media_storage
+from app.media_routes import get_request_media_storage
 from app.media_tools import resolve_media_binary
 from app.oral import (
     ORAL_CONSENT_TEXT_VERSION,
@@ -789,7 +789,7 @@ def _avatar_compatibility_client(
 ) -> Iterator[tuple[TestClient, _PgBusinessDb]]:
     db_override, holder = _make_business_db_override(current_actor)
     app.dependency_overrides[get_business_db] = db_override
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         yield TestClient(app, raise_server_exceptions=False), holder
     finally:
@@ -836,20 +836,76 @@ def test_avatar_compatibility_http_preserves_legacy_clone_and_reuses_derivative(
     assert storage.get_object("legacy/avatar-source.mp4") == oral_test_media.video
 
 
-def test_avatar_compatibility_http_records_storage_failure_and_retries(
-    scene: str, oral_test_media: OralTestMedia
+def test_avatar_compatibility_transcodes_within_hd_canvas(
+    scene: str, oral_test_media: OralTestMedia, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """分身视频的兼容转码收在「长边 ≤1920、短边 ≤1080」内并改用快预设。
+
+    2026-12-04 生产实测：约 40MB 的 4K 素材按原分辨率转码，ffmpeg 被内核 OOM 杀
+    （1.75GB），随后 API 连接池耗尽。兼容预览没有成片级画幅需求。
+    """
+    from dataclasses import replace
+
+    from app import oral
+
+    storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
+    _seed_legacy_ready_video_avatar(storage, oral_test_media)
+    real_inspect = oral.inspect_media_bytes
+    real_normalize = oral.normalize_generated_video
+    calls: list[dict[str, object]] = []
+
+    def oversized_inspect(content: bytes, **kwargs: object):
+        return replace(real_inspect(content, **kwargs), width=3840, height=2160)
+
+    def record_normalize(content: bytes, **kwargs: object):
+        calls.append(kwargs)
+        # 夹具视频本身很小：按原尺寸真实转码即可，这里只核对调用参数。
+        inspected = real_inspect(content, suffix=".mp4", expected_type="video")
+        return real_normalize(
+            content,
+            target_width=inspected.width,
+            target_height=inspected.height,
+            max_duration_seconds=None,
+        )
+
+    monkeypatch.setattr(oral, "inspect_media_bytes", oversized_inspect)
+    monkeypatch.setattr(oral, "normalize_generated_video", record_normalize)
+
+    with _avatar_compatibility_client(actor(), storage) as (client, _holder):
+        response = client.post("/api/oral/avatars/avatar-ready/compatibility")
+
+    assert response.status_code == 200, response.text
+    # 画幅收窄交给转码函数按显示方向完成，调用方只开关，不自行预算 1080p。
+    assert [(call["target_width"], call["target_height"]) for call in calls] == [(3840, 2160)]
+    assert [call["cap_within_hd"] for call in calls] == [True]
+    assert [call["preset"] for call in calls] == ["veryfast"]
+
+
+def test_avatar_compatibility_http_records_storage_failure_and_retries(
+    scene: str, oral_test_media: OralTestMedia, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="app.oral")
     storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
     _seed_legacy_ready_video_avatar(storage, oral_test_media)
     wrong_backend = FakeStorageAdapter(provider="fake", bucket="other-bucket")
     db_override, _holder = _make_business_db_override(actor())
     active_storage = [wrong_backend]
     app.dependency_overrides[get_business_db] = db_override
-    app.dependency_overrides[get_media_storage] = lambda: active_storage[0]
+    app.dependency_overrides[get_request_media_storage] = lambda: active_storage[0]
     try:
         client = TestClient(app, raise_server_exceptions=False)
         failed = client.post("/api/oral/avatars/avatar-ready/compatibility")
         assert failed.status_code == 422, failed.text
+        # 底层原因不外泄给客户，但必须落日志：否则线上只能看到一句「请重试」。
+        transcode_warnings = [
+            record
+            for record in caplog.records
+            if "oral avatar compatibility transcode failed" in record.getMessage()
+        ]
+        assert len(transcode_warnings) == 1
+        assert transcode_warnings[0].args and transcode_warnings[0].args[0]
         failed_relation = _fetch(
             "SELECT compatible_asset_id, status FROM video_compat_derivatives "
             "WHERE original_asset_id = 'asset-src'"
@@ -987,7 +1043,10 @@ class _PgBusinessDb:
 
 
 class _WriteExitFaultBusinessDb(_PgBusinessDb):
-    """Make only the first route writer fail during __exit__ on real PG."""
+    """Make only the second route writer (落库) fail during __exit__ on real PG.
+
+    三段式路由：第一次 write 是事务一（校验），第二次是落库，第三次是对账。
+    """
 
     def __init__(self, current_actor: CurrentUser, *, commit_succeeds: bool) -> None:
         super().__init__(current_actor)
@@ -997,7 +1056,7 @@ class _WriteExitFaultBusinessDb(_PgBusinessDb):
     @contextmanager
     def write(self, *, isolation: Any = None) -> Iterator[tuple[BusinessConnection, CurrentUser]]:
         self.write_calls += 1
-        should_fail = self.write_calls == 1
+        should_fail = self.write_calls == 2
         try:
             with pg_transaction() as raw:
                 yield BusinessConnection.postgres(raw), self.current_actor
@@ -1064,7 +1123,7 @@ def test_avatar_compatibility_http_reconciles_ambiguous_write_exit(
     before_wallet_entries = _count("SELECT COUNT(*) FROM wallet_transactions")
     before_tasks = _count("SELECT COUNT(*) FROM oral_tasks")
     app.dependency_overrides[get_business_db] = lambda: db
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         response = TestClient(app, raise_server_exceptions=False).post(
             "/api/oral/avatars/avatar-ready/compatibility"
@@ -1073,7 +1132,7 @@ def test_avatar_compatibility_http_reconciles_ambiguous_write_exit(
         app.dependency_overrides.clear()
 
     assert response.status_code == expected_status, response.text
-    assert db.write_calls == 2
+    assert db.write_calls == 3
     assert _count("SELECT COUNT(*) FROM wallet_transactions") == before_wallet_entries
     assert _count("SELECT COUNT(*) FROM oral_tasks") == before_tasks
     avatar = _fetch(
@@ -5384,3 +5443,37 @@ def test_worker_submit_query_skips_task_whose_avatar_was_deleted_after_enqueue(
     assert row is None
     # 分身被删后 worker 从未发起外部调用。
     assert transport.calls == []
+
+
+def test_avatar_compatibility_transcodes_outside_any_write_transaction(
+    scene, oral_test_media, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-04：转码吃满 idle-in-transaction 护栏会把 API 连接池整批拖垮。
+
+    转码期间（最长的外部工作）不得有任何连接停在打开的写事务里。
+    """
+    import psycopg
+
+    from app import oral
+
+    storage = FakeStorageAdapter(provider="fake", bucket="oral-compat")
+    _seed_legacy_ready_video_avatar(storage, oral_test_media)
+    dsn = os.environ[DATABASE_URL_ENV]
+    real_normalize = oral.normalize_generated_video
+    in_transaction_samples: list[int] = []
+
+    def check_connections(content: bytes, **kwargs):
+        with psycopg.connect(dsn) as probe:
+            row = probe.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction'"
+            ).fetchone()
+        in_transaction_samples.append(int(row[0]))
+        return real_normalize(content, **kwargs)
+
+    monkeypatch.setattr(oral, "normalize_generated_video", check_connections)
+
+    with _avatar_compatibility_client(actor(), storage) as (client, _holder):
+        response = client.post("/api/oral/avatars/avatar-ready/compatibility")
+
+    assert response.status_code == 200, response.text
+    assert in_transaction_samples and max(in_transaction_samples) == 0

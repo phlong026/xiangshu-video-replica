@@ -55,6 +55,20 @@ const candidatesVersion = {
   created_at: "2030-01-01T00:00:00Z",
 };
 
+// 片头有黑场：0 秒那一帧画面质量分很高却是黑的，真正的开场在 0.6 秒之后。
+function leadInCandidates() {
+  return {
+    ...candidatesVersion,
+    payload: {
+      ...candidatesVersion.payload,
+      candidates: [
+        { asset_id: "black", timestamp_seconds: 0, score: 0.95 },
+        { asset_id: "opening", timestamp_seconds: 0.8, score: 0.5 },
+      ],
+    },
+  };
+}
+
 const sourceFrameTask = {
   id: "source-frame-task-1",
   project_id: "project-1",
@@ -172,6 +186,126 @@ describe("SourceFrameSelection", () => {
       expect(screen.getByDisplayValue("opening")).toBeChecked(),
     );
     expect(confirmSourceFrame).not.toHaveBeenCalled();
+  });
+
+  // 片头有黑场时，0 秒那一帧是黑的，合成时服务端还会要求开场衔接。推荐改给第一镜头里
+  // 的画面，客户默认选中的才是能直接当开场的帧。卡片带不加文字，徽标跟着推荐走。
+  it("片头有黑场时推荐第一镜头里的画面，而不是 0 秒的黑场", async () => {
+    vi.mocked(getLatestProjectSourceFrames).mockResolvedValue(
+      leadInCandidates(),
+    );
+    render(
+      <SourceFrameSelection
+        candidatesAlwaysVisible
+        firstShotWindow={{ start_time: 0.6, end_time: 3 }}
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        simplified
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("opening")).toBeChecked(),
+    );
+    expect(screen.getByText("推荐").closest("label")).toContainElement(
+      screen.getByAltText("候选源画面 2"),
+    );
+    // 推荐变化只挪动默认选中，不能触发重新确认。
+    expect(confirmSourceFrame).not.toHaveBeenCalled();
+  });
+
+  // 打开已拆解好的项目时，选帧面板常常比分镜表先挂载：推荐会从 0 秒那一帧换成第一
+  // 镜头里的画面。用户还没手动选过时默认选中跟着推荐走，徽标与选中才不会对不上。
+  it("第一镜头时间窗晚于候选到达时，默认选中跟着推荐走", async () => {
+    vi.mocked(getLatestProjectSourceFrames).mockResolvedValue(
+      leadInCandidates(),
+    );
+    const { rerender } = render(
+      <SourceFrameSelection
+        candidatesAlwaysVisible
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        simplified
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("black")).toBeChecked(),
+    );
+
+    rerender(
+      <SourceFrameSelection
+        candidatesAlwaysVisible
+        firstShotWindow={{ start_time: 0.6, end_time: 3 }}
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        simplified
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByDisplayValue("opening")).toBeChecked(),
+    );
+    expect(screen.getByText("推荐").closest("label")).toContainElement(
+      screen.getByAltText("候选源画面 2"),
+    );
+  });
+
+  it("用户手动选过的画面不因时间窗晚到而被改掉", async () => {
+    vi.mocked(getLatestProjectSourceFrames).mockResolvedValue({
+      ...candidatesVersion,
+      payload: {
+        ...candidatesVersion.payload,
+        candidates: [
+          { asset_id: "black", timestamp_seconds: 0, score: 0.95 },
+          { asset_id: "opening", timestamp_seconds: 0.8, score: 0.5 },
+          { asset_id: "late", timestamp_seconds: 1.2, score: 0.6 },
+        ],
+      },
+    });
+    const { rerender } = render(
+      <SourceFrameSelection
+        candidatesAlwaysVisible
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        simplified
+      />,
+    );
+    await waitFor(() => expect(screen.getByDisplayValue("late")).toBeEnabled());
+    fireEvent.click(screen.getByDisplayValue("late"));
+
+    rerender(
+      <SourceFrameSelection
+        candidatesAlwaysVisible
+        firstShotWindow={{ start_time: 0.6, end_time: 3 }}
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        simplified
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getByText("推荐").closest("label")).toContainElement(
+        screen.getByAltText("候选源画面 2"),
+      ),
+    );
+    expect(screen.getByDisplayValue("late")).toBeChecked();
+  });
+
+  // 第一镜头不足 1 秒时，1 秒内却已到第二镜头的画面同样要补开场衔接；标签要说出
+  // 真正的原因，不能笼统写成「后段画面」。
+  it("容差内但不在第一镜头的候选标成需要开场衔接", async () => {
+    render(
+      <SourceFrameSelection
+        firstShotWindow={{ start_time: 0, end_time: 0.4 }}
+        projectId="project-1"
+        referenceAssetId="reference-1"
+      />,
+    );
+    expect(
+      await screen.findByText(/0\.5 秒 · 不在第一镜头，需补开场衔接/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/1\.5 秒 · 后段画面，需补开场衔接/),
+    ).toBeInTheDocument();
   });
 
   it("keeps the chosen source visible and confirmable with compact alternatives collapsed", async () => {
@@ -319,8 +453,19 @@ describe("SourceFrameSelection", () => {
     expect(
       await screen.findByText(/选择人物清晰、无遮挡的画面/),
     ).toBeInTheDocument();
+    // 说明文案与服务端的合成规则一致：直接当首帧的是「1 秒内且仍在第一镜头里」的画面。
+    // 第一镜头不足 1 秒就结束时，1 秒内却已到第二镜头的画面也要补开场衔接。
     expect(
-      screen.getByText(/后段画面也能作为人物与构图参考/),
+      screen.getByText(/开场 1 秒内、且仍在第一镜头里的画面可以直接作为首帧/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/其余画面也能作为人物与构图参考/),
+    ).toBeInTheDocument();
+    // 候选标签与合成步骤共用同一个开场容差：0.5 秒算开场，1.5 秒才需要补开场衔接。
+    // 否则这里写「需补开场衔接」，合成步骤却显示「开场衔接（可选）」，客户无所适从。
+    expect(screen.getByText(/0\.5 秒 · 开场画面/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/1\.5 秒 · 后段画面，需补开场衔接/),
     ).toBeInTheDocument();
   });
 
@@ -1202,6 +1347,32 @@ describe("SourceFrameSelection", () => {
       initialLoadCount,
     );
     expect(confirmSourceFrame).not.toHaveBeenCalled();
+  });
+
+  it("refreshToken 变化时重新读取候选与已确认源画面", async () => {
+    const { rerender } = render(
+      <SourceFrameSelection
+        projectId="project-1"
+        referenceAssetId="reference-1"
+      />,
+    );
+    expect(await screen.findByText("原视频画面")).toBeInTheDocument();
+    const initialLoadCount = vi.mocked(getLatestProjectSourceFrames).mock.calls
+      .length;
+
+    rerender(
+      <SourceFrameSelection
+        projectId="project-1"
+        referenceAssetId="reference-1"
+        refreshToken={1}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(getLatestProjectSourceFrames).toHaveBeenCalledTimes(
+        initialLoadCount + 1,
+      ),
+    );
   });
 
   it("keeps an existing confirmed source frame over incoming suggestions", async () => {

@@ -554,6 +554,8 @@ def test_generation_review_keeps_original_batch_until_reconciled(
     assert recovered["finished_at"] is not None
     assert recovered["stage_detail"]["uncertain"] is False
     assert "generationReviewCode" not in recovered["stage_detail"]
+    # 计时随待核对原因一起清掉，下一轮生成不会带着旧的起算点被判超时。
+    assert "generationReviewSince" not in recovered["stage_detail"]
     assert recovered["batch_id"] == "batch-obs"
     assert biz.execute("SELECT id FROM replica_pipeline_submit_intents").fetchone() is None
 
@@ -582,6 +584,261 @@ def test_generation_review_rejects_unrelated_batch(biz: BusinessConnection, mism
     assert row["status"] == rp.STATUS_NEEDS_REVIEW
     assert row["stage_detail"]["generationReviewCode"] == "GENERATION_BATCH_MISSING"
     assert generation.deliverable_count(biz, row) == 0
+
+
+def _enable_pipeline(biz: BusinessConnection) -> None:
+    biz.execute("INSERT INTO runtime_settings (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+    biz.execute("UPDATE runtime_settings SET replica_pipeline_enabled = true WHERE id = 1")
+
+
+def _backdate_generation_review(biz: BusinessConnection, pipeline_id: str, minutes: int) -> None:
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now(), stage_detail = jsonb_set("
+        "COALESCE(stage_detail, '{}'::jsonb), '{generationReviewSince}', "
+        f"to_jsonb(clock_timestamp() - interval '{minutes} minutes')) WHERE id = %s",
+        (pipeline_id,),
+    )
+
+
+def test_missing_generation_batch_fails_once_grace_runs_out(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="grace-out")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET batch_id = 'deleted-batch' WHERE id = %s",
+        (pipeline_id,),
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewCode"] == "GENERATION_BATCH_MISSING"
+    assert isinstance(row["stage_detail"]["generationReviewSince"], str)
+    # 宽限期内批次还没出现：继续等，不判失败，起算点也不重置。
+    _backdate_generation_review(
+        biz, pipeline_id, generation.GENERATION_BATCH_GRACE_SECONDS // 60 - 1
+    )
+    backdated = _row(biz, pipeline_id)["stage_detail"]["generationReviewSince"]
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewSince"] == backdated
+    # 批次不会自己回来：过了宽限期必须落到终态，不能永远「待核对」。
+    _backdate_generation_review(
+        biz, pipeline_id, generation.GENERATION_BATCH_GRACE_SECONDS // 60 + 1
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w3")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "failed"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_FAILED
+    assert row["stage_detail"]["failureCode"] == "GENERATION_BATCH_MISSING"
+    assert row["finished_at"] is not None and row["locked_until"] is None
+    # 失败终态不再带着「待核对」的标记。
+    for key in ("uncertain", "generationReviewCode", "generationReviewSince"):
+        assert key not in row["stage_detail"]
+    assert not rp.issue_submit_intent(
+        biz, pipeline_id=pipeline_id, domain="generation", sub_task_id="unverified", attempt=1
+    )
+
+
+def test_generation_review_timer_restarts_when_reason_changes(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="reason-switch")
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("SUBMISSION_UNCERTAIN", None)])
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["stage_detail"]["generationReviewCode"] == "SUBMISSION_UNCERTAIN"
+    _backdate_generation_review(
+        biz, pipeline_id, generation.GENERATION_BATCH_GRACE_SECONDS // 60 + 1
+    )
+    stale = _row(biz, pipeline_id)["stage_detail"]["generationReviewSince"]
+    # 待核对期间批次又不见了：宽限期从换成「批次缺失」那一刻重新起算，不沿用旧计时。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET batch_id = 'vanished-batch' WHERE id = %s",
+        (pipeline_id,),
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewCode"] == "GENERATION_BATCH_MISSING"
+    since = row["stage_detail"]["generationReviewSince"]
+    assert isinstance(since, str) and since != stale
+    # 旧计时（已超宽限期）没有带到新原因上：紧接着再驱动一轮仍是待核对，
+    # 且同一原因连续待核对不重置起算点。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now() WHERE id = %s", (pipeline_id,)
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w3")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewSince"] == since
+
+
+def test_worker_sweep_upgrades_legacy_pending_uncertain_task(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """领取查询跳过旧写法（排队态 + 提交未知错误码），核对与管理端放弃又只认
+    标准待核对态——不升级就永远没人处理。维护扫描把它升到标准态，且不看总开关。"""
+    from app import generation_worker as worker_module
+
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="legacy")
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("PENDING", None), ("PENDING", None)])
+    biz.execute(
+        "UPDATE generation_tasks SET error_code = 'SUBMISSION_UNCERTAIN', "
+        "locked_by = 'dead-worker', locked_until = now() + interval '1 hour' "
+        "WHERE id = 'gt-0'"
+    )
+    worker_module._last_replica_pipeline_sweep_at = 0.0
+    result = worker_module.sweep_replica_pipelines(storage=None, conn=biz)  # type: ignore[arg-type]
+    assert result.get("upgraded") == 1
+    row = biz.execute("SELECT * FROM generation_tasks WHERE id = 'gt-0'").fetchone()
+    assert row is not None and row["status"] == "SUBMISSION_UNCERTAIN"
+    assert row["error_code"] == "SUBMISSION_UNCERTAIN"
+    assert row["locked_by"] is None and row["locked_until"] is None
+    batch = biz.execute("SELECT status FROM generation_batches WHERE id = 'batch-obs'").fetchone()
+    assert batch is not None and batch["status"] == "NEEDS_ATTENTION"
+    # 普通排队任务不受影响。
+    other = biz.execute(
+        "SELECT status, error_code FROM generation_tasks WHERE id = 'gt-1'"
+    ).fetchone()
+    assert other is not None and other["status"] == "PENDING" and other["error_code"] is None
+    # 幂等：再扫一次没有可升级的。
+    worker_module._last_replica_pipeline_sweep_at = 0.0
+    again = worker_module.sweep_replica_pipelines(storage=None, conn=biz)  # type: ignore[arg-type]
+    assert again.get("upgraded") == 0
+
+
+def test_worker_sweep_upgrade_failure_does_not_stall_other_steps(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """升级步骤抛异常不能连带停摆过期扫描与挂起恢复：保存点隔离，失败只记日志。"""
+    from app import generation as generation_module
+    from app import generation_worker as worker_module
+
+    _enable_pipeline(biz)
+    suspended_id = _seed_pipeline(biz, status=rp.STATUS_ENQUEUED, slot="iso-suspended")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET suspended_at = now() WHERE id = %s", (suspended_id,)
+    )
+    legacy_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="iso-legacy")
+    _seed_batch_with_tasks(biz, legacy_id, task_statuses=[("PENDING", None)])
+    biz.execute("UPDATE generation_tasks SET error_code = 'SUBMISSION_UNCERTAIN' WHERE id = 'gt-0'")
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("refresh failed")
+
+    monkeypatch.setattr(generation_module, "_refresh_batch_status_in_transaction", boom)
+    worker_module._last_replica_pipeline_sweep_at = 0.0
+    result = worker_module.sweep_replica_pipelines(storage=None, conn=biz)  # type: ignore[arg-type]
+    assert result["upgraded"] == 0 and result["resumed"] == 1
+    row = biz.execute("SELECT status FROM generation_tasks WHERE id = 'gt-0'").fetchone()
+    assert row is not None and row["status"] == "PENDING"
+
+
+@pytest.mark.parametrize("broken", ["not-a-time", "2026-12-20T10:00:00"])
+def test_broken_review_timer_is_rewritten_instead_of_waiting_forever(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], broken: str
+) -> None:
+    """起算点读不出来（乱码，或没有时区）不能一直按「刚开始」等——清掉重写，重新计时。"""
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="broken-since")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET batch_id = 'deleted-batch' WHERE id = %s",
+        (pipeline_id,),
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now(), stage_detail = jsonb_set("
+        "stage_detail, '{generationReviewSince}', to_jsonb(%s::text)) WHERE id = %s",
+        (broken, pipeline_id),
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    since = _row(biz, pipeline_id)["stage_detail"]["generationReviewSince"]
+    assert isinstance(since, str) and since != broken
+    # 重写之后从新起算点计时：过了宽限期照样判失败。
+    _backdate_generation_review(
+        biz, pipeline_id, generation.GENERATION_BATCH_GRACE_SECONDS // 60 + 1
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w3")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "failed"
+    assert _row(biz, pipeline_id)["status"] == rp.STATUS_FAILED
+
+
+def test_missing_batch_with_open_tasks_drains_before_failing(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """批次还在但归属对不上、里面还有在途任务：先落收尾态等它们收口（排队任务由
+    worker 按既有路径取消并释放预占），收口后才落失败——与其它阶段的失败出口一致。"""
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="drain-first")
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("PENDING", None)])
+    _seed_user(biz, "u-drain-stranger")
+    biz.execute(
+        "UPDATE generation_batches SET created_by_user_id = 'u-drain-stranger' "
+        "WHERE id = 'batch-obs'"
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    _backdate_generation_review(
+        biz, pipeline_id, generation.GENERATION_BATCH_GRACE_SECONDS // 60 + 1
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "failed"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_DRAINING and row["finished_at"] is None
+    assert row["stage_detail"]["failureCode"] == "GENERATION_BATCH_MISSING"
+    assert "uncertain" not in row["stage_detail"]
+    # 在途任务收口后（这里是 worker 取消了排队任务），编排落到失败终态。
+    biz.execute("UPDATE generation_tasks SET status = 'CANCELLED' WHERE id = 'gt-0'")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now() WHERE id = %s", (pipeline_id,)
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w3")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "advanced"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_FAILED and row["finished_at"] is not None
+    assert row["stage"] == f"{rp.STAGE_GENERATE}:failed"
+    assert row["stage_detail"]["failureCode"] == "GENERATION_BATCH_MISSING"
+
+
+def test_empty_batch_is_treated_as_missing_and_fails_after_grace(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """批次在但没有任务：编排按任务表找批次，看不到它，等同批次缺失——先待核对，
+    超过宽限期直接落失败（没有在途任务，不经过收尾态）。"""
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="empty-batch")
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[])
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewCode"] == "GENERATION_BATCH_MISSING"
+    _backdate_generation_review(
+        biz, pipeline_id, generation.GENERATION_BATCH_GRACE_SECONDS // 60 + 1
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "failed"
+    assert _row(biz, pipeline_id)["status"] == rp.STATUS_FAILED
 
 
 def test_generation_history_only_counts_own_project_and_subaccount(biz: BusinessConnection) -> None:

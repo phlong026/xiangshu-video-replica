@@ -129,6 +129,8 @@ def upload_viral_video(
     if not width or not height:
         raise http_error(422, "VIRAL_UPLOAD_INVALID", "文件中没有可用的视频画面。")
     try:
+        # 这份归档是客户做复刻的参考素材，不需要 4K：收在 1080p 档，免得管理员传一个
+        # 4K 片就把 API 容器（上限 2048m）打爆。预设保持 medium，不放大归档体积。
         normalized = normalize_generated_video(
             content,
             target_width=width + width % 2,
@@ -136,6 +138,7 @@ def upload_viral_video(
             max_bytes=MAX_UPLOAD_BYTES,
             max_duration_seconds=None,
             allow_mov=True,
+            cap_within_hd=True,
         )
     except MediaValidationFailed as exc:
         raise http_error(

@@ -2054,7 +2054,7 @@ export function TaskDetailPage() {
     (taskMatchesRoute &&
       verifiedDetailRef.current?.key === detailContextKey &&
       verifiedDetailRef.current?.userId === user.id);
-  const previewContextKey = `${user.id}:${user.role}:${detailKey ?? state.selectedTaskId ?? "none"}`;
+  const previewContextKey = `${user.id}:${user.role}:${detailKey ?? state.selectedTaskId ?? "none"}:${task?.batchId ?? "none"}`;
   const previewContextRef = useRef(previewContextKey);
   previewContextRef.current = previewContextKey;
   useEffect(() => {

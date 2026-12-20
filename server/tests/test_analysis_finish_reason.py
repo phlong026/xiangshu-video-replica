@@ -359,7 +359,7 @@ def test_rate_limited_retries_same_model_before_falling_over() -> None:
 
 
 def test_global_call_cap_limits_total_provider_requests() -> None:
-    """物理请求总数封顶：主模型重试用尽后换道，备选只拿到最后一个名额。"""
+    """物理请求总数封顶：主模型重试用尽后换道，备选模型至多再拿到两次。"""
     provider, transport = _provider(
         [_rate_limited(), _rate_limited(), _rate_limited(), _rate_limited(), _rate_limited()],
         video_call_budget=VideoCallBudget(attempt_deadline=float("inf")),
@@ -368,9 +368,9 @@ def test_global_call_cap_limits_total_provider_requests() -> None:
     with pytest.raises(AnalysisProviderFailed) as caught:
         provider.analyze(video_uri="https://example.com/v.mp4", duration_seconds=15.0)
 
-    assert len(transport.requested_models) == 4
-    assert transport.requested_models[:3] == [PRIMARY, PRIMARY, PRIMARY]
-    assert transport.requested_models[3] == BACKUP
+    # 上限 5 = 主模型「首发 + 2 次重试」+ 备选模型「首发 + 1 次重试」；备选的第二
+    # 次重试被上限挡住，总数不得突破。
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY, BACKUP, BACKUP]
     assert caught.value.retryable is True
 
 
@@ -413,19 +413,21 @@ def test_tiny_budget_below_one_timeout_fails_before_any_call() -> None:
     assert caught.value.failure_phase == "request"
 
 
-def test_timeout_failures_are_never_auto_retried() -> None:
-    """超时可能已被上游受理并计费：同模型与备选都不自动重发（决策 D5）。"""
+def test_timeout_failures_switch_models_without_a_same_model_retry() -> None:
+    """超时可能已被上游受理并计费：同模型不自动重发（决策 D5）。
+
+    2026-12-19 起视频入口改为换备选模型（用户拍板）：主模型超时后只发一次备选
+    请求，不在主模型上重复那次结果不确定的付费调用。
+    """
     provider, transport = _provider(
         [_network_failure(kind="timeout"), _completion_body(content='{"ok": 1}')],
         video_call_budget=VideoCallBudget(attempt_deadline=float("inf")),
     )
 
-    with pytest.raises(AnalysisProviderFailed) as caught:
-        provider.analyze(video_uri="https://example.com/v.mp4", duration_seconds=15.0)
+    response = provider.analyze(video_uri="https://example.com/v.mp4", duration_seconds=15.0)
 
-    assert transport.requested_models == [PRIMARY]
-    assert caught.value.upstream_diagnostic is not None
-    assert caught.value.upstream_diagnostic["failure_kind"] == "timeout"
+    assert transport.requested_models == [PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
 
 
 def test_connect_failures_are_not_auto_retried() -> None:

@@ -18,12 +18,13 @@ import json
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from fastapi import HTTPException
 
 from app import replica_pipeline as rp
 from app.db_portable import BusinessConnection, BusinessRow
-from app.replica_pipeline_stages import ADVANCED, WAITING, StageResult
+from app.replica_pipeline_stages import ADVANCED, WAITING, StageResult, _failed
 
 # 与列表的可见范围一致。子账号是批次创建人，母账号只负责付费。
 _OWNED_TASKS_SQL = """
@@ -33,6 +34,9 @@ _OWNED_TASKS_SQL = """
     WHERE b.project_id = %s AND b.created_by_user_id = %s
 """
 _TERMINAL_TASK_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED")
+# 批次缺失先等再判：同一原因连续待核对超过这个窗口才落失败。待核对态没有
+# 用户出口（不能取消、不能重新发起），不判失败就永远占着在途资格。
+GENERATION_BATCH_GRACE_SECONDS = 30 * 60
 _DELIVERABLE_SQL = """(
     t.status = 'SUCCEEDED' AND t.archive_status IN ('DIRECT','ARCHIVED')
     AND t.superseded_by_task_id IS NULL
@@ -125,12 +129,41 @@ def _batch_status(conn: BusinessConnection, pipeline: BusinessRow) -> str | None
     return str(row["status"])
 
 
+def _review_age_seconds(value: object) -> float | None:
+    """「批次缺失」待核对的起算点距现在多久；没有起算点、或它读不出来时为 None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return (datetime.now(UTC) - datetime.fromisoformat(value)).total_seconds()
+    except (TypeError, ValueError):
+        # 读不出来，或没有时区（与带时区的现在相减会抛 TypeError）。
+        return None
+
+
 def observe_generation(
     conn: BusinessConnection, lease: rp.ReplicaPipelineLease, row: BusinessRow
 ) -> StageResult:
     """生成中和待核对共用收口条件，不能把缺少收据视为已结清。"""
     status = _batch_status(conn, row)
     if status is None:
+        detail = _stage_detail(row)
+        if detail.get("generationReviewCode") == "GENERATION_BATCH_MISSING":
+            age = _review_age_seconds(detail.get("generationReviewSince"))
+            if age is not None and age > GENERATION_BATCH_GRACE_SECONDS:
+                # 失败终态不再带着「待核对」的标记；失败信息由 settle_failure 写入。
+                for key in ("uncertain", "generationReviewCode", "generationReviewSince"):
+                    detail.pop(key, None)
+                _save(conn, lease.id, detail)
+                return _failed(
+                    "GENERATION_BATCH_MISSING",
+                    f"成片生成记录等待 {GENERATION_BATCH_GRACE_SECONDS // 60} 分钟仍未就绪，"
+                    "任务已终止。",
+                )
+            if age is None and "generationReviewSince" in detail:
+                # 起算点读不出来：清掉让下一轮重写。留着它，每轮都会被当成「刚开始」，
+                # 永远等不到头。
+                detail.pop("generationReviewSince")
+                _save(conn, lease.id, detail)
         return StageResult(kind="review", failure_code="GENERATION_BATCH_MISSING")
     if _has_uncertain(conn, row):
         return StageResult(kind="review", failure_code="SUBMISSION_UNCERTAIN")
@@ -138,6 +171,7 @@ def observe_generation(
     if detail.get("uncertain") is True:
         detail["uncertain"] = False
         detail.pop("generationReviewCode", None)
+        detail.pop("generationReviewSince", None)
         _save(conn, lease.id, detail)
     if _open_tasks(conn, row) > 0:
         return WAITING

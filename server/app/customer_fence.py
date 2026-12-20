@@ -30,7 +30,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Annotated
@@ -800,28 +800,44 @@ def get_business_db(request: Request) -> BusinessDb:
     )
 
 
+def _require_customer_database_configured() -> None:
+    if _customer_database_configured():
+        return
+    # CW-025: internal lane 直接从 DB_PATH_ENV 读取，不经过 resolve_database_config()。
+    # resolve_database_config() 全环境 fail-closed 后不再支持 SQLite/DB_PATH；
+    # 内部 P0 遗留逻辑（internal/desktop lane）保留 DB_PATH 通道，
+    # 归 CW-030/CW-040 后续处理。
+    raise HTTPException(
+        503,
+        detail={
+            "code": "DATABASE_NOT_CONFIGURED",
+            "message": "The internal SQLite lane is retired (CW-042-b); "
+            "configure VIDEO_REPLICA_DATABASE_URL.",
+        },
+    )
+
+
 def get_business_read_conn() -> Iterator[BusinessConnection]:
     """A mode-resolved request-scoped connection for read-side dependencies
-    (storage / image provider / character storage). On the customer lane the
-    fenced transaction's PostgreSQL connection is reused; on the internal lane
-    a SQLite connection from the env path. The storage/provider dependencies
-    must never resolve the legacy ``get_database`` independently — that opens
-    only the SQLite path and 503s on a PG-only production (PR #56 P1)."""
-    if not _customer_database_configured():
-        # CW-025: internal lane 直接从 DB_PATH_ENV 读取，不经过 resolve_database_config()。
-        # resolve_database_config() 全环境 fail-closed 后不再支持 SQLite/DB_PATH；
-        # 内部 P0 遗留逻辑（internal/desktop lane）保留 DB_PATH 通道，
-        # 归 CW-030/CW-040 后续处理。
-        raise HTTPException(
-            503,
-            detail={
-                "code": "DATABASE_NOT_CONFIGURED",
-                "message": "The internal SQLite lane is retired (CW-042-b); "
-                "configure VIDEO_REPLICA_DATABASE_URL.",
-            },
-        )
+    (image provider / character storage). On the customer lane the fenced
+    transaction's PostgreSQL connection is reused; on the internal lane a
+    SQLite connection from the env path. The provider dependencies must never
+    resolve the legacy ``get_database`` independently — that opens only the
+    SQLite path and 503s on a PG-only production (PR #56 P1).
+
+    借出的读事务活到响应发完。只在开头读几行配置的依赖（存储适配器）不要用它，
+    改用 ``read_in_short_business_transaction``：上传、转码以分钟计，连接闲置超
+    60 秒会被护栏击杀，已经成功的请求在依赖清理阶段以 500 收场。"""
+    _require_customer_database_configured()
     with pg_transaction() as conn:
         yield BusinessConnection.postgres(conn)
+
+
+def read_in_short_business_transaction[T](read: Callable[[BusinessConnection], T]) -> T:
+    """请求级依赖借连接的方式：短事务里读完配置立即归还，不随请求存活。"""
+    _require_customer_database_configured()
+    with pg_transaction() as conn:
+        return read(BusinessConnection.postgres(conn))
 
 
 BusinessReadConn = Annotated[BusinessConnection, Depends(get_business_read_conn)]

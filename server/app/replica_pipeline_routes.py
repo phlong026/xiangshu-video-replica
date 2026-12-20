@@ -123,6 +123,7 @@ _FAILED_STAGE_STEPS = {
 _FIRST_FRAME_ISSUE_MESSAGES = {
     "PERSON_COUNT_INVALID": "画面人数与原镜头不一致",
     "IDENTITY_MISMATCH": "目标人物身份特征不符",
+    "IDENTITY_REVIEW": "目标人物相似度中等，需人工确认",
     "FULL_PERSON_RECONSTRUCTION_INCOMPLETE": "目标人物未完整重构",
     "OUTFIT_MISMATCH": "目标人物服装不符",
     "POSE_CHANGED": "目标人物姿态发生变化",

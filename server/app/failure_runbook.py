@@ -109,9 +109,13 @@ FAILURE_RUNBOOK: dict[str, str] = {
     "IMAGE_TASK_FAILED": (
         "图像生成失败。查看接口调用记录里的服务商原话；可重试一次，持续失败携任务编号报障。"
     ),
+    "IMAGE_TASK_RESULT_UNUSABLE": (
+        "出图结果不可用，手动任务已放回队列自动重新提交一次。无需操作，等待继续推进。"
+    ),
     "IMAGE_TASK_PROVIDER_FAILED": (
-        "图像服务返回了不可用的结果（张数不符、状态不可读等），重试同一任务结果相同。"
-        "请重新生成；持续出现时对照调用记录里的原始响应排查。"
+        "图像服务返回了不可用的结果（上游报成功后缺图、张数不符、图片校验不过，或轮询"
+        "状态读不出）。上游已报成功的手动任务会先自动重新提交一次；落到这里说明重试后"
+        "仍不可用，或本就不适用自动重试。请重新生成，持续出现时对照调用记录排查。"
     ),
     "IMAGE_TASK_STORAGE_UNAVAILABLE": (
         "素材库读写失败（读取原图，或图片生成后保存）。未扣费的直接重新生成；"
@@ -128,6 +132,15 @@ FAILURE_RUNBOOK: dict[str, str] = {
     "IMAGE_TASK_SUBMISSION_EXPIRED": (
         "人物五视图生成结果未按时返回，系统已自动转为失败并释放额度（人物五视图上游"
         "无任务号可查，无法人工核对）。无需处理，等待客户重新生成即可。"
+    ),
+    "GENERATION_TASK_ABANDONED": (
+        "管理员核对后放弃了这条无回执的生成任务，费用已全额释放。无需排查，告知客户可重新发起。"
+    ),
+    # 视频任务的「提交结果待核对」：回执不明时写入的与旧写法（PENDING + 同一个码）
+    # 升级后的记录都带此码。视频任务没有自动处置，必须人工对账或确认未扣费。
+    "SUBMISSION_UNCERTAIN": (
+        "生成任务提交结果待核对，系统不会自动重发。有回执的先对账确认服务商是否受理；"
+        "没有回执的由管理员确认未扣费后重新发起，避免重复提交与重复扣费。"
     ),
     # ---- 人物视图（character_generation_tasks.error_code）----
     "CHARACTER_PROVIDER_TIMEOUT": "人物图片服务超时。系统会自动重试；持续超时检查服务状态与并发。",
@@ -293,6 +306,7 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "FIRST_FRAME_CHECKPOINT_RESUME": ("NOT_A_FAILURE", "OPS"),
     "IMAGE_TASK_LEASE_EXPIRED": ("DEFECT", "OPS"),
     "IMAGE_TASK_PROVIDER_BUSY": ("PROVIDER_BUSY", "OPS"),
+    "IMAGE_TASK_RESULT_UNUSABLE": ("NOT_A_FAILURE", "OPS"),
     "IMAGE_TASK_RECONCILE_RESUMED": ("NOT_A_FAILURE", "OPS"),
     "IMAGE_TASK_FAILED": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_PROVIDER_FAILED": ("PROVIDER_FAULT", "OPS"),
@@ -300,6 +314,8 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "IMAGE_TASK_SOURCE_MISSING": ("CUSTOMER_ASSET", "SUPPORT"),
     "IMAGE_TASK_SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_SUBMISSION_EXPIRED": ("PROVIDER_FAULT", "SUPPORT"),
+    "GENERATION_TASK_ABANDONED": ("NOT_A_FAILURE", "SUPPORT"),
+    "SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
     "CHARACTER_PROVIDER_TIMEOUT": ("PROVIDER_BUSY", "OPS"),
     "CHARACTER_PROVIDER_RATE_LIMITED": ("PROVIDER_BUSY", "OPS"),
     "CHARACTER_PROVIDER_UNAVAILABLE": ("PROVIDER_FAULT", "OPS"),

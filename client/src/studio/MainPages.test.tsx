@@ -337,12 +337,26 @@ describe("V1.4 任务详情真实成片预览", () => {
       result_asset_id: "archived-1",
     });
     createGenerationResultPreviewUrl.mockResolvedValueOnce("/signed/archive");
-    render(<TaskDetailPage />);
+    const view = render(<TaskDetailPage />);
     const save = await screen.findByRole("button", { name: "保存成片" });
+    // 自动核对的结论不在任务详情的成片上展示。
+    expect(
+      screen.queryByText(/普通话发音核对证据不足/),
+    ).not.toBeInTheDocument();
+    expect(view.container.querySelector("video")).toHaveAttribute(
+      "src",
+      "/signed/direct",
+    );
     expect(screen.getByRole("button", { name: "去发布管理" })).toBeDisabled();
     fireEvent.click(save);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "去发布管理" })).toBeEnabled(),
+    );
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/archive",
+      ),
     );
     fireEvent.click(screen.getByRole("button", { name: "去发布管理" }));
     expect(archiveGenerationTask).toHaveBeenCalledExactlyOnceWith(
@@ -734,6 +748,46 @@ describe("V1.4 任务详情真实成片预览", () => {
     );
     expect(next.tasks.find((item) => item.id === taskB.id)?.resultId).toBe(
       undefined,
+    );
+  });
+
+  it("同一复刻任务切换重生成批次后换成新视频", async () => {
+    const task = { ...taskA, backendKind: "replica_pipeline" as const };
+    let value = studio(task.id, { data: data([task]) });
+    useStudio.mockImplementation(() => value);
+    loadTaskPreview
+      .mockResolvedValueOnce({
+        id: "direct-task-original",
+        name: "旧片",
+        kind: "video",
+        url: "/signed/original",
+        source: "任务中心",
+        group: "任务结果",
+        saved: false,
+      })
+      .mockResolvedValueOnce({
+        id: "direct-task-new",
+        name: "新片",
+        kind: "video",
+        url: "/signed/new-result",
+        source: "任务中心",
+        group: "任务结果",
+        saved: false,
+      });
+    const view = render(<TaskDetailPage />);
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/original",
+      ),
+    );
+    value = { ...value, data: data([{ ...task, batchId: "new-batch" }]) };
+    view.rerender(<TaskDetailPage />);
+    await waitFor(() =>
+      expect(view.container.querySelector("video")).toHaveAttribute(
+        "src",
+        "/signed/new-result",
+      ),
     );
   });
 

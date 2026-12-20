@@ -83,7 +83,10 @@ import {
 import { updateCopyExtractionProgress } from "./copyExtractionProgress";
 import { hasRef2vaStructure } from "./referencePrompt";
 import { createDraft } from "./state";
-import { replicaSubmissionReviewLabel } from "./taskResults";
+import {
+  currentBatchResult,
+  replicaSubmissionReviewLabel,
+} from "./taskResults";
 import type {
   StudioAsset,
   StudioAvatar,
@@ -408,13 +411,7 @@ export async function loadTaskPreview(
   if (!task.batchId) return undefined;
 
   const batch = await getGenerationBatch(task.batchId);
-  const successful = batch.tasks.filter(
-    (result) =>
-      result.status === "SUCCEEDED" &&
-      (result.direct_result_available || Boolean(result.result_asset_id)),
-  );
-  const result =
-    successful.find((candidate) => candidate.result_asset_id) ?? successful[0];
+  const result = currentBatchResult(batch.tasks);
   if (!result) return undefined;
 
   let assetId = result.result_asset_id;
@@ -898,6 +895,8 @@ export function sameTasks(a: StudioTask[], b: StudioTask[]): boolean {
     if (!other) return false;
     return (
       task.id === other.id &&
+      task.batchId === other.batchId &&
+      task.resultId === other.resultId &&
       task.title === other.title &&
       task.status === other.status &&
       task.backendStatus === other.backendStatus &&
@@ -934,6 +933,7 @@ function taskCredits(
 
 function studioTask(batch: GenerationBatchListItem): StudioTask {
   const pipelineId = batch.replica_pipeline_id || undefined;
+  const result = currentBatchResult(batch.tasks);
   return {
     id: pipelineId || batch.id,
     backendKind: pipelineId ? "replica_pipeline" : "generation_batch",
@@ -949,13 +949,12 @@ function studioTask(batch: GenerationBatchListItem): StudioTask {
     credits: taskCredits(batch.credits),
     progress: batch.progress.progress_percent,
     submitted: batch.created_at,
-    resultId:
-      batch.tasks.find((task) => task.result_asset_id)?.result_asset_id ??
-      undefined,
+    resultId: result?.result_asset_id ?? undefined,
   };
 }
 
 function studioTaskFromBatch(batch: GenerationBatch): StudioTask {
+  const result = currentBatchResult(batch.tasks);
   return {
     id: batch.id,
     backendKind: "generation_batch",
@@ -971,9 +970,7 @@ function studioTaskFromBatch(batch: GenerationBatch): StudioTask {
     progress: batch.progress.progress_percent,
     submitted:
       batch.tasks.find((task) => task.submitted_at)?.submitted_at ?? "—",
-    resultId:
-      batch.tasks.find((task) => task.result_asset_id)?.result_asset_id ??
-      undefined,
+    resultId: result?.result_asset_id ?? undefined,
   };
 }
 

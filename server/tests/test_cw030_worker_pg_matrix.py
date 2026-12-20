@@ -68,6 +68,7 @@ from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
 from app.db_portable import BusinessConnection
 from app.first_frames import (
     ImageProviderFailed,
+    ImageProviderResultUnusable,
     RetryableImageProviderFailed,
     first_frame_error,
 )
@@ -2803,10 +2804,11 @@ def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state
     _seed_source_frame_asset(pg_state)
     original = {"start_time": 0, "end_time": 3, "subject": "讲解者", "person_count": 2}
     saved = {**original, "subject": "最右侧穿蓝衣的讲解者"}
+    # 开场容差 1 秒：0.5 秒的源画面可以直接用，1.5 秒的仍要对齐。
     selection = {
         "source_frame_candidates_version_id": "frames",
         "source_frame_asset_id": "source-asset",
-        "timestamp_seconds": 0.1,
+        "timestamp_seconds": 0.5,
     }
 
     def version(kind, version_id, payload, number=1):
@@ -2821,7 +2823,7 @@ def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state
     version("analysis", "analysis-1", analysis)
     version("shot_card", "card-1", {"source_analysis_version_id": "analysis-1", "shots": [saved]})
     version("source_frame_candidates", "frames", {})
-    version("source_frame_selection", "late", {**selection, "timestamp_seconds": 0.5})
+    version("source_frame_selection", "late", {**selection, "timestamp_seconds": 1.5})
     monkeypatch.setattr(
         "app.first_frames.resolve_first_frame_character_inputs",
         lambda *a, **kw: FirstFrameCharacterInputs("char-v1", {}, [], "张工", ["proj-1"]),
@@ -2872,6 +2874,84 @@ def test_manual_first_frame_queue_binds_saved_shot_card_and_rechecks_it(pg_state
             BusinessConnection.postgres(raw), lease=lease, provider=FakeImageProvider()
         )
     assert changed_input.value.detail["code"] == "FIRST_FRAME_TASK_INPUTS_CHANGED"
+
+
+@pytest.mark.parametrize(
+    ("storyboard", "measured", "expected"),
+    [(4, 1, 1), (4, 2, 2), (4, 0, 0), (4, None, 4), (1, 3, 3)],
+)
+def test_first_frame_plan_counts_people_in_the_selected_frame(
+    pg_state, monkeypatch, storyboard, measured, expected
+):
+    """首帧人数以选定源画面的实测人数为准：分镜统计整段镜头，有人稍后才入镜。"""
+    from app.first_frames import FakeImageProvider, FirstFrameCharacterInputs
+    from app.image_tasks import (
+        enqueue_first_frame_task,
+        load_image_task_actor,
+        prepare_first_frame_task,
+    )
+
+    _seed_base(pg_state)
+    _seed_source_frame_asset(pg_state)
+    _exec(
+        pg_state,
+        "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES('first_frame',true,8)",
+    )
+    shot = {
+        "start_time": 0,
+        "end_time": 3,
+        "subject": "最右侧穿蓝衣的讲解者",
+        "person_count": storyboard,
+    }
+    candidate = {"asset_id": "source-asset", "timestamp_seconds": 0.1}
+    if measured is not None:
+        candidate["semantic_assessment"] = {"person_count": measured, "motion_blur_detected": False}
+    versions = (
+        ("analysis", "analysis-1", {"analysis": {"shots": [shot]}}),
+        ("shot_card", "card-1", {"source_analysis_version_id": "analysis-1", "shots": [shot]}),
+        ("source_frame_candidates", "frames", {"candidates": [candidate]}),
+        (
+            "source_frame_selection",
+            "selected",
+            {
+                "source_frame_candidates_version_id": "frames",
+                "source_frame_asset_id": "source-asset",
+                "timestamp_seconds": 0.1,
+            },
+        ),
+    )
+    for kind, version_id, payload in versions:
+        _exec(
+            pg_state,
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json) "
+            "VALUES (%s, 'proj-1', %s, 1, %s)",
+            (version_id, kind, json.dumps(payload)),
+        )
+    monkeypatch.setattr(
+        "app.first_frames.resolve_first_frame_character_inputs",
+        lambda *a, **kw: FirstFrameCharacterInputs("char-v1", {}, [], "张工", ["proj-1"]),
+    )
+
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        enqueue_first_frame_task(
+            conn,
+            actor=load_image_task_actor(conn, "u1"),
+            project_id="proj-1",
+            model="gpt-image-2",
+            prompt=None,
+            quantity=1,
+            character_version_id=None,
+            character_reference_selection_id=None,
+            shot_card_version_id="card-1",
+            idempotency_key="frame-count-key",
+        )
+        lease = acquire_first_frame_task(conn, worker_id="frame-count-worker")
+        prepared = prepare_first_frame_task(conn, lease=lease, provider=FakeImageProvider())
+
+    # 逐帧人数缺失（抽帧时没有逐帧评估）才回落到分镜人数。分镜写 1 人、画面实测
+    # 3 人时按 3 人走多人保护——这一项靠的就是这里的覆盖值大于 1。
+    assert prepared.plan.project_appearance.expected_person_count == expected
 
 
 @pytest.mark.parametrize("replace_scene", [False, True])
@@ -3441,30 +3521,207 @@ def test_ip_extended_profile_roundtrip_and_legacy_update_preserves_fields(pg_sta
 # ---------------------------------------------------------------------------
 
 
-def test_deterministic_provider_failure_lands_failed_not_uncertain(pg_state: str) -> None:
-    """供应商给出确定性答复（数量不符/JSON 不可读）后重跑同一任务结果必然
-    相同：这属于已知失败，用户重新生成即可，不应占用"待核对"终态卡死用户
-    （2026-09-17 事故类别的兜底归类）。"""
-    _seed_base(pg_state)
-    _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-det")
+def _claim_first_frame_with_receipt(dsn: str, task_id: str):
+    """领取手动首帧任务并写入上游回执：出图「结果不可用」时任务的真实形态。"""
+    _exec(dsn, "UPDATE first_frame_tasks SET request_hash=%s WHERE id=%s", (_SHA_A, task_id))
     with pg_transaction() as raw:
-        lease = acquire_first_frame_task(BusinessConnection.postgres(raw), worker_id="worker-a")
+        conn = BusinessConnection.postgres(raw)
+        lease = acquire_first_frame_task(conn, worker_id="worker-a")
+        record_image_task_provider(
+            conn, table="first_frame_tasks", lease=lease, provider="apilio", model="gpt-image-2"
+        )
+        save_first_frame_provider_submission(
+            conn,
+            lease=lease,
+            submission={
+                "schema_version": 1,
+                "task_id": "vendor-unusable-1",
+                "account_fingerprint": _SHA_A,
+                "model": "gpt-image-2",
+                "output_count": 1,
+            },
+            cost_record_id="cost-rec-unusable",
+        )
     assert lease is not None
+    return lease
+
+
+def _reserve_first_frame_credits(dsn: str, task_id: str) -> int:
+    from app.usage_billing import accept_operation
+
+    _exec(
+        dsn,
+        "INSERT INTO billing_tariffs(service,enabled,unit_credits)"
+        " VALUES('first_frame',true,7) ON CONFLICT DO NOTHING",
+    )
+    with pg_transaction() as raw:
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="u1",
+            service="first_frame",
+            source_id=task_id,
+            units=1,
+        )
+    return int(_one(dsn, "SELECT reserved_credits FROM wallets WHERE user_id='u1'"))
+
+
+def test_unusable_first_frame_result_requeues_a_manual_task_once(pg_state: str) -> None:
+    """出图「结果不可用」时，手动首帧任务自动重新提交一次（2026-12-19 用户拍板）。
+
+    上游已报成功但结果没法用（缺图、空图、张数不符）。旧回执对应的任务已经
+    结束，续查只会拿到同一份结果，所以重排队时清掉回执、只留来源绑定。预占
+    留到重试出结果再结算，客户不会被重复扣费。生产上手动任务遇到这类失败后，
+    客户重新发起的两次两次都成，所以值得自动试一次。
+    """
+    from app.image_tasks import _first_frame_checkpoint_candidates
+
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-unusable-a")
+    lease = _claim_first_frame_with_receipt(pg_state, "ff-unusable-a")
+    reserved = _reserve_first_frame_credits(pg_state, "ff-unusable-a")
     with pg_transaction() as raw:
         fail_image_task(
             BusinessConnection.postgres(raw),
             table="first_frame_tasks",
             lease=lease,
-            cause=ImageProviderFailed("Apilio returned an unexpected number of image outputs"),
+            cause=ImageProviderResultUnusable(
+                "Apilio returned an unexpected number of image outputs"
+            ),
             submission_started=True,
         )
     row = _rows(
         pg_state,
-        "SELECT status, error_code, retryable FROM first_frame_tasks WHERE id = 'ff-det'",
+        "SELECT status, error_code, retryable, locked_by, completed_at, result_json"
+        " FROM first_frame_tasks WHERE id = 'ff-unusable-a'",
+    )[0]
+    assert row["status"] == "PENDING"
+    assert row["error_code"] == "IMAGE_TASK_RESULT_UNUSABLE"
+    assert int(row["retryable"]) == 1
+    assert row["locked_by"] is None
+    assert row["completed_at"] is None
+    assert json.loads(row["result_json"]) == {
+        "execution": {"provider": "apilio", "model": "gpt-image-2"}
+    }
+    # 预占原样保留：没有释放或结算流水。
+    assert (
+        int(_one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'")) == reserved
+    )
+    assert (
+        _one(
+            pg_state, "SELECT COUNT(*) FROM wallet_transactions WHERE type IN ('RELEASE','SETTLE')"
+        )
+        == 0
+    )
+
+    # 重新领取：这是第二次尝试，按「重新提交」处理；只留来源绑定的记录不能被判成
+    # 损坏的检查点（否则重试在出图前就被 409 拦下）。
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        retry = acquire_first_frame_task(conn, worker_id="worker-a")
+        assert retry is not None and retry.id == "ff-unusable-a"
+        assert retry.attempt == 2
+        assert retry.fresh_submission is True
+        saved = conn.execute(
+            "SELECT result_json FROM first_frame_tasks WHERE id = %s", (retry.id,)
+        ).fetchone()
+        assert _first_frame_checkpoint_candidates(saved, fresh_submission=True) == []
+
+
+@pytest.mark.parametrize(
+    ("seeded_attempt", "submission_started"),
+    [(1, True), (0, False)],
+    ids=["retry-exhausted", "nothing-submitted"],
+)
+def test_unusable_first_frame_result_fails_without_further_retries(
+    pg_state: str, seeded_attempt: int, submission_started: bool
+) -> None:
+    """自动重试那一次仍不可用，或根本没发起付费调用：落可重试的失败并释放预占，
+    不进「待核对」（2026-09-17 事故类别的兜底归类）。"""
+    _seed_base(pg_state)
+    _seed_image_task(
+        pg_state, table="first_frame_tasks", task_id="ff-unusable-b", attempt=seeded_attempt
+    )
+    lease = _claim_first_frame_with_receipt(pg_state, "ff-unusable-b")
+    reserved = _reserve_first_frame_credits(pg_state, "ff-unusable-b")
+    with pg_transaction() as raw:
+        fail_image_task(
+            BusinessConnection.postgres(raw),
+            table="first_frame_tasks",
+            lease=lease,
+            cause=ImageProviderResultUnusable(
+                "Apilio returned an unexpected number of image outputs"
+            ),
+            submission_started=submission_started,
+        )
+    row = _rows(
+        pg_state,
+        "SELECT status, error_code, retryable FROM first_frame_tasks WHERE id = 'ff-unusable-b'",
     )[0]
     assert row["status"] == "FAILED"
     assert row["error_code"] == "IMAGE_TASK_PROVIDER_FAILED"
     assert int(row["retryable"]) == 1
+    assert int(_one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'")) == (
+        reserved - 7
+    )
+
+
+def test_unusable_first_frame_result_inside_replica_pipeline_is_left_to_the_pipeline(
+    pg_state: str,
+) -> None:
+    """一键复刻的单张首帧任务不在这里重试：管线会在付费预算内换下一张（逐张
+    生成），两边都重试会让最坏情况下的上游调用翻倍。"""
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-1")
+    _seed_pipeline_for_first_frame(pg_state)
+    lease = _claim_first_frame_with_receipt(pg_state, "ff-1")
+    with pg_transaction() as raw:
+        fail_image_task(
+            BusinessConnection.postgres(raw),
+            table="first_frame_tasks",
+            lease=lease,
+            cause=ImageProviderResultUnusable(
+                "Apilio returned an unexpected number of image outputs"
+            ),
+            submission_started=True,
+        )
+    row = _rows(
+        pg_state,
+        "SELECT status, error_code, retryable FROM first_frame_tasks WHERE id = 'ff-1'",
+    )[0]
+    assert row["status"] == "FAILED"
+    assert row["error_code"] == "IMAGE_TASK_PROVIDER_FAILED"
+    assert int(row["retryable"]) == 1
+
+
+def test_unreadable_provider_status_keeps_the_receipt_and_is_not_retried(
+    pg_state: str,
+) -> None:
+    """轮询时状态读不出：上游结果未知，回执照旧保留（留档）。
+
+    这类失败不是「结果不可用」——不重排队、不清回执，照旧落已知失败；清掉回执
+    重发只是让平台多付一次，还丢了这张回执的记录。
+    """
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-unreadable")
+    lease = _claim_first_frame_with_receipt(pg_state, "ff-unreadable")
+    _reserve_first_frame_credits(pg_state, "ff-unreadable")
+    with pg_transaction() as raw:
+        fail_image_task(
+            BusinessConnection.postgres(raw),
+            table="first_frame_tasks",
+            lease=lease,
+            cause=ImageProviderFailed("Apilio returned an unknown task status"),
+            submission_started=True,
+        )
+    row = _rows(
+        pg_state,
+        "SELECT status, error_code, attempt, result_json FROM first_frame_tasks"
+        " WHERE id = 'ff-unreadable'",
+    )[0]
+    assert row["status"] == "FAILED"
+    assert row["error_code"] == "IMAGE_TASK_PROVIDER_FAILED"
+    assert int(row["attempt"]) == 1
+    assert "provider_submission" in json.loads(row["result_json"])
 
 
 def test_response_invalid_http_failure_lands_failed_not_uncertain(pg_state: str) -> None:
@@ -3619,7 +3876,7 @@ def test_first_frame_rate_limit_cannot_discard_an_unknown_or_invalid_receipt() -
     ):
         with pytest.raises(HTTPException) as error:
             _first_frame_checkpoint_candidates(
-                {"result_json": json.dumps(payload)}, retry_after_rate_limit=rate_limited
+                {"result_json": json.dumps(payload)}, fresh_submission=rate_limited
             )
         assert error.value.detail["code"] == "FIRST_FRAME_CHECKPOINT_INVALID"
 

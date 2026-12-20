@@ -15,11 +15,17 @@ import {
   SourceFrameTaskFailedError,
   waitForSourceFrameTask,
 } from "./api";
+import {
+  isOpeningFrame,
+  OPENING_FRAME_TOLERANCE_SECONDS,
+  type OpeningShotWindow,
+} from "./openingFrame";
 import { VideoPreview } from "./VideoPreview";
 
 export function SourceFrameSelection({
   candidatesAlwaysVisible = false,
   featureSuggestion = null,
+  firstShotWindow = null,
   onBusyChange,
   onProcessingChange,
   onConfirmed,
@@ -27,6 +33,7 @@ export function SourceFrameSelection({
   projectId,
   readOnly = false,
   referenceAssetId,
+  refreshToken = 0,
   simplified = false,
   videoDurationSeconds = null,
 }: {
@@ -34,6 +41,9 @@ export function SourceFrameSelection({
   // 不再收进折叠区（简化模式的默认折叠语义保持不变）。
   candidatesAlwaysVisible?: boolean;
   featureSuggestion?: SourceFrameCharacterFeatures | null;
+  // 分镜第一镜头的时间窗：推荐与候选标签按「开场容差内且仍在第一镜头里」判断，
+  // 与服务端合成时的规则一致。分镜未读出时为 null，只看开场容差。
+  firstShotWindow?: OpeningShotWindow | null;
   onBusyChange?: (isBusy: boolean) => void;
   // 取帧被受理后允许离开页面，但新候选就绪前不能凭旧源画面付费出图。
   onProcessingChange?: (processing: boolean) => void;
@@ -42,6 +52,8 @@ export function SourceFrameSelection({
   projectId: string;
   readOnly?: boolean;
   referenceAssetId: string | null;
+  // 首帧生成遇到源画面正在更新/确认过期时，由宿主递增此令牌，触发候选与任务状态重读。
+  refreshToken?: number;
   // 详情页默认只呈现自动处理状态；候选预览与更换入口收进低频操作区。
   simplified?: boolean;
   videoDurationSeconds?: number | null;
@@ -93,12 +105,21 @@ export function SourceFrameSelection({
     busyOwnedRef.current = busy;
     onBusyChangeRef.current?.(busy);
   }, []);
+  // 第一镜头时间窗同样走 latest-ref：宿主每次渲染都会算出新的对象，进依赖数组会让
+  // 候选随宿主渲染反复重载。推荐变化由下面的效果补上，不走重载。
+  const firstShotWindowRef = useRef(firstShotWindow);
+  firstShotWindowRef.current = firstShotWindow;
+  // 用户手动选过候选后，推荐再变化也不替用户改选择。
+  const selectionTouchedRef = useRef(false);
+  const semanticVerifiedRef = useRef(false);
   const autoExtractProjectRef = useRef<string | null>(null);
+  const appliedRefreshTokenRef = useRef(refreshToken);
 
   const loadCandidates = useCallback(async () => {
     const requestId = loadRequestId.current + 1;
     loadRequestId.current = requestId;
     const isCurrentRequest = () => requestId === loadRequestId.current;
+    selectionTouchedRef.current = false;
     setIsLoading(true);
     setIsSubmitting(false);
     setActiveTask(null);
@@ -255,18 +276,23 @@ export function SourceFrameSelection({
         onSelectionChange?.(selection.version);
       } else {
         setConfirmedAssetId("");
-        const preferredAssetId = preferredCandidateAssetId(payload.candidates);
+        const preferredAssetId = preferredCandidateAssetId(
+          payload.candidates,
+          firstShotWindowRef.current,
+        );
         setSelectedAssetId(preferredAssetId);
         onSelectionChange?.(null);
         if (!readOnly && preferredAssetId) {
+          const semanticVerified =
+            payload.semantic_quality_status === "VERIFIED";
+          semanticVerifiedRef.current = semanticVerified;
           setManualConfirmationRequired(true);
-          const preferredIndex = payload.candidates.findIndex(
-            (candidate) => candidate.asset_id === preferredAssetId,
-          );
           setStatus(
-            payload.semantic_quality_status === "VERIFIED"
-              ? `已推荐画面 ${preferredIndex + 1}，请确认或更换源画面。`
-              : "已推荐画面，请查看后确认。",
+            recommendationStatus(
+              payload.candidates,
+              preferredAssetId,
+              semanticVerified,
+            ),
           );
         }
       }
@@ -323,6 +349,46 @@ export function SourceFrameSelection({
       setBusy(false);
     };
   }, [loadCandidates, setBusy]);
+
+  useEffect(() => {
+    if (appliedRefreshTokenRef.current === refreshToken) return;
+    appliedRefreshTokenRef.current = refreshToken;
+    void loadCandidates();
+  }, [loadCandidates, refreshToken]);
+
+  const preferredAssetId = preferredCandidateAssetId(
+    candidates,
+    firstShotWindow,
+  );
+  // 分镜表常比候选晚到（打开已拆解好的项目时两路请求同时发出），推荐可能在候选读完
+  // 之后才从 0 秒那一帧换成第一镜头里的画面。用户还没手动选过时让默认选中跟上推荐，
+  // 否则「推荐」徽标和选中的卡片对不上；手动选过或已确认的选择保持不动。
+  useEffect(() => {
+    if (
+      selectionTouchedRef.current ||
+      confirmedAssetId ||
+      !selectedAssetId ||
+      selectedAssetId === preferredAssetId
+    ) {
+      return;
+    }
+    setSelectedAssetId(preferredAssetId);
+    if (manualConfirmationRequired) {
+      setStatus(
+        recommendationStatus(
+          candidates,
+          preferredAssetId,
+          semanticVerifiedRef.current,
+        ),
+      );
+    }
+  }, [
+    candidates,
+    confirmedAssetId,
+    manualConfirmationRequired,
+    preferredAssetId,
+    selectedAssetId,
+  ]);
 
   useEffect(() => {
     setManualTimestamp(defaultManualTimestamp(videoDurationSeconds));
@@ -428,6 +494,7 @@ export function SourceFrameSelection({
   }
 
   function selectCandidate(assetId: string) {
+    selectionTouchedRef.current = true;
     setSelectedAssetId(assetId);
     setManualConfirmationRequired(assetId !== confirmedAssetId);
     setStatus(
@@ -596,7 +663,7 @@ export function SourceFrameSelection({
                     : "预览加载中"}
               </span>
             )}
-            {candidate.asset_id === preferredCandidateAssetId(candidates) ? (
+            {candidate.asset_id === preferredAssetId ? (
               <span className="source-frame-strip__badge">推荐</span>
             ) : null}
           </label>
@@ -657,7 +724,8 @@ export function SourceFrameSelection({
           {!readOnly ? (
             <div className="source-frame-toolbar">
               <p>
-                后段画面也能作为人物与构图参考；确认后请在最终提示词中填写开场衔接。
+                开场 {OPENING_FRAME_TOLERANCE_SECONDS}{" "}
+                秒内、且仍在第一镜头里的画面可以直接作为首帧；其余画面也能作为人物与构图参考，确认后需在最终提示词中填写开场衔接。
               </p>
               <button
                 className="secondary-button"
@@ -734,16 +802,14 @@ export function SourceFrameSelection({
                 <span>
                   <strong>
                     画面 {index + 1}
-                    {candidate.asset_id ===
-                    preferredCandidateAssetId(candidates)
-                      ? " · 推荐"
-                      : ""}
+                    {candidate.asset_id === preferredAssetId ? " · 推荐" : ""}
                   </strong>
                   <small>
                     {candidate.timestamp_seconds.toFixed(1)} 秒
-                    {candidate.timestamp_seconds <= 0.25
-                      ? " · 开场画面"
-                      : " · 后段画面，需补开场衔接"}
+                    {candidateNote(
+                      candidate.timestamp_seconds,
+                      firstShotWindow,
+                    )}
                   </small>
                 </span>
               </label>
@@ -872,18 +938,62 @@ export function SourceFrameSelection({
   );
 }
 
-// 优先从真实开场复刻；旧候选没有开场帧时沿用画质推荐。
-function preferredCandidateAssetId(candidates: SourceFrameCandidate[]): string {
+// 优先推荐真正的开场画面：开场容差内且仍在第一镜头里，取时间最早的一帧。片头有
+// 黑场时 0 秒那一帧落在第一镜头之外，不能因为它排在最前就推荐它。没有这样的画面、
+// 或分镜还没读出时，沿用旧规则（0 秒的帧，其次画质分最高的）——那些画面是否需补
+// 开场衔接由最后一步按同一规则提示。
+function preferredCandidateAssetId(
+  candidates: SourceFrameCandidate[],
+  firstShotWindow?: OpeningShotWindow | null,
+): string {
   if (candidates.length === 0) {
     return "";
   }
-  const opening = candidates.find(
+  if (firstShotWindow) {
+    const openingCandidates = candidates
+      .filter((candidate) =>
+        isOpeningFrame(candidate.timestamp_seconds, firstShotWindow),
+      )
+      .sort((a, b) => a.timestamp_seconds - b.timestamp_seconds);
+    if (openingCandidates.length > 0) {
+      return openingCandidates[0].asset_id;
+    }
+  }
+  const zero = candidates.find(
     (candidate) => candidate.timestamp_seconds === 0,
   );
-  if (opening) return opening.asset_id;
+  if (zero) return zero.asset_id;
   return candidates.reduce((best, candidate) =>
     (candidate.score ?? -1) > (best.score ?? -1) ? candidate : best,
   ).asset_id;
+}
+
+// 候选标签：开场画面可以直接当首帧；其余两种都要补开场衔接，但原因不同。
+// 「不在第一镜头」指 1 秒内却已到第二镜头的画面，单独说明，免得客户对照自己选的
+// 时间以为系统判错。
+function candidateNote(
+  timestamp: number,
+  firstShotWindow?: OpeningShotWindow | null,
+): string {
+  if (isOpeningFrame(timestamp, firstShotWindow)) {
+    return " · 开场画面";
+  }
+  return timestamp >= 0 && timestamp <= OPENING_FRAME_TOLERANCE_SECONDS
+    ? " · 不在第一镜头，需补开场衔接"
+    : " · 后段画面，需补开场衔接";
+}
+
+function recommendationStatus(
+  candidates: SourceFrameCandidate[],
+  assetId: string,
+  semanticVerified: boolean,
+): string {
+  const index = candidates.findIndex(
+    (candidate) => candidate.asset_id === assetId,
+  );
+  return semanticVerified
+    ? `已推荐画面 ${index + 1}，请确认或更换源画面。`
+    : "已推荐画面，请查看后确认。";
 }
 
 function adaptiveSourceFrameTimestamps(

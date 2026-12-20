@@ -12,7 +12,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { sampleFactsShot } from "../test/shotFacts";
 import { ViralDetailPage } from "./ContentPages";
 import { studioVideoFromViral } from "./live";
-import { replicaInputKey } from "./PromptEditor";
+import { DEFAULT_OPENING_ACTION, replicaInputKey } from "./PromptEditor";
 import { createState, navigateStudioState, patchStudioDraft } from "./state";
 import type { StudioAsset, StudioContextValue } from "./types";
 
@@ -118,10 +118,12 @@ vi.mock("../SourceFrameSelection", () => ({
     onProcessingChange?: (busy: boolean) => void;
     onSelectionChange?: (s: unknown) => void;
     readOnly?: boolean;
+    refreshToken?: number;
   }) => (
     <>
       <button
         data-read-only={String(Boolean(props.readOnly))}
+        data-refresh-token={String(props.refreshToken ?? 0)}
         type="button"
         onClick={() =>
           props.onSelectionChange?.({
@@ -143,7 +145,13 @@ vi.mock("../SourceFrameSelection", () => ({
         onClick={() =>
           props.onSelectionChange?.({
             id: "sfv-2",
-            payload: { timestamp_seconds: 1.5 },
+            payload: {
+              source_frame_asset_id: "frame-1.5",
+              requested_timestamps_seconds: [0, 1.5, 2.5],
+              candidates: [
+                { asset_id: "frame-1.5", timestamp_seconds: 1.5, score: null },
+              ],
+            },
           })
         }
       >
@@ -164,6 +172,7 @@ vi.mock("../FirstFrameSelection", () => ({
     currentShotCardVersionId?: string;
     onBusyChange?: (busy: boolean) => void;
     onSelectionChange?: (s: unknown) => void;
+    onSourceFrameRefresh?: () => void;
     shotCardVersionId?: string;
     generationBlockedReason?: string;
     referenceSelection?: { id: string } | null;
@@ -214,6 +223,9 @@ vi.mock("../FirstFrameSelection", () => ({
       </button>
       <button type="button" onClick={() => props.onSelectionChange?.(null)}>
         stub-撤销置换首帧
+      </button>
+      <button type="button" onClick={() => props.onSourceFrameRefresh?.()}>
+        stub-触发源画面刷新
       </button>
     </>
   ),
@@ -2081,6 +2093,32 @@ describe("V1.4 创作页面", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /下一步/ })).toBeNull();
     expect(value.navigate).not.toHaveBeenCalled();
+  });
+
+  it("人物替换：首帧提交遇源画面过期后让源画面面板重读", async () => {
+    const value = replacementStudio();
+    replicaApi.selectCharacterReferences.mockResolvedValue({
+      id: "crs-1",
+      payload: {},
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplacementPage />);
+
+    fireEvent.click(screen.getByRole("button", { name: "stub-选择人物" }));
+    fireEvent.click(screen.getByRole("button", { name: "stub-确认源画面" }));
+    await waitFor(() =>
+      expect(replicaApi.selectCharacterReferences).toHaveBeenCalled(),
+    );
+    const sourcePanel = screen.getByRole("button", {
+      name: "stub-确认源画面",
+    });
+    expect(sourcePanel).toHaveAttribute("data-refresh-token", "0");
+    fireEvent.click(
+      screen.getByRole("button", { name: "stub-触发源画面刷新" }),
+    );
+    await waitFor(() =>
+      expect(sourcePanel).toHaveAttribute("data-refresh-token", "1"),
+    );
   });
 
   it("人物替换：同资产新确认版本会更新，撤销后清空交接", async () => {
@@ -6076,6 +6114,9 @@ describe("视频复刻（模块①）", () => {
     render(<ReplicaPage />);
     await screen.findByDisplayValue("保存的复刻 Prompt");
     fireEvent.click(screen.getByText("stub-切换源画面"));
+    expect(value.patchDraft).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceFrameTimestampSeconds: 1.5 }),
+    );
     fireEvent.click(screen.getByText("stub-确认置换首帧"));
     expect(screen.getByText("首帧已确认")).toBeVisible();
     vi.mocked(value.patchDraft).mockClear();
@@ -6397,6 +6438,51 @@ describe("视频复刻（模块①）", () => {
     });
     expect(value.patchDraft).toHaveBeenCalledWith({ finalSnapshot: undefined });
     expect(screen.getByText(/^待合成/)).toBeInTheDocument();
+  });
+
+  // 第一镜头不足 1 秒时，1 秒内却已到第二镜头的画面在服务端合成时同样要求开场衔接。
+  // 页面把第一镜头时间窗交给最后一步按同一规则判断，客户不必先被拦一次才看到输入框。
+  it("第一镜头不足 1 秒时，1 秒内却不在第一镜头的选帧提前显示开场衔接", async () => {
+    const value = replicaStudio();
+    const shortOpening = { ...shot, end_time: 0.5 };
+    const secondShot = {
+      ...shot,
+      shot_id: "s2",
+      start_time: 0.5,
+      end_time: 8,
+    };
+    replicaApi.getLatestProjectShotCards.mockResolvedValue({
+      id: "scv-saved",
+      payload: {
+        source_analysis_version_id: "av-saved",
+        duration_seconds: 4,
+        shots: [shortOpening, secondShot],
+      },
+    });
+    replicaApi.getLatestProjectAnalysis.mockResolvedValue({
+      id: "av-saved",
+      payload: {
+        analysis: {
+          original_script: "保存的分析原文",
+          shots: [shortOpening, secondShot],
+        },
+      },
+    });
+    value.state.draft = {
+      ...value.state.draft,
+      sourceFrameTimestampSeconds: 0.8,
+    };
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    await screen.findByText("已保存为自定义 ✓");
+    // 分镜表到达后输入框才从「可选」变成必填，默认衔接由随后的效果填入，等它落地。
+    await waitFor(() =>
+      expect(screen.getByLabelText("开场衔接")).toHaveValue(
+        DEFAULT_OPENING_ACTION,
+      ),
+    );
+    expect(screen.queryByLabelText("开场衔接（可选）")).toBeNull();
   });
 
   it("旧指纹终稿草稿恢复历史选择时保留选中版本和人工正文", async () => {

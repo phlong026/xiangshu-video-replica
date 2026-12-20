@@ -17,7 +17,7 @@
 
 在原项目保存分镜后，调用 `POST /api/projects/{project_id}/first-frame-tasks` 时将保存结果的版本 ID 放入可选字段 `shot_card_version_id`。只有异步排队接口支持该字段。未指定版本的旧请求沿用原拆解结果。
 
-- 指定版本必须是本项目最新分镜，且关联最新拆解。版本过期返回 HTTP 409 和 `FIRST_FRAME_CANDIDATES_STALE`。所选源画面须在第一段分镜内且时间为 0 至 0.25 秒，超出范围返回 HTTP 409 和 `FIRST_FRAME_ALIGNMENT_REQUIRED`。
+- 指定版本必须是本项目最新分镜，且关联最新拆解。版本过期返回 HTTP 409 和 `FIRST_FRAME_CANDIDATES_STALE`。所选源画面须在第一段分镜内且时间为 0 至 1 秒，超出范围返回 HTTP 409 和 `FIRST_FRAME_ALIGNMENT_REQUIRED`。这条校验只对带分镜版本的请求生效；不带版本的请求出图前不做这条校验，合成提示词时超过 1 秒或不在第一镜头内的选帧需要填写开场衔接，否则同样返回该 409。
 - 网络重试应复用原 `idempotency_key` 和所有原参数。对同一键增加、更改或省略原有分镜版本会返回 HTTP 409 和 `FIRST_FRAME_TASK_IDEMPOTENCY_CONFLICT`。排队后若分镜或拆解已更新，后台准备生成时会停止本次任务，返回 `FIRST_FRAME_TASK_INPUTS_CHANGED`。
 
 ## 手动复刻与拆解后的首帧复用

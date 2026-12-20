@@ -36,6 +36,32 @@ describe("StudioResultPreview 媒体播放失败恢复", () => {
     api.archived.mockResolvedValue("https://cdn.example/first.mp4");
   });
 
+  it("切换批次时不把旧片的预览贴到新片", async () => {
+    api.batch.mockResolvedValueOnce({
+      tasks: [
+        {
+          id: "old",
+          status: "SUCCEEDED",
+          direct_result_available: true,
+          quality_status: "REPLICA_REVIEW_REQUIRED",
+          quality_issue_codes: ["REPLICA_PRONUNCIATION_MISMATCH"],
+        },
+      ],
+    });
+    const view = render(
+      <StudioResultPreview batchId="old" onOpenTasks={vi.fn()} />,
+    );
+    expect(await screen.findByLabelText("成片预览")).toBeVisible();
+    // 自动核对的结论（比如口音提醒）不在成片预览上展示。
+    expect(screen.queryByText(/疑似有地方口音/)).not.toBeInTheDocument();
+    api.batch.mockRejectedValueOnce(new Error("unavailable"));
+    view.rerender(<StudioResultPreview batchId="new" onOpenTasks={vi.fn()} />);
+    expect(
+      await screen.findByRole("button", { name: "重新获取" }),
+    ).toBeVisible();
+    expect(screen.queryByLabelText("成片预览")).not.toBeInTheDocument();
+  });
+
   it.each(["direct", "archived"])(
     "%s 地址获取成功后媒体失败，可在当前面板重新获取并恢复播放",
     async (delivery) => {

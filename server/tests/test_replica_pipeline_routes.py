@@ -314,6 +314,15 @@ def test_pipeline_list_and_detail_expose_safe_first_frame_failure(
         assert "内部识别细节" not in str(payload)
 
 
+def test_first_frame_issue_messages_explain_review_band_and_overlay_text():
+    """身份分 0.70~0.78 是「待人工确认」而非身份不符；文字问题只指叠加字幕。"""
+    from app.replica_pipeline_routes import _FIRST_FRAME_ISSUE_MESSAGES
+
+    assert "人工确认" in _FIRST_FRAME_ISSUE_MESSAGES["IDENTITY_REVIEW"]
+    assert "字幕" in _FIRST_FRAME_ISSUE_MESSAGES["TEXT_DETECTED"]
+    assert "标识" not in _FIRST_FRAME_ISSUE_MESSAGES["TEXT_DETECTED"]
+
+
 @pytest.mark.parametrize(
     ("stage", "expected_step"),
     [

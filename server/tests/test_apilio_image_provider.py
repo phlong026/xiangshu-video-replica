@@ -15,6 +15,8 @@ from app.first_frames import (
     ApilioImageProvider,
     ImageInput,
     ImageProviderFailed,
+    ImageProviderResultUnusable,
+    RetryableImageProviderFailed,
     image_aspect_ratio,
     require_safe_provider_download_url,
     valid_provider_output_url,
@@ -908,36 +910,47 @@ def test_automatic_first_frame_uses_the_confirmed_storyboard(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("opening_count", "timestamp", "detected_count", "error"),
+    ("opening_count", "timestamp", "detected_count", "error", "expected_count"),
     [
-        (0, 0, None, "FIRST_FRAME_NO_OPENING_PERSON"),
-        (None, 0, None, "FIRST_FRAME_OPENING_UNVERIFIED"),
-        (1, 0.5, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED"),
-        (1, 0, 0, "FIRST_FRAME_ALIGNMENT_REQUIRED"),
-        (1, 0.25, 1, ""),
+        (0, 0, None, "FIRST_FRAME_NO_OPENING_PERSON", None),
+        (None, 0, None, "FIRST_FRAME_OPENING_UNVERIFIED", None),
+        # 开场容差 1 秒：0.5 秒的画面可以直接用，超过 1 秒的仍然排除。
+        (1, 0.5, 1, "", 1),
+        (1, 1.2, 1, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
+        # 开场这一帧没有人：先补抽一次，补抽到的画面同样没有人时才停下。
+        (1, 0, 0, "FIRST_FRAME_ALIGNMENT_REQUIRED", None),
+        (1, 0.25, 1, "", 1),
+        # 分镜统计整段镜头的人数；开场这一帧有人且清晰即可，人数以画面实测为准。
+        (1, 0.12, 3, "", 3),
     ],
 )
 def test_replica_opening_preflight_runs_before_first_frame_charge(
-    monkeypatch, opening_count, timestamp, detected_count, error
+    monkeypatch, opening_count, timestamp, detected_count, error, expected_count
 ):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from app import replica_pipeline_stages as stages
 
+    def candidate(frame_timestamp: float) -> dict[str, object]:
+        return {
+            "asset_id": "source-image",
+            "timestamp_seconds": frame_timestamp,
+            "semantic_assessment": {
+                "person_count": detected_count,
+                "motion_blur_detected": False,
+            },
+        }
+
     versions = {
         "source-frames": {
             "semantic_quality_status": "VERIFIED",
-            "candidates": [
-                {
-                    "asset_id": "source-image",
-                    "timestamp_seconds": timestamp,
-                    "semantic_assessment": {
-                        "person_count": detected_count,
-                        "motion_blur_detected": False,
-                    },
-                }
-            ],
+            "candidates": [candidate(timestamp)],
+        },
+        # 补抽到的画面与开场那一帧评估相同，只是晚 0.3 秒。
+        "later-frames": {
+            "semantic_quality_status": "VERIFIED",
+            "candidates": [candidate(timestamp + 0.3)],
         },
         "shots": {
             "shots": [
@@ -953,6 +966,7 @@ def test_replica_opening_preflight_runs_before_first_frame_charge(
     if opening_count == 0:
         versions["shots"]["shots"].append({"start_time": 4, "end_time": 5, "person_count": 1})
     enqueue = Mock(return_value=stages.WAITING)
+    monkeypatch.setattr(stages, "enqueue_source_frame_task", Mock(return_value={"id": "later"}))
     monkeypatch.setattr(stages, "_pipeline_actor", Mock())
     monkeypatch.setattr(
         stages,
@@ -963,20 +977,39 @@ def test_replica_opening_preflight_runs_before_first_frame_charge(
     monkeypatch.setattr(stages, "confirm_source_frame", Mock(return_value={"id": "selected"}))
     monkeypatch.setattr(stages, "_save_stage_detail", Mock())
     monkeypatch.setattr(stages, "_first_frame_candidates", enqueue)
-    first_frame = {"sourceFrameTaskId": "extract"}
-    result = stages._first_frame_source_frames(
-        object(),
-        SimpleNamespace(id="pipeline", owner_user_id="owner", project_id="project"),
-        {},
-        {"sourceAssetId": "input-video", "shotCardVersionId": "shots"},
-        first_frame,
+    lease = SimpleNamespace(
+        id="pipeline", owner_user_id="owner", project_id="project", stage_retry_no=0
     )
+    first_frame = {"sourceFrameTaskId": "extract"}
+
+    def run() -> stages.StageResult:
+        return stages._first_frame_source_frames(
+            object(),
+            lease,
+            {},
+            {"sourceAssetId": "input-video", "shotCardVersionId": "shots"},
+            first_frame,
+        )
+
+    result = run()
+    if "sourceFrameFallbackTaskId" in first_frame:
+        # 开场 0.25 秒内没有可用画面：先免费补抽一次，再看补抽的结果。
+        assert result.kind == "waiting"
+        assert error == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+        monkeypatch.setattr(
+            stages,
+            "_sub_task_status",
+            Mock(return_value=("SUCCEEDED", {"result_version_id": "later-frames"})),
+        )
+        result = run()
+
     assert result.failure_code == error
     if error:
         enqueue.assert_not_called()
     else:
         enqueue.assert_called_once()
-        assert first_frame["sourceFrameTimeSeconds"] == 0.25
+        assert first_frame["sourceFrameTimeSeconds"] == timestamp
+        assert first_frame["expectedPersonCount"] == expected_count
 
 
 def test_person_free_replica_keeps_source_opening_without_creating_image_task(monkeypatch):
@@ -1020,6 +1053,97 @@ def test_person_free_replica_keeps_source_opening_without_creating_image_task(mo
     image_task.assert_not_called()
 
 
+def test_person_free_replica_still_stops_when_the_opening_frame_shows_a_person(monkeypatch):
+    """全片确认无人时沿用原开场、不付费换人；画面里检出人说明分镜漏了人，先停下核对。"""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app import replica_pipeline_stages as stages
+
+    versions = {
+        "source-frames": {
+            "candidates": [
+                {
+                    "asset_id": "original-frame",
+                    "timestamp_seconds": 0,
+                    "semantic_assessment": {"person_count": 1, "motion_blur_detected": False},
+                }
+            ]
+        },
+        "shots": {"shots": [{"start_time": 0, "end_time": 4, "person_count": 0}]},
+    }
+    created = Mock()
+    image_task = Mock()
+    monkeypatch.setattr(stages, "_pipeline_actor", Mock(return_value=SimpleNamespace(id="owner")))
+    monkeypatch.setattr(
+        stages,
+        "_sub_task_status",
+        Mock(return_value=("SUCCEEDED", {"result_version_id": "source-frames"})),
+    )
+    monkeypatch.setattr(stages, "_version_payload", lambda _, version: versions[version])
+    monkeypatch.setattr(
+        stages, "confirm_source_frame", Mock(return_value={"id": "source-selection"})
+    )
+    monkeypatch.setattr(stages, "_save_stage_detail", Mock())
+    monkeypatch.setattr(stages, "_first_frame_candidates", image_task)
+    monkeypatch.setattr(stages, "insert_version", created)
+    result = stages._first_frame_source_frames(
+        object(),
+        SimpleNamespace(id="pipeline", owner_user_id="owner", project_id="project"),
+        {},
+        {"sourceAssetId": "input-video", "shotCardVersionId": "shots"},
+        {"sourceFrameTaskId": "extract"},
+    )
+    assert result.kind == "failed"
+    assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    assert result.failure_message == "没有与第一镜头一致的开场帧，请在原项目重选源画面。"
+    created.assert_not_called()
+    image_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "candidates_payload",
+    [
+        # 选定的那一帧不在候选版本里
+        json.dumps({"candidates": [{"asset_id": "other-frame", "timestamp_seconds": 0.1}]}),
+        # 候选结构损坏
+        json.dumps({"candidates": {"asset_id": "picked-frame"}}),
+        # 布尔值不是人数
+        json.dumps(
+            {
+                "candidates": [
+                    {"asset_id": "picked-frame", "semantic_assessment": {"person_count": True}}
+                ]
+            }
+        ),
+        "not json",
+    ],
+)
+def test_selected_source_frame_person_count_falls_back_when_record_is_unusable(candidates_payload):
+    from types import SimpleNamespace
+
+    from app.first_frames import selected_source_frame_person_count
+
+    conn = SimpleNamespace(
+        execute=lambda *_args: SimpleNamespace(
+            fetchone=lambda: {"payload_json": candidates_payload}
+        )
+    )
+
+    # 读不到可用的实测人数就返回 None，由调用方回落到分镜人数。
+    assert (
+        selected_source_frame_person_count(
+            conn,
+            project_id="project",
+            selection={
+                "source_frame_candidates_version_id": "frames",
+                "source_frame_asset_id": "picked-frame",
+            },
+        )
+        is None
+    )
+
+
 def test_scene_prompt_uses_images_even_without_scene_text():
     from app.first_frames import (
         _apply_scene_look_snapshot,
@@ -1061,7 +1185,9 @@ def test_scene_prompt_uses_images_even_without_scene_text():
     assert "唯一外观依据" in prompt
     assert "禁止模糊补边" in prompt
     assert "去除原图中的叠加字幕" in prompt
-    assert "最终采用的人物衣物、随身物品和最终场景本身的文字与 Logo" in prompt
+    # 工装不要求渲染品牌字；场景招牌文字仍保留（口径与质检 text_detected 一致）。
+    assert "不要渲染品牌名" in prompt
+    assert "最终场景本身的招牌文字与 Logo 保持原样" in prompt
     assert "不得出现任何文字" not in prompt
     assert "原始照片" not in prompt
     assert "后台自动匹配" not in prompt
@@ -1385,6 +1511,111 @@ def test_first_frame_inspection_and_retry_distinguish_overlays_from_scene_text()
     assert "招牌" in correction and "工装" in correction
 
 
+@pytest.mark.parametrize(
+    ("identity_score", "expected_issue"),
+    [
+        (0.95, None),
+        (0.78, None),
+        (0.74, "IDENTITY_REVIEW"),
+        (0.70, "IDENTITY_REVIEW"),
+        (0.69, "IDENTITY_MISMATCH"),
+    ],
+)
+def test_identity_review_band_is_left_for_human_choice_instead_of_rejected(
+    identity_score, expected_issue
+):
+    """2026-12-04 生产取证：两位客户的候选身份分落在 0.72~0.78，被 0.78 一刀切判死。
+    0.70~0.78 降级为「待人工确认」——不自动采用，也不判身份不符。"""
+    from app.first_frames import (
+        FirstFrameCandidateInspection,
+        evaluate_first_frame_candidate_quality,
+    )
+
+    quality = evaluate_first_frame_candidate_quality(
+        FirstFrameCandidateInspection(
+            person_count=1,
+            identity_match_score=identity_score,
+            full_person_reconstruction_score=0.95,
+            outfit_match_score=0.95,
+            pose_preserved=True,
+            framing_preserved=True,
+            scene_preserved=True,
+            anatomy_valid=True,
+            head_only_replacement_detected=False,
+            original_body_retained=False,
+            other_people_preserved=None,
+            text_detected=False,
+            notes=[],
+            provider="fixture",
+            model="fixture",
+        ),
+        attempt=1,
+    )
+
+    identity_issues = [code for code in quality.issue_codes if code.startswith("IDENTITY_")]
+    assert identity_issues == ([expected_issue] if expected_issue else [])
+    assert quality.passed is (expected_issue is None)
+
+
+def test_generation_prompt_forbids_brand_text_on_target_outfit_but_keeps_scene_text():
+    """生图与质检两段提示词此前互相矛盾：生图要求「人物衣物上的文字与 Logo 保持
+    原样」，质检却把任何文字判 text_detected。人物工装写着品牌名时，图片模型必然
+    把字渲染成错字或别家公司名。工装不再要求渲染品牌字；叠加字幕仍须清除，
+    场景原生招牌文字仍然保留。"""
+    from app.first_frames import FIRST_FRAME_NO_TEXT_CONSTRAINT
+
+    assert "去除原图中的叠加字幕" in FIRST_FRAME_NO_TEXT_CONSTRAINT
+    assert "场景本身的招牌文字与 Logo 保持原样" in FIRST_FRAME_NO_TEXT_CONSTRAINT
+    assert "不要渲染品牌名" in FIRST_FRAME_NO_TEXT_CONSTRAINT
+    assert "人物衣物、随身物品和最终场景本身的文字与 Logo 保持原样" not in (
+        FIRST_FRAME_NO_TEXT_CONSTRAINT
+    )
+
+
+def test_candidate_inspection_prompt_limits_text_detection_to_overlay_text():
+    """质检提示词此前没有定义 text_detected，工装上的品牌字与叠加字幕一起被判死；
+    服装匹配也被要求对照写着品牌名的工装描述。"""
+    import json as json_module
+
+    from app.first_frames import ApilioFirstFrameQualityInspector, GeneratedImage
+
+    inspection = {
+        "person_count": 1,
+        "identity_match_score": 0.9,
+        "full_person_reconstruction_score": 0.9,
+        "outfit_match_score": 0.9,
+        "pose_preserved": True,
+        "framing_preserved": True,
+        "scene_preserved": True,
+        "anatomy_valid": True,
+        "head_only_replacement_detected": False,
+        "original_body_retained": False,
+        "other_people_preserved": True,
+        "text_detected": False,
+        "notes": [],
+    }
+    content = json_module.dumps(inspection)
+    envelope = json_module.dumps({"choices": [{"message": {"content": content}}]}).encode()
+    transport = FakeApilioTransport(response_body=envelope)
+    inspector = ApilioFirstFrameQualityInspector(
+        api_key="test-key", transport=transport, max_attempts=1
+    )
+
+    inspector.inspect_candidate(
+        source_image=image(b"source", "image/jpeg", "source.jpg"),
+        character_reference_images=[image(b"reference", "image/jpeg", "reference.jpg")],
+        candidate=GeneratedImage(content=b"candidate", content_type="image/png"),
+        expected_outfit="黄色安全帽，巡检背心",
+        expected_person_count=1,
+        expected_subject="主讲人物",
+    )
+
+    request = json_module.loads(transport.requests[0].body)
+    prompt = request["messages"][0]["content"][0]["text"]
+    assert "不计入 text_detected" in prompt
+    assert "不要求出现品牌名" in prompt
+
+
 def test_multi_person_resume_rechecks_legacy_quality_without_bystander_evidence():
     from types import SimpleNamespace
 
@@ -1678,7 +1909,10 @@ def test_quality_image_limit_accepts_full_provider_output_size():
         _validate_quality_images((large_sheet,))
 
 
-def test_automatic_first_frame_requires_confirmed_person_count_before_provider_call():
+@pytest.mark.parametrize("expected_person_count", [None, 0])
+def test_automatic_first_frame_requires_confirmed_person_count_before_provider_call(
+    expected_person_count,
+):
     from types import SimpleNamespace
 
     from app.first_frames import (
@@ -1699,7 +1933,8 @@ def test_automatic_first_frame_requires_confirmed_person_count_before_provider_c
         reference_images=[image(b"reference", "image/png", "reference.png")],
         project_appearance=SimpleNamespace(
             outfit_description="深色工作服",
-            expected_person_count=None,
+            # None = 人数没有记录；0 = 选定的源画面里没有人，同样没有主角可换。
+            expected_person_count=expected_person_count,
             subject="主讲人",
         ),
     )
@@ -1801,6 +2036,68 @@ def test_async_edit_pending_failure_and_mismatched_receipt():
         provider.poll_edit("t1", output_count=1)
     assert failed.value.status_code == 422
     assert "secret" not in str(failed.value.detail)
+
+
+def test_unusable_success_payload_is_told_apart_from_unreadable_status():
+    """上游已报成功、但应答里没有可用图片：这张回执已经用完，任务层据此让手动任务
+    自动重新提交一次（2026-12-19）。轮询状态读不出则不能这样标记——上游结果未知，
+    回执要留着续查，清掉重发等于放弃一张可能已经出图的回执。"""
+    transport = FakeApilioTransport(response_body=b"{}")
+    provider = ApilioImageProvider(api_key="test-key", transport=transport)
+
+    transport.response_body = (
+        b'{"code":"success","data":{"task_id":"t1","status":"SUCCESS","data":{}}}'
+    )
+    with pytest.raises(ImageProviderResultUnusable):
+        provider.poll_edit("t1", output_count=1)
+
+    for status in ("WEIRD", None):
+        transport.response_body = json.dumps(
+            {"code": "success", "data": {"task_id": "t1", "status": status}}
+        ).encode()
+        with pytest.raises(ImageProviderFailed) as unreadable:
+            provider.poll_edit("t1", output_count=1)
+        assert not isinstance(unreadable.value, ImageProviderResultUnusable)
+
+
+def test_retryable_result_download_failure_is_not_marked_as_unusable_result():
+    """下载结果图时的超时或 5xx：上游任务已完成，续查同一张回执就能再取，
+    不算「结果不可用」，留给任务层按回执续查。"""
+
+    class FlakyDownloadTransport(FakeApilioTransport):
+        def get(self, url: str):
+            raise RetryableImageProviderFailed("Apilio image request failed")
+
+    transport = FlakyDownloadTransport(
+        response_body=(
+            b'{"code":"success","data":{"task_id":"t1","status":"SUCCESS",'
+            b'"data":{"data":[{"url":"https://cdn.example/async.png"}]}}}'
+        )
+    )
+    provider = ApilioImageProvider(api_key="test-key", transport=transport)
+    with pytest.raises(RetryableImageProviderFailed):
+        provider.poll_edit("t1", output_count=1)
+
+
+def test_rejected_result_download_is_marked_as_unusable_result():
+    """下载结果图时被明确拒绝（如 404、地址未通过校验）：这张回执同样已经结束，
+    算「结果不可用」。对这一张图的拒绝，重发是唯一出路；环境类原因（地址未通过
+    校验）重发同样会失败。两种都每个任务最多多付一次——这是有意的取舍
+    （2026-12-19 独立评审确认），与上一条「可重试失败透传给续查」一起划出边界。"""
+
+    class RejectedDownloadTransport(FakeApilioTransport):
+        def get(self, url: str):
+            raise ImageProviderFailed("Apilio returned HTTP 404")
+
+    transport = RejectedDownloadTransport(
+        response_body=(
+            b'{"code":"success","data":{"task_id":"t1","status":"SUCCESS",'
+            b'"data":{"data":[{"url":"https://cdn.example/async.png"}]}}}'
+        )
+    )
+    provider = ApilioImageProvider(api_key="test-key", transport=transport)
+    with pytest.raises(ImageProviderResultUnusable):
+        provider.poll_edit("t1", output_count=1)
 
 
 def test_async_scene_persists_receipt_before_poll_and_resume_never_posts(monkeypatch):

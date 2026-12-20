@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import signal
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -16,18 +15,17 @@ from typing import Any
 from fastapi import HTTPException
 
 from app import content_store
-from app.analysis import UrllibApilioChatTransport, VideoAnalysisProvider, VideoCallBudget
+from app.analysis import VideoAnalysisProvider
 from app.analysis_routes import (
     acquire_analysis_task,
     cancel_analysis_task_on_drain,
     complete_analysis_task,
     fail_analysis_task,
-    get_video_analysis_provider,
     hold_analysis_task_submission,
     perform_analysis_task,
     prepare_analysis_task,
 )
-from app.billing_meter import billing_context, meter_call
+from app.billing_meter import billing_context
 from app.character_image_generation import (
     CharacterImageProvider,
     acquire_character_generation_task,
@@ -125,12 +123,6 @@ from app.replica_prompt import (
     fail_replica_prompt_task,
     perform_replica_prompt_task,
     prepare_replica_prompt_task,
-)
-from app.replica_result_review import (
-    ReplicaResultReview,
-    replica_expectations,
-    review_generated_replica,
-    unavailable_replica_review,
 )
 from app.script_from_audio import (
     ScriptFromAudioTaskLease,
@@ -986,100 +978,11 @@ def run_worker_once(
     return processed
 
 
-class _ReplicaReviewTransport(UrllibApilioChatTransport):
-    def post(
-        self, url: str, *, headers: Mapping[str, str], body: bytes
-    ) -> tuple[bytes, Mapping[str, str]]:
-        # 只计真实供应商请求；输入缺失而未观察的视频不能产生虚假的质检用量。
-        with meter_call("quality_inspection"):
-            return super().post(url, headers=headers, body=body)
-
-
-def _review_pg_replica_result(
-    *, lease: dict[str, Any], result_url: str, output_seconds: float | None = None
-) -> ReplicaResultReview:
-    expectations = replica_expectations(lease)
-    if expectations is None:
-        return ReplicaResultReview("NOT_REQUIRED", [])
-
-    with pg_transaction() as raw_conn:
-        conn = BusinessConnection.postgres(raw_conn)
-        row = conn.execute(
-            "SELECT quality_status, quality_issue_codes FROM generation_tasks "
-            "WHERE id = %s AND status IN ('SUBMITTING', 'RUNNING', 'ARCHIVING') "
-            "AND locked_by = %s AND locked_until = %s "
-            "AND locked_until::timestamptz > now() AND superseded_by_task_id IS NULL "
-            "FOR UPDATE",
-            (str(lease["id"]), str(lease["locked_by"]), str(lease["locked_until"])),
-        ).fetchone()
-        if row is None:
-            raise RuntimeError("成片复核租约已失效")
-        status = str(row["quality_status"])
-        if status in {"REPLICA_REVIEW_PASSED", "REPLICA_REVIEW_REQUIRED"}:
-            raw_codes = row["quality_issue_codes"]
-            codes = raw_codes if isinstance(raw_codes, list) else json.loads(str(raw_codes or "[]"))
-            return ReplicaResultReview(status, codes)
-        if status == "REPLICA_REVIEW_PENDING":
-            # 已提交过的复核可能仍在远端执行；崩溃恢复交付已有视频，不能重复付费调用。
-            conn.execute(
-                "UPDATE billing_attempts AS attempt SET state='UNKNOWN',usage=NULL,"
-                "cost_fen=NULL,completed_at=now() FROM billing_operations AS operation "
-                "WHERE attempt.operation_id=operation.id AND operation.source_id=%s "
-                "AND attempt.service='quality_inspection' AND attempt.state='PENDING'",
-                (str(lease["id"]),),
-            )
-            return unavailable_replica_review()
-        conn.execute(
-            "UPDATE generation_tasks SET quality_status = 'REPLICA_REVIEW_PENDING', "
-            "provider_result_url = %s, "
-            "actual_output_seconds = COALESCE(%s, actual_output_seconds), "
-            "updated_at = now() WHERE id = %s",
-            (result_url, output_seconds, str(lease["id"])),
-        )
-
-    # 先持久化已有成片与复核意图，再外呼；全过程不持数据库事务，也不重发生成请求。
-    remaining = (
-        datetime.fromisoformat(str(lease["locked_until"])) - datetime.now(UTC)
-    ).total_seconds()
-    timeout = min(90.0, remaining - 15.0)
-    if timeout < 15.0:
-        return unavailable_replica_review()
-    try:
-        with pg_transaction() as raw_conn:
-            provider = get_video_analysis_provider(
-                BusinessConnection.postgres(raw_conn),
-                transport=_ReplicaReviewTransport(timeout_seconds=timeout),
-                video_call_budget=VideoCallBudget(
-                    attempt_deadline=time.monotonic() + remaining - 10.0,
-                    max_provider_calls=1,
-                    max_retries_per_model=0,
-                ),
-            )
-        observed_duration = output_seconds
-        if observed_duration is None:
-            observed_duration = lease.get("actual_output_seconds")
-        return review_generated_replica(
-            provider=provider,
-            video_url=result_url,
-            expectations=expectations,
-            prompt_text=str(lease["prompt_text"]),
-            output_duration_seconds=float(
-                observed_duration
-                if observed_duration is not None
-                else lease["output_duration_seconds"]
-            ),
-        )
-    except Exception as exc:
-        logger.warning("成片复核暂不可用：task=%s reason=%s", lease["id"], type(exc).__name__)
-        return unavailable_replica_review()
-
-
 def _deliver_pg_generation_result(
     *, lease: dict[str, Any], result_url: str, output_seconds: float | None = None
 ) -> None:
-    quality = _review_pg_replica_result(
-        lease=lease, result_url=result_url, output_seconds=output_seconds
-    )
+    # 成片自动核对已停掉（2026-12-19）：拿到结果后在同一个事务里归档并交付，中间没有
+    # 外呼，也就没有「成片已落库、复核未完成」这个需要崩溃恢复的中间状态。
     with pg_transaction() as raw_conn:
         conn = BusinessConnection.postgres(raw_conn)
         if lease["status"] != "ARCHIVING":
@@ -1087,8 +990,6 @@ def _deliver_pg_generation_result(
         finalize_generation_direct_result(
             conn,
             lease=lease,
-            quality_status=quality.quality_status,
-            quality_issue_codes=quality.issue_codes,
             output_seconds=output_seconds
             if output_seconds is not None
             else lease.get("actual_output_seconds"),
@@ -1296,9 +1197,6 @@ def _run_pg_generation_step(
         return
 
     if status == "RUNNING":
-        if replica_expectations(lease) is not None and lease.get("provider_result_url"):
-            _deliver_pg_generation_result(lease=lease, result_url=str(lease["provider_result_url"]))
-            return
         provider_task_id = str(lease["provider_task_id"])
         try:
             with pg_transaction() as raw_conn:
@@ -2541,12 +2439,31 @@ def _pipeline_submission_allowed(
     return allowed
 
 
+def _upgrade_legacy_uncertain_isolated(conn: BusinessConnection) -> int:
+    """旧写法收口单独隔离：某条坏记录让升级抛异常时，不能连带停摆同一事务里的
+    过期扫描与挂起恢复——保存点只撤掉这一步。"""
+    from app.generation import upgrade_legacy_pending_uncertain
+
+    conn.execute("SAVEPOINT replica_legacy_uncertain_upgrade")
+    try:
+        return upgrade_legacy_pending_uncertain(conn)
+    except Exception:  # noqa: BLE001 - 维护步骤，失败只记日志
+        conn.execute("ROLLBACK TO SAVEPOINT replica_legacy_uncertain_upgrade")
+        logger.warning("legacy pending-uncertain upgrade failed", exc_info=True)
+        return 0
+    finally:
+        conn.execute("RELEASE SAVEPOINT replica_legacy_uncertain_upgrade")
+
+
 def sweep_replica_pipelines(
     *, storage: StorageAdapter, conn: BusinessConnection | None = None
 ) -> dict[str, int]:
     """全自动复刻维护扫描（每 worker 进程 60 秒节流；不阻塞任务路径）.
 
     - expire：AWAIT_CONFIRM 超过 72h 确认窗口 → EXPIRED（恒跑）；
+    - upgrade：旧写法（排队态 + 提交未知错误码）的生成任务升到标准待核对态
+      （恒跑，与编排无关的批次也会被收口；失败单独隔离，见
+      ``_upgrade_legacy_uncertain_isolated``）；
     - resume：总开关开启时，把挂起行唤醒（清屏障、累计挂起时长、重轮询）——
       关闭→挂起→重开→续跑 的运行链路由此闭环（评审 B-r1#2/B-r2#2）。
     """
@@ -2558,25 +2475,30 @@ def sweep_replica_pipelines(
     from app import replica_pipeline as rp
     from app.replica_pipeline_confirm import expire_pipelines, resume_suspended_pipelines
 
-    result = {"expired": 0, "resumed": 0}
+    result = {"expired": 0, "resumed": 0, "upgraded": 0}
     try:
         if conn is not None:
             # 测试/嵌入式注入：调用方负责事务边界。
             result["expired"] = expire_pipelines(conn)
+            result["upgraded"] = _upgrade_legacy_uncertain_isolated(conn)
             if rp.pipeline_enabled(conn):
                 result["resumed"] = resume_suspended_pipelines(conn)
         else:
             with pg_transaction() as raw_conn:
                 own_conn = BusinessConnection.postgres(raw_conn)
                 result["expired"] = expire_pipelines(own_conn)
+                result["upgraded"] = _upgrade_legacy_uncertain_isolated(own_conn)
                 if rp.pipeline_enabled(own_conn):
                     result["resumed"] = resume_suspended_pipelines(own_conn)
     except Exception:  # noqa: BLE001 - 维护扫描失败绝不阻塞任务路径
         logger.warning("replica pipeline sweep failed", exc_info=True)
         return result
-    if result["expired"] or result["resumed"]:
+    if result["expired"] or result["resumed"] or result["upgraded"]:
         logger.info(
-            "replica pipeline sweep expired=%s resumed=%s", result["expired"], result["resumed"]
+            "replica pipeline sweep expired=%s resumed=%s upgraded=%s",
+            result["expired"],
+            result["resumed"],
+            result["upgraded"],
         )
     return result
 

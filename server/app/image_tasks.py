@@ -42,6 +42,7 @@ from app.first_frames import (
     ImageInput,
     ImageProvider,
     ImageProviderFailed,
+    ImageProviderResultUnusable,
     RetryableImageProviderFailed,
     StoredFirstFrameCandidates,
     complete_first_frame_generation,
@@ -88,6 +89,13 @@ LEGACY_CHARACTER_SHEET_MODEL: FirstFrameModel = "gpt-image-2"
 IMAGE_TASK_RATE_LIMIT_MAX_ATTEMPTS = 3
 IMAGE_TASK_RATE_LIMIT_BACKOFF_BASE_SECONDS = 5.0
 IMAGE_TASK_RATE_LIMIT_BACKOFF_CAP_SECONDS = 45.0
+# 出图「结果不可用」的自动重试上限：上游已报成功，但返回的结果没法用（缺图、
+# 空图、张数不符、图片校验不过）。这类失败有重新发起后成功的例子（生产上手动
+# 任务 2 起，样本很少），2026-12-19 用户拍板允许自动重试；每次领取 attempt+1，上限 2 即只
+# 自动重试一次，仍不可用再落失败。attempt 与 429 错峰重排队共用同一个计数：先后
+# 遇到 429 和结果不可用的任务可能等不到这次重试——宁可不重试，也不多花一次。
+IMAGE_TASK_UNUSABLE_RESULT_MAX_ATTEMPTS = 2
+IMAGE_TASK_RESULT_UNUSABLE = "IMAGE_TASK_RESULT_UNUSABLE"
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +132,9 @@ class ImageTaskLease:
     created_by_user_id: str
     worker_id: str
     attempt: int
-    retry_after_rate_limit: bool = False
+    # 上一次尝试在产出任何可续查的东西之前就结束了（429 被拒、结果不可用）：
+    # 本次必须重新提交，任务记录里只剩来源绑定。
+    fresh_submission: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,7 +174,7 @@ def canonical_request_hash(payload: dict[str, Any]) -> str:
 
 
 def _first_frame_checkpoint_candidates(
-    row: BusinessRow, *, retry_after_rate_limit: bool = False
+    row: BusinessRow, *, fresh_submission: bool = False
 ) -> list[dict[str, object]]:
     raw = row["result_json"]
     if raw is None:
@@ -172,7 +182,7 @@ def _first_frame_checkpoint_candidates(
     candidates = _parse_first_frame_checkpoint(raw)
     if candidates is None and _parse_first_frame_submission(raw) is not None:
         return []
-    if candidates is None and retry_after_rate_limit:
+    if candidates is None and fresh_submission:
         # 明确拒绝的提交只留下来源绑定。保留原记录，付费前仍须核验服务与模型。
         try:
             payload = json.loads(str(raw))
@@ -355,6 +365,7 @@ def enqueue_first_frame_task(
     shot_card_version_id: str | None = None,
     pricing_snapshot: dict[str, Any] | None = None,
     pipeline_id: str | None = None,
+    compensated: bool = False,
 ) -> BusinessRow:
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
@@ -372,6 +383,11 @@ def enqueue_first_frame_task(
         project_id=project_id,
         action="first_frame_task.create",
     )
+    if compensated and pipeline_id is None:
+        # 平台承担的候选只属于总价授权的复刻任务，不对独立的手动生成开放。
+        raise _task_error(
+            409, "FIRST_FRAME_COMPENSATED_REQUIRES_PIPELINE", "免费候选必须归属复刻任务。"
+        )
     request_parameters = {
         "model": model,
         "prompt": prompt,
@@ -387,6 +403,8 @@ def enqueue_first_frame_task(
         request_parameters["shot_card_version_id"] = shot_card_version_id
     if pipeline_id is not None:
         request_parameters["pipeline_id"] = pipeline_id
+    if compensated:
+        request_parameters["compensated"] = True
     replay = conn.execute(
         "SELECT * FROM first_frame_tasks WHERE project_id = %s AND idempotency_key = %s",
         (project_id, idempotency_key),
@@ -523,16 +541,17 @@ def enqueue_first_frame_task(
         ).fetchone()
     if row is None:
         raise _task_error(409, "FIRST_FRAME_TASK_ENQUEUE_CONFLICT", "任务状态已变化，请重试。")
-    from app.usage_billing import accept_operation
+    if not compensated:
+        from app.usage_billing import accept_operation
 
-    accept_operation(
-        conn,
-        user_id=actor.id,
-        service="first_frame",
-        source_id=str(row["id"]),
-        units=quantity,
-        pricing_snapshot=pricing_snapshot,
-    )
+        accept_operation(
+            conn,
+            user_id=actor.id,
+            service="first_frame",
+            source_id=str(row["id"]),
+            units=quantity,
+            pricing_snapshot=pricing_snapshot,
+        )
     conn.commit()
     return cast(BusinessRow, row)
 
@@ -848,7 +867,8 @@ def _acquire_image_task(
         created_by_user_id=str(row["created_by_user_id"]),
         worker_id=worker_id,
         attempt=int(row["attempt"]),
-        retry_after_rate_limit=row["previous_error_code"] == "IMAGE_TASK_PROVIDER_BUSY",
+        fresh_submission=row["previous_error_code"]
+        in {"IMAGE_TASK_PROVIDER_BUSY", IMAGE_TASK_RESULT_UNUSABLE},
     )
 
 
@@ -1068,6 +1088,8 @@ def prepare_first_frame_task(
         current_payload["shot_card_version_id"] = payload["shot_card_version_id"]
     if payload.get("pipeline_id") is not None:
         current_payload["pipeline_id"] = payload["pipeline_id"]
+    if payload.get("compensated") is True:
+        current_payload["compensated"] = True
     if canonical_request_hash(current_payload) != str(row["request_hash"]):
         raise _task_error(
             409,
@@ -1134,7 +1156,7 @@ def prepare_first_frame_task(
         quality_inspector=inspector or FakeFirstFrameQualityInspector(),
         auto_inspect=auto_inspect,
         checkpoint_candidates=_first_frame_checkpoint_candidates(
-            row, retry_after_rate_limit=lease.retry_after_rate_limit
+            row, fresh_submission=lease.fresh_submission
         ),
         provider_submission=submission,
     )
@@ -1714,6 +1736,17 @@ def complete_character_sheet_task(
             pass
 
 
+def _is_unusable_result_cause(cause: BaseException) -> bool:
+    """上游已报成功、但返回的结果不可用（``ImageProviderResultUnusable``）。
+
+    只有这种失败能断定回执已经用完、重新提交才有意义。轮询状态读不出、提交
+    应答读不出任务号仍是普通 ``ImageProviderFailed``——上游结果未知，回执照旧
+    保留（留档），不清掉也不重发；传输层的超时与 5xx 是
+    ``RetryableImageProviderFailed``，同样不在此列。
+    """
+    return isinstance(cause, ImageProviderResultUnusable)
+
+
 def image_provider_failure_is_definitive(cause: Exception) -> bool:
     """任务和成本必须对同一回执作出相同判断，避免任务结束后成本仍在等待。"""
     if isinstance(cause, HTTPException):
@@ -1749,10 +1782,9 @@ def fail_image_task(
         # paid provider call is not: the upstream may have accepted or even
         # completed the request before the transport/quality/storage failure.
         if str(detail.get("code")) == "FIRST_FRAME_PROVIDER_RESPONSE_INVALID":
-            # The provider answered successfully but the payload is unusable
-            # (e.g. a count mismatch). Retrying the same task deterministically
-            # yields the same answer, so this is a known failure — the user
-            # regenerates a new task instead of hitting the reconcile desk.
+            # 上游已应答成功但返回的内容不可用（如张数不符）：结果没有未知可言，
+            # 归为已知失败、由用户重新生成，不进核对台。这条路径不在自动重试
+            # 范围内（见本函数后面的重排队分支）。
             retryable = True
         # 人物五视图包装层（simple_character）把供应商异常包成 502，同时在
         # detail 里携带真实失败类别。上游明确回答的失败没有"未知"可言；
@@ -1780,10 +1812,10 @@ def fail_image_task(
         # still complete, and a receipt resume keeps polling the same task.
         pass
     elif isinstance(cause, ImageProviderFailed):
-        # The provider returned a definitive but unusable answer (count
-        # mismatch, unreadable status, rejected download). Same-task retries
-        # reproduce it; classify as a known failure instead of parking the
-        # task in SUBMISSION_UNCERTAIN (the 2026-09-17 incident class).
+        # 上游明确应答但结果不可用（张数不符、状态读不出、下载被拒），结果没有
+        # 未知可言：归为已知失败，而不是把任务停进 SUBMISSION_UNCERTAIN
+        # （2026-09-17 事故的那一类）。能自动重试的手动首帧任务已在前面的重排队
+        # 分支重新提交过一次，到这里的是仍不可用、或本就不满足重试条件的那部分。
         code = "IMAGE_TASK_PROVIDER_FAILED"
         message = "图像服务返回了不可用的结果，请重新生成。"
         retryable = True
@@ -1846,6 +1878,59 @@ def fail_image_task(
         conn.commit()
         logger.warning(
             "requeued rate-limited image task for staggered retry",
+            extra={"task_id": lease.id, "attempt": lease.attempt},
+        )
+        return
+    has_archived_candidates = current is not None and (
+        _parse_first_frame_checkpoint(current["result_json"]) is not None
+    )
+    if (
+        _is_unusable_result_cause(cause)
+        and submission_started
+        and table == "first_frame_tasks"
+        and current is not None
+        and not has_archived_candidates
+        and lease.attempt < IMAGE_TASK_UNUSABLE_RESULT_MAX_ATTEMPTS
+        and conn.execute(
+            "SELECT 1 FROM replica_pipeline_tasks WHERE first_frame_task_id = %s", (lease.id,)
+        ).fetchone()
+        is None
+    ):
+        # 出图「结果不可用」：手动任务自动重新提交一次。旧回执对应的上下游任务
+        # 已经结束，续查只会拿到同一份结果，所以清掉回执、只留来源绑定。预占原样
+        # 保留到重试出结果再结算，失败那一次的上游成本由平台承担。一键复刻的单张
+        # 任务不走这里——管线会在付费预算内换下一张，两边都重试会让最坏情况下
+        # 的上游调用翻倍。已经有归档候选图的任务也不走这里，免得把已生成的图
+        # 连同检查点一起丢掉。
+        try:
+            payload = json.loads(str(current["result_json"]))
+        except json.JSONDecodeError:
+            payload = None
+        execution = payload.get("execution") if isinstance(payload, dict) else None
+        updated = conn.execute(
+            """
+            UPDATE first_frame_tasks
+            SET status = 'PENDING', error_code = %s,
+                error_message_redacted = '图像服务返回了不可用的结果，正在自动重试。',
+                retryable = 1, locked_by = NULL, locked_until = NULL,
+                completed_at = NULL, result_json = %s, updated_at = %s
+            WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
+            """,
+            (
+                IMAGE_TASK_RESULT_UNUSABLE,
+                json.dumps({"execution": execution}) if isinstance(execution, dict) else None,
+                _now_text(),
+                lease.id,
+                lease.worker_id,
+                lease.attempt,
+            ),
+        )
+        if updated.rowcount != 1:
+            conn.rollback()
+            raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
+        conn.commit()
+        logger.warning(
+            "requeued first-frame task after an unusable provider result",
             extra={"task_id": lease.id, "attempt": lease.attempt},
         )
         return

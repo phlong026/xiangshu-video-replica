@@ -98,6 +98,7 @@ def client(dsn: str, actor: CurrentUser, monkeypatch: pytest.MonkeyPatch) -> Ite
 
     app = FastAPI()
     app.include_router(router)
+    # 候选全部未通过时，用户经这条真实路由从候选池人工选图。
     app.include_router(first_frame_router)
     monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", SETTINGS_KEY)
     app.dependency_overrides[get_current_user_short_tx] = lambda: actor
@@ -386,12 +387,8 @@ def _picture_people(content: bytes) -> int:
         return sum(pixels.getpixel((40 + index * 80, 263))[0] > 190 for index in range(4))
 
 
-@pytest.mark.parametrize("fps", [7, 24, 30])
-def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
-    tmp_path: Path, fps: int
-) -> None:
-    from app.source_frames import REPLICA_OPENING_TIMESTAMPS, FFmpegSourceFrameExtractor
-
+def _write_opening_clip(tmp_path: Path, fps: int) -> Path:
+    """1 秒的测试片：0.26 秒之前纯红，之后整幅变蓝，用来区分开场与靠后的画面。"""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("本地抽帧验收需要 ffmpeg")
@@ -414,6 +411,16 @@ def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
         check=True,
         timeout=15,
     )
+    return clip
+
+
+@pytest.mark.parametrize("fps", [7, 24, 30])
+def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
+    tmp_path: Path, fps: int
+) -> None:
+    from app.source_frames import REPLICA_OPENING_TIMESTAMPS, FFmpegSourceFrameExtractor
+
+    clip = _write_opening_clip(tmp_path, fps)
     frames = FFmpegSourceFrameExtractor().extract(
         clip.read_bytes(), filename=clip.name, timestamps_seconds=REPLICA_OPENING_TIMESTAMPS
     )
@@ -428,6 +435,29 @@ def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
         with Image.open(io.BytesIO(frame.image)) as image:
             red, _, blue = image.convert("RGB").getpixel((10, 10))
             assert red > blue
+
+
+@pytest.mark.parametrize("fps", [7, 24, 30])
+def test_later_opening_frames_keep_decoded_time_within_one_second(tmp_path: Path, fps: int) -> None:
+    """补抽的 0.3–0.9 秒画面：解码时间落在这段里，取到的确实是 0.26 秒之后变蓝的画面。"""
+    from app.source_frames import REPLICA_OPENING_FALLBACK_TIMESTAMPS, FFmpegSourceFrameExtractor
+
+    clip = _write_opening_clip(tmp_path, fps)
+    frames = FFmpegSourceFrameExtractor().extract(
+        clip.read_bytes(),
+        filename=clip.name,
+        timestamps_seconds=REPLICA_OPENING_FALLBACK_TIMESTAMPS,
+    )
+    times = [frame.timestamp_seconds for frame in frames]
+    assert 2 <= len(times) <= 5
+    assert times == sorted(set(times))
+    assert all(0.25 < t <= 0.91 for t in times)
+    for frame in frames:
+        t = frame.timestamp_seconds
+        assert abs(t - round(t * fps) / fps) < 0.000001
+        with Image.open(io.BytesIO(frame.image)) as image:
+            red, _, blue = image.convert("RGB").getpixel((10, 10))
+            assert blue > red
 
 
 def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int, picture: bytes) -> bytes:
@@ -785,6 +815,8 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     monkeypatch.delenv("VIDEO_REPLICA_CUSTOMER_PRODUCTION", raising=False)
     close_pg_pool()
     saw_uncertain = False
+    # 全部候选未通过时，用户从候选池人工选定的那张（与客户端选图卡片同一请求）。
+    human_choice: str | None = None
     observed_statuses: list[str] = []
     try:
         for turn in range(48):
@@ -862,14 +894,27 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
                         if saw_uncertain:
                             break
                         saw_uncertain = True
+                review = (row[1].get("firstFrame") or {}).get("review")
+                if candidate_people != 4 and review and human_choice is None:
+                    # 付费三张 + 平台承担三张全部未通过：不判失败、不多收钱，
+                    # 转人工从候选池选图。
+                    assert status == "FIRST_FRAMING" and image_provider.calls == 6
+                    assert _wallet(dsn) == (10000 - 3 - 6, 0)
+                    human_choice = review["assetIds"][-1]
+                    chosen = client.post(
+                        f"/api/projects/{listed_task()['projectId']}/first-frames/confirm",
+                        json={
+                            "first_frame_asset_id": human_choice,
+                            "allow_unverified": True,
+                            "first_frame_candidates_version_id": review["candidatesVersionId"],
+                        },
+                    )
+                    assert chosen.status_code == 200, chosen.text
                 if frame_case == "changed" and status == "FAILED":
                     assert row[1]["failureCode"] == "IMAGE_TASK_PROVIDER_CHANGED"
                     break
                 if insufficient_balance and status == "FAILED":
                     assert row[1]["failureCode"] == "INSUFFICIENT_CREDITS"
-                    break
-                if candidate_people != 4 and status == "FAILED":
-                    assert row[1]["failureCode"] == "FIRST_FRAME_QUALITY_REJECTED"
                     break
                 if status == "DELIVERED":
                     break
@@ -903,10 +948,17 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
             ).fetchone() == (0,)
         assert image_provider.calls == 0
         return
-    assert image_provider.calls == (2 if frame_case == "rate-limit" else 1)
+    # 首张通过即停只出 1 张；全部未通过时付费 3 张 + 平台承担 3 张；
+    # 首张被明确限流后由同一任务续做，多一次上游调用。
+    all_rejected = candidate_people != 4
+    assert image_provider.calls == (6 if all_rejected else (2 if frame_case == "rate-limit" else 1))
     if frame_case in {"changed", "unknown"}:
         assert not final_item.get("batchId")
-        assert _wallet(dsn) == ((9991, 6) if frame_case == "unknown" else (9997, 0))
+        if frame_case == "unknown":
+            # 总价授权下逐张入队：回执不明的那一张预占 2 积分，保留待核对、不重发。
+            assert _wallet(dsn) == (10000 - 3 - 2, 2)
+        else:
+            assert _wallet(dsn) == (9997, 0)
         return
     if frame_case == "rate-limit":
         with psycopg.connect(dsn) as raw:
@@ -921,23 +973,16 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     detail = response.json()
     assert detail["title"] == final_item["title"]
     assert detail["status"] == final_item["status"]
-    if candidate_people != 4:
+    if all_rejected:
+        assert human_choice is not None
         assert detail["feeSummary"]["settledCredits"] == 3 + 6
         assert detail["feeSummary"]["reservedCredits"] == 0
         assert all(
             "PERSON_COUNT_INVALID" in item["issueCodes"]
             for item in detail["firstFrame"]["candidates"]
         )
-        assert final_item["status"] == "FAILED" and not final_item.get("batchId")
-        assert final_item["firstFrame"]["checkedCount"] == 3
-        assert final_item["firstFrame"]["passedCount"] == 0
-        assert _wallet(dsn) == (10000 - 3 - 6, 0)
-        with psycopg.connect(dsn) as raw:
-            assert raw.execute(
-                "SELECT count(*) FROM generation_batches WHERE project_id=%s",
-                (final_item["projectId"],),
-            ).fetchone() == (0,)
-        return
+        assert detail["firstFrame"]["checkedCount"] == 6
+        assert detail["firstFrame"]["passedCount"] == 0
     assert final_item["status"] == "DELIVERED" and final_item["batchId"]
     with psycopg.connect(dsn) as raw:
         pipeline = raw.execute(
@@ -960,24 +1005,47 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
         ).fetchone()
         assert batch_count is not None and int(batch_count[0]) == 1
         task_row = raw.execute(
-            "SELECT id, status, archive_status, provider, provider_result_url "
+            "SELECT id, status, archive_status, provider, provider_result_url, "
+            "quality_status, prompt_snapshot_json "
             "FROM generation_tasks "
             "WHERE batch_id = %s",
             (str(pipeline[1]),),
         ).fetchone()
         assert task_row is not None
         assert task_row[1:4] == ("SUCCEEDED", "DIRECT", "metaso")
+        # 成片自动核对已停掉：直接交付并落「无需质检」，状态接口也不带复核标记。
+        assert task_row[5] == "NOT_REQUIRED"
+        assert "reviewRequired" not in detail
+        snapshot = json.loads(task_row[6])
+        assert snapshot["template_version"] == "h3.replica.final.v8"
+        assert snapshot["context_ir_enabled"] is False
+        assert snapshot["replica_guard_hash"]
         generation_intent = raw.execute(
             "SELECT count(*) FROM replica_pipeline_submit_intents "
             "WHERE pipeline_id = %s AND sub_task_id = %s AND domain = 'generation'",
             (pipeline_id, str(task_row[0])),
         ).fetchone()
         assert generation_intent is not None and int(generation_intent[0]) == 1
+        # 付费候选都有账单并已按张结算；平台承担的候选没有账单。
+        operations = raw.execute(
+            "SELECT t.status, b.state, count(*) FROM first_frame_tasks t "
+            "LEFT JOIN billing_operations b ON b.source_id = t.id "
+            "AND b.service='first_frame' "
+            "WHERE t.request_json::jsonb->>'pipeline_id' = %s GROUP BY 1, 2 ORDER BY 3",
+            (pipeline_id,),
+        ).fetchall()
+        assert operations == (
+            [("SUCCEEDED", "SUCCEEDED", 3), ("SUCCEEDED", None, 3)]
+            if all_rejected
+            else [("SUCCEEDED", "SUCCEEDED", 1)]
+        )
         wallet = raw.execute(
             "SELECT available_credits, reserved_credits FROM wallets WHERE user_id = %s",
             (ACTOR_ID,),
         ).fetchone()
-        assert wallet == (10000 - total, 0)
+        # 首帧按实际生成张数结算：报价里的首帧 3 张是预算上限，不是固定收费。
+        first_frame_charged = 6 if all_rejected else 2
+        assert wallet == (10000 - total + 6 - first_frame_charged, 0)
     delivered = tmp_path / f"delivered-{duration_seconds}s.mp4"
     delivered.write_bytes(provider.download_result(str(task_row[4] or "")))
     assert delivered.read_bytes()[4:8] == b"ftyp"
@@ -990,8 +1058,10 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     )
     assert _mp4_duration_seconds(delivered) == pytest.approx(duration_seconds, abs=0.05)
     if source_kind == "catalog" and duration_seconds == 15 and frame_case == "normal":
+        calls_before_reuse = image_provider.calls
         _check_reanalysis_reuse(dsn, client, str(pipeline[3]), character_version_id)
-        assert image_provider.calls == 1
+        # 复用已付费的首帧：二次拆解后不得再触发生图。
+        assert image_provider.calls == calls_before_reuse
 
 
 def _check_reanalysis_reuse(

@@ -632,6 +632,79 @@ def test_alerts_overview_lists_all_four_sources(api: TestClient, seeded: str) ->
             raw.execute("DELETE FROM wallets WHERE user_id = 'overview-user'")
 
 
+def test_provider_balance_error_becomes_danger_alert(api: TestClient, seeded: str) -> None:
+    """上游视频服务返回余额不足时立即告警：12-01 的 402 持续 7 小时无人知晓，
+    失败率窗口凑样本太慢，这类错误必须一条就报。"""
+    import uuid
+
+    import psycopg as _psycopg
+
+    with _psycopg.connect(seeded, autocommit=True) as raw:
+        before = api.get("/api/control/alerts/overview").json()
+        assert "provider_balance_error" not in {item["key"] for item in before["items"]}
+        raw.execute(
+            "INSERT INTO external_call_logs "
+            "(id, provider, endpoint_name, outcome, task_type, response_body) "
+            "VALUES (%s, 'h3', 'video/generate', 'PROVIDER_ERROR', 'VIDEO', %s)",
+            (
+                str(uuid.uuid4()),
+                '{"error":{"code":"insufficient_balance_error","message":"402"}}',
+            ),
+        )
+
+    overview = api.get("/api/control/alerts/overview")
+    assert overview.status_code == 200, overview.text
+    items = {item["key"]: item for item in overview.json()["items"]}
+    assert "provider_balance_error" in items
+    item = items["provider_balance_error"]
+    assert item["severity"] == "danger"
+    assert item["count"] == 1
+    assert "余额不足" in item["headline"]
+
+
+def test_provider_balance_error_policy_defaults_to_an_hour_and_fixed_count() -> None:
+    """余额不足按「窗口内出现过几次」统计：充值后不再新增错误，告警应在一小时内
+    自行消退，而不是沿用 24 小时默认窗口、被每小时一封的摘要持续重发一天。
+    这类错误出现一次就该报，数量阈值固定为 1。"""
+    from pydantic import ValidationError
+
+    from app.alert_policy import NotificationPolicy, policy_for
+
+    assert policy_for("provider_balance_error", []).window_minutes == 60
+    explicit = NotificationPolicy(key="provider_balance_error", window_minutes=30)
+    assert explicit.window_minutes == 30
+    with pytest.raises(ValidationError):
+        NotificationPolicy(key="provider_balance_error", threshold_count=5)
+    # 其余类别的默认窗口不受影响。
+    assert policy_for("failure_rate", []).window_minutes == 1440
+
+
+def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
+    """告警已有六类：策略列表上限若停在 5，管理端补上第六行就会 422。"""
+    saved = _put_settings(
+        api,
+        notification_policies=[
+            {"key": key, "threshold_count": 1}
+            for key in (
+                "failure_rate",
+                "unconfigured_rates",
+                "reconciliation",
+                "sensitive_events",
+                "collection_budget",
+                "provider_balance_error",
+            )
+        ],
+    )
+    assert saved.status_code == 200, saved.text
+    assert "provider_balance_error" in saved.text
+
+
+def test_alert_delivery_configuration_lists_balance_alert(api: TestClient) -> None:
+    """投递状态页的「各类别配置」若漏掉余额不足，值守就看不到也暂停不了这一类告警。"""
+    report = api.get("/api/control/alerts/deliveries").json()
+    assert "provider_balance_error" in {item["key"] for item in report["configuration"]}
+
+
 def test_recent_internal_usage_without_cost_rate_is_included_in_alert(seeded: str) -> None:
     from app.billing_catalog import unconfigured_cost_services
     from app.failure_rate_alerts import build_alerts_overview

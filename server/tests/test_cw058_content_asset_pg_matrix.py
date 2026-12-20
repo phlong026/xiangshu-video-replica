@@ -2264,7 +2264,7 @@ def test_archive_http_rechecks_before_commit_and_preserves_billing(
     from app.customer_fence import get_business_db
     from app.generation import H3ProviderFailed, H3ProviderSettingsUnavailable
     from app.main import app
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
     from app.media_tools import MediaValidationFailed
 
     seed_project(pg, "archive-http-project", "employee_1")
@@ -2406,7 +2406,7 @@ def test_archive_http_rechecks_before_commit_and_preserves_billing(
         return put_object(key, content, content_type=content_type)
 
     monkeypatch.setattr(storage, "put_object", record_upload)
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         client = TestClient(app, raise_server_exceptions=False)
         result = client.post("/api/generation-tasks/archive-http-task/archive")
@@ -2582,7 +2582,7 @@ def test_30_second_delivery_normalizes_once_and_preserves_source_and_billing(
     from app.customer_fence import get_business_db
     from app.generation import H3QueryResult, claim_generation_result_archive
     from app.main import app
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
     from app.media_tools import resolve_media_binary
 
     legacy_asset = source == "archived"
@@ -2711,7 +2711,7 @@ def test_30_second_delivery_normalizes_once_and_preserves_source_and_billing(
     monkeypatch.setattr("app.media_routes.storage_for_asset", lambda *_a: storage)
     app.dependency_overrides[get_business_db] = TestDb
     app.dependency_overrides[get_current_user] = lambda: owner
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     try:
         client = TestClient(app)
         # 任何未校验的 30 秒成片都不能泄露原始直链。
@@ -2834,7 +2834,7 @@ def test_strict30_refresh_rechecks_authorization_source_and_live_claim_before_de
     from app.customer_fence import get_business_db
     from app.generation import H3ProviderFailed, H3QueryResult
     from app.generation_routes import router
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     old_url = "https://files.metaso.cn/strict.mp4?expires=1&signature=old"
     fresh_url = "https://files.metaso.cn/strict.mp4?expires=4102444800&signature=fresh"
@@ -2951,7 +2951,7 @@ def test_strict30_refresh_rechecks_authorization_source_and_live_claim_before_de
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_business_db] = TestDb
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
     response = TestClient(app, raise_server_exceptions=outcome != "refresh-commit-failed").post(
         "/api/generation-tasks/strict-refresh-task/archive"
     )
@@ -3395,7 +3395,7 @@ def test_archive_retry_while_first_request_runs_deduplicates_expensive_work(
 
     from app.customer_fence import get_business_db
     from app.main import app
-    from app.media_routes import get_media_storage
+    from app.media_routes import get_request_media_storage
 
     seed_project(pg, "archive-overlap-project", "employee_1")
     pg.execute(
@@ -3473,7 +3473,7 @@ def test_archive_retry_while_first_request_runs_deduplicates_expensive_work(
     )
     monkeypatch.setattr(storage, "put_object", put)
     app.dependency_overrides[get_business_db] = TestDb
-    app.dependency_overrides[get_media_storage] = lambda: storage
+    app.dependency_overrides[get_request_media_storage] = lambda: storage
 
     def post_archive():
         return TestClient(app, raise_server_exceptions=False).post(
@@ -4735,11 +4735,20 @@ def test_material_video_completion_persists_probed_duration(
         )
 
     def normalize(
-        content_bytes: bytes, *, target_width: int, target_height: int, max_bytes: int
+        content_bytes: bytes,
+        *,
+        target_width: int,
+        target_height: int,
+        max_bytes: int,
+        cap_within_hd: bool,
+        preset: str,
     ) -> NormalizedGeneratedVideo:
         assert content_bytes == content
         assert (target_width, target_height) == (720, 1372)
         assert max_bytes == materials.MAX_UPLOAD_BYTES
+        # 兼容件收在 1080p 档并用快预设；画幅由转码函数按显示方向处理。
+        assert cap_within_hd is True
+        assert preset == "veryfast"
         return NormalizedGeneratedVideo(
             content=content,
             duration_seconds=12.066667,

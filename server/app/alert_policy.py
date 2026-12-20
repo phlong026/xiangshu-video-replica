@@ -7,7 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.db_portable import BusinessConnection
 
 AlertKey = Literal[
-    "failure_rate", "unconfigured_rates", "reconciliation", "sensitive_events", "collection_budget"
+    "failure_rate",
+    "unconfigured_rates",
+    "reconciliation",
+    "sensitive_events",
+    "collection_budget",
+    "provider_balance_error",
 ]
 RecordType = Literal[
     "VIDEO",
@@ -36,7 +41,15 @@ class NotificationPolicy(BaseModel):
 
     @model_validator(mode="after")
     def fixed_event_count(self) -> "NotificationPolicy":
-        if self.key in {"failure_rate", "collection_budget"} and self.threshold_count != 1:
+        if self.key == "provider_balance_error":
+            # 出现一次就该报，数量阈值固定为 1。它统计的是「窗口内出现过几次」，
+            # 充值后错误不再新增——沿用 24 小时默认窗口会让告警被每小时一封的
+            # 摘要持续重发一天，所以默认窗口收短到一小时（显式配置仍然尊重）。
+            if self.threshold_count != 1:
+                raise ValueError("余额不足告警出现一次即报，事件数必须为1")
+            if "window_minutes" not in self.model_fields_set:
+                self.window_minutes = 60
+        elif self.key in {"failure_rate", "collection_budget"} and self.threshold_count != 1:
             raise ValueError("失败率与预算告警使用各自比例阈值，事件数必须为1")
         return self
 

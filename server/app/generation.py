@@ -59,6 +59,7 @@ from app.h3_prompts import (
     anchor_storyboard_presenter,
     normalize_consistent_storyboard,
     render_first_frame_motion,
+    replica_prompt_guard,
     require_consistent_storyboard,
 )
 from app.internal_billing import (
@@ -146,13 +147,14 @@ H3_PROMPT_TEMPLATE_HASH = hashlib.sha256(
 ).hexdigest()
 
 # Final replica compilation is a separate contract from the retained preview API.
-FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v7"
+FINAL_REPLICA_TEMPLATE_VERSION = "h3.replica.final.v8"
 FINAL_REPLICA_TEMPLATE_HASH = hashlib.sha256(
-    b"h3.replica.final.v7:confirmed-script:first-frame-presenter-authority:"
+    b"h3.replica.final.v8:confirmed-script:first-frame-presenter-authority:"
     b"voice-gender-continuity:multi-person-role-separation:frame-scene-authority:"
     b"complete-narration:source-video-exclusion:real-cuts:action-beat-timing:human-opening:"
     b"storyboard-consistency:compound-motion:source-fixture-review:original-speech-timing:"
-    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics:mandarin-voice-lock"
+    b"subject-bound-facts:orthogonal-motion:shared-motion-semantics:mandarin-s1:"
+    b"protected-replica-prompt:no-expansion:original-audio-review"
 ).hexdigest()
 PROMPT_STATUSES = {"SAVED", "LOCKED", "USED"}
 TERMINAL_STATUSES = {"FAILED", "CANCELLED"}
@@ -548,7 +550,6 @@ class PreparedReconcileOperation:
     provider_task_id: str | None
     provider: H3Provider | None
     first_frame_uri: str
-    replica_review_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -1615,11 +1616,17 @@ def compile_prompt_version(
             "source_frame_time": source_frame_time,
             "opening_action": request.opening_action,
             "final_composition": True,
+            # 身份、口播和节拍只信原编译稿；手改稿的 content_hash 会随每次保存改变。
+            "replica_guard_hash": replica_prompt_guard(prompt_text),
+            "context_ir_enabled": False,
             "confirmed_script_text": str(script_payload["full_text"]),
             "output_duration_seconds": request.output_duration_seconds,
             "resolution": request.resolution,
             "ratio": request.ratio,
-            # 仅新编译稿启用成片复核；输入冻结在版本内，不读取之后可能改过的分镜。
+            # 成片自动核对已于 2026-12-19 停掉：这份为核对冻结的数据，现在只有改稿与直接提交
+            # 两条路径还会读写其中的 prompt_text、prompt_revised（把实际发出的正文记进去），
+            # 其余键已没有读取方。字段本身不能删：_check_final_replica 要求它是 dict（缺失即判
+            # REPLICA_CONTROL_CHANGED），改稿、锁稿、建批与报价都要过这道校验。
             "replica_expectations": {
                 "shots": shot_payload["shots"],
                 "source_duration_seconds": source_duration_seconds,
@@ -1786,6 +1793,27 @@ def preview_prompt_text(
     )
 
 
+def _check_final_replica(payload: Mapping[str, Any], text: str | None = None) -> None:
+    """覆盖另存、锁稿和两个建批入口；不改写已付费任务的旧快照。"""
+    if payload.get("final_composition") is not True:
+        return
+    if text is None:
+        text = payload.get("prompt_text")
+    if (
+        not isinstance(text, str)
+        or payload.get("template_version") != FINAL_REPLICA_TEMPLATE_VERSION
+        or payload.get("template_hash") != FINAL_REPLICA_TEMPLATE_HASH
+        or payload.get("context_ir_enabled") is not False
+        or not isinstance(payload.get("replica_expectations"), dict)
+        or payload.get("replica_guard_hash") != replica_prompt_guard(text)
+    ):
+        raise generation_error(
+            409,
+            "REPLICA_CONTROL_CHANGED",
+            "首帧、主讲人、普通话、台词或镜头节拍已变化，请重新合成最终稿。",
+        )
+
+
 def revise_prompt_version(
     conn: BusinessConnection,
     *,
@@ -1834,6 +1862,7 @@ def revise_prompt_version(
                 "Prompt text cannot be blank.",
             )
         payload = json.loads(str(base["payload_json"]))
+        _check_final_replica(payload, prompt_text)
         payload.update(
             {
                 "status": "SAVED",
@@ -1844,7 +1873,8 @@ def revise_prompt_version(
         )
         expectations = payload.get("replica_expectations")
         if isinstance(expectations, dict):
-            # 手改后最终提交稿是动作真源，旧分镜仅辅助复核，不能覆盖用户的新要求。
+            # 成片自动核对已停掉，这两个键现在只做留痕：改稿后把实际提交的正文记进去，与直接
+            # 提交路径同一口径；回滚到带核对的旧版本时，核对的对象也仍是实际发出的正文。
             expectations.update(prompt_text=prompt_text, prompt_revised=True)
         row = insert_version(
             conn,
@@ -2112,6 +2142,7 @@ def lock_prompt_version(
             return row
         if payload["status"] not in {"SAVED", "LOCKED"}:
             raise generation_error(409, "PROMPT_STATUS_INVALID", "Prompt cannot be locked.")
+        _check_final_replica(payload)
         payload["status"] = "LOCKED"
         conn.execute(
             "UPDATE versions SET payload_json = %s WHERE id = %s",
@@ -2490,9 +2521,11 @@ def create_generation_batch(
                 )
                 if final_issues:
                     raise generation_error(422, final_issues[0].code, final_issues[0].message)
+                _check_final_replica(final_payload, request.prompt_text)
                 expectations = final_payload.get("replica_expectations")
                 if isinstance(expectations, dict):
-                    # 直接提交编辑稿也会绕过 revise；复核必须跟随实际发出的最终正文。
+                    # 与 revise 路径同一口径：成片自动核对已停掉，这两个键只做留痕，
+                    # 随实际发出的最终正文更新。
                     revised = request.prompt_text != expectations.get("prompt_text")
                     expectations.update(
                         prompt_text=request.prompt_text,
@@ -2560,6 +2593,7 @@ def create_generation_batch(
                 kind="shot_card",
             )
             require_consistent_storyboard(json.loads(str(bound_shots["payload_json"])))
+        _check_final_replica(prompt_snapshot)
         frozen_duration = prompt_snapshot.get("output_duration_seconds")
         frozen_resolution = prompt_snapshot.get("resolution")
         frozen_ratio = prompt_snapshot.get("ratio", "adaptive")
@@ -3851,6 +3885,7 @@ def _run_leased_generation_task(
         )
         return get_task_result(conn, task_id)
     provider_request = build_h3_request(
+        strict_replica=_strict_replica_request(lease),
         prompt_text=str(lease["prompt_text"]),
         first_frame_url=first_frame_url,
         last_frame_url=last_frame_url,
@@ -3895,11 +3930,7 @@ def _run_leased_generation_task(
         )
         mark_generation_task_archiving(conn, lease=lease, result_url=provider_result.result_url)
         return finalize_generation_direct_result(
-            conn,
-            lease=lease,
-            quality_status="NOT_REQUIRED",
-            quality_issue_codes=[],
-            output_seconds=provider_result.output_seconds,
+            conn, lease=lease, output_seconds=provider_result.output_seconds
         )
 
 
@@ -3925,12 +3956,7 @@ def _retry_archive(
     try:
         with conn:
             mark_generation_task_archiving(conn, lease=lease, result_url=result_url)
-            return finalize_generation_direct_result(
-                conn,
-                lease=lease,
-                quality_status="NOT_REQUIRED",
-                quality_issue_codes=[],
-            )
+            return finalize_generation_direct_result(conn, lease=lease)
     except Exception as exc:
         logger.warning(
             "direct result retry finalization failed for task %s: %s", task_id, type(exc).__name__
@@ -3966,7 +3992,7 @@ def _idempotent_task_operation(
 ) -> BusinessRow | None:
     row = conn.execute(
         """
-        SELECT request_hash, result_status
+        SELECT request_hash, result_status, response_snapshot_json
         FROM generation_task_operations
         WHERE actor_user_id = %s AND task_id = %s AND action = %s AND idempotency_key = %s
         """,
@@ -4854,7 +4880,6 @@ def prepare_generation_reconcile_operation(
         provider_task_id=provider_task_id,
         provider=provider,
         first_frame_uri=str(prompt_snapshot.get("first_frame_uri") or ""),
-        replica_review_required="replica_expectations" in prompt_snapshot,
     )
 
 
@@ -4896,10 +4921,8 @@ def perform_generation_reconcile_operation(
     return ReconcileOperationOutcome(
         status="SUCCEEDED",
         result_url=query.result_url,
-        audio_quality_status="REPLICA_REVIEW_REQUIRED"
-        if work.replica_review_required
-        else "NOT_REQUIRED",
-        quality_issue_codes=["REPLICA_REVIEW_UNAVAILABLE"] if work.replica_review_required else [],
+        audio_quality_status="NOT_REQUIRED",
+        quality_issue_codes=[],
         output_seconds=query.output_seconds,
     )
 
@@ -5384,9 +5407,6 @@ def reconcile_submission_uncertain_task(
     status = item.get("status")
     if status == "succeeded":
         result_url = _metaso_content_url(item, provider_task_id=str(provider_task_id))
-        replica_review_required = "replica_expectations" in json.loads(
-            str(row["prompt_snapshot_json"])
-        )
         _renew_reconcile_reservation(conn, reservation=reconcile_reservation)
         task_state_guard = (
             "AND status = 'SUBMISSION_UNCERTAIN' AND result_asset_id IS NULL"
@@ -5420,8 +5440,8 @@ def reconcile_submission_uncertain_task(
                 """,
                 (
                     result_url,
-                    "REPLICA_REVIEW_REQUIRED" if replica_review_required else "NOT_REQUIRED",
-                    '["REPLICA_REVIEW_UNAVAILABLE"]' if replica_review_required else "[]",
+                    "NOT_REQUIRED",
+                    "[]",
                     task_id,
                 ),
             )
@@ -6028,6 +6048,7 @@ def prepare_generation_submission(
     reference_videos = lease.get("reference_videos") or []
     reference_audios = lease.get("reference_audios") or []
     provider_request = build_h3_request(
+        strict_replica=_strict_replica_request(lease),
         prompt_text=str(lease["prompt_text"]),
         first_frame_url=_signed_url(str(first_frame_uri))
         if isinstance(first_frame_uri, str) and first_frame_uri
@@ -6124,6 +6145,143 @@ def cancel_generation_task_on_drain(conn: BusinessConnection, *, lease: dict[str
     finalize_internal_billing(conn, task_id=str(lease["id"]), outcome="failed")
     release_user_queue_slot_for_task(conn, task_id=str(lease["id"]))
     conn.commit()
+
+
+def abandon_uncertain_generation_task(
+    conn: BusinessConnection,
+    *,
+    task_id: str,
+    actor: CurrentUser,
+    reason: str,
+    idempotency_key: str,
+) -> dict[str, Any]:
+    """管理端放弃一条无回执的 ``SUBMISSION_UNCERTAIN`` 僵尸任务并全额释放预占。
+
+    与 ``cancel_generation_task_on_drain`` 同款收尾（CAS 终态 +
+    ``finalize_internal_billing(outcome="failed")`` + 归还公平队列槽 + 批次
+    收口），但入口条件相反：那条服务「确定未发送」的任务，这条只收
+    「提交结果未知且没有任何服务商回执」的任务——有回执必须走对账
+    （``reconcile_generation_task``），否则会把可能已受理的付费提交判死。
+    """
+    action = "ABANDON"
+    request_hash = generation_task_operation_hash(
+        action=action, task_id=task_id, payload={"reason": reason}
+    )
+    existing = _idempotent_task_operation(
+        conn,
+        actor_id=actor.id,
+        task_id=task_id,
+        action=action,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+    )
+    if existing is not None:
+        # 响应丢失后的重放：原样返回第一次的结果。任务已收口，再按新请求处理
+        # 会被入口条件报成 409，还会让管理员误以为退费没成功。
+        conn.commit()
+        return cast(dict[str, Any], json.loads(str(existing["response_snapshot_json"])))
+    locked = conn.execute(
+        """
+        SELECT t.id, t.status, t.provider_task_id, t.batch_id, b.created_by_user_id
+        FROM generation_tasks t JOIN generation_batches b ON b.id = t.batch_id
+        WHERE t.id = %s
+        FOR UPDATE OF t
+        """,
+        (task_id,),
+    ).fetchone()
+    if locked is None:
+        raise HTTPException(404, detail={"code": "TASK_NOT_FOUND", "message": "任务不存在。"})
+    if str(locked["status"]) != "SUBMISSION_UNCERTAIN" or locked["provider_task_id"]:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "TASK_NOT_ABANDONABLE",
+                "message": (
+                    "只有没有任何服务商回执的待核对任务可以放弃；有回执的任务请先走核对流程。"
+                )
+                if locked["provider_task_id"]
+                else "任务当前状态不允许放弃，请刷新后确认最新状态。",
+            },
+        )
+    updated = conn.execute(
+        """
+        UPDATE generation_tasks
+        SET status = 'CANCELLED',
+            error_code = 'GENERATION_TASK_ABANDONED',
+            error_message_redacted =
+              '管理员核对后放弃：无法取回生成结果，费用已全额释放；可重新发起。',
+            locked_by = NULL, locked_until = NULL,
+            next_poll_at = CURRENT_TIMESTAMP,
+            submitted_at = NULL, started_at = NULL, completed_at = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = %s AND status = 'SUBMISSION_UNCERTAIN' AND provider_task_id IS NULL
+        """,
+        (task_id,),
+    ).rowcount
+    if updated != 1:
+        conn.rollback()
+        raise HTTPException(
+            409,
+            detail={"code": "TASK_NOT_ABANDONABLE", "message": "任务状态已变化，请刷新后重试。"},
+        )
+    from app.internal_billing import finalize_internal_billing
+
+    finalization = finalize_internal_billing(conn, task_id=task_id, outcome="failed")
+    # 收口行的 reserved_credits 就是本次释放的预占额（释放给客户展示金额）。
+    # 不按科目过滤：16–30 秒的任务走 video_768p_long 长档，按科目白名单查会漏掉。
+    settled = (
+        conn.execute(
+            """
+            SELECT billing_round, reserved_credits FROM billing_operations
+            WHERE source_id = %s AND billing_round = %s
+            """,
+            (task_id, finalization.billing_round),
+        ).fetchone()
+        if finalization.billing_round is not None
+        else None
+    )
+    released_credits = int(settled["reserved_credits"]) if settled else 0
+    billing_round = int(settled["billing_round"]) if settled else None
+    release_user_queue_slot_for_task(conn, task_id=task_id)
+    batch_id = str(locked["batch_id"])
+    _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
+    write_audit(
+        conn,
+        actor=actor,
+        action="generation_task.abandon",
+        entity_type="generation_task",
+        entity_id=task_id,
+        metadata={
+            "batch_id": batch_id,
+            "released_credits": released_credits,
+            "billing_round": billing_round,
+            "reason": reason,
+        },
+        commit=False,
+    )
+    batch_row = conn.execute(
+        "SELECT status FROM generation_batches WHERE id = %s", (batch_id,)
+    ).fetchone()
+    result = {
+        "task_id": task_id,
+        "status": "CANCELLED",
+        "released_credits": released_credits,
+        "billing_round": billing_round,
+        "batch_id": batch_id,
+        "batch_status": str(batch_row["status"]) if batch_row else None,
+    }
+    # 响应快照与放弃本身同一事务落库，重放时才能原样返回释放金额。
+    _record_completed_task_operation(
+        conn,
+        actor=actor,
+        task_id=task_id,
+        action=action,
+        idempotency_key=idempotency_key,
+        request_hash=request_hash,
+        response=result,
+    )
+    conn.commit()
+    return result
 
 
 def mark_generation_task_running(
@@ -6295,18 +6453,13 @@ def finalize_generation_direct_result(
     conn: BusinessConnection,
     *,
     lease: dict[str, Any],
-    quality_status: str,
-    quality_issue_codes: list[str],
     output_seconds: float | None = None,
 ) -> TaskResult:
-    """Settle a provider-hosted result without copying video bytes to storage."""
+    """Settle a provider-hosted result without copying video bytes to storage.
 
-    from app.replica_result_review import replica_expectations
-
-    if quality_status == "NOT_REQUIRED" and replica_expectations(lease) is not None:
-        # 旧工作入口/对账恢复未执行成片复核时，保留交付但不能伪装已验收。
-        quality_status = "REPLICA_REVIEW_REQUIRED"
-        quality_issue_codes = ["REPLICA_REVIEW_UNAVAILABLE"]
+    直接交付的成片一律落「无需质检」：成片自动核对已于 2026-12-19 停掉，不再有
+    「未经复核」这一状态，账单核验按无需质检处理。
+    """
     task_id = str(lease["id"])
     update = conn.execute(
         """
@@ -6314,8 +6467,8 @@ def finalize_generation_direct_result(
         SET
             status = 'SUCCEEDED',
             archive_status = 'DIRECT',
-            quality_status = %s,
-            quality_issue_codes = %s,
+            quality_status = 'NOT_REQUIRED',
+            quality_issue_codes = '[]',
             result_asset_id = NULL,
             error_code = NULL,
             error_message_redacted = NULL,
@@ -6329,14 +6482,7 @@ def finalize_generation_direct_result(
           AND (%s <> 'ARCHIVING' OR (locked_by = %s AND locked_until = %s))
           AND superseded_by_task_id IS NULL
         """,
-        (
-            quality_status,
-            json.dumps(quality_issue_codes, ensure_ascii=True),
-            task_id,
-            str(lease["status"]),
-            str(lease["locked_by"]),
-            str(lease["locked_until"]),
-        ),
+        (task_id, str(lease["status"]), str(lease["locked_by"]), str(lease["locked_until"])),
     )
     if update.rowcount != 1:
         row = conn.execute(
@@ -6423,6 +6569,33 @@ def mark_task_submission_uncertain(
             release_user_queue_slot_for_task(conn, task_id=task_id)
         if row is not None:
             _refresh_batch_status_in_transaction(conn, batch_id=str(row["batch_id"]))
+
+
+def upgrade_legacy_pending_uncertain(conn: BusinessConnection, *, limit: int = 100) -> int:
+    """旧写法收口：排队态 + 提交未知错误码 → 标准待核对态，返回升级条数.
+
+    领取查询跳过这种任务（回执不明时不能重发），而核对、管理端放弃都只认标准
+    待核对态——不升级就永远没人处理，预占也一直挂着。现有代码不再写这种写法，
+    这里只为收口存量。不碰并发槽位：排队态不占槽，减一次会放跑同一用户正在
+    跑的别的任务。
+    """
+    rows = conn.execute(
+        "SELECT id, batch_id FROM generation_tasks "
+        "WHERE status = 'PENDING' AND error_code = 'SUBMISSION_UNCERTAIN' LIMIT %s",
+        (limit,),
+    ).fetchall()
+    upgraded = 0
+    for row in rows:
+        moved = conn.execute(
+            "UPDATE generation_tasks SET status = 'SUBMISSION_UNCERTAIN', "
+            "locked_by = NULL, locked_until = NULL, updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = %s AND status = 'PENDING' AND error_code = 'SUBMISSION_UNCERTAIN'",
+            (row["id"],),
+        ).rowcount
+        if moved:
+            upgraded += 1
+            _refresh_batch_status_in_transaction(conn, batch_id=str(row["batch_id"]))
+    return upgraded
 
 
 def mark_task_provider_settings_unavailable(
@@ -7708,6 +7881,18 @@ def cancel_generation_batch(
     return get_generation_batch(conn, batch_id=batch_id, actor=actor)
 
 
+def _strict_replica_request(lease: Mapping[str, Any]) -> bool:
+    # 原单重试、付费重生成都按原快照，不能随当前模板升级改变已确认请求。
+    raw = lease.get("prompt_snapshot_json")
+    snapshot = json.loads(raw) if isinstance(raw, str) else raw
+    return (
+        isinstance(snapshot, dict)
+        and snapshot.get("final_composition") is True
+        and bool(snapshot.get("replica_guard_hash"))
+        and snapshot.get("context_ir_enabled") is False
+    )
+
+
 def build_h3_request(
     *,
     prompt_text: str,
@@ -7719,6 +7904,7 @@ def build_h3_request(
     reference_images: Sequence[Mapping[str, str]] = (),
     reference_videos: Sequence[Mapping[str, str]] = (),
     reference_audios: Sequence[Mapping[str, str]] = (),
+    strict_replica: bool = False,
 ) -> dict[str, Any]:
     """Build an H3 request for any generation mode.
 
@@ -7737,6 +7923,8 @@ def build_h3_request(
     content: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
     has_reference = bool(reference_images or reference_videos or reference_audios)
     has_frame = bool(first_frame_url or last_frame_url)
+    if strict_replica and (not first_frame_url or last_frame_url or has_reference):
+        raise ProviderRequestContractError("复刻只能提交最终提示词与已确认首帧。")
     # 供应商 ratio 契约（2026-09-19 对 MiniMax-H3 真实付费核对，见
     # 离线比例探针实测）：
     #   T2VA（仅文本）：ratio 必填且不能为 adaptive，否则供应商 400（err 2013）。
@@ -7800,6 +7988,7 @@ def build_h3_request(
     return {
         "model": H3_MODEL,
         "content": content,
+        **({"context_ir_enabled": False} if strict_replica else {}),
         "resolution": resolution,
         "duration": duration_seconds,
         "ratio": effective_ratio,

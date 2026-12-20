@@ -3497,6 +3497,34 @@ describe("generation workflow API", () => {
     },
   );
 
+  // 1 秒内但第一镜头更早结束的画面同样会被拦（服务端按第一镜头时间窗判断）。
+  // 「首帧不是视频开头」对它不成立：客户明明选的是 1 秒内的画面，会以为系统出错。
+  it("keeps the alignment copy true for a frame inside 1 second but past the first shot", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 409,
+        json: async () => ({
+          detail: { code: "FIRST_FRAME_ALIGNMENT_REQUIRED", message: "x" },
+        }),
+      }),
+    );
+
+    const error = await compileGenerationPrompt("project-1", {
+      script_version_id: "script-1",
+      shot_card_version_id: "shot-1",
+      first_frame_asset_id: "frame-1",
+      output_duration_seconds: 15,
+      resolution: "768P",
+      ratio: "adaptive",
+    }).catch((requestError: unknown) => requestError);
+
+    expect((error as Error).message).toBe(
+      "这张画面不能直接当作开场：请在「开场衔接」里写明如何从这张画面开始，或改选视频开头第一镜头里的画面，再合成。",
+    );
+  });
+
   // 服务端在 409 详情里带上 stale_reasons（到底是哪一环变旧）。只报“上游内容已变化”
   // 等于没说：用户不知道该回哪一步，这里必须把原因翻成环节名和下一步动作。
   // 动作对 stale_reasons 敏感：拆解更新→必须先重存分镜；提示词被取代→改用最新版。

@@ -1,4 +1,4 @@
-import type { ReplicaPipelineStatus } from "../api";
+import type { GenerationTaskSummary, ReplicaPipelineStatus } from "../api";
 import type { StudioTask } from "./types";
 
 /** 成片可能先于主任务状态恢复。旧版单条复刻没有返回生成数量。 */
@@ -48,4 +48,17 @@ export function taskHasDeliverable(
       task.backendKind === "replica_pipeline") &&
     (task.deliverableCount ?? 0) > 0
   );
+}
+
+/** 轮询、任务详情和就地预览必须选择同一条成片。 */
+export function currentBatchResult<T extends GenerationTaskSummary>(
+  tasks: T[],
+): T | undefined {
+  const live = tasks.filter(
+    (item) =>
+      item.status === "SUCCEEDED" &&
+      !item.superseded_by_task_id &&
+      (item.result_asset_id || item.direct_result_available),
+  );
+  return live.find((item) => item.result_asset_id) ?? live[0];
 }

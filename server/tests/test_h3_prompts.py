@@ -59,7 +59,7 @@ def test_replica_final_prompt_uses_confirmed_script_frame_and_real_cuts() -> Non
     assert "At 00:02.000 [Shot 2]" not in text
     assert text.count("[Shot ") == 3  # first-frame instruction plus two shot markers
     assert (
-        "(S1, speaking standard Mandarin, no regional accent) says:"
+        "Speaking standard Mandarin, the presenter from <Picture 1> (S1) says:"
         " <d>[Mandarin] 今天带你看庭院</d>" in text
     )
     assert text.count("今天带你看庭院") == 1
@@ -720,7 +720,11 @@ def test_compilation_freezes_review_inputs_and_revision_tracks_the_actual_prompt
     monkeypatch,
     use_facts: bool,
 ) -> None:
-    """成片复核读取当次输入快照；手改提示词后不能再拿旧稿判定新成片。"""
+    """编译稿冻结当次输入；改稿与直接提交后，其中记录的正文跟着实际发出的提示词走。
+
+    成片自动核对已停掉，这份数据现在只做留痕，但 _check_final_replica 仍要求它存在，
+    所以编译写入与两条改写路径都保留。
+    """
     import json
     from types import SimpleNamespace
 
@@ -809,6 +813,32 @@ def test_compilation_freezes_review_inputs_and_revision_tracks_the_actual_prompt
     assert expected["replace_scene"] is False
     assert expected["prompt_text"] == payload["prompt_text"]
 
+    from fastapi import HTTPException
+
+    text = payload["prompt_text"]
+    assert payload["context_ir_enabled"] is False
+    assert payload["template_version"] == "h3.replica.final.v8"
+    for changed in (
+        text.replace("[Mandarin]", "[English]"),
+        text.replace("[Mandarin]", ""),
+        text.replace("(S1)", "(S2)"),
+        text.replace("标准普通话", "四川话"),
+        text + "\n用户确认：保留原片语调。",
+        text + "\n用户确认：切换主讲人为来源的另一位女性。",
+        text + "\n用户确认：把第一镜切开成两镜。",
+    ):
+        with pytest.raises(HTTPException) as blocked:
+            generation.revise_prompt_version(
+                conn,
+                project_id="project-1",
+                actor=actor,
+                request=generation.PromptRevisionRequest(
+                    base_prompt_version_id=row["id"],
+                    prompt_text=changed,
+                ),
+            )
+        assert blocked.value.detail["code"] in {"REPLICA_CONTROL_CHANGED", "REPLICA_VOICE_CONFLICT"}
+    assert len(saved) == 1
     revised_text = payload["prompt_text"] + "\n用户确认：行进中抬左手示意。"
     revised = generation.revise_prompt_version(
         conn,
@@ -955,6 +985,208 @@ def test_sitting_frame_requires_and_uses_human_opening_plan(source_time: float) 
     assert "从站立开始坐下" not in text and "WALKING" not in text
     assert "从首帧坐姿开始" in text
     assert dialogue(text) == "今天介绍[庭院]"
+
+
+@pytest.mark.parametrize(
+    ("source_frame_time", "requires_plan"),
+    [(0, False), (0.25, False), (0.5, False), (1, False), (1.01, True), (7, True), (-1, True)],
+)
+def test_opening_frame_within_one_second_needs_no_human_plan(
+    source_frame_time: float, requires_plan: bool
+) -> None:
+    """开场 1 秒内的首帧直接当作 0.00 秒的画面；再往后仍要人工写开场衔接。"""
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text, opening_frame_requires_alignment
+
+    assert opening_frame_requires_alignment(source_frame_time) is requires_plan
+    compile_kwargs = dict(
+        shot_payload={"shots": [{"start_time": 0, "end_time": 4, "action": "讲解并抬手"}]},
+        script_text="今天介绍乡墅。",
+        duration=4,
+        source_duration=4,
+        timeline_policy="preserve",
+        source_frame_time=source_frame_time,
+    )
+    if requires_plan:
+        with pytest.raises(HTTPException) as blocked:
+            compile_replica_final_text(**compile_kwargs)
+        assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+        return
+    text = compile_replica_final_text(**compile_kwargs)
+    # 时间轴不变：首帧仍声明为 0.00 秒，切镜与口播时间照原片。
+    assert "at 0.00 seconds into the target video" in text
+
+
+def test_first_frame_offset_within_tolerance_leaves_the_timeline_untouched() -> None:
+    """开场容差内晚取首帧，编译稿逐字不变：切镜时间与口播时间都照原片。"""
+    from copy import deepcopy
+
+    from app.h3_prompts import compile_replica_final_text
+
+    shot_payload = {
+        "shots": [
+            {
+                "shot_id": "s1",
+                "start_time": 0,
+                "end_time": 1.5,
+                "action": "讲解并抬手",
+                "spoken_text": "先看院子。",
+                "motion": {"subject_motion_state": "STATIC", "subject_direction": "none"},
+            },
+            {
+                "shot_id": "s2",
+                "start_time": 1.5,
+                "end_time": 4,
+                "segment_kind": "SHOT_CUT",
+                "action": "镜头转向大门",
+                "spoken_text": "再看大门。",
+            },
+        ]
+    }
+
+    def compile_at(source_frame_time: float) -> str:
+        return compile_replica_final_text(
+            shot_payload=deepcopy(shot_payload),
+            script_text="先看院子。再看大门。",
+            duration=4,
+            source_duration=4,
+            timeline_policy="preserve",
+            source_frame_time=source_frame_time,
+        )
+
+    opening, mid, late = (compile_at(value) for value in (0, 0.5, 0.9))
+    assert opening == mid == late
+    assert "[Shot 2] At 00:01.500" in opening
+    assert "00:00.000–00:01.500" in opening
+
+
+def _short_first_shot_compile_kwargs(first_start: Any = 0, first_end: Any = 0.8) -> dict[str, Any]:
+    """第一镜头 0.8 秒就结束的两镜头分镜；时间字段允许传字符串等其他形态。"""
+    shot_payload = {
+        "shots": [
+            {
+                "shot_id": "s1",
+                "start_time": first_start,
+                "end_time": first_end,
+                "action": "人物走入画面",
+            },
+            {
+                "shot_id": "s2",
+                "start_time": 0.8,
+                "end_time": 4,
+                "segment_kind": "SHOT_CUT",
+                "action": "人物讲解",
+            },
+        ]
+    }
+    return dict(
+        shot_payload=shot_payload,
+        script_text="看看这栋房子。",
+        duration=4,
+        source_duration=4,
+        timeline_policy="preserve",
+    )
+
+
+def test_opening_frame_inside_tolerance_but_outside_first_shot_still_needs_plan() -> None:
+    """第一镜头比开场容差还短时，容差内却已落在后一镜头的画面仍要人工衔接。
+
+    手动流程里这种画面不带分镜版本就能出图；合成是唯一能把关的地方。
+    """
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    compile_kwargs = _short_first_shot_compile_kwargs()
+
+    # 0.5 秒仍在第一镜头里：照常合成，不需要开场衔接。
+    compile_replica_final_text(source_frame_time=0.5, **compile_kwargs)
+
+    # 0.9 秒已属第二镜头：不能把第二镜头的画面说成第一镜头的 0.00 秒。
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(source_frame_time=0.9, **compile_kwargs)
+    assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    # 0.9 秒在开场容差内，被拦的原因是「不在第一镜头」。提示要说清这一点并给出两条
+    # 出路；笼统写成「首帧来自视频中段」时，客户对照自己选的 0.9 秒会以为系统判错。
+    assert blocked.value.detail["message"] == (
+        "这张画面不能直接当作开场：请改选视频开头第一镜头里的画面，或填写开场衔接后再合成。"
+    )
+    # 补了开场衔接就按用户确认的版本走，与超过容差的后段画面同一套规则。
+    compile_replica_final_text(
+        source_frame_time=0.9, opening_action="从人物已在画面中开始讲解", **compile_kwargs
+    )
+
+
+def test_opening_frame_check_reads_numeric_string_shot_times() -> None:
+    """镜头时间若以数字字符串的形态出现，校验要和成片编译一样读得出数值。
+
+    只认数值类型的话，校验整段放过，而编译稿照常把它当时间用——第二镜头的
+    画面会被声明成第一镜头的 0.00 秒。同文件的切镜时间本来就是按 float() 读的。
+    """
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    compile_kwargs = _short_first_shot_compile_kwargs(first_start="0", first_end="0.8")
+
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(source_frame_time=0.9, **compile_kwargs)
+    assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    compile_replica_final_text(
+        source_frame_time=0.9, opening_action="从人物已在画面中开始讲解", **compile_kwargs
+    )
+
+
+@pytest.mark.parametrize(
+    "first_shot_fields",
+    [{}, {"start_time": "abc", "end_time": 0.8}, {"start_time": 0}],
+)
+def test_opening_frame_check_skips_unreadable_first_shot_window(
+    first_shot_fields: dict[str, Any],
+) -> None:
+    """分镜没有可读的首镜头时间窗时不做判断：缺字段或字段损坏不该把合成拦下。"""
+    from app.h3_prompts import compile_replica_final_text
+
+    compile_kwargs = _short_first_shot_compile_kwargs()
+    compile_kwargs["shot_payload"]["shots"][0] = {
+        "shot_id": "s1",
+        "action": "人物走入画面",
+    } | first_shot_fields
+
+    compile_replica_final_text(source_frame_time=0.9, **compile_kwargs)
+
+
+def test_source_opening_reuse_keeps_the_first_shot_check() -> None:
+    """沿用原片开场的首帧同样要落在第一镜头里，复用模式不是绕过校验的口子。"""
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(
+            source_frame_time=0.9, source_opening=True, **_short_first_shot_compile_kwargs()
+        )
+    assert blocked.value.detail["code"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+
+
+def test_client_opening_tolerance_matches_the_server_constant() -> None:
+    """前后端开场容差必须一致。
+
+    前端比服务端宽：合成时被 409，带分镜版本的首帧生成也会被拒。前端比服务端窄：
+    前端强行填入默认开场衔接，顶掉第一镜头原本的动作描述，无声降质。
+    """
+    import re
+    from pathlib import Path
+
+    from app.h3_prompts import OPENING_FRAME_TOLERANCE_SECONDS
+
+    source = (Path(__file__).resolve().parents[2] / "client/src/openingFrame.ts").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r"OPENING_FRAME_TOLERANCE_SECONDS\s*=\s*([0-9.]+)\s*;", source)
+    assert match is not None, "client/src/openingFrame.ts 里找不到开场容差常量"
+    assert float(match.group(1)) == OPENING_FRAME_TOLERANCE_SECONDS
 
 
 def test_optimizer_protects_plain_dialogue_and_explicit_silence() -> None:
@@ -1974,5 +2206,139 @@ def test_source_opening_uses_offscreen_voice_without_a_person_anchor() -> None:
         source_opening=True,
     )
     assert "全片不添加人物" in text
-    assert "The off-screen narrator (speaking standard Mandarin, no regional accent) says:" in text
+    assert "Speaking standard Mandarin, the narrator (S1) says in an off-screen voiceover:" in text
+    assert "</d> 画内无人代为说话或对口型。" in text
     assert "主讲人绑定" not in text
+
+
+@pytest.mark.parametrize(
+    "cue",
+    [
+        "四川话",
+        "四川方言",
+        "成都腔",
+        "本地话",
+        "英语",
+        "原声",
+        "a Sichuan dialect",
+    ],
+)
+def test_replica_voice_directions_in_source_motion_require_manual_review(cue: str):
+    from fastapi import HTTPException
+
+    from app.h3_prompts import compile_replica_final_text
+
+    with pytest.raises(HTTPException) as blocked:
+        compile_replica_final_text(
+            shot_payload={
+                "shots": [{"start_time": 0, "end_time": 4, "action": f"女主持人用{cue}讲解并抬手"}]
+            },
+            script_text="在四川成都看院子。",
+            duration=4,
+            source_duration=4,
+            timeline_policy="preserve",
+            source_frame_time=0,
+        )
+    assert blocked.value.detail["code"] == "REPLICA_VOICE_CONFLICT"
+
+
+def test_replica_spoken_place_and_dialect_are_not_commands_and_cuts_keep_same_speaker():
+    from app.h3_prompts import compile_replica_final_text, dialogue, replica_prompt_guard
+
+    text = compile_replica_final_text(
+        shot_payload={
+            "shots": [
+                {
+                    "start_time": 0,
+                    "end_time": 2,
+                    "person_count": 1,
+                    "action": "女主持人抬手",
+                    "scene": "四川省成都市",
+                    "spoken_text": "四川话，",
+                },
+                {
+                    "start_time": 2,
+                    "end_time": 4,
+                    "person_count": 0,
+                    "segment_kind": "SHOT_CUT",
+                    "spoken_text": "你听过吗？",
+                },
+            ]
+        },
+        script_text="四川话，你听过吗？",
+        duration=4,
+        source_duration=4,
+        timeline_policy="preserve",
+        source_frame_time=0,
+    )
+    assert dialogue(text) == "四川话，你听过吗？"
+    assert text.count("四川话") == 1 and "四川省成都市" in text
+    assert text.count("(S1)") == text.count("<d>[Mandarin]") == 2
+    assert text.index("四川话") < text.index("[Shot 2] At 00:02.000") < text.index("你听过吗")
+    assert "(S1) says in an off-screen voiceover:" in text
+    assert replica_prompt_guard(text) != replica_prompt_guard(text.replace("02.000", "02.500"))
+    assert replica_prompt_guard(text) == replica_prompt_guard(text.replace("抬手", "挥手"))
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_worker_submission_disables_expansion_only_on_frozen_strict_replica(strict: bool):
+    import json
+    from types import SimpleNamespace
+
+    from app import generation
+    from app.storage import FakeStorageAdapter
+
+    snapshot = {
+        "prompt_text": "确认稿",
+        "final_composition": True,
+        "first_frame_uri": "cos://bucket/frame.png",
+    }
+    if strict:
+        snapshot.update(context_ir_enabled=False, replica_guard_hash="original-guard")
+    lease = {
+        **snapshot,
+        "prompt_snapshot_json": json.dumps(snapshot),
+        "provider": "metaso",
+        "output_duration_seconds": 8,
+        "resolution": "768P",
+        "ratio": "adaptive",
+    }
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    work = generation.prepare_generation_submission(
+        None,
+        lease=lease,
+        provider=SimpleNamespace(),
+        first_frame_storage=storage,
+    )
+    # 替换下载地址和 HTTP 传输，不发真实请求；断言最终序列化的请求体。
+    from unittest.mock import Mock
+
+    transport = Mock()
+    transport.request.return_value = b'{"task_id":"offline-1"}'
+    provider = generation.MetasoH3Provider(api_key="test", transport=transport)
+    work.provider_request["content"][1]["image_url"]["url"] = "https://example.test/frame.png"
+    assert provider.submit_image_to_video(work.provider_request) == "offline-1"
+    transport.request.assert_called_once()
+    request = json.loads(transport.request.call_args.kwargs["body"])
+    assert [entry["type"] for entry in request["content"]] == ["text", "image_url"]
+    assert request["content"][1]["role"] == "first_frame"
+    assert request["content"][0]["text"] == "确认稿"
+    if strict:
+        assert request["context_ir_enabled"] is False
+    else:
+        assert "context_ir_enabled" not in request
+    assert not generation._strict_replica_request(
+        {
+            "prompt_snapshot_json": {
+                "final_composition": False,
+                "context_ir_enabled": False,
+                "replica_guard_hash": "guard",
+            }
+        }
+    )
+    assert "context_ir_enabled" not in generation.build_h3_request(
+        prompt_text="自由创作",
+        duration_seconds=8,
+        resolution="768P",
+        ratio="16:9",
+    )
