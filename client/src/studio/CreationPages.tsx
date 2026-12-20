@@ -1965,7 +1965,55 @@ export function ReplicaPage() {
       active = false;
     };
   }, [knownSourceDuration, referenceAssetId, review]);
-  const sourceMediaKey = source?.url || source?.poster || source?.id || "";
+  // 参考视频的签名地址 15 分钟就过期，首屏又只给最新几个项目签（2026-12-19 生产
+  // 截图：一键复刻失败后打开原项目，参考视频 403 黑屏）。项目来源没有地址时主动
+  // 签一次，播放报错时再签一次换上；签不出来给重试入口。
+  const sourceIsReference = Boolean(
+    referenceAssetId && source?.id === referenceAssetId,
+  );
+  const [sourceUrl, setSourceUrl] = useState<{
+    assetId: string;
+    url?: string;
+    failed?: boolean;
+  }>();
+  const resignSourceUrl = useCallback(() => {
+    if (!sourceIsReference || !source) return;
+    const assetId = source.id;
+    setSourceUrl({ assetId });
+    void getAssetDownloadUrl(assetId, { fresh: true })
+      .then((result) => setSourceUrl({ assetId, url: result.url }))
+      .catch(() => setSourceUrl({ assetId, failed: true }));
+  }, [source, sourceIsReference]);
+  useEffect(() => {
+    if (review || !sourceIsReference || source?.url) return;
+    if (sourceUrl?.assetId === source?.id) return;
+    resignSourceUrl();
+  }, [
+    resignSourceUrl,
+    review,
+    source?.id,
+    source?.url,
+    sourceIsReference,
+    sourceUrl,
+  ]);
+  // 新签的地址优先于首屏签的那个；签失败时把旧地址也拿掉——留着它播放器会
+  // 再报一次错，重签就停不下来。
+  const playableSource =
+    source && sourceUrl?.assetId === source.id
+      ? sourceUrl.url
+        ? { ...source, url: sourceUrl.url }
+        : sourceUrl.failed
+          ? { ...source, url: undefined }
+          : source
+      : source;
+  const sourceUnplayable = Boolean(
+    sourceIsReference &&
+      sourceUrl &&
+      sourceUrl.assetId === source?.id &&
+      sourceUrl.failed,
+  );
+  const sourceMediaKey =
+    playableSource?.url || playableSource?.poster || playableSource?.id || "";
   const [sourceRatio, setSourceRatio] = useState<{
     source: string;
     ratio: number;
@@ -3531,9 +3579,21 @@ export function ReplicaPage() {
                       已在右侧「拆解控制」面板给出定位。 */}
                   <div className="media-frame">
                     <Media
-                      asset={source}
+                      asset={playableSource}
                       alt="参考视频"
                       className="creation-replica-video__media"
+                      onError={(failedUrl) => {
+                        // 新签的地址也播不了就不再重试，交给下面的重试入口。
+                        if (!sourceIsReference) return;
+                        if (sourceUrl?.url && sourceUrl.url === failedUrl) {
+                          setSourceUrl({
+                            assetId: sourceUrl.assetId,
+                            failed: true,
+                          });
+                          return;
+                        }
+                        resignSourceUrl();
+                      }}
                       onAspectRatioChange={(ratio) => {
                         setSourceRatio({ source: sourceMediaKey, ratio });
                         // 首帧已选时它的真实比例优先，源视频只在没有首帧时兜底。
@@ -3555,6 +3615,14 @@ export function ReplicaPage() {
                       presentation="video"
                       aspectRatio="adaptive"
                     />
+                    {sourceUnplayable && (
+                      <Hint>
+                        参考视频暂时无法播放，重新读取后再继续。
+                        <Button onClick={resignSourceUrl}>
+                          重新读取参考视频
+                        </Button>
+                      </Hint>
+                    )}
                   </div>
                 </Panel>
                 <Panel className="creation-replica-analyze">

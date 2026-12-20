@@ -477,6 +477,107 @@ describe("V1.4 创作页面", () => {
     expect(row.style.getPropertyValue("--row-ratio")).toBe(String(9 / 16));
   });
 
+  // 参考视频的签名地址 15 分钟过期，首屏又只给最新几个项目签：一键复刻失败后
+  // 打开原项目，客户常看到参考视频黑屏（2026-12-19 生产截图）。
+  it("参考视频地址失效时重新签地址并换上", async () => {
+    const value = studio({ review: false });
+    value.data.assets.push({
+      id: "source-1",
+      name: "来源视频",
+      kind: "video" as const,
+      url: "https://signed.example/expired.mp4",
+      group: "项目",
+      source: "上传",
+      saved: true,
+    });
+    useStudio.mockReturnValue(value);
+    const view = render(<ReplicaPage />);
+    const video = view.container.querySelector(".creation-replica-video video");
+    if (!video) throw new Error("replica source preview missing");
+    fireEvent.error(video);
+    await waitFor(() =>
+      expect(
+        view.container.querySelector(".creation-replica-video video"),
+      ).toHaveAttribute("src", "https://signed.example/source-1.png"),
+    );
+    expect(replicaApi.getAssetDownloadUrl).toHaveBeenCalledWith("source-1", {
+      fresh: true,
+    });
+  });
+
+  it("项目来源没有可播放地址时主动签一次", async () => {
+    const value = studio({ review: false });
+    value.data.assets.push({
+      id: "source-1",
+      name: "来源视频",
+      kind: "video" as const,
+      group: "项目",
+      source: "上传",
+      saved: true,
+    });
+    useStudio.mockReturnValue(value);
+    const view = render(<ReplicaPage />);
+    await waitFor(() =>
+      expect(
+        view.container.querySelector(".creation-replica-video video"),
+      ).toHaveAttribute("src", "https://signed.example/source-1.png"),
+    );
+    expect(replicaApi.getAssetDownloadUrl).toHaveBeenCalledWith("source-1", {
+      fresh: true,
+    });
+  });
+
+  // 审核演示工作台（/review/v1.4）只展示静态样例，这个页面的其他读取都跳过它。
+  it("审核演示模式不为没有地址的来源视频签地址", () => {
+    const value = studio();
+    value.data.assets.push({
+      id: "source-1",
+      name: "来源视频",
+      kind: "video" as const,
+      group: "项目",
+      source: "上传",
+      saved: true,
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    expect(replicaApi.getAssetDownloadUrl).not.toHaveBeenCalledWith(
+      "source-1",
+      { fresh: true },
+    );
+  });
+
+  it("重签参考视频地址失败时给出重试入口，重试成功后换上新地址", async () => {
+    const value = studio({ review: false });
+    value.data.assets.push({
+      id: "source-1",
+      name: "来源视频",
+      kind: "video" as const,
+      url: "https://signed.example/expired.mp4",
+      group: "项目",
+      source: "上传",
+      saved: true,
+    });
+    useStudio.mockReturnValue(value);
+    replicaApi.getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+    const view = render(<ReplicaPage />);
+    const video = view.container.querySelector(".creation-replica-video video");
+    if (!video) throw new Error("replica source preview missing");
+    fireEvent.error(video);
+    const retry = await screen.findByRole("button", {
+      name: "重新读取参考视频",
+    });
+    expect(screen.getByText(/参考视频暂时无法播放/)).toBeInTheDocument();
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(
+        view.container.querySelector(".creation-replica-video video"),
+      ).toHaveAttribute("src", "https://signed.example/source-1.png"),
+    );
+    expect(
+      screen.queryByRole("button", { name: "重新读取参考视频" }),
+    ).toBeNull();
+  });
+
   it("源视频画幅到达后对齐草稿画幅，编译上下文不再停在默认 9:16", () => {
     const value = studio({ review: false });
     value.state = {
