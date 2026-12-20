@@ -18,12 +18,13 @@ import json
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from fastapi import HTTPException
 
 from app import replica_pipeline as rp
 from app.db_portable import BusinessConnection, BusinessRow
-from app.replica_pipeline_stages import ADVANCED, WAITING, StageResult
+from app.replica_pipeline_stages import ADVANCED, WAITING, StageResult, _failed
 
 # 与列表的可见范围一致。子账号是批次创建人，母账号只负责付费。
 _OWNED_TASKS_SQL = """
@@ -33,6 +34,9 @@ _OWNED_TASKS_SQL = """
     WHERE b.project_id = %s AND b.created_by_user_id = %s
 """
 _TERMINAL_TASK_STATUSES = ("SUCCEEDED", "FAILED", "CANCELLED")
+# 批次缺失先等再判：同一原因连续待核对超过这个窗口才落失败。待核对态没有
+# 用户出口（不能取消、不能重新发起），不判失败就永远占着在途资格。
+GENERATION_BATCH_GRACE_SECONDS = 30 * 60
 _DELIVERABLE_SQL = """(
     t.status = 'SUCCEEDED' AND t.archive_status IN ('DIRECT','ARCHIVED')
     AND t.superseded_by_task_id IS NULL
@@ -125,12 +129,34 @@ def _batch_status(conn: BusinessConnection, pipeline: BusinessRow) -> str | None
     return str(row["status"])
 
 
+def _batch_missing_for_too_long(row: BusinessRow) -> bool:
+    """批次缺失是否已连续待核对超过宽限期.
+
+    起算点由 defer_generation_review 在进入或更换原因时写入。起算点缺失或
+    读不出来按「刚开始」处理：下一轮会补写，宁可多等一个宽限期也不误判失败。
+    """
+    detail = _stage_detail(row)
+    if detail.get("generationReviewCode") != "GENERATION_BATCH_MISSING":
+        return False
+    try:
+        since = datetime.fromisoformat(str(detail.get("generationReviewSince")))
+        return (datetime.now(UTC) - since).total_seconds() > GENERATION_BATCH_GRACE_SECONDS
+    except (TypeError, ValueError):
+        return False
+
+
 def observe_generation(
     conn: BusinessConnection, lease: rp.ReplicaPipelineLease, row: BusinessRow
 ) -> StageResult:
     """生成中和待核对共用收口条件，不能把缺少收据视为已结清。"""
     status = _batch_status(conn, row)
     if status is None:
+        if _batch_missing_for_too_long(row):
+            return _failed(
+                "GENERATION_BATCH_MISSING",
+                f"成片生成记录等待 {GENERATION_BATCH_GRACE_SECONDS // 60} 分钟仍未就绪，"
+                "任务已终止。",
+            )
         return StageResult(kind="review", failure_code="GENERATION_BATCH_MISSING")
     if _has_uncertain(conn, row):
         return StageResult(kind="review", failure_code="SUBMISSION_UNCERTAIN")
@@ -138,6 +164,7 @@ def observe_generation(
     if detail.get("uncertain") is True:
         detail["uncertain"] = False
         detail.pop("generationReviewCode", None)
+        detail.pop("generationReviewSince", None)
         _save(conn, lease.id, detail)
     if _open_tasks(conn, row) > 0:
         return WAITING

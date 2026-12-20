@@ -421,12 +421,19 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     STATUS_AWAIT_CONFIRM: frozenset(
         {STATUS_GENERATING, STATUS_CANCELLED, STATUS_EXPIRED, STATUS_DRAINING}
     ),
-    # 生成域结果映射（方案 §5.1）：非干净成功落 NEEDS_REVIEW，无 FAILED 直出口。
+    # 生成域结果映射（方案 §5.1）：非干净成功落 NEEDS_REVIEW。FAILED 出口只用于
+    # 批次缺失超过宽限期；是否先排空仍由 _failure_exit_status 裁决。
     STATUS_GENERATING: frozenset(
-        {STATUS_DELIVERED, STATUS_NEEDS_REVIEW, STATUS_NEEDS_REVIEW_SETTLED, STATUS_DRAINING}
+        {
+            STATUS_DELIVERED,
+            STATUS_NEEDS_REVIEW,
+            STATUS_NEEDS_REVIEW_SETTLED,
+            STATUS_DRAINING,
+            STATUS_FAILED,
+        }
     ),
     STATUS_NEEDS_REVIEW: frozenset(
-        {STATUS_DELIVERED, STATUS_NEEDS_REVIEW_SETTLED, STATUS_DRAINING}
+        {STATUS_DELIVERED, STATUS_NEEDS_REVIEW_SETTLED, STATUS_DRAINING, STATUS_FAILED}
     ),
     STATUS_NEEDS_REVIEW_SETTLED: frozenset(
         {STATUS_DELIVERED, STATUS_DELIVERED_PARTIAL, STATUS_GENERATING, STATUS_CANCELLED}
@@ -521,11 +528,21 @@ def set_next_poll(
 def defer_generation_review(
     conn: BusinessConnection, lease: ReplicaPipelineLease, *, code: str
 ) -> None:
-    """批次或提交结果待核对，保留在途资格，禁止重提和按失败结算。"""
+    """批次或提交结果待核对，保留在途资格，禁止重提和按失败结算.
+
+    同一原因连续待核对保留首次起算点（generationReviewSince），换了原因才
+    重新起算——批次缺失的宽限期靠它计时，否则每轮轮询都会把计时清零。
+    """
     moved = conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s, stage = %s,
-            stage_detail = COALESCE(stage_detail, '{}'::jsonb) || %s::jsonb,
+            stage_detail = COALESCE(stage_detail, '{}'::jsonb) || jsonb_build_object(
+                'uncertain', true, 'generationReviewCode', %s::text,
+                'generationReviewSince', CASE
+                    WHEN stage_detail ->> 'generationReviewCode' = %s
+                         AND COALESCE(stage_detail ->> 'generationReviewSince', '') <> ''
+                    THEN stage_detail -> 'generationReviewSince'
+                    ELSE to_jsonb(clock_timestamp()) END),
             next_poll_at = clock_timestamp() + (%s || ' seconds')::interval,
             locked_by = NULL, locked_until = NULL, updated_at = now()
         WHERE id = %s AND attempt = %s AND locked_by = %s
@@ -534,7 +551,8 @@ def defer_generation_review(
         (
             STATUS_NEEDS_REVIEW,
             STAGE_GENERATE,
-            json.dumps({"uncertain": True, "generationReviewCode": code}),
+            code,
+            code,
             str(POLL_BACKOFF_CAP_SECONDS),
             lease.id,
             lease.attempt,
