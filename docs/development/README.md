@@ -6,7 +6,7 @@
 
 [一键自动复刻业务流程与故障处理](一键自动复刻业务流程与故障处理.md)说明时长分流、费用确认、任务恢复和上线验收，可配合[只读巡检 SQL](replica-pipeline-check.sql)排查。
 
-- `GET /api/viral/replica-pipelines?limit=20&cursor=…` 返回当前账号的 `items`、`nextCursor` 和 `total`，包含尚未创建成片批次的复刻。按提交时间与任务 ID 倒序翻页，首次请求省略游标。每行提供 `id`、`title`、`status`、`progress` 和可选的首帧质检数据、失败原因。已有站内封面或已抽取源开场时，分别提供 `coverUrl` 和 `sourceFrameAssetId`。无法确定历史失败阶段时，`progress.step` 为 0。
+- `GET /api/viral/replica-pipelines?limit=20&cursor=…` 返回当前账号的 `items`、`nextCursor` 和 `total`，包含尚未创建成片批次的复刻。按提交时间与任务 ID 倒序翻页，首次请求省略游标；可选 `project_id` 只返回该项目的记录，`total` 随之只计该项目。每行提供 `id`、`title`、`status`、`progress`、受理时冻结的可选 `characterVersionId`（一键失败后转手动时沿用它）和可选的首帧质检数据、失败原因。已有站内封面或已抽取源开场时，分别提供 `coverUrl` 和 `sourceFrameAssetId`。无法确定历史失败阶段时，`progress.step` 为 0。
 - `POST /api/viral/replica-pipelines/upload` 支持可选的 `source_filename`，用于在受理时保存本次上传文件的标题。相同幂等键再次发起沿用首次受理的标题。
 - `GET /api/viral/replica-pipelines/{id}` 可从任一登录设备恢复同一条任务的进度与费用摘要。关联批次的 `batchId` 用于读取交付详情。普通生成批次列表仅向对应复刻的所有者返回 `replica_pipeline_id` 以合并展示。
 - 列表与详情用 `firstFrame.reviewState` 或顶层 `reviewState` 的 `submission_uncertain` 标记首帧或成片待核对。仅在对应的在途状态下展示，核对期间保留原任务。

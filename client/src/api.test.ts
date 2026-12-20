@@ -188,6 +188,24 @@ describe("复刻任务列表页结构", () => {
       "复刻任务列表响应格式错误",
     );
   });
+
+  // 参数名必须与服务端形参同名：服务端读的是 project_id，不认驼峰，也不会报错——
+  // 名字对不上时过滤被静默忽略，会拿到别的项目的一键记录。
+  it("按项目查复刻任务时用 project_id 带进查询串", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ items: [], nextCursor: null, total: 0 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await listReplicaPipelines({ limit: 1, projectId: "project-1" });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "http://127.0.0.1:8000/api/viral/replica-pipelines?limit=1&project_id=project-1",
+    );
+  });
 });
 
 describe("长视频轮询的账号生命周期", () => {

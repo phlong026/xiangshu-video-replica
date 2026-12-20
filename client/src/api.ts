@@ -10365,6 +10365,8 @@ export interface ReplicaPipelineStatus {
 export interface ReplicaPipelineListItem {
   id: string;
   projectId: string | null;
+  /** 受理时冻结的角色版本；失败后转手动时沿用。 */
+  characterVersionId?: string;
   platform: string;
   videoId: string | null;
   title: string;
@@ -10405,11 +10407,14 @@ export interface ReplicaPipelineListPage {
 }
 
 export function listReplicaPipelines(
-  input: { limit?: number; cursor?: string } = {},
+  input: { limit?: number; cursor?: string; projectId?: string } = {},
 ): Promise<ReplicaPipelineListPage> {
   const query = new URLSearchParams();
   query.set("limit", String(input.limit ?? 20));
   if (input.cursor) query.set("cursor", input.cursor);
+  // 复刻页按项目取最近一条一键记录，沿用它在受理时冻结的角色版本。参数名与服务端
+  // 形参同名：服务端读 project_id，不认驼峰也不报错，名字对不上过滤会被静默忽略。
+  if (input.projectId) query.set("project_id", input.projectId);
   return requestApiJson<unknown>(
     `/api/viral/replica-pipelines?${query}`,
     "复刻任务列表暂不可用",

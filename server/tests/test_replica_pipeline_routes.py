@@ -186,6 +186,52 @@ def test_pipeline_list_is_owner_scoped_paginated_and_uses_source_filename(
     assert second_page["nextCursor"] is None
 
 
+def test_pipeline_list_and_detail_carry_the_bound_character_version(
+    biz: BusinessConnection,
+) -> None:
+    """一键失败转手动要沿用一键选定的角色：列表与详情都把角色版本带回去。
+
+    一键要到首帧阶段才把角色写到项目上，在拆解阶段失败的管线从没写过；
+    不带回去，手动页就不知道该沿用谁（2026-12-19 生产样本）。
+    """
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import (
+        list_replica_pipelines,
+        read_replica_pipeline,
+    )
+
+    owner = "pipeline-character-owner"
+    pipeline_id = _seed_pipeline_list_item(biz, owner=owner, suffix="character")
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    listed = list_replica_pipelines(biz, actor)["items"][0]
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert listed["characterVersionId"] == "character"
+    assert detail["characterVersionId"] == "character"
+
+
+def test_pipeline_list_can_be_scoped_to_one_project(
+    biz: BusinessConnection,
+) -> None:
+    """复刻页按项目查一键记录，拿它冻结的角色版本来沿用：只返回该项目的管线。
+
+    以库为准，不靠导航带过来的一次性意图——客户刷新页面或隔天从项目列表
+    再进来，同一项目照样能沿用。
+    """
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines
+
+    owner = "pipeline-scope-owner"
+    _seed_pipeline_list_item(biz, owner=owner, suffix="scope-a")
+    second_id = _seed_pipeline_list_item(biz, owner=owner, suffix="scope-b")
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+
+    scoped = list_replica_pipelines(biz, actor, project_id="list-project-scope-b")
+    assert [item["id"] for item in scoped["items"]] == [second_id]
+    assert scoped["total"] == 1
+    assert list_replica_pipelines(biz, actor)["total"] == 2
+
+
 def test_pipeline_list_rejects_cursor_with_invalid_timestamp(
     biz: BusinessConnection,
 ) -> None:

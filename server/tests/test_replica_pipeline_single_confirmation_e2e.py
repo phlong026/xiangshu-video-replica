@@ -1243,3 +1243,61 @@ def _check_reanalysis_reuse(
     assert unavailable.status_code == 409 and "reuse" not in unavailable.json()["detail"]
     assert client.post(f"{base}/confirm", json=request).status_code == 409
     assert balances_and_counts() == before
+
+
+def _seed_failed_pipeline_for_list(dsn: str, *, suffix: str) -> str:
+    """直接落一条已失败的一键记录，供列表接口的查询串契约用例使用。"""
+    project_id = f"wire-project-{suffix}"
+    pipeline_id = f"wire-pipeline-{suffix}"
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, role) VALUES (%s, %s, %s, 'customer') "
+            "ON CONFLICT (id) DO NOTHING",
+            (ACTOR_ID, ACTOR_ID, ACTOR_ID),
+        )
+        conn.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES (%s, %s, %s)",
+            (project_id, ACTOR_ID, "按项目过滤契约"),
+        )
+        conn.execute(
+            """
+            INSERT INTO replica_pipeline_tasks (
+                id, owner_user_id, project_id, platform, video_id, request_hash,
+                status, stage, character_version_id, project_fingerprint,
+                idempotency_key, next_poll_at, stage_detail
+            ) VALUES (%s, %s, %s, 'wechat_channels', %s, %s, 'FAILED', 'first_frame:failed',
+                'character', %s, %s, now(), '{}')
+            """,
+            (
+                pipeline_id,
+                ACTOR_ID,
+                project_id,
+                f"catalog-{suffix}",
+                f"hash-{suffix}",
+                f"fingerprint-{suffix}",
+                f"{ACTOR_ID}:key-{suffix}",
+            ),
+        )
+    return pipeline_id
+
+
+def test_pipeline_list_reads_project_id_filter_from_the_query_string(
+    client: TestClient, dsn: str
+) -> None:
+    """按项目过滤走真实查询串，参数名两端必须是同一个.
+
+    直调路由函数的用例绕开了查询串：客户端发 projectId、服务端读 project_id 时，
+    过滤被静默忽略，会把别的项目一键选的角色沿用到当前项目（2026-12-20 评审）。
+    """
+    first = _seed_failed_pipeline_for_list(dsn, suffix="a")
+    _seed_failed_pipeline_for_list(dsn, suffix="b")
+
+    response = client.get(
+        "/api/viral/replica-pipelines",
+        params={"limit": 1, "project_id": "wire-project-a"},
+    )
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["items"]] == [first]
+    assert response.json()["total"] == 1

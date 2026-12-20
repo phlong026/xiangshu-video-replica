@@ -2003,7 +2003,6 @@ export function TaskDetailPage() {
     state,
     data,
     navigate,
-    patchDraft,
     openLive,
     openPicker,
     review,
@@ -2661,15 +2660,22 @@ export function TaskDetailPage() {
             task.sourceAssetId && (
               <Button
                 onClick={() => {
-                  patchDraft(
-                    {
-                      projectId: task.projectId as string,
-                      sourceId: task.sourceAssetId,
-                      sourceAssetId: task.sourceAssetId,
-                    },
-                    { persistNow: true },
-                  );
-                  navigate("replica");
+                  // 与爆款详情的同名入口同一写法：当前草稿已是这个项目就沿用，
+                  // 否则新建草稿。就地改当前草稿会把别的项目已改写的文案和
+                  // 首帧字段带进原项目。
+                  const projectId = task.projectId as string;
+                  const sourceAssetId = task.sourceAssetId;
+                  navigate("replica", {
+                    draft:
+                      state.draft.projectId === projectId
+                        ? state.draft
+                        : {
+                            ...createDraft(),
+                            projectId,
+                            sourceId: sourceAssetId,
+                            sourceAssetId,
+                          },
+                  });
                 }}
               >
                 打开原项目继续
