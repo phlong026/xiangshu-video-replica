@@ -2445,6 +2445,8 @@ def sweep_replica_pipelines(
     """全自动复刻维护扫描（每 worker 进程 60 秒节流；不阻塞任务路径）.
 
     - expire：AWAIT_CONFIRM 超过 72h 确认窗口 → EXPIRED（恒跑）；
+    - upgrade：旧写法（排队态 + 提交未知错误码）的生成任务升到标准待核对态
+      （恒跑，与编排无关的批次也会被收口）；
     - resume：总开关开启时，把挂起行唤醒（清屏障、累计挂起时长、重轮询）——
       关闭→挂起→重开→续跑 的运行链路由此闭环（评审 B-r1#2/B-r2#2）。
     """
@@ -2454,27 +2456,33 @@ def sweep_replica_pipelines(
         return {}
     _last_replica_pipeline_sweep_at = now
     from app import replica_pipeline as rp
+    from app.generation import upgrade_legacy_pending_uncertain
     from app.replica_pipeline_confirm import expire_pipelines, resume_suspended_pipelines
 
-    result = {"expired": 0, "resumed": 0}
+    result = {"expired": 0, "resumed": 0, "upgraded": 0}
     try:
         if conn is not None:
             # 测试/嵌入式注入：调用方负责事务边界。
             result["expired"] = expire_pipelines(conn)
+            result["upgraded"] = upgrade_legacy_pending_uncertain(conn)
             if rp.pipeline_enabled(conn):
                 result["resumed"] = resume_suspended_pipelines(conn)
         else:
             with pg_transaction() as raw_conn:
                 own_conn = BusinessConnection.postgres(raw_conn)
                 result["expired"] = expire_pipelines(own_conn)
+                result["upgraded"] = upgrade_legacy_pending_uncertain(own_conn)
                 if rp.pipeline_enabled(own_conn):
                     result["resumed"] = resume_suspended_pipelines(own_conn)
     except Exception:  # noqa: BLE001 - 维护扫描失败绝不阻塞任务路径
         logger.warning("replica pipeline sweep failed", exc_info=True)
         return result
-    if result["expired"] or result["resumed"]:
+    if result["expired"] or result["resumed"] or result["upgraded"]:
         logger.info(
-            "replica pipeline sweep expired=%s resumed=%s", result["expired"], result["resumed"]
+            "replica pipeline sweep expired=%s resumed=%s upgraded=%s",
+            result["expired"],
+            result["resumed"],
+            result["upgraded"],
         )
     return result
 

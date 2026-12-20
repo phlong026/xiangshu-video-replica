@@ -682,6 +682,40 @@ def test_generation_review_timer_restarts_when_reason_changes(
     assert row["stage_detail"]["generationReviewSince"] == since
 
 
+def test_worker_sweep_upgrades_legacy_pending_uncertain_task(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """领取查询跳过旧写法（排队态 + 提交未知错误码），核对与管理端放弃又只认
+    标准待核对态——不升级就永远没人处理。维护扫描把它升到标准态，且不看总开关。"""
+    from app import generation_worker as worker_module
+
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="legacy")
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("PENDING", None), ("PENDING", None)])
+    biz.execute(
+        "UPDATE generation_tasks SET error_code = 'SUBMISSION_UNCERTAIN', "
+        "locked_by = 'dead-worker', locked_until = now() + interval '1 hour' "
+        "WHERE id = 'gt-0'"
+    )
+    worker_module._last_replica_pipeline_sweep_at = 0.0
+    result = worker_module.sweep_replica_pipelines(storage=None, conn=biz)  # type: ignore[arg-type]
+    assert result.get("upgraded") == 1
+    row = biz.execute("SELECT * FROM generation_tasks WHERE id = 'gt-0'").fetchone()
+    assert row is not None and row["status"] == "SUBMISSION_UNCERTAIN"
+    assert row["error_code"] == "SUBMISSION_UNCERTAIN"
+    assert row["locked_by"] is None and row["locked_until"] is None
+    batch = biz.execute("SELECT status FROM generation_batches WHERE id = 'batch-obs'").fetchone()
+    assert batch is not None and batch["status"] == "NEEDS_ATTENTION"
+    # 普通排队任务不受影响。
+    other = biz.execute(
+        "SELECT status, error_code FROM generation_tasks WHERE id = 'gt-1'"
+    ).fetchone()
+    assert other is not None and other["status"] == "PENDING" and other["error_code"] is None
+    # 幂等：再扫一次没有可升级的。
+    worker_module._last_replica_pipeline_sweep_at = 0.0
+    again = worker_module.sweep_replica_pipelines(storage=None, conn=biz)  # type: ignore[arg-type]
+    assert again.get("upgraded") == 0
+
+
 def test_generation_history_only_counts_own_project_and_subaccount(biz: BusinessConnection) -> None:
     _seed_user(biz, "billing-parent")
     pipeline_id = _seed_pipeline(

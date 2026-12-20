@@ -6571,6 +6571,33 @@ def mark_task_submission_uncertain(
             _refresh_batch_status_in_transaction(conn, batch_id=str(row["batch_id"]))
 
 
+def upgrade_legacy_pending_uncertain(conn: BusinessConnection, *, limit: int = 100) -> int:
+    """旧写法收口：排队态 + 提交未知错误码 → 标准待核对态，返回升级条数.
+
+    领取查询跳过这种任务（回执不明时不能重发），而核对、管理端放弃都只认标准
+    待核对态——不升级就永远没人处理，预占也一直挂着。现有代码不再写这种写法，
+    这里只为收口存量。不碰并发槽位：排队态不占槽，减一次会放跑同一用户正在
+    跑的别的任务。
+    """
+    rows = conn.execute(
+        "SELECT id, batch_id FROM generation_tasks "
+        "WHERE status = 'PENDING' AND error_code = 'SUBMISSION_UNCERTAIN' LIMIT %s",
+        (limit,),
+    ).fetchall()
+    upgraded = 0
+    for row in rows:
+        moved = conn.execute(
+            "UPDATE generation_tasks SET status = 'SUBMISSION_UNCERTAIN', "
+            "locked_by = NULL, locked_until = NULL, updated_at = CURRENT_TIMESTAMP "
+            "WHERE id = %s AND status = 'PENDING' AND error_code = 'SUBMISSION_UNCERTAIN'",
+            (row["id"],),
+        ).rowcount
+        if moved:
+            upgraded += 1
+            _refresh_batch_status_in_transaction(conn, batch_id=str(row["batch_id"]))
+    return upgraded
+
+
 def mark_task_provider_settings_unavailable(
     conn: BusinessConnection,
     *,
