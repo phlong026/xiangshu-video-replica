@@ -1,3 +1,6 @@
+/// <reference types="node" />
+
+import { readFileSync } from "node:fs";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -603,5 +606,73 @@ describe("formatShotCardsForClipboard", () => {
       ok: false,
       error: "分镜表中没有可导入的镜头数据。",
     });
+  });
+});
+
+// 12 列的类名按表头顺序排列；时间两列共用一个类名。
+const SHOT_COLUMN_CLASSES = [
+  "shot-table__id",
+  "shot-table__time",
+  "shot-table__time",
+  "shot-table__shot_type",
+  "shot-table__composition",
+  "shot-table__camera_motion",
+  "shot-table__subject",
+  "shot-table__action",
+  "shot-table__motion",
+  "shot-table__scene",
+  "shot-table__spoken_text",
+  "shot-table__transition",
+];
+
+describe("分镜表列宽契约", () => {
+  // 回归：工作台入口不加载旧应用的 styles.css，分镜表的文本列一直没有最小宽度。
+  // 1459×949 的窗口里 12 列被压到 68 像素（输入框里只剩约 3 个字宽），表不溢出，
+  // 横向滚动也就无从谈起（2026-12-19 生产截图与本地实测）。样式表里的列类名
+  // 与最小宽度在这里钉住，删掉任何一条都会让某一列重新被压扁。
+  it("每一列的表头与单元格带同一个列类名，样式表给每个类名声明最小宽度", () => {
+    render(
+      createElement(ShotCardEditor, {
+        shots: [editableShot(), sampleFactsShot()],
+        onChange: vi.fn(),
+      }),
+    );
+    const headers = [...document.querySelectorAll(".shot-table thead th")];
+    const firstRow = [
+      ...document.querySelectorAll(".shot-table tbody tr:first-child td"),
+    ];
+    expect(headers).toHaveLength(SHOT_COLUMN_CLASSES.length);
+    expect(firstRow).toHaveLength(SHOT_COLUMN_CLASSES.length);
+    const columnOf = (cell: Element, index: number) => {
+      const names = [...cell.classList].filter((name) =>
+        name.startsWith("shot-table__"),
+      );
+      expect(names, `第 ${index + 1} 列的类名`).toEqual([
+        SHOT_COLUMN_CLASSES[index],
+      ]);
+    };
+    headers.forEach((th, index) => {
+      columnOf(th, index);
+    });
+    firstRow.forEach((td, index) => {
+      columnOf(td, index);
+    });
+
+    // jsdom 环境下 import.meta.url 不是 file 地址，按工作目录拼路径（与同目录其它契约用例一致）。
+    const css = readFileSync("src/legacy-panels.css", "utf8");
+    for (const name of new Set(SHOT_COLUMN_CLASSES)) {
+      expect(css, name).toMatch(
+        new RegExp(`\\.${name}\\s*\\{[^}]*min-width:\\s*\\d+px`),
+      );
+    }
+  });
+
+  it("待确认提示条随横向滚动钉在可见范围左侧", () => {
+    // 提示条在滚动容器里只有容器可见宽度那么宽：不钉住的话，滚到右端时它跟着
+    // 滚出去大半，只剩半截空框（真实浏览器实测）。
+    const css = readFileSync("src/legacy-panels.css", "utf8");
+    expect(css).toMatch(
+      /\.shot-table-review\s*\{[^}]*position:\s*sticky;[^}]*left:\s*0;/,
+    );
   });
 });

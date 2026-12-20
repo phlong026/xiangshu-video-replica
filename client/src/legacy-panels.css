@@ -1037,8 +1037,12 @@
 .shot-table tbody tr:hover td {
   background: rgba(224, 168, 63, 0.04);
 }
+/* 各列最小宽度。工作台入口不加载 styles.css，文本列此前没有下限：1459×949 的
+   窗口里 12 列被压到面板宽（文本框里只剩约 3 个字），表不溢出，.shot-table-wrap 的
+   横向滚动形同虚设。各列下限之和约 1700（「运动」列带结构化记录时约 1800），
+   窄面板下横向滚动，宽屏下按内容伸展。 */
 .shot-table__id {
-  width: 76px;
+  min-width: 150px;
 }
 .shot-segment-kind {
   display: inline-flex;
@@ -1053,7 +1057,31 @@
   white-space: nowrap;
 }
 .shot-table__time {
-  width: 88px;
+  min-width: 88px;
+}
+.shot-table__shot_type {
+  min-width: 96px;
+}
+.shot-table__composition {
+  min-width: 180px;
+}
+.shot-table__camera_motion {
+  min-width: 120px;
+}
+.shot-table__subject {
+  min-width: 140px;
+}
+.shot-table__action {
+  min-width: 200px;
+}
+.shot-table__scene {
+  min-width: 120px;
+}
+.shot-table__spoken_text {
+  min-width: 220px;
+}
+.shot-table__transition {
+  min-width: 100px;
 }
 .shot-table__motion {
   min-width: 190px;
@@ -2188,6 +2216,9 @@
 }
 
 .shot-table-review {
+  /* 提示条只有容器可见宽度那么宽；表格横向滚动时钉在左侧，免得滚到右端只剩半截空框。 */
+  position: sticky;
+  left: 0;
   padding: 12px 16px;
   border: 1px solid rgba(224, 168, 63, 0.3);
   border-radius: 8px;

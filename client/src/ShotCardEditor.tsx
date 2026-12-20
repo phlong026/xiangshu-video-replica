@@ -342,19 +342,30 @@ export function ShotCardEditor({
         </p>
       ) : null}
       <table className="shot-table">
+        {/* 表头与单元格共用列类名，各列的最小宽度靠它在样式表里声明。 */}
         <thead>
           <tr>
-            <th scope="col">时间段</th>
-            <th scope="col">开始(秒)</th>
-            <th scope="col">结束(秒)</th>
+            <th className="shot-table__id" scope="col">
+              时间段
+            </th>
+            <th className="shot-table__time" scope="col">
+              开始(秒)
+            </th>
+            <th className="shot-table__time" scope="col">
+              结束(秒)
+            </th>
             {SHOT_TEXT_FIELDS.filter(({ key }) => key !== "shot_id").flatMap(
               ({ key, label }) => [
-                <th key={key} scope="col">
+                <th key={key} className={`shot-table__${key}`} scope="col">
                   {label}
                 </th>,
                 ...(key === "action"
                   ? [
-                      <th key="motion" scope="col">
+                      <th
+                        key="motion"
+                        className="shot-table__motion"
+                        scope="col"
+                      >
                         运动
                       </th>,
                     ]
@@ -434,12 +445,7 @@ export function ShotCardEditor({
                 {SHOT_TEXT_FIELDS.filter(
                   ({ key }) => key !== "shot_id",
                 ).flatMap(({ key, label }) => [
-                  <td
-                    key={key}
-                    className={
-                      key === "spoken_text" ? "shot-table__spoken" : undefined
-                    }
-                  >
+                  <td key={key} className={`shot-table__${key}`}>
                     <ShotCellInput
                       ariaLabel={`${shot.shot_id} ${label}`}
                       onChange={(value) => update(index, key, value)}

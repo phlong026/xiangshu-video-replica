@@ -946,10 +946,6 @@ button.history-version--active {
   background: #141419;
 }
 
-.shot-table__spoken {
-  min-width: 220px;
-}
-
 .paid-task-warning--toolbar {
   flex-direction: column;
   align-items: flex-start;
