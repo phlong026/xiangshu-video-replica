@@ -1311,15 +1311,59 @@ describe("V1.4 任务详情真实成片预览", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "打开原项目继续" }));
-    expect(value.patchDraft).toHaveBeenCalledWith(
-      {
+    // 就地改当前草稿会把别的项目已改写的文案和首帧字段带进原项目：改为新建草稿。
+    expect(value.patchDraft).not.toHaveBeenCalled();
+    expect(value.navigate).toHaveBeenCalledWith("replica", {
+      draft: expect.objectContaining({
         projectId: "project-original",
         sourceId: "source-upload-original",
         sourceAssetId: "source-upload-original",
+      }),
+    });
+    const draft = vi.mocked(value.navigate).mock.calls[0]?.[1]?.draft;
+    expect(draft?.id).not.toBe(value.state.draft.id);
+    expect(draft?.firstFrameId).toBeUndefined();
+  });
+
+  it("当前草稿就是原项目时，打开原项目继续沿用当前草稿", async () => {
+    const failedReplica: StudioTask = {
+      id: "pipeline-failed-same",
+      backendId: "pipeline-failed-same",
+      backendKind: "replica_pipeline",
+      projectId: "project-same",
+      sourceAssetId: "source-same",
+      title: "同一项目的复刻",
+      type: "视频复刻",
+      status: "failed",
+      submitted: "2026-12-03T12:00:00Z",
+      failure: {
+        code: "FIRST_FRAME_FAILED",
+        message: "首帧生成失败",
+        retryable: false,
       },
-      { persistNow: true },
+    };
+    const base = createState("task-detail");
+    const currentDraft = {
+      ...base.draft,
+      projectId: "project-same",
+      sourceAssetId: "source-same",
+      prompt: "已经改过的文案",
+    };
+    const value = studio(failedReplica.id, {
+      data: data([failedReplica]),
+      state: { ...base, selectedTaskId: failedReplica.id, draft: currentDraft },
+    });
+    useStudio.mockReturnValue(value);
+
+    render(<TaskDetailPage />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: "打开原项目继续" }),
     );
-    expect(value.navigate).toHaveBeenCalledWith("replica");
+    expect(value.patchDraft).not.toHaveBeenCalled();
+    expect(value.navigate).toHaveBeenCalledWith("replica", {
+      draft: currentDraft,
+    });
   });
 });
 
