@@ -136,6 +136,12 @@ FAILURE_RUNBOOK: dict[str, str] = {
     "GENERATION_TASK_ABANDONED": (
         "管理员核对后放弃了这条无回执的生成任务，费用已全额释放。无需排查，告知客户可重新发起。"
     ),
+    # 视频任务的「提交结果待核对」：回执不明时写入的与旧写法（PENDING + 同一个码）
+    # 升级后的记录都带此码。视频任务没有自动处置，必须人工对账或确认未扣费。
+    "SUBMISSION_UNCERTAIN": (
+        "生成任务提交结果待核对，系统不会自动重发。有回执的先对账确认服务商是否受理；"
+        "没有回执的由管理员确认未扣费后重新发起，避免重复提交与重复扣费。"
+    ),
     # ---- 人物视图（character_generation_tasks.error_code）----
     "CHARACTER_PROVIDER_TIMEOUT": "人物图片服务超时。系统会自动重试；持续超时检查服务状态与并发。",
     "CHARACTER_PROVIDER_RATE_LIMITED": (
@@ -309,6 +315,7 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "IMAGE_TASK_SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
     "IMAGE_TASK_SUBMISSION_EXPIRED": ("PROVIDER_FAULT", "SUPPORT"),
     "GENERATION_TASK_ABANDONED": ("NOT_A_FAILURE", "SUPPORT"),
+    "SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
     "CHARACTER_PROVIDER_TIMEOUT": ("PROVIDER_BUSY", "OPS"),
     "CHARACTER_PROVIDER_RATE_LIMITED": ("PROVIDER_BUSY", "OPS"),
     "CHARACTER_PROVIDER_UNAVAILABLE": ("PROVIDER_FAULT", "OPS"),

@@ -71,6 +71,9 @@ VARIABLE_PATH_CODES = (
     "SOURCE_FRAME_STORAGE_UNAVAILABLE",
     "SOURCE_FRAME_TASK_FAILED",
     "RECONCILE_OPERATION_FAILED",
+    # 视频任务回执不明时的码：mark_task_submission_uncertain 的参数默认值，带类型
+    # 标注，上面的 ``error_code =`` 正则扫不到（2026-12-20 补登记）。
+    "SUBMISSION_UNCERTAIN",
     "ORAL_TASK_FAILED",
     "ORAL_SUBMISSION_UNCERTAIN",
     "ORAL_ARCHIVE_FAILED",
