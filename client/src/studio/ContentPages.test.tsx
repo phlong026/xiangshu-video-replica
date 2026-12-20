@@ -6780,6 +6780,295 @@ describe("全自动复刻入口（M8 v1）", () => {
     ).toBeEnabled();
   });
 
+  // jsdom 没有真实的媒体播放：把播放进度写进元素实例，再用 timeupdate/error/
+  // loadedmetadata 事件驱动，模拟「播到一半直链过期」。
+  function playUntil(video: HTMLVideoElement, seconds: number) {
+    Object.defineProperty(video, "currentTime", {
+      value: seconds,
+      configurable: true,
+      writable: true,
+    });
+    fireEvent.timeUpdate(video);
+  }
+
+  // 浏览器报错后可能已把位置归零：续播位置必须取自播放期间的记录。
+  function expireWhilePlaying(video: HTMLVideoElement) {
+    Object.defineProperty(video, "currentTime", {
+      value: 0,
+      configurable: true,
+      writable: true,
+    });
+    fireEvent.error(video);
+  }
+
+  async function openVideoPreview() {
+    fireEvent.click(
+      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "素材预览" });
+    return { dialog, video: dialog.querySelector("video") as HTMLVideoElement };
+  }
+
+  it("播放中途直链过期时自动重签并从断点续播", async () => {
+    useStudio.mockReturnValue(studio());
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/expired")
+      .mockResolvedValueOnce("https://signed/renewed");
+    render(<MaterialsPage />);
+    const { video } = await openVideoPreview();
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/expired"),
+    );
+
+    playUntil(video, 35 * 60);
+    expireWhilePlaying(video);
+
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/renewed"),
+    );
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(35 * 60);
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it("续播后再次过期仍会重签并续播，不会卡成黑屏", async () => {
+    useStudio.mockReturnValue(studio());
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/first")
+      .mockResolvedValueOnce("https://signed/second")
+      .mockResolvedValueOnce("https://signed/third");
+    render(<MaterialsPage />);
+    const { dialog, video } = await openVideoPreview();
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/first"),
+    );
+
+    playUntil(video, 40 * 60);
+    expireWhilePlaying(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/second"),
+    );
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(40 * 60);
+    // 定位完成时的那次 timeupdate 不会解锁续播；位置继续向前走之后才算真实播放。
+    fireEvent.timeUpdate(video);
+
+    playUntil(video, 95 * 60);
+    expireWhilePlaying(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/third"),
+    );
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(95 * 60);
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(3);
+    expect(within(dialog).queryByText("预览地址已失效。")).toBeNull();
+  });
+
+  it("续播定位后新地址仍播不起来时只再签一次，不循环续签", async () => {
+    useStudio.mockReturnValue(studio());
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/first")
+      .mockResolvedValueOnce("https://signed/second")
+      .mockResolvedValueOnce("https://signed/third");
+    render(<MaterialsPage />);
+    const { dialog, video } = await openVideoPreview();
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/first"),
+    );
+
+    playUntil(video, 10 * 60);
+    expireWhilePlaying(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/second"),
+    );
+    // 新地址拿到了元数据并定位到续播点。真机上定位一完成浏览器就会派发一次
+    // timeupdate（位置停在续播点、尚未向前播）——这不算真实播放进度。随后没有
+    // 任何进展就又出错（真机上出错时位置保留在续播点，不归零）：这不是过期，
+    // 按「只重签一次」处理。
+    fireEvent.loadedMetadata(video);
+    fireEvent.timeUpdate(video);
+    fireEvent.error(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/third"),
+    );
+    expireWhilePlaying(video);
+
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(3);
+    expect(
+      await within(dialog).findByRole("button", { name: "重试" }),
+    ).toBeEnabled();
+  });
+
+  it("同一次打开内自动续播有上限，坏文件不会无限续签", async () => {
+    useStudio.mockReturnValue(studio());
+    // 一个「每播 10 分钟就确定性出错」的文件：3 次自动续播用完之后，再出错只走
+    // 一次有界重签（从头播），然后停下交给人。
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/first")
+      .mockResolvedValueOnce("https://signed/r1")
+      .mockResolvedValueOnce("https://signed/r2")
+      .mockResolvedValueOnce("https://signed/r3")
+      .mockResolvedValueOnce("https://signed/bounded");
+    render(<MaterialsPage />);
+    const { dialog, video } = await openVideoPreview();
+    const rounds = ["first", "r1", "r2", "r3"];
+    for (const [index, name] of rounds.entries()) {
+      await waitFor(() =>
+        expect(video).toHaveAttribute("src", `https://signed/${name}`),
+      );
+      if (index > 0) {
+        // 自动续播：新地址定位回出错位置。
+        fireEvent.loadedMetadata(video);
+        expect(video.currentTime).toBe(index * 600);
+      }
+      playUntil(video, (index + 1) * 600);
+      expireWhilePlaying(video);
+    }
+
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/bounded"),
+    );
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(0);
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(5);
+    expireWhilePlaying(video);
+    expect(
+      await within(dialog).findByRole("button", { name: "重试" }),
+    ).toBeEnabled();
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(5);
+  });
+
+  it("拖回开头时直链过期，从头播而不是跳回旧位置", async () => {
+    useStudio.mockReturnValue(studio());
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/expired")
+      .mockResolvedValueOnce("https://signed/renewed");
+    render(<MaterialsPage />);
+    const { video } = await openVideoPreview();
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/expired"),
+    );
+
+    playUntil(video, 50 * 60);
+    // 用户把进度条拖回 0:00（seek 进行中，位置已是目标值 0），此时直链过期。
+    Object.defineProperty(video, "seeking", {
+      value: true,
+      configurable: true,
+    });
+    Object.defineProperty(video, "currentTime", {
+      value: 0,
+      configurable: true,
+      writable: true,
+    });
+    fireEvent.error(video);
+
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/renewed"),
+    );
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(0);
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
+  });
+
+  it("续播失败后从头重播的那一轮，之后过期仍能续播", async () => {
+    useStudio.mockReturnValue(studio());
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/first")
+      .mockResolvedValueOnce("https://signed/second")
+      .mockResolvedValueOnce("https://signed/third")
+      .mockResolvedValueOnce("https://signed/fourth");
+    render(<MaterialsPage />);
+    const { video } = await openVideoPreview();
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/first"),
+    );
+
+    // 第一次续播定位后没有进展就出错：只再签一次，新地址从头播放。
+    playUntil(video, 40 * 60);
+    expireWhilePlaying(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/second"),
+    );
+    fireEvent.loadedMetadata(video);
+    fireEvent.timeUpdate(video);
+    expireWhilePlaying(video);
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/third"),
+    );
+    // 这一轮是从头播的：旧的续播定位不该再压着它。播到 3 分钟时过期，照常续播。
+    fireEvent.loadedMetadata(video);
+    playUntil(video, 3 * 60);
+    expireWhilePlaying(video);
+
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/fourth"),
+    );
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(3 * 60);
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(4);
+  });
+
+  it("续播的重签失败后点重试，仍回到原来的播放位置", async () => {
+    useStudio.mockReturnValue(studio());
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/expired")
+      .mockRejectedValueOnce(new Error("签名服务暂不可用"))
+      .mockResolvedValueOnce("https://signed/renewed");
+    render(<MaterialsPage />);
+    const { dialog, video } = await openVideoPreview();
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/expired"),
+    );
+
+    playUntil(video, 25 * 60);
+    expireWhilePlaying(video);
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: "重试" }),
+    );
+
+    await waitFor(() =>
+      expect(video).toHaveAttribute("src", "https://signed/renewed"),
+    );
+    fireEvent.loadedMetadata(video);
+    expect(video.currentTime).toBe(25 * 60);
+  });
+
+  it("关闭弹层后重新打开同一条素材，从头播放", async () => {
+    useStudio.mockReturnValue(studio());
+    trainingMaterialDownloadUrl
+      .mockReset()
+      .mockResolvedValueOnce("https://signed/expired")
+      .mockResolvedValueOnce("https://signed/renewed");
+    render(<MaterialsPage />);
+    const first = await openVideoPreview();
+    await waitFor(() =>
+      expect(first.video).toHaveAttribute("src", "https://signed/expired"),
+    );
+
+    playUntil(first.video, 30 * 60);
+    expireWhilePlaying(first.video);
+    await waitFor(() =>
+      expect(first.video).toHaveAttribute("src", "https://signed/renewed"),
+    );
+    // 续播定位还没发生用户就关掉了：再打开应从头播，而不是跳到上次的位置。
+    fireEvent.click(within(first.dialog).getByRole("button", { name: "关闭" }));
+
+    const second = await openVideoPreview();
+    await waitFor(() =>
+      expect(second.video).toHaveAttribute("src", "https://signed/renewed"),
+    );
+    fireEvent.loadedMetadata(second.video);
+    expect(second.video.currentTime).toBe(0);
+    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
+  });
+
   it("素材卡标题与元信息随封面常显，类型页签带计数", async () => {
     useStudio.mockReturnValue(studio());
     render(<MaterialsPage />);

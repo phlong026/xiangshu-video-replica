@@ -22,7 +22,7 @@ import { formatDateTime } from "./ui/vocabulary";
  * 工作台素材库已整体替换为本库的只读视图（产品拍板彻底替换，2026-11-01），
  * 这里是唯一上传口：视频 / 音频 / 图片 / 文档四组白名单格式，标签必填
  * （1-5 个，驱动客户侧的分类筛选），支持格式分组与标签筛选，可复制分享用
- * 直链（30 分钟时效）。kind 由文件类型推导，上传侧不提供手填，避免栏目错位。
+ * 直链（2 小时时效）。kind 由文件类型推导，上传侧不提供手填，避免栏目错位。
  * 上传时服务端自动生成封面（视频抽帧/图片复用原文件）；客户侧下载已下线
  * （2026-12-11），只保留在线预览。
  */
@@ -72,7 +72,7 @@ export function TrainingMaterialsPage({
   const [pendingDelete, setPendingDelete] =
     useState<TrainingMaterialItem | null>(null);
   const [saving, setSaving] = useState(false);
-  // 自动封面直链（30 分钟防盗链）：按当前页批量签发，供运营核对生成结果。
+  // 自动封面直链（短时效防盗链）：按当前页批量签发，供运营核对生成结果。
   const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
 
   const load = useCallback(async () => {

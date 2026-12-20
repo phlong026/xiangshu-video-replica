@@ -3494,12 +3494,12 @@ export interface paths {
     put?: never;
     /**
      * Create Training Material Download Url
-     * @description 签发短时效防盗链直链（30 分钟）；仅保留预览用途。
+     * @description 签发 2 小时防盗链直链；仅保留预览用途。
      *
      *     下载功能已对客户下线（2026-12-11 拍板）：``purpose=download`` 显式拒绝，
      *     旧版桌面端点「下载」会得到明确的业务错误而非静默失败；``download_count``
      *     停止递增，字段保留仅供管理端查看历史。直链为「持有即访问」的公开 URL——
-     *     过期自动失效；界面在媒体 error 时重签一次（方案 §5.2）。签发需登录会话。
+     *     过期自动失效；界面在媒体 error 时重签并从断点续播。签发需登录会话。
      */
     post: operations["create_training_material_download_url_api_training_materials__material_id__download_url_post"];
     delete?: never;

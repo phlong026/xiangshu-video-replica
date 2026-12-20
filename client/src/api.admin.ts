@@ -1858,7 +1858,7 @@ export async function deleteTrainingMaterial(input: {
   );
 }
 
-/** 管理端复制用直链（30 分钟时效）：分享给客户前复制，到期后重取即可。 */
+/** 管理端复制用直链（2 小时时效）：分享给客户前复制，到期后重取即可。 */
 export async function fetchTrainingMaterialDirectLink(
   materialId: string,
 ): Promise<{
@@ -1873,7 +1873,7 @@ export async function fetchTrainingMaterialDirectLink(
   );
 }
 
-/** 管理端批量封面直链（30 分钟时效）：核对上传素材的自动封面生成结果。
+/** 管理端批量封面直链（2 小时时效）：核对上传素材的自动封面生成结果。
  *
  * 只读签发走 GET（CW-027 权限矩阵按读路由核销），无需写契约或 CSRF。
  */
