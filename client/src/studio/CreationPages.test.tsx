@@ -4766,6 +4766,96 @@ describe("视频复刻（模块①）", () => {
     expect(checklist).toHaveTextContent("还需完成 2 项 · 1 项建议");
   });
 
+  // 回归：分镜一致性问题此前只在合成时被服务端拦（409），客户可能已经花钱出了
+  // 首帧——首帧绑的是旧分镜版本，改完分镜还得重出（2026-12-19 生产截图）。
+  it("分镜有待确认事项时，生成前检查列为必完成项并说明先修正再生成", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess({
+      consistencyIssues: [
+        {
+          code: "FACTS_DIRECTION_CONFLICT",
+          shot_id: "s1",
+          message: "背景人物的位移与方向矛盾",
+        },
+      ],
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    await screen.findByText(/背景人物的位移与方向矛盾/);
+    const checklist = screen.getByRole("region", { name: "生成前检查" });
+    const item = within(checklist).getByText("分镜确认").closest("li");
+    expect(item).toHaveClass("is-blocked");
+    expect(checklist).toHaveTextContent(
+      "分镜有 1 项待确认（见分镜表上方的“分镜待确认”清单），请逐项修正并保存。",
+    );
+  });
+
+  it("分镜有待确认事项时不允许付费生成首帧，修正保存后解除", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess({
+      consistencyIssues: [
+        {
+          code: "FACTS_DIRECTION_CONFLICT",
+          shot_id: "s1",
+          message: "背景人物的位移与方向矛盾",
+        },
+      ],
+    });
+    replicaApi.saveShotCards.mockResolvedValue({
+      id: "scv-fixed",
+      payload: {
+        manually_reviewed: true,
+        source_analysis_version_id: "av-1",
+        shots: [shot],
+      },
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    await screen.findByText(/背景人物的位移与方向矛盾/);
+    fireEvent.click(screen.getByText("stub-确认源画面"));
+    const candidate = screen.getByText("stub-确认置换首帧");
+    expect(candidate).toHaveAttribute(
+      "data-blocked",
+      "分镜有 1 项待确认（见分镜表上方的“分镜待确认”清单），请逐项修正并保存。",
+    );
+    fireEvent.change(screen.getByLabelText("s1 动作"), {
+      target: { value: "庭院里的人物向前走" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存为自定义" }));
+    await waitFor(() => expect(candidate).not.toHaveAttribute("data-blocked"));
+  });
+
+  it("分镜有待确认事项时合成控件同样拦住，与服务端编译时的规则一致", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess({
+      consistencyIssues: [
+        {
+          code: "FACTS_DIRECTION_CONFLICT",
+          shot_id: "s1",
+          message: "背景人物的位移与方向矛盾",
+        },
+      ],
+    });
+    useStudio.mockReturnValue(value);
+    const view = render(<ReplicaPage />);
+    await screen.findByText(/背景人物的位移与方向矛盾/);
+
+    value.state.draft = {
+      ...value.state.draft,
+      firstFrameId: "confirmed-frame",
+    };
+    view.rerender(<ReplicaPage />);
+    expect(
+      screen.getByRole("button", { name: "合成最终提示词" }),
+    ).toBeDisabled();
+    const item = within(screen.getByRole("region", { name: "生成前检查" }))
+      .getByText("分镜确认")
+      .closest("li");
+    expect(item).toHaveClass("is-blocked");
+  });
+
   function replicaStudio(_legacyStep?: 1 | 3) {
     const value = studio({ review: false });
     value.state = {
@@ -5198,7 +5288,16 @@ describe("视频复刻（模块①）", () => {
     );
   });
 
-  function mockAnalysisSuccess(options: { existingShotCards?: boolean } = {}) {
+  function mockAnalysisSuccess(
+    options: {
+      existingShotCards?: boolean;
+      consistencyIssues?: Array<{
+        code: string;
+        shot_id?: string;
+        message: string;
+      }>;
+    } = {},
+  ) {
     replicaApi.startVideoAnalysis.mockResolvedValue({
       id: "task-1",
       status: "RUNNING",
@@ -5213,6 +5312,9 @@ describe("视频复刻（模块①）", () => {
         source_analysis_version_id: "av-1",
         duration_seconds: 8,
         shots: [shot],
+        ...(options.consistencyIssues
+          ? { consistency_issues: options.consistencyIssues }
+          : {}),
       },
     });
     replicaApi.getLatestProjectAnalysis.mockResolvedValue({

@@ -3350,6 +3350,18 @@ export function ReplicaPage() {
           ? "分镜有未保存修改，请先点击“保存为自定义”。"
           : "尚无有效分镜版本，请先完成视频拆解。"),
   };
+  // 分镜一致性没解决前不该再花钱：首帧绑的是当前分镜版本，改完分镜得重出；合成时
+  // 服务端本来就会拒绝。清单与首帧面板共用这一句，两处说法一致。
+  const shotIssueReason =
+    shotIssues.length > 0
+      ? `分镜有 ${shotIssues.length} 项待确认（见分镜表上方的“分镜待确认”清单），请逐项修正并保存。`
+      : undefined;
+  const shotIssueCheck: ReplicaPreflightCheck = {
+    id: "shot-issues-resolved",
+    label: "分镜确认",
+    passed: !shotIssueReason,
+    reason: shotIssueReason ?? "分镜没有待确认事项。",
+  };
   const manualOpening = shotTableContext.manually_reviewed === true;
   // 分镜第一镜头的时间窗：选帧面板的推荐与最后一步的开场衔接判定都用它，和服务端
   // 合成时的判断同源（开场容差内还要落在第一镜头里）。分镜没读出时为空，两处退回
@@ -3381,6 +3393,7 @@ export function ReplicaPage() {
     },
     analysisCheck,
     shotSaveCheck,
+    shotIssueCheck,
     {
       id: "workflow-first-frame",
       label: "首帧选择",
@@ -3903,6 +3916,7 @@ export function ReplicaPage() {
               ratio={firstFramePreviewRatio}
               savedOpening={openingBlockedReason ? undefined : savedOpening}
               openingBlockedReason={openingBlockedReason}
+              storyboardBlockedReason={shotIssueReason}
               videoDurationSeconds={referenceVideoDuration || null}
             />
           ) : (
@@ -4034,7 +4048,11 @@ export function ReplicaPage() {
                       firstShotWindow={firstShotWindow}
                       showScriptPreview={false}
                       scriptConfirmed={state.draft.script.confirmed}
-                      upstreamChecks={[analysisCheck, shotSaveCheck]}
+                      upstreamChecks={[
+                        analysisCheck,
+                        shotSaveCheck,
+                        shotIssueCheck,
+                      ]}
                       value={promptText}
                       snapshot={finalSnapshot}
                       onPrepared={(snapshot) => {
@@ -4177,6 +4195,7 @@ function ReplicaFirstFrameSection({
   ratio,
   savedOpening,
   openingBlockedReason,
+  storyboardBlockedReason,
   videoDurationSeconds,
 }: {
   project: Project;
@@ -4190,6 +4209,8 @@ function ReplicaFirstFrameSection({
   onFirstFrameBusyChange: (busy: boolean) => void;
   savedOpening?: { versionId: string; shot: ShotCard };
   openingBlockedReason?: string;
+  /** 分镜还有待确认事项时由页面给出原因；重新拆解进行中让位给拆解提示。 */
+  storyboardBlockedReason?: string;
   /** 首帧素材宽高比，供媒体行推算左栏宽度；未知时为 9:16。 */
   ratio: number;
   videoDurationSeconds: number | null;
@@ -4708,11 +4729,13 @@ function ReplicaFirstFrameSection({
                   generationBlockedReason={
                     analysisBusy
                       ? "视频正在拆解，请完成后再生成首帧。"
-                      : sourceFrameBusy
-                        ? "源画面正在更新，请完成后再生成首帧。"
-                        : isOpening
-                          ? openingBlockedReason
-                          : undefined
+                      : storyboardBlockedReason
+                        ? storyboardBlockedReason
+                        : sourceFrameBusy
+                          ? "源画面正在更新，请完成后再生成首帧。"
+                          : isOpening
+                            ? openingBlockedReason
+                            : undefined
                   }
                   simplified
                   sourceFrameSelectionId={sourceFrameSelection.id}
