@@ -129,20 +129,15 @@ def _batch_status(conn: BusinessConnection, pipeline: BusinessRow) -> str | None
     return str(row["status"])
 
 
-def _batch_missing_for_too_long(row: BusinessRow) -> bool:
-    """批次缺失是否已连续待核对超过宽限期.
-
-    起算点由 defer_generation_review 在进入或更换原因时写入。起算点缺失或
-    读不出来按「刚开始」处理：下一轮会补写，宁可多等一个宽限期也不误判失败。
-    """
-    detail = _stage_detail(row)
-    if detail.get("generationReviewCode") != "GENERATION_BATCH_MISSING":
-        return False
+def _review_age_seconds(value: object) -> float | None:
+    """「批次缺失」待核对的起算点距现在多久；没有起算点、或它读不出来时为 None."""
+    if not isinstance(value, str):
+        return None
     try:
-        since = datetime.fromisoformat(str(detail.get("generationReviewSince")))
-        return (datetime.now(UTC) - since).total_seconds() > GENERATION_BATCH_GRACE_SECONDS
+        return (datetime.now(UTC) - datetime.fromisoformat(value)).total_seconds()
     except (TypeError, ValueError):
-        return False
+        # 读不出来，或没有时区（与带时区的现在相减会抛 TypeError）。
+        return None
 
 
 def observe_generation(
@@ -151,12 +146,24 @@ def observe_generation(
     """生成中和待核对共用收口条件，不能把缺少收据视为已结清。"""
     status = _batch_status(conn, row)
     if status is None:
-        if _batch_missing_for_too_long(row):
-            return _failed(
-                "GENERATION_BATCH_MISSING",
-                f"成片生成记录等待 {GENERATION_BATCH_GRACE_SECONDS // 60} 分钟仍未就绪，"
-                "任务已终止。",
-            )
+        detail = _stage_detail(row)
+        if detail.get("generationReviewCode") == "GENERATION_BATCH_MISSING":
+            age = _review_age_seconds(detail.get("generationReviewSince"))
+            if age is not None and age > GENERATION_BATCH_GRACE_SECONDS:
+                # 失败终态不再带着「待核对」的标记；失败信息由 settle_failure 写入。
+                for key in ("uncertain", "generationReviewCode", "generationReviewSince"):
+                    detail.pop(key, None)
+                _save(conn, lease.id, detail)
+                return _failed(
+                    "GENERATION_BATCH_MISSING",
+                    f"成片生成记录等待 {GENERATION_BATCH_GRACE_SECONDS // 60} 分钟仍未就绪，"
+                    "任务已终止。",
+                )
+            if age is None and "generationReviewSince" in detail:
+                # 起算点读不出来：清掉让下一轮重写。留着它，每轮都会被当成「刚开始」，
+                # 永远等不到头。
+                detail.pop("generationReviewSince")
+                _save(conn, lease.id, detail)
         return StageResult(kind="review", failure_code="GENERATION_BATCH_MISSING")
     if _has_uncertain(conn, row):
         return StageResult(kind="review", failure_code="SUBMISSION_UNCERTAIN")

@@ -676,7 +676,9 @@ def _failure_exit_status(conn: BusinessConnection, pipeline_id: str) -> str:
     """未收口子任务存在 → DRAINING（r4#2）；全收口 → FAILED.
 
     M2 阶段子任务引用列恒空（M3 起回填、M6 接入敞口判定），恒返回 FAILED；
-    函数是 M6 的扩展点，不是装饰。
+    函数是 M6 的扩展点，不是装饰。成片任务按批次引用匹配、不看归属：批次
+    缺失判失败时批次可能还在（归属对不上），里面还有在途任务就先排空——排队
+    任务由 worker 按既有路径取消并释放预占。
     """
     row = cast(
         "BusinessRow | None",
@@ -685,19 +687,23 @@ def _failure_exit_status(conn: BusinessConnection, pipeline_id: str) -> str:
             SELECT EXISTS (
                 SELECT 1 FROM viral_import_tasks i
                     JOIN replica_pipeline_tasks p ON p.import_task_id = i.id
-                    WHERE p.id = %s AND i.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                WHERE p.id = %s AND i.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
             ) OR EXISTS (
                 SELECT 1 FROM analysis_tasks a
                     JOIN replica_pipeline_tasks p ON p.analysis_task_id = a.id
-                    WHERE p.id = %s AND a.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                WHERE p.id = %s AND a.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
             ) OR EXISTS (
                 SELECT 1 FROM first_frame_tasks f
                     JOIN replica_pipeline_tasks p ON p.first_frame_task_id = f.id
-                    WHERE p.id = %s AND f.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                WHERE p.id = %s AND f.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+            ) OR EXISTS (
+                SELECT 1 FROM generation_tasks g
+                    JOIN replica_pipeline_tasks p ON p.batch_id = g.batch_id
+                WHERE p.id = %s AND g.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
             ) AS has_open_subtasks
             FROM replica_pipeline_tasks WHERE id = %s
             """,
-            (pipeline_id, pipeline_id, pipeline_id, pipeline_id),
+            (pipeline_id, pipeline_id, pipeline_id, pipeline_id, pipeline_id),
         ).fetchone(),
     )
     if row is not None and bool(row["has_open_subtasks"]):
