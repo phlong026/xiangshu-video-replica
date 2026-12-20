@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ReplicaPipelineListPage } from "../api";
 import { sampleFactsShot } from "../test/shotFacts";
 import { ViralDetailPage } from "./ContentPages";
 import { studioVideoFromViral } from "./live";
@@ -28,6 +29,13 @@ const replicaApi = vi.hoisted(() => ({
   createViralImportTask: vi.fn(),
   getLatestViralScriptFromAudioTask: vi.fn(async () => null),
   findActiveReplicaPipeline: vi.fn(async () => ({ pipelineId: null })),
+  listReplicaPipelines: vi.fn(
+    async (): Promise<ReplicaPipelineListPage> => ({
+      items: [],
+      nextCursor: null,
+      total: 0,
+    }),
+  ),
   getReplicaPreflight: vi.fn(async () => ({
     analysisCredits: 8,
     firstFrameCredits: 12,
@@ -97,20 +105,24 @@ vi.mock("./live", async (importOriginal) => ({
 vi.mock("../CharacterSelection", () => ({
   CharacterSelection: (props: {
     onVersionChange?: (s: unknown) => void;
+    preferredVersionId?: string;
     readOnly?: boolean;
   }) => (
-    <button
-      data-read-only={String(Boolean(props.readOnly))}
-      type="button"
-      onClick={() =>
-        props.onVersionChange?.({
-          character_version_id: "cv-1",
-          character_snapshot: { identity: { id: "ident-1" } },
-        })
-      }
-    >
-      stub-选择人物
-    </button>
+    <>
+      <button
+        data-preferred={props.preferredVersionId}
+        data-read-only={String(Boolean(props.readOnly))}
+        type="button"
+        onClick={() =>
+          props.onVersionChange?.({
+            character_version_id: "cv-1",
+            character_snapshot: { identity: { id: "ident-1" } },
+          })
+        }
+      >
+        stub-选择人物
+      </button>
+    </>
   ),
 }));
 vi.mock("../SourceFrameSelection", () => ({
@@ -4669,6 +4681,7 @@ describe("视频复刻（模块①）", () => {
   beforeEach(() => {
     useStudio.mockReset();
     replicaApi.getProject.mockReset().mockResolvedValue(null);
+    replicaApi.listReplicaPipelines.mockReset();
     replicaApi.startVideoAnalysis.mockClear();
     replicaApi.getAnalysisTask.mockReset();
     replicaApi.cancelAnalysisTask.mockReset();
@@ -4854,6 +4867,87 @@ describe("视频复刻（模块①）", () => {
       .getByText("分镜确认")
       .closest("li");
     expect(item).toHaveClass("is-blocked");
+  });
+
+  // 一键复刻在拆解阶段失败时还没把角色写到项目上：转手动要拿这个项目最近一条
+  // 一键记录冻结的角色来沿用，以库为准——刷新或隔天从项目列表进来都一样。
+  it("项目有一键记录时，把它冻结的角色交给人物选择沿用", async () => {
+    const value = replicaStudio();
+    replicaApi.listReplicaPipelines.mockResolvedValue({
+      items: [
+        {
+          id: "pipe-1",
+          projectId: "project-1",
+          characterVersionId: "cv-one-click",
+          platform: "douyin",
+          videoId: null,
+          title: "一键复刻",
+          sourceTitle: "参考视频",
+          status: "FAILED",
+          stage: "analysis",
+          createdAt: "2026-12-19T00:00:00Z",
+          updatedAt: "2026-12-19T00:00:00Z",
+          progress: { step: 1, total: 4, label: "视频拆解" },
+        },
+      ],
+      nextCursor: null,
+      total: 1,
+    });
+    mockAnalysisSuccess();
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    const pick = await screen.findByRole("button", { name: "stub-选择人物" });
+    expect(replicaApi.listReplicaPipelines).toHaveBeenCalledWith({
+      limit: 1,
+      projectId: "project-1",
+    });
+    await waitFor(() =>
+      expect(pick).toHaveAttribute("data-preferred", "cv-one-click"),
+    );
+  });
+
+  it("项目没有一键记录时，人物选择不带沿用版本", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess();
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    const pick = await screen.findByRole("button", { name: "stub-选择人物" });
+    // 人物面板不等这次查询：先断言它已经挂上，再等查询落地。
+    await act(async () => {
+      await replicaApi.listReplicaPipelines.mock.results[0]?.value;
+    });
+    expect(pick).not.toHaveAttribute("data-preferred");
+  });
+
+  it("查询一键记录失败时，人物选择照常挂上且不带沿用版本", async () => {
+    const value = replicaStudio();
+    replicaApi.listReplicaPipelines.mockRejectedValue(
+      new Error("复刻任务列表暂不可用"),
+    );
+    mockAnalysisSuccess();
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    const pick = await screen.findByRole("button", { name: "stub-选择人物" });
+    await act(async () => {
+      await expect(
+        replicaApi.listReplicaPipelines.mock.results[0]?.value,
+      ).rejects.toThrow();
+    });
+    expect(pick).not.toHaveAttribute("data-preferred");
+  });
+
+  // 审核演示工作台（/review/v1.4）只展示静态样例，不为样例项目号查真实的一键记录。
+  it("审核演示模式不查一键记录", () => {
+    const value = replicaStudio();
+    value.review = true;
+    mockAnalysisSuccess();
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    expect(replicaApi.listReplicaPipelines).not.toHaveBeenCalled();
   });
 
   function replicaStudio(_legacyStep?: 1 | 3) {

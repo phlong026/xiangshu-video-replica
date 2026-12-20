@@ -490,6 +490,9 @@ def _pipeline_summary(
         "projectId": (
             None if row["authorized_project_id"] is None else str(row["authorized_project_id"])
         ),
+        # 受理时冻结的角色版本。一键要到首帧阶段才把它写到项目上，在拆解阶段失败的
+        # 管线从没写过；任务详情靠这个字段让手动页沿用同一个角色。
+        "characterVersionId": str(row["character_version_id"]),
         "platform": str(row["platform"]),
         "videoId": (
             None
@@ -1019,11 +1022,21 @@ def list_replica_pipelines(
     actor: ShortAuthUser,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     cursor: str | None = None,
+    project_id: Annotated[str | None, Query(max_length=200)] = None,
 ) -> dict[str, object]:
-    """账号级复刻任务列表：从受理到交付始终只有一条主记录。"""
+    """账号级复刻任务列表：从受理到交付始终只有一条主记录。
 
-    clauses = ["p.owner_user_id = %s"]
-    parameters: list[object] = [actor.id]
+    ``project_id`` 供复刻页按项目取最近的一键记录：拆解阶段失败的管线还没把角色
+    写到项目上，手动页靠这条记录沿用它的角色版本。
+    """
+
+    scope_clauses = ["p.owner_user_id = %s"]
+    scope_parameters: list[object] = [actor.id]
+    if project_id:
+        scope_clauses.append("p.project_id = %s")
+        scope_parameters.append(project_id)
+    clauses = list(scope_clauses)
+    parameters = list(scope_parameters)
     if cursor:
         cursor_created_at, cursor_id = _decode_pipeline_cursor(cursor)
         clauses.append("(p.created_at, p.id) < (%s::timestamptz, %s)")
@@ -1034,8 +1047,9 @@ def list_replica_pipelines(
         (*parameters, limit + 1),
     ).fetchall()
     total_row = conn.execute(
-        "SELECT COUNT(*) AS total FROM replica_pipeline_tasks WHERE owner_user_id = %s",
-        (actor.id,),
+        "SELECT COUNT(*) AS total FROM replica_pipeline_tasks p WHERE "
+        + " AND ".join(scope_clauses),
+        scope_parameters,
     ).fetchone()
     page = rows[:limit]
     next_cursor = None

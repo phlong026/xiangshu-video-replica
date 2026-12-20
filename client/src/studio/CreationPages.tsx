@@ -34,6 +34,7 @@ import {
   getScriptRewriteTask,
   type H3Mode,
   type IndependentCapabilities,
+  listReplicaPipelines,
   listUserSavedPrompts,
   type Project,
   type ProjectMainCharacter,
@@ -4279,6 +4280,37 @@ function ReplicaFirstFrameSection({
   const projectId = project.id;
   const referenceAssetId =
     project.reference_asset_id ?? state.draft.sourceAssetId ?? null;
+  // 这个项目最近一条一键记录在受理时冻结的角色版本。一键要到首帧阶段才把角色写
+  // 到项目上，在拆解阶段失败的管线从没写过；手动页拿它沿用，以库为准——刷新或
+  // 隔天从项目列表再进来都一样。查不到或查询失败就当没有，客户照常手选。人物
+  // 面板不等这次查询：先照常恢复项目上的角色，查到沿用版本后再认。审核演示工作台
+  // 只展示静态样例，不为样例项目号发这次请求。
+  const [characterLookup, setCharacterLookup] = useState<{
+    projectId: string;
+    characterVersionId?: string;
+  } | null>(null);
+  useEffect(() => {
+    if (review) return;
+    let active = true;
+    listReplicaPipelines({ limit: 1, projectId })
+      .then((page) => {
+        if (!active) {
+          return;
+        }
+        setCharacterLookup({
+          projectId,
+          characterVersionId: page.items[0]?.characterVersionId,
+        });
+      })
+      .catch(() => {
+        if (active) {
+          setCharacterLookup({ projectId });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectId, review]);
   const previousAnalysisRef = useRef({ projectId, analysisVersionId });
   // 在浏览器绘制新分镜前撤销旧确认，避免短暂展示上一版的就绪状态。
   useLayoutEffect(() => {
@@ -4701,6 +4733,11 @@ function ReplicaFirstFrameSection({
               <CharacterSelection
                 banded
                 onVersionChange={handleCharacterChange}
+                preferredVersionId={
+                  characterLookup?.projectId === projectId
+                    ? characterLookup.characterVersionId
+                    : undefined
+                }
                 projectId={projectId}
                 readOnly={readOnly}
                 sceneOnly
