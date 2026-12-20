@@ -462,17 +462,27 @@ class _BudgetTracker:
     budget: VideoCallBudget
     calls_used: int = 0
 
+    def _main_deadline(self) -> float:
+        """主流程的截止线：预留了源片复核时，扣掉复核一次调用与交接时间。"""
+        deadline = self.budget.attempt_deadline
+        if self.budget.source_review_timeout_seconds > 0:
+            deadline -= self.budget.source_review_timeout_seconds + SOURCE_REVIEW_HANDOFF_SECONDS
+        return deadline
+
+    def fits(self, seconds: float) -> bool:
+        """主流程从现在起 ``seconds`` 秒内能否结束。"""
+        return time.monotonic() + seconds <= self._main_deadline()
+
     def can_start(self, timeout_seconds: object, *, source_review: bool = False) -> bool:
         reserved = self.budget.source_review_timeout_seconds > 0 and not source_review
         call_limit = self.budget.max_provider_calls - int(reserved)
-        deadline = self.budget.attempt_deadline
-        if reserved:
-            deadline -= self.budget.source_review_timeout_seconds + SOURCE_REVIEW_HANDOFF_SECONDS
         if self.calls_used >= call_limit:
             return False
         if not isinstance(timeout_seconds, int | float):
             return True
-        return time.monotonic() + timeout_seconds <= deadline
+        if reserved:
+            return self.fits(timeout_seconds)
+        return time.monotonic() + timeout_seconds <= self.budget.attempt_deadline
 
 
 def _is_auto_retryable(failure: AnalysisProviderFailed) -> bool:
@@ -1083,7 +1093,8 @@ class ApilioGemini:
         传入 ``tracker``（仅视频入口）时额外获得：每次发起新请求前的截止
         时间校验（剩余租约不足一次完整调用就停）、全局物理请求次数上限、
         同模型有界重试（白名单类别见 ``_is_auto_retryable``）。执行顺序固定
-        为「同模型重试 → 换备选模型」；不传 tracker 时行为与历史完全一致。
+        为「同模型重试 → 换备选模型」，但重试挤不掉备选模型的一次完整调用；
+        不传 tracker 时行为与历史完全一致。
         """
         models = (self.model, *self.fallback_models)
         last_failure: AnalysisProviderFailed | None = None
@@ -1142,6 +1153,22 @@ class ApilioGemini:
                     ):
                         backoffs = tracker.budget.retry_backoff_seconds
                         delay = backoffs[min(model_calls - 1, len(backoffs) - 1)]
+                        # 5xx 来得慢时（每次拖到快超时才报错），同模型重试会把剩余
+                        # 时间吃到不够备选模型发一次完整调用，换道判定成立也发不出
+                        # 请求。重试前先留出「换道等待 + 备选一次完整调用」；留不出
+                        # 且备选此刻接得上，就放弃这次重试直接换道。这次失败本来
+                        # 就换不了道（如空结果）、或备选也接不上时，保留重试。
+                        timeout = getattr(self.transport, "timeout_seconds", 0)
+                        if not isinstance(timeout, int | float):
+                            timeout = 0
+                        one_call = FAILOVER_RETRY_WAIT_SECONDS + timeout
+                        backup_ready = (
+                            index + 1 < len(models)
+                            and _should_switch_video_model(exc, model=model)
+                            and tracker.fits(one_call)
+                        )
+                        if backup_ready and not tracker.fits(delay + one_call + timeout):
+                            break
                         logger.warning(
                             "%s 视频拆解模型 %s 第 %s 次请求失败（phase=%s status=%s reason=%s），"
                             "%s 秒后同模型重试",

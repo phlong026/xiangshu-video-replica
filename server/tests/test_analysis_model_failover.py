@@ -25,6 +25,7 @@ from app.analysis import (
     HTTP_FAILURE_PHASE,
     NETWORK_FAILURE_PHASE,
     REQUEST_FAILURE_PHASE,
+    RESPONSE_FAILURE_PHASE,
     SOURCE_REVIEW_HANDOFF_SECONDS,
     AnalysisProviderFailed,
     ApilioGemini,
@@ -416,6 +417,136 @@ def test_budget_exhausted_after_timeout_does_not_claim_backup_was_tried() -> Non
 
     assert transport.requested_models == [PRIMARY]
     assert caught.value.failover_note is None
+
+
+class _SlowModelTransport:
+    """按模型各排一份脚本的传输：每次调用把单调时钟往前拨一个超时周期，模拟慢响应。"""
+
+    timeout_seconds = 240.0
+
+    def __init__(self, scripts: dict[str, list[bytes | Exception]], clock: list[float]) -> None:
+        self._scripts = {model: list(items) for model, items in scripts.items()}
+        self._clock = clock
+        self.requested_models: list[str] = []
+
+    def post(
+        self, url: str, *, headers: Mapping[str, str], body: bytes
+    ) -> tuple[bytes, Mapping[str, str]]:
+        payload = json.loads(body.decode("utf-8"))
+        model = str(payload["model"])
+        self.requested_models.append(model)
+        self._clock[0] += self.timeout_seconds
+        outcome = self._scripts[model].pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome, {}
+
+
+def _budgeted(transport: Any, budget: VideoCallBudget) -> ApilioGemini:
+    return ApilioGemini(
+        api_key="k",
+        model=PRIMARY,
+        fallback_models=(BACKUP,),
+        transport=transport,
+        failover_pause=lambda _seconds: None,
+        video_call_budget=budget,
+    )
+
+
+def test_budgeted_slow_server_error_switches_before_retries_starve_backup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """主模型 5xx 来得慢（每次拖到快超时才报错）：同模型重试会吃光剩余时间，
+    换道判定成立也发不出请求（2026-12-20 评审）。拿主拆解链路的真实预算。"""
+    clock = [time.monotonic()]
+    monkeypatch.setattr("app.analysis.time.monotonic", lambda: clock[0])
+    transport = _SlowModelTransport(
+        {PRIMARY: [_server_error(), _server_error()], BACKUP: [_success_body()]}, clock
+    )
+    provider = _budgeted(transport, analysis_routes.analysis_call_budget())
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
+
+
+def test_budgeted_fast_server_error_still_retries_same_model_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5xx 来得快时顺序不变：预算够「重试 + 备选一次完整调用」，仍先同模型重试。"""
+    clock = [1000.0]
+    monkeypatch.setattr("app.analysis.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("app.analysis.FAILOVER_RETRY_WAIT_SECONDS", 0.0)
+    transport = _ScriptedTransport(
+        [_server_error(), _server_error(), _server_error(), _success_body()]
+    )
+    transport.timeout_seconds = 240.0
+    provider = _budgeted(
+        transport, VideoCallBudget(attempt_deadline=1600.0, retry_backoff_seconds=(0.0, 0.0))
+    )
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
+
+
+def test_budgeted_retry_is_kept_when_backup_cannot_start_either(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """备选模型此刻也接不上时，不为它放弃重试——那一次重试仍可能成功。"""
+    clock = [time.monotonic()]
+    monkeypatch.setattr("app.analysis.time.monotonic", lambda: clock[0])
+    # 换道等待拉长到备选模型一次完整调用都放不下。
+    monkeypatch.setattr("app.analysis.FAILOVER_RETRY_WAIT_SECONDS", 600.0)
+    transport = _SlowModelTransport(
+        {PRIMARY: [_server_error(), _success_body()], BACKUP: [_success_body()]}, clock
+    )
+    provider = _budgeted(transport, analysis_routes.analysis_call_budget())
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY]
+    assert response.raw["model"] == PRIMARY
+
+
+def _empty_completion() -> AnalysisProviderFailed:
+    return AnalysisProviderFailed(
+        "视频拆解服务返回了空结果；请重试或更换参考视频。",
+        retryable=True,
+        upstream_diagnostic={
+            "http_status": None,
+            "failure_phase": RESPONSE_FAILURE_PHASE,
+            "reason": "empty_completion",
+        },
+    )
+
+
+def test_budgeted_slow_empty_completion_keeps_its_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """空结果只允许同模型重试、不允许换道：重试是唯一的补救，不能为了让位给
+    备选模型而放弃。"""
+    clock = [time.monotonic()]
+    monkeypatch.setattr("app.analysis.time.monotonic", lambda: clock[0])
+    transport = _SlowModelTransport(
+        {PRIMARY: [_empty_completion(), _success_body()], BACKUP: [_success_body()]}, clock
+    )
+    provider = _budgeted(transport, analysis_routes.analysis_call_budget())
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY]
+    assert response.raw["model"] == PRIMARY
 
 
 def test_production_budget_leaves_room_for_a_timeout_then_the_backup() -> None:
