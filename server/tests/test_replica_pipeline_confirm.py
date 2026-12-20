@@ -716,6 +716,33 @@ def test_worker_sweep_upgrades_legacy_pending_uncertain_task(
     assert again.get("upgraded") == 0
 
 
+def test_worker_sweep_upgrade_failure_does_not_stall_other_steps(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """升级步骤抛异常不能连带停摆过期扫描与挂起恢复：保存点隔离，失败只记日志。"""
+    from app import generation as generation_module
+    from app import generation_worker as worker_module
+
+    _enable_pipeline(biz)
+    suspended_id = _seed_pipeline(biz, status=rp.STATUS_ENQUEUED, slot="iso-suspended")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET suspended_at = now() WHERE id = %s", (suspended_id,)
+    )
+    legacy_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="iso-legacy")
+    _seed_batch_with_tasks(biz, legacy_id, task_statuses=[("PENDING", None)])
+    biz.execute("UPDATE generation_tasks SET error_code = 'SUBMISSION_UNCERTAIN' WHERE id = 'gt-0'")
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("refresh failed")
+
+    monkeypatch.setattr(generation_module, "_refresh_batch_status_in_transaction", boom)
+    worker_module._last_replica_pipeline_sweep_at = 0.0
+    result = worker_module.sweep_replica_pipelines(storage=None, conn=biz)  # type: ignore[arg-type]
+    assert result["upgraded"] == 0 and result["resumed"] == 1
+    row = biz.execute("SELECT status FROM generation_tasks WHERE id = 'gt-0'").fetchone()
+    assert row is not None and row["status"] == "PENDING"
+
+
 def test_generation_history_only_counts_own_project_and_subaccount(biz: BusinessConnection) -> None:
     _seed_user(biz, "billing-parent")
     pipeline_id = _seed_pipeline(
