@@ -180,21 +180,40 @@ def test_budget_exhausted_before_backup_request_does_not_claim_backup_was_tried(
     """预算在备选模型发出请求前耗尽时，失败备注不得谎称已尝试备选模型。
 
     对外文案「已自动依次尝试模型 A、B，均未成功」是客户判断「换过模型吗」的
-    唯一依据；12-18 的失败卡片据此误导了排障与客户。
+    唯一依据；12-18 的失败卡片据此误导了排障与客户。同模型重试挤不掉备选模型
+    的调用机会，所以要造「预算连备选的一次都放不下」，主流程只能剩一次调用。
     """
     provider, transport = _budgeted_provider(
         [_rate_limited(), _rate_limited(), _rate_limited()],
         budget=VideoCallBudget(
-            attempt_deadline=float("inf"), max_provider_calls=4, source_review_timeout_seconds=120
+            attempt_deadline=float("inf"), max_provider_calls=2, source_review_timeout_seconds=120
         ),
     )
 
     with pytest.raises(AnalysisProviderFailed) as caught:
         provider.analyze(video_uri="https://example.com/reference.mp4", duration_seconds=15.0)
 
-    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY]
+    assert transport.requested_models == [PRIMARY]
     assert BACKUP not in str(caught.value)
     assert caught.value.failover_note is None
+
+
+def test_budgeted_retry_leaves_the_last_call_to_the_backup_when_count_is_short() -> None:
+    """主流程只剩 3 次调用时：主模型重试一次后就把最后机会让给备选模型，不再自己
+    用光（12-18 的事故形态：主模型持续限流，备选一次都没发出）。"""
+    provider, transport = _budgeted_provider(
+        [_rate_limited(), _rate_limited(), _success_body()],
+        budget=VideoCallBudget(
+            attempt_deadline=float("inf"), max_provider_calls=4, source_review_timeout_seconds=120
+        ),
+    )
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
 
 
 def test_rate_limited_primary_falls_over_to_the_backup_model() -> None:
@@ -547,6 +566,35 @@ def test_budgeted_slow_empty_completion_keeps_its_retries(
 
     assert transport.requested_models == [PRIMARY, PRIMARY]
     assert response.raw["model"] == PRIMARY
+
+
+@pytest.mark.parametrize("mode", ["prompt", "storyboard"])
+def test_long_video_lanes_keep_same_model_retries_for_fast_failures(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """长视频两条车道（超时近 15 分钟、预算 1380 秒）按设计只有快速失败才在同模型上
+    重试；「给备选留一次完整调用」按本次失败的实际耗时估，不能把这类重试挤掉。"""
+    from unittest.mock import Mock
+
+    from app import replica_prompt
+
+    monkeypatch.setenv(replica_prompt.REPLICA_PROMPT_TIMEOUT_ENV, "99999")
+    monkeypatch.setattr(
+        replica_prompt, "get_video_analysis_provider", lambda conn, **kwargs: kwargs
+    )
+    built = replica_prompt.build_long_video_provider(Mock(), mode=mode)
+    transport = _ScriptedTransport(
+        [_rate_limited(), _rate_limited(), _rate_limited(), _success_body()]
+    )
+    transport.timeout_seconds = built["transport"].timeout_seconds
+    provider = _budgeted(transport, cast(VideoCallBudget, built["video_call_budget"]))
+
+    response = provider.analyze(
+        video_uri="https://example.com/reference.mp4", duration_seconds=15.0
+    )
+
+    assert transport.requested_models == [PRIMARY, PRIMARY, PRIMARY, BACKUP]
+    assert response.raw["model"] == BACKUP
 
 
 def test_production_budget_leaves_room_for_a_timeout_then_the_backup() -> None:

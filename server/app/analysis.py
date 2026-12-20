@@ -1140,6 +1140,7 @@ class ApilioGemini:
                 if tracker is not None:
                     tracker.calls_used += 1
                 model_calls += 1
+                call_started = time.monotonic()
                 try:
                     # 每条调用日志记下本次实际使用的模型（命中备选时与主模型不同）。
                     with external_call_model(model):
@@ -1155,19 +1156,44 @@ class ApilioGemini:
                         delay = backoffs[min(model_calls - 1, len(backoffs) - 1)]
                         # 5xx 来得慢时（每次拖到快超时才报错），同模型重试会把剩余
                         # 时间吃到不够备选模型发一次完整调用，换道判定成立也发不出
-                        # 请求。重试前先留出「换道等待 + 备选一次完整调用」；留不出
-                        # 且备选此刻接得上，就放弃这次重试直接换道。这次失败本来
-                        # 就换不了道（如空结果）、或备选也接不上时，保留重试。
+                        # 请求。重试前先留出「换道等待 + 备选一次完整调用」的时间和
+                        # 调用次数；留不出、且备选此刻接得上，就放弃这次重试直接
+                        # 换道。重试的耗时按这次失败的实际耗时估：快速失败照旧重试
+                        # （长视频车道只有快速失败才重试得起来），拖到快超时的失败
+                        # 才让位。这次失败本来就换不了道（如空结果）、或备选也接
+                        # 不上时，保留重试——那一次仍可能成功。
+                        elapsed = time.monotonic() - call_started
                         timeout = getattr(self.transport, "timeout_seconds", 0)
                         if not isinstance(timeout, int | float):
                             timeout = 0
                         one_call = FAILOVER_RETRY_WAIT_SECONDS + timeout
+                        # 主流程的调用次数上限：源片复核占去一次。
+                        call_limit = tracker.budget.max_provider_calls - int(
+                            tracker.budget.source_review_timeout_seconds > 0
+                        )
                         backup_ready = (
                             index + 1 < len(models)
                             and _should_switch_video_model(exc, model=model)
                             and tracker.fits(one_call)
+                            and tracker.calls_used < call_limit
                         )
-                        if backup_ready and not tracker.fits(delay + one_call + timeout):
+                        retry_starves_backup = (
+                            not tracker.fits(delay + elapsed + one_call)
+                            or tracker.calls_used + 1 >= call_limit
+                        )
+                        if backup_ready and retry_starves_backup:
+                            logger.warning(
+                                "%s 视频拆解模型 %s 第 %s 次请求失败"
+                                "（phase=%s status=%s reason=%s），"
+                                "本次耗时 %s 秒，剩余预算不够再重试一次并换道，直接切换备选模型",
+                                analysis_log_ref(),
+                                model,
+                                model_calls,
+                                exc.failure_phase,
+                                exc.http_status if exc.http_status is not None else "-",
+                                (exc.upstream_diagnostic or {}).get("reason") or "-",
+                                round(elapsed, 1),
+                            )
                             break
                         logger.warning(
                             "%s 视频拆解模型 %s 第 %s 次请求失败（phase=%s status=%s reason=%s），"
