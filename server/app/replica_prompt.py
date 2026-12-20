@@ -69,8 +69,10 @@ REPLICA_PROMPT_TASK_LEASE_MINUTES = 25
 REPLICA_PROMPT_TIMEOUT_ENV = "VIDEO_REPLICA_REPLICA_PROMPT_TIMEOUT_SECONDS"
 DEFAULT_PROVIDER_TIMEOUT_SECONDS = 900.0
 # 调用预算 = 租约 − 落库缓冲（方案 T6）：满额超时后剩余预算不足以发起第二次
-# 调用，长任务因此天然是「单次调用」；只有快速失败（限流/连接类）才会在预算
-# 内获得同模型重试。env 超时上限同口径收口。
+# 调用，长任务因此天然是「单次调用」；只有快速失败（限流与快速 5xx）才会在预算
+# 内获得同模型重试，门槛随车道的预算与超时变化——重试预计挤掉备选模型的一次
+# 完整调用时提前让位（见 analysis._complete）。连接失败与超时不在同模型上重发。
+# env 超时上限同口径收口。
 REPLICA_PROMPT_CALL_BUDGET_SECONDS = REPLICA_PROMPT_TASK_LEASE_MINUTES * 60 - 120
 # 为配置读取与请求准备预留时间；超时不能恰好占满调用预算。
 REPLICA_PROMPT_PREPARATION_RESERVE_SECONDS = 120.0

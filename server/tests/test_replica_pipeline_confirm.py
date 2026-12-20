@@ -818,6 +818,29 @@ def test_missing_batch_with_open_tasks_drains_before_failing(
     assert row["stage_detail"]["failureCode"] == "GENERATION_BATCH_MISSING"
 
 
+def test_empty_batch_is_treated_as_missing_and_fails_after_grace(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """批次在但没有任务：编排按任务表找批次，看不到它，等同批次缺失——先待核对，
+    超过宽限期直接落失败（没有在途任务，不经过收尾态）。"""
+    from app.replica_pipeline_stages import drive_pipeline_once
+
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_GENERATING, slot="empty-batch")
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[])
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "waiting"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW
+    assert row["stage_detail"]["generationReviewCode"] == "GENERATION_BATCH_MISSING"
+    _backdate_generation_review(
+        biz, pipeline_id, generation.GENERATION_BATCH_GRACE_SECONDS // 60 + 1
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert lease is not None and drive_pipeline_once(biz, lease) == "failed"
+    assert _row(biz, pipeline_id)["status"] == rp.STATUS_FAILED
+
+
 def test_generation_history_only_counts_own_project_and_subaccount(biz: BusinessConnection) -> None:
     _seed_user(biz, "billing-parent")
     pipeline_id = _seed_pipeline(
