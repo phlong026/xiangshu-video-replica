@@ -12,7 +12,10 @@ import {
   adminResolveViralLink,
   clearAdminActivationSession,
   createActivationCodeBatch,
+  createTrainingMaterial,
+  createTrainingMaterialFolder,
   deleteAdminSession,
+  deleteTrainingMaterialFolder,
   deliverActivationCode,
   downloadActivationCodeExport,
   estimateViralOperation,
@@ -37,7 +40,8 @@ import {
   suspendActivationCode,
   unbindDevice,
   updateCustomerUnitPrice,
-  uploadTrainingMaterial,
+  updateTrainingMaterial,
+  updateTrainingMaterialFolder,
 } from "./api.admin";
 
 function jsonResponse(payload: unknown, status = 200) {
@@ -52,246 +56,168 @@ function jsonResponse(payload: unknown, status = 200) {
 // `token:` followed by a quoted literal) stays quiet — the T29 precedent.
 const CSRF_TOKEN_TEXT = "csrf-token-1";
 
-it("培训上传携带跨域管理员会话和完整写契约", async () => {
-  setAdminCsrfToken(CSRF_TOKEN_TEXT);
-  const request = {
-    withCredentials: false,
-    timeout: 0,
-    status: 201,
-    responseText: JSON.stringify({ id: "training-1" }),
-    upload: { onprogress: null },
-    onload: null as (() => void) | null,
-    open: vi.fn(),
-    setRequestHeader: vi.fn(),
-    send: vi.fn((_form: FormData) => request.onload?.()),
+function writeRequest(fetchMock: ReturnType<typeof vi.fn>, index = 0) {
+  const [address, init] = fetchMock.mock.calls[index] as [string, RequestInit];
+  return {
+    address: String(address),
+    init,
+    body: JSON.parse(String(init.body)),
   };
-  vi.stubGlobal(
-    "XMLHttpRequest",
-    // biome-ignore lint/complexity/useArrowFunction: XMLHttpRequest 替身必须可构造。
-    vi.fn(function () {
-      return request;
-    }),
-  );
+}
+
+it("新增培训素材走 JSON 写契约，不上传文件", async () => {
+  setAdminCsrfToken(CSRF_TOKEN_TEXT);
+  const fetchMock = vi
+    .fn()
+    .mockImplementation(() => jsonResponse({ id: "tm-link-1" }));
+  vi.stubGlobal("fetch", fetchMock);
   try {
     await expect(
-      uploadTrainingMaterial({
-        file: new File(["test"], "培训.pdf", { type: "application/pdf" }),
-        title: "培训",
-        description: "",
+      createTrainingMaterial({
+        title: "外链课程",
+        description: "说明",
         tags: ["入门"],
-        sortOrder: 0,
+        externalUrl: "https://example.com/course",
+        folderId: "folder-1",
+        sortOrder: 3,
         visible: true,
-        reason: "添加培训资料",
-        idempotencyKey: "training-upload-key",
+        reason: "录入外链素材",
+        idempotencyKey: "tm-create-key",
       }),
-    ).resolves.toEqual({ id: "training-1" });
-    expect(request.withCredentials).toBe(true);
-    expect(request.setRequestHeader).toHaveBeenCalledWith(
-      "X-Admin-CSRF",
-      CSRF_TOKEN_TEXT,
+    ).resolves.toEqual({ id: "tm-link-1" });
+    const { address, init, body } = writeRequest(fetchMock);
+    expect(new URL(address, "http://localhost").pathname).toBe(
+      "/api/control/training-materials",
     );
-    expect(request.setRequestHeader).toHaveBeenCalledWith(
-      "Idempotency-Key",
-      "training-upload-key",
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("X-Admin-CSRF")).toBe(CSRF_TOKEN_TEXT);
+    expect(new Headers(init.headers).get("Idempotency-Key")).toBe(
+      "tm-create-key",
     );
-    const form = request.send.mock.calls[0][0];
-    expect(form.get("confirm")).toBe("true");
-    expect(form.get("tags")).toBe('["入门"]');
-  } finally {
-    vi.unstubAllGlobals();
-    setAdminCsrfToken("");
-  }
-});
-
-it("2 GiB 培训素材使用大文件动态超时并持续上报进度", async () => {
-  setAdminCsrfToken(CSRF_TOKEN_TEXT);
-  const onProgress = vi.fn();
-  const request = {
-    withCredentials: false,
-    timeout: 0,
-    status: 201,
-    responseText: JSON.stringify({ id: "training-large" }),
-    upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
-    onload: null as (() => void) | null,
-    open: vi.fn(),
-    setRequestHeader: vi.fn(),
-    send: vi.fn((_form: FormData) => {
-      request.upload.onprogress?.({
-        lengthComputable: true,
-        loaded: 1024,
-        total: 2048,
-      } as ProgressEvent);
-      request.onload?.();
-    }),
-  };
-  vi.stubGlobal(
-    "XMLHttpRequest",
-    // biome-ignore lint/complexity/useArrowFunction: XMLHttpRequest 替身必须可构造。
-    vi.fn(function () {
-      return request;
-    }),
-  );
-  const file = new File(["x"], "培训.mp4", { type: "video/mp4" });
-  Object.defineProperty(file, "size", { value: 2 * 1024 * 1024 * 1024 });
-  try {
-    await uploadTrainingMaterial({
-      file,
-      title: "培训",
-      description: "",
+    expect(body).toMatchObject({
+      title: "外链课程",
+      description: "说明",
       tags: ["入门"],
-      sortOrder: 0,
+      external_url: "https://example.com/course",
+      folder_id: "folder-1",
+      sort_order: 3,
       visible: true,
-      reason: "添加大文件培训资料",
-      idempotencyKey: "training-large-upload-key",
-      onProgress,
+      confirm: true,
+      reason: "录入外链素材",
     });
-    expect(request.timeout).toBe(8_792_000);
-    expect(onProgress).toHaveBeenCalledWith(50);
   } finally {
     vi.unstubAllGlobals();
     setAdminCsrfToken("");
   }
 });
 
-it("培训上传只在开始和实际字节进展达到节流窗口时刷新管理会话", async () => {
-  vi.useFakeTimers();
+it("编辑培训素材仅在显式传入时清空网址或移出文件夹", async () => {
   setAdminCsrfToken(CSRF_TOKEN_TEXT);
-  const fetchMock = vi.fn().mockResolvedValue({
-    ok: true,
-    status: 200,
-    json: async () => ({}),
-  });
+  const fetchMock = vi
+    .fn()
+    .mockImplementation(() => jsonResponse({ id: "tm-1" }));
   vi.stubGlobal("fetch", fetchMock);
-  const request = {
-    withCredentials: false,
-    timeout: 0,
-    status: 201,
-    responseText: JSON.stringify({ id: "training-active" }),
-    upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
-    onload: null as (() => void) | null,
-    open: vi.fn(),
-    setRequestHeader: vi.fn(),
-    send: vi.fn(),
-  };
-  vi.stubGlobal(
-    "XMLHttpRequest",
-    // biome-ignore lint/complexity/useArrowFunction: XMLHttpRequest 替身必须可构造。
-    vi.fn(function () {
-      return request;
-    }),
-  );
   try {
-    const pending = uploadTrainingMaterial({
-      file: new File(["test"], "培训.pdf", { type: "application/pdf" }),
-      title: "培训",
-      description: "",
-      tags: ["入门"],
-      sortOrder: 0,
-      visible: true,
-      reason: "添加培训资料",
-      idempotencyKey: "training-active-upload-key",
+    await updateTrainingMaterial({
+      id: "tm/1",
+      externalUrl: null,
+      folderId: null,
+      visible: false,
+      reason: "清空网址并移出文件夹",
+      idempotencyKey: "tm-update-1",
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith(
-      "http://127.0.0.1:8000/api/control/admin/session",
-      expect.objectContaining({
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-      }),
+    const cleared = writeRequest(fetchMock, 0);
+    expect(new URL(cleared.address, "http://localhost").pathname).toBe(
+      "/api/control/training-materials/tm%2F1",
     );
+    expect(cleared.init.method).toBe("PATCH");
+    expect(cleared.body.external_url).toBeNull();
+    expect(cleared.body.folder_id).toBeNull();
+    expect(cleared.body.visible).toBe(false);
 
-    const progress = (loaded: number) =>
-      request.upload.onprogress?.({
-        lengthComputable: true,
-        loaded,
-        total: 2 * 1024,
-      } as ProgressEvent);
-    progress(512);
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000 - 1);
-    progress(1024);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    progress(1536);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-    progress(1536);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    progress(2048);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-
-    request.onload?.();
-    await expect(pending).resolves.toEqual({ id: "training-active" });
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-    progress(2048);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-  } finally {
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-    setAdminCsrfToken("");
-  }
-});
-
-it("培训上传保活失败不影响上传，也不触碰后来登录的管理会话", async () => {
-  vi.useFakeTimers();
-  setAdminCsrfToken(CSRF_TOKEN_TEXT);
-  const fetchMock = vi.fn().mockRejectedValue(new Error("offline"));
-  vi.stubGlobal("fetch", fetchMock);
-  const request = {
-    withCredentials: false,
-    timeout: 0,
-    status: 201,
-    responseText: JSON.stringify({ id: "training-recovered" }),
-    upload: { onprogress: null as ((event: ProgressEvent) => void) | null },
-    onload: null as (() => void) | null,
-    open: vi.fn(),
-    setRequestHeader: vi.fn(),
-    send: vi.fn(),
-  };
-  vi.stubGlobal(
-    "XMLHttpRequest",
-    // biome-ignore lint/complexity/useArrowFunction: XMLHttpRequest 替身必须可构造。
-    vi.fn(function () {
-      return request;
-    }),
-  );
-  try {
-    const pending = uploadTrainingMaterial({
-      file: new File(["test"], "培训.pdf", { type: "application/pdf" }),
-      title: "培训",
-      description: "",
-      tags: ["入门"],
-      sortOrder: 0,
-      visible: true,
-      reason: "添加培训资料",
-      idempotencyKey: "training-session-swap-key",
+    await updateTrainingMaterial({
+      id: "tm-1",
+      visible: false,
+      reason: "仅下架",
+      idempotencyKey: "tm-update-2",
     });
-    await Promise.resolve();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    setAdminCsrfToken("replacement-session-csrf");
-    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
-    request.upload.onprogress?.({
-      lengthComputable: true,
-      loaded: 1024,
-      total: 2048,
-    } as ProgressEvent);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(getAdminCsrfToken()).toBe("replacement-session-csrf");
-
-    request.onload?.();
-    await expect(pending).resolves.toEqual({ id: "training-recovered" });
-    expect(getAdminCsrfToken()).toBe("replacement-session-csrf");
+    const partial = writeRequest(fetchMock, 1);
+    expect(partial.body.visible).toBe(false);
+    expect("external_url" in partial.body).toBe(false);
+    expect("folder_id" in partial.body).toBe(false);
   } finally {
-    vi.useRealTimers();
     vi.unstubAllGlobals();
     setAdminCsrfToken("");
   }
 });
 
-// requestControl 发出的 headers 统一为 Headers 实例（2026-10-31 与 api.ts
-// 收敛为共享工厂后），断言用同一表示读取；nth 为 1 基，与
-// toHaveBeenNthCalledWith 对齐。
+it("文件夹增改删走管理写契约并携带移动参数", async () => {
+  setAdminCsrfToken(CSRF_TOKEN_TEXT);
+  const fetchMock = vi
+    .fn()
+    .mockImplementation(() => jsonResponse({ id: "folder-1" }));
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    await createTrainingMaterialFolder({
+      title: "入门课程",
+      parentId: "parent-1",
+      sortOrder: 2,
+      reason: "新建文件夹",
+      idempotencyKey: "folder-create",
+    });
+    const created = writeRequest(fetchMock, 0);
+    expect(new URL(created.address, "http://localhost").pathname).toBe(
+      "/api/control/training-materials/folders",
+    );
+    expect(created.init.method).toBe("POST");
+    expect(created.body).toMatchObject({
+      title: "入门课程",
+      parent_id: "parent-1",
+      sort_order: 2,
+      confirm: true,
+      reason: "新建文件夹",
+    });
+
+    await updateTrainingMaterialFolder({
+      id: "folder-1",
+      title: "入门课程改名",
+      parentId: null,
+      sortOrder: 5,
+      reason: "移到顶层",
+      idempotencyKey: "folder-update",
+    });
+    const updated = writeRequest(fetchMock, 1);
+    expect(new URL(updated.address, "http://localhost").pathname).toBe(
+      "/api/control/training-materials/folders/folder-1",
+    );
+    expect(updated.init.method).toBe("PATCH");
+    expect(updated.body).toMatchObject({
+      title: "入门课程改名",
+      parent_id: null,
+      sort_order: 5,
+      reason: "移到顶层",
+    });
+
+    await deleteTrainingMaterialFolder({
+      id: "folder-1",
+      reason: "删除文件夹",
+      idempotencyKey: "folder-delete",
+    });
+    const deleted = writeRequest(fetchMock, 2);
+    expect(new URL(deleted.address, "http://localhost").pathname).toBe(
+      "/api/control/training-materials/folders/folder-1",
+    );
+    expect(deleted.init.method).toBe("DELETE");
+    expect(deleted.body).toMatchObject({
+      confirm: true,
+      reason: "删除文件夹",
+    });
+  } finally {
+    vi.unstubAllGlobals();
+    setAdminCsrfToken("");
+  }
+});
+
 function lastHeaders(fetchMock: ReturnType<typeof vi.fn>): Headers {
   const call = fetchMock.mock.calls.at(-1);
   return new Headers((call?.[1] as RequestInit | undefined)?.headers);

@@ -571,61 +571,6 @@ def test_connection_probe_errors_do_not_expose_supplier_or_upstream_message(monk
     assert "private detail" not in failed.value.detail["message"]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fail_at", ["resolve", "upload"])
-async def test_failed_upload_removes_temporary_file(monkeypatch, tmp_path, fail_at):
-    from types import SimpleNamespace
-
-    from fastapi import HTTPException, Request, Response, UploadFile
-    from starlette.datastructures import Headers
-
-    from app import training_material_routes as routes
-
-    monkeypatch.setattr(routes.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(routes, "_completed_create_replay", lambda *_args: None)
-    reached = []
-
-    class Storage:
-        def put_file(self, *args, **kwargs):
-            reached.append("upload")
-            raise RuntimeError("upload unavailable")
-
-    def resolve():
-        reached.append("resolve")
-        if fail_at == "resolve":
-            raise HTTPException(status_code=503)
-        return Storage(), "v1"
-
-    monkeypatch.setattr(routes, "get_training_material_cos_storage", resolve)
-    upload = UploadFile(
-        file=io.BytesIO(b"test video"),
-        filename="test.mp4",
-        headers=Headers({"content-type": "video/mp4"}),
-    )
-    request = Request(
-        {
-            "type": "http",
-            "method": "POST",
-            "path": "/api/control/training-materials",
-            "headers": [(b"idempotency-key", b"temporary-file-cleanup")],
-        }
-    )
-    with pytest.raises(HTTPException) as caught:
-        await routes.create_training_material(
-            request,
-            Response(),
-            SimpleNamespace(user_id="test-user"),
-            upload,
-            title="测试",
-            tags='["入门"]',
-            confirm=True,
-            reason="测试",
-        )
-    assert caught.value.status_code == 503
-    assert reached[-1] == fail_at
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_shared_store_reuses_save_transaction_without_borrowing_connection(monkeypatch):
     from app import db_pg
     from app.pan123_client import SharedTokenStore

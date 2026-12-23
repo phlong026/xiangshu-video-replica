@@ -13,54 +13,32 @@ export function trainingTagError(tags: string[]): string {
   if (tags.length > 5) return "最多可填写 5 个标签。";
   for (const tag of tags) {
     if (Array.from(tag).length > 20) return "单个标签不超过 20 字。";
-    // 对齐服务端的 Unicode 字母、数字、下划线、连字符与空格。
+    // 对齐服务端的 Unicode 字母/数字/下划线/连字符与空格。
     if (!/^[\p{L}\p{N}_ -]+$/u.test(tag)) return "标签含不支持的字符。";
   }
   return "";
 }
 
-// 浏览器文件选择和拖放共用服务端认可的后缀与 MIME 配对。
-const formats: Record<string, string> = {
-  mp4: "video/mp4",
-  mov: "video/quicktime",
-  webm: "video/webm",
-  mp3: "audio/mpeg",
-  m4a: "audio/mp4",
-  wav: "audio/wav",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  png: "image/png",
-  gif: "image/gif",
-  webp: "image/webp",
-  pdf: "application/pdf",
-  doc: "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xls: "application/vnd.ms-excel",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ppt: "application/vnd.ms-powerpoint",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-};
-export const acceptedTrainingFiles = Object.keys(formats)
-  .map((ext) => `.${ext}`)
-  .join(",");
-
-export function trainingFileError(file: File): string {
-  const extension = file.name.split(".").pop()?.toLowerCase();
+/** 跳转网址前端预检（与后端同口径）：只接受 http/https 完整地址，最长 2048。 */
+export function trainingUrlError(raw: string): string {
+  const url = raw.trim();
+  if (!url) return "请填写跳转网址。";
+  if (Array.from(url).length > 2048) return "跳转网址过长。";
   if (
-    !file.name.includes(".") ||
-    !extension ||
-    formats[extension] !== file.type
-  ) {
-    return "仅支持视频、音频、图片和文档，请检查文件格式和后缀。";
+    Array.from(url).some((ch) => {
+      const code = ch.codePointAt(0) ?? 0;
+      return code < 0x20 || code === 0x7f || ch.trim() === "";
+    })
+  )
+    return "跳转网址不能包含空白或控制字符。";
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "跳转网址必须以 http:// 或 https:// 开头。";
+    }
+    if (!parsed.hostname) return "跳转网址缺少域名。";
+  } catch {
+    return "跳转网址格式无效。";
   }
-  if (file.size === 0) return "文件为空，请重新选择。";
-  if (file.size > 2 * 1024 ** 3) return "文件超过 2 GiB 上限。";
   return "";
-}
-
-export function trainingFileSize(bytes: number): string {
-  if (bytes >= 1024 ** 3) return `${+(bytes / 1024 ** 3).toFixed(2)} GiB`;
-  if (bytes >= 1024 ** 2) return `${+(bytes / 1024 ** 2).toFixed(1)} MiB`;
-  if (bytes >= 1024) return `${+(bytes / 1024).toFixed(1)} KiB`;
-  return `${bytes} B`;
 }

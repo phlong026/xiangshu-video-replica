@@ -49,8 +49,6 @@ const {
   removeViralFavorite,
   listMaterials,
   listTrainingMaterials,
-  trainingMaterialDownloadUrl,
-  trainingMaterialCoverUrls,
   listMaterialGroups,
   listMaterialTags,
   bulkUpdateMaterials,
@@ -177,27 +175,28 @@ const {
         id: "tm-1",
         title: "三步完成爆款复刻",
         description: "新手必看的完整流程演示",
-        kind: "video",
-        kind_label: "视频",
-        content_type: "video/mp4",
-        file_suffix: ".mp4",
-        size_bytes: 12 * 1024 * 1024,
         tags: ["入门教程"],
-        has_cover: false,
+        external_url: "https://example.com/replica",
+        folder_id: "folder-1",
         created_at: "2026-11-01T02:00:00Z",
       },
       {
         id: "tm-2",
         title: "结算规则讲义",
         description: "",
-        kind: "doc",
-        kind_label: "文档",
-        content_type: "application/pdf",
-        file_suffix: ".pdf",
-        size_bytes: 300 * 1024,
         tags: ["结算"],
-        has_cover: false,
+        external_url: "https://example.com/settlement",
+        folder_id: "",
         created_at: "2026-11-01T01:00:00Z",
+      },
+    ],
+    folders: [
+      {
+        id: "folder-1",
+        title: "入门课程",
+        parent_id: "",
+        sort_order: 10,
+        material_count: 1,
       },
     ],
     tag_facet: ["入门教程", "结算"],
@@ -205,10 +204,6 @@ const {
     page_size: 24,
     total: 2,
   })),
-  trainingMaterialDownloadUrl: vi.fn(async () => "https://signed/tm-1"),
-  trainingMaterialCoverUrls: vi.fn(
-    async (): Promise<Record<string, string>> => ({}),
-  ),
   getStudioDraft: vi.fn(
     async (): Promise<{
       revision: number;
@@ -294,8 +289,6 @@ vi.mock("../api", async (importOriginal) => ({
   removeViralFavorite,
   listMaterials,
   listTrainingMaterials,
-  trainingMaterialDownloadUrl,
-  trainingMaterialCoverUrls,
   listMaterialGroups,
   listMaterialTags,
   bulkUpdateMaterials,
@@ -934,27 +927,28 @@ describe("V1.4 内容与运营页面", () => {
           id: "tm-1",
           title: "三步完成爆款复刻",
           description: "新手必看的完整流程演示",
-          kind: "video",
-          kind_label: "视频",
-          content_type: "video/mp4",
-          file_suffix: ".mp4",
-          size_bytes: 12 * 1024 * 1024,
           tags: ["入门教程"],
-          has_cover: false,
+          external_url: "https://example.com/replica",
+          folder_id: "folder-1",
           created_at: "2026-11-01T02:00:00Z",
         },
         {
           id: "tm-2",
           title: "结算规则讲义",
           description: "",
-          kind: "doc",
-          kind_label: "文档",
-          content_type: "application/pdf",
-          file_suffix: ".pdf",
-          size_bytes: 300 * 1024,
           tags: ["结算"],
-          has_cover: false,
+          external_url: "https://example.com/settlement",
+          folder_id: "",
           created_at: "2026-11-01T01:00:00Z",
+        },
+      ],
+      folders: [
+        {
+          id: "folder-1",
+          title: "入门课程",
+          parent_id: "",
+          sort_order: 10,
+          material_count: 1,
         },
       ],
       tag_facet: ["入门教程", "结算"],
@@ -962,10 +956,6 @@ describe("V1.4 内容与运营页面", () => {
       page_size: 24,
       total: 2,
     });
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValue("https://signed/tm-1");
-    trainingMaterialCoverUrls.mockReset().mockResolvedValue({});
     listMaterials.mockReset();
     listMaterialGroups.mockReset().mockResolvedValue({ items: [] });
     listMaterialTags.mockReset().mockResolvedValue([]);
@@ -6616,7 +6606,7 @@ describe("全自动复刻入口（M8 v1）", () => {
   it("培训素材超过1000条时继续读取全部分页并能检索末尾记录", async () => {
     useStudio.mockReturnValue(studio());
     // 仅替换本用例的 11 次分页请求；消费完后恢复原有模拟数据，
-    // 防止后续预览、下载、搜索测试被千条素材夹具污染。
+    // 防止后续跳转、搜索测试被千条素材夹具污染。
     for (let currentPage = 1; currentPage <= 11; currentPage += 1) {
       const rows = currentPage <= 10 ? 100 : 1;
       listTrainingMaterials.mockResolvedValueOnce({
@@ -6627,16 +6617,13 @@ describe("全自动复刻入口（M8 v1）", () => {
               ? "最后一条教材"
               : `培训素材-${currentPage}-${index}`,
           description: "",
-          kind: "doc",
-          kind_label: "文档",
-          content_type: "application/pdf",
-          file_suffix: ".pdf",
-          size_bytes: 1024,
-          tags: ["资料"],
-          has_cover: false,
-          created_at: "2026-11-01T01:00:00Z",
+          tags: ["入门教程"],
+          external_url: `https://example.com/${currentPage}/${index}`,
+          folder_id: "",
+          created_at: "2026-11-01T02:00:00Z",
         })),
-        tag_facet: ["资料"],
+        folders: [],
+        tag_facet: ["入门教程"],
         page: currentPage,
         page_size: 100,
         total: 1001,
@@ -6647,557 +6634,126 @@ describe("全自动复刻入口（M8 v1）", () => {
       expect(listTrainingMaterials).toHaveBeenCalledTimes(11),
     );
     expect(listTrainingMaterials).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ page: 1, pageSize: 100 }),
+    );
+    expect(listTrainingMaterials).toHaveBeenNthCalledWith(
       11,
       expect.objectContaining({ page: 11, pageSize: 100 }),
     );
-    expect(await screen.findByText("共 1001 个素材")).toBeInTheDocument();
-
-    fireEvent.change(screen.getByRole("searchbox", { name: "搜索素材" }), {
-      target: { value: "最后一条教材" },
+    const searchBox = await screen.findByRole("searchbox", {
+      name: "搜索素材",
     });
+    fireEvent.change(searchBox, { target: { value: "最后一条" } });
     expect(await screen.findByText("最后一条教材")).toBeInTheDocument();
     expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
   });
 
-  it("培训 Office 文档不请求外部预览或签发，仅提示暂不支持在线预览", async () => {
+  it("素材库按文件夹浏览并通过卡片跳转到外部网址", async () => {
     useStudio.mockReturnValue(studio());
     listTrainingMaterials.mockResolvedValueOnce({
       items: [
         {
-          id: "office-test",
-          title: "内部演示测试件",
+          id: "tm-1",
+          title: "三步完成爆款复刻",
+          description: "新手必看的完整流程演示",
+          tags: ["入门教程"],
+          external_url: "https://example.com/replica",
+          folder_id: "folder-root",
+          created_at: "2026-11-01T02:00:00Z",
+        },
+        {
+          id: "tm-2",
+          title: "结算规则讲义",
           description: "",
-          kind: "doc",
-          kind_label: "文档",
-          content_type: "application/msword",
-          file_suffix: ".doc",
-          size_bytes: 24,
-          tags: ["资料"],
-          has_cover: false,
+          tags: ["结算"],
+          external_url: "https://example.com/settlement",
+          folder_id: "",
           created_at: "2026-11-01T01:00:00Z",
         },
       ],
-      tag_facet: ["资料"],
-      page: 1,
-      page_size: 100,
-      total: 1,
-    });
-    render(<MaterialsPage />);
-    // 预览的唯一入口是封面按钮（aria-label 前缀「预览」）。
-    fireEvent.click(
-      await screen.findByRole("button", { name: "预览内部演示测试件" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "素材预览" });
-    expect(dialog.querySelector("iframe")).toBeNull();
-    expect(within(dialog).getByText(/暂不支持在线预览/)).toBeInTheDocument();
-    expect(trainingMaterialDownloadUrl).not.toHaveBeenCalled();
-  });
-
-  it("素材卡不再提供下载入口，预览通过点击封面打开", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValue("https://signed/old");
-    const links: { href: string; target: string; rel: string }[] = [];
-    const click = vi
-      .spyOn(HTMLAnchorElement.prototype, "click")
-      .mockImplementation(function (this: HTMLAnchorElement) {
-        links.push({ href: this.href, target: this.target, rel: this.rel });
-      });
-    try {
-      render(<MaterialsPage />);
-      // 下载功能下线：卡片不再有底部按钮行，也没有「下载」入口。
-      expect(
-        screen.queryByRole("button", { name: "下载" }),
-      ).not.toBeInTheDocument();
-      expect(
-        document.querySelector(".content-material-card__actions"),
-      ).toBeNull();
-      // 预览的唯一入口：点击封面（aria-label=「预览」+ 标题）。
-      fireEvent.click(
-        await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
-      );
-      const dialog = await screen.findByRole("dialog", {
-        name: "素材预览",
-      });
-      await waitFor(() =>
-        expect(dialog.querySelector("video")).toHaveAttribute(
-          "src",
-          "https://signed/old",
-        ),
-      );
-      // 浏览器原生 controls 菜单的下载项也要隐藏（服务端 purpose=download 已 422，
-      // 但界面上不该出现点了必然失败的入口）。
-      expect(dialog.querySelector("video")).toHaveAttribute(
-        "controlsList",
-        "nodownload",
-      );
-      // 弹层同样不提供下载；也不应产生任何下载锚点行为。
-      expect(within(dialog).queryByText("下载文件")).toBeNull();
-      expect(links).toEqual([]);
-      expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(1);
-      expect(trainingMaterialDownloadUrl).toHaveBeenCalledWith(
-        "tm-1",
-        "preview",
-      );
-    } finally {
-      click.mockRestore();
-    }
-  });
-
-  it("renews an expired training preview once without reusing the captured URL", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockResolvedValueOnce("https://signed/old")
-      .mockResolvedValueOnce("https://signed/new");
-    const _view = render(<MaterialsPage />);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "素材预览" });
-    await waitFor(() =>
-      expect(dialog.querySelector("video")).toHaveAttribute(
-        "src",
-        "https://signed/old",
-      ),
-    );
-    fireEvent.error(dialog.querySelector("video") as HTMLVideoElement);
-    await waitFor(() =>
-      expect(dialog.querySelector("video")).toHaveAttribute(
-        "src",
-        "https://signed/new",
-      ),
-    );
-    fireEvent.error(dialog.querySelector("video") as HTMLVideoElement);
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
-    trainingMaterialDownloadUrl.mockRejectedValueOnce(new Error("签发失败"));
-    fireEvent.click(within(dialog).getByRole("button", { name: "重试" }));
-    await waitFor(() =>
-      expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(3),
-    );
-    expect(
-      await within(dialog).findByRole("button", { name: "重试" }),
-    ).toBeEnabled();
-  });
-
-  // jsdom 没有真实的媒体播放：把播放进度写进元素实例，再用 timeupdate/error/
-  // loadedmetadata 事件驱动，模拟「播到一半直链过期」。
-  function playUntil(video: HTMLVideoElement, seconds: number) {
-    Object.defineProperty(video, "currentTime", {
-      value: seconds,
-      configurable: true,
-      writable: true,
-    });
-    fireEvent.timeUpdate(video);
-  }
-
-  // 浏览器报错后可能已把位置归零：续播位置必须取自播放期间的记录。
-  function expireWhilePlaying(video: HTMLVideoElement) {
-    Object.defineProperty(video, "currentTime", {
-      value: 0,
-      configurable: true,
-      writable: true,
-    });
-    fireEvent.error(video);
-  }
-
-  async function openVideoPreview() {
-    fireEvent.click(
-      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "素材预览" });
-    return { dialog, video: dialog.querySelector("video") as HTMLVideoElement };
-  }
-
-  it("播放中途直链过期时自动重签并从断点续播", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/expired")
-      .mockResolvedValueOnce("https://signed/renewed");
-    render(<MaterialsPage />);
-    const { video } = await openVideoPreview();
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/expired"),
-    );
-
-    playUntil(video, 35 * 60);
-    expireWhilePlaying(video);
-
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/renewed"),
-    );
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(35 * 60);
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
-  });
-
-  it("续播后再次过期仍会重签并续播，不会卡成黑屏", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/first")
-      .mockResolvedValueOnce("https://signed/second")
-      .mockResolvedValueOnce("https://signed/third");
-    render(<MaterialsPage />);
-    const { dialog, video } = await openVideoPreview();
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/first"),
-    );
-
-    playUntil(video, 40 * 60);
-    expireWhilePlaying(video);
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/second"),
-    );
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(40 * 60);
-    // 定位完成时的那次 timeupdate 不会解锁续播；位置继续向前走之后才算真实播放。
-    fireEvent.timeUpdate(video);
-
-    playUntil(video, 95 * 60);
-    expireWhilePlaying(video);
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/third"),
-    );
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(95 * 60);
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(3);
-    expect(within(dialog).queryByText("预览地址已失效。")).toBeNull();
-  });
-
-  it("续播定位后新地址仍播不起来时只再签一次，不循环续签", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/first")
-      .mockResolvedValueOnce("https://signed/second")
-      .mockResolvedValueOnce("https://signed/third");
-    render(<MaterialsPage />);
-    const { dialog, video } = await openVideoPreview();
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/first"),
-    );
-
-    playUntil(video, 10 * 60);
-    expireWhilePlaying(video);
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/second"),
-    );
-    // 新地址拿到了元数据并定位到续播点。真机上定位一完成浏览器就会派发一次
-    // timeupdate（位置停在续播点、尚未向前播）——这不算真实播放进度。随后没有
-    // 任何进展就又出错（真机上出错时位置保留在续播点，不归零）：这不是过期，
-    // 按「只重签一次」处理。
-    fireEvent.loadedMetadata(video);
-    fireEvent.timeUpdate(video);
-    fireEvent.error(video);
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/third"),
-    );
-    expireWhilePlaying(video);
-
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(3);
-    expect(
-      await within(dialog).findByRole("button", { name: "重试" }),
-    ).toBeEnabled();
-  });
-
-  it("同一次打开内自动续播有上限，坏文件不会无限续签", async () => {
-    useStudio.mockReturnValue(studio());
-    // 一个「每播 10 分钟就确定性出错」的文件：3 次自动续播用完之后，再出错只走
-    // 一次有界重签（从头播），然后停下交给人。
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/first")
-      .mockResolvedValueOnce("https://signed/r1")
-      .mockResolvedValueOnce("https://signed/r2")
-      .mockResolvedValueOnce("https://signed/r3")
-      .mockResolvedValueOnce("https://signed/bounded");
-    render(<MaterialsPage />);
-    const { dialog, video } = await openVideoPreview();
-    const rounds = ["first", "r1", "r2", "r3"];
-    for (const [index, name] of rounds.entries()) {
-      await waitFor(() =>
-        expect(video).toHaveAttribute("src", `https://signed/${name}`),
-      );
-      if (index > 0) {
-        // 自动续播：新地址定位回出错位置。
-        fireEvent.loadedMetadata(video);
-        expect(video.currentTime).toBe(index * 600);
-      }
-      playUntil(video, (index + 1) * 600);
-      expireWhilePlaying(video);
-    }
-
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/bounded"),
-    );
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(0);
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(5);
-    expireWhilePlaying(video);
-    expect(
-      await within(dialog).findByRole("button", { name: "重试" }),
-    ).toBeEnabled();
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(5);
-  });
-
-  it("拖回开头时直链过期，从头播而不是跳回旧位置", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/expired")
-      .mockResolvedValueOnce("https://signed/renewed");
-    render(<MaterialsPage />);
-    const { video } = await openVideoPreview();
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/expired"),
-    );
-
-    playUntil(video, 50 * 60);
-    // 用户把进度条拖回 0:00（seek 进行中，位置已是目标值 0），此时直链过期。
-    Object.defineProperty(video, "seeking", {
-      value: true,
-      configurable: true,
-    });
-    Object.defineProperty(video, "currentTime", {
-      value: 0,
-      configurable: true,
-      writable: true,
-    });
-    fireEvent.error(video);
-
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/renewed"),
-    );
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(0);
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
-  });
-
-  it("续播失败后从头重播的那一轮，之后过期仍能续播", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/first")
-      .mockResolvedValueOnce("https://signed/second")
-      .mockResolvedValueOnce("https://signed/third")
-      .mockResolvedValueOnce("https://signed/fourth");
-    render(<MaterialsPage />);
-    const { video } = await openVideoPreview();
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/first"),
-    );
-
-    // 第一次续播定位后没有进展就出错：只再签一次，新地址从头播放。
-    playUntil(video, 40 * 60);
-    expireWhilePlaying(video);
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/second"),
-    );
-    fireEvent.loadedMetadata(video);
-    fireEvent.timeUpdate(video);
-    expireWhilePlaying(video);
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/third"),
-    );
-    // 这一轮是从头播的：旧的续播定位不该再压着它。播到 3 分钟时过期，照常续播。
-    fireEvent.loadedMetadata(video);
-    playUntil(video, 3 * 60);
-    expireWhilePlaying(video);
-
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/fourth"),
-    );
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(3 * 60);
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(4);
-  });
-
-  it("续播的重签失败后点重试，仍回到原来的播放位置", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/expired")
-      .mockRejectedValueOnce(new Error("签名服务暂不可用"))
-      .mockResolvedValueOnce("https://signed/renewed");
-    render(<MaterialsPage />);
-    const { dialog, video } = await openVideoPreview();
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/expired"),
-    );
-
-    playUntil(video, 25 * 60);
-    expireWhilePlaying(video);
-    fireEvent.click(
-      await within(dialog).findByRole("button", { name: "重试" }),
-    );
-
-    await waitFor(() =>
-      expect(video).toHaveAttribute("src", "https://signed/renewed"),
-    );
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(25 * 60);
-  });
-
-  it("关闭弹层后重新打开同一条素材，从头播放", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/expired")
-      .mockResolvedValueOnce("https://signed/renewed");
-    render(<MaterialsPage />);
-    const first = await openVideoPreview();
-    await waitFor(() =>
-      expect(first.video).toHaveAttribute("src", "https://signed/expired"),
-    );
-
-    playUntil(first.video, 30 * 60);
-    expireWhilePlaying(first.video);
-    await waitFor(() =>
-      expect(first.video).toHaveAttribute("src", "https://signed/renewed"),
-    );
-    // 续播定位还没发生用户就关掉了：再打开应从头播，而不是跳到上次的位置。
-    fireEvent.click(within(first.dialog).getByRole("button", { name: "关闭" }));
-
-    const second = await openVideoPreview();
-    await waitFor(() =>
-      expect(second.video).toHaveAttribute("src", "https://signed/renewed"),
-    );
-    fireEvent.loadedMetadata(second.video);
-    expect(second.video.currentTime).toBe(0);
-    expect(trainingMaterialDownloadUrl).toHaveBeenCalledTimes(2);
-  });
-
-  it("素材卡标题与元信息随封面常显，类型页签带计数", async () => {
-    useStudio.mockReturnValue(studio());
-    render(<MaterialsPage />);
-
-    // 媒体卡（视频）不再只露黑块：标题/描述/大小常显（MATERIAL-UX P0）。
-    expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
-    expect(screen.getByText("新手必看的完整流程演示")).toBeInTheDocument();
-    expect(screen.getByText(/12\.0 MB/)).toBeInTheDocument();
-    // 类型计数徽标（库内全量）+ 结果总数；页签可访问名为「标签+数字」连写。
-    expect(screen.getByRole("tab", { name: "全部2" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "视频1" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "文档1" })).toBeInTheDocument();
-    expect(screen.getByText("共 2 个素材")).toBeInTheDocument();
-
-    // 类型页签真实过滤列表（回归：曾出现只改高亮不过滤的缺陷）。
-    fireEvent.click(screen.getByRole("tab", { name: "文档1" }));
-    expect(await screen.findByText("结算规则讲义")).toBeInTheDocument();
-    expect(screen.queryByText("三步完成爆款复刻")).not.toBeInTheDocument();
-    expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("tab", { name: "全部2" }));
-    expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
-    expect(screen.getByText("共 2 个素材")).toBeInTheDocument();
-  });
-
-  it("上传时生成的封面按页批量签发并直接渲染在卡片上", async () => {
-    useStudio.mockReturnValue(studio());
-    // 本页视频素材带自动封面：列表加载后一次批量签发，封面直链直接上图，
-    // 不再回退到逐卡签发视频首帧（下载入口已下线）。
-    listTrainingMaterials.mockResolvedValueOnce({
-      items: [
+      folders: [
         {
-          id: "tm-cover-1",
-          title: "带封面的培训视频",
-          description: "",
-          kind: "video",
-          kind_label: "视频",
-          content_type: "video/mp4",
-          file_suffix: ".mp4",
-          size_bytes: 5 * 1024 * 1024,
-          tags: ["入门教程"],
-          has_cover: true,
-          created_at: "2026-12-11T01:00:00Z",
+          id: "folder-root",
+          title: "入门课程",
+          parent_id: "",
+          sort_order: 10,
+          material_count: 1,
         },
         {
-          id: "tm-cover-2",
-          title: "无封面的音频",
-          description: "",
-          kind: "audio",
-          kind_label: "音频",
-          content_type: "audio/mpeg",
-          file_suffix: ".mp3",
-          size_bytes: 1024,
-          tags: ["入门教程"],
-          has_cover: false,
-          created_at: "2026-12-11T00:00:00Z",
+          id: "folder-child",
+          title: "第一章",
+          parent_id: "folder-root",
+          sort_order: 0,
+          material_count: 0,
         },
       ],
-      tag_facet: ["入门教程"],
+      tag_facet: ["入门教程", "结算"],
       page: 1,
       page_size: 24,
       total: 2,
     });
-    trainingMaterialCoverUrls.mockReset().mockResolvedValue({
-      "tm-cover-1": "https://cover/tm-cover-1.jpg",
-    });
-    render(<MaterialsPage />);
-    // 封面是装饰性图（alt=""），可访问名由封面按钮的 aria-label 承载。
-    await waitFor(() =>
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      render(<MaterialsPage />);
+      // 根视图：显示全部素材 + 顶层文件夹（不显示子文件夹）。
+      const folderButton = await screen.findByRole("button", {
+        name: /入门课程/,
+      });
+      expect(screen.getByText("三步完成爆款复刻")).toBeInTheDocument();
+      expect(screen.getByText("结算规则讲义")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /第一章/ })).toBeNull();
+
+      // 点击素材卡片：在软件端新窗口打开外部网址。
+      fireEvent.click(
+        screen.getByRole("button", { name: "打开三步完成爆款复刻" }),
+      );
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://example.com/replica",
+        "_blank",
+        "noopener,noreferrer",
+      );
+
+      // 进入文件夹：只显示直接归属该文件夹的素材，并显示子文件夹与面包屑。
+      fireEvent.click(folderButton);
+      expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
+      expect(screen.queryByText("结算规则讲义")).toBeNull();
       expect(
-        document.querySelector(".content-material-card__cover img"),
-      ).toHaveAttribute("src", "https://cover/tm-cover-1.jpg"),
-    );
-    // 视频卡带播放角标；无封面的音频卡回退类型占位（不发起无谓签发）。
-    expect(
-      document.querySelector(".content-material-card__play"),
-    ).not.toBeNull();
-    expect(
-      document.querySelector(
-        '.content-material-card__placeholder[data-kind="audio"]',
-      ),
-    ).not.toBeNull();
-    expect(trainingMaterialCoverUrls).toHaveBeenCalledWith(["tm-cover-1"]);
-    // 带封面的卡片不再有下载按钮行。
-    expect(screen.queryByRole("button", { name: "下载" })).toBeNull();
+        screen.getByRole("button", { name: /第一章/ }),
+      ).toBeInTheDocument();
+      // 进入空的子文件夹 → 空态。
+      fireEvent.click(screen.getByRole("button", { name: /第一章/ }));
+      expect(
+        await screen.findByText("这个文件夹里还没有上架的素材。"),
+      ).toBeInTheDocument();
+      // 面包屑返回根视图。
+      fireEvent.click(screen.getByRole("button", { name: "全部素材" }));
+      expect(await screen.findByText("结算规则讲义")).toBeInTheDocument();
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
-  it("站内搜索按标题与标签过滤并更新总数", async () => {
+  it("素材库标签筛选联动重新拉取并保留站内搜索", async () => {
     useStudio.mockReturnValue(studio());
     render(<MaterialsPage />);
-
+    await screen.findByText("三步完成爆款复刻");
+    listTrainingMaterials.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "#入门教程" }));
+    await waitFor(() =>
+      expect(listTrainingMaterials).toHaveBeenCalledWith(
+        expect.objectContaining({ tags: ["入门教程"], page: 1 }),
+      ),
+    );
     const searchBox = await screen.findByRole("searchbox", {
       name: "搜索素材",
     });
     fireEvent.change(searchBox, { target: { value: "讲义" } });
     expect(await screen.findByText("结算规则讲义")).toBeInTheDocument();
     expect(screen.queryByText("三步完成爆款复刻")).not.toBeInTheDocument();
-    expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
-
     fireEvent.change(searchBox, { target: { value: "#入门教程" } });
     expect(await screen.findByText("三步完成爆款复刻")).toBeInTheDocument();
     expect(screen.queryByText("结算规则讲义")).not.toBeInTheDocument();
-    expect(screen.getByText("共 1 个素材")).toBeInTheDocument();
-  });
-
-  it("自动重签失败后仅在预览弹层提供重试入口", async () => {
-    useStudio.mockReturnValue(studio());
-    trainingMaterialDownloadUrl
-      .mockReset()
-      .mockResolvedValueOnce("https://signed/old")
-      .mockRejectedValueOnce(new Error("签名服务暂不可用"));
-    render(<MaterialsPage />);
-    fireEvent.click(
-      await screen.findByRole("button", { name: "预览三步完成爆款复刻" }),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "素材预览" });
-    await waitFor(() =>
-      expect(dialog.querySelector("video")).toHaveAttribute(
-        "src",
-        "https://signed/old",
-      ),
-    );
-    fireEvent.error(dialog.querySelector("video") as HTMLVideoElement);
-    // 下载按钮行已移除：重试只存在于弹层提示行，卡片不再有动作区入口。
-    const retries = await screen.findAllByRole("button", { name: "重试" });
-    expect(retries).toHaveLength(1);
-    expect(
-      document.querySelector(".content-material-card__actions"),
-    ).toBeNull();
   });
 });
 

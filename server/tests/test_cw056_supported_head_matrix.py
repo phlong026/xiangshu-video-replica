@@ -121,7 +121,13 @@ REPO_ROOT = SERVER_DIR.parent
 # 20261211T1000_training_material_cover（素材自动封面）追加
 # training_materials.cover_uri（TEXT 可空）：columns +1，表名集与其余计数不变；
 # digest 在空库→新 head 的 PG16 探针库重算。
-HEAD_REVISION = "20261211T1000_training_material_cover"
+# 20261223T1000_training_material_links（素材改外链 + 多级文件夹）：
+# 新建 training_material_folders（7 列、主键、自引用外键、2 条 CHECK、2 个
+# timestamptz）；training_materials 增 external_url/folder_id（外键→folders）、
+# 放宽 6 列 NOT NULL、存储定位 CHECK 换成外链方案/上架必须有网址两条 CHECK。
+# 实测：tables/primary_keys +1、columns +9、foreign_keys +2、check_constraints +3、
+# timestamptz_columns +2，其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
+HEAD_REVISION = "20261223T1000_training_material_links"
 
 
 @pytest.mark.pg
@@ -474,16 +480,16 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
 # 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
-    "check_constraints": 419,
-    "columns": 1673,
-    "foreign_keys": 232,
+    "check_constraints": 422,
+    "columns": 1682,
+    "foreign_keys": 234,
     "identity_columns": 0,
     "jsonb_columns": 18,
     "partial_indexes": 54,
-    "primary_keys": 146,
+    "primary_keys": 147,
     "sequences": 8,
-    "tables": 146,
-    "timestamptz_columns": 142,
+    "tables": 147,
+    "timestamptz_columns": 144,
     "triggers": 63,
     "unique_constraints": 47,
 }
@@ -618,6 +624,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "studio_drafts",
     "studio_material_preferences",
     "studio_notification_preferences",
+    "training_material_folders",
     "training_materials",
     "studio_saved_scripts",
     "sub_account_permissions",
@@ -766,7 +773,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 2026-12-03: Recomputed on PostgreSQL 16 after replica pipeline list indexes.
 # 2026-12-11: Recomputed on PostgreSQL 16 (postgres:16-alpine 探针容器) after
 # training_materials.cover_uri —— columns 1672→1673，其余计数不变。
-HEAD_SCHEMA_DIGEST = "d0f671b7d6055d085dbacd96ad056940afe436e2934dc03597ea0a941483cb62"
+# 2026-12-23: Recomputed on PostgreSQL 16 after training_material_links——
+# training_material_folders 新表 + training_materials 外链/文件夹字段。
+HEAD_SCHEMA_DIGEST = "cf74fc9f39e963a95d16d078b48064733c4ad7c4ac73d178c5831ed67bd0a317"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

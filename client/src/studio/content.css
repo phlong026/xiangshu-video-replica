@@ -3092,3 +3092,112 @@
   max-height: 16rem;
   object-fit: contain;
 }
+
+/* 素材库 2026-12-23 改版：文件夹导航 + 外链跳转卡片（图标文字，无封面）。 */
+.content-material-folders {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+.content-material-breadcrumb {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 13px;
+  gap: 4px;
+}
+.content-material-breadcrumb button {
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: #969892;
+  cursor: pointer;
+  font-size: 13px;
+  min-height: 26px;
+  padding: 2px 6px;
+}
+.content-material-breadcrumb button:hover {
+  color: #e8e8e4;
+}
+.content-material-breadcrumb button.is-active {
+  color: var(--accent-strong, #c6a45f);
+}
+.content-material-breadcrumb__item {
+  align-items: center;
+  color: #6f726b;
+  display: inline-flex;
+  gap: 2px;
+}
+.content-material-folder-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.content-material-folder {
+  align-items: center;
+  background: #171817;
+  border: 1px solid #292a27;
+  border-radius: 10px;
+  color: #d8d9d3;
+  cursor: pointer;
+  display: inline-flex;
+  gap: 8px;
+  padding: 8px 12px;
+}
+.content-material-folder:hover {
+  border-color: #3d3e39;
+  color: #fff;
+}
+.content-material-folder small {
+  color: #6f726b;
+  font-size: 11px;
+}
+.content-material-card__link {
+  align-items: center;
+  background: none;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  gap: 12px;
+  padding: 14px;
+  text-align: left;
+  width: 100%;
+}
+.content-material-card__link .content-material-card__placeholder {
+  aspect-ratio: auto;
+  background: #171817;
+  border-radius: 10px;
+  flex: none;
+  height: 52px;
+  max-height: none;
+  width: 52px;
+}
+.content-material-card__link .content-material-card__placeholder svg {
+  height: 24px;
+  width: 24px;
+}
+.content-material-card__link .content-material-card__body {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+}
+.content-material-card__desc {
+  color: #969892;
+  display: -webkit-box;
+  font-size: 12px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+.content-material-card__go {
+  color: #6f726b;
+  flex: none;
+}
+.content-material-card:hover .content-material-card__go {
+  color: var(--accent-strong, #c6a45f);
+}
+.content-material-card__placeholder[data-kind="link"] {
+  color: #f0c65b;
+}

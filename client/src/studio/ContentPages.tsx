@@ -1,5 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { ReactNode, RefObject, SyntheticEvent } from "react";
+import type { ReactNode, RefObject } from "react";
 import {
   useCallback,
   useEffect,
@@ -11,6 +11,7 @@ import {
 } from "react";
 import type {
   ScriptFromAudioTask,
+  TrainingMaterialFolder,
   TrainingMaterialPublicItem,
   ViralImportPurpose,
   ViralImportTask,
@@ -58,8 +59,6 @@ import {
   resolveMaterials,
   saveStudioDraft,
   saveViralFavorite,
-  trainingMaterialCoverUrls,
-  trainingMaterialDownloadUrl,
 } from "../api";
 import { openWalletIfInsufficientCredits } from "../insufficientCredits";
 import { VideoPreview } from "../VideoPreview";
@@ -118,7 +117,6 @@ import {
   Button,
   Empty,
   Field,
-  formatTaskTime,
   Hint,
   Icon,
   Media,
@@ -3542,79 +3540,51 @@ export function ViralDetailPage() {
   );
 }
 
-// --- 平台培训素材库（IA 改版第 5 项）-------------------------------------------
-// 素材库从「用户自传素材」整体替换为后台统一上传的培训/视频素材（产品拍板
-// 彻底替换，2026-11-01）。页面只读：仅浏览与在线预览——下载功能已下线
-// （2026-12-11 拍板：卡片底部预览/下载按钮行与预览弹窗「下载文件」一并移除，
-// 预览统一通过点击封面打开）；没有上传/整理入口。用户自传链路（参考视频、
-// 人物图、发布封面）不经此页，仍走各自创作页。
-// 封面：上传时服务端已自动生成（视频抽帧/图片复用原文件），列表页按当前页
-// 批量签发封面直链直接渲染；无封面的素材回退类型占位图标。
+// --- 平台培训素材库（2026-12-23 改版：外链跳转 + 多级文件夹）--------------------
+// 素材库不再保存文件，只保存外部跳转网址；卡片展示图标与文字，点击在软件端
+// 打开该网址（网页版新标签页 / 桌面端系统浏览器）。运营在管理端按多级文件夹
+// 归类素材，客户端只读浏览：顶部面包屑返回上级，默认显示全部素材，点进文件夹
+// 只看直接归属该文件夹的素材并展示其子文件夹。
 
-const TRAINING_TABS: Array<{ id: string; label: string }> = [
-  { id: "", label: "全部" },
-  { id: "video", label: "视频" },
-  { id: "audio", label: "音频" },
-  { id: "image", label: "图片" },
-  { id: "doc", label: "文档" },
-];
 const TRAINING_PAGE_SIZE = 24;
-// 每次打开弹层允许的自动续播次数。直链 2 小时而最长课 89 分钟，正常用不到上限；
-// 封顶是为了坏文件（播几秒就确定性出错）不会「出错→续播→重播→再出错」无限续签。
-const MAX_AUTO_RESUME_PER_OPEN = 3;
 // 骨架屏占位卡数量：静态键名数组，避免数组索引 key（biome noArrayIndexKey）。
 const SKELETON_KEYS = ["s1", "s2", "s3", "s4", "s5", "s6"];
-function formatMaterialSizeBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024)
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-}
 
-function isOfficeDoc(item: TrainingMaterialPublicItem): boolean {
-  return [".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt"].includes(
-    item.file_suffix,
-  );
+type TrainingFolderIndex = {
+  byId: Map<string, TrainingMaterialFolder>;
+  children: Map<string, TrainingMaterialFolder[]>;
+};
+
+function indexTrainingFolders(
+  folders: TrainingMaterialFolder[],
+): TrainingFolderIndex {
+  const byId = new Map<string, TrainingMaterialFolder>();
+  const children = new Map<string, TrainingMaterialFolder[]>();
+  for (const folder of folders) byId.set(folder.id, folder);
+  for (const folder of folders) {
+    const key = folder.parent_id || "";
+    const siblings = children.get(key) ?? [];
+    siblings.push(folder);
+    children.set(key, siblings);
+  }
+  return { byId, children };
 }
 
 export function MaterialsPage() {
   const { notify } = useStudio();
-  const [tab, setTab] = useState("");
   const [tags, setTags] = useState<string[]>([]);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
-  // 全量素材元数据（当前标签筛选维度）：素材库是运营上传的小体量只读列表，
-  // 全量在手才能做类型计数、站内搜索与纯前端分页，不必为计数加服务端 facet。
+  // 全量素材元数据（当前标签筛选维度）：素材库是运营录入的小体量只读列表，
+  // 全量在手才能做文件夹导航、计数、站内搜索与纯前端分页。
   const [library, setLibrary] = useState<TrainingMaterialPublicItem[]>([]);
+  const [folders, setFolders] = useState<TrainingMaterialFolder[]>([]);
+  // 空串 = 根视图（全部素材 + 顶层文件夹）；其余为当前进入的文件夹 id。
+  const [activeFolder, setActiveFolder] = useState("");
   const loadRevision = useRef(0);
   const [tagFacet, setTagFacet] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  // 预览地址按需签发（短时效防盗链直链，有效期由服务端统一定义），会话内已签
-  // 的复用；弹层内取链，直链过期由媒体 error 事件触发重签并从断点续播。
-  const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
-  const [busyId, setBusyId] = useState("");
-  // 弹层媒体加载失败的记录：只有失败的弹层才显示「重试」，正常卡不暴露
-  // 「重新加载」这类实现细节词汇（MATERIAL-UX P0，2026-11-15）。
-  const [failedIds, setFailedIds] = useState<string[]>([]);
-  const renewedMedia = useRef(new Set<string>());
-  // 播放中途断流（直链过期）的续播位置：播到一半才出现的 error 记下位置，
-  // 重签后回到原位继续。长课配上久开不关的桌面端，同一条会多次过期。
-  const lastPlaybackPosition = useRef(0);
-  const resumePlayback = useRef<{ id: string; seconds: number } | null>(null);
-  // 已做续播定位、但播放位置尚未越过续播点：这期间再出错不算过期，否则坏文件
-  // 会在新地址上「出错→续签→定位→再出错」无上限循环。
-  const resumeAttempted = useRef<{ id: string; seconds: number } | null>(null);
-  const autoResumeCount = useRef(0);
-  const [previewItem, setPreviewItem] =
-    useState<TrainingMaterialPublicItem | null>(null);
-  // 卡片封面直链：列表加载后按当前页批量签发（服务端单批 ≤100），会话内
-  // 复用；img error 视为直链过期，单次重签后仍失败则回退占位图标。
-  const [coverUrls, setCoverUrls] = useState<Record<string, string>>({});
-  const [coverFailedIds, setCoverFailedIds] = useState<string[]>([]);
-  const coverRenewed = useRef(new Set<string>());
-  const coverRequestInFlight = useRef(false);
 
   const load = useCallback(async (tagFilter: string[]) => {
     const revision = ++loadRevision.current;
@@ -3641,7 +3611,8 @@ export function MaterialsPage() {
         collected.push(...part.items);
       }
       setLibrary(collected);
-      setTagFacet(first.tag_facet);
+      setFolders(first.folders ?? []);
+      setTagFacet(first.tag_facet ?? []);
     } catch (cause) {
       if (current())
         setError(cause instanceof Error ? cause.message : "读取培训素材失败");
@@ -3659,235 +3630,75 @@ export function MaterialsPage() {
     };
   }, [load, tags]);
 
-  async function ensurePreviewUrl(
-    item: TrainingMaterialPublicItem,
-    forceRefresh = false,
-  ): Promise<string | null> {
-    const cached = previewUrls[item.id];
-    if (cached && !forceRefresh) return cached;
-    try {
-      setBusyId(item.id);
-      const url = await trainingMaterialDownloadUrl(item.id, "preview");
-      setPreviewUrls((current) => ({ ...current, [item.id]: url }));
-      return url;
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : "获取预览地址失败");
-      return null;
-    } finally {
-      setBusyId("");
+  const folderIndex = useMemo(() => indexTrainingFolders(folders), [folders]);
+  // 运营删除了当前所在文件夹：回到根视图，避免停留在一个不存在的路径。
+  useEffect(() => {
+    if (activeFolder && !folderIndex.byId.has(activeFolder)) {
+      setActiveFolder("");
     }
-  }
-
-  // 媒体 error 分两种来由，都必须有界。从未播起来的失败多半是地址不可用：
-  // 重签一次，再失败就交给人（显示「重试」）。播到一半才断的是直链过期：记下
-  // 播放位置，重签后回到原位续播；每次打开弹层的自动续播次数有上限，用完后
-  // 同样走有界分支。
-  async function resignOnMediaError(
-    item: TrainingMaterialPublicItem,
-    position = 0,
-  ) {
-    if (busyId === item.id) return;
-    if (position > 0 && autoResumeCount.current < MAX_AUTO_RESUME_PER_OPEN) {
-      autoResumeCount.current += 1;
-      resumePlayback.current = { id: item.id, seconds: position };
-      renewedMedia.current.delete(item.id);
-      setFailedIds((current) => current.filter((id) => id !== item.id));
-    } else {
-      if (failedIds.includes(item.id)) return;
-      if (renewedMedia.current.has(item.id)) {
-        setFailedIds((current) => [...current, item.id]);
-        return;
-      }
-      renewedMedia.current.add(item.id);
+  }, [activeFolder, folderIndex]);
+  const breadcrumb = useMemo(() => {
+    const chain: TrainingMaterialFolder[] = [];
+    const seen = new Set<string>();
+    let current = activeFolder;
+    while (current && !seen.has(current)) {
+      seen.add(current);
+      const node = folderIndex.byId.get(current);
+      if (!node) break;
+      chain.unshift(node);
+      current = node.parent_id;
     }
-    const url = await ensurePreviewUrl(item, true);
-    if (!url) setFailedIds((current) => [...current, item.id]);
+    return chain;
+  }, [activeFolder, folderIndex]);
+  const childFolders = useMemo(
+    () => folderIndex.children.get(activeFolder) ?? [],
+    [folderIndex, activeFolder],
+  );
+
+  function selectFolder(folderId: string) {
+    setActiveFolder(folderId);
+    setPage(1);
   }
 
-  function trackPlaybackPosition(event: SyntheticEvent<HTMLMediaElement>) {
-    const element = event.currentTarget;
-    const attempt = resumeAttempted.current;
-    // 续播定位一完成浏览器就会派发一次 timeupdate（位置停在续播点、尚未向前
-    // 播），这不算真实播放进度。要等播放位置真的越过续播点，下一次过期才允许
-    // 再次续播。
-    if (attempt && element.currentTime <= attempt.seconds + 0.5) return;
-    resumeAttempted.current = null;
-    lastPlaybackPosition.current = element.currentTime;
-  }
-
-  function handlePreviewMediaError(
-    event: SyntheticEvent<HTMLMediaElement>,
-    item: TrainingMaterialPublicItem,
-  ) {
-    const element = event.currentTarget;
-    const relinkPending = resumeAttempted.current?.id === item.id;
-    // 位置为 0 有两种来由：浏览器报错后把它归零了（回退到播放期间记录的
-    // 位置），或用户正把进度条拖回开头（目标位置就是 0，照此续播）。
-    const position = relinkPending
-      ? 0
-      : element.currentTime ||
-        (element.seeking ? 0 : lastPlaybackPosition.current);
-    // 只消费一次：此后若没有真实播放进度，再出错就回到有界分支。
-    lastPlaybackPosition.current = 0;
-    void resignOnMediaError(item, position);
-  }
-
-  function resumeAfterRelink(
-    event: SyntheticEvent<HTMLMediaElement>,
-    item: TrainingMaterialPublicItem,
-  ) {
-    const pending = resumePlayback.current;
-    // 新的一次加载：上一轮的续播定位不再有效，哪怕这一轮从头播放。
-    resumeAttempted.current = null;
-    if (!pending || pending.id !== item.id) return;
-    resumePlayback.current = null;
-    resumeAttempted.current = { id: item.id, seconds: pending.seconds };
-    event.currentTarget.currentTime = pending.seconds;
-  }
-
-  async function retryPreview(item: TrainingMaterialPublicItem) {
-    // 用户主动重试开启新一轮，自动重签每轮仍只允许一次。
-    const url = await ensurePreviewUrl(item, true);
-    if (!url) return;
-    renewedMedia.current.delete(item.id);
-    setFailedIds((current) => current.filter((id) => id !== item.id));
-    autoResumeCount.current = 0;
-  }
-
-  async function openPreview(item: TrainingMaterialPublicItem) {
-    // 每次打开从头播放：不沿用上一轮播到一半或等待续播的位置。
-    lastPlaybackPosition.current = 0;
-    resumePlayback.current = null;
-    resumeAttempted.current = null;
-    autoResumeCount.current = 0;
-    if (isOfficeDoc(item)) {
-      setPreviewItem(item);
-      return;
-    }
-    const url = await ensurePreviewUrl(item);
-    if (url) setPreviewItem(item);
-  }
-
-  // 封面直链过期（img error）：单次重签；仍失败回退占位图标。
-  async function resignCover(item: TrainingMaterialPublicItem) {
-    if (coverRenewed.current.has(item.id)) {
-      setCoverFailedIds((current) =>
-        current.includes(item.id) ? current : [...current, item.id],
-      );
-      return;
-    }
-    coverRenewed.current.add(item.id);
-    try {
-      const urls = await trainingMaterialCoverUrls([item.id]);
-      const url = urls[item.id];
-      if (!url) throw new Error("cover missing");
-      setCoverUrls((current) => ({ ...current, [item.id]: url }));
-    } catch {
-      setCoverFailedIds((current) =>
-        current.includes(item.id) ? current : [...current, item.id],
-      );
-    }
-  }
-
-  // 类型页签 + 站内搜索：先按类型（空 tab=全部）再按关键词命中
-  // （标题 / 描述 / 标签，大小写不敏感），全量内过滤。
   const keyword = search.trim().toLowerCase();
   const filtered = useMemo(() => {
-    const byKind = tab ? library.filter((item) => item.kind === tab) : library;
-    if (!keyword) return byKind;
-    return byKind.filter(
+    const scoped = activeFolder
+      ? library.filter((item) => item.folder_id === activeFolder)
+      : library;
+    if (!keyword) return scoped;
+    return scoped.filter(
       (item) =>
         item.title.toLowerCase().includes(keyword) ||
         item.description.toLowerCase().includes(keyword) ||
         item.tags.some((tag) => `#${tag}`.toLowerCase().includes(keyword)),
     );
-  }, [library, keyword, tab]);
+  }, [library, keyword, activeFolder]);
   const items = filtered.slice(
     (page - 1) * TRAINING_PAGE_SIZE,
     page * TRAINING_PAGE_SIZE,
   );
   const total = filtered.length;
   const totalPages = Math.max(1, Math.ceil(total / TRAINING_PAGE_SIZE));
-  const kindCounts = useMemo(() => {
-    const counts: Record<string, number> = {};
-    for (const item of library) {
-      counts[item.kind] = (counts[item.kind] ?? 0) + 1;
-    }
-    return counts;
-  }, [library]);
-  const previewUrl = previewItem ? previewUrls[previewItem.id] : undefined;
 
-  // 当前页带封面的素材批量签发直链：一次往返渲染整页封面，不再逐卡请求。
-  // 整批失败静默回退占位图标（标记失败避免同批无限重试）；刷新页面重试。
-  useEffect(() => {
-    if (loading || coverRequestInFlight.current) return;
-    const needed = items.filter(
-      (item) =>
-        item.has_cover &&
-        !coverUrls[item.id] &&
-        !coverFailedIds.includes(item.id),
-    );
-    if (needed.length === 0) return;
-    coverRequestInFlight.current = true;
-    const ids = needed.map((item) => item.id);
-    trainingMaterialCoverUrls(ids)
-      .then((urls) => {
-        setCoverUrls((current) => ({ ...current, ...urls }));
-        const missing = ids.filter((id) => !urls[id]);
-        if (missing.length > 0) {
-          setCoverFailedIds((current) => [
-            ...new Set([...current, ...missing]),
-          ]);
-        }
-      })
-      .catch(() => {
-        setCoverFailedIds((current) => [...new Set([...current, ...ids])]);
-      })
-      .finally(() => {
-        coverRequestInFlight.current = false;
-      });
-  }, [items, coverUrls, coverFailedIds, loading]);
+  function openExternalLink(item: TrainingMaterialPublicItem) {
+    const url = item.external_url.trim();
+    // 服务端只存 http/https；前端再兜一层，避免异常数据把非网页协议交给窗口打开。
+    if (!/^https?:\/\//i.test(url)) {
+      notify("该素材的跳转网址无效，请联系管理员更新。");
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 
   return (
     <section className="content-page content-materials">
       <header className="content-title content-material-title">
         <div>
           <h1>素材库</h1>
-          <p className="le-sub">平台统一提供的培训课程、示例视频与资料文档。</p>
+          <p className="le-sub">平台统一提供的培训课程、示例资料与文档链接。</p>
         </div>
       </header>
-      {/* 筛选区收敛为一行下划线页签 + 搜索框（对齐同行素材库的紧凑工具栏，
-          不让筛选占据版面）；标签降为小巧胶囊，仅在有标签时出现。 */}
       <div className="content-material-toolbar">
-        <div
-          className="content-view-switch"
-          role="tablist"
-          aria-label="素材类型"
-        >
-          {TRAINING_TABS.map((entry) => {
-            // 计数随标签筛选联动（标签变了全量重拉，计数天然联动）；
-            // 「全部」= 库内总数。
-            const count = entry.id
-              ? (kindCounts[entry.id] ?? 0)
-              : library.length;
-            return (
-              <button
-                key={entry.id || "all"}
-                type="button"
-                role="tab"
-                aria-selected={tab === entry.id}
-                className={tab === entry.id ? "is-active" : undefined}
-                onClick={() => {
-                  setTab(entry.id);
-                  setPage(1);
-                }}
-              >
-                {entry.label}
-                <small>{count}</small>
-              </button>
-            );
-          })}
-        </div>
         <input
           aria-label="搜索素材"
           className="content-material-search"
@@ -3944,6 +3755,53 @@ export function MaterialsPage() {
           ) : null}
         </fieldset>
       ) : null}
+      <div className="content-material-folders">
+        <nav
+          aria-label="素材文件夹路径"
+          className="content-material-breadcrumb"
+        >
+          <button
+            type="button"
+            className={activeFolder === "" ? "is-active" : undefined}
+            aria-current={activeFolder === "" ? "page" : undefined}
+            onClick={() => selectFolder("")}
+          >
+            全部素材
+          </button>
+          {breadcrumb.map((folder) => (
+            <span className="content-material-breadcrumb__item" key={folder.id}>
+              <Icon aria-hidden="true" name="chevron" size={12} />
+              <button
+                type="button"
+                className={folder.id === activeFolder ? "is-active" : undefined}
+                aria-current={folder.id === activeFolder ? "page" : undefined}
+                onClick={() => selectFolder(folder.id)}
+              >
+                {folder.title}
+              </button>
+            </span>
+          ))}
+        </nav>
+        {childFolders.length > 0 ? (
+          <section
+            aria-label="子文件夹"
+            className="content-material-folder-grid"
+          >
+            {childFolders.map((folder) => (
+              <button
+                key={folder.id}
+                type="button"
+                className="content-material-folder"
+                onClick={() => selectFolder(folder.id)}
+              >
+                <Icon aria-hidden="true" name="folder" size={18} />
+                <span>{folder.title}</span>
+                <small>{folder.material_count}</small>
+              </button>
+            ))}
+          </section>
+        ) : null}
+      </div>
       {error ? <p className="le-hint le-hint--error">{error}</p> : null}
       {loading ? (
         // 骨架屏占位（MATERIAL-UX P0）：加载形态与结果一致，不再跳变。
@@ -3956,10 +3814,20 @@ export function MaterialsPage() {
           ))}
         </div>
       ) : items.length === 0 ? (
-        keyword ? (
+        keyword || tags.length > 0 ? (
           <Empty
-            description="换个关键词，或清除标签筛选后再试。"
+            description="换个关键词，或清除标签、文件夹筛选后再试。"
             title="没有找到匹配的素材"
+          />
+        ) : activeFolder ? (
+          <Empty
+            action={
+              <Button variant="outline" onClick={() => selectFolder("")}>
+                返回全部素材
+              </Button>
+            }
+            description="这个文件夹里还没有上架的素材。"
+            title="暂无素材"
           />
         ) : (
           <Empty
@@ -3968,160 +3836,54 @@ export function MaterialsPage() {
                 刷新
               </Button>
             }
-            description="运营上传的培训素材会集中显示在这里。"
+            description="运营录入的培训素材会集中显示在这里。"
             title="暂无素材"
           />
         )
       ) : (
         <div className="content-material-grid">
-          {items.map((item) => {
-            const coverUrl = coverUrls[item.id];
-            return (
-              <article
-                className="content-material-card"
-                data-kind={item.kind}
-                key={item.id}
+          {items.map((item) => (
+            <article
+              className="content-material-card"
+              data-kind="link"
+              key={item.id}
+            >
+              {/* 点击整卡在软件端打开外部网址；下载与在线预览均已下线。 */}
+              <button
+                aria-label={`打开${item.title}`}
+                className="content-material-card__link"
+                onClick={() => openExternalLink(item)}
+                type="button"
               >
-                {/* 预览的唯一入口：点击封面打开弹层（下载已下线，卡片不再
-                    有按钮行）。封面是服务端上传时自动生成的直链图。 */}
-                <button
-                  aria-label={`预览${item.title}`}
-                  className="content-material-card__cover"
-                  disabled={busyId === item.id}
-                  onClick={() => void openPreview(item)}
-                  type="button"
+                <span
+                  className="content-material-card__placeholder"
+                  data-kind="link"
                 >
-                  {coverUrl && !coverFailedIds.includes(item.id) ? (
-                    <img
-                      alt=""
-                      loading="lazy"
-                      onError={() => void resignCover(item)}
-                      src={coverUrl}
-                    />
-                  ) : (
-                    <span
-                      className="content-material-card__placeholder"
-                      data-kind={item.kind}
-                    >
-                      <Icon
-                        aria-hidden="true"
-                        name={
-                          item.kind === "video"
-                            ? "video"
-                            : item.kind === "audio"
-                              ? "audio"
-                              : item.kind === "doc"
-                                ? "copy"
-                                : "image"
-                        }
-                        size={30}
-                      />
-                      <small>{item.kind_label}</small>
-                    </span>
-                  )}
-                  {item.kind === "video" &&
-                  coverUrl &&
-                  !coverFailedIds.includes(item.id) ? (
-                    <span
-                      aria-hidden="true"
-                      className="content-material-card__play"
-                    >
-                      <Icon name="play" size={16} />
+                  <Icon aria-hidden="true" name="link" size={24} />
+                </span>
+                <span className="content-material-card__body">
+                  <strong>{item.title}</strong>
+                  {item.description ? (
+                    <span className="content-material-card__desc">
+                      {item.description}
                     </span>
                   ) : null}
-                </button>
-                <div className="content-material-card__body">
-                  <strong>{item.title}</strong>
-                  {item.description ? <p>{item.description}</p> : null}
-                  <span className="content-material-card__meta">
-                    <em data-kind={item.kind}>{item.kind_label}</em>
-                    {formatMaterialSizeBytes(item.size_bytes)} ·{" "}
-                    {formatTaskTime(item.created_at)}
-                  </span>
-                </div>
-              </article>
-            );
-          })}
+                  {item.tags.length > 0 ? (
+                    <span className="content-material-card__meta">
+                      {item.tags.slice(0, 4).map((tag) => (
+                        <em key={tag}>#{tag}</em>
+                      ))}
+                    </span>
+                  ) : null}
+                </span>
+                <span aria-hidden="true" className="content-material-card__go">
+                  <Icon name="arrow" size={16} />
+                </span>
+              </button>
+            </article>
+          ))}
         </div>
       )}
-      {previewItem ? (
-        <div
-          aria-label="素材预览"
-          className="content-material-dialog"
-          role="dialog"
-        >
-          <div className="content-material-dialog__panel">
-            <header className="content-material-dialog__head">
-              <strong>{previewItem.title}</strong>
-              <button type="button" onClick={() => setPreviewItem(null)}>
-                关闭
-              </button>
-            </header>
-            <div className="content-material-dialog__body">
-              {isOfficeDoc(previewItem) ? (
-                <p className="le-hint">此格式暂不支持在线预览。</p>
-              ) : previewUrl ? (
-                previewItem.kind === "video" ? (
-                  // biome-ignore lint/a11y/useMediaCaption: 平台培训视频不提供字幕轨。
-                  <video
-                    autoPlay
-                    controls
-                    controlsList="nodownload"
-                    src={previewUrl}
-                    onError={(event) =>
-                      handlePreviewMediaError(event, previewItem)
-                    }
-                    onLoadedMetadata={(event) =>
-                      resumeAfterRelink(event, previewItem)
-                    }
-                    onTimeUpdate={trackPlaybackPosition}
-                  />
-                ) : previewItem.kind === "audio" ? (
-                  // biome-ignore lint/a11y/useMediaCaption: 平台培训音频不提供字幕轨。
-                  <audio
-                    autoPlay
-                    controls
-                    controlsList="nodownload"
-                    src={previewUrl}
-                    onError={(event) =>
-                      handlePreviewMediaError(event, previewItem)
-                    }
-                    onLoadedMetadata={(event) =>
-                      resumeAfterRelink(event, previewItem)
-                    }
-                    onTimeUpdate={trackPlaybackPosition}
-                  />
-                ) : previewItem.kind === "image" ? (
-                  <img
-                    alt={`${previewItem.title} 预览`}
-                    src={previewUrl}
-                    onError={() => void resignOnMediaError(previewItem)}
-                  />
-                ) : (
-                  <iframe
-                    src={previewUrl}
-                    title={`${previewItem.title} 预览`}
-                  />
-                )
-              ) : (
-                <p className="le-hint">正在获取预览地址…</p>
-              )}
-              {failedIds.includes(previewItem.id) ? (
-                <p className="le-hint le-hint--error">
-                  预览地址已失效。
-                  <button
-                    type="button"
-                    disabled={busyId === previewItem.id}
-                    onClick={() => void retryPreview(previewItem)}
-                  >
-                    重试
-                  </button>
-                </p>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
       {totalPages > 1 ? (
         <nav className="content-pagination" aria-label="培训素材分页">
           <button
