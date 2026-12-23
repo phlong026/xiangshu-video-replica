@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261211T1000_training_material_cover"
+HEAD_REVISION = "20261223T1000_training_material_links"
 
 
 def test_training_material_cos_locator_migration_and_lossless_downgrade(
@@ -189,6 +189,134 @@ def test_training_material_cos_locator_migration_and_lossless_downgrade(
                 "SELECT is_nullable FROM information_schema.columns "
                 "WHERE table_name = 'training_materials' AND column_name = 'remote_file_id'"
             ).fetchone() == ("NO",)
+    finally:
+        _drop_database("t06_migrate_test")
+
+
+def test_training_material_links_migration_and_lossless_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """培训素材外链 + 文件夹迁移：旧存储行转待补网址，link-only 行阻断降级。"""
+    from alembic import command
+    from sqlalchemy.exc import DBAPIError
+
+    monkeypatch.delenv("VIDEO_REPLICA_DATABASE_URL", raising=False)
+    previous = "20261211T1000_training_material_cover"
+    revision = "20261223T1000_training_material_links"
+    dsn = _rehearsal_dsn()
+    _drop_database("t06_migrate_test")
+    with psycopg.connect(_admin_dsn(), autocommit=True) as conn:
+        conn.execute('CREATE DATABASE "t06_migrate_test"')
+    config = _alembic_config(dsn.replace("postgresql://", "postgresql+psycopg://"))
+    try:
+        command.upgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO training_materials "
+                "(id,title,description,kind,object_key,storage_uri,remote_file_id,"
+                "content_type,file_suffix,size_bytes,sha256,tags,visible,created_by_user_id) "
+                "VALUES ('legacy-cos','历史课程','','doc',"
+                "'training-materials/legacy/file.pdf',"
+                "'cos://bucket/training-materials/legacy/file.pdf',NULL,"
+                "'application/pdf','.pdf',12,%s,'[]'::jsonb,1,'admin_u')",
+                ("1" * 64,),
+            )
+        command.upgrade(config, revision)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            row = conn.execute(
+                "SELECT visible, external_url, folder_id, storage_uri "
+                "FROM training_materials WHERE id = 'legacy-cos'"
+            ).fetchone()
+            assert row == (
+                0,
+                None,
+                None,
+                "cos://bucket/training-materials/legacy/file.pdf",
+            )
+            columns = {
+                row[0]: row[1]
+                for row in conn.execute(
+                    "SELECT column_name, is_nullable FROM information_schema.columns "
+                    "WHERE table_name = 'training_materials' "
+                    "AND column_name IN ('external_url','folder_id','kind','object_key',"
+                    "'content_type','file_suffix','size_bytes','sha256')"
+                )
+            }
+            assert all(value == "YES" for value in columns.values())
+            assert conn.execute(
+                "SELECT to_regclass('public.training_material_folders') IS NOT NULL"
+            ).fetchone() == (True,)
+            # 草稿可没有网址（visible=0）；上架无网址/非 http(s) 网址/既无网址也无历史定位均拒绝。
+            conn.execute(
+                "INSERT INTO training_materials "
+                "(id,title,description,tags,visible,created_by_user_id) "
+                "VALUES ('draft-link','草稿','','[]'::jsonb,0,'admin_u')"
+            )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(
+                    "INSERT INTO training_materials "
+                    "(id,title,description,tags,visible,created_by_user_id) "
+                    "VALUES ('published-no-url','上架无网址','','[]'::jsonb,1,'admin_u')"
+                )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(
+                    "INSERT INTO training_materials "
+                    "(id,title,description,external_url,tags,visible,created_by_user_id) "
+                    "VALUES ('bad-scheme','坏方案','','ftp://example.com/x','[]'::jsonb,0,'admin_u')"
+                )
+            conn.execute(
+                "INSERT INTO training_material_folders "
+                "(id,title,parent_id,sort_order,created_by_user_id) "
+                "VALUES ('folder-root','根目录',NULL,0,'admin_u'), "
+                "('folder-child','子目录','folder-root',0,'admin_u')"
+            )
+            conn.execute(
+                "INSERT INTO training_materials "
+                "(id,title,description,external_url,folder_id,tags,visible,created_by_user_id) "
+                "VALUES ('link-visible','外链素材','','https://example.com/x','folder-root',"
+                "'[]'::jsonb,1,'admin_u')"
+            )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(
+                    "INSERT INTO training_material_folders "
+                    "(id,title,parent_id,sort_order,created_by_user_id) "
+                    "VALUES ('self-parent','自引用','self-parent',0,'admin_u')"
+                )
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                conn.execute(
+                    "INSERT INTO training_materials "
+                    "(id,title,description,external_url,folder_id,tags,visible,created_by_user_id) "
+                    "VALUES ('bad-folder','坏文件夹','','https://example.com/x','missing',"
+                    "'[]'::jsonb,0,'admin_u')"
+                )
+
+        with pytest.raises(DBAPIError, match="link-only training materials exist"):
+            command.downgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (revision,)
+            conn.execute("DELETE FROM training_materials WHERE id IN ('draft-link','link-visible')")
+        command.downgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (previous,)
+            assert conn.execute(
+                "SELECT count(*) FROM information_schema.columns "
+                "WHERE table_name = 'training_materials' "
+                "AND column_name IN ('external_url','folder_id')"
+            ).fetchone() == (0,)
+            assert conn.execute(
+                "SELECT to_regclass('public.training_material_folders') IS NOT NULL"
+            ).fetchone() == (False,)
+            assert conn.execute(
+                "SELECT is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'training_materials' AND column_name = 'kind'"
+            ).fetchone() == ("NO",)
+            locator = conn.execute(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conname = 'ck_training_materials_storage_locator'"
+            ).fetchone()
+            assert locator is not None
+            assert "remote_file_id IS NOT NULL" in locator[0]
+        command.upgrade(config, revision)
     finally:
         _drop_database("t06_migrate_test")
 

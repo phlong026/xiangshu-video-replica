@@ -802,6 +802,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/studio/publish/copy/optimize": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Optimize Publish Copy */
+    post: operations["optimize_publish_copy_api_studio_publish_copy_optimize_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/studio/publish/accounts": {
     parameters: {
       query?: never;
@@ -1732,6 +1749,23 @@ export interface paths {
     put?: never;
     /** Create Oral Generation Task */
     post: operations["create_oral_generation_task_api_oral_tasks_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/oral/tasks/resolve-submission": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Resolve Oral Submission */
+    post: operations["resolve_oral_submission_api_oral_tasks_resolve_submission_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -3471,8 +3505,8 @@ export interface paths {
      * List Training Materials
      * @description 上架素材（置顶序优先，新→旧次之）。只读，客户无任何写入口。
      *
-     *     标签面（tag_facet）按**分页前的全量可见集合**聚合（评审 r1-P1-5）：
-     *     翻页之外的标签同样可选，筛选 chips 不随分页缩水。
+     *     ``folder_id`` 为空 = 全部可见素材；``__none__`` = 未分类；其余为指定文件夹
+     *     （只返回直接归属该文件夹的素材）。文件夹树与标签面按全量可见集合聚合。
      */
     get: operations["list_training_materials_api_training_materials_get"];
     put?: never;
@@ -3483,7 +3517,7 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/api/training-materials/{material_id}/download-url": {
+  "/api/control/training-materials/folders": {
     parameters: {
       query?: never;
       header?: never;
@@ -3493,22 +3527,17 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Create Training Material Download Url
-     * @description 签发 2 小时防盗链直链；仅保留预览用途。
-     *
-     *     下载功能已对客户下线（2026-12-11 拍板）：``purpose=download`` 显式拒绝，
-     *     旧版桌面端点「下载」会得到明确的业务错误而非静默失败；``download_count``
-     *     停止递增，字段保留仅供管理端查看历史。直链为「持有即访问」的公开 URL——
-     *     过期自动失效；界面在媒体 error 时重签并从断点续播。签发需登录会话。
+     * Create Training Material Folder
+     * @description 新建文件夹；``parent_id`` 为空 = 顶层。
      */
-    post: operations["create_training_material_download_url_api_training_materials__material_id__download_url_post"];
+    post: operations["create_training_material_folder_api_control_training_materials_folders_post"];
     delete?: never;
     options?: never;
     head?: never;
     patch?: never;
     trace?: never;
   };
-  "/api/training-materials/cover-urls": {
+  "/api/control/training-materials/folders/{folder_id}": {
     parameters: {
       query?: never;
       header?: never;
@@ -3516,38 +3545,20 @@ export interface paths {
       cookie?: never;
     };
     get?: never;
-    put?: never;
-    /**
-     * Create Training Material Cover Urls
-     * @description 客户侧批量封面直链：仅上架素材；需登录会话。
-     */
-    post: operations["create_training_material_cover_urls_api_training_materials_cover_urls_post"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/api/control/training-materials/cover-urls": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /**
-     * List Training Material Cover Urls Admin
-     * @description 管理端批量封面直链：不限上下架状态，供运营核对封面生成结果。
-     *
-     *     只读签发走 GET（逗号分隔 ids），与 CW-027 权限矩阵的读路由语义一致。
-     */
-    get: operations["list_training_material_cover_urls_admin_api_control_training_materials_cover_urls_get"];
     put?: never;
     post?: never;
-    delete?: never;
+    /**
+     * Delete Training Material Folder
+     * @description 删除文件夹：子文件夹与素材上移一级（顶层文件夹的内容回到未分类）。
+     */
+    delete: operations["delete_training_material_folder_api_control_training_materials_folders__folder_id__delete"];
     options?: never;
     head?: never;
-    patch?: never;
+    /**
+     * Update Training Material Folder
+     * @description 改名、移动（含移到顶层）或调整排序；不能移入自身/子孙，新层级不超过上限。
+     */
+    patch: operations["update_training_material_folder_api_control_training_materials_folders__folder_id__patch"];
     trace?: never;
   };
   "/api/control/training-materials": {
@@ -3562,29 +3573,9 @@ export interface paths {
     put?: never;
     /**
      * Create Training Material
-     * @description 上传：标签必填（JSON 数组）；文件流式处理，最大 2 GiB。
+     * @description 新增外链素材：标题/标签/网址必填校验，不保存任何文件。
      */
     post: operations["create_training_material_api_control_training_materials_post"];
-    delete?: never;
-    options?: never;
-    head?: never;
-    patch?: never;
-    trace?: never;
-  };
-  "/api/control/training-materials/{material_id}/direct-link": {
-    parameters: {
-      query?: never;
-      header?: never;
-      path?: never;
-      cookie?: never;
-    };
-    /**
-     * Get Training Material Direct Link
-     * @description 管理端复制用直链：不递增下载计数；软删拒绝签发（下架仍可签，便于预演）。
-     */
-    get: operations["get_training_material_direct_link_api_control_training_materials__material_id__direct_link_get"];
-    put?: never;
-    post?: never;
     delete?: never;
     options?: never;
     head?: never;
@@ -3603,14 +3594,15 @@ export interface paths {
     post?: never;
     /**
      * Delete Training Material
-     * @description 软删：客户立即不可见且无法重签直链；存储对象保留以便误删恢复。
+     * @description 软删：客户立即不可见；素材行保留（含历史存储引用），误删可恢复。
      */
     delete: operations["delete_training_material_api_control_training_materials__material_id__delete"];
     options?: never;
     head?: never;
     /**
      * Update Training Material
-     * @description 部分更新：非空字段覆盖；tags/sort_order/visible 用 None 表示不修改。
+     * @description 部分更新：title/description 传非空才改；tags/sort_order/visible 用 null 不改；
+     *     external_url 与 folder_id 支持显式 null（清空网址 / 移出文件夹）。
      */
     patch: operations["update_training_material_api_control_training_materials__material_id__patch"];
     trace?: never;
@@ -3993,6 +3985,31 @@ export interface paths {
      *     所有者的积分；``ARCHIVE_ONLY`` 路径重新排队恢复已付款成片的存档。
      */
     post: operations["retry_generation_record_api_control_generation_records__record_id__retry_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/control/generation-records/{record_id}/abandon": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Abandon Generation Record
+     * @description 放弃一条无回执的待核对视频任务并全额释放客户预占。
+     *
+     *     只收 ``SUBMISSION_UNCERTAIN`` 且没有任何服务商回执的任务——有回执必须走
+     *     对账，否则可能把已受理的付费提交判死。资金收尾复用生成域实战路径
+     *     （终态 CAS + 内部账单失败收口 + 公平队列槽归还），批次状态同事务收口。
+     *     同一把幂等钥匙重放时原样返回第一次的结果，不重复释放。
+     */
+    post: operations["abandon_generation_record_api_control_generation_records__record_id__abandon_post"];
     delete?: never;
     options?: never;
     head?: never;
@@ -4602,6 +4619,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-guide/seen": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Mark Replica Guide Seen
+     * @description 同账号共用一次引导回执，兼容已在旧客户端看过的用户。
+     */
+    post: operations["mark_replica_guide_seen_api_viral_replica_guide_seen_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/viral/replica-total-quote": {
     parameters: {
       query?: never;
@@ -4629,7 +4666,14 @@ export interface paths {
       path?: never;
       cookie?: never;
     };
-    get?: never;
+    /**
+     * List Replica Pipelines
+     * @description 账号级复刻任务列表：从受理到交付始终只有一条主记录。
+     *
+     *     ``project_id`` 供复刻页按项目取最近的一键记录：拆解阶段失败的管线还没把角色
+     *     写到项目上，手动页靠这条记录沿用它的角色版本。
+     */
+    get: operations["list_replica_pipelines_api_viral_replica_pipelines_get"];
     put?: never;
     /**
      * Initiate Replica Pipeline
@@ -4707,6 +4751,43 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/viral/replica-preflight": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Estimate Replica Preprocessing */
+    post: operations["estimate_replica_preprocessing_api_viral_replica_preflight_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/viral/replica-pipelines/{pipeline_id}/title": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /**
+     * Rename Replica Pipeline
+     * @description 改名仅影响这次复刻，同步已建立的成片批次。
+     */
+    patch: operations["rename_replica_pipeline_api_viral_replica_pipelines__pipeline_id__title_patch"];
+    trace?: never;
+  };
   "/api/viral/replica-pipelines/active": {
     parameters: {
       query?: never;
@@ -4716,7 +4797,7 @@ export interface paths {
     };
     /**
      * Find Active Replica Pipeline
-     * @description 从服务端恢复当前账号、当前视频的未完成任务，不信任本地缓存。
+     * @description 恢复当前视频的未完成任务或上一次可从原项目接手的首帧失败。
      */
     get: operations["find_active_replica_pipeline_api_viral_replica_pipelines_active_get"];
     put?: never;
@@ -10193,46 +10274,6 @@ export interface components {
       /** Recharge Step Fen */
       recharge_step_fen: number;
     };
-    /** Body_create_training_material_api_control_training_materials_post */
-    Body_create_training_material_api_control_training_materials_post: {
-      /** File */
-      file: string;
-      /**
-       * Title
-       * @default
-       */
-      title: string;
-      /**
-       * Description
-       * @default
-       */
-      description: string;
-      /**
-       * Tags
-       * @default
-       */
-      tags: string;
-      /**
-       * Sort Order
-       * @default 0
-       */
-      sort_order: number;
-      /**
-       * Visible
-       * @default true
-       */
-      visible: boolean;
-      /**
-       * Confirm
-       * @default false
-       */
-      confirm: boolean;
-      /**
-       * Reason
-       * @default
-       */
-      reason: string;
-    };
     /** Body_enqueue_global_simple_character_api_simple_characters_tasks_generate_post */
     Body_enqueue_global_simple_character_api_simple_characters_tasks_generate_post: {
       /** File */
@@ -10472,6 +10513,7 @@ export interface components {
         | "FRONT_FULL"
         | "LEFT_45"
         | "LEFT_SIDE"
+        | "LEFT_45_FACE"
         | "RIGHT_45"
         | "RIGHT_SIDE"
         | "IMPORTED_REFERENCE";
@@ -12530,6 +12572,8 @@ export interface components {
       updated_at: string;
       /** Display Name */
       display_name?: string | null;
+      /** Replica Pipeline Id */
+      replica_pipeline_id?: string | null;
       /** Source Batch Id */
       source_batch_id?: string | null;
       /** Source Task Id */
@@ -13404,7 +13448,8 @@ export interface components {
         | "unconfigured_rates"
         | "reconciliation"
         | "sensitive_events"
-        | "collection_budget";
+        | "collection_budget"
+        | "provider_balance_error";
       /**
        * Enabled
        * @default true
@@ -13492,6 +13537,11 @@ export interface components {
        * @enum {string}
        */
       purpose: "AVATAR" | "VOICE" | "AVATAR_CLONE" | "VOICE_CLONE";
+    };
+    /** OralSubmissionResolutionRequest */
+    OralSubmissionResolutionRequest: {
+      /** Idempotency Key */
+      idempotency_key: string;
     };
     /** OralTaskPageResponse */
     OralTaskPageResponse: {
@@ -14215,6 +14265,34 @@ export interface components {
       /** Created At */
       created_at: string;
     };
+    /** PublishCopyRequest */
+    PublishCopyRequest: {
+      /**
+       * Field
+       * @enum {string}
+       */
+      field: "title" | "description";
+      /**
+       * Platform
+       * @enum {string}
+       */
+      platform: "抖音" | "视频号" | "快手" | "小红书";
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /**
+       * Description
+       * @default
+       */
+      description: string;
+    };
+    /** PublishCopySuggestion */
+    PublishCopySuggestion: {
+      /** Text */
+      text: string;
+    };
     /** PublishReconcileRequest */
     PublishReconcileRequest: {
       /**
@@ -14714,6 +14792,14 @@ export interface components {
       /** Replace Device Id */
       replace_device_id: string;
     };
+    /** ReplicaGuideSeenRequest */
+    ReplicaGuideSeenRequest: {
+      /**
+       * Previously Seen
+       * @default false
+       */
+      previously_seen: boolean;
+    };
     /** ReplicaPipelineConfirmRequest */
     ReplicaPipelineConfirmRequest: {
       /** Quote Token */
@@ -14752,6 +14838,21 @@ export interface components {
       quote_token: string;
       /** Max Credits */
       max_credits: number;
+    };
+    /** ReplicaPipelineRenameRequest */
+    ReplicaPipelineRenameRequest: {
+      /** Title */
+      title: string;
+    };
+    /** ReplicaPreflightRequest */
+    ReplicaPreflightRequest: {
+      /**
+       * Mode
+       * @enum {string}
+       */
+      mode: "video" | "oral";
+      /** Duration Ms */
+      duration_ms: number;
     };
     /** ReplicaPromptTaskResponse */
     ReplicaPromptTaskResponse: {
@@ -15454,7 +15555,7 @@ export interface components {
        * Model
        * @description 发布该版本时使用的绘图模式；重新生成默认沿用。
        */
-      model: string | null;
+      model?: string | null;
       /** Scene Look Count */
       scene_look_count: number;
       /** Views */
@@ -16235,16 +16336,97 @@ export interface components {
        */
       priority: string;
     };
-    /**
-     * TrainingMaterialCoverUrlsRequest
-     * @description 批量封面签发的请求体；只读签发，不走管理写契约。
-     */
-    TrainingMaterialCoverUrlsRequest: {
+    /** TrainingMaterialCreateRequest */
+    TrainingMaterialCreateRequest: {
       /**
-       * Ids
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /**
+       * Description
+       * @default
+       */
+      description: string;
+      /**
+       * Tags
        * @default []
        */
-      ids: string[];
+      tags: string[];
+      /**
+       * External Url
+       * @default
+       */
+      external_url: string;
+      /** Folder Id */
+      folder_id?: string | null;
+      /**
+       * Sort Order
+       * @default 0
+       */
+      sort_order: number;
+      /**
+       * Visible
+       * @default true
+       */
+      visible: boolean;
+    };
+    /** TrainingMaterialFolderCreateRequest */
+    TrainingMaterialFolderCreateRequest: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /** Parent Id */
+      parent_id?: string | null;
+      /**
+       * Sort Order
+       * @default 0
+       */
+      sort_order: number;
+    };
+    /** TrainingMaterialFolderUpdateRequest */
+    TrainingMaterialFolderUpdateRequest: {
+      /**
+       * Confirm
+       * @default false
+       */
+      confirm: boolean;
+      /**
+       * Reason
+       * @default
+       */
+      reason: string;
+      /**
+       * Title
+       * @default
+       */
+      title: string;
+      /** Parent Id */
+      parent_id?: string | null;
+      /** Sort Order */
+      sort_order?: number | null;
     };
     /** TrainingMaterialUpdateRequest */
     TrainingMaterialUpdateRequest: {
@@ -16270,6 +16452,10 @@ export interface components {
       description: string;
       /** Tags */
       tags?: string[] | null;
+      /** External Url */
+      external_url?: string | null;
+      /** Folder Id */
+      folder_id?: string | null;
       /** Sort Order */
       sort_order?: number | null;
       /** Visible */
@@ -16388,6 +16574,8 @@ export interface components {
       character_version_id: string;
       /** Idempotency Key */
       idempotency_key: string;
+      /** Source Filename */
+      source_filename?: string | null;
     };
     /** UserResponse */
     UserResponse: {
@@ -19479,6 +19667,39 @@ export interface operations {
       };
     };
   };
+  optimize_publish_copy_api_studio_publish_copy_optimize_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PublishCopyRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PublishCopySuggestion"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   read_publish_accounts_api_studio_publish_accounts_get: {
     parameters: {
       query?: never;
@@ -21561,6 +21782,43 @@ export interface operations {
         content: {
           "application/json": {
             [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  resolve_oral_submission_api_oral_tasks_resolve_submission_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OralSubmissionResolutionRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: {
+              [key: string]: string;
+            } | null;
           };
         };
       };
@@ -25031,8 +25289,8 @@ export interface operations {
   list_training_materials_api_training_materials_get: {
     parameters: {
       query?: {
-        kind?: string;
         tag?: string;
+        folder_id?: string;
         page?: number;
         page_size?: number;
       };
@@ -25067,57 +25325,53 @@ export interface operations {
       };
     };
   };
-  create_training_material_download_url_api_training_materials__material_id__download_url_post: {
-    parameters: {
-      query?: {
-        purpose?: string;
-      };
-      header?: {
-        "X-Dev-User-Id"?: string | null;
-        Authorization?: string | null;
-      };
-      path: {
-        material_id: string;
-      };
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Successful Response */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
-        };
-      };
-      /** @description Validation Error */
-      422: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
-        };
-      };
-    };
-  };
-  create_training_material_cover_urls_api_training_materials_cover_urls_post: {
+  create_training_material_folder_api_control_training_materials_folders_post: {
     parameters: {
       query?: never;
-      header?: {
-        "X-Dev-User-Id"?: string | null;
-        Authorization?: string | null;
-      };
+      header?: never;
       path?: never;
       cookie?: never;
     };
     requestBody: {
       content: {
-        "application/json": components["schemas"]["TrainingMaterialCoverUrlsRequest"];
+        "application/json": components["schemas"]["TrainingMaterialFolderCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  delete_training_material_folder_api_control_training_materials_folders__folder_id__delete: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        folder_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AdminWriteContract"];
       };
     };
     responses: {
@@ -25143,16 +25397,20 @@ export interface operations {
       };
     };
   };
-  list_training_material_cover_urls_admin_api_control_training_materials_cover_urls_get: {
+  update_training_material_folder_api_control_training_materials_folders__folder_id__patch: {
     parameters: {
-      query?: {
-        ids?: string;
-      };
+      query?: never;
       header?: never;
-      path?: never;
+      path: {
+        folder_id: string;
+      };
       cookie?: never;
     };
-    requestBody?: never;
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TrainingMaterialFolderUpdateRequest"];
+      };
+    };
     responses: {
       /** @description Successful Response */
       200: {
@@ -25180,7 +25438,7 @@ export interface operations {
     parameters: {
       query?: {
         include_hidden?: boolean;
-        kind?: string;
+        folder_id?: string;
         tag?: string;
         search?: string;
         limit?: number;
@@ -25217,53 +25475,18 @@ export interface operations {
   create_training_material_api_control_training_materials_post: {
     parameters: {
       query?: never;
-      header?: {
-        "Idempotency-Key"?: string | null;
-      };
+      header?: never;
       path?: never;
       cookie?: never;
     };
     requestBody: {
       content: {
-        "multipart/form-data": components["schemas"]["Body_create_training_material_api_control_training_materials_post"];
+        "application/json": components["schemas"]["TrainingMaterialCreateRequest"];
       };
     };
     responses: {
       /** @description Successful Response */
-      200: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
-        };
-      };
-      /** @description Validation Error */
-      422: {
-        headers: {
-          [name: string]: unknown;
-        };
-        content: {
-          "application/json": components["schemas"]["HTTPValidationError"];
-        };
-      };
-    };
-  };
-  get_training_material_direct_link_api_control_training_materials__material_id__direct_link_get: {
-    parameters: {
-      query?: never;
-      header?: never;
-      path: {
-        material_id: string;
-      };
-      cookie?: never;
-    };
-    requestBody?: never;
-    responses: {
-      /** @description Successful Response */
-      200: {
+      201: {
         headers: {
           [name: string]: unknown;
         };
@@ -26044,6 +26267,43 @@ export interface operations {
     };
   };
   retry_generation_record_api_control_generation_records__record_id__retry_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        record_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AdminGenerationRetryRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  abandon_generation_record_api_control_generation_records__record_id__abandon_post: {
     parameters: {
       query?: never;
       header?: never;
@@ -27183,6 +27443,41 @@ export interface operations {
       };
     };
   };
+  mark_replica_guide_seen_api_viral_replica_guide_seen_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaGuideSeenRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: boolean;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   quote_replica_total_api_viral_replica_total_quote_post: {
     parameters: {
       query?: never;
@@ -27203,6 +27498,44 @@ export interface operations {
         };
         content: {
           "application/json": components["schemas"]["ReplicaTotalQuoteResponse"];
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  list_replica_pipelines_api_viral_replica_pipelines_get: {
+    parameters: {
+      query?: {
+        limit?: number;
+        cursor?: string | null;
+        project_id?: string | null;
+      };
+      header?: {
+        "X-Dev-User-Id"?: string | null;
+        Authorization?: string | null;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
         };
       };
       /** @description Validation Error */
@@ -27339,6 +27672,78 @@ export interface operations {
         content: {
           "application/json": {
             [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  estimate_replica_preprocessing_api_viral_replica_preflight_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaPreflightRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  rename_replica_pipeline_api_viral_replica_pipelines__pipeline_id__title_patch: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        pipeline_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ReplicaPipelineRenameRequest"];
+      };
+    };
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: string;
           };
         };
       };

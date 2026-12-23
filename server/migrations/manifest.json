@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261211T1000_training_material_cover"
+      "20261223T1000_training_material_links"
     ],
     "parents": {
       "001_core": null,
@@ -222,9 +222,10 @@
       "20261203T1000_training_material_cos": "20261125T1500_billing_review",
       "20261203T1100_replica_pipeline_list_indexes": "20261203T1000_training_material_cos",
       "20261205T1000_character_left_45_face_view": "20261203T1100_replica_pipeline_list_indexes",
-      "20261211T1000_training_material_cover": "20261205T1000_character_left_45_face_view"
+      "20261211T1000_training_material_cover": "20261205T1000_character_left_45_face_view",
+      "20261223T1000_training_material_links": "20261211T1000_training_material_cover"
     },
-    "revision_count": 200
+    "revision_count": 201
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1038,6 +1039,10 @@
     "20261211T1000_training_material_cover": {
       "file": "versions/20261211T1000_training_material_cover.py",
       "sha256": "3d6f855530db0c5d987f3f415ff6d0b8d2ac57d4cccf0a8c85c487e7b55e5864"
+    },
+    "20261223T1000_training_material_links": {
+      "file": "versions/20261223T1000_training_material_links.py",
+      "sha256": "ff16de346cf496d8757386288c4415db49372ebaca129cb39a84a4a92372efdc"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

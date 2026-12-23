@@ -3036,27 +3036,33 @@ export async function listMaterials(
   );
 }
 
-// --- 平台培训素材库（IA 改版第 5 项：客户只读）-------------------------------
+// --- 平台培训素材库（2026-12-23 改版：外链跳转 + 多级文件夹，客户只读）-------
 
-export type TrainingMaterialKind = "video" | "audio" | "image" | "doc";
+/** 文件夹树（扁平列表；parent_id 为空串表示顶层），material_count 为子树可见素材数。 */
+export interface TrainingMaterialFolder {
+  id: string;
+  title: string;
+  parent_id: string;
+  sort_order: number;
+  material_count: number;
+}
 
 export interface TrainingMaterialPublicItem {
   id: string;
   title: string;
   description: string;
-  kind: TrainingMaterialKind;
-  kind_label: string;
-  content_type: string;
-  file_suffix: string;
-  size_bytes: number;
   tags: string[];
-  /** 上传时已生成自动封面（视频抽帧/图片复用原文件）；无封面回退占位图标。 */
-  has_cover: boolean;
+  /** 跳转网址（http/https）；客户只读展示，点击后在软件端打开。 */
+  external_url: string;
+  /** 所属文件夹 id；空串表示未分类。 */
+  folder_id: string;
   created_at: string;
 }
 
 export interface TrainingMaterialPublicPage {
   items: TrainingMaterialPublicItem[];
+  /** 全量文件夹树（计数按可见素材子树聚合）。 */
+  folders: TrainingMaterialFolder[];
   /** 分页前全量可见集合的标签面（筛选 chips 不随分页缩水）。 */
   tag_facet: string[];
   page: number;
@@ -3064,18 +3070,22 @@ export interface TrainingMaterialPublicPage {
   total: number;
 }
 
+/** 未分类筛选用固定占位值；空串 = 全部可见素材。 */
+export const TRAINING_MATERIAL_UNCATEGORIZED = "__none__";
+
 export async function listTrainingMaterials(
   options: {
-    kind?: string;
-    /** 多选标签（AND 语义）；逗号拼接传给后端 tag 参数，单值向后兼容。 */
+    /** 多选标签（AND 语义）；逗号拼接传给后端 tag 参数。 */
     tags?: string[];
+    /** 文件夹筛选：空串=全部，__none__=未分类，其余为文件夹 id（直接归属）。 */
+    folderId?: string;
     page?: number;
     pageSize?: number;
   } = {},
 ): Promise<TrainingMaterialPublicPage> {
   const params = new URLSearchParams();
-  if (options.kind) params.set("kind", options.kind);
   if (options.tags?.length) params.set("tag", options.tags.join(","));
+  if (options.folderId) params.set("folder_id", options.folderId);
   if (options.page) params.set("page", String(options.page));
   if (options.pageSize) params.set("page_size", String(options.pageSize));
   const query = params.toString();
@@ -3083,35 +3093,6 @@ export async function listTrainingMaterials(
     `/api/training-materials${query ? `?${query}` : ""}`,
     "读取培训素材失败",
   );
-}
-
-export async function trainingMaterialDownloadUrl(
-  materialId: string,
-  purpose: "preview" = "preview",
-): Promise<string> {
-  const result = await requestApiJson<{ url: string }>(
-    `/api/training-materials/${encodeURIComponent(materialId)}/download-url?purpose=${purpose}`,
-    "获取预览地址失败",
-    { method: "POST" },
-  );
-  return resolveManagedMediaUrl(result.url);
-}
-
-/** 批量签发封面直链（短时效防盗链，有效期由服务端统一定义）；无封面/已下架的 id 不出现在结果里。 */
-export async function trainingMaterialCoverUrls(
-  materialIds: string[],
-): Promise<Record<string, string>> {
-  if (materialIds.length === 0) return {};
-  const result = await requestApiJson<{ urls: Record<string, string> }>(
-    "/api/training-materials/cover-urls",
-    "获取封面地址失败",
-    { method: "POST", body: JSON.stringify({ ids: materialIds }) },
-  );
-  const resolved: Record<string, string> = {};
-  for (const [id, url] of Object.entries(result.urls ?? {})) {
-    resolved[id] = resolveManagedMediaUrl(url);
-  }
-  return resolved;
 }
 
 export async function resolveMaterials(

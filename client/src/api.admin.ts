@@ -1734,25 +1734,29 @@ export async function deleteAnnouncement(input: {
   );
 }
 
-// --- IA 改版第 5 项：平台培训素材库-------------------------------------------
+// --- 平台培训素材库（2026-12-23 改版：外链跳转 + 多级文件夹）------------------
 
-export type TrainingMaterialKind = "video" | "audio" | "image" | "doc";
+/** 管理端文件夹树节点（扁平列表；parent_id 空串 = 顶层）。 */
+export interface TrainingMaterialFolder {
+  id: string;
+  title: string;
+  parent_id: string;
+  sort_order: number;
+  material_count: number;
+}
 
 export interface TrainingMaterialItem {
   id: string;
   title: string;
   description: string;
-  kind: TrainingMaterialKind;
-  kind_label: string;
-  content_type: string;
-  file_suffix: string;
-  size_bytes: number;
   tags: string[];
   sort_order: number;
   visible: boolean;
+  /** 跳转网址；空串 = 存量待补网址（对客户隐藏）。 */
+  external_url: string;
+  /** 所属文件夹 id；空串 = 未分类。 */
+  folder_id: string;
   download_count: number;
-  /** 上传时已生成自动封面；无封面行在列表卡上回退类型占位。 */
-  has_cover: boolean;
   created_by: string;
   created_at: string;
   updated_at: string;
@@ -1760,6 +1764,7 @@ export interface TrainingMaterialItem {
 
 export interface TrainingMaterialPage {
   items: TrainingMaterialItem[];
+  folders: TrainingMaterialFolder[];
   tag_facet: string[];
   total: number;
   limit: number;
@@ -1769,7 +1774,7 @@ export interface TrainingMaterialPage {
 export async function listTrainingMaterials(
   options: {
     includeHidden?: boolean;
-    kind?: string;
+    folderId?: string;
     tag?: string;
     /** 标题/说明模糊搜索（服务端 ILIKE）。 */
     search?: string;
@@ -1779,7 +1784,7 @@ export async function listTrainingMaterials(
 ): Promise<TrainingMaterialPage> {
   const params = new URLSearchParams();
   if (options.includeHidden === false) params.set("include_hidden", "false");
-  if (options.kind) params.set("kind", options.kind);
+  if (options.folderId) params.set("folder_id", options.folderId);
   if (options.tag) params.set("tag", options.tag);
   if (options.search?.trim()) params.set("search", options.search.trim());
   if (options.limit !== undefined) params.set("limit", String(options.limit));
@@ -1817,25 +1822,61 @@ export async function updateDisplaySetting(input: {
   );
 }
 
+/** 新增外链素材：只保存标题/说明/标签/分类/排序/跳转网址，不上传文件。 */
+export async function createTrainingMaterial(input: {
+  title: string;
+  description: string;
+  tags: string[];
+  externalUrl: string;
+  folderId?: string | null;
+  sortOrder: number;
+  visible: boolean;
+  reason: string;
+  idempotencyKey?: string;
+}): Promise<{ id: string }> {
+  return adminWrite(
+    "/api/control/training-materials",
+    {
+      title: input.title,
+      description: input.description,
+      tags: input.tags,
+      external_url: input.externalUrl,
+      folder_id: input.folderId ?? null,
+      sort_order: input.sortOrder,
+      visible: input.visible,
+    },
+    input.reason,
+    "新增培训素材失败",
+    input.idempotencyKey,
+    "POST",
+  );
+}
+
+/** 部分更新：未传的字段保持不变；externalUrl/folderId 显式传 null 表示清空/移出。 */
 export async function updateTrainingMaterial(input: {
   id: string;
   title?: string;
   description?: string;
   tags?: string[];
+  externalUrl?: string | null;
+  folderId?: string | null;
   sortOrder?: number;
   visible?: boolean;
   reason: string;
   idempotencyKey?: string;
 }): Promise<{ id: string }> {
+  const payload: Record<string, unknown> = {
+    title: input.title ?? "",
+    description: input.description ?? "",
+    tags: input.tags ?? null,
+    sort_order: input.sortOrder ?? null,
+    visible: input.visible ?? null,
+  };
+  if ("externalUrl" in input) payload.external_url = input.externalUrl ?? null;
+  if ("folderId" in input) payload.folder_id = input.folderId ?? null;
   return adminWrite(
     `/api/control/training-materials/${encodeURIComponent(input.id)}`,
-    {
-      title: input.title ?? "",
-      description: input.description ?? "",
-      tags: input.tags ?? null,
-      sort_order: input.sortOrder ?? null,
-      visible: input.visible ?? null,
-    },
+    payload,
     input.reason,
     "修改培训素材失败",
     input.idempotencyKey,
@@ -1858,186 +1899,62 @@ export async function deleteTrainingMaterial(input: {
   );
 }
 
-/** 管理端复制用直链（2 小时时效）：分享给客户前复制，到期后重取即可。 */
-export async function fetchTrainingMaterialDirectLink(
-  materialId: string,
-): Promise<{
-  url: string;
-  expires_at: string;
+export async function createTrainingMaterialFolder(input: {
   title: string;
-  file_suffix: string;
-}> {
-  return adminRead(
-    `/api/control/training-materials/${encodeURIComponent(materialId)}/direct-link`,
-    "获取直链失败",
-  );
-}
-
-/** 管理端批量封面直链（2 小时时效）：核对上传素材的自动封面生成结果。
- *
- * 只读签发走 GET（CW-027 权限矩阵按读路由核销），无需写契约或 CSRF。
- */
-export async function fetchTrainingMaterialCoverUrls(
-  materialIds: string[],
-): Promise<Record<string, string>> {
-  if (materialIds.length === 0) return {};
-  const query = encodeURIComponent(materialIds.join(","));
-  const result = await adminRead<{ urls?: Record<string, string> }>(
-    `/api/control/training-materials/cover-urls?ids=${query}`,
-    "获取封面地址失败",
-  );
-  return result.urls ?? {};
-}
-
-// 浏览器上传要覆盖慢速办公网络以及服务端接收完文件后转存 COS 的时间。
-// 按 256 KiB/s 估算传输时间，再预留 10 分钟处理窗口，避免 2 GiB 文件被旧的
-// 固定 10 分钟客户端超时提前中断。
-const TRAINING_UPLOAD_MIN_BYTES_PER_SECOND = 256 * 1024;
-const TRAINING_UPLOAD_PROCESSING_BUFFER_MS = 10 * 60 * 1000;
-const TRAINING_UPLOAD_SESSION_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
-const TRAINING_UPLOAD_SESSION_REFRESH_TIMEOUT_MS = 5_000;
-
-function trainingUploadTimeoutMs(sizeBytes: number): number {
-  const transferMs =
-    Math.ceil(sizeBytes / TRAINING_UPLOAD_MIN_BYTES_PER_SECOND) * 1000;
-  return TRAINING_UPLOAD_PROCESSING_BUFFER_MS + transferMs;
-}
-
-function trainingUploadSessionActivity(csrfAtStart: string): {
-  noteProgress: (loadedBytes: number) => void;
-  stop: () => void;
-} {
-  let stopped = false;
-  let lastLoadedBytes = 0;
-  let lastRefreshAt = 0;
-  let activeRefresh: AbortController | null = null;
-
-  const refresh = () => {
-    if (
-      stopped ||
-      activeRefresh !== null ||
-      getAdminCsrfToken() !== csrfAtStart
-    ) {
-      return;
-    }
-    lastRefreshAt = Date.now();
-    const controller = new AbortController();
-    activeRefresh = controller;
-    const timeout = window.setTimeout(
-      () => controller.abort(),
-      TRAINING_UPLOAD_SESSION_REFRESH_TIMEOUT_MS,
-    );
-    // 这个 GET 在服务端只读取当前会话并刷新活动时间。响应里的 CSRF 不消费，
-    // 401/网络失败也不触发全局会话处理，避免迟到响应污染后来登录的会话。
-    void fetch(`${apiBaseUrl()}/api/control/admin/session`, {
-      method: "GET",
-      credentials: "include",
-      cache: "no-store",
-      signal: controller.signal,
-    })
-      .catch(() => undefined)
-      .finally(() => {
-        window.clearTimeout(timeout);
-        if (activeRefresh === controller) activeRefresh = null;
-      });
-  };
-
-  refresh();
-  return {
-    noteProgress(loadedBytes) {
-      if (stopped || loadedBytes <= lastLoadedBytes) return;
-      lastLoadedBytes = loadedBytes;
-      if (
-        Date.now() - lastRefreshAt >=
-        TRAINING_UPLOAD_SESSION_REFRESH_INTERVAL_MS
-      ) {
-        refresh();
-      }
-    },
-    stop() {
-      stopped = true;
-      activeRefresh?.abort();
-      activeRefresh = null;
-    },
-  };
-}
-
-/** 上传走 XHR（fetch 无上传进度）；大视频的进度条是运营的必要反馈。
- * 写契约的 confirm/reason 与 Idempotency-Key 以 multipart 表单 + 头送达，
- * 与后端 TrainingMaterialCreateContract 的服务端组包口径一致。 */
-export function uploadTrainingMaterial(input: {
-  file: File;
-  title: string;
-  description: string;
-  tags: string[];
-  sortOrder: number;
-  visible: boolean;
+  parentId?: string | null;
+  sortOrder?: number;
   reason: string;
   idempotencyKey?: string;
-  onProgress?: (percent: number) => void;
 }): Promise<{ id: string }> {
-  return new Promise((resolve, reject) => {
-    const csrf = requireCsrfToken();
-    const form = new FormData();
-    form.set("file", input.file, input.file.name);
-    form.set("title", input.title);
-    form.set("description", input.description);
-    form.set("tags", JSON.stringify(input.tags));
-    form.set("sort_order", String(input.sortOrder));
-    form.set("visible", input.visible ? "true" : "false");
-    form.set("confirm", "true");
-    form.set("reason", input.reason);
-    const request = new XMLHttpRequest();
-    request.open("POST", `${apiBaseUrl()}/api/control/training-materials`);
-    request.withCredentials = true;
-    request.timeout = trainingUploadTimeoutMs(input.file.size);
-    request.setRequestHeader(CSRF_HEADER, csrf);
-    request.setRequestHeader(
-      IDEMPOTENCY_KEY_HEADER,
-      input.idempotencyKey ?? newIdempotencyKey(),
-    );
-    const sessionActivity = trainingUploadSessionActivity(csrf);
-    request.upload.onprogress = (event) => {
-      sessionActivity.noteProgress(event.loaded);
-      if (event.lengthComputable && event.total > 0) {
-        // 100% 会让界面进入服务端保存阶段，传输中不能提前进位。
-        input.onProgress?.(
-          Math.min(100, Math.floor((event.loaded / event.total) * 100)),
-        );
-      }
-    };
-    request.onload = () => {
-      sessionActivity.stop();
-      if (request.status >= 200 && request.status < 300) {
-        try {
-          resolve(JSON.parse(request.responseText) as { id: string });
-        } catch {
-          resolve({ id: "" });
-        }
-        return;
-      }
-      void parseActivationError(
-        new Response(request.responseText, {
-          status: request.status,
-          headers: { "content-type": "application/json" },
-        }),
-        "上传培训素材失败",
-      ).then(reject, () => reject(new Error("上传培训素材失败")));
-    };
-    request.onerror = () => {
-      sessionActivity.stop();
-      reject(new Error("上传培训素材失败（网络中断）"));
-    };
-    request.ontimeout = () => {
-      sessionActivity.stop();
-      reject(new Error("上传培训素材超时，请重试。"));
-    };
-    request.onabort = () => {
-      sessionActivity.stop();
-      reject(new Error("上传培训素材已取消。"));
-    };
-    request.send(form);
-  });
+  return adminWrite(
+    "/api/control/training-materials/folders",
+    {
+      title: input.title,
+      parent_id: input.parentId ?? null,
+      sort_order: input.sortOrder ?? 0,
+    },
+    input.reason,
+    "新建文件夹失败",
+    input.idempotencyKey,
+    "POST",
+  );
+}
+
+export async function updateTrainingMaterialFolder(input: {
+  id: string;
+  title?: string;
+  parentId?: string | null;
+  sortOrder?: number;
+  reason: string;
+  idempotencyKey?: string;
+}): Promise<{ id: string }> {
+  const payload: Record<string, unknown> = {};
+  if (input.title !== undefined) payload.title = input.title;
+  if ("parentId" in input) payload.parent_id = input.parentId ?? null;
+  if (input.sortOrder !== undefined) payload.sort_order = input.sortOrder;
+  return adminWrite(
+    `/api/control/training-materials/folders/${encodeURIComponent(input.id)}`,
+    payload,
+    input.reason,
+    "修改文件夹失败",
+    input.idempotencyKey,
+    "PATCH",
+  );
+}
+
+export async function deleteTrainingMaterialFolder(input: {
+  id: string;
+  reason: string;
+  idempotencyKey?: string;
+}): Promise<{ id: string; deleted: boolean }> {
+  return adminWrite(
+    `/api/control/training-materials/folders/${encodeURIComponent(input.id)}`,
+    {},
+    input.reason,
+    "删除文件夹失败",
+    input.idempotencyKey,
+    "DELETE",
+  );
 }
 
 // --- M3 客户运营 v2（ADM-10）--------------------------------------------------
