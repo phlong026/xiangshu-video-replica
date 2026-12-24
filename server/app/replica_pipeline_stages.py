@@ -884,9 +884,15 @@ def _first_frame_source_frames(
             "FIRST_FRAME_OPENING_UNVERIFIED",
             "请在原项目的第一镜头中标明要替换的人物，例如位置或穿着，再继续准备首帧。",
         )
-    if not source_only and payload.get("semantic_quality_status", "VERIFIED") != "VERIFIED":
+    semantic_status = payload.get("semantic_quality_status", "VERIFIED")
+    if not source_only and semantic_status != "VERIFIED":
+        # 逐帧检查没做成（视觉模型没返回结果，UNAVAILABLE）是瞬时故障：按阶段重试
+        # 重新抽帧并重新检查，最多 MAX_STAGE_RETRIES 次；检查器没配置
+        # （NOT_REQUESTED）是配置问题，重试也不会变好，直接转手动。
         return _failed(
-            "FIRST_FRAME_ALIGNMENT_REQUIRED", "开场画面未完成逐帧检查，请在原项目核对人数和清晰度。"
+            "FIRST_FRAME_ALIGNMENT_REQUIRED",
+            "开场画面未完成逐帧检查，请在原项目核对人数和清晰度。",
+            retryable=semantic_status == "UNAVAILABLE",
         )
     start, end = opening.get("start_time"), opening.get("end_time")
     candidates = payload.get("candidates")

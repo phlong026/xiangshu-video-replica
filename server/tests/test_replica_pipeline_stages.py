@@ -1711,8 +1711,99 @@ def test_partial_inspection_cannot_authorize_first_frame(
     _release_for_next_round(biz, pipeline_id)
     result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
     assert result.failure_code == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    # 逐帧检查没做成（模型没返回）是瞬时故障，可重试；检查器没配置是确定性的。
+    assert result.retryable is (quality == "UNAVAILABLE")
     assert "source_confirm_kwargs" not in _stub_domains
     assert "first_frame_enqueue_kwargs" not in _stub_domains
+
+
+def test_unavailable_frame_inspection_retries_before_failing(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """逐帧检查没做成时先重新抽帧重检，重试预算内检查恢复就照常推进。"""
+    slot = "ff-inspect-retry"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    _stub_domains["version_payload"]["sfc-1"]["semantic_quality_status"] = "UNAVAILABLE"
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "retrying"
+
+    row = biz.execute(
+        "SELECT status, stage, stage_retry_no, first_frame_task_id, stage_detail "
+        "FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    assert row["stage_retry_no"] == 1
+    assert "sourceFrameTaskId" not in row["stage_detail"]["firstFrame"]
+    assert "source_confirm_kwargs" not in _stub_domains
+    assert _stub_domains["source_enqueue_count"] == 1
+
+    # 重试：按新的尝试序号重新入队抽帧任务，操作键换新键。
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+    assert _stub_domains["source_enqueue_count"] == 2
+    assert _stub_domains["source_enqueue_kwargs"]["idempotency_key"] == rp.stage_operation_key(
+        pipeline_id, f"{rp.STAGE_FIRST_FRAME}:source", 1
+    )
+
+    # 重试后的新任务 sf-2 检查恢复：按新版本照常选帧、进入候选阶段。
+    _stub_domains["sub_status"][("source_frame_tasks", "sf-2")] = (
+        "SUCCEEDED",
+        {"result_version_id": "sfc-2", "error_code": None, "retryable": 0},
+    )
+    _stub_domains["version_payload"]["sfc-2"] = {
+        **_stub_domains["version_payload"]["sfc-1"],
+        "semantic_quality_status": "VERIFIED",
+    }
+    _release_for_next_round(biz, pipeline_id)
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+
+    assert _stub_domains["source_confirm_kwargs"]["source_frame_asset_id"] == "sfa"
+    assert _stub_domains["first_frame_enqueue_kwargs"]["quantity"] == 3
+    row = biz.execute(
+        "SELECT stage_retry_no, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    # 重试计数在阶段推进时才清零；首帧阶段内保持本次已用次数。
+    assert row["stage_retry_no"] == 1
+    assert row["stage_detail"]["firstFrame"]["substage"] == "candidates"
+
+
+def test_unavailable_frame_inspection_fails_after_retry_budget(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """逐帧检查一直做不成：用完重试预算后按原错误码转手动，不发起付费首帧。"""
+    slot = "ff-inspect-exhausted"
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    _stub_domains["version_payload"]["sfc-1"]["semantic_quality_status"] = "UNAVAILABLE"
+    for number in (2, 3):
+        _stub_domains["sub_status"][("source_frame_tasks", f"sf-{number}")] = (
+            "SUCCEEDED",
+            {"result_version_id": f"sfc-{number}", "error_code": None, "retryable": 0},
+        )
+        _stub_domains["version_payload"][f"sfc-{number}"] = {
+            **_stub_domains["version_payload"]["sfc-1"],
+            "semantic_quality_status": "UNAVAILABLE",
+        }
+
+    outcomes: list[str] = []
+    for _ in range(6):
+        _release_for_next_round(biz, pipeline_id)
+        outcomes.append(stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)))
+
+    # 入队→检查不可用→重试，两轮重试预算用完后落失败出口。
+    assert outcomes == ["waiting", "retrying", "waiting", "retrying", "waiting", "failed"]
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FAILED
+    assert row["stage_detail"]["failureCode"] == "FIRST_FRAME_ALIGNMENT_REQUIRED"
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
+    assert "source_confirm_kwargs" not in _stub_domains
 
 
 def test_first_framing_requires_person_count_evidence_before_paid_generation(
