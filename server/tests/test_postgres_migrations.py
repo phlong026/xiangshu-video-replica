@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261223T1000_training_material_links"
+HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
 
 
 def test_training_material_cos_locator_migration_and_lossless_downgrade(
@@ -317,6 +317,76 @@ def test_training_material_links_migration_and_lossless_downgrade(
             assert locator is not None
             assert "remote_file_id IS NOT NULL" in locator[0]
         command.upgrade(config, revision)
+    finally:
+        _drop_database("t06_migrate_test")
+
+
+def test_replica_pipeline_diagnostic_refs_migration_and_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """编排任务短编号迁移：历史行回填、新行经触发器登记；降级只撤销本类型。"""
+    from alembic import command
+
+    monkeypatch.delenv("VIDEO_REPLICA_DATABASE_URL", raising=False)
+    previous = "20261223T1000_training_material_links"
+    revision = "20261224T1000_replica_pipeline_diagnostic_refs"
+    dsn = _rehearsal_dsn()
+    _drop_database("t06_migrate_test")
+    with psycopg.connect(_admin_dsn(), autocommit=True) as conn:
+        conn.execute('CREATE DATABASE "t06_migrate_test"')
+    config = _alembic_config(dsn.replace("postgresql://", "postgresql+psycopg://"))
+    insert_sql = (
+        "INSERT INTO replica_pipeline_tasks (id, owner_user_id, project_id, platform, "
+        "video_id, request_hash, status, stage, idempotency_key, next_poll_at) "
+        "VALUES (%s, 'u-1', 'p-1', 'douyin', %s, 'h', 'FAILED', 'first_frame:failed', %s, now())"
+    )
+
+    def _short_ref(value: str) -> bool:
+        return len(value) == 8 and all(ch in "0123456789ABCDEF" for ch in value)
+
+    try:
+        command.upgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(insert_sql, ("rplc-legacy", "v-1", "ik-legacy"))
+            assert (
+                conn.execute(
+                    "SELECT count(*) FROM task_diagnostic_refs WHERE task_type='REPLICA_PIPELINE'"
+                ).fetchone()[0]
+                == 0
+            )
+        command.upgrade(config, revision)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            rows = conn.execute(
+                "SELECT task_id, short_ref FROM task_diagnostic_refs "
+                "WHERE task_type='REPLICA_PIPELINE'"
+            ).fetchall()
+            assert [row[0] for row in rows] == ["rplc-legacy"]
+            assert _short_ref(rows[0][1])
+            conn.execute(insert_sql, ("rplc-new", "v-2", "ik-new"))
+            fresh = conn.execute(
+                "SELECT short_ref FROM task_diagnostic_refs "
+                "WHERE task_type='REPLICA_PIPELINE' AND task_id='rplc-new'"
+            ).fetchone()
+            assert fresh is not None and _short_ref(fresh[0])
+        command.downgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            assert (
+                conn.execute(
+                    "SELECT count(*) FROM task_diagnostic_refs WHERE task_type='REPLICA_PIPELINE'"
+                ).fetchone()[0]
+                == 0
+            )
+            own_trigger = conn.execute(
+                "SELECT count(*) FROM pg_trigger WHERE tgname='capture_task_diagnostic_ref' "
+                "AND tgrelid='replica_pipeline_tasks'::regclass"
+            ).fetchone()[0]
+            assert own_trigger == 0
+            # 其它任务类型的触发器不受影响。
+            other_trigger = conn.execute(
+                "SELECT count(*) FROM pg_trigger WHERE tgname='capture_task_diagnostic_ref' "
+                "AND tgrelid='generation_tasks'::regclass"
+            ).fetchone()[0]
+            assert other_trigger == 1
     finally:
         _drop_database("t06_migrate_test")
 

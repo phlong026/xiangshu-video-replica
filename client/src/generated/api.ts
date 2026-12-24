@@ -13449,7 +13449,8 @@ export interface components {
         | "reconciliation"
         | "sensitive_events"
         | "collection_budget"
-        | "provider_balance_error";
+        | "provider_balance_error"
+        | "uncertain_generation_review";
       /**
        * Enabled
        * @default true

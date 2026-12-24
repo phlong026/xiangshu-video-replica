@@ -1297,6 +1297,9 @@ function ReplicaPipelineControl({
   const frameCandidates = Array.isArray(frameReview?.assetIds)
     ? frameReview.assetIds.filter((id): id is string => typeof id === "string")
     : [];
+  // 源画面或人物在原项目里换过，之前的候选整体失效：明说要去原项目重新生成，
+  // 否则客户看到空白候选区会以为卡住。
+  const reviewInputsChanged = frameReview?.inputsChanged === true;
   const sourceFrameAssetId =
     typeof firstFrame?.sourceFrameAssetId === "string"
       ? firstFrame.sourceFrameAssetId
@@ -1479,7 +1482,13 @@ function ReplicaPipelineControl({
               alt={sourceFrameTime ? `原片 ${sourceFrameTime} 秒` : "原片画面"}
             />
           )}
-          <p>选一张与第一镜头衔接的首帧，再核对成片费用。</p>
+          {reviewInputsChanged ? (
+            <p>
+              源画面或人物已更新，之前的候选不再可用。请在原项目重新生成首帧并选定，选定后会自动继续。
+            </p>
+          ) : (
+            <p>选一张与第一镜头衔接的首帧，再核对成片费用。</p>
+          )}
           <div className="replica-opening-candidates">
             {frameCandidates.map((assetId, index) => (
               <ReplicaFramePreview

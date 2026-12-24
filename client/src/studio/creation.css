@@ -2755,6 +2755,17 @@
   white-space: nowrap;
 }
 
+/* 首帧被分镜/保存状态拦住时，原因紧跟操作带高亮显示，避免按钮禁用后毫无反馈。 */
+.first-frame-selection--banded .first-frame-blocked-reason {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(224, 168, 63, 0.35);
+  border-radius: 6px;
+  background: rgba(224, 168, 63, 0.08);
+  color: #ffcf8a;
+  font-size: var(--font-label);
+}
+
 /* 复刻页第 2 节（置换首帧）：源画面独占一行，下面一行两栏三带对齐。
    选择器带上 .creation-replica 是为了与页面上方
    .creation-workflow-section > .creation-replacement 的特异性持平，

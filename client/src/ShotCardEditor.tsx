@@ -1,9 +1,12 @@
+import { useState } from "react";
 import type { ShotCard, ShotConsistencyIssue, ShotMotion } from "./api";
 import { RawShotFactsRepair, ShotFactsEditor } from "./ShotFactsEditor";
 import {
+  AUTO_FIXABLE_SHOT_ISSUE_CODES,
   formatShotFacts,
   invalidateShotEvidence,
   readShotFacts,
+  repairShotConsistencyConflicts,
   shotFactsView,
 } from "./shotFacts";
 
@@ -75,6 +78,8 @@ const SHOT_TEXT_FIELDS = [
   { key: "spoken_text", label: "原口播" },
   { key: "transition", label: "转场" },
 ] as const;
+
+const SHOT_COLUMN_COUNT = SHOT_TEXT_FIELDS.length + 3;
 
 const CLIPBOARD_HEADERS = [
   "镜头编号",
@@ -315,6 +320,36 @@ export function ShotCardEditor({
   // 旧拆解结果没有 motion，编译只能退回 action 文本——整条成片会偏静止且
   // 用户毫不知情（服务端只记日志）。在这里把缺运动的镜头显式摆出来（T11）。
   const missingMotionIds = missingMotionShotIds(shots);
+  const [collapsedShots, setCollapsedShots] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const toggleShot = (index: number) =>
+    setCollapsedShots((current) => {
+      const next = new Set(current);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  const allCollapsed =
+    shots.length > 0 && shots.every((_, index) => collapsedShots.has(index));
+  const toggleAllShots = () => {
+    setCollapsedShots(
+      allCollapsed ? new Set() : new Set(shots.map((_, index) => index)),
+    );
+  };
+  const issueShotIds = new Set(
+    issues.flatMap((issue) => (issue.shot_id ? [issue.shot_id.trim()] : [])),
+  );
+  const autoFixableIssues = issues.filter((issue) =>
+    AUTO_FIXABLE_SHOT_ISSUE_CODES.has(issue.code),
+  );
+  const applyAutoFix = () => {
+    if (readOnly) return;
+    const { shots: repaired } = repairShotConsistencyConflicts(shots, issues);
+    repaired.forEach((shot, index) => {
+      if (shot !== shots[index]) onChange(index, shot);
+    });
+  };
 
   return (
     <div className="shot-table-wrap">
@@ -333,6 +368,15 @@ export function ShotCardEditor({
               </li>
             ))}
           </ul>
+          {autoFixableIssues.length > 0 && !readOnly ? (
+            <button
+              className="shot-table__auto-fix"
+              onClick={applyAutoFix}
+              type="button"
+            >
+              自动修正 {autoFixableIssues.length} 项
+            </button>
+          ) : null}
         </div>
       ) : null}
       {missingMotionIds.length ? (
@@ -341,6 +385,15 @@ export function ShotCardEditor({
           尚未识别运动信息，建议核对，或在「运动」列补充。
         </p>
       ) : null}
+      <div className="shot-table-toolbar">
+        <button
+          className="shot-table-fold"
+          onClick={toggleAllShots}
+          type="button"
+        >
+          {allCollapsed ? "展开全部分镜" : "折叠全部分镜"}
+        </button>
+      </div>
       <table className="shot-table">
         {/* 表头与单元格共用列类名，各列的最小宽度靠它在样式表里声明。 */}
         <thead>
@@ -379,9 +432,63 @@ export function ShotCardEditor({
             const shot = shotFactsView(sourceShot);
             const facts = readShotFacts(sourceShot.facts);
             const hasFacts = sourceShot.facts != null;
+            const collapsed = collapsedShots.has(index);
+            const hasIssue = shot.shot_id
+              ? issueShotIds.has(shot.shot_id.trim())
+              : false;
+            if (collapsed) {
+              return (
+                <tr
+                  className={`shot-table__row shot-table__row--collapsed${hasIssue ? " shot-table__row--has-issue" : ""}`}
+                  key={shot.shot_id}
+                >
+                  <td
+                    className="shot-table__collapsed"
+                    colSpan={SHOT_COLUMN_COUNT}
+                  >
+                    <button
+                      aria-expanded={false}
+                      aria-label={`展开分镜 ${shot.shot_id}`}
+                      className="shot-table-fold"
+                      onClick={() => toggleShot(index)}
+                      type="button"
+                    >
+                      展开
+                    </button>
+                    <strong>{shot.shot_id}</strong>
+                    <span className="shot-table__collapsed-time">
+                      {shot.start_time}–{shot.end_time} 秒
+                    </span>
+                    <span>
+                      {[shot.shot_type, shot.composition]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    <span className="shot-table__collapsed-action">
+                      {shot.action}
+                    </span>
+                    {hasIssue ? (
+                      <em className="shot-table__collapsed-issue">待确认</em>
+                    ) : null}
+                  </td>
+                </tr>
+              );
+            }
             return (
-              <tr key={shot.shot_id}>
+              <tr
+                className={`shot-table__row${hasIssue ? " shot-table__row--has-issue" : ""}`}
+                key={shot.shot_id}
+              >
                 <td className="shot-table__id">
+                  <button
+                    aria-expanded
+                    aria-label={`收起分镜 ${shot.shot_id}`}
+                    className="shot-table-fold"
+                    onClick={() => toggleShot(index)}
+                    type="button"
+                  >
+                    收起
+                  </button>
                   {hasFacts ? <small>动作阶段</small> : null}
                   <ShotCellInput
                     ariaLabel={`${shot.shot_id} ${hasFacts ? "动作阶段编号" : "镜头编号"}`}

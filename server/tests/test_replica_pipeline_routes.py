@@ -137,6 +137,7 @@ def test_routes_registered_on_main_app() -> None:
     assert "get" in paths["/api/viral/replica-pipelines"]
     assert "get" in paths["/api/viral/replica-pipelines/active"]
     assert "get" in paths["/api/viral/replica-pipelines/{pipeline_id}"]
+    assert "get" in paths["/api/control/replica-pipelines"]
     assert "patch" in paths["/api/viral/replica-pipelines/{pipeline_id}/title"]
     for suffix in ("confirm", "cancel", "regenerate", "accept-partial"):
         entry = paths[f"/api/viral/replica-pipelines/{{pipeline_id}}/{suffix}"]
@@ -391,6 +392,197 @@ def test_failed_progress_uses_last_known_pipeline_stage(stage: str, expected_ste
         3,
         "待处理 · 首帧未通过",
     )
+
+
+def _seed_pipeline_waiting_for_first_frame_choice(
+    biz: BusinessConnection, *, suffix: str, review: dict[str, object]
+) -> tuple[str, str]:
+    owner = f"pipeline-choice-owner-{suffix}"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix=suffix,
+        status=rp.STATUS_FIRST_FRAMING,
+        detail={"sourceTitle": "等待选首帧的原片", "firstFrame": {"substage": "candidates"}},
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = stage_detail || %s::jsonb WHERE id = %s",
+        (json.dumps({"firstFrame": {"review": review}}), pipeline_id),
+    )
+    # firstFrame 细节只在首帧任务已回填时对外暴露。
+    task_id = f"choice-first-frame-task-{suffix}"
+    biz.execute(
+        "INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key, "
+        "request_hash, request_json, status, project_id) "
+        "VALUES (%s, %s, %s, %s, '{}', 'SUCCEEDED', %s)",
+        (task_id, owner, f"choice-key-{suffix}", "choice-hash", f"list-project-{suffix}"),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
+        (task_id, pipeline_id),
+    )
+    # 这两条只用来读状态摘要：不让 worker 领取，免得干扰本文件后面的领取类用例。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now() + interval '1 day', "
+        "locked_until = now() + interval '1 day' WHERE id = %s",
+        (pipeline_id,),
+    )
+    return pipeline_id, owner
+
+
+def test_pipeline_waiting_for_first_frame_choice_tells_customer_to_pick(
+    biz: BusinessConnection,
+) -> None:
+    """轮到客户选首帧时，进度文案要明说；输入变化后提示需要重新选定。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    pipeline_id, owner = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="pick",
+        review={"candidatesVersionId": "cands-1", "assetIds": ["a-1", "a-2"]},
+    )
+    payload = read_replica_pipeline(
+        pipeline_id, biz, CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    )
+    assert payload["progress"] == {"step": 3, "total": 5, "label": "请选择首帧"}
+    assert payload["stageDetail"]["firstFrame"]["review"]["assetIds"] == ["a-1", "a-2"]
+
+    stale_id, stale_owner = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="stale",
+        review={"candidatesVersionId": "cands-1", "assetIds": [], "inputsChanged": True},
+    )
+    payload = read_replica_pipeline(
+        stale_id,
+        biz,
+        CurrentUser(
+            id=stale_owner, username=stale_owner, display_name=stale_owner, role="customer"
+        ),
+    )
+    assert payload["progress"] == {"step": 3, "total": 5, "label": "等待重新选定首帧"}
+    assert payload["stageDetail"]["firstFrame"]["review"]["inputsChanged"] is True
+    biz.execute(
+        "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
+        ([owner, stale_owner],),
+    )
+
+
+def test_confirming_first_frame_wakes_pipeline_waiting_for_choice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """人工选定首帧的接口要唤醒等选图的编排任务；流水线自己的自动选定不唤醒。"""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app import first_frame_routes as routes
+    from app.first_frame_routes import ConfirmFirstFrameRequest
+
+    woken: list[str] = []
+    monkeypatch.setattr(
+        rp,
+        "wake_first_frame_review",
+        lambda conn, *, project_id: woken.append(project_id) or 1,
+    )
+    monkeypatch.setattr(routes, "version_response", lambda row: {"id": row["id"]})
+
+    class _FakeDb:
+        @contextmanager
+        def write(self):
+            yield object(), SimpleNamespace(id="u-1")
+
+    def _confirm(review_mode: str) -> dict[str, object]:
+        selection = {
+            "id": f"sel-{review_mode}",
+            "payload_json": json.dumps({"review_mode": review_mode}),
+        }
+        monkeypatch.setattr(routes, "confirm_first_frame", lambda conn, **kwargs: selection)
+        return routes.confirm_project_first_frame(
+            "proj-wake",
+            ConfirmFirstFrameRequest(first_frame_asset_id="a-1"),
+            _FakeDb(),
+        )
+
+    assert _confirm("HUMAN_CONFIRMATION") == {"id": "sel-HUMAN_CONFIRMATION"}
+    assert woken == ["proj-wake"]
+    assert _confirm("AUTO_PIPELINE") == {"id": "sel-AUTO_PIPELINE"}
+    assert woken == ["proj-wake"]
+
+
+def test_task_reference_route_covers_replica_pipeline() -> None:
+    """客户错误编号接口覆盖编排任务：类型与归属列已登记。"""
+    from typing import get_args
+
+    from app.task_diagnostic_routes import SOURCES, TaskType
+
+    assert "REPLICA_PIPELINE" in get_args(TaskType)
+    assert SOURCES["REPLICA_PIPELINE"] == ("replica_pipeline_tasks task", "task.owner_user_id")
+
+
+def test_admin_replica_pipeline_list_filters_searches_and_paginates(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """管理端编排任务只读列表：状态筛选、关键词检索、分页与非法状态拒绝。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.admin_replica_pipeline_routes import list_admin_replica_pipelines
+    from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+
+    owner = "admin-pipeline-owner"
+    # 管理端端点自开事务：种子行用自动提交连接写入，确保对新连接可见。
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        seed = BusinessConnection.postgres(raw)
+        failed = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-failed",
+            status="FAILED",
+            detail={
+                "sourceTitle": "管理端可见的失败任务",
+                "failureCode": "FIRST_FRAME_OPENING_UNVERIFIED",
+                "failureMessage": "请标明人物。",
+                "retryable": False,
+            },
+        )
+        delivered = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-delivered",
+            status="DELIVERED",
+            detail={"sourceTitle": "管理端可见的交付任务"},
+        )
+    actor = SimpleNamespace(id="admin_u", role="admin")
+    close_pg_pool()
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    try:
+        page = list_admin_replica_pipelines(actor, status=None, q=owner, limit=50, offset=0)
+        assert page["total"] == 2
+        assert {item["id"] for item in page["items"]} == {failed, delivered}
+        assert page["statusCounts"]["FAILED"] >= 1 and page["statusCounts"]["DELIVERED"] >= 1
+        by_id = {item["id"]: item for item in page["items"]}
+        assert by_id[failed]["ownerUsername"] == owner
+        assert by_id[failed]["title"] == "管理端可见的失败任务"
+        assert by_id[failed]["failureCode"] == "FIRST_FRAME_OPENING_UNVERIFIED"
+        assert by_id[failed]["failureMessage"] == "请标明人物。"
+        assert by_id[failed]["status"] == "FAILED"
+        assert by_id[delivered]["failureCode"] is None
+
+        only_failed = list_admin_replica_pipelines(
+            actor, status="FAILED", q=owner, limit=50, offset=0
+        )
+        assert [item["id"] for item in only_failed["items"]] == [failed]
+
+        second = list_admin_replica_pipelines(actor, status=None, q=owner, limit=1, offset=1)
+        assert second["total"] == 2 and len(second["items"]) == 1
+
+        with pytest.raises(HTTPException) as invalid:
+            list_admin_replica_pipelines(actor, status="NOT_A_STATUS", q=owner, limit=50, offset=0)
+        assert invalid.value.status_code == 422
+        assert invalid.value.detail["code"] == "REPLICA_PIPELINE_STATUS_INVALID"
+    finally:
+        close_pg_pool()
 
 
 def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(

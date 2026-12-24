@@ -1594,7 +1594,7 @@ def run_pg_worker_once(
                 with pg_transaction() as raw_conn:
                     _drive_replica_pipeline(BusinessConnection.postgres(raw_conn), replica_lease)
             except Exception as exc:  # noqa: BLE001 - 编排异常不得拖垮 worker
-                logger.warning("replica pipeline drive failed: %s", exc)
+                _log_replica_drive_failure(replica_lease, exc)
             processed += 1
             processed_round = True
             if max_tasks is not None and processed >= max_tasks:
@@ -2404,6 +2404,23 @@ def _acquire_replica_pipeline_lease(conn: BusinessConnection, *, worker_id: str)
     from app.replica_pipeline import acquire_replica_pipeline
 
     return acquire_replica_pipeline(conn, worker_id=worker_id)
+
+
+def _log_replica_drive_failure(lease: object, exc: Exception) -> None:
+    """编排推进异常：带上任务号、状态与阶段留日志，不拖垮 worker。
+
+    异常会让事务回滚、下一轮重试同一阶段；此前只打异常文本，运维无法从
+    日志定位是哪条编排任务卡在哪个阶段。
+    """
+    logger.warning(
+        "replica pipeline drive failed: pipeline=%s status=%s stage=%s error=%s: %s",
+        getattr(lease, "id", "-"),
+        getattr(lease, "status", "-"),
+        getattr(lease, "stage", "-"),
+        type(exc).__name__,
+        exc,
+        exc_info=True,
+    )
 
 
 def _drive_replica_pipeline(conn: BusinessConnection, lease: object) -> str:

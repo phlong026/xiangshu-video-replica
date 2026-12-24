@@ -127,7 +127,10 @@ REPO_ROOT = SERVER_DIR.parent
 # 放宽 6 列 NOT NULL、存储定位 CHECK 换成外链方案/上架必须有网址两条 CHECK。
 # 实测：tables/primary_keys +1、columns +9、foreign_keys +2、check_constraints +3、
 # timestamptz_columns +2，其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
-HEAD_REVISION = "20261223T1000_training_material_links"
+# 20261224T1000_replica_pipeline_diagnostic_refs（编排任务短编号）：给
+# replica_pipeline_tasks 挂 capture_task_diagnostic_ref INSERT 触发器，triggers +1
+# （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
+HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
 
 
 @pytest.mark.pg
@@ -490,7 +493,7 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "sequences": 8,
     "tables": 147,
     "timestamptz_columns": 144,
-    "triggers": 63,
+    "triggers": 64,
     "unique_constraints": 47,
 }
 
@@ -775,7 +778,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # training_materials.cover_uri —— columns 1672→1673，其余计数不变。
 # 2026-12-23: Recomputed on PostgreSQL 16 after training_material_links——
 # training_material_folders 新表 + training_materials 外链/文件夹字段。
-HEAD_SCHEMA_DIGEST = "cf74fc9f39e963a95d16d078b48064733c4ad7c4ac73d178c5831ed67bd0a317"
+# 2026-12-24: Recomputed on PostgreSQL 16 after replica_pipeline_diagnostic_refs——
+# replica_pipeline_tasks 增任务诊断短编号触发器（triggers 63→64）。
+HEAD_SCHEMA_DIGEST = "b577a1d471556cb299d3610b423074d6943556ffa72ecef5223ca64a44ed2484"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

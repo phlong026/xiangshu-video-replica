@@ -51,7 +51,8 @@ _RESET_TABLES = (
     "alert_deliveries, audit_logs, character_generation_tasks, character_sheet_tasks, "
     "first_frame_tasks, source_frame_tasks, analysis_tasks, oral_tasks, "
     "oral_avatars, person_identities, character_versions, character_personas, "
-    "assets, generation_tasks, generation_batches, projects, users, alert_settings"
+    "assets, generation_tasks, generation_batches, replica_pipeline_tasks, projects, "
+    "users, alert_settings"
 )
 
 
@@ -173,10 +174,53 @@ def _oral_task(
         )
 
 
-def _all_type_failed_task(dsn: str, record_type: str, *, updated_at: str) -> None:
-    """7 类任务各插一条 FAILED：驱动 UNION 的每个分支真实执行。"""
+def _pipeline_task(
+    dsn: str,
+    task_id: str,
+    status: str,
+    *,
+    updated_at: str,
+    failure_code: str | None = None,
+    owner: str = "u-1",
+    project: str = "p-1",
+) -> None:
+    detail = json.dumps({"failureCode": failure_code}) if failure_code is not None else None
     with psycopg.connect(dsn, autocommit=True) as conn:
-        if record_type == "FIRST_FRAME_IMAGE":
+        conn.execute(
+            "INSERT INTO replica_pipeline_tasks ("
+            " id, owner_user_id, project_id, platform, video_id, request_hash, status,"
+            " stage, idempotency_key, next_poll_at, stage_detail, created_at, updated_at"
+            ") VALUES (%s, %s, %s, 'douyin', %s, 'rh-rp', %s, 'first_frame:failed',"
+            " %s, %s, %s::jsonb, %s, %s)",
+            (
+                task_id,
+                owner,
+                project,
+                f"v-{task_id}",
+                status,
+                f"ik-{task_id}",
+                updated_at,
+                detail,
+                updated_at,
+                updated_at,
+            ),
+        )
+
+
+def _all_type_failed_task(dsn: str, record_type: str, *, updated_at: str) -> None:
+    """8 类任务各插一条 FAILED：驱动 UNION 的每个分支真实执行。"""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        if record_type == "REPLICA_PIPELINE":
+            conn.execute(
+                "INSERT INTO replica_pipeline_tasks ("
+                " id, owner_user_id, project_id, platform, video_id, request_hash, status,"
+                " stage, idempotency_key, next_poll_at, stage_detail, created_at, updated_at"
+                ") VALUES ('rp-1', 'u-1', 'p-1', 'douyin', 'v-rp', 'rh-rp', 'FAILED',"
+                " 'first_frame:failed', 'ik-rp', %s,"
+                ' \'{"failureCode": "FIRST_FRAME_OPENING_UNVERIFIED"}\'::jsonb, %s, %s)',
+                (updated_at, updated_at, updated_at),
+            )
+        elif record_type == "FIRST_FRAME_IMAGE":
             conn.execute(
                 "INSERT INTO first_frame_tasks ("
                 " id, created_by_user_id, project_id, idempotency_key, request_hash,"
@@ -266,13 +310,14 @@ def test_report_counts_terminal_rows_in_window(seeded: str) -> None:
 
 
 def test_all_record_types_are_covered(seeded: str) -> None:
-    """7 类任务各一条失败：UNION 的每个分支都必须真实执行（列名回归防线）。"""
+    """8 类任务各一条失败：UNION 的每个分支都必须真实执行（列名回归防线）。"""
     for record_type in (
         "FIRST_FRAME_IMAGE",
         "CHARACTER_SHEET_IMAGE",
         "CHARACTER_VIEW_IMAGE",
         "SOURCE_FRAME_PROCESS",
         "ANALYSIS",
+        "REPLICA_PIPELINE",
     ):
         _all_type_failed_task(seeded, record_type, updated_at=_fresh())
     _video_task(seeded, "v-1", "FAILED", updated_at=_fresh(), error_code="H3_PROVIDER_FAILED")
@@ -287,11 +332,62 @@ def test_all_record_types_are_covered(seeded: str) -> None:
         "CHARACTER_VIEW_IMAGE",
         "SOURCE_FRAME_PROCESS",
         "ANALYSIS",
+        "REPLICA_PIPELINE",
     }
     for group in report.groups:
         assert group.total == 1
         assert group.failed == 1
         assert group.failure_rate_percent == 100.0
+    pipeline = _group(report, "REPLICA_PIPELINE")
+    assert [error.error_code for error in pipeline.top_errors] == ["FIRST_FRAME_OPENING_UNVERIFIED"]
+    # 编排失败码已登记处置手册：分类、处理人与建议都可直接展示。
+    assert pipeline.top_errors[0].category == "CUSTOMER_ASSET"
+    assert pipeline.top_errors[0].owner == "SUPPORT"
+    assert pipeline.top_errors[0].advice
+
+
+def test_pipeline_status_mapping_counts_deliveries_and_skips_cancelled(seeded: str) -> None:
+    """编排状态口径：交付与部分交付算成功，失败按 failureCode 计数；取消、过期与
+    进行中都不进分母。"""
+    _pipeline_task(seeded, "rp-ok", "DELIVERED", updated_at=_fresh())
+    _pipeline_task(seeded, "rp-partial", "DELIVERED_PARTIAL", updated_at=_fresh())
+    _pipeline_task(
+        seeded,
+        "rp-bad",
+        "FAILED",
+        updated_at=_fresh(),
+        failure_code="FIRST_FRAME_SUBMISSION_UNCERTAIN",
+    )
+    _pipeline_task(seeded, "rp-cancel", "CANCELLED", updated_at=_fresh())
+    _pipeline_task(seeded, "rp-expired", "EXPIRED", updated_at=_fresh())
+    _pipeline_task(seeded, "rp-running", "FIRST_FRAMING", updated_at=_fresh())
+    # 在途任务占用唯一的在途名额：排空态的行换个账号（同账号会撞唯一索引）。
+    with psycopg.connect(seeded, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, role) "
+            "VALUES ('u-2', 'u-2', 'Other', 'user') ON CONFLICT (id) DO NOTHING"
+        )
+    _pipeline_task(
+        seeded,
+        "rp-draining",
+        "DRAINING",
+        updated_at=_fresh(),
+        failure_code="STAGE_FAILED",
+        owner="u-2",
+        project="p-2",
+    )
+
+    group = _group(_report(seeded), "REPLICA_PIPELINE")
+
+    assert group.total == 3
+    assert group.failed == 1
+    assert group.failure_rate_percent == 33.3
+    assert [(error.error_code, error.count) for error in group.top_errors] == [
+        ("FIRST_FRAME_SUBMISSION_UNCERTAIN", 1)
+    ]
+    assert group.top_errors[0].category == "PROVIDER_FAULT"
+    assert group.top_errors[0].owner == "OPS"
+    assert group.top_errors[0].advice
 
 
 def test_oral_error_code_maps_from_status(seeded: str) -> None:
@@ -680,7 +776,7 @@ def test_provider_balance_error_policy_defaults_to_an_hour_and_fixed_count() -> 
 
 
 def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
-    """告警已有六类：策略列表上限若停在 5，管理端补上第六行就会 422。"""
+    """告警已有七类：策略列表上限若停在 6，管理端补上第七行就会 422。"""
     saved = _put_settings(
         api,
         notification_policies=[
@@ -692,11 +788,57 @@ def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
                 "sensitive_events",
                 "collection_budget",
                 "provider_balance_error",
+                "uncertain_generation_review",
             )
         ],
     )
     assert saved.status_code == 200, saved.text
-    assert "provider_balance_error" in saved.text
+    assert "uncertain_generation_review" in saved.text
+
+
+def test_stale_uncertain_generation_review_becomes_danger_alert(
+    api: TestClient, seeded: str
+) -> None:
+    """成片待核对超过时限在总览标红；刚进入待核对的不算，非该原因的待核对不算。"""
+    old_since = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    fresh_since = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    with psycopg.connect(seeded, autocommit=True) as raw:
+        for task_id, owner, project, code, since in (
+            ("rp-stale", "u-1", "p-1", "SUBMISSION_UNCERTAIN", old_since),
+            ("rp-fresh", "u-2", "p-2", "SUBMISSION_UNCERTAIN", fresh_since),
+            ("rp-missing-batch", "u-3", "p-3", "GENERATION_BATCH_MISSING", old_since),
+        ):
+            raw.execute(
+                "INSERT INTO users (id, username, display_name, role) "
+                "VALUES (%s, %s, %s, 'customer') ON CONFLICT (id) DO NOTHING",
+                (owner, owner, owner),
+            )
+            raw.execute(
+                "INSERT INTO replica_pipeline_tasks ("
+                " id, owner_user_id, project_id, platform, video_id, request_hash, status,"
+                " stage, idempotency_key, next_poll_at, stage_detail, created_at, updated_at"
+                ") VALUES (%s, %s, %s, 'douyin', %s, 'rh-rp', 'NEEDS_REVIEW', 'generate',"
+                " %s, now(), %s::jsonb, now(), now())",
+                (
+                    task_id,
+                    owner,
+                    project,
+                    f"v-{task_id}",
+                    f"ik-{task_id}",
+                    json.dumps({"generationReviewCode": code, "generationReviewSince": since}),
+                ),
+            )
+
+    response = api.get("/api/control/alerts/overview")
+
+    assert response.status_code == 200, response.text
+    items = {item["key"]: item for item in response.json()["items"]}
+    assert "uncertain_generation_review" in items
+    item = items["uncertain_generation_review"]
+    assert item["severity"] == "danger"
+    assert item["count"] == 1
+    assert "待核对" in item["headline"]
+    assert "放弃入口" in item["detail"]
 
 
 def test_alert_delivery_configuration_lists_balance_alert(api: TestClient) -> None:

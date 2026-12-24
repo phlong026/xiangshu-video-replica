@@ -112,6 +112,13 @@ export const GENERATION_RECORD_TYPE_LABELS: LabelMap = {
   ANALYSIS: "视频拆解",
 };
 
+/** 失败率告警与告警规则用的类型标签：在生成记录类型之外还包括编排任务
+ * （replica_pipeline_tasks 不在生成记录列表里，单独筛选会查不到，所以只给告警页用）。 */
+export const ALERT_RECORD_TYPE_LABELS: LabelMap = {
+  ...GENERATION_RECORD_TYPE_LABELS,
+  REPLICA_PIPELINE: "一键复刻",
+};
+
 /** 拆解失败的环节，与 analysis_tasks.failure_phase 取值一一对应。 */
 export const FAILURE_PHASE_LABELS: LabelMap = {
   request: "请求准备",

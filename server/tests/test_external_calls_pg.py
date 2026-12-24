@@ -1681,7 +1681,7 @@ def test_diagnostic_migrations_upgrade_downgrade_and_restore(pg_env: str) -> Non
             raw.execute(
                 "SELECT count(*) FROM pg_trigger WHERE tgname='capture_task_diagnostic_ref'"
             ).fetchone()[0]
-            == 9
+            == 10
         )
     server = Path(__file__).resolve().parent.parent
     config = Config(str(server / "alembic.ini"))

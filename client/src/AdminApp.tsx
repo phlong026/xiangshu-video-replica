@@ -21,6 +21,7 @@ import { GenerationRecordsPage } from "./admin/GenerationRecordsPage";
 import { GlobalSearch } from "./admin/GlobalSearch";
 import { OverviewPage } from "./admin/OverviewPage";
 import { PublishStatsPage } from "./admin/PublishStatsPage";
+import { ReplicaPipelinesPage } from "./admin/ReplicaPipelinesPage";
 import { ReportsPage } from "./admin/ReportsPage";
 import { SoftwareLicensesPage } from "./admin/SoftwareLicensesPage";
 import { SupportTicketsPage } from "./admin/SupportTicketsPage";
@@ -60,6 +61,7 @@ import flameIcon from "./assets/icons/flame.svg";
 import gaugeIcon from "./assets/icons/gauge.svg";
 import trainingIcon from "./assets/icons/graduation-cap.svg";
 import dashboardIcon from "./assets/icons/layout-dashboard.svg";
+import listVideoIcon from "./assets/icons/list-video.svg";
 import megaphoneIcon from "./assets/icons/megaphone.svg";
 import ticketIcon from "./assets/icons/message-square-warning.svg";
 import radarIcon from "./assets/icons/radar.svg";
@@ -111,6 +113,7 @@ export type AdminTab =
   | "generationRecords"
   | "generationFailures"
   | "workerObservations"
+  | "replicaPipelines"
   | "accountDiagnosis"
   | "externalCalls"
   | "viralAcquire"
@@ -206,6 +209,11 @@ const tabGroups: Array<{
         helper: "任务积压、高龄任务与隔离区",
       },
       {
+        id: "replicaPipelines",
+        label: "一键复刻任务",
+        helper: "全站复刻任务进度与失败原因",
+      },
+      {
         id: "accountDiagnosis",
         label: "诊断监控",
         helper: "账号诊断报告状态与失败原因",
@@ -277,6 +285,7 @@ const tabPageTitles: Record<AdminTab, string> = {
   generationRecords: "生成记录",
   generationFailures: "失败诊断",
   workerObservations: "队列观测",
+  replicaPipelines: "一键复刻任务",
   accountDiagnosis: "诊断监控",
   externalCalls: "接口调用日志",
   viralAcquire: "爆款视频获取",
@@ -304,6 +313,7 @@ const tabReadPoints: Partial<Record<AdminTab, string>> = {
   generationFailures: "generation.read",
   accountDiagnosis: "generation.read",
   workerObservations: "generation.read",
+  replicaPipelines: "generation.read",
   alerts: "generation.read",
   externalCalls: "generation.read",
   viralAcquire: "content.read",
@@ -331,6 +341,7 @@ const navigationIcons: Record<AdminTab, string> = {
   generationRecords: clapperboardIcon,
   generationFailures: alertIcon,
   workerObservations: activityIcon,
+  replicaPipelines: listVideoIcon,
   accountDiagnosis: gaugeIcon,
   externalCalls: serverCogIcon,
   viralAcquire: flameIcon,
@@ -1492,6 +1503,9 @@ export function AdminApp() {
             ) : null}
             {viewTab === "workerObservations" ? (
               <WorkerObservationsPage readOnly={readOnly} />
+            ) : null}
+            {viewTab === "replicaPipelines" ? (
+              <ReplicaPipelinesPage readOnly={readOnly} />
             ) : null}
             {viewTab === "accountDiagnosis" ? (
               <AdminAccountDiagnosisPage readOnly={readOnly} />

@@ -13,9 +13,9 @@ import { AlertSettingsPanel } from "./AlertSettingsPanel";
 import { PageBanner } from "./ui/PageBanner";
 import { StatusBadge } from "./ui/StatusBadge";
 import {
+  ALERT_RECORD_TYPE_LABELS,
   FAILURE_CATEGORY_LABELS,
   FAILURE_OWNER_LABELS,
-  GENERATION_RECORD_TYPE_LABELS,
   labelFrom,
 } from "./ui/vocabulary";
 
@@ -142,7 +142,7 @@ export function AdminAlertsSection({
                       <tr key={group.record_type}>
                         <td>
                           {labelFrom(
-                            GENERATION_RECORD_TYPE_LABELS,
+                            ALERT_RECORD_TYPE_LABELS,
                             group.record_type,
                           )}
                         </td>
@@ -211,7 +211,7 @@ function ErrorGroup({ group }: { group: AdminFailureRateGroup }) {
   return (
     <div>
       <h4>
-        {labelFrom(GENERATION_RECORD_TYPE_LABELS, group.record_type)}
+        {labelFrom(ALERT_RECORD_TYPE_LABELS, group.record_type)}
         {group.exceeded ? "（超阈值）" : ""}
       </h4>
       <ul>

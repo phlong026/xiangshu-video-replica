@@ -155,6 +155,11 @@ CONFIRM_WINDOW_SECONDS = 72 * 3600
 # 等待子任务时的轮询退避：30s 起步、翻倍、5min 封顶（方案 §3.3）。
 POLL_BACKOFF_INITIAL_SECONDS = 30
 POLL_BACKOFF_CAP_SECONDS = 5 * 60
+# 失败后排空的上限：排空只为等在途子任务停下并结清费用。子任务各有自己的租约
+# 回收与期限，正常几分钟内收口；超过这个上限说明有任务停在既不推进也不收口
+# 的状态（2026-12 生产上一条首帧任务停在「待核对」，父任务空转了三天），
+# 此时父任务必须先落终态，否则它会一直占着客户的在途名额。
+DRAINING_MAX_SECONDS = 6 * 3600
 
 
 # ============================== M2：编排驱动核心 ==============================
@@ -224,12 +229,18 @@ def effective_elapsed_seconds(row: BusinessRow, *, now: datetime) -> float:
         if isinstance(created_raw, datetime)
         else datetime.fromisoformat(str(created_raw))
     )
+    # 无时区的字面量按 UTC 处理：带时区的 now 直接相减会抛 TypeError，
+    # 而 drive 层的异常会被 worker 吞掉重试，一条坏时间戳就能让任务永远打转。
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
     elapsed = (now - created).total_seconds()
     elapsed -= cast(int, row["suspended_seconds_total"] or 0)
     suspended_at = row["suspended_at"]
     if suspended_at is not None:
         if isinstance(suspended_at, str):
             suspended_at = datetime.fromisoformat(suspended_at)
+        if suspended_at.tzinfo is None:
+            suspended_at = suspended_at.replace(tzinfo=UTC)
         elapsed -= (now - suspended_at).total_seconds()
     detail = row["stage_detail"] if "stage_detail" in row.keys() else None
     if isinstance(detail, str):
@@ -417,7 +428,11 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     STATUS_FIRST_FRAMING: frozenset(
         {STATUS_COMPOSING, STATUS_DRAINING, STATUS_FAILED, STATUS_CANCELLED}
     ),
-    STATUS_COMPOSING: frozenset({STATUS_AWAIT_CONFIRM, STATUS_DRAINING, STATUS_FAILED}),
+    # COMPOSING 回 FIRST_FRAMING 只用于一种情况：合成前发现已选定的首帧随输入
+    # 变化失效（客户进了原项目重选人物或源画面），回到首帧阶段等客户重新选定。
+    STATUS_COMPOSING: frozenset(
+        {STATUS_AWAIT_CONFIRM, STATUS_FIRST_FRAMING, STATUS_DRAINING, STATUS_FAILED}
+    ),
     STATUS_AWAIT_CONFIRM: frozenset(
         {STATUS_GENERATING, STATUS_CANCELLED, STATUS_EXPIRED, STATUS_DRAINING}
     ),
@@ -564,6 +579,27 @@ def defer_generation_review(
     _assert_lease_write_applied(moved)
 
 
+def wake_first_frame_review(conn: BusinessConnection, *, project_id: str) -> int:
+    """客户选定首帧后立即唤醒正在等选图的编排任务，返回唤醒的行数。
+
+    等待期间轮询按 30 秒到 5 分钟退避，不唤醒的话客户选完最长要等 5 分钟才
+    看到下一步。2026-12 生产上三位客户都以为没反应、进原项目重做，结果把
+    刚选的首帧弄失效了。
+    """
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks
+        SET next_poll_at = clock_timestamp()
+        WHERE project_id = %s AND status = %s
+          AND stage_detail #>> '{firstFrame,review}' IS NOT NULL
+          AND suspended_at IS NULL
+          AND (next_poll_at IS NULL OR next_poll_at > clock_timestamp())
+        """,
+        (project_id, STATUS_FIRST_FRAMING),
+    ).rowcount
+    return int(moved)
+
+
 def advance_status(
     conn: BusinessConnection,
     lease: ReplicaPipelineLease,
@@ -631,19 +667,36 @@ def settle_failure(
     code: str,
     message: str,
     retryable: bool = False,
+    force: bool = False,
 ) -> str:
     """失败出口：运行中子任务/未收口预占存在时先 DRAINING（r4#2）.
 
     撤销推进权立即生效（状态迁移到 DRAINING 即拒绝后续推进），释放在途
     资格延后到收口观察轮询落终态。M2 阶段无子任务敞口接入（M6 接管），
     收口判定恒空 → 直接落 FAILED；结构留 DRAINING 出口供 M6 复用。
+
+    ``force=True`` 只给排空超时兜底用：不再裁决子任务，直接落 FAILED。
     """
     row = _require_lease(conn, lease)
     current = str(row["status"])
-    target = _failure_exit_status(conn, lease.id)
+    target = STATUS_FAILED if force else _failure_exit_status(conn, lease.id)
     if target not in TRANSITIONS.get(current, frozenset()):
         raise ReplicaPipelineError(500, "REPLICA_PIPELINE_ILLEGAL_TRANSITION", "非法失败迁移。")
-    detail = json.dumps({"failureCode": code, "failureMessage": message, "retryable": retryable})
+    failure: dict[str, object] = {
+        "failureCode": code,
+        "failureMessage": message,
+        "retryable": retryable,
+    }
+    if target == STATUS_DRAINING:
+        # 排空起点只记第一次：后续每轮观察都走这里，覆盖会让上限永远到不了。
+        existing = row["stage_detail"] if "stage_detail" in row.keys() else None
+        if isinstance(existing, str):
+            existing = json.loads(existing)
+        since = existing.get("drainingSince") if isinstance(existing, dict) else None
+        failure["drainingSince"] = (
+            since if isinstance(since, str) and since else datetime.now(UTC).isoformat()
+        )
+    detail = json.dumps(failure)
     moved = conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s,
@@ -695,7 +748,12 @@ def _failure_exit_status(conn: BusinessConnection, pipeline_id: str) -> str:
             ) OR EXISTS (
                 SELECT 1 FROM first_frame_tasks f
                     JOIN replica_pipeline_tasks p ON p.first_frame_task_id = f.id
-                WHERE p.id = %s AND f.status NOT IN ('SUCCEEDED','FAILED','CANCELLED')
+                -- 待核对的首帧任务已经停止调用供应商，不会再产生费用，也不需要
+                -- 父任务等它：它只能由管理员核对收口，把它算作未收口会让父任务
+                -- 永久停在排空态（2026-12 生产上两条复刻任务即如此）。它的费用
+                -- 由核对流程独立结算，与父任务是否落终态无关。
+                WHERE p.id = %s
+                    AND f.status NOT IN ('SUCCEEDED','FAILED','CANCELLED','SUBMISSION_UNCERTAIN')
             ) OR EXISTS (
                 SELECT 1 FROM generation_tasks g
                     JOIN replica_pipeline_tasks p ON p.batch_id = g.batch_id

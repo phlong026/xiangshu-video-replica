@@ -4840,6 +4840,80 @@ describe("视频复刻（模块①）", () => {
     await waitFor(() => expect(candidate).not.toHaveAttribute("data-blocked"));
   });
 
+  it("转人工打开已拆解项目时直接展开分镜表", async () => {
+    const value = replicaStudio();
+    mockAnalysisSuccess();
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    await screen.findByText(/已拆解/);
+    expect(
+      screen.getByText("展开编辑完整分镜").closest("details"),
+    ).toHaveAttribute("open");
+  });
+
+  it("位移方向矛盾在保存时自动修正，保存通过后解除首帧生成阻塞", async () => {
+    const value = replicaStudio();
+    const conflictShot = sampleFactsShot();
+    conflictShot.facts.actions[0] = {
+      ...conflictShot.facts.actions[0],
+      translation: "STATIONARY",
+      gait: "WALKING",
+      direction: "lateral",
+    };
+    const conflictIssue = {
+      code: "FACTS_DIRECTION_CONFLICT",
+      shot_id: "s1",
+      message: "主体 讲解者 的场景位移与位移方向相互矛盾。",
+    };
+    mockAnalysisSuccess({ consistencyIssues: [conflictIssue] });
+    replicaApi.getLatestProjectShotCards.mockResolvedValue({
+      id: "scv-conflict",
+      payload: {
+        source_analysis_version_id: "av-1",
+        duration_seconds: 8,
+        shots: [conflictShot],
+        consistency_issues: [conflictIssue],
+      },
+    });
+    replicaApi.saveShotCards.mockResolvedValue({
+      id: "scv-repaired",
+      payload: {
+        source_analysis_version_id: "av-1",
+        duration_seconds: 8,
+        shots: [conflictShot],
+      },
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+
+    await screen.findByText(/场景位移与位移方向相互矛盾/);
+    fireEvent.click(screen.getByText("stub-确认源画面"));
+    const candidate = screen.getByText("stub-确认置换首帧");
+    expect(candidate).toHaveAttribute("data-blocked");
+    fireEvent.click(screen.getByRole("button", { name: "保存为自定义" }));
+    await waitFor(() =>
+      expect(replicaApi.saveShotCards).toHaveBeenCalledWith("av-1", [
+        expect.objectContaining({
+          facts: expect.objectContaining({
+            actions: [
+              expect.objectContaining({
+                subject_id: "p1",
+                direction: "in_place",
+              }),
+            ],
+          }),
+        }),
+      ]),
+    );
+    await waitFor(() =>
+      expect(value.notify).toHaveBeenCalledWith(
+        "已自动修正分镜冲突；分镜已保存。",
+      ),
+    );
+    await waitFor(() => expect(candidate).not.toHaveAttribute("data-blocked"));
+  });
+
   it("分镜有待确认事项时合成控件同样拦住，与服务端编译时的规则一致", async () => {
     const value = replicaStudio();
     mockAnalysisSuccess({

@@ -478,6 +478,14 @@ def _pipeline_summary(
             "candidates": [],
         }
         rendered_first_frame["reviewState"] = "submission_uncertain"
+    if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
+        review_marker = first_frame.get("review")
+        if isinstance(review_marker, dict):
+            # 轮到客户选首帧了：继续显示「准备人物首帧」客户不知道该自己操作，
+            # 会以为卡住而去原项目重做，结果把刚选的首帧弄失效。
+            label = (
+                "等待重新选定首帧" if review_marker.get("inputsChanged") is True else "请选择首帧"
+            )
     generation_uncertain = (
         status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW} and detail.get("uncertain") is True
     )
@@ -843,8 +851,10 @@ def quote_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, obj
                 detail={"code": "REPLICA_PIPELINE_QUOTE_MISSING", "message": "报价快照缺失。"},
             )
         # 72h 确认期限（评审 M8-r1#7）：过期直接拒绝报价，不依赖扫描先跑。
+        # 总开关关闭期间计时冻结（与 expire_pipelines 同口径）：客户此时无法确认，
+        # 维护窗口不应把任务判过期。
         awaiting_since = row["awaiting_since"]
-        if awaiting_since is not None:
+        if awaiting_since is not None and rp.pipeline_enabled(conn):
             elapsed = conn.execute(
                 "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
                 (awaiting_since,),

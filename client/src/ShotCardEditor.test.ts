@@ -607,6 +607,78 @@ describe("formatShotCardsForClipboard", () => {
       error: "分镜表中没有可导入的镜头数据。",
     });
   });
+
+  it("每个分镜可单独折叠和展开，也可一键折叠全部分镜", () => {
+    const second: ShotCard = {
+      ...editableShot(),
+      shot_id: "s2",
+      start_time: 4,
+      end_time: 8,
+    };
+    render(
+      createElement(ShotCardEditor, {
+        shots: [editableShot(), second],
+        onChange: vi.fn(),
+      }),
+    );
+    expect(screen.getByLabelText("s1 动作")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "收起分镜 s1" }));
+    expect(screen.queryByLabelText("s1 动作")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("s2 动作")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "展开分镜 s1" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "展开分镜 s1" }));
+    expect(screen.getByLabelText("s1 动作")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "折叠全部分镜" }));
+    expect(screen.queryByLabelText("s1 动作")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("s2 动作")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "展开全部分镜" }));
+    expect(screen.getByLabelText("s1 动作")).toBeInTheDocument();
+    expect(screen.getByLabelText("s2 动作")).toBeInTheDocument();
+  });
+
+  it("场景位移与位移方向矛盾可自动修正，相关依据标记为过期", () => {
+    const shot = sampleFactsShot();
+    shot.facts.actions[0] = {
+      ...shot.facts.actions[0],
+      translation: "STATIONARY",
+      gait: "WALKING",
+      direction: "lateral",
+    };
+    shot.facts.evidence.push({
+      source: "VIDEO",
+      fields: ["actions.p1.direction"],
+      start_time: 0,
+      end_time: 1,
+      observation: "原方向观察",
+      status: "CURRENT",
+    });
+    const onChange = vi.fn();
+    render(
+      createElement(ShotCardEditor, {
+        shots: [shot],
+        onChange,
+        issues: [
+          {
+            code: "FACTS_DIRECTION_CONFLICT",
+            shot_id: "s1",
+            message: "主体 讲解者 的场景位移与位移方向相互矛盾。",
+          },
+        ],
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "自动修正 1 项" }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    const fixed = onChange.mock.calls[0]?.[1] as typeof shot;
+    expect(fixed.facts.actions[0].direction).toBe("in_place");
+    expect(
+      fixed.facts.evidence.find((item) =>
+        item.fields.includes("actions.p1.direction"),
+      )?.status,
+    ).toBe("STALE");
+  });
 });
 
 // 12 列的类名按表头顺序排列；时间两列共用一个类名。

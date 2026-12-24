@@ -449,18 +449,27 @@ def confirm_project_first_frame(
     db: BusinessDbDep,
 ) -> VersionResponse:
     with db.write() as (conn, actor):
-        return version_response(
-            confirm_first_frame(
-                conn,
-                project_id=project_id,
-                first_frame_asset_id=request.first_frame_asset_id,
-                actor=actor,
-                allow_unverified=request.allow_unverified,
-                first_frame_candidates_version_id=request.first_frame_candidates_version_id,
-                reuse_analysis_version_id=request.reuse_analysis_version_id,
-                reuse_shot_card_version_id=request.reuse_shot_card_version_id,
-            )
+        selection = confirm_first_frame(
+            conn,
+            project_id=project_id,
+            first_frame_asset_id=request.first_frame_asset_id,
+            actor=actor,
+            allow_unverified=request.allow_unverified,
+            first_frame_candidates_version_id=request.first_frame_candidates_version_id,
+            reuse_analysis_version_id=request.reuse_analysis_version_id,
+            reuse_shot_card_version_id=request.reuse_shot_card_version_id,
         )
+        try:
+            mode = json.loads(str(selection["payload_json"])).get("review_mode")
+        except (AttributeError, TypeError, ValueError):
+            mode = None
+        if mode == "HUMAN_CONFIRMATION":
+            # 客户在复刻卡片或原项目里选定了首帧：立即唤醒正在等选图的编排任务，
+            # 不让它继续按退避轮询等下去。
+            from app.replica_pipeline import wake_first_frame_review
+
+            wake_first_frame_review(conn, project_id=project_id)
+        return version_response(selection)
 
 
 @router.get(
