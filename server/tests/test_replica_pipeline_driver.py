@@ -902,6 +902,42 @@ def test_enqueued_timeout_exits_failed_directly(biz: BusinessConnection) -> None
     assert target == rp.STATUS_FAILED
 
 
+def test_effective_elapsed_accepts_naive_timestamps() -> None:
+    """无时区的时间字面量按 UTC 处理：带时区的 now 直接相减会抛 TypeError，
+    而 drive 异常会被 worker 吞掉重试，任务会永远打转。"""
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+    plain = {
+        "created_at": datetime(2026, 12, 24, 11, 0),
+        "suspended_seconds_total": 0,
+        "suspended_at": None,
+        "stage_detail": {},
+    }
+    assert rp.effective_elapsed_seconds(plain, now=now) == 3600.0
+    with_suspension = {
+        "created_at": "2026-12-24T11:00:00",
+        "suspended_seconds_total": 600,
+        "suspended_at": datetime(2026, 12, 24, 11, 30),
+        "stage_detail": {"storyboardReviewWaitSeconds": 300},
+    }
+    assert rp.effective_elapsed_seconds(with_suspension, now=now) == 900.0
+
+
+def test_worker_drive_failure_log_identifies_pipeline(caplog: pytest.LogCaptureFixture) -> None:
+    """编排推进异常日志要带任务号、状态与阶段，便于运维定位。"""
+    from types import SimpleNamespace
+
+    from app import generation_worker as worker
+
+    lease = SimpleNamespace(id="rplc-log", status="FIRST_FRAMING", stage="first_frame")
+    with caplog.at_level("WARNING"):
+        worker._log_replica_drive_failure(lease, RuntimeError("boom"))
+
+    assert "pipeline=rplc-log" in caplog.text
+    assert "status=FIRST_FRAMING" in caplog.text
+    assert "stage=first_frame" in caplog.text
+    assert "RuntimeError: boom" in caplog.text
+
+
 def test_deadline_exempts_post_confirm_stages(biz: BusinessConnection) -> None:
     """晚确认豁免（m2-r1#4）：确认点之后（GENERATING/观察态）不受执行期限约束."""
     late_generate = _seed(

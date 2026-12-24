@@ -137,6 +137,7 @@ def test_routes_registered_on_main_app() -> None:
     assert "get" in paths["/api/viral/replica-pipelines"]
     assert "get" in paths["/api/viral/replica-pipelines/active"]
     assert "get" in paths["/api/viral/replica-pipelines/{pipeline_id}"]
+    assert "get" in paths["/api/control/replica-pipelines"]
     assert "patch" in paths["/api/viral/replica-pipelines/{pipeline_id}/title"]
     for suffix in ("confirm", "cancel", "regenerate", "accept-partial"):
         entry = paths[f"/api/viral/replica-pipelines/{{pipeline_id}}/{suffix}"]
@@ -516,6 +517,72 @@ def test_task_reference_route_covers_replica_pipeline() -> None:
 
     assert "REPLICA_PIPELINE" in get_args(TaskType)
     assert SOURCES["REPLICA_PIPELINE"] == ("replica_pipeline_tasks task", "task.owner_user_id")
+
+
+def test_admin_replica_pipeline_list_filters_searches_and_paginates(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """管理端编排任务只读列表：状态筛选、关键词检索、分页与非法状态拒绝。"""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.admin_replica_pipeline_routes import list_admin_replica_pipelines
+    from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+
+    owner = "admin-pipeline-owner"
+    # 管理端端点自开事务：种子行用自动提交连接写入，确保对新连接可见。
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        seed = BusinessConnection.postgres(raw)
+        failed = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-failed",
+            status="FAILED",
+            detail={
+                "sourceTitle": "管理端可见的失败任务",
+                "failureCode": "FIRST_FRAME_OPENING_UNVERIFIED",
+                "failureMessage": "请标明人物。",
+                "retryable": False,
+            },
+        )
+        delivered = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-delivered",
+            status="DELIVERED",
+            detail={"sourceTitle": "管理端可见的交付任务"},
+        )
+    actor = SimpleNamespace(id="admin_u", role="admin")
+    close_pg_pool()
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    try:
+        page = list_admin_replica_pipelines(actor, status=None, q=owner, limit=50, offset=0)
+        assert page["total"] == 2
+        assert {item["id"] for item in page["items"]} == {failed, delivered}
+        assert page["statusCounts"]["FAILED"] >= 1 and page["statusCounts"]["DELIVERED"] >= 1
+        by_id = {item["id"]: item for item in page["items"]}
+        assert by_id[failed]["ownerUsername"] == owner
+        assert by_id[failed]["title"] == "管理端可见的失败任务"
+        assert by_id[failed]["failureCode"] == "FIRST_FRAME_OPENING_UNVERIFIED"
+        assert by_id[failed]["failureMessage"] == "请标明人物。"
+        assert by_id[failed]["status"] == "FAILED"
+        assert by_id[delivered]["failureCode"] is None
+
+        only_failed = list_admin_replica_pipelines(
+            actor, status="FAILED", q=owner, limit=50, offset=0
+        )
+        assert [item["id"] for item in only_failed["items"]] == [failed]
+
+        second = list_admin_replica_pipelines(actor, status=None, q=owner, limit=1, offset=1)
+        assert second["total"] == 2 and len(second["items"]) == 1
+
+        with pytest.raises(HTTPException) as invalid:
+            list_admin_replica_pipelines(actor, status="NOT_A_STATUS", q=owner, limit=50, offset=0)
+        assert invalid.value.status_code == 422
+        assert invalid.value.detail["code"] == "REPLICA_PIPELINE_STATUS_INVALID"
+    finally:
+        close_pg_pool()
 
 
 def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(

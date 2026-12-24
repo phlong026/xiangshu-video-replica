@@ -229,12 +229,18 @@ def effective_elapsed_seconds(row: BusinessRow, *, now: datetime) -> float:
         if isinstance(created_raw, datetime)
         else datetime.fromisoformat(str(created_raw))
     )
+    # 无时区的字面量按 UTC 处理：带时区的 now 直接相减会抛 TypeError，
+    # 而 drive 层的异常会被 worker 吞掉重试，一条坏时间戳就能让任务永远打转。
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
     elapsed = (now - created).total_seconds()
     elapsed -= cast(int, row["suspended_seconds_total"] or 0)
     suspended_at = row["suspended_at"]
     if suspended_at is not None:
         if isinstance(suspended_at, str):
             suspended_at = datetime.fromisoformat(suspended_at)
+        if suspended_at.tzinfo is None:
+            suspended_at = suspended_at.replace(tzinfo=UTC)
         elapsed -= (now - suspended_at).total_seconds()
     detail = row["stage_detail"] if "stage_detail" in row.keys() else None
     if isinstance(detail, str):

@@ -2073,6 +2073,55 @@ export async function listWorkerObservations(): Promise<WorkerObservations> {
   return adminRead("/api/control/worker-observations", "读取队列观测失败");
 }
 
+// --- 全自动复刻编排任务（管理端只读）------------------------------------------
+
+export interface AdminReplicaPipelineItem {
+  id: string;
+  title: string;
+  status: string;
+  stage: string;
+  ownerUserId: string;
+  ownerUsername: string | null;
+  ownerDisplayName: string | null;
+  projectId: string;
+  platform: string;
+  videoId: string;
+  failureCode: string | null;
+  failureMessage: string | null;
+  retryable: boolean;
+  stageRetryNo: number;
+  attempt: number;
+  suspended: boolean;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+export interface AdminReplicaPipelines {
+  items: AdminReplicaPipelineItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  statusCounts: Record<string, number>;
+}
+
+export async function listAdminReplicaPipelines(options?: {
+  status?: string;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<AdminReplicaPipelines> {
+  const params = new URLSearchParams();
+  if (options?.status) params.set("status", options.status);
+  if (options?.q?.trim()) params.set("q", options.q.trim());
+  params.set("limit", String(options?.limit ?? 50));
+  params.set("offset", String(options?.offset ?? 0));
+  return adminRead(
+    `/api/control/replica-pipelines?${params.toString()}`,
+    "读取复刻任务失败",
+  );
+}
+
 // --- ADM-18 发布效果回流（默认关）--------------------------------------------
 
 export interface PublishStatsItem {
