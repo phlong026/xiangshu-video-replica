@@ -130,7 +130,7 @@ GOOD_TEXT = (
 
 
 class Provider:
-    def __init__(self, model: str = "gemini-4-carbon") -> None:
+    def __init__(self, model: str = "gemini-4-hydrogen") -> None:
         self.model = model
         self.calls = 0
         self.failure: Exception | None = None
@@ -746,7 +746,7 @@ def test_invalid_primary_or_rate_limit_switches_to_fallback(
     assert result["status"] == "SUCCEEDED", result
     assert result["result"]["prompt_text"] == GOOD_TEXT
     assert provider.calls == fallback.calls == 1
-    assert provider.payloads[0]["model"] == "gemini-4-carbon"
+    assert provider.payloads[0]["model"] == "gemini-4-hydrogen"
     assert fallback.payloads[0]["model"] == "gemini-3.8-flash"
     if reason != "rate_limit":
         correction = fallback.payloads[0]["messages"][-1]["content"][0]["text"]

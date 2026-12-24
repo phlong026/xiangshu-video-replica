@@ -10,7 +10,7 @@ from app.analysis import (
 from app.db_portable import BusinessConnection
 from app.settings import SettingsRepository, SettingsUnavailableError
 
-GEMINI_TEXT_MODEL = "gemini-4-carbon"
+GEMINI_TEXT_MODEL = "gemini-4-hydrogen"
 
 
 def load_gemini_text_provider(

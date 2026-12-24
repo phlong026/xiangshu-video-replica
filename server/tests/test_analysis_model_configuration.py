@@ -67,8 +67,8 @@ def test_saved_base_url_is_still_ignored(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 # ---------------------------------------------------------------------------
-# 按链路路由（决策 D9，Phase 0 分段实测驱动）：分镜主链路 3.8-flash（分段
-# 精准），长视频一段式 4-carbon（快且零断连）。出厂值在此钉死，防止无意翻转。
+# 按链路路由（决策 D9）：分镜主链路 3.8-flash（分段精准），备选与长视频一段式
+# 自 2026-12-24 起切到 gemini-4-hydrogen（便宜 62.5%）。出厂值在此钉死，防止无意翻转。
 # ---------------------------------------------------------------------------
 
 
@@ -80,8 +80,8 @@ def test_per_lane_factory_defaults_are_pinned() -> None:
     )
 
     assert APILIO_ANALYSIS_MODEL == "gemini-3.8-flash"
-    assert APILIO_ANALYSIS_FALLBACK_MODELS == ("gemini-4-carbon",)
-    assert APILIO_REPLICA_PROMPT_MODEL == "gemini-4-carbon"
+    assert APILIO_ANALYSIS_FALLBACK_MODELS == ("gemini-4-hydrogen",)
+    assert APILIO_REPLICA_PROMPT_MODEL == "gemini-4-hydrogen"
     assert APILIO_REPLICA_PROMPT_FALLBACK_MODELS == ("gemini-3.8-flash",)
 
 
@@ -101,10 +101,10 @@ def _long_provider_for(monkeypatch: pytest.MonkeyPatch, config: dict[str, str]) 
 def test_long_video_lane_defaults_to_its_own_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """长视频链路出厂 4-carbon：3.8-flash 在 180s 素材上两次网关断连。"""
+    """长视频链路出厂 gemini-4-hydrogen：较 4-carbon 便宜 62.5%。"""
     provider = _long_provider_for(monkeypatch, {"analysis_api_key": "k"})
 
-    assert provider.model == "gemini-4-carbon"
+    assert provider.model == "gemini-4-hydrogen"
     assert provider.fallback_models == ("gemini-3.8-flash",)
     assert provider.video_call_budget is not None
 
@@ -122,7 +122,7 @@ def test_long_video_lane_ignores_main_lane_model_setting(
         },
     )
 
-    assert provider.model == "gemini-4-carbon"
+    assert provider.model == "gemini-4-hydrogen"
     assert provider.fallback_models == ("gemini-3.8-flash",)
 
 

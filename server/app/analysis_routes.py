@@ -126,7 +126,7 @@ def get_video_analysis_provider(
     ``analysis``（分镜主链路，默认）走 analysis_model 设置、出厂
     gemini-3.8-flash；``replica_prompt``（长视频一段式）走可选设置键
     replica_prompt_model / replica_prompt_model_fallbacks、出厂
-    gemini-4-carbon——长视频无分段需求，4-carbon 的速度与零断连优势真实。
+    gemini-4-hydrogen——长视频无分段需求，且较 4-carbon 便宜 62.5%。
     """
     has_saved_apilio_config = (
         conn.execute(

@@ -132,12 +132,12 @@ const PROVIDER_FORMS: Record<SettingsFormProvider, ProviderFormSpec> = {
       {
         name: "analysis_model_fallbacks",
         label: "备选视频分析模型（可选，最多一个）",
-        placeholder: "gemini-4-carbon",
+        placeholder: "gemini-4-hydrogen",
       },
       {
         name: "replica_prompt_model",
         label: "长视频拆解模型（可选）",
-        placeholder: "gemini-4-carbon",
+        placeholder: "gemini-4-hydrogen",
       },
       {
         name: "replica_prompt_model_fallbacks",

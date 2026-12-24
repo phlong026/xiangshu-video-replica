@@ -88,14 +88,15 @@ APILIO_GEMINI_MODEL = "gemini-3.8-flash"
 # 核心；3.8-flash 全程命中真值且短素材零失败。限流时切 4-carbon 兜底可用性
 # （其换行注入由 T15 兜底）。生产可经设置页 analysis_model 覆盖。
 APILIO_ANALYSIS_MODEL = "gemini-3.8-flash"
-# 分镜主链路备选：gemini-4-carbon（Phase 0 实测最稳的可用性备胎；换道后
-# 分段质量下降属可接受的降级）。可用设置项 analysis_model_fallbacks 覆盖。
-APILIO_ANALYSIS_FALLBACK_MODELS: tuple[str, ...] = ("gemini-4-carbon",)
-# 长视频复刻提示词链路（决策 D9）：一段式提示词无分段需求，4-carbon 的
-# 15–58s + 零断连优势真实成立（3.8-flash 在 180s 素材上两次网关断连）；
+# 分镜主链路备选：gemini-4-hydrogen（2026-12-24 替换 gemini-4-carbon：Apilio 实测
+# 可用且支持 full 多模态，官方单价 $1.50/$7.50，较 4-carbon 便宜 62.5%；gemini-helium
+# 尚未在 Apilio 上架）。可用设置项 analysis_model_fallbacks 覆盖。
+APILIO_ANALYSIS_FALLBACK_MODELS: tuple[str, ...] = ("gemini-4-hydrogen",)
+# 长视频复刻提示词链路（决策 D9）：一段式提示词无分段需求，2026-12-24 由
+# gemini-4-carbon 切到 gemini-4-hydrogen（同为 Gemini 4 系、便宜 62.5%）；
 # 备选退回正式版 flash。可用可选设置键 replica_prompt_model /
 # replica_prompt_model_fallbacks 覆盖（留空走出厂值）。
-APILIO_REPLICA_PROMPT_MODEL = "gemini-4-carbon"
+APILIO_REPLICA_PROMPT_MODEL = "gemini-4-hydrogen"
 APILIO_REPLICA_PROMPT_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.8-flash",)
 MAX_ANALYSIS_FALLBACK_MODELS = 1
 # 限流切换前只留礼貌性停顿；是否有独立配额仍需真实账户验证。
