@@ -1157,7 +1157,8 @@ def _observe_uncertain_first_frame(
     """
     since = first_frame.get("uncertainSince")
     started: datetime | None = None
-    if isinstance(since, str) and since:
+    # 观察窗口只对同一条任务计时：任务号换了（重试后入队了新的一张）重新起算。
+    if isinstance(since, str) and since and first_frame.get("uncertainTaskId") == task_id:
         try:
             started = datetime.fromisoformat(since)
         except ValueError:
@@ -1982,9 +1983,12 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
         isinstance(first_frame_detail, dict)
         and isinstance(first_frame_detail.get("candidateTaskId"), str)
     )
+    # 总价授权后首帧已发起过付费尝试就不再走阶段级重试：那会再入队一批并重复
+    # 收费（单张替换由首帧阶段自己的预算逻辑处理）。拆解不在此列：失败的拆解
+    # 任务已释放预占，按同一份冻结授权重跑只会在成功时结算一次（生产上拆解服务
+    # 商瞬断曾让整条一键复刻直接失败）。
     authorized_paid_retry = has_total_authorization(current_detail) and (
-        status == rp.STATUS_ANALYZING
-        or (status == rp.STATUS_FIRST_FRAMING and has_paid_first_frame_attempt)
+        status == rp.STATUS_FIRST_FRAMING and has_paid_first_frame_attempt
     )
     if result.retryable and retry_no < rp.MAX_STAGE_RETRIES and not authorized_paid_retry:
         import json as _json

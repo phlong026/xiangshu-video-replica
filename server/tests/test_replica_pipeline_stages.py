@@ -453,6 +453,99 @@ def test_authorized_analysis_rejects_source_duration_drift_before_paid_enqueue(
     assert "analysis_enqueue_kwargs" not in _stub_domains
 
 
+def test_authorized_analysis_transient_failure_retries_under_frozen_snapshot(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """拆解服务商瞬断（可重试）在总价授权链路内先重试：失败的那次已释放预占，
+    重跑仍按同一份冻结快照入队，成功时才结算一次。"""
+    slot = "analysis-authorized-retry"
+    pipeline_id = f"rplc-stg-{slot}"
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_ANALYZING,
+        slot=slot,
+        stage_detail={
+            "sourceAssetId": "asset-1",
+            "totalAuthorization": _total_authorization(pipeline_id, f"u-{slot}", duration=8),
+        },
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET analysis_task_id = 'ana-1' WHERE id = %s",
+        (pipeline_id,),
+    )
+    _stub_domains["sub_status"] = {
+        ("analysis_tasks", "ana-1"): (
+            "FAILED",
+            {
+                "error_code": "ANALYSIS_PROVIDER_UNREACHABLE",
+                "error_message_redacted": "拆解服务不可达。",
+                "retryable": 1,
+            },
+        )
+    }
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "retrying"
+
+    row = biz.execute(
+        "SELECT status, stage_retry_no, analysis_task_id FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row["status"] == rp.STATUS_ANALYZING
+    assert int(row["stage_retry_no"]) == 1
+    assert row["analysis_task_id"] is None
+
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+
+    kwargs = _stub_domains["analysis_enqueue_kwargs"]
+    assert kwargs["request_id"] == rp.stage_operation_key(pipeline_id, rp.STAGE_ANALYZE, 1)
+    pricing = kwargs["pricing_snapshot"]
+    assert pricing["service"] == "analysis" and pricing["credits"] == 8
+    assert pricing["quote_max_credits"] == 8
+
+
+def test_authorized_analysis_deterministic_failure_is_not_retried(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """确定性拆解失败（不可重试）不进入重试：直接落失败出口。"""
+    slot = "analysis-authorized-deterministic"
+    pipeline_id = f"rplc-stg-{slot}"
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_ANALYZING,
+        slot=slot,
+        stage_detail={
+            "sourceAssetId": "asset-1",
+            "totalAuthorization": _total_authorization(pipeline_id, f"u-{slot}", duration=8),
+        },
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET analysis_task_id = 'ana-1' WHERE id = %s",
+        (pipeline_id,),
+    )
+    _stub_domains["sub_status"] = {
+        ("analysis_tasks", "ana-1"): (
+            "FAILED",
+            {
+                "error_code": "ANALYSIS_PROVIDER_SETTINGS_REQUIRED",
+                "error_message_redacted": "拆解服务未配置。",
+                "retryable": 0,
+            },
+        )
+    }
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "failed"
+
+    row = biz.execute(
+        "SELECT status, stage_retry_no, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FAILED
+    assert int(row["stage_retry_no"]) == 0
+    assert row["stage_detail"]["failureCode"] == "ANALYSIS_PROVIDER_SETTINGS_REQUIRED"
+    assert "analysis_enqueue_kwargs" not in _stub_domains
+
+
 def test_authorized_analysis_real_reservation_ignores_later_catalog_price(
     biz: BusinessConnection,
     _stub_domains: dict[str, Any],
