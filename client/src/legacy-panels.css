@@ -1037,6 +1037,58 @@
 .shot-table tbody tr:hover td {
   background: rgba(224, 168, 63, 0.04);
 }
+/* 单个分镜折叠后只留一行摘要，便于镜头多的分镜表逐条收起、定位待确认镜头。 */
+.shot-table-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 0;
+}
+.shot-table-fold,
+.shot-table__auto-fix {
+  margin: 4px 0 0 8px;
+  padding: 2px 8px;
+  border: 1px solid rgba(224, 168, 63, 0.35);
+  border-radius: 6px;
+  color: #d9b66c;
+  background: rgba(224, 168, 63, 0.08);
+  font-size: var(--font-caption);
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.shot-table-fold:hover,
+.shot-table__auto-fix:hover {
+  background: rgba(224, 168, 63, 0.16);
+}
+.shot-table-toolbar .shot-table-fold {
+  margin: 0;
+}
+.shot-table__auto-fix {
+  margin-top: 8px;
+}
+.shot-table td.shot-table__collapsed {
+  position: sticky;
+  left: 0;
+  padding: 8px 12px;
+  background: #16161c;
+  color: #d8d4df;
+  font-size: var(--font-label);
+}
+.shot-table__collapsed > * {
+  margin-right: 10px;
+  vertical-align: middle;
+}
+.shot-table__collapsed-time {
+  color: #a9a4b5;
+  white-space: nowrap;
+}
+.shot-table__collapsed-action {
+  color: #c9c4d6;
+}
+.shot-table__collapsed-issue {
+  color: #e0a83f;
+  font-style: normal;
+}
 /* 各列最小宽度。工作台入口不加载 styles.css，文本列此前没有下限：1459×949 的
    窗口里 12 列被压到面板宽（文本框里只剩约 3 个字），表不溢出，.shot-table-wrap 的
    横向滚动形同虚设。各列下限之和约 1700（「运动」列带结构化记录时约 1800），
