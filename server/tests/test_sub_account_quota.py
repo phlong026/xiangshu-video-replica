@@ -69,8 +69,9 @@ QUOTA_DB = "t_sub_account_quota"
 # 20260923T1800 部署垫片、20260924T0000 交易号唯一索引与
 # 20260924T0100 口播提交时刻列、20260924T0200 口播隐藏偏好表、
 # 20260926T0000 爆款首页策展排行与 20260925T1400 计费触发器追加修复，
+# 再后接 20261223T1000 培训素材外链与 20261224T1000 编排任务短编号，
 # 故链尾为该值。
-_HEAD_REVISION = "20261223T1000_training_material_links"
+_HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
 # _PRIOR_REVISION 是本迁移自身的 down_revision，用于降级断言。
 # 合并 main 后 1200 重挂到 20260922T1200_recharge_packages（手册 §3）；Phase 3b
 # permissions 与其后的 analysis 三迁移（failure_diagnostic / request_id /
