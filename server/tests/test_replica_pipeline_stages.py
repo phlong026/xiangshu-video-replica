@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -2215,6 +2216,101 @@ def test_authorized_first_frame_free_regeneration_failure_falls_back_to_human(
         "candidatesVersionId": "ffc-3",
         "assetIds": ["paid-1", "paid-2", "paid-3"],
     }
+
+
+def _park_first_frame_task_as_uncertain(_stub_domains: dict[str, Any], number: int = 1) -> None:
+    """第 number 张首帧任务停在「提交结果待核对」（只能由管理员核对收口）。"""
+    _stub_domains["sub_status"][("first_frame_tasks", f"ff-{number}")] = (
+        "SUBMISSION_UNCERTAIN",
+        {
+            "result_version_id": None,
+            "error_code": "IMAGE_TASK_LEASE_EXPIRED",
+            "error_message_redacted": "任务执行中断，已停止自动重试，请联系管理员核对。",
+            "retryable": 0,
+        },
+    )
+
+
+def _rewind_uncertain_since(biz: BusinessConnection, pipeline_id: str, *, hours: int) -> None:
+    """把待核对的观察起点拨回 hours 小时前，模拟管理员一直没有核对。"""
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    detail = row["stage_detail"]
+    detail["firstFrame"]["uncertainSince"] = (
+        datetime.now(UTC) - timedelta(hours=hours)
+    ).isoformat()
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+
+
+def test_authorized_uncertain_first_frame_waits_for_reconcile_then_fails(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """首帧任务停在待核对：先限期等管理员核对（不新建候选、不重复付费）；
+    超过观察上限且一张候选都没有时明确失败，不再无限等待。"""
+    slot = "ff-uncertain"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _park_first_frame_task_as_uncertain(_stub_domains)
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    assert result.kind == "waiting"
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    assert row["stage_detail"]["firstFrame"]["uncertainTaskId"] == "ff-1"
+    assert row["stage_detail"]["firstFrame"]["uncertainSince"]
+    assert _stub_domains["first_frame_enqueue_count"] == 1
+
+    _release_for_next_round(biz, pipeline_id)
+    _rewind_uncertain_since(biz, pipeline_id, hours=3)
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "failed"
+
+    assert _stub_domains["first_frame_enqueue_count"] == 1
+    row = biz.execute(
+        "SELECT status, stage, stage_detail, finished_at FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FAILED
+    assert row["stage"].endswith(":failed")
+    assert row["stage_detail"]["failureCode"] == "FIRST_FRAME_SUBMISSION_UNCERTAIN"
+    assert row["finished_at"] is not None
+
+
+def test_authorized_uncertain_first_frame_with_candidates_falls_back_to_human(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """已有候选时待核对任务超时：带着现有候选转人工选图，而不是整条复刻失败。"""
+    slot = "ff-uncertain-pool"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    for number in (1, 2, 3):
+        _candidate_succeeded(_stub_domains, number, _rejected_pool(number))
+        assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    assert _stub_domains["first_frame_enqueue_kwargs"]["compensated"] is True
+    _park_first_frame_task_as_uncertain(_stub_domains, number=4)
+
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    _rewind_uncertain_since(biz, pipeline_id, hours=3)
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "waiting"
+    assert _stub_domains["first_frame_enqueue_count"] == 4
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    first_frame = row["stage_detail"]["firstFrame"]
+    assert first_frame["review"] == {
+        "candidatesVersionId": "ffc-3",
+        "assetIds": ["paid-1", "paid-2", "paid-3"],
+    }
+    assert "uncertainSince" not in first_frame
 
 
 @pytest.mark.parametrize("seconds", [4, 8, 15, 16, 30])

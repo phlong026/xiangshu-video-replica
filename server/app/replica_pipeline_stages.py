@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -54,11 +55,16 @@ from app.storyboard_consistency import storyboard_consistency_issues
 from app.viral_import import ViralImportError, ViralImportRequest, enqueue_viral_import_task
 from app.viral_store import apply_customer_resolution, get_viral_video
 
+logger = logging.getLogger(__name__)
+
 # 首帧付费预算：与前端 GenerateFirstFramesRequest 默认一致（1–3 上界），也是总价
 # 授权里首帧报价的张数。全自动链路按这个预算逐张生成，按实际张数结算。
 FIRST_FRAME_QUANTITY = 3
 # 付费预算内全部未通过质检后，平台承担再生成一轮的上限（不向客户预占）。
 FIRST_FRAME_FREE_REGENERATION_QUANTITY = 3
+# 首帧任务停在「提交结果待核对」时的观察上限：留给管理员核对回执，核对通过后
+# 任务自行续跑、流水线照常推进；超时就不再让一条停住的任务拖住整条复刻。
+FIRST_FRAME_UNCERTAIN_GRACE_SECONDS = 2 * 3600
 # 首帧模型：与前端默认一致（first_frame_routes.GenerateFirstFramesRequest）。
 _FIRST_FRAME_MODEL = "gpt-image-2"
 _GENERIC_OPENING_SUBJECTS = frozenset(
@@ -322,6 +328,26 @@ def _sub_task_status(
     return str(row["status"]), cast(BusinessRow, row)
 
 
+def _draining_over_limit(
+    conn: BusinessConnection, lease: rp.ReplicaPipelineLease, detail: dict[str, object]
+) -> bool:
+    """排空是否超过上限。没有起点的旧任务先补记起点，从这一轮开始计时。"""
+    since = detail.get("drainingSince")
+    if not isinstance(since, str) or not since:
+        detail["drainingSince"] = datetime.now(UTC).isoformat()
+        _save_stage_detail(conn, lease.id, detail)
+        return False
+    try:
+        started = datetime.fromisoformat(since)
+    except ValueError:
+        detail["drainingSince"] = datetime.now(UTC).isoformat()
+        _save_stage_detail(conn, lease.id, detail)
+        return False
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - started).total_seconds() > rp.DRAINING_MAX_SECONDS
+
+
 def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease) -> StageResult:
     """按当前状态分派阶段执行（调用方负责 set_next_poll / settle_failure）."""
     row = _load_row(conn, lease)
@@ -329,6 +355,21 @@ def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease)
     if status == rp.STATUS_DRAINING:
         # 只观察已经创建的子任务；未收口时不能重复失败迁移或再入队。
         if rp._failure_exit_status(conn, lease.id) == rp.STATUS_DRAINING:
+            detail = _stage_detail(row)
+            if _draining_over_limit(conn, lease, detail):
+                logger.warning(
+                    "replica pipeline draining exceeded limit, settling anyway: %s",
+                    lease.id,
+                )
+                rp.settle_failure(
+                    conn,
+                    lease,
+                    code=str(detail.get("failureCode") or "REPLICA_PIPELINE_FAILED"),
+                    message=str(detail.get("failureMessage") or "任务失败。"),
+                    retryable=bool(detail.get("retryable", False)),
+                    force=True,
+                )
+                return ADVANCED
             return WAITING
         detail = _stage_detail(row)
         rp.settle_failure(
@@ -1012,7 +1053,9 @@ def _first_frame_candidates(
     authorized = has_total_authorization(detail)
     if status == "SUBMISSION_UNCERTAIN" and authorized:
         # 只观察原任务；核对已有回执后仍沿用这一次总价授权，不新建候选。
-        return WAITING
+        return _observe_uncertain_first_frame(
+            conn, lease, detail, first_frame, task_id=str(task_id)
+        )
     if status in {"PENDING", "RUNNING"}:
         return WAITING
     if authorized:
@@ -1057,6 +1100,49 @@ def _first_frame_candidates(
         first_frame,
         candidates_version_id=str(candidates_version_id),
         payload=payload,
+    )
+
+
+def _observe_uncertain_first_frame(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+    *,
+    task_id: str,
+) -> StageResult:
+    """首帧任务停在待核对：限期观察，超时后转人工选图或明确失败。
+
+    待核对的任务只能由管理员核对收口，流水线等不到它就会一直空转，还占着
+    客户的在途名额（2026-12 生产上两条复刻任务各空转了一到三天）。
+    """
+    since = first_frame.get("uncertainSince")
+    started: datetime | None = None
+    if isinstance(since, str) and since:
+        try:
+            started = datetime.fromisoformat(since)
+        except ValueError:
+            started = None
+    if started is None:
+        first_frame["uncertainSince"] = datetime.now(UTC).isoformat()
+        first_frame["uncertainTaskId"] = task_id
+        _save_stage_detail(conn, lease.id, detail)
+        return WAITING
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    if (datetime.now(UTC) - started).total_seconds() < FIRST_FRAME_UNCERTAIN_GRACE_SECONDS:
+        return WAITING
+    first_frame.pop("uncertainSince", None)
+    first_frame.pop("uncertainTaskId", None)
+    _save_stage_detail(conn, lease.id, detail)
+    # 等待期满：之前已有候选就让客户从现有候选里选，一张都没有只能明确失败。
+    if isinstance(first_frame.get("candidatesVersionId"), str):
+        return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+    return _failed(
+        "FIRST_FRAME_SUBMISSION_UNCERTAIN",
+        "首帧生成中断且结果待核对，已停止自动推进。可以重新发起；"
+        "中断的这一张由平台核对后按实际结果结算。",
+        retryable=False,
     )
 
 

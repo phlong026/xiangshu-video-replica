@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections.abc import Iterator
@@ -647,6 +648,171 @@ def test_settle_failure_with_open_subtask_drains_then_fails(biz: BusinessConnect
     assert drain_lease is not None and drain_lease.id == pipeline_id
     final = rp.settle_failure(biz, drain_lease, code="IMPORT_FAILED", message="导入失败")
     assert final == rp.STATUS_FAILED
+
+
+def _seed_first_frame_subtask(biz: BusinessConnection, pipeline_id: str, *, status: str) -> str:
+    """把一条首帧任务挂到 pipeline（运行中/待核对），用于失败出口与排空裁决。"""
+    row = biz.execute(
+        "SELECT owner_user_id, project_id FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    # first_frame_tasks.project_id 有外键——先补 projects 行（幂等）。
+    biz.execute(
+        "INSERT INTO projects (id, owner_user_id, name) VALUES (%s, %s, %s) "
+        "ON CONFLICT (id) DO NOTHING",
+        (row["project_id"], row["owner_user_id"], "first-frame-fixture"),
+    )
+    task_id = f"ff-{pipeline_id}"
+    biz.execute(
+        "INSERT INTO first_frame_tasks ("
+        " id, created_by_user_id, project_id, idempotency_key, request_hash,"
+        " request_json, status"
+        ") VALUES (%s, %s, %s, %s, %s, '{}', %s)",
+        (task_id, row["owner_user_id"], row["project_id"], f"ik-{task_id}", "h-1", status),
+    )
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET first_frame_task_id = %s WHERE id = %s",
+        (task_id, pipeline_id),
+    )
+    return task_id
+
+
+def test_settle_failure_does_not_drain_behind_uncertain_first_frame_task(
+    biz: BusinessConnection,
+) -> None:
+    """待核对的首帧任务已停止调用供应商：父任务直接落终态并释放在途名额。
+
+    2026-12 生产上两条复刻任务因为这条裁决永久停在排空态，客户在此期间
+    无法再发起一键复刻。
+    """
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    pipeline_id = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="uncertain-ff")
+    _seed_first_frame_subtask(biz, pipeline_id, status="SUBMISSION_UNCERTAIN")
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+
+    target = rp.settle_failure(
+        biz, lease, code="FIRST_FRAME_SUBMISSION_UNCERTAIN", message="首帧生成中断且结果待核对。"
+    )
+
+    assert target == rp.STATUS_FAILED
+    row = biz.execute(
+        "SELECT status, finished_at FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_FAILED and row["finished_at"] is not None
+    # 子任务原样保留：它的费用由管理员核对流程独立结算。
+    task = biz.execute(
+        "SELECT status FROM first_frame_tasks WHERE id = %s", (f"ff-{pipeline_id}",)
+    ).fetchone()
+    assert task is not None and task["status"] == "SUBMISSION_UNCERTAIN"
+
+
+def test_settle_failure_still_drains_behind_running_first_frame_task(
+    biz: BusinessConnection,
+) -> None:
+    """仍在运行的首帧任务照旧先排空：它还可能产生费用，父任务不能抢先落终态。"""
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    pipeline_id = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="running-ff")
+    _seed_first_frame_subtask(biz, pipeline_id, status="RUNNING")
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+
+    target = rp.settle_failure(biz, lease, code="SOME_FAILURE", message="阶段失败。")
+
+    assert target == rp.STATUS_DRAINING
+    row = biz.execute(
+        "SELECT status, finished_at, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_DRAINING and row["finished_at"] is None
+    assert row["stage_detail"]["failureCode"] == "SOME_FAILURE"
+    assert row["stage_detail"]["drainingSince"]
+
+
+def test_draining_over_limit_settles_even_if_subtask_never_closes(
+    biz: BusinessConnection,
+) -> None:
+    """排空有上限：子任务始终不收口时，父任务到点落终态并保留原失败原因。"""
+    from app import replica_pipeline_stages as stages
+
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    pipeline_id = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="drain-cap")
+    task_id = _seed_first_frame_subtask(biz, pipeline_id, status="RUNNING")
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None
+    assert (
+        rp.settle_failure(biz, lease, code="ORIGINAL_CAUSE", message="原始失败原因。")
+        == rp.STATUS_DRAINING
+    )
+
+    # 未超限：只观察，不改状态。
+    observing = rp.acquire_replica_pipeline(biz, worker_id="w2")
+    assert observing is not None and observing.id == pipeline_id
+    assert stages.run_pipeline_stage(biz, observing) == stages.WAITING
+    # 测试不等退避：模拟退避到期，直接让这一行可领。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now(), "
+        "locked_by = NULL, locked_until = NULL WHERE id = %s",
+        (pipeline_id,),
+    )
+
+    stale = (datetime.now(UTC) - timedelta(seconds=rp.DRAINING_MAX_SECONDS + 60)).isoformat()
+    biz.execute(
+        "UPDATE replica_pipeline_tasks "
+        "SET stage_detail = stage_detail || jsonb_build_object('drainingSince', %s::text) "
+        "WHERE id = %s",
+        (stale, pipeline_id),
+    )
+    over = rp.acquire_replica_pipeline(biz, worker_id="w3")
+    assert over is not None and over.id == pipeline_id
+
+    assert stages.run_pipeline_stage(biz, over) == stages.ADVANCED
+
+    row = biz.execute(
+        "SELECT status, finished_at, stage_detail FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_FAILED and row["finished_at"] is not None
+    assert row["stage_detail"]["failureCode"] == "ORIGINAL_CAUSE"
+    assert row["stage_detail"]["failureMessage"] == "原始失败原因。"
+    # 兜底只动父任务：子任务留给它自己的租约回收与对账流程。
+    task = biz.execute("SELECT status FROM first_frame_tasks WHERE id = %s", (task_id,)).fetchone()
+    assert task is not None and task["status"] == "RUNNING"
+
+
+def test_draining_without_start_point_records_it_and_keeps_waiting(
+    biz: BusinessConnection,
+) -> None:
+    """上线前已经停在排空态的旧任务没有起点：先补记起点，从这一轮开始计时。"""
+    from app import replica_pipeline_stages as stages
+
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    pipeline_id = _seed(biz, status=rp.STATUS_DRAINING, slot="drain-legacy")
+    _seed_first_frame_subtask(biz, pipeline_id, status="RUNNING")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage = 'import:failed', "
+        "stage_detail = %s::jsonb WHERE id = %s",
+        (
+            json.dumps({"failureCode": "IMPORT_FAILED", "failureMessage": "导入失败。"}),
+            pipeline_id,
+        ),
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+
+    assert stages.run_pipeline_stage(biz, lease) == stages.WAITING
+
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_DRAINING
+    assert row["stage_detail"]["drainingSince"]
+    assert row["stage_detail"]["failureCode"] == "IMPORT_FAILED"
 
 
 def test_enqueued_timeout_exits_failed_directly(biz: BusinessConnection) -> None:
