@@ -53,6 +53,9 @@ FAILURE_RATE_THRESHOLD_PERCENT = 30.0
 # 小样本保护：近 1 小时只有个位数任务时，1/2 失败 = 50% 也不能算「突增」，
 # 否则夜间低峰期会被单条失败刷屏。
 FAILURE_RATE_MIN_SAMPLE = 5
+# 复刻任务的成片提交结果待核对超过该时长仍未完成自动对账：通常在几分钟内
+# 对账完成，超过时限说明自动对账反复失败，任务一直占着客户的在途名额。
+UNCERTAIN_GENERATION_REVIEW_MINUTES = 120
 
 # 接收人候选 = 管理端两种角色；设置页接收人下拉与更新校验共用这份定义。
 _RECIPIENT_ROLES = ("admin", "auditor")
@@ -489,8 +492,29 @@ def _provider_balance_error_count(conn: BusinessConnection, *, window_minutes: i
     return int(row[0])
 
 
+def _stale_uncertain_generation_reviews(conn: BusinessConnection) -> int:
+    """成片提交结果待核对超时（超过 UNCERTAIN_GENERATION_REVIEW_MINUTES）的复刻任务数。
+
+    未知提交不能判失败（重发会重复扣费），但一直待核对说明自动对账反复失败，
+    任务占着客户的在途名额。超时后在告警总览标红，由管理员到生成记录核对原批次
+    任务，确认无结果时走放弃入口收口并释放预占。
+    """
+    row = conn.execute(
+        """
+        SELECT count(*) FROM replica_pipeline_tasks
+        WHERE status = 'NEEDS_REVIEW'
+          AND stage_detail ->> 'generationReviewCode' = 'SUBMISSION_UNCERTAIN'
+          AND stage_detail ->> 'generationReviewSince' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+          AND (stage_detail ->> 'generationReviewSince')::timestamptz
+              <= clock_timestamp() - (%s * interval '1 minute')
+        """,
+        (UNCERTAIN_GENERATION_REVIEW_MINUTES,),
+    ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
+
+
 def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
-    """五类告警聚合：失败率 / 余额不足 / 成本未配置 / 对账异常 / 高敏审计。"""
+    """六类告警聚合：失败率 / 余额不足 / 成本未配置 / 对账异常 / 高敏审计 / 待核对超时。"""
     from app.billing_catalog import unconfigured_cost_services
 
     failure = build_failure_rate_report(conn)
@@ -522,6 +546,24 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
                     )
                 ),
                 count=sum(group.failed for group in breach),
+            )
+        )
+    stale_uncertain = _stale_uncertain_generation_reviews(conn)
+    if stale_uncertain:
+        items.append(
+            AlertOverviewItem(
+                key="uncertain_generation_review",
+                severity="danger",
+                headline=(
+                    f"{stale_uncertain} 条复刻任务成片结果待核对超过 "
+                    f"{UNCERTAIN_GENERATION_REVIEW_MINUTES // 60} 小时"
+                ),
+                detail=(
+                    "成片提交结果迟迟未完成自动对账，任务一直占用客户的在途名额。"
+                    "请到生成记录核对原批次任务：查清结果后等待自动对账继续，"
+                    "确认无结果时走放弃入口收口并释放预占。"
+                ),
+                count=stale_uncertain,
             )
         )
     balance_policy = policy_for("provider_balance_error", policies)

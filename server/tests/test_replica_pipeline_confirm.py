@@ -396,6 +396,7 @@ def test_cancel_only_from_await_confirm(biz: BusinessConnection) -> None:
 
 
 def test_expire_scan_hits_only_aged_awaiting(biz: BusinessConnection) -> None:
+    _enable_pipeline(biz)
     aged = _seed_pipeline(biz, status=rp.STATUS_AWAIT_CONFIRM, slot="old")
     fresh = _seed_pipeline(biz, status=rp.STATUS_AWAIT_CONFIRM, slot="new")
     biz.execute(
@@ -412,6 +413,25 @@ def test_expire_scan_hits_only_aged_awaiting(biz: BusinessConnection) -> None:
     }
     assert rows[aged] == rp.STATUS_EXPIRED
     assert rows[fresh] == rp.STATUS_AWAIT_CONFIRM
+
+
+def test_expire_scan_is_frozen_while_pipeline_switch_is_off(biz: BusinessConnection) -> None:
+    """总开关关闭期间客户无法确认，72 小时确认期一并冻结；恢复后按原起算时间过期。"""
+    _enable_pipeline(biz)
+    aged = _seed_pipeline(biz, status=rp.STATUS_AWAIT_CONFIRM, slot="off-frozen")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET updated_at = now() - interval '73 hours' WHERE id = %s",
+        (aged,),
+    )
+    biz.execute("UPDATE runtime_settings SET replica_pipeline_enabled = false WHERE id = 1")
+
+    assert confirm.expire_pipelines(biz) == 0
+
+    row = biz.execute("SELECT status FROM replica_pipeline_tasks WHERE id = %s", (aged,)).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_AWAIT_CONFIRM
+    # 开关恢复后照常按原起算时间过期：冻结不重置计时。
+    biz.execute("UPDATE runtime_settings SET replica_pipeline_enabled = true WHERE id = 1")
+    assert confirm.expire_pipelines(biz) == 1
 
 
 # ---------------------------------------------------------------- M5 观察

@@ -851,8 +851,10 @@ def quote_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, obj
                 detail={"code": "REPLICA_PIPELINE_QUOTE_MISSING", "message": "报价快照缺失。"},
             )
         # 72h 确认期限（评审 M8-r1#7）：过期直接拒绝报价，不依赖扫描先跑。
+        # 总开关关闭期间计时冻结（与 expire_pipelines 同口径）：客户此时无法确认，
+        # 维护窗口不应把任务判过期。
         awaiting_since = row["awaiting_since"]
-        if awaiting_since is not None:
+        if awaiting_since is not None and rp.pipeline_enabled(conn):
             elapsed = conn.execute(
                 "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
                 (awaiting_since,),

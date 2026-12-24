@@ -70,6 +70,10 @@ FIRST_FRAME_FREE_REGENERATION_QUANTITY = 3
 # 首帧任务停在「提交结果待核对」时的观察上限：留给管理员核对回执，核对通过后
 # 任务自行续跑、流水线照常推进；超时就不再让一条停住的任务拖住整条复刻。
 FIRST_FRAME_UNCERTAIN_GRACE_SECONDS = 2 * 3600
+# 授权链路等客户确认分镜的上限：老流程等多久都不算机器超时，会长期占着在途
+# 名额；授权链路同样等客户在原项目改好分镜自动继续，但超过这个窗口就按原
+# 错误码转手动。
+STORYBOARD_REVIEW_WAIT_SECONDS = 2 * 3600
 # 首帧模型：与前端默认一致（first_frame_routes.GenerateFirstFramesRequest）。
 _FIRST_FRAME_MODEL = "gpt-image-2"
 _GENERIC_OPENING_SUBJECTS = frozenset(
@@ -334,7 +338,13 @@ def _version_payload(conn: BusinessConnection, version_id: str) -> dict[str, obj
 
 
 def _shot_output_duration(conn: BusinessConnection, detail: dict[str, object]) -> int:
-    """和编译器使用同一分镜时间轴，避免目录估算时长覆盖实际媒体时长。"""
+    """和编译器使用同一分镜时间轴，避免目录估算时长覆盖实际媒体时长。
+
+    总价授权链路以授权时长为唯一口径：分镜时长向上取整后不超过授权秒数
+    （授权按目录元数据取整、分镜按实测取整，边界秒可能差 1 秒）时按授权
+    时长编译与生成——价格与授权一致，分镜原始时长在授权秒数内不会触发
+    时间轴冲突；分镜比授权更长才说明素材与授权时不一致，按授权不符失败。
+    """
     version_id = detail.get("shotCardVersionId")
     payload = _version_payload(conn, version_id) if isinstance(version_id, str) else None
     if payload is None:
@@ -345,7 +355,21 @@ def _shot_output_duration(conn: BusinessConnection, detail: dict[str, object]) -
         raise rp.ReplicaPipelineError(
             422, "SHOT_CARD_TIMELINE_INVALID", "缺少有效分镜时长。"
         ) from exc
-    return rp.require_output_duration(duration_seconds * 1000)
+    storyboard_seconds = rp.require_output_duration(duration_seconds * 1000)
+    if not has_total_authorization(detail):
+        return storyboard_seconds
+    raw = detail.get("totalAuthorization")
+    authorized = raw.get("durationSeconds") if isinstance(raw, dict) else None
+    if type(authorized) is not int or authorized <= 0:
+        # 授权记录损坏交给 load_total_authorization 报 INVALID/MISMATCH。
+        return storyboard_seconds
+    if storyboard_seconds <= authorized:
+        return authorized
+    raise rp.ReplicaPipelineError(
+        409,
+        "REPLICA_AUTHORIZATION_MISMATCH",
+        "素材实际时长与授权时长不一致，请重新发起复刻。",
+    )
 
 
 def _sub_task_status(
@@ -644,6 +668,22 @@ def _enqueue_source_analysis(
 # ---------------------------------------------------------------- ANALYZING
 
 
+def _storyboard_review_started(review: object) -> datetime | None:
+    """读分镜复核等待的起算点（仅授权链路写）；读不出来按首次等待重新起算。"""
+    if not isinstance(review, dict):
+        return None
+    since = review.get("storyboardReviewSince")
+    if not isinstance(since, str) or not since:
+        return None
+    try:
+        started = datetime.fromisoformat(since)
+    except ValueError:
+        return None
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return started
+
+
 def _stage_poll_analysis(
     conn: BusinessConnection, lease: rp.ReplicaPipelineLease, row: BusinessRow
 ) -> StageResult:
@@ -699,23 +739,33 @@ def _stage_poll_analysis(
     review = detail.get("storyboardReview")
     now = datetime.now(UTC)
     if issues:
+        review_started: datetime | None = None
         if has_total_authorization(detail):
-            return _failed(
-                "STORYBOARD_REVIEW_REQUIRED",
-                "分镜一致性校验未通过，已停止自动执行，请转手动复核。",
-                retryable=False,
-            )
+            # 授权链路也等客户在原项目改好分镜自动继续（复用老流程的入口与唤醒），
+            # 但有期限：超时后仍按 STORYBOARD_REVIEW_REQUIRED 转手动，不无限占名额。
+            review_started = _storyboard_review_started(review)
+            if review_started is None:
+                review_started = now
+            if (now - review_started).total_seconds() > STORYBOARD_REVIEW_WAIT_SECONDS:
+                return _failed(
+                    "STORYBOARD_REVIEW_REQUIRED",
+                    "分镜一致性校验未通过，等待人工复核超时，请转手动复核。",
+                    retryable=False,
+                )
         started = (
             review.get("startedElapsedSeconds")
             if isinstance(review, dict)
             else rp.effective_elapsed_seconds(row, now=now)
         )
-        detail["storyboardReview"] = {
+        next_review: dict[str, object] = {
             "issues": issues,
             "analysisVersionId": str(analysis_version_id),
             "shotCardVersionId": str(shot_card["id"]),
             "startedElapsedSeconds": started,
         }
+        if review_started is not None:
+            next_review["storyboardReviewSince"] = review_started.isoformat()
+        detail["storyboardReview"] = next_review
         _save_stage_detail(conn, lease.id, detail)
         return WAITING
     if isinstance(review, dict):

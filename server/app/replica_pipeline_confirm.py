@@ -180,7 +180,7 @@ def confirm_pipeline(
         raise _confirm_error("REPLICA_PIPELINE_NOT_AWAITING", "该任务当前不在待确认状态。")
     detail = _stage_detail(row)
     awaiting_since = row["awaiting_since"]
-    if awaiting_since is not None:
+    if awaiting_since is not None and rp.pipeline_enabled(conn):
         elapsed = conn.execute(
             "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
             (awaiting_since,),
@@ -478,7 +478,12 @@ def expire_pipelines(conn: BusinessConnection, *, limit: int = 50) -> int:
     AWAIT_CONFIRM 进入时刻用不可变的 ``awaiting_since``（评审 A-r1#12：
     updated_at 会被挂起/恢复等动作刷新，期限不可依赖）；到期待确认 →
     EXPIRED（可重新发起，产物保留）。迁移前遗留行回退用 updated_at。
+
+    总开关关闭期间客户无法确认（confirm 入口要求开关开启），确认期计时一并
+    冻结：否则维护窗口恰好跨过到期点时，客户的钱还没花任务就被判过期。
     """
+    if not rp.pipeline_enabled(conn):
+        return 0
     expired = conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(),

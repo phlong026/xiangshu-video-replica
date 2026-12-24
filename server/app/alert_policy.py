@@ -13,6 +13,7 @@ AlertKey = Literal[
     "sensitive_events",
     "collection_budget",
     "provider_balance_error",
+    "uncertain_generation_review",
 ]
 RecordType = Literal[
     "VIDEO",
@@ -50,8 +51,17 @@ class NotificationPolicy(BaseModel):
                 raise ValueError("余额不足告警出现一次即报，事件数必须为1")
             if "window_minutes" not in self.model_fields_set:
                 self.window_minutes = 60
-        elif self.key in {"failure_rate", "collection_budget"} and self.threshold_count != 1:
-            raise ValueError("失败率与预算告警使用各自比例阈值，事件数必须为1")
+        elif (
+            self.key
+            in {
+                "failure_rate",
+                "collection_budget",
+                "uncertain_generation_review",
+            }
+            and self.threshold_count != 1
+        ):
+            # 成片待核对超时同理：超过时限仍待核对的任务一条就要人工处理。
+            raise ValueError("失败率、预算与待核对超时告警的事件数必须为1")
         return self
 
 

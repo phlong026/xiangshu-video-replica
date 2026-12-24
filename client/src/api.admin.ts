@@ -2879,7 +2879,8 @@ export interface AlertNotificationPolicy {
     | "reconciliation"
     | "sensitive_events"
     | "collection_budget"
-    | "provider_balance_error";
+    | "provider_balance_error"
+    | "uncertain_generation_review";
   enabled: boolean;
   threshold_count: number;
   window_minutes: number;

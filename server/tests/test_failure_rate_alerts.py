@@ -776,7 +776,7 @@ def test_provider_balance_error_policy_defaults_to_an_hour_and_fixed_count() -> 
 
 
 def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
-    """告警已有六类：策略列表上限若停在 5，管理端补上第六行就会 422。"""
+    """告警已有七类：策略列表上限若停在 6，管理端补上第七行就会 422。"""
     saved = _put_settings(
         api,
         notification_policies=[
@@ -788,11 +788,57 @@ def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
                 "sensitive_events",
                 "collection_budget",
                 "provider_balance_error",
+                "uncertain_generation_review",
             )
         ],
     )
     assert saved.status_code == 200, saved.text
-    assert "provider_balance_error" in saved.text
+    assert "uncertain_generation_review" in saved.text
+
+
+def test_stale_uncertain_generation_review_becomes_danger_alert(
+    api: TestClient, seeded: str
+) -> None:
+    """成片待核对超过时限在总览标红；刚进入待核对的不算，非该原因的待核对不算。"""
+    old_since = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    fresh_since = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    with psycopg.connect(seeded, autocommit=True) as raw:
+        for task_id, owner, project, code, since in (
+            ("rp-stale", "u-1", "p-1", "SUBMISSION_UNCERTAIN", old_since),
+            ("rp-fresh", "u-2", "p-2", "SUBMISSION_UNCERTAIN", fresh_since),
+            ("rp-missing-batch", "u-3", "p-3", "GENERATION_BATCH_MISSING", old_since),
+        ):
+            raw.execute(
+                "INSERT INTO users (id, username, display_name, role) "
+                "VALUES (%s, %s, %s, 'customer') ON CONFLICT (id) DO NOTHING",
+                (owner, owner, owner),
+            )
+            raw.execute(
+                "INSERT INTO replica_pipeline_tasks ("
+                " id, owner_user_id, project_id, platform, video_id, request_hash, status,"
+                " stage, idempotency_key, next_poll_at, stage_detail, created_at, updated_at"
+                ") VALUES (%s, %s, %s, 'douyin', %s, 'rh-rp', 'NEEDS_REVIEW', 'generate',"
+                " %s, now(), %s::jsonb, now(), now())",
+                (
+                    task_id,
+                    owner,
+                    project,
+                    f"v-{task_id}",
+                    f"ik-{task_id}",
+                    json.dumps({"generationReviewCode": code, "generationReviewSince": since}),
+                ),
+            )
+
+    response = api.get("/api/control/alerts/overview")
+
+    assert response.status_code == 200, response.text
+    items = {item["key"]: item for item in response.json()["items"]}
+    assert "uncertain_generation_review" in items
+    item = items["uncertain_generation_review"]
+    assert item["severity"] == "danger"
+    assert item["count"] == 1
+    assert "待核对" in item["headline"]
+    assert "放弃入口" in item["detail"]
 
 
 def test_alert_delivery_configuration_lists_balance_alert(api: TestClient) -> None:

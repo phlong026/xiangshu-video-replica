@@ -14,6 +14,7 @@ export const ALERT_LABELS: Record<string, string> = {
   sensitive_events: "高敏操作",
   collection_budget: "采集预算80%",
   provider_balance_error: "余额不足",
+  uncertain_generation_review: "成片待核对超时",
 };
 
 // 出现一次就该报的类别：数量阈值固定为 1，不提供输入，免得值守以为要凑样本。
@@ -21,6 +22,7 @@ const FIXED_COUNT_KEYS = [
   "failure_rate",
   "collection_budget",
   "provider_balance_error",
+  "uncertain_generation_review",
 ];
 
 export function AlertRuleEditor({

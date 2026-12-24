@@ -1969,20 +1969,17 @@ def test_authorized_first_frame_uses_frozen_three_image_snapshot(
     assert _stub_domains["first_frame_enqueue_kwargs"]["compensated"] is False
 
 
-def test_authorized_storyboard_conflict_exits_instead_of_waiting_forever(
-    biz: BusinessConnection, _stub_domains: dict[str, Any]
-) -> None:
-    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_ANALYZING, slot="authorized-review")
+def _seed_authorized_storyboard_review(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], *, slot: str
+) -> tuple[str, dict[str, Any]]:
+    """授权链路跑到「分镜一致性待确认」：返回 pipeline id 与有冲突的分镜 payload。"""
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_ANALYZING, slot=slot)
     biz.execute(
         "UPDATE replica_pipeline_tasks SET analysis_task_id='authorized-analysis', "
         "stage_detail=%s WHERE id=%s",
         (
             json.dumps(
-                {
-                    "totalAuthorization": _total_authorization(
-                        pipeline_id, "u-authorized-review", duration=8
-                    )
-                }
+                {"totalAuthorization": _total_authorization(pipeline_id, f"u-{slot}", duration=8)}
             ),
             pipeline_id,
         ),
@@ -2013,14 +2010,81 @@ def test_authorized_storyboard_conflict_exits_instead_of_waiting_forever(
     }
     biz.execute(
         "INSERT INTO versions(id, project_id, kind, version_number, payload_json) "
-        "VALUES('authorized-shot', %s, 'shot_card', 1, %s)",
-        ("p-authorized-review", json.dumps(shot_payload)),
+        "VALUES(%s, %s, 'shot_card', 1, %s)",
+        (f"{slot}-shot", f"p-{slot}", json.dumps(shot_payload)),
     )
-    _stub_domains["version_payload"] = {"authorized-shot": shot_payload}
-    result = stages.run_pipeline_stage(biz, _acquire(biz, slot="authorized-review"))
-    assert result.kind == "failed"
-    assert result.failure_code == "STORYBOARD_REVIEW_REQUIRED"
-    assert result.retryable is False
+    _stub_domains["version_payload"] = {f"{slot}-shot": shot_payload}
+    return pipeline_id, shot_payload
+
+
+def test_authorized_storyboard_conflict_waits_for_customer_fix(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """授权链路分镜不一致时等客户在原项目改好分镜自动继续，不再直接判失败。"""
+    slot = "authorized-review"
+    pipeline_id, shot_payload = _seed_authorized_storyboard_review(biz, _stub_domains, slot=slot)
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_ANALYZING
+    review = row["stage_detail"]["storyboardReview"]
+    assert review["issues"] and review["issues"][0]["shot_id"] == "s1"
+    assert review["storyboardReviewSince"]
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
+
+    # 客户在原项目把运动状态改对并保存新分镜卡：下一轮自动继续，不重新拆解。
+    fixed_payload = json.loads(json.dumps(shot_payload))
+    fixed_payload["shots"][0]["motion"] = {
+        "subject_motion_state": "WALKING",
+        "subject_direction": "away_from_camera",
+    }
+    biz.execute(
+        "INSERT INTO versions(id, project_id, kind, version_number, payload_json) "
+        "VALUES(%s, %s, 'shot_card', 2, %s)",
+        (f"{slot}-shot-2", f"p-{slot}", json.dumps(fixed_payload)),
+    )
+    _stub_domains["version_payload"][f"{slot}-shot-2"] = fixed_payload
+    _release_for_next_round(biz, pipeline_id)
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "advanced"
+
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_SCRIPT_VERSIONING
+    assert row["stage_detail"]["shotCardVersionId"] == f"{slot}-shot-2"
+    assert "storyboardReview" not in row["stage_detail"]
+    assert "analysis_enqueue_kwargs" not in _stub_domains
+
+
+def test_authorized_storyboard_review_wait_is_bounded(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """客户迟迟不改分镜：超过等待上限后按原错误码转手动，不无限占在途名额。"""
+    slot = "authorized-review-timeout"
+    pipeline_id, _payload = _seed_authorized_storyboard_review(biz, _stub_domains, slot=slot)
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "waiting"
+
+    stale = datetime.now(UTC) - timedelta(seconds=stages.STORYBOARD_REVIEW_WAIT_SECONDS + 60)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks "
+        "SET stage_detail = jsonb_set(stage_detail, "
+        "'{storyboardReview,storyboardReviewSince}', to_jsonb(%s::text)) WHERE id = %s",
+        (stale.isoformat(), pipeline_id),
+    )
+    _release_for_next_round(biz, pipeline_id)
+
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot=slot)) == "failed"
+
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row is not None and row["status"] == rp.STATUS_FAILED
+    assert row["stage_detail"]["failureCode"] == "STORYBOARD_REVIEW_REQUIRED"
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
 
 
 def test_first_framing_auto_confirms_quality_passed_candidate(
@@ -2939,6 +3003,99 @@ def test_authorized_compose_auto_confirms_without_second_quote(
     assert row["status"] == rp.STATUS_GENERATING
     assert row["prompt_version_id"] == "pv-1" and row["batch_id"] == "batch-auto"
     assert row["quote_snapshot"] is None
+
+
+def test_authorized_duration_follows_frozen_authorization_when_storyboard_rounds_shorter(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """授权 10 秒、分镜实测 8.2 秒（取整 9）：按授权时长入队，不因边界秒差判授权不符。"""
+    slot = "ff-duration-align"
+    _stub_domains["duration_ms"] = 8200
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    assert _stub_domains["version_payload"]["shot-1"]["duration_seconds"] == 8.2
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(pipeline_id, f"u-{slot}", duration=10)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "waiting", result
+    assert _stub_domains["first_frame_enqueue_kwargs"]["pipeline_id"] == pipeline_id
+    assert _stub_domains["first_frame_enqueue_kwargs"]["quantity"] == 1
+
+
+def test_authorized_duration_longer_than_frozen_authorization_fails_clearly(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """分镜实测 8.6 秒（取整 9）超过授权 8 秒：不硬凑，按授权不符明确失败。"""
+    slot = "ff-duration-too-long"
+    _stub_domains["duration_ms"] = 8600
+    pipeline_id = _seed_first_framing_done_stages(biz, _stub_domains, slot=slot)
+    detail = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()["stage_detail"]
+    detail["totalAuthorization"] = _total_authorization(pipeline_id, f"u-{slot}", duration=8)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(detail), pipeline_id),
+    )
+
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "failed"
+    assert result.failure_code == "REPLICA_AUTHORIZATION_MISMATCH"
+    assert "时长" in result.failure_message
+    assert "first_frame_enqueue_kwargs" not in _stub_domains
+
+
+def test_authorized_compose_uses_authorized_duration_over_storyboard_rounding(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """合成阶段同样以授权时长为口径：分镜 8.2 秒、授权 10 秒时按 10 秒编译与入队。"""
+    slot = "cmp-duration"
+    pipeline_id = f"rplc-stg-{slot}"
+    _stub_domains["duration_ms"] = 8200
+    _seed_pipeline(
+        biz,
+        status=rp.STATUS_COMPOSING,
+        slot=slot,
+        stage_detail={
+            "shotCardVersionId": "shot-1",
+            "scriptVersionId": "scr-1",
+            "firstFrame": {"firstFrameAssetId": "ff-asset"},
+            "totalAuthorization": _total_authorization(pipeline_id, f"u-{slot}", duration=10),
+        },
+    )
+
+    def fake_auto_confirm(conn: BusinessConnection, **kwargs: Any) -> dict[str, object]:
+        _stub_domains["auto_confirm_kwargs"] = kwargs
+        conn.execute(
+            "UPDATE replica_pipeline_tasks SET status = %s, stage = %s, "
+            "prompt_version_id = %s, batch_id = 'batch-auto', locked_by = NULL, "
+            "locked_until = NULL WHERE id = %s",
+            (rp.STATUS_GENERATING, rp.STAGE_GENERATE, kwargs["prompt_version_id"], pipeline_id),
+        )
+        return {"pipelineId": pipeline_id, "batchId": "batch-auto", "status": rp.STATUS_GENERATING}
+
+    monkeypatch.setattr(
+        stages, "auto_confirm_authorized_pipeline", fake_auto_confirm, raising=False
+    )
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "advanced", result
+    assert _stub_domains["compile_request"].output_duration_seconds == 10
+    assert _stub_domains["auto_confirm_kwargs"]["duration_seconds"] == 10
 
 
 def test_authorized_compose_suspends_before_batch_when_switch_is_off(
