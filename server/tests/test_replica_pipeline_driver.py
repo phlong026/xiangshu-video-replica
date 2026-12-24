@@ -815,6 +815,79 @@ def test_draining_without_start_point_records_it_and_keeps_waiting(
     assert row["stage_detail"]["failureCode"] == "IMPORT_FAILED"
 
 
+def test_composing_can_return_to_first_framing(biz: BusinessConnection) -> None:
+    """转换表允许合成阶段回到首帧阶段（已选首帧失效时的回退出口）。"""
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    pipeline_id = _seed(biz, status=rp.STATUS_COMPOSING, slot="compose-return")
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+
+    rp.advance_status(
+        biz,
+        lease,
+        decision=rp.AdvanceDecision(
+            kind="completed",
+            next_status=rp.STATUS_FIRST_FRAMING,
+            next_stage=rp.STAGE_FIRST_FRAME,
+        ),
+    )
+
+    row = biz.execute(
+        "SELECT status, stage, stage_retry_no FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    assert row["stage"] == rp.STAGE_FIRST_FRAME
+    # 其余状态仍然不能回到首帧阶段：回退出口只开给合成阶段。
+    assert rp.STATUS_FIRST_FRAMING not in rp.TRANSITIONS[rp.STATUS_AWAIT_CONFIRM]
+    assert rp.STATUS_FIRST_FRAMING not in rp.TRANSITIONS[rp.STATUS_GENERATING]
+
+
+def _mark_waiting_for_first_frame_choice(biz: BusinessConnection, pipeline_id: str) -> None:
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s::jsonb WHERE id = %s",
+        (
+            json.dumps(
+                {"firstFrame": {"review": {"candidatesVersionId": "ffc-1", "assetIds": ["a-1"]}}}
+            ),
+            pipeline_id,
+        ),
+    )
+
+
+def test_wake_first_frame_review_pulls_only_review_waiters_forward(
+    biz: BusinessConnection,
+) -> None:
+    """客户选定首帧后只唤醒「正在等选图」的那一条，其余任务的下一次轮询时间不动。"""
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    waiting = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="wake-wait", poll_offset_seconds=300)
+    _mark_waiting_for_first_frame_choice(biz, waiting)
+    busy = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="wake-busy", poll_offset_seconds=300)
+    composing = _seed(biz, status=rp.STATUS_COMPOSING, slot="wake-compose", poll_offset_seconds=300)
+    # 同项目之外的等选图任务、以及别的状态即便带着同样的标记，也不该被唤醒。
+    _mark_waiting_for_first_frame_choice(biz, composing)
+
+    assert rp.wake_first_frame_review(biz, project_id="p-wake-wait") == 1
+
+    # 与库内时钟比较，避免测试机与数据库时钟有偏差时误判。
+    woken = biz.execute(
+        "SELECT next_poll_at <= clock_timestamp() AS due FROM replica_pipeline_tasks WHERE id = %s",
+        (waiting,),
+    ).fetchone()
+    untouched = biz.execute(
+        "SELECT next_poll_at > clock_timestamp() + interval '4 minutes' AS deferred "
+        "FROM replica_pipeline_tasks WHERE id = ANY(%s)",
+        ([busy, composing],),
+    ).fetchall()
+    assert woken is not None and woken["due"]
+    assert len(untouched) == 2
+    assert all(row["deferred"] for row in untouched)
+    # 已经唤醒过的不重复改写。
+    assert rp.wake_first_frame_review(biz, project_id="p-wake-wait") == 0
+    assert rp.wake_first_frame_review(biz, project_id="p-without-pipeline") == 0
+
+
 def test_enqueued_timeout_exits_failed_directly(biz: BusinessConnection) -> None:
     """排队超时（m2-r1#1）：ENQUEUED 无子任务时经 FAILED 直落（转换表出口）。"""
     pipeline_id = _seed(biz, slot="queue-timeout", created_offset_seconds=-25 * 3600)

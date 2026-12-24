@@ -422,7 +422,11 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     STATUS_FIRST_FRAMING: frozenset(
         {STATUS_COMPOSING, STATUS_DRAINING, STATUS_FAILED, STATUS_CANCELLED}
     ),
-    STATUS_COMPOSING: frozenset({STATUS_AWAIT_CONFIRM, STATUS_DRAINING, STATUS_FAILED}),
+    # COMPOSING 回 FIRST_FRAMING 只用于一种情况：合成前发现已选定的首帧随输入
+    # 变化失效（客户进了原项目重选人物或源画面），回到首帧阶段等客户重新选定。
+    STATUS_COMPOSING: frozenset(
+        {STATUS_AWAIT_CONFIRM, STATUS_FIRST_FRAMING, STATUS_DRAINING, STATUS_FAILED}
+    ),
     STATUS_AWAIT_CONFIRM: frozenset(
         {STATUS_GENERATING, STATUS_CANCELLED, STATUS_EXPIRED, STATUS_DRAINING}
     ),
@@ -567,6 +571,27 @@ def defer_generation_review(
         ),
     ).rowcount
     _assert_lease_write_applied(moved)
+
+
+def wake_first_frame_review(conn: BusinessConnection, *, project_id: str) -> int:
+    """客户选定首帧后立即唤醒正在等选图的编排任务，返回唤醒的行数。
+
+    等待期间轮询按 30 秒到 5 分钟退避，不唤醒的话客户选完最长要等 5 分钟才
+    看到下一步。2026-12 生产上三位客户都以为没反应、进原项目重做，结果把
+    刚选的首帧弄失效了。
+    """
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks
+        SET next_poll_at = clock_timestamp()
+        WHERE project_id = %s AND status = %s
+          AND stage_detail #>> '{firstFrame,review}' IS NOT NULL
+          AND suspended_at IS NULL
+          AND (next_poll_at IS NULL OR next_poll_at > clock_timestamp())
+        """,
+        (project_id, STATUS_FIRST_FRAMING),
+    ).rowcount
+    return int(moved)
 
 
 def advance_status(

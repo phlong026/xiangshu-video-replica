@@ -6538,6 +6538,47 @@ describe("全自动复刻入口（M8 v1）", () => {
     },
   );
 
+  it("源画面或人物更新后，选首帧的卡片说明要去原项目重新生成", async () => {
+    const base = studio();
+    useStudio.mockReturnValue(
+      studio({
+        review: false,
+        user: { ...base.user, id: "replica-frame-review-stale" },
+        state: { ...base.state, selectedVideoId: "dy-1" },
+      }),
+    );
+    openViralVideoDetail.mockResolvedValue(
+      viralDetailView(viralItem(1, { durationMs: 19_000 })),
+    );
+    findActiveReplicaPipeline.mockResolvedValueOnce({
+      pipelineId: "stale-frame",
+    });
+    fetchReplicaPipeline.mockResolvedValueOnce({
+      id: "stale-frame",
+      projectId: "original-project",
+      status: "FIRST_FRAMING",
+      progress: { step: 3, total: 5, label: "等待重新选定首帧" },
+      stageDetail: {
+        firstFrame: {
+          review: {
+            candidatesVersionId: "frame-pool",
+            assetIds: [],
+            inputsChanged: true,
+          },
+        },
+      },
+    });
+    render(<ViralDetailPage />);
+    expect(
+      await screen.findByText(/源画面或人物已更新，之前的候选不再可用/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/选一张与第一镜头衔接的首帧/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "使用候选 1" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "打开原项目" }),
+    ).toBeInTheDocument();
+  });
+
   it("首帧候选可见后提交原批次确认，打开的是已拆解项目", async () => {
     const base = studio();
     const value = studio({

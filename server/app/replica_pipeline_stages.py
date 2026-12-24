@@ -32,12 +32,17 @@ from app.character_reference_matching import (
     current_character_reference_selection_for_generation,
 )
 from app.db_portable import BusinessConnection, BusinessRow, IntegrityConstraintError
-from app.first_frames import SOURCE_OPENING_RECONSTRUCTION_MODE, confirm_first_frame
+from app.first_frames import (
+    SOURCE_OPENING_RECONSTRUCTION_MODE,
+    confirm_first_frame,
+    current_first_frame_candidates,
+)
 from app.generation import (
     PromptCompileRequest,
     ScriptRequest,
     compile_prompt_version,
     create_script_version,
+    require_confirmed_first_frame,
     shot_timeline_duration,
 )
 from app.h3_prompts import OPENING_FRAME_TOLERANCE_SECONDS, opening_frame_requires_alignment
@@ -1058,6 +1063,10 @@ def _first_frame_candidates(
         )
     if status in {"PENDING", "RUNNING"}:
         return WAITING
+    if authorized and first_frame.get("reviewRequired") is True:
+        # 首帧曾因输入变化失效：旧候选不能再被自动选中，只认客户用当前输入
+        # 做出的有效确认。
+        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
     if authorized:
         return _decide_authorized_first_frame(
             conn, lease, detail, first_frame, status=status, task=task, actor=actor
@@ -1320,14 +1329,23 @@ def _decide_authorized_first_frame(
             "首帧候选缺少可核验的质检证据，已安全停止自动推进。",
         )
     if chosen_asset_id is not None:
-        selection = confirm_first_frame(
-            conn,
-            project_id=lease.project_id,
-            first_frame_asset_id=chosen_asset_id,
-            actor=actor,
-            first_frame_candidates_version_id=str(candidates_version_id),
-            review_mode="AUTO_PIPELINE",
-        )
+        try:
+            selection = confirm_first_frame(
+                conn,
+                project_id=lease.project_id,
+                first_frame_asset_id=chosen_asset_id,
+                actor=actor,
+                first_frame_candidates_version_id=str(candidates_version_id),
+                review_mode="AUTO_PIPELINE",
+            )
+        except HTTPException as exc:
+            if not _is_stale_first_frame_error(exc):
+                raise
+            return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+        if not _first_frame_still_confirmed(conn, lease.project_id, chosen_asset_id):
+            # 候选生成之后输入又变了（客户同时在原项目重选了源画面或人物）：
+            # 不能带着已经过期的首帧去合成。
+            return _return_to_first_frame_choice(conn, lease, detail, first_frame)
         return _advance_with_first_frame_selection(
             conn, lease, detail, first_frame, selection=selection, asset_id=chosen_asset_id
         )
@@ -1403,6 +1421,7 @@ def _advance_with_first_frame_selection(
     asset_id: str,
 ) -> StageResult:
     first_frame.pop("review", None)
+    first_frame.pop("reviewRequired", None)
     first_frame["firstFrameSelectionVersionId"] = str(selection["id"])
     first_frame["firstFrameAssetId"] = asset_id
     _save_stage_detail(conn, lease.id, detail)
@@ -1424,6 +1443,10 @@ def _ask_human_to_choose_first_frame(
     detail: dict[str, object],
     first_frame: dict[str, object],
 ) -> StageResult:
+    if has_total_authorization(detail):
+        # 授权链路按「当前仍然有效的候选 + 客户最新的有效确认」判定，不依赖流水线
+        # 自己那一张任务的产物版本。
+        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
     candidates_version_id = first_frame.get("candidatesVersionId")
     payload = (
         _version_payload(conn, str(candidates_version_id))
@@ -1440,6 +1463,177 @@ def _ask_human_to_choose_first_frame(
         candidates_version_id=str(candidates_version_id),
         payload=payload,
     )
+
+
+# 「已确认的首帧不再有效」的错误码：输入（源画面、人物、拆解）变了，确认记录还在，
+# 但不能再拿它去合成。其余首帧错误（越权、素材不存在等）是确定性失败，照旧走失败出口。
+_STALE_FIRST_FRAME_CODES = frozenset(
+    {
+        "FIRST_FRAME_CANDIDATES_STALE",
+        "FIRST_FRAME_CONFIRMATION_REQUIRED",
+        "FIRST_FRAME_PROJECT_APPEARANCE_STALE",
+    }
+)
+
+
+def _is_stale_first_frame_error(exc: HTTPException) -> bool:
+    return isinstance(exc.detail, dict) and exc.detail.get("code") in _STALE_FIRST_FRAME_CODES
+
+
+def _first_frame_still_confirmed(conn: BusinessConnection, project_id: str, asset_id: str) -> bool:
+    """与合成、生成用的是同一道校验：这里通过，合成阶段就不会再因首帧失效而失败。"""
+    try:
+        require_confirmed_first_frame(conn, project_id=project_id, first_frame_asset_id=asset_id)
+    except HTTPException:
+        return False
+    return True
+
+
+def _return_to_first_frame_choice(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+) -> StageResult:
+    """首帧失效：回到首帧阶段等客户用当前输入重新选定，而不是把整条复刻判失败。
+
+    2026-12 生产上三条复刻都败在这里：客户在卡片上选了图，流水线要等到下一轮
+    退避轮询才处理；客户以为没反应，进原项目重选了人物或源画面，刚选的首帧随即
+    失效，下一轮轮询直接判「需要重新确认」。三位客户随后都在原项目里手动把首帧
+    做好并确认了，但一键流程已经失败。回到等待选择后，客户在卡片或原项目任一处
+    做出的有效确认都会被采纳。
+    """
+    first_frame["reviewRequired"] = True
+    first_frame.pop("firstFrameAssetId", None)
+    first_frame.pop("firstFrameSelectionVersionId", None)
+    first_frame["substage"] = "candidates"
+    _save_stage_detail(conn, lease.id, detail)
+    if lease.status != rp.STATUS_COMPOSING:
+        # 本来就在首帧阶段（自动选中的候选确认后才发现失效）：不用迁移，
+        # 同一轮直接进「等客户选择」。
+        return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
+    rp.advance_status(
+        conn,
+        lease,
+        decision=rp.AdvanceDecision(
+            kind="completed",
+            next_status=rp.STATUS_FIRST_FRAMING,
+            next_stage=rp.STAGE_FIRST_FRAME,
+        ),
+    )
+    return ADVANCED
+
+
+def _current_human_first_frame_selection(
+    conn: BusinessConnection, lease: rp.ReplicaPipelineLease
+) -> BusinessRow | None:
+    """客户最新的一条人工确认，且它对当前输入仍然有效；否则返回 None。
+
+    只认人工确认（AUTO_PIPELINE 的自动选定不算），且必须由确认人本人作出——
+    与生成门禁对「人工复核」的口径一致。是否仍然有效交给合成前同一道校验。
+    """
+    selection = latest_version(conn, lease.project_id, "first_frame_selection")
+    if selection is None:
+        return None
+    try:
+        payload = json.loads(str(selection["payload_json"]))
+    except (TypeError, ValueError):
+        return None
+    asset_id = str(selection["asset_id"]) if selection["asset_id"] else None
+    if not (
+        isinstance(payload, dict)
+        and payload.get("review_mode") == "HUMAN_CONFIRMATION"
+        and selection["created_by_user_id"]
+        and payload.get("reviewed_by_user_id") == selection["created_by_user_id"]
+        and asset_id
+        and payload.get("first_frame_asset_id") == asset_id
+    ):
+        return None
+    if not _first_frame_still_confirmed(conn, lease.project_id, asset_id):
+        return None
+    return selection
+
+
+def _current_first_frame_pool(
+    conn: BusinessConnection, project_id: str
+) -> tuple[str, list[str]] | None:
+    """当前输入下仍然有效的候选池（最新候选版本）；输入已变、暂无有效候选时返回 None。"""
+    try:
+        version = current_first_frame_candidates(conn, project_id=project_id)
+    except HTTPException:
+        return None
+    try:
+        payload = json.loads(str(version["payload_json"]))
+    except (TypeError, ValueError):
+        return None
+    candidates = payload.get("candidates") if isinstance(payload, dict) else None
+    asset_ids = (
+        [
+            str(candidate["asset_id"])
+            for candidate in candidates
+            if isinstance(candidate, dict) and isinstance(candidate.get("asset_id"), str)
+        ]
+        if isinstance(candidates, list)
+        else []
+    )
+    if not asset_ids:
+        return None
+    return str(version["id"]), asset_ids
+
+
+def _request_authorized_first_frame_choice(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    first_frame: dict[str, object],
+) -> StageResult:
+    """授权链路等客户选图：只认客户用当前输入做出、且仍然有效的确认。
+
+    客户可能在复刻卡片上选，也可能进原项目重做首帧后在那里确认——两处写入的是
+    同一条确认记录，所以不看确认落在哪个候选版本上，只看它是否仍然有效。上一批
+    候选随输入变化失效时，卡片自动换成客户最新的一批；暂时没有可用候选时提示去
+    原项目重新生成。
+    """
+    selection = _current_human_first_frame_selection(conn, lease)
+    if selection is not None:
+        return _advance_with_first_frame_selection(
+            conn,
+            lease,
+            detail,
+            first_frame,
+            selection=selection,
+            asset_id=str(selection["asset_id"]),
+        )
+    previous = first_frame.get("review")
+    previous_assets = (
+        [str(value) for value in previous["assetIds"]]
+        if isinstance(previous, dict) and isinstance(previous.get("assetIds"), list)
+        else []
+    )
+    previous_version = (
+        str(previous.get("candidatesVersionId"))
+        if isinstance(previous, dict) and previous.get("candidatesVersionId")
+        else None
+    )
+    pool = _current_first_frame_pool(conn, lease.project_id)
+    if pool is None:
+        # 上一批候选随输入变化整体失效，客户还没做出新的：卡片只保留去原项目的入口。
+        version_id = previous_version or str(first_frame.get("candidatesVersionId") or "")
+        asset_ids: list[str] = []
+        inputs_changed = True
+    else:
+        version_id, asset_ids = pool
+        # 同输入的候选池会逐张结转；新池里一张旧候选都没有，说明输入换过了。
+        inputs_changed = bool(previous_assets) and not set(previous_assets) & set(asset_ids)
+    if isinstance(previous, dict) and previous.get("inputsChanged") is True:
+        inputs_changed = True
+    review: dict[str, object] = {"candidatesVersionId": version_id, "assetIds": asset_ids}
+    if inputs_changed:
+        review["inputsChanged"] = True
+    if first_frame.get("review") != review:
+        first_frame["review"] = review
+        _save_stage_detail(conn, lease.id, detail)
+    return WAITING
 
 
 def _request_human_first_frame(
@@ -1575,6 +1769,17 @@ def _stage_compose(
         script_version_id = str(row["script_version_id"] or "")
     if not isinstance(shot_card_version_id, str) or not isinstance(first_frame_asset_id, str):
         return _failed("COMPOSE_INPUT_MISSING", "编译输入缺失。")
+    if has_total_authorization(detail):
+        # 客户可能在选定后进了原项目重选人物或源画面。合成前用与生成相同的校验
+        # 确认首帧仍然有效；失效就回到首帧阶段等客户重新选定，而不是判失败。
+        try:
+            require_confirmed_first_frame(
+                conn, project_id=lease.project_id, first_frame_asset_id=first_frame_asset_id
+            )
+        except HTTPException as exc:
+            if _is_stale_first_frame_error(exc):
+                return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+            # 其余首帧错误是确定性失败，交给下面的编译统一转成失败出口。
     try:
         duration_seconds = _shot_output_duration(conn, detail)
     except rp.ReplicaPipelineError as exc:

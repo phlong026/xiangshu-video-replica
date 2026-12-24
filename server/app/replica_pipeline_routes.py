@@ -478,6 +478,14 @@ def _pipeline_summary(
             "candidates": [],
         }
         rendered_first_frame["reviewState"] = "submission_uncertain"
+    if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
+        review_marker = first_frame.get("review")
+        if isinstance(review_marker, dict):
+            # 轮到客户选首帧了：继续显示「准备人物首帧」客户不知道该自己操作，
+            # 会以为卡住而去原项目重做，结果把刚选的首帧弄失效。
+            label = (
+                "等待重新选定首帧" if review_marker.get("inputsChanged") is True else "请选择首帧"
+            )
     generation_uncertain = (
         status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW} and detail.get("uncertain") is True
     )
