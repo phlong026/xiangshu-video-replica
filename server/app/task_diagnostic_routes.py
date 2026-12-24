@@ -18,6 +18,7 @@ TaskType = Literal[
     "ORAL_VIDEO",
     "ORAL_AVATAR",
     "ORAL_VOICE",
+    "REPLICA_PIPELINE",
 ]
 
 SOURCES = {
@@ -33,6 +34,7 @@ SOURCES = {
     "ORAL_VIDEO": ("oral_tasks task", "task.owner_user_id"),
     "ORAL_AVATAR": ("oral_avatars task", "task.owner_user_id"),
     "ORAL_VOICE": ("oral_voices task", "task.owner_user_id"),
+    "REPLICA_PIPELINE": ("replica_pipeline_tasks task", "task.owner_user_id"),
 }
 
 

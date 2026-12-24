@@ -508,6 +508,16 @@ def test_confirming_first_frame_wakes_pipeline_waiting_for_choice(
     assert woken == ["proj-wake"]
 
 
+def test_task_reference_route_covers_replica_pipeline() -> None:
+    """客户错误编号接口覆盖编排任务：类型与归属列已登记。"""
+    from typing import get_args
+
+    from app.task_diagnostic_routes import SOURCES, TaskType
+
+    assert "REPLICA_PIPELINE" in get_args(TaskType)
+    assert SOURCES["REPLICA_PIPELINE"] == ("replica_pipeline_tasks task", "task.owner_user_id")
+
+
 def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
     biz: BusinessConnection,
 ) -> None:

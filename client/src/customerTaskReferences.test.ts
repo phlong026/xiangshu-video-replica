@@ -73,4 +73,32 @@ describe("客户失败任务编号", () => {
     expect(JSON.stringify(result)).toContain("任务编号：full-task-reference");
     expect(JSON.stringify(result)).not.toContain("错误编号");
   });
+  it("编排任务的失败说明挂在 failure.message 上，编号追加在同一字段", async () => {
+    const read = vi.fn().mockResolvedValue({ short_ref: "9F8D1022" });
+    const result = (await attachCustomerTaskReferences(
+      "/api/viral/replica-pipelines/rplc-1",
+      {
+        id: "rplc-1",
+        status: "FAILED",
+        failure: { code: "STORYBOARD_REVIEW_REQUIRED", message: "分镜待确认" },
+      },
+      read,
+      (message, fallback) =>
+        typeof message === "string" && message ? message : fallback,
+    )) as { failure: { message: string }; error_message?: string };
+    expect(read).toHaveBeenCalledWith("REPLICA_PIPELINE", "rplc-1");
+    expect(result.failure.message).toBe("分镜待确认 错误编号：9F8D1022");
+    expect(result.error_message).toBeUndefined();
+  });
+  it("编排任务成功后不请求编号", async () => {
+    const read = vi.fn();
+    const result = await attachCustomerTaskReferences(
+      "/api/viral/replica-pipelines/rplc-2",
+      { id: "rplc-2", status: "DELIVERED" },
+      read,
+      String,
+    );
+    expect(read).not.toHaveBeenCalled();
+    expect(result).toEqual({ id: "rplc-2", status: "DELIVERED" });
+  });
 });

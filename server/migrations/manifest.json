@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261223T1000_training_material_links"
+      "20261224T1000_replica_pipeline_diagnostic_refs"
     ],
     "parents": {
       "001_core": null,
@@ -223,9 +223,10 @@
       "20261203T1100_replica_pipeline_list_indexes": "20261203T1000_training_material_cos",
       "20261205T1000_character_left_45_face_view": "20261203T1100_replica_pipeline_list_indexes",
       "20261211T1000_training_material_cover": "20261205T1000_character_left_45_face_view",
-      "20261223T1000_training_material_links": "20261211T1000_training_material_cover"
+      "20261223T1000_training_material_links": "20261211T1000_training_material_cover",
+      "20261224T1000_replica_pipeline_diagnostic_refs": "20261223T1000_training_material_links"
     },
-    "revision_count": 201
+    "revision_count": 202
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1043,6 +1044,10 @@
     "20261223T1000_training_material_links": {
       "file": "versions/20261223T1000_training_material_links.py",
       "sha256": "ff16de346cf496d8757386288c4415db49372ebaca129cb39a84a4a92372efdc"
+    },
+    "20261224T1000_replica_pipeline_diagnostic_refs": {
+      "file": "versions/20261224T1000_replica_pipeline_diagnostic_refs.py",
+      "sha256": "75d626c04170325149572c77aafb00d439f9ca21ffe3fa51c3163a8485c8b4e0"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

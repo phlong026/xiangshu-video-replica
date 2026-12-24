@@ -25,7 +25,9 @@ export async function attachCustomerTaskReferences(
               ? "ORAL_VIDEO"
               : path.includes("analysis-tasks")
                 ? "ANALYSIS"
-                : null;
+                : path.startsWith("/api/viral/replica-pipelines")
+                  ? "REPLICA_PIPELINE"
+                  : null;
   if (!family) return payload;
   const pending = new Map<string, Promise<string>>();
   const reference = (id: string) => {
@@ -56,6 +58,19 @@ export async function attachCustomerTaskReferences(
         String(row.status),
       ) || row.archive_status === "ARCHIVE_FAILED";
     if (!failed) return row;
+    if (family === "REPLICA_PIPELINE") {
+      // 编排任务没有 error_message 字段：失败说明在 failure.message 里。
+      const failure = row.failure;
+      if (failure && typeof failure === "object" && !Array.isArray(failure)) {
+        const failureRow = { ...(failure as Record<string, unknown>) };
+        failureRow.message = `${readableMessage(
+          failureRow.message,
+          "本次任务未完成，请核对任务状态后重试。",
+        )} ${await reference(row.id)}`;
+        row.failure = failureRow;
+      }
+      return row;
+    }
     const field =
       "error_message_redacted" in row
         ? "error_message_redacted"
