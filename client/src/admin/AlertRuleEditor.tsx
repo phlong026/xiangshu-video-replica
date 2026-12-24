@@ -4,7 +4,7 @@ import type {
   AlertNotificationPolicy,
   AlertRecipientCandidate,
 } from "../api.admin";
-import { GENERATION_RECORD_TYPE_LABELS } from "./ui/vocabulary";
+import { ALERT_RECORD_TYPE_LABELS } from "./ui/vocabulary";
 import "./alert-rules.css";
 
 export const ALERT_LABELS: Record<string, string> = {
@@ -79,7 +79,7 @@ export function AlertRuleEditor({
         <h3>类型与错误码独立失败率</h3>
         {(rules ?? []).map((r) => (
           <p key={`${r.record_type}:${r.error_code ?? "*"}`}>
-            {GENERATION_RECORD_TYPE_LABELS[r.record_type] ?? "任务"} ·{" "}
+            {ALERT_RECORD_TYPE_LABELS[r.record_type] ?? "任务"} ·{" "}
             {r.error_code ?? "本类型整体"} · 阈值{r.threshold_percent}% ·
             最小样本{r.min_sample_size}
           </p>
@@ -185,13 +185,11 @@ export function AlertRuleEditor({
                 patchRule(index, { record_type: e.target.value })
               }
             >
-              {Object.entries(GENERATION_RECORD_TYPE_LABELS).map(
-                ([key, label]) => (
-                  <option key={key} value={key}>
-                    {label}
-                  </option>
-                ),
-              )}
+              {Object.entries(ALERT_RECORD_TYPE_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
             </select>
           </label>
           <label>

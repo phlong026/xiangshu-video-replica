@@ -25,6 +25,7 @@ RecordType = Literal[
     "SOURCE_FRAME_AI_SCORE",
     "SOURCE_FRAME_PROCESS",
     "ANALYSIS",
+    "REPLICA_PIPELINE",
 ]
 
 

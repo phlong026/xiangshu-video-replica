@@ -243,6 +243,132 @@ FAILURE_RUNBOOK: dict[str, str] = {
     "REPLICA_PIPELINE_DRAIN_CANCELLED": (
         "复刻任务已取消，未产生供应商调用、费用已全额释放；如仍需结果请重新发起。"
     ),
+    # ---- 全自动复刻编排（replica_pipeline_tasks.stage_detail.failureCode）----
+    # 编排层自己写出的码：子任务引用缺失、阶段输入缺失、首帧门禁、合成冲突与期限。
+    "IMPORT_TASK_MISSING": (
+        "编排任务引用的爆款导入任务不存在。重新发起一键复刻；持续出现携任务编号报障。"
+    ),
+    "IMPORT_NO_ASSET": "导入完成但没有可用的参考素材。重新发起一键复刻或到原项目核对素材。",
+    "ANALYZE_NO_ASSET": "缺少导入素材，无法发起拆解。重新发起一键复刻；持续出现检查导入结果。",
+    "ANALYSIS_TASK_MISSING": (
+        "编排任务引用的拆解任务不存在。重新发起一键复刻；持续出现携任务编号报障。"
+    ),
+    "ANALYSIS_NO_RESULT": "拆解任务完成但没有产出拆解结果。重新发起；持续出现检查拆解服务返回。",
+    "ANALYSIS_NO_SHOT_CARD": "拆解结果缺少分镜，无法继续。重新拆解或转手动处理。",
+    "SCRIPT_NO_ANALYSIS": "保存复刻文案时缺少拆解结果。重新发起一键复刻或转手动处理。",
+    "SCRIPT_ANALYSIS_MISSING": "复刻文案对应的拆解结果缺失。重新发起一键复刻或转手动处理。",
+    "SCRIPT_NO_SHOT_CARD": "保存复刻文案时缺少分镜。重新拆解或转手动处理。",
+    "SOURCE_FRAME_TASK_MISSING": (
+        "编排任务引用的取帧任务不存在。重新发起一键复刻；持续出现携任务编号报障。"
+    ),
+    "SOURCE_FRAME_NO_RESULT": "取帧完成但没有产出候选源画面。重新发起；持续失败检查源视频可读性。",
+    "FIRST_FRAME_NO_SOURCE": "缺少导入素材，无法抽取开场源帧。重新发起一键复刻。",
+    "FIRST_FRAME_NO_SELECTION": "缺少源帧选定，无法准备首帧。重新发起一键复刻或转手动处理。",
+    "FIRST_FRAME_TASK_MISSING": (
+        "编排任务引用的首帧任务不存在。重新发起一键复刻；持续出现携任务编号报障。"
+    ),
+    "FIRST_FRAME_NO_RESULT": "首帧生成完成但没有产出候选图。重新发起或到原项目重新生成首帧。",
+    "FIRST_FRAME_SUBSTAGE_INVALID": (
+        "首帧子步骤状态异常。重新发起一键复刻；持续出现携任务编号报障。"
+    ),
+    "FIRST_FRAME_OPENING_UNVERIFIED": (
+        "开场第一镜头没有标明要替换的具体人物。到原项目第一镜头写明人物位置或穿着后重新发起。"
+    ),
+    "FIRST_FRAME_NO_OPENING_PERSON": (
+        "开场画面无人而后续镜头有人，无法自动换人。到原项目核对开场与人物出场，或转手动处理。"
+    ),
+    "FIRST_FRAME_ALIGNMENT_REQUIRED": (
+        "开场源画面没有通过对齐检查（清晰、有人、能定位主角）。"
+        "到原项目重选开场画面或核对人数与清晰度后重试。"
+    ),
+    "FIRST_FRAME_QUALITY_REJECTED": (
+        "首帧候选未通过质检（人数、身份、构图或叠加字幕不符）。"
+        "到原项目查看候选与质检问题后重选或重新生成。"
+    ),
+    "FIRST_FRAME_QUALITY_UNAVAILABLE": (
+        "首帧候选缺少可核验的质检证据。到原项目重新生成首帧并确认；频繁出现检查质检服务。"
+    ),
+    "FIRST_FRAME_SUBMISSION_UNCERTAIN": (
+        "首帧生成中断且结果待管理员核对，已停止自动推进。重新发起即可；"
+        "中断的那一张由平台核对后按实际结果结算。"
+    ),
+    "COMPOSE_INPUT_MISSING": "合成提示词所需的输入缺失（文案、分镜或首帧）。重新发起或转手动处理。",
+    "LONG_DURATION_TIER_DISABLED": (
+        "当前未开放 16–30 秒生成档位。改用 15 秒以内时长或等档位开放后重试。"
+    ),
+    "REPLICA_SOURCE_INVALID": "参考视频源素材无效或已不可读。重新上传或重新选择参考视频后发起。",
+    "STORYBOARD_REVIEW_REQUIRED": (
+        "分镜一致性检查未通过（人数、动作或台词前后矛盾）。"
+        "到原项目确认并保存分镜后重试，或转手动处理。"
+    ),
+    "STAGE_UNSUPPORTED": "编排任务处于未知阶段。携任务编号报障，运维核对版本与状态。",
+    "REPLICA_PIPELINE_EXECUTION_EXPIRED": (
+        "编排任务在 24 小时执行期限内未完成，已终止。核对卡在哪一步后重新发起。"
+    ),
+    "GENERATION_BATCH_MISSING": (
+        "成片生成记录超过等待时限仍未就绪，任务已终止。到原项目核对批次记录；重新发起或转手动处理。"
+    ),
+    "REPLICA_PIPELINE_FAILED": (
+        "编排任务失败且未记录具体原因。携任务编号报障，运维查看 worker 日志。"
+    ),
+    "STAGE_FAILED": "编排阶段失败且未记录具体原因。携任务编号报障，运维查看 worker 日志。",
+    "COMPILE_FAILED": (
+        "提示词编译发生未分类冲突。到原项目核对文案、分镜与首帧后重新合成或转手动处理。"
+    ),
+    "SHOT_CARD_TIMELINE_INVALID": (
+        "分镜时间轴无效，无法计算成片时长。到原项目核对分镜时间后重新合成。"
+    ),
+    "REPLICA_AUTHORIZED_GENERATION_FAILED": (
+        "已授权的成片任务未能安全入队。核对账户余额与生成档位后重新确认或转手动。"
+    ),
+    "REPLICA_AUTHORIZATION_INVALID": (
+        "费用授权记录缺失或不完整。重新发起一键复刻；持续出现携任务编号报障。"
+    ),
+    "REPLICA_AUTHORIZATION_MISMATCH": (
+        "分镜、时长或账号与发起时的费用授权不一致。重新发起一键复刻以重新核价。"
+    ),
+    "REPLICA_PIPELINE_CHARACTER_BINDING": (
+        "人物绑定或参考图选择建立失败。到原项目核对人物与参考图后重试。"
+    ),
+    "REPLICA_PIPELINE_CHARACTER_STALE": (
+        "人物版本或参考图选择在生成前发生变化。到原项目重新选择人物版本后重试。"
+    ),
+    "SCRIPT_SAVE_FAILED": "保存复刻文案失败。重新发起或到原项目手动保存文案。",
+    "ANALYSIS_CONTEXT_CONFLICT": "拆解输入与当前项目上下文冲突。重新发起一键复刻或转手动处理。",
+    "REPLICA_VOICE_CONFLICT": (
+        "分镜中混入语音指令，提示词无法自动合成。到原项目核对动作描述后重新合成或转手动处理。"
+    ),
+    "TIMELINE_CONFIRMATION_REQUIRED": (
+        "源视频时间轴超过目标时长，需要确认压缩节奏。到原项目调整时长或确认压缩后重新合成。"
+    ),
+    "SCRIPT_TAG_INVALID": "确认文案中混入提示词标签。到原项目清理文案中的标签后重新合成。",
+    "FIRST_FRAME_SHOT_CARD_MISMATCH": "首帧对应的分镜已变化。到原项目核对分镜后重新准备首帧。",
+    "FIRST_FRAME_CONFIRMATION_REQUIRED": (
+        "首帧尚未确认或已随输入变化失效。到原项目重新选定首帧后继续。"
+    ),
+    "FIRST_FRAME_CANDIDATES_STALE": (
+        "源画面或人物参考已变化，旧候选首帧失效。到原项目重新生成并确认首帧。"
+    ),
+    "FIRST_FRAME_INPUT_INVALID": "首帧输入（源画面、人物或候选）已不可用。到原项目核对素材与选图。",
+    "FIRST_FRAME_PROJECT_APPEARANCE_STALE": (
+        "拆解或人物外观已变化，旧候选首帧失效。到原项目重新生成并确认首帧。"
+    ),
+    "INSUFFICIENT_CREDITS": "账户可用积分不足，付费步骤未开始。充值或核对已结算费用后重新发起。",
+    "DURATION_OPTION_INVALID": "成片时长不在可选档位内。重新发起并选择支持的时长。",
+    "SCRIPT_STALE": "文案已不是最新版本。到原项目重新保存文案或重新发起一键复刻。",
+    "SHOT_CARD_STALE": "分镜已不是最新版本。到原项目保存最新分镜后重新合成。",
+    "SCRIPT_SHOT_CARD_MISMATCH": "文案与分镜版本不一致。到原项目重新保存文案后合成。",
+    "ASSET_PROJECT_MISMATCH": "所选首帧不属于当前项目。到原项目重新选择首帧。",
+    "PROMPT_TEXT_TOO_LONG": "最终提示词超过长度上限。缩短文案或分镜描述后重新合成。",
+    "DIALOGUE_MISMATCH": "台词与分镜不一致。到原项目核对台词后重新合成。",
+    "ANALYSIS_FAILED": "拆解任务失败（未返回具体原因）。查看拆解任务记录后重试或转手动。",
+    "SOURCE_FRAME_FAILED": (
+        "取帧任务失败（未返回具体原因）。重新发起；持续失败检查源视频可读性与存储配置。"
+    ),
+    "FIRST_FRAME_FAILED": "首帧生成失败（未返回具体原因）。重新发起或到原项目重新生成首帧。",
+    "ANALYSIS_PRECHECK_FAILED": (
+        "拆解前的检查未通过（素材或档位不可用）。按提示处理后可重试或转手动。"
+    ),
 }
 
 
@@ -362,6 +488,67 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "REPLICA_PIPELINE_SUSPENDED": ("NOT_A_FAILURE", "OPS"),
     # DRAINING 收口取消同样无损失：未外呼、预占已释放；客服引导客户重新发起即可。
     "REPLICA_PIPELINE_DRAIN_CANCELLED": ("NOT_A_FAILURE", "SUPPORT"),
+    # ---- 全自动复刻编排（replica_pipeline_tasks.stage_detail.failureCode）----
+    "IMPORT_TASK_MISSING": ("DEFECT", "ENGINEERING"),
+    "IMPORT_NO_ASSET": ("DEFECT", "ENGINEERING"),
+    "ANALYZE_NO_ASSET": ("DEFECT", "ENGINEERING"),
+    "ANALYSIS_TASK_MISSING": ("DEFECT", "ENGINEERING"),
+    "ANALYSIS_NO_RESULT": ("DEFECT", "ENGINEERING"),
+    "ANALYSIS_NO_SHOT_CARD": ("DEFECT", "ENGINEERING"),
+    "SCRIPT_NO_ANALYSIS": ("DEFECT", "ENGINEERING"),
+    "SCRIPT_ANALYSIS_MISSING": ("DEFECT", "ENGINEERING"),
+    "SCRIPT_NO_SHOT_CARD": ("DEFECT", "ENGINEERING"),
+    "SOURCE_FRAME_TASK_MISSING": ("DEFECT", "ENGINEERING"),
+    "SOURCE_FRAME_NO_RESULT": ("DEFECT", "ENGINEERING"),
+    "FIRST_FRAME_NO_SOURCE": ("DEFECT", "ENGINEERING"),
+    "FIRST_FRAME_NO_SELECTION": ("DEFECT", "ENGINEERING"),
+    "FIRST_FRAME_TASK_MISSING": ("DEFECT", "ENGINEERING"),
+    "FIRST_FRAME_NO_RESULT": ("DEFECT", "ENGINEERING"),
+    "FIRST_FRAME_SUBSTAGE_INVALID": ("DEFECT", "ENGINEERING"),
+    "FIRST_FRAME_OPENING_UNVERIFIED": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_NO_OPENING_PERSON": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_ALIGNMENT_REQUIRED": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_QUALITY_REJECTED": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_QUALITY_UNAVAILABLE": ("PROVIDER_FAULT", "OPS"),
+    "FIRST_FRAME_SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
+    "COMPOSE_INPUT_MISSING": ("DEFECT", "ENGINEERING"),
+    "LONG_DURATION_TIER_DISABLED": ("CONFIG", "OPS"),
+    "REPLICA_SOURCE_INVALID": ("CUSTOMER_ASSET", "SUPPORT"),
+    "STORYBOARD_REVIEW_REQUIRED": ("CUSTOMER_ASSET", "SUPPORT"),
+    "STAGE_UNSUPPORTED": ("DEFECT", "ENGINEERING"),
+    "REPLICA_PIPELINE_EXECUTION_EXPIRED": ("DEFECT", "ENGINEERING"),
+    "GENERATION_BATCH_MISSING": ("DEFECT", "ENGINEERING"),
+    "REPLICA_PIPELINE_FAILED": ("DEFECT", "ENGINEERING"),
+    "STAGE_FAILED": ("DEFECT", "ENGINEERING"),
+    "COMPILE_FAILED": ("DEFECT", "ENGINEERING"),
+    "SHOT_CARD_TIMELINE_INVALID": ("CUSTOMER_ASSET", "SUPPORT"),
+    "REPLICA_AUTHORIZED_GENERATION_FAILED": ("DEFECT", "ENGINEERING"),
+    "REPLICA_AUTHORIZATION_INVALID": ("DEFECT", "ENGINEERING"),
+    "REPLICA_AUTHORIZATION_MISMATCH": ("CUSTOMER_ASSET", "SUPPORT"),
+    "REPLICA_PIPELINE_CHARACTER_BINDING": ("DEFECT", "ENGINEERING"),
+    "REPLICA_PIPELINE_CHARACTER_STALE": ("CUSTOMER_ASSET", "SUPPORT"),
+    "SCRIPT_SAVE_FAILED": ("DEFECT", "ENGINEERING"),
+    "ANALYSIS_CONTEXT_CONFLICT": ("DEFECT", "ENGINEERING"),
+    "REPLICA_VOICE_CONFLICT": ("CUSTOMER_ASSET", "SUPPORT"),
+    "TIMELINE_CONFIRMATION_REQUIRED": ("CUSTOMER_ASSET", "SUPPORT"),
+    "SCRIPT_TAG_INVALID": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_SHOT_CARD_MISMATCH": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_CONFIRMATION_REQUIRED": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_CANDIDATES_STALE": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_INPUT_INVALID": ("CUSTOMER_ASSET", "SUPPORT"),
+    "FIRST_FRAME_PROJECT_APPEARANCE_STALE": ("CUSTOMER_ASSET", "SUPPORT"),
+    "INSUFFICIENT_CREDITS": ("CUSTOMER_ASSET", "SUPPORT"),
+    "DURATION_OPTION_INVALID": ("CUSTOMER_ASSET", "SUPPORT"),
+    "SCRIPT_STALE": ("CUSTOMER_ASSET", "SUPPORT"),
+    "SHOT_CARD_STALE": ("CUSTOMER_ASSET", "SUPPORT"),
+    "SCRIPT_SHOT_CARD_MISMATCH": ("CUSTOMER_ASSET", "SUPPORT"),
+    "ASSET_PROJECT_MISMATCH": ("CUSTOMER_ASSET", "SUPPORT"),
+    "PROMPT_TEXT_TOO_LONG": ("CUSTOMER_ASSET", "SUPPORT"),
+    "DIALOGUE_MISMATCH": ("CUSTOMER_ASSET", "SUPPORT"),
+    "ANALYSIS_FAILED": ("PROVIDER_FAULT", "OPS"),
+    "SOURCE_FRAME_FAILED": ("PROVIDER_FAULT", "OPS"),
+    "FIRST_FRAME_FAILED": ("PROVIDER_FAULT", "OPS"),
+    "ANALYSIS_PRECHECK_FAILED": ("CONFIG", "OPS"),
 }
 
 

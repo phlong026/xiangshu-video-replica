@@ -102,6 +102,13 @@ _BRANCHES: tuple[tuple[str, str, str], ...] = (
         "oral_voices",
         "CASE WHEN task.status='FAILED' THEN 'ORAL_VOICE_FAILED' ELSE NULL END",
     ),
+    # 全自动复刻编排：失败码写在 stage_detail.failureCode；终态口径由 state_sql 映射
+    # （DELIVERED / DELIVERED_PARTIAL → SUCCEEDED，FAILED → FAILED，取消与过期不计）。
+    (
+        "'REPLICA_PIPELINE'",
+        "replica_pipeline_tasks",
+        "task.stage_detail->>'failureCode'",
+    ),
 )
 
 
@@ -225,11 +232,18 @@ def build_failure_rate_report(
     status_placeholders = ", ".join(["%s"] * len(_COUNTED_STATUSES))
 
     def state_sql(table: str) -> str:
-        return (
-            "CASE WHEN task.status='READY' THEN 'SUCCEEDED' ELSE task.status END"
-            if table in {"oral_avatars", "oral_voices"}
-            else "task.status"
-        )
+        if table in {"oral_avatars", "oral_voices"}:
+            return "CASE WHEN task.status='READY' THEN 'SUCCEEDED' ELSE task.status END"
+        if table == "replica_pipeline_tasks":
+            # 编排任务的状态口径与子任务不同：交付与部分交付算成功，失败算失败；
+            # 取消（CANCELLED）与确认过期（EXPIRED）不进分母。
+            return (
+                "CASE task.status "
+                "WHEN 'DELIVERED' THEN 'SUCCEEDED' "
+                "WHEN 'DELIVERED_PARTIAL' THEN 'SUCCEEDED' "
+                "ELSE task.status END"
+            )
+        return "task.status"
 
     union_sql = "\n            UNION ALL\n".join(
         f"""SELECT {record_type} AS record_type, {state_sql(table)} AS status,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  ALERT_RECORD_TYPE_LABELS,
   activationCodeStatusLabel,
   customerStatusLabel,
   deviceStatusLabel,
@@ -8,6 +9,7 @@ import {
   formatFen,
   formatRelativeTime,
   formatYuanFromFen,
+  GENERATION_RECORD_TYPE_LABELS,
   HELD_CREDITS_LABEL,
   labelFrom,
   ledgerExportMessage,
@@ -109,6 +111,14 @@ describe("vocabulary", () => {
     expect(formatDateTime("2026-09-01 12:30:00")).toBe(
       formatDateTime("2026-09-01T12:30:00Z"),
     );
+  });
+
+  it("labels replica pipeline failures for alerts without adding them to generation records", () => {
+    expect(ALERT_RECORD_TYPE_LABELS.REPLICA_PIPELINE).toBe("一键复刻");
+    expect(ALERT_RECORD_TYPE_LABELS.VIDEO).toBe("视频生成");
+    // 生成记录页的类型下拉直接遍历 GENERATION_RECORD_TYPE_LABELS，而记录接口
+    // 不支持 REPLICA_PIPELINE：只给告警页的词典加，避免下拉里出现查不到的类型。
+    expect(GENERATION_RECORD_TYPE_LABELS.REPLICA_PIPELINE).toBeUndefined();
   });
 
   it("falls back to the raw value for unknown dictionary keys", () => {
