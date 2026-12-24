@@ -100,6 +100,23 @@ _OPENING_OUTFIT = re.compile(
     r"穿着?[深浅]?([黑白红黄蓝橙紫灰粉绿棕褐青])色?"
     r"(?:衬衫|上衣|外套|西装|夹克|短袖|长袖|衣|裙|裤|背心|马甲|T恤)"
 )
+# 「身穿/戴着/手持…的」这类修饰语：其中的「和 / 与 / 以及」连接的是衣着、配饰
+# 或道具（「身穿黄色反光背心与黑色短袖的男子」），不是并列的两个人。
+_OPENING_ATTRIBUTE_MODIFIER = re.compile(
+    r"(?:身穿|身着|穿着|披着|背着|提着|抱着|手持|手拿|拿着|撑着|围着|系着|穿|戴)([^的，,；;。]*)的"
+)
+
+
+def _joiner_joins_people(subject: str, joiner: str) -> bool:
+    """并列词是否把人并列在一起：只要有一处不在衣着/配饰修饰语内部，就按多人并列处理。"""
+    spans = [match.span(1) for match in _OPENING_ATTRIBUTE_MODIFIER.finditer(subject)]
+    start = subject.find(joiner)
+    while start != -1:
+        end = start + len(joiner)
+        if not any(begin <= start and end <= finish for begin, finish in spans):
+            return True
+        start = subject.find(joiner, end)
+    return False
 
 
 def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
@@ -144,10 +161,17 @@ def _opening_subject_is_specific(shot: dict[str, Any]) -> bool:
     structured = isinstance(facts, dict)
     # 顿号常用来并列同一个人的穿着（「西装套装、系领巾」），结构化事实已确认是
     # 单个主体时不算多人并列；没有事实背书时它是这条路径上唯一的并列守卫。
-    joiners: tuple[str, ...] = ("以及", "和", "与", "一群", "一对", "们")
-    if not structured:
-        joiners = ("以及", "、", *joiners)
-    if any(joiner in subject for joiner in joiners):
+    if not structured and "、" in subject:
+        return False
+    # 「和 / 与 / 以及」连接衣着、配饰或道具时不是多人并列（2026-12-23 生产：
+    # 「画面前景身穿黄色反光背心与黑色短袖的男子」被误杀）；只有并列了两个人
+    # （「穿红色外套的男子和同事」）才判为不具体。
+    if any(
+        joiner in subject and _joiner_joins_people(subject, joiner)
+        for joiner in ("以及", "和", "与")
+    ):
+        return False
+    if any(word in subject for word in ("一群", "一对", "们")):
         return False
     shared_position = False
     for position in _OPENING_POSITIONS:

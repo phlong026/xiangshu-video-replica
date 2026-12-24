@@ -1333,6 +1333,16 @@ def test_group_target_resolves_only_a_distinguishable_visible_primary() -> None:
         # 共用位置词不是一票否决：描述里还有词表线索，或衣着颜色能区分，照样可定位。
         ("中间戴着安全帽的主持人", "中间的游客", True),
         ("画面偏左穿红色外套的男子", "画面偏左的游客", True),
+        # 「和 / 与 / 以及」连接衣着、配饰、道具时不是多人并列（2026-12-23 生产误杀）。
+        ("画面前景身穿黄色反光背心与黑色短袖的男子", "背景施工人员", True),
+        ("戴安全帽与墨镜的主讲人", "游客", True),
+        ("手持话筒与花束的主持人", "游客", True),
+        ("穿西装和衬衫的男子", "游客", True),
+        # 并列词出现在衣着修饰语之外，仍按多人并列拦下。
+        ("穿红色外套的男子与同事", "游客", False),
+        ("穿红色外套的男子以及同事", "游客", False),
+        ("男子与女子", "游客", False),
+        ("穿西装与打领带的男子和同事", "游客", False),
     ],
 )
 def test_opening_subject_rejects_only_true_ambiguity(
@@ -1425,6 +1435,11 @@ def test_opening_subject_without_facts_still_requires_listed_visual_cue() -> Non
     assert stages._opening_subject_is_specific(shot)
     # 没有结构化事实时没有「单个主体」的背书，顿号是这条路径上唯一的多人并列守卫。
     shot["subject"] = "左侧的男子、女子"
+    assert not stages._opening_subject_is_specific(shot)
+    # 衣着修饰语里的「与」连接的是衣物，不是多人并列。
+    shot["subject"] = "身穿黄色反光背心与黑色短袖的男子"
+    assert stages._opening_subject_is_specific(shot)
+    shot["subject"] = "左侧的男子与女子"
     assert not stages._opening_subject_is_specific(shot)
 
 
