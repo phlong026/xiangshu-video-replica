@@ -1076,7 +1076,9 @@ export function FirstFrameSelection({
         ) : null}
         {taskNotice}
         {generationBlockedReason && (
-          <p className="status-note">{generationBlockedReason}</p>
+          <p className="status-note first-frame-blocked-reason" role="status">
+            {generationBlockedReason}
+          </p>
         )}
         {showStatus && status ? (
           <p className="setup-success">{status}</p>
@@ -1172,7 +1174,9 @@ export function FirstFrameSelection({
       {contextLoading ? <p className="status-note">正在读取首帧候选</p> : null}
       {taskNotice}
       {generationBlockedReason && (
-        <p className="status-note">{generationBlockedReason}</p>
+        <p className="status-note first-frame-blocked-reason" role="status">
+          {generationBlockedReason}
+        </p>
       )}
       {showStatus && status ? <p className="setup-success">{status}</p> : null}
       {!contextLoading && materialReady && payload ? (

@@ -75,6 +75,10 @@ import {
 } from "../ShotCardEditor";
 import { SourceFrameSelection } from "../SourceFrameSelection";
 import { SourceReviewNotice } from "../SourceReviewNotice";
+import {
+  pendingShotConsistencyIssues,
+  repairShotConsistencyConflicts,
+} from "../shotFacts";
 import { persistViralDetailUrl } from "./CopyExtractionControls";
 import { CreationNavigation } from "./CreationNavigation";
 import { useStudio } from "./context";
@@ -2255,6 +2259,11 @@ export function ReplicaPage() {
         ? REVIEW_SAMPLE_SHOTS
         : [];
   const hasShots = stage === "ready" && displayShots.length > 0;
+  // 可自动修正的位移方向矛盾在本地改完后即从待确认清单消失，无需等下一轮保存回包。
+  const pendingShotIssues = pendingShotConsistencyIssues(
+    displayShots,
+    shotIssues,
+  );
   // 上一版已就绪时，重新拆解不卸载首帧与文案编辑器。
   const analysisAvailable = Boolean(
     !completedAnalysis &&
@@ -3228,7 +3237,7 @@ export function ReplicaPage() {
       readOnly ||
       savingShots ||
       !analysisVersionId ||
-      (!shotsDirty && !storyboardReview && shotIssues.length === 0)
+      (!shotsDirty && !storyboardReview && pendingShotIssues.length === 0)
     )
       return;
     if (shots.some((shot) => shot.end_time < shot.start_time)) {
@@ -3239,8 +3248,16 @@ export function ReplicaPage() {
     setShotSaveError("");
     const operation = ++shotSaveOperationRef.current;
     const projectId = latestDraftRef.current.projectId;
+    // 场景位移与位移方向矛盾（FACTS_DIRECTION_CONFLICT）可直接归一，避免用户被
+    // 卡在“确认不了分镜”。
+    const repair = repairShotConsistencyConflicts(shots, shotIssues);
+    const shotsToSave = repair.shots;
+    if (repair.repaired > 0) {
+      setShots(shotsToSave);
+      setShotsDirty(true);
+    }
     try {
-      const saved = await saveShotCards(analysisVersionId, shots);
+      const saved = await saveShotCards(analysisVersionId, shotsToSave);
       if (
         operation !== shotSaveOperationRef.current ||
         latestDraftRef.current.projectId !== projectId
@@ -3280,12 +3297,15 @@ export function ReplicaPage() {
       setShotsDirty(false);
       // 分镜换了新版本，之前合成的终稿已不对应，留着只会误导用户去点送生成。
       const invalidated = invalidateStaleFinalPrompt();
+      const repairedNote = repair.repaired > 0 ? "已自动修正分镜冲突；" : "";
       notify(
-        storyboardReview
-          ? "分镜已保存，自动复刻将在检查通过后继续。"
-          : invalidated
-            ? "分镜已保存；上游内容已变化，请重新合成最终提示词。"
-            : "分镜已保存。",
+        `${repairedNote}${
+          storyboardReview
+            ? "分镜已保存，自动复刻将在检查通过后继续。"
+            : invalidated
+              ? "分镜已保存；上游内容已变化，请重新合成最终提示词。"
+              : "分镜已保存。"
+        }`,
       );
     } catch (cause: unknown) {
       if (
@@ -3354,8 +3374,8 @@ export function ReplicaPage() {
   // 分镜一致性没解决前不该再花钱：首帧绑的是当前分镜版本，改完分镜得重出；合成时
   // 服务端本来就会拒绝。清单与首帧面板共用这一句，两处说法一致。
   const shotIssueReason =
-    shotIssues.length > 0
-      ? `分镜有 ${shotIssues.length} 项待确认（见分镜表上方的“分镜待确认”清单），请逐项修正并保存。`
+    pendingShotIssues.length > 0
+      ? `分镜有 ${pendingShotIssues.length} 项待确认（见分镜表上方的“分镜待确认”清单），请逐项修正并保存。`
       : undefined;
   const shotIssueCheck: ReplicaPreflightCheck = {
     id: "shot-issues-resolved",
@@ -3863,7 +3883,7 @@ export function ReplicaPage() {
                           savingShots ||
                           (!shotsDirty &&
                             !storyboardReview &&
-                            shotIssues.length === 0)
+                            pendingShotIssues.length === 0)
                         }
                         onClick={() => void saveShotEdits()}
                         variant="outline"
@@ -3885,15 +3905,17 @@ export function ReplicaPage() {
                   <details
                     className="creation-shot-details"
                     open={
+                      (!review && hasShots) ||
                       analysisStatus === "SUCCEEDED" ||
-                      shotIssues.length > 0 ||
-                      undefined
+                      pendingShotIssues.length > 0
+                        ? true
+                        : undefined
                     }
                   >
                     <summary>展开编辑完整分镜</summary>
                     <ShotCardEditor
                       shots={displayShots}
-                      issues={shotIssues}
+                      issues={pendingShotIssues}
                       readOnly={readOnly || savingShots}
                       onChange={(index, shot) => updateShot(index, shot)}
                     />
