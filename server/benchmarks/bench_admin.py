@@ -8,6 +8,9 @@ import json
 import os
 import secrets
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -128,6 +131,91 @@ def check(name: str, body: dict[str, Any], size: int) -> None:
         assert body["total"] == expected and body["items"]
 
 
+def concurrent_case(
+    args: argparse.Namespace,
+    name: str,
+    sessions: list[tuple[TestClient, str]],
+    csrf_header: str,
+) -> dict[str, Any]:
+    path = "/api/control" + CASES[name]
+    method = "POST" if name == "estimate" else "GET"
+    parallel = args.concurrency > 1
+
+    def collect(worker: int, count: int) -> list[dict[str, Any]]:
+        client, csrf_token = sessions[worker]
+        kwargs: dict[str, Any] = {}
+        if name == "estimate":
+            kwargs["headers"] = {csrf_header: csrf_token}
+            kwargs["json"] = {
+                "action": "prepare",
+                "items": [{"platform": "douyin", "video_id": f"v:{n}"} for n in range(1, 51)],
+            }
+        samples = []
+        for _ in range(count):
+            started = time.perf_counter()
+            sample: dict[str, Any] = {"worker": worker, "status": None, "error": None}
+            try:
+                if parallel:
+                    # bench_kit 的 SQL 计数窗口是进程共享的，不能归属到并发请求。
+                    response = client.request(method, path, **kwargs)
+                    sample["wall_ms"] = (time.perf_counter() - started) * 1000
+                    sample["status"] = response.status_code
+                else:
+                    sample = bk.timed_request(client, method, path, **kwargs)
+                    response = sample.pop("response")
+                response.raise_for_status()
+                body = response.json()
+                check(name, body, args.size)
+                digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+                sample["response_sha256"] = digest
+            except Exception as exc:
+                if not parallel:
+                    raise
+                # 请求异常可能包含 Cookie 或响应正文，只保留类型。
+                sample.setdefault("wall_ms", (time.perf_counter() - started) * 1000)
+                sample["error"] = type(exc).__name__
+            samples.append(sample)
+        return samples
+
+    if parallel:
+        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+
+            def batch(count: int) -> list[dict[str, Any]]:
+                tasks = [pool.submit(collect, i, count) for i in range(args.concurrency)]
+                return [sample for task in tasks for sample in task.result()]
+
+            warmup = batch(args.warmup)
+            started = time.perf_counter()
+            samples = batch(args.iterations)
+            elapsed = time.perf_counter() - started
+    else:
+        warmup = collect(0, args.warmup)
+        samples = collect(0, args.iterations)
+
+    all_samples = warmup + samples
+    digests = {s["response_sha256"] for s in all_samples if "response_sha256" in s}
+    if not parallel:
+        assert len(digests) == 1, (name, digests)
+        for sample in samples:
+            sample.pop("response_sha256")
+        return {**bk.summarize(samples), "response_sha256": digests.pop(), "samples": samples}
+
+    errors = sum(s["error"] is not None for s in all_samples)
+    walls = [s["wall_ms"] for s in samples]
+    return {
+        "n": len(samples),
+        "status": sorted({s["status"] for s in samples if s["status"] is not None}),
+        "wall_ms_median": round(bk.percentile(walls, 0.5), 3),
+        "wall_ms_p95": round(bk.percentile(walls, 0.95), 3),
+        "wall_ms_min": round(min(walls), 3),
+        "batch_wall_ms": elapsed * 1000,
+        "rps": round(len(samples) / elapsed, 3),
+        "errors": errors + int(len(digests) > 1),
+        "response_sha256": digests.pop() if len(digests) == 1 and not errors else None,
+        "samples": samples,
+    }
+
+
 def run(args: argparse.Namespace) -> None:
     from app import (
         admin_auth_routes,
@@ -165,46 +253,32 @@ def run(args: argparse.Namespace) -> None:
         "settled": args.settled,
         "cases": {},
     }
+    if args.concurrency > 1:
+        result["meta"]["concurrency"] = args.concurrency
     try:
-        with TestClient(app, base_url="https://testserver") as client:
-            assert client.get("/api/control/viral/videos").status_code in (401, 403)
-            login = client.post(
-                "/api/control/admin/session/password",
-                json={"username": "admin_u", "password": password},
-            ).raise_for_status()
+        with ExitStack() as stack:
+            sessions = []
+            session_ids = set()
+            for _ in range(args.concurrency):
+                client = stack.enter_context(TestClient(app, base_url="https://testserver"))
+                assert client.get("/api/control/viral/videos").status_code in (401, 403)
+                login = (
+                    client.post(
+                        "/api/control/admin/session/password",
+                        json={"username": "admin_u", "password": password},
+                    )
+                    .raise_for_status()
+                    .json()
+                )
+                session_ids.add(login["session_id"])
+                sessions.append((client, login["csrf_token"]))
+            assert len(session_ids) == args.concurrency
             for name in args.cases:
-                path = "/api/control" + CASES[name]
-                method, kwargs = "GET", {}
-                if name == "estimate":
-                    method = "POST"
-                    kwargs["headers"] = {
-                        admin_auth_routes.ADMIN_CSRF_HEADER: login.json()["csrf_token"]
-                    }
-                    kwargs["json"] = {
-                        "action": "prepare",
-                        "items": [
-                            {"platform": "douyin", "video_id": f"v:{n}"} for n in range(1, 51)
-                        ],
-                    }
-                samples = []
-                digests = set()
-                for i in range(args.warmup + args.iterations):
-                    sample = bk.timed_request(client, method, path, **kwargs)
-                    response = sample.pop("response")
-                    response.raise_for_status()
-                    body = response.json()
-                    check(name, body, args.size)
-                    digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-                    digests.add(digest)
-                    if i >= args.warmup:
-                        samples.append(sample)
-                assert len(digests) == 1, (name, digests)
-                result["cases"][name] = {
-                    **bk.summarize(samples),
-                    "response_sha256": digests.pop(),
-                    "samples": samples,
-                }
+                entry = concurrent_case(args, name, sessions, admin_auth_routes.ADMIN_CSRF_HEADER)
+                result["cases"][name] = entry
                 bk.write_result(args.out, result)
+                if entry.get("errors"):
+                    raise RuntimeError(f"{name} 并发请求或校验失败，详见结果文件")
     finally:
         close_pg_pool()
 
@@ -215,9 +289,12 @@ if __name__ == "__main__":
     parser.add_argument("--settled", action="store_true", help="为授权写入结算流水，默认走历史回退")
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iterations", type=int, default=15)
+    parser.add_argument("--concurrency", type=int, default=1, help="独立管理员会话数")
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     parser.add_argument("--out", type=Path, required=True)
     options = parser.parse_args()
     if options.size < 50 or options.warmup < 0 or options.iterations < 1:
         parser.error("至少 50 个客户和视频，预热次数非负，采样次数为正")
+    if options.concurrency < 1:
+        parser.error("并发数须为正整数")
     run(options)

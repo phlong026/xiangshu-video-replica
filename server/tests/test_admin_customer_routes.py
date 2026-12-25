@@ -1773,6 +1773,105 @@ def test_list_customers_filters_status_time_and_balance(client: TestClient) -> N
     assert excluded.json()["items"] == []
 
 
+def test_activity_preserves_month_boundaries_and_last_nonfuture_event(route_state: str) -> None:
+    from app.admin_customer_metrics import CUSTOMER_FACTS_CTE
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role) VALUES ('tz','tz','月末','customer');
+            INSERT INTO customer_devices(id,user_id,slot_no,display_name,platform,
+                fingerprint_hmac,fingerprint_key_version,token_digest,token_key_version,status)
+            VALUES ('tz','tz',1,'d','windows','d',1,'tz',1,'BOUND');
+            INSERT INTO customer_session_events(id,event,user_id,device_id,session_id,
+                session_epoch,created_at)
+            SELECT id,event,'tz','tz','s',1,ts FROM (VALUES
+                ('a','LOGIN','2024-01-31T15:00:00Z'),
+                ('b','HEARTBEAT','2024-01-31T19:00:00Z'),
+                ('c','LOGIN','2024-03-31 19:00:00'),
+                ('d','HEARTBEAT',(now()-interval '2 minutes')::text),
+                ('e','HEARTBEAT',(now()-interval '1 minute')::text),
+                ('f','LOGIN',(now()+interval '1 minute')::text),
+                ('g','LOGOUT',now()::text)) events(id,event,ts)
+        """)
+        metrics = """
+            SELECT max(ts) FILTER (WHERE ts <= now()),
+                   array_agg(DISTINCT date_trunc('month',ts) ORDER BY date_trunc('month',ts))
+            FROM ({}) activity
+        """
+        for zone in ("UTC", "Asia/Shanghai"):
+            conn.execute("SELECT set_config('TimeZone',%s,true)", (zone,))
+            expected = conn.execute(
+                metrics.format(
+                    "SELECT created_at::timestamptz ts FROM customer_session_events "
+                    "WHERE user_id='tz' AND event IN ('LOGIN','HEARTBEAT')"
+                )
+            ).fetchone()
+            assert (
+                conn.execute(
+                    CUSTOMER_FACTS_CTE
+                    + metrics.format(
+                        "SELECT created_at ts FROM customer_activity_facts WHERE user_id='tz'"
+                    )
+                ).fetchone()
+                == expected
+            )
+
+
+def test_activity_tracks_committed_failures_reassignment_and_removal(client: TestClient) -> None:
+    headers = _admin_session(client)
+
+    def failures() -> int:
+        response = client.get(
+            "/api/control/customers", headers=headers, params={"user_id": CUSTOMER_USER_ID}
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (
+            body["attention_counts"]["recent_failure"] == body["items"][0]["generation_failed_30d"]
+        )
+        return body["attention_counts"]["recent_failure"]
+
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute(
+            "INSERT INTO projects(id,owner_user_id,name) VALUES ('act-p',%s,'活动')",
+            (CUSTOMER_USER_ID,),
+        )
+        conn.execute(
+            "INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,"
+            "request_hash,request_snapshot_json) VALUES ('act-b','act-p',%s,'act','act','{}')",
+            (CUSTOMER_USER_ID,),
+        )
+        conn.execute(
+            "INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at) "
+            "VALUES ('act-t','act-b','demo','demo','FAILED',now()-interval '1 day')"
+        )
+        assert failures() == 0
+        conn.commit()
+        assert failures() == 1
+        conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id='act-t'")
+        conn.rollback()
+        assert failures() == 1
+        conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id='act-t'")
+        conn.commit()
+        assert failures() == 0
+        conn.execute("UPDATE generation_tasks SET status='FAILED' WHERE id='act-t'")
+        conn.execute(
+            "UPDATE generation_batches SET created_by_user_id=%s WHERE id='act-b'",
+            (INTERNAL_USER_ID,),
+        )
+        conn.commit()
+        assert failures() == 0
+        conn.execute(
+            "UPDATE generation_batches SET created_by_user_id=%s WHERE id='act-b'",
+            (CUSTOMER_USER_ID,),
+        )
+        conn.commit()
+        assert failures() == 1
+        conn.execute("DELETE FROM generation_tasks WHERE id='act-t'")
+        conn.commit()
+        assert failures() == 0
+
+
 def test_list_customers_aggregates_generation_usage_and_settled_credits(
     client: TestClient,
 ) -> None:

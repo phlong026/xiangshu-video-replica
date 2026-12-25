@@ -2717,6 +2717,47 @@ def test_usage_respects_settlement_opaque_ids_and_managed_scope(client, route_st
     assert [actor["id"] for actor in owner["actors"]] == ["customer_u"]
 
 
+def test_video_grants_follow_late_settlement_without_counting_reads(client, route_state):
+    headers = _admin_session(client, "auditor_u")
+
+    def detail_count():
+        result = client.get("/api/control/viral/videos?sort=usage", headers=headers)
+        assert result.status_code == 200, result.text
+        return result.json()["items"][0]["usage_detail_count"]
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role)
+            VALUES ('owner:douyin:x','another','其他','user');
+            INSERT INTO viral_content_usage_events(id,platform,video_id,user_id,kind)
+            VALUES ('read','douyin','admin-video/opaque=id','customer_u','detail');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits)
+            VALUES ('late','customer_u','viral_detail','viral',
+                    'viral-detail:customer_u:douyin:admin-video/opaque=id','{}','call',1,3)
+        """)
+        conn.commit()
+        assert detail_count() == 0
+        conn.execute(
+            "UPDATE billing_operations SET state='SUCCEEDED',completed_at=now(),"
+            "charged_credits=3 WHERE id='late'"
+        )
+        conn.commit()
+        assert detail_count() == 1
+        settlement = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source) VALUES
+                ('late-tx','owner:douyin:x','SETTLE',0,-3,'late',1,'late-tx','internal')
+        """
+        conn.execute(settlement)
+        assert detail_count() == 1
+        conn.rollback()
+        assert detail_count() == 1
+        conn.execute(settlement)
+        conn.commit()
+        assert detail_count() == 0
+
+
 def _use_admin_search_source(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """给管理端实时搜索挂一个抖音搜索桩，返回调用记录."""
 
