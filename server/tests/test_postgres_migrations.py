@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261225T1400_batch_settlement"
+HEAD_REVISION = "20261225T1500_task_wallet_activity"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -113,8 +113,14 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
             """)
             conn.execute(event_sql, ("first", "LOGIN", "2025-01-31T15:00:00Z"))
             conn.execute(event_sql, ("skip", "LOGOUT", "2025-02-02T01:00:00Z"))
+        windows = """
+            SELECT source,subject_id,first_at,last_at FROM admin_activity_windows
+            WHERE source='wallet_transactions'
+        """
         command.upgrade(config, "head")
         with psycopg.connect(dsn) as conn:
+            [(source, owner, start, end)] = conn.execute(windows).fetchall()
+            assert (source, owner, start) == ("wallet_transactions", "a:douyin:b", end)
             # 千行导入只能触发一次结算投影，避免按每笔流水重新关联账本。
             assert conn.execute("""
                 SELECT action_orientation FROM information_schema.triggers
@@ -169,12 +175,13 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
         with psycopg.connect(dsn) as conn:
             assert conn.execute(
                 "SELECT to_regclass('admin_session_days'), "
-                "to_regclass('admin_video_authorizations'), "
+                "to_regclass('admin_video_authorizations'), to_regclass('admin_activity_windows'), "
                 "(SELECT count(*) FROM customer_session_events), "
                 "(SELECT count(*) FROM billing_operations)"
-            ).fetchone() == (None, None, 6, 3)
+            ).fetchone() == (None, None, None, 6, 3)
         command.upgrade(config, "head")
         with psycopg.connect(dsn) as conn:
+            assert conn.execute(windows).fetchall() == [(source, owner, start, end)]
             assert conn.execute(days).fetchall() == [(first, last)]
             assert conn.execute(grants).fetchall() == expected
     finally:

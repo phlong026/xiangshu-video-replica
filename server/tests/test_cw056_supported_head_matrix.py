@@ -131,7 +131,8 @@ REPO_ROOT = SERVER_DIR.parent
 # replica_pipeline_tasks 挂 capture_task_diagnostic_ref INSERT 触发器，triggers +1
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
 # 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
-HEAD_REVISION = "20261225T1400_batch_settlement"
+# 十类来源各自处理新增、更正和清空，共用活动窗口表与带归属的活动视图。
+HEAD_REVISION = "20261225T1500_task_wallet_activity"
 
 
 @pytest.mark.pg
@@ -485,16 +486,16 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "check_constraints": 422,
-    "columns": 1707,
+    "columns": 1714,
     "foreign_keys": 236,
     "identity_columns": 0,
     "jsonb_columns": 18,
     "partial_indexes": 55,
-    "primary_keys": 149,
+    "primary_keys": 150,
     "sequences": 8,
-    "tables": 149,
-    "timestamptz_columns": 148,
-    "triggers": 67,
+    "tables": 150,
+    "timestamptz_columns": 152,
+    "triggers": 97,
     "unique_constraints": 47,
 }
 
@@ -525,6 +526,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "activation_code_events",
     "activation_code_exports",
     "activation_codes",
+    "admin_activity_windows",
     "admin_adjustment_operation_keys",
     "admin_adjustment_operations",
     "admin_adjustments",
@@ -783,7 +785,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # training_material_folders 新表 + training_materials 外链/文件夹字段。
 # 2026-12-24: Recomputed on PostgreSQL 16 after replica_pipeline_diagnostic_refs——
 # replica_pipeline_tasks 增任务诊断短编号触发器（triggers 63→64）。
-HEAD_SCHEMA_DIGEST = "a8dce482af97888a5658fba58458510a0c587fb10b04baf881e109d696905e9d"
+HEAD_SCHEMA_DIGEST = "91bb6dd50d5fe68abee443e1c157ac1f716320bae194edf4b2a094467c33d0a7"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

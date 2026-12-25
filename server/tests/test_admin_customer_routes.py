@@ -1834,7 +1834,8 @@ def test_activity_tracks_task_and_wallet_corrections(route_state: str) -> None:
                 ('t1','b1','demo','demo','FAILED','2025-01-31T15:00:00Z'),
                 ('t2','b1','demo','demo','FAILED','2025-01-31T23:59:00+05:00'),
                 ('t3','b1','demo','demo','RUNNING','2025-02-28 17:00:00'),
-                ('t4','b1','demo','demo','RUNNING',(now()+interval '1 hour')::text);
+                ('t4','b1','demo','demo','RUNNING',(now()+interval '1 hour')::text),
+                ('date-only','b2','demo','demo','RUNNING','2025-03-01');
             UPDATE wallet_transactions SET created_at='2024-01-01 00:00:00';
             INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
                 task_id,billing_round,idempotency_key,created_at)
@@ -1864,6 +1865,18 @@ def test_activity_tracks_task_and_wallet_corrections(route_state: str) -> None:
                 )
 
         compare()
+        conn.execute("SET LOCAL TIME ZONE 'UTC'")
+        conn.execute("DELETE FROM generation_tasks WHERE id='date-only'")
+        compare()
+        # 同一窗口里未来事件不能遮蔽最后一笔已经发生的活动。
+        conn.execute("""
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+            SELECT 'future-'||n,'b1','demo','demo','RUNNING',
+                   now()+n*interval '1 second' FROM generate_series(-2,1) n;
+        """)
+        compare()
+        conn.execute("DELETE FROM generation_tasks WHERE id LIKE 'future-%'")
+        compare()
         conn.execute("UPDATE generation_tasks SET batch_id='b2' WHERE id IN ('t2','t3')")
         conn.execute(
             "UPDATE generation_batches SET created_by_user_id='walletless_u' WHERE id='b1'"
@@ -1881,6 +1894,37 @@ def test_activity_tracks_task_and_wallet_corrections(route_state: str) -> None:
             conn.execute("DELETE FROM wallet_transactions WHERE id='move'")
             compare()
         compare()
+
+
+def test_activity_correction_cannot_hide_concurrent_insert(route_state: str) -> None:
+    """固定快照后另一事务补入中间值，旧快照不能用旧边界覆盖它。"""
+    insert = """
+        INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+        SELECT 'rr-'||n,'rr','demo','demo','FAILED',
+            timestamptz '2025-03-02 00:00+00'+n*interval '1 second' FROM unnest(%s::int[]) n
+    """
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('rr','customer_u','并发');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('rr','rr','customer_u','rr','x','{}')
+        """)
+        conn.execute(insert, ([1, 3],))
+        conn.commit()
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        conn.execute("SELECT count(*) FROM generation_tasks").fetchone()
+        with psycopg.connect(route_state) as other:
+            other.execute(insert, ([2],))
+        try:
+            conn.execute("DELETE FROM generation_tasks WHERE id='rr-3'")
+            conn.commit()
+        except psycopg.errors.SerializationFailure:
+            conn.rollback()
+            conn.execute("DELETE FROM generation_tasks WHERE id='rr-3'")
+        assert conn.execute("""
+            SELECT extract(second FROM last_at) FROM admin_activity_windows
+            WHERE source='generation_tasks' AND subject_id='rr'
+        """).fetchall() == [(2,)]
 
 
 def test_activity_preserves_month_boundaries_and_last_nonfuture_event(route_state: str) -> None:
@@ -2044,6 +2088,10 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
     assert customer["generation_failed"] == 2
     assert customer["generation_in_progress"] == 2
     assert customer["generation_attention"] == 3
+    # 分身也计入近期任务，待处理同时算近期失败，不计入累计失败。
+    assert customer["generation_total_30d"] == 10
+    assert customer["generation_succeeded_30d"] == 3
+    assert customer["generation_failed_30d"] == customer["generation_failed_7d"] == 5
     assert customer["credits_spent"] == 1
 
 
