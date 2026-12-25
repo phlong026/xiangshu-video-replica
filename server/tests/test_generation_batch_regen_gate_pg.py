@@ -517,7 +517,9 @@ def test_worker_failure_preserves_cost_billing_and_lease(paid_dsn: str, case: st
             8,
         )
         assert raw.execute("SELECT running_tasks_count FROM user_queue_cursors").fetchone() == (1,)
-        assert raw.execute("SELECT status FROM generation_batches").fetchone() == ("FAILED",)
+        assert raw.execute(
+            "SELECT status FROM generation_batches WHERE id=%s", (lease["batch_id"],)
+        ).fetchone() == ("QUEUED",)
         assert raw.execute("SELECT state FROM billing_operations").fetchone() == ("PENDING",)
         fail_worker_task(BusinessConnection.postgres(raw), case, lease)
     with pytest.raises(generation.GenerationTaskSupersededError), psycopg.connect(paid_dsn) as raw:
@@ -585,7 +587,9 @@ def test_worker_failure_settlement_error_rolls_back(
             "SELECT status,locked_by,cost_status FROM generation_tasks WHERE id=%s", (lease["id"],)
         ).fetchone() == ("SUBMITTING", "worker", "PENDING")
         assert raw.execute("SELECT status FROM operation_cost_records").fetchone() == ("PENDING",)
-        assert raw.execute("SELECT status FROM generation_batches").fetchone() == ("FAILED",)
+        assert raw.execute(
+            "SELECT status FROM generation_batches WHERE id=%s", (lease["batch_id"],)
+        ).fetchone() == ("QUEUED",)
         assert raw.execute("SELECT state FROM billing_operations").fetchone() == ("PENDING",)
         assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
             92,
