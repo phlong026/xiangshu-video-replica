@@ -124,9 +124,9 @@ def get_video_analysis_provider(
 
     ``lane`` 决定模型路由（决策 D9 按链路分工，Phase 0 分段实测驱动）：
     ``analysis``（分镜主链路，默认）走 analysis_model 设置、出厂
-    gemini-3.8-flash；``replica_prompt``（长视频一段式）走可选设置键
+    gemini-4-hydrogen；``replica_prompt``（长视频一段式）走可选设置键
     replica_prompt_model / replica_prompt_model_fallbacks、出厂
-    gemini-4-hydrogen——长视频无分段需求，且较 4-carbon 便宜 62.5%。
+    gemini-4-hydrogen（备选 gemini-4-carbon 异池容灾）。
     """
     has_saved_apilio_config = (
         conn.execute(
