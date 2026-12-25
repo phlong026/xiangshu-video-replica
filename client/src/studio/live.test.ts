@@ -674,6 +674,28 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
     ]);
   });
 
+  it("历史任务跨页重复时都能更新，旧任务保留来源和首帧", () => {
+    const old: StudioTask = {
+      ...base,
+      backendKind: "replica_pipeline",
+      sourceAssetId: "source",
+      sourceFrameAssetId: "frame",
+    };
+    const fresh: StudioTask = {
+      ...base,
+      backendKind: "replica_pipeline",
+      status: "completed",
+      resultId: "result",
+    };
+    const incoming = { ...base, id: "new" };
+    const updated = { ...old, ...fresh };
+    expect(mergePolledTasks([old, old], [fresh, incoming])).toEqual([
+      incoming,
+      updated,
+      updated,
+    ]);
+  });
+
   it("复刻主任务出现后移除关联批次的重复行", () => {
     const batch: StudioTask = {
       ...base,
