@@ -1014,10 +1014,11 @@ def test_source_frame_double_claim_is_exclusive(pg_state: str) -> None:
 def test_source_frame_expired_fails_closed_to_manual_recovery(pg_state: str) -> None:
     _seed_base(pg_state)
     _seed_source_frame_task(pg_state, task_id="sf-1", status="RUNNING")
+    # 抽帧、改写、音频的租约是 UTC 文本，不能让数据库按本地时区隐式转成字符串。
     _exec(
         pg_state,
         "UPDATE source_frame_tasks SET locked_by = 'worker-a',"
-        " locked_until = now() - interval '5 minutes' WHERE id = 'sf-1'",
+        " locked_until = (now() AT TIME ZONE 'UTC') - interval '5 minutes' WHERE id = 'sf-1'",
     )
     with pg_transaction() as raw:
         reacquired = acquire_source_frame_task(
@@ -1383,7 +1384,11 @@ def test_script_rewrite_expired_submission_quarantines_without_recall(
         mark_script_rewrite_submission_started(conn, lease=lease)
     # Expire the lease from outside the fenced transaction (an in-block
     # UPDATE would self-deadlock on the row the transaction just marked).
-    _expire_running_lease(pg_state, "script_rewrite_tasks", "sr-1")
+    _exec(
+        pg_state,
+        "UPDATE script_rewrite_tasks SET locked_until = (now() AT TIME ZONE 'UTC') "
+        "- interval '5 minutes' WHERE id = 'sr-1'",
+    )
     # The replacement worker must NOT pick the uncertain task back up (the
     # provider call already left; a resubmit would double-charge DeepSeek).
     assert _rewrite_lease(pg_state, "replacement-worker") is None
@@ -1910,7 +1915,7 @@ def test_script_from_audio_expired_presubmission_lease_resets_to_pending(pg_stat
     _exec(
         pg_state,
         "UPDATE script_from_audio_tasks SET locked_by = 'worker-a',"
-        " locked_until = now() - interval '5 minutes' WHERE id = 'sfa-1'",
+        " locked_until = (now() AT TIME ZONE 'UTC') - interval '5 minutes' WHERE id = 'sfa-1'",
     )
     # No provider submission happened: the lease resets to PENDING and the
     # task is safely re-claimable (the audio receipt stays durable).
@@ -1933,7 +1938,7 @@ def test_script_from_audio_expired_inflight_submission_quarantines(pg_state: str
         pg_state,
         "UPDATE script_from_audio_tasks SET locked_by = 'worker-a',"
         " provider_started_at = now()::text, provider_task_id = NULL,"
-        " locked_until = now() - interval '5 minutes' WHERE id = 'sfa-1'",
+        " locked_until = (now() AT TIME ZONE 'UTC') - interval '5 minutes' WHERE id = 'sfa-1'",
     )
     assert _audio_lease(pg_state, "worker-b") is None
     row = _rows(
@@ -3334,14 +3339,14 @@ def test_rewrite_submission_refreshes_valid_lease_and_rejects_expired(pg_state):
     assert lease is not None
     _exec(
         pg_state,
-        "UPDATE script_rewrite_tasks SET locked_until=now()+interval '5 seconds' "
-        "WHERE id='sr-deadline'",
+        "UPDATE script_rewrite_tasks SET locked_until=(now() AT TIME ZONE 'UTC')"
+        "+interval '5 seconds' WHERE id='sr-deadline'",
     )
     with pg_transaction() as raw:
         mark_script_rewrite_submission_started(BusinessConnection.postgres(raw), lease=lease)
     assert _one(
         pg_state,
-        "SELECT locked_until::timestamptz > now()+interval '250 seconds' "
+        "SELECT locked_until::timestamp > (now() AT TIME ZONE 'UTC')+interval '250 seconds' "
         "FROM script_rewrite_tasks WHERE id='sr-deadline'",
     )
     with pytest.raises(RuntimeError, match="lease was lost"):
@@ -3349,9 +3354,8 @@ def test_rewrite_submission_refreshes_valid_lease_and_rejects_expired(pg_state):
             mark_script_rewrite_submission_started(BusinessConnection.postgres(raw), lease=lease)
     _exec(
         pg_state,
-        "UPDATE script_rewrite_tasks SET locked_until=now()-interval '1 second', "
-        "provider_started_at=NULL "
-        "WHERE id='sr-deadline'",
+        "UPDATE script_rewrite_tasks SET locked_until=(now() AT TIME ZONE 'UTC')"
+        "-interval '1 second', provider_started_at=NULL WHERE id='sr-deadline'",
     )
     with pytest.raises(RuntimeError, match="lease was lost"):
         with pg_transaction() as raw:
