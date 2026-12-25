@@ -2853,6 +2853,77 @@ def _lock_paid_regeneration_admission(
     )
 
 
+def _write_paid_replacement(
+    conn: BusinessConnection,
+    *,
+    source_task: BusinessRow,
+    source_task_id: str,
+    replacement_task_id: str,
+    new_batch_id: str,
+    prompt_snapshot: str,
+    estimated_cost: float | None,
+    actor: CurrentUser,
+    billed_user_id: str,
+    request: PaidRegenerationRequest,
+    pricing_snapshot: dict[str, Any],
+    conflict_message: str,
+) -> None:
+    seconds = _seconds_from_prompt_snapshot(prompt_snapshot)
+    conn.execute(
+        """
+        INSERT INTO generation_tasks (
+            id, batch_id, generation_mode, provider, model,
+            status, archive_status, quality_status,
+            prompt_version_id, prompt_snapshot_json, next_poll_at,
+            estimated_cost, retry_of_task_id, retry_reason,
+            retry_requested_by_user_id, retry_requested_at, billed_seconds
+        )
+        VALUES (%s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING',
+                %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s)
+        """,
+        (
+            replacement_task_id,
+            new_batch_id,
+            str(source_task["generation_mode"]),
+            str(source_task["provider"]),
+            str(source_task["model"]),
+            source_task["prompt_version_id"],
+            prompt_snapshot,
+            estimated_cost,
+            source_task_id,
+            request.generation_reason,
+            actor.id,
+            seconds,
+        ),
+    )
+    replacement_snapshot = json.loads(prompt_snapshot)
+    snapshot_generation_rates(
+        conn,
+        task_id=replacement_task_id,
+        resolution=str(replacement_snapshot.get("resolution", "768P")),
+        billed_seconds=seconds,
+    )
+    _reserve_generation_credit(
+        conn,
+        user_id=billed_user_id,
+        task_id=replacement_task_id,
+        seconds=seconds,
+        pricing_snapshot=pricing_snapshot,
+    )
+    # 预扣后以条件更新裁决并发替换，冲突时由外层事务回滚整批及已预扣的积分。
+    cursor = conn.execute(
+        """
+        UPDATE generation_tasks
+        SET superseded_by_task_id = %s, superseded_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = %s AND superseded_by_task_id IS NULL
+        """,
+        (replacement_task_id, source_task_id),
+    )
+    if cursor.rowcount != 1:
+        raise generation_error(409, "SOURCE_TASK_ALREADY_SUPERSEDED", conflict_message)
+
+
 def regenerate_generation_batch(
     conn: BusinessConnection,
     *,
@@ -3006,64 +3077,20 @@ def regenerate_generation_batch(
         )
         for source_task, prompt_snapshot in zip(source_tasks, prompt_snapshots, strict=True):
             replacement_task_id = str(uuid4())
-            conn.execute(
-                """
-                INSERT INTO generation_tasks (
-                    id, batch_id, generation_mode, provider, model,
-                    status, archive_status, quality_status,
-                    prompt_version_id, prompt_snapshot_json, next_poll_at,
-                    estimated_cost, retry_of_task_id, retry_reason,
-                    retry_requested_by_user_id, retry_requested_at, billed_seconds
-                )
-                VALUES (%s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING',
-                        %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s)
-                """,
-                (
-                    replacement_task_id,
-                    new_batch_id,
-                    str(source_task["generation_mode"]),
-                    str(source_task["provider"]),
-                    str(source_task["model"]),
-                    source_task["prompt_version_id"],
-                    prompt_snapshot,
-                    estimated_cost,
-                    str(source_task["id"]),
-                    request.generation_reason,
-                    actor.id,
-                    _seconds_from_prompt_snapshot(prompt_snapshot),
-                ),
-            )
-            replacement_snapshot = json.loads(prompt_snapshot)
-            snapshot_generation_rates(
+            _write_paid_replacement(
                 conn,
-                task_id=replacement_task_id,
-                resolution=str(replacement_snapshot.get("resolution", "768P")),
-                billed_seconds=_seconds_from_prompt_snapshot(prompt_snapshot),
-            )
-            _reserve_generation_credit(
-                conn,
-                user_id=billed_user_id,
-                task_id=replacement_task_id,
-                seconds=_seconds_from_prompt_snapshot(prompt_snapshot),
+                source_task=source_task,
+                source_task_id=str(source_task["id"]),
+                replacement_task_id=replacement_task_id,
+                new_batch_id=new_batch_id,
+                prompt_snapshot=prompt_snapshot,
+                estimated_cost=estimated_cost,
+                actor=actor,
+                billed_user_id=billed_user_id,
+                request=request,
                 pricing_snapshot=pricing_snapshot,
+                conflict_message=f"Source task {source_task['id']} already has a paid replacement.",
             )
-            # 与任务级相同的 CAS supersede：并发窗口内源任务已被他方替换时整单回滚，
-            # 防止同一源任务挂上两个付费替代。
-            cursor = conn.execute(
-                """
-                UPDATE generation_tasks
-                SET superseded_by_task_id = %s, superseded_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s AND superseded_by_task_id IS NULL
-                """,
-                (replacement_task_id, str(source_task["id"])),
-            )
-            if cursor.rowcount != 1:
-                raise generation_error(
-                    409,
-                    "SOURCE_TASK_ALREADY_SUPERSEDED",
-                    f"Source task {source_task['id']} already has a paid replacement.",
-                )
         # 源批次任务已全部被替代，与任务级路径一致地刷新批次状态。
         _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
         insert_audit(
@@ -3231,62 +3258,20 @@ def regenerate_generation_task(
                 request.generation_reason,
             ),
         )
-        conn.execute(
-            """
-            INSERT INTO generation_tasks (
-                id, batch_id, generation_mode, provider, model,
-                status, archive_status, quality_status,
-                prompt_version_id, prompt_snapshot_json, next_poll_at,
-                estimated_cost, retry_of_task_id, retry_reason,
-                retry_requested_by_user_id, retry_requested_at, billed_seconds
-            )
-            VALUES (%s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING',
-                    %s, %s, CURRENT_TIMESTAMP, %s, %s, %s, %s, CURRENT_TIMESTAMP, %s)
-            """,
-            (
-                replacement_task_id,
-                new_batch_id,
-                str(source["generation_mode"]),
-                str(source["provider"]),
-                str(source["model"]),
-                source["prompt_version_id"],
-                prompt_snapshot,
-                request.estimated_cost_snapshot,
-                task_id,
-                request.generation_reason,
-                actor.id,
-                _seconds_from_prompt_snapshot(prompt_snapshot),
-            ),
-        )
-        replacement_snapshot = json.loads(prompt_snapshot)
-        snapshot_generation_rates(
+        _write_paid_replacement(
             conn,
-            task_id=replacement_task_id,
-            resolution=str(replacement_snapshot.get("resolution", "768P")),
-            billed_seconds=_seconds_from_prompt_snapshot(prompt_snapshot),
-        )
-        _reserve_generation_credit(
-            conn,
-            user_id=billed_user_id,
-            task_id=replacement_task_id,
-            seconds=_seconds_from_prompt_snapshot(prompt_snapshot),
+            source_task=source,
+            source_task_id=task_id,
+            replacement_task_id=replacement_task_id,
+            new_batch_id=new_batch_id,
+            prompt_snapshot=prompt_snapshot,
+            estimated_cost=request.estimated_cost_snapshot,
+            actor=actor,
+            billed_user_id=billed_user_id,
+            request=request,
             pricing_snapshot=pricing_snapshot,
+            conflict_message="This source task already has a paid replacement.",
         )
-        cursor = conn.execute(
-            """
-            UPDATE generation_tasks
-            SET superseded_by_task_id = %s, superseded_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND superseded_by_task_id IS NULL
-            """,
-            (replacement_task_id, task_id),
-        )
-        if cursor.rowcount != 1:
-            raise generation_error(
-                409,
-                "SOURCE_TASK_ALREADY_SUPERSEDED",
-                "This source task already has a paid replacement.",
-            )
         _refresh_batch_status_in_transaction(conn, batch_id=source_batch_id)
         insert_audit(
             conn,
