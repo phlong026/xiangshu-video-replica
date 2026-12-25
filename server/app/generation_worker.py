@@ -19,12 +19,11 @@ from app.analysis import VideoAnalysisProvider
 from app.analysis_routes import (
     AnalysisTaskLease,
     acquire_analysis_task,
-    cancel_analysis_task_on_drain,
     complete_analysis_task,
     fail_analysis_task,
-    hold_analysis_task_submission,
     perform_analysis_task,
     prepare_analysis_task,
+    stop_analysis_task_submission,
 )
 from app.billing_meter import billing_context
 from app.character_image_generation import (
@@ -984,10 +983,7 @@ def _run_video_task(
     storage: StorageAdapter,
     analysis_provider: VideoAnalysisProvider | None = None,
 ) -> None:
-    source_type = (
-        "replica_prompt_task" if isinstance(lease, ReplicaPromptTaskLease) else "analysis_task"
-    )
-    task_type = "REPLICA_PROMPT" if isinstance(lease, ReplicaPromptTaskLease) else "ANALYSIS"
+    family = "replica_prompt" if isinstance(lease, ReplicaPromptTaskLease) else "analysis"
     cost_id = ""
     usage: float | None = None
 
@@ -1011,7 +1007,7 @@ def _run_video_task(
                 )
             cost_id = begin_operation_cost(
                 conn,
-                source_type=source_type,
+                source_type=f"{family}_task",
                 source_id=f"{lease.id}:{lease.attempt}",
                 subject="video_analysis_768p",
                 user_id=lease.created_by_user_id,
@@ -1021,7 +1017,7 @@ def _run_video_task(
         # 付费外呼在准备事务提交后进行；发布事务内再次校验成本回执。
         with (
             billing_context(lease.id),
-            external_call_context(task_type, lease.id, attempt=lease.attempt),
+            external_call_context(family.upper(), lease.id, attempt=lease.attempt),
         ):
             if isinstance(lease, ReplicaPromptTaskLease):
                 payload = perform_replica_prompt_task(
@@ -1354,12 +1350,12 @@ def run_pg_worker_once(
                 with pg_transaction() as raw_conn:
                     fence_conn = BusinessConnection.postgres(raw_conn)
                     fence_parent = _rp.pipeline_status_of(fence_conn, fence_pipeline_id)
-                    # DRAINING/终态：无意图=确定未发送，直接终态释放预占（r6#3）；
-                    # 挂起：hold 等开关恢复。
-                    if fence_parent == _rp.STATUS_DRAINING or fence_parent in _rp.TERMINAL_STATUSES:
-                        cancel_analysis_task_on_drain(fence_conn, lease=analysis_lease)
-                    else:
-                        hold_analysis_task_submission(fence_conn, lease=analysis_lease)
+                    stop_analysis_task_submission(
+                        fence_conn,
+                        lease=analysis_lease,
+                        draining=fence_parent == _rp.STATUS_DRAINING
+                        or fence_parent in _rp.TERMINAL_STATUSES,
+                    )
                 processed += 1
                 processed_round = True
                 if max_tasks is not None and processed >= max_tasks:

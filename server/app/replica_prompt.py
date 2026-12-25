@@ -16,9 +16,8 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any, cast
-from uuid import uuid4
 
 from fastapi import HTTPException
 
@@ -26,25 +25,25 @@ from app.analysis import (
     LONG_ANALYSIS_KIND,
     REPLICA_PROMPT_KIND,
     SOURCE_REVIEW_HANDOFF_SECONDS,
-    AnalysisProviderFailed,
     UrllibApilioChatTransport,
     VideoAnalysisProvider,
     VideoCallBudget,
     analysis_task_context,
+    enqueue_video_task,
     insert_version,
     parse_replica_prompt_payload,
     parse_replica_storyboard_payload,
     review_source_storyboard,
 )
 from app.analysis_routes import (
-    check_video_task_input,
+    cancel_video_task,
+    fail_video_task,
     get_video_analysis_provider,
+    load_video_task,
+    load_video_task_input,
     lock_video_task_for_publication,
     mark_video_task_succeeded,
-    require_video_task_cancel_access,
-    resolve_video_task_failure,
     signed_video_url_for_provider,
-    write_video_task_failure_audit,
 )
 from app.auth import CurrentUser, Database
 from app.db_portable import BusinessConnection, BusinessRow
@@ -52,9 +51,6 @@ from app.media import (
     DURATION_ROUNDING_TOLERANCE_SECONDS,
     MAX_REPLICA_PROMPT_DURATION_SECONDS,
     is_reference_video_asset,
-)
-from app.permissions import (
-    write_audit,
 )
 from app.storage import StorageAdapter
 from app.task_lease import claim_replica_prompt_task
@@ -159,13 +155,7 @@ class ReplicaPromptTaskWork:
 
 
 def load_replica_prompt_task(conn: BusinessConnection, task_id: str) -> BusinessRow:
-    row = conn.execute("SELECT * FROM replica_prompt_tasks WHERE id = %s", (task_id,)).fetchone()
-    if row is None:
-        raise HTTPException(
-            status_code=404,
-            detail={"code": "REPLICA_PROMPT_TASK_NOT_FOUND"},
-        )
-    return cast(BusinessRow, row)
+    return load_video_task(conn, task_id, family="replica_prompt")
 
 
 def find_latest_replica_prompt_task(
@@ -270,57 +260,17 @@ def enqueue_replica_prompt_task(
     活跃任务唯一索引仍按 (project_id, asset_id) 收口，避免重复付费调用；
     异模式活跃任务明确冲突，不能当成本次请求的结果。
     """
-    existing = conn.execute(
-        """
-        SELECT * FROM replica_prompt_tasks
-        WHERE project_id = %s AND asset_id = %s
-          AND status IN ('PENDING', 'RUNNING')
-        ORDER BY created_at DESC, id DESC
-        LIMIT 1
-        """,
-        (project_id, asset_id),
-    ).fetchone()
-    if existing is not None:
-        return _require_replica_prompt_mode(cast(BusinessRow, existing), mode), False
-
-    task_id = str(uuid4())
-    conn.execute(
-        """
-        INSERT INTO replica_prompt_tasks (
-            id, project_id, asset_id, created_by_user_id,
-            duration_seconds, status, request_id, mode
-        ) VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s)
-        ON CONFLICT DO NOTHING
-        """,
-        (task_id, project_id, asset_id, created_by_user_id, duration_seconds, request_id, mode),
+    row, created = enqueue_video_task(
+        conn,
+        family="replica_prompt",
+        project_id=project_id,
+        asset_id=asset_id,
+        created_by_user_id=created_by_user_id,
+        duration_seconds=duration_seconds,
+        request_id=request_id,
+        task_value=mode,
     )
-    inserted = conn.execute(
-        "SELECT * FROM replica_prompt_tasks WHERE id = %s",
-        (task_id,),
-    ).fetchone()
-    if inserted is not None:
-        from app.usage_billing import accept_operation
-
-        # v1 与拆解同价（analysis 服务目录、每次 1 单位）；切按秒计价时
-        # 只改 units 与服务目录，入队/结算的形状不变。
-        accept_operation(
-            conn, user_id=created_by_user_id, service="analysis", source_id=task_id, units=1
-        )
-        return cast(BusinessRow, inserted), True
-
-    concurrent = conn.execute(
-        """
-        SELECT * FROM replica_prompt_tasks
-        WHERE project_id = %s AND asset_id = %s
-          AND status IN ('PENDING', 'RUNNING')
-        ORDER BY created_at DESC, id DESC
-        LIMIT 1
-        """,
-        (project_id, asset_id),
-    ).fetchone()
-    if concurrent is None:
-        raise RuntimeError("replica prompt task enqueue conflict left no active task")
-    return _require_replica_prompt_mode(cast(BusinessRow, concurrent), mode), False
+    return (row if created else _require_replica_prompt_mode(row, mode)), created
 
 
 def acquire_replica_prompt_task(
@@ -359,19 +309,10 @@ def prepare_replica_prompt_task(
     provider: VideoAnalysisProvider | None = None,
 ) -> ReplicaPromptTaskWork:
     """核验租约与素材状态，生成签名 URL；付费调用在调用方的事务外进行."""
-    row = conn.execute(
-        """
-        SELECT task.status, task.locked_by, asset.project_id,
-               asset.storage_uri, asset.sha256, asset.size_bytes, asset.metadata_json
-        FROM replica_prompt_tasks AS task
-        JOIN assets AS asset ON asset.id = task.asset_id
-        WHERE task.id = %s
-        """,
-        (lease.id,),
-    ).fetchone()
-    row = check_video_task_input(
-        row,
+    row = load_video_task_input(
+        conn,
         lease,
+        family="replica_prompt",
         code="REPLICA_PROMPT_TASK_INPUT_UNAVAILABLE",
         message="参考视频状态已变化，请重新上传后重试。",
     )
@@ -490,64 +431,14 @@ def fail_replica_prompt_task(
     lease: ReplicaPromptTaskLease,
     cause: Exception,
 ) -> None:
-    code, message, retryable, failure_phase = resolve_video_task_failure(
-        cause,
-        code=ERROR_FAILED,
-        message="长视频拆解失败，请稍后重新开始。",
-    )
-    unexpected_failure = not isinstance(cause, (AnalysisProviderFailed, HTTPException))
-    logger.warning(
-        "replica prompt task failed: task=%s project=%s asset=%s attempt=%s request=%s "
-        "code=%s phase=%s retryable=%s",
-        lease.id,
-        lease.project_id,
-        lease.asset_id,
-        lease.attempt,
-        lease.request_id or "-",
-        code,
-        failure_phase or "-",
-        retryable,
-        exc_info=cause if unexpected_failure else None,
-    )
-    now_text = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
-    updated = conn.execute(
-        """
-        UPDATE replica_prompt_tasks
-        SET status = 'FAILED', error_code = %s,
-            error_message_redacted = %s, failure_phase = %s,
-            retryable = %s,
-            locked_by = NULL, locked_until = NULL,
-            completed_at = %s, updated_at = %s
-        WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
-        """,
-        (
-            code,
-            message,
-            failure_phase,
-            1 if retryable else 0,
-            now_text,
-            now_text,
-            lease.id,
-            lease.worker_id,
-            lease.attempt,
-        ),
-    )
-    if updated.rowcount != 1:
-        logger.warning(
-            "replica prompt task failure write was discarded: task=%s attempt=%s",
-            lease.id,
-            lease.attempt,
-        )
-        conn.rollback()
-        return
-    write_video_task_failure_audit(
+    fail_video_task(
         conn,
         lease,
+        cause,
         family="replica_prompt",
-        code=code,
-        message=message,
-        retryable=retryable,
-        failure_phase=failure_phase,
+        code=ERROR_FAILED,
+        message="长视频拆解失败，请稍后重新开始。",
+        task_logger=logger,
     )
 
 
@@ -557,46 +448,15 @@ def cancel_replica_prompt_task(
     task_id: str,
     actor: CurrentUser,
 ) -> BusinessRow:
-    """取消排队中/运行中的长视频拆解并释放预扣.
-
-    状态 CHECK 没有 CANCELLED：与拆解同口径，取消落为 FAILED + 专用 error_code，
-    前端把该 code 映射为「已取消」。迟到结果被 complete 的 CAS 丢弃，不会
-    重复发布或结算。
-    """
-    row = load_replica_prompt_task(conn, task_id)
-    project_id = str(row["project_id"])
-    require_video_task_cancel_access(conn, actor=actor, row=row, family="replica_prompt")
-    if str(row["status"]) not in {"PENDING", "RUNNING"}:
-        return row
-    now_text = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
-    updated = conn.execute(
-        """
-        UPDATE replica_prompt_tasks
-        SET status = 'FAILED', error_code = %s,
-            error_message_redacted = '长视频拆解任务已取消，可以重新开始。',
-            failure_phase = NULL, retryable = 1,
-            locked_by = NULL, locked_until = NULL,
-            completed_at = %s, updated_at = %s
-        WHERE id = %s AND status IN ('PENDING', 'RUNNING')
-        RETURNING *
-        """,
-        (ERROR_CANCELLED, now_text, now_text, task_id),
-    ).fetchone()
-    if updated is None:
-        return load_replica_prompt_task(conn, task_id)
-    write_audit(
+    """取消排队中/运行中的长视频拆解并释放预扣。"""
+    return cancel_video_task(
         conn,
         actor=actor,
-        action="replica_prompt.task_cancelled",
-        entity_type="replica_prompt_task",
-        entity_id=task_id,
-        metadata={"project_id": project_id, "asset_id": str(row["asset_id"])},
+        task_id=task_id,
+        family="replica_prompt",
+        code=ERROR_CANCELLED,
+        message="长视频拆解任务已取消，可以重新开始。",
     )
-    from app.usage_billing import finish_source
-
-    finish_source(conn, task_id, units=0, succeeded=False, cancelled=True)
-    conn.commit()
-    return cast(BusinessRow, updated)
 
 
 def assert_replica_prompt_enqueue_allowed(asset: BusinessRow, *, measured_duration: float) -> None:

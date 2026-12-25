@@ -43,7 +43,7 @@ from app.analysis import FakeGemini
 from app.auth import CurrentUser, Role, get_current_user_short_tx
 from app.customer_fence import get_business_db
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
-from app.db_portable import BusinessConnection
+from app.db_portable import BusinessConnection, BusinessRow
 from app.replica_prompt import (
     ERROR_CANCELLED,
     ERROR_INTERRUPTED,
@@ -1227,3 +1227,116 @@ def test_worker_video_task_cost_and_publication(
         assert pg.execute("SELECT state, usage, cost_fen FROM billing_attempts").fetchall() == [
             cost
         ]
+
+
+@pytest.mark.parametrize("other_context", ["same", "different"])
+def test_analysis_enqueue_conflict_after_concurrent_insert(
+    rp_state: str, monkeypatch: pytest.MonkeyPatch, other_context: str
+) -> None:
+    from app.analysis import enqueue_analysis_task
+
+    _seed_asset(rp_state)
+    guard = Barrier(2)
+    execute = BusinessConnection.execute
+
+    def simultaneous_lookup(
+        conn: BusinessConnection, sql: str, params: Sequence[object] = ()
+    ) -> Any:
+        result = execute(conn, sql, params)
+        if "SELECT * FROM analysis_tasks" in sql and "status IN" in sql:
+            if conn not in seen:
+                seen.append(conn)
+                guard.wait(timeout=10)
+        return result
+
+    seen: list[BusinessConnection] = []
+    monkeypatch.setattr(BusinessConnection, "execute", simultaneous_lookup)
+
+    def submit(context: str) -> tuple[BusinessRow, bool] | HTTPException:
+        try:
+            with pg_transaction() as raw:
+                return enqueue_analysis_task(
+                    BusinessConnection.postgres(raw),
+                    project_id="proj-1",
+                    asset_id="asset-1",
+                    created_by_user_id="owner-1",
+                    duration_seconds=12,
+                    generation_context={"name": context},
+                    request_id=context,
+                )
+        except HTTPException as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ["same", other_context], timeout=20))
+    successes = [result for result in results if not isinstance(result, HTTPException)]
+    failures = [result for result in results if isinstance(result, HTTPException)]
+    assert sum(created for _, created in successes) == 1
+    if other_context == "same":
+        assert not failures
+        assert successes[0][0]["id"] == successes[1][0]["id"]
+    else:
+        assert len(failures) == 1
+        assert failures[0].status_code == 409
+        assert failures[0].detail["code"] == "ANALYSIS_CONTEXT_CONFLICT"
+    assert _wallet(rp_state) == (9, 1)
+    assert _ledger(rp_state, str(successes[0][0]["id"])) == ["RESERVE"]
+
+
+@pytest.mark.parametrize("kind", ["analysis", "replica_prompt"])
+def test_video_task_old_attempt_cannot_prepare_or_fail_new_lease(rp_state: str, kind: str) -> None:
+    from app.analysis_routes import acquire_analysis_task, fail_analysis_task, prepare_analysis_task
+
+    seed_worker_video_task(rp_state, kind)
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        if kind == "analysis":
+            analysis_lease = acquire_analysis_task(conn, worker_id="worker-a")
+            assert analysis_lease is not None
+        else:
+            prompt_lease = acquire_replica_prompt_task(conn, worker_id="worker-a")
+            assert prompt_lease is not None
+        raw.execute(f"UPDATE {kind}_tasks SET attempt = 2 WHERE id = 'task-1'")
+    storage = FakeStorageAdapter(provider="fake", bucket="test-bucket")
+    with pytest.raises(HTTPException) as caught, pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        if kind == "analysis":
+            prepare_analysis_task(
+                conn, lease=analysis_lease, storage=storage, provider=FakeGemini()
+            )
+        else:
+            prepare_replica_prompt_task(
+                conn, lease=prompt_lease, storage=storage, provider=FakeGemini()
+            )
+    assert caught.value.status_code == 409
+    assert caught.value.detail["code"] == f"{kind.upper()}_TASK_INPUT_UNAVAILABLE"
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        if kind == "analysis":
+            fail_analysis_task(conn, lease=analysis_lease, cause=RuntimeError("过期尝试"))
+        else:
+            fail_replica_prompt_task(conn, lease=prompt_lease, cause=RuntimeError("过期尝试"))
+    with psycopg.connect(rp_state) as pg:
+        assert pg.execute(
+            f"SELECT status, attempt, locked_by, error_code FROM {kind}_tasks"
+        ).fetchone() == ("RUNNING", 2, "worker-a", None)
+        assert pg.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+    assert _wallet(rp_state) == (9, 1)
+    assert _ledger(rp_state) == ["RESERVE"]
+
+
+def test_auditor_cannot_cancel_replica_prompt_task(rp_state: str) -> None:
+    seed_worker_video_task(rp_state, "replica_prompt")
+    auditor = CurrentUser(
+        id="auditor-1", username="auditor_1", display_name="Auditor", role="auditor"
+    )
+    with pytest.raises(HTTPException) as caught, pg_transaction() as raw:
+        cancel_replica_prompt_task(
+            BusinessConnection.postgres(raw), task_id="task-1", actor=auditor
+        )
+    assert caught.value.status_code == 403
+    assert caught.value.detail["code"] == "ROLE_FORBIDDEN"
+    assert _wallet(rp_state) == (9, 1)
+    assert _ledger(rp_state) == ["RESERVE"]
+    with psycopg.connect(rp_state) as pg:
+        assert pg.execute("SELECT status FROM replica_prompt_tasks").fetchone() == ("PENDING",)

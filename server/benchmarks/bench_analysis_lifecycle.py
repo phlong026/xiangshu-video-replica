@@ -41,6 +41,7 @@ def run(samples: int) -> dict:
                 for index in range(samples + 2):
                     seed_worker_video_task(dsn, kind)
                     with kit.stat_window() as window:
+                        cpu_started = time.process_time()
                         started = time.perf_counter()
                         processed = worker.run_pg_worker_once(
                             worker_id="worker-a",
@@ -49,6 +50,7 @@ def run(samples: int) -> dict:
                             max_tasks=1,
                         )
                         wall_ms = (time.perf_counter() - started) * 1000
+                        cpu_ms = (time.process_time() - cpu_started) * 1000
                     assert processed == 1
                     assert _wallet(dsn) == (9, 0)
                     assert _ledger(dsn) == ["RESERVE", "SETTLE"]
@@ -64,6 +66,7 @@ def run(samples: int) -> dict:
                             {
                                 "status": "SUCCEEDED",
                                 "wall_ms": wall_ms,
+                                "cpu_ms": cpu_ms,
                                 "exec_ms": window["exec_ms"],
                                 "statements": window["statements"],
                                 "transactions": window["transactions"],
