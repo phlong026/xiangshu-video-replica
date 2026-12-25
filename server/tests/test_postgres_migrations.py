@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261225T1100_admin_activity_grants"
+HEAD_REVISION = "20261225T1400_batch_settlement"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -115,6 +115,12 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
             conn.execute(event_sql, ("skip", "LOGOUT", "2025-02-02T01:00:00Z"))
         command.upgrade(config, "head")
         with psycopg.connect(dsn) as conn:
+            # 千行导入只能触发一次结算投影，避免按每笔流水重新关联账本。
+            assert conn.execute("""
+                SELECT action_orientation FROM information_schema.triggers
+                WHERE event_object_table='wallet_transactions' AND event_manipulation='INSERT'
+                  AND trigger_name='capture_admin_video_settlement'
+            """).fetchall() == [("STATEMENT",)]
             assert len(conn.execute(days).fetchall()) == 1
             expected = [
                 ("free", "u", "u", "douyin", "x:y", "viral_detail"),
