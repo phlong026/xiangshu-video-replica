@@ -56,10 +56,7 @@ import {
 } from "./CreationPages";
 import { createCloudDraftQueue } from "./cloudDraftQueue";
 import { StudioContext, useStudio } from "./context";
-import {
-  beginCopyExtractionProgress,
-  endCopyExtractionProgress,
-} from "./copyExtractionProgress";
+import { createCopyExtractionProgress } from "./copyExtractionProgress";
 import { clearCreationDraftResidue } from "./draftResidue";
 import { LiveWorkspacePanel } from "./LiveWorkspacePanel";
 import { LongReplicaPage } from "./LongReplicaPage";
@@ -82,6 +79,7 @@ import {
   refreshStaleTasks,
   reloadStats,
   reloadTasks,
+  type ScriptExtractionResult,
   sameTasks,
   studioAssetFromMaterial,
 } from "./live";
@@ -271,6 +269,43 @@ const ORAL_SUBTITLE_PRESET = {
   st_primary_color: "#FFFFFF",
   st_outline_color: "#000000",
 };
+
+function extractionPatch(
+  draft: StudioDraft,
+  result: ScriptExtractionResult,
+  restoring: boolean,
+  copySource: StudioDraft["copyExtractionSource"],
+): Partial<StudioDraft> {
+  const sameSource =
+    draft.projectId === result.projectId &&
+    (draft.sourceAssetId ?? draft.sourceId) === result.sourceAssetId;
+  const script = sameSource ? draft.script : createDraft().script;
+  const edited = hasCopyResult(script);
+  const receipt = draft.copyExtractionReceipt;
+  return {
+    projectId: result.projectId,
+    sourceId: result.sourceAssetId,
+    sourceAssetId: result.sourceAssetId,
+    copyExtractionSource: copySource,
+    copyExtractionReceipt:
+      restoring && receipt?.taskId === result.taskId && !receipt.pending
+        ? receipt
+        : {
+            taskId: result.taskId,
+            chargedCredits: result.chargedCredits,
+            reused: result.reused,
+          },
+    copyExtractionError: undefined,
+    scriptEdited: true,
+    script: {
+      ...script,
+      original: result.text,
+      text: edited ? script.text : "",
+      resultKind: edited ? "manual" : "extracted",
+      confirmed: false,
+    },
+  };
+}
 
 function savedDraftScope(accountId: string, draft: StudioDraft) {
   return JSON.stringify([accountId, draft]);
@@ -620,6 +655,8 @@ export function StudioWorkspace({
     }),
   );
   const saveOperationRef = useRef(0);
+  const [progress] = useState(createCopyExtractionProgress);
+  useLayoutEffect(() => progress.reset, [progress]);
   const saveAccountRef = useRef(currentUser.id);
   const draftAccountGenerationRef = useRef(0);
   const savePermissionGenerationRef = useRef(permissionGenerationRef.current);
@@ -628,22 +665,19 @@ export function StudioWorkspace({
   const saveScopeRef = useRef(renderedSaveScope);
   const renderedPermissionGeneration = permissionGenerationRef.current;
   useLayoutEffect(() => {
-    if (
-      saveAccountRef.current === currentUser.id &&
-      saveScopeRef.current === renderedSaveScope &&
-      savePermissionGenerationRef.current === renderedPermissionGeneration
-    )
-      return;
-    if (saveAccountRef.current !== currentUser.id) {
+    const accountChanged = saveAccountRef.current !== currentUser.id;
+    const accessChanged =
+      accountChanged ||
+      savePermissionGenerationRef.current !== renderedPermissionGeneration;
+    if (!accessChanged && saveScopeRef.current === renderedSaveScope) return;
+    if (accessChanged) progress.reset();
+    if (accountChanged) {
       // 单独记录换号，既挡住 A→B→A 的旧回执，也不把普通编辑当成换号。
       draftAccountGenerationRef.current += 1;
       lastDraftRevisionRef.current = undefined;
       setDiscardBusy(false);
     }
-    if (
-      saveAccountRef.current !== currentUser.id ||
-      currentUserRoleRef.current === "auditor"
-    ) {
+    if (accountChanged || currentUserRoleRef.current === "auditor") {
       draftTouchedRef.current = false;
     }
     window.clearTimeout(draftSaveTimerRef.current);
@@ -652,7 +686,12 @@ export function StudioWorkspace({
     saveScopeRef.current = renderedSaveScope;
     savePermissionGenerationRef.current = renderedPermissionGeneration;
     saveOperationRef.current += 1;
-  }, [currentUser.id, renderedPermissionGeneration, renderedSaveScope]);
+  }, [
+    currentUser.id,
+    renderedPermissionGeneration,
+    renderedSaveScope,
+    progress,
+  ]);
   const referenceAssetsRequestRef = useRef(0);
   const referenceAssetsDraftRef = useRef<StudioDraft | undefined>(undefined);
   useEffect(() => {
@@ -1606,39 +1645,43 @@ export function StudioWorkspace({
       });
     }
   };
-  const extractionDraftId = state.draft.id;
-  const extractionProjectId = state.draft.projectId;
+  const patchDraftRef = useRef(patchDraft);
+  patchDraftRef.current = patchDraft;
   const deliveredExtractionTasksRef = useRef(new Set<string>());
-  const extractionAssetId = state.draft.sourceAssetId;
+  const {
+    id: extractionDraftId,
+    projectId: extractionProjectId,
+    sourceAssetId: extractionAssetId,
+  } = state.draft;
   const restoringTaskId = state.draft.copyExtractionReceipt?.pending
     ? state.draft.copyExtractionReceipt.taskId
     : undefined;
   useEffect(() => {
+    const initial = progress.getSnapshot();
     if (
       review ||
+      currentUserRoleRef.current === "auditor" ||
       !extractionProjectId ||
       !extractionAssetId ||
-      extractingRef.current
+      initial.active
     ) {
       return;
     }
     let active = true;
-    const restorationAccount = saveAccountRef.current;
-    const restorationPermission = permissionGenerationRef.current;
+    let request: ReturnType<typeof progress.begin> | undefined;
+    // 查询期间若启动过手动提取，即使已经结束，也不能用旧查询覆盖新稿。
     const restorationStillCurrent = () =>
+      (request ? request.isCurrent() : progress.getSnapshot() === initial) &&
       active &&
       mountedRef.current &&
-      saveAccountRef.current === restorationAccount &&
-      permissionGenerationRef.current === restorationPermission &&
+      saveAccountRef.current === currentUser.id &&
+      permissionGenerationRef.current === renderedPermissionGeneration &&
       currentUserRoleRef.current !== "auditor" &&
       latestDraftRef.current.id === extractionDraftId &&
       latestDraftRef.current.projectId === extractionProjectId &&
       latestDraftRef.current.sourceAssetId === extractionAssetId;
     let timer: number | undefined;
-    let reportedRunning = false;
-    // 恢复轮询必须有界（上线审查 P1-2）：worker 崩溃会把任务永远停在 RUNNING，
-    // 无上限的 2s 轮询会一直打到页面关闭，且 extractingRef 永不复位、手动提取
-    // 被静默锁死。口径对齐 live.ts awaitScriptFromAudioTask：2s × 150 = 5 分钟。
+    // 与主动提取一致，最多轮询 5 分钟，超时释放提交锁。
     const maxRestoreAttempts = 150;
     let restoreAttempts = 0;
     const restore = async () => {
@@ -1648,32 +1691,20 @@ export function StudioWorkspace({
           extractionAssetId,
           restoringTaskId,
         );
-        if (
-          !restorationStillCurrent() ||
-          !task ||
-          (extractingRef.current && !reportedRunning)
-        )
-          return;
-        const current = latestDraftRef.current;
-        if (
-          current.id !== extractionDraftId ||
-          current.projectId !== extractionProjectId ||
-          current.sourceAssetId !== extractionAssetId ||
-          task.sourceAssetId !== extractionAssetId
-        ) {
+        if (!restorationStillCurrent()) return;
+        if (!task || task.sourceAssetId !== extractionAssetId) {
+          request?.finish();
           return;
         }
+        const current = latestDraftRef.current;
         if (task.status === "PENDING" || task.status === "RUNNING") {
-          extractingRef.current = true;
-          beginCopyExtractionProgress("正在恢复上次文案提取任务…");
-          if (!reportedRunning) {
-            reportedRunning = true;
+          if (!request) {
+            request = progress.begin("正在恢复上次文案提取任务…");
             notify("已恢复上次文案提取任务，正在后台继续处理…");
           }
           restoreAttempts += 1;
           if (restoreAttempts >= maxRestoreAttempts) {
-            extractingRef.current = false;
-            endCopyExtractionProgress();
+            request.finish();
             notify(
               "上次文案提取任务长时间未完成，已停止自动等待，可稍后点击「提取文案」重试。",
             );
@@ -1682,42 +1713,28 @@ export function StudioWorkspace({
           timer = window.setTimeout(() => void restore(), 2_000);
           return;
         }
+        request?.finish();
         if (task.status === "SUCCEEDED") {
-          extractingRef.current = false;
-          endCopyExtractionProgress();
           const deliveryKey = JSON.stringify([saveAccountRef.current, task.id]);
           if (deliveredExtractionTasksRef.current.has(deliveryKey)) return;
           // 正文随本人任务直出（2026-11-11 共享文案缓存退役）：任务成功即含
           // 转写结果，无需再回「获取文案」补一次交付。
           const text = task.result?.text ?? "";
           if (text.trim()) {
-            const restored = patchStudioDraft(current, {
-              sourceId: extractionAssetId,
-              projectId: extractionProjectId,
-              sourceAssetId: extractionAssetId,
-              copyExtractionError: undefined,
-              copyExtractionReceipt:
-                current.copyExtractionReceipt?.taskId === task.id &&
-                !current.copyExtractionReceipt.pending
-                  ? current.copyExtractionReceipt
-                  : {
-                      taskId: task.id,
-                      chargedCredits: task.chargedCredits,
-                    },
-              script: {
-                ...current.script,
-                original: text,
-                text: hasCopyResult(current.script) ? current.script.text : "",
-                resultKind: hasCopyResult(current.script)
-                  ? "manual"
-                  : "extracted",
-                confirmed: false,
-              },
-              scriptEdited: true,
-            });
-            draftTouchedRef.current = true;
-            latestDraftRef.current = restored;
-            setState((previous) => ({ ...previous, draft: restored }));
+            patchDraftRef.current(
+              extractionPatch(
+                current,
+                {
+                  text,
+                  taskId: task.id,
+                  chargedCredits: task.chargedCredits,
+                  projectId: extractionProjectId,
+                  sourceAssetId: extractionAssetId,
+                },
+                true,
+                current.copyExtractionSource,
+              ),
+            );
             notify(
               current.script.text.trim()
                 ? "文案提取已完成，已保留你的编辑并补回来源原文。"
@@ -1730,14 +1747,11 @@ export function StudioWorkspace({
           task.status === "FAILED" ||
           task.status === "SUBMISSION_UNCERTAIN"
         ) {
-          extractingRef.current = false;
-          endCopyExtractionProgress();
           notify(task.errorMessage || "上次文案提取失败，可点击提取文案重试。");
         }
       } catch (cause: unknown) {
-        extractingRef.current = false;
-        if (active) {
-          if (reportedRunning) endCopyExtractionProgress();
+        if (restorationStillCurrent()) {
+          request?.finish();
           notify(
             customerVisibleErrorMessage(
               cause,
@@ -1751,13 +1765,13 @@ export function StudioWorkspace({
     return () => {
       active = false;
       window.clearTimeout(timer);
-      if (reportedRunning) {
-        endCopyExtractionProgress();
-        extractingRef.current = false;
-      }
+      request?.finish();
     };
   }, [
     review,
+    currentUser.id,
+    renderedPermissionGeneration,
+    progress,
     extractionDraftId,
     extractionProjectId,
     extractionAssetId,
@@ -2054,7 +2068,6 @@ export function StudioWorkspace({
       },
     );
   };
-  const extractingRef = useRef(false);
   const extractScriptFromUpload = (
     importedProjectId?: string,
     importedAssetId?: string,
@@ -2069,7 +2082,7 @@ export function StudioWorkspace({
       notify("当前账号为只读权限，不能提交生成。");
       return;
     }
-    if (extractingRef.current) {
+    if (progress.getSnapshot().active) {
       const draft = latestDraftRef.current;
       if (
         options?.task &&
@@ -2120,12 +2133,14 @@ export function StudioWorkspace({
       openLive("projects");
       return;
     }
-    let extractionScope = JSON.stringify([
-      latestDraftRef.current.id,
-      latestDraftRef.current.projectId,
-      latestDraftRef.current.sourceId,
-      latestDraftRef.current.sourceAssetId,
-    ]);
+    const sourceKey = (draft: StudioDraft) =>
+      JSON.stringify([
+        draft.id,
+        draft.projectId,
+        draft.sourceId,
+        draft.sourceAssetId,
+      ]);
+    let extractionScope = sourceKey(latestDraftRef.current);
     const extractionAccount = currentUser.id;
     const extractionDraftId = latestDraftRef.current.id;
     const scopeStillCurrent = () => {
@@ -2135,23 +2150,17 @@ export function StudioWorkspace({
         saveAccountRef.current === extractionAccount &&
         permissionGenerationRef.current === permissionGeneration &&
         currentUserRoleRef.current !== "auditor" &&
-        (JSON.stringify([
-          draft.id,
-          draft.projectId,
-          draft.sourceId,
-          draft.sourceAssetId,
-        ]) === extractionScope ||
+        (sourceKey(draft) === extractionScope ||
           (explicitSource &&
             draft.id === extractionDraftId &&
             draft.projectId === projectId &&
             (draft.sourceAssetId ?? draft.sourceId) === assetId))
       );
     };
-    extractingRef.current = true;
     const permissionGeneration = permissionGenerationRef.current;
     const copySource = latestDraftRef.current.copyExtractionSource;
     patchDraft({ copyExtractionError: undefined });
-    beginCopyExtractionProgress(
+    const request = progress.begin(
       options?.task ? "正在读取提取任务…" : "正在提交转写任务…",
     );
     navigate("copy", {
@@ -2161,7 +2170,7 @@ export function StudioWorkspace({
     const rememberAccepted: NonNullable<
       Parameters<typeof extractScriptFromUploadLive>[3]
     > = (task) => {
-      if (!scopeStillCurrent()) return;
+      if (!request.isCurrent() || !scopeStillCurrent()) return;
       const acceptedProject = task.project_id;
       const acceptedAsset = task.source_asset_id;
       const nextDraft = latestDraftRef.current;
@@ -2177,12 +2186,7 @@ export function StudioWorkspace({
         },
         { persistNow: true },
       );
-      extractionScope = JSON.stringify([
-        nextDraft.id,
-        acceptedProject,
-        acceptedAsset,
-        acceptedAsset,
-      ]);
+      extractionScope = sourceKey(latestDraftRef.current);
       const nextAnchor = draftCopyAnchor(latestDraftRef.current);
       setState((previous) => {
         if (previous.page !== "copy" || previous.copyAnchor === nextAnchor)
@@ -2201,94 +2205,68 @@ export function StudioWorkspace({
     // 再提交一次会撞上「一个项目至多一条在制任务」而 409。
     void (
       options?.task
-        ? awaitScriptFromAudioTask(options.task.id, options.task)
+        ? awaitScriptFromAudioTask(
+            options.task.id,
+            options.task,
+            request.update,
+          )
         : preparedTaskId
-          ? awaitScriptFromAudioTask(preparedTaskId)
+          ? awaitScriptFromAudioTask(preparedTaskId, undefined, request.update)
           : extractScriptFromUploadLive(
               projectId,
               assetId,
               Boolean(options?.restart),
               rememberAccepted,
+              request.update,
             )
     )
-      .then(
-        ({
-          text: taskText,
-          taskId,
-          chargedCredits,
-          reused,
-          projectId: taskProjectId,
-          sourceAssetId: taskAssetId,
-        }) => {
-          extractingRef.current = false;
-          endCopyExtractionProgress();
-          if (!scopeStillCurrent()) {
-            // FIX-11：任务已被服务端受理、转写费已产生，用户此时切走不能静默丢弃结果。
-            // 共享文案缓存退役后正文随本人任务直出，重试必成功——提示用户回原视频
-            // 重新提取即可（新任务按本人计一次转写费，不再依赖免费 claim 取回）。
-            // M3：登出/切换账号同样不能静默——费已花在原账号上，提示回原账号取回。
-            setWalletRevision((value) => value + 1);
-            if (saveAccountRef.current === extractionAccount) {
-              notify(
-                "文案已提取完成。已切换来源，请回到原视频或原项目查看结果。",
-              );
-            } else {
-              notify(
-                "转写任务已完成。请登录原账号后回到原视频或原项目查看结果。",
-              );
-            }
-            return;
-          }
-          const currentDraft = latestDraftRef.current;
-          if (!taskText.trim()) {
-            // 正文为空说明这次转写没有产出有效文本（如视频无语音），不能把空文案
-            // 写进草稿假装交付完成。
-            const message =
-              "未识别到有效口播，请确认视频包含清晰的人声后再试。";
-            patchDraft({ copyExtractionError: message });
-            notify(message);
-            return;
-          }
-          const text = taskText;
-          const sameSource =
-            currentDraft.projectId === (taskProjectId ?? projectId) &&
-            (currentDraft.sourceAssetId ?? currentDraft.sourceId) ===
-              (taskAssetId ?? assetId);
-          const currentScript = sameSource
-            ? currentDraft.script
-            : createDraft().script;
-          deliveredExtractionTasksRef.current.add(
-            JSON.stringify([extractionAccount, taskId]),
-          );
-          patchDraft(
-            {
-              projectId: taskProjectId ?? projectId,
-              sourceId: taskAssetId ?? assetId,
-              sourceAssetId: taskAssetId ?? assetId,
-              copyExtractionSource: copySource,
-              copyExtractionReceipt: { taskId, chargedCredits, reused },
-              copyExtractionError: undefined,
-              scriptEdited: true,
-              script: {
-                ...currentScript,
-                original: text,
-                text: hasCopyResult(currentScript) ? currentScript.text : "",
-                resultKind: hasCopyResult(currentScript)
-                  ? "manual"
-                  : "extracted",
-                confirmed: false,
-              },
-            },
-            { persistNow: true },
-          );
+      .then((result) => {
+        if (!request.finish() || !scopeStillCurrent()) {
+          // FIX-11：任务已被服务端受理、转写费已产生，用户此时切走不能静默丢弃结果。
+          // 共享文案缓存退役后正文随本人任务直出，重试必成功——提示用户回原视频
+          // 重新提取即可（新任务按本人计一次转写费，不再依赖免费 claim 取回）。
+          // M3：登出/切换账号同样不能静默——费已花在原账号上，提示回原账号取回。
           setWalletRevision((value) => value + 1);
-          notify("文案已提取，请核对原文并选择二创方式。");
-        },
-      )
+          if (saveAccountRef.current === extractionAccount) {
+            notify(
+              "文案已提取完成。已切换来源，请回到原视频或原项目查看结果。",
+            );
+          } else {
+            notify(
+              "转写任务已完成。请登录原账号后回到原视频或原项目查看结果。",
+            );
+          }
+          return;
+        }
+        if (!result.text.trim()) {
+          // 正文为空说明这次转写没有产出有效文本（如视频无语音），不能把空文案
+          // 写进草稿假装交付完成。
+          const message = "未识别到有效口播，请确认视频包含清晰的人声后再试。";
+          patchDraft({ copyExtractionError: message });
+          notify(message);
+          return;
+        }
+        deliveredExtractionTasksRef.current.add(
+          JSON.stringify([extractionAccount, result.taskId]),
+        );
+        patchDraft(
+          extractionPatch(
+            latestDraftRef.current,
+            {
+              ...result,
+              projectId: result.projectId ?? projectId,
+              sourceAssetId: result.sourceAssetId ?? assetId,
+            },
+            false,
+            copySource,
+          ),
+          { persistNow: true },
+        );
+        setWalletRevision((value) => value + 1);
+        notify("文案已提取，请核对原文并选择二创方式。");
+      })
       .catch((cause: unknown) => {
-        extractingRef.current = false;
-        endCopyExtractionProgress();
-        if (!scopeStillCurrent()) {
+        if (!request.finish() || !scopeStillCurrent()) {
           // M3/Codex r-P2：切账号后轮询用当前账号令牌，读原账号任务会鉴权失败
           // 落进本分支——费已花在原账号，同样不能静默，给出回原账号取回的指引。
           if (saveAccountRef.current !== extractionAccount) {
@@ -2317,6 +2295,7 @@ export function StudioWorkspace({
     [],
   );
   const context: StudioContextValue = {
+    extractionProgress: progress,
     state,
     data,
     review,

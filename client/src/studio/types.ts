@@ -9,6 +9,7 @@ import type {
 } from "../api";
 
 import type { WorkspaceShellProps } from "../workspace-shell";
+import type { CopyExtractionProgress } from "./copyExtractionProgress";
 
 export type StudioPage =
   | "workbench"
@@ -494,6 +495,7 @@ export type LivePanel =
   | "wallet"
   | "analysis";
 export type StudioContextValue = {
+  extractionProgress?: CopyExtractionProgress;
   requireLogin?: () => void;
   state: StudioState;
   data: StudioData;

@@ -80,7 +80,6 @@ import {
   restoreIdempotencyRecord,
   restoreOrCreateIdempotencyRecord,
 } from "../useGenerationDrafts";
-import { updateCopyExtractionProgress } from "./copyExtractionProgress";
 import { hasRef2vaStructure } from "./referencePrompt";
 import { createDraft } from "./state";
 import {
@@ -2166,6 +2165,7 @@ export async function extractScriptFromUpload(
   onAccepted?: (
     task: Awaited<ReturnType<typeof getScriptFromAudioTask>>,
   ) => void,
+  onProgress?: (detail: string) => void,
 ): Promise<ScriptExtractionResult> {
   const submitted = await createScriptFromAudioTask(
     projectId,
@@ -2176,13 +2176,14 @@ export async function extractScriptFromUpload(
   if (submitted.status === "SUCCEEDED")
     return scriptExtractionResult(submitted, !restart);
   onAccepted?.(submitted);
-  return awaitScriptFromAudioTask(submitted.id);
+  return awaitScriptFromAudioTask(submitted.id, undefined, onProgress);
 }
 
 /** 轮询既有提取任务直到终态（2s × 150 = 5 分钟上限，长音频异步转写兜底）。 */
 export async function awaitScriptFromAudioTask(
   taskId: string,
   initial?: Awaited<ReturnType<typeof getScriptFromAudioTask>>,
+  onProgress?: (detail: string) => void,
 ): Promise<ScriptExtractionResult> {
   const maxAttempts = 150;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -2199,7 +2200,7 @@ export async function awaitScriptFromAudioTask(
       throw new Error(task.error_message || "文案提取失败，请稍后重试。");
     }
     // 任务没有真实进度字段，把排队/转写状态同步到进度横幅，让等待可见。
-    updateCopyExtractionProgress(
+    onProgress?.(
       task.status === "PENDING" ? "转写任务排队中…" : "正在转写音频为文案…",
     );
   }

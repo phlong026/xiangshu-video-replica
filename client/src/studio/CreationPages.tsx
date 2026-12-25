@@ -472,6 +472,64 @@ const formatExtractionElapsed = (totalSeconds: number) =>
     ? `${totalSeconds} 秒`
     : `${Math.floor(totalSeconds / 60)} 分 ${totalSeconds % 60} 秒`;
 
+function ExtractionStatus() {
+  const { state, extractionProgress } = useStudio();
+  const extraction = useCopyExtractionProgress(extractionProgress);
+  const error = state.draft.copyExtractionError;
+  const startedAt = extraction?.startedAt;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (startedAt === undefined) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  if (!extraction)
+    return error ? (
+      <p className="viral-media-status is-error" role="alert">
+        {error}
+      </p>
+    ) : null;
+  const seconds = Math.max(0, Math.round((now - extraction.startedAt) / 1000));
+  const percent = Math.min(
+    95,
+    Math.round(seconds / EXTRACTION_ESTIMATE_SECONDS),
+  );
+  return (
+    <div className="creation-extraction-banner" role="status">
+      <div className="creation-extraction-banner__copy">
+        <strong>{extraction.detail}</strong>
+        <span>
+          已等待 {formatExtractionElapsed(seconds)}
+          ；通常一到两分钟完成，原文会自动填入下方文本框。
+        </span>
+      </div>
+      <div aria-hidden="true" className="creation-extraction-banner__track">
+        <div
+          className="creation-extraction-banner__bar"
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function ExtractionCost() {
+  const { state, extractionProgress } = useStudio();
+  const receipt = state.draft.copyExtractionReceipt;
+  const extraction = useCopyExtractionProgress(extractionProgress);
+  if (extraction || !receipt || receipt.pending) return null;
+  return (
+    <p className="copy-extraction-cost">
+      {receipt.reused
+        ? "已复用原文，本次未扣费"
+        : receipt.chargedCredits !== undefined
+          ? `本次转写实扣 ${receipt.chargedCredits} 积分`
+          : "转写已完成"}
+    </p>
+  );
+}
+
 export function CopyPage() {
   const {
     state,
@@ -490,21 +548,6 @@ export function CopyPage() {
   const readOnly = user.role === "auditor";
   const method = state.draft.rewriteMethod ?? "ip";
   const hasResult = hasCopyResult(state.draft.script);
-  const extraction = useCopyExtractionProgress();
-  const [extractionNow, setExtractionNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!extraction.active) return;
-    setExtractionNow(Date.now());
-    const timer = window.setInterval(() => setExtractionNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [extraction.active]);
-  const extractionSeconds = extraction.active
-    ? Math.max(0, Math.round((extractionNow - extraction.startedAt) / 1000))
-    : 0;
-  const extractionPercent = Math.min(
-    95,
-    Math.round(extractionSeconds / EXTRACTION_ESTIMATE_SECONDS),
-  );
   const profileFingerprint =
     method === "custom"
       ? ""
@@ -886,7 +929,6 @@ export function CopyPage() {
   );
   const copyMedia = state.draft.copyExtractionSource;
   const originalVideo = copyMedia?.viral;
-  const receipt = state.draft.copyExtractionReceipt;
   const person = activePerson(data.people, state.draft.ipId);
   const saved = state.savedScripts;
   const oralLengthExceeded =
@@ -937,28 +979,7 @@ export function CopyPage() {
           }
         />
       )}
-      {extraction.active ? (
-        <div className="creation-extraction-banner" role="status">
-          <div className="creation-extraction-banner__copy">
-            <strong>{extraction.detail}</strong>
-            <span>
-              已等待 {formatExtractionElapsed(extractionSeconds)}
-              ；通常一到两分钟完成，原文会自动填入下方文本框。
-            </span>
-          </div>
-          <div aria-hidden="true" className="creation-extraction-banner__track">
-            <div
-              className="creation-extraction-banner__bar"
-              style={{ width: `${extractionPercent}%` }}
-            />
-          </div>
-        </div>
-      ) : null}
-      {!extraction.active && state.draft.copyExtractionError && (
-        <p className="viral-media-status is-error" role="alert">
-          {state.draft.copyExtractionError}
-        </p>
-      )}
+      <ExtractionStatus />
       <Tabs
         items={[
           { id: "rewrite", label: "文案改写" },
@@ -1136,15 +1157,7 @@ export function CopyPage() {
       ) : (
         <>
           {!copyMedia && <SourceStrip source={source} />}
-          {!extraction.active && receipt && !receipt.pending && (
-            <p className="copy-extraction-cost">
-              {receipt.reused
-                ? "已复用原文，本次未扣费"
-                : receipt.chargedCredits !== undefined
-                  ? `本次转写实扣 ${receipt.chargedCredits} 积分`
-                  : "转写已完成"}
-            </p>
-          )}
+          <ExtractionCost />
           <p id="copy-resize-hint" className="creation-resize-hint">
             拖动文本框右下角可调整高度
           </p>

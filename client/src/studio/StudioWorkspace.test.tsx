@@ -11,7 +11,6 @@ import { Profiler, StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationPriceQuote, ViralVideoItem } from "../api";
 import { measureStudio } from "../test/measureStudio";
-import { updateCopyExtractionProgress } from "./copyExtractionProgress";
 import { createReviewData, createReviewState, reviewUser } from "./fixtures";
 import {
   constrainReferenceVideoPrompt,
@@ -142,6 +141,9 @@ const live = vi.hoisted(() => ({
     async (
       _projectId: string,
       _assetId: string,
+      _restart: boolean,
+      _onAccepted: unknown,
+      _onProgress: (detail: string) => void,
     ): Promise<{ text: string }> => ({
       text: "",
     }),
@@ -3127,14 +3129,15 @@ describe("V1.4 workspace integration", () => {
       expect(await screen.findByText("正在提交转写任务…")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "工作台" }));
       expect(screen.queryByText("正在提交转写任务…")).toBeNull();
-      act(() => updateCopyExtractionProgress("转写任务排队中…"));
+      const update = live.extractScriptFromUpload.mock.calls[0][4];
+      act(() => update("转写任务排队中…"));
       fireEvent.click(screen.getByRole("button", { name: "文案工坊" }));
       expect(screen.getByText("转写任务排队中…")).toBeInTheDocument();
       await measureStudio(
         "extraction",
         (i) => {
           const detail = i % 2 ? "转写任务排队中…" : "正在转写音频为文案…";
-          act(() => updateCopyExtractionProgress(detail));
+          act(() => update(detail));
           expect(screen.getByText(detail)).toBeInTheDocument();
         },
         () => ({
@@ -3147,6 +3150,84 @@ describe("V1.4 workspace integration", () => {
       expect(screen.queryByText(/已等待/)).toBeNull();
       expect(screen.getByLabelText("来源原文")).toHaveValue("跨页转写原文");
       expect(live.extractScriptFromUpload).toHaveBeenCalledTimes(1);
+      expect(live.persistCloudDraft).toHaveBeenCalledTimes(1);
+    });
+
+    it("阶段三提取：换号后旧任务结束不影响新账号进度和回填", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let completeA!: (value: { text: string }) => void;
+      let completeB!: (value: { text: string }) => void;
+      live.extractScriptFromUpload
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            completeA = resolve;
+          }),
+        )
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            completeB = resolve;
+          }),
+        );
+      const view = render(
+        <StudioWorkspace
+          currentUser={reviewUser}
+          initialState={createState("workbench")}
+        />,
+      );
+      act(() =>
+        currentExtractionContext().extractScriptFromUpload("a", "asset-a"),
+      );
+      expect(await screen.findByText("正在提交转写任务…")).toBeInTheDocument();
+      view.rerender(
+        <StudioWorkspace currentUser={{ ...reviewUser, id: "account-b" }} />,
+      );
+      expect(screen.queryByText("正在提交转写任务…")).toBeNull();
+      act(() =>
+        currentExtractionContext().extractScriptFromUpload("b", "asset-b"),
+      );
+      expect(live.extractScriptFromUpload).toHaveBeenCalledTimes(2);
+      act(() => live.extractScriptFromUpload.mock.calls[0][4]("旧任务转写中"));
+      expect(screen.queryByText("旧任务转写中")).toBeNull();
+      await act(async () => completeA({ text: "旧账号原文" }));
+      expect(screen.getByText("正在提交转写任务…")).toBeInTheDocument();
+      expect(
+        screen.getByText(/请登录原账号后回到原视频或原项目查看结果/),
+      ).toBeInTheDocument();
+      act(() =>
+        currentExtractionContext().extractScriptFromUpload("b", "asset-b"),
+      );
+      expect(live.extractScriptFromUpload).toHaveBeenCalledTimes(2);
+      expect(live.persistCloudDraft).not.toHaveBeenCalled();
+      await act(async () => completeB({ text: "新账号原文" }));
+      expect(screen.getByLabelText("来源原文")).toHaveValue("新账号原文");
+      expect(live.persistCloudDraft).toHaveBeenCalledTimes(1);
+    });
+
+    it("阶段三提取：迟到的恢复查询不能覆盖手动提取的新稿", async () => {
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let restore!: (task: unknown) => void;
+      live.loadLatestScriptFromUpload.mockReturnValueOnce(
+        new Promise((resolve) => {
+          restore = resolve;
+        }),
+      );
+      live.extractScriptFromUpload.mockResolvedValueOnce({ text: "当前转写" });
+      const state = createState("workbench");
+      state.draft.projectId = "project-1";
+      state.draft.sourceAssetId = "asset-1";
+      render(<StudioWorkspace currentUser={reviewUser} initialState={state} />);
+      fireEvent.click(screen.getByRole("button", { name: "提取文案" }));
+      expect(await screen.findByLabelText("来源原文")).toHaveValue("当前转写");
+      await act(async () =>
+        restore({
+          id: "older-task",
+          sourceAssetId: "asset-1",
+          status: "SUCCEEDED",
+          result: { text: "旧转写" },
+        }),
+      );
+      expect(screen.getByLabelText("来源原文")).toHaveValue("当前转写");
       expect(live.persistCloudDraft).toHaveBeenCalledTimes(1);
     });
 
@@ -3198,6 +3279,7 @@ describe("V1.4 workspace integration", () => {
           "project-1",
           "asset-1",
           false,
+          expect.any(Function),
           expect.any(Function),
         ),
       );
@@ -3305,6 +3387,7 @@ describe("V1.4 workspace integration", () => {
           "asset-1",
           false,
           expect.any(Function),
+          expect.any(Function),
         ),
       );
       view.rerender(
@@ -3349,6 +3432,7 @@ describe("V1.4 workspace integration", () => {
           "project-1",
           "asset-1",
           false,
+          expect.any(Function),
           expect.any(Function),
         ),
       );
@@ -3572,7 +3656,7 @@ describe("V1.4 workspace integration", () => {
         expect(screen.getByText(/已恢复上次文案提取任务/)).toBeInTheDocument();
 
         // 上限 2s × 150 = 5 分钟：跨过后轮询必须停（不再打接口）、
-        // extractingRef 必须复位、用户得到明确提示而不是静默锁死。
+        // 提取状态必须复位、用户得到明确提示而不是静默锁死。
         await act(async () => {
           await vi.advanceTimersByTimeAsync(2_000 * 150);
         });
@@ -3592,13 +3676,14 @@ describe("V1.4 workspace integration", () => {
         vi.useRealTimers();
       }
 
-      // extractingRef 已复位：手动提取恢复可用，不再被静默吞掉。
+      // 提取状态已复位：手动提取恢复可用，不再被静默吞掉。
       fireEvent.click(screen.getByRole("button", { name: "提取文案" }));
       await waitFor(() =>
         expect(live.extractScriptFromUpload).toHaveBeenCalledWith(
           "project-1",
           "asset-1",
           false,
+          expect.any(Function),
           expect.any(Function),
         ),
       );
