@@ -32,7 +32,6 @@ from app.db_portable import BusinessConnection, BusinessRow
 from app.hifly import (
     HiflyClient,
     HiflyError,
-    HiflySubmissionUncertain,
     normalize_legacy_subtitle,
     validate_oral_subtitle,
 )
@@ -681,29 +680,6 @@ def start_voice_clone(
     )
 
 
-def _read_asset_bytes(conn: BusinessConnection, asset: dict[str, Any]) -> bytes:
-    storage = storage_for_asset(conn, str(asset["storage_uri"]))
-    key = (
-        str(asset["storage_uri"]).split("/", 3)[-1]
-        if "://" in str(asset["storage_uri"])
-        else str(asset["storage_uri"])
-    )
-    try:
-        return storage.get_object(key)
-    except Exception as exc:  # noqa: BLE001 - surfaced as a customer-safe message
-        logger.warning("oral source asset read failed: %s", type(exc).__name__)
-        raise OralDomainError("素材读取失败，请重新上传") from exc
-
-
-def _extension_for(asset: dict[str, Any], source_kind: str) -> str:
-    content_type = str(asset.get("content_type") or "")
-    if source_kind == "IMAGE" or content_type.startswith("image/"):
-        return "png"
-    if content_type.endswith("webm"):
-        return "webm"
-    return "mp4"
-
-
 # ---------------------------------------------------------------------------
 # Oral task lifecycle
 # ---------------------------------------------------------------------------
@@ -1014,106 +990,6 @@ def oral_vendor_title(title: str, short_ref: str | None) -> str:
     if not short_ref:
         return base[:20]
     return f"{base[:11]}#{short_ref}"
-
-
-def _oral_short_ref(conn: BusinessConnection, task_id: str) -> str | None:
-    # 短号由任务插行触发器写入 task_diagnostic_refs；无行时（异常路径）退回业务名。
-    row = conn.execute(
-        "SELECT short_ref FROM task_diagnostic_refs"
-        " WHERE task_type = 'ORAL_VIDEO' AND task_id = %s",
-        (task_id,),
-    ).fetchone()
-    return str(row[0]) if row is not None else None
-
-
-def _submit_oral_task(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    vendor: HiflyClient,
-) -> None:
-    row = _oral_task_row(conn, task_id)
-    short_ref = _oral_short_ref(conn, task_id)
-    try:
-        audio_target = None
-        if row["mode"] == "AUDIO":
-            asset = _asset(conn, str(row["audio_asset_id"]))
-            if asset is None:
-                raise OralDomainError("口播音频已失效，请重新上传")
-            content = _read_asset_bytes(conn, asset)
-            audio_target = vendor.create_upload_url("mp3")
-            vendor.upload_file(audio_target, content)
-        subtitle = json.loads(str(row["subtitle_json"])) if row["subtitle_json"] else None
-        if row["mode"] == "TTS":
-            vendor_task_id = vendor.create_video_by_tts(
-                voice=_vendor_voice_id(conn, str(row["voice_id"])),
-                text=str(row["script_text"]),
-                avatar=_vendor_avatar_id(conn, str(row["avatar_id"])),
-                title=oral_vendor_title(str(row["title"]), short_ref),
-                aigc_flag=True,
-                subtitle=subtitle,
-            )
-        else:
-            vendor_task_id = vendor.create_video_by_audio(
-                avatar=_vendor_avatar_id(conn, str(row["avatar_id"])),
-                title=oral_vendor_title(str(row["title"]), short_ref),
-                file_id=audio_target.file_id if audio_target else None,
-                aigc_flag=True,
-            )
-    except HiflySubmissionUncertain as exc:
-        conn.execute(
-            """
-            UPDATE oral_tasks
-            SET submission_state = 'SUBMISSION_UNKNOWN', error_message = %s,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND submission_state = 'LOCAL_PENDING'
-            """,
-            (str(exc)[:500], task_id),
-        )
-        conn.commit()
-        raise
-    except (HiflyError, OralDomainError) as exc:
-        conn.execute(
-            """
-            UPDATE oral_tasks
-            SET status = 'FAILED', submission_state = 'FAILED', error_message = %s,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND submission_state = 'LOCAL_PENDING'
-            """,
-            (str(exc)[:500], task_id),
-        )
-        conn.commit()
-        raise
-    updated = conn.execute(
-        """
-        UPDATE oral_tasks
-        SET status = 'RUNNING', vendor_task_id = %s, submission_state = 'SUBMITTED',
-            error_message = NULL, updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s AND submission_state = 'LOCAL_PENDING' AND vendor_task_id IS NULL
-        """,
-        (vendor_task_id, task_id),
-    )
-    conn.commit()
-    if updated.rowcount != 1:
-        raise OralConflictError("口播任务状态已变化，请刷新后查看")
-
-
-def _vendor_avatar_id(conn: BusinessConnection, avatar_id: str) -> str:
-    row = conn.execute(
-        "SELECT vendor_avatar_id FROM oral_avatars WHERE id = %s", (avatar_id,)
-    ).fetchone()
-    if row is None or not row["vendor_avatar_id"]:
-        raise OralDomainError("口播分身尚未就绪")
-    return str(row["vendor_avatar_id"])
-
-
-def _vendor_voice_id(conn: BusinessConnection, voice_id: str) -> str:
-    row = conn.execute(
-        "SELECT vendor_voice_id FROM oral_voices WHERE id = %s", (voice_id,)
-    ).fetchone()
-    if row is None or not row["vendor_voice_id"]:
-        raise OralDomainError("声音尚未就绪")
-    return str(row["vendor_voice_id"])
 
 
 def _oral_task_row(conn: BusinessConnection, task_id: str) -> dict[str, Any]:

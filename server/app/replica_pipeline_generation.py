@@ -24,7 +24,7 @@ from fastapi import HTTPException
 
 from app import replica_pipeline as rp
 from app.db_portable import BusinessConnection, BusinessRow
-from app.replica_pipeline_stages import ADVANCED, WAITING, StageResult, _failed
+from app.replica_pipeline_stages import ADVANCED, WAITING, StageResult, _failed, _stage_detail
 
 # 与列表的可见范围一致。子账号是批次创建人，母账号只负责付费。
 _OWNED_TASKS_SQL = """
@@ -418,21 +418,6 @@ def regenerate_pipeline(
 
 
 # ---------------------------------------------------------------- helpers
-
-
-def _first_frame_asset_id(detail: dict[str, object]) -> str | None:
-    first_frame = detail.get("firstFrame")
-    if isinstance(first_frame, dict):
-        value = first_frame.get("firstFrameAssetId")
-        if isinstance(value, str) and value:
-            return value
-    return None
-
-
-def _stage_detail(row: BusinessRow) -> dict[str, object]:
-    from app.replica_pipeline_stages import _stage_detail as loader
-
-    return loader(row)
 
 
 def _save(conn: BusinessConnection, pipeline_id: str, detail: dict[str, object]) -> None:
