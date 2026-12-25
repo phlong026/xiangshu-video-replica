@@ -49,7 +49,7 @@ from app.admin_viral_costs import require_cost_snapshot
 from app.admin_viral_costs import router as operation_cost_router
 from app.admin_viral_demand import enrich_demand
 from app.admin_viral_keywords import router as keyword_router
-from app.admin_viral_metrics import usage_count_sql, video_business_metrics
+from app.admin_viral_metrics import VIDEO_USAGE_SQL, video_business_metrics
 from app.admin_viral_platform_probe import router as platform_probe_router
 from app.admin_viral_resources import router as resource_router
 from app.admin_viral_upload import router as upload_router
@@ -1003,21 +1003,15 @@ _COLLECTED_VIDEO_COLUMNS = (
 )
 
 
-# 列表、详情和排序使用同一钱包主体口径，子账号授权不会被漏掉。
-_USAGE_DETAIL_SQL = usage_count_sql("viral_detail")
-_USAGE_COPY_SQL = usage_count_sql("viral_copy")
-_USAGE_FAVORITE_SQL = (
-    "(SELECT count(*) FROM viral_video_favorites f "
-    "WHERE f.platform = v.platform AND f.video_id = v.video_id)"
-)
-_USAGE_TOTAL_SQL = f"{_USAGE_DETAIL_SQL} + {_USAGE_COPY_SQL} + {_USAGE_FAVORITE_SQL}"
-
 _SORT_EXPRESSIONS = {
     # 默认采集时间倒序；likes/published 按内容表现；usage 按客户使用量。
     "created": "v.created_at DESC,v.platform,v.video_id",
     "likes": "v.likes DESC NULLS LAST,v.created_at DESC,v.platform,v.video_id",
     "published": "v.published_at DESC NULLS LAST,v.created_at DESC,v.platform,v.video_id",
-    "usage": (f"{_USAGE_TOTAL_SQL} DESC,v.created_at DESC,v.platform,v.video_id"),
+    "usage": (
+        "v.usage_detail_count + v.usage_copy_count + v.usage_favorite_count DESC,"
+        "v.created_at DESC,v.platform,v.video_id"
+    ),
 }
 
 
@@ -1111,31 +1105,41 @@ def read_collected_viral_videos(
         filters += " AND btrim(v.category)=%s"
         params.append(category.strip())
     if has_usage is not None:
-        # 有无客户使用（方案 P1 C-1 的筛选维度）：决定「哪些内容值得上首页」。
-        filters += f" AND {_USAGE_TOTAL_SQL} {'> 0' if has_usage else '= 0'}"
+        filters += (
+            " AND (a.video_key IS NOT NULL OR f.favorites IS NOT NULL)"
+            if has_usage
+            else " AND a.video_key IS NULL AND f.favorites IS NULL"
+        )
     if query.strip():
         filters += " AND (v.title ILIKE %s OR v.author ILIKE %s OR v.video_id ILIKE %s)"
         params.extend([f"%{query.strip()}%"] * 3)
     order_by = _SORT_EXPRESSIONS[sort]
-    # 使用计数列必须注入 SELECT 列表（FROM 之前）而不是拼在行投影末尾：
-    # 后者会把子查询落成 FROM 的逗号表项，其中引用 v 需要显式 LATERAL。
-    usage_select = (
-        f", {_USAGE_DETAIL_SQL} AS usage_detail_count"
-        f", {_USAGE_COPY_SQL} AS usage_copy_count"
-        f", {_USAGE_FAVORITE_SQL} AS usage_favorite_count"
-    )
-    row_select = _COLLECTED_VIRAL_ROW_SELECT.replace(
-        "        COALESCE(vis.status,'AVAILABLE') AS availability",
-        "        COALESCE(vis.status,'AVAILABLE') AS availability" + usage_select,
-        1,
-    )
+    # 授权和收藏各汇总一次。只给命中当页的内容读取媒体及归档详情。
+    # 总数从同一快照取，越界空页保留一行供读取 total。
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
-        total = conn.execute(
-            f"SELECT count(*) FROM viral_videos v WHERE {filters}", tuple(params)
-        ).fetchone()[0]
         rows = conn.execute(
-            f"{row_select} WHERE {filters} ORDER BY {order_by} {PAGE_CLAUSE}",
+            f"""
+            WITH matched AS (
+                SELECT v.platform,v.video_id,v.created_at,v.likes,v.published_at,
+                       COALESCE(a.details,0) AS usage_detail_count,
+                       COALESCE(a.copies,0) AS usage_copy_count,
+                       COALESCE(f.favorites,0) AS usage_favorite_count
+                FROM viral_videos v
+                LEFT JOIN ({VIDEO_USAGE_SQL}) a ON a.video_key=v.platform || ':' || v.video_id
+                LEFT JOIN (
+                    SELECT platform,video_id,count(*) AS favorites
+                    FROM viral_video_favorites GROUP BY platform,video_id
+                ) f ON f.platform=v.platform AND f.video_id=v.video_id
+                WHERE {filters}
+            )
+            SELECT totals.total, d.*,v.usage_detail_count,v.usage_copy_count,v.usage_favorite_count
+            FROM (SELECT count(*) AS total FROM matched) totals
+            LEFT JOIN (SELECT * FROM matched v ORDER BY {order_by} {PAGE_CLAUSE}) v ON true
+            LEFT JOIN ({_COLLECTED_VIRAL_ROW_SELECT}) d
+              ON d.platform=v.platform AND d.video_id=v.video_id
+            ORDER BY {order_by}
+            """,
             (*params, limit, offset),
         ).fetchall()
         categories = conn.execute(
@@ -1148,8 +1152,10 @@ def read_collected_viral_videos(
             "WHERE COALESCE(category,'')!='' ORDER BY category"
         ).fetchall()
     return {
-        "items": [_collected_video_payload(dict(row)) for row in rows],
-        "total": int(total),
+        "items": [
+            _collected_video_payload(dict(row)) for row in rows if row["video_id"] is not None
+        ],
+        "total": int(rows[0]["total"]),
         "offset": offset,
         "limit": limit,
         "categories": [str(row[0]) for row in categories],

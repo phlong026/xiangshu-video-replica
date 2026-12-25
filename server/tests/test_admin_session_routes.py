@@ -144,6 +144,23 @@ def test_twelve_video_preparation_estimate_reads_new_price_and_deduplicates(clie
     mixed = client.post("/api/control/viral/operations/estimate", headers=headers, json=body).json()
     assert mixed["logicalCallsMax"] == 11 and mixed["reusedVideos"] == 1
     assert mixed["mediaDownloadsMax"] == 12
+    statistics = client.post(
+        "/api/control/viral/operations/estimate",
+        headers=headers,
+        json={**body, "action": "statistics"},
+    ).json()
+    assert statistics["logicalCallsMax"] == 12 and statistics["reusedVideos"] == 1
+    assert statistics["mediaDownloadsMax"] == 0
+    from app.admin_viral_costs import OperationEstimateRequest, operation_estimate
+    from app.db_portable import BusinessConnection
+
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        queries: list[str] = []
+        conn.set_trace_callback(queries.append)
+        assert operation_estimate(conn, OperationEstimateRequest.model_validate(body)) == mixed
+        # 两份费率和一批视频，不能按条目逐条查库。
+        assert len(queries) <= 3
     body["items"].append({"platform": "douyin", "video_id": "cost-video-0"})
     missing = client.post("/api/control/viral/operations/estimate", headers=headers, json=body)
     assert (
@@ -2612,6 +2629,7 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
     assert business["revenueFen"] is None and business["unknownRevenueOperations"] == 1
     assert business["chargedCredits"] == 12
     assert business["customers"][1]["name"] == "独立客户"
+    assert len(business["customers"][0]["actors"]) == 2
     assert {a["id"] for a in business["customers"][0]["actors"]} == {"customer_u", "sub_u"}
     page = client.get(
         "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details?offset=1&limit=1",
@@ -2619,6 +2637,18 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
     ).json()["business"]
     assert page["customers"] == business["customers"][1:]
     assert page["customerTotal"] == 2 and page["chargedCredits"] == business["chargedCredits"]
+    from app.admin_viral_metrics import video_business_metrics
+    from app.db_portable import BusinessConnection
+
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        queries: list[str] = []
+        conn.set_trace_callback(queries.append)
+        video_business_metrics(conn, platform="douyin", video_id="admin-video/opaque=id")
+        populated_count = len(queries)
+        queries.clear()
+        video_business_metrics(conn, platform="douyin", video_id="unused")
+        assert populated_count == len(queries)
     assert body["media"]["audio"]["ready"] is True and body["media"]["video"]["ready"] is False
     assert body["copy"] is None and business["collectionCostFen"] is None
     assert (
@@ -2655,8 +2685,9 @@ def test_usage_respects_settlement_opaque_ids_and_managed_scope(client, route_st
         ]:
             conn.execute(
                 "INSERT INTO billing_operations(id,user_id,service,module,source_id,"
-                "pricing_snapshot_json,unit,budget_units,state,completed_at) "
-                "VALUES(%s,'customer_u',%s,'viral',%s,'{}','call',1,'SUCCEEDED',now())",
+                "pricing_snapshot_json,unit,budget_units,state,completed_at,reserved_credits,"
+                "charged_credits,revenue_fen) "
+                "VALUES(%s,'customer_u',%s,'viral',%s,'{}','call',1,'SUCCEEDED',now(),3,3,42)",
                 (key, service, source),
             )
         conn.execute(
@@ -2675,6 +2706,15 @@ def test_usage_respects_settlement_opaque_ids_and_managed_scope(client, route_st
     assert empty["items"] == [] and empty["total"] == 2
     unused = client.get(f"{path}&has_usage=false", headers=headers).json()
     assert unused["total"] == 1 and unused["items"][0]["video_id"] == "b/opaque=id"
+    detail = client.get(
+        "/api/control/viral/videos/douyin/a:b%2Fopaque%3Did/details", headers=headers
+    ).json()["business"]
+    assert detail["customerTotal"] == 1
+    owner = detail["customers"][0]
+    assert owner["walletOwnerId"] == "旧:主" and owner["name"] == "旧"
+    assert owner["detailAuthorized"] and not owner["copyAuthorized"]
+    assert owner["chargedCredits"] == 3 and owner["revenueFen"] == 42
+    assert [actor["id"] for actor in owner["actors"]] == ["customer_u"]
 
 
 def _use_admin_search_source(monkeypatch: pytest.MonkeyPatch) -> list[str]:

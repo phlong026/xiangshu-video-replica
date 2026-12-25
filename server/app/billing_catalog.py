@@ -232,21 +232,20 @@ def unconfigured_cost_services(conn: BusinessConnection) -> list[str]:
 
 
 def read_tariff(conn: BusinessConnection, service: str) -> Tariff | None:
-    if service not in SERVICES:
+    return read_tariffs(conn, [service]).get(service)
+
+
+def read_tariffs(conn: BusinessConnection, services: list[str]) -> dict[str, Tariff]:
+    if any(service not in SERVICES for service in services):
         raise ValueError("未知计费科目")
-    row = conn.execute(
-        "SELECT enabled, unit_credits, unit_cost_fen, unit_rounding, version "
-        "FROM billing_tariffs WHERE service = %s FOR SHARE",
-        (service,),
-    ).fetchone()
-    if row is None:
-        return None
-    return Tariff(
-        **{
-            key: row[key]
-            for key in ("enabled", "unit_credits", "unit_cost_fen", "unit_rounding", "version")
-        }
-    )
+    rows = conn.execute(
+        "SELECT service, enabled, unit_credits, unit_cost_fen, unit_rounding, version "
+        "FROM billing_tariffs WHERE service = ANY(%s) ORDER BY service FOR SHARE",
+        (services,),
+    ).fetchall()
+    return {
+        row["service"]: Tariff(**{key: row[key] for key in Tariff.model_fields}) for row in rows
+    }
 
 
 def retail_snapshot(
