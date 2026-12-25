@@ -263,10 +263,14 @@ class FFmpegSourceFrameExtractor:
                     trim = f"trim=start={timestamps_seconds[index]}"
                     image_path = directory_path / f"frame-{index}-%d.jpg"
                     gray_filter = f"{trim},{gray_filter}"
+                    # 低帧率尾部可能没有帧，仍需让空输出按 JPEG 全范围初始化。
+                    # 每路只编码一张，避免为每个输出启动整组线程。
                     command.extend(
                         [
                             "-vf",
-                            trim,
+                            f"{trim},format=pix_fmts=yuvj420p|yuvj422p|yuvj444p",
+                            "-threads:v",
+                            "1",
                             "-fps_mode",
                             "passthrough",
                             "-enc_time_base",
