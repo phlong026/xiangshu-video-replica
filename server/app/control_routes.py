@@ -1070,7 +1070,6 @@ def list_generation_records(
         status = "FAILED,ARCHIVE_FAILED,SUBMISSION_UNCERTAIN,UNKNOWN"
     status = _merge_status(status, status_group)
     ref_filter = _task_ref_filter(conn, task_ref)
-    scan_limit = offset + limit
     where, params = _record_filters(
         postgres=conn.is_postgres,
         username=username,
@@ -1088,62 +1087,24 @@ def list_generation_records(
         # SQLite 有，PG 上直接报函数不存在；行渲染侧仍有 payload 兜底
         # （semantic_status in {...} or audit），极少数「只有 payload、没有审计」
         # 的历史行在筛选里不计入 AI 评分类，与 summary 计数一致。
-        semantic_requested_sql = """
-            EXISTS (
-                SELECT 1 FROM audit_logs quality_audit
-                WHERE quality_audit.action = 'source_frame.semantic_quality_started'
-                  AND quality_audit.entity_id = task.id
-            )
-        """
         source_type_clause = (
-            semantic_requested_sql
+            _SEMANTIC_REQUESTED_SQL
             if record_type == "SOURCE_FRAME_AI_SCORE"
-            else f"NOT {semantic_requested_sql}"
+            else f"NOT {_SEMANTIC_REQUESTED_SQL}"
         )
         conjunction = "AND" if where["source"] else "WHERE"
         where["source"] += f" {conjunction} {source_type_clause}"
-    total = int(
-        conn.execute(
-            f"""
-            SELECT
-                (SELECT COUNT(*) FROM generation_tasks task
-                 JOIN generation_batches batch ON batch.id = task.batch_id
-                 JOIN users ON users.id = batch.created_by_user_id {where["video"]})
-              + (SELECT COUNT(*) FROM first_frame_tasks task
-                 JOIN users ON users.id = task.created_by_user_id {where["first"]})
-              + (SELECT COUNT(*) FROM character_sheet_tasks task
-                 JOIN users ON users.id = task.created_by_user_id {where["sheet"]})
-              + (SELECT COUNT(*) FROM character_generation_tasks task
-                 JOIN users ON users.id = task.created_by {where["view"]})
-              + (SELECT COUNT(*) FROM source_frame_tasks task
-                 JOIN users ON users.id = task.created_by_user_id
-                 LEFT JOIN versions ON versions.id = task.result_version_id {where["source"]})
-              + (SELECT COUNT(*) FROM oral_tasks task
-                 JOIN users ON users.id = task.owner_user_id {where["oral"]})
-              + (SELECT COUNT(*) FROM {_clone_record_source("oral_avatars")} task
-                 JOIN users ON users.id=task.owner_user_id {where["avatar"]})
-              + (SELECT COUNT(*) FROM {_clone_record_source("oral_voices")} task
-                 JOIN users ON users.id=task.owner_user_id {where["voice"]})
-              + (SELECT COUNT(*) FROM analysis_tasks task
-                 JOIN users ON users.id = task.created_by_user_id {where["analysis"]})
-                AS total
-            """,  # noqa: S608
-            (
-                *params["video"],
-                *params["first"],
-                *params["sheet"],
-                *params["view"],
-                *params["source"],
-                *params["oral"],
-                *params["avatar"],
-                *params["voice"],
-                *params["analysis"],
-            ),
-        ).fetchone()["total"]
+    total, page_ids = _record_page(
+        conn, where, params, limit=None if diagnostics or failure_category else limit, offset=offset
     )
-
-    if diagnostics or failure_category:
-        scan_limit = total
+    scan_limit = total
+    if page_ids is not None:
+        scan_limit = limit
+        # READ COMMITTED 下详情可能已变化，按来源和主键缩小范围后仍复核原筛选。
+        for source, ids in page_ids.items():
+            conjunction = "AND" if where[source] else "WHERE"
+            where[source] += f" {conjunction} task.id = ANY(%s)"
+            params[source] = (*params[source], ids)
     video_rows = conn.execute(
         f"""
         SELECT
@@ -1162,9 +1123,7 @@ def list_generation_records(
                 FROM wallet_transactions AS tx
                 WHERE tx.task_id = task.id AND tx.type = 'SETTLE'
             ), 0) AS charged_credits
-        FROM generation_tasks AS task
-        JOIN generation_batches AS batch ON batch.id = task.batch_id
-        JOIN users ON users.id = batch.created_by_user_id
+        FROM {_RECORD_SOURCES["video"]}
         LEFT JOIN projects ON projects.id = batch.project_id
         {where["video"]}
         ORDER BY task.created_at DESC, task.id DESC
@@ -1221,8 +1180,7 @@ def list_generation_records(
         f"""
         SELECT task.*, users.username, users.display_name,
                projects.name AS project_name, versions.payload_json
-        FROM first_frame_tasks AS task
-        JOIN users ON users.id = task.created_by_user_id
+        FROM {_RECORD_SOURCES["first"]}
         JOIN projects ON projects.id = task.project_id
         LEFT JOIN versions ON versions.id = task.result_version_id
         {where["first"]}
@@ -1273,8 +1231,7 @@ def list_generation_records(
         f"""
         SELECT task.*, users.username, users.display_name,
                projects.name AS project_name
-        FROM character_sheet_tasks AS task
-        JOIN users ON users.id = task.created_by_user_id
+        FROM {_RECORD_SOURCES["sheet"]}
         LEFT JOIN projects ON projects.id = task.project_id
         {where["sheet"]}
         ORDER BY task.created_at DESC, task.id DESC
@@ -1311,8 +1268,7 @@ def list_generation_records(
     character_view_rows = conn.execute(
         f"""
         SELECT task.*, users.username, users.display_name
-        FROM character_generation_tasks AS task
-        JOIN users ON users.id = task.created_by
+        FROM {_RECORD_SOURCES["view"]}
         {where["view"]}
         ORDER BY task.created_at DESC, task.id DESC
         LIMIT %s
@@ -1351,8 +1307,7 @@ def list_generation_records(
         f"""
         SELECT task.*, users.username, users.display_name,
                projects.name AS project_name, versions.payload_json
-        FROM source_frame_tasks AS task
-        JOIN users ON users.id = task.created_by_user_id
+        FROM {_RECORD_SOURCES["source"]}
         JOIN projects ON projects.id = task.project_id
         LEFT JOIN versions ON versions.id = task.result_version_id
         {where["source"]}
@@ -1444,8 +1399,7 @@ def list_generation_records(
                 FROM wallet_transactions AS tx
                 WHERE tx.oral_task_id = task.id AND tx.type = 'SETTLE'
             ), 0) AS charged_credits
-        FROM oral_tasks AS task
-        JOIN users ON users.id = task.owner_user_id
+        FROM {_RECORD_SOURCES["oral"]}
         {where["oral"]}
         ORDER BY task.created_at DESC, task.id DESC
         LIMIT %s
@@ -1500,16 +1454,15 @@ def list_generation_records(
             )
         )
 
-    for kind, table, clone_where, clone_params in (
-        ("ORAL_AVATAR", "oral_avatars", where["avatar"], params["avatar"]),
-        ("ORAL_VOICE", "oral_voices", where["voice"], params["voice"]),
+    for kind, source, clone_where, clone_params in (
+        ("ORAL_AVATAR", "avatar", where["avatar"], params["avatar"]),
+        ("ORAL_VOICE", "voice", where["voice"], params["voice"]),
     ):
         clone_rows = conn.execute(
             f"""SELECT task.*,users.username,users.display_name,
                 (SELECT sum(o.charged_credits) FROM billing_operations o
                  WHERE o.source_id=task.id AND o.user_id=task.owner_user_id) AS charged_credits
-                FROM {_clone_record_source(table)} task
-                JOIN users ON users.id=task.owner_user_id {clone_where}
+                FROM {_RECORD_SOURCES[source]} {clone_where}
                 ORDER BY task.created_at DESC,task.id DESC LIMIT %s""",  # noqa: S608
             (*clone_params, scan_limit),
         ).fetchall()
@@ -1563,8 +1516,7 @@ def list_generation_records(
         f"""
         SELECT task.*, users.username, users.display_name,
                projects.name AS project_name, versions.payload_json
-        FROM analysis_tasks AS task
-        JOIN users ON users.id = task.created_by_user_id
+        FROM {_RECORD_SOURCES["analysis"]}
         LEFT JOIN projects ON projects.id = task.project_id
         LEFT JOIN versions ON versions.id = task.result_version_id
         {where["analysis"]}
@@ -1649,7 +1601,7 @@ def list_generation_records(
         )
     else:
         records.sort(key=lambda item: (item.created_at, item.record_id), reverse=True)
-    page = records[offset : offset + limit]
+    page = records if page_ids is not None else records[offset : offset + limit]
     _attach_failure_explanations(conn, page)
     if _actor.role == "auditor":
         # 整改 T18（决策 D1）：审计员可见成本与毛利——经营看板、成本核对对审计员
@@ -2252,13 +2204,6 @@ def summarize_generation_records(
     # 源画面分支按审计留痕归类：列表里的 json_valid/json_extract 只有 SQLite 有，
     # PG 上会直接报函数不存在。列表还会按 payload 的 semantic_quality_status 兜底，
     # 所以极少数「只有 payload、没有审计」的历史行不在这份计数里。
-    semantic_requested_sql = """
-        EXISTS (
-            SELECT 1 FROM audit_logs quality_audit
-            WHERE quality_audit.action = 'source_frame.semantic_quality_started'
-              AND quality_audit.entity_id = task.id
-        )
-    """
     rows = conn.execute(
         f"""
         SELECT record_type, status, COUNT(*) AS total,
@@ -2269,23 +2214,18 @@ def summarize_generation_records(
                           task.completed_at::timestamp AT TIME ZONE 'UTC'
                           - task.created_at_utc))
                         ELSE NULL END AS duration
-            FROM generation_tasks AS task
-            JOIN generation_batches AS batch ON batch.id = task.batch_id
-            JOIN users ON users.id = batch.created_by_user_id
+            FROM {_RECORD_SOURCES["video"]}
             {where["video"]}
             UNION ALL
             SELECT 'ORAL_VIDEO', task.status, NULL AS duration
-            FROM oral_tasks AS task
-            JOIN users ON users.id = task.owner_user_id
+            FROM {_RECORD_SOURCES["oral"]}
             {where["oral"]}
             UNION ALL
             SELECT 'ORAL_AVATAR',task.admin_status,NULL AS duration
-            FROM {_clone_record_source("oral_avatars")} AS task
-            JOIN users ON users.id=task.owner_user_id {where["avatar"]}
+            FROM {_RECORD_SOURCES["avatar"]} {where["avatar"]}
             UNION ALL
             SELECT 'ORAL_VOICE',task.admin_status,NULL AS duration
-            FROM {_clone_record_source("oral_voices")} AS task
-            JOIN users ON users.id=task.owner_user_id {where["voice"]}
+            FROM {_RECORD_SOURCES["voice"]} {where["voice"]}
             UNION ALL
             SELECT 'FIRST_FRAME_IMAGE', task.status,
                    CASE WHEN task.status = 'SUCCEEDED'
@@ -2293,8 +2233,7 @@ def summarize_generation_records(
                           task.completed_at::timestamp AT TIME ZONE 'UTC'
                           - task.created_at::timestamp AT TIME ZONE 'UTC'))
                         ELSE NULL END AS duration
-            FROM first_frame_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["first"]}
             {where["first"]}
             UNION ALL
             SELECT 'CHARACTER_SHEET_IMAGE', task.status,
@@ -2303,8 +2242,7 @@ def summarize_generation_records(
                           task.completed_at::timestamp AT TIME ZONE 'UTC'
                           - task.created_at::timestamp AT TIME ZONE 'UTC'))
                         ELSE NULL END AS duration
-            FROM character_sheet_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["sheet"]}
             {where["sheet"]}
             UNION ALL
             SELECT 'CHARACTER_VIEW_IMAGE', task.status,
@@ -2313,11 +2251,10 @@ def summarize_generation_records(
                           task.completed_at::timestamp AT TIME ZONE 'UTC'
                           - task.created_at::timestamp AT TIME ZONE 'UTC'))
                         ELSE NULL END AS duration
-            FROM character_generation_tasks AS task
-            JOIN users ON users.id = task.created_by
+            FROM {_RECORD_SOURCES["view"]}
             {where["view"]}
             UNION ALL
-            SELECT CASE WHEN {semantic_requested_sql}
+            SELECT CASE WHEN {_SEMANTIC_REQUESTED_SQL}
                         THEN 'SOURCE_FRAME_AI_SCORE' ELSE 'SOURCE_FRAME_PROCESS' END,
                    task.status,
                    CASE WHEN task.status = 'SUCCEEDED'
@@ -2325,8 +2262,7 @@ def summarize_generation_records(
                           task.completed_at::timestamp AT TIME ZONE 'UTC'
                           - task.created_at::timestamp AT TIME ZONE 'UTC'))
                         ELSE NULL END AS duration
-            FROM source_frame_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["source"]}
             {where["source"]}
             UNION ALL
             SELECT 'ANALYSIS', task.status,
@@ -2335,8 +2271,7 @@ def summarize_generation_records(
                           task.completed_at::timestamp AT TIME ZONE 'UTC'
                           - task.created_at::timestamp AT TIME ZONE 'UTC'))
                         ELSE NULL END AS duration
-            FROM analysis_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["analysis"]}
             {where["analysis"]}
         ) AS record_groups
         GROUP BY record_type, status
@@ -3730,6 +3665,14 @@ def _clone_record_source(table: str) -> str:
         FROM {table} clone)"""
 
 
+_SEMANTIC_REQUESTED_SQL = """
+    EXISTS (
+        SELECT 1 FROM audit_logs quality_audit
+        WHERE quality_audit.action = 'source_frame.semantic_quality_started'
+          AND quality_audit.entity_id = task.id
+    )
+"""
+
 _RECORD_TYPES: dict[str, tuple[GenerationRecordType, ...]] = {
     "video": ("VIDEO",),
     "first": ("FIRST_FRAME_IMAGE",),
@@ -3741,6 +3684,65 @@ _RECORD_TYPES: dict[str, tuple[GenerationRecordType, ...]] = {
     "voice": ("ORAL_VOICE",),
     "analysis": ("ANALYSIS",),
 }
+
+
+# 顺序与详情拼接一致，跨表同一时间、同一主键时保留 Python 稳定排序的次序。
+_RECORD_SOURCES = {
+    "video": "generation_tasks task JOIN generation_batches batch ON batch.id = task.batch_id "
+    "JOIN users ON users.id = batch.created_by_user_id",
+    "first": "first_frame_tasks task JOIN users ON users.id = task.created_by_user_id",
+    "sheet": "character_sheet_tasks task JOIN users ON users.id = task.created_by_user_id",
+    "view": "character_generation_tasks task JOIN users ON users.id = task.created_by",
+    "source": "source_frame_tasks task JOIN users ON users.id = task.created_by_user_id",
+    "oral": "oral_tasks task JOIN users ON users.id = task.owner_user_id",
+    "avatar": f"{_clone_record_source('oral_avatars')} task "
+    "JOIN users ON users.id=task.owner_user_id",
+    "voice": f"{_clone_record_source('oral_voices')} task "
+    "JOIN users ON users.id=task.owner_user_id",
+    "analysis": "analysis_tasks task JOIN users ON users.id = task.created_by_user_id",
+}
+
+
+def _record_page(
+    conn: BusinessConnection,
+    where: dict[str, str],
+    params: dict[str, tuple[object, ...]],
+    *,
+    limit: int | None,
+    offset: int,
+) -> tuple[int, dict[str, list[str]] | None]:
+    values = tuple(value for source in _RECORD_SOURCES for value in params[source])
+    if limit is None:
+        # 诊断和失败分类必须从全部匹配行计算，沿用每个来源的总量上限。
+        counts = " + ".join(
+            f"(SELECT count(*) FROM {table} {where[source]})"
+            for source, table in _RECORD_SOURCES.items()
+        )
+        return int(conn.execute(f"SELECT {counts} AS total", values).fetchone()["total"]), None  # noqa: S608
+
+    candidates = " UNION ALL ".join(
+        f"SELECT {index} AS source, task.id, task.created_at FROM {table} {where[source]}"
+        for index, (source, table) in enumerate(_RECORD_SOURCES.items())
+    )
+    rows = conn.execute(
+        f"""
+        WITH candidates AS MATERIALIZED ({candidates})
+        SELECT totals.total, page.source, page.id
+        FROM (SELECT count(*) AS total FROM candidates) totals
+        LEFT JOIN (
+            SELECT source, id FROM candidates
+            ORDER BY created_at COLLATE "C" DESC, id COLLATE "C" DESC, source
+            LIMIT %s OFFSET %s
+        ) page ON TRUE
+        """,  # noqa: S608
+        (*values, limit, offset),
+    ).fetchall()
+    ids: dict[str, list[str]] = {source: [] for source in _RECORD_SOURCES}
+    sources = tuple(_RECORD_SOURCES)
+    for row in rows:
+        if row["source"] is not None:
+            ids[sources[int(row["source"])]].append(str(row["id"]))
+    return int(rows[0]["total"]), ids
 
 
 def _record_filters(
@@ -3755,9 +3757,10 @@ def _record_filters(
     task_ref: TaskRefFilter | None = None,
     project_name: str | None = None,
     user_id: str | None = None,
-) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+) -> tuple[dict[str, str], dict[str, tuple[object, ...]]]:
     where: dict[str, str] = {}
-    params: dict[str, tuple[str, ...]] = {}
+    params: dict[str, tuple[object, ...]] = {}
+    statuses = _status_values(status)
     for source, record_types in _RECORD_TYPES.items():
         clauses: list[str] = []
         values: list[str] = []
@@ -3797,7 +3800,6 @@ def _record_filters(
                 values.append(f"%{project_name.strip()}%")
             else:
                 clauses.append("1 = 0")
-        statuses = _status_values(status)
         if statuses:
             column = "task.admin_status" if source in {"avatar", "voice"} else "task.status"
             clauses.append(f"{column} IN ({', '.join(['%s'] * len(statuses))})")
@@ -3862,13 +3864,6 @@ def _generation_failure_reasons(
     analysis_reason = (
         "CAST(task.upstream_diagnostic_json ->> 'reason' AS text)" if conn.is_postgres else "NULL"
     )
-    semantic_requested_sql = """
-        EXISTS (
-            SELECT 1 FROM audit_logs quality_audit
-            WHERE quality_audit.action = 'source_frame.semantic_quality_started'
-              AND quality_audit.entity_id = task.id
-        )
-    """
     # 每条任务先解析最新失败调用，再按实际原因分组；不能用一个样本代表整组。
     failure_call_join = (
         """
@@ -3895,9 +3890,7 @@ def _generation_failure_reasons(
             SELECT 'VIDEO' AS record_type, task.error_code AS error_code,
                    CAST(NULL AS text) AS failure_phase, CAST(NULL AS text) AS reason,
                    CAST(NULL AS boolean) AS retryable, task.id AS sample_id
-            FROM generation_tasks AS task
-            JOIN generation_batches AS batch ON batch.id = task.batch_id
-            JOIN users ON users.id = batch.created_by_user_id
+            FROM {_RECORD_SOURCES["video"]}
             {where["video"]}
             UNION ALL
             -- 口播表没有 error_code 列（只有原始 error_message）：管理端展示码
@@ -3911,56 +3904,48 @@ def _generation_failure_reasons(
                    END,
                    CAST(NULL AS text), CAST(NULL AS text),
                    CAST(NULL AS boolean), task.id
-            FROM oral_tasks AS task
-            JOIN users ON users.id = task.owner_user_id
+            FROM {_RECORD_SOURCES["oral"]}
             {where["oral"]}
             UNION ALL
             SELECT 'ORAL_AVATAR','ORAL_AVATAR_FAILED',CAST(NULL AS text),task.error_message,
                    CAST(NULL AS boolean),task.id
-            FROM {_clone_record_source("oral_avatars")} AS task
-            JOIN users ON users.id=task.owner_user_id {where["avatar"]}
+            FROM {_RECORD_SOURCES["avatar"]} {where["avatar"]}
             UNION ALL
             SELECT 'ORAL_VOICE','ORAL_VOICE_FAILED',CAST(NULL AS text),task.error_message,
                    CAST(NULL AS boolean),task.id
-            FROM {_clone_record_source("oral_voices")} AS task
-            JOIN users ON users.id=task.owner_user_id {where["voice"]}
+            FROM {_RECORD_SOURCES["voice"]} {where["voice"]}
             UNION ALL
             SELECT 'FIRST_FRAME_IMAGE', task.error_code,
                    CAST(NULL AS text), CAST(NULL AS text),
                    CAST(NULL AS boolean), task.id
-            FROM first_frame_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["first"]}
             {where["first"]}
             UNION ALL
             SELECT 'CHARACTER_SHEET_IMAGE', task.error_code,
                    CAST(NULL AS text), CAST(NULL AS text),
                    CAST(NULL AS boolean), task.id
-            FROM character_sheet_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["sheet"]}
             {where["sheet"]}
             UNION ALL
             SELECT 'CHARACTER_VIEW_IMAGE', task.error_code,
                    CAST(NULL AS text), CAST(NULL AS text),
                    CAST(NULL AS boolean), task.id
-            FROM character_generation_tasks AS task
-            JOIN users ON users.id = task.created_by
+            FROM {_RECORD_SOURCES["view"]}
             {where["view"]}
             UNION ALL
-            SELECT CASE WHEN {semantic_requested_sql}
+            SELECT CASE WHEN {_SEMANTIC_REQUESTED_SQL}
                         THEN 'SOURCE_FRAME_AI_SCORE' ELSE 'SOURCE_FRAME_PROCESS' END,
                    task.error_code,
                    CAST(NULL AS text), CAST(NULL AS text),
                    CAST(NULL AS boolean), task.id
-            FROM source_frame_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["source"]}
             {where["source"]}
             UNION ALL
             -- retryable 在拆解表是 integer（0/1），其余分支是 boolean：UNION 要求
             -- 类型一致，用布尔表达式归一（PG 出 boolean，SQLite 出 0/1，均可）。
             SELECT 'ANALYSIS', task.error_code, task.failure_phase,
                    {analysis_reason}, (task.retryable = 1), task.id
-            FROM analysis_tasks AS task
-            JOIN users ON users.id = task.created_by_user_id
+            FROM {_RECORD_SOURCES["analysis"]}
             {where["analysis"]}
         ), resolved AS (
             SELECT failure_rows.*,
