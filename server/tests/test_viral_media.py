@@ -1160,3 +1160,168 @@ def test_update_viral_duration_only_fills_missing_duration() -> None:
     assert "COALESCE(duration_ms, 0) <= 0" in executed[0][0]
     assert executed[0][1] == (14_200, "wechat_channels", "v1")
     assert commits == [True]
+
+
+def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
+    import struct
+
+    return struct.pack(">I4s", 8 + len(payload), box_type) + payload
+
+
+def _make_mvhd(timescale: int, duration: int, *, version: int = 0) -> bytes:
+    import struct
+
+    if version == 0:
+        # version(1) + flags(3) + ctime(4) + mtime(4) + timescale(4) + duration(4)
+        payload = struct.pack(">B3sIIII", 0, b"\x00\x00\x00", 0, 0, timescale, duration)
+    else:
+        # version(1) + flags(3) + ctime(8) + mtime(8) + timescale(4) + duration(8)
+        payload = struct.pack(">B3sQQIQ", 1, b"\x00\x00\x00", 0, 0, timescale, duration)
+    return _mp4_box(b"mvhd", payload)
+
+
+def _make_range_connection(data: bytes):
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    class RangeResponse:
+        def __init__(self, status: int, body: bytes, content_range: str | None) -> None:
+            self.status = status
+            self._body = body
+            self._pos = 0
+            self.headers = {} if content_range is None else {"Content-Range": content_range}
+
+        def read(self, size: int = -1) -> bytes:
+            if size < 0:
+                chunk = self._body[self._pos :]
+                self._pos = len(self._body)
+                return chunk
+            chunk = self._body[self._pos : self._pos + size]
+            self._pos += len(chunk)
+            return chunk
+
+    class RangeConnection:
+        def __init__(self) -> None:
+            self._resp: RangeResponse | None = None
+
+        def request(self, method: str, target: str, headers: dict[str, str]) -> None:
+            requests.append((method, target, dict(headers)))
+            rng = headers.get("Range", "")
+            assert rng.startswith("bytes=")
+            start_s, end_s = rng[6:].split("-", 1)
+            start, end = int(start_s), min(int(end_s), len(data) - 1)
+            chunk = data[start : end + 1]
+            self._resp = RangeResponse(206, chunk, f"bytes {start}-{end}/{len(data)}")
+
+        def getresponse(self) -> RangeResponse:
+            assert self._resp is not None
+            return self._resp
+
+        def close(self) -> None:
+            pass
+
+    def factory(*args: object) -> Any:
+        return RangeConnection()
+
+    return factory, requests
+
+
+def test_probe_remote_video_duration_faststart_and_referer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+    moov = _mp4_box(b"moov", _make_mvhd(1000, 18_420, version=0))
+    mp4 = ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64)
+    factory, requests = _make_range_connection(mp4)
+    duration = viral_media.probe_remote_video_duration_ms(
+        "https://finder.example/video.mp4?token=abc",
+        extra_headers={"Referer": "https://channels.weixin.qq.com/"},
+        connection_factory=factory,
+    )
+    assert duration == 18_420
+    assert len(requests) == 1
+    assert requests[0][2]["Referer"] == "https://channels.weixin.qq.com/"
+    assert requests[0][2]["Range"].startswith("bytes=0-")
+
+
+def test_probe_remote_video_duration_handles_mvhd_v1_and_split_moov(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+    # 在 mvhd 前放一个较大的 free box，迫使 moov 跨越首包 Range 触发补读。
+    moov = _mp4_box(b"moov", _mp4_box(b"free", b"\x00" * 300) + _make_mvhd(600, 12_000, version=1))
+    mp4 = ftyp + moov + _mp4_box(b"mdat", b"\x00" * 64)
+    factory, requests = _make_range_connection(mp4)
+    duration = viral_media.probe_remote_video_duration_ms(
+        "https://finder.example/long-moov.mp4",
+        initial_bytes=64,
+        max_bytes=4096,
+        connection_factory=factory,
+    )
+    assert duration == 20_000
+    assert len(requests) == 2
+
+
+def test_probe_remote_video_duration_handles_tail_moov(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    ftyp = _mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom")
+    mdat = _mp4_box(b"mdat", b"\x00" * 1024)
+    moov = _mp4_box(b"moov", _make_mvhd(1000, 9_500, version=0))
+    mp4 = ftyp + mdat + moov
+    factory, requests = _make_range_connection(mp4)
+    duration = viral_media.probe_remote_video_duration_ms(
+        "https://finder.example/tail-moov.mp4",
+        initial_bytes=128,
+        max_bytes=4096,
+        connection_factory=factory,
+    )
+    assert duration == 9_500
+    assert len(requests) == 2
+
+
+def test_probe_remote_video_duration_blocks_private_host_and_bad_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("127.0.0.1", 443))],
+    )
+
+    def forbidden(*args: object) -> Any:
+        raise AssertionError("private target must not open a connection")
+
+    assert (
+        viral_media.probe_remote_video_duration_ms(
+            "https://internal.example/v.mp4", connection_factory=forbidden
+        )
+        is None
+    )
+
+    monkeypatch.setattr(
+        viral_media.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(2, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    factory, _ = _make_range_connection(b"<html>error</html>")
+    assert (
+        viral_media.probe_remote_video_duration_ms(
+            "https://finder.example/not-mp4", connection_factory=factory
+        )
+        is None
+    )

@@ -190,9 +190,20 @@ server {
         return 301 /admin/;
     }
 
+    location = /admin/index.html {
+        alias /opt/video-replica/app/client/dist-admin/index.html;
+        add_header Cache-Control "no-cache" always;
+    }
+
+    location ^~ /admin/assets/ {
+        alias /opt/video-replica/app/client/dist-admin/assets/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
     location ^~ /admin/ {
         alias /opt/video-replica/app/client/dist-admin/;
         try_files $uri $uri/ /admin/index.html;
+        add_header Cache-Control "no-cache" always;
     }
 
     # Desktop self-update channel (same-origin static hosting): stable.json is
@@ -217,8 +228,17 @@ server {
 
     # The customer workspace is a browser-route SPA, so auth cookies never
     # cross an origin boundary.
+    location = /index.html {
+        add_header Cache-Control "no-cache" always;
+    }
+
+    location ^~ /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
     location / {
         try_files $uri $uri/ /index.html;
+        add_header Cache-Control "no-cache" always;
     }
 }
 
