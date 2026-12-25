@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn, cast
@@ -266,7 +267,7 @@ def _resolved_video(resolved: ResolvedViralLink) -> ViralVideo:
 
 def preflight_resolved_media(
     resolved: ResolvedViralLink, *, purpose: str, storage: StorageAdapter
-) -> None:
+) -> int | None:
     # 链接解析已带时长时，先拦截超过 30 秒上限的参考视频，避免无谓下载与后续静默失败；
     # 提取文案（copy）以原视频音轨转写，不受复刻的 30 秒上限约束。
     if purpose != "copy" and resolved.duration_ms > _MAX_LINK_DURATION_MS:
@@ -281,9 +282,11 @@ def preflight_resolved_media(
     # 不再为抽口播强制下载整条视频；复刻仍以完整视频为准。解析未带音频地址时管线
     # 自动回落到视频下载（见 viral_media._resolve_kind）。
     prefer = "audio" if purpose == "copy" else "video"
+    probed_duration_ms: int | None = None
 
     def validate(content: Path, kind: str, content_type: str | None) -> None:
-        validate_resolved_media_content(
+        nonlocal probed_duration_ms
+        probed_duration_ms = validate_resolved_media_content(
             content,
             kind=kind,
             content_type=content_type,
@@ -331,6 +334,7 @@ def preflight_resolved_media(
             "云端素材准备暂未完成，请稍后重试。",
             retryable=True,
         ) from exc
+    return probed_duration_ms
 
 
 def validate_resolved_media_content(
@@ -340,7 +344,7 @@ def validate_resolved_media_content(
     content_type: str | None,
     probe: VideoProbe,
     purpose: str,
-) -> None:
+) -> int:
     source_path = content if isinstance(content, Path) else None
     if source_path is not None:
         with source_path.open("rb") as source:
@@ -406,6 +410,7 @@ def validate_resolved_media_content(
             "无法复刻；请截取 30 秒以内片段后重试。",
             retryable=False,
         )
+    return round(metadata.duration_seconds * 1000)
 
 
 @router.post(
@@ -486,7 +491,18 @@ def resolve_viral_link(
             if media_actor.id != actor.id:
                 raise HTTPException(status_code=401, detail={"code": "SESSION_REPLACED"})
             storage = get_media_storage(conn)
-        preflight_resolved_media(resolved, purpose=request.purpose, storage=storage)
+        probed_duration_ms = preflight_resolved_media(
+            resolved, purpose=request.purpose, storage=storage
+        )
+        # 视频号等预览接口不返回时长，用预检阶段 ffprobe 实测值回填，
+        # 避免回执与共享行长期停在 0 并误触复刻 4–30s 校验拦截。
+        if (
+            isinstance(probed_duration_ms, int)
+            and not isinstance(probed_duration_ms, bool)
+            and probed_duration_ms > 0
+            and resolved.duration_ms <= 0
+        ):
+            resolved = replace(resolved, duration_ms=probed_duration_ms)
     except ViralLinkError as exc:
         if "receipt" in locals():
             with db.write() as (conn, _actor):

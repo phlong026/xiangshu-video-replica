@@ -484,6 +484,20 @@ class CoverEnricher:
         )
 
 
+def _probe_video_duration_ms(path: Path) -> int | None:
+    """用 ffprobe 探测本地视频时长（毫秒）；失败返回 None，不阻塞归档."""
+    from app.media import FFprobeVideoProbe, VideoProbeFailed, VideoProbeUnavailable
+
+    try:
+        metadata = FFprobeVideoProbe().probe_file(path)
+    except (VideoProbeFailed, VideoProbeUnavailable, OSError) as exc:
+        logger.warning("Viral media duration probe failed: %s", type(exc).__name__)
+        return None
+    if metadata.duration_seconds <= 0:
+        return None
+    return round(metadata.duration_seconds * 1000)
+
+
 class ViralMediaPipeline:
     """按平台把爆款视频媒体取回主存储并返回可播放/下载的签名地址."""
 
@@ -501,6 +515,7 @@ class ViralMediaPipeline:
         failed_wait_seconds: float = 0,
         cancellation_check: Callable[[], None] | None = None,
         wechat_link_client: WechatLinkClient | None = None,
+        probe_duration: bool = False,
     ) -> None:
         self._client = client
         self._storage = storage
@@ -513,12 +528,15 @@ class ViralMediaPipeline:
         self._failed_wait_seconds = failed_wait_seconds
         self._cancellation_check = cancellation_check or (lambda: None)
         self._wechat_link_client = wechat_link_client
+        self._probe_duration = probe_duration
         self.detail: WechatVideoDetail | None = None
+        self.duration_ms: int | None = None
 
     def fetch(self, video: ViralVideo, *, prefer: str | None = None) -> ViralMediaResult:
         kind, content_type = self._resolve_kind(video, prefer)
         key = viral_media_key(video.platform, video.video_id, kind)
         self.detail = None
+        self.duration_ms = None
 
         def prepare(destination: str, check: Callable[[], None]) -> StoredObject:
             measurement = ResourceMeasurement(
@@ -588,6 +606,8 @@ class ViralMediaPipeline:
                 )
             if cache_hit:
                 self._validate_cached(stored.key, kind, stored.content_type)
+                if self._probe_duration and kind == "video" and video.duration_ms <= 0:
+                    self.duration_ms = self._probe_cached_duration(stored.key)
             return self._result(stored.key, stored, kind, stored.content_type, cache_hit=cache_hit)
         # Isolated pipeline callers retain bounded local locking; every customer
         # entry point explicitly uses shared PostgreSQL preparation above.
@@ -595,6 +615,8 @@ class ViralMediaPipeline:
             existing = self._storage.head_object(key)
             if existing is not None:
                 self._validate_cached(key, kind, existing.content_type)
+                if self._probe_duration and kind == "video" and video.duration_ms <= 0:
+                    self.duration_ms = self._probe_cached_duration(key)
                 return self._result(key, existing, kind, content_type, cache_hit=True)
             stored = prepare(key, lambda: None)
             return self._result(key, stored, kind, content_type, cache_hit=False)
@@ -611,6 +633,17 @@ class ViralMediaPipeline:
                 for chunk in chunks:
                     output.write(chunk)
             self._validator(path, kind, content_type)
+
+    def _probe_cached_duration(self, key: str) -> int | None:
+        with tempfile.TemporaryDirectory(prefix="viral-media-probe-") as directory:
+            path = Path(directory) / "source.mp4"
+            with (
+                _closing_chunks(self._storage.iter_object(key)) as chunks,
+                path.open("wb") as output,
+            ):
+                for chunk in chunks:
+                    output.write(chunk)
+            return _probe_video_duration_ms(path)
 
     def _download_to_storage(
         self, video: ViralVideo, kind: str, key: str, content_type: str, check: Callable[[], None]
@@ -668,6 +701,8 @@ class ViralMediaPipeline:
                 content_type = "audio/mp4"
             if self._validator is not None:
                 self._validator(path, kind, self._fetcher.last_content_type)
+            if self._probe_duration and kind == "video" and video.duration_ms <= 0:
+                self.duration_ms = _probe_video_duration_ms(path)
             check()
             upload = ResourceMeasurement(
                 enabled=self._shared,

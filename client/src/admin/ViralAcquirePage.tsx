@@ -37,6 +37,7 @@ const PLATFORM_LABELS: Record<CollectedViralVideo["platform"], string> = {
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 
 function formatDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return "—";
   const totalSeconds = Math.max(0, Math.round(durationMs / 1000));
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
@@ -156,9 +157,11 @@ function AcquireVideoCard({
         <span className="viral-card-platform">
           {PLATFORM_LABELS[video.platform] ?? video.platform}
         </span>
-        <span className="viral-card-duration">
-          {formatDuration(video.duration_ms)}
-        </span>
+        {video.duration_ms > 0 ? (
+          <span className="viral-card-duration">
+            {formatDuration(video.duration_ms)}
+          </span>
+        ) : null}
         <span className={`viral-card-cache is-${status.tone}`}>
           {status.label}
         </span>
@@ -1011,7 +1014,10 @@ export function ViralAcquirePage({ readOnly }: { readOnly: boolean }) {
                   <div className="viral-acquire-facts">
                     {PLATFORM_LABELS[linkResolve.platform] ??
                       linkResolve.platform}{" "}
-                    · {formatDuration(linkResolve.durationMs)}
+                    ·{" "}
+                    {linkResolve.durationMs > 0
+                      ? formatDuration(linkResolve.durationMs)
+                      : "时长待转存后识别"}
                   </div>
                   <div className="viral-acquire-facts-sub">
                     解析结果已按上游返回预填；统计缺失时可手动补填后入库.

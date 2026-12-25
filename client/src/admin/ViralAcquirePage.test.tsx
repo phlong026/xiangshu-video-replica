@@ -500,3 +500,68 @@ it("只读视图：采集与上传入口禁用，卡片不提供下架", async (
     true,
   );
 });
+
+it("时长未知（0）时：不显示 00:00，弹窗提示待转存后识别，详情显示 —", async () => {
+  installFetch({
+    list: () => ({
+      items: [
+        row({
+          platform: "wechat_channels",
+          video_id: "sph-zero-dur",
+          title: "无时长视频号作品",
+          duration_ms: 0,
+        }),
+      ],
+      total: 1,
+      categories: [],
+    }),
+    write: (url) => {
+      if (!url.includes("link-resolve")) return undefined;
+      return {
+        body: {
+          platform: "wechat_channels",
+          videoId: "sph-resolve-zero",
+          title: "视频号预检作品",
+          author: "视频号作者",
+          authorAvatar: null,
+          verified: false,
+          coverUrl: null,
+          durationMs: 0,
+          likes: null,
+          comments: null,
+          shares: null,
+          collects: null,
+          publishedAt: null,
+          tags: [],
+        },
+      };
+    },
+  });
+  render(<ViralAcquirePage readOnly={false} />);
+  await waitFor(() =>
+    expect(screen.getByText("无时长视频号作品")).toBeTruthy(),
+  );
+  expect(screen.queryByText("00:00")).toBeNull();
+  expect(document.querySelector(".viral-card-duration")).toBeNull();
+
+  // 详情弹窗：时长未知显示 —，而不是 00:00。
+  fireEvent.click(screen.getByRole("button", { name: "详情" }));
+  const detailDialog = await screen.findByRole("dialog", { name: "视频详情" });
+  expect(within(detailDialog).queryByText("00:00")).toBeNull();
+  const durationRow = within(detailDialog)
+    .getByText("时长 / 发布时间")
+    .closest("tr");
+  expect(durationRow?.textContent).toContain("—");
+  fireEvent.click(within(detailDialog).getByRole("button", { name: "关闭" }));
+
+  // 链接采集确认弹窗：预检返回 durationMs=0 时提示待转存后识别。
+  fireEvent.change(screen.getByLabelText("视频链接"), {
+    target: { value: "https://weixin.qq.com/sph/AbCdEf123" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "采集入库" }));
+  const linkDialog = await screen.findByRole("dialog", {
+    name: "链接采集 · 确认信息",
+  });
+  expect(within(linkDialog).queryByText("00:00")).toBeNull();
+  expect(within(linkDialog).getByText(/时长待转存后识别/)).toBeTruthy();
+});

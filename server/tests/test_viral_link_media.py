@@ -888,3 +888,71 @@ def test_link_preflight_allows_long_video_for_copy() -> None:
         probe=Probe(),
         purpose="copy",
     )
+
+
+def test_preflight_returns_probed_duration_ms_for_missing_upstream_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """视频号等预览接口不带时长时，预检应返回 ffprobe 实测毫秒时长供调用方回填。"""
+
+    class Probe:
+        def probe(self, content: bytes, *, filename: str) -> VideoMetadata:
+            return VideoMetadata(duration_seconds=16.42)
+
+        def probe_file(self, source: Any) -> VideoMetadata:
+            return VideoMetadata(duration_seconds=16.42)
+
+    assert (
+        validate_resolved_media_content(
+            b"\x00\x00\x00\x18ftypisom",
+            kind="video",
+            content_type="video/mp4",
+            probe=Probe(),
+            purpose="replica",
+        )
+        == 16_420
+    )
+
+    class Pipeline:
+        def __init__(self, *, validator: Any = None, **kwargs: Any) -> None:
+            self._validator = validator
+
+        def fetch(self, video: Any, *, prefer: str | None = None) -> ViralMediaResult:
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "source.mp4"
+                path.write_bytes(b"\x00\x00\x00\x18ftypisom")
+                self._validator(path, "video", "video/mp4")
+            return ViralMediaResult(
+                kind="video",
+                storage_uri="cos://media/video.mp4",
+                url="https://media.example/video.mp4",
+                size=12,
+                content_type="video/mp4",
+                cache_hit=False,
+                sha256="hash",
+            )
+
+    monkeypatch.setattr(viral_import_routes, "ViralMediaPipeline", Pipeline)
+    monkeypatch.setattr(viral_import_routes, "FFprobeVideoProbe", Probe)
+    resolved = ResolvedViralLink(
+        platform="wechat_channels",
+        video_id="export-123",
+        title="wechat video without duration",
+        author="",
+        cover_url=None,
+        video_url="https://finder.example/video.mp4",
+        audio_url=None,
+        duration_ms=0,
+        source_description="",
+    )
+    assert (
+        viral_import_routes.preflight_resolved_media(
+            resolved,
+            purpose="replica",
+            storage=None,  # type: ignore[arg-type]
+        )
+        == 16_420
+    )

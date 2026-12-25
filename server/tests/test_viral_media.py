@@ -58,6 +58,14 @@ class FakeViralStorage:
         self.objects[key] = (content, content_type)
         return _Stored(key, len(content), content_type)
 
+    def iter_object(
+        self, key: str, *, start: int = 0, end: int | None = None, chunk_size: int = 1024 * 1024
+    ) -> Any:
+        content, _ = self.objects[key]
+        data = content[start:] if end is None else content[start : end + 1]
+        for offset in range(0, len(data), chunk_size):
+            yield data[offset : offset + chunk_size]
+
     def create_download_intent(self, key: str, *, expires_in, can_read) -> Any:
         assert can_read is True
         return _Intent(url=f"https://storage.test/{key}")
@@ -1008,3 +1016,147 @@ def test_peer_lookup_failure_closes_the_socket() -> None:
     with pytest.raises(OSError):
         viral_media._verify_peer(Socket(), "93.184.216.34")
     assert closed == [True]
+
+
+def test_pipeline_probes_duration_on_download_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from app.media import VideoMetadata
+
+    video = replace(
+        _video("wechat_channels", "sph-dur-1"),
+        duration_ms=0,
+        play_url="https://finder.example/video.mp4",
+        native={"share_url": "https://weixin.qq.com/sph/AbCdEf"},
+    )
+    probed: list[bool] = []
+
+    class FakeProbe:
+        def probe_file(self, source: Any) -> VideoMetadata:
+            probed.append(True)
+            return VideoMetadata(duration_seconds=12.345)
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", FakeProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    pipeline.fetch(video, prefer="video")
+    assert probed == [True]
+    assert pipeline.duration_ms == 12_345
+
+
+def test_pipeline_probes_cached_duration_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from app.media import VideoMetadata
+
+    video = replace(
+        _video("wechat_channels", "sph-dur-cached"),
+        duration_ms=0,
+        play_url="https://finder.example/video.mp4",
+        native={"share_url": "https://weixin.qq.com/sph/AbCdEf"},
+    )
+    probed: list[bool] = []
+
+    class FakeProbe:
+        def probe_file(self, source: Any) -> VideoMetadata:
+            probed.append(True)
+            return VideoMetadata(duration_seconds=18.5)
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", FakeProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    pipeline.fetch(video, prefer="video")
+    probed.clear()
+    # 缓存命中且仍缺时长时，补探已归档对象以便「补转存」回填。
+    result = pipeline.fetch(video, prefer="video")
+    assert result.cache_hit is True
+    assert probed == [True]
+    assert pipeline.duration_ms == 18_500
+
+
+def test_pipeline_skips_duration_probe_when_already_known(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    video = replace(
+        _video("douyin", "known-dur"),
+        duration_ms=15_000,
+    )
+
+    class FailIfCalledProbe:
+        def probe_file(self, source: Any) -> Any:
+            raise AssertionError("duration already known; ffprobe must not run")
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", FailIfCalledProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    pipeline.fetch(video, prefer="video")
+    assert pipeline.duration_ms is None
+
+
+def test_pipeline_duration_probe_failure_does_not_fail_archive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from app.media import VideoProbeFailed
+
+    video = replace(
+        _video("wechat_channels", "sph-dur-fail"),
+        duration_ms=0,
+        play_url="https://finder.example/video.mp4",
+        native={"share_url": "https://weixin.qq.com/sph/AbCdEf"},
+    )
+
+    class BrokenProbe:
+        def probe_file(self, source: Any) -> Any:
+            raise VideoProbeFailed("ffprobe failed")
+
+    monkeypatch.setattr("app.media.FFprobeVideoProbe", BrokenProbe)
+    storage = FakeViralStorage()
+    fetcher = FakeFetcher({video.play_url: b"\x00\x00\x00\x18ftypisom"})
+    pipeline = ViralMediaPipeline(
+        client=None, storage=storage, fetcher=fetcher, probe_duration=True
+    )
+    result = pipeline.fetch(video, prefer="video")
+    assert result.size > 0
+    assert pipeline.duration_ms is None
+
+
+def test_update_viral_duration_only_fills_missing_duration() -> None:
+    from app.viral_store import update_viral_duration
+
+    executed: list[tuple[str, tuple[object, ...]]] = []
+    commits: list[bool] = []
+
+    class FakeConn:
+        def execute(self, sql: str, params: tuple[object, ...]) -> None:
+            executed.append((sql, params))
+
+        def commit(self) -> None:
+            commits.append(True)
+
+    conn = FakeConn()
+    update_viral_duration(conn, platform="wechat_channels", video_id="v1", duration_ms=0)  # type: ignore[arg-type]
+    assert executed == []
+    assert commits == []
+
+    update_viral_duration(conn, platform="wechat_channels", video_id="v1", duration_ms=14_200)  # type: ignore[arg-type]
+    assert len(executed) == 1
+    assert "COALESCE(duration_ms, 0) <= 0" in executed[0][0]
+    assert executed[0][1] == (14_200, "wechat_channels", "v1")
+    assert commits == [True]
