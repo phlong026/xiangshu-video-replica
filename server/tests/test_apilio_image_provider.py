@@ -519,17 +519,120 @@ def test_first_frame_quality_timeout_delivers_paid_checkpoint_without_regenerati
 
 
 def test_first_frame_quality_has_separate_single_attempt_budget():
+    """首帧质检单独计预算：只调一次，不叠加重试。
+
+    超时按生产实测的视觉调用时长留余量：2026-12 近两周 36 次成功调用平均
+    47 秒、最长 56 秒，旧的 60 秒已经贴边，同期出现 2 次整 60 秒超时。"""
     from app.first_frames import (
+        FIRST_FRAME_QUALITY_TIMEOUT_SECONDS,
         ApilioFirstFrameQualityInspector,
         bounded_first_frame_quality_inspector,
     )
 
     original = ApilioFirstFrameQualityInspector(api_key="test-key")
     bounded = bounded_first_frame_quality_inspector(original)
-    assert bounded.transport.timeout_seconds == 60
+    assert bounded.transport.timeout_seconds == FIRST_FRAME_QUALITY_TIMEOUT_SECONDS
+    assert FIRST_FRAME_QUALITY_TIMEOUT_SECONDS == 120.0
     assert bounded.max_attempts == 1
     assert original.transport.timeout_seconds == 240
     assert original.max_attempts == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "gateway_503",
+        "timeout",
+        "invalid_envelope",
+        "missing_choices",
+        "content_not_json",
+        "schema_invalid",
+    ],
+)
+def test_quality_request_failures_are_marked_unavailable(failure):
+    """质检请求没做成要带「可重试」标记，任务层据此退避重试。
+
+    2026-12-21 至 12-24 流水线上 3 条首帧任务因质检 503/401/超时被判成
+    「出图结果未知」停进人工核对台，而图早已生成——请求级的临时故障不能
+    和输入不合法混成同一种失败。"""
+    import json as json_module
+
+    from app.first_frames import (
+        ApilioFirstFrameQualityInspector,
+        FirstFrameQualityInspectorFailed,
+        FirstFrameQualityUnavailable,
+        GeneratedImage,
+        RetryableImageProviderFailed,
+    )
+
+    class Transport:
+        def __init__(self, response_body: bytes = b"", error: Exception | None = None) -> None:
+            self.response_body = response_body
+            self.error = error
+
+        def post(self, url, *, headers, body):
+            if self.error is not None:
+                raise self.error
+            return self.response_body, {"content-type": "application/json"}
+
+    def envelope(content: str) -> bytes:
+        return json_module.dumps({"choices": [{"message": {"content": content}}]}).encode()
+
+    transport = {
+        "gateway_503": Transport(error=RetryableImageProviderFailed("Apilio returned HTTP 503")),
+        "timeout": Transport(error=RetryableImageProviderFailed("Apilio image request failed")),
+        "invalid_envelope": Transport(b"<html>503 Service Unavailable</html>"),
+        "missing_choices": Transport(
+            b'{"error":{"message":"Local worker capacity is temporarily exhausted"}}'
+        ),
+        "content_not_json": Transport(envelope('```json\n{"person_count": 1}\n```')),
+        "schema_invalid": Transport(envelope('{"person_count": 1}')),
+    }[failure]
+    inspector = ApilioFirstFrameQualityInspector(
+        api_key="test-key", model="gemini-3.8-flash", transport=transport, max_attempts=1
+    )
+
+    with pytest.raises(FirstFrameQualityUnavailable):
+        inspector.inspect_candidate(
+            source_image=image(b"source", "image/jpeg", "source.jpg"),
+            character_reference_images=[],
+            candidate=GeneratedImage(content=b"candidate", content_type="image/png"),
+            expected_outfit="workwear",
+            expected_person_count=1,
+            expected_subject="主讲人物",
+        )
+
+    # 仍是质检失败的一种：既有的 except 分支不需要改。
+    assert issubclass(FirstFrameQualityUnavailable, FirstFrameQualityInspectorFailed)
+
+
+def test_quality_input_rejection_is_not_marked_unavailable(monkeypatch):
+    """输入本身不合法（比如超过请求体积上限）重试多少次都一样，不能带可重试标记。"""
+    from app import first_frames
+    from app.first_frames import (
+        ApilioFirstFrameQualityInspector,
+        FirstFrameQualityInspectorFailed,
+        FirstFrameQualityUnavailable,
+        GeneratedImage,
+    )
+
+    monkeypatch.setattr(first_frames, "MAX_QUALITY_REQUEST_IMAGE_BYTES", 3)
+    transport = FakeApilioTransport(response_body=b"{}")
+    inspector = ApilioFirstFrameQualityInspector(
+        api_key="test-key", model="gemini-3.8-flash", transport=transport
+    )
+
+    with pytest.raises(FirstFrameQualityInspectorFailed) as exc_info:
+        inspector.inspect_candidate(
+            source_image=image(b"source", "image/jpeg", "source.jpg"),
+            character_reference_images=[],
+            candidate=GeneratedImage(content=b"candidate", content_type="image/png"),
+            expected_outfit="workwear",
+            expected_person_count=1,
+            expected_subject="主讲人物",
+        )
+
+    assert not isinstance(exc_info.value, FirstFrameQualityUnavailable)
 
 
 def test_quality_chat_json_coerces_string_notes_into_lists():
