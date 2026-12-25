@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from fastapi import HTTPException
-
 CustomerAttention = Literal["", "low_balance", "recent_failure", "inactive"]
 
 
@@ -51,8 +49,12 @@ for _table, _label in [("oral_avatars", "数字人克隆"), ("oral_voices", "音
         f"FROM {_table}"
     )
 
-CUSTOMER_FACTS_CTE = "WITH customer_task_facts AS (" + " UNION ALL ".join(_FACT_BRANCHES) + "), "
-CUSTOMER_FACTS_CTE += f"""
+
+def _customer_facts_cte(*, single: bool) -> str:
+    # 单客户允许 PG 将用户条件下推到各任务表。全量统计则复用一次任务扫描。
+    mode = "NOT MATERIALIZED " if single else ""
+    return f"""
+WITH customer_task_facts AS {mode}({" UNION ALL ".join(_FACT_BRANCHES)}),
 customer_activity_facts AS (
  SELECT user_id, {utc_text_timestamp("created_at")} AS created_at
  FROM wallet_transactions
@@ -61,6 +63,10 @@ customer_activity_facts AS (
  WHERE event IN ('LOGIN','HEARTBEAT')
 )
 """
+
+
+CUSTOMER_FACTS_CTE = _customer_facts_cte(single=False)
+SINGLE_CUSTOMER_FACTS_CTE = _customer_facts_cte(single=True)
 CUSTOMER_METRICS_JOINS = """
  LEFT JOIN (
    SELECT user_id, COUNT(*) AS total_30d,
@@ -76,23 +82,15 @@ CUSTOMER_METRICS_JOINS = """
    WHERE created_at <= now() GROUP BY user_id
  ) activity ON activity.user_id=u.id
 """
-INACTIVE_SQL = (
-    f"COALESCE(activity.last_at, {utc_text_timestamp('u.created_at')}) < now()-interval '30 days'"
-)
-
-
-def append_attention_filter(
-    clauses: list[str], params: list[object], attention: CustomerAttention, threshold: int | None
-) -> None:
-    if attention == "low_balance":
-        if threshold is None:
-            raise HTTPException(400, detail={"code": "BALANCE_THRESHOLD_REQUIRED"})
-        clauses.append("COALESCE(w.available_credits, 0) < %s")
-        params.append(threshold)
-    elif attention == "recent_failure":
-        clauses.append("COALESCE(recent.failed_7d,0)>0")
-    elif attention == "inactive":
-        clauses.append(INACTIVE_SQL)
+# 清单、全量卡片与导出共用同一组关注条件。只有余额条件需要传阈值。
+ATTENTION_SQL = {
+    "low_balance": "COALESCE(w.available_credits,0)<%s",
+    "recent_failure": "COALESCE(recent.failed_7d,0)>0",
+    "inactive": (
+        f"COALESCE(activity.last_at, {utc_text_timestamp('u.created_at')}) "
+        "< now()-interval '30 days'"
+    ),
+}
 
 
 # 「未分配」负责人的哨兵值：筛选「谁都没在跟」的客户是批量分配负责人的入口。
@@ -104,8 +102,7 @@ def append_annotation_filters(
 ) -> None:
     """按标签 / 负责人筛选客户（整改 T30）。
 
-    用 EXISTS 子查询而不是 JOIN：列表、总数、待办汇总三条查询共用同一组 clauses，
-    其中后两条并不 JOIN 标注表，子查询在三处都成立。
+    导出不连接标注表，EXISTS 条件可与列表共用。
     """
     tag = tag.strip()
     if tag:

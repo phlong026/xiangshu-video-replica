@@ -75,12 +75,12 @@ from app.admin_auth_routes import (
 )
 from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
 from app.admin_customer_metrics import (
+    ATTENTION_SQL,
     CUSTOMER_FACTS_CTE,
     CUSTOMER_METRICS_JOINS,
-    INACTIVE_SQL,
+    SINGLE_CUSTOMER_FACTS_CTE,
     CustomerAttention,
     append_annotation_filters,
-    append_attention_filter,
     utc_text_timestamp,
 )
 from app.admin_dates import append_admin_date_filters
@@ -1508,7 +1508,7 @@ def resume_customer(
 _CUSTOMER_SORTS = {
     "activated": "aca.activated_at DESC, aca.id DESC",
     "recharge": ("COALESCE(recharge.total_fen, 0) DESC, aca.activated_at DESC, aca.id DESC"),
-    "month_consumed": ("COALESCE(month_spend.credits, 0) DESC, aca.activated_at DESC, aca.id DESC"),
+    "month_consumed": ("COALESCE(spend.month_credits, 0) DESC, aca.activated_at DESC, aca.id DESC"),
     "last_active": (
         f"COALESCE(activity.last_at, {utc_text_timestamp('aca.activated_at')}) "
         "DESC, aca.activated_at DESC, aca.id DESC"
@@ -1519,6 +1519,76 @@ _CUSTOMER_SORTS = {
 _CUSTOMER_STATUS_SQL = (
     "CASE WHEN u.is_active=0 THEN 'SUSPENDED' ELSE COALESCE(ac.status,'ACTIVE') END"
 )
+
+
+# 累计和当月扣费按同一批结算流水计算，月首以北京时间为准。
+_CUSTOMER_LIST_JOINS = (
+    CUSTOMER_METRICS_JOINS
+    + f"""
+    LEFT JOIN (
+        SELECT user_id, SUM(amount_fen) AS total_fen
+        FROM recharge_orders ro WHERE status='PAID' AND {CASH_ORDER_ELIGIBLE}
+        GROUP BY user_id
+    ) recharge ON recharge.user_id=u.id
+    LEFT JOIN (
+        SELECT user_id, SUM(-reserved_delta) AS credits_spent,
+               SUM(-reserved_delta) FILTER (
+                   WHERE created_at::timestamp AT TIME ZONE 'UTC' >=
+                       date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
+                       AT TIME ZONE 'Asia/Shanghai'
+               ) AS month_credits
+        FROM wallet_transactions WHERE type='SETTLE' GROUP BY user_id
+    ) spend ON spend.user_id=u.id
+"""
+)
+
+
+def _customer_filters(
+    *,
+    username: str,
+    status: str,
+    created_from: str,
+    created_to: str,
+    balance_min: int | None,
+    balance_max: int | None,
+    tag: str,
+    owner_user_id: str,
+    user_id: str = "",
+) -> tuple[list[str], list[object]]:
+    clauses: list[str] = [
+        "(aca.code_id IS NOT NULL OR (u.role = 'customer' AND "
+        "u.registration_source IN ('self_register', 'activation_code')))"
+    ]
+    params: list[object] = []
+    if user_id.strip():
+        clauses.append("u.id=%s")
+        params.append(user_id.strip())
+    if username.strip():
+        # 按公司名或用户名搜索，通配符按字面量匹配。
+        clauses.append("(u.username ILIKE %s OR u.display_name ILIKE %s)")
+        literal = username.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params.extend([f"%{literal}%"] * 2)
+    if status:
+        clauses.append(f"{_CUSTOMER_STATUS_SQL} = %s")
+        params.append(status)
+    append_admin_date_filters(
+        clauses, params, column="aca.activated_at", created_from=created_from, created_to=created_to
+    )
+    if balance_min is not None:
+        clauses.append("COALESCE(w.available_credits, 0) >= %s")
+        params.append(max(0, balance_min))
+    if balance_max is not None:
+        clauses.append("COALESCE(w.available_credits, 0) <= %s")
+        params.append(max(0, balance_max))
+
+    # 标签 / 负责人属于「当前筛选客户」范围，待办汇总也要遵守（T30）。
+    append_annotation_filters(clauses, params, tag, owner_user_id)
+    return clauses, params
+
+
+def _customer_order(sort: str, direction: str) -> str:
+    order = _CUSTOMER_SORTS[sort]
+    return order.replace(" DESC", " ASC") if direction == "asc" else order
 
 
 @router.get("/customers")
@@ -1558,53 +1628,27 @@ def list_customers(
         limit, offset, max_limit=MAX_CUSTOMER_PAGE_SIZE, min_limit=1
     )
 
-    clauses: list[str] = [
-        "(aca.code_id IS NOT NULL OR (u.role = 'customer' AND "
-        "u.registration_source IN ('self_register', 'activation_code')))"
-    ]
-    params: list[object] = []
-    if user_id.strip():
-        clauses.append("u.id=%s")
-        params.append(user_id.strip())
-    if username.strip():
-        # 同一个输入同时匹配用户名与公司名称：运营的识别诉求是「这家公司是哪个
-        # 账号」，而公司名存在 users.display_name（激活/注册默认写用户名，客户在
-        # 个人中心改成公司名）。只匹配 u.username 会让按公司名搜索必然零结果。
-        clauses.append("(u.username ILIKE %s OR u.display_name ILIKE %s)")
-        # Escape LIKE wildcards so a value containing % or _ is matched
-        # literally (PostgreSQL LIKE treats backslash as the default escape).
-        literal = username.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        params.append(f"%{literal}%")
-        params.append(f"%{literal}%")
-    if status.strip():
-        clauses.append(f"{_CUSTOMER_STATUS_SQL} = %s")
-        params.append(status.strip().upper())
-    append_admin_date_filters(
-        clauses, params, column="aca.activated_at", created_from=created_from, created_to=created_to
+    clauses, params = _customer_filters(
+        username=username,
+        status=status.strip().upper(),
+        created_from=created_from,
+        created_to=created_to,
+        balance_min=balance_min,
+        balance_max=balance_max,
+        tag=tag,
+        owner_user_id=owner_user_id,
+        user_id=user_id,
     )
-    if balance_min is not None:
-        clauses.append("COALESCE(w.available_credits, 0) >= %s")
-        params.append(max(0, balance_min))
-    if balance_max is not None:
-        clauses.append("COALESCE(w.available_credits, 0) <= %s")
-        params.append(max(0, balance_max))
-
-    # 标签 / 负责人属于「当前筛选客户」范围，待办汇总也要遵守（T30）。
-    append_annotation_filters(clauses, params, tag, owner_user_id)
     # 未显式传阈值时取持久化的运营参数（T29），「余额不足」卡片开箱可用。
     low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
-    summary_clauses = list(clauses)
-    summary_params = list(params)
-    append_attention_filter(clauses, params, attention, low_balance_threshold)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    order_sql = _CUSTOMER_SORTS[sort]
-    if direction == "asc":
-        order_sql = order_sql.replace(" DESC", " ASC")
+    page_filter = f"WHERE {attention}" if attention in ATTENTION_SQL else ""
+    flags = ", ".join(f"({sql}) AS {key}" for key, sql in ATTENTION_SQL.items())
+    order_sql = _customer_order(sort, direction)
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             rows = conn.execute(
-                CUSTOMER_FACTS_CTE
-                + "SELECT aca.user_id, u.username, u.display_name, aca.activated_at, "
+                (SINGLE_CUSTOMER_FACTS_CTE if user_id.strip() else CUSTOMER_FACTS_CTE)
+                + ", scoped AS (SELECT aca.user_id, u.username, u.display_name, aca.activated_at, "
                 "COALESCE(ac.id, ''), COALESCE(ac.masked_code, '账号注册'), "
                 f"{_CUSTOMER_STATUS_SQL}, "
                 "COALESCE(w.available_credits, 0), COALESCE(w.reserved_credits, 0), "
@@ -1623,10 +1667,11 @@ def list_customers(
                 # 经营字段（方案 P1 客户管理）：累计充值 / 最近活跃 / 当前权益。
                 "COALESCE(recharge.total_fen, 0), "
                 "activity.last_at, "
-                "COALESCE(month_spend.credits, 0), "
+                "COALESCE(spend.month_credits, 0), "
                 "benefit.discount_rate, u.is_active, ac.status, "
                 "COALESCE(recent.total_30d,0), COALESCE(recent.succeeded_30d,0), "
-                "COALESCE(recent.failed_30d,0), COALESCE(recent.failed_7d,0) "
+                "COALESCE(recent.failed_30d,0), COALESCE(recent.failed_7d,0), "
+                f"{flags}, row_number() OVER (ORDER BY {order_sql}) AS position "
                 + CUSTOMER_ACCOUNT_FROM
                 + "LEFT JOIN (SELECT user_id, COUNT(*) AS slots_used FROM customer_devices "
                 "  WHERE status = 'BOUND' GROUP BY user_id) devices "
@@ -1664,61 +1709,31 @@ def list_customers(
                 " ('SUBMISSION_UNCERTAIN', 'ARCHIVE_FAILED')) AS attention "
                 " FROM oral_tasks GROUP BY owner_user_id) oral_usage "
                 " ON oral_usage.user_id = aca.user_id "
-                "LEFT JOIN ("
-                "  SELECT user_id, COALESCE(SUM(-reserved_delta), 0) AS credits_spent "
-                "  FROM wallet_transactions WHERE type = 'SETTLE' GROUP BY user_id"
-                ") spend ON spend.user_id = aca.user_id "
                 # 客户标注（方案 P2-3）：标签/备注/负责人。空标注不落行，LEFT JOIN
                 # 天然给出零值；负责人是管理员账号，取用户名供列表直接展示。
                 "LEFT JOIN customer_annotations annotation "
                 "  ON annotation.user_id = aca.user_id "
                 "LEFT JOIN users owner ON owner.id = annotation.owner_user_id "
-                # 累计充值：实付订单（线下开通同样落 PAID 订单）。
-                "LEFT JOIN ("
-                "  SELECT user_id, COALESCE(SUM(amount_fen), 0) AS total_fen "
-                f"  FROM recharge_orders ro WHERE status = 'PAID' AND {CASH_ORDER_ELIGIBLE} "
-                "GROUP BY user_id"
-                ") recharge ON recharge.user_id = aca.user_id "
-                + CUSTOMER_METRICS_JOINS
-                # 本月消耗：上海挂钟月首之后的净扣积分。
-                + "LEFT JOIN ("
-                "  SELECT user_id, COALESCE(SUM(-reserved_delta), 0) AS credits "
-                "  FROM wallet_transactions WHERE type = 'SETTLE' "
-                "    AND (created_at::timestamp AT TIME ZONE 'UTC') >= "
-                "        date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai') "
-                "        AT TIME ZONE 'Asia/Shanghai' "
-                "  GROUP BY user_id"
-                ") month_spend ON month_spend.user_id = aca.user_id "
+                + _CUSTOMER_LIST_JOINS
                 # 当前权益：生效中的专项折扣；费率原值返回，折文案在 Python 侧
                 # 换算（0.85 → 8.5 折），SQL 里拼字符串会把进制搞混。
-                "LEFT JOIN ("
+                + "LEFT JOIN ("
                 "  SELECT d.user_id, MIN(d.discount_rate) AS discount_rate "
                 "  FROM customer_discounts d WHERE d.is_active GROUP BY d.user_id"
                 ") benefit ON benefit.user_id = aca.user_id "
-                f"{where} "
-                f"ORDER BY {order_sql} "
-                f"{PAGE_CLAUSE}",
-                (*params, bounded_limit, bounded_offset),
+                f"WHERE {' AND '.join(clauses)}"
+                + f"""
+                ), summary AS (
+                    SELECT count(*), count(*) FILTER (WHERE low_balance),
+                           count(*) FILTER (WHERE recent_failure), count(*) FILTER (WHERE inactive)
+                    FROM scoped
+                )
+                SELECT page.*, summary.* FROM summary LEFT JOIN (
+                    SELECT * FROM scoped {page_filter} ORDER BY position {PAGE_CLAUSE}
+                ) page ON true ORDER BY page.position
+                """,
+                (low_balance_threshold, *params, bounded_limit, bounded_offset),
             ).fetchall()
-            total_row = conn.execute(
-                CUSTOMER_FACTS_CTE
-                + "SELECT COUNT(*) "
-                + CUSTOMER_ACCOUNT_FROM
-                + CUSTOMER_METRICS_JOINS
-                + f"{where}",
-                params,
-            ).fetchone()
-            summary = conn.execute(
-                CUSTOMER_FACTS_CTE + "SELECT "
-                "COUNT(*) FILTER (WHERE %s::integer IS NOT NULL "
-                "AND COALESCE(w.available_credits,0)<%s), "
-                "COUNT(*) FILTER (WHERE COALESCE(recent.failed_7d,0)>0), "
-                f"COUNT(*) FILTER (WHERE {INACTIVE_SQL}) "
-                + CUSTOMER_ACCOUNT_FROM
-                + CUSTOMER_METRICS_JOINS
-                + f"WHERE {' AND '.join(summary_clauses)}",
-                (low_balance_threshold, low_balance_threshold, *summary_params),
-            ).fetchone()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(
             503,
@@ -1764,28 +1779,28 @@ def list_customers(
             "generation_failed_30d": int(row[29]),
             "generation_failed_7d": int(row[30]),
             "success_rate_30d": (100 * int(row[28]) / int(row[27]) if row[27] else None),
-            "low_balance": (
-                int(row[7]) < low_balance_threshold if low_balance_threshold is not None else None
-            ),
+            "low_balance": row[31],
             "current_benefit": (
                 # 0.85 → 「专项 8.5 折」；无生效折扣显示空串，前端落「原价」。
                 f"专项 {Decimal(str(row[24])) * 10:g} 折" if row[24] is not None else ""
             ),
         }
         for row in rows
+        if row[0] is not None
     ]
-    total = int(total_row[0]) if total_row is not None else 0
-    summary = summary or (0, 0, 0)
+    summary = rows[0][-4:]
+    attention_counts = {
+        "low_balance": int(summary[1]),
+        "recent_failure": int(summary[2]),
+        "inactive": int(summary[3]),
+    }
+    total = attention_counts[attention] if attention else int(summary[0])
     return {
         "items": customers,
         "total": total,
         "limit": bounded_limit,
         "offset": bounded_offset,
-        "attention_counts": {
-            "low_balance": int(summary[0]) if low_balance_threshold is not None else None,
-            "recent_failure": int(summary[1]),
-            "inactive": int(summary[2]),
-        },
+        "attention_counts": attention_counts,
         "low_balance_threshold": low_balance_threshold,
         "attention_basis": "当前名称/日期/状态/余额筛选的全量客户；不受分页和所选待办类别影响",
     }
@@ -1922,70 +1937,30 @@ def export_customers_csv(
                     "CONTROL_EXPORT_RATE_LIMITED",
                     "Too many ledger exports; retry after the cooldown.",
                 )
-            clauses: list[str] = [
-                "(aca.code_id IS NOT NULL OR (u.role = 'customer' AND "
-                "u.registration_source IN ('self_register', 'activation_code')))"
-            ]
-            params: list[object] = []
-            if username.strip():
-                # 与列表端点同口径：关键字同时匹配用户名与公司名称，否则
-                # 「按公司名筛出客户再导出」会得到只有表头的空 CSV。
-                literal = (
-                    username.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                )
-                clauses.append("(u.username ILIKE %s OR u.display_name ILIKE %s)")
-                params.append(f"%{literal}%")
-                params.append(f"%{literal}%")
-            # PR #85 review P2: the UI dropdown sends lowercase status values
-            # while the database enum is uppercase — normalize server-side so
-            # every caller (not just this console) matches real rows instead
-            # of exporting a header-only CSV.
             normalized_status = status.strip().upper() if status else ""
-            if normalized_status:
-                clauses.append(f"{_CUSTOMER_STATUS_SQL} = %s")
-                params.append(normalized_status)
-            append_admin_date_filters(
-                clauses,
-                params,
-                column="aca.activated_at",
+            clauses, params = _customer_filters(
+                username=username,
+                status=normalized_status,
                 created_from=created_from,
                 created_to=created_to,
+                balance_min=balance_min,
+                balance_max=balance_max,
+                tag=tag,
+                owner_user_id=owner_user_id,
             )
-            if balance_min is not None:
-                clauses.append("COALESCE(w.available_credits, 0) >= %s")
-                params.append(max(0, balance_min))
-            if balance_max is not None:
-                clauses.append("COALESCE(w.available_credits, 0) <= %s")
-                params.append(max(0, balance_max))
-            append_annotation_filters(clauses, params, tag, owner_user_id)
             low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
-            append_attention_filter(clauses, params, attention, low_balance_threshold)
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            # Same list sort/filter, including customer-level attention across all pages.
-            export_joins = (
-                CUSTOMER_METRICS_JOINS
-                + f"""
-              LEFT JOIN (SELECT user_id, SUM(amount_fen) AS total_fen
-                FROM recharge_orders ro WHERE status='PAID' AND {CASH_ORDER_ELIGIBLE}
-                GROUP BY user_id) recharge
-                ON recharge.user_id=u.id
-              LEFT JOIN (SELECT user_id, SUM(-reserved_delta) AS credits
-                FROM wallet_transactions WHERE type='SETTLE'
-                  AND created_at::timestamp AT TIME ZONE 'UTC' >=
-                    date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
-                    AT TIME ZONE 'Asia/Shanghai' GROUP BY user_id) month_spend
-                ON month_spend.user_id=u.id
-            """
-            )
-            order_sql = _CUSTOMER_SORTS[sort]
-            if direction == "asc":
-                order_sql = order_sql.replace(" DESC", " ASC")
+            if attention:
+                clauses.append(ATTENTION_SQL[attention])
+                if attention == "low_balance":
+                    params.append(low_balance_threshold)
+            where = f"WHERE {' AND '.join(clauses)}"
+            order_sql = _customer_order(sort, direction)
             rows = conn.execute(
                 CUSTOMER_FACTS_CTE + "SELECT u.username, u.display_name, "
                 "COALESCE(ac.masked_code, '账号注册'), aca.activated_at, "
                 f"{_CUSTOMER_STATUS_SQL} "
                 + CUSTOMER_ACCOUNT_FROM
-                + export_joins
+                + _CUSTOMER_LIST_JOINS
                 + f"{where} ORDER BY {order_sql} LIMIT %s",
                 (*params, max(1, min(limit, 5000))),
             ).fetchall()
