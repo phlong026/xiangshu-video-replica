@@ -2931,42 +2931,38 @@ def regenerate_generation_batch(
     actor: CurrentUser,
     request: PaidRegenerationRequest,
 ) -> BatchResult:
-    source_context = conn.execute(
-        "SELECT project_id, created_by_user_id FROM generation_batches WHERE id = %s",
-        (batch_id,),
-    ).fetchone()
-    if source_context is None:
-        raise generation_error(404, "BATCH_NOT_FOUND", "Generation batch does not exist.")
-    project_id = None if source_context["project_id"] is None else str(source_context["project_id"])
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="generation_batch.regenerate",
-        entity_type="generation_batch",
-        entity_id=batch_id,
-    )
-    require_batch_access(
-        conn,
-        actor=actor,
-        project_id=project_id,
-        created_by_user_id=str(source_context["created_by_user_id"]),
-        action="generation_batch.regenerate",
-    )
+    return _regenerate_paid(conn, kind="batch", source_id=batch_id, actor=actor, request=request)
 
-    new_batch_id = ""
-    try:
-        source_batch = conn.execute(
+
+def regenerate_generation_task(
+    conn: BusinessConnection,
+    *,
+    task_id: str,
+    actor: CurrentUser,
+    request: PaidRegenerationRequest,
+) -> BatchResult:
+    return _regenerate_paid(conn, kind="task", source_id=task_id, actor=actor, request=request)
+
+
+def _load_paid_regeneration_source(
+    conn: BusinessConnection,
+    *,
+    kind: Literal["batch", "task"],
+    source_id: str,
+    missing: tuple[str, str],
+) -> tuple[BusinessRow, list[BusinessRow]]:
+    if kind == "batch":
+        source = conn.execute(
             """
             SELECT id, project_id, created_by_user_id, creation_kind,
                    request_snapshot_json
             FROM generation_batches
             WHERE id = %s
             """,
-            (batch_id,),
+            (source_id,),
         ).fetchone()
-        if source_batch is None:
-            raise generation_error(404, "BATCH_NOT_FOUND", "Generation batch does not exist.")
-        billed_user_id = str(source_batch["created_by_user_id"])
+        if source is None:
+            raise generation_error(404, *missing)
         source_tasks = conn.execute(
             """
             SELECT id, generation_mode, provider, model, prompt_version_id,
@@ -2977,7 +2973,7 @@ def regenerate_generation_batch(
             WHERE batch_id = %s
             ORDER BY created_at, id
             """,
-            (batch_id,),
+            (source_id,),
         ).fetchall()
         if not source_tasks:
             raise generation_error(
@@ -2985,16 +2981,93 @@ def regenerate_generation_batch(
                 "SOURCE_BATCH_EMPTY",
                 "A batch without frozen tasks cannot be regenerated.",
             )
+        return source, source_tasks
+    source = conn.execute(
+        """
+        SELECT task.id, task.batch_id, task.generation_mode, task.provider, task.model,
+               task.provider_task_id, task.provider_result_url, task.status,
+               task.archive_status, task.quality_status, task.quality_issue_codes,
+               task.submitted_at, task.prompt_version_id, task.prompt_snapshot_json,
+               task.superseded_by_task_id, batch.project_id, batch.created_by_user_id,
+               batch.request_snapshot_json
+        FROM generation_tasks AS task
+        JOIN generation_batches AS batch ON batch.id = task.batch_id
+        WHERE task.id = %s
+        """,
+        (source_id,),
+    ).fetchone()
+    if source is None:
+        raise generation_error(404, *missing)
+    return source, [source]
 
-        source_task_ids = [str(row["id"]) for row in source_tasks]
-        prompt_snapshots = [
-            required_snapshot_text(row["prompt_snapshot_json"]) for row in source_tasks
-        ]
-        request_snapshot = required_snapshot_text(source_batch["request_snapshot_json"])
+
+def _regenerate_paid(
+    conn: BusinessConnection,
+    *,
+    kind: Literal["batch", "task"],
+    source_id: str,
+    actor: CurrentUser,
+    request: PaidRegenerationRequest,
+) -> BatchResult:
+    entity_type = f"generation_{kind}"
+    action = f"{entity_type}.regenerate"
+    if kind == "batch":
+        source_context = conn.execute(
+            "SELECT project_id, created_by_user_id FROM generation_batches WHERE id = %s",
+            (source_id,),
+        ).fetchone()
+        missing = ("BATCH_NOT_FOUND", "Generation batch does not exist.")
+        operation_kind: Literal["MANUAL_BATCH_REGENERATE", "TASK_PAID_REGENERATE"] = (
+            "MANUAL_BATCH_REGENERATE"
+        )
+    else:
+        source_context = conn.execute(
+            """
+            SELECT generation_batches.project_id, generation_batches.created_by_user_id
+            FROM generation_tasks
+            JOIN generation_batches ON generation_batches.id = generation_tasks.batch_id
+            WHERE generation_tasks.id = %s
+            """,
+            (source_id,),
+        ).fetchone()
+        missing = ("TASK_NOT_FOUND", "Generation task does not exist.")
+        operation_kind = "TASK_PAID_REGENERATE"
+    if source_context is None:
+        raise generation_error(404, *missing)
+    project_id = None if source_context["project_id"] is None else str(source_context["project_id"])
+    require_not_auditor(
+        conn, actor=actor, action=action, entity_type=entity_type, entity_id=source_id
+    )
+    require_batch_access(
+        conn,
+        actor=actor,
+        project_id=project_id,
+        created_by_user_id=str(source_context["created_by_user_id"]),
+        action=action,
+    )
+
+    try:
+        source, source_tasks = _load_paid_regeneration_source(
+            conn, kind=kind, source_id=source_id, missing=missing
+        )
+        if kind == "batch":
+            source_batch_id = source_id
+            source_task_ids = [str(row["id"]) for row in source_tasks]
+            prompt_snapshots = [
+                required_snapshot_text(row["prompt_snapshot_json"]) for row in source_tasks
+            ]
+            request_snapshot = required_snapshot_text(source["request_snapshot_json"])
+        else:
+            source_batch_id = str(source["batch_id"])
+            source_task_ids = [source_id]
+            request_snapshot = required_snapshot_text(source["request_snapshot_json"])
+            prompt_snapshots = [required_snapshot_text(source["prompt_snapshot_json"])]
+
+        billed_user_id = str(source["created_by_user_id"])
         request_hash = paid_regeneration_request_hash(
             request,
-            operation_kind="MANUAL_BATCH_REGENERATE",
-            source_batch_id=batch_id,
+            operation_kind=operation_kind,
+            source_batch_id=source_batch_id,
             source_task_ids=source_task_ids,
             request_snapshot=request_snapshot,
             prompt_snapshots=prompt_snapshots,
@@ -3003,37 +3076,35 @@ def regenerate_generation_batch(
             conn, user_id=billed_user_id, project_id=project_id, key=request.idempotency_key
         )
         existing = _find_idempotent_batch(
-            conn,
-            actor_id=billed_user_id,
-            project_id=project_id,
-            key=request.idempotency_key,
+            conn, actor_id=billed_user_id, project_id=project_id, key=request.idempotency_key
         )
         if existing is not None:
             conn.rollback()
             require_matching_idempotent_batch(existing, request_hash=request_hash)
             return get_generation_batch(conn, batch_id=str(existing["id"]), actor=actor)
 
-        # R0（深审 P0）：批级重生成此前绕过任务级终态门禁与 supersede 写入，
-        # 对 RUNNING/SUBMISSION_UNCERTAIN 批次会双份生成 + 双份扣费。此处逐任务
-        # 复用与任务级相同的门禁；进行中/未对账的源任务在此被 409 拦截。
-        for source_task in source_tasks:
-            if source_task["superseded_by_task_id"] is not None:
-                raise generation_error(
-                    409,
-                    "SOURCE_TASK_ALREADY_SUPERSEDED",
-                    f"Source task {source_task['id']} already has a paid replacement.",
-                )
-            require_task_paid_regeneration_state(source_task)
+        # 回放先于终态和报价检查。新请求逐任务拦截在途及未对账的生成。
+        conflict_messages = [
+            f"Source task {task_id} already has a paid replacement."
+            if kind == "batch"
+            else "This source task already has a paid replacement."
+            for task_id in source_task_ids
+        ]
+        for task, message in zip(source_tasks, conflict_messages, strict=True):
+            if task["superseded_by_task_id"] is not None:
+                raise generation_error(409, "SOURCE_TASK_ALREADY_SUPERSEDED", message)
+            require_task_paid_regeneration_state(task)
 
-        runtime = read_runtime_limits(conn)
-        if len(source_tasks) > runtime["max_generation_count_per_batch"]:
-            raise generation_error(
-                422,
-                "QUANTITY_EXCEEDS_LIMIT",
-                "quantity must be less than or equal to "
-                f"{runtime['max_generation_count_per_batch']}",
-            )
-        for provider_name in {str(row["provider"]) for row in source_tasks}:
+        quantity = len(source_tasks)
+        if kind == "batch":
+            limit = read_runtime_limits(conn)["max_generation_count_per_batch"]
+            if quantity > limit:
+                raise generation_error(
+                    422,
+                    "QUANTITY_EXCEEDS_LIMIT",
+                    f"quantity must be less than or equal to {limit}",
+                )
+        for provider_name in {str(task["provider"]) for task in source_tasks}:
             require_regeneration_provider_ready(conn, provider_name=provider_name)
 
         pricing_snapshot = _validate_regeneration_quote(
@@ -3042,257 +3113,96 @@ def regenerate_generation_batch(
             request=request,
             parameters=_regeneration_quote_parameters(
                 actor_id=actor.id,
-                operation_kind="MANUAL_BATCH_REGENERATE",
-                source_batch_id=batch_id,
+                operation_kind=operation_kind,
+                source_batch_id=source_batch_id,
                 source_task_ids=source_task_ids,
                 request_snapshot=request_snapshot,
                 prompt_snapshots=prompt_snapshots,
             ),
         )
         new_batch_id = str(uuid4())
-        conn.execute(
-            """
-            INSERT INTO generation_batches (
-                id, project_id, created_by_user_id, idempotency_key,
-                request_hash, request_snapshot_json, creation_kind, status,
-                source_batch_id, source_task_id, generation_reason
+        single_task_id = str(uuid4()) if kind == "task" else None
+        batch_values = (
+            new_batch_id,
+            project_id,
+            billed_user_id,
+            request.idempotency_key,
+            request_hash,
+            request_snapshot,
+        )
+        if kind == "batch":
+            conn.execute(
+                """
+                INSERT INTO generation_batches (
+                    id, project_id, created_by_user_id, idempotency_key,
+                    request_hash, request_snapshot_json, creation_kind, status,
+                    source_batch_id, source_task_id, generation_reason
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'QUEUED', %s, NULL, %s)
+                """,
+                (
+                    *batch_values,
+                    str(source["creation_kind"]),
+                    source_batch_id,
+                    request.generation_reason,
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, 'QUEUED', %s, NULL, %s)
-            """,
-            (
-                new_batch_id,
-                project_id,
-                billed_user_id,
-                request.idempotency_key,
-                request_hash,
-                request_snapshot,
-                str(source_batch["creation_kind"]),
-                batch_id,
-                request.generation_reason,
-            ),
-        )
-        estimated_cost = paid_cost_per_task(
-            request.estimated_cost_snapshot,
-            quantity=len(source_tasks),
-        )
-        for source_task, prompt_snapshot in zip(source_tasks, prompt_snapshots, strict=True):
-            replacement_task_id = str(uuid4())
+            estimated_cost = paid_cost_per_task(request.estimated_cost_snapshot, quantity=quantity)
+        else:
+            conn.execute(
+                """
+                INSERT INTO generation_batches (
+                    id, project_id, created_by_user_id, idempotency_key,
+                    request_hash, request_snapshot_json, status,
+                    source_batch_id, source_task_id, generation_reason
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, 'QUEUED', %s, %s, %s)
+                """,
+                (*batch_values, source_batch_id, source_id, request.generation_reason),
+            )
+            estimated_cost = request.estimated_cost_snapshot
+
+        for task, task_id, snapshot, message in zip(
+            source_tasks, source_task_ids, prompt_snapshots, conflict_messages, strict=True
+        ):
+            replacement_task_id = single_task_id or str(uuid4())
             _write_paid_replacement(
                 conn,
-                source_task=source_task,
-                source_task_id=str(source_task["id"]),
+                source_task=task,
+                source_task_id=task_id,
                 replacement_task_id=replacement_task_id,
                 new_batch_id=new_batch_id,
-                prompt_snapshot=prompt_snapshot,
+                prompt_snapshot=snapshot,
                 estimated_cost=estimated_cost,
                 actor=actor,
                 billed_user_id=billed_user_id,
                 request=request,
                 pricing_snapshot=pricing_snapshot,
-                conflict_message=f"Source task {source_task['id']} already has a paid replacement.",
+                conflict_message=message,
             )
-        # 源批次任务已全部被替代，与任务级路径一致地刷新批次状态。
-        _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-        insert_audit(
-            conn,
-            actor=actor,
-            action="generation_batch.regenerate",
-            entity_type="generation_batch",
-            entity_id=new_batch_id,
-            metadata={
-                "project_id": project_id,
-                "source_batch_id": batch_id,
-                "source_task_ids": source_task_ids,
-                "quantity": len(source_tasks),
-                "generation_reason": request.generation_reason,
-                "estimated_cost_snapshot": request.estimated_cost_snapshot,
-                "idempotency_key_hash": content_hash(request.idempotency_key),
-                "billed_user_id": billed_user_id,
-                "requested_by_user_id": actor.id,
-            },
-        )
-        # Pattern D: regeneration also makes the user a queue participant
-        # (same-transaction upsert; rotation serves them on the next round).
-        ensure_user_queue_cursor(conn, user_id=billed_user_id)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    return get_generation_batch(conn, batch_id=new_batch_id, actor=actor)
 
-
-def regenerate_generation_task(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    actor: CurrentUser,
-    request: PaidRegenerationRequest,
-) -> BatchResult:
-    source_context = conn.execute(
-        """
-        SELECT generation_batches.project_id, generation_batches.created_by_user_id
-        FROM generation_tasks
-        JOIN generation_batches ON generation_batches.id = generation_tasks.batch_id
-        WHERE generation_tasks.id = %s
-        """,
-        (task_id,),
-    ).fetchone()
-    if source_context is None:
-        raise generation_error(404, "TASK_NOT_FOUND", "Generation task does not exist.")
-    project_id = None if source_context["project_id"] is None else str(source_context["project_id"])
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="generation_task.regenerate",
-        entity_type="generation_task",
-        entity_id=task_id,
-    )
-    require_batch_access(
-        conn,
-        actor=actor,
-        project_id=project_id,
-        created_by_user_id=str(source_context["created_by_user_id"]),
-        action="generation_task.regenerate",
-    )
-
-    new_batch_id = ""
-    try:
-        source = conn.execute(
-            """
-            SELECT
-                task.id,
-                task.batch_id,
-                task.generation_mode,
-                task.provider,
-                task.model,
-                task.provider_task_id,
-                task.provider_result_url,
-                task.status,
-                task.archive_status,
-                task.quality_status,
-                task.quality_issue_codes,
-                task.submitted_at,
-                task.prompt_version_id,
-                task.prompt_snapshot_json,
-                task.superseded_by_task_id,
-                batch.project_id,
-                batch.created_by_user_id,
-                batch.request_snapshot_json
-            FROM generation_tasks AS task
-            JOIN generation_batches AS batch ON batch.id = task.batch_id
-            WHERE task.id = %s
-            """,
-            (task_id,),
-        ).fetchone()
-        if source is None:
-            raise generation_error(404, "TASK_NOT_FOUND", "Generation task does not exist.")
-        billed_user_id = str(source["created_by_user_id"])
-
-        request_snapshot = required_snapshot_text(source["request_snapshot_json"])
-        prompt_snapshot = required_snapshot_text(source["prompt_snapshot_json"])
-        source_batch_id = str(source["batch_id"])
-        request_hash = paid_regeneration_request_hash(
-            request,
-            operation_kind="TASK_PAID_REGENERATE",
-            source_batch_id=source_batch_id,
-            source_task_ids=[task_id],
-            request_snapshot=request_snapshot,
-            prompt_snapshots=[prompt_snapshot],
-        )
-        _lock_paid_regeneration_admission(
-            conn, user_id=billed_user_id, project_id=project_id, key=request.idempotency_key
-        )
-        existing = _find_idempotent_batch(
-            conn,
-            actor_id=billed_user_id,
-            project_id=project_id,
-            key=request.idempotency_key,
-        )
-        if existing is not None:
-            conn.rollback()
-            require_matching_idempotent_batch(existing, request_hash=request_hash)
-            return get_generation_batch(conn, batch_id=str(existing["id"]), actor=actor)
-
-        if source["superseded_by_task_id"] is not None:
-            raise generation_error(
-                409,
-                "SOURCE_TASK_ALREADY_SUPERSEDED",
-                "This source task already has a paid replacement.",
-            )
-        require_task_paid_regeneration_state(source)
-        require_regeneration_provider_ready(conn, provider_name=str(source["provider"]))
-
-        pricing_snapshot = _validate_regeneration_quote(
-            conn,
-            user_id=billed_user_id,
-            request=request,
-            parameters=_regeneration_quote_parameters(
-                actor_id=actor.id,
-                operation_kind="TASK_PAID_REGENERATE",
-                source_batch_id=source_batch_id,
-                source_task_ids=[task_id],
-                request_snapshot=request_snapshot,
-                prompt_snapshots=[prompt_snapshot],
-            ),
-        )
-        new_batch_id = str(uuid4())
-        replacement_task_id = str(uuid4())
-        conn.execute(
-            """
-            INSERT INTO generation_batches (
-                id, project_id, created_by_user_id, idempotency_key,
-                request_hash, request_snapshot_json, status,
-                source_batch_id, source_task_id, generation_reason
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, 'QUEUED', %s, %s, %s)
-            """,
-            (
-                new_batch_id,
-                project_id,
-                billed_user_id,
-                request.idempotency_key,
-                request_hash,
-                request_snapshot,
-                source_batch_id,
-                task_id,
-                request.generation_reason,
-            ),
-        )
-        _write_paid_replacement(
-            conn,
-            source_task=source,
-            source_task_id=task_id,
-            replacement_task_id=replacement_task_id,
-            new_batch_id=new_batch_id,
-            prompt_snapshot=prompt_snapshot,
-            estimated_cost=request.estimated_cost_snapshot,
-            actor=actor,
-            billed_user_id=billed_user_id,
-            request=request,
-            pricing_snapshot=pricing_snapshot,
-            conflict_message="This source task already has a paid replacement.",
-        )
         _refresh_batch_status_in_transaction(conn, batch_id=source_batch_id)
+        metadata: dict[str, Any] = {
+            "project_id": project_id,
+            "source_batch_id": source_batch_id,
+            "generation_reason": request.generation_reason,
+            "estimated_cost_snapshot": request.estimated_cost_snapshot,
+            "idempotency_key_hash": content_hash(request.idempotency_key),
+            "billed_user_id": billed_user_id,
+            "requested_by_user_id": actor.id,
+        }
+        if kind == "batch":
+            metadata.update(source_task_ids=source_task_ids, quantity=quantity)
+        else:
+            metadata.update(source_task_id=source_id, replacement_batch_id=new_batch_id)
         insert_audit(
             conn,
             actor=actor,
-            action="generation_task.regenerate",
-            entity_type="generation_task",
-            entity_id=replacement_task_id,
-            metadata={
-                "project_id": project_id,
-                "source_batch_id": source_batch_id,
-                "source_task_id": task_id,
-                "replacement_batch_id": new_batch_id,
-                "generation_reason": request.generation_reason,
-                "estimated_cost_snapshot": request.estimated_cost_snapshot,
-                "idempotency_key_hash": content_hash(request.idempotency_key),
-                "billed_user_id": billed_user_id,
-                "requested_by_user_id": actor.id,
-            },
+            action=action,
+            entity_type=entity_type,
+            entity_id=single_task_id or new_batch_id,
+            metadata=metadata,
         )
-        # Pattern D: the replacement makes the user a queue participant
-        # (same-transaction upsert; rotation serves them on the next round).
         ensure_user_queue_cursor(conn, user_id=billed_user_id)
         conn.commit()
     except Exception:

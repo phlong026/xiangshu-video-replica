@@ -261,7 +261,7 @@ def paid_dsn(gate_dsn: str, monkeypatch: pytest.MonkeyPatch) -> str:
         raw.execute(
             "TRUNCATE users,projects,wallets,wallet_transactions,billing_operations,"
             "generation_batches,generation_tasks,audit_logs,user_queue_cursors,"
-            "billing_tariffs CASCADE"
+            "billing_tariffs,runtime_settings CASCADE"
         )
         raw.execute("SET LOCAL session_replication_role = DEFAULT")
         seed_paid_account(raw, 100)
@@ -590,3 +590,32 @@ def test_worker_failure_settlement_error_rolls_back(
             8,
         )
         assert raw.execute("SELECT running_tasks_count FROM user_queue_cursors").fetchone() == (1,)
+
+
+def test_paid_regeneration_batch_limit_and_single_task_precision(paid_dsn: str) -> None:
+    with psycopg.connect(paid_dsn) as raw:
+        seed_paid_source(raw, "source")
+        conn = BusinessConnection.postgres(raw)
+        batch = paid_request(conn, "batch", "source", OWNER)
+        request = paid_request(conn, "task", "source", OWNER).model_copy(
+            update={"estimated_cost_snapshot": 9.50000049}
+        )
+        raw.execute(
+            "INSERT INTO runtime_settings (id,max_generation_count_per_batch) VALUES (1,1) "
+            "ON CONFLICT(id) DO UPDATE SET max_generation_count_per_batch=1"
+        )
+    with pytest.raises(HTTPException) as exc, psycopg.connect(paid_dsn) as raw:
+        submit_paid(BusinessConnection.postgres(raw), "batch", "source", OWNER, batch)
+    assert isinstance(exc.value.detail, dict)
+    assert (exc.value.status_code, exc.value.detail["code"]) == (422, "QUANTITY_EXCEEDS_LIMIT")
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute("SELECT count(*) FROM billing_operations").fetchone() == (0,)
+        result = submit_paid(BusinessConnection.postgres(raw), "task", "source", OWNER, request)
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute(
+            "SELECT estimated_cost FROM generation_tasks WHERE batch_id=%s", (result.id,)
+        ).fetchone() == (9.50000049,)
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            92,
+            8,
+        )
