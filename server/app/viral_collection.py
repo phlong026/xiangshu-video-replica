@@ -721,8 +721,11 @@ def _run_single_archive(lease: ViralRefreshLease, storage: StorageAdapter, video
             )
         pipeline.detail = media_detail
         pipeline.duration_ms = media_duration_ms
+        detail_duration_ms = getattr(pipeline.detail, "duration_ms", None)
         resolved_duration_ms = media_duration_ms or (
-            pipeline.detail.duration_ms if pipeline.detail is not None else None
+            detail_duration_ms
+            if isinstance(detail_duration_ms, int) and not isinstance(detail_duration_ms, bool)
+            else None
         )
         check()
         cover = CoverEnricher(
