@@ -82,8 +82,12 @@ def perf_env(monkeypatch_module: Any) -> Iterator[dict[str, Any]]:
             }
     finally:
         close_pg_pool()
-        os.environ.clear()
-        os.environ.update(saved)
+        # Windows 重新写入空值会删除子进程所需的 Git 配置，只还原发生变化的变量。
+        for key in os.environ.keys() - saved.keys():
+            del os.environ[key]
+        for key, value in saved.items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
         drop_test_database(PERF_DB, admin_dsn=admin)
 
 
