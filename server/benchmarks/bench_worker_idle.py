@@ -97,7 +97,7 @@ def run(rounds: int, out: Path | None) -> dict[str, Any]:
     )
     print("top statements by calls (one steady round):", flush=True)
     for item in result["statement_detail"][:45]:
-        print(f"  x{item['calls']:<3} {item['exec_ms']:>8.3f}ms  {item['query'][:140]}", flush=True)
+        print(f"  x{item['calls']:<3} {item['query'][:150]!r}", flush=True)
     if out is not None:
         bk.write_result(out, result)
     return result
