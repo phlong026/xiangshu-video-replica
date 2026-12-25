@@ -17,16 +17,25 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
+from typing import Literal
 
 import psycopg
 import pytest
+from cryptography.fernet import Fernet
+from fastapi import HTTPException
 from pg_test_kit import (
     create_test_database,
     drop_test_database,
     require_pg_or_explicit_skip,
     upgrade_test_database_to_head,
 )
+
+from app import generation
+from app.auth import CurrentUser
+from app.db_portable import BusinessConnection
+from app.internal_billing import finalize_internal_billing
 
 R0_DB_NAME = "r0_batch_regen_gate_test"
 
@@ -164,3 +173,264 @@ def test_cas_conflict_rolls_back_whole_write_sequence(gate_dsn: str) -> None:
             "SELECT superseded_by_task_id FROM generation_tasks WHERE id = 'r0-task-2'"
         ).fetchone()
         assert row is not None and row[0] == "winner-replacement"
+
+
+Kind = Literal["batch", "task"]
+OWNER = CurrentUser("paid-owner", "paid-owner", "客户", "customer")
+ADMIN = CurrentUser("paid-admin", "paid-admin", "管理员", "admin")
+
+
+def seed_paid_account(conn: psycopg.Connection, credits: int) -> None:
+    conn.execute("""
+        INSERT INTO users (id,username,display_name,role) VALUES
+            ('paid-owner','paid-owner','客户','customer'),
+            ('paid-admin','paid-admin','管理员','admin'),
+            ('paid-other','paid-other','其他客户','customer');
+        INSERT INTO projects (id,owner_user_id,name) VALUES ('paid-project','paid-owner','项目');
+        INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen)
+            VALUES ('video_768p',true,1,3);
+    """)
+    conn.execute(
+        "INSERT INTO wallets (user_id,available_credits,reserved_credits) "
+        "VALUES ('paid-owner',%s,0)",
+        (credits,),
+    )
+
+
+def seed_paid_source(
+    conn: psycopg.Connection, batch_id: str, *, project_id: str | None = "paid-project"
+) -> None:
+    snapshot = {"resolution": "768P", "output_duration_seconds": 8, "quantity": 2}
+    conn.execute(
+        "INSERT INTO generation_batches (id,project_id,created_by_user_id,idempotency_key,"
+        "request_hash,request_snapshot_json,creation_kind,status) "
+        "VALUES (%s,%s,'paid-owner',%s,'source',%s,'independent','FAILED')",
+        (batch_id, project_id, batch_id, json.dumps(snapshot)),
+    )
+    for index in (1, 2):
+        task_id = f"{batch_id}-{index}"
+        conn.execute(
+            "INSERT INTO generation_tasks (id,batch_id,generation_mode,provider,model,"
+            "status,provider_task_id,prompt_snapshot_json) "
+            "VALUES (%s,%s,'I2V','fake_h3','test-model','FAILED',%s,%s)",
+            (task_id, batch_id, task_id, json.dumps({**snapshot, "prompt_text": task_id})),
+        )
+
+
+def paid_request(
+    conn: BusinessConnection, kind: Kind, batch_id: str, actor: CurrentUser
+) -> generation.PaidRegenerationRequest:
+    quote = generation.generation_regeneration_price_quote(
+        conn,
+        actor=actor,
+        source_kind=kind,
+        source_id=batch_id if kind == "batch" else f"{batch_id}-1",
+    )
+    assert quote.max_credits == (16 if kind == "batch" else 8)
+    return generation.PaidRegenerationRequest(
+        idempotency_key=f"paid-{batch_id}",
+        generation_reason="重新生成",
+        estimated_cost_snapshot=9.5,
+        quote_token=quote.quote_token,
+        max_credits=quote.max_credits,
+    )
+
+
+def submit_paid(
+    conn: BusinessConnection,
+    kind: Kind,
+    batch_id: str,
+    actor: CurrentUser,
+    request: generation.PaidRegenerationRequest,
+) -> generation.BatchResult:
+    if kind == "batch":
+        return generation.regenerate_generation_batch(
+            conn, batch_id=batch_id, actor=actor, request=request
+        )
+    return generation.regenerate_generation_task(
+        conn, task_id=f"{batch_id}-1", actor=actor, request=request
+    )
+
+
+@pytest.fixture
+def paid_dsn(gate_dsn: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    monkeypatch.setenv("VIDEO_REPLICA_SETTINGS_KEY", Fernet.generate_key().decode())
+    with psycopg.connect(gate_dsn, connect_timeout=5) as raw:
+        raw.execute("SET LOCAL session_replication_role = replica")
+        raw.execute(
+            "TRUNCATE users,projects,wallets,wallet_transactions,billing_operations,"
+            "generation_batches,generation_tasks,audit_logs,user_queue_cursors,"
+            "billing_tariffs CASCADE"
+        )
+        raw.execute("SET LOCAL session_replication_role = DEFAULT")
+        seed_paid_account(raw, 100)
+    return gate_dsn
+
+
+@pytest.mark.parametrize("kind", ["batch", "task"])
+@pytest.mark.parametrize(("project_id", "actor"), [("paid-project", ADMIN), (None, OWNER)])
+def test_paid_regeneration_persists_once_and_settles(
+    paid_dsn: str, kind: Kind, project_id: str | None, actor: CurrentUser
+) -> None:
+    quantity = 2 if kind == "batch" else 1
+    with psycopg.connect(paid_dsn) as raw:
+        seed_paid_source(raw, "source", project_id=project_id)
+        conn = BusinessConnection.postgres(raw)
+        request = paid_request(conn, kind, "source", actor)
+        result = submit_paid(conn, kind, "source", actor, request)
+    assert result.quantity == quantity
+    assert result.source_batch_id == "source"
+    assert result.source_task_id == (None if kind == "batch" else "source-1")
+    assert result.creation_kind == ("independent" if kind == "batch" else "replica")
+    with psycopg.connect(paid_dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        replay = request.model_copy(update={"quote_token": None, "max_credits": None})
+        assert submit_paid(conn, kind, "source", actor, replay) == result
+    for changed, code in [
+        (request.model_copy(update={"generation_reason": "另一原因"}), "IDEMPOTENCY_CONFLICT"),
+        (
+            request.model_copy(update={"idempotency_key": "another"}),
+            "SOURCE_TASK_ALREADY_SUPERSEDED",
+        ),
+    ]:
+        with pytest.raises(HTTPException) as exc, psycopg.connect(paid_dsn) as raw:
+            submit_paid(BusinessConnection.postgres(raw), kind, "source", actor, changed)
+        assert isinstance(exc.value.detail, dict)
+        assert (exc.value.status_code, exc.value.detail["code"]) == (409, code)
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            100 - 8 * quantity,
+            8 * quantity,
+        )
+        assert raw.execute("SELECT count(*) FROM generation_batches").fetchone() == (2,)
+        assert raw.execute("SELECT user_id FROM user_queue_cursors").fetchall() == [(OWNER.id,)]
+        assert (
+            raw.execute(
+                "SELECT type,available_delta,reserved_delta FROM wallet_transactions"
+            ).fetchall()
+            == [("RESERVE", -8, 8)] * quantity
+        )
+        audit = raw.execute(
+            "SELECT actor_user_id,action,entity_type,entity_id,metadata_json FROM audit_logs"
+        ).fetchone()
+        assert audit is not None
+        assert audit[:4] == (
+            actor.id,
+            f"generation_{kind}.regenerate",
+            f"generation_{kind}",
+            result.id if kind == "batch" else result.tasks[0].id,
+        )
+        metadata = json.loads(audit[4])
+        assert metadata["billed_user_id"] == OWNER.id
+        assert metadata["requested_by_user_id"] == actor.id
+        assert metadata["source_batch_id"] == "source"
+        if kind == "batch":
+            assert metadata["source_task_ids"] == ["source-1", "source-2"]
+            assert metadata["quantity"] == 2
+        else:
+            assert metadata["source_task_id"] == "source-1"
+            assert metadata["replacement_batch_id"] == result.id
+        rows = raw.execute(
+            """
+            SELECT source.id,task.id,task.prompt_snapshot_json=source.prompt_snapshot_json,
+                   task.estimated_cost,task.retry_requested_by_user_id,task.billed_seconds,
+                   task.cost_unit_price_fen_snapshot,op.user_id,op.reserved_credits,
+                   op.pricing_snapshot_json
+            FROM generation_tasks source
+            JOIN generation_tasks task ON source.superseded_by_task_id=task.id
+                AND task.retry_of_task_id=source.id
+            JOIN billing_operations op ON op.source_id=task.id
+            WHERE task.batch_id=%s ORDER BY source.id
+        """,
+            (result.id,),
+        ).fetchall()
+        assert len(rows) == quantity
+        replacements = {task.retry_of_task_id: task.id for task in result.tasks}
+        for index, row in enumerate(rows):
+            assert row[:9] == (
+                f"source-{index + 1}",
+                replacements[row[0]],
+                True,
+                9.5 / quantity,
+                actor.id,
+                8,
+                3,
+                OWNER.id,
+                8,
+            )
+            price = json.loads(row[9])
+            assert price["quote_wallet_owner_id"] == OWNER.id
+            assert price["quote_max_credits"] == 8 * quantity
+            assert price["quote_quantity"] == quantity
+        raw.execute("UPDATE billing_tariffs SET unit_credits=5 WHERE service='video_768p'")
+        for task in result.tasks:
+            raw.execute(
+                "UPDATE generation_tasks SET status='SUCCEEDED',archive_status='DIRECT',"
+                "provider_result_url='fake://result',actual_output_seconds=6 WHERE id=%s",
+                (task.id,),
+            )
+            for _ in range(2):
+                finalize_internal_billing(
+                    BusinessConnection.postgres(raw), task_id=task.id, outcome="success"
+                )
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            100 - 6 * quantity,
+            0,
+        )
+        assert (
+            raw.execute("SELECT state,charged_credits FROM billing_operations").fetchall()
+            == [("SUCCEEDED", 6)] * quantity
+        )
+        assert raw.execute(
+            "SELECT type,count(*) FROM wallet_transactions GROUP BY type ORDER BY type"
+        ).fetchall() == [("RELEASE", quantity), ("RESERVE", quantity), ("SETTLE", quantity)]
+
+
+@pytest.mark.parametrize("kind", ["batch", "task"])
+@pytest.mark.parametrize(
+    ("project_id", "code"), [("paid-project", "PROJECT_NOT_FOUND"), (None, "BATCH_NOT_FOUND")]
+)
+def test_paid_regeneration_rejects_foreign_customer(
+    paid_dsn: str, kind: Kind, project_id: str | None, code: str
+) -> None:
+    with psycopg.connect(paid_dsn) as raw:
+        seed_paid_source(raw, "source", project_id=project_id)
+        request = paid_request(BusinessConnection.postgres(raw), kind, "source", OWNER)
+    other = CurrentUser("paid-other", "paid-other", "其他客户", "customer")
+    with pytest.raises(HTTPException) as exc, psycopg.connect(paid_dsn) as raw:
+        submit_paid(BusinessConnection.postgres(raw), kind, "source", other, request)
+    assert isinstance(exc.value.detail, dict)
+    assert (exc.value.status_code, exc.value.detail["code"]) == (404, code)
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            100,
+            0,
+        )
+        assert raw.execute("SELECT count(*) FROM billing_operations").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("kind", ["batch", "task"])
+def test_paid_regeneration_insufficient_credit_rolls_back(paid_dsn: str, kind: Kind) -> None:
+    credits = 8 if kind == "batch" else 7
+    with psycopg.connect(paid_dsn) as raw:
+        raw.execute("UPDATE wallets SET available_credits=%s", (credits,))
+        seed_paid_source(raw, "source")
+        request = paid_request(BusinessConnection.postgres(raw), kind, "source", OWNER)
+    with pytest.raises(HTTPException) as exc, psycopg.connect(paid_dsn) as raw:
+        submit_paid(BusinessConnection.postgres(raw), kind, "source", OWNER, request)
+    assert isinstance(exc.value.detail, dict)
+    assert (exc.value.status_code, exc.value.detail["code"]) == (402, "INSUFFICIENT_CREDITS")
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            credits,
+            0,
+        )
+        assert raw.execute("SELECT count(*) FROM generation_batches").fetchone() == (1,)
+        assert raw.execute("SELECT superseded_by_task_id FROM generation_tasks").fetchall() == [
+            (None,),
+            (None,),
+        ]
+        assert raw.execute("SELECT count(*) FROM billing_operations").fetchone() == (0,)
+        assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone() == (0,)
+        assert raw.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)

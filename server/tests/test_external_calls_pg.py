@@ -1711,3 +1711,148 @@ def test_diagnostic_migrations_upgrade_downgrade_and_restore(pg_env: str) -> Non
         assert (
             raw.execute("SELECT count(*) FROM external_call_logs").fetchone()[0] == original_count
         )
+
+
+def test_mixed_record_pages_preserve_ties_filters_and_redaction(
+    route_client: TestClient, pg_env: str
+) -> None:
+    """跨表同编号也占两个分页位置，不能按编号去重或把非本客户的记录带入。"""
+    task = _seed_failed_analysis(pg_env)
+    _record_failed_call(task, provider_task_id="mixed-page-ref")
+    with psycopg.connect(pg_env) as raw:
+        user, project, created = raw.execute(
+            "SELECT created_by_user_id,project_id,created_at FROM analysis_tasks WHERE id=%s",
+            (task,),
+        ).fetchone()
+        raw.execute(
+            "INSERT INTO first_frame_tasks (id,created_by_user_id,project_id,idempotency_key,"
+            "request_hash,request_json,status,created_at) "
+            "SELECT id,%s,%s,id,id,'{}','FAILED',%s FROM unnest(%s::text[]) AS id",
+            (user, project, created, [task, "z-new", "!old"]),
+        )
+        raw.execute(
+            "INSERT INTO first_frame_tasks (id,created_by_user_id,project_id,idempotency_key,"
+            "request_hash,request_json,status,created_at) "
+            "VALUES ('z-other','admin_u',%s,'z-other','z-other','{}','FAILED',%s)",
+            (project, created),
+        )
+    _admin_session(route_client)
+    path = "/api/control/generation-records"
+    filters = {
+        "user_id": user,
+        "username": "调用日志",
+        "project_name": "调用日志项目",
+        "status_group": "failed",
+        "failure_phase": "http",
+    }
+
+    def page(**params: str | int | bool) -> dict[str, object]:
+        response = route_client.get(path, params={**filters, **params})
+        response.raise_for_status()
+        return response.json()
+
+    expected = [
+        ("FIRST_FRAME_IMAGE", "z-new"),
+        ("FIRST_FRAME_IMAGE", task),
+        ("ANALYSIS", task),
+        ("FIRST_FRAME_IMAGE", "!old"),
+    ]
+    for offset in range(5):
+        body = page(limit=1, offset=offset)
+        assert body["total"] == 4
+        assert [(row["record_type"], row["record_id"]) for row in body["items"]] == expected[
+            offset : offset + 1
+        ]
+    summary = route_client.get(path + "/summary", params=filters).json()
+    assert summary["total"] == summary["failed_count"] == 4
+    assert page(failure_phase="other")["total"] == 3
+    assert page(task_ref="mixed-page-ref")["total"] == 2
+    analysis = page(record_type="ANALYSIS")["items"][0]
+    assert analysis["provider_message"] == "upstream overloaded"
+    category = analysis["failure_category"]
+    assert category
+    assert page(diagnostics=True, failure_category=category, record_type="ANALYSIS")["total"] == 1
+    assert password_admin_session(route_client, "auditor_u").status_code == 201
+    audited = page(record_type="ANALYSIS")["items"][0]
+    assert (
+        audited["error_message"]
+        is audited["provider_message"]
+        is audited["upstream_reason"]
+        is None
+    )
+    assert not audited["has_preview"]
+    assert audited["failure_category"] == category
+
+
+def test_generation_record_billing_is_scoped_by_owner_and_service(pg_env: str) -> None:
+    from app.control_routes import list_generation_records
+
+    task = _seed_failed_analysis(pg_env)
+    with psycopg.connect(pg_env) as raw:
+        raw.execute(
+            "INSERT INTO first_frame_tasks (id,created_by_user_id,project_id,idempotency_key,"
+            "request_hash,request_json,status,created_at) "
+            "SELECT id,created_by_user_id,project_id,id,id,'{}','FAILED',created_at "
+            "FROM analysis_tasks WHERE id=%s",
+            (task,),
+        )
+        raw.execute(
+            "INSERT INTO billing_operations (id,user_id,service,module,source_id,"
+            "pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,"
+            "state,completed_at) "
+            "SELECT id||suffix,CASE WHEN suffix='other' THEN 'admin_u' ELSE created_by_user_id END,"
+            "service,service,id,'{}','call',1,credits,credits,'SUCCEEDED',now() "
+            "FROM analysis_tasks CROSS JOIN (VALUES ('a','analysis',4),('f','first_frame',2),"
+            "('c','character',3),('other','analysis',19)) AS op(suffix,service,credits) "
+            "WHERE id=%s",
+            (task,),
+        )
+        raw.execute(
+            "INSERT INTO billing_attempts (id,operation_id,attempt_key,service,provider,"
+            "unit,cost_fen,state) "
+            "SELECT id||suffix,id,suffix,service,'demo','call',cost,"
+            "CASE WHEN cost IS NULL THEN 'UNKNOWN' ELSE 'ACTUAL' END "
+            "FROM billing_operations CROSS JOIN (VALUES ('1',30),('2',15)) AS a(suffix,amount) "
+            "CROSS JOIN LATERAL (SELECT CASE WHEN service='first_frame' AND suffix='2' "
+            "THEN NULL ELSE amount END AS cost) AS value WHERE source_id=%s",
+            (task,),
+        )
+        page = list_generation_records(
+            BusinessConnection.postgres(raw), _admin(), task_ref=task, limit=50, offset=0
+        )
+        rows = {row.record_type: row for row in page.items}
+        assert rows["ANALYSIS"].charged_credits == 4
+        assert rows["ANALYSIS"].provider_cost == 0.45
+        assert rows["FIRST_FRAME_IMAGE"].charged_credits == 5
+        assert rows["FIRST_FRAME_IMAGE"].provider_cost is None
+        raw.rollback()
+
+
+def test_generation_page_rechecks_customer_after_concurrent_change(pg_env: str) -> None:
+    from app.control_routes import list_generation_records
+
+    task = _seed_failed_analysis(pg_env)
+    with psycopg.connect(pg_env) as raw:
+        owner = raw.execute(
+            "SELECT created_by_user_id FROM analysis_tasks WHERE id=%s", (task,)
+        ).fetchone()[0]
+        conn = BusinessConnection.postgres(raw)
+        changed = False
+
+        def transfer_before_details(sql: str) -> None:
+            nonlocal changed
+            if not changed and "versions.payload_json" in sql and "FROM analysis_tasks" in sql:
+                with psycopg.connect(pg_env) as writer:
+                    writer.execute(
+                        "UPDATE analysis_tasks SET created_by_user_id='admin_u' WHERE id=%s",
+                        (task,),
+                    )
+                changed = True
+
+        conn.set_trace_callback(transfer_before_details)
+        page = list_generation_records(
+            conn, _admin(), user_id=owner, record_type="ANALYSIS", limit=10, offset=0
+        )
+        assert changed
+        assert page.total == 1
+        assert page.items == []
