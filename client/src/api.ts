@@ -46,13 +46,18 @@ export function clearAdminCsrfToken(): void {
 // 地址解析与站内媒体地址绝对化见 ./apiBase；此处 re-export 保持既有导入路径。
 export { resolveApiBaseUrl, resolveManagedMediaUrl } from "./apiBase";
 
-type HealthResponse = components["schemas"]["HealthResponse"];
+type Schema = components["schemas"];
+
+// 只覆盖旧响应可能缺失或客户端明确要求的字段，其余字段跟随服务端。
+export type OptionalFields<T, K extends keyof T> = Omit<T, K> &
+  Partial<Pick<T, K>>;
+export type RequiredFields<T, K extends keyof T> = Omit<T, K> &
+  Required<Pick<T, K>>;
+
+type HealthResponse = Schema["HealthResponse"];
 export type UserRole = "employee" | "admin" | "auditor" | "customer";
 
-export type CurrentUser = {
-  id: string;
-  username: string;
-  display_name: string;
+export type CurrentUser = Omit<Schema["UserResponse"], "role"> & {
   role: UserRole;
 };
 
@@ -60,7 +65,7 @@ export type CurrentUser = {
 // from the regenerated OpenAPI contract instead of handwritten shapes, so the
 // schema-drift gate (tsc) catches a later server response change. The internal
 // and customer lanes share these aliases; the Control* views extend them.
-type OpenApiWalletSnapshot = components["schemas"]["WalletResponse"];
+type OpenApiWalletSnapshot = Schema["WalletResponse"];
 export type WalletSnapshot = Omit<
   OpenApiWalletSnapshot,
   "internal_unit_price_fen" | "min_recharge_fen" | "recharge_step_fen"
@@ -69,36 +74,23 @@ export type WalletSnapshot = Omit<
   min_recharge_fen: number;
   recharge_step_fen: number;
 };
-export type WalletTransaction =
-  components["schemas"]["WalletTransactionResponse"];
-export type WalletTransactionPage =
-  components["schemas"]["WalletTransactionPage"];
+export type WalletTransaction = Schema["WalletTransactionResponse"];
+export type WalletTransactionPage = Schema["WalletTransactionPage"];
 export type RechargeOrderStatus =
-  components["schemas"]["RechargeOrderStatusResponse"]["status"];
-export type RechargeOrder =
-  components["schemas"]["RechargeOrderStatusResponse"];
-export type RechargeOrderPage = components["schemas"]["RechargeOrderPage"];
-export type CreatedRechargeOrder =
-  components["schemas"]["RechargeOrderResponse"];
+  Schema["RechargeOrderStatusResponse"]["status"];
+export type RechargeOrder = Schema["RechargeOrderStatusResponse"];
+export type RechargeOrderPage = Schema["RechargeOrderPage"];
+export type CreatedRechargeOrder = Schema["RechargeOrderResponse"];
 
-export type ControlAccount = components["schemas"]["AccountWallet"];
+export type ControlAccount = Schema["AccountWallet"];
 
-export type ControlAccountPage = components["schemas"]["AccountWalletPage"];
+export type ControlAccountPage = Schema["AccountWalletPage"];
 
-export type ControlRechargeOrder = RechargeOrder & {
-  id: string;
-  user_id: string;
-  username: string;
-  display_name: string;
-  provider: string;
-  /** ZPay settles here; a WeChat Native order keeps it null by constraint. */
-  provider_trade_no: string | null;
-  /** WeChat Native's trade reference; null for every other provider. */
-  transaction_id: string | null;
-};
+// ZPay 与微信 Native 分别使用 provider_trade_no 和 transaction_id，未使用的字段为 null。
+export type ControlRechargeOrder = Schema["ControlRechargeOrder"] &
+  Pick<RechargeOrder, "gateway_paid">;
 
-export type ControlRechargeOrderPage =
-  components["schemas"]["ControlRechargeOrderPage"];
+export type ControlRechargeOrderPage = Schema["ControlRechargeOrderPage"];
 
 export type ControlWalletTransaction = WalletTransaction & {
   username: string;
@@ -112,54 +104,35 @@ export type ControlWalletTransactionPage = {
   offset: number;
 };
 
-export type BillingSettings = components["schemas"]["BillingSettingsSnapshot"];
+export type BillingSettings = Schema["BillingSettingsSnapshot"];
 
-export type ControlSettings = {
+export type ControlSettings = Omit<
+  Schema["ControlSettingsSnapshot"],
+  "providers" | "runtime"
+> & {
   providers: Record<ProviderName, ProviderSettings>;
   runtime: RuntimeSettings;
-  billing: BillingSettings;
-  zpay: {
-    provider: "zpay";
-    configured: boolean;
-    config: Record<string, string>;
-  };
-  deployment: {
-    gateway_url: string;
-    notify_url: string;
-    return_url: string;
-  };
 };
 
-export type ControlReconciliation =
-  components["schemas"]["ReconciliationSummary"];
+export type ControlReconciliation = Schema["ReconciliationSummary"];
 
-export type GenerationVersion = Omit<
-  components["schemas"]["VersionResult"],
-  "payload"
-> & { payload: Record<string, unknown> };
-export type GenerationVersionState = Omit<
-  components["schemas"]["VersionState"],
-  "version"
-> & { version: GenerationVersion | null };
-export type ScriptVersionInput = components["schemas"]["ScriptRequest"];
+export type GenerationVersion = Schema["VersionResult"];
+export type GenerationVersionState = Schema["VersionState"];
+export type ScriptVersionInput = Schema["ScriptRequest"];
 export type PromptCompileInput = Omit<
-  components["schemas"]["PromptCompileRequest"],
+  Schema["PromptCompileRequest"],
   "timeline_policy" | "opening_action"
 > & {
   ratio?: GenerationRatio;
   timeline_policy?: "preserve" | "scale_confirmed";
   opening_action?: string;
 };
-export type PromptRevisionInput =
-  components["schemas"]["PromptRevisionRequest"];
-export type PromptContext = Omit<
-  components["schemas"]["PromptContext"],
-  "source"
-> & {
+export type PromptRevisionInput = Schema["PromptRevisionRequest"];
+export type PromptContext = Omit<Schema["PromptContext"], "source"> & {
   source?: "analysis" | "manual" | "ai" | "imported";
 };
 export type GenerationBatchInput = Omit<
-  components["schemas"]["GenerationBatchRequest"],
+  Schema["GenerationBatchRequest"],
   "prompt_version_id"
 > & {
   prompt_version_id?: string;
@@ -169,77 +142,43 @@ export type GenerationBatchInput = Omit<
   quote_token?: string;
   max_credits?: number;
 };
-export type GenerationRuntimeLimits =
-  components["schemas"]["GenerationRuntimeLimits"];
-export type GenerationRatio =
-  | "adaptive"
-  | "21:9"
-  | "16:9"
-  | "4:3"
-  | "1:1"
-  | "3:4"
-  | "9:16";
-export type GenerationPriceQuote = {
-  quote_token: string;
-  quote_expires_at: number;
-  max_credits: number;
-  resolution: "768P" | "2K";
-  duration_seconds: number;
-  quantity: number;
-  /** 计价档位："16-30s" 为长视频档（单价为 15 秒及以内档的 2 倍）。 */
-  price_tier?: "4-15s" | "16-30s";
-  unit_price_fen_per_second: number;
-  estimated_seconds: number;
-  estimated_price_fen: number;
-  unit_credits?: number;
-  estimated_credits?: number;
-  credit_price_version?: number;
-  /** 客户套餐折扣率 4 位小数字符串（如 "0.9000"）；None/缺省 = 无折扣。 */
-  discount_rate?: string | null;
-  /** 折扣来源 token（"recharge_package" / "manual"）；仅当 discount_rate 非空时有意义。 */
-  discount_source?: string | null;
-};
-export type SavedPromptInput = {
+export type GenerationRuntimeLimits = Schema["GenerationRuntimeLimits"];
+export type GenerationRatio = Schema["GenerationBatchRequest"]["ratio"];
+// 旧报价可缺少积分与档位。16–30 秒使用后台独立配置的长档费率，折扣为四位小数，只有存在折扣时才读取来源。
+export type GenerationPriceQuote = OptionalFields<
+  Schema["GenerationPriceQuote"],
+  "price_tier" | "unit_credits" | "estimated_credits" | "credit_price_version"
+>;
+export type SavedPromptInput = Omit<
+  Schema["SavedPromptRequest"],
+  "generation_context" | "base_prompt_version_id"
+> & {
   generation_context?: PromptGenerationContext;
-  name: string;
-  prompt_text: string;
   base_prompt_version_id?: string;
 };
-export type GenerationTask = Omit<
-  components["schemas"]["TaskResult"],
-  "prompt_snapshot"
-> & { prompt_snapshot: Record<string, unknown> | null };
-export type BatchProgress = components["schemas"]["BatchProgress"];
-export type GenerationBatch = Omit<
-  components["schemas"]["BatchResult"],
-  "tasks"
-> & { tasks: GenerationTask[] };
-export type GenerationTaskSummary = components["schemas"]["TaskSummary"];
-export type GenerationTaskRetryInput =
-  components["schemas"]["GenerationTaskRetryRequest"];
-export type ConfirmNotChargedInput =
-  components["schemas"]["ConfirmNotChargedRequest"];
+export type GenerationTask = Schema["TaskResult"];
+export type BatchProgress = Schema["BatchProgress"];
+export type GenerationBatch = Schema["BatchResult"];
+export type GenerationTaskSummary = Schema["TaskSummary"];
+export type GenerationTaskRetryInput = Schema["GenerationTaskRetryRequest"];
+export type ConfirmNotChargedInput = Schema["ConfirmNotChargedRequest"];
 export type ReconcileGenerationTaskInput =
-  components["schemas"]["ReconcileGenerationTaskRequest"];
+  Schema["ReconcileGenerationTaskRequest"];
 export type GenerationReconcileOperation = Omit<
-  components["schemas"]["GenerationReconcileOperationResponse"],
+  Schema["GenerationReconcileOperationResponse"],
   "status"
 > & {
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
 };
-export type PaidRegenerationInput =
-  components["schemas"]["PaidRegenerationRequest"] & {
-    quote_token?: string;
-    max_credits?: number;
-  };
-export type GenerationBatchListItem = Omit<
-  components["schemas"]["GenerationBatchListItem"],
-  "tasks"
-> & { tasks: GenerationTaskSummary[]; replica_pipeline_id?: string | null };
+export type PaidRegenerationInput = Schema["PaidRegenerationRequest"] & {
+  quote_token?: string;
+  max_credits?: number;
+};
+export type GenerationBatchListItem = Schema["GenerationBatchListItem"];
 export type GenerationBatchListPage = Omit<
-  components["schemas"]["GenerationBatchListPage"],
-  "items" | "total"
-> & { items: GenerationBatchListItem[]; total?: number };
+  Schema["GenerationBatchListPage"],
+  "total"
+> & { total?: number };
 export type GenerationBatchListFilters = {
   projectId?: string;
   createdByUserId?: string;
@@ -267,15 +206,10 @@ export type ProviderName =
   | "yuanbao"
   | "pan123";
 
-export type ProviderSettings = components["schemas"]["MaskedProviderSettings"];
+export type ProviderSettings = Schema["MaskedProviderSettings"];
 
-export type RuntimeSettings = {
-  max_generation_count_per_batch: number;
-  max_concurrent_h3_tasks: number;
-  active_storage_provider: "cos" | "local";
-  /** M4/M5 review M2: PostgreSQL-only rollout switch (SQLite lane keeps the
-   * legacy global FIFO and rejects a provided value with 422). Absent on the
-   * desktop lane and when the caller leaves it unchanged. */
+// 保留按部署逐步开启公平队列的可选开关。
+export type RuntimeSettings = Schema["RuntimeSettingsSnapshot"] & {
   fair_queue_enabled?: boolean;
 };
 
@@ -286,124 +220,72 @@ export type SettingsSnapshot = {
 };
 
 export type DiagnosticProviderResult = Omit<
-  components["schemas"]["DiagnosticProviderResult"],
+  Schema["DiagnosticProviderResult"],
   "provider"
 > & {
   provider: ProviderName;
 };
 
-export type SettingsDiagnosticReport = {
-  id: string;
-  status: "ok" | "attention";
-  providers: DiagnosticProviderResult[];
-  download_url: string;
-};
+export type SettingsDiagnosticReport = Omit<
+  Schema["SettingsDiagnosticReport"],
+  "generated_at" | "providers"
+> & { providers: DiagnosticProviderResult[] };
 
-export type Project = {
-  id: string;
-  owner_user_id: string;
-  name: string;
-  status: string;
-  reference_asset_id: string | null;
+// 仅上传抽出音轨的项目用于提取文案，不作为复刻参考视频。
+export type Project = OptionalFields<
+  Omit<
+    Schema["ProjectResponse"],
+    "reference_upload_status" | "analysis_status"
+  >,
+  "analysis_retryable"
+> & {
   reference_upload_status: "NOT_STARTED" | "UPLOAD_PENDING" | "READY";
   analysis_status: "NOT_READY" | "PENDING" | "READY" | "FAILED";
-  analysis_task_id?: string | null;
-  analysis_error_message?: string | null;
-  analysis_retryable?: boolean;
-  /** 只上传了抽出音轨的项目：音轨不是复刻参考视频，单独作为「提取文案」来源下发。 */
-  script_source_asset_id?: string | null;
 };
 
-export type UploadIntent = {
-  asset_id: string;
-  project_id: string;
-  storage_key?: string | null;
-  method: "PUT" | null;
-  url: string | null;
-  headers: Record<string, string>;
-  expires_at: string | null;
-  upload_required?: boolean;
-  /** 去重复用（无需上传）且用途为复刻时，服务端已自动排队的 AI 拆解任务。 */
-  analysis_task_id?: string | null;
-  analysis_task_status?: string | null;
-};
+// 命中已上传的复刻素材时，服务端可直接返回自动排队的拆解任务。
+export type UploadIntent = OptionalFields<
+  Omit<Schema["UploadIntentResponse"], "method">,
+  "upload_required"
+> & { method: "PUT" | null };
 
-export type MaterialItem = components["schemas"]["MaterialItem"];
+export type MaterialItem = Schema["MaterialItem"];
 // MATERIAL-UX-03：列表排序维度（镜像后端 MaterialSort Literal）。
 export type MaterialSort =
   | "created_desc"
   | "created_asc"
   | "title_asc"
   | "size_desc";
-export type MaterialPage = components["schemas"]["MaterialPage"];
-export type MaterialResolveResponse =
-  components["schemas"]["MaterialResolveResponse"];
-export type MaterialUpdate = components["schemas"]["MaterialUpdateRequest"];
-export type MaterialUploadIntent =
-  components["schemas"]["MaterialUploadIntentResponse"];
-export type MaterialGroupItem = components["schemas"]["MaterialGroupItem"];
-export type MaterialGroupsResponse =
-  components["schemas"]["MaterialGroupsResponse"];
+export type MaterialPage = Schema["MaterialPage"];
+export type MaterialResolveResponse = Schema["MaterialResolveResponse"];
+export type MaterialUpdate = Schema["MaterialUpdateRequest"];
+export type MaterialUploadIntent = Schema["MaterialUploadIntentResponse"];
+export type MaterialGroupItem = Schema["MaterialGroupItem"];
+export type MaterialGroupsResponse = Schema["MaterialGroupsResponse"];
 // MATERIAL-UX-05：标签聚合计数（/materials/tags）。
-export type MaterialTagItem = components["schemas"]["MaterialTagItem"];
+export type MaterialTagItem = Schema["MaterialTagItem"];
 // MATERIAL-UX-10 / T28：单素材使用记录（/materials/{id}/usages，按需请求）。
-// T28 起响应改为「生成来源 / 输入引用」双节，schema 快照尚未再生成，
-// 这里先行手写契约（与 server/app/materials.py 的 pydantic 模型一致）。
 export type MaterialUsageRole = "producer" | "consumer";
-export type MaterialUsage = components["schemas"]["MaterialUsage"];
-export type MaterialUsageSection = {
-  total: number;
-  items: MaterialUsage[];
-};
-export type MaterialUsagesResponse = {
-  producer: MaterialUsageSection;
-  reference: MaterialUsageSection;
-};
-export type MaterialBulkUpdate = components["schemas"]["MaterialBulkUpdate"];
-export type MaterialBulkRequest = components["schemas"]["MaterialBulkRequest"];
-export type MaterialBulkResult = components["schemas"]["MaterialBulkResult"];
+export type MaterialUsage = Schema["MaterialUsage"];
+export type MaterialUsageSection = Schema["MaterialUsageSection"];
+export type MaterialUsagesResponse = Schema["MaterialUsagesResponse"];
+export type MaterialBulkUpdate = Schema["MaterialBulkUpdate"];
+export type MaterialBulkRequest = Schema["MaterialBulkRequest"];
+export type MaterialBulkResult = Schema["MaterialBulkResult"];
 
-export type CompletedUpload = {
-  asset_id: string;
-  project_id: string;
-  status: string;
-  storage_uri?: string | null;
-  sha256: string;
-  size_bytes: number;
-  content_type: string;
+export type CompletedUpload = Omit<
+  Schema["CompleteUploadResponse"],
+  "metadata" | "analysis_task_status"
+> & {
   metadata: { duration_seconds: number };
-  analysis_task_id: string | null;
   analysis_task_status: AnalysisTask["status"] | null;
 };
 
-export type AnalysisVersion = {
-  id: string;
-  project_id: string;
-  asset_id: string | null;
-  kind: string;
-  version_number: number;
-  payload: Record<string, unknown>;
-  created_by_user_id: string | null;
-  created_at: string;
-};
+export type AnalysisVersion = Schema["VersionResponse"];
 
-export type AnalysisTask = {
-  id: string;
-  project_id: string;
-  asset_id: string;
+// 入队请求编号在存量任务和未带请求头的调用上为 null。
+export type AnalysisTask = Omit<Schema["AnalysisTaskResponse"], "status"> & {
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
-  attempt: number;
-  result_version_id: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  failure_phase: string | null;
-  retryable: boolean;
-  /** 入队时发起的 API 请求编号（P1-4）；存量任务与未带请求头的调用为 null。 */
-  request_id: string | null;
-  created_at: string;
-  updated_at: string;
-  started_at: string | null;
-  completed_at: string | null;
 };
 
 // 服务端对外序列化已把供应商名中性化（analysis_routes.external_version_payload），
@@ -546,21 +428,16 @@ export function readSourceReview(value: unknown): SourceReview | null {
 }
 
 export type ProjectMainCharacter = Omit<
-  components["schemas"]["ProjectMainCharacterResponse"],
+  Schema["ProjectMainCharacterResponse"],
   "character_snapshot"
 > & {
   character_snapshot: ProjectCharacterSnapshot;
 };
 
-export type ProjectCharacterAssetOption =
-  components["schemas"]["ProjectCharacterAssetOption"];
+export type ProjectCharacterAssetOption = Schema["ProjectCharacterAssetOption"];
 
-export type ProjectCharacterVersionOption = Omit<
-  components["schemas"]["ProjectCharacterVersionOption"],
-  "persona_snapshot_json"
-> & {
-  persona_snapshot_json: Record<string, unknown>;
-};
+export type ProjectCharacterVersionOption =
+  Schema["ProjectCharacterVersionOption"];
 
 export type ProjectCharacterSnapshot = {
   name?: string;
@@ -604,7 +481,7 @@ export type SourceFrameSelectionState = {
 };
 
 export type SourceFrameTask = Omit<
-  components["schemas"]["SourceFrameTaskResponse"],
+  Schema["SourceFrameTaskResponse"],
   "status"
 > & {
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
@@ -621,52 +498,29 @@ export class SourceFrameTaskFailedError extends Error {
 }
 
 export type SourceFrameCharacterFeatures =
-  components["schemas"]["SourceFrameCharacterFeatures"];
+  Schema["SourceFrameCharacterFeatures"];
 
-export type CharacterReferenceRecommendation = Omit<
-  components["schemas"]["CharacterReferenceRecommendation"],
-  "character_version_snapshot_json" | "recommendation_reason_json"
-> & {
-  character_version_snapshot_json: Record<string, unknown>;
-  recommendation_reason_json: Record<string, unknown>;
-};
+export type CharacterReferenceRecommendation =
+  Schema["CharacterReferenceRecommendation"];
 
-export type CharacterReferenceSelection = Omit<
-  components["schemas"]["CharacterReferenceSelection"],
-  "character_version_snapshot_json" | "recommendation_reason_json"
-> & {
-  character_version_snapshot_json: Record<string, unknown>;
-  recommendation_reason_json: Record<string, unknown>;
-};
+export type CharacterReferenceSelection = Schema["CharacterReferenceSelection"];
 
 export type SelectCharacterReferencesInput =
-  components["schemas"]["SelectCharacterReferencesRequest"];
+  Schema["SelectCharacterReferencesRequest"];
 
 export type FirstFrameModel = "gpt-image-2" | "nano-banana-pro-2k";
 
 export type GenerateFirstFramesInput = Omit<
-  components["schemas"]["EnqueueFirstFramesRequest"],
+  Schema["EnqueueFirstFramesRequest"],
   "idempotency_key"
 >;
 
-export type FirstFrameTaskStage =
-  components["schemas"]["FirstFrameTaskResponse"]["stage"];
+export type FirstFrameTaskStage = Schema["FirstFrameTaskResponse"]["stage"];
 
-export interface FirstFrameTask {
-  id: string;
-  project_id: string;
-  status: DurableImageTaskStatus;
-  stage: FirstFrameTaskStage;
-  attempt: number;
-  result_version_id: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  retryable: boolean;
-  created_at: string;
-  updated_at: string;
-  started_at: string | null;
-  completed_at: string | null;
-}
+export type FirstFrameTask = Omit<
+  Schema["FirstFrameTaskResponse"],
+  "status"
+> & { status: DurableImageTaskStatus };
 
 export type FirstFrameCandidate = {
   asset_id: string;
@@ -725,44 +579,22 @@ export type FirstFrameSelectionPayload = {
   first_frame_asset_id: string;
 };
 
-export type DownloadUrl = { url: string };
+export type DownloadUrl = Schema["DownloadUrlResponse"];
 
-export type PersonIdentity = components["schemas"]["PersonIdentity"];
-export type CharacterPersona = Omit<
-  components["schemas"]["CharacterPersona"],
-  "appearance_constraints_json"
-> & { appearance_constraints_json: Record<string, unknown> };
-export type CharacterVersion = Omit<
-  components["schemas"]["CharacterVersion"],
-  | "generation_params_json"
-  | "persona_snapshot_json"
-  | "publication_snapshot_json"
-> & {
-  generation_params_json: Record<string, unknown>;
-  persona_snapshot_json: Record<string, unknown>;
-  publication_snapshot_json: Record<string, unknown> | null;
-};
-export type CharacterAsset = Omit<
-  components["schemas"]["CharacterAsset"],
-  "auto_quality_json"
-> & { auto_quality_json: Record<string, unknown> };
-export type CharacterAssetReview =
-  components["schemas"]["CharacterAssetReview"];
-export type CharacterGenerationTask = Omit<
-  components["schemas"]["CharacterGenerationTask"],
-  "request_snapshot_json"
-> & { request_snapshot_json: Record<string, unknown> };
+export type PersonIdentity = Schema["PersonIdentity"];
+export type CharacterPersona = Schema["CharacterPersona"];
+export type CharacterVersion = Schema["CharacterVersion"];
+export type CharacterAsset = Schema["CharacterAsset"];
+export type CharacterAssetReview = Schema["CharacterAssetReview"];
+export type CharacterGenerationTask = Schema["CharacterGenerationTask"];
 export type IdentityUploadPurpose = "authorization" | "source";
-export type IdentityUploadIntent =
-  components["schemas"]["CreatedIdentityUploadIntent"];
-export type CompletedIdentitySource =
-  components["schemas"]["CompletedSourceImage"];
+export type IdentityUploadIntent = Schema["CreatedIdentityUploadIntent"];
+export type CompletedIdentitySource = Schema["CompletedSourceImage"];
 export type RequiredCharacterViewType =
-  components["schemas"]["CharacterGenerationTask"]["view_type"];
+  Schema["CharacterGenerationTask"]["view_type"];
 export type CharacterReviewDecision = "APPROVED" | "REJECTED";
 
-export type CharacterPersonaInput =
-  components["schemas"]["CharacterPersonaCreateRequest"];
+export type CharacterPersonaInput = Schema["CharacterPersonaCreateRequest"];
 
 export type CharacterVersionInput = {
   provider: string;
@@ -812,7 +644,7 @@ export async function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/health", "本地服务暂不可用");
 }
 
-export type StudioStats = components["schemas"]["StudioStatsResponse"];
+export type StudioStats = Schema["StudioStatsResponse"];
 
 /** 平台侧真实工作台统计（C6/C10a）：GET /api/studio/stats。
  * 统计可见普通生成和口播任务；播放/互动等外部平台数据不在其中。 */
@@ -843,27 +675,17 @@ export async function updateStudioNotificationPreferences(
 
 export type StudioDraftKind = "copy" | "oral" | "replica" | "publishing";
 
-export type StudioDraftCloudRecord = {
-  draft_kind: StudioDraftKind;
-  payload: Record<string, unknown>;
-  script_confirmed: boolean;
-  revision: number;
-  updated_at: string;
-};
+export type StudioDraftCloudRecord = Omit<
+  Schema["StudioDraftResponse"],
+  "draft_kind"
+> & { draft_kind: StudioDraftKind };
 
-export type StudioSavedScriptRecord =
-  components["schemas"]["SavedScriptResponse"];
+export type StudioSavedScriptRecord = Schema["SavedScriptResponse"];
 
-export type StudioSavedScriptInput = {
-  script_id: string;
-  title: string;
-  text: string;
-  original?: string | null;
-  version: number;
-  ip_id?: string | null;
-  source_project_id?: string | null;
-  source_kind?: string | null;
-};
+export type StudioSavedScriptInput = Omit<
+  Schema["SavedScriptRequest"],
+  "source_kind"
+> & { source_kind?: string | null };
 
 /** 云端工作草稿（C7）：GET /api/studio/drafts/{kind}，404 表示尚无草稿。 */
 export const getStudioDraft = workspace.byId<
@@ -932,7 +754,7 @@ export async function deleteStudioSavedScript(scriptId: string): Promise<void> {
 }
 
 export type ScriptFromAudioTask = Omit<
-  components["schemas"]["ScriptFromAudioTaskResponse"],
+  Schema["ScriptFromAudioTaskResponse"],
   "status"
 > & {
   status:
@@ -1312,7 +1134,7 @@ export async function createOralTask(
   );
 }
 
-export type OralTaskRecord = components["schemas"]["OralTaskResponse"];
+export type OralTaskRecord = Schema["OralTaskResponse"];
 
 export type OffsetPage<T> = {
   items: T[];
@@ -1328,7 +1150,7 @@ export async function listOralTasksPage({
 }: {
   limit?: number;
   offset?: number;
-} = {}): Promise<components["schemas"]["OralTaskPageResponse"]> {
+} = {}): Promise<Schema["OralTaskPageResponse"]> {
   const query = new URLSearchParams({
     limit: String(limit),
     offset: String(offset),
@@ -1922,13 +1744,12 @@ export async function applySavedGenerationPrompt(
   );
 }
 
-export type PromptPreviewInput = {
-  output_duration_seconds?: number;
-  resolution?: "768P" | "2K";
-  ratio?: GenerationRatio;
-};
+export type PromptPreviewInput = OptionalFields<
+  Omit<Schema["PromptPreviewRequest"], "output_duration_seconds">,
+  "ratio" | "resolution"
+> & { output_duration_seconds?: number };
 
-export type PromptPreviewResult = components["schemas"]["PromptPreviewResult"];
+export type PromptPreviewResult = Schema["PromptPreviewResult"];
 
 export async function previewGenerationPrompt(
   projectId: string,
@@ -2016,21 +1837,11 @@ export function defaultBatchProvider(): GenerationBatchInput["provider"] {
 // C2 独立创作（视频生成页）
 // ---------------------------------------------------------------------------
 
-export type IndependentCapabilities = {
-  extended_modes_enabled: boolean;
-  t2v_enabled: boolean;
-  i2v_enabled: boolean;
-  r2v_enabled: boolean;
-  last_frame_enabled: boolean;
-  max_reference_images: number;
-  max_reference_videos: number;
-  max_reference_audios: number;
-  max_quantity: number;
-  /** 768P 可选时长上限：16-30 秒长档（后台价目启用）开放时为 30，否则 15；
-   * 旧服务端/测试夹具缺省时前端按保守值 15 处理。2K 恒为 15（上游契约），
-   * 前端按分辨率分别取上限。 */
-  max_output_duration_seconds?: number;
-};
+// 768P 长档开放时上限 30 秒，旧响应缺省时按 15 秒。2K 始终按 15 秒。
+export type IndependentCapabilities = OptionalFields<
+  Omit<Schema["IndependentCapabilities"], "l2v_enabled">,
+  "max_output_duration_seconds"
+>;
 
 export const getIndependentCapabilities =
   workspace.get<IndependentCapabilities>(
@@ -2038,22 +1849,13 @@ export const getIndependentCapabilities =
     "读取视频生成能力失败",
   );
 
-export type IndependentVideoTaskInput = {
-  display_name: string;
-  mode: "t2v" | "i2v" | "l2v" | "r2v";
-  prompt_text: string;
-  first_frame_asset_id?: string | null;
-  last_frame_asset_id?: string | null;
-  reference_asset_ids?: string[];
-  output_duration_seconds: number;
-  resolution: "768P" | "2K";
-  ratio: GenerationRatio;
-  quantity: number;
-  idempotency_key: string;
-  quote_token?: string;
-  max_credits?: number;
-  provider?: "fake_h3" | "metaso";
-};
+export type IndependentVideoTaskInput = OptionalFields<
+  Omit<
+    Schema["IndependentVideoRequest"],
+    "display_name" | "quote_token" | "max_credits"
+  >,
+  "provider"
+> & { display_name: string; quote_token?: string; max_credits?: number };
 
 /** 幂等创建独立创作批次：成功后任务中心/进度轮询走既有批次通道。 */
 export async function createIndependentVideoTask(
@@ -2070,16 +1872,14 @@ export async function createIndependentVideoTask(
   );
 }
 
-export type SavedPromptItem = {
+export type SavedPromptItem = Omit<
+  Schema["SavedPromptListItem"],
+  "generation_context"
+> & {
   generation_context?: PromptGenerationContext & {
     mode?: H3Mode;
     generation_assets?: { label: string; purpose: string }[];
   };
-  id: string;
-  project_id: string;
-  name: string;
-  prompt_text: string;
-  created_at: string;
 };
 
 /** 跨项目「我的提示词」：独立创作页导入提示词的数据源。 */
@@ -2244,10 +2044,10 @@ export async function createGenerationTaskPreviewUrl(
   taskId: string,
   options: { verify?: boolean } = {},
 ): Promise<string> {
-  let response: components["schemas"]["GenerationTaskPreviewUrlResponse"];
+  let response: Schema["GenerationTaskPreviewUrlResponse"];
   try {
     response = await requestGenerationJson<
-      components["schemas"]["GenerationTaskPreviewUrlResponse"]
+      Schema["GenerationTaskPreviewUrlResponse"]
     >(
       `/api/generation-tasks/${encodeURIComponent(taskId)}/preview-url${
         options.verify ? "?verify=true" : ""
@@ -3375,7 +3175,7 @@ export const fetchAnalysisVersionById = workspace.byId<AnalysisVersion>(
 // ---------------------------------------------------------------------------
 
 export type ReplicaPromptTask = Omit<
-  components["schemas"]["ReplicaPromptTaskResponse"],
+  Schema["ReplicaPromptTaskResponse"],
   "status"
 > & {
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
@@ -3517,18 +3317,13 @@ export function readReplicaPromptShots(value: unknown): ReplicaPromptShot[] {
   return shots;
 }
 
-export type ReplicaPromptHistoryItem = {
-  id: string;
-  project_id: string;
-  asset_id: string | null;
-  kind: string;
-  version_number: number;
-  created_by_user_id: string | null;
-  created_at: string;
-};
+export type ReplicaPromptHistoryItem = Omit<
+  Schema["ReplicaPromptVersionResponse"],
+  "payload"
+>;
 
 export type ReplicaPromptVersion = Omit<
-  components["schemas"]["ReplicaPromptVersionResponse"],
+  Schema["ReplicaPromptVersionResponse"],
   "payload"
 > & {
   payload: ReplicaPromptResult & Record<string, unknown>;
@@ -3668,13 +3463,18 @@ export const listProjectCharacterVersions = workspace.byId<
   ProjectCharacterVersionOption[]
 >("/api/projects/:id/character-versions/available", "读取可用角色版本失败");
 
-export type ScriptRewriteResult = components["schemas"]["ScriptRewriteResult"];
+export type ScriptRewriteResult = Schema["ScriptRewriteResult"];
 
-export type ScriptRewriteTask = {
-  id: string;
-  project_id: string;
-  identity_id: string | null;
-  ip_profile_hash: string | null;
+export type ScriptRewriteTask = OptionalFields<
+  Omit<Schema["ScriptRewriteTaskResponse"], "status" | "ip_profile_snapshot">,
+  "instructions"
+> & {
+  status:
+    | "PENDING"
+    | "RUNNING"
+    | "SUCCEEDED"
+    | "FAILED"
+    | "SUBMISSION_UNCERTAIN";
   ip_profile_snapshot: {
     display_name: string;
     role: string;
@@ -3688,24 +3488,6 @@ export type ScriptRewriteTask = {
 
     profile_version: number;
   } | null;
-  source_asset_id: string | null;
-  source_text: string;
-  instructions?: string;
-  status:
-    | "PENDING"
-    | "RUNNING"
-    | "SUCCEEDED"
-    | "FAILED"
-    | "SUBMISSION_UNCERTAIN";
-  attempt: number;
-  result: ScriptRewriteResult | null;
-  error_code: string | null;
-  error_message: string | null;
-  retryable: boolean;
-  created_at: string;
-  updated_at: string;
-  started_at: string | null;
-  completed_at: string | null;
 };
 
 export async function rewriteProjectScript(
@@ -3784,56 +3566,31 @@ export class ScriptRewriteTaskError extends Error {
 }
 
 export type CharacterViewType =
-  | "FRONT_FACE"
-  | "FRONT_HALF"
-  | "FRONT_FULL"
-  | "LEFT_45"
-  | "LEFT_SIDE"
-  | "LEFT_45_FACE";
+  Schema["SimpleCharacterViewResponse"]["view_type"];
 
-export interface SimpleCharacterView {
-  view_type: CharacterViewType;
-  asset_id: string;
-}
+export type SimpleCharacterView = Schema["SimpleCharacterViewResponse"];
 
-export interface SimpleCharacterResult {
-  identity_id: string;
-  persona_id: string;
-  character_version_id: string;
-  publication_hash: string;
-  contact_sheet_asset_id: string;
-  generation_source: "image_provider" | "local_placeholder";
-  views: SimpleCharacterView[];
-}
+export type SimpleCharacterResult = Omit<
+  Schema["SimpleCharacterResponse"],
+  "generation_source"
+> & { generation_source: "image_provider" | "local_placeholder" };
 
-export interface SimpleLibraryEntry {
-  identity_id: string;
-  persona_id: string | null;
-  version_number: number | null;
-  display_name: string;
-  role: string;
-  service_scope: string;
-  target_audience: string;
-  expression_style: string;
-  audience_needs?: string;
-  factual_background?: string;
-  sample_script?: string;
-  forbidden_claims?: string;
-  owner_user_id: string | null;
-  status: string;
-  contact_sheet_asset_id: string | null;
-  generation_source: "image_provider" | "local_placeholder" | null;
-  /** 发布该版本时使用的绘图模式；重新生成默认沿用，首次建人仍取默认值。 */
-  model: string | null;
-  scene_look_count: number;
-  views: SimpleCharacterView[];
-}
+// model 为发布时的绘图模式，重新生成默认沿用，首次建人仍用默认模式。
+export type SimpleLibraryEntry = RequiredFields<
+  OptionalFields<
+    Omit<Schema["SimpleLibraryEntryResponse"], "generation_source">,
+    | "audience_needs"
+    | "factual_background"
+    | "sample_script"
+    | "forbidden_claims"
+  >,
+  "model"
+> & { generation_source: "image_provider" | "local_placeholder" | null };
 
-export interface SimpleLibraryPage {
-  items: SimpleLibraryEntry[];
-  next_cursor: string | null;
-  total: number;
-}
+export type SimpleLibraryPage = Omit<
+  Schema["SimpleLibraryPageResponse"],
+  "items"
+> & { items: SimpleLibraryEntry[] };
 
 export interface SimpleLibraryPageFilters {
   limit?: number;
@@ -3848,29 +3605,18 @@ export type DurableImageTaskStatus =
   | "FAILED"
   | "SUBMISSION_UNCERTAIN";
 
-export interface CharacterSheetTask {
-  id: string;
-  project_id: string | null;
-  identity_id: string | null;
+export type CharacterSheetTask = Omit<
+  Schema["CharacterSheetTaskResponse"],
+  "operation" | "status" | "result"
+> & {
   operation: "CREATE" | "REGENERATE" | "SCENE";
-  display_name: string;
   status: DurableImageTaskStatus;
-  attempt: number;
-  result_identity_id: string | null;
-  result_version_id: string | null;
   result:
     | SimpleCharacterResult
     | SimpleCharacterRegenerationResult
     | SimpleSceneLook
     | null;
-  error_code: string | null;
-  error_message: string | null;
-  retryable: boolean;
-  created_at: string;
-  updated_at: string;
-  started_at: string | null;
-  completed_at: string | null;
-}
+};
 
 function createRequestKey(prefix: string): string {
   const suffix =
@@ -4247,30 +3993,15 @@ export async function deleteSimpleSceneLook(
   }
 }
 
-export interface SimpleCharacterRegenerationResult {
-  identity_id: string;
-  persona_id: string;
-  character_version_id: string;
-  previous_version_id: string;
-  version_number: number;
-  publication_hash: string;
-  contact_sheet_asset_id: string;
-  generation_source: "image_provider" | "local_placeholder";
-  views: SimpleCharacterView[];
-}
+export type SimpleCharacterRegenerationResult = Omit<
+  Schema["SimpleCharacterRegenerationResponse"],
+  "generation_source"
+> & { generation_source: "image_provider" | "local_placeholder" };
 
-export interface SimpleSceneLook {
-  identity_id: string;
-  persona_id: string;
-  character_version_id: string;
-  scene_name: string;
-  scene_description: string;
-  costume_description: string;
-  contact_sheet_asset_id: string;
-  generation_source: "image_provider" | "local_placeholder";
-  views: SimpleCharacterView[];
-  published_at?: string | null;
-}
+export type SimpleSceneLook = Omit<
+  Schema["SimpleSceneLookResponse"],
+  "generation_source"
+> & { generation_source: "image_provider" | "local_placeholder" };
 
 // Re-run the identity-preserve contact sheet from the stored source photo.
 // The provider call can take 1–3 minutes, so reuse the analysis-sized budget.
@@ -4881,7 +4612,7 @@ export type MaterialCachedPreview = {
   cached: boolean;
   release: () => void;
 };
-type MaterialAssetMetadata = components["schemas"]["AssetResponse"];
+type MaterialAssetMetadata = Schema["AssetResponse"];
 type MaterialCacheContext = {
   scope: string;
   assetId?: string;
@@ -5422,7 +5153,7 @@ export async function getMaterialBatchPreviews(
     generations.set(assetId, await materialReadGeneration(context, assetId));
   }
   const authorized = await materialWait(
-    requestApiJson<components["schemas"]["DownloadUrlsResponse"]>(
+    requestApiJson<Schema["DownloadUrlsResponse"]>(
       "/api/assets/download-urls",
       "批量读取素材预览授权失败",
       {
@@ -5878,12 +5609,10 @@ export async function testProviderConnection(
   );
 }
 
-export type ProviderTestResult = {
-  status: string;
-  provider: string;
-  test_kind: string;
-  account_credit?: number;
-};
+export type ProviderTestResult = Omit<
+  Schema["ProviderTestResult"],
+  "account_credit"
+> & { account_credit?: number };
 
 export async function downloadDiagnosticReport(
   downloadUrl: string,
@@ -6014,45 +5743,29 @@ export type StudioMessageTone =
   | "warning"
   | "info"
   | "neutral";
-export type StudioBillingStyle = "per_item" | "daily" | "off";
-export type StudioMessageAction = components["schemas"]["StudioMessageAction"];
-export type StudioMessage = {
-  id: string;
-  category: StudioMessageCategory;
-  kind: string;
-  title: string;
-  summary: string;
-  tone: StudioMessageTone;
-  status_label: string;
-  occurred_at: string;
-  unread: boolean;
-  amount_credits: number | null;
-  detail: string | null;
-  action: StudioMessageAction | null;
-};
-export type StudioMessagesPage = {
+export type StudioBillingStyle =
+  Schema["StudioNotificationPreferences"]["billing_style"];
+export type StudioMessageAction = Schema["StudioMessageAction"];
+export type StudioMessage = RequiredFields<
+  Omit<Schema["StudioMessageItem"], "category" | "tone">,
+  "amount_credits" | "detail" | "action"
+> & { category: StudioMessageCategory; tone: StudioMessageTone };
+export type StudioMessagesPage = Omit<
+  Schema["StudioMessagesPage"],
+  "items" | "muted" | "billing_style"
+> & {
   items: StudioMessage[];
-  total: number;
-  unread_count: number;
-  by_category: Record<string, number>;
-  has_more: boolean;
-  enabled: boolean;
   muted: string[];
   billing_style: StudioBillingStyle;
 };
-export type StudioMessagesSummary = {
-  total_unread: number;
-  by_category: Record<string, number>;
-  enabled: boolean;
-  muted: string[];
-  billing_style: StudioBillingStyle;
-};
-export type StudioMessagePreferences = {
-  enabled: boolean;
-  muted: StudioMessageCategory[];
-  billing_style: StudioBillingStyle;
-  balance_threshold: number;
-};
+export type StudioMessagesSummary = Omit<
+  Schema["StudioMessagesSummary"],
+  "muted" | "billing_style"
+> & { muted: string[]; billing_style: StudioBillingStyle };
+export type StudioMessagePreferences = RequiredFields<
+  Schema["StudioNotificationPreferences"],
+  "muted"
+>;
 
 export function getStudioMessages(
   params: {
@@ -6108,20 +5821,14 @@ export function updateStudioMessagePreferences(
     },
   );
 }
-export type WorkspaceSearchItem = {
-  id: string;
-  kind: WorkspaceSearchKind;
-  title: string;
-  description: string;
-  platform: ViralPlatform | null;
-  person: SimpleLibraryEntry | null;
-};
-export type WorkspaceSearchPage = {
-  items: WorkspaceSearchItem[];
-  total: number;
-  page: number;
-  page_size: number;
-};
+export type WorkspaceSearchItem = Omit<
+  Schema["StudioSearchItem"],
+  "platform" | "person"
+> & { platform: ViralPlatform | null; person: SimpleLibraryEntry | null };
+export type WorkspaceSearchPage = Omit<
+  Schema["StudioSearchResponse"],
+  "items"
+> & { items: WorkspaceSearchItem[] };
 
 export function searchWorkspace(
   query: string,
@@ -7053,17 +6760,14 @@ function isShotCard(value: unknown): value is ShotCard {
 // persistence lands with T29's credential adapter in the Tauri layer.
 // ---------------------------------------------------------------------------
 
-type CustomerActivationResponse =
-  components["schemas"]["CustomerActivationResponse"];
-type CustomerLoginResponse = components["schemas"]["LoginResponse"] & {
+type CustomerActivationResponse = Schema["CustomerActivationResponse"];
+type CustomerLoginResponse = Schema["LoginResponse"] & {
   /** CSRF handle returned only when upgrading an existing browser login. */
   device_token?: string;
 };
-type CustomerHeartbeatResponse = components["schemas"]["HeartbeatResponse"];
-export type CustomerDeviceListResponse =
-  components["schemas"]["DeviceListResponse"];
-type CustomerPairingApproveResponse =
-  components["schemas"]["PairingApproveResponse"];
+type CustomerHeartbeatResponse = Schema["HeartbeatResponse"];
+export type CustomerDeviceListResponse = Schema["DeviceListResponse"];
+type CustomerPairingApproveResponse = Schema["PairingApproveResponse"];
 
 // Task list §10.1: the single SESSION_EXPIRED_EVENT of the internal lane is
 // split into expired / replaced / revoked so the customer workspace can show
@@ -7466,8 +7170,7 @@ export type CustomerActivateInput = {
   requestId?: string;
 };
 
-export type CustomerPasswordSession =
-  components["schemas"]["CustomerPasswordLoginResponse"];
+export type CustomerPasswordSession = Schema["CustomerPasswordLoginResponse"];
 
 export async function customerRegister(
   username: string,
@@ -7730,9 +7433,9 @@ function requireWalletPricing(wallet: OpenApiWalletSnapshot): WalletSnapshot {
   return wallet as WalletSnapshot;
 }
 
-export type CustomerProfile = components["schemas"]["CustomerProfileResponse"];
+export type CustomerProfile = Schema["CustomerProfileResponse"];
 
-export type CustomerPasswordState = components["schemas"]["PasswordState"];
+export type CustomerPasswordState = Schema["PasswordState"];
 export async function customerPasswordState(
   credential: CustomerSessionCredential,
 ): Promise<CustomerPasswordState> {
@@ -7830,11 +7533,8 @@ export async function customerUpdateProfile(
 /** Phase 3b 功能权限载荷：null = 全允许（无权限行）。与后端
  * ``SetSubAccountPermissionsRequest`` 三字段一致（业务键见
  * ``sub_account_permissions.BUSINESS_FEATURES``）。 */
-export type CustomerSubAccountPermissions = {
-  businesses: string[];
-  allow_api_keys: boolean;
-  allow_publish_accounts: boolean;
-};
+export type CustomerSubAccountPermissions =
+  Schema["SetSubAccountPermissionsRequest"];
 
 export type CustomerSubAccount = {
   id: string;
@@ -7994,19 +7694,15 @@ export type CustomerSubAccountSummary = {
   transaction_count: number;
 };
 
-/**
- * 生成契约（`client/src/generated/api.ts`）尚未包含 B3 新增的 `sub_account_summary`，
- * 这里按后端 `WalletTransactionPage` 的真实形状在客户端补齐。契约重生成后可以删掉
- * 这个别名——它只是让「不该存在的字段」有一个明确的落点。
- */
+// 将宽松字典限定为客户侧实际使用的子账号汇总。
 export type CustomerWalletTransactionPage = WalletTransactionPage & {
   sub_account_summary?: CustomerSubAccountSummary[] | null;
 };
 
 /** 合并后的一条流水：一个计费周期（一条任务）或一笔独立记账。 */
-export type WalletLedgerEntry = components["schemas"]["WalletLedgerEntry"];
+export type WalletLedgerEntry = Schema["WalletLedgerEntry"];
 export type WalletLedgerOutcome = WalletLedgerEntry["outcome"];
-export type WalletLedgerPage = components["schemas"]["WalletLedgerPage"];
+export type WalletLedgerPage = Schema["WalletLedgerPage"];
 /** 结果筛选：`refunded` 含按实际用量结算（有退回）与整笔退回，`posted` 是入账 / 转换 / 调账。 */
 export type WalletLedgerOutcomeFilter =
   | "pending"
@@ -8015,7 +7711,7 @@ export type WalletLedgerOutcomeFilter =
   | "posted";
 /** 同上：`sub_account_summary` 在生成契约里是宽松字典，这里收窄到真实形状。 */
 export type CustomerWalletLedgerPage = Omit<
-  components["schemas"]["WalletLedgerPage"],
+  Schema["WalletLedgerPage"],
   "sub_account_summary"
 > & {
   sub_account_summary?: CustomerSubAccountSummary[] | null;
@@ -8057,11 +7753,8 @@ export async function customerListWalletLedger(
  * 这里刻意不走 `customerJson`——那个助手按 JSON 解析响应，而 CSV 是文本流。
  */
 /** 近 N 天按业务汇总的消费构成（方案 F / P1#10）。 */
-export type CustomerConsumptionByBusiness = {
-  days: number;
-  total_credits: number;
-  items: { business: string; credits: number }[];
-};
+export type CustomerConsumptionByBusiness =
+  Schema["ConsumptionByBusinessResponse"];
 
 export async function customerGetConsumptionByBusiness(
   credential: CustomerSessionCredential,
@@ -8151,20 +7844,11 @@ export async function customerListRechargeOrders(
 }
 
 /** 客户可见的充值套餐档位（GET /api/customer/recharge-packages，仅启用行）。 */
-export type CustomerRechargePackage = {
-  id: string;
-  name: string;
-  amount_fen: number;
-  credits: number;
-  /** 折扣率 4 位小数字符串（如 "0.9000"）；null = 无权益档位。 */
-  discount_rate: string | null;
-  discount_interfaces: string[];
-  sort_order: number;
-  is_active: boolean;
-  version: number;
-  created_at: string | null;
-  updated_at: string | null;
-};
+// 套餐折扣为四位小数，null 表示无权益档位。
+export type CustomerRechargePackage = RequiredFields<
+  Omit<Schema["RechargePackageView"], "available_from" | "available_to">,
+  "created_at" | "updated_at"
+>;
 
 /** 管理员配置的充值套餐（客户只读）。 */
 export async function customerListRechargePackages(
@@ -8207,8 +7891,7 @@ export async function customerCreateRechargeOrder(
   return body;
 }
 
-export type CustomerPaymentCode =
-  components["schemas"]["CustomerPaymentCodeResponse"];
+export type CustomerPaymentCode = Schema["CustomerPaymentCodeResponse"];
 
 /** Generate a display-only QR code for an owned pending recharge order.
  * Merchant credentials and signed protocol fields remain on the server. */
@@ -8425,102 +8108,56 @@ export type ViralSort = "hot" | "latest";
 /** 搜索时间范围（跨平台中立枚举；两个平台由服务端映射到各自的取值）。 */
 export type ViralSearchTimeRange = "all" | "day" | "week" | "half_year";
 
-export type ViralVideoItem = {
-  homepageFeatured?: boolean;
-  homepageRank?: number | null;
-  homepageStartsAt?: string | null;
-  homepageEndsAt?: string | null;
-  /** 已推送到客户前端的发布标记（管理员上传/手工推送后非空）。 */
-  pushedAt?: string | null;
-  platform: ViralPlatform;
-  videoId: string;
-  category: string;
-  title: string;
-  sourceDescription?: string | null;
-  author: string;
-  authorAvatar: string | null;
-  verified: boolean;
-  coverUrl: string | null;
-  durationMs: number;
-  likes: number | null;
-  statisticsUpdatedAt?: string | null;
-  statisticsCheckedAt?: string | null;
-  statisticsStatus?: "updated" | "partial" | "failed" | "unknown";
-  statisticsSource?: string | null;
-  comments: number | null;
-  shares: number | null;
-  collects: number | null;
-  publishedAt: number | null;
-  publishedDisplay: string | null;
-  likeDisplay: string | null;
-  tags: string[];
-  hasPlayableAudio: boolean;
-  /** 「查看详情」已购买：同一付费账号同一条视频只扣一次，卡片据此免报价。 */
-  detailCharged?: boolean;
-  /** 源平台播放地址；真实列表播放统一由服务端媒体管线转存后使用。 */
-  playUrl: string | null;
-  isFavorite?: boolean;
-  availability?: "available" | "unavailable" | "hidden";
-};
+// pushedAt 标记已推送，detailCharged 只反映本账号的历史购买。播放仍走服务端转存。
+export type ViralVideoItem = RequiredFields<
+  OptionalFields<
+    Omit<Schema["ViralVideoItem"], "native" | "platform">,
+    | "homepageFeatured"
+    | "sourceDescription"
+    | "statisticsStatus"
+    | "detailCharged"
+    | "isFavorite"
+    | "availability"
+  >,
+  "playUrl"
+> & { platform: ViralPlatform };
 
-export type ViralListResponse = {
-  platform: ViralPlatform;
-  sort: ViralSort;
-  categories: string[];
-  items: ViralVideoItem[];
-  fetchedAt: string | null;
-  dataVersion?: string | null;
-  source?: "database";
-  stale?: boolean;
-  refreshing?: boolean;
-  refreshError?: string | null;
-  hasMore?: boolean;
-  nextCursor?: string | null;
-  total?: number;
-  serverTime?: string | null;
-  nextChangeAt?: string | null;
-};
+export type ViralListResponse = OptionalFields<
+  Omit<Schema["ViralListResponse"], "platform" | "sort" | "items">,
+  | "dataVersion"
+  | "source"
+  | "stale"
+  | "refreshing"
+  | "hasMore"
+  | "nextCursor"
+  | "total"
+> & { platform: ViralPlatform; sort: ViralSort; items: ViralVideoItem[] };
 
 /** 一次搜索的计费回执：本次实际扣分与服务单位（服务端权威值，客户端只展示）。 */
-export type ViralSearchBilling = {
-  charged: number;
-  unit: string;
-};
+export type ViralSearchBilling = Schema["ViralSearchBilling"];
 
-export type ViralSearchResponse = {
-  items: ViralVideoItem[];
-  cursor: string | null;
-  hasMore: boolean;
-  billing: ViralSearchBilling;
-};
+export type ViralSearchResponse = Omit<
+  Schema["ViralSearchResponse"],
+  "items"
+> & { items: ViralVideoItem[] };
 
-export type ViralFavoritesResponse = {
-  items: ViralVideoItem[];
-  total: number;
-  hasMore?: boolean;
-  nextCursor?: string | null;
-};
+export type ViralFavoritesResponse = OptionalFields<
+  Omit<Schema["ViralFavoritesResponse"], "items">,
+  "hasMore" | "nextCursor"
+> & { items: ViralVideoItem[] };
 
-export type ViralFavoriteResponse = {
-  isFavorite: boolean;
-};
+export type ViralFavoriteResponse = Schema["ViralFavoriteMutationResponse"];
 
 export type ViralDetailResponse = { item: ViralVideoItem } | ViralVideoItem;
 
 /** 「查看详情」的计费回执（服务端权威值，客户端只展示）。 */
-export type ViralDetailBilling = {
-  charged: number;
-  unit: string;
-  /** 同一条视频对同一个付费账号只扣一次：true 表示复用既有购买、本次未扣费。 */
-  deduped: boolean;
-  /** 已下架 / 不可用的内容不计费，供界面区分「已购买」与「本次不计费」。 */
-  billable: boolean;
-};
+// 查看详情免费，charged 为 0，billable 为假，deduped 只反映历史购买。
+export type ViralDetailBilling = Schema["ViralDetailBilling"];
 
-export type ViralDetailViewResponse = {
-  item: ViralVideoItem;
-  billing: ViralDetailBilling;
-};
+export type ViralDetailViewResponse = Omit<
+  Schema["ViralDetailViewResponse"],
+  "item"
+> & { item: ViralVideoItem };
 
 export type ViralListOptions = {
   keyword?: string;
@@ -8529,23 +8166,21 @@ export type ViralListOptions = {
   cursor?: string;
 };
 
-export type ViralMediaResponse = {
-  kind: "audio" | "video";
-  url: string;
-  contentType: string;
-  cacheHit: boolean;
-  video?: ViralVideoItem | null;
-};
+export type ViralMediaResponse = Omit<
+  Schema["ViralMediaResponse"],
+  "kind" | "video"
+> & { kind: "audio" | "video"; video?: ViralVideoItem | null };
 
-export type ViralStatisticsResponse = {
-  items: ViralVideoItem[];
-};
+export type ViralStatisticsResponse = Omit<
+  Schema["ViralStatisticsResponse"],
+  "items"
+> & { items: ViralVideoItem[] };
 
 export type ViralImportPurpose = "copy" | "replica";
-export type ViralLinkResolution = {
-  item: ViralVideoItem;
-  importIdempotencyKey: string;
-};
+export type ViralLinkResolution = Omit<
+  Schema["ViralLinkResolutionResponse"],
+  "item"
+> & { item: ViralVideoItem };
 export type ViralImportTask = {
   id?: string;
   taskId?: string;
@@ -8703,14 +8338,7 @@ export function fetchViralVideo(
   );
 }
 
-/**
- * 打开爆款视频详情（按次计费）。
- *
- * 详情与互动统计字段在同一个响应里返回，所以只算一次「查看详情」；同一条视频对
- * 同一个付费账号只扣一次，已购买过的条目重放会命中服务端去重台账（``billing``
- * 里 ``deduped=true``、``charged=0``）。失败（未配置资费 / 积分不足 / 视频不可用）
- * 不扣费，调用方据 ``billing.billable`` 与 ``deduped`` 区分展示口径。
- */
+/** 免费读取详情和互动统计，复制文案与获取源视频另按各自规则计费。 */
 export function openViralVideoDetail(
   platform: ViralPlatform,
   videoId: string,
@@ -8812,27 +8440,15 @@ export function resolveViralLink(
 // ---------------------------------------------------------------------------
 
 export type H3Mode = "T2VA" | "I2VA" | "FL2VA" | "L2VA" | "Ref2VA";
-export type PromptGenerationContext = {
-  route: "text_image" | "reference" | "replica";
-  duration_seconds: number;
-  ratio?: GenerationRatio;
-  // 分辨率仅作为优化器的清晰度预期上下文，不写进提示词正文。
-  resolution?: "768P" | "2K" | null;
-  project_id?: string | null;
-  analysis_version_id?: string | null;
-  shot_card_version_id?: string | null;
-  script_version_id?: string | null;
-  source_asset_id?: string | null;
-  first_frame_asset_id?: string | null;
-  last_frame_asset_id?: string | null;
-  references?: { asset_id: string; purpose: string }[];
-  instructions?: string;
-};
-export type PromptOptimizeInput = PromptGenerationContext & {
-  idempotency_key: string;
-  editor_revision: number;
-  prompt_text: string;
-};
+// 分辨率只约束优化器的清晰度预期，不写入提示词正文。
+export type PromptGenerationContext = OptionalFields<
+  Schema["GenerationContext"],
+  "ratio" | "instructions"
+>;
+export type PromptOptimizeInput = OptionalFields<
+  Schema["PromptOptimizeRequest"],
+  "ratio" | "instructions"
+>;
 /** 核对区的一行提示：假设清单与用途待确认共用，字段与服务端 Issue 一致。 */
 export type PromptReviewNote = {
   code: string;
@@ -8942,15 +8558,10 @@ export function fetchViralCacheReclaim(
 }
 
 /** 源站直链下发结果（`decodeKey` 视频号专用，必须与 `fullUrl` 同批使用）。 */
-export type ViralVideoSource = {
-  platform: ViralPlatform;
-  videoId: string;
-  fullUrl: string;
-  decodeKey: string | null;
-  contentType: string;
-  expiresAt: string;
-  billing: { charged: number; unit: string };
-};
+export type ViralVideoSource = RequiredFields<
+  Omit<Schema["ViralSourceResponse"], "platform">,
+  "decodeKey"
+> & { platform: ViralPlatform };
 
 /**
  * 取源站直链，供客户端自行下载（视频号另需 `decodeKey` 本地解密）。
@@ -8982,17 +8593,8 @@ export function fetchViralVideoSource(
 }
 
 /** 提取记录条目：文案工坊「提取记录」页签的数据行（新→旧，最多 50 条）。 */
-export type ViralCopyExtractionRecord = {
-  platform: string;
-  videoId: string;
-  title: string;
-  lastExtractedAt: string;
-  times: number;
-  /** 正文来自本人最近一次成功任务的 result_json，恒可复用；类型保留 null
-   * 兼容旧 schema，实际为空时界面按「暂无正文」兜底展示。 */
-  text: string | null;
-  updatedAt: string | null;
-};
+// text 来自本人最近一次成功提取，旧数据为空时展示「暂无正文」。
+export type ViralCopyExtractionRecord = Schema["ViralCopyExtractionRecord"];
 
 /**
  * 我的文案提取记录（2026-11-11 极简化）：数据源换成本人 script_from_audio_tasks
@@ -9011,19 +8613,15 @@ export function fetchViralCopyExtractions(): Promise<{
 }
 
 /** 「我的搜索记录」条目：发现记录左联内容池，视频已删除时 video 为 null。 */
-export type ViralSearchDiscoveryItem = {
-  platform: ViralPlatform;
-  videoId: string;
-  keyword: string;
-  searchedAt: string;
-  video: ViralVideoItem | null;
-};
+export type ViralSearchDiscoveryItem = Omit<
+  Schema["ViralDiscoveryItem"],
+  "platform" | "video"
+> & { platform: ViralPlatform; video: ViralVideoItem | null };
 
-export type ViralSearchDiscoveriesResponse = {
-  date: string;
-  total: number;
-  items: ViralSearchDiscoveryItem[];
-};
+export type ViralSearchDiscoveriesResponse = Omit<
+  Schema["ViralDiscoveriesResponse"],
+  "items"
+> & { items: ViralSearchDiscoveryItem[] };
 
 /**
  * 我的搜索记录（按天，默认今天·上海时区）：纯读路径，不计费。
@@ -9113,16 +8711,10 @@ export function fetchViralVideoStatistics(
 // （/publish/browser/accounts）与发布记录（/publish/records，见下文）为准。
 // ---------------------------------------------------------------------------
 
-export type PublishAccountItem = {
-  id: string;
-  platform: "douyin" | "wechat_channels";
-  display_name: string;
-  status: "connected" | "invalid";
-  last_verified_at: string | null;
-  error_message: string | null;
-  security_sdk_required: boolean;
-  created_at: string;
-};
+export type PublishAccountItem = Omit<
+  Schema["PublishAccountResponse"],
+  "platform" | "status"
+> & { platform: "douyin" | "wechat_channels"; status: "connected" | "invalid" };
 
 export async function listPublishAccounts(): Promise<PublishAccountItem[]> {
   return requestApiJson<{ accounts: PublishAccountItem[] }>(
@@ -9160,44 +8752,18 @@ export async function verifyPublishAccount(accountId: string): Promise<void> {
   );
 }
 
-export type CustomerApiKey = {
-  id: string;
-  token_group_id: string;
-  credential_version: number;
-  key_prefix: string;
-  label: string;
-  scopes: string[];
-  created_at: string;
-  last_used_at: string | null;
-  revoked_at: string | null;
-  is_default: boolean;
-  total_consumed_credits: number;
-  /** T29 组织视图：key 归属者（本人 key=自己；母账号会看到子账号的 key）。 */
-  owner_user_id?: string;
-  owner_label?: string;
-};
+// 母账号可见子账号的密钥归属，旧响应可能不含归属字段。
+export type CustomerApiKey = OptionalFields<
+  Schema["ApiKeyRecordResponse"],
+  "owner_user_id" | "owner_label"
+>;
 
-export type CustomerCreditConfig = {
-  video_768p?: number | null;
-  video_2k?: number | null;
-  oral?: number | null;
-  points_per_yuan: number;
-  discount_basis_points?: number;
-  consumption_rounding?: "ceil" | "floor";
-};
-export type CustomerPricing = {
-  version: number;
-  configured: boolean;
+export type CustomerCreditConfig = OptionalFields<
+  Schema["PricingConfig"],
+  "discount_basis_points" | "consumption_rounding"
+>;
+export type CustomerPricing = Omit<Schema["PricingResponse"], "config"> & {
   config: CustomerCreditConfig | null;
-  prices: Array<{
-    subject: string;
-    name: string;
-    specification: string;
-    unit: string;
-    unit_credits: number;
-    configurable: boolean;
-  }>;
-  recharge_rounding: string;
 };
 
 export const getWorkspacePricing = workspace.get<CustomerPricing>(
@@ -9212,18 +8778,12 @@ export async function customerGetPricing(
     await customerJson<CustomerPricing>("/api/customer/pricing", { credential })
   ).body;
 }
-export type CreatedCustomerApiKey = CustomerApiKey & {
-  plaintext: string | null;
-};
-export type CustomerCenterSummary = {
-  user_id: string;
-  available_credits: number;
-  reserved_credits: number;
-  total_consumed_credits: number;
-  /** 累计退回：失败与多暂扣的部分已回到可用积分的总数。 */
-  total_returned_credits: number;
-  active_tokens: number;
-};
+export type CreatedCustomerApiKey = OptionalFields<
+  Schema["CreatedApiKeyResponse"],
+  "owner_user_id" | "owner_label"
+>;
+// 累计退回包含失败和多暂扣后已退回可用余额的积分。
+export type CustomerCenterSummary = Schema["CustomerCenterSummaryResponse"];
 export async function customerGetCenterSummary(
   credential: CustomerSessionCredential,
 ): Promise<CustomerCenterSummary> {
@@ -9301,10 +8861,7 @@ export async function customerRevokeAllApiKeys(
 }
 
 // CW-062 B4 账号安全：自助改密 / 退出所有设备 / 最近登录记录。
-export type CustomerPasswordChangeResult = {
-  changed: boolean;
-  sessions_revoked: number;
-};
+export type CustomerPasswordChangeResult = Schema["PasswordChangeResponse"];
 export async function customerChangePassword(
   credential: CustomerSessionCredential,
   input: { currentPassword: string; newPassword: string },
@@ -9337,7 +8894,7 @@ export async function customerRevokeAllSessions(
     )
   ).body;
 }
-export type CustomerSessionEvent = components["schemas"]["SessionEventItem"];
+export type CustomerSessionEvent = Schema["SessionEventItem"];
 export async function customerListLoginHistory(
   credential: CustomerSessionCredential,
   limit: number,
@@ -9356,24 +8913,14 @@ export async function customerListLoginHistory(
 // 契约见 server/app/customer_email_routes.py。
 // ---------------------------------------------------------------------------
 
-export type CustomerEmailState = {
-  email: string | null;
-  verified_at: string | null;
-  /** 子账号不能绑定（密码由主账号管理），界面据此不展示引导。 */
-  can_bind: boolean;
-  /** 发信未配置时不引导绑定：绑了也收不到码，只会制造一次失败体验。 */
-  service_available: boolean;
-};
+// 子账号由主账号管理密码。子账号或未配置发信时不引导绑定邮箱。
+export type CustomerEmailState = Schema["EmailStateResponse"];
 
-export type CustomerEmailCodeSent = components["schemas"]["CodeSentResponse"];
+export type CustomerEmailCodeSent = Schema["CodeSentResponse"];
 
-export type CustomerForgotPasswordResult =
-  components["schemas"]["ForgotPasswordResponse"];
+export type CustomerForgotPasswordResult = Schema["ForgotPasswordResponse"];
 
-export type CustomerPasswordResetResult = {
-  reset: boolean;
-  sessions_revoked: number;
-};
+export type CustomerPasswordResetResult = Schema["ResetPasswordResponse"];
 
 export async function customerEmailState(
   credential: CustomerSessionCredential,
@@ -9459,59 +9006,30 @@ export type PublishRecordStatus =
   | "failed"
   | "cancelled";
 
-export type PublishRecordItem = {
-  id: string;
-  platform: components["schemas"]["BrowserAccount"]["platform"];
-  account_id: string | null;
-  account_username: string | null;
-  video_asset_id: string;
-  cover_asset_id: string | null;
-  title: string;
-  description: string;
-  tags: string[];
-  scheduled_at: string | null;
+// 外部提交结果未知时用稳定的请求标识与平台核对。
+export type PublishRecordItem = Omit<
+  Schema["PublishRecordResponse"],
+  "platform" | "status" | "delivery_mode"
+> & {
+  platform: Schema["BrowserAccount"]["platform"];
   status: PublishRecordStatus;
   delivery_mode: "api" | "browser" | null;
-  platform_item_id: string | null;
-  platform_short_url: string | null;
-  platform_status: string | null;
-  stats: Record<string, unknown> | null;
-  stats_synced_at: string | null;
-  sync_requested: boolean;
-  error_message: string | null;
-  published_at: string | null;
-  attempt_count: number;
-  /** T23：本次外部提交的稳定请求标识，结果未知时凭它与平台核对。 */
-  submission_key: string | null;
-  created_at: string;
-  updated_at: string;
 };
 
-export type PublishSummary = {
-  published_total: number;
-  queued_total: number;
-  failed_total: number;
-  /** T23：结果未知（提交已发出但未确认），等待人工核对，不计入成败。 */
-  unknown_total: number;
-  play_total: number;
-  like_total: number;
-};
+// 提交结果未知时等待人工核对，暂不计入成败。
+export type PublishSummary = Schema["PublishSummaryResponse"];
 
-export type PublishRecordCreateInput = {
-  account_id: string;
-  video_material_id: string;
-  cover_material_id?: string | null;
-  title: string;
-  description: string;
+export type PublishRecordCreateInput = Omit<
+  Schema["PublishRecordCreateRequest"],
+  "tags" | "publish_confirmed"
+> & {
   tags: string[];
-  scheduled_at?: string | null;
-  options?: Record<string, unknown>;
-  publish_confirmed?: components["schemas"]["PublishRecordCreateRequest"]["publish_confirmed"];
+  publish_confirmed?: Schema["PublishRecordCreateRequest"]["publish_confirmed"];
 };
 
 const PUBLISH_RECORDS_BASE = "/api/studio/publish/records";
 
-export type PublishCopyInput = components["schemas"]["PublishCopyRequest"];
+export type PublishCopyInput = Schema["PublishCopyRequest"];
 
 export async function optimizePublishCopy(
   input: PublishCopyInput,
@@ -9612,8 +9130,7 @@ export interface ReplicaPipelineQuote {
   fingerprint: string;
 }
 
-export type ReplicaTotalQuote =
-  components["schemas"]["ReplicaTotalQuoteResponse"];
+export type ReplicaTotalQuote = Schema["ReplicaTotalQuoteResponse"];
 
 export function quoteReplicaTotal(input: {
   platform: string;

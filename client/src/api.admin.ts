@@ -19,11 +19,16 @@ import {
   clearAdminCsrfToken,
   getAdminCsrfToken,
   notifyAdminSessionExpired,
+  type OptionalFields,
+  type RequiredFields,
   resolveManagedMediaUrl,
   setAdminCsrfToken,
 } from "./api";
 import { apiBaseUrl } from "./apiBase";
 import { createControlRequest } from "./controlRequest";
+import type { components } from "./generated/api";
+
+type Schema = components["schemas"];
 
 export async function getCustomerPricing(): Promise<CustomerPricing> {
   const response = await requestControl(
@@ -52,18 +57,11 @@ export function updateCustomerPricing(
 }
 
 /** 充值套餐的写入草稿（管理端新建/更新共用；客户侧类型同名复用）。 */
-export type RechargePackageDraft = {
-  name: string;
-  amount_fen: number;
-  credits: number;
-  /** 折扣率 4 位小数字符串（如 "0.9000"）；null = 无折扣档位。 */
-  discount_rate: string | null;
-  discount_interfaces: string[];
-  sort_order: number;
-  available_from?: string | null;
-  available_to?: string | null;
-  is_active: boolean;
-};
+// 折扣率为四位小数字符串，null 表示无折扣档位。
+export type RechargePackageDraft = RequiredFields<
+  Omit<Schema["RechargePackageWrite"], "confirm" | "reason" | "discount_rate">,
+  "discount_interfaces"
+> & { discount_rate: string | null };
 
 /** 管理端套餐列表（含停用行；GET /api/control/settings/recharge-packages）。 */
 export async function listRechargePackages(): Promise<
@@ -117,7 +115,6 @@ import type {
   ProviderName,
   ProviderTestResult,
 } from "./api";
-import type { components } from "./generated/api";
 
 export type CustomerPaymentSettings = Pick<ControlSettings, "billing" | "zpay">;
 export async function getCustomerPaymentSettings(): Promise<CustomerPaymentSettings> {
@@ -191,13 +188,7 @@ export function updateCustomerPaymentZPay(
     "PATCH",
   );
 }
-export type AccountCreditSummary = {
-  user_id: string;
-  available_credits: number;
-  reserved_credits: number;
-  total_consumed_credits: number;
-  software_consumed_credits: number;
-  other_consumed_credits: number;
+export type AccountCreditSummary = Omit<Schema["AccountSummary"], "tokens"> & {
   tokens: CustomerApiKey[];
 };
 export function reconcileAccountRecharge(
@@ -382,27 +373,13 @@ export async function adminRead<T>(path: string, fallback: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export interface AdminRechargeOrder {
-  id: string;
-  user_id: string;
-  username: string;
-  display_name?: string;
-  order_no: string;
-  status: "PENDING" | "PAID" | "FAILED" | "CLOSED";
-  amount_fen: number;
-  credits: number;
-  channel: string;
-  provider: string;
-  /** ZPay settles here; a WeChat Native order keeps it null by constraint. */
-  provider_trade_no: string | null;
-  /** WeChat Native's trade reference; null for every other provider. */
-  transaction_id: string | null;
-  created_at: string;
-  paid_at: string | null;
-}
+// provider_trade_no 只供 ZPay 使用，transaction_id 只供微信 Native 使用。
+export type AdminRechargeOrder = OptionalFields<
+  Schema["ControlRechargeOrder"],
+  "display_name"
+>;
 
-export type AdminWalletTransaction =
-  components["schemas"]["ControlWalletTransaction"];
+export type AdminWalletTransaction = Schema["ControlWalletTransaction"];
 
 interface AdminListPage<T> {
   items: T[];
@@ -475,38 +452,21 @@ export async function listAdminWalletTransactions(
 // Session (T09)
 // ---------------------------------------------------------------------------
 
-export type AdminActorInfo = {
-  user_id: string;
-  username: string;
-  display_name: string;
-  role: string;
-  /**
-   * 服务端一律返回；类型上保持可选是为了不破坏只关心 role 的既有夹具。
-   * 界面只用它决定是否露出「团队与权限」——真正的拦截在服务端（403）。
-   */
-  is_super_admin?: boolean;
-  /** 角色模板与权限点（整改 T41）；旧服务端 / 夹具可能没有，缺失时按角色回退。 */
-  template?: string;
-  template_label?: string;
-  permissions?: string[];
-};
+// 旧会话缺少权限点时按角色回退。is_super_admin 只控制展示，服务端负责拦截。
+export type AdminActorInfo = OptionalFields<
+  Schema["AdminActorInfo"],
+  "is_super_admin" | "template" | "template_label" | "permissions"
+>;
 
-export type AdminExchangeResult = {
-  session_id: string;
-  expires_at: string;
-  csrf_token: string;
-  actor: AdminActorInfo;
-  auth_method: "exchange" | "password";
-};
+export type AdminExchangeResult = Omit<
+  Schema["ExchangeResponse"],
+  "actor" | "auth_method"
+> & { actor: AdminActorInfo; auth_method: "exchange" | "password" };
 
-export type AdminSessionInfo = {
-  session_id: string;
-  expires_at: string;
-  last_activity_at: string;
-  csrf_token: string | null;
-  actor: AdminActorInfo;
-  auth_method: "exchange" | "password";
-};
+export type AdminSessionInfo = RequiredFields<
+  Omit<Schema["AdminSessionInfo"], "actor" | "auth_method">,
+  "csrf_token"
+> & { actor: AdminActorInfo; auth_method: "exchange" | "password" };
 
 export async function loginAdminWithPassword(
   username: string,
@@ -1266,16 +1226,10 @@ export async function submitBillingQuote(input: {
   );
 }
 
-export interface CustomerUnitPrice {
-  user_id: string;
-  unit_price_fen: number;
-  custom_unit_price_fen: number | null;
-  default_unit_price_fen: number;
-  min_recharge_fen: number;
-  recharge_step_fen: number;
-  updated_at: string | null;
-  request_id: string | null;
-}
+export type CustomerUnitPrice = RequiredFields<
+  Schema["CustomerUnitPriceResponse"],
+  "request_id"
+>;
 
 /** Read the effective sale price for one activated customer. */
 export async function fetchCustomerUnitPrice(
@@ -2747,25 +2701,11 @@ export async function downloadAuditLogCsv(
 // Generation records — paid media and AI-operation traceability
 // ---------------------------------------------------------------------------
 
-export type AdminGenerationRecord =
-  components["schemas"]["ControlGenerationRecord"] & {
-    short_ref?: string | null;
-    root_task_id?: string | null;
-    retry_path?: "ARCHIVE_ONLY" | "PRE_PROVIDER" | null;
-    handling_advice?: string | null;
-  };
-export type AdminGenerationRecordPage =
-  components["schemas"]["ControlGenerationRecordPage"];
+export type AdminGenerationRecord = Schema["ControlGenerationRecord"];
+export type AdminGenerationRecordPage = Schema["ControlGenerationRecordPage"];
 export type AdminGenerationRecordSummary =
-  components["schemas"]["ControlGenerationRecordSummary"];
-/** 方案 P1 聚合卡字段：服务端已返回，OpenAPI 类型待整体重生成前先本地补齐
- * （与失败率报告同一处理方式）。 */
-export type AdminGenerationRecordSummaryCards = AdminGenerationRecordSummary & {
-  succeeded_count?: number;
-  failed_count?: number;
-  success_rate_pct?: number | null;
-  avg_duration_seconds?: number | null;
-};
+  Schema["ControlGenerationRecordSummary"];
+export type AdminGenerationRecordSummaryCards = AdminGenerationRecordSummary;
 
 export async function getAdminGenerationRecords(
   options: {
@@ -2847,18 +2787,13 @@ export async function getAdminGenerationRecordSummary(
 }
 
 /** 告警总览单条（方案 P2）：四类告警（失败率/成本未配置/对账异常/高敏审计）。 */
-export type AdminAlertOverviewItem = {
-  key: string;
-  severity: "danger" | "warn";
-  headline: string;
-  detail: string;
-  count: number;
-};
+export type AdminAlertOverviewItem = Omit<
+  Schema["AlertOverviewItem"],
+  "dedup_period"
+>;
 
-export type AdminAlertsOverview = {
+export type AdminAlertsOverview = Omit<Schema["AlertsOverview"], "items"> & {
   items: AdminAlertOverviewItem[];
-  recipient_display_name: string | null;
-  generated_at: string;
 };
 
 export async function getAlertsOverview(): Promise<AdminAlertsOverview> {
@@ -2875,32 +2810,9 @@ export async function getAlertsOverview(): Promise<AdminAlertsOverview> {
 // 失败率告警（方案 P1-5）—— GET /api/control/alerts/failure-rate
 // ---------------------------------------------------------------------------
 
-export type AdminFailureRateError =
-  components["schemas"]["FailureRateError"] & {
-    total?: number;
-    failure_rate_percent?: number;
-    threshold_percent?: number;
-    min_sample_size?: number;
-    exceeded?: boolean;
-  };
-export type AdminFailureRateGroup = Omit<
-  components["schemas"]["FailureRateGroup"],
-  "top_errors"
-> & {
-  threshold_percent?: number;
-  min_sample_size?: number;
-  top_errors: AdminFailureRateError[];
-};
-// 生成类型落后于服务端：报告已带上告警接收人（P2-4），这里按服务端契约补齐，
-// 等下一次整体重生成 OpenAPI 类型后可删掉交叉部分。
-export type AdminFailureRateReport = Omit<
-  components["schemas"]["FailureRateReport"],
-  "groups"
-> & {
-  groups: AdminFailureRateGroup[];
-  recipient_user_id?: string | null;
-  recipient_display_name?: string | null;
-};
+export type AdminFailureRateError = Schema["FailureRateError"];
+export type AdminFailureRateGroup = Schema["FailureRateGroup"];
+export type AdminFailureRateReport = Schema["FailureRateReport"];
 
 /**
  * 近 1 小时失败率报告（「通知与告警」页）。只读端点（AdminReader），
@@ -2917,42 +2829,21 @@ export async function getFailureRateAlerts(): Promise<AdminFailureRateReport> {
 // 通知与告警设置（方案 P2-4）—— /api/control/settings/alerts
 // ---------------------------------------------------------------------------
 
-/**
- * 告警设置快照：接收人（可空）+ 失败率口径。手写而非取自生成类型——
- * 与客户标注同理，避免为一个端点重生成整份 OpenAPI 类型。
- */
-export interface AlertNotificationPolicy {
-  key:
-    | "failure_rate"
-    | "unconfigured_rates"
-    | "reconciliation"
-    | "sensitive_events"
-    | "collection_budget"
-    | "provider_balance_error"
-    | "uncertain_generation_review";
-  enabled: boolean;
-  threshold_count: number;
-  window_minutes: number;
-  channel: "email" | null;
-  recipient_user_id: string | null;
-}
-export interface AlertFailureRule {
-  record_type: string;
-  error_code: string | null;
-  threshold_percent: number;
-  min_sample_size: number;
-}
-export interface AlertSettings {
-  recipient_user_id: string | null;
-  recipient_display_name: string | null;
-  failure_rate_window_minutes: number;
-  failure_rate_threshold_percent: number;
-  failure_rate_min_sample: number;
+export type AlertNotificationPolicy = RequiredFields<
+  Schema["NotificationPolicy"],
+  "recipient_user_id"
+>;
+export type AlertFailureRule = RequiredFields<
+  Omit<Schema["FailureRule"], "record_type">,
+  "error_code"
+> & { record_type: string };
+export type AlertSettings = Omit<
+  Schema["AlertSettingsSnapshot"],
+  "notification_policies" | "failure_rules"
+> & {
   notification_policies?: AlertNotificationPolicy[];
   failure_rules?: AlertFailureRule[];
-  updated_by_user_id: string | null;
-  updated_at: string | null;
-}
+};
 
 export type AlertSettingsFields = Pick<
   AlertSettings,
@@ -3011,17 +2902,9 @@ export function updateAlertSettings(
 // 注册赠送积分 —— /api/control/settings/registration-bonus
 // ---------------------------------------------------------------------------
 
-/**
- * 注册赠送积分设置快照：新注册主账号一次性获得的积分数（0 = 关闭）。
- * 手写而非取自生成类型——与告警设置同理，避免为一个端点重生成整份
- * OpenAPI 类型。
- */
-export interface RegistrationBonusSettings {
-  bonus_credits: number;
-  updated_by_user_id: string | null;
-  updated_by_display_name: string | null;
-  updated_at: string | null;
-}
+/** 新注册主账号一次性获得的积分数，0 表示关闭。 */
+export type RegistrationBonusSettings =
+  Schema["RegistrationBonusSettingsSnapshot"];
 
 export type RegistrationBonusFields = Pick<
   RegistrationBonusSettings,
@@ -3158,32 +3041,12 @@ export function resetTeamMemberPassword(
   );
 }
 
-export type AdminExternalCall = components["schemas"]["ExternalCallSummary"] & {
-  task_id?: string | null;
-  request_id?: string | null;
-  exception_type?: string | null;
-  failure_category?: string | null;
-  /** T36/T37：责任侧（platform/our_service/config/user_content），后端归类器给出。 */
-  failure_owner?: string | null;
-  advice?: string | null;
-  mapping_revision?: string | null;
-  mapping_evidence?: string | null;
-};
-export type AdminExternalCallList = components["schemas"]["ExternalCallList"];
-export type AdminExternalCallResponse =
-  components["schemas"]["ExternalCallResponse"];
+// failure_owner 由服务端分类器判定。
+export type AdminExternalCall = Schema["ExternalCallSummary"];
+export type AdminExternalCallList = Schema["ExternalCallList"];
+export type AdminExternalCallResponse = Schema["ExternalCallResponse"];
 
-export type GlobalExternalCallPage = Omit<
-  components["schemas"]["GlobalExternalCallPage"],
-  "items"
-> & {
-  items: Array<{
-    call: AdminExternalCall;
-    task_type: string | null;
-    task_id: string | null;
-    request_id: string | null;
-  }>;
-};
+export type GlobalExternalCallPage = Schema["GlobalExternalCallPage"];
 export type GlobalExternalCallFilters = {
   provider?: string;
   endpoint?: string;
@@ -3238,7 +3101,7 @@ export async function getAdminGenerationRecordCalls(
 
 /** 生成结果的派生缩略图（方案 P2-1）；没有可签的图时 `url` 为 null。 */
 export type AdminGenerationRecordThumbnail =
-  components["schemas"]["GenerationRecordThumbnail"];
+  Schema["GenerationRecordThumbnail"];
 
 /**
  * 签发某条生成记录的缩略图地址。
@@ -3371,11 +3234,9 @@ export async function getGenerationRecordContent(
 }
 
 export type AdminAnalysisDiagnosticAttempt =
-  components["schemas"]["AnalysisDiagnosticAttempt"];
-export type AdminAnalysisDiagnosticRecord =
-  components["schemas"]["AnalysisDiagnosticRecord"];
-export type AdminAnalysisDiagnostics =
-  components["schemas"]["AnalysisDiagnosticsResponse"];
+  Schema["AnalysisDiagnosticAttempt"];
+export type AdminAnalysisDiagnosticRecord = Schema["AnalysisDiagnosticRecord"];
+export type AdminAnalysisDiagnostics = Schema["AnalysisDiagnosticsResponse"];
 
 /** P1-8 失败诊断：按任务编号或问题编号取单个拆解任务的重试历史。 */
 export async function getAdminAnalysisDiagnostics(
@@ -3658,56 +3519,20 @@ export async function updateQueueMode(
   return payload.fair_queue_enabled;
 }
 
-export type ViralRuntimeControls = {
-  collection_enabled: boolean;
-  import_enabled: boolean;
-  pending_imports: number;
-  running_imports: number;
-  failed_imports: number;
-  pending_refreshes: number;
-  running_refreshes: number;
-  failed_refreshes: number;
-  source_configured: boolean;
-  keywords?: Array<{
-    platform: "douyin" | "wechat_channels";
-    category: string;
-    keyword: string;
-    enabled?: boolean;
-    limit?: number | null;
-  }>;
-  per_keyword_limit?: number;
-  next_collection_at?: string | null;
-  collection_interval_days?: number;
-  collection_time?: string | null;
-  last_collection_at?: string | null;
-  /** 采集质量规则与月度预算（方案 P1 采集设置）。 */
-  quality_min_likes?: number | null;
-  quality_duration_min_ms?: number | null;
-  quality_duration_max_ms?: number | null;
-  quality_exclude_words?: string[];
-  monthly_budget_fen?: number | null;
-  homepage_capacity?: number | null;
-  month_spend_fen?: number;
-  month_unknown_cost_count?: number;
-  month_pending_cost_count?: number;
-  month_total_cost_fen?: number | null;
-  budget_status?: "unlimited" | "normal" | "warning" | "exhausted";
-  budget_usage_percent?: number | null;
-  budget_period_start?: string | null;
-  budget_period_end?: string | null;
-  budget_scope?: string;
-  platforms: Array<{
-    platform: "douyin" | "wechat_channels";
-    cached_videos: number;
-    last_fetched_at: string | null;
-    refresh_status:
-      | "not_configured"
-      | "configured_only"
-      | "refreshing"
-      | "ok"
-      | "error";
-    last_refresh_error: string | null;
-  }>;
+// 旧采集配置可能没有质量规则与月度预算统计。
+export type ViralRuntimeControls = OptionalFields<
+  Omit<Schema["ViralRuntimeResponse"], "keywords">,
+  | "per_keyword_limit"
+  | "collection_interval_days"
+  | "month_spend_fen"
+  | "month_unknown_cost_count"
+  | "month_pending_cost_count"
+  | "budget_status"
+  | "budget_scope"
+> & {
+  keywords?: Array<
+    Omit<Schema["ViralKeywordConfig"], "enabled"> & { enabled?: boolean }
+  >;
 };
 
 export async function fetchViralRuntimeControls(): Promise<ViralRuntimeControls> {
@@ -3921,13 +3746,10 @@ export function addViralKeyword(
   );
 }
 
-export type ViralKeyword = {
-  platform: "douyin" | "wechat_channels";
-  category: string;
-  keyword: string;
-  enabled: boolean;
-  limit: number | null;
-};
+export type ViralKeyword = RequiredFields<
+  Schema["ViralKeywordConfig"],
+  "limit"
+>;
 export type ViralKeywordPerformance = ViralKeyword & {
   collected: number;
   featured: number;

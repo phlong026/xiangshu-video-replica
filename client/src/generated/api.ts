@@ -3644,6 +3644,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/control/replica-pipelines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List Admin Replica Pipelines
+     * @description 全站一键复刻任务（管理端只读列表）：状态筛选 + 关键词检索 + 偏移分页。
+     */
+    get: operations["list_admin_replica_pipelines_api_control_replica_pipelines_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/control/analysis-parse-stats": {
     parameters: {
       query?: never;
@@ -4433,7 +4453,7 @@ export interface paths {
      * @description 价格试算（只读）：输入客户（可选）、业务、数量，输出原价、命中折扣、
      *     实扣积分、折合金额、我方成本与毛利。
      *
-     *     计算必须调用与结算同一套计价函数（``retail_snapshot``），前端不复刻公式
+     *     计算必须调用与结算同一套计价函数（``RetailPrice.snapshot``），前端不复刻公式
      *     （方案 P1 验收：试算与实际扣费一致）。写契约仅用于留痕与幂等——本接口
      *     不落任何业务数据。
      */
@@ -12440,7 +12460,8 @@ export interface components {
         | "CHARACTER_VIEW_IMAGE"
         | "SOURCE_FRAME_AI_SCORE"
         | "SOURCE_FRAME_PROCESS"
-        | "ANALYSIS";
+        | "ANALYSIS"
+        | "REPLICA_PIPELINE";
       /** Error Code */
       error_code?: string | null;
       /** Threshold Percent */
@@ -17888,7 +17909,8 @@ export interface operations {
           | "SOURCE_FRAME"
           | "ORAL_VIDEO"
           | "ORAL_AVATAR"
-          | "ORAL_VOICE";
+          | "ORAL_VOICE"
+          | "REPLICA_PIPELINE";
         task_id: string;
       };
       cookie?: never;
@@ -25636,6 +25658,42 @@ export interface operations {
           "application/json": {
             [key: string]: unknown;
           };
+        };
+      };
+    };
+  };
+  list_admin_replica_pipelines_api_control_replica_pipelines_get: {
+    parameters: {
+      query?: {
+        status?: string | null;
+        q?: string | null;
+        limit?: number;
+        offset?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
         };
       };
     };

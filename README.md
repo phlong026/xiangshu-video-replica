@@ -101,6 +101,10 @@ uv sync --project server --locked
 
 ## 验证与门禁
 
+安装前后端依赖后，在仓库根目录执行 `npm run check:api`，离线比对 FastAPI 契约与
+`client/src/generated/api.ts`。契约变更时运行 `npm run generate:api` 更新类型。
+两个命令均直接调用 `app.openapi()`，无需启动服务或连接数据库。
+
 开发期每轮迭代只跑受影响专项（秒级）：
 
 ```bash
@@ -112,7 +116,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy app
 收尾提交前跑一次全仓门禁（等价于 CI 的 Linux 质量门）：
 
 ```bash
-npm run check:static            # secret 扫描 → 前端 Biome/tsc/vitest → e2e lint → Tauri cargo → Ruff/mypy
+npm run check:static            # secret 扫描 → API 契约 → 前端 Biome/tsc/vitest → e2e lint → Tauri cargo → Ruff/mypy
 npm run check:sharded           # 四分片并行 pytest，每片一个独立 PG 容器
 # 等价顺序回退：scripts/pg-fixture.sh start && npm run check && scripts/pg-fixture.sh stop
 ```
