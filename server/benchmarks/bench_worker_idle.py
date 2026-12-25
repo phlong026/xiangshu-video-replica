@@ -32,7 +32,7 @@ def run(rounds: int, out: Path | None) -> dict[str, Any]:
     from app.db_pg import close_pg_pool
     from app.storage import FakeStorageAdapter
 
-    dsn = bk.ensure_bench_database()
+    dsn = bk.prepare_bench_database()
     bk.BenchKeys().apply(dsn=dsn)
     close_pg_pool()
     bk.quiet_logging()

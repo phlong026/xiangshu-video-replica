@@ -18,7 +18,6 @@ PORT="${BENCH_PG_PORT:-55433}"
 ROOT="${BENCH_PG_ROOT:-/c/pgperf}"
 DATA="$ROOT/data"
 LOG="$ROOT/server.log"
-ADMIN_DSN="postgresql://testuser:testpass@localhost:$PORT/postgres"
 BENCH_DB="perf_bench_test"
 
 if [ -n "${PGBIN:-}" ]; then
@@ -121,11 +120,11 @@ EOF
     PGPASSWORD=testpass "$PGBIN/psql" -w -h localhost -p "$PORT" -U testuser -d postgres \
       -c "DROP DATABASE IF EXISTS $BENCH_DB WITH (FORCE)" \
       -c "CREATE DATABASE $BENCH_DB"
-    echo "已重建 $BENCH_DB（$ADMIN_DSN）"
+    echo "已重建 $BENCH_DB（本机端口 $PORT）"
     ;;
   status)
     if running; then
-      echo "运行中（端口 $PORT）；基准库 DSN：${ADMIN_DSN%/postgres}/$BENCH_DB"
+      echo "运行中（本机端口 $PORT，基准库 $BENCH_DB）"
     else
       echo "未运行"
       exit 1

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any
 
 import psycopg
@@ -47,9 +48,9 @@ READ_ENDPOINT_BUDGETS: tuple[tuple[str, int], ...] = (
     ("/api/studio/messages/summary", 18),
     ("/api/projects", 12),
     ("/api/customer/wallet", 16),
-    ("/api/customer/billing/catalog", 71),
+    ("/api/customer/billing/catalog", 13),
 )
-IDLE_ROUND_STATEMENT_BUDGET = 74
+IDLE_ROUND_STATEMENT_BUDGET = 71
 POLL_BACKOFF_SECONDS_BUDGET = 30
 
 
@@ -73,7 +74,12 @@ def perf_env(monkeypatch_module: Any) -> Iterator[dict[str, Any]]:
         bk.BenchKeys().apply(dsn=dsn)
         with bk.full_app_client() as client:
             customer = bk.activate_customer(client, label="perf")
-            yield {"dsn": dsn, "client": client, "headers": customer["headers"]}
+            yield {
+                "dsn": dsn,
+                "client": client,
+                "headers": customer["headers"],
+                "user_id": customer["user_id"],
+            }
     finally:
         close_pg_pool()
         os.environ.clear()
@@ -119,7 +125,32 @@ def test_read_endpoint_statement_budget(perf_env: dict[str, Any], path: str, bud
     )
 
 
-def test_idle_worker_round_statement_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_quote_uses_one_price_for_total_and_unit(perf_env: dict[str, Any]) -> None:
+    from app.billing_routes import _billing_quote_result
+    from benchmarks import bench_kit as bk
+
+    with psycopg.connect(perf_env["dsn"]) as raw, raw.transaction(force_rollback=True):
+        raw.execute(
+            "INSERT INTO billing_tariffs(service, enabled, unit_credits, unit_rounding) "
+            "VALUES ('asr', true, 2.5, 'exact') ON CONFLICT(service) DO UPDATE "
+            "SET enabled=true, unit_credits=2.5, unit_rounding='exact'"
+        )
+        with bk.stat_window() as window:
+            quote = _billing_quote_result(
+                raw,
+                service="asr",
+                units=Decimal("0.4"),
+                user_id=perf_env["user_id"],
+                request_id="quote-budget",
+            )
+    assert quote["credits"] == "1"
+    assert quote["final_unit_credits"] == "3"
+    assert window["statements"] <= 5, window["tally"]
+
+
+def test_idle_worker_round_statement_budget(
+    perf_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """空库上跑一轮生产 Worker 轮次：找不到任何任务也要发的 SQL 有上限。"""
     from app import generation_worker
     from app.storage import FakeStorageAdapter

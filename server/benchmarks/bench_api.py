@@ -37,7 +37,7 @@ ENDPOINTS: tuple[tuple[str, str], ...] = (
 
 
 def run(iterations: int, warmup: int, out: Path | None, top_limit: int) -> dict[str, Any]:
-    dsn = bk.ensure_bench_database()
+    dsn = bk.prepare_bench_database()
     bk.BenchKeys().apply(dsn=dsn)
     results: dict[str, Any] = {"meta": _meta(iterations, warmup), "endpoints": {}}
     with bk.full_app_client() as client:
@@ -74,7 +74,7 @@ def _meta(iterations: int, warmup: int) -> dict[str, Any]:
 
     import psycopg
 
-    with psycopg.connect(bk.bench_dsn()) as conn:
+    with psycopg.connect(bk.bench_dsn(), connect_timeout=5) as conn:
         version = conn.execute("SELECT version()").fetchone()[0]
         settings = conn.execute(
             "SELECT name, setting, unit FROM pg_settings WHERE name IN "

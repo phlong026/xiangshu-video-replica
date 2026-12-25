@@ -5,8 +5,7 @@
 - 隔离库：固定名字 ``perf_bench_test``，建库 → alembic head，用完可删；
 - 完整应用：``app.main:app``（真实中间件栈 + 真实客户会话鉴权），不覆写任何依赖；
 - 真实客户会话：种一枚激活码 → ``POST /api/customer/activate`` → 拿 Bearer；
-- SQL 计数：以 ``pg_stat_statements`` 为真源（每次请求前 reset、后快照），
-  机器无关、可做回归断言；耗时只作参考不作断言。
+- SQL 计数：在 psycopg 游标处计数。pg_stat_statements 仅补充专用库的执行耗时。
 
 基准不访问任何真实供应商：密钥运行期随机生成，外部模型与存储由各基准脚本
 注入本地替身。
@@ -26,6 +25,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import psycopg
@@ -101,18 +101,18 @@ class BenchKeys:
 
 
 def create_bench_database() -> str:
-    """重建基准库（允许反复调用，结果恒定为一个空库）。"""
-    with psycopg.connect(admin_dsn(), autocommit=True) as conn:
+    """只允许重建本机专用库。普通测试使用 pg_test_kit 管理独立夹具。"""
+    config = psycopg.conninfo.conninfo_to_dict(admin_dsn())
+    if BENCH_DB != "perf_bench_test" or config.get("host") not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("基准仅可重建本机 perf_bench_test")
+    with psycopg.connect(admin_dsn(), autocommit=True, connect_timeout=5) as conn:
+        if conn.info.hostaddr not in {"127.0.0.1", "::1"}:
+            raise ValueError("基准连接必须使用回环地址")
         conn.execute(f'DROP DATABASE IF EXISTS "{BENCH_DB}" WITH (FORCE)')
         conn.execute(f'CREATE DATABASE "{BENCH_DB}"')
-    with psycopg.connect(bench_dsn(), autocommit=True) as conn:
+    with psycopg.connect(bench_dsn(), autocommit=True, connect_timeout=5) as conn:
         conn.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")
     return bench_dsn()
-
-
-def drop_bench_database() -> None:
-    with psycopg.connect(admin_dsn(), autocommit=True) as conn:
-        conn.execute(f'DROP DATABASE IF EXISTS "{BENCH_DB}" WITH (FORCE)')
 
 
 def migrate_bench_database() -> float:
@@ -124,24 +124,11 @@ def migrate_bench_database() -> float:
     return time.perf_counter() - started
 
 
-def ensure_bench_database() -> str:
-    """库存在且已迁移就直接复用，否则重建；基准脚本默认入口。"""
+def prepare_bench_database() -> str:
+    """每次重建空库，避免上轮任务、会话或激活码影响下一轮结果。"""
     from app.db_pg import close_pg_pool
 
     close_pg_pool()
-    try:
-        with psycopg.connect(bench_dsn(), connect_timeout=3) as conn:
-            row = conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
-                "WHERE table_name = 'alembic_version')"
-            ).fetchone()
-            extension = conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements')"
-            ).fetchone()
-        if row and row[0] and extension and extension[0]:
-            return bench_dsn()
-    except psycopg.OperationalError:
-        pass
     create_bench_database()
     migrate_bench_database()
     return bench_dsn()
@@ -194,7 +181,7 @@ def activate_customer(client: Any, *, label: str) -> dict[str, str]:
     code_id = f"bench-code-{label}"
     batch_id = f"bench-batch-{label}"
     key = os.environ["VIDEO_REPLICA_ACTIVATION_CODE_HMAC_KEY"].encode("utf-8")
-    with psycopg.connect(bench_dsn(), autocommit=True) as conn:
+    with psycopg.connect(bench_dsn(), autocommit=True, connect_timeout=5) as conn:
         conn.execute(
             "INSERT INTO users (id, username, display_name, role) VALUES "
             "('admin_u', 'admin_u', 'Admin User', 'admin') ON CONFLICT (id) DO NOTHING"
@@ -226,9 +213,9 @@ def activate_customer(client: Any, *, label: str) -> dict[str, str]:
         headers={"Idempotency-Key": f"bench-activate-{label}"},
     )
     if response.status_code != 201:
-        raise RuntimeError(f"activation failed: {response.status_code} {response.text[:300]}")
+        raise RuntimeError(f"基准客户激活失败，HTTP {response.status_code}")
     payload = response.json()
-    assert payload.get("session_token"), payload
+    assert payload.get("session_token"), "基准客户激活响应缺少会话"
     return {
         "user_id": payload["user_id"],
         "device_id": payload["device_id"],
@@ -272,19 +259,29 @@ def install_counter() -> None:
 
 
 def _pgss_ready() -> psycopg.Connection | None:
-    """pg_stat_statements 可用则返回统计连接并清零，否则 None（耗时明细随之缺省）。"""
+    """仅重置专用库统计，不影响同实例其他数据库或普通测试夹具。"""
+    if BENCH_DB != "perf_bench_test":
+        return None
+    conn = None
     try:
         conn = psycopg.connect(bench_dsn(), autocommit=True, connect_timeout=5)
-        conn.execute("SELECT pg_stat_statements_reset()")
+        conn.execute(
+            "SELECT pg_stat_statements_reset(0, oid, 0) FROM pg_database "
+            "WHERE datname = current_database()"
+        )
         conn.execute(_PGSS_SUM, (_PGSS_HIDDEN,)).fetchone()
         return conn
-    except psycopg.Error:
+    except psycopg.Error as exc:
+        if conn is not None:
+            conn.close()
+        logging.warning("基准库无法采集 SQL 耗时，保留游标计数，错误类型 %s", type(exc).__name__)
         return None
 
 
 _PGSS_SUM = (
     "SELECT coalesce(sum(calls), 0), coalesce(sum(total_exec_time), 0) FROM pg_stat_statements "
-    "WHERE query NOT LIKE %s"
+    "WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+    "AND query NOT LIKE %s"
 )
 
 
@@ -293,7 +290,9 @@ def _pgss_top(limit: int) -> list[dict[str, Any]]:
         with psycopg.connect(bench_dsn(), autocommit=True, connect_timeout=5) as conn:
             rows = conn.execute(
                 "SELECT calls, round(total_exec_time::numeric, 3), left(query, 200) "
-                "FROM pg_stat_statements WHERE query NOT LIKE %s "
+                "FROM pg_stat_statements "
+                "WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND query NOT LIKE %s "
                 "ORDER BY total_exec_time DESC LIMIT %s",
                 (_PGSS_HIDDEN, limit),
             ).fetchall()
@@ -339,7 +338,7 @@ def stat_window(*, top: int = 0) -> Iterator[dict[str, Any]]:
             finally:
                 server.close()
         window["exec_ms"] = exec_ms
-        window["top"] = _pgss_top(top) if top > 0 else []
+        window["top"] = _pgss_top(top) if server is not None and top > 0 else []
 
 
 def timed_request(client: Any, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
@@ -361,6 +360,8 @@ def timed_request(client: Any, method: str, path: str, **kwargs: Any) -> dict[st
 def percentile(values: list[float], fraction: float) -> float:
     if not values:
         return float("nan")
+    if fraction == 0.5:
+        return median(values)
     ordered = sorted(values)
     index = min(len(ordered) - 1, max(0, round((len(ordered) - 1) * fraction)))
     return ordered[index]

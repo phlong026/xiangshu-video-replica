@@ -1,18 +1,14 @@
 """一键复刻内部时序基准（PERF-BASELINE-20261225）。
 
 用生产同款 Worker 轮次（存储配置读取 → 节流扫描 → ``run_pg_worker_once``，空闲
-1 秒）驱动一条真实的一键复刻编排任务，记录每个阶段的起止、子任务的排队与执行
-时长，以及「子任务已完成、父编排还在等下次轮询」的空等时长。供应商一律注入
-本地替身：
+1 秒）驱动一条一键复刻编排任务。以 HTTP 受理后至首次观测到终态的墙钟时间为准。
+供应商和存储均使用本地替身。
 
-- ``--provider-delay`` 缺省为零延迟：量到的是**纯内部开销**（轮询退避、Worker
-  空转、ffmpeg、SQL 往返）——任何优化都绕不开的下界；
-- ``--provider-delay analysis=90,image=60,video=300,qc=47``：按生产量级给替身加
-  延迟，用来看内部开销在真实端到端时间里占多少。
+- 默认不注入延迟，耗时包含轮询、Worker 空转、ffmpeg、数据库和状态观测。
+- 可重复指定 ``--provider-delay analysis=1 --provider-delay video=1`` 模拟外部延迟。
 
 每轮运行都重建隔离库，输入、幂等键、替身输出完全相同，结果可逐次对比。四个
-Worker 线程共用一个进程内的连接池；生产是四个单线程进程，领取路径只依赖数据库
-行锁，两者等价（差别只在按进程节流的维护扫描次数）。
+Worker 线程共用一个进程内的连接池，不能据此推断多进程生产吞吐量。
 
 用法（仓库 server/ 目录）::
 
@@ -33,7 +29,9 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 from typing import Any
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -178,21 +176,10 @@ def _build_providers(
 # --------------------------------------------------------------------------- Worker
 
 
-def _use_fake_storage(storage: Any) -> None:
-    """存储一律用内存替身：按库里合成 COS 配置建真适配器会去连真实域名。
-
-    只替换「按配置构造适配器」这一个工厂，各调用点的连接与事务边界原样保留。
-    """
-    from app import media_routes
-
-    media_routes.get_media_storage = lambda conn: storage  # type: ignore[assignment]
-    media_routes.storage_for_asset = lambda conn, storage_uri: storage  # type: ignore[assignment]
-    media_routes.get_request_media_storage = lambda: storage  # type: ignore[assignment]
-
-
-def _record_drives(events: list[dict[str, Any]]) -> None:
-    """包住生产驱动调用点：每次驱动记下进出状态与耗时。"""
-    from app import generation_worker
+@contextmanager
+def _instrument(storage: Any, events: list[dict[str, Any]]) -> Iterator[None]:
+    """每轮退出时恢复存储工厂和驱动器，避免跨轮重复计时。"""
+    from app import generation_worker, media_routes
 
     original = generation_worker._drive_replica_pipeline
 
@@ -210,7 +197,13 @@ def _record_drives(events: list[dict[str, Any]]) -> None:
         )
         return result
 
-    generation_worker._drive_replica_pipeline = recorded  # type: ignore[assignment]
+    with (
+        patch.object(generation_worker, "_drive_replica_pipeline", recorded),
+        patch.object(media_routes, "get_media_storage", lambda conn: storage),
+        patch.object(media_routes, "storage_for_asset", lambda conn, storage_uri: storage),
+        patch.object(media_routes, "get_request_media_storage", lambda: storage),
+    ):
+        yield
 
 
 def _worker_loop(
@@ -253,12 +246,7 @@ def _worker_loop(
         counters["rounds"] += 1
         counters["tasks"] += int(processed)
         if processed == 0:
-            deadline = time.monotonic() + idle_seconds
-            while not stop.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.2, remaining))
+            stop.wait(idle_seconds)
 
 
 # --------------------------------------------------------------------------- HTTP 受理
@@ -288,7 +276,7 @@ def _pipeline_client(e2e: Any, dsn: str) -> Iterator[Any]:
 
     @contextmanager
     def read_test_database() -> Iterator[BusinessConnection]:
-        with psycopg.connect(dsn) as raw:
+        with psycopg.connect(dsn, connect_timeout=5) as raw:
             yield BusinessConnection.postgres(raw)
 
     app.dependency_overrides[get_current_user_short_tx] = lambda: actor
@@ -353,7 +341,7 @@ def _pipeline_status(dsn: str, pipeline_id: str) -> str:
 
 
 def _fetch_timeline(dsn: str, pipeline_id: str) -> dict[str, Any]:
-    with psycopg.connect(dsn) as raw:
+    with psycopg.connect(dsn, connect_timeout=5) as raw:
         pipeline = raw.execute(
             "SELECT status, stage, import_task_id, analysis_task_id, first_frame_task_id, "
             "batch_id, stage_detail, next_poll_at FROM replica_pipeline_tasks WHERE id = %s",
@@ -446,8 +434,7 @@ def _analyze(
             }
         )
         cursor = end
-    # 轮询空等：每次「等待」驱动之后到下一次任意驱动之间的时间——父编排此时
-    # 没有租约、只是 next_poll_at 还没到期。零延迟替身下它就是全部内部开销。
+    # 相邻驱动间隔包含子任务实际处理时间，不能解读为纯空等。
     poll_wait = 0.0
     for index, event in enumerate(events[:-1]):
         if event["result"] == "waiting":
@@ -489,8 +476,7 @@ def _analyze(
         "drive_calls": len(events),
         "advanced_drives": len(advanced),
         "waiting_drives": sum(1 for event in events if event["result"] == "waiting"),
-        "poll_wait_s": round(poll_wait, 3),
-        "work_s": round(ended_epoch - started_epoch - poll_wait, 3),
+        "waiting_drive_intervals_s": round(poll_wait, 3),
         "worker_rounds": counters["rounds"],
         "worker_tasks_processed": counters["tasks"],
         "statements": stat["statements"],
@@ -543,8 +529,7 @@ def run_once(
     from app.analysis import FakeGemini
     from app.db_pg import close_pg_pool
 
-    dsn = bk.create_bench_database()
-    bk.migrate_bench_database()
+    dsn = bk.prepare_bench_database()
     bk.BenchKeys().apply(dsn=dsn)
     close_pg_pool()
     storyboard = json.loads(
@@ -562,9 +547,7 @@ def run_once(
         delays=delays,
     )
     events: list[dict[str, Any]] = []
-    _record_drives(events)
-    _use_fake_storage(storage)
-    with _pipeline_client(e2e, dsn) as client:
+    with _instrument(storage, events), _pipeline_client(e2e, dsn) as client:
         pipeline_id = _start_pipeline(e2e, client, storage, dsn, reference)
         started_epoch = time.time()
         stop = threading.Event()
@@ -588,15 +571,19 @@ def run_once(
             for thread in threads:
                 thread.start()
             status = "ENQUEUED"
-            while time.time() - started_epoch < timeout_s:
-                time.sleep(0.25)
-                status = _pipeline_status(dsn, pipeline_id)
-                if status in TERMINAL:
-                    break
-            ended_epoch = time.time()
-            stop.set()
-            for thread in threads:
-                thread.join(timeout=30)
+            try:
+                while time.time() - started_epoch < timeout_s:
+                    time.sleep(0.25)
+                    status = _pipeline_status(dsn, pipeline_id)
+                    if status in TERMINAL:
+                        break
+                ended_epoch = time.time()
+            finally:
+                stop.set()
+                for thread in threads:
+                    thread.join(timeout=30)
+            if any(thread.is_alive() for thread in threads):
+                raise RuntimeError("基准 Worker 未能退出，停止重建数据库")
         timeline = _fetch_timeline(dsn, pipeline_id)
     close_pg_pool()
     return _analyze(
@@ -644,7 +631,7 @@ def _print_run(result: dict[str, Any]) -> None:
     )
     print(
         f"  {result['pipeline_id']} → {result['final_status']} wall={result['wall_s']}s "
-        f"poll_wait={result['poll_wait_s']}s work={result['work_s']}s "
+        f"waiting_intervals={result['waiting_drive_intervals_s']}s "
         f"provider={result['provider_active_s']}s ffmpeg={result['ffmpeg_active_s']}s "
         f"waiting_drives={result['waiting_drives']} rounds={result['worker_rounds']} "
         f"stmts={result['statements']}",
@@ -716,7 +703,7 @@ def main() -> None:
         },
         "delivered": len(delivered),
         "wall_s_min": walls[0] if walls else None,
-        "wall_s_median": walls[len(walls) // 2] if walls else None,
+        "wall_s_median": median(walls) if walls else None,
         "wall_s_max": walls[-1] if walls else None,
         "runs": runs,
     }
@@ -728,6 +715,8 @@ def main() -> None:
     )
     if args.out is not None:
         bk.write_result(args.out, summary)
+    if not delivered or len(delivered) != args.runs:
+        raise SystemExit("存在未交付的基准任务，请检查各轮终态")
 
 
 def _git_head() -> str:

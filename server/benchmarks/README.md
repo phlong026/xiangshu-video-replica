@@ -2,8 +2,8 @@
 
 这里回答三个可以用数字回答的问题，并且每次改动后都能按同一口径重跑：
 
-1. **核心功能的时间花在哪**——一键复刻从受理到交付，每个阶段多久、多少是等供应商、
-   多少是系统自己在空等（`bench_pipeline.py`）；
+1. **核心功能的时间花在哪**——一键复刻从受理到观测到交付的时间、各阶段驱动记录、
+   供应商替身与 FFmpeg 耗时（`bench_pipeline.py`）；
 2. **一个请求、一轮 Worker 空转要发多少 SQL**——与机器快慢无关的硬指标
    （`bench_api.py`、`bench_worker_idle.py`）；
 3. **代码有多少、在哪、多少可能是死的**（`code_metrics.py`）。
@@ -19,7 +19,7 @@
 ```bash
 bash server/benchmarks/bench_pg.sh init      # 第一次
 bash server/benchmarks/bench_pg.sh start
-# PostgreSQL 不在 PATH 上时：PGBIN="/path/to/postgres/bin" bash ... 
+# PostgreSQL 不在 PATH 上时：PGBIN="/path/to/postgres/bin" bash ...
 ```
 
 需要本机有 PostgreSQL 16 的二进制（Windows 默认取 `C:\Program Files\PostgreSQL\16\bin`）。
@@ -40,12 +40,14 @@ python benchmarks/code_metrics.py --out benchmarks/results/code-metrics.json
 结果 JSON 落在 `benchmarks/results/`，该目录在 `.gitignore` 里——本仓库公开发布，
 验收证据不入库；要留存对比数据请另存（提交信息里只写结论数字）。
 
-一键复刻基准默认用零延迟替身，量到的是**纯内部开销**；加上
-`--provider-delay analysis=90 --provider-delay image=60 --provider-delay video=300 --provider-delay qc=47`
-可以按生产量级给替身加延迟，看内部开销在真实端到端时间里占多少。
+一键复刻使用固定的 15 秒视频、内存存储、模拟用户和模型替身。默认不加延迟。可用
+`--provider-delay analysis=1 --provider-delay image=1 --provider-delay video=1 --provider-delay qc=0.5`
+重复测试加入外部延迟后的耗时。每次质检分别计时，合计以实际调用次数为准。
 
-每次运行都会重建 `perf_bench_test` 并迁移到 head，所以几个基准**不要同时跑**；
-每个基准各自带 `--out`，结果 JSON 里有提交号和环境信息，前后两份一比即可。
+每次运行都会删除并重建本机 `perf_bench_test` 并迁移到 head，几个基准**不要同时跑**。
+自定义端口时，启动脚本的 `BENCH_PG_PORT`、`BENCH_PG_ROOT` 与运行基准时的
+`VIDEO_REPLICA_BENCH_PG_ADMIN_URL` 须指向同一个私有实例。前后两次应使用同一脚本、
+同一份媒体夹具和相同参数。只在全部轮次均交付时比较中位数。
 
 ## 回归测试
 
@@ -58,6 +60,7 @@ python benchmarks/code_metrics.py --out benchmarks/results/code-metrics.json
   事务数以每个事务开头固定的 `set_config('app.request_id', …)` 计。这样 CI 的 PG
   夹具不必预加载 `pg_stat_statements` 也成立；装了该扩展时额外给出逐条语句的
   PG 执行耗时。
-- 子任务表的时间戳只有秒级精度，阶段边界一律取 Worker 驱动时刻。
-- 一键复刻基准的四个 Worker 是同一进程里的四个线程，共用一个连接池；生产是四个
-  单线程进程。领取只依赖数据库行锁，两者等价，差别只在按进程节流的维护扫描次数。
+- 从受理返回开始计时，每 250 毫秒新建连接检测一次终态，墙钟时间包含观测延迟。
+  部分子任务时间戳只有秒级精度，亚秒级耗时请看 `drives`。相邻驱动间隔
+  `waiting_drive_intervals_s` 包含子任务执行时间，不能全部算作空等。
+- 四个 Worker 线程共享进程和连接池。结果只适用于当前机器和负载，未测生产多进程吞吐。
