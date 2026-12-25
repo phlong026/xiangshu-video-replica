@@ -14,7 +14,6 @@ import type {
   TrainingMaterialFolder,
   TrainingMaterialPublicItem,
   ViralImportPurpose,
-  ViralImportTask,
   ViralPlatform,
   ViralVideoItem,
 } from "../api";
@@ -25,7 +24,6 @@ import {
   confirmReplicaPipeline,
   createMaterialUploadIntent,
   createPublishRecord,
-  createViralImportTask,
   customerVisibleErrorMessage,
   downloadMaterialAsset,
   downloadVideoToFile,
@@ -38,7 +36,6 @@ import {
   getRegenerationQuote,
   getReplicaPreflight,
   getStudioDraft,
-  getViralImportTask,
   initiateReplicaPipeline,
   initiateUploadedReplicaPipeline,
   listReplicaPipelineCharacters,
@@ -77,7 +74,6 @@ import {
   persistViralDetailUrl,
   useCopyExtractionTask,
   useCopyQuote,
-  viralCopySource,
 } from "./CopyExtractionControls";
 import { useStudio } from "./context";
 import { studioAssetFromMaterial, studioVideoFromViral } from "./live";
@@ -144,10 +140,10 @@ import {
 } from "./viralCache";
 import {
   clearViralImportIdempotencyKey,
+  enterViralCreation,
+  type ImportedSource,
+  importViralSource,
   previousViralImportIdempotencyKey,
-  shouldClearViralImportIdempotencyKey,
-  VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-  ViralImportPollingTimeoutError,
   viralImportIdempotencyKey,
 } from "./viralImport";
 import { isPublishedViralVideo } from "./viralVisibility";
@@ -2888,7 +2884,6 @@ function useViralImport(sourceId?: string, accountId = "anonymous") {
   const requestRef = useRef(0);
   const sourceRef = useRef(sourceId);
   const accountRef = useRef(accountId);
-  const idempotencyKeysRef = useRef(new Map<string, string>());
   // 详情返回后视频 ID 可能改变，按钮首次可点击前必须切换归属并失效旧请求。
   useLayoutEffect(() => {
     sourceRef.current = sourceId;
@@ -2899,92 +2894,35 @@ function useViralImport(sourceId?: string, accountId = "anonymous") {
     };
   }, [sourceId, accountId]);
 
-  const waitForCompletion = async (
-    initial: ViralImportTask,
-    request: number,
-  ) => {
-    let task = initial;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
-      if (request !== requestRef.current) return undefined;
-      if (task.status === "SUCCEEDED" || task.status === "FAILED") return task;
-      const taskId = task.taskId ?? task.id;
-      if (!taskId) throw new Error("导入任务缺少任务 ID");
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1_000));
-      if (request !== requestRef.current) return undefined;
-      task = await getViralImportTask(taskId);
-    }
-    if (request !== requestRef.current) return undefined;
-    if (task.status === "SUCCEEDED" || task.status === "FAILED") return task;
-    throw new ViralImportPollingTimeoutError(
-      VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-    );
-  };
-
   return {
     importState: state,
     start: async (
       video: ReplicaSource,
       purpose: ViralImportPurpose,
-      onReady?: (task: ViralImportTask) => void,
+      onReady?: (source: ImportedSource) => void,
     ) => {
       if (video.id !== sourceRef.current || accountId !== accountRef.current)
         return;
-      if (!video.platformKey || !video.nativeId) {
-        setState({ status: "error", message: "该视频缺少可导入的平台标识" });
-        return;
-      }
       const request = ++requestRef.current;
-      const actionKey = `${video.platformKey}:${video.nativeId}:${purpose}`;
-      const memoryKey = `${accountId}:${actionKey}`;
-      const idempotencyKey =
-        idempotencyKeysRef.current.get(memoryKey) ??
-        viralImportIdempotencyKey(accountId, actionKey);
-      idempotencyKeysRef.current.set(memoryKey, idempotencyKey);
-      const clearKey = () => {
-        idempotencyKeysRef.current.delete(memoryKey);
-        clearViralImportIdempotencyKey(accountId, actionKey, idempotencyKey);
-      };
+      const isCurrent = () => request === requestRef.current;
       setState({ status: "loading", message: "正在导入参考素材…" });
       try {
-        const created = await createViralImportTask(
-          video.platformKey,
-          video.nativeId,
+        const source = await importViralSource(
+          video,
           purpose,
-          idempotencyKey,
+          accountId,
+          isCurrent,
         );
-        const completed = await waitForCompletion(created, request);
-        if (!completed || request !== requestRef.current) return;
-        if (completed.status === "FAILED") {
-          if (completed.retryable === false) clearKey();
-          throw new Error(
-            completed.errorMessage ||
-              completed.error ||
-              completed.message ||
-              "导入任务执行失败",
-          );
-        }
-        if (!completed.projectId || !completed.sourceAssetId) {
-          clearKey();
-          throw new Error("导入任务缺少项目或素材结果");
-        }
-        if (purpose === "copy" && !completed.canTranscribe) {
-          clearKey();
-          throw new Error("该来源暂不支持提取文案");
-        }
-        if (purpose === "replica" && !completed.canAnalyze) {
-          clearKey();
-          throw new Error("该来源暂不支持视频复刻");
-        }
+        if (!source || !isCurrent()) return;
         setState({ status: "ready", message: "参考素材已导入" });
-        onReady?.(completed);
-        return completed;
+        onReady?.(source);
+        return source;
       } catch (error) {
-        if (request !== requestRef.current) return;
-        if (shouldClearViralImportIdempotencyKey(error)) clearKey();
-        setState({
-          status: "error",
-          message: error instanceof Error ? error.message : "导入任务失败",
-        });
+        if (isCurrent())
+          setState({
+            status: "error",
+            message: error instanceof Error ? error.message : "导入任务失败",
+          });
       }
     },
   };
@@ -3129,6 +3067,7 @@ export function AdaptiveReplicaControl({
 }
 
 export function ViralDetailPage() {
+  const studio = useStudio();
   const {
     data,
     state,
@@ -3136,11 +3075,9 @@ export function ViralDetailPage() {
     review,
     navigate,
     notify,
-    patchDraft,
     patchState,
     updateData,
-    extractScriptFromUpload,
-  } = useStudio();
+  } = studio;
   const accountId = user.id;
   const [guideOpen, setGuideOpen] = useState(false);
   const selectedVideo = state.selectedVideoId
@@ -3290,45 +3227,26 @@ export function ViralDetailPage() {
     (video.publishedAt
       ? new Date(video.publishedAt * 1000).toLocaleDateString("zh-CN")
       : "—");
-  const openCopy = (projectId: string, assetId: string) => {
-    patchDraft(
-      {
-        projectId,
-        sourceId: assetId,
-        sourceAssetId: assetId,
-        copyExtractionSource: viralCopySource(
-          video,
-          state.returnTo === "workbench" ? "workbench" : "viral",
-        ),
-      },
-      { persistNow: true },
-    );
-  };
   const requestExtract = (restart = false, existing?: ScriptFromAudioTask) => {
     if (existing) {
-      openCopy(existing.project_id, existing.source_asset_id);
-      extractScriptFromUpload(
-        existing.project_id,
-        existing.source_asset_id,
-        undefined,
+      enterViralCreation(
+        studio,
+        "viral-detail",
+        video,
+        "copy",
+        {
+          projectId: existing.project_id,
+          sourceAssetId: existing.source_asset_id,
+        },
         { task: existing },
       );
       return;
     }
-    void start(video, "copy", (task) => {
-      if (!task.canTranscribe || !task.projectId || !task.sourceAssetId) {
-        notify("该来源暂不支持提取文案");
-        return;
-      }
-      openCopy(task.projectId, task.sourceAssetId);
-      if (restart) {
-        extractScriptFromUpload(task.projectId, task.sourceAssetId, undefined, {
-          restart,
-        });
-      } else {
-        extractScriptFromUpload(task.projectId, task.sourceAssetId);
-      }
-    });
+    void start(video, "copy", (source) =>
+      enterViralCreation(studio, "viral-detail", video, "copy", source, {
+        restart,
+      }),
+    );
   };
   // 复刻方向只适用于 4–30s 的爆款；与服务端参考视频校验保持一致。
   // 时长未知或超限时隐藏入口，视频仍可走「提取文案→口播数字人」方向。
@@ -3336,27 +3254,14 @@ export function ViralDetailPage() {
     typeof video.durationMs === "number" &&
     video.durationMs >= 4_000 &&
     video.durationMs <= 30_000;
-  const goReplica = (task: ViralImportTask) => {
-    if (!task.canAnalyze || !task.projectId || !task.sourceAssetId) {
-      notify("该来源暂不支持视频复刻");
-      return;
-    }
-    patchDraft({
-      projectId: task.projectId,
-      sourceId: task.sourceAssetId,
-      sourceAssetId: task.sourceAssetId,
-    });
-    navigate("replica", {
-      selectedVideoId: video.id,
-      returnTo: "viral-detail",
-    });
-  };
   const beginReplicate = () => {
     if (review) {
       notify("审核模式仅演示，不执行导入");
       return;
     }
-    void start(video, "replica", goReplica);
+    void start(video, "replica", (source) =>
+      enterViralCreation(studio, "viral-detail", video, "replica", source),
+    );
   };
   const title =
     video.title.trim() ||

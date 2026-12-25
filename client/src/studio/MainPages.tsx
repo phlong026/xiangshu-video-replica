@@ -1,21 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   archiveGenerationTask,
   type CustomerProfile,
   createGenerationResultPreviewUrl,
   createGenerationTaskPreviewUrl,
-  createViralImportTask,
   customerVisibleErrorMessage,
   DIRECT_RESULT_RETENTION_HINT,
   getAssetDownloadUrl,
   getMaterialBatchPreviews,
   getStudioNotificationPreferences,
-  getViralImportTask,
   isResultUrlExpired,
   RESULT_URL_EXPIRED_MESSAGE,
   resolveViralLink,
   updateStudioNotificationPreferences,
-  type ViralImportTask,
 } from "../api";
 import { VideoPreview } from "../VideoPreview";
 import { AdaptiveReplicaControl } from "./ContentPages";
@@ -24,7 +28,6 @@ import {
   copyQuoteText,
   useCopyExtractionTask,
   useCopyQuote,
-  viralCopySource,
 } from "./CopyExtractionControls";
 import { useStudio } from "./context";
 import { LocalPublishAccountsPanel as PublishAccountsPanel } from "./LocalPublishAccountsPanel";
@@ -71,9 +74,8 @@ import { ViralRecommendations } from "./ViralRecommendations";
 import { extractLocalVideoAudio } from "./viralCache";
 import {
   clearViralImportIdempotencyKey,
-  shouldClearViralImportIdempotencyKey,
-  VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-  ViralImportPollingTimeoutError,
+  enterViralCreation,
+  importViralSource,
   viralImportIdempotencyKey,
 } from "./viralImport";
 
@@ -467,6 +469,7 @@ function WorkbenchWorks() {
 }
 
 export function WorkbenchPage() {
+  const studio = useStudio();
   const {
     requireLogin,
     data,
@@ -480,11 +483,13 @@ export function WorkbenchPage() {
     updateData,
     state,
     extractScriptFromUpload,
-    refresh,
-  } = useStudio();
+  } = studio;
   const accountId = user.id || "anonymous";
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const linkOperationRef = useRef(0);
   const accountGenerationRef = useRef({ accountId, generation: 0 });
   if (accountGenerationRef.current.accountId !== accountId) {
+    linkOperationRef.current += 1;
     accountGenerationRef.current = {
       accountId,
       generation: accountGenerationRef.current.generation + 1,
@@ -586,11 +591,6 @@ export function WorkbenchPage() {
       }
     : undefined;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const uploadOperationRef = useRef(0);
-  const linkOperationRef = useRef(0);
-  const viralOperationRef = useRef(0);
-  const viralIdempotencyKeysRef = useRef(new Map<string, string>());
-  const uploadAbortRef = useRef<AbortController | null>(null);
   const [linkStateValue, setLinkState] = useState<{
     accountContextKey: string;
     status: "idle" | "loading" | "error";
@@ -601,175 +601,14 @@ export function WorkbenchPage() {
     linkStateValue.accountContextKey === accountContextKey
       ? linkStateValue
       : ({ accountContextKey, status: "idle" } as const);
-  const activeAccountRef = useRef(accountId);
-  if (activeAccountRef.current !== accountId) {
-    activeAccountRef.current = accountId;
-    uploadOperationRef.current += 1;
-    linkOperationRef.current += 1;
-    viralOperationRef.current += 1;
-    uploadAbortRef.current?.abort();
-    uploadAbortRef.current = null;
-  }
-  useEffect(
-    () => () => {
-      uploadOperationRef.current += 1;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 换账号与卸载都必须在新一帧可操作前作废旧链接和上传。
+  useLayoutEffect(() => {
+    return () => {
       linkOperationRef.current += 1;
-      viralOperationRef.current += 1;
       uploadAbortRef.current?.abort();
-    },
-    [],
-  );
-  const beginViralCreation = async (
-    video: StudioVideo,
-    purpose: "copy" | "replica" = "replica",
-    providedIdempotencyKey?: string,
-    requestAccount = accountId,
-    options?: CopyExtractionOptions,
-  ) => {
-    if (review) {
-      patchDraft({ sourceId: video.id });
-      navigate(purpose, {
-        selectedVideoId: video.id,
-        returnTo: "workbench",
-      });
-      return;
-    }
-    if (!video.platformKey || !video.nativeId) {
-      notify("该视频缺少可导入的平台标识");
-      return;
-    }
-    await beginViralImport(
-      video,
-      purpose,
-      providedIdempotencyKey,
-      requestAccount,
-      options,
-    );
-  };
-
-  // 爆款导入主体（服务端拉取素材 → 轮询任务 → 转写/复刻分流）。
-  const beginViralImport = async (
-    video: StudioVideo,
-    purpose: "copy" | "replica",
-    providedIdempotencyKey?: string,
-    requestAccount = accountId,
-    options?: CopyExtractionOptions,
-  ) => {
-    if (!video.platformKey || !video.nativeId) {
-      notify("该视频缺少可导入的平台标识");
-      return;
-    }
-    const operation = ++viralOperationRef.current;
-    const actionKey = `${video.platformKey}:${video.nativeId}:${purpose}`;
-    const memoryKey = `${requestAccount}:${actionKey}`;
-    const idempotencyKey =
-      providedIdempotencyKey ??
-      viralIdempotencyKeysRef.current.get(memoryKey) ??
-      viralImportIdempotencyKey(requestAccount, actionKey);
-    viralIdempotencyKeysRef.current.set(memoryKey, idempotencyKey);
-    const clearKey = () => {
-      viralIdempotencyKeysRef.current.delete(memoryKey);
-      clearViralImportIdempotencyKey(requestAccount, actionKey, idempotencyKey);
     };
-    try {
-      let task: ViralImportTask = await createViralImportTask(
-        video.platformKey,
-        video.nativeId,
-        purpose,
-        idempotencyKey,
-      );
-      if (
-        operation !== viralOperationRef.current ||
-        requestAccount !== activeAccountRef.current
-      )
-        return;
-      for (let attempt = 0; attempt < 120; attempt += 1) {
-        if (
-          operation !== viralOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        if (task.status === "SUCCEEDED" || task.status === "FAILED") break;
-        const taskId = task.taskId ?? task.id;
-        if (!taskId) throw new Error("导入任务缺少任务 ID");
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 1_000));
-        if (
-          operation !== viralOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        task = await getViralImportTask(taskId);
-      }
-      if (
-        operation !== viralOperationRef.current ||
-        requestAccount !== activeAccountRef.current
-      )
-        return;
-      if (task.status !== "SUCCEEDED" && task.status !== "FAILED") {
-        throw new ViralImportPollingTimeoutError(
-          VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-        );
-      }
-      if (task.status !== "SUCCEEDED") {
-        if (task.retryable === false) clearKey();
-        throw new Error(
-          task.errorMessage || task.error || task.message || "参考素材导入失败",
-        );
-      }
-      if (!task.projectId || !task.sourceAssetId) {
-        clearKey();
-        throw new Error("导入任务缺少项目或素材结果");
-      }
-      if (purpose === "replica" && !task.canAnalyze) {
-        clearKey();
-        throw new Error("该来源暂不支持视频复刻");
-      }
-      if (purpose === "copy" && !task.canTranscribe) {
-        clearKey();
-        throw new Error("该来源暂不支持提取文案");
-      }
-      const projectSource = {
-        projectId: task.projectId,
-        sourceId: task.sourceAssetId,
-        sourceAssetId: task.sourceAssetId,
-      };
-      if (purpose === "copy") {
-        patchDraft(
-          {
-            ...projectSource,
-            copyExtractionSource: viralCopySource(video, "workbench"),
-          },
-          { persistNow: true },
-        );
-      } else {
-        patchDraft(projectSource);
-      }
-      refresh();
-      if (purpose === "copy") {
-        if (options?.restart)
-          extractScriptFromUpload(
-            task.projectId,
-            task.sourceAssetId,
-            undefined,
-            options,
-          );
-        else extractScriptFromUpload(task.projectId, task.sourceAssetId);
-      } else {
-        navigate("replica", {
-          selectedVideoId: video.id,
-          returnTo: "workbench",
-        });
-      }
-    } catch (error) {
-      if (shouldClearViralImportIdempotencyKey(error)) clearKey();
-      if (
-        operation === viralOperationRef.current &&
-        requestAccount === activeAccountRef.current
-      ) {
-        notify(error instanceof Error ? error.message : "参考素材导入失败");
-      }
-    }
-  };
+  }, [accountContextKey]);
+
   const pendingViralSource = !state.draft.projectId
     ? data.videos.find((video) => video.id === state.draft.sourceId)
     : undefined;
@@ -791,23 +630,26 @@ export function WorkbenchPage() {
     const link = (overrideLink ?? sourceLink).trim();
     const existing = options?.task;
     if (mode === "copy" && existing) {
-      if (linkVideo) {
-        patchDraft(
-          {
-            projectId: existing.project_id,
-            sourceId: existing.source_asset_id,
-            sourceAssetId: existing.source_asset_id,
-            copyExtractionSource: viralCopySource(linkVideo, "workbench"),
-          },
-          { persistNow: true },
+      const source = {
+        projectId: existing.project_id,
+        sourceAssetId: existing.source_asset_id,
+      };
+      if (linkVideo)
+        enterViralCreation(
+          studio,
+          "workbench",
+          linkVideo,
+          mode,
+          source,
+          options,
         );
-      }
-      extractScriptFromUpload(
-        existing.project_id,
-        existing.source_asset_id,
-        undefined,
-        options,
-      );
+      else
+        extractScriptFromUpload(
+          source.projectId,
+          source.sourceAssetId,
+          undefined,
+          options,
+        );
       return;
     }
     if (overrideLink) {
@@ -816,100 +658,85 @@ export function WorkbenchPage() {
     if (link) {
       if (linkState.status === "loading") return;
       const operation = ++linkOperationRef.current;
-      const requestAccount = accountId;
-      if (mode === "copy" && linkCopy?.link === link) {
-        setLinkState({ accountContextKey, status: "loading", stage: "import" });
-        await beginViralCreation(
-          linkCopy.video,
-          "copy",
-          linkCopy.key,
-          requestAccount,
-          options,
-        );
-        if (
-          operation === linkOperationRef.current &&
-          requestAccount === activeAccountRef.current
-        )
-          setLinkState({ accountContextKey, status: "idle" });
-        return;
-      }
-      const linkActionKey = `link:${link}:${mode}`;
-      const resolutionKey = viralImportIdempotencyKey(
-        requestAccount,
-        linkActionKey,
-      );
-      setLinkState({
-        accountContextKey,
-        status: "loading",
-        stage: "resolve",
-      });
-      try {
-        const resolution = await resolveViralLink(link, mode, resolutionKey);
-        if (
-          operation !== linkOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        const video = studioVideoFromViral(resolution.item);
-        updateData((current) => ({
-          ...current,
-          videos: [
-            video,
-            ...current.videos.filter((candidate) => candidate.id !== video.id),
-          ],
-        }));
-        if (mode === "copy") {
-          setResolvedCopy({
+      const isCurrent = () => operation === linkOperationRef.current;
+      let resolved =
+        mode === "copy" && linkCopy?.link === link ? linkCopy : undefined;
+      if (!resolved) {
+        const action = `link:${link}:${mode}`;
+        const key = viralImportIdempotencyKey(accountId, action);
+        setLinkState({
+          accountContextKey,
+          status: "loading",
+          stage: "resolve",
+        });
+        try {
+          const resolution = await resolveViralLink(link, mode, key);
+          if (!isCurrent()) return;
+          const video = studioVideoFromViral(resolution.item);
+          updateData((current) => ({
+            ...current,
+            videos: [
+              video,
+              ...current.videos.filter(
+                (candidate) => candidate.id !== video.id,
+              ),
+            ],
+          }));
+          resolved = {
             accountContextKey,
             link,
             video,
             key: resolution.importIdempotencyKey,
+          };
+          if (mode === "copy") {
+            setResolvedCopy(resolved);
+            setLinkState({ accountContextKey, status: "idle" });
+            return;
+          }
+        } catch (error) {
+          if (!isCurrent()) return;
+          const { code, status } = error as { code?: string; status?: number };
+          if (
+            code !== "VIRAL_LINK_IN_PROGRESS" &&
+            code !== "VIRAL_LINK_SUBMISSION_UNCERTAIN" &&
+            (code === "VIRAL_LINK_MEDIA_DNS_UNAVAILABLE" ||
+              (status !== undefined && status >= 400 && status < 500))
+          )
+            clearViralImportIdempotencyKey(accountId, action, key);
+          setLinkState({
+            accountContextKey,
+            status: "error",
+            message:
+              error instanceof Error && error.message.trim()
+                ? error.message.trim()
+                : "视频链接解析失败，请上传 MP4/MOV 文件。",
           });
-          setLinkState({ accountContextKey, status: "idle" });
           return;
         }
-        setLinkState({ accountContextKey, status: "loading", stage: "import" });
-        await beginViralCreation(
-          video,
+      }
+      setLinkState({ accountContextKey, status: "loading", stage: "import" });
+      try {
+        const source = await importViralSource(
+          resolved.video,
           mode,
-          resolution.importIdempotencyKey,
-          requestAccount,
+          accountId,
+          isCurrent,
+          resolved.key,
         );
-        if (
-          operation === linkOperationRef.current &&
-          requestAccount === activeAccountRef.current
-        ) {
-          setLinkState({ accountContextKey, status: "idle" });
-        }
-      } catch (error) {
-        if (
-          operation !== linkOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        const requestError = error as { code?: string; status?: number };
-        if (
-          requestError.code !== "VIRAL_LINK_IN_PROGRESS" &&
-          requestError.code !== "VIRAL_LINK_SUBMISSION_UNCERTAIN" &&
-          (requestError.code === "VIRAL_LINK_MEDIA_DNS_UNAVAILABLE" ||
-            (requestError.status !== undefined &&
-              requestError.status >= 400 &&
-              requestError.status < 500))
-        ) {
-          clearViralImportIdempotencyKey(
-            requestAccount,
-            linkActionKey,
-            resolutionKey,
+        if (source && isCurrent())
+          enterViralCreation(
+            studio,
+            "workbench",
+            resolved.video,
+            mode,
+            source,
+            options,
           );
-        }
-        setLinkState({
-          accountContextKey,
-          status: "error",
-          message:
-            error instanceof Error && error.message.trim()
-              ? error.message.trim()
-              : "视频链接解析失败，请上传 MP4/MOV 文件。",
-        });
+      } catch (error) {
+        if (isCurrent())
+          notify(error instanceof Error ? error.message : "参考素材导入失败");
+      } finally {
+        if (isCurrent()) setLinkState({ accountContextKey, status: "idle" });
       }
       return;
     }
@@ -936,10 +763,9 @@ export function WorkbenchPage() {
       notify("目前仅支持 MP4 / MOV 视频文件。");
       return;
     }
-    const operation = ++uploadOperationRef.current;
-    const requestAccount = accountId;
     uploadAbortRef.current?.abort();
     const abortController = new AbortController();
+    const { signal } = abortController;
     uploadAbortRef.current = abortController;
     setUpload({
       accountContextKey,
@@ -961,7 +787,7 @@ export function WorkbenchPage() {
       } catch {
         duration = undefined;
       }
-      if (duration === undefined || duration <= 30)
+      if (signal.aborted || duration === undefined || duration <= 30)
         return { file, durationSeconds: duration };
       notify("正在提取视频音轨…");
       try {
@@ -970,6 +796,7 @@ export function WorkbenchPage() {
           durationSeconds: duration,
         };
       } catch (error) {
+        if (signal.aborted) return { file };
         notify(
           error instanceof Error && error.message
             ? `${error.message}（将改为直接上传视频）`
@@ -982,10 +809,7 @@ export function WorkbenchPage() {
     let audioOnlyUpload = false;
     void pickUploadFile()
       .then(({ file: uploadFile, durationSeconds: pickedDuration }) => {
-        if (
-          operation !== uploadOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        ) {
+        if (signal.aborted) {
           return null;
         }
         sourceDurationSeconds = pickedDuration;
@@ -993,35 +817,24 @@ export function WorkbenchPage() {
         return uploadWorkbenchSourceVideo(
           uploadFile,
           (progress) => {
-            if (
-              operation !== uploadOperationRef.current ||
-              requestAccount !== activeAccountRef.current
-            )
-              return;
+            if (signal.aborted) return;
             setUpload((current) =>
-              current?.accountContextKey === accountContextKey
-                ? { ...current, progress }
-                : current,
+              current ? { ...current, progress } : current,
             );
           },
-          abortController.signal,
+          signal,
           "script",
         );
       })
       .then((uploaded) => {
-        if (
-          !uploaded ||
-          operation !== uploadOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
+        if (!uploaded || signal.aborted) return;
         const { projectId, assetId } = uploaded;
         // 原片以服务端实测为准；仅抽音轨时保留原视频时长，避免音轨裁切改变分流。
         const durationSeconds = audioOnlyUpload
           ? (sourceDurationSeconds ?? uploaded.durationSeconds)
           : (uploaded.durationSeconds ?? sourceDurationSeconds);
         setUpload((current) =>
-          current?.accountContextKey === accountContextKey
+          current
             ? {
                 ...current,
                 progress: 100,
@@ -1070,13 +883,9 @@ export function WorkbenchPage() {
         notify("视频已上传，来源已加入当前创作。");
       })
       .catch((error) => {
-        if (
-          operation !== uploadOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
+        if (signal.aborted) return;
         setUpload((current) =>
-          current?.accountContextKey === accountContextKey
+          current
             ? {
                 ...current,
                 error:
@@ -1151,7 +960,6 @@ export function WorkbenchPage() {
               value={sourceLink}
               onChange={(event) => {
                 linkOperationRef.current += 1;
-                viralOperationRef.current += 1;
                 setSourceLinkState({
                   accountContextKey,
                   value: event.target.value,
