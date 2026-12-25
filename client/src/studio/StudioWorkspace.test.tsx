@@ -107,7 +107,7 @@ const live = vi.hoisted(() => ({
   })),
   loadViralVideos: vi.fn(async () => ({
     videos: [] as ReturnType<typeof createReviewData>["videos"],
-    errors: [],
+    errors: [] as string[],
   })),
   loadPersonAssets: vi.fn(),
   loadProjectDraft: vi.fn(),
@@ -271,6 +271,12 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  listProjects: async () => [],
+  listGenerationBatches: async () => ({ items: [], total: 0 }),
+  listReplicaPipelines: async () => ({ items: [], total: 0 }),
+  listSimpleCharacterLibraryPage: async () => ({ items: [], total: 0 }),
+  listOralTasksPage: async () => ({ items: [], total: 0 }),
+  getStudioStats: async () => null,
   ...api,
 }));
 
@@ -956,6 +962,45 @@ describe("V1.4 workspace integration", () => {
       expect(api.listViralVideos).not.toHaveBeenCalled();
     },
   );
+
+  it("阶段三精选：工作台启动和首页使用真实聚合路径，重新聚焦必须重新读取", async () => {
+    const loaders = await vi.importActual<typeof import("./live")>("./live");
+    await measureStudio(
+      "homepage-start",
+      async () => {
+        live.loadStudioData.mockImplementationOnce(loaders.loadStudioData);
+        live.loadViralVideos.mockImplementationOnce(loaders.loadViralVideos);
+        const view = render(
+          <StudioWorkspace
+            currentUser={reviewUser}
+            initialState={createState("workbench")}
+          />,
+        );
+        await act(async () => {});
+        expect(currentExtractionContext().data.loading).toBe(false);
+        expect(currentExtractionContext().data.errors).toEqual([]);
+        expect(screen.getByText("暂无推荐视频")).toBeInTheDocument();
+        view.unmount();
+      },
+      () => ({
+        platformRequests: api.listViralVideos.mock.calls.length,
+        coreLoads: live.loadStudioData.mock.calls.length,
+      }),
+    );
+    live.loadStudioData.mockImplementationOnce(loaders.loadStudioData);
+    live.loadViralVideos.mockImplementationOnce(loaders.loadViralVideos);
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("workbench")}
+      />,
+    );
+    await act(async () => {});
+    const before = api.listViralVideos.mock.calls.length;
+    live.loadViralVideos.mockImplementationOnce(loaders.loadViralVideos);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(api.listViralVideos).toHaveBeenCalledTimes(before + 3);
+  });
 
   it("侧栏爆款入口恢复列表，正式工作区启用独立首页精选加载", async () => {
     render(
