@@ -856,6 +856,60 @@ def _mark_waiting_for_first_frame_choice(biz: BusinessConnection, pipeline_id: s
     )
 
 
+@pytest.mark.parametrize(
+    ("status", "column"),
+    [
+        (rp.STATUS_IMPORTING, "import_task_id"),
+        (rp.STATUS_ANALYZING, "analysis_task_id"),
+        (rp.STATUS_FIRST_FRAMING, "first_frame_task_id"),
+        (rp.STATUS_GENERATING, "batch_id"),
+    ],
+)
+def test_child_completion_only_schedules_the_current_parent(
+    biz: BusinessConnection, status: str, column: str
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    key = _seed(biz, status=status, slot="wake", poll_offset_seconds=300)
+    biz.execute(f"UPDATE replica_pipeline_tasks SET {column} = 'child' WHERE id = %s", (key,))
+    assert rp.wake_for_completed_task(biz, project_id="other", task_id="child") == 0
+    assert rp.wake_for_completed_task(biz, project_id="p-wake", task_id="old") == 0
+    assert rp.wake_for_completed_task(biz, project_id="p-wake", task_id="child") == 1
+    assert rp.wake_for_completed_task(biz, project_id="p-wake", task_id="child") == 0
+    lease = rp.acquire_replica_pipeline(biz, worker_id="next")
+    assert lease and lease.id == key and lease.status == status and lease.attempt == 1
+
+
+def test_source_wake_respects_fallback_review_lease_and_suspension(biz: BusinessConnection) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    key = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="source", poll_offset_seconds=300)
+    biz.execute(
+        """UPDATE replica_pipeline_tasks SET stage_detail =
+           '{"firstFrame":{"sourceFrameTaskId":"src","sourceFrameFallbackTaskId":"new"}}'
+           WHERE id = %s""",
+        (key,),
+    )
+    assert rp.wake_for_completed_task(biz, project_id="p-source", task_id="src") == 0
+    assert rp.wake_for_completed_task(biz, project_id="p-source", task_id="new") == 1
+    for guard in (
+        "suspended_at = now()",
+        "locked_by = 'busy', locked_until = now() + interval '5 minutes'",
+        """stage_detail = '{"firstFrame":{"sourceFrameTaskId":"new","review":{}}}'""",
+        "status = 'AWAIT_CONFIRM'",
+    ):
+        biz.execute(
+            f"UPDATE replica_pipeline_tasks SET next_poll_at = now() + interval '5 minutes', "
+            f"{guard} WHERE id = %s",
+            (key,),
+        )
+        assert rp.wake_for_completed_task(biz, project_id="p-source", task_id="new") == 0
+        biz.execute(
+            """UPDATE replica_pipeline_tasks SET suspended_at = NULL, locked_by = NULL,
+               locked_until = NULL, stage_detail = '{"firstFrame":{"sourceFrameTaskId":"new"}}'
+               WHERE id = %s""",
+            (key,),
+        )
+
+
 def test_wake_first_frame_review_pulls_only_review_waiters_forward(
     biz: BusinessConnection,
 ) -> None:

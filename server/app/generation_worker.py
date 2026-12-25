@@ -454,6 +454,8 @@ def _run_pg_source_frame_once(
                 lease=lease,
                 cause=exc,
             )
+    else:
+        _wake_replica_parent(plan.project_id, lease.id)
     return True
 
 
@@ -1006,6 +1008,7 @@ def _deliver_pg_generation_result(
             if output_seconds is not None
             else lease.get("actual_output_seconds"),
         )
+    _wake_replica_parent(str(lease["project_id"]), str(lease["batch_id"]))
 
 
 def _run_pg_generation_step(
@@ -1650,6 +1653,8 @@ def run_pg_worker_once(
                         lease=viral_import_lease,
                         cause=exc,
                     )
+            else:
+                _wake_replica_parent(viral_import_lease.project_id, viral_import_lease.id)
             processed += 1
             processed_round = True
             if max_tasks is not None and processed >= max_tasks:
@@ -1881,6 +1886,8 @@ def run_pg_worker_once(
                         conn, record_id=analysis_cost_id, usage_amount=analysis_cost_usage
                     )
                     fail_analysis_task(conn, lease=analysis_lease, cause=exc)
+            else:
+                _wake_replica_parent(analysis_lease.project_id, analysis_lease.id)
             processed += 1
             processed_round = True
             if max_tasks is not None and processed >= max_tasks:
@@ -2284,6 +2291,8 @@ def run_pg_worker_once(
                         cause=exc,
                         submission_started=submission_started,
                     )
+            else:
+                _wake_replica_parent(prepared.plan.project_id, first_frame_lease.id)
             processed += 1
             processed_round = True
             if max_tasks is not None and processed >= max_tasks:
@@ -2422,6 +2431,25 @@ _last_content_reclaim_at = 0.0
 
 _REPLICA_PIPELINE_SWEEP_INTERVAL_SECONDS = 60.0
 _last_replica_pipeline_sweep_at = 0.0
+
+
+def _wake_replica_parent(project_id: str, task_id: str) -> None:
+    # 子任务已提交。通知失败时保留原轮询，不能触发报错补偿或重复付费。
+    from app.replica_pipeline import wake_for_completed_task
+
+    try:
+        with pg_transaction() as raw:
+            raw.execute("SET LOCAL lock_timeout = '200ms'")
+            wake_for_completed_task(
+                BusinessConnection.postgres(raw), project_id=project_id, task_id=task_id
+            )
+    except Exception:
+        logger.warning(
+            "replica wake failed, polling retained project=%s task=%s",
+            project_id,
+            task_id,
+            exc_info=True,
+        )
 
 
 def _acquire_replica_pipeline_lease(conn: BusinessConnection, *, worker_id: str) -> object | None:

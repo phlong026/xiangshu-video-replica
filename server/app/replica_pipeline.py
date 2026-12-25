@@ -579,6 +579,32 @@ def defer_generation_review(
     _assert_lease_write_applied(moved)
 
 
+def wake_for_completed_task(conn: BusinessConnection, *, project_id: str, task_id: str) -> int:
+    """只提前当前子任务所属的轮询，推进和授权仍由持有租约的驱动器复核。"""
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks SET next_poll_at = clock_timestamp()
+        WHERE project_id = %s
+          AND status IN ('IMPORTING', 'ANALYZING', 'FIRST_FRAMING', 'GENERATING')
+          AND suspended_at IS NULL AND locked_by IS NULL
+          AND next_poll_at > clock_timestamp()
+          AND stage_detail ->> 'storyboardReview' IS NULL
+          AND stage_detail #>> '{firstFrame,review}' IS NULL
+          AND CASE status
+              WHEN 'IMPORTING' THEN import_task_id
+              WHEN 'ANALYZING' THEN analysis_task_id
+              WHEN 'FIRST_FRAMING' THEN COALESCE(
+                  first_frame_task_id,
+                  stage_detail #>> '{firstFrame,sourceFrameFallbackTaskId}',
+                  stage_detail #>> '{firstFrame,sourceFrameTaskId}')
+              WHEN 'GENERATING' THEN batch_id
+          END = %s
+        """,
+        (project_id, task_id),
+    ).rowcount
+    return int(moved)
+
+
 def wake_first_frame_review(conn: BusinessConnection, *, project_id: str) -> int:
     """客户选定首帧后立即唤醒正在等选图的编排任务，返回唤醒的行数。
 

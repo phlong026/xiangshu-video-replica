@@ -81,7 +81,9 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
             )
         receipt = {"cost_record_id": cost_id}
     prepared = SimpleNamespace(
-        provider=provider, plan=SimpleNamespace(model="gpt-image-2"), provider_submission=receipt
+        provider=provider,
+        plan=SimpleNamespace(model="gpt-image-2", project_id="frame-cost-project"),
+        provider_submission=receipt,
     )
     monkeypatch.setattr(worker, "prepare_first_frame_task", lambda *args, **kwargs: prepared)
     for name in ("record_image_task_provider", "complete_first_frame_task", "fail_image_task"):
