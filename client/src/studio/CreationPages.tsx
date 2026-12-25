@@ -127,16 +127,13 @@ import {
 } from "./scriptRewrite";
 import {
   createDraft,
-  DEFAULT_MAX_REFERENCE_AUDIOS,
-  DEFAULT_MAX_REFERENCE_IMAGES,
-  DEFAULT_MAX_REFERENCE_VIDEOS,
   hasCopyResult,
   MAX_REFERENCE_MEDIA_SECONDS,
   MIN_REFERENCE_MEDIA_SECONDS,
   mergeStudioAssets,
+  referenceLimitIssue,
   resolveSubmittedRatio,
   resolveVideoMode,
-  validateReferences,
 } from "./state";
 import { cancelledTaskCreditsNote, failedTaskCreditsNote } from "./taskCredits";
 import { taskHasDeliverable } from "./taskResults";
@@ -160,6 +157,7 @@ import {
   StudioDialog,
   Tabs,
 } from "./ui";
+import { useDraftReferences } from "./useDraftReferences";
 import { type MediaRowStyle, useMediaRowFit } from "./useMediaRowFit";
 import { readAppliedOptimization } from "./usePromptOptimization";
 import "./creation.css";
@@ -5754,18 +5752,7 @@ export function VideoPage() {
   const tailFrame =
     findAsset(data.assets, state.draft.tailFrameId) ??
     findAsset(data.materials, state.draft.tailFrameId);
-  const referenceValidation = validateReferences(
-    state.draft.referenceIds,
-    [...data.assets, ...data.materials],
-    {
-      maxReferenceImages:
-        videoCapabilities?.max_reference_images ?? DEFAULT_MAX_REFERENCE_IMAGES,
-      maxReferenceVideos:
-        videoCapabilities?.max_reference_videos ?? DEFAULT_MAX_REFERENCE_VIDEOS,
-      maxReferenceAudios:
-        videoCapabilities?.max_reference_audios ?? DEFAULT_MAX_REFERENCE_AUDIOS,
-    },
-  );
+  const referenceValidation = useDraftReferences();
   const references = referenceValidation.assets;
   const referencePreviews = useReferencePreviews(references, user.id);
   const selectedReferenceAsset =
@@ -5973,20 +5960,9 @@ export function VideoPage() {
       notify("该参考素材已选择，请勿重复添加。");
       return;
     }
-    const atKindLimit =
-      asset.kind === "image"
-        ? referenceValidation.imageCount >= referenceValidation.imageLimit
-        : asset.kind === "video"
-          ? referenceValidation.videoCount >= referenceValidation.videoLimit
-          : referenceValidation.audioCount >= referenceValidation.audioLimit;
-    if (atKindLimit) {
-      notify(
-        asset.kind === "image"
-          ? `当前最多选择 ${referenceValidation.imageLimit} 张参考图。`
-          : asset.kind === "video"
-            ? `当前最多选择 ${referenceValidation.videoLimit} 个参考视频。`
-            : `当前最多选择 ${referenceValidation.audioLimit} 个参考音频。`,
-      );
+    const issue = referenceLimitIssue(referenceValidation, asset.kind);
+    if (issue) {
+      notify(issue);
       return;
     }
     patchDraft({

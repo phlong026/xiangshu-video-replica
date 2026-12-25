@@ -105,9 +105,6 @@ import {
   buildOralInput,
   createDraft,
   createState,
-  DEFAULT_MAX_REFERENCE_AUDIOS,
-  DEFAULT_MAX_REFERENCE_IMAGES,
-  DEFAULT_MAX_REFERENCE_VIDEOS,
   draftCopyAnchor,
   hasCopyResult,
   isReferenceAsset,
@@ -118,6 +115,7 @@ import {
   normalizeOralDraft,
   normalizeStudioPage,
   patchStudioDraft,
+  referenceLimitIssue,
   resolveSubmittedRatio,
   resolveVideoMode,
   studioHashForState,
@@ -137,6 +135,7 @@ import type {
   StudioTask,
 } from "./types";
 import { Button, Empty, Hint, Icon, Media, StudioDialog } from "./ui";
+import { draftReferences, useDraftReferences } from "./useDraftReferences";
 import { WorkspaceSearch } from "./WorkspaceSearch";
 import "./studio.css";
 
@@ -1302,14 +1301,10 @@ export function StudioWorkspace({
       return "视频生成能力读取失败，请先重试。";
     if (!videoCapabilities) return "视频生成能力尚未读取完成，请稍后重试。";
     if (!videoCapabilities.r2v_enabled) return "该模式暂未开放，敬请期待。";
-    const validation = validateReferences(
+    const validation = draftReferences(
       draft.referenceIds,
-      [...data.assets, ...data.materials],
-      {
-        maxReferenceImages: videoCapabilities.max_reference_images,
-        maxReferenceVideos: videoCapabilities.max_reference_videos,
-        maxReferenceAudios: videoCapabilities.max_reference_audios,
-      },
+      data,
+      videoCapabilities,
     );
     if (validation.issues[0]) return validation.issues[0];
     if (validation.referenceIds.length === 0) return "请至少选择一个参考素材";
@@ -3191,17 +3186,10 @@ function StudioPicker({
   kind: PickerKind;
   onClose: () => void;
 }) {
-  const {
-    state,
-    data,
-    patchDraft,
-    updateData,
-    navigate,
-    notify,
-    user,
-    videoCapabilities,
-  } = useStudio();
+  const { state, data, patchDraft, updateData, navigate, notify, user } =
+    useStudio();
   const readOnly = user.role === "auditor";
+  const referenceValidation = useDraftReferences();
   const [referenceMediaFilter, setReferenceMediaFilter] = useState<
     "all" | "image" | "video" | "audio"
   >("all");
@@ -3328,18 +3316,6 @@ function StudioPicker({
     ...material,
     url: material.url ?? cloudImageUrls[material.id],
   }));
-  const referenceValidation = validateReferences(
-    state.draft.referenceIds,
-    [...data.assets, ...data.materials],
-    {
-      maxReferenceImages:
-        videoCapabilities?.max_reference_images ?? DEFAULT_MAX_REFERENCE_IMAGES,
-      maxReferenceVideos:
-        videoCapabilities?.max_reference_videos ?? DEFAULT_MAX_REFERENCE_VIDEOS,
-      maxReferenceAudios:
-        videoCapabilities?.max_reference_audios ?? DEFAULT_MAX_REFERENCE_AUDIOS,
-    },
-  );
   const assets = [...materials, ...data.assets].filter((asset) =>
     kind === "reference"
       ? isReferenceAsset(asset) &&
@@ -3495,23 +3471,12 @@ function StudioPicker({
                           );
                           return;
                         }
-                        const atKindLimit =
-                          asset.kind === "image"
-                            ? referenceValidation.imageCount >=
-                              referenceValidation.imageLimit
-                            : asset.kind === "video"
-                              ? referenceValidation.videoCount >=
-                                referenceValidation.videoLimit
-                              : referenceValidation.audioCount >=
-                                referenceValidation.audioLimit;
-                        if (atKindLimit) {
-                          notify(
-                            asset.kind === "image"
-                              ? `当前最多选择 ${referenceValidation.imageLimit} 张参考图。`
-                              : asset.kind === "video"
-                                ? `当前最多选择 ${referenceValidation.videoLimit} 个参考视频。`
-                                : `当前最多选择 ${referenceValidation.audioLimit} 个参考音频。`,
-                          );
+                        const issue = referenceLimitIssue(
+                          referenceValidation,
+                          asset.kind,
+                        );
+                        if (issue) {
+                          notify(issue);
                           return;
                         }
                         const nextReferences = validateReferences(

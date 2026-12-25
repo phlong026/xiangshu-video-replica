@@ -1,5 +1,6 @@
 import type { GenerationRatio, ShotCard } from "./../api";
 import type {
+  AssetKind,
   StudioAsset,
   StudioDraft,
   StudioPage,
@@ -554,8 +555,9 @@ export function validateReferences(
   const images: StudioAsset[] = [];
   const videos: StudioAsset[] = [];
   const audios: StudioAsset[] = [];
-  const overDurationMedia: StudioAsset[] = [];
-  const underDurationMedia: StudioAsset[] = [];
+  const invalidDurations = new Set<string>();
+  let overDurationCount = 0;
+  let underDurationCount = 0;
   let invalidCount = 0;
   let duplicateCount = 0;
 
@@ -577,9 +579,11 @@ export function validateReferences(
     // 视频/音频参考时长越界即视为问题素材；时长未知（undefined）放行。
     if (asset.kind !== "image" && asset.durationSeconds !== undefined) {
       if (asset.durationSeconds > MAX_REFERENCE_MEDIA_SECONDS) {
-        overDurationMedia.push(asset);
+        overDurationCount++;
+        invalidDurations.add(id);
       } else if (asset.durationSeconds < MIN_REFERENCE_MEDIA_SECONDS) {
-        underDurationMedia.push(asset);
+        underDurationCount++;
+        invalidDurations.add(id);
       }
     }
   }
@@ -625,12 +629,10 @@ export function validateReferences(
     issues.push(
       `当前最多选择 ${audioLimit} 个参考音频，旧草稿已超出 ${audioOverCount} 个。`,
     );
-  const overDurationCount = overDurationMedia.length;
   if (overDurationCount > 0)
     issues.push(
       `参考视频/音频时长不能超过 ${MAX_REFERENCE_MEDIA_SECONDS} 秒，旧草稿中有 ${overDurationCount} 项超时素材。`,
     );
-  const underDurationCount = underDurationMedia.length;
   if (underDurationCount > 0)
     issues.push(
       `参考视频/音频时长不能短于 ${MIN_REFERENCE_MEDIA_SECONDS} 秒，旧草稿中有 ${underDurationCount} 项过短素材。`,
@@ -650,41 +652,20 @@ export function validateReferences(
   }
 
   // 整理：按选择顺序保留，每类裁剪到各自上限；时长越界素材一并移除。
-  const overDurationIds = new Set(
-    [...overDurationMedia, ...underDurationMedia].map((asset) => asset.id),
-  );
-  let keptImages = 0;
-  let keptVideos = 0;
-  let keptAudios = 0;
-  let videoSeconds = 0;
-  let audioSeconds = 0;
+  const kept = { image: 0, video: 0, audio: 0 };
+  const max = { image: imageLimit, video: videoLimit, audio: audioLimit };
+  const seconds = { video: 0, audio: 0 };
   const repairIds: string[] = [];
-  for (const asset of assets) {
+  for (const { id, kind, durationSeconds } of assets) {
     if (repairIds.length >= MAX_REFERENCE_FILES) break;
-    if (overDurationIds.has(asset.id)) continue;
-    if (asset.kind === "image") {
-      if (keptImages < imageLimit) {
-        keptImages += 1;
-        repairIds.push(asset.id);
-      }
-    } else if (asset.kind === "video") {
-      const seconds = asset.durationSeconds ?? 0;
-      if (
-        keptVideos < videoLimit &&
-        videoSeconds + seconds <= MAX_REFERENCE_MEDIA_SECONDS
-      ) {
-        keptVideos += 1;
-        videoSeconds += seconds;
-        repairIds.push(asset.id);
-      }
-    } else if (
-      keptAudios < audioLimit &&
-      audioSeconds + (asset.durationSeconds ?? 0) <= MAX_REFERENCE_MEDIA_SECONDS
-    ) {
-      keptAudios += 1;
-      audioSeconds += asset.durationSeconds ?? 0;
-      repairIds.push(asset.id);
+    if (invalidDurations.has(id) || !(kept[kind] < max[kind])) continue;
+    if (kind !== "image") {
+      const total = seconds[kind] + (durationSeconds ?? 0);
+      if (!(total <= MAX_REFERENCE_MEDIA_SECONDS)) continue;
+      seconds[kind] = total;
     }
+    kept[kind]++;
+    repairIds.push(id);
   }
 
   return {
@@ -710,6 +691,21 @@ export function validateReferences(
     issues,
     repairIds,
   };
+}
+
+export function referenceLimitIssue(
+  selection: ReturnType<typeof validateReferences>,
+  kind: AssetKind,
+) {
+  const limit = selection[`${kind}Limit`];
+  if (selection[`${kind}Count`] >= limit) {
+    const unit = {
+      image: "张参考图",
+      video: "个参考视频",
+      audio: "个参考音频",
+    };
+    return `当前最多选择 ${limit} ${unit[kind]}。`;
+  }
 }
 
 /** 文图生页签有首帧即 I2V（可选尾帧），无首帧为 T2V；参考生页签为 R2V。 */
