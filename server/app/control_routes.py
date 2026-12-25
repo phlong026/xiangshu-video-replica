@@ -1006,7 +1006,7 @@ def read_generation_record_history(
     exists = conn.execute(f"SELECT 1 FROM {table} WHERE id=%s", (record_id,)).fetchone()  # noqa: S608
     if exists is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
-    family = "SOURCE_FRAME" if record_type.startswith("SOURCE_FRAME_") else record_type
+    family = _diagnostic_family(record_type)
     started = conn.execute("SELECT started_at FROM generation_record_history_coverage").fetchone()[
         0
     ]
@@ -1578,7 +1578,7 @@ def list_generation_records(
             )
         )
 
-    if diagnostics or failure_category:
+    if page_ids is None:
         for start in range(0, len(records), 100):
             _attach_failure_explanations(conn, records[start : start + 100])
         if failure_category:
@@ -1599,10 +1599,12 @@ def list_generation_records(
             ),
             reverse=True,
         )
+        page = records[offset : offset + limit]
     else:
         records.sort(key=lambda item: (item.created_at, item.record_id), reverse=True)
-    page = records if page_ids is not None else records[offset : offset + limit]
-    _attach_failure_explanations(conn, page)
+        page = records
+        _attach_failure_explanations(conn, page)
+    _attach_record_page_details(conn, page)
     if _actor.role == "auditor":
         # 整改 T18（决策 D1）：审计员可见成本与毛利——经营看板、成本核对对审计员
         # 本就展示金额，这里单独脱敏只会让三处口径互相矛盾；故 provider_cost 不再
@@ -3478,14 +3480,16 @@ def _attach_retry_guidance(
                 )
 
 
-def _attach_failure_explanations(
+def _diagnostic_family(record_type: str) -> str:
+    return "SOURCE_FRAME" if record_type.startswith("SOURCE_FRAME_") else record_type
+
+
+def _attach_record_page_details(
     conn: BusinessConnection, records: list[ControlGenerationRecord]
 ) -> None:
-    """给当前页的失败记录补中文处理建议/分类/处理人与服务商原话（方案 P0-10 / P0-9 / P1-1）。
-
-    原话优先取任务行自带的（口播），没有时取该任务最近一次失败调用的日志。
-    分类取 failure_runbook 的静态映射；原话命中审核关键词时升级为「内容审核」。
-    """
+    # 重试入口、诊断编号和退款都不参与分类或排序，只读取最终展示的这一页。
+    if not records:
+        return
     if conn.is_postgres:
         _attach_retry_guidance(conn, records)
         refs = conn.execute(
@@ -3495,70 +3499,57 @@ def _attach_failure_explanations(
         ).fetchall()
         references = {(str(row[0]), str(row[1])): row for row in refs}
         for record in records:
-            family = (
-                "SOURCE_FRAME"
-                if record.record_type.startswith("SOURCE_FRAME_")
-                else record.record_type
-            )
-            ref = references.get((family, record.record_id))
+            ref = references.get((_diagnostic_family(record.record_type), record.record_id))
             if ref:
                 record.short_ref = str(ref[2])
                 record.root_task_id = str(ref[3])
-        failed_ids = [
-            record.record_id for record in records if record.status in _EXPLAINED_STATUSES
-        ]
-        if failed_ids:
-            events = conn.execute(
-                "SELECT DISTINCT ON(record_type,record_id) record_type,record_id,occurred_at "
-                "FROM generation_record_status_events WHERE record_id=ANY(%s) "
-                "AND new_status IN ('FAILED','ARCHIVE_FAILED','SUBMISSION_UNCERTAIN','UNKNOWN') "
-                "ORDER BY record_type,record_id,occurred_at DESC,id DESC",
-                (failed_ids,),
-            ).fetchall()
-            measured = {(row[0], row[1]): row[2].isoformat() for row in events}
-            for record in records:
-                family = (
-                    "SOURCE_FRAME"
-                    if record.record_type.startswith("SOURCE_FRAME_")
-                    else record.record_type
-                )
-                record.failed_at = measured.get((family, record.record_id))
-        wanted = [record for record in records if record.status in _EXPLAINED_STATUSES]
-        if wanted:
-            ids = [record.record_id for record in wanted]
-            rows = conn.execute(
-                f"""
-                SELECT DISTINCT ON (task_type,task_id) task_type, task_id, provider,
-                       provider_error_code, provider_message,
-                       error_message_redacted
-                FROM external_call_logs
-                WHERE task_id IN ({", ".join(["%s"] * len(ids))})
-                  AND outcome IS NOT NULL AND outcome <> 'SUCCEEDED'
-                ORDER BY task_type, task_id, created_at DESC, id DESC
-                """,  # noqa: S608
-                tuple(ids),
-            ).fetchall()
-            latest = {(str(row["task_type"]), str(row["task_id"])): row for row in rows}
-            for record in wanted:
-                family = (
-                    "SOURCE_FRAME"
-                    if record.record_type.startswith("SOURCE_FRAME_")
-                    else record.record_type
-                )
-                row = latest.get((family, record.record_id))
-                if row is None:
-                    continue
-                record.provider = _optional_text(row["provider"])
-                record.provider_error_code = _optional_text(row["provider_error_code"])
-                record.provider_message = (
-                    record.provider_message
-                    or _optional_text(row["provider_message"])
-                    or _optional_text(row["error_message_redacted"])
-                )
+    _attach_credit_refunds(conn, records)
+
+
+def _attach_failure_explanations(
+    conn: BusinessConnection, records: list[ControlGenerationRecord]
+) -> None:
+    """分类依赖失败调用原文，诊断排序依赖失败时间，两者均须在诊断分页前确定。"""
+    wanted = [record for record in records if record.status in _EXPLAINED_STATUSES]
+    if conn.is_postgres and wanted:
+        ids = [record.record_id for record in wanted]
+        events = conn.execute(
+            "SELECT DISTINCT ON(record_type,record_id) record_type,record_id,occurred_at "
+            "FROM generation_record_status_events WHERE record_id=ANY(%s) "
+            "AND new_status IN ('FAILED','ARCHIVE_FAILED','SUBMISSION_UNCERTAIN','UNKNOWN') "
+            "ORDER BY record_type,record_id,occurred_at DESC,id DESC",
+            (ids,),
+        ).fetchall()
+        measured = {(row[0], row[1]): row[2].isoformat() for row in events}
+        for record in records:
+            record.failed_at = measured.get(
+                (_diagnostic_family(record.record_type), record.record_id)
+            )
+        rows = conn.execute(
+            """
+            SELECT DISTINCT ON (task_type,task_id) task_type, task_id, provider,
+                   provider_error_code, provider_message, error_message_redacted
+            FROM external_call_logs
+            WHERE task_id=ANY(%s)
+              AND outcome IS NOT NULL AND outcome <> 'SUCCEEDED'
+            ORDER BY task_type, task_id, created_at DESC, id DESC
+            """,
+            (ids,),
+        ).fetchall()
+        latest = {(str(row["task_type"]), str(row["task_id"])): row for row in rows}
+        for record in wanted:
+            row = latest.get((_diagnostic_family(record.record_type), record.record_id))
+            if row is None:
+                continue
+            record.provider = _optional_text(row["provider"])
+            record.provider_error_code = _optional_text(row["provider_error_code"])
+            record.provider_message = (
+                record.provider_message
+                or _optional_text(row["provider_message"])
+                or _optional_text(row["error_message_redacted"])
+            )
     # 建议/分类/处理人统一在这里落地：原话先取到，审核升级才能生效。
-    for record in records:
-        if record.status not in _EXPLAINED_STATUSES:
-            continue
+    for record in wanted:
         explanation = (
             provider_failure_explanation(record.provider, record.provider_error_code)
             if record.provider_error_code
@@ -3570,7 +3561,6 @@ def _attach_failure_explanations(
             record.advice = explanation.advice
         record.failure_category = explanation.category
         record.failure_owner = explanation.owner
-    _attach_credit_refunds(conn, records)
 
 
 def _attach_credit_refunds(

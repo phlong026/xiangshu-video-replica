@@ -1771,7 +1771,14 @@ def test_mixed_record_pages_preserve_ties_filters_and_redaction(
     assert analysis["provider_message"] == "upstream overloaded"
     category = analysis["failure_category"]
     assert category
-    assert page(diagnostics=True, failure_category=category, record_type="ANALYSIS")["total"] == 1
+    diagnostic = page(diagnostics=True, failure_category=category, record_type="ANALYSIS")
+    assert diagnostic["total"] == 1
+    assert diagnostic["items"] == [analysis]
+    # 诊断排序与普通列表不同，分页不能改变同一记录的处理建议、退款或归属。
+    by_key = {(r["record_type"], r["record_id"]): r for r in page()["items"]}
+    for offset in range(4):
+        (row,) = page(diagnostics=True, limit=1, offset=offset)["items"]
+        assert row == by_key[row["record_type"], row["record_id"]]
     assert password_admin_session(route_client, "auditor_u").status_code == 201
     audited = page(record_type="ANALYSIS")["items"][0]
     assert (
@@ -1782,6 +1789,7 @@ def test_mixed_record_pages_preserve_ties_filters_and_redaction(
     )
     assert not audited["has_preview"]
     assert audited["failure_category"] == category
+    assert page(diagnostics=True, record_type="ANALYSIS")["items"] == [audited]
 
 
 def test_generation_record_billing_is_scoped_by_owner_and_service(pg_env: str) -> None:
