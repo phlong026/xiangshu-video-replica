@@ -19,7 +19,6 @@ from bench_generation_records import seed  # noqa: E402
 from app import generation as g  # noqa: E402
 from app.auth import CurrentUser  # noqa: E402
 from app.db_portable import BusinessConnection  # noqa: E402
-from app.storage import FakeStorageAdapter  # noqa: E402
 
 
 class Receipt(g.H3Provider):
@@ -53,7 +52,6 @@ def run(size: int, iterations: int, warmup: int, out: Path) -> None:
             request=g.ReconcileGenerationTaskRequest(idempotency_key="bench"),
         )
         raw.commit()
-        storage = FakeStorageAdapter(provider="fake", bucket="generation-results")
 
         def observe(case: str) -> None:
             if case == "refresh":
@@ -67,7 +65,7 @@ def run(size: int, iterations: int, warmup: int, out: Path) -> None:
                 work = g.prepare_generation_reconcile_operation(
                     conn, lease=lease, provider_factory=lambda *_: Receipt()
                 )
-                outcome = g.perform_generation_reconcile_operation(work, storage=storage)
+                outcome = g.perform_generation_reconcile_operation(work)
                 task = g.complete_generation_reconcile_operation(conn, work=work, outcome=outcome)
                 assert task.status == "SUCCEEDED" and task.archive_status == "DIRECT"
 

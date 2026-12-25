@@ -1465,13 +1465,7 @@ def run_pg_worker_once(
                         "VIDEO", reconcile_lease.task_id, attempt=reconcile_lease.attempt
                     ),
                 ):
-                    reconcile_outcome = perform_generation_reconcile_operation(
-                        reconcile_work,
-                        storage=generation_storage or storage,
-                        first_frame_storage=first_frame_storage or storage,
-                        visual_quality_inspector=first_frame_quality_inspector,
-                        video_frame_extractor=video_frame_extractor,
-                    )
+                    reconcile_outcome = perform_generation_reconcile_operation(reconcile_work)
                 with pg_transaction() as raw_conn:
                     complete_generation_reconcile_operation(
                         BusinessConnection.postgres(raw_conn),

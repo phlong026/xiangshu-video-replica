@@ -84,8 +84,6 @@ from app.permissions import (
 from app.settings import SettingsRepository, SettingsUnavailableError
 from app.storage import (
     StorageAdapter,
-    StorageBackendUnavailable,
-    StoragePermissionError,
     StoredObject,
     cloud_storage_config_from_settings,
     require_storage_match,
@@ -195,7 +193,6 @@ GENERATION_POLL_INTERVAL_SECONDS = 5
 GENERATION_MAX_POLL_AGE_SECONDS = 2 * 60 * 60
 # Reconciliation performs one provider query plus optional download/archive;
 # fifteen minutes exceeds those bounded calls while still recovering crashes.
-RECONCILIATION_RESERVATION_SECONDS = 900
 RECONCILE_OPERATION_LEASE_MINUTES = 15
 FAKE_H3_OUTCOME_ENV = "VIDEO_REPLICA_FAKE_H3_OUTCOME"
 FAKE_H3_RESULT_PATH_ENV = "VIDEO_REPLICA_FAKE_H3_RESULT_PATH"
@@ -522,13 +519,6 @@ class GeneratedVideoValidationUnavailable(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ReconcileReservation:
-    id: str
-    actor: CurrentUser
-    idempotency_key: str
-
-
-@dataclass(frozen=True)
 class ReconcileOperationLease:
     id: str
     task_id: str
@@ -545,19 +535,15 @@ class PreparedReconcileOperation:
     actor: CurrentUser
     batch_id: str
     project_id: str
-    created_by_user_id: str
     task_status: str
     provider_task_id: str | None
     provider: H3Provider | None
-    first_frame_uri: str
 
 
 @dataclass(frozen=True)
 class ReconcileOperationOutcome:
     status: Literal["ALREADY_TERMINAL", "SUCCEEDED", "FAILED", "CANCELLED"]
     result_url: str | None = None
-    audio_quality_status: str | None = None
-    quality_issue_codes: list[str] | None = None
     output_seconds: float | None = None
 
 
@@ -3663,203 +3649,6 @@ def require_cos_first_frame_storage(
         ) from exc
 
 
-def run_next_generation_task(
-    conn: BusinessConnection,
-    *,
-    worker_id: str,
-    provider: H3Provider | None,
-    storage: StorageAdapter,
-    first_frame_storage: StorageAdapter | None = None,
-    visual_quality_inspector: FirstFrameQualityInspector | None = None,
-    video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
-    lease: dict[str, Any] | None = None,
-) -> TaskResult | None:
-    if lease is None:
-        lease = acquire_generation_task_lease(conn, worker_id=worker_id)
-    if lease is None:
-        return None
-    attempt = lease.get("attempt")
-    # 本任务内的第三方调用（提交、查询进度、下载）都记到这条视频任务名下（P0-9）。
-    with external_call_context(
-        "VIDEO", str(lease["id"]), attempt=None if attempt is None else int(attempt)
-    ):
-        return _run_leased_generation_task(
-            conn,
-            provider=provider,
-            storage=storage,
-            first_frame_storage=first_frame_storage,
-            lease=lease,
-        )
-
-
-def _run_leased_generation_task(
-    conn: BusinessConnection,
-    *,
-    provider: H3Provider | None,
-    storage: StorageAdapter,
-    first_frame_storage: StorageAdapter | None,
-    lease: dict[str, Any],
-) -> TaskResult | None:
-    task_id = str(lease["id"])
-    source_storage = first_frame_storage or storage
-    archive_retry = bool(
-        lease.get("archive_status") == "ARCHIVE_FAILED" and lease.get("provider_result_url")
-    )
-    if archive_retry:
-        return _retry_archive(conn, lease=lease)
-    if str(lease["provider"]) == "metaso" and source_storage.provider != "cos":
-        mark_task_provider_settings_unavailable(
-            conn,
-            lease=lease,
-        )
-        return get_task_result(conn, task_id)
-    if provider is None:
-        try:
-            provider = h3_provider_for_task(conn, str(lease["provider"]), task_id=str(lease["id"]))
-        except H3ProviderSettingsUnavailable:
-            mark_task_provider_settings_unavailable(
-                conn,
-                lease=lease,
-            )
-            return get_task_result(conn, task_id)
-    if isinstance(provider, MetasoH3Provider) and provider.task_created_observer is None:
-
-        def _record_created_provider_task(created_provider_task_id: str) -> None:
-            # Persist the paid provider task id the moment it exists so a later
-            # timeout/crash can be reconciled instead of losing the result.
-            mark_task_submission_uncertain(
-                conn,
-                task_id=task_id,
-                message="The H3 task was created; the result is still being awaited.",
-                provider_task_id=created_provider_task_id,
-            )
-
-        provider.task_created_observer = _record_created_provider_task
-    try:
-        first_frame_uri = lease.get("first_frame_uri")
-        last_frame_uri = lease.get("last_frame_uri")
-
-        def _signed_url(storage_uri: str) -> str:
-            ref = storage_object_ref_from_uri(storage_uri)
-            require_storage_match(source_storage, ref)
-            return source_storage.create_download_intent(
-                ref.key,
-                expires_in=FIRST_FRAME_URL_EXPIRES_IN,
-                can_read=True,
-            ).url
-
-        first_frame_url = (
-            _signed_url(str(first_frame_uri))
-            if isinstance(first_frame_uri, str) and first_frame_uri
-            else None
-        )
-        last_frame_url = (
-            _signed_url(str(last_frame_uri))
-            if isinstance(last_frame_uri, str) and last_frame_uri
-            else None
-        )
-        reference_images = [
-            {"name": str(image.get("name", "")), "url": _signed_url(str(image["uri"]))}
-            for image in (lease.get("reference_images") or [])
-            if isinstance(image, dict) and image.get("uri")
-        ]
-        reference_videos = [
-            {"url": _signed_url(str(video["uri"]))}
-            for video in (lease.get("reference_videos") or [])
-            if isinstance(video, dict) and video.get("uri")
-        ]
-        reference_audios = [
-            {"url": _signed_url(str(audio["uri"]))}
-            for audio in (lease.get("reference_audios") or [])
-            if isinstance(audio, dict) and audio.get("uri")
-        ]
-    except (StorageBackendUnavailable, StoragePermissionError, ValueError):
-        mark_task_first_frame_url_sign_failed(
-            conn,
-            lease=lease,
-        )
-        return get_task_result(conn, task_id)
-    provider_request = build_h3_request(
-        strict_replica=_strict_replica_request(lease),
-        prompt_text=str(lease["prompt_text"]),
-        first_frame_url=first_frame_url,
-        last_frame_url=last_frame_url,
-        reference_images=reference_images,
-        reference_videos=reference_videos,
-        reference_audios=reference_audios,
-        duration_seconds=int(lease["output_duration_seconds"]),
-        resolution=str(lease["resolution"]),
-        ratio=str(lease["ratio"]),
-    )
-    try:
-        provider_result = provider.create_image_to_video(provider_request)
-    except SubmissionUncertain as exc:
-        mark_task_submission_uncertain(conn, task_id=task_id, message=str(exc))
-        return get_task_result(conn, task_id)
-    except H3ProviderFailed as exc:
-        if exc.provider_task_id is not None and not exc.terminal:
-            mark_task_submission_uncertain(
-                conn,
-                task_id=task_id,
-                message="The H3 task needs recovery after a nonterminal provider failure.",
-                provider_task_id=exc.provider_task_id,
-            )
-            return get_task_result(conn, task_id)
-        mark_task_provider_failed(
-            conn,
-            lease=lease,
-            provider_task_id=exc.provider_task_id,
-            provider_reason=exc.provider_reason,
-            submission_rejected=is_submission_rejection(exc),
-        )
-        return get_task_result(conn, task_id)
-
-    # Keep a durable URL checkpoint; recovery must never repeat the paid call.
-    with conn:
-        mark_generation_task_running(
-            conn,
-            lease=lease,
-            provider_task_id=provider_result.provider_task_id,
-            provider_request=provider_request,
-            release_lease=False,
-        )
-        mark_generation_task_archiving(conn, lease=lease, result_url=provider_result.result_url)
-        return finalize_generation_direct_result(
-            conn, lease=lease, output_seconds=provider_result.output_seconds
-        )
-
-
-def _retry_archive(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
-) -> TaskResult:
-    """Finish a saved paid result without downloading or processing its media."""
-    task_id = str(lease["id"])
-    batch_id = str(lease["batch_id"])
-    row = conn.execute(
-        """
-        SELECT generation_tasks.provider_result_url
-        FROM generation_tasks
-        WHERE generation_tasks.id = %s
-        """,
-        (task_id,),
-    ).fetchone()
-    if row is None or not row["provider_result_url"]:
-        return get_task_result(conn, task_id)
-    result_url = str(row["provider_result_url"])
-    try:
-        with conn:
-            mark_generation_task_archiving(conn, lease=lease, result_url=result_url)
-            return finalize_generation_direct_result(conn, lease=lease)
-    except Exception as exc:
-        logger.warning(
-            "direct result retry finalization failed for task %s: %s", task_id, type(exc).__name__
-        )
-        _release_archive_retry(conn, task_id=task_id, batch_id=batch_id)
-        return get_task_result(conn, task_id)
-
-
 def generation_task_operation_hash(
     *,
     action: str,
@@ -3933,143 +3722,11 @@ def _record_completed_task_operation(
     )
 
 
-def _release_stale_reconcile_reservation(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    batch_id: str,
-    project_id: str,
-    actor: CurrentUser,
-) -> None:
-    row = conn.execute(
-        # The reservation window is a module constant, so it is spelled as a
-        # literal interval in the SQL (PG-canonical; the SQLite translator
-        # rewrites it to datetime('now', '-<n> seconds')). A parameterised
-        # SQLite modifier would carry opposite signs on the two lanes.
-        f"""
-        SELECT id, idempotency_key
-        FROM generation_task_operations
-        WHERE task_id = %s AND action = 'RECONCILE' AND result_status = 'PENDING'
-          AND updated_at::timestamptz <=
-              now() - interval '{RECONCILIATION_RESERVATION_SECONDS} seconds'
-        """,
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        return
-    conn.execute(
-        """
-        DELETE FROM generation_task_operations
-        WHERE id = %s AND result_status = 'PENDING'
-        """,
-        (str(row["id"]),),
-    )
-    insert_audit(
-        conn,
-        actor=actor,
-        action="generation_task.reconcile_stale_reservation_released",
-        entity_type="generation_task",
-        entity_id=task_id,
-        metadata={
-            "batch_id": batch_id,
-            "project_id": project_id,
-            "idempotency_key_hash": content_hash(str(row["idempotency_key"])),
-            "reservation_timeout_seconds": RECONCILIATION_RESERVATION_SECONDS,
-        },
-    )
-
-
-def _renew_reconcile_reservation(
-    conn: BusinessConnection,
-    *,
-    reservation: ReconcileReservation | None,
-) -> None:
-    if reservation is None:
-        return
-    with conn:
-        _renew_reconcile_reservation_in_transaction(conn, reservation_id=reservation.id)
-
-
-def _renew_reconcile_reservation_in_transaction(
-    conn: BusinessConnection,
-    *,
-    reservation_id: str,
-) -> None:
-    cursor = conn.execute(
-        """
-        UPDATE generation_task_operations
-        SET updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s AND action = 'RECONCILE' AND result_status = 'PENDING'
-        """,
-        (reservation_id,),
-    )
-    if cursor.rowcount != 1:
-        raise _reconcile_reservation_lost()
-
-
 def _reconcile_reservation_lost() -> HTTPException:
     return generation_error(
         409,
         "RECONCILE_RESERVATION_LOST",
         "The reconciliation reservation expired and was taken over; retry the request.",
-    )
-
-
-def _complete_reconcile_operation_in_transaction(
-    conn: BusinessConnection,
-    *,
-    reservation: ReconcileReservation,
-    task_id: str,
-    batch_id: str,
-    project_id: str,
-    result: TaskResult,
-) -> None:
-    cursor = conn.execute(
-        """
-        UPDATE generation_task_operations
-        SET
-            result_status = 'COMPLETED',
-            response_snapshot_json = %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s AND actor_user_id = %s AND task_id = %s
-          AND action = 'RECONCILE' AND idempotency_key = %s AND result_status = 'PENDING'
-        """,
-        (
-            json.dumps(
-                {
-                    "status": result.status,
-                    "archive_status": result.archive_status,
-                    "result_asset_id": result.result_asset_id,
-                },
-                ensure_ascii=True,
-                sort_keys=True,
-            ),
-            reservation.id,
-            reservation.actor.id,
-            task_id,
-            reservation.idempotency_key,
-        ),
-    )
-    if cursor.rowcount != 1:
-        raise _reconcile_reservation_lost()
-    insert_audit(
-        conn,
-        actor=reservation.actor,
-        action=(
-            "generation_task.reconcile_direct"
-            if result.archive_status == "DIRECT"
-            else "generation_task.reconcile_archived"
-            if result.archive_status == "ARCHIVED"
-            else "generation_task.reconcile_terminal_failed"
-        ),
-        entity_type="generation_task",
-        entity_id=task_id,
-        metadata={
-            "batch_id": batch_id,
-            "project_id": project_id,
-            "status": result.status,
-            "archive_status": result.archive_status,
-        },
     )
 
 
@@ -4591,13 +4248,13 @@ def enqueue_generation_reconcile_operation(
             "There is no provider task id; an admin must confirm no charge occurred.",
         )
     operation_id = str(uuid4())
-    conn.execute(
+    operation = conn.execute(
         """
         INSERT INTO generation_task_operations (
             id, task_id, actor_user_id, action, idempotency_key,
             request_hash, result_task_id, result_status
         ) VALUES (%s, %s, %s, 'RECONCILE', %s, %s, %s, 'PENDING')
-        ON CONFLICT DO NOTHING
+        ON CONFLICT DO NOTHING RETURNING *
         """,
         (
             operation_id,
@@ -4607,10 +4264,6 @@ def enqueue_generation_reconcile_operation(
             request_hash,
             task_id,
         ),
-    )
-    operation = conn.execute(
-        "SELECT * FROM generation_task_operations WHERE id = %s",
-        (operation_id,),
     ).fetchone()
     if operation is None:
         operation = conn.execute(
@@ -4725,31 +4378,29 @@ def prepare_generation_reconcile_operation(
     lease: ReconcileOperationLease,
     provider_factory: Callable[[BusinessConnection, str], H3Provider],
 ) -> PreparedReconcileOperation:
-    _require_owned_reconcile_operation(conn, lease)
+    # 在一份快照里验证租约并取得调用上下文，避免接管后才读取旧任务。
     row = conn.execute(
         """
-        SELECT
-            task.status,
-            task.provider_task_id,
-            task.provider,
-            task.prompt_snapshot_json,
-            batch.id AS batch_id,
-            batch.project_id,
-            batch.created_by_user_id,
-            users.username,
-            users.display_name,
-            users.role
-        FROM generation_tasks AS task
-        JOIN generation_batches AS batch ON batch.id = task.batch_id
-        JOIN users ON users.id = %s
-        WHERE task.id = %s
+        SELECT op.result_status, op.locked_by, op.locked_until, op.attempt,
+               task.status, task.provider_task_id, task.provider, task.prompt_snapshot_json,
+               batch.id AS batch_id, batch.project_id,
+               users.username, users.display_name, users.role
+        FROM generation_task_operations AS op
+        LEFT JOIN generation_tasks AS task ON task.id = op.task_id
+        LEFT JOIN generation_batches AS batch ON batch.id = task.batch_id
+        LEFT JOIN users ON users.id = op.actor_user_id
+        WHERE op.id = %s AND op.task_id = %s AND op.actor_user_id = %s
         """,
-        (lease.actor_user_id, lease.task_id),
+        (lease.id, lease.task_id, lease.actor_user_id),
     ).fetchone()
-    if row is None:
+    row = _require_owned_reconcile_operation(row, lease)
+    if row["batch_id"] is None or row["username"] is None:
         raise RuntimeError("reconciliation task context is unavailable")
     task_status = str(row["status"])
-    prompt_snapshot = json.loads(str(row["prompt_snapshot_json"]))
+    # 和原路径一样，损坏或非对象快照必须在查询供应商之前失败。
+    snapshot = json.loads(str(row["prompt_snapshot_json"]))
+    if not isinstance(snapshot, dict):
+        raise ValueError("invalid generation prompt snapshot")
     provider_task_id = optional_text(row["provider_task_id"])
     provider: H3Provider | None = None
     if task_status == "SUBMISSION_UNCERTAIN":
@@ -4770,21 +4421,14 @@ def prepare_generation_reconcile_operation(
         ),
         batch_id=str(row["batch_id"]),
         project_id=str(row["project_id"]),
-        created_by_user_id=str(row["created_by_user_id"]),
         task_status=task_status,
         provider_task_id=provider_task_id,
         provider=provider,
-        first_frame_uri=str(prompt_snapshot.get("first_frame_uri") or ""),
     )
 
 
 def perform_generation_reconcile_operation(
     work: PreparedReconcileOperation,
-    *,
-    storage: StorageAdapter,
-    first_frame_storage: StorageAdapter | None = None,
-    visual_quality_inspector: FirstFrameQualityInspector | None = None,
-    video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
 ) -> ReconcileOperationOutcome:
     if work.task_status != "SUBMISSION_UNCERTAIN":
         return ReconcileOperationOutcome(status="ALREADY_TERMINAL")
@@ -4816,8 +4460,6 @@ def perform_generation_reconcile_operation(
     return ReconcileOperationOutcome(
         status="SUCCEEDED",
         result_url=query.result_url,
-        audio_quality_status="NOT_REQUIRED",
-        quality_issue_codes=[],
         output_seconds=query.output_seconds,
     )
 
@@ -4830,10 +4472,16 @@ def complete_generation_reconcile_operation(
 ) -> TaskResult:
     lease = work.lease
     with conn:
-        _require_owned_reconcile_operation(conn, lease)
-        if outcome.status == "ALREADY_TERMINAL":
-            result = get_task_result(conn, lease.task_id)
-        elif outcome.status in {"FAILED", "CANCELLED"}:
+        operation = conn.execute(
+            """
+            SELECT result_status, locked_by, locked_until, attempt
+            FROM generation_task_operations
+            WHERE id = %s AND task_id = %s AND actor_user_id = %s
+            """,
+            (lease.id, lease.task_id, lease.actor_user_id),
+        ).fetchone()
+        _require_owned_reconcile_operation(operation, lease)
+        if outcome.status in {"FAILED", "CANCELLED"}:
             task_update = conn.execute(
                 """
                 UPDATE generation_tasks
@@ -4849,28 +4497,17 @@ def complete_generation_reconcile_operation(
                     lease.task_id,
                 ),
             )
-            if task_update.rowcount != 1:
-                raise _reconcile_reservation_lost()
-            record_video_generation_cost(
-                conn,
-                task_id=lease.task_id,
-                output_seconds=None,
+            billing_outcome: Literal["success", "cancelled", "failed"] = (
+                "cancelled" if outcome.status == "CANCELLED" else "failed"
             )
-            finalize_internal_billing(
-                conn,
-                task_id=lease.task_id,
-                outcome="cancelled" if outcome.status == "CANCELLED" else "failed",
-            )
-            _refresh_batch_status_in_transaction(conn, batch_id=work.batch_id)
-            result = get_task_result(conn, lease.task_id)
-        else:
-            if outcome.result_url is None or outcome.audio_quality_status is None:
+        elif outcome.status == "SUCCEEDED":
+            if outcome.result_url is None:
                 raise RuntimeError("reconciled direct result is unavailable")
             task_update = conn.execute(
                 """
                 UPDATE generation_tasks
                 SET status = 'SUCCEEDED', archive_status = 'DIRECT',
-                    quality_status = %s, quality_issue_codes = %s,
+                    quality_status = 'NOT_REQUIRED', quality_issue_codes = '[]',
                     provider_result_url = %s, result_asset_id = NULL, error_code = NULL,
                     error_message_redacted = NULL, locked_by = NULL,
                     locked_until = NULL, completed_at = CURRENT_TIMESTAMP,
@@ -4879,23 +4516,20 @@ def complete_generation_reconcile_operation(
                   AND result_asset_id IS NULL
                   AND superseded_by_task_id IS NULL
                 """,
-                (
-                    outcome.audio_quality_status,
-                    json.dumps(outcome.quality_issue_codes or [], ensure_ascii=True),
-                    outcome.result_url,
-                    lease.task_id,
-                ),
+                (outcome.result_url, lease.task_id),
             )
+            billing_outcome = "success"
+        if outcome.status != "ALREADY_TERMINAL":
             if task_update.rowcount != 1:
                 raise _reconcile_reservation_lost()
             record_video_generation_cost(
                 conn,
                 task_id=lease.task_id,
-                output_seconds=outcome.output_seconds,
+                output_seconds=outcome.output_seconds if billing_outcome == "success" else None,
             )
-            finalize_internal_billing(conn, task_id=lease.task_id, outcome="success")
+            finalize_internal_billing(conn, task_id=lease.task_id, outcome=billing_outcome)
             _refresh_batch_status_in_transaction(conn, batch_id=work.batch_id)
-            result = get_task_result(conn, lease.task_id)
+        result = get_task_result(conn, lease.task_id)
         operation_update = conn.execute(
             """
             UPDATE generation_task_operations
@@ -5023,13 +4657,9 @@ def latest_generation_reconcile_operation(
 
 
 def _require_owned_reconcile_operation(
-    conn: BusinessConnection,
+    row: BusinessRow | None,
     lease: ReconcileOperationLease,
 ) -> BusinessRow:
-    row = conn.execute(
-        "SELECT * FROM generation_task_operations WHERE id = %s",
-        (lease.id,),
-    ).fetchone()
     if (
         row is None
         or str(row["result_status"]) != "PENDING"
@@ -5038,440 +4668,11 @@ def _require_owned_reconcile_operation(
         or int(row["attempt"]) != lease.attempt
     ):
         raise _reconcile_reservation_lost()
-    return cast(BusinessRow, row)
+    return row
 
 
 def _timestamp_text(value: datetime) -> str:
     return value.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def reconcile_generation_task(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    batch_id: str,
-    project_id: str,
-    created_by_user_id: str,
-    actor: CurrentUser,
-    request: ReconcileGenerationTaskRequest,
-    storage_factory: Callable[[], StorageAdapter],
-    provider_factory: Callable[[], H3Provider],
-) -> TaskResult:
-    action = "RECONCILE"
-    operation_id: str | None = None
-    request_hash = generation_task_operation_hash(
-        action=action,
-        task_id=task_id,
-        payload={},
-    )
-    try:
-        row = conn.execute(
-            """
-            SELECT
-                status,
-                archive_status,
-                result_asset_id,
-                provider_task_id,
-                superseded_by_task_id
-            FROM generation_tasks
-            WHERE id = %s
-            """,
-            (task_id,),
-        ).fetchone()
-        if row is None:
-            raise generation_error(404, "TASK_NOT_FOUND", "Generation task does not exist.")
-        if row["superseded_by_task_id"] is not None:
-            raise generation_error(
-                409,
-                "TASK_SUPERSEDED",
-                "This historical task has already been replaced.",
-            )
-        if str(row["status"]) == "SUBMISSION_UNCERTAIN":
-            _release_stale_reconcile_reservation(
-                conn,
-                task_id=task_id,
-                batch_id=batch_id,
-                project_id=project_id,
-                actor=actor,
-            )
-        existing = _idempotent_task_operation(
-            conn,
-            actor_id=actor.id,
-            task_id=task_id,
-            action=action,
-            idempotency_key=request.idempotency_key,
-            request_hash=request_hash,
-        )
-        if existing is not None:
-            if str(existing["result_status"]) == "PENDING" and str(row["status"]) == (
-                "SUBMISSION_UNCERTAIN"
-            ):
-                raise generation_error(
-                    409,
-                    "RECONCILE_IN_PROGRESS",
-                    "A reconciliation request is already in progress for this task.",
-                )
-            if str(existing["result_status"]) == "PENDING":
-                conn.execute(
-                    """
-                    UPDATE generation_task_operations
-                    SET
-                        result_status = 'COMPLETED',
-                        response_snapshot_json = %s,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE actor_user_id = %s AND task_id = %s AND action = %s
-                      AND idempotency_key = %s
-                    """,
-                    (
-                        json.dumps(
-                            {
-                                "status": str(row["status"]),
-                                "archive_status": str(row["archive_status"]),
-                                "result_asset_id": optional_text(row["result_asset_id"]),
-                            },
-                            ensure_ascii=True,
-                            sort_keys=True,
-                        ),
-                        actor.id,
-                        task_id,
-                        action,
-                        request.idempotency_key,
-                    ),
-                )
-                insert_audit(
-                    conn,
-                    actor=actor,
-                    action=(
-                        "generation_task.reconcile_direct"
-                        if str(row["archive_status"]) == "DIRECT"
-                        else "generation_task.reconcile_archived"
-                        if str(row["archive_status"]) == "ARCHIVED"
-                        else "generation_task.reconcile_terminal_failed"
-                    ),
-                    entity_type="generation_task",
-                    entity_id=task_id,
-                    metadata={
-                        "batch_id": batch_id,
-                        "project_id": project_id,
-                        "status": str(row["status"]),
-                        "archive_status": str(row["archive_status"]),
-                        "recovered_pending_operation": True,
-                    },
-                )
-            conn.commit()
-            return get_task_result(conn, task_id)
-        if str(row["status"]) != "SUBMISSION_UNCERTAIN":
-            raise generation_error(
-                409,
-                "TASK_NOT_UNCERTAIN",
-                "Only SUBMISSION_UNCERTAIN tasks can be reconciled.",
-            )
-        if optional_text(row["provider_task_id"]) is None:
-            raise generation_error(
-                409,
-                "SUBMISSION_REQUIRES_MANUAL_CONFIRMATION",
-                "There is no provider task id; an admin must confirm no charge occurred.",
-            )
-        operation_id = str(uuid4())
-        conn.execute(
-            """
-            INSERT INTO generation_task_operations (
-                id, task_id, actor_user_id, action, idempotency_key,
-                request_hash, result_task_id, result_status
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING')
-            """,
-            (
-                operation_id,
-                task_id,
-                actor.id,
-                action,
-                request.idempotency_key,
-                request_hash,
-                task_id,
-            ),
-        )
-        insert_audit(
-            conn,
-            actor=actor,
-            action="generation_task.reconcile_requested",
-            entity_type="generation_task",
-            entity_id=task_id,
-            metadata={
-                "batch_id": batch_id,
-                "project_id": project_id,
-                "idempotency_key_hash": content_hash(request.idempotency_key),
-                "provider_task_id_tail": redacted_provider_task_tail(
-                    optional_text(row["provider_task_id"])
-                ),
-            },
-        )
-        conn.commit()
-    except IntegrityConstraintError as exc:
-        conn.rollback()
-        # 鉴别闸（r3 P1）：只有对账互斥唯一索引的冲突才是「已有对账在跑」；
-        # 其他 235xx 是真实数据错误，必须原样冒出。
-        if not is_unique_conflict_on(exc, "billing_reconciliation_open_key"):
-            raise
-        raise generation_error(
-            409,
-            "RECONCILE_IN_PROGRESS",
-            "A reconciliation request is already in progress for this task.",
-        ) from exc
-    except Exception:
-        conn.rollback()
-        raise
-
-    if operation_id is None:
-        raise RuntimeError("reconciliation reservation was not created")
-    reservation = ReconcileReservation(
-        id=operation_id,
-        actor=actor,
-        idempotency_key=request.idempotency_key,
-    )
-    try:
-        provider = provider_factory()
-        result = reconcile_submission_uncertain_task(
-            conn,
-            task_id=task_id,
-            batch_id=batch_id,
-            project_id=project_id,
-            created_by_user_id=created_by_user_id,
-            storage_factory=storage_factory,
-            provider=provider,
-            reconcile_reservation=reservation,
-        )
-    except Exception:
-        with conn:
-            conn.execute(
-                """
-                DELETE FROM generation_task_operations
-                WHERE id = %s AND result_status = 'PENDING'
-                """,
-                (operation_id,),
-            )
-        raise
-    return result
-
-
-def reconcile_submission_uncertain_task(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    batch_id: str,
-    project_id: str,
-    created_by_user_id: str,
-    storage_factory: Callable[[], StorageAdapter],
-    provider: H3Provider,
-    reconcile_reservation: ReconcileReservation | None = None,
-) -> TaskResult:
-    """Reconcile a SUBMISSION_UNCERTAIN task against the provider.
-
-    If the provider task id is known, query it and retain its URL when it
-    succeeded, or mark it terminal on an explicit provider failure. When the
-    create response was lost (no provider task id), refuse to guess: a human
-    must first confirm the charge did not occur before any resubmission.
-    """
-    row = conn.execute(
-        "SELECT status, provider_task_id, prompt_snapshot_json FROM generation_tasks WHERE id = %s",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        raise LookupError("generation task disappeared")
-    if row["status"] != "SUBMISSION_UNCERTAIN":
-        raise generation_error(
-            409, "TASK_NOT_UNCERTAIN", "Only SUBMISSION_UNCERTAIN tasks can be reconciled."
-        )
-    provider_task_id = row["provider_task_id"]
-    if not provider_task_id:
-        raise generation_error(
-            409,
-            "SUBMISSION_REQUIRES_MANUAL_CONFIRMATION",
-            "The submission result is unknown and there is no provider task id; "
-            "confirm the charge did not occur before deciding to resubmit.",
-        )
-    _renew_reconcile_reservation(conn, reservation=reconcile_reservation)
-    try:
-        with external_call_context("VIDEO", task_id):
-            item = provider._query_task(str(provider_task_id))
-    except H3ProviderFailed as exc:
-        raise generation_error(
-            502, "PROVIDER_QUERY_FAILED", "Provider query failed during reconciliation."
-        ) from exc
-    _renew_reconcile_reservation(conn, reservation=reconcile_reservation)
-    status = item.get("status")
-    if status == "succeeded":
-        result_url = _metaso_content_url(item, provider_task_id=str(provider_task_id))
-        _renew_reconcile_reservation(conn, reservation=reconcile_reservation)
-        task_state_guard = (
-            "AND status = 'SUBMISSION_UNCERTAIN' AND result_asset_id IS NULL"
-            if reconcile_reservation is not None
-            else ""
-        )
-        with conn:
-            if reconcile_reservation is not None:
-                _renew_reconcile_reservation_in_transaction(
-                    conn,
-                    reservation_id=reconcile_reservation.id,
-                )
-            task_update = conn.execute(
-                f"""
-                UPDATE generation_tasks
-                SET
-                    status = 'SUCCEEDED',
-                    archive_status = 'DIRECT',
-                    provider_result_url = %s,
-                    quality_status = %s,
-                    quality_issue_codes = %s,
-                    result_asset_id = NULL,
-                    error_code = NULL,
-                    error_message_redacted = NULL,
-                    locked_by = NULL,
-                    locked_until = NULL,
-                    completed_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                {task_state_guard}
-                """,
-                (
-                    result_url,
-                    "NOT_REQUIRED",
-                    "[]",
-                    task_id,
-                ),
-            )
-            if reconcile_reservation is not None and task_update.rowcount != 1:
-                raise _reconcile_reservation_lost()
-            record_video_generation_cost(
-                conn,
-                task_id=task_id,
-                output_seconds=_metaso_output_seconds(item),
-            )
-            finalize_internal_billing(conn, task_id=task_id, outcome="success")
-            _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-            if reconcile_reservation is None:
-                release_user_queue_slot_for_task(conn, task_id=task_id)
-            result = get_task_result(conn, task_id)
-            if reconcile_reservation is not None:
-                _complete_reconcile_operation_in_transaction(
-                    conn,
-                    reservation=reconcile_reservation,
-                    task_id=task_id,
-                    batch_id=batch_id,
-                    project_id=project_id,
-                    result=result,
-                )
-        return result
-    if status in {"failed", "cancelled"}:
-        with conn:
-            if reconcile_reservation is not None:
-                _renew_reconcile_reservation_in_transaction(
-                    conn,
-                    reservation_id=reconcile_reservation.id,
-                )
-            task_update = conn.execute(
-                f"""
-                UPDATE generation_tasks
-                SET
-                    status = 'FAILED',
-                    error_code = 'PROVIDER_TERMINAL',
-                    error_message_redacted = '服务商报告任务已结束，状态：' || %s,
-                    locked_by = NULL,
-                    locked_until = NULL,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                {"AND status = 'SUBMISSION_UNCERTAIN'" if reconcile_reservation is not None else ""}
-                """,
-                (str(status), task_id),
-            )
-            if reconcile_reservation is not None and task_update.rowcount != 1:
-                raise _reconcile_reservation_lost()
-            record_video_generation_cost(conn, task_id=task_id, output_seconds=None)
-            finalize_internal_billing(
-                conn,
-                task_id=task_id,
-                outcome="cancelled" if status == "cancelled" else "failed",
-            )
-            _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-            result = get_task_result(conn, task_id)
-            if reconcile_reservation is not None:
-                _complete_reconcile_operation_in_transaction(
-                    conn,
-                    reservation=reconcile_reservation,
-                    task_id=task_id,
-                    batch_id=batch_id,
-                    project_id=project_id,
-                    result=result,
-                )
-        return result
-    raise generation_error(
-        409, "PROVIDER_STILL_PROCESSING", "Provider reports the task is still running."
-    )
-
-
-def _release_archive_retry(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    batch_id: str,
-    quality_status: str | None = None,
-    error_code: str | None = None,
-    error_message: str | None = None,
-) -> None:
-    """Release the lease and back off ~60s so a stuck provider/storage does not
-    cause a hot retry loop. Once retries are exhausted, the task is failed so a
-    permanently expired provider URL does not spin forever."""
-    with conn:
-        row = conn.execute(
-            "SELECT archive_retry_count FROM generation_tasks WHERE id = %s", (task_id,)
-        ).fetchone()
-        next_count = int(row["archive_retry_count"]) + 1 if row is not None else 1
-        if next_count >= MAX_ARCHIVE_RETRIES:
-            conn.execute(
-                """
-                UPDATE generation_tasks
-                SET
-                    status = 'FAILED',
-                    archive_status = 'ARCHIVE_FAILED',
-                    provider_result_url = NULL,
-                    archive_retry_count = %s,
-                    quality_status = COALESCE(%s, quality_status),
-                    error_code = 'ARCHIVE_RETRY_EXHAUSTED',
-                    error_message_redacted =
-                        'Archive retries exhausted; the provider URL may have expired.',
-                    locked_by = NULL,
-                    locked_until = NULL,
-                    next_poll_at = NULL,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                """,
-                (next_count, quality_status, task_id),
-            )
-            finalize_internal_billing(conn, task_id=task_id, outcome="failed")
-            _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-            release_user_queue_slot_for_task(conn, task_id=task_id)
-            return
-        conn.execute(
-            """
-            UPDATE generation_tasks
-            SET
-                status = 'SUCCEEDED',
-                archive_status = 'ARCHIVE_FAILED',
-                archive_retry_count = %s,
-                quality_status = COALESCE(%s, quality_status),
-                error_code = COALESCE(%s, error_code),
-                error_message_redacted = COALESCE(%s, error_message_redacted),
-                locked_by = NULL,
-                locked_until = NULL,
-                next_poll_at = now() + interval '60 seconds',
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s
-            """,
-            (next_count, quality_status, error_code, error_message, task_id),
-        )
-        # The retry is no longer running; the slot is free until a worker
-        # picks the archive retry up again.
-        release_user_queue_slot_for_task(conn, task_id=task_id)
 
 
 # ---------------------------------------------------------------------------
@@ -6070,7 +5271,7 @@ def abandon_uncertain_generation_task(
     ``finalize_internal_billing(outcome="failed")`` + 归还公平队列槽 + 批次
     收口），但入口条件相反：那条服务「确定未发送」的任务，这条只收
     「提交结果未知且没有任何服务商回执」的任务——有回执必须走对账
-    （``reconcile_generation_task``），否则会把可能已受理的付费提交判死。
+    （``enqueue_generation_reconcile_operation``），否则会把可能已受理的付费提交判死。
     """
     action = "ABANDON"
     request_hash = generation_task_operation_hash(
@@ -6405,33 +5606,6 @@ def finalize_generation_direct_result(
     _refresh_batch_status_in_transaction(conn, batch_id=str(lease["batch_id"]))
     release_user_queue_slot_for_task(conn, task_id=task_id)
     return get_task_result(conn, task_id)
-
-
-def release_generation_archive_retry(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
-) -> None:
-    _release_archive_retry(
-        conn,
-        task_id=str(lease["id"]),
-        batch_id=str(lease["batch_id"]),
-    )
-
-
-def release_generation_visual_validation_retry(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
-) -> None:
-    _release_archive_retry(
-        conn,
-        task_id=str(lease["id"]),
-        batch_id=str(lease["batch_id"]),
-        quality_status="VISUAL_VALIDATION_UNAVAILABLE",
-        error_code="VISUAL_VALIDATION_UNAVAILABLE",
-        error_message="Generated video is awaiting visual validation.",
-    )
 
 
 def mark_task_submission_uncertain(
