@@ -48,6 +48,7 @@ from app.first_frame_routes import (
 )
 from app.first_frames import (
     FirstFrameQualityInspector,
+    FirstFrameQualityInspectorFailed,
     ImageInput,
     ImageProvider,
     bounded_source_frame_quality_inspector,
@@ -85,6 +86,7 @@ from app.generation import (
 )
 from app.hifly import HiflyClient, HiflySettingsUnavailable, hifly_client_from_settings
 from app.image_tasks import (
+    IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS,
     acquire_character_sheet_task,
     acquire_first_frame_task,
     cancel_first_frame_task_on_drain,
@@ -98,6 +100,7 @@ from app.image_tasks import (
     perform_character_sheet_task,
     prepare_character_sheet_task,
     prepare_first_frame_task,
+    quality_inspector_backoff_seconds,
     rate_limit_backoff_seconds,
     record_image_task_provider,
     renew_image_task_lease,
@@ -466,6 +469,15 @@ def _sleep_rate_limit_backoff(exc: Exception, lease: Any) -> None:
     非 429 失败返回 0，不增加任何延迟。
     """
     backoff = rate_limit_backoff_seconds(exc, attempt=int(lease.attempt))
+    if backoff > 0:
+        time.sleep(backoff)
+
+
+def _sleep_quality_inspector_backoff(exc: Exception, lease: Any) -> None:
+    """首帧质检断点恢复退避：在事务外等待上游 503/超时/偶发 401 窗口恢复。"""
+    if int(lease.attempt) >= IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS:
+        return
+    backoff = quality_inspector_backoff_seconds(exc, attempt=int(lease.attempt))
     if backoff > 0:
         time.sleep(backoff)
 
@@ -2233,6 +2245,8 @@ def run_pg_worker_once(
             except Exception as exc:
                 log_image_task_failure("first_frame_tasks", first_frame_lease, exc)
                 _sleep_rate_limit_backoff(exc, first_frame_lease)
+                if has_provider_receipt:
+                    _sleep_quality_inspector_backoff(exc, first_frame_lease)
                 if stored is not None and work is not None:
                     from app.first_frames import delete_created_first_frames
 
@@ -2246,8 +2260,19 @@ def run_pg_worker_once(
                     # The same receipt can resume after transient polling/storage failures.
                     # Keep its original cost pending until that recovery settles.
                     known_failure = image_provider_failure_is_definitive(exc)
+                    quality_retry_pending = (
+                        has_provider_receipt
+                        and isinstance(exc, FirstFrameQualityInspectorFailed)
+                        and first_frame_lease.attempt < IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS
+                        and not known_failure
+                    )
                     if not (
-                        has_provider_receipt and first_frame_lease.attempt < 2 and not known_failure
+                        (
+                            has_provider_receipt
+                            and first_frame_lease.attempt < 2
+                            and not known_failure
+                        )
+                        or quality_retry_pending
                     ):
                         complete_operation_cost(
                             conn, record_id=first_frame_cost_id, usage_amount=None

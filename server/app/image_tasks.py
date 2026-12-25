@@ -96,6 +96,12 @@ IMAGE_TASK_RATE_LIMIT_BACKOFF_CAP_SECONDS = 45.0
 # 遇到 429 和结果不可用的任务可能等不到这次重试——宁可不重试，也不多花一次。
 IMAGE_TASK_UNUSABLE_RESULT_MAX_ATTEMPTS = 2
 IMAGE_TASK_RESULT_UNUSABLE = "IMAGE_TASK_RESULT_UNUSABLE"
+# 首帧图片已生成并归档到 checkpoint 后，后续失败仅重跑视觉质检（不再触发付费出图）。
+# 生产 2026-12-21 / 12-23 / 12-24 三例均因质检上游超时 / 偶发 401 / 503 连续命中两次
+# 而落 SUBMISSION_UNCERTAIN 并锁死在途名额；为纯质检断点恢复单独放宽重试预算并在事务外退避。
+IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS = 4
+IMAGE_TASK_QUALITY_BACKOFF_BASE_SECONDS = 5.0
+IMAGE_TASK_QUALITY_BACKOFF_CAP_SECONDS = 30.0
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +130,14 @@ def rate_limit_backoff_seconds(cause: BaseException, *, attempt: int) -> float:
         return 0.0
     window = IMAGE_TASK_RATE_LIMIT_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt - 1))
     return random.uniform(0.0, min(IMAGE_TASK_RATE_LIMIT_BACKOFF_CAP_SECONDS, window))
+
+
+def quality_inspector_backoff_seconds(cause: BaseException, *, attempt: int) -> float:
+    """质检断点恢复退避秒数：仅对 FirstFrameQualityInspectorFailed 生效。"""
+    if not isinstance(cause, FirstFrameQualityInspectorFailed):
+        return 0.0
+    window = IMAGE_TASK_QUALITY_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt - 1))
+    return random.uniform(0.0, min(IMAGE_TASK_QUALITY_BACKOFF_CAP_SECONDS, window))
 
 
 @dataclass(frozen=True)
@@ -1829,7 +1843,22 @@ def fail_image_task(
         and current is not None
         and _has_recoverable_first_frame_checkpoint(current["result_json"])
     )
-    if resumable_checkpoint and not known_failure and lease.attempt < 2:
+    is_quality_checkpoint_failure = (
+        table == "first_frame_tasks"
+        and current is not None
+        and _parse_first_frame_checkpoint(current["result_json"]) is not None
+        and isinstance(cause, FirstFrameQualityInspectorFailed)
+    )
+    max_checkpoint_attempts = (
+        IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS if is_quality_checkpoint_failure else 2
+    )
+    if resumable_checkpoint and not known_failure and lease.attempt < max_checkpoint_attempts:
+        resume_code = "FIRST_FRAME_CHECKPOINT_RESUME" if is_quality_checkpoint_failure else code
+        resume_message = (
+            "生成图片已保存，质检服务暂不可用，将自动重试质检。"
+            if is_quality_checkpoint_failure
+            else "生成图片已保存，将自动继续后续处理。"
+        )
         conn.execute(
             """
             UPDATE first_frame_tasks
@@ -1839,8 +1868,8 @@ def fail_image_task(
             WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
             """,
             (
-                code,
-                "生成图片已保存，将自动继续后续处理。",
+                resume_code,
+                resume_message,
                 _now_text(),
                 lease.id,
                 lease.worker_id,
@@ -1850,7 +1879,7 @@ def fail_image_task(
         conn.commit()
         logger.warning(
             "requeued first-frame task from archived checkpoint",
-            extra={"task_id": lease.id, "attempt": lease.attempt, "error_code": code},
+            extra={"task_id": lease.id, "attempt": lease.attempt, "error_code": resume_code},
         )
         return
     if (

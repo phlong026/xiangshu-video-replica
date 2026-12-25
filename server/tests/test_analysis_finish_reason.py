@@ -547,7 +547,7 @@ def test_prompt_optimizer_provider_pins_its_own_model(
 
     primary, fallback = prompt_optimizer_routes.get_prompt_optimizer_providers(Mock())
 
-    assert (primary.model, fallback.model) == (PRIMARY, BACKUP)
+    assert (primary.model, fallback.model) == ("gemini-4-hydrogen", "gemini-4-carbon")
     for provider in (primary, fallback):
         assert isinstance(provider, ApilioGemini)
         assert provider.transport.timeout_seconds == 120

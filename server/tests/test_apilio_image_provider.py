@@ -520,16 +520,161 @@ def test_first_frame_quality_timeout_delivers_paid_checkpoint_without_regenerati
 
 def test_first_frame_quality_has_separate_single_attempt_budget():
     from app.first_frames import (
+        FIRST_FRAME_QUALITY_TIMEOUT_SECONDS,
         ApilioFirstFrameQualityInspector,
         bounded_first_frame_quality_inspector,
     )
 
     original = ApilioFirstFrameQualityInspector(api_key="test-key")
     bounded = bounded_first_frame_quality_inspector(original)
-    assert bounded.transport.timeout_seconds == 60
+    assert FIRST_FRAME_QUALITY_TIMEOUT_SECONDS == 90.0
+    assert bounded.transport.timeout_seconds == FIRST_FRAME_QUALITY_TIMEOUT_SECONDS
     assert bounded.max_attempts == 1
     assert original.transport.timeout_seconds == 240
     assert original.max_attempts == 2
+
+
+def test_quality_inspector_checkpoint_retry_budget_and_backoff():
+    """已归档首帧候选仅重跑质检：允许最多 4 次尝试并对质检异常做指数退避；
+    其他失败仍维持原 2 次上限，不放大付费调用。"""
+    import json as json_module
+
+    from app.first_frames import FirstFrameQualityInspectorFailed, RetryableImageProviderFailed
+    from app.image_tasks import (
+        IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS,
+        ImageTaskLease,
+        fail_image_task,
+        quality_inspector_backoff_seconds,
+    )
+
+    inspector_exc = FirstFrameQualityInspectorFailed("Apilio returned HTTP 503")
+    non_inspector_exc = RetryableImageProviderFailed("Apilio returned HTTP 503")
+    assert quality_inspector_backoff_seconds(non_inspector_exc, attempt=1) == 0.0
+    for attempt, cap in ((1, 5.0), (2, 10.0), (3, 20.0), (9, 30.0)):
+        assert 0.0 <= quality_inspector_backoff_seconds(inspector_exc, attempt=attempt) <= cap
+
+    checkpoint_json = json_module.dumps(
+        {
+            "execution": {"provider": "apilio", "model": "gpt-image-2"},
+            "checkpoint": {
+                "schema_version": 1,
+                "candidates": [
+                    {
+                        "asset_id": "asset-1",
+                        "storage_uri": "cos://bucket/projects/p/first-frames/a.png",
+                        "sha256": "abc",
+                        "size_bytes": 123,
+                        "content_type": "image/png",
+                    }
+                ],
+            },
+        }
+    )
+
+    class FakeResult:
+        rowcount = 1
+
+        def fetchone(self):
+            return {"result_json": checkpoint_json}
+
+    class FakeConn:
+        def __init__(self):
+            self.updates: list[tuple[str, tuple]] = []
+            self.committed = False
+
+        def execute(self, sql, params=()):
+            if "UPDATE first_frame_tasks" in sql:
+                self.updates.append((sql, params))
+            return FakeResult()
+
+        def commit(self):
+            self.committed = True
+
+        def rollback(self):
+            pass
+
+    for attempt in range(1, IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS):
+        conn = FakeConn()
+        lease = ImageTaskLease(
+            id="ff-1", created_by_user_id="u-1", worker_id="w-1", attempt=attempt
+        )
+        fail_image_task(
+            conn,
+            table="first_frame_tasks",
+            lease=lease,
+            cause=inspector_exc,
+            submission_started=True,
+        )
+        assert conn.committed is True
+        sql, params = conn.updates[-1]
+        assert "status = 'PENDING'" in sql
+        assert params[0] == "FIRST_FRAME_CHECKPOINT_RESUME"
+
+    # 达到上限后停止重试，保持 SUBMISSION_UNCERTAIN 并留给核对/超时收敛（不动预占）。
+    conn_final = FakeConn()
+    fail_image_task(
+        conn_final,
+        table="first_frame_tasks",
+        lease=ImageTaskLease(
+            id="ff-1",
+            created_by_user_id="u-1",
+            worker_id="w-1",
+            attempt=IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS,
+        ),
+        cause=inspector_exc,
+        submission_started=True,
+    )
+    assert conn_final.committed is True
+    assert conn_final.updates[-1][1][0] == "SUBMISSION_UNCERTAIN"
+
+    # 非质检异常在第 2 次尝试即停止重排队（维持原有 2 次上限）。
+    conn_other = FakeConn()
+    fail_image_task(
+        conn_other,
+        table="first_frame_tasks",
+        lease=ImageTaskLease(id="ff-1", created_by_user_id="u-1", worker_id="w-1", attempt=2),
+        cause=non_inspector_exc,
+        submission_started=True,
+    )
+    assert conn_other.committed is True
+    assert conn_other.updates[-1][1][0] == "SUBMISSION_UNCERTAIN"
+
+    # 只有回执、没有归档候选图的任务不享受 4 次质检预算（维持原 2 次上限）。
+    receipt_only_json = json_module.dumps(
+        {
+            "execution": {"provider": "apilio", "model": "gpt-image-2"},
+            "provider_submission": {
+                "schema_version": 1,
+                "task_id": "t-1",
+                "output_count": 1,
+                "request_hash": "h",
+                "account_fingerprint": "fp",
+                "model": "gpt-image-2",
+                "cost_record_id": "c-1",
+            },
+        }
+    )
+
+    class ReceiptOnlyResult(FakeResult):
+        def fetchone(self):
+            return {"result_json": receipt_only_json}
+
+    class ReceiptOnlyConn(FakeConn):
+        def execute(self, sql, params=()):
+            if "UPDATE first_frame_tasks" in sql:
+                self.updates.append((sql, params))
+            return ReceiptOnlyResult()
+
+    conn_receipt_only = ReceiptOnlyConn()
+    fail_image_task(
+        conn_receipt_only,
+        table="first_frame_tasks",
+        lease=ImageTaskLease(id="ff-1", created_by_user_id="u-1", worker_id="w-1", attempt=2),
+        cause=inspector_exc,
+        submission_started=True,
+    )
+    assert conn_receipt_only.committed is True
+    assert conn_receipt_only.updates[-1][1][0] == "SUBMISSION_UNCERTAIN"
 
 
 def test_quality_chat_json_coerces_string_notes_into_lists():
@@ -575,7 +720,7 @@ def test_quality_chat_json_coerces_string_notes_into_lists():
 
 def test_source_frame_quality_budget_covers_real_vision_latency():
     """源帧语义质检走同一网关，视觉调用实测单张小图就要 7.7~9.1 秒，
-    预算必须与首帧质检通道同级（60s），否则上线以来 100% 超时。"""
+    2026-12-21/24 实测多起 60.3s 超时与 60.95s 压线成功，预算抬到 90s。"""
     from app.first_frames import (
         SOURCE_FRAME_QUALITY_TIMEOUT_SECONDS,
         ApilioFirstFrameQualityInspector,
@@ -584,7 +729,7 @@ def test_source_frame_quality_budget_covers_real_vision_latency():
 
     original = ApilioFirstFrameQualityInspector(api_key="test-key")
     bounded = bounded_source_frame_quality_inspector(original)
-    assert SOURCE_FRAME_QUALITY_TIMEOUT_SECONDS == 60.0
+    assert SOURCE_FRAME_QUALITY_TIMEOUT_SECONDS == 90.0
     assert bounded.transport.timeout_seconds == SOURCE_FRAME_QUALITY_TIMEOUT_SECONDS
     assert bounded.max_attempts == 1
 
