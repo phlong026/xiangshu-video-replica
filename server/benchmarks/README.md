@@ -49,6 +49,30 @@ python benchmarks/code_metrics.py --out benchmarks/results/code-metrics.json
 `VIDEO_REPLICA_BENCH_PG_ADMIN_URL` 须指向同一个私有实例。前后两次应使用同一脚本、
 同一份媒体夹具和相同参数。只在全部轮次均交付时比较中位数。
 
+## 分阶段复测工作台和服务端
+
+工作台基准在 `client/` 下用 PowerShell 执行。每轮使用新目录，保留每个场景的 60 个计时样本和计数，另有 10 次预热。未设置环境变量时只跑一次行为断言。
+
+```powershell
+$env:STUDIO_BENCH_DIR = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))).FullName
+try {
+  Write-Output $env:STUDIO_BENCH_DIR
+  node ../node_modules/vitest/vitest.mjs run src/studio/StudioWorkspace.test.tsx src/studio/live.test.ts -t '工作台基准' --no-file-parallelism
+} finally { Remove-Item Env:STUDIO_BENCH_DIR }
+```
+
+保持测试文件和依赖版本一致，只切换参与比较的生产文件。交替先后顺序，各跑四轮，合并样本比较中位数和 P95。编辑按一次草稿更新计，报价按一次打开到取消计，轮询按 50 次合并计。计数除以样本数后再比较。前端使用 jsdom 和接口替身，不能代表浏览器绘制或网络耗时。
+
+服务端在 `server/` 下执行。先按上文启动专用本机 PostgreSQL，显式设置 `VIDEO_REPLICA_BENCH_PG_ADMIN_URL` 指向该实例的 `postgres` 库，预先建好输出目录。每个命令都会重建 `perf_bench_test`，必须串行执行并为不同版本保留独立输出。
+
+```bash
+python benchmarks/bench_generation_records.py --size 500 --warmup 3 --iterations 15 --out benchmarks/results/records.json
+python benchmarks/bench_regeneration.py --warmup 5 --iterations 30 --out benchmarks/results/regen.json
+python -m benchmarks.bench_analysis_lifecycle --samples 60 --output benchmarks/results/lifecycle.json
+```
+
+生成记录先核对各场景的响应摘要和 SQL 数。重生成核对预扣和任务替换关系，重放结果由回归测试检查。拆解及长提示词各预热 2 次，检查任务终态、钱包和账本。模型和存储使用本地替身。造数、建库和结果断言均不计入业务耗时。
+
 ## 回归测试
 
 `server/tests/test_perf_budgets_pg.py` 走普通 pytest，和其它 PG 用例一样用测试夹具。
