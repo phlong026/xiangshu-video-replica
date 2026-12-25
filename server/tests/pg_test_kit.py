@@ -326,6 +326,10 @@ RECORDED_TEST_DATABASES: frozenset[str] = frozenset(
         # 2026-11-11 爆款链路极简化：共享文案缓存退役 + UNCERTAIN 自动重开
         # 专项库（test_viral_copy_simplify_pg.py），migrated to head。
         "viral_copy_simplify_test",
+        # PERF-BASELINE-20261225 性能预算回归专用库（test_perf_budgets_pg.py）：
+        # 只读接口的 SQL 语句数、Worker 空闲轮次语句数、编排轮询退避上限，
+        # migrated to head，不在用例间 TRUNCATE（用例只读）。
+        "perf_budgets_test",
     }
 )
 
