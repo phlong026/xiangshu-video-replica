@@ -80,22 +80,17 @@ def list_customer_lifecycle(
     """生命周期分层清单 + 分布汇总；stage 为空时返回全部分层。"""
     del actor
     bounded_limit, bounded_offset = page_bounds(limit, offset, max_limit=MAX_LIST_LIMIT)
-    # rows 查询对投影列 stage 过滤需包一层子查询。分布统计刻意**不**套用 stage：
-    # 它是页面顶部的分层卡片，选中某层后其余卡片仍要可点（此前一并过滤，
-    # 选中后只剩一张卡片）；清单总数也直接取自同一份分布，保证卡片数与分页同源。
-    row_params: list[object] = []
-    row_filter = ""
-    if stage.strip():
-        row_filter = "WHERE stage = %s"
-        row_params.append(stage.strip())
+    stage = stage.strip()
+    row_filter = "WHERE stage = %s" if stage else ""
+    row_params = (stage,) if stage else ()
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             ops_params = read_customer_ops_params(conn)
             balance_floor = ops_params["low_balance_threshold"]
             rows = conn.execute(
                 CUSTOMER_FACTS_CTE
-                + f"""
-                SELECT * FROM (
+                + f""",
+                staged AS (
                   SELECT u.id, u.username, COALESCE(u.display_name, ''),
                          {utc_text_timestamp("u.created_at")} AS created_at,
                          COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")}),
@@ -107,77 +102,40 @@ def list_customer_lifecycle(
                          {_HEALTH_SQL} AS health_score
                   FROM users u
                   LEFT JOIN wallets w ON w.user_id = u.id
-                  LEFT JOIN LATERAL (
-                    SELECT COALESCE(SUM(ro.amount_fen), 0) AS total_fen,
+                  LEFT JOIN (
+                    SELECT ro.user_id, SUM(ro.amount_fen) AS total_fen,
                            MAX({utc_text_timestamp("ro.paid_at")}) AS last_at
                     FROM recharge_orders ro
-                    WHERE ro.user_id = u.id AND ro.status = 'PAID'
-                      AND {CASH_ORDER_ELIGIBLE}
-                  ) recharge ON TRUE
+                    WHERE ro.status = 'PAID' AND {CASH_ORDER_ELIGIBLE}
+                    GROUP BY ro.user_id
+                  ) recharge ON recharge.user_id = u.id
                   {CUSTOMER_METRICS_JOINS}
                   WHERE u.role = 'customer' AND u.is_active = 1
-                ) staged
-                {row_filter}
-                ORDER BY health_score ASC, created_at DESC
-                LIMIT %s OFFSET %s
+                ), distribution AS (
+                  SELECT stage, count(*) AS count, min(health_score) AS min_score,
+                         max(health_score) AS max_score
+                  FROM staged GROUP BY stage
+                )
+                SELECT page.*, cards.distribution
+                FROM (SELECT jsonb_agg(d ORDER BY stage) AS distribution FROM distribution d) cards
+                LEFT JOIN (
+                    SELECT * FROM staged {row_filter}
+                    ORDER BY health_score, created_at DESC LIMIT %s OFFSET %s
+                ) page ON true
+                ORDER BY page.health_score, page.created_at DESC
                 """,
                 (balance_floor, *row_params, bounded_limit, bounded_offset),
-            ).fetchall()
-            # T30：真实总数。此前响应没有 total，前端只能拿「本页行数+offset」
-            # 伪造——满一页时永远显示 20 条、无法翻页。
-            total = conn.execute(
-                CUSTOMER_FACTS_CTE
-                + f"""
-                SELECT count(*) FROM (
-                  SELECT u.id, {_STAGE_SQL} AS stage
-                  FROM users u
-                  LEFT JOIN wallets w ON w.user_id = u.id
-                  LEFT JOIN LATERAL (
-                    SELECT COALESCE(SUM(ro.amount_fen), 0) AS total_fen,
-                           MAX({utc_text_timestamp("ro.paid_at")}) AS last_at
-                    FROM recharge_orders ro
-                    WHERE ro.user_id = u.id AND ro.status = 'PAID'
-                      AND {CASH_ORDER_ELIGIBLE}
-                  ) recharge ON TRUE
-                  {CUSTOMER_METRICS_JOINS}
-                  WHERE u.role = 'customer' AND u.is_active = 1
-                ) staged
-                {row_filter}
-                """,
-                tuple(row_params),
-            ).fetchone()
-            total_count = int(total[0]) if total is not None else 0
-            distribution = conn.execute(
-                CUSTOMER_FACTS_CTE
-                + f"""
-                SELECT stage, count(*), min(score), max(score) FROM (
-                  SELECT {_STAGE_SQL} AS stage, {_HEALTH_SQL} AS score
-                  FROM users u
-                  LEFT JOIN wallets w ON w.user_id = u.id
-                  LEFT JOIN LATERAL (
-                    SELECT COALESCE(SUM(ro.amount_fen), 0) AS total_fen,
-                           MAX({utc_text_timestamp("ro.paid_at")}) AS last_at
-                    FROM recharge_orders ro
-                    WHERE ro.user_id = u.id AND ro.status = 'PAID'
-                      AND {CASH_ORDER_ELIGIBLE}
-                  ) recharge ON TRUE
-                  {CUSTOMER_METRICS_JOINS}
-                  WHERE u.role = 'customer' AND u.is_active = 1
-                ) grouped GROUP BY stage ORDER BY stage
-                """,
-                (balance_floor,),
             ).fetchall()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(
             503, "CUSTOMER_LIFECYCLE_UNAVAILABLE", "客户运营分析需要 PostgreSQL 运行时。"
         ) from exc
+    # 卡片始终来自所有在役客户。即使当前页为空，左连接也保留汇总行。
+    distribution = rows[0][-1] or []
     return {
-        "items": _lifecycle_rows(rows),
-        "total": total_count,
-        "distribution": [
-            {"stage": str(r[0]), "count": int(r[1]), "min_score": int(r[2]), "max_score": int(r[3])}
-            for r in distribution
-        ],
+        "items": _lifecycle_rows(rows) if rows[0][0] is not None else [],
+        "total": sum(d["count"] for d in distribution if not stage or d["stage"] == stage),
+        "distribution": distribution,
         "lifecycleRule": LIFECYCLE_RULE,
         "healthRule": health_rule(ops_params),
         "healthAlertScore": ops_params["health_alert_score"],
@@ -223,57 +181,29 @@ def read_customer_retention(actor: AdminReader, months: int = 6) -> dict[str, ob
         with pg_transaction() as conn:
             rows = conn.execute(
                 CUSTOMER_FACTS_CTE
-                # CUSTOMER_FACTS_CTE 已以 WITH 开头：链式 CTE 用逗号续接。
-                # CUSTOMER_FACTS_CTE 以右括号收尾、无尾逗号：链式 CTE 必须
-                # 自带逗号（缺失会让整段 SQL 在 PG 报 syntax error）。
                 + f""",
                 cohorts AS (
-                  SELECT u.id,
-                         date_trunc('month',
-                           COALESCE(
-                             {utc_text_timestamp("aca.activated_at")},
-                             {utc_text_timestamp("u.created_at")}
-                           )) AS cohort_month
+                  SELECT u.id, date_trunc('month', COALESCE(
+                      {utc_text_timestamp("aca.activated_at")},
+                      {utc_text_timestamp("u.created_at")}
+                  )) AS cohort_month
                   FROM users u
-                  -- T32 修复：此前引用了从未 join 的别名 aca（UndefinedTable）；
-                  -- 修复 join 后又暴露第二层问题——created_at/activated_at 都是
-                  -- text 列，date_trunc 前必须转 timestamptz，否则 UndefinedFunction。
                   LEFT JOIN activation_code_activations aca ON aca.user_id = u.id
-                  LEFT JOIN wallets w ON w.user_id = u.id
-                  {CUSTOMER_METRICS_JOINS}
                   WHERE u.role = 'customer' AND u.is_active = 1
-                ), activity_months AS (
-                  -- customer_activity_facts 的 created_at 在 CTE 内已是
-                  -- timestamptz，不能再走 text→timestamptz 转换（运算符不存在）。
-                  SELECT user_id,
-                         date_trunc('month', created_at) AS m
+                ), sizes AS (
+                  SELECT cohort_month, count(*) AS size FROM cohorts
+                  GROUP BY cohort_month ORDER BY cohort_month DESC LIMIT 12
+                ), activity AS (
+                  SELECT user_id, date_trunc('month', created_at) AS active_month
                   FROM customer_activity_facts
                   WHERE created_at >= date_trunc('month', now()) - make_interval(months => %s)
                 )
-                SELECT c.cohort_month, am.m AS active_month, count(DISTINCT c.id)
-                FROM cohorts c
-                JOIN activity_months am ON am.user_id = c.id
-                WHERE am.m >= c.cohort_month
-                GROUP BY 1, 2 ORDER BY 1, 2
+                SELECT s.cohort_month, s.size, a.active_month, count(DISTINCT c.id)
+                FROM sizes s JOIN cohorts c USING (cohort_month)
+                LEFT JOIN activity a ON a.user_id=c.id AND a.active_month >= s.cohort_month
+                GROUP BY 1, 2, 3 ORDER BY 1 DESC, 3
                 """,
                 (bounded_months,),
-            ).fetchall()
-            cohort_sizes = conn.execute(
-                CUSTOMER_FACTS_CTE
-                + f"""
-                SELECT date_trunc('month',
-                         COALESCE(
-                           {utc_text_timestamp("aca.activated_at")},
-                           {utc_text_timestamp("u.created_at")}
-                         )),
-                       count(*)
-                FROM users u
-                LEFT JOIN activation_code_activations aca ON aca.user_id = u.id
-                LEFT JOIN wallets w ON w.user_id = u.id
-                {CUSTOMER_METRICS_JOINS}
-                WHERE u.role = 'customer' AND u.is_active = 1
-                GROUP BY 1 ORDER BY 1
-                """,
             ).fetchall()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(
@@ -284,21 +214,18 @@ def read_customer_retention(actor: AdminReader, months: int = 6) -> dict[str, ob
         raise _http(
             503, "CUSTOMER_RETENTION_UNAVAILABLE", "留存查询暂不可用，请稍后重试。"
         ) from exc
-    sizes = {str(r[0])[:7]: int(r[1]) for r in cohort_sizes}
+    sizes: dict[str, int] = {}
     active: dict[str, dict[str, int]] = {}
-    for row in rows:
-        cohort = str(row[0])[:7]
-        month = str(row[1])[:7]
-        active.setdefault(cohort, {})[month] = int(row[2])
+    for cohort_month, size, active_month, count in rows:
+        cohort = str(cohort_month)[:7]
+        sizes[cohort] = int(size)
+        if active_month is not None:
+            active.setdefault(cohort, {})[str(active_month)[:7]] = int(count)
     return {
         "months": bounded_months,
         "cohorts": [
-            {
-                "cohort": cohort,
-                "size": size,
-                "activeByMonth": active.get(cohort, {}),
-            }
-            for cohort, size in sorted(sizes.items(), reverse=True)[:12]
+            {"cohort": cohort, "size": size, "activeByMonth": active.get(cohort, {})}
+            for cohort, size in sizes.items()
         ],
         "rule": (
             "队列=激活（或注册）所在自然月；活跃=当月有钱包流水、任务或会话事件"

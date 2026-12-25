@@ -601,10 +601,27 @@ def test_customer_retention_sql_runs_and_buckets(client: TestClient) -> None:
     current = [c for c in body["cohorts"] if c["cohort"].startswith("20")]
     assert current, "至少应有一个队列"
     assert current[0]["size"] == 1 and current[0]["activeByMonth"] == {}
-    # 队列 size 与活跃矩阵都来自同一批用户，size 不得小于活跃数。
-    for cohort in body["cohorts"]:
-        active_total = sum(cohort["activeByMonth"].values())
-        assert cohort["size"] >= active_total
+    # 跨月可以重复活跃，同一个月只能计一次。注册前的活动不计，最多保留 12 个队列。
+    with psycopg.connect(_db_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,created_at)
+            SELECT 'cohort-'||n,'cohort-'||n,'组'||n,'customer',
+                   date_trunc('month',now()) - n * interval '1 month'
+            FROM generate_series(1,12) n
+        """)
+        conn.execute("""
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                                            idempotency_key,auth_source,created_at)
+            SELECT 'ev'||n,'cohort-1','REFUND',-1,0,'ev'||n,'internal',
+                   date_trunc('month',now()) - d * interval '1 day'
+            FROM (VALUES (1,0),(2,0),(3,10),(4,40)) AS activity(n,d)
+        """)
+    cohorts = client.get("/api/control/customers/retention?months=12", headers=headers).json()[
+        "cohorts"
+    ]
+    assert len(cohorts) == 12
+    assert cohorts[1]["activeByMonth"] == {cohorts[0]["cohort"]: 1, cohorts[1]["cohort"]: 1}
+    assert all(c["size"] == 1 and c["activeByMonth"] == {} for c in cohorts[2:])
 
 
 def test_billing_reconciliation_queue_route_is_registered(client: TestClient) -> None:
