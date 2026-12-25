@@ -36,6 +36,7 @@ from app import generation
 from app.auth import CurrentUser
 from app.db_portable import BusinessConnection
 from app.internal_billing import finalize_internal_billing
+from app.operation_costs import begin_operation_cost
 
 R0_DB_NAME = "r0_batch_regen_gate_test"
 
@@ -434,3 +435,158 @@ def test_paid_regeneration_insufficient_credit_rolls_back(paid_dsn: str, kind: K
         assert raw.execute("SELECT count(*) FROM billing_operations").fetchone() == (0,)
         assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone() == (0,)
         assert raw.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+
+WORKER_FAILURES = {
+    "settings": ("H3_SETTINGS_UNAVAILABLE", "视频生成服务配置不可用，请到技术配置检查后重试。"),
+    "sign": ("FIRST_FRAME_URL_SIGN_FAILED", "First-frame download URL could not be signed."),
+    "contract": (
+        "PROVIDER_REQUEST_CONTRACT",
+        "Generation parameters violate the provider contract.",
+    ),
+    "rejected": ("H3_SUBMISSION_REJECTED", "视频生成服务暂时不可用，本次未扣费，请稍后重试。"),
+    "failed": ("H3_PROVIDER_FAILED", "视频生成服务返回失败：服务异常"),
+}
+
+
+def prepare_worker_failure(raw: psycopg.Connection, case: str, batch_id: str) -> dict[str, object]:
+    conn = BusinessConnection.postgres(raw)
+    seed_paid_source(raw, batch_id)
+    request = paid_request(conn, "task", batch_id, OWNER)
+    task = submit_paid(conn, "task", batch_id, OWNER, request).tasks[0]
+    raw.execute(
+        "UPDATE generation_tasks SET status=%s, provider_task_id=%s, attempt=1, "
+        "submitted_at=now(), locked_by='worker', locked_until=now()+interval '1 minute' "
+        "WHERE id=%s",
+        (
+            "RUNNING" if case == "failed" else "SUBMITTING",
+            "provider-id" if case == "failed" else None,
+            task.id,
+        ),
+    )
+    raw.execute("UPDATE user_queue_cursors SET running_tasks_count=1 WHERE user_id=%s", (OWNER.id,))
+    if case in {"rejected", "failed"}:
+        begin_operation_cost(
+            conn,
+            source_type="generation_task",
+            source_id=f"{task.id}:1",
+            subject="video_generation_768p",
+            generation_task_id=task.id,
+        )
+    return generation.load_worker_task(conn, task.id)
+
+
+def fail_worker_task(conn: BusinessConnection, case: str, lease: dict[str, object]) -> None:
+    if case == "settings":
+        generation.mark_task_provider_settings_unavailable(conn, lease=lease)
+    elif case == "sign":
+        generation.mark_task_first_frame_url_sign_failed(conn, lease=lease)
+    elif case == "contract":
+        generation.mark_task_provider_request_contract_failed(conn, lease=lease)
+    else:
+        generation.mark_task_provider_failed(
+            conn,
+            lease=lease,
+            provider_task_id="provider-id" if case == "failed" else None,
+            provider_reason="服务异常",
+            submission_rejected=case == "rejected",
+        )
+
+
+@pytest.mark.parametrize("case", WORKER_FAILURES)
+def test_worker_failure_preserves_cost_billing_and_lease(paid_dsn: str, case: str) -> None:
+    with psycopg.connect(paid_dsn) as raw:
+        lease = prepare_worker_failure(raw, case, "source")
+    for stale in ({"locked_by": "other"}, {"locked_until": "2000-01-01"}, {"status": "PENDING"}):
+        with (
+            pytest.raises(generation.GenerationTaskSupersededError),
+            psycopg.connect(paid_dsn) as raw,
+        ):
+            fail_worker_task(BusinessConnection.postgres(raw), case, {**lease, **stale})
+    with psycopg.connect(paid_dsn) as raw:
+        raw.execute(
+            "UPDATE generation_tasks SET superseded_by_task_id='source-2' WHERE id=%s",
+            (lease["id"],),
+        )
+        with pytest.raises(generation.GenerationTaskSupersededError):
+            fail_worker_task(BusinessConnection.postgres(raw), case, lease)
+        raw.rollback()
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            92,
+            8,
+        )
+        assert raw.execute("SELECT running_tasks_count FROM user_queue_cursors").fetchone() == (1,)
+        assert raw.execute("SELECT state FROM billing_operations").fetchone() == ("PENDING",)
+        fail_worker_task(BusinessConnection.postgres(raw), case, lease)
+    with pytest.raises(generation.GenerationTaskSupersededError), psycopg.connect(paid_dsn) as raw:
+        fail_worker_task(BusinessConnection.postgres(raw), case, lease)
+    with psycopg.connect(paid_dsn) as raw:
+        called = case == "failed"
+        submitted = case in {"failed", "rejected"}
+        cost = ("UNKNOWN", None, None) if called else ("ACTUAL", 0, 0)
+        assert raw.execute(
+            "SELECT status,error_code,error_message_redacted,provider_task_id,"
+            "submitted_at IS NOT NULL,completed_at IS NOT NULL,locked_by,locked_until,"
+            "cost_status,actual_output_seconds,actual_cost "
+            "FROM generation_tasks WHERE id=%s",
+            (lease["id"],),
+        ).fetchone() == (
+            "FAILED",
+            *WORKER_FAILURES[case],
+            "provider-id" if called else None,
+            submitted,
+            submitted,
+            None,
+            None,
+            *cost,
+        )
+        assert raw.execute(
+            "SELECT status,usage_amount,cost_fen FROM operation_cost_records"
+        ).fetchall() == ([cost] if submitted else [])
+        assert raw.execute("SELECT state,charged_credits FROM billing_operations").fetchone() == (
+            "FAILED",
+            0,
+        )
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            100,
+            0,
+        )
+        assert raw.execute("SELECT running_tasks_count FROM user_queue_cursors").fetchone() == (0,)
+        assert raw.execute(
+            "SELECT status FROM generation_batches WHERE id=%s", (lease["batch_id"],)
+        ).fetchone() == ("COMPLETED_WITH_FAILURES",)
+        assert raw.execute(
+            "SELECT type,count(*) FROM wallet_transactions GROUP BY type ORDER BY type"
+        ).fetchall() == [
+            ("RELEASE", 1),
+            ("RESERVE", 1),
+        ]
+
+
+def test_worker_failure_settlement_error_rolls_back(
+    paid_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with psycopg.connect(paid_dsn) as raw:
+        lease = prepare_worker_failure(raw, "rejected", "source")
+
+    def fail_refresh(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("batch refresh failed")
+
+    monkeypatch.setattr(generation, "_refresh_batch_status_in_transaction", fail_refresh)
+    with (
+        pytest.raises(RuntimeError, match="batch refresh failed"),
+        psycopg.connect(paid_dsn) as raw,
+    ):
+        fail_worker_task(BusinessConnection.postgres(raw), "rejected", lease)
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute(
+            "SELECT status,locked_by,cost_status FROM generation_tasks WHERE id=%s", (lease["id"],)
+        ).fetchone() == ("SUBMITTING", "worker", "PENDING")
+        assert raw.execute("SELECT status FROM operation_cost_records").fetchone() == ("PENDING",)
+        assert raw.execute("SELECT state FROM billing_operations").fetchone() == ("PENDING",)
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            92,
+            8,
+        )
+        assert raw.execute("SELECT running_tasks_count FROM user_queue_cursors").fetchone() == (1,)

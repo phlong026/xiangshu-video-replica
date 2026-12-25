@@ -6597,10 +6597,21 @@ def upgrade_legacy_pending_uncertain(conn: BusinessConnection, *, limit: int = 1
     return upgraded
 
 
-def mark_task_provider_settings_unavailable(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
+def _settle_generation_failure(
+    conn: BusinessConnection, *, task_id: str, batch_id: str, zero_provider_cost: bool
+) -> None:
+    # 只有赢得租约条件更新的 worker 可以结算并归还并发槽。
+    if zero_provider_cost:
+        record_video_generation_not_called(conn, task_id=task_id)
+    else:
+        record_video_generation_cost(conn, task_id=task_id, output_seconds=None)
+    finalize_internal_billing(conn, task_id=task_id, outcome="failed")
+    _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
+    release_user_queue_slot_for_task(conn, task_id=task_id)
+
+
+def _fail_before_generation_submission(
+    conn: BusinessConnection, *, lease: dict[str, Any], error_code: str, message: str
 ) -> None:
     task_id = str(lease["id"])
     batch_id = str(lease["batch_id"])
@@ -6610,8 +6621,8 @@ def mark_task_provider_settings_unavailable(
             UPDATE generation_tasks
             SET
                 status = 'FAILED',
-                error_code = 'H3_SETTINGS_UNAVAILABLE',
-                error_message_redacted = '视频生成服务配置不可用，请到技术配置检查后重试。',
+                error_code = %s,
+                error_message_redacted = %s,
                 submitted_at = NULL,
                 locked_by = NULL,
                 locked_until = NULL,
@@ -6620,6 +6631,8 @@ def mark_task_provider_settings_unavailable(
               AND superseded_by_task_id IS NULL
             """,
             (
+                error_code,
+                message,
                 task_id,
                 str(lease["status"]),
                 str(lease["locked_by"]),
@@ -6628,10 +6641,48 @@ def mark_task_provider_settings_unavailable(
         )
         if update.rowcount != 1:
             raise GenerationTaskSupersededError(task_id)
-        record_video_generation_not_called(conn, task_id=task_id)
-        finalize_internal_billing(conn, task_id=task_id, outcome="failed")
-        _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-        release_user_queue_slot_for_task(conn, task_id=task_id)
+        _settle_generation_failure(
+            conn, task_id=task_id, batch_id=batch_id, zero_provider_cost=True
+        )
+
+
+def mark_task_provider_settings_unavailable(
+    conn: BusinessConnection,
+    *,
+    lease: dict[str, Any],
+) -> None:
+    _fail_before_generation_submission(
+        conn,
+        lease=lease,
+        error_code="H3_SETTINGS_UNAVAILABLE",
+        message="视频生成服务配置不可用，请到技术配置检查后重试。",
+    )
+
+
+def mark_task_first_frame_url_sign_failed(
+    conn: BusinessConnection,
+    *,
+    lease: dict[str, Any],
+) -> None:
+    _fail_before_generation_submission(
+        conn,
+        lease=lease,
+        error_code="FIRST_FRAME_URL_SIGN_FAILED",
+        message="First-frame download URL could not be signed.",
+    )
+
+
+def mark_task_provider_request_contract_failed(
+    conn: BusinessConnection,
+    *,
+    lease: dict[str, Any],
+) -> None:
+    _fail_before_generation_submission(
+        conn,
+        lease=lease,
+        error_code="PROVIDER_REQUEST_CONTRACT",
+        message="Generation parameters violate the provider contract.",
+    )
 
 
 def mark_task_provider_failed(
@@ -6693,97 +6744,9 @@ def mark_task_provider_failed(
             # L1 (M4M5 review): the replacement flow owns the terminal
             # state, the billing settlement and the slot release now.
             raise GenerationTaskSupersededError(task_id)
-        if submission_rejected:
-            record_video_generation_not_called(conn, task_id=task_id)
-        else:
-            record_video_generation_cost(conn, task_id=task_id, output_seconds=None)
-        finalize_internal_billing(conn, task_id=task_id, outcome="failed")
-        _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-        release_user_queue_slot_for_task(conn, task_id=task_id)
-
-
-def mark_task_first_frame_url_sign_failed(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
-) -> None:
-    """A provider call never started, so this is safe to mark as a normal failure."""
-    task_id = str(lease["id"])
-    batch_id = str(lease["batch_id"])
-    with conn:
-        url_sign_failed_update = conn.execute(
-            """
-            UPDATE generation_tasks
-            SET
-                status = 'FAILED',
-                error_code = 'FIRST_FRAME_URL_SIGN_FAILED',
-                error_message_redacted = 'First-frame download URL could not be signed.',
-                submitted_at = NULL,
-                locked_by = NULL,
-                locked_until = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND status = %s AND locked_by = %s AND locked_until = %s
-              AND superseded_by_task_id IS NULL
-            """,
-            (
-                task_id,
-                str(lease["status"]),
-                str(lease["locked_by"]),
-                str(lease["locked_until"]),
-            ),
+        _settle_generation_failure(
+            conn, task_id=task_id, batch_id=batch_id, zero_provider_cost=submission_rejected
         )
-        if url_sign_failed_update.rowcount != 1:
-            # L1 (M4M5 review): the replacement flow owns the terminal
-            # state, the billing settlement and the slot release now.
-            raise GenerationTaskSupersededError(task_id)
-        record_video_generation_not_called(conn, task_id=task_id)
-        finalize_internal_billing(conn, task_id=task_id, outcome="failed")
-        _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-        # Terminal failure: the per-user concurrency slot is free again.
-        release_user_queue_slot_for_task(conn, task_id=task_id)
-
-
-def mark_task_provider_request_contract_failed(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
-) -> None:
-    """Terminal failure for a submission that violates the provider contract.
-
-    Same safe-failure shape as ``mark_task_first_frame_url_sign_failed`` (the
-    provider call never started), but with an honest error code so triage
-    does not chase a first-frame signing problem that never existed.
-    """
-    task_id = str(lease["id"])
-    batch_id = str(lease["batch_id"])
-    with conn:
-        contract_failed_update = conn.execute(
-            """
-            UPDATE generation_tasks
-            SET
-                status = 'FAILED',
-                error_code = 'PROVIDER_REQUEST_CONTRACT',
-                error_message_redacted = 'Generation parameters violate the provider contract.',
-                submitted_at = NULL,
-                locked_by = NULL,
-                locked_until = NULL,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND status = %s AND locked_by = %s AND locked_until = %s
-              AND superseded_by_task_id IS NULL
-            """,
-            (
-                task_id,
-                str(lease["status"]),
-                str(lease["locked_by"]),
-                str(lease["locked_until"]),
-            ),
-        )
-        if contract_failed_update.rowcount != 1:
-            raise GenerationTaskSupersededError(task_id)
-        record_video_generation_not_called(conn, task_id=task_id)
-        finalize_internal_billing(conn, task_id=task_id, outcome="failed")
-        _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-        release_user_queue_slot_for_task(conn, task_id=task_id)
 
 
 def _insert_worker_audit(
