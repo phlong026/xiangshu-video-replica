@@ -1175,8 +1175,7 @@ def test_password_customer_xiaohongshu_resolution_import_and_replay_on_postgres(
 ) -> None:
     import app.viral_import as domain
     import app.viral_import_routes as routes
-    from app.db_portable import BusinessConnection
-    from app.generation_worker import run_worker_once
+    from app.generation_worker import run_pg_worker_once
     from app.storage import FakeStorageAdapter
     from app.viral_link import DouyidouHttpTransport, DouyidouLinkClient
     from app.viral_media import ViralMediaResult
@@ -1280,13 +1279,7 @@ def test_password_customer_xiaohongshu_resolution_import_and_replay_on_postgres(
     assert imported.status_code == 202, imported.text
     repeated = client.post("/api/viral/videos/import-tasks", headers=headers, json=task_body)
     assert repeated.json()["id"] == imported.json()["id"]
-    with psycopg.connect(route_state) as raw:
-        assert (
-            run_worker_once(
-                BusinessConnection.postgres(raw), worker_id="xhs-account-test", storage=storage
-            )
-            == 1
-        )
+    assert run_pg_worker_once(worker_id="xhs-account-test", storage=storage) == 1
     completed = client.get("/api/viral/import-tasks/" + imported.json()["id"], headers=headers)
     assert completed.json()["status"] == "SUCCEEDED", completed.text
     with psycopg.connect(route_state) as conn:

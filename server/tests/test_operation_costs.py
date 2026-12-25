@@ -56,8 +56,7 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
     for name in (
-        "acquire_generation_continuation_lease",
-        "acquire_generation_task_lease",
+        "acquire_generation_work",
         "acquire_character_generation_task",
         "acquire_analysis_task",
         "acquire_script_rewrite_task",
@@ -175,8 +174,7 @@ def test_worker_keeps_known_cost_after_image_or_analysis_returns(
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
     for name in (
-        "acquire_generation_continuation_lease",
-        "acquire_generation_task_lease",
+        "acquire_generation_work",
         "acquire_character_generation_task",
         "acquire_analysis_task",
         "acquire_script_rewrite_task",

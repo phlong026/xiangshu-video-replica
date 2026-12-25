@@ -5905,6 +5905,20 @@ def acquire_generation_task_lease(
     worker_id: str,
 ) -> dict[str, Any] | None:
     mark_expired_active_leases_needing_attention(conn)
+    return _acquire_new_generation_task_lease(conn, worker_id=worker_id)
+
+
+def acquire_generation_work(conn: BusinessConnection, *, worker_id: str) -> dict[str, Any] | None:
+    # 续跑领取已经清理了过期租约。同一事务内回退到新任务时无需再清理一次。
+    lease = acquire_generation_continuation_lease(conn, worker_id=worker_id)
+    if lease is not None:
+        return lease
+    return _acquire_new_generation_task_lease(conn, worker_id=worker_id)
+
+
+def _acquire_new_generation_task_lease(
+    conn: BusinessConnection, *, worker_id: str
+) -> dict[str, Any] | None:
     try:
         from app.h3_account_pool import assign_task_account, pool_capacity
 

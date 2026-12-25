@@ -4666,7 +4666,7 @@ def test_viral_list_reads_only_and_weekly_worker_prepares_cloud_media_on_pg(
     # mock 需与真实 lease 同形：worker 把 lease 的 attempt 带进调用归属
     # 上下文（P0-9），真实行由 load_worker_task 构造、始终含 attempt。
     monkeypatch.setattr(
-        "app.generation_worker.acquire_generation_continuation_lease",
+        "app.generation_worker.acquire_generation_work",
         lambda *args, **kwargs: {"id": "queued-generation", "attempt": 1},
     )
     monkeypatch.setattr(
