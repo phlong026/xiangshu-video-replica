@@ -14,7 +14,9 @@ import type {
   TrainingMaterialFolder,
   TrainingMaterialPublicItem,
   ViralImportPurpose,
+  ViralListResponse,
   ViralPlatform,
+  ViralSort,
   ViralVideoItem,
 } from "../api";
 import {
@@ -1694,100 +1696,93 @@ function ReplicaPipelineControl({
   );
 }
 
-export function ViralFavoriteButton({
-  video,
-  savedFromServer,
-  onSavedChange,
-  compact = false,
-}: {
+type FavoriteProps = {
   video: StudioVideo;
   savedFromServer?: boolean;
   onSavedChange?: (saved: boolean) => void;
   compact?: boolean;
-}) {
+};
+
+// 收藏列表可能在请求结束前就移除卡片。请求归列表所有，离页或换账号才取消回滚。
+export function useFavoriteButton(sourceId?: string) {
   const { state, review, notify, patchState, user } = useStudio();
-  const [saved, setSaved] = useState(
-    savedFromServer ?? state.favorites.includes(video.id),
+  const scope = useMemo(
+    () => ({ account: user.id, sourceId }),
+    [user.id, sourceId],
   );
-  const [savingOperation, setSavingOperation] = useState<{
-    accountId: string;
-    operationId: number;
-  }>();
-  const accountRef = useRef(user.id);
-  const operationRef = useRef(0);
-  if (accountRef.current !== user.id) {
-    accountRef.current = user.id;
-    operationRef.current += 1;
-  }
-  const saving = Boolean(
-    savingOperation &&
-      savingOperation.accountId === user.id &&
-      savingOperation.operationId === operationRef.current,
-  );
-  useEffect(() => {
-    if (savedFromServer !== undefined) setSaved(savedFromServer);
-  }, [savedFromServer]);
-  useEffect(() => {
+  const active = useRef<typeof scope | null>(scope);
+  const favorites = useRef(state.favorites);
+  const [pending, setPending] = useState(new Set<string>());
+  useLayoutEffect(() => {
+    favorites.current = state.favorites;
+  }, [state.favorites]);
+  useLayoutEffect(() => {
+    active.current = scope;
+    setPending((current) => (current.size ? new Set() : current));
     return () => {
-      operationRef.current += 1;
+      active.current = null;
     };
-  }, []);
+  }, [scope]);
 
-  const toggle = async () => {
-    if (saving) return;
-    const operation = {
-      accountId: user.id,
-      operationId: ++operationRef.current,
+  return ({
+    video,
+    savedFromServer,
+    onSavedChange,
+    compact,
+  }: FavoriteProps) => {
+    const saved = savedFromServer ?? state.favorites.includes(video.id);
+    const saving = active.current === scope && pending.has(video.id);
+    const apply = (next: boolean) => {
+      onSavedChange?.(next);
+      const ids = new Set(favorites.current);
+      if (next) ids.add(video.id);
+      else ids.delete(video.id);
+      favorites.current = [...ids];
+      patchState({ favorites: favorites.current });
     };
-    const isCurrent = () =>
-      accountRef.current === operation.accountId &&
-      operationRef.current === operation.operationId;
-    const nextSaved = !saved;
-    if (!isCurrent()) return;
-    setSaved(nextSaved);
-    onSavedChange?.(nextSaved);
-    patchState({
-      favorites: nextSaved
-        ? [...new Set([...state.favorites, video.id])]
-        : state.favorites.filter((id) => id !== video.id),
-    });
-    if (review || !video.platformKey || !video.nativeId) return;
-    setSavingOperation(operation);
-    try {
-      if (nextSaved) {
-        await saveViralFavorite(video.platformKey, video.nativeId);
-      } else {
-        await removeViralFavorite(video.platformKey, video.nativeId);
+
+    const toggle = async () => {
+      if (saving || active.current !== scope) return;
+      apply(!saved);
+      if (review || !video.platformKey || !video.nativeId) return;
+      setPending((current) => new Set(current).add(video.id));
+      try {
+        const change = saved ? removeViralFavorite : saveViralFavorite;
+        await change(video.platformKey, video.nativeId);
+      } catch {
+        if (active.current !== scope) return;
+        apply(saved);
+        notify("收藏失败，已恢复原状态");
+      } finally {
+        if (active.current === scope)
+          setPending((current) => {
+            const next = new Set(current);
+            next.delete(video.id);
+            return next;
+          });
       }
-    } catch {
-      if (!isCurrent()) return;
-      setSaved(saved);
-      onSavedChange?.(saved);
-      patchState({
-        favorites: saved
-          ? [...new Set([...state.favorites, video.id])]
-          : state.favorites.filter((id) => id !== video.id),
-      });
-      notify("收藏失败，已恢复原状态");
-    } finally {
-      if (isCurrent()) setSavingOperation(undefined);
-    }
-  };
+    };
 
-  return (
-    <Button
-      variant="outline"
-      className={compact ? "viral-card-favorite" : undefined}
-      aria-label={`收藏 ${video.title}`}
-      aria-pressed={saved}
-      title={saved ? "取消收藏" : "收藏视频"}
-      disabled={saving}
-      onClick={() => void toggle()}
-    >
-      <Icon name="star" size={18} />
-      {!compact && (saved ? "已收藏" : "收藏")}
-    </Button>
-  );
+    return (
+      <Button
+        variant="outline"
+        className={compact ? "viral-card-favorite" : undefined}
+        aria-label={`收藏 ${video.title}`}
+        aria-pressed={saved}
+        title={saved ? "取消收藏" : "收藏视频"}
+        disabled={saving}
+        onClick={() => void toggle()}
+      >
+        <Icon name="star" size={18} />
+        {!compact && (saved ? "已收藏" : "收藏")}
+      </Button>
+    );
+  };
+}
+
+export function ViralFavoriteButton(props: FavoriteProps) {
+  const button = useFavoriteButton(props.video.id);
+  return button(props);
 }
 
 /** 缓存占用与清理入口（决策 #16 下载管理面板的轻量版）。非桌面端不渲染。
@@ -1875,8 +1870,7 @@ export function ViralCard({
   video,
   active,
   onActivate,
-  savedFromServer,
-  onFavoriteChange,
+  favorite,
   availability = "available",
   cacheProgress,
   detailReturnTo = "viral",
@@ -1884,8 +1878,7 @@ export function ViralCard({
   video: StudioVideo;
   active: boolean;
   onActivate: () => void;
-  savedFromServer?: boolean;
-  onFavoriteChange?: (saved: boolean) => void;
+  favorite?: ReactNode;
   availability?: ViralVideoItem["availability"];
   cacheProgress?: ViralCacheProgress;
   /** 详情页返回目标：爆款页列表默认 viral，工作台内嵌卡片回到 workbench。 */
@@ -1990,12 +1983,7 @@ export function ViralCard({
         cacheProgress={cacheProgress}
         onOpenDetail={openDetail}
       />
-      <ViralFavoriteButton
-        compact
-        video={video}
-        savedFromServer={savedFromServer}
-        onSavedChange={onFavoriteChange}
-      />
+      {favorite ?? <ViralFavoriteButton compact video={video} />}
       <div className="viral-card-body">
         {/* 布局重设计（用户拍板 2026-11-15）：标题/统计/标签全部浮层压在封面
             上（见 ViralCover 的 overlay-text），卡片高度由封面 9:16 统一决定，
@@ -2057,6 +2045,7 @@ export function ViralCard({
 }
 
 export function ViralPage() {
+  const favoriteButton = useFavoriteButton();
   const { data, review, updateData, user } = useStudio();
   const accountId = user.id;
   const [platform, setPlatform] = useState<"抖音" | "视频号" | "小红书">(
@@ -2067,81 +2056,68 @@ export function ViralPage() {
   const [searchInput, setSearchInput] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
   const keyword = scope === "all" ? submittedSearch : "";
-  const [searchResults, setSearchResults] = useState<{
-    key: string;
-    ids: Set<string>;
-  }>();
   const [visibleCount, setVisibleCount] = useState(viralInitialCount);
   const [activeVideoId, setActiveVideoId] = useState<string>();
-  const [listError, setListError] = useState<string>();
-  const [refreshStatus, setRefreshStatus] = useState<string>();
-  const [listLoading, setListLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [nextCursor, setNextCursor] = useState<string>();
-  const [hasMore, setHasMore] = useState(false);
-  const [listReloadRevision, setListReloadRevision] = useState(0);
-  const [homepageNow, setHomepageNow] = useState(Date.now);
-  const [homepageClockOffset, setHomepageClockOffset] = useState(0);
-  const homepageClockOffsetRef = useRef(homepageClockOffset);
-  homepageClockOffsetRef.current = homepageClockOffset;
-  const [nextHomepageChange, setNextHomepageChange] = useState<string | null>(
-    null,
-  );
-  const [favoriteKeys, setFavoriteKeys] = useState(new Set<string>());
-  const [availabilityByKey, setAvailabilityByKey] = useState(
-    new Map<string, ViralVideoItem["availability"]>(),
-  );
+  const [revision, setRevision] = useState(0);
   const sentinelRef = useRef<HTMLButtonElement | null>(null);
-  const listRequestRef = useRef(0);
-  const loadingMoreRef = useRef(false);
-  const listReloadRevisionRef = useRef(listReloadRevision);
-  listReloadRevisionRef.current = listReloadRevision;
   const platformKey: ViralPlatform =
     platform === "抖音"
       ? "douyin"
       : platform === "小红书"
         ? "xiaohongshu"
         : "wechat_channels";
-  const sortKey = sort === "最新" ? "latest" : "hot";
-  const paginationContextKey = JSON.stringify([
-    accountId,
-    scope,
-    platformKey,
-    sortKey,
-    keyword,
-  ]);
-  const paginationContextKeyRef = useRef(paginationContextKey);
-  const paginationOperationRef = useRef(0);
-  const activePaginationContextRef = useRef({
-    key: `${paginationContextKey}:${listReloadRevision}`,
-    operationId: 0,
-  });
-  const renderedPaginationContextKey = `${paginationContextKey}:${listReloadRevision}`;
-  if (activePaginationContextRef.current.key !== renderedPaginationContextKey) {
-    activePaginationContextRef.current = {
-      key: renderedPaginationContextKey,
-      operationId: ++paginationOperationRef.current,
-    };
-  }
-  const renderedPaginationContext = activePaginationContextRef.current;
-  const confirmedPaginationContextRef = useRef<
-    typeof renderedPaginationContext | undefined
-  >(undefined);
-  const paginationSnapshotsRef = useRef(
-    new Map<string, { nextCursor?: string; hasMore: boolean }>(),
+  const sortKey: ViralSort = sort === "最新" ? "latest" : "hot";
+  const query = useMemo(
+    () => ({ accountId, scope, platformKey, sortKey, keyword }),
+    [accountId, scope, platformKey, sortKey, keyword],
   );
-  paginationContextKeyRef.current = paginationContextKey;
+  // 同一筛选条件回切时也要重新确认首屏。刷新保留原查询结果，但旧游标立即失效。
+  const context = useMemo(
+    () => ({ query, revision, review, updateData }),
+    [query, revision, review, updateData],
+  );
+  const request = useRef<{ context: typeof context; pending: boolean } | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    request.current = { context, pending: false };
+    return () => {
+      request.current = null;
+    };
+  }, [context]);
 
-  // 首页缓存与公共列表共用推送标记；私有导入和历史抓取不进入客户目录。
+  const [list, setList] = useState<{
+    context?: typeof context;
+    cursor?: string;
+    loadingMore: boolean;
+    error?: string;
+    refreshStatus?: string;
+    favoriteKeys: Set<string>;
+    searchIds?: Set<string>;
+    homepageNow: number;
+    homepageClockOffset: number;
+    nextHomepageChange: string | null;
+  }>(() => ({
+    loadingMore: false,
+    favoriteKeys: new Set(),
+    homepageNow: Date.now(),
+    homepageClockOffset: 0,
+    nextHomepageChange: null,
+  }));
+  const { homepageNow, homepageClockOffset, nextHomepageChange } = list;
+  const favoriteKeys = useMemo(
+    () =>
+      list.context && list.context.query.accountId !== accountId
+        ? new Set<string>()
+        : list.favoriteKeys,
+    [list.context, list.favoriteKeys, accountId],
+  );
+  const listLoading = !review && list.context !== context;
+  const searchIds = list.context?.query === query ? list.searchIds : undefined;
   const curated = useMemo(
     () =>
-      data.videos.filter(
-        (item) =>
-          isPublishedViralVideo(item, homepageNow) &&
-          (availabilityByKey.get(viralIdentity(item)) ?? "available") ===
-            "available",
-      ),
-    [data.videos, homepageNow, availabilityByKey],
+      data.videos.filter((item) => isPublishedViralVideo(item, homepageNow)),
+    [data.videos, homepageNow],
   );
   useEffect(() => {
     if (review) return;
@@ -2159,8 +2135,11 @@ export function ViralPage() {
       .filter((value) => Number.isFinite(value) && value > now);
     const refresh = () => {
       // 先移除过期条目；网络失败也不能把已到期内容留在公共列表。
-      setHomepageNow(Date.now() - homepageClockOffset);
-      setListReloadRevision((revision) => revision + 1);
+      setList((current) => ({
+        ...current,
+        homepageNow: Date.now() - homepageClockOffset,
+      }));
+      setRevision((value) => value + 1);
     };
     const timer = boundaries.length
       ? window.setTimeout(
@@ -2187,56 +2166,49 @@ export function ViralPage() {
     review,
   ]);
   const shown = useMemo(() => {
-    const source = curated;
-    return source
-      .filter(
-        (item) =>
-          item.platform === platform &&
-          (scope !== "favorites" || favoriteKeys.has(viralIdentity(item))) &&
-          (!keyword ||
-            (review
-              ? [item.title, item.author, item.description].some((value) =>
-                  value?.toLowerCase().includes(keyword.toLowerCase()),
-                )
-              : searchResults?.key === paginationContextKey &&
-                searchResults.ids.has(item.id))),
-      )
-      .sort((left, right) => {
-        // API已按完整首页顺序分页；再次按点赞排序会把管理员移到首位的内容挤走。
-        if (scope === "all" && !review) return 0;
-        if (sort === "热门优先") {
-          return (
-            (scope === "all"
-              ? (left.homepageRank ?? 2147483647) -
-                (right.homepageRank ?? 2147483647)
-              : 0) ||
-            (right.likes ?? -1) - (left.likes ?? -1) ||
-            left.id.localeCompare(right.id, undefined, { numeric: true })
-          );
-        }
-        return (right.publishedAt ?? 0) - (left.publishedAt ?? 0);
-      });
+    const filtered = curated.filter(
+      (item) =>
+        item.platform === platform &&
+        (scope !== "favorites" || favoriteKeys.has(viralIdentity(item))) &&
+        (!keyword ||
+          (review
+            ? [item.title, item.author, item.description].some((value) =>
+                value?.toLowerCase().includes(keyword.toLowerCase()),
+              )
+            : searchIds?.has(item.id))),
+    );
+    // 服务端已按管理员指定的顺序分页。
+    if (scope === "all" && !review) return filtered;
+    return filtered.sort((left, right) => {
+      if (sort === "热门优先") {
+        return (
+          (scope === "all"
+            ? (left.homepageRank ?? 2147483647) -
+              (right.homepageRank ?? 2147483647)
+            : 0) ||
+          (right.likes ?? -1) - (left.likes ?? -1) ||
+          left.id.localeCompare(right.id, undefined, { numeric: true })
+        );
+      }
+      return (right.publishedAt ?? 0) - (left.publishedAt ?? 0);
+    });
   }, [
     curated,
     favoriteKeys,
     keyword,
-    paginationContextKey,
     platform,
     scope,
-    searchResults,
+    searchIds,
     sort,
     review,
   ]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 更换列表条件后重置滚动加载计数。
   useEffect(() => {
-    setVisibleCount(viralInitialCount);
-  }, [platform, scope, sort, keyword]);
+    if (review) setVisibleCount(viralInitialCount);
+  }, [platform, scope, sort, keyword, review]);
 
-  const current = review ? shown.slice(0, visibleCount) : shown;
-
-  // 浏览列表直接展示 current；缓存 hook 喂实际展示的列表（§6.2 翻页即缓存）。
-  const gridVideos = current;
+  const gridVideos = review ? shown.slice(0, visibleCount) : shown;
   // 归档未就绪的条目由这里补一条合成状态，否则覆盖不到（Rust 侧压根没入队）。
   const cacheFallback = useViralAutoCache(gridVideos);
   // 卡片角标/进度条的数据源；只喂完整的平台+ID 对，避免半条记录产生 ":xxx" 这类废键。
@@ -2303,101 +2275,104 @@ export function ViralPage() {
     });
   }, [cachedOnPage, favoriteKeys]);
 
-  useEffect(() => {
-    void accountId;
-    setFavoriteKeys(new Set());
-  }, [accountId]);
-
-  useEffect(() => {
-    if (review || scope !== "all") return;
-    const requestContext = renderedPaginationContext;
-    const requestId = ++listRequestRef.current;
-    const requestReloadRevision = listReloadRevision;
-    loadingMoreRef.current = false;
-    setLoadingMore(false);
-    let cancelled = false;
-    setListError(undefined);
-    setRefreshStatus(undefined);
-    setListLoading(true);
-    setNextCursor(undefined);
-    setHasMore(false);
-    void listViralVideos(platformKey, sortKey, {
-      limit: viralPageSize,
-      ...(keyword ? { keyword } : {}),
-    })
-      .then((result) => {
+  const load = useCallback(
+    async (cursor?: string) => {
+      const active = request.current;
+      if (!active || active.context !== context || active.pending) return;
+      active.pending = true;
+      const { query, updateData } = context;
+      const { scope, platformKey, sortKey, keyword, accountId } = query;
+      const favorites = scope === "favorites";
+      setList((current) => {
+        if (cursor) return { ...current, loadingMore: true, error: undefined };
+        const changedAccount =
+          current.context && current.context.query.accountId !== accountId;
         if (
-          cancelled ||
-          requestId !== listRequestRef.current ||
-          requestReloadRevision !== listReloadRevisionRef.current ||
-          requestContext !== activePaginationContextRef.current ||
-          paginationContextKey !== paginationContextKeyRef.current
+          !changedAccount &&
+          !current.cursor &&
+          !current.loadingMore &&
+          !current.error &&
+          !current.refreshStatus
         )
-          return;
+          return current;
+        return {
+          ...current,
+          cursor: undefined,
+          loadingMore: false,
+          error: undefined,
+          refreshStatus: favorites ? current.refreshStatus : undefined,
+          favoriteKeys: changedAccount ? new Set() : current.favoriteKeys,
+        };
+      });
+      try {
+        const options = { limit: viralPageSize, ...(cursor ? { cursor } : {}) };
+        const result: Partial<ViralListResponse> & { items: ViralVideoItem[] } =
+          favorites
+            ? await listViralFavorites({ platform: platformKey, ...options })
+            : await listViralVideos(platformKey, sortKey, {
+                ...options,
+                ...(keyword ? { keyword } : {}),
+              });
+        if (request.current !== active) return;
         const incoming = result.items.map(studioVideoFromViral);
-        if (keyword)
-          setSearchResults({
-            key: paginationContextKey,
-            ids: new Set(incoming.map((video) => video.id)),
-          });
-        const serverTime = result.serverTime
-          ? Date.parse(result.serverTime)
-          : NaN;
-        const offset = Number.isFinite(serverTime)
-          ? Date.now() - serverTime
-          : 0;
-        setHomepageClockOffset(offset);
-        setHomepageNow(Date.now() - offset);
-        setNextHomepageChange(result.nextChangeAt ?? null);
-        const confirmedNextCursor = result.nextCursor ?? undefined;
-        const confirmedHasMore = Boolean(result.hasMore && result.nextCursor);
-        confirmedPaginationContextRef.current = requestContext;
-        paginationSnapshotsRef.current.set(paginationContextKey, {
-          nextCursor: confirmedNextCursor,
-          hasMore: confirmedHasMore,
+        const ids = new Set(incoming.map((video) => video.id));
+        const homepage = !favorites && !cursor ? result : undefined;
+        const receivedAt = Date.now();
+        const serverTime = Date.parse(homepage?.serverTime ?? "");
+        setList((current) => {
+          const favoriteKeys = cursor
+            ? new Set(current.favoriteKeys)
+            : new Set<string>();
+          for (const video of incoming) {
+            if (favorites || video.isFavorite)
+              favoriteKeys.add(viralIdentity(video));
+          }
+          const offset = homepage
+            ? receivedAt -
+              (Number.isFinite(serverTime) ? serverTime : receivedAt)
+            : current.homepageClockOffset;
+          return {
+            context,
+            cursor: result.hasMore
+              ? (result.nextCursor ?? undefined)
+              : undefined,
+            loadingMore: false,
+            favoriteKeys,
+            searchIds: keyword
+              ? cursor
+                ? new Set([...(current.searchIds ?? []), ...ids])
+                : ids
+              : undefined,
+            homepageClockOffset: offset,
+            homepageNow: receivedAt - offset,
+            nextHomepageChange: homepage
+              ? (homepage.nextChangeAt ?? null)
+              : current.nextHomepageChange,
+            refreshStatus: !homepage
+              ? current.refreshStatus
+              : homepage.refreshing
+                ? "正在采集爆款视频，当前先展示已缓存内容…"
+                : homepage.refreshError ||
+                  (homepage.stale
+                    ? "当前展示缓存内容，等待下次刷新。"
+                    : undefined),
+          };
         });
-        setNextCursor(confirmedNextCursor);
-        setHasMore(confirmedHasMore);
-        setRefreshStatus(
-          result.refreshing
-            ? "正在采集爆款视频，当前先展示已缓存内容…"
-            : result.refreshError
-              ? result.refreshError
-              : result.stale
-                ? "当前展示缓存内容，等待下次刷新。"
-                : undefined,
-        );
-        setFavoriteKeys(
-          new Set(
-            result.items
-              .filter((item) => item.isFavorite)
-              .map((item) => `${item.platform}:${item.videoId}`),
-          ),
-        );
-        setAvailabilityByKey(
-          new Map(
-            result.items.map((item) => [
-              `${item.platform}:${item.videoId}`,
-              item.availability,
-            ]),
-          ),
-        );
-        const incomingIds = new Set(incoming.map((video) => video.id));
-        updateData((currentData) => ({
-          ...currentData,
+        updateData((current) => ({
+          ...current,
           videos: [
-            ...currentData.videos.filter((video) =>
-              keyword
-                ? !incomingIds.has(video.id)
-                : video.platformKey !== platformKey,
+            ...current.videos.filter((video) =>
+              cursor
+                ? video.platformKey !== platformKey || !ids.has(video.id)
+                : keyword
+                  ? !ids.has(video.id)
+                  : video.platformKey !== platformKey,
             ),
             ...incoming,
           ],
         }));
-        // 删除与下架只有服务端看得见（条目只是不再出现在下发结果里），所以每次
-        // 列表刷新后把本地多余的缓存交给服务端判定再回收（D5）。保留集 = 本次仍
-        // 可用的条目 + 收藏 + 已知的非首页条目；下架的条目已经播不了，不保留。
-        if (!keyword)
+        // 只有完整首屏能触发回收，搜索或追加页的结果不足以判断哪些视频已下架。
+        if (!keyword && !cursor) {
           void reclaimViralCache(platformKey, [
             ...result.items
               .filter(
@@ -2409,270 +2384,52 @@ export function ViralPage() {
               })),
             ...(knownCacheKeysRef.current.get(platformKey) ?? []),
           ]);
-      })
-      .catch(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListError("视频列表暂时无法更新，已保留当前内容");
         }
-      })
-      .finally(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListLoading(false);
+      } catch (error) {
+        if (request.current !== active) return;
+        if (cursor && apiErrorCode(error) === "VIRAL_CURSOR_INVALID") {
+          setList((current) => ({
+            ...current,
+            cursor: undefined,
+            loadingMore: false,
+          }));
+          setRevision((value) => value + 1);
+          return;
         }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    keyword,
-    listReloadRevision,
-    paginationContextKey,
-    platformKey,
-    review,
-    renderedPaginationContext,
-    scope,
-    sortKey,
-    updateData,
-  ]);
+        setList((current) => ({
+          ...current,
+          context,
+          searchIds:
+            current.context?.query === query ? current.searchIds : undefined,
+          loadingMore: false,
+          error: cursor
+            ? "加载更多失败，请重试"
+            : favorites
+              ? "收藏列表暂时无法更新"
+              : "视频列表暂时无法更新，已保留当前内容",
+        }));
+      } finally {
+        active.pending = false;
+      }
+    },
+    [context],
+  );
 
   useEffect(() => {
-    if (review || scope !== "favorites") return;
-    const requestContext = renderedPaginationContext;
-    const requestId = ++listRequestRef.current;
-    const requestReloadRevision = listReloadRevision;
-    loadingMoreRef.current = false;
-    setLoadingMore(false);
-    let cancelled = false;
-    setListError(undefined);
-    setListLoading(true);
-    setNextCursor(undefined);
-    setHasMore(false);
-    void listViralFavorites({ platform: platformKey, limit: viralPageSize })
-      .then((result) => {
-        if (
-          cancelled ||
-          requestId !== listRequestRef.current ||
-          requestReloadRevision !== listReloadRevisionRef.current ||
-          requestContext !== activePaginationContextRef.current ||
-          paginationContextKey !== paginationContextKeyRef.current
-        )
-          return;
-        const incoming = result.items.map(studioVideoFromViral);
-        setHomepageNow(Date.now() - homepageClockOffsetRef.current);
-        setFavoriteKeys(
-          new Set(
-            result.items.map((item) => `${item.platform}:${item.videoId}`),
-          ),
-        );
-        setAvailabilityByKey(
-          new Map(
-            result.items.map((item) => [
-              `${item.platform}:${item.videoId}`,
-              item.availability,
-            ]),
-          ),
-        );
-        const confirmedNextCursor = result.nextCursor ?? undefined;
-        const confirmedHasMore = Boolean(result.hasMore && result.nextCursor);
-        confirmedPaginationContextRef.current = requestContext;
-        paginationSnapshotsRef.current.set(paginationContextKey, {
-          nextCursor: confirmedNextCursor,
-          hasMore: confirmedHasMore,
-        });
-        setNextCursor(confirmedNextCursor);
-        setHasMore(confirmedHasMore);
-        updateData((currentData) => ({
-          ...currentData,
-          videos: [
-            ...currentData.videos.filter(
-              (video) => video.platformKey !== platformKey,
-            ),
-            ...incoming,
-          ],
-        }));
-        // 删除与下架只有服务端看得见（条目只是不再出现在下发结果里），所以每次
-        // 列表刷新后把本地多余的缓存交给服务端判定再回收（D5）。保留集 = 本次仍
-        // 可用的条目 + 收藏 + 已知的非首页条目；下架的条目已经播不了，不保留。
-        void reclaimViralCache(platformKey, [
-          ...result.items
-            .filter(
-              (item) => item.availability === "available" || item.isFavorite,
-            )
-            .map((item) => ({
-              platform: item.platform,
-              videoId: item.videoId,
-            })),
-          ...(knownCacheKeysRef.current.get(platformKey) ?? []),
-        ]);
-      })
-      .catch(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListError("收藏列表暂时无法更新");
-        }
-      })
-      .finally(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    listReloadRevision,
-    paginationContextKey,
-    platformKey,
-    review,
-    renderedPaginationContext,
-    scope,
-    updateData,
-  ]);
+    if (!review) void load();
+  }, [review, load]);
 
-  const loadMore = useCallback(async () => {
+  const loadMore = useCallback(() => {
     if (review) {
       setVisibleCount((count) => Math.min(count + viralPageSize, shown.length));
-      return;
+    } else if (list.context === context && list.cursor) {
+      void load(list.cursor);
     }
-    if (
-      !hasMore ||
-      !nextCursor ||
-      loadingMoreRef.current ||
-      confirmedPaginationContextRef.current !== renderedPaginationContext
-    )
-      return;
-    const requestId = listRequestRef.current;
-    const requestContextKey = paginationContextKey;
-    const requestContext = renderedPaginationContext;
-    const isCurrent = () =>
-      requestId === listRequestRef.current &&
-      requestContext === activePaginationContextRef.current &&
-      requestContext === confirmedPaginationContextRef.current &&
-      requestContextKey === paginationContextKeyRef.current;
-    loadingMoreRef.current = true;
-    setLoadingMore(true);
-    setListError(undefined);
-    try {
-      const result =
-        scope === "favorites"
-          ? await listViralFavorites({
-              platform: platformKey,
-              limit: viralPageSize,
-              cursor: nextCursor,
-            })
-          : await listViralVideos(platformKey, sortKey, {
-              limit: viralPageSize,
-              cursor: nextCursor,
-              ...(keyword ? { keyword } : {}),
-            });
-      if (!isCurrent()) return;
-      const incoming = result.items.map(studioVideoFromViral);
-      if (keyword)
-        setSearchResults((current) => ({
-          key: paginationContextKey,
-          ids: new Set([
-            ...(current?.key === paginationContextKey ? current.ids : []),
-            ...incoming.map((video) => video.id),
-          ]),
-        }));
-      setHomepageNow(Date.now() - homepageClockOffsetRef.current);
-      const confirmedNextCursor = result.nextCursor ?? undefined;
-      const confirmedHasMore = Boolean(result.hasMore && result.nextCursor);
-      paginationSnapshotsRef.current.set(paginationContextKey, {
-        nextCursor: confirmedNextCursor,
-        hasMore: confirmedHasMore,
-      });
-      setNextCursor(confirmedNextCursor);
-      setHasMore(confirmedHasMore);
-      setFavoriteKeys((currentKeys) => {
-        const nextKeys = new Set(currentKeys);
-        result.items.forEach((item) => {
-          if (scope === "favorites" || item.isFavorite) {
-            nextKeys.add(`${item.platform}:${item.videoId}`);
-          }
-        });
-        return nextKeys;
-      });
-      setAvailabilityByKey((currentAvailability) => {
-        const nextAvailability = new Map(currentAvailability);
-        result.items.forEach((item) => {
-          nextAvailability.set(
-            `${item.platform}:${item.videoId}`,
-            item.availability,
-          );
-        });
-        return nextAvailability;
-      });
-      updateData((currentData) => {
-        const incomingIds = new Set(incoming.map((video) => video.id));
-        return {
-          ...currentData,
-          videos: [
-            ...currentData.videos.filter(
-              (video) =>
-                video.platformKey !== platformKey || !incomingIds.has(video.id),
-            ),
-            ...incoming,
-          ],
-        };
-      });
-    } catch (error) {
-      if (isCurrent()) {
-        if (apiErrorCode(error) === "VIRAL_CURSOR_INVALID") {
-          paginationSnapshotsRef.current.delete(paginationContextKey);
-          setNextCursor(undefined);
-          setHasMore(false);
-          setListError(undefined);
-          setListReloadRevision((revision) => revision + 1);
-          return;
-        }
-        setListError("加载更多失败，请重试");
-      }
-    } finally {
-      if (isCurrent()) {
-        loadingMoreRef.current = false;
-        setLoadingMore(false);
-      }
-    }
-  }, [
-    hasMore,
-    keyword,
-    nextCursor,
-    paginationContextKey,
-    platformKey,
-    renderedPaginationContext,
-    review,
-    scope,
-    shown.length,
-    sortKey,
-    updateData,
-  ]);
+  }, [review, shown.length, list.context, context, list.cursor, load]);
 
-  // 浏览列表在非 review 态直接按 hasMore 无限滚动。
-  const canLoadMore = review ? visibleCount < shown.length : hasMore;
+  const canLoadMore = review
+    ? visibleCount < shown.length
+    : Boolean(list.cursor);
   useEffect(() => {
     const node = sentinelRef.current;
     if (!node || !canLoadMore) return;
@@ -2787,14 +2544,14 @@ export function ViralPage() {
         )}
       </div>
       {!review && <ViralCacheUsage revision={cachedOnPage} />}
-      {listError && (
+      {list.error && (
         <p className="viral-media-status is-error" role="status">
-          {listError}
+          {list.error}
         </p>
       )}
-      {refreshStatus && (
+      {list.refreshStatus && (
         <p className="viral-media-status" role="status">
-          {refreshStatus}
+          {list.refreshStatus}
         </p>
       )}
       {listLoading && (
@@ -2810,19 +2567,22 @@ export function ViralPage() {
               video={video}
               active={activeVideoId === video.id}
               onActivate={() => setActiveVideoId(video.id)}
-              savedFromServer={
-                review ? undefined : favoriteKeys.has(viralIdentity(video))
-              }
-              onFavoriteChange={(saved) =>
-                setFavoriteKeys((currentKeys) => {
-                  const nextKeys = new Set(currentKeys);
-                  const key = viralIdentity(video);
-                  if (saved) nextKeys.add(key);
-                  else nextKeys.delete(key);
-                  return nextKeys;
-                })
-              }
-              availability={availabilityByKey.get(viralIdentity(video))}
+              favorite={favoriteButton({
+                compact: true,
+                video,
+                savedFromServer: review
+                  ? undefined
+                  : favoriteKeys.has(viralIdentity(video)),
+                onSavedChange: (saved) =>
+                  setList((current) => {
+                    const nextKeys = new Set(current.favoriteKeys);
+                    const key = viralIdentity(video);
+                    if (saved) nextKeys.add(key);
+                    else nextKeys.delete(key);
+                    return { ...current, favoriteKeys: nextKeys };
+                  }),
+              })}
+              availability={video.availability}
               cacheProgress={cacheProgressFor(video)}
             />
           ))}
@@ -2842,8 +2602,8 @@ export function ViralPage() {
                 ? "试试其他标题、作者或话题关键词。"
                 : scope === "favorites"
                   ? "收藏爆款视频后，可以在这里统一查看。"
-                  : refreshStatus
-                    ? refreshStatus
+                  : list.refreshStatus
+                    ? list.refreshStatus
                     : "暂无已发布且可用的爆款视频，发布后自动展示。"
             }
           />
@@ -2854,7 +2614,7 @@ export function ViralPage() {
           type="button"
           className="viral-reveal-sentinel"
           ref={sentinelRef}
-          disabled={loadingMore}
+          disabled={list.loadingMore}
           onClick={() => void loadMore()}
           onKeyDown={(event) => {
             if (event.key === "Enter" || event.key === " ") {
@@ -2863,7 +2623,7 @@ export function ViralPage() {
             }
           }}
         >
-          {loadingMore
+          {list.loadingMore
             ? "正在加载…"
             : review
               ? "上拉加载更多…"
@@ -3083,38 +2843,39 @@ export function ViralDetailPage() {
   const selectedVideo = state.selectedVideoId
     ? data.videos.find((item) => item.id === state.selectedVideoId)
     : undefined;
-  const [remoteDetail, setRemoteDetail] = useState<{
-    accountId: string;
-    video: StudioVideo;
-  }>();
-  const remoteVideo =
-    remoteDetail && remoteDetail.accountId === accountId
-      ? remoteDetail.video
-      : undefined;
-  const [detailStatus, setDetailStatus] = useState<
-    "idle" | "loading" | "error"
-  >("idle");
-  const [detailAvailability, setDetailAvailability] = useState<
-    ViralVideoItem["availability"]
-  >(review ? "available" : "unavailable");
-  const [detailFavorite, setDetailFavorite] = useState<boolean>();
-  // 查看详情免费（2026-10-13 拍板）：进入详情读一次服务端权威数据（含互动统计），
-  // 不再展示计费回执；失败时只透传原因。
-  const [detailError, setDetailError] = useState<string>();
-  const detailAccountRef = useRef(accountId);
-  const detailRequestRef = useRef(0);
-  detailAccountRef.current = accountId;
   const detailParams = useMemo(viralDetailParams, []);
   const targetPlatform = selectedVideo?.platformKey ?? detailParams?.platform;
   const targetVideoId = selectedVideo?.nativeId ?? detailParams?.videoId;
-  const video = remoteVideo ?? selectedVideo;
-  const { importState, start } = useViralImport(video?.id, accountId);
-  const latestCopy = useCopyExtractionTask(
-    accountId,
-    !review && targetPlatform && targetVideoId
-      ? { platform: targetPlatform, videoId: targetVideoId }
-      : undefined,
+  const target = useMemo(
+    () =>
+      !review && targetPlatform && targetVideoId
+        ? { accountId, platform: targetPlatform, videoId: targetVideoId }
+        : undefined,
+    [review, accountId, targetPlatform, targetVideoId],
   );
+  const [detail, setDetail] = useState<{
+    target: NonNullable<typeof target>;
+    video?: StudioVideo;
+    error?: string;
+  }>();
+  const result = detail?.target === target ? detail : undefined;
+  const remoteVideo = result?.video;
+  const video = remoteVideo ?? selectedVideo;
+  const detailError = result?.error;
+  const detailStatus =
+    detailError !== undefined
+      ? "error"
+      : target && !result
+        ? "loading"
+        : "idle";
+  // 缓存只提供预览，需等当前账号的详情确认后才可导入。
+  const detailAvailability = review
+    ? "available"
+    : remoteVideo
+      ? (remoteVideo.availability ?? "available")
+      : "unavailable";
+  const { importState, start } = useViralImport(video?.id, accountId);
+  const latestCopy = useCopyExtractionTask(accountId, target);
   const copyPrice = useCopyQuote(
     accountId,
     "asr",
@@ -3123,29 +2884,14 @@ export function ViralDetailPage() {
       : undefined,
   );
 
-  useEffect(() => {
-    setRemoteDetail(undefined);
-    setDetailFavorite(undefined);
-    setDetailAvailability(review ? "available" : "unavailable");
-    setDetailError(undefined);
-    if (review || !targetPlatform || !targetVideoId) {
-      setDetailStatus("idle");
-      return;
-    }
-    const requestAccountId = accountId;
-    const requestId = ++detailRequestRef.current;
-    const isCurrent = () =>
-      detailAccountRef.current === requestAccountId &&
-      detailRequestRef.current === requestId;
-    setDetailStatus("loading");
-    void openViralVideoDetail(targetPlatform, targetVideoId)
+  useLayoutEffect(() => {
+    if (!target) return;
+    let current = true;
+    void openViralVideoDetail(target.platform, target.videoId)
       .then(({ item }) => {
-        if (!isCurrent()) return;
+        if (!current) return;
         const restored = studioVideoFromViral(item);
-        setDetailAvailability(item.availability ?? "available");
-        setDetailFavorite(Boolean(item.isFavorite));
-        setRemoteDetail({ accountId: requestAccountId, video: restored });
-        setDetailStatus("idle");
+        setDetail({ target, video: restored });
         updateData((current) => ({
           ...current,
           videos: [
@@ -3157,17 +2903,17 @@ export function ViralDetailPage() {
         }));
       })
       .catch((cause) => {
-        if (!isCurrent()) return;
-        setDetailStatus("error");
-        setDetailAvailability("unavailable");
-        setDetailError(
-          cause instanceof Error ? cause.message : "查看详情失败，请重试。",
-        );
+        if (current)
+          setDetail({
+            target,
+            error:
+              cause instanceof Error ? cause.message : "查看详情失败，请重试。",
+          });
       });
     return () => {
-      if (detailRequestRef.current === requestId) detailRequestRef.current += 1;
+      current = false;
     };
-  }, [targetPlatform, targetVideoId, review, updateData, accountId]);
+  }, [target, updateData]);
 
   useEffect(() => {
     if (video) persistViralDetailUrl(video);
@@ -3350,8 +3096,14 @@ export function ViralDetailPage() {
             <h1 title={title}>{title}</h1>
             <ViralFavoriteButton
               video={video}
-              savedFromServer={review ? undefined : detailFavorite}
-              onSavedChange={setDetailFavorite}
+              savedFromServer={remoteVideo && Boolean(remoteVideo.isFavorite)}
+              onSavedChange={(isFavorite) =>
+                setDetail((current) =>
+                  current?.video && current.target === target
+                    ? { ...current, video: { ...current.video, isFavorite } }
+                    : current,
+                )
+              }
             />
           </div>
           <div className="content-detail-author">

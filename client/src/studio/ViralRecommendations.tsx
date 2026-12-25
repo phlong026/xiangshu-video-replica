@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ViralCard } from "./ContentPages";
+import { useFavoriteButton, ViralCard } from "./ContentPages";
 import { useStudio } from "./context";
 import { loadViralVideos } from "./live";
 import type { StudioVideo, StudioViralTiming } from "./types";
@@ -63,6 +63,7 @@ export function ViralRecommendations() {
 
 function HomepageRecommendations() {
   const { data, navigate, review } = useStudio();
+  const favoriteButton = useFavoriteButton();
   const [homepage, setHomepage] = useState<HomepageResult>();
   const [loading, setLoading] = useState(!review);
   const [now, setNow] = useState(Date.now);
@@ -192,12 +193,18 @@ function HomepageRecommendations() {
               active={false}
               onActivate={() => {}}
               detailReturnTo="workbench"
-              savedFromServer={
-                review ? undefined : (favorites[video.id] ?? video.isFavorite)
-              }
-              onFavoriteChange={(saved) =>
-                setFavorites((current) => ({ ...current, [video.id]: saved }))
-              }
+              favorite={favoriteButton({
+                compact: true,
+                video,
+                savedFromServer: review
+                  ? undefined
+                  : (favorites[video.id] ?? video.isFavorite),
+                onSavedChange: (saved) =>
+                  setFavorites((current) => ({
+                    ...current,
+                    [video.id]: saved,
+                  })),
+              })}
             />
           ))}
         </div>

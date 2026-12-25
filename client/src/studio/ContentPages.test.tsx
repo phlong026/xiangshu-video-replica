@@ -3894,6 +3894,35 @@ describe("V1.4 内容与运营页面", () => {
     expect(value.notify).toHaveBeenCalledWith("收藏失败，已恢复原状态");
   });
 
+  it("我的收藏移除卡片后请求失败仍由列表恢复，其他视频的选择不被回滚", async () => {
+    const value = studio({ review: false });
+    listViralFavorites.mockResolvedValueOnce({
+      items: [viralItem(1), viralItem(2)],
+      hasMore: false,
+      total: 2,
+    });
+    let reject!: (reason: Error) => void;
+    removeViralFavorite.mockReturnValueOnce(
+      new Promise((_, onError) => {
+        reject = onError;
+      }),
+    );
+    render(<StatefulViralPage value={value} />);
+    fireEvent.click(screen.getByRole("tab", { name: "我的收藏" }));
+    const first = await screen.findByLabelText("收藏 乡墅参考 1");
+    fireEvent.click(first);
+    expect(first).not.toBeInTheDocument();
+    await act(async () => screen.getByLabelText("收藏 乡墅参考 2").click());
+    await act(async () => reject(new Error("移除失败")));
+    expect(screen.getByLabelText("收藏 乡墅参考 1")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.queryByLabelText("收藏 乡墅参考 2")).toBeNull();
+    expect(value.notify).toHaveBeenCalledWith("收藏失败，已恢复原状态");
+    expect(removeViralFavorite).toHaveBeenCalledTimes(2);
+  });
+
   it("取消收藏失败时恢复收藏状态且请求未完成期间不重复提交", async () => {
     let rejectRemoval!: (reason: Error) => void;
     removeViralFavorite.mockReturnValueOnce(
