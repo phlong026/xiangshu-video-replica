@@ -619,3 +619,91 @@ def test_paid_regeneration_batch_limit_and_single_task_precision(paid_dsn: str) 
             92,
             8,
         )
+
+
+@pytest.mark.parametrize(
+    ("status", "archive", "replaced", "expected", "terminal", "action"),
+    [
+        ("PENDING", "PENDING", False, "QUEUED", 0, None),
+        ("SUBMITTING", "PENDING", False, "RUNNING", 0, None),
+        ("QUEUED", "PENDING", False, "RUNNING", 0, None),
+        ("RUNNING", "PENDING", False, "RUNNING", 0, None),
+        ("ARCHIVING", "ARCHIVING", False, "RUNNING", 0, None),
+        ("SUBMISSION_UNCERTAIN", "PENDING", False, "NEEDS_ATTENTION", 0, "RECONCILE"),
+        ("SUBMISSION_UNCERTAIN", "PENDING", True, "QUEUED", 0, None),
+        ("SUCCEEDED", "ARCHIVE_FAILED", False, "NEEDS_ATTENTION", 0, "RETRY"),
+        ("SUCCEEDED", "DIRECT", False, "SUCCEEDED", 2, "REGENERATE"),
+        ("SUCCEEDED", "ARCHIVED", False, "SUCCEEDED", 2, "REGENERATE"),
+        ("FAILED", "PENDING", False, "COMPLETED_WITH_FAILURES", 2, "REGENERATE"),
+        ("CANCELLED", "PENDING", False, "CANCELLED", 2, None),
+    ],
+)
+def test_task_lifecycle_agrees_across_storage_and_customer_views(
+    paid_dsn: str,
+    status: str,
+    archive: str,
+    replaced: bool,
+    expected: str,
+    terminal: int,
+    action: str | None,
+) -> None:
+    with psycopg.connect(paid_dsn, connect_timeout=5) as raw:
+        seed_paid_source(raw, "batch", project_id=None)
+        conn = BusinessConnection.postgres(raw)
+        raw.execute(
+            """UPDATE generation_tasks SET status=%s, archive_status=%s,
+               provider_result_url=CASE WHEN %s THEN 'fake://private' END,
+               quality_issue_codes='["AUDIO_QUALITY_FAILED"]'""",
+            (status, archive, archive == "ARCHIVE_FAILED"),
+        )
+        if replaced:
+            raw.execute(
+                "UPDATE generation_tasks SET superseded_by_task_id='batch-2' WHERE id='batch-1'"
+            )
+            raw.execute("UPDATE generation_tasks SET status='PENDING' WHERE id='batch-2'")
+        generation.refresh_batch_status(conn, batch_id="batch")
+        assert tuple(raw.execute("SELECT status FROM generation_batches").fetchone()) == (expected,)
+        detail = generation.get_generation_batch(conn, batch_id="batch", actor=OWNER)
+        [listed] = generation.list_generation_batches(conn, actor=OWNER).items
+        assert detail.status == listed.status == expected
+        assert detail.progress == listed.progress
+        assert detail.progress.terminal_count == terminal
+        assert detail.progress.counts["needs_attention"] == (
+            2 if expected == "NEEDS_ATTENTION" else 0
+        )
+        assert detail.progress.historical_counts["audio_quality_failed"] == 2
+        assert detail.progress.historical_counts["superseded"] == int(replaced)
+        assert [task.id for task in listed.tasks] == ["batch-1", "batch-2"]
+        task = generation.get_task_result(conn, "batch-1")
+        assert task == detail.tasks[0]
+        assert task.available_actions == ([action] if action else [])
+        assert listed.tasks[0].model_dump() == task.model_dump(exclude={"prompt_snapshot"})
+        assert "fake://private" not in detail.model_dump_json()
+        other = CurrentUser("paid-other", "paid-other", "其他客户", "customer")
+        assert not generation.list_generation_batches(conn, actor=other).items
+        with pytest.raises(HTTPException) as denial:
+            generation.get_generation_batch(conn, batch_id="batch", actor=other)
+        assert denial.value.status_code == 404
+        assert tuple(
+            raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone()
+        ) == (
+            100,
+            0,
+        )
+        assert tuple(raw.execute("SELECT count(*) FROM wallet_transactions").fetchone()) == (0,)
+
+
+@pytest.mark.parametrize("column", ["prompt_snapshot_json", "quality_issue_codes"])
+def test_refresh_does_not_publish_progress_with_invalid_task_json(
+    paid_dsn: str, column: str
+) -> None:
+    with psycopg.connect(paid_dsn, connect_timeout=5) as raw:
+        seed_paid_source(raw, "bad")
+        raw.execute(
+            psycopg.sql.SQL("UPDATE generation_tasks SET {}='{{'").format(
+                psycopg.sql.Identifier(column)
+            )
+        )
+        with pytest.raises(json.JSONDecodeError):
+            generation.refresh_batch_status(BusinessConnection.postgres(raw), batch_id="bad")
+        assert tuple(raw.execute("SELECT status FROM generation_batches").fetchone()) == ("FAILED",)

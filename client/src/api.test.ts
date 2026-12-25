@@ -22,6 +22,7 @@ import {
   CUSTOMER_SESSION_EXPIRED_EVENT,
   CUSTOMER_SESSION_REPLACED_EVENT,
   CUSTOMER_SESSION_REVOKED_EVENT,
+  cancelGenerationBatch,
   cancelOralTask,
   cancelSourceFrameTask,
   chooseProjectMainCharacterVersion,
@@ -3023,6 +3024,115 @@ describe("generation workflow API", () => {
     setInternalAccessToken(null);
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("工作台基准：连续读取批次列表和详情、重试任务、取消排队批次", async () => {
+    const token = `web-session:${crypto.randomUUID()}`;
+    setCustomerSessionToken(token);
+    const batch = { id: "batch/1 ?", status: "QUEUED" };
+    const page = { items: [batch], total: 2, next_cursor: "next/+" };
+    const task = { id: "task/1 ?", status: "PENDING" };
+    const detail = { ...batch, tasks: [task] };
+    const retry = { idempotency_key: "retry-key", retry_reason: "重新归档" };
+    const fetchMock = vi.fn(async (url: string, _init: RequestInit) => {
+      if (url.includes("?")) return Response.json(page);
+      if (url.endsWith("/retry")) return Response.json(task);
+      if (url.endsWith("/cancel"))
+        return Response.json({ id: "batch/2", status: "CANCELLED" });
+      return Response.json(detail);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    let result: unknown;
+    await measureStudio(
+      "generation-api",
+      async () => {
+        const start = fetchMock.mock.calls.length;
+        result = [
+          await listGenerationBatches({
+            projectId: "project/1",
+            createdByUserId: "user 1",
+            status: "QUEUED",
+            needsAttention: false,
+            limit: 10,
+            cursor: "a+/=",
+          }),
+          await getGenerationBatch(batch.id),
+          await retryGenerationTask(task.id, retry),
+          await cancelGenerationBatch("batch/2"),
+        ];
+        expect(fetchMock.mock.calls.length - start).toBe(4);
+      },
+      () => ({ requests: fetchMock.mock.calls.length }),
+    );
+    expect(result).toEqual([page, detail, task, undefined]);
+    const base = "http://127.0.0.1:8000/api";
+    const calls = fetchMock.mock.calls.slice(-4);
+    expect(
+      calls.map(([url, init]) => [
+        url,
+        init.method ?? "GET",
+        init.body && JSON.parse(String(init.body)),
+      ]),
+    ).toEqual([
+      [
+        `${base}/generation-batches?project_id=project%2F1&created_by_user_id=user+1&status=QUEUED&needs_attention=false&limit=10&cursor=a%2B%2F%3D`,
+        "GET",
+        undefined,
+      ],
+      [`${base}/generation-batches/batch%2F1%20%3F`, "GET", undefined],
+      [`${base}/generation-tasks/task%2F1%20%3F/retry`, "POST", retry],
+      [`${base}/generation-batches/batch%2F2/cancel`, "POST", undefined],
+    ]);
+    for (const [, init] of calls) {
+      const headers = new Headers(init.headers);
+      expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
+      expect(headers.get("X-Customer-Web")).toBe("1");
+      expect(headers.has("X-Dev-User-Id")).toBe(false);
+      expect(headers.get("Content-Type")).toBe(
+        init.body ? "application/json" : null,
+      );
+    }
+  });
+
+  it("重试冲突和取消越权保留服务端错误码，每次操作只发送一次请求", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { detail: { code: "TASK_SUPERSEDED" } },
+          { status: 409, headers: { "X-Request-Id": "req-1" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            detail: {
+              code: "BATCH_CANCEL_FORBIDDEN",
+              message: "只能取消自己提交的任务。",
+            },
+          },
+          { status: 403 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      retryGenerationTask("task", {
+        idempotency_key: "retry-key",
+        retry_reason: "重新归档",
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "TASK_SUPERSEDED",
+      message:
+        "上游内容已变化，请重新确认后再试（错误代码：TASK_SUPERSEDED）；问题编号：req-1",
+    });
+    await expect(cancelGenerationBatch("batch")).rejects.toMatchObject({
+      status: 403,
+      code: "BATCH_CANCEL_FORBIDDEN",
+      message: "取消任务失败：只能取消自己提交的任务。（403）",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("archives an existing direct result and starts an HTTP download without reading MP4 bytes", async () => {

@@ -56,12 +56,12 @@ from app.generation import (
     GenerationTaskRetryRequest,
     H3QueryResult,
     MetasoH3Provider,
-    ReconcileReservation,
+    ReconcileGenerationTaskRequest,
     acquire_generation_continuation_lease,
     acquire_generation_task_lease,
+    enqueue_generation_reconcile_operation,
     mark_expired_active_leases_needing_attention,
     mark_task_submission_uncertain,
-    reconcile_submission_uncertain_task,
     reschedule_generation_poll,
     retry_generation_task,
 )
@@ -836,58 +836,85 @@ def test_archive_retry_cannot_reopen_concurrently_completed_result(
 # ---------------------------------------------------------------------------
 
 
-class _ReconcileSucceededProvider(MetasoH3Provider):
+class _ReconcileProvider(MetasoH3Provider):
+    def __init__(self, dsn: str, *, status: str, reserved_credits: int = 1) -> None:
+        super().__init__(api_key="test-key")
+        self.dsn = dsn
+        self.status = status
+        self.reserved_credits = reserved_credits
+        self.queries: list[str] = []
+
+    def submit_image_to_video(self, request: dict[str, Any]) -> str:
+        raise AssertionError("reconciliation must never submit a paid task")
+
+    def download_result(self, url: str) -> bytes:
+        raise AssertionError("direct reconciliation must not download the result")
+
     def _query_task(self, provider_task_id: str) -> dict[str, Any]:
+        self.queries.append(provider_task_id)
+        # A separate connection must see the committed claim before vendor I/O.
+        with psycopg.connect(self.dsn) as pg:
+            assert pg.execute(
+                "SELECT op.result_status, op.locked_by, op.attempt, t.status, w.reserved_credits "
+                "FROM generation_task_operations op "
+                "JOIN generation_tasks t ON t.id = op.task_id "
+                "JOIN generation_batches b ON b.id = t.batch_id "
+                "JOIN wallets w ON w.user_id = b.created_by_user_id "
+                "WHERE t.provider_task_id = %s AND op.result_status = 'PENDING'",
+                (provider_task_id,),
+            ).fetchone() == (
+                "PENDING",
+                "reconcile-worker",
+                1,
+                "SUBMISSION_UNCERTAIN",
+                self.reserved_credits,
+            )
+        if self.status == "cancelled":
+            return {"id": provider_task_id, "status": "cancelled"}
         return {
             "id": provider_task_id,
             "status": "succeeded",
             "content": {"url": "https://example.com/results/ok.mp4"},
         }
 
-    def download_result(self, url: str) -> bytes:
-        return b"reconciled-mp4-bytes"
 
-
-class _ReconcileCancelledProvider(MetasoH3Provider):
-    def _query_task(self, provider_task_id: str) -> dict[str, Any]:
-        return {"id": provider_task_id, "status": "cancelled"}
-
-
-def _reconcile(fair_state: str, task_id: str, provider: MetasoH3Provider) -> object:
-    """Reconcile the way the API route does: create the RECONCILE operation
-    row, then hand its reservation to the business function (M5 review P1-5
-    — the reservation marks the reconciliation path, which must NOT release
-    the concurrency slot of the user's replacement task)."""
-    operation_id = f"op-{uuid4()}"
-    with psycopg.connect(fair_state, autocommit=True) as pg:
-        pg.execute(
-            "INSERT INTO generation_task_operations ("
-            " id, task_id, actor_user_id, action, idempotency_key, "
-            " request_hash, result_task_id, result_status"
-            ") VALUES (%s, %s, 'proj-owner', 'RECONCILE', %s, %s, %s, 'PENDING')",
-            (operation_id, task_id, f"ik-{operation_id}", f"rh-{operation_id}", task_id),
-        )
+def _reconcile(fair_state: str, task_id: str, provider: _ReconcileProvider) -> object:
+    """Enqueue as the API does, then let the PG worker claim and complete the operation."""
     with pg_transaction() as raw:
-        conn = BusinessConnection.postgres(raw)
-        return reconcile_submission_uncertain_task(
-            conn,
+        operation = enqueue_generation_reconcile_operation(
+            BusinessConnection.postgres(raw),
             task_id=task_id,
             batch_id="batch-u1",
             project_id="proj-1",
-            created_by_user_id="u1",
-            storage_factory=lambda: FakeStorageAdapter(provider="cos", bucket="generation-results"),
-            provider=provider,
-            reconcile_reservation=ReconcileReservation(
-                id=operation_id,
-                actor=CurrentUser(
-                    id="proj-owner",
-                    username="proj_owner",
-                    display_name="Project Owner",
-                    role="employee",
-                ),
-                idempotency_key=f"ik-{operation_id}",
-            ),
+            actor=CurrentUser("proj-owner", "proj_owner", "Project Owner", "employee"),
+            request=ReconcileGenerationTaskRequest(idempotency_key=f"ik-{uuid4()}"),
+            commit=False,
         )
+    assert operation["result_status"] == "PENDING"
+    assert provider.queries == []
+    assert (
+        run_pg_worker_once(
+            worker_id="reconcile-worker",
+            storage=FakeStorageAdapter(provider="cos", bucket="generation-results"),
+            generation_provider=provider,
+            max_tasks=1,
+        )
+        == 1
+    )
+    with psycopg.connect(fair_state) as pg:
+        row = pg.execute(
+            "SELECT op.result_status, op.locked_by, op.locked_until, op.attempt, "
+            "op.response_snapshot_json, t.provider_task_id, t.status "
+            "FROM generation_task_operations op JOIN generation_tasks t ON t.id = op.task_id "
+            "WHERE op.id = %s",
+            (operation["id"],),
+        ).fetchone()
+    assert row is not None
+    assert row[:4] == ("COMPLETED", None, None, 1)
+    assert provider.queries == [row[5]]
+    result = json.loads(row[4])
+    assert result["status"] == row[6]
+    return result
 
 
 def test_reconcile_success_settles_exactly_once(
@@ -911,7 +938,7 @@ def test_reconcile_success_settles_exactly_once(
         pg.execute("UPDATE generation_tasks SET provider_task_id = 'pt-1' WHERE id = 'task-u1-0'")
     _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
 
-    result = _reconcile(fair_state, "task-u1-0", _ReconcileSucceededProvider(api_key="test-key"))
+    result = _reconcile(fair_state, "task-u1-0", _ReconcileProvider(fair_state, status="succeeded"))
     assert result is not None
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
@@ -937,7 +964,11 @@ def test_reconcile_success_settles_exactly_once(
             "error_code = 'SUBMISSION_UNCERTAIN', result_asset_id = NULL "
             "WHERE id = 'task-u1-0'"
         )
-    _reconcile(fair_state, "task-u1-0", _ReconcileSucceededProvider(api_key="test-key"))
+    _reconcile(
+        fair_state,
+        "task-u1-0",
+        _ReconcileProvider(fair_state, status="succeeded", reserved_credits=0),
+    )
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
 
 
@@ -955,7 +986,7 @@ def test_reconcile_cancelled_releases_exactly_once(fair_state: str) -> None:
         pg.execute("UPDATE generation_tasks SET provider_task_id = 'pt-1' WHERE id = 'task-u1-0'")
     _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
 
-    result = _reconcile(fair_state, "task-u1-0", _ReconcileCancelledProvider(api_key="test-key"))
+    result = _reconcile(fair_state, "task-u1-0", _ReconcileProvider(fair_state, status="cancelled"))
     assert result is not None
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
@@ -981,11 +1012,15 @@ def test_reconcile_refuses_without_provider_task_id(fair_state: str) -> None:
     )
     _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
 
+    provider = _ReconcileProvider(fair_state, status="cancelled")
     with pytest.raises(HTTPException) as exc_info:
-        _reconcile(fair_state, "task-u1-0", _ReconcileCancelledProvider(api_key="test-key"))
+        _reconcile(fair_state, "task-u1-0", provider)
     assert exc_info.value.status_code == 409
     detail = cast(dict[str, object], exc_info.value.detail)
     assert detail["code"] == "SUBMISSION_REQUIRES_MANUAL_CONFIRMATION"
+    assert provider.queries == []
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute("SELECT count(*) FROM generation_task_operations").fetchone() == (0,)
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
@@ -1051,11 +1086,19 @@ def test_uncertain_then_reconcile_failed_keeps_slot_free(fair_state: str) -> Non
         )
     assert _cursor_count(fair_state, "u1") == 0
     _seed_reserved(fair_state, task_id=str(lease["id"]), available_credits=999, reserved_credits=1)
+    # The worker claims runnable generation tasks before reconciliation.
+    with psycopg.connect(fair_state, autocommit=True) as pg:
+        pg.execute(
+            "UPDATE generation_tasks SET next_poll_at = now() + interval '1 day' "
+            "WHERE id = 'task-u1-1'"
+        )
     result = _reconcile(
-        fair_state, str(lease["id"]), _ReconcileCancelledProvider(api_key="test-key")
+        fair_state, str(lease["id"]), _ReconcileProvider(fair_state, status="cancelled")
     )
     assert result is not None
     assert _cursor_count(fair_state, "u1") == 0
+    with psycopg.connect(fair_state, autocommit=True) as pg:
+        pg.execute("UPDATE generation_tasks SET next_poll_at = NULL WHERE id = 'task-u1-1'")
     lease2 = _acquire(fair_state, "w2")
     assert lease2 is not None
     assert str(lease2["id"]) == "task-u1-1"
@@ -1103,7 +1146,7 @@ def test_reconcile_does_not_release_replacement_slot(
         reserved_credits=1,
     )
     result = _reconcile(
-        fair_state, str(lease_x["id"]), _ReconcileSucceededProvider(api_key="test-key")
+        fair_state, str(lease_x["id"]), _ReconcileProvider(fair_state, status="succeeded")
     )
     assert result is not None
     assert _cursor_count(fair_state, "u1") == 1  # Y's slot untouched
