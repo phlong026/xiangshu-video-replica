@@ -109,8 +109,13 @@ def test_local_integrate_gates_and_rollback(tmp_path: Path, gate: str) -> None:
         message = git("log", "main", "-1", "--format=%B")
         if gate == "full":
             assert "Local gate: check:full PASS" in message
-            # 证据行要指向门禁实际写日志的那一处，而不是工作区里更旧的那份。
-            assert f"Evidence: {evidence_dir / 'full-gate-9.log'}" in message
+            # Git Bash 会混用路径分隔符，仍须精确指向本轮唯一的日志。
+            evidence = [
+                Path(line.removeprefix("Evidence: "))
+                for line in message.splitlines()
+                if line.startswith("Evidence: ")
+            ]
+            assert evidence == [evidence_dir / "full-gate-9.log"]
         else:
             assert "NOT rerun" in message
             assert "check:full PASS" not in message
