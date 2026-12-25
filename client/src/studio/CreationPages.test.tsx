@@ -7,9 +7,10 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode, useState } from "react";
+import { Profiler, StrictMode, useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReplicaPipelineListPage } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import { sampleFactsShot } from "../test/shotFacts";
 import { ViralDetailPage } from "./ContentPages";
 import { studioVideoFromViral } from "./live";
@@ -1651,6 +1652,89 @@ describe("V1.4 创作页面", () => {
     fireEvent.click(screen.getByRole("button", { name: "更换人物" }));
 
     expect(value.openPicker).toHaveBeenCalledWith("person");
+  });
+
+  it("阶段三草稿：改写中手改保留正文，候选可应用且随草稿切换", async () => {
+    const value = studio({ review: false });
+    value.data.projects = [projectWithReferenceVideo];
+    const task = {
+      id: "rewrite-1",
+      project_id: "project-1",
+      identity_id: "person-1",
+      source_asset_id: "source-1",
+      source_text: "原始文案",
+      ip_profile_snapshot: {
+        display_name: "张工",
+        role: "乡墅设计师",
+        service_scope: "乡墅设计",
+        target_audience: "自建房家庭",
+        expression_style: "专业通俗",
+      },
+      status: "PENDING",
+      result: null,
+    };
+    replicaApi.rewriteProjectScript.mockResolvedValue(task);
+    let renders = 0;
+    function DraftPage() {
+      const [draft, setDraft] = useState(value.state.draft);
+      useStudio.mockReturnValue({
+        ...value,
+        state: { ...value.state, draft },
+        patchDraft: (patch) =>
+          setDraft((current) => patchStudioDraft(current, patch)),
+      });
+      return <CopyPage />;
+    }
+    render(
+      <Profiler
+        id="copy"
+        onRender={() => {
+          renders++;
+        }}
+      >
+        <DraftPage />
+      </Profiler>,
+    );
+    const editor = screen.getByLabelText("二创文案");
+    const generate = screen.getByRole("button", { name: "生成二创文案" });
+    const makeCandidate = async (index: number) => {
+      let finish!: () => void;
+      replicaApi.waitForScriptRewriteTask.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              ...task,
+              status: "SUCCEEDED",
+              result: { rewritten_text: `候选稿${index}` },
+            });
+        }),
+      );
+      await act(async () => fireEvent.click(generate));
+      expect(generate).toBeDisabled();
+      fireEvent.change(editor, { target: { value: `手改稿${index}` } });
+      await act(async () => finish());
+      expect(editor).toHaveValue(`手改稿${index}`);
+      expect(screen.getByText(`候选稿${index}`)).toBeVisible();
+      expect(useStudio().state.draft.pendingRewrite).toBeUndefined();
+    };
+    await measureStudio(
+      "copy-candidate",
+      async (index) => {
+        await makeCandidate(index);
+        fireEvent.click(screen.getByRole("button", { name: "应用候选稿" }));
+        expect(editor).toHaveValue(`候选稿${index}`);
+        expect(useStudio().state.draft.rewriteCandidate).toBeUndefined();
+      },
+      () => ({
+        renders,
+        requests: replicaApi.rewriteProjectScript.mock.calls.length,
+      }),
+    );
+    await makeCandidate(100);
+    act(() => useStudio().patchDraft({ ipId: "person-2" }));
+    expect(screen.queryByText("候选稿100")).toBeNull();
+    act(() => useStudio().patchDraft({ ipId: "person-1" }));
+    expect(screen.queryByText("候选稿100")).toBeNull();
   });
 
   it("按当前项目、来源原文和人物IP发起异步二创", async () => {

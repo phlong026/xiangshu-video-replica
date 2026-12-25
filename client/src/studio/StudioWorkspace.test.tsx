@@ -11,6 +11,7 @@ import { Profiler, StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationPriceQuote, ViralVideoItem } from "../api";
 import { measureStudio } from "../test/measureStudio";
+import { updateCopyExtractionProgress } from "./copyExtractionProgress";
 import { createReviewData, createReviewState, reviewUser } from "./fixtures";
 import {
   constrainReferenceVideoPrompt,
@@ -3098,6 +3099,56 @@ describe("V1.4 workspace integration", () => {
     // 爆款数据功能已下线（2026-11-16 定价决策）：
     // 「首页爆款提取使用刚导入的项目素材」「工作台导入受理失败」「工作台爆款提取」
     // 三个流程测试随功能下线删除（恢复功能时 revert 本段上方历史可找回）。
+
+    it("阶段三提取：跨页保留进度，单次提交并回填原文", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let finish!: (result: { text: string }) => void;
+      live.extractScriptFromUpload.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const state = createState("workbench");
+      state.draft.projectId = "project-1";
+      state.draft.sourceAssetId = "asset-1";
+      let renders = 0;
+      render(
+        <Profiler
+          id="extraction"
+          onRender={() => {
+            renders++;
+          }}
+        >
+          <StudioWorkspace currentUser={reviewUser} initialState={state} />
+        </Profiler>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "提取文案" }));
+      expect(await screen.findByText("正在提交转写任务…")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "工作台" }));
+      expect(screen.queryByText("正在提交转写任务…")).toBeNull();
+      act(() => updateCopyExtractionProgress("转写任务排队中…"));
+      fireEvent.click(screen.getByRole("button", { name: "文案工坊" }));
+      expect(screen.getByText("转写任务排队中…")).toBeInTheDocument();
+      await measureStudio(
+        "extraction",
+        (i) => {
+          const detail = i % 2 ? "转写任务排队中…" : "正在转写音频为文案…";
+          act(() => updateCopyExtractionProgress(detail));
+          expect(screen.getByText(detail)).toBeInTheDocument();
+        },
+        () => ({
+          renders,
+          submissions: live.extractScriptFromUpload.mock.calls.length,
+          writes: live.persistCloudDraft.mock.calls.length,
+        }),
+      );
+      await act(async () => finish({ text: "跨页转写原文" }));
+      expect(screen.queryByText(/已等待/)).toBeNull();
+      expect(screen.getByLabelText("来源原文")).toHaveValue("跨页转写原文");
+      expect(live.extractScriptFromUpload).toHaveBeenCalledTimes(1);
+      expect(live.persistCloudDraft).toHaveBeenCalledTimes(1);
+    });
 
     it("提取文案后往返视频复刻不会被空项目版本覆盖", async () => {
       live.loadStudioData.mockResolvedValue({

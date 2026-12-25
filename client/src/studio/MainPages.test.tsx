@@ -9,6 +9,7 @@ import {
 import { StrictMode, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import { saveReplicaPreference } from "./AdaptiveReplicaSetup";
 import { createState, patchStudioDraft } from "./state";
 import type {
@@ -2824,6 +2825,69 @@ describe("V1.4 工作台上传与创作入口", () => {
       returnTo: "workbench",
     });
     expect(value.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("阶段三导入：解析到复刻每次只交接一次，换来源后的迟到结果和无权限结果不写草稿", async () => {
+    const value = workbench();
+    useStudio.mockReturnValue(value);
+    resolveViralLink.mockResolvedValue({
+      item: { platform: "douyin", videoId: "source", title: "参考" },
+      importIdempotencyKey: "resolved-key",
+    });
+    const ready = {
+      status: "SUCCEEDED" as const,
+      projectId: "project",
+      sourceAssetId: "asset",
+      canAnalyze: true,
+    };
+    createViralImportTask.mockResolvedValue(ready);
+    render(<WorkbenchPage />);
+    const input = screen.getByLabelText("视频链接");
+    const button = screen.getByRole("button", { name: "开始复刻" });
+    const change = (id: string) =>
+      fireEvent.change(input, {
+        target: { value: `https://v.douyin.com/${id}/` },
+      });
+    change("first");
+    const click = async () => {
+      await act(async () => {
+        fireEvent.click(button);
+      });
+    };
+    const counts = () => ({
+      resolutions: resolveViralLink.mock.calls.length,
+      imports: createViralImportTask.mock.calls.length,
+      writes: vi.mocked(value.patchDraft).mock.calls.length,
+      navigations: vi.mocked(value.navigate).mock.calls.length,
+    });
+    await measureStudio("viral-handoff", click, counts);
+    const completed = counts().resolutions;
+    expect(completed).toBeGreaterThan(0);
+    expect(counts()).toEqual({
+      resolutions: completed,
+      imports: completed,
+      writes: completed,
+      navigations: completed,
+    });
+    expect(value.state.draft.sourceAssetId).toBe("asset");
+    const late = deferred<typeof ready>();
+    createViralImportTask.mockReturnValueOnce(late.promise);
+    await click();
+    expect(button).toBeDisabled();
+    change("second");
+    await act(async () => late.resolve(ready));
+    createViralImportTask.mockResolvedValueOnce({
+      ...ready,
+      canAnalyze: false,
+    });
+    await click();
+    expect(value.notify).toHaveBeenCalledWith("该来源暂不支持视频复刻");
+    expect(counts()).toEqual({
+      resolutions: completed + 2,
+      imports: completed + 2,
+      writes: completed,
+      navigations: completed,
+    });
   });
 
   it("链接输入切换后忽略上一请求的迟到响应", async () => {

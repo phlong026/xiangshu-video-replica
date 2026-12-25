@@ -14,6 +14,7 @@ import type {
   ViralDetailViewResponse,
   ViralVideoItem,
 } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import type {
   StudioContextValue,
   StudioData,
@@ -3283,6 +3284,121 @@ describe("V1.4 内容与运营页面", () => {
         cursor: "cursor-2",
       }),
     );
+  });
+
+  it("阶段三榜单切换范围后追加一页，每次只请求当前范围的两页", async () => {
+    const base = studio({ review: false });
+    const first = {
+      items: Array.from({ length: 12 }, (_, index) => viralItem(index + 1)),
+      hasMore: true,
+      nextCursor: "cursor-2",
+      total: 13,
+    };
+    const page = (cursor?: string) =>
+      cursor === first.nextCursor
+        ? {
+            items: [viralItem(13)],
+            hasMore: false,
+            nextCursor: null,
+            total: 13,
+          }
+        : first;
+    listViralVideos.mockImplementation(async (_, __, options) =>
+      page(options.cursor),
+    );
+    listViralFavorites.mockImplementation(async (options) =>
+      page(options.cursor),
+    );
+    let renders = 0;
+    const view = render(
+      <Profiler
+        id="viral"
+        onRender={() => {
+          renders++;
+        }}
+      >
+        <StatefulViralPage
+          value={{ ...base, data: { ...base.data, videos: [] } }}
+        />
+      </Profiler>,
+    );
+    await act(async () => {});
+    const all = screen.getByRole("tab", { name: "全部爆款" });
+    const saved = screen.getByRole("tab", { name: "我的收藏" });
+    const counts = () => ({
+      renders,
+      videos: listViralVideos.mock.calls.length,
+      favorites: listViralFavorites.mock.calls.length,
+    });
+    await measureStudio(
+      "viral-list",
+      async () => {
+        const favorites = all.getAttribute("aria-selected") === "true";
+        const before = counts();
+        await act(async () => (favorites ? saved : all).click());
+        const more = view.container.querySelector<HTMLButtonElement>(
+          ".viral-reveal-sentinel",
+        );
+        expect(more).toHaveTextContent("加载更多视频");
+        await act(async () => more?.click());
+        expect(view.container.querySelectorAll(".viral-card")).toHaveLength(13);
+        expect(screen.getByText("乡墅参考 13")).toBeInTheDocument();
+        expect(more).not.toBeInTheDocument();
+        expect(counts().favorites - before.favorites).toBe(favorites ? 2 : 0);
+        expect(counts().videos - before.videos).toBe(favorites ? 0 : 2);
+      },
+      counts,
+    );
+  });
+
+  it("搜索切到收藏再回搜索时丢弃旧深页，只追加新游标对应的结果", async () => {
+    const base = studio({ review: false });
+    const first = {
+      items: [viralItem(1)],
+      hasMore: true,
+      nextCursor: "old",
+      total: 2,
+    };
+    let resolveLate!: (value: typeof first) => void;
+    const late = new Promise<typeof first>((resolve) => {
+      resolveLate = resolve;
+    });
+    listViralVideos
+      .mockResolvedValueOnce({ items: [viralItem(9)], total: 1 })
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(late)
+      .mockResolvedValueOnce({ ...first, nextCursor: "new" })
+      .mockResolvedValueOnce({
+        items: [viralItem(3)],
+        hasMore: false,
+        nextCursor: null,
+        total: 2,
+      });
+    render(<StatefulViralPage value={base} />);
+    await screen.findByText("乡墅参考 9");
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: " 庭院 " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "搜索已上架视频" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "加载更多视频" }),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "我的收藏" }));
+    await screen.findByText("暂无收藏视频");
+    fireEvent.click(screen.getByRole("tab", { name: "全部爆款" }));
+    const more = await screen.findByRole("button", { name: "加载更多视频" });
+    await act(async () => resolveLate({ ...first, items: [viralItem(2)] }));
+    expect(screen.queryByText("乡墅参考 2")).toBeNull();
+    fireEvent.click(more);
+    expect(await screen.findByText("乡墅参考 3")).toBeInTheDocument();
+    expect(screen.getByText("乡墅参考 1")).toBeInTheDocument();
+    expect(listViralVideos).toHaveBeenCalledTimes(5);
+    expect(listViralVideos).toHaveBeenLastCalledWith("douyin", "hot", {
+      keyword: "庭院",
+      limit: 12,
+      cursor: "new",
+    });
+    expect(listViralFavorites).toHaveBeenCalledOnce();
   });
 
   it("连续加载至少三十条并去除跨页重复项", async () => {
