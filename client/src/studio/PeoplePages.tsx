@@ -1271,40 +1271,435 @@ function PhotosPanel({ person }: { person: StudioPerson }) {
   );
 }
 
-function AvatarPanel({ person }: { person: StudioPerson }) {
-  const {
-    data,
-    review,
-    navigate,
-    patchDraft,
-    updateData,
-    notify,
-    refresh,
-    user,
-  } = useStudio();
+// PersonPage 按人物 id 挂载两个面板，切换人物或类型时取消上传，丢弃迟到的结果。
+function useCloneLibrary(
+  person: StudioPerson,
+  kind: "avatar" | "voice",
+  studio: ReturnType<typeof useStudio>,
+  selectedSourceAssetId?: string,
+) {
+  const { review, user, updateData, refresh, notify } = studio;
+  const avatar = kind === "avatar";
+  const label = avatar ? "口播分身" : "声音";
+  const shortLabel = avatar ? "分身" : "声音";
+  const defaultTitle = person.name + (avatar ? "视频分身" : "本人音色");
   const readOnly = user.role === "auditor";
-  const [title, setTitle] = useState(`${person.name}视频分身`);
+  const [title, setTitle] = useState(defaultTitle);
   const [busy, setBusy] = useState(false);
   const [creating, setCreating] = useState(false);
   const [consentedSourceId, setConsentedSourceId] = useState<string>();
   const [error, setError] = useState<string>();
-  const [pendingDelete, setPendingDelete] = useState<StudioAvatar>();
-  const [renamingAvatarId, setRenamingAvatarId] = useState<string>();
+  const [pendingDelete, setPendingDelete] = useState<
+    StudioAvatar | StudioVoice
+  >();
+  const [renamingId, setRenamingId] = useState<string>();
   const [renameError, setRenameError] = useState<string>();
+  const [language, setLanguage] = useState<OralVoiceLanguage>(
+    DEFAULT_VOICE_LANGUAGE,
+  );
   const [uploadProgress, setUploadProgress] = useState<number>();
-  const [uploadStage, setUploadStage] = useState<"upload" | "compatibility">();
-  const [repairingAvatarId, setRepairingAvatarId] = useState<string>();
-  const [uploadedVideo, setUploadedVideo] = useState<UploadedOralSource>();
+  const [compatibility, setCompatibility] = useState(false);
+  const [uploaded, setUploaded] = useState<UploadedOralSource>();
   const inputRef = useRef<HTMLInputElement>(null);
   const uploadAbortRef = useRef<AbortController | undefined>(undefined);
   const operationRef = useRef(0);
   const mountedRef = useRef(true);
-  const cloneSubmissionRef = useRef<CloneSubmission | undefined>(undefined);
+  const submissionRef = useRef<CloneSubmission | undefined>(undefined);
   const nameSearch = useCloneNameSearch({
-    search: (query) => listOralAvatars(person.id, query),
+    search: (query) =>
+      (avatar ? listOralAvatars : listOralVoices)(person.id, query),
     review,
     resetKey: person.id,
   });
+  const sourceId = uploaded?.assetId ?? selectedSourceAssetId;
+  const consented = Boolean(sourceId && consentedSourceId === sourceId);
+  const previousSourceAssetId = useRef(selectedSourceAssetId);
+  const voiceContext = useRef(0);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      operationRef.current += 1;
+      uploadAbortRef.current?.abort();
+      uploadAbortRef.current = undefined;
+    };
+  }, []);
+  useEffect(() => {
+    if (previousSourceAssetId.current === selectedSourceAssetId) return;
+    previousSourceAssetId.current = selectedSourceAssetId;
+    setUploaded(undefined);
+    setConsentedSourceId(undefined);
+    submissionRef.current = undefined;
+  }, [selectedSourceAssetId]);
+  useLayoutEffect(() => {
+    // 切换录音只使旧授权失效，不打断时长探测或独立的试听轮询。
+    if (!avatar) {
+      void sourceId;
+      voiceContext.current += 1;
+      setBusy(false);
+    }
+  }, [avatar, sourceId]);
+  const beginOperation = () => {
+    const operation = ++operationRef.current;
+    return () => mountedRef.current && operation === operationRef.current;
+  };
+  const finishUpload = () => {
+    uploadAbortRef.current = undefined;
+    setBusy(false);
+    setUploadProgress(undefined);
+    setCompatibility(false);
+    if (inputRef.current) inputRef.current.value = "";
+  };
+  const cancelUpload = () => {
+    operationRef.current += 1;
+    uploadAbortRef.current?.abort();
+    finishUpload();
+  };
+  const uploadFile = async (file: File) => {
+    if (review || readOnly || busy) return;
+    const validationError = avatar
+      ? validateOralSource(file, "video")
+      : file.size > 20 * 1024 * 1024
+        ? "声音克隆样本不能超过 20 MB。"
+        : validateOralAudioFile(file, "voice_clone");
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+    const isCurrent = beginOperation();
+    if (!avatar) uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    setBusy(true);
+    setError(undefined);
+    if (avatar) setUploaded(undefined);
+    setConsentedSourceId(undefined);
+    submissionRef.current = undefined;
+    setUploadProgress(0);
+    setCompatibility(false);
+    const progress = (value: number) => {
+      if (isCurrent()) setUploadProgress(value);
+    };
+    try {
+      if (avatar) {
+        const video = await uploadOralSource(
+          file,
+          "口播分身素材",
+          progress,
+          controller.signal,
+          () => {
+            if (isCurrent()) setCompatibility(true);
+          },
+        );
+        if (isCurrent()) setUploaded(video);
+      } else {
+        // 浏览器缺少解码器时仍由服务端核验真实音轨。
+        const duration = await readAudioDuration(file).catch(() => undefined);
+        if (!isCurrent()) return;
+        if (duration !== undefined && (duration < 5 || duration > 180)) {
+          setError("声音克隆样本时长必须为 5–180 秒。");
+          return;
+        }
+        const audio = await uploadOralAudioMaterial(
+          file,
+          "voice_clone",
+          duration,
+          progress,
+          controller.signal,
+        );
+        if (isCurrent())
+          setUploaded({ assetId: audio.id, fileName: file.name });
+      }
+    } catch (cause) {
+      if (isCurrent())
+        setError(
+          customerVisibleErrorMessage(
+            cause,
+            avatar ? "人物视频上传失败" : "声音样本上传失败",
+          ),
+        );
+    } finally {
+      if (isCurrent()) finishUpload();
+    }
+  };
+  const startClone = async () => {
+    if (review || readOnly || busy || !sourceId || !consented) return;
+    const context = voiceContext.current;
+    const isCurrent = avatar
+      ? beginOperation()
+      : () => mountedRef.current && context === voiceContext.current;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const cloneTitle = title.trim() || defaultTitle;
+      const fingerprint = JSON.stringify([
+        person.id,
+        sourceId,
+        cloneTitle,
+        avatar ? "VIDEO" : language,
+      ]);
+      let submission = submissionRef.current;
+      if (submission?.fingerprint !== fingerprint) {
+        submission = {
+          fingerprint,
+          idempotencyKey: createCloneIdempotencyKey(kind),
+        };
+        submissionRef.current = submission;
+      }
+      const source = { identityId: person.id, sourceAssetId: sourceId };
+      if (!submission.consentId) {
+        const consent = await createOralConsent({
+          ...source,
+          purpose: avatar ? "AVATAR" : "VOICE",
+        });
+        if (!isCurrent()) return;
+        submission.consentId = consent.id;
+      }
+      const input = {
+        ...source,
+        title: cloneTitle,
+        consentId: submission.consentId,
+        idempotencyKey: submission.idempotencyKey,
+      };
+      if (avatar)
+        await createOralAvatarClone({ ...input, sourceKind: "VIDEO" });
+      else await createOralVoiceClone({ ...input, language });
+      if (!isCurrent()) return;
+      if (avatar) {
+        notify("视频分身已提交，可在本页查看制作状态。");
+        submissionRef.current = undefined;
+      } else {
+        setLanguage(DEFAULT_VOICE_LANGUAGE);
+        notify("声音克隆已提交，通常在 10 分钟内完成。");
+      }
+      setCreating(false);
+      setUploaded(undefined);
+      setConsentedSourceId(undefined);
+      refresh();
+    } catch (cause) {
+      if (!isCurrent()) return;
+      const message = customerVisibleErrorMessage(
+        cause,
+        avatar ? "口播分身制作失败" : "声音克隆失败",
+      );
+      setError(message);
+      notify(message);
+    } finally {
+      if (isCurrent()) setBusy(false);
+    }
+  };
+
+  function updateLibrary(id: string, patch: { name: string } | null) {
+    function change<T extends StudioAvatar | StudioVoice>(items: T[]) {
+      return patch === null
+        ? items.filter((item) => item.id !== id)
+        : items.map((item) => (item.id === id ? { ...item, ...patch } : item));
+    }
+    updateData((current) => ({
+      ...current,
+      people: current.people.map((item) => {
+        if (item.id !== person.id) return item;
+        return avatar
+          ? { ...item, avatars: change(item.avatars) }
+          : { ...item, voices: change(item.voices) };
+      }),
+    }));
+  }
+  const deleteClone = async (id: string) => {
+    if (readOnly || busy) return;
+    const isCurrent = avatar ? beginOperation() : () => mountedRef.current;
+    setBusy(true);
+    setError(undefined);
+    try {
+      if (!review) await (avatar ? deleteOralAvatar : deleteOralVoice)(id);
+      if (!isCurrent()) return;
+      setPendingDelete(undefined);
+      if (review) updateLibrary(id, null);
+      else refresh();
+      notify(`${label}已删除`);
+    } catch (cause) {
+      if (!isCurrent()) return;
+      const message = customerVisibleErrorMessage(cause, `删除${label}失败`);
+      setError(message);
+      notify(message);
+    } finally {
+      if (isCurrent()) setBusy(false);
+    }
+  };
+  const saveName = async (title: string) => {
+    if (!renamingId || readOnly || busy) return;
+    setBusy(true);
+    setRenameError(undefined);
+    try {
+      const rename = avatar ? renameOralAvatar : renameOralVoice;
+      const saved = review ? title : (await rename(renamingId, title)).title;
+      if (!mountedRef.current) return;
+      updateLibrary(renamingId, { name: saved });
+      setRenamingId(undefined);
+      nameSearch.rerun();
+      notify(`${label}名称已更新`);
+    } catch (cause) {
+      if (mountedRef.current)
+        setRenameError(
+          customerVisibleErrorMessage(cause, `修改${label}名称失败`),
+        );
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+  const cloneName = (item: StudioAvatar | StudioVoice) => (
+    <InlineCloneName
+      name={item.name}
+      kindLabel={shortLabel}
+      editing={renamingId === item.id}
+      busy={busy}
+      disabled={readOnly || busy}
+      error={renamingId === item.id ? renameError : undefined}
+      onStart={() => {
+        setRenameError(undefined);
+        setRenamingId(item.id);
+      }}
+      onCancel={() => setRenamingId(undefined)}
+      onSave={(title) => void saveName(title)}
+    />
+  );
+  const closeCreate = () => {
+    if (uploadProgress !== undefined) cancelUpload();
+    setCreating(false);
+  };
+  const titleField = () => (
+    <>
+      <Field label={`${shortLabel}名称`}>
+        <input
+          disabled={readOnly || busy}
+          value={title}
+          maxLength={60}
+          onChange={(event) => {
+            setTitle(event.target.value);
+            submissionRef.current = undefined;
+          }}
+          placeholder={
+            avatar ? "例如：张工 · 设计室讲解" : "例如：张工本人音色 V2"
+          }
+        />
+      </Field>
+      <small className="oral-field-hint">
+        最多 60 字；提交给数字人服务的名称最多保留前 20 字。
+      </small>
+    </>
+  );
+  const consentField = () => (
+    <label className="oral-consent">
+      <input
+        aria-label={`确认${shortLabel}克隆授权`}
+        checked={consented}
+        disabled={review || readOnly || busy || (avatar && !sourceId)}
+        type="checkbox"
+        onChange={(event) => {
+          submissionRef.current = undefined;
+          setConsentedSourceId(event.target.checked ? sourceId : undefined);
+        }}
+      />
+      {avatar ? (
+        <span>我确认这是本人素材，或已获得用于数字人分身的明确授权。</span>
+      ) : (
+        "这是我本人的声音，或已获得声音主人的明确授权。"
+      )}
+    </label>
+  );
+  const submitButton = () => (
+    <Button
+      className={avatar ? "oral-submit" : undefined}
+      variant="primary"
+      disabled={review || readOnly || busy || !sourceId || !consented}
+      onClick={() => void startClone()}
+    >
+      {avatar
+        ? busy
+          ? "处理中…"
+          : "开始制作视频分身"
+        : busy
+          ? "提交中…"
+          : "开始克隆"}
+    </Button>
+  );
+  const deleteDialog = pendingDelete ? (
+    <StudioDialog
+      title={`删除${label}`}
+      onClose={() => setPendingDelete(undefined)}
+    >
+      <div className="oral-upload-panel">
+        <p className="oral-dialog-intro">
+          确定删除「{pendingDelete.name}」吗？删除后将不再出现在{shortLabel}
+          列表，{avatar ? "源视频" : "声音样本"}素材会保留。
+        </p>
+        {error ? (
+          <p className="oral-error" role="alert">
+            {error}
+          </p>
+        ) : null}
+        <div className="oral-dialog-actions">
+          <Button variant="quiet" onClick={() => setPendingDelete(undefined)}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            disabled={busy}
+            onClick={() => void deleteClone(pendingDelete.id)}
+          >
+            {busy ? "删除中…" : "确认删除"}
+          </Button>
+        </div>
+      </div>
+    </StudioDialog>
+  ) : null;
+  return {
+    readOnly,
+    busy,
+    setBusy,
+    creating,
+    setCreating,
+    error,
+    setError,
+    setPendingDelete,
+    language,
+    setLanguage,
+    uploadProgress,
+    compatibility,
+    uploaded,
+    inputRef,
+    mountedRef,
+    nameSearch,
+    beginOperation,
+    cancelUpload,
+    uploadFile,
+    cloneName,
+    closeCreate,
+    titleField,
+    consentField,
+    submitButton,
+    deleteDialog,
+  };
+}
+
+function AvatarPanel({ person }: { person: StudioPerson }) {
+  const studio = useStudio();
+  const { data, review, navigate, patchDraft, notify, refresh } = studio;
+  const clone = useCloneLibrary(person, "avatar", studio);
+  const {
+    readOnly,
+    busy,
+    setBusy,
+    setCreating,
+    creating,
+    error,
+    setError,
+    nameSearch,
+    uploadProgress,
+    uploaded: uploadedVideo,
+    inputRef,
+  } = clone;
+  const [repairingAvatarId, setRepairingAvatarId] = useState<string>();
   const ready = person.avatars.filter(
     (avatar) =>
       avatar.ready &&
@@ -1314,16 +1709,6 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
   const pending = person.avatars.filter(
     (avatar) => !avatar.ready && nameSearch.matches(avatar),
   );
-  const isCurrent = (operation: number) =>
-    mountedRef.current && operation === operationRef.current;
-  useLayoutEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      operationRef.current += 1;
-      uploadAbortRef.current?.abort();
-    };
-  }, []);
   useOralStatusPolling(
     !review,
     pending
@@ -1338,147 +1723,38 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
     setError,
     "分身状态自动刷新失败",
   );
-  const consented = Boolean(
-    uploadedVideo && consentedSourceId === uploadedVideo.assetId,
-  );
-  const cancelUpload = () => {
-    operationRef.current += 1;
-    uploadAbortRef.current?.abort();
-    uploadAbortRef.current = undefined;
-    setBusy(false);
-    setUploadProgress(undefined);
-    setUploadStage(undefined);
-    if (inputRef.current) inputRef.current.value = "";
-  };
-  const handleVideoUpload = async (file: File) => {
-    if (review || readOnly || busy) return;
-    const validationError = validateOralSource(file, "video");
-    if (validationError) {
-      setError(validationError);
-      return;
-    }
-    const operation = ++operationRef.current;
-    const controller = new AbortController();
-    uploadAbortRef.current = controller;
-    setBusy(true);
-    setError(undefined);
-    setUploadedVideo(undefined);
-    setConsentedSourceId(undefined);
-    cloneSubmissionRef.current = undefined;
-    setUploadProgress(0);
-    setUploadStage("upload");
-    try {
-      const uploaded = await uploadOralSource(
-        file,
-        "口播分身素材",
-        (progress) => {
-          if (isCurrent(operation)) setUploadProgress(progress);
-        },
-        controller.signal,
-        () => {
-          if (isCurrent(operation)) setUploadStage("compatibility");
-        },
-      );
-      if (isCurrent(operation)) setUploadedVideo(uploaded);
-    } catch (cause) {
-      if (isCurrent(operation))
-        setError(customerVisibleErrorMessage(cause, "人物视频上传失败"));
-    } finally {
-      if (isCurrent(operation)) {
-        setBusy(false);
-        setUploadProgress(undefined);
-        setUploadStage(undefined);
-        uploadAbortRef.current = undefined;
-        if (inputRef.current) inputRef.current.value = "";
-      }
-    }
-  };
-  const startClone = async () => {
-    if (review || readOnly || busy || !uploadedVideo || !consented) return;
-    const operation = ++operationRef.current;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const cloneTitle = title.trim() || `${person.name}视频分身`;
-      const fingerprint = JSON.stringify([
-        person.id,
-        uploadedVideo.assetId,
-        "VIDEO",
-        cloneTitle,
-      ]);
-      let submission = cloneSubmissionRef.current;
-      if (!submission || submission.fingerprint !== fingerprint) {
-        submission = {
-          fingerprint,
-          idempotencyKey: createCloneIdempotencyKey("avatar"),
-        };
-        cloneSubmissionRef.current = submission;
-      }
-      if (!submission.consentId) {
-        const consent = await createOralConsent({
-          identityId: person.id,
-          sourceAssetId: uploadedVideo.assetId,
-          purpose: "AVATAR",
-        });
-        if (!isCurrent(operation)) return;
-        submission.consentId = consent.id;
-      }
-      await createOralAvatarClone({
-        identityId: person.id,
-        title: cloneTitle,
-        sourceAssetId: uploadedVideo.assetId,
-        sourceKind: "VIDEO",
-        consentId: submission.consentId,
-        idempotencyKey: submission.idempotencyKey,
-      });
-      if (!isCurrent(operation)) return;
-      notify("视频分身已提交，可在本页查看制作状态。");
-      setCreating(false);
-      setUploadedVideo(undefined);
-      setConsentedSourceId(undefined);
-      cloneSubmissionRef.current = undefined;
-      refresh();
-    } catch (cause) {
-      if (!isCurrent(operation)) return;
-      const message = customerVisibleErrorMessage(cause, "口播分身制作失败");
-      setError(message);
-      notify(message);
-    } finally {
-      if (isCurrent(operation)) setBusy(false);
-    }
-  };
   const refreshClone = async (avatarId: string) => {
     if (busy) return;
-    const operation = ++operationRef.current;
+    const isCurrent = clone.beginOperation();
     setBusy(true);
     try {
       await refreshOralAvatar(avatarId);
-      if (isCurrent(operation)) refresh();
+      if (isCurrent()) refresh();
     } catch (cause) {
-      if (isCurrent(operation))
+      if (isCurrent())
         setError(customerVisibleErrorMessage(cause, "口播分身状态刷新失败"));
     } finally {
-      if (isCurrent(operation)) setBusy(false);
+      if (isCurrent()) setBusy(false);
     }
   };
   const repairPreview = async (avatarId: string) => {
     if (review || readOnly || busy || repairingAvatarId) return;
-    const operation = ++operationRef.current;
+    const isCurrent = clone.beginOperation();
     setBusy(true);
     setRepairingAvatarId(avatarId);
     setError(undefined);
     try {
       await repairOralAvatarCompatibility(avatarId);
-      if (!isCurrent(operation)) return;
+      if (!isCurrent()) return;
       refresh();
       notify("视频预览已修复");
     } catch (cause) {
-      if (!isCurrent(operation)) return;
+      if (!isCurrent()) return;
       const message = customerVisibleErrorMessage(cause, "修复视频预览失败");
       setError(message);
       notify(message);
     } finally {
-      if (isCurrent(operation)) {
+      if (isCurrent()) {
         setBusy(false);
         setRepairingAvatarId(undefined);
       }
@@ -1490,95 +1766,6 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
       setCreating(true);
     }
   };
-  const deleteClone = async (avatar: StudioAvatar) => {
-    if (readOnly || busy) return;
-    const operation = ++operationRef.current;
-    setBusy(true);
-    setError(undefined);
-    try {
-      if (!review) await deleteOralAvatar(avatar.id);
-      if (!isCurrent(operation)) return;
-      setPendingDelete(undefined);
-      if (review) {
-        updateData((current) => ({
-          ...current,
-          people: current.people.map((item) =>
-            item.id !== person.id
-              ? item
-              : {
-                  ...item,
-                  avatars: item.avatars.filter(
-                    (candidate) => candidate.id !== avatar.id,
-                  ),
-                },
-          ),
-        }));
-      } else {
-        refresh();
-      }
-      notify("口播分身已删除");
-    } catch (cause) {
-      if (!isCurrent(operation)) return;
-      const message = customerVisibleErrorMessage(cause, "删除口播分身失败");
-      setError(message);
-      notify(message);
-    } finally {
-      if (isCurrent(operation)) setBusy(false);
-    }
-  };
-  const saveAvatarName = async (title: string) => {
-    const avatarId = renamingAvatarId;
-    if (!avatarId || readOnly || busy) return;
-    setBusy(true);
-    setRenameError(undefined);
-    try {
-      const saved = review
-        ? title
-        : (await renameOralAvatar(avatarId, title)).title;
-      if (!mountedRef.current) return;
-      updateData((current) => ({
-        ...current,
-        people: current.people.map((item) =>
-          item.id !== person.id
-            ? item
-            : {
-                ...item,
-                avatars: item.avatars.map((candidate) =>
-                  candidate.id === avatarId
-                    ? { ...candidate, name: saved }
-                    : candidate,
-                ),
-              },
-        ),
-      }));
-      setRenamingAvatarId(undefined);
-      nameSearch.rerun();
-      notify("口播分身名称已更新");
-    } catch (cause) {
-      if (!mountedRef.current) return;
-      setRenameError(
-        customerVisibleErrorMessage(cause, "修改口播分身名称失败"),
-      );
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-  const avatarName = (avatar: StudioAvatar) => (
-    <InlineCloneName
-      name={avatar.name}
-      kindLabel="分身"
-      editing={renamingAvatarId === avatar.id}
-      busy={busy}
-      disabled={readOnly || busy}
-      error={renamingAvatarId === avatar.id ? renameError : undefined}
-      onStart={() => {
-        setRenameError(undefined);
-        setRenamingAvatarId(avatar.id);
-      }}
-      onCancel={() => setRenamingAvatarId(undefined)}
-      onSave={(title) => void saveAvatarName(title)}
-    />
-  );
   const manageVoice = () =>
     navigate("person-voices", {
       selectedPersonId: person.id,
@@ -1627,7 +1814,7 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
                 </span>
               </div>
               <div className="oral-library-card-body">
-                {avatarName(avatar)}
+                {clone.cloneName(avatar)}
                 <div className="oral-library-card-actions">
                   <span className="oral-ready">
                     <Icon name="check" size={14} />
@@ -1664,7 +1851,7 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
                     disabled={readOnly || busy}
                     aria-label="删除"
                     title={`删除分身 ${avatar.name}`}
-                    onClick={() => setPendingDelete(avatar)}
+                    onClick={() => clone.setPendingDelete(avatar)}
                   >
                     <Icon name="trash" size={15} />
                     删除
@@ -1692,7 +1879,7 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
               <article className="oral-pending-card" key={avatar.id}>
                 <Icon name="clock" size={20} />
                 <div>
-                  {avatarName(avatar)}
+                  {clone.cloneName(avatar)}
                   <p>
                     {avatar.submissionState === "SUBMISSION_UNKNOWN"
                       ? "提交结果待人工核对，禁止重复提交"
@@ -1758,13 +1945,7 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
         </section>
       </aside>
       {creating ? (
-        <StudioDialog
-          title="创建视频分身"
-          onClose={() => {
-            if (uploadProgress !== undefined) cancelUpload();
-            setCreating(false);
-          }}
-        >
+        <StudioDialog title="创建视频分身" onClose={clone.closeCreate}>
           <div className="oral-upload-panel">
             <p className="oral-dialog-intro">
               为{person.name}上传真人出镜视频，创建可重复使用的口播分身。
@@ -1778,7 +1959,7 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
               type="file"
               onChange={(event) => {
                 const file = event.target.files?.[0];
-                if (file) void handleVideoUpload(file);
+                if (file) void clone.uploadFile(file);
               }}
             />
             <button
@@ -1809,106 +1990,37 @@ function AvatarPanel({ person }: { person: StudioPerson }) {
             {uploadProgress !== undefined ? (
               <div className="oral-upload-progress" role="status">
                 <span>上传中 {uploadProgress}%</span>
-                {uploadStage === "compatibility" ? (
+                {clone.compatibility ? (
                   <span>正在处理视频兼容版本…</span>
                 ) : null}
                 <progress value={uploadProgress} max={100} />
-                <Button variant="quiet" onClick={cancelUpload}>
+                <Button variant="quiet" onClick={clone.cancelUpload}>
                   取消上传
                 </Button>
               </div>
             ) : null}
-            <Field label="分身名称">
-              <input
-                disabled={readOnly || busy}
-                value={title}
-                maxLength={60}
-                onChange={(event) => {
-                  setTitle(event.target.value);
-                  cloneSubmissionRef.current = undefined;
-                }}
-                placeholder="例如：张工 · 设计室讲解"
-              />
-            </Field>
-            <small className="oral-field-hint">
-              最多 60 字；提交给数字人服务的名称最多保留前 20 字。
-            </small>
-            <label className="oral-consent">
-              <input
-                aria-label="确认分身克隆授权"
-                checked={consented}
-                disabled={review || readOnly || busy || !uploadedVideo}
-                type="checkbox"
-                onChange={(event) => {
-                  cloneSubmissionRef.current = undefined;
-                  setConsentedSourceId(
-                    event.target.checked ? uploadedVideo?.assetId : undefined,
-                  );
-                }}
-              />
-              <span>
-                我确认这是本人素材，或已获得用于数字人分身的明确授权。
-              </span>
-            </label>
+
+            {clone.titleField()}
+            {clone.consentField()}
             {error ? (
               <p className="oral-error" role="alert">
                 {error}
               </p>
             ) : null}
-            <Button
-              className="oral-submit"
-              variant="primary"
-              disabled={
-                review || readOnly || busy || !uploadedVideo || !consented
-              }
-              onClick={() => void startClone()}
-            >
-              {busy ? "处理中…" : "开始制作视频分身"}
-            </Button>
+            {clone.submitButton()}
             <p className="oral-footnote">
               提交后自动更新制作状态，完成的分身可重复使用。
             </p>
           </div>
         </StudioDialog>
       ) : null}
-      {pendingDelete ? (
-        <StudioDialog
-          title="删除口播分身"
-          onClose={() => setPendingDelete(undefined)}
-        >
-          <div className="oral-upload-panel">
-            <p className="oral-dialog-intro">
-              确定删除「{pendingDelete.name}
-              」吗？删除后将不再出现在分身列表，源视频素材会保留。
-            </p>
-            {error ? (
-              <p className="oral-error" role="alert">
-                {error}
-              </p>
-            ) : null}
-            <div className="oral-dialog-actions">
-              <Button
-                variant="quiet"
-                onClick={() => setPendingDelete(undefined)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="primary"
-                disabled={busy}
-                onClick={() => void deleteClone(pendingDelete)}
-              >
-                {busy ? "删除中…" : "确认删除"}
-              </Button>
-            </div>
-          </div>
-        </StudioDialog>
-      ) : null}
+      {clone.deleteDialog}
     </div>
   );
 }
 
 function VoicePanel({ person }: { person: StudioPerson }) {
+  const studio = useStudio();
   const {
     state,
     data,
@@ -1919,76 +2031,35 @@ function VoicePanel({ person }: { person: StudioPerson }) {
     updateData,
     notify,
     refresh,
-    user,
-  } = useStudio();
-  const readOnly = user.role === "auditor";
-  const [title, setTitle] = useState(`${person.name}本人音色`);
-  const [busy, setBusy] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [consentedSourceId, setConsentedSourceId] = useState<string>();
-  const [error, setError] = useState<string>();
-  const [pendingDelete, setPendingDelete] = useState<StudioVoice>();
-  const [language, setLanguage] = useState<OralVoiceLanguage>(
-    DEFAULT_VOICE_LANGUAGE,
-  );
+  } = studio;
   const [tuning, setTuning] = useState<{
     voice: StudioVoice;
     values: OralVoiceSettings;
   }>();
-  const [renamingVoiceId, setRenamingVoiceId] = useState<string>();
-  const [renameError, setRenameError] = useState<string>();
-  const nameSearch = useCloneNameSearch({
-    search: (query) => listOralVoices(person.id, query),
-    review,
-    resetKey: person.id,
-  });
-  const visibleVoices = person.voices.filter(nameSearch.matches);
-  const [uploadProgress, setUploadProgress] = useState<number>();
-  const [uploadedAudio, setUploadedAudio] = useState<UploadedOralSource>();
-  const uploadInputRef = useRef<HTMLInputElement>(null);
-  const uploadAbortRef = useRef<AbortController | undefined>(undefined);
-  const uploadOperationRef = useRef(0);
-  const personContextRef = useRef(person.id);
-  const mountedRef = useRef(true);
-  const cloneSubmissionRef = useRef<CloneSubmission | undefined>(undefined);
-  const cloneContextRef = useRef(0);
   const sourceAsset = data.assets.find(
     (asset) =>
       asset.id === state.draft.audioId &&
       asset.kind === "audio" &&
       asset.allowedUses?.includes("voice_clone"),
   );
-  const selectedSourceAssetId = sourceAsset?.id;
-  const previousSourceAssetId = useRef(selectedSourceAssetId);
-  useLayoutEffect(() => {
-    personContextRef.current = person.id;
-    uploadOperationRef.current += 1;
-    uploadAbortRef.current?.abort();
-    uploadAbortRef.current = undefined;
-    setBusy(false);
-    setUploadProgress(undefined);
-    setUploadedAudio(undefined);
-    setConsentedSourceId(undefined);
-    setLanguage(DEFAULT_VOICE_LANGUAGE);
-    setTuning(undefined);
-    cloneSubmissionRef.current = undefined;
-  }, [person.id]);
-  useLayoutEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      uploadOperationRef.current += 1;
-      uploadAbortRef.current?.abort();
-      uploadAbortRef.current = undefined;
-    };
-  }, []);
-  useEffect(() => {
-    if (previousSourceAssetId.current === selectedSourceAssetId) return;
-    previousSourceAssetId.current = selectedSourceAssetId;
-    setUploadedAudio(undefined);
-    setConsentedSourceId(undefined);
-    cloneSubmissionRef.current = undefined;
-  }, [selectedSourceAssetId]);
+
+  const clone = useCloneLibrary(person, "voice", studio, sourceAsset?.id);
+  const {
+    readOnly,
+    busy,
+    setBusy,
+    setCreating,
+    creating,
+    error,
+    setError,
+    language,
+    setLanguage,
+    nameSearch,
+    mountedRef,
+    uploaded: uploadedAudio,
+    uploadProgress,
+  } = clone;
+  const visibleVoices = person.voices.filter(nameSearch.matches);
   const voiceRequests = useRef(new Map<string, number>());
   const refreshVoice = useCallback(
     async (voiceId: string) => {
@@ -2019,7 +2090,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
         return changed ? { ...current, people } : current;
       });
     },
-    [person.id, updateData],
+    [mountedRef, person.id, updateData],
   );
   useOralStatusPolling(
     !review,
@@ -2038,157 +2109,6 @@ function VoicePanel({ person }: { person: StudioPerson }) {
     setError,
     "声音状态自动刷新失败",
   );
-  const source = uploadedAudio
-    ? { id: uploadedAudio.assetId, name: uploadedAudio.fileName }
-    : sourceAsset
-      ? { id: sourceAsset.id, name: sourceAsset.name }
-      : undefined;
-  const consented = Boolean(source && consentedSourceId === source.id);
-  const voiceSourceId = source?.id;
-  useLayoutEffect(() => {
-    void voiceSourceId;
-    cloneContextRef.current += 1;
-    setBusy(false);
-  }, [voiceSourceId]);
-  const cancelAudioUpload = () => {
-    uploadOperationRef.current += 1;
-    uploadAbortRef.current?.abort();
-    uploadAbortRef.current = undefined;
-    setBusy(false);
-    setUploadProgress(undefined);
-    if (uploadInputRef.current) uploadInputRef.current.value = "";
-  };
-  const handleAudioUpload = async (file: File) => {
-    if (review || readOnly || busy) return;
-    const validationError =
-      file.size > 20 * 1024 * 1024
-        ? "声音克隆样本不能超过 20 MB。"
-        : validateOralAudioFile(file, "voice_clone");
-    if (validationError) {
-      setError(validationError);
-      return;
-    }
-    const operation = ++uploadOperationRef.current;
-    const personId = person.id;
-    uploadAbortRef.current?.abort();
-    const controller = new AbortController();
-    uploadAbortRef.current = controller;
-    setBusy(true);
-    setError(undefined);
-    setConsentedSourceId(undefined);
-    cloneSubmissionRef.current = undefined;
-    setUploadProgress(0);
-    try {
-      // The server verifies the actual audio track even when the browser lacks its codec.
-      const duration = await readAudioDuration(file).catch(() => undefined);
-      if (
-        !mountedRef.current ||
-        personId !== personContextRef.current ||
-        operation !== uploadOperationRef.current
-      )
-        return;
-      if (duration !== undefined && (duration < 5 || duration > 180)) {
-        setError("声音克隆样本时长必须为 5–180 秒。");
-        return;
-      }
-      const uploaded = await uploadOralAudioMaterial(
-        file,
-        "voice_clone",
-        duration,
-        (progress) => {
-          if (
-            mountedRef.current &&
-            personId === personContextRef.current &&
-            operation === uploadOperationRef.current
-          )
-            setUploadProgress(progress);
-        },
-        controller.signal,
-      );
-      if (
-        !mountedRef.current ||
-        personId !== personContextRef.current ||
-        operation !== uploadOperationRef.current
-      )
-        return;
-      setUploadedAudio({ assetId: uploaded.id, fileName: file.name });
-    } catch (cause) {
-      if (
-        !mountedRef.current ||
-        personId !== personContextRef.current ||
-        operation !== uploadOperationRef.current
-      )
-        return;
-      setError(customerVisibleErrorMessage(cause, "声音样本上传失败"));
-    } finally {
-      if (
-        mountedRef.current &&
-        personId === personContextRef.current &&
-        operation === uploadOperationRef.current
-      ) {
-        uploadAbortRef.current = undefined;
-        setBusy(false);
-        setUploadProgress(undefined);
-        if (uploadInputRef.current) uploadInputRef.current.value = "";
-      }
-    }
-  };
-  const startClone = async () => {
-    if (review || readOnly || busy || !source || !consented) return;
-    const context = cloneContextRef.current;
-    const isCurrent = () =>
-      mountedRef.current && context === cloneContextRef.current;
-    setBusy(true);
-    setError(undefined);
-    try {
-      const cloneTitle = title.trim() || `${person.name}本人音色`;
-      const fingerprint = JSON.stringify([
-        person.id,
-        source.id,
-        cloneTitle,
-        language,
-      ]);
-      let submission = cloneSubmissionRef.current;
-      if (!submission || submission.fingerprint !== fingerprint) {
-        submission = {
-          fingerprint,
-          idempotencyKey: createCloneIdempotencyKey("voice"),
-        };
-        cloneSubmissionRef.current = submission;
-      }
-      if (!submission.consentId) {
-        const consent = await createOralConsent({
-          identityId: person.id,
-          sourceAssetId: source.id,
-          purpose: "VOICE",
-        });
-        if (!isCurrent()) return;
-        submission.consentId = consent.id;
-      }
-      await createOralVoiceClone({
-        identityId: person.id,
-        title: cloneTitle,
-        sourceAssetId: source.id,
-        consentId: submission.consentId,
-        idempotencyKey: submission.idempotencyKey,
-        language,
-      });
-      if (!isCurrent()) return;
-      setCreating(false);
-      setUploadedAudio(undefined);
-      setConsentedSourceId(undefined);
-      setLanguage(DEFAULT_VOICE_LANGUAGE);
-      notify("声音克隆已提交，通常在 10 分钟内完成。");
-      refresh();
-    } catch (cause) {
-      if (!isCurrent()) return;
-      const message = customerVisibleErrorMessage(cause, "声音克隆失败");
-      setError(message);
-      notify(message);
-    } finally {
-      if (isCurrent()) setBusy(false);
-    }
-  };
   const refreshClone = async (voiceId: string) => {
     if (busy) return;
     setBusy(true);
@@ -2292,76 +2212,6 @@ function VoicePanel({ person }: { person: StudioPerson }) {
       if (mountedRef.current) setBusy(false);
     }
   };
-  const saveVoiceName = async (title: string) => {
-    const voiceId = renamingVoiceId;
-    if (!voiceId || readOnly || busy) return;
-    setBusy(true);
-    setRenameError(undefined);
-    try {
-      const saved = review
-        ? title
-        : (await renameOralVoice(voiceId, title)).title;
-      if (!mountedRef.current) return;
-      updateData((data) => ({
-        ...data,
-        people: data.people.map((item) =>
-          item.id !== person.id
-            ? item
-            : {
-                ...item,
-                voices: item.voices.map((candidate) =>
-                  candidate.id === voiceId
-                    ? { ...candidate, name: saved }
-                    : candidate,
-                ),
-              },
-        ),
-      }));
-      setRenamingVoiceId(undefined);
-      nameSearch.rerun();
-      notify("声音名称已更新");
-    } catch (cause) {
-      if (!mountedRef.current) return;
-      setRenameError(customerVisibleErrorMessage(cause, "修改声音名称失败"));
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
-  const deleteClone = async (voice: StudioVoice) => {
-    if (readOnly || busy) return;
-    setBusy(true);
-    setError(undefined);
-    try {
-      if (!review) await deleteOralVoice(voice.id);
-      if (!mountedRef.current) return;
-      setPendingDelete(undefined);
-      if (review) {
-        updateData((data) => ({
-          ...data,
-          people: data.people.map((item) =>
-            item.id !== person.id
-              ? item
-              : {
-                  ...item,
-                  voices: item.voices.filter(
-                    (candidate) => candidate.id !== voice.id,
-                  ),
-                },
-          ),
-        }));
-      } else {
-        refresh();
-      }
-      notify("声音已删除");
-    } catch (cause) {
-      if (!mountedRef.current) return;
-      const message = customerVisibleErrorMessage(cause, "删除声音失败");
-      setError(message);
-      notify(message);
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
   return (
     <div className="oral-voice-page">
       <header className="oral-voice-heading">
@@ -2406,22 +2256,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
                 key={voice.id}
               >
                 <div className="voice-card__info">
-                  <InlineCloneName
-                    name={voice.name}
-                    kindLabel="声音"
-                    editing={renamingVoiceId === voice.id}
-                    busy={busy}
-                    disabled={readOnly || busy}
-                    error={
-                      renamingVoiceId === voice.id ? renameError : undefined
-                    }
-                    onStart={() => {
-                      setRenameError(undefined);
-                      setRenamingVoiceId(voice.id);
-                    }}
-                    onCancel={() => setRenamingVoiceId(undefined)}
-                    onSave={(title) => void saveVoiceName(title)}
-                  />
+                  {clone.cloneName(voice)}
                   <p>
                     {voice.confirmed
                       ? "已确认，可用于文案口播"
@@ -2517,7 +2352,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
                     {cloning ? null : (
                       <DeleteIconButton
                         disabled={readOnly || busy}
-                        onClick={() => setPendingDelete(voice)}
+                        onClick={() => clone.setPendingDelete(voice)}
                       />
                     )}
                   </div>
@@ -2577,13 +2412,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
         </p>
       ) : null}
       {creating ? (
-        <StudioDialog
-          title="克隆新声音"
-          onClose={() => {
-            if (uploadProgress !== undefined) cancelAudioUpload();
-            setCreating(false);
-          }}
-        >
+        <StudioDialog title="克隆新声音" onClose={clone.closeCreate}>
           <div className="oral-upload-panel oral-clone-steps">
             <section className="oral-clone-step">
               <h3>
@@ -2592,7 +2421,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
               {review ? null : (
                 <Field label="上传声音样本">
                   <input
-                    ref={uploadInputRef}
+                    ref={clone.inputRef}
                     accept={VOICE_CLONE_ACCEPT}
                     aria-label="选择声音样本"
                     disabled={readOnly || busy}
@@ -2600,7 +2429,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
                     type="file"
                     onChange={(event) => {
                       const file = event.target.files?.[0];
-                      if (file) void handleAudioUpload(file);
+                      if (file) void clone.uploadFile(file);
                     }}
                   />
                 </Field>
@@ -2612,7 +2441,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
                 onClick={() =>
                   review
                     ? notify("审核模式不执行真实上传")
-                    : uploadInputRef.current?.click()
+                    : clone.inputRef.current?.click()
                 }
               >
                 <span className="oral-upload-icon">
@@ -2642,7 +2471,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
               {uploadProgress !== undefined ? (
                 <div className="oral-clone-progress">
                   <span>上传中 {uploadProgress}%</span>
-                  <Button variant="quiet" onClick={cancelAudioUpload}>
+                  <Button variant="quiet" onClick={clone.cancelUpload}>
                     取消上传
                   </Button>
                 </div>
@@ -2652,21 +2481,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
               <h3>
                 <span>2</span>填写信息
               </h3>
-              <Field label="声音名称">
-                <input
-                  disabled={readOnly || busy}
-                  maxLength={60}
-                  value={title}
-                  onChange={(event) => {
-                    setTitle(event.target.value);
-                    cloneSubmissionRef.current = undefined;
-                  }}
-                  placeholder="例如：张工本人音色 V2"
-                />
-              </Field>
-              <small className="oral-field-hint">
-                最多 60 字；提交给数字人服务的名称最多保留前 20 字。
-              </small>
+              {clone.titleField()}
               <Field label="录音里说的是">
                 <select
                   disabled={readOnly || busy}
@@ -2690,30 +2505,10 @@ function VoicePanel({ person }: { person: StudioPerson }) {
               <h3>
                 <span>3</span>确认授权
               </h3>
-              <label className="oral-consent">
-                <input
-                  aria-label="确认声音克隆授权"
-                  checked={consented}
-                  disabled={review || readOnly || busy}
-                  type="checkbox"
-                  onChange={(event) => {
-                    cloneSubmissionRef.current = undefined;
-                    setConsentedSourceId(
-                      event.target.checked ? source?.id : undefined,
-                    );
-                  }}
-                />
-                这是我本人的声音，或已获得声音主人的明确授权。
-              </label>
+              {clone.consentField()}
             </section>
             {error ? <p role="alert">{error}</p> : null}
-            <Button
-              variant="primary"
-              disabled={review || readOnly || busy || !source || !consented}
-              onClick={() => void startClone()}
-            >
-              {busy ? "提交中…" : "开始克隆"}
-            </Button>
+            {clone.submitButton()}
             <p className="oral-field-note oral-clone-footnote">
               通常 10 分钟内完成，完成后在列表里直接试听。
             </p>
@@ -2835,39 +2630,7 @@ function VoicePanel({ person }: { person: StudioPerson }) {
           </div>
         </StudioDialog>
       ) : null}
-      {pendingDelete ? (
-        <StudioDialog
-          title="删除声音"
-          onClose={() => setPendingDelete(undefined)}
-        >
-          <div className="oral-upload-panel">
-            <p className="oral-dialog-intro">
-              确定删除「{pendingDelete.name}
-              」吗？删除后将不再出现在声音列表，声音样本素材会保留。
-            </p>
-            {error ? (
-              <p className="oral-error" role="alert">
-                {error}
-              </p>
-            ) : null}
-            <div className="oral-dialog-actions">
-              <Button
-                variant="quiet"
-                onClick={() => setPendingDelete(undefined)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="primary"
-                disabled={busy}
-                onClick={() => void deleteClone(pendingDelete)}
-              >
-                {busy ? "删除中…" : "确认删除"}
-              </Button>
-            </div>
-          </div>
-        </StudioDialog>
-      ) : null}
+      {clone.deleteDialog}
     </div>
   );
 }

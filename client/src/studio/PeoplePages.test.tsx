@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { measureStudio } from "../test/measureStudio";
 import { createReviewData } from "./fixtures";
 import { PeoplePage, PersonPage } from "./PeoplePages";
 import type { StudioData } from "./types";
@@ -1328,6 +1329,56 @@ describe("PeoplePages", () => {
     expect(
       screen.getByText("四川话 · 语速 1.5 · 音量 标准 · 音调 标准"),
     ).toBeInTheDocument();
+  });
+
+  it("工作台基准：视频分身重试保留授权和幂等键，改名重新授权", async () => {
+    currentPage = "person-avatars";
+    review = false;
+    api.createMaterialUploadIntent.mockResolvedValue({ asset_id: "video" });
+    api.putMaterial.mockResolvedValue({ asset_id: "video" });
+    api.createOralConsent
+      .mockResolvedValueOnce({ id: "first" })
+      .mockResolvedValueOnce({ id: "second" });
+    api.createOralAvatarClone.mockRejectedValue(new Error("network"));
+    render(<PersonPage />);
+    fireEvent.click(screen.getByRole("button", { name: "上传视频创建分身" }));
+    fireEvent.change(screen.getByLabelText("选择人物视频"), {
+      target: {
+        files: [new File(["video"], "own.mp4", { type: "video/mp4" })],
+      },
+    });
+    await screen.findByText("已上传：own.mp4");
+    fireEvent.click(screen.getByLabelText("确认分身克隆授权"));
+    const submit = screen.getByRole("button", { name: "开始制作视频分身" });
+    const send = async () => {
+      await act(async () => {
+        fireEvent.click(submit);
+      });
+      expect(submit).toBeEnabled();
+    };
+    await send();
+    const calls = api.createOralAvatarClone.mock.calls;
+    const first = calls[0][0];
+    expect(first).toMatchObject({
+      consentId: "first",
+      sourceKind: "VIDEO",
+      identityId: "p1",
+    });
+    await measureStudio("avatar-retry", send, () => ({
+      attempts: calls.length,
+      consents: api.createOralConsent.mock.calls.length,
+    }));
+    expect(calls.length).toBeGreaterThan(1);
+    expect(
+      calls.every(([input]) => input.idempotencyKey === first.idempotencyKey),
+    ).toBe(true);
+    expect(api.createOralConsent).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText("分身名称"), {
+      target: { value: "新版" },
+    });
+    await send();
+    expect(calls.at(-1)?.[0].consentId).toBe("second");
+    expect(calls.at(-1)?.[0].idempotencyKey).not.toBe(first.idempotencyKey);
   });
 
   it("声音克隆重试复用幂等键，标题变化后生成新键", async () => {
