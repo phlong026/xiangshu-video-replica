@@ -54,66 +54,33 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
         )
         financial_by_day = {item["period"]: item for item in economics["periods"]}
         today_financial = financial_by_day.get(today.isoformat(), {})
-        today_generation = conn.execute(
-            f"""
-            SELECT count(*) AS total,
-                   count(*) FILTER (
-                       WHERE status = 'SUCCEEDED'
-                         AND archive_status IN ('ARCHIVED', 'DIRECT')
-                   ) AS succeeded
-            FROM generation_tasks
-            WHERE {_timestamptz_day_expr("created_at_utc")} = {_timestamptz_day_expr("now()")}
-            """
-        ).fetchone()
-        assert today_generation is not None
-        today_oral = conn.execute(
-            f"""
-            SELECT count(*), count(*) FILTER (WHERE status = 'SUCCEEDED')
-            FROM oral_tasks
-            WHERE {_day_expr("created_at")} = {_timestamptz_day_expr("now()")}
-            """
-        ).fetchone()
-        assert today_oral is not None
-
+        # 今日和趋势共用同一批任务。待办保留原来的时间下界，趋势只显示七个自然日。
         trend_rows = conn.execute(
             f"""
-            WITH days AS (
-                SELECT generate_series(
-                    (now() AT TIME ZONE 'Asia/Shanghai')::date - 6,
-                    (now() AT TIME ZONE 'Asia/Shanghai')::date,
-                    interval '1 day'
-                )::date AS day
-            ), generation_by_day AS (
+            WITH tasks AS (
                 SELECT {_timestamptz_day_expr("created_at_utc")} AS day,
-                       count(*) FILTER (
-                           WHERE status = 'SUCCEEDED'
-                             AND archive_status IN ('ARCHIVED', 'DIRECT')
-                       ) AS succeeded,
-                       count(*) FILTER (WHERE status = 'FAILED') AS failed
+                       status='SUCCEEDED' AND archive_status IN ('ARCHIVED','DIRECT') AS succeeded,
+                       status='FAILED' AS failed
                 FROM generation_tasks
-                WHERE created_at_utc >= (
-                    ((now() AT TIME ZONE 'Asia/Shanghai')::date - 6)::timestamp
-                    AT TIME ZONE 'Asia/Shanghai'
-                )
-                GROUP BY 1
-            ), oral_by_day AS (
-                SELECT {_day_expr("created_at")} AS day,
-                       count(*) FILTER (WHERE status = 'SUCCEEDED') AS succeeded,
-                       count(*) FILTER (WHERE status = 'FAILED') AS failed
-                FROM oral_tasks
-                WHERE {_day_expr("created_at")} >=
-                    (now() AT TIME ZONE 'Asia/Shanghai')::date - 6
-                GROUP BY 1
+                WHERE created_at_utc >= (%s::date - 6)::timestamp AT TIME ZONE 'Asia/Shanghai'
+                UNION ALL
+                SELECT {_day_expr("created_at")}, status='SUCCEEDED', status='FAILED'
+                FROM oral_tasks WHERE {_day_expr("created_at")} >= %s::date - 6
+            ), daily AS (
+                SELECT day, count(*) AS total, count(*) FILTER (WHERE succeeded) AS succeeded,
+                       count(*) FILTER (WHERE failed) AS failed
+                FROM tasks GROUP BY day
             )
-            SELECT days.day,
-                   COALESCE(generation_by_day.succeeded, 0) + COALESCE(oral_by_day.succeeded, 0),
-                   COALESCE(generation_by_day.failed, 0) + COALESCE(oral_by_day.failed, 0)
-            FROM days
-            LEFT JOIN generation_by_day USING (day)
-            LEFT JOIN oral_by_day USING (day)
-            ORDER BY days.day
-            """
+            SELECT days.day, COALESCE(d.succeeded,0), COALESCE(d.failed,0), COALESCE(d.total,0),
+                   (SELECT COALESCE(sum(failed),0) FROM daily)
+            FROM (SELECT %s::date - n AS day FROM generate_series(0,6) n) days
+            LEFT JOIN daily d USING(day) ORDER BY days.day
+            """,
+            (today, today, today),
         ).fetchall()
+        generation_count = int(trend_rows[-1][3])
+        succeeded = int(trend_rows[-1][1])
+        failed_tasks_7d = int(trend_rows[-1][4])
         active_customers = int(
             _one(
                 conn,
@@ -123,81 +90,29 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
                 """,
             )
         )
-        today_recharge_fen = int(
-            _one(
-                conn,
-                f"""
-                SELECT COALESCE(SUM(amount_fen), 0) FROM recharge_orders
-                WHERE status = 'PAID'
-                  AND paid_at IS NOT NULL
-                  AND {_day_expr("paid_at")} = {_timestamptz_day_expr("now()")}
-                """,
-            )
-        )
-        today_recharge_orders = int(
-            _one(
-                conn,
-                f"""
-                SELECT count(*) FROM recharge_orders
-                WHERE status = 'PAID' AND paid_at IS NOT NULL
-                  AND {_day_expr("paid_at")} = {_timestamptz_day_expr("now()")}
-                """,
-            )
-        )
-        failed_tasks_7d = int(
-            _one(
-                conn,
-                f"""
-                SELECT
-                    (SELECT count(*) FROM generation_tasks
-                     WHERE status = 'FAILED'
-                       AND created_at_utc >= (
-                           ((now() AT TIME ZONE 'Asia/Shanghai')::date - 6)::timestamp
-                           AT TIME ZONE 'Asia/Shanghai'
-                       ))
-                  + (SELECT count(*) FROM oral_tasks
-                     WHERE status = 'FAILED'
-                       AND {_day_expr("created_at")} >=
-                           (now() AT TIME ZONE 'Asia/Shanghai')::date - 6)
-                """,
-            )
-        )
-        # 拆解是付费上游调用，却在总览里完全没有脉络（2026-09-20 事故）。
-        # 单列计数 + 上游原因，不并入 failed_tasks_7d：那是「生成 = 视频+口播」
-        # 的口径，混入拆解会让历史对比失真。
-        analysis_failures_7d = int(
-            _one(
-                conn,
-                f"""
-                SELECT count(*) FROM analysis_tasks
-                WHERE status = 'FAILED'
-                  AND {_day_expr("created_at")} >=
-                      (now() AT TIME ZONE 'Asia/Shanghai')::date - 6
-                """,
-            )
-        )
+        recharge = conn.execute(
+            f"""
+            SELECT COALESCE(sum(amount_fen),0), count(*) FROM recharge_orders
+            WHERE status='PAID' AND paid_at IS NOT NULL AND {_day_expr("paid_at")}=%s
+            """,
+            (today,),
+        ).fetchone()
+        assert recharge is not None
+        # 拆解独立于视频和口播。先统计全部失败，再截取最多三组原因。
+        failures = conn.execute(
+            f"""
+            SELECT error_code, failure_phase, upstream_diagnostic_json ->> 'reason' AS reason,
+                   count(*) AS total, sum(count(*)) OVER ()
+            FROM analysis_tasks
+            WHERE status='FAILED' AND {_day_expr("created_at")} >= %s::date - 6
+            GROUP BY 1, 2, 3 ORDER BY total DESC, error_code ASC, failure_phase ASC LIMIT 3
+            """,
+            (today,),
+        ).fetchall()
+        analysis_failures_7d = int(failures[0][4]) if failures else 0
         analysis_failure_reasons = [
-            {
-                "error_code": row[0],
-                "failure_phase": row[1],
-                "reason": row[2],
-                "count": int(row[3]),
-            }
-            for row in conn.execute(
-                f"""
-                SELECT error_code,
-                       failure_phase,
-                       upstream_diagnostic_json ->> 'reason' AS reason,
-                       count(*) AS total
-                FROM analysis_tasks
-                WHERE status = 'FAILED'
-                  AND {_day_expr("created_at")} >=
-                      (now() AT TIME ZONE 'Asia/Shanghai')::date - 6
-                GROUP BY 1, 2, 3
-                ORDER BY total DESC, error_code ASC, failure_phase ASC
-                LIMIT 3
-                """
-            ).fetchall()
+            {"error_code": row[0], "failure_phase": row[1], "reason": row[2], "count": int(row[3])}
+            for row in failures
         ]
         reconciliation_problems = _reconciliation_problem_count(conn)
         unconfigured_rates = len(unconfigured_cost_services(BusinessConnection.postgres(conn)))
@@ -244,8 +159,6 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
         }
         for row in trend_rows
     ]
-    generation_count = int(today_generation[0]) + int(today_oral[0])
-    succeeded = int(today_generation[1]) + int(today_oral[1])
     margin = today_financial.get("profit_margin")
     return {
         "today": {
@@ -264,8 +177,8 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
             "legacy_cost_records": today_financial.get("legacy_cost_count", 0),
             "legacy_settlements": today_financial.get("legacy_settlement_count", 0),
             "active_customers": active_customers,
-            "recharge_fen": today_recharge_fen,
-            "recharge_orders": today_recharge_orders,
+            "recharge_fen": int(recharge[0]),
+            "recharge_orders": int(recharge[1]),
         },
         "trend": trend,
         "todos": {

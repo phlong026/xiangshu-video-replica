@@ -368,7 +368,17 @@ def test_failed_todo_counts_oral_failures_when_no_video_failed(
         assert response.json()["trend"][-1]["failed"] == 1
         with psycopg.connect(dashboard_pg_dsn, autocommit=True) as conn:
             conn.execute(
-                "UPDATE oral_tasks SET status = 'SUCCEEDED' WHERE id = 'dashboard-oral-failed'"
+                "UPDATE oral_tasks SET created_at=(now()+interval '2 days')::text "
+                "WHERE id='dashboard-oral-failed'"
+            )
+            future = client.get("/api/control/dashboard/summary", headers=admin_headers).json()
+            # 既有待办只设起点，趋势和今日合计都有自然日终点。
+            assert future["todos"]["failed_tasks_7d"] == 1
+            assert future["today"]["generation_count"] == 2
+            assert future["trend"][-1]["failed"] == 0
+            conn.execute(
+                "UPDATE oral_tasks SET status='SUCCEEDED',created_at=now()::text "
+                "WHERE id='dashboard-oral-failed'"
             )
         succeeded = client.get("/api/control/dashboard/summary", headers=admin_headers).json()
         assert succeeded["today"]["succeeded"] == 2
@@ -731,6 +741,16 @@ def test_dashboard_surfaces_analysis_failures_with_upstream_reasons(
         assert reasons[1]["failure_phase"] == "network"
         assert reasons[1]["reason"] == "URLError"
         assert reasons[1]["count"] == 1
+        with psycopg.connect(dashboard_pg_dsn, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id, "
+                "duration_seconds, status, attempt, error_code, failure_phase, retryable) "
+                "SELECT 'dash-analysis-extra-'||n,'p1','dash-analysis-asset','cust_1',8,"
+                "'FAILED',1,'OTHER_'||n,'http',1 FROM generate_series(1,2) n"
+            )
+        todos = client.get("/api/control/dashboard/summary", headers=admin_headers).json()["todos"]
+        assert todos["analysis_failures_7d"] == 5
+        assert len(todos["analysis_failure_reasons"]) == 3
     finally:
         with psycopg.connect(dashboard_pg_dsn, autocommit=True) as conn:
             conn.execute("DELETE FROM analysis_tasks WHERE id LIKE 'dash-analysis-%'")
