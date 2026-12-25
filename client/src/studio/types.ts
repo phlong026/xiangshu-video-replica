@@ -496,6 +496,7 @@ export type LivePanel =
   | "analysis";
 export type StudioContextValue = {
   extractionProgress?: CopyExtractionProgress;
+  readHomepage?: typeof import("./live").loadViralVideos;
   requireLogin?: () => void;
   state: StudioState;
   data: StudioData;

@@ -62,33 +62,30 @@ export function ViralRecommendations() {
 }
 
 function HomepageRecommendations() {
-  const { data, navigate, review } = useStudio();
+  const {
+    data,
+    navigate,
+    review,
+    readHomepage = loadViralVideos,
+  } = useStudio();
   const favoriteButton = useFavoriteButton();
   const [homepage, setHomepage] = useState<HomepageResult>();
   const [loading, setLoading] = useState(!review);
   const [now, setNow] = useState(Date.now);
   const [favorites, setFavorites] = useState<Record<string, boolean>>({});
-  const [requestVersion, setRequestVersion] = useState(0);
-  const requestVersionRef = useRef(0);
+  const version = useRef(0);
   // 真实模式每次进入都先读当前精选，不用启动缓存闪回已下架内容。
   const source = review ? data.homepageVideos : homepage?.videos;
+  const timing = review ? undefined : homepage?.timing;
 
   const refresh = useCallback(() => {
     setNow(Date.now());
     if (review) return;
-    const version = ++requestVersionRef.current;
-    setRequestVersion(version);
-  }, [review]);
-
-  useEffect(() => {
-    if (review) return;
-    let cancelled = false;
-    const isCurrent = () =>
-      !cancelled && requestVersion === requestVersionRef.current;
+    const request = ++version.current;
     setLoading(true);
-    void loadViralVideos()
+    void readHomepage()
       .then((result) => {
-        if (!isCurrent()) return;
+        if (request !== version.current) return;
         setHomepage(result);
         setNow(Date.now());
       })
@@ -96,41 +93,40 @@ function HomepageRecommendations() {
         // 查询失败保留最近一次确认的集合，不退回共享缓存复活已隐藏内容。
       })
       .finally(() => {
-        if (isCurrent()) setLoading(false);
+        if (request === version.current) setLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [requestVersion, review]);
+  }, [review, readHomepage]);
 
   useEffect(() => {
+    refresh();
     const onVisibility = () => {
       if (document.visibilityState === "visible") refresh();
     };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      version.current++;
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [refresh]);
 
+  // 预览用本地时间推进，真实模式只根据新回执重排，避免失败时反复补查同一个边界。
+  const reviewTime = review ? now : 0;
   useEffect(() => {
-    if (review || !homepage) return;
-    const clientNow = Date.now();
-    const boundaries = homepage.videos
+    const clientNow = Math.max(Date.now(), reviewTime);
+    const boundaries = (source ?? [])
       .flatMap((video) =>
         [video.homepageStartsAt, video.homepageEndsAt].map(
           (value) =>
-            Date.parse(value ?? "") +
-            clockOffset(video.platformKey, homepage.timing),
+            Date.parse(value ?? "") + clockOffset(video.platformKey, timing),
         ),
       )
       .filter((value) => Number.isFinite(value) && value > clientNow);
-    for (const timing of homepage.timing ?? []) {
+    for (const item of timing ?? []) {
       const boundary =
-        Date.parse(timing.nextChangeAt ?? "") +
-        clockOffset(timing.platformKey, homepage.timing);
+        Date.parse(item.nextChangeAt ?? "") +
+        clockOffset(item.platformKey, timing);
       // 较早返回的平台可能已跨过边界：此时立即补查，不能因聚合耗时丢掉排期。
       if (Number.isFinite(boundary)) boundaries.push(boundary);
     }
@@ -143,27 +139,7 @@ function HomepageRecommendations() {
       ),
     );
     return () => window.clearTimeout(timer);
-  }, [homepage, refresh, review]);
-
-  useEffect(() => {
-    if (!review) return;
-    const clientNow = Date.now();
-    const boundaries = (data.homepageVideos ?? [])
-      .flatMap((video) => [video.homepageStartsAt, video.homepageEndsAt])
-      .map((value) => Date.parse(value ?? ""))
-      .filter(
-        (value) => Number.isFinite(value) && value > now && value > clientNow,
-      );
-    if (!boundaries.length) return;
-    const timer = window.setTimeout(
-      refresh,
-      Math.max(
-        0,
-        Math.min(Math.min(...boundaries) - Date.now(), 2_147_000_000),
-      ),
-    );
-    return () => window.clearTimeout(timer);
-  }, [data.homepageVideos, now, refresh, review]);
+  }, [source, timing, refresh, reviewTime]);
 
   const videos = selectHomepageVideos(
     (source ?? []).filter(
@@ -171,7 +147,7 @@ function HomepageRecommendations() {
         video.homepageFeatured &&
         isPublishedViralVideo(
           video,
-          now - (review ? 0 : clockOffset(video.platformKey, homepage?.timing)),
+          now - clockOffset(video.platformKey, timing),
         ),
     ),
   );

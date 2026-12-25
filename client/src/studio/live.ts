@@ -1623,7 +1623,10 @@ async function retryOnce<T>(factory: () => Promise<T>): Promise<T> {
 
 export async function loadStudioData(
   currentUser: CurrentUser,
-  options: { includeViral?: boolean } = {},
+  options: {
+    includeViral?: boolean;
+    readHomepage?: typeof loadViralVideos;
+  } = {},
 ): Promise<StudioData> {
   const [
     projectsResult,
@@ -1641,7 +1644,7 @@ export async function loadStudioData(
     retryOnce(loadMoreOralTasks),
     options.includeViral === false
       ? Promise.resolve({ videos: [], errors: [] })
-      : retryOnce(loadViralVideos),
+      : retryOnce(options.readHomepage ?? loadViralVideos),
     retryOnce(loadVideoMaterialMetadata),
   ]);
   const errors: string[] = [];

@@ -997,6 +997,12 @@ describe("V1.4 workspace integration", () => {
     );
     await act(async () => {});
     const before = api.listViralVideos.mock.calls.length;
+    expect(before).toBe(3 * live.loadStudioData.mock.calls.length);
+    for (const platform of ["douyin", "wechat_channels", "xiaohongshu"]) {
+      expect(api.listViralVideos).toHaveBeenCalledWith(platform, "hot", {
+        featuredOnly: true,
+      });
+    }
     live.loadViralVideos.mockImplementationOnce(loaders.loadViralVideos);
     await act(async () => window.dispatchEvent(new Event("focus")));
     expect(api.listViralVideos).toHaveBeenCalledTimes(before + 3);
@@ -1012,6 +1018,7 @@ describe("V1.4 workspace integration", () => {
     await waitFor(() =>
       expect(live.loadStudioData).toHaveBeenCalledWith(reviewUser, {
         includeViral: true,
+        readHomepage: expect.any(Function),
       }),
     );
     const nav = within(screen.getByRole("navigation", { name: "主要导航" }));

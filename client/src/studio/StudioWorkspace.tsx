@@ -72,6 +72,7 @@ import {
   loadProjectDraft,
   loadSavedScriptList,
   loadStudioData,
+  loadViralVideos,
   mergePolledTasks,
   persistCloudDraft,
   persistSavedScript,
@@ -1398,6 +1399,24 @@ export function StudioWorkspace({
     }
   };
 
+  // 仅合并同一工作台、同一账号在本轮启动时的同步读取。重新入页、聚焦和到期补查都重新请求。
+  const opening = useRef<{
+    accountId: string;
+    request: ReturnType<typeof loadViralVideos>;
+  } | null>(null);
+  const readHomepage = useCallback(() => {
+    if (opening.current?.accountId !== currentUser.id) {
+      opening.current = {
+        accountId: currentUser.id,
+        request: loadViralVideos(),
+      };
+      queueMicrotask(() => {
+        opening.current = null;
+      });
+    }
+    return opening.current.request;
+  }, [currentUser.id]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: revision explicitly requests a full reload.
   useEffect(() => {
     if (review) return;
@@ -1411,7 +1430,10 @@ export function StudioWorkspace({
       ...(sameAccount ? previous : emptyData),
       loading: true,
     }));
-    const coreLoad = loadStudioData(workspaceUser, { includeViral: true });
+    const coreLoad = loadStudioData(workspaceUser, {
+      includeViral: true,
+      readHomepage,
+    });
     void coreLoad
       .then((result) => {
         if (active)
@@ -1437,7 +1459,7 @@ export function StudioWorkspace({
     // MATERIAL-PERF-C（P0-5）：bootstrap 只随 user.id 重跑——profile 异步到达
     // 只改 display_name/username，若随整个 workspaceUser 依赖会把首屏全量
     // 加载整体重跑一遍（double bootstrap，第一遍全部作废）。
-  }, [review, workspaceUser.id, revision]);
+  }, [review, workspaceUser.id, revision, readHomepage]);
 
   // Discard in-flight responses after account/role changes and avoid overlapping polls.
   useEffect(() => {
@@ -2296,6 +2318,7 @@ export function StudioWorkspace({
   );
   const context: StudioContextValue = {
     extractionProgress: progress,
+    readHomepage,
     state,
     data,
     review,
