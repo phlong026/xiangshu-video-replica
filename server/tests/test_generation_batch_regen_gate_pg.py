@@ -707,3 +707,55 @@ def test_refresh_does_not_publish_progress_with_invalid_task_json(
         with pytest.raises(json.JSONDecodeError):
             generation.refresh_batch_status(BusinessConnection.postgres(raw), batch_id="bad")
         assert tuple(raw.execute("SELECT status FROM generation_batches").fetchone()) == ("FAILED",)
+
+
+def test_reconcile_takeover_fences_old_query_and_result(paid_dsn: str) -> None:
+    with psycopg.connect(paid_dsn, connect_timeout=5) as raw:
+        seed_paid_source(raw, "source")
+        raw.execute("UPDATE generation_tasks SET status='SUBMISSION_UNCERTAIN' WHERE id='source-1'")
+        conn = BusinessConnection.postgres(raw)
+        request = generation.ReconcileGenerationTaskRequest(idempotency_key="one-receipt")
+
+        def enqueue() -> str:
+            return str(
+                generation.enqueue_generation_reconcile_operation(
+                    conn,
+                    task_id="source-1",
+                    batch_id="source",
+                    project_id="paid-project",
+                    actor=OWNER,
+                    request=request,
+                    commit=False,
+                )["id"]
+            )
+
+        operation = enqueue()
+        assert enqueue() == operation
+        first = generation.acquire_generation_reconcile_operation(conn, worker_id="same")
+        assert first is not None
+        work = generation.prepare_generation_reconcile_operation(
+            conn, lease=first, provider_factory=lambda *_: generation.FakeH3Provider()
+        )
+        raw.execute("UPDATE generation_task_operations SET locked_until='2000-01-01 00:00:00'")
+        second = generation.acquire_generation_reconcile_operation(conn, worker_id="same")
+        assert second is not None and second.attempt == first.attempt + 1
+        with pytest.raises(HTTPException) as stale_query:
+            generation.prepare_generation_reconcile_operation(
+                conn, lease=first, provider_factory=lambda *_: pytest.fail("旧尝试不能再查询回执")
+            )
+        with pytest.raises(HTTPException) as stale_result:
+            generation.complete_generation_reconcile_operation(
+                conn, work=work, outcome=generation.ReconcileOperationOutcome(status="FAILED")
+            )
+        for error in (stale_query, stale_result):
+            assert error.value.status_code == 409
+            assert error.value.detail["code"] == "RECONCILE_RESERVATION_LOST"
+        assert (
+            raw.execute("SELECT status FROM generation_tasks WHERE id='source-1'").fetchone()[0]
+            == "SUBMISSION_UNCERTAIN"
+        )
+        assert (
+            raw.execute("SELECT result_status FROM generation_task_operations").fetchone()[0]
+            == "PENDING"
+        )
+        assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone()[0] == 0
