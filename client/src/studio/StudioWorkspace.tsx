@@ -596,6 +596,7 @@ export function StudioWorkspace({
     generationDialogRevisionRef.current += 1;
     generationRef.current = undefined;
     setGeneration(undefined);
+    setQuote(idleQuote);
   }, []);
   useEffect(() => {
     mountedRef.current = true;
@@ -736,16 +737,15 @@ export function StudioWorkspace({
     if (currentUser.role !== "auditor") return;
     window.clearTimeout(draftSaveTimerRef.current);
     draftSaveTimerRef.current = undefined;
-    generationRef.current = undefined;
+    closeGenerationDialog();
     oralSubmissionRef.current = null;
     videoSubmissionRef.current = null;
     oralSubmittingRef.current = false;
     videoSubmittingRef.current = false;
     setPicker(undefined);
-    setGeneration(undefined);
     setOralSubmitting(false);
     setVideoSubmitting(false);
-  }, [currentUser.role]);
+  }, [currentUser.role, closeGenerationDialog]);
 
   const restoreDraftAssets = useCallback(
     async (draft: StudioDraft) => {
@@ -1030,7 +1030,8 @@ export function StudioWorkspace({
     : null;
   useEffect(() => {
     void quoteRevision;
-    if (review || (!videoInput && oralScript === undefined)) {
+    if (!videoInput && oralScript === undefined) return;
+    if (review) {
       setQuote(idleQuote);
       return;
     }
@@ -1940,7 +1941,9 @@ export function StudioWorkspace({
           }
         }
       }
-      if (kind === "数字人口播" || kind === "视频生成") setQuote(loadingQuote);
+      setQuote(
+        kind === "数字人口播" || kind === "视频生成" ? loadingQuote : idleQuote,
+      );
       generationDialogRevisionRef.current += 1;
       generationRef.current = kind;
       setVideoSubmitError("");

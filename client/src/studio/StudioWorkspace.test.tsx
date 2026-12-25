@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { Profiler, StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationPriceQuote, ViralVideoItem } from "../api";
 import { measureStudio } from "../test/measureStudio";
@@ -4830,7 +4830,17 @@ describe("视频生成（C2 独立创作）", () => {
 
   it("工作台基准：重复打开视频报价不提交，修改时长后仅接受当前报价", async () => {
     live.loadStudioData.mockResolvedValue(emptyStudioData);
-    render(<StudioWorkspace currentUser={reviewUser} />);
+    let renders = 0;
+    render(
+      <Profiler
+        id="quote"
+        onRender={() => {
+          renders++;
+        }}
+      >
+        <StudioWorkspace currentUser={reviewUser} />
+      </Profiler>,
+    );
     await openVideoPage();
     act(() => currentExtractionContext().patchDraft({ prompt: "庭院" }));
     const open = () =>
@@ -4848,7 +4858,10 @@ describe("视频生成（C2 独立创作）", () => {
         await open();
         close();
       },
-      () => ({ quotes: api.getGenerationPriceQuote.mock.calls.length }),
+      () => ({
+        quotes: api.getGenerationPriceQuote.mock.calls.length,
+        renders,
+      }),
     );
     let finish!: () => void;
     api.getGenerationPriceQuote.mockImplementationOnce(
