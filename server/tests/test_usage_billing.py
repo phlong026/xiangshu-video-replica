@@ -1292,17 +1292,27 @@ def test_shanghai_range_includes_leap_day_and_has_exclusive_upper_bound():
 
 
 def test_customer_catalog_never_exposes_supplier_costs(client, route_state):
+    from app.billing_catalog import retail_snapshot
     from app.billing_routes import router
 
     client.app.include_router(router)
+    assert client.get("/api/customer/billing/catalog").status_code in {401, 403}
     headers, _ = account(client)
     with psycopg.connect(route_state) as raw:
         raw.execute(
             "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) VALUES "
-            "('analysis',true,7,3.251)"
+            "('analysis',true,7,3.251), ('first_frame',false,17,0), "
+            "('character',true,0,0), ('oral',true,1.25,0)"
         )
+        conn = BusinessConnection.postgres(raw)
+        expected = [
+            retail_snapshot(conn, key, 1)
+            for key, service in SERVICES.items()
+            if service.customer_charge_allowed
+        ]
     response = client.get("/api/customer/billing/catalog", headers=headers)
     assert response.status_code == 200, response.text
+    assert [item["quote"] for item in response.json()["services"]] == expected
     assert "unit_cost_fen" not in response.text
     assert "3.251" not in response.text
     assert '"provider"' not in response.text

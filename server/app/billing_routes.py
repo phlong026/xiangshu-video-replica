@@ -24,7 +24,15 @@ from app.admin_auth_routes import (
 )
 from app.admin_export_guard import guard_admin_export
 from app.admin_write_contract import AdminWriteContract, write_with_idempotency
-from app.billing_catalog import SERVICES, Tariff, read_tariff, retail_snapshot
+from app.billing_catalog import (
+    SERVICES,
+    RetailPrice,
+    Tariff,
+    read_retail_price,
+    read_tariff,
+    read_tariffs,
+    retail_snapshot,
+)
 from app.billing_history import pricing_versions, retail_version, tariff_versions
 from app.billing_reports import (
     BillingAttention,
@@ -324,12 +332,13 @@ def catalog(conn: BusinessConnection, *, admin: bool) -> list[dict[str, Any]]:
                 "FROM billing_tariffs t LEFT JOIN users u ON u.id = t.updated_by_user_id"
             ).fetchall()
         }
-    for key, service in SERVICES.items():
-        if not admin and not service.customer_charge_allowed:
-            continue
-        # Global pricing always precedes the tariff lock, matching admin writes.
-        quote = retail_snapshot(conn, key, 1) if not admin else None
-        tariff = read_tariff(conn, key)
+    # 管理端已在 admin_catalog_response 读取定价。两端均先锁定价，再锁费率。
+    config = None if admin else read_pricing(conn)[1]
+    visible = [key for key, service in SERVICES.items() if admin or service.customer_charge_allowed]
+    tariffs = read_tariffs(conn, visible)
+    for key in visible:
+        service = SERVICES[key]
+        tariff = tariffs.get(key)
         item: dict[str, Any] = {
             "service": key,
             "name": service.name,
@@ -349,7 +358,7 @@ def catalog(conn: BusinessConnection, *, admin: bool) -> list[dict[str, Any]]:
             item["updated_by_user_id"] = editor[2] if editor is not None else None
             item["updated_by"] = (editor[3] or None) if editor is not None else None
         else:
-            item["quote"] = quote
+            item["quote"] = RetailPrice(key, config, tariff).snapshot(1)
         result.append(item)
     return result
 
@@ -577,12 +586,12 @@ def _billing_quote_result(
     business_conn = BusinessConnection.postgres(conn)
     now = conn.execute("SELECT clock_timestamp()").fetchone()
     assert now is not None
-    snapshot = retail_snapshot(business_conn, service, units, user_id=customer, at_time=now[0])
+    price = read_retail_price(business_conn, service, user_id=customer, at_time=now[0])
+    snapshot = price.snapshot(units)
     # 独立的一单位计价保留取整/最低扣费规则，不能用总额除数量冒充最终单价。
-    single = retail_snapshot(business_conn, service, Decimal(1), user_id=customer, at_time=now[0])
-    tariff = read_tariff(business_conn, service)
-    _, config = read_pricing(business_conn)
-    points_per_yuan = config.points_per_yuan if config else None
+    single = price.snapshot(1)
+    tariff = price.tariff
+    points_per_yuan = price.config.points_per_yuan if price.config else None
     credits = Decimal(str(snapshot["credits"]))
     single_credits = Decimal(str(single["credits"]))
     unit_cost = tariff.unit_cost_fen if tariff and tariff.unit_cost_fen is not None else None
@@ -656,7 +665,7 @@ def billing_quote(
     """价格试算（只读）：输入客户（可选）、业务、数量，输出原价、命中折扣、
     实扣积分、折合金额、我方成本与毛利。
 
-    计算必须调用与结算同一套计价函数（``retail_snapshot``），前端不复刻公式
+    计算必须调用与结算同一套计价函数（``RetailPrice.snapshot``），前端不复刻公式
     （方案 P1 验收：试算与实际扣费一致）。写契约仅用于留痕与幂等——本接口
     不落任何业务数据。
     """
