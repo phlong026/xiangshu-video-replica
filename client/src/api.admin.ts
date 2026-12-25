@@ -25,6 +25,14 @@ import {
   setAdminCsrfToken,
 } from "./api";
 import { apiBaseUrl } from "./apiBase";
+import {
+  type AdjustmentFilters,
+  adjustmentQuery,
+  type GenerationRecordFilters,
+  type GenerationRecordListOptions,
+  generationRecordsPath,
+  getPath,
+} from "./apiQuery";
 import { createControlRequest } from "./controlRequest";
 import type { components } from "./generated/api";
 
@@ -1118,38 +1126,30 @@ export interface CustomerListOptions {
 export async function listCustomers(
   options: CustomerListOptions = {},
 ): Promise<CustomerListResponse> {
-  const params = new URLSearchParams();
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  if (options.username_filter) params.set("username", options.username_filter);
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.status) params.set("status", options.status);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  if (options.balanceMin !== undefined)
-    params.set("balance_min", String(options.balanceMin));
-  if (options.balanceMax !== undefined)
-    params.set("balance_max", String(options.balanceMax));
-  if (options.sort && options.sort !== "activated")
-    params.set("sort", options.sort);
-  if (options.direction) params.set("direction", options.direction);
-  if (options.attention) params.set("attention", options.attention);
-  if (options.lowBalanceThreshold !== undefined)
-    params.set("low_balance_threshold", String(options.lowBalanceThreshold));
-  if (options.tag) params.set("tag", options.tag);
-  if (options.ownerUserId) params.set("owner_user_id", options.ownerUserId);
-
-  const response = await requestControl(
-    `/api/control/customers?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/customers",
+      {
+        limit: options.limit,
+        offset: options.offset,
+        username: options.username_filter,
+        user_id: options.userId,
+        status: options.status,
+        created_from: options.createdFrom,
+        created_to: options.createdTo,
+        balance_min: options.balanceMin,
+        balance_max: options.balanceMax,
+        sort: options.sort !== "activated" ? options.sort : undefined,
+        direction: options.direction,
+        attention: options.attention,
+        low_balance_threshold: options.lowBalanceThreshold,
+        tag: options.tag,
+        owner_user_id: options.ownerUserId,
+      },
+      "?",
+    ),
+    "读取客户列表失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取客户列表失败");
-  }
-
-  return response.json() as Promise<CustomerListResponse>;
 }
 
 /** 客户暂停 / 恢复（方案 P1 客户管理第 4 主操作）：
@@ -1235,14 +1235,10 @@ export type CustomerUnitPrice = RequiredFields<
 export async function fetchCustomerUnitPrice(
   userId: string,
 ): Promise<CustomerUnitPrice> {
-  const response = await requestControl(
+  return adminRead(
     `/api/control/customers/${encodeURIComponent(userId)}/unit-price`,
-    { method: "GET" },
+    "读取客户单价失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取客户单价失败");
-  }
-  return response.json() as Promise<CustomerUnitPrice>;
 }
 
 /**
@@ -1452,26 +1448,22 @@ export interface DeviceListOptions {
 export async function listDevices(
   options: DeviceListOptions = {},
 ): Promise<DeviceListResponse> {
-  const params = new URLSearchParams();
-  if (options.status) params.set("status", options.status);
-  if (options.platform) params.set("platform", options.platform);
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.keyword) params.set("keyword", options.keyword);
-  if (options.attention) params.set("attention", options.attention);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
-  const response = await requestControl(
-    `/api/control/devices?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/devices",
+      {
+        status: options.status,
+        platform: options.platform,
+        user_id: options.userId,
+        keyword: options.keyword,
+        attention: options.attention,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
+    "读取设备列表失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取设备列表失败");
-  }
-
-  return response.json() as Promise<DeviceListResponse>;
 }
 
 export interface DeviceOperationResult {
@@ -1536,31 +1528,22 @@ export interface AdjustmentListItem {
   balance_after?: number | null;
 }
 
-export interface GlobalAdjustmentListOptions extends AdjustmentListOptions {
-  actorUsername?: string;
-  targetUsername?: string;
-  sourceDocumentType?: string;
-  createdFrom?: string;
-  createdTo?: string;
-}
+export type GlobalAdjustmentListOptions = AdjustmentListOptions &
+  AdjustmentFilters;
 
 export async function listAllAdminAdjustments(
   options: GlobalAdjustmentListOptions = {},
 ): Promise<AdjustmentListResponse> {
-  const params = new URLSearchParams();
-  if (options.actorUsername)
-    params.set("actor_username", options.actorUsername);
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.sourceDocumentType)
-    params.set("source_document_type", options.sourceDocumentType);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  return adminRead<AdjustmentListResponse>(
-    `/api/control/adjustments?${params.toString()}`,
+  return adminRead(
+    getPath(
+      "/api/control/adjustments",
+      {
+        ...adjustmentQuery(options),
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取调账记录失败",
   );
 }
@@ -1604,14 +1587,12 @@ export interface AnnouncementPage {
 export async function listAnnouncements(
   options: { includeOffline?: boolean; limit?: number; offset?: number } = {},
 ): Promise<AnnouncementPage> {
-  const params = new URLSearchParams();
-  if (options.includeOffline === false) params.set("include_offline", "false");
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  const query = params.toString();
   return adminRead(
-    `/api/control/announcements${query ? `?${query}` : ""}`,
+    getPath("/api/control/announcements", {
+      include_offline: options.includeOffline === false ? false : undefined,
+      limit: options.limit,
+      offset: options.offset,
+    }),
     "读取公告失败",
   );
 }
@@ -1736,17 +1717,15 @@ export async function listTrainingMaterials(
     offset?: number;
   } = {},
 ): Promise<TrainingMaterialPage> {
-  const params = new URLSearchParams();
-  if (options.includeHidden === false) params.set("include_hidden", "false");
-  if (options.folderId) params.set("folder_id", options.folderId);
-  if (options.tag) params.set("tag", options.tag);
-  if (options.search?.trim()) params.set("search", options.search.trim());
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  const query = params.toString();
   return adminRead(
-    `/api/control/training-materials${query ? `?${query}` : ""}`,
+    getPath("/api/control/training-materials", {
+      include_hidden: options.includeHidden === false ? false : undefined,
+      folder_id: options.folderId,
+      tag: options.tag,
+      search: options.search?.trim(),
+      limit: options.limit,
+      offset: options.offset,
+    }),
     "读取培训素材失败",
   );
 }
@@ -1980,13 +1959,12 @@ export async function updateCustomerOpsParams(input: {
 export async function listCustomerLifecycle(
   options: { stage?: string; limit?: number; offset?: number } = {},
 ): Promise<CustomerLifecycleResponse> {
-  const params = new URLSearchParams();
-  if (options.stage) params.set("stage", options.stage);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
   return adminRead(
-    `/api/control/customers/lifecycle?${params.toString()}`,
+    getPath(
+      "/api/control/customers/lifecycle",
+      { stage: options.stage, limit: options.limit, offset: options.offset },
+      "?",
+    ),
     "读取客户运营数据失败",
   );
 }
@@ -2065,13 +2043,13 @@ export async function listAdminReplicaPipelines(options?: {
   limit?: number;
   offset?: number;
 }): Promise<AdminReplicaPipelines> {
-  const params = new URLSearchParams();
-  if (options?.status) params.set("status", options.status);
-  if (options?.q?.trim()) params.set("q", options.q.trim());
-  params.set("limit", String(options?.limit ?? 50));
-  params.set("offset", String(options?.offset ?? 0));
   return adminRead(
-    `/api/control/replica-pipelines?${params.toString()}`,
+    getPath("/api/control/replica-pipelines", {
+      status: options?.status,
+      q: options?.q?.trim(),
+      limit: options?.limit ?? 50,
+      offset: options?.offset ?? 0,
+    }),
     "读取复刻任务失败",
   );
 }
@@ -2106,13 +2084,16 @@ export async function listPublishStats(
   limit: number;
   offset: number;
 }> {
-  const params = new URLSearchParams();
-  if (options.username) params.set("username", options.username);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
   return adminRead(
-    `/api/control/publish-stats?${params.toString()}`,
+    getPath(
+      "/api/control/publish-stats",
+      {
+        username: options.username,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取发布成效失败",
   );
 }
@@ -2352,15 +2333,17 @@ export async function listRefunds(
     offset?: number;
   } = {},
 ): Promise<RefundListResponse> {
-  const params = new URLSearchParams();
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.executed) params.set("executed", options.executed);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  return adminRead<RefundListResponse>(
-    `/api/control/refunds?${params.toString()}`,
+  return adminRead(
+    getPath(
+      "/api/control/refunds",
+      {
+        target_username: options.targetUsername,
+        executed: options.executed,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取退款清单失败",
   );
 }
@@ -2477,22 +2460,18 @@ export interface CustomerSessionListOptions {
 export async function listLiveSessions(
   options: { keyword?: string; limit?: number; offset?: number } = {},
 ): Promise<CustomerSessionListResponse> {
-  const params = new URLSearchParams();
-  if (options.keyword) params.set("keyword", options.keyword);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
-  const response = await requestControl(
-    `/api/control/customer-sessions/live?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/customer-sessions/live",
+      {
+        keyword: options.keyword,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
+    "读取在线会话失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取在线会话失败");
-  }
-
-  return response.json() as Promise<CustomerSessionListResponse>;
 }
 
 /**
@@ -2510,16 +2489,10 @@ export async function listCustomerSessions(
   if (options.offset !== undefined)
     params.set("offset", String(options.offset));
 
-  const response = await requestControl(
+  return adminRead(
     `/api/control/customers/${encodeURIComponent(userId)}/sessions?${params.toString()}`,
-    { method: "GET" },
+    "读取客户会话失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取客户会话失败");
-  }
-
-  return response.json() as Promise<CustomerSessionListResponse>;
 }
 
 export async function revokeCustomerSession(
@@ -2627,64 +2600,52 @@ export async function getGenerationRecordHistory(
   measurementStartedAt: string;
   historyRule: string;
 }> {
-  const response = await requestControl(
+  return adminRead(
     `/api/control/generation-records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}/history?limit=20&offset=${offset}`,
-    { method: "GET" },
+    "读取状态历史失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取状态历史失败");
-  return response.json();
+}
+
+function auditQuery(options: AuditLogOptions, view: "list" | "csv") {
+  // 导出只按用户名筛选，不发送用户 ID 或分页。
+  return {
+    scope: options.scope,
+    event_type: options.eventType,
+    event_group: options.eventGroup,
+    actor_user_id: view === "list" ? options.actorUserId : undefined,
+    target_user_id: view === "list" ? options.targetUserId : undefined,
+    actor_username: options.actorUsername,
+    target_username: options.targetUsername,
+    created_from: options.createdFrom,
+    created_to: options.createdTo,
+  };
 }
 
 export async function listAuditLog(
   options: AuditLogOptions = {},
 ): Promise<AuditLogResponse> {
-  const params = new URLSearchParams();
-  if (options.scope) params.set("scope", options.scope);
-  if (options.eventType) params.set("event_type", options.eventType);
-  if (options.eventGroup) params.set("event_group", options.eventGroup);
-  if (options.actorUserId) params.set("actor_user_id", options.actorUserId);
-  if (options.targetUserId) params.set("target_user_id", options.targetUserId);
-  if (options.actorUsername)
-    params.set("actor_username", options.actorUsername);
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
-  const response = await requestControl(
-    `/api/control/audit-log?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/audit-log",
+      {
+        ...auditQuery(options, "list"),
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
+    "读取审计日志失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取审计日志失败");
-  }
-
-  return response.json() as Promise<AuditLogResponse>;
 }
 
 /** 审计导出（方案 P1）：与列表同筛选口径的 audit-log.csv。 */
 export async function downloadAuditLogCsv(
   options: AuditLogOptions = {},
 ): Promise<void> {
-  const params = new URLSearchParams();
-  if (options.scope) params.set("scope", options.scope);
-  if (options.eventType) params.set("event_type", options.eventType);
-  if (options.eventGroup) params.set("event_group", options.eventGroup);
-  if (options.actorUsername)
-    params.set("actor_username", options.actorUsername);
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  const suffix = params.toString() ? `?${params.toString()}` : "";
-  const response = await requestControl(`/api/control/audit-log.csv${suffix}`, {
-    method: "GET",
-  });
+  const response = await requestControl(
+    getPath("/api/control/audit-log.csv", auditQuery(options, "csv")),
+    { method: "GET" },
+  );
   if (!response.ok) {
     throw new Error(`下载审计导出失败（${response.status}）`);
   }
@@ -2708,82 +2669,18 @@ export type AdminGenerationRecordSummary =
 export type AdminGenerationRecordSummaryCards = AdminGenerationRecordSummary;
 
 export async function getAdminGenerationRecords(
-  options: {
-    limit?: number;
-    offset?: number;
-    username?: string;
-    projectName?: string;
-    userId?: string;
-    status?: string;
-    recordType?: string;
-    failurePhase?: string;
-    diagnostics?: boolean;
-    failureCategory?: string;
-    taskRef?: string;
-    createdFrom?: string;
-    createdTo?: string;
-  } = {},
+  options: GenerationRecordListOptions = {},
 ): Promise<AdminGenerationRecordPage> {
-  const params = new URLSearchParams({
-    limit: String(options.limit ?? 50),
-    offset: String(options.offset ?? 0),
-  });
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.username) params.set("username", options.username);
-  if (options.projectName) params.set("project_name", options.projectName);
-  if (options.status) params.set("status", options.status);
-  if (options.recordType) params.set("record_type", options.recordType);
-  if (options.diagnostics) params.set("diagnostics", "true");
-  if (options.failureCategory)
-    params.set("failure_category", options.failureCategory);
-  if (options.failurePhase) params.set("failure_phase", options.failurePhase);
-  // P0-9 检索：服务端 task_ref 口径按任务编号匹配。
-  if (options.taskRef) params.set("task_ref", options.taskRef);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  const response = await requestControl(
-    `/api/control/generation-records?${params.toString()}`,
-    { method: "GET" },
-  );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取生成记录失败");
-  }
-  return response.json() as Promise<AdminGenerationRecordPage>;
+  return adminRead(generationRecordsPath("list", options), "读取生成记录失败");
 }
 
 export async function getAdminGenerationRecordSummary(
-  options: {
-    username?: string;
-    projectName?: string;
-    userId?: string;
-    status?: string;
-    recordType?: string;
-    failurePhase?: string;
-    taskRef?: string;
-    createdFrom?: string;
-    createdTo?: string;
-  } = {},
+  options: GenerationRecordFilters = {},
 ): Promise<AdminGenerationRecordSummaryCards> {
-  const params = new URLSearchParams();
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.username) params.set("username", options.username);
-  if (options.projectName) params.set("project_name", options.projectName);
-  if (options.status) params.set("status", options.status);
-  if (options.recordType) params.set("record_type", options.recordType);
-  if (options.failurePhase) params.set("failure_phase", options.failurePhase);
-  // task_ref 与列表同发，聚合口径跟随筛选。
-  if (options.taskRef) params.set("task_ref", options.taskRef);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  const query = params.toString();
-  const response = await requestControl(
-    `/api/control/generation-records/summary${query ? `?${query}` : ""}`,
-    { method: "GET" },
+  return adminRead(
+    generationRecordsPath("summary", options),
+    "读取生成记录聚合失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取生成记录聚合失败");
-  }
-  return response.json() as Promise<AdminGenerationRecordSummaryCards>;
 }
 
 /** 告警总览单条（方案 P2）：四类告警（失败率/成本未配置/对账异常/高敏审计）。 */
@@ -2797,13 +2694,7 @@ export type AdminAlertsOverview = Omit<Schema["AlertsOverview"], "items"> & {
 };
 
 export async function getAlertsOverview(): Promise<AdminAlertsOverview> {
-  const response = await requestControl("/api/control/alerts/overview", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取告警总览失败");
-  }
-  return response.json() as Promise<AdminAlertsOverview>;
+  return adminRead("/api/control/alerts/overview", "读取告警总览失败");
 }
 
 // ---------------------------------------------------------------------------
@@ -3089,14 +2980,10 @@ export async function getAdminGenerationRecordCalls(
   const query = page
     ? `?limit=${encodeURIComponent(page.limit)}&offset=${encodeURIComponent(page.offset)}`
     : "";
-  const response = await requestControl(
+  return adminRead(
     `/api/control/generation-records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}/calls${query}`,
-    { method: "GET" },
+    "读取第三方调用记录失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取第三方调用记录失败");
-  }
-  return response.json() as Promise<AdminExternalCallList>;
 }
 
 /** 生成结果的派生缩略图（方案 P2-1）；没有可签的图时 `url` 为 null。 */
@@ -3113,14 +3000,10 @@ export async function getAdminGenerationRecordThumbnail(
   recordType: string,
   recordId: string,
 ): Promise<AdminGenerationRecordThumbnail> {
-  const response = await requestControl(
+  return adminRead(
     `/api/control/generation-records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}/thumbnail`,
-    { method: "GET" },
+    "读取生成结果缩略图失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取生成结果缩略图失败");
-  }
-  return response.json() as Promise<AdminGenerationRecordThumbnail>;
 }
 
 /**
@@ -3133,14 +3016,10 @@ export async function getAdminGenerationRecordThumbnail(
 export async function getExternalCallResponse(
   callId: string,
 ): Promise<AdminExternalCallResponse> {
-  const response = await requestControl(
+  return adminRead(
     `/api/control/external-calls/${encodeURIComponent(callId)}/response`,
-    { method: "GET" },
+    "读取调用原始响应失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取调用原始响应失败");
-  }
-  return response.json() as Promise<AdminExternalCallResponse>;
 }
 
 export interface FirstFrameReconcileResult {
@@ -3242,18 +3121,13 @@ export type AdminAnalysisDiagnostics = Schema["AnalysisDiagnosticsResponse"];
 export async function getAdminAnalysisDiagnostics(
   options: { taskId?: string; requestId?: string } = {},
 ): Promise<AdminAnalysisDiagnostics> {
-  const params = new URLSearchParams();
-  if (options.taskId) params.set("task_id", options.taskId);
-  if (options.requestId) params.set("request_id", options.requestId);
-  const query = params.toString();
-  const response = await requestControl(
-    `/api/control/analysis-diagnostics${query ? `?${query}` : ""}`,
-    { method: "GET" },
+  return adminRead(
+    getPath("/api/control/analysis-diagnostics", {
+      task_id: options.taskId,
+      request_id: options.requestId,
+    }),
+    "查询任务诊断失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "查询任务诊断失败");
-  }
-  return response.json() as Promise<AdminAnalysisDiagnostics>;
 }
 
 // ---------------------------------------------------------------------------
@@ -3493,13 +3367,10 @@ export function deactivateCustomerDiscount(
 // ---------------------------------------------------------------------------
 
 export async function fetchQueueMode(): Promise<boolean> {
-  const response = await requestControl("/api/control/settings/queue-mode", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取队列模式失败");
-  }
-  const payload = (await response.json()) as { fair_queue_enabled: boolean };
+  const payload = await adminRead<{ fair_queue_enabled: boolean }>(
+    "/api/control/settings/queue-mode",
+    "读取队列模式失败",
+  );
   return payload.fair_queue_enabled;
 }
 
@@ -3536,13 +3407,7 @@ export type ViralRuntimeControls = OptionalFields<
 };
 
 export async function fetchViralRuntimeControls(): Promise<ViralRuntimeControls> {
-  const response = await requestControl("/api/control/settings/viral", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取爆款视频运行状态失败");
-  }
-  return (await response.json()) as ViralRuntimeControls;
+  return adminRead("/api/control/settings/viral", "读取爆款视频运行状态失败");
 }
 
 export async function updateViralRuntimeControls(

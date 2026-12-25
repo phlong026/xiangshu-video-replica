@@ -506,6 +506,22 @@ describe("admin activation API adapter", () => {
     clearAdminActivationSession();
   });
 
+  it("缺少 URLSearchParams.size 时导出仍受筛选约束", async () => {
+    class LegacyParams extends URLSearchParams {}
+    Object.defineProperty(LegacyParams.prototype, "size", { value: undefined });
+    vi.stubGlobal("URLSearchParams", LegacyParams);
+    const fetchMock = vi.fn(
+      async (_url: string) => new Response(null, { status: 403 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      downloadGenerationRecordsCsv({ userId: "u/1" }),
+    ).rejects.toThrow("下载管理导出失败（403）");
+    expect(fetchMock.mock.calls[0][0]).toMatch(
+      /generation-records\.csv\?user_id=u%2F1$/,
+    );
+  });
+
   it("同一组生成记录筛选在列表、汇总和导出之间保持边界", async () => {
     const filters = {
       userId: "u/1",

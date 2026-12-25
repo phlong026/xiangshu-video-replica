@@ -2,6 +2,13 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { apiBaseUrl, resolveManagedMediaUrl } from "./apiBase";
 import {
+  type AdjustmentFilters,
+  adjustmentQuery,
+  type GenerationRecordFilters,
+  generationRecordsPath,
+  getPath,
+} from "./apiQuery";
+import {
   characterOperationDigest,
   finishCharacterOperation,
   openCharacterOperation,
@@ -9,7 +16,7 @@ import {
 } from "./characterTaskOperation";
 import { createControlRequest } from "./controlRequest";
 import { attachCustomerTaskReferences } from "./customerTaskReferences";
-import type { components } from "./generated/api";
+import type { components, paths } from "./generated/api";
 
 // MATERIAL-PERF-C（P0-6）：启动扇出约 20–40 个请求，5 秒硬超时会让任何一片
 // 慢请求把对应数据降级为空（首开缺内容）。默认放宽到 10 秒，配合 loadStudioData
@@ -604,31 +611,44 @@ export type CharacterVersionInput = {
 
 // 仅用于工作台中无额外请求头、无自定义超时的 JSON 接口。
 // 路径参数统一编码。生成接口沿用自己的冲突提示，管理端和客户中心不共用凭据。
-type ItemPath = `${string}/:id${string}`;
+type Method = "get" | "post" | "patch" | "delete";
+type Route<M extends Method> = {
+  [P in keyof paths]: paths[P][M] extends undefined
+    ? never
+    : P extends `${infer Prefix}/{${string}}${infer Suffix}`
+      ? `${Prefix}/:id${Suffix}`
+      : P;
+}[keyof paths];
+type ItemPath<M extends Method> = Extract<Route<M>, `${string}/:id${string}`>;
 
 function workspaceRequests(request: typeof requestApiJson) {
-  function item(path: ItemPath, id: string) {
+  function item(path: string, id: string) {
     return path.replace("/:id", `/${encodeURIComponent(id)}`);
   }
   return {
-    get<T>(path: string, message: string) {
+    get<T>(path: Exclude<Route<"get">, ItemPath<"get">>, message: string) {
       return () => request<T>(path, message);
     },
     byId<T, Id extends string = string>(
-      path: ItemPath,
-      message: string,
-      method?: "POST" | "DELETE",
+      ...[path, message, method]:
+        | [ItemPath<"get">, string]
+        | [ItemPath<"post">, string, "POST"]
+        | [ItemPath<"delete">, string, "DELETE"]
     ) {
       return async (id: Id) =>
         request<T>(item(path, id), message, method ? { method } : {});
     },
     writeById<Input, Result>(
-      path: ItemPath,
-      message: string,
-      method: "POST" | "PATCH" = "POST",
+      ...[path, message, method]:
+        | [ItemPath<"post">, string, "POST"?]
+        | [ItemPath<"patch">, string, "PATCH"]
     ) {
       return async (id: string, input: Input) =>
-        request<Result>(item(path, id), message, jsonBody(method, input));
+        request<Result>(
+          item(path, id),
+          message,
+          jsonBody(method ?? "POST", input),
+        );
     },
   };
 }
@@ -1434,25 +1454,10 @@ export async function listReconciliationItems(
 
 /** 资金中心·人工调整导出：与 /adjustments 列表同筛选口径。 */
 export async function downloadAdjustmentsCsv(
-  options: {
-    actorUsername?: string;
-    targetUsername?: string;
-    sourceDocumentType?: string;
-    createdFrom?: string;
-    createdTo?: string;
-  } = {},
+  options: AdjustmentFilters = {},
 ): Promise<void> {
-  const query = new URLSearchParams();
-  if (options.actorUsername) query.set("actor_username", options.actorUsername);
-  if (options.targetUsername)
-    query.set("target_username", options.targetUsername);
-  if (options.sourceDocumentType)
-    query.set("source_document_type", options.sourceDocumentType);
-  if (options.createdFrom) query.set("created_from", options.createdFrom);
-  if (options.createdTo) query.set("created_to", options.createdTo);
-  const suffix = query.toString() ? `?${query.toString()}` : "";
   await downloadControlCsv(
-    `/api/control/adjustments.csv${suffix}`,
+    getPath("/api/control/adjustments.csv", adjustmentQuery(options)),
     "adjustments.csv",
   );
 }
@@ -1601,56 +1606,31 @@ export async function downloadCustomersCsv(
     direction?: string;
   } = {},
 ): Promise<void> {
-  const query = new URLSearchParams();
-  if (options.tag) query.set("tag", options.tag);
-  if (options.ownerUserId) query.set("owner_user_id", options.ownerUserId);
-  if (options.status) query.set("status", options.status);
-  if (options.username) query.set("username", options.username);
-  if (options.createdFrom) query.set("created_from", options.createdFrom);
-  if (options.createdTo) query.set("created_to", options.createdTo);
-  if (options.balanceMin !== undefined)
-    query.set("balance_min", String(options.balanceMin));
-  if (options.balanceMax !== undefined)
-    query.set("balance_max", String(options.balanceMax));
-  if (options.attention) query.set("attention", options.attention);
-  if (options.lowBalanceThreshold !== undefined)
-    query.set("low_balance_threshold", String(options.lowBalanceThreshold));
-  if (options.sort) query.set("sort", options.sort);
-  if (options.direction) query.set("direction", options.direction);
-  const suffix = query.toString() ? `?${query.toString()}` : "";
   await downloadControlCsv(
-    `/api/control/customers.csv${suffix}`,
+    getPath("/api/control/customers.csv", {
+      tag: options.tag,
+      owner_user_id: options.ownerUserId,
+      status: options.status,
+      username: options.username,
+      created_from: options.createdFrom,
+      created_to: options.createdTo,
+      balance_min: options.balanceMin,
+      balance_max: options.balanceMax,
+      attention: options.attention,
+      low_balance_threshold: options.lowBalanceThreshold,
+      sort: options.sort,
+      direction: options.direction,
+    }),
     "customers.csv",
   );
 }
 
 /** 导出当前筛选的生成记录（整改 T33）；筛选项与列表接口同名同义。 */
 export async function downloadGenerationRecordsCsv(
-  options: {
-    userId?: string;
-    username?: string;
-    projectName?: string;
-    status?: string;
-    recordType?: string;
-    failurePhase?: string;
-    taskRef?: string;
-    createdFrom?: string;
-    createdTo?: string;
-  } = {},
+  options: GenerationRecordFilters = {},
 ): Promise<void> {
-  const query = new URLSearchParams();
-  if (options.userId) query.set("user_id", options.userId);
-  if (options.username) query.set("username", options.username);
-  if (options.projectName) query.set("project_name", options.projectName);
-  if (options.status) query.set("status", options.status);
-  if (options.recordType) query.set("record_type", options.recordType);
-  if (options.failurePhase) query.set("failure_phase", options.failurePhase);
-  if (options.taskRef) query.set("task_ref", options.taskRef);
-  if (options.createdFrom) query.set("created_from", options.createdFrom);
-  if (options.createdTo) query.set("created_to", options.createdTo);
-  const suffix = query.toString() ? `?${query.toString()}` : "";
   await downloadControlCsv(
-    `/api/control/generation-records.csv${suffix}`,
+    generationRecordsPath("csv", options),
     "generation-records.csv",
   );
 }
@@ -1941,28 +1921,15 @@ export async function deleteGenerationBatch(batchId: string): Promise<void> {
 export async function listGenerationBatches(
   filters: GenerationBatchListFilters = {},
 ): Promise<GenerationBatchListPage> {
-  const query = new URLSearchParams();
-  if (filters.projectId) {
-    query.set("project_id", filters.projectId);
-  }
-  if (filters.createdByUserId) {
-    query.set("created_by_user_id", filters.createdByUserId);
-  }
-  if (filters.status) {
-    query.set("status", filters.status);
-  }
-  if (filters.needsAttention !== undefined) {
-    query.set("needs_attention", String(filters.needsAttention));
-  }
-  if (filters.limit !== undefined) {
-    query.set("limit", String(filters.limit));
-  }
-  if (filters.cursor) {
-    query.set("cursor", filters.cursor);
-  }
-  const suffix = query.size ? `?${query.toString()}` : "";
   return requestApiJson(
-    `/api/generation-batches${suffix}`,
+    getPath("/api/generation-batches", {
+      project_id: filters.projectId,
+      created_by_user_id: filters.createdByUserId,
+      status: filters.status,
+      needs_attention: filters.needsAttention,
+      limit: filters.limit,
+      cursor: filters.cursor,
+    }),
     "任务记录列表暂不可用",
   );
 }
