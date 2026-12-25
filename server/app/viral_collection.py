@@ -52,6 +52,7 @@ from app.viral_refresh import ViralBatchPartialError, ViralRefreshLease, _requir
 from app.viral_store import (
     get_viral_video,
     update_viral_cover,
+    update_viral_duration,
     update_viral_statistics,
     upsert_viral_videos,
     viral_runtime_controls,
@@ -684,6 +685,7 @@ def _run_single_archive(lease: ViralRefreshLease, storage: StorageAdapter, video
             failed_wait_seconds=0 if task_config.get("kind") == "archive_batch" else 7,
             cancellation_check=check,
             wechat_link_client=wechat_link_client,
+            probe_duration=True,
         )
         media = pipeline.fetch(video, prefer="video")
         if refreshed_video is None and video.platform == PLATFORM_DOUYIN:
@@ -696,10 +698,11 @@ def _run_single_archive(lease: ViralRefreshLease, storage: StorageAdapter, video
             if latest is None:
                 raise ViralSourceError("视频已删除、下架或屏蔽，停止准备。")
             video = latest
-        # 首次下载取得的详情（视频号解密详情等）要跨过下面的音频回访保留：
-        # pipeline.fetch 每次都会把 detail 清空，音频回访即使等价命中缓存也会
-        # 抹掉它，统计回写就会丢失（Codex 收尾评审 P2）。
+        # 首次下载取得的详情（视频号解密详情等）与实测时长要跨过下面的音频回访保留：
+        # pipeline.fetch 每次都会把 detail / duration_ms 清空，音频回访即使等价命中
+        # 缓存也会抹掉它们（Codex 收尾评审 P2）。
         media_detail = pipeline.detail
+        media_duration_ms = pipeline.duration_ms
         check()
         # 顺带归档音频形态（2026-11 改造 backlog）：抖音/小红书的文案导入优先
         # 消费音频归档，转存时提前备好可省去转写链路的整片下载与服务端抽音轨；
@@ -717,6 +720,13 @@ def _run_single_archive(lease: ViralRefreshLease, storage: StorageAdapter, video
                 exc,
             )
         pipeline.detail = media_detail
+        pipeline.duration_ms = media_duration_ms
+        detail_duration_ms = getattr(pipeline.detail, "duration_ms", None)
+        resolved_duration_ms = media_duration_ms or (
+            detail_duration_ms
+            if isinstance(detail_duration_ms, int) and not isinstance(detail_duration_ms, bool)
+            else None
+        )
         check()
         cover = CoverEnricher(
             storage=storage, fetcher=UrlFetcher(max_bytes=10 * 1024 * 1024), metered=True
@@ -729,6 +739,13 @@ def _run_single_archive(lease: ViralRefreshLease, storage: StorageAdapter, video
             if pipeline.detail is not None:
                 update_viral_statistics(
                     conn, platform=lease.platform, video_id=video_id, detail=pipeline.detail
+                )
+            if resolved_duration_ms and resolved_duration_ms > 0:
+                update_viral_duration(
+                    conn,
+                    platform=lease.platform,
+                    video_id=video_id,
+                    duration_ms=resolved_duration_ms,
                 )
             if cover.cover_key:
                 update_viral_cover(

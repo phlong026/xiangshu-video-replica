@@ -856,6 +856,29 @@ def update_viral_cover(
         conn.commit()
 
 
+def update_viral_duration(
+    conn: BusinessConnection,
+    *,
+    platform: str,
+    video_id: str,
+    duration_ms: int,
+    commit: bool = True,
+) -> None:
+    """转存实测时长回填：仅补齐未知（<= 0）时长，避免覆盖上游或运营已确认的值."""
+    if duration_ms <= 0:
+        return
+    conn.execute(
+        """
+        UPDATE viral_videos
+        SET duration_ms = %s, updated_at = CURRENT_TIMESTAMP
+        WHERE platform = %s AND video_id = %s AND COALESCE(duration_ms, 0) <= 0
+        """,
+        (duration_ms, platform, video_id),
+    )
+    if commit:
+        conn.commit()
+
+
 @dataclass(frozen=True)
 class ViralDiscovery:
     """一条发现记录 + 其内容池条目（条目缺失/已删时为 None）."""
