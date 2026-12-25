@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-
 import {
+  downloadAdjustmentsCsv,
+  downloadGenerationRecordsCsv,
   getAdminCsrfToken,
   getControlAccounts,
   SESSION_EXPIRED_EVENT,
@@ -18,14 +19,19 @@ import {
   deleteTrainingMaterialFolder,
   deliverActivationCode,
   downloadActivationCodeExport,
+  downloadAuditLogCsv,
   estimateViralOperation,
   exchangeAdminSession,
   exportBillingReportCsv,
   fetchAdminSession,
   fetchCustomerUnitPrice,
   generateActivationCodes,
+  getAdminGenerationRecordSummary,
+  getAdminGenerationRecords,
   getCustomerPricing,
   listActivationCodes,
+  listAllAdminAdjustments,
+  listAuditLog,
   loginAdminWithPassword,
   paidTestControlProvider,
   reconcileFirstFrameTask,
@@ -43,6 +49,7 @@ import {
   updateTrainingMaterial,
   updateTrainingMaterialFolder,
 } from "./api.admin";
+import { measureStudio } from "./test/measureStudio";
 
 function jsonResponse(payload: unknown, status = 200) {
   return Promise.resolve({
@@ -497,6 +504,111 @@ describe("admin activation API adapter", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     clearAdminActivationSession();
+  });
+
+  it("同一组生成记录筛选在列表、汇总和导出之间保持边界", async () => {
+    const filters = {
+      userId: "u/1",
+      username: "a b",
+      projectName: "p&1",
+      status: "FAILED",
+      recordType: "VIDEO",
+      failurePhase: "SUBMIT",
+      taskRef: "ref+1",
+      createdFrom: "2026-01-01",
+      createdTo: "2026-02-01",
+      limit: 15,
+      offset: 0,
+      diagnostics: true,
+      failureCategory: "network",
+      unexpected: "never-forward",
+    };
+    setAdminCsrfToken(CSRF_TOKEN_TEXT);
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json({ total: 3 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await measureStudio(
+      "generation-records-api",
+      async () => {
+        await getAdminGenerationRecords(filters);
+        await getAdminGenerationRecordSummary(filters);
+      },
+      () => ({ requests: fetchMock.mock.calls.length }),
+    );
+    const head =
+      "user_id=u%2F1&username=a+b&project_name=p%261&status=FAILED&record_type=VIDEO";
+    const tail =
+      "failure_phase=SUBMIT&task_ref=ref%2B1&created_from=2026-01-01&created_to=2026-02-01";
+    const base = "http://127.0.0.1:8000/api/control/generation-records";
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(downloadGenerationRecordsCsv(filters)).rejects.toThrow(
+      "下载管理导出失败（403）",
+    );
+    const calls = fetchMock.mock.calls.slice(-3);
+    expect(calls.map(([url]) => url)).toEqual([
+      `${base}?limit=15&offset=0&${head}&diagnostics=true&failure_category=network&${tail}`,
+      `${base}/summary?${head}&${tail}`,
+      `${base}.csv?${head}&${tail}`,
+    ]);
+    for (const [, init] of calls) {
+      expect(init).toMatchObject({ method: "GET", credentials: "include" });
+      expect(init.body).toBeUndefined();
+      expect(Array.from(new Headers(init.headers).keys())).toEqual([]);
+    }
+    await getAdminGenerationRecords({ diagnostics: false, userId: "" });
+    await getAdminGenerationRecordSummary();
+    expect(fetchMock.mock.calls.slice(-2).map(([url]) => url)).toEqual([
+      `${base}?limit=50&offset=0`,
+      `${base}/summary`,
+    ]);
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ detail: { code: "DENIED" } }, { status: 403 }),
+    );
+    await expect(getAdminGenerationRecords()).rejects.toMatchObject({
+      status: 403,
+      code: "DENIED",
+      message: "读取生成记录失败（403）",
+    });
+  });
+
+  it("审计导出和调账导出保留各自原有筛选范围，不包含分页", async () => {
+    const audit = {
+      scope: "admin" as const,
+      eventGroup: "write",
+      actorUserId: "u",
+      targetUserId: "v",
+      actorUsername: "a",
+      offset: 0,
+    };
+    const adjustment = {
+      actorUsername: "a",
+      targetUsername: "b",
+      sourceDocumentType: "ticket",
+      offset: 0,
+    };
+    const fetchMock = vi.fn(async (url: string) =>
+      url.includes(".csv")
+        ? new Response(null, { status: 403 })
+        : Response.json({ items: [] }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    await listAuditLog(audit);
+    await expect(downloadAuditLogCsv(audit)).rejects.toThrow(
+      "下载审计导出失败（403）",
+    );
+    await listAllAdminAdjustments(adjustment);
+    await expect(downloadAdjustmentsCsv(adjustment)).rejects.toThrow(
+      "下载管理导出失败（403）",
+    );
+    expect(
+      fetchMock.mock.calls.map(([url]) => url.split("/api/control/")[1]),
+    ).toEqual([
+      "audit-log?scope=admin&event_group=write&actor_user_id=u&target_user_id=v&actor_username=a&offset=0",
+      "audit-log.csv?scope=admin&event_group=write&actor_username=a",
+      "adjustments?actor_username=a&target_username=b&source_document_type=ticket&offset=0",
+      "adjustments.csv?actor_username=a&target_username=b&source_document_type=ticket",
+    ]);
   });
 
   it("exchanges a credential for a session without persisting secrets", async () => {
