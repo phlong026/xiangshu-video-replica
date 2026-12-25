@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -78,6 +78,9 @@ from app.storage import (
 )
 from app.storyboard_consistency import StoryboardConsistencyError
 from app.task_lease import recover_analysis_interrupted
+
+if TYPE_CHECKING:
+    from app.replica_prompt import ReplicaPromptTaskLease
 
 router = APIRouter(prefix="/api", tags=["analysis"])
 logger = logging.getLogger(__name__)
@@ -1004,6 +1007,27 @@ def acquire_analysis_task(
     )
 
 
+def check_video_task_input(
+    row: BusinessRow | None,
+    lease: AnalysisTaskLease | ReplicaPromptTaskLease,
+    *,
+    code: str,
+    message: str,
+) -> BusinessRow:
+    if (
+        row is None
+        or str(row["status"]) != "RUNNING"
+        or str(row["locked_by"]) != lease.worker_id
+        or str(row["project_id"]) != lease.project_id
+        or not str(row["sha256"])
+        or int(row["size_bytes"]) <= 0
+    ):
+        raise HTTPException(
+            status_code=409, detail={"code": code, "message": message, "retryable": True}
+        )
+    return row
+
+
 def prepare_analysis_task(
     conn: BusinessConnection,
     *,
@@ -1021,22 +1045,12 @@ def prepare_analysis_task(
         """,
         (lease.id,),
     ).fetchone()
-    if (
-        row is None
-        or str(row["status"]) != "RUNNING"
-        or str(row["locked_by"]) != lease.worker_id
-        or str(row["project_id"]) != lease.project_id
-        or not str(row["sha256"])
-        or int(row["size_bytes"]) <= 0
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "ANALYSIS_TASK_INPUT_UNAVAILABLE",
-                "message": "参考视频状态已变化，请重新上传或重新拆解。",
-                "retryable": True,
-            },
-        )
+    row = check_video_task_input(
+        row,
+        lease,
+        code="ANALYSIS_TASK_INPUT_UNAVAILABLE",
+        message="参考视频状态已变化，请重新上传或重新拆解。",
+    )
     resolved_provider = provider or get_video_analysis_provider(
         conn, video_call_budget=analysis_call_budget()
     )
@@ -1199,23 +1213,75 @@ def detect_scene_boundary_guidance(
     }
 
 
+def lock_video_task_for_publication(
+    conn: BusinessConnection,
+    lease: AnalysisTaskLease | ReplicaPromptTaskLease,
+    *,
+    family: Literal["analysis", "replica_prompt"],
+) -> bool:
+    task = conn.execute(
+        f"SELECT status, locked_by, attempt FROM {family}_tasks WHERE id = %s FOR UPDATE",
+        (lease.id,),
+    ).fetchone()
+    if (
+        task is None
+        or str(task["status"]) != "RUNNING"
+        or str(task["locked_by"]) != lease.worker_id
+        or int(task["attempt"]) != lease.attempt
+    ):
+        # 取消或接管已经生效，晚到结果不能发布或重复结算。
+        conn.rollback()
+        return False
+    return True
+
+
+def mark_video_task_succeeded(
+    conn: BusinessConnection,
+    lease: AnalysisTaskLease | ReplicaPromptTaskLease,
+    *,
+    family: Literal["analysis", "replica_prompt"],
+    version_id: str,
+) -> None:
+    now_text = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        f"""
+        UPDATE {family}_tasks
+        SET status = 'SUCCEEDED', result_version_id = %s,
+            error_code = NULL, error_message_redacted = NULL,
+            failure_phase = NULL, retryable = 0,
+            locked_by = NULL, locked_until = NULL,
+            completed_at = %s, updated_at = %s
+        WHERE id = %s AND status = 'RUNNING' AND locked_by = %s
+        """,
+        (version_id, now_text, now_text, lease.id, lease.worker_id),
+    )
+    write_audit(
+        conn,
+        actor=load_task_actor(conn, lease.created_by_user_id),
+        action=f"{family}.task_succeeded",
+        entity_type=f"{family}_task",
+        entity_id=lease.id,
+        metadata={
+            "project_id": lease.project_id,
+            "asset_id": lease.asset_id,
+            "version_id": version_id,
+            "request_id": lease.request_id,
+        },
+        commit=False,
+    )
+    from app.usage_billing import finish_source
+
+    finish_source(conn, lease.id, units=1, succeeded=True)
+    conn.commit()
+
+
 def complete_analysis_task(
     conn: BusinessConnection,
     *,
     work: AnalysisTaskWork,
     result: AnalysisResult,
 ) -> None:
-    task = conn.execute(
-        "SELECT status, locked_by, attempt FROM analysis_tasks WHERE id = %s FOR UPDATE",
-        (work.lease.id,),
-    ).fetchone()
-    if (
-        task is None
-        or str(task["status"]) != "RUNNING"
-        or str(task["locked_by"]) != work.lease.worker_id
-        or int(task["attempt"]) != work.lease.attempt
-    ):
-        conn.rollback()
+    if not lock_video_task_for_publication(conn, work.lease, family="analysis"):
         return
     # The durable task row is already the idempotency/concurrency boundary.
     # Reusing an older version by asset id here made an explicit re-analysis
@@ -1239,37 +1305,7 @@ def complete_analysis_task(
         shots=result.analysis.shots,
         commit=False,
     )
-    now_text = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        """
-        UPDATE analysis_tasks
-        SET status = 'SUCCEEDED', result_version_id = %s,
-            error_code = NULL, error_message_redacted = NULL,
-            failure_phase = NULL, retryable = 0,
-            locked_by = NULL, locked_until = NULL,
-            completed_at = %s, updated_at = %s
-        WHERE id = %s AND status = 'RUNNING' AND locked_by = %s
-        """,
-        (str(row["id"]), now_text, now_text, work.lease.id, work.lease.worker_id),
-    )
-    write_audit(
-        conn,
-        actor=load_task_actor(conn, work.lease.created_by_user_id),
-        action="analysis.task_succeeded",
-        entity_type="analysis_task",
-        entity_id=work.lease.id,
-        metadata={
-            "project_id": work.lease.project_id,
-            "asset_id": work.lease.asset_id,
-            "version_id": str(row["id"]),
-            "request_id": work.lease.request_id,
-        },
-        commit=False,
-    )
-    from app.usage_billing import finish_source
-
-    finish_source(conn, work.lease.id, units=1, succeeded=True)
-    conn.commit()
+    mark_video_task_succeeded(conn, work.lease, family="analysis", version_id=str(row["id"]))
 
 
 def hold_analysis_task_submission(conn: BusinessConnection, *, lease: AnalysisTaskLease) -> None:
@@ -1330,17 +1366,11 @@ def cancel_analysis_task_on_drain(conn: BusinessConnection, *, lease: AnalysisTa
     conn.commit()
 
 
-def fail_analysis_task(
-    conn: BusinessConnection,
-    *,
-    lease: AnalysisTaskLease,
-    cause: Exception,
-) -> None:
-    code = "ANALYSIS_WORKER_FAILED"
-    message = "视频拆解失败，请稍后重新拆解。"
+def resolve_video_task_failure(
+    cause: Exception, *, code: str, message: str
+) -> tuple[str, str, bool, str | None]:
     retryable = True
     failure_phase: str | None = None
-    diagnostic: dict[str, Any] | None = None
     if isinstance(cause, AnalysisProviderFailed):
         mapped = analysis_provider_error(cause)
         detail: dict[str, Any] = mapped.detail if isinstance(mapped.detail, dict) else {}
@@ -1348,17 +1378,60 @@ def fail_analysis_task(
         message = str(detail.get("message") or message)
         retryable = bool(detail.get("retryable", cause.retryable))
         failure_phase = cause.failure_phase
-        diagnostic = cause.upstream_diagnostic
     elif isinstance(cause, HTTPException) and isinstance(cause.detail, dict):
         code = str(cause.detail.get("code") or code)
         message = str(cause.detail.get("message") or message)
         retryable = bool(cause.detail.get("retryable", True))
         failure_phase = cause.detail.get("failure_phase")
-    # 2026-09-20 事故：失败终态只写了状态码，日志一行不留，UI/DB/日志三处同时
-    # 丢失根因。每次失败都必须留一条带 task/project/asset 关联键的日志；预期内
-    # 的供应商/HTTP 失败不附堆栈，非预期异常附 exc_info——那通常是代码缺陷。
-    # exc_info 用 cause 实例而非 True：worker 在 except 块内调用本函数，但
-    # True 会重新读 sys.exc_info()，在本函数的调用栈里已是空值。
+    return code, message, retryable, failure_phase
+
+
+def write_video_task_failure_audit(
+    conn: BusinessConnection,
+    lease: AnalysisTaskLease | ReplicaPromptTaskLease,
+    *,
+    family: Literal["analysis", "replica_prompt"],
+    code: str,
+    message: str,
+    retryable: bool,
+    failure_phase: str | None,
+) -> None:
+    write_audit(
+        conn,
+        actor=load_task_actor(conn, lease.created_by_user_id),
+        action=f"{family}.task_failed",
+        entity_type=f"{family}_task",
+        entity_id=lease.id,
+        metadata={
+            "project_id": lease.project_id,
+            "asset_id": lease.asset_id,
+            "error_code": code,
+            "retryable": retryable,
+            "request_id": lease.request_id,
+            "failure_phase": failure_phase,
+            "attempt": lease.attempt,
+            "error_message": message,
+        },
+    )
+    from app.usage_billing import finish_source
+
+    finish_source(conn, lease.id, units=0, succeeded=False)
+    conn.commit()
+
+
+def fail_analysis_task(
+    conn: BusinessConnection,
+    *,
+    lease: AnalysisTaskLease,
+    cause: Exception,
+) -> None:
+    code, message, retryable, failure_phase = resolve_video_task_failure(
+        cause,
+        code="ANALYSIS_WORKER_FAILED",
+        message="视频拆解失败，请稍后重新拆解。",
+    )
+    diagnostic = cause.upstream_diagnostic if isinstance(cause, AnalysisProviderFailed) else None
+    # 预期内的供应商/HTTP 失败不附堆栈，非预期异常附原始异常栈。
     unexpected_failure = not isinstance(cause, (AnalysisProviderFailed, HTTPException))
     logger.warning(
         "analysis task failed: task=%s project=%s asset=%s attempt=%s request=%s code=%s "
@@ -1421,27 +1494,29 @@ def fail_analysis_task(
         )
         conn.rollback()
         return
-    write_audit(
+    write_video_task_failure_audit(
         conn,
-        actor=load_task_actor(conn, lease.created_by_user_id),
-        action="analysis.task_failed",
-        entity_type="analysis_task",
-        entity_id=lease.id,
-        metadata={
-            "project_id": lease.project_id,
-            "asset_id": lease.asset_id,
-            "error_code": code,
-            "retryable": retryable,
-            "request_id": lease.request_id,
-            "failure_phase": failure_phase,
-            "attempt": lease.attempt,
-            "error_message": message,
-        },
+        lease,
+        family="analysis",
+        code=code,
+        message=message,
+        retryable=retryable,
+        failure_phase=failure_phase,
     )
-    from app.usage_billing import finish_source
 
-    finish_source(conn, lease.id, units=0, succeeded=False)
-    conn.commit()
+
+def require_video_task_cancel_access(
+    conn: BusinessConnection,
+    *,
+    actor: CurrentUser,
+    row: BusinessRow,
+    family: Literal["analysis", "replica_prompt"],
+) -> None:
+    action = f"{family}.task.cancel"
+    require_not_auditor(
+        conn, actor=actor, action=action, entity_type=f"{family}_task", entity_id=str(row["id"])
+    )
+    require_project_access(conn, actor=actor, project_id=str(row["project_id"]), action=action)
 
 
 def cancel_analysis_task(
@@ -1470,19 +1545,7 @@ def cancel_analysis_task(
     """
     row = load_analysis_task(conn, task_id)
     project_id = str(row["project_id"])
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="analysis.task.cancel",
-        entity_type="analysis_task",
-        entity_id=task_id,
-    )
-    require_project_access(
-        conn,
-        actor=actor,
-        project_id=project_id,
-        action="analysis.task.cancel",
-    )
+    require_video_task_cancel_access(conn, actor=actor, row=row, family="analysis")
     if str(row["status"]) not in {"PENDING", "RUNNING"}:
         # Terminal tasks answer with the current fact: a delivered result is
         # never voided by a late cancel, and a replayed cancel stays idempotent.

@@ -37,10 +37,14 @@ from app.analysis import (
     review_source_storyboard,
 )
 from app.analysis_routes import (
-    analysis_provider_error,
+    check_video_task_input,
     get_video_analysis_provider,
-    load_task_actor,
+    lock_video_task_for_publication,
+    mark_video_task_succeeded,
+    require_video_task_cancel_access,
+    resolve_video_task_failure,
     signed_video_url_for_provider,
+    write_video_task_failure_audit,
 )
 from app.auth import CurrentUser, Database
 from app.db_portable import BusinessConnection, BusinessRow
@@ -50,8 +54,6 @@ from app.media import (
     is_reference_video_asset,
 )
 from app.permissions import (
-    require_not_auditor,
-    require_project_access,
     write_audit,
 )
 from app.storage import StorageAdapter
@@ -367,22 +369,12 @@ def prepare_replica_prompt_task(
         """,
         (lease.id,),
     ).fetchone()
-    if (
-        row is None
-        or str(row["status"]) != "RUNNING"
-        or str(row["locked_by"]) != lease.worker_id
-        or str(row["project_id"]) != lease.project_id
-        or not str(row["sha256"])
-        or int(row["size_bytes"]) <= 0
-    ):
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "REPLICA_PROMPT_TASK_INPUT_UNAVAILABLE",
-                "message": "参考视频状态已变化，请重新上传后重试。",
-                "retryable": True,
-            },
-        )
+    row = check_video_task_input(
+        row,
+        lease,
+        code="REPLICA_PROMPT_TASK_INPUT_UNAVAILABLE",
+        message="参考视频状态已变化，请重新上传后重试。",
+    )
     resolved_provider = provider or build_long_video_provider(conn, mode=lease.mode)
     asset_uri = str(row["storage_uri"])
     video_uri = asset_uri
@@ -472,18 +464,7 @@ def complete_replica_prompt_task(
     work: ReplicaPromptTaskWork,
     payload: dict[str, Any],
 ) -> None:
-    task = conn.execute(
-        "SELECT status, locked_by, attempt FROM replica_prompt_tasks WHERE id = %s FOR UPDATE",
-        (work.lease.id,),
-    ).fetchone()
-    if (
-        task is None
-        or str(task["status"]) != "RUNNING"
-        or str(task["locked_by"]) != work.lease.worker_id
-        or int(task["attempt"]) != work.lease.attempt
-    ):
-        # 租约已被取消/接管：迟到结果按 CAS 丢弃，绝不覆盖新事实。
-        conn.rollback()
+    if not lock_video_task_for_publication(conn, work.lease, family="replica_prompt"):
         return
     row = insert_version(
         conn,
@@ -500,37 +481,7 @@ def complete_replica_prompt_task(
         },
         commit=False,
     )
-    now_text = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        """
-        UPDATE replica_prompt_tasks
-        SET status = 'SUCCEEDED', result_version_id = %s,
-            error_code = NULL, error_message_redacted = NULL,
-            failure_phase = NULL, retryable = 0,
-            locked_by = NULL, locked_until = NULL,
-            completed_at = %s, updated_at = %s
-        WHERE id = %s AND status = 'RUNNING' AND locked_by = %s
-        """,
-        (str(row["id"]), now_text, now_text, work.lease.id, work.lease.worker_id),
-    )
-    write_audit(
-        conn,
-        actor=load_task_actor(conn, work.lease.created_by_user_id),
-        action="replica_prompt.task_succeeded",
-        entity_type="replica_prompt_task",
-        entity_id=work.lease.id,
-        metadata={
-            "project_id": work.lease.project_id,
-            "asset_id": work.lease.asset_id,
-            "version_id": str(row["id"]),
-            "request_id": work.lease.request_id,
-        },
-        commit=False,
-    )
-    from app.usage_billing import finish_source
-
-    finish_source(conn, work.lease.id, units=1, succeeded=True)
-    conn.commit()
+    mark_video_task_succeeded(conn, work.lease, family="replica_prompt", version_id=str(row["id"]))
 
 
 def fail_replica_prompt_task(
@@ -539,22 +490,11 @@ def fail_replica_prompt_task(
     lease: ReplicaPromptTaskLease,
     cause: Exception,
 ) -> None:
-    code = ERROR_FAILED
-    message = "长视频拆解失败，请稍后重新开始。"
-    retryable = True
-    failure_phase: str | None = None
-    if isinstance(cause, AnalysisProviderFailed):
-        mapped = analysis_provider_error(cause)
-        detail: dict[str, Any] = mapped.detail if isinstance(mapped.detail, dict) else {}
-        code = str(detail.get("code") or code)
-        message = str(detail.get("message") or message)
-        retryable = bool(detail.get("retryable", cause.retryable))
-        failure_phase = cause.failure_phase
-    elif isinstance(cause, HTTPException) and isinstance(cause.detail, dict):
-        code = str(cause.detail.get("code") or code)
-        message = str(cause.detail.get("message") or message)
-        retryable = bool(cause.detail.get("retryable", True))
-        failure_phase = cause.detail.get("failure_phase")
+    code, message, retryable, failure_phase = resolve_video_task_failure(
+        cause,
+        code=ERROR_FAILED,
+        message="长视频拆解失败，请稍后重新开始。",
+    )
     unexpected_failure = not isinstance(cause, (AnalysisProviderFailed, HTTPException))
     logger.warning(
         "replica prompt task failed: task=%s project=%s asset=%s attempt=%s request=%s "
@@ -600,27 +540,15 @@ def fail_replica_prompt_task(
         )
         conn.rollback()
         return
-    write_audit(
+    write_video_task_failure_audit(
         conn,
-        actor=load_task_actor(conn, lease.created_by_user_id),
-        action="replica_prompt.task_failed",
-        entity_type="replica_prompt_task",
-        entity_id=lease.id,
-        metadata={
-            "project_id": lease.project_id,
-            "asset_id": lease.asset_id,
-            "error_code": code,
-            "retryable": retryable,
-            "request_id": lease.request_id,
-            "failure_phase": failure_phase,
-            "attempt": lease.attempt,
-            "error_message": message,
-        },
+        lease,
+        family="replica_prompt",
+        code=code,
+        message=message,
+        retryable=retryable,
+        failure_phase=failure_phase,
     )
-    from app.usage_billing import finish_source
-
-    finish_source(conn, lease.id, units=0, succeeded=False)
-    conn.commit()
 
 
 def cancel_replica_prompt_task(
@@ -637,19 +565,7 @@ def cancel_replica_prompt_task(
     """
     row = load_replica_prompt_task(conn, task_id)
     project_id = str(row["project_id"])
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="replica_prompt.task.cancel",
-        entity_type="replica_prompt_task",
-        entity_id=task_id,
-    )
-    require_project_access(
-        conn,
-        actor=actor,
-        project_id=project_id,
-        action="replica_prompt.task.cancel",
-    )
+    require_video_task_cancel_access(conn, actor=actor, row=row, family="replica_prompt")
     if str(row["status"]) not in {"PENDING", "RUNNING"}:
         return row
     now_text = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")

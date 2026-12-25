@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from app import content_store
 from app.analysis import VideoAnalysisProvider
 from app.analysis_routes import (
+    AnalysisTaskLease,
     acquire_analysis_task,
     cancel_analysis_task_on_drain,
     complete_analysis_task,
@@ -119,6 +120,7 @@ from app.oral_worker import (
     prepare_oral_work,
 )
 from app.replica_prompt import (
+    ReplicaPromptTaskLease,
     acquire_replica_prompt_task,
     complete_replica_prompt_task,
     fail_replica_prompt_task,
@@ -976,6 +978,78 @@ def _worker_concurrency(cli_value: int | None = None) -> int:
         return 1
 
 
+def _run_video_task(
+    lease: AnalysisTaskLease | ReplicaPromptTaskLease,
+    *,
+    storage: StorageAdapter,
+    analysis_provider: VideoAnalysisProvider | None = None,
+) -> None:
+    source_type = (
+        "replica_prompt_task" if isinstance(lease, ReplicaPromptTaskLease) else "analysis_task"
+    )
+    task_type = "REPLICA_PROMPT" if isinstance(lease, ReplicaPromptTaskLease) else "ANALYSIS"
+    cost_id = ""
+    usage: float | None = None
+
+    def record_response() -> None:
+        nonlocal usage
+        # 先记用量，回执事务失败时仍能在失败处理里补记已知成本。
+        usage = 1
+        with pg_transaction() as raw:
+            complete_operation_cost(
+                BusinessConnection.postgres(raw), record_id=cost_id, usage_amount=1
+            )
+
+    try:
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            if isinstance(lease, ReplicaPromptTaskLease):
+                prompt_work = prepare_replica_prompt_task(conn, lease=lease, storage=storage)
+            else:
+                analysis_work = prepare_analysis_task(
+                    conn, lease=lease, storage=storage, provider=analysis_provider
+                )
+            cost_id = begin_operation_cost(
+                conn,
+                source_type=source_type,
+                source_id=f"{lease.id}:{lease.attempt}",
+                subject="video_analysis_768p",
+                user_id=lease.created_by_user_id,
+                resolution="768P",
+                metadata={"resolution_basis": "default_generation_tier"},
+            )
+        # 付费外呼在准备事务提交后进行；发布事务内再次校验成本回执。
+        with (
+            billing_context(lease.id),
+            external_call_context(task_type, lease.id, attempt=lease.attempt),
+        ):
+            if isinstance(lease, ReplicaPromptTaskLease):
+                payload = perform_replica_prompt_task(
+                    prompt_work, on_provider_result=record_response
+                )
+            else:
+                result = perform_analysis_task(analysis_work, on_provider_result=record_response)
+        usage = 1
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            complete_operation_cost(conn, record_id=cost_id, usage_amount=usage)
+            if isinstance(lease, ReplicaPromptTaskLease):
+                complete_replica_prompt_task(conn, work=prompt_work, payload=payload)
+            else:
+                complete_analysis_task(conn, work=analysis_work, result=result)
+    except Exception as exc:
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            complete_operation_cost(conn, record_id=cost_id, usage_amount=usage)
+            if isinstance(lease, ReplicaPromptTaskLease):
+                fail_replica_prompt_task(conn, lease=lease, cause=exc)
+            else:
+                fail_analysis_task(conn, lease=lease, cause=exc)
+    else:
+        if not isinstance(lease, ReplicaPromptTaskLease):
+            _wake_replica_parent(lease.project_id, lease.id)
+
+
 def run_pg_worker_once(
     *,
     worker_id: str,
@@ -1291,71 +1365,7 @@ def run_pg_worker_once(
                 if max_tasks is not None and processed >= max_tasks:
                     return processed
                 continue
-            analysis_cost_id = ""
-            analysis_cost_usage: float | None = None
-
-            def record_analysis_response() -> None:
-                nonlocal analysis_cost_usage
-                analysis_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    complete_operation_cost(
-                        BusinessConnection.postgres(raw_conn),
-                        record_id=analysis_cost_id,
-                        usage_amount=1,
-                    )
-
-            try:
-                # Preparation only reads settings/asset state and creates the
-                # short-lived signed URL.  The paid provider call below runs
-                # after this transaction has committed.
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    analysis_work = prepare_analysis_task(
-                        conn,
-                        lease=analysis_lease,
-                        storage=storage,
-                        provider=analysis_provider,
-                    )
-                    analysis_cost_id = begin_operation_cost(
-                        conn,
-                        source_type="analysis_task",
-                        source_id=f"{analysis_lease.id}:{analysis_lease.attempt}",
-                        subject="video_analysis_768p",
-                        user_id=analysis_lease.created_by_user_id,
-                        resolution="768P",
-                        metadata={"resolution_basis": "default_generation_tier"},
-                    )
-                with (
-                    billing_context(analysis_lease.id),
-                    external_call_context(
-                        "ANALYSIS", analysis_lease.id, attempt=analysis_lease.attempt
-                    ),
-                ):
-                    analysis_result = perform_analysis_task(
-                        analysis_work, on_provider_result=record_analysis_response
-                    )
-                analysis_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn,
-                        record_id=analysis_cost_id,
-                        usage_amount=1,
-                    )
-                    complete_analysis_task(
-                        conn,
-                        work=analysis_work,
-                        result=analysis_result,
-                    )
-            except Exception as exc:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn, record_id=analysis_cost_id, usage_amount=analysis_cost_usage
-                    )
-                    fail_analysis_task(conn, lease=analysis_lease, cause=exc)
-            else:
-                _wake_replica_parent(analysis_lease.project_id, analysis_lease.id)
+            _run_video_task(analysis_lease, storage=storage, analysis_provider=analysis_provider)
             processed += 1
             processed_round = True
             if max_tasks is not None and processed >= max_tasks:
@@ -1364,67 +1374,7 @@ def run_pg_worker_once(
             conn = BusinessConnection.postgres(raw_conn)
             prompt_lease = acquire_replica_prompt_task(conn, worker_id=worker_id)
         if prompt_lease is not None:
-            prompt_cost_id = ""
-            prompt_cost_usage: float | None = None
-
-            def record_prompt_response() -> None:
-                nonlocal prompt_cost_usage
-                prompt_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    complete_operation_cost(
-                        BusinessConnection.postgres(raw_conn),
-                        record_id=prompt_cost_id,
-                        usage_amount=1,
-                    )
-
-            try:
-                # 与拆解同一纪律：prepare 只读配置/素材状态并生成签名 URL，
-                # 付费 provider 调用发生在该事务提交之后。
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    prompt_work = prepare_replica_prompt_task(
-                        conn,
-                        lease=prompt_lease,
-                        storage=storage,
-                    )
-                    prompt_cost_id = begin_operation_cost(
-                        conn,
-                        source_type="replica_prompt_task",
-                        source_id=f"{prompt_lease.id}:{prompt_lease.attempt}",
-                        subject="video_analysis_768p",
-                        user_id=prompt_lease.created_by_user_id,
-                        resolution="768P",
-                        metadata={"resolution_basis": "default_generation_tier"},
-                    )
-                with (
-                    billing_context(prompt_lease.id),
-                    external_call_context(
-                        "REPLICA_PROMPT", prompt_lease.id, attempt=prompt_lease.attempt
-                    ),
-                ):
-                    prompt_payload = perform_replica_prompt_task(
-                        prompt_work, on_provider_result=record_prompt_response
-                    )
-                prompt_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn,
-                        record_id=prompt_cost_id,
-                        usage_amount=1,
-                    )
-                    complete_replica_prompt_task(
-                        conn,
-                        work=prompt_work,
-                        payload=prompt_payload,
-                    )
-            except Exception as exc:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn, record_id=prompt_cost_id, usage_amount=prompt_cost_usage
-                    )
-                    fail_replica_prompt_task(conn, lease=prompt_lease, cause=exc)
+            _run_video_task(prompt_lease, storage=storage)
             processed += 1
             processed_round = True
             if max_tasks is not None and processed >= max_tasks:
