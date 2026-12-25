@@ -2651,13 +2651,13 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
         assert populated_count == len(queries)
     assert body["media"]["audio"]["ready"] is True and body["media"]["video"]["ready"] is False
     assert body["copy"] is None and business["collectionCostFen"] is None
-    assert (
-        client.get(
-            "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details?offset=20",
+    for offset in (20, 2**63):
+        empty = client.get(
+            "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details",
+            params={"offset": offset},
             headers=headers,
-        ).json()["business"]["customers"]
-        == []
-    )
+        ).json()["business"]
+        assert empty == {**business, "customers": [], "offset": offset}
 
 
 def test_usage_respects_settlement_opaque_ids_and_managed_scope(client, route_state):

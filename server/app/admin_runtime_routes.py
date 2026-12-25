@@ -1106,9 +1106,9 @@ def read_collected_viral_videos(
         params.append(category.strip())
     if has_usage is not None:
         filters += (
-            " AND (a.video_key IS NOT NULL OR f.favorites IS NOT NULL)"
+            " AND (a.video_id IS NOT NULL OR f.favorites IS NOT NULL)"
             if has_usage
-            else " AND a.video_key IS NULL AND f.favorites IS NULL"
+            else " AND a.video_id IS NULL AND f.favorites IS NULL"
         )
     if query.strip():
         filters += " AND (v.title ILIKE %s OR v.author ILIKE %s OR v.video_id ILIKE %s)"
@@ -1126,7 +1126,7 @@ def read_collected_viral_videos(
                        COALESCE(a.copies,0) AS usage_copy_count,
                        COALESCE(f.favorites,0) AS usage_favorite_count
                 FROM viral_videos v
-                LEFT JOIN ({VIDEO_USAGE_SQL}) a ON a.video_key=v.platform || ':' || v.video_id
+                LEFT JOIN ({VIDEO_USAGE_SQL}) a ON a.platform=v.platform AND a.video_id=v.video_id
                 LEFT JOIN (
                     SELECT platform,video_id,count(*) AS favorites
                     FROM viral_video_favorites GROUP BY platform,video_id
