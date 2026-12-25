@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261225T1500_task_wallet_activity"
+      "20261225T1600_task_trace_insert"
     ],
     "parents": {
       "001_core": null,
@@ -227,9 +227,10 @@
       "20261224T1000_replica_pipeline_diagnostic_refs": "20261223T1000_training_material_links",
       "20261225T1100_admin_activity_grants": "20261224T1000_replica_pipeline_diagnostic_refs",
       "20261225T1400_batch_settlement": "20261225T1100_admin_activity_grants",
-      "20261225T1500_task_wallet_activity": "20261225T1400_batch_settlement"
+      "20261225T1500_task_wallet_activity": "20261225T1400_batch_settlement",
+      "20261225T1600_task_trace_insert": "20261225T1500_task_wallet_activity"
     },
-    "revision_count": 205
+    "revision_count": 206
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1063,6 +1064,10 @@
     "20261225T1500_task_wallet_activity": {
       "file": "versions/20261225T1500_task_wallet_activity.py",
       "sha256": "2b4c301a3875fa060631a08de589d06232d986ebf2f5edc81b054f001ac845b7"
+    },
+    "20261225T1600_task_trace_insert": {
+      "file": "versions/20261225T1600_task_trace_insert.py",
+      "sha256": "6a32b696e4c38c596449b61b6315120204adfd05a85185042fbd90d2e5a6872c"
     }
   },
   "task": "MIGRATION-GUARD-20260912"
