@@ -1,6 +1,6 @@
 {
   "name": "video-replica-desktop",
-  "version": "2.6.22",
+  "version": "2.6.23",
   "private": true,
   "workspaces": [
     "client"

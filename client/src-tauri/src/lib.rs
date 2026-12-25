@@ -1,4 +1,5 @@
 mod customer_credentials;
+mod external_links;
 mod publish_accounts;
 mod video_downloads;
 mod viral_audio;
@@ -81,6 +82,14 @@ pub fn run() {
                 .ok_or("main window configuration is missing")?;
             tauri::WebviewWindowBuilder::from_config(app, main)?
                 .on_download(video_downloads::on_download)
+                // WebView2 默认取消 window.open 新窗口请求；外链统一交给系统浏览器，
+                // 并在应用内拒绝创建新 WebView 窗口。
+                .on_new_window(|url, _features| {
+                    if let Err(error) = external_links::open_external_url(&url) {
+                        eprintln!("external link open failed: {error}");
+                    }
+                    tauri::webview::NewWindowResponse::Deny
+                })
                 .build()?;
             Ok(())
         })
