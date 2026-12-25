@@ -517,6 +517,7 @@ def test_worker_failure_preserves_cost_billing_and_lease(paid_dsn: str, case: st
             8,
         )
         assert raw.execute("SELECT running_tasks_count FROM user_queue_cursors").fetchone() == (1,)
+        assert raw.execute("SELECT status FROM generation_batches").fetchone() == ("FAILED",)
         assert raw.execute("SELECT state FROM billing_operations").fetchone() == ("PENDING",)
         fail_worker_task(BusinessConnection.postgres(raw), case, lease)
     with pytest.raises(generation.GenerationTaskSupersededError), psycopg.connect(paid_dsn) as raw:
@@ -584,6 +585,7 @@ def test_worker_failure_settlement_error_rolls_back(
             "SELECT status,locked_by,cost_status FROM generation_tasks WHERE id=%s", (lease["id"],)
         ).fetchone() == ("SUBMITTING", "worker", "PENDING")
         assert raw.execute("SELECT status FROM operation_cost_records").fetchone() == ("PENDING",)
+        assert raw.execute("SELECT status FROM generation_batches").fetchone() == ("FAILED",)
         assert raw.execute("SELECT state FROM billing_operations").fetchone() == ("PENDING",)
         assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
             92,
@@ -709,33 +711,39 @@ def test_refresh_does_not_publish_progress_with_invalid_task_json(
         assert tuple(raw.execute("SELECT status FROM generation_batches").fetchone()) == ("FAILED",)
 
 
+def prepare_reconcile(raw: psycopg.Connection) -> generation.PreparedReconcileOperation:
+    seed_paid_source(raw, "source")
+    raw.execute("UPDATE generation_tasks SET status='SUBMISSION_UNCERTAIN' WHERE id='source-1'")
+    conn = BusinessConnection.postgres(raw)
+    request = generation.ReconcileGenerationTaskRequest(idempotency_key="one-receipt")
+
+    def enqueue() -> str:
+        return str(
+            generation.enqueue_generation_reconcile_operation(
+                conn,
+                task_id="source-1",
+                batch_id="source",
+                project_id="paid-project",
+                actor=OWNER,
+                request=request,
+                commit=False,
+            )["id"]
+        )
+
+    operation = enqueue()
+    assert enqueue() == operation
+    first = generation.acquire_generation_reconcile_operation(conn, worker_id="same")
+    assert first is not None
+    return generation.prepare_generation_reconcile_operation(
+        conn, lease=first, provider_factory=lambda *_: generation.FakeH3Provider()
+    )
+
+
 def test_reconcile_takeover_fences_old_query_and_result(paid_dsn: str) -> None:
     with psycopg.connect(paid_dsn, connect_timeout=5) as raw:
-        seed_paid_source(raw, "source")
-        raw.execute("UPDATE generation_tasks SET status='SUBMISSION_UNCERTAIN' WHERE id='source-1'")
+        work = prepare_reconcile(raw)
+        first = work.lease
         conn = BusinessConnection.postgres(raw)
-        request = generation.ReconcileGenerationTaskRequest(idempotency_key="one-receipt")
-
-        def enqueue() -> str:
-            return str(
-                generation.enqueue_generation_reconcile_operation(
-                    conn,
-                    task_id="source-1",
-                    batch_id="source",
-                    project_id="paid-project",
-                    actor=OWNER,
-                    request=request,
-                    commit=False,
-                )["id"]
-            )
-
-        operation = enqueue()
-        assert enqueue() == operation
-        first = generation.acquire_generation_reconcile_operation(conn, worker_id="same")
-        assert first is not None
-        work = generation.prepare_generation_reconcile_operation(
-            conn, lease=first, provider_factory=lambda *_: generation.FakeH3Provider()
-        )
         raw.execute("UPDATE generation_task_operations SET locked_until='2000-01-01 00:00:00'")
         second = generation.acquire_generation_reconcile_operation(conn, worker_id="same")
         assert second is not None and second.attempt == first.attempt + 1
@@ -759,3 +767,64 @@ def test_reconcile_takeover_fences_old_query_and_result(paid_dsn: str) -> None:
             == "PENDING"
         )
         assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone()[0] == 0
+
+
+def test_reconcile_takeover_before_receipt_rolls_back_settlement(paid_dsn: str) -> None:
+    with psycopg.connect(paid_dsn, connect_timeout=5) as raw:
+        work = prepare_reconcile(raw)
+        generation.reserve_internal_billing(
+            BusinessConnection.postgres(raw),
+            user_id=OWNER.id,
+            task_id=work.lease.task_id,
+            seconds=8,
+        )
+
+    charged = []
+
+    def takeover(sql: str) -> None:
+        if "UPDATE generation_task_operations" in sql:
+            billed = raw.execute("SELECT state,charged_credits FROM billing_operations").fetchone()
+            assert billed is not None
+            charged.append(tuple(billed))
+        if "UPDATE generation_tasks" not in sql or "archive_status = 'DIRECT'" not in sql:
+            return
+        # 读完租约、锁住任务行之前接管。旧事务仍会结算，直到写回执时才能发现接管。
+        with psycopg.connect(paid_dsn, connect_timeout=5) as other:
+            other.execute("SET LOCAL lock_timeout = '2s'")
+            other.execute("UPDATE generation_task_operations SET locked_until='2000-01-01'")
+            winner = generation.acquire_generation_reconcile_operation(
+                BusinessConnection.postgres(other), worker_id="winner"
+            )
+            assert winner is not None and winner.attempt == work.lease.attempt + 1
+
+    with pytest.raises(HTTPException) as stale, psycopg.connect(paid_dsn, connect_timeout=5) as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.set_trace_callback(takeover)
+        generation.complete_generation_reconcile_operation(
+            conn,
+            work=work,
+            outcome=generation.ReconcileOperationOutcome(
+                status="SUCCEEDED", result_url="fake://result", output_seconds=6
+            ),
+        )
+    assert charged == [("SUCCEEDED", 6)]
+    assert stale.value.status_code == 409
+    assert stale.value.detail["code"] == "RECONCILE_RESERVATION_LOST"
+    with psycopg.connect(paid_dsn, connect_timeout=5) as raw:
+        assert raw.execute(
+            "SELECT status,provider_result_url,actual_output_seconds FROM generation_tasks "
+            "WHERE id='source-1'"
+        ).fetchone() == ("SUBMISSION_UNCERTAIN", None, None)
+        assert raw.execute("SELECT status FROM generation_batches").fetchone() == ("FAILED",)
+        assert raw.execute("SELECT state FROM billing_operations").fetchone() == ("PENDING",)
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            92,
+            8,
+        )
+        assert raw.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
+        assert not raw.execute(
+            "SELECT 1 FROM audit_logs WHERE action='generation_task.reconcile_direct'"
+        ).fetchall()
+        assert raw.execute(
+            "SELECT result_status,locked_by,attempt FROM generation_task_operations"
+        ).fetchone() == ("PENDING", "winner", work.lease.attempt + 1)
