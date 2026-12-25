@@ -517,7 +517,6 @@ export function CopyPage() {
   const [extractionsLoading, setExtractionsLoading] = useState(false);
   const [extractionsError, setExtractionsError] = useState("");
   const [rewriting, setRewriting] = useState(false);
-  const [candidate, setCandidate] = useState(state.draft.rewriteCandidate);
   const [savedLoading, setSavedLoading] = useState(false);
   const [savedError, setSavedError] = useState("");
   // 「打开查看」弹窗：列表里只露预览，全文进弹层（用户要求两列表都可查看）。
@@ -525,72 +524,134 @@ export function CopyPage() {
   const [viewingExtraction, setViewingExtraction] =
     useState<ViralCopyExtractionRecord | null>(null);
   const savedOperation = useRef(0);
-  const current = useRef({ state, patchDraft, patchState, notify });
-  current.current = { state, patchDraft, patchState, notify };
-  const rewritePendingRef = useRef(false);
-  const rewriteOperationRef = useRef(0);
-  const scopeGenerationRef = useRef(0);
-  const currentRef = useRef({ state, patchDraft, notify });
-  currentRef.current = { state, patchDraft, notify };
+  const latest = useRef({ draft: state.draft, patchDraft, patchState, notify });
+  latest.current = { draft: state.draft, patchDraft, patchState, notify };
+  const { draft } = state;
+  const { projectId, rewriteCandidate: candidate } = draft;
+  const text = copySource(draft);
+  const instructions = copyInstructions(draft);
+  const identityId = method === "custom" ? undefined : draft.ipId;
   const rewriteScopeKey = JSON.stringify([
     user.id,
-    state.draft.id,
-    state.draft.projectId,
-    state.draft.sourceId,
-    state.draft.sourceAssetId,
-    state.draft.ipId,
-    state.draft.script.id,
-    copySource(state.draft),
+    draft.id,
+    projectId,
+    draft.sourceId,
+    draft.sourceAssetId,
+    draft.ipId,
+    draft.script.id,
+    text,
     method,
-    copyInstructions(state.draft),
+    instructions,
     profileFingerprint,
   ]);
-  const activeScopeRef = useRef({ key: rewriteScopeKey, generation: 0 });
-  if (activeScopeRef.current.key !== rewriteScopeKey) {
-    activeScopeRef.current = {
-      key: rewriteScopeKey,
-      generation: ++scopeGenerationRef.current,
-    };
-  }
-  const activeScope = activeScopeRef.current;
+  // 作用域对象按切换重新创建，A→B→A 时旧请求也不能回填。
+  const scopeRef = useRef({ key: rewriteScopeKey, operation: 0, busy: false });
+  if (scopeRef.current.key !== rewriteScopeKey)
+    scopeRef.current = { key: rewriteScopeKey, operation: 0, busy: false };
+  const scope = scopeRef.current;
 
-  const finishRewrite = useCallback(
-    async (
-      task: ScriptRewriteTask,
-      expectedScope: { key: string; generation: number },
-      operation: number,
-      requestScope: ScriptRewriteScope,
-      idempotencyKey: string,
-    ) => {
+  const runRewrite = useCallback(
+    async (recover: boolean) => {
+      const { draft } = latest.current;
+      const local = readPendingRewrite(user.id);
+      const pending = resolvePendingRewrite(
+        scope.key,
+        draft.pendingRewrite,
+        local,
+      );
+      if (recover) {
+        if (local && local.scopeKey !== scope.key)
+          storePendingRewrite(user.id, undefined);
+        if (review || readOnly) return;
+        if (pending ? !pending.taskId : hasCopyResult(draft.script)) return;
+      }
+      if (!projectId || !text || (method === "ip" && !identityId)) return;
+
+      const operation = ++scope.operation;
+      const isCurrent = () =>
+        scopeRef.current === scope && scope.operation === operation;
+      // 纯文本二创的草稿可能带音轨或爆款 ID，只有项目记录能确定参考视频。
+      const sourceAssetId =
+        data.projects.find((item) => item.id === projectId)
+          ?.reference_asset_id ?? undefined;
+      const request = {
+        accountId: user.id,
+        projectId,
+        sourceAssetId,
+        identityId: identityId ?? "",
+        scriptId: draft.script.id,
+        scriptVersion: draft.script.version,
+        text,
+        instructions,
+        resultText: pending?.resultText ?? draft.script.text,
+        profileFingerprint,
+      } satisfies ScriptRewriteScope;
+      const key =
+        (!recover && pending?.requestKey) ||
+        scriptRewriteIdempotencyKey(request);
+      const matches = (task: ScriptRewriteTask) =>
+        (task.source_asset_id ?? undefined) === sourceAssetId &&
+        task.source_text === text &&
+        (task.instructions ?? "") === instructions &&
+        taskProfileMatches(task, profileFingerprint);
+
+      let task: ScriptRewriteTask | null = null;
       try {
+        if (recover) {
+          task = pending?.taskId
+            ? await getScriptRewriteTask(pending.taskId)
+            : await getLatestScriptRewriteTask(
+                projectId,
+                identityId ?? null,
+                sourceAssetId,
+              );
+          if (
+            !isCurrent() ||
+            !task ||
+            !matches(task) ||
+            task.id === draft.script.rewriteTaskId
+          )
+            return;
+        }
+        scope.busy = true;
+        setRewriting(true);
+        setRewriteError("");
+        if (!task) {
+          const submitted = {
+            scopeKey: scope.key,
+            resultText: request.resultText,
+            requestKey: key,
+            startedAt: pending?.startedAt ?? Date.now(),
+          };
+          storePendingRewrite(user.id, submitted);
+          latest.current.patchDraft({
+            pendingRewrite: submitted,
+            rewriteCandidate: undefined,
+          });
+          task = await rewriteProjectScript(
+            projectId,
+            text,
+            identityId,
+            sourceAssetId,
+            key,
+            instructions,
+          );
+          if (!isCurrent()) return;
+          const accepted = { ...submitted, taskId: task.id };
+          storePendingRewrite(user.id, accepted);
+          latest.current.patchDraft({ pendingRewrite: accepted });
+        }
         const completed =
           task.status === "PENDING" || task.status === "RUNNING"
             ? await waitForScriptRewriteTask(task.id)
             : task;
-        if (
-          rewriteOperationRef.current !== operation ||
-          activeScopeRef.current !== expectedScope
-        )
-          return;
-        const current = currentRef.current.state.draft;
+        if (!isCurrent()) return;
         const rewritten = completed.result?.rewritten_text?.trim();
-        // 结果归属只认本次请求发出去的那份参数：提取文案（爆款链接、只上传音轨）
-        // 的项目没有参考视频，提交时本就不带来源 ID，而草稿里的展示来源是音轨
-        // 资产或爆款视频 ID。拿草稿来源比对会把成功结果误判成「未返回完整正文」。
         if (
           completed.status !== "SUCCEEDED" ||
-          completed.project_id !== requestScope.projectId ||
-          completed.identity_id !== (requestScope.identityId || null) ||
-          // 后端对纯文本二创回 null，与前端 undefined 语义对齐后再比对。
-          (completed.source_asset_id ?? undefined) !==
-            requestScope.sourceAssetId ||
-          completed.source_text !== requestScope.text ||
-          (completed.instructions ?? "") !==
-            (requestScope.instructions ?? "") ||
-          !taskProfileMatches(
-            completed,
-            requestScope.profileFingerprint ?? "",
-          ) ||
+          completed.project_id !== projectId ||
+          completed.identity_id !== (identityId ?? null) ||
+          !matches(completed) ||
           !rewritten
         )
           throw completed.status === "FAILED" ||
@@ -599,29 +660,25 @@ export function CopyPage() {
             : new Error(
                 completed.error_message || "改写未返回完整正文，请重试。",
               );
-        clearScriptRewriteIdempotencyKey(requestScope, idempotencyKey);
-        storePendingRewrite(requestScope.accountId, undefined);
-        if (current.script.text !== requestScope.resultText) {
-          // 改写期间用户手改了正文：保留人工稿，结果转候选待显式应用。
-          const scopedCandidate = {
-            scopeKey: expectedScope.key,
-            text: rewritten,
-          };
-          setCandidate(scopedCandidate);
-          currentRef.current.patchDraft({
+
+        clearScriptRewriteIdempotencyKey(request, key);
+        storePendingRewrite(user.id, undefined);
+        const script = latest.current.draft.script;
+        if (script.text !== request.resultText) {
+          latest.current.patchDraft({
             pendingRewrite: undefined,
-            rewriteCandidate: scopedCandidate,
+            rewriteCandidate: { scopeKey: scope.key, text: rewritten },
           });
-          currentRef.current.notify(
+          latest.current.notify(
             "改写已完成，当前正文保持不变；可对照后应用候选稿。",
           );
           return;
         }
-        currentRef.current.patchDraft({
+        latest.current.patchDraft({
           pendingRewrite: undefined,
           rewriteCandidate: undefined,
           script: {
-            ...current.script,
+            ...script,
             text: rewritten,
             confirmed: false,
             resultKind: "rewritten",
@@ -629,144 +686,62 @@ export function CopyPage() {
           },
           scriptEdited: true,
         });
-        currentRef.current.notify("改写已完成，请核对并保存当前版本。");
+        latest.current.notify("改写已完成，请核对并保存当前版本。");
       } catch (cause) {
-        if (shouldClearScriptRewriteIdempotencyKey(cause)) {
-          clearScriptRewriteIdempotencyKey(requestScope, idempotencyKey);
-          if (
-            rewriteOperationRef.current === operation &&
-            activeScopeRef.current === expectedScope
-          ) {
-            storePendingRewrite(requestScope.accountId, undefined);
-            currentRef.current.patchDraft({ pendingRewrite: undefined });
-          }
-        }
-        if (
-          rewriteOperationRef.current === operation &&
-          activeScopeRef.current === expectedScope
-        ) {
-          const message = customerVisibleErrorMessage(
-            cause,
-            "文案改写失败，请重试。",
-          );
-          setRewriteError(message);
-          currentRef.current.notify(message);
-        }
-      } finally {
-        if (
-          rewriteOperationRef.current === operation &&
-          activeScopeRef.current === expectedScope
-        ) {
-          rewritePendingRef.current = false;
-          setRewriting(false);
-        }
-      }
-    },
-    [],
-  );
-
-  useEffect(() => {
-    const operation = ++rewriteOperationRef.current;
-    rewritePendingRef.current = false;
-    setRewriting(false);
-    const draft = currentRef.current.state.draft;
-    setCandidate(
-      draft.rewriteCandidate?.scopeKey === activeScope.key
-        ? draft.rewriteCandidate
-        : undefined,
-    );
-    setRewriteError("");
-    const localPending = readPendingRewrite(user.id);
-    const recoverPending = resolvePendingRewrite(
-      activeScope.key,
-      draft.pendingRewrite,
-      localPending,
-    );
-    if (localPending && localPending.scopeKey !== activeScope.key)
-      storePendingRewrite(user.id, undefined);
-    if (
-      !review &&
-      user.role !== "auditor" &&
-      draft.projectId &&
-      (draft.rewriteMethod === "custom" || draft.ipId) &&
-      copySource(draft) &&
-      (!recoverPending || recoverPending.taskId) &&
-      (recoverPending || !hasCopyResult(draft.script))
-    ) {
-      // 来源视频 ID 只信当前项目记录，不信任草稿残留（跨项目切换可能带着
-      // 旧项目的素材 ID）；解析文案路径项目本就没有来源视频 → undefined。
-      const sourceAssetId =
-        data.projects.find((item) => item.id === draft.projectId)
-          ?.reference_asset_id ?? undefined;
-      const requestScope: ScriptRewriteScope = {
-        accountId: user.id,
-        projectId: draft.projectId,
-        sourceAssetId,
-        identityId: draft.rewriteMethod === "custom" ? "" : (draft.ipId ?? ""),
-        scriptId: draft.script.id,
-        scriptVersion: draft.script.version,
-        text: copySource(draft),
-        instructions: copyInstructions(draft),
-        resultText: recoverPending?.resultText ?? draft.script.text,
-        profileFingerprint,
-      };
-      const idempotencyKey = scriptRewriteIdempotencyKey(requestScope);
-      void (
-        recoverPending?.taskId
-          ? getScriptRewriteTask(recoverPending.taskId)
-          : getLatestScriptRewriteTask(
-              draft.projectId,
-              draft.rewriteMethod === "custom" ? null : draft.ipId,
-              sourceAssetId,
-            )
-      )
-        .then((task) => {
-          if (
-            rewriteOperationRef.current !== operation ||
-            activeScopeRef.current !== activeScope ||
-            !task ||
-            (task.source_asset_id ?? undefined) !== sourceAssetId ||
-            task.source_text !== copySource(draft) ||
-            (task.instructions ?? "") !== copyInstructions(draft) ||
-            !taskProfileMatches(task, profileFingerprint) ||
-            task.id === draft.script.rewriteTaskId
-          )
-            return;
-          rewritePendingRef.current = true;
-          setRewriting(true);
-          void finishRewrite(
-            task,
-            activeScope,
-            operation,
-            requestScope,
-            idempotencyKey,
-          );
-        })
-        .catch((cause) => {
-          if (
-            rewriteOperationRef.current === operation &&
-            activeScopeRef.current === activeScope
-          )
-            currentRef.current.notify(
+        if (recover && !task) {
+          if (isCurrent())
+            latest.current.notify(
               customerVisibleErrorMessage(
                 cause,
                 "读取上次改写任务失败，可直接重新提交。",
               ),
             );
-        });
-    }
+          return;
+        }
+        const clearPending = shouldClearScriptRewriteIdempotencyKey(cause);
+        if (clearPending) clearScriptRewriteIdempotencyKey(request, key);
+        if (!isCurrent()) return;
+        if (clearPending) {
+          storePendingRewrite(user.id, undefined);
+          latest.current.patchDraft({ pendingRewrite: undefined });
+        }
+        const message = customerVisibleErrorMessage(
+          cause,
+          task ? "文案改写失败，请重试。" : "提交文案改写失败，请重试。",
+        );
+        setRewriteError(message);
+        latest.current.notify(message);
+      } finally {
+        if (isCurrent() && scope.busy) {
+          scope.busy = false;
+          setRewriting(false);
+        }
+      }
+    },
+    [
+      scope,
+      review,
+      readOnly,
+      user.id,
+      projectId,
+      text,
+      method,
+      identityId,
+      instructions,
+      profileFingerprint,
+      data.projects,
+    ],
+  );
+
+  useEffect(() => {
+    scope.busy = false;
+    setRewriting(false);
+    setRewriteError("");
+    void runRewrite(true);
     return () => {
-      rewriteOperationRef.current += 1;
+      scope.operation += 1;
     };
-  }, [
-    activeScope,
-    data.projects,
-    finishRewrite,
-    review,
-    user.id,
-    user.role,
-    profileFingerprint,
-  ]);
+  }, [scope, runRewrite]);
 
   const refreshSaved = useCallback(async () => {
     const operation = ++savedOperation.current;
@@ -775,7 +750,7 @@ export function CopyPage() {
     try {
       const scripts = await loadSavedScriptList();
       if (savedOperation.current === operation)
-        current.current.patchState({ savedScripts: scripts });
+        latest.current.patchState({ savedScripts: scripts });
     } catch (cause) {
       if (savedOperation.current === operation)
         setSavedError(
@@ -826,7 +801,6 @@ export function CopyPage() {
     setTab("rewrite");
   };
 
-  const projectId = state.draft.projectId;
   const customWordCountInvalid =
     state.draft.rewriteLength === "custom" &&
     (!Number.isInteger(state.draft.rewriteWordCount) ||
@@ -842,11 +816,11 @@ export function CopyPage() {
           ? ""
           : method === "ip" && !state.draft.ipId
             ? "请先选择参与二创的人物 IP。"
-            : !copySource(state.draft)
+            : !text
               ? "请先提取待改写正文。"
-              : copySource(state.draft).length > COPY_SOURCE_TEXT_LIMIT
+              : text.length > COPY_SOURCE_TEXT_LIMIT
                 ? "待改写正文不能超过 20000 字符。"
-                : copyInstructions(state.draft).length > 2000
+                : instructions.length > 2000
                   ? "本次改写要求不能超过 2000 字符。"
                   : method === "custom" &&
                       !state.draft.rewriteInstructions?.trim()
@@ -855,94 +829,8 @@ export function CopyPage() {
 
   const rewriteDisabled =
     !projectId || Boolean(rewriteUnavailableReason) || rewriting;
-  const rewrite = async () => {
-    if (rewriteDisabled || rewritePendingRef.current) return;
-    const draft = state.draft;
-    const identityId = method === "custom" ? undefined : draft.ipId;
-    // 来源视频 ID 只信当前项目记录：草稿可能残留旧项目的素材（跨项目切换），
-    // 解析文案路径项目本就没有来源视频 → undefined，走纯文本二创。
-    const sourceAssetId =
-      data.projects.find((item) => item.id === projectId)?.reference_asset_id ??
-      undefined;
-    const operation = ++rewriteOperationRef.current;
-    const expectedScope = activeScopeRef.current;
-    const retryPending = resolvePendingRewrite(
-      expectedScope.key,
-      draft.pendingRewrite,
-      readPendingRewrite(user.id),
-    );
-    const requestScope: ScriptRewriteScope = {
-      accountId: user.id,
-      projectId,
-      sourceAssetId,
-      identityId: identityId ?? "",
-      scriptId: draft.script.id,
-      scriptVersion: draft.script.version,
-      text: copySource(draft),
-      instructions: copyInstructions(draft),
-      resultText: retryPending?.resultText ?? draft.script.text,
-      profileFingerprint,
-    };
-    const idempotencyKey =
-      retryPending?.requestKey ?? scriptRewriteIdempotencyKey(requestScope);
-    const pending = {
-      scopeKey: expectedScope.key,
-      resultText: requestScope.resultText ?? draft.script.text,
-      requestKey: idempotencyKey,
-      startedAt: retryPending?.startedAt ?? Date.now(),
-    };
-    storePendingRewrite(user.id, pending);
-    patchDraft({ pendingRewrite: pending, rewriteCandidate: undefined });
-    rewritePendingRef.current = true;
-    setRewriteError("");
-    setCandidate(undefined);
-    setRewriting(true);
-    try {
-      const task = await rewriteProjectScript(
-        projectId,
-        copySource(draft),
-        identityId,
-        sourceAssetId,
-        idempotencyKey,
-        copyInstructions(draft),
-      );
-      if (
-        rewriteOperationRef.current !== operation ||
-        activeScopeRef.current !== expectedScope
-      )
-        return;
-      const acceptedPending = { ...pending, taskId: task.id };
-      storePendingRewrite(user.id, acceptedPending);
-      currentRef.current.patchDraft({ pendingRewrite: acceptedPending });
-      await finishRewrite(
-        task,
-        expectedScope,
-        operation,
-        requestScope,
-        idempotencyKey,
-      );
-    } catch (cause) {
-      if (shouldClearScriptRewriteIdempotencyKey(cause)) {
-        clearScriptRewriteIdempotencyKey(requestScope, idempotencyKey);
-        if (activeScopeRef.current === expectedScope) {
-          storePendingRewrite(user.id, undefined);
-          currentRef.current.patchDraft({ pendingRewrite: undefined });
-        }
-      }
-      if (
-        rewriteOperationRef.current === operation &&
-        activeScopeRef.current === expectedScope
-      ) {
-        rewritePendingRef.current = false;
-        setRewriting(false);
-        const message = customerVisibleErrorMessage(
-          cause,
-          "提交文案改写失败，请重试。",
-        );
-        setRewriteError(message);
-        notify(message);
-      }
-    }
+  const rewrite = () => {
+    if (!rewriteDisabled && !scope.busy) void runRewrite(false);
   };
   const applySavedScript = (script: StudioScript) => {
     const project = data.projects.find(
@@ -1562,7 +1450,7 @@ export function CopyPage() {
                   }
                 />
               )}
-              {candidate?.scopeKey === activeScope.key ? (
+              {candidate?.scopeKey === scope.key ? (
                 <Panel>
                   <p>{candidate.text}</p>
                   <Button
@@ -1577,7 +1465,6 @@ export function CopyPage() {
                           resultKind: "rewritten",
                         },
                       });
-                      setCandidate(undefined);
                     }}
                   >
                     应用候选稿
@@ -2051,13 +1938,12 @@ export function ReplicaPage() {
     projectId: string;
     analysisVersionId?: string;
     shotCardVersionId?: string;
+    analysisVersionCreatedAt?: string;
   }>();
-  const { analysisVersionId, shotCardVersionId } =
+  const { analysisVersionId, shotCardVersionId, analysisVersionCreatedAt } =
     shotVersions && shotVersions.projectId === state.draft.projectId
       ? shotVersions
       : {};
-  const [analysisVersionCreatedAt, setAnalysisVersionCreatedAt] =
-    useState<string>();
   const [shotsDirty, setShotsDirty] = useState(false);
   const [savingShots, setSavingShots] = useState(false);
   const [shotSaveError, setShotSaveError] = useState("");
@@ -2329,7 +2215,6 @@ export function ReplicaPage() {
     shotSaveOperationRef.current += 1;
     setSavingShots(false);
     setShotVersions(undefined);
-    setAnalysisVersionCreatedAt(undefined);
     setShotsDirty(false);
     setShotSaveError("");
     setOriginalScript("");
@@ -2551,11 +2436,11 @@ export function ReplicaPage() {
         );
         setShotVersions({
           projectId: target.id,
+          analysisVersionCreatedAt: analysisVersion?.created_at,
           shotCardVersionId: shotVersion?.id || undefined,
           analysisVersionId:
             shotPayload?.source_analysis_version_id ?? analysisVersion?.id,
         });
-        setAnalysisVersionCreatedAt(analysisVersion?.created_at);
         setShotsDirty(false);
         setShotSaveError("");
         setOriginalScript(original);
@@ -3020,7 +2905,6 @@ export function ReplicaPage() {
             : "";
       const finalShots = shotPayload.shots ?? analysisShots;
       setShots(finalShots);
-      setAnalysisVersionCreatedAt(analysisVersion?.created_at);
       setSourceReview(readSourceReview(shotPayload.source_review));
       setShotIssues(readShotConsistencyIssues(shotPayload?.consistency_issues));
       setShotTableContext(
@@ -3028,6 +2912,7 @@ export function ReplicaPage() {
       );
       setShotVersions({
         projectId,
+        analysisVersionCreatedAt: analysisVersion?.created_at,
         shotCardVersionId: shotVersion.id,
         analysisVersionId: analysisVersion?.id,
       });

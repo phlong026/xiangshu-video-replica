@@ -1079,6 +1079,10 @@ describe("V1.4 创作页面", () => {
       result: { rewritten_text: "恢复的新结果" },
     });
     const restoredView = render(<CopyPage />);
+    vi.mocked(value.patchDraft).mockImplementation((patch) => {
+      value.state.draft = patchStudioDraft(value.state.draft, patch);
+      restoredView.rerender(<CopyPage />);
+    });
     await waitFor(() =>
       expect(replicaApi.getScriptRewriteTask).toHaveBeenCalledWith(
         "recover-new",
@@ -1735,6 +1739,17 @@ describe("V1.4 创作页面", () => {
     expect(screen.queryByText("候选稿100")).toBeNull();
     act(() => useStudio().patchDraft({ ipId: "person-1" }));
     expect(screen.queryByText("候选稿100")).toBeNull();
+    await makeCandidate(101);
+    const candidate = useStudio().state.draft.rewriteCandidate;
+    if (!candidate) throw new Error("草稿缺少候选稿");
+    act(() =>
+      useStudio().patchDraft({
+        rewriteCandidate: { ...candidate, text: "恢复的候选稿" },
+      }),
+    );
+    expect(screen.getByText("恢复的候选稿")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "应用候选稿" }));
+    expect(editor).toHaveValue("恢复的候选稿");
   });
 
   it("按当前项目、来源原文和人物IP发起异步二创", async () => {
@@ -7031,6 +7046,12 @@ describe("视频复刻（模块①）", () => {
   it("完整草稿直接切换项目后恢复该项目的开场与时间线选择", async () => {
     const value = replicaStudio();
     mockSavedReplicaVersions();
+    const createdAt = "2026-11-25T04:30:00Z";
+    replicaApi.getLatestProjectAnalysis.mockResolvedValueOnce({
+      id: "av-saved",
+      created_at: createdAt,
+      payload: {},
+    });
     replicaApi.getLatestGenerationPrompt.mockRejectedValue(
       new Error("历史提示词暂不可用"),
     );
@@ -7088,6 +7109,7 @@ describe("视频复刻（模块①）", () => {
       "项目甲保存的开场动作。",
     );
     expect(screen.getByLabelText("将 8.0 秒内容压缩到 4 秒")).toBeChecked();
+    expect(screen.getByTitle(createdAt)).toBeInTheDocument();
 
     value.data.projects.push({
       ...value.data.projects[0],
@@ -7107,6 +7129,7 @@ describe("视频复刻（模块①）", () => {
       ),
     );
     expect(screen.getByLabelText("将 8.0 秒内容压缩到 4 秒")).not.toBeChecked();
+    expect(screen.queryByTitle(createdAt)).toBeNull();
     expect(screen.getByLabelText("最终提示词")).toHaveValue(
       "project-2 保存的正文",
     );
