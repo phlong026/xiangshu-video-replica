@@ -406,11 +406,6 @@ export type AnalysisTask = {
   completed_at: string | null;
 };
 
-const analysisTaskWaiters = new Map<string, Promise<AnalysisTask>>();
-const analysisTaskObservers = new Map<
-  string,
-  Set<(task: AnalysisTask) => void>
->();
 // 服务端对外序列化已把供应商名中性化（analysis_routes.external_version_payload），
 // 客户端只见中性标识；内部存储值不出仓库边界。
 export type AnalysisProvider = "analysis_gateway";
@@ -624,8 +619,6 @@ export class SourceFrameTaskFailedError extends Error {
     this.task = task;
   }
 }
-
-const sourceFrameTaskWaiters = new Map<string, Promise<SourceFrameTask>>();
 
 export type SourceFrameCharacterFeatures =
   components["schemas"]["SourceFrameCharacterFeatures"];
@@ -2598,11 +2591,6 @@ export async function cancelGenerationBatch(batchId: string): Promise<void> {
   );
 }
 
-const generationReconcileWaiters = new Map<
-  string,
-  Promise<GenerationReconcileOperation>
->();
-
 export const getGenerationReconcileOperation =
   workspace.byId<GenerationReconcileOperation>(
     "/api/generation-reconcile-operations/:id",
@@ -2625,40 +2613,16 @@ export async function getLatestGenerationReconcileOperation(
   return (await response.json()) as GenerationReconcileOperation | null;
 }
 
-export async function waitForGenerationReconcileOperation(
-  operationId: string,
-): Promise<GenerationReconcileOperation> {
-  const existing = generationReconcileWaiters.get(operationId);
-  if (existing) {
-    return existing;
-  }
-  const waiter = pollGenerationReconcileOperation(operationId);
-  generationReconcileWaiters.set(operationId, waiter);
-  const clear = () => {
-    if (generationReconcileWaiters.get(operationId) === waiter) {
-      generationReconcileWaiters.delete(operationId);
-    }
-  };
-  void waiter.then(clear, clear);
-  return waiter;
-}
-
-async function pollGenerationReconcileOperation(
-  operationId: string,
-): Promise<GenerationReconcileOperation> {
-  const deadline = Date.now() + 10 * 60_000;
-  const nextDelay = createPollBackoff();
-  while (Date.now() < deadline) {
-    const operation = await getGenerationReconcileOperation(operationId);
-    if (operation.status === "SUCCEEDED") {
-      return operation;
-    }
-    if (operation.status === "FAILED") {
-      throw new Error(operation.error_message || "任务对账失败，请重新提交。");
-    }
-    await waitForPoll(nextDelay());
-  }
-  throw new Error("任务仍在后台对账，请稍后返回查看。");
+const waitForReconcile = taskPoller(getGenerationReconcileOperation, {
+  minutes: 10,
+  timeout: () => new Error("任务仍在后台对账，请稍后返回查看。"),
+  check(task) {
+    if (task.status === "FAILED")
+      throw new Error(task.error_message || "任务对账失败，请重新提交。");
+  },
+});
+export function waitForGenerationReconcileOperation(operationId: string) {
+  return waitForReconcile(operationId);
 }
 
 /** 项目列表；不传 limit 返回全部，工作台首屏只取最近若干个（FIX-16）。 */
@@ -3323,62 +3287,17 @@ export async function cancelAnalysisTask(
   }
 }
 
-export async function waitForAnalysisTask(
+const waitForAnalysis = taskPoller(getAnalysisTask, {
+  minutes: 20,
+  updates: "isolate",
+  timeout: () => new Error("视频拆解仍在后台进行，请稍后返回项目列表查看。"),
+  check: (task) => checkBreakdown(task, "视频拆解失败，请重新提交。"),
+});
+export function waitForAnalysisTask(
   taskId: string,
   onUpdate?: (task: AnalysisTask) => void,
-): Promise<AnalysisTask> {
-  const observers = analysisTaskObservers.get(taskId) ?? new Set();
-  analysisTaskObservers.set(taskId, observers);
-  if (onUpdate) observers.add(onUpdate);
-  const existing = analysisTaskWaiters.get(taskId);
-  if (existing) {
-    try {
-      return await existing;
-    } finally {
-      if (onUpdate) observers.delete(onUpdate);
-    }
-  }
-  const waiter = pollAnalysisTask(taskId);
-  analysisTaskWaiters.set(taskId, waiter);
-  const clear = () => {
-    if (analysisTaskWaiters.get(taskId) === waiter) {
-      analysisTaskWaiters.delete(taskId);
-      analysisTaskObservers.delete(taskId);
-    }
-  };
-  void waiter.then(clear, clear);
-  return waiter;
-}
-
-async function pollAnalysisTask(taskId: string): Promise<AnalysisTask> {
-  const deadline = Date.now() + 20 * 60_000;
-  const nextDelay = createPollBackoff();
-  while (Date.now() < deadline) {
-    const task = await getAnalysisTask(taskId);
-    for (const observer of analysisTaskObservers.get(taskId) ?? []) {
-      try {
-        observer(task);
-      } catch {
-        // A UI status callback must not interrupt polling shared by all callers.
-      }
-    }
-    if (task.status === "SUCCEEDED") {
-      return task;
-    }
-    if (task.status === "FAILED") {
-      // P1-4：错误逐字段携带任务编号与入队请求编号，失败卡片直接展示给客服；
-      // 不再把两者丢掉、让对方先拿任务号去反查 API 日志。
-      const failure = new Error(
-        task.error_message || "视频拆解失败，请重新提交。",
-      ) as RequestError;
-      if (task.error_code) failure.code = task.error_code;
-      failure.taskId = task.id;
-      if (task.request_id) failure.requestId = task.request_id;
-      throw failure;
-    }
-    await waitForPoll(nextDelay());
-  }
-  throw new Error("视频拆解仍在后台进行，请稍后返回项目列表查看。");
+) {
+  return waitForAnalysis(taskId, onUpdate);
 }
 
 export const getLatestProjectAnalysis = workspace.byId<AnalysisVersion>(
@@ -3706,82 +3625,13 @@ export const getReplicaPromptVersionById =
     "读取长视频拆解历史版本失败",
   );
 
-const replicaPromptTaskWaiters = new Map<string, Promise<ReplicaPromptTask>>();
-const replicaPromptTaskObservers = new Map<
-  string,
-  Set<(task: ReplicaPromptTask) => void>
->();
-
-export async function waitForReplicaPromptTask(
-  taskId: string,
-  onUpdate?: (task: ReplicaPromptTask) => void,
-  signal?: AbortSignal,
-): Promise<ReplicaPromptTask> {
-  // 页面跟踪必须随账号/组件生命周期终止；不能复用旧账号尚未退出的共享轮询。
-  if (signal) return pollReplicaPromptTask(taskId, signal, onUpdate);
-  const observers = replicaPromptTaskObservers.get(taskId) ?? new Set();
-  replicaPromptTaskObservers.set(taskId, observers);
-  if (onUpdate) observers.add(onUpdate);
-  const existing = replicaPromptTaskWaiters.get(taskId);
-  if (existing) {
-    try {
-      return await existing;
-    } finally {
-      if (onUpdate) observers.delete(onUpdate);
-    }
-  }
-  const waiter = pollReplicaPromptTask(taskId);
-  replicaPromptTaskWaiters.set(taskId, waiter);
-  const clear = () => {
-    if (replicaPromptTaskWaiters.get(taskId) === waiter) {
-      replicaPromptTaskWaiters.delete(taskId);
-      replicaPromptTaskObservers.delete(taskId);
-    }
-  };
-  void waiter.then(clear, clear);
-  return waiter;
-}
-
-async function pollReplicaPromptTask(
-  taskId: string,
-  signal?: AbortSignal,
-  onUpdate?: (task: ReplicaPromptTask) => void,
-): Promise<ReplicaPromptTask> {
-  // 长视频拆解实测可达 5–15 分钟：轮询上限 30 分钟，超时提示可离开再回来恢复。
-  const deadline = Date.now() + 30 * 60_000;
-  const nextDelay = createPollBackoff();
-  while (Date.now() < deadline) {
-    signal?.throwIfAborted();
-    const task = await getReplicaPromptTask(taskId, signal);
-    signal?.throwIfAborted();
-    const observers = signal
-      ? onUpdate
-        ? [onUpdate]
-        : []
-      : (replicaPromptTaskObservers.get(taskId) ?? []);
-    for (const observer of observers) {
-      try {
-        observer(task);
-      } catch {
-        // A UI status callback must not interrupt polling shared by all callers.
-      }
-    }
-    if (task.status === "SUCCEEDED") {
-      return task;
-    }
-    if (task.status === "FAILED") {
-      const failure = new Error(
-        task.error_message || "长视频拆解失败，请重新提交。",
-      ) as RequestError;
-      if (task.error_code) failure.code = task.error_code;
-      failure.taskId = task.id;
-      if (task.request_id) failure.requestId = task.request_id;
-      throw failure;
-    }
-    await waitForPoll(nextDelay());
-  }
-  throw new Error("长视频拆解仍在后台进行，请稍后回到本页恢复查看。");
-}
+// 长视频拆解实测可达 5–15 分钟，超时后仍可回到本页恢复。
+export const waitForReplicaPromptTask = taskPoller(getReplicaPromptTask, {
+  minutes: 30,
+  updates: "isolate",
+  timeout: () => new Error("长视频拆解仍在后台进行，请稍后回到本页恢复查看。"),
+  check: (task) => checkBreakdown(task, "长视频拆解失败，请重新提交。"),
+});
 
 export async function getLatestProjectShotCards(
   projectId: string,
@@ -3858,8 +3708,6 @@ export type ScriptRewriteTask = {
   completed_at: string | null;
 };
 
-const scriptRewriteTaskWaiters = new Map<string, Promise<ScriptRewriteTask>>();
-
 export async function rewriteProjectScript(
   projectId: string,
   text: string,
@@ -3909,43 +3757,18 @@ export async function getLatestScriptRewriteTask(
   return (await response.json()) as ScriptRewriteTask | null;
 }
 
-export async function waitForScriptRewriteTask(
-  taskId: string,
-): Promise<ScriptRewriteTask> {
-  const existing = scriptRewriteTaskWaiters.get(taskId);
-  if (existing) {
-    return existing;
-  }
-  const waiter = pollScriptRewriteTask(taskId);
-  scriptRewriteTaskWaiters.set(taskId, waiter);
-  const clear = () => {
-    if (scriptRewriteTaskWaiters.get(taskId) === waiter) {
-      scriptRewriteTaskWaiters.delete(taskId);
-    }
-  };
-  void waiter.then(clear, clear);
-  return waiter;
-}
-
-async function pollScriptRewriteTask(
-  taskId: string,
-): Promise<ScriptRewriteTask> {
-  const deadline = Date.now() + 10 * 60_000;
-  const nextDelay = createPollBackoff();
-  while (Date.now() < deadline) {
-    const task = await getScriptRewriteTask(taskId);
-    if (task.status === "SUCCEEDED") {
-      if (!task.result) {
-        throw new Error("AI 改写已完成，但结果暂不可用，请刷新后重试。");
-      }
-      return task;
-    }
-    if (task.status === "FAILED" || task.status === "SUBMISSION_UNCERTAIN") {
+const waitForRewrite = taskPoller(getScriptRewriteTask, {
+  minutes: 10,
+  timeout: () => new Error("AI 改写仍在后台执行，请稍后返回查看。"),
+  check(task) {
+    if (task.status === "SUCCEEDED" && !task.result)
+      throw new Error("AI 改写已完成，但结果暂不可用，请刷新后重试。");
+    if (task.status === "FAILED" || task.status === "SUBMISSION_UNCERTAIN")
       throw new ScriptRewriteTaskError(task);
-    }
-    await waitForPoll(nextDelay());
-  }
-  throw new Error("AI 改写仍在后台执行，请稍后返回查看。");
+  },
+});
+export function waitForScriptRewriteTask(taskId: string) {
+  return waitForRewrite(taskId);
 }
 
 export class ScriptRewriteTaskError extends Error {
@@ -4082,22 +3905,85 @@ function waitForPoll(delayMs = 1_500): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, delayMs));
 }
 
-const characterSheetTaskWaiters = new Map<
-  string,
-  {
-    promise: Promise<CharacterSheetTask>;
-    observers: Set<(task: CharacterSheetTask) => void>;
-    last?: CharacterSheetTask;
+// 每个任务类型独立持有订阅，避免不同服务的同名任务串用结果。
+// 绑定页面生命周期的请求不共享，切换账号后即使旧响应到达也不会发布。
+function taskPoller<T extends { status: string }>(
+  read: (id: string, signal?: AbortSignal) => Promise<T>,
+  options: {
+    minutes: number;
+    timeout: (id: string) => Error;
+    check: (task: T) => void;
+    updates?: "isolate" | "replay";
+  },
+) {
+  type Observer = (task: T) => void;
+  type Subscription = { observers: Set<Observer>; last?: T };
+  const active = new Map<string, Subscription & { promise: Promise<T> }>();
+  async function poll(
+    id: string,
+    sub: Subscription,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const deadline = Date.now() + options.minutes * 60_000;
+    const nextDelay = createPollBackoff();
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      const task = await read(id, signal);
+      signal?.throwIfAborted();
+      if (options.updates === "replay") sub.last = task;
+      for (const observer of sub.observers) {
+        try {
+          observer(task);
+        } catch (cause) {
+          // 拆解进度由多个视图订阅，单个界面异常不能中断其他订阅者。
+          if (options.updates !== "isolate") throw cause;
+        }
+      }
+      options.check(task);
+      if (task.status === "SUCCEEDED") return task;
+      await waitForPoll(nextDelay());
+    }
+    throw options.timeout(id);
   }
->();
+  return async (id: string, onUpdate?: Observer, signal?: AbortSignal) => {
+    const existing = signal ? undefined : active.get(id);
+    if (existing) {
+      if (onUpdate) {
+        existing.observers.add(onUpdate);
+        if (existing.last) onUpdate(existing.last);
+      }
+      return existing.promise;
+    }
+    const sub: Subscription = {
+      observers: new Set(onUpdate ? [onUpdate] : []),
+    };
+    const promise = poll(id, sub, signal);
+    if (signal) return promise;
+    const entry = Object.assign(sub, { promise });
+    active.set(id, entry);
+    const clear = () => {
+      if (active.get(id) === entry) active.delete(id);
+    };
+    void promise.then(clear, clear);
+    return promise;
+  };
+}
+
+function checkBreakdown(
+  task: AnalysisTask | ReplicaPromptTask,
+  fallback: string,
+) {
+  if (task.status !== "FAILED") return;
+  // 客服须能从失败卡片同时拿到任务号和入队请求编号。
+  const failure = new Error(task.error_message || fallback) as RequestError;
+  if (task.error_code) failure.code = task.error_code;
+  failure.taskId = task.id;
+  if (task.request_id) failure.requestId = task.request_id;
+  throw failure;
+}
+
 type FirstFrameTaskObserver = (task: FirstFrameTask) => void;
 
-type FirstFrameTaskWaiter = {
-  observers: Set<FirstFrameTaskObserver>;
-  promise: Promise<FirstFrameTask>;
-};
-
-const firstFrameTaskWaiters = new Map<string, FirstFrameTaskWaiter>();
 export class CharacterSheetTaskError extends Error {
   readonly taskId: string | null;
   readonly status: DurableImageTaskStatus | "UNKNOWN";
@@ -4425,58 +4311,17 @@ export const getLatestSceneLookTask = workspace.byId<CharacterSheetTask | null>(
   "读取场景造型生成任务失败",
 );
 
-export async function waitForCharacterSheetTask(
-  taskId: string,
-  onTask?: (task: CharacterSheetTask) => void,
-): Promise<CharacterSheetTask> {
-  const existing = characterSheetTaskWaiters.get(taskId);
-  if (existing) {
-    if (onTask) {
-      existing.observers.add(onTask);
-      if (existing.last) onTask(existing.last);
-    }
-    try {
-      return await existing.promise;
-    } finally {
-      if (onTask) existing.observers.delete(onTask);
-    }
-  }
-  const observers = new Set<(task: CharacterSheetTask) => void>();
-  if (onTask) observers.add(onTask);
-  const waiter: {
-    promise: Promise<CharacterSheetTask>;
-    observers: typeof observers;
-    last?: CharacterSheetTask;
-  } = {
-    observers,
-    promise: pollCharacterSheetTask(taskId, (task) => {
-      waiter.last = task;
-      for (const observer of observers) observer(task);
-    }),
-  };
-  characterSheetTaskWaiters.set(taskId, waiter);
-  const clear = () => {
-    if (characterSheetTaskWaiters.get(taskId) === waiter) {
-      characterSheetTaskWaiters.delete(taskId);
-    }
-  };
-  void waiter.promise.then(clear, clear);
-  return waiter.promise;
-}
-
-async function pollCharacterSheetTask(
-  taskId: string,
-  onTask: (task: CharacterSheetTask) => void,
-): Promise<CharacterSheetTask> {
-  // 场景造型最坏要两轮生成加质检（约 16 分钟），轮询死线留足余量。
-  const deadline = Date.now() + 30 * 60_000;
-  const nextDelay = createPollBackoff();
-  while (Date.now() < deadline) {
-    const task = await getCharacterSheetTask(taskId);
-    onTask(task);
-    if (task.status === "SUCCEEDED") {
-      return task;
-    }
+// 场景造型最坏要两轮生成加质检（约 16 分钟），重新进入时立即回放最新进度。
+const waitForSheet = taskPoller(getCharacterSheetTask, {
+  minutes: 30,
+  updates: "replay",
+  timeout: (id) =>
+    new CharacterSheetTaskError(
+      "人物生成仍在后台进行，请核对上次任务状态。",
+      id,
+      "UNKNOWN",
+    ),
+  check(task) {
     if (task.status === "FAILED" || task.status === "SUBMISSION_UNCERTAIN") {
       throw new CharacterSheetTaskError(
         task.error_message ||
@@ -4487,13 +4332,13 @@ async function pollCharacterSheetTask(
         task.status,
       );
     }
-    await waitForPoll(nextDelay());
-  }
-  throw new CharacterSheetTaskError(
-    "人物生成仍在后台进行，请核对上次任务状态。",
-    taskId,
-    "UNKNOWN",
-  );
+  },
+});
+export function waitForCharacterSheetTask(
+  taskId: string,
+  onTask?: (task: CharacterSheetTask) => void,
+) {
+  return waitForSheet(taskId, onTask);
 }
 
 export async function listSimpleCharacterLibraryPage(
@@ -4744,38 +4589,15 @@ export async function getLatestProjectSourceFrameTask(
   return (await response.json()) as SourceFrameTask | null;
 }
 
-export async function waitForSourceFrameTask(
-  taskId: string,
-): Promise<SourceFrameTask> {
-  const existing = sourceFrameTaskWaiters.get(taskId);
-  if (existing) {
-    return existing;
-  }
-  const waiter = pollSourceFrameTask(taskId);
-  sourceFrameTaskWaiters.set(taskId, waiter);
-  const clear = () => {
-    if (sourceFrameTaskWaiters.get(taskId) === waiter) {
-      sourceFrameTaskWaiters.delete(taskId);
-    }
-  };
-  void waiter.then(clear, clear);
-  return waiter;
-}
-
-async function pollSourceFrameTask(taskId: string): Promise<SourceFrameTask> {
-  const deadline = Date.now() + 10 * 60_000;
-  const nextDelay = createPollBackoff();
-  while (Date.now() < deadline) {
-    const task = await getSourceFrameTask(taskId);
-    if (task.status === "SUCCEEDED") {
-      return task;
-    }
-    if (task.status === "FAILED") {
-      throw new SourceFrameTaskFailedError(task);
-    }
-    await waitForPoll(nextDelay());
-  }
-  throw new Error("候选源画面仍在后台提取，请稍后返回查看。");
+const waitForSourceFrame = taskPoller(getSourceFrameTask, {
+  minutes: 10,
+  timeout: () => new Error("候选源画面仍在后台提取，请稍后返回查看。"),
+  check(task) {
+    if (task.status === "FAILED") throw new SourceFrameTaskFailedError(task);
+  },
+});
+export function waitForSourceFrameTask(taskId: string) {
+  return waitForSourceFrame(taskId);
 }
 
 export async function confirmSourceFrame(
@@ -4946,57 +4768,20 @@ export const getLatestFirstFrameTask = workspace.byId<FirstFrameTask | null>(
   "读取首帧生成任务失败",
 );
 
-export async function waitForFirstFrameTask(
+// 超时后任务仍在云端继续，重新进入项目通过 active-or-latest 接上。
+const waitForFirstFrame = taskPoller(getFirstFrameTask, {
+  minutes: 30,
+  timeout: () => new Error("首帧仍在后台生成，请稍后返回项目查看。"),
+  check(task) {
+    if (task.status === "FAILED" || task.status === "SUBMISSION_UNCERTAIN")
+      throw new Error(task.error_message || "首帧生成失败，请重新提交。");
+  },
+});
+export function waitForFirstFrameTask(
   taskId: string,
   onTaskUpdate?: FirstFrameTaskObserver,
-): Promise<FirstFrameTask> {
-  let waiter = firstFrameTaskWaiters.get(taskId);
-  if (!waiter) {
-    const observers = new Set<FirstFrameTaskObserver>();
-    const promise = pollFirstFrameTask(taskId, (task) => {
-      for (const observer of observers) {
-        observer(task);
-      }
-    });
-    waiter = { observers, promise };
-    firstFrameTaskWaiters.set(taskId, waiter);
-    const clear = () => {
-      if (firstFrameTaskWaiters.get(taskId) === waiter) {
-        firstFrameTaskWaiters.delete(taskId);
-      }
-    };
-    void promise.then(clear, clear);
-  }
-  if (onTaskUpdate) {
-    waiter.observers.add(onTaskUpdate);
-  }
-  return waiter.promise.finally(() => {
-    if (onTaskUpdate) {
-      waiter.observers.delete(onTaskUpdate);
-    }
-  });
-}
-
-async function pollFirstFrameTask(
-  taskId: string,
-  onTaskUpdate: FirstFrameTaskObserver,
-): Promise<FirstFrameTask> {
-  // 供应商生成和归档的等待上限为 30 分钟；超时后任务仍在云端继续，
-  // 重新进入项目会通过 active-or-latest 接上。
-  const deadline = Date.now() + 30 * 60_000;
-  const nextDelay = createPollBackoff();
-  while (Date.now() < deadline) {
-    const task = await getFirstFrameTask(taskId);
-    onTaskUpdate(task);
-    if (task.status === "SUCCEEDED") {
-      return task;
-    }
-    if (task.status === "FAILED" || task.status === "SUBMISSION_UNCERTAIN") {
-      throw new Error(task.error_message || "首帧生成失败，请重新提交。");
-    }
-    await waitForPoll(nextDelay());
-  }
-  throw new Error("首帧仍在后台生成，请稍后返回项目查看。");
+) {
+  return waitForFirstFrame(taskId, onTaskUpdate);
 }
 
 export async function confirmFirstFrame(

@@ -265,6 +265,75 @@ describe("复刻任务列表页结构", () => {
 });
 
 describe("长视频轮询的账号生命周期", () => {
+  it("工作台基准：七种任务同号互不串用，同类并发共享，终态后可重查", async () => {
+    const fetcher = vi.fn().mockImplementation(async () => ({
+      ok: true,
+      json: async () => ({ id: "same", status: "SUCCEEDED", result: {} }),
+    }));
+    vi.stubGlobal("fetch", fetcher);
+    const queries = [
+      waitForAnalysisTask,
+      waitForReplicaPromptTask,
+      waitForScriptRewriteTask,
+      waitForGenerationReconcileOperation,
+      waitForSourceFrameTask,
+      waitForCharacterSheetTask,
+      waitForFirstFrameTask,
+    ];
+    await measureStudio(
+      "shared-poll",
+      async () => {
+        const start = fetcher.mock.calls.length;
+        await Promise.all(
+          queries.flatMap((query) =>
+            Array.from({ length: 25 }, () => query("same")),
+          ),
+        );
+        const calls = fetcher.mock.calls.slice(start);
+        expect(calls).toHaveLength(queries.length);
+        expect(new Set(calls.map(([url]) => url)).size).toBe(queries.length);
+      },
+      () => ({ requests: fetcher.mock.calls.length }),
+    );
+  });
+
+  it("拆解状态回调报错不影响其他订阅者，失败后同号可重新查询", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          id: "same",
+          status: "FAILED",
+          request_id: "r",
+          error_code: "X",
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ id: "same", status: "SUCCEEDED" }),
+      });
+    vi.stubGlobal("fetch", fetcher);
+    const received = vi.fn();
+    const responses = await Promise.allSettled([
+      waitForReplicaPromptTask("same", () => {
+        throw new Error("view unmounted");
+      }),
+      waitForReplicaPromptTask("same", received),
+    ]);
+    for (const response of responses)
+      expect(response).toMatchObject({
+        status: "rejected",
+        reason: { taskId: "same", requestId: "r", code: "X" },
+      });
+    expect(received).toHaveBeenCalledOnce();
+    await expect(waitForReplicaPromptTask("same")).resolves.toMatchObject({
+      status: "SUCCEEDED",
+    });
+    expect(received).toHaveBeenCalledOnce();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
