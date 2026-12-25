@@ -81,23 +81,9 @@ export type RechargeOrderPage = components["schemas"]["RechargeOrderPage"];
 export type CreatedRechargeOrder =
   components["schemas"]["RechargeOrderResponse"];
 
-export type ControlAccount = {
-  id: string;
-  username: string;
-  display_name: string;
-  role: UserRole;
-  is_active: boolean;
-  available_credits: number;
-  reserved_credits: number;
-  active_token_count: number;
-};
+export type ControlAccount = components["schemas"]["AccountWallet"];
 
-export type ControlAccountPage = {
-  items: ControlAccount[];
-  total: number;
-  limit: number;
-  offset: number;
-};
+export type ControlAccountPage = components["schemas"]["AccountWalletPage"];
 
 export type ControlRechargeOrder = RechargeOrder & {
   id: string;
@@ -111,12 +97,8 @@ export type ControlRechargeOrder = RechargeOrder & {
   transaction_id: string | null;
 };
 
-export type ControlRechargeOrderPage = {
-  items: ControlRechargeOrder[];
-  total: number;
-  limit: number;
-  offset: number;
-};
+export type ControlRechargeOrderPage =
+  components["schemas"]["ControlRechargeOrderPage"];
 
 export type ControlWalletTransaction = WalletTransaction & {
   username: string;
@@ -130,13 +112,7 @@ export type ControlWalletTransactionPage = {
   offset: number;
 };
 
-export type BillingSettings = {
-  internal_base_unit_price_fen: number;
-  charged_unit_price_fen: number;
-  oral_unit_price_fen: number;
-  min_recharge_fen: number;
-  recharge_step_fen: number;
-};
+export type BillingSettings = components["schemas"]["BillingSettingsSnapshot"];
 
 export type ControlSettings = {
   providers: Record<ProviderName, ProviderSettings>;
@@ -154,13 +130,8 @@ export type ControlSettings = {
   };
 };
 
-export type ControlReconciliation = {
-  wallet_count: number;
-  wallet_mismatch_count: number;
-  paid_order_without_charge_count: number;
-  charge_without_paid_order_count: number;
-  pending_order_count: number;
-};
+export type ControlReconciliation =
+  components["schemas"]["ReconciliationSummary"];
 
 export type GenerationVersion = Omit<
   components["schemas"]["VersionResult"],
@@ -181,14 +152,11 @@ export type PromptCompileInput = Omit<
 };
 export type PromptRevisionInput =
   components["schemas"]["PromptRevisionRequest"];
-export type PromptContext = {
-  final_prompt_version_id?: string | null;
+export type PromptContext = Omit<
+  components["schemas"]["PromptContext"],
+  "source"
+> & {
   source?: "analysis" | "manual" | "ai" | "imported";
-  analysis_version_id?: string | null;
-  shot_card_version_id?: string | null;
-  script_version_id?: string | null;
-  optimization_task_id?: string | null;
-  context_hash?: string | null;
 };
 export type GenerationBatchInput = Omit<
   components["schemas"]["GenerationBatchRequest"],
@@ -253,18 +221,11 @@ export type ConfirmNotChargedInput =
   components["schemas"]["ConfirmNotChargedRequest"];
 export type ReconcileGenerationTaskInput =
   components["schemas"]["ReconcileGenerationTaskRequest"];
-export type GenerationReconcileOperation = {
-  id: string;
-  task_id: string;
+export type GenerationReconcileOperation = Omit<
+  components["schemas"]["GenerationReconcileOperationResponse"],
+  "status"
+> & {
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
-  attempt: number;
-  error_code: string | null;
-  error_message: string | null;
-  retryable: boolean;
-  created_at: string;
-  updated_at: string;
-  started_at: string | null;
-  completed_at: string | null;
 };
 export type PaidRegenerationInput =
   components["schemas"]["PaidRegenerationRequest"] & {
@@ -306,11 +267,7 @@ export type ProviderName =
   | "yuanbao"
   | "pan123";
 
-export type ProviderSettings = {
-  provider: ProviderName;
-  configured: boolean;
-  config: Record<string, string>;
-};
+export type ProviderSettings = components["schemas"]["MaskedProviderSettings"];
 
 export type RuntimeSettings = {
   max_generation_count_per_batch: number;
@@ -328,18 +285,11 @@ export type SettingsSnapshot = {
   billing: BillingSettings;
 };
 
-export type DiagnosticProviderResult = {
+export type DiagnosticProviderResult = Omit<
+  components["schemas"]["DiagnosticProviderResult"],
+  "provider"
+> & {
   provider: ProviderName;
-  status: "ok" | "not_configured" | "configured_only" | "error";
-  configured_fields: string[];
-  adapter_capability: "configuration_only" | "connection_test";
-  test_kind: string;
-  http_status?: number | null;
-  error_code?: string | null;
-  failure_phase?: string | null;
-  cleanup_failed?: boolean | null;
-  latency_ms?: number | null;
-  message: string;
 };
 
 export type SettingsDiagnosticReport = {
@@ -400,13 +350,7 @@ export type MaterialTagItem = components["schemas"]["MaterialTagItem"];
 // T28 起响应改为「生成来源 / 输入引用」双节，schema 快照尚未再生成，
 // 这里先行手写契约（与 server/app/materials.py 的 pydantic 模型一致）。
 export type MaterialUsageRole = "producer" | "consumer";
-export type MaterialUsage = {
-  task_id: string;
-  kind: "generation" | "oral";
-  role: MaterialUsageRole;
-  status: string;
-  created_at: string;
-};
+export type MaterialUsage = components["schemas"]["MaterialUsage"];
 export type MaterialUsageSection = {
   total: number;
   items: MaterialUsage[];
@@ -664,21 +608,11 @@ export type SourceFrameSelectionState = {
   stale: boolean;
 };
 
-export type SourceFrameTask = {
-  id: string;
-  project_id: string;
-  asset_id: string;
-  timestamps_seconds: number[];
+export type SourceFrameTask = Omit<
+  components["schemas"]["SourceFrameTaskResponse"],
+  "status"
+> & {
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
-  attempt: number;
-  result_version_id: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  retryable: boolean;
-  created_at: string;
-  updated_at: string;
-  started_at: string | null;
-  completed_at: string | null;
 };
 
 export class SourceFrameTaskFailedError extends Error {
@@ -834,17 +768,8 @@ export type RequiredCharacterViewType =
   components["schemas"]["CharacterGenerationTask"]["view_type"];
 export type CharacterReviewDecision = "APPROVED" | "REJECTED";
 
-export type CharacterPersonaInput = {
-  name: string;
-  occupation?: string | null;
-  scene_description?: string | null;
-  appearance_constraints_json?: Record<string, unknown>;
-  costume_description?: string | null;
-  default_background?: string | null;
-  positive_prompt?: string | null;
-  negative_prompt?: string | null;
-  usage_scope_json?: string[];
-};
+export type CharacterPersonaInput =
+  components["schemas"]["CharacterPersonaCreateRequest"];
 
 export type CharacterVersionInput = {
   provider: string;
@@ -852,45 +777,74 @@ export type CharacterVersionInput = {
   generation_params_json: Record<string, unknown>;
 };
 
+// 仅用于工作台中无额外请求头、无自定义超时的 JSON 接口。
+// 路径参数统一编码。生成接口沿用自己的冲突提示，管理端和客户中心不共用凭据。
+type ItemPath = `${string}/:id${string}`;
+
+function workspaceRequests(request: typeof requestApiJson) {
+  function item(path: ItemPath, id: string) {
+    return path.replace("/:id", `/${encodeURIComponent(id)}`);
+  }
+  return {
+    get<T>(path: string, message: string) {
+      return () => request<T>(path, message);
+    },
+    byId<T, Id extends string = string>(
+      path: ItemPath,
+      message: string,
+      method?: "POST" | "DELETE",
+    ) {
+      return async (id: Id) =>
+        request<T>(item(path, id), message, method ? { method } : {});
+    },
+    writeById<Input, Result>(
+      path: ItemPath,
+      message: string,
+      method: "POST" | "PATCH" = "POST",
+    ) {
+      return async (id: string, input: Input) =>
+        request<Result>(item(path, id), message, jsonBody(method, input));
+    },
+  };
+}
+
+function jsonBody(method: "POST" | "PUT" | "PATCH", value: unknown) {
+  return { method, body: JSON.stringify(value) };
+}
+
+const workspace = workspaceRequests(requestApiJson);
+const generation = workspaceRequests(requestGenerationJson);
+
 export async function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/health", "本地服务暂不可用");
 }
 
-export type StudioStats = {
-  today_completed: number;
-  running: number;
-  queued: number;
-  needs_attention: number;
-  total_completed: number;
-};
+export type StudioStats = components["schemas"]["StudioStatsResponse"];
 
 /** 平台侧真实工作台统计（C6/C10a）：GET /api/studio/stats。
  * 统计可见普通生成和口播任务；播放/互动等外部平台数据不在其中。 */
-export async function getStudioStats(): Promise<StudioStats> {
-  return requestApiJson<StudioStats>("/api/studio/stats", "读取工作台统计失败");
-}
+export const getStudioStats = workspace.get<StudioStats>(
+  "/api/studio/stats",
+  "读取工作台统计失败",
+);
 
 export type StudioNotificationPreferences = { enabled: boolean };
 
 /** 通知偏好（C10b）：GET /api/studio/notification-preferences。
  * 未保存过的用户按服务端默认（开启）返回。 */
-export async function getStudioNotificationPreferences(): Promise<StudioNotificationPreferences> {
-  return requestApiJson<StudioNotificationPreferences>(
+export const getStudioNotificationPreferences =
+  workspace.get<StudioNotificationPreferences>(
     "/api/studio/notification-preferences",
     "读取通知偏好失败",
   );
-}
 
 export async function updateStudioNotificationPreferences(
   enabled: boolean,
 ): Promise<StudioNotificationPreferences> {
-  return requestApiJson<StudioNotificationPreferences>(
+  return requestApiJson(
     "/api/studio/notification-preferences",
     "保存通知偏好失败",
-    {
-      method: "PUT",
-      body: JSON.stringify({ enabled }),
-    },
+    jsonBody("PUT", { enabled }),
   );
 }
 
@@ -904,18 +858,8 @@ export type StudioDraftCloudRecord = {
   updated_at: string;
 };
 
-export type StudioSavedScriptRecord = {
-  script_id: string;
-  title: string;
-  text: string;
-  original: string | null;
-  version: number;
-  ip_id: string | null;
-  source_project_id: string | null;
-  source_kind: string | null;
-  created_at: string;
-  updated_at: string;
-};
+export type StudioSavedScriptRecord =
+  components["schemas"]["SavedScriptResponse"];
 
 export type StudioSavedScriptInput = {
   script_id: string;
@@ -929,14 +873,10 @@ export type StudioSavedScriptInput = {
 };
 
 /** 云端工作草稿（C7）：GET /api/studio/drafts/{kind}，404 表示尚无草稿。 */
-export async function getStudioDraft(
-  kind: StudioDraftKind,
-): Promise<StudioDraftCloudRecord> {
-  return requestApiJson<StudioDraftCloudRecord>(
-    `/api/studio/drafts/${encodeURIComponent(kind)}`,
-    "读取云端草稿失败",
-  );
-}
+export const getStudioDraft = workspace.byId<
+  StudioDraftCloudRecord,
+  StudioDraftKind
+>("/api/studio/drafts/:id", "读取云端草稿失败");
 
 /** 云端工作草稿自动保存（C7）：PUT /api/studio/drafts/{kind}，last-write-wins。 */
 export async function saveStudioDraft(
@@ -945,30 +885,22 @@ export async function saveStudioDraft(
   scriptConfirmed: boolean,
   expectedRevision?: number,
 ): Promise<StudioDraftCloudRecord> {
-  return requestApiJson<StudioDraftCloudRecord>(
+  return requestApiJson(
     `/api/studio/drafts/${encodeURIComponent(kind)}`,
     "保存云端草稿失败",
-    {
-      method: "PUT",
-      body: JSON.stringify({
-        payload,
-        script_confirmed: scriptConfirmed,
-        expected_revision: expectedRevision,
-      }),
-    },
+    jsonBody("PUT", {
+      payload,
+      script_confirmed: scriptConfirmed,
+      expected_revision: expectedRevision,
+    }),
   );
 }
 
 /** 放弃云端工作草稿：DELETE /api/studio/drafts/{kind}。 */
-export async function deleteStudioDraft(
-  kind: StudioDraftKind,
-): Promise<{ deleted: boolean; revision: number }> {
-  return requestApiJson<{ deleted: boolean; revision: number }>(
-    `/api/studio/drafts/${encodeURIComponent(kind)}`,
-    "删除云端草稿失败",
-    { method: "DELETE" },
-  );
-}
+export const deleteStudioDraft = workspace.byId<
+  { deleted: boolean; revision: number },
+  StudioDraftKind
+>("/api/studio/drafts/:id", "删除云端草稿失败", "DELETE");
 
 /** 我的文案列表（C7）：GET /api/studio/saved-scripts，最新在前，上限 50。 */
 export async function listStudioSavedScripts(): Promise<
@@ -981,23 +913,19 @@ export async function listStudioSavedScripts(): Promise<
   return page.items;
 }
 
-export async function getStudioSavedScript(
-  scriptId: string,
-): Promise<StudioSavedScriptRecord> {
-  return requestApiJson<StudioSavedScriptRecord>(
-    `/api/studio/saved-scripts/${encodeURIComponent(scriptId)}`,
-    "读取保存文案失败",
-  );
-}
+export const getStudioSavedScript = workspace.byId<StudioSavedScriptRecord>(
+  "/api/studio/saved-scripts/:id",
+  "读取保存文案失败",
+);
 
 /** 保存/覆盖一条我的文案（按 script_id 幂等）。 */
 export async function saveStudioSavedScript(
   input: StudioSavedScriptInput,
 ): Promise<StudioSavedScriptRecord> {
-  return requestApiJson<StudioSavedScriptRecord>(
+  return requestApiJson(
     "/api/studio/saved-scripts",
     "保存我的文案失败",
-    { method: "POST", body: JSON.stringify(input) },
+    jsonBody("POST", input),
   );
 }
 
@@ -1029,29 +957,22 @@ export async function createScriptFromAudioTask(
   idempotencyKey: string,
   reuseCompleted = false,
 ): Promise<ScriptFromAudioTask> {
-  return requestApiJson<ScriptFromAudioTask>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/script-from-audio`,
     "提交文案提取任务失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        source_asset_id: sourceAssetId,
-        idempotency_key: idempotencyKey,
-        ...(reuseCompleted ? { reuse_completed: true } : {}),
-      }),
-    },
+    jsonBody("POST", {
+      source_asset_id: sourceAssetId,
+      idempotency_key: idempotencyKey,
+      ...(reuseCompleted ? { reuse_completed: true } : {}),
+    }),
   );
 }
 
 /** 按提交回执中的任务 ID 读取转写，避免项目 latest 被其他任务替换。 */
-export async function getScriptFromAudioTask(
-  taskId: string,
-): Promise<ScriptFromAudioTask> {
-  return requestApiJson<ScriptFromAudioTask>(
-    `/api/script-from-audio-tasks/${encodeURIComponent(taskId)}`,
-    "读取文案提取任务失败",
-  );
-}
+export const getScriptFromAudioTask = workspace.byId<ScriptFromAudioTask>(
+  "/api/script-from-audio-tasks/:id",
+  "读取文案提取任务失败",
+);
 
 /** 读取项目最近的提取文案任务；尚无任务返回 null。 */
 export async function getLatestScriptFromAudioTask(
@@ -1061,7 +982,7 @@ export async function getLatestScriptFromAudioTask(
   const query = sourceAssetId
     ? `?${new URLSearchParams({ source_asset_id: sourceAssetId })}`
     : "";
-  return requestApiJson<ScriptFromAudioTask | null>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/script-from-audio-tasks/latest${query}`,
     "读取文案提取任务失败",
   );
@@ -1182,18 +1103,14 @@ export async function createOralConsent(input: {
   sourceAssetId: string;
   purpose: "AVATAR" | "VOICE";
 }): Promise<OralConsentCreated> {
-  return requestApiJson<OralConsentCreated>(
+  return requestApiJson(
     "/api/oral/consents",
     "保存人物素材授权失败",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        identity_id: input.identityId,
-        source_asset_id: input.sourceAssetId,
-        purpose: input.purpose,
-      }),
-    },
+    jsonBody("POST", {
+      identity_id: input.identityId,
+      source_asset_id: input.sourceAssetId,
+      purpose: input.purpose,
+    }),
   );
 }
 
@@ -1209,7 +1126,7 @@ export async function listOralAvatars(
   identityId: string,
   nameQuery?: string,
 ): Promise<OralAvatarRecord[]> {
-  return requestApiJson<OralAvatarRecord[]>(
+  return requestApiJson(
     `/api/oral/avatars?${oralCloneListQuery(identityId, nameQuery)}`,
     "读取口播分身失败",
   );
@@ -1220,7 +1137,7 @@ export async function listOralVoices(
   identityId: string,
   nameQuery?: string,
 ): Promise<OralVoiceRecord[]> {
-  return requestApiJson<OralVoiceRecord[]>(
+  return requestApiJson(
     `/api/oral/voices?${oralCloneListQuery(identityId, nameQuery)}`,
     "读取声音档案失败",
   );
@@ -1231,14 +1148,10 @@ export async function renameOralAvatar(
   avatarId: string,
   title: string,
 ): Promise<OralAvatarRecord> {
-  return requestApiJson<OralAvatarRecord>(
+  return requestApiJson(
     `/api/oral/avatars/${encodeURIComponent(avatarId)}`,
     "修改口播分身名称失败",
-    {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title }),
-    },
+    jsonBody("PATCH", { title }),
   );
 }
 
@@ -1247,14 +1160,10 @@ export async function renameOralVoice(
   voiceId: string,
   title: string,
 ): Promise<OralVoiceRecord> {
-  return requestApiJson<OralVoiceRecord>(
+  return requestApiJson(
     `/api/oral/voices/${encodeURIComponent(voiceId)}`,
     "修改声音名称失败",
-    {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title }),
-    },
+    jsonBody("PATCH", { title }),
   );
 }
 
@@ -1266,21 +1175,17 @@ export async function createOralAvatarClone(input: {
   consentId: string;
   idempotencyKey: string;
 }): Promise<OralCloneCreated> {
-  return requestApiJson<OralCloneCreated>(
+  return requestApiJson(
     "/api/oral/avatars",
     "提交口播分身制作失败",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        identity_id: input.identityId,
-        title: input.title,
-        source_asset_id: input.sourceAssetId,
-        source_kind: input.sourceKind,
-        consent_id: input.consentId,
-        idempotency_key: input.idempotencyKey,
-      }),
-    },
+    jsonBody("POST", {
+      identity_id: input.identityId,
+      title: input.title,
+      source_asset_id: input.sourceAssetId,
+      source_kind: input.sourceKind,
+      consent_id: input.consentId,
+      idempotency_key: input.idempotencyKey,
+    }),
   );
 }
 
@@ -1293,21 +1198,17 @@ export async function createOralVoiceClone(input: {
   /** 不传时服务端按普通话克隆。 */
   language?: OralVoiceLanguage;
 }): Promise<OralCloneCreated> {
-  return requestApiJson<OralCloneCreated>(
+  return requestApiJson(
     "/api/oral/voices",
     "提交声音克隆失败",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        identity_id: input.identityId,
-        title: input.title,
-        source_asset_id: input.sourceAssetId,
-        consent_id: input.consentId,
-        idempotency_key: input.idempotencyKey,
-        ...(input.language ? { language: input.language } : {}),
-      }),
-    },
+    jsonBody("POST", {
+      identity_id: input.identityId,
+      title: input.title,
+      source_asset_id: input.sourceAssetId,
+      consent_id: input.consentId,
+      idempotency_key: input.idempotencyKey,
+      ...(input.language ? { language: input.language } : {}),
+    }),
   );
 }
 
@@ -1319,60 +1220,40 @@ export async function updateOralVoiceSettings(
   voiceId: string,
   settings: OralVoiceSettings,
 ): Promise<OralVoiceRecord> {
-  return requestApiJson<OralVoiceRecord>(
+  return requestApiJson(
     `/api/oral/voices/${encodeURIComponent(voiceId)}/settings`,
     "保存声音参数失败",
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        speech_rate: settings.speechRate,
-        volume: settings.volume,
-        pitch: settings.pitch,
-      }),
-    },
+    jsonBody("PUT", {
+      speech_rate: settings.speechRate,
+      volume: settings.volume,
+      pitch: settings.pitch,
+    }),
   );
 }
 
-export async function refreshOralAvatar(
-  avatarId: string,
-): Promise<OralAvatarRecord> {
-  return requestApiJson<OralAvatarRecord>(
-    `/api/oral/avatars/${encodeURIComponent(avatarId)}/refresh`,
-    "刷新口播分身状态失败",
-    { method: "POST" },
-  );
-}
+export const refreshOralAvatar = workspace.byId<OralAvatarRecord>(
+  "/api/oral/avatars/:id/refresh",
+  "刷新口播分身状态失败",
+  "POST",
+);
 
-export async function repairOralAvatarCompatibility(
-  avatarId: string,
-): Promise<OralAvatarRecord> {
-  return requestApiJson<OralAvatarRecord>(
-    `/api/oral/avatars/${encodeURIComponent(avatarId)}/compatibility`,
-    "修复视频预览失败",
-    { method: "POST" },
-  );
-}
+export const repairOralAvatarCompatibility = workspace.byId<OralAvatarRecord>(
+  "/api/oral/avatars/:id/compatibility",
+  "修复视频预览失败",
+  "POST",
+);
 
-export async function refreshOralVoice(
-  voiceId: string,
-): Promise<OralVoiceRecord> {
-  return requestApiJson<OralVoiceRecord>(
-    `/api/oral/voices/${encodeURIComponent(voiceId)}/refresh`,
-    "刷新声音克隆状态失败",
-    { method: "POST" },
-  );
-}
+export const refreshOralVoice = workspace.byId<OralVoiceRecord>(
+  "/api/oral/voices/:id/refresh",
+  "刷新声音克隆状态失败",
+  "POST",
+);
 
-export async function confirmOralVoice(
-  voiceId: string,
-): Promise<OralVoiceRecord> {
-  return requestApiJson<OralVoiceRecord>(
-    `/api/oral/voices/${encodeURIComponent(voiceId)}/confirm`,
-    "确认声音失败",
-    { method: "POST" },
-  );
-}
+export const confirmOralVoice = workspace.byId<OralVoiceRecord>(
+  "/api/oral/voices/:id/confirm",
+  "确认声音失败",
+  "POST",
+);
 
 export type OralCloneDeleted = { id: string; deleted_at: string };
 
@@ -1381,26 +1262,18 @@ export type OralCloneDeleted = { id: string; deleted_at: string };
  * 分身仍在制作中或被进行中的口播任务引用时返回 409 ORAL_RESOURCE_IN_USE，
  * 其 message 已是可直接展示的中文原因。
  */
-export async function deleteOralAvatar(
-  avatarId: string,
-): Promise<OralCloneDeleted> {
-  return requestApiJson<OralCloneDeleted>(
-    `/api/oral/avatars/${encodeURIComponent(avatarId)}`,
-    "删除口播分身失败",
-    { method: "DELETE" },
-  );
-}
+export const deleteOralAvatar = workspace.byId<OralCloneDeleted>(
+  "/api/oral/avatars/:id",
+  "删除口播分身失败",
+  "DELETE",
+);
 
 /** 软删除声音档案。后端仅本地隐藏，源音频与试听资产保留；冲突时同 409。 */
-export async function deleteOralVoice(
-  voiceId: string,
-): Promise<OralCloneDeleted> {
-  return requestApiJson<OralCloneDeleted>(
-    `/api/oral/voices/${encodeURIComponent(voiceId)}`,
-    "删除声音失败",
-    { method: "DELETE" },
-  );
-}
+export const deleteOralVoice = workspace.byId<OralCloneDeleted>(
+  "/api/oral/voices/:id",
+  "删除声音失败",
+  "DELETE",
+);
 
 export type OralTaskRequest = {
   identityId: string;
@@ -1427,26 +1300,22 @@ export type OralTaskCreated = {
 export async function createOralTask(
   input: OralTaskRequest,
 ): Promise<OralTaskCreated> {
-  return requestApiJson<OralTaskCreated>(
+  return requestApiJson(
     "/api/oral/tasks",
     "口播任务提交失败",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        identity_id: input.identityId,
-        avatar_id: input.avatarId,
-        voice_id: input.voiceId ?? null,
-        mode: input.mode,
-        title: input.title,
-        script_text: input.scriptText ?? null,
-        audio_asset_id: input.audioAssetId ?? null,
-        subtitle: input.subtitle ?? null,
-        idempotency_key: input.idempotencyKey,
-        quote_token: input.quoteToken,
-        max_credits: input.maxCredits,
-      }),
-    },
+    jsonBody("POST", {
+      identity_id: input.identityId,
+      avatar_id: input.avatarId,
+      voice_id: input.voiceId ?? null,
+      mode: input.mode,
+      title: input.title,
+      script_text: input.scriptText ?? null,
+      audio_asset_id: input.audioAssetId ?? null,
+      subtitle: input.subtitle ?? null,
+      idempotency_key: input.idempotencyKey,
+      quote_token: input.quoteToken,
+      max_credits: input.maxCredits,
+    }),
   );
 }
 
@@ -1471,7 +1340,7 @@ export async function listOralTasksPage({
     limit: String(limit),
     offset: String(offset),
   });
-  return requestApiJson<components["schemas"]["OralTaskPageResponse"]>(
+  return requestApiJson(
     `/api/oral/tasks?${query.toString()}`,
     "读取口播任务失败",
   );
@@ -1482,7 +1351,7 @@ export async function listOralTasks(limit = 20): Promise<OralTaskRecord[]> {
 }
 
 export function getOralTask(taskId: string): Promise<OralTaskRecord> {
-  return requestApiJson<OralTaskRecord>(
+  return requestApiJson(
     `/api/oral/tasks/${encodeURIComponent(taskId)}`,
     "读取口播任务失败",
   );
@@ -1588,7 +1457,7 @@ export async function listWalletTransactions({
   limit?: number;
   offset?: number;
 } = {}): Promise<WalletTransactionPage> {
-  return requestApiJson<WalletTransactionPage>(
+  return requestApiJson(
     `/api/wallet/transactions?${new URLSearchParams({
       limit: String(limit),
       offset: String(offset),
@@ -1600,10 +1469,10 @@ export async function listWalletTransactions({
 export async function createRechargeOrder(
   amountFen: number,
 ): Promise<CreatedRechargeOrder> {
-  return requestApiJson<CreatedRechargeOrder>(
+  return requestApiJson(
     "/api/recharge-orders",
     "创建充值订单失败",
-    { method: "POST", body: JSON.stringify({ amount_fen: amountFen }) },
+    jsonBody("POST", { amount_fen: amountFen }),
   );
 }
 
@@ -1614,7 +1483,7 @@ export async function listRechargeOrders({
   limit?: number;
   offset?: number;
 } = {}): Promise<RechargeOrderPage> {
-  return requestApiJson<RechargeOrderPage>(
+  return requestApiJson(
     `/api/recharge-orders?${new URLSearchParams({
       limit: String(limit),
       offset: String(offset),
@@ -1623,14 +1492,10 @@ export async function listRechargeOrders({
   );
 }
 
-export async function getRechargeOrder(
-  orderNo: string,
-): Promise<RechargeOrder> {
-  return requestApiJson<RechargeOrder>(
-    `/api/recharge-orders/${encodeURIComponent(orderNo)}`,
-    "读取充值状态失败",
-  );
-}
+export const getRechargeOrder = workspace.byId<RechargeOrder>(
+  "/api/recharge-orders/:id",
+  "读取充值状态失败",
+);
 
 export async function getControlAccounts({
   limit = 50,
@@ -2022,80 +1887,45 @@ export async function downloadControlWalletTransactionsCsv(
   );
 }
 
-export async function createScriptVersion(
-  projectId: string,
-  input: ScriptVersionInput,
-): Promise<GenerationVersion> {
-  return requestGenerationJson<GenerationVersion>(
-    `/api/projects/${encodeURIComponent(projectId)}/scripts`,
-    "保存口播稿失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const createScriptVersion = generation.writeById<
+  ScriptVersionInput,
+  GenerationVersion
+>("/api/projects/:id/scripts", "保存口播稿失败");
 
-export async function getLatestScriptVersion(
-  projectId: string,
-): Promise<GenerationVersionState> {
-  return requestGenerationJson<GenerationVersionState>(
-    `/api/projects/${encodeURIComponent(projectId)}/scripts/latest`,
-    "读取口播稿失败",
-  );
-}
+export const getLatestScriptVersion = generation.byId<GenerationVersionState>(
+  "/api/projects/:id/scripts/latest",
+  "读取口播稿失败",
+);
 
-export async function compileGenerationPrompt(
-  projectId: string,
-  input: PromptCompileInput,
-): Promise<GenerationVersion> {
-  return requestGenerationJson<GenerationVersion>(
-    `/api/projects/${encodeURIComponent(projectId)}/prompts/compile`,
-    "编译视频生成提示词失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const compileGenerationPrompt = generation.writeById<
+  PromptCompileInput,
+  GenerationVersion
+>("/api/projects/:id/prompts/compile", "编译视频生成提示词失败");
 
-export async function reviseGenerationPrompt(
-  projectId: string,
-  input: PromptRevisionInput,
-): Promise<GenerationVersion> {
-  return requestGenerationJson<GenerationVersion>(
-    `/api/projects/${encodeURIComponent(projectId)}/prompts/revise`,
-    "保存视频生成提示词失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const reviseGenerationPrompt = generation.writeById<
+  PromptRevisionInput,
+  GenerationVersion
+>("/api/projects/:id/prompts/revise", "保存视频生成提示词失败");
 
-export async function saveGenerationPrompt(
-  projectId: string,
-  input: SavedPromptInput,
-): Promise<GenerationVersion> {
-  return requestGenerationJson<GenerationVersion>(
-    `/api/projects/${encodeURIComponent(projectId)}/saved-prompts`,
-    "另存提示词失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const saveGenerationPrompt = generation.writeById<
+  SavedPromptInput,
+  GenerationVersion
+>("/api/projects/:id/saved-prompts", "另存提示词失败");
 
-export async function listSavedGenerationPrompts(
-  projectId: string,
-): Promise<GenerationVersion[]> {
-  return requestGenerationJson<GenerationVersion[]>(
-    `/api/projects/${encodeURIComponent(projectId)}/saved-prompts`,
-    "读取我的提示词失败",
-  );
-}
+export const listSavedGenerationPrompts = generation.byId<GenerationVersion[]>(
+  "/api/projects/:id/saved-prompts",
+  "读取我的提示词失败",
+);
 
 export async function applySavedGenerationPrompt(
   projectId: string,
   savedPromptId: string,
   basePromptVersionId: string,
 ): Promise<GenerationVersion> {
-  return requestGenerationJson<GenerationVersion>(
+  return requestGenerationJson(
     `/api/projects/${encodeURIComponent(projectId)}/saved-prompts/${encodeURIComponent(savedPromptId)}/apply`,
     "应用我的提示词失败",
-    {
-      method: "POST",
-      body: JSON.stringify({ base_prompt_version_id: basePromptVersionId }),
-    },
+    jsonBody("POST", { base_prompt_version_id: basePromptVersionId }),
   );
 }
 
@@ -2105,14 +1935,7 @@ export type PromptPreviewInput = {
   ratio?: GenerationRatio;
 };
 
-export type PromptPreviewResult = {
-  prompt_text: string;
-  output_duration_seconds: number;
-  resolution: "768P" | "2K";
-  ratio: GenerationRatio;
-  script_source: "script_version" | "analysis_original";
-  shot_card_version_id: string | null;
-};
+export type PromptPreviewResult = components["schemas"]["PromptPreviewResult"];
 
 export async function previewGenerationPrompt(
   projectId: string,
@@ -2147,32 +1970,28 @@ function previewRequestError(error: unknown): Error {
   return error instanceof Error ? error : new Error("生成提示词预览失败");
 }
 
-export async function getLatestGenerationPrompt(
-  projectId: string,
-): Promise<GenerationVersionState> {
-  return requestGenerationJson<GenerationVersionState>(
-    `/api/projects/${encodeURIComponent(projectId)}/prompts/latest`,
+export const getLatestGenerationPrompt =
+  generation.byId<GenerationVersionState>(
+    "/api/projects/:id/prompts/latest",
     "读取视频生成提示词失败",
   );
-}
 
 export async function lockGenerationPrompt(
   projectId: string,
   promptVersionId: string,
 ): Promise<GenerationVersion> {
-  return requestGenerationJson<GenerationVersion>(
+  return requestGenerationJson(
     `/api/projects/${encodeURIComponent(projectId)}/prompts/${encodeURIComponent(promptVersionId)}/lock`,
     "锁定视频生成提示词失败",
     { method: "POST" },
   );
 }
 
-export async function getGenerationRuntimeLimits(): Promise<GenerationRuntimeLimits> {
-  return requestGenerationJson<GenerationRuntimeLimits>(
+export const getGenerationRuntimeLimits =
+  generation.get<GenerationRuntimeLimits>(
     "/api/generation/runtime-limits",
     "读取生成数量上限失败",
   );
-}
 
 export async function getGenerationPriceQuote(input: {
   resolution: "768P" | "2K";
@@ -2184,7 +2003,7 @@ export async function getGenerationPriceQuote(input: {
     duration_seconds: String(input.duration_seconds),
     quantity: String(input.quantity),
   });
-  return requestGenerationJson<GenerationPriceQuote>(
+  return requestGenerationJson(
     `/api/generation/price-quote?${query.toString()}`,
     "读取生成费用失败",
   );
@@ -2220,12 +2039,11 @@ export type IndependentCapabilities = {
   max_output_duration_seconds?: number;
 };
 
-export async function getIndependentCapabilities(): Promise<IndependentCapabilities> {
-  return requestApiJson<IndependentCapabilities>(
+export const getIndependentCapabilities =
+  workspace.get<IndependentCapabilities>(
     "/api/independent/capabilities",
     "读取视频生成能力失败",
   );
-}
 
 export type IndependentVideoTaskInput = {
   display_name: string;
@@ -2248,7 +2066,7 @@ export type IndependentVideoTaskInput = {
 export async function createIndependentVideoTask(
   input: IndependentVideoTaskInput,
 ): Promise<GenerationBatch> {
-  return requestGenerationJson<GenerationBatch>(
+  return requestGenerationJson(
     "/api/independent/video-tasks",
     "视频生成任务提交失败",
     {
@@ -2280,56 +2098,40 @@ export async function listUserSavedPrompts(): Promise<SavedPromptItem[]> {
   return page.items;
 }
 
-export async function createGenerationBatch(
-  projectId: string,
-  input: GenerationBatchInput,
-): Promise<GenerationBatch> {
-  return requestGenerationJson<GenerationBatch>(
-    `/api/projects/${encodeURIComponent(projectId)}/generation-batches`,
-    "创建视频生成批次失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const createGenerationBatch = generation.writeById<
+  GenerationBatchInput,
+  GenerationBatch
+>("/api/projects/:id/generation-batches", "创建视频生成批次失败");
 
-export async function getGenerationBatch(
-  batchId: string,
-): Promise<GenerationBatch> {
-  return requestApiJson<GenerationBatch>(
-    `/api/generation-batches/${encodeURIComponent(batchId)}`,
-    "任务批次暂不可用",
-  );
-}
+export const getGenerationBatch = workspace.byId<GenerationBatch>(
+  "/api/generation-batches/:id",
+  "任务批次暂不可用",
+);
 
 export async function getRegenerationQuote(
   kind: "batch" | "task",
   sourceId: string,
 ): Promise<GenerationPriceQuote> {
   const resource = kind === "batch" ? "generation-batches" : "generation-tasks";
-  return requestGenerationJson<GenerationPriceQuote>(
+  return requestGenerationJson(
     `/api/${resource}/${encodeURIComponent(sourceId)}/regeneration-quote`,
     "读取重新生成报价失败",
   );
 }
 
-export async function regenerateGenerationBatch(
-  batchId: string,
-  input: PaidRegenerationInput,
-): Promise<GenerationBatch> {
-  return requestGenerationJson<GenerationBatch>(
-    `/api/generation-batches/${encodeURIComponent(batchId)}/regenerate`,
-    "整批重新生成失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const regenerateGenerationBatch = generation.writeById<
+  PaidRegenerationInput,
+  GenerationBatch
+>("/api/generation-batches/:id/regenerate", "整批重新生成失败");
 
 export async function renameGenerationBatch(
   batchId: string,
   displayName: string,
 ): Promise<GenerationBatch> {
-  return requestApiJson<GenerationBatch>(
+  return requestApiJson(
     `/api/generation-batches/${encodeURIComponent(batchId)}/name`,
     "修改批次名称失败",
-    { method: "PATCH", body: JSON.stringify({ display_name: displayName }) },
+    jsonBody("PATCH", { display_name: displayName }),
   );
 }
 
@@ -2366,7 +2168,7 @@ export async function listGenerationBatches(
     query.set("cursor", filters.cursor);
   }
   const suffix = query.size ? `?${query.toString()}` : "";
-  return requestApiJson<GenerationBatchListPage>(
+  return requestApiJson(
     `/api/generation-batches${suffix}`,
     "任务记录列表暂不可用",
   );
@@ -2375,7 +2177,7 @@ export async function listGenerationBatches(
 export async function archiveGenerationTask(
   taskId: string,
 ): Promise<GenerationTask> {
-  return requestGenerationJson<GenerationTask>(
+  return requestGenerationJson(
     `/api/generation-tasks/${encodeURIComponent(taskId)}/archive`,
     "保存结果暂未确认，请刷新任务核对；不会重新生成或扣费",
     { method: "POST" },
@@ -2383,38 +2185,20 @@ export async function archiveGenerationTask(
   );
 }
 
-export async function retryGenerationTask(
-  taskId: string,
-  input: GenerationTaskRetryInput,
-): Promise<GenerationTask> {
-  return requestGenerationJson<GenerationTask>(
-    `/api/generation-tasks/${encodeURIComponent(taskId)}/retry`,
-    "重试生成任务失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const retryGenerationTask = generation.writeById<
+  GenerationTaskRetryInput,
+  GenerationTask
+>("/api/generation-tasks/:id/retry", "重试生成任务失败");
 
-export async function regenerateGenerationTask(
-  taskId: string,
-  input: PaidRegenerationInput,
-): Promise<GenerationBatch> {
-  return requestGenerationJson<GenerationBatch>(
-    `/api/generation-tasks/${encodeURIComponent(taskId)}/regenerate`,
-    "重新生成视频任务失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const regenerateGenerationTask = generation.writeById<
+  PaidRegenerationInput,
+  GenerationBatch
+>("/api/generation-tasks/:id/regenerate", "重新生成视频任务失败");
 
-export async function confirmGenerationTaskNotCharged(
-  taskId: string,
-  input: ConfirmNotChargedInput,
-): Promise<GenerationTask> {
-  return requestGenerationJson<GenerationTask>(
-    `/api/generation-tasks/${encodeURIComponent(taskId)}/confirm-not-charged`,
-    "确认任务未计费失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const confirmGenerationTaskNotCharged = generation.writeById<
+  ConfirmNotChargedInput,
+  GenerationTask
+>("/api/generation-tasks/:id/confirm-not-charged", "确认任务未计费失败");
 
 export async function getGenerationResultDownloadUrl(
   assetId: string,
@@ -2800,16 +2584,10 @@ async function validateGenerationDownloadBlob(
   return blob.slice(0, blob.size, "video/mp4");
 }
 
-export async function reconcileUncertainTask(
-  taskId: string,
-  input: ReconcileGenerationTaskInput,
-): Promise<GenerationReconcileOperation> {
-  return requestApiJson<GenerationReconcileOperation>(
-    `/api/generation-tasks/${encodeURIComponent(taskId)}/reconcile`,
-    "任务对账失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const reconcileUncertainTask = workspace.writeById<
+  ReconcileGenerationTaskInput,
+  GenerationReconcileOperation
+>("/api/generation-tasks/:id/reconcile", "任务对账失败");
 
 /** 取消仍在排队的生成批次；取消与计费终态均以服务端为准。 */
 export async function cancelGenerationBatch(batchId: string): Promise<void> {
@@ -2825,14 +2603,11 @@ const generationReconcileWaiters = new Map<
   Promise<GenerationReconcileOperation>
 >();
 
-export async function getGenerationReconcileOperation(
-  operationId: string,
-): Promise<GenerationReconcileOperation> {
-  return requestApiJson<GenerationReconcileOperation>(
-    `/api/generation-reconcile-operations/${encodeURIComponent(operationId)}`,
+export const getGenerationReconcileOperation =
+  workspace.byId<GenerationReconcileOperation>(
+    "/api/generation-reconcile-operations/:id",
     "读取任务对账进度失败",
   );
-}
 
 export async function getLatestGenerationReconcileOperation(
   taskId: string,
@@ -2893,24 +2668,23 @@ export async function listProjects(
   const query = new URLSearchParams();
   if (options.limit !== undefined) query.set("limit", String(options.limit));
   if (options.offset) query.set("offset", String(options.offset));
-  return requestApiJson<Project[]>(
+  return requestApiJson(
     `/api/projects${query.size ? `?${query}` : ""}`,
     "项目列表暂不可用",
   );
 }
 
-export async function getProject(projectId: string): Promise<Project> {
-  return requestApiJson<Project>(
-    `/api/projects/${encodeURIComponent(projectId)}`,
-    "读取原项目失败",
-  );
-}
+export const getProject = workspace.byId<Project>(
+  "/api/projects/:id",
+  "读取原项目失败",
+);
 
 export async function createProject(name: string): Promise<Project> {
-  return requestApiJson<Project>("/api/projects", "创建项目失败", {
-    method: "POST",
-    body: JSON.stringify({ name }),
-  });
+  return requestApiJson(
+    "/api/projects",
+    "创建项目失败",
+    jsonBody("POST", { name }),
+  );
 }
 
 export async function deleteProject(projectId: string): Promise<void> {
@@ -2927,10 +2701,10 @@ export async function renameProject(
   projectId: string,
   name: string,
 ): Promise<Project> {
-  return requestApiJson<Project>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/name`,
     "修改项目名称失败",
-    { method: "PATCH", body: JSON.stringify({ name }) },
+    jsonBody("PATCH", { name }),
   );
 }
 
@@ -2940,23 +2714,19 @@ export async function createVideoUploadIntent(
   purpose: "replica" | "script" | "replica_prompt" = "replica",
 ): Promise<UploadIntent> {
   const sha256 = await sha256ForUpload(file);
-  return requestApiJson<UploadIntent>(
-    "/api/assets/upload-intent",
-    "创建上传任务失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        project_id: projectId,
-        purpose,
-        filename: file.name,
-        // Derive from the extension so a generic/empty file.type (e.g.
-        // application/octet-stream from some file managers) is normalized.
-        content_type: contentTypeForFile(file),
-        size_bytes: file.size,
-        ...(sha256 === null ? {} : { sha256 }),
-      }),
-    },
-  );
+  return requestApiJson("/api/assets/upload-intent", "创建上传任务失败", {
+    method: "POST",
+    body: JSON.stringify({
+      project_id: projectId,
+      purpose,
+      filename: file.name,
+      // Derive from the extension so a generic/empty file.type (e.g.
+      // application/octet-stream from some file managers) is normalized.
+      content_type: contentTypeForFile(file),
+      size_bytes: file.size,
+      ...(sha256 === null ? {} : { sha256 }),
+    }),
+  });
 }
 
 export function uploadReferenceVideo(
@@ -3030,10 +2800,7 @@ export async function listMaterials(
     query.set("page_size", String(filters.pageSize));
   }
   const suffix = query.size ? `?${query.toString()}` : "";
-  return requestApiJson<MaterialPage>(
-    `/api/studio/materials${suffix}`,
-    "读取素材库失败",
-  );
+  return requestApiJson(`/api/studio/materials${suffix}`, "读取素材库失败");
 }
 
 // --- 平台培训素材库（2026-12-23 改版：外链跳转 + 多级文件夹，客户只读）-------
@@ -3089,7 +2856,7 @@ export async function listTrainingMaterials(
   if (options.page) params.set("page", String(options.page));
   if (options.pageSize) params.set("page_size", String(options.pageSize));
   const query = params.toString();
-  return requestApiJson<TrainingMaterialPublicPage>(
+  return requestApiJson(
     `/api/training-materials${query ? `?${query}` : ""}`,
     "读取培训素材失败",
   );
@@ -3098,10 +2865,10 @@ export async function listTrainingMaterials(
 export async function resolveMaterials(
   materialIds: string[],
 ): Promise<MaterialResolveResponse> {
-  return requestApiJson<MaterialResolveResponse>(
+  return requestApiJson(
     "/api/studio/materials/resolve",
     "恢复素材引用失败",
-    { method: "POST", body: JSON.stringify({ material_ids: materialIds }) },
+    jsonBody("POST", { material_ids: materialIds }),
   );
 }
 
@@ -3115,7 +2882,7 @@ export async function createMaterialUploadIntent(
   } = {},
 ): Promise<MaterialUploadIntent> {
   const sha256 = await sha256ForUpload(file);
-  return requestApiJson<MaterialUploadIntent>(
+  return requestApiJson(
     "/api/studio/materials/upload-intent",
     "创建素材上传任务失败",
     {
@@ -3149,7 +2916,7 @@ export async function completeMaterialUpload(
   assetId: string,
   signal?: AbortSignal,
 ): Promise<MaterialItem> {
-  return requestApiJson<MaterialItem>(
+  return requestApiJson(
     `/api/studio/materials/uploads/${encodeURIComponent(assetId)}/complete`,
     "完成素材上传失败",
     { method: "POST", signal },
@@ -3187,51 +2954,38 @@ export async function putMaterial(
   return completeMaterialUpload(intent.asset_id, signal);
 }
 
-export async function updateMaterial(
-  materialId: string,
-  update: MaterialUpdate,
-): Promise<MaterialItem> {
-  return requestApiJson<MaterialItem>(
-    `/api/studio/materials/${encodeURIComponent(materialId)}`,
-    "更新素材失败",
-    { method: "PATCH", body: JSON.stringify(update) },
-  );
-}
+export const updateMaterial = workspace.writeById<MaterialUpdate, MaterialItem>(
+  "/api/studio/materials/:id",
+  "更新素材失败",
+  "PATCH",
+);
 
 // MATERIAL-UX-01：分组导航计数（对当前用户可见、未隐藏素材按有效分组聚合）。
-export async function listMaterialGroups(): Promise<MaterialGroupsResponse> {
-  return requestApiJson<MaterialGroupsResponse>(
-    "/api/studio/materials/groups",
-    "读取素材分组失败",
-  );
-}
+export const listMaterialGroups = workspace.get<MaterialGroupsResponse>(
+  "/api/studio/materials/groups",
+  "读取素材分组失败",
+);
 
 // MATERIAL-UX-10：单素材被哪些任务引用（按需请求，最多 20 条 + 全量计数）。
-export async function getMaterialUsages(
-  materialId: string,
-): Promise<MaterialUsagesResponse> {
-  return requestApiJson<MaterialUsagesResponse>(
-    `/api/studio/materials/${encodeURIComponent(materialId)}/usages`,
-    "读取使用记录失败",
-  );
-}
+export const getMaterialUsages = workspace.byId<MaterialUsagesResponse>(
+  "/api/studio/materials/:id/usages",
+  "读取使用记录失败",
+);
 
 // MATERIAL-UX-05：当前用户可见素材的标签聚合（count DESC, tag ASC）。
-export async function listMaterialTags(): Promise<MaterialTagItem[]> {
-  return requestApiJson<MaterialTagItem[]>(
-    "/api/studio/materials/tags",
-    "读取素材标签失败",
-  );
-}
+export const listMaterialTags = workspace.get<MaterialTagItem[]>(
+  "/api/studio/materials/tags",
+  "读取素材标签失败",
+);
 
 // MATERIAL-UX-01：批量分组/隐藏。越权或不支持的素材由服务端逐条跳过。
 export async function bulkUpdateMaterials(
   request: MaterialBulkRequest,
 ): Promise<MaterialBulkResult> {
-  return requestApiJson<MaterialBulkResult>(
+  return requestApiJson(
     "/api/studio/materials/bulk",
     "批量更新素材失败",
-    { method: "PATCH", body: JSON.stringify(request) },
+    jsonBody("PATCH", request),
   );
 }
 
@@ -3338,22 +3092,20 @@ function uploadStorageObject(
   });
 }
 
-export async function listPersonIdentities(): Promise<PersonIdentity[]> {
-  return requestApiJson<PersonIdentity[]>(
-    "/api/person-identities",
-    "读取人物身份失败",
-  );
-}
+export const listPersonIdentities = workspace.get<PersonIdentity[]>(
+  "/api/person-identities",
+  "读取人物身份失败",
+);
 
 export async function createPersonIdentity(input: {
   display_name: string;
   authorization_scope: string[];
   authorization_expires_at: string | null;
 }): Promise<PersonIdentity> {
-  return requestApiJson<PersonIdentity>(
+  return requestApiJson(
     "/api/person-identities",
     "创建人物身份失败",
-    { method: "POST", body: JSON.stringify(input) },
+    jsonBody("POST", input),
   );
 }
 
@@ -3362,17 +3114,14 @@ export async function createIdentityUploadIntent(
   purpose: IdentityUploadPurpose,
   file: File,
 ): Promise<IdentityUploadIntent> {
-  return requestApiJson<IdentityUploadIntent>(
+  return requestApiJson(
     `/api/person-identities/${encodeURIComponent(identityId)}/${purpose}-upload-intent`,
     purpose === "authorization" ? "创建授权上传失败" : "创建源图上传失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        filename: file.name,
-        content_type: contentTypeForIdentityFile(file),
-        size_bytes: file.size,
-      }),
-    },
+    jsonBody("POST", {
+      filename: file.name,
+      content_type: contentTypeForIdentityFile(file),
+      size_bytes: file.size,
+    }),
   );
 }
 
@@ -3380,10 +3129,10 @@ export async function completeIdentityAuthorizationUpload(
   identityId: string,
   assetId: string,
 ): Promise<PersonIdentity> {
-  return requestApiJson<PersonIdentity>(
+  return requestApiJson(
     `/api/person-identities/${encodeURIComponent(identityId)}/authorization-upload-complete`,
     "确认授权文件失败",
-    { method: "POST", body: JSON.stringify({ asset_id: assetId }) },
+    jsonBody("POST", { asset_id: assetId }),
     CLOUD_OP_TIMEOUT_MS,
   );
 }
@@ -3392,82 +3141,47 @@ export async function completeIdentitySourceUpload(
   identityId: string,
   assetId: string,
 ): Promise<CompletedIdentitySource> {
-  return requestApiJson<CompletedIdentitySource>(
+  return requestApiJson(
     `/api/person-identities/${encodeURIComponent(identityId)}/source-upload-complete`,
     "检查真人源图失败",
-    { method: "POST", body: JSON.stringify({ asset_id: assetId }) },
+    jsonBody("POST", { asset_id: assetId }),
     CLOUD_OP_TIMEOUT_MS,
   );
 }
 
-export async function listCharacterPersonas(
-  identityId: string,
-): Promise<CharacterPersona[]> {
-  return requestApiJson<CharacterPersona[]>(
-    `/api/person-identities/${encodeURIComponent(identityId)}/personas`,
-    "读取人物人设失败",
-  );
-}
+export const listCharacterPersonas = workspace.byId<CharacterPersona[]>(
+  "/api/person-identities/:id/personas",
+  "读取人物人设失败",
+);
 
-export async function createCharacterPersona(
-  identityId: string,
-  input: CharacterPersonaInput,
-): Promise<CharacterPersona> {
-  return requestApiJson<CharacterPersona>(
-    `/api/person-identities/${encodeURIComponent(identityId)}/personas`,
-    "创建人物人设失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const createCharacterPersona = workspace.writeById<
+  CharacterPersonaInput,
+  CharacterPersona
+>("/api/person-identities/:id/personas", "创建人物人设失败");
 
-export async function updateCharacterPersona(
-  personaId: string,
-  input: CharacterPersonaInput,
-): Promise<CharacterPersona> {
-  return requestApiJson<CharacterPersona>(
-    `/api/character-personas/${encodeURIComponent(personaId)}`,
-    "更新人物人设失败",
-    { method: "PATCH", body: JSON.stringify(input) },
-  );
-}
+export const updateCharacterPersona = workspace.writeById<
+  CharacterPersonaInput,
+  CharacterPersona
+>("/api/character-personas/:id", "更新人物人设失败", "PATCH");
 
-export async function listCharacterVersions(
-  personaId: string,
-): Promise<CharacterVersion[]> {
-  return requestApiJson<CharacterVersion[]>(
-    `/api/character-personas/${encodeURIComponent(personaId)}/versions`,
-    "读取角色版本失败",
-  );
-}
+export const listCharacterVersions = workspace.byId<CharacterVersion[]>(
+  "/api/character-personas/:id/versions",
+  "读取角色版本失败",
+);
 
-export async function createCharacterVersion(
-  personaId: string,
-  input: CharacterVersionInput,
-): Promise<CharacterVersion> {
-  return requestApiJson<CharacterVersion>(
-    `/api/character-personas/${encodeURIComponent(personaId)}/versions`,
-    "创建角色版本失败",
-    { method: "POST", body: JSON.stringify(input) },
-  );
-}
+export const createCharacterVersion = workspace.writeById<
+  CharacterVersionInput,
+  CharacterVersion
+>("/api/character-personas/:id/versions", "创建角色版本失败");
 
-export async function listCharacterGenerationTasks(
-  versionId: string,
-): Promise<CharacterGenerationTask[]> {
-  return requestApiJson<CharacterGenerationTask[]>(
-    `/api/character-versions/${encodeURIComponent(versionId)}/generation-tasks`,
-    "读取人物生成任务失败",
-  );
-}
+export const listCharacterGenerationTasks = workspace.byId<
+  CharacterGenerationTask[]
+>("/api/character-versions/:id/generation-tasks", "读取人物生成任务失败");
 
-export async function listCharacterAssets(
-  versionId: string,
-): Promise<CharacterAsset[]> {
-  return requestApiJson<CharacterAsset[]>(
-    `/api/character-versions/${encodeURIComponent(versionId)}/assets`,
-    "读取人物视角资产失败",
-  );
-}
+export const listCharacterAssets = workspace.byId<CharacterAsset[]>(
+  "/api/character-versions/:id/assets",
+  "读取人物视角资产失败",
+);
 
 export async function generateCharacterAssets(
   versionId: string,
@@ -3477,10 +3191,10 @@ export async function generateCharacterAssets(
     view_types?: RequiredCharacterViewType[];
   },
 ): Promise<CharacterGenerationTask[]> {
-  return requestApiJson<CharacterGenerationTask[]>(
+  return requestApiJson(
     `/api/character-versions/${encodeURIComponent(versionId)}/generate-assets`,
     "启动人物视角生成失败",
-    { method: "POST", body: JSON.stringify(input) },
+    jsonBody("POST", input),
     CLOUD_OP_TIMEOUT_MS,
   );
 }
@@ -3489,13 +3203,10 @@ export async function regenerateCharacterAsset(
   characterAssetId: string,
   idempotencyKey: string,
 ): Promise<CharacterGenerationTask[]> {
-  return requestApiJson<CharacterGenerationTask[]>(
+  return requestApiJson(
     `/api/character-assets/${encodeURIComponent(characterAssetId)}/regenerate`,
     "重新生成人物视角失败",
-    {
-      method: "POST",
-      body: JSON.stringify({ idempotency_key: idempotencyKey }),
-    },
+    jsonBody("POST", { idempotency_key: idempotencyKey }),
     CLOUD_OP_TIMEOUT_MS,
   );
 }
@@ -3505,17 +3216,14 @@ export async function reviewCharacterAsset(
   decision: CharacterReviewDecision,
   comment: string,
 ): Promise<CharacterAssetReview> {
-  return requestApiJson<CharacterAssetReview>(
+  return requestApiJson(
     `/api/character-assets/${encodeURIComponent(characterAssetId)}/review`,
     decision === "APPROVED" ? "批准人物资产失败" : "驳回人物资产失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        decision,
-        issue_codes: decision === "REJECTED" ? ["MANUAL_REJECT"] : [],
-        comment: comment.trim() || null,
-      }),
-    },
+    jsonBody("POST", {
+      decision,
+      issue_codes: decision === "REJECTED" ? ["MANUAL_REJECT"] : [],
+      comment: comment.trim() || null,
+    }),
   );
 }
 
@@ -3523,13 +3231,10 @@ export async function publishCharacterVersion(
   versionId: string,
   selectedAssetIds: Record<RequiredCharacterViewType, string>,
 ): Promise<CharacterVersion> {
-  return requestApiJson<CharacterVersion>(
+  return requestApiJson(
     `/api/character-versions/${encodeURIComponent(versionId)}/publish`,
     "发布角色版本失败",
-    {
-      method: "POST",
-      body: JSON.stringify({ selected_asset_ids: selectedAssetIds }),
-    },
+    jsonBody("POST", { selected_asset_ids: selectedAssetIds }),
     CLOUD_OP_TIMEOUT_MS,
   );
 }
@@ -3537,7 +3242,7 @@ export async function publishCharacterVersion(
 export async function completeVideoUpload(
   assetId: string,
 ): Promise<CompletedUpload> {
-  return requestApiJson<CompletedUpload>(
+  return requestApiJson(
     `/api/assets/${encodeURIComponent(assetId)}/complete`,
     "参考视频预检失败",
     { method: "POST" },
@@ -3594,12 +3299,10 @@ export async function fetchDisplaySetting(key: string): Promise<string> {
   }
 }
 
-export async function getAnalysisTask(taskId: string): Promise<AnalysisTask> {
-  return requestApiJson<AnalysisTask>(
-    `/api/analysis-tasks/${encodeURIComponent(taskId)}`,
-    "读取视频拆解任务失败",
-  );
-}
+export const getAnalysisTask = workspace.byId<AnalysisTask>(
+  "/api/analysis-tasks/:id",
+  "读取视频拆解任务失败",
+);
 
 /**
  * 取消排队中 / 运行中的拆解任务并即时释放预留积分（S11 换源场景）。
@@ -3678,14 +3381,10 @@ async function pollAnalysisTask(taskId: string): Promise<AnalysisTask> {
   throw new Error("视频拆解仍在后台进行，请稍后返回项目列表查看。");
 }
 
-export async function getLatestProjectAnalysis(
-  projectId: string,
-): Promise<AnalysisVersion> {
-  return requestApiJson<AnalysisVersion>(
-    `/api/projects/${encodeURIComponent(projectId)}/analysis/latest`,
-    "读取视频拆解失败",
-  );
-}
+export const getLatestProjectAnalysis = workspace.byId<AnalysisVersion>(
+  "/api/projects/:id/analysis/latest",
+  "读取视频拆解失败",
+);
 // 飞影封面模板（发布页「模板封面」来源）：生成是同步接口、实测 60-90s，
 // 客户端留出生成（180 秒）与下载图片（60 秒）的总预算，再加传输余量。
 // 服务端把图片转成 base64 内联返回（绕开 CDN 时效/CORS）。
@@ -3734,7 +3433,7 @@ export async function generateCoverFromTemplate(input: {
 }
 
 /** 拆解历史：项目全部拆解版本的轻量列表（新→旧，不含 payload）。 */
-export async function fetchAnalysisVersions(projectId: string): Promise<{
+export const fetchAnalysisVersions = workspace.byId<{
   items: Array<{
     id: string;
     version_number: number;
@@ -3742,23 +3441,13 @@ export async function fetchAnalysisVersions(projectId: string): Promise<{
     created_at: string;
   }>;
   total: number;
-}> {
-  return requestApiJson(
-    `/api/projects/${encodeURIComponent(projectId)}/analysis/versions`,
-    "读取拆解历史失败",
-  );
-}
+}>("/api/projects/:id/analysis/versions", "读取拆解历史失败");
 
 /** 按版本号载入任一拆解版本（复刻页「拆解历史」→ 载入此版本）。 */
-export async function fetchAnalysisVersionById(
-  analysisId: string,
-): Promise<AnalysisVersion> {
-  return requestApiJson<AnalysisVersion>(
-    // 既有按版本读接口（服务端含项目归属校验）。
-    `/api/analysis/${encodeURIComponent(analysisId)}`,
-    "读取拆解版本失败",
-  );
-}
+export const fetchAnalysisVersionById = workspace.byId<AnalysisVersion>(
+  "/api/analysis/:id",
+  "读取拆解版本失败",
+);
 
 // ---------------------------------------------------------------------------
 // 长视频复刻提示词（replica_prompt）：4–180 秒源片 → 一段完整复刻提示词 +
@@ -3766,22 +3455,11 @@ export async function fetchAnalysisVersionById(
 // 轮询上限放宽到 30 分钟。
 // ---------------------------------------------------------------------------
 
-export type ReplicaPromptTask = {
-  id: string;
-  project_id: string;
-  asset_id: string;
+export type ReplicaPromptTask = Omit<
+  components["schemas"]["ReplicaPromptTaskResponse"],
+  "status"
+> & {
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
-  attempt: number;
-  result_version_id: string | null;
-  error_code: string | null;
-  error_message: string | null;
-  failure_phase: string | null;
-  retryable: boolean;
-  request_id: string | null;
-  created_at: string;
-  updated_at: string;
-  started_at: string | null;
-  completed_at: string | null;
 };
 
 export type ReplicaPromptSpokenLine = {
@@ -3930,15 +3608,11 @@ export type ReplicaPromptHistoryItem = {
   created_at: string;
 };
 
-export type ReplicaPromptVersion = {
-  id: string;
-  project_id: string;
-  asset_id: string | null;
-  kind: string;
-  version_number: number;
+export type ReplicaPromptVersion = Omit<
+  components["schemas"]["ReplicaPromptVersionResponse"],
+  "payload"
+> & {
   payload: ReplicaPromptResult & Record<string, unknown>;
-  created_by_user_id: string | null;
-  created_at: string;
 };
 
 export async function startReplicaPromptTask(
@@ -3970,7 +3644,7 @@ export async function getReplicaPromptTask(
   taskId: string,
   signal?: AbortSignal,
 ): Promise<ReplicaPromptTask> {
-  return requestApiJson<ReplicaPromptTask>(
+  return requestApiJson(
     `/api/replica-prompt-tasks/${encodeURIComponent(taskId)}`,
     "读取长视频拆解任务失败",
     { signal },
@@ -3996,7 +3670,7 @@ export async function getLatestReplicaPromptTask(
   projectId: string,
   mode: "prompt" | "storyboard" = "storyboard",
 ): Promise<ReplicaPromptTask | null> {
-  return requestApiJson<ReplicaPromptTask | null>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/replica-prompt-tasks/latest?mode=${mode}`,
     "读取长视频拆解任务失败",
   );
@@ -4006,7 +3680,7 @@ export async function getLatestReplicaPromptResult(
   projectId: string,
   mode: "prompt" | "storyboard" = "storyboard",
 ): Promise<ReplicaPromptVersion | null> {
-  return requestApiJson<ReplicaPromptVersion | null>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/replica-prompt/latest?mode=${mode}`,
     "读取长视频拆解结果失败",
   );
@@ -4026,14 +3700,11 @@ export async function fetchReplicaPromptHistory(
   return Array.isArray(data.items) ? data.items : [];
 }
 
-export async function getReplicaPromptVersionById(
-  versionId: string,
-): Promise<ReplicaPromptVersion | null> {
-  return requestApiJson<ReplicaPromptVersion | null>(
-    `/api/replica-prompt-versions/${encodeURIComponent(versionId)}`,
+export const getReplicaPromptVersionById =
+  workspace.byId<ReplicaPromptVersion | null>(
+    "/api/replica-prompt-versions/:id",
     "读取长视频拆解历史版本失败",
   );
-}
 
 const replicaPromptTaskWaiters = new Map<string, Promise<ReplicaPromptTask>>();
 const replicaPromptTaskObservers = new Map<
@@ -4133,30 +3804,21 @@ export async function saveShotCards(
   analysisId: string,
   shots: ShotCard[],
 ): Promise<AnalysisVersion> {
-  return requestApiJson<AnalysisVersion>(
+  return requestApiJson(
     `/api/analysis/${encodeURIComponent(analysisId)}/shots`,
     "保存镜头卡片失败",
-    { method: "PUT", body: JSON.stringify({ shots }) },
+    jsonBody("PUT", { shots }),
   );
 }
 
 // 旧轨 GET /api/characters 的封装（listProjectCharacters）已删：前端人物
 // 列表全面走新轨端点，本封装零调用方（2026-11-01 T1 第一步）。
 
-export async function listProjectCharacterVersions(
-  projectId: string,
-): Promise<ProjectCharacterVersionOption[]> {
-  return requestApiJson<ProjectCharacterVersionOption[]>(
-    `/api/projects/${encodeURIComponent(projectId)}/character-versions/available`,
-    "读取可用角色版本失败",
-  );
-}
+export const listProjectCharacterVersions = workspace.byId<
+  ProjectCharacterVersionOption[]
+>("/api/projects/:id/character-versions/available", "读取可用角色版本失败");
 
-export type ScriptRewriteResult = {
-  rewritten_text: string;
-  provider: string;
-  model: string;
-};
+export type ScriptRewriteResult = components["schemas"]["ScriptRewriteResult"];
 
 export type ScriptRewriteTask = {
   id: string;
@@ -4206,30 +3868,23 @@ export async function rewriteProjectScript(
   idempotencyKey: string = newControlWriteIdempotencyKey(),
   instructions = "",
 ): Promise<ScriptRewriteTask> {
-  return requestApiJson<ScriptRewriteTask>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/script-rewrite`,
     "AI 改写失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        text,
-        ...(identityId ? { identity_id: identityId } : {}),
-        ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
-        ...(sourceAssetId ? { source_asset_id: sourceAssetId } : {}),
-        idempotency_key: idempotencyKey,
-      }),
-    },
+    jsonBody("POST", {
+      text,
+      ...(identityId ? { identity_id: identityId } : {}),
+      ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+      ...(sourceAssetId ? { source_asset_id: sourceAssetId } : {}),
+      idempotency_key: idempotencyKey,
+    }),
   );
 }
 
-export async function getScriptRewriteTask(
-  taskId: string,
-): Promise<ScriptRewriteTask> {
-  return requestApiJson<ScriptRewriteTask>(
-    `/api/script-rewrite-tasks/${encodeURIComponent(taskId)}`,
-    "读取 AI 改写任务失败",
-  );
-}
+export const getScriptRewriteTask = workspace.byId<ScriptRewriteTask>(
+  "/api/script-rewrite-tasks/:id",
+  "读取 AI 改写任务失败",
+);
 
 export async function getLatestScriptRewriteTask(
   projectId: string,
@@ -4606,10 +4261,10 @@ export async function renamePersonIdentity(
   identityId: string,
   displayName: string,
 ): Promise<PersonIdentity> {
-  return requestApiJson<PersonIdentity>(
+  return requestApiJson(
     `/api/simple-characters/identities/${encodeURIComponent(identityId)}/name`,
     "修改人物名称失败",
-    { method: "PATCH", body: JSON.stringify({ display_name: displayName }) },
+    jsonBody("PATCH", { display_name: displayName }),
   );
 }
 
@@ -4627,7 +4282,7 @@ export async function updateSimpleCharacterProfile(
     forbidden_claims?: string;
   },
 ): Promise<SimpleLibraryEntry> {
-  return requestApiJson<SimpleLibraryEntry>(
+  return requestApiJson(
     `/api/simple-characters/identities/${encodeURIComponent(identityId)}/profile`,
     "保存 IP 定位失败",
     {
@@ -4754,30 +4409,21 @@ export async function regenerateContactSheet(
   return completed.result as SimpleCharacterRegenerationResult;
 }
 
-export async function getCharacterSheetTask(
-  taskId: string,
-): Promise<CharacterSheetTask> {
-  return requestApiJson<CharacterSheetTask>(
-    `/api/simple-characters/task-status/${encodeURIComponent(taskId)}`,
-    "读取人物生成任务失败",
-  );
-}
+export const getCharacterSheetTask = workspace.byId<CharacterSheetTask>(
+  "/api/simple-characters/task-status/:id",
+  "读取人物生成任务失败",
+);
 
-export async function getLatestCharacterSheetTask(): Promise<CharacterSheetTask | null> {
-  return requestApiJson<CharacterSheetTask | null>(
+export const getLatestCharacterSheetTask =
+  workspace.get<CharacterSheetTask | null>(
     "/api/simple-characters/tasks/active-or-latest",
     "读取人物生成任务失败",
   );
-}
 
-export async function getLatestSceneLookTask(
-  identityId: string,
-): Promise<CharacterSheetTask | null> {
-  return requestApiJson<CharacterSheetTask | null>(
-    `/api/simple-characters/identities/${encodeURIComponent(identityId)}/scene-looks/tasks/active-or-latest`,
-    "读取场景造型生成任务失败",
-  );
-}
+export const getLatestSceneLookTask = workspace.byId<CharacterSheetTask | null>(
+  "/api/simple-characters/identities/:id/scene-looks/tasks/active-or-latest",
+  "读取场景造型生成任务失败",
+);
 
 export async function waitForCharacterSheetTask(
   taskId: string,
@@ -4864,7 +4510,7 @@ export async function listSimpleCharacterLibraryPage(
     query.set("query", filters.query);
   }
   const suffix = query.size > 0 ? `?${query.toString()}` : "";
-  return requestApiJson<SimpleLibraryPage>(
+  return requestApiJson(
     `/api/simple-characters/library${suffix}`,
     "读取人物库失败",
   );
@@ -4912,7 +4558,7 @@ export async function listCharacterSceneLooksPage(
     limit: String(limit),
     offset: String(offset),
   });
-  return requestApiJson<OffsetPage<SimpleSceneLook>>(
+  return requestApiJson(
     `/api/simple-characters/identities/${encodeURIComponent(identityId)}/scene-looks?${query.toString()}`,
     "读取人物场景造型失败",
   );
@@ -5007,13 +4653,10 @@ export async function chooseProjectMainCharacterVersion(
   projectId: string,
   characterVersionId: string,
 ): Promise<ProjectMainCharacter> {
-  return requestApiJson<ProjectMainCharacter>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/main-character`,
     "选择角色版本失败",
-    {
-      method: "PUT",
-      body: JSON.stringify({ character_version_id: characterVersionId }),
-    },
+    jsonBody("PUT", { character_version_id: characterVersionId }),
   );
 }
 
@@ -5062,38 +4705,27 @@ export async function extractSourceFrames(
   assetId: string,
   timestampsSeconds: number[],
 ): Promise<SourceFrameTask> {
-  return requestApiJson<SourceFrameTask>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/source-frames/extract`,
     "提取候选源画面失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        asset_id: assetId,
-        timestamps_seconds: timestampsSeconds,
-        idempotency_key: newControlWriteIdempotencyKey(),
-      }),
-    },
+    jsonBody("POST", {
+      asset_id: assetId,
+      timestamps_seconds: timestampsSeconds,
+      idempotency_key: newControlWriteIdempotencyKey(),
+    }),
   );
 }
 
-export async function getSourceFrameTask(
-  taskId: string,
-): Promise<SourceFrameTask> {
-  return requestApiJson<SourceFrameTask>(
-    `/api/source-frame-tasks/${encodeURIComponent(taskId)}`,
-    "读取候选源画面任务失败",
-  );
-}
+export const getSourceFrameTask = workspace.byId<SourceFrameTask>(
+  "/api/source-frame-tasks/:id",
+  "读取候选源画面任务失败",
+);
 
-export async function cancelSourceFrameTask(
-  taskId: string,
-): Promise<SourceFrameTask> {
-  return requestApiJson<SourceFrameTask>(
-    `/api/source-frame-tasks/${encodeURIComponent(taskId)}/cancel`,
-    "停止候选源画面任务失败",
-    { method: "POST" },
-  );
-}
+export const cancelSourceFrameTask = workspace.byId<SourceFrameTask>(
+  "/api/source-frame-tasks/:id/cancel",
+  "停止候选源画面任务失败",
+  "POST",
+);
 
 export async function getLatestProjectSourceFrameTask(
   projectId: string,
@@ -5151,27 +4783,21 @@ export async function confirmSourceFrame(
   sourceFrameAssetId: string,
   characterFeatures?: SourceFrameCharacterFeatures | null,
 ): Promise<AnalysisVersion> {
-  return requestApiJson<AnalysisVersion>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/source-frames/confirm`,
     "确认源画面失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        source_frame_asset_id: sourceFrameAssetId,
-        ...(characterFeatures ? { character_features: characterFeatures } : {}),
-      }),
-    },
+    jsonBody("POST", {
+      source_frame_asset_id: sourceFrameAssetId,
+      ...(characterFeatures ? { character_features: characterFeatures } : {}),
+    }),
   );
 }
 
-export async function getCharacterReferenceRecommendation(
-  projectId: string,
-): Promise<CharacterReferenceRecommendation> {
-  return requestApiJson<CharacterReferenceRecommendation>(
-    `/api/projects/${encodeURIComponent(projectId)}/character-reference-recommendation`,
+export const getCharacterReferenceRecommendation =
+  workspace.byId<CharacterReferenceRecommendation>(
+    "/api/projects/:id/character-reference-recommendation",
     "读取人物参考图推荐失败",
   );
-}
 
 export async function getLatestCharacterReferenceSelection(
   projectId: string,
@@ -5189,19 +4815,10 @@ export async function getLatestCharacterReferenceSelection(
   return (await response.json()) as CharacterReferenceSelection | null;
 }
 
-export async function selectCharacterReferences(
-  projectId: string,
-  input: SelectCharacterReferencesInput,
-): Promise<CharacterReferenceSelection> {
-  return requestApiJson<CharacterReferenceSelection>(
-    `/api/projects/${encodeURIComponent(projectId)}/character-reference-selection`,
-    "确认人物参考图失败",
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
-  );
-}
+export const selectCharacterReferences = workspace.writeById<
+  SelectCharacterReferencesInput,
+  CharacterReferenceSelection
+>("/api/projects/:id/character-reference-selection", "确认人物参考图失败");
 
 function isFirstFrameReuse(value: unknown): value is FirstFrameReuse {
   return (
@@ -5319,23 +4936,15 @@ export async function resumeFirstFrameGeneration(
   return latest.version;
 }
 
-export async function getFirstFrameTask(
-  taskId: string,
-): Promise<FirstFrameTask> {
-  return requestApiJson<FirstFrameTask>(
-    `/api/first-frame-tasks/${encodeURIComponent(taskId)}`,
-    "读取首帧生成任务失败",
-  );
-}
+export const getFirstFrameTask = workspace.byId<FirstFrameTask>(
+  "/api/first-frame-tasks/:id",
+  "读取首帧生成任务失败",
+);
 
-export async function getLatestFirstFrameTask(
-  projectId: string,
-): Promise<FirstFrameTask | null> {
-  return requestApiJson<FirstFrameTask | null>(
-    `/api/projects/${encodeURIComponent(projectId)}/first-frame-tasks/active-or-latest`,
-    "读取首帧生成任务失败",
-  );
-}
+export const getLatestFirstFrameTask = workspace.byId<FirstFrameTask | null>(
+  "/api/projects/:id/first-frame-tasks/active-or-latest",
+  "读取首帧生成任务失败",
+);
 
 export async function waitForFirstFrameTask(
   taskId: string,
@@ -5399,20 +5008,17 @@ export async function confirmFirstFrame(
     reuse?: FirstFrameReuse;
   },
 ): Promise<AnalysisVersion> {
-  return requestApiJson<AnalysisVersion>(
+  return requestApiJson(
     `/api/projects/${encodeURIComponent(projectId)}/first-frames/confirm`,
     "确认首帧失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        first_frame_asset_id: firstFrameAssetId,
-        ...(options?.allowUnverified ? { allow_unverified: true } : {}),
-        first_frame_candidates_version_id:
-          options?.reuse?.candidates_version_id ?? options?.candidatesVersionId,
-        reuse_analysis_version_id: options?.reuse?.analysis_version_id,
-        reuse_shot_card_version_id: options?.reuse?.shot_card_version_id,
-      }),
-    },
+    jsonBody("POST", {
+      first_frame_asset_id: firstFrameAssetId,
+      ...(options?.allowUnverified ? { allow_unverified: true } : {}),
+      first_frame_candidates_version_id:
+        options?.reuse?.candidates_version_id ?? options?.candidatesVersionId,
+      reuse_analysis_version_id: options?.reuse?.analysis_version_id,
+      reuse_shot_card_version_id: options?.reuse?.shot_card_version_id,
+    }),
   );
 }
 
@@ -6624,12 +6230,7 @@ export type StudioMessageTone =
   | "info"
   | "neutral";
 export type StudioBillingStyle = "per_item" | "daily" | "off";
-export type StudioMessageAction = {
-  kind: "task" | "wallet" | "profile";
-  label: string;
-  task_kind?: string | null;
-  task_id?: string | null;
-};
+export type StudioMessageAction = components["schemas"]["StudioMessageAction"];
 export type StudioMessage = {
   id: string;
   category: StudioMessageCategory;
@@ -6687,12 +6288,10 @@ export function getStudioMessages(
     "读取消息失败",
   );
 }
-export function getStudioMessagesSummary() {
-  return requestApiJson<StudioMessagesSummary>(
-    "/api/studio/messages/summary",
-    "读取未读数失败",
-  );
-}
+export const getStudioMessagesSummary = workspace.get<StudioMessagesSummary>(
+  "/api/studio/messages/summary",
+  "读取未读数失败",
+);
 export function markStudioMessagesRead(payload: {
   keys?: string[];
   category?: StudioMessageCategory | "all";
@@ -6706,12 +6305,11 @@ export function markStudioMessagesRead(payload: {
     body: JSON.stringify(payload),
   });
 }
-export function getStudioMessagePreferences() {
-  return requestApiJson<StudioMessagePreferences>(
+export const getStudioMessagePreferences =
+  workspace.get<StudioMessagePreferences>(
     "/api/studio/notification-preferences",
     "读取消息设置失败",
   );
-}
 export function updateStudioMessagePreferences(
   payload: StudioMessagePreferences,
 ) {
@@ -8349,11 +7947,7 @@ function requireWalletPricing(wallet: OpenApiWalletSnapshot): WalletSnapshot {
 
 export type CustomerProfile = components["schemas"]["CustomerProfileResponse"];
 
-export type CustomerPasswordState = {
-  user_id: string;
-  username: string;
-  has_password: boolean;
-};
+export type CustomerPasswordState = components["schemas"]["PasswordState"];
 export async function customerPasswordState(
   credential: CustomerSessionCredential,
 ): Promise<CustomerPasswordState> {
@@ -9194,7 +8788,7 @@ export function listViralVideos(
   if (options.featuredOnly) query.set("featured_only", "true");
   if (options.keyword) query.set("keyword", options.keyword);
   // 页面仅读取数据库中的已归档媒体，不触发上游采集。
-  return requestApiJson<ViralListResponse>(
+  return requestApiJson(
     `/api/viral/videos?${query}`,
     "爆款视频列表暂不可用",
     {},
@@ -9204,7 +8798,7 @@ export function listViralVideos(
 
 /** 账号诊断的可用状态：免费额度是否还在、是否付费会员、单次价格。 */
 export function getAccountDiagnosisAvailability(): Promise<AccountDiagnosisAvailability> {
-  return requestApiJson<AccountDiagnosisAvailability>(
+  return requestApiJson(
     "/api/account-diagnosis/availability",
     "账号诊断状态读取失败",
     {},
@@ -9223,7 +8817,7 @@ export function createAccountDiagnosis(
   input: string,
   idempotencyKey?: string,
 ): Promise<AccountDiagnosisResult> {
-  return requestApiJson<AccountDiagnosisResult>(
+  return requestApiJson(
     "/api/account-diagnosis",
     "账号诊断失败",
     {
@@ -9241,7 +8835,7 @@ export function createAccountDiagnosis(
 export function listAccountDiagnoses(
   limit = 20,
 ): Promise<{ items: AccountDiagnosisHistoryItem[] }> {
-  return requestApiJson<{ items: AccountDiagnosisHistoryItem[] }>(
+  return requestApiJson(
     `/api/account-diagnosis?limit=${limit}`,
     "诊断历史读取失败",
     {},
@@ -9252,7 +8846,7 @@ export function listAccountDiagnoses(
 export function getAccountDiagnosis(
   reportId: string,
 ): Promise<AccountDiagnosisResult> {
-  return requestApiJson<AccountDiagnosisResult>(
+  return requestApiJson(
     `/api/account-diagnosis/${encodeURIComponent(reportId)}`,
     "诊断报告读取失败",
     {},
@@ -9297,7 +8891,7 @@ export function searchViralVideos(
     payload.time_range = options.timeRange;
   }
   if (options.cursor) payload.cursor = options.cursor;
-  return requestApiJson<ViralSearchResponse>(
+  return requestApiJson(
     "/api/viral/search",
     "搜索爆款视频失败",
     {
@@ -9318,7 +8912,7 @@ export function fetchViralVideo(
   platform: ViralPlatform,
   videoId: string,
 ): Promise<ViralDetailResponse> {
-  return requestApiJson<ViralDetailResponse>(
+  return requestApiJson(
     `/api/viral/videos/${encodeURIComponent(platform)}/${encodeURIComponent(videoId)}`,
     "视频详情暂不可用",
   );
@@ -9336,13 +8930,10 @@ export function openViralVideoDetail(
   platform: ViralPlatform,
   videoId: string,
 ): Promise<ViralDetailViewResponse> {
-  return requestApiJson<ViralDetailViewResponse>(
+  return requestApiJson(
     "/api/viral/videos/detail",
     "视频详情暂不可用",
-    {
-      method: "POST",
-      body: JSON.stringify({ platform, videoId }),
-    },
+    jsonBody("POST", { platform, videoId }),
   );
 }
 
@@ -9354,10 +8945,7 @@ export function listViralFavorites(
   if (options.limit !== undefined) query.set("limit", String(options.limit));
   if (options.cursor) query.set("cursor", options.cursor);
   const suffix = query.size ? `?${query}` : "";
-  return requestApiJson<ViralFavoritesResponse>(
-    `/api/viral/favorites${suffix}`,
-    "收藏列表暂不可用",
-  );
+  return requestApiJson(`/api/viral/favorites${suffix}`, "收藏列表暂不可用");
 }
 
 async function updateViralFavorite(
@@ -9404,7 +8992,7 @@ export function createViralImportTask(
   purpose: ViralImportPurpose,
   idempotencyKey: string,
 ): Promise<ViralImportTask> {
-  return requestApiJson<ViralImportTask>(
+  return requestApiJson(
     "/api/viral/videos/import-tasks",
     "导入爆款视频失败",
     {
@@ -9421,7 +9009,7 @@ export function resolveViralLink(
   purpose: ViralImportPurpose,
   idempotencyKey: string,
 ): Promise<ViralLinkResolution> {
-  return requestApiJson<ViralLinkResolution>(
+  return requestApiJson(
     "/api/viral/link-resolutions",
     "视频链接解析失败",
     {
@@ -9506,19 +9094,16 @@ export type PromptOptimizeResult = {
 export function createPromptOptimization(
   input: PromptOptimizeInput,
 ): Promise<PromptOptimizeResult> {
-  return requestApiJson<PromptOptimizeResult>(
+  return requestApiJson(
     "/api/prompt-optimizations",
     "启动提示词优化失败",
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
+    jsonBody("POST", input),
   );
 }
 export function getPromptOptimization(
   id: string,
 ): Promise<PromptOptimizeResult> {
-  return requestApiJson<PromptOptimizeResult>(
+  return requestApiJson(
     `/api/prompt-optimizations/${encodeURIComponent(id)}`,
     "查询提示词优化失败",
   );
@@ -9530,7 +9115,7 @@ export function capturePromptSession(): () => boolean {
 }
 
 export function getViralImportTask(taskId: string): Promise<ViralImportTask> {
-  return requestApiJson<ViralImportTask>(
+  return requestApiJson(
     `/api/viral/import-tasks/${encodeURIComponent(taskId)}`,
     "读取导入任务失败",
   );
@@ -9542,15 +9127,13 @@ export function fetchViralVideoMedia(
   videoId: string,
   kind?: "audio" | "video",
 ): Promise<ViralMediaResponse> {
-  return requestApiJson<ViralMediaResponse>(
+  return requestApiJson(
     "/api/viral/videos/media",
     "视频素材准备失败",
-    {
-      method: "POST",
-      body: JSON.stringify(
-        kind ? { platform, videoId, kind } : { platform, videoId },
-      ),
-    },
+    jsonBody(
+      "POST",
+      kind ? { platform, videoId, kind } : { platform, videoId },
+    ),
     VIRAL_MEDIA_TIMEOUT_MS,
   );
 }
@@ -9565,13 +9148,10 @@ export function fetchViralCacheReclaim(
   platform: ViralPlatform,
   videoIds: string[],
 ): Promise<{ platform: ViralPlatform; reclaim: string[] }> {
-  return requestApiJson<{ platform: ViralPlatform; reclaim: string[] }>(
+  return requestApiJson(
     "/api/viral/videos/cache-reclaim",
     "本地缓存回收检查失败",
-    {
-      method: "POST",
-      body: JSON.stringify({ platform, videoIds }),
-    },
+    jsonBody("POST", { platform, videoIds }),
     VIRAL_LIST_TIMEOUT_MS,
   );
 }
@@ -9604,7 +9184,7 @@ export function fetchViralVideoSource(
   videoId: string,
   idempotencyKey: string = `viral-source-${platform}-${videoId}`,
 ): Promise<ViralVideoSource> {
-  return requestApiJson<ViralVideoSource>(
+  return requestApiJson(
     "/api/viral/videos/source",
     "获取视频地址失败",
     {
@@ -9671,7 +9251,7 @@ export function listViralSearchDiscoveries(
   const query = new URLSearchParams();
   if (date) query.set("date", date);
   const suffix = query.size ? `?${query}` : "";
-  return requestApiJson<ViralSearchDiscoveriesResponse>(
+  return requestApiJson(
     `/api/viral/search/discoveries${suffix}`,
     "读取搜索记录失败",
     {},
@@ -9702,7 +9282,7 @@ export function refreshViralVideoResource(
   videoId: string,
   idempotencyKey: string,
 ): Promise<ViralResourceRefreshResponse> {
-  return requestApiJson<ViralResourceRefreshResponse>(
+  return requestApiJson(
     "/api/viral/search/refresh",
     "刷新视频资源失败",
     {
@@ -9718,7 +9298,7 @@ export function refreshViralVideoStatistics(
   videoIds: string[],
   key: string,
 ): Promise<ViralStatisticsResponse> {
-  return requestApiJson<ViralStatisticsResponse>(
+  return requestApiJson(
     "/api/viral/videos/statistics/refresh",
     "刷新视频统计失败",
     {
@@ -9734,13 +9314,10 @@ export function refreshViralVideoStatistics(
 export function fetchViralVideoStatistics(
   videoIds: string[],
 ): Promise<ViralStatisticsResponse> {
-  return requestApiJson<ViralStatisticsResponse>(
+  return requestApiJson(
     "/api/viral/videos/statistics",
     "视频统计暂时无法更新",
-    {
-      method: "POST",
-      body: JSON.stringify({ videoIds }),
-    },
+    jsonBody("POST", { videoIds }),
     VIRAL_STATISTICS_TIMEOUT_MS,
   );
 }
@@ -9775,13 +9352,10 @@ export async function createPublishAccount(input: {
   cookie: string;
   security_sdk?: string;
 }): Promise<PublishAccountItem> {
-  return requestApiJson<PublishAccountItem>(
+  return requestApiJson(
     "/api/studio/publish/accounts",
     "连接发布账号失败",
-    {
-      method: "POST",
-      body: JSON.stringify(input),
-    },
+    jsonBody("POST", input),
   );
 }
 
@@ -9841,12 +9415,10 @@ export type CustomerPricing = {
   recharge_rounding: string;
 };
 
-export function getWorkspacePricing(): Promise<CustomerPricing> {
-  return requestApiJson<CustomerPricing>(
-    "/api/customer/pricing",
-    "读取功能价格失败",
-  );
-}
+export const getWorkspacePricing = workspace.get<CustomerPricing>(
+  "/api/customer/pricing",
+  "读取功能价格失败",
+);
 
 export async function customerGetPricing(
   credential: CustomerSessionCredential,
@@ -9980,13 +9552,7 @@ export async function customerRevokeAllSessions(
     )
   ).body;
 }
-export type CustomerSessionEvent = {
-  occurred_at: string;
-  event: string;
-  device_name: string | null;
-  platform: string | null;
-  reason: string | null;
-};
+export type CustomerSessionEvent = components["schemas"]["SessionEventItem"];
 export async function customerListLoginHistory(
   credential: CustomerSessionCredential,
   limit: number,
@@ -10014,17 +9580,10 @@ export type CustomerEmailState = {
   service_available: boolean;
 };
 
-export type CustomerEmailCodeSent = {
-  sent: boolean;
-  expires_in_minutes: number;
-  resend_after_seconds: number;
-};
+export type CustomerEmailCodeSent = components["schemas"]["CodeSentResponse"];
 
-export type CustomerForgotPasswordResult = {
-  accepted: boolean;
-  message: string;
-  resend_after_seconds: number;
-};
+export type CustomerForgotPasswordResult =
+  components["schemas"]["ForgotPasswordResponse"];
 
 export type CustomerPasswordResetResult = {
   reset: boolean;
@@ -10167,12 +9726,7 @@ export type PublishRecordCreateInput = {
 
 const PUBLISH_RECORDS_BASE = "/api/studio/publish/records";
 
-export type PublishCopyInput = {
-  field: "title" | "description";
-  platform: "抖音" | "视频号" | "快手" | "小红书";
-  title: string;
-  description: string;
-};
+export type PublishCopyInput = components["schemas"]["PublishCopyRequest"];
 
 export async function optimizePublishCopy(
   input: PublishCopyInput,
@@ -10208,10 +9762,10 @@ export async function listPublishRecords(
 export async function createPublishRecord(
   input: PublishRecordCreateInput,
 ): Promise<PublishRecordItem> {
-  return requestApiJson<PublishRecordItem>(
+  return requestApiJson(
     PUBLISH_RECORDS_BASE,
     "提交发布失败",
-    { method: "POST", body: JSON.stringify(input) },
+    jsonBody("POST", input),
   );
 }
 
@@ -10243,10 +9797,7 @@ export async function deletePublishRecord(recordId: string): Promise<void> {
 }
 
 export async function getPublishSummary(): Promise<PublishSummary> {
-  return requestApiJson<PublishSummary>(
-    `${PUBLISH_RECORDS_BASE}/summary`,
-    "读取发布统计失败",
-  );
+  return requestApiJson(`${PUBLISH_RECORDS_BASE}/summary`, "读取发布统计失败");
 }
 
 // ---------------------------------------------------------------- 全自动复刻（replica pipeline）
@@ -10260,10 +9811,11 @@ export interface ReplicaPipelineCharacter {
 export async function markReplicaGuideSeen(
   previouslySeen: boolean,
 ): Promise<{ show: boolean }> {
-  return requestApiJson("/api/viral/replica-guide/seen", "记录复刻教程失败", {
-    method: "POST",
-    body: JSON.stringify({ previously_seen: previouslySeen }),
-  });
+  return requestApiJson(
+    "/api/viral/replica-guide/seen",
+    "记录复刻教程失败",
+    jsonBody("POST", { previously_seen: previouslySeen }),
+  );
 }
 
 export interface ReplicaPipelineQuote {
@@ -10288,16 +9840,13 @@ export function quoteReplicaTotal(input: {
   return requestApiJson(
     "/api/viral/replica-total-quote",
     "复刻总报价获取失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        platform: input.platform,
-        video_id: input.videoId,
-        character_version_id: input.characterVersionId,
-        ...(input.projectId ? { project_id: input.projectId } : {}),
-        idempotency_key: input.idempotencyKey,
-      }),
-    },
+    jsonBody("POST", {
+      platform: input.platform,
+      video_id: input.videoId,
+      character_version_id: input.characterVersionId,
+      ...(input.projectId ? { project_id: input.projectId } : {}),
+      idempotency_key: input.idempotencyKey,
+    }),
   );
 }
 
@@ -10423,7 +9972,7 @@ export function renameReplicaPipeline(
   return requestApiJson(
     `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/title`,
     "复刻任务重命名失败",
-    { method: "PATCH", body: JSON.stringify({ title }) },
+    jsonBody("PATCH", { title }),
   );
 }
 
@@ -10436,14 +9985,9 @@ export function replicaPipelineIdempotencyKey(
   return `replica-pipeline:${accountId}:${platformKey}:${nativeId}`;
 }
 
-export function listReplicaPipelineCharacters(): Promise<{
+export const listReplicaPipelineCharacters = workspace.get<{
   characters: ReplicaPipelineCharacter[];
-}> {
-  return requestApiJson(
-    "/api/viral/replica-pipelines/characters",
-    "人物列表暂不可用",
-  );
-}
+}>("/api/viral/replica-pipelines/characters", "人物列表暂不可用");
 
 export function initiateReplicaPipeline(input: {
   platform: string;
@@ -10556,14 +10100,11 @@ export function confirmReplicaPipeline(
   return requestApiJson(
     `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/confirm`,
     "确认生成失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        quote_token: quote.quoteToken,
-        max_credits: quote.maxCredits,
-        fingerprint: quote.fingerprint,
-      }),
-    },
+    jsonBody("POST", {
+      quote_token: quote.quoteToken,
+      max_credits: quote.maxCredits,
+      fingerprint: quote.fingerprint,
+    }),
   );
 }
 
@@ -10579,10 +10120,11 @@ export async function getReplicaPreflight(
   mode: "video" | "oral",
   durationMs: number,
 ): Promise<ReplicaPreflight> {
-  return requestApiJson("/api/viral/replica-preflight", "读取复刻费用失败", {
-    method: "POST",
-    body: JSON.stringify({ mode, duration_ms: Math.round(durationMs) }),
-  });
+  return requestApiJson(
+    "/api/viral/replica-preflight",
+    "读取复刻费用失败",
+    jsonBody("POST", { mode, duration_ms: Math.round(durationMs) }),
+  );
 }
 
 export function regenerateReplicaPipeline(
@@ -10596,13 +10138,10 @@ export function regenerateReplicaPipeline(
   }>(
     `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/regenerate`,
     "复刻重生成失败",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        quote_token: quote.quote_token,
-        max_credits: quote.max_credits,
-      }),
-    },
+    jsonBody("POST", {
+      quote_token: quote.quote_token,
+      max_credits: quote.max_credits,
+    }),
   );
 }
 
@@ -10620,10 +10159,7 @@ export function resolveOralSubmission(
   return requestApiJson(
     "/api/oral/tasks/resolve-submission",
     "核对口播提交失败",
-    {
-      method: "POST",
-      body: JSON.stringify({ idempotency_key: idempotencyKey }),
-    },
+    jsonBody("POST", { idempotency_key: idempotencyKey }),
   );
 }
 

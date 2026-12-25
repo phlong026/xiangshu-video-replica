@@ -1,5 +1,6 @@
 import { webcrypto } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { measureStudio } from "./test/measureStudio";
 import { sampleFactsShot } from "./test/shotFacts";
 
 const nativeDownload = vi.hoisted(() => ({
@@ -43,6 +44,7 @@ import {
   createScriptVersion,
   createVideoUploadIntent,
   customerVisibleErrorMessage,
+  deleteStudioSavedScript,
   downloadCharacterAsset,
   downloadGenerationResult,
   downloadGenerationTaskResult,
@@ -74,6 +76,7 @@ import {
   getProject,
   getScriptFromAudioTask,
   getSettings,
+  getStudioDraft,
   hideMaterial,
   initiateUploadedReplicaPipeline,
   listCharacterSceneLooksPage,
@@ -114,6 +117,7 @@ import {
   SESSION_EXPIRED_EVENT,
   saveGenerationPrompt,
   saveShotCards,
+  saveStudioDraft,
   selectCharacterReferences,
   setCustomerSessionToken,
   setInternalAccessToken,
@@ -130,6 +134,58 @@ import {
   waitForScriptRewriteTask,
   waitForSourceFrameTask,
 } from "./api";
+
+it("工作台基准：草稿读写、资产改名和删除分别保留版本、编码、正文与当前凭据", async () => {
+  const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+    Response.json({ revision: 8, deleted: true }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const token = crypto.randomUUID();
+  const detach = attachCustomerSessionToken(token);
+  try {
+    await measureStudio(
+      "workspace-api",
+      async () => {
+        await getStudioDraft("copy");
+        await saveStudioDraft("copy", { text: "庭院" }, false, 0);
+        await renameOralVoice("a/b ?", "本人的声音");
+        await deleteStudioSavedScript("a/b ?");
+      },
+      () => ({ requests: fetchMock.mock.calls.length }),
+    );
+    const calls = fetchMock.mock.calls.slice(-4);
+    expect(
+      calls.map(([url, init]) => [
+        new URL(url).pathname,
+        init.method ?? "GET",
+        init.body && JSON.parse(String(init.body)),
+      ]),
+    ).toEqual([
+      ["/api/studio/drafts/copy", "GET", undefined],
+      [
+        "/api/studio/drafts/copy",
+        "PUT",
+        {
+          payload: { text: "庭院" },
+          script_confirmed: false,
+          expected_revision: 0,
+        },
+      ],
+      ["/api/oral/voices/a%2Fb%20%3F", "PATCH", { title: "本人的声音" }],
+      ["/api/studio/saved-scripts/a%2Fb%20%3F", "DELETE", undefined],
+    ]);
+    for (const [, init] of calls) {
+      const headers = new Headers(init.headers);
+      expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
+      expect(headers.get("Content-Type")).toBe(
+        init.body ? "application/json" : null,
+      );
+    }
+  } finally {
+    detach();
+    vi.unstubAllGlobals();
+  }
+});
 
 describe("上传复刻发起契约", () => {
   afterEach(() => {
