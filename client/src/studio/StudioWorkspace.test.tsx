@@ -4885,6 +4885,48 @@ describe("视频生成（C2 独立创作）", () => {
     expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
   });
 
+  it("工作台基准：长草稿视频重试时双击只发一次，相同内容沿用幂等键", async () => {
+    const initial = createState("video");
+    const text = "庭院".repeat(10000);
+    let reads = 0;
+    initial.draft.prompt = "航拍庭院";
+    initial.draft.script = {
+      ...initial.draft.script,
+      get original() {
+        reads++;
+        return text;
+      },
+    };
+    live.loadStudioData.mockResolvedValue(emptyStudioData);
+    api.createIndependentVideoTask.mockRejectedValue(
+      new Error("结果未知，请重试"),
+    );
+    render(<StudioWorkspace currentUser={reviewUser} initialState={initial} />);
+    fireEvent.click(await findEnabledButton("生成视频"));
+    const submit = await findEnabledButton("确认费用并提交");
+    let attempts = 0;
+    await measureStudio(
+      "submit",
+      async () => {
+        attempts++;
+        await act(async () => {
+          submit.click();
+          submit.click();
+        });
+      },
+      () => ({
+        reads,
+        requests: api.createIndependentVideoTask.mock.calls.length,
+      }),
+    );
+    const calls = api.createIndependentVideoTask.mock.calls;
+    expect(calls).toHaveLength(attempts);
+    expect(new Set(calls.map(([input]) => input.idempotency_key)).size).toBe(1);
+    expect(screen.getByText("结果未知，请重试")).toBeVisible();
+    expect(submit).toBeEnabled();
+    api.createIndependentVideoTask.mockReset();
+  });
+
   it("确认弹窗打开后参考图失效也不能绕过最终提交校验", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
