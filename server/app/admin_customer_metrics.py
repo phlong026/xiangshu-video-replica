@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Literal
 
+from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
+
 CustomerAttention = Literal["", "low_balance", "recent_failure", "inactive"]
 
 
@@ -30,58 +32,108 @@ _FACT_BRANCHES = [
     "SELECT gt.id, gb.created_by_user_id AS user_id, '视频生成'::text AS label, "
     f"{utc_text_timestamp('gt.created_at')} AS created_at, "
     "(gt.status='SUCCEEDED' AND gt.archive_status IN ('ARCHIVED','DIRECT')) AS succeeded, "
-    "(gt.status IN ('FAILED','CANCELLED','SUBMISSION_UNCERTAIN') "
+    "gt.status, 'video' AS kind, (gt.status='SUBMISSION_UNCERTAIN' "
     "OR gt.archive_status='ARCHIVE_FAILED' "
-    "OR gt.quality_status IN ('AUDIO_QUALITY_FAILED','VISUAL_QUALITY_FAILED')) AS failed "
+    "OR gt.quality_status IN ('AUDIO_QUALITY_FAILED','VISUAL_QUALITY_FAILED')) AS attention "
     "FROM generation_tasks gt JOIN generation_batches gb ON gb.id=gt.batch_id"
 ]
 for _table, _owner, _label in _TASK_SOURCES:
+    _kind = "'oral'" if _table == "oral_tasks" else "NULL"
     _FACT_BRANCHES.append(
         f"SELECT id, {_owner}, '{_label}', {utc_text_timestamp('created_at')}, "
-        "(status='SUCCEEDED'), "
-        "(status IN ('FAILED','CANCELLED','SUBMISSION_UNCERTAIN','ARCHIVE_FAILED')) "
+        f"(status='SUCCEEDED'), status, {_kind}, "
+        "(status IN ('SUBMISSION_UNCERTAIN','ARCHIVE_FAILED')) "
         f"FROM {_table}"
     )
 for _table, _label in [("oral_avatars", "数字人克隆"), ("oral_voices", "音色克隆")]:
     _FACT_BRANCHES.append(
         f"SELECT id, owner_user_id, '{_label}', {utc_text_timestamp('created_at')}, "
         "(status='READY' AND submission_state IS DISTINCT FROM 'SUBMISSION_UNKNOWN'), "
-        "(status IN ('FAILED','CANCELLED') OR submission_state='SUBMISSION_UNKNOWN') "
+        "status, NULL, (submission_state='SUBMISSION_UNKNOWN') "
         f"FROM {_table}"
     )
 
 
 def _customer_facts_cte(*, single: bool) -> str:
-    # 单客户将过滤条件下推到各表。全量留存先固定活动时间，避免筛选、分月重复解析。
-    mode = "NOT MATERIALIZED " if single else ""
+    # 单客户按原表的归属索引过滤，全量查询只读时间窗口。
+    activity = "SELECT user_id,created_at FROM admin_task_wallet_activity"
+    if single:
+        activity = f"""
+          SELECT user_id,{utc_text_timestamp("created_at")} AS created_at FROM wallet_transactions
+          UNION ALL SELECT user_id, created_at FROM customer_task_facts
+        """
+    barrier = "" if single else "OFFSET 0"
     return f"""
-WITH customer_task_facts AS {mode}({" UNION ALL ".join(_FACT_BRANCHES)}),
-customer_activity_facts AS {mode or "MATERIALIZED "}(
- SELECT user_id, {utc_text_timestamp("created_at")} AS created_at
- FROM wallet_transactions
- UNION ALL SELECT user_id, created_at FROM customer_task_facts
- UNION ALL SELECT user_id, created_at FROM admin_session_activity
+WITH customer_task_facts AS NOT MATERIALIZED (
+ SELECT *, status IN ('FAILED','CANCELLED') OR attention AS failed
+ FROM ({" UNION ALL ".join(_FACT_BRANCHES)}) tasks {barrier}
+),
+customer_activity_facts AS NOT MATERIALIZED (
+ {activity} UNION ALL SELECT user_id, created_at FROM admin_session_activity
 )
 """
 
 
 CUSTOMER_FACTS_CTE = _customer_facts_cte(single=False)
 SINGLE_CUSTOMER_FACTS_CTE = _customer_facts_cte(single=True)
-CUSTOMER_METRICS_JOINS = """
+# 累计仅统计视频与口播，近期指标包含所有任务，并把待处理计入失败。
+_TASK_JOIN = """
  LEFT JOIN (
-   SELECT user_id, COUNT(*) AS total_30d,
-     COUNT(*) FILTER (WHERE succeeded) AS succeeded_30d,
-     COUNT(*) FILTER (WHERE failed) AS failed_30d,
-     COUNT(*) FILTER (WHERE failed AND created_at >= now()-interval '7 days') AS failed_7d
-   FROM customer_task_facts
-   WHERE created_at >= now()-interval '30 days' AND created_at <= now()
+   SELECT user_id,
+     COUNT(kind) AS total,
+     COUNT(kind) FILTER (WHERE succeeded) AS succeeded,
+     COUNT(kind) FILTER (WHERE status IN ('FAILED','CANCELLED')) AS failed,
+     COUNT(kind) FILTER (WHERE attention) AS attention,
+     COUNT(*) FILTER (WHERE (kind='video' AND NOT succeeded AND NOT failed)
+       OR (kind='oral' AND status IN ('QUEUED','SUBMITTING','RUNNING','ARCHIVING'))) AS in_progress,
+     COUNT(*) FILTER (WHERE in_30d) AS total_30d,
+     COUNT(*) FILTER (WHERE in_30d AND succeeded) AS succeeded_30d,
+     COUNT(*) FILTER (WHERE in_30d AND failed) AS failed_30d,
+     COUNT(*) FILTER (WHERE failed AND in_30d AND created_at>=now()-interval '7 days') AS failed_7d
+   FROM (SELECT *, created_at BETWEEN now()-interval '30 days' AND now() AS in_30d
+         FROM customer_task_facts) facts
    GROUP BY user_id
  ) recent ON recent.user_id=u.id
+"""
+_ACTIVITY_JOIN = """
  LEFT JOIN (
    SELECT user_id, MAX(created_at) AS last_at FROM customer_activity_facts
    WHERE created_at <= now() GROUP BY user_id
  ) activity ON activity.user_id=u.id
 """
+_RECHARGE_JOIN = f"""
+ LEFT JOIN (
+   SELECT ro.user_id, SUM(ro.amount_fen) AS total_fen,
+          MAX({utc_text_timestamp("ro.paid_at")}) AS last_at
+   FROM recharge_orders ro WHERE ro.status='PAID' AND {CASH_ORDER_ELIGIBLE}
+   GROUP BY ro.user_id
+ ) recharge ON recharge.user_id=u.id
+"""
+# 消耗只认结算，月首按上海时间；与活动按原始时区取时的口径不同。
+_SPEND_JOIN = """
+    LEFT JOIN (
+        SELECT user_id, SUM(-reserved_delta) AS credits_spent,
+               SUM(-reserved_delta) FILTER (
+                   WHERE created_at::timestamp AT TIME ZONE 'UTC' >=
+                       date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
+                       AT TIME ZONE 'Asia/Shanghai'
+               ) AS month_credits
+        FROM wallet_transactions WHERE type='SETTLE' GROUP BY user_id
+    ) spend ON spend.user_id=u.id
+"""
+CUSTOMER_METRICS_JOINS = _TASK_JOIN + _ACTIVITY_JOIN + _RECHARGE_JOIN
+CUSTOMER_LIST_JOINS = CUSTOMER_METRICS_JOINS + _SPEND_JOIN
+
+
+def export_metric_joins(sort: str, attention: CustomerAttention) -> str:
+    return (
+        (_TASK_JOIN if attention == "recent_failure" else "")
+        + (_ACTIVITY_JOIN if sort == "last_active" or attention == "inactive" else "")
+        + (_RECHARGE_JOIN if sort == "recharge" else "")
+        + (_SPEND_JOIN if sort == "month_consumed" else "")
+    )
+
+
 # 清单、全量卡片与导出共用同一组关注条件。只有余额条件需要传阈值。
 ATTENTION_SQL = {
     "low_balance": "COALESCE(w.available_credits,0)<%s",

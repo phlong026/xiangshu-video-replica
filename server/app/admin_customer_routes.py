@@ -73,14 +73,14 @@ from app.admin_auth_routes import (
     CustomerWriter,
     FundsWriter,
 )
-from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
 from app.admin_customer_metrics import (
     ATTENTION_SQL,
     CUSTOMER_FACTS_CTE,
-    CUSTOMER_METRICS_JOINS,
+    CUSTOMER_LIST_JOINS,
     SINGLE_CUSTOMER_FACTS_CTE,
     CustomerAttention,
     append_annotation_filters,
+    export_metric_joins,
     utc_text_timestamp,
 )
 from app.admin_dates import append_admin_date_filters
@@ -1521,28 +1521,6 @@ _CUSTOMER_STATUS_SQL = (
 )
 
 
-# 累计和当月扣费按同一批结算流水计算，月首以北京时间为准。
-_CUSTOMER_LIST_JOINS = (
-    CUSTOMER_METRICS_JOINS
-    + f"""
-    LEFT JOIN (
-        SELECT user_id, SUM(amount_fen) AS total_fen
-        FROM recharge_orders ro WHERE status='PAID' AND {CASH_ORDER_ELIGIBLE}
-        GROUP BY user_id
-    ) recharge ON recharge.user_id=u.id
-    LEFT JOIN (
-        SELECT user_id, SUM(-reserved_delta) AS credits_spent,
-               SUM(-reserved_delta) FILTER (
-                   WHERE created_at::timestamp AT TIME ZONE 'UTC' >=
-                       date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
-                       AT TIME ZONE 'Asia/Shanghai'
-               ) AS month_credits
-        FROM wallet_transactions WHERE type='SETTLE' GROUP BY user_id
-    ) spend ON spend.user_id=u.id
-"""
-)
-
-
 def _customer_filters(
     *,
     username: str,
@@ -1654,11 +1632,9 @@ def list_customers(
                 "COALESCE(w.available_credits, 0), COALESCE(w.reserved_credits, 0), "
                 "COALESCE(devices.slots_used, 0), "
                 "u.max_devices, "
-                "COALESCE(usage.generation_total, 0) + COALESCE(oral_usage.total, 0), "
-                "COALESCE(usage.generation_succeeded, 0) + COALESCE(oral_usage.succeeded, 0), "
-                "COALESCE(usage.generation_failed, 0) + COALESCE(oral_usage.failed, 0), "
-                "COALESCE(usage.generation_in_progress, 0) + COALESCE(oral_usage.in_progress, 0), "
-                "COALESCE(usage.generation_attention, 0) + COALESCE(oral_usage.attention, 0), "
+                "COALESCE(recent.total,0), COALESCE(recent.succeeded,0), "
+                "COALESCE(recent.failed,0), "
+                "COALESCE(recent.in_progress,0), COALESCE(recent.attention,0), "
                 "COALESCE(spend.credits_spent, 0), "
                 "COALESCE(annotation.tags_json, '[]'::jsonb), "
                 "COALESCE(annotation.note, ''), "
@@ -1676,45 +1652,12 @@ def list_customers(
                 + "LEFT JOIN (SELECT user_id, COUNT(*) AS slots_used FROM customer_devices "
                 "  WHERE status = 'BOUND' GROUP BY user_id) devices "
                 "  ON devices.user_id = u.id "
-                "LEFT JOIN ("
-                "  SELECT gb.created_by_user_id AS user_id, "
-                "    COUNT(*) AS generation_total, "
-                "    COUNT(*) FILTER (WHERE gt.status = 'SUCCEEDED' "
-                "      AND gt.archive_status IN ('ARCHIVED', 'DIRECT')) AS generation_succeeded, "
-                "    COUNT(*) FILTER (WHERE gt.status IN ('FAILED', 'CANCELLED')) "
-                "      AS generation_failed, "
-                "    COUNT(*) FILTER (WHERE gt.status = 'SUBMISSION_UNCERTAIN' "
-                "      OR gt.archive_status = 'ARCHIVE_FAILED' "
-                "      OR gt.quality_status IN ("
-                "        'AUDIO_QUALITY_FAILED', 'VISUAL_QUALITY_FAILED'"
-                "      )) AS generation_attention, "
-                "    COUNT(*) FILTER (WHERE NOT ("
-                "      gt.status = 'SUCCEEDED' AND gt.archive_status IN ('ARCHIVED', 'DIRECT')"
-                "    ) AND gt.status NOT IN ('FAILED', 'CANCELLED', 'SUBMISSION_UNCERTAIN') "
-                "      AND gt.archive_status != 'ARCHIVE_FAILED' "
-                "      AND gt.quality_status NOT IN ("
-                "        'AUDIO_QUALITY_FAILED', 'VISUAL_QUALITY_FAILED'"
-                "      )) "
-                "      AS generation_in_progress "
-                "  FROM generation_batches gb "
-                "  JOIN generation_tasks gt ON gt.batch_id = gb.id "
-                "  GROUP BY gb.created_by_user_id"
-                ") usage ON usage.user_id = u.id "
-                "LEFT JOIN (SELECT owner_user_id AS user_id, COUNT(*) AS total, "
-                " COUNT(*) FILTER (WHERE status = 'SUCCEEDED') AS succeeded, "
-                " COUNT(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED')) AS failed, "
-                " COUNT(*) FILTER (WHERE status IN "
-                " ('QUEUED', 'SUBMITTING', 'RUNNING', 'ARCHIVING')) AS in_progress, "
-                " COUNT(*) FILTER (WHERE status IN "
-                " ('SUBMISSION_UNCERTAIN', 'ARCHIVE_FAILED')) AS attention "
-                " FROM oral_tasks GROUP BY owner_user_id) oral_usage "
-                " ON oral_usage.user_id = u.id "
                 # 客户标注（方案 P2-3）：标签/备注/负责人。空标注不落行，LEFT JOIN
                 # 天然给出零值；负责人是管理员账号，取用户名供列表直接展示。
                 "LEFT JOIN customer_annotations annotation "
                 "  ON annotation.user_id = u.id "
                 "LEFT JOIN users owner ON owner.id = annotation.owner_user_id "
-                + _CUSTOMER_LIST_JOINS
+                + CUSTOMER_LIST_JOINS
                 # 当前权益：生效中的专项折扣；费率原值返回，折文案在 Python 侧
                 # 换算（0.85 → 8.5 折），SQL 里拼字符串会把进制搞混。
                 + "LEFT JOIN ("
@@ -1834,7 +1777,7 @@ def customer_overview(user_id: str, actor: AdminReader) -> dict[str, object]:
             (user_id,),
         ).fetchall()
         events = conn.execute(
-            CUSTOMER_FACTS_CTE
+            SINGLE_CUSTOMER_FACTS_CTE
             + f"""
             SELECT kind, id, at, label, credits FROM (
               SELECT 'recharge'::text AS kind, ro.id,
@@ -1960,7 +1903,7 @@ def export_customers_csv(
                 "COALESCE(ac.masked_code, '账号注册'), aca.activated_at, "
                 f"{_CUSTOMER_STATUS_SQL} "
                 + CUSTOMER_ACCOUNT_FROM
-                + _CUSTOMER_LIST_JOINS
+                + export_metric_joins(sort, attention)
                 + f"{where} ORDER BY {order_sql} LIMIT %s",
                 (*params, max(1, min(limit, 5000))),
             ).fetchall()

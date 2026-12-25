@@ -19,7 +19,6 @@ import psycopg
 from fastapi import APIRouter
 
 from app.admin_auth_routes import AdminReader
-from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
 from app.admin_customer_metrics import (
     CUSTOMER_FACTS_CTE,
     CUSTOMER_METRICS_JOINS,
@@ -102,13 +101,6 @@ def list_customer_lifecycle(
                          {_HEALTH_SQL} AS health_score
                   FROM users u
                   LEFT JOIN wallets w ON w.user_id = u.id
-                  LEFT JOIN (
-                    SELECT ro.user_id, SUM(ro.amount_fen) AS total_fen,
-                           MAX({utc_text_timestamp("ro.paid_at")}) AS last_at
-                    FROM recharge_orders ro
-                    WHERE ro.status = 'PAID' AND {CASH_ORDER_ELIGIBLE}
-                    GROUP BY ro.user_id
-                  ) recharge ON recharge.user_id = u.id
                   {CUSTOMER_METRICS_JOINS}
                   WHERE u.role = 'customer' AND u.is_active = 1
                 ), distribution AS (
