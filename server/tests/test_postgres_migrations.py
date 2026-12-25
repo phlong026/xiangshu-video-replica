@@ -66,7 +66,113 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
+HEAD_REVISION = "20261225T1100_admin_activity_grants"
+
+
+def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """历史回填、同事务增量、并发乱序、回滚重建都应与原账本相符。"""
+    from alembic import command
+
+    monkeypatch.delenv("VIDEO_REPLICA_DATABASE_URL", raising=False)
+    previous = "20261224T1000_replica_pipeline_diagnostic_refs"
+    dsn = _rehearsal_dsn()
+    _drop_database("t06_migrate_test")
+    with psycopg.connect(_admin_dsn(), autocommit=True) as conn:
+        conn.execute('CREATE DATABASE "t06_migrate_test"')
+    config = _alembic_config(dsn.replace("postgresql://", "postgresql+psycopg://"))
+    event_sql = """
+        INSERT INTO customer_session_events(id,event,user_id,device_id,session_id,
+            session_epoch,created_at) VALUES (%s,%s,'u','d','s',1,%s)
+    """
+    days = "SELECT first_at, last_at FROM admin_session_days WHERE user_id='u' ORDER BY first_at"
+    grants = """
+        SELECT operation_id, wallet_owner_id, actor_user_id, platform, video_id, service
+        FROM admin_video_authorizations ORDER BY operation_id
+    """
+    try:
+        command.upgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            conn.execute("""
+                INSERT INTO users(id,username,display_name,role) VALUES
+                    ('u','u','客户','customer'), ('a:douyin:b','owner','母账号','customer');
+                INSERT INTO customer_devices(id,user_id,slot_no,display_name,platform,
+                    fingerprint_hmac,fingerprint_key_version,token_digest,token_key_version,status)
+                VALUES ('d','u',1,'d','windows','d',1,'d',1,'BOUND');
+                INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                    pricing_snapshot_json,unit,budget_units,state,completed_at)
+                VALUES ('paid','u','viral_copy','viral',
+                        'viral-copy:a:douyin:b:wechat_channels:c:douyin:d','{}','call',1,
+                        'SUCCEEDED',now()),
+                       ('free','u','viral_detail','viral','viral-detail:u:douyin:x:y',
+                        '{}','call',1,'SUCCEEDED',now()),
+                       ('bad','u','viral_copy','viral','viral-detail:u:douyin:x:y',
+                        '{}','call',1,'SUCCEEDED',now());
+                INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                    billing_operation_id,billing_round,idempotency_key,auth_source)
+                VALUES ('tx','a:douyin:b','SETTLE',0,-3,'paid',1,'tx','internal')
+            """)
+            conn.execute(event_sql, ("first", "LOGIN", "2025-01-31T15:00:00Z"))
+            conn.execute(event_sql, ("skip", "LOGOUT", "2025-02-02T01:00:00Z"))
+        command.upgrade(config, "head")
+        with psycopg.connect(dsn) as conn:
+            assert len(conn.execute(days).fetchall()) == 1
+            expected = [
+                ("free", "u", "u", "douyin", "x:y", "viral_detail"),
+                ("paid", "a:douyin:b", "u", "wechat_channels", "c:douyin:d", "viral_copy"),
+            ]
+            assert conn.execute(grants).fetchall() == expected
+            conn.execute(event_sql, ("abort", "HEARTBEAT", "2025-02-01T00:01:00Z"))
+            assert len(conn.execute(days).fetchall()) == 2
+            conn.rollback()
+            assert len(conn.execute(days).fetchall()) == 1
+            # 结算可以早于终态。结算主体修正、删除与回滚后都以当前账本为准。
+            conn.execute("""
+                INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                    pricing_snapshot_json,unit,budget_units)
+                VALUES ('next','u','viral_detail','viral','viral-detail:u:douyin:id:2',
+                        '{}','call',1);
+                INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                    billing_operation_id,billing_round,idempotency_key,auth_source)
+                VALUES ('tx2','u','SETTLE',0,-3,'next',1,'tx2','internal')
+            """)
+            assert conn.execute(grants).fetchall() == expected
+            conn.execute(
+                "UPDATE billing_operations SET state='SUCCEEDED',completed_at=now() WHERE id='next'"
+            )
+            extra = ("next", "u", "u", "douyin", "id:2", "viral_detail")
+            assert conn.execute(grants).fetchall() == sorted([*expected, extra])
+            conn.execute("UPDATE wallet_transactions SET user_id='a:douyin:b' WHERE id='tx2'")
+            assert conn.execute(grants).fetchall() == expected
+            conn.execute("DELETE FROM wallet_transactions WHERE id='tx2'")
+            assert conn.execute(grants).fetchall() == sorted([*expected, extra])
+            conn.rollback()
+            assert conn.execute(grants).fetchall() == expected
+
+        def beat(hour: int) -> None:
+            with psycopg.connect(dsn, connect_timeout=5) as raw:
+                raw.execute("SET LOCAL lock_timeout='5s'")
+                raw.execute(event_sql, (f"h{hour}", "HEARTBEAT", f"2025-01-31T{hour}:00:00Z"))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(beat, (19, 13, 17, 11)))
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET TIME ZONE 'UTC'")
+            [(first, last)] = conn.execute(days).fetchall()
+            assert (first.hour, last.hour) == (11, 19)
+        command.downgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute(
+                "SELECT to_regclass('admin_session_days'), "
+                "to_regclass('admin_video_authorizations'), "
+                "(SELECT count(*) FROM customer_session_events), "
+                "(SELECT count(*) FROM billing_operations)"
+            ).fetchone() == (None, None, 6, 3)
+        command.upgrade(config, "head")
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute(days).fetchall() == [(first, last)]
+            assert conn.execute(grants).fetchall() == expected
+    finally:
+        _drop_database("t06_migrate_test")
 
 
 def test_training_material_cos_locator_migration_and_lossless_downgrade(

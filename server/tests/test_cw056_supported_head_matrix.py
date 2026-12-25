@@ -130,7 +130,8 @@ REPO_ROOT = SERVER_DIR.parent
 # 20261224T1000_replica_pipeline_diagnostic_refs（编排任务短编号）：给
 # replica_pipeline_tasks 挂 capture_task_diagnostic_ref INSERT 触发器，triggers +1
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
-HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
+# 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
+HEAD_REVISION = "20261225T1100_admin_activity_grants"
 
 
 @pytest.mark.pg
@@ -484,16 +485,16 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "check_constraints": 422,
-    "columns": 1682,
-    "foreign_keys": 234,
+    "columns": 1707,
+    "foreign_keys": 236,
     "identity_columns": 0,
     "jsonb_columns": 18,
-    "partial_indexes": 54,
-    "primary_keys": 147,
+    "partial_indexes": 55,
+    "primary_keys": 149,
     "sequences": 8,
-    "tables": 147,
-    "timestamptz_columns": 144,
-    "triggers": 64,
+    "tables": 149,
+    "timestamptz_columns": 148,
+    "triggers": 67,
     "unique_constraints": 47,
 }
 
@@ -531,7 +532,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "admin_password_credentials",
     "admin_refund_allocations",
     "admin_role_templates",
+    "admin_session_days",
     "admin_sessions",
+    "admin_video_settlements",
     "admin_write_idempotency",
     "alembic_version",
     "alert_deliveries",
@@ -780,7 +783,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # training_material_folders 新表 + training_materials 外链/文件夹字段。
 # 2026-12-24: Recomputed on PostgreSQL 16 after replica_pipeline_diagnostic_refs——
 # replica_pipeline_tasks 增任务诊断短编号触发器（triggers 63→64）。
-HEAD_SCHEMA_DIGEST = "b577a1d471556cb299d3610b423074d6943556ffa72ecef5223ca64a44ed2484"
+HEAD_SCHEMA_DIGEST = "5bbf1225466607016d88c218c58d01ec57c6aa61bdec211f78ca08b9d23ca74e"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
