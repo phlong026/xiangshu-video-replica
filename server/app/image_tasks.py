@@ -38,6 +38,7 @@ from app.first_frames import (
     FirstFrameQualityInspector,
     FirstFrameQualityInspectorFailed,
     FirstFrameQualityResult,
+    FirstFrameQualityUnavailable,
     GeneratedImage,
     ImageInput,
     ImageProvider,
@@ -96,6 +97,19 @@ IMAGE_TASK_RATE_LIMIT_BACKOFF_CAP_SECONDS = 45.0
 # 遇到 429 和结果不可用的任务可能等不到这次重试——宁可不重试，也不多花一次。
 IMAGE_TASK_UNUSABLE_RESULT_MAX_ATTEMPTS = 2
 IMAGE_TASK_RESULT_UNUSABLE = "IMAGE_TASK_RESULT_UNUSABLE"
+# 出图已归档、只差质检结论时的自动重试。质检是一次视觉模型调用，生产上会超时、
+# 会撞网关 5xx/401，故障通常持续数十秒到数分钟。旧策略「立即重排一次、再失败判
+# 待核对」两次之间没有间隔，必然撞同一个故障窗口——2026-12-21 至 12-24 流水线上
+# 停进人工核对台的首帧任务全部源于此，而图其实早已生成。重试只重发质检请求：
+# 不重新出图、不产生第二笔出图费用；间隔期任务回队列且未到期不领取，不占 worker。
+# 重试额度记在检查点里而不是数 attempt：attempt 是「可能付费的提交」的计数。
+IMAGE_TASK_QUALITY_MAX_RETRIES = 5
+# 一条任务靠质检重试最多能走到第几次 attempt（首次出图 + 全部质检重试）。
+IMAGE_TASK_QUALITY_MAX_ATTEMPTS = IMAGE_TASK_QUALITY_MAX_RETRIES + 1
+IMAGE_TASK_QUALITY_RETRY_BACKOFF_BASE_SECONDS = 15.0
+IMAGE_TASK_QUALITY_RETRY_BACKOFF_CAP_SECONDS = 120.0
+IMAGE_TASK_QUALITY_RETRY = "FIRST_FRAME_QUALITY_RETRY"
+IMAGE_TASK_QUALITY_UNAVAILABLE = "FIRST_FRAME_QUALITY_UNAVAILABLE"
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +138,20 @@ def rate_limit_backoff_seconds(cause: BaseException, *, attempt: int) -> float:
         return 0.0
     window = IMAGE_TASK_RATE_LIMIT_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt - 1))
     return random.uniform(0.0, min(IMAGE_TASK_RATE_LIMIT_BACKOFF_CAP_SECONDS, window))
+
+
+def quality_retry_backoff_seconds(*, retry: int) -> float:
+    """质检重试的退避秒数：半固定 + 半抖动的指数退避并封顶。
+
+    固定的一半保证相邻两次质检至少隔开一个台阶——贴着上一次失败立刻重试，
+    在同一个故障窗口里只会再失败一次；抖动的一半打散同时失败的任务，免得
+    网关刚恢复就被同一批重试打满。
+    """
+    window: float = min(
+        IMAGE_TASK_QUALITY_RETRY_BACKOFF_CAP_SECONDS,
+        IMAGE_TASK_QUALITY_RETRY_BACKOFF_BASE_SECONDS * (2 ** max(0, retry - 1)),
+    )
+    return window / 2 + random.uniform(0.0, window / 2)
 
 
 @dataclass(frozen=True)
@@ -219,6 +247,53 @@ def _parse_first_frame_checkpoint(raw: object) -> list[dict[str, object]] | None
     if not all(isinstance(candidate, dict) for candidate in candidates):
         return None
     return cast(list[dict[str, object]], candidates)
+
+
+def _carried_first_frame_checkpoint(raw: object) -> str | None:
+    """新任务沿用旧任务已归档候选图时的初始 result_json；没有可沿用的返回 None。"""
+    if (
+        not _has_recoverable_first_frame_checkpoint(raw)
+        or _parse_first_frame_checkpoint(raw) is None
+    ):
+        return None
+    payload = json.loads(str(raw))
+    # A new customer operation may reuse archived images, never another
+    # operation's in-flight supplier receipt or cost record.
+    payload.pop("provider_submission", None)
+    # 质检重试额度按任务计：沿用旧图的新任务重新拥有完整的重试预算。
+    if isinstance(payload.get("checkpoint"), dict):
+        payload["checkpoint"].pop("qualityRetries", None)
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+
+def _first_frame_quality_retries(raw: object) -> int:
+    """检查点里已用掉的质检重试次数；缺失或损坏一律按 0（宁可不重试）。"""
+    try:
+        payload = json.loads(str(raw))
+    except json.JSONDecodeError:
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    checkpoint = payload.get("checkpoint")
+    if not isinstance(checkpoint, dict):
+        return 0
+    retries = checkpoint.get("qualityRetries")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        return 0
+    return retries
+
+
+def _with_first_frame_quality_retry(raw: object, retries: int) -> str | None:
+    """把质检重试次数写回检查点；载荷不是预期结构时返回 None。"""
+    try:
+        payload = json.loads(str(raw))
+    except json.JSONDecodeError:
+        return None
+    checkpoint = payload.get("checkpoint") if isinstance(payload, dict) else None
+    if not isinstance(checkpoint, dict):
+        return None
+    checkpoint["qualityRetries"] = retries
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
 def _parse_first_frame_submission(raw: object) -> dict[str, object] | None:
@@ -498,17 +573,8 @@ def enqueue_first_frame_task(
         from app.usage_billing import finish_source
 
         finish_source(conn, str(previous["id"]), units=0, succeeded=False)
-    if (
-        previous is not None
-        and not checkpoint_blocked
-        and _has_recoverable_first_frame_checkpoint(previous["result_json"])
-        and _parse_first_frame_checkpoint(previous["result_json"]) is not None
-    ):
-        checkpoint_payload = json.loads(str(previous["result_json"]))
-        # A new customer operation may reuse archived images, never another
-        # operation's in-flight supplier receipt or cost record.
-        checkpoint_payload.pop("provider_submission", None)
-        checkpoint_json = json.dumps(checkpoint_payload, ensure_ascii=False, sort_keys=True)
+    if previous is not None and not checkpoint_blocked:
+        checkpoint_json = _carried_first_frame_checkpoint(previous["result_json"])
     task_id = str(uuid4())
     conn.execute(
         """
@@ -783,9 +849,16 @@ def _acquire_image_task(
     ).fetchall()
     uncertain_ids = []
     for task in expired:
+        # 质检重试途中的任务（检查点带重试计数）图已归档，租约过期只是 worker
+        # 中断：在质检预算内照常续查。「attempt>=3 即待核对」防的是反复崩溃下
+        # 重复付费提交，而质检重试不会重新出图，不受这条约束。
+        in_quality_retry = table == "first_frame_tasks" and (
+            _first_frame_quality_retries(task["result_json"]) > 0
+        )
+        attempt_limit = IMAGE_TASK_QUALITY_MAX_ATTEMPTS if in_quality_retry else 3
         if (
             table != "first_frame_tasks"
-            or int(task["attempt"]) >= 3
+            or int(task["attempt"]) >= attempt_limit
             or not _has_recoverable_first_frame_checkpoint(task["result_json"])
         ):
             uncertain_ids.append(str(task["id"]))
@@ -844,6 +917,8 @@ def _acquire_image_task(
               -- 热循环烧 attempt（首帧 checkpoint/429 重试预算按 attempt 判定）；
               -- 开关恢复由 resume_from_suspension 清标记重新开放。
               AND (error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
+              -- 质检重试的退避：locked_until 在这里是「最早可领取时间」，到期前不领。
+              AND (locked_until IS NULL OR locked_until::timestamptz <= now())
             ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
         )
         UPDATE {table} AS task
@@ -1214,12 +1289,16 @@ def save_first_frame_task_checkpoint(
                 execution = current_payload.get("execution")
         except json.JSONDecodeError:
             execution = None
-    payload: dict[str, object] = {
-        "checkpoint": {
-            "schema_version": 1,
-            "candidates": [_checkpoint_candidate_payload(candidate) for candidate in candidates],
-        }
+    checkpoint: dict[str, object] = {
+        "schema_version": 1,
+        "candidates": [_checkpoint_candidate_payload(candidate) for candidate in candidates],
     }
+    quality_retries = _first_frame_quality_retries(current["result_json"])
+    if quality_retries > 0:
+        # 质检重试额度随检查点走：重建载荷不能把已用掉的重试次数清零，否则
+        # 「失败→续查→再落检查点」会绕过重试上限。
+        checkpoint["qualityRetries"] = quality_retries
+    payload: dict[str, object] = {"checkpoint": checkpoint}
     if isinstance(execution, dict):
         payload["execution"] = execution
     if submission is not None:
@@ -1761,6 +1840,61 @@ def image_provider_failure_is_definitive(cause: Exception) -> bool:
     )
 
 
+def _requeue_first_frame_quality_retry(
+    conn: BusinessConnection,
+    *,
+    lease: ImageTaskLease,
+    result_json: object,
+) -> bool:
+    """质检没做成：图已归档的任务退回队列，到期再领；重试额度用尽返回 False。
+
+    这条路径不碰出图回执与预占——图还在、账单还开着，下次领取从检查点续查
+    并只重发质检请求。
+    """
+    retries = _first_frame_quality_retries(result_json)
+    if retries >= IMAGE_TASK_QUALITY_MAX_RETRIES:
+        return False
+    encoded = _with_first_frame_quality_retry(result_json, retries + 1)
+    if encoded is None:
+        return False
+    backoff = quality_retry_backoff_seconds(retry=retries + 1)
+    updated = conn.execute(
+        """
+        UPDATE first_frame_tasks
+        SET status = 'PENDING', error_code = %s,
+            error_message_redacted = '生成图片已保存，质检服务暂时繁忙，正在自动重试。',
+            retryable = 1, locked_by = NULL,
+            locked_until = now() + (%s * interval '1 second'),
+            completed_at = NULL, result_json = %s, updated_at = %s
+        WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
+        """,
+        (
+            IMAGE_TASK_QUALITY_RETRY,
+            backoff,
+            encoded,
+            _now_text(),
+            lease.id,
+            lease.worker_id,
+            lease.attempt,
+        ),
+    )
+    if updated.rowcount != 1:
+        # 租约在长调用期间被到期回收，状态已易手：不得再重排队。
+        conn.rollback()
+        raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
+    conn.commit()
+    logger.warning(
+        "requeued first-frame task for quality retry",
+        extra={
+            "task_id": lease.id,
+            "attempt": lease.attempt,
+            "quality_retry": retries + 1,
+            "backoff_seconds": round(backoff, 1),
+        },
+    )
+    return True
+
+
 def fail_image_task(
     conn: BusinessConnection,
     *,
@@ -1829,6 +1963,20 @@ def fail_image_task(
         and current is not None
         and _has_recoverable_first_frame_checkpoint(current["result_json"])
     )
+    if resumable_checkpoint and isinstance(cause, FirstFrameQualityUnavailable):
+        # 质检请求没做成，而图已经归档：出图结果没有「未知」可言，不该进核对台。
+        # 退避重试只重发质检请求；额度用尽就明确失败并释放预占——流水线会按
+        # 既有预算沿用这张图再试，或给出「质检服务不可用」的明确结论。
+        if _requeue_first_frame_quality_retry(
+            conn,
+            lease=lease,
+            result_json=current["result_json"] if current is not None else None,
+        ):
+            return
+        known_failure = True
+        code = IMAGE_TASK_QUALITY_UNAVAILABLE
+        message = "首帧已生成，但质检服务持续不可用，本次未扣除积分，请稍后重新生成。"
+        retryable = True
     if resumable_checkpoint and not known_failure and lease.attempt < 2:
         conn.execute(
             """

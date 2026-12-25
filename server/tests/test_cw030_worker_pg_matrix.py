@@ -5332,3 +5332,442 @@ def test_resume_scan_limit_skips_locked_rows_and_accounts_time_once(pg_state: st
     assert len(totals) == 3
     assert all(row["suspended_at"] is None for row in totals)
     assert all(620 <= row["suspended_seconds_total"] < 625 for row in totals)
+
+
+# ---------------------------------------------------------------------------
+# 首帧质检重试 — 图已归档、只差质检结论
+# （2026-12-21 至 12-24 流水线上全部 3 条「首帧待核对」的共同根因：质检调用
+# 超时 / 网关 401 / 503，旧逻辑立即重排一次后即判待核对，而图早已生成）
+# ---------------------------------------------------------------------------
+
+
+def _archived_first_frame_result(dsn: str, task_id: str) -> None:
+    """出图成功并归档、尚无质检结论的任务形态：上游回执 + 候选检查点。"""
+    row = _rows(dsn, "SELECT result_json FROM first_frame_tasks WHERE id = %s", (task_id,))[0]
+    payload = json.loads(row["result_json"])
+    checkpoint = json.loads(_FIRST_FRAME_CHECKPOINT_JSON)["checkpoint"]
+    checkpoint["candidates"][0]["quality"] = None
+    payload["execution"] = {"provider": "apilio", "model": "gpt-image-2"}
+    payload["checkpoint"] = checkpoint
+    _exec(
+        dsn,
+        "UPDATE first_frame_tasks SET result_json = %s WHERE id = %s",
+        (json.dumps(payload), task_id),
+    )
+
+
+def test_quality_unavailable_retries_with_backoff_then_fails_clearly(pg_state: str) -> None:
+    """质检没做成：图已归档的任务退避重试，额度用尽落明确失败并释放预占——
+    全程不进「待核对」，也不重新出图。"""
+    from app.first_frames import FirstFrameQualityUnavailable
+    from app.image_tasks import (
+        IMAGE_TASK_QUALITY_MAX_RETRIES,
+        IMAGE_TASK_QUALITY_RETRY_BACKOFF_BASE_SECONDS,
+        IMAGE_TASK_QUALITY_RETRY_BACKOFF_CAP_SECONDS,
+        _first_frame_quality_retries,
+    )
+
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-quality")
+    lease = _claim_first_frame_with_receipt(pg_state, "ff-quality")
+    reserved = _reserve_first_frame_credits(pg_state, "ff-quality")
+    _archived_first_frame_result(pg_state, "ff-quality")
+    cause = FirstFrameQualityUnavailable("first-frame quality request failed")
+
+    for attempt in range(1, IMAGE_TASK_QUALITY_MAX_RETRIES + 2):
+        if attempt > 1:
+            # 退避到期后重新领取：沿用同一张图，不是重新提交。
+            with pg_transaction() as raw:
+                lease = acquire_first_frame_task(
+                    BusinessConnection.postgres(raw), worker_id="worker-a"
+                )
+            assert lease is not None and lease.attempt == attempt
+            assert lease.fresh_submission is False
+        with pg_transaction() as raw:
+            fail_image_task(
+                BusinessConnection.postgres(raw),
+                table="first_frame_tasks",
+                lease=lease,
+                cause=cause,
+                submission_started=True,
+            )
+        row = _rows(pg_state, "SELECT * FROM first_frame_tasks WHERE id = 'ff-quality'")[0]
+        assert "provider_submission" in json.loads(row["result_json"]), "回执留档不清"
+        if attempt > IMAGE_TASK_QUALITY_MAX_RETRIES:
+            break
+        assert row["status"] == "PENDING"
+        assert row["error_code"] == "FIRST_FRAME_QUALITY_RETRY"
+        assert row["locked_by"] is None
+        assert row["completed_at"] is None
+        assert _first_frame_quality_retries(row["result_json"]) == attempt
+        # 退避未到期：不领取。间隔期不占 worker，也不贴着上一次失败立刻重试。
+        with pg_transaction() as raw:
+            assert (
+                acquire_first_frame_task(BusinessConnection.postgres(raw), worker_id="worker-b")
+                is None
+            )
+        window = min(
+            IMAGE_TASK_QUALITY_RETRY_BACKOFF_CAP_SECONDS,
+            IMAGE_TASK_QUALITY_RETRY_BACKOFF_BASE_SECONDS * 2 ** (attempt - 1),
+        )
+        wait_ms = float(
+            _one(
+                pg_state,
+                "SELECT extract(epoch FROM locked_until::timestamptz - now()) * 1000"
+                " FROM first_frame_tasks WHERE id = 'ff-quality'",
+            )
+        )
+        assert 1000 * window / 2 - 1500 < wait_ms <= 1000 * window
+        # 重试期间预占原样保留：图还会交付，没有释放或结算流水。
+        assert (
+            int(_one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'"))
+            == reserved
+        )
+        assert (
+            _one(
+                pg_state,
+                "SELECT COUNT(*) FROM wallet_transactions WHERE type IN ('RELEASE','SETTLE')",
+            )
+            == 0
+        )
+        _exec(
+            pg_state,
+            "UPDATE first_frame_tasks SET locked_until = now() - interval '1 second'"
+            " WHERE id = 'ff-quality'",
+        )
+
+    # 额度用尽：明确失败，该张预占释放，客户不为没拿到质检结论的图付费。
+    assert row["status"] == "FAILED"
+    assert row["error_code"] == "FIRST_FRAME_QUALITY_UNAVAILABLE"
+    assert int(row["retryable"]) == 1
+    assert int(_one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'")) == (
+        reserved - 7
+    )
+
+
+@pytest.mark.parametrize(
+    ("attempt", "quality_retries", "resumes"),
+    [(4, 3, True), (5, 4, True), (6, 5, False), (3, 0, False)],
+    ids=["retry-in-progress", "last-budget-attempt", "budget-spent", "not-a-quality-retry"],
+)
+def test_first_frame_expired_during_quality_retry_follows_quality_budget(
+    pg_state: str, attempt: int, quality_retries: int, resumes: bool
+) -> None:
+    """质检重试途中 worker 中断：图已归档，在质检预算内照常续查；预算用尽、
+    或本就不是质检重试的任务，保持「attempt>=3 即待核对」的崩溃保护。"""
+    from app.image_tasks import _first_frame_quality_retries
+
+    payload = json.loads(_FIRST_FRAME_CHECKPOINT_JSON)
+    if quality_retries:
+        payload["checkpoint"]["qualityRetries"] = quality_retries
+    _seed_base(pg_state)
+    _seed_image_task(
+        pg_state,
+        table="first_frame_tasks",
+        task_id="ff-1",
+        status="RUNNING",
+        attempt=attempt,
+        result_json=json.dumps(payload),
+    )
+    _expire_running_lease(pg_state, "first_frame_tasks", "ff-1")
+
+    with pg_transaction() as raw:
+        lease = acquire_first_frame_task(BusinessConnection.postgres(raw), worker_id="worker-a")
+
+    row = _rows(
+        pg_state,
+        "SELECT status, attempt, error_code, result_json FROM first_frame_tasks WHERE id = 'ff-1'",
+    )[0]
+    if resumes:
+        assert lease is not None and lease.attempt == attempt + 1
+        assert row["status"] == "RUNNING"
+        assert _first_frame_quality_retries(row["result_json"]) == quality_retries
+    else:
+        assert lease is None
+        assert row["status"] == "SUBMISSION_UNCERTAIN"
+        assert row["error_code"] == "IMAGE_TASK_LEASE_EXPIRED"
+
+
+def test_non_quality_failure_after_archived_image_stays_conservative(pg_state: str) -> None:
+    """质检之外的失败（出图回执的传输层超时等）结果确实未知：保持旧口径——
+    重排那一次已用完就落待核对，交给回执核对。"""
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-trx-ckpt", attempt=1)
+    lease = _claim_first_frame_with_receipt(pg_state, "ff-trx-ckpt")
+    _archived_first_frame_result(pg_state, "ff-trx-ckpt")
+    with pg_transaction() as raw:
+        fail_image_task(
+            BusinessConnection.postgres(raw),
+            table="first_frame_tasks",
+            lease=lease,
+            cause=RetryableImageProviderFailed("Apilio image request failed"),
+            submission_started=True,
+        )
+    row = _rows(
+        pg_state,
+        "SELECT status, error_code FROM first_frame_tasks WHERE id = 'ff-trx-ckpt'",
+    )[0]
+    assert row["status"] == "SUBMISSION_UNCERTAIN"
+    assert row["error_code"] == "IMAGE_TASK_SUBMISSION_UNCERTAIN"
+
+
+def test_checkpoint_save_keeps_quality_retry_count(pg_state: str) -> None:
+    """重建检查点载荷不能把已用掉的重试次数清零，否则重试上限形同虚设。"""
+    from app.first_frames import GeneratedImage
+    from app.image_tasks import _first_frame_quality_retries, save_first_frame_task_checkpoint
+
+    payload = json.loads(_FIRST_FRAME_CHECKPOINT_JSON)
+    payload["checkpoint"]["qualityRetries"] = 2
+    _seed_base(pg_state)
+    _seed_image_task(
+        pg_state, table="first_frame_tasks", task_id="ff-1", result_json=json.dumps(payload)
+    )
+    with pg_transaction() as raw:
+        lease = acquire_first_frame_task(BusinessConnection.postgres(raw), worker_id="worker-a")
+    assert lease is not None
+    candidate = GeneratedImage(
+        content=b"paid-image",
+        content_type="image/png",
+        quality_attempt=1,
+        stored_candidate={
+            "asset_id": "asset-1",
+            "storage_key": "projects/proj-1/first-frames/asset-1.png",
+            "storage_uri": "fake://generation-results/candidate-0.png",
+            "sha256": _SHA_A,
+            "size_bytes": 11,
+            "content_type": "image/png",
+        },
+    )
+    with pg_transaction() as raw:
+        save_first_frame_task_checkpoint(
+            BusinessConnection.postgres(raw), lease=lease, candidates=[candidate]
+        )
+
+    saved = json.loads(
+        _one(pg_state, "SELECT result_json FROM first_frame_tasks WHERE id = 'ff-1'")
+    )
+    assert saved["checkpoint"]["qualityRetries"] == 2
+    assert _first_frame_quality_retries(json.dumps(saved)) == 2
+    assert saved["checkpoint"]["candidates"][0]["asset_id"] == "asset-1"
+    assert saved["execution"] == {"provider": "fake-image", "model": "fake-image-model"}
+
+
+def test_carried_checkpoint_resets_quality_retry_budget_and_drops_receipt() -> None:
+    """新任务沿用旧图的归档候选时：不带走在途回执，也重新拥有完整的质检重试预算。"""
+    from app.image_tasks import IMAGE_TASK_QUALITY_MAX_RETRIES, _carried_first_frame_checkpoint
+
+    used = json.loads(_FIRST_FRAME_CHECKPOINT_JSON)
+    used["checkpoint"]["qualityRetries"] = IMAGE_TASK_QUALITY_MAX_RETRIES
+    used["provider_submission"] = {"task_id": "vendor-1"}
+
+    carried = json.loads(_carried_first_frame_checkpoint(json.dumps(used)))
+
+    assert "provider_submission" not in carried
+    assert "qualityRetries" not in carried["checkpoint"]
+    assert carried["checkpoint"]["candidates"] == used["checkpoint"]["candidates"]
+    # 没有候选图、或记录已损坏：无从沿用。
+    assert _carried_first_frame_checkpoint(json.dumps({"execution": used["execution"]})) is None
+    assert _carried_first_frame_checkpoint("not json") is None
+
+
+def test_worker_outlives_quality_gateway_outage_without_manual_reconcile(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """复现 2026-12-24 生产：出图成功后质检连续两次被网关拒绝。
+
+    旧逻辑第二次失败即落待核对、只能等管理员核对；现在质检失败退避重试，
+    网关恢复后沿用同一张归档图通过质检并交付——全程只出图一次、不进核对台。"""
+    from types import SimpleNamespace
+
+    from app import image_tasks
+    from app.first_frames import (
+        FakeFirstFrameQualityInspector,
+        FirstFrameQualityUnavailable,
+        GeneratedImage,
+        ImageInput,
+        StoredFirstFrameCandidates,
+    )
+    from app.image_tasks import (
+        _first_frame_quality_retries,
+        enqueue_first_frame_task,
+        load_image_task_actor,
+    )
+
+    class OutageInspector(FakeFirstFrameQualityInspector):
+        unavailable_left = 2
+        calls = 0
+
+        def inspect_candidate(self, **kwargs):
+            type(self).calls += 1
+            if type(self).unavailable_left > 0:
+                type(self).unavailable_left -= 1
+                raise FirstFrameQualityUnavailable("first-frame quality request failed")
+            return super().inspect_candidate(**kwargs)
+
+    class Provider:
+        provider_name = "fake-image"
+        paid_calls = 0
+
+        def edit(self, **kwargs):
+            type(self).paid_calls += 1
+            return [GeneratedImage(content=b"paid-image", content_type="image/png")]
+
+    def complete_first_frame_task(conn, *, prepared, work, stored):
+        conn.execute(
+            "UPDATE first_frame_tasks SET status = 'SUCCEEDED', locked_by = NULL,"
+            " locked_until = NULL, completed_at = now(), updated_at = now() WHERE id = %s",
+            (prepared.lease.id,),
+        )
+        conn.commit()
+
+    provider = Provider()
+    _seed_base(pg_state)
+    _exec(pg_state, "UPDATE runtime_settings SET replica_pipeline_enabled = true")
+    plan = SimpleNamespace(
+        model="gpt-image-2",
+        quantity=1,
+        source_frame_selection_version_id="source-selection",
+        source_frame_asset_id="source-asset",
+        character_inputs=SimpleNamespace(reference_asset_ids=["scene"]),
+        project_appearance=SimpleNamespace(
+            fingerprint=_SHA_A,
+            source_analysis_version_id="analysis",
+            appearance_source="SCENE_LOOK",
+        ),
+    )
+    monkeypatch.setattr(image_tasks, "prepare_first_frame_generation", lambda *a, **k: plan)
+    frozen_pricing = {
+        "service": "first_frame",
+        "version": 1,
+        "unit": "image",
+        "units": "1",
+        "enabled": True,
+        "unit_credits": "4",
+        "unit_rounding": "ceil",
+        "credits": 4,
+        "discount_basis_points": 10_000,
+        "discount_rate": None,
+        "discount_source": None,
+        "consumption_rounding": "ceil",
+        "points_per_yuan": 100,
+        "free_reason": None,
+        "quote_wallet_owner_id": "u1",
+        "quote_actor_user_id": "u1",
+        "quote_max_credits": 4,
+        "quote_quantity": 1,
+        "quote_expires_at": 1,
+    }
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        actor = load_image_task_actor(conn, "u1")
+        conn.execute(
+            "INSERT INTO billing_tariffs(service, enabled, unit_credits, unit_rounding) "
+            "VALUES('first_frame', true, 99, 'ceil') ON CONFLICT(service) DO UPDATE "
+            "SET enabled=true, unit_credits=99"
+        )
+        task = enqueue_first_frame_task(
+            conn,
+            actor=actor,
+            project_id="proj-1",
+            model="gpt-image-2",
+            prompt=None,
+            quantity=1,
+            character_version_id=None,
+            character_reference_selection_id=None,
+            idempotency_key="quality-outage",
+            pipeline_id="rplc-quality-outage",
+            pricing_snapshot=frozen_pricing,
+        )
+        # next_poll_at 推远：这里只验证 worker 侧的首帧任务，不让编排扫描介入。
+        conn.execute(
+            "INSERT INTO replica_pipeline_tasks ("
+            "id, owner_user_id, project_id, platform, video_id, request_hash, status, stage, "
+            "idempotency_key, next_poll_at, first_frame_task_id, stage_detail) "
+            "VALUES (%s, 'u1', 'proj-1', 'upload', 'video', 'hash', 'FIRST_FRAMING', "
+            "'first_frame', 'pipeline-quality-outage', now() + interval '1 hour', %s, %s)",
+            (
+                "rplc-quality-outage",
+                str(task["id"]),
+                json.dumps({"totalAuthorization": {"pipelineId": "rplc-quality-outage"}}),
+            ),
+        )
+    work = SimpleNamespace(
+        actor=SimpleNamespace(id="u1"),
+        project_id="proj-1",
+        model="gpt-image-2",
+        effective_prompt="replace person",
+        source_image=ImageInput(content=b"source", content_type="image/jpeg", filename="s.jpg"),
+        reference_images=[
+            ImageInput(content=b"reference", content_type="image/png", filename="r.png")
+        ],
+        quantity=1,
+        project_appearance=SimpleNamespace(
+            outfit_description="workwear", subject="主讲人物", expected_person_count=1
+        ),
+    )
+    archived = {
+        "asset_id": "asset-1",
+        "storage_key": "projects/proj-1/first-frames/asset-1.png",
+        "storage_uri": "fake://generation-results/candidate-0.png",
+        "sha256": _SHA_A,
+        "size_bytes": 11,
+        "content_type": "image/png",
+    }
+
+    def load_checkpoint(candidates, *, storage):
+        # 第一次尝试没有检查点：照常出图；之后的质检重试从归档候选续查。
+        if not candidates:
+            return []
+        return [
+            GeneratedImage(
+                content=b"paid-image",
+                content_type="image/png",
+                quality_attempt=1,
+                stored_candidate=dict(archived),
+            )
+        ]
+
+    monkeypatch.setattr(image_tasks, "load_first_frame_generation_work", lambda *a, **k: work)
+    monkeypatch.setattr(
+        image_tasks,
+        "store_first_frame_generation",
+        lambda *a, **k: StoredFirstFrameCandidates(candidates=[dict(archived)], created_assets=[]),
+    )
+    monkeypatch.setattr(image_tasks, "_load_first_frame_checkpoint_candidates", load_checkpoint)
+    monkeypatch.setattr(image_tasks, "quality_retry_backoff_seconds", lambda *, retry: 0.0)
+    monkeypatch.setattr("app.generation_worker.begin_operation_cost", lambda *a, **k: "cost-1")
+    monkeypatch.setattr("app.generation_worker.complete_operation_cost", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "app.generation_worker.complete_first_frame_task", complete_first_frame_task
+    )
+
+    def run(worker_id: str) -> int:
+        return run_pg_worker_once(
+            worker_id=worker_id,
+            storage=FakeStorageAdapter(provider="fake", bucket="bucket"),
+            image_provider=provider,
+            first_frame_quality_inspector=OutageInspector(),
+            max_tasks=1,
+        )
+
+    def task_row() -> dict[str, Any]:
+        return _rows(pg_state, "SELECT * FROM first_frame_tasks")[0]
+
+    assert run("quality-worker-1") == 1
+    first = task_row()
+    assert first["status"] == "PENDING"
+    assert first["error_code"] == "FIRST_FRAME_QUALITY_RETRY"
+    assert _first_frame_quality_retries(first["result_json"]) == 1
+    assert provider.paid_calls == 1
+
+    assert run("quality-worker-2") == 1
+    second = task_row()
+    assert second["status"] == "PENDING"
+    assert second["error_code"] == "FIRST_FRAME_QUALITY_RETRY"
+    assert _first_frame_quality_retries(second["result_json"]) == 2
+
+    assert run("quality-worker-3") == 1
+    final = task_row()
+    assert final["status"] == "SUCCEEDED"
+    assert provider.paid_calls == 1, "质检重试只重发质检请求，不得重新出图"
+    assert OutageInspector.calls == 3

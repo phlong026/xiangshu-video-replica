@@ -285,8 +285,13 @@ FAILURE_RUNBOOK: dict[str, str] = {
         "首帧候选未通过质检（人数、身份、构图或叠加字幕不符）。"
         "到原项目查看候选与质检问题后重选或重新生成。"
     ),
+    "FIRST_FRAME_QUALITY_RETRY": (
+        "首帧已生成并归档，只是质检调用暂时没做成（超时、网关报错），任务已退回队列"
+        "退避重试。无需操作，等待自动完成；重试额度用尽才会落 FIRST_FRAME_QUALITY_UNAVAILABLE。"
+    ),
     "FIRST_FRAME_QUALITY_UNAVAILABLE": (
-        "首帧候选缺少可核验的质检证据。到原项目重新生成首帧并确认；频繁出现检查质检服务。"
+        "首帧候选缺少可核验的质检证据，或质检服务在自动重试后仍不可用（图已生成、该张未扣费）。"
+        "稍后重新生成或重新发起；频繁出现时检查质检网关的调用记录。"
     ),
     "FIRST_FRAME_SUBMISSION_UNCERTAIN": (
         "首帧生成中断且结果待管理员核对，已停止自动推进。重新发起即可；"
@@ -430,6 +435,7 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "RECONCILE_OPERATION_FAILED": ("DEFECT", "OPS"),
     "PROMPT_WORKER_INTERRUPTED": ("DEFECT", "OPS"),
     "FIRST_FRAME_CHECKPOINT_RESUME": ("NOT_A_FAILURE", "OPS"),
+    "FIRST_FRAME_QUALITY_RETRY": ("NOT_A_FAILURE", "OPS"),
     "IMAGE_TASK_LEASE_EXPIRED": ("DEFECT", "OPS"),
     "IMAGE_TASK_PROVIDER_BUSY": ("PROVIDER_BUSY", "OPS"),
     "IMAGE_TASK_RESULT_UNUSABLE": ("NOT_A_FAILURE", "OPS"),

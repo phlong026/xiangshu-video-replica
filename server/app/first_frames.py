@@ -98,6 +98,11 @@ MAX_QUALITY_REQUEST_IMAGE_BYTES = 32 * 1024 * 1024
 # 真实帧。8 秒预算让语义质检自上线起 100% 超时（external_call_logs 223 次全
 # TIMEOUT），抬到与首帧质检通道同级的 60 秒。
 SOURCE_FRAME_QUALITY_TIMEOUT_SECONDS = 60.0
+# 首帧候选质检的超时。候选图是几 MB 的原图，视觉模型读得慢：2026-12 近两周
+# 生产 36 次成功调用平均 47 秒、最长 56 秒，贴着旧的 60 秒上限，同期已有 2 次
+# 在 60 秒整超时。留出一倍余量；质检阶段的租约是 3 分钟且每张候选前续租，
+# 120 秒仍在窗内。超时本身不再是终态（见任务层的质检重试），这里只是少等一轮。
+FIRST_FRAME_QUALITY_TIMEOUT_SECONDS = 120.0
 # 质检是标注不是闸门：先出图后质检，最多自动补做一轮；未通过的候选照样
 # 发布给用户，由人工确认环节决定是否使用。
 MAX_FIRST_FRAME_QUALITY_ATTEMPTS = 2
@@ -461,6 +466,15 @@ class ImageProviderResultUnusable(ImageProviderFailed):
 
 class FirstFrameQualityInspectorFailed(RuntimeError):
     pass
+
+
+class FirstFrameQualityUnavailable(FirstFrameQualityInspectorFailed):
+    """质检请求没做成：超时、网关报错（429/5xx/401）、模型没给出可解析的结论。
+
+    与输入不合法之类的确定性失败不同——请求本身是好的，隔一会儿重发同一个
+    请求就有机会成功。此时图通常已经生成并归档，任务层据此退避重试质检，
+    而不是把「没拿到质检结论」当成「出图结果未知」送去人工核对。
+    """
 
 
 class FakeFirstFrameQualityInspector:
@@ -1094,7 +1108,8 @@ class ApilioFirstFrameQualityInspector:
         try:
             return FirstFrameCandidateInspection.model_validate(payload)
         except ValidationError as exc:
-            raise FirstFrameQualityInspectorFailed(
+            # 模型答了但结构不对：重问一次通常就正常，按「没做成」处理。
+            raise FirstFrameQualityUnavailable(
                 "first-frame candidate inspection response was invalid"
             ) from exc
 
@@ -1281,7 +1296,7 @@ class ApilioFirstFrameQualityInspector:
             ) as exc:
                 last_error = exc
             break
-        raise FirstFrameQualityInspectorFailed("first-frame quality request failed") from last_error
+        raise FirstFrameQualityUnavailable("first-frame quality request failed") from last_error
 
 
 def _coerce_notes_lists(payload: dict[str, object]) -> dict[str, object]:
@@ -1313,7 +1328,7 @@ def bounded_first_frame_quality_inspector(
         api_key=inspector.api_key,
         base_url=inspector.base_url,
         model=inspector.model,
-        transport=UrllibApilioTransport(timeout_seconds=60.0),
+        transport=UrllibApilioTransport(timeout_seconds=FIRST_FRAME_QUALITY_TIMEOUT_SECONDS),
         max_attempts=1,
     )
 
