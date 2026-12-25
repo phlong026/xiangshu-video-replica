@@ -16,6 +16,7 @@ import type {
   StudioStats,
   ViralVideoItem,
 } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import * as live from "./live";
 import { createDraft } from "./state";
 
@@ -592,6 +593,34 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
       }),
     ]);
   });
+
+  it.each([40, 2000])(
+    "工作台基准：%i 条历史任务刷新保持顺序和退款变化",
+    async (size) => {
+      const previous = Array.from({ length: size }, (_, i) => ({
+        ...base,
+        id: `b${i}`,
+        batchId: `b${i}`,
+        backendId: `b${i}`,
+      }));
+      const refreshed = previous.slice(0, 20).map((task) => ({ ...task }));
+      let merged: StudioTask[] = [];
+      await measureStudio(
+        `poll-${size}`,
+        () => {
+          for (let i = 0; i < 50; i++)
+            merged = mergePolledTasks(previous, refreshed);
+        },
+        () => ({}),
+      );
+      expect(merged).toEqual(previous);
+      const refund = { ...refreshed[0], credits: { charged: 8, refunded: 8 } };
+      const changed = mergePolledTasks(previous, [refund]);
+      expect(changed[0]).toEqual(refund);
+      expect(live.sameTasks(previous, changed)).toBe(false);
+      expect(previous[0].credits).toBeUndefined();
+    },
+  );
 
   it("合并时原位更新并保持排序，新任务放最前", () => {
     const second: StudioTask = { ...base, id: "batch-2", title: "第二条" };

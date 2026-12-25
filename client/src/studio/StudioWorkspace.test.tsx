@@ -10,6 +10,7 @@ import {
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationPriceQuote, ViralVideoItem } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import { createReviewData, createReviewState, reviewUser } from "./fixtures";
 import {
   constrainReferenceVideoPrompt,
@@ -4779,6 +4780,98 @@ describe("视频生成（C2 独立创作）", () => {
     expect(retryInput.quote_token).toBe("qa-1");
   });
 
+  it.each([30, 5000])(
+    "工作台基准：%i 个素材时编辑文案，授权变化立即重新校验",
+    async (size) => {
+      let reads = 0;
+      const materials = Array.from({ length: size }, (_, index) => ({
+        get id() {
+          reads++;
+          return `ref-${index}`;
+        },
+        name: `参考图${index}`,
+        kind: "image" as const,
+        source: "素材库",
+        group: "参考素材",
+        saved: true,
+      }));
+      const initial = createState("reference");
+      initial.draft.referenceIds = ["ref-0"];
+      initial.draft.referencePrompt = "外立面";
+      live.loadStudioData.mockResolvedValue({ ...emptyStudioData, materials });
+      render(
+        <StudioWorkspace currentUser={reviewUser} initialState={initial} />,
+      );
+      const submit = await findEnabledButton("生成视频");
+      await measureStudio(
+        `edit-${size}`,
+        (i) => {
+          act(() =>
+            currentExtractionContext().patchDraft({
+              referencePrompt: `外立面${i}`,
+            }),
+          );
+        },
+        () => ({ reads }),
+      );
+      expect(submit).toBeEnabled();
+      const update = currentExtractionContext().updateData;
+      act(() =>
+        update((data) => ({
+          ...data,
+          materials: [{ ...materials[0], allowedUses: [] }],
+        })),
+      );
+      expect(submit).toBeDisabled();
+      act(() => update((data) => ({ ...data, materials })));
+      expect(submit).toBeEnabled();
+    },
+  );
+
+  it("工作台基准：重复打开视频报价不提交，修改时长后仅接受当前报价", async () => {
+    live.loadStudioData.mockResolvedValue(emptyStudioData);
+    render(<StudioWorkspace currentUser={reviewUser} />);
+    await openVideoPage();
+    act(() => currentExtractionContext().patchDraft({ prompt: "庭院" }));
+    const open = () =>
+      act(async () => currentExtractionContext().requestGeneration("视频生成"));
+    const close = () => {
+      const button = document.querySelector<HTMLButtonElement>(
+        'dialog [aria-label="关闭"]',
+      );
+      if (!button) throw new Error("未打开报价弹窗");
+      fireEvent.click(button);
+    };
+    await measureStudio(
+      "quote",
+      async () => {
+        await open();
+        close();
+      },
+      () => ({ quotes: api.getGenerationPriceQuote.mock.calls.length }),
+    );
+    let finish!: () => void;
+    api.getGenerationPriceQuote.mockImplementationOnce(
+      (input) =>
+        new Promise((resolve) => {
+          finish = () => resolve(videoQuote(input, 900));
+        }),
+    );
+    await open();
+    expect(
+      screen.getByRole("button", { name: "确认费用并提交" }),
+    ).toBeDisabled();
+    await act(async () =>
+      currentExtractionContext().patchDraft({ duration: 8 }),
+    );
+    await act(async () => finish());
+    expect(screen.getByText(/960 积分/)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "确认费用并提交" }),
+    ).toBeEnabled();
+    expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+  });
+
   it("确认弹窗打开后参考图失效也不能绕过最终提交校验", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
@@ -4809,10 +4902,11 @@ describe("视频生成（C2 独立创作）", () => {
     initial.draft.referenceIds = ["image-a"];
     render(<StudioWorkspace currentUser={reviewUser} initialState={initial} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "生成视频" }));
+    fireEvent.click(await findEnabledButton("生成视频"));
     expect(await screen.findByText("生成确认 · 视频生成")).toBeInTheDocument();
+    const confirm = await findEnabledButton("确认费用并提交");
     fireEvent.click(screen.getByRole("button", { name: "移除 外立面 A.jpg" }));
-    fireEvent.click(screen.getByRole("button", { name: "确认费用并提交" }));
+    fireEvent.click(confirm);
 
     expect(
       await screen.findByText("请至少选择一个参考素材"),
