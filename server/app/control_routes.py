@@ -8,7 +8,7 @@ import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal, TypedDict, cast
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -1083,10 +1083,7 @@ def list_generation_records(
         project_name=project_name,
     )
     if record_type in {"SOURCE_FRAME_PROCESS", "SOURCE_FRAME_AI_SCORE"}:
-        # 与 summary 聚合同口径：按审计留痕归类。json_valid/json_extract 只有
-        # SQLite 有，PG 上直接报函数不存在；行渲染侧仍有 payload 兜底
-        # （semantic_status in {...} or audit），极少数「只有 payload、没有审计」
-        # 的历史行在筛选里不计入 AI 评分类，与 summary 计数一致。
+        # 筛选按审计留痕，历史行的 payload 兜底只用于详情展示。
         source_type_clause = (
             _SEMANTIC_REQUESTED_SQL
             if record_type == "SOURCE_FRAME_AI_SCORE"
@@ -1095,63 +1092,31 @@ def list_generation_records(
         conjunction = "AND" if where["source"] else "WHERE"
         where["source"] += f" {conjunction} {source_type_clause}"
     total, page_ids = _record_page(
-        conn, where, params, limit=None if diagnostics or failure_category else limit, offset=offset
+        conn,
+        where,
+        params,
+        limit=limit,
+        offset=offset,
+        diagnostics=diagnostics,
+        failure_category=failure_category,
     )
-    scan_limit = total
-    if page_ids is not None:
-        scan_limit = limit
-        # READ COMMITTED 下详情可能已变化，按来源和主键缩小范围后仍复核原筛选。
-        for source, ids in page_ids.items():
-            conjunction = "AND" if where[source] else "WHERE"
-            where[source] += f" {conjunction} task.id = ANY(%s)"
-            params[source] = (*params[source], ids)
-    video_rows = conn.execute(
-        f"""
-        SELECT
-            task.id, task.generation_mode AS operation, task.status,
-            task.provider, task.model, task.actual_cost, task.estimated_cost,
-            task.result_asset_id AS result_reference, task.provider_task_id,
-            task.provider_result_url, task.archive_status,
-            task.error_code,
-            task.error_message_redacted AS error_message,
-            task.created_at, task.completed_at,
-            batch.created_by_user_id AS user_id,
-            users.username, users.display_name,
-            batch.project_id, projects.name AS project_name,
-            COALESCE((
-                SELECT SUM(-tx.reserved_delta)
-                FROM wallet_transactions AS tx
-                WHERE tx.task_id = task.id AND tx.type = 'SETTLE'
-            ), 0) AS charged_credits
-        FROM {_RECORD_SOURCES["video"]}
-        LEFT JOIN projects ON projects.id = batch.project_id
-        {where["video"]}
-        ORDER BY task.created_at DESC, task.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params["video"], scan_limit),
-    ).fetchall()
-    for row in video_rows:
+    details = _record_details(conn, where, params, page_ids)
+    for row in details["video"]:
         provider_cost = row["actual_cost"]
         # Video completion multiplies measured usage by the frozen configured
         # rate. The legacy actual_cost field is not a supplier invoice amount.
         provider_cost_status: ProviderCostStatus = "ESTIMATED"
         if provider_cost is None:
             provider_cost = row["estimated_cost"]
-            provider_cost_status = "ESTIMATED"
         if provider_cost is None:
             provider_cost_status = "UNAVAILABLE"
         records.append(
             ControlGenerationRecord(
-                record_id=str(row["id"]),
+                **_record_identity(row),
                 record_type="VIDEO",
                 operation=str(row["operation"]),
-                user_id=str(row["user_id"]),
-                username=str(row["username"]),
-                display_name=str(row["display_name"]),
                 project_id=None if row["project_id"] is None else str(row["project_id"]),
                 project_name=None if row["project_name"] is None else str(row["project_name"]),
-                status=str(row["status"]),
                 provider=str(row["provider"]),
                 model=str(row["model"]),
                 provider_cost=None if provider_cost is None else float(provider_cost),
@@ -1171,24 +1136,11 @@ def list_generation_records(
                 provider_reference=_optional_text(row["provider_task_id"]),
                 error_code=None if row["error_code"] is None else str(row["error_code"]),
                 error_message=_optional_text(row["error_message"]),
-                created_at=str(row["created_at"]),
                 completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
             )
         )
 
-    first_frame_rows = conn.execute(
-        f"""
-        SELECT task.*, users.username, users.display_name,
-               projects.name AS project_name, versions.payload_json
-        FROM {_RECORD_SOURCES["first"]}
-        JOIN projects ON projects.id = task.project_id
-        LEFT JOIN versions ON versions.id = task.result_version_id
-        {where["first"]}
-        ORDER BY task.created_at DESC, task.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params["first"], scan_limit),
-    ).fetchall()
+    first_frame_rows = details["first"]
     first_billing = _image_billing(conn, first_frame_rows)
     for row in first_frame_rows:
         request, request_status = _json_object(
@@ -1227,18 +1179,7 @@ def list_generation_records(
             )
         )
 
-    sheet_rows = conn.execute(
-        f"""
-        SELECT task.*, users.username, users.display_name,
-               projects.name AS project_name
-        FROM {_RECORD_SOURCES["sheet"]}
-        LEFT JOIN projects ON projects.id = task.project_id
-        {where["sheet"]}
-        ORDER BY task.created_at DESC, task.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params["sheet"], scan_limit),
-    ).fetchall()
+    sheet_rows = details["sheet"]
     sheet_billing = _image_billing(conn, sheet_rows)
     for row in sheet_rows:
         result, result_status = _json_object(
@@ -1265,29 +1206,15 @@ def list_generation_records(
             )
         )
 
-    character_view_rows = conn.execute(
-        f"""
-        SELECT task.*, users.username, users.display_name
-        FROM {_RECORD_SOURCES["view"]}
-        {where["view"]}
-        ORDER BY task.created_at DESC, task.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params["view"], scan_limit),
-    ).fetchall()
-    for row in character_view_rows:
+    for row in details["view"]:
         cost = None if row["cost_amount"] is None else float(row["cost_amount"])
         records.append(
             ControlGenerationRecord(
-                record_id=str(row["id"]),
+                **_record_identity(row),
                 record_type="CHARACTER_VIEW_IMAGE",
                 operation=str(row["view_type"]),
-                user_id=str(row["created_by"]),
-                username=str(row["username"]),
-                display_name=str(row["display_name"]),
                 project_id=None,
                 project_name=None,
-                status=str(row["status"]),
                 provider=str(row["provider"]),
                 model=str(row["model"]),
                 provider_cost=cost,
@@ -1298,37 +1225,23 @@ def list_generation_records(
                 provider_reference=_optional_text(row["provider_task_id"]),
                 error_code=_optional_text(row["error_code"]),
                 error_message=_optional_text(row["error_message_redacted"]),
-                created_at=str(row["created_at"]),
                 completed_at=_optional_text(row["completed_at"]),
             )
         )
 
-    source_rows = conn.execute(
-        f"""
-        SELECT task.*, users.username, users.display_name,
-               projects.name AS project_name, versions.payload_json
-        FROM {_RECORD_SOURCES["source"]}
-        JOIN projects ON projects.id = task.project_id
-        LEFT JOIN versions ON versions.id = task.result_version_id
-        {where["source"]}
-        ORDER BY task.created_at DESC, task.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params["source"], scan_limit),
-    ).fetchall()
+    source_rows = details["source"]
     source_task_ids = [str(row["id"]) for row in source_rows]
     source_quality_audits = []
     if source_task_ids:
-        placeholders = ", ".join("%s" for _ in source_task_ids)
         source_quality_audits = conn.execute(
-            f"""
+            """
             SELECT entity_id, metadata_json
             FROM audit_logs
             WHERE action = 'source_frame.semantic_quality_started'
-              AND entity_id IN ({placeholders})
+              AND entity_id = ANY(%s)
             ORDER BY created_at DESC, id DESC
             """,
-            tuple(source_task_ids),
+            (source_task_ids,),
         ).fetchall()
     source_quality_by_task: dict[str, object] = {}
     for audit in source_quality_audits:
@@ -1349,7 +1262,7 @@ def list_generation_records(
         semantic_unknown = payload_status == "CORRUPTED"
         records.append(
             ControlGenerationRecord(
-                record_id=str(row["id"]),
+                **_record_identity(row),
                 record_type=(
                     "SOURCE_FRAME_AI_SCORE" if semantic_requested else "SOURCE_FRAME_PROCESS"
                 ),
@@ -1360,12 +1273,8 @@ def list_generation_records(
                     if semantic_unknown
                     else "EXTRACT_CANDIDATES"
                 ),
-                user_id=str(row["created_by_user_id"]),
-                username=str(row["username"]),
-                display_name=str(row["display_name"]),
                 project_id=str(row["project_id"]),
                 project_name=str(row["project_name"]),
-                status=str(row["status"]),
                 provider=_optional_text(
                     payload.get("semantic_provider") or audit_payload.get("provider")
                 ),
@@ -1381,56 +1290,19 @@ def list_generation_records(
                 provider_reference=None,
                 error_code=_optional_text(row["error_code"]),
                 error_message=_optional_text(row["error_message_redacted"]),
-                created_at=str(row["created_at"]),
                 completed_at=_optional_text(row["completed_at"]),
             )
         )
 
-    oral_rows = conn.execute(
-        f"""
-        SELECT
-            task.id, task.mode AS operation, task.status,
-            task.vendor_task_id, task.result_asset_id, task.error_message,
-            task.created_at, task.updated_at,
-            task.owner_user_id AS user_id,
-            users.username, users.display_name,
-            COALESCE((
-                SELECT SUM(-tx.reserved_delta)
-                FROM wallet_transactions AS tx
-                WHERE tx.oral_task_id = task.id AND tx.type = 'SETTLE'
-            ), 0) AS charged_credits
-        FROM {_RECORD_SOURCES["oral"]}
-        {where["oral"]}
-        ORDER BY task.created_at DESC, task.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params["oral"], scan_limit),
-    ).fetchall()
-    terminal_oral_statuses = {
-        "SUBMISSION_UNCERTAIN",
-        "ARCHIVE_FAILED",
-        "SUCCEEDED",
-        "FAILED",
-        "CANCELLED",
-    }
-    oral_error_codes = {
-        "SUBMISSION_UNCERTAIN": "ORAL_SUBMISSION_UNCERTAIN",
-        "ARCHIVE_FAILED": "ORAL_ARCHIVE_FAILED",
-        "FAILED": "ORAL_TASK_FAILED",
-    }
-    for row in oral_rows:
+    for row in details["oral"]:
         oral_status = str(row["status"])
         records.append(
             ControlGenerationRecord(
-                record_id=str(row["id"]),
+                **_record_identity(row),
                 record_type="ORAL_VIDEO",
                 operation=str(row["operation"]),
-                user_id=str(row["user_id"]),
-                username=str(row["username"]),
-                display_name=str(row["display_name"]),
                 project_id=None,
                 project_name=None,
-                status=oral_status,
                 provider="hifly",
                 model=None,
                 provider_cost=None,
@@ -1440,45 +1312,28 @@ def list_generation_records(
                 result_reference=_optional_text(row["result_asset_id"]),
                 has_preview=row["result_asset_id"] is not None,
                 provider_reference=_optional_text(row["vendor_task_id"]),
-                error_code=oral_error_codes.get(oral_status),
+                error_code=_ORAL_ERRORS.get(oral_status),
                 error_message=_oral_admin_error_message(
                     status=oral_status,
                     raw_message=_optional_text(row["error_message"]),
                 ),
                 # 概要保持固定中文，原始报错（脱敏后）单独给出（P0-11）。
                 provider_message=summarize_provider_message(_optional_text(row["error_message"])),
-                created_at=str(row["created_at"]),
-                completed_at=(
-                    str(row["updated_at"]) if oral_status in terminal_oral_statuses else None
-                ),
+                completed_at=_oral_completed_at("ORAL_VIDEO", oral_status, row["updated_at"]),
             )
         )
 
-    for kind, source, clone_where, clone_params in (
-        ("ORAL_AVATAR", "avatar", where["avatar"], params["avatar"]),
-        ("ORAL_VOICE", "voice", where["voice"], params["voice"]),
-    ):
-        clone_rows = conn.execute(
-            f"""SELECT task.*,users.username,users.display_name,
-                (SELECT sum(o.charged_credits) FROM billing_operations o
-                 WHERE o.source_id=task.id AND o.user_id=task.owner_user_id) AS charged_credits
-                FROM {_RECORD_SOURCES[source]} {clone_where}
-                ORDER BY task.created_at DESC,task.id DESC LIMIT %s""",  # noqa: S608
-            (*clone_params, scan_limit),
-        ).fetchall()
-        for row in clone_rows:
+    for source in ("avatar", "voice"):
+        kind = _RECORD_SOURCES[source].types[0]
+        for row in details[source]:
             state = str(row["admin_status"])
             records.append(
                 ControlGenerationRecord(
-                    record_id=str(row["id"]),
-                    record_type=cast(GenerationRecordType, kind),
+                    **_record_identity(row),
+                    record_type=kind,
                     operation="AVATAR_CLONE" if kind == "ORAL_AVATAR" else "VOICE_CLONE",
-                    user_id=str(row["owner_user_id"]),
-                    username=str(row["username"]),
-                    display_name=str(row["display_name"]),
                     project_id=None,
                     project_name=None,
-                    status=state,
                     provider="hifly",
                     model=None,
                     provider_cost=None,
@@ -1488,13 +1343,7 @@ def list_generation_records(
                     result_reference=None,
                     has_preview=False,
                     provider_reference=_optional_text(row["vendor_task_id"]),
-                    error_code=(
-                        "ORAL_SUBMISSION_UNCERTAIN"
-                        if state == "SUBMISSION_UNCERTAIN"
-                        else f"{kind}_FAILED"
-                        if state == "FAILED"
-                        else None
-                    ),
+                    error_code=_clone_error_code(kind, state),
                     error_message=(
                         "克隆制作失败，请核对素材与服务商结果。"
                         if state == "FAILED"
@@ -1505,26 +1354,11 @@ def list_generation_records(
                     provider_message=summarize_provider_message(
                         _optional_text(row["error_message"])
                     ),
-                    created_at=str(row["created_at"]),
-                    completed_at=str(row["updated_at"])
-                    if state in {"SUCCEEDED", "FAILED"}
-                    else None,
+                    completed_at=_oral_completed_at(kind, state, row["updated_at"]),
                 )
             )
 
-    analysis_rows = conn.execute(
-        f"""
-        SELECT task.*, users.username, users.display_name,
-               projects.name AS project_name, versions.payload_json
-        FROM {_RECORD_SOURCES["analysis"]}
-        LEFT JOIN projects ON projects.id = task.project_id
-        LEFT JOIN versions ON versions.id = task.result_version_id
-        {where["analysis"]}
-        ORDER BY task.created_at DESC, task.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params["analysis"], scan_limit),
-    ).fetchall()
+    analysis_rows = details["analysis"]
     analysis_billing = _image_billing(conn, analysis_rows, services=("analysis",))
     for row in analysis_rows:
         row_status = str(row["status"])
@@ -1543,15 +1377,11 @@ def list_generation_records(
         )
         records.append(
             ControlGenerationRecord(
-                record_id=str(row["id"]),
+                **_record_identity(row),
                 record_type="ANALYSIS",
                 operation="ANALYZE_VIDEO",
-                user_id=str(row["created_by_user_id"]),
-                username=str(row["username"]),
-                display_name=str(row["display_name"]),
                 project_id=str(row["project_id"]),
                 project_name=_optional_text(row["project_name"]),
-                status=row_status,
                 # 失败行没有结果版本，上游服务/模型无处可取；不编造 apilio_gemini。
                 provider=_optional_text(executed.get("provider")),
                 model=_optional_text(executed.get("model")),
@@ -1563,7 +1393,6 @@ def list_generation_records(
                 provider_reference=_optional_text(executed.get("response_id")),
                 error_code=_optional_text(row["error_code"]),
                 error_message=_optional_text(row["error_message_redacted"]),
-                created_at=str(row["created_at"]),
                 completed_at=_optional_text(row["completed_at"]),
                 failure_phase=_optional_text(row["failure_phase"]),
                 # 该列在成功/进行中行上是默认 0——直接透出会把「不适用」说成
@@ -1578,20 +1407,12 @@ def list_generation_records(
             )
         )
 
-    if page_ids is None:
-        for start in range(0, len(records), 100):
-            _attach_failure_explanations(conn, records[start : start + 100])
-        if failure_category:
-            records = [
-                item
-                for item in records
-                if (
-                    item.failure_category in {None, "UNCLASSIFIED"}
-                    if failure_category == "UNCLASSIFIED"
-                    else item.failure_category == failure_category
-                )
-            ]
-        total = len(records)
+    _attach_failure_explanations(conn, records)
+    if failure_category:
+        records = [
+            item for item in records if _matches_category(item.failure_category, failure_category)
+        ]
+    if diagnostics or failure_category:
         records.sort(
             key=lambda item: (
                 item.failed_at or item.completed_at or item.created_at,
@@ -1599,23 +1420,20 @@ def list_generation_records(
             ),
             reverse=True,
         )
-        page = records[offset : offset + limit]
     else:
         records.sort(key=lambda item: (item.created_at, item.record_id), reverse=True)
-        page = records
-        _attach_failure_explanations(conn, page)
-    _attach_record_page_details(conn, page)
+    _attach_record_page_details(conn, records)
     if _actor.role == "auditor":
         # 整改 T18（决策 D1）：审计员可见成本与毛利——经营看板、成本核对对审计员
         # 本就展示金额，这里单独脱敏只会让三处口径互相矛盾；故 provider_cost 不再
         # 置空。错误原文、上游说明、媒体预览仍属客户内容，继续对审计员脱敏。
-        for record in page:
+        for record in records:
             record.error_message = None
             record.provider_message = None
             record.upstream_reason = None
             record.has_preview = False
     return ControlGenerationRecordPage(
-        items=page,
+        items=records,
         total=total,
         limit=limit,
         offset=offset,
@@ -2203,94 +2021,19 @@ def summarize_generation_records(
         task_ref=ref_filter,
         project_name=project_name,
     )
-    # 源画面分支按审计留痕归类：列表里的 json_valid/json_extract 只有 SQLite 有，
-    # PG 上会直接报函数不存在。列表还会按 payload 的 semantic_quality_status 兜底，
-    # 所以极少数「只有 payload、没有审计」的历史行不在这份计数里。
-    rows = conn.execute(
-        f"""
-        SELECT record_type, status, COUNT(*) AS total,
-           AVG(duration) AS avg_duration FROM (
-            SELECT 'VIDEO' AS record_type, task.status,
-                   CASE WHEN task.status = 'SUCCEEDED'
-                        THEN EXTRACT(EPOCH FROM (
-                          task.completed_at::timestamp AT TIME ZONE 'UTC'
-                          - task.created_at_utc))
-                        ELSE NULL END AS duration
-            FROM {_RECORD_SOURCES["video"]}
-            {where["video"]}
-            UNION ALL
-            SELECT 'ORAL_VIDEO', task.status, NULL AS duration
-            FROM {_RECORD_SOURCES["oral"]}
-            {where["oral"]}
-            UNION ALL
-            SELECT 'ORAL_AVATAR',task.admin_status,NULL AS duration
-            FROM {_RECORD_SOURCES["avatar"]} {where["avatar"]}
-            UNION ALL
-            SELECT 'ORAL_VOICE',task.admin_status,NULL AS duration
-            FROM {_RECORD_SOURCES["voice"]} {where["voice"]}
-            UNION ALL
-            SELECT 'FIRST_FRAME_IMAGE', task.status,
-                   CASE WHEN task.status = 'SUCCEEDED'
-                        THEN EXTRACT(EPOCH FROM (
-                          task.completed_at::timestamp AT TIME ZONE 'UTC'
-                          - task.created_at::timestamp AT TIME ZONE 'UTC'))
-                        ELSE NULL END AS duration
-            FROM {_RECORD_SOURCES["first"]}
-            {where["first"]}
-            UNION ALL
-            SELECT 'CHARACTER_SHEET_IMAGE', task.status,
-                   CASE WHEN task.status = 'SUCCEEDED'
-                        THEN EXTRACT(EPOCH FROM (
-                          task.completed_at::timestamp AT TIME ZONE 'UTC'
-                          - task.created_at::timestamp AT TIME ZONE 'UTC'))
-                        ELSE NULL END AS duration
-            FROM {_RECORD_SOURCES["sheet"]}
-            {where["sheet"]}
-            UNION ALL
-            SELECT 'CHARACTER_VIEW_IMAGE', task.status,
-                   CASE WHEN task.status = 'SUCCEEDED'
-                        THEN EXTRACT(EPOCH FROM (
-                          task.completed_at::timestamp AT TIME ZONE 'UTC'
-                          - task.created_at::timestamp AT TIME ZONE 'UTC'))
-                        ELSE NULL END AS duration
-            FROM {_RECORD_SOURCES["view"]}
-            {where["view"]}
-            UNION ALL
-            SELECT CASE WHEN {_SEMANTIC_REQUESTED_SQL}
-                        THEN 'SOURCE_FRAME_AI_SCORE' ELSE 'SOURCE_FRAME_PROCESS' END,
-                   task.status,
-                   CASE WHEN task.status = 'SUCCEEDED'
-                        THEN EXTRACT(EPOCH FROM (
-                          task.completed_at::timestamp AT TIME ZONE 'UTC'
-                          - task.created_at::timestamp AT TIME ZONE 'UTC'))
-                        ELSE NULL END AS duration
-            FROM {_RECORD_SOURCES["source"]}
-            {where["source"]}
-            UNION ALL
-            SELECT 'ANALYSIS', task.status,
-                   CASE WHEN task.status = 'SUCCEEDED'
-                        THEN EXTRACT(EPOCH FROM (
-                          task.completed_at::timestamp AT TIME ZONE 'UTC'
-                          - task.created_at::timestamp AT TIME ZONE 'UTC'))
-                        ELSE NULL END AS duration
-            FROM {_RECORD_SOURCES["analysis"]}
-            {where["analysis"]}
-        ) AS record_groups
-        GROUP BY record_type, status
-        ORDER BY record_type, status
-        """,  # noqa: S608
-        (
-            *params["video"],
-            *params["oral"],
-            *params["avatar"],
-            *params["voice"],
-            *params["first"],
-            *params["sheet"],
-            *params["view"],
-            *params["source"],
-            *params["analysis"],
-        ),
-    ).fetchall()
+    # 汇总按审计留痕分组，列表展示另有 payload 兜底。
+    rows: list[BusinessRow] = []
+    if where:
+        sql, values = _record_union(where, params, "summary")
+        rows = conn.execute(
+            f"""
+            SELECT record_type, status, COUNT(*) AS total, AVG(duration) AS avg_duration
+            FROM ({sql}) AS record_groups
+            GROUP BY record_type, status
+            ORDER BY record_type, status
+            """,  # noqa: S608
+            values,
+        ).fetchall()
     counts = [
         GenerationRecordCount(
             record_type=cast(GenerationRecordType, str(row["record_type"])),
@@ -2314,21 +2057,9 @@ def summarize_generation_records(
         if avg is not None and str(row["status"]) == "SUCCEEDED":
             duration_weighted += float(avg) * int(row["total"])
             duration_samples += int(row["total"])
+    # 默认失败原因与失败计数用同一状态集，明确传入状态时保留调用者的口径。
     reasons = _generation_failure_reasons(
-        conn,
-        username=username,
-        user_id=user_id,
-        # 口径对齐（ADM-05）：汇总卡的"失败"只数 FAILED 组，失败原因聚合必须
-        # 用同一状态集——此前默认聚合 _EXPLAINED_STATUSES 超集（含归档失败/
-        # 提交不确定/未知），Top3 合计会大于失败卡（实测 118 > 78），两页互相对不上。
-        # 失败诊断页显式传 diagnostics 状态集，不受此默认影响。
-        status=status or ",".join(sorted(set(_status_values(_STATUS_GROUPS["failed"])))),
-        record_type=record_type,
-        failure_phase=failure_phase,
-        created_from=created_from,
-        created_to=created_to,
-        task_ref=ref_filter,
-        project_name=project_name,
+        conn, where, params, status=status or _STATUS_GROUPS["failed"]
     )
     if _actor.role == "auditor":
         for reason in reasons:
@@ -3507,7 +3238,7 @@ def _attach_record_page_details(
 
 
 def _attach_failure_explanations(
-    conn: BusinessConnection, records: list[ControlGenerationRecord]
+    conn: BusinessConnection, records: Sequence[ControlGenerationRecord | _DiagnosticCandidate]
 ) -> None:
     """分类依赖失败调用原文，诊断排序依赖失败时间，两者均须在诊断分页前确定。"""
     wanted = [record for record in records if record.status in _EXPLAINED_STATUSES]
@@ -3663,34 +3394,200 @@ _SEMANTIC_REQUESTED_SQL = """
     )
 """
 
-_RECORD_TYPES: dict[str, tuple[GenerationRecordType, ...]] = {
-    "video": ("VIDEO",),
-    "first": ("FIRST_FRAME_IMAGE",),
-    "sheet": ("CHARACTER_SHEET_IMAGE",),
-    "view": ("CHARACTER_VIEW_IMAGE",),
-    "source": ("SOURCE_FRAME_PROCESS", "SOURCE_FRAME_AI_SCORE"),
-    "oral": ("ORAL_VIDEO",),
-    "avatar": ("ORAL_AVATAR",),
-    "voice": ("ORAL_VOICE",),
-    "analysis": ("ANALYSIS",),
-}
+
+@dataclass(frozen=True)
+class _RecordSource:
+    types: tuple[GenerationRecordType, ...]
+    table: str
+    owner: str = "task.created_by_user_id"
+    project: str | None = "task.project_id"
+    status: str = "task.status"
+    details: str = "task.*"
+    version: bool = False
+
+    @property
+    def tables(self) -> str:
+        return f"{self.table} JOIN users ON users.id = {self.owner}"
 
 
 # 顺序与详情拼接一致，跨表同一时间、同一主键时保留 Python 稳定排序的次序。
 _RECORD_SOURCES = {
-    "video": "generation_tasks task JOIN generation_batches batch ON batch.id = task.batch_id "
-    "JOIN users ON users.id = batch.created_by_user_id",
-    "first": "first_frame_tasks task JOIN users ON users.id = task.created_by_user_id",
-    "sheet": "character_sheet_tasks task JOIN users ON users.id = task.created_by_user_id",
-    "view": "character_generation_tasks task JOIN users ON users.id = task.created_by",
-    "source": "source_frame_tasks task JOIN users ON users.id = task.created_by_user_id",
-    "oral": "oral_tasks task JOIN users ON users.id = task.owner_user_id",
-    "avatar": f"{_clone_record_source('oral_avatars')} task "
-    "JOIN users ON users.id=task.owner_user_id",
-    "voice": f"{_clone_record_source('oral_voices')} task "
-    "JOIN users ON users.id=task.owner_user_id",
-    "analysis": "analysis_tasks task JOIN users ON users.id = task.created_by_user_id",
+    "video": _RecordSource(
+        ("VIDEO",),
+        "generation_tasks task JOIN generation_batches batch ON batch.id = task.batch_id",
+        owner="batch.created_by_user_id",
+        project="batch.project_id",
+        details="""task.id, task.status, task.created_at, task.completed_at,
+            task.generation_mode AS operation, task.provider, task.model, task.actual_cost,
+            task.estimated_cost, task.result_asset_id AS result_reference, task.provider_task_id,
+            task.provider_result_url, task.archive_status, task.error_code,
+            task.error_message_redacted AS error_message, batch.project_id,
+            COALESCE((SELECT SUM(-tx.reserved_delta) FROM wallet_transactions tx
+                WHERE tx.task_id = task.id AND tx.type = 'SETTLE'), 0) AS charged_credits""",
+    ),
+    "first": _RecordSource(("FIRST_FRAME_IMAGE",), "first_frame_tasks task", version=True),
+    "sheet": _RecordSource(("CHARACTER_SHEET_IMAGE",), "character_sheet_tasks task"),
+    "view": _RecordSource(
+        ("CHARACTER_VIEW_IMAGE",),
+        "character_generation_tasks task",
+        owner="task.created_by",
+        project=None,
+    ),
+    "source": _RecordSource(
+        ("SOURCE_FRAME_PROCESS", "SOURCE_FRAME_AI_SCORE"), "source_frame_tasks task", version=True
+    ),
+    "oral": _RecordSource(
+        ("ORAL_VIDEO",),
+        "oral_tasks task",
+        owner="task.owner_user_id",
+        project=None,
+        details="""task.id, task.mode AS operation, task.status, task.vendor_task_id,
+            task.result_asset_id, task.error_message, task.created_at, task.updated_at,
+            COALESCE((SELECT SUM(-tx.reserved_delta) FROM wallet_transactions tx
+                WHERE tx.oral_task_id = task.id AND tx.type = 'SETTLE'), 0) AS charged_credits""",
+    ),
+    "avatar": _RecordSource(
+        ("ORAL_AVATAR",),
+        _clone_record_source("oral_avatars") + " task",
+        owner="task.owner_user_id",
+        project=None,
+        status="task.admin_status",
+    ),
+    "voice": _RecordSource(
+        ("ORAL_VOICE",),
+        _clone_record_source("oral_voices") + " task",
+        owner="task.owner_user_id",
+        project=None,
+        status="task.admin_status",
+    ),
+    "analysis": _RecordSource(("ANALYSIS",), "analysis_tasks task", version=True),
 }
+
+_ORAL_ERRORS = {
+    "SUBMISSION_UNCERTAIN": "ORAL_SUBMISSION_UNCERTAIN",
+    "ARCHIVE_FAILED": "ORAL_ARCHIVE_FAILED",
+    "FAILED": "ORAL_TASK_FAILED",
+}
+
+
+def _oral_completed_at(kind: str, status: str, updated_at: object) -> str | None:
+    terminal = {"SUCCEEDED", "FAILED"}
+    if kind == "ORAL_VIDEO":
+        terminal |= {"SUBMISSION_UNCERTAIN", "ARCHIVE_FAILED", "CANCELLED"}
+    return str(updated_at) if status in terminal else None
+
+
+def _clone_error_code(kind: str, status: str) -> str | None:
+    if status == "SUBMISSION_UNCERTAIN":
+        return "ORAL_SUBMISSION_UNCERTAIN"
+    return f"{kind}_FAILED" if status == "FAILED" else None
+
+
+def _record_union(
+    where: dict[str, str],
+    params: dict[str, tuple[object, ...]],
+    projection: Literal["keys", "diagnostic", "summary", "failure"],
+) -> tuple[str, tuple[object, ...]]:
+    queries = []
+    values: list[object] = []
+    for index, (key, source) in enumerate(_RECORD_SOURCES.items()):
+        if key not in where:
+            continue
+        kind = f"'{source.types[0]}'"
+        if key == "source" and projection in {"summary", "failure"}:
+            kind = (
+                f"CASE WHEN {_SEMANTIC_REQUESTED_SQL} THEN 'SOURCE_FRAME_AI_SCORE' ELSE {kind} END"
+            )
+        oral = key in {"oral", "avatar", "voice"}
+        if projection == "keys":
+            columns = f"{index} AS source, task.id, task.created_at"
+        elif projection == "diagnostic":
+            # 临时分类只需失败时间、错误码和口播原话，页面详情稍后按主键读取。
+            completed = "task.updated_at" if oral else "task.completed_at"
+            error = "NULL, task.error_message" if oral else "task.error_code, NULL"
+            columns = (
+                f"{index} AS source, task.id, task.created_at, {kind} AS record_type, "
+                f"{source.status} AS status, {completed} AS completed_at, {error}"
+            )
+        elif projection == "summary":
+            duration = "NULL::numeric"
+            if not oral:
+                start = (
+                    "task.created_at_utc"
+                    if key == "video"
+                    else "task.created_at::timestamp AT TIME ZONE 'UTC'"
+                )
+                duration = (
+                    "CASE WHEN task.status = 'SUCCEEDED' THEN EXTRACT(EPOCH FROM "
+                    f"(task.completed_at::timestamp AT TIME ZONE 'UTC' - {start})) END"
+                )
+            columns = f"{kind} AS record_type, {source.status} AS status, {duration} AS duration"
+        else:
+            error = "task.error_code"
+            extra = "NULL::text, NULL::text, NULL::boolean"
+            if key == "oral":
+                error = """CASE task.status
+                    WHEN 'SUBMISSION_UNCERTAIN' THEN 'ORAL_SUBMISSION_UNCERTAIN'
+                    WHEN 'ARCHIVE_FAILED' THEN 'ORAL_ARCHIVE_FAILED'
+                    ELSE 'ORAL_TASK_FAILED' END"""
+            elif key in {"avatar", "voice"}:
+                error = f"'{source.types[0]}_FAILED'"
+                extra = "NULL::text, task.error_message, NULL::boolean"
+            elif key == "analysis":
+                extra = (
+                    "task.failure_phase, task.upstream_diagnostic_json ->> 'reason', "
+                    "task.retryable = 1"
+                )
+            columns = f"{kind}, {source.status}, {error}, {extra}, task.id"
+        queries.append(f"SELECT {columns} FROM {source.tables} {where[key]}")
+        values.extend(params[key])
+    return " UNION ALL ".join(queries), tuple(values)
+
+
+@dataclass(slots=True)
+class _DiagnosticCandidate:
+    source: int
+    record_id: str
+    record_type: str
+    status: str
+    created_at: str
+    completed_at: str | None
+    error_code: str | None
+    provider_message: str | None
+    failed_at: str | None = None
+    provider: str | None = None
+    provider_error_code: str | None = None
+    failure_category: str | None = None
+    failure_owner: str | None = None
+    advice: str | None = None
+
+
+def _diagnostic_candidate(row: BusinessRow) -> _DiagnosticCandidate:
+    kind, status = str(row["record_type"]), str(row["status"])
+    error = _optional_text(row[6])
+    completed = _optional_text(row["completed_at"])
+    if kind.startswith("ORAL_"):
+        error = (
+            _ORAL_ERRORS.get(status) if kind == "ORAL_VIDEO" else _clone_error_code(kind, status)
+        )
+        completed = _oral_completed_at(kind, status, row["completed_at"])
+    elif kind == "VIDEO":
+        error = None if row[6] is None else str(row[6])
+        completed = None if row["completed_at"] is None else str(row["completed_at"])
+    return _DiagnosticCandidate(
+        source=int(row["source"]),
+        record_id=str(row["id"]),
+        record_type=kind,
+        status=status,
+        created_at=str(row["created_at"]),
+        completed_at=completed,
+        error_code=error,
+        provider_message=summarize_provider_message(_optional_text(row[7])),
+    )
+
+
+def _matches_category(actual: str | None, wanted: str) -> bool:
+    return actual == wanted or (actual is None and wanted == "UNCLASSIFIED")
 
 
 def _record_page(
@@ -3698,25 +3595,41 @@ def _record_page(
     where: dict[str, str],
     params: dict[str, tuple[object, ...]],
     *,
-    limit: int | None,
+    limit: int,
     offset: int,
-) -> tuple[int, dict[str, list[str]] | None]:
-    values = tuple(value for source in _RECORD_SOURCES for value in params[source])
-    if limit is None:
-        # 诊断和失败分类必须从全部匹配行计算，沿用每个来源的总量上限。
-        counts = " + ".join(
-            f"(SELECT count(*) FROM {table} {where[source]})"
-            for source, table in _RECORD_SOURCES.items()
+    diagnostics: bool,
+    failure_category: str | None,
+) -> tuple[int, dict[str, list[str]]]:
+    sources = tuple(_RECORD_SOURCES)
+    ids: dict[str, list[str]] = {key: [] for key in sources}
+    if not where:
+        return 0, ids
+    if diagnostics or failure_category:
+        sql, values = _record_union(where, params, "diagnostic")
+        candidates = [_diagnostic_candidate(row) for row in conn.execute(sql, values).fetchall()]
+        _attach_failure_explanations(conn, candidates)
+        if failure_category:
+            candidates = [
+                item
+                for item in candidates
+                if _matches_category(item.failure_category, failure_category)
+            ]
+        candidates.sort(
+            key=lambda item: (
+                item.failed_at or item.completed_at or item.created_at,
+                item.record_id,
+                -item.source,
+            ),
+            reverse=True,
         )
-        return int(conn.execute(f"SELECT {counts} AS total", values).fetchone()["total"]), None  # noqa: S608
+        for item in candidates[offset : offset + limit]:
+            ids[sources[item.source]].append(item.record_id)
+        return len(candidates), ids
 
-    candidates = " UNION ALL ".join(
-        f"SELECT {index} AS source, task.id, task.created_at FROM {table} {where[source]}"
-        for index, (source, table) in enumerate(_RECORD_SOURCES.items())
-    )
+    sql, values = _record_union(where, params, "keys")
     rows = conn.execute(
         f"""
-        WITH candidates AS MATERIALIZED ({candidates})
+        WITH candidates AS MATERIALIZED ({sql})
         SELECT totals.total, page.source, page.id
         FROM (SELECT count(*) AS total FROM candidates) totals
         LEFT JOIN (
@@ -3727,12 +3640,45 @@ def _record_page(
         """,  # noqa: S608
         (*values, limit, offset),
     ).fetchall()
-    ids: dict[str, list[str]] = {source: [] for source in _RECORD_SOURCES}
-    sources = tuple(_RECORD_SOURCES)
     for row in rows:
         if row["source"] is not None:
             ids[sources[int(row["source"])]].append(str(row["id"]))
     return int(rows[0]["total"]), ids
+
+
+def _record_details(
+    conn: BusinessConnection,
+    where: dict[str, str],
+    params: dict[str, tuple[object, ...]],
+    ids: dict[str, list[str]],
+) -> dict[str, list[BusinessRow]]:
+    details: dict[str, list[BusinessRow]] = {}
+    for key, source in _RECORD_SOURCES.items():
+        if not ids[key]:
+            details[key] = []
+            continue
+        columns = (
+            f"{source.details}, users.id AS record_owner, users.username, users.display_name, "
+            f"{source.status} AS record_status"
+        )
+        tables = source.tables
+        if source.project:
+            columns += ", projects.name AS project_name"
+            join = "JOIN" if key in {"first", "source"} else "LEFT JOIN"
+            tables += f" {join} projects ON projects.id = {source.project}"
+        if source.version:
+            columns += ", versions.payload_json"
+            tables += " LEFT JOIN versions ON versions.id = task.result_version_id"
+        if key in {"avatar", "voice"}:
+            columns += """, (SELECT sum(o.charged_credits) FROM billing_operations o
+                WHERE o.source_id=task.id AND o.user_id=task.owner_user_id) AS charged_credits"""
+        # READ COMMITTED 下详情可能已变化，保留原筛选复核客户、状态及其他条件。
+        conjunction = "AND" if where[key] else "WHERE"
+        details[key] = conn.execute(
+            f"SELECT {columns} FROM {tables} {where[key]} {conjunction} task.id = ANY(%s)",  # noqa: S608
+            (*params[key], ids[key]),
+        ).fetchall()
+    return details
 
 
 def _record_filters(
@@ -3751,11 +3697,22 @@ def _record_filters(
     where: dict[str, str] = {}
     params: dict[str, tuple[object, ...]] = {}
     statuses = _status_values(status)
-    for source, record_types in _RECORD_TYPES.items():
-        clauses: list[str] = []
-        values: list[str] = []
-        if record_type is not None and record_type not in record_types:
-            clauses.append("1 = 0")
+    # 即使项目条件排除了全部来源，日期无效时也必须返回 422。
+    date_clauses: list[str] = []
+    date_values: list[str] = []
+    append_admin_date_filters(
+        date_clauses,
+        date_values,
+        column="task.created_at",
+        created_from=created_from,
+        created_to=created_to,
+        postgres=postgres,
+    )
+    for source, spec in _RECORD_SOURCES.items():
+        if record_type is not None and record_type not in spec.types:
+            continue
+        clauses = date_clauses.copy()
+        values = date_values.copy()
         if task_ref is not None:
             ref_clauses = [f"task.id IN ({', '.join(['%s'] * len(task_ref.ids))})"]
             values.extend(task_ref.ids)
@@ -3782,26 +3739,17 @@ def _record_filters(
                     "WHERE gb.id = task.batch_id AND p.name LIKE %s)"
                 )
                 values.append(f"%{project_name.strip()}%")
-            elif source in {"first", "sheet", "source", "analysis"}:
+            elif spec.project:
                 clauses.append(
                     "EXISTS (SELECT 1 FROM projects p WHERE p.id=task.project_id "
                     "AND p.name LIKE %s)"
                 )
                 values.append(f"%{project_name.strip()}%")
             else:
-                clauses.append("1 = 0")
+                continue
         if statuses:
-            column = "task.admin_status" if source in {"avatar", "voice"} else "task.status"
-            clauses.append(f"{column} IN ({', '.join(['%s'] * len(statuses))})")
+            clauses.append(f"{spec.status} IN ({', '.join(['%s'] * len(statuses))})")
             values.extend(statuses)
-        append_admin_date_filters(
-            clauses,
-            values,
-            column="task.created_at",
-            created_from=created_from,
-            created_to=created_to,
-            postgres=postgres,
-        )
         where[source] = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params[source] = tuple(values)
     return where, params
@@ -3809,51 +3757,16 @@ def _record_filters(
 
 def _generation_failure_reasons(
     conn: BusinessConnection,
+    where: dict[str, str],
+    params: dict[str, tuple[object, ...]],
     *,
-    username: str | None,
     status: str | None,
-    record_type: GenerationRecordType | None,
-    failure_phase: str | None,
-    created_from: str | None,
-    created_to: str | None,
-    task_ref: TaskRefFilter | None = None,
-    project_name: str | None = None,
-    user_id: str | None = None,
 ) -> list[AnalysisFailureReason]:
-    """按「为什么失败」聚合失败行：类型 × 错误码 × 失败阶段（方案 P1-3）。
-
-    覆盖全部任务类型（视频/口播/首帧/人物表/人物视图/取帧/拆解），不再是
-    只看拆解——「近一小时整体故障」与「个别客户问题」在同一个视图里一眼能分。
-
-    原因（``reason``）是「错误码 + 服务商原话」里的原话：拆解取 P0-2 落库的
-    上游诊断（``->>`` 只有 PG 的 jsonb 支持；SQLite 开发库没有该列，自然也
-    没有原因），其余类型先取每条任务最新失败原话，再聚合同因。
-
-    当前视图里根本没有失败行（状态过滤不是 FAILED）时返回空——不给一份与
-    列表无关的失败清单。
-    """
-    if status and not (_EXPLAINED_STATUSES & set(_status_values(status))):
+    """按类型、错误码、失败阶段及实际原因汇总，复用列表的筛选条件。"""
+    statuses = _EXPLAINED_STATUSES & set(_status_values(status)) if status else _EXPLAINED_STATUSES
+    if not statuses or not where:
         return []
-
-    where, params = _record_filters(
-        postgres=conn.is_postgres,
-        username=username,
-        user_id=user_id,
-        status=",".join(sorted(_EXPLAINED_STATUSES & set(_status_values(status))))
-        if status
-        else ",".join(sorted(_EXPLAINED_STATUSES)),
-        record_type=record_type,
-        failure_phase=failure_phase,
-        created_from=created_from,
-        created_to=created_to,
-        task_ref=task_ref,
-        project_name=project_name,
-    )
-    # 拆解行有专属的失败阶段/可否重试/上游原因列，其余表没有：用 CAST 置空，
-    # PG 与 SQLite 都认这一写法（``::`` 只有 PG 支持）。
-    analysis_reason = (
-        "CAST(task.upstream_diagnostic_json ->> 'reason' AS text)" if conn.is_postgres else "NULL"
-    )
+    sql, values = _record_union(where, params, "failure")
     # 每条任务先解析最新失败调用，再按实际原因分组；不能用一个样本代表整组。
     failure_call_join = (
         """
@@ -3876,67 +3789,10 @@ def _generation_failure_reasons(
     )
     rows = conn.execute(
         f"""
-        WITH failure_rows AS (
-            SELECT 'VIDEO' AS record_type, task.error_code AS error_code,
-                   CAST(NULL AS text) AS failure_phase, CAST(NULL AS text) AS reason,
-                   CAST(NULL AS boolean) AS retryable, task.id AS sample_id
-            FROM {_RECORD_SOURCES["video"]}
-            {where["video"]}
-            UNION ALL
-            -- 口播表没有 error_code 列（只有原始 error_message）：管理端展示码
-            -- 按状态映射，与记录组装处（oral_error_codes）同一口径；
-            -- 直接取列会 UndefinedColumn（2026-09-29 回归修复）。
-            SELECT 'ORAL_VIDEO',
-                   CASE task.status
-                       WHEN 'SUBMISSION_UNCERTAIN' THEN 'ORAL_SUBMISSION_UNCERTAIN'
-                       WHEN 'ARCHIVE_FAILED' THEN 'ORAL_ARCHIVE_FAILED'
-                       ELSE 'ORAL_TASK_FAILED'
-                   END,
-                   CAST(NULL AS text), CAST(NULL AS text),
-                   CAST(NULL AS boolean), task.id
-            FROM {_RECORD_SOURCES["oral"]}
-            {where["oral"]}
-            UNION ALL
-            SELECT 'ORAL_AVATAR','ORAL_AVATAR_FAILED',CAST(NULL AS text),task.error_message,
-                   CAST(NULL AS boolean),task.id
-            FROM {_RECORD_SOURCES["avatar"]} {where["avatar"]}
-            UNION ALL
-            SELECT 'ORAL_VOICE','ORAL_VOICE_FAILED',CAST(NULL AS text),task.error_message,
-                   CAST(NULL AS boolean),task.id
-            FROM {_RECORD_SOURCES["voice"]} {where["voice"]}
-            UNION ALL
-            SELECT 'FIRST_FRAME_IMAGE', task.error_code,
-                   CAST(NULL AS text), CAST(NULL AS text),
-                   CAST(NULL AS boolean), task.id
-            FROM {_RECORD_SOURCES["first"]}
-            {where["first"]}
-            UNION ALL
-            SELECT 'CHARACTER_SHEET_IMAGE', task.error_code,
-                   CAST(NULL AS text), CAST(NULL AS text),
-                   CAST(NULL AS boolean), task.id
-            FROM {_RECORD_SOURCES["sheet"]}
-            {where["sheet"]}
-            UNION ALL
-            SELECT 'CHARACTER_VIEW_IMAGE', task.error_code,
-                   CAST(NULL AS text), CAST(NULL AS text),
-                   CAST(NULL AS boolean), task.id
-            FROM {_RECORD_SOURCES["view"]}
-            {where["view"]}
-            UNION ALL
-            SELECT CASE WHEN {_SEMANTIC_REQUESTED_SQL}
-                        THEN 'SOURCE_FRAME_AI_SCORE' ELSE 'SOURCE_FRAME_PROCESS' END,
-                   task.error_code,
-                   CAST(NULL AS text), CAST(NULL AS text),
-                   CAST(NULL AS boolean), task.id
-            FROM {_RECORD_SOURCES["source"]}
-            {where["source"]}
-            UNION ALL
-            -- retryable 在拆解表是 integer（0/1），其余分支是 boolean：UNION 要求
-            -- 类型一致，用布尔表达式归一（PG 出 boolean，SQLite 出 0/1，均可）。
-            SELECT 'ANALYSIS', task.error_code, task.failure_phase,
-                   {analysis_reason}, (task.retryable = 1), task.id
-            FROM {_RECORD_SOURCES["analysis"]}
-            {where["analysis"]}
+        WITH failure_rows(
+            record_type, status, error_code, failure_phase, reason, retryable, sample_id
+        ) AS (
+            {sql}
         ), resolved AS (
             SELECT failure_rows.*,
                    COALESCE(NULLIF(failure_rows.reason, ''), NULLIF(latest.provider_message, ''),
@@ -3944,6 +3800,7 @@ def _generation_failure_reasons(
                    latest.provider, latest.provider_error_code
             FROM failure_rows
             {failure_call_join}
+            WHERE failure_rows.status = ANY(%s)
         )
         SELECT record_type, error_code, failure_phase, actual_reason AS reason, retryable,
                provider, provider_error_code, COUNT(*) AS total
@@ -3953,18 +3810,7 @@ def _generation_failure_reasons(
         ORDER BY total DESC, record_type ASC, error_code ASC, actual_reason ASC
         LIMIT %s
         """,  # noqa: S608
-        (
-            *params["video"],
-            *params["oral"],
-            *params["avatar"],
-            *params["voice"],
-            *params["first"],
-            *params["sheet"],
-            *params["view"],
-            *params["source"],
-            *params["analysis"],
-            FAILURE_REASON_GROUP_LIMIT,
-        ),
+        (*values, sorted(statuses), FAILURE_REASON_GROUP_LIMIT),
     ).fetchall()
     items: list[AnalysisFailureReason] = []
     for row in rows:
@@ -4012,6 +3858,26 @@ def _has_candidate_asset(payload: dict[str, object]) -> bool:
     )
 
 
+class _RecordIdentity(TypedDict):
+    record_id: str
+    user_id: str
+    username: str
+    display_name: str
+    status: str
+    created_at: str
+
+
+def _record_identity(row: BusinessRow) -> _RecordIdentity:
+    return _RecordIdentity(
+        record_id=str(row["id"]),
+        user_id=str(row["record_owner"]),
+        username=str(row["username"]),
+        display_name=str(row["display_name"]),
+        status=str(row["record_status"]),
+        created_at=str(row["created_at"]),
+    )
+
+
 def _image_generation_record(
     *,
     billing: tuple[int, float | None],
@@ -4025,15 +3891,11 @@ def _image_generation_record(
     has_preview: bool = False,
 ) -> ControlGenerationRecord:
     return ControlGenerationRecord(
-        record_id=str(row["id"]),
+        **_record_identity(row),
         record_type=record_type,
         operation=operation,
-        user_id=str(row["created_by_user_id"]),
-        username=str(row["username"]),
-        display_name=str(row["display_name"]),
         project_id=None if row["project_id"] is None else str(row["project_id"]),
         project_name=None if row["project_name"] is None else str(row["project_name"]),
-        status=str(row["status"]),
         provider=provider,
         model=model,
         provider_cost=billing[1],
@@ -4051,7 +3913,6 @@ def _image_generation_record(
         provider_reference=None,
         error_code=_optional_text(row["error_code"]),
         error_message=_optional_text(row["error_message_redacted"]),
-        created_at=str(row["created_at"]),
         completed_at=_optional_text(row["completed_at"]),
     )
 

@@ -130,6 +130,11 @@ def run(size: int, iterations: int, warmup: int, out: Path) -> None:
         "filtered": "?username=甲&user_id=owner&project_name=复刻&status_group=failed",
         "summary": "/summary",
         "diagnostics": "?diagnostics=true",
+        "diagnostic_deep": f"?diagnostics=true&offset={size // 2}",
+        "diagnostic_category": "?diagnostics=true&failure_category=UNCLASSIFIED&limit=20",
+        "source_summary": "/summary?record_type=SOURCE_FRAME_AI_SCORE",
+        "source": "?record_type=SOURCE_FRAME_AI_SCORE&offset=25",
+        "empty": "?offset=999999",
         "category": "?failure_category=UNCLASSIFIED",
         "auditor": "?record_type=VIDEO&status=FAILED",
     }
@@ -158,6 +163,13 @@ def run(size: int, iterations: int, warmup: int, out: Path) -> None:
                     body = response.json()
                     if name in {"first", "deep", "summary"}:
                         assert body["total"] == 9 * size
+                    if name == "empty":
+                        assert body["total"] == 9 * size and body["items"] == []
+                    if name == "diagnostic_category":
+                        assert body["items"] and all(
+                            row["failure_category"] in (None, "UNCLASSIFIED")
+                            for row in body["items"]
+                        )
                     if name == "auditor":
                         assert body["items"] and all(
                             item["error_message"] is None and not item["has_preview"]
