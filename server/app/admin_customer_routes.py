@@ -1217,7 +1217,7 @@ MAX_CUSTOMER_PAGE_SIZE = 100
 
 CUSTOMER_ACCOUNT_FROM = (
     "FROM users u LEFT JOIN LATERAL ("
-    "SELECT u.id AS user_id, COALESCE(a.id, u.id) AS id, "
+    "SELECT COALESCE(a.id, u.id) AS id, "
     "COALESCE(a.activated_at, u.created_at) AS activated_at, a.code_id "
     "FROM (SELECT 1) anchor LEFT JOIN LATERAL ("
     "SELECT binding.id, binding.activated_at, binding.code_id "
@@ -1648,7 +1648,7 @@ def list_customers(
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             rows = conn.execute(
                 (SINGLE_CUSTOMER_FACTS_CTE if user_id.strip() else CUSTOMER_FACTS_CTE)
-                + ", scoped AS (SELECT aca.user_id, u.username, u.display_name, aca.activated_at, "
+                + ", scoped AS (SELECT u.id, u.username, u.display_name, aca.activated_at, "
                 "COALESCE(ac.id, ''), COALESCE(ac.masked_code, '账号注册'), "
                 f"{_CUSTOMER_STATUS_SQL}, "
                 "COALESCE(w.available_credits, 0), COALESCE(w.reserved_credits, 0), "
@@ -1675,7 +1675,7 @@ def list_customers(
                 + CUSTOMER_ACCOUNT_FROM
                 + "LEFT JOIN (SELECT user_id, COUNT(*) AS slots_used FROM customer_devices "
                 "  WHERE status = 'BOUND' GROUP BY user_id) devices "
-                "  ON devices.user_id = aca.user_id "
+                "  ON devices.user_id = u.id "
                 "LEFT JOIN ("
                 "  SELECT gb.created_by_user_id AS user_id, "
                 "    COUNT(*) AS generation_total, "
@@ -1699,7 +1699,7 @@ def list_customers(
                 "  FROM generation_batches gb "
                 "  JOIN generation_tasks gt ON gt.batch_id = gb.id "
                 "  GROUP BY gb.created_by_user_id"
-                ") usage ON usage.user_id = aca.user_id "
+                ") usage ON usage.user_id = u.id "
                 "LEFT JOIN (SELECT owner_user_id AS user_id, COUNT(*) AS total, "
                 " COUNT(*) FILTER (WHERE status = 'SUCCEEDED') AS succeeded, "
                 " COUNT(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED')) AS failed, "
@@ -1708,11 +1708,11 @@ def list_customers(
                 " COUNT(*) FILTER (WHERE status IN "
                 " ('SUBMISSION_UNCERTAIN', 'ARCHIVE_FAILED')) AS attention "
                 " FROM oral_tasks GROUP BY owner_user_id) oral_usage "
-                " ON oral_usage.user_id = aca.user_id "
+                " ON oral_usage.user_id = u.id "
                 # 客户标注（方案 P2-3）：标签/备注/负责人。空标注不落行，LEFT JOIN
                 # 天然给出零值；负责人是管理员账号，取用户名供列表直接展示。
                 "LEFT JOIN customer_annotations annotation "
-                "  ON annotation.user_id = aca.user_id "
+                "  ON annotation.user_id = u.id "
                 "LEFT JOIN users owner ON owner.id = annotation.owner_user_id "
                 + _CUSTOMER_LIST_JOINS
                 # 当前权益：生效中的专项折扣；费率原值返回，折文案在 Python 侧
@@ -1720,7 +1720,7 @@ def list_customers(
                 + "LEFT JOIN ("
                 "  SELECT d.user_id, MIN(d.discount_rate) AS discount_rate "
                 "  FROM customer_discounts d WHERE d.is_active GROUP BY d.user_id"
-                ") benefit ON benefit.user_id = aca.user_id "
+                ") benefit ON benefit.user_id = u.id "
                 f"WHERE {' AND '.join(clauses)}"
                 + f"""
                 ), summary AS (

@@ -3397,9 +3397,11 @@ def test_customer_text_times_preserve_offsets(client: TestClient) -> None:
         conn.execute("SET TIME ZONE 'Asia/Shanghai'")
         rows = conn.execute(
             "SELECT " + utc_text_timestamp("value") + " FROM (VALUES ('2026-10-02T05:00:00'),"
-            "('2026-10-02T13:00:00+08:00'),('2026-10-02T05:00:00Z')) times(value)"
+            "('2026-10-02T13:00:00+08:00'),('2026-10-02T05:00:00Z'),"
+            "('2026-10-02 13:00:00+08'),('2026-10-02 05:00:00+00'),"
+            "('2026-10-02 00:00:00-05:00')) times(value)"
         ).fetchall()
-    assert rows[0][0] == rows[1][0] == rows[2][0]
+    assert len({row[0] for row in rows}) == 1
     assert rows[0][0].timestamp() == 1790917200
 
 

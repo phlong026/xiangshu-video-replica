@@ -11,7 +11,8 @@ CustomerAttention = Literal["", "low_balance", "recent_failure", "inactive"]
 def utc_text_timestamp(column: str) -> str:
     """Legacy naive strings mean UTC; preserve explicit offsets from the PG clock."""
     return (
-        f"({column} || CASE WHEN {column} ~ '(Z|[+-][0-9]{{2}}(:?[0-9]{{2}})?)$' "
+        f"({column} || CASE WHEN right({column},3) IN ('+08','+00') "
+        f"OR {column} ~ '(Z|[+-][0-9]{{2}}(:?[0-9]{{2}})?)$' "
         "THEN '' ELSE '+00:00' END)::timestamptz"
     )
 
@@ -51,16 +52,15 @@ for _table, _label in [("oral_avatars", "数字人克隆"), ("oral_voices", "音
 
 
 def _customer_facts_cte(*, single: bool) -> str:
-    # 单客户允许 PG 将用户条件下推到各任务表。全量统计则复用一次任务扫描。
+    # 单客户将过滤条件下推到各表。全量留存先固定活动时间，避免筛选、分月重复解析。
     mode = "NOT MATERIALIZED " if single else ""
     return f"""
 WITH customer_task_facts AS {mode}({" UNION ALL ".join(_FACT_BRANCHES)}),
-customer_activity_facts AS (
+customer_activity_facts AS {mode or "MATERIALIZED "}(
  SELECT user_id, {utc_text_timestamp("created_at")} AS created_at
  FROM wallet_transactions
  UNION ALL SELECT user_id, created_at FROM customer_task_facts
- UNION ALL SELECT user_id, created_at::timestamptz FROM customer_session_events
- WHERE event IN ('LOGIN','HEARTBEAT')
+ UNION ALL SELECT user_id, created_at FROM admin_session_activity
 )
 """
 
@@ -108,18 +108,18 @@ def append_annotation_filters(
     if tag:
         clauses.append(
             "EXISTS (SELECT 1 FROM customer_annotations ca "
-            "WHERE ca.user_id = aca.user_id AND ca.tags_json @> %s::jsonb)"
+            "WHERE ca.user_id = u.id AND ca.tags_json @> %s::jsonb)"
         )
         params.append(json.dumps([tag], ensure_ascii=False))
     owner = owner_user_id.strip()
     if owner == OWNER_FILTER_NONE:
         clauses.append(
             "NOT EXISTS (SELECT 1 FROM customer_annotations ca "
-            "WHERE ca.user_id = aca.user_id AND ca.owner_user_id IS NOT NULL)"
+            "WHERE ca.user_id = u.id AND ca.owner_user_id IS NOT NULL)"
         )
     elif owner:
         clauses.append(
             "EXISTS (SELECT 1 FROM customer_annotations ca "
-            "WHERE ca.user_id = aca.user_id AND ca.owner_user_id = %s)"
+            "WHERE ca.user_id = u.id AND ca.owner_user_id = %s)"
         )
         params.append(owner)
