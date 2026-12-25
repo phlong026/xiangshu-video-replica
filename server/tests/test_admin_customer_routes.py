@@ -3076,6 +3076,9 @@ def test_suspend_rejects_blank_reason_and_missing_user(client: TestClient) -> No
 
 
 def test_customer_attention_is_global_sorted_and_matches_export(client: TestClient) -> None:
+    import csv
+    import io
+
     with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
         for index in range(25):
             conn.execute(
@@ -3119,6 +3122,29 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
         assert filtered.status_code == 200, filtered.text
         assert filtered.json()["total"] == expected
         assert filtered.json()["attention_counts"] == page.json()["attention_counts"]
+        past_end = client.get(
+            "/api/control/customers",
+            params={**params, "attention": attention, "offset": expected},
+            headers=headers,
+        ).json()
+        assert past_end["items"] == [] and past_end["total"] == expected
+        assert past_end["attention_counts"] == page.json()["attention_counts"]
+    empty = client.get(
+        "/api/control/customers", params={**params, "username": "scope-%"}, headers=headers
+    ).json()
+    assert empty["items"] == [] and empty["total"] == 0
+    assert empty["attention_counts"] == {"low_balance": 0, "recent_failure": 0, "inactive": 0}
+    no_failures = client.get(
+        "/api/control/customers",
+        params={**params, "balance_min": 50, "attention": "recent_failure"},
+        headers=headers,
+    ).json()
+    assert no_failures["items"] == [] and no_failures["total"] == 0
+    assert no_failures["attention_counts"] == {
+        "low_balance": 0,
+        "recent_failure": 0,
+        "inactive": 24,
+    }
     target = client.get(
         "/api/control/customers",
         params={"user_id": "scope-24", "low_balance_threshold": 50},
@@ -3147,6 +3173,24 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
     )
     assert exported.status_code == 200, exported.text
     assert "scope-24" in exported.text and "scope-23" not in exported.text
+    filters = {
+        "username": "公司",
+        "status": "active",
+        "attention": "inactive",
+        "balance_min": 50,
+        "owner_user_id": "none",
+        "sort": "last_active",
+        "direction": "asc",
+    }
+    filtered = client.get(
+        "/api/control/customers", params={**filters, "limit": 50}, headers=headers
+    ).json()
+    exported = client.get("/api/control/customers.csv", params=filters, headers=headers)
+    assert exported.status_code == 200, exported.text
+    assert filtered["total"] == 24
+    assert [row["username"] for row in csv.DictReader(io.StringIO(exported.text))] == [
+        row["username"] for row in filtered["items"]
+    ]
     for sort in ["recharge", "month_consumed", "last_active"]:
         for direction in ["asc", "desc"]:
             ids = []

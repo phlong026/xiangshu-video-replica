@@ -134,6 +134,21 @@ def test_twelve_video_preparation_estimate_reads_new_price_and_deduplicates(clie
     ).json()
     assert updated["unitCostFen"] == 5 and updated["dataCostMaxFen"] == 180
     assert updated["snapshot"] != first["snapshot"] and updated["totalCostFen"] is None
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "INSERT INTO viral_media_preparations"
+            "(id,platform,video_id,media_kind,status,storage_uri)"
+            " VALUES ('ready','wechat_channels','cost-video-0','video','SUCCEEDED','fake://ready')"
+        )
+    body["items"].append({"platform": "douyin", "video_id": "admin-video/opaque=id"})
+    mixed = client.post("/api/control/viral/operations/estimate", headers=headers, json=body).json()
+    assert mixed["logicalCallsMax"] == 11 and mixed["reusedVideos"] == 1
+    assert mixed["mediaDownloadsMax"] == 12
+    body["items"].append({"platform": "douyin", "video_id": "cost-video-0"})
+    missing = client.post("/api/control/viral/operations/estimate", headers=headers, json=body)
+    assert (
+        missing.status_code == 404 and missing.json()["detail"]["code"] == "VIRAL_VIDEO_NOT_FOUND"
+    )
 
 
 SESSIONS_PATH = "/api/control/customers/{user_id}/sessions"
@@ -2596,6 +2611,14 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
     assert business["customerTotal"] == 2 and business["knownRevenueFen"] == 175
     assert business["revenueFen"] is None and business["unknownRevenueOperations"] == 1
     assert business["chargedCredits"] == 12
+    assert business["customers"][1]["name"] == "独立客户"
+    assert {a["id"] for a in business["customers"][0]["actors"]} == {"customer_u", "sub_u"}
+    page = client.get(
+        "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details?offset=1&limit=1",
+        headers=headers,
+    ).json()["business"]
+    assert page["customers"] == business["customers"][1:]
+    assert page["customerTotal"] == 2 and page["chargedCredits"] == business["chargedCredits"]
     assert body["media"]["audio"]["ready"] is True and body["media"]["video"]["ready"] is False
     assert body["copy"] is None and business["collectionCostFen"] is None
     assert (
@@ -2605,6 +2628,53 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
         ).json()["business"]["customers"]
         == []
     )
+
+
+def test_usage_respects_settlement_opaque_ids_and_managed_scope(client, route_state):
+    headers = _admin_session(client, "auditor_u")
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES ('旧:主','former','旧','user')"
+        )
+        for vid in ("a:b/opaque=id", "b/opaque=id", "private"):
+            conn.execute(
+                "INSERT INTO viral_videos(platform,video_id,title) VALUES ('douyin',%s,%s)",
+                (vid, vid),
+            )
+            if vid != "private":
+                _managed_video_source(conn, vid)
+        conn.execute(
+            "INSERT INTO viral_video_favorites(user_id,platform,video_id) VALUES "
+            "('customer_u','douyin','admin-video/opaque=id'),"
+            "('customer_u','douyin','a:b/opaque=id'),('customer_u','douyin','private')"
+        )
+        for key, service, source in [
+            ("history", "viral_detail", "viral-detail:旧:主:douyin:a:b/opaque=id"),
+            ("wrong-owner", "viral_copy", "viral-copy:旧:主:douyin:b/opaque=id"),
+            ("wrong-service", "viral_copy", "viral-detail:customer_u:douyin:b/opaque=id"),
+        ]:
+            conn.execute(
+                "INSERT INTO billing_operations(id,user_id,service,module,source_id,"
+                "pricing_snapshot_json,unit,budget_units,state,completed_at) "
+                "VALUES(%s,'customer_u',%s,'viral',%s,'{}','call',1,'SUCCEEDED',now())",
+                (key, service, source),
+            )
+        conn.execute(
+            "INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,"
+            "billing_operation_id,billing_round,idempotency_key,auth_source) VALUES "
+            "('settlement','旧:主','SETTLE',0,-3,'history',1,'settlement','internal')"
+        )
+    path = "/api/control/viral/videos?sort=usage&limit=1"
+    for offset, vid in enumerate(["a:b/opaque=id", "admin-video/opaque=id"]):
+        result = client.get(f"{path}&has_usage=true&offset={offset}", headers=headers).json()
+        assert result["total"] == 2
+        item = result["items"][0]
+        assert item["video_id"] == vid and item["usage_favorite_count"] == 1
+        assert item["usage_detail_count"] == 1 - offset and item["usage_copy_count"] == 0
+    empty = client.get(f"{path}&has_usage=true&offset=2", headers=headers).json()
+    assert empty["items"] == [] and empty["total"] == 2
+    unused = client.get(f"{path}&has_usage=false", headers=headers).json()
+    assert unused["total"] == 1 and unused["items"][0]["video_id"] == "b/opaque=id"
 
 
 def _use_admin_search_source(monkeypatch: pytest.MonkeyPatch) -> list[str]:

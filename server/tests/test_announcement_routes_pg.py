@@ -296,6 +296,14 @@ def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
     assert result.json()["total"] == 1
     filtered_stages = {row["stage"] for row in result.json()["distribution"]}
     assert filtered_stages == {"new", "active"}
+    for stage, total in [(" new ", 1), ("dormant", 0), ("", 2)]:
+        empty = client.get(
+            "/api/control/customers/lifecycle",
+            params={"stage": stage, "offset": 2},
+            headers=headers,
+        ).json()
+        assert empty["items"] == [] and empty["total"] == total
+        assert empty["distribution"] == result.json()["distribution"]
 
     paged = client.get(
         "/api/control/customers/lifecycle",
@@ -592,6 +600,7 @@ def test_customer_retention_sql_runs_and_buckets(client: TestClient) -> None:
     assert len(body["cohorts"]) >= 1
     current = [c for c in body["cohorts"] if c["cohort"].startswith("20")]
     assert current, "至少应有一个队列"
+    assert current[0]["size"] == 1 and current[0]["activeByMonth"] == {}
     # 队列 size 与活跃矩阵都来自同一批用户，size 不得小于活跃数。
     for cohort in body["cohorts"]:
         active_total = sum(cohort["activeByMonth"].values())
