@@ -17,6 +17,7 @@ import json
 import logging
 import socket
 import ssl
+import struct
 import tempfile
 import threading
 import time
@@ -496,6 +497,256 @@ def _probe_video_duration_ms(path: Path) -> int | None:
     if metadata.duration_seconds <= 0:
         return None
     return round(metadata.duration_seconds * 1000)
+
+
+_RANGE_INITIAL_BYTES = 256 * 1024
+_RANGE_MAX_BYTES = 4 * 1024 * 1024
+_RANGE_TIMEOUT_SECONDS = 5.0
+_MAX_MS_DURATION = 24 * 60 * 60 * 1000
+
+
+def _parse_content_range_total(header: str | None, expected_start: int) -> int | None:
+    if not header:
+        return None
+    parts = header.strip().split()
+    if len(parts) != 2 or parts[0].lower() != "bytes" or "/" not in parts[1]:
+        return None
+    span, total_raw = parts[1].split("/", 1)
+    if "-" not in span or not total_raw.isdigit():
+        return None
+    start_raw, end_raw = span.split("-", 1)
+    if not start_raw.isdigit() or not end_raw.isdigit():
+        return None
+    start_val, end_val, total_val = int(start_raw), int(end_raw), int(total_raw)
+    if start_val != expected_start or end_val < start_val or total_val <= end_val:
+        return None
+    return total_val
+
+
+def _fetch_byte_range(
+    url: str,
+    *,
+    start: int,
+    end: int,
+    extra_headers: Mapping[str, str] | None,
+    timeout_seconds: float,
+    max_bytes: int,
+    connection_factory: Callable[[str, str, int, str, float], http.client.HTTPConnection],
+) -> tuple[bytes, int | None, str] | None:
+    if start < 0 or end < start or max_bytes <= 0:
+        return None
+    limit = min(end - start + 1, max_bytes)
+    effective_end = start + limit - 1
+    current_url = url
+    for _redirect in range(6):
+        scheme, hostname, port, connect_ip = _resolve_public_http_url(current_url)
+        parsed = urlsplit(current_url)
+        target = parsed.path or "/"
+        if parsed.query:
+            target += f"?{parsed.query}"
+        host_header = f"[{hostname}]" if ":" in hostname else hostname
+        if port != (443 if scheme == "https" else 80):
+            host_header = f"{host_header}:{port}"
+        connection = connection_factory(scheme, hostname, port, connect_ip, timeout_seconds)
+        try:
+            headers = {
+                "Host": host_header,
+                "User-Agent": _USER_AGENT,
+                "Range": f"bytes={start}-{effective_end}",
+            }
+            if extra_headers:
+                headers.update(extra_headers)
+            connection.request("GET", target, headers=headers)
+            response = connection.getresponse()
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.headers.get("Location")
+                if not location:
+                    return None
+                next_url = urljoin(current_url, location)
+                if scheme == "https" and urlsplit(next_url).scheme != "https":
+                    return None
+                current_url = next_url
+                continue
+            if response.status not in {200, 206}:
+                return None
+            total_size: int | None = None
+            if response.status == 206:
+                total_size = _parse_content_range_total(
+                    response.headers.get("Content-Range"), start
+                )
+            elif start != 0:
+                # 源站忽略 Range 从 0 返回时，后续切片请求无意义，直接放弃。
+                return None
+            else:
+                declared = response.headers.get("Content-Length")
+                if declared and declared.isdigit():
+                    total_size = int(declared)
+            buf = bytearray()
+            while len(buf) < limit:
+                chunk = response.read(min(64 * 1024, limit - len(buf)))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if not buf:
+                return None
+            return bytes(buf), total_size, current_url
+        finally:
+            connection.close()
+    return None
+
+
+def _iter_mp4_boxes(data: bytes, *, start: int = 0) -> Iterator[tuple[int, int | None, int, bytes]]:
+    """逐个枚举 MP4 box；返回 ``(offset, box_size_or_None, header_size, box_type)``."""
+    offset = start
+    length = len(data)
+    while offset + 8 <= length:
+        size32, box_type = struct.unpack_from(">I4s", data, offset)
+        header_size = 8
+        box_size: int | None
+        if size32 == 1:
+            if offset + 16 > length:
+                return
+            box_size = struct.unpack_from(">Q", data, offset + 8)[0]
+            header_size = 16
+        elif size32 == 0:
+            box_size = None
+        else:
+            box_size = size32
+        if box_size is not None and box_size < header_size:
+            return
+        yield offset, box_size, header_size, box_type
+        if box_size is None:
+            return
+        offset += box_size
+
+
+def _parse_mvhd_duration_ms(moov_bytes: bytes) -> int | None:
+    """从完整 ``moov`` box 内解析 ``mvhd`` 电影头时长（毫秒）."""
+    if len(moov_bytes) < 16 or moov_bytes[4:8] != b"moov":
+        return None
+    size32 = struct.unpack_from(">I", moov_bytes, 0)[0]
+    header_size = 16 if size32 == 1 else 8
+    for offset, box_size, child_header, box_type in _iter_mp4_boxes(moov_bytes, start=header_size):
+        if box_type != b"mvhd":
+            continue
+        payload_start = offset + child_header
+        payload_end = offset + box_size if box_size is not None else len(moov_bytes)
+        if payload_end > len(moov_bytes) or payload_start + 20 > payload_end:
+            return None
+        version = moov_bytes[payload_start]
+        if version == 0:
+            timescale, duration = struct.unpack_from(">II", moov_bytes, payload_start + 12)
+            if duration == 0xFFFFFFFF:
+                return None
+        elif version == 1:
+            if payload_start + 32 > payload_end:
+                return None
+            timescale, duration = struct.unpack_from(">IQ", moov_bytes, payload_start + 20)
+            if duration == 0xFFFFFFFFFFFFFFFF:
+                return None
+        else:
+            return None
+        if timescale <= 0 or duration <= 0:
+            return None
+        ms = round(duration * 1000 / timescale)
+        return ms if 0 < ms <= _MAX_MS_DURATION else None
+    return None
+
+
+def _probe_bytes_with_ffprobe(data: bytes) -> int | None:
+    with tempfile.TemporaryDirectory(prefix="viral-range-probe-") as directory:
+        path = Path(directory) / "source.mp4"
+        path.write_bytes(data)
+        return _probe_video_duration_ms(path)
+
+
+def probe_remote_video_duration_ms(
+    url: str,
+    *,
+    extra_headers: Mapping[str, str] | None = None,
+    timeout_seconds: float = _RANGE_TIMEOUT_SECONDS,
+    initial_bytes: int = _RANGE_INITIAL_BYTES,
+    max_bytes: int = _RANGE_MAX_BYTES,
+    connection_factory: Callable[[str, str, int, str, float], http.client.HTTPConnection]
+    | None = None,
+) -> int | None:
+    """通过受控 HTTP Range 拉取 MP4 ``moov`` 头部探测时长（毫秒）.
+
+    仅用于预检弹窗提前展示真实时长：复用 ``_resolve_public_http_url`` 与
+    ``_pinned_connection`` 保持 SSRF/TLS 钉住防护，单次有界且失败静默返回 None，
+    绝不阻塞预检主流程；最终入库仍以转存落盘后的 ``ffprobe`` 实测为准。
+    """
+    factory = connection_factory or _pinned_connection
+    try:
+        first = _fetch_byte_range(
+            url,
+            start=0,
+            end=max(1, min(initial_bytes, max_bytes)) - 1,
+            extra_headers=extra_headers,
+            timeout_seconds=timeout_seconds,
+            max_bytes=max_bytes,
+            connection_factory=factory,
+        )
+        if first is None:
+            return None
+        head, total_size, resolved_url = first
+        if len(head) < 12 or head[4:8] != b"ftyp":
+            return None
+        remaining_budget = max_bytes - len(head)
+        for offset, box_size, _hdr, box_type in _iter_mp4_boxes(head):
+            if box_type == b"moov":
+                if box_size is None:
+                    return None
+                moov_end = offset + box_size
+                if moov_end <= len(head):
+                    duration = _parse_mvhd_duration_ms(head[offset:moov_end])
+                    return duration if duration is not None else _probe_bytes_with_ffprobe(head)
+                needed = moov_end - len(head)
+                if needed > remaining_budget:
+                    return None
+                more = _fetch_byte_range(
+                    resolved_url,
+                    start=len(head),
+                    end=moov_end - 1,
+                    extra_headers=extra_headers,
+                    timeout_seconds=timeout_seconds,
+                    max_bytes=remaining_budget,
+                    connection_factory=factory,
+                )
+                if more is None:
+                    return None
+                full = head + more[0]
+                if len(full) < moov_end:
+                    return None
+                duration = _parse_mvhd_duration_ms(full[offset:moov_end])
+                return duration if duration is not None else _probe_bytes_with_ffprobe(full)
+            if box_type == b"mdat" and box_size is not None:
+                # 常见非 faststart MP4：moov 紧跟 mdat 在文件尾部。
+                tail_start = offset + box_size
+                if total_size is not None and 0 < tail_start < total_size:
+                    tail_len = total_size - tail_start
+                    if tail_len <= remaining_budget:
+                        tail = _fetch_byte_range(
+                            resolved_url,
+                            start=tail_start,
+                            end=total_size - 1,
+                            extra_headers=extra_headers,
+                            timeout_seconds=timeout_seconds,
+                            max_bytes=remaining_budget,
+                            connection_factory=factory,
+                        )
+                        if tail is not None:
+                            for t_off, t_size, _t_hdr, t_type in _iter_mp4_boxes(tail[0]):
+                                if t_type == b"moov" and t_size is not None:
+                                    t_end = t_off + t_size
+                                    if t_end <= len(tail[0]):
+                                        return _parse_mvhd_duration_ms(tail[0][t_off:t_end])
+                return None
+        return _probe_bytes_with_ffprobe(head)
+    except Exception as exc:  # noqa: BLE001 - 远端 CDN/网络异常不影响预检主流程
+        # 不记录 URL，避免签名参数进日志。
+        logger.warning("Remote video duration probe failed: %s", type(exc).__name__)
+        return None
 
 
 class ViralMediaPipeline:

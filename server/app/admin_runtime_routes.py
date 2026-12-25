@@ -1510,6 +1510,20 @@ def resolve_viral_link_for_admin(
         resolved = resolver.resolve(normalized_url, purpose="replica")
     except ViralLinkError as exc:
         raise http_error(exc.status_code, exc.code, exc.message) from exc
+    duration_ms = resolved.duration_ms
+    if duration_ms <= 0 and resolved.video_url:
+        from app.viral_media import probe_remote_video_duration_ms
+
+        probe_headers = (
+            {"Referer": "https://channels.weixin.qq.com/"}
+            if resolved.platform == "wechat_channels"
+            else None
+        )
+        probed_duration_ms = probe_remote_video_duration_ms(
+            resolved.video_url, extra_headers=probe_headers
+        )
+        if probed_duration_ms and probed_duration_ms > 0:
+            duration_ms = probed_duration_ms
     meta = resolved.metadata
     return {
         "platform": resolved.platform,
@@ -1519,7 +1533,7 @@ def resolve_viral_link_for_admin(
         "authorAvatar": meta.author_avatar,
         "verified": meta.verified,
         "coverUrl": resolved.cover_url,
-        "durationMs": resolved.duration_ms,
+        "durationMs": duration_ms,
         "likes": meta.likes,
         "comments": meta.comments,
         "shares": meta.shares,
