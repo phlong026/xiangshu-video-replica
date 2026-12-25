@@ -6813,6 +6813,16 @@ def refresh_batch_status(conn: BusinessConnection, *, batch_id: str) -> None:
         _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
 
 
+class _ProgressTask(BaseModel):
+    status: str
+    archive_status: str
+    quality_status: str
+    quality_issue_codes: list[str]
+    superseded_by_task_id: str | None
+    # 历史坏快照必须和详情读取一样阻止提交，不能静默推进批次。
+    prompt_snapshot: dict[str, Any] | None
+
+
 def _refresh_batch_status_in_transaction(
     conn: BusinessConnection,
     *,
@@ -6820,38 +6830,26 @@ def _refresh_batch_status_in_transaction(
 ) -> None:
     rows = conn.execute(
         """
-        SELECT
-            id,
-            status,
-            archive_status,
-            quality_status,
-            quality_issue_codes,
-            result_asset_id,
-            provider,
-            model,
-            provider_task_id,
-            provider_result_url,
-            attempt,
-            archive_retry_count,
-            estimated_cost,
-            actual_cost,
-            error_code,
-            error_message_redacted,
-            submitted_at,
-            started_at,
-            completed_at,
-            retry_of_task_id,
-            superseded_by_task_id,
-            superseded_at,
-            retry_reason,
-            retry_requested_at,
-            prompt_snapshot_json
+        SELECT status, archive_status, quality_status, quality_issue_codes,
+               superseded_by_task_id, prompt_snapshot_json
         FROM generation_tasks
         WHERE batch_id = %s
         """,
         (batch_id,),
     ).fetchall()
-    progress = calculate_progress([task_result(row) for row in rows])
+    progress = calculate_progress(
+        [
+            _ProgressTask(
+                status=row["status"],
+                archive_status=row["archive_status"],
+                quality_status=row["quality_status"],
+                quality_issue_codes=parse_json_list(row["quality_issue_codes"]),
+                superseded_by_task_id=row["superseded_by_task_id"],
+                prompt_snapshot=_prompt_snapshot(row),
+            )
+            for row in rows
+        ]
+    )
     conn.execute(
         """
         UPDATE generation_batches
@@ -7109,35 +7107,20 @@ def persist_generation_result_archive(
         return get_task_result(conn, task_id)
 
 
+# 列表不能读取提示词快照，详情仅在相同的任务字段之外增加快照。
+_TASK_SUMMARY_COLUMNS = """
+    id, status, archive_status, quality_status, quality_issue_codes,
+    result_asset_id, provider, model, provider_task_id, provider_result_url,
+    attempt, archive_retry_count, estimated_cost, actual_cost, error_code,
+    error_message_redacted, submitted_at, started_at, completed_at,
+    retry_of_task_id, superseded_by_task_id, superseded_at, retry_reason, retry_requested_at
+"""
+
+
 def get_task_result(conn: BusinessConnection, task_id: str) -> TaskResult:
     row = conn.execute(
-        """
-        SELECT
-            id,
-            status,
-            archive_status,
-            quality_status,
-            quality_issue_codes,
-            result_asset_id,
-            provider,
-            model,
-            provider_task_id,
-            provider_result_url,
-            attempt,
-            archive_retry_count,
-            estimated_cost,
-            actual_cost,
-            error_code,
-            error_message_redacted,
-            submitted_at,
-            started_at,
-            completed_at,
-            retry_of_task_id,
-            superseded_by_task_id,
-            superseded_at,
-            retry_reason,
-            retry_requested_at,
-            prompt_snapshot_json
+        f"""
+        SELECT {_TASK_SUMMARY_COLUMNS}, prompt_snapshot_json
         FROM generation_tasks
         WHERE id = %s
         """,
@@ -7284,32 +7267,7 @@ def list_generation_batches(
     placeholders = ", ".join("%s" for _ in batch_ids)
     task_rows = conn.execute(
         f"""
-        SELECT
-            task.batch_id,
-            task.id,
-            task.status,
-            task.archive_status,
-            task.quality_status,
-            task.quality_issue_codes,
-            task.result_asset_id,
-            task.provider,
-            task.model,
-            task.provider_task_id,
-            task.provider_result_url,
-            task.attempt,
-            task.archive_retry_count,
-            task.estimated_cost,
-            task.actual_cost,
-            task.error_code,
-            task.error_message_redacted,
-            task.submitted_at,
-            task.started_at,
-            task.completed_at,
-            task.retry_of_task_id,
-            task.superseded_by_task_id,
-            task.superseded_at,
-            task.retry_reason,
-            task.retry_requested_at
+        SELECT task.batch_id, {_TASK_SUMMARY_COLUMNS}
         FROM generation_tasks AS task
         WHERE task.batch_id IN ({placeholders})
         ORDER BY task.created_at, task.id
@@ -7484,33 +7442,8 @@ def get_generation_batch(
                 ) from exc
             raise
     rows = conn.execute(
-        """
-        SELECT
-            id,
-            status,
-            archive_status,
-            quality_status,
-            quality_issue_codes,
-            result_asset_id,
-            provider,
-            model,
-            provider_task_id,
-            provider_result_url,
-            attempt,
-            archive_retry_count,
-            estimated_cost,
-            actual_cost,
-            error_code,
-            error_message_redacted,
-            submitted_at,
-            started_at,
-            completed_at,
-            retry_of_task_id,
-            superseded_by_task_id,
-            superseded_at,
-            retry_reason,
-            retry_requested_at,
-            prompt_snapshot_json
+        f"""
+        SELECT {_TASK_SUMMARY_COLUMNS}, prompt_snapshot_json
         FROM generation_tasks
         WHERE batch_id = %s
         ORDER BY created_at, id
@@ -8676,7 +8609,7 @@ def generation_price_quote(
     )
 
 
-def calculate_progress(tasks: Sequence[TaskSummary]) -> BatchProgress:
+def calculate_progress(tasks: Sequence[TaskSummary | _ProgressTask]) -> BatchProgress:
     counts = {
         "pending": 0,
         "submitting": 0,
@@ -8698,7 +8631,6 @@ def calculate_progress(tasks: Sequence[TaskSummary]) -> BatchProgress:
     for task in tasks:
         status = task.status
         archive_status = task.archive_status
-        needs_attention = False
         if status == "FAILED":
             historical_counts["failed"] += 1
         if archive_status == "ARCHIVE_FAILED":
@@ -8722,22 +8654,13 @@ def calculate_progress(tasks: Sequence[TaskSummary]) -> BatchProgress:
         elif status == "CANCELLED":
             counts["cancelled"] += 1
             terminal_count += 1
-        elif status == "SUBMISSION_UNCERTAIN":
-            # Paid-protection state: never counted as pending; needs attention.
-            pass
-        elif status == "SUBMITTING":
-            counts["submitting"] += 1
-        elif status == "QUEUED":
-            counts["queued"] += 1
-        elif status == "RUNNING":
-            counts["running"] += 1
-        elif status == "ARCHIVING":
-            counts["archiving"] += 1
-        else:
+        elif status in {"SUBMITTING", "QUEUED", "RUNNING", "ARCHIVING"}:
+            counts[status.lower()] += 1
+        elif status != "SUBMISSION_UNCERTAIN":
             counts["pending"] += 1
-        if status == "SUBMISSION_UNCERTAIN" or archive_status == "ARCHIVE_FAILED":
-            needs_attention = True
-        if needs_attention and task.superseded_by_task_id is None:
+        if task.superseded_by_task_id is None and (
+            status == "SUBMISSION_UNCERTAIN" or archive_status == "ARCHIVE_FAILED"
+        ):
             counts["needs_attention"] += 1
 
     total_count = len(tasks)
@@ -8815,26 +8738,26 @@ def batch_status(stored_status: str, progress: BatchProgress) -> str:
     return stored_status
 
 
+def _prompt_snapshot(row: BusinessRow) -> Any:
+    value = row["prompt_snapshot_json"]
+    return None if value is None else json.loads(str(value))
+
+
 def task_result(row: BusinessRow) -> TaskResult:
-    summary = task_summary(row)
-    prompt_snapshot = (
-        None
-        if row["prompt_snapshot_json"] is None
-        else json.loads(str(row["prompt_snapshot_json"]))
-    )
-    return TaskResult(
-        **summary.model_dump(),
-        prompt_snapshot=prompt_snapshot,
-    )
+    return TaskResult(**_task_fields(row), prompt_snapshot=_prompt_snapshot(row))
 
 
 def task_summary(row: BusinessRow) -> TaskSummary:
+    return TaskSummary(**_task_fields(row))
+
+
+def _task_fields(row: BusinessRow) -> dict[str, Any]:
     quality_issue_codes = parse_json_list(row["quality_issue_codes"])
     provider_task_id = optional_text(row["provider_task_id"])
     submitted_at = optional_text(row["submitted_at"])
     started_at = optional_text(row["started_at"])
     completed_at = optional_text(row["completed_at"])
-    return TaskSummary(
+    return dict(
         id=str(row["id"]),
         status=str(row["status"]),
         archive_status=str(row["archive_status"]),
