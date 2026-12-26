@@ -1993,6 +1993,39 @@ def test_batch_replay_preserves_per_wallet_activity_and_owner(route_state: str) 
                 ]
 
 
+@pytest.mark.parametrize("suffix", ["", ".csv"])
+def test_customer_threshold_reuses_query_connection(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    from unittest.mock import Mock
+
+    from app import db_pg
+
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("UPDATE runtime_settings SET customer_low_balance_threshold=73 WHERE id=1")
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,created_at)
+            VALUES ('threshold','threshold','测试','customer','activation_code',now())
+        """)
+    headers = _admin_session(client)
+    path = "/api/control/customers" + suffix
+    params = {"username": "threshold", "attention": "low_balance"}
+    borrow = Mock(wraps=db_pg.get_pg_pool)
+    monkeypatch.setattr(db_pg, "get_pg_pool", borrow)
+    explicit = client.get(path, params={**params, "low_balance_threshold": 0}, headers=headers)
+    calls = borrow.call_count
+    borrow.reset_mock()
+    default = client.get(path, params=params, headers=headers)
+    assert explicit.status_code == default.status_code == 200
+    if suffix:
+        assert "threshold" not in explicit.text and "threshold" in default.text
+    else:
+        assert explicit.json()["low_balance_threshold"] == 0 and explicit.json()["items"] == []
+        assert default.json()["low_balance_threshold"] == 73
+        assert [item["username"] for item in default.json()["items"]] == ["threshold"]
+    assert borrow.call_count == calls > 0
+
+
 def test_tied_customer_pages_keep_global_counts_and_task_corrections(client: TestClient) -> None:
     with psycopg.connect(_t23_dsn()) as conn:
         conn.execute("""

@@ -1586,8 +1586,6 @@ def list_customers(
         owner_user_id=owner_user_id,
         user_id=user_id,
     )
-    # 未显式传阈值时取持久化的运营参数（T29），「余额不足」卡片开箱可用。
-    low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
     page_filter = f"WHERE {attention}" if attention in ATTENTION_SQL else ""
     flags = ", ".join(f"({sql}) AS {key}" for key, sql in ATTENTION_SQL.items())
     scope = (user_id.strip(),) if user_id.strip() else ()
@@ -1596,6 +1594,7 @@ def list_customers(
     order = _customer_order(direction, "sort_value" if metric else "", "activated_at", "sort_id")
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
+            low_balance_threshold = effective_low_balance_threshold(conn, low_balance_threshold)
             rows = conn.execute(
                 (SINGLE_CUSTOMER_FACTS_CTE if scope else CUSTOMER_LIST_FACTS_CTE)
                 + f"""
@@ -1834,7 +1833,7 @@ def export_customers_csv(
                 tag=tag,
                 owner_user_id=owner_user_id,
             )
-            low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
+            low_balance_threshold = effective_low_balance_threshold(conn, low_balance_threshold)
             if attention:
                 clauses.append(ATTENTION_SQL[attention])
                 if attention == "low_balance":
