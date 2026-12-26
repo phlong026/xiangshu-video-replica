@@ -136,6 +136,84 @@ def freeze_confirm_quote(
     return snapshot
 
 
+def expire_confirmation_if_due(conn: BusinessConnection, row: BusinessRow) -> bool:
+    """维护期间冻结确认窗口。由调用方决定过期更新的提交边界。"""
+    awaiting_since = row["awaiting_since"]
+    if awaiting_since is None or not rp.pipeline_enabled(conn):
+        return False
+    elapsed = conn.execute(
+        "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
+        (awaiting_since,),
+    ).fetchone()
+    if elapsed is None or float(elapsed["seconds"]) <= rp.CONFIRM_WINDOW_SECONDS:
+        return False
+    conn.execute(
+        "UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(), "
+        "updated_at = now() WHERE id = %s AND status = %s",
+        (rp.STATUS_EXPIRED, row["id"], rp.STATUS_AWAIT_CONFIRM),
+    )
+    return True
+
+
+def _create_confirmed_batch(
+    conn: BusinessConnection,
+    *,
+    pipeline_id: str,
+    project_id: str,
+    owner_user_id: str,
+    detail: dict[str, object],
+    prompt_version_id: str,
+    first_frame_asset_id: str,
+    duration_seconds: int,
+    quote_token: str | None,
+    max_credits: int,
+    generation_snapshot: dict[str, object] | None = None,
+) -> str:
+    from app.auth import CurrentUser
+    from app.generation import (
+        GenerationBatchRequest,
+        create_generation_batch,
+        lock_prompt_version,
+    )
+
+    actor = CurrentUser(
+        id=owner_user_id,
+        username=owner_user_id,
+        display_name=owner_user_id,
+        role="customer",
+    )
+    lock_prompt_version(
+        conn, project_id=project_id, prompt_version_id=prompt_version_id, actor=actor
+    )
+    pricing = {}
+    key_suffix = "confirm"
+    if generation_snapshot is not None:
+        pricing["authorized_pricing_snapshot"] = generation_snapshot
+        key_suffix = "authorized-generation"
+    batch = create_generation_batch(
+        conn,
+        project_id=project_id,
+        actor=actor,
+        request=GenerationBatchRequest(
+            quote_token=quote_token,
+            max_credits=max_credits,
+            quantity=1,
+            prompt_version_id=prompt_version_id,
+            first_frame_asset_id=first_frame_asset_id,
+            output_duration_seconds=duration_seconds,
+            resolution="768P",
+            ratio="adaptive",
+            provider="metaso",
+            idempotency_key=f"pipeline:{pipeline_id}:{key_suffix}",
+        ),
+        provider_client=None,
+        **pricing,
+    )
+    batch_id = str(batch.id)
+    _sync_replica_batch_title(conn, batch_id, detail)
+    return batch_id
+
+
 def confirm_pipeline(
     conn: BusinessConnection,
     *,
@@ -149,13 +227,6 @@ def confirm_pipeline(
 
     锁序（评审 r8#2）：非锁定读 → 锁 projects → 锁 pipeline → 持锁重验。
     """
-    from app.auth import CurrentUser
-    from app.generation import (
-        GenerationBatchRequest,
-        create_generation_batch,
-        lock_prompt_version,
-    )
-
     # 1) 非锁定读拿 project（锁序要求先锁项目行）。
     pre = conn.execute(
         "SELECT id, project_id, owner_user_id, platform, video_id, status, quote_snapshot, "
@@ -179,19 +250,8 @@ def confirm_pipeline(
     if str(row["status"]) != rp.STATUS_AWAIT_CONFIRM:
         raise _confirm_error("REPLICA_PIPELINE_NOT_AWAITING", "该任务当前不在待确认状态。")
     detail = _stage_detail(row)
-    awaiting_since = row["awaiting_since"]
-    if awaiting_since is not None and rp.pipeline_enabled(conn):
-        elapsed = conn.execute(
-            "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
-            (awaiting_since,),
-        ).fetchone()
-        if elapsed is not None and float(elapsed["seconds"]) > rp.CONFIRM_WINDOW_SECONDS:
-            conn.execute(
-                "UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(), "
-                "updated_at = now() WHERE id = %s AND status = %s",
-                (rp.STATUS_EXPIRED, pipeline_id, rp.STATUS_AWAIT_CONFIRM),
-            )
-            raise _confirm_error("REPLICA_PIPELINE_EXPIRED", "确认窗口已过期，请重新发起。", 410)
+    if expire_confirmation_if_due(conn, row):
+        raise _confirm_error("REPLICA_PIPELINE_EXPIRED", "确认窗口已过期，请重新发起。", 410)
     if detail.get("uncertain") is True:
         raise _confirm_error("REPLICA_PIPELINE_UNCERTAIN", "存在未对账的提交，暂时不可确认。")
     if detail.get("revokedReason"):
@@ -225,35 +285,18 @@ def confirm_pipeline(
     first_frame_asset_id = _first_frame_asset_id(detail)
     if first_frame_asset_id is None:
         raise _confirm_error("REPLICA_PIPELINE_FIRST_FRAME_MISSING", "首帧缺失。")
-    actor = CurrentUser(
-        id=owner_user_id,
-        username=owner_user_id,
-        display_name=owner_user_id,
-        role="customer",
-    )
-    lock_prompt_version(
-        conn, project_id=project_id, prompt_version_id=prompt_version_id, actor=actor
-    )
-    batch = create_generation_batch(
+    batch_id = _create_confirmed_batch(
         conn,
+        pipeline_id=pipeline_id,
         project_id=project_id,
-        actor=actor,
-        request=GenerationBatchRequest(
-            quote_token=quote_token,
-            max_credits=max_credits,
-            quantity=1,
-            prompt_version_id=prompt_version_id,
-            first_frame_asset_id=first_frame_asset_id,
-            output_duration_seconds=duration_seconds,
-            resolution="768P",
-            ratio="adaptive",
-            provider="metaso",
-            idempotency_key=f"pipeline:{pipeline_id}:confirm",
-        ),
-        provider_client=None,
+        owner_user_id=owner_user_id,
+        detail=detail,
+        prompt_version_id=prompt_version_id,
+        first_frame_asset_id=first_frame_asset_id,
+        duration_seconds=duration_seconds,
+        quote_token=quote_token,
+        max_credits=max_credits,
     )
-    batch_id = str(batch.id)
-    _sync_replica_batch_title(conn, batch_id, detail)
     conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s, stage = %s, batch_id = %s,
@@ -286,8 +329,6 @@ def auto_confirm_authorized_pipeline(
     新链路不等待第二次前端确认。锁序固定为 project → pipeline，且批次、
     资金预占与父编排状态在同一个 savepoint/外层事务中推进。
     """
-    from app.auth import CurrentUser
-    from app.generation import GenerationBatchRequest, create_generation_batch, lock_prompt_version
     from app.replica_pipeline_authorization import load_total_authorization
 
     conn.execute("SAVEPOINT replica_authorized_generation")
@@ -342,41 +383,20 @@ def auto_confirm_authorized_pipeline(
         current_detail["scriptVersionId"] = current_script_version_id
         current_detail["promptVersionId"] = prompt_version_id
         current_detail["outputDurationSeconds"] = duration_seconds
-        actor = CurrentUser(
-            id=lease.owner_user_id,
-            username=lease.owner_user_id,
-            display_name=lease.owner_user_id,
-            role="customer",
-        )
-        lock_prompt_version(
-            conn,
-            project_id=lease.project_id,
-            prompt_version_id=prompt_version_id,
-            actor=actor,
-        )
         generation_snapshot = cast(dict[str, object], authorization["generationSnapshot"])
-        max_credits = int(str(generation_snapshot["credits"]))
-        batch = create_generation_batch(
+        batch_id = _create_confirmed_batch(
             conn,
+            pipeline_id=lease.id,
             project_id=lease.project_id,
-            actor=actor,
-            request=GenerationBatchRequest(
-                quote_token=None,
-                max_credits=max_credits,
-                quantity=1,
-                prompt_version_id=prompt_version_id,
-                first_frame_asset_id=first_frame_asset_id,
-                output_duration_seconds=duration_seconds,
-                resolution="768P",
-                ratio="adaptive",
-                provider="metaso",
-                idempotency_key=f"pipeline:{lease.id}:authorized-generation",
-            ),
-            provider_client=None,
-            authorized_pricing_snapshot=generation_snapshot,
+            owner_user_id=lease.owner_user_id,
+            detail=current_detail,
+            prompt_version_id=prompt_version_id,
+            first_frame_asset_id=first_frame_asset_id,
+            duration_seconds=duration_seconds,
+            quote_token=None,
+            max_credits=int(str(generation_snapshot["credits"])),
+            generation_snapshot=generation_snapshot,
         )
-        batch_id = str(batch.id)
-        _sync_replica_batch_title(conn, batch_id, current_detail)
         current_detail["authorizedGenerationBatchId"] = batch_id
         moved = conn.execute(
             """

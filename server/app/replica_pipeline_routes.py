@@ -560,22 +560,22 @@ def mark_replica_guide_seen(request: ReplicaGuideSeenRequest, db: BusinessDbDep)
     return {"show": claimed is not None and not request.previously_seen}
 
 
-def _catalog_duration(
+def _source_duration_ms(
     conn: BusinessConnection, actor: CurrentUser, source: ReplicaTotalQuoteRequest
-) -> int:
-    video = get_viral_video(conn, platform=source.platform, video_id=source.video_id)
-    if video is not None:
-        video = apply_customer_resolution(conn, video, user_id=actor.id)
-    return rp.require_output_duration(None if video is None else video.duration_ms)
+) -> int | float | None:
+    if source.project_id is None:
+        video = get_viral_video(conn, platform=source.platform, video_id=source.video_id)
+        if video is None:
+            return None
+        return apply_customer_resolution(conn, video, user_id=actor.id).duration_ms
 
-
-def _upload_duration_ms(
-    conn: BusinessConnection, actor: CurrentUser, project_id: str, asset_id: str
-) -> float:
     from app.analysis_routes import CreateAnalysisRequest, validate_analysis_enqueue
 
     _, measured = validate_analysis_enqueue(
-        conn, actor=actor, project_id=project_id, request=CreateAnalysisRequest(asset_id=asset_id)
+        conn,
+        actor=actor,
+        project_id=source.project_id,
+        request=CreateAnalysisRequest(asset_id=source.video_id),
     )
     if not math.isfinite(measured):
         raise rp.ReplicaPipelineError(
@@ -606,11 +606,7 @@ def quote_replica_total(request: ReplicaTotalQuoteRequest, db: BusinessDbDep) ->
                     is None
                 ):
                     raise rp.ReplicaPipelineError(404, "PROJECT_NOT_FOUND", "项目不存在或不可用。")
-                duration = rp.require_output_duration(
-                    _upload_duration_ms(conn, actor, request.project_id, request.video_id)
-                )
-            else:
-                duration = _catalog_duration(conn, actor, request)
+            duration = rp.require_output_duration(_source_duration_ms(conn, actor, request))
             return issue_total(conn, actor.id, request, duration)
         except rp.ReplicaPipelineError as exc:
             raise HTTPException(
@@ -624,82 +620,7 @@ def initiate_replica_pipeline(
     db: BusinessDbDep,
 ) -> dict[str, object]:
     """发起全自动复刻（幂等受理；人物预检在收费拆解前）."""
-    with db.write() as (conn, actor):
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="replica_pipeline.initiate",
-            entity_type="viral_video",
-            entity_id=f"{request.platform}:{request.video_id}",
-        )
-        if not request.preprocess_acknowledged:
-            raise HTTPException(
-                422,
-                detail={
-                    "code": "REPLICA_PREPROCESS_NOT_ACKNOWLEDGED",
-                    "message": "请先确认预处理费用说明。",
-                },
-            )
-        source = ReplicaTotalQuoteRequest(
-            platform=request.platform,
-            video_id=request.video_id,
-            character_version_id=request.character_version_id,
-            idempotency_key=request.idempotency_key,
-        )
-        try:
-            result = rp.enqueue_replica_pipeline(
-                conn,
-                owner_user_id=actor.id,
-                platform=request.platform,
-                video_id=request.video_id,
-                character_version_id=request.character_version_id,
-                idempotency_key=request.idempotency_key,
-                request_hash=request_hash(source, request),
-            )
-        except rp.ReplicaPipelineError as exc:
-            raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message})
-        if result["replay"]:
-            return result
-        try:
-            rp.require_pipeline_enabled(conn)
-            duration = _catalog_duration(conn, actor, source)
-            accept_total(conn, actor.id, source, duration, request, str(result["id"]))
-        except rp.ReplicaPipelineError as exc:
-            raise HTTPException(
-                exc.status_code, detail={"code": exc.code, "message": exc.message}
-            ) from exc
-        # 人物可用性校验（评审 B-r3#1：复用既有人物域判定，而非自造 SQL）：
-        # enqueue 已在**同一事务**建好项目，用项目上下文跑权威校验——
-        # 发布快照/参考图/授权凭据不满足时抛 HTTPException，事务整体回滚
-        # （项目与 pipeline 行一并撤销），绝不带着不可用人物进入收费链路。
-        from app.project_character_selection import (
-            list_available_project_character_versions,
-        )
-
-        options = list_available_project_character_versions(
-            conn,
-            actor=actor,
-            project_id=str(result["projectId"]),
-            character_version_id=request.character_version_id,
-        )
-        if not options:
-            raise HTTPException(
-                422,
-                detail={
-                    "code": "REPLICA_CHARACTER_NOT_FOUND",
-                    "message": "所选人物不存在或不可用。",
-                },
-            )
-        video = get_viral_video(conn, platform=request.platform, video_id=request.video_id)
-        if video is not None:
-            video = apply_customer_resolution(conn, video, user_id=actor.id)
-        _freeze_pipeline_title(
-            conn,
-            pipeline_id=str(result["id"]),
-            source_title=None if video is None else video.title,
-            rename_project=True,
-        )
-        return result
+    return _initiate_pipeline(request, db)
 
 
 @router.post("/replica-pipelines/upload", status_code=202)
@@ -707,15 +628,28 @@ def initiate_uploaded_replica_pipeline(
     request: UploadedReplicaPipelineRequest, db: BusinessDbDep
 ) -> dict[str, object]:
     """已上传来源直接接自动编排；不新建项目、不再次下载或上传原片。"""
+    return _initiate_pipeline(request, db)
+
+
+def _initiate_pipeline(
+    request: ReplicaPipelineInitiateRequest | UploadedReplicaPipelineRequest, db: BusinessDbDep
+) -> dict[str, object]:
     from app.project_character_selection import list_available_project_character_versions
 
     with db.write() as (conn, actor):
+        platform: Literal["upload", "douyin", "xiaohongshu", "wechat_channels"]
+        if isinstance(request, UploadedReplicaPipelineRequest):
+            entity_type, entity_id = "project", request.project_id
+            platform, project_id, video_id = "upload", request.project_id, request.source_asset_id
+        else:
+            entity_type, entity_id = "viral_video", f"{request.platform}:{request.video_id}"
+            platform, project_id, video_id = request.platform, None, request.video_id
         require_not_auditor(
             conn,
             actor=actor,
             action="replica_pipeline.initiate",
-            entity_type="project",
-            entity_id=request.project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
         )
         if not request.preprocess_acknowledged:
             raise HTTPException(
@@ -726,9 +660,9 @@ def initiate_uploaded_replica_pipeline(
                 },
             )
         source = ReplicaTotalQuoteRequest(
-            platform="upload",
-            project_id=request.project_id,
-            video_id=request.source_asset_id,
+            platform=platform,
+            project_id=project_id,
+            video_id=video_id,
             character_version_id=request.character_version_id,
             idempotency_key=request.idempotency_key,
         )
@@ -736,37 +670,39 @@ def initiate_uploaded_replica_pipeline(
             result = rp.enqueue_replica_pipeline(
                 conn,
                 owner_user_id=actor.id,
-                platform="upload",
-                video_id=request.source_asset_id,
-                character_version_id=request.character_version_id,
-                idempotency_key=request.idempotency_key,
+                platform=source.platform,
+                video_id=source.video_id,
+                character_version_id=source.character_version_id,
+                idempotency_key=source.idempotency_key,
                 request_hash=request_hash(source, request),
-                existing_project_id=request.project_id,
-                source_asset_id=request.source_asset_id,
+                existing_project_id=source.project_id,
+                source_asset_id=source.video_id if source.project_id is not None else None,
             )
-            if result["replay"] is False:
-                rp.require_pipeline_enabled(conn)
-                measured_ms = _upload_duration_ms(
-                    conn, actor, request.project_id, request.source_asset_id
+            if result["replay"]:
+                return result
+            rp.require_pipeline_enabled(conn)
+            measured_ms = _source_duration_ms(conn, actor, source)
+            duration = rp.require_output_duration(measured_ms)
+            pipeline_id = str(result["id"])
+            accept_total(conn, actor.id, source, duration, request, pipeline_id)
+            # 人物不可用时，同一事务内的授权、任务和新建项目一起回滚。
+            if not list_available_project_character_versions(
+                conn,
+                actor=actor,
+                project_id=str(result["projectId"]),
+                character_version_id=request.character_version_id,
+            ):
+                raise HTTPException(
+                    422,
+                    detail={
+                        "code": "REPLICA_CHARACTER_NOT_FOUND",
+                        "message": "所选人物不存在或不可用。",
+                    },
                 )
-                duration = rp.require_output_duration(measured_ms)
-                accept_total(conn, actor.id, source, duration, request, str(result["id"]))
-                if not list_available_project_character_versions(
-                    conn,
-                    actor=actor,
-                    project_id=request.project_id,
-                    character_version_id=request.character_version_id,
-                ):
-                    raise HTTPException(
-                        422,
-                        detail={
-                            "code": "REPLICA_CHARACTER_NOT_FOUND",
-                            "message": "所选人物不存在或不可用。",
-                        },
-                    )
+            if isinstance(request, UploadedReplicaPipelineRequest):
                 _freeze_pipeline_title(
                     conn,
-                    pipeline_id=str(result["id"]),
+                    pipeline_id=pipeline_id,
                     source_title=_request_source_title(request.source_filename)
                     or _uploaded_source_title(
                         conn,
@@ -780,8 +716,20 @@ def initiate_uploaded_replica_pipeline(
                     "WHERE id = %s",
                     (json.dumps({"sourceDurationMs": measured_ms}), result["id"]),
                 )
+            else:
+                video = get_viral_video(conn, platform=request.platform, video_id=request.video_id)
+                if video is not None:
+                    video = apply_customer_resolution(conn, video, user_id=actor.id)
+                _freeze_pipeline_title(
+                    conn,
+                    pipeline_id=pipeline_id,
+                    source_title=None if video is None else video.title,
+                    rename_project=True,
+                )
         except rp.ReplicaPipelineError as exc:
-            raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message})
+            raise HTTPException(
+                exc.status_code, detail={"code": exc.code, "message": exc.message}
+            ) from exc
         return result
 
 
@@ -829,7 +777,6 @@ def quote_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, obj
 
     方案 §4.1：确认必须携带**当前有效**报价凭证；确认卡过期重核价走本端点。
     """
-    expired_now = False
     with db.write() as (conn, actor):
         row = conn.execute(
             "SELECT * FROM replica_pipeline_tasks WHERE id = %s AND owner_user_id = %s",
@@ -850,24 +797,8 @@ def quote_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, obj
                 409,
                 detail={"code": "REPLICA_PIPELINE_QUOTE_MISSING", "message": "报价快照缺失。"},
             )
-        # 72h 确认期限（评审 M8-r1#7）：过期直接拒绝报价，不依赖扫描先跑。
-        # 总开关关闭期间计时冻结（与 expire_pipelines 同口径）：客户此时无法确认，
-        # 维护窗口不应把任务判过期。
-        awaiting_since = row["awaiting_since"]
-        if awaiting_since is not None and rp.pipeline_enabled(conn):
-            elapsed = conn.execute(
-                "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
-                (awaiting_since,),
-            ).fetchone()
-            if elapsed is not None and float(elapsed["seconds"]) > rp.CONFIRM_WINDOW_SECONDS:
-                # 先落 EXPIRED 并提交（评审 M8-r2#5：异常回滚会撤销状态迁移），
-                # 退出事务后再返回 410。
-                conn.execute(
-                    "UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(), "
-                    "updated_at = now() WHERE id = %s AND status = %s",
-                    (rp.STATUS_EXPIRED, pipeline_id, rp.STATUS_AWAIT_CONFIRM),
-                )
-                expired_now = True
+        # 先提交过期状态，退出事务后再返回 410。
+        expired_now = confirm.expire_confirmation_if_due(conn, row)
         quote_response: dict[str, object] = {}
         if not expired_now:
             from app.generation import generation_price_quote

@@ -1197,22 +1197,115 @@ def test_worker_sweep_resumes_only_when_switch_on(biz: BusinessConnection) -> No
     worker_module._last_replica_pipeline_sweep_at = 0.0
 
 
-def test_initiate_wires_authoritative_character_check() -> None:
-    """发起路由复用人物域权威可用性校验（评审 B-r3#1），并在收费前执行.
+@pytest.mark.parametrize("upload", [False, True])
+def test_initiation_guards_and_replay(
+    dsn: str, uploaded_source: dict[str, str], monkeypatch: pytest.MonkeyPatch, upload: bool
+) -> None:
+    from typing import cast
 
-    自造 SQL 预检已删除——生产路径是 enqueue 后同事务调用
-    list_available_project_character_versions（发布快照/参考图/授权由域内判定，
-    失败整体回滚）。路由为薄壳，域判定由人物域自己的套件覆盖。
-    """
-    import inspect
+    from fastapi import HTTPException
+    from test_replica_pipeline_single_confirmation_e2e import _RouteDb
 
-    from app import replica_pipeline_routes as routes_module
+    from app.auth import CurrentUser
+    from app.customer_fence import BusinessDb
+    from app.permissions import AuditedSecurityDenial
+    from app.replica_pipeline_routes import (
+        ReplicaPipelineInitiateRequest,
+        UploadedReplicaPipelineRequest,
+        initiate_replica_pipeline,
+        initiate_uploaded_replica_pipeline,
+    )
 
-    source = inspect.getsource(routes_module.initiate_replica_pipeline)
-    assert "list_available_project_character_versions" in source
-    # 开关检查必须在异常映射内（422 而非 500，评审 B-r2#3/B-r3#3）。
-    enabled_block = source.split("require_pipeline_enabled", 1)[0]
-    assert enabled_block.count("try:") >= 1
+    owner = uploaded_source["owner"]
+    actor = CurrentUser(id=owner, username=owner, display_name="测试", role="customer")
+    auditor = CurrentUser(id=owner, username=owner, display_name="测试", role="auditor")
+    source_id = uploaded_source["asset"]
+    project = uploaded_source["project"]
+    calls: list[str] = []
+    available = False
+
+    def available_versions(*args: Any, **kwargs: Any) -> list[object]:
+        assert kwargs["actor"] == actor and kwargs["character_version_id"] == "person"
+        calls.append(kwargs["project_id"])
+        return [object()] if available else []
+
+    monkeypatch.setattr(
+        "app.project_character_selection.list_available_project_character_versions",
+        available_versions,
+    )
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO viral_videos (platform, video_id, title, duration_ms) "
+            "VALUES ('douyin', %s, '素材标题', 8000)",
+            (source_id,),
+        )
+
+    def start(user: CurrentUser = actor, **changes: Any) -> dict[str, object]:
+        db = cast(BusinessDb, _RouteDb(dsn, user))
+        data = {
+            "character_version_id": "person",
+            "idempotency_key": "attempt-one",
+            "preprocess_acknowledged": True,
+            **changes,
+        }
+        if upload:
+            return initiate_uploaded_replica_pipeline(
+                UploadedReplicaPipelineRequest(
+                    project_id=project, source_asset_id=source_id, **data
+                ),
+                db,
+            )
+        return initiate_replica_pipeline(
+            ReplicaPipelineInitiateRequest(platform="douyin", video_id=source_id, **data), db
+        )
+
+    with pytest.raises(AuditedSecurityDenial) as denied:
+        start(auditor, preprocess_acknowledged=False)
+    audit = denied.value.audit
+    assert (audit.entity_type, audit.entity_id) == (
+        ("project", project) if upload else ("viral_video", f"douyin:{source_id}")
+    )
+    assert json.loads(audit.metadata_json)["attempted_action"] == "replica_pipeline.initiate"
+    with pytest.raises(HTTPException) as declined:
+        start(preprocess_acknowledged=False)
+    assert declined.value.detail["code"] == "REPLICA_PREPROCESS_NOT_ACKNOWLEDGED"
+    assert calls == []
+    with pytest.raises(HTTPException) as unavailable:
+        start()
+    assert unavailable.value.status_code == 422
+    assert unavailable.value.detail["code"] == "REPLICA_CHARACTER_NOT_FOUND"
+    assert len(calls) == 1
+    with psycopg.connect(dsn) as raw:
+        assert raw.execute(
+            "SELECT id FROM projects WHERE owner_user_id = %s", (owner,)
+        ).fetchall() == [(project,)]
+        assert (
+            raw.execute(
+                "SELECT id FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,)
+            ).fetchall()
+            == []
+        )
+        raw.execute("UPDATE runtime_settings SET replica_pipeline_enabled = false WHERE id=1")
+    with pytest.raises(HTTPException) as disabled:
+        start()
+    assert disabled.value.status_code == 422
+    assert disabled.value.detail["code"] == "REPLICA_PIPELINE_DISABLED"
+    assert len(calls) == 1
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE runtime_settings SET replica_pipeline_enabled = true WHERE id=1")
+    available = True
+    result = start()
+    assert result["replay"] is False and calls[-1] == result["projectId"]
+    with psycopg.connect(dsn) as raw:
+        raw.execute("UPDATE runtime_settings SET replica_pipeline_enabled = false WHERE id=1")
+        raw.execute("DELETE FROM viral_videos WHERE video_id=%s", (source_id,))
+    assert start() == {**result, "replay": True}
+    with pytest.raises(HTTPException) as conflict:
+        start(character_version_id="other")
+    assert conflict.value.detail["code"] == "REPLICA_PIPELINE_IDEMPOTENCY_CONFLICT"
+    with pytest.raises(AuditedSecurityDenial):
+        start(auditor)
+    assert len(calls) == 2
 
 
 def test_active_lookup_is_owner_and_video_scoped(biz: BusinessConnection) -> None:
