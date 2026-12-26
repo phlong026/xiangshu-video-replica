@@ -1124,6 +1124,43 @@ def test_free_operation_is_frozen_without_wallet_rows(client, route_state):
         ).fetchone()[0] == Decimal("0.025")
 
 
+def test_competing_finishes_preserve_lots_after_rollback(client, route_state):
+    _, uid = account(client)
+    with psycopg.connect(route_state) as first, psycopg.connect(route_state) as second:
+        a, b = BusinessConnection.postgres(first), BusinessConnection.postgres(second)
+        first.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('first_frame',true,7,0.001)"
+        )
+        credit_lot(first, uid, key="cash", credits=100, amount_fen=50)
+        partial, full = [
+            accept_operation(a, user_id=uid, service="first_frame", source_id=key, units=3)
+            for key in ("partial", "full")
+        ]
+        first.commit()
+        assert finish_operation(a, operation_id=partial, units=1, succeeded=True) == 7
+        with pytest.raises(psycopg.errors.LockNotAvailable), second.transaction():
+            second.execute("SET LOCAL lock_timeout='150ms'")
+            finish_operation(b, operation_id=full, units=3, succeeded=True)
+        first.rollback()
+        assert finish_operation(b, operation_id=full, units=3, succeeded=True) == 21
+        second.commit()
+        for _ in range(2):
+            assert finish_operation(a, operation_id=partial, units=1, succeeded=True) == 7
+        first.row_factory = psycopg.rows.tuple_row
+        assert first.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s", (uid,)
+        ).fetchone() == (72, 0)
+        assert first.execute(
+            "SELECT remaining_credits FROM billing_credit_lots WHERE user_id=%s", (uid,)
+        ).fetchall() == [(72,)]
+        assert first.execute(
+            "SELECT type,available_delta,reserved_delta FROM wallet_transactions "
+            "WHERE user_id=%s AND type IN ('SETTLE','RELEASE') ORDER BY ledger_sequence",
+            (uid,),
+        ).fetchall() == [("SETTLE", 0, -21), ("SETTLE", 0, -7), ("RELEASE", 14, -14)]
+
+
 def test_partial_delivery_refunds_budget_once_and_freezes_price(client, route_state):
     _, user_id = account(client)
     with psycopg.connect(route_state) as raw:

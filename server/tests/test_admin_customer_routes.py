@@ -1723,6 +1723,35 @@ def test_list_customers_with_real_request_observability(client: TestClient) -> N
     assert response.headers["X-Request-ID"]
 
 
+def test_customer_tied_registration_matches_single_and_page(client: TestClient, route_state: str):
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,
+                              created_at,password_hash)
+            SELECT 'self-1','self-1','自注册','customer','self_register',activated_at,'unused'
+            FROM activation_code_activations WHERE user_id='customer_u'
+        """)
+    headers = _admin_session(client, actor="auditor_u")
+
+    def listing(**params):
+        response = client.get("/api/control/customers", params=params, headers=headers)
+        assert response.status_code == 200
+        return response.json()
+
+    page = listing(limit=1)
+    assert page["total"] == 2
+    registered = page["items"][0]
+    activated = listing(limit=1, offset=1)["items"][0]
+    assert registered["activation_code"] == "账号注册"
+    assert registered["created_at"] == activated["created_at"]
+    assert activated["activation_code_id"] == "code-cu"
+    assert listing(direction="asc")["items"] == [activated, registered]
+    assert listing(user_id="self-1")["items"] == [registered]
+    assert listing(user_id="customer_u")["items"] == [activated]
+    assert listing(user_id="internal_u")["total"] == 0
+    assert listing(offset=2)["attention_counts"] == page["attention_counts"]
+
+
 def test_list_customers_returns_activated_customers(client: TestClient) -> None:
     """ADM-02 read path: the customer list is the activation fact (masked
     code, username, activation time, code status) — display metadata only."""
@@ -1916,6 +1945,41 @@ def test_batch_settlement_uses_complete_owner_prefix(route_state: str) -> None:
             == []
         )
         conn.rollback()
+
+
+def test_batch_same_wallet_orders_grants_and_retries_after_rollback(route_state: str):
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'op-'||n,'customer_u','viral_detail','viral',
+                'viral-detail:customer_u:douyin:key:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM generate_series(1,3) n
+        """)
+        conn.commit()
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            SELECT 'tx-'||n,'customer_u','SETTLE',0,-3,'op-'||n,1,'tx-'||n,'internal',
+                '2025-01-23T01:02:03Z' FROM generate_series(3,1,-1) n ORDER BY n DESC
+            ON CONFLICT DO NOTHING
+        """
+        grants = """
+            SELECT w.id,a.video_id FROM wallet_transactions w JOIN admin_video_authorizations a
+              ON a.operation_id=w.billing_operation_id
+            WHERE w.user_id='customer_u' ORDER BY w.ledger_sequence
+        """
+        assert conn.execute(insert).rowcount == 3
+        conn.rollback()
+        assert conn.execute(grants).fetchall() == []
+        assert conn.execute(insert).rowcount == 3
+        assert conn.execute(insert).rowcount == 0
+        conn.commit()
+        assert conn.execute(grants).fetchall() == [
+            ("tx-3", "key:3"),
+            ("tx-2", "key:2"),
+            ("tx-1", "key:1"),
+        ]
 
 
 def test_batch_settlement_filters_mixed_keys_and_rolls_back(route_state: str) -> None:
