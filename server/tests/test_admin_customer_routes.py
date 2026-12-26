@@ -1851,6 +1851,33 @@ def test_concurrent_settlement_retry_keeps_one_ordered_grant(route_state: str) -
         """).fetchall() == [(datetime.fromisoformat(two["at"]), datetime.fromisoformat(one["at"]))]
 
 
+def test_wrong_settlement_owner_blocks_legacy_parent_grant(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,account_type,parent_user_id)
+            VALUES ('legacy-sub','legacy-sub','子账户','customer','SUB','customer_u');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            VALUES ('legacy-op','legacy-sub','viral_detail','viral',
+                    'viral-detail:customer_u:douyin:v:1','{}','call',1,'SUCCEEDED',now())
+        """)
+        grants = """
+            SELECT actor_user_id,wallet_owner_id,video_id FROM admin_video_authorizations
+            WHERE operation_id='legacy-op'
+        """
+        expected = [("legacy-sub", "customer_u", "v:1")]
+        assert conn.execute(grants).fetchall() == expected
+        conn.execute("""
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            VALUES ('legacy-tx','internal_u','SETTLE',0,-3,'legacy-op',1,'legacy-tx','internal')
+        """)
+        assert conn.execute(grants).fetchall() == []
+        conn.execute("DELETE FROM wallet_transactions WHERE id='legacy-tx'")
+        assert conn.execute(grants).fetchall() == expected
+        conn.rollback()
+
+
 def test_batch_settlement_uses_complete_owner_prefix(route_state: str) -> None:
     with psycopg.connect(route_state) as conn:
         conn.execute("""
