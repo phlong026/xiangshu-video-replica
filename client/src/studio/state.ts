@@ -1,13 +1,16 @@
 import type { GenerationRatio, ShotCard } from "./../api";
 import type {
   AssetKind,
+  PersonAssetLoad,
   StudioAsset,
+  StudioData,
   StudioDraft,
   StudioPage,
   StudioPerson,
   StudioScript,
   StudioState,
   StudioTask,
+  UploadedSource,
 } from "./types";
 
 export function hasCopyResult(script: StudioScript): boolean {
@@ -479,6 +482,94 @@ export function buildOralInput(draft: StudioDraft, people?: StudioPerson[]) {
     scriptVersion: draft.script.version,
     style: "standard",
     subtitles: draft.subtitles,
+  };
+}
+
+export function sourceDraft(source?: Partial<UploadedSource>) {
+  return {
+    projectId: source?.projectId,
+    sourceId: source?.assetId,
+    sourceAssetId: source?.assetId,
+    sourceDurationSeconds: source?.durationSeconds,
+    firstFrameId: undefined,
+    firstFrameSelectionVersionId: undefined,
+    analysisTaskId: source?.analysisTaskId,
+    analysisTaskStatus: source?.analysisTaskStatus,
+  };
+}
+
+export function withUploadedSource(
+  data: StudioData,
+  { project, asset }: UploadedSource,
+): StudioData {
+  return {
+    ...data,
+    projects: project
+      ? [project, ...data.projects.filter((p) => p.id !== project.id)]
+      : data.projects,
+    assets: asset
+      ? [asset, ...data.assets.filter((a) => a.id !== asset.id)]
+      : data.assets,
+  };
+}
+
+export function newEntries<T extends { id: string }>(
+  existing: T[],
+  incoming: T[],
+) {
+  const known = new Set(existing.map((item) => item.id));
+  return incoming.filter((item) => !known.has(item.id));
+}
+
+// 重新解析的素材以服务端为准，不能沿用旧的下载地址。
+export function replaceAssets(current: StudioAsset[], incoming: StudioAsset[]) {
+  return [...newEntries(incoming, current), ...incoming];
+}
+
+export function withPersonScenes(
+  current: StudioData,
+  personId: string,
+  result: PersonAssetLoad,
+  mode: "open" | "refresh" | "more",
+): StudioData {
+  const { assets, loaded, total } = result;
+  const scene = (asset: StudioAsset) => asset.source === "人物库场景造型";
+  const added = mode === "more" ? newEntries(current.assets, assets) : assets;
+  const photos =
+    mode === "open" ? assets.filter((asset) => !asset.composite) : added;
+  const photoIds = photos.map((asset) => asset.id);
+  // 首次读取只覆盖同编号素材，生成或删除后的刷新则替换此人的完整造型列表。
+  const previous =
+    mode === "refresh"
+      ? current.assets.filter(
+          (asset) => asset.personId !== personId || !scene(asset),
+        )
+      : mode === "open"
+        ? newEntries(assets, current.assets)
+        : current.assets;
+  return {
+    ...current,
+    assets: [...previous, ...added],
+    people: current.people.map((person) => {
+      if (person.id !== personId) return person;
+      if (mode === "more")
+        return {
+          ...person,
+          photoCount: total,
+          photoIds: [...person.photoIds, ...photoIds],
+        };
+      return {
+        ...person,
+        photoIds,
+        photoCount: total,
+        sceneLookCount: mode === "open" ? assets.filter(scene).length : total,
+      };
+    }),
+    pagination: {
+      ...current.pagination,
+      scenes: { ...current.pagination?.scenes, [personId]: { loaded, total } },
+    },
+    errors: [...current.errors, ...result.errors],
   };
 }
 

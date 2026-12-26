@@ -120,6 +120,7 @@ import {
   validateReferences,
   videoIntent,
   withImportedProject,
+  withPersonScenes,
 } from "./state";
 import type {
   LivePanel,
@@ -1515,40 +1516,9 @@ export function StudioWorkspace({
           loadedPeopleRef.current.delete(personToLoad);
           return;
         }
-        setData((previous) => ({
-          ...previous,
-          assets: [
-            ...previous.assets.filter(
-              (asset) => !result.assets.some((item) => item.id === asset.id),
-            ),
-            ...result.assets,
-          ],
-          people: previous.people.map((person) =>
-            person.id === personToLoad
-              ? {
-                  ...person,
-                  sceneLookCount: result.assets.filter(
-                    (asset) => asset.source === "人物库场景造型",
-                  ).length,
-                  photoIds: result.assets
-                    .filter((asset) => !asset.composite)
-                    .map((asset) => asset.id),
-                  photoCount: result.total,
-                }
-              : person,
-          ),
-          pagination: {
-            ...previous.pagination,
-            scenes: {
-              ...previous.pagination?.scenes,
-              [personToLoad]: {
-                loaded: result.loaded,
-                total: result.total,
-              },
-            },
-          },
-          errors: [...previous.errors, ...result.errors],
-        }));
+        setData((previous) =>
+          withPersonScenes(previous, personToLoad, result, "open"),
+        );
         if (result.errors.length) loadedPeopleRef.current.delete(personToLoad);
       })
       .catch((cause: unknown) => {
@@ -2987,28 +2957,27 @@ function StudioPicker({
   const person = data.people.find((item) => item.id === state.draft.ipId);
   const usesCloudImages =
     kind === "reference" || kind === "first-frame" || kind === "tail-frame";
-  const cloudImageCandidates = useMemo(
-    () =>
-      usesCloudImages
-        ? data.materials.filter(
-            (material) =>
-              (kind === "reference" || material.kind === "image") &&
-              (kind !== "reference" || isReferenceAsset(material)) &&
-              matchesReferenceFilter(material) &&
-              !data.assets.some((asset) => asset.id === material.id) &&
-              (kind !== "reference" ||
-                !state.draft.referenceIds.includes(material.id)),
-          )
-        : [],
-    [
-      data.assets,
-      data.materials,
-      kind,
-      state.draft.referenceIds,
-      usesCloudImages,
-      matchesReferenceFilter,
-    ],
-  );
+  const cloudImageCandidates = useMemo(() => {
+    if (!usesCloudImages) return [];
+    const loaded = new Set(data.assets.map((asset) => asset.id));
+    return data.materials.filter(
+      (material) =>
+        (kind === "reference"
+          ? isReferenceAsset(material)
+          : material.kind === "image") &&
+        matchesReferenceFilter(material) &&
+        !loaded.has(material.id) &&
+        (kind !== "reference" ||
+          !state.draft.referenceIds.includes(material.id)),
+    );
+  }, [
+    data.assets,
+    data.materials,
+    kind,
+    state.draft.referenceIds,
+    usesCloudImages,
+    matchesReferenceFilter,
+  ]);
   const cloudImagePageSize = 6;
   const [cloudImagePage, setCloudImagePage] = useState(1);
   const [cloudImageUrls, setCloudImageUrls] = useState<Record<string, string>>(

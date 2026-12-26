@@ -46,7 +46,12 @@ import {
   studioVideoFromViral,
   uploadWorkbenchSourceVideo,
 } from "./live";
-import { createDraft, draftFromTask } from "./state";
+import {
+  createDraft,
+  draftFromTask,
+  sourceDraft,
+  withUploadedSource,
+} from "./state";
 import { replicaDeliverySyncLabel, taskHasDeliverable } from "./taskResults";
 import type {
   CopyExtractionOptions,
@@ -858,39 +863,13 @@ export function WorkbenchPage() {
         );
         patchDraft(
           {
-            projectId,
-            sourceId: assetId,
-            sourceAssetId: assetId,
+            ...sourceDraft({ ...uploaded, durationSeconds }),
             copyExtractionSource: { title: file.name },
-            sourceDurationSeconds: durationSeconds,
-            analysisTaskId: uploaded.analysisTaskId,
-            analysisTaskStatus: uploaded.analysisTaskStatus,
-            firstFrameId: undefined,
-            firstFrameSelectionVersionId: undefined,
           },
           { persistNow: true },
         );
-        if (uploaded.project || uploaded.asset) {
-          updateData((current) => ({
-            ...current,
-            projects: uploaded.project
-              ? [
-                  uploaded.project,
-                  ...current.projects.filter(
-                    (project) => project.id !== uploaded.project?.id,
-                  ),
-                ]
-              : current.projects,
-            assets: uploaded.asset
-              ? [
-                  uploaded.asset,
-                  ...current.assets.filter(
-                    (asset) => asset.id !== uploaded.asset?.id,
-                  ),
-                ]
-              : current.assets,
-          }));
-        }
+        if (uploaded.project || uploaded.asset)
+          updateData((current) => withUploadedSource(current, uploaded));
         notify("视频已上传，来源已加入当前创作。");
       })
       .catch((error) => {

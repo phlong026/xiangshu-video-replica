@@ -99,7 +99,7 @@ import {
   KUAISHOU_VERIFICATION_MESSAGE,
   PublishRecordsPanel,
 } from "./PublishRecordsPanel";
-import { createDraft } from "./state";
+import { createDraft, replaceAssets } from "./state";
 import {
   replicaDeliverySyncLabel,
   replicaSubmissionReviewLabel,
@@ -3595,12 +3595,6 @@ type GeneratedCoverPreview = {
   appliedAssetId?: string;
 };
 
-function formCoverId(
-  drafts: StudioPublishDraft[] | undefined,
-  assetId: string | undefined,
-) {
-  return drafts?.find((draft) => draft.assetId === assetId)?.coverId;
-}
 export function parsePublishDrafts(value: unknown): StudioPublishDraft[] {
   if (!Array.isArray(value) || value.length > 50)
     throw new Error("云端发布草稿格式不正确，请联系支持。");
@@ -3737,11 +3731,6 @@ export function PublishPage() {
   const [generatingCover, setGeneratingCover] = useState(false);
   const [generatedCover, setGeneratedCover] =
     useState<GeneratedCoverPreview | null>(null);
-  const completedResultIds = new Set(
-    data.tasks
-      .filter((task) => taskHasDeliverable(task) && task.resultId)
-      .map((task) => task.resultId),
-  );
   const [reload, setReload] = useState(0);
   const [loadedDraft, setLoadedDraft] = useState<{
     userId: string;
@@ -3861,12 +3850,7 @@ export function PublishPage() {
         });
         updateData((previous) => ({
           ...previous,
-          assets: [
-            ...previous.assets.filter(
-              (asset) => !assets.some((next) => next.id === asset.id),
-            ),
-            ...assets,
-          ],
+          assets: replaceAssets(previous.assets, assets),
         }));
         patchState({ publishDrafts: drafts });
         setLoadedDraft({ userId: user.id, reload, revision: record.revision });
@@ -3924,32 +3908,59 @@ export function PublishPage() {
   // 工作台可能还保留着上个用户的草稿，当前用户读取成功后才能显示。
   const publishDrafts =
     cloudRevision === null ? undefined : state.publishDrafts;
-  const selectedAsset = data.assets.find(
-    (asset) =>
-      asset.id === state.selectedAssetId &&
-      asset.kind === "video" &&
-      (cloudVideos.requested.includes(asset.id)
-        ? cloudVideos.available.includes(asset.id)
-        : completedResultIds.size === 0 || completedResultIds.has(asset.id)),
-  );
-  const coverCandidates = [
-    ...(selectedAsset ? [selectedAsset] : []),
-    ...data.assets.filter(
-      (asset) =>
-        asset.id !== selectedAsset?.id &&
-        asset.kind === "image" &&
-        (asset.id === formCoverId(publishDrafts, state.selectedAssetId) ||
-          Boolean(asset.personId) ||
-          asset.group.includes("场景") ||
-          asset.group === "发布封面"),
-    ),
-  ];
-  const savedDraftForAsset = publishDrafts?.find(
-    (draft) => draft.assetId === selectedAsset?.id,
-  );
-  const visibleDrafts =
-    publishDrafts ??
-    (review && selectedAsset ? [newPublishDraft(selectedAsset, review)] : []);
+  const { selectedAsset, coverCandidates, savedDraftForAsset, visibleDrafts } =
+    useMemo(() => {
+      const id = state.selectedAssetId;
+      const saved = publishDrafts?.find((draft) => draft.assetId === id);
+      // 云端草稿显式要求下载权限，不能靠工作台中残留的任务解锁。
+      let allowed = true;
+      if (id !== undefined && cloudVideos.requested.includes(id)) {
+        allowed = cloudVideos.available.includes(id);
+      } else {
+        for (const task of data.tasks) {
+          if (!task.resultId || !taskHasDeliverable(task)) continue;
+          allowed = task.resultId === id;
+          if (allowed) break;
+        }
+      }
+      const byId = new Map<string, StudioAsset>();
+      let video: StudioAsset | undefined;
+      const covers: StudioAsset[] = [];
+      for (const asset of data.assets) {
+        if (!byId.has(asset.id)) byId.set(asset.id, asset);
+        if (asset.kind === "video" && asset.id === id && allowed)
+          video ??= asset;
+        if (
+          asset.kind === "image" &&
+          (asset.id === saved?.coverId ||
+            asset.personId ||
+            asset.group.includes("场景") ||
+            asset.group === "发布封面")
+        )
+          covers.push(asset);
+      }
+      const drafts =
+        publishDrafts ??
+        (review && video ? [newPublishDraft(video, review)] : []);
+      return {
+        selectedAsset: video,
+        coverCandidates: video
+          ? [video, ...covers.filter((asset) => asset.id !== id)]
+          : covers,
+        savedDraftForAsset: video ? saved : undefined,
+        visibleDrafts: drafts.map((draft) => ({
+          draft,
+          draftAsset: byId.get(draft.assetId),
+        })),
+      };
+    }, [
+      data.assets,
+      data.tasks,
+      state.selectedAssetId,
+      cloudVideos,
+      publishDrafts,
+      review,
+    ]);
   const [form, setForm] = useState<StudioPublishDraft>(
     () => savedDraftForAsset ?? newPublishDraft(selectedAsset, review),
   );
@@ -4007,7 +4018,51 @@ export function PublishPage() {
     form.assetId !== selectedAsset.id ||
     cloudRevision === null ||
     actionBusy;
-  const draftCount = visibleDrafts.length;
+  const draftCards = useMemo(
+    () =>
+      visibleDrafts.map(({ draft, draftAsset }) => {
+        const isReviewSample = !publishDrafts;
+        return (
+          <button
+            className="content-publish-draft-card"
+            key={draft.id}
+            disabled={actionBusy || cloudRevision === null}
+            onClick={() => {
+              setForm(draft);
+              setSaveNotice(false);
+              setScheduleMode(
+                draft.scheduledAt && draft.platform !== "快手"
+                  ? "later"
+                  : "now",
+              );
+              setScheduleInput(localDateTimeInputFromIso(draft.scheduledAt));
+              setPublishTab("editor");
+              patchState({ selectedAssetId: draft.assetId });
+            }}
+            type="button"
+          >
+            {draftAsset ? (
+              <Media
+                asset={draftAsset}
+                alt={`${draft.title} 草稿封面`}
+                presentation="video"
+              />
+            ) : (
+              <div className="content-publish-draft-card-empty">
+                <Icon name="video" />
+              </div>
+            )}
+            <span>
+              <strong>{draft.title || "未命名发布草稿"}</strong>
+              <small>来源：任务中心</small>
+              <i>已保存 · 待发布</i>
+              <small>{isReviewSample ? "审核示例" : "云端草稿"}</small>
+            </span>
+          </button>
+        );
+      }),
+    [visibleDrafts, publishDrafts, actionBusy, cloudRevision, patchState],
+  );
   const kuaishou = form.platform === "快手";
   const isScheduled = !kuaishou && scheduleMode === "later";
   const tagLimit = kuaishou ? KUAISHOU_TAG_LIMIT : 10;
@@ -4114,7 +4169,7 @@ export function PublishPage() {
     setTagError("");
   }
 
-  const savePublishDraft = async () => {
+  async function changePublishDraft(action: "save" | "remove") {
     if (
       !selectedAsset ||
       mutationPending.current ||
@@ -4122,54 +4177,61 @@ export function PublishPage() {
       user.role === "auditor"
     )
       return;
-    const scheduledAt = isScheduled
-      ? (isoFromLocalDateTimeInput(scheduleInput) ?? undefined)
-      : undefined;
-    const savedDraft = {
-      ...form,
-      scheduledAt,
-      id: savedDraftForAsset?.id ?? `publish-${selectedAsset.id}`,
-      assetId: selectedAsset.id,
-      coverId: selectedCover?.id,
-    };
     const currentDrafts = publishDrafts ?? [];
-    const drafts = savedDraftForAsset
-      ? currentDrafts.map((draft) =>
-          draft.id === savedDraftForAsset.id ? savedDraft : draft,
-        )
-      : [...currentDrafts, savedDraft];
-    if (drafts.length > 50) {
-      setActionError("最多保存 50 条发布草稿，请先移除旧草稿。");
-      return;
-    }
-    mutationPending.current = true;
-    setActionBusy(true);
-    setActionError("");
-    const current = operation.current;
-    try {
-      if (!review) {
-        const record = await saveStudioDraft(
-          "publishing",
-          { drafts },
-          false,
-          cloudRevision,
-        );
-        if (current !== operation.current) return;
-        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
+    let saved: StudioPublishDraft | undefined;
+    let drafts: StudioPublishDraft[];
+    if (action === "remove") {
+      if (
+        !savedDraftForAsset ||
+        !window.confirm("移除当前发布草稿？视频与封面素材会保留。")
+      )
+        return;
+      drafts = currentDrafts.filter(
+        (draft) => draft.id !== savedDraftForAsset.id,
+      );
+    } else {
+      const next = {
+        ...form,
+        scheduledAt: scheduledIso ?? undefined,
+        id: savedDraftForAsset?.id ?? `publish-${selectedAsset.id}`,
+        assetId: selectedAsset.id,
+        coverId: selectedCover?.id,
+      };
+      saved = next;
+      drafts = savedDraftForAsset
+        ? currentDrafts.map((draft) =>
+            draft.id === savedDraftForAsset.id ? next : draft,
+          )
+        : [...currentDrafts, next];
+      if (drafts.length > 50) {
+        setActionError("最多保存 50 条发布草稿，请先移除旧草稿。");
+        return;
       }
-      patchState({ publishDrafts: drafts });
-      setForm(savedDraft);
-      setSaveNotice(true);
-    } catch (cause) {
-      if (current === operation.current)
-        setActionError(
-          cause instanceof Error ? cause.message : "保存草稿失败，请重试。",
-        );
-    } finally {
-      mutationPending.current = false;
-      if (current === operation.current) setActionBusy(false);
     }
-  };
+    const current = operation.current;
+    await perform(
+      async () => {
+        if (!review) {
+          const record = await saveStudioDraft(
+            "publishing",
+            { drafts },
+            false,
+            cloudRevision,
+          );
+          if (current !== operation.current) return;
+          setLoadedDraft({
+            userId: user.id,
+            reload,
+            revision: record.revision,
+          });
+        }
+        patchState({ publishDrafts: drafts });
+        setForm(saved ?? newPublishDraft(selectedAsset, review));
+        setSaveNotice(Boolean(saved));
+      },
+      action === "save" ? current : undefined,
+    );
+  }
 
   async function submitPublish() {
     if (
@@ -4179,9 +4241,7 @@ export function PublishPage() {
       mutationPending.current
     )
       return;
-    const scheduledAt = isScheduled
-      ? isoFromLocalDateTimeInput(scheduleInput)
-      : null;
+    const scheduledAt = scheduledIso;
     if (isScheduled && scheduledAt === null) {
       setActionError("请填写定时发布时间。");
       return;
@@ -4343,10 +4403,7 @@ export function PublishPage() {
       if (!asset.url) throw new Error("读取封面预览失败，请重试。");
       updateData((previous) => ({
         ...previous,
-        assets: [
-          ...previous.assets.filter((item) => item.id !== asset.id),
-          asset,
-        ],
+        assets: replaceAssets(previous.assets, [asset]),
       }));
       updateForm({
         coverId: asset.id,
@@ -4377,20 +4434,27 @@ export function PublishPage() {
       }
     }
   }
-  async function perform(action: () => Promise<void>) {
+  async function perform(action: () => Promise<void>, saveOperation?: number) {
     if (mutationPending.current) return;
     mutationPending.current = true;
     setActionBusy(true);
     setActionError("");
+    const active = () =>
+      saveOperation === undefined || saveOperation === operation.current;
     try {
       await action();
     } catch (cause) {
-      setActionError(
-        cause instanceof Error ? cause.message : "操作失败，请重试。",
-      );
+      if (active())
+        setActionError(
+          cause instanceof Error
+            ? cause.message
+            : saveOperation === undefined
+              ? "操作失败，请重试。"
+              : "保存草稿失败，请重试。",
+        );
     } finally {
       mutationPending.current = false;
-      setActionBusy(false);
+      if (active()) setActionBusy(false);
     }
   }
 
@@ -4414,34 +4478,6 @@ export function PublishPage() {
           .join("\n"),
       ),
     );
-
-  async function removeCurrentDraft() {
-    if (
-      !savedDraftForAsset ||
-      cloudRevision === null ||
-      !window.confirm("移除当前发布草稿？视频与封面素材会保留。")
-    )
-      return;
-    const current = operation.current;
-    const drafts = (publishDrafts ?? []).filter(
-      (draft) => draft.id !== savedDraftForAsset.id,
-    );
-    await perform(async () => {
-      if (!review) {
-        const record = await saveStudioDraft(
-          "publishing",
-          { drafts },
-          false,
-          cloudRevision,
-        );
-        if (current !== operation.current) return;
-        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
-      }
-      patchState({ publishDrafts: drafts });
-      setForm(newPublishDraft(selectedAsset, review));
-      setSaveNotice(false);
-    });
-  }
 
   return (
     <section className="content-page content-publish">
@@ -4476,57 +4512,12 @@ export function PublishPage() {
         <Panel className="content-publish-drafts">
           <div className="content-publish-draft-tabs">
             <strong>
-              发布草稿 <b>{draftCount}</b>
+              发布草稿 <b>{draftCards.length}</b>
             </strong>
             <span>草稿保存在云端，可反复编辑</span>
           </div>
-          {visibleDrafts.length ? (
-            visibleDrafts.map((draft) => {
-              const draftAsset = data.assets.find(
-                (asset) => asset.id === draft.assetId,
-              );
-              const isReviewSample = !publishDrafts;
-              return (
-                <button
-                  className="content-publish-draft-card"
-                  key={draft.id}
-                  disabled={actionBusy || cloudRevision === null}
-                  onClick={() => {
-                    setForm(draft);
-                    setSaveNotice(false);
-                    setScheduleMode(
-                      draft.scheduledAt && draft.platform !== "快手"
-                        ? "later"
-                        : "now",
-                    );
-                    setScheduleInput(
-                      localDateTimeInputFromIso(draft.scheduledAt),
-                    );
-                    setPublishTab("editor");
-                    patchState({ selectedAssetId: draft.assetId });
-                  }}
-                  type="button"
-                >
-                  {draftAsset ? (
-                    <Media
-                      asset={draftAsset}
-                      alt={`${draft.title} 草稿封面`}
-                      presentation="video"
-                    />
-                  ) : (
-                    <div className="content-publish-draft-card-empty">
-                      <Icon name="video" />
-                    </div>
-                  )}
-                  <span>
-                    <strong>{draft.title || "未命名发布草稿"}</strong>
-                    <small>来源：任务中心</small>
-                    <i>已保存 · 待发布</i>
-                    <small>{isReviewSample ? "审核示例" : "云端草稿"}</small>
-                  </span>
-                </button>
-              );
-            })
+          {draftCards.length ? (
+            draftCards
           ) : (
             <Empty
               title="暂无发布草稿"
@@ -4546,7 +4537,7 @@ export function PublishPage() {
                 generatingCover ||
                 user.role === "auditor"
               }
-              onClick={() => void removeCurrentDraft()}
+              onClick={() => void changePublishDraft("remove")}
             >
               移除当前草稿
             </Button>
@@ -5243,7 +5234,7 @@ export function PublishPage() {
               cloudRevision === null ||
               user.role === "auditor"
             }
-            onClick={() => void savePublishDraft()}
+            onClick={() => void changePublishDraft("save")}
             variant="outline"
           >
             保存草稿

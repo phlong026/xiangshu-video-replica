@@ -273,6 +273,23 @@ export type StudioStats = {
   needs_attention: number;
   total_completed: number;
 };
+export type UploadedSource = {
+  projectId: string;
+  assetId: string;
+  durationSeconds?: number;
+  project?: Project;
+  asset?: StudioAsset;
+  analysisTaskId?: string;
+  analysisTaskStatus?: string;
+};
+
+export type PersonAssetLoad = {
+  assets: StudioAsset[];
+  errors: string[];
+  loaded: number;
+  total: number;
+};
+
 export type StudioData = {
   people: StudioPerson[];
   assets: StudioAsset[];

@@ -1,8 +1,10 @@
 import {
+  memo,
   type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -134,7 +136,9 @@ import {
   mergeStudioAssets,
   oralSelection,
   referenceLimitIssue,
+  sourceDraft,
   videoIntent,
+  withUploadedSource,
 } from "./state";
 import { cancelledTaskCreditsNote, failedTaskCreditsNote } from "./taskCredits";
 import { taskHasDeliverable } from "./taskResults";
@@ -146,6 +150,7 @@ import type {
   StudioScript,
   StudioTask,
   StudioVideo,
+  UploadedSource,
 } from "./types";
 import {
   Button,
@@ -1762,6 +1767,9 @@ function matchesCompiledPrompt(text: string, snapshot?: FinalReplicaSnapshot) {
   );
 }
 
+// 编辑终稿时，分镜和校对结果未变，无需重新构造整张表。
+const StoryboardEditor = memo(ShotCardEditor);
+
 // 镜头、原文、校对结果及其版本一起替换，禁止从另一项目借用版本提交。
 type Storyboard = {
   versions?: {
@@ -2188,9 +2196,9 @@ export function ReplicaPage() {
         : [];
   const hasShots = stage === "ready" && displayShots.length > 0;
   // 可自动修正的位移方向矛盾在本地改完后即从待确认清单消失，无需等下一轮保存回包。
-  const pendingShotIssues = pendingShotConsistencyIssues(
-    displayShots,
-    shotIssues,
+  const pendingShotIssues = useMemo(
+    () => pendingShotConsistencyIssues(displayShots, shotIssues),
+    [displayShots, shotIssues],
   );
   // 上一版已就绪时，重新拆解不卸载首帧与文案编辑器。
   const analysisAvailable = Boolean(
@@ -2246,14 +2254,7 @@ export function ReplicaPage() {
   };
 
   const switchReplicaSource = (
-    source?: Pick<
-      StudioDraft,
-      | "projectId"
-      | "sourceAssetId"
-      | "sourceDurationSeconds"
-      | "analysisTaskId"
-      | "analysisTaskStatus"
-    >,
+    source?: Partial<UploadedSource>,
     title?: string,
     uploaded = false,
   ) => {
@@ -2283,14 +2284,7 @@ export function ReplicaPage() {
     setStage(source ? "ready" : "source");
     // 同一个来源重选也要清空旧稿，不能只靠项目 ID 变化触发。
     patchDraft({
-      projectId: source?.projectId,
-      sourceId: source?.sourceAssetId,
-      sourceAssetId: source?.sourceAssetId,
-      sourceDurationSeconds: source?.sourceDurationSeconds,
-      firstFrameId: undefined,
-      firstFrameSelectionVersionId: undefined,
-      analysisTaskId: source?.analysisTaskId,
-      analysisTaskStatus: source?.analysisTaskStatus,
+      ...sourceDraft(source),
       prompt: "",
       promptEdited: false,
       script: blankScript(title),
@@ -2629,37 +2623,12 @@ export function ReplicaPage() {
       await requestPreviousCancellation(previousTaskId, previousTaskStatus);
       if (operation !== uploadOperationRef.current) return;
       switchReplicaSource(
-        {
-          projectId: uploaded.projectId,
-          sourceAssetId: uploaded.assetId,
-          sourceDurationSeconds: uploaded.durationSeconds ?? duration,
-          analysisTaskId: uploaded.analysisTaskId,
-          analysisTaskStatus: uploaded.analysisTaskStatus,
-        },
+        { ...uploaded, durationSeconds: uploaded.durationSeconds ?? duration },
         uploaded.project?.name ?? file.name,
         true,
       );
-      if (uploaded.project || uploaded.asset) {
-        updateData((current) => ({
-          ...current,
-          projects: uploaded.project
-            ? [
-                uploaded.project,
-                ...current.projects.filter(
-                  (project) => project.id !== uploaded.project?.id,
-                ),
-              ]
-            : current.projects,
-          assets: uploaded.asset
-            ? [
-                uploaded.asset,
-                ...current.assets.filter(
-                  (asset) => asset.id !== uploaded.asset?.id,
-                ),
-              ]
-            : current.assets,
-        }));
-      }
+      if (uploaded.project || uploaded.asset)
+        updateData((current) => withUploadedSource(current, uploaded));
       notify("参考视频已上传，继续拆解会恢复已有任务，不重复创建分析。");
       // 上传即进入复刻流程：来源视频已在手，留在原页只是多一次手工跳转。
       if (state.page !== "replica") navigate("replica");
@@ -2685,7 +2654,7 @@ export function ReplicaPage() {
     switchReplicaSource(
       {
         projectId: selected.id,
-        sourceAssetId: selected.reference_asset_id ?? undefined,
+        assetId: selected.reference_asset_id ?? undefined,
       },
       selected.name,
     );
@@ -3039,35 +3008,38 @@ export function ReplicaPage() {
     notify("最终提示词已带入 AI 视频创作页。");
   };
 
-  const updateShot = (index: number, patch: Partial<ShotCard>) => {
-    if (readOnly || savingShots) return;
-    const current = shots[index];
-    if (
-      !current ||
-      JSON.stringify(current) === JSON.stringify({ ...current, ...patch })
-    )
-      return;
-    setStoryboard((board) => ({
-      ...board,
-      shots: board.shots.map((shot, i) =>
-        i === index ? { ...shot, ...patch } : shot,
-      ),
-      shotsDirty: true,
-      sourceReview: {
-        status: "INCOMPLETE",
-        attempted: false,
-        issues: [
-          {
-            code: "SOURCE_REVIEW_STALE",
-            shot_id: patch.shot_id ?? current.shot_id,
-            message: "分镜已人工修改，原片校对结果需重新确认。",
-          },
-        ],
-      },
-    }));
-    setShotSaveError("");
-    setFinalSnapshot(null);
-  };
+  const updateShot = useCallback(
+    (index: number, patch: ShotCard) => {
+      if (readOnly || savingShots) return;
+      const current = shots[index];
+      if (
+        !current ||
+        JSON.stringify(current) === JSON.stringify({ ...current, ...patch })
+      )
+        return;
+      setStoryboard((board) => ({
+        ...board,
+        shots: board.shots.map((shot, i) =>
+          i === index ? { ...shot, ...patch } : shot,
+        ),
+        shotsDirty: true,
+        sourceReview: {
+          status: "INCOMPLETE",
+          attempted: false,
+          issues: [
+            {
+              code: "SOURCE_REVIEW_STALE",
+              shot_id: patch.shot_id ?? current.shot_id,
+              message: "分镜已人工修改，原片校对结果需重新确认。",
+            },
+          ],
+        },
+      }));
+      setShotSaveError("");
+      setFinalSnapshot(null);
+    },
+    [shots, readOnly, savingShots],
+  );
 
   const saveShotEdits = async () => {
     if (
@@ -3760,11 +3732,11 @@ export function ReplicaPage() {
                     }
                   >
                     <summary>展开编辑完整分镜</summary>
-                    <ShotCardEditor
+                    <StoryboardEditor
                       shots={displayShots}
                       issues={pendingShotIssues}
                       readOnly={readOnly || savingShots}
-                      onChange={(index, shot) => updateShot(index, shot)}
+                      onChange={updateShot}
                     />
                   </details>
                 </Panel>

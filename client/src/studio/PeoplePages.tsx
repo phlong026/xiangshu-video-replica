@@ -50,6 +50,7 @@ import {
   VOICE_CLONE_ACCEPT,
   validateOralAudioFile,
 } from "./live";
+import { newEntries, withPersonScenes } from "./state";
 import type {
   StudioAsset,
   StudioAvatar,
@@ -197,29 +198,22 @@ export function PeoplePage() {
     setLoadingMore(true);
     try {
       const result = await loadMorePeople(peoplePage.nextCursor);
-      updateData((current) => {
-        const knownPeople = new Set(current.people.map((person) => person.id));
-        const knownAssets = new Set(current.assets.map((asset) => asset.id));
-        return {
-          ...current,
-          people: [
-            ...current.people,
-            ...result.people.filter((person) => !knownPeople.has(person.id)),
-          ],
-          assets: [
-            ...current.assets,
-            ...result.assets.filter((asset) => !knownAssets.has(asset.id)),
-          ],
-          errors: [...current.errors, ...result.errors],
-          pagination: {
-            ...current.pagination,
-            people: {
-              nextCursor: result.nextCursor,
-              total: result.total,
-            },
-          },
-        };
-      });
+      updateData((current) => ({
+        ...current,
+        people: [
+          ...current.people,
+          ...newEntries(current.people, result.people),
+        ],
+        assets: [
+          ...current.assets,
+          ...newEntries(current.assets, result.assets),
+        ],
+        errors: [...current.errors, ...result.errors],
+        pagination: {
+          ...current.pagination,
+          people: { nextCursor: result.nextCursor, total: result.total },
+        },
+      }));
     } catch (cause) {
       notify(customerVisibleErrorMessage(cause, "加载更多人物失败，请重试。"));
     } finally {
@@ -960,37 +954,9 @@ function PhotosPanel({ person }: { person: StudioPerson }) {
   const refreshScenes = async () => {
     try {
       const result = await loadPersonAssets(person.id);
-      updateData((current) => ({
-        ...current,
-        assets: [
-          ...current.assets.filter(
-            (asset) =>
-              !(
-                asset.personId === person.id &&
-                asset.source === "人物库场景造型"
-              ),
-          ),
-          ...result.assets,
-        ],
-        people: current.people.map((entry) =>
-          entry.id === person.id
-            ? {
-                ...entry,
-                photoIds: result.assets.map((asset) => asset.id),
-                photoCount: result.total,
-                sceneLookCount: result.total,
-              }
-            : entry,
-        ),
-        pagination: {
-          ...current.pagination,
-          scenes: {
-            ...current.pagination?.scenes,
-            [person.id]: { loaded: result.loaded, total: result.total },
-          },
-        },
-        errors: [...current.errors, ...result.errors],
-      }));
+      updateData((current) =>
+        withPersonScenes(current, person.id, result, "refresh"),
+      );
     } catch (cause) {
       notify(
         customerVisibleErrorMessage(
@@ -1005,36 +971,9 @@ function PhotosPanel({ person }: { person: StudioPerson }) {
     setLoadingMore(true);
     try {
       const result = await loadPersonAssets(person.id, scenePage.loaded);
-      updateData((current) => {
-        const knownAssets = new Set(current.assets.map((asset) => asset.id));
-        const nextAssets = result.assets.filter(
-          (asset) => !knownAssets.has(asset.id),
-        );
-        return {
-          ...current,
-          assets: [...current.assets, ...nextAssets],
-          people: current.people.map((entry) =>
-            entry.id === person.id
-              ? {
-                  ...entry,
-                  photoIds: [
-                    ...entry.photoIds,
-                    ...nextAssets.map((asset) => asset.id),
-                  ],
-                  photoCount: result.total,
-                }
-              : entry,
-          ),
-          errors: [...current.errors, ...result.errors],
-          pagination: {
-            ...current.pagination,
-            scenes: {
-              ...current.pagination?.scenes,
-              [person.id]: { loaded: result.loaded, total: result.total },
-            },
-          },
-        };
-      });
+      updateData((current) =>
+        withPersonScenes(current, person.id, result, "more"),
+      );
     } catch (cause) {
       notify(customerVisibleErrorMessage(cause, "加载更多场景失败，请重试。"));
     } finally {

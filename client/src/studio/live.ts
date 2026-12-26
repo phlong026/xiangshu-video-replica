@@ -82,6 +82,7 @@ import {
   replicaSubmissionReviewLabel,
 } from "./taskResults";
 import type {
+  PersonAssetLoad,
   StudioAsset,
   StudioAvatar,
   StudioData,
@@ -93,6 +94,7 @@ import type {
   StudioVideo,
   StudioViralTiming,
   StudioVoice,
+  UploadedSource,
 } from "./types";
 import { readAppliedOptimization } from "./usePromptOptimization";
 
@@ -1325,15 +1327,7 @@ export async function uploadWorkbenchSourceVideo(
   onProgress: (percent: number) => void,
   signal?: AbortSignal,
   purpose: "replica" | "script" | "replica_prompt" = "replica",
-): Promise<{
-  projectId: string;
-  assetId: string;
-  durationSeconds?: number;
-  project?: Project;
-  asset?: StudioAsset;
-  analysisTaskId?: string;
-  analysisTaskStatus?: string;
-}> {
+): Promise<UploadedSource> {
   const base = file.name.replace(/\.(mp4|mov|m4a|mp3|wav|aac)$/i, "").trim();
   signal?.throwIfAborted();
   const sessionCurrent = capturePromptSession();
@@ -2046,12 +2040,7 @@ export async function publishScriptVersion(
   }
 }
 
-export type PersonAssetLoad = {
-  assets: StudioAsset[];
-  errors: string[];
-  loaded: number;
-  total: number;
-};
+export type { PersonAssetLoad } from "./types";
 
 export async function loadPersonAssets(
   identityId: string,
