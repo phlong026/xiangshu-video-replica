@@ -126,14 +126,15 @@ import {
   shouldClearScriptRewriteIdempotencyKey,
 } from "./scriptRewrite";
 import {
+  blankScript,
   createDraft,
   hasCopyResult,
   MAX_REFERENCE_MEDIA_SECONDS,
   MIN_REFERENCE_MEDIA_SECONDS,
   mergeStudioAssets,
+  oralSelection,
   referenceLimitIssue,
-  resolveSubmittedRatio,
-  resolveVideoMode,
+  videoIntent,
 } from "./state";
 import { cancelledTaskCreditsNote, failedTaskCreditsNote } from "./taskCredits";
 import { taskHasDeliverable } from "./taskResults";
@@ -1761,6 +1762,59 @@ function matchesCompiledPrompt(text: string, snapshot?: FinalReplicaSnapshot) {
   );
 }
 
+// 镜头、原文、校对结果及其版本一起替换，禁止从另一项目借用版本提交。
+type Storyboard = {
+  versions?: {
+    projectId: string;
+    analysisVersionId?: string;
+    shotCardVersionId?: string;
+    analysisVersionCreatedAt?: string;
+  };
+  shots: ShotCard[];
+  shotIssues: ShotConsistencyIssue[];
+  sourceReview: SourceReview | null;
+  shotTableContext: Record<string, unknown>;
+  shotsDirty: boolean;
+};
+
+const emptyStoryboard: Storyboard = {
+  shots: [],
+  shotIssues: [],
+  sourceReview: null,
+  shotTableContext: {},
+  shotsDirty: false,
+};
+
+function readStoryboard(
+  projectId: string,
+  analysisVersion: AnalysisVersion | null,
+  shotVersion: AnalysisVersion | null,
+  useAnalysisShots: boolean,
+) {
+  const card = shotVersion?.payload as ShotCardPayload | undefined;
+  const analysis = analysisVersion && readAnalysisPayload(analysisVersion);
+  // 历史分镜缺失时不伪造已保存版本。已知过期或刚完成拆解时才允许显示分析镜头。
+  const source = card ?? analysis;
+  return {
+    versions: {
+      projectId,
+      analysisVersionCreatedAt: analysisVersion?.created_at,
+      analysisVersionId:
+        card?.source_analysis_version_id ?? analysisVersion?.id,
+      shotCardVersionId: shotVersion?.id || undefined,
+    },
+    shots: card?.shots ?? (useAnalysisShots ? (analysis?.shots ?? []) : []),
+    shotIssues: readShotConsistencyIssues(source?.consistency_issues),
+    sourceReview: readSourceReview(source?.source_review),
+    shotTableContext: shotVersion?.payload ?? analysisVersion?.payload ?? {},
+    originalScript:
+      typeof card?.original_script === "string"
+        ? card.original_script
+        : (analysis?.original_script ?? ""),
+    shotsDirty: false,
+  };
+}
+
 export function ReplicaPage() {
   const {
     state,
@@ -1940,27 +1994,21 @@ export function ReplicaPage() {
   const [stage, setStage] = useState<ReplicaStage>(() =>
     state.draft.projectId ? "ready" : "source",
   );
-  const [shots, setShots] = useState<ShotCard[]>([]);
-  const [shotIssues, setShotIssues] = useState<ShotConsistencyIssue[]>([]);
-  const [sourceReview, setSourceReview] = useState<SourceReview | null>(null);
-  const [shotTableContext, setShotTableContext] = useState<
-    Record<string, unknown>
-  >({});
-  // 云端草稿可以直接切到另一个项目。新分镜读取完之前不能沿用前一项目的版本。
-  const [shotVersions, setShotVersions] = useState<{
-    projectId: string;
-    analysisVersionId?: string;
-    shotCardVersionId?: string;
-    analysisVersionCreatedAt?: string;
-  }>();
+  const [storyboard, setStoryboard] = useState(emptyStoryboard);
+  const {
+    shots,
+    shotIssues,
+    sourceReview,
+    shotTableContext,
+    versions: shotVersions,
+    shotsDirty,
+  } = storyboard;
   const { analysisVersionId, shotCardVersionId, analysisVersionCreatedAt } =
     shotVersions && shotVersions.projectId === state.draft.projectId
       ? shotVersions
       : {};
-  const [shotsDirty, setShotsDirty] = useState(false);
   const [savingShots, setSavingShots] = useState(false);
   const [shotSaveError, setShotSaveError] = useState("");
-  const [originalScript, setOriginalScript] = useState("");
   const [analysisBusy, setAnalysisBusy] = useState(false);
   // 已经扣过拆解费用，分镜读取失败时只允许重读这份结果。
   const [unreadAnalysis, setUnreadAnalysis] = useState<{
@@ -2108,7 +2156,6 @@ export function ReplicaPage() {
   const promptTypedThisMountRef = useRef(false);
   const latestDraftRef = useRef(state.draft);
   const patchDraftRef = useRef(patchDraft);
-  const replicaOperationRef = useRef(0);
   // S8：挂载期自动接回在途拆解任务（定义 startAnalysis 后立即回填）。
   const startAnalysisRef = useRef<() => Promise<void>>(async () => {});
   // S8：同一 taskId 只自动接回一次——StrictMode 双执行、状态刷新都不重复触发。
@@ -2119,22 +2166,6 @@ export function ReplicaPage() {
   // 历史恢复的在途标记走 ref 镜像：挂载期自动接回要在同一个 effect 批次里
   // 判断恢复是否还在途（state 更新要到下一轮渲染才可见）。
   const restoreBusyRef = useRef(false);
-  const replicaContextRef = useRef("");
-  replicaContextRef.current = JSON.stringify({
-    draftId: state.draft.id,
-    projectId: state.draft.projectId,
-    sourceId: state.draft.sourceId,
-    shotCardVersionId,
-    promptText,
-    originalScript,
-    shots,
-    scriptText: state.draft.script.text,
-    scriptConfirmed: state.draft.script.confirmed,
-    duration: state.draft.duration,
-    resolution: state.draft.resolution,
-    count: state.draft.count,
-    ratio: state.draft.ratio,
-  });
   if (
     !promptTypedThisMountRef.current &&
     state.draft.projectId === project?.id &&
@@ -2214,33 +2245,59 @@ export function ReplicaPage() {
     return true;
   };
 
-  const resetReplicaState = () => {
+  const switchReplicaSource = (
+    source?: Pick<
+      StudioDraft,
+      | "projectId"
+      | "sourceAssetId"
+      | "sourceDurationSeconds"
+      | "analysisTaskId"
+      | "analysisTaskStatus"
+    >,
+    title?: string,
+    uploaded = false,
+  ) => {
+    restoreOperationRef.current += 1;
+    restoredProjectIdRef.current = uploaded ? source?.projectId : undefined;
+    restoreSuppressedRef.current = false;
+    restoreBusyRef.current = false;
+    setRestoreBusy(false);
+    if (!uploaded) setRestoreError("");
     // 换源或重来后，旧任务的轮询与结果读取不能再更新当前页面。
     analysisSessionRef.current += 1;
     setAnalysisBusy(false);
     setUnreadAnalysis(undefined);
     setAnalysisError("");
     setAnalysisStatus(undefined);
-    setShots([]);
-    setShotIssues([]);
-    setSourceReview(null);
-    setShotTableContext({});
+    setStoryboard(emptyStoryboard);
     shotSaveOperationRef.current += 1;
     setSavingShots(false);
-    setShotVersions(undefined);
-    setShotsDirty(false);
     setShotSaveError("");
-    setOriginalScript("");
     compiledPromptRef.current = false;
     applyFinalSnapshot(null);
     analysisProjectRef.current = undefined;
+    setPromptText("");
+    promptTextRef.current = "";
+    promptEditedRef.current = false;
+    promptTypedThisMountRef.current = false;
+    setStage(source ? "ready" : "source");
+    // 同一个来源重选也要清空旧稿，不能只靠项目 ID 变化触发。
+    patchDraft({
+      projectId: source?.projectId,
+      sourceId: source?.sourceAssetId,
+      sourceAssetId: source?.sourceAssetId,
+      sourceDurationSeconds: source?.sourceDurationSeconds,
+      firstFrameId: undefined,
+      firstFrameSelectionVersionId: undefined,
+      analysisTaskId: source?.analysisTaskId,
+      analysisTaskStatus: source?.analysisTaskStatus,
+      prompt: "",
+      promptEdited: false,
+      script: blankScript(title),
+      scriptEdited: false,
+    });
   };
 
-  // 重来出路（LEFTOVER-ON-OPEN）：绑上项目后，空态的渲染条件
-  // `stage === "source" && !project` 就再也满足不了了——project 是从草稿的
-  // projectId 推出来的，页面此前没有任何入口能解开这个绑定，用户想重新开始
-  // 只能「更换来源视频」（得先有个新文件）。这里把绑定连同云端存的上次内容
-  // 一起清掉，页面才真的回到起点。
   const startFreshReplica = () => {
     if (readOnly) return;
     // 保留旧任务标识用于明确反馈；本地清空不代表云端已停止。
@@ -2248,32 +2305,7 @@ export function ReplicaPage() {
     uploadAbortRef.current?.abort();
     const previousTaskId = state.draft.analysisTaskId;
     const previousTaskStatus = state.draft.analysisTaskStatus;
-    restoreOperationRef.current += 1;
-    restoredProjectIdRef.current = undefined;
-    restoreSuppressedRef.current = false;
-    restoreBusyRef.current = false;
-    setRestoreBusy(false);
-    setRestoreError("");
-    resetReplicaState();
-    setPromptText("");
-    promptTextRef.current = "";
-    promptEditedRef.current = false;
-    promptTypedThisMountRef.current = false;
-    setStage("source");
-    patchDraft({
-      projectId: undefined,
-      sourceId: undefined,
-      sourceAssetId: undefined,
-      sourceDurationSeconds: undefined,
-      firstFrameId: undefined,
-      firstFrameSelectionVersionId: undefined,
-      analysisTaskId: undefined,
-      analysisTaskStatus: undefined,
-      prompt: "",
-      promptEdited: false,
-      script: createDraft().script,
-      scriptEdited: false,
-    });
+    switchReplicaSource();
     discardSavedDraft();
     void requestPreviousCancellation(previousTaskId, previousTaskStatus);
     notify(
@@ -2353,19 +2385,13 @@ export function ReplicaPage() {
         if (scriptResult.status === "rejected")
           partialFailures.push("口播文案");
 
-        const shotPayload = shotVersion
-          ? (shotVersion.payload as ShotCardPayload)
-          : null;
-        const analysis = analysisVersion
-          ? readAnalysisPayload(analysisVersion)
-          : null;
-        const restoredShots =
-          shotPayload?.shots ??
-          (outdatedShotCard ? (analysis?.shots ?? []) : []);
-        const original =
-          typeof shotPayload?.original_script === "string"
-            ? shotPayload.original_script
-            : (analysis?.original_script ?? "");
+        const restored = readStoryboard(
+          target.id,
+          analysisVersion,
+          shotVersion,
+          outdatedShotCard,
+        );
+        const original = restored.originalScript;
         const savedPromptText = promptState.version?.payload.prompt_text;
         const savedPromptShotId =
           promptState.version?.payload.shot_card_version_id;
@@ -2403,17 +2429,15 @@ export function ReplicaPage() {
         const promptStillEdited =
           !discardCompiled &&
           (currentDraft.promptEdited === true || promptEditedRef.current);
-        const blankScript = createDraft().script;
         const script = keepLocalScript
           ? {
               ...currentDraft.script,
-              ...(typeof shotPayload?.original_script === "string"
+              ...(typeof shotVersion?.payload.original_script === "string"
                 ? { original }
                 : {}),
             }
           : {
-              ...blankScript,
-              id: savedScript?.id ?? blankScript.id,
+              id: savedScript?.id ?? blankScript().id,
               title: target.name,
               original,
               text: savedScript
@@ -2431,32 +2455,8 @@ export function ReplicaPage() {
           ? matchesSnapshot
           : Boolean(savedPrompt);
 
-        setShots(restoredShots);
-        setSourceReview(
-          readSourceReview(
-            shotPayload ? shotPayload.source_review : analysis?.source_review,
-          ),
-        );
-        setShotIssues(
-          readShotConsistencyIssues(
-            shotPayload
-              ? shotPayload.consistency_issues
-              : analysis?.consistency_issues,
-          ),
-        );
-        setShotTableContext(
-          shotVersion?.payload ?? analysisVersion?.payload ?? {},
-        );
-        setShotVersions({
-          projectId: target.id,
-          analysisVersionCreatedAt: analysisVersion?.created_at,
-          shotCardVersionId: shotVersion?.id || undefined,
-          analysisVersionId:
-            shotPayload?.source_analysis_version_id ?? analysisVersion?.id,
-        });
-        setShotsDirty(false);
+        setStoryboard(restored);
         setShotSaveError("");
-        setOriginalScript(original);
         setPromptText(restoredPrompt);
         promptTextRef.current = restoredPrompt;
         patchDraftRef.current({
@@ -2545,13 +2545,6 @@ export function ReplicaPage() {
     void restoreSavedProject(project);
   }, [project, restoreSavedProject, review]);
 
-  useEffect(
-    () => () => {
-      replicaOperationRef.current += 1;
-    },
-    [],
-  );
-
   const replicaProjectId = state.draft.projectId;
   // S13：真实画幅一到手就把草稿画幅对齐过去。首帧已选时以首帧图片为准
   // （i2v 由首帧决定画面比例，用户在首帧面板显式选过 9:16 也要跟随），
@@ -2635,32 +2628,17 @@ export function ReplicaPage() {
       // 取消结果单独展示，不能把换源成功当作已停止或已退积分。
       await requestPreviousCancellation(previousTaskId, previousTaskStatus);
       if (operation !== uploadOperationRef.current) return;
-      restoreOperationRef.current += 1;
-      restoreBusyRef.current = false;
-      setRestoreBusy(false);
-      resetReplicaState();
-      setPromptText("");
-      promptTextRef.current = "";
-      promptEditedRef.current = false;
-      promptTypedThisMountRef.current = false;
-      const blankScript = {
-        ...createDraft().script,
-        title: uploaded.project?.name ?? file.name,
-      };
-      patchDraft({
-        firstFrameId: undefined,
-        firstFrameSelectionVersionId: undefined,
-        projectId: uploaded.projectId,
-        sourceId: uploaded.assetId,
-        sourceAssetId: uploaded.assetId,
-        sourceDurationSeconds: uploaded.durationSeconds ?? duration,
-        analysisTaskId: uploaded.analysisTaskId,
-        analysisTaskStatus: uploaded.analysisTaskStatus,
-        prompt: "",
-        promptEdited: false,
-        script: blankScript,
-        scriptEdited: false,
-      });
+      switchReplicaSource(
+        {
+          projectId: uploaded.projectId,
+          sourceAssetId: uploaded.assetId,
+          sourceDurationSeconds: uploaded.durationSeconds ?? duration,
+          analysisTaskId: uploaded.analysisTaskId,
+          analysisTaskStatus: uploaded.analysisTaskStatus,
+        },
+        uploaded.project?.name ?? file.name,
+        true,
+      );
       if (uploaded.project || uploaded.asset) {
         updateData((current) => ({
           ...current,
@@ -2682,9 +2660,6 @@ export function ReplicaPage() {
             : current.assets,
         }));
       }
-      restoredProjectIdRef.current = uploaded.projectId;
-      restoreSuppressedRef.current = false;
-      setStage("ready");
       notify("参考视频已上传，继续拆解会恢复已有任务，不重复创建分析。");
       // 上传即进入复刻流程：来源视频已在手，留在原页只是多一次手工跳转。
       if (state.page !== "replica") navigate("replica");
@@ -2707,33 +2682,13 @@ export function ReplicaPage() {
     promptSaveOperationRef.current += 1;
     setSavingPrompt(false);
     uploadAbortRef.current?.abort();
-    restoreSuppressedRef.current = false;
-    restoreOperationRef.current += 1;
-    restoredProjectIdRef.current = undefined;
-    restoreBusyRef.current = false;
-    setRestoreBusy(false);
-    resetReplicaState();
-    setPromptText("");
-    promptTextRef.current = "";
-    promptEditedRef.current = false;
-    promptTypedThisMountRef.current = false;
-    setRestoreError("");
-    const blankScript = { ...createDraft().script, title: selected.name };
-    patchDraft({
-      firstFrameId: undefined,
-      firstFrameSelectionVersionId: undefined,
-      analysisTaskId: undefined,
-      analysisTaskStatus: undefined,
-      projectId: selected.id,
-      sourceId: selected.reference_asset_id ?? undefined,
-      sourceAssetId: selected.reference_asset_id ?? undefined,
-      sourceDurationSeconds: undefined,
-      prompt: "",
-      promptEdited: false,
-      script: blankScript,
-      scriptEdited: false,
-    });
-    setStage("ready");
+    switchReplicaSource(
+      {
+        projectId: selected.id,
+        sourceAssetId: selected.reference_asset_id ?? undefined,
+      },
+      selected.name,
+    );
     void restoreSavedProject(selected, true).then(() => {
       if (restoredProjectIdRef.current === selected.id)
         notify(`已载入项目「${selected.name}」的历史分镜，可继续编辑。`);
@@ -2873,9 +2828,6 @@ export function ReplicaPage() {
       const analysisVersion = await getLatestProjectAnalysis(projectId).catch(
         () => undefined,
       );
-      const analysisShots: ShotCard[] = analysisVersion
-        ? (readAnalysisPayload(analysisVersion)?.shots ?? [])
-        : [];
       // 分镜由分析 Worker 原子落库，页面只恢复已完成结果。
       const latestShotVersion = await getLatestProjectShotCards(
         projectId,
@@ -2893,9 +2845,12 @@ export function ReplicaPage() {
           completed.result_version_id !== analysisVersion.id)
       ) {
         setUnreadAnalysis({ projectId, task: completed ?? task });
-        setShotVersions(undefined);
-        setShots([]);
-        setShotsDirty(false);
+        setStoryboard((current) => ({
+          ...current,
+          versions: undefined,
+          shots: [],
+          shotsDirty: false,
+        }));
         invalidateStaleFinalPrompt();
         patchDraft({
           firstFrameId: undefined,
@@ -2909,29 +2864,15 @@ export function ReplicaPage() {
         return;
       }
       setUnreadAnalysis(undefined);
-      const shotPayload = shotVersion.payload as ShotCardPayload;
-      const script =
-        typeof shotPayload?.original_script === "string"
-          ? shotPayload.original_script
-          : analysisVersion
-            ? (readAnalysisPayload(analysisVersion)?.original_script ?? "")
-            : "";
-      const finalShots = shotPayload.shots ?? analysisShots;
-      setShots(finalShots);
-      setSourceReview(readSourceReview(shotPayload.source_review));
-      setShotIssues(readShotConsistencyIssues(shotPayload?.consistency_issues));
-      setShotTableContext(
-        shotVersion?.payload ?? analysisVersion?.payload ?? {},
-      );
-      setShotVersions({
+      const completedBoard = readStoryboard(
         projectId,
-        analysisVersionCreatedAt: analysisVersion?.created_at,
-        shotCardVersionId: shotVersion.id,
-        analysisVersionId: analysisVersion?.id,
-      });
-      setShotsDirty(false);
+        analysisVersion,
+        shotVersion,
+        true,
+      );
+      const script = completedBoard.originalScript;
+      setStoryboard(completedBoard);
       setShotSaveError("");
-      setOriginalScript(script);
       // Analysis contains source facts only. Preserve any user-edited final draft.
       // 以内容判断"是否用户改过"：scriptEdited 一旦置位就不会自动复位，
       // 用它做守卫会让后续拆解结果永远回填不进草稿。
@@ -3106,26 +3047,26 @@ export function ReplicaPage() {
       JSON.stringify(current) === JSON.stringify({ ...current, ...patch })
     )
       return;
-    setShots((current) =>
-      current.map((shot, shotIndex) =>
-        shotIndex === index ? { ...shot, ...patch } : shot,
+    setStoryboard((board) => ({
+      ...board,
+      shots: board.shots.map((shot, i) =>
+        i === index ? { ...shot, ...patch } : shot,
       ),
-    );
-    setShotsDirty(true);
-    setSourceReview({
-      status: "INCOMPLETE",
-      attempted: false,
-      issues: [
-        {
-          code: "SOURCE_REVIEW_STALE",
-          shot_id: patch.shot_id ?? shots[index]?.shot_id,
-          message: "分镜已人工修改，原片校对结果需重新确认。",
-        },
-      ],
-    });
+      shotsDirty: true,
+      sourceReview: {
+        status: "INCOMPLETE",
+        attempted: false,
+        issues: [
+          {
+            code: "SOURCE_REVIEW_STALE",
+            shot_id: patch.shot_id ?? current.shot_id,
+            message: "分镜已人工修改，原片校对结果需重新确认。",
+          },
+        ],
+      },
+    }));
     setShotSaveError("");
     setFinalSnapshot(null);
-    // TODO: H3 草稿功能的 UI 组件
   };
 
   const saveShotEdits = async () => {
@@ -3149,8 +3090,11 @@ export function ReplicaPage() {
     const repair = repairShotConsistencyConflicts(shots, shotIssues);
     const shotsToSave = repair.shots;
     if (repair.repaired > 0) {
-      setShots(shotsToSave);
-      setShotsDirty(true);
+      setStoryboard((board) => ({
+        ...board,
+        shots: shotsToSave,
+        shotsDirty: true,
+      }));
     }
     try {
       const saved = await saveShotCards(analysisVersionId, shotsToSave);
@@ -3159,25 +3103,32 @@ export function ReplicaPage() {
         latestDraftRef.current.projectId !== projectId
       )
         return;
-      setShotVersions((current) =>
-        current &&
-        current.projectId === projectId &&
-        current.analysisVersionId === analysisVersionId
-          ? { ...current, shotCardVersionId: saved.id }
-          : current,
-      );
-      // 保存端会按事实重新派生旧字段；页面和后续复制都使用同一份已保存结果。
-      if (Array.isArray(saved.payload?.shots))
-        setShots(saved.payload.shots as ShotCard[]);
-      setSourceReview(readSourceReview(saved.payload?.source_review));
-      setShotIssues(
-        readShotConsistencyIssues(saved.payload?.consistency_issues),
-      );
-      if (saved.payload) setShotTableContext(saved.payload);
-      if (typeof saved.payload?.original_script === "string") {
-        const original = saved.payload.original_script;
+      // 回显保存端按事实重新派生的分镜，不用提交前的旧字段覆盖。
+      const payload = saved.payload;
+      const original =
+        typeof payload?.original_script === "string"
+          ? payload.original_script
+          : undefined;
+      setStoryboard((board) => {
+        const versions = board.versions;
+        return {
+          versions:
+            versions &&
+            versions.projectId === projectId &&
+            versions.analysisVersionId === analysisVersionId
+              ? { ...versions, shotCardVersionId: saved.id }
+              : versions,
+          shots: Array.isArray(payload?.shots)
+            ? (payload.shots as ShotCard[])
+            : board.shots,
+          sourceReview: readSourceReview(payload?.source_review),
+          shotIssues: readShotConsistencyIssues(payload?.consistency_issues),
+          shotTableContext: payload ?? board.shotTableContext,
+          shotsDirty: false,
+        };
+      });
+      if (original !== undefined) {
         const currentScript = latestDraftRef.current.script;
-        setOriginalScript(original);
         if (currentScript.original !== original) {
           const untouched = currentScript.text === currentScript.original;
           patchDraft({
@@ -3190,7 +3141,6 @@ export function ReplicaPage() {
           });
         }
       }
-      setShotsDirty(false);
       // 分镜换了新版本，之前合成的终稿已不对应，留着只会误导用户去点送生成。
       const invalidated = invalidateStaleFinalPrompt();
       const repairedNote = repair.repaired > 0 ? "已自动修正分镜冲突；" : "";
@@ -3212,7 +3162,8 @@ export function ReplicaPage() {
       setShotSaveError(customerVisibleErrorMessage(cause, "分镜保存失败。"));
       if (cause instanceof Error && "consistencyIssues" in cause) {
         const issues = readShotConsistencyIssues(cause.consistencyIssues);
-        if (issues.length) setShotIssues(issues);
+        if (issues.length)
+          setStoryboard((board) => ({ ...board, shotIssues: issues }));
       }
     } finally {
       if (operation === shotSaveOperationRef.current) setSavingShots(false);
@@ -4746,11 +4697,7 @@ function ParameterControls() {
   // 供应商 ratio 契约（2026-09-19 真实付费核对）：
   //   t2v 不支持 adaptive，隐藏"自动"选项；
   //   i2v/l2v 恒为 adaptive（比例由首帧图片决定），禁用选择器。
-  const mode = resolveVideoMode(
-    state.page,
-    Boolean(draft.firstFrameId),
-    Boolean(draft.tailFrameId),
-  );
+  const { mode } = videoIntent(state.page, draft);
   const frameBased = mode === "i2v" || mode === "l2v";
   const ratioOptions =
     mode === "t2v" ? ratios.filter((r) => r !== "自动") : ratios;
@@ -5543,16 +5490,13 @@ export function VideoPage() {
       referencePreviewTriggerRef.current?.focus({ preventScroll: true }),
     );
   };
-  const referenceMode = state.page === "reference";
-  const currentPromptMode: H3Mode = referenceMode
-    ? "Ref2VA"
-    : state.draft.firstFrameId && state.draft.tailFrameId
-      ? "FL2VA"
-      : state.draft.firstFrameId
-        ? "I2VA"
-        : state.draft.tailFrameId
-          ? "L2VA"
-          : "T2VA";
+  const {
+    mode,
+    promptMode: currentPromptMode,
+    prompt: videoPrompt,
+    ratio: submittedRatio,
+  } = videoIntent(state.page, state.draft);
+  const referenceMode = mode === "r2v";
   const importedPromptMode = state.draft.importedPromptContext?.mode;
   const importedModeMismatch = Boolean(
     importedPromptMode && importedPromptMode !== currentPromptMode,
@@ -5790,11 +5734,6 @@ export function VideoPage() {
     referenceAssetsPending ||
     referenceAssetsError ||
     referenceAtLimit;
-  // 参考生视频（六段式）与文/图生视频（集成描述）是两套提示词实现：正文分仓，
-  // 切页签不会互相覆盖，提交时按当前模式取对应那份。
-  const videoPrompt = referenceMode
-    ? (state.draft.referencePrompt ?? "")
-    : state.draft.prompt;
   const ready =
     Boolean(videoPrompt.trim()) &&
     !state.draft.replicaPreparationPending &&
@@ -6570,19 +6509,8 @@ export function VideoPage() {
               : firstFrameId
                 ? "图生视频"
                 : "文生视频"}{" "}
-            · {state.draft.resolution} · {state.draft.duration} 秒 · {(() => {
-              // 底栏展示的比例必须与实际提交值一致（图生恒为自动，
-              // 文生回落具体比例），不能在扣费确认处误导用户。
-              const submitted = resolveSubmittedRatio(
-                resolveVideoMode(
-                  state.page,
-                  Boolean(firstFrameId),
-                  Boolean(state.draft.tailFrameId),
-                ),
-                state.draft.ratio,
-              );
-              return submitted === "adaptive" ? "自动" : submitted;
-            })()}
+            · {state.draft.resolution} · {state.draft.duration} 秒 ·{" "}
+            {submittedRatio === "adaptive" ? "自动" : submittedRatio}
           </strong>
         </div>
         {generationActions}
@@ -6682,16 +6610,7 @@ export function OralPage() {
     user,
   } = useStudio();
   const readOnly = user.role === "auditor";
-  const person = activePerson(data.people, state.draft.ipId);
-  const avatar = person?.avatars.find(
-    (item) =>
-      item.id === state.draft.avatarId &&
-      item.ready &&
-      item.origin === "视频制作",
-  );
-  const voice = person?.voices.find(
-    (item) => item.id === state.draft.voiceId && item.confirmed,
-  );
+  const { person, avatar, voice } = oralSelection(data.people, state.draft);
   const scriptReady = Boolean(
     state.draft.script.confirmed && state.draft.script.text.trim(),
   );

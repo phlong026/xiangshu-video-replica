@@ -9,11 +9,16 @@ export function draftReferences(
   { assets, materials }: Pick<StudioData, "assets" | "materials">,
   capabilities?: IndependentCapabilities,
 ) {
-  return validateReferences(ids, [...assets, ...materials], {
-    maxReferenceImages: capabilities?.max_reference_images,
-    maxReferenceVideos: capabilities?.max_reference_videos,
-    maxReferenceAudios: capabilities?.max_reference_audios,
-  });
+  return validateReferences(
+    ids,
+    assets,
+    {
+      maxReferenceImages: capabilities?.max_reference_images,
+      maxReferenceVideos: capabilities?.max_reference_videos,
+      maxReferenceAudios: capabilities?.max_reference_audios,
+    },
+    materials,
+  );
 }
 
 // 编辑提示词不改变素材授权。提交时仍用最新草稿单独校验。

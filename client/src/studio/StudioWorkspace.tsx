@@ -101,8 +101,8 @@ import {
 } from "./quoteConfirmation";
 import { constrainReferenceVideoPrompt } from "./referencePrompt";
 import {
+  blankScript,
   buildOralInput,
-  createDraft,
   createState,
   draftCopyAnchor,
   hasCopyResult,
@@ -115,11 +115,10 @@ import {
   normalizeStudioPage,
   patchStudioDraft,
   referenceLimitIssue,
-  resolveSubmittedRatio,
-  resolveVideoMode,
   studioHashForState,
   studioRouteFromHash,
   validateReferences,
+  videoIntent,
   withImportedProject,
 } from "./state";
 import type {
@@ -280,7 +279,7 @@ function extractionPatch(
   const sameSource =
     draft.projectId === result.projectId &&
     (draft.sourceAssetId ?? draft.sourceId) === result.sourceAssetId;
-  const script = sameSource ? draft.script : createDraft().script;
+  const script = sameSource ? draft.script : blankScript();
   const edited = hasCopyResult(script);
   const receipt = draft.copyExtractionReceipt;
   return {
@@ -1133,17 +1132,15 @@ export function StudioWorkspace({
   const autoOptimizeReferencePrompt = async (
     draft: StudioDraft,
   ): Promise<string | null> => {
+    const { resolution, duration_seconds } = videoQuoteInput(
+      draft,
+      videoCapabilities,
+    );
     let result = await createPromptOptimization({
       route: "reference",
-      duration_seconds: normalizeCustomerDuration(
-        draft.duration,
-        customerDurationMax(
-          videoCapabilities,
-          draft.resolution === "2K" ? "2K" : "768P",
-        ),
-      ),
+      duration_seconds,
       ratio: draft.ratio as GenerationRatio,
-      resolution: draft.resolution === "2K" ? "2K" : "768P",
+      resolution,
       project_id: draft.projectId ?? null,
       references: draft.referenceIds.map((assetId) => ({
         asset_id: assetId,
@@ -1209,11 +1206,7 @@ export function StudioWorkspace({
     price: GenerationPriceQuote,
     quoteInput: GenerationQuoteInput,
   ) => {
-    const mode = resolveVideoMode(
-      state.page,
-      Boolean(draft.firstFrameId),
-      Boolean(draft.tailFrameId),
-    );
+    const { mode, prompt, ratio } = videoIntent(state.page, draft);
     if (mode === "l2v")
       throw new Error("仅尾帧生成尚待验证，可先编辑或优化提示词。");
     if (mode === "r2v") {
@@ -1224,9 +1217,7 @@ export function StudioWorkspace({
       display_name: draft.videoName?.trim() || "未命名视频",
       mode,
       prompt_text:
-        mode === "r2v"
-          ? constrainReferenceVideoPrompt(draft.referencePrompt ?? "")
-          : draft.prompt,
+        mode === "r2v" ? constrainReferenceVideoPrompt(prompt) : prompt,
       first_frame_asset_id:
         mode === "i2v" ? (draft.firstFrameId ?? null) : null,
       last_frame_asset_id:
@@ -1236,7 +1227,7 @@ export function StudioWorkspace({
       reference_asset_ids: mode === "r2v" ? draft.referenceIds : [],
       output_duration_seconds: quoteInput.duration_seconds,
       resolution: quoteInput.resolution,
-      ratio: resolveSubmittedRatio(mode, draft.ratio),
+      ratio,
       quantity: quoteInput.quantity,
       provider: defaultBatchProvider(),
     };
@@ -1344,16 +1335,11 @@ export function StudioWorkspace({
       // 参考生视频「一句话需求直接生成」：结构门禁（422）拦下后自动按参考
       // 素材生成标准六段式提示词（含 1 次优化计费，已 notify），然后重提一次；
       // 仍不成立才交回常规错误处理，避免用户手动来回点。
-      const retryMode = resolveVideoMode(
-        page,
-        Boolean(draft.firstFrameId),
-        Boolean(draft.tailFrameId),
-      );
       const errorCode = (cause as { code?: string }).code;
       const errorStatus = (cause as { status?: number }).status;
       if (
         !autoOptimizeRetried &&
-        retryMode === "r2v" &&
+        page === "reference" &&
         errorStatus === 422 &&
         (errorCode === "H3_STRUCTURE_INVALID" ||
           errorCode === "SHOT_SEQUENCE_INVALID")
@@ -1614,30 +1600,7 @@ export function StudioWorkspace({
         "人物已更换，请重新选择该人物的分身和声音，并核对文案中的自我介绍。",
       );
     draftTouchedRef.current = true;
-    const previousDraft = latestDraftRef.current;
-    const next = patchStudioDraft(previousDraft, patch);
-    if (patch.ipId && patch.ipId !== previousDraft.ipId) {
-      const owner = data.people.find((person) => person.id === patch.ipId);
-      // Explicit handoffs may select an asset together with its verified owner.
-      if (
-        patch.avatarId &&
-        owner?.avatars.some(
-          (avatar) =>
-            avatar.id === patch.avatarId &&
-            avatar.ready &&
-            avatar.origin === "视频制作",
-        )
-      )
-        next.avatarId = patch.avatarId;
-      if (
-        patch.voiceId &&
-        owner?.voices.some(
-          (voice) => voice.id === patch.voiceId && voice.confirmed,
-        )
-      )
-        next.voiceId = patch.voiceId;
-      next.script = { ...next.script, confirmed: false };
-    }
+    const next = patchStudioDraft(latestDraftRef.current, patch, data.people);
     // 同一事件内换来源后立即提取，异步回填门禁必须读取新作用域。
     latestDraftRef.current = next;
     setState((previous) => ({ ...previous, draft: next }));
@@ -1868,36 +1831,12 @@ export function StudioWorkspace({
       return;
     }
     try {
-      if (kind === "数字人口播") {
-        const input = buildOralInput(state.draft);
-        const person = data.people.find((item) => item.id === input.ipId);
-        if (
-          !person?.avatars.some(
-            (avatar) =>
-              avatar.id === input.avatarId &&
-              avatar.ready &&
-              avatar.origin === "视频制作",
-          )
-        )
-          throw new Error("请选择当前人物已就绪的口播分身");
-        if (
-          !person.voices.some(
-            (voice) => voice.id === input.voiceId && voice.confirmed,
-          )
-        )
-          throw new Error("请选择当前人物已确认的声音");
-      }
+      if (kind === "数字人口播") buildOralInput(state.draft, data.people);
       if (kind === "视频生成") {
-        const mode = resolveVideoMode(
+        const { mode, prompt: promptText } = videoIntent(
           state.page,
-          Boolean(state.draft.firstFrameId),
-          Boolean(state.draft.tailFrameId),
+          state.draft,
         );
-        // 参考生视频用六段式正文（referencePrompt），文/图生视频用集成描述（prompt）。
-        const promptText =
-          mode === "r2v"
-            ? (state.draft.referencePrompt ?? "")
-            : state.draft.prompt;
         if (!promptText.trim()) {
           throw new Error("请先填写提示词");
         }
