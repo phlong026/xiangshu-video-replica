@@ -51,6 +51,7 @@ Contract under test:
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import secrets
@@ -3119,6 +3120,18 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
         assert filtered.status_code == 200, filtered.text
         assert filtered.json()["total"] == expected
         assert filtered.json()["attention_counts"] == page.json()["attention_counts"]
+        empty = client.get(
+            "/api/control/customers",
+            params={**params, "attention": attention, "offset": expected},
+            headers=headers,
+        ).json()
+        assert empty["items"] == [] and empty["total"] == expected
+        assert empty["attention_counts"] == page.json()["attention_counts"]
+    no_match = client.get(
+        "/api/control/customers", params={**params, "balance_min": 51}, headers=headers
+    ).json()
+    assert no_match["items"] == [] and no_match["total"] == 0
+    assert no_match["attention_counts"] == dict.fromkeys(page.json()["attention_counts"], 0)
     target = client.get(
         "/api/control/customers",
         params={"user_id": "scope-24", "low_balance_threshold": 50},
@@ -3147,7 +3160,7 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
     )
     assert exported.status_code == 200, exported.text
     assert "scope-24" in exported.text and "scope-23" not in exported.text
-    for sort in ["recharge", "month_consumed", "last_active"]:
+    for sort in ["activated", "recharge", "month_consumed", "last_active"]:
         for direction in ["asc", "desc"]:
             ids = []
             for offset in [0, 10, 20]:
@@ -3164,6 +3177,13 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
                 ).json()["items"]
                 ids.extend(row["user_id"] for row in rows)
             assert len(ids) == len(set(ids)) == 25
+            export = client.get(
+                "/api/control/customers.csv",
+                params={**params, "limit": 25, "sort": sort, "direction": direction},
+                headers=headers,
+            )
+            assert export.status_code == 200, export.text
+            assert [row["username"] for row in csv.DictReader(export.text.splitlines())] == ids
             if sort == "last_active":
                 assert ids[0 if direction == "desc" else -1] == "scope-24"
 
