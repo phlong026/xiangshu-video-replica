@@ -198,6 +198,40 @@ def test_dashboard_requires_admin_session(client: TestClient) -> None:
     assert client.get("/api/control/dashboard/summary").status_code == 401
 
 
+def test_alerts_share_dashboard_snapshot(
+    admin_headers: dict[str, str],
+    client: TestClient,
+    dashboard_pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import failure_rate_alerts
+
+    build = failure_rate_alerts.build_alerts_overview
+    seen = []
+    with psycopg.connect(dashboard_pg_dsn, autocommit=True) as writer:
+        update = "UPDATE wallets SET available_credits=%s WHERE user_id='cust_1'"
+
+        def interleave(conn, **kwargs):
+            writer.execute(update, (5,))
+            seen.append(
+                conn.execute(
+                    "SELECT available_credits FROM wallets WHERE user_id='cust_1'"
+                ).fetchone()[0]
+            )
+            return build(conn, **kwargs)
+
+        monkeypatch.setattr(failure_rate_alerts, "build_alerts_overview", interleave)
+        try:
+            todos = client.get("/api/control/dashboard/summary", headers=admin_headers).json()[
+                "todos"
+            ]
+            assert todos["reconciliation_problems"] == 0
+            assert seen == [10]
+            assert todos["active_alerts"] is not None
+        finally:
+            writer.execute(update, (10,))
+
+
 def test_dashboard_keeps_totals_when_alert_query_fails(
     admin_headers: dict[str, str], client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

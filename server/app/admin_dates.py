@@ -49,8 +49,11 @@ def utc_timestamp_sql(column: str, *, postgres: bool = True) -> str:
         raise ValueError("invalid timestamp column")
     if not postgres:
         return f"datetime({column})"
+    # PostgreSQL 默认写出的整点正偏移（如 +08）无需逐行运行正则。其余格式沿用旧判定。
     return (
-        f"(CASE WHEN {column}::text ~ '[Tt ][0-9]{{2}}:[0-9]{{2}}.*"
+        f"(CASE WHEN (right({column}::text,3) IN ('+00','+08') "
+        f"AND {column}::text LIKE '____-__-__ __:__:__%%') "
+        f"OR {column}::text ~ '[Tt ][0-9]{{2}}:[0-9]{{2}}.*"
         f"([Zz]|[+-][0-9]{{2}}(:?[0-9]{{2}})?)$' THEN {column}::timestamptz "
         f"ELSE {column}::timestamp AT TIME ZONE 'UTC' END)"
     )

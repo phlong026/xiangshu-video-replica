@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException
 
+from app import failure_rate_alerts
 from app.admin_auth_routes import AdminReader
 from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE, NONCASH_ADJUSTMENT, OFFLINE_CASH_EVIDENCE
 from app.admin_customer_metrics import utc_text_timestamp
@@ -17,8 +19,9 @@ from app.billing_catalog import SERVICES, unconfigured_cost_services
 from app.billing_reports import UNMETERED_DELIVERED_CHARGE, date_bounds, statistics
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
-from app.viral_content_state import content_state_sql, managed_source_sql
+from app.viral_content_state import managed_source_sql, prepare_failed_sql
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/control", tags=["admin-dashboard"])
 
 # 上海日界表达式：timestamptz → 上海挂钟日期文本
@@ -49,9 +52,8 @@ def _number_or_none(value: Any) -> float | None:
 def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
     with pg_transaction(isolation="REPEATABLE READ") as conn:
         today = _one(conn, "SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date")
-        economics = statistics(
-            BusinessConnection.postgres(conn), start=today - timedelta(days=6), end=today
-        )
+        business = BusinessConnection.postgres(conn)
+        economics = statistics(business, start=today - timedelta(days=6), end=today)
         financial_by_day = {item["period"]: item for item in economics["periods"]}
         today_financial = financial_by_day.get(today.isoformat(), {})
         # 今日和趋势共用同一批任务。待办保留原来的时间下界，趋势只显示七个自然日。
@@ -114,8 +116,8 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
             {"error_code": row[0], "failure_phase": row[1], "reason": row[2], "count": int(row[3])}
             for row in failures
         ]
-        reconciliation_problems = _reconciliation_problem_count(conn)
-        unconfigured_rates = len(unconfigured_cost_services(BusinessConnection.postgres(conn)))
+        buckets = failure_rate_alerts.reconciliation_bucket_counts(business)
+        unconfigured_rates = len(unconfigured_cost_services(business))
         # 全局待办（整改 T11）：每项计数与跳转后清单同口径，点进去条数一致。
         open_tickets = int(
             _one(
@@ -141,11 +143,20 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
                 WHERE v.deleted_at IS NULL
                   AND v.platform IN ('douyin', 'wechat_channels')
                   AND {managed_source_sql()}
-                  AND ({content_state_sql("v")}) = 'prepare_failed'
+                  AND {prepare_failed_sql()}
                 """,
             )
         )
-    active_alerts = _active_alert_count()
+        # 告警和待办必须看到同一份账。保存点让告警查询失败时仍能返回其他统计。
+        try:
+            with conn.transaction():
+                alerts = failure_rate_alerts.build_alerts_overview(
+                    business, buckets=buckets, unconfigured=unconfigured_rates
+                )
+                active_alerts = len(alerts.items)
+        except Exception:
+            logger.warning("看板告警聚合失败，告警数暂不可用", exc_info=True)
+            active_alerts = None
 
     trend = [
         {
@@ -185,7 +196,7 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
             "failed_tasks_7d": failed_tasks_7d,
             "analysis_failures_7d": analysis_failures_7d,
             "analysis_failure_reasons": analysis_failure_reasons,
-            "reconciliation_problems": reconciliation_problems,
+            "reconciliation_problems": sum(buckets.values()),
             "unconfigured_rates": unconfigured_rates,
             "unknown_cost_records": today_financial.get("unknown_cost_count", 0),
             "open_tickets": open_tickets,
@@ -196,21 +207,6 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
             "active_alerts": active_alerts,
         },
     }
-
-
-def _active_alert_count() -> int | None:
-    """告警总览当前命中的条数；与「通知与告警」页的告警总览同源。
-
-    告警聚合跨多张表、依赖告警设置行：任何一处不可用都只让这一项显示未知
-    （None），不能拖垮整个总览——总览恰恰是排障时第一个打开的页面。
-    """
-    from app.failure_rate_alerts import build_alerts_overview
-
-    try:
-        with pg_transaction() as raw:
-            return len(build_alerts_overview(BusinessConnection.postgres(raw)).items)
-    except Exception:  # noqa: BLE001 — 告警不可用只降级本项，见 docstring。
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -373,35 +369,6 @@ def _customer_wallet_totals(conn: Any) -> tuple[int, int]:
     ).fetchone()
     assert row is not None
     return int(row["available_credits"] or 0), int(row["reserved_credits"] or 0)
-
-
-def _reconciliation_problem_count(conn: Any) -> int:
-    """对账异常总数，逐桶比口径与 /billing-reconciliation 一致。"""
-    row = conn.execute(
-        """
-        SELECT
-          (SELECT count(*) FROM wallets w
-             LEFT JOIN (
-                 SELECT user_id,
-                        SUM(available_delta) AS available_total,
-                        SUM(reserved_delta) AS reserved_total
-                 FROM wallet_transactions
-                 GROUP BY user_id
-             ) AS ledger ON ledger.user_id = w.user_id
-             WHERE w.available_credits <> COALESCE(ledger.available_total, 0)
-                OR w.reserved_credits <> COALESCE(ledger.reserved_total, 0))
-        + (SELECT count(*) FROM recharge_orders o
-             WHERE o.status = 'PAID' AND NOT EXISTS (
-                 SELECT 1 FROM wallet_transactions wt
-                 WHERE wt.recharge_order_id = o.id AND wt.type = 'CHARGE'))
-        + (SELECT count(*) FROM wallet_transactions wt
-             WHERE wt.type = 'CHARGE' AND NOT EXISTS (
-                 SELECT 1 FROM recharge_orders o
-                 WHERE o.id = wt.recharge_order_id AND o.status = 'PAID'))
-        """
-    ).fetchone()
-    assert row is not None
-    return int(row[0])
 
 
 def _prepaid_snapshot(conn: Any, *, since: Any) -> tuple[int, int | None, int, int | None]:
@@ -638,7 +605,7 @@ def funds_summary(start: date, end: date, _actor: AdminReader) -> dict[str, Any]
         assert refund_row is not None
         available_credits, reserved_credits = _customer_wallet_totals(business_conn)
         points_per_yuan = _points_per_yuan(business_conn)
-        problems = _reconciliation_problem_count(business_conn)
+        problems = sum(failure_rate_alerts.reconciliation_bucket_counts(business_conn).values())
 
     def _fen(credits: int) -> int | None:
         if points_per_yuan is None:

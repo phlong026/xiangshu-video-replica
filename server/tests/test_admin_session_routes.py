@@ -4941,6 +4941,9 @@ def test_homepage_move_has_no_thousand_item_capacity_limit(client: TestClient, r
 
 
 def test_batch_failure_projection_and_filters_are_per_video(client: TestClient, route_state: str):
+    from app.admin_dashboard_routes import router as dashboard_router
+
+    client.app.include_router(dashboard_router)
     headers = _admin_session(client)
     ids = ["failure-member", "other-member"]
     with psycopg.connect(route_state) as raw:
@@ -4968,6 +4971,19 @@ def test_batch_failure_projection_and_filters_are_per_video(client: TestClient, 
     all_rows = client.get("/api/control/viral/videos", headers=headers).json()["items"]
     other = next(v for v in all_rows if v["video_id"] == ids[1])
     assert other["archive_status"] == "SUCCEEDED" and other["content_state"] == "pending_prepare"
+    dashboard = "/api/control/dashboard/summary"
+    assert client.get(dashboard, headers=headers).json()["todos"]["content_prepare_failed"] == 1
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "UPDATE viral_refresh_tasks SET collection_config_json=%s WHERE id='failed-batch'",
+            (json.dumps({"kind": "single_archive", "video_id": ids[1]}),),
+        )
+    failed = client.get("/api/control/viral/videos?status=failed", headers=headers).json()["items"]
+    assert [v["video_id"] for v in failed] == ids[1:]
+    assert client.get(dashboard, headers=headers).json()["todos"]["content_prepare_failed"] == 1
+    with psycopg.connect(route_state) as raw:
+        raw.execute("UPDATE viral_refresh_tasks SET status='RUNNING' WHERE id='failed-batch'")
+    assert client.get(dashboard, headers=headers).json()["todos"]["content_prepare_failed"] == 0
 
 
 @pytest.mark.parametrize(

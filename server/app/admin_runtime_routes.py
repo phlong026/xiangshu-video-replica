@@ -74,6 +74,7 @@ from app.viral_content_state import (
     content_state_sql,
     customer_visible_sql,
     managed_source_sql,
+    prepare_failed_sql,
 )
 from app.viral_homepage import live_homepage_sql, pending_homepage_sql
 from app.viral_keywords import ViralKeywordConfig
@@ -914,7 +915,7 @@ _COLLECTED_VIRAL_ROW_SELECT = f"""
 _COLLECTED_STATUS_FILTERS = {
     "ready": f"({content_state_sql()}) IN ('ready','featured')",
     "pending": f"({content_state_sql()})='pending_prepare'",
-    "failed": f"({content_state_sql()})='prepare_failed'",
+    "failed": prepare_failed_sql(),
     "featured": f"({content_state_sql()})='featured'",
 }
 
