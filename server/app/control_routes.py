@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.admin_audit_business import audit_changes, provider_audit_changes
 from app.admin_dates import append_admin_date_filters
+from app.admin_generation_routes import _latest_candidate_asset_id
 from app.admin_write_contract import (
     AdminService,
     AdminWriteContract,
@@ -40,7 +41,8 @@ from app.db_portable import BusinessConnection, BusinessRow
 from app.external_calls import summarize_provider_message
 from app.failure_runbook import failed_record_explanation
 from app.h3_account_pool import paid_probe_config
-from app.material_thumbs import THUMBNAIL_URL_EXPIRES_IN
+from app.material_thumbs import THUMBNAIL_URL_EXPIRES_IN, thumbnail_key_for
+from app.media import storage_key_from_uri
 from app.media_routes import storage_for_asset
 from app.ops_metrics import get_or_create_request_id
 from app.permissions import write_audit
@@ -1371,13 +1373,91 @@ def _record_result_asset_id(
         return None
     if source.asset == "direct":
         sql = f"SELECT result_asset_id AS asset_id FROM {source.table} WHERE id = %s"  # noqa: S608
-    else:
-        sql = (
-            f"SELECT versions.result_asset_id AS asset_id FROM {source.table} AS task "  # noqa: S608
-            "JOIN versions ON versions.id = task.result_version_id WHERE task.id = %s"
-        )
-    row = conn.execute(sql, (record_id,)).fetchone()
-    return None if row is None else _optional_text(row["asset_id"])
+        row = conn.execute(sql, (record_id,)).fetchone()
+        return None if row is None else _optional_text(row["asset_id"])
+    if source.asset == "view":
+        row = conn.execute(
+            f"""
+            SELECT asset.id FROM {source.table} task
+            JOIN character_versions version ON version.id = task.character_version_id
+            JOIN character_personas persona ON persona.id = version.persona_id
+            JOIN person_identities identity ON identity.id = persona.identity_id
+                AND identity.owner_user_id = task.created_by
+            JOIN character_assets output ON output.generation_task_id = task.id
+                AND output.character_version_id = task.character_version_id
+                AND output.view_type = task.view_type
+                AND output.candidate_number = task.candidate_number
+            JOIN assets asset ON asset.id = output.asset_id
+                AND asset.created_by_user_id = task.created_by
+                AND asset.kind = 'character_generated_image' AND asset.project_id IS NULL
+                AND asset.content_type LIKE 'image/%%'
+            WHERE task.id = %s AND task.status = 'SUCCEEDED'
+            """,  # noqa: S608
+            (record_id,),
+        ).fetchone()
+        return None if row is None else str(row["id"])
+    if source.asset == "first":
+        row = conn.execute(
+            f"""
+            SELECT task.created_by_user_id, task.project_id, version.payload_json
+            FROM {source.table} task
+            JOIN projects project ON project.id = task.project_id
+                AND project.owner_user_id = task.created_by_user_id
+            JOIN versions version ON version.id = task.result_version_id
+                AND version.project_id = task.project_id AND version.kind = 'first_frame_candidates'
+                AND version.created_by_user_id = task.created_by_user_id
+            WHERE task.id = %s AND task.status = 'SUCCEEDED'
+            """,  # noqa: S608
+            (record_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        asset_id = _latest_candidate_asset_id(row["payload_json"])
+        if asset_id is None:
+            return None
+        asset = conn.execute(
+            "SELECT id FROM assets WHERE id = %s AND kind = 'first_frame' "
+            "AND project_id = %s AND created_by_user_id = %s AND content_type LIKE 'image/%%'",
+            (asset_id, row["project_id"], row["created_by_user_id"]),
+        ).fetchone()
+        return None if asset is None else asset_id
+
+    row = conn.execute(
+        f"""
+        SELECT task.result_json, task.result_version_id, task.result_identity_id,
+               task.created_by_user_id
+        FROM {source.table} task
+        JOIN character_versions version ON version.id = task.result_version_id
+        JOIN character_personas persona ON persona.id = version.persona_id
+            AND persona.identity_id = task.result_identity_id
+        JOIN person_identities identity ON identity.id = persona.identity_id
+            AND identity.owner_user_id = task.created_by_user_id
+        WHERE task.id = %s AND task.status = 'SUCCEEDED'
+        """,  # noqa: S608
+        (record_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    result, _ = _json_object(row["result_json"], record_id=record_id, field_name="result_json")
+    asset_id = _optional_text(result.get("contact_sheet_asset_id"))
+    if asset_id is None:
+        return None
+    asset = conn.execute(
+        "SELECT metadata_json FROM assets WHERE id = %s AND kind = 'character_contact_sheet' "
+        "AND project_id IS NULL AND created_by_user_id = %s AND content_type LIKE 'image/%%'",
+        (asset_id, row["created_by_user_id"]),
+    ).fetchone()
+    if asset is None:
+        return None
+    metadata, _ = _json_object(
+        asset["metadata_json"], record_id=record_id, field_name="metadata_json"
+    )
+    if (
+        metadata.get("identity_id") != row["result_identity_id"]
+        or metadata.get("character_version_id") != row["result_version_id"]
+    ):
+        return None
+    return asset_id
 
 
 def _signed_record_thumbnail_url(conn: BusinessConnection, asset_id: str) -> str | None:
@@ -1401,8 +1481,12 @@ def _signed_record_thumbnail_url(conn: BusinessConnection, asset_id: str) -> str
         # 管理端宁可显示占位，也不给一张加载不出来的图。
         return None
     try:
+        if str(row["content_type"]).startswith("image/") and thumbnail_key != thumbnail_key_for(
+            storage_key_from_uri(str(row["storage_uri"]))
+        ):
+            return None
         storage = storage_for_asset(conn, str(row["storage_uri"]))
-    except StorageBackendUnavailable:
+    except (StorageBackendUnavailable, ValueError):
         return None
     if storage.provider != "cos":
         # 本地盘：缩略图只能由应用服务器代理转发，管理端不为此新增一条穿透通道
@@ -3026,7 +3110,7 @@ class _RecordSource:
     version: bool = False
     clone: bool = False
     join: str = ""
-    asset: Literal["direct", "version"] | None = None
+    asset: Literal["direct", "first", "sheet", "view"] | None = None
 
     @property
     def status(self) -> str:
@@ -3054,13 +3138,13 @@ _RECORD_SOURCES = {
             task.error_message_redacted AS error_message, batch.project_id""",
     ),
     "first": _RecordSource(
-        ("FIRST_FRAME_IMAGE",), "first_frame_tasks", version=True, asset="version"
+        ("FIRST_FRAME_IMAGE",), "first_frame_tasks", version=True, asset="first"
     ),
-    "sheet": _RecordSource(("CHARACTER_SHEET_IMAGE",), "character_sheet_tasks", asset="version"),
+    "sheet": _RecordSource(("CHARACTER_SHEET_IMAGE",), "character_sheet_tasks", asset="sheet"),
     "view": _RecordSource(
         ("CHARACTER_VIEW_IMAGE",),
         "character_generation_tasks",
-        asset="version",
+        asset="view",
         owner="task.created_by",
         project=None,
     ),

@@ -2,8 +2,7 @@
 
 钉住管理端「查看成片」端点与记录列表 `has_preview` 的边界：记录 → 产物资产的
 解析（视频任务行 / 结果版本候选池 / 人物表 result_json）、`content` 的 Range 与
-审计、审计员的内容访问拒绝、列表字段。缩略图不在本文件：它由 control_routes 的
-签名直连地址端点提供，对应用例在 test_external_calls_pg.py。
+审计、审计员的内容访问拒绝、列表字段，以及图片缩略图的产物归属。
 """
 
 from __future__ import annotations
@@ -901,6 +900,94 @@ def test_character_sheet_content_reads_result_json(
     response = api.get(_content_url("CHARACTER_SHEET_IMAGE", "cs-1"))
     assert response.status_code == 200
     assert response.content == b"fake-png"
+
+
+def test_image_thumbnails_require_the_tasks_own_result(
+    api: TestClient, seeded: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import control_routes
+    from app.storage import FakeStorageAdapter
+
+    _insert_colliding_tasks(seeded)
+    _insert_first_frame_task(seeded, "first", version_id="frames")
+    _insert_character_sheet_task(seeded, "sheet", asset_id="a-sheet")
+    with psycopg.connect(seeded) as conn:
+        conn.execute("""
+            UPDATE character_sheet_tasks SET result_identity_id='ident-1',
+                result_version_id='version' WHERE id='sheet';
+            UPDATE versions SET payload_json='{"candidates":[{"asset_id":"asset"},
+                {"asset_id":"a-ff"}]}' WHERE id='frames';
+            INSERT INTO assets(id,kind,project_id,created_by_user_id,storage_uri,sha256,
+                size_bytes,content_type,metadata_json) VALUES
+              ('a-ff','first_frame','p-1','u-1','cos://thumb-tests/first',repeat('a',64),9,
+                'image/png','{"thumbnail_key":"first.thumb.jpg"}'),
+              ('a-sheet','character_contact_sheet',NULL,'u-1','cos://thumb-tests/sheet',repeat('b',64),9,
+                'image/png','{"identity_id":"ident-1","character_version_id":"version",
+                "thumbnail_key":"sheet.thumb.jpg"}'),
+              ('a-view','character_generated_image',NULL,'u-1','cos://thumb-tests/view',repeat('c',64),9,
+                'image/png','{"thumbnail_key":"view.thumb.jpg"}');
+            INSERT INTO character_assets(id,character_version_id,view_type,candidate_number,
+                asset_id,generation_task_id)
+            VALUES ('output','version','FRONT_FACE',2,'a-view','standalone');
+        """)
+    storage = FakeStorageAdapter(provider="cos", bucket="thumb-tests")
+    monkeypatch.setattr(control_routes, "storage_for_asset", lambda conn, uri: storage)
+    targets = [
+        ("FIRST_FRAME_IMAGE", "first"),
+        ("CHARACTER_SHEET_IMAGE", "sheet"),
+        ("CHARACTER_VIEW_IMAGE", "standalone"),
+    ]
+
+    def thumbnail(kind: str, task: str) -> str | None:
+        response = api.get(f"/api/control/generation-records/{kind}/{task}/thumbnail")
+        assert response.status_code == 200
+        return response.json()["url"]
+
+    for kind, task in targets:
+        assert thumbnail(kind, task)
+        assert thumbnail(kind, "missing") is None
+    with psycopg.connect(seeded) as conn:
+        conn.execute("""
+            UPDATE assets SET created_by_user_id='admin_u' WHERE id IN ('a-ff','a-sheet','a-view');
+        """)
+    for kind, task in targets:
+        assert thumbnail(kind, task) is None
+    with psycopg.connect(seeded) as conn:
+        conn.execute("""
+            UPDATE assets SET created_by_user_id='u-1' WHERE id IN ('a-ff','a-sheet','a-view');
+            UPDATE projects SET owner_user_id='admin_u' WHERE id='p-1';
+            UPDATE person_identities SET owner_user_id='admin_u' WHERE id='ident-1';
+        """)
+    for kind, task in targets:
+        assert thumbnail(kind, task) is None
+    with psycopg.connect(seeded) as conn:
+        conn.execute("""
+            UPDATE projects SET owner_user_id='u-1' WHERE id='p-1';
+            UPDATE person_identities SET owner_user_id='u-1' WHERE id='ident-1';
+            UPDATE assets SET project_id=NULL WHERE id='a-ff';
+            UPDATE assets SET metadata_json='{"identity_id":"ident-1",
+                "character_version_id":"other",
+                "thumbnail_key":"sheet.thumb.jpg"}' WHERE id='a-sheet';
+            UPDATE character_assets SET candidate_number=3 WHERE id='output';
+        """)
+    for kind, task in targets:
+        assert thumbnail(kind, task) is None
+    with psycopg.connect(seeded) as conn:
+        conn.execute("""
+            UPDATE assets SET project_id='p-1',metadata_json='{}' WHERE id='a-ff';
+            UPDATE assets SET metadata_json='{"identity_id":"ident-1",
+                "character_version_id":"version",
+                "thumbnail_key":"another.thumb.jpg"}' WHERE id='a-sheet';
+            UPDATE character_assets SET candidate_number=2 WHERE id='output';
+            UPDATE assets SET metadata_json='invalid' WHERE id='a-view';
+        """)
+    for kind, task in targets:
+        assert thumbnail(kind, task) is None
+    with psycopg.connect(seeded) as conn:
+        rows = conn.execute(
+            "SELECT entity_id FROM audit_logs WHERE action='generation_record.thumbnail_view'"
+        ).fetchall()
+        assert sorted(row[0] for row in rows) == ["a-ff", "a-sheet", "a-view"]
 
 
 def test_unsupported_record_type_is_rejected(api: TestClient) -> None:
