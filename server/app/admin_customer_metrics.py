@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from fastapi import HTTPException
-
 CustomerAttention = Literal["", "low_balance", "recent_failure", "inactive"]
 
 
@@ -81,20 +79,6 @@ INACTIVE_SQL = (
 )
 
 
-def append_attention_filter(
-    clauses: list[str], params: list[object], attention: CustomerAttention, threshold: int | None
-) -> None:
-    if attention == "low_balance":
-        if threshold is None:
-            raise HTTPException(400, detail={"code": "BALANCE_THRESHOLD_REQUIRED"})
-        clauses.append("COALESCE(w.available_credits, 0) < %s")
-        params.append(threshold)
-    elif attention == "recent_failure":
-        clauses.append("COALESCE(recent.failed_7d,0)>0")
-    elif attention == "inactive":
-        clauses.append(INACTIVE_SQL)
-
-
 # 「未分配」负责人的哨兵值：筛选「谁都没在跟」的客户是批量分配负责人的入口。
 OWNER_FILTER_NONE = "none"
 
@@ -104,8 +88,7 @@ def append_annotation_filters(
 ) -> None:
     """按标签 / 负责人筛选客户（整改 T30）。
 
-    用 EXISTS 子查询而不是 JOIN：列表、总数、待办汇总三条查询共用同一组 clauses，
-    其中后两条并不 JOIN 标注表，子查询在三处都成立。
+    用 EXISTS 限定客户范围，避免标注关联影响分页和汇总计数。
     """
     tag = tag.strip()
     if tag:
