@@ -84,7 +84,6 @@ from app.admin_customer_metrics import (
     append_annotation_filters,
     customer_list_joins,
     customer_page_joins,
-    export_metric_joins,
     utc_text_timestamp,
 )
 from app.admin_dates import append_admin_date_filters
@@ -1473,13 +1472,10 @@ def resume_customer(
 # 列表排序（方案 P1 客户管理）：经营字段可排序；激活时间为既有默认。
 # 本月消耗的「本月」由数据库按上海挂钟取月首，避免应用机时区漂移。
 _CUSTOMER_SORTS = {
-    "activated": "aca.activated_at DESC, aca.id DESC",
-    "recharge": ("COALESCE(recharge.total_fen, 0) DESC, aca.activated_at DESC, aca.id DESC"),
-    "month_consumed": ("COALESCE(spend.month_credits, 0) DESC, aca.activated_at DESC, aca.id DESC"),
-    "last_active": (
-        f"COALESCE(activity.last_at, {utc_text_timestamp('aca.activated_at')}) "
-        "DESC, aca.activated_at DESC, aca.id DESC"
-    ),
+    "activated": "",
+    "recharge": "COALESCE(recharge.total_fen, 0)",
+    "month_consumed": "COALESCE(spend.month_credits, 0)",
+    "last_active": f"COALESCE(activity.last_at, {utc_text_timestamp('aca.activated_at')})",
 }
 
 # The account admission flag takes precedence over its activation history.
@@ -1531,9 +1527,15 @@ def _customer_filters(
     return clauses, params
 
 
-def _customer_order(sort: str, direction: str) -> str:
-    order = _CUSTOMER_SORTS[sort]
-    return order.replace(" DESC", " ASC") if direction == "asc" else order
+def _customers_unavailable() -> HTTPException:
+    return _http(
+        503, "CUSTOMER_SERVICE_UNAVAILABLE", "Customer management requires the PostgreSQL runtime."
+    )
+
+
+def _customer_order(direction: str, *keys: str) -> str:
+    suffix = " ASC" if direction == "asc" else " DESC"
+    return ", ".join(key + suffix for key in keys if key)
 
 
 @router.get("/customers")
@@ -1589,10 +1591,9 @@ def list_customers(
     page_filter = f"WHERE {attention}" if attention in ATTENTION_SQL else ""
     flags = ", ".join(f"({sql}) AS {key}" for key, sql in ATTENTION_SQL.items())
     scope = (user_id.strip(),) if user_id.strip() else ()
-    # 精确 ID 最多匹配一个账号，无需为排序再汇总充值和消耗。
-    position = (
-        "1::bigint" if scope else f"row_number() OVER (ORDER BY {_customer_order(sort, direction)})"
-    )
+    # 只为命中当前页的记录排序，卡片无需全量排名。精确查询不加载排序指标。
+    metric = "" if scope else _CUSTOMER_SORTS[sort]
+    order = _customer_order(direction, "sort_value" if metric else "", "activated_at", "sort_id")
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             rows = conn.execute(
@@ -1603,7 +1604,7 @@ def list_customers(
                            aca.activated_at, ac.id AS code_id, ac.masked_code,
                            ac.status AS activation_status, {_CUSTOMER_STATUS_SQL} AS status,
                            w.available_credits, w.reserved_credits, activity.last_at,
-                           {flags}, {position} AS position
+                           {flags}, aca.id AS sort_id, {metric or "NULL"} AS sort_value
                     {CUSTOMER_ACCOUNT_FROM}
                     {customer_list_joins("" if scope else sort)}
                     WHERE {" AND ".join(clauses)}
@@ -1612,7 +1613,7 @@ def list_customers(
                            count(*) FILTER (WHERE recent_failure), count(*) FILTER (WHERE inactive)
                     FROM scoped
                 ), page AS (
-                    SELECT * FROM scoped {page_filter} ORDER BY position {PAGE_CLAUSE}
+                    SELECT * FROM scoped {page_filter} ORDER BY {order} {PAGE_CLAUSE}
                 ), details AS (
                     SELECT u.id, u.username, u.display_name, u.activated_at,
                            COALESCE(u.code_id, ''), COALESCE(u.masked_code, '账号注册'), u.status,
@@ -1632,23 +1633,19 @@ def list_customers(
                            u.is_active, u.activation_status,
                            COALESCE(recent.total_30d,0), COALESCE(recent.succeeded_30d,0),
                            COALESCE(recent.failed_30d,0), COALESCE(recent.failed_7d,0),
-                           u.low_balance, u.recent_failure, u.inactive, u.position
+                           u.low_balance, u.recent_failure, u.inactive, u.sort_id, u.sort_value
                     FROM page u
                     LEFT JOIN customer_annotations annotation ON annotation.user_id = u.id
                     LEFT JOIN users owner ON owner.id = annotation.owner_user_id
                     {customer_page_joins(single=bool(scope))}
                 )
                 SELECT details.*, summary.* FROM summary
-                LEFT JOIN details ON true ORDER BY details.position
+                LEFT JOIN details ON true ORDER BY {order}
                 """,
                 (*scope, low_balance_threshold, *params, bounded_limit, bounded_offset),
             ).fetchall()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "CUSTOMER_SERVICE_UNAVAILABLE",
-            "Customer management requires the PostgreSQL runtime.",
-        ) from exc
+        raise _customers_unavailable() from exc
 
     customers = [
         {
@@ -1821,11 +1818,7 @@ def export_customers_csv(
     同时匹配用户名与公司名称。
     """
     if _sqlite_lane():
-        raise _http(
-            503,
-            "CUSTOMER_SERVICE_UNAVAILABLE",
-            "Customer management requires the PostgreSQL runtime.",
-        )
+        raise _customers_unavailable()
 
     try:
         with pg_transaction() as conn:
@@ -1847,13 +1840,15 @@ def export_customers_csv(
                 if attention == "low_balance":
                     params.append(low_balance_threshold)
             where = f"WHERE {' AND '.join(clauses)}"
-            order_sql = _customer_order(sort, direction)
+            order_sql = _customer_order(
+                direction, _CUSTOMER_SORTS[sort], "aca.activated_at", "aca.id"
+            )
             rows = conn.execute(
                 CUSTOMER_LIST_FACTS_CTE + "SELECT u.username, u.display_name, "
                 "COALESCE(ac.masked_code, '账号注册'), aca.activated_at, "
                 f"{_CUSTOMER_STATUS_SQL} "
                 + CUSTOMER_ACCOUNT_FROM
-                + export_metric_joins(sort, attention)
+                + customer_list_joins(sort, export=attention)
                 + f"{where} ORDER BY {order_sql} LIMIT %s",
                 (*params, max(1, min(limit, 5000))),
             ).fetchall()
@@ -1874,11 +1869,7 @@ def export_customers_csv(
                 direction=direction,
             )
     except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "CUSTOMER_SERVICE_UNAVAILABLE",
-            "Customer management requires the PostgreSQL runtime.",
-        ) from exc
+        raise _customers_unavailable() from exc
 
     return _ledger_csv(
         "customers", ["username", "display_name", "masked_code", "activated_at", "status"], rows

@@ -2173,7 +2173,7 @@ def test_batch_settlement_filters_mixed_keys_and_rolls_back(route_state: str) ->
 
 def test_activity_tracks_task_and_wallet_corrections(route_state: str) -> None:
     """跨月、未来、时区、归属移动、删除、回滚后，首末活动和留存仍取原事件。"""
-    from app.admin_customer_metrics import CUSTOMER_FACTS_CTE, utc_text_timestamp
+    from app.admin_customer_metrics import CUSTOMER_FACTS_CTE, LAST_ACTIVITY_CTE, utc_text_timestamp
 
     with psycopg.connect(route_state) as conn:
         conn.execute("""
@@ -2214,6 +2214,14 @@ def test_activity_tracks_task_and_wallet_corrections(route_state: str) -> None:
                     ).fetchall()
                     == expected
                 )
+                latest = conn.execute(
+                    LAST_ACTIVITY_CTE
+                    + """
+                    SELECT user_id,max(created_at) FROM customer_activity_facts
+                    WHERE created_at<=now() GROUP BY 1 ORDER BY 1
+                    """
+                ).fetchall()
+                assert latest == [(user, at) for user, at, _ in expected if at is not None]
 
         compare()
         conn.execute("SET LOCAL TIME ZONE 'UTC'")
@@ -2276,6 +2284,27 @@ def test_activity_correction_cannot_hide_concurrent_insert(route_state: str) -> 
             SELECT extract(second FROM last_at) FROM admin_activity_windows
             WHERE source='generation_tasks' AND subject_id='rr'
         """).fetchall() == [(2,)]
+
+
+def test_last_activity_ignores_future_wallet_entry_in_same_window(route_state: str) -> None:
+    from app.admin_customer_metrics import CUSTOMER_LIST_FACTS_CTE
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role)
+            VALUES ('last','last','时间','customer');
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                idempotency_key,auth_source,created_at)
+            SELECT 'time-'||n,'last','CONVERSION',1,0,'time-'||n,'internal',
+                   now()+n*interval '1 minute' FROM unnest(ARRAY[-3,-1,1]) n
+        """)
+        assert conn.execute(
+            CUSTOMER_LIST_FACTS_CTE
+            + """
+            SELECT max(created_at) = now()-interval '1 minute' FROM customer_activity_facts
+            WHERE user_id='last' AND created_at <= now()
+            """
+        ).fetchone() == (True,)
 
 
 def test_activity_preserves_month_boundaries_and_last_nonfuture_event(route_state: str) -> None:

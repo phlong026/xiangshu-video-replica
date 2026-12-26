@@ -9,6 +9,7 @@ from app.admin_auth_routes import AdminReader
 from app.admin_customer_metrics import (
     CUSTOMER_FACTS_CTE,
     CUSTOMER_METRICS_JOINS,
+    LAST_ACTIVITY_CTE,
     utc_text_timestamp,
 )
 from app.admin_customer_routes import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT
@@ -74,7 +75,7 @@ def list_customer_lifecycle(
             ops_params = read_customer_ops_params(conn)
             balance_floor = ops_params["low_balance_threshold"]
             rows = conn.execute(
-                CUSTOMER_FACTS_CTE
+                LAST_ACTIVITY_CTE
                 + f""",
                 clients AS MATERIALIZED (
                   SELECT id, username, COALESCE(display_name, '') AS display_name,

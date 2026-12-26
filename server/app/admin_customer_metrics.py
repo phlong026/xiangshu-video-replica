@@ -33,10 +33,24 @@ WITH customer_activity_facts AS NOT MATERIALIZED (
  UNION ALL SELECT user_id,created_at FROM admin_session_activity
 )
 """
+# 留存需要跨月的两个端点，清单和分层只需要最后一次活动。跨越当前时刻的
+# 窗口和旧格式时间回读原始事件，批次转移仍即时跟随当前归属。
+LAST_ACTIVITY_CTE = """
+WITH customer_activity_facts AS NOT MATERIALIZED (
+ SELECT CASE WHEN source='generation_tasks' THEN b.created_by_user_id ELSE subject_id END user_id,
+        CASE WHEN period='-infinity' OR last_at>now()
+             THEN (SELECT max(ts) FROM admin_original_times(source,subject_id) ts WHERE ts<=now())
+             ELSE last_at END AS created_at
+ FROM admin_activity_windows
+ LEFT JOIN generation_batches b ON source='generation_tasks' AND b.id=subject_id
+ WHERE first_at<=now()
+ UNION ALL SELECT user_id,created_at FROM admin_session_activity
+)
+"""
 _TASK_FACTS = """
  SELECT id,user_id,label,created_at,succeeded,status,kind,attention,failed FROM admin_customer_tasks
 """
-CUSTOMER_LIST_FACTS_CTE = f"""{CUSTOMER_FACTS_CTE},
+CUSTOMER_LIST_FACTS_CTE = f"""{LAST_ACTIVITY_CTE},
 customer_task_facts AS NOT MATERIALIZED ({_TASK_FACTS}),
 recent_failures AS ({_task_window("failed", 7, "user_id")})
 """
@@ -54,9 +68,11 @@ customer_activity_facts AS NOT MATERIALIZED (
 """
 
 
-# 累计仅统计视频与口播，近期指标包含所有任务，并把待处理计入失败。
-def _task_join(scope: str = "") -> str:
-    return f"""
+def customer_page_joins(*, single: bool) -> str:
+    # 精确查询已经限定任务归属，列表只汇总页内用户。累计只计视频与口播，近期计所有任务。
+    ids = "(SELECT id FROM page)" if single else "ANY(ARRAY(SELECT id FROM page))"
+    scope = "" if single else f"WHERE user_id = {ids}"
+    tasks = f"""
  LEFT JOIN (
    SELECT user_id,
      COUNT(kind) AS total,
@@ -74,6 +90,7 @@ def _task_join(scope: str = "") -> str:
    GROUP BY user_id
  ) recent ON recent.user_id=u.id
 """
+    return tasks + _recharge_join(f"AND ro.user_id = {ids}") + _spend_join(f"AND user_id = {ids}")
 
 
 _FAILURE_JOIN = """
@@ -127,30 +144,13 @@ _LIFECYCLE_JOIN = f"""
 CUSTOMER_METRICS_JOINS = _LIFECYCLE_JOIN + _ACTIVITY_JOIN + _recharge_join()
 
 
-def customer_page_joins(*, single: bool) -> str:
-    # 单客户的任务事实已限定归属。多客户用数组将页内条件下推至各任务表。
-    ids = "(SELECT id FROM page)" if single else "ANY(ARRAY(SELECT id FROM page))"
-    tasks = _task_join() if single else _task_join(f"WHERE user_id = {ids}")
-    return tasks + _recharge_join(f"AND ro.user_id = {ids}") + _spend_join(f"AND user_id = {ids}")
-
-
-def _sort_joins(sort: str) -> str:
-    if sort == "recharge":
-        return _recharge_join()
-    if sort == "month_consumed":
-        return _spend_join()
-    return ""
-
-
-def customer_list_joins(sort: str) -> str:
-    return _FAILURE_JOIN + _ACTIVITY_JOIN + _sort_joins(sort)
-
-
-def export_metric_joins(sort: str, attention: CustomerAttention) -> str:
+def customer_list_joins(sort: str, *, export: CustomerAttention | None = None) -> str:
+    # 清单要输出全部卡片。导出只需要选中条件和排序所用的指标。
     return (
-        (_FAILURE_JOIN if attention == "recent_failure" else "")
-        + (_ACTIVITY_JOIN if sort == "last_active" or attention == "inactive" else "")
-        + _sort_joins(sort)
+        (_FAILURE_JOIN if export in (None, "recent_failure") else "")
+        + (_ACTIVITY_JOIN if sort == "last_active" or export in (None, "inactive") else "")
+        + (_recharge_join() if sort == "recharge" else "")
+        + (_spend_join() if sort == "month_consumed" else "")
     )
 
 
