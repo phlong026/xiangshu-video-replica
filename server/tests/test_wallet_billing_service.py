@@ -349,6 +349,26 @@ def test_finalize_dangling_reservation_terminal_key_is_frozen(wallet_db: str) ->
     assert _terminal_keys() == ["release:task_1:1"]
 
 
+def test_legacy_terminal_insert_conflict_rolls_back_wallet(wallet_db: str) -> None:
+    seed_task(wallet_db, available_credits=7)
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.execute("UPDATE wallets SET reserved_credits=3 WHERE user_id='user_1'")
+        conn.execute("UPDATE generation_tasks SET status='FAILED' WHERE id='task_1'")
+        conn.execute(
+            "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+            "task_id,billing_round,idempotency_key) "
+            "VALUES ('old','user_1','RESERVE',-3,3,'task_1',2,'release:task_1:2')"
+        )
+    with pytest.raises(IntegrityConstraintError) as error, pg_transaction() as raw:
+        finalize_internal_billing(
+            BusinessConnection.postgres(raw), task_id="task_1", outcome="failed"
+        )
+    assert error.value.sqlstate == "23505"
+    assert wallet_state() == (7, 3)
+    assert _deltas() == [("RESERVE", -3, 3)]
+
+
 def test_reserve_moves_one_credit_and_is_idempotent(wallet_db: str) -> None:
     seed_task(wallet_db)
     with pg_transaction() as raw:

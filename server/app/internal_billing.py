@@ -29,15 +29,6 @@ class BillingInvariantError(InternalBillingError):
     pass
 
 
-def _record_source(conn: BusinessConnection, key: str, snapshot: str) -> None:
-    if conn.is_postgres:
-        conn.execute(
-            "UPDATE wallet_transactions SET api_key_id = %s, auth_source = %s, "
-            "pricing_snapshot_json = %s WHERE idempotency_key = %s",
-            (conn.api_key_id, conn.auth_source, snapshot, key),
-        )
-
-
 def _copy_source(
     conn: BusinessConnection,
     key: str,
@@ -66,6 +57,102 @@ class BillingFinalization:
     transaction_type: TerminalTransactionType | None
     # W11 按秒计费：本轮流水的秒数（旧数据/历史任务为 1）。
     seconds: int = 1
+
+
+@dataclass(frozen=True)
+class _LegacyReservation:
+    """旧流水没有计费操作号，按任务和轮次整笔结算或退回。"""
+
+    kind: Literal["generation", "oral", "oral-manual"]
+    task_id: str
+    user_id: str
+    billing_round: int
+    credits: int
+    existing_type: TerminalTransactionType | None
+
+    @classmethod
+    def load(
+        cls,
+        conn: BusinessConnection,
+        *,
+        kind: Literal["generation", "oral", "oral-manual"],
+        task_id: str,
+        owner_id: str,
+    ) -> _LegacyReservation | None:
+        # 调用方先锁任务，口播还须先锁容量行。列名只取两种固定值。
+        column = "task_id" if kind == "generation" else "oral_task_id"
+        row = conn.execute(
+            "SELECT user_id, billing_round, reserved_delta FROM wallet_transactions "
+            f"WHERE {column} = %s AND type = 'RESERVE' "
+            "ORDER BY billing_round DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        user_id = str(row["user_id"])
+        billing_round = int(row["billing_round"])
+        credits = int(row["reserved_delta"])
+        if kind == "generation":
+            # W11：旧视频行按秒计，历史任务至少一秒。
+            credits = max(1, credits)
+        if user_id != owner_id:
+            task_kind = "generation" if kind == "generation" else "oral"
+            raise BillingInvariantError(f"reservation owner does not match {task_kind} task owner")
+        existing = conn.execute(
+            "SELECT type FROM wallet_transactions "
+            f"WHERE {column} = %s AND billing_round = %s "
+            "AND type IN ('SETTLE', 'RELEASE')",
+            (task_id, billing_round),
+        ).fetchone()
+        terminal = cast(TerminalTransactionType, str(existing["type"])) if existing else None
+        return cls(kind, task_id, user_id, billing_round, credits, terminal)
+
+    def write_terminal(
+        self, conn: BusinessConnection, transaction_type: TerminalTransactionType
+    ) -> BillingFinalization:
+        refund = self.credits if transaction_type == "RELEASE" else 0
+        wallet = conn.execute(
+            """
+            UPDATE wallets
+            SET available_credits = available_credits + %s,
+                reserved_credits = reserved_credits - %s,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE user_id = %s AND reserved_credits >= %s
+            """,
+            (refund, self.credits, self.user_id, self.credits),
+        )
+        if wallet.rowcount != 1:
+            raise BillingInvariantError("reserved wallet credit is missing")
+        generation = self.kind == "generation"
+        column = "task_id" if generation else "oral_task_id"
+        prefix = "" if generation else f"{self.kind}-"
+        key = f"{prefix}{transaction_type.lower()}:{self.task_id}:{self.billing_round}"
+        conn.execute(
+            "INSERT INTO wallet_transactions ("
+            " id, user_id, type, available_delta, reserved_delta, "
+            f"{column}, billing_round, idempotency_key "
+            ") VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (
+                str(uuid4()),
+                self.user_id,
+                transaction_type,
+                refund,
+                -self.credits,
+                self.task_id,
+                self.billing_round,
+                key,
+            ),
+        )
+        _copy_source(
+            conn,
+            key,
+            task_id=self.task_id if generation else None,
+            oral_task_id=None if generation else self.task_id,
+            billing_round=self.billing_round,
+        )
+        return BillingFinalization(
+            self.task_id, self.billing_round, transaction_type, self.credits if generation else 1
+        )
 
 
 @dataclass(frozen=True)
@@ -336,34 +423,14 @@ def finalize_oral_billing(
             release_oral_queue_slot(conn, oral_task_id=oral_task_id)
             return BillingFinalization(oral_task_id, 1, "RELEASE", 0)
         raise BillingInvariantError("oral reservation must remain frozen for non-terminal status")
-    reservation = conn.execute(
-        """
-        SELECT user_id, billing_round, reserved_delta FROM wallet_transactions
-        WHERE oral_task_id = %s AND type = 'RESERVE'
-        ORDER BY billing_round DESC LIMIT 1
-        """,
-        (oral_task_id,),
-    ).fetchone()
+    reservation = _LegacyReservation.load(
+        conn, kind="oral", task_id=oral_task_id, owner_id=str(task["owner_user_id"])
+    )
     if reservation is None:
-        return BillingFinalization(task_id=oral_task_id, billing_round=None, transaction_type=None)
-    user_id = str(reservation["user_id"])
-    billing_round = int(reservation["billing_round"])
-    credits = int(reservation["reserved_delta"])
-    if user_id != str(task["owner_user_id"]):
-        raise BillingInvariantError("reservation owner does not match oral task owner")
-    existing = conn.execute(
-        """
-        SELECT type FROM wallet_transactions
-        WHERE oral_task_id = %s AND billing_round = %s
-          AND type IN ('SETTLE', 'RELEASE')
-        """,
-        (oral_task_id, billing_round),
-    ).fetchone()
-    if existing is not None:
+        return BillingFinalization(oral_task_id, None, None)
+    if reservation.existing_type:
         return BillingFinalization(
-            task_id=oral_task_id,
-            billing_round=billing_round,
-            transaction_type=cast(TerminalTransactionType, str(existing["type"])),
+            oral_task_id, reservation.billing_round, reservation.existing_type
         )
 
     status = str(task["status"])
@@ -371,58 +438,17 @@ def finalize_oral_billing(
         if task["result_asset_id"] is None or not str(task["storage_uri"] or "").strip():
             raise BillingInvariantError("successful oral billing requires an archived asset")
         transaction_type: TerminalTransactionType = "SETTLE"
-        available_delta = 0
     elif status in {"FAILED", "CANCELLED"} and str(task["provider_charge_state"]) in {
         "NOT_SUBMITTED",
         "NOT_CHARGED",
     }:
         transaction_type = "RELEASE"
-        available_delta = credits
     else:
         raise BillingInvariantError("oral reservation must remain frozen for non-terminal status")
 
-    cursor = conn.execute(
-        """
-        UPDATE wallets
-        SET available_credits = available_credits + %s,
-            reserved_credits = reserved_credits - %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE user_id = %s AND reserved_credits >= %s
-        """,
-        (available_delta, credits, user_id, credits),
-    )
-    if cursor.rowcount != 1:
-        raise BillingInvariantError("reserved wallet credit is missing")
-    conn.execute(
-        """
-        INSERT INTO wallet_transactions (
-            id, user_id, type, available_delta, reserved_delta,
-            oral_task_id, billing_round, idempotency_key
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
-            str(uuid4()),
-            user_id,
-            transaction_type,
-            available_delta,
-            -credits,
-            oral_task_id,
-            billing_round,
-            f"oral-{transaction_type.lower()}:{oral_task_id}:{billing_round}",
-        ),
-    )
-    _copy_source(
-        conn,
-        f"oral-{transaction_type.lower()}:{oral_task_id}:{billing_round}",
-        oral_task_id=oral_task_id,
-        billing_round=billing_round,
-    )
+    result = reservation.write_terminal(conn, transaction_type)
     release_oral_queue_slot(conn, oral_task_id=oral_task_id)
-    return BillingFinalization(
-        task_id=oral_task_id,
-        billing_round=billing_round,
-        transaction_type=transaction_type,
-    )
+    return result
 
 
 def reconcile_oral_billing_by_evidence(
@@ -544,78 +570,21 @@ def reconcile_oral_billing_by_evidence(
         )
         release_oral_queue_slot(conn, oral_task_id=oral_task_id)
         return BillingFinalization(oral_task_id, int(usage["billing_round"]), "RELEASE")
-    reservation = conn.execute(
-        """
-        SELECT user_id, billing_round, reserved_delta
-        FROM wallet_transactions
-        WHERE oral_task_id = %s AND type = 'RESERVE'
-        ORDER BY billing_round DESC LIMIT 1
-        """,
-        (oral_task_id,),
-    ).fetchone()
+    reservation = _LegacyReservation.load(
+        conn, kind="oral-manual", task_id=oral_task_id, owner_id=str(task["owner_user_id"])
+    )
     if reservation is None:
         raise BillingInvariantError("oral task has no billing reservation")
-    user_id = str(reservation["user_id"])
-    billing_round = int(reservation["billing_round"])
-    if user_id != str(task["owner_user_id"]):
-        raise BillingInvariantError("reservation owner does not match oral task owner")
-
-    existing = conn.execute(
-        """
-        SELECT type FROM wallet_transactions
-        WHERE oral_task_id = %s AND billing_round = %s
-          AND type IN ('SETTLE', 'RELEASE')
-        """,
-        (oral_task_id, billing_round),
-    ).fetchone()
-    if existing is not None:
-        existing_type = cast(TerminalTransactionType, str(existing["type"]))
-        if existing_type != resolution or operation["applied_at"] is None:
+    if reservation.existing_type:
+        if reservation.existing_type != resolution or operation["applied_at"] is None:
             raise BillingInvariantError("oral billing already has a different operation")
-        return BillingFinalization(oral_task_id, billing_round, existing_type)
+        return BillingFinalization(oral_task_id, reservation.billing_round, resolution)
 
     if str(task["status"]) not in {"SUBMISSION_UNCERTAIN", "FAILED", "CANCELLED"}:
         raise BillingInvariantError("oral task does not require manual billing attention")
     if str(task["provider_charge_state"]) not in {"UNKNOWN", "CHARGED"}:
         raise BillingInvariantError("oral task does not require manual billing reconciliation")
-    credits = int(reservation["reserved_delta"])
-    available_delta = credits if resolution == "RELEASE" else 0
-    wallet = conn.execute(
-        """
-        UPDATE wallets
-        SET available_credits = available_credits + %s,
-            reserved_credits = reserved_credits - %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE user_id = %s AND reserved_credits >= %s
-        """,
-        (available_delta, credits, user_id, credits),
-    )
-    if wallet.rowcount != 1:
-        raise BillingInvariantError("reserved wallet credit is missing")
-    conn.execute(
-        """
-        INSERT INTO wallet_transactions (
-            id, user_id, type, available_delta, reserved_delta,
-            oral_task_id, billing_round, idempotency_key
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
-            str(uuid4()),
-            user_id,
-            resolution,
-            available_delta,
-            -credits,
-            oral_task_id,
-            billing_round,
-            f"oral-manual-{resolution.lower()}:{oral_task_id}:{billing_round}",
-        ),
-    )
-    _copy_source(
-        conn,
-        f"oral-manual-{resolution.lower()}:{oral_task_id}:{billing_round}",
-        oral_task_id=oral_task_id,
-        billing_round=billing_round,
-    )
+    result = reservation.write_terminal(conn, resolution)
     conn.execute(
         """
         UPDATE oral_tasks
@@ -650,7 +619,7 @@ def reconcile_oral_billing_by_evidence(
     if applied.rowcount != 1:
         raise BillingInvariantError("billing reconciliation operation was already applied")
     release_oral_queue_slot(conn, oral_task_id=oral_task_id)
-    return BillingFinalization(oral_task_id, billing_round, resolution)
+    return result
 
 
 def _lock_oral_capacity_row(conn: BusinessConnection) -> None:
@@ -749,43 +718,14 @@ def finalize_internal_billing(
             task_id, int(row[0]), "SETTLE" if outcome == "success" else "RELEASE", int(row[1])
         )
 
-    reservation = conn.execute(
-        """
-        SELECT user_id, billing_round, reserved_delta
-        FROM wallet_transactions
-        WHERE task_id = %s AND type = 'RESERVE'
-        ORDER BY billing_round DESC
-        LIMIT 1
-        """,
-        (task_id,),
-    ).fetchone()
+    reservation = _LegacyReservation.load(
+        conn, kind="generation", task_id=task_id, owner_id=str(task["created_by_user_id"])
+    )
     if reservation is None:
-        # Tasks created before internal billing was enabled remain historical
-        # records. They must not mutate a wallet retroactively.
-        return BillingFinalization(task_id=task_id, billing_round=None, transaction_type=None)
-
-    user_id = str(reservation["user_id"])
-    billing_round = int(reservation["billing_round"])
-    # W11：本轮预留的秒数（旧行固定 1）。
-    seconds = max(1, int(reservation["reserved_delta"]))
-    if user_id != str(task["created_by_user_id"]):
-        raise BillingInvariantError("reservation owner does not match generation task owner")
-
-    existing = conn.execute(
-        """
-        SELECT type
-        FROM wallet_transactions
-        WHERE task_id = %s AND billing_round = %s
-          AND type IN ('SETTLE', 'RELEASE')
-        """,
-        (task_id, billing_round),
-    ).fetchone()
-    if existing is not None:
-        return BillingFinalization(
-            task_id=task_id,
-            billing_round=billing_round,
-            transaction_type=cast(TerminalTransactionType, str(existing["type"])),
-        )
+        # 计费启用前的历史任务不能补扣。
+        return BillingFinalization(task_id, None, None)
+    if reservation.existing_type:
+        return BillingFinalization(task_id, reservation.billing_round, reservation.existing_type)
 
     if outcome == "success":
         storage_uri = task["storage_uri"]
@@ -804,57 +744,11 @@ def finalize_internal_billing(
         if str(task["status"]) != "SUCCEEDED" or not (archived_result or direct_result):
             raise BillingInvariantError("successful billing requires a deliverable result")
         transaction_type: TerminalTransactionType = "SETTLE"
-        available_delta = 0
     else:
         if str(task["status"]) not in {"FAILED", "CANCELLED"}:
             raise BillingInvariantError("released billing requires a failed or cancelled task")
         transaction_type = "RELEASE"
-        available_delta = seconds
-
-    cursor = conn.execute(
-        """
-        UPDATE wallets
-        SET
-            available_credits = available_credits + %s,
-            reserved_credits = reserved_credits - %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE user_id = %s AND reserved_credits >= %s
-        """,
-        (available_delta, seconds, user_id, seconds),
-    )
-    if cursor.rowcount != 1:
-        raise BillingInvariantError("reserved wallet credit is missing")
-
-    conn.execute(
-        """
-        INSERT INTO wallet_transactions (
-            id, user_id, type, available_delta, reserved_delta,
-            task_id, billing_round, idempotency_key
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
-            str(uuid4()),
-            user_id,
-            transaction_type,
-            available_delta,
-            -seconds,
-            task_id,
-            billing_round,
-            f"{transaction_type.lower()}:{task_id}:{billing_round}",
-        ),
-    )
-    _copy_source(
-        conn,
-        f"{transaction_type.lower()}:{task_id}:{billing_round}",
-        task_id=task_id,
-        billing_round=billing_round,
-    )
-    return BillingFinalization(
-        task_id=task_id,
-        billing_round=billing_round,
-        transaction_type=transaction_type,
-        seconds=seconds,
-    )
+    return reservation.write_terminal(conn, transaction_type)
 
 
 def reconcile_dangling_billing_reservations(

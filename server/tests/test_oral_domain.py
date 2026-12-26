@@ -3590,6 +3590,58 @@ def test_uncertain_submit_lease_loss_does_not_release_winner_slot(scene: str) ->
     assert [entry["type"] for entry in transactions] == ["RESERVE"]
 
 
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("resolution", ["SETTLE", "RELEASE"])
+def test_legacy_oral_terminal_replays_preserve_frozen_source(
+    scene: str, manual: bool, resolution: str
+) -> None:
+    avatar_id, _ = _seed_ready_assets()
+    _seed_oral_task_row("legacy", owner_user_id="employee_1", avatar_id=avatar_id, status="FAILED")
+    _exec("UPDATE wallets SET available_credits=17, reserved_credits=3 WHERE user_id='employee_1'")
+    _exec(
+        "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+        "oral_task_id,billing_round,idempotency_key,auth_source,pricing_snapshot_json) "
+        "VALUES ('old','employee_1','RESERVE',-3,3,'legacy',2,'old-key','session',%s)",
+        ('{"unit_credits":3}',),
+    )
+    if manual:
+        _exec("UPDATE oral_tasks SET provider_charge_state='UNKNOWN' WHERE id='legacy'")
+        request = {
+            "oral_task_id": "legacy",
+            "reconciliation_operation_id": "legacy-review",
+            "provider_outcome": "FAILED",
+            "provider_charge_state": "CHARGED" if resolution == "SETTLE" else "NOT_CHARGED",
+            "resolution": resolution,
+            "reason": "核对凭证",
+            "evidence_asset_id": "asset-src",
+            "evidence_sha256": "a" * 64,
+        }
+        first = _reconcile_by_evidence(**request)
+        replay = _reconcile_by_evidence(**request)
+        with pytest.raises(BillingInvariantError, match="conflicts"):
+            _reconcile_by_evidence(**{**request, "reason": "不同凭证"})
+    else:
+        if resolution == "SETTLE":
+            _exec(
+                "UPDATE oral_tasks SET status='SUCCEEDED', result_asset_id='asset-src' "
+                "WHERE id='legacy'"
+            )
+        first = _finalize_billing(oral_task_id="legacy")
+        replay = _finalize_billing(oral_task_id="legacy")
+    assert first == replay
+    assert (first.billing_round, first.transaction_type, first.seconds) == (2, resolution, 1)
+    refund = 3 if resolution == "RELEASE" else 0
+    assert _wallet() == (17 + refund, 0)
+    rows = _fetchall(
+        "SELECT idempotency_key,available_delta,reserved_delta,auth_source,pricing_snapshot_json "
+        "FROM wallet_transactions WHERE oral_task_id='legacy' AND type<>'RESERVE'"
+    )
+    prefix = "oral-manual-" if manual else "oral-"
+    assert [tuple(row) for row in rows] == [
+        (f"{prefix}{resolution.lower()}:legacy:2", refund, -3, "session", '{"unit_credits":3}')
+    ]
+
+
 def test_dangling_oral_reservation_reconciles_only_known_not_charged_failure(
     scene: str, fake_source_storage: FakeSourceStorage
 ) -> None:
