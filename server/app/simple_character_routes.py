@@ -71,6 +71,7 @@ from app.storage import (
     StoragePermissionError,
     storage_object_ref_from_uri,
 )
+from app.task_response import TaskResponse
 
 logger = logging.getLogger(__name__)
 
@@ -221,26 +222,16 @@ class SimpleCharacterProfileRequest(BaseModel):
     forbidden_claims: str | None = Field(default=None, max_length=600)
 
 
-class CharacterSheetTaskResponse(BaseModel):
+class CharacterSheetTaskResponse(TaskResponse):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     project_id: str | None
     identity_id: str | None
     operation: str
     display_name: str
-    status: str
-    attempt: int
     result_identity_id: str | None
     result_version_id: str | None
     result: dict[str, object] | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 def require_async_global_character_route() -> None:
@@ -966,14 +957,13 @@ def character_sheet_task_response(row: BusinessRow) -> CharacterSheetTaskRespons
             for key, value in result_payload.items()
             if key not in {"provider", "model", "execution"}
         }
-    return CharacterSheetTaskResponse(
-        id=str(task["id"]),
+    return CharacterSheetTaskResponse.from_row(
+        task,
         project_id=(None if task["project_id"] is None else str(task["project_id"])),
         identity_id=(None if task["identity_id"] is None else str(task["identity_id"])),
         operation=str(task["operation"]),
         display_name=str(request_payload.get("display_name") or "人物"),
         status=str(task["status"]),
-        attempt=int(task["attempt"]),
         result_identity_id=(
             None if task["result_identity_id"] is None else str(task["result_identity_id"])
         ),
@@ -981,13 +971,4 @@ def character_sheet_task_response(row: BusinessRow) -> CharacterSheetTaskRespons
             None if task["result_version_id"] is None else str(task["result_version_id"])
         ),
         result=result_payload,
-        error_code=(None if task["error_code"] is None else str(task["error_code"])),
-        error_message=(
-            None if task["error_message_redacted"] is None else str(task["error_message_redacted"])
-        ),
-        retryable=bool(task["retryable"]),
-        created_at=str(task["created_at"]),
-        updated_at=str(task["updated_at"]),
-        started_at=(None if task["started_at"] is None else str(task["started_at"])),
-        completed_at=(None if task["completed_at"] is None else str(task["completed_at"])),
     )

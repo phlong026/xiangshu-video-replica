@@ -26,6 +26,7 @@ from app.source_frames import (
     load_source_frame_task,
 )
 from app.storage import StorageAdapter
+from app.task_response import TaskResponse
 
 router = APIRouter(prefix="/api", tags=["source-frames"])
 
@@ -79,21 +80,11 @@ class VersionResponse(BaseModel):
     created_at: str
 
 
-class SourceFrameTaskResponse(BaseModel):
-    id: str
+class SourceFrameTaskResponse(TaskResponse):
     project_id: str
     asset_id: str
     timestamps_seconds: list[float]
-    status: str
-    attempt: int
     result_version_id: str | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 def get_source_frame_extractor() -> SourceFrameExtractor:
@@ -272,25 +263,15 @@ def version_response(row: BusinessRow) -> VersionResponse:
 def source_frame_task_response(row: BusinessRow) -> SourceFrameTaskResponse:
     request = json.loads(str(row["request_json"]))
     timestamps = request.get("timestamps_seconds")
-    return SourceFrameTaskResponse(
-        id=str(row["id"]),
+    return SourceFrameTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         asset_id=str(row["asset_id"]),
         timestamps_seconds=(
             [float(value) for value in timestamps] if isinstance(timestamps, list) else []
         ),
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result_version_id=(
             None if row["result_version_id"] is None else str(row["result_version_id"])
         ),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )

@@ -32,6 +32,7 @@ from app.replica_prompt import (
     list_replica_prompt_versions,
     load_replica_prompt_task,
 )
+from app.task_response import TaskResponse
 
 router = APIRouter(prefix="/api", tags=["replica_prompt"])
 
@@ -45,24 +46,14 @@ class CreateReplicaPromptTaskRequest(BaseModel):
     mode: Literal["prompt", "storyboard"] = "prompt"
 
 
-class ReplicaPromptTaskResponse(BaseModel):
+class ReplicaPromptTaskResponse(TaskResponse):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     project_id: str
     asset_id: str
-    status: str
-    attempt: int
     result_version_id: str | None
-    error_code: str | None
-    error_message: str | None
     failure_phase: str | None
-    retryable: bool
     request_id: str | None
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 class ReplicaPromptVersionResponse(BaseModel):
@@ -79,26 +70,16 @@ class ReplicaPromptVersionResponse(BaseModel):
 
 
 def replica_prompt_task_response(row: BusinessRow) -> ReplicaPromptTaskResponse:
-    return ReplicaPromptTaskResponse(
-        id=str(row["id"]),
+    return ReplicaPromptTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         asset_id=str(row["asset_id"]),
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result_version_id=(
             None if row["result_version_id"] is None else str(row["result_version_id"])
         ),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
         failure_phase=None if row["failure_phase"] is None else str(row["failure_phase"]),
-        retryable=bool(row["retryable"]),
         request_id=None if row["request_id"] is None else str(row["request_id"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=None if row["completed_at"] is None else str(row["completed_at"]),
     )
 
 

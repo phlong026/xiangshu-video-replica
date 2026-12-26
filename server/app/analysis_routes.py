@@ -79,6 +79,7 @@ from app.storage import (
 )
 from app.storyboard_consistency import StoryboardConsistencyError
 from app.task_lease import recover_analysis_interrupted
+from app.task_response import TaskResponse
 
 if TYPE_CHECKING:
     from app.replica_prompt import ReplicaPromptTaskLease
@@ -259,26 +260,16 @@ class VersionResponse(BaseModel):
     created_at: str
 
 
-class AnalysisTaskResponse(BaseModel):
+class AnalysisTaskResponse(TaskResponse):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     project_id: str
     asset_id: str
-    status: str
-    attempt: int
     result_version_id: str | None
-    error_code: str | None
-    error_message: str | None
     failure_phase: str | None
-    retryable: bool
     # 入队时发起的 API 请求编号（P1-4）：失败卡片展示「任务编号 + 问题编号」，
     # 客服不必先反查日志。存量任务与未带请求头的调用为 null。
     request_id: str | None
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 @dataclass(frozen=True)
@@ -1623,26 +1614,16 @@ def load_analysis_task(conn: BusinessConnection, task_id: str) -> BusinessRow:
 
 
 def analysis_task_response(row: BusinessRow) -> AnalysisTaskResponse:
-    return AnalysisTaskResponse(
-        id=str(row["id"]),
+    return AnalysisTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         asset_id=str(row["asset_id"]),
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result_version_id=(
             None if row["result_version_id"] is None else str(row["result_version_id"])
         ),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
         failure_phase=None if row["failure_phase"] is None else str(row["failure_phase"]),
-        retryable=bool(row["retryable"]),
         request_id=None if row["request_id"] is None else str(row["request_id"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=None if row["completed_at"] is None else str(row["completed_at"]),
     )
 
 

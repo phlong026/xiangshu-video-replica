@@ -9878,26 +9878,16 @@ export interface components {
     AnalysisTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
       error_message: string | null;
-      /** Failure Phase */
-      failure_phase: string | null;
       /** Retryable */
       retryable: boolean;
-      /** Request Id */
-      request_id: string | null;
       /** Created At */
       created_at: string;
       /** Updated At */
@@ -9906,6 +9896,16 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Failure Phase */
+      failure_phase: string | null;
+      /** Request Id */
+      request_id: string | null;
     };
     /** AnnouncementCreateRequest */
     AnnouncementCreateRequest: {
@@ -10871,26 +10871,10 @@ export interface components {
     CharacterSheetTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string | null;
-      /** Identity Id */
-      identity_id: string | null;
-      /** Operation */
-      operation: string;
-      /** Display Name */
-      display_name: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Identity Id */
-      result_identity_id: string | null;
-      /** Result Version Id */
-      result_version_id: string | null;
-      /** Result */
-      result: {
-        [key: string]: unknown;
-      } | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -10905,6 +10889,22 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string | null;
+      /** Identity Id */
+      identity_id: string | null;
+      /** Operation */
+      operation: string;
+      /** Display Name */
+      display_name: string;
+      /** Result Identity Id */
+      result_identity_id: string | null;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Result */
+      result: {
+        [key: string]: unknown;
+      } | null;
     };
     /** CharacterVersion */
     CharacterVersion: {
@@ -12551,26 +12551,10 @@ export interface components {
     FirstFrameTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
       /** Status */
       status: string;
-      /**
-       * Stage
-       * @enum {string}
-       */
-      stage:
-        | "QUEUED"
-        | "PREPARING"
-        | "GENERATING"
-        | "VERIFYING"
-        | "SUCCEEDED"
-        | "FAILED"
-        | "NEEDS_REVIEW";
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -12585,6 +12569,22 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /**
+       * Stage
+       * @enum {string}
+       */
+      stage:
+        | "QUEUED"
+        | "PREPARING"
+        | "GENERATING"
+        | "VERIFYING"
+        | "SUCCEEDED"
+        | "FAILED"
+        | "NEEDS_REVIEW";
+      /** Result Version Id */
+      result_version_id: string | null;
     };
     /** ForgotPasswordRequest */
     ForgotPasswordRequest: {
@@ -12842,8 +12842,6 @@ export interface components {
     GenerationReconcileOperationResponse: {
       /** Id */
       id: string;
-      /** Task Id */
-      task_id: string;
       /** Status */
       status: string;
       /** Attempt */
@@ -12862,6 +12860,8 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Task Id */
+      task_id: string;
     };
     /**
      * GenerationRecordCount
@@ -14986,26 +14986,16 @@ export interface components {
     ReplicaPromptTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
       error_message: string | null;
-      /** Failure Phase */
-      failure_phase: string | null;
       /** Retryable */
       retryable: boolean;
-      /** Request Id */
-      request_id: string | null;
       /** Created At */
       created_at: string;
       /** Updated At */
@@ -15014,6 +15004,16 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Failure Phase */
+      failure_phase: string | null;
+      /** Request Id */
+      request_id: string | null;
     };
     /** ReplicaPromptVersionResponse */
     ReplicaPromptVersionResponse: {
@@ -15320,15 +15320,10 @@ export interface components {
     ScriptFromAudioTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Source Asset Id */
-      source_asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      result: components["schemas"]["ScriptFromAudioResult"] | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -15343,6 +15338,11 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Source Asset Id */
+      source_asset_id: string;
+      result: components["schemas"]["ScriptFromAudioResult"] | null;
       /** Charged Credits */
       charged_credits?: number | null;
     };
@@ -15428,6 +15428,24 @@ export interface components {
     ScriptRewriteTaskResponse: {
       /** Id */
       id: string;
+      /** Status */
+      status: string;
+      /** Attempt */
+      attempt: number;
+      /** Error Code */
+      error_code: string | null;
+      /** Error Message */
+      error_message: string | null;
+      /** Retryable */
+      retryable: boolean;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Started At */
+      started_at: string | null;
+      /** Completed At */
+      completed_at: string | null;
       /** Project Id */
       project_id: string;
       /** Identity Id */
@@ -15446,25 +15464,7 @@ export interface components {
        * @default
        */
       instructions: string;
-      /** Status */
-      status: string;
-      /** Attempt */
-      attempt: number;
       result: components["schemas"]["ScriptRewriteResult"] | null;
-      /** Error Code */
-      error_code: string | null;
-      /** Error Message */
-      error_message: string | null;
-      /** Retryable */
-      retryable: boolean;
-      /** Created At */
-      created_at: string;
-      /** Updated At */
-      updated_at: string;
-      /** Started At */
-      started_at: string | null;
-      /** Completed At */
-      completed_at: string | null;
     };
     /** SelectCharacterReferencesRequest */
     SelectCharacterReferencesRequest: {
@@ -15793,18 +15793,10 @@ export interface components {
     SourceFrameTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
-      /** Timestamps Seconds */
-      timestamps_seconds: number[];
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -15819,6 +15811,14 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Timestamps Seconds */
+      timestamps_seconds: number[];
+      /** Result Version Id */
+      result_version_id: string | null;
     };
     /** SourceImageQualityResult */
     SourceImageQualityResult: {

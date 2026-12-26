@@ -117,6 +117,7 @@ from app.script_rewrite import (
     validated_script_rewrite_request,
 )
 from app.storage import StorageAdapter, StorageBackendUnavailable
+from app.task_response import TaskResponse
 
 router = APIRouter(prefix="/api", tags=["generation"])
 GENERATION_RESULT_MAX_DURATION_SECONDS = 60
@@ -136,8 +137,7 @@ class ScriptRewriteIpProfileSummary(BaseModel):
     profile_version: int
 
 
-class ScriptRewriteTaskResponse(BaseModel):
-    id: str
+class ScriptRewriteTaskResponse(TaskResponse):
     project_id: str
     identity_id: str | None
     ip_profile_hash: str | None
@@ -145,30 +145,11 @@ class ScriptRewriteTaskResponse(BaseModel):
     source_asset_id: str | None
     source_text: str
     instructions: str = ""
-    status: str
-    attempt: int
     result: ScriptRewriteResult | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
-class GenerationReconcileOperationResponse(BaseModel):
-    id: str
+class GenerationReconcileOperationResponse(TaskResponse):
     task_id: str
-    status: str
-    attempt: int
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 class GenerationTaskPreviewUrlResponse(BaseModel):
@@ -308,8 +289,8 @@ def script_rewrite_task_response(row: BusinessRow) -> ScriptRewriteTaskResponse:
         request = validated_script_rewrite_request(row)
     except ValueError as exc:
         raise _script_rewrite_request_integrity_error(row["id"], exc) from exc
-    return ScriptRewriteTaskResponse(
-        id=str(row["id"]),
+    return ScriptRewriteTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         identity_id=None if row["identity_id"] is None else str(row["identity_id"]),
         ip_profile_hash=(None if row["ip_profile_hash"] is None else str(row["ip_profile_hash"])),
@@ -318,17 +299,7 @@ def script_rewrite_task_response(row: BusinessRow) -> ScriptRewriteTaskResponse:
         source_text=request.source_text,
         instructions=request.instructions,
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result=script_rewrite_task_result(row),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )
 
 
@@ -1415,18 +1386,8 @@ def generation_reconcile_operation_response(
         if result_status == "COMPLETED"
         else "FAILED"
     )
-    return GenerationReconcileOperationResponse(
-        id=str(row["id"]),
+    return GenerationReconcileOperationResponse.from_row(
+        row,
         task_id=str(row["task_id"]),
         status=operation_status,
-        attempt=int(row["attempt"]),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )

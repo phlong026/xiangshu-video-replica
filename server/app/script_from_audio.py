@@ -52,6 +52,7 @@ from app.media_tools import (
 from app.permissions import require_not_auditor, require_project_access
 from app.storage import StorageAdapter
 from app.task_lease import claim_script_from_audio_task
+from app.task_response import TaskResponse
 
 logger = logging.getLogger("app.script_from_audio")
 
@@ -78,22 +79,12 @@ class ScriptFromAudioResult(BaseModel):
     language: str | None = None
 
 
-class ScriptFromAudioTaskResponse(BaseModel):
+class ScriptFromAudioTaskResponse(TaskResponse):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     project_id: str
     source_asset_id: str
-    status: str
-    attempt: int
     result: ScriptFromAudioResult | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
     charged_credits: int | None = None
 
 
@@ -162,22 +153,12 @@ def script_from_audio_task_response(
         if conn is not None and row["status"] == "SUCCEEDED"
         else None
     )
-    return ScriptFromAudioTaskResponse(
-        id=str(row["id"]),
+    return ScriptFromAudioTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         source_asset_id=str(row["source_asset_id"]),
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result=result,
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
         charged_credits=int(charge[0]) if charge is not None else None,
     )
 

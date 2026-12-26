@@ -41,6 +41,7 @@ from app.permissions import remap_security_denial, require_project_access
 from app.settings import SettingsRepository, SettingsUnavailableError
 from app.source_frames import latest_version
 from app.storage import StorageAdapter
+from app.task_response import TaskResponse
 
 router = APIRouter(prefix="/api", tags=["first-frames"])
 
@@ -79,22 +80,12 @@ FirstFrameTaskStage = Literal[
 ]
 
 
-class FirstFrameTaskResponse(BaseModel):
+class FirstFrameTaskResponse(TaskResponse):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     project_id: str
-    status: str
     stage: FirstFrameTaskStage
-    attempt: int
     result_version_id: str | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 class ConfirmFirstFrameRequest(BaseModel):
@@ -507,24 +498,14 @@ def version_response(row: BusinessRow) -> VersionResponse:
 
 
 def first_frame_task_response(row: BusinessRow) -> FirstFrameTaskResponse:
-    return FirstFrameTaskResponse(
-        id=str(row["id"]),
+    return FirstFrameTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         status=str(row["status"]),
         stage=first_frame_task_stage(row),
-        attempt=int(row["attempt"]),
         result_version_id=(
             None if row["result_version_id"] is None else str(row["result_version_id"])
         ),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )
 
 
