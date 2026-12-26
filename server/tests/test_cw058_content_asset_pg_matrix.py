@@ -4509,7 +4509,7 @@ def test_weekly_wechat_cached_media_refreshes_statistics_but_pause_prevents_deta
         assert pg.execute("SELECT collection_published FROM viral_videos").fetchone()[0] == 0
     else:
         assert detail_calls == ["test-export"]
-        # 显式入队要求先把 pg 包成 BusinessConnection，而 PostgresBackend
+        # 显式入队要求先把 pg 包成 BusinessConnection，而它
         # 会把该连接的 row_factory 永久换成 _NamedRow（db_portable.py:112）；
         # _NamedRow == tuple 设计上恒为 False（镜像 sqlite3.Row），故先显式转 tuple。
         assert tuple(
