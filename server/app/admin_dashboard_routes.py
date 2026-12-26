@@ -6,7 +6,7 @@ import json
 import logging
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, cast
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
@@ -218,40 +218,31 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
 _MAX_OVERVIEW_RANGE_DAYS = 366
 
 
-def _recharge_metrics(conn: Any, *, lower: Any, upper: Any) -> dict[str, int]:
-    """充值实收与付费客户数（含线下开通：它同样落 PAID 的 recharge_orders）。
-
-    新增付费 = 全历史首笔实付落在本区间的客户，所以子查询不能只看区间内行。
-    """
-    row = conn.execute(
+def _recharge_metrics(
+    conn: Any, *, previous: datetime, lower: datetime, upper: datetime
+) -> list[dict[str, int]]:
+    """本期和上期共用实付记录。首笔实付必须从全部历史判断。"""
+    rows = conn.execute(
         f"""
         WITH paid AS (
-            SELECT user_id, amount_fen,
-                   {utc_text_timestamp("paid_at")} AS paid_utc
+            SELECT user_id, amount_fen, {utc_text_timestamp("paid_at")} AS paid_utc
             FROM recharge_orders ro
             WHERE status = 'PAID' AND paid_at IS NOT NULL AND amount_fen > 0
               AND {CASH_ORDER_ELIGIBLE}
+        ), first_paid AS (
+            SELECT user_id, min(paid_utc) AS first_at FROM paid GROUP BY user_id
         )
-        SELECT COALESCE(SUM(amount_fen), 0) AS recharge_fen,
-               COUNT(DISTINCT user_id) AS paying_customers,
-               COUNT(DISTINCT user_id) FILTER (
-                   WHERE user_id IN (
-                       SELECT user_id FROM paid
-                       GROUP BY user_id
-                       HAVING MIN(paid_utc) >= %s AND MIN(paid_utc) < %s
-                   )
-               ) AS new_paying_customers
-        FROM paid
-        WHERE paid_utc >= %s AND paid_utc < %s
+        SELECT COALESCE(SUM(p.amount_fen), 0) AS recharge_fen,
+               COUNT(DISTINCT p.user_id) AS paying_customers,
+               COUNT(DISTINCT p.user_id) FILTER (WHERE first_at >= r.lo) AS new_paying_customers
+        FROM (VALUES (%s, %s), (%s, %s)) r(lo, hi)
+        LEFT JOIN paid p ON p.paid_utc >= r.lo AND p.paid_utc < r.hi
+        LEFT JOIN first_paid f ON f.user_id = p.user_id
+        GROUP BY r.lo ORDER BY r.lo DESC
         """,
-        (lower, upper, lower, upper),
-    ).fetchone()
-    assert row is not None
-    return {
-        "recharge_fen": int(row["recharge_fen"] or 0),
-        "paying_customers": int(row["paying_customers"] or 0),
-        "new_paying_customers": int(row["new_paying_customers"] or 0),
-    }
+        (lower, upper, previous, lower),
+    ).fetchall()
+    return [{key: int(value) for key, value in dict(row).items()} for row in rows]
 
 
 def _known_amounts(item: dict[str, Any]) -> dict[str, Any]:
@@ -333,68 +324,41 @@ def _points_per_yuan(conn: Any) -> int | None:
     return None
 
 
-def _customer_wallet_totals(conn: Any) -> tuple[int, int]:
-    row = conn.execute(
-        """
-        SELECT COALESCE(SUM(w.available_credits), 0) AS available_credits,
-               COALESCE(SUM(w.reserved_credits), 0) AS reserved_credits
+def _credits_to_fen(credits: int, points_per_yuan: int | None) -> int | None:
+    if points_per_yuan is None:
+        return None
+    amount = Decimal(credits) * 100 / points_per_yuan
+    return int(amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _customer_prepaid_credits(conn: Any) -> int:
+    return int(
+        _one(
+            conn,
+            """
+        SELECT COALESCE(SUM(w.available_credits), 0) + COALESCE(SUM(w.reserved_credits), 0)
         FROM wallets w JOIN users u ON u.id = w.user_id
         WHERE u.role = 'customer'
-        """
-    ).fetchone()
-    assert row is not None
-    return int(row["available_credits"] or 0), int(row["reserved_credits"] or 0)
+    """,
+        )
+    )
 
 
-def _prepaid_snapshot(conn: Any, *, since: Any) -> tuple[int, int | None, int, int | None]:
-    """预收积分余额：当前快照 + 用流水回放出的上一区间末快照。
-
-    余额是时点数，环比必须回到上一区间末那一刻：钱包当前值减去
-    ``since`` 之后的全部流水增量，等价于账本在 ``since`` 的重放。
-    折合金额依赖积分兑换比例；比例未配置时只给积分数，不猜金额。
-    """
-    current = conn.execute(
-        """
-        SELECT COALESCE(SUM(w.available_credits), 0) AS available_credits,
-               COALESCE(SUM(w.reserved_credits), 0) AS reserved_credits
-        FROM wallets w JOIN users u ON u.id = w.user_id
-        WHERE u.role = 'customer'
-        """
-    ).fetchone()
-    assert current is not None
+def _prepaid_snapshot(conn: Any, *, since: datetime) -> tuple[int, int | None, int, int | None]:
+    """上期期末余额等于当前余额减去此后所有可用、冻结积分增量。"""
+    current = _customer_prepaid_credits(conn)
     deltas = conn.execute(
         f"""
-        SELECT COALESCE(SUM(t.available_delta), 0) AS available_delta,
-               COALESCE(SUM(t.reserved_delta), 0) AS reserved_delta
+        SELECT COALESCE(SUM(t.available_delta), 0) + COALESCE(SUM(t.reserved_delta), 0)
         FROM wallet_transactions t JOIN users u ON u.id = t.user_id
-        WHERE u.role = 'customer'
-          AND {utc_text_timestamp("t.created_at")} >= %s
+        WHERE u.role = 'customer' AND {utc_text_timestamp("t.created_at")} >= %s
         """,
         (since,),
     ).fetchone()
     assert deltas is not None
-    cur_available = int(current["available_credits"] or 0)
-    cur_reserved = int(current["reserved_credits"] or 0)
-    prev_available = cur_available - int(deltas["available_delta"] or 0)
-    prev_reserved = cur_reserved - int(deltas["reserved_delta"] or 0)
-
-    points_per_yuan = _points_per_yuan(conn)
-
-    def _fen(credits: int) -> int | None:
-        if points_per_yuan is None:
-            return None
-        return int(
-            (Decimal(credits) * 100 / Decimal(points_per_yuan)).quantize(
-                Decimal("1"), rounding=ROUND_HALF_UP
-            )
-        )
-
-    return (
-        cur_available + cur_reserved,
-        _fen(cur_available + cur_reserved),
-        prev_available + prev_reserved,
-        _fen(prev_available + prev_reserved),
-    )
+    previous = current - int(deltas[0])
+    rate = _points_per_yuan(conn)
+    return current, _credits_to_fen(current, rate), previous, _credits_to_fen(previous, rate)
 
 
 @router.get("/business/overview")
@@ -405,16 +369,17 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
     length = (end - start).days + 1
     prev_start = start - timedelta(days=length)
     prev_end = start - timedelta(days=1)
-    prev_lower, prev_upper = date_bounds(prev_start, prev_end)
+    prev_lower, _ = date_bounds(prev_start, prev_end)
     with pg_transaction(isolation="REPEATABLE READ") as conn:
         # 裸连接的行是元组；命名行访问必须统一走 BusinessConnection 包装，
         # 不能依赖「池里某条连接恰好被之前的请求改过 row factory」。
         business_conn = BusinessConnection.postgres(conn)
-        cur_recharge = _recharge_metrics(business_conn, lower=lower, upper=upper)
-        prev_recharge = _recharge_metrics(business_conn, lower=prev_lower, upper=prev_upper)
+        cur_recharge, prev_recharge = _recharge_metrics(
+            business_conn, previous=prev_lower, lower=lower, upper=upper
+        )
         top_customers = _top_customers(business_conn, lower=lower, upper=upper)
         prepaid_credits, prepaid_fen, prev_prepaid_credits, prev_prepaid_fen = _prepaid_snapshot(
-            business_conn, since=prev_upper
+            business_conn, since=lower
         )
         economics = statistics(business_conn, start=start, end=end, include_services=True)
         prev_economics = statistics(business_conn, start=prev_start, end=prev_end, grain="day")
@@ -480,7 +445,6 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
 # ---------------------------------------------------------------------------
 # 资金概览（方案 P1 资金中心）：财务在一个入口看钱的进出。
 # ---------------------------------------------------------------------------
-_FUND_CHANNEL_LABELS = ("zpay", "wechat_native", "admin_adjustment")
 
 
 @router.get("/funds/summary")
@@ -503,26 +467,25 @@ def funds_summary(start: date, end: date, _actor: AdminReader) -> dict[str, Any]
             """,
             (lower, upper),
         ).fetchall()
-        free_row = business_conn.execute(
+        manual = business_conn.execute(
             f"""
-            SELECT COALESCE(SUM(credits), 0)
-            FROM recharge_orders ro
-            WHERE status = 'PAID' AND provider = 'admin_adjustment'
-              AND (amount_fen = 0 OR {NONCASH_ADJUSTMENT})
-              AND {utc_text_timestamp("paid_at")} >= %s
-              AND {utc_text_timestamp("paid_at")} < %s
+            WITH adjustments AS (
+                SELECT credits, amount_fen, amount_fen=0 OR {NONCASH_ADJUSTMENT} AS is_grant,
+                       amount_fen>0 AND NOT ({CASH_ORDER_ELIGIBLE})
+                           AND NOT ({NONCASH_ADJUSTMENT}) AS unverified
+                FROM recharge_orders ro
+                WHERE status='PAID' AND provider='admin_adjustment'
+                  AND {utc_text_timestamp("paid_at")} >= %s
+                  AND {utc_text_timestamp("paid_at")} < %s
+            )
+            SELECT COALESCE(SUM(credits) FILTER (WHERE is_grant),0) AS grants,
+                   COUNT(*) FILTER (WHERE unverified) AS orders,
+                   COALESCE(SUM(amount_fen) FILTER (WHERE unverified),0) AS amount
+            FROM adjustments
             """,
             (lower, upper),
         ).fetchone()
-        assert free_row is not None
-        unverified = business_conn.execute(
-            f"""SELECT COUNT(*), COALESCE(SUM(amount_fen),0) FROM recharge_orders ro
-            WHERE provider='admin_adjustment' AND status='PAID' AND amount_fen>0
-              AND NOT ({CASH_ORDER_ELIGIBLE}) AND NOT ({NONCASH_ADJUSTMENT})
-              AND {utc_text_timestamp("paid_at")} >=%s
-              AND {utc_text_timestamp("paid_at")} <%s""",
-            (lower, upper),
-        ).fetchone()
+        assert manual is not None
         refund_row = business_conn.execute(
             f"""
             SELECT COALESCE(SUM(-t.available_delta), 0)
@@ -534,67 +497,47 @@ def funds_summary(start: date, end: date, _actor: AdminReader) -> dict[str, Any]
             (lower, upper),
         ).fetchone()
         assert refund_row is not None
-        available_credits, reserved_credits = _customer_wallet_totals(business_conn)
+        prepaid_credits = _customer_prepaid_credits(business_conn)
         points_per_yuan = _points_per_yuan(business_conn)
         problems = sum(failure_rate_alerts.reconciliation_bucket_counts(business_conn).values())
 
-    def _fen(credits: int) -> int | None:
-        if points_per_yuan is None:
-            return None
-        return int(
-            (Decimal(credits) * 100 / Decimal(points_per_yuan)).quantize(
-                Decimal("1"), rounding=ROUND_HALF_UP
-            )
-        )
-
-    physical_channels: list[dict[str, Any]] = [
-        {
-            "provider": str(item["provider"]),
-            "method": (
-                item["payment_method"]
-                if item["payment_method"] in {"alipay", "wxpay", "offline"}
-                else "unknown"
-            ),
-            "orders": int(item["orders"]),
-            "amount_fen": int(item["amount_fen"]),
-        }
-        for item in (cast(dict[str, Any], dict(row)) for row in rows)
-    ]
     # 通道承担多种支付方式；只使用支付核验后持久化的实际 payment_method，缺失即未知。
     method_totals: dict[str, dict[str, Any]] = {}
     provider_totals: dict[str, dict[str, Any]] = {}
-    for item in physical_channels:
+    for item in rows:
+        method = item["payment_method"]
+        if method not in {"alipay", "wxpay", "offline"}:
+            method = "unknown"
         for key, field, target in (
-            (item["method"], "method", method_totals),
-            (item["provider"], "provider", provider_totals),
+            (method, "method", method_totals),
+            (str(item["provider"]), "provider", provider_totals),
         ):
             group = target.setdefault(key, {field: key, "orders": 0, "amount_fen": 0})
-            group["orders"] += item["orders"]
-            group["amount_fen"] += item["amount_fen"]
+            group["orders"] += int(item["orders"])
+            group["amount_fen"] += int(item["amount_fen"])
     by_channel = list(provider_totals.values())
     by_method = sorted(method_totals.values(), key=lambda item: item["method"])
     recharge_fen = sum(item["amount_fen"] for item in by_method)
     # 线下收款 = 管理员代开的已收款套餐（金额 > 0）；金额为 0 的同渠道行是赠送。
     offline_fen = sum(item["amount_fen"] for item in by_method if item["method"] == "offline")
-    grant_credits = int(free_row[0] or 0)
     refund_credits = int(refund_row[0] or 0)
-    refund_fen = _fen(refund_credits)
+    refund_fen = _credits_to_fen(refund_credits, points_per_yuan)
     return {
         "start": start.isoformat(),
         "end": end.isoformat(),
         "recharge_fen": recharge_fen,
         "orders": sum(item["orders"] for item in by_channel),
         "offline_fen": offline_fen,
-        "grant_credits": grant_credits,
+        "grant_credits": int(manual["grants"]),
         "refund_credits": refund_credits,
         "refund_fen": refund_fen,
         # 净收入 = 充值实收 − 退款扣减；兑换比例未配置时退款只有积分数。
         "net_fen": None if refund_fen is None else recharge_fen - refund_fen,
         "by_channel": by_channel,
         "by_method": by_method,
-        "unverified_manual_orders": int(unverified[0]) if unverified else 0,
-        "unverified_manual_fen": int(unverified[1]) if unverified else 0,
-        "prepaid_credits": available_credits + reserved_credits,
-        "prepaid_fen": _fen(available_credits + reserved_credits),
+        "unverified_manual_orders": int(manual["orders"]),
+        "unverified_manual_fen": int(manual["amount"]),
+        "prepaid_credits": prepaid_credits,
+        "prepaid_fen": _credits_to_fen(prepaid_credits, points_per_yuan),
         "reconciliation_problems": problems,
     }
