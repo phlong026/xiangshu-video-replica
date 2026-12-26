@@ -1864,6 +1864,18 @@ def test_settlement_key_follows_ledger_and_keeps_sequence(route_state: str) -> N
             assert conn.execute(grants).fetchall() == expected[2:]
         assert conn.execute(ledger).fetchall() == [first, second]
         assert conn.execute(grants).fetchall() == expected[:2]
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE wallet_transactions SET id='renamed' WHERE id='pay-1'")
+            conn.execute("UPDATE wallet_transactions SET user_id='customer_u' WHERE id='pay-2'")
+            assert conn.execute(grants).fetchall() == expected[:1]
+            assert conn.execute(
+                "SELECT settlement_id FROM admin_video_settlements WHERE operation_id='op-1'"
+            ).fetchall() == [("renamed",)]
+            conn.execute(
+                "UPDATE wallet_transactions SET type='RELEASE',available_delta=3 WHERE id='renamed'"
+            )
+            assert conn.execute(grants).fetchall() == []
+        assert conn.execute(grants).fetchall() == expected[:2]
         conn.rollback()
 
 
@@ -2264,6 +2276,48 @@ def test_recent_failures_match_exact_customer_and_filtered_empty_page(client: Te
         )
     assert listing(**exact) == listing(attention="recent_failure")
     assert listing()["attention_counts"]["recent_failure"] == 0
+
+
+def test_recent_failure_window_tracks_boundaries_and_corrections(route_state: str) -> None:
+    from app.admin_customer_metrics import CUSTOMER_LIST_FACTS_CTE, customer_list_joins
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            SET LOCAL TIME ZONE 'Asia/Shanghai';
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('fp','customer_u','统计');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('fb','fp','customer_u','fb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+            SELECT id,'fb','demo','demo','FAILED',at FROM (VALUES
+                ('edge', (now()-interval '7 days')::text),
+                ('before', (now()-interval '7 days 1 microsecond')::text),
+                ('after', (now()+interval '1 microsecond')::text)
+            ) AS events(id,at)
+        """)
+        query = (
+            CUSTOMER_LIST_FACTS_CTE
+            + "SELECT u.id FROM users u "
+            + customer_list_joins("")
+            + " WHERE recent.user_id IS NOT NULL"
+        )
+
+        def owners():
+            return conn.execute(query).fetchall()
+
+        assert owners() == [(CUSTOMER_USER_ID,)]
+        conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id='edge'")
+        assert owners() == []
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE generation_tasks SET created_at=now() AT TIME ZONE 'UTC'")
+            conn.execute("UPDATE generation_batches SET created_by_user_id='internal_u'")
+            assert owners() == [(INTERNAL_USER_ID,)]
+        assert owners() == []
+        conn.execute(
+            "UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED' WHERE id='edge'"
+        )
+        assert owners() == [(CUSTOMER_USER_ID,)]
+        conn.execute("DELETE FROM generation_tasks WHERE id='edge'")
+        assert owners() == []
 
 
 def test_activity_tracks_committed_failures_reassignment_and_removal(client: TestClient) -> None:
