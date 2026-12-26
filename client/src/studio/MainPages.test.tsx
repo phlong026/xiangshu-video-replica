@@ -3209,6 +3209,99 @@ describe("V1.4 任务中心列表", () => {
     });
   }
 
+  it.each([40, 2000])(
+    "工作台基准：%i 条历史任务筛选同时保留状态、类型与分页计数",
+    async (size) => {
+      let statusReads = 0;
+      const tasks = Array.from({ length: size }, (_, i): StudioTask => {
+        const task = [runningTask, queuedTask, failedTask, doneTask][i % 4];
+        const status = i < 4 ? task.status : i % 2 ? "uncertain" : "cancelled";
+        return {
+          ...task,
+          id: `history-${i}`,
+          backendKind: ["generation_batch", "replica_pipeline", "oral_task"][
+            i % 3
+          ] as StudioTask["backendKind"],
+          get status() {
+            statusReads++;
+            return status;
+          },
+        };
+      });
+      const value = tasksPage({
+        data: {
+          ...data(tasks),
+          pagination: {
+            generationTasks: { nextCursor: "batch-next", total: size },
+            replicaTasks: { nextCursor: "replica-next", total: size },
+            oralTasks: { loaded: 20, total: size },
+          },
+        },
+      });
+      useStudio.mockReturnValue({ ...value, data: data(tasks.slice(0, 4)) });
+      const view = render(<TasksPage />);
+      fireEvent.click(screen.getByRole("tab", { name: "进行中 2" }));
+      useStudio.mockReturnValue(value);
+      await measureStudio(
+        `task-filter-${size}`,
+        () => view.rerender(<TasksPage />),
+        () => ({ statusReads }),
+      );
+      expect(screen.getByText("共 2 条任务")).toBeVisible();
+      expect(
+        screen.getByRole("tab", { name: `待处理 ${size / 2 - 1}` }),
+      ).toBeVisible();
+      expect(
+        screen.getByText(`普通批次已加载 ${Math.ceil(size / 3)} / ${size}`),
+      ).toBeVisible();
+      expect(
+        screen.getByText(
+          `复刻任务已加载 ${Math.floor((size + 1) / 3)} / ${size}`,
+        ),
+      ).toBeVisible();
+      expect(screen.getByText(`口播任务已加载 20 / ${size}`)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "类型：全部类型" }));
+      fireEvent.click(screen.getByRole("option", { name: "数字人口播 1" }));
+      expect(screen.getByText("共 1 条任务")).toBeVisible();
+      expect(screen.getByText(runningTask.title)).toBeVisible();
+      expect(screen.queryByText(queuedTask.title)).toBeNull();
+      expect(value.updateData).not.toHaveBeenCalled();
+      expect(loadMoreGenerationTasks).not.toHaveBeenCalled();
+      expect(loadMoreReplicaTasks).not.toHaveBeenCalled();
+      expect(loadMoreOralTasks).not.toHaveBeenCalled();
+    },
+  );
+
+  it("待核对或部分完成的可交付成片保留在成片页，已取消和无结果的口播不入列", () => {
+    const available: StudioTask = {
+      ...queuedTask,
+      backendKind: "replica_pipeline",
+      status: "uncertain",
+      deliverableCount: 1,
+    };
+    useStudio.mockReturnValue(
+      tasksPage({
+        data: data([
+          available,
+          {
+            ...failedTask,
+            status: "partial",
+            backendKind: "generation_batch",
+            deliverableCount: 1,
+          },
+          { ...doneTask, status: "cancelled" },
+          { ...runningTask, status: "uncertain", backendKind: "oral_task" },
+        ]),
+      }),
+    );
+    render(<TasksPage worksOnly />);
+    expect(screen.getByText("已加载 2 条成片记录")).toBeVisible();
+    expect(screen.getByText(queuedTask.title)).toBeVisible();
+    expect(screen.getByText(failedTask.title)).toBeVisible();
+    expect(screen.queryByText(doneTask.title)).toBeNull();
+    expect(screen.queryByText(runningTask.title)).toBeNull();
+  });
+
   it("状态页签展示进行中/待处理计数", () => {
     useStudio.mockReturnValue(tasksPage());
     render(<TasksPage />);
@@ -3518,6 +3611,59 @@ describe("V1.4 任务中心列表", () => {
       expect(value.notify).toHaveBeenCalledWith("任务不存在或无权限。"),
     );
     expect(value.updateData).not.toHaveBeenCalled();
+  });
+
+  it("三路分页互斥，失败不推进游标，重试只更新对应页", async () => {
+    const pending = deferred<never>();
+    const value = tasksPage({
+      data: {
+        ...data([]),
+        pagination: {
+          generationTasks: { nextCursor: "batch-next", total: 21 },
+          replicaTasks: { nextCursor: "replica-next", total: 22 },
+          oralTasks: { loaded: 20, total: 23 },
+        },
+      },
+    });
+    useStudio.mockReturnValue(value);
+    loadMoreReplicaTasks.mockReturnValueOnce(pending.promise);
+    render(<TasksPage />);
+    fireEvent.click(screen.getByRole("button", { name: "加载更多复刻任务" }));
+    expect(
+      screen.getByRole("button", { name: "加载复刻任务中…" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "加载更多普通批次" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "加载更多口播任务" }),
+    ).toBeDisabled();
+    pending.reject(new Error(" "));
+    await waitFor(() =>
+      expect(value.notify).toHaveBeenCalledWith(
+        "加载更多复刻任务失败，请重试。",
+      ),
+    );
+    expect(value.updateData).not.toHaveBeenCalled();
+    loadMoreReplicaTasks.mockResolvedValueOnce({
+      items: [queuedTask],
+      nextCursor: null,
+      total: 22,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多复刻任务" }));
+    await waitFor(() => expect(value.updateData).toHaveBeenCalledOnce());
+    expect(loadMoreReplicaTasks.mock.calls).toEqual([
+      ["replica-next"],
+      ["replica-next"],
+    ]);
+    expect(loadMoreGenerationTasks).not.toHaveBeenCalled();
+    expect(loadMoreOralTasks).not.toHaveBeenCalled();
+    const next = vi.mocked(value.updateData).mock.calls[0][0](value.data);
+    expect(next.pagination).toEqual({
+      ...value.data.pagination,
+      replicaTasks: { nextCursor: null, total: 22 },
+    });
+    expect(next.tasks).toEqual([queuedTask]);
   });
 
   it("普通批次和口播任务使用独立历史游标且按 id 去重追加", async () => {
