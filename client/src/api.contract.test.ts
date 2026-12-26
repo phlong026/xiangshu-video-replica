@@ -1,11 +1,15 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from "vitest";
 import {
   cancelSourceFrameTask,
   clearAdminCsrfToken,
   createScriptVersion,
+  customerCreateSubAccount,
+  customerSetSubAccountQuota,
+  customerUpdateSubAccount,
   deleteStudioDraft,
   getStudioStats,
   listPersonIdentities,
+  markStudioMessagesRead,
   setAdminCsrfToken,
   setCustomerSessionToken,
   updateMaterial,
@@ -14,9 +18,11 @@ import {
   AdminActivationError,
   approveDevicePairing,
   archiveActivationCode,
+  createActivationCodeBatch,
   downloadActivationCodeExport,
   listActivationCodes,
   listAdminAccountDiagnosisReports,
+  listCollectedViralVideos,
   listCustomerSessions,
   listSupportTickets,
   resumeActivationCode,
@@ -29,6 +35,7 @@ import {
   suspendCustomer,
   unbindDevice,
 } from "./api.admin";
+import type { components } from "./generated/api";
 import { measureContracts } from "./test/measureContracts";
 
 const csrf = "mock-admin";
@@ -201,6 +208,89 @@ it("缺少管理员凭据时拒发，服务端拒绝和生成冲突保留各自�
     code: "SCRIPT_STALE",
     message: "文案不是基于当前分镜保存的，请重新保存文案后再合成。",
   });
+});
+
+it("子账号和消息请求兼容生成契约，客户端保留更窄的可选字段", () => {
+  type Schema = components["schemas"];
+  expectTypeOf<Parameters<typeof customerCreateSubAccount>[1]>().toExtend<
+    Schema["CreateSubAccountRequest"]
+  >();
+  expectTypeOf<Parameters<typeof customerUpdateSubAccount>[2]>().toExtend<
+    Schema["UpdateSubAccountRequest"]
+  >();
+  expectTypeOf<
+    Parameters<typeof customerUpdateSubAccount>[2]["is_active"]
+  >().toEqualTypeOf<boolean | undefined>();
+  expectTypeOf(markStudioMessagesRead).returns.resolves.toEqualTypeOf<
+    Schema["StudioMessagesReadResponse"]
+  >();
+});
+
+it("子账号写入保留零、false、显式清空与缺省值，独立携带客户身份", async () => {
+  const credential = { kind: "session" as const, token: mockWorkspaceSession };
+  await customerCreateSubAccount(credential, {
+    username: "user",
+    display_name: "子账号",
+    monthly_quota_credits: 0,
+  });
+  await customerUpdateSubAccount(credential, id, { is_active: false });
+  await customerSetSubAccountQuota(credential, id, null);
+  const calls = requests();
+  expect(calls.map(({ url, method, body }) => ({ url, method, body }))).toEqual(
+    [
+      {
+        url: "/api/customer/sub-accounts",
+        method: "POST",
+        body: '{"username":"user","display_name":"子账号","monthly_quota_credits":0}',
+      },
+      {
+        url: `/api/customer/sub-accounts/${encoded}`,
+        method: "PATCH",
+        body: '{"is_active":false}',
+      },
+      {
+        url: `/api/customer/sub-accounts/${encoded}/quota`,
+        method: "PUT",
+        body: '{"monthly_quota_credits":null}',
+      },
+    ],
+  );
+  for (const { headers } of calls) {
+    expect(headers).toEqual({
+      authorization: `Bearer ${mockWorkspaceSession}`,
+      "content-type": "application/json",
+      "x-request-id": expect.any(String),
+    });
+  }
+});
+
+it("管理端保留旧筛选链接、显式 false 和批次确认的默认值", async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({ items: [], categories: [] }));
+  await listCollectedViralVideos({
+    customerVisible: false,
+    hasUsage: false,
+    query: id,
+    offset: 0,
+  });
+  await createActivationCodeBatch(
+    {
+      name: "演示批次",
+      face_value_fen: 100,
+      credits: 1,
+      quantity: 2,
+      activation_expires_at: "2030-01-01",
+      reason,
+    },
+    key,
+  );
+  const [list, batch] = requests();
+  expect(list.url).toBe(
+    "/api/control/viral/videos?limit=25&offset=0&customer_visible=false&has_usage=false&query=a%2Fb+%3F%23%25",
+  );
+  expect(batch.body).toBe(
+    '{"name":"演示批次","face_value_fen":100,"credits":1,"quantity":2,"activation_expires_at":"2030-01-01","confirm_grant":false,"confirm":true,"reason":"核对"}',
+  );
+  expect(batch.headers["x-admin-csrf"]).toBe(csrf);
 });
 
 it("固定负载下每轮请求次数相同", async () => {

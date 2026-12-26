@@ -4677,6 +4677,71 @@ describe("V1.4 内容与运营页面", () => {
     await waitFor(() => expect(tauriNative.invoke).toHaveBeenCalledTimes(2));
   });
 
+  it.each([40, 4000])(
+    "发布标题编辑不改变成片和草稿，任务换页时重查可交付性（%i 张图）",
+    async (size) => {
+      const value = studio();
+      let reads = 0;
+      value.state.selectedAssetId = "v49";
+      value.state.publishDrafts = Array.from({ length: 50 }, (_, i) => ({
+        id: `d${i}`,
+        get assetId() {
+          reads++;
+          return `v${i}`;
+        },
+        title: `标题${i}`,
+        platform: "抖音",
+        account: "",
+        description: "发布内容",
+        tags: [],
+      }));
+      const image = {
+        ...value.data.assets[0],
+        personId: undefined,
+        kind: "image" as const,
+        group: "参考图",
+      };
+      value.data.assets = [
+        ...Array.from({ length: size }, (_, i) => ({ ...image, id: `i${i}` })),
+        ...Array.from({ length: 50 }, (_, i) => ({
+          ...image,
+          id: `v${i}`,
+          name: `视频${i}`,
+          kind: "video" as const,
+          poster: "/poster.jpg",
+        })),
+      ];
+      value.data.tasks = Array.from({ length: size }, (_, i) => ({
+        id: `t${i}`,
+        title: "作品",
+        type: "数字人口播",
+        status: "completed",
+        submitted: "今天",
+        resultId: i === 0 ? "v49" : "v0",
+      }));
+      useStudio.mockReturnValue(value);
+      const view = render(<PublishPage />);
+      const title = screen.getByLabelText("发布标题");
+      expect(title).toHaveValue("标题49");
+      await measureStudio(
+        `publish-title-${size}`,
+        (i) => {
+          fireEvent.change(title, { target: { value: `编辑${i}` } });
+        },
+        () => ({ reads }),
+      );
+      expect((title as HTMLInputElement).value).toMatch(/^编辑/);
+      expect(screen.getByAltText("视频49 视频预览")).toBeInTheDocument();
+      useStudio.mockReturnValue({
+        ...value,
+        data: { ...value.data, tasks: value.data.tasks.slice(1) },
+      });
+      view.rerender(<PublishPage />);
+      expect(screen.queryByAltText("视频49 视频预览")).not.toBeInTheDocument();
+      expect(value.patchState).not.toHaveBeenCalled();
+    },
+  );
+
   it("审核示例发布草稿独立保存，不覆盖口播脚本", () => {
     const base = studio();
     const value = studio({

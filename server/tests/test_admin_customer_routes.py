@@ -1696,6 +1696,15 @@ def test_list_all_adjustments_includes_users_filters_and_balances(client: TestCl
     assert item["admin_username"] == "admin_u"
     assert item["target_username"] == "customer_u"
     assert item["balance_after"] == item["balance_before"] + 5
+    customer = client.get(_adjustment_path(CUSTOMER_USER_ID), headers=admin)
+    assert customer.status_code == 200
+    assert customer.json()["items"] == [
+        {
+            key: value
+            for key, value in item.items()
+            if key not in {"target_username", "target_display_name"}
+        }
+    ]
 
     with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
         with pytest.raises(psycopg.Error, match="immutable"):
@@ -1799,6 +1808,14 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
             "('usage-attention', 'usage-batch', 'metaso', 'h3', "
             " 'SUBMISSION_UNCERTAIN', 'PENDING')"
         )
+        # 终态与待处理可以重叠，未来任务只计入历史总数。
+        conn.execute("""
+            INSERT INTO generation_tasks
+                (id, batch_id, provider, model, status, archive_status, created_at)
+            VALUES ('usage-overlap','usage-batch','metaso','h3','FAILED','ARCHIVE_FAILED',now()),
+                   ('usage-future','usage-batch','metaso','h3','SUCCEEDED','DIRECT',
+                    now()+interval '1 day')
+        """)
         conn.execute(
             "INSERT INTO person_identities (id,owner_user_id,display_name,authorization_status,"
             "source_quality_status,status,created_by) VALUES "
@@ -1831,11 +1848,14 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
 
     assert response.status_code == 200, response.text
     customer = response.json()["items"][0]
-    assert customer["generation_total"] == 9
-    assert customer["generation_succeeded"] == 2
-    assert customer["generation_failed"] == 2
+    assert customer["generation_total"] == 11
+    assert customer["generation_succeeded"] == 3
+    assert customer["generation_failed"] == 3
     assert customer["generation_in_progress"] == 2
-    assert customer["generation_attention"] == 3
+    assert customer["generation_attention"] == 4
+    assert customer["generation_total_30d"] == 11  # 另计分身，排除未来任务
+    assert customer["generation_succeeded_30d"] == 3
+    assert customer["generation_failed_30d"] == 6
     assert customer["credits_spent"] == 1
 
 
@@ -2099,6 +2119,21 @@ def test_customers_csv_export_is_audited_and_filtered(client: TestClient) -> Non
         "AND entity_id = 'customers' AND actor_user_id = 'auditor_u'"
     )
     assert audit is not None and int(audit[0]) == 1
+
+
+def test_customers_csv_and_adjustments_share_account_limit(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_CONTROL_EXPORT", "1")
+    headers = _admin_session(client, "auditor_u")
+    allowed = client.get("/api/control/adjustments.csv", headers=headers)
+    assert allowed.status_code == 200
+    limited = client.get("/api/control/customers.csv", headers=headers)
+    assert limited.status_code == 429
+    assert limited.json()["detail"]["code"] == "CONTROL_EXPORT_RATE_LIMITED"
+    assert _fetch_all(
+        "SELECT entity_id, actor_user_id FROM audit_logs WHERE action='control.export'"
+    ) == [("admin_adjustments", "auditor_u")]
 
 
 def test_customers_csv_export_normalizes_status_casing(client: TestClient) -> None:
@@ -2864,6 +2899,20 @@ def test_adjustments_csv_exports_rows_with_same_filters(client: TestClient) -> N
     assert "资金中心导出：月度对账用" in exported.text
     # 表头与列表字段同口径。
     assert exported.text.splitlines()[0].startswith("created_at,")
+
+    filters = {
+        "actor_username": " admin ",
+        "target_username": " Customer User ",
+        "source_document_type": " CS_TICKET ",
+        "created_from": "2000-01-01",
+        "created_to": "2099-12-31",
+    }
+    listing = client.get("/api/control/adjustments", params=filters, headers=headers)
+    exported = client.get("/api/control/adjustments.csv", params=filters, headers=headers)
+    assert listing.status_code == exported.status_code == 200
+    rows = list(csv.DictReader(exported.text.splitlines()))
+    assert len(rows) == listing.json()["total"] == 1
+    assert rows[0]["source_document_ref"] == listing.json()["items"][0]["source_document_ref"]
 
     # 筛选不匹配时只有表头，不泄漏其他客户行。
     empty = client.get("/api/control/adjustments.csv?target_username=nobody", headers=headers)

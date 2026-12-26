@@ -7139,6 +7139,48 @@ describe("视频复刻（模块①）", () => {
     );
   });
 
+  it("复刻工作台编辑终稿不重取分镜、不发起拆解或保存", async () => {
+    replicaApi.saveShotCards.mockClear();
+    const value = replicaStudio();
+    mockSavedReplicaVersions();
+    let reads = 0;
+    const shots = Array.from({ length: 24 }, (_, i) => ({
+      ...shot,
+      shot_id: `shot-${i}`,
+      start_time: i,
+      end_time: i + 1,
+      get composition() {
+        reads++;
+        return "全景，主体在左侧，背景为庭院";
+      },
+    }));
+    replicaApi.getLatestProjectShotCards.mockResolvedValue({
+      id: "scv-saved",
+      payload: {
+        source_analysis_version_id: "av-saved",
+        duration_seconds: 24,
+        shots,
+      },
+    });
+    useStudio.mockReturnValue(value);
+    render(<ReplicaPage />);
+    const input = await screen.findByDisplayValue("保存的复刻 Prompt");
+    await measureStudio(
+      "storyboard-24",
+      (i) => {
+        fireEvent.change(input, { target: { value: `复刻终稿 ${i}` } });
+      },
+      () => ({
+        reads,
+        loads: replicaApi.getLatestProjectShotCards.mock.calls.length,
+      }),
+    );
+    expect((input as HTMLTextAreaElement).value).toMatch(/^复刻终稿/);
+    expect(replicaApi.getLatestProjectShotCards).toHaveBeenCalledTimes(1);
+    expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+    expect(replicaApi.saveShotCards).not.toHaveBeenCalled();
+  });
+
   it("返回复刻页时自动恢复分镜、脚本与 Prompt，不重新发起拆解", async () => {
     const value = replicaStudio(3);
     value.state = {

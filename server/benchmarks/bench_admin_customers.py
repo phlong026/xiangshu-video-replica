@@ -22,7 +22,9 @@ from bench_generation_records import seed  # noqa: E402
 PATH = "/api/control/customers"
 
 
-def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
+def run(
+    out: Path, lifecycle: bool = False, orders: bool = False, adjustments: bool = False
+) -> None:
     from app.admin_auth_routes import hash_admin_password
     from app.admin_auth_routes import router as auth_router
     from app.admin_customer_lifecycle_routes import router as lifecycle_router
@@ -33,7 +35,11 @@ def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
         raise ValueError("请显式指定本机隔离基准集群")
     dsn = bk.prepare_bench_database()
     bk.BenchKeys().apply(dsn=dsn)
-    seed(dsn, 5000)
+    # 两组导出各 18 次，隔离基准仍执行限流和审计。
+    os.environ["VIDEO_REPLICA_RATE_LIMIT_CONTROL_EXPORT"] = "40"
+    if adjustments:
+        orders = True
+    seed(dsn, 0 if adjustments else 5000)
     password = secrets.token_urlsafe(32)
     with psycopg.connect(dsn, connect_timeout=5) as conn:
         conn.execute(
@@ -83,6 +89,14 @@ def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
                     WHERE role = 'customer' AND is_active = 1
                 ) orders
             """)
+        if adjustments:
+            conn.execute("""
+                INSERT INTO admin_adjustments
+                    (id, recharge_order_id, target_user_id, admin_user_id, source_document_type,
+                     source_document_ref, reason, request_id, created_at)
+                SELECT id, id, user_id, 'admin_u', 'CS_TICKET', id, '对账', id, created_at
+                FROM recharge_orders WHERE provider='admin_adjustment'
+            """)
         conn.execute("ANALYZE")
     bk.quiet_logging()
     app = FastAPI()
@@ -95,7 +109,11 @@ def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
         "filtered": "?username=公司&balance_min=25&attention=low_balance&sort=recharge",
         "empty": "?offset=9999&attention=inactive",
         "single": "?user_id=owner",
+        "quiet": "?user_id=u1",
+        "missing": "?user_id=missing",
         "export": ".csv?attention=low_balance&sort=month_consumed",
+        "quiet_export": ".csv?username=公司1&balance_max=1",
+        "overview": "/u1/overview",
     }
     if lifecycle:
         cases = {
@@ -104,7 +122,19 @@ def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
             "life_empty": "/lifecycle?offset=9999",
             "retention": "/retention?months=6",
         }
-    result = {"meta": _meta(15, 3), "customers": 501, "tasks_per_source": 5000, "cases": {}}
+    if adjustments:
+        filters = "?actor_username=admin&target_username=公司&source_document_type=CS_TICKET"
+        cases = {
+            "adjustments": "/adjustments" + filters,
+            "adjustments_csv": "/adjustments.csv" + filters,
+            "customer_adjustments": "/customers/u1/adjustments?sort=desc",
+        }
+    result = {
+        "meta": _meta(15, 3),
+        "customers": 501,
+        "tasks_per_source": 0 if adjustments else 5000,
+        "cases": {},
+    }
     if orders:
         result["orders_per_customer"] = 12
     try:
@@ -115,7 +145,7 @@ def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
                 json={"username": "admin_u", "password": password},
             ).raise_for_status()
             for name, query in cases.items():
-                path = PATH + query
+                path = ("/api/control" if adjustments else PATH) + query
                 for _ in range(3):
                     client.get(path).raise_for_status()
                 samples = []
@@ -134,8 +164,23 @@ def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
                         assert response.json()["items"] == [] and response.json()["total"] > 0
                     if name == "single":
                         assert response.json()["items"][0]["generation_total"] == 10000
+                    if name == "quiet":
+                        assert response.json()["items"][0]["generation_total"] == 0
+                    if name == "missing":
+                        assert response.json()["total"] == 0 and not response.json()["items"]
+                    if name == "quiet_export":
+                        assert len(response.text.splitlines()) == 2
+                    if name == "overview":
+                        assert len(response.json()["daily_consumption"]) == 30
+                        assert len(response.json()["timeline"]) == (5 if orders else 0)
                     if name == "export":
                         assert len(response.text.splitlines()) > 1
+                    if name == "adjustments":
+                        assert response.json()["total"] == 1002
+                    if name == "adjustments_csv":
+                        assert len(response.text.splitlines()) == 1003
+                    if name == "customer_adjustments":
+                        assert response.json()["total"] == 2
                     if name.startswith("life_"):
                         body = response.json()
                         assert sum(row["count"] for row in body["distribution"]) == 501
@@ -166,5 +211,6 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--orders", action="store_true", help="每户增加 12 笔混合状态充值单")
+    parser.add_argument("--adjustments", action="store_true", help="测试调账列表与导出")
     args = parser.parse_args()
-    run(args.out, args.lifecycle, args.orders)
+    run(args.out, args.lifecycle, args.orders, args.adjustments)
