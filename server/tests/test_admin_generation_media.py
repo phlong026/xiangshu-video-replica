@@ -941,7 +941,9 @@ def test_image_thumbnails_require_the_tasks_own_result(
     def thumbnail(kind: str, task: str) -> str | None:
         response = api.get(f"/api/control/generation-records/{kind}/{task}/thumbnail")
         assert response.status_code == 200
-        return response.json()["url"]
+        url: object = response.json()["url"]
+        assert url is None or isinstance(url, str)
+        return url
 
     for kind, task in targets:
         assert thumbnail(kind, task)
