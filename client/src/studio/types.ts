@@ -447,16 +447,6 @@ export type StudioPublishDraft = {
   /** ISO timestamp for a scheduled delivery; absent = publish immediately. */
   scheduledAt?: string;
 };
-export type StudioPublishAccount = {
-  id: string;
-  platform: "douyin" | "wechat_channels";
-  displayName: string;
-  status: "connected" | "invalid";
-  lastVerifiedAt: string | null;
-  errorMessage: string | null;
-  securitySdkRequired: boolean;
-  createdAt: string;
-};
 export type StudioState = {
   /** 自动复刻的分镜复核入口；仅影响当前项目的保存反馈。 */
   storyboardReviewProjectId?: string;
@@ -481,11 +471,6 @@ export type StudioState = {
   savedScripts: StudioScript[];
   favorites: string[];
   publishDrafts?: StudioPublishDraft[];
-  /**
-   * C5 第一阶段：云端发布账号（正式模式由档案页「发布账号」tab 自行加载）。
-   * 发布记录 publishRecords 属第二阶段，本轮不引入。
-   */
-  publishAccounts?: StudioPublishAccount[];
 };
 export type LivePanel =
   | "projects"

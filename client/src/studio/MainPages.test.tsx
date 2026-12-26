@@ -53,11 +53,6 @@ const {
   getAssetDownloadUrl,
   getStudioNotificationPreferences,
   updateStudioNotificationPreferences,
-  PUBLISH_PLATFORM_LABELS,
-  connectPublishAccount,
-  loadPublishAccounts,
-  removePublishAccount,
-  requestPublishAccountVerify,
   extractLocalVideoAudio,
   findActiveReplicaPipeline,
   initiateUploadedReplicaPipeline,
@@ -136,13 +131,6 @@ const {
   })),
   getStudioNotificationPreferences: vi.fn(),
   updateStudioNotificationPreferences: vi.fn(),
-  // C5 发布账号（第一阶段）：live.ts 的这几个导出在测试里由替身接管。
-  // PUBLISH_PLATFORM_LABELS 是常量映射而非函数，给出同形状字面量即可。
-  PUBLISH_PLATFORM_LABELS: { douyin: "抖音", wechat_channels: "视频号" },
-  connectPublishAccount: vi.fn(),
-  loadPublishAccounts: vi.fn(),
-  removePublishAccount: vi.fn(),
-  requestPublishAccountVerify: vi.fn(),
 }));
 
 const {
@@ -215,11 +203,6 @@ vi.mock("./live", () => ({
   loadMoreOralTasks,
   loadMoreReplicaTasks,
   loadStudioTaskDetail,
-  PUBLISH_PLATFORM_LABELS,
-  connectPublishAccount,
-  loadPublishAccounts,
-  removePublishAccount,
-  requestPublishAccountVerify,
 }));
 
 import {

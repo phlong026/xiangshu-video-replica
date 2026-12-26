@@ -11,7 +11,6 @@ import {
   createGenerationTaskPreviewUrl,
   createMaterialUploadIntent,
   createProject,
-  createPublishAccount,
   createScriptFromAudioTask,
   createScriptVersion,
   createVideoUploadIntent,
@@ -19,7 +18,6 @@ import {
   deleteGenerationBatch,
   deleteOralTask,
   deleteProject,
-  deletePublishAccount,
   deleteStudioDraft,
   downloadMaterialAsset,
   fetchReplicaPipeline,
@@ -45,7 +43,6 @@ import {
   listOralTasksPage,
   listOralVoices,
   listProjects,
-  listPublishAccounts,
   listReplicaPipelines,
   listSimpleCharacterLibraryPage,
   listStudioSavedScripts,
@@ -55,7 +52,6 @@ import {
   type OralTaskRecord,
   type OralVoiceRecord,
   type Project,
-  type PublishAccountItem,
   putMaterial,
   type ReplicaPipelineListItem,
   type ReplicaPipelineStatus,
@@ -72,7 +68,6 @@ import {
   saveStudioSavedScript,
   uploadReferenceVideo,
   type ViralVideoItem,
-  verifyPublishAccount,
 } from "../api";
 import { resolveManagedMediaUrl } from "../apiBase";
 import {
@@ -92,7 +87,6 @@ import type {
   StudioData,
   StudioDraft,
   StudioPerson,
-  StudioPublishAccount,
   StudioScript,
   StudioStats,
   StudioTask,
@@ -2336,59 +2330,4 @@ export async function runReplicaGeneration(
   const batch = await createGenerationBatch(projectId, request);
   clearFrozenReplicaRequest(prepared);
   return batch;
-}
-
-// ---------------------------------------------------------------------------
-// C5 发布模块第一阶段：平台发布账号连接与登录态校验
-// 发布记录（草稿持久化 / 真实发布提交）属第二阶段，本轮不提供调用。
-// ---------------------------------------------------------------------------
-
-export const PUBLISH_PLATFORM_LABELS: Record<
-  StudioPublishAccount["platform"],
-  "抖音" | "视频号"
-> = { douyin: "抖音", wechat_channels: "视频号" };
-
-function studioPublishAccountFromApi(
-  item: PublishAccountItem,
-): StudioPublishAccount {
-  return {
-    id: item.id,
-    platform: item.platform,
-    displayName: item.display_name,
-    status: item.status,
-    lastVerifiedAt: item.last_verified_at,
-    errorMessage: item.error_message,
-    securitySdkRequired: item.security_sdk_required,
-    createdAt: item.created_at,
-  };
-}
-
-export async function loadPublishAccounts(): Promise<StudioPublishAccount[]> {
-  const accounts = await listPublishAccounts();
-  return accounts.map(studioPublishAccountFromApi);
-}
-
-export async function connectPublishAccount(input: {
-  platform: StudioPublishAccount["platform"];
-  displayName: string;
-  cookie: string;
-  securitySdk?: string;
-}): Promise<StudioPublishAccount> {
-  const created = await createPublishAccount({
-    platform: input.platform,
-    display_name: input.displayName,
-    cookie: input.cookie,
-    ...(input.securitySdk ? { security_sdk: input.securitySdk } : {}),
-  });
-  return studioPublishAccountFromApi(created);
-}
-
-export async function removePublishAccount(accountId: string): Promise<void> {
-  await deletePublishAccount(accountId);
-}
-
-export async function requestPublishAccountVerify(
-  accountId: string,
-): Promise<void> {
-  await verifyPublishAccount(accountId);
 }
