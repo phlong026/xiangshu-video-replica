@@ -355,6 +355,42 @@ def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
     assert distribution.get("new") == 1 and distribution.get("active") == 1
 
 
+def test_lifecycle_page_and_distribution_share_active_customers(client: TestClient) -> None:
+    path = "/api/control/customers/lifecycle"
+    assert client.get(path).status_code in (401, 403)
+    headers = _admin_session(client, "auditor_u")
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        conn.execute("""
+            INSERT INTO users (id, username, display_name, role, created_at, is_active)
+            SELECT id, id, id, 'customer', now() - days * interval '1 day', enabled
+            FROM (VALUES ('newer', 3, 1), ('active', 20, 1), ('dormant', 45, 1),
+                         ('churned', 100, 1), ('disabled', 1, 0)) AS t(id, days, enabled);
+            INSERT INTO wallets (user_id, available_credits)
+            VALUES ('active', 101), ('dormant', 100);
+        """)
+    distribution = [
+        {"stage": "active", "count": 1, "min_score": 50, "max_score": 50},
+        {"stage": "churned", "count": 1, "min_score": 20, "max_score": 20},
+        {"stage": "dormant", "count": 1, "min_score": 20, "max_score": 20},
+        {"stage": "new", "count": 2, "min_score": 20, "max_score": 20},
+    ]
+    for query, total, ids in [
+        ("", 5, ["customer_u", "newer", "dormant", "churned", "active"]),
+        ("?stage=%20new%20&limit=1&offset=1", 2, ["newer"]),
+        ("?stage=new&offset=2", 2, []),
+        ("?limit=0", 5, []),
+        ("?stage=unknown", 0, []),
+    ]:
+        body = client.get(path + query, headers=headers).raise_for_status().json()
+        assert body["distribution"] == distribution
+        assert body["total"] == total
+        assert [item["user_id"] for item in body["items"]] == ids
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        conn.execute("UPDATE users SET is_active = 0 WHERE role = 'customer'")
+    body = client.get(path, headers=headers).raise_for_status().json()
+    assert (body["total"], body["items"], body["distribution"]) == (0, [], [])
+
+
 def test_customer_ops_params_default_update_and_health_follow(
     client: TestClient,
 ) -> None:
@@ -631,6 +667,67 @@ def test_customer_retention_sql_runs_and_buckets(client: TestClient) -> None:
     for cohort in body["cohorts"]:
         active_total = sum(cohort["activeByMonth"].values())
         assert cohort["size"] >= active_total
+
+
+def test_retention_keeps_inactive_cohorts_and_deduplicates_monthly_activity(
+    client: TestClient,
+) -> None:
+    path = "/api/control/customers/retention"
+    assert client.get(path).status_code in (401, 403)
+    headers = _admin_session(client)
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        conn.execute("""
+            UPDATE users SET created_at = '2020-01-01T00:00:00Z' WHERE id = 'customer_u';
+            INSERT INTO users (id, username, display_name, role, created_at, is_active)
+            SELECT id, id, id, 'customer',
+                   date_trunc('month', now()) - n * interval '1 month', enabled
+            FROM (VALUES ('idle', 2, 1), ('disabled', 1, 0),
+                         ('recent', 0, 1), ('registered', 1, 1)) AS t(id,n,enabled);
+            INSERT INTO activation_code_batches
+                (id, name, face_value_fen, unit_price_fen_snapshot, credits_snapshot,
+                 quantity, activation_expires_at, status, created_by_user_id)
+            VALUES ('batch', 'batch', 1500, 1000, 100, 1,
+                    '2099-01-01T00:00:00Z', 'OPEN', 'admin_u');
+            INSERT INTO activation_codes
+                (id, batch_id, code_digest, digest_key_version, masked_code, status,
+                 issued_at, bound_user_id, activated_at)
+            VALUES ('code', 'batch', 'digest', 1, 'masked', 'ACTIVE', '2020-01-01T00:00:00Z',
+                    'customer_u', date_trunc('month', now()) - interval '1 month');
+            INSERT INTO activation_code_activations (id, code_id, user_id, activated_at)
+            SELECT id, id, bound_user_id, activated_at
+            FROM activation_codes WHERE batch_id = 'batch';
+            INSERT INTO wallet_transactions
+                (id, user_id, type, available_delta, reserved_delta, idempotency_key,
+                 auth_source, created_at)
+            SELECT 'tx'||i, id, 'REFUND', -10, 0, 'tx'||i, 'internal',
+                   date_trunc('month', now()) - n * interval '1 month'
+            FROM (VALUES (1,'customer_u',0), (2,'customer_u',1), (3,'customer_u',1),
+                         (4,'recent',1), (5,'disabled',0)) AS t(i,id,n);
+        """)
+        current, previous, idle = conn.execute("""
+            SELECT to_char(date_trunc('month', now()) - n * interval '1 month', 'YYYY-MM')
+            FROM generate_series(0,2) n ORDER BY n
+        """).fetchall()
+    body = client.get(path, headers=headers, params={"months": 0}).raise_for_status().json()
+    assert body["months"] == 1
+    assert body["cohorts"] == [
+        {"cohort": current[0], "size": 1, "activeByMonth": {}},
+        {"cohort": previous[0], "size": 2, "activeByMonth": {previous[0]: 1, current[0]: 1}},
+        {"cohort": idle[0], "size": 1, "activeByMonth": {}},
+    ]
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        conn.execute("""
+            INSERT INTO users (id, username, display_name, role, created_at)
+            SELECT 'old'||n, 'old'||n, 'old'||n, 'customer',
+                   date_trunc('month', now()) - n * interval '1 month'
+            FROM generate_series(3, 15) n
+        """)
+    body = client.get(path, headers=headers, params={"months": 20}).raise_for_status().json()
+    assert body["months"] == 12
+    assert len(body["cohorts"]) == 12
+    assert [c["cohort"] for c in body["cohorts"]] == sorted(
+        (c["cohort"] for c in body["cohorts"]), reverse=True
+    )
 
 
 def test_billing_reconciliation_queue_route_is_registered(client: TestClient) -> None:
