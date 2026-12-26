@@ -494,14 +494,19 @@ export function StudioWorkspace({
   const [quoteRevision, setQuoteRevision] = useState(0);
   const [oralSubmitting, setOralSubmitting] = useState(false);
   // ---- 视频生成（C2 独立创作）----
-  const [videoCapabilities, setVideoCapabilities] =
-    useState<IndependentCapabilities>();
-  const [videoCapabilitiesStatus, setVideoCapabilitiesStatus] = useState<
-    "loading" | "ready" | "error"
-  >(review ? "ready" : "loading");
+  const [capability, setCapability] = useState<
+    "loading" | "error" | IndependentCapabilities | undefined
+  >(review ? undefined : "loading");
+  const videoCapabilitiesStatus =
+    typeof capability === "string" ? capability : "ready";
+  const videoCapabilities =
+    typeof capability === "object" ? capability : undefined;
   const [videoCapabilitiesRevision, setVideoCapabilitiesRevision] = useState(0);
-  const [referenceAssetsPending, setReferenceAssetsPending] = useState(false);
-  const [referenceAssetsError, setReferenceAssetsError] = useState(false);
+  const [referenceAssetsStatus, setReferenceAssetsStatus] = useState<
+    "loading" | "error" | "idle"
+  >("idle");
+  const referenceAssetsPending = referenceAssetsStatus === "loading";
+  const referenceAssetsError = referenceAssetsStatus === "error";
   const [videoSubmitting, setVideoSubmitting] = useState(false);
   const [videoSubmitError, setVideoSubmitError] = useState("");
   const [videoSubmitRejected, setVideoSubmitRejected] = useState(false);
@@ -624,6 +629,19 @@ export function StudioWorkspace({
   // 编辑后防抖自动保存；恢复只在用户尚未做任何编辑时生效，绝不覆盖进行中的输入。
   const DRAFT_AUTOSAVE_DELAY_MS = 2000;
   const latestDraftRef = useRef(state.draft);
+  // 同一事件内换来源后立即提取，异步回填门禁必须在 React 提交前读到新作用域。
+  const replaceDraft = useCallback(
+    (draft: StudioDraft, updateRoute = false) => {
+      latestDraftRef.current = draft;
+      setState((previous) => {
+        const next = { ...previous, draft };
+        if (updateRoute)
+          window.history.replaceState(null, "", studioHashForState(next));
+        return next;
+      });
+    },
+    [],
+  );
   generationRef.current = generation;
   const closeGenerationDialog = useCallback(() => {
     generationDialogRevisionRef.current += 1;
@@ -771,8 +789,7 @@ export function StudioWorkspace({
     async (draft: StudioDraft) => {
       const request = ++referenceAssetsRequestRef.current;
       referenceAssetsDraftRef.current = draft;
-      setReferenceAssetsPending(true);
-      setReferenceAssetsError(false);
+      setReferenceAssetsStatus("loading");
       try {
         const restored = await loadDraftMaterials(draft);
         if (
@@ -780,7 +797,7 @@ export function StudioWorkspace({
           latestDraftRef.current.id !== draft.id
         )
           return;
-        setReferenceAssetsPending(false);
+        setReferenceAssetsStatus("idle");
         restoredAssetsRef.current = restored.assets;
         setData((previous) => ({
           ...previous,
@@ -795,8 +812,7 @@ export function StudioWorkspace({
           latestDraftRef.current.id !== draft.id
         )
           return;
-        setReferenceAssetsPending(false);
-        setReferenceAssetsError(true);
+        setReferenceAssetsStatus("error");
       }
     },
     [notify],
@@ -835,8 +851,7 @@ export function StudioWorkspace({
           route.copyAnchor === draftCopyAnchor(restore.draft)
         ) {
           const draft = normalizeOralDraft(restore.draft);
-          latestDraftRef.current = draft;
-          setState((previous) => ({ ...previous, draft }));
+          replaceDraft(draft);
           void restoreDraftAssets(draft);
         } else if (shouldPromptRestore(restore)) {
           setPendingRestore({ ...restore, accountId: currentUser.id });
@@ -860,6 +875,7 @@ export function StudioWorkspace({
     currentUser.id,
     currentUser.role,
     draftReadRevision,
+    replaceDraft,
     restoreDraftAssets,
   ]);
 
@@ -938,12 +954,7 @@ export function StudioWorkspace({
     setRestoreError("");
     lastDraftRevisionRef.current = restore.revision;
     const draft = normalizeOralDraft(restore.draft);
-    latestDraftRef.current = draft;
-    setState((previous) => {
-      const next = { ...previous, draft };
-      window.history.replaceState(null, "", studioHashForState(next));
-      return next;
-    });
+    replaceDraft(draft, true);
     notify("已恢复上次云端草稿，请核对内容并确认终稿。");
     void restoreDraftAssets(draft);
   };
@@ -980,8 +991,7 @@ export function StudioWorkspace({
     if (restoringDraft && restoringDraft.id !== state.draft.id) {
       referenceAssetsRequestRef.current += 1;
       referenceAssetsDraftRef.current = undefined;
-      setReferenceAssetsPending(false);
-      setReferenceAssetsError(false);
+      setReferenceAssetsStatus("idle");
     }
     if (draftTouchedRef.current) scheduleDraftSave(state.draft);
   }, [state.draft, scheduleDraftSave]);
@@ -990,20 +1000,13 @@ export function StudioWorkspace({
   useEffect(() => {
     if (review) return;
     let active = true;
-    setVideoCapabilities(undefined);
-    setVideoCapabilitiesStatus("loading");
+    setCapability("loading");
     void getIndependentCapabilities()
       .then((capabilities) => {
-        if (active) {
-          setVideoCapabilities(capabilities);
-          setVideoCapabilitiesStatus("ready");
-        }
+        if (active) setCapability(capabilities);
       })
       .catch(() => {
-        if (active) {
-          setVideoCapabilities(undefined);
-          setVideoCapabilitiesStatus("error");
-        }
+        if (active) setCapability("error");
       });
     return () => {
       active = false;
@@ -1571,9 +1574,7 @@ export function StudioWorkspace({
       );
     draftTouchedRef.current = true;
     const next = patchStudioDraft(latestDraftRef.current, patch, data.people);
-    // 同一事件内换来源后立即提取，异步回填门禁必须读取新作用域。
-    latestDraftRef.current = next;
-    setState((previous) => ({ ...previous, draft: next }));
+    replaceDraft(next);
     // persistNow：跳转类调用（复刻页「去 AI 视频创作」）要求立即落库——
     // 用户下一屏就可能刷新或退出，这份草稿不能停在 2 秒防抖窗口里。
     // 与自动保存共用同一条云草稿队列；先清掉排队中的旧防抖保存，避免它
@@ -1582,10 +1583,9 @@ export function StudioWorkspace({
       const accountId = currentUser.id;
       const permissionGeneration = permissionGenerationRef.current;
       const operation = saveOperationRef.current;
-      const draft = next;
       window.clearTimeout(draftSaveTimerRef.current);
       draftSaveTimerRef.current = undefined;
-      void persistCloudDraftForScope(draft, accountId, () =>
+      void persistCloudDraftForScope(next, accountId, () =>
         Boolean(
           mountedRef.current &&
             currentUserRoleRef.current !== "auditor" &&
@@ -1599,6 +1599,7 @@ export function StudioWorkspace({
           notify("云端草稿保存失败，内容仍在本机，请稍后继续编辑。");
       });
     }
+    return next;
   };
   const patchDraftRef = useRef(patchDraft);
   patchDraftRef.current = patchDraft;
@@ -1963,12 +1964,14 @@ export function StudioWorkspace({
       return;
     }
     const script = { ...state.draft.script, confirmed: true };
-    const draft = patchStudioDraft(state.draft, { script });
     const accountId = currentUser.id;
     const previousScope = savedDraftScope(accountId, state.draft);
+    const inSync = latestDraftRef.current === state.draft;
+    const applied = patchDraft({ script });
+    if (!applied || review) return;
+    // 同批次可能已切到另一个项目，云端保存与发布都要绑定确认时可见的快照。
+    const draft = inSync ? applied : patchStudioDraft(state.draft, { script });
     const confirmedScope = savedDraftScope(accountId, draft);
-    patchDraft({ script });
-    if (review) return;
     // 立即持久化终稿（不等防抖），并软发布到项目脚本版本。
     const permissionGeneration = permissionGenerationRef.current;
     void cloudDraftQueue

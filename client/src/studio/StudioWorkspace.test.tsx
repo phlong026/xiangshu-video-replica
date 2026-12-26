@@ -18,6 +18,7 @@ import {
   REFERENCE_VIDEO_VISUAL_ONLY_RULE,
 } from "./referencePrompt";
 import { StudioWorkspace } from "./StudioWorkspace";
+import * as studioState from "./state";
 import { createState } from "./state";
 import type { StudioContextValue, StudioData, StudioState } from "./types";
 
@@ -3137,6 +3138,73 @@ describe("V1.4 workspace integration", () => {
       expect(savedDraft.script.confirmed).toBe(true);
     });
 
+    it("同批切换项目并确认时，保存和发布都使用确认时可见的项目和正文", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      const state = createState("workbench");
+      state.draft.projectId = "project-a";
+      state.draft.script.text = "原稿";
+      render(<StudioWorkspace currentUser={reviewUser} initialState={state} />);
+      await openCopyPage();
+      const context = currentExtractionContext();
+      await act(async () => {
+        context.patchDraft({
+          projectId: "project-b",
+          script: { ...context.state.draft.script, text: "新稿" },
+        });
+        context.confirmFinalDraft();
+      });
+      expect(live.persistCloudDraft.mock.calls[0]?.[0]).toMatchObject({
+        projectId: "project-a",
+        script: { text: "原稿", confirmed: true },
+      });
+      expect(live.publishScriptVersion.mock.calls[0]).toEqual([
+        "project-a",
+        "原稿",
+      ]);
+    });
+
+    it("工作台基准：跨页确认终稿，云端和工作区使用同一版草稿", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      const state = createState("workbench");
+      state.draft.projectId = "project-1";
+      state.draft.script.text = "项目终稿".repeat(1000);
+      render(<StudioWorkspace currentUser={reviewUser} initialState={state} />);
+      await openCopyPage();
+      const patches = vi.spyOn(studioState, "patchStudioDraft");
+      try {
+        await measureStudio(
+          "confirm",
+          async () => {
+            const before = currentExtractionContext().state.draft;
+            await act(async () =>
+              currentExtractionContext().confirmFinalDraft(),
+            );
+            const draft = currentExtractionContext().state.draft;
+            expect(draft.quoteRevision).toBe(before.quoteRevision + 1);
+            expect(draft.script.confirmed).toBe(true);
+            expect(live.persistCloudDraft.mock.lastCall?.[0]).toEqual(draft);
+            expect(live.publishScriptVersion.mock.lastCall).toEqual([
+              draft.projectId,
+              draft.script.text,
+            ]);
+          },
+          () => ({
+            patches: patches.mock.calls.length,
+            writes: live.persistCloudDraft.mock.calls.length,
+            publishes: live.publishScriptVersion.mock.calls.length,
+          }),
+        );
+      } finally {
+        patches.mockRestore();
+      }
+      fireEvent.click(screen.getByRole("button", { name: "工作台" }));
+      expect(currentExtractionContext().state.draft.script.confirmed).toBe(
+        true,
+      );
+    });
+
     it("确认终稿无项目来源时不发布脚本版本", async () => {
       live.loadStudioData.mockResolvedValue(emptyStudioData);
       live.loadCloudDraft.mockResolvedValue(undefined);
@@ -4695,7 +4763,7 @@ describe("视频生成（C2 独立创作）", () => {
     expect(screen.queryByRole("button", { name: "整理参考素材" })).toBeNull();
   });
 
-  it("云端草稿参考图解析失败时保留引用并可重试恢复", async () => {
+  it("工作台基准：云端草稿参考图解析失败时保留引用并可重试恢复", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
       t2v_enabled: true,
@@ -4715,38 +4783,72 @@ describe("视频生成（C2 独立创作）", () => {
       updatedAt: freshUpdatedAt(),
     });
     live.loadStudioData.mockResolvedValue(emptyStudioData);
-    live.loadDraftMaterials
-      .mockRejectedValueOnce(new Error("解析接口失败"))
-      .mockResolvedValueOnce({
-        assets: [
-          {
-            id: "image-restored",
-            name: "恢复参考图.jpg",
-            kind: "image",
-            group: "参考素材",
-            source: "云端草稿",
-            saved: true,
-          },
-        ],
-        unavailableIds: [],
-      });
+    live.loadDraftMaterials.mockRejectedValueOnce(new Error("解析接口失败"));
+    let renders = 0;
     render(
-      <StudioWorkspace
-        currentUser={reviewUser}
-        initialState={createState("reference")}
-      />,
+      <Profiler
+        id="恢复参考图"
+        onRender={() => {
+          renders++;
+        }}
+      >
+        <StudioWorkspace
+          currentUser={reviewUser}
+          initialState={createState("reference")}
+        />
+      </Profiler>,
     );
     await acceptRestorePrompt();
-
     expect(
       await screen.findByText("草稿参考图读取失败，请重试。"),
     ).toBeInTheDocument();
+    const retry = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "重试读取草稿参考图" }),
+      );
+    await measureStudio(
+      "reference-retry",
+      async () => {
+        live.loadDraftMaterials.mockRejectedValueOnce(
+          new Error("解析接口失败"),
+        );
+        retry();
+        expect(currentExtractionContext().referenceAssetsPending).toBe(true);
+        expect(currentExtractionContext().referenceAssetsError).toBe(false);
+        await act(async () => {});
+        expect(currentExtractionContext().referenceAssetsPending).toBe(false);
+        expect(currentExtractionContext().referenceAssetsError).toBe(true);
+        expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+          "image-restored",
+        ]);
+        expect(screen.getByRole("button", { name: "生成视频" })).toBeDisabled();
+      },
+      () => ({
+        renders,
+        reads: live.loadDraftMaterials.mock.calls.length,
+        writes: live.persistCloudDraft.mock.calls.length,
+      }),
+    );
+    const reads = live.loadDraftMaterials.mock.calls.length;
+    live.loadDraftMaterials.mockResolvedValueOnce({
+      assets: [
+        {
+          id: "image-restored",
+          name: "恢复参考图.jpg",
+          kind: "image",
+          group: "参考素材",
+          source: "云端草稿",
+          saved: true,
+        },
+      ],
+      unavailableIds: [],
+    });
     expect(screen.queryByRole("button", { name: "整理参考素材" })).toBeNull();
     expect(live.persistCloudDraft).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "重试读取草稿参考图" }));
+    retry();
 
     expect(await screen.findByText("恢复参考图.jpg")).toBeInTheDocument();
-    expect(live.loadDraftMaterials).toHaveBeenCalledTimes(2);
+    expect(live.loadDraftMaterials).toHaveBeenCalledTimes(reads + 1);
     expect(screen.queryByRole("button", { name: "整理参考素材" })).toBeNull();
     expect(live.persistCloudDraft).not.toHaveBeenCalled();
   });
