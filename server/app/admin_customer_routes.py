@@ -76,12 +76,11 @@ from app.admin_auth_routes import (
 from app.admin_customer_metrics import (
     ATTENTION_SQL,
     CUSTOMER_LIST_FACTS_CTE,
-    CUSTOMER_PAGE_JOINS,
-    PAGE_CUSTOMER_IDS,
     SINGLE_CUSTOMER_FACTS_CTE,
     CustomerAttention,
     append_annotation_filters,
     customer_list_joins,
+    customer_page_joins,
     export_metric_joins,
     utc_text_timestamp,
 )
@@ -1573,18 +1572,24 @@ def list_customers(
     low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
     page_filter = f"WHERE {attention}" if attention in ATTENTION_SQL else ""
     flags = ", ".join(f"({sql}) AS {key}" for key, sql in ATTENTION_SQL.items())
-    order_sql = _customer_order(sort, direction)
     scope = (user_id.strip(),) if user_id.strip() else ()
+    # 精确 ID 最多匹配一个账号，无需为排序再汇总充值和消耗。
+    position = (
+        "1::bigint" if scope else f"row_number() OVER (ORDER BY {_customer_order(sort, direction)})"
+    )
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             rows = conn.execute(
                 (SINGLE_CUSTOMER_FACTS_CTE if scope else CUSTOMER_LIST_FACTS_CTE)
                 + f"""
                 , scoped AS (
-                    SELECT u.id, aca.activated_at, ac.id AS code_id, activity.last_at,
-                           {flags}, row_number() OVER (ORDER BY {order_sql}) AS position
+                    SELECT u.id, u.username, u.display_name, u.max_devices, u.is_active,
+                           aca.activated_at, ac.id AS code_id, ac.masked_code,
+                           ac.status AS activation_status, {_CUSTOMER_STATUS_SQL} AS status,
+                           w.available_credits, w.reserved_credits, activity.last_at,
+                           {flags}, {position} AS position
                     {CUSTOMER_ACCOUNT_FROM}
-                    {customer_list_joins(sort)}
+                    {customer_list_joins("" if scope else sort)}
                     WHERE {" AND ".join(clauses)}
                 ), summary AS (
                     SELECT count(*), count(*) FILTER (WHERE low_balance),
@@ -1593,39 +1598,29 @@ def list_customers(
                 ), page AS (
                     SELECT * FROM scoped {page_filter} ORDER BY position {PAGE_CLAUSE}
                 ), details AS (
-                    SELECT u.id, u.username, u.display_name, page.activated_at,
-                           COALESCE(ac.id, ''), COALESCE(ac.masked_code, '账号注册'),
-                           {_CUSTOMER_STATUS_SQL},
-                           COALESCE(w.available_credits, 0), COALESCE(w.reserved_credits, 0),
-                           COALESCE(devices.slots_used, 0), u.max_devices,
+                    SELECT u.id, u.username, u.display_name, u.activated_at,
+                           COALESCE(u.code_id, ''), COALESCE(u.masked_code, '账号注册'), u.status,
+                           COALESCE(u.available_credits, 0), COALESCE(u.reserved_credits, 0),
+                           (SELECT count(*) FROM customer_devices
+                            WHERE user_id=u.id AND status='BOUND'), u.max_devices,
                            COALESCE(recent.total,0), COALESCE(recent.succeeded,0),
                            COALESCE(recent.failed,0), COALESCE(recent.in_progress,0),
                            COALESCE(recent.attention,0), COALESCE(spend.credits_spent, 0),
                            COALESCE(annotation.tags_json, '[]'::jsonb),
                            COALESCE(annotation.note, ''),
                            COALESCE(annotation.owner_user_id, ''), COALESCE(owner.username, ''),
-                           COALESCE(recharge.total_fen, 0), page.last_at,
-                           COALESCE(spend.month_credits, 0), benefit.discount_rate,
-                           u.is_active, ac.status,
+                           COALESCE(recharge.total_fen, 0), u.last_at,
+                           COALESCE(spend.month_credits, 0),
+                           (SELECT min(discount_rate) FROM customer_discounts
+                            WHERE user_id=u.id AND is_active),
+                           u.is_active, u.activation_status,
                            COALESCE(recent.total_30d,0), COALESCE(recent.succeeded_30d,0),
                            COALESCE(recent.failed_30d,0), COALESCE(recent.failed_7d,0),
-                           page.low_balance, page.recent_failure, page.inactive, page.position
-                    FROM page JOIN users u ON u.id = page.id
-                    LEFT JOIN activation_codes ac ON ac.id = page.code_id
-                    LEFT JOIN wallets w ON w.user_id = u.id
+                           u.low_balance, u.recent_failure, u.inactive, u.position
+                    FROM page u
                     LEFT JOIN customer_annotations annotation ON annotation.user_id = u.id
                     LEFT JOIN users owner ON owner.id = annotation.owner_user_id
-                    {CUSTOMER_PAGE_JOINS}
-                    LEFT JOIN (
-                        SELECT user_id, COUNT(*) AS slots_used FROM customer_devices
-                        WHERE status = 'BOUND' AND user_id = {PAGE_CUSTOMER_IDS}
-                        GROUP BY user_id
-                    ) devices ON devices.user_id = u.id
-                    LEFT JOIN (
-                        SELECT user_id, MIN(discount_rate) AS discount_rate FROM customer_discounts
-                        WHERE is_active AND user_id = {PAGE_CUSTOMER_IDS}
-                        GROUP BY user_id
-                    ) benefit ON benefit.user_id = u.id
+                    {customer_page_joins(single=bool(scope))}
                 )
                 SELECT details.*, summary.* FROM summary
                 LEFT JOIN details ON true ORDER BY details.position

@@ -80,13 +80,9 @@ CUSTOMER_FACTS_CTE = _customer_facts_cte(single=False)
 CUSTOMER_LIST_FACTS_CTE = _customer_facts_cte(single=False, paged=True)
 SINGLE_CUSTOMER_FACTS_CTE = _customer_facts_cte(single=True)
 
-# 用数组作为查询参数让 PG 可以把归属条件下推到 UNION ALL 各分支。
-PAGE_CUSTOMER_IDS = "ANY(ARRAY(SELECT id FROM page))"
-
 
 # 累计仅统计视频与口播，近期指标包含所有任务，并把待处理计入失败。
-def _task_join(*, paged: bool = False) -> str:
-    scope = f"WHERE user_id = {PAGE_CUSTOMER_IDS}" if paged else ""
+def _task_join(scope: str = "") -> str:
     return f"""
  LEFT JOIN (
    SELECT user_id,
@@ -107,11 +103,11 @@ def _task_join(*, paged: bool = False) -> str:
 """
 
 
+# 全量卡片只需判断客户是否有失败。闭区间让旧文本时间只解析一次。
 _FAILURE_JOIN = """
  LEFT JOIN (
-   SELECT user_id, count(*) AS failed_7d FROM customer_task_facts
-   WHERE failed AND created_at BETWEEN now()-interval '7 days' AND now()
-   GROUP BY user_id
+   SELECT DISTINCT user_id FROM customer_task_facts
+   WHERE failed AND created_at <@ tstzrange(now()-interval '7 days', now(), '[]')
  ) recent ON recent.user_id=u.id
 """
 _ACTIVITY_JOIN = """
@@ -122,8 +118,7 @@ _ACTIVITY_JOIN = """
 """
 
 
-def _recharge_join(*, paged: bool = False) -> str:
-    scope = f"AND ro.user_id = {PAGE_CUSTOMER_IDS}" if paged else ""
+def _recharge_join(scope: str = "") -> str:
     return f"""
  LEFT JOIN (
    SELECT ro.user_id, SUM(ro.amount_fen) AS total_fen,
@@ -135,8 +130,7 @@ def _recharge_join(*, paged: bool = False) -> str:
 
 
 # 消耗只认结算，月首按上海时间；与活动按原始时区取时的口径不同。
-def _spend_join(*, paged: bool = False) -> str:
-    scope = f"AND user_id = {PAGE_CUSTOMER_IDS}" if paged else ""
+def _spend_join(scope: str = "") -> str:
     return f"""
     LEFT JOIN (
         SELECT user_id, SUM(-reserved_delta) AS credits_spent,
@@ -151,7 +145,13 @@ def _spend_join(*, paged: bool = False) -> str:
 
 
 CUSTOMER_METRICS_JOINS = _task_join() + _ACTIVITY_JOIN + _recharge_join()
-CUSTOMER_PAGE_JOINS = _task_join(paged=True) + _recharge_join(paged=True) + _spend_join(paged=True)
+
+
+def customer_page_joins(*, single: bool) -> str:
+    # 单客户的任务事实已限定归属。多客户用数组将页内条件下推至各任务表。
+    ids = "(SELECT id FROM page)" if single else "ANY(ARRAY(SELECT id FROM page))"
+    tasks = _task_join() if single else _task_join(f"WHERE user_id = {ids}")
+    return tasks + _recharge_join(f"AND ro.user_id = {ids}") + _spend_join(f"AND user_id = {ids}")
 
 
 def _sort_joins(sort: str) -> str:
@@ -177,7 +177,7 @@ def export_metric_joins(sort: str, attention: CustomerAttention) -> str:
 # 清单、全量卡片与导出共用同一组关注条件。只有余额条件需要传阈值。
 ATTENTION_SQL = {
     "low_balance": "COALESCE(w.available_credits,0)<%s",
-    "recent_failure": "COALESCE(recent.failed_7d,0)>0",
+    "recent_failure": "recent.user_id IS NOT NULL",
     "inactive": (
         f"COALESCE(activity.last_at, {utc_text_timestamp('u.created_at')}) "
         "< now()-interval '30 days'"
