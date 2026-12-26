@@ -984,7 +984,7 @@ function replicaTaskStatus(status: string): StudioTask["status"] {
 
 function replicaTask(
   pipeline: ReplicaPipelineListItem,
-  batch?: GenerationBatchListItem,
+  batch?: GenerationBatchListItem | GenerationBatch,
 ): StudioTask {
   const batchTask = batch ? studioTask(batch) : undefined;
   const reviewLabel = replicaSubmissionReviewLabel(pipeline);
@@ -1034,13 +1034,20 @@ function replicaTaskFromStatus(
   batch?: GenerationBatch,
 ): StudioTask {
   const stageSourceAssetId = pipeline.stageDetail?.sourceAssetId;
-  const pipelineTask = replicaTask({
-    ...pipeline,
-    title: pipeline.title || pipeline.sourceTitle || "复刻视频",
-    sourceTitle: pipeline.sourceTitle || "",
-    updatedAt: pipeline.updatedAt || pipeline.createdAt,
-    progress: pipeline.progress || { step: 0, total: 5, label: "读取任务状态" },
-  });
+  const pipelineTask = replicaTask(
+    {
+      ...pipeline,
+      title: pipeline.title || pipeline.sourceTitle || "复刻视频",
+      sourceTitle: pipeline.sourceTitle || "",
+      updatedAt: pipeline.updatedAt || pipeline.createdAt,
+      progress: pipeline.progress || {
+        step: 0,
+        total: 5,
+        label: "读取任务状态",
+      },
+    },
+    batch,
+  );
   pipelineTask.sourceAssetId =
     typeof stageSourceAssetId === "string" && stageSourceAssetId
       ? stageSourceAssetId
@@ -1049,16 +1056,7 @@ function replicaTaskFromStatus(
         : undefined;
   pipelineTask.feeSummary = pipeline.feeSummary;
   pipelineTask.sourceFrameAssetId = pipeline.sourceFrameAssetId;
-  if (!batch) return pipelineTask;
-  const batchTask = studioTask(batch);
-  return {
-    ...batchTask,
-    ...pipelineTask,
-    quantity: pipeline.quantity ?? batch.quantity,
-    deliverableCount: pipeline.deliverableCount ?? batchTask.deliverableCount,
-    credits: batchTask.credits,
-    resultId: batchTask.resultId,
-  };
+  return pipelineTask;
 }
 
 function mergeReplicaTasks(
@@ -1149,15 +1147,15 @@ async function loadTasks(_currentUser: CurrentUser) {
   // The authenticated server scope includes delegated project tasks; filtering
   // by creator here would silently hide work the current customer can access.
   const [batchResult, replicaResult] = await Promise.allSettled([
-    listGenerationBatches({ limit: 20 }),
-    listReplicaPipelines({ limit: 20 }),
+    readGenerationPage(),
+    readReplicaPage(),
   ]);
   if (batchResult.status === "rejected" && replicaResult.status === "rejected")
     throw batchResult.reason;
   const page =
     batchResult.status === "fulfilled"
       ? batchResult.value
-      : { items: [], next_cursor: null, total: 0 };
+      : { items: [], nextCursor: null, total: 0 };
   const replicaPage =
     replicaResult.status === "fulfilled"
       ? replicaResult.value
@@ -1177,10 +1175,11 @@ async function loadTasks(_currentUser: CurrentUser) {
         ? { ...task, syncUnavailable: true }
         : task,
     ),
-    nextCursor: page.next_cursor,
-    total: page.total ?? page.items.length,
-    replicaNextCursor: replicaPage.nextCursor,
-    replicaTotal: replicaPage.total,
+    generationTasks: { nextCursor: page.nextCursor, total: page.total },
+    replicaTasks: {
+      nextCursor: replicaPage.nextCursor,
+      total: replicaPage.total,
+    },
     replicaSyncUnavailable: replicaResult.status === "rejected",
     errors,
   };
@@ -1457,17 +1456,28 @@ function oralTask(row: OralTaskRecord): StudioTask {
   };
 }
 
-export async function loadMoreGenerationTasks(cursor: string) {
-  const page = await listGenerationBatches({ limit: 20, cursor });
+async function readGenerationPage(cursor?: string) {
+  const page = await listGenerationBatches(
+    cursor ? { limit: 20, cursor } : { limit: 20 },
+  );
   return {
-    items: page.items.map(studioTask),
+    items: page.items,
     nextCursor: page.next_cursor,
     total: page.total ?? page.items.length,
   };
 }
 
+function readReplicaPage(cursor?: string) {
+  return listReplicaPipelines(cursor ? { limit: 20, cursor } : { limit: 20 });
+}
+
+export async function loadMoreGenerationTasks(cursor: string) {
+  const page = await readGenerationPage(cursor);
+  return { ...page, items: page.items.map(studioTask) };
+}
+
 export async function loadMoreReplicaTasks(cursor: string) {
-  const page = await listReplicaPipelines({ limit: 20, cursor });
+  const page = await readReplicaPage(cursor);
   return {
     items: page.items.map((pipeline) => replicaTask(pipeline)),
     nextCursor: page.nextCursor,
@@ -1708,17 +1718,11 @@ export async function loadStudioData(
       scenes: {},
       generationTasks:
         tasksResult.status === "fulfilled"
-          ? {
-              nextCursor: tasksResult.value.nextCursor,
-              total: tasksResult.value.total,
-            }
+          ? tasksResult.value.generationTasks
           : { nextCursor: null, total: 0 },
       replicaTasks:
         tasksResult.status === "fulfilled"
-          ? {
-              nextCursor: tasksResult.value.replicaNextCursor,
-              total: tasksResult.value.replicaTotal,
-            }
+          ? tasksResult.value.replicaTasks
           : { nextCursor: null, total: 0 },
       oralTasks:
         oralResult.status === "fulfilled"

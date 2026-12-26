@@ -253,6 +253,26 @@ function mergePaginatedTasks(
   });
 }
 
+function withTaskResult(
+  current: StudioData,
+  taskId: string,
+  asset: StudioAsset,
+  prepend = false,
+): StudioData {
+  const assets = prepend
+    ? [asset, ...current.assets.filter((item) => item.id !== asset.id)]
+    : current.assets.some((item) => item.id === asset.id)
+      ? current.assets.map((item) => (item.id === asset.id ? asset : item))
+      : [...current.assets, asset];
+  return {
+    ...current,
+    assets,
+    tasks: current.tasks.map((item) =>
+      item.id === taskId ? { ...item, resultId: asset.id } : item,
+    ),
+  };
+}
+
 function WorkbenchWorks() {
   const { data, navigate, notify, review, updateData, user } = useStudio();
   const work = data.tasks
@@ -309,16 +329,7 @@ function WorkbenchWorks() {
         notify("请在任务详情保存成片后再发布。");
         return;
       }
-      updateData((current) => ({
-        ...current,
-        assets: [
-          asset,
-          ...current.assets.filter((item) => item.id !== asset.id),
-        ],
-        tasks: current.tasks.map((item) =>
-          item.id === task.id ? { ...item, resultId: asset.id } : item,
-        ),
-      }));
+      updateData((current) => withTaskResult(current, task.id, asset, true));
       navigate("publishing", { selectedAssetId: asset.id });
     } catch (error) {
       if (request === publishRequest.current)
@@ -1209,115 +1220,80 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const [loadingHistory, setLoadingHistory] = useState<
     "generation" | "replica" | "oral" | null
   >(null);
-  const matchesStatus = (task: StudioTask) =>
-    worksOnly
+  // 页签计数看全部任务，类型计数只受状态筛选影响。
+  const tasks: StudioTask[] = [];
+  const kindCounts = {
+    全部: 0,
+    视频复刻: 0,
+    视频生成: 0,
+    数字人口播: 0,
+    人物置换: 0,
+  };
+  let activeCount = 0;
+  let attentionCount = 0;
+  let generationCount = 0;
+  let replicaCount = 0;
+  for (const task of data.tasks) {
+    const state = task.status;
+    const active = state === "running" || state === "queued";
+    const attention = state === "failed" || state === "uncertain";
+    if (active) activeCount++;
+    if (attention) attentionCount++;
+    if (task.backendKind === "generation_batch") generationCount++;
+    if (task.backendKind === "replica_pipeline") replicaCount++;
+    const matches = worksOnly
       ? taskHasDeliverable(task)
       : status === "all" ||
-        (status === "active"
-          ? ["running", "queued"].includes(task.status)
-          : status === "attention"
-            ? ["failed", "uncertain"].includes(task.status)
-            : ["completed", "partial"].includes(task.status));
-  const tasks = data.tasks.filter(
-    (task) => matchesStatus(task) && (kind === "全部" || kind === task.type),
-  );
-  // 类型菜单计数与状态筛选联动：展示"当前状态下各类型还有几个"。
-  const kindItems = [
-    "全部",
-    "视频复刻",
-    "视频生成",
-    "数字人口播",
-    "人物置换",
-  ].map((label) => ({
-    id: label,
-    label: label === "全部" ? "全部类型" : label,
-    count: data.tasks.filter(
-      (task) =>
-        matchesStatus(task) && (label === "全部" || label === task.type),
-    ).length,
+        (status === "active" && active) ||
+        (status === "attention" && attention) ||
+        (status === "completed" &&
+          (state === "completed" || state === "partial"));
+    if (!matches) continue;
+    kindCounts.全部++;
+    kindCounts[task.type]++;
+    if (kind === "全部" || kind === task.type) tasks.push(task);
+  }
+  const kindItems = Object.entries(kindCounts).map(([id, count]) => ({
+    id,
+    label: id === "全部" ? "全部类型" : id,
+    count,
   }));
-  const activeCount = data.tasks.filter((task) =>
-    ["running", "queued"].includes(task.status),
-  ).length;
-  const attentionCount = data.tasks.filter((task) =>
-    ["failed", "uncertain"].includes(task.status),
-  ).length;
   const generationPage = data.pagination?.generationTasks;
   const replicaPage = data.pagination?.replicaTasks;
   const oralPage = data.pagination?.oralTasks;
-  const appendTasks = (
-    incoming: StudioTask[],
-    pagination: NonNullable<StudioData["pagination"]>,
-  ) => {
-    updateData((current) => {
-      return {
+  const loadHistory = async (source: "generation" | "replica" | "oral") => {
+    if (review || loadingHistory) return;
+    const labels = {
+      generation: "普通批次",
+      replica: "复刻任务",
+      oral: "口播任务",
+    };
+    setLoadingHistory(source);
+    try {
+      const cursor =
+        source === "replica"
+          ? replicaPage?.nextCursor
+          : generationPage?.nextCursor;
+      const load =
+        source === "replica" ? loadMoreReplicaTasks : loadMoreGenerationTasks;
+      const result =
+        source === "oral"
+          ? oralPage &&
+            oralPage.loaded < oralPage.total &&
+            (await loadMoreOralTasks(oralPage.loaded))
+          : cursor && (await load(cursor));
+      if (!result) return;
+      const { items, ...page } = result;
+      updateData((current) => ({
         ...current,
-        tasks: mergePaginatedTasks(current.tasks, incoming),
-        pagination: { ...current.pagination, ...pagination },
-      };
-    });
-  };
-  const loadReplicaHistory = async () => {
-    if (review || loadingHistory || !replicaPage?.nextCursor) return;
-    setLoadingHistory("replica");
-    try {
-      const result = await loadMoreReplicaTasks(replicaPage.nextCursor);
-      appendTasks(result.items, {
-        replicaTasks: {
-          nextCursor: result.nextCursor,
-          total: result.total,
-        },
-      });
+        tasks: mergePaginatedTasks(current.tasks, items),
+        pagination: { ...current.pagination, [`${source}Tasks`]: page },
+      }));
     } catch (cause) {
       notify(
         cause instanceof Error && cause.message.trim()
           ? cause.message
-          : "加载更多复刻任务失败，请重试。",
-      );
-    } finally {
-      setLoadingHistory(null);
-    }
-  };
-  const loadGenerationHistory = async () => {
-    if (review || loadingHistory || !generationPage?.nextCursor) return;
-    setLoadingHistory("generation");
-    try {
-      const result = await loadMoreGenerationTasks(generationPage.nextCursor);
-      appendTasks(result.items, {
-        generationTasks: {
-          nextCursor: result.nextCursor,
-          total: result.total,
-        },
-      });
-    } catch (cause) {
-      notify(
-        cause instanceof Error && cause.message.trim()
-          ? cause.message
-          : "加载更多普通批次失败，请重试。",
-      );
-    } finally {
-      setLoadingHistory(null);
-    }
-  };
-  const loadOralHistory = async () => {
-    if (
-      review ||
-      loadingHistory ||
-      !oralPage ||
-      oralPage.loaded >= oralPage.total
-    )
-      return;
-    setLoadingHistory("oral");
-    try {
-      const result = await loadMoreOralTasks(oralPage.loaded);
-      appendTasks(result.items, {
-        oralTasks: { loaded: result.loaded, total: result.total },
-      });
-    } catch (cause) {
-      notify(
-        cause instanceof Error && cause.message.trim()
-          ? cause.message
-          : "加载更多口播任务失败，请重试。",
+          : `加载更多${labels[source]}失败，请重试。`,
       );
     } finally {
       setLoadingHistory(null);
@@ -1612,34 +1588,24 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
       {!review && (generationPage || replicaPage || oralPage) ? (
         <fieldset className="studio-page-actions" aria-label="任务历史分页">
           <span>
-            普通批次已加载{" "}
-            {
-              data.tasks.filter(
-                (task) => task.backendKind === "generation_batch",
-              ).length
-            }
+            普通批次已加载 {generationCount}
             {generationPage ? ` / ${generationPage.total}` : ""}
           </span>
           <Button
             disabled={loadingHistory !== null || !generationPage?.nextCursor}
-            onClick={() => void loadGenerationHistory()}
+            onClick={() => void loadHistory("generation")}
           >
             {loadingHistory === "generation"
               ? "加载普通批次中…"
               : "加载更多普通批次"}
           </Button>
           <span>
-            复刻任务已加载{" "}
-            {
-              data.tasks.filter(
-                (task) => task.backendKind === "replica_pipeline",
-              ).length
-            }
+            复刻任务已加载 {replicaCount}
             {replicaPage ? ` / ${replicaPage.total}` : ""}
           </span>
           <Button
             disabled={loadingHistory !== null || !replicaPage?.nextCursor}
-            onClick={() => void loadReplicaHistory()}
+            onClick={() => void loadHistory("replica")}
           >
             {loadingHistory === "replica"
               ? "加载复刻任务中…"
@@ -1655,7 +1621,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
               !oralPage ||
               oralPage.loaded >= oralPage.total
             }
-            onClick={() => void loadOralHistory()}
+            onClick={() => void loadHistory("oral")}
           >
             {loadingHistory === "oral" ? "加载口播任务中…" : "加载更多口播任务"}
           </Button>
@@ -1982,15 +1948,7 @@ export function TaskDetailPage() {
         setPreviewLoad({ key: requestedContext, status: "idle" });
         return;
       }
-      updateData((current) => ({
-        ...current,
-        assets: current.assets.some((item) => item.id === asset.id)
-          ? current.assets.map((item) => (item.id === asset.id ? asset : item))
-          : [...current.assets, asset],
-        tasks: current.tasks.map((item) =>
-          item.id === requestedTask.id ? { ...item, resultId: asset.id } : item,
-        ),
-      }));
+      updateData((current) => withTaskResult(current, requestedTask.id, asset));
       setPreviewLoad({ key: requestedContext, status: "ready", asset });
     } catch (cause) {
       if (
@@ -2172,16 +2130,7 @@ export function TaskDetailPage() {
         delivery: undefined,
         saved: true,
       };
-      updateData((current) => ({
-        ...current,
-        assets: [
-          asset,
-          ...current.assets.filter((item) => item.id !== asset.id),
-        ],
-        tasks: current.tasks.map((item) =>
-          item.id === task.id ? { ...item, resultId: id } : item,
-        ),
-      }));
+      updateData((current) => withTaskResult(current, task.id, asset, true));
       setPreviewLoad({
         key: context,
         status: preview ? "ready" : "error",
