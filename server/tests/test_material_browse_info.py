@@ -485,6 +485,54 @@ def test_sort_with_pagination_is_consistent(pg, client) -> None:
 # ===========================================================================
 
 
+def test_material_empty_page_and_resolve_keep_scope(pg, client) -> None:
+    _seed_upload(pg, "ux03-own", EMP1)
+    _seed_upload(pg, "ux03-other", EMP2)
+    page = _list_page(client, page=2, page_size=1, source="upload", q="ux03")
+    assert page["items"] == [] and page["total"] == 1
+    response = client.post(
+        f"{MATERIALS_PATH}/resolve",
+        json={
+            "material_ids": [
+                "asset:ux03-other",
+                "asset:ux03-own",
+                "asset:ux03-own",
+                "asset:missing",
+            ]
+        },
+    )
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["items"]] == ["asset:ux03-own"]
+    assert response.json()["unavailable_ids"] == ["asset:ux03-other", "asset:missing"]
+
+
+def test_material_resolve_mixed_task_and_asset_ids(pg, client) -> None:
+    _seed_direct_generation(
+        pg, task_id="ux03-live", batch_id="ux03-b1", project_id="ux03-p", owner=EMP1
+    )
+    _seed_direct_generation(
+        pg, task_id="ux03-stored", batch_id="ux03-b2", project_id="ux03-p", owner=EMP1
+    )
+    # 两种来源可以同号，但不能互相替代。
+    _seed_project_asset(pg, "ux03-live", project_id="ux03-p", owner=EMP1)
+    pg.execute(
+        "UPDATE generation_tasks SET result_asset_id='ux03-live', archive_status='NONE' "
+        "WHERE id='ux03-stored'"
+    )
+    response = client.post(
+        f"{MATERIALS_PATH}/resolve",
+        json={
+            "material_ids": ["generation:ux03-live", "asset:ux03-live", "generation:ux03-stored"]
+        },
+    )
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["items"]] == [
+        "generation:ux03-live",
+        "asset:ux03-live",
+    ]
+    assert response.json()["unavailable_ids"] == ["generation:ux03-stored"]
+
+
 def test_filter_by_project_id(pg, client) -> None:
     _seed_project_asset(pg, "ux03-in", project_id="ux03-proj-in", owner=EMP1)
     _seed_project_asset(pg, "ux03-out", project_id="ux03-proj-out", owner=EMP1)

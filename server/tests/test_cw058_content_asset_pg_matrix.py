@@ -587,6 +587,13 @@ def test_prelaunch_search_is_scoped_paginated_and_literal(bus: BusinessConnectio
     assert len(first.items) == 2 and len(second.items) == 1
     assert len({item.id for item in first.items + second.items}) == 3
     assert all(item.id.startswith("employee_1-") for item in first.items + second.items)
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
+    beyond = search_studio(
+        bus, actor=actor("employee_1", "employee"), query="%", kind="script", page=3, page_size=2
+    )
+    assert len(statements) == 1
+    assert beyond.total == 3 and beyond.items == []
     assert (
         search_studio(
             bus,
@@ -1328,9 +1335,12 @@ def test_studio_task_stats_scope_and_hidden_batch_on_real_pg(
     ::timestamptz 聚合在真实 PG 上执行）。"""
     _seed_stats_scene(pg)
 
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
     admin_stats = studio_task_stats(
         bus, actor=actor("admin_1", "admin"), now=datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
     )
+    assert len(statements) == 1
     assert admin_stats == StudioStatsResponse(
         today_completed=4, running=1, queued=1, needs_attention=3, total_completed=5
     )
@@ -3729,6 +3739,8 @@ def test_materials_pagination_hide_rename_and_audit_on_pg(
             (f"asset-mat-{index}", f"local://materials/{index}.mp3", f"sha-{index}"),
         )
 
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
     page_one = list_materials(
         bus,
         actor=actor("employee_1", "employee"),
@@ -3738,6 +3750,7 @@ def test_materials_pagination_hide_rename_and_audit_on_pg(
         page=1,
         page_size=2,
     )
+    assert len(statements) == 1
     assert page_one.total == 4
     assert page_one.page == 1
     page_two = list_materials(
@@ -4756,11 +4769,14 @@ def test_viral_list_reads_only_and_weekly_worker_prepares_cloud_media_on_pg(
     # A configured collection cannot occupy the generation worker pool.
     advanced: list[str] = []
     monkeypatch.setattr("app.generation_worker.claim_oral_work", lambda *args, **kwargs: None)
-    # mock 需与真实 lease 同形：worker 把 lease 的 attempt 带进调用归属
-    # 上下文（P0-9），真实行由 load_worker_task 构造、始终含 attempt。
+    # 真实租约同时按操作人和尝试轮次定位调用。
     monkeypatch.setattr(
         "app.generation_worker.acquire_generation_work",
-        lambda *args, **kwargs: {"id": "queued-generation", "attempt": 1},
+        lambda *args, **kwargs: {
+            "id": "queued-generation",
+            "attempt": 1,
+            "created_by_user_id": "employee_1",
+        },
     )
     monkeypatch.setattr(
         "app.generation_worker._run_pg_generation_step",
