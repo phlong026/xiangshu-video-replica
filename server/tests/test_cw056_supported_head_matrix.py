@@ -132,7 +132,7 @@ REPO_ROOT = SERVER_DIR.parent
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
 # 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
 # 十类来源各自处理新增、更正和清空，共用活动窗口表与带归属的活动视图。
-HEAD_REVISION = "20261225T1600_task_trace_insert"
+HEAD_REVISION = "20261226T0900_admin_insert_cost"
 
 
 @pytest.mark.pg
@@ -786,7 +786,8 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 2026-12-24: Recomputed on PostgreSQL 16 after replica_pipeline_diagnostic_refs——
 # replica_pipeline_tasks 增任务诊断短编号触发器（triggers 63→64）。
 # PG16 重算，任务诊断编号函数调整，表结构和触发器数量不变。
-HEAD_SCHEMA_DIGEST = "d6153a128589c33c594d678dc7d905fec2d9812a51b49befc9fbf7bb62edb7e1"
+# 批量活动、充值过滤及视频诊断触发器在 PG16 升降级后复核，结构计数不变。
+HEAD_SCHEMA_DIGEST = "b6d10453e49b20a55f2833959f0973f6f4b00a0ce6b7be0a0ceb487c938f89fd"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
