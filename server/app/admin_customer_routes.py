@@ -75,11 +75,13 @@ from app.admin_auth_routes import (
 )
 from app.admin_customer_metrics import (
     ATTENTION_SQL,
-    CUSTOMER_FACTS_CTE,
-    CUSTOMER_LIST_JOINS,
+    CUSTOMER_LIST_FACTS_CTE,
+    CUSTOMER_PAGE_JOINS,
+    PAGE_CUSTOMER_IDS,
     SINGLE_CUSTOMER_FACTS_CTE,
     CustomerAttention,
     append_annotation_filters,
+    customer_list_joins,
     export_metric_joins,
     utc_text_timestamp,
 )
@@ -1621,55 +1623,57 @@ def list_customers(
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             rows = conn.execute(
-                (SINGLE_CUSTOMER_FACTS_CTE if scope else CUSTOMER_FACTS_CTE)
-                + ", scoped AS (SELECT u.id, u.username, u.display_name, aca.activated_at, "
-                "COALESCE(ac.id, ''), COALESCE(ac.masked_code, '账号注册'), "
-                f"{_CUSTOMER_STATUS_SQL}, "
-                "COALESCE(w.available_credits, 0), COALESCE(w.reserved_credits, 0), "
-                "COALESCE(devices.slots_used, 0), "
-                "u.max_devices, "
-                "COALESCE(recent.total,0), COALESCE(recent.succeeded,0), "
-                "COALESCE(recent.failed,0), "
-                "COALESCE(recent.in_progress,0), COALESCE(recent.attention,0), "
-                "COALESCE(spend.credits_spent, 0), "
-                "COALESCE(annotation.tags_json, '[]'::jsonb), "
-                "COALESCE(annotation.note, ''), "
-                "COALESCE(annotation.owner_user_id, ''), "
-                "COALESCE(owner.username, ''), "
-                # 经营字段（方案 P1 客户管理）：累计充值 / 最近活跃 / 当前权益。
-                "COALESCE(recharge.total_fen, 0), "
-                "activity.last_at, "
-                "COALESCE(spend.month_credits, 0), "
-                "benefit.discount_rate, u.is_active, ac.status, "
-                "COALESCE(recent.total_30d,0), COALESCE(recent.succeeded_30d,0), "
-                "COALESCE(recent.failed_30d,0), COALESCE(recent.failed_7d,0), "
-                f"{flags}, row_number() OVER (ORDER BY {order_sql}) AS position "
-                + CUSTOMER_ACCOUNT_FROM
-                + "LEFT JOIN (SELECT user_id, COUNT(*) AS slots_used FROM customer_devices "
-                "  WHERE status = 'BOUND' GROUP BY user_id) devices "
-                "  ON devices.user_id = u.id "
-                # 客户标注（方案 P2-3）：标签/备注/负责人。空标注不落行，LEFT JOIN
-                # 天然给出零值；负责人是管理员账号，取用户名供列表直接展示。
-                "LEFT JOIN customer_annotations annotation "
-                "  ON annotation.user_id = u.id "
-                "LEFT JOIN users owner ON owner.id = annotation.owner_user_id "
-                + CUSTOMER_LIST_JOINS
-                # 当前权益：生效中的专项折扣；费率原值返回，折文案在 Python 侧
-                # 换算（0.85 → 8.5 折），SQL 里拼字符串会把进制搞混。
-                + "LEFT JOIN ("
-                "  SELECT d.user_id, MIN(d.discount_rate) AS discount_rate "
-                "  FROM customer_discounts d WHERE d.is_active GROUP BY d.user_id"
-                ") benefit ON benefit.user_id = u.id "
-                f"WHERE {' AND '.join(clauses)}"
+                (SINGLE_CUSTOMER_FACTS_CTE if scope else CUSTOMER_LIST_FACTS_CTE)
                 + f"""
+                , scoped AS (
+                    SELECT u.id, aca.activated_at, ac.id AS code_id, activity.last_at,
+                           {flags}, row_number() OVER (ORDER BY {order_sql}) AS position
+                    {CUSTOMER_ACCOUNT_FROM}
+                    {customer_list_joins(sort)}
+                    WHERE {" AND ".join(clauses)}
                 ), summary AS (
                     SELECT count(*), count(*) FILTER (WHERE low_balance),
                            count(*) FILTER (WHERE recent_failure), count(*) FILTER (WHERE inactive)
                     FROM scoped
-                )
-                SELECT page.*, summary.* FROM summary LEFT JOIN (
+                ), page AS (
                     SELECT * FROM scoped {page_filter} ORDER BY position {PAGE_CLAUSE}
-                ) page ON true ORDER BY page.position
+                ), details AS (
+                    SELECT u.id, u.username, u.display_name, page.activated_at,
+                           COALESCE(ac.id, ''), COALESCE(ac.masked_code, '账号注册'),
+                           {_CUSTOMER_STATUS_SQL},
+                           COALESCE(w.available_credits, 0), COALESCE(w.reserved_credits, 0),
+                           COALESCE(devices.slots_used, 0), u.max_devices,
+                           COALESCE(recent.total,0), COALESCE(recent.succeeded,0),
+                           COALESCE(recent.failed,0), COALESCE(recent.in_progress,0),
+                           COALESCE(recent.attention,0), COALESCE(spend.credits_spent, 0),
+                           COALESCE(annotation.tags_json, '[]'::jsonb),
+                           COALESCE(annotation.note, ''),
+                           COALESCE(annotation.owner_user_id, ''), COALESCE(owner.username, ''),
+                           COALESCE(recharge.total_fen, 0), page.last_at,
+                           COALESCE(spend.month_credits, 0), benefit.discount_rate,
+                           u.is_active, ac.status,
+                           COALESCE(recent.total_30d,0), COALESCE(recent.succeeded_30d,0),
+                           COALESCE(recent.failed_30d,0), COALESCE(recent.failed_7d,0),
+                           page.low_balance, page.recent_failure, page.inactive, page.position
+                    FROM page JOIN users u ON u.id = page.id
+                    LEFT JOIN activation_codes ac ON ac.id = page.code_id
+                    LEFT JOIN wallets w ON w.user_id = u.id
+                    LEFT JOIN customer_annotations annotation ON annotation.user_id = u.id
+                    LEFT JOIN users owner ON owner.id = annotation.owner_user_id
+                    {CUSTOMER_PAGE_JOINS}
+                    LEFT JOIN (
+                        SELECT user_id, COUNT(*) AS slots_used FROM customer_devices
+                        WHERE status = 'BOUND' AND user_id = {PAGE_CUSTOMER_IDS}
+                        GROUP BY user_id
+                    ) devices ON devices.user_id = u.id
+                    LEFT JOIN (
+                        SELECT user_id, MIN(discount_rate) AS discount_rate FROM customer_discounts
+                        WHERE is_active AND user_id = {PAGE_CUSTOMER_IDS}
+                        GROUP BY user_id
+                    ) benefit ON benefit.user_id = u.id
+                )
+                SELECT details.*, summary.* FROM summary
+                LEFT JOIN details ON true ORDER BY details.position
                 """,
                 (*scope, low_balance_threshold, *params, bounded_limit, bounded_offset),
             ).fetchall()
@@ -1895,7 +1899,7 @@ def export_customers_csv(
             where = f"WHERE {' AND '.join(clauses)}"
             order_sql = _customer_order(sort, direction)
             rows = conn.execute(
-                CUSTOMER_FACTS_CTE + "SELECT u.username, u.display_name, "
+                CUSTOMER_LIST_FACTS_CTE + "SELECT u.username, u.display_name, "
                 "COALESCE(ac.masked_code, '账号注册'), aca.activated_at, "
                 f"{_CUSTOMER_STATUS_SQL} "
                 + CUSTOMER_ACCOUNT_FROM
