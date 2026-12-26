@@ -1854,7 +1854,7 @@ def test_generation_record_billing_is_scoped_by_owner_and_service(pg_env: str) -
         rows = {row.record_type: row for row in page.items}
         assert rows["ANALYSIS"].charged_credits == 4
         assert rows["ANALYSIS"].provider_cost == 0.45
-        assert rows["FIRST_FRAME_IMAGE"].charged_credits == 5
+        assert rows["FIRST_FRAME_IMAGE"].charged_credits == 2
         assert rows["FIRST_FRAME_IMAGE"].provider_cost is None
         raw.rollback()
 
@@ -1918,13 +1918,13 @@ def test_diagnosis_hydrates_only_selected_record(
             "SELECT created_by_user_id FROM analysis_tasks WHERE id=%s", (task,)
         ).fetchone()[0]
         hydrated = []
-        billing = control_routes._image_billing
+        billing = control_routes._task_billing
 
-        def track_billing(conn, rows, **kwargs):
-            hydrated.extend(row["id"] for row in rows)
-            return billing(conn, rows, **kwargs)
+        def track_billing(conn, keys):
+            hydrated.extend(task_id for task_id, _, _ in keys)
+            return billing(conn, keys)
 
-        monkeypatch.setattr(control_routes, "_image_billing", track_billing)
+        monkeypatch.setattr(control_routes, "_task_billing", track_billing)
         conn = BusinessConnection.postgres(raw)
         for filters in ({"diagnostics": True}, {"failure_category": "UNCLASSIFIED"}):
             hydrated.clear()

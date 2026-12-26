@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 from collections.abc import Iterator
@@ -423,20 +425,210 @@ def test_mixed_image_ledger_preserves_customer_service_and_unknown_cost(
         "FIRST_FRAME_IMAGE",
         "CHARACTER_SHEET_IMAGE",
     }
+    expected = {"FIRST_FRAME_IMAGE": (2, 0.3), "CHARACTER_SHEET_IMAGE": (3, None)}
     for row in page["items"]:
-        assert row["charged_credits"] == 5
-        assert row["provider_cost"] is None
+        assert (row["charged_credits"], row["provider_cost"]) == expected[row["record_type"]]
         assert not row["has_preview"]
+    for offset in range(2):
+        item = api_auditor.get(path, params={**filters, "limit": 1, "offset": offset}).json()[
+            "items"
+        ][0]
+        assert (item["charged_credits"], item["provider_cost"]) == expected[item["record_type"]]
     assert api_auditor.get(path + "/summary", params=filters).json()["total"] == 2
     response = api_auditor.get(path + ".csv", params=filters)
     assert response.status_code == 200
     assert response.headers["X-Export-Total"] == "2"
+    exported = csv.DictReader(io.StringIO(response.content.decode("utf-8-sig")))
+    assert {row["record_type"]: (row["charged_credits"], row["cost"]) for row in exported} == {
+        "FIRST_FRAME_IMAGE": ("2", "0.3"),
+        "CHARACTER_SHEET_IMAGE": ("3", ""),
+    }
     with psycopg.connect(seeded) as conn:
         audit = conn.execute(
             "SELECT metadata_json FROM audit_logs WHERE action='control.export'"
         ).fetchone()
         assert audit is not None
         assert json.loads(audit[0])["filters"] == filters
+
+
+def test_refund_scoped_to_actor_service_and_latest_round(api: TestClient, seeded: str) -> None:
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, finish_operation
+
+    _insert_first_frame_task(seeded, "shared", version_id="image-version")
+    _insert_character_sheet_task(seeded, "shared", asset_id="sheet")
+    _insert_video_task(seeded, "shared", status="FAILED", result_asset_id=None)
+    with psycopg.connect(seeded) as raw:
+        raw.execute("UPDATE first_frame_tasks SET status='FAILED'")
+        raw.execute("UPDATE character_sheet_tasks SET status='FAILED'")
+        raw.execute(
+            "INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('u-1',100,0)"
+        )
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES ('first_frame',true,2,20),('character',true,3,30)"
+        )
+        conn = BusinessConnection.postgres(raw)
+        for service, round_no in [("first_frame", 1), ("first_frame", 2), ("character", 1)]:
+            operation = accept_operation(
+                conn,
+                user_id="u-1",
+                service=service,
+                source_id="shared",
+                units=1,
+                billing_round=round_no,
+            )
+            if round_no == 1:
+                finish_operation(conn, operation_id=operation, units=0, succeeded=False)
+
+    path = "/api/control/generation-records"
+    expected = {"FIRST_FRAME_IMAGE": False, "CHARACTER_SHEET_IMAGE": True, "VIDEO": None}
+    for diagnostics in (False, True):
+        page = api.get(path, params={"task_ref": "shared", "diagnostics": diagnostics}).json()
+        assert {row["record_type"]: row["credits_refunded"] for row in page["items"]} == expected
+    with psycopg.connect(seeded) as raw:
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            98,
+            2,
+        )
+        assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone() == (5,)
+
+
+def test_cross_customer_refund_and_legacy_video_evidence(api: TestClient, seeded: str) -> None:
+    _insert_first_frame_task(seeded, "shared", version_id="image-version")
+    _insert_video_task(seeded, "shared", status="FAILED", result_asset_id=None)
+    with psycopg.connect(seeded) as raw:
+        raw.execute("UPDATE first_frame_tasks SET status='FAILED'")
+        raw.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES('u-2','u-2','B','user')"
+        )
+        raw.execute(
+            "INSERT INTO billing_operations(id,user_id,service,module,source_id,"
+            "pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,state,"
+            "completed_at) VALUES ('op','u-2','first_frame','replacement','shared','{}',"
+            "'image',1,3,0,'FAILED',now())"
+        )
+        raw.execute(
+            "INSERT INTO wallet_transactions(id,user_id,actor_user_id,type,available_delta,"
+            "reserved_delta,billing_round,idempotency_key,billing_operation_id,task_id) VALUES "
+            "('a','u-2','u-2','RESERVE',-3,3,1,'a','op',NULL),"
+            "('b','u-2','u-2','RELEASE',3,-3,1,'b','op',NULL),"
+            "('c','u-2','u-1','RESERVE',-2,2,1,'c',NULL,'shared'),"
+            "('d','u-2','u-1','SETTLE',0,-2,1,'d',NULL,'shared'),"
+            "('e','u-2',NULL,'RESERVE',-4,4,2,'e',NULL,'shared'),"
+            "('f','u-2',NULL,'RELEASE',4,-4,2,'f',NULL,'shared')"
+        )
+    page = api.get("/api/control/generation-records", params={"task_ref": "shared"}).json()
+    rows = {row["record_type"]: row for row in page["items"]}
+    assert rows["FIRST_FRAME_IMAGE"]["credits_refunded"] is None
+    assert rows["VIDEO"]["credits_refunded"] is False
+    assert rows["VIDEO"]["charged_credits"] == 2
+
+
+def test_same_service_collision_has_no_attributable_task(api: TestClient, seeded: str) -> None:
+    _insert_character_sheet_task(seeded, "shared", asset_id="sheet")
+    _insert_asset(seeded, "asset", "local://test/clip", content_type="video/mp4")
+    with psycopg.connect(seeded) as raw:
+        raw.execute(
+            """
+            UPDATE character_sheet_tasks SET status='FAILED';
+            INSERT INTO character_personas(id,identity_id,name,occupation,
+                appearance_constraints_json,created_by)
+            VALUES ('persona','ident-1','测试角色','设计师','{}','u-1');
+            INSERT INTO character_versions(id,persona_id,version_number,status,
+                persona_snapshot_json)
+            VALUES ('version','persona',1,'PUBLISHED','{}');
+            INSERT INTO character_generation_tasks(id,character_version_id,view_type,provider,
+                model,request_snapshot_json,status,idempotency_key,request_hash,candidate_number,
+                attempt,max_attempts,created_by)
+            VALUES ('shared','version','FRONT_FACE','demo','demo','{}','FAILED',
+                'ik','rh',1,0,3,'u-1'),
+                ('standalone','version','FRONT_FACE','demo','demo','{}','SUCCEEDED',
+                'ik-alone','rh',2,1,3,'u-1');
+            INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,
+                duration_seconds,status) VALUES ('shared','p-1','asset','u-1',8,'FAILED');
+            INSERT INTO replica_prompt_tasks(id,project_id,asset_id,created_by_user_id,
+                duration_seconds,status) VALUES ('shared','p-1','asset','u-1',8,'FAILED');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
+                state,completed_at)
+            SELECT service,'u-1',service,service,'shared','{}','call',1,3,3,'SUCCEEDED',now()
+            FROM (VALUES ('character'),('analysis')) t(service);
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
+                state,completed_at) VALUES ('view-op','u-1','character','character','standalone',
+                '{}','image',1,2,2,'SUCCEEDED',now());
+            INSERT INTO billing_attempts(id,operation_id,attempt_key,service,provider,
+                unit,cost_fen,state)
+            SELECT id,id,'first',service,'demo','call',30,'ACTUAL' FROM billing_operations;
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_round,idempotency_key,billing_operation_id)
+            SELECT id,'u-1','RELEASE',3,-3,1,id,id FROM billing_operations WHERE source_id='shared';
+            """
+        )
+    path = "/api/control/generation-records"
+    for kind in ("CHARACTER_SHEET_IMAGE", "CHARACTER_VIEW_IMAGE", "ANALYSIS"):
+        item = api.get(path, params={"record_type": kind, "task_ref": "shared"}).json()["items"][0]
+        assert item["charged_credits"] == 0
+        assert item["provider_cost"] is None
+        assert item["credits_refunded"] is None
+    item = api.get(
+        path, params={"record_type": "CHARACTER_VIEW_IMAGE", "task_ref": "standalone"}
+    ).json()["items"][0]
+    assert item["charged_credits"] == 2
+    assert item["provider_cost"] == 0.3
+    # 两条真实通道没有返回报价，适配器统一写 0。保留其他来源的明确成本。
+    for provider, reported, expected in (
+        ("apilio", 0, 0.3),
+        ("metaso_h3_image", 0, 0.3),
+        ("metaso_h3_image", 0.5, 0.5),
+        ("demo", 0, 0),
+    ):
+        with psycopg.connect(seeded) as raw:
+            raw.execute(
+                "UPDATE character_generation_tasks SET provider=%s,cost_amount=%s "
+                "WHERE id='standalone'",
+                (provider, reported),
+            )
+        result = api.get(
+            path, params={"record_type": "CHARACTER_VIEW_IMAGE", "task_ref": "standalone"}
+        )
+        assert result.json()["items"][0]["provider_cost"] == expected
+    with psycopg.connect(seeded) as raw:
+        raw.execute(
+            "INSERT INTO billing_attempts(id,operation_id,attempt_key,service,provider,unit,state) "
+            "VALUES ('retry','view-op','retry','character','apilio','image','UNKNOWN')"
+        )
+        raw.execute("UPDATE character_generation_tasks SET provider='apilio' WHERE id='standalone'")
+    item = api.get(
+        path, params={"record_type": "CHARACTER_VIEW_IMAGE", "task_ref": "standalone"}
+    ).json()["items"][0]
+    assert item["provider_cost"] is None and item["provider_cost_status"] == "UNAVAILABLE"
+    assert item["charged_credits"] == 2
+
+
+def test_video_charge_uses_operation_when_direct_task_column_is_missing(
+    api: TestClient, seeded: str
+) -> None:
+    _insert_video_task(seeded, "shared", status="FAILED", result_asset_id=None)
+    with psycopg.connect(seeded) as raw:
+        raw.execute(
+            """
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
+                state,completed_at)
+            SELECT service,'u-1',service,service,'shared','{}','second',1,3,3,'SUCCEEDED',now()
+            FROM (VALUES ('video_768p_long'),('analysis')) t(service);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_round,idempotency_key,billing_operation_id,task_id)
+            SELECT id,'u-1','SETTLE',0,CASE WHEN service='analysis' THEN -9 ELSE -3 END,1,id,id,
+                CASE WHEN service='analysis' THEN 'shared' END FROM billing_operations;
+            """
+        )
+    page = api.get("/api/control/generation-records", params={"task_ref": "shared"}).json()
+    item = page["items"][0]
+    assert item["charged_credits"] == 3
+    assert item["credits_refunded"] is False
 
 
 def test_generation_records_csv_export_is_audited_and_hides_upstream_names(

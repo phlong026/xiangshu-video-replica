@@ -673,6 +673,65 @@ def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
     assert forbidden.value.status_code == 404
 
 
+def test_fee_summary_scopes_same_number_and_retry_history(biz: BusinessConnection) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = "fee-owner"
+    _seed_user(biz, "fee-other")
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="fee",
+        source_filename="source.mp4",
+        detail={"history": ["old", "old", "current", "foreign", "missing", "ambiguous"]},
+    )
+    biz.execute(
+        """
+        INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,
+            duration_seconds,status)
+        VALUES ('current','list-project-fee','list-asset-fee','fee-owner',8,'SUCCEEDED');
+        INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,
+            duration_seconds,status)
+        VALUES ('ambiguous','list-project-fee','list-asset-fee','fee-owner',8,'FAILED');
+        INSERT INTO first_frame_tasks(id,created_by_user_id,project_id,idempotency_key,
+            request_hash,request_json,status)
+        SELECT id,actor,'list-project-fee',id,id,'{}','FAILED'
+        FROM (VALUES ('current','fee-owner'),('old','fee-owner'),
+            ('foreign','fee-other'),('ambiguous','fee-owner')) t(id,actor);
+        UPDATE replica_pipeline_tasks SET analysis_task_id='current',first_frame_task_id='current'
+        WHERE id='list-pipeline-fee';
+        INSERT INTO billing_operations(id,user_id,service,module,source_id,pricing_snapshot_json,
+            unit,budget_units,reserved_credits,charged_credits,state,completed_at)
+        SELECT id,actor,service,service,source,'{}','call',1,credits,
+            CASE WHEN pending THEN 0 ELSE credits END,
+            CASE WHEN pending THEN 'PENDING' ELSE 'SUCCEEDED' END,
+            CASE WHEN pending THEN NULL ELSE now() END
+        FROM (VALUES
+            ('a','fee-owner','analysis','current',3,false),
+            ('f','fee-owner','first_frame','current',2,true),
+            ('retry','fee-owner','first_frame','old',6,false),
+            ('other','fee-other','analysis','current',19,false),
+            ('wrong','fee-owner','character','current',20,true),
+            ('wrong-type','fee-owner','analysis','old',21,false),
+            ('foreign','fee-owner','first_frame','foreign',22,false),
+            ('ambiguous','fee-owner','analysis','ambiguous',23,false),
+            ('platform',NULL,'first_frame','current',0,false)
+        ) t(id,actor,service,source,credits,pending)
+        """
+    )
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["feeSummary"] == {"settledCredits": 9, "reservedCredits": 2, "newCredits": 0}
+    biz.execute(
+        "INSERT INTO replica_prompt_tasks(id,project_id,asset_id,created_by_user_id,"
+        "duration_seconds,status) VALUES ('current','list-project-fee','list-asset-fee',"
+        "'fee-owner',8,'FAILED')"
+    )
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["feeSummary"] == {"settledCredits": 6, "reservedCredits": 2, "newCredits": 0}
+
+
 def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
     biz: BusinessConnection,
 ) -> None:

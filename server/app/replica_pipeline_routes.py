@@ -33,6 +33,7 @@ from app import replica_pipeline as rp
 from app import replica_pipeline_confirm as confirm
 from app import replica_pipeline_generation as generation
 from app.auth import CurrentUser, Database, ReadDatabase, ShortAuthUser
+from app.billing_display import UNAMBIGUOUS_OPERATION_SQL
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection, BusinessRow
 from app.permissions import require_not_auditor
@@ -1164,7 +1165,7 @@ def _attach_review_material(
 
     三栏：已结算（charged_credits 汇总）/ 仍预占（reserved_credits 汇总，
     按尚未终态的计费操作）/ 本次新增（冻结报价 estimatedCredits）。
-    计费按子任务 source_id 关联（billing_operations 无 project 维度）。
+    计费按子任务、提交人及服务关联（billing_operations 无 project 维度）。
     """
     authorized_project_id = row["authorized_project_id"]
     prompt_version_id = detail.get("promptVersionId")
@@ -1205,51 +1206,48 @@ def _attach_review_material(
                 text = script_payload.get("full_text") or script_payload.get("text")
                 if isinstance(text, str):
                     payload["scriptText"] = text
-    # 三栏费用（按预处理子任务 source 汇总）。
-    source_ids = [
-        value
-        for value in (
-            (
-                str(row["authorized_analysis_task_id"])
-                if row["authorized_analysis_task_id"]
-                else None
-            ),
-            (
-                str(row["authorized_first_frame_task_id"])
-                if row["authorized_first_frame_task_id"]
-                else None
-            ),
-        )
-        if value
-    ]
     # 重试替换掉的旧尝试也计入（评审 M8-r2#4）：费用汇总必须覆盖全部已收费
     # 尝试，否则「旧尝试已结算、新尝试成功」时确认卡会丢失已结算金额。
     history = detail.get("history")
-    if isinstance(history, list) and authorized_project_id is not None:
-        history_ids = [str(value) for value in history if value]
-        if history_ids:
-            authorized_history = conn.execute(
-                """
-                SELECT id FROM analysis_tasks WHERE id = ANY(%s) AND project_id = %s
-                UNION
-                SELECT id FROM first_frame_tasks WHERE id = ANY(%s) AND project_id = %s
-                """,
-                (history_ids, authorized_project_id, history_ids, authorized_project_id),
-            ).fetchall()
-            source_ids.extend(str(item["id"]) for item in authorized_history)
-    source_ids = list(dict.fromkeys(source_ids))
+    history_ids = [str(value) for value in history if value] if isinstance(history, list) else []
+    analysis_id = row["authorized_analysis_task_id"]
+    first_frame_id = row["authorized_first_frame_task_id"]
     settled = 0
     reserved = 0
-    if source_ids:
+    if authorized_project_id is not None and (history_ids or analysis_id or first_frame_id):
         sums = conn.execute(
-            """
+            f"""
+            WITH tasks AS (
+                SELECT id, created_by_user_id, 'analysis' AS service, id = %s AS linked
+                FROM analysis_tasks
+                WHERE project_id = %s AND (id = %s OR id = ANY(%s))
+                UNION ALL
+                SELECT id, created_by_user_id, 'first_frame', id = %s FROM first_frame_tasks
+                WHERE project_id = %s AND (id = %s OR id = ANY(%s))
+            ), candidates AS (
+                SELECT *, COUNT(*) OVER (PARTITION BY id, created_by_user_id) AS matches
+                FROM tasks
+            )
             SELECT COALESCE(SUM(CASE WHEN state = 'SUCCEEDED' THEN charged_credits END), 0)
                        AS settled,
                    COALESCE(SUM(CASE WHEN state NOT IN ('SUCCEEDED','CANCELLED','FAILED')
                        THEN reserved_credits END), 0) AS reserved
-            FROM billing_operations WHERE source_id = ANY(%s)
+            FROM candidates tasks JOIN billing_operations op ON op.source_id = tasks.id
+                AND op.service = tasks.service AND op.user_id = tasks.created_by_user_id
+            WHERE tasks.created_by_user_id = %s AND (tasks.linked OR tasks.matches = 1)
+              AND {UNAMBIGUOUS_OPERATION_SQL}
             """,
-            (source_ids,),
+            (
+                analysis_id,
+                authorized_project_id,
+                analysis_id,
+                history_ids,
+                first_frame_id,
+                authorized_project_id,
+                first_frame_id,
+                history_ids,
+                row["owner_user_id"],
+            ),
         ).fetchone()
         if sums is not None:
             settled = int(sums["settled"] or 0)

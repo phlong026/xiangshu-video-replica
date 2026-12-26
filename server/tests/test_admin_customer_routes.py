@@ -624,6 +624,19 @@ def test_wallet_business_references_show_order_number_and_generation_project(
             source_id="ledger-asr-business",
             units=1,
         )
+        raw.execute(
+            """
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits)
+            VALUES ('child-op','internal_u','analysis','analysis','child-source','{}','second',1,2);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_round,idempotency_key,actor_user_id,billing_operation_id,task_id)
+            VALUES ('child-hold','customer_u','RESERVE',-2,2,1,'child-hold','internal_u',
+                    'child-op',NULL),
+                   ('wrong-hold','customer_u','RESERVE',-1,1,2,'wrong-hold','internal_u',
+                    NULL,'ledger-task')
+            """
+        )
     # Exercise the real per-operator cookie path on the isolated fixture DB.
     monkeypatch.setenv("VIDEO_REPLICA_CUSTOMER_PRODUCTION", "1")
     result = client.get(
@@ -635,7 +648,8 @@ def test_wallet_business_references_show_order_number_and_generation_project(
         next(row for row in rows if row["recharge_order_id"] == order)["business_label"]
         == f"充值订单 · {number}"
     )
-    task = next(row for row in rows if row["task_id"] == "ledger-task")
+    task = next(row for row in rows if row["id"] == "ledger-hold")
+    assert task["task_id"] == "ledger-task"
     assert task["business_label"] == "视频生成 · 庭院视频项目" and task["billing_round"] == 1
     assert task["project_name"] == "庭院视频项目"
     from app.billing_catalog import SERVICES
@@ -644,6 +658,12 @@ def test_wallet_business_references_show_order_number_and_generation_project(
     assert business["source_id"] == "ledger-asr-business"
     assert business["business_label"] == SERVICES["asr"].name
     assert business["task_id"] is None and business["oral_task_id"] is None
+    child = next(row for row in rows if row["id"] == "child-hold")
+    assert child["source_id"] == "child-source"
+    assert child["business_label"] == SERVICES["analysis"].name
+    foreign = next(row for row in rows if row["id"] == "wrong-hold")
+    assert foreign["project_name"] is None
+    assert foreign["business_label"] == "视频生成 · 历史项目未记录"
     exported = client.get(
         "/api/control/wallet-transactions.csv",
         headers=headers,

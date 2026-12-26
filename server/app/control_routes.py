@@ -26,6 +26,8 @@ from app.admin_write_contract import (
 )
 from app.auth import Database, Role
 from app.billing_catalog import SERVICES
+from app.billing_display import UNAMBIGUOUS_OPERATION_SQL
+from app.character_image_provider import APILIO_CHARACTER_PROVIDER, METASO_H3_IMAGE_PROVIDER
 from app.control_auth import (
     ControlExporter,
     ControlFundsWriter,
@@ -953,7 +955,8 @@ def _wallet_rows(
                    tx.available_delta, tx.reserved_delta,
                    tx.recharge_order_id, tx.task_id, tx.oral_task_id,
                    tx.billing_round, tx.created_at,
-                   tx.ledger_sequence, tx.billing_operation_id {count}
+                   tx.ledger_sequence, tx.billing_operation_id,
+                   COALESCE(tx.actor_user_id, tx.user_id) AS actor_id {count}
             {scope} ORDER BY {order} {PAGE_CLAUSE}
         ) {history}
         SELECT tx.id, tx.user_id, tx.username, tx.type, tx.available_delta, tx.reserved_delta,
@@ -961,18 +964,24 @@ def _wallet_rows(
                tx.created_at, ro.merchant_order_no AS order_no,
                {_WALLET_BUSINESS_LABEL_SQL} AS business_label, op.source_id, {extra}
         FROM page tx
-        LEFT JOIN recharge_orders ro ON ro.id=tx.recharge_order_id
-        LEFT JOIN generation_tasks task ON task.id=tx.task_id
+        LEFT JOIN recharge_orders ro ON ro.id=tx.recharge_order_id AND ro.user_id=tx.user_id
+        LEFT JOIN billing_operations op ON op.id=tx.billing_operation_id AND op.user_id=tx.actor_id
+            AND op.billing_round=tx.billing_round
+        LEFT JOIN generation_tasks task ON task.id=tx.task_id AND tx.oral_task_id IS NULL
+            AND (tx.billing_operation_id IS NULL OR (op.source_id=task.id AND op.service=ANY(%s)))
         LEFT JOIN generation_batches batch ON batch.id=task.batch_id
+            AND batch.created_by_user_id=tx.actor_id
         LEFT JOIN projects project ON project.id=batch.project_id
-        LEFT JOIN oral_tasks oral ON oral.id=tx.oral_task_id
-        LEFT JOIN billing_operations op ON op.id=tx.billing_operation_id AND op.user_id=tx.user_id
+        LEFT JOIN oral_tasks oral ON oral.id=tx.oral_task_id AND oral.owner_user_id=tx.actor_id
+            AND tx.task_id IS NULL
+            AND (tx.billing_operation_id IS NULL OR (op.source_id=oral.id AND op.service='oral'))
         {balances}
         ORDER BY {order}
         """,  # noqa: S608
         (
             *page,
             json.dumps({key: value.name for key, value in SERVICES.items()}, ensure_ascii=False),
+            list(_RECORD_SERVICES["VIDEO"]),
         ),
     ).fetchall()
 
@@ -1179,7 +1188,7 @@ def list_generation_records(
                 provider_cost=None if provider_cost is None else float(provider_cost),
                 provider_cost_status=provider_cost_status,
                 record_data_status="VALID",
-                charged_credits=int(row["charged_credits"]),
+                charged_credits=0,
                 result_reference=(
                     None if row["result_reference"] is None else str(row["result_reference"])
                 ),
@@ -1197,20 +1206,41 @@ def list_generation_records(
             )
         )
 
-    # 首帧和人物表按同一组服务及任务、客户联合键结算；拆解独立核算。
-    image_billing = _image_billing(conn, details["first"] + details["sheet"])
+    # 只为当前页的单服务任务取账，跨服务或跨用户的相同任务号不能合计。
+    def billing_key(source: str, row: BusinessRow) -> tuple[str, str, str]:
+        kind = _RECORD_SOURCES[source].types[0]
+        return str(row["id"]), str(row["record_owner"]), _RECORD_SERVICES[kind][0]
+
+    billing = _task_billing(
+        conn,
+        {
+            billing_key(source, row)
+            for source in ("first", "sheet", "view", "analysis", "avatar", "voice")
+            for row in details[source]
+        },
+    )
+
+    def billed(source: str, row: BusinessRow) -> tuple[int, float | None]:
+        return billing.get(billing_key(source, row), (0, None))
+
     for source in ("first", "sheet"):
         for row in details[source]:
             records.append(
                 _image_generation_record(
                     row,
-                    billing=image_billing.get((row["id"], row["created_by_user_id"]), (0, None)),
+                    billing=billed(source, row),
                     first_frame=source == "first",
                 )
             )
 
     for row in details["view"]:
+        credits, attempt_cost = billed("view", row)
         cost = None if row["cost_amount"] is None else float(row["cost_amount"])
+        # 两个同步图片通道固定返回 0，实际成本取已归属的尝试记录。
+        if cost is None or (
+            cost == 0 and row["provider"] in (APILIO_CHARACTER_PROVIDER, METASO_H3_IMAGE_PROVIDER)
+        ):
+            cost = attempt_cost
         records.append(
             ControlGenerationRecord(
                 **_task_fields(row),
@@ -1223,7 +1253,7 @@ def list_generation_records(
                 provider_cost=cost,
                 provider_cost_status="UNAVAILABLE" if cost is None else "KNOWN",
                 record_data_status="VALID",
-                charged_credits=0,
+                charged_credits=credits,
                 result_reference=_optional_text(row["provider_task_id"]),
                 provider_reference=_optional_text(row["provider_task_id"]),
             )
@@ -1305,7 +1335,7 @@ def list_generation_records(
                 provider_cost=None,
                 provider_cost_status="UNAVAILABLE",
                 record_data_status="VALID",
-                charged_credits=int(row["charged_credits"]),
+                charged_credits=0,
                 result_reference=_optional_text(row["result_asset_id"]),
                 has_preview=row["result_asset_id"] is not None,
                 provider_reference=_optional_text(row["vendor_task_id"]),
@@ -1336,7 +1366,7 @@ def list_generation_records(
                     provider_cost=None,
                     provider_cost_status="UNAVAILABLE",
                     record_data_status="VALID",
-                    charged_credits=int(row["charged_credits"] or 0),
+                    charged_credits=billed(source, row)[0],
                     result_reference=None,
                     has_preview=False,
                     provider_reference=_optional_text(row["vendor_task_id"]),
@@ -1355,9 +1385,7 @@ def list_generation_records(
                 )
             )
 
-    analysis_rows = details["analysis"]
-    analysis_billing = _image_billing(conn, analysis_rows, services=("analysis",))
-    for row in analysis_rows:
+    for row in details["analysis"]:
         row_status = str(row["status"])
         payload, payload_status = _json_object(
             row["payload_json"],
@@ -1369,9 +1397,7 @@ def list_generation_records(
         diagnostic_status, diagnostic_reason = _upstream_diagnostic(
             row["upstream_diagnostic_json"] if conn.is_postgres else None
         )
-        charged_credits, provider_cost = analysis_billing.get(
-            (row["id"], row["created_by_user_id"]), (0, None)
-        )
+        charged_credits, provider_cost = billed("analysis", row)
         records.append(
             ControlGenerationRecord(
                 **_task_fields(row),
@@ -3047,7 +3073,7 @@ def _attach_record_page_details(
             if ref:
                 record.short_ref = str(ref[2])
                 record.root_task_id = str(ref[3])
-    _attach_credit_refunds(conn, records)
+    _attach_wallet_evidence(conn, records)
 
 
 def _attach_failure_explanations(
@@ -3107,51 +3133,86 @@ def _attach_failure_explanations(
         record.failure_owner = explanation.owner
 
 
-def _attach_credit_refunds(
+_RECORD_SERVICES: dict[str, tuple[str, ...]] = {
+    "VIDEO": ("video_768p", "video_768p_long", "video_2k"),
+    "ORAL_VIDEO": ("oral",),
+    "ORAL_AVATAR": ("avatar_clone",),
+    "ORAL_VOICE": ("voice_clone",),
+    "FIRST_FRAME_IMAGE": ("first_frame",),
+    "CHARACTER_SHEET_IMAGE": ("character",),
+    "CHARACTER_VIEW_IMAGE": ("character",),
+    "ANALYSIS": ("analysis",),
+}
+
+
+def _attach_wallet_evidence(
     conn: BusinessConnection, records: list[ControlGenerationRecord]
 ) -> None:
-    """标记失败记录的预扣积分是否已退回（存在 RELEASE 流水）。
-
-    三路归集：视频线挂 ``task_id``、口播挂 ``oral_task_id``、图片/分析经
-    ``billing_operations.source_id`` 桥接（其余类型的钱包行不挂任务列）。
-    """
-    wanted = [record for record in records if record.status in _EXPLAINED_STATUSES]
-    if not wanted:
-        return
-    for record in wanted:
-        if not conn.is_postgres:
-            record.credits_refunded = None
+    """视频和口播累计各轮结算，失败记录只看最后一轮是否退清。"""
     if not conn.is_postgres:
         return
-    ids = [record.record_id for record in wanted]
-    placeholders = ", ".join(["%s"] * len(ids))
+    wanted = [
+        record
+        for record in records
+        if record.status in _EXPLAINED_STATUSES or record.record_type in {"VIDEO", "ORAL_VIDEO"}
+    ]
+    keys = [
+        (record.record_id, record.user_id, record.record_type, service)
+        for record in wanted
+        for service in _RECORD_SERVICES.get(record.record_type, ())
+    ]
+    if not keys:
+        return
     rows = conn.execute(
         f"""
-        WITH ledger AS (
-            SELECT COALESCE(wt.task_id, wt.oral_task_id, op.source_id) AS ref,
-                   COALESCE(wt.billing_round, op.billing_round, 1) AS round,
+        WITH wanted AS (
+            SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[])
+                AS keys(ref, owner, kind, service)
+        ), ledger AS (
+            SELECT w.ref, w.owner, w.kind, op.billing_round AS round,
                    wt.type, wt.available_delta, wt.reserved_delta
-            FROM wallet_transactions wt
-            LEFT JOIN billing_operations op ON op.id = wt.billing_operation_id
-            WHERE wt.task_id IN ({placeholders}) OR wt.oral_task_id IN ({placeholders})
-               OR op.source_id IN ({placeholders})
-        ), latest AS (
-            SELECT ref, MAX(round) AS round FROM ledger GROUP BY ref
+            FROM wanted w JOIN billing_operations op ON op.source_id = w.ref
+                AND op.user_id = w.owner AND op.service = w.service
+            LEFT JOIN wallet_transactions wt ON wt.billing_operation_id = op.id
+                AND wt.billing_round = op.billing_round
+                AND COALESCE(wt.actor_user_id, wt.user_id) = w.owner
+                AND (wt.task_id IS NULL OR (w.kind = 'VIDEO' AND wt.task_id = w.ref))
+                AND (wt.oral_task_id IS NULL OR (w.kind = 'ORAL_VIDEO' AND wt.oral_task_id = w.ref))
+            WHERE {UNAMBIGUOUS_OPERATION_SQL}
+            UNION ALL
+            SELECT w.ref, w.owner, w.kind, wt.billing_round,
+                   wt.type, wt.available_delta, wt.reserved_delta
+            FROM (SELECT DISTINCT ref, owner, kind FROM wanted
+                  WHERE kind IN ('VIDEO', 'ORAL_VIDEO')) w
+            JOIN wallet_transactions wt ON wt.billing_operation_id IS NULL
+                AND COALESCE(wt.actor_user_id, wt.user_id) = w.owner
+                AND ((w.kind = 'VIDEO' AND wt.task_id = w.ref AND wt.oral_task_id IS NULL)
+                     OR (w.kind = 'ORAL_VIDEO' AND wt.oral_task_id = w.ref AND wt.task_id IS NULL))
         )
-        SELECT ledger.ref,
+        SELECT DISTINCT ON (ref, owner, kind) ref, owner, kind,
+               SUM(SUM(-reserved_delta) FILTER (WHERE type='SETTLE'))
+                   OVER (PARTITION BY ref, owner, kind) AS charged,
+               CASE WHEN COUNT(type) > 0 THEN
                COALESCE(SUM(available_delta) FILTER (WHERE type='RELEASE'), 0) > 0
                AND SUM(reserved_delta)=0
                AND COALESCE(SUM(available_delta) FILTER (WHERE type='RELEASE'), 0)
                    >= COALESCE(SUM(-available_delta) FILTER (WHERE type='RESERVE'), 0)
-               AS refunded
-        FROM ledger JOIN latest USING (ref, round)
-        GROUP BY ledger.ref
-        """,  # noqa: S608
-        tuple(ids) * 3,
+               END AS refunded
+        FROM ledger
+        GROUP BY ref, owner, kind, round
+        ORDER BY ref, owner, kind, round DESC
+        """,
+        tuple(list(values) for values in zip(*keys, strict=True)),
     ).fetchall()
-    refunded = {str(row["ref"]): bool(row["refunded"]) for row in rows}
+    evidence = {(row["ref"], row["owner"], row["kind"]): row for row in rows}
     for record in wanted:
-        record.credits_refunded = refunded.get(record.record_id)
+        row = evidence.get((record.record_id, record.user_id, record.record_type))
+        if row is None:
+            continue
+        if record.record_type in {"VIDEO", "ORAL_VIDEO"}:
+            record.charged_credits = int(row["charged"] or 0)
+        if record.status in _EXPLAINED_STATUSES:
+            record.credits_refunded = row["refunded"]
 
 
 # 5 组运营口径（方案 P1 生成记录改造）：与前端 GENERATION_STATUS_FILTERS 同集。
@@ -3228,9 +3289,7 @@ _RECORD_SOURCES = {
             task.generation_mode AS operation, task.provider, task.model, task.actual_cost,
             task.estimated_cost, task.result_asset_id AS result_reference, task.provider_task_id,
             task.provider_result_url, task.archive_status, task.error_code,
-            task.error_message_redacted AS error_message, batch.project_id,
-            COALESCE((SELECT SUM(-tx.reserved_delta) FROM wallet_transactions tx
-                WHERE tx.task_id = task.id AND tx.type = 'SETTLE'), 0) AS charged_credits""",
+            task.error_message_redacted AS error_message, batch.project_id""",
     ),
     "first": _RecordSource(("FIRST_FRAME_IMAGE",), "first_frame_tasks task", version=True),
     "sheet": _RecordSource(("CHARACTER_SHEET_IMAGE",), "character_sheet_tasks task"),
@@ -3249,9 +3308,7 @@ _RECORD_SOURCES = {
         owner="task.owner_user_id",
         project=None,
         details="""task.id, task.mode AS operation, task.status, task.vendor_task_id,
-            task.result_asset_id, task.error_message, task.created_at, task.updated_at,
-            COALESCE((SELECT SUM(-tx.reserved_delta) FROM wallet_transactions tx
-                WHERE tx.oral_task_id = task.id AND tx.type = 'SETTLE'), 0) AS charged_credits""",
+            task.result_asset_id, task.error_message, task.created_at, task.updated_at""",
     ),
     "avatar": _RecordSource(
         ("ORAL_AVATAR",),
@@ -3476,9 +3533,6 @@ def _record_details(
         if source.version:
             columns += ", versions.payload_json"
             tables += " LEFT JOIN versions ON versions.id = task.result_version_id"
-        if key in {"avatar", "voice"}:
-            columns += """, (SELECT sum(o.charged_credits) FROM billing_operations o
-                WHERE o.source_id=task.id AND o.user_id=task.owner_user_id) AS charged_credits"""
         # READ COMMITTED 下详情可能已变化，保留原筛选复核客户、状态及其他条件。
         conjunction = "AND" if where[key] else "WHERE"
         details[key] = conn.execute(
@@ -3750,47 +3804,44 @@ def image_task_billing(
     user_id: str,
     services: tuple[str, ...] = ("character", "first_frame"),
 ) -> tuple[int, float | None]:
-    return _task_billing(conn, {(task_id, user_id)}, services).get((task_id, user_id), (0, None))
-
-
-def _image_billing(
-    conn: BusinessConnection,
-    rows: Sequence[BusinessRow],
-    services: tuple[str, ...] = ("character", "first_frame"),
-) -> dict[tuple[str, str], tuple[int, float | None]]:
-    keys = {(str(row["id"]), str(row["created_by_user_id"])) for row in rows}
-    return _task_billing(conn, keys, services)
+    matches = _task_billing(conn, {(task_id, user_id, service) for service in services})
+    # 未指定任务类型时，多个服务同号无法确定实际归属。
+    return next(iter(matches.values())) if len(matches) == 1 else (0, None)
 
 
 def _task_billing(
     conn: BusinessConnection,
-    keys: set[tuple[str, str]],
-    services: tuple[str, ...],
-) -> dict[tuple[str, str], tuple[int, float | None]]:
+    keys: set[tuple[str, str, str]],
+) -> dict[tuple[str, str, str], tuple[int, float | None]]:
     if not keys:
         return {}
-    task_ids, user_ids = zip(*keys, strict=True)
+    task_ids, user_ids, services = zip(*keys, strict=True)
     # 每笔结算只计一次，重试成本单独累加。任一尝试缺成本证据时总成本仍为未知。
     rows = conn.execute(
-        """
-        SELECT op.source_id, op.user_id, SUM(op.charged_credits),
+        f"""
+        WITH matched AS MATERIALIZED (
+            SELECT op.id, op.source_id, op.user_id, op.service, op.charged_credits
+            FROM unnest(%s::text[], %s::text[], %s::text[]) AS wanted(source_id, user_id, service)
+            JOIN billing_operations op ON op.source_id = wanted.source_id
+                AND op.user_id = wanted.user_id AND op.service = wanted.service
+        )
+        SELECT op.source_id, op.user_id, op.service, SUM(op.charged_credits),
                CASE WHEN SUM(attempts.total) = SUM(attempts.priced)
                     THEN SUM(attempts.cost_fen) END
-        FROM unnest(%s::text[], %s::text[]) AS wanted(source_id, user_id)
-        JOIN billing_operations op ON op.source_id = wanted.source_id
-            AND op.user_id = wanted.user_id AND op.service = ANY(%s)
+        FROM matched op
         CROSS JOIN LATERAL (
             SELECT COUNT(*) AS total, COUNT(cost_fen) AS priced, SUM(cost_fen) AS cost_fen
             FROM billing_attempts WHERE operation_id = op.id
         ) attempts
-        GROUP BY op.source_id, op.user_id
+        WHERE {UNAMBIGUOUS_OPERATION_SQL}
+        GROUP BY op.source_id, op.user_id, op.service
         """,
         (list(task_ids), list(user_ids), list(services)),
     ).fetchall()
     return {
-        (str(row[0]), str(row[1])): (
-            int(row[2]),
-            float(row[3]) / 100 if row[3] is not None else None,
+        (str(row[0]), str(row[1]), str(row[2])): (
+            int(row[3]),
+            float(row[4]) / 100 if row[4] is not None else None,
         )
         for row in rows
     }
