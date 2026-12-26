@@ -8570,36 +8570,6 @@ export function fetchViralCopyExtractions(): Promise<{
   );
 }
 
-/** 「我的搜索记录」条目：发现记录左联内容池，视频已删除时 video 为 null。 */
-export type ViralSearchDiscoveryItem = Omit<
-  Schema["ViralDiscoveryItem"],
-  "platform" | "video"
-> & { platform: ViralPlatform; video: ViralVideoItem | null };
-
-export type ViralSearchDiscoveriesResponse = Omit<
-  Schema["ViralDiscoveriesResponse"],
-  "items"
-> & { items: ViralSearchDiscoveryItem[] };
-
-/**
- * 我的搜索记录（按天，默认今天·上海时区）：纯读路径，不计费。
- *
- * 与管理端「用户搜索发现」共享同一份发现记录，但这里只读当前登录用户自己的。
- */
-export function listViralSearchDiscoveries(
-  date?: string,
-): Promise<ViralSearchDiscoveriesResponse> {
-  const query = new URLSearchParams();
-  if (date) query.set("date", date);
-  const suffix = query.size ? `?${query}` : "";
-  return requestApiJson(
-    `/api/viral/search/discoveries${suffix}`,
-    "读取搜索记录失败",
-    {},
-    VIRAL_LIST_TIMEOUT_MS,
-  );
-}
-
 /** 单条刷新的响应：更新后的视频摘要 + 计费回执（按次 1 单位）。 */
 export type ViralResourceRefreshResponse = {
   video: {
