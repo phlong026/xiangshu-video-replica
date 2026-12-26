@@ -22,7 +22,7 @@ from bench_generation_records import seed  # noqa: E402
 PATH = "/api/control/customers"
 
 
-def run(out: Path, lifecycle: bool = False) -> None:
+def run(out: Path, lifecycle: bool = False, orders: bool = False) -> None:
     from app.admin_auth_routes import hash_admin_password
     from app.admin_auth_routes import router as auth_router
     from app.admin_customer_lifecycle_routes import router as lifecycle_router
@@ -62,6 +62,27 @@ def run(out: Path, lifecycle: bool = False) -> None:
                        date_trunc('month', now()) - i * interval '1 month'
                 FROM generate_series(0,1) i;
             """)
+        if orders:
+            # 每户 8 笔实付、2 笔待支付、2 笔无现金凭据调账。后两类均应排除。
+            conn.execute("""
+                INSERT INTO recharge_orders
+                    (id, user_id, merchant_order_no, status, amount_fen, credits, provider,
+                     transaction_id, paid_at, created_at, base_unit_price_fen_snapshot,
+                     charged_unit_price_fen_snapshot, min_recharge_fen_snapshot,
+                     recharge_step_fen_snapshot)
+                SELECT order_id, user_id, order_id, CASE WHEN n IN (9,10) THEN 'PENDING'
+                                                        ELSE 'PAID' END,
+                       10000, 1000, CASE WHEN n <= 10 THEN 'wechat_native'
+                                         ELSE 'admin_adjustment' END,
+                       CASE WHEN n <= 8 THEN order_id END,
+                       CASE WHEN n NOT IN (9,10) THEN day END, day, 10, 10, 100, 100
+                FROM (
+                    SELECT id AS user_id, n, 'order-'||id||'-'||n AS order_id,
+                           date_trunc('day', now()) - n * interval '1 day' AS day
+                    FROM users CROSS JOIN generate_series(1,12) n
+                    WHERE role = 'customer' AND is_active = 1
+                ) orders
+            """)
         conn.execute("ANALYZE")
     bk.quiet_logging()
     app = FastAPI()
@@ -84,6 +105,8 @@ def run(out: Path, lifecycle: bool = False) -> None:
             "retention": "/retention?months=6",
         }
     result = {"meta": _meta(15, 3), "customers": 501, "tasks_per_source": 5000, "cases": {}}
+    if orders:
+        result["orders_per_customer"] = 12
     try:
         with TestClient(app, base_url="https://testserver") as client:
             assert client.get(PATH).status_code in (401, 403)
@@ -102,6 +125,11 @@ def run(out: Path, lifecycle: bool = False) -> None:
                     response = sample.pop("response").raise_for_status()
                     if name == "first":
                         assert response.json()["total"] == 501
+                        if orders:
+                            assert all(
+                                row["total_recharge_fen"] == 80000
+                                for row in response.json()["items"]
+                            )
                     if name == "empty":
                         assert response.json()["items"] == [] and response.json()["total"] > 0
                     if name == "single":
@@ -112,6 +140,8 @@ def run(out: Path, lifecycle: bool = False) -> None:
                         body = response.json()
                         assert sum(row["count"] for row in body["distribution"]) == 501
                         assert len(body["items"]) == (0 if name == "life_empty" else 20)
+                        if orders:
+                            assert all(row["recharge_total_fen"] == 80000 for row in body["items"])
                     if name == "retention":
                         cohorts = response.json()["cohorts"]
                         assert [row["size"] for row in cohorts] == [500, 1]
@@ -135,5 +165,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--lifecycle", action="store_true")
+    parser.add_argument("--orders", action="store_true", help="每户增加 12 笔混合状态充值单")
     args = parser.parse_args()
-    run(args.out, args.lifecycle)
+    run(args.out, args.lifecycle, args.orders)

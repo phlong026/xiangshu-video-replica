@@ -355,6 +355,44 @@ def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
     assert distribution.get("new") == 1 and distribution.get("active") == 1
 
 
+@pytest.mark.parametrize("excluded_id", ["disabled", "auditor_u"])
+def test_lifecycle_ignores_unrelated_payment_timestamps(
+    client: TestClient, excluded_id: str
+) -> None:
+    headers = _admin_session(client)
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+        conn.execute("""
+            INSERT INTO users (id, username, display_name, role, is_active)
+            VALUES ('disabled', 'disabled', 'Disabled', 'customer', 0);
+            INSERT INTO wallets (user_id, available_credits) VALUES ('customer_u', 500);
+        """)
+        conn.execute(
+            """
+            INSERT INTO recharge_orders
+                (id, user_id, merchant_order_no, status, amount_fen, credits, provider,
+                 transaction_id, paid_at, base_unit_price_fen_snapshot,
+                 charged_unit_price_fen_snapshot, min_recharge_fen_snapshot,
+                 recharge_step_fen_snapshot)
+            SELECT id, id, 'order-'||id, 'PAID', 10000, 1000, 'wechat_native',
+                   'trade-'||id, CASE WHEN id = 'customer_u' THEN now()::text ELSE 'invalid' END,
+                   10, 10, 100, 100
+            FROM users WHERE id IN ('customer_u', %s)
+            """,
+            (excluded_id,),
+        )
+    response = client.get("/api/control/customers/lifecycle", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 1
+    item = body["items"][0]
+    assert item["user_id"] == "customer_u"
+    assert (item["available_credits"], item["recharge_total_fen"], item["health_score"]) == (
+        500,
+        10000,
+        60,
+    )
+
+
 def test_lifecycle_page_and_distribution_share_active_customers(client: TestClient) -> None:
     path = "/api/control/customers/lifecycle"
     assert client.get(path).status_code in (401, 403)

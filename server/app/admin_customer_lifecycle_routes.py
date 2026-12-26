@@ -90,7 +90,11 @@ def list_customer_lifecycle(
             rows = conn.execute(
                 CUSTOMER_FACTS_CTE
                 + f""",
-                staged AS (
+                -- 只有在役客户的订单参与时间解析，其他账号的历史脏值不能影响这张表。
+                customers AS (
+                  SELECT id, username, display_name, created_at
+                  FROM users WHERE role = 'customer' AND is_active = 1
+                ), staged AS (
                   SELECT u.id, u.username, COALESCE(u.display_name, ''),
                          {utc_text_timestamp("u.created_at")} AS created_at,
                          COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")}),
@@ -100,17 +104,16 @@ def list_customer_lifecycle(
                          COALESCE(recent.failed_30d, 0),
                          {_STAGE_SQL} AS stage,
                          {_HEALTH_SQL} AS health_score
-                  FROM users u
+                  FROM customers u
                   LEFT JOIN wallets w ON w.user_id = u.id
                   LEFT JOIN (
                     SELECT ro.user_id, SUM(ro.amount_fen) AS total_fen,
                            MAX({utc_text_timestamp("ro.paid_at")}) AS last_at
-                    FROM recharge_orders ro
+                    FROM recharge_orders ro JOIN customers c ON c.id = ro.user_id
                     WHERE ro.status = 'PAID' AND {CASH_ORDER_ELIGIBLE}
                     GROUP BY ro.user_id
                   ) recharge ON recharge.user_id = u.id
                   {CUSTOMER_METRICS_JOINS}
-                  WHERE u.role = 'customer' AND u.is_active = 1
                 ), distribution AS (
                   SELECT stage, count(*) AS count,
                          min(health_score) AS min_score, max(health_score) AS max_score

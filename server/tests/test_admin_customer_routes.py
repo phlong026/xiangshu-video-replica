@@ -3103,6 +3103,29 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
             "('scope-failed','scope-b','metaso','h3','FAILED','PENDING',now()),"
             "('scope-old','scope-b','metaso','h3','FAILED','PENDING',now()-interval '31 days')"
         )
+        # 只有有线下收款凭据的实付才参与充值排序，普通调账不算现金。
+        conn.execute("""
+            INSERT INTO recharge_orders
+                (id, user_id, merchant_order_no, provider, status, pricing_scope,
+                 base_unit_price_fen_snapshot, charged_unit_price_fen_snapshot,
+                 min_recharge_fen_snapshot, recharge_step_fen_snapshot,
+                 amount_fen, credits, paid_at, payment_method)
+            SELECT uid, uid, 'order-' || uid, 'admin_adjustment', 'PAID', 'CUSTOMER_STANDARD',
+                   1000, 1000, 10000, 1000, amount, amount / 1000, now(), method
+            FROM (VALUES ('scope-5', 20000, 'offline'), ('scope-8', 11000, 'offline'),
+                         ('scope-9', 90000, NULL)) AS orders(uid, amount, method);
+            WITH boundary AS (
+                SELECT date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
+                       - interval '8 hours' AS start_utc
+            )
+            INSERT INTO wallet_transactions
+                (id, user_id, type, available_delta, reserved_delta, task_id,
+                 billing_round, idempotency_key, created_at)
+            SELECT task, 'scope-24', 'SETTLE', 0, delta, task, 1, task,
+                   start_utc - seconds * interval '1 second'
+            FROM boundary CROSS JOIN (VALUES ('scope-success', -7, 0), ('scope-old', -19, 1))
+                 AS usage(task, delta, seconds)
+        """)
     headers = _admin_session(client)
     params = {"username": "scope-", "low_balance_threshold": 50, "limit": 1}
     page = client.get("/api/control/customers", params=params, headers=headers)
@@ -3138,6 +3161,13 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
         headers=headers,
     ).json()["items"][0]
     assert target["generation_total_30d"] == 2 and target["generation_failed_30d"] == 1
+    assert target["month_consumed_credits"] == 7 and target["credits_spent"] == 26
+    cash = client.get(
+        "/api/control/customers",
+        params={**params, "sort": "recharge", "limit": 25},
+        headers=headers,
+    ).json()["items"]
+    assert [row["total_recharge_fen"] for row in cash] == [20000, 11000] + [0] * 23
     assert target["success_rate_30d"] == 50 and target["low_balance"] is True
     target = client.get(
         "/api/control/customers",
@@ -3184,8 +3214,11 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
             )
             assert export.status_code == 200, export.text
             assert [row["username"] for row in csv.DictReader(export.text.splitlines())] == ids
-            if sort == "last_active":
-                assert ids[0 if direction == "desc" else -1] == "scope-24"
+            ranked = ids if direction == "desc" else ids[::-1]
+            if sort == "recharge":
+                assert ranked[:2] == ["scope-5", "scope-8"]
+            if sort in ("last_active", "month_consumed"):
+                assert ranked[0] == "scope-24"
 
 
 def test_customer_overview_has_thirty_days_and_five_mixed_events(client: TestClient) -> None:
