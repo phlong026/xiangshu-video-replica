@@ -57,7 +57,6 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Callable
 from decimal import Decimal
 from typing import Literal, Never, cast
 
@@ -90,9 +89,10 @@ from app.admin_refund_funding import (
     record_refund_allocation,
 )
 from app.admin_write_contract import (
-    AdminWriteActor,
+    AdminService,
     DeferredHTTPWriteError,
     business_request_hash,
+    write_admin_audit,
 )
 from app.admin_write_contract import (
     AdminWriteContract as AdminWriteRequest,
@@ -102,9 +102,6 @@ from app.admin_write_contract import (
 )
 from app.admin_write_contract import (
     transaction_now_iso as _transaction_now_iso,
-)
-from app.admin_write_contract import (
-    write_with_idempotency as _shared_write_with_idempotency,
 )
 from app.auth import CurrentUser, Role
 from app.csv_export import spreadsheet_safe_cell
@@ -137,30 +134,6 @@ def _sqlite_lane() -> bool:
     from app.db_pg import DATABASE_URL_ENV
 
     return not bool(os.environ.get(DATABASE_URL_ENV, "").strip())
-
-
-def _write_with_idempotency(
-    request: Request,
-    response: Response,
-    actor: AdminWriteActor,
-    body: AdminWriteRequest,
-    business: Callable[[psycopg.Connection, str], dict[str, object]],
-    *,
-    success_status: int = 201,
-    unavailable_code: str = "ADJUSTMENT_SERVICE_UNAVAILABLE",
-    unavailable_message: str = "Admin adjustments require the PostgreSQL runtime.",
-) -> dict[str, object]:
-    """The shared envelope bound to the customer lane's fail-closed defaults."""
-    return _shared_write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=success_status,
-        unavailable_code=unavailable_code,
-        unavailable_message=unavailable_message,
-    )
 
 
 def require_customer_target(conn: psycopg.Connection, user_id: str) -> int:
@@ -305,26 +278,18 @@ def _deny_admin_self_service(
     reason: str,
     request_id: str,
 ) -> Never:
-    conn.execute(
-        """
-        INSERT INTO audit_logs
-            (id, actor_user_id, action, entity_type, entity_id, metadata_json)
-        VALUES (%s, %s, 'security.admin_self_service_denied', 'user', %s, %s)
-        """,
-        (
-            str(uuid.uuid4()),
-            actor_user_id,
-            target_user_id,
-            json.dumps(
-                {
-                    "attempted_action": attempted_action,
-                    "reason": reason,
-                    "request_id": request_id,
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            ),
-        ),
+    write_admin_audit(
+        conn,
+        actor_user_id=actor_user_id,
+        action="security.admin_self_service_denied",
+        entity_type="user",
+        entity_id=target_user_id,
+        metadata={
+            "attempted_action": attempted_action,
+            "reason": reason,
+            "request_id": request_id,
+        },
+        compact=True,
     )
     raise DeferredHTTPWriteError(
         403,
@@ -412,6 +377,15 @@ def _customer_unit_price_payload(
     }
 
 
+_adjustments = AdminService(
+    "ADJUSTMENT_SERVICE_UNAVAILABLE", "Admin adjustments require the PostgreSQL runtime."
+)
+_pricing = AdminService(
+    "CUSTOMER_PRICING_UNAVAILABLE", "Customer pricing requires the PostgreSQL runtime."
+)
+_write_with_idempotency = _adjustments.write
+
+
 @router.get(
     "/customers/{user_id}/unit-price",
     response_model=CustomerUnitPriceResponse,
@@ -421,15 +395,8 @@ def read_customer_unit_price(
     actor: AdminReader,
 ) -> dict[str, object]:
     del actor
-    try:
-        with pg_transaction() as conn:
-            return _customer_unit_price_payload(conn, user_id=user_id)
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "CUSTOMER_PRICING_UNAVAILABLE",
-            "Customer pricing requires the PostgreSQL runtime.",
-        ) from exc
+    with _pricing.transaction() as conn:
+        return _customer_unit_price_payload(conn, user_id=user_id)
 
 
 @router.put(
@@ -494,45 +461,27 @@ def update_customer_unit_price(
                 "effective_unit_price_fen": value["unit_price_fen"],
             }
 
-        conn.execute(
-            """
-            INSERT INTO audit_logs
-                (id, actor_user_id, action, entity_type, entity_id, metadata_json)
-            VALUES (%s, %s, %s, 'customer_unit_price', %s, %s)
-            """,
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                action,
-                user_id,
-                json.dumps(
-                    {
-                        "old_unit_price_fen": current["custom_unit_price_fen"],
-                        "new_unit_price_fen": unit_price_fen,
-                        "price_change": {
-                            "before": price_state(current),
-                            "after": price_state(updated),
-                        },
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action=action,
+            entity_type="customer_unit_price",
+            entity_id=user_id,
+            metadata={
+                "old_unit_price_fen": current["custom_unit_price_fen"],
+                "new_unit_price_fen": unit_price_fen,
+                "price_change": {
+                    "before": price_state(current),
+                    "after": price_state(updated),
+                },
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return updated
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code="CUSTOMER_PRICING_UNAVAILABLE",
-        unavailable_message="Customer pricing requires the PostgreSQL runtime.",
-    )
+    return _pricing.write(request, response, actor, body, business)
 
 
 # ---------------------------------------------------------------------------
@@ -1059,35 +1008,28 @@ def list_admin_adjustments(
     bounded_limit, bounded_offset = page_bounds(limit, offset, max_limit=MAX_LIST_LIMIT)
     order_by = "aa.created_at DESC, aa.id DESC" if sort == "desc" else "aa.created_at, aa.id"
 
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
-                       aa.source_document_type, aa.source_document_ref,
-                       aa.reason, aa.request_id, aa.created_at,
-                       COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
-                       COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
-                       admin_user.username, aa.balance_after, aa.balance_before
-                FROM admin_adjustments aa
-                JOIN users admin_user ON admin_user.id=aa.admin_user_id
-                {_ADJUSTMENT_ORDER_AND_LEDGER_JOINS}
-                WHERE aa.target_user_id = %s
-                ORDER BY {order_by}
-                {PAGE_CLAUSE}
-                """,  # noqa: S608 -- direction is selected from the Literal above.
-                (user_id, bounded_limit, bounded_offset),
-            ).fetchall()
-            total_row = conn.execute(
-                "SELECT COUNT(*) FROM admin_adjustments WHERE target_user_id = %s",
-                (user_id,),
-            ).fetchone()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "ADJUSTMENT_SERVICE_UNAVAILABLE",
-            "Admin adjustments require the PostgreSQL runtime.",
-        ) from exc
+    with _adjustments.transaction() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
+                   aa.source_document_type, aa.source_document_ref,
+                   aa.reason, aa.request_id, aa.created_at,
+                   COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
+                   COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
+                   admin_user.username, aa.balance_after, aa.balance_before
+            FROM admin_adjustments aa
+            JOIN users admin_user ON admin_user.id=aa.admin_user_id
+            {_ADJUSTMENT_ORDER_AND_LEDGER_JOINS}
+            WHERE aa.target_user_id = %s
+            ORDER BY {order_by}
+            {PAGE_CLAUSE}
+            """,  # noqa: S608 -- direction is selected from the Literal above.
+            (user_id, bounded_limit, bounded_offset),
+        ).fetchall()
+        total_row = conn.execute(
+            "SELECT COUNT(*) FROM admin_adjustments WHERE target_user_id = %s",
+            (user_id,),
+        ).fetchone()
 
     items = [
         {
@@ -1153,33 +1095,26 @@ def list_all_admin_adjustments(
         JOIN users admin_user ON admin_user.id = aa.admin_user_id
         JOIN users target_user ON target_user.id = aa.target_user_id
     """
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
-                       admin_user.username, aa.target_user_id, target_user.username,
-                       aa.source_document_type, aa.source_document_ref, aa.reason,
-                       aa.request_id, aa.created_at,
-                       COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
-                       COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
-                        aa.balance_after, aa.balance_before, target_user.display_name
-                {joins}
-                {where}
-                ORDER BY aa.created_at DESC, aa.id DESC {PAGE_CLAUSE}
-                """,  # noqa: S608
-                (*params, bounded_limit, bounded_offset),
-            ).fetchall()
-            total_row = conn.execute(
-                f"SELECT COUNT(*) {joins} {where}",  # noqa: S608
-                params,
-            ).fetchone()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "ADJUSTMENT_SERVICE_UNAVAILABLE",
-            "Admin adjustments require the PostgreSQL runtime.",
-        ) from exc
+    with _adjustments.transaction() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
+                   admin_user.username, aa.target_user_id, target_user.username,
+                   aa.source_document_type, aa.source_document_ref, aa.reason,
+                   aa.request_id, aa.created_at,
+                   COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
+                   COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
+                    aa.balance_after, aa.balance_before, target_user.display_name
+            {joins}
+            {where}
+            ORDER BY aa.created_at DESC, aa.id DESC {PAGE_CLAUSE}
+            """,  # noqa: S608
+            (*params, bounded_limit, bounded_offset),
+        ).fetchall()
+        total_row = conn.execute(
+            f"SELECT COUNT(*) {joins} {where}",  # noqa: S608
+            params,
+        ).fetchone()
     return {
         "items": [
             {
@@ -1257,81 +1192,72 @@ def export_adjustments_csv(
             "Admin adjustments require the PostgreSQL runtime.",
         )
 
-    try:
-        with pg_transaction() as conn:
-            decision = consume_rate_limit(
-                conn,
-                dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
-                identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
-                limit=control_export_account_limit(),
-                window_seconds=rate_limit_window_seconds(),
+    with _adjustments.transaction() as conn:
+        decision = consume_rate_limit(
+            conn,
+            dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
+            identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
+            limit=control_export_account_limit(),
+            window_seconds=rate_limit_window_seconds(),
+        )
+        if not decision.allowed:
+            raise _http(
+                429,
+                "CONTROL_EXPORT_RATE_LIMITED",
+                "Too many ledger exports; retry after the cooldown.",
             )
-            if not decision.allowed:
-                raise _http(
-                    429,
-                    "CONTROL_EXPORT_RATE_LIMITED",
-                    "Too many ledger exports; retry after the cooldown.",
-                )
-            clauses: list[str] = []
-            params: list[object] = []
-            if actor_username.strip():
-                clauses.append("admin_user.username ILIKE %s")
-                params.append(f"%{actor_username.strip()}%")
-            if target_username.strip():
-                clauses.append(
-                    "(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)"
-                )
-                params.extend((f"%{target_username.strip()}%", f"%{target_username.strip()}%"))
-            if source_document_type.strip():
-                clauses.append("aa.source_document_type = %s")
-                params.append(source_document_type.strip())
-            append_admin_date_filters(
-                clauses,
-                params,
-                column="aa.created_at",
-                created_from=created_from,
-                created_to=created_to,
-            )
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            rows = conn.execute(
-                "SELECT aa.created_at, admin_user.username, target_user.username, "
-                "aa.source_document_type, aa.source_document_ref, aa.reason, "
-                "COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0) "
-                "FROM admin_adjustments aa "
-                + _ADJUSTMENT_ORDER_AND_LEDGER_JOINS
-                + " JOIN users admin_user ON admin_user.id = aa.admin_user_id "
-                + "JOIN users target_user ON target_user.id = aa.target_user_id "
-                + f"{where} ORDER BY aa.created_at DESC, aa.id DESC LIMIT %s",
-                (*params, max(1, min(limit, 5000))),
-            ).fetchall()
-            write_audit(
-                BusinessConnection.postgres(conn),
-                actor=CurrentUser(
-                    id=actor.user_id,
-                    username=actor.username,
-                    display_name=actor.display_name,
-                    role=cast(Role, actor.role),
-                ),
-                action="control.export",
-                entity_type="control_ledger",
-                entity_id="admin_adjustments",
-                metadata={
-                    "filters": {
-                        "actor_username": actor_username,
-                        "target_username": target_username,
-                        "source_document_type": source_document_type,
-                        "created_from": created_from,
-                        "created_to": created_to,
-                    },
-                    "limit": limit,
+        clauses: list[str] = []
+        params: list[object] = []
+        if actor_username.strip():
+            clauses.append("admin_user.username ILIKE %s")
+            params.append(f"%{actor_username.strip()}%")
+        if target_username.strip():
+            clauses.append("(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)")
+            params.extend((f"%{target_username.strip()}%", f"%{target_username.strip()}%"))
+        if source_document_type.strip():
+            clauses.append("aa.source_document_type = %s")
+            params.append(source_document_type.strip())
+        append_admin_date_filters(
+            clauses,
+            params,
+            column="aa.created_at",
+            created_from=created_from,
+            created_to=created_to,
+        )
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = conn.execute(
+            "SELECT aa.created_at, admin_user.username, target_user.username, "
+            "aa.source_document_type, aa.source_document_ref, aa.reason, "
+            "COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0) "
+            "FROM admin_adjustments aa "
+            + _ADJUSTMENT_ORDER_AND_LEDGER_JOINS
+            + " JOIN users admin_user ON admin_user.id = aa.admin_user_id "
+            + "JOIN users target_user ON target_user.id = aa.target_user_id "
+            + f"{where} ORDER BY aa.created_at DESC, aa.id DESC LIMIT %s",
+            (*params, max(1, min(limit, 5000))),
+        ).fetchall()
+        write_audit(
+            BusinessConnection.postgres(conn),
+            actor=CurrentUser(
+                id=actor.user_id,
+                username=actor.username,
+                display_name=actor.display_name,
+                role=cast(Role, actor.role),
+            ),
+            action="control.export",
+            entity_type="control_ledger",
+            entity_id="admin_adjustments",
+            metadata={
+                "filters": {
+                    "actor_username": actor_username,
+                    "target_username": target_username,
+                    "source_document_type": source_document_type,
+                    "created_from": created_from,
+                    "created_to": created_to,
                 },
-            )
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "ADJUSTMENT_SERVICE_UNAVAILABLE",
-            "Admin adjustments require the PostgreSQL runtime.",
-        ) from exc
+                "limit": limit,
+            },
+        )
 
     buffer = io_mod.StringIO()
     writer = csv_mod.writer(buffer)
@@ -1418,21 +1344,16 @@ def suspend_customer(
                 )
                 or revoked
             )
-        conn.execute(
-            """
-            INSERT INTO audit_logs
-                (id, actor_user_id, action, entity_type, entity_id, metadata_json)
-            VALUES (%s, %s, 'customer.suspend', 'user', %s, %s)
-            """,
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                user_id,
-                json.dumps(
-                    {"reason": reason, "request_id": request_id, "session_revoked": revoked},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="customer.suspend",
+            entity_type="user",
+            entity_id=user_id,
+            metadata=json.dumps(
+                {"reason": reason, "request_id": request_id, "session_revoked": revoked},
+                ensure_ascii=False,
+                sort_keys=True,
             ),
         )
         logger.info(
@@ -1449,7 +1370,7 @@ def suspend_customer(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(request, response, actor, body, business, success_status=200)
+    return _write_with_idempotency(request, response, actor, body, business)
 
 
 @router.post("/customers/{user_id}/resume", status_code=200)
@@ -1481,26 +1402,21 @@ def resume_customer(
                 "request_id": request_id,
             }
         conn.execute("UPDATE users SET is_active = 1 WHERE id = %s", (user_id,))
-        conn.execute(
-            """
-            INSERT INTO audit_logs
-                (id, actor_user_id, action, entity_type, entity_id, metadata_json)
-            VALUES (%s, %s, 'customer.resume', 'user', %s, %s)
-            """,
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                user_id,
-                json.dumps(
-                    {"reason": reason, "request_id": request_id},
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="customer.resume",
+            entity_type="user",
+            entity_id=user_id,
+            metadata=json.dumps(
+                {"reason": reason, "request_id": request_id},
+                ensure_ascii=False,
+                sort_keys=True,
             ),
         )
         return {"user_id": user_id, "is_active": 1, "request_id": request_id}
 
-    return _write_with_idempotency(request, response, actor, body, business, success_status=200)
+    return _write_with_idempotency(request, response, actor, body, business)
 
 
 # 列表排序（方案 P1 客户管理）：经营字段可排序；激活时间为既有默认。
@@ -1907,121 +1823,114 @@ def export_customers_csv(
             "Customer management requires the PostgreSQL runtime.",
         )
 
-    try:
-        with pg_transaction() as conn:
-            decision = consume_rate_limit(
-                conn,
-                dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
-                identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
-                limit=control_export_account_limit(),
-                window_seconds=rate_limit_window_seconds(),
+    with AdminService(
+        "CUSTOMER_SERVICE_UNAVAILABLE", "Customer management requires the PostgreSQL runtime."
+    ).transaction() as conn:
+        decision = consume_rate_limit(
+            conn,
+            dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
+            identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
+            limit=control_export_account_limit(),
+            window_seconds=rate_limit_window_seconds(),
+        )
+        if not decision.allowed:
+            raise _http(
+                429,
+                "CONTROL_EXPORT_RATE_LIMITED",
+                "Too many ledger exports; retry after the cooldown.",
             )
-            if not decision.allowed:
-                raise _http(
-                    429,
-                    "CONTROL_EXPORT_RATE_LIMITED",
-                    "Too many ledger exports; retry after the cooldown.",
-                )
-            clauses: list[str] = [
-                "(aca.code_id IS NOT NULL OR (u.role = 'customer' AND "
-                "u.registration_source IN ('self_register', 'activation_code')))"
-            ]
-            params: list[object] = []
-            if username.strip():
-                # 与列表端点同口径：关键字同时匹配用户名与公司名称，否则
-                # 「按公司名筛出客户再导出」会得到只有表头的空 CSV。
-                literal = (
-                    username.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                )
-                clauses.append("(u.username ILIKE %s OR u.display_name ILIKE %s)")
-                params.append(f"%{literal}%")
-                params.append(f"%{literal}%")
-            # PR #85 review P2: the UI dropdown sends lowercase status values
-            # while the database enum is uppercase — normalize server-side so
-            # every caller (not just this console) matches real rows instead
-            # of exporting a header-only CSV.
-            normalized_status = status.strip().upper() if status else ""
-            if normalized_status:
-                clauses.append(f"{_CUSTOMER_STATUS_SQL} = %s")
-                params.append(normalized_status)
-            append_admin_date_filters(
-                clauses,
-                params,
-                column="aca.activated_at",
-                created_from=created_from,
-                created_to=created_to,
-            )
-            if balance_min is not None:
-                clauses.append("COALESCE(w.available_credits, 0) >= %s")
-                params.append(max(0, balance_min))
-            if balance_max is not None:
-                clauses.append("COALESCE(w.available_credits, 0) <= %s")
-                params.append(max(0, balance_max))
-            append_annotation_filters(clauses, params, tag, owner_user_id)
-            low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
-            append_attention_filter(clauses, params, attention, low_balance_threshold)
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            # Same list sort/filter, including customer-level attention across all pages.
-            export_joins = (
-                CUSTOMER_METRICS_JOINS
-                + f"""
-              LEFT JOIN (SELECT user_id, SUM(amount_fen) AS total_fen
-                FROM recharge_orders ro WHERE status='PAID' AND {CASH_ORDER_ELIGIBLE}
-                GROUP BY user_id) recharge
-                ON recharge.user_id=u.id
-              LEFT JOIN (SELECT user_id, SUM(-reserved_delta) AS credits
-                FROM wallet_transactions WHERE type='SETTLE'
-                  AND created_at::timestamp AT TIME ZONE 'UTC' >=
-                    date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
-                    AT TIME ZONE 'Asia/Shanghai' GROUP BY user_id) month_spend
-                ON month_spend.user_id=u.id
-            """
-            )
-            order_sql = _CUSTOMER_SORTS[sort]
-            if direction == "asc":
-                order_sql = order_sql.replace(" DESC", " ASC")
-            rows = conn.execute(
-                CUSTOMER_FACTS_CTE + "SELECT u.username, u.display_name, "
-                "COALESCE(ac.masked_code, '账号注册'), aca.activated_at, "
-                f"{_CUSTOMER_STATUS_SQL} "
-                + CUSTOMER_ACCOUNT_FROM
-                + export_joins
-                + f"{where} ORDER BY {order_sql} LIMIT %s",
-                (*params, max(1, min(limit, 5000))),
-            ).fetchall()
-            write_audit(
-                BusinessConnection.postgres(conn),
-                actor=CurrentUser(
-                    id=actor.user_id,
-                    username=actor.username,
-                    display_name=actor.display_name,
-                    role=cast(Role, actor.role),
-                ),
-                action="control.export",
-                entity_type="control_ledger",
-                entity_id="customers",
-                metadata={
-                    "filters": {
-                        "status": normalized_status,
-                        "username": username,
-                        "created_from": created_from,
-                        "created_to": created_to,
-                        "balance_min": balance_min,
-                        "balance_max": balance_max,
-                        "attention": attention,
-                        "low_balance_threshold": low_balance_threshold,
-                        "sort": sort,
-                        "direction": direction,
-                    },
-                    "limit": limit,
+        clauses: list[str] = [
+            "(aca.code_id IS NOT NULL OR (u.role = 'customer' AND "
+            "u.registration_source IN ('self_register', 'activation_code')))"
+        ]
+        params: list[object] = []
+        if username.strip():
+            # 与列表端点同口径：关键字同时匹配用户名与公司名称，否则
+            # 「按公司名筛出客户再导出」会得到只有表头的空 CSV。
+            literal = username.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("(u.username ILIKE %s OR u.display_name ILIKE %s)")
+            params.append(f"%{literal}%")
+            params.append(f"%{literal}%")
+        # PR #85 review P2: the UI dropdown sends lowercase status values
+        # while the database enum is uppercase — normalize server-side so
+        # every caller (not just this console) matches real rows instead
+        # of exporting a header-only CSV.
+        normalized_status = status.strip().upper() if status else ""
+        if normalized_status:
+            clauses.append(f"{_CUSTOMER_STATUS_SQL} = %s")
+            params.append(normalized_status)
+        append_admin_date_filters(
+            clauses,
+            params,
+            column="aca.activated_at",
+            created_from=created_from,
+            created_to=created_to,
+        )
+        if balance_min is not None:
+            clauses.append("COALESCE(w.available_credits, 0) >= %s")
+            params.append(max(0, balance_min))
+        if balance_max is not None:
+            clauses.append("COALESCE(w.available_credits, 0) <= %s")
+            params.append(max(0, balance_max))
+        append_annotation_filters(clauses, params, tag, owner_user_id)
+        low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
+        append_attention_filter(clauses, params, attention, low_balance_threshold)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        # Same list sort/filter, including customer-level attention across all pages.
+        export_joins = (
+            CUSTOMER_METRICS_JOINS
+            + f"""
+          LEFT JOIN (SELECT user_id, SUM(amount_fen) AS total_fen
+            FROM recharge_orders ro WHERE status='PAID' AND {CASH_ORDER_ELIGIBLE}
+            GROUP BY user_id) recharge
+            ON recharge.user_id=u.id
+          LEFT JOIN (SELECT user_id, SUM(-reserved_delta) AS credits
+            FROM wallet_transactions WHERE type='SETTLE'
+              AND created_at::timestamp AT TIME ZONE 'UTC' >=
+                date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
+                AT TIME ZONE 'Asia/Shanghai' GROUP BY user_id) month_spend
+            ON month_spend.user_id=u.id
+        """
+        )
+        order_sql = _CUSTOMER_SORTS[sort]
+        if direction == "asc":
+            order_sql = order_sql.replace(" DESC", " ASC")
+        rows = conn.execute(
+            CUSTOMER_FACTS_CTE + "SELECT u.username, u.display_name, "
+            "COALESCE(ac.masked_code, '账号注册'), aca.activated_at, "
+            f"{_CUSTOMER_STATUS_SQL} "
+            + CUSTOMER_ACCOUNT_FROM
+            + export_joins
+            + f"{where} ORDER BY {order_sql} LIMIT %s",
+            (*params, max(1, min(limit, 5000))),
+        ).fetchall()
+        write_audit(
+            BusinessConnection.postgres(conn),
+            actor=CurrentUser(
+                id=actor.user_id,
+                username=actor.username,
+                display_name=actor.display_name,
+                role=cast(Role, actor.role),
+            ),
+            action="control.export",
+            entity_type="control_ledger",
+            entity_id="customers",
+            metadata={
+                "filters": {
+                    "status": normalized_status,
+                    "username": username,
+                    "created_from": created_from,
+                    "created_to": created_to,
+                    "balance_min": balance_min,
+                    "balance_max": balance_max,
+                    "attention": attention,
+                    "low_balance_threshold": low_balance_threshold,
+                    "sort": sort,
+                    "direction": direction,
                 },
-            )
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "CUSTOMER_SERVICE_UNAVAILABLE",
-            "Customer management requires the PostgreSQL runtime.",
-        ) from exc
+                "limit": limit,
+            },
+        )
 
     buffer = io_mod.StringIO()
     writer = csv_mod.writer(buffer)

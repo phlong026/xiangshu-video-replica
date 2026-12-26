@@ -23,7 +23,7 @@ from app.admin_auth_routes import (
     admin_to_current_user,
 )
 from app.admin_export_guard import guard_admin_export
-from app.admin_write_contract import AdminWriteContract, write_with_idempotency
+from app.admin_write_contract import AdminService, AdminWriteContract, write_with_idempotency
 from app.billing_catalog import (
     SERVICES,
     RetailPrice,
@@ -229,15 +229,8 @@ def confirm_revenue_batch(
             )
         return {"confirmed_count": len(payload.items), "confirmed_revenue_fen": str(total)}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="BILLING_REVIEW_UNAVAILABLE",
-        unavailable_message="账务核对暂不可用。",
+    return AdminService("BILLING_REVIEW_UNAVAILABLE", "账务核对暂不可用。").write(
+        request, response, actor, payload, business
     )
 
 
@@ -275,15 +268,8 @@ def update_review(
         )
         return result
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="BILLING_REVIEW_UNAVAILABLE",
-        unavailable_message="凭证核对暂不可用。",
+    return AdminService("BILLING_REVIEW_UNAVAILABLE", "凭证核对暂不可用。").write(
+        request, response, actor, payload, business
     )
 
 
@@ -490,15 +476,8 @@ def update_tariff(
         )
         return admin_catalog_response(conn)
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="PRICING_UNAVAILABLE",
-        unavailable_message="计价配置暂不可用。",
+    return AdminService("PRICING_UNAVAILABLE", "计价配置暂不可用。").write(
+        request, response, actor, payload, business
     )
 
 
@@ -936,13 +915,6 @@ def append_evidence(
             )
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="BILLING_EVIDENCE_UNAVAILABLE",
-        unavailable_message="核对记录暂不可用。",
+    return AdminService("BILLING_EVIDENCE_UNAVAILABLE", "核对记录暂不可用。").write(
+        request, response, actor, payload, business
     )

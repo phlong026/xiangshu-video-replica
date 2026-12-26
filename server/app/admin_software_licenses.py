@@ -28,6 +28,7 @@ from app.admin_write_contract import (
     AdminWriteContract,
     http_error,
     require_write_contract,
+    write_admin_audit,
     write_with_idempotency,
 )
 from app.db_pg import pg_transaction
@@ -57,15 +58,14 @@ def _audit(
     request_id: str,
     details: dict[str, object] | None = None,
 ) -> None:
-    conn.execute(
-        "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-        "VALUES (%s, %s, %s, 'software_license', %s, %s)",
-        (
-            str(uuid4()),
-            actor.user_id,
-            f"admin.software_license.{action}",
-            license_id,
-            json.dumps({"reason": reason.strip(), "request_id": request_id, **(details or {})}),
+    write_admin_audit(
+        conn,
+        actor_user_id=actor.user_id,
+        action=f"admin.software_license.{action}",
+        entity_type="software_license",
+        entity_id=license_id,
+        metadata=json.dumps(
+            {"reason": reason.strip(), "request_id": request_id, **(details or {})}
         ),
     )
 

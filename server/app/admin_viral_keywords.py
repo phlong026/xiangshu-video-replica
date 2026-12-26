@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 from typing import Any
-from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, Request, Response
@@ -13,7 +12,12 @@ from pydantic import ConfigDict, Field
 
 from app.admin_auth_routes import AdminReader, ContentWriter
 from app.admin_dates import SHANGHAI
-from app.admin_write_contract import AdminWriteContract, http_error, write_with_idempotency
+from app.admin_write_contract import (
+    AdminService,
+    AdminWriteContract,
+    http_error,
+    write_admin_audit,
+)
 from app.billing_reports import date_bounds
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
@@ -148,17 +152,13 @@ def save_rows(
         "updated_at=now() WHERE id=1",
         (json.dumps([row.model_dump() for row in rows], ensure_ascii=False), actor.user_id),
     )
-    raw.execute(
-        "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-        "VALUES(%s,%s,%s,'viral_keyword','keywords',%s)",
-        (
-            str(uuid4()),
-            actor.user_id,
-            action,
-            json.dumps(
-                {"reason": reason, "request_id": request_id, "change": change}, ensure_ascii=False
-            ),
-        ),
+    write_admin_audit(
+        raw,
+        actor_user_id=actor.user_id,
+        action=action,
+        entity_type="viral_keyword",
+        entity_id="keywords",
+        metadata={"reason": reason, "request_id": request_id, "change": change},
     )
 
 
@@ -203,15 +203,8 @@ def edit_keyword(
         )
         return {"updated": True, "item": replacement.model_dump()}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="RUNTIME_SETTINGS_SERVICE_UNAVAILABLE",
-        unavailable_message="关键词更新暂不可用。",
+    return AdminService("RUNTIME_SETTINGS_SERVICE_UNAVAILABLE", "关键词更新暂不可用。").write(
+        request, response, actor, payload, business
     )
 
 
@@ -250,13 +243,6 @@ def add_keywords(
             "total": len(rows) + len(added),
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="RUNTIME_SETTINGS_SERVICE_UNAVAILABLE",
-        unavailable_message="关键词新增暂不可用。",
+    return AdminService("RUNTIME_SETTINGS_SERVICE_UNAVAILABLE", "关键词新增暂不可用。").write(
+        request, response, actor, payload, business
     )

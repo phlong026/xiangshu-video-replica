@@ -54,10 +54,11 @@ from app.admin_viral_platform_probe import router as platform_probe_router
 from app.admin_viral_resources import router as resource_router
 from app.admin_viral_upload import router as upload_router
 from app.admin_write_contract import (
+    AdminService,
     AdminWriteContract,
     http_error,
     require_write_contract,
-    write_with_idempotency,
+    write_admin_audit,
 )
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
@@ -346,6 +347,11 @@ def _read_keyword_rows(conn: psycopg.Connection) -> list[dict[str, str]]:
     return [item for item in raw if isinstance(item, dict)]
 
 
+_runtime = AdminService(
+    RUNTIME_SETTINGS_SERVICE_UNAVAILABLE, RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE
+)
+
+
 @router.post("/viral/keywords", status_code=200)
 def add_viral_keyword(
     payload: ViralKeywordAddRequest,
@@ -374,35 +380,21 @@ def add_viral_keyword(
             "updated_by_user_id=%s, updated_at=CURRENT_TIMESTAMP WHERE id=1",
             (json.dumps(rows, ensure_ascii=False), actor.user_id),
         )
-        conn.execute(
-            """INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
-            VALUES(%s,%s,'viral_runtime.keyword_add','viral_keyword',%s,%s)""",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{payload.platform}:{payload.keyword.strip()}",
-                json.dumps(
-                    {
-                        "category": payload.category.strip(),
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_runtime.keyword_add",
+            entity_type="viral_keyword",
+            entity_id=f"{payload.platform}:{payload.keyword.strip()}",
+            metadata={
+                "category": payload.category.strip(),
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+            },
         )
         return {"added": True, "total": len(rows), "request_id": request_id}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 @router.post("/viral/keywords/delete", status_code=200)
@@ -428,31 +420,17 @@ def delete_viral_keyword(
             "updated_by_user_id=%s, updated_at=CURRENT_TIMESTAMP WHERE id=1",
             (json.dumps(remaining, ensure_ascii=False), actor.user_id),
         )
-        conn.execute(
-            """INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
-            VALUES(%s,%s,'viral_runtime.keyword_delete','viral_keyword',%s,%s)""",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{payload.platform}:{payload.keyword.strip()}",
-                json.dumps(
-                    {"reason": payload.reason.strip(), "request_id": request_id},
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_runtime.keyword_delete",
+            entity_type="viral_keyword",
+            entity_id=f"{payload.platform}:{payload.keyword.strip()}",
+            metadata={"reason": payload.reason.strip(), "request_id": request_id},
         )
         return {"deleted": True, "total": len(remaining), "request_id": request_id}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 def _viral_settings_audit_snapshot(conn: psycopg.Connection) -> dict[str, object]:
@@ -643,47 +621,31 @@ def update_viral_runtime(
             for field, value in after.items()
             if before.get(field) != value
         }
-        conn.execute(
-            """
-            INSERT INTO audit_logs (
-                id, actor_user_id, action, entity_type, entity_id, metadata_json
-            ) VALUES (%s, %s, 'viral_runtime.update', 'viral_runtime_controls', '1', %s)
-            """,
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "collection_enabled": payload.collection_enabled,
-                        "import_enabled": payload.import_enabled,
-                        "keywords": [item.model_dump() for item in payload.keywords]
-                        if payload.keywords is not None
-                        else None,
-                        "per_keyword_limit": payload.per_keyword_limit,
-                        "collection_interval_days": payload.collection_interval_days,
-                        "collection_time": payload.collection_time,
-                        "before": before,
-                        "after": after,
-                        "changes": changes,
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_runtime.update",
+            entity_type="viral_runtime_controls",
+            entity_id="1",
+            metadata={
+                "collection_enabled": payload.collection_enabled,
+                "import_enabled": payload.import_enabled,
+                "keywords": [item.model_dump() for item in payload.keywords]
+                if payload.keywords is not None
+                else None,
+                "per_keyword_limit": payload.per_keyword_limit,
+                "collection_interval_days": payload.collection_interval_days,
+                "collection_time": payload.collection_time,
+                "before": before,
+                "after": after,
+                "changes": changes,
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+            },
         )
         return _viral_runtime_response(conn).model_dump()
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 @router.patch(
@@ -727,42 +689,25 @@ def update_viral_video_availability(
                 "WHERE platform=%s AND video_id=%s",
                 (platform, video_id),
             )
-        conn.execute(
-            """
-            INSERT INTO audit_logs (
-                id, actor_user_id, action, entity_type, entity_id, metadata_json
-            ) VALUES (%s, %s, 'viral_video.availability_update', 'viral_video', %s, %s)
-            """,
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{platform}:{video_id}",
-                json.dumps(
-                    {
-                        "platform": platform,
-                        "video_id": video_id,
-                        "status": payload.status,
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_video.availability_update",
+            entity_type="viral_video",
+            entity_id=f"{platform}:{video_id}",
+            metadata={
+                "platform": platform,
+                "video_id": video_id,
+                "status": payload.status,
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+            },
         )
         return ViralAvailabilityResponse(
             platform=platform, video_id=video_id, status=payload.status
         ).model_dump()
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 @router.get("/viral/collection/estimate")
@@ -824,33 +769,23 @@ def collect_viral_now(
                 "VIRAL_COLLECTION_BUSY",
                 "已有采集任务在队列或运行中，请等它完成后再立即采集。",
             )
-        conn.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_collection.collect_now','viral_runtime_controls','1',%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "request_id": request_id,
-                        "reason": payload.reason.strip(),
-                        "estimate": estimate,
-                    }
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_collection.collect_now",
+            entity_type="viral_runtime_controls",
+            entity_id="1",
+            metadata=json.dumps(
+                {
+                    "request_id": request_id,
+                    "reason": payload.reason.strip(),
+                    "estimate": estimate,
+                }
             ),
         )
         return {"queued": True}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=202,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business, success_status=202)
 
 
 class ViralCurationRequest(AdminWriteContract):
@@ -1663,26 +1598,21 @@ def search_viral_videos_for_admin(
                 for video in enriched
                 if (video.platform, video.video_id) in by_key
             ]
-        conn.execute(
-            """INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
-            VALUES(%s,%s,'viral_video.admin_search','viral_video',%s,%s)""",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{payload.platform}:{keyword}",
-                json.dumps(
-                    {
-                        "keyword": keyword,
-                        "platform": payload.platform,
-                        "time_range": payload.time_range,
-                        "cursor_present": bool((payload.cursor or "").strip()),
-                        "results": len(items),
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_video.admin_search",
+            entity_type="viral_video",
+            entity_id=f"{payload.platform}:{keyword}",
+            metadata={
+                "keyword": keyword,
+                "platform": payload.platform,
+                "time_range": payload.time_range,
+                "cursor_present": bool((payload.cursor or "").strip()),
+                "results": len(items),
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+            },
         )
         completed = conn.execute(
             "UPDATE viral_collection_batches SET run_status='SUCCEEDED',"
@@ -1708,16 +1638,7 @@ def search_viral_videos_for_admin(
         }
 
     try:
-        return write_with_idempotency(
-            request,
-            response,
-            actor,
-            payload,
-            business,
-            success_status=200,
-            unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-            unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-        )
+        return _runtime.write(request, response, actor, payload, business)
     except Exception:
         if batch_id is not None:
             fail_admin_search_record(
@@ -1925,25 +1846,20 @@ def import_viral_link_for_admin(
             (video.platform, video.video_id),
         ).fetchone()
         items = [_collected_video_payload(dict(found))] if found is not None else []
-        conn.execute(
-            """INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
-            VALUES(%s,%s,'viral_video.admin_link_import','viral_video',%s,%s)""",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{video.platform}:{video.video_id}",
-                json.dumps(
-                    {
-                        "platform": video.platform,
-                        "video_id": video.video_id,
-                        "archive_queued": archive_queued,
-                        "is_new": (video.platform, video.video_id) in inserted,
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_video.admin_link_import",
+            entity_type="viral_video",
+            entity_id=f"{video.platform}:{video.video_id}",
+            metadata={
+                "platform": video.platform,
+                "video_id": video.video_id,
+                "archive_queued": archive_queued,
+                "is_new": (video.platform, video.video_id) in inserted,
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+            },
         )
         return {
             "items": items,
@@ -1952,16 +1868,7 @@ def import_viral_link_for_admin(
             "archiveQueued": archive_queued,
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=202,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business, success_status=202)
 
 
 def _enqueue_archive_batch(
@@ -2052,25 +1959,19 @@ def _enqueue_archive_batch(
     if queued is None:
         raise RuntimeError("viral archive batch enqueue did not persist")
     task_id = str(queued[0])
-    conn.execute(
-        """INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
-        VALUES(%s,%s,%s,'viral_video',%s,%s)""",
-        (
-            str(uuid.uuid4()),
-            actor_user_id,
-            audit_action,
-            f"{platform}:{','.join(video_ids)}",
-            json.dumps(
-                {
-                    "request_id": request_id,
-                    "reason": reason,
-                    "task_id": task_id,
-                    "video_ids": video_ids,
-                    "feature_after": bool(feature_after),
-                },
-                ensure_ascii=False,
-            ),
-        ),
+    write_admin_audit(
+        conn,
+        actor_user_id=actor_user_id,
+        action=audit_action,
+        entity_type="viral_video",
+        entity_id=f"{platform}:{','.join(video_ids)}",
+        metadata={
+            "request_id": request_id,
+            "reason": reason,
+            "task_id": task_id,
+            "video_ids": video_ids,
+            "feature_after": bool(feature_after),
+        },
     )
     return task_id
 
@@ -2127,30 +2028,19 @@ def archive_collected_viral_video(
         if queued is None:
             raise RuntimeError("viral archive task enqueue did not persist")
         task_id = str(queued[0])
-        conn.execute(
-            """INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
-            VALUES(%s,%s,'viral_video.archive','viral_video',%s,%s)""",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{platform}:{video_id}",
-                json.dumps(
-                    {"request_id": request_id, "reason": payload.reason.strip(), "task_id": task_id}
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_video.archive",
+            entity_type="viral_video",
+            entity_id=f"{platform}:{video_id}",
+            metadata=json.dumps(
+                {"request_id": request_id, "reason": payload.reason.strip(), "task_id": task_id}
             ),
         )
         return {"task_id": task_id, "queued": True}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=202,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business, success_status=202)
 
 
 @router.post("/viral/videos/wechat_channels/{video_id:path}/statistics")
@@ -2221,27 +2111,20 @@ def refresh_collected_wechat_statistics(
             "statistics_retry_at": retry,
             "statistics_status": status,
         }
-        raw.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_video.statistics','viral_video',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"wechat_channels:{video_id}",
-                json.dumps({**result, "reason": payload.reason.strip(), "request_id": request_id}),
+        write_admin_audit(
+            raw,
+            actor_user_id=actor.user_id,
+            action="viral_video.statistics",
+            entity_type="viral_video",
+            entity_id=f"wechat_channels:{video_id}",
+            metadata=json.dumps(
+                {**result, "reason": payload.reason.strip(), "request_id": request_id}
             ),
         )
         return result
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="VIRAL_STATISTICS_UNAVAILABLE",
-        unavailable_message="互动数据暂时无法获取，请稍后重试。",
+    return AdminService("VIRAL_STATISTICS_UNAVAILABLE", "互动数据暂时无法获取，请稍后重试。").write(
+        request, response, actor, payload, business
     )
 
 
@@ -2621,22 +2504,17 @@ def curate_collected_viral_video(
                 video_id,
             ),
         )
-        conn.execute(
-            """INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
-            VALUES(%s,%s,'viral_video.curation','viral_video',%s,%s)""",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{platform}:{video_id}",
-                json.dumps(
-                    {
-                        "action": payload.action,
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_video.curation",
+            entity_type="viral_video",
+            entity_id=f"{platform}:{video_id}",
+            metadata={
+                "action": payload.action,
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+            },
         )
         if payload.action == "feature":
             record_content_stage(
@@ -2659,16 +2537,7 @@ def curate_collected_viral_video(
             "deleted": payload.action in ("delete", "block"),
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 class ViralBatchTarget(BaseModel):
@@ -2771,16 +2640,7 @@ def curate_collected_viral_videos_batch(
                 "task_ids": task_ids,
             }
 
-        return write_with_idempotency(
-            request,
-            response,
-            actor,
-            payload,
-            business_prepare,
-            success_status=200,
-            unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-            unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-        )
+        return _runtime.write(request, response, actor, payload, business_prepare)
 
     def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
         require_cost_snapshot(conn, payload.expected_cost_snapshot)
@@ -2980,24 +2840,18 @@ def curate_collected_viral_videos_batch(
                     stage="homepage",
                 )
             entity_id = f"{target.platform}:{target.video_id}"
-            conn.execute(
-                """INSERT INTO audit_logs(
-                    id,actor_user_id,action,entity_type,entity_id,metadata_json
-                ) VALUES(%s,%s,'viral_video.curation','viral_video',%s,%s)""",
-                (
-                    str(uuid.uuid4()),
-                    actor.user_id,
-                    entity_id,
-                    json.dumps(
-                        {
-                            "action": payload.action,
-                            "reason": payload.reason.strip(),
-                            "request_id": request_id,
-                            "batch": True,
-                        },
-                        ensure_ascii=False,
-                    ),
-                ),
+            write_admin_audit(
+                conn,
+                actor_user_id=actor.user_id,
+                action="viral_video.curation",
+                entity_type="viral_video",
+                entity_id=entity_id,
+                metadata={
+                    "action": payload.action,
+                    "reason": payload.reason.strip(),
+                    "request_id": request_id,
+                    "batch": True,
+                },
             )
             updated.append(
                 {
@@ -3063,16 +2917,7 @@ def curate_collected_viral_videos_batch(
             "items": updated,
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 class ViralHomepageOrderRequest(AdminWriteContract):
@@ -3208,36 +3053,22 @@ def reorder_viral_homepage(
                 "UPDATE viral_videos SET homepage_rank=%s WHERE platform=%s AND video_id=%s",
                 (rank, payload.platform, ident),
             )
-        conn.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_homepage.reorder','viral_homepage',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                payload.platform,
-                json.dumps(
-                    {
-                        "before": current,
-                        "after": payload.video_ids,
-                        "reason": payload.reason,
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_homepage.reorder",
+            entity_type="viral_homepage",
+            entity_id=payload.platform,
+            metadata={
+                "before": current,
+                "after": payload.video_ids,
+                "reason": payload.reason,
+                "request_id": request_id,
+            },
         )
         return {"platform": payload.platform, "video_ids": payload.video_ids}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 @router.patch("/viral/homepage/{platform}/{video_id:path}/schedule")
@@ -3268,26 +3099,21 @@ def schedule_viral_homepage(
             "WHERE platform=%s AND video_id=%s",
             (payload.starts_at, payload.ends_at, platform, video_id),
         )
-        conn.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_homepage.schedule','viral_video',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{platform}:{video_id}",
-                json.dumps(
-                    {
-                        "before": [str(v) if v else None for v in row],
-                        "after": [
-                            payload.starts_at.isoformat() if payload.starts_at else None,
-                            payload.ends_at.isoformat() if payload.ends_at else None,
-                        ],
-                        "reason": payload.reason,
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_homepage.schedule",
+            entity_type="viral_video",
+            entity_id=f"{platform}:{video_id}",
+            metadata={
+                "before": [str(v) if v else None for v in row],
+                "after": [
+                    payload.starts_at.isoformat() if payload.starts_at else None,
+                    payload.ends_at.isoformat() if payload.ends_at else None,
+                ],
+                "reason": payload.reason,
+                "request_id": request_id,
+            },
         )
         return {
             "platform": platform,
@@ -3296,16 +3122,7 @@ def schedule_viral_homepage(
             "ends_at": payload.ends_at.isoformat() if payload.ends_at else None,
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 @router.get("/viral/overview")
@@ -3469,25 +3286,18 @@ def update_queue_mode(
                 actor.user_id,
             ),
         )
-        conn.execute(
-            """
-            INSERT INTO audit_logs (
-                id, actor_user_id, action, entity_type, entity_id, metadata_json
-            ) VALUES (%s, %s, 'runtime_settings.update', 'runtime_settings', '1', %s)
-            """,
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "fair_queue_enabled": payload.fair_queue_enabled,
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                        "setting": "queue_mode",
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="runtime_settings.update",
+            entity_type="runtime_settings",
+            entity_id="1",
+            metadata={
+                "fair_queue_enabled": payload.fair_queue_enabled,
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+                "setting": "queue_mode",
+            },
         )
         row = conn.execute(
             "SELECT fair_queue_enabled FROM runtime_settings WHERE id = 1"
@@ -3496,16 +3306,7 @@ def update_queue_mode(
             fair_queue_enabled=bool(row[0]) if row is not None else False
         ).model_dump()
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 @router.get("/viral/recycle")
@@ -3592,23 +3393,18 @@ def restore_viral_video(
             "updated_by_user_id=excluded.updated_by_user_id,updated_at=now()",
             (platform, video_id, payload.reason.strip(), actor.user_id),
         )
-        conn.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_video.restore','viral_video',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                f"{platform}:{video_id}",
-                json.dumps(
-                    {
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                        "deleted_at": row[0].isoformat(),
-                        "homepage_featured": False,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_video.restore",
+            entity_type="viral_video",
+            entity_id=f"{platform}:{video_id}",
+            metadata={
+                "reason": payload.reason.strip(),
+                "request_id": request_id,
+                "deleted_at": row[0].isoformat(),
+                "homepage_featured": False,
+            },
         )
         return {
             "platform": platform,
@@ -3617,16 +3413,7 @@ def restore_viral_video(
             "homepage_featured": False,
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)
 
 
 def _homepage_order_revision(rows: Sequence[Mapping[str, object]]) -> str:
@@ -3685,27 +3472,22 @@ def move_viral_homepage(
         revision = _homepage_order_revision(
             [{"video_id": ident, "homepage_rank": rank} for rank, ident in enumerate(ids, 1)]
         )
-        conn.execute(
-            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json) "
-            "VALUES(%s,%s,'viral_homepage.reorder','viral_homepage',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                payload.platform,
-                json.dumps(
-                    {
-                        "video_id": payload.video_id,
-                        "before_position": previous_position,
-                        "after_position": payload.position,
-                        "total": len(ids),
-                        "reason": payload.reason,
-                        "previous_revision": payload.expected_revision,
-                        "revision": revision,
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="viral_homepage.reorder",
+            entity_type="viral_homepage",
+            entity_id=payload.platform,
+            metadata={
+                "video_id": payload.video_id,
+                "before_position": previous_position,
+                "after_position": payload.position,
+                "total": len(ids),
+                "reason": payload.reason,
+                "previous_revision": payload.expected_revision,
+                "revision": revision,
+                "request_id": request_id,
+            },
         )
         return {
             "platform": payload.platform,
@@ -3714,13 +3496,4 @@ def move_viral_homepage(
             "revision": revision,
         }
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE,
-        unavailable_message=RUNTIME_SETTINGS_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _runtime.write(request, response, actor, payload, business)

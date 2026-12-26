@@ -18,13 +18,11 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from app.admin_audit_business import audit_changes, provider_audit_changes
 from app.admin_dates import append_admin_date_filters
 from app.admin_write_contract import (
+    AdminService,
     AdminWriteContract,
 )
 from app.admin_write_contract import (
     require_write_contract as _require_write_contract,
-)
-from app.admin_write_contract import (
-    write_with_idempotency as _write_with_idempotency,
 )
 from app.auth import Database, Role
 from app.billing_catalog import SERVICES
@@ -534,16 +532,9 @@ def _run_control_settings_write(
     def pg_business(raw_conn: psycopg.Connection, request_id: str) -> dict[str, object]:
         return business(BusinessConnection.postgres(raw_conn), request_id)
 
-    return _write_with_idempotency(
-        request,
-        response,
-        _ControlWriteActor(user_id=actor.id),
-        body,
-        pg_business,
-        success_status=200,
-        unavailable_code="CONTROL_SETTINGS_UNAVAILABLE",
-        unavailable_message="Control settings writes require the PostgreSQL runtime.",
-    )
+    return AdminService(
+        "CONTROL_SETTINGS_UNAVAILABLE", "Control settings writes require the PostgreSQL runtime."
+    ).write(request, response, _ControlWriteActor(user_id=actor.id), body, pg_business)
 
 
 def _invalid_settings_http(code: str, message: str) -> HTTPException:
@@ -2385,15 +2376,8 @@ def verify_reconciliation(
         )
         return {"state": "verified", "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        _ControlWriteActor(actor.id),
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="RECONCILIATION_UNAVAILABLE",
-        unavailable_message="对账核对暂不可用，请稍后重试。",
+    return AdminService("RECONCILIATION_UNAVAILABLE", "对账核对暂不可用，请稍后重试。").write(
+        request, response, _ControlWriteActor(actor.id), payload, business
     )
 
 

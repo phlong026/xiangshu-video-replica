@@ -18,9 +18,9 @@ from pydantic import Field
 from app.admin_auth_routes import AdminReader, AdminWriter, FundsWriter, admin_to_current_user
 from app.admin_write_contract import (
     IDEMPOTENCY_KEY_HEADER,
+    AdminService,
     AdminWriteContract,
     http_error,
-    write_with_idempotency,
 )
 from app.billing_reconciliation import (
     enqueue_stuck_billing_operations,
@@ -82,6 +82,9 @@ def trigger_scan(actor: AdminWriter) -> dict[str, int]:
     return {"enqueued": enqueued, **stats}
 
 
+_service = AdminService("BILLING_RECONCILE_UNAVAILABLE", "卡单对账暂不可用。")
+
+
 @router.post("/items/{item_id}/resolve")
 def resolve_item(
     item_id: str,
@@ -113,16 +116,7 @@ def resolve_item(
         )
         return result
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="BILLING_RECONCILE_UNAVAILABLE",
-        unavailable_message="卡单对账暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business)
 
 
 @router.post("/items/{item_id}/verify-generation", status_code=202)
@@ -182,13 +176,4 @@ def verify_generation(
         )
         return {"operation_id": str(job["id"])}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=202,
-        unavailable_code="BILLING_RECONCILE_UNAVAILABLE",
-        unavailable_message="卡单对账暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business, success_status=202)

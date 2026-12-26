@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 
@@ -25,8 +24,8 @@ from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.admin_auth_routes import AdminReader, SettingsWriter
+from app.admin_write_contract import AdminService, transaction_now_iso, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
-from app.admin_write_contract import transaction_now_iso, write_with_idempotency
 from app.api_errors import http_error
 from app.db_pg import pg_transaction
 
@@ -97,6 +96,9 @@ def read_registration_bonus_settings(
         return _load_snapshot(conn)
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.put("/settings/registration-bonus", response_model=RegistrationBonusSettingsSnapshot)
 def update_registration_bonus_settings(
     body: RegistrationBonusSettingsUpdate,
@@ -114,25 +116,19 @@ def update_registration_bonus_settings(
             (body.bonus_credits, actor.user_id),
         )
         after = _load_snapshot(conn)
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'registration_bonus.settings.update', "
-            "'registration_bonus_settings', '1', %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "old": before.model_dump(),
-                        "new": after.model_dump(),
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="registration_bonus.settings.update",
+            entity_type="registration_bonus_settings",
+            entity_id="1",
+            metadata={
+                "old": before.model_dump(),
+                "new": after.model_dump(),
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "registration bonus settings updated: credits=%s actor=%s request=%s",
@@ -142,16 +138,7 @@ def update_registration_bonus_settings(
         )
         return after.model_dump()
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 def grant_registration_bonus(conn: psycopg.Connection, user_id: str) -> int:

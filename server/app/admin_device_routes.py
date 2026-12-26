@@ -39,11 +39,9 @@ from fastapi import APIRouter, Request, Response
 from app.admin_auth_routes import AdminReader, CustomerWriter
 from app.admin_customer_metrics import utc_text_timestamp
 from app.admin_write_contract import (
+    AdminService,
     AdminWriteContract,
     DeferredHTTPWriteError,
-)
-from app.admin_write_contract import (
-    write_with_idempotency as _write_with_idempotency,
 )
 from app.api_errors import http_error as _http
 from app.customer_device_service import (
@@ -368,6 +366,9 @@ def get_device_pairing(pairing_id: str, actor: AdminReader) -> dict[str, object]
 # ---------------------------------------------------------------------------
 
 
+_service = AdminService(DEVICE_SERVICE_UNAVAILABLE, DEVICE_SERVICE_UNAVAILABLE_MESSAGE)
+
+
 @router.post("/device-pairings/{pairing_id}/approve")
 def admin_approve_device_pairing(
     pairing_id: str,
@@ -431,16 +432,7 @@ def admin_approve_device_pairing(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=DEVICE_SERVICE_UNAVAILABLE,
-        unavailable_message=DEVICE_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.post("/device-pairings/{pairing_id}/replace-device")
@@ -493,16 +485,7 @@ def admin_replace_device_pairing(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=DEVICE_SERVICE_UNAVAILABLE,
-        unavailable_message=DEVICE_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 # ---------------------------------------------------------------------------
@@ -550,16 +533,7 @@ def admin_unbind_device_route(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=DEVICE_SERVICE_UNAVAILABLE,
-        unavailable_message=DEVICE_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.post("/devices/{device_id}/revoke-credential")
@@ -602,13 +576,4 @@ def admin_revoke_device_credential(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=DEVICE_SERVICE_UNAVAILABLE,
-        unavailable_message=DEVICE_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)

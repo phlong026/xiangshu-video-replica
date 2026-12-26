@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -31,9 +30,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.admin_auth_routes import AdminReader, SettingsWriter
 from app.admin_dates import utc_timestamp_sql
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
-from app.admin_write_contract import write_with_idempotency
 from app.alert_policy import (
     AlertKey,
     FailureRule,
@@ -802,6 +801,9 @@ def read_alert_settings(response: Response, _actor: AdminReader) -> AlertSetting
         return _load_alert_settings_snapshot(BusinessConnection.postgres(raw))
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.put("/settings/alerts", response_model=AlertSettingsSnapshot)
 def update_alert_settings(
     body: AlertSettingsUpdate, request: Request, response: Response, actor: SettingsWriter
@@ -859,24 +861,19 @@ def update_alert_settings(
                 (json.dumps([v.model_dump() for v in body.failure_rules]),),
             )
         after = _load_alert_settings_snapshot(bridge)
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'alerts.settings.update', 'alert_settings', '1', %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "old": before.model_dump(),
-                        "new": after.model_dump(),
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="alerts.settings.update",
+            entity_type="alert_settings",
+            entity_id="1",
+            metadata={
+                "old": before.model_dump(),
+                "new": after.model_dump(),
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "alert settings updated: window=%s threshold=%s min_sample=%s recipient=%s "
@@ -892,16 +889,7 @@ def update_alert_settings(
         # request_id（它只走 X-Request-Id 头），审计里仍记请求 id。
         return after.model_dump()
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.get("/settings/alerts/recipient-candidates")

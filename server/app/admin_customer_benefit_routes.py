@@ -35,8 +35,8 @@ from app.admin_customer_routes import (
     _current_billing_snapshot,
     _deny_admin_self_service,
     _infer_pricing_scope,
-    _write_with_idempotency,
 )
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
 from app.admin_write_contract import transaction_now_iso as _transaction_now_iso
@@ -49,7 +49,6 @@ from app.customer_benefits import (
     list_customer_discounts,
     lock_customer_discounts,
 )
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 from app.db_portable import BusinessConnection
 from app.recharge_packages import build_package_snapshot, grant_discount_from_snapshot, read_package
 
@@ -109,22 +108,22 @@ def _write_discount_audit(
     discount_id: str,
     metadata: dict[str, object],
 ) -> None:
-    conn.execute(
-        "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, entity_id, "
-        "metadata_json) VALUES (%s, %s, %s, 'customer_discount', %s, %s)",
-        (
-            str(uuid.uuid4()),
-            actor_user_id,
-            action,
-            discount_id,
-            json.dumps(metadata, ensure_ascii=False, sort_keys=True, default=str),
-        ),
+    write_admin_audit(
+        conn,
+        actor_user_id=actor_user_id,
+        action=action,
+        entity_type="customer_discount",
+        entity_id=discount_id,
+        metadata=json.dumps(metadata, ensure_ascii=False, sort_keys=True, default=str),
     )
 
 
 # ---------------------------------------------------------------------------
 # 代客开通套餐（线下已付款）
 # ---------------------------------------------------------------------------
+
+
+_discounts = AdminService("CUSTOMER_DISCOUNT_UNAVAILABLE", "客户折扣暂不可用。")
 
 
 @router.post("/customers/{user_id}/package-grants", status_code=201)
@@ -288,15 +287,8 @@ def grant_customer_package(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=201,
-        unavailable_code="PACKAGE_GRANT_UNAVAILABLE",
-        unavailable_message="套餐开通暂不可用。",
+    return AdminService("PACKAGE_GRANT_UNAVAILABLE", "套餐开通暂不可用。").write(
+        request, response, actor, body, business, success_status=201
     )
 
 
@@ -311,11 +303,8 @@ def read_customer_discounts(
 ) -> dict[str, object]:
     del actor
     response.headers["Cache-Control"] = "no-store"
-    try:
-        with pg_transaction() as conn:
-            items = list_customer_discounts(conn, user_id)
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, "CUSTOMER_DISCOUNT_UNAVAILABLE", "客户折扣暂不可用。") from exc
+    with _discounts.transaction() as conn:
+        items = list_customer_discounts(conn, user_id)
     return {"items": [_discount_payload(item) for item in items]}
 
 
@@ -375,16 +364,7 @@ def create_customer_discount(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=201,
-        unavailable_code="CUSTOMER_DISCOUNT_UNAVAILABLE",
-        unavailable_message="客户折扣暂不可用。",
-    )
+    return _discounts.write(request, response, actor, body, business, success_status=201)
 
 
 @router.post("/customers/{user_id}/discounts/{discount_id}/deactivate")
@@ -432,13 +412,4 @@ def deactivate_customer_discount(
         )
         return {"discount_id": discount_id, "was_active": was_active, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code="CUSTOMER_DISCOUNT_UNAVAILABLE",
-        unavailable_message="客户折扣暂不可用。",
-    )
+    return _discounts.write(request, response, actor, body, business)

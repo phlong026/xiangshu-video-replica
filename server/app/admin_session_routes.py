@@ -17,7 +17,11 @@ from fastapi import APIRouter, Request, Response
 from pydantic import Field, StrictInt
 
 from app.admin_auth_routes import AdminReader, CustomerWriter
-from app.admin_write_contract import AdminWriteContract, transaction_now_iso, write_with_idempotency
+from app.admin_write_contract import (
+    AdminService,
+    AdminWriteContract,
+    transaction_now_iso,
+)
 from app.api_errors import http_error as _http
 from app.customer_session_service import ONLINE_SESSION_PREDICATE, revoke_session
 from app.db_pg import MissingDatabaseConfigError, pg_transaction
@@ -34,6 +38,9 @@ SESSION_SERVICE_UNAVAILABLE_MESSAGE = "Session management requires the PostgreSQ
 
 class SessionRevokeRequest(AdminWriteContract):
     session_epoch: StrictInt = Field(ge=1)
+
+
+_service = AdminService(SESSION_SERVICE_UNAVAILABLE, SESSION_SERVICE_UNAVAILABLE_MESSAGE)
 
 
 @router.post("/customer-sessions/{session_id}/revoke")
@@ -70,16 +77,7 @@ def revoke_customer_session(
         )
         return {"user_id": str(row[0]), "session_epoch": int(row[2]) + 1, "request_id": request_id}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=SESSION_SERVICE_UNAVAILABLE,
-        unavailable_message=SESSION_SERVICE_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.get("/customer-sessions/live")

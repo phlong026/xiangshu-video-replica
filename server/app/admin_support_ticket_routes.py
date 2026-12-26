@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import uuid
@@ -20,10 +19,9 @@ import psycopg
 from fastapi import APIRouter, Request, Response
 
 from app.admin_auth_routes import AdminReader, CustomerWriter
-from app.admin_customer_routes import _write_with_idempotency
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 
 router = APIRouter(prefix="/api/control", tags=["admin-support-tickets"])
 logger = logging.getLogger(__name__)
@@ -106,6 +104,9 @@ _TICKET_SELECT = """
 """
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.get("/support-tickets")
 def list_support_tickets(
     actor: AdminReader,
@@ -138,22 +139,19 @@ def list_support_tickets(
         clauses.append("(tu.username ILIKE %s OR tu.display_name ILIKE %s)")
         params.extend([f"%{username.strip()}%", f"%{username.strip()}%"])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                # 未结案在前、同组内按优先级（P0 最先），再按时间倒序。
-                _TICKET_SELECT + f"{where} ORDER BY (st.status='resolved'), st.priority, "
-                "st.created_at DESC "
-                "LIMIT %s OFFSET %s",
-                (*params, bounded_limit, bounded_offset),
-            ).fetchall()
-            total = conn.execute(
-                f"SELECT count(*) FROM support_tickets st "
-                f"LEFT JOIN users tu ON tu.id = st.target_user_id {where}",  # noqa: S608
-                params,
-            ).fetchone()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        rows = conn.execute(
+            # 未结案在前、同组内按优先级（P0 最先），再按时间倒序。
+            _TICKET_SELECT + f"{where} ORDER BY (st.status='resolved'), st.priority, "
+            "st.created_at DESC "
+            "LIMIT %s OFFSET %s",
+            (*params, bounded_limit, bounded_offset),
+        ).fetchall()
+        total = conn.execute(
+            f"SELECT count(*) FROM support_tickets st "
+            f"LEFT JOIN users tu ON tu.id = st.target_user_id {where}",  # noqa: S608
+            params,
+        ).fetchone()
     return {
         "items": [_ticket_row(row) for row in rows],
         "total": int(total[0]) if total else 0,
@@ -169,14 +167,11 @@ def list_ticket_handlers(actor: AdminReader) -> dict[str, object]:
     团队成员接口只对超管开放；指派工单是日常操作，这里只暴露名字与编号。
     """
     del actor
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                "SELECT id, username, COALESCE(display_name, '') FROM users "
-                "WHERE role = 'admin' AND is_active = 1 ORDER BY username"
-            ).fetchall()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        rows = conn.execute(
+            "SELECT id, username, COALESCE(display_name, '') FROM users "
+            "WHERE role = 'admin' AND is_active = 1 ORDER BY username"
+        ).fetchall()
     return {
         "items": [
             {"user_id": str(r[0]), "username": str(r[1]), "display_name": str(r[2])} for r in rows
@@ -224,37 +219,22 @@ def create_support_ticket(
                 related_ref,
             ),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'support_ticket.create',"
-            "'support_ticket',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                ticket_id,
-                json.dumps(
-                    {
-                        "category": body.category,
-                        "priority": body.priority,
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="support_ticket.create",
+            entity_type="support_ticket",
+            entity_id=ticket_id,
+            metadata={
+                "category": body.category,
+                "priority": body.priority,
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"id": ticket_id, "status": "open", "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.patch("/support-tickets/{ticket_id}")
@@ -326,34 +306,19 @@ def update_support_ticket(
             f"UPDATE support_tickets SET {', '.join(updates)}, updated_at=now() WHERE id=%s",  # noqa: S608
             tuple(params),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'support_ticket.update',"
-            "'support_ticket',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                ticket_id,
-                json.dumps(
-                    {
-                        "fields": updates,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="support_ticket.update",
+            entity_type="support_ticket",
+            entity_id=ticket_id,
+            metadata={
+                "fields": updates,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"id": ticket_id, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
