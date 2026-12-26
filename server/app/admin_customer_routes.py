@@ -54,6 +54,9 @@ of falling back to legacy control identity (the T12/T18 precedent).
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import json
 import logging
 import uuid
@@ -1210,6 +1213,54 @@ CUSTOMER_ACCOUNT_FROM = """
 """
 
 
+def _limit_ledger_export(conn: psycopg.Connection, actor: AdminExporter) -> None:
+    decision = consume_rate_limit(
+        conn,
+        dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
+        identifier=hashlib.sha256(actor.user_id.encode("utf-8")).hexdigest(),
+        limit=control_export_account_limit(),
+        window_seconds=rate_limit_window_seconds(),
+    )
+    if not decision.allowed:
+        raise _http(
+            429,
+            "CONTROL_EXPORT_RATE_LIMITED",
+            "Too many ledger exports; retry after the cooldown.",
+        )
+
+
+def _audit_ledger_export(
+    conn: psycopg.Connection, actor: AdminExporter, entity: str, limit: int, **filters: object
+) -> None:
+    # 限流、取数和审计必须留在同一事务。审计失败时不返回内容，也不扣额度。
+    write_audit(
+        BusinessConnection.postgres(conn),
+        actor=CurrentUser(
+            id=actor.user_id,
+            username=actor.username,
+            display_name=actor.display_name,
+            role=cast(Role, actor.role),
+        ),
+        action="control.export",
+        entity_type="control_ledger",
+        entity_id=entity,
+        metadata={"filters": filters, "limit": limit},
+    )
+
+
+def _ledger_csv(filename: str, header: list[str], rows: list[tuple[Any, ...]]) -> HttpResponse:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(header)
+    for row in rows:
+        writer.writerow([spreadsheet_safe_cell(str(value)) for value in row])
+    return HttpResponse(
+        content=buffer.getvalue().encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}.csv"'},
+    )
+
+
 @router.get("/adjustments.csv")
 def export_adjustments_csv(
     actor: AdminExporter,
@@ -1225,28 +1276,12 @@ def export_adjustments_csv(
     复用 customers.csv 的审计与限流模式：导出走 ``control.export`` 高敏审计，
     财务月度对账不再依赖逐页复制。
     """
-    import csv as csv_mod
-    import hashlib as hashlib_mod
-    import io as io_mod
-
     if _sqlite_lane():
         raise _adjustments_unavailable()
 
     try:
         with pg_transaction() as conn:
-            decision = consume_rate_limit(
-                conn,
-                dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
-                identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
-                limit=control_export_account_limit(),
-                window_seconds=rate_limit_window_seconds(),
-            )
-            if not decision.allowed:
-                raise _http(
-                    429,
-                    "CONTROL_EXPORT_RATE_LIMITED",
-                    "Too many ledger exports; retry after the cooldown.",
-                )
+            _limit_ledger_export(conn, actor)
             where, params = _adjustment_filters(
                 actor_username, target_username, source_document_type, created_from, created_to
             )
@@ -1259,34 +1294,22 @@ def export_adjustments_csv(
                 """,
                 (*params, max(1, min(limit, 5000))),
             ).fetchall()
-            write_audit(
-                BusinessConnection.postgres(conn),
-                actor=CurrentUser(
-                    id=actor.user_id,
-                    username=actor.username,
-                    display_name=actor.display_name,
-                    role=cast(Role, actor.role),
-                ),
-                action="control.export",
-                entity_type="control_ledger",
-                entity_id="admin_adjustments",
-                metadata={
-                    "filters": {
-                        "actor_username": actor_username,
-                        "target_username": target_username,
-                        "source_document_type": source_document_type,
-                        "created_from": created_from,
-                        "created_to": created_to,
-                    },
-                    "limit": limit,
-                },
+            _audit_ledger_export(
+                conn,
+                actor,
+                "admin_adjustments",
+                limit,
+                actor_username=actor_username,
+                target_username=target_username,
+                source_document_type=source_document_type,
+                created_from=created_from,
+                created_to=created_to,
             )
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _adjustments_unavailable() from exc
 
-    buffer = io_mod.StringIO()
-    writer = csv_mod.writer(buffer)
-    writer.writerow(
+    return _ledger_csv(
+        "adjustments",
         [
             "created_at",
             "actor_username",
@@ -1296,15 +1319,8 @@ def export_adjustments_csv(
             "reason",
             "amount_fen",
             "credits",
-        ]
-    )
-    for row in rows:
-        writer.writerow([spreadsheet_safe_cell(str(value)) for value in row])
-    payload = buffer.getvalue().encode("utf-8")
-    return HttpResponse(
-        content=payload,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="adjustments.csv"'},
+        ],
+        rows,
     )
 
 
@@ -1804,10 +1820,6 @@ def export_customers_csv(
     识别出的客户在导出件里又失去对应关系。``username`` 与列表端点同为关键字，
     同时匹配用户名与公司名称。
     """
-    import csv as csv_mod
-    import hashlib as hashlib_mod
-    import io as io_mod
-
     if _sqlite_lane():
         raise _http(
             503,
@@ -1817,19 +1829,7 @@ def export_customers_csv(
 
     try:
         with pg_transaction() as conn:
-            decision = consume_rate_limit(
-                conn,
-                dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
-                identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
-                limit=control_export_account_limit(),
-                window_seconds=rate_limit_window_seconds(),
-            )
-            if not decision.allowed:
-                raise _http(
-                    429,
-                    "CONTROL_EXPORT_RATE_LIMITED",
-                    "Too many ledger exports; retry after the cooldown.",
-                )
+            _limit_ledger_export(conn, actor)
             normalized_status = status.strip().upper() if status else ""
             clauses, params = _customer_filters(
                 username=username,
@@ -1857,32 +1857,21 @@ def export_customers_csv(
                 + f"{where} ORDER BY {order_sql} LIMIT %s",
                 (*params, max(1, min(limit, 5000))),
             ).fetchall()
-            write_audit(
-                BusinessConnection.postgres(conn),
-                actor=CurrentUser(
-                    id=actor.user_id,
-                    username=actor.username,
-                    display_name=actor.display_name,
-                    role=cast(Role, actor.role),
-                ),
-                action="control.export",
-                entity_type="control_ledger",
-                entity_id="customers",
-                metadata={
-                    "filters": {
-                        "status": normalized_status,
-                        "username": username,
-                        "created_from": created_from,
-                        "created_to": created_to,
-                        "balance_min": balance_min,
-                        "balance_max": balance_max,
-                        "attention": attention,
-                        "low_balance_threshold": low_balance_threshold,
-                        "sort": sort,
-                        "direction": direction,
-                    },
-                    "limit": limit,
-                },
+            _audit_ledger_export(
+                conn,
+                actor,
+                "customers",
+                limit,
+                status=normalized_status,
+                username=username,
+                created_from=created_from,
+                created_to=created_to,
+                balance_min=balance_min,
+                balance_max=balance_max,
+                attention=attention,
+                low_balance_threshold=low_balance_threshold,
+                sort=sort,
+                direction=direction,
             )
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(
@@ -1891,14 +1880,6 @@ def export_customers_csv(
             "Customer management requires the PostgreSQL runtime.",
         ) from exc
 
-    buffer = io_mod.StringIO()
-    writer = csv_mod.writer(buffer)
-    writer.writerow(["username", "display_name", "masked_code", "activated_at", "status"])
-    for row in rows:
-        writer.writerow([spreadsheet_safe_cell(str(value)) for value in row])
-    payload = buffer.getvalue().encode("utf-8")
-    return HttpResponse(
-        content=payload,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="customers.csv"'},
+    return _ledger_csv(
+        "customers", ["username", "display_name", "masked_code", "activated_at", "status"], rows
     )

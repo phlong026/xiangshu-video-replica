@@ -2762,6 +2762,34 @@ def test_customer_unit_price_requires_an_activated_customer(client: TestClient) 
     assert response.json()["detail"]["code"] == "CUSTOMER_NOT_FOUND"
 
 
+def test_ledger_exports_share_quota_and_rollback_on_audit_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import admin_customer_routes
+
+    headers = _admin_session(client)
+    monkeypatch.setattr(admin_customer_routes, "control_export_account_limit", lambda: 1)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("audit unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(admin_customer_routes, "write_audit", unavailable)
+        assert client.get("/api/control/adjustments.csv", headers=headers).status_code == 503
+
+    # 失败的导出不能扣额度，成功后另一张报表不能绕过同一账号的限流。
+    response = client.get("/api/control/customers.csv?limit=12", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-disposition"] == 'attachment; filename="customers.csv"'
+    denied = client.get("/api/control/adjustments.csv", headers=headers)
+    assert denied.status_code == 429
+    assert denied.json()["detail"]["code"] == "CONTROL_EXPORT_RATE_LIMITED"
+    assert _fetch_all(
+        "SELECT entity_type, entity_id, metadata_json::jsonb->>'limit' FROM audit_logs "
+        "WHERE action='control.export' AND actor_user_id='admin_u'"
+    ) == [("control_ledger", "customers", "12")]
+
+
 def test_customers_csv_export_is_audited_and_filtered(client: TestClient) -> None:
     """C6：客户列表导出走服务端，带 A2 审计与筛选."""
     admin = _admin_session(client)
