@@ -21,6 +21,8 @@ from app.db_portable import BusinessConnection
 from app.sub_account_permissions import enforce_sub_account_feature
 from app.sub_account_quota import enforce_sub_account_quota
 
+_WALLET_OWNER = "COALESCE((SELECT parent_user_id FROM users WHERE id=%s), %s)"
+
 
 def resolve_wallet_owner(conn: BusinessConnection, user_id: str) -> str:
     """The wallet that pays for this operator's work (T2.10).
@@ -30,10 +32,8 @@ def resolve_wallet_owner(conn: BusinessConnection, user_id: str) -> str:
     *actor* that submitted the work. Masters, and rows with no parent —
     including a vanished row — resolve to themselves.
     """
-    row = conn.execute("SELECT parent_user_id FROM users WHERE id = %s", (user_id,)).fetchone()
-    if row is not None and row[0] is not None:
-        return str(row[0])
-    return user_id
+    row = conn.execute(f"SELECT {_WALLET_OWNER}", (user_id, user_id)).fetchone()
+    return str(row[0])
 
 
 def accept_operation(
@@ -353,21 +353,14 @@ def finish_operation(
         return int(operation["charged_credits"])
     reserved = int(operation["reserved_credits"])
     refund = reserved - charged
-    if reserved:
-        # Always lock the wallet before funding lots, matching acceptance lock
-        # order. The payer is the master's wallet when the actor is a sub.
-        wallet_owner_id = resolve_wallet_owner(conn, str(operation["user_id"]))
-        conn.execute("SELECT user_id FROM wallets WHERE user_id=%s FOR UPDATE", (wallet_owner_id,))
+    returns: list[tuple[int, str]] = []
     revenue: Decimal | None = Decimal(0)
     remaining = charged
     for part in json.loads(str(operation["funding_json"])):
         consumed = min(remaining, part["credits"])
         returned = part["credits"] - consumed
         if returned and part["lot_id"]:
-            conn.execute(
-                "UPDATE billing_credit_lots SET remaining_credits=remaining_credits+%s WHERE id=%s",
-                (returned, part["lot_id"]),
-            )
+            returns.append((returned, part["lot_id"]))
         if consumed:
             if part["amount_fen"] is None:
                 revenue = None
@@ -375,38 +368,35 @@ def finish_operation(
                 revenue += Decimal(part["amount_fen"]) * consumed / part["lot_credits"]
         remaining -= consumed
     if reserved:
-        updated = conn.execute(
+        actor = str(operation["user_id"])
+        # 和预留路径保持相同锁序。显式 FOR UPDATE 先锁主钱包，再处理批次和流水。
+        wallet = conn.execute(
             "UPDATE wallets SET available_credits=available_credits+%s,"
-            "reserved_credits=reserved_credits-%s,"
-            "updated_at=now() WHERE user_id=%s AND reserved_credits>=%s",
-            (refund, reserved, wallet_owner_id, reserved),
-        )
-        if updated.rowcount != 1:
+            "reserved_credits=reserved_credits-%s,updated_at=now() "
+            f"WHERE user_id=(SELECT user_id FROM wallets WHERE user_id={_WALLET_OWNER} FOR UPDATE) "
+            "AND reserved_credits>=%s RETURNING user_id",
+            (refund, reserved, actor, actor, reserved),
+        ).fetchone()
+        if wallet is None:
             raise RuntimeError("钱包预留积分不一致")
-        if charged:
-            _ledger(
-                conn,
-                operation_id,
-                wallet_owner_id,
-                int(operation["billing_round"]),
-                "SETTLE",
-                0,
-                -charged,
-                snapshot,
-                actor_user_id=str(operation["user_id"]),
+        if returns:
+            conn.executemany(
+                "UPDATE billing_credit_lots SET remaining_credits=remaining_credits+%s WHERE id=%s",
+                returns,
             )
-        if refund:
-            _ledger(
-                conn,
-                operation_id,
-                wallet_owner_id,
-                int(operation["billing_round"]),
-                "RELEASE",
-                refund,
-                -refund,
-                snapshot,
-                actor_user_id=str(operation["user_id"]),
-            )
+        for kind, available, debit in (("SETTLE", 0, charged), ("RELEASE", refund, refund)):
+            if debit:
+                _ledger(
+                    conn,
+                    operation_id,
+                    str(wallet[0]),
+                    int(operation["billing_round"]),
+                    kind,
+                    available,
+                    -debit,
+                    snapshot,
+                    actor_user_id=actor,
+                )
     nominal = (
         Decimal(charged) * 100 / Decimal(str(snapshot["points_per_yuan"]))
         if snapshot["points_per_yuan"]
