@@ -1949,6 +1949,94 @@ def test_wrong_settlement_owner_blocks_legacy_parent_grant(route_state: str) -> 
         conn.rollback()
 
 
+def test_batch_replay_preserves_per_wallet_activity_and_owner(route_state: str) -> None:
+    """批量导入夹杂重放与历史补录，拒绝将代扣授权转给操作人。"""
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'b11-'||n,'customer_u','viral_detail','viral',
+                'viral-detail:'||owner||':douyin:id:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES (1,'internal_u'),(2,'customer_u'),(3,'internal_u')) v(n,owner)
+        """)
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            SELECT 'b11-'||n,owner,'SETTLE',0,-3,'b11-'||n,1,'b11-'||n,'internal',ts
+            FROM (VALUES (1,'internal_u','2025-01-02T00:00:00Z'),
+                         (2,'customer_u','2025-01-02T00:00:00Z'),
+                         (3,'internal_u','2025-01-01T09:00:00+08')) v(n,owner,ts)
+            WHERE n<=%s ON CONFLICT DO NOTHING
+        """
+        assert conn.execute(insert, (1,)).rowcount == 1
+        conn.commit()
+        for rollback in (True, False):
+            with conn.transaction(force_rollback=rollback):
+                assert conn.execute(insert, (3,)).rowcount == 2
+                assert conn.execute(insert, (3,)).rowcount == 0
+                assert conn.execute("""
+                    SELECT wallet_owner_id,video_id FROM admin_video_settlements
+                    WHERE operation_id LIKE 'b11-%' ORDER BY operation_id
+                """).fetchall() == [
+                    ("internal_u", "id:1"),
+                    ("customer_u", "id:2"),
+                    ("internal_u", "id:3"),
+                ]
+                assert conn.execute("""
+                    SELECT subject_id,first_at AT TIME ZONE 'UTC',last_at AT TIME ZONE 'UTC'
+                    FROM admin_activity_windows WHERE source='wallet_transactions'
+                      AND first_at >= '2025-01-01T00:00:00Z' AND last_at < '2025-01-03T00:00:00Z'
+                    ORDER BY 1
+                """).fetchall() == [
+                    ("customer_u", datetime(2025, 1, 2), datetime(2025, 1, 2)),
+                    ("internal_u", datetime(2025, 1, 1, 1), datetime(2025, 1, 2)),
+                ]
+
+
+def test_tied_customer_pages_keep_global_counts_and_task_corrections(client: TestClient) -> None:
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,created_at)
+            SELECT 'tie-'||n,'tie-'||n,'公司','customer','activation_code',now()-interval '40 days'
+            FROM generate_series(1,3) n;
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('tp','tie-2','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('tb','tp','tie-2','tb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,archive_status,
+                quality_status,created_at)
+            SELECT 'tt-'||n,'tb','demo','demo','SUCCEEDED','DIRECT','AUDIO_QUALITY_FAILED',now()
+            FROM generate_series(1,2) n
+        """)
+    headers = _admin_session(client, actor="auditor_u")
+
+    def page(**params):
+        response = client.get(
+            "/api/control/customers",
+            headers=headers,
+            params={"username": "tie-", "limit": 1, **params},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = page(direction="asc")
+    assert first["items"][0]["user_id"] == "tie-1"
+    assert page()["items"][0]["user_id"] == "tie-3"
+    counts = first["attention_counts"]
+    assert counts["recent_failure"] == 1
+    filtered = page(attention="recent_failure")
+    assert filtered["total"] == 1
+    assert filtered["items"] == page(offset=1)["items"]
+    assert filtered["items"][0]["generation_succeeded_30d"] == 2
+    assert filtered["items"][0]["generation_failed_7d"] == 2
+    assert page(attention="recent_failure", offset=1)["attention_counts"] == counts
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute(
+            "UPDATE generation_tasks SET created_at=now()-interval '31 days' WHERE batch_id='tb'"
+        )
+    assert page()["attention_counts"]["recent_failure"] == 0
+    assert page(offset=1)["items"][0]["generation_succeeded_30d"] == 0
+
+
 def test_batch_settlement_uses_complete_owner_prefix(route_state: str) -> None:
     with psycopg.connect(route_state) as conn:
         conn.execute("""
