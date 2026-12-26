@@ -16,7 +16,7 @@ from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE, NONCASH_ADJUSTMENT, OFF
 from app.admin_customer_metrics import utc_text_timestamp
 from app.admin_worker_observation_routes import queue_attention_count
 from app.billing_catalog import SERVICES, unconfigured_cost_services
-from app.billing_reports import UNMETERED_DELIVERED_CHARGE, date_bounds, statistics
+from app.billing_reports import date_bounds, statistics
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.viral_content_state import managed_source_sql, prepare_failed_sql
@@ -217,29 +217,6 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
 # 自定义区间上限：看板聚合按日/按客户展开，放开到无限区间会把全表扫进内存。
 _MAX_OVERVIEW_RANGE_DAYS = 366
 
-# 与 billing_reports.statistics 同一成本口径的底层事实：
-# 成本证据 = billing_effective_attempts；已交付却零调用证据的请求按 1 条待核对计。
-_FACTS_CTE = """
-WITH costs AS (
-  SELECT operation_id, COUNT(*) AS calls,
-         SUM(effective_cost_fen) AS known_cost,
-         COUNT(*) FILTER (WHERE effective_cost_fen IS NULL) AS unknown_cost
-  FROM billing_effective_attempts GROUP BY operation_id
-), facts AS (
-  SELECT o.user_id, o.service, o.state, o.effective_revenue_fen AS revenue_fen,
-         COALESCE(c.calls, 0) AS calls,
-         COALESCE(c.known_cost, 0) AS known_cost,
-         COALESCE(c.unknown_cost, 0) + CASE WHEN {unmetered} THEN 1 ELSE 0 END AS unknown_cost
-  FROM billing_effective_operations o LEFT JOIN costs c ON c.operation_id = o.id
-  WHERE COALESCE(o.completed_at, o.created_at) >= %s
-    AND COALESCE(o.completed_at, o.created_at) < %s
-)
-"""
-
-
-def _unmetered_expr() -> str:
-    return UNMETERED_DELIVERED_CHARGE.format(calls="COALESCE(c.calls, 0)")
-
 
 def _recharge_metrics(conn: Any, *, lower: Any, upper: Any) -> dict[str, int]:
     """充值实收与付费客户数（含线下开通：它同样落 PAID 的 recharge_orders）。
@@ -277,54 +254,52 @@ def _recharge_metrics(conn: Any, *, lower: Any, upper: Any) -> dict[str, int]:
     }
 
 
-def _consumption_facts(conn: Any, *, lower: Any, upper: Any) -> list[dict[str, Any]]:
-    """区间内按科目聚合的确认收入/已知成本/待核对计数（金额跳过缺证据行）。"""
-    rows = conn.execute(
-        _FACTS_CTE.format(unmetered=_unmetered_expr())
-        + """
-        SELECT service,
-               COALESCE(SUM(revenue_fen), 0) AS revenue_fen,
-               COALESCE(SUM(known_cost), 0) AS known_cost_fen,
-               COUNT(*) FILTER (WHERE state <> 'PENDING' AND unknown_cost > 0)
-                 AS unknown_cost_count,
-               COUNT(*) FILTER (WHERE state = 'PENDING') AS pending_count,
-               COUNT(*) FILTER (WHERE state <> 'PENDING' AND revenue_fen IS NULL)
-                 AS unknown_revenue_count
-        FROM facts
-        GROUP BY service
-        ORDER BY COALESCE(SUM(revenue_fen), 0) DESC,
-                 COALESCE(SUM(known_cost), 0) DESC, service
-        """,
-        (lower, upper),
-    ).fetchall()
-    result = []
-    for row in rows:
-        service = str(row["service"])
-        known = SERVICES.get(service)
-        result.append(
-            {
-                "service": service,
-                "label": known.name if known else service,
-                "revenue_fen": float(row["revenue_fen"] or 0),
-                "cost_fen": float(row["known_cost_fen"] or 0),
-                "unknown_cost_count": int(row["unknown_cost_count"] or 0),
-                "pending_count": int(row["pending_count"] or 0),
-                "unknown_revenue_count": int(row["unknown_revenue_count"] or 0),
-            }
-        )
-    return result
+def _known_amounts(item: dict[str, Any]) -> dict[str, Any]:
+    # 卡片与科目展示已有证据的金额，对账缺口另列；趋势则保留报表的空值。
+    return {
+        "revenue_fen": float(item["known_revenue_fen"] or 0),
+        "cost_fen": float(item["known_cost_fen"] or 0),
+        "unknown_cost_count": item["unknown_cost_count"],
+        "unknown_revenue_count": item["unknown_revenue_count"],
+        "pending_count": item["pending_count"],
+    }
+
+
+def _overview_totals(item: dict[str, Any]) -> dict[str, Any]:
+    margin = item["profit_margin"]
+    return {
+        **_known_amounts(item),
+        "legacy_cost_count": item["legacy_cost_count"],
+        "legacy_settlement_count": item["legacy_settlement_count"],
+        "gross_fen": _number_or_none(item["profit_fen"]),
+        "margin_pct": (
+            float(margin * 100) if margin is not None and item["known_revenue_fen"] > 0 else None
+        ),
+    }
+
+
+def _trend_amounts(item: dict[str, Any]) -> dict[str, Any]:
+    margin = item["profit_margin"]
+    return {
+        "revenue_fen": _number_or_none(item["revenue_fen"]),
+        "cost_fen": _number_or_none(item["cost_fen"]),
+        "known_revenue_fen": _number_or_none(item["known_revenue_fen"]),
+        "known_cost_fen": _number_or_none(item["known_cost_fen"]),
+        "margin_pct": float(margin * 100) if margin is not None else None,
+    }
 
 
 def _top_customers(conn: Any, *, lower: Any, upper: Any, limit: int = 10) -> list[dict[str, Any]]:
     rows = conn.execute(
-        _FACTS_CTE.format(unmetered=_unmetered_expr())
-        + """
+        """
         SELECT f.user_id, u.username,
                COALESCE(NULLIF(u.display_name, ''), u.username) AS display_name,
-               COALESCE(SUM(f.revenue_fen), 0) AS revenue_fen
-        FROM facts f JOIN users u ON u.id = f.user_id
+               COALESCE(SUM(f.effective_revenue_fen), 0) AS revenue_fen
+        FROM billing_effective_operations f JOIN users u ON u.id = f.user_id
+        WHERE COALESCE(f.completed_at,f.created_at) >= %s
+          AND COALESCE(f.completed_at,f.created_at) < %s
         GROUP BY f.user_id, u.username, u.display_name
-        ORDER BY COALESCE(SUM(f.revenue_fen), 0) DESC, f.user_id
+        ORDER BY COALESCE(SUM(f.effective_revenue_fen), 0) DESC, f.user_id
         LIMIT %s
         """,
         (lower, upper, limit),
@@ -437,13 +412,11 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
         business_conn = BusinessConnection.postgres(conn)
         cur_recharge = _recharge_metrics(business_conn, lower=lower, upper=upper)
         prev_recharge = _recharge_metrics(business_conn, lower=prev_lower, upper=prev_upper)
-        cur_modules = _consumption_facts(business_conn, lower=lower, upper=upper)
-        prev_modules = _consumption_facts(business_conn, lower=prev_lower, upper=prev_upper)
         top_customers = _top_customers(business_conn, lower=lower, upper=upper)
         prepaid_credits, prepaid_fen, prev_prepaid_credits, prev_prepaid_fen = _prepaid_snapshot(
             business_conn, since=prev_upper
         )
-        economics = statistics(business_conn, start=start, end=end, grain="day")
+        economics = statistics(business_conn, start=start, end=end, include_services=True)
         prev_economics = statistics(business_conn, start=prev_start, end=prev_end, grain="day")
         # ADM-16 月度趋势：无论当前查什么区间，始终附带近 6 个自然月（含当月）
         # 的按月汇总，看板不再只有"今日 + 近 7 日"两个时间维度。
@@ -453,74 +426,32 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
         monthly_economics = statistics(
             business_conn, start=month_span_start, end=month_end, grain="month"
         )
-        daily = [
+
+    modules = []
+    for item in economics["services"]:
+        service = item["service"]
+        known = SERVICES.get(service)
+        modules.append(
             {
-                "day": item["period"],
-                "revenue_fen": _number_or_none(item.get("revenue_fen")),
-                "cost_fen": _number_or_none(item.get("cost_fen")),
-                "known_revenue_fen": _number_or_none(item.get("known_revenue_fen")),
-                "known_cost_fen": _number_or_none(item.get("known_cost_fen")),
-                "margin_pct": (
-                    None
-                    if item.get("profit_margin") is None
-                    else float(item["profit_margin"] * 100)
-                ),
-                "unknown_cost_count": item.get("unknown_cost_count", 0),
-                "unknown_revenue_count": item.get("unknown_revenue_count", 0),
-                "pending_count": item.get("pending_count", 0),
-                "legacy_cost_count": item.get("legacy_cost_count", 0),
-                "legacy_settlement_count": item.get("legacy_settlement_count", 0),
+                "service": service,
+                "label": known.name if known else service,
+                **_known_amounts(item),
             }
-            for item in economics["periods"]
-        ]
-
-    def _consumption_totals(modules: list[dict[str, Any]]) -> dict[str, Any]:
-        return {
-            "revenue_fen": float(sum(Decimal(str(m["revenue_fen"])) for m in modules)),
-            "cost_fen": float(sum(Decimal(str(m["cost_fen"])) for m in modules)),
-            "unknown_cost_count": sum(m["unknown_cost_count"] for m in modules),
-            "pending_count": sum(m["pending_count"] for m in modules),
-            "unknown_revenue_count": sum(m["unknown_revenue_count"] for m in modules),
-        }
-
-    cur_totals = _consumption_totals(cur_modules)
-    prev_totals = _consumption_totals(prev_modules)
-    for totals, source in ((cur_totals, economics), (prev_totals, prev_economics)):
-        totals["legacy_cost_count"] = source["totals"].get("legacy_cost_count", 0)
-        totals["legacy_settlement_count"] = source["totals"].get("legacy_settlement_count", 0)
-    for totals in (cur_totals, prev_totals):
-        complete = not any(
-            totals[k]
-            for k in (
-                "unknown_cost_count",
-                "unknown_revenue_count",
-                "pending_count",
-                "legacy_cost_count",
-                "legacy_settlement_count",
-            )
         )
-        totals["gross_fen"] = (
-            float(Decimal(str(totals["revenue_fen"])) - Decimal(str(totals["cost_fen"])))
-            if complete
-            else None
-        )
-        totals["margin_pct"] = (
-            float(Decimal(str(totals["gross_fen"])) / Decimal(str(totals["revenue_fen"])) * 100)
-            if complete and totals["revenue_fen"] > 0
-            else None
-        )
-    monthly = [
+    daily = [
         {
-            "month": item["period"],
-            "revenue_fen": _number_or_none(item.get("revenue_fen")),
-            "cost_fen": _number_or_none(item.get("cost_fen")),
-            "known_revenue_fen": _number_or_none(item.get("known_revenue_fen")),
-            "known_cost_fen": _number_or_none(item.get("known_cost_fen")),
-            "margin_pct": (
-                None if item.get("profit_margin") is None else float(item["profit_margin"] * 100)
-            ),
+            "day": item["period"],
+            **_trend_amounts(item),
+            "unknown_cost_count": item["unknown_cost_count"],
+            "unknown_revenue_count": item["unknown_revenue_count"],
+            "pending_count": item["pending_count"],
+            "legacy_cost_count": item["legacy_cost_count"],
+            "legacy_settlement_count": item["legacy_settlement_count"],
         }
-        for item in monthly_economics["periods"]
+        for item in economics["periods"]
+    ]
+    monthly = [
+        {"month": item["period"], **_trend_amounts(item)} for item in monthly_economics["periods"]
     ]
     return {
         "start": start.isoformat(),
@@ -530,18 +461,18 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
         "monthly": monthly,
         "metrics": {
             **cur_recharge,
-            **cur_totals,
+            **_overview_totals(economics["totals"]),
             "prepaid_credits": prepaid_credits,
             "prepaid_fen": prepaid_fen,
         },
         "prev": {
             **prev_recharge,
-            **prev_totals,
+            **_overview_totals(prev_economics["totals"]),
             "prepaid_credits": prev_prepaid_credits,
             "prepaid_fen": prev_prepaid_fen,
         },
         "daily": daily,
-        "modules": cur_modules,
+        "modules": modules,
         "top_customers": top_customers,
     }
 

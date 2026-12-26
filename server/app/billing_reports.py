@@ -346,12 +346,19 @@ def statistics(
     module: str | None = None,
     provider: str | None = None,
     attention: BillingAttention | None = None,
+    include_services: bool = False,
 ) -> dict[str, Any]:
     if grain not in {"day", "week", "month", "year"}:
         raise HTTPException(422, detail="不支持的统计周期")
     lower, upper = date_bounds(start, end)
     unmetered = UNMETERED_DELIVERED_CHARGE.format(calls="c.calls")
     attention_predicate = _attention_predicate("c.unknown_cost", unmetered)
+    # 经营看板的本期科目与日趋势共用一次聚合，普通报表不增加分组。
+    service_order = (
+        ", COALESCE(sum(effective_revenue_fen),0) DESC, COALESCE(sum(known_cost),0) DESC, service"
+        if include_services
+        else ""
+    )
     rows = conn.execute(
         f"""
         WITH costs AS (
@@ -377,7 +384,7 @@ def statistics(
             AND {attention_predicate}
         )
         SELECT date_trunc(%s,COALESCE(completed_at,created_at) AT TIME ZONE 'Asia/Shanghai')
-          AS period,
+          AS period, {"service," if include_services else ""}
           count(*) AS operation_count, count(*) FILTER(WHERE charged_credits>0) AS charged_count,
           count(*) FILTER(WHERE reserved_credits=0) AS free_count,
           count(*) FILTER(WHERE state='PENDING') AS pending_count,
@@ -397,7 +404,8 @@ def statistics(
           sum(CASE WHEN unit='call' AND user_id IS NOT NULL THEN actual_units ELSE 0 END) AS calls,
           sum(CASE WHEN service IN ('video_768p','video_2k','oral') AND state='SUCCEEDED'
             THEN actual_units ELSE 0 END) AS video_seconds
-        FROM facts GROUP BY GROUPING SETS ((period),()) ORDER BY period NULLS LAST
+        FROM facts GROUP BY GROUPING SETS ((period),() {", (service)" if include_services else ""})
+        ORDER BY period NULLS LAST {service_order}
     """,
         (
             lower,
@@ -420,12 +428,18 @@ def statistics(
             grain,
         ),
     ).fetchall()
-    metrics = {
-        row["period"].date().isoformat() if row["period"] else None: {
-            key: value or 0 for key, value in dict(row).items() if key != "period"
-        }
-        for row in rows
-    }
+    metrics = {}
+    services = []
+    for row in rows:
+        values = dict(row)
+        period = values.pop("period")
+        # 业务操作的 service 非空，仅总计与时间分组在此列返回 NULL。
+        if values.get("service") is not None:
+            services.append(values)
+            continue
+        values.pop("service", None)
+        key = period.date().isoformat() if period else None
+        metrics[key] = {k: v or 0 for k, v in values.items()}
     # Old facts have no proven operation/provider attribution. Expose their date/customer
     # coverage even under service filters; never price them with today's tariff or count
     # the compatibility mirror of a linked attempt/settlement a second time.
@@ -501,6 +515,7 @@ def statistics(
         "start": start,
         "end": end,
         "totals": metrics[None],
+        **({"services": services} if include_services else {}),
         "periods": [metrics[key] for key in sorted(key for key in metrics if key is not None)],
         "legacy_scope": "date_and_customer",
         "basis": "已结算业务按结算日期统计，待结算业务按接单日期列出。"
