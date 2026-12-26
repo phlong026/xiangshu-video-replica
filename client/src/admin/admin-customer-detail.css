@@ -376,17 +376,6 @@
 .customers-table .customer-id-copy {
   width: 100%;
 }
-.customer-cell-date,
-.customer-cell-generation {
-  display: grid;
-  gap: 3px;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-.customer-cell-date small,
-.customer-cell-generation small {
-  color: var(--admin-muted);
-}
 /* 方案 P2-3：列表标签列与详情标注区共用的小 pill / 空占位。 */
 .customer-cell-tags {
   display: inline-flex;
@@ -523,13 +512,6 @@
   display: flex;
   gap: 8px;
   justify-content: flex-end;
-}
-
-/* 吊销为终态不可逆操作，比解绑更强，用危险色区分（同 admin-sessions__revoke 口径）。 */
-.admin-shell--control button.customer-devices__revoke {
-  border-color: #75483e;
-  color: #e78974;
-  background: transparent;
 }
 
 /* 方案 P0-3：客户详情「操作记录」（CustomerActivitySection），

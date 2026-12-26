@@ -325,17 +325,11 @@ html:has(.studio-shell) {
 .studio-stage .content-title h1 {
   margin-bottom: 8px;
 }
-.studio-stage .content-title .content-search {
-  margin-top: 0;
-}
 .studio-route-viral .studio-global-search {
   display: none;
 }
 .studio-route-viral .content-title {
   padding-right: 155px;
-}
-.studio-route-viral .content-title .content-search {
-  width: 400px;
 }
 .studio-route-viral .content-page {
   padding-top: 10px;
@@ -345,11 +339,6 @@ html:has(.studio-shell) {
 }
 .studio-route-viral .content-title p {
   margin: 0;
-}
-.studio-shell .content-search input {
-  border: none;
-  padding: 0;
-  background: none;
 }
 .studio-shell .studio-brand,
 .studio-shell .studio-tabs > button,
@@ -1094,34 +1083,6 @@ html:has(.studio-shell) {
 .studio-start .studio-link-action:hover {
   text-decoration: underline;
 }
-/* 工作台创作入口条：原侧边栏「新建创作」弹窗的四个创作方式 + 空白创作
-   在这里的落点（2026-10-31 信息架构精简，侧边栏不再放新建按钮）。 */
-.studio-create-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px 14px;
-  margin: 14px 0 0;
-  justify-content: center;
-}
-.studio-create-row-label {
-  flex: none;
-  color: #999c93;
-  font-size: var(--font-label);
-}
-.studio-create-row-items {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-}
-.studio-create-row-items > .studio-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 8px 14px;
-  font-size: var(--font-body);
-}
 .studio-status {
   color: #eec237;
   font-size: var(--font-body);
@@ -1719,9 +1680,6 @@ html:has(.studio-shell) {
 .studio-live-panel button:not(.studio-button) {
   border-radius: 6px;
 }
-.studio-live-panel .analysis-workspace {
-  min-height: 0;
-}
 @media (min-width: 1700px) {
   .studio-stage {
     /* 宽屏上限：≤2104px 视口内保持全宽贴边；更宽的 UltraWide 居中对称留白。
@@ -1882,12 +1840,8 @@ html:has(.studio-shell) {
   .studio-table {
     min-width: 780px;
   }
-  /* biome-ignore lint/style/noDescendingSpecificity: 与 hero 标题样式分层，重构另行任务 */
   .studio-stage .content-title {
     flex-wrap: wrap;
-  }
-  .studio-stage .content-title .content-search {
-    margin: 0;
   }
   .studio-picker-grid {
     grid-template-columns: 1fr 1fr;
@@ -1911,19 +1865,6 @@ html:has(.studio-shell) {
     transition: none;
     scroll-behavior: auto;
   }
-}
-
-/* C5 发布账号连接表单（第一阶段：账号授权） */
-.studio-publish-connect {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin-top: 16px;
-}
-.studio-publish-platform-options {
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
 }
 
 /* Keep task and recommended-video posters complete inside portrait surfaces. */
