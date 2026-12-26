@@ -78,7 +78,6 @@ from app.permissions import (
     write_audit,
 )
 from app.settings import SettingsRepository, SettingsUnavailableError
-from app.source_frames import latest_version as latest_version
 from app.storage import (
     StorageAdapter,
     StoredObject,
@@ -89,6 +88,13 @@ from app.storage import (
 from app.storyboard_facts import (
     CAMERA_MOTION_LABELS,
     subject_motion_phrase,
+)
+from app.versions import (
+    PROMPT_SOURCES,
+    VersionResponse,
+    check_sources,
+    latest_version,
+    latest_versions,
 )
 
 SCRIPT_KIND = "script"
@@ -905,17 +911,8 @@ def _fake_h3_result_content() -> bytes | None:
     return content
 
 
-class VersionResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
-    project_id: str
-    asset_id: str | None
-    kind: str
-    version_number: int
-    payload: dict[str, Any]
-    created_by_user_id: str | None
-    created_at: str
+class VersionResult(VersionResponse):
+    """保留已发布的 OpenAPI 类型名。"""
 
 
 class VersionState(BaseModel):
@@ -1088,19 +1085,51 @@ BatchStatusFilter = Literal[
 ]
 
 
-def require_latest_version(
+def _require_prompt_sources(
     conn: BusinessConnection,
-    *,
-    row: BusinessRow,
     project_id: str,
-    kind: str,
-    code: str,
-    message: str,
-    extra: dict[str, Any] | None = None,
+    context: PromptContext,
+    *,
+    snapshot: dict[str, Any] | None = None,
 ) -> None:
-    latest = latest_version(conn, project_id=project_id, kind=kind)
-    if latest is None or str(latest["id"]) != str(row["id"]):
-        raise generation_error(409, code, message, extra=extra)
+    # 优化回执忽略留空来源，提交的显式空字符串仍须走不存在校验。
+    sources = {}
+    for kind in PROMPT_SOURCES:
+        key = f"{kind}_version_id"
+        value = snapshot.get(key) if snapshot is not None else getattr(context, key)
+        if value is not None and (snapshot is None or value):
+            sources[kind] = value
+    for kind, current in check_sources(conn, project_id, sources).items():
+        if current is None:
+            raise generation_error(404, "VERSION_NOT_FOUND", "Version does not exist.")
+        if not current:
+            raise generation_error(
+                409,
+                "PROMPT_STALE",
+                "优化稿来源已更新，请重新合成最终提示词。"
+                if snapshot is not None
+                else "文案或分镜已更新，请重新合成最终提示词。",
+                extra={"stale_reasons": [f"{kind.upper()}_SUPERSEDED"]},
+            )
+        if snapshot is not None and getattr(context, f"{kind}_version_id") not in (
+            None,
+            sources[kind],
+        ):
+            raise generation_error(409, "PROMPT_CONTEXT_CHANGED", "优化稿与确认来源不同。")
+
+
+def require_current_version(
+    conn: BusinessConnection, *, project_id: str, version_id: str, kind: str, message: str
+) -> BusinessRow:
+    current = latest_version(conn, project_id, kind)
+    if current is not None and str(current["id"]) == version_id:
+        return current
+    # 先区分错误类型、越界或缺失的 404，只有本项目已被替换的版本才报过期。
+    require_version(conn, version_id=version_id, project_id=project_id, kind=kind)
+    name = "PROMPT" if kind == H3_PROMPT_KIND else kind.upper()
+    raise generation_error(
+        409, f"{name}_STALE", message, extra={"stale_reasons": [f"{name}_SUPERSEDED"]}
+    )
 
 
 def version_state(
@@ -1134,18 +1163,22 @@ def version_stale_reasons(conn: BusinessConnection, *, row: BusinessRow) -> list
     reasons: list[str] = []
 
     if kind == SCRIPT_KIND:
-        shot_card = latest_version(conn, project_id=project_id, kind="shot_card")
-        if shot_card is None or payload.get("shot_card_version_id") != str(shot_card["id"]):
-            reasons.append("SHOT_CARD_SUPERSEDED")
-        else:
-            reasons.extend(shot_card_stale_reasons(conn, row=shot_card))
-        return reasons
+        current = latest_versions(conn, project_id, "shot_card", "analysis", ids_only=("analysis",))
+        return _shot_reasons(current, payload.get("shot_card_version_id"))
 
     if kind != H3_PROMPT_KIND:
         return reasons
 
-    current_prompt = latest_version(conn, project_id=project_id, kind=H3_PROMPT_KIND)
-    if current_prompt is None or str(current_prompt["id"]) != str(row["id"]):
+    context = payload.get("prompt_context") or {}
+    script_id = payload.get("script_version_id") or context.get("script_version_id")
+    shot_id = payload.get("shot_card_version_id") or context.get("shot_card_version_id")
+    kinds = [H3_PROMPT_KIND]
+    if isinstance(script_id, str):
+        kinds.append(SCRIPT_KIND)
+    if isinstance(shot_id, str) or isinstance(script_id, str):
+        kinds.extend(("shot_card", "analysis"))
+    current = latest_versions(conn, project_id, *kinds, ids_only=(H3_PROMPT_KIND, "analysis"))
+    if H3_PROMPT_KIND not in current or str(current[H3_PROMPT_KIND]["id"]) != str(row["id"]):
         reasons.append("PROMPT_SUPERSEDED")
 
     frozen_template_version = payload.get("template_version")
@@ -1163,29 +1196,17 @@ def version_stale_reasons(conn: BusinessConnection, *, row: BusinessRow) -> list
     ):
         reasons.append("TEMPLATE_SUPERSEDED")
 
-    source_context = payload.get("prompt_context") or {}
-    frozen_script_id = payload.get("script_version_id") or source_context.get("script_version_id")
-    if isinstance(frozen_script_id, str):
-        script = latest_version(conn, project_id=project_id, kind=SCRIPT_KIND)
-        if script is None or frozen_script_id != str(script["id"]):
+    if isinstance(script_id, str):
+        script = current.get(SCRIPT_KIND)
+        if script is None or script_id != str(script["id"]):
             reasons.append("SCRIPT_SUPERSEDED")
         else:
-            reasons.extend(version_stale_reasons(conn, row=script))
-
-    frozen_shot_card_id = payload.get("shot_card_version_id") or source_context.get(
-        "shot_card_version_id"
-    )
-    if isinstance(frozen_shot_card_id, str):
-        shot_card = latest_version(conn, project_id=project_id, kind="shot_card")
-        if shot_card is None or frozen_shot_card_id != str(shot_card["id"]):
-            if "SHOT_CARD_SUPERSEDED" not in reasons:
-                reasons.append("SHOT_CARD_SUPERSEDED")
-        else:
-            reasons.extend(
-                reason
-                for reason in shot_card_stale_reasons(conn, row=shot_card)
-                if reason not in reasons
-            )
+            script_payload = json.loads(str(script["payload_json"]))
+            reasons.extend(_shot_reasons(current, script_payload.get("shot_card_version_id")))
+    if isinstance(shot_id, str):
+        reasons.extend(
+            reason for reason in _shot_reasons(current, shot_id) if reason not in reasons
+        )
 
     first_frame_asset_id = payload.get("first_frame_asset_id")
     if not isinstance(first_frame_asset_id, str):
@@ -1216,23 +1237,20 @@ def version_stale_reasons(conn: BusinessConnection, *, row: BusinessRow) -> list
     return reasons
 
 
-def shot_card_stale_reasons(
-    conn: BusinessConnection,
-    *,
-    row: BusinessRow,
-) -> list[str]:
-    payload = json.loads(str(row["payload_json"]))
-    source_analysis_version_id = payload.get("source_analysis_version_id")
-    if not isinstance(source_analysis_version_id, str):
-        return []
-    analysis = latest_version(
-        conn,
-        project_id=str(row["project_id"]),
-        kind="analysis",
-    )
-    if analysis is None or source_analysis_version_id != str(analysis["id"]):
+def _shot_reasons(current: dict[str, BusinessRow], shot_id: object) -> list[str]:
+    shot = current.get("shot_card")
+    if shot is None or shot_id != str(shot["id"]):
+        return ["SHOT_CARD_SUPERSEDED"]
+    source_id = json.loads(str(shot["payload_json"])).get("source_analysis_version_id")
+    analysis = current.get("analysis")
+    if isinstance(source_id, str) and (analysis is None or source_id != str(analysis["id"])):
         return ["ANALYSIS_SUPERSEDED"]
     return []
+
+
+def shot_card_stale_reasons(conn: BusinessConnection, *, row: BusinessRow) -> list[str]:
+    current = latest_versions(conn, str(row["project_id"]), "analysis", ids_only=("analysis",))
+    return _shot_reasons({**current, "shot_card": row}, str(row["id"]))
 
 
 def create_script_version(
@@ -1251,20 +1269,12 @@ def create_script_version(
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="script.create")
     try:
-        shot_card = require_version(
+        shot_card = require_current_version(
             conn,
+            project_id=project_id,
             version_id=request.shot_card_version_id,
-            project_id=project_id,
             kind="shot_card",
-        )
-        require_latest_version(
-            conn,
-            row=shot_card,
-            project_id=project_id,
-            kind="shot_card",
-            code="SHOT_CARD_STALE",
             message="Save the script against the latest shot-card version.",
-            extra={"stale_reasons": ["SHOT_CARD_SUPERSEDED"]},
         )
         stale_reasons = shot_card_stale_reasons(conn, row=shot_card)
         if stale_reasons:
@@ -1344,20 +1354,12 @@ def compile_prompt_version(
             "Customer generation duration must be an integer from 4 to 30 seconds.",
         )
     try:
-        script = require_version(
+        script = require_current_version(
             conn,
+            project_id=project_id,
             version_id=request.script_version_id,
-            project_id=project_id,
             kind=SCRIPT_KIND,
-        )
-        require_latest_version(
-            conn,
-            row=script,
-            project_id=project_id,
-            kind=SCRIPT_KIND,
-            code="SCRIPT_STALE",
             message="Compile the prompt from the latest script version.",
-            extra={"stale_reasons": ["SCRIPT_SUPERSEDED"]},
         )
         stale_reasons = version_stale_reasons(conn, row=script)
         if stale_reasons:
@@ -1367,20 +1369,12 @@ def compile_prompt_version(
                 "Save a script from the current analysis and shot-card version.",
                 extra={"stale_reasons": stale_reasons},
             )
-        shot_card = require_version(
+        shot_card = require_current_version(
             conn,
+            project_id=project_id,
             version_id=request.shot_card_version_id,
-            project_id=project_id,
             kind="shot_card",
-        )
-        require_latest_version(
-            conn,
-            row=shot_card,
-            project_id=project_id,
-            kind="shot_card",
-            code="SHOT_CARD_STALE",
             message="Compile the prompt from the latest shot-card version.",
-            extra={"stale_reasons": ["SHOT_CARD_SUPERSEDED"]},
         )
         shot_stale_reasons = shot_card_stale_reasons(conn, row=shot_card)
         if shot_stale_reasons:
@@ -1588,8 +1582,9 @@ def preview_prompt_text(
         project_id=project_id,
         action="prompt.preview",
     )
-    shot_card = latest_version(conn, project_id=project_id, kind="shot_card")
-    analysis = latest_version(conn, project_id=project_id, kind="analysis")
+    versions = latest_versions(conn, project_id, "shot_card", "analysis", SCRIPT_KIND)
+    shot_card = versions.get("shot_card")
+    analysis = versions.get("analysis")
     shot_row = shot_card if shot_card is not None else analysis
     if shot_row is None:
         raise generation_error(
@@ -1607,7 +1602,7 @@ def preview_prompt_text(
         )
 
     script_source: Literal["script_version", "analysis_original"]
-    script = latest_version(conn, project_id=project_id, kind=SCRIPT_KIND)
+    script = versions.get(SCRIPT_KIND)
     script_payload = json.loads(str(script["payload_json"])) if script is not None else None
     if (
         script_payload is not None
@@ -1715,20 +1710,12 @@ def revise_prompt_version(
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="prompt.revise")
     try:
-        base = require_version(
+        base = require_current_version(
             conn,
+            project_id=project_id,
             version_id=request.base_prompt_version_id,
-            project_id=project_id,
             kind=H3_PROMPT_KIND,
-        )
-        require_latest_version(
-            conn,
-            row=base,
-            project_id=project_id,
-            kind=H3_PROMPT_KIND,
-            code="PROMPT_STALE",
             message="Revise the latest prompt version.",
-            extra={"stale_reasons": ["PROMPT_SUPERSEDED"]},
         )
         stale_reasons = version_stale_reasons(conn, row=base)
         if stale_reasons:
@@ -1997,20 +1984,12 @@ def lock_prompt_version(
     )
     require_project_access(conn, actor=actor, project_id=project_id, action="prompt.lock")
     try:
-        row = require_version(
+        row = require_current_version(
             conn,
+            project_id=project_id,
             version_id=prompt_version_id,
-            project_id=project_id,
             kind=H3_PROMPT_KIND,
-        )
-        require_latest_version(
-            conn,
-            row=row,
-            project_id=project_id,
-            kind=H3_PROMPT_KIND,
-            code="PROMPT_STALE",
             message="Lock the latest prompt version.",
-            extra={"stale_reasons": ["PROMPT_SUPERSEDED"]},
         )
         lock_stale_reasons = version_stale_reasons(conn, row=row)
         if lock_stale_reasons:
@@ -2542,47 +2521,8 @@ def create_generation_batch(
                         409, "PROMPT_CONTEXT_CHANGED", "素材或生成参数已改变，请核对提示词。"
                     )
 
-                for key, kind, reason in (
-                    ("analysis_version_id", "analysis", "ANALYSIS_SUPERSEDED"),
-                    ("shot_card_version_id", "shot_card", "SHOT_CARD_SUPERSEDED"),
-                    ("script_version_id", SCRIPT_KIND, "SCRIPT_SUPERSEDED"),
-                ):
-                    if snapshot.get(key):
-                        source = require_version(
-                            conn, version_id=snapshot[key], project_id=project_id, kind=kind
-                        )
-                        require_latest_version(
-                            conn,
-                            row=source,
-                            project_id=project_id,
-                            kind=kind,
-                            code="PROMPT_STALE",
-                            message="优化稿来源已更新，请重新合成最终提示词。",
-                            extra={"stale_reasons": [reason]},
-                        )
-                        if getattr(context, key) not in (None, snapshot[key]):
-                            raise generation_error(
-                                409, "PROMPT_CONTEXT_CHANGED", "优化稿与确认来源不同。"
-                            )
-
-            for version_id, kind, reason in (
-                (context.analysis_version_id, "analysis", "ANALYSIS_SUPERSEDED"),
-                (context.shot_card_version_id, "shot_card", "SHOT_CARD_SUPERSEDED"),
-                (context.script_version_id, SCRIPT_KIND, "SCRIPT_SUPERSEDED"),
-            ):
-                if version_id is not None:
-                    source_version = require_version(
-                        conn, version_id=version_id, project_id=project_id, kind=kind
-                    )
-                    require_latest_version(
-                        conn,
-                        row=source_version,
-                        project_id=project_id,
-                        kind=kind,
-                        code="PROMPT_STALE",
-                        message="文案或分镜已更新，请重新合成最终提示词。",
-                        extra={"stale_reasons": [reason]},
-                    )
+                _require_prompt_sources(conn, project_id, context, snapshot=snapshot)
+            _require_prompt_sources(conn, project_id, context)
             final_payload: dict[str, Any] = {}
             if context.final_prompt_version_id:
                 final_version = require_version(
@@ -3333,8 +3273,9 @@ def confirmed_first_frame_sources(
     project_id: str,
     first_frame_asset_id: str,
 ) -> dict[str, Any]:
-    selection = latest_version(conn, project_id=project_id, kind="first_frame_selection")
-    latest_candidates = latest_version(conn, project_id=project_id, kind="first_frame_candidates")
+    versions = latest_versions(conn, project_id, "first_frame_selection", "first_frame_candidates")
+    selection = versions.get("first_frame_selection")
+    latest_candidates = versions.get("first_frame_candidates")
     if selection is None or latest_candidates is None:
         raise generation_error(
             409,
@@ -7743,19 +7684,7 @@ def generation_quality_failed(quality_status: str, issue_codes: Sequence[str]) -
     )
 
 
-def version_result(row: BusinessRow) -> VersionResult:
-    return VersionResult(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=json.loads(str(row["payload_json"])),
-        created_by_user_id=None
-        if row["created_by_user_id"] is None
-        else str(row["created_by_user_id"]),
-        created_at=str(row["created_at"]),
-    )
+version_result = VersionResult.from_row
 
 
 def content_hash(text: str) -> str:

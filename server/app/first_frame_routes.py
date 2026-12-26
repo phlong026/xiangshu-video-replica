@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -39,9 +39,9 @@ from app.image_tasks import (
 from app.media_routes import get_request_media_storage
 from app.permissions import remap_security_denial, require_project_access
 from app.settings import SettingsRepository, SettingsUnavailableError
-from app.source_frames import latest_version
 from app.storage import StorageAdapter
 from app.task_response import TaskResponse
+from app.versions import VersionResponse, latest_version, version_history
 
 router = APIRouter(prefix="/api", tags=["first-frames"])
 
@@ -110,19 +110,6 @@ class ConfirmFirstFrameRequest(BaseModel):
             ):
                 raise ValueError("复用首帧必须指定候选、拆解和分镜版本。")
         return self
-
-
-class VersionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
-    project_id: str
-    asset_id: str | None
-    kind: str
-    version_number: int
-    payload: dict[str, Any]
-    created_by_user_id: str | None
-    created_at: str
 
 
 def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
@@ -320,7 +307,7 @@ def generate_project_first_frames(
             actor_id=work.actor.id,
         )
         raise
-    return version_response(row)
+    return VersionResponse.from_row(row)
 
 
 @router.post(
@@ -409,7 +396,7 @@ def read_latest_first_frames(
         ):
             return None
         raise
-    return version_response(row)
+    return VersionResponse.from_row(row)
 
 
 @router.get("/projects/{project_id}/first-frames/history", response_model=list[VersionResponse])
@@ -419,18 +406,8 @@ def read_first_frame_history(
     actor: ShortAuthUser,
 ) -> list[VersionResponse]:
     require_project_access(conn, actor=actor, project_id=project_id, action="first_frame.read")
-    rows = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json,
-               created_by_user_id, created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 20
-        """,
-        (project_id, "first_frame_candidates"),
-    ).fetchall()
-    return [version_response(row) for row in rows]
+    rows = version_history(conn, project_id, "first_frame_candidates", limit=20)
+    return [VersionResponse.from_row(row) for row in rows]
 
 
 @router.post("/projects/{project_id}/first-frames/confirm", response_model=VersionResponse)
@@ -460,7 +437,7 @@ def confirm_project_first_frame(
             from app.replica_pipeline import wake_first_frame_review
 
             wake_first_frame_review(conn, project_id=project_id)
-        return version_response(selection)
+        return VersionResponse.from_row(selection)
 
 
 @router.get(
@@ -479,22 +456,7 @@ def read_latest_first_frame_selection(
     # 历史版本放开：已确认首帧可能指向旧候选版本（用户显式选择了历史图）。
     # 这里只如实读取记录，不再用“必须等于最新候选版本”把已确认结果整体
     # 置为 409；过期与否由 H3 生成门禁与前端警示承担。
-    return version_response(row)
-
-
-def version_response(row: BusinessRow) -> VersionResponse:
-    return VersionResponse(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=json.loads(str(row["payload_json"])),
-        created_by_user_id=None
-        if row["created_by_user_id"] is None
-        else str(row["created_by_user_id"]),
-        created_at=str(row["created_at"]),
-    )
+    return VersionResponse.from_row(row)
 
 
 def first_frame_task_response(row: BusinessRow) -> FirstFrameTaskResponse:

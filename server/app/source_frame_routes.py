@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -27,6 +27,7 @@ from app.source_frames import (
 )
 from app.storage import StorageAdapter
 from app.task_response import TaskResponse
+from app.versions import VersionResponse
 
 router = APIRouter(prefix="/api", tags=["source-frames"])
 
@@ -65,19 +66,6 @@ class ConfirmSourceFrameRequest(BaseModel):
 
     source_frame_asset_id: str = Field(min_length=1)
     character_features: SourceFrameCharacterFeatures | None = None
-
-
-class VersionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
-    project_id: str
-    asset_id: str | None
-    kind: str
-    version_number: int
-    payload: dict[str, Any]
-    created_by_user_id: str | None
-    created_at: str
 
 
 class SourceFrameTaskResponse(TaskResponse):
@@ -194,7 +182,7 @@ def read_latest_source_frames(
     row = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
     if row is None:
         return None
-    return version_response(row)
+    return VersionResponse.from_row(row)
 
 
 @router.post("/projects/{project_id}/source-frames/confirm", response_model=VersionResponse)
@@ -215,7 +203,7 @@ def confirm_project_source_frame(
                 else request.character_features.model_dump()
             ),
         )
-        return version_response(row)
+        return VersionResponse.from_row(row)
 
 
 @router.get(
@@ -242,22 +230,7 @@ def read_latest_source_frame_selection(
                 "message": "源画面候选已更新，请重新确认源画面。",
             },
         )
-    return version_response(row)
-
-
-def version_response(row: BusinessRow) -> VersionResponse:
-    return VersionResponse(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=json.loads(str(row["payload_json"])),
-        created_by_user_id=None
-        if row["created_by_user_id"] is None
-        else str(row["created_by_user_id"]),
-        created_at=str(row["created_at"]),
-    )
+    return VersionResponse.from_row(row)
 
 
 def source_frame_task_response(row: BusinessRow) -> SourceFrameTaskResponse:

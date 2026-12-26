@@ -54,6 +54,7 @@ from app.media import (
 )
 from app.storage import StorageAdapter
 from app.task_lease import claim_replica_prompt_task
+from app.versions import latest_version
 
 logger = logging.getLogger(__name__)
 
@@ -215,21 +216,8 @@ def find_latest_replica_prompt_version(
     project_id: str,
     mode: str = "prompt",
 ) -> BusinessRow | None:
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json,
-               created_by_user_id, created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (
-            project_id,
-            LONG_ANALYSIS_KIND if mode == "storyboard" else REPLICA_PROMPT_KIND,
-        ),
-    ).fetchone()
-    return None if row is None else cast(BusinessRow, row)
+    kind = LONG_ANALYSIS_KIND if mode == "storyboard" else REPLICA_PROMPT_KIND
+    return latest_version(conn, project_id, kind)
 
 
 def _require_replica_prompt_mode(row: BusinessRow, mode: str) -> BusinessRow:

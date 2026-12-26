@@ -23,7 +23,7 @@ import re
 import unicodedata
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NotRequired, TypedDict
 from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, HTTPException, Query
@@ -44,6 +44,7 @@ from app.replica_pipeline_total_quote import (
     issue_total,
     request_hash,
 )
+from app.versions import project_payloads
 from app.viral_media import CoverEnricher
 from app.viral_store import apply_customer_resolution, get_viral_video
 
@@ -274,12 +275,104 @@ def _decode_pipeline_cursor(cursor: str) -> tuple[str, str]:
     return value[0], value[1]
 
 
+class ReplicaCandidate(TypedDict):
+    assetId: str
+    state: Literal["unchecked", "passed", "rejected"]
+    issueCodes: list[str]
+    issues: list[str]
+
+
+class ReplicaFirstFrame(TypedDict):
+    substage: str
+    generatedCount: int
+    checkedCount: int
+    passedCount: int
+    candidatesVersionId: str | None
+    candidates: list[ReplicaCandidate]
+    reviewState: NotRequired[str]
+
+
+class ReplicaProgress(TypedDict):
+    step: int
+    total: int
+    label: str
+
+
+class ReplicaFailure(TypedDict):
+    code: str
+    message: str
+    retryable: bool
+
+
+class ReplicaSummary(TypedDict):
+    id: str
+    projectId: str | None
+    characterVersionId: str
+    platform: str
+    videoId: str | None
+    title: str
+    sourceTitle: str | None
+    durationSeconds: int | None
+    status: str
+    stage: str
+    createdAt: str
+    updatedAt: str
+    batchId: str | None
+    progress: ReplicaProgress
+    deliverableCount: NotRequired[int]
+    quantity: NotRequired[int | None]
+    canRegenerate: NotRequired[bool]
+    reviewState: NotRequired[str]
+    coverUrl: NotRequired[str]
+    sourceFrameAssetId: NotRequired[str]
+    failure: NotRequired[ReplicaFailure]
+    firstFrame: NotRequired[ReplicaFirstFrame]
+
+
+class ReplicaPage(TypedDict):
+    items: list[ReplicaSummary]
+    nextCursor: str | None
+    total: int
+
+
+class ReplicaAttempt(TypedDict):
+    key: str
+    characterVersionId: str
+
+
+class ReplicaFees(TypedDict):
+    settledCredits: int
+    reservedCredits: int
+    newCredits: int
+
+
+class ReplicaDetail(ReplicaSummary):
+    awaitingSince: str | None
+    stageDetail: dict[str, object]
+    totalQuoteConfirmed: bool
+    quoteReady: bool
+    feeSummary: ReplicaFees
+    acceptedAttempt: NotRequired[ReplicaAttempt]
+    promptVersionId: NotRequired[str]
+    firstFrameAssetId: NotRequired[str]
+    promptText: NotRequired[str]
+    scriptText: NotRequired[str]
+    resolution: NotRequired[str | None]
+    priceTier: NotRequired[str | None]
+    unitCredits: NotRequired[int | None]
+    estimatedCredits: NotRequired[int | None]
+    maxCredits: NotRequired[int | None]
+    estimatedPriceFen: NotRequired[int | None]
+    fingerprint: NotRequired[str | None]
+    frozenAt: NotRequired[str | None]
+
+
 def _first_frame_candidates(
     *,
     result_version_id: object,
     payload_json: object,
     first_frame: dict[str, object],
-) -> dict[str, object] | None:
+) -> ReplicaFirstFrame | None:
     version_id = str(result_version_id) if result_version_id else None
     review = first_frame.get("review")
     if version_id is None and isinstance(review, dict):
@@ -296,7 +389,7 @@ def _first_frame_candidates(
         candidates = payload["candidates"]
     if not candidates and isinstance(review, dict) and isinstance(review.get("assetIds"), list):
         candidates = [{"asset_id": value, "quality": None} for value in review["assetIds"]]
-    rendered: list[dict[str, object]] = []
+    rendered: list[ReplicaCandidate] = []
     for candidate in candidates:
         if not isinstance(candidate, dict) or not isinstance(candidate.get("asset_id"), str):
             continue
@@ -422,7 +515,7 @@ def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[st
 
 def _pipeline_summary(
     row: BusinessRow, review: generation.SettledReview | None = None
-) -> dict[str, object]:
+) -> ReplicaSummary:
     detail = dict(row["stage_detail"] or {})
     title, source_title = _pipeline_title(row, detail)
     status = str(row["status"])
@@ -443,32 +536,11 @@ def _pipeline_summary(
     checkpoint_generated = int(row["first_frame_checkpoint_generated_count"] or 0)
     checkpoint_checked = int(row["first_frame_checkpoint_checked_count"] or 0)
     checkpoint_passed = int(row["first_frame_checkpoint_passed_count"] or 0)
-    if checkpoint_generated:
-        rendered_first_frame = rendered_first_frame or {
-            "substage": "candidates",
-            "generatedCount": 0,
-            "checkedCount": 0,
-            "passedCount": 0,
-            "candidatesVersionId": None,
-            "candidates": [],
-        }
-        rendered_first_frame["generatedCount"] = max(
-            int(str(rendered_first_frame["generatedCount"])), checkpoint_generated
-        )
-        rendered_first_frame["checkedCount"] = max(
-            int(str(rendered_first_frame["checkedCount"])), checkpoint_checked
-        )
-        rendered_first_frame["passedCount"] = max(
-            int(str(rendered_first_frame["passedCount"])), checkpoint_passed
-        )
-        if status == rp.STATUS_FIRST_FRAMING:
-            label = f"首帧已检查 {checkpoint_checked}/{checkpoint_generated}"
-    # 已归档的候选数量不能覆盖仍有请求待核对的事实。
-    if first_frame_status == "SUBMISSION_UNCERTAIN" and status in {
+    uncertain = first_frame_status == "SUBMISSION_UNCERTAIN" and status in {
         rp.STATUS_FIRST_FRAMING,
         rp.STATUS_DRAINING,
-    }:
-        step, label = 3, "首帧结果待核对"
+    }
+    if checkpoint_generated or uncertain:
         rendered_first_frame = rendered_first_frame or {
             "substage": "candidates",
             "generatedCount": 0,
@@ -477,7 +549,22 @@ def _pipeline_summary(
             "candidatesVersionId": None,
             "candidates": [],
         }
-        rendered_first_frame["reviewState"] = "submission_uncertain"
+        if checkpoint_generated:
+            rendered_first_frame["generatedCount"] = max(
+                rendered_first_frame["generatedCount"], checkpoint_generated
+            )
+            rendered_first_frame["checkedCount"] = max(
+                rendered_first_frame["checkedCount"], checkpoint_checked
+            )
+            rendered_first_frame["passedCount"] = max(
+                rendered_first_frame["passedCount"], checkpoint_passed
+            )
+            if status == rp.STATUS_FIRST_FRAMING:
+                label = f"首帧已检查 {checkpoint_checked}/{checkpoint_generated}"
+        # 已归档的候选数量不能覆盖仍有请求待核对的事实。
+        if uncertain:
+            step, label = 3, "首帧结果待核对"
+            rendered_first_frame["reviewState"] = "submission_uncertain"
     if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
         review_marker = first_frame.get("review")
         if isinstance(review_marker, dict):
@@ -493,7 +580,7 @@ def _pipeline_summary(
         step, label = 4, "成片结果待核对"
     if review and review.deliverable >= review.quantity:
         step, label = 4, "成片已恢复，正在同步"
-    payload: dict[str, object] = {
+    payload: ReplicaSummary = {
         "id": str(row["id"]),
         "projectId": (
             None if row["authorized_project_id"] is None else str(row["authorized_project_id"])
@@ -527,7 +614,11 @@ def _pipeline_summary(
         payload["reviewState"] = "submission_uncertain"
     if row["catalog_cover_key"]:
         payload["coverUrl"] = CoverEnricher.stable_url(str(row["platform"]), str(row["video_id"]))
-    if isinstance(first_frame, dict) and first_frame.get("sourceFrameAssetId"):
+    if (
+        row["authorized_project_id"] is not None
+        and isinstance(first_frame, dict)
+        and first_frame.get("sourceFrameAssetId")
+    ):
         payload["sourceFrameAssetId"] = first_frame["sourceFrameAssetId"]
     if failure_code:
         payload["failure"] = {
@@ -957,7 +1048,8 @@ def _pipeline_summary_select(where: str) -> str:
     )
 
 
-@router.get("/replica-pipelines")
+# 响应类型用于契约生成。保留原有字典序列化，避免过滤历史快照或改变缺省字段。
+@router.get("/replica-pipelines", responses={200: {"model": ReplicaPage}})
 def list_replica_pipelines(
     conn: ReadDatabase,
     actor: ShortAuthUser,
@@ -1101,7 +1193,7 @@ def find_active_replica_pipeline(
     return result
 
 
-@router.get("/replica-pipelines/{pipeline_id}")
+@router.get("/replica-pipelines/{pipeline_id}", responses={200: {"model": ReplicaDetail}})
 def read_replica_pipeline(
     pipeline_id: str, conn: ReadDatabase, actor: ShortAuthUser
 ) -> dict[str, object]:
@@ -1118,7 +1210,9 @@ def read_replica_pipeline(
 
     detail = dict(_stage_detail(row))
     total_confirmed = detail.pop("totalAuthorization", None) is not None
-    payload = _pipeline_summary(row, generation.settled_reviews(conn, [row]).get(pipeline_id))
+    payload: dict[str, object] = dict(
+        _pipeline_summary(row, generation.settled_reviews(conn, [row]).get(pipeline_id))
+    )
     payload.update(
         {
             "awaitingSince": (
@@ -1167,44 +1261,27 @@ def _attach_review_material(
     计费按子任务、提交人及服务关联（billing_operations 无 project 维度）。
     """
     authorized_project_id = row["authorized_project_id"]
-    prompt_version_id = detail.get("promptVersionId")
-    if isinstance(prompt_version_id, str) and prompt_version_id:
-        version = conn.execute(
-            "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s",
-            (prompt_version_id, authorized_project_id),
-        ).fetchone()
-        if version is not None:
-            prompt_payload = version["payload_json"]
-            if isinstance(prompt_payload, str):
-                import json as _json
-
-                try:
-                    prompt_payload = _json.loads(prompt_payload)
-                except ValueError:
-                    prompt_payload = None
-            if isinstance(prompt_payload, dict) and isinstance(
-                prompt_payload.get("prompt_text"), str
-            ):
-                payload["promptText"] = prompt_payload["prompt_text"]
-    script_version_id = detail.get("scriptVersionId")
-    if isinstance(script_version_id, str) and script_version_id:
-        version = conn.execute(
-            "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s",
-            (script_version_id, authorized_project_id),
-        ).fetchone()
-        if version is not None:
-            script_payload = version["payload_json"]
-            if isinstance(script_payload, str):
-                import json as _json
-
-                try:
-                    script_payload = _json.loads(script_payload)
-                except ValueError:
-                    script_payload = None
-            if isinstance(script_payload, dict):
-                text = script_payload.get("full_text") or script_payload.get("text")
-                if isinstance(text, str):
-                    payload["scriptText"] = text
+    prompt_id = detail.get("promptVersionId")
+    script_id = detail.get("scriptVersionId")
+    versions = project_payloads(
+        conn,
+        authorized_project_id,
+        [key for key in (prompt_id, script_id) if isinstance(key, str) and key],
+    )
+    for key, body in versions.items():
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except ValueError:
+                continue
+        if not isinstance(body, dict):
+            continue
+        if key == prompt_id and isinstance(body.get("prompt_text"), str):
+            payload["promptText"] = body["prompt_text"]
+        if key == script_id:
+            text = body.get("full_text") or body.get("text")
+            if isinstance(text, str):
+                payload["scriptText"] = text
     # 重试替换掉的旧尝试也计入（评审 M8-r2#4）：费用汇总必须覆盖全部已收费
     # 尝试，否则「旧尝试已结算、新尝试成功」时确认卡会丢失已结算金额。
     history = detail.get("history")

@@ -33,6 +33,7 @@ from app.replica_prompt import (
     load_replica_prompt_task,
 )
 from app.task_response import TaskResponse
+from app.versions import VersionResponse
 
 router = APIRouter(prefix="/api", tags=["replica_prompt"])
 
@@ -56,17 +57,8 @@ class ReplicaPromptTaskResponse(TaskResponse):
     request_id: str | None
 
 
-class ReplicaPromptVersionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
-    project_id: str
-    asset_id: str | None
-    kind: str
-    version_number: int
-    payload: dict[str, Any]
-    created_by_user_id: str | None
-    created_at: str
+class ReplicaPromptVersionResponse(VersionResponse):
+    """保留已发布的 OpenAPI 类型名。"""
 
 
 def replica_prompt_task_response(row: BusinessRow) -> ReplicaPromptTaskResponse:
@@ -269,18 +261,7 @@ def read_latest_replica_prompt_result(
     row = find_latest_replica_prompt_version(conn, project_id=project_id, mode=mode)
     if row is None:
         return None
-    return ReplicaPromptVersionResponse(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=_version_payload(row),
-        created_by_user_id=(
-            None if row["created_by_user_id"] is None else str(row["created_by_user_id"])
-        ),
-        created_at=str(row["created_at"]),
-    )
+    return ReplicaPromptVersionResponse.from_row(row, payload=_version_payload(row))
 
 
 @router.get("/replica-prompt-versions/{version_id}")
@@ -323,18 +304,7 @@ def read_replica_prompt_version_by_id(
                 detail={"code": "REPLICA_PROMPT_VERSION_NOT_FOUND"},
             ) from exc
         raise
-    return ReplicaPromptVersionResponse(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=_version_payload(row),
-        created_by_user_id=(
-            None if row["created_by_user_id"] is None else str(row["created_by_user_id"])
-        ),
-        created_at=str(row["created_at"]),
-    )
+    return ReplicaPromptVersionResponse.from_row(row, payload=_version_payload(row))
 
 
 @router.get("/projects/{project_id}/replica-prompt/versions")

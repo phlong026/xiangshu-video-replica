@@ -5498,3 +5498,79 @@ def test_late_frame_poll_closes_shared_cost_only_for_current_lease(
     assert (
         _one(pg_state, "SELECT cost_fen FROM operation_cost_records WHERE id=%s", (record,)) == 12
     )
+
+
+def test_prompt_sources_remain_scoped_ordered_and_fresh(pg_state: str) -> None:
+    """优化器与生成共用版本来源，先报前置错误，不能借历史版本跨项目读取。"""
+    from app.auth import CurrentUser
+    from app.generation import H3_PROMPT_KIND, version_stale_reasons
+    from app.h3_prompts import GenerationContext
+    from app.prompt_context import context_source_data, resolve_context
+    from app.versions import VersionResponse, latest_version, latest_versions
+
+    _seed_base(pg_state)
+    actor = CurrentUser(id="u1", username="u1", display_name="User One", role="employee")
+    request = GenerationContext(
+        project_id="proj-1",
+        analysis_version_id="a",
+        shot_card_version_id="s",
+        script_version_id="t",
+    )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.execute("INSERT INTO projects(id,name,owner_user_id) VALUES('other','other','u2')")
+        conn.execute(
+            """
+            INSERT INTO versions(id,project_id,kind,version_number,payload_json) VALUES
+            ('elsewhere','other','analysis',99,'{}'), ('a','proj-1','analysis',2,'{}'),
+            ('old','proj-1','analysis',1,'{}'),
+            ('s','proj-1','shot_card',1,'{"source_analysis_version_id":"a"}'),
+            ('t','proj-1','script',1,'{"shot_card_version_id":"s"}')
+            """
+        )
+        # 批量读取也必须保留确认人的身份和完整版本记录，供人工质检与回放。
+        conn.execute("UPDATE versions SET created_by_user_id = 'u1' WHERE id = 's'")
+        single = latest_version(conn, "proj-1", "shot_card")
+        assert single is not None
+        grouped = latest_versions(conn, "proj-1", "shot_card", "script")
+        assert VersionResponse.from_row(grouped["shot_card"]) == VersionResponse.from_row(single)
+        context = resolve_context(conn, actor=actor, request=request)
+        assert context_source_data(conn, context) == {
+            "analysis_version_id": {},
+            "shot_card_version_id": {"source_analysis_version_id": "a"},
+            "script_version_id": {"shot_card_version_id": "s"},
+        }
+        for vid, status, code in (
+            ("elsewhere", 404, "PROMPT_SOURCE_NOT_FOUND"),
+            ("t", 404, "PROMPT_SOURCE_NOT_FOUND"),
+            ("old", 409, "PROMPT_SOURCE_STALE"),
+        ):
+            invalid = request.model_copy(
+                update={"analysis_version_id": vid, "script_version_id": "bad\x00id"}
+            )
+            with pytest.raises(HTTPException) as exc:
+                resolve_context(conn, actor=actor, request=invalid)
+            assert (exc.value.status_code, exc.value.detail["code"]) == (status, code)
+        prompt = {
+            "id": "p",
+            "project_id": "proj-1",
+            "kind": H3_PROMPT_KIND,
+            "payload_json": json.dumps({"script_version_id": "t", "shot_card_version_id": "s"}),
+        }
+        assert version_stale_reasons(conn, row=prompt) == [
+            "PROMPT_SUPERSEDED",
+            "FIRST_FRAME_SUPERSEDED",
+        ]
+        conn.execute(
+            "INSERT INTO versions(id,project_id,kind,version_number,payload_json) "
+            "VALUES('new','proj-1','analysis',3,'{}')"
+        )
+        assert version_stale_reasons(conn, row=prompt) == [
+            "PROMPT_SUPERSEDED",
+            "ANALYSIS_SUPERSEDED",
+            "FIRST_FRAME_SUPERSEDED",
+        ]
+        with pytest.raises(HTTPException) as exc:
+            resolve_context(conn, actor=actor, request=request)
+        assert exc.value.status_code == 409
+        assert context_source_data(conn, context)["analysis_version_id"] == {}

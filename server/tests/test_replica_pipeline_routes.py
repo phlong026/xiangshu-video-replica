@@ -144,6 +144,29 @@ def test_routes_registered_on_main_app() -> None:
         assert "post" in entry
 
 
+def test_pipeline_read_contract_describes_shared_progress_and_optional_delivery() -> None:
+    from app.main import app
+
+    spec = app.openapi()
+    schemas = spec["components"]["schemas"]
+    for suffix, name in (("", "ReplicaPage"), ("/{pipeline_id}", "ReplicaDetail")):
+        response = spec["paths"]["/api/viral/replica-pipelines" + suffix]["get"]["responses"]["200"]
+        assert (
+            response["content"]["application/json"]["schema"]["$ref"]
+            == f"#/components/schemas/{name}"
+        )
+    assert schemas["ReplicaPage"]["properties"]["items"]["items"]["$ref"].endswith(
+        "/ReplicaSummary"
+    )
+    summary = schemas["ReplicaSummary"]
+    detail = schemas["ReplicaDetail"]
+    for field in ("progress", "firstFrame", "failure", "projectId", "batchId"):
+        assert summary["properties"][field] == detail["properties"][field]
+    assert "deliverableCount" not in summary["required"]
+    assert "stageDetail" not in summary["properties"] and "stageDetail" in detail["properties"]
+    assert "feeSummary" not in summary["properties"] and "feeSummary" in detail["properties"]
+
+
 def test_pipeline_list_is_owner_scoped_paginated_and_uses_source_filename(
     biz: BusinessConnection,
 ) -> None:
@@ -484,7 +507,7 @@ def test_confirming_first_frame_wakes_pipeline_waiting_for_choice(
         "wake_first_frame_review",
         lambda conn, *, project_id: woken.append(project_id) or 1,
     )
-    monkeypatch.setattr(routes, "version_response", lambda row: {"id": row["id"]})
+    monkeypatch.setattr(routes.VersionResponse, "from_row", lambda row: {"id": row["id"]})
 
     class _FakeDb:
         @contextmanager
@@ -732,6 +755,80 @@ def test_fee_summary_scopes_same_number_and_retry_history(biz: BusinessConnectio
     assert detail["feeSummary"] == {"settledCredits": 6, "reservedCredits": 2, "newCredits": 0}
 
 
+def test_review_material_uses_explicit_history_in_its_own_project(biz: BusinessConnection) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = "review-owner"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="review",
+        detail={"promptVersionId": "old-prompt", "scriptVersionId": "old-script"},
+    )
+    _seed_pipeline_list_item(biz, owner=owner, suffix="other-project")
+    for version_id, kind, number, body in (
+        ("old-prompt", "prompt", 1, {"prompt_text": "原提示词"}),
+        ("current-prompt", "prompt", 2, {"prompt_text": "新提示词"}),
+        ("old-script", "script", 1, {"full_text": "", "text": "旧版文案"}),
+        ("current-script", "script", 2, {"full_text": "新文案"}),
+    ):
+        biz.execute(
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json, "
+            "created_by_user_id) VALUES (%s, 'list-project-review', %s, %s, %s, %s)",
+            (version_id, kind, number, json.dumps(body), owner),
+        )
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["promptText"] == "原提示词"
+    assert detail["scriptText"] == "旧版文案"
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=%s WHERE id=%s",
+        (
+            json.dumps({"promptVersionId": "old-prompt", "scriptVersionId": "current-script"}),
+            pipeline_id,
+        ),
+    )
+    detail = read_replica_pipeline(pipeline_id, biz, actor)
+    assert detail["scriptText"] == "新文案"
+    assert "promptText" not in read_replica_pipeline("list-pipeline-other-project", biz, actor)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=%s WHERE id=%s",
+        (
+            json.dumps({"promptVersionId": "old-prompt", "scriptVersionId": "old-script"}),
+            "list-pipeline-other-project",
+        ),
+    )
+    foreign = read_replica_pipeline("list-pipeline-other-project", biz, actor)
+    assert "promptText" not in foreign and "scriptText" not in foreign
+
+
+def test_source_frame_projection_preserves_owned_history_and_missing_frame(
+    biz: BusinessConnection,
+) -> None:
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import list_replica_pipelines, read_replica_pipeline
+
+    owner = "source-frame-owner"
+    actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    historical = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix="historical",
+        detail={"firstFrame": {"substage": "candidates", "sourceFrameAssetId": "opening"}},
+    )
+    unbound = _seed_pipeline_list_item(biz, owner=owner, suffix="unbound")
+    items = list_replica_pipelines(biz, actor)["items"]
+    assert isinstance(items, list)
+    listed = {item["id"]: item for item in items}
+    for payload in (listed[historical], read_replica_pipeline(historical, biz, actor)):
+        assert payload["sourceFrameAssetId"] == "opening"
+    for payload in (listed[unbound], read_replica_pipeline(unbound, biz, actor)):
+        assert payload["projectId"] == "list-project-unbound"
+        assert payload["videoId"] == "catalog-unbound"
+        assert "sourceFrameAssetId" not in payload
+
+
 def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
     biz: BusinessConnection,
 ) -> None:
@@ -762,6 +859,7 @@ def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
             "firstFrame": {
                 "substage": "candidates",
                 "firstFrameAssetId": "foreign-frame-asset",
+                "sourceFrameAssetId": "foreign-opening-asset",
                 "review": {"assetIds": ["foreign-frame-asset"]},
             },
         },
@@ -855,11 +953,15 @@ def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
         assert payload["videoId"] is None
         assert payload["batchId"] is None
         assert "firstFrame" not in payload
+        assert "sourceFrameAssetId" not in payload
         assert "外人私密" not in str(payload)
     assert detail["feeSummary"]["settledCredits"] == 0
-    assert "sourceAssetId" not in detail["stageDetail"]
-    assert "promptVersionId" not in detail["stageDetail"]
-    assert "history" not in detail["stageDetail"]
+    stage = detail["stageDetail"]
+    assert isinstance(stage, dict)
+    assert "sourceAssetId" not in stage
+    assert "promptVersionId" not in stage
+    assert "history" not in stage
+    assert "firstFrame" not in stage
 
     @contextmanager
     def write():

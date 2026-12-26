@@ -14920,6 +14920,142 @@ export interface components {
       /** Replace Device Id */
       replace_device_id: string;
     };
+    /** ReplicaAttempt */
+    ReplicaAttempt: {
+      /** Key */
+      key: string;
+      /** Characterversionid */
+      characterVersionId: string;
+    };
+    /** ReplicaCandidate */
+    ReplicaCandidate: {
+      /** Assetid */
+      assetId: string;
+      /**
+       * State
+       * @enum {string}
+       */
+      state: "unchecked" | "passed" | "rejected";
+      /** Issuecodes */
+      issueCodes: string[];
+      /** Issues */
+      issues: string[];
+    };
+    /** ReplicaDetail */
+    ReplicaDetail: {
+      /** Id */
+      id: string;
+      /** Projectid */
+      projectId: string | null;
+      /** Characterversionid */
+      characterVersionId: string;
+      /** Platform */
+      platform: string;
+      /** Videoid */
+      videoId: string | null;
+      /** Title */
+      title: string;
+      /** Sourcetitle */
+      sourceTitle: string | null;
+      /** Durationseconds */
+      durationSeconds: number | null;
+      /** Status */
+      status: string;
+      /** Stage */
+      stage: string;
+      /** Createdat */
+      createdAt: string;
+      /** Updatedat */
+      updatedAt: string;
+      /** Batchid */
+      batchId: string | null;
+      progress: components["schemas"]["ReplicaProgress"];
+      /** Deliverablecount */
+      deliverableCount?: number;
+      /** Quantity */
+      quantity?: number | null;
+      /** Canregenerate */
+      canRegenerate?: boolean;
+      /** Reviewstate */
+      reviewState?: string;
+      /** Coverurl */
+      coverUrl?: string;
+      /** Sourceframeassetid */
+      sourceFrameAssetId?: string;
+      failure?: components["schemas"]["ReplicaFailure"];
+      firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      /** Awaitingsince */
+      awaitingSince: string | null;
+      /** Stagedetail */
+      stageDetail: {
+        [key: string]: unknown;
+      };
+      /** Totalquoteconfirmed */
+      totalQuoteConfirmed: boolean;
+      /** Quoteready */
+      quoteReady: boolean;
+      feeSummary: components["schemas"]["ReplicaFees"];
+      acceptedAttempt?: components["schemas"]["ReplicaAttempt"];
+      /** Promptversionid */
+      promptVersionId?: string;
+      /** Firstframeassetid */
+      firstFrameAssetId?: string;
+      /** Prompttext */
+      promptText?: string;
+      /** Scripttext */
+      scriptText?: string;
+      /** Resolution */
+      resolution?: string | null;
+      /** Pricetier */
+      priceTier?: string | null;
+      /** Unitcredits */
+      unitCredits?: number | null;
+      /** Estimatedcredits */
+      estimatedCredits?: number | null;
+      /** Maxcredits */
+      maxCredits?: number | null;
+      /** Estimatedpricefen */
+      estimatedPriceFen?: number | null;
+      /** Fingerprint */
+      fingerprint?: string | null;
+      /** Frozenat */
+      frozenAt?: string | null;
+    };
+    /** ReplicaFailure */
+    ReplicaFailure: {
+      /** Code */
+      code: string;
+      /** Message */
+      message: string;
+      /** Retryable */
+      retryable: boolean;
+    };
+    /** ReplicaFees */
+    ReplicaFees: {
+      /** Settledcredits */
+      settledCredits: number;
+      /** Reservedcredits */
+      reservedCredits: number;
+      /** Newcredits */
+      newCredits: number;
+    };
+    /** ReplicaFirstFrame */
+    ReplicaFirstFrame: {
+      /** Substage */
+      substage: string;
+      /** Generatedcount */
+      generatedCount: number;
+      /** Checkedcount */
+      checkedCount: number;
+      /** Passedcount */
+      passedCount: number;
+      /** Candidatesversionid */
+      candidatesVersionId: string | null;
+      /** Candidates */
+      candidates: components["schemas"]["ReplicaCandidate"][];
+      /** Reviewstate */
+      reviewState?: string;
+    };
     /** ReplicaGuideSeenRequest */
     ReplicaGuideSeenRequest: {
       /**
@@ -14927,6 +15063,15 @@ export interface components {
        * @default false
        */
       previously_seen: boolean;
+    };
+    /** ReplicaPage */
+    ReplicaPage: {
+      /** Items */
+      items: components["schemas"]["ReplicaSummary"][];
+      /** Nextcursor */
+      nextCursor: string | null;
+      /** Total */
+      total: number;
     };
     /** ReplicaPipelineConfirmRequest */
     ReplicaPipelineConfirmRequest: {
@@ -14982,6 +15127,15 @@ export interface components {
       /** Duration Ms */
       duration_ms: number;
     };
+    /** ReplicaProgress */
+    ReplicaProgress: {
+      /** Step */
+      step: number;
+      /** Total */
+      total: number;
+      /** Label */
+      label: string;
+    };
     /** ReplicaPromptTaskResponse */
     ReplicaPromptTaskResponse: {
       /** Id */
@@ -15015,7 +15169,10 @@ export interface components {
       /** Request Id */
       request_id: string | null;
     };
-    /** ReplicaPromptVersionResponse */
+    /**
+     * ReplicaPromptVersionResponse
+     * @description 保留已发布的 OpenAPI 类型名。
+     */
     ReplicaPromptVersionResponse: {
       /** Id */
       id: string;
@@ -15035,6 +15192,50 @@ export interface components {
       created_by_user_id: string | null;
       /** Created At */
       created_at: string;
+    };
+    /** ReplicaSummary */
+    ReplicaSummary: {
+      /** Id */
+      id: string;
+      /** Projectid */
+      projectId: string | null;
+      /** Characterversionid */
+      characterVersionId: string;
+      /** Platform */
+      platform: string;
+      /** Videoid */
+      videoId: string | null;
+      /** Title */
+      title: string;
+      /** Sourcetitle */
+      sourceTitle: string | null;
+      /** Durationseconds */
+      durationSeconds: number | null;
+      /** Status */
+      status: string;
+      /** Stage */
+      stage: string;
+      /** Createdat */
+      createdAt: string;
+      /** Updatedat */
+      updatedAt: string;
+      /** Batchid */
+      batchId: string | null;
+      progress: components["schemas"]["ReplicaProgress"];
+      /** Deliverablecount */
+      deliverableCount?: number;
+      /** Quantity */
+      quantity?: number | null;
+      /** Canregenerate */
+      canRegenerate?: boolean;
+      /** Reviewstate */
+      reviewState?: string;
+      /** Coverurl */
+      coverUrl?: string;
+      /** Sourceframeassetid */
+      sourceFrameAssetId?: string;
+      failure?: components["schemas"]["ReplicaFailure"];
+      firstFrame?: components["schemas"]["ReplicaFirstFrame"];
     };
     /** ReplicaTotalQuoteRequest */
     ReplicaTotalQuoteRequest: {
@@ -16757,7 +16958,10 @@ export interface components {
       /** Created At */
       created_at: string;
     };
-    /** VersionResult */
+    /**
+     * VersionResult
+     * @description 保留已发布的 OpenAPI 类型名。
+     */
     VersionResult: {
       /** Id */
       id: string;
@@ -27694,9 +27898,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["ReplicaPage"];
         };
       };
       /** @description Validation Error */
@@ -27977,9 +28179,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["ReplicaDetail"];
         };
       };
       /** @description Validation Error */

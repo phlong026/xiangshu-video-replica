@@ -260,7 +260,7 @@ def test_confirmed_first_frame_sources_preserve_scene_replacement_flag(monkeypat
             ),
         },
     }
-    monkeypatch.setattr(generation, "latest_version", lambda conn, project_id, kind: rows[kind])
+    monkeypatch.setattr(generation, "latest_versions", lambda *args: rows)
     sources = generation.confirmed_first_frame_sources(
         object(), project_id="project-1", first_frame_asset_id="frame-1"
     )
@@ -527,8 +527,8 @@ def test_project_preview_defaults_to_the_full_source(
     monkeypatch.setattr(generation, "require_project_access", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         generation,
-        "latest_version",
-        lambda *args, **kwargs: row if kwargs["kind"] == "shot_card" else None,
+        "latest_versions",
+        lambda *args: {"shot_card": row},
     )
     result = generation.preview_prompt_text(
         None,
@@ -583,9 +583,7 @@ def test_preview_uses_reviewed_shot_card_dialogue_including_explicit_silence(
             ),
         }
     monkeypatch.setattr(generation, "require_project_access", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        generation, "latest_version", lambda *args, **kwargs: sources.get(kwargs["kind"])
-    )
+    monkeypatch.setattr(generation, "latest_versions", lambda *args: sources)
     result = generation.preview_prompt_text(
         None,
         project_id="project-1",
@@ -736,11 +734,13 @@ def test_compilation_freezes_review_inputs_and_revision_tracks_the_actual_prompt
     for name in (
         "require_not_auditor",
         "require_project_access",
-        "require_latest_version",
         "write_audit",
         "insert_audit",
     ):
         monkeypatch.setattr(generation, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        generation, "require_current_version", lambda *args, **kwargs: rows[kwargs["version_id"]]
+    )
     for name in ("version_stale_reasons", "shot_card_stale_reasons"):
         monkeypatch.setattr(generation, name, lambda *args, **kwargs: [])
     monkeypatch.setattr(

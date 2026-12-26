@@ -1265,21 +1265,12 @@ def test_person_free_replica_still_stops_when_the_opening_frame_shows_a_person(m
     ],
 )
 def test_selected_source_frame_person_count_falls_back_when_record_is_unusable(candidates_payload):
-    from types import SimpleNamespace
-
     from app.first_frames import selected_source_frame_person_count
-
-    conn = SimpleNamespace(
-        execute=lambda *_args: SimpleNamespace(
-            fetchone=lambda: {"payload_json": candidates_payload}
-        )
-    )
 
     # 读不到可用的实测人数就返回 None，由调用方回落到分镜人数。
     assert (
         selected_source_frame_person_count(
-            conn,
-            project_id="project",
+            {"payload_json": candidates_payload},
             selection={
                 "source_frame_candidates_version_id": "frames",
                 "source_frame_asset_id": "picked-frame",

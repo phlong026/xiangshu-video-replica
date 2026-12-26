@@ -41,11 +41,10 @@ from app.permissions import (
 )
 from app.source_frames import (
     SOURCE_FRAME_CANDIDATES_KIND,
-    SOURCE_FRAME_SELECTION_KIND,
     ExtractedSourceFrame,
     SourceFrameCandidateAssessment,
     SourceFrameSemanticInspection,
-    latest_version,
+    current_source_frame_selection,
 )
 from app.storage import (
     StorageAdapter,
@@ -54,6 +53,7 @@ from app.storage import (
     require_storage_match,
     storage_object_ref_from_uri,
 )
+from app.versions import latest_version, latest_versions
 from app.viral_media import ViralMediaError
 from app.viral_media import pinned_connection as _pinned_connection
 
@@ -1923,7 +1923,9 @@ def prepare_first_frame_generation(
             f"Generate between 1 and {MAX_FIRST_FRAME_CANDIDATES} candidates.",
         )
 
-    source_selection = current_source_frame_selection(conn, project_id=project_id)
+    source_selection, source_candidates = current_source_frame_selection(
+        conn, project_id=project_id
+    )
     source_frame_asset_id = str(source_selection["source_frame_asset_id"])
     source_frame = require_asset_access(
         conn,
@@ -1957,7 +1959,7 @@ def prepare_first_frame_generation(
         shot_card_version_id=shot_card_version_id,
     )
     measured_person_count = selected_source_frame_person_count(
-        conn, project_id=project_id, selection=source_selection
+        source_candidates, selection=source_selection
     )
     if measured_person_count is not None:
         # 人数以选定这一帧的画面为准，而不是分镜对整段镜头的统计：有人稍后才入镜时，
@@ -2582,38 +2584,12 @@ def confirm_first_frame(
     return row
 
 
-def current_source_frame_selection(
-    conn: BusinessConnection, *, project_id: str
-) -> dict[str, object]:
-    selection = latest_version(conn, project_id, SOURCE_FRAME_SELECTION_KIND)
-    candidates = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
-    if selection is None or candidates is None:
-        raise first_frame_error(
-            409, "SOURCE_FRAME_SELECTION_REQUIRED", "Confirm a source frame first."
-        )
-    payload = json.loads(str(selection["payload_json"]))
-    if payload.get("source_frame_candidates_version_id") != str(candidates["id"]):
-        raise first_frame_error(
-            409,
-            "SOURCE_FRAME_SELECTION_STALE",
-            "源画面候选已更新，请重新确认源画面后再生成候选首帧。",
-        )
-    return cast(dict[str, object], payload | {"id": str(selection["id"])})
-
-
 def selected_source_frame_person_count(
-    conn: BusinessConnection, *, project_id: str, selection: Mapping[str, object]
+    row: BusinessRow, *, selection: Mapping[str, object]
 ) -> int | None:
-    """已确认源画面里实际有的人数；没有逐帧评估记录时返回 None，由调用方回落到分镜人数。"""
-    candidates_version_id = selection.get("source_frame_candidates_version_id")
+    """沿用已验证的同一候选集；缺少逐帧人数时由调用方回落到分镜。"""
     asset_id = selection.get("source_frame_asset_id")
-    if not isinstance(candidates_version_id, str) or not isinstance(asset_id, str):
-        return None
-    row = conn.execute(
-        "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s AND kind = %s",
-        (candidates_version_id, project_id, SOURCE_FRAME_CANDIDATES_KIND),
-    ).fetchone()
-    if row is None:
+    if not isinstance(asset_id, str):
         return None
     try:
         payload = json.loads(str(row["payload_json"]))
@@ -2812,8 +2788,9 @@ def _first_frame_reuse_target(
 ) -> dict[str, str]:
     """允许人工复核同一原片和同一源画面上的旧图，保留生成时的原始证据。"""
     appearance = payload["project_appearance"]
-    source = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
-    shot = latest_version(conn, project_id, "shot_card")
+    versions = latest_versions(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND, "shot_card")
+    source = versions.get(SOURCE_FRAME_CANDIDATES_KIND)
+    shot = versions.get("shot_card")
     if (
         payload.get("schema_version") != FIRST_FRAME_SCHEMA_VERSION
         or payload.get("reconstruction_mode") != FIRST_FRAME_RECONSTRUCTION_MODE
@@ -3038,56 +3015,39 @@ def require_current_first_frame_inputs(
     character_version_id: str | None = None,
     require_usable_character: bool = False,
 ) -> dict[str, object]:
-    if character_reference_selection_id is not None and character_version_id is not None:
-        try:
-            source_selection = current_source_frame_selection(conn, project_id=project_id)
-            reference_selection = current_character_reference_selection_for_generation(
+    if (character_reference_selection_id is None) != (character_version_id is None):
+        raise stale_first_frame_inputs()
+    try:
+        selection, _ = current_source_frame_selection(conn, project_id=project_id)
+        if character_reference_selection_id is not None:
+            reference = current_character_reference_selection_for_generation(
                 conn,
                 project_id=project_id,
                 source_frame_version_id=source_frame_selection_version_id,
                 expected_selection_id=character_reference_selection_id,
                 require_usable_character=require_usable_character,
             )
-        except HTTPException as exc:
-            if exc.status_code in {404, 409}:
-                raise stale_first_frame_inputs() from exc
-            raise
-        if (
-            str(source_selection["id"]) != source_frame_selection_version_id
-            or reference_selection is None
-            or reference_selection.character_version_id != character_version_id
-            or reference_selection.character_version_snapshot_json.get("main_character_version_id")
-            != main_character_version_id
-        ):
-            raise stale_first_frame_inputs()
-        return source_selection
-    if character_reference_selection_id is not None or character_version_id is not None:
-        raise stale_first_frame_inputs()
-
-    try:
-        source_selection = current_source_frame_selection(conn, project_id=project_id)
-        main_character = get_project_main_character(conn, project_id=project_id)
-        character = read_character(conn, str(main_character["character_id"]))
+            matches = (
+                reference is not None
+                and reference.character_version_id == character_version_id
+                and reference.character_version_snapshot_json.get("main_character_version_id")
+                == main_character_version_id
+            )
+        else:
+            main = get_project_main_character(conn, project_id=project_id)
+            character = read_character(conn, str(main["character_id"]))
+            matches = str(
+                main["version_id"]
+            ) == main_character_version_id and character_is_available(
+                character, project_id=project_id
+            )
     except HTTPException as exc:
         if exc.status_code in {404, 409}:
-            raise first_frame_error(
-                409,
-                "FIRST_FRAME_CANDIDATES_STALE",
-                "Generate first-frame candidates again using the current source frame "
-                "and character.",
-            ) from exc
+            raise stale_first_frame_inputs() from exc
         raise
-    if (
-        str(source_selection["id"]) != source_frame_selection_version_id
-        or str(main_character["version_id"]) != main_character_version_id
-        or not character_is_available(character, project_id=project_id)
-    ):
-        raise first_frame_error(
-            409,
-            "FIRST_FRAME_CANDIDATES_STALE",
-            "Generate first-frame candidates again using the current source frame and character.",
-        )
-    return source_selection
+    if str(selection["id"]) != source_frame_selection_version_id or not matches:
+        raise stale_first_frame_inputs()
+    return selection
 
 
 def stale_first_frame_inputs() -> HTTPException:

@@ -80,6 +80,7 @@ from app.storage import (
 from app.storyboard_consistency import StoryboardConsistencyError
 from app.task_lease import recover_analysis_interrupted
 from app.task_response import TaskResponse
+from app.versions import VersionResponse, latest_version
 
 if TYPE_CHECKING:
     from app.replica_prompt import ReplicaPromptTaskLease
@@ -245,19 +246,6 @@ class UpdateShotCardsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     shots: list[dict[str, Any]] = Field(min_length=1)
-
-
-class VersionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
-    project_id: str
-    asset_id: str | None
-    kind: str
-    version_number: int
-    payload: dict[str, Any]
-    created_by_user_id: str | None
-    created_at: str
 
 
 class AnalysisTaskResponse(TaskResponse):
@@ -585,17 +573,7 @@ def read_latest_project_analysis(
     actor: ShortAuthUser,
 ) -> VersionResponse:
     require_project_access(conn, actor=actor, project_id=project_id, action="analysis.read")
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
-               created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id, ANALYSIS_KIND),
-    ).fetchone()
+    row = latest_version(conn, project_id, ANALYSIS_KIND)
     if row is None:
         raise HTTPException(
             status_code=404,
@@ -648,17 +626,7 @@ def read_latest_project_shot_card(
     actor: ShortAuthUser,
 ) -> VersionResponse | None:
     require_project_access(conn, actor=actor, project_id=project_id, action="shot_card.read")
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
-               created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id, SHOT_CARD_KIND),
-    ).fetchone()
+    row = latest_version(conn, project_id, SHOT_CARD_KIND)
     if row is None:
         return None
     return version_response(row)
@@ -1736,15 +1704,6 @@ def external_version_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def version_response(row: BusinessRow) -> VersionResponse:
-    return VersionResponse(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=external_version_payload(json.loads(str(row["payload_json"]))),
-        created_by_user_id=None
-        if row["created_by_user_id"] is None
-        else str(row["created_by_user_id"]),
-        created_at=str(row["created_at"]),
+    return VersionResponse.from_row(
+        row, payload=external_version_payload(json.loads(str(row["payload_json"])))
     )

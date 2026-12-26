@@ -45,6 +45,7 @@ from app.storyboard_facts import (
     storyboard_facts_issues,
     storyboard_facts_review_gaps,
 )
+from app.versions import get_version as get_version
 
 # SQL 表名只允许来自固定映射，任务参数不能参与标识符拼接。
 VIDEO_TASK_TABLES = {"analysis": "analysis_tasks", "replica_prompt": "replica_prompt_tasks"}
@@ -3012,21 +3013,6 @@ def _insert_version(
         ),
     )
     return get_version(conn, version_id)
-
-
-def get_version(conn: BusinessConnection, version_id: str) -> BusinessRow:
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
-               created_at
-        FROM versions
-        WHERE id = %s
-        """,
-        (version_id,),
-    ).fetchone()
-    if row is None:
-        raise LookupError("version not found")
-    return cast(BusinessRow, row)
 
 
 def next_version_number(conn: BusinessConnection, *, project_id: str, kind: str) -> int:
