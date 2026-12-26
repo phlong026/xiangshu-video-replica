@@ -666,3 +666,25 @@ def test_queued_oversize_upload_without_declared_size(
     assert exc.value.status_code == 422
     assert exc.value.detail["code"] == code
     assert not storage._objects
+
+
+def test_generation_reuses_crops_only_for_the_validated_picture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    crop = Mock(wraps=simple_character.crop_contact_sheet_views)
+    monkeypatch.setattr(simple_character, "crop_contact_sheet_views", crop)
+    generation = prepare_simple_character_generation(
+        source_content=contact_sheet_placeholder_png(b"input"),
+        source_content_type="image/png",
+        display_name=DISPLAY_NAME,
+        image_provider=_RecordingProvider(),  # type: ignore[arg-type]
+    )
+    assert len(replace(generation).cropped_views()) == 6
+    assert crop.call_count == 1
+    with pytest.raises(HTTPException) as exc:
+        replace(generation, contact_content=b"invalid").cropped_views()
+    assert exc.value.detail["code"] == "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT"
+    assert crop.call_count == 2

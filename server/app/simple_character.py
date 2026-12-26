@@ -17,9 +17,11 @@ import logging
 import struct
 import uuid
 import zlib
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import Literal, cast
 
 from fastapi import HTTPException
@@ -265,6 +267,19 @@ class PreparedSimpleCharacterGeneration:
     scene_quality: SceneContactSheetQualityResult | None = None
     model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL
     provider_name: str = "local_simple_upload"
+    # 质检会用 replace 补充结论。只允许原始的不可变 PNG 复用本次裁剪，不跨任务缓存。
+    _validated_png: tuple[bytes, Mapping[PublishedCharacterViewType, bytes]] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def cropped_views(self) -> Mapping[PublishedCharacterViewType, bytes]:
+        if (
+            self._validated_png is not None
+            and self._validated_png[0] is self.contact_content
+            and self.contact_content_type == "image/png"
+        ):
+            return self._validated_png[1]
+        return _require_contact_sheet_views(self.contact_content, self.contact_content_type)
 
 
 @dataclass(frozen=True)
@@ -305,49 +320,25 @@ def prepare_simple_character_generation(
     image_provider: ImageProvider | None,
     scene_description: str | None = None,
     costume_description: str | None = None,
-    prompt_override: str | None = None,
     model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> PreparedSimpleCharacterGeneration:
     """Run the slow contact-sheet provider before opening a fenced write."""
 
     validate_simple_character_source(source_content, source_content_type, display_name)
-    version_id = str(uuid.uuid4())
-    normalized_content_type = source_content_type.split(";", 1)[0].strip().lower()
-    # H3-Image 主路径的 prompt 上限 2000 字符：默认提示词按 provider 切换精简版；
-    # prompt_override（异步任务链）由 perform_character_sheet_task 按 provider 选择。
-    using_h3_provider = getattr(image_provider, "provider_name", "") == "metaso_h3_image"
-    contact_content, contact_content_type, contact_source = _generate_contact_sheet_content(
+    h3 = getattr(image_provider, "provider_name", "") == "metaso_h3_image"
+    prompt = H3_CONTACT_SHEET_PROMPT if h3 else SIMPLE_CONTACT_SHEET_PROMPT
+    if scene_description is not None and costume_description is not None:
+        scene_prompt = h3_scene_contact_sheet_prompt if h3 else scene_contact_sheet_prompt
+        prompt = scene_prompt(
+            scene_description=scene_description,
+            costume_description=costume_description,
+        )
+    return _generate_contact_sheet_content(
         image_provider,
         source_content=source_content,
-        source_content_type=normalized_content_type,
-        version_id=version_id,
+        source_content_type=source_content_type.split(";", 1)[0].strip().lower(),
+        prompt=prompt,
         model=model,
-        prompt=prompt_override
-        or (
-            scene_contact_sheet_prompt(
-                scene_description=scene_description,
-                costume_description=costume_description,
-            )
-            if scene_description is not None and costume_description is not None
-            else SIMPLE_CONTACT_SHEET_PROMPT
-        )
-        if not using_h3_provider
-        else (
-            h3_scene_contact_sheet_prompt(
-                scene_description=scene_description,
-                costume_description=costume_description,
-            )
-            if scene_description is not None and costume_description is not None
-            else H3_CONTACT_SHEET_PROMPT
-        ),
-    )
-    return PreparedSimpleCharacterGeneration(
-        version_id=version_id,
-        contact_content=contact_content,
-        contact_content_type=contact_content_type,
-        contact_source=contact_source,
-        model=model,
-        provider_name=image_provider.provider_name if image_provider else "local_simple_upload",
     )
 
 
@@ -363,79 +354,16 @@ def store_simple_character_publication(
     """Upload every character object before opening the customer write fence."""
 
     validate_simple_character_source(source_content, source_content_type, display_name)
-    cropped_views = _require_contact_sheet_views(
-        generation.contact_content,
-        generation.contact_content_type,
-    )
+    crops = generation.cropped_views()
     identity_id = str(uuid.uuid4())
     persona_id = str(uuid.uuid4())
-    version_id = generation.version_id
     object_keys: list[str] = []
     try:
-        source_asset_id = str(uuid.uuid4())
-        source_type = source_content_type.split(";", 1)[0].strip().lower()
-        source_key = identity_asset_key(
-            owner_user_id=actor.id,
-            identity_id=identity_id,
-            purpose="source",
-            asset_id=source_asset_id,
-            extension=SIMPLE_UPLOAD_ALLOWED_TYPES[source_type],
+        source = _put_portrait(
+            storage, actor, identity_id, source_content, source_content_type, object_keys
         )
-        source_stored = storage.put_object(
-            source_key,
-            source_content,
-            content_type=source_content_type,
-        )
-        object_keys.append(source_stored.key)
-
-        contact_asset_id = str(uuid.uuid4())
-        contact_key = _contact_sheet_asset_key(
-            owner_user_id=actor.id,
-            identity_id=identity_id,
-            asset_id=contact_asset_id,
-            extension=SIMPLE_CONTACT_SHEET_EXTENSIONS[generation.contact_content_type],
-        )
-        contact_stored = storage.put_object(
-            contact_key,
-            generation.contact_content,
-            content_type=generation.contact_content_type,
-        )
-        object_keys.append(contact_stored.key)
-
-        prepared_views: list[PreparedSimpleCharacterViewStorage] = []
-        for view_type in CHARACTER_PUBLISHED_VIEW_TYPES:
-            character_asset_id = str(uuid.uuid4())
-            generated_asset_id = str(uuid.uuid4())
-            approved_asset_id = str(uuid.uuid4())
-            content = cropped_views[view_type]
-            generated_key = generated_character_asset_key(
-                owner_user_id=actor.id,
-                persona_id=persona_id,
-                version_id=version_id,
-                view_type=view_type,
-                asset_id=generated_asset_id,
-            )
-            generated_stored = storage.put_object(
-                generated_key,
-                content,
-                content_type="image/png",
-            )
-            object_keys.append(generated_stored.key)
-            # MATERIAL-UX-14: the approved asset reuses the generated object
-            # byte-for-byte (same key/uri/sha256/size); only its assets-row
-            # UUID stays distinct, so each view stores a single COS object.
-            prepared_views.append(
-                PreparedSimpleCharacterViewStorage(
-                    view_type=view_type,
-                    character_asset_id=character_asset_id,
-                    generated_asset=PreparedSimpleCharacterAsset(
-                        asset_id=generated_asset_id,
-                        stored=generated_stored,
-                    ),
-                    approved_asset_id=approved_asset_id,
-                    review_id=str(uuid.uuid4()),
-                )
-            )
+        sheet = _put_sheet(storage, actor, identity_id, generation, object_keys)
+        views = _put_views(storage, actor, persona_id, generation.version_id, crops, object_keys)
     except (
         KeyError,
         OSError,
@@ -453,17 +381,29 @@ def store_simple_character_publication(
         identity_id=identity_id,
         persona_id=persona_id,
         generation=generation,
-        source_asset=PreparedSimpleCharacterAsset(
-            asset_id=source_asset_id,
-            stored=source_stored,
-        ),
-        contact_sheet_asset=PreparedSimpleCharacterAsset(
-            asset_id=contact_asset_id,
-            stored=contact_stored,
-        ),
-        views=tuple(prepared_views),
+        source_asset=source,
+        contact_sheet_asset=sheet,
+        views=views,
         object_keys=tuple(object_keys),
     )
+
+
+@contextmanager
+def _publication_write(
+    storage: StorageAdapter,
+    code: str,
+    message: str,
+) -> Iterator[list[str]]:
+    # 已预存的整批对象由调用方跨事务清理；这里仅负责本次写入的新对象。
+    keys: list[str] = []
+    try:
+        yield keys
+    except Exception as exc:
+        if keys:
+            cleanup_publication_objects(storage, keys)
+        if isinstance(exc, HTTPException):
+            raise
+        raise character_error(500, code, message) from exc
 
 
 def create_simple_character(
@@ -486,7 +426,7 @@ def create_simple_character(
     The uploaded image acts as both the authorization proof and the source
     asset (self-authorization). A single five-view contact sheet is rendered
     from the photo (image provider when configured, explicit local placeholder
-    otherwise), the five per-view assets are cropped from that sheet, every
+    otherwise), the six per-view assets are cropped from that sheet, every
     view is auto-approved, and the version is published in the same
     transaction.
 
@@ -503,54 +443,31 @@ def create_simple_character(
         )
     validate_simple_character_source(source_content, source_content_type, display_name)
 
-    if prepared_publication is not None:
-        prepared_generation = prepared_publication.generation
     now_iso = _utc_now_iso()
-    identity_id = (
-        prepared_publication.identity_id if prepared_publication is not None else str(uuid.uuid4())
-    )
-    persona_id = (
-        prepared_publication.persona_id if prepared_publication is not None else str(uuid.uuid4())
-    )
-    version_id = (
-        prepared_generation.version_id if prepared_generation is not None else str(uuid.uuid4())
-    )
-
-    # Provider-backed generation can take tens of seconds, so render the
-    # contact sheet BEFORE opening the write transaction to avoid holding
-    # the SQLite lock for the whole image generation.
-    if prepared_generation is None:
-        normalized_content_type = source_content_type.split(";", 1)[0].strip().lower()
-        contact_content, contact_content_type, contact_source = _generate_contact_sheet_content(
+    if prepared_publication is not None:
+        identity_id = prepared_publication.identity_id
+        persona_id = prepared_publication.persona_id
+        generation = prepared_publication.generation
+    else:
+        identity_id, persona_id = str(uuid.uuid4()), str(uuid.uuid4())
+        generation = prepared_generation or _generate_contact_sheet_content(
             image_provider,
             source_content=source_content,
-            source_content_type=normalized_content_type,
-            version_id=version_id,
+            source_content_type=source_content_type.split(";", 1)[0].strip().lower(),
         )
-    else:
-        contact_content = prepared_generation.contact_content
-        contact_content_type = prepared_generation.contact_content_type
-        contact_source = prepared_generation.contact_source
-
-    # Track every object written during the transaction so a rollback can
-    # remove orphaned storage objects, mirroring the publication flow.
-    attempted_keys = (
-        list(prepared_publication.object_keys) if prepared_publication is not None else []
-    )
-
-    result: SimpleCharacterCreationResult
-    try:
+    version_id = generation.version_id
+    with _publication_write(
+        storage, "SIMPLE_CHARACTER_CREATION_FAILED", "一键生成人物失败，请稍后重试。"
+    ) as keys:
+        source = (
+            prepared_publication.source_asset
+            if prepared_publication
+            else _put_portrait(
+                storage, actor, identity_id, source_content, source_content_type, keys
+            )
+        )
         source_asset_id = _store_source_asset(
-            conn,
-            storage=storage,
-            actor=actor,
-            identity_id=identity_id,
-            content=source_content,
-            content_type=source_content_type,
-            attempted_keys=attempted_keys,
-            prepared_asset=(
-                prepared_publication.source_asset if prepared_publication is not None else None
-            ),
+            conn, storage=storage, actor=actor, identity_id=identity_id, source=source
         )
         _insert_identity(
             conn,
@@ -568,78 +485,19 @@ def create_simple_character(
             persona_name=persona_name,
             now_iso=now_iso,
         )
-        # Build the snapshot from the stored row so it stays structurally
-        # identical to the traditional flow's persona_snapshot contract.
-        persona_row = conn.execute(
-            "SELECT * FROM character_personas WHERE id = %s",
-            (persona_id,),
-        ).fetchone()
-        if persona_row is None:  # pragma: no cover - inserted above
-            raise character_error(
-                500,
-                "SIMPLE_CHARACTER_PERSONA_MISSING",
-                "人设记录写入失败，请重试。",
-            )
-        persona_snapshot_json = encode_json(persona_snapshot(persona_row))
-        _insert_version(
+        publication_hash, contact_sheet_asset_id, views = _deliver_version(
             conn,
             actor=actor,
-            version_id=version_id,
+            storage=storage,
+            keys=keys,
+            identity_id=identity_id,
             persona_id=persona_id,
-            persona_snapshot_json=persona_snapshot_json,
             now_iso=now_iso,
-            generation_source=contact_source,
-            generation=prepared_generation,
-            image_provider=image_provider,
+            generation=generation,
             source_asset_id=source_asset_id,
             source_sha256=hashlib.sha256(source_content).hexdigest(),
+            prepared=prepared_publication,
         )
-
-        views = _generate_and_approve_views(
-            conn,
-            storage=storage,
-            actor=actor,
-            version_id=version_id,
-            persona_id=persona_id,
-            now_iso=now_iso,
-            attempted_keys=attempted_keys,
-            contact_content=contact_content,
-            contact_content_type=contact_content_type,
-            prepared_views=(
-                prepared_publication.views if prepared_publication is not None else None
-            ),
-        )
-        contact_sheet_asset_id = _store_contact_sheet_asset(
-            conn,
-            storage=storage,
-            actor=actor,
-            identity_id=identity_id,
-            version_id=version_id,
-            content=contact_content,
-            content_type=contact_content_type,
-            generation_source=contact_source,
-            attempted_keys=attempted_keys,
-            prepared_asset=(
-                prepared_publication.contact_sheet_asset
-                if prepared_publication is not None
-                else None
-            ),
-        )
-        publication_hash, assets_by_view = _publish_views(
-            conn,
-            actor=actor,
-            version_id=version_id,
-            persona_snapshot_json=persona_snapshot_json,
-            views=views,
-            contact_sheet_asset_id=contact_sheet_asset_id,
-            generation_source=contact_source,
-            now_iso=now_iso,
-            scene_quality=prepared_generation.scene_quality if prepared_generation else None,
-            prepared_views=(
-                prepared_publication.views if prepared_publication is not None else None
-            ),
-        )
-
         write_audit(
             conn,
             actor=actor,
@@ -661,38 +519,12 @@ def create_simple_character(
             character_version_id=version_id,
             publication_hash=publication_hash,
             contact_sheet_asset_id=contact_sheet_asset_id,
-            generation_source=contact_source,
-            views=tuple(
-                SimpleCharacterView(
-                    view_type=view_type,
-                    asset_id=str(assets_by_view[view_type]["approved_asset_id"]),
-                )
-                for view_type in CHARACTER_PUBLISHED_VIEW_TYPES
-                if view_type in assets_by_view
-            ),
+            generation_source=generation.contact_source,
+            views=views,
         )
         if before_commit is not None:
             before_commit(result)
-        if not conn.is_postgres:
-            conn.commit()
-    except HTTPException:
-        if not conn.is_postgres:
-            conn.rollback()
-        if prepared_publication is None:
-            cleanup_publication_objects(storage, attempted_keys)
-        raise
-    except Exception as exc:  # pragma: no cover - defensive guard
-        if not conn.is_postgres:
-            conn.rollback()
-        if prepared_publication is None:
-            cleanup_publication_objects(storage, attempted_keys)
-        raise character_error(
-            500,
-            "SIMPLE_CHARACTER_CREATION_FAILED",
-            "一键生成人物失败，请稍后重试。",
-        ) from exc
-
-    return result
+        return result
 
 
 def list_simple_library(
@@ -1352,97 +1184,36 @@ def regenerate_simple_character_contact_sheet(
     persona_snapshot_json = str(baseline["persona_snapshot_json"])
     previous_version_id = str(baseline["id"])
 
-    # Read the photo and render the new sheet before opening the write
-    # transaction (same policy as create_simple_character) so provider calls
-    # never hold the SQLite lock.
     if source_content_override is None:
-        try:
-            source_content = storage.get_object(
-                storage_key_from_uri(str(source_asset["storage_uri"]))
-            )
-        except StorageObjectNotFound as exc:
-            raise _source_file_missing_error() from exc
-        except (StorageBackendUnavailable, OSError, ValueError, KeyError) as exc:
-            raise character_error(
-                503,
-                "SIMPLE_CHARACTER_SOURCE_UNAVAILABLE",
-                "原始授权照片读取失败，请稍后重试。",
-            ) from exc
-    else:
-        source_content = source_content_override
-    source_content_type = (
-        str(source_asset["content_type"] or "image/png").split(";", 1)[0].strip().lower()
-    )
-
-    version_id = (
-        prepared_generation.version_id if prepared_generation is not None else str(uuid.uuid4())
-    )
+        source_content_override = _read_original(storage, source_asset)
     now_iso = _utc_now_iso()
-    if prepared_generation is None:
-        contact_content, contact_content_type, contact_source = _generate_contact_sheet_content(
-            image_provider,
-            source_content=source_content,
-            source_content_type=source_content_type,
-            version_id=version_id,
-        )
-    else:
-        contact_content = prepared_generation.contact_content
-        contact_content_type = prepared_generation.contact_content_type
-        contact_source = prepared_generation.contact_source
-
-    attempted_keys: list[str] = []
-    result: SimpleCharacterRegenerationResult
-    try:
+    generation = prepared_generation or _generate_contact_sheet_content(
+        image_provider,
+        source_content=source_content_override,
+        source_content_type=str(source_asset["content_type"] or "image/png")
+        .split(";", 1)[0]
+        .strip()
+        .lower(),
+    )
+    version_id = generation.version_id
+    with _publication_write(
+        storage, "SIMPLE_CHARACTER_REGENERATION_FAILED", "重新生成五视图失败，请稍后重试。"
+    ) as keys:
         next_version_number = _next_version_number(conn, persona_id=persona_id)
-        _insert_version(
+        publication_hash, contact_sheet_asset_id, views = _deliver_version(
             conn,
             actor=actor,
-            version_id=version_id,
+            storage=storage,
+            keys=keys,
+            identity_id=identity_id,
             persona_id=persona_id,
-            persona_snapshot_json=persona_snapshot_json,
             now_iso=now_iso,
-            version_number=next_version_number,
-            generation_source=contact_source,
-            generation=prepared_generation,
-            image_provider=image_provider,
+            generation=generation,
             source_asset_id=str(source_asset_id),
             source_sha256=str(source_asset["sha256"]),
+            version_number=next_version_number,
+            previous_snapshot=persona_snapshot_json,
         )
-        views = _generate_and_approve_views(
-            conn,
-            storage=storage,
-            actor=actor,
-            version_id=version_id,
-            persona_id=persona_id,
-            now_iso=now_iso,
-            attempted_keys=attempted_keys,
-            contact_content=contact_content,
-            contact_content_type=contact_content_type,
-        )
-        contact_sheet_asset_id = _store_contact_sheet_asset(
-            conn,
-            storage=storage,
-            actor=actor,
-            identity_id=identity_id,
-            version_id=version_id,
-            content=contact_content,
-            content_type=contact_content_type,
-            generation_source=contact_source,
-            attempted_keys=attempted_keys,
-        )
-        _lock_identity_for_publication(conn, identity_id)
-        publication_hash, assets_by_view = _publish_views(
-            conn,
-            actor=actor,
-            version_id=version_id,
-            persona_snapshot_json=persona_snapshot_json,
-            views=views,
-            contact_sheet_asset_id=contact_sheet_asset_id,
-            generation_source=contact_source,
-            now_iso=now_iso,
-            scene_quality=prepared_generation.scene_quality if prepared_generation else None,
-        )
-
         write_audit(
             conn,
             actor=actor,
@@ -1467,36 +1238,12 @@ def regenerate_simple_character_contact_sheet(
             version_number=next_version_number,
             publication_hash=publication_hash,
             contact_sheet_asset_id=contact_sheet_asset_id,
-            generation_source=contact_source,
-            views=tuple(
-                SimpleCharacterView(
-                    view_type=view_type,
-                    asset_id=str(assets_by_view[view_type]["approved_asset_id"]),
-                )
-                for view_type in CHARACTER_PUBLISHED_VIEW_TYPES
-                if view_type in assets_by_view
-            ),
+            generation_source=generation.contact_source,
+            views=views,
         )
         if before_commit is not None:
             before_commit(result)
-        if not conn.is_postgres:
-            conn.commit()
-    except HTTPException:
-        if not conn.is_postgres:
-            conn.rollback()
-        cleanup_publication_objects(storage, attempted_keys)
-        raise
-    except Exception as exc:  # pragma: no cover - defensive guard
-        if not conn.is_postgres:
-            conn.rollback()
-        cleanup_publication_objects(storage, attempted_keys)
-        raise character_error(
-            500,
-            "SIMPLE_CHARACTER_REGENERATION_FAILED",
-            "重新生成五视图失败，请稍后重试。",
-        ) from exc
-
-    return result
+        return result
 
 
 def create_simple_scene_look(
@@ -1545,18 +1292,7 @@ def create_simple_scene_look(
         )
 
     if prepared_generation is None:
-        try:
-            source_content = storage.get_object(
-                storage_key_from_uri(str(source_asset["storage_uri"]))
-            )
-        except StorageObjectNotFound as exc:
-            raise _source_file_missing_error() from exc
-        except (StorageBackendUnavailable, OSError, ValueError, KeyError) as exc:
-            raise character_error(
-                503,
-                "SIMPLE_CHARACTER_SOURCE_UNAVAILABLE",
-                "原始授权照片读取失败，请稍后重试。",
-            ) from exc
+        source_content = _read_original(storage, source_asset)
         prepared_generation = prepare_simple_character_generation(
             source_content=source_content,
             source_content_type=str(source_asset["content_type"] or "image/png"),
@@ -1569,8 +1305,9 @@ def create_simple_scene_look(
     persona_id = str(uuid.uuid4())
     version_id = prepared_generation.version_id
     now_iso = _utc_now_iso()
-    attempted_keys: list[str] = []
-    try:
+    with _publication_write(
+        storage, "SCENE_LOOK_CREATION_FAILED", "场景造型生成失败，请稍后重试。"
+    ) as keys:
         _insert_scene_persona(
             conn,
             actor=actor,
@@ -1581,59 +1318,18 @@ def create_simple_scene_look(
             costume_description=clean_costume,
             now_iso=now_iso,
         )
-        persona_row = conn.execute(
-            "SELECT * FROM character_personas WHERE id = %s",
-            (persona_id,),
-        ).fetchone()
-        if persona_row is None:  # pragma: no cover - inserted above
-            raise character_error(500, "SCENE_LOOK_PERSONA_MISSING", "场景造型写入失败，请重试。")
-        persona_snapshot_json = encode_json(persona_snapshot(persona_row))
-        _insert_version(
+        publication_hash, contact_sheet_asset_id, views = _deliver_version(
             conn,
             actor=actor,
-            version_id=version_id,
+            storage=storage,
+            keys=keys,
+            identity_id=identity_id,
             persona_id=persona_id,
-            persona_snapshot_json=persona_snapshot_json,
             now_iso=now_iso,
-            generation_source=prepared_generation.contact_source,
             generation=prepared_generation,
-            image_provider=image_provider,
             source_asset_id=str(source_asset_id),
             source_sha256=str(source_asset["sha256"]),
-        )
-        views = _generate_and_approve_views(
-            conn,
-            storage=storage,
-            actor=actor,
-            version_id=version_id,
-            persona_id=persona_id,
-            now_iso=now_iso,
-            attempted_keys=attempted_keys,
-            contact_content=prepared_generation.contact_content,
-            contact_content_type=prepared_generation.contact_content_type,
-        )
-        contact_sheet_asset_id = _store_contact_sheet_asset(
-            conn,
-            storage=storage,
-            actor=actor,
-            identity_id=identity_id,
-            version_id=version_id,
-            content=prepared_generation.contact_content,
-            content_type=prepared_generation.contact_content_type,
-            generation_source=prepared_generation.contact_source,
-            attempted_keys=attempted_keys,
-        )
-        _lock_identity_for_publication(conn, identity_id)
-        publication_hash, assets_by_view = _publish_views(
-            conn,
-            actor=actor,
-            version_id=version_id,
-            persona_snapshot_json=persona_snapshot_json,
-            views=views,
-            contact_sheet_asset_id=contact_sheet_asset_id,
-            generation_source=prepared_generation.contact_source,
-            now_iso=now_iso,
-            scene_quality=prepared_generation.scene_quality,
+            scene=True,
         )
         write_audit(
             conn,
@@ -1658,34 +1354,11 @@ def create_simple_scene_look(
             costume_description=clean_costume,
             contact_sheet_asset_id=contact_sheet_asset_id,
             generation_source=prepared_generation.contact_source,
-            views=tuple(
-                SimpleCharacterView(
-                    view_type=view_type,
-                    asset_id=str(assets_by_view[view_type]["approved_asset_id"]),
-                )
-                for view_type in CHARACTER_PUBLISHED_VIEW_TYPES
-                if view_type in assets_by_view
-            ),
+            views=views,
         )
         if before_commit is not None:
             before_commit(result)
-        if not conn.is_postgres:
-            conn.commit()
-    except HTTPException:
-        if not conn.is_postgres:
-            conn.rollback()
-        cleanup_publication_objects(storage, attempted_keys)
-        raise
-    except Exception as exc:  # pragma: no cover - defensive guard
-        if not conn.is_postgres:
-            conn.rollback()
-        cleanup_publication_objects(storage, attempted_keys)
-        raise character_error(
-            500,
-            "SCENE_LOOK_CREATION_FAILED",
-            "场景造型生成失败，请稍后重试。",
-        ) from exc
-    return result
+        return result
 
 
 def list_simple_scene_looks_page(
@@ -3223,32 +2896,49 @@ def _source_file_missing_error() -> HTTPException:
     )
 
 
+def _read_original(storage: StorageAdapter, source_asset: BusinessRow) -> bytes:
+    try:
+        return storage.get_object(storage_key_from_uri(str(source_asset["storage_uri"])))
+    except StorageObjectNotFound as exc:
+        raise _source_file_missing_error() from exc
+    except (StorageBackendUnavailable, OSError, ValueError, KeyError) as exc:
+        raise character_error(
+            503,
+            "SIMPLE_CHARACTER_SOURCE_UNAVAILABLE",
+            "原始授权照片读取失败，请稍后重试。",
+        ) from exc
+
+
+def _put_portrait(
+    storage: StorageAdapter,
+    actor: CurrentUser,
+    identity_id: str,
+    content: bytes,
+    content_type: str,
+    keys: list[str],
+) -> PreparedSimpleCharacterAsset:
+    asset_id = str(uuid.uuid4())
+    key = identity_asset_key(
+        owner_user_id=actor.id,
+        identity_id=identity_id,
+        purpose="source",
+        asset_id=asset_id,
+        extension=SIMPLE_UPLOAD_ALLOWED_TYPES[content_type.split(";", 1)[0].strip().lower()],
+    )
+    stored = storage.put_object(key, content, content_type=content_type)
+    keys.append(stored.key)
+    return PreparedSimpleCharacterAsset(asset_id, stored)
+
+
 def _store_source_asset(
     conn: BusinessConnection,
     *,
     storage: StorageAdapter,
     actor: CurrentUser,
     identity_id: str,
-    content: bytes,
-    content_type: str,
-    attempted_keys: list[str],
-    prepared_asset: PreparedSimpleCharacterAsset | None = None,
+    source: PreparedSimpleCharacterAsset,
 ) -> str:
-    if prepared_asset is None:
-        asset_id = str(uuid.uuid4())
-        extension = SIMPLE_UPLOAD_ALLOWED_TYPES[content_type.split(";", 1)[0].strip().lower()]
-        key = identity_asset_key(
-            owner_user_id=actor.id,
-            identity_id=identity_id,
-            purpose="source",
-            asset_id=asset_id,
-            extension=extension,
-        )
-        stored = storage.put_object(key, content, content_type=content_type)
-        attempted_keys.append(stored.key)
-    else:
-        asset_id = prepared_asset.asset_id
-        stored = prepared_asset.stored
+    asset_id, stored = source.asset_id, source.stored
     # Register these bytes under this user so a later upload of the same photo
     # resolves to the object that already exists. Character sources stay
     # user-scoped: two customers uploading an identical portrait must never be
@@ -3419,28 +3109,43 @@ def _insert_scene_persona(
     )
 
 
-def _insert_version(
+def _deliver_version(
     conn: BusinessConnection,
     *,
     actor: CurrentUser,
-    version_id: str,
+    storage: StorageAdapter,
+    keys: list[str],
+    identity_id: str,
     persona_id: str,
-    persona_snapshot_json: str,
     now_iso: str,
+    generation: PreparedSimpleCharacterGeneration,
+    source_asset_id: str,
+    source_sha256: str,
+    prepared: PreparedSimpleCharacterPublication | None = None,
+    previous_snapshot: str | None = None,
     version_number: int = 1,
-    generation_source: str,
-    generation: PreparedSimpleCharacterGeneration | None,
-    image_provider: ImageProvider | None,
-    source_asset_id: str | None = None,
-    source_sha256: str | None = None,
-) -> None:
-    provider_name = "local_simple_upload"
-    model = "deterministic-v1"
-    if generation_source == "image_provider":
-        if generation is not None:
-            provider_name, model = generation.provider_name, generation.model
-        elif image_provider is not None:
-            provider_name, model = image_provider.provider_name, SIMPLE_CONTACT_SHEET_MODEL
+    scene: bool = False,
+) -> tuple[str, str, tuple[SimpleCharacterView, ...]]:
+    """首版、重生与场景造型共用一次版本写入、审批与发布，事务由调用方持有。"""
+    if previous_snapshot is None:
+        persona_row = conn.execute(
+            "SELECT * FROM character_personas WHERE id = %s", (persona_id,)
+        ).fetchone()
+        if persona_row is None:
+            if scene:
+                raise character_error(
+                    500, "SCENE_LOOK_PERSONA_MISSING", "场景造型写入失败，请重试。"
+                )
+            raise character_error(
+                500, "SIMPLE_CHARACTER_PERSONA_MISSING", "人设记录写入失败，请重试。"
+            )
+        persona_snapshot_json = encode_json(persona_snapshot(persona_row))
+    else:
+        persona_snapshot_json = previous_snapshot
+    version_id = generation.version_id
+    provider_name, model = "local_simple_upload", "deterministic-v1"
+    if generation.contact_source == "image_provider":
+        provider_name, model = generation.provider_name, generation.model
     conn.execute(
         """
         INSERT INTO character_versions (
@@ -3468,17 +3173,44 @@ def _insert_version(
             now_iso,
         ),
     )
-
-
-@dataclass(frozen=True)
-class _ApprovedView:
-    # MATERIAL-UX-14: the approved row reuses the generated view's stored
-    # object (same key/uri/sha256/size) instead of uploading a second copy.
-    view_type: PublishedCharacterViewType
-    character_asset_id: str
-    generated_asset_id: str
-    review_id: str
-    stored: StoredObject
+    crops = generation.cropped_views()
+    if prepared is None:
+        views = _put_views(storage, actor, persona_id, version_id, crops, keys)
+    else:
+        views = prepared.views
+        if tuple(view.view_type for view in views) != tuple(CHARACTER_PUBLISHED_VIEW_TYPES):
+            raise ValueError("预存人物视图不完整")
+    _record_approved_views(conn, actor, version_id, now_iso, views)
+    sheet = (
+        prepared.contact_sheet_asset
+        if prepared
+        else _put_sheet(storage, actor, identity_id, generation, keys)
+    )
+    contact_sheet_asset_id = _store_contact_sheet_asset(
+        conn, actor, identity_id, version_id, generation.contact_source, sheet
+    )
+    if scene or previous_snapshot is not None:
+        # 使用既有人物时，生成期间可能已撤权。进入发布前仍需锁定并复核。
+        _lock_identity_for_publication(conn, identity_id)
+    publication_hash = _publish_views(
+        conn,
+        actor=actor,
+        version_id=version_id,
+        persona_snapshot_json=persona_snapshot_json,
+        views=views,
+        contact_sheet_asset_id=contact_sheet_asset_id,
+        generation_source=generation.contact_source,
+        now_iso=now_iso,
+        scene_quality=generation.scene_quality,
+    )
+    return (
+        publication_hash,
+        contact_sheet_asset_id,
+        tuple(
+            SimpleCharacterView(view_type=view.view_type, asset_id=view.approved_asset_id)
+            for view in views
+        ),
+    )
 
 
 # Per-view images are cropped out of the real contact sheet so the published
@@ -3920,52 +3652,52 @@ def _encode_rgb_panel_png(rows: list[bytes], rect: tuple[int, int, int, int]) ->
     )
 
 
-def _generate_and_approve_views(
-    conn: BusinessConnection,
-    *,
+def _put_views(
     storage: StorageAdapter,
     actor: CurrentUser,
-    version_id: str,
     persona_id: str,
-    now_iso: str,
-    attempted_keys: list[str],
-    contact_content: bytes,
-    contact_content_type: str,
-    prepared_views: tuple[PreparedSimpleCharacterViewStorage, ...] | None = None,
-) -> list[_ApprovedView]:
-    """Record one approved per-view asset for each required view type.
-
-    Every view is cropped from the contact sheet and uploaded once as its
-    generated object; ``_publish_views`` then reuses that object for the
-    approved row. Uncroppable provider output must fail before any view is
-    approved or published.
-    """
-    cropped_views = _require_contact_sheet_views(contact_content, contact_content_type)
-    prepared_by_view = (
-        {view.view_type: view for view in prepared_views} if prepared_views is not None else {}
-    )
-    views: list[_ApprovedView] = []
+    version_id: str,
+    crops: Mapping[PublishedCharacterViewType, bytes],
+    keys: list[str],
+) -> tuple[PreparedSimpleCharacterViewStorage, ...]:
+    views: list[PreparedSimpleCharacterViewStorage] = []
     for view_type in CHARACTER_PUBLISHED_VIEW_TYPES:
-        prepared_view = prepared_by_view.get(view_type)
-        if prepared_view is None:
-            character_asset_id = str(uuid.uuid4())
-            generated_asset_id = str(uuid.uuid4())
-            review_id = str(uuid.uuid4())
-            content = cropped_views[view_type]
-            generated_key = generated_character_asset_key(
-                owner_user_id=actor.id,
-                persona_id=persona_id,
-                version_id=version_id,
+        asset_id = str(uuid.uuid4())
+        key = generated_character_asset_key(
+            owner_user_id=actor.id,
+            persona_id=persona_id,
+            version_id=version_id,
+            view_type=view_type,
+            asset_id=asset_id,
+        )
+        stored = storage.put_object(key, crops[view_type], content_type="image/png")
+        keys.append(stored.key)
+        views.append(
+            PreparedSimpleCharacterViewStorage(
                 view_type=view_type,
-                asset_id=generated_asset_id,
+                character_asset_id=str(uuid.uuid4()),
+                generated_asset=PreparedSimpleCharacterAsset(asset_id, stored),
+                approved_asset_id=str(uuid.uuid4()),
+                review_id=str(uuid.uuid4()),
             )
-            stored = storage.put_object(generated_key, content, content_type="image/png")
-            attempted_keys.append(stored.key)
-        else:
-            character_asset_id = prepared_view.character_asset_id
-            generated_asset_id = prepared_view.generated_asset.asset_id
-            review_id = prepared_view.review_id
-            stored = prepared_view.generated_asset.stored
+        )
+    return tuple(views)
+
+
+def _record_approved_views(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    version_id: str,
+    now_iso: str,
+    views: tuple[PreparedSimpleCharacterViewStorage, ...],
+) -> None:
+    for view in views:
+        view_type, character_asset_id, review_id = (
+            view.view_type,
+            view.character_asset_id,
+            view.review_id,
+        )
+        stored, generated_asset_id = view.generated_asset.stored, view.generated_asset.asset_id
         conn.execute(
             """
             INSERT INTO assets (
@@ -4014,16 +3746,6 @@ def _generate_and_approve_views(
                 now_iso,
             ),
         )
-        views.append(
-            _ApprovedView(
-                view_type=view_type,
-                character_asset_id=character_asset_id,
-                generated_asset_id=generated_asset_id,
-                review_id=review_id,
-                stored=stored,
-            )
-        )
-    return views
 
 
 def _lock_identity_for_publication(conn: BusinessConnection, identity_id: str) -> None:
@@ -4042,26 +3764,18 @@ def _publish_views(
     actor: CurrentUser,
     version_id: str,
     persona_snapshot_json: str,
-    views: list[_ApprovedView],
+    views: tuple[PreparedSimpleCharacterViewStorage, ...],
     contact_sheet_asset_id: str,
     generation_source: str,
     now_iso: str,
-    prepared_views: tuple[PreparedSimpleCharacterViewStorage, ...] | None = None,
     scene_quality: SceneContactSheetQualityResult | None = None,
-) -> tuple[str, dict[str, dict[str, object]]]:
+) -> str:
     assets_by_view: dict[str, dict[str, object]] = {}
-    prepared_by_view = (
-        {view.view_type: view for view in prepared_views} if prepared_views is not None else {}
-    )
     for view in views:
-        prepared_view = prepared_by_view.get(view.view_type)
-        if prepared_view is None:
-            approved_asset_id = str(uuid.uuid4())
-        else:
-            approved_asset_id = prepared_view.approved_asset_id
+        approved_asset_id = view.approved_asset_id
         # MATERIAL-UX-14: publishing writes no objects; the approved row
         # records the generated view's stored object as-is.
-        stored = view.stored
+        stored = view.generated_asset.stored
         conn.execute(
             """
             INSERT INTO assets (
@@ -4080,7 +3794,7 @@ def _publish_views(
                     {
                         "character_asset_id": view.character_asset_id,
                         "character_version_id": version_id,
-                        "generated_asset_id": view.generated_asset_id,
+                        "generated_asset_id": view.generated_asset.asset_id,
                         "view_type": view.view_type,
                     }
                 ),
@@ -4097,7 +3811,7 @@ def _publish_views(
                 approved_asset_id,
                 view.character_asset_id,
                 version_id,
-                view.generated_asset_id,
+                view.generated_asset.asset_id,
             ),
         )
         if updated.rowcount != 1:
@@ -4110,7 +3824,7 @@ def _publish_views(
             "approved_asset_id": approved_asset_id,
             "character_asset_id": view.character_asset_id,
             "content_type": stored.content_type,
-            "generated_asset_id": view.generated_asset_id,
+            "generated_asset_id": view.generated_asset.asset_id,
             "review_id": view.review_id,
             "sha256": stored.sha256,
             "size_bytes": stored.size,
@@ -4149,7 +3863,7 @@ def _publish_views(
             "SIMPLE_CHARACTER_VERSION_NOT_REVIEWING",
             "角色版本状态异常，无法发布。",
         )
-    return publication_hash, assets_by_view
+    return publication_hash
 
 
 def _utc_now_iso() -> str:
@@ -4161,79 +3875,82 @@ def _generate_contact_sheet_content(
     *,
     source_content: bytes,
     source_content_type: str,
-    version_id: str,
     prompt: str = SIMPLE_CONTACT_SHEET_PROMPT,
     model: FirstFrameModel = SIMPLE_CONTACT_SHEET_MODEL,
-) -> tuple[bytes, str, str]:
-    """Render the single five-view contact sheet image.
-
-    Returns ``(content, content_type, generation_source)``. An explicitly
-    unconfigured local runtime may use a deterministic placeholder. Once a
-    real provider is selected, failures and unusable output stay visible and
-    must never be published as a successful customer character.
-    """
+) -> PreparedSimpleCharacterGeneration:
+    """本地占位与供应商结果共用交付模型。真实出图必须在记录成功前完成裁剪校验。"""
+    version_id = str(uuid.uuid4())
     if provider is None or getattr(provider, "provider_name", "") == "fake":
-        return (
-            contact_sheet_placeholder_png(f"contact-sheet:{version_id}".encode()),
-            "image/png",
-            "local_placeholder",
+        return PreparedSimpleCharacterGeneration(
+            version_id=version_id,
+            contact_content=contact_sheet_placeholder_png(f"contact-sheet:{version_id}".encode()),
+            contact_content_type="image/png",
+            contact_source="local_placeholder",
+            model=model,
+            provider_name=provider.provider_name if provider else "local_simple_upload",
         )
-    if provider is not None:
-        extension = SIMPLE_CONTACT_SHEET_EXTENSIONS.get(source_content_type, ".png")
-        try:
-            generated = provider.edit(
-                model=model,
-                prompt=prompt,
-                aspect_ratio=SIMPLE_CONTACT_SHEET_ASPECT_RATIO,
-                size_override=CONTACT_SHEET_SIZE if model == "gpt-image-2" else None,
-                source_image=ImageInput(
-                    content=source_content,
-                    content_type=source_content_type,
-                    filename=f"character-source{extension}",
-                ),
-                character_reference_images=[],
-                output_count=1,
-            )
-        except RetryableImageProviderFailed as exc:
-            if exc.rate_limited:
-                # 429=上游明确拒绝且未受理：任务层可安全错峰重试，不产生
-                # 重复计费；超时/5xx 结果未知，保守交管理员核对。
-                raise character_error(
-                    429,
-                    "CONTACT_SHEET_PROVIDER_BUSY",
-                    "生成服务繁忙，本次未扣除积分，请稍后重新生成。",
-                    failure_kind="rate_limited",
-                ) from exc
+    extension = SIMPLE_CONTACT_SHEET_EXTENSIONS.get(source_content_type, ".png")
+    try:
+        generated = provider.edit(
+            model=model,
+            prompt=prompt,
+            aspect_ratio=SIMPLE_CONTACT_SHEET_ASPECT_RATIO,
+            size_override=CONTACT_SHEET_SIZE if model == "gpt-image-2" else None,
+            source_image=ImageInput(
+                content=source_content,
+                content_type=source_content_type,
+                filename=f"character-source{extension}",
+            ),
+            character_reference_images=[],
+            output_count=1,
+        )
+    except RetryableImageProviderFailed as exc:
+        if exc.rate_limited:
+            # 429=上游明确拒绝且未受理：任务层可安全错峰重试，不产生
+            # 重复计费；超时/5xx 结果未知，保守交管理员核对。
             raise character_error(
-                502,
-                "CONTACT_SHEET_PROVIDER_FAILED",
-                "人物五视图生成服务暂不可用，请稍后重试。",
-                failure_kind="transport_uncertain",
+                429,
+                "CONTACT_SHEET_PROVIDER_BUSY",
+                "生成服务繁忙，本次未扣除积分，请稍后重新生成。",
+                failure_kind="rate_limited",
             ) from exc
-        except ImageProviderFailed as exc:
-            # 上游明确返回了不可用结果（无效 JSON/缺图/数量不符/拒收回执）：
-            # 确定性失败，重试同一任务可复现，不应落入"待核对"。
-            raise character_error(
-                502,
-                "CONTACT_SHEET_PROVIDER_FAILED",
-                "生成服务返回了无效结果，本次未扣除积分，请重新生成。",
-                failure_kind="definitive",
-            ) from exc
-        else:
-            if generated:
-                image = generated[0]
-                content_type = image.content_type.split(";", 1)[0].strip().lower()
-                if image.content and content_type in SIMPLE_CONTACT_SHEET_EXTENSIONS:
-                    content = _canonical_contact_sheet_png(image.content, content_type)
-                    _require_contact_sheet_views(content, "image/png")
-                    return content, "image/png", "image_provider"
-            raise character_error(
-                502,
-                "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT",
-                "人物五视图生成服务返回了无效图片，请稍后重试。",
-                failure_kind="definitive",
-            )
-    raise AssertionError("configured image provider path must return or raise")
+        raise character_error(
+            502,
+            "CONTACT_SHEET_PROVIDER_FAILED",
+            "人物五视图生成服务暂不可用，请稍后重试。",
+            failure_kind="transport_uncertain",
+        ) from exc
+    except ImageProviderFailed as exc:
+        # 上游明确返回了不可用结果（无效 JSON/缺图/数量不符/拒收回执）：
+        # 确定性失败，重试同一任务可复现，不应落入"待核对"。
+        raise character_error(
+            502,
+            "CONTACT_SHEET_PROVIDER_FAILED",
+            "生成服务返回了无效结果，本次未扣除积分，请重新生成。",
+            failure_kind="definitive",
+        ) from exc
+    else:
+        if generated:
+            image = generated[0]
+            content_type = image.content_type.split(";", 1)[0].strip().lower()
+            if image.content and content_type in SIMPLE_CONTACT_SHEET_EXTENSIONS:
+                content = _canonical_contact_sheet_png(image.content, content_type)
+                crops = _require_contact_sheet_views(content, "image/png")
+                return PreparedSimpleCharacterGeneration(
+                    version_id=version_id,
+                    contact_content=content,
+                    contact_content_type="image/png",
+                    contact_source="image_provider",
+                    model=model,
+                    provider_name=provider.provider_name,
+                    _validated_png=(content, MappingProxyType(crops)),
+                )
+        raise character_error(
+            502,
+            "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT",
+            "人物五视图生成服务返回了无效图片，请稍后重试。",
+            failure_kind="definitive",
+        )
 
 
 def _canonical_contact_sheet_png(content: bytes, content_type: str) -> bytes:
@@ -4276,33 +3993,36 @@ def _contact_sheet_asset_key(
     return f"users/{owner_user_id}/identities/{identity_id}/contact-sheets/{asset_id}{extension}"
 
 
-def _store_contact_sheet_asset(
-    conn: BusinessConnection,
-    *,
+def _put_sheet(
     storage: StorageAdapter,
     actor: CurrentUser,
     identity_id: str,
+    generation: PreparedSimpleCharacterGeneration,
+    keys: list[str],
+) -> PreparedSimpleCharacterAsset:
+    asset_id = str(uuid.uuid4())
+    key = _contact_sheet_asset_key(
+        owner_user_id=actor.id,
+        identity_id=identity_id,
+        asset_id=asset_id,
+        extension=SIMPLE_CONTACT_SHEET_EXTENSIONS[generation.contact_content_type],
+    )
+    stored = storage.put_object(
+        key, generation.contact_content, content_type=generation.contact_content_type
+    )
+    keys.append(stored.key)
+    return PreparedSimpleCharacterAsset(asset_id, stored)
+
+
+def _store_contact_sheet_asset(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    identity_id: str,
     version_id: str,
-    content: bytes,
-    content_type: str,
     generation_source: str,
-    attempted_keys: list[str],
-    prepared_asset: PreparedSimpleCharacterAsset | None = None,
+    sheet: PreparedSimpleCharacterAsset,
 ) -> str:
-    """Persist the five-view contact sheet as its own downloadable asset."""
-    if prepared_asset is None:
-        asset_id = str(uuid.uuid4())
-        key = _contact_sheet_asset_key(
-            owner_user_id=actor.id,
-            identity_id=identity_id,
-            asset_id=asset_id,
-            extension=SIMPLE_CONTACT_SHEET_EXTENSIONS[content_type],
-        )
-        stored = storage.put_object(key, content, content_type=content_type)
-        attempted_keys.append(stored.key)
-    else:
-        asset_id = prepared_asset.asset_id
-        stored = prepared_asset.stored
+    asset_id, stored = sheet.asset_id, sheet.stored
     conn.execute(
         """
         INSERT INTO assets (
