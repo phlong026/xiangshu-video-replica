@@ -1029,6 +1029,56 @@ describe("V1.4 创作页面", () => {
     },
   );
 
+  it("改写基准：文案工坊提交后等待受理任务，按原项目与来源回填", async () => {
+    const value = studio({ review: false });
+    value.state.draft.rewriteMethod = "custom";
+    value.state.draft.rewriteInstructions = "更口语化";
+    value.data = { ...value.data, projects: [projectWithReferenceVideo] };
+    const otherPage = "studio:pending-replica-rewrite:customer-1";
+    sessionStorage.setItem(otherPage, "其他页面的恢复记录");
+    const task = {
+      id: "copy-task",
+      project_id: "project-1",
+      identity_id: null,
+      source_asset_id: "source-1",
+      source_text: "原始文案",
+      instructions: "更口语化",
+      status: "RUNNING",
+      result: null,
+    };
+    replicaApi.rewriteProjectScript.mockResolvedValue(task);
+    replicaApi.waitForScriptRewriteTask.mockResolvedValue({
+      ...task,
+      status: "SUCCEEDED",
+      result: { rewritten_text: "  新稿  " },
+    });
+    useStudio.mockReturnValue(value);
+    render(<CopyPage />);
+    const button = screen.getByRole("button", { name: "生成二创文案" });
+    const writes = vi.mocked(value.patchDraft);
+    await measureStudio(
+      "copy",
+      async () => {
+        await act(async () => fireEvent.click(button));
+        expect(writes.mock.lastCall?.[0].script?.text).toBe("新稿");
+        expect(writes.mock.lastCall?.[0].pendingRewrite).toBeUndefined();
+        expect(
+          sessionStorage.getItem("studio:pending-copy:customer-1"),
+        ).toBeNull();
+      },
+      () => ({
+        requests: replicaApi.rewriteProjectScript.mock.calls.length,
+        waits: replicaApi.waitForScriptRewriteTask.mock.calls.length,
+        latest: replicaApi.getLatestScriptRewriteTask.mock.calls.length,
+        writes: writes.mock.calls.length,
+      }),
+    );
+    expect(replicaApi.waitForScriptRewriteTask).toHaveBeenCalledTimes(
+      replicaApi.rewriteProjectScript.mock.calls.length,
+    );
+    expect(sessionStorage.getItem(otherPage)).toBe("其他页面的恢复记录");
+  });
+
   it("已有结果重新生成后离开并返回可恢复，人工改稿转为候选", async () => {
     const value = studio({ review: false });
     value.state.draft.rewriteMethod = "custom";

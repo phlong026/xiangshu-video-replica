@@ -29,11 +29,9 @@ import {
   getLatestGenerationPrompt,
   getLatestProjectAnalysis,
   getLatestProjectShotCards,
-  getLatestScriptRewriteTask,
   getLatestScriptVersion,
   getMaterialBatchPreviews,
   getProject,
-  getScriptRewriteTask,
   type H3Mode,
   type IndependentCapabilities,
   listReplicaPipelines,
@@ -46,7 +44,6 @@ import {
   readSourceFrameCandidates,
   readSourceReview,
   resolveMaterials,
-  rewriteProjectScript,
   type SavedPromptItem,
   type ScriptRewriteTask,
   ScriptRewriteTaskError,
@@ -121,11 +118,18 @@ import {
 import { hasRef2vaStructure } from "./referencePrompt";
 import { StudioResultPreview } from "./StudioResultPreview";
 import {
+  clearPendingRewrite,
   clearScriptRewriteIdempotencyKey,
+  isRewriteRunning,
+  lookupRewriteTask,
+  readPendingRewrite,
   resolvePendingRewrite,
+  rewrittenDraft,
   type ScriptRewriteScope,
   scriptRewriteIdempotencyKey,
   shouldClearScriptRewriteIdempotencyKey,
+  storePendingRewrite,
+  submitRewriteTask,
 } from "./scriptRewrite";
 import {
   blankScript,
@@ -422,38 +426,6 @@ function taskProfileMatches(task: ScriptRewriteTask, fingerprint: string) {
       ((snapshot as unknown as Record<string, unknown>)[key] ?? "") === value,
   );
 }
-function pendingRewriteStorageKey(accountId: string) {
-  return `studio:pending-copy:${accountId}`;
-}
-function readPendingRewrite(accountId: string): StudioDraft["pendingRewrite"] {
-  try {
-    const value = JSON.parse(
-      sessionStorage.getItem(pendingRewriteStorageKey(accountId)) ?? "null",
-    );
-    return value &&
-      typeof value.scopeKey === "string" &&
-      typeof value.resultText === "string"
-      ? value
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-function storePendingRewrite(
-  accountId: string,
-  value: StudioDraft["pendingRewrite"],
-) {
-  try {
-    if (value)
-      sessionStorage.setItem(
-        pendingRewriteStorageKey(accountId),
-        JSON.stringify(value),
-      );
-    else sessionStorage.removeItem(pendingRewriteStorageKey(accountId));
-  } catch {
-    /* Cloud draft still persists recovery metadata. */
-  }
-}
 function copySource(draft: StudioDraft) {
   return (
     draft.script.original || (draft.script.resultKind ? "" : draft.script.text)
@@ -602,7 +574,7 @@ export function CopyPage() {
   const runRewrite = useCallback(
     async (recover: boolean) => {
       const { draft } = latest.current;
-      const local = readPendingRewrite(user.id);
+      const local = readPendingRewrite("copy", user.id);
       const pending = resolvePendingRewrite(
         scope.key,
         draft.pendingRewrite,
@@ -610,7 +582,7 @@ export function CopyPage() {
       );
       if (recover) {
         if (local && local.scopeKey !== scope.key)
-          storePendingRewrite(user.id, undefined);
+          storePendingRewrite("copy", user.id);
         if (review || readOnly) return;
         if (pending ? !pending.taskId : hasCopyResult(draft.script)) return;
       }
@@ -638,6 +610,10 @@ export function CopyPage() {
       const key =
         (!recover && pending?.requestKey) ||
         scriptRewriteIdempotencyKey(request);
+      const attempt = {
+        requestKey: key,
+        startedAt: pending?.startedAt ?? Date.now(),
+      };
       const matches = (task: ScriptRewriteTask) =>
         (task.source_asset_id ?? undefined) === sourceAssetId &&
         task.source_text === text &&
@@ -647,13 +623,12 @@ export function CopyPage() {
       let task: ScriptRewriteTask | null = null;
       try {
         if (recover) {
-          task = pending?.taskId
-            ? await getScriptRewriteTask(pending.taskId)
-            : await getLatestScriptRewriteTask(
-                projectId,
-                identityId ?? null,
-                sourceAssetId,
-              );
+          task = await lookupRewriteTask(
+            pending?.taskId,
+            projectId,
+            identityId ?? null,
+            sourceAssetId,
+          );
           if (
             !isCurrent() ||
             !task ||
@@ -666,34 +641,16 @@ export function CopyPage() {
         setRewriting(true);
         setRewriteError("");
         if (!task) {
-          const submitted = {
+          task = await submitRewriteTask(request, attempt, {
             scopeKey: scope.key,
-            resultText: request.resultText,
-            requestKey: key,
-            startedAt: pending?.startedAt ?? Date.now(),
-          };
-          storePendingRewrite(user.id, submitted);
-          latest.current.patchDraft({
-            pendingRewrite: submitted,
-            rewriteCandidate: undefined,
+            isCurrent,
+            patchDraft: (patch) => latest.current.patchDraft(patch),
           });
-          task = await rewriteProjectScript(
-            projectId,
-            text,
-            identityId,
-            sourceAssetId,
-            key,
-            instructions,
-          );
           if (!isCurrent()) return;
-          const accepted = { ...submitted, taskId: task.id };
-          storePendingRewrite(user.id, accepted);
-          latest.current.patchDraft({ pendingRewrite: accepted });
         }
-        const completed =
-          task.status === "PENDING" || task.status === "RUNNING"
-            ? await waitForScriptRewriteTask(task.id)
-            : task;
+        const completed = isRewriteRunning(task)
+          ? await waitForScriptRewriteTask(task.id)
+          : task;
         if (!isCurrent()) return;
         const rewritten = completed.result?.rewritten_text?.trim();
         if (
@@ -710,8 +667,7 @@ export function CopyPage() {
                 completed.error_message || "改写未返回完整正文，请重试。",
               );
 
-        clearScriptRewriteIdempotencyKey(request, key);
-        storePendingRewrite(user.id, undefined);
+        clearPendingRewrite("copy", request, attempt);
         const script = latest.current.draft.script;
         if (script.text !== request.resultText) {
           latest.current.patchDraft({
@@ -726,14 +682,7 @@ export function CopyPage() {
         latest.current.patchDraft({
           pendingRewrite: undefined,
           rewriteCandidate: undefined,
-          script: {
-            ...script,
-            text: rewritten,
-            confirmed: false,
-            resultKind: "rewritten",
-            rewriteTaskId: completed.id,
-          },
-          scriptEdited: true,
+          ...rewrittenDraft(script, completed, rewritten),
         });
         latest.current.notify("改写已完成，请核对并保存当前版本。");
       } catch (cause) {
@@ -748,10 +697,12 @@ export function CopyPage() {
           return;
         }
         const clearPending = shouldClearScriptRewriteIdempotencyKey(cause);
-        if (clearPending) clearScriptRewriteIdempotencyKey(request, key);
-        if (!isCurrent()) return;
+        if (!isCurrent()) {
+          if (clearPending) clearScriptRewriteIdempotencyKey(request, key);
+          return;
+        }
         if (clearPending) {
-          storePendingRewrite(user.id, undefined);
+          clearPendingRewrite("copy", request, attempt);
           latest.current.patchDraft({ pendingRewrite: undefined });
         }
         const message = customerVisibleErrorMessage(
