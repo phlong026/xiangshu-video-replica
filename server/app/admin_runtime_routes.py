@@ -1871,6 +1871,29 @@ def import_viral_link_for_admin(
     return _runtime.write(request, response, actor, payload, business, success_status=202)
 
 
+def _managed_batch(
+    db: BusinessConnection, targets: Sequence[tuple[str, str]], *, for_cover: bool
+) -> dict[tuple[str, str], Any]:
+    # PG 无法绑定含空字符的文本。此时沿用逐条顺序，后面的坏编号不能遮蔽前面的 404。
+    batches = [[key] for key in targets] if any("\0" in v for _, v in targets) else [targets]
+    fields = "v.*" if for_cover else "v.platform,v.video_id"
+    rows = {}
+    for keys in batches:
+        found = db.execute(
+            f"SELECT {fields} FROM viral_videos v "
+            "WHERE (v.platform,v.video_id) IN (SELECT * FROM unnest(%s::text[],%s::text[])) "
+            f"AND v.deleted_at IS NULL AND {managed_source_sql()}",
+            ([p for p, _ in keys], [video for _, video in keys]),
+        ).fetchall()
+        if len(found) != len(keys):
+            message = (
+                "视频不在后台爆款库，请先在后台导入。" if for_cover else "视频不存在或已删除。"
+            )
+            raise http_error(404, "VIRAL_VIDEO_NOT_FOUND", message)
+        rows.update({(row["platform"], row["video_id"]): row for row in found})
+    return rows
+
+
 def _enqueue_archive_batch(
     conn: psycopg.Connection,
     platform: str,
@@ -1892,14 +1915,9 @@ def _enqueue_archive_batch(
     的串行约束——同平台冲突时如实 409，而不是并发互相踩存储。
     """
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (202609260001,))
-    for video_id in video_ids:
-        exists = conn.execute(
-            "SELECT 1 FROM viral_videos WHERE platform=%s AND video_id=%s AND deleted_at IS NULL "
-            f"AND {managed_source_sql('viral_videos')}",
-            (platform, video_id),
-        ).fetchone()
-        if exists is None:
-            raise http_error(404, "VIRAL_VIDEO_NOT_FOUND", "视频不存在或已删除。")
+    _managed_batch(
+        BusinessConnection.postgres(conn), [(platform, v) for v in video_ids], for_cover=False
+    )
     active = conn.execute(
         "SELECT id,collection_config_json FROM viral_refresh_tasks "
         "WHERE platform=%s AND status IN ('PENDING','RUNNING') FOR UPDATE",
@@ -2359,185 +2377,7 @@ def curate_collected_viral_video(
     actor: ContentWriter,
 ) -> dict[str, object]:
     require_write_contract(request, payload)
-
-    prepared_cover = (
-        _prepare_feature_cover(platform, video_id) if payload.action == "feature" else None
-    )
-
-    def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
-        require_cost_snapshot(conn, payload.expected_cost_snapshot)
-        # 所有首页写入先取同一事务锁，避免与重排的行锁顺序相反。
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (202609260001,))
-        row = conn.execute(
-            "SELECT cover_url,cover_key,homepage_featured FROM viral_videos "
-            "WHERE platform=%s AND video_id=%s AND deleted_at IS NULL "
-            f"AND {managed_source_sql('viral_videos')} FOR UPDATE",
-            (platform, video_id),
-        ).fetchone()
-        if row is None:
-            raise http_error(404, "VIRAL_VIDEO_NOT_FOUND", "视频不存在或已删除。")
-        cover_url, cover_key, homepage_featured = row
-        if payload.action in ("pin", "unpin") and not homepage_featured:
-            raise http_error(409, "VIRAL_VIDEO_NOT_FEATURED", "只有已展示到首页的视频才能置顶。")
-        if payload.action == "prepare":
-            # 只排队准备素材（方案 C-2）：不改首页状态，就绪后运营再决定。
-            task_id = _enqueue_archive_batch(
-                conn,
-                platform,
-                [video_id],
-                feature_after=None,
-                actor_user_id=actor.user_id,
-                reason=payload.reason.strip(),
-                request_id=request_id,
-                audit_action="viral_video.prepare",
-            )
-            return {
-                "platform": platform,
-                "video_id": video_id,
-                "queued_for_preparation": True,
-                "task_id": task_id,
-                "homepage_featured": bool(homepage_featured),
-                "homepage_rank": None,
-                "deleted": False,
-            }
-        if payload.action == "feature":
-            ready = conn.execute(
-                "SELECT 1 FROM viral_media_preparations WHERE platform=%s AND video_id=%s "
-                "AND media_kind='video' AND status='SUCCEEDED' AND storage_uri IS NOT NULL",
-                (platform, video_id),
-            ).fetchone()
-            hidden = conn.execute(
-                "SELECT 1 FROM viral_video_visibility WHERE platform=%s AND video_id=%s "
-                "AND status!='AVAILABLE'",
-                (platform, video_id),
-            ).fetchone()
-            if hidden:
-                raise http_error(409, "VIRAL_VIDEO_UNAVAILABLE", "视频已下架，请先恢复。")
-            if ready is None:
-                # 方案 C-2：未准备的视频不再整批拒绝——排队准备并在就绪后
-                # 由后台自动上首页（意图与操作人随任务走，审计可追溯）。
-                task_id = _enqueue_archive_batch(
-                    conn,
-                    platform,
-                    [video_id],
-                    feature_after={
-                        "actor_user_id": actor.user_id,
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    actor_user_id=actor.user_id,
-                    reason=payload.reason.strip(),
-                    request_id=request_id,
-                    audit_action="viral_video.prepare",
-                )
-                return {
-                    "platform": platform,
-                    "video_id": video_id,
-                    "queued_for_preparation": True,
-                    "task_id": task_id,
-                    "homepage_featured": False,
-                    "homepage_rank": None,
-                    "deleted": False,
-                }
-            if cover_url and not cover_key:
-                if prepared_cover is None or prepared_cover[0] != cover_url:
-                    raise http_error(
-                        409, "VIRAL_COVER_NOT_READY", "视频已归档，但封面暂时无法获取，请稍后重试。"
-                    )
-                conn.execute(
-                    "UPDATE viral_videos SET cover_key=%s WHERE platform=%s AND video_id=%s",
-                    (prepared_cover[1], platform, video_id),
-                )
-            hidden = conn.execute(
-                "SELECT 1 FROM viral_video_visibility WHERE platform=%s AND video_id=%s "
-                "AND status!='AVAILABLE'",
-                (platform, video_id),
-            ).fetchone()
-            if hidden:
-                raise http_error(
-                    409, "VIRAL_VIDEO_UNAVAILABLE", "该视频已下架或隐藏，请先恢复可用状态。"
-                )
-        # 置顶序（T4）：只有 pin 写入（取当前最小序-1，可叠加置顶），
-        # unpin/unfeature/delete 归还 NULL=回到默认顺序。展示到首页不写序，
-        # 未置顶的展示视频按既有 hot/latest 默认序排在置顶视频之后。
-        next_rank: int | None = None
-        if payload.action == "pin":
-            # 不同视频的行锁互不冲突；固定事务锁让并发置顶按提交顺序分配唯一序号。
-            conn.execute("SELECT pg_advisory_xact_lock(%s)", (202609260001,))
-            min_rank = conn.execute(
-                "SELECT COALESCE(MIN(homepage_rank),1)-1 FROM viral_videos "
-                "WHERE deleted_at IS NULL AND homepage_featured=1 "
-                f"AND {managed_source_sql('viral_videos')}"
-            ).fetchone()
-            assert min_rank is not None  # 聚合查询恒有一行
-            next_rank = int(min_rank[0])
-        # pin/unpin 不改变展示状态（前置守卫已确保处于展示中）。
-        featured_value = (
-            1
-            if payload.action == "feature"
-            else int(homepage_featured)
-            if payload.action in ("pin", "unpin")
-            else 0
-        )
-        conn.execute(
-            """UPDATE viral_videos SET homepage_featured=%s,
-                collection_published=CASE WHEN %s THEN 1 ELSE collection_published END,
-                deleted_at=CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE deleted_at END,
-                homepage_rank=%s,
-                homepage_intent_version=homepage_intent_version+CASE WHEN %s THEN 0 ELSE 1 END,
-                homepage_starts_at=CASE WHEN %s THEN homepage_starts_at ELSE NULL END,
-                homepage_ends_at=CASE WHEN %s THEN homepage_ends_at ELSE NULL END,
-                homepage_featured_at=CASE WHEN %s THEN homepage_featured_at
-                    WHEN %s THEN now() ELSE NULL END
-            WHERE platform=%s AND video_id=%s""",
-            (
-                featured_value,
-                payload.action == "feature",
-                payload.action in ("delete", "block"),
-                next_rank,
-                payload.action in ("pin", "unpin"),
-                payload.action in ("pin", "unpin"),
-                payload.action in ("pin", "unpin"),
-                payload.action in ("pin", "unpin"),
-                payload.action == "feature",
-                platform,
-                video_id,
-            ),
-        )
-        write_admin_audit(
-            conn,
-            actor_user_id=actor.user_id,
-            action="viral_video.curation",
-            entity_type="viral_video",
-            entity_id=f"{platform}:{video_id}",
-            metadata={
-                "action": payload.action,
-                "reason": payload.reason.strip(),
-                "request_id": request_id,
-            },
-        )
-        if payload.action == "feature":
-            record_content_stage(
-                BusinessConnection.postgres(conn),
-                platform=platform,
-                video_id=video_id,
-                stage="prepared",
-            )
-            record_content_stage(
-                BusinessConnection.postgres(conn),
-                platform=platform,
-                video_id=video_id,
-                stage="homepage",
-            )
-        return {
-            "platform": platform,
-            "video_id": video_id,
-            "homepage_featured": bool(featured_value),
-            "homepage_rank": next_rank,
-            "deleted": payload.action in ("delete", "block"),
-        }
-
-    return _runtime.write(request, response, actor, payload, business)
+    return _curate_videos([(platform, video_id)], payload, request, response, actor)
 
 
 class ViralBatchTarget(BaseModel):
@@ -2587,337 +2427,308 @@ def curate_collected_viral_videos_batch(
     actor: ContentWriter,
 ) -> dict[str, object]:
     require_write_contract(request, payload)
+    targets = [(target.platform, target.video_id) for target in payload.items]
+    return _curate_videos(targets, payload, request, response, actor)
 
-    prepared_covers: dict[tuple[str, str], tuple[str, str]] = {}
-    if payload.action == "feature":
-        # 整批先验来源，再补封面，避免非法条目导致拒绝前已发生部分存储外呼。
+
+def _feature_covers(
+    targets: Sequence[tuple[str, str]], *, batch: bool
+) -> dict[tuple[str, str], tuple[str, str]]:
+    from app.viral_store import viral_video_from_row
+
+    # 任何存储外呼前必须验完整批来源。旧记录即便已缓存封面，也必须按原顺序解码。
+    rows = {}
+    if batch:
         with pg_transaction() as raw:
-            for target in payload.items:
-                _require_managed_video(
-                    BusinessConnection.postgres(raw), target.platform, target.video_id
-                )
-        # 封面补齐全走事务外（下载 + 独立连接），事务内只做校验与写库：
-        # 与单条路径同一套 CoverEnricher，但不在长事务里做网络 IO。
-        for target in payload.items:
-            prepared = _prepare_feature_cover(target.platform, target.video_id)
-            if prepared is not None:
-                prepared_covers[(target.platform, target.video_id)] = prepared
-    if payload.action == "prepare":
-        # 批量准备素材：同平台的未就绪视频合并为一个后台任务逐条准备
-        # （沿用每平台一个活跃任务的串行约束），跨平台各排一个。
-        def business_prepare(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
-            require_cost_snapshot(conn, payload.expected_cost_snapshot)
-            conn.execute("SELECT pg_advisory_xact_lock(%s)", (202609260001,))
-            by_platform: dict[str, list[str]] = {}
-            for target in payload.items:
-                by_platform.setdefault(target.platform, []).append(target.video_id)
-            task_ids: list[str] = []
-            for platform, video_ids in by_platform.items():
-                task_ids.append(
-                    _enqueue_archive_batch(
-                        conn,
-                        platform,
-                        video_ids,
-                        feature_after=None,
-                        actor_user_id=actor.user_id,
-                        reason=payload.reason.strip(),
-                        request_id=request_id,
-                        audit_action="viral_video.prepare",
-                    )
-                )
-            return {
-                "action": "prepare",
-                "count": 0,
-                "queued_count": len(payload.items),
-                "items": [
-                    {
-                        "platform": target.platform,
-                        "video_id": target.video_id,
-                        "queued_for_preparation": True,
-                    }
-                    for target in payload.items
-                ],
-                "task_ids": task_ids,
-            }
+            rows = _managed_batch(BusinessConnection.postgres(raw), targets, for_cover=True)
+    covers = {}
+    for key in targets:
+        if rows:
+            video = viral_video_from_row(rows[key])
+            if video.cover_key or not video.cover_url:
+                continue
+            # 等待下载期间后续记录的地址可能改变，余项改为按原顺序即时复核。
+            rows.clear()
+        cover = _prepare_feature_cover(*key)
+        if cover is not None:
+            covers[key] = cover
+    return covers
 
-        return _runtime.write(request, response, actor, payload, business_prepare)
+
+def _curate_videos(
+    targets: Sequence[tuple[str, str]],
+    payload: ViralCurationRequest | ViralBatchCurationRequest,
+    request: Request,
+    response: Response,
+    actor: ContentWriter,
+) -> dict[str, object]:
+    batch = isinstance(payload, ViralBatchCurationRequest)
+    action = payload.action
+    covers = _feature_covers(targets, batch=batch) if action == "feature" else {}
 
     def business(conn: psycopg.Connection, request_id: str) -> dict[str, object]:
         require_cost_snapshot(conn, payload.expected_cost_snapshot)
-        updated: list[dict[str, object]] = []
+        # 与重排同序加锁。网络操作已在事务外完成，写入前仍逐条锁定并核对来源。
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (202609260001,))
-        # 未就绪的条目先记下，循环结束后每个平台只排一个任务：每平台同一时刻只允许
-        # 一个后台任务，在循环里逐条排队，第二条就会撞上第一条刚排的任务而 409，
-        # 连同已排的第一条一起回滚——同平台两条未就绪视频的批量根本做不成。
-        unready_by_platform: dict[str, list[str]] = {}
-        unready_entries: dict[str, list[dict[str, object]]] = {}
-        for target in payload.items:
-            row = conn.execute(
-                "SELECT title,cover_url,cover_key FROM viral_videos "
-                "WHERE platform=%s AND video_id=%s AND deleted_at IS NULL "
-                f"AND {managed_source_sql('viral_videos')} FOR UPDATE",
-                (target.platform, target.video_id),
-            ).fetchone()
-            if row is None:
-                raise http_error(
-                    404, "VIRAL_VIDEO_NOT_FOUND", "批量中有视频不在后台爆款库，请刷新后重试。"
-                )
-            title = str(row[0])
-            if payload.action == "push":
-                # 人工「推送到前端」：媒体+封面已就绪的当场置位上架；
-                # 未就绪的转入「准备后就绪自动上架」队列（意图与操作人随任务走）。
-                hidden = conn.execute(
-                    "SELECT status FROM viral_video_visibility WHERE platform=%s "
-                    "AND video_id=%s AND status!='AVAILABLE'",
-                    (target.platform, target.video_id),
-                ).fetchone()
-                if hidden:
-                    # 「下架」可逆（2026-11 内容组精简：自动上架体系里 push 是
-                    # 唯一恢复入口）：HIDDEN 的条目允许推送时清除隐藏态后照常
-                    # 上架；屏蔽（UNAVAILABLE）仍拒绝，防止绕过内容审核。
-                    if payload.action != "push" or str(hidden[0]) != "HIDDEN":
-                        raise http_error(
-                            409,
-                            "VIRAL_VIDEO_UNAVAILABLE",
-                            f"「{title}」已下架或屏蔽，批量操作未执行。",
-                        )
-                    conn.execute(
-                        "UPDATE viral_video_visibility SET status='AVAILABLE', reason='', "
-                        "updated_by_user_id=%s, updated_at=now() "
-                        "WHERE platform=%s AND video_id=%s",
-                        (actor.user_id, target.platform, target.video_id),
+        intent = {
+            "actor_user_id": actor.user_id,
+            "reason": payload.reason.strip(),
+            "request_id": request_id,
+        }
+        items: list[dict[str, object]] = []
+        pending: dict[str, list[str]] = {}
+        for platform, video_id in targets:
+            item: dict[str, object] = {"platform": platform, "video_id": video_id}
+            if batch and action == "prepare":
+                item["queued_for_preparation"] = True
+            else:
+                item.update(
+                    _curate_video(
+                        conn, platform, video_id, payload, intent, covers.get((platform, video_id))
                     )
-                media_ready = (
-                    conn.execute(
-                        "SELECT 1 FROM viral_media_preparations WHERE platform=%s "
-                        "AND video_id=%s AND media_kind='video' AND status='SUCCEEDED' "
-                        "AND storage_uri IS NOT NULL",
-                        (target.platform, target.video_id),
-                    ).fetchone()
-                    is not None
                 )
-                cover_ready = not str(row[1] or "") or row[2] is not None
-                if media_ready and cover_ready:
-                    from app.viral_push import mark_viral_push_published
+            if item.get("queued_for_preparation"):
+                pending.setdefault(platform, []).append(video_id)
+            items.append(item)
 
-                    published = mark_viral_push_published(
-                        BusinessConnection.postgres(conn),
-                        platform=target.platform,
-                        video_id=target.video_id,
-                        actor_user_id=actor.user_id,
-                        reason=payload.reason.strip(),
-                        request_id=request_id,
-                        refeature=True,
-                    )
-                    if not published:
-                        raise http_error(
-                            409,
-                            "VIRAL_PUSH_CONFLICT",
-                            f"「{title}」暂不满足上架条件，请刷新后重试。",
-                        )
-                    record_content_stage(
-                        BusinessConnection.postgres(conn),
-                        platform=target.platform,
-                        video_id=target.video_id,
-                        stage="prepared",
-                    )
-                    updated.append(
-                        {
-                            "platform": target.platform,
-                            "video_id": target.video_id,
-                            "published": True,
-                            "queued_for_preparation": False,
-                            "task_id": None,
-                        }
-                    )
-                    continue
-                push_entry: dict[str, object] = {
-                    "platform": target.platform,
-                    "video_id": target.video_id,
-                    "published": False,
-                    "queued_for_preparation": True,
-                    "task_id": None,
-                }
-                updated.append(push_entry)
-                unready_by_platform.setdefault(target.platform, []).append(target.video_id)
-                unready_entries.setdefault(target.platform, []).append(push_entry)
-                continue
-            if payload.action == "feature":
-                ready = conn.execute(
-                    "SELECT 1 FROM viral_media_preparations WHERE platform=%s AND video_id=%s "
-                    "AND media_kind='video' AND status='SUCCEEDED' AND storage_uri IS NOT NULL",
-                    (target.platform, target.video_id),
-                ).fetchone()
-                hidden = conn.execute(
-                    "SELECT 1 FROM viral_video_visibility WHERE platform=%s AND video_id=%s "
-                    "AND status!='AVAILABLE'",
-                    (target.platform, target.video_id),
-                ).fetchone()
-                if hidden:
-                    raise http_error(409, "VIRAL_VIDEO_UNAVAILABLE", "视频已下架，请先恢复。")
-                if ready is None:
-                    # 方案 C-2：未就绪的条目转入「准备后就绪自动上首页」队列；
-                    # 就绪条目照常当场展示，批量不再整批取消。
-                    entry: dict[str, object] = {
-                        "platform": target.platform,
-                        "video_id": target.video_id,
-                        "homepage_featured": False,
-                        "deleted": False,
-                        "queued_for_preparation": True,
-                        "task_id": None,
-                    }
-                    updated.append(entry)
-                    unready_by_platform.setdefault(target.platform, []).append(target.video_id)
-                    unready_entries.setdefault(target.platform, []).append(entry)
-                    continue
-                if row[1] and not row[2]:
-                    prepared = prepared_covers.get((target.platform, target.video_id))
-                    if prepared is None or prepared[0] != row[1]:
-                        raise http_error(
-                            409,
-                            "VIRAL_COVER_NOT_READY",
-                            f"「{title}」的封面暂时无法获取，批量操作未执行。",
-                        )
-                    conn.execute(
-                        "UPDATE viral_videos SET cover_key=%s WHERE platform=%s AND video_id=%s",
-                        (prepared[1], target.platform, target.video_id),
-                    )
-                hidden = conn.execute(
-                    "SELECT 1 FROM viral_video_visibility WHERE platform=%s AND video_id=%s "
-                    "AND status!='AVAILABLE'",
-                    (target.platform, target.video_id),
-                ).fetchone()
-                if hidden:
-                    raise http_error(
-                        409,
-                        "VIRAL_VIDEO_UNAVAILABLE",
-                        f"「{title}」已下架或隐藏，批量操作未执行。",
-                    )
-            conn.execute(
-                """UPDATE viral_videos SET homepage_featured=%s,
-                    collection_published=CASE WHEN %s THEN 1 ELSE collection_published END,
-                    deleted_at=CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE deleted_at END,
-                    homepage_intent_version=homepage_intent_version+1,
-                    homepage_starts_at=NULL,homepage_ends_at=NULL,
-                    homepage_featured_at=CASE WHEN %s THEN now() ELSE NULL END
-                WHERE platform=%s AND video_id=%s""",
-                (
-                    int(payload.action == "feature"),
-                    payload.action == "feature",
-                    payload.action in ("delete", "block"),
-                    payload.action == "feature",
-                    target.platform,
-                    target.video_id,
-                ),
-            )
-            if payload.action == "hide":
-                conn.execute(
-                    "INSERT INTO "
-                    "viral_video_visibility(platform,video_id,status,reason,updated_by_user"
-                    "_id) "
-                    "VALUES(%s,%s,%s,%s,%s) ON CONFLICT(platform,video_id) DO UPDATE SET "
-                    "status=excluded.status,reason=excluded.reason,updated_by_user_id=exclu"
-                    "ded.updated_by_user_id,updated_at=now()",
-                    (
-                        target.platform,
-                        target.video_id,
-                        "HIDDEN" if payload.action == "hide" else "UNAVAILABLE",
-                        payload.reason,
-                        actor.user_id,
-                    ),
-                )
-            if payload.action == "feature":
-                record_content_stage(
-                    BusinessConnection.postgres(conn),
-                    platform=target.platform,
-                    video_id=target.video_id,
-                    stage="prepared",
-                )
-                record_content_stage(
-                    BusinessConnection.postgres(conn),
-                    platform=target.platform,
-                    video_id=target.video_id,
-                    stage="homepage",
-                )
-            entity_id = f"{target.platform}:{target.video_id}"
-            write_admin_audit(
-                conn,
-                actor_user_id=actor.user_id,
-                action="viral_video.curation",
-                entity_type="viral_video",
-                entity_id=entity_id,
-                metadata={
-                    "action": payload.action,
-                    "reason": payload.reason.strip(),
-                    "request_id": request_id,
-                    "batch": True,
-                },
-            )
-            updated.append(
-                {
-                    "platform": target.platform,
-                    "video_id": target.video_id,
-                    "homepage_featured": payload.action == "feature",
-                    "deleted": payload.action in ("delete", "block"),
-                    "queued_for_preparation": False,
-                }
-            )
-        for platform, video_ids in unready_by_platform.items():
-            queued_task = _enqueue_archive_batch(
+        # 一个活跃任务只能占用一个平台。先收齐未就绪条目，再按首次出现顺序入队。
+        tasks = {
+            platform: _enqueue_archive_batch(
                 conn,
                 platform,
-                video_ids,
-                feature_after=None
-                if payload.action == "push"
-                else {
-                    "actor_user_id": actor.user_id,
-                    "reason": payload.reason.strip(),
-                    "request_id": request_id,
-                },
-                publish_after=(
-                    {
-                        "actor_user_id": actor.user_id,
-                        "reason": payload.reason.strip(),
-                        "request_id": request_id,
-                    }
-                    if payload.action == "push"
-                    else None
-                ),
-                actor_user_id=actor.user_id,
-                reason=payload.reason.strip(),
-                request_id=request_id,
+                ids,
+                feature_after=intent if action == "feature" else None,
+                publish_after=intent if action == "push" else None,
                 audit_action="viral_video.prepare",
+                **intent,
             )
-            for entry in unready_entries[platform]:
-                entry["task_id"] = queued_task
-        # 受理数不能冒充客户可用数；返回与客户读路径同一时刻的权威状态。
-        for item in updated:
-            current = conn.execute(
-                f"SELECT {customer_visible_sql()} AS visible, "
-                "v.homepage_starts_at>now() AS scheduled, "
-                "v.deleted_at IS NOT NULL AS deleted FROM viral_videos v "
-                "WHERE v.platform=%s AND v.video_id=%s",
-                (item["platform"], item["video_id"]),
-            ).fetchone()
-            visible = bool(current and current[0])
+            for platform, ids in pending.items()
+        }
+        if batch and action == "prepare":
+            return {
+                "action": action,
+                "count": 0,
+                "queued_count": len(items),
+                "items": items,
+                "task_ids": list(tasks.values()),
+            }
+        for item in items:
+            if item.get("queued_for_preparation"):
+                item["task_id"] = tasks[str(item["platform"])]
+        if not batch:
+            return items[0]
+
+        # 受理不等于公开。按客户读规则查询事务内的最终状态，结果仍按请求顺序返回。
+        states = conn.execute(
+            f"SELECT v.platform,v.video_id,{customer_visible_sql()},v.homepage_starts_at>now() "
+            "FROM viral_videos v WHERE (v.platform,v.video_id) IN "
+            "(SELECT * FROM unnest(%s::text[],%s::text[]))",
+            ([p for p, _ in targets], [video for _, video in targets]),
+        ).fetchall()
+        by_key = {(p, key): (bool(visible), scheduled) for p, key, visible, scheduled in states}
+        for key, item in zip(targets, items, strict=True):
+            visible, scheduled = by_key.get(key, (False, False))
             item["customer_visible"] = visible
             item["publication_state"] = (
                 "visible"
                 if visible
                 else "preparing"
-                if item.get("queued_for_preparation")
+                if item["queued_for_preparation"]
                 else "scheduled"
-                if current and current[1]
+                if scheduled
                 else "hidden"
             )
+        queued = sum(map(len, pending.values()))
         return {
-            "action": payload.action,
-            "count": sum(1 for item in updated if not item.get("queued_for_preparation")),
-            "queued_count": sum(1 for item in updated if item.get("queued_for_preparation")),
-            "items": updated,
+            "action": action,
+            "count": len(items) - queued,
+            "queued_count": queued,
+            "items": items,
         }
 
     return _runtime.write(request, response, actor, payload, business)
+
+
+def _curate_video(
+    conn: psycopg.Connection,
+    platform: str,
+    video_id: str,
+    payload: ViralCurationRequest | ViralBatchCurationRequest,
+    intent: dict[str, str],
+    cover: tuple[str, str] | None,
+) -> dict[str, object]:
+    batch = isinstance(payload, ViralBatchCurationRequest)
+    action = payload.action
+    key = (platform, video_id)
+    row = conn.execute(
+        "SELECT title,cover_url,cover_key,homepage_featured FROM viral_videos "
+        "WHERE platform=%s AND video_id=%s AND deleted_at IS NULL "
+        f"AND {managed_source_sql('viral_videos')} FOR UPDATE",
+        key,
+    ).fetchone()
+    if row is None:
+        message = "批量中有视频不在后台爆款库，请刷新后重试。" if batch else "视频不存在或已删除。"
+        raise http_error(404, "VIRAL_VIDEO_NOT_FOUND", message)
+    title, url, cover_key, featured = row
+    if action == "prepare":
+        return {
+            "queued_for_preparation": True,
+            "homepage_featured": bool(featured),
+            "homepage_rank": None,
+            "deleted": False,
+        }
+    db = BusinessConnection.postgres(conn)
+    if action in ("feature", "push"):
+        media_sql = (
+            "SELECT 1 FROM viral_media_preparations WHERE platform=%s AND video_id=%s "
+            "AND media_kind='video' AND status='SUCCEEDED' AND storage_uri IS NOT NULL"
+        )
+        visibility_sql = (
+            "SELECT status FROM viral_video_visibility WHERE platform=%s AND video_id=%s "
+            "AND status!='AVAILABLE'"
+        )
+        if action == "push":
+            # 人工推送可恢复 HIDDEN，不能绕过 UNAVAILABLE 屏蔽。
+            hidden = conn.execute(visibility_sql, key).fetchone()
+            if hidden:
+                if hidden[0] != "HIDDEN":
+                    raise http_error(
+                        409, "VIRAL_VIDEO_UNAVAILABLE", f"「{title}」已下架或屏蔽，批量操作未执行。"
+                    )
+                conn.execute(
+                    "UPDATE viral_video_visibility SET status='AVAILABLE', reason='', "
+                    "updated_by_user_id=%s, updated_at=now() WHERE platform=%s AND video_id=%s",
+                    (intent["actor_user_id"], *key),
+                )
+            ready = conn.execute(media_sql, key).fetchone() is not None and (
+                not url or cover_key is not None
+            )
+            if ready:
+                from app.viral_push import mark_viral_push_published
+
+                if not mark_viral_push_published(
+                    db, platform=platform, video_id=video_id, refeature=True, **intent
+                ):
+                    raise http_error(
+                        409, "VIRAL_PUSH_CONFLICT", f"「{title}」暂不满足上架条件，请刷新后重试。"
+                    )
+                record_content_stage(db, platform=platform, video_id=video_id, stage="prepared")
+            return {"published": ready, "queued_for_preparation": not ready, "task_id": None}
+
+        ready = conn.execute(media_sql, key).fetchone() is not None
+        if conn.execute(visibility_sql, key).fetchone():
+            raise http_error(409, "VIRAL_VIDEO_UNAVAILABLE", "视频已下架，请先恢复。")
+        if not ready:
+            queued: dict[str, object] = {
+                "homepage_featured": False,
+                "deleted": False,
+                "queued_for_preparation": True,
+            }
+            if not batch:
+                queued["homepage_rank"] = None
+            return queued
+        if url and not cover_key:
+            if cover is None or cover[0] != url:
+                message = (
+                    f"「{title}」的封面暂时无法获取，批量操作未执行。"
+                    if batch
+                    else "视频已归档，但封面暂时无法获取，请稍后重试。"
+                )
+                raise http_error(409, "VIRAL_COVER_NOT_READY", message)
+            conn.execute(
+                "UPDATE viral_videos SET cover_key=%s WHERE platform=%s AND video_id=%s",
+                (cover[1], *key),
+            )
+        if conn.execute(visibility_sql, key).fetchone():
+            message = (
+                f"「{title}」已下架或隐藏，批量操作未执行。"
+                if batch
+                else "该视频已下架或隐藏，请先恢复可用状态。"
+            )
+            raise http_error(409, "VIRAL_VIDEO_UNAVAILABLE", message)
+
+    ordering = action in ("pin", "unpin")
+    if ordering and not featured:
+        raise http_error(409, "VIRAL_VIDEO_NOT_FEATURED", "只有已展示到首页的视频才能置顶。")
+    rank = None
+    if action == "pin":
+        first = conn.execute(
+            "SELECT COALESCE(MIN(homepage_rank),1)-1 FROM viral_videos "
+            "WHERE deleted_at IS NULL AND homepage_featured=1 "
+            f"AND {managed_source_sql('viral_videos')}"
+        ).fetchone()
+        assert first is not None
+        rank = int(first[0])
+    show = action == "feature"
+    deleted = action in ("delete", "block")
+    # 批量沿用原置顶序。单条操作除 pin 外都清空序号，只有排序不改变排期和发布意图。
+    conn.execute(
+        """UPDATE viral_videos SET homepage_featured=%s,
+            collection_published=CASE WHEN %s THEN 1 ELSE collection_published END,
+            deleted_at=CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE deleted_at END,
+            homepage_rank=CASE WHEN %s THEN homepage_rank ELSE %s END,
+            homepage_intent_version=homepage_intent_version+CASE WHEN %s THEN 0 ELSE 1 END,
+            homepage_starts_at=CASE WHEN %s THEN homepage_starts_at ELSE NULL END,
+            homepage_ends_at=CASE WHEN %s THEN homepage_ends_at ELSE NULL END,
+            homepage_featured_at=CASE WHEN %s THEN homepage_featured_at
+                WHEN %s THEN now() ELSE NULL END
+        WHERE platform=%s AND video_id=%s""",
+        (
+            int(featured if ordering else show),
+            show,
+            deleted,
+            batch,
+            rank,
+            ordering,
+            ordering,
+            ordering,
+            ordering,
+            show,
+            *key,
+        ),
+    )
+    if action == "hide":
+        conn.execute(
+            "INSERT INTO viral_video_visibility"
+            "(platform,video_id,status,reason,updated_by_user_id) "
+            "VALUES(%s,%s,'HIDDEN',%s,%s) ON CONFLICT(platform,video_id) DO UPDATE SET "
+            "status=excluded.status,reason=excluded.reason,"
+            "updated_by_user_id=excluded.updated_by_user_id,updated_at=now()",
+            (*key, payload.reason, intent["actor_user_id"]),
+        )
+
+    def audit() -> None:
+        metadata: dict[str, object] = {
+            "action": action,
+            "reason": intent["reason"],
+            "request_id": intent["request_id"],
+        }
+        if batch:
+            metadata["batch"] = True
+        write_admin_audit(
+            conn,
+            actor_user_id=intent["actor_user_id"],
+            action="viral_video.curation",
+            entity_type="viral_video",
+            entity_id=f"{platform}:{video_id}",
+            metadata=metadata,
+        )
+
+    if not batch:
+        audit()
+    if show:
+        record_content_stage(db, platform=platform, video_id=video_id, stage="prepared")
+        record_content_stage(db, platform=platform, video_id=video_id, stage="homepage")
+    result: dict[str, object] = {
+        "homepage_featured": bool(featured if ordering else show),
+        "deleted": deleted,
+    }
+    if batch:
+        audit()
+        result["queued_for_preparation"] = False
+    else:
+        result["homepage_rank"] = rank
+    return result
 
 
 class ViralHomepageOrderRequest(AdminWriteContract):
