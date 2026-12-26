@@ -56,6 +56,7 @@ import os
 import secrets
 import uuid
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 import psycopg
@@ -1825,9 +1826,12 @@ def test_batch_settlement_filters_mixed_keys_and_rolls_back(route_state: str) ->
         """)
         insert = """
             INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
-                billing_operation_id,billing_round,idempotency_key,auth_source)
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
             SELECT 'tx-'||n,CASE WHEN n IN (1,3) THEN 'internal_u' ELSE 'customer_u' END,
-                'SETTLE',0,-3,'batch-'||n,1,'tx-'||n,'internal' FROM generate_series(1,5) n
+                'SETTLE',0,-3,'batch-'||n,1,'tx-'||n,'internal',
+                CASE n WHEN 3 THEN '2025-01-02T08:00:00+08'
+                       WHEN 4 THEN '2025-01-01 00:00:00' ELSE '2025-01-01T12:00:00Z' END
+            FROM generate_series(1,5) n
             ON CONFLICT DO NOTHING
         """
         grants = """
@@ -1836,6 +1840,15 @@ def test_batch_settlement_filters_mixed_keys_and_rolls_back(route_state: str) ->
         """
         assert conn.execute(insert).rowcount == 5
         assert conn.execute(insert).rowcount == 0
+        assert conn.execute("""
+            SELECT subject_id,first_at AT TIME ZONE 'UTC',last_at AT TIME ZONE 'UTC'
+            FROM admin_activity_windows WHERE source='wallet_transactions'
+              AND first_at >= '2025-01-01T00:00:00Z' AND last_at < '2025-01-03T00:00:00Z'
+            ORDER BY 1
+        """).fetchall() == [
+            ("customer_u", datetime(2025, 1, 1), datetime(2025, 1, 1, 12)),
+            ("internal_u", datetime(2025, 1, 1, 12), datetime(2025, 1, 2)),
+        ]
         assert conn.execute(grants).fetchall() == [
             ("batch-1", "internal_u", "customer_u", "douyin", "x:y"),
             ("batch-2", "customer_u", "customer_u", "wechat_channels", "v2"),
