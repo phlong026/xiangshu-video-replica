@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261226T1300_settle_wal"
+      "20261226T1400_failure_events"
     ],
     "parents": {
       "001_core": null,
@@ -233,9 +233,10 @@
       "20261226T1000_settlement_keys": "20261226T0900_admin_insert_cost",
       "20261226T1100_wallet_key_index": "20261226T1000_settlement_keys",
       "20261226T1200_failure_index": "20261226T1100_wallet_key_index",
-      "20261226T1300_settle_wal": "20261226T1200_failure_index"
+      "20261226T1300_settle_wal": "20261226T1200_failure_index",
+      "20261226T1400_failure_events": "20261226T1300_settle_wal"
     },
-    "revision_count": 211
+    "revision_count": 212
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1093,6 +1094,10 @@
     "20261226T1300_settle_wal": {
       "file": "versions/20261226T1300_settle_wal.py",
       "sha256": "588e08b97e3483b6a760b2a59c2be3d78ead554ff9b88777222dc3412b084aa7"
+    },
+    "20261226T1400_failure_events": {
+      "file": "versions/20261226T1400_failure_events.py",
+      "sha256": "3f30209ab12b670034a04d043800ce15be1e13f8e80104a3e9bd13334bd804af"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

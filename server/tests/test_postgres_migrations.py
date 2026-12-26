@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261226T1300_settle_wal"
+HEAD_REVISION = "20261226T1400_failure_events"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -139,6 +139,16 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
                 "SELECT reloptions FROM pg_class WHERE oid='admin_activity_windows'::regclass"
             ).fetchone() == (["fillfactor=50"],)
             [(predicate,)] = conn.execute(failure_index).fetchall()
+            assert conn.execute("""
+                SELECT count(*) FROM pg_indexes WHERE schemaname='public'
+                    AND indexdef LIKE '%admin_failure_instant(created_at)%'
+            """).fetchone() == (9,)
+            assert conn.execute("""
+                SELECT admin_failure_instant('2026-01-01 08:00:00+08')
+                     = admin_failure_instant('2026-01-01T00:00:00'),
+                       admin_failure_instant('2026-01-01') IS NULL,
+                       admin_failure_instant('2026-02-30T12:00:00Z') IS NULL
+            """).fetchone() == (True, True, True)
             for state in (
                 "FAILED",
                 "CANCELLED",
@@ -205,6 +215,9 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
             assert conn.execute(key_index).fetchone() == (None,)
             assert conn.execute(ledger_index).fetchone() == (None,)
             assert conn.execute(failure_index).fetchone() is None
+            assert conn.execute(
+                "SELECT to_regprocedure('admin_failure_instant(text)')"
+            ).fetchone() == (None,)
             assert conn.execute(
                 "SELECT to_regclass('admin_session_days'), "
                 "to_regclass('admin_video_authorizations'), to_regclass('admin_activity_windows'), "
