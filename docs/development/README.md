@@ -57,6 +57,8 @@
 
 组件测试与组件同目录，名称为 `*.test.ts` / `*.test.tsx`；公共测试设置在 [client/src/test](../../client/src/test/)。`src/generated/api.ts` 由 OpenAPI 生成，不手改。界面展示资产放 `client/public/` 或 `client/src/assets/`。
 
+管理端的三个 GET 列表 `/api/control/customer-sessions/live`、`/api/control/customers/{user_id}/sessions` 和 `/api/control/audit-log` 沿用 `AdminReader`。成功响应统一返回 `items`、`total`、`limit`、`offset`。明细类型由服务端的 `CustomerSessionListItem` 和 `AuditLogItem` 生成，旧审计记录允许缺少可选字段。导出仍单独校验 `AdminExporter`。
+
 ## 后端怎么读
 
 先看 [app/main.py](../../server/app/main.py) 的应用启动与路由注册，再读对应 `*_routes.py`，沿调用进入业务模块；测试在 [server/tests](../../server/tests/)。

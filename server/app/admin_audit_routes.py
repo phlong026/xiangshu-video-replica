@@ -35,7 +35,7 @@ table stores a real actor id; machine-only rows surface with an empty actor.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, cast
+from typing import Literal, TypedDict, cast
 
 from fastapi import APIRouter
 from fastapi import Response as HttpResponse
@@ -55,7 +55,7 @@ from app.security_rate_limit import (
     control_export_account_limit,
     rate_limit_window_seconds,
 )
-from app.sql_pagination import PAGE_CLAUSE, page_bounds
+from app.sql_pagination import PAGE_CLAUSE, OffsetPage, page_bounds
 
 router = APIRouter(prefix="/api/control", tags=["admin-audit"])
 
@@ -545,7 +545,32 @@ def export_audit_log_csv(
     )
 
 
-@router.get("/audit-log")
+class AuditLogItem(TypedDict):
+    event_id: str
+    event_type: str
+    actor_user_id: str
+    actor_username: str
+    target_user_id: str
+    target_username: str
+    source_document_type: str
+    source_document_ref: str
+    reason: str
+    request_id: str
+    created_at: str
+    change_subject: str | None
+    old_unit_price_fen: int | None
+    new_unit_price_fen: int | None
+    change_detail: dict[str, object] | None
+    sensitive: bool
+    target_company_name: str
+    event_label: str
+    event_group: str
+    event_group_label: str
+    target_label: str
+    change_summary: str
+
+
+@router.get("/audit-log", response_model=OffsetPage[AuditLogItem])
 def list_audit_log(
     actor: AdminReader,
     event_type: str | None = None,

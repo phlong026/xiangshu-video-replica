@@ -10072,6 +10072,55 @@ export interface components {
       /** Content Type */
       content_type: string | null;
     };
+    /** AuditLogItem */
+    AuditLogItem: {
+      /** Event Id */
+      event_id: string;
+      /** Event Type */
+      event_type: string;
+      /** Actor User Id */
+      actor_user_id: string;
+      /** Actor Username */
+      actor_username: string;
+      /** Target User Id */
+      target_user_id: string;
+      /** Target Username */
+      target_username: string;
+      /** Source Document Type */
+      source_document_type: string;
+      /** Source Document Ref */
+      source_document_ref: string;
+      /** Reason */
+      reason: string;
+      /** Request Id */
+      request_id: string;
+      /** Created At */
+      created_at: string;
+      /** Change Subject */
+      change_subject: string | null;
+      /** Old Unit Price Fen */
+      old_unit_price_fen: number | null;
+      /** New Unit Price Fen */
+      new_unit_price_fen: number | null;
+      /** Change Detail */
+      change_detail: {
+        [key: string]: unknown;
+      } | null;
+      /** Sensitive */
+      sensitive: boolean;
+      /** Target Company Name */
+      target_company_name: string;
+      /** Event Label */
+      event_label: string;
+      /** Event Group */
+      event_group: string;
+      /** Event Group Label */
+      event_group_label: string;
+      /** Target Label */
+      target_label: string;
+      /** Change Summary */
+      change_summary: string;
+    };
     /** AuditLogResponse */
     AuditLogResponse: {
       /** Id */
@@ -11842,6 +11891,35 @@ export interface components {
       /** Display Name */
       display_name: string;
     };
+    /** CustomerSessionListItem */
+    CustomerSessionListItem: {
+      /** Session Id */
+      session_id: string;
+      /** User Id */
+      user_id: string;
+      /** Username */
+      username: string;
+      /** Device Id */
+      device_id: string;
+      /** Session Epoch */
+      session_epoch: number;
+      /** Lease Until */
+      lease_until: string;
+      /** Last Heartbeat At */
+      last_heartbeat_at: string;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Device Name */
+      device_name: string;
+      /** Platform */
+      platform: string;
+      /** Slot No */
+      slot_no: number;
+      /** Device Status */
+      device_status: string;
+    };
     /** CustomerSignupRequest */
     CustomerSignupRequest: {
       /** Username */
@@ -13494,6 +13572,34 @@ export interface components {
        * @default email
        */
       channel: "email" | null;
+    };
+    /**
+     * OffsetPage
+     * @description 只用于四字段一致的后台列表。窗口边界和总数来源仍由查询决定。
+     */
+    OffsetPage_AuditLogItem_: {
+      /** Items */
+      items: components["schemas"]["AuditLogItem"][];
+      /** Total */
+      total: number;
+      /** Limit */
+      limit: number;
+      /** Offset */
+      offset: number;
+    };
+    /**
+     * OffsetPage
+     * @description 只用于四字段一致的后台列表。窗口边界和总数来源仍由查询决定。
+     */
+    OffsetPage_CustomerSessionListItem_: {
+      /** Items */
+      items: components["schemas"]["CustomerSessionListItem"][];
+      /** Total */
+      total: number;
+      /** Limit */
+      limit: number;
+      /** Offset */
+      offset: number;
     };
     /** OperationEstimateRequest */
     OperationEstimateRequest: {
@@ -26108,9 +26214,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_CustomerSessionListItem_"];
         };
       };
       /** @description Validation Error */
@@ -26145,9 +26249,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_CustomerSessionListItem_"];
         };
       };
       /** @description Validation Error */
@@ -30079,9 +30181,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_AuditLogItem_"];
         };
       };
       /** @description Validation Error */

@@ -2194,24 +2194,9 @@ export async function listAdminAdjustments(
 
 export const AdminSessionError = AdminControlError;
 
-export interface CustomerSessionListItem {
-  session_id: string;
-  user_id: string;
-  username: string;
-  device_id: string;
-  session_epoch: number;
-  lease_until: string;
-  last_heartbeat_at: string;
-  created_at: string;
-  updated_at: string;
-  device_name: string;
-  platform: string;
-  slot_no: number;
-  device_status: string;
-}
-
-export interface CustomerSessionListResponse
-  extends OffsetPage<CustomerSessionListItem> {}
+export type CustomerSessionListItem = Schema["CustomerSessionListItem"];
+export type CustomerSessionListResponse =
+  Schema["OffsetPage_CustomerSessionListItem_"];
 
 export interface CustomerSessionListOptions
   extends QueryOptions<"/api/control/customers/{user_id}/sessions"> {}
@@ -2290,36 +2275,28 @@ export interface AuditTariffSnapshot {
   version?: number;
 }
 
-export interface AuditLogItem {
-  event_id: string;
-  event_type: string;
-  actor_user_id: string;
-  actor_username: string;
-  target_user_id: string;
-  target_username?: string;
-  source_document_type: string;
-  source_document_ref: string;
-  reason: string;
-  request_id: string;
-  created_at: string;
-  change_subject?: string | null;
-  old_unit_price_fen?: number | null;
-  new_unit_price_fen?: number | null;
+// 旧版服务端可能省略审计增强字段。历史快照沿用界面支持的明细格式。
+export type AuditLogItem = OptionalFields<
+  Omit<Schema["AuditLogItem"], "change_detail">,
+  | "target_username"
+  | "change_subject"
+  | "old_unit_price_fen"
+  | "new_unit_price_fen"
+  | "sensitive"
+  | "event_label"
+  | "event_group"
+  | "event_group_label"
+  | "target_label"
+  | "target_company_name"
+  | "change_summary"
+> & {
   /** 服务端派生的费率快照或采集设置变更（不含密钥）。 */
   change_detail?: {
     old?: AuditTariffSnapshot | null;
     new?: AuditTariffSnapshot | null;
     changes?: Record<string, { before: unknown; after: unknown }> | null;
   } | null;
-  /** 方案 P1：高敏事件（退款扣减、密钥明文、数据导出等），列表整行标红。 */
-  sensitive?: boolean;
-  event_label?: string;
-  event_group?: string;
-  event_group_label?: string;
-  target_label?: string;
-  target_company_name?: string;
-  change_summary?: string;
-}
+};
 
 export interface AuditLogResponse extends OffsetPage<AuditLogItem> {}
 

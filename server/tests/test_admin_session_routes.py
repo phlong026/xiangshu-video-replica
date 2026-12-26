@@ -6487,3 +6487,62 @@ def test_admin_link_import_skips_archive_when_platform_slot_busy(
             == 1
         )
         assert raw.execute("SELECT id FROM viral_refresh_tasks").fetchall() == [("busy-task",)]
+
+
+def test_admin_list_contracts_preserve_public_fields() -> None:
+    from app.admin_audit_routes import router as audit
+    from app.admin_session_routes import router as sessions
+
+    app = FastAPI()
+    app.include_router(sessions)
+    app.include_router(audit)
+    schema = app.openapi()
+    models = schema["components"]["schemas"]
+    for path, item in (
+        ("/api/control/customer-sessions/live", "CustomerSessionListItem"),
+        ("/api/control/customers/{user_id}/sessions", "CustomerSessionListItem"),
+        ("/api/control/audit-log", "AuditLogItem"),
+    ):
+        content = schema["paths"][path]["get"]["responses"]["200"]["content"]
+        page = models[content["application/json"]["schema"]["$ref"].split("/")[-1]]
+        assert set(page["required"]) == {"items", "total", "limit", "offset"}
+        assert page["properties"]["items"]["items"]["$ref"] == f"#/components/schemas/{item}"
+    assert set(models["CustomerSessionListItem"]["properties"]) == {
+        "session_id",
+        "user_id",
+        "username",
+        "device_id",
+        "session_epoch",
+        "lease_until",
+        "last_heartbeat_at",
+        "created_at",
+        "updated_at",
+        "device_name",
+        "platform",
+        "slot_no",
+        "device_status",
+    }
+    assert set(models["AuditLogItem"]["properties"]) == {
+        "event_id",
+        "event_type",
+        "actor_user_id",
+        "actor_username",
+        "target_user_id",
+        "target_username",
+        "source_document_type",
+        "source_document_ref",
+        "reason",
+        "request_id",
+        "created_at",
+        "change_subject",
+        "old_unit_price_fen",
+        "new_unit_price_fen",
+        "change_detail",
+        "sensitive",
+        "target_company_name",
+        "event_label",
+        "event_group",
+        "event_group_label",
+        "target_label",
+        "change_summary",
+    }

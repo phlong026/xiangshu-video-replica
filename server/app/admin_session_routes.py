@@ -11,6 +11,7 @@ instead of falling back to legacy control identity (the T12/T18 precedent).
 from __future__ import annotations
 
 import logging
+from typing import TypedDict
 
 import psycopg
 from fastapi import APIRouter, Request, Response
@@ -25,7 +26,7 @@ from app.admin_write_contract import (
 from app.api_errors import http_error as _http
 from app.customer_session_service import ONLINE_SESSION_PREDICATE, revoke_session
 from app.db_pg import MissingDatabaseConfigError, pg_transaction
-from app.sql_pagination import PAGE_CLAUSE, page_bounds
+from app.sql_pagination import PAGE_CLAUSE, OffsetPage, page_bounds
 
 router = APIRouter(prefix="/api/control", tags=["admin-sessions"])
 logger = logging.getLogger(__name__)
@@ -34,6 +35,22 @@ DEFAULT_LIST_LIMIT = 20
 MAX_LIST_LIMIT = 100
 SESSION_SERVICE_UNAVAILABLE = "SESSION_SERVICE_UNAVAILABLE"
 SESSION_SERVICE_UNAVAILABLE_MESSAGE = "Session management requires the PostgreSQL runtime."
+
+
+class CustomerSessionListItem(TypedDict):
+    session_id: str
+    user_id: str
+    username: str
+    device_id: str
+    session_epoch: int
+    lease_until: str
+    last_heartbeat_at: str
+    created_at: str
+    updated_at: str
+    device_name: str
+    platform: str
+    slot_no: int
+    device_status: str
 
 
 class SessionRevokeRequest(AdminWriteContract):
@@ -80,7 +97,7 @@ def revoke_customer_session(
     return _service.write(request, response, actor, body, business)
 
 
-@router.get("/customer-sessions/live")
+@router.get("/customer-sessions/live", response_model=OffsetPage[CustomerSessionListItem])
 def list_live_sessions(
     actor: AdminReader,
     keyword: str = "",
@@ -102,7 +119,7 @@ def list_live_sessions(
     return _session_page(limit, offset, keyword=keyword)
 
 
-@router.get("/customers/{user_id}/sessions")
+@router.get("/customers/{user_id}/sessions", response_model=OffsetPage[CustomerSessionListItem])
 def list_customer_sessions(
     user_id: str,
     actor: AdminReader,
