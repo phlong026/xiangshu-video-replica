@@ -1,5 +1,46 @@
 import type { paths } from "./generated/api";
 
+type Method = "get" | "post" | "patch" | "delete";
+// 工厂只接受无参数或单参数路径，保留既有 :id 写法并关联到对应操作。
+type Routes<M extends Method> = {
+  [P in keyof paths as paths[P][M] extends undefined
+    ? never
+    : P extends `${string}}${string}{${string}`
+      ? never
+      : P extends `${infer Prefix}/{${string}}${infer Suffix}`
+        ? `${Prefix}/:id${Suffix}`
+        : P]: paths[P][M];
+};
+export type Route<M extends Method> = keyof Routes<M>;
+export type ItemPath<M extends Method> = Extract<
+  Route<M>,
+  `${string}/:id${string}`
+>;
+export type JsonBody<
+  P extends Route<M>,
+  M extends Method,
+> = Routes<M>[P] extends {
+  requestBody: { content: { "application/json": infer T } };
+}
+  ? T
+  : never;
+export type JsonResult<
+  P extends Route<M>,
+  M extends Method,
+> = Routes<M>[P] extends {
+  responses: infer Responses;
+}
+  ? Responses[Extract<keyof Responses, 200 | 201>] extends {
+      content: { "application/json": infer T };
+    }
+    ? T
+    : never
+  : never;
+
+export function itemPath(template: string, id: string) {
+  return template.replace("/:id", `/${encodeURIComponent(id)}`);
+}
+
 // 筛选框与旧链接可带任意文本，枚举值继续由服务端校验。键名、数字与布尔值跟随 GET 契约。
 type Query<
   P extends keyof paths,

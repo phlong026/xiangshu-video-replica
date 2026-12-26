@@ -32,6 +32,9 @@ import {
   type GenerationRecordListOptions,
   generationRecordsPath,
   getPath,
+  type ItemPath,
+  itemPath,
+  type JsonBody,
 } from "./apiQuery";
 import { createControlRequest } from "./controlRequest";
 import type { components } from "./generated/api";
@@ -379,6 +382,21 @@ export async function adminRead<T>(path: string, fallback: string): Promise<T> {
     throw await parseActivationError(response, fallback);
   }
   return response.json() as Promise<T>;
+}
+
+// 只有单个路径参数且请求体只有确认与原因的动作可以复用这个入口。
+type ControlPost = Extract<ItemPath<"post">, `/api/control/${string}`>;
+type AdminActionPath = {
+  [P in ControlPost]: Schema["AdminWriteContract"] extends JsonBody<P, "post">
+    ? keyof JsonBody<P, "post"> extends keyof Schema["AdminWriteContract"]
+      ? P
+      : never
+    : never;
+}[ControlPost];
+
+function adminAction<T>(path: AdminActionPath, fallback: string) {
+  return async (id: string, reason: string, idempotencyKey?: string) =>
+    adminWrite<T>(itemPath(path, id), {}, reason, fallback, idempotencyKey);
 }
 
 // provider_trade_no 只供 ZPay 使用，transaction_id 只供微信 Native 使用。
@@ -798,19 +816,11 @@ export async function generateActivationCodes(
   );
 }
 
-export async function downloadActivationCodeExport(
-  exportId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationDownloadResult> {
-  return adminWrite<ActivationDownloadResult>(
-    `/api/control/activation-code-exports/${encodeURIComponent(exportId)}/download`,
-    {},
-    reason,
+export const downloadActivationCodeExport =
+  adminAction<ActivationDownloadResult>(
+    "/api/control/activation-code-exports/:id/download",
     "下载明文码失败",
-    idempotencyKey,
   );
-}
 
 export async function listActivationCodes({
   batch_id,
@@ -829,44 +839,23 @@ export async function listActivationCodes({
   limit?: number;
   offset?: number;
 } = {}): Promise<ActivationCodePage> {
-  const query = new URLSearchParams();
-  if (batch_id) {
-    query.set("batch_id", batch_id);
-  }
-  if (status) {
-    query.set("status", status);
-  }
-  if (search) {
-    query.set("search", search);
-  }
-  if (include_archived) {
-    query.set("include_archived", "true");
-  }
-  query.set("limit", String(limit));
-  query.set("offset", String(offset));
-  const response = await requestControl(
-    `/api/control/activation-codes?${query}`,
-    { method: "GET" },
+  return adminRead(
+    getPath("/api/control/activation-codes", {
+      batch_id,
+      status,
+      search,
+      include_archived: include_archived || undefined,
+      limit,
+      offset,
+    }),
+    "读取激活码列表失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取激活码列表失败");
-  }
-  return (await response.json()) as ActivationCodePage;
 }
 
-export async function revealActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeRevealResult> {
-  return adminWrite<ActivationCodeRevealResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/reveal`,
-    {},
-    reason,
-    "读取激活码失败",
-    idempotencyKey,
-  );
-}
+export const revealActivationCode = adminAction<ActivationCodeRevealResult>(
+  "/api/control/activation-codes/:id/reveal",
+  "读取激活码失败",
+);
 
 export async function deliverActivationCode(
   codeId: string,
@@ -891,75 +880,30 @@ export async function deliverActivationCode(
   );
 }
 
-export async function suspendActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeMutationResult> {
-  return adminWrite<ActivationCodeMutationResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/suspend`,
-    {},
-    reason,
-    "暂停激活码失败",
-    idempotencyKey,
-  );
-}
+export const suspendActivationCode = adminAction<ActivationCodeMutationResult>(
+  "/api/control/activation-codes/:id/suspend",
+  "暂停激活码失败",
+);
 
-export async function resumeActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeMutationResult> {
-  return adminWrite<ActivationCodeMutationResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/resume`,
-    {},
-    reason,
-    "恢复激活码失败",
-    idempotencyKey,
-  );
-}
+export const resumeActivationCode = adminAction<ActivationCodeMutationResult>(
+  "/api/control/activation-codes/:id/resume",
+  "恢复激活码失败",
+);
 
-export async function revokeActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeMutationResult> {
-  return adminWrite<ActivationCodeMutationResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/revoke`,
-    {},
-    reason,
-    "作废激活码失败",
-    idempotencyKey,
-  );
-}
+export const revokeActivationCode = adminAction<ActivationCodeMutationResult>(
+  "/api/control/activation-codes/:id/revoke",
+  "作废激活码失败",
+);
 
-export async function archiveActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeArchiveResult> {
-  return adminWrite<ActivationCodeArchiveResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/archive`,
-    {},
-    reason,
-    "删除激活码失败",
-    idempotencyKey,
-  );
-}
+export const archiveActivationCode = adminAction<ActivationCodeArchiveResult>(
+  "/api/control/activation-codes/:id/archive",
+  "删除激活码失败",
+);
 
-export async function approveDevicePairing(
-  pairingId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<PairingAdminResult> {
-  return adminWrite<PairingAdminResult>(
-    `/api/control/device-pairings/${encodeURIComponent(pairingId)}/approve`,
-    {},
-    reason,
-    "批准设备配对失败",
-    idempotencyKey,
-  );
-}
+export const approveDevicePairing = adminAction<PairingAdminResult>(
+  "/api/control/device-pairings/:id/approve",
+  "批准设备配对失败",
+);
 
 export async function replaceDeviceForPairing(
   pairingId: string,
@@ -1473,33 +1417,15 @@ export interface DeviceOperationResult {
   request_id: string;
 }
 
-export async function unbindDevice(
-  deviceId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<DeviceOperationResult> {
-  return adminWrite<DeviceOperationResult>(
-    `/api/control/devices/${encodeURIComponent(deviceId)}/unbind`,
-    {},
-    reason,
-    "解绑设备失败",
-    idempotencyKey,
-  );
-}
+export const unbindDevice = adminAction<DeviceOperationResult>(
+  "/api/control/devices/:id/unbind",
+  "解绑设备失败",
+);
 
-export async function revokeDeviceCredential(
-  deviceId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<DeviceOperationResult> {
-  return adminWrite<DeviceOperationResult>(
-    `/api/control/devices/${encodeURIComponent(deviceId)}/revoke-credential`,
-    {},
-    reason,
-    "永久禁用设备失败",
-    idempotencyKey,
-  );
-}
+export const revokeDeviceCredential = adminAction<DeviceOperationResult>(
+  "/api/control/devices/:id/revoke-credential",
+  "永久禁用设备失败",
+);
 
 // ---------------------------------------------------------------------------
 // T33 — Adjustment history APIs (ADM-02)
@@ -2231,16 +2157,19 @@ export async function listSupportTickets(
   limit: number;
   offset: number;
 }> {
-  const params = new URLSearchParams();
-  if (options.status) params.set("status", options.status);
-  if (options.category) params.set("category", options.category);
-  if (options.username) params.set("username", options.username);
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
   return adminRead(
-    `/api/control/support-tickets?${params.toString()}`,
+    getPath(
+      "/api/control/support-tickets",
+      {
+        status: options.status,
+        category: options.category,
+        username: options.username,
+        user_id: options.userId,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取工单失败",
   );
 }
@@ -2483,14 +2412,16 @@ export async function listCustomerSessions(
   userId: string,
   options: CustomerSessionListOptions = {},
 ): Promise<CustomerSessionListResponse> {
-  const params = new URLSearchParams();
-  if (options.status) params.set("status", options.status);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
   return adminRead(
-    `/api/control/customers/${encodeURIComponent(userId)}/sessions?${params.toString()}`,
+    getPath(
+      "/api/control/customers/{user_id}/sessions",
+      {
+        status: options.status,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ).replace("{user_id}", encodeURIComponent(userId)),
     "读取客户会话失败",
   );
 }
@@ -3074,19 +3005,10 @@ export interface GenerationRetryResult {
  * 每次都自动换新键，第二次确认服务端就认不出这是同一次操作，任务已经变成
  * PENDING 之后只会被回一句「不可重试」。不传时才自动生成。
  */
-export function retryGenerationRecord(
-  recordId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<GenerationRetryResult> {
-  return adminWrite<GenerationRetryResult>(
-    `/api/control/generation-records/${encodeURIComponent(recordId)}/retry`,
-    {},
-    reason,
-    "重试生成任务失败",
-    idempotencyKey,
-  );
-}
+export const retryGenerationRecord = adminAction<GenerationRetryResult>(
+  "/api/control/generation-records/:id/retry",
+  "重试生成任务失败",
+);
 
 /**
  * 「查看成片 / 查看图片」：读取生成记录的原件（方案 P2-2）。
@@ -4816,13 +4738,14 @@ export function getViralResourceEvents(options: {
   to?: string;
   offset?: number;
 }): Promise<ViralResourceSummary> {
-  const query = new URLSearchParams({ offset: String(options.offset ?? 0) });
-  if (options.platform) query.set("platform", options.platform);
-  if (options.videoId) query.set("video_id", options.videoId);
-  if (options.from) query.set("from", options.from);
-  if (options.to) query.set("to", options.to);
   return adminRead(
-    `/api/control/viral/resource-events?${query}`,
+    getPath("/api/control/viral/resource-events", {
+      offset: options.offset ?? 0,
+      platform: options.platform,
+      video_id: options.videoId,
+      from: options.from,
+      to: options.to,
+    }),
     "读取素材计量失败",
   );
 }
@@ -4898,14 +4821,13 @@ export async function listAdminAccountDiagnosisReports(params: {
   limit?: number;
   offset?: number;
 }): Promise<AdminDiagnosisReportPage> {
-  const query = new URLSearchParams();
-  if (params.status) query.set("status", params.status);
-  if (params.secUserId) query.set("sec_user_id", params.secUserId);
-  if (params.limit !== undefined) query.set("limit", String(params.limit));
-  if (params.offset !== undefined) query.set("offset", String(params.offset));
-  const suffix = query.toString();
-  return adminRead<AdminDiagnosisReportPage>(
-    `/api/control/account-diagnosis/reports${suffix ? `?${suffix}` : ""}`,
+  return adminRead(
+    getPath("/api/control/account-diagnosis/reports", {
+      status: params.status,
+      sec_user_id: params.secUserId,
+      limit: params.limit,
+      offset: params.offset,
+    }),
     "账号诊断监控数据读取失败",
   );
 }

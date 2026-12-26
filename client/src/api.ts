@@ -7,6 +7,11 @@ import {
   type GenerationRecordFilters,
   generationRecordsPath,
   getPath,
+  type ItemPath,
+  itemPath,
+  type JsonBody,
+  type JsonResult,
+  type Route,
 } from "./apiQuery";
 import {
   characterOperationDigest,
@@ -16,7 +21,7 @@ import {
 } from "./characterTaskOperation";
 import { createControlRequest } from "./controlRequest";
 import { attachCustomerTaskReferences } from "./customerTaskReferences";
-import type { components, paths } from "./generated/api";
+import type { components } from "./generated/api";
 
 // MATERIAL-PERF-C（P0-6）：启动扇出约 20–40 个请求，5 秒硬超时会让任何一片
 // 慢请求把对应数据降级为空（首开缺内容）。默认放宽到 10 秒，配合 loadStudioData
@@ -603,54 +608,63 @@ export type CharacterReviewDecision = "APPROVED" | "REJECTED";
 
 export type CharacterPersonaInput = Schema["CharacterPersonaCreateRequest"];
 
-export type CharacterVersionInput = {
-  provider: string;
-  model: string;
-  generation_params_json: Record<string, unknown>;
-};
+export type CharacterVersionInput = Required<
+  Schema["CharacterVersionCreateRequest"]
+>;
 
 // 仅用于工作台中无额外请求头、无自定义超时的 JSON 接口。
 // 路径参数统一编码。生成接口沿用自己的冲突提示，管理端和客户中心不共用凭据。
-type Method = "get" | "post" | "patch" | "delete";
-type Route<M extends Method> = {
-  [P in keyof paths]: paths[P][M] extends undefined
-    ? never
-    : P extends `${infer Prefix}/{${string}}${infer Suffix}`
-      ? `${Prefix}/:id${Suffix}`
-      : P;
-}[keyof paths];
-type ItemPath<M extends Method> = Extract<Route<M>, `${string}/:id${string}`>;
-
 function workspaceRequests(request: typeof requestApiJson) {
-  function item(path: string, id: string) {
-    return path.replace("/:id", `/${encodeURIComponent(id)}`);
+  // 仅在生成契约缺失或业务需要收窄类型时显式指定泛型。
+  type GetPath = Exclude<Route<"get">, ItemPath<"get">>;
+  function get<P extends GetPath>(
+    path: P,
+    message: string,
+  ): () => Promise<JsonResult<P, "get">>;
+  function get<T>(path: GetPath, message: string): () => Promise<T>;
+  function get<T>(path: GetPath, message: string) {
+    return () => request<T>(path, message);
   }
-  return {
-    get<T>(path: Exclude<Route<"get">, ItemPath<"get">>, message: string) {
-      return () => request<T>(path, message);
-    },
-    byId<T, Id extends string = string>(
-      ...[path, message, method]:
-        | [ItemPath<"get">, string]
-        | [ItemPath<"post">, string, "POST"]
-        | [ItemPath<"delete">, string, "DELETE"]
-    ) {
-      return async (id: Id) =>
-        request<T>(item(path, id), message, method ? { method } : {});
-    },
-    writeById<Input, Result>(
-      ...[path, message, method]:
-        | [ItemPath<"post">, string, "POST"?]
-        | [ItemPath<"patch">, string, "PATCH"]
-    ) {
-      return async (id: string, input: Input) =>
-        request<Result>(
-          item(path, id),
-          message,
-          jsonBody(method ?? "POST", input),
-        );
-    },
-  };
+
+  function byId<P extends ItemPath<"get">>(
+    path: P,
+    message: string,
+  ): (id: string) => Promise<JsonResult<P, "get">>;
+  function byId<T, Id extends string = string>(
+    ...args:
+      | [ItemPath<"get">, string]
+      | [ItemPath<"post">, string, "POST"]
+      | [ItemPath<"delete">, string, "DELETE"]
+  ): (id: Id) => Promise<T>;
+  function byId<T>(path: string, message: string, method?: "POST" | "DELETE") {
+    return async (id: string) =>
+      request<T>(itemPath(path, id), message, method ? { method } : {});
+  }
+
+  function writeById<P extends ItemPath<"post">>(
+    path: P,
+    message: string,
+  ): (id: string, input: JsonBody<P, "post">) => Promise<JsonResult<P, "post">>;
+  function writeById<P extends ItemPath<"patch">>(
+    path: P,
+    message: string,
+    method: "PATCH",
+  ): (
+    id: string,
+    input: JsonBody<P, "patch">,
+  ) => Promise<JsonResult<P, "patch">>;
+  function writeById<Input, Result>(
+    ...args: [ItemPath<"post">, string] | [ItemPath<"patch">, string, "PATCH"]
+  ): (id: string, input: Input) => Promise<Result>;
+  function writeById<Input, Result>(
+    path: string,
+    message: string,
+    method: "POST" | "PATCH" = "POST",
+  ) {
+    return async (id: string, input: Input) =>
+      request<Result>(itemPath(path, id), message, jsonBody(method, input));
+  }
+  return { get, byId, writeById };
 }
 
 function jsonBody(method: "POST" | "PUT" | "PATCH", value: unknown) {
@@ -668,7 +682,7 @@ export type StudioStats = Schema["StudioStatsResponse"];
 
 /** 平台侧真实工作台统计（C6/C10a）：GET /api/studio/stats。
  * 统计可见普通生成和口播任务；播放/互动等外部平台数据不在其中。 */
-export const getStudioStats = workspace.get<StudioStats>(
+export const getStudioStats = workspace.get(
   "/api/studio/stats",
   "读取工作台统计失败",
 );
@@ -733,7 +747,7 @@ export async function saveStudioDraft(
 
 /** 放弃云端工作草稿：DELETE /api/studio/drafts/{kind}。 */
 export const deleteStudioDraft = workspace.byId<
-  { deleted: boolean; revision: number },
+  Schema["StudioDraftDeleteResponse"],
   StudioDraftKind
 >("/api/studio/drafts/:id", "删除云端草稿失败", "DELETE");
 
@@ -748,7 +762,7 @@ export async function listStudioSavedScripts(): Promise<
   return page.items;
 }
 
-export const getStudioSavedScript = workspace.byId<StudioSavedScriptRecord>(
+export const getStudioSavedScript = workspace.byId(
   "/api/studio/saved-scripts/:id",
   "读取保存文案失败",
 );
@@ -1293,10 +1307,7 @@ export async function listWalletTransactions({
   offset?: number;
 } = {}): Promise<WalletTransactionPage> {
   return requestApiJson(
-    `/api/wallet/transactions?${new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset),
-    })}`,
+    getPath("/api/wallet/transactions", { limit, offset }),
     "读取条数流水失败",
   );
 }
@@ -1319,15 +1330,12 @@ export async function listRechargeOrders({
   offset?: number;
 } = {}): Promise<RechargeOrderPage> {
   return requestApiJson(
-    `/api/recharge-orders?${new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset),
-    })}`,
+    getPath("/api/recharge-orders", { limit, offset }),
     "读取充值订单失败",
   );
 }
 
-export const getRechargeOrder = workspace.byId<RechargeOrder>(
+export const getRechargeOrder = workspace.byId(
   "/api/recharge-orders/:id",
   "读取充值状态失败",
 );
@@ -1340,10 +1348,7 @@ export async function getControlAccounts({
   offset?: number;
 } = {}): Promise<ControlAccountPage> {
   return requestControlJson<ControlAccountPage>(
-    `/api/control/accounts?${new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset),
-    })}`,
+    getPath("/api/control/accounts", { limit, offset }),
     "读取内部账号失败",
   );
 }
@@ -1357,15 +1362,8 @@ export async function getControlRechargeOrders({
   limit?: number;
   offset?: number;
 } = {}): Promise<ControlRechargeOrderPage> {
-  const query = new URLSearchParams({
-    limit: String(limit),
-    offset: String(offset),
-  });
-  if (status) {
-    query.set("status", status);
-  }
   return requestControlJson<ControlRechargeOrderPage>(
-    `/api/control/recharge-orders?${query}`,
+    getPath("/api/control/recharge-orders", { limit, offset, status }),
     "读取充值订单失败",
   );
 }
@@ -1378,10 +1376,7 @@ export async function getControlWalletTransactions({
   offset?: number;
 } = {}): Promise<ControlWalletTransactionPage> {
   return requestControlJson<ControlWalletTransactionPage>(
-    `/api/control/wallet-transactions?${new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset),
-    })}`,
+    getPath("/api/control/wallet-transactions", { limit, offset }),
     "读取账务流水失败",
   );
 }
@@ -1682,12 +1677,12 @@ export async function downloadControlWalletTransactionsCsv(
   );
 }
 
-export const createScriptVersion = generation.writeById<
-  ScriptVersionInput,
-  GenerationVersion
->("/api/projects/:id/scripts", "保存口播稿失败");
+export const createScriptVersion = generation.writeById(
+  "/api/projects/:id/scripts",
+  "保存口播稿失败",
+);
 
-export const getLatestScriptVersion = generation.byId<GenerationVersionState>(
+export const getLatestScriptVersion = generation.byId(
   "/api/projects/:id/scripts/latest",
   "读取口播稿失败",
 );
@@ -1697,17 +1692,17 @@ export const compileGenerationPrompt = generation.writeById<
   GenerationVersion
 >("/api/projects/:id/prompts/compile", "编译视频生成提示词失败");
 
-export const reviseGenerationPrompt = generation.writeById<
-  PromptRevisionInput,
-  GenerationVersion
->("/api/projects/:id/prompts/revise", "保存视频生成提示词失败");
+export const reviseGenerationPrompt = generation.writeById(
+  "/api/projects/:id/prompts/revise",
+  "保存视频生成提示词失败",
+);
 
 export const saveGenerationPrompt = generation.writeById<
   SavedPromptInput,
   GenerationVersion
 >("/api/projects/:id/saved-prompts", "另存提示词失败");
 
-export const listSavedGenerationPrompts = generation.byId<GenerationVersion[]>(
+export const listSavedGenerationPrompts = generation.byId(
   "/api/projects/:id/saved-prompts",
   "读取我的提示词失败",
 );
@@ -1764,11 +1759,10 @@ function previewRequestError(error: unknown): Error {
   return error instanceof Error ? error : new Error("生成提示词预览失败");
 }
 
-export const getLatestGenerationPrompt =
-  generation.byId<GenerationVersionState>(
-    "/api/projects/:id/prompts/latest",
-    "读取视频生成提示词失败",
-  );
+export const getLatestGenerationPrompt = generation.byId(
+  "/api/projects/:id/prompts/latest",
+  "读取视频生成提示词失败",
+);
 
 export async function lockGenerationPrompt(
   projectId: string,
@@ -1781,11 +1775,10 @@ export async function lockGenerationPrompt(
   );
 }
 
-export const getGenerationRuntimeLimits =
-  generation.get<GenerationRuntimeLimits>(
-    "/api/generation/runtime-limits",
-    "读取生成数量上限失败",
-  );
+export const getGenerationRuntimeLimits = generation.get(
+  "/api/generation/runtime-limits",
+  "读取生成数量上限失败",
+);
 
 export async function getGenerationPriceQuote(input: {
   resolution: "768P" | "2K";
@@ -1876,7 +1869,7 @@ export const createGenerationBatch = generation.writeById<
   GenerationBatch
 >("/api/projects/:id/generation-batches", "创建视频生成批次失败");
 
-export const getGenerationBatch = workspace.byId<GenerationBatch>(
+export const getGenerationBatch = workspace.byId(
   "/api/generation-batches/:id",
   "任务批次暂不可用",
 );
@@ -2685,26 +2678,26 @@ export async function putMaterial(
   return completeMaterialUpload(intent.asset_id, signal);
 }
 
-export const updateMaterial = workspace.writeById<MaterialUpdate, MaterialItem>(
+export const updateMaterial = workspace.writeById(
   "/api/studio/materials/:id",
   "更新素材失败",
   "PATCH",
 );
 
 // MATERIAL-UX-01：分组导航计数（对当前用户可见、未隐藏素材按有效分组聚合）。
-export const listMaterialGroups = workspace.get<MaterialGroupsResponse>(
+export const listMaterialGroups = workspace.get(
   "/api/studio/materials/groups",
   "读取素材分组失败",
 );
 
 // MATERIAL-UX-10：单素材被哪些任务引用（按需请求，最多 20 条 + 全量计数）。
-export const getMaterialUsages = workspace.byId<MaterialUsagesResponse>(
+export const getMaterialUsages = workspace.byId(
   "/api/studio/materials/:id/usages",
   "读取使用记录失败",
 );
 
 // MATERIAL-UX-05：当前用户可见素材的标签聚合（count DESC, tag ASC）。
-export const listMaterialTags = workspace.get<MaterialTagItem[]>(
+export const listMaterialTags = workspace.get(
   "/api/studio/materials/tags",
   "读取素材标签失败",
 );
@@ -2823,7 +2816,7 @@ function uploadStorageObject(
   });
 }
 
-export const listPersonIdentities = workspace.get<PersonIdentity[]>(
+export const listPersonIdentities = workspace.get(
   "/api/person-identities",
   "读取人物身份失败",
 );
@@ -2880,22 +2873,22 @@ export async function completeIdentitySourceUpload(
   );
 }
 
-export const listCharacterPersonas = workspace.byId<CharacterPersona[]>(
+export const listCharacterPersonas = workspace.byId(
   "/api/person-identities/:id/personas",
   "读取人物人设失败",
 );
 
-export const createCharacterPersona = workspace.writeById<
-  CharacterPersonaInput,
-  CharacterPersona
->("/api/person-identities/:id/personas", "创建人物人设失败");
+export const createCharacterPersona = workspace.writeById(
+  "/api/person-identities/:id/personas",
+  "创建人物人设失败",
+);
 
 export const updateCharacterPersona = workspace.writeById<
   CharacterPersonaInput,
   CharacterPersona
 >("/api/character-personas/:id", "更新人物人设失败", "PATCH");
 
-export const listCharacterVersions = workspace.byId<CharacterVersion[]>(
+export const listCharacterVersions = workspace.byId(
   "/api/character-personas/:id/versions",
   "读取角色版本失败",
 );
@@ -2905,11 +2898,12 @@ export const createCharacterVersion = workspace.writeById<
   CharacterVersion
 >("/api/character-personas/:id/versions", "创建角色版本失败");
 
-export const listCharacterGenerationTasks = workspace.byId<
-  CharacterGenerationTask[]
->("/api/character-versions/:id/generation-tasks", "读取人物生成任务失败");
+export const listCharacterGenerationTasks = workspace.byId(
+  "/api/character-versions/:id/generation-tasks",
+  "读取人物生成任务失败",
+);
 
-export const listCharacterAssets = workspace.byId<CharacterAsset[]>(
+export const listCharacterAssets = workspace.byId(
   "/api/character-versions/:id/assets",
   "读取人物视角资产失败",
 );
@@ -3067,7 +3061,7 @@ export function waitForAnalysisTask(
   return waitForAnalysis(taskId, onUpdate);
 }
 
-export const getLatestProjectAnalysis = workspace.byId<AnalysisVersion>(
+export const getLatestProjectAnalysis = workspace.byId(
   "/api/projects/:id/analysis/latest",
   "读取视频拆解失败",
 );
@@ -3130,7 +3124,7 @@ export const fetchAnalysisVersions = workspace.byId<{
 }>("/api/projects/:id/analysis/versions", "读取拆解历史失败");
 
 /** 按版本号载入任一拆解版本（复刻页「拆解历史」→ 载入此版本）。 */
-export const fetchAnalysisVersionById = workspace.byId<AnalysisVersion>(
+export const fetchAnalysisVersionById = workspace.byId(
   "/api/analysis/:id",
   "读取拆解版本失败",
 );
@@ -3426,9 +3420,10 @@ export async function saveShotCards(
 // 旧轨 GET /api/characters 的封装（listProjectCharacters）已删：前端人物
 // 列表全面走新轨端点，本封装零调用方（2026-11-01 T1 第一步）。
 
-export const listProjectCharacterVersions = workspace.byId<
-  ProjectCharacterVersionOption[]
->("/api/projects/:id/character-versions/available", "读取可用角色版本失败");
+export const listProjectCharacterVersions = workspace.byId(
+  "/api/projects/:id/character-versions/available",
+  "读取可用角色版本失败",
+);
 
 export type ScriptRewriteResult = Schema["ScriptRewriteResult"];
 
@@ -4313,11 +4308,10 @@ export async function confirmSourceFrame(
   );
 }
 
-export const getCharacterReferenceRecommendation =
-  workspace.byId<CharacterReferenceRecommendation>(
-    "/api/projects/:id/character-reference-recommendation",
-    "读取人物参考图推荐失败",
-  );
+export const getCharacterReferenceRecommendation = workspace.byId(
+  "/api/projects/:id/character-reference-recommendation",
+  "读取人物参考图推荐失败",
+);
 
 export async function getLatestCharacterReferenceSelection(
   projectId: string,
@@ -4335,10 +4329,10 @@ export async function getLatestCharacterReferenceSelection(
   return (await response.json()) as CharacterReferenceSelection | null;
 }
 
-export const selectCharacterReferences = workspace.writeById<
-  SelectCharacterReferencesInput,
-  CharacterReferenceSelection
->("/api/projects/:id/character-reference-selection", "确认人物参考图失败");
+export const selectCharacterReferences = workspace.writeById(
+  "/api/projects/:id/character-reference-selection",
+  "确认人物参考图失败",
+);
 
 function isFirstFrameReuse(value: unknown): value is FirstFrameReuse {
   return (
@@ -7801,10 +7795,7 @@ export async function customerListRechargeOrders(
   } = {},
 ): Promise<RechargeOrderPage> {
   const { body } = await customerJson<RechargeOrderPage>(
-    `/api/customer/recharge-orders?${new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset),
-    })}`,
+    getPath("/api/customer/recharge-orders", { limit, offset }),
     { credential },
   );
   return body;
