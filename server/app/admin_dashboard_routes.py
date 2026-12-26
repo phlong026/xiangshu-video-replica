@@ -28,13 +28,6 @@ router = APIRouter(prefix="/api/control", tags=["admin-dashboard"])
 _SHANGHAI_DATE = "(%s AT TIME ZONE 'Asia/Shanghai')::date"
 
 
-def _one(conn: Any, sql: str) -> Any:
-    """单值聚合查询：fetchone 保证非空（聚合无 GROUP BY 恒返一行）。"""
-    row = conn.execute(sql).fetchone()
-    assert row is not None
-    return row[0]
-
-
 def _day_expr(column: str) -> str:
     return _SHANGHAI_DATE % utc_text_timestamp(column)
 
@@ -51,7 +44,9 @@ def _number_or_none(value: Any) -> float | None:
 @router.get("/dashboard/summary")
 def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
     with pg_transaction(isolation="REPEATABLE READ") as conn:
-        today = _one(conn, "SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date")
+        day = conn.execute("SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date").fetchone()
+        assert day is not None
+        today = day[0]
         business = BusinessConnection.postgres(conn)
         economics = statistics(business, start=today - timedelta(days=6), end=today)
         financial_by_day = {item["period"]: item for item in economics["periods"]}
@@ -83,23 +78,27 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
         generation_count = int(trend_rows[-1][3])
         succeeded = int(trend_rows[-1][1])
         failed_tasks_7d = int(trend_rows[-1][4])
-        active_customers = int(
-            _one(
-                conn,
-                """
-                SELECT count(*) FROM users
-                WHERE role = 'customer' AND is_active = 1
-                """,
-            )
-        )
-        recharge = conn.execute(
+        # 同一快照一次读取独立计数，待办仍与各自清单同口径。
+        counts = business.execute(
             f"""
-            SELECT COALESCE(sum(amount_fen),0), count(*) FROM recharge_orders
+            SELECT COALESCE(sum(amount_fen),0) AS recharge_fen, count(*) AS recharge_orders,
+                   (SELECT count(*) FROM users
+                    WHERE role='customer' AND is_active=1) AS active_customers,
+                   (SELECT count(*) FROM recharge_orders WHERE status='PENDING') AS pending_orders,
+                   (SELECT count(*) FROM support_tickets
+                    WHERE status IN ('open','processing')) AS open_tickets,
+                   (SELECT count(*) FROM billing_reconciliation_items
+                    WHERE state='ESCALATED') AS frozen_billing_reviews,
+                   (SELECT count(*) FROM viral_videos v
+                    WHERE v.deleted_at IS NULL AND v.platform IN ('douyin','wechat_channels')
+                      AND {managed_source_sql()}
+                      AND {prepare_failed_sql()}) AS content_prepare_failed
+            FROM recharge_orders
             WHERE status='PAID' AND paid_at IS NOT NULL AND {_day_expr("paid_at")}=%s
             """,
             (today,),
         ).fetchone()
-        assert recharge is not None
+        assert counts is not None
         # 拆解独立于视频和口播。先统计全部失败，再截取最多三组原因。
         failures = conn.execute(
             f"""
@@ -118,35 +117,7 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
         ]
         buckets = failure_rate_alerts.reconciliation_bucket_counts(business)
         unconfigured_rates = len(unconfigured_cost_services(business))
-        # 全局待办（整改 T11）：每项计数与跳转后清单同口径，点进去条数一致。
-        open_tickets = int(
-            _one(
-                conn,
-                "SELECT count(*) FROM support_tickets WHERE status IN ('open', 'processing')",
-            )
-        )
-        pending_orders = int(
-            _one(conn, "SELECT count(*) FROM recharge_orders WHERE status = 'PENDING'")
-        )
         queue_attention = queue_attention_count(conn)
-        frozen_billing_reviews = int(
-            _one(
-                conn,
-                "SELECT count(*) FROM billing_reconciliation_items WHERE state='ESCALATED'",
-            )
-        )
-        content_prepare_failed = int(
-            _one(
-                conn,
-                f"""
-                SELECT count(*) FROM viral_videos v
-                WHERE v.deleted_at IS NULL
-                  AND v.platform IN ('douyin', 'wechat_channels')
-                  AND {managed_source_sql()}
-                  AND {prepare_failed_sql()}
-                """,
-            )
-        )
         # 告警和待办必须看到同一份账。保存点让告警查询失败时仍能返回其他统计。
         try:
             with conn.transaction():
@@ -187,9 +158,9 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
             "unknown_revenue_operations": today_financial.get("unknown_revenue_count", 0),
             "legacy_cost_records": today_financial.get("legacy_cost_count", 0),
             "legacy_settlements": today_financial.get("legacy_settlement_count", 0),
-            "active_customers": active_customers,
-            "recharge_fen": int(recharge[0]),
-            "recharge_orders": int(recharge[1]),
+            "active_customers": counts["active_customers"],
+            "recharge_fen": int(counts["recharge_fen"]),
+            "recharge_orders": counts["recharge_orders"],
         },
         "trend": trend,
         "todos": {
@@ -199,11 +170,11 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
             "reconciliation_problems": sum(buckets.values()),
             "unconfigured_rates": unconfigured_rates,
             "unknown_cost_records": today_financial.get("unknown_cost_count", 0),
-            "open_tickets": open_tickets,
-            "pending_orders": pending_orders,
+            "open_tickets": counts["open_tickets"],
+            "pending_orders": counts["pending_orders"],
             "queue_attention": queue_attention,
-            "frozen_billing_reviews": frozen_billing_reviews,
-            "content_prepare_failed": content_prepare_failed,
+            "frozen_billing_reviews": counts["frozen_billing_reviews"],
+            "content_prepare_failed": counts["content_prepare_failed"],
             "active_alerts": active_alerts,
         },
     }
@@ -317,22 +288,24 @@ def _top_customers(conn: Any, *, lower: Any, upper: Any, limit: int = 10) -> lis
     ]
 
 
-def _points_per_yuan(conn: Any) -> int | None:
-    """积分兑换比例（1 元 = N 积分）；未配置时返回 None，折算金额不猜。"""
-    pricing_row = conn.execute(
-        "SELECT config_json FROM customer_credit_pricing WHERE id = 1"
+def _customer_prepaid(conn: BusinessConnection) -> tuple[int, int | None]:
+    """总览和资金页共用余额和兑换比例。缺少有效费率时不推算金额。"""
+    row = conn.execute(
+        """
+        SELECT COALESCE(SUM(w.available_credits), 0)
+             + COALESCE(SUM(w.reserved_credits), 0) AS credits,
+               (SELECT config_json FROM customer_credit_pricing WHERE id=1) AS pricing
+        FROM wallets w JOIN users u ON u.id = w.user_id
+        WHERE u.role = 'customer'
+        """
     ).fetchone()
-    if pricing_row is None or not pricing_row["config_json"]:
-        return None
+    assert row is not None
     try:
-        config = json.loads(str(pricing_row["config_json"]))
+        config = json.loads(str(row["pricing"] or "{}"))
     except (TypeError, ValueError):
-        return None
-    if isinstance(config, dict):
-        raw = config.get("points_per_yuan")
-        if isinstance(raw, int) and raw > 0:
-            return raw
-    return None
+        config = {}
+    rate = config.get("points_per_yuan") if isinstance(config, dict) else None
+    return int(row["credits"]), rate if isinstance(rate, int) and rate > 0 else None
 
 
 def _credits_to_fen(credits: int, points_per_yuan: int | None) -> int | None:
@@ -342,22 +315,11 @@ def _credits_to_fen(credits: int, points_per_yuan: int | None) -> int | None:
     return int(amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def _customer_prepaid_credits(conn: Any) -> int:
-    return int(
-        _one(
-            conn,
-            """
-        SELECT COALESCE(SUM(w.available_credits), 0) + COALESCE(SUM(w.reserved_credits), 0)
-        FROM wallets w JOIN users u ON u.id = w.user_id
-        WHERE u.role = 'customer'
-    """,
-        )
-    )
-
-
-def _prepaid_snapshot(conn: Any, *, since: datetime) -> tuple[int, int | None, int, int | None]:
+def _prepaid_snapshot(
+    conn: BusinessConnection, *, since: datetime
+) -> tuple[int, int | None, int, int | None]:
     """上期期末余额等于当前余额减去此后所有可用、冻结积分增量。"""
-    current = _customer_prepaid_credits(conn)
+    current, rate = _customer_prepaid(conn)
     deltas = conn.execute(
         f"""
         SELECT COALESCE(SUM(t.available_delta), 0) + COALESCE(SUM(t.reserved_delta), 0)
@@ -368,7 +330,6 @@ def _prepaid_snapshot(conn: Any, *, since: datetime) -> tuple[int, int | None, i
     ).fetchone()
     assert deltas is not None
     previous = current - int(deltas[0])
-    rate = _points_per_yuan(conn)
     return current, _credits_to_fen(current, rate), previous, _credits_to_fen(previous, rate)
 
 
@@ -506,8 +467,7 @@ def funds_summary(start: date, end: date, _actor: AdminReader) -> dict[str, Any]
             (lower, upper),
         ).fetchone()
         assert refund_row is not None
-        prepaid_credits = _customer_prepaid_credits(business_conn)
-        points_per_yuan = _points_per_yuan(business_conn)
+        prepaid_credits, points_per_yuan = _customer_prepaid(business_conn)
         problems = sum(failure_rate_alerts.reconciliation_bucket_counts(business_conn).values())
 
     # 通道承担多种支付方式；只使用支付核验后持久化的实际 payment_method，缺失即未知。
