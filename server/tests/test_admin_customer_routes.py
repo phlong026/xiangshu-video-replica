@@ -190,7 +190,8 @@ def route_state(adjustments_dsn: str) -> Iterator[str]:
             "customer_devices, activation_code_events, activation_code_activations, "
             "activation_code_deliveries, activation_code_exports, activation_codes, "
             "activation_code_batches, admin_write_idempotency, admin_sessions, "
-            "wallet_transactions, recharge_orders, wallets, users, "
+            # replica 模式也会跳过活动表的清理触发器，必须一起清空。
+            "admin_activity_windows, wallet_transactions, recharge_orders, wallets, users, "
             "security_rate_limit_counters, security_auth_failures CASCADE"
         )
         conn.execute("SET session_replication_role = DEFAULT")
@@ -1804,6 +1805,89 @@ def test_settlement_key_follows_ledger_and_keeps_sequence(route_state: str) -> N
             assert conn.execute(grants).fetchall() == expected[2:]
         assert conn.execute(ledger).fetchall() == [first, second]
         assert conn.execute(grants).fetchall() == expected[:2]
+        conn.rollback()
+
+
+def test_concurrent_settlement_retry_keeps_one_ordered_grant(route_state: str) -> None:
+    """首笔未提交时，同钱包后续落账必须等待。重试只创建一份授权。"""
+    insert = """
+        INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+            billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+        VALUES (%(id)s,'internal_u','SETTLE',0,-3,%(id)s,1,%(id)s,'internal',%(at)s)
+        ON CONFLICT DO NOTHING RETURNING ledger_sequence
+    """
+    one = {"id": "serial-1", "at": "2024-07-03T10:00:00Z"}
+    two = {"id": "serial-2", "at": "2024-07-03T09:00:00Z"}
+    with psycopg.connect(route_state) as first, psycopg.connect(route_state) as second:
+        first.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'serial-'||n,'customer_u','viral_copy','viral',
+                   'viral-copy:internal_u:douyin:key:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM generate_series(1,2) n
+        """)
+        first.commit()
+        seq = first.execute(insert, one).fetchone()[0]
+        grants = """
+            SELECT operation_id,video_id FROM admin_video_authorizations
+            WHERE operation_id LIKE 'serial-%' ORDER BY 1
+        """
+        assert second.execute(grants).fetchall() == []
+        with pytest.raises(psycopg.errors.LockNotAvailable), second.transaction():
+            second.execute("SET LOCAL lock_timeout='150ms'")
+            second.execute(insert, two)
+        first.commit()
+        assert second.execute(grants).fetchall() == [("serial-1", "key:1")]
+        with second.transaction(force_rollback=True):
+            assert second.execute(insert, two).fetchone()[0] > seq
+        assert second.execute(grants).fetchall() == [("serial-1", "key:1")]
+        assert second.execute(insert, two).fetchone()[0] > seq
+        assert second.execute(insert, two).fetchone() is None
+        second.commit()
+        assert first.execute(grants).fetchall() == [("serial-1", "key:1"), ("serial-2", "key:2")]
+        assert first.execute("""
+            SELECT first_at,last_at FROM admin_activity_windows WHERE source='wallet_transactions'
+              AND subject_id='internal_u' AND first_at='2024-07-03T09:00:00Z'
+        """).fetchall() == [(datetime.fromisoformat(two["at"]), datetime.fromisoformat(one["at"]))]
+
+
+def test_batch_settlement_uses_complete_owner_prefix(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role) VALUES ('主:01','u001','账户','user');
+            INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('主:01',10,0);
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'prefix-'||n,'customer_u',service,'viral',src,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES
+                (1,'viral_detail','viral-detail:主:01:douyin:01:片段'),
+                (2,'viral_copy','viral-copy:主:01:wechat_channels:02'),
+                (3,'viral_copy','viral-detail:主:01:douyin:mismatch'),
+                (4,'viral_detail','viral-detail:主:010:douyin:wrong'),
+                (5,'viral_copy','viral-copy:主:01:missing_separator')
+            ) AS sample(n,service,src);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            SELECT 'prefix-'||n,'主:01','SETTLE',0,-3,'prefix-'||n,1,'prefix-'||n,'internal'
+            FROM generate_series(1,5) n
+        """)
+        assert conn.execute("""
+            SELECT operation_id,wallet_owner_id,actor_user_id,platform,video_id
+            FROM admin_video_authorizations WHERE operation_id LIKE 'prefix-%' ORDER BY 1
+        """).fetchall() == [
+            ("prefix-1", "主:01", "customer_u", "douyin", "01:片段"),
+            ("prefix-2", "主:01", "customer_u", "wechat_channels", "02"),
+        ]
+        assert (
+            conn.execute("""
+            (SELECT * FROM admin_video_keys WHERE settlement_id IS NOT NULL
+             EXCEPT ALL SELECT * FROM admin_video_settlements)
+            UNION ALL
+            (SELECT * FROM admin_video_settlements EXCEPT ALL
+             SELECT * FROM admin_video_keys WHERE settlement_id IS NOT NULL)
+        """).fetchall()
+            == []
+        )
         conn.rollback()
 
 

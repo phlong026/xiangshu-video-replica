@@ -618,6 +618,55 @@ def test_business_overview_period_metrics(
     assert payload["prev_end"] == yesterday.isoformat()
 
 
+def test_overview_groups_ties_and_incomplete_charges_without_exposing_report_fields(
+    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+) -> None:
+    with psycopg.connect(overview_pg_dsn) as raw:
+        for service, amount, costs in (
+            ("tie_b", 100, ("2.5",)),
+            ("tie_a", 100, ("2.5",)),
+            ("unmetered", None, ()),
+        ):
+            _billing_fact(
+                raw,
+                when_expr="'2024-03-02 00:00:00+08'::timestamptz",
+                service=service,
+                module="oral",
+                unit="second",
+                revenue=amount,
+                costs=costs,
+            )
+        raw.execute(
+            "INSERT INTO billing_operations(id,user_id,service,module,source_id,unit,"
+            "budget_units,pricing_snapshot_json,state,created_at) VALUES "
+            "('waiting','cust_2','waiting','oral','waiting','second',1,'{}','PENDING',"
+            "'2024-03-02 23:59:59+08')"
+        )
+
+    data = _get(client, admin_headers, "2024-03-02", "2024-03-02").json()
+    assert [m["service"] for m in data["modules"]] == ["tie_a", "tie_b", "unmetered", "waiting"]
+    assert data["modules"][0] == {
+        "service": "tie_a",
+        "label": "tie_a",
+        "revenue_fen": 100,
+        "cost_fen": 2.5,
+        "unknown_cost_count": 0,
+        "pending_count": 0,
+        "unknown_revenue_count": 0,
+    }
+    metrics = data["metrics"]
+    assert (metrics["revenue_fen"], metrics["cost_fen"]) == (200, 5)
+    for field in ("unknown_cost_count", "unknown_revenue_count", "pending_count"):
+        assert metrics[field] == sum(m[field] for m in data["modules"]) == 1
+    assert metrics["gross_fen"] is metrics["margin_pct"] is None
+    assert data["daily"][0]["cost_fen"] is data["daily"][0]["revenue_fen"] is None
+    assert data["prev"]["revenue_fen"] == data["prev"]["cost_fen"] == 0
+    assert [(r["user_id"], r["revenue_fen"]) for r in data["top_customers"]] == [
+        ("cust_1", 200),
+        ("cust_2", 0),
+    ]
+
+
 @pytest.mark.parametrize(
     ("start", "expected_recharge", "expected_orders", "expected_online_orders"),
     [(date(2026, 9, 30), 35000, 3, 2), (date(2026, 10, 1), 15000, 2, 1)],
