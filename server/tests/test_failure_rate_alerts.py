@@ -284,6 +284,8 @@ def test_video_window_keeps_offsets_and_naive_utc(seeded: str) -> None:
     samples = [
         "2026-09-29 11:00:00",
         "2026-09-29 11:00:00.001+00",
+        "2026-09-29 19:00:00+08",
+        "2026-09-29 18:59:59.999999+08",
         "2026-09-29T19:00:00+08:00",
         "2026-09-29T11:00:00Z",
         "2026-09-29 10:59:59.999999",
@@ -296,7 +298,7 @@ def test_video_window_keeps_offsets_and_naive_utc(seeded: str) -> None:
         for zone in ("UTC", "Asia/Shanghai", "America/New_York"):
             raw.execute("SELECT set_config('TimeZone',%s,true)", (zone,))
             report = build_failure_rate_report(BusinessConnection.postgres(raw), now=_NOW)
-            assert _group(report, "VIDEO").failed == 4
+            assert _group(report, "VIDEO").failed == 5
 
 
 def test_video_batch_keeps_retry_trace_and_status_history(seeded: str) -> None:

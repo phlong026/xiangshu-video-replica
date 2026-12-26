@@ -207,27 +207,30 @@ def test_alerts_share_dashboard_snapshot(
     from app import failure_rate_alerts
 
     build = failure_rate_alerts.build_alerts_overview
-    seen = []
     with psycopg.connect(dashboard_pg_dsn, autocommit=True) as writer:
         update = "UPDATE wallets SET available_credits=%s WHERE user_id='cust_1'"
+        seen = []
 
         def interleave(conn, **kwargs):
-            writer.execute(update, (5,))
+            writer.execute(update, (10,))
+            overview = build(conn, **kwargs)
+            balance = conn.execute(
+                "SELECT available_credits FROM wallets WHERE user_id='cust_1'"
+            ).fetchone()[0]
             seen.append(
-                conn.execute(
-                    "SELECT available_credits FROM wallets WHERE user_id='cust_1'"
-                ).fetchone()[0]
+                (balance, sum(i.count for i in overview.items if i.key == "reconciliation"))
             )
-            return build(conn, **kwargs)
+            return overview
 
         monkeypatch.setattr(failure_rate_alerts, "build_alerts_overview", interleave)
         try:
-            todos = client.get("/api/control/dashboard/summary", headers=admin_headers).json()[
-                "todos"
-            ]
-            assert todos["reconciliation_problems"] == 0
-            assert seen == [10]
-            assert todos["active_alerts"] is not None
+            writer.execute(update, (5,))
+            path = "/api/control/dashboard/summary"
+            first = client.get(path, headers=admin_headers).json()["todos"]
+            second = client.get(path, headers=admin_headers).json()["todos"]
+            assert seen == [(5, 1), (10, 0)]
+            assert (first["reconciliation_problems"], second["reconciliation_problems"]) == (1, 0)
+            assert first["active_alerts"] == second["active_alerts"] + 1
         finally:
             writer.execute(update, (10,))
 
