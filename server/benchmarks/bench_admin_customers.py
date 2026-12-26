@@ -1,4 +1,4 @@
-"""隔离 PG16 客户经营列表 HTTP 基准。--lifecycle 单测生命周期与留存。"""
+"""隔离 PG16 客户经营列表 HTTP 基准。--lifecycle 测生命周期与留存，--ledger 测后台账本。"""
 
 from __future__ import annotations
 
@@ -23,7 +23,11 @@ PATH = "/api/control/customers"
 
 
 def run(
-    out: Path, lifecycle: bool = False, orders: bool = False, adjustments: bool = False
+    out: Path,
+    lifecycle: bool = False,
+    orders: bool = False,
+    adjustments: bool = False,
+    ledger: bool = False,
 ) -> None:
     from app.admin_auth_routes import hash_admin_password
     from app.admin_auth_routes import router as auth_router
@@ -37,9 +41,10 @@ def run(
     bk.BenchKeys().apply(dsn=dsn)
     # 两组导出各 18 次，隔离基准仍执行限流和审计。
     os.environ["VIDEO_REPLICA_RATE_LIMIT_CONTROL_EXPORT"] = "40"
-    if adjustments:
+    if adjustments or ledger:
         orders = True
-    seed(dsn, 0 if adjustments else 5000)
+    task_count = 0 if adjustments or ledger else 5000
+    seed(dsn, task_count)
     password = secrets.token_urlsafe(32)
     with psycopg.connect(dsn, connect_timeout=5) as conn:
         conn.execute(
@@ -97,6 +102,16 @@ def run(
                 SELECT id, id, user_id, 'admin_u', 'CS_TICKET', id, '对账', id, created_at
                 FROM recharge_orders WHERE provider='admin_adjustment'
             """)
+        if ledger:
+            # 分别考察长账本、短账本及跨账户的一页，时间与记账顺序刻意不同。
+            conn.execute("""
+                INSERT INTO wallet_transactions
+                    (id,user_id,type,available_delta,reserved_delta,idempotency_key,created_at)
+                SELECT 'w'||i, CASE WHEN i<=10000 THEN 'owner' ELSE 'u'||(1+i%500) END,
+                       'REFUND', -1, 0, 'w'||i,
+                       timestamp '2026-01-01' + (15000-i) * interval '1 minute'
+                FROM generate_series(1,15000) i ORDER BY i
+            """)
         conn.execute("ANALYZE")
     bk.quiet_logging()
     app = FastAPI()
@@ -129,14 +144,32 @@ def run(
             "adjustments_csv": "/adjustments.csv" + filters,
             "customer_adjustments": "/customers/u1/adjustments?sort=desc",
         }
+    if ledger:
+        from app.control_routes import router as control_router
+
+        os.environ["VIDEO_REPLICA_CUSTOMER_PRODUCTION"] = "true"
+        app.include_router(control_router)
+        path = "/wallet-transactions"
+        cases = {
+            "long": path + "?user_id=owner&limit=100",
+            "single_row": path + "?user_id=owner&limit=1",
+            "spread": path + "?limit=100",
+            "small": path + "?user_id=u1&limit=20",
+            "empty_wallet": path + "?user_id=owner&offset=10000",
+            "wallet_csv": path + ".csv?user_id=owner&limit=100",
+            "orders": "/recharge-orders?user_id=u1&limit=10",
+            "orders_csv": "/recharge-orders.csv?user_id=u1&limit=10",
+        }
     result = {
         "meta": _meta(15, 3),
         "customers": 501,
-        "tasks_per_source": 0 if adjustments else 5000,
+        "tasks_per_source": task_count,
         "cases": {},
     }
     if orders:
         result["orders_per_customer"] = 12
+    if ledger:
+        result["ledger"] = {"long": 10000, "short": 500, "transactions_per_short": 10}
     try:
         with TestClient(app, base_url="https://testserver") as client:
             assert client.get(PATH).status_code in (401, 403)
@@ -145,7 +178,7 @@ def run(
                 json={"username": "admin_u", "password": password},
             ).raise_for_status()
             for name, query in cases.items():
-                path = ("/api/control" if adjustments else PATH) + query
+                path = ("/api/control" if adjustments or ledger else PATH) + query
                 for _ in range(3):
                     client.get(path).raise_for_status()
                 samples = []
@@ -153,6 +186,16 @@ def run(
                 for _ in range(15):
                     sample = bk.timed_request(client, "GET", path)
                     response = sample.pop("response").raise_for_status()
+                    if name == "long":
+                        assert [
+                            r["available_balance_after"] for r in response.json()["items"]
+                        ] == list(range(-10000, -9900))
+                    if name == "spread":
+                        assert len({r["user_id"] for r in response.json()["items"]}) == 100
+                    if name == "empty_wallet":
+                        assert response.json()["total"] == 10000 and not response.json()["items"]
+                    if name in {"orders_csv", "wallet_csv"}:
+                        assert response.headers["X-Export-Truncated"] == "true"
                     if name == "first":
                         assert response.json()["total"] == 501
                         if orders:
@@ -212,5 +255,8 @@ if __name__ == "__main__":
     parser.add_argument("--lifecycle", action="store_true")
     parser.add_argument("--orders", action="store_true", help="每户增加 12 笔混合状态充值单")
     parser.add_argument("--adjustments", action="store_true", help="测试调账列表与导出")
+    parser.add_argument("--ledger", action="store_true", help="测试流水、充值与导出")
     args = parser.parse_args()
-    run(args.out, args.lifecycle, args.orders, args.adjustments)
+    if args.ledger and (args.lifecycle or args.adjustments):
+        parser.error("--ledger 不能与 --lifecycle 或 --adjustments 混合运行")
+    run(args.out, args.lifecycle, args.orders, args.adjustments, args.ledger)

@@ -2288,6 +2288,58 @@ def test_customers_csv_escapes_formula_prefix_usernames(client: TestClient) -> N
     assert "customer_u" in usernames
 
 
+def test_wallet_page_balances_include_hidden_history_but_never_other_users(
+    route_state: str,
+) -> None:
+    from app.auth import CurrentUser
+    from app.control_routes import list_wallet_transactions
+    from app.db_portable import BusinessConnection
+
+    actor = CurrentUser(id="admin_u", username="admin_u", display_name="Admin User", role="admin")
+    with psycopg.connect(route_state) as raw:
+        # 临时表复现迁移前未编号的历史行，不关闭真实账本的不可变触发器。
+        raw.execute(
+            "CREATE TEMP TABLE wallet_transactions AS TABLE wallet_transactions WITH NO DATA"
+        )
+        raw.execute(
+            """
+            INSERT INTO wallet_transactions
+                (id, user_id, type, available_delta, reserved_delta, ledger_sequence, created_at)
+            VALUES
+                ('legacy','customer_u','CHARGE',20,0,NULL,'2024-01-01'),
+                ('other','admin_u','CHARGE',700,0,1,'2024-01-01'),
+                ('a','customer_u','RESERVE',-3,3,2,'2024-02-04'),
+                ('b','customer_u','RELEASE',3,-3,3,'2024-02-03'),
+                ('c','customer_u','RESERVE',-4,4,4,'2024-02-03'),
+                ('d','customer_u','RESERVE',-2,2,5,'2024-02-01')
+            """
+        )
+        conn = BusinessConnection.postgres(raw)
+
+        def balances(page):
+            return [(r.id, r.available_balance_after, r.reserved_balance_after) for r in page.items]
+
+        page = list_wallet_transactions(conn, actor, limit=10, offset=0)
+        assert balances(page) == [
+            ("d", 14, 6),
+            ("c", 16, 4),
+            ("b", 20, 0),
+            ("a", 17, 3),
+            ("other", 700, 0),
+            ("legacy", None, None),
+        ]
+        filtered = list_wallet_transactions(
+            conn, actor, user_id="customer_u", type="RESERVE", limit=1, offset=1
+        )
+        assert filtered.total == 3
+        assert balances(filtered) == [("c", 16, 4)]
+        assert balances(list_wallet_transactions(conn, actor, limit=1, offset=5)) == [
+            ("legacy", None, None)
+        ]
+        empty = list_wallet_transactions(conn, actor, limit=1, offset=6)
+        assert empty.total == 6 and not empty.items
+
+
 @pytest.mark.parametrize("timezone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
 def test_w15_order_and_wallet_exports_match_shanghai_filters(
     route_state: str, timezone: str

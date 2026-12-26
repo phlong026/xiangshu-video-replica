@@ -813,6 +813,170 @@ def list_accounts(
     )
 
 
+@dataclass(frozen=True)
+class _LedgerQuery:
+    kind: Literal["recharge_orders", "wallet_transactions"]
+    user_id: str | None
+    username: str | None
+    created_from: str | None
+    created_to: str | None
+    status: OrderStatus | None = None
+    channel: str | None = None
+    order_no: str | None = None
+    type: TransactionType | None = None
+
+    def export(
+        self, conn: BusinessConnection, actor: ControlUser, limit: int, headers: tuple[str, ...]
+    ) -> Response:
+        filters = {
+            key: value
+            for key, value in (
+                ("user_id", self.user_id),
+                ("username", self.username),
+                ("created_from", self.created_from),
+                ("created_to", self.created_to),
+                ("status", self.status),
+                ("channel", self.channel),
+                ("type", self.type),
+            )
+            if value
+        }
+        _guard_ledger_export(conn, actor, kind=self.kind, filters=filters, row_limit=limit)
+        rows, total = self.read(conn, limit, 0, export=True)
+        return _csv_response(
+            filename=self.kind.replace("_", "-") + ".csv",
+            headers=headers,
+            # 只允许公开列进入导出文件，查询投影顺序和列表私有字段不影响 CSV。
+            rows=[tuple(row[key] for key in headers) for row in rows],
+            total=total,
+        )
+
+    def read(
+        self, conn: BusinessConnection, limit: int, offset: int, *, export: bool = False
+    ) -> tuple[list[Any], int]:
+        orders = self.kind == "recharge_orders"
+        table = "recharge_orders AS orders" if orders else "wallet_transactions AS tx"
+        alias = "orders" if orders else "tx"
+        clauses: list[str] = []
+        params: list[str] = []
+        for column, value in (
+            (f"{alias}.user_id", self.user_id),
+            ("orders.status", self.status),
+            ("orders.channel", self.channel or None),
+            ("orders.merchant_order_no", self.order_no or None),
+            ("tx.type", self.type),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = %s")
+                params.append(value)
+        if self.username:
+            clauses.append("users.username LIKE %s")
+            params.append(f"%{self.username}%")
+        append_admin_date_filters(
+            clauses,
+            params,
+            column=f"{alias}.created_at",
+            created_from=self.created_from,
+            created_to=self.created_to,
+            postgres=conn.is_postgres,
+        )
+        scope = f"FROM {table} JOIN users ON users.id = {alias}.user_id"
+        if clauses:
+            scope += " WHERE " + " AND ".join(clauses)
+        # 空页也要返回总数。导出则必须与导出行共享一个语句快照。
+        total = 0
+        if not export:
+            total = int(conn.execute(f"SELECT COUNT(*) {scope}", tuple(params)).fetchone()[0])  # noqa: S608
+        page = (*params, limit, offset)
+        if orders:
+            extra = (
+                "COUNT(*) OVER () AS export_total" if export else "orders.id, users.display_name"
+            )
+            rows = conn.execute(
+                f"""
+                SELECT orders.merchant_order_no AS order_no, orders.user_id, users.username,
+                       orders.amount_fen, orders.credits, orders.status,
+                       COALESCE(orders.channel, '') AS channel,
+                       orders.provider, orders.provider_trade_no, orders.transaction_id,
+                       orders.created_at, orders.paid_at, {extra}
+                {scope} ORDER BY orders.created_at DESC, orders.id DESC {PAGE_CLAUSE}
+                """,
+                page,
+            ).fetchall()  # noqa: S608
+        else:
+            rows = _wallet_rows(conn, scope, page, export=export)
+        if export and rows:
+            total = int(rows[0]["export_total"])
+        return rows, total
+
+
+def _wallet_rows(
+    conn: BusinessConnection, scope: str, page: tuple[object, ...], *, export: bool
+) -> list[Any]:
+    # 导出按创建时间排列。列表按入账顺序排列，历史无序号行在最后。
+    order = "tx.created_at DESC, tx.id DESC"
+    if not export:
+        order = "(tx.ledger_sequence IS NULL), tx.ledger_sequence DESC, " + order
+    count = ", COUNT(*) OVER () AS export_total" if export else ""
+    billing_round = "CAST(tx.billing_round AS TEXT)" if export else "tx.billing_round"
+    extra = (
+        "tx.export_total"
+        if export
+        else """
+        tx.billing_operation_id, op.service, project.name AS project_name, oral.title AS oral_title,
+        b.available_balance_after, b.reserved_balance_after"""
+    )
+    # 先限定返回行，再关联业务数据。余额包含该账户未通过筛选的历史流水。
+    # 旧流水计入初始余额，自身不展示不可证实的历史余额。每个命中账户只开一个窗口。
+    history = (
+        ""
+        if export
+        else """
+        , balances AS (
+            SELECT history.*
+            FROM (SELECT DISTINCT user_id FROM page WHERE ledger_sequence IS NOT NULL) accounts
+            CROSS JOIN LATERAL (
+                SELECT id, SUM(available_delta) OVER ledger AS available_balance_after,
+                       SUM(reserved_delta) OVER ledger AS reserved_balance_after
+                FROM wallet_transactions WHERE user_id = accounts.user_id
+                WINDOW ledger AS (ORDER BY ledger_sequence NULLS FIRST)
+            ) history
+        )"""
+    )
+    balances = (
+        "" if export else "LEFT JOIN balances b ON tx.ledger_sequence IS NOT NULL AND b.id=tx.id"
+    )
+    return conn.execute(
+        f"""
+        WITH page AS MATERIALIZED (
+            SELECT tx.id, tx.user_id, users.username, tx.type,
+                   tx.available_delta, tx.reserved_delta,
+                   tx.recharge_order_id, tx.task_id, tx.oral_task_id,
+                   tx.billing_round, tx.created_at,
+                   tx.ledger_sequence, tx.billing_operation_id {count}
+            {scope} ORDER BY {order} {PAGE_CLAUSE}
+        ) {history}
+        SELECT tx.id, tx.user_id, tx.username, tx.type, tx.available_delta, tx.reserved_delta,
+               tx.recharge_order_id, tx.task_id, tx.oral_task_id, {billing_round} AS billing_round,
+               tx.created_at, ro.merchant_order_no AS order_no,
+               {_WALLET_BUSINESS_LABEL_SQL} AS business_label, op.source_id, {extra}
+        FROM page tx
+        LEFT JOIN recharge_orders ro ON ro.id=tx.recharge_order_id
+        LEFT JOIN generation_tasks task ON task.id=tx.task_id
+        LEFT JOIN generation_batches batch ON batch.id=task.batch_id
+        LEFT JOIN projects project ON project.id=batch.project_id
+        LEFT JOIN oral_tasks oral ON oral.id=tx.oral_task_id
+        LEFT JOIN billing_operations op ON op.id=tx.billing_operation_id AND op.user_id=tx.user_id
+        {balances}
+        ORDER BY {order}
+        """,  # noqa: S608
+        (
+            *page,
+            json.dumps({key: value.name for key, value in SERVICES.items()}, ensure_ascii=False),
+        ),
+    ).fetchall()
+
+
 @router.get("/recharge-orders", response_model=ControlRechargeOrderPage)
 def list_recharge_orders(
     conn: Database,
@@ -827,50 +991,17 @@ def list_recharge_orders(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> ControlRechargeOrderPage:
-    where, params = _order_filters(
-        postgres=conn.is_postgres,
+    query = _LedgerQuery(
+        "recharge_orders",
+        user_id,
+        username,
+        created_from,
+        created_to,
         status=status,
-        user_id=user_id,
-        username=username,
         channel=channel,
-        created_from=created_from,
-        created_to=created_to,
+        order_no=order_no,
     )
-    if order_no:
-        where += (" AND " if where else " WHERE ") + "orders.merchant_order_no=%s"
-        params = (*params, order_no)
-    total = int(
-        conn.execute(
-            f"SELECT COUNT(*) FROM recharge_orders AS orders "
-            f"JOIN users ON users.id = orders.user_id {where}",  # noqa: S608
-            params,
-        ).fetchone()[0]
-    )
-    rows = conn.execute(
-        f"""
-        SELECT
-            orders.id,
-            orders.user_id,
-            users.username,
-            users.display_name,
-            orders.merchant_order_no AS order_no,
-            orders.status,
-            orders.amount_fen,
-            orders.credits,
-            COALESCE(orders.channel, '') AS channel,
-            orders.provider,
-            orders.provider_trade_no,
-            orders.transaction_id,
-            orders.created_at,
-            orders.paid_at
-        FROM recharge_orders AS orders
-        JOIN users ON users.id = orders.user_id
-        {where}
-        ORDER BY orders.created_at DESC, orders.id DESC
-        {PAGE_CLAUSE}
-        """,  # noqa: S608
-        (*params, limit, offset),
-    ).fetchall()
+    rows, total = query.read(conn, limit, offset)
     return ControlRechargeOrderPage(
         items=[ControlRechargeOrder(**dict(row)) for row in rows],
         total=total,
@@ -891,73 +1022,10 @@ def list_wallet_transactions(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> ControlWalletTransactionPage:
-    where, params = _transaction_filters(
-        postgres=conn.is_postgres,
-        user_id=user_id,
-        transaction_type=type,
-        username=username,
-        created_from=created_from,
-        created_to=created_to,
+    query = _LedgerQuery(
+        "wallet_transactions", user_id, username, created_from, created_to, type=type
     )
-    total = int(
-        conn.execute(
-            f"SELECT COUNT(*) FROM wallet_transactions AS tx "
-            f"JOIN users ON users.id = tx.user_id {where}",  # noqa: S608
-            params,
-        ).fetchone()[0]
-    )
-    rows = conn.execute(
-        f"""
-        SELECT
-            tx.id,
-            tx.user_id,
-            users.username,
-            tx.type,
-            tx.available_delta,
-            tx.reserved_delta,
-            tx.recharge_order_id,
-            tx.task_id,
-            tx.oral_task_id,
-            tx.billing_operation_id,
-            op.source_id,op.service,
-            tx.billing_round,
-            tx.created_at,
-            CASE WHEN tx.ledger_sequence IS NULL THEN NULL ELSE
-                (SELECT COALESCE(SUM(prev.available_delta), 0)
-                 FROM wallet_transactions prev
-                 WHERE prev.user_id = tx.user_id
-                   AND (prev.ledger_sequence IS NULL
-                        OR prev.ledger_sequence <= tx.ledger_sequence))
-            END AS available_balance_after,
-            CASE WHEN tx.ledger_sequence IS NULL THEN NULL ELSE
-                (SELECT COALESCE(SUM(prev.reserved_delta), 0)
-                 FROM wallet_transactions prev
-                 WHERE prev.user_id = tx.user_id
-                   AND (prev.ledger_sequence IS NULL
-                        OR prev.ledger_sequence <= tx.ledger_sequence))
-            END AS reserved_balance_after,
-            ro.merchant_order_no AS order_no,project.name AS project_name,oral.title AS oral_title,
-            {_WALLET_BUSINESS_LABEL_SQL} AS business_label
-        FROM wallet_transactions AS tx
-        JOIN users ON users.id = tx.user_id
-        LEFT JOIN recharge_orders ro ON ro.id=tx.recharge_order_id
-        LEFT JOIN generation_tasks task ON task.id=tx.task_id
-        LEFT JOIN generation_batches batch ON batch.id=task.batch_id
-        LEFT JOIN projects project ON project.id=batch.project_id
-        LEFT JOIN oral_tasks oral ON oral.id=tx.oral_task_id
-        LEFT JOIN billing_operations op ON op.id=tx.billing_operation_id AND op.user_id=tx.user_id
-        {where}
-        ORDER BY (tx.ledger_sequence IS NULL), tx.ledger_sequence DESC,
-                 tx.created_at DESC, tx.id DESC
-        {PAGE_CLAUSE}
-        """,  # noqa: S608
-        (
-            json.dumps({key: value.name for key, value in SERVICES.items()}, ensure_ascii=False),
-            *params,
-            limit,
-            offset,
-        ),
-    ).fetchall()
+    rows, total = query.read(conn, limit, offset)
     return ControlWalletTransactionPage(
         items=[
             ControlWalletTransaction(
@@ -2653,60 +2721,20 @@ def export_recharge_orders_csv(
     channel: str | None = None,
     limit: int = Query(default=5000, ge=1, le=5000),
 ) -> Response:
-    _guard_ledger_export(
+    query = _LedgerQuery(
+        "recharge_orders",
+        user_id,
+        username,
+        created_from,
+        created_to,
+        status=status,
+        channel=channel,
+    )
+    return query.export(
         conn,
         actor,
-        kind="recharge_orders",
-        filters={
-            key: value
-            for key, value in [
-                ("user_id", user_id),
-                ("username", username),
-                ("created_from", created_from),
-                ("created_to", created_to),
-                ("status", status),
-                ("channel", channel),
-            ]
-            if value
-        },
-        row_limit=limit,
-    )
-    where, params = _order_filters(
-        status=status,
-        user_id=user_id,
-        channel=channel,
-        username=username,
-        created_from=created_from,
-        created_to=created_to,
-        postgres=conn.is_postgres,
-    )
-    rows = conn.execute(
-        f"""
-        SELECT
-            orders.merchant_order_no,
-            orders.user_id,
-            users.username,
-            orders.amount_fen,
-            orders.credits,
-            orders.status,
-            COALESCE(orders.channel, '') AS channel,
-            orders.provider,
-            COALESCE(orders.provider_trade_no, '') AS provider_trade_no,
-            COALESCE(orders.transaction_id, '') AS transaction_id,
-            orders.created_at,
-            COALESCE(orders.paid_at, '') AS paid_at,
-            COUNT(*) OVER () AS export_total
-        FROM recharge_orders AS orders
-        JOIN users ON users.id = orders.user_id
-        {where}
-        ORDER BY orders.created_at DESC, orders.id DESC
-        LIMIT %s
-        """,  # noqa: S608
-        (*params, limit),
-    ).fetchall()
-    return _csv_response(
-        filename="recharge-orders.csv",
-        headers=(
+        limit,
+        (
             "order_no",
             "user_id",
             "username",
@@ -2720,8 +2748,6 @@ def export_recharge_orders_csv(
             "created_at",
             "paid_at",
         ),
-        rows=rows,
-        total=int(rows[0]["export_total"]) if rows else 0,
     )
 
 
@@ -2837,70 +2863,14 @@ def export_wallet_transactions_csv(
     created_to: str | None = None,
     limit: int = Query(default=5000, ge=1, le=5000),
 ) -> Response:
-    _guard_ledger_export(
+    query = _LedgerQuery(
+        "wallet_transactions", user_id, username, created_from, created_to, type=type
+    )
+    return query.export(
         conn,
         actor,
-        kind="wallet_transactions",
-        filters={
-            key: value
-            for key, value in [
-                ("user_id", user_id),
-                ("username", username),
-                ("created_from", created_from),
-                ("created_to", created_to),
-                ("type", type),
-            ]
-            if value
-        },
-        row_limit=limit,
-    )
-    where, params = _transaction_filters(
-        user_id=user_id,
-        transaction_type=type,
-        username=username,
-        created_from=created_from,
-        created_to=created_to,
-        postgres=conn.is_postgres,
-    )
-    rows = conn.execute(
-        f"""
-        SELECT
-            tx.id,
-            tx.user_id,
-            users.username,
-            tx.type,
-            tx.available_delta,
-            tx.reserved_delta,
-            COALESCE(tx.recharge_order_id, '') AS recharge_order_id,
-            COALESCE(tx.task_id, '') AS task_id,
-            COALESCE(tx.oral_task_id, '') AS oral_task_id,
-            COALESCE(CAST(tx.billing_round AS TEXT), '') AS billing_round,
-            tx.created_at,
-            COALESCE(ro.merchant_order_no,'') AS order_no,
-            {_WALLET_BUSINESS_LABEL_SQL} AS business_label,
-            COALESCE(op.source_id,'') AS source_id,
-            COUNT(*) OVER () AS export_total
-        FROM wallet_transactions AS tx
-        JOIN users ON users.id = tx.user_id
-        LEFT JOIN recharge_orders ro ON ro.id=tx.recharge_order_id
-        LEFT JOIN generation_tasks task ON task.id=tx.task_id
-        LEFT JOIN generation_batches batch ON batch.id=task.batch_id
-        LEFT JOIN projects project ON project.id=batch.project_id
-        LEFT JOIN oral_tasks oral ON oral.id=tx.oral_task_id
-        LEFT JOIN billing_operations op ON op.id=tx.billing_operation_id AND op.user_id=tx.user_id
-        {where}
-        ORDER BY tx.created_at DESC, tx.id DESC
-        LIMIT %s
-        """,  # noqa: S608
+        limit,
         (
-            json.dumps({key: value.name for key, value in SERVICES.items()}, ensure_ascii=False),
-            *params,
-            limit,
-        ),
-    ).fetchall()
-    return _csv_response(
-        filename="wallet-transactions.csv",
-        headers=(
             "id",
             "user_id",
             "username",
@@ -2916,8 +2886,6 @@ def export_wallet_transactions_csv(
             "business_label",
             "source_id",
         ),
-        rows=rows,
-        total=int(rows[0]["export_total"]) if rows else 0,
     )
 
 
@@ -2964,72 +2932,6 @@ def _guard_ledger_export(
         entity_id=kind,
         metadata={"filters": filters, "limit": row_limit},
     )
-
-
-def _order_filters(
-    *,
-    postgres: bool = False,
-    status: OrderStatus | None,
-    user_id: str | None,
-    username: str | None = None,
-    channel: str | None = None,
-    created_from: str | None = None,
-    created_to: str | None = None,
-) -> tuple[str, tuple[str, ...]]:
-    clauses: list[str] = []
-    params: list[str] = []
-    if status is not None:
-        clauses.append("orders.status = %s")
-        params.append(status)
-    if user_id is not None:
-        clauses.append("orders.user_id = %s")
-        params.append(user_id)
-    if username:
-        clauses.append("users.username LIKE %s")
-        params.append(f"%{username}%")
-    if channel:
-        clauses.append("orders.channel = %s")
-        params.append(channel)
-    append_admin_date_filters(
-        clauses,
-        params,
-        column="orders.created_at",
-        created_from=created_from,
-        created_to=created_to,
-        postgres=postgres,
-    )
-    return (f"WHERE {' AND '.join(clauses)}" if clauses else "", tuple(params))
-
-
-def _transaction_filters(
-    *,
-    postgres: bool = False,
-    user_id: str | None,
-    transaction_type: TransactionType | None,
-    username: str | None = None,
-    created_from: str | None = None,
-    created_to: str | None = None,
-) -> tuple[str, tuple[str, ...]]:
-    clauses: list[str] = []
-    params: list[str] = []
-    if user_id is not None:
-        clauses.append("tx.user_id = %s")
-        params.append(user_id)
-    if transaction_type is not None:
-        clauses.append("tx.type = %s")
-        params.append(transaction_type)
-    if username:
-        clauses.append("users.username LIKE %s")
-        params.append(f"%{username}%")
-    append_admin_date_filters(
-        clauses,
-        params,
-        column="tx.created_at",
-        created_from=created_from,
-        created_to=created_to,
-        postgres=postgres,
-    )
-    return (f"WHERE {' AND '.join(clauses)}" if clauses else "", tuple(params))
 
 
 @dataclass(frozen=True)
