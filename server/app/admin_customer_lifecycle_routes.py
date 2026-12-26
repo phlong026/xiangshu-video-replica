@@ -169,11 +169,13 @@ def read_customer_retention(actor: AdminReader, months: int = 6) -> dict[str, ob
                   SELECT cohort_month, count(*) AS size FROM cohorts
                   GROUP BY cohort_month ORDER BY cohort_month DESC LIMIT 12
                 ), activity AS (
+                  -- 同一客户可在多个来源活跃，按月去重后再关联唯一激活记录。
                   SELECT user_id, date_trunc('month', created_at) AS active_month
                   FROM customer_activity_facts
                   WHERE created_at >= date_trunc('month', now()) - make_interval(months => %s)
+                  GROUP BY 1, 2
                 )
-                SELECT s.cohort_month, s.size, a.active_month, count(DISTINCT c.id)
+                SELECT s.cohort_month, s.size, a.active_month, count(*)
                 FROM sizes s JOIN cohorts c USING (cohort_month)
                 LEFT JOIN activity a ON a.user_id=c.id AND a.active_month >= s.cohort_month
                 GROUP BY 1, 2, 3 ORDER BY 1 DESC, 3
