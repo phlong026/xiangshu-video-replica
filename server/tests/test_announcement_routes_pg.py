@@ -492,16 +492,69 @@ def test_support_ticket_priority_related_ref_and_handlers(client: TestClient) ->
     assert item["priority"] == "P1" and item["handler_username"] == "admin_u"
 
 
-def test_worker_observations_aggregate_runs(client: TestClient) -> None:
-    """M4：观测 SQL 在迁移库上可执行，空队列与隔离区计数形状正确。"""
+def test_worker_observations_aggregate_runs(client: TestClient, route_state: str) -> None:
+    from app.admin_worker_observation_routes import queue_attention_count
+
     headers = _admin_session(client)
     response = client.get("/api/control/worker-observations", headers=headers)
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body["queues"]) == {"video", "oral", "viralRefresh", "publish"}
+    assert body["queues"]["oral"] == []
+    assert body["attention"]["oralStaleMinutes"] is None
     assert body["attention"]["oralQuarantinedTasks"] == 0
     assert body["attention"]["stuckPreparations"] == 0
     assert body["attention"]["videoStaleThresholdMinutes"] == 30
+
+    with psycopg.connect(route_state, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO person_identities (id, owner_user_id, display_name, authorization_status, "
+            "source_quality_status, status, created_by) VALUES "
+            "('person', 'customer_u', '口播人物', 'AUTHORIZED', 'PASSED', 'ACTIVE', 'customer_u')"
+        )
+        conn.execute(
+            "INSERT INTO oral_avatars (id, identity_id, owner_user_id, title, status, "
+            "source_kind, source_asset_id) VALUES "
+            "('avatar', 'person', 'customer_u', '口播分身', 'READY', 'IMAGE', 'source')"
+        )
+        # 两个隔离条件分别命中、同时命中和均未命中。交集只计一次。
+        conn.execute(
+            """
+            INSERT INTO oral_tasks (
+                id, owner_user_id, identity_id, avatar_id, mode, title, estimated_cost_fen,
+                idempotency_key, status, submission_state, created_at
+            )
+            SELECT id, 'customer_u', 'person', 'avatar', 'TTS', id, 100, id, status, submission,
+                   (now() AT TIME ZONE 'UTC' - make_interval(mins => age))::text
+            FROM (VALUES
+                ('a', 'SUBMISSION_UNCERTAIN', 'SUBMITTED', 60),
+                ('b', 'SUBMISSION_UNCERTAIN', 'SUBMISSION_UNKNOWN', 45),
+                ('c', 'RUNNING', 'SUBMISSION_UNKNOWN', 20),
+                ('d', 'RUNNING', 'SUBMITTED', 30)
+            ) AS tasks(id, status, submission, age)
+            """
+        )
+        try:
+            assert queue_attention_count(conn) == 3
+            response = client.get("/api/control/worker-observations", headers=headers)
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["queues"]["oral"] == [
+                {"status": "RUNNING", "count": 2, "oldest_minutes": pytest.approx(30, abs=0.2)},
+                {
+                    "status": "SUBMISSION_UNCERTAIN",
+                    "count": 2,
+                    "oldest_minutes": pytest.approx(60, abs=0.2),
+                },
+            ]
+            assert (
+                body["attention"]["oralStaleMinutes"] == body["queues"]["oral"][0]["oldest_minutes"]
+            )
+            assert body["attention"]["oralQuarantinedTasks"] == 3
+        finally:
+            conn.execute("DELETE FROM oral_tasks WHERE avatar_id = 'avatar'")
+            conn.execute("DELETE FROM oral_avatars WHERE id = 'avatar'")
+            conn.execute("DELETE FROM person_identities WHERE id = 'person'")
 
 
 def test_support_ticket_lifecycle_and_publish_stats_guard(client: TestClient) -> None:
