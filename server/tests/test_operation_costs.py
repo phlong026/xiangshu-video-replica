@@ -11,6 +11,7 @@ import pytest
 from pg_test_kit import require_pg_or_explicit_skip
 
 from app.db_portable import BusinessConnection
+from app.generation import GenerationTaskInput
 from app.operation_costs import (
     begin_operation_cost,
     complete_operation_cost,
@@ -282,22 +283,24 @@ def _seed_generation_task(conn: psycopg.Connection) -> None:
         "request_snapshot_json) "
         "VALUES ('b1', 'p1', 'u1', 'idem-b1', 'hash-b1', '{}')"
     )
-    conn.execute(
-        "INSERT INTO generation_tasks (id, batch_id, provider, model, billed_seconds) "
-        "VALUES ('t1', 'b1', 'metaso', 'MiniMax-H3', 15)"
+
+
+def _seed_frozen_task(conn: BusinessConnection, task_id: str, resolution: str, seconds: int):
+    rates = snapshot_generation_rates(conn, resolution=resolution, billed_seconds=seconds)
+    GenerationTaskInput("I2V", "metaso", "MiniMax-H3", None, "{}").insert(
+        conn,
+        batch_id="b1",
+        task_id=task_id,
+        rates=rates,
     )
+    return rates
 
 
 def test_generation_cost_uses_submission_rate_and_real_output_seconds(cost_dsn: str) -> None:
     with psycopg.connect(cost_dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as raw:
         _seed_generation_task(raw)
         conn = BusinessConnection.postgres(raw)
-        snapshot = snapshot_generation_rates(
-            conn,
-            task_id="t1",
-            resolution="768P",
-            billed_seconds=15,
-        )
+        snapshot = _seed_frozen_task(conn, "t1", "768P", 15)
         assert snapshot.cost_unit_price_fen == 9
         assert snapshot.external_unit_price_fen == 12
 
@@ -338,12 +341,8 @@ def test_generation_cost_uses_submission_rate_and_real_output_seconds(cost_dsn: 
 
 def test_missing_provider_usage_is_recorded_as_unknown(cost_dsn: str) -> None:
     with psycopg.connect(cost_dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as raw:
-        raw.execute(
-            "INSERT INTO generation_tasks (id, batch_id, provider, model, billed_seconds) "
-            "VALUES ('t2', 'b1', 'metaso', 'MiniMax-H3', 4)"
-        )
         conn = BusinessConnection.postgres(raw)
-        snapshot_generation_rates(conn, task_id="t2", resolution="2K", billed_seconds=4)
+        _seed_frozen_task(conn, "t2", "2K", 4)
         record_video_generation_cost(conn, task_id="t2", output_seconds=None)
 
         task = raw.execute(
@@ -357,12 +356,8 @@ def test_missing_provider_usage_is_recorded_as_unknown(cost_dsn: str) -> None:
 
 def test_provider_not_called_closes_snapshots_as_known_zero(cost_dsn: str) -> None:
     with psycopg.connect(cost_dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as raw:
-        raw.execute(
-            "INSERT INTO generation_tasks (id, batch_id, provider, model, billed_seconds) "
-            "VALUES ('t_not_called', 'b1', 'metaso', 'MiniMax-H3', 4)"
-        )
         conn = BusinessConnection.postgres(raw)
-        snapshot_generation_rates(conn, task_id="t_not_called", resolution="768P", billed_seconds=4)
+        _seed_frozen_task(conn, "t_not_called", "768P", 4)
 
         record_video_generation_not_called(conn, task_id="t_not_called")
         record_video_generation_not_called(conn, task_id="t_not_called")

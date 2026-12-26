@@ -36,7 +36,6 @@ def _rate(conn: BusinessConnection, subject: str) -> tuple[str, Decimal | None]:
 def snapshot_generation_rates(
     conn: BusinessConnection,
     *,
-    task_id: str,
     resolution: str,
     billed_seconds: int,
 ) -> GenerationRateSnapshot:
@@ -48,32 +47,17 @@ def snapshot_generation_rates(
     cost_subject = f"video_generation_{suffix}" + ("_long" if billed_seconds > 15 else "")
     if not getattr(conn, "is_postgres", False):
         return GenerationRateSnapshot(cost_subject, None, None, billed_seconds)
-    from app.billing_catalog import generation_service_for, retail_snapshot
+    from app.billing_catalog import COST_SUBJECTS, generation_service_for, read_retail_price
 
-    quote = retail_snapshot(conn, generation_service_for(resolution, billed_seconds), 1)
-    _, cost_price = _rate(conn, cost_subject)
+    price = read_retail_price(conn, generation_service_for(resolution, billed_seconds))
+    quote = price.snapshot(1)
+    cost_price = (
+        price.tariff.unit_cost_fen
+        if price.tariff and COST_SUBJECTS.get(cost_subject) == price.service
+        else None
+    )
     ratio = quote["points_per_yuan"]
     external_price = int(Decimal(str(quote["credits"])) * 100 / Decimal(str(ratio))) if ratio else 0
-    updated = conn.execute(
-        """
-        UPDATE generation_tasks
-        SET cost_rate_subject_snapshot = %s,
-            cost_unit_price_fen_snapshot = %s,
-            external_unit_price_fen_snapshot = %s,
-            billed_seconds = %s,
-            cost_status = 'PENDING'
-        WHERE id = %s
-        """,
-        (
-            cost_subject,
-            int(cost_price) if cost_price is not None else None,
-            external_price,
-            billed_seconds,
-            task_id,
-        ),
-    )
-    if updated.rowcount != 1:
-        raise RuntimeError("generation task disappeared before rate snapshot")
     return GenerationRateSnapshot(cost_subject, cost_price, external_price, billed_seconds)
 
 

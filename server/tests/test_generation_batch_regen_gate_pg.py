@@ -311,6 +311,21 @@ def test_paid_regeneration_persists_once_and_settles(
             ).fetchall()
             == [("RESERVE", -8, 8)] * quantity
         )
+        frozen = raw.execute(
+            """
+            SELECT t.prompt_snapshot_json = source.prompt_snapshot_json, t.billed_seconds,
+                   t.cost_rate_subject_snapshot, t.cost_unit_price_fen_snapshot,
+                   t.external_unit_price_fen_snapshot, t.cost_status,
+                   t.retry_requested_by_user_id, t.retry_requested_at IS NOT NULL
+            FROM generation_tasks t JOIN generation_tasks source ON t.retry_of_task_id = source.id
+            WHERE t.batch_id = %s AND source.superseded_by_task_id = t.id
+            """,
+            (result.id,),
+        ).fetchall()
+        assert (
+            frozen
+            == [(True, 8, "video_generation_768p", 3, 0, "PENDING", actor.id, True)] * quantity
+        )
         audit = raw.execute(
             "SELECT actor_user_id,action,entity_type,entity_id,metadata_json FROM audit_logs"
         ).fetchone()
@@ -435,6 +450,41 @@ def test_paid_regeneration_insufficient_credit_rolls_back(paid_dsn: str, kind: K
         assert raw.execute("SELECT count(*) FROM billing_operations").fetchone() == (0,)
         assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone() == (0,)
         assert raw.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("kind", ["task", "batch"])
+def test_paid_regeneration_rechecks_eligibility_when_replacing(paid_dsn: str, kind: Kind) -> None:
+    with psycopg.connect(paid_dsn) as raw:
+        seed_paid_source(raw, "source")
+        request = paid_request(BusinessConnection.postgres(raw), kind, "source", OWNER)
+
+    def race(sql: str) -> None:
+        if "INSERT INTO generation_batches" in sql:
+            # 模拟另一个事务在准入后、替换前将末条任务转入待对账。
+            with psycopg.connect(paid_dsn, connect_timeout=5) as other:
+                other.execute("SET LOCAL lock_timeout = '3s'")
+                other.execute(
+                    "UPDATE generation_tasks SET status='SUBMISSION_UNCERTAIN' WHERE id=%s",
+                    ("source-2" if kind == "batch" else "source-1",),
+                )
+
+    with pytest.raises(HTTPException) as error, psycopg.connect(paid_dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.set_trace_callback(race)
+        submit_paid(conn, kind, "source", OWNER, request)
+    assert error.value.status_code == 409
+    assert error.value.detail["code"] == "MUST_RECONCILE_SUBMISSION"
+    with psycopg.connect(paid_dsn) as raw:
+        assert raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone() == (
+            100,
+            0,
+        )
+        assert raw.execute(
+            "SELECT count(*), count(superseded_by_task_id), "
+            "count(*) FILTER (WHERE status='SUBMISSION_UNCERTAIN') FROM generation_tasks"
+        ).fetchone() == (2, 0, 1)
+        for table in ("billing_operations", "wallet_transactions", "audit_logs"):
+            assert raw.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)  # noqa: S608
 
 
 WORKER_FAILURES = {

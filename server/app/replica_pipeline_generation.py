@@ -57,76 +57,56 @@ def _batch_ids(row: BusinessRow) -> list[str]:
         ids.extend(str(value) for value in history if value)
     if row["batch_id"]:
         ids.append(str(row["batch_id"]))
-    return ids
+    return list(dict.fromkeys(ids))
 
 
-def _open_tasks(conn: BusinessConnection, row: BusinessRow) -> int:
-    """未收口语义：存在非终态任务或存在提交未知任务（方案 §3.2.2）."""
-    batch_ids = _batch_ids(row)
-    if not batch_ids:
-        return 0
-    row_count = conn.execute(
-        f"SELECT count(*) AS n {_OWNED_TASKS_SQL} AND t.batch_id = ANY(%s) AND t.status <> ALL(%s)",
-        (row["project_id"], row["owner_user_id"], batch_ids, list(_TERMINAL_TASK_STATUSES)),
-    ).fetchone()
-    if row_count is None:
-        return 0
-    return int(row_count["n"])
+_TASK_STATE_SQL = f"""
+    b.status AS batch_status, t.batch_id, t.status,
+    {_DELIVERABLE_SQL} AS deliverable, {rp.GENERATION_UNCERTAIN_SQL} AS uncertain
+"""
 
 
-def _has_uncertain(conn: BusinessConnection, row: BusinessRow) -> bool:
-    """提交未知/待核对：止付逻辑依赖的不确定信号（评审 A-r1#10）."""
-    batch_ids = _batch_ids(row)
-    if not batch_ids:
-        return False
-    found = conn.execute(
-        f"SELECT 1 {_OWNED_TASKS_SQL} AND t.batch_id = ANY(%s) "
-        f"AND {rp.GENERATION_UNCERTAIN_SQL} LIMIT 1",
-        (row["project_id"], row["owner_user_id"], batch_ids),
-    ).fetchone()
-    return found is not None
+@dataclass(frozen=True)
+class _GenerationState:
+    batch_status: str | None
+    deliverable: int
+    uncertain: bool
+    pending: bool
+
+    @classmethod
+    def from_tasks(cls, row: BusinessRow, tasks: list[BusinessRow]) -> _GenerationState:
+        # 当前批次必须有自己的任务。历史只补交付名额、参与止付，不能替代当前收据。
+        return cls(
+            next(
+                (task["batch_status"] for task in tasks if task["batch_id"] == row["batch_id"]),
+                None,
+            ),
+            sum(bool(task["deliverable"]) for task in tasks),
+            any(task["uncertain"] for task in tasks),
+            any(task["status"] not in _TERMINAL_TASK_STATUSES for task in tasks),
+        )
+
+
+def _generation_state(
+    conn: BusinessConnection, row: BusinessRow, *, lock: bool = False
+) -> _GenerationState:
+    # 一次读取同时判断待核对、在途和交付，避免轮询中跨语句混用不同的任务快照。
+    suffix = "ORDER BY t.id FOR UPDATE OF t" if lock else ""
+    tasks = conn.execute(
+        f"SELECT {_TASK_STATE_SQL} {_OWNED_TASKS_SQL} AND t.batch_id = ANY(%s) {suffix}",
+        (row["project_id"], row["owner_user_id"], _batch_ids(row)),
+    ).fetchall()
+    return _GenerationState.from_tasks(row, tasks)
 
 
 def deliverable_count(conn: BusinessConnection, row: BusinessRow) -> int:
-    """有效交付名额数（评审 A-r1#6）：关联批次中满足可交付谓词、且未被替代.
-
-    ``superseded_by_task_id`` 语义（评审 A-r2#4 修正方向）：**原任务**的该列
-    指向替代者——即 ``IS NULL`` 者从未被替代，才是有效末端；被替代的源任务
-    即使曾成功也退出有效集合。quantity=1 时每链至多一个末端，天然满足
-    「每条替代链最多贡献一个有效结果」。
-    """
-    batch_ids = _batch_ids(row)
-    if not batch_ids:
-        return 0
-    counted = conn.execute(
-        f"""
-        SELECT count(*) AS n {_OWNED_TASKS_SQL}
-            AND t.batch_id = ANY(%s)
-            AND {_DELIVERABLE_SQL}
-        """,
-        (row["project_id"], row["owner_user_id"], batch_ids),
-    ).fetchone()
-    if counted is None:
-        return 0
-    return int(counted["n"])
+    return _generation_state(conn, row).deliverable
 
 
 def _expected_quantity(row: BusinessRow) -> int:
     snapshot = row["quote_snapshot"] if isinstance(row["quote_snapshot"], dict) else {}
     quantity = snapshot.get("quantity")
     return int(quantity) if isinstance(quantity, int) and quantity > 0 else 1
-
-
-def _batch_status(conn: BusinessConnection, pipeline: BusinessRow) -> str | None:
-    if not pipeline["batch_id"]:
-        return None
-    row = conn.execute(
-        f"SELECT b.status {_OWNED_TASKS_SQL} AND b.id = %s LIMIT 1",
-        (pipeline["project_id"], pipeline["owner_user_id"], pipeline["batch_id"]),
-    ).fetchone()
-    if row is None:
-        return None
-    return str(row["status"])
 
 
 def _review_age_seconds(value: object) -> float | None:
@@ -144,8 +124,8 @@ def observe_generation(
     conn: BusinessConnection, lease: rp.ReplicaPipelineLease, row: BusinessRow
 ) -> StageResult:
     """生成中和待核对共用收口条件，不能把缺少收据视为已结清。"""
-    status = _batch_status(conn, row)
-    if status is None:
+    state = _generation_state(conn, row) if row["batch_id"] else None
+    if state is None or state.batch_status is None:
         detail = _stage_detail(row)
         if detail.get("generationReviewCode") == "GENERATION_BATCH_MISSING":
             age = _review_age_seconds(detail.get("generationReviewSince"))
@@ -165,7 +145,7 @@ def observe_generation(
                 detail.pop("generationReviewSince")
                 _save(conn, lease.id, detail)
         return StageResult(kind="review", failure_code="GENERATION_BATCH_MISSING")
-    if _has_uncertain(conn, row):
+    if state.uncertain:
         return StageResult(kind="review", failure_code="SUBMISSION_UNCERTAIN")
     detail = _stage_detail(row)
     if detail.get("uncertain") is True:
@@ -173,16 +153,16 @@ def observe_generation(
         detail.pop("generationReviewCode", None)
         detail.pop("generationReviewSince", None)
         _save(conn, lease.id, detail)
-    if _open_tasks(conn, row) > 0:
+    if state.pending:
         return WAITING
-    deliverable = deliverable_count(conn, row)
+    deliverable = state.deliverable
     expected = _expected_quantity(row)
     # 合并而非覆盖（评审 A-r2#5）：batchHistory/regenNo 是重生成受理的
     # 不可丢状态——整体赋值会把历史批次与轮次清空，导致下一轮重生成回放旧批次。
     generation_detail = detail.get("generation")
     if not isinstance(generation_detail, dict):
         generation_detail = {}
-    generation_detail["batchStatus"] = status
+    generation_detail["batchStatus"] = state.batch_status
     generation_detail["deliverable"] = deliverable
     generation_detail["expected"] = expected
     detail["generation"] = generation_detail
@@ -247,10 +227,9 @@ def settled_reviews(
     grouped: dict[tuple[str, str, str], list[BusinessRow]] = defaultdict(list)
     for task in conn.execute(
         f"""
-        SELECT b.project_id, b.created_by_user_id, t.batch_id, t.status, t.archive_status,
+        SELECT b.project_id, b.created_by_user_id, {_TASK_STATE_SQL}, t.archive_status,
             t.quality_status, t.quality_issue_codes, t.provider_task_id, t.provider_result_url,
-            t.submitted_at, t.superseded_by_task_id, {_DELIVERABLE_SQL} AS deliverable,
-            {rp.GENERATION_UNCERTAIN_SQL} AS uncertain
+            t.submitted_at, t.superseded_by_task_id
         FROM generation_tasks t JOIN generation_batches b ON b.id = t.batch_id
         WHERE b.created_by_user_id = %s AND t.batch_id = ANY(%s)
         """,
@@ -265,50 +244,37 @@ def settled_reviews(
         key = str(row["id"])
         owner, project = row["owner_user_id"], row["project_id"]
         tasks = [task for batch in batch_ids[key] for task in grouped[(owner, project, batch)]]
-        deliverable = sum(bool(task["deliverable"]) for task in tasks)
+        state = _GenerationState.from_tasks(row, tasks)
         quantity = _expected_quantity(row)
-        closed = all(
-            task["status"] in _TERMINAL_TASK_STATUSES and not task["uncertain"] for task in tasks
-        )
         can_regenerate = (
-            closed
-            and deliverable < quantity
+            not state.pending
+            and not state.uncertain
+            and state.deliverable < quantity
             and _can_regenerate(grouped[(owner, project, row["batch_id"])])
         )
-        results[key] = SettledReview(quantity, deliverable, can_regenerate)
+        results[key] = SettledReview(quantity, state.deliverable, can_regenerate)
     return results
 
 
 def _require_unfulfilled(conn: BusinessConnection, row: BusinessRow) -> int:
     """锁住相关成片再判定，避免归档在旧页面发出重做请求期间恢复。"""
-    tasks = conn.execute(
-        f"""SELECT t.batch_id, t.status, {rp.GENERATION_UNCERTAIN_SQL} AS uncertain,
-            {_DELIVERABLE_SQL} AS deliverable {_OWNED_TASKS_SQL}
-            AND t.batch_id = ANY(%s) ORDER BY t.id FOR UPDATE OF t""",
-        (row["project_id"], row["owner_user_id"], _batch_ids(row)),
-    ).fetchall()
-    if not any(task["batch_id"] == row["batch_id"] for task in tasks):
+    state = _generation_state(conn, row, lock=True)
+    if state.batch_status is None:
         raise rp.ReplicaPipelineError(409, "REPLICA_PIPELINE_REGEN_INPUT", "原批次不可用。")
-    if any(task["status"] not in _TERMINAL_TASK_STATUSES or task["uncertain"] for task in tasks):
+    if state.pending or state.uncertain:
         raise rp.ReplicaPipelineError(409, "REPLICA_PIPELINE_NOT_SETTLED", "仍有未收口任务。")
-    deliverable = sum(bool(task["deliverable"]) for task in tasks)
-    if deliverable >= _expected_quantity(row):
+    if state.deliverable >= _expected_quantity(row):
         raise rp.ReplicaPipelineError(
             409, "REPLICA_PIPELINE_ALREADY_RECOVERED", "成片已恢复，正在同步，请刷新原任务。"
         )
-    return deliverable
+    return state.deliverable
 
 
 def accept_partial(
     conn: BusinessConnection, *, pipeline_id: str, owner_user_id: str
 ) -> dict[str, object]:
     """接受部分成果 → DELIVERED_PARTIAL（仅 SETTLED 可达；要求有效且可交付集合非空）."""
-    _lock_pipeline(conn, pipeline_id, owner_user_id)
-    row = conn.execute(
-        "SELECT * FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
-    ).fetchone()
-    if row is None:
-        raise rp.ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    row = rp.lock_owned_pipeline(conn, pipeline_id, owner_user_id)
     if str(row["status"]) != rp.STATUS_NEEDS_REVIEW_SETTLED:
         raise rp.ReplicaPipelineError(
             409, "REPLICA_PIPELINE_NOT_SETTLED", "任务尚不可接受部分成果。"
@@ -349,12 +315,7 @@ def regenerate_pipeline(
         regenerate_generation_batch,
     )
 
-    _lock_pipeline(conn, pipeline_id, owner_user_id)
-    row = conn.execute(
-        "SELECT * FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
-    ).fetchone()
-    if row is None:
-        raise rp.ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    row = rp.lock_owned_pipeline(conn, pipeline_id, owner_user_id)
     if str(row["status"]) != rp.STATUS_NEEDS_REVIEW_SETTLED:
         raise rp.ReplicaPipelineError(
             409, "REPLICA_PIPELINE_NOT_SETTLED", "仅已收口的待核对任务可重生成。"
@@ -379,17 +340,17 @@ def regenerate_pipeline(
     generation_detail["regenNo"] = regen_no
     generation_detail["batchHistory"] = history_ids
     detail["generation"] = generation_detail
-    _save(conn, pipeline_id, detail)
     # 迁回 GENERATING 取得在途资格（唯一索引裁决；冲突即整体回滚）。
     moved = conn.execute(
         """
-        UPDATE replica_pipeline_tasks SET status = %s, stage = %s, confirmed_at = now(),
-            updated_at = now(), next_poll_at = now()
+        UPDATE replica_pipeline_tasks SET status = %s, stage = %s, stage_detail = %s,
+            confirmed_at = now(), updated_at = now(), next_poll_at = now()
         WHERE id = %s AND status = %s
         """,
         (
             rp.STATUS_GENERATING,
             rp.STAGE_GENERATE,
+            json.dumps(detail, ensure_ascii=False),
             pipeline_id,
             rp.STATUS_NEEDS_REVIEW_SETTLED,
         ),
@@ -435,15 +396,3 @@ def _advance(
         lease,
         decision=rp.AdvanceDecision(kind="completed", next_status=status, next_stage=stage),
     )
-
-
-def _lock_pipeline(conn: BusinessConnection, pipeline_id: str, owner_user_id: str) -> None:
-    """锁序：非锁定读→锁 projects→锁 pipeline（方案 §6/r8#2）."""
-    pre = conn.execute(
-        "SELECT project_id FROM replica_pipeline_tasks WHERE id = %s AND owner_user_id = %s",
-        (pipeline_id, owner_user_id),
-    ).fetchone()
-    if pre is None:
-        raise rp.ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
-    conn.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (str(pre["project_id"]),))
-    conn.execute("SELECT id FROM replica_pipeline_tasks WHERE id = %s FOR UPDATE", (pipeline_id,))

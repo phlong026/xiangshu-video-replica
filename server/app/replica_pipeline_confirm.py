@@ -141,11 +141,12 @@ def expire_confirmation_if_due(conn: BusinessConnection, row: BusinessRow) -> bo
     awaiting_since = row["awaiting_since"]
     if awaiting_since is None or not rp.pipeline_enabled(conn):
         return False
-    elapsed = conn.execute(
-        "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
-        (awaiting_since,),
+    # 项目锁可能等到窗口结束，按拿锁后的语句时间判定，和过期扫描同一边界。
+    due = conn.execute(
+        "SELECT %s::timestamptz <= statement_timestamp() - (%s * interval '1 second') AS expired",
+        (awaiting_since, rp.CONFIRM_WINDOW_SECONDS),
     ).fetchone()
-    if elapsed is None or float(elapsed["seconds"]) <= rp.CONFIRM_WINDOW_SECONDS:
+    if due is None or not due["expired"]:
         return False
     conn.execute(
         "UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(), "
@@ -225,28 +226,10 @@ def confirm_pipeline(
 ) -> dict[str, object]:
     """确认并建批次（单一事务；调用方负责 BEGIN/COMMIT 与失败回滚）.
 
-    锁序（评审 r8#2）：非锁定读 → 锁 projects → 锁 pipeline → 持锁重验。
+    锁序（评审 r8#2）：按归属锁 projects → 锁 pipeline → 持锁重验。
     """
-    # 1) 非锁定读拿 project（锁序要求先锁项目行）。
-    pre = conn.execute(
-        "SELECT id, project_id, owner_user_id, platform, video_id, status, quote_snapshot, "
-        "stage_detail FROM replica_pipeline_tasks WHERE id = %s",
-        (pipeline_id,),
-    ).fetchone()
-    if pre is None:
-        raise _confirm_error("REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。", 404)
-    if str(pre["owner_user_id"]) != owner_user_id:
-        raise _confirm_error("REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。", 404)
-    project_id = str(pre["project_id"])
-    # 2) 锁项目行（全局锁序第一位）。
-    conn.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (project_id,))
-    # 3) 锁编排行并持锁重验。
-    locked = conn.execute(
-        "SELECT * FROM replica_pipeline_tasks WHERE id = %s FOR UPDATE", (pipeline_id,)
-    ).fetchone()
-    if locked is None:
-        raise _confirm_error("REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。", 404)
-    row = cast(BusinessRow, locked)
+    row = rp.lock_owned_pipeline(conn, pipeline_id, owner_user_id)
+    project_id = str(row["project_id"])
     if str(row["status"]) != rp.STATUS_AWAIT_CONFIRM:
         raise _confirm_error("REPLICA_PIPELINE_NOT_AWAITING", "该任务当前不在待确认状态。")
     detail = _stage_detail(row)
@@ -259,7 +242,7 @@ def confirm_pipeline(
     snapshot = row["quote_snapshot"]
     if not isinstance(snapshot, dict):
         raise _confirm_error("REPLICA_PIPELINE_QUOTE_MISSING", "报价快照缺失，请重新发起。")
-    # 4) 三方一致性：快照指纹 / 用户所见指纹 / 当前输入指纹。
+    # 三方一致性：快照指纹 / 用户所见指纹 / 当前输入指纹。
     frozen_fingerprint = str(snapshot.get("fingerprint") or "")
     if not frozen_fingerprint or expected_fingerprint != frozen_fingerprint:
         raise _confirm_error(
@@ -276,7 +259,7 @@ def confirm_pipeline(
             "REPLICA_PIPELINE_QUOTE_STALE", "授权金额与冻结报价不一致，请刷新后重试。", 422
         )
     duration_seconds = int(snapshot.get("durationSeconds") or 0)
-    # 5) 时长档位能力：冻结时 generation_price_quote 已按 tariff 校验（长档
+    # 时长档位能力：冻结时 generation_price_quote 已按 tariff 校验（长档
     #    未启用即 422 无报价），confirm 不重复查询同一档位目录——批次创建
     #    内部也会再走一次报价校验，不存在绕过路径。
     prompt_version_id = str(detail.get("promptVersionId") or "")
@@ -457,20 +440,14 @@ def cancel_pipeline(
     已结算/未收口的费用按既有结算规则处理；分镜/文案/提示词全部保留，
     可随时转手动链路接管（方案 §4.3/§5.3）。
     """
-    pre = conn.execute(
-        "SELECT project_id FROM replica_pipeline_tasks WHERE id = %s AND owner_user_id = %s",
-        (pipeline_id, owner_user_id),
-    ).fetchone()
-    if pre is None:
-        raise _confirm_error("REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。", 404)
-    conn.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (str(pre["project_id"]),))
+    project_id = rp.lock_pipeline_project(conn, pipeline_id, owner_user_id)
     moved = conn.execute(
         """
         UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(),
             updated_at = now(), next_poll_at = now(),
             stage_detail = COALESCE(stage_detail, '{}'::jsonb)
                 || jsonb_build_object('revokedReason', 'user_cancelled')
-        WHERE id = %s AND owner_user_id = %s AND (
+        WHERE id = %s AND owner_user_id = %s AND project_id = %s AND (
             status = %s OR (
                 status = %s AND jsonb_typeof(stage_detail #> '{firstFrame,review}') = 'object'
             ) OR (
@@ -482,6 +459,7 @@ def cancel_pipeline(
             rp.STATUS_CANCELLED,
             pipeline_id,
             owner_user_id,
+            project_id,
             rp.STATUS_AWAIT_CONFIRM,
             rp.STATUS_FIRST_FRAMING,
             rp.STATUS_ANALYZING,
@@ -512,7 +490,7 @@ def expire_pipelines(conn: BusinessConnection, *, limit: int = 50) -> int:
             SELECT id FROM replica_pipeline_tasks
             WHERE status = %s
                 AND COALESCE(awaiting_since, updated_at)
-                    <= now() - (%s || ' seconds')::interval
+                    <= statement_timestamp() - (%s * interval '1 second')
             ORDER BY COALESCE(awaiting_since, updated_at) LIMIT %s
             FOR UPDATE SKIP LOCKED
         ) AND status = %s
@@ -521,7 +499,7 @@ def expire_pipelines(conn: BusinessConnection, *, limit: int = 50) -> int:
         (
             rp.STATUS_EXPIRED,
             rp.STATUS_AWAIT_CONFIRM,
-            str(rp.CONFIRM_WINDOW_SECONDS),
+            rp.CONFIRM_WINDOW_SECONDS,
             limit,
             rp.STATUS_AWAIT_CONFIRM,
         ),

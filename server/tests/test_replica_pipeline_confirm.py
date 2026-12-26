@@ -448,6 +448,31 @@ def test_cancel_only_from_await_confirm(biz: BusinessConnection) -> None:
         confirm.cancel_pipeline(biz, pipeline_id=pipeline_id, owner_user_id="u-cnl")
 
 
+def test_confirmation_uses_time_after_project_lock(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_AWAIT_CONFIRM, slot="deadline")
+    # 事务开始时恰好跨到第 72 小时，执行确认语句时期限已过。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET awaiting_since=now()-interval '72 hours' WHERE id=%s",
+        (pipeline_id,),
+    )
+    with pytest.raises(rp.ReplicaPipelineError) as error:
+        confirm.confirm_pipeline(
+            biz,
+            pipeline_id=pipeline_id,
+            owner_user_id="u-deadline",
+            quote_token="qt-1",
+            max_credits=16,
+            expected_fingerprint=str(_SNAPSHOT["fingerprint"]),
+        )
+    assert error.value.status_code == 410
+    assert error.value.code == "REPLICA_PIPELINE_EXPIRED"
+    assert _stub_domains["calls"] == []
+    assert _row(biz, pipeline_id)["batch_id"] is None
+
+
 def test_expire_scan_hits_only_aged_awaiting(biz: BusinessConnection) -> None:
     _enable_pipeline(biz)
     aged = _seed_pipeline(biz, status=rp.STATUS_AWAIT_CONFIRM, slot="old")
@@ -940,6 +965,46 @@ def test_generation_history_only_counts_own_project_and_subaccount(biz: Business
             (f"task-{batch}", batch),
         )
     assert generation.deliverable_count(biz, _row(biz, pipeline_id)) == 1
+
+
+def test_generation_history_is_counted_once_and_uncertainty_blocks_delivery(
+    biz: BusinessConnection,
+) -> None:
+    history = ["previous", "previous", "batch-obs"]
+    pipeline_id = _seed_pipeline(
+        biz,
+        status=rp.STATUS_GENERATING,
+        slot="history",
+        detail={"generation": {"batchHistory": history, "regenNo": 2}},
+        snapshot={"quantity": 2},
+    )
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("SUCCEEDED", "DIRECT")])
+    biz.execute(
+        "INSERT INTO generation_batches (id,project_id,created_by_user_id,idempotency_key,"
+        "request_hash,request_snapshot_json,status) VALUES "
+        "('previous','p-history','u-history','old','h','{}','COMPLETED_WITH_FAILURES')"
+    )
+    biz.execute(
+        "INSERT INTO generation_tasks (id,batch_id,provider,model,status,error_code) VALUES "
+        "('pending','previous','fake_h3','stub','PENDING','SUBMISSION_UNCERTAIN')"
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="history")
+    assert lease is not None
+    result = generation.observe_generation(biz, lease, _row(biz, pipeline_id))
+    assert (result.kind, result.failure_code) == ("review", "SUBMISSION_UNCERTAIN")
+    biz.execute("UPDATE generation_tasks SET error_code = NULL WHERE id = 'pending'")
+    assert generation.observe_generation(biz, lease, _row(biz, pipeline_id)).kind == "waiting"
+    biz.execute("UPDATE generation_tasks SET status = 'FAILED' WHERE id = 'pending'")
+    assert generation.observe_generation(biz, lease, _row(biz, pipeline_id)).kind == "advanced"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW_SETTLED
+    assert row["stage_detail"]["generation"] == {
+        "regenNo": 2,
+        "batchHistory": history,
+        "deliverable": 1,
+        "expected": 2,
+        "batchStatus": "RUNNING",
+    }
 
 
 def test_accept_partial_requires_settled_and_deliverable(

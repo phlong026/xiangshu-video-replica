@@ -187,6 +187,34 @@ class ReplicaPipelineError(Exception):
         self.retryable = retryable
 
 
+def lock_pipeline_project(conn: BusinessConnection, pipeline_id: str, owner_user_id: str) -> str:
+    """用户操作先锁关联项目。只锁 p，编排行由下一条持锁复核或条件更新锁定。"""
+    project = conn.execute(
+        """
+        SELECT p.id FROM projects p JOIN replica_pipeline_tasks t ON t.project_id = p.id
+        WHERE t.id = %s AND t.owner_user_id = %s FOR UPDATE OF p
+        """,
+        (pipeline_id, owner_user_id),
+    ).fetchone()
+    if project is None:
+        raise ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    return str(project["id"])
+
+
+def lock_owned_pipeline(
+    conn: BusinessConnection, pipeline_id: str, owner_user_id: str
+) -> BusinessRow:
+    project_id = lock_pipeline_project(conn, pipeline_id, owner_user_id)
+    row: BusinessRow | None = conn.execute(
+        "SELECT * FROM replica_pipeline_tasks WHERE id = %s AND project_id = %s "
+        "AND owner_user_id = %s FOR UPDATE",
+        (pipeline_id, project_id, owner_user_id),
+    ).fetchone()
+    if row is None:
+        raise ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    return row
+
+
 @dataclass(frozen=True)
 class ReplicaPipelineLease:
     """编排任务租约：attempt 校验拒绝失租 worker 的迟到提交（r1#8）."""
