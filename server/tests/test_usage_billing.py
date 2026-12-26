@@ -737,7 +737,7 @@ def test_shared_collection_reports_count_cost_once_and_freeze_per_request_price(
     client, route_state
 ):
     from app.billing_meter import collection_billing_context, meter_call
-    from app.billing_reports import operation_rows
+    from app.billing_reports import source_action_rows
     from app.viral_collection_billing import collection_batch_rows, create_collection_batch
 
     users = [account(client, "collection_one")[1], account(client, "collection_two")[1]]
@@ -797,6 +797,19 @@ def test_shared_collection_reports_count_cost_once_and_freeze_per_request_price(
         assert len(customer_rows) == 2
         assert all(
             row["profit_fen"] is None and row["shared_cost_unallocated"] for row in customer_rows
+        )
+        # 供应商来自平台父操作。三种报表都应保留子操作，并只归集本人的收费。
+        scoped = {**filters, "username": " collection_one "}
+        actions = source_action_rows(conn, **scoped)
+        assert {row["source_id"] for row in actions} == {row["source_id"] for row in customer_rows}
+        assert sum(row["operation_count"] for row in actions) == 2
+        assert statistics(conn, **scoped)["totals"]["charged_credits"] == 2
+        assert source_action_rows(conn, **scoped, platform=True) == []
+        assert operation_rows(conn, **scoped, operation_id=customer_rows[0]["id"]) == [
+            {**customer_rows[0], "total_count": 1}
+        ]
+        assert (
+            statistics(conn, **{**scoped, "provider": "absent"})["totals"]["operation_count"] == 0
         )
         batch_report = next(
             row
