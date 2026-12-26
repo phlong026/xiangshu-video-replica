@@ -1631,12 +1631,32 @@ def test_list_adjustments_returns_audit_trail(client: TestClient) -> None:
         key="adj-list-2",
     )
     assert first.status_code == 201 and second.status_code == 201
+    other = _create_adjustment(client, admin, user_id=INTERNAL_USER_ID, key="adj-list-other")
+    assert other.status_code == 201
 
     listing = client.get(_adjustment_path(CUSTOMER_USER_ID), headers=admin)
     assert listing.status_code == 200, listing.text
     payload = listing.json()
     items = payload["items"]
-    assert len(items) == 2
+    assert [item["source_document_ref"] for item in items] == ["T-A", "COMP-B"]
+    assert set(items[0]) == {
+        "adjustment_id",
+        "order_id",
+        "admin_user_id",
+        "admin_username",
+        "target_user_id",
+        "source_document_type",
+        "source_document_ref",
+        "reason",
+        "request_id",
+        "created_at",
+        "amount_fen",
+        "credits",
+        "pricing_scope",
+        "status",
+        "balance_after",
+        "balance_before",
+    }
     by_ref = {item["source_document_ref"]: item for item in items}
     assert set(by_ref) == {"T-A", "COMP-B"}
     assert by_ref["T-A"]["credits"] == 1
@@ -1661,6 +1681,10 @@ def test_list_adjustments_returns_audit_trail(client: TestClient) -> None:
     assert paged.status_code == 200, paged.text
     assert len(paged.json()["items"]) == 1
     assert paged.json()["items"][0]["source_document_ref"] == "COMP-B"
+    assert paged.json()["total"] == 2
+    beyond = client.get(_adjustment_path(CUSTOMER_USER_ID), params={"offset": 2}, headers=admin)
+    assert beyond.json()["items"] == []
+    assert beyond.json()["total"] == 2
 
     newest_first = client.get(
         _adjustment_path(CUSTOMER_USER_ID),
@@ -1697,6 +1721,12 @@ def test_list_all_adjustments_includes_users_filters_and_balances(client: TestCl
     assert item["admin_username"] == "admin_u"
     assert item["target_username"] == "customer_u"
     assert item["balance_after"] == item["balance_before"] + 5
+    single = client.get(_adjustment_path(CUSTOMER_USER_ID), headers=admin).json()["items"][0]
+    assert item == {
+        **single,
+        "target_username": "customer_u",
+        "target_display_name": "Customer User",
+    }
 
     with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
         with pytest.raises(psycopg.Error, match="immutable"):
@@ -3019,6 +3049,10 @@ def test_reversal_is_visible_in_the_audit_listings(client: TestClient) -> None:
 
     global_list = client.get("/api/control/adjustments", headers=admin)
     assert global_list.status_code == 200, global_list.text
+    assert [item["adjustment_id"] for item in global_list.json()["items"]] == [
+        forward.json()["adjustment_id"],
+        created.json()["adjustment_id"],
+    ]
     global_items = {item["adjustment_id"]: item for item in global_list.json()["items"]}
     assert global_list.json()["total"] == 2
     global_reversal = global_items[created.json()["adjustment_id"]]
@@ -3036,6 +3070,12 @@ def test_reversal_is_visible_in_the_audit_listings(client: TestClient) -> None:
     )
     assert filtered.status_code == 200, filtered.text
     assert filtered.json()["total"] == 1
+    exported = client.get(
+        "/api/control/adjustments.csv?source_document_type=REFUND_APPROVAL", headers=admin
+    )
+    assert exported.status_code == 200
+    # 负数仍须按导出防公式注入规则转义。
+    assert exported.text.splitlines()[1].endswith(",0,'-6")
 
 
 def test_reversal_beyond_available_balance_is_rejected_with_a_business_code(
@@ -3321,8 +3361,13 @@ def test_reconcile_invariants_stay_green_after_a_refund(client: TestClient) -> N
     assert wallet_total == ledger_total
 
 
-def test_adjustments_csv_exports_rows_with_same_filters(client: TestClient) -> None:
+def test_adjustments_csv_exports_rows_with_same_filters(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """资金中心·人工调整导出：与 /adjustments 同筛选口径，走 control.export 审计。"""
+    from app import admin_customer_routes
+
+    monkeypatch.setattr(admin_customer_routes, "control_export_account_limit", lambda: 2)
     headers = _admin_session(client)
     created = _create_adjustment(
         client,
@@ -3340,12 +3385,50 @@ def test_adjustments_csv_exports_rows_with_same_filters(client: TestClient) -> N
     assert "customer_u" in exported.text
     assert "资金中心导出：月度对账用" in exported.text
     # 表头与列表字段同口径。
-    assert exported.text.splitlines()[0].startswith("created_at,")
+    assert exported.text.splitlines()[0] == (
+        "created_at,actor_username,target_username,source_document_type,"
+        "source_document_ref,reason,amount_fen,credits"
+    )
 
     # 筛选不匹配时只有表头，不泄漏其他客户行。
     empty = client.get("/api/control/adjustments.csv?target_username=nobody", headers=headers)
     assert empty.status_code == 200
     assert len(empty.text.splitlines()) == 1
+    denied = client.get("/api/control/adjustments.csv", headers=headers)
+    assert denied.status_code == 429
+    assert denied.json()["detail"]["code"] == "CONTROL_EXPORT_RATE_LIMITED"
+    audits = _fetch_all(
+        "SELECT metadata_json FROM audit_logs WHERE action='control.export' "
+        "AND entity_id='admin_adjustments' AND actor_user_id='admin_u'"
+    )
+    assert sorted(json.loads(str(row[0]))["filters"]["target_username"] for row in audits) == [
+        "customer_u",
+        "nobody",
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        _adjustment_path(CUSTOMER_USER_ID),
+        "/api/control/adjustments",
+        "/api/control/adjustments.csv",
+    ],
+)
+def test_adjustment_reads_fail_closed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from app import admin_customer_routes
+
+    headers = _admin_session(client)
+
+    def unavailable():
+        raise RuntimeError("数据库不可用")
+
+    monkeypatch.setattr(admin_customer_routes, "pg_transaction", unavailable)
+    response = client.get(path, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "ADJUSTMENT_SERVICE_UNAVAILABLE"
 
 
 def _suspend_headers(client: TestClient, key: str) -> dict[str, str]:
@@ -3690,6 +3773,71 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
                 assert ids[0 if direction == "desc" else -1] == "scope-24"
 
 
+def test_customer_page_keeps_filtered_summary_and_row_metrics(client: TestClient) -> None:
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,created_at)
+            SELECT 'page-'||n,'page-'||n,'公司','customer','activation_code',
+                CASE WHEN n=4 THEN '2025-01-01T16:00:00Z' ELSE '2024-12-31T16:00:00Z' END
+            FROM generate_series(1,6) n;
+            INSERT INTO wallets(user_id,available_credits,reserved_credits)
+            SELECT 'page-'||n,10*n,0 FROM generate_series(1,6) n;
+            INSERT INTO customer_annotations(
+                user_id,tags_json,note,owner_user_id,updated_by_user_id)
+            SELECT 'page-'||n,'["跟进"]'::jsonb,'备注'||n,
+                CASE WHEN n=5 THEN NULL ELSE 'admin_u' END,'admin_u'
+            FROM generate_series(1,5) n;
+            INSERT INTO customer_discounts(id,user_id,discount_rate)
+            VALUES ('discount','page-2',0.85);
+            INSERT INTO recharge_orders(id,user_id,merchant_order_no,provider,status,pricing_scope,
+                base_unit_price_fen_snapshot,charged_unit_price_fen_snapshot,
+                min_recharge_fen_snapshot,recharge_step_fen_snapshot,
+                amount_fen,credits,paid_at,payment_method)
+            VALUES ('page-order','page-2','page-order','admin_adjustment','PAID',
+                'CUSTOMER_STANDARD',
+                1000,1000,10000,1000,20000,20,now(),'offline')
+        """)
+    params = {
+        "username": "page-",
+        "created_from": "2025-01-01",
+        "created_to": "2025-01-01",
+        "balance_min": 20,
+        "balance_max": 60,
+        "tag": "跟进",
+        "owner_user_id": "admin_u",
+        "low_balance_threshold": 30,
+        "sort": "recharge",
+        "limit": 1,
+    }
+    headers = _admin_session(client)
+    for direction, expected in [("desc", [2, 3]), ("asc", [3, 2])]:
+        for offset, index in enumerate([*expected, None]):
+            response = client.get(
+                "/api/control/customers",
+                headers=headers,
+                params={**params, "direction": direction, "offset": offset},
+            )
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["total"] == 2
+            assert body["attention_counts"] == {
+                "low_balance": 1,
+                "recent_failure": 0,
+                "inactive": 2,
+            }
+            if index is None:
+                assert body["items"] == []
+                continue
+            (item,) = body["items"]
+            assert item["user_id"] == f"page-{index}"
+            assert item["tags"] == ["跟进"] and item["note"] == f"备注{index}"
+            assert item["owner_username"] == "admin_u"
+            assert item["available_credits"] == 10 * index
+            assert item["low_balance"] is (index == 2)
+            assert item["total_recharge_fen"] == (20000 if index == 2 else 0)
+            assert item["current_benefit"] == ("专项 8.5000 折" if index == 2 else "")
+
+
 @pytest.mark.parametrize(
     ("sort", "attention"),
     [
@@ -3729,6 +3877,16 @@ def test_export_keeps_customer_order_and_attention(
     names = [row["username"] for row in listing.json()["items"]]
     assert len(names) == (2 if attention in ("inactive", "recent_failure") else 4)
     assert [row["username"] for row in csv.DictReader(io.StringIO(exported.text))] == names
+    if sort == "month_consumed":
+        assert names == ["export-2", "export-1"]
+    for offset, expected in enumerate(listing.json()["items"]):
+        page = client.get(
+            "/api/control/customers",
+            params={**params, "offset": offset, "limit": 1},
+            headers=headers,
+        ).json()
+        assert page["items"] == [expected]
+        assert page["attention_counts"] == listing.json()["attention_counts"]
 
 
 def test_customer_overview_has_thirty_days_and_five_mixed_events(client: TestClient) -> None:

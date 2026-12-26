@@ -648,8 +648,21 @@ def test_overview_and_export_keep_displayed_totals_for_subcent_differences(
 
 
 def test_overview_groups_ties_and_incomplete_charges_without_exposing_report_fields(
-    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+    client: TestClient,
+    admin_headers: dict[str, str],
+    overview_pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from datetime import datetime
+
+    from app import admin_dashboard_routes
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2024, 3, 2, tzinfo=tz)
+
+    monkeypatch.setattr(admin_dashboard_routes, "datetime", FixedDateTime)
     with psycopg.connect(overview_pg_dsn) as raw:
         for service, amount, costs in (
             ("tie_b", 100, ("2.5",)),
@@ -686,9 +699,20 @@ def test_overview_groups_ties_and_incomplete_charges_without_exposing_report_fie
     metrics = data["metrics"]
     assert (metrics["revenue_fen"], metrics["cost_fen"]) == (200, 5)
     for field in ("unknown_cost_count", "unknown_revenue_count", "pending_count"):
-        assert metrics[field] == sum(m[field] for m in data["modules"]) == 1
+        assert (
+            metrics[field] == data["daily"][0][field] == sum(m[field] for m in data["modules"]) == 1
+        )
+        assert data["prev"][field] == 0
     assert metrics["gross_fen"] is metrics["margin_pct"] is None
     assert data["daily"][0]["cost_fen"] is data["daily"][0]["revenue_fen"] is None
+    assert data["monthly"][-1] == {
+        "month": "2024-03-01",
+        "revenue_fen": None,
+        "cost_fen": None,
+        "known_revenue_fen": 200,
+        "known_cost_fen": 5,
+        "margin_pct": None,
+    }
     assert data["prev"]["revenue_fen"] == data["prev"]["cost_fen"] == 0
     assert [(r["user_id"], r["revenue_fen"]) for r in data["top_customers"]] == [
         ("cust_1", 200),
@@ -1668,6 +1692,7 @@ def test_business_card_trend_and_csv_keep_legacy_evidence_unknown(
     report = _get(client, admin_headers, day, day).json()
     field = "legacy_cost_count" if legacy_kind == "cost" else "legacy_settlement_count"
     assert report["metrics"][field] == report["daily"][0][field] == 1
+    assert field not in report["modules"][0]
     assert report["metrics"]["gross_fen"] is report["metrics"]["margin_pct"] is None
     assert report["daily"][0]["margin_pct"] is None
     exported = client.post(

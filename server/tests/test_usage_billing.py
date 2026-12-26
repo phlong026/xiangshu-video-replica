@@ -1137,6 +1137,127 @@ def test_free_operation_is_frozen_without_wallet_rows(client, route_state):
         ).fetchone()[0] == Decimal("0.025")
 
 
+def test_full_settlement_requires_reservation_and_survives_retry(client, route_state):
+    _, uid = account(client)
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('first_frame',true,7,0.001)"
+        )
+        credit_lot(raw, uid, key="cash", credits=100, amount_fen=50)
+        op = accept_operation(conn, user_id=uid, service="first_frame", source_id="full", units=3)
+        raw.commit()
+
+        def check(state, reserved, entries):
+            assert tuple(
+                raw.execute(
+                    "SELECT state,available_credits,w.reserved_credits FROM billing_operations b "
+                    "JOIN wallets w ON w.user_id=b.user_id WHERE b.id=%s",
+                    (op,),
+                ).fetchone()
+            ) == (state, 79, reserved)
+            assert [
+                row[0]
+                for row in raw.execute(
+                    "SELECT type FROM wallet_transactions WHERE billing_operation_id=%s "
+                    "ORDER BY ledger_sequence",
+                    (op,),
+                ).fetchall()
+            ] == entries
+
+        raw.execute("UPDATE wallets SET reserved_credits=20 WHERE user_id=%s", (uid,))
+        with pytest.raises(RuntimeError, match="钱包预留积分不一致"):
+            finish_operation(conn, operation_id=op, units=3, succeeded=True)
+        check("PENDING", 20, ["RESERVE"])
+        raw.rollback()
+        assert finish_operation(conn, operation_id=op, units=3, succeeded=True) == 21
+        raw.rollback()
+        check("PENDING", 21, ["RESERVE"])
+        for _ in range(2):
+            assert finish_operation(conn, operation_id=op, units=3, succeeded=True) == 21
+            raw.commit()
+        check("SUCCEEDED", 0, ["RESERVE", "SETTLE"])
+
+
+def test_batch_waits_for_wallet_before_assigning_ledger_order(client, route_state):
+    _, uid = account(client)
+    with psycopg.connect(route_state) as first, psycopg.connect(route_state) as second:
+        first.execute(
+            """
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'batch-'||n,%s,'viral_detail','viral','viral-detail:'||%s||':douyin:'||n,
+                '{}','call',1,'SUCCEEDED',now() FROM generate_series(1,4) n
+        """,
+            (uid, uid),
+        )
+        first.commit()
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            SELECT 'tx-'||n,%s,'SETTLE',0,-3,'batch-'||n,1,'tx-'||n,'internal',
+                '2025-01-23T01:02:03Z' FROM generate_series(%s::int,%s::int) n ORDER BY n
+        """
+        assert first.execute(insert, (uid, 1, 2)).rowcount == 2
+        with pytest.raises(psycopg.errors.LockNotAvailable), second.transaction():
+            second.execute("SET LOCAL lock_timeout='150ms'")
+            second.execute(insert, (uid, 3, 4))
+        first.commit()
+        assert second.execute(insert, (uid, 3, 4)).rowcount == 2
+        second.rollback()
+        assert second.execute(insert, (uid, 3, 4)).rowcount == 2
+        second.commit()
+        assert first.execute(
+            """
+            SELECT w.id,s.video_id FROM wallet_transactions w
+            JOIN admin_video_settlements s ON s.settlement_id=w.id
+            WHERE w.user_id=%s ORDER BY w.ledger_sequence
+        """,
+            (uid,),
+        ).fetchall() == [(f"tx-{i}", str(i)) for i in range(1, 5)]
+
+
+def test_sub_key_refund_keeps_the_payers_lot_and_the_actors_ledger(client, route_state):
+    _, owner = account(client, "lot_owner")
+    _, actor = account(client, "lot_actor")
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "UPDATE users SET account_type='SUB',parent_user_id=%s WHERE id=%s", (owner, actor)
+        )
+        raw.execute(
+            "INSERT INTO customer_api_keys(id,user_id,key_prefix,key_digest,key_version,scopes,"
+            "label,token_group_id,credential_version,is_default,created_at) "
+            "VALUES('sub-key',%s,'sub-key',repeat('a',64),1,'[]','子账号','sub-key',1,1,now())",
+            (actor,),
+        )
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits) "
+            "VALUES ('first_frame',true,7)"
+        )
+        credit_lot(raw, owner, key="cash", credits=100, amount_fen=50)
+        conn = BusinessConnection.postgres(raw)
+        conn.api_key_id, conn.auth_source = "sub-key", "api_key"
+        op = accept_operation(conn, user_id=actor, service="first_frame", source_id="sub", units=3)
+        for _ in range(2):
+            assert finish_operation(conn, operation_id=op, units=1, succeeded=True) == 7
+        raw.row_factory = psycopg.rows.tuple_row
+        assert raw.execute(
+            "SELECT available_credits,reserved_credits,remaining_credits FROM wallets "
+            "JOIN billing_credit_lots USING(user_id) WHERE user_id=%s",
+            (owner,),
+        ).fetchall() == [(93, 0, 93)]
+        assert raw.execute(
+            "SELECT type,user_id,actor_user_id,api_key_id,available_delta,reserved_delta "
+            "FROM wallet_transactions WHERE billing_operation_id=%s ORDER BY ledger_sequence",
+            (op,),
+        ).fetchall() == [
+            ("RESERVE", actor, actor, "sub-key", -21, 21),
+            ("SETTLE", actor, actor, "sub-key", 0, -7),
+            ("RELEASE", actor, actor, "sub-key", 14, -14),
+        ]
+
+
 def test_competing_finishes_preserve_lots_after_rollback(client, route_state):
     _, uid = account(client)
     with psycopg.connect(route_state) as first, psycopg.connect(route_state) as second:
