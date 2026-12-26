@@ -1773,6 +1773,39 @@ def test_list_customers_filters_status_time_and_balance(client: TestClient) -> N
     assert excluded.json()["items"] == []
 
 
+def test_settlement_key_follows_ledger_and_keeps_sequence(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'op-'||n,'customer_u','viral_detail','viral',
+                   'viral-detail:internal_u:douyin:key:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM generate_series(1,3) n;
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            SELECT 'pay-'||n,'internal_u','SETTLE',0,-3,'op-'||n,1,'pay-'||n,'internal'
+            FROM generate_series(1,2) n
+        """)
+        ledger = "SELECT ledger_sequence FROM wallet_transactions WHERE id LIKE 'pay-%' ORDER BY id"
+        first, second = conn.execute(ledger).fetchall()
+        assert first[0] < second[0]
+        grants = """
+            SELECT operation_id,wallet_owner_id,actor_user_id,video_id
+            FROM admin_video_authorizations WHERE operation_id LIKE 'op-%' ORDER BY 1
+        """
+        expected = [(f"op-{n}", "internal_u", "customer_u", f"key:{n}") for n in (1, 2, 3)]
+        assert conn.execute(grants).fetchall() == expected[:2]
+        with conn.transaction(force_rollback=True):
+            conn.execute(
+                "UPDATE wallet_transactions SET billing_operation_id='op-3' WHERE id='pay-1'"
+            )
+            conn.execute("DELETE FROM wallet_transactions WHERE id='pay-2'")
+            assert conn.execute(grants).fetchall() == expected[2:]
+        assert conn.execute(ledger).fetchall() == [first, second]
+        assert conn.execute(grants).fetchall() == expected[:2]
+        conn.rollback()
+
+
 def test_batch_settlement_filters_mixed_keys_and_rolls_back(route_state: str) -> None:
     """一个语句内混合代扣、非视频、前缀不匹配、未终态和重复结算。"""
     with psycopg.connect(route_state) as conn:

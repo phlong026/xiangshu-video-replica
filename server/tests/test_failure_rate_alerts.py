@@ -279,6 +279,57 @@ def _group(report: object, record_type: str) -> object:
     return next(group for group in groups if group.record_type == record_type)
 
 
+def test_video_window_keeps_offsets_and_naive_utc(seeded: str) -> None:
+    # 窗口起点为 11:00 UTC。不同写入端的精度、偏移与查询时区不能改变边界。
+    samples = [
+        "2026-09-29 11:00:00",
+        "2026-09-29 11:00:00.001+00",
+        "2026-09-29T19:00:00+08:00",
+        "2026-09-29T11:00:00Z",
+        "2026-09-29 10:59:59.999999",
+        "2026-09-29T18:59:59+08",
+        "2026-09-29T12:59:59+0200",
+    ]
+    for i, stamp in enumerate(samples):
+        _video_task(seeded, f"edge-{i}", "FAILED", updated_at=stamp)
+    with psycopg.connect(seeded) as raw:
+        for zone in ("UTC", "Asia/Shanghai", "America/New_York"):
+            raw.execute("SELECT set_config('TimeZone',%s,true)", (zone,))
+            report = build_failure_rate_report(BusinessConnection.postgres(raw), now=_NOW)
+            assert _group(report, "VIDEO").failed == 4
+
+
+def test_video_batch_keeps_retry_trace_and_status_history(seeded: str) -> None:
+    with psycopg.connect(seeded) as raw:
+        raw.execute("SET LOCAL app.request_id='queued'")
+        raw.execute("""
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,retry_of_task_id)
+            VALUES ('original','b-1','demo','demo','FAILED',NULL),
+                   ('retry','b-1','demo','demo','RUNNING','original')
+        """)
+        raw.execute("SET LOCAL app.request_id='again'")
+        raw.execute("""
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,retry_of_task_id)
+            VALUES ('second','b-1','demo','demo','QUEUED','retry');
+            UPDATE generation_tasks SET status='FAILED' WHERE id='retry';
+            UPDATE generation_tasks SET status=status WHERE id='retry'
+        """)
+        assert raw.execute("""
+            SELECT task_id,parent_task_id,root_task_id,request_id,enqueue_request_id,batch_id
+            FROM task_diagnostic_refs WHERE task_type='VIDEO' AND batch_id='b-1'
+              AND task_id IN ('original','retry','second') ORDER BY task_id
+        """).fetchall() == [
+            ("original", None, "original", "queued", "queued", "b-1"),
+            ("retry", "original", "original", "queued", "queued", "b-1"),
+            ("second", "retry", "original", "queued", "again", "b-1"),
+        ]
+        assert raw.execute("""
+            SELECT old_status,new_status FROM generation_record_status_events
+            WHERE record_type='VIDEO' AND record_id='retry' ORDER BY old_status NULLS FIRST
+        """).fetchall() == [(None, "RUNNING"), ("RUNNING", "FAILED")]
+        raw.rollback()
+
+
 def test_report_counts_terminal_rows_in_window(seeded: str) -> None:
     for index in range(8):
         _video_task(seeded, f"v-ok-{index}", "SUCCEEDED", updated_at=_fresh())

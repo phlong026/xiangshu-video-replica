@@ -198,6 +198,23 @@ def test_dashboard_requires_admin_session(client: TestClient) -> None:
     assert client.get("/api/control/dashboard/summary").status_code == 401
 
 
+def test_dashboard_keeps_totals_when_alert_query_fails(
+    admin_headers: dict[str, str], client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import failure_rate_alerts
+
+    def fail(conn, **kwargs):
+        conn.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr(failure_rate_alerts, "build_alerts_overview", fail)
+    response = client.get("/api/control/dashboard/summary", headers=admin_headers)
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["todos"]["active_alerts"] is None
+    assert summary["todos"]["reconciliation_problems"] == 0
+    assert summary["today"]["recharge_fen"] == 10000
+
+
 def test_dashboard_summary_counts(
     admin_headers: dict[str, str], client: TestClient, dashboard_pg_dsn: str
 ) -> None:
