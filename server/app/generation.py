@@ -3752,6 +3752,33 @@ def _recover_generation_task(
     return get_task_result(conn, task_id)
 
 
+def generation_retry_path(
+    row: BusinessRow, *, admin_guidance: bool = False
+) -> Literal["ARCHIVE_ONLY", "PRE_PROVIDER"] | None:
+    """重试候选路径。写入仍须在锁内检查计费、质量、授权和租约。"""
+    if row["superseded_by_task_id"] is not None:
+        return None
+    status = str(row["status"])
+    task_id = optional_text(row["provider_task_id"])
+    url = optional_text(row["provider_result_url"])
+    if admin_guidance:
+        # 旧管理页将空串视为缺失，且只为成功成片展示归档建议。
+        task_id = task_id or None
+        url = url or None
+    if row["archive_status"] == "ARCHIVE_FAILED" and (not admin_guidance or status == "SUCCEEDED"):
+        if url is not None and int(row["archive_retry_count"]) < MAX_ARCHIVE_RETRIES:
+            return "ARCHIVE_ONLY"
+    elif (
+        status == "FAILED"
+        and task_id is None
+        and url is None
+        and row["submitted_at"] is None
+        and row["error_code"] in SAFE_PRE_PROVIDER_FAILURE_CODES
+    ):
+        return "PRE_PROVIDER"
+    return None
+
+
 def _queue_retry(
     conn: BusinessConnection, row: BusinessRow, task_id: str, actor: CurrentUser, reason: str
 ) -> tuple[str, str]:
@@ -3760,7 +3787,7 @@ def _queue_retry(
     quality_status = str(row["quality_status"])
     provider_task_id = optional_text(row["provider_task_id"])
     provider_result_url = optional_text(row["provider_result_url"])
-    error_code = optional_text(row["error_code"])
+    retry_path = generation_retry_path(row)
 
     if archive_status == "ARCHIVE_FAILED":
         if status != "SUCCEEDED":
@@ -3769,13 +3796,12 @@ def _queue_retry(
                 "TASK_RETRY_NOT_ALLOWED",
                 "The saved result is already being recovered; refresh before retrying.",
             )
-        if provider_result_url is None or int(row["archive_retry_count"]) >= MAX_ARCHIVE_RETRIES:
+        if retry_path != "ARCHIVE_ONLY":
             raise generation_error(
                 409,
                 "ARCHIVE_RESULT_UNAVAILABLE",
                 "The paid result can no longer be recovered from the provider URL.",
             )
-        retry_path = "ARCHIVE_ONLY"
         audit_action = "generation_task.archive_retry_queued"
         updated = conn.execute(
             """
@@ -3826,18 +3852,12 @@ def _queue_retry(
             "An admin must confirm that the provider did not charge before requeueing.",
         )
     elif status == "FAILED":
-        if (
-            provider_task_id is not None
-            or provider_result_url is not None
-            or row["submitted_at"] is not None
-            or error_code not in SAFE_PRE_PROVIDER_FAILURE_CODES
-        ):
+        if retry_path != "PRE_PROVIDER":
             raise generation_error(
                 409,
                 "REQUIRES_PAID_REGENERATION",
                 "This task may already have reached the provider and cannot be retried in place.",
             )
-        retry_path = "PRE_PROVIDER"
         audit_action = "generation_task.retry_queued"
         if _batch_uses_single_total_authorization(conn, batch_id=str(row["batch_id"])):
             raise generation_error(
@@ -7520,33 +7540,19 @@ def generation_task_available_actions(
     archive_status = str(row["archive_status"])
     provider_task_id = optional_text(row["provider_task_id"])
     provider_result_url = optional_text(row["provider_result_url"])
-    error_code = optional_text(row["error_code"])
 
-    if row["superseded_by_task_id"] is not None:
-        return []
-
-    if archive_status == "ARCHIVE_FAILED":
-        if (
-            provider_result_url is not None
-            and int(row["archive_retry_count"]) < MAX_ARCHIVE_RETRIES
-        ):
-            return ["RETRY"]
+    if generation_retry_path(row) is not None:
+        return ["RETRY"]
+    if row["superseded_by_task_id"] is not None or archive_status == "ARCHIVE_FAILED":
         return []
     if status == "SUBMISSION_UNCERTAIN":
         return ["RECONCILE"] if provider_task_id is not None else ["CONFIRM_NOT_CHARGED"]
     if status == "SUCCEEDED" and archive_status in {"DIRECT", "ARCHIVED"}:
         return ["REGENERATE"]
-    if status == "FAILED":
-        if (
-            provider_task_id is None
-            and provider_result_url is None
-            and row["submitted_at"] is None
-            and error_code in SAFE_PRE_PROVIDER_FAILURE_CODES
-        ):
-            return ["RETRY"]
-        if provider_task_id is not None or provider_result_url is not None or row["submitted_at"]:
-            return ["REGENERATE"]
-        return []
+    if status == "FAILED" and (
+        provider_task_id is not None or provider_result_url is not None or row["submitted_at"]
+    ):
+        return ["REGENERATE"]
     return []
 
 

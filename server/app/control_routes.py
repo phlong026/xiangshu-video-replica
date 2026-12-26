@@ -2830,56 +2830,28 @@ _EXPLAINED_STATUSES = frozenset(
 )
 
 
-def _attach_retry_guidance(
-    conn: BusinessConnection, records: list[ControlGenerationRecord]
-) -> None:
-    """只展示既有重试函数可接受的路径；该判断不替代写端的再次校验。"""
-    from app.generation import MAX_ARCHIVE_RETRIES, SAFE_PRE_PROVIDER_FAILURE_CODES
+def _set_retry_guidance(record: ControlGenerationRecord, task: BusinessRow | None) -> None:
+    from app.generation import generation_retry_path
 
-    videos = [r.record_id for r in records if r.record_type == "VIDEO"]
-    states = {}
-    if videos:
-        rows = conn.execute(
-            "SELECT id,status,archive_status,provider_task_id,provider_result_url,"
-            "submitted_at,error_code,archive_retry_count,superseded_by_task_id "
-            "FROM generation_tasks WHERE id=ANY(%s)",
-            (videos,),
-        ).fetchall()
-        states = {str(row[0]): row for row in rows}
-    for record in records:
-        row = states.get(record.record_id) if record.record_type == "VIDEO" else None
-        if row is not None and row[8] is None:
-            if (
-                row[1] == "SUCCEEDED"
-                and row[2] == "ARCHIVE_FAILED"
-                and row[4]
-                and int(row[7]) < MAX_ARCHIVE_RETRIES
-            ):
-                record.retry_path = "ARCHIVE_ONLY"
-                record.handling_advice = (
-                    "成片已生成且已按原规则计费，可恢复归档；此操作不重新生成或扣费。"
-                )
-            elif (
-                row[1] == "FAILED"
-                and not row[3]
-                and not row[4]
-                and row[5] is None
-                and row[6] in SAFE_PRE_PROVIDER_FAILURE_CODES
-            ):
-                record.retry_path = "PRE_PROVIDER"
-                record.handling_advice = (
-                    "尚未触达服务商，可按原重试规则重新入队；确认框会说明原有积分预扣。"
-                )
-        if record.retry_path is None and record.status in _EXPLAINED_STATUSES:
+    if task is not None:
+        record.retry_path = generation_retry_path(task, admin_guidance=True)
+    if record.retry_path == "ARCHIVE_ONLY":
+        record.handling_advice = "成片已生成且已按原规则计费，可恢复归档；此操作不重新生成或扣费。"
+    elif record.retry_path == "PRE_PROVIDER":
+        record.handling_advice = (
+            "尚未触达服务商，可按原重试规则重新入队；确认框会说明原有积分预扣。"
+        )
+    elif record.status in _EXPLAINED_STATUSES:
+        if record.status in {"SUBMISSION_UNCERTAIN", "UNKNOWN"}:
+            record.handling_advice = "提交结果尚待核对，请先查询或对账，不要重复生成。"
+        elif task is not None and task["superseded_by_task_id"] is not None:
+            record.handling_advice = (
+                "此历史任务已被替换，请沿任务历史查看当前记录，不可再次原地重试。"
+            )
+        else:
             record.handling_advice = (
                 "请先核对任务、结果和本轮积分；如需重新生成，回到对应生成页面确认费用后操作。"
             )
-            if record.status in {"SUBMISSION_UNCERTAIN", "UNKNOWN"}:
-                record.handling_advice = "提交结果尚待核对，请先查询或对账，不要重复生成。"
-            elif row is not None and row[8] is not None:
-                record.handling_advice = (
-                    "此历史任务已被替换，请沿任务历史查看当前记录，不可再次原地重试。"
-                )
 
 
 def _diagnostic_family(record_type: str) -> str:
@@ -2889,11 +2861,10 @@ def _diagnostic_family(record_type: str) -> str:
 def _attach_record_page_details(
     conn: BusinessConnection, records: list[ControlGenerationRecord]
 ) -> None:
-    # 重试入口和诊断编号不参与分类或排序，只读取最终展示的这一页。
+    # 诊断编号不参与分类或排序，只读取最终展示的这一页。
     if not records:
         return
     if conn.is_postgres:
-        _attach_retry_guidance(conn, records)
         refs = conn.execute(
             "SELECT task_type,task_id,short_ref,root_task_id FROM task_diagnostic_refs "
             "WHERE task_id=ANY(%s)",
@@ -3135,6 +3106,7 @@ _RECORD_SOURCES = {
             task.generation_mode AS operation, task.provider, task.model, task.actual_cost,
             task.estimated_cost, task.result_asset_id AS result_reference, task.provider_task_id,
             task.provider_result_url, task.archive_status, task.error_code,
+            task.archive_retry_count, task.submitted_at, task.superseded_by_task_id,
             task.error_message_redacted AS error_message, batch.project_id""",
     ),
     "first": _RecordSource(
@@ -3721,7 +3693,7 @@ def _generation_record(
                     row["upstream_diagnostic_json"] if postgres else None
                 )
 
-    return ControlGenerationRecord(
+    record = ControlGenerationRecord(
         record_id=record_id,
         user_id=str(row["record_owner"]),
         username=str(row["username"]),
@@ -3751,6 +3723,9 @@ def _generation_record(
         upstream_status=upstream_status,
         upstream_reason=upstream_reason,
     )
+    if postgres:
+        _set_retry_guidance(record, row if source == "video" else None)
+    return record
 
 
 def _json_object(

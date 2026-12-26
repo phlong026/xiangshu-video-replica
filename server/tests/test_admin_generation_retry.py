@@ -31,6 +31,7 @@ from pg_test_kit import (
 
 from app.admin_auth_routes import AdminActor, get_admin_writer
 from app.admin_generation_routes import router as admin_generation_router
+from app.control_routes import ControlGenerationRecord
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool
 
 RETRY_DB_NAME = "admin_gen_retry_test"
@@ -537,12 +538,27 @@ def test_retry_route_requeues_archive_recovery(api: TestClient, retry_dsn: str) 
     assert _wallet(retry_dsn) == (100, 0)
 
 
+def _listed_record(dsn: str, task_id: str) -> ControlGenerationRecord:
+    from app.auth import CurrentUser
+    from app.control_routes import list_generation_records
+    from app.db_portable import BusinessConnection
+
+    actor = CurrentUser(id="admin_u", username="admin_u", display_name="Admin", role="admin")
+    statements: list[str] = []
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.set_trace_callback(statements.append)
+        page = list_generation_records(conn, actor, record_type="VIDEO", limit=20, offset=0)
+    assert len(page.items) == 1 and page.items[0].record_id == task_id
+    # 建议须来自列表同一份任务快照，避免展示状态与重试判断错位。
+    assert len([sql for sql in statements if "archive_retry_count" in sql]) == 1
+    assert any("archive_retry_count" in sql and "record_owner" in sql for sql in statements)
+    return page.items[0]
+
+
 def test_archive_guidance_drives_existing_retry_without_new_charge(
     api: TestClient, retry_dsn: str
 ) -> None:
-    from app.control_routes import ControlGenerationRecord, _attach_retry_guidance
-    from app.db_portable import BusinessConnection
-
     _insert_task(
         retry_dsn,
         "t-guidance",
@@ -550,11 +566,7 @@ def test_archive_guidance_drives_existing_retry_without_new_charge(
         archive_status="ARCHIVE_FAILED",
         provider_result_url="https://synthetic.invalid/already-paid.mp4",
     )
-    record = ControlGenerationRecord.model_construct(
-        record_id="t-guidance", record_type="VIDEO", status="SUCCEEDED"
-    )
-    with psycopg.connect(retry_dsn) as conn:
-        _attach_retry_guidance(BusinessConnection.postgres(conn), [record])
+    record = _listed_record(retry_dsn, "t-guidance")
     assert record.retry_path == "ARCHIVE_ONLY"
     assert "不重新生成或扣费" in str(record.handling_advice)
     body = {"confirm": True, "reason": "恢复已付款归档"}
@@ -566,19 +578,13 @@ def test_archive_guidance_drives_existing_retry_without_new_charge(
 
 
 def test_paid_terminal_failure_has_no_retry_guidance(api: TestClient, retry_dsn: str) -> None:
-    from app.control_routes import ControlGenerationRecord, _attach_retry_guidance
-    from app.db_portable import BusinessConnection
-
     _insert_task(retry_dsn, "t-paid-terminal", status="FAILED", error_code="PROVIDER_FAILED")
     with psycopg.connect(retry_dsn) as conn:
         conn.execute(
             "UPDATE generation_tasks SET provider_task_id='synthetic-paid-task' WHERE id=%s",
             ("t-paid-terminal",),
         )
-        record = ControlGenerationRecord.model_construct(
-            record_id="t-paid-terminal", record_type="VIDEO", status="FAILED"
-        )
-        _attach_retry_guidance(BusinessConnection.postgres(conn), [record])
+    record = _listed_record(retry_dsn, "t-paid-terminal")
     assert record.retry_path is None
     assert "确认费用" in str(record.handling_advice)
     response = _post(
