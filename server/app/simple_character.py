@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import io
 import json
 import logging
 import struct
@@ -22,6 +23,7 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 
 from fastapi import HTTPException
+from PIL import Image
 
 from app import content_store
 from app.auth import CurrentUser
@@ -2858,7 +2860,7 @@ def validate_simple_character_source(
     display_name: str,
 ) -> None:
     normalized_type = _validate_simple_character_source_shape(content, content_type, display_name)
-    if normalized_type == "image/png" and _decode_png_rgb(content) is not None:
+    if normalized_type == "image/png" and _validated_rgb_png(content) is not None:
         return
     try:
         ffmpeg_path = resolve_media_binary("ffmpeg")
@@ -2893,7 +2895,7 @@ def normalize_simple_character_source(
         raise _source_validation_unavailable() from exc
     except MediaToolFailed as exc:
         raise _source_undecodable() from exc
-    # 只校验头部而不整图解码：纯 Python 解码 1536 边长约需 1 秒，worker 复验时已会做。
+    # 转换器已完整解码，入队前只检查输出结构，任务执行时再复验原照。
     parsed = _parse_png(normalized)
     if (
         parsed is None
@@ -3664,8 +3666,8 @@ def _parse_png(data: bytes, *, allow_trailing_data: bool = False) -> _ParsedPng 
     )
 
 
-def _decode_png_rgb(data: bytes) -> tuple[int, int, list[bytes]] | None:
-    """Decode a non-interlaced 8-bit RGB/RGBA PNG into per-row RGB bytes."""
+def _validated_rgb_png(data: bytes) -> _ParsedPng | None:
+    """原照只需证实每个扫描行可解码。合法的五种滤波对任意像素字节都有定义。"""
     parsed = _parse_png(data)
     if parsed is None:
         return None
@@ -3698,51 +3700,32 @@ def _decode_png_rgb(data: bytes) -> tuple[int, int, list[bytes]] | None:
         return None
     if len(raw) != expected_size:
         return None
-    rows: list[bytes] = []
-    previous = bytes(stride)
-    for y in range(height):
-        offset = y * (stride + 1)
-        filter_type = raw[offset]
-        row = bytearray(raw[offset + 1 : offset + 1 + stride])
-        if filter_type == 1:  # Sub
-            for i in range(channels, stride):
-                row[i] = (row[i] + row[i - channels]) & 0xFF
-        elif filter_type == 2:  # Up
-            for i in range(stride):
-                row[i] = (row[i] + previous[i]) & 0xFF
-        elif filter_type == 3:  # Average
-            for i in range(stride):
-                left = row[i - channels] if i >= channels else 0
-                row[i] = (row[i] + ((left + previous[i]) >> 1)) & 0xFF
-        elif filter_type == 4:  # Paeth
-            for i in range(stride):
-                a = row[i - channels] if i >= channels else 0
-                b = previous[i]
-                c = previous[i - channels] if i >= channels else 0
-                p = a + b - c
-                pa = abs(p - a)
-                pb = abs(p - b)
-                pc = abs(p - c)
-                if pa <= pb and pa <= pc:
-                    predictor = a
-                elif pb <= pc:
-                    predictor = b
-                else:
-                    predictor = c
-                row[i] = (row[i] + predictor) & 0xFF
-        elif filter_type != 0:  # Unknown filter byte: refuse instead of guessing.
-            return None
-        current = bytes(row)
-        if channels == 4:
-            rgb = bytearray(width * 3)
-            rgb[0::3] = current[0::4]
-            rgb[1::3] = current[1::4]
-            rgb[2::3] = current[2::4]
-            rows.append(bytes(rgb))
-        else:
-            rows.append(current)
-        previous = current
-    return width, height, rows
+    if any(value > 4 for value in raw[:: stride + 1]):
+        return None
+    return parsed
+
+
+def _decode_png_rgb(data: bytes) -> tuple[int, int, list[bytes]] | None:
+    parsed = _validated_rgb_png(data)
+    if parsed is None:
+        return None
+    width, height = parsed.width, parsed.height
+    # 只把通过限长解压、CRC 和滤波检查的像素交给 Pillow。与旧版相同，
+    # 不解释 EXIF、色彩配置或动画扩展，透明通道直接丢弃，不合成背景。
+    header = struct.pack(">IIBBBBB", width, height, 8, parsed.color_type, 0, 0, 0)
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", header)
+        + png_chunk(b"IDAT", parsed.compressed)
+        + png_chunk(b"IEND", b"")
+    )
+    try:
+        with Image.open(io.BytesIO(png), formats=["PNG"]) as image:
+            rgb = image.convert("RGB").tobytes()
+    except (OSError, ValueError):
+        return None
+    stride = width * 3
+    return width, height, [rgb[i : i + stride] for i in range(0, len(rgb), stride)]
 
 
 def _contact_sheet_panels_from_pixels(
