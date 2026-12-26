@@ -1057,19 +1057,7 @@ def read_generation_record_history(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> dict[str, Any]:
-    tables = {
-        "VIDEO": "generation_tasks",
-        "ORAL_VIDEO": "oral_tasks",
-        "ORAL_AVATAR": "oral_avatars",
-        "ORAL_VOICE": "oral_voices",
-        "FIRST_FRAME_IMAGE": "first_frame_tasks",
-        "CHARACTER_SHEET_IMAGE": "character_sheet_tasks",
-        "CHARACTER_VIEW_IMAGE": "character_generation_tasks",
-        "ANALYSIS": "analysis_tasks",
-        "SOURCE_FRAME_PROCESS": "source_frame_tasks",
-        "SOURCE_FRAME_AI_SCORE": "source_frame_tasks",
-    }
-    table = tables[record_type]
+    table = _RECORD_SOURCES_BY_TYPE[record_type].table
     exists = conn.execute(f"SELECT 1 FROM {table} WHERE id=%s", (record_id,)).fetchone()  # noqa: S608
     if exists is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
@@ -1375,32 +1363,19 @@ class GenerationRecordThumbnail(BaseModel):
     expires_in_seconds: int
 
 
-# 结果落在单个资产上的记录类型 → 取该资产的 SQL。图片类的记录行只带版本号，经
-# versions.result_asset_id 一跳取到产物；拆解与取帧没有媒体，不在表内。
-_RECORD_ASSET_SQL: dict[str, str] = {
-    "VIDEO": "SELECT result_asset_id AS asset_id FROM generation_tasks WHERE id = %s",
-    "ORAL_VIDEO": "SELECT result_asset_id AS asset_id FROM oral_tasks WHERE id = %s",
-    "FIRST_FRAME_IMAGE": (
-        "SELECT versions.result_asset_id AS asset_id FROM first_frame_tasks AS task "
-        "JOIN versions ON versions.id = task.result_version_id WHERE task.id = %s"
-    ),
-    "CHARACTER_SHEET_IMAGE": (
-        "SELECT versions.result_asset_id AS asset_id FROM character_sheet_tasks AS task "
-        "JOIN versions ON versions.id = task.result_version_id WHERE task.id = %s"
-    ),
-    "CHARACTER_VIEW_IMAGE": (
-        "SELECT versions.result_asset_id AS asset_id FROM character_generation_tasks AS task "
-        "JOIN versions ON versions.id = task.result_version_id WHERE task.id = %s"
-    ),
-}
-
-
 def _record_result_asset_id(
-    conn: BusinessConnection, *, record_type: str, record_id: str
+    conn: BusinessConnection, *, record_type: GenerationRecordType, record_id: str
 ) -> str | None:
-    sql = _RECORD_ASSET_SQL.get(record_type)
-    if sql is None:
+    source = _RECORD_SOURCES_BY_TYPE[record_type]
+    if source.asset is None:
         return None
+    if source.asset == "direct":
+        sql = f"SELECT result_asset_id AS asset_id FROM {source.table} WHERE id = %s"  # noqa: S608
+    else:
+        sql = (
+            f"SELECT versions.result_asset_id AS asset_id FROM {source.table} AS task "  # noqa: S608
+            "JOIN versions ON versions.id = task.result_version_id WHERE task.id = %s"
+        )
     row = conn.execute(sql, (record_id,)).fetchone()
     return None if row is None else _optional_text(row["asset_id"])
 
@@ -1508,11 +1483,7 @@ def list_generation_record_calls(
         return ExternalCallList(items=[], total=0)
     # 源画面两种记录类型共用一个工作流程，调用日志统一记为 SOURCE_FRAME；
     # 口播分身/声音克隆的日志本就按各自主类型落库，直接匹配即可。
-    call_type = (
-        "SOURCE_FRAME"
-        if record_type in {"SOURCE_FRAME_PROCESS", "SOURCE_FRAME_AI_SCORE"}
-        else record_type
-    )
+    call_type = _diagnostic_family(record_type)
     history = _expand_task_history(conn, {record_id})
     rows = conn.execute(
         """
@@ -3051,20 +3022,29 @@ class _RecordSource:
     table: str
     owner: str = "task.created_by_user_id"
     project: str | None = "task.project_id"
-    status: str = "task.status"
     details: str = "task.*"
     version: bool = False
+    clone: bool = False
+    join: str = ""
+    asset: Literal["direct", "version"] | None = None
+
+    @property
+    def status(self) -> str:
+        return "task.admin_status" if self.clone else "task.status"
 
     @property
     def tables(self) -> str:
-        return f"{self.table} JOIN users ON users.id = {self.owner}"
+        table = _clone_record_source(self.table) if self.clone else self.table
+        return f"{table} task{self.join} JOIN users ON users.id = {self.owner}"
 
 
 # 顺序与详情拼接一致，跨表同一时间、同一主键时保留 Python 稳定排序的次序。
 _RECORD_SOURCES = {
     "video": _RecordSource(
         ("VIDEO",),
-        "generation_tasks task JOIN generation_batches batch ON batch.id = task.batch_id",
+        "generation_tasks",
+        join=" JOIN generation_batches batch ON batch.id = task.batch_id",
+        asset="direct",
         owner="batch.created_by_user_id",
         project="batch.project_id",
         details="""task.id, task.status, task.created_at, task.completed_at,
@@ -3073,20 +3053,24 @@ _RECORD_SOURCES = {
             task.provider_result_url, task.archive_status, task.error_code,
             task.error_message_redacted AS error_message, batch.project_id""",
     ),
-    "first": _RecordSource(("FIRST_FRAME_IMAGE",), "first_frame_tasks task", version=True),
-    "sheet": _RecordSource(("CHARACTER_SHEET_IMAGE",), "character_sheet_tasks task"),
+    "first": _RecordSource(
+        ("FIRST_FRAME_IMAGE",), "first_frame_tasks", version=True, asset="version"
+    ),
+    "sheet": _RecordSource(("CHARACTER_SHEET_IMAGE",), "character_sheet_tasks", asset="version"),
     "view": _RecordSource(
         ("CHARACTER_VIEW_IMAGE",),
-        "character_generation_tasks task",
+        "character_generation_tasks",
+        asset="version",
         owner="task.created_by",
         project=None,
     ),
     "source": _RecordSource(
-        ("SOURCE_FRAME_PROCESS", "SOURCE_FRAME_AI_SCORE"), "source_frame_tasks task", version=True
+        ("SOURCE_FRAME_PROCESS", "SOURCE_FRAME_AI_SCORE"), "source_frame_tasks", version=True
     ),
     "oral": _RecordSource(
         ("ORAL_VIDEO",),
-        "oral_tasks task",
+        "oral_tasks",
+        asset="direct",
         owner="task.owner_user_id",
         project=None,
         details="""task.id, task.mode AS operation, task.status, task.vendor_task_id,
@@ -3094,19 +3078,22 @@ _RECORD_SOURCES = {
     ),
     "avatar": _RecordSource(
         ("ORAL_AVATAR",),
-        _clone_record_source("oral_avatars") + " task",
+        "oral_avatars",
         owner="task.owner_user_id",
         project=None,
-        status="task.admin_status",
+        clone=True,
     ),
     "voice": _RecordSource(
         ("ORAL_VOICE",),
-        _clone_record_source("oral_voices") + " task",
+        "oral_voices",
         owner="task.owner_user_id",
         project=None,
-        status="task.admin_status",
+        clone=True,
     ),
-    "analysis": _RecordSource(("ANALYSIS",), "analysis_tasks task", version=True),
+    "analysis": _RecordSource(("ANALYSIS",), "analysis_tasks", version=True),
+}
+_RECORD_SOURCES_BY_TYPE = {
+    kind: source for source in _RECORD_SOURCES.values() for kind in source.types
 }
 
 _ORAL_ERRORS = {
