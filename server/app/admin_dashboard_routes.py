@@ -216,6 +216,8 @@ def dashboard_summary(_actor: AdminReader) -> dict[str, Any]:
 
 # 自定义区间上限：看板聚合按日/按客户展开，放开到无限区间会把全表扫进内存。
 _MAX_OVERVIEW_RANGE_DAYS = 366
+_SERVICE_COUNTS = ("unknown_cost_count", "unknown_revenue_count", "pending_count")
+_OVERVIEW_COUNTS = (*_SERVICE_COUNTS, "legacy_cost_count", "legacy_settlement_count")
 
 
 def _recharge_metrics(
@@ -250,9 +252,7 @@ def _known_amounts(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "revenue_fen": float(item["known_revenue_fen"] or 0),
         "cost_fen": float(item["known_cost_fen"] or 0),
-        "unknown_cost_count": item["unknown_cost_count"],
-        "unknown_revenue_count": item["unknown_revenue_count"],
-        "pending_count": item["pending_count"],
+        **{key: item[key] for key in _SERVICE_COUNTS},
     }
 
 
@@ -270,11 +270,7 @@ def _overview_totals(report: dict[str, Any]) -> dict[str, Any]:
     return {
         "revenue_fen": revenue,
         "cost_fen": cost,
-        "unknown_cost_count": item["unknown_cost_count"],
-        "unknown_revenue_count": item["unknown_revenue_count"],
-        "pending_count": item["pending_count"],
-        "legacy_cost_count": item["legacy_cost_count"],
-        "legacy_settlement_count": item["legacy_settlement_count"],
+        **{key: item[key] for key in _OVERVIEW_COUNTS},
         "gross_fen": gross,
         "margin_pct": (
             float(Decimal(str(gross)) / Decimal(str(revenue)) * 100)
@@ -424,11 +420,7 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
         {
             "day": item["period"],
             **_trend_amounts(item),
-            "unknown_cost_count": item["unknown_cost_count"],
-            "unknown_revenue_count": item["unknown_revenue_count"],
-            "pending_count": item["pending_count"],
-            "legacy_cost_count": item["legacy_cost_count"],
-            "legacy_settlement_count": item["legacy_settlement_count"],
+            **{key: item[key] for key in _OVERVIEW_COUNTS},
         }
         for item in economics["periods"]
     ]
