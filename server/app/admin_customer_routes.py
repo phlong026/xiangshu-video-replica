@@ -54,11 +54,15 @@ of falling back to legacy control identity (the T12/T18 precedent).
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from decimal import Decimal
-from typing import Literal, Never, cast
+from typing import Any, Literal, Never, cast
 
 import psycopg
 from fastapi import APIRouter, Query, Request, Response
@@ -66,6 +70,7 @@ from fastapi.responses import Response as HttpResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from app.admin_auth_routes import (
+    AdminActor,
     AdminExporter,
     AdminReader,
     AdminWriter,
@@ -74,9 +79,12 @@ from app.admin_auth_routes import (
 )
 from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
 from app.admin_customer_metrics import (
-    CUSTOMER_FACTS_CTE,
-    CUSTOMER_METRICS_JOINS,
+    CUSTOMER_FACTS,
+    CUSTOMER_METRICS_JOIN,
+    CUSTOMER_TASK_FACTS,
     INACTIVE_SQL,
+    SCOPED_CUSTOMER_FACTS,
+    SINGLE_CUSTOMER_FACTS,
     CustomerAttention,
     append_annotation_filters,
     utc_text_timestamp,
@@ -993,6 +1001,48 @@ _ADJUSTMENT_ORDER_AND_LEDGER_JOINS = """
         'admin_adjustment:charge:' || aa.recharge_order_id,
         'admin_adjustment:refund:' || aa.id)
 """
+_ADJUSTMENT_COLUMNS = """
+    aa.id, aa.recharge_order_id, aa.admin_user_id,
+    aa.source_document_type, aa.source_document_ref, aa.reason, aa.request_id, aa.created_at,
+    COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
+    COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
+    admin_user.username, aa.balance_after, aa.balance_before
+"""
+
+
+def _adjustment_item(row: tuple[Any, ...], target_user_id: str | None = None) -> dict[str, object]:
+    item: dict[str, object] = {
+        "adjustment_id": str(row[0]),
+        # 反向调账没有充值单，仍返回空字符串。
+        "order_id": str(row[1]) if row[1] is not None else "",
+        "admin_user_id": str(row[2]),
+    }
+    # 两个入口的账号字段顺序不同，保留原有响应字节。
+    if target_user_id is None:
+        item.update(
+            admin_username=str(row[12]),
+            target_user_id=str(row[15]),
+            target_username=str(row[16]),
+            target_display_name=str(row[17] or ""),
+        )
+    item.update(
+        {
+            "source_document_type": str(row[3]),
+            "source_document_ref": str(row[4]),
+            "reason": str(row[5]),
+            "request_id": str(row[6]),
+            "created_at": str(row[7]) if row[7] is not None else "",
+            "amount_fen": int(row[8]),
+            "credits": int(row[9]),
+            "pricing_scope": str(row[10]),
+            "status": str(row[11]),
+        }
+    )
+    if target_user_id is not None:
+        item.update(admin_username=str(row[12]), target_user_id=target_user_id)
+    item["balance_after"] = int(row[13]) if row[13] is not None else None
+    item["balance_before"] = int(row[14]) if row[14] is not None else None
+    return item
 
 
 @router.get("/customers/{user_id}/adjustments")
@@ -1010,12 +1060,7 @@ def list_admin_adjustments(
     with _adjustments.transaction() as conn:
         rows = conn.execute(
             f"""
-            SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
-                   aa.source_document_type, aa.source_document_ref,
-                   aa.reason, aa.request_id, aa.created_at,
-                   COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
-                   COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
-                   admin_user.username, aa.balance_after, aa.balance_before
+            SELECT {_ADJUSTMENT_COLUMNS}
             FROM admin_adjustments aa
             JOIN users admin_user ON admin_user.id=aa.admin_user_id
             {_ADJUSTMENT_ORDER_AND_LEDGER_JOINS}
@@ -1030,32 +1075,42 @@ def list_admin_adjustments(
             (user_id,),
         ).fetchone()
 
-    items = [
-        {
-            "adjustment_id": str(row[0]),
-            # "" for reverse adjustments (no recharge order — D4); the field
-            # stays a string so the response shape is unchanged.
-            "order_id": str(row[1]) if row[1] is not None else "",
-            "admin_user_id": str(row[2]),
-            "source_document_type": str(row[3]),
-            "source_document_ref": str(row[4]),
-            "reason": str(row[5]),
-            "request_id": str(row[6]),
-            "created_at": str(row[7]) if row[7] is not None else "",
-            "amount_fen": int(row[8]),
-            "credits": int(row[9]),
-            "pricing_scope": str(row[10]),
-            "status": str(row[11]),
-            "admin_username": str(row[12]),
-            "target_user_id": user_id,
-            "balance_after": int(row[13]) if row[13] is not None else None,
-            "balance_before": int(row[14]) if row[14] is not None else None,
-        }
-        for row in rows
-    ]
+    items = [_adjustment_item(row, user_id) for row in rows]
 
     total = int(total_row[0]) if total_row is not None else 0
     return {"items": items, "total": total, "limit": bounded_limit, "offset": bounded_offset}
+
+
+def _adjustment_scope(
+    actor_username: str,
+    target_username: str,
+    source_document_type: str,
+    created_from: str,
+    created_to: str,
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if actor_username.strip():
+        clauses.append("admin_user.username ILIKE %s")
+        params.append(f"%{actor_username.strip()}%")
+    if target_username.strip():
+        clauses.append("(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)")
+        params.extend((f"%{target_username.strip()}%", f"%{target_username.strip()}%"))
+    if source_document_type.strip():
+        clauses.append("aa.source_document_type = %s")
+        params.append(source_document_type.strip())
+    append_admin_date_filters(
+        clauses, params, column="aa.created_at", created_from=created_from, created_to=created_to
+    )
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    scope = f"""
+        FROM admin_adjustments aa
+        {_ADJUSTMENT_ORDER_AND_LEDGER_JOINS}
+        JOIN users admin_user ON admin_user.id = aa.admin_user_id
+        JOIN users target_user ON target_user.id = aa.target_user_id
+        {where}
+    """
+    return scope, params
 
 
 @router.get("/adjustments")
@@ -1072,73 +1127,25 @@ def list_all_admin_adjustments(
     """List adjustment records across customers with deterministic ledger balances."""
     del actor
     bounded_limit, bounded_offset = page_bounds(limit, offset, max_limit=MAX_LIST_LIMIT)
-    clauses: list[str] = []
-    params: list[object] = []
-    if actor_username.strip():
-        clauses.append("admin_user.username ILIKE %s")
-        params.append(f"%{actor_username.strip()}%")
-    if target_username.strip():
-        clauses.append("(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)")
-        params.append(f"%{target_username.strip()}%")
-        params.append(f"%{target_username.strip()}%")
-    if source_document_type.strip():
-        clauses.append("aa.source_document_type = %s")
-        params.append(source_document_type.strip())
-    append_admin_date_filters(
-        clauses, params, column="aa.created_at", created_from=created_from, created_to=created_to
+    scope, params = _adjustment_scope(
+        actor_username, target_username, source_document_type, created_from, created_to
     )
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    joins = f"""
-        FROM admin_adjustments aa
-        {_ADJUSTMENT_ORDER_AND_LEDGER_JOINS}
-        JOIN users admin_user ON admin_user.id = aa.admin_user_id
-        JOIN users target_user ON target_user.id = aa.target_user_id
-    """
     with _adjustments.transaction() as conn:
         rows = conn.execute(
             f"""
-            SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
-                   admin_user.username, aa.target_user_id, target_user.username,
-                   aa.source_document_type, aa.source_document_ref, aa.reason,
-                   aa.request_id, aa.created_at,
-                   COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
-                   COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
-                    aa.balance_after, aa.balance_before, target_user.display_name
-            {joins}
-            {where}
+            SELECT {_ADJUSTMENT_COLUMNS},
+                   aa.target_user_id, target_user.username, target_user.display_name
+            {scope}
             ORDER BY aa.created_at DESC, aa.id DESC {PAGE_CLAUSE}
             """,  # noqa: S608
             (*params, bounded_limit, bounded_offset),
         ).fetchall()
         total_row = conn.execute(
-            f"SELECT COUNT(*) {joins} {where}",  # noqa: S608
+            f"SELECT COUNT(*) {scope}",  # noqa: S608
             params,
         ).fetchone()
     return {
-        "items": [
-            {
-                "adjustment_id": str(row[0]),
-                # "" for reverse adjustments (no recharge order — D4).
-                "order_id": str(row[1]) if row[1] is not None else "",
-                "admin_user_id": str(row[2]),
-                "admin_username": str(row[3]),
-                "target_user_id": str(row[4]),
-                "target_username": str(row[5]),
-                "target_display_name": str(row[17] or ""),
-                "source_document_type": str(row[6]),
-                "source_document_ref": str(row[7]),
-                "reason": str(row[8]),
-                "request_id": str(row[9]),
-                "created_at": str(row[10]),
-                "amount_fen": int(row[11]),
-                "credits": int(row[12]),
-                "pricing_scope": str(row[13]),
-                "status": str(row[14]),
-                "balance_after": None if row[15] is None else int(row[15]),
-                "balance_before": None if row[16] is None else int(row[16]),
-            }
-            for row in rows
-        ],
+        "items": [_adjustment_item(row) for row in rows],
         "total": int(total_row[0]) if total_row else 0,
         "limit": bounded_limit,
         "offset": bounded_offset,
@@ -1165,6 +1172,59 @@ CUSTOMER_ACCOUNT_FROM = (
 )
 
 
+def _check_export_limit(conn: psycopg.Connection, actor: AdminActor) -> None:
+    decision = consume_rate_limit(
+        conn,
+        dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
+        identifier=hashlib.sha256(actor.user_id.encode("utf-8")).hexdigest(),
+        limit=control_export_account_limit(),
+        window_seconds=rate_limit_window_seconds(),
+    )
+    if not decision.allowed:
+        raise _http(
+            429,
+            "CONTROL_EXPORT_RATE_LIMITED",
+            "Too many ledger exports; retry after the cooldown.",
+        )
+
+
+def _audit_export(
+    conn: psycopg.Connection,
+    actor: AdminActor,
+    entity_id: str,
+    filters: dict[str, object],
+    limit: int,
+) -> None:
+    write_audit(
+        BusinessConnection.postgres(conn),
+        actor=CurrentUser(
+            id=actor.user_id,
+            username=actor.username,
+            display_name=actor.display_name,
+            role=cast(Role, actor.role),
+        ),
+        action="control.export",
+        entity_type="control_ledger",
+        entity_id=entity_id,
+        metadata={"filters": filters, "limit": limit},
+    )
+
+
+def _export_csv(
+    filename: str, headers: list[str], rows: Iterable[tuple[object, ...]]
+) -> HttpResponse:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(headers)
+    for row in rows:
+        writer.writerow([spreadsheet_safe_cell(str(value)) for value in row])
+    return HttpResponse(
+        content=buffer.getvalue().encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 @router.get("/adjustments.csv")
 def export_adjustments_csv(
     actor: AdminExporter,
@@ -1180,10 +1240,6 @@ def export_adjustments_csv(
     复用 customers.csv 的审计与限流模式：导出走 ``control.export`` 高敏审计，
     财务月度对账不再依赖逐页复制。
     """
-    import csv as csv_mod
-    import hashlib as hashlib_mod
-    import io as io_mod
-
     if _sqlite_lane():
         raise _http(
             503,
@@ -1192,75 +1248,33 @@ def export_adjustments_csv(
         )
 
     with _adjustments.transaction() as conn:
-        decision = consume_rate_limit(
-            conn,
-            dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
-            identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
-            limit=control_export_account_limit(),
-            window_seconds=rate_limit_window_seconds(),
+        _check_export_limit(conn, actor)
+        scope, params = _adjustment_scope(
+            actor_username, target_username, source_document_type, created_from, created_to
         )
-        if not decision.allowed:
-            raise _http(
-                429,
-                "CONTROL_EXPORT_RATE_LIMITED",
-                "Too many ledger exports; retry after the cooldown.",
-            )
-        clauses: list[str] = []
-        params: list[object] = []
-        if actor_username.strip():
-            clauses.append("admin_user.username ILIKE %s")
-            params.append(f"%{actor_username.strip()}%")
-        if target_username.strip():
-            clauses.append("(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)")
-            params.extend((f"%{target_username.strip()}%", f"%{target_username.strip()}%"))
-        if source_document_type.strip():
-            clauses.append("aa.source_document_type = %s")
-            params.append(source_document_type.strip())
-        append_admin_date_filters(
-            clauses,
-            params,
-            column="aa.created_at",
-            created_from=created_from,
-            created_to=created_to,
-        )
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = conn.execute(
             "SELECT aa.created_at, admin_user.username, target_user.username, "
             "aa.source_document_type, aa.source_document_ref, aa.reason, "
             "COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0) "
-            "FROM admin_adjustments aa "
-            + _ADJUSTMENT_ORDER_AND_LEDGER_JOINS
-            + " JOIN users admin_user ON admin_user.id = aa.admin_user_id "
-            + "JOIN users target_user ON target_user.id = aa.target_user_id "
-            + f"{where} ORDER BY aa.created_at DESC, aa.id DESC LIMIT %s",
+            + f"{scope} ORDER BY aa.created_at DESC, aa.id DESC LIMIT %s",
             (*params, max(1, min(limit, 5000))),
         ).fetchall()
-        write_audit(
-            BusinessConnection.postgres(conn),
-            actor=CurrentUser(
-                id=actor.user_id,
-                username=actor.username,
-                display_name=actor.display_name,
-                role=cast(Role, actor.role),
-            ),
-            action="control.export",
-            entity_type="control_ledger",
-            entity_id="admin_adjustments",
-            metadata={
-                "filters": {
-                    "actor_username": actor_username,
-                    "target_username": target_username,
-                    "source_document_type": source_document_type,
-                    "created_from": created_from,
-                    "created_to": created_to,
-                },
-                "limit": limit,
+        _audit_export(
+            conn,
+            actor,
+            "admin_adjustments",
+            {
+                "actor_username": actor_username,
+                "target_username": target_username,
+                "source_document_type": source_document_type,
+                "created_from": created_from,
+                "created_to": created_to,
             },
+            limit,
         )
 
-    buffer = io_mod.StringIO()
-    writer = csv_mod.writer(buffer)
-    writer.writerow(
+    return _export_csv(
+        "adjustments.csv",
         [
             "created_at",
             "actor_username",
@@ -1270,15 +1284,8 @@ def export_adjustments_csv(
             "reason",
             "amount_fen",
             "credits",
-        ]
-    )
-    for row in rows:
-        writer.writerow([spreadsheet_safe_cell(str(value)) for value in row])
-    payload = buffer.getvalue().encode("utf-8")
-    return HttpResponse(
-        content=payload,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="adjustments.csv"'},
+        ],
+        rows,
     )
 
 
@@ -1495,31 +1502,44 @@ def _customer_scope(
         "recent_failure": "recent_failure",
         "inactive": "inactive",
     }[attention]
-    scope = (
-        CUSTOMER_FACTS_CTE
-        + f"""
-    , accounts AS (
-        SELECT aca.user_id, aca.id AS binding_id, u.username, u.display_name,
+    facts = CUSTOMER_FACTS
+    if user_id.strip():
+        facts = SINGLE_CUSTOMER_FACTS
+    elif len(clauses) > 1:
+        facts = SCOPED_CUSTOMER_FACTS
+    scope = f"""
+    WITH customers AS (
+        SELECT u.id, u.created_at, aca.id AS binding_id, u.username, u.display_name,
                aca.activated_at, COALESCE(ac.id, '') AS code_id,
                COALESCE(ac.masked_code, '账号注册') AS masked_code,
                {_CUSTOMER_STATUS_SQL} AS status, u.is_active, ac.status AS activation_status,
                COALESCE(w.available_credits, 0) AS available_credits,
-               COALESCE(w.reserved_credits, 0) AS reserved_credits,
-               COALESCE(recharge.total_fen, 0) AS total_fen, activity.last_at,
+               COALESCE(w.reserved_credits, 0) AS reserved_credits
+        {CUSTOMER_ACCOUNT_FROM}
+        WHERE {" AND ".join(clauses)}
+    ), {facts}, customer_scope AS (
+        SELECT u.id AS user_id, u.*,
+               COALESCE(recharge.total_fen, 0) AS total_fen, metrics.last_at,
                COALESCE(spend.month_credits, 0) AS month_credits,
                COALESCE(spend.credits_spent, 0) AS credits_spent,
-               COALESCE(recent.total_30d, 0) AS total_30d,
-               COALESCE(recent.succeeded_30d, 0) AS succeeded_30d,
-               COALESCE(recent.failed_30d, 0) AS failed_30d,
-               COALESCE(recent.failed_7d, 0) AS failed_7d,
-               COALESCE(w.available_credits, 0) < %s AS low_balance,
-               COALESCE(recent.failed_7d, 0) > 0 AS recent_failure,
+               COALESCE(metrics.total_30d, 0) AS total_30d,
+               COALESCE(metrics.succeeded_30d, 0) AS succeeded_30d,
+               COALESCE(metrics.failed_30d, 0) AS failed_30d,
+               COALESCE(metrics.failed_7d, 0) AS failed_7d,
+               COALESCE(metrics.generation_total, 0) AS generation_total,
+               COALESCE(metrics.generation_succeeded, 0) AS generation_succeeded,
+               COALESCE(metrics.generation_failed, 0) AS generation_failed,
+               COALESCE(metrics.generation_in_progress, 0) AS generation_in_progress,
+               COALESCE(metrics.generation_attention, 0) AS generation_attention,
+               u.available_credits < %s AS low_balance,
+               COALESCE(metrics.failed_7d, 0) > 0 AS recent_failure,
                {INACTIVE_SQL} AS inactive
-        {CUSTOMER_ACCOUNT_FROM}
-        {CUSTOMER_METRICS_JOINS}
+        FROM customers u
+        {CUSTOMER_METRICS_JOIN}
         LEFT JOIN (
             SELECT ro.user_id, SUM(ro.amount_fen) AS total_fen
-            FROM recharge_orders ro WHERE ro.status = 'PAID' AND {CASH_ORDER_ELIGIBLE}
+            FROM recharge_orders ro JOIN customers c ON c.id=ro.user_id
+            WHERE ro.status = 'PAID' AND {CASH_ORDER_ELIGIBLE}
             GROUP BY ro.user_id
         ) recharge ON recharge.user_id = u.id
         LEFT JOIN (
@@ -1529,15 +1549,14 @@ def _customer_scope(
                            date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
                            AT TIME ZONE 'Asia/Shanghai'
                    ) AS month_credits
-            FROM wallet_transactions WHERE type = 'SETTLE' GROUP BY user_id
+            FROM wallet_transactions WHERE type = 'SETTLE'
+              AND user_id IN (SELECT id FROM customers) GROUP BY user_id
         ) spend ON spend.user_id = u.id
-        WHERE {" AND ".join(clauses)}
-    ), customer_scope AS (
-        SELECT *, {selected} AS selected FROM accounts
+    ), selected_customers AS (
+        SELECT *, {selected} AS selected FROM customer_scope
     )
     """
-    )
-    return scope, [low_balance_threshold, *params], order_sql
+    return scope, [*params, low_balance_threshold], order_sql
 
 
 @router.get("/customers")
@@ -1604,20 +1623,16 @@ def list_customers(
                            COUNT(*) FILTER (WHERE low_balance) AS low_balance,
                            COUNT(*) FILTER (WHERE recent_failure) AS recent_failure,
                            COUNT(*) FILTER (WHERE inactive) AS inactive
-                    FROM customer_scope
+                    FROM selected_customers
                 ), page AS (
-                    SELECT * FROM customer_scope p WHERE selected
+                    SELECT * FROM selected_customers p WHERE selected
                     ORDER BY {order_sql} {PAGE_CLAUSE}
                 )
                 SELECT p.user_id, p.username, p.display_name, p.activated_at,
                        p.code_id, p.masked_code, p.status, p.available_credits, p.reserved_credits,
                        COALESCE(devices.slots_used, 0),
-                       COALESCE(usage.generation_total, 0) + COALESCE(oral_usage.total, 0),
-                       COALESCE(usage.generation_succeeded, 0) + COALESCE(oral_usage.succeeded, 0),
-                       COALESCE(usage.generation_failed, 0) + COALESCE(oral_usage.failed, 0),
-                       COALESCE(usage.generation_in_progress, 0)
-                           + COALESCE(oral_usage.in_progress, 0),
-                       COALESCE(usage.generation_attention, 0) + COALESCE(oral_usage.attention, 0),
+                       p.generation_total, p.generation_succeeded, p.generation_failed,
+                       p.generation_in_progress, p.generation_attention,
                        p.credits_spent, COALESCE(annotation.tags_json, '[]'::jsonb),
                        COALESCE(annotation.note, ''), COALESCE(annotation.owner_user_id, ''),
                        COALESCE(owner.username, ''), p.total_fen, p.last_at, p.month_credits,
@@ -1629,39 +1644,6 @@ def list_customers(
                 + "LEFT JOIN (SELECT user_id, COUNT(*) AS slots_used FROM customer_devices "
                 "  WHERE status = 'BOUND' GROUP BY user_id) devices "
                 "  ON devices.user_id = p.user_id "
-                "LEFT JOIN ("
-                "  SELECT gb.created_by_user_id AS user_id, "
-                "    COUNT(*) AS generation_total, "
-                "    COUNT(*) FILTER (WHERE gt.status = 'SUCCEEDED' "
-                "      AND gt.archive_status IN ('ARCHIVED', 'DIRECT')) AS generation_succeeded, "
-                "    COUNT(*) FILTER (WHERE gt.status IN ('FAILED', 'CANCELLED')) "
-                "      AS generation_failed, "
-                "    COUNT(*) FILTER (WHERE gt.status = 'SUBMISSION_UNCERTAIN' "
-                "      OR gt.archive_status = 'ARCHIVE_FAILED' "
-                "      OR gt.quality_status IN ("
-                "        'AUDIO_QUALITY_FAILED', 'VISUAL_QUALITY_FAILED'"
-                "      )) AS generation_attention, "
-                "    COUNT(*) FILTER (WHERE NOT ("
-                "      gt.status = 'SUCCEEDED' AND gt.archive_status IN ('ARCHIVED', 'DIRECT')"
-                "    ) AND gt.status NOT IN ('FAILED', 'CANCELLED', 'SUBMISSION_UNCERTAIN') "
-                "      AND gt.archive_status != 'ARCHIVE_FAILED' "
-                "      AND gt.quality_status NOT IN ("
-                "        'AUDIO_QUALITY_FAILED', 'VISUAL_QUALITY_FAILED'"
-                "      )) "
-                "      AS generation_in_progress "
-                "  FROM generation_batches gb "
-                "  JOIN generation_tasks gt ON gt.batch_id = gb.id "
-                "  GROUP BY gb.created_by_user_id"
-                ") usage ON usage.user_id = p.user_id "
-                "LEFT JOIN (SELECT owner_user_id AS user_id, COUNT(*) AS total, "
-                " COUNT(*) FILTER (WHERE status = 'SUCCEEDED') AS succeeded, "
-                " COUNT(*) FILTER (WHERE status IN ('FAILED', 'CANCELLED')) AS failed, "
-                " COUNT(*) FILTER (WHERE status IN "
-                " ('QUEUED', 'SUBMITTING', 'RUNNING', 'ARCHIVING')) AS in_progress, "
-                " COUNT(*) FILTER (WHERE status IN "
-                " ('SUBMISSION_UNCERTAIN', 'ARCHIVE_FAILED')) AS attention "
-                " FROM oral_tasks GROUP BY owner_user_id) oral_usage "
-                " ON oral_usage.user_id = p.user_id "
                 # 客户标注（方案 P2-3）：标签/备注/负责人。空标注不落行，LEFT JOIN
                 # 天然给出零值；负责人是管理员账号，取用户名供列表直接展示。
                 "LEFT JOIN customer_annotations annotation "
@@ -1773,8 +1755,8 @@ def customer_overview(user_id: str, actor: AdminReader) -> dict[str, object]:
             (user_id,),
         ).fetchall()
         events = conn.execute(
-            CUSTOMER_FACTS_CTE
-            + f"""
+            f"""
+            WITH customers AS (SELECT %s::text AS id), {CUSTOMER_TASK_FACTS}
             SELECT kind, id, at, label, credits FROM (
               SELECT 'recharge'::text AS kind, ro.id,
                 {utc_text_timestamp("ro.paid_at")} AS at,
@@ -1786,7 +1768,7 @@ def customer_overview(user_id: str, actor: AdminReader) -> dict[str, object]:
               SELECT 'generation', id, created_at,
                 label || CASE WHEN succeeded THEN ' · 成功'
                   WHEN failed THEN ' · 失败/待处理' ELSE ' · 处理中' END, NULL::bigint
-              FROM customer_task_facts WHERE user_id=%s
+              FROM customer_task_facts
               UNION ALL
               SELECT 'adjustment', aa.id, {utc_text_timestamp("aa.created_at")}, '人工调整',
                 COALESCE(ro.credits, tx.available_delta)::bigint
@@ -1850,10 +1832,6 @@ def export_customers_csv(
     识别出的客户在导出件里又失去对应关系。``username`` 与列表端点同为关键字，
     同时匹配用户名与公司名称。
     """
-    import csv as csv_mod
-    import hashlib as hashlib_mod
-    import io as io_mod
-
     if _sqlite_lane():
         raise _http(
             503,
@@ -1864,19 +1842,7 @@ def export_customers_csv(
     with AdminService(
         "CUSTOMER_SERVICE_UNAVAILABLE", "Customer management requires the PostgreSQL runtime."
     ).transaction() as conn:
-        decision = consume_rate_limit(
-            conn,
-            dimension=DIMENSION_CONTROL_EXPORT_ACCOUNT,
-            identifier=hashlib_mod.sha256(actor.user_id.encode("utf-8")).hexdigest(),
-            limit=control_export_account_limit(),
-            window_seconds=rate_limit_window_seconds(),
-        )
-        if not decision.allowed:
-            raise _http(
-                429,
-                "CONTROL_EXPORT_RATE_LIMITED",
-                "Too many ledger exports; retry after the cooldown.",
-            )
+        _check_export_limit(conn, actor)
         normalized_status = status.strip().upper() if status else ""
         low_balance_threshold = effective_low_balance_threshold(low_balance_threshold)
         scope, params, order_sql = _customer_scope(
@@ -1897,46 +1863,31 @@ def export_customers_csv(
             scope
             + f"""
             SELECT p.username, p.display_name, p.masked_code, p.activated_at, p.status
-            FROM customer_scope p WHERE selected ORDER BY {order_sql} LIMIT %s
+            FROM selected_customers p WHERE selected ORDER BY {order_sql} LIMIT %s
             """,
             (*params, max(1, min(limit, 5000))),
         ).fetchall()
-        write_audit(
-            BusinessConnection.postgres(conn),
-            actor=CurrentUser(
-                id=actor.user_id,
-                username=actor.username,
-                display_name=actor.display_name,
-                role=cast(Role, actor.role),
-            ),
-            action="control.export",
-            entity_type="control_ledger",
-            entity_id="customers",
-            metadata={
-                "filters": {
-                    "status": normalized_status,
-                    "username": username,
-                    "created_from": created_from,
-                    "created_to": created_to,
-                    "balance_min": balance_min,
-                    "balance_max": balance_max,
-                    "attention": attention,
-                    "low_balance_threshold": low_balance_threshold,
-                    "sort": sort,
-                    "direction": direction,
-                },
-                "limit": limit,
+        _audit_export(
+            conn,
+            actor,
+            "customers",
+            {
+                "status": normalized_status,
+                "username": username,
+                "created_from": created_from,
+                "created_to": created_to,
+                "balance_min": balance_min,
+                "balance_max": balance_max,
+                "attention": attention,
+                "low_balance_threshold": low_balance_threshold,
+                "sort": sort,
+                "direction": direction,
             },
+            limit,
         )
 
-    buffer = io_mod.StringIO()
-    writer = csv_mod.writer(buffer)
-    writer.writerow(["username", "display_name", "masked_code", "activated_at", "status"])
-    for row in rows:
-        writer.writerow([spreadsheet_safe_cell(str(value)) for value in row])
-    payload = buffer.getvalue().encode("utf-8")
-    return HttpResponse(
-        content=payload,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": 'attachment; filename="customers.csv"'},
+    return _export_csv(
+        "customers.csv",
+        ["username", "display_name", "masked_code", "activated_at", "status"],
+        rows,
     )

@@ -8,7 +8,7 @@
   （默认 100 积分，够一次最低消耗）+30；近 7 天无失败 +20；近 30 天有充值 +10。
   低于预警线（默认 40）= 需要运营介入的信号组合。
 
-数据全部来自既有 CUSTOMER_FACTS_CTE / CUSTOMER_METRICS_JOINS 聚合；两条阈值来自
+数据全部来自既有 CUSTOMER_FACTS / CUSTOMER_METRICS_JOIN 聚合；两条阈值来自
 runtime_settings 的运营参数（T29），与客户列表「余额不足」共用，本模块不新增表。
 批量赠送走既有逐户调账端点（前端按幂等键串行），不在服务端复制钱包写入逻辑。
 """
@@ -21,8 +21,8 @@ from fastapi import APIRouter
 from app.admin_auth_routes import AdminReader
 from app.admin_cash_evidence import CASH_ORDER_ELIGIBLE
 from app.admin_customer_metrics import (
-    CUSTOMER_FACTS_CTE,
-    CUSTOMER_METRICS_JOINS,
+    CUSTOMER_FACTS,
+    CUSTOMER_METRICS_JOIN,
     utc_text_timestamp,
 )
 from app.admin_customer_routes import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT
@@ -53,18 +53,18 @@ def health_rule(params: CustomerOpsParams) -> str:
 _STAGE_SQL = f"""
 CASE
   WHEN {utc_text_timestamp("u.created_at")} >= now()-interval '14 days' THEN 'new'
-  WHEN COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")})
+  WHEN COALESCE(metrics.last_at, {utc_text_timestamp("u.created_at")})
        >= now()-interval '30 days' THEN 'active'
-  WHEN COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")})
+  WHEN COALESCE(metrics.last_at, {utc_text_timestamp("u.created_at")})
        >= now()-interval '90 days' THEN 'dormant'
   ELSE 'churned'
 END
 """
 
 _HEALTH_SQL = """
-(CASE WHEN COALESCE(recent.succeeded_30d, 0) > 0 THEN 40 ELSE 0 END
+(CASE WHEN COALESCE(metrics.succeeded_30d, 0) > 0 THEN 40 ELSE 0 END
  + CASE WHEN COALESCE(w.available_credits, 0) > %s THEN 30 ELSE 0 END
- + CASE WHEN COALESCE(recent.failed_7d, 0) = 0 THEN 20 ELSE 0 END
+ + CASE WHEN COALESCE(metrics.failed_7d, 0) = 0 THEN 20 ELSE 0 END
  + CASE WHEN COALESCE(recharge.total_fen, 0) > 0
           AND recharge.last_at >= now()-interval '30 days' THEN 10 ELSE 0 END)
 """
@@ -88,20 +88,20 @@ def list_customer_lifecycle(
             ops_params = read_customer_ops_params(conn)
             balance_floor = ops_params["low_balance_threshold"]
             rows = conn.execute(
-                CUSTOMER_FACTS_CTE
-                + f""",
+                f"""
+                WITH
                 -- 只有在役客户的订单参与时间解析，其他账号的历史脏值不能影响这张表。
                 customers AS (
                   SELECT id, username, display_name, created_at
                   FROM users WHERE role = 'customer' AND is_active = 1
-                ), staged AS (
+                ), {CUSTOMER_FACTS}, staged AS (
                   SELECT u.id, u.username, COALESCE(u.display_name, ''),
                          {utc_text_timestamp("u.created_at")} AS created_at,
-                         COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")}),
+                         COALESCE(metrics.last_at, {utc_text_timestamp("u.created_at")}),
                          COALESCE(w.available_credits, 0),
                          COALESCE(recharge.total_fen, 0),
-                         COALESCE(recent.succeeded_30d, 0),
-                         COALESCE(recent.failed_30d, 0),
+                         COALESCE(metrics.succeeded_30d, 0),
+                         COALESCE(metrics.failed_30d, 0),
                          {_STAGE_SQL} AS stage,
                          {_HEALTH_SQL} AS health_score
                   FROM customers u
@@ -113,7 +113,7 @@ def list_customer_lifecycle(
                     WHERE ro.status = 'PAID' AND {CASH_ORDER_ELIGIBLE}
                     GROUP BY ro.user_id
                   ) recharge ON recharge.user_id = u.id
-                  {CUSTOMER_METRICS_JOINS}
+                  {CUSTOMER_METRICS_JOIN}
                 ), distribution AS (
                   SELECT stage, count(*) AS count,
                          min(health_score) AS min_score, max(health_score) AS max_score
@@ -186,9 +186,8 @@ def read_customer_retention(actor: AdminReader, months: int = 6) -> dict[str, ob
     try:
         with pg_transaction() as conn:
             rows = conn.execute(
-                CUSTOMER_FACTS_CTE
-                + f""",
-                cohorts AS (
+                f"""
+                WITH {CUSTOMER_FACTS}, cohorts AS (
                   SELECT u.id,
                          date_trunc('month',
                            COALESCE(
