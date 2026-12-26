@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, expect, expectTypeOf, it, vi } from "vitest";
 import {
+  type CustomerDeviceCredential,
+  type CustomerSessionCredential,
   cancelSourceFrameTask,
   clearAdminCsrfToken,
   createScriptVersion,
   createViralImportTask,
+  customerApproveDevicePairing,
   customerCreateRechargeOrder,
   customerCreateSubAccount,
+  customerDismissDevicePairing,
   customerForgotPassword,
   customerGetProfile,
   customerGetRechargeOrder,
@@ -50,6 +54,7 @@ import {
   listCustomers,
   listDevices,
   listSupportTickets,
+  renewSoftwareLicense,
   resumeActivationCode,
   resumeCustomer,
   retryGenerationRecord,
@@ -61,7 +66,13 @@ import {
   unbindDevice,
   updateCustomerUnitPrice,
 } from "./api.admin";
-import type { JsonBody, JsonResult, Route } from "./apiQuery";
+import type {
+  ConfirmationPath,
+  EmptyItem,
+  JsonBody,
+  JsonResult,
+  Route,
+} from "./apiQuery";
 import type { components, paths } from "./generated/api";
 import { measureContracts } from "./test/measureContracts";
 
@@ -571,6 +582,45 @@ it("按方法核对响应与请求体，排除不匹配的方法和多参数路�
   >();
   expectTypeOf<"/api/customer/password/forgot">().not.toExtend<Route<"get">>();
   expectTypeOf<"/api/task-references/:id/:id">().not.toExtend<Route<"get">>();
+  expectTypeOf<"/api/customer/device-pairings/:id/approve">().toExtend<
+    EmptyItem<"post">
+  >();
+  expectTypeOf<"/api/customer/sub-accounts/:id/password">().not.toExtend<
+    EmptyItem<"post">
+  >();
+  expectTypeOf<"/api/control/announcements/:id">().toExtend<
+    ConfirmationPath<"delete">
+  >();
+  expectTypeOf<"/api/control/customers/:id/unit-price">().not.toExtend<
+    ConfirmationPath<"post">
+  >();
+  expectTypeOf(customerApproveDevicePairing).parameters.toEqualTypeOf<
+    [CustomerDeviceCredential, string]
+  >();
+  expectTypeOf(customerGetRechargeOrder).parameters.toEqualTypeOf<
+    [CustomerSessionCredential, string]
+  >();
+  expectTypeOf(renewSoftwareLicense).parameters.toEqualTypeOf<
+    [string, string, string]
+  >();
+});
+
+it("设备审批和取消只携带设备凭据，取消丢弃旧版 JSON 回执", async () => {
+  const device = { kind: "device" as const, token: encoded };
+  await customerApproveDevicePairing(device, id);
+  expect(await customerDismissDevicePairing(device, id)).toBeUndefined();
+  const path = `/api/customer/device-pairings/${encoded}`;
+  expect(
+    requests().map(({ url, method, body }) => [url, method, body]),
+  ).toEqual([
+    [`${path}/approve`, "POST", undefined],
+    [path, "DELETE", undefined],
+  ]);
+  for (const { headers } of requests()) {
+    expect(headers.authorization).toBe(`Bearer ${encoded}`);
+    expect(headers["x-customer-web"]).toBeUndefined();
+    expect(headers["x-admin-csrf"]).toBeUndefined();
+  }
 });
 
 it("客户账务保留旧套餐缺省与订单编号，管理写入独立携带确认和清空值", async () => {

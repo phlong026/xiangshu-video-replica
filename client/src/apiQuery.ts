@@ -1,4 +1,4 @@
-import type { paths } from "./generated/api";
+import type { components, paths } from "./generated/api";
 
 // 旧调用方用省略表示缺省，不能把服务端可空字段扩大为允许显式 null。
 export type NonNullFields<T> = { [K in keyof T]: Exclude<T[K], null> };
@@ -48,6 +48,30 @@ export type JsonResult<
     ? T
     : never
   : never;
+
+// 只有不需要查询参数或请求体的操作才能只传路径参数。
+export type EmptyRoute<M extends Method> = {
+  [P in Route<M>]: Routes<M>[P] extends {
+    parameters: { query?: never };
+    requestBody?: never;
+  }
+    ? P
+    : never;
+}[Route<M>];
+
+export type EmptyItem<M extends Method> = Extract<EmptyRoute<M>, ItemPath<M>>;
+
+type Confirmation = components["schemas"]["AdminWriteContract"];
+export type ConfirmationPath<M extends "post" | "delete"> = {
+  [P in Extract<
+    ItemPath<M>,
+    `/api/control/${string}`
+  >]: Confirmation extends JsonBody<P, M>
+    ? keyof JsonBody<P, M> extends keyof Confirmation
+      ? P
+      : never
+    : never;
+}[Extract<ItemPath<M>, `/api/control/${string}`>];
 
 export function itemPath(template: string, id: string) {
   return template.replace("/:id", `/${encodeURIComponent(id)}`);

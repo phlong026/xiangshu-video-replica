@@ -5,6 +5,9 @@ import {
   type AdjustmentFilters,
   adjustmentQuery,
   type CamelFields,
+  type ConfirmationPath,
+  type EmptyItem,
+  type EmptyRoute,
   type GenerationRecordFilters,
   generationRecordsPath,
   getPath,
@@ -605,9 +608,13 @@ export type CharacterVersionInput = Required<
 
 // 仅用于工作台中无额外请求头、无自定义超时的 JSON 接口。
 // 路径参数统一编码。生成接口沿用自己的冲突提示，管理端和客户中心不共用凭据。
+type BodylessAction =
+  | [EmptyItem<"post">, string, "POST", number?]
+  | [EmptyItem<"delete">, string, "DELETE"];
+
 function workspaceRequests(request: typeof requestGenerationJson) {
   // 仅在生成契约缺失或业务需要收窄类型时显式指定泛型。
-  type GetPath = Exclude<Route<"get">, ItemPath<"get">>;
+  type GetPath = Exclude<EmptyRoute<"get">, ItemPath<"get">>;
   function get<P extends GetPath>(
     path: P,
     message: string,
@@ -617,19 +624,26 @@ function workspaceRequests(request: typeof requestGenerationJson) {
     return () => request<T>(path, message);
   }
 
-  function byId<P extends ItemPath<"get">>(
+  function byId<P extends EmptyItem<"get">>(
     path: P,
     message: string,
   ): (id: string) => Promise<JsonResult<P, "get">>;
   function byId<T, Id extends string = string>(
-    ...args:
-      | [ItemPath<"get">, string]
-      | [ItemPath<"post">, string, "POST"]
-      | [ItemPath<"delete">, string, "DELETE"]
+    ...args: [ItemPath<"get">, string] | BodylessAction
   ): (id: Id) => Promise<T>;
-  function byId<T>(path: string, message: string, method?: "POST" | "DELETE") {
+  function byId<T>(
+    path: string,
+    message: string,
+    method?: "POST" | "DELETE",
+    timeoutMs?: number,
+  ) {
     return async (id: string) =>
-      request<T>(itemPath(path, id), message, method ? { method } : {});
+      request<T>(
+        itemPath(path, id),
+        message,
+        method ? { method } : {},
+        timeoutMs,
+      );
   }
 
   function writeById<P extends ItemPath<"post">>(
@@ -655,7 +669,14 @@ function workspaceRequests(request: typeof requestGenerationJson) {
     return async (id: string, input: Input) =>
       request<Result>(itemPath(path, id), message, jsonBody(method, input));
   }
-  return { get, byId, writeById };
+  // 成功后仍需解析 JSON，保留原有错误处理与任务编号补全。
+  function discard(...args: BodylessAction) {
+    const run = byId<unknown>(...args);
+    return async (id: string) => {
+      await run(id);
+    };
+  }
+  return { get, byId, writeById, discard };
 }
 
 function jsonBody<M extends "POST" | "PUT" | "PATCH">(
@@ -667,6 +688,15 @@ function jsonBody<M extends "POST" | "PUT" | "PATCH">(
 
 const workspace = workspaceRequests(requestApiJson);
 const generation = workspaceRequests(requestGenerationJson);
+
+// 204 接口没有 JSON，错误仍走原有工作台文案。
+function removeById(path: EmptyItem<"delete">, message: string) {
+  return async (id: string) => {
+    const response = await requestApi(itemPath(path, id), { method: "DELETE" });
+    if (!response.ok)
+      throw new Error(await responseErrorMessage(response, message));
+  };
+}
 
 export async function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/health", "本地服务暂不可用");
@@ -776,13 +806,11 @@ export async function saveStudioSavedScript(
 }
 
 /** 删除一条我的文案。 */
-export async function deleteStudioSavedScript(scriptId: string): Promise<void> {
-  await requestApiJson<Schema["SavedScriptDeleteResponse"]>(
-    `/api/studio/saved-scripts/${encodeURIComponent(scriptId)}`,
-    "删除我的文案失败",
-    { method: "DELETE" },
-  );
-}
+export const deleteStudioSavedScript = workspace.discard(
+  "/api/studio/saved-scripts/:id",
+  "删除我的文案失败",
+  "DELETE",
+);
 
 export type ScriptFromAudioTask = Omit<
   Schema["ScriptFromAudioTaskResponse"],
@@ -1167,39 +1195,28 @@ export async function listOralTasks(limit = 20): Promise<OralTaskRecord[]> {
   return (await listOralTasksPage({ limit })).items;
 }
 
-export function getOralTask(taskId: string): Promise<OralTaskRecord> {
-  return requestApiJson(
-    `/api/oral/tasks/${encodeURIComponent(taskId)}`,
-    "读取口播任务失败",
-  );
-}
+export const getOralTask = workspace.byId<OralTaskRecord>(
+  "/api/oral/tasks/:id",
+  "读取口播任务失败",
+);
 
-function mutateOralTask(taskId: string, action: string, error: string) {
-  return requestApiJson<OralTaskRecord>(
-    `/api/oral/tasks/${encodeURIComponent(taskId)}/${action}`,
-    error,
-    { method: "POST" },
-  );
-}
+export const cancelOralTask = workspace.byId<OralTaskRecord>(
+  "/api/oral/tasks/:id/cancel",
+  "取消口播任务失败",
+  "POST",
+);
 
-export function cancelOralTask(taskId: string): Promise<OralTaskRecord> {
-  return mutateOralTask(taskId, "cancel", "取消口播任务失败");
-}
-
-export function retryOralTaskArchive(taskId: string): Promise<OralTaskRecord> {
-  return mutateOralTask(taskId, "archive-retry", "重试归档口播成片失败");
-}
+export const retryOralTaskArchive = workspace.byId<OralTaskRecord>(
+  "/api/oral/tasks/:id/archive-retry",
+  "重试归档口播成片失败",
+  "POST",
+);
 
 /** 把口播任务从本账号任务列表隐藏（服务端只写偏好，不取消任务、不动计费）。 */
-export async function deleteOralTask(taskId: string): Promise<void> {
-  const response = await requestApi(
-    `/api/oral/tasks/${encodeURIComponent(taskId)}`,
-    { method: "DELETE" },
-  );
-  if (!response.ok) {
-    throw new Error(await responseErrorMessage(response, "删除口播任务失败"));
-  }
-}
+export const deleteOralTask = removeById(
+  "/api/oral/tasks/:id",
+  "删除口播任务失败",
+);
 
 export async function getCurrentUser(): Promise<CurrentUser> {
   const user = await requestApiJson<unknown>("/api/auth/me", "身份验证失败");
@@ -1496,31 +1513,30 @@ export async function updateControlRuntimeSettings(
   );
 }
 
-export async function repairPaidRechargeLedger(
-  orderNo: string,
-  reason: string,
-): Promise<Schema["PaidLedgerRepairResponse"]> {
-  return requestControlJson(
-    `/api/control/recharge-orders/${encodeURIComponent(orderNo)}/repair-ledger`,
-    "补记已支付订单积分失败",
-    controlWriteInit("POST", {}, reason),
-    CLOUD_OP_TIMEOUT_MS,
-  );
+function rechargeAction<
+  P extends Extract<
+    ConfirmationPath<"post">,
+    `/api/control/recharge-orders/${string}`
+  >,
+>(path: P, message: string) {
+  return (orderNo: string, reason: string) =>
+    requestControlJson<JsonResult<P, "post">>(
+      itemPath(path, orderNo),
+      message,
+      controlWriteInit("POST", {}, reason),
+      CLOUD_OP_TIMEOUT_MS,
+    );
 }
 
-export async function syncControlRechargeOrder(
-  orderNo: string,
-  reason: string,
-): Promise<RechargeOrder> {
-  // A4（2026-09-02 评估）：手动查单现在执行管理端写契约
-  // （confirm + reason + 幂等键），服务端会落一条 payment.sync 审计行。
-  return requestControlJson(
-    `/api/control/recharge-orders/${encodeURIComponent(orderNo)}/sync`,
-    "同步充值订单失败",
-    controlWriteInit("POST", {}, reason),
-    CLOUD_OP_TIMEOUT_MS,
-  );
-}
+export const repairPaidRechargeLedger = rechargeAction(
+  "/api/control/recharge-orders/:id/repair-ledger",
+  "补记已支付订单积分失败",
+);
+
+export const syncControlRechargeOrder = rechargeAction(
+  "/api/control/recharge-orders/:id/sync",
+  "同步充值订单失败",
+);
 
 export async function downloadCustomersCsv(
   options: Omit<
@@ -1803,9 +1819,12 @@ export async function getRegenerationQuote(
   kind: "batch" | "task",
   sourceId: string,
 ): Promise<GenerationPriceQuote> {
-  const resource = kind === "batch" ? "generation-batches" : "generation-tasks";
+  const path =
+    kind === "batch"
+      ? "/api/generation-batches/:id/regeneration-quote"
+      : "/api/generation-tasks/:id/regeneration-quote";
   return requestGenerationJson(
-    `/api/${resource}/${encodeURIComponent(sourceId)}/regeneration-quote`,
+    itemPath(path, sourceId),
     "读取重新生成报价失败",
   );
 }
@@ -1826,15 +1845,10 @@ export async function renameGenerationBatch(
   );
 }
 
-export async function deleteGenerationBatch(batchId: string): Promise<void> {
-  const response = await requestApi(
-    `/api/generation-batches/${encodeURIComponent(batchId)}`,
-    { method: "DELETE" },
-  );
-  if (!response.ok) {
-    throw new Error(await responseErrorMessage(response, "删除批次失败"));
-  }
-}
+export const deleteGenerationBatch = removeById(
+  "/api/generation-batches/:id",
+  "删除批次失败",
+);
 
 export async function listGenerationBatches(
   filters: GenerationBatchListFilters = {},
@@ -1852,16 +1866,12 @@ export async function listGenerationBatches(
   );
 }
 
-export async function archiveGenerationTask(
-  taskId: string,
-): Promise<GenerationTask> {
-  return requestGenerationJson(
-    `/api/generation-tasks/${encodeURIComponent(taskId)}/archive`,
-    "保存结果暂未确认，请刷新任务核对；不会重新生成或扣费",
-    { method: "POST" },
-    RESULT_ARCHIVE_TIMEOUT_MS,
-  );
-}
+export const archiveGenerationTask = generation.byId<GenerationTask>(
+  "/api/generation-tasks/:id/archive",
+  "保存结果暂未确认，请刷新任务核对；不会重新生成或扣费",
+  "POST",
+  RESULT_ARCHIVE_TIMEOUT_MS,
+);
 
 export const retryGenerationTask = generation.writeById<
   GenerationTaskRetryInput,
@@ -2268,13 +2278,11 @@ export const reconcileUncertainTask = workspace.writeById<
 >("/api/generation-tasks/:id/reconcile", "任务对账失败");
 
 /** 取消仍在排队的生成批次；取消与计费终态均以服务端为准。 */
-export async function cancelGenerationBatch(batchId: string): Promise<void> {
-  await requestApiJson<unknown>(
-    `/api/generation-batches/${encodeURIComponent(batchId)}/cancel`,
-    "取消任务失败",
-    { method: "POST" },
-  );
-}
+export const cancelGenerationBatch = workspace.discard(
+  "/api/generation-batches/:id/cancel",
+  "取消任务失败",
+  "POST",
+);
 
 export const getGenerationReconcileOperation =
   workspace.byId<GenerationReconcileOperation>(
@@ -2336,15 +2344,7 @@ export async function createProject(name: string): Promise<Project> {
   );
 }
 
-export async function deleteProject(projectId: string): Promise<void> {
-  const response = await requestApi(
-    `/api/projects/${encodeURIComponent(projectId)}`,
-    { method: "DELETE" },
-  );
-  if (!response.ok) {
-    throw new Error(await responseErrorMessage(response, "删除项目失败"));
-  }
-}
+export const deleteProject = removeById("/api/projects/:id", "删除项目失败");
 
 export async function renameProject(
   projectId: string,
@@ -2638,15 +2638,10 @@ export async function bulkUpdateMaterials(
   );
 }
 
-export async function hideMaterial(materialId: string): Promise<void> {
-  const response = await requestApi(
-    `/api/studio/materials/${encodeURIComponent(materialId)}`,
-    { method: "DELETE" },
-  );
-  if (!response.ok) {
-    throw new Error(await responseErrorMessage(response, "移除素材失败"));
-  }
-}
+export const hideMaterial = removeById(
+  "/api/studio/materials/:id",
+  "移除素材失败",
+);
 
 export async function downloadMaterialAsset(
   assetId: string,
@@ -2886,16 +2881,12 @@ export async function publishCharacterVersion(
   );
 }
 
-export async function completeVideoUpload(
-  assetId: string,
-): Promise<CompletedUpload> {
-  return requestApiJson(
-    `/api/assets/${encodeURIComponent(assetId)}/complete`,
-    "参考视频预检失败",
-    { method: "POST" },
-    CLOUD_OP_TIMEOUT_MS,
-  );
-}
+export const completeVideoUpload = workspace.byId<CompletedUpload>(
+  "/api/assets/:id/complete",
+  "参考视频预检失败",
+  "POST",
+  CLOUD_OP_TIMEOUT_MS,
+);
 
 // The reference duration is never sent from here: the server already stores the
 // ffprobe measurement taken during upload, and echoing it back only risks a
@@ -6632,7 +6623,6 @@ type CustomerLoginResponse = Schema["LoginResponse"] & {
   device_token?: string;
 };
 export type CustomerDeviceListResponse = Schema["DeviceListResponse"];
-type CustomerPairingApproveResponse = Schema["PairingApproveResponse"];
 
 // Task list §10.1: the single SESSION_EXPIRED_EVENT of the internal lane is
 // split into expired / replaced / revoked so the customer workspace can show
@@ -7025,6 +7015,41 @@ async function customerJson<T>(
   return (await customerResponse<T>(url, options)).body;
 }
 
+function customerRead<P extends Exclude<EmptyRoute<"get">, ItemPath<"get">>>(
+  path: P,
+) {
+  return async (credential: CustomerSessionCredential) =>
+    (await customerResponse<ApiResult<P, "GET">>(path, { credential })).body;
+}
+
+// 单参数操作只允许契约中没有查询或请求体的路由。保留凭据种类和 204 语义。
+function customerItem<C extends CustomerCredential>() {
+  function run<P extends EmptyItem<"get">>(
+    path: P,
+  ): (credential: C, id: string) => Promise<ApiResult<P, "GET">>;
+  function run<P extends EmptyItem<"post">>(
+    path: P,
+    method: "POST",
+  ): (credential: C, id: string) => Promise<ApiResult<P, "POST">>;
+  function run(
+    path: EmptyItem<"delete">,
+    method: "DELETE",
+  ): (credential: C, id: string) => Promise<void>;
+  function run(path: string, method?: "POST" | "DELETE") {
+    return async (credential: C, id: string) => {
+      const body = await customerJson<unknown>(itemPath(path, id), {
+        credential,
+        method,
+      });
+      if (method !== "DELETE") return body;
+    };
+  }
+  return run;
+}
+
+const sessionItem = customerItem<CustomerSessionCredential>();
+const deviceItem = customerItem<CustomerDeviceCredential>();
+
 // 只有登录、切换设备需要依据状态码和重放头区分新会话与重试。
 async function customerResponse<T>(
   path: string,
@@ -7260,29 +7285,17 @@ export async function customerUnbindDevice(
 
 /** The first bound device approves a PENDING pairing request
  * (POST /api/customer/device-pairings/{id}/approve). */
-export async function customerApproveDevicePairing(
-  credential: CustomerDeviceCredential,
-  pairingId: string,
-): Promise<CustomerPairingApproveResponse> {
-  return customerJson("/api/customer/device-pairings/:id/approve", {
-    id: pairingId,
-    method: "POST",
-    credential,
-  });
-}
+export const customerApproveDevicePairing = deviceItem(
+  "/api/customer/device-pairings/:id/approve",
+  "POST",
+);
 
 /** Remove an invalid pending/approved pairing request from the customer's
  * active list while the server preserves its audit row. */
-export async function customerDismissDevicePairing(
-  credential: CustomerDeviceCredential,
-  pairingId: string,
-): Promise<void> {
-  await customerJson("/api/customer/device-pairings/:id", {
-    id: pairingId,
-    method: "DELETE",
-    credential,
-  });
-}
+export const customerDismissDevicePairing = deviceItem(
+  "/api/customer/device-pairings/:id",
+  "DELETE",
+);
 
 // CustomerActivationCodeReset / customerResetActivationCode 已删除（激活码方案废弃，2026-09-19）
 
@@ -7311,11 +7324,9 @@ function requireWalletPricing(wallet: OpenApiWalletSnapshot): WalletSnapshot {
 export type CustomerProfile = Schema["CustomerProfileResponse"];
 
 export type CustomerPasswordState = Schema["PasswordState"];
-export async function customerPasswordState(
-  credential: CustomerSessionCredential,
-) {
-  return customerJson("/api/customer/account/password", { credential });
-}
+export const customerPasswordState = customerRead(
+  "/api/customer/account/password",
+);
 export async function customerSetInitialPassword(
   credential: CustomerSessionCredential,
   input: JsonBody<"/api/customer/account/password", "post">,
@@ -7387,8 +7398,10 @@ export async function customerUpdateProfile(
 /** Phase 3b 功能权限载荷：null = 全允许（无权限行）。与后端
  * ``SetSubAccountPermissionsRequest`` 三字段一致（业务键见
  * ``sub_account_permissions.BUSINESS_FEATURES``）。 */
-export type CustomerSubAccountPermissions =
-  Schema["SetSubAccountPermissionsRequest"];
+export type CustomerSubAccountPermissions = JsonBody<
+  "/api/customer/sub-accounts/:id/permissions",
+  "put"
+>;
 
 export type CustomerSubAccount = {
   id: string;
@@ -7423,7 +7436,7 @@ export async function customerListSubAccounts(
 /** 缺省月度额度表示不限额，缺省功能权限表示全部允许。 */
 export async function customerCreateSubAccount(
   credential: CustomerSessionCredential,
-  input: NonNullFields<Schema["CreateSubAccountRequest"]>,
+  input: NonNullFields<JsonBody<"/api/customer/sub-accounts", "post">>,
 ): Promise<CustomerSubAccount> {
   return customerJson<CustomerSubAccount>("/api/customer/sub-accounts", {
     method: "POST",
@@ -7436,10 +7449,10 @@ export async function customerCreateSubAccount(
 export async function customerUpdateSubAccount(
   credential: CustomerSessionCredential,
   subAccountId: string,
-  input: NonNullFields<Schema["UpdateSubAccountRequest"]>,
+  input: NonNullFields<JsonBody<"/api/customer/sub-accounts/:id", "patch">>,
 ): Promise<CustomerSubAccount> {
   return customerJson<CustomerSubAccount>(
-    `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}`,
+    itemPath("/api/customer/sub-accounts/:id", subAccountId),
     { method: "PATCH", credential, body: input },
   );
 }
@@ -7450,7 +7463,7 @@ export async function customerSetSubAccountPassword(
   password: string,
 ): Promise<{ id: string; has_password: boolean }> {
   return customerJson<{ id: string; has_password: boolean }>(
-    `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}/password`,
+    itemPath("/api/customer/sub-accounts/:id/password", subAccountId),
     { method: "POST", credential, body: { password } },
   );
 }
@@ -7462,7 +7475,7 @@ export async function customerSetSubAccountQuota(
   monthlyQuotaCredits: number | null,
 ): Promise<CustomerSubAccount> {
   return customerJson<CustomerSubAccount>(
-    `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}/quota`,
+    itemPath("/api/customer/sub-accounts/:id/quota", subAccountId),
     {
       method: "PUT",
       credential,
@@ -7478,7 +7491,7 @@ export async function customerSetSubAccountPermissions(
   permissions: CustomerSubAccountPermissions,
 ): Promise<CustomerSubAccount> {
   return customerJson<CustomerSubAccount>(
-    `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}/permissions`,
+    itemPath("/api/customer/sub-accounts/:id/permissions", subAccountId),
     { method: "PUT", credential, body: permissions },
   );
 }
@@ -7488,11 +7501,8 @@ export async function customerDeleteSubAccount(
   subAccountId: string,
 ): Promise<{ id: string; deleted: boolean; is_active: boolean }> {
   return customerJson<{ id: string; deleted: boolean; is_active: boolean }>(
-    `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}`,
-    {
-      method: "DELETE",
-      credential,
-    },
+    itemPath("/api/customer/sub-accounts/:id", subAccountId),
+    { method: "DELETE", credential },
   );
 }
 
@@ -7712,41 +7722,23 @@ export type CustomerPaymentCode = Schema["CustomerPaymentCodeResponse"];
 
 /** Generate a display-only QR code for an owned pending recharge order.
  * Merchant credentials and signed protocol fields remain on the server. */
-export async function customerCreateRechargePaymentCode(
-  credential: CustomerSessionCredential,
-  orderNo: string,
-): Promise<CustomerPaymentCode> {
-  return customerJson("/api/customer/recharge-orders/:id/payment-code", {
-    id: orderNo,
-    method: "POST",
-    credential,
-  });
-}
+export const customerCreateRechargePaymentCode = sessionItem(
+  "/api/customer/recharge-orders/:id/payment-code",
+  "POST",
+);
 
 /** Poll a customer recharge order
  * (GET /api/customer/recharge-orders/{order_no}). */
-export async function customerGetRechargeOrder(
-  credential: CustomerSessionCredential,
-  orderNo: string,
-): Promise<RechargeOrder> {
-  return customerJson("/api/customer/recharge-orders/:id", {
-    id: orderNo,
-    credential,
-  });
-}
+export const customerGetRechargeOrder = sessionItem(
+  "/api/customer/recharge-orders/:id",
+);
 
 /** Close an unpaid recharge order. The server keeps the CLOSED row for
  * callback reconciliation and audit instead of physically deleting it. */
-export async function customerCloseRechargeOrder(
-  credential: CustomerSessionCredential,
-  orderNo: string,
-): Promise<void> {
-  await customerJson("/api/customer/recharge-orders/:id", {
-    id: orderNo,
-    method: "DELETE",
-    credential,
-  });
-}
+export const customerCloseRechargeOrder = sessionItem(
+  "/api/customer/recharge-orders/:id",
+  "DELETE",
+);
 
 // ---------------------------------------------------------------------------
 // 爆款视频（C4 重启）：抖音 / 视频号最近 7 天爆款参考库
@@ -8037,14 +8029,11 @@ export function listViralVideos(
 }
 
 /** 账号诊断的可用状态：免费额度是否还在、是否付费会员、单次价格。 */
-export function getAccountDiagnosisAvailability(): Promise<AccountDiagnosisAvailability> {
-  return requestApiJson(
+export const getAccountDiagnosisAvailability =
+  workspace.get<AccountDiagnosisAvailability>(
     "/api/account-diagnosis/availability",
     "账号诊断状态读取失败",
-    {},
-    10_000,
   );
-}
 
 /**
  * 发起一次账号诊断。
@@ -8083,16 +8072,10 @@ export function listAccountDiagnoses(
   );
 }
 
-export function getAccountDiagnosis(
-  reportId: string,
-): Promise<AccountDiagnosisResult> {
-  return requestApiJson(
-    `/api/account-diagnosis/${encodeURIComponent(reportId)}`,
-    "诊断报告读取失败",
-    {},
-    10_000,
-  );
-}
+export const getAccountDiagnosis = workspace.byId<AccountDiagnosisResult>(
+  "/api/account-diagnosis/:id",
+  "诊断报告读取失败",
+);
 
 /**
  * 关键词搜索爆款视频：服务端上游检索 → 封面归档自有存储 → 结果落库 → 返回。
@@ -8320,26 +8303,20 @@ export function createPromptOptimization(
     jsonBody("POST", input),
   );
 }
-export function getPromptOptimization(
-  id: string,
-): Promise<PromptOptimizeResult> {
-  return requestApiJson(
-    `/api/prompt-optimizations/${encodeURIComponent(id)}`,
-    "查询提示词优化失败",
-  );
-}
+export const getPromptOptimization = workspace.byId<PromptOptimizeResult>(
+  "/api/prompt-optimizations/:id",
+  "查询提示词优化失败",
+);
 /** Keep authentication material private; callers only get a session equality check. */
 export function capturePromptSession(): () => boolean {
   const token = workspaceAccessToken();
   return () => workspaceAccessToken() === token;
 }
 
-export function getViralImportTask(taskId: string): Promise<ViralImportTask> {
-  return requestApiJson(
-    `/api/viral/import-tasks/${encodeURIComponent(taskId)}`,
-    "读取导入任务失败",
-  );
-}
+export const getViralImportTask = workspace.byId<ViralImportTask>(
+  "/api/viral/import-tasks/:id",
+  "读取导入任务失败",
+);
 
 /** 按需取媒体：缺省音频优先；kind=video 时取低清视频（播放用）。 */
 export function fetchViralVideoMedia(
@@ -8528,21 +8505,17 @@ export async function createPublishAccount(
   );
 }
 
-export async function deletePublishAccount(accountId: string): Promise<void> {
-  await requestApiJson<Schema["PublishAccountDeleteResponse"]>(
-    `/api/studio/publish/accounts/${encodeURIComponent(accountId)}`,
-    "删除发布账号失败",
-    { method: "DELETE" },
-  );
-}
+export const deletePublishAccount = workspace.discard(
+  "/api/studio/publish/accounts/:id",
+  "删除发布账号失败",
+  "DELETE",
+);
 
-export async function verifyPublishAccount(accountId: string): Promise<void> {
-  await requestApiJson<Schema["PublishVerifyResponse"]>(
-    `/api/studio/publish/accounts/${encodeURIComponent(accountId)}/verify`,
-    "发起登录态校验失败",
-    { method: "POST" },
-  );
-}
+export const verifyPublishAccount = workspace.discard(
+  "/api/studio/publish/accounts/:id/verify",
+  "发起登录态校验失败",
+  "POST",
+);
 
 // 母账号可见子账号的密钥归属，旧响应可能不含归属字段。
 export type CustomerApiKey = OptionalFields<
@@ -8574,13 +8547,9 @@ export type CreatedCustomerApiKey = OptionalFields<
 >;
 // 累计退回包含失败和多暂扣后已退回可用余额的积分。
 export type CustomerCenterSummary = Schema["CustomerCenterSummaryResponse"];
-export async function customerGetCenterSummary(
-  credential: CustomerSessionCredential,
-) {
-  return customerJson("/api/customer/center-summary", {
-    credential,
-  });
-}
+export const customerGetCenterSummary = customerRead(
+  "/api/customer/center-summary",
+);
 export async function customerListApiKeys(
   credential: CustomerSessionCredential,
 ): Promise<
@@ -8624,16 +8593,10 @@ export async function customerRotateApiKey(
     idempotencyKey,
   });
 }
-export async function customerRevokeApiKey(
-  credential: CustomerSessionCredential,
-  id: string,
-): Promise<void> {
-  await customerJson("/api/customer/api-keys/:id", {
-    id,
-    credential,
-    method: "DELETE",
-  });
-}
+export const customerRevokeApiKey = sessionItem(
+  "/api/customer/api-keys/:id",
+  "DELETE",
+);
 export async function customerRevokeAllApiKeys(
   credential: CustomerSessionCredential,
 ) {
@@ -8697,13 +8660,7 @@ export type CustomerForgotPasswordResult = Schema["ForgotPasswordResponse"];
 
 export type CustomerPasswordResetResult = Schema["ResetPasswordResponse"];
 
-export async function customerEmailState(
-  credential: CustomerSessionCredential,
-) {
-  return customerJson("/api/customer/account/email", {
-    credential,
-  });
-}
+export const customerEmailState = customerRead("/api/customer/account/email");
 
 export async function customerSendEmailBindCode(
   credential: CustomerSessionCredential,
@@ -8832,7 +8789,7 @@ async function publishRecordAction(
   errorPrefix: string,
 ): Promise<PublishRecordItem> {
   return requestApiJson<{ record: PublishRecordItem }>(
-    `${PUBLISH_RECORDS_BASE}/${encodeURIComponent(recordId)}/${action}`,
+    itemPath(`${PUBLISH_RECORDS_BASE}/:id/${action}`, recordId),
     errorPrefix,
     { method: "POST" },
   ).then((payload) => payload.record);
@@ -8845,17 +8802,16 @@ export const retryPublishRecord = (recordId: string) =>
 export const syncPublishRecord = (recordId: string) =>
   publishRecordAction(recordId, "sync", "发起数据同步失败");
 
-export async function deletePublishRecord(recordId: string): Promise<void> {
-  await requestApiJson<Schema["PublishRecordDeleteResponse"]>(
-    `${PUBLISH_RECORDS_BASE}/${encodeURIComponent(recordId)}`,
-    "删除发布记录失败",
-    { method: "DELETE" },
-  );
-}
+export const deletePublishRecord = workspace.discard(
+  "/api/studio/publish/records/:id",
+  "删除发布记录失败",
+  "DELETE",
+);
 
-export async function getPublishSummary(): Promise<PublishSummary> {
-  return requestApiJson(`${PUBLISH_RECORDS_BASE}/summary`, "读取发布统计失败");
-}
+export const getPublishSummary = workspace.get<PublishSummary>(
+  "/api/studio/publish/records/summary",
+  "读取发布统计失败",
+);
 
 // ---------------------------------------------------------------- 全自动复刻（replica pipeline）
 
@@ -9086,15 +9042,11 @@ export function fetchReplicaPipeline(
   );
 }
 
-export function quoteReplicaPipeline(
-  pipelineId: string,
-): Promise<ReplicaPipelineQuote> {
-  return requestApiJson(
-    `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/quote`,
-    "报价获取失败",
-    { method: "POST" },
-  );
-}
+export const quoteReplicaPipeline = workspace.byId<ReplicaPipelineQuote>(
+  "/api/viral/replica-pipelines/:id/quote",
+  "报价获取失败",
+  "POST",
+);
 
 export function confirmReplicaPipeline(
   pipelineId: string,
@@ -9148,13 +9100,14 @@ export function regenerateReplicaPipeline(
   );
 }
 
-export function acceptPartialReplicaPipeline(pipelineId: string) {
-  return requestApiJson<{ pipelineId: string; status: string }>(
-    `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/accept-partial`,
-    "接受部分成果失败",
-    { method: "POST" },
-  );
-}
+export const acceptPartialReplicaPipeline = workspace.byId<{
+  pipelineId: string;
+  status: string;
+}>(
+  "/api/viral/replica-pipelines/:id/accept-partial",
+  "接受部分成果失败",
+  "POST",
+);
 
 export function resolveOralSubmission(
   idempotencyKey: string,
@@ -9166,12 +9119,8 @@ export function resolveOralSubmission(
   );
 }
 
-export function cancelReplicaPipeline(
-  pipelineId: string,
-): Promise<{ status: string }> {
-  return requestApiJson(
-    `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/cancel`,
-    "放弃任务失败",
-    { method: "POST" },
-  );
-}
+export const cancelReplicaPipeline = workspace.byId<{ status: string }>(
+  "/api/viral/replica-pipelines/:id/cancel",
+  "放弃任务失败",
+  "POST",
+);

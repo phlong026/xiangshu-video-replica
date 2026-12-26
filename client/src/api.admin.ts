@@ -31,16 +31,18 @@ import {
   type AdjustmentFilters,
   adjustmentQuery,
   type CamelFields,
+  type ConfirmationPath,
+  type EmptyItem,
   type GenerationRecordFilters,
   type GenerationRecordListOptions,
   generationRecordsPath,
   getPath,
   type ItemPath,
   itemPath,
-  type JsonBody,
   type NonNullFields,
   type QueryFields,
   type QueryOptions,
+  type Route,
 } from "./apiQuery";
 import { createControlRequest } from "./controlRequest";
 import type { components } from "./generated/api";
@@ -53,12 +55,11 @@ type AdminForm<T> = CamelFields<AdminFields<T>> & {
   idempotencyKey?: string;
 };
 
-export async function getCustomerPricing(): Promise<CustomerPricing> {
-  return adminJson(
-    "/api/control/settings/customer-pricing",
-    "读取积分价格失败",
-  );
-}
+export const getCustomerPricing = adminGet<CustomerPricing>(
+  "/api/control/settings/customer-pricing",
+  "读取积分价格失败",
+  adminJson,
+);
 
 export function updateCustomerPricing(
   config: CustomerCreditConfig,
@@ -137,12 +138,11 @@ import type {
 } from "./api";
 
 export type CustomerPaymentSettings = Pick<ControlSettings, "billing" | "zpay">;
-export async function getCustomerPaymentSettings(): Promise<CustomerPaymentSettings> {
-  return adminJson(
-    "/api/control/settings/customer-payments",
-    "读取支付配置失败",
-  );
-}
+export const getCustomerPaymentSettings = adminGet<CustomerPaymentSettings>(
+  "/api/control/settings/customer-payments",
+  "读取支付配置失败",
+  adminJson,
+);
 export type WechatSelfCheckResult = {
   ok: boolean;
   code: string | null;
@@ -220,14 +220,11 @@ export function reconcileAccountRecharge(
     key,
   );
 }
-export async function getAccountCreditSummary(
-  userId: string,
-): Promise<AccountCreditSummary> {
-  return adminJson(
-    `/api/control/customers/${encodeURIComponent(userId)}/account-summary`,
-    "读取账号查账失败",
-  );
-}
+export const getAccountCreditSummary = adminGetById<AccountCreditSummary>(
+  "/api/control/customers/:id/account-summary",
+  "读取账号查账失败",
+  adminJson,
+);
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const CSRF_HEADER = "X-Admin-CSRF";
@@ -392,19 +389,57 @@ export async function adminRead<T>(path: string, fallback: string): Promise<T> {
   return adminJson(path, fallback, { method: "GET" });
 }
 
-// 只有单个路径参数且请求体只有确认与原因的动作可以复用这个入口。
-type ControlPost = Extract<ItemPath<"post">, `/api/control/${string}`>;
-type AdminActionPath = {
-  [P in ControlPost]: Schema["AdminWriteContract"] extends JsonBody<P, "post">
-    ? keyof JsonBody<P, "post"> extends keyof Schema["AdminWriteContract"]
-      ? P
-      : never
-    : never;
-}[ControlPost];
-
-function adminAction<T>(path: AdminActionPath, fallback: string) {
+// 只接收契约中仅需确认和原因的操作。
+function adminAction<T>(
+  path: ConfirmationPath<"post">,
+  fallback: string,
+  requireKey: true,
+): (id: string, reason: string, idempotencyKey: string) => Promise<T>;
+function adminAction<T>(
+  path: ConfirmationPath<"post">,
+  fallback: string,
+): (id: string, reason: string, idempotencyKey?: string) => Promise<T>;
+function adminAction<T>(path: ConfirmationPath<"post">, fallback: string) {
   return async (id: string, reason: string, idempotencyKey?: string) =>
     adminWrite<T>(itemPath(path, id), {}, reason, fallback, idempotencyKey);
+}
+
+function adminFormAction<T>(
+  ...args:
+    | [ConfirmationPath<"delete">, string, "DELETE"]
+    | [ConfirmationPath<"post">, string, "POST"]
+) {
+  const [path, fallback, method] = args;
+  return async (input: {
+    id: string;
+    reason: string;
+    idempotencyKey?: string;
+  }) =>
+    adminWrite<T>(
+      itemPath(path, input.id),
+      {},
+      input.reason,
+      fallback,
+      input.idempotencyKey,
+      method,
+    );
+}
+
+// 旧接口保留省略 method 的读法，其余显式发 GET。
+function adminGet<T>(
+  path: Exclude<Route<"get">, ItemPath<"get">>,
+  message: string,
+  read: typeof adminRead = adminRead,
+) {
+  return () => read<T>(path, message);
+}
+
+function adminGetById<T>(
+  path: EmptyItem<"get">,
+  message: string,
+  read: typeof adminRead = adminRead,
+) {
+  return async (id: string) => read<T>(itemPath(path, id), message);
 }
 
 // provider_trade_no 只供 ZPay 使用，transaction_id 只供微信 Native 使用。
@@ -741,15 +776,11 @@ export function revealSoftwareLicense(id: string, key: string) {
   );
 }
 
-export function renewSoftwareLicense(id: string, reason: string, key: string) {
-  return adminWrite<{ authorized_until: string }>(
-    `/api/control/software-licenses/${encodeURIComponent(id)}/renew`,
-    {},
-    reason,
-    "续费失败",
-    key,
-  );
-}
+export const renewSoftwareLicense = adminAction<{ authorized_until: string }>(
+  "/api/control/software-licenses/:id/renew",
+  "续费失败",
+  true,
+);
 
 export async function createActivationCodeBatch(
   input: OptionalFields<
@@ -1039,33 +1070,16 @@ export async function listCustomers(
 
 /** 客户暂停 / 恢复（方案 P1 客户管理第 4 主操作）：
  *  暂停只禁止新登录与新任务并吊销当前会话，余额不动。走完整写契约。 */
-export async function suspendCustomer(
-  userId: string,
-  reason: string,
-  idempotencyKey: string,
-): Promise<{ user_id: string; is_active: number; session_revoked: boolean }> {
-  return adminWrite(
-    `/api/control/customers/${encodeURIComponent(userId)}/suspend`,
-    {},
-    reason,
-    "暂停客户失败",
-    idempotencyKey,
-  );
-}
+export const suspendCustomer = adminAction<{
+  user_id: string;
+  is_active: number;
+  session_revoked: boolean;
+}>("/api/control/customers/:id/suspend", "暂停客户失败", true);
 
-export async function resumeCustomer(
-  userId: string,
-  reason: string,
-  idempotencyKey: string,
-): Promise<{ user_id: string; is_active: number }> {
-  return adminWrite(
-    `/api/control/customers/${encodeURIComponent(userId)}/resume`,
-    {},
-    reason,
-    "恢复客户失败",
-    idempotencyKey,
-  );
-}
+export const resumeCustomer = adminAction<{
+  user_id: string;
+  is_active: number;
+}>("/api/control/customers/:id/resume", "恢复客户失败", true);
 
 // ---------------------------------------------------------------------------
 // 价格试算（方案 P1 价格与套餐）：POST /api/control/billing/quote
@@ -1117,14 +1131,10 @@ export type CustomerUnitPrice = RequiredFields<
 >;
 
 /** Read the effective sale price for one activated customer. */
-export async function fetchCustomerUnitPrice(
-  userId: string,
-): Promise<CustomerUnitPrice> {
-  return adminRead(
-    `/api/control/customers/${encodeURIComponent(userId)}/unit-price`,
-    "读取客户单价失败",
-  );
-}
+export const fetchCustomerUnitPrice = adminGetById<CustomerUnitPrice>(
+  "/api/control/customers/:id/unit-price",
+  "读取客户单价失败",
+);
 
 /**
  * Set a customer's sale price in fen, or pass null to restore the global
@@ -1181,34 +1191,23 @@ export interface CustomerOwnerCandidate {
 }
 
 /** Read one customer's annotation; a missing row degrades to zero values. */
-export async function fetchCustomerAnnotation(
-  userId: string,
-): Promise<CustomerAnnotation> {
-  return adminRead(
-    `/api/control/customers/${encodeURIComponent(userId)}/annotation`,
-    "读取客户标注失败",
-  );
-}
+export const fetchCustomerAnnotation = adminGetById<CustomerAnnotation>(
+  "/api/control/customers/:id/annotation",
+  "读取客户标注失败",
+);
 
 /**
  * 负责人候选：启用中的管理员账号（服务端排除审计员——审计员只读，
  * 不成为负责人）。
  */
-export async function listCustomerOwnerCandidates(): Promise<{
+export const listCustomerOwnerCandidates = adminGet<{
   items: CustomerOwnerCandidate[];
-}> {
-  return adminRead(
-    "/api/control/customers/owner-candidates",
-    "读取负责人候选失败",
-  );
-}
+}>("/api/control/customers/owner-candidates", "读取负责人候选失败");
 
 /** 已用过的标签及使用客户数：列表筛选与批量打标签的候选。 */
-export async function listCustomerTags(): Promise<{
+export const listCustomerTags = adminGet<{
   items: Array<{ tag: string; count: number }>;
-}> {
-  return adminRead("/api/control/customers/tags", "读取标签失败");
-}
+}>("/api/control/customers/tags", "读取标签失败");
 
 export interface BatchAnnotationResult {
   results: Array<{ user_id: string; ok: boolean; message: string }>;
@@ -1496,20 +1495,10 @@ export async function updateAnnouncement(
   );
 }
 
-export async function deleteAnnouncement(input: {
+export const deleteAnnouncement = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; deleted: boolean }> {
-  return adminWrite(
-    `/api/control/announcements/${encodeURIComponent(input.id)}`,
-    {},
-    input.reason,
-    "下线公告失败",
-    input.idempotencyKey,
-    "DELETE",
-  );
-}
+  deleted: boolean;
+}>("/api/control/announcements/:id", "下线公告失败", "DELETE");
 
 // --- 平台培训素材库（2026-12-23 改版：外链跳转 + 多级文件夹）------------------
 
@@ -1555,14 +1544,10 @@ export async function listTrainingMaterials(
 }
 
 /** 展示配置（KV）：管理端读写，客户端只读白名单键。 */
-export async function getDisplaySetting(
-  key: string,
-): Promise<{ key: string; value: string }> {
-  return adminRead(
-    `/api/admin/settings/display/${encodeURIComponent(key)}`,
-    "读取展示配置失败",
-  );
-}
+export const getDisplaySetting = adminGetById<{ key: string; value: string }>(
+  "/api/admin/settings/display/:id",
+  "读取展示配置失败",
+);
 
 export async function updateDisplaySetting(input: {
   key: string;
@@ -1632,20 +1617,10 @@ export async function updateTrainingMaterial(
   );
 }
 
-export async function deleteTrainingMaterial(input: {
+export const deleteTrainingMaterial = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; deleted: boolean }> {
-  return adminWrite(
-    `/api/control/training-materials/${encodeURIComponent(input.id)}`,
-    {},
-    input.reason,
-    "删除培训素材失败",
-    input.idempotencyKey,
-    "DELETE",
-  );
-}
+  deleted: boolean;
+}>("/api/control/training-materials/:id", "删除培训素材失败", "DELETE");
 
 export async function createTrainingMaterialFolder(
   input: AdminForm<
@@ -1685,20 +1660,10 @@ export async function updateTrainingMaterialFolder(
   );
 }
 
-export async function deleteTrainingMaterialFolder(input: {
+export const deleteTrainingMaterialFolder = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; deleted: boolean }> {
-  return adminWrite(
-    `/api/control/training-materials/folders/${encodeURIComponent(input.id)}`,
-    {},
-    input.reason,
-    "删除文件夹失败",
-    input.idempotencyKey,
-    "DELETE",
-  );
-}
+  deleted: boolean;
+}>("/api/control/training-materials/folders/:id", "删除文件夹失败", "DELETE");
 
 // --- M3 客户运营 v2（ADM-10）--------------------------------------------------
 
@@ -1743,9 +1708,10 @@ export interface CustomerOpsParams {
   rule: string;
 }
 
-export async function getCustomerOpsParams(): Promise<CustomerOpsParams> {
-  return adminRead("/api/control/customer-ops-params", "读取运营参数失败");
-}
+export const getCustomerOpsParams = adminGet<CustomerOpsParams>(
+  "/api/control/customer-ops-params",
+  "读取运营参数失败",
+);
 
 export async function updateCustomerOpsParams(
   input: AdminForm<Schema["CustomerOpsParamsRequest"]>,
@@ -1808,9 +1774,10 @@ export interface WorkerObservations {
   rule: string;
 }
 
-export async function listWorkerObservations(): Promise<WorkerObservations> {
-  return adminRead("/api/control/worker-observations", "读取队列观测失败");
-}
+export const listWorkerObservations = adminGet<WorkerObservations>(
+  "/api/control/worker-observations",
+  "读取队列观测失败",
+);
 
 // --- 全自动复刻编排任务（管理端只读）------------------------------------------
 
@@ -1910,14 +1877,9 @@ export async function globalSearch(
 }
 
 /** 菜单显隐用：开关关闭时「发布成效」不出现在侧边栏。 */
-export async function readPublishStatsEnabled(): Promise<{
+export const readPublishStatsEnabled = adminGet<{
   enabled: boolean;
-}> {
-  return adminRead(
-    "/api/control/publish-stats/enabled",
-    "读取发布成效开关失败",
-  );
-}
+}>("/api/control/publish-stats/enabled", "读取发布成效开关失败");
 
 export async function setPublishStatsEnabled(input: {
   enabled: boolean;
@@ -1934,19 +1896,10 @@ export async function setPublishStatsEnabled(input: {
   );
 }
 
-export async function syncPublishStats(input: {
+export const syncPublishStats = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; stats: PublishStatsItem["stats"] }> {
-  return adminWrite(
-    `/api/control/publish-stats/${encodeURIComponent(input.id)}/sync`,
-    {},
-    input.reason,
-    "同步发布效果失败",
-    input.idempotencyKey,
-  );
-}
+  stats: PublishStatsItem["stats"];
+}>("/api/control/publish-stats/:id/sync", "同步发布效果失败", "POST");
 
 // --- ADM-23 客户队列留存 -------------------------------------------------------
 
@@ -2000,14 +1953,9 @@ export interface TicketHandler {
 }
 
 /** 可指派的工单负责人：启用中的管理员。 */
-export async function listTicketHandlers(): Promise<{
+export const listTicketHandlers = adminGet<{
   items: TicketHandler[];
-}> {
-  return adminRead(
-    "/api/control/support-tickets/handlers",
-    "读取可指派负责人失败",
-  );
-}
+}>("/api/control/support-tickets/handlers", "读取可指派负责人失败");
 
 export async function listSupportTickets(
   options: QueryOptions<"/api/control/support-tickets"> = {},
@@ -2411,9 +2359,10 @@ export type AdminAlertsOverview = Omit<Schema["AlertsOverview"], "items"> & {
   items: AdminAlertOverviewItem[];
 };
 
-export async function getAlertsOverview(): Promise<AdminAlertsOverview> {
-  return adminRead("/api/control/alerts/overview", "读取告警总览失败");
-}
+export const getAlertsOverview = adminGet<AdminAlertsOverview>(
+  "/api/control/alerts/overview",
+  "读取告警总览失败",
+);
 
 // ---------------------------------------------------------------------------
 // 失败率告警（方案 P1-5）—— GET /api/control/alerts/failure-rate
@@ -2427,9 +2376,10 @@ export type AdminFailureRateReport = Schema["FailureRateReport"];
  * 近 1 小时失败率报告（「通知与告警」页）。只读端点（AdminReader），
  * 不走写契约；`alerting` 为真表示已有类型越过阈值且样本量达标。
  */
-export async function getFailureRateAlerts(): Promise<AdminFailureRateReport> {
-  return adminRead("/api/control/alerts/failure-rate", "读取失败率告警失败");
-}
+export const getFailureRateAlerts = adminGet<AdminFailureRateReport>(
+  "/api/control/alerts/failure-rate",
+  "读取失败率告警失败",
+);
 
 // ---------------------------------------------------------------------------
 // 通知与告警设置（方案 P2-4）—— /api/control/settings/alerts
@@ -2468,19 +2418,18 @@ export interface AlertRecipientCandidate {
   role: string;
 }
 
-export function getAlertSettings(): Promise<AlertSettings> {
-  return adminRead("/api/control/settings/alerts", "读取告警设置失败");
-}
+export const getAlertSettings = adminGet<AlertSettings>(
+  "/api/control/settings/alerts",
+  "读取告警设置失败",
+);
 
 /** 可作接收人的账号：启用中的管理员与审计员（读侧，普通管理员可见）。 */
-export function listAlertRecipientCandidates(): Promise<{
+export const listAlertRecipientCandidates = adminGet<{
   items: AlertRecipientCandidate[];
-}> {
-  return adminRead(
-    "/api/control/settings/alerts/recipient-candidates",
-    "读取告警接收人候选失败",
-  );
-}
+}>(
+  "/api/control/settings/alerts/recipient-candidates",
+  "读取告警接收人候选失败",
+);
 
 /**
  * 全量更新告警设置（写契约：confirm + reason + 幂等键，旧值 / 新值入审计）。
@@ -2514,12 +2463,10 @@ export type RegistrationBonusFields = Pick<
   "bonus_credits"
 >;
 
-export function getRegistrationBonusSettings(): Promise<RegistrationBonusSettings> {
-  return adminRead(
-    "/api/control/settings/registration-bonus",
-    "读取注册赠送设置失败",
-  );
-}
+export const getRegistrationBonusSettings = adminGet<RegistrationBonusSettings>(
+  "/api/control/settings/registration-bonus",
+  "读取注册赠送设置失败",
+);
 
 /**
  * 全量更新注册赠送积分（写契约：confirm + reason + 幂等键，旧值 / 新值
@@ -2575,9 +2522,10 @@ export interface TeamMemberCreateFields
 export interface TeamMemberUpdateFields
   extends NonNullFields<AdminFields<Schema["TeamMemberUpdateRequest"]>> {}
 
-export function listTeamMembers(): Promise<{ items: TeamMember[] }> {
-  return adminRead("/api/control/team/members", "读取团队成员失败");
-}
+export const listTeamMembers = adminGet<{ items: TeamMember[] }>(
+  "/api/control/team/members",
+  "读取团队成员失败",
+);
 
 export function createTeamMember(
   fields: TeamMemberCreateFields,
@@ -2704,14 +2652,10 @@ export async function getAdminGenerationRecordThumbnail(
  * 审计（external_call.response_view），因此不做缓存、不自动调用，只在
  * 运营显式点击时读取；审计员角色被服务端 403 拦截，界面据此隐藏入口。
  */
-export async function getExternalCallResponse(
-  callId: string,
-): Promise<AdminExternalCallResponse> {
-  return adminRead(
-    `/api/control/external-calls/${encodeURIComponent(callId)}/response`,
-    "读取调用原始响应失败",
-  );
-}
+export const getExternalCallResponse = adminGetById<AdminExternalCallResponse>(
+  "/api/control/external-calls/:id/response",
+  "读取调用原始响应失败",
+);
 
 export interface FirstFrameReconcileResult {
   task_id: string;
@@ -3082,9 +3026,10 @@ export type ViralRuntimeControls = OptionalFields<
   >;
 };
 
-export async function fetchViralRuntimeControls(): Promise<ViralRuntimeControls> {
-  return adminRead("/api/control/settings/viral", "读取爆款视频运行状态失败");
-}
+export const fetchViralRuntimeControls = adminGet<ViralRuntimeControls>(
+  "/api/control/settings/viral",
+  "读取爆款视频运行状态失败",
+);
 
 export async function updateViralRuntimeControls(
   controls: Pick<
@@ -3152,12 +3097,10 @@ export type ViralCollectionEstimate = {
   totalCostFen: null;
   note: string;
 };
-export function estimateViralCollection(): Promise<ViralCollectionEstimate> {
-  return adminRead(
-    "/api/control/viral/collection/estimate",
-    "读取采集预估失败",
-  );
-}
+export const estimateViralCollection = adminGet<ViralCollectionEstimate>(
+  "/api/control/viral/collection/estimate",
+  "读取采集预估失败",
+);
 
 export async function collectViralNow(
   reason: string,
@@ -3563,9 +3506,11 @@ export type DashboardSummary = {
   };
 };
 
-export async function getDashboardSummary(): Promise<DashboardSummary> {
-  return adminJson("/api/control/dashboard/summary", "读取仪表盘失败");
-}
+export const getDashboardSummary = adminGet<DashboardSummary>(
+  "/api/control/dashboard/summary",
+  "读取仪表盘失败",
+  adminJson,
+);
 
 // ---------------------------------------------------------------------------
 // 付费探针（管理端入口）—— POST /api/control/settings/providers/{provider}/paid-test
@@ -3759,9 +3704,10 @@ export interface RecentExport {
 }
 
 /** 最近 10 次导出（谁、何时、什么范围），来自导出审计（整改 T42）。 */
-export async function listRecentExports(): Promise<{ items: RecentExport[] }> {
-  return adminRead("/api/control/reports/exports/recent", "读取导出记录失败");
-}
+export const listRecentExports = adminGet<{ items: RecentExport[] }>(
+  "/api/control/reports/exports/recent",
+  "读取导出记录失败",
+);
 
 export async function exportSummaryReportCsv(
   input: BillingReportExportInput & { kind: "business" | "funds" },
