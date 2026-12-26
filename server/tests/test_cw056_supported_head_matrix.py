@@ -132,7 +132,7 @@ REPO_ROOT = SERVER_DIR.parent
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
 # 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
 # 十类来源各自处理新增、更正和清空，共用活动窗口表与带归属的活动视图。
-HEAD_REVISION = "20261226T1400_failure_events"
+HEAD_REVISION = "20261226T1500_task_time"
 
 
 @pytest.mark.pg
@@ -490,7 +490,7 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "foreign_keys": 236,
     "identity_columns": 0,
     "jsonb_columns": 18,
-    "partial_indexes": 66,
+    "partial_indexes": 75,
     "primary_keys": 150,
     "sequences": 8,
     "tables": 150,
@@ -790,7 +790,8 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 直接从新流水提取授权，PG16 往返复核表结构和触发器数量不变。
 # 钱包密钥索引仅覆盖非空凭据，部分索引增加一个。
 # 客户七日失败统计新增任务部分索引，PG16 升降级后计数与摘要一致。
-HEAD_SCHEMA_DIGEST = "55c38a35777b460ecdb3daabec67ce97b688ce8650e8d0e2ac039e23850c127c"
+# 生命周期成功时间键新增九个部分索引，PG16 升降级往返核验。
+HEAD_SCHEMA_DIGEST = "1be0a9cbbe0b9bb90de9a8b203ec32aa26077bb0caf4913ee4b28a384dde411d"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
