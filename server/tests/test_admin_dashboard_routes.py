@@ -329,7 +329,11 @@ def test_global_todos_match_their_target_lists(
                     to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
             """
         )
-    todos = client.get("/api/control/dashboard/summary", headers=admin_headers).json()["todos"]
+    updated = client.get("/api/control/dashboard/summary", headers=admin_headers).json()
+    assert updated["today"]["recharge_fen"] == payload["today"]["recharge_fen"] == 10000
+    assert updated["today"]["recharge_orders"] == payload["today"]["recharge_orders"] == 1
+    todos = updated["todos"]
+    assert todos["frozen_billing_reviews"] == 0
     # 已解决工单不计入「未结案」。
     assert todos["open_tickets"] == 2
     assert todos["pending_orders"] == 1

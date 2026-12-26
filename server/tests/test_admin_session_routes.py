@@ -2552,6 +2552,77 @@ def test_admin_viral_discovery_details_drilldown(client: TestClient, route_state
     assert bad.json()["detail"]["code"] == "VIRAL_SEARCH_DATE_INVALID"
 
 
+def test_video_details_scope_history_and_pagination(client: TestClient, route_state: str) -> None:
+    path = "/api/control/viral/videos/douyin/v:1/details"
+    assert client.get(path).status_code == 401
+    headers = _admin_session(client, "auditor_u")
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO viral_videos(platform,video_id,title,author,native_json) VALUES
+            ('douyin','v:1','目标','作者',
+                '{"share_url":"https://www.douyin.com/v/1","source_description":"原文"}'),
+            ('douyin','private','私有','作者','{}'),
+            ('douyin','related','关联','作者','{}');
+            INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,metadata_json)
+            VALUES ('import','admin_u','viral_video.admin_link_import',
+                    'viral_video','douyin:v:1','{}');
+            INSERT INTO users(id,username,display_name,role,parent_user_id,account_type)
+            VALUES ('sub','sub','子账号','user','customer_u','SUB');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at,reserved_credits,
+                charged_credits,revenue_fen)
+            SELECT id,actor,service,'viral',source,'{}','call',1,'SUCCEEDED',
+                   '2026-09-22T01:00:00Z',3,3,amount
+            FROM (VALUES
+                ('z','sub','viral_copy','viral-copy:customer_u:douyin:v:1',NULL),
+                ('y','admin_u','viral_detail','viral-detail:admin_u:douyin:v:1',10),
+                ('x','customer_u','viral_detail','viral-detail:customer_u:douyin:v:1',20),
+                ('wrong','sub','viral_detail','viral-detail:sub:douyin:v:1',99),
+                ('suffix','sub','viral_detail','viral-detail:customer_u:douyin:a:douyin:v:1',99),
+                ('other','sub','viral_detail','viral-detail:customer_u:wechat_channels:v:1',99)
+            ) AS grants(id,actor,service,source,amount);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            VALUES ('paid','admin_u','SETTLE',0,-3,'y',1,'paid','internal')
+        """)
+        _managed_video_source(conn, "related")
+        grants = conn.execute("""
+            SELECT operation_id,wallet_owner_id,actor_user_id
+            FROM admin_video_authorizations
+            WHERE platform='douyin' AND video_id='v:1'
+            ORDER BY completed_at DESC,operation_id DESC
+        """).fetchall()
+        assert grants == [
+            ("z", "customer_u", "sub"),
+            ("y", "admin_u", "admin_u"),
+            ("x", "customer_u", "customer_u"),
+        ]
+    assert client.get(path.replace("v:1", "private"), headers=headers).status_code == 404
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sourceDescription"] == "原文"
+    assert body["originalUrl"] == "https://www.douyin.com/v/1"
+    assert "native_json" not in body["video"]
+    assert [row["video_id"] for row in body["relatedVideos"]] == ["related"]
+    business = body["business"]
+    assert business["customerTotal"] == business["detailAccounts"] == 2
+    assert business["copyAccounts"] == business["unknownRevenueOperations"] == 1
+    assert business["chargedCredits"] == 9 and business["knownRevenueFen"] == 30
+    first, second = business["customers"]
+    assert first["walletOwnerId"] == "customer_u" and first["revenueFen"] is None
+    assert [actor["id"] for actor in first["actors"]] == ["sub", "customer_u"]
+    assert second["walletOwnerId"] == "admin_u" and second["revenueFen"] == 10
+    for offset, expected in enumerate([first, second]):
+        page = client.get(path, headers=headers, params={"offset": offset, "limit": 1})
+        assert page.json()["business"] == {
+            **business,
+            "offset": offset,
+            "limit": 1,
+            "customers": [expected],
+        }
+
+
 def test_viral_business_detail_shares_master_authorization_and_separates_audio(
     client: TestClient, route_state: str
 ) -> None:
@@ -2723,7 +2794,13 @@ def test_video_grants_follow_late_settlement_without_counting_reads(client, rout
     def detail_count():
         result = client.get("/api/control/viral/videos?sort=usage", headers=headers)
         assert result.status_code == 200, result.text
-        return result.json()["items"][0]["usage_detail_count"]
+        count = result.json()["items"][0]["usage_detail_count"]
+        detail = client.get(
+            "/api/control/viral/videos/douyin/admin-video%2Fopaque%3Did/details", headers=headers
+        )
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["business"]["detailAccounts"] == count
+        return count
 
     with psycopg.connect(route_state) as conn:
         conn.execute("""

@@ -1949,6 +1949,45 @@ def test_wrong_settlement_owner_blocks_legacy_parent_grant(route_state: str) -> 
         conn.rollback()
 
 
+def test_batch_writer_handoff_preserves_ledger_order_and_grants(route_state: str) -> None:
+    """两个连接轮换钱包，序号必须跟随钱包写入顺序，回滚不能留下授权。"""
+    with psycopg.connect(route_state) as a, psycopg.connect(route_state) as b:
+        for writer in (a, b):
+            writer.execute("SET lock_timeout='5s'")
+        a.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'swap-'||i,'customer_u','viral_detail','viral',
+                'viral-detail:'||owner||':douyin:'||i,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES (1,'customer_u'),(2,'internal_u'),(3,'customer_u'),
+                         (4,'internal_u'),(5,'customer_u')) v(i,owner)
+        """)
+        a.commit()
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            VALUES ('swap-'||%s,%s,'SETTLE',0,-3,'swap-'||%s,1,'swap-'||%s,'internal',
+                    '2025-01-23T01:02:03Z')
+        """
+        a.execute(insert, (1, CUSTOMER_USER_ID, 1, 1))
+        b.execute(insert, (2, INTERNAL_USER_ID, 2, 2))
+        assert b.execute(
+            "SELECT settlement_id FROM admin_video_settlements WHERE settlement_id LIKE 'swap-%'"
+        ).fetchall() == [("swap-2",)]
+        a.commit()
+        b.commit()
+        b.execute(insert, (3, CUSTOMER_USER_ID, 3, 3))
+        a.execute(insert, (4, INTERNAL_USER_ID, 4, 4))
+        a.rollback()
+        b.commit()
+        a.execute(insert, (5, CUSTOMER_USER_ID, 5, 5))
+        assert a.execute("""
+            SELECT w.id,s.video_id FROM wallet_transactions w
+            JOIN admin_video_settlements s ON s.settlement_id=w.id AND s.wallet_owner_id=w.user_id
+            WHERE w.id LIKE 'swap-%' ORDER BY w.user_id,w.ledger_sequence
+        """).fetchall() == [("swap-1", "1"), ("swap-3", "3"), ("swap-5", "5"), ("swap-2", "2")]
+
+
 def test_batch_replay_preserves_per_wallet_activity_and_owner(route_state: str) -> None:
     """批量导入夹杂重放与历史补录，拒绝将代扣授权转给操作人。"""
     with psycopg.connect(route_state) as conn:

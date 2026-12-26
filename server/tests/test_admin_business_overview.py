@@ -756,12 +756,15 @@ def test_funds_summary_breaks_channels_and_flags_reconciliation(
     assert payload["reconciliation_problems"] == 0
 
 
-@pytest.mark.parametrize(("rate", "current", "previous"), [(400, 88, 50), (None, None, None)])
+@pytest.mark.parametrize(
+    ("rate", "current", "previous"),
+    [(400, 88, 50), (None, None, None), (0, None, None), ("400", None, None)],
+)
 def test_overview_and_funds_share_prepaid_rounding(
     client: TestClient,
     admin_headers: dict[str, str],
     overview_pg_dsn: str,
-    rate: int | None,
+    rate: int | str | None,
     current: int | None,
     previous: int | None,
 ) -> None:
@@ -782,7 +785,7 @@ def test_overview_and_funds_share_prepaid_rounding(
             assert overview["metrics"]["prepaid_fen"] == funds["prepaid_fen"] == current
             assert overview["prev"]["prepaid_fen"] == previous
             assert funds["prepaid_credits"] == 350
-            assert funds["net_fen"] == (None if rate is None else funds["recharge_fen"])
+            assert funds["net_fen"] == (None if current is None else funds["recharge_fen"])
         finally:
             raw.execute(update, original)
 

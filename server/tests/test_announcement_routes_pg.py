@@ -75,8 +75,8 @@ def route_state(announcements_dsn: str) -> Iterator[str]:
         conn.execute("SET session_replication_role = replica")
         conn.execute(
             "TRUNCATE announcement_reads, announcements, admin_write_idempotency, "
-            "admin_sessions, audit_logs, admin_adjustments, wallet_transactions, "
-            "recharge_orders, wallets, users, security_rate_limit_counters, "
+            "admin_sessions, audit_logs, admin_adjustments, admin_activity_windows, "
+            "wallet_transactions, recharge_orders, wallets, users, security_rate_limit_counters, "
             "security_auth_failures CASCADE"
         )
         conn.execute("SET session_replication_role = DEFAULT")
@@ -247,6 +247,44 @@ def test_announcement_schedule_status_edit_and_reach(client: TestClient) -> None
     assert item["title"] == "充值满赠活动"
     assert item["status"] == "live"
     assert item["ends_at"] == ""
+
+
+def test_lifecycle_and_retention_require_operator_and_exclude_disabled(client: TestClient) -> None:
+    lifecycle = "/api/control/customers/lifecycle"
+    retention = "/api/control/customers/retention"
+    for path in (lifecycle, retention):
+        assert client.get(path).status_code == 401
+    headers = _admin_session(client, actor="auditor_u")
+    with psycopg.connect(_db_dsn()) as conn:
+        conn.execute("""
+            UPDATE users SET created_at=(now()-interval '120 days')::text WHERE id='customer_u';
+            INSERT INTO users(id,username,display_name,role,is_active,created_at)
+            VALUES ('off','off','停用','customer',0,(now()-interval '120 days')::text);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                                            idempotency_key,auth_source,created_at)
+            SELECT id,owner,'REFUND',-1,0,id,'internal',stamp::text
+            FROM (VALUES
+                ('old','customer_u',date_trunc('month',now())-interval '1 month'),
+                ('out','customer_u',date_trunc('month',now())-interval '1 month 1 second'),
+                ('now','customer_u',now()),
+                ('future','customer_u',date_trunc('month',now())+interval '1 month'),
+                ('disabled','off',now())
+            ) AS events(id,owner,stamp)
+        """)
+        month_keys = conn.execute("""
+            SELECT to_char(now()+n*interval '1 month','YYYY-MM') FROM generate_series(-1,1) n
+        """).fetchall()
+    page = client.get(lifecycle, headers=headers).json()
+    assert page["total"] == 1
+    assert page["items"][0]["user_id"] == "customer_u"
+    assert page["items"][0]["stage"] == "active"
+    assert datetime.fromisoformat(page["items"][0]["last_active_at"]) <= datetime.now(UTC)
+    result = client.get(retention, params={"months": 0}, headers=headers).json()
+    assert result["months"] == 1
+    assert len(result["cohorts"]) == 1
+    assert result["cohorts"][0]["size"] == 1
+    assert result["cohorts"][0]["activeByMonth"] == {month: 1 for (month,) in month_keys}
+    assert client.get(retention, params={"months": 13}, headers=headers).json()["months"] == 12
 
 
 def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
@@ -675,6 +713,37 @@ def test_customer_retention_sql_runs_and_buckets(client: TestClient) -> None:
     assert len(cohorts) == 12
     assert cohorts[1]["activeByMonth"] == {cohorts[0]["cohort"]: 1, cohorts[1]["cohort"]: 1}
     assert all(c["size"] == 1 and c["activeByMonth"] == {} for c in cohorts[2:])
+
+
+def test_retention_uses_activation_month_and_deduplicates_activity_sources(
+    client: TestClient,
+) -> None:
+    from test_admin_customer_routes import _seed_customer_activation
+
+    headers = _admin_session(client)
+    with psycopg.connect(_db_dsn()) as conn:
+        _seed_customer_activation(conn)
+        conn.execute("""
+            UPDATE users SET created_at=(now()-interval '1 year')::text WHERE id='customer_u';
+            UPDATE activation_code_activations
+            SET activated_at=(date_trunc('month',now())+interval '1 month')::text
+            WHERE user_id='customer_u';
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                                            idempotency_key,auth_source,created_at)
+            SELECT id,'customer_u','REFUND',-1,0,id,'internal',stamp::text
+            FROM (VALUES ('before',now()),('after',date_trunc('month',now())+interval '1 month'))
+                AS events(id,stamp);
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pr','customer_u','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('b','pr','customer_u','b','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+            VALUES ('t','b','demo','demo','RUNNING',
+                    (date_trunc('month',now())+interval '1 month')::text)
+        """)
+        month = conn.execute("SELECT to_char(now()+interval '1 month','YYYY-MM')").fetchone()
+        assert month is not None
+    result = client.get("/api/control/customers/retention", headers=headers).json()
+    assert result["cohorts"] == [{"cohort": month[0], "size": 1, "activeByMonth": {month[0]: 1}}]
 
 
 def test_billing_reconciliation_queue_route_is_registered(client: TestClient) -> None:
