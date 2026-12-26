@@ -155,6 +155,41 @@ def _create_announcement(
     )
 
 
+def test_announcement_atomic_write_replay_and_error_rollback(client: TestClient) -> None:
+    headers = _admin_session(client)
+    headers[IDEMPOTENCY_KEY_HEADER] = f"key-{uuid.uuid4()}"
+    path = "/api/control/announcements"
+    payload = {"confirm": True, "reason": "维护通知", "title": "维护", "body": "今晚升级"}
+    assert (
+        client.post(
+            path, json=payload, headers={IDEMPOTENCY_KEY_HEADER: headers[IDEMPOTENCY_KEY_HEADER]}
+        ).status_code
+        == 403
+    )
+    assert client.post(path, json={**payload, "title": " "}, headers=headers).status_code == 422
+    created = client.post(path, json=payload, headers=headers)
+    assert created.status_code == 200
+    replay = client.post(path, json=payload, headers=headers)
+    assert replay.status_code == 201
+    assert replay.json() == created.json()
+    assert replay.headers["X-Request-Id"] == created.json()["request_id"]
+    assert (
+        client.post(path, json={**payload, "title": "另一条"}, headers=headers).status_code == 409
+    )
+    with psycopg.connect(_db_dsn()) as conn:
+        assert conn.execute("SELECT id, title FROM announcements").fetchall() == [
+            (created.json()["id"], "维护")
+        ]
+        assert conn.execute("SELECT count(*) FROM admin_write_idempotency").fetchone() == (1,)
+        audit = conn.execute(
+            "SELECT actor_user_id,entity_type,entity_id,metadata_json FROM audit_logs "
+            "WHERE action='announcement.create'"
+        ).fetchall()
+        assert len(audit) == 1
+        assert audit[0][:3] == ("admin_u", "announcement", created.json()["id"])
+        assert created.json()["request_id"] in audit[0][3]
+
+
 def test_announcement_crud_customer_feed_and_idempotent_reads(client: TestClient) -> None:
     headers = _admin_session(client)
     created = _create_announcement(client, headers)

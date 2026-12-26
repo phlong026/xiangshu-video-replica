@@ -21,13 +21,16 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
+
+import psycopg
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import bench_kit as bk  # noqa: E402
 
 
-def run(rounds: int, out: Path | None) -> dict[str, Any]:
+def run(rounds: int, out: Path | None, *, fair_pool: bool = False) -> dict[str, Any]:
     from app import generation_worker
     from app.db_pg import close_pg_pool
     from app.storage import FakeStorageAdapter
@@ -36,31 +39,50 @@ def run(rounds: int, out: Path | None) -> dict[str, Any]:
     bk.BenchKeys().apply(dsn=dsn)
     close_pg_pool()
     bk.quiet_logging()
+    if fair_pool:
+        # 八个最近活跃、暂无任务的客户，触发整轮游标轮转，不连接供应商。
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            conn.execute("UPDATE runtime_settings SET fair_queue_enabled = true WHERE id = 1")
+            conn.execute(
+                "INSERT INTO h3_provider_accounts "
+                "(id, name, encrypted_api_key, key_digest, concurrency_limit) "
+                "VALUES ('bench', 'bench', '', '', 2)"
+            )
+            conn.execute(
+                "INSERT INTO users (id, username, display_name, role) "
+                "SELECT 'idle-'||i, 'idle-'||i, 'idle-'||i, 'customer' FROM generate_series(1,8) i"
+            )
+            conn.execute(
+                "INSERT INTO user_queue_cursors (user_id, last_dispatched_at, running_tasks_count) "
+                "SELECT id, now() - row_number() OVER (ORDER BY id) * interval '1 second', 0 "
+                "FROM users WHERE id LIKE 'idle-%'"
+            )
     # 空库没有对象存储配置；用内存替身，保留每轮读配置的那一个事务。
     storage = FakeStorageAdapter(provider="cos", bucket="bench-idle")
-    generation_worker.get_media_storage = lambda conn: storage  # type: ignore[assignment]
 
     samples: list[dict[str, Any]] = []
-    for index in range(rounds):
-        with bk.stat_window(top=60) as window:
-            started = time.perf_counter()
-            processed = generation_worker.run_pg_worker_round(worker_id=f"bench-idle-{index}")
-            wall_ms = (time.perf_counter() - started) * 1000.0
-        samples.append(
-            {
-                "round": index,
-                "processed": processed,
-                "wall_ms": wall_ms,
-                "statements": window["statements"],
-                "exec_ms": window["exec_ms"],
-            }
-        )
+    with patch.object(generation_worker, "get_media_storage", lambda conn: storage):
+        for index in range(rounds):
+            with bk.stat_window(top=60) as window:
+                started = time.perf_counter()
+                processed = generation_worker.run_pg_worker_round(worker_id=f"bench-idle-{index}")
+                wall_ms = (time.perf_counter() - started) * 1000.0
+            assert processed == 0
+            samples.append(
+                {
+                    "round": index,
+                    "processed": processed,
+                    "wall_ms": wall_ms,
+                    "statements": window["statements"],
+                    "exec_ms": window["exec_ms"],
+                }
+            )
     close_pg_pool()
 
     steady = samples[1:]
     statements = sorted(sample["statements"] for sample in steady)
-    result = {
-        "meta": {"rounds": rounds, "git_head": _git_head()},
+    result: dict[str, Any] = {
+        "meta": {"rounds": rounds, "fair_pool": fair_pool, "git_head": _git_head()},
         "first_round": samples[0],
         "steady": {
             "statements_min": statements[0],
@@ -78,7 +100,10 @@ def run(rounds: int, out: Path | None) -> dict[str, Any]:
         },
         "samples": samples,
     }
-    with bk.stat_window(top=60) as window:
+    with (
+        patch.object(generation_worker, "get_media_storage", lambda conn: storage),
+        bk.stat_window(top=60) as window,
+    ):
         generation_worker.run_pg_worker_round(worker_id="bench-idle-detail")
     result["statement_detail"] = window["tally"]
     median = statements[len(statements) // 2]
@@ -118,8 +143,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="生成 Worker 空转成本基准")
     parser.add_argument("--rounds", type=int, default=200)
     parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--fair-pool", action="store_true")
     args = parser.parse_args()
-    run(args.rounds, args.out)
+    run(args.rounds, args.out, fair_pool=args.fair_pool)
 
 
 if __name__ == "__main__":
