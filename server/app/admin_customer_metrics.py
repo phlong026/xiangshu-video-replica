@@ -62,11 +62,12 @@ def _customer_facts_cte(*, single: bool) -> str:
           SELECT user_id,{utc_text_timestamp("created_at")} AS created_at FROM wallet_transactions
           UNION ALL SELECT user_id, created_at FROM customer_task_facts
         """
-    barrier = "" if single else "OFFSET 0"
+    # 单客户先过滤再共享任务结果，列表的任务计数和最近活动只访问一次任务表。
+    scope = "WHERE user_id=%s" if single else "OFFSET 0"
     return f"""
-WITH customer_task_facts AS NOT MATERIALIZED (
+WITH customer_task_facts AS (
  SELECT *, status IN ('FAILED','CANCELLED') OR attention AS failed
- FROM ({" UNION ALL ".join(_FACT_BRANCHES)}) tasks {barrier}
+ FROM ({" UNION ALL ".join(_FACT_BRANCHES)}) tasks {scope}
 ),
 customer_activity_facts AS NOT MATERIALIZED (
  {activity} UNION ALL SELECT user_id, created_at FROM admin_session_activity

@@ -1215,20 +1215,15 @@ DEFAULT_CUSTOMER_PAGE_SIZE = 20
 MAX_CUSTOMER_PAGE_SIZE = 100
 
 
-CUSTOMER_ACCOUNT_FROM = (
-    "FROM users u LEFT JOIN LATERAL ("
-    "SELECT COALESCE(a.id, u.id) AS id, "
-    "COALESCE(a.activated_at, u.created_at) AS activated_at, a.code_id "
-    "FROM (SELECT 1) anchor LEFT JOIN LATERAL ("
-    "SELECT binding.id, binding.activated_at, binding.code_id "
-    "FROM activation_code_activations binding JOIN activation_codes code "
-    "ON code.id = binding.code_id WHERE binding.user_id = u.id "
-    "ORDER BY (code.status IN ('ACTIVE', 'SUSPENDED')) DESC, "
-    "binding.activated_at DESC, binding.id DESC LIMIT 1"
-    ") a ON TRUE) aca ON TRUE "
-    "LEFT JOIN activation_codes ac ON ac.id = aca.code_id "
-    "LEFT JOIN wallets w ON w.user_id = u.id "
-)
+# activation_code_activations.user_id 唯一。无绑定的客户沿用注册时间和账号 ID 排序。
+CUSTOMER_ACCOUNT_FROM = """
+    FROM users u
+    LEFT JOIN activation_code_activations a ON a.user_id=u.id
+    LEFT JOIN activation_codes ac ON ac.id=a.code_id
+    LEFT JOIN wallets w ON w.user_id=u.id
+    CROSS JOIN LATERAL (SELECT COALESCE(a.id,u.id) AS id,
+        COALESCE(a.activated_at,u.created_at) AS activated_at) aca
+"""
 
 
 @router.get("/adjustments.csv")
@@ -1534,7 +1529,7 @@ def _customer_filters(
     user_id: str = "",
 ) -> tuple[list[str], list[object]]:
     clauses: list[str] = [
-        "(aca.code_id IS NOT NULL OR (u.role = 'customer' AND "
+        "(a.code_id IS NOT NULL OR (u.role = 'customer' AND "
         "u.registration_source IN ('self_register', 'activation_code')))"
     ]
     params: list[object] = []
@@ -1622,10 +1617,11 @@ def list_customers(
     page_filter = f"WHERE {attention}" if attention in ATTENTION_SQL else ""
     flags = ", ".join(f"({sql}) AS {key}" for key, sql in ATTENTION_SQL.items())
     order_sql = _customer_order(sort, direction)
+    scope = (user_id.strip(),) if user_id.strip() else ()
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             rows = conn.execute(
-                (SINGLE_CUSTOMER_FACTS_CTE if user_id.strip() else CUSTOMER_FACTS_CTE)
+                (SINGLE_CUSTOMER_FACTS_CTE if scope else CUSTOMER_FACTS_CTE)
                 + ", scoped AS (SELECT u.id, u.username, u.display_name, aca.activated_at, "
                 "COALESCE(ac.id, ''), COALESCE(ac.masked_code, '账号注册'), "
                 f"{_CUSTOMER_STATUS_SQL}, "
@@ -1675,7 +1671,7 @@ def list_customers(
                     SELECT * FROM scoped {page_filter} ORDER BY position {PAGE_CLAUSE}
                 ) page ON true ORDER BY page.position
                 """,
-                (low_balance_threshold, *params, bounded_limit, bounded_offset),
+                (*scope, low_balance_threshold, *params, bounded_limit, bounded_offset),
             ).fetchall()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(
@@ -1790,7 +1786,7 @@ def customer_overview(user_id: str, actor: AdminReader) -> dict[str, object]:
               SELECT 'generation', id, created_at,
                 label || CASE WHEN succeeded THEN ' · 成功'
                   WHEN failed THEN ' · 失败/待处理' ELSE ' · 处理中' END, NULL::bigint
-              FROM customer_task_facts WHERE user_id=%s
+              FROM customer_task_facts
               UNION ALL
               SELECT 'adjustment', aa.id, {utc_text_timestamp("aa.created_at")}, '人工调整',
                 COALESCE(ro.credits, tx.available_delta)::bigint
