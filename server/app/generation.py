@@ -32,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.analysis import get_version, insert_version, next_version_number
 from app.auth import CurrentUser, Role
 from app.billing_catalog import VIDEO_SERVICES
-from app.db_pg import is_customer_production
+from app.db_pg import is_customer_production, wake_generation_after_commit
 from app.db_portable import (
     BusinessConnection,
     BusinessRow,
@@ -2344,6 +2344,7 @@ def _enqueue_batch(
                 raise _replacement_conflict(task.source_id, single=source_task_id is not None)
             # 准入与替换间可能转入待对账。用已持锁的行复核，失败时回滚整批预扣。
             require_task_paid_regeneration_state(updated)
+    wake_generation_after_commit(conn)
     return audit_id
 
 

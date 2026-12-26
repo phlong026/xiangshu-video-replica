@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
 
+from app.db_pg import wake_generation_after_commit
 from app.db_portable import (
     BusinessConnection,
     BusinessRow,
@@ -375,6 +376,7 @@ def enqueue_replica_pipeline(
             ) from exc
         return replay
     conn.execute("RELEASE SAVEPOINT replica_enqueue")
+    wake_generation_after_commit(conn)
     return {"id": new_id, "projectId": project_id, "status": STATUS_ENQUEUED, "replay": False}
 
 

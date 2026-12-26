@@ -6,7 +6,7 @@
 - ``_reconcile_interval_seconds``：默认周期与非法值回退；
 - ``_reconcile_due``：进程内节流语义（这是把对账移出 worker 热路径的关键）；
 - ``run_forever_pg``：``concurrency<=1`` 时必须走历史串行路径（向后兼容）；
-- ``run_forever_pg`` / ``_run_forever_serial`` / ``_idle_wait``：优雅停机语义
+- ``run_forever_pg`` / ``_idle_wait``：优雅停机语义
   （P1-3：SIGTERM 后在途一轮跑完、不再开新一轮，空闲等待小片观察停机标志）。
 
 涉及数据库的两处改动——对账候选 SQL 的放宽与加锁、R1 缺秒数兜底结算——
@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ os.environ.setdefault(
 )
 
 import pytest
+from fastapi import HTTPException
 
 import app.generation_worker as generation_worker
 from app import prompt_optimizer, replica_pipeline
@@ -99,27 +101,27 @@ def test_reconcile_due_always_true_at_zero_interval(monkeypatch: pytest.MonkeyPa
 
 def test_run_forever_pg_keeps_serial_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """concurrency<=1 必须走历史串行循环，不得改变既有部署行为。"""
-    seen: list[tuple[str, float, bool]] = []
+    seen: list[tuple[str, int, bool]] = []
 
-    def fake_serial(
-        *,
-        worker_id: str,
-        idle_seconds: float,
-        viral_collection: bool,
-        stop_requested: object = None,
-    ) -> None:
-        seen.append((worker_id, idle_seconds, viral_collection))
+    def fake_round(*, worker_id: str, viral_collection: bool) -> int:
+        seen.append((worker_id, threading.get_ident(), viral_collection))
+        return 1
 
     def fake_pool(**_: object) -> None:
         raise AssertionError("concurrency<=1 时不应进入线程池路径")
 
-    monkeypatch.setattr(generation_worker, "_run_forever_serial", fake_serial)
+    monkeypatch.setattr(generation_worker, "run_pg_worker_round", fake_round)
     monkeypatch.setattr(generation_worker, "ThreadPoolExecutor", fake_pool)
 
-    generation_worker.run_forever_pg(worker_id="w-1", idle_seconds=0.0, concurrency=1)
-    generation_worker.run_forever_pg(worker_id="w-2", idle_seconds=0.0, concurrency=0)
-
-    assert seen == [("w-1", 0.0, False), ("w-2", 0.0, False)]
+    for n in (1, 0):
+        limit = len(seen) + 1
+        generation_worker.run_forever_pg(
+            worker_id=f"w-{n}",
+            idle_seconds=0.0,
+            concurrency=n,
+            stop_requested=lambda: len(seen) >= limit,
+        )
+    assert seen == [("w-1", threading.get_ident(), False), ("w-0", threading.get_ident(), False)]
 
 
 def test_serial_loop_finishes_in_flight_round_then_stops(
@@ -133,7 +135,7 @@ def test_serial_loop_finishes_in_flight_round_then_stops(
         return 1
 
     monkeypatch.setattr(generation_worker, "run_pg_worker_round", fake_round)
-    generation_worker._run_forever_serial(
+    generation_worker.run_forever_pg(
         worker_id="w-stop",
         idle_seconds=0.0,
         viral_collection=False,
@@ -178,6 +180,38 @@ def test_idle_wait_observes_stop_promptly() -> None:
     started = time.monotonic()
     generation_worker._idle_wait(5.0, lambda: time.monotonic() >= deadline["stop_at"])
     assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.parametrize("concurrency", [1, 3])
+@pytest.mark.parametrize("error", [RuntimeError("失联"), HTTPException(503)])
+def test_event_loop_recovers_after_failed_round(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    concurrency: int,
+    error: Exception,
+) -> None:
+    rounds: list[tuple[str, int, bool]] = []
+    owner = threading.get_ident()
+
+    def run(*, worker_id: str, viral_collection: bool) -> int:
+        rounds.append((worker_id, threading.get_ident(), viral_collection))
+        if len(rounds) <= concurrency:
+            raise error
+        return 1
+
+    monkeypatch.setattr(generation_worker, "run_pg_worker_round", run)
+    generation_worker.run_forever_pg(
+        worker_id="w",
+        concurrency=concurrency,
+        idle_seconds=0,
+        viral_collection=True,
+        stop_requested=lambda: len(rounds) >= 2 * concurrency,
+    )
+    assert len(rounds) == 2 * concurrency
+    assert all(viral for _, _, viral in rounds)
+    assert all((thread == owner) == (concurrency == 1) for _, thread, _ in rounds)
+    assert all(name == "w" if concurrency == 1 else name.startswith("w-") for name, _, _ in rounds)
+    assert "generation worker" in caplog.text
 
 
 # ---------------------------------------------------------------------------

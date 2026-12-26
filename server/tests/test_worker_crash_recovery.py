@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1222,6 +1223,236 @@ def test_fifo_double_claim_race_skips_locked_head(fair_state: str) -> None:
     finally:
         holder.rollback()
         holder.close()
+
+
+def _event_enqueue(conn: BusinessConnection) -> None:
+    from app.billing_catalog import retail_snapshot
+    from app.generation import GenerationTaskInput, _enqueue_batch
+
+    _enqueue_batch(
+        conn,
+        batch_id="new",
+        project_id="proj-1",
+        billed_user_id="u1",
+        creation_kind="replica",
+        key="new",
+        request_hash="new",
+        request_snapshot=_REQUEST_SNAPSHOT,
+        tasks=[GenerationTaskInput("I2V", "fake_h3", "h3", "pv-1", _PROMPT_SNAPSHOT)],
+        resolution="768P",
+        seconds=10,
+        pricing_snapshot=retail_snapshot(conn, "video_768p", 10, user_id="u1"),
+    )
+
+
+def test_event_committed_only_once_and_rollback_silent(fair_state: str) -> None:
+    from app.replica_pipeline import enqueue_replica_pipeline
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    with psycopg.connect(fair_state, autocommit=True) as observer:
+        observer.execute("LISTEN generation_work")
+        with pytest.raises(RuntimeError, match="撤销"):
+            with pg_transaction() as raw:
+                _event_enqueue(BusinessConnection.postgres(raw))
+                assert not list(observer.notifies(timeout=0.05))
+                raise RuntimeError("撤销")
+        with pg_transaction() as raw:
+            assert raw.execute("SELECT count(*) FROM generation_tasks").fetchone() == (0,)
+        assert not list(observer.notifies(timeout=0.05))
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            _event_enqueue(conn)
+            params = dict(
+                owner_user_id="u1",
+                platform="douyin",
+                video_id="video",
+                character_version_id="person",
+                idempotency_key="pipeline",
+                request_hash="hash",
+            )
+            assert not enqueue_replica_pipeline(conn, **params)["replay"]
+            assert not list(observer.notifies(timeout=0.05))
+        events = list(observer.notifies(timeout=0.1))
+        assert [event.payload for event in events] == [""]
+        assert observer.execute("SELECT count(*) FROM generation_tasks").fetchone() == (1,)
+        assert observer.execute("SELECT count(*) FROM replica_pipeline_tasks").fetchone() == (1,)
+        with pg_transaction() as raw:
+            assert enqueue_replica_pipeline(BusinessConnection.postgres(raw), **params)["replay"]
+        assert not list(observer.notifies(timeout=0.05))
+        assert observer.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_event_arriving_between_scan_and_wait_wakes_worker(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, concurrency: int
+) -> None:
+    from app import generation_worker as worker
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    with psycopg.connect(fair_state) as db:
+        db.execute("DELETE FROM replica_pipeline_tasks")
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    rounds: list[int] = []
+    first_batch = threading.Barrier(concurrency)
+    enqueued = threading.Event()
+
+    def run(*, worker_id: str, viral_collection: bool) -> int:
+        processed = run_pg_worker_once(worker_id=worker_id, storage=storage)
+        rounds.append(processed)
+        if not enqueued.is_set():
+            # 等所有 slot 都扫完再入队，覆盖检查与等待之间的窗口。
+            if first_batch.wait(timeout=4) == 0:
+                with pg_transaction() as raw:
+                    _event_enqueue(BusinessConnection.postgres(raw))
+                enqueued.set()
+        return processed
+
+    monkeypatch.setattr(worker, "run_pg_worker_round", run)
+    started = time.monotonic()
+    worker.run_forever_pg(
+        worker_id="worker",
+        idle_seconds=4,
+        concurrency=concurrency,
+        stop_requested=lambda: len(rounds) >= concurrency * 2 or time.monotonic() - started > 6,
+    )
+    assert time.monotonic() - started < 3
+    assert rounds[:concurrency] == [0] * concurrency
+    assert sum(rounds) == 1
+    assert _cursor_count(fair_state, "u1") == 0
+    with psycopg.connect(fair_state) as db:
+        assert db.execute("SELECT status,attempt FROM generation_tasks").fetchall() == [
+            ("SUCCEEDED", 1)
+        ]
+        assert db.execute("SELECT type FROM wallet_transactions ORDER BY type").fetchall() == [
+            ("RESERVE",),
+            ("SETTLE",),
+        ]
+
+
+def test_event_marker_is_scoped_to_one_checkout(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.db_pg import wake_generation_after_commit
+
+    # 两次借用同一连接，另一个事务在第一个事务提交前独立完成。
+    monkeypatch.setenv("VIDEO_REPLICA_PG_POOL_MIN", "1")
+    monkeypatch.setenv("VIDEO_REPLICA_PG_POOL_MAX", "2")
+    close_pg_pool()
+    with psycopg.connect(fair_state, autocommit=True) as observer:
+        observer.execute("LISTEN generation_work")
+        with pg_transaction() as first:
+            wake_generation_after_commit(first)
+            with pg_transaction() as second:
+                assert second is not first
+            assert not list(observer.notifies(timeout=0.05))
+        assert len(list(observer.notifies(timeout=0.1))) == 1
+        monkeypatch.setenv("VIDEO_REPLICA_PG_POOL_MAX", "1")
+        close_pg_pool()
+        with pytest.raises(RuntimeError, match="撤销"):
+            with pg_transaction() as rolled_back:
+                wake_generation_after_commit(rolled_back)
+                raise RuntimeError("撤销")
+        with pg_transaction() as reused:
+            assert reused is rolled_back
+        assert not list(observer.notifies(timeout=0.05))
+
+
+def test_event_notification_failure_does_not_undo_billing(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    original = psycopg.Connection.execute
+
+    def fail_notify(
+        self: psycopg.Connection, sql: str, *args: Any, **kwargs: Any
+    ) -> psycopg.Cursor:
+        if sql == "NOTIFY generation_work":
+            raise psycopg.OperationalError("模拟通知失败")
+        return original(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", fail_notify)
+    with pg_transaction() as raw:
+        _event_enqueue(BusinessConnection.postgres(raw))
+    assert "生成任务唤醒失败" in caplog.text
+    assert "模拟通知失败" not in caplog.text
+    with pg_transaction() as raw:
+        assert raw.execute("SELECT status FROM generation_tasks").fetchall() == [("PENDING",)]
+        assert raw.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_event_timeout_and_reconnect_recover_expired_work(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    from app import generation_worker as worker
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1, task_status="SUBMITTING")
+    _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    listeners = []
+    original = worker._listen_for_generation
+
+    def listen() -> psycopg.Connection:
+        listener = original()
+        assert listener is not None
+        listeners.append(listener)
+        return listener
+
+    rounds = []
+
+    def run(*, worker_id: str, viral_collection: bool) -> int:
+        processed = run_pg_worker_once(worker_id=worker_id, storage=storage)
+        rounds.append(time.monotonic())
+        if len(rounds) == 1:
+            with psycopg.connect(fair_state, autocommit=True) as db:
+                db.execute("UPDATE generation_tasks SET locked_until=now()-interval '1 hour'")
+                if disconnect:
+                    db.execute("SELECT pg_terminate_backend(%s)", (listeners[0].info.backend_pid,))
+        return processed
+
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "UPDATE generation_tasks SET locked_by='lost',locked_until=now()+interval '1 hour'"
+        )
+        db.execute("UPDATE user_queue_cursors SET running_tasks_count=1")
+    monkeypatch.setattr(worker, "_listen_for_generation", listen)
+    monkeypatch.setattr(worker, "run_pg_worker_round", run)
+    worker.run_forever_pg(
+        worker_id="worker", idle_seconds=0.2, stop_requested=lambda: len(rounds) >= 2
+    )
+    assert len(listeners) == 1 + int(disconnect)
+    assert all(listener.closed for listener in listeners)
+    assert rounds[1] - rounds[0] >= 0.2
+    assert _cursor_count(fair_state, "u1") == 0
+    with psycopg.connect(fair_state) as db:
+        assert db.execute("SELECT status FROM generation_tasks").fetchall() == [
+            ("SUBMISSION_UNCERTAIN",)
+        ]
+        assert db.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
+
+
+def test_event_stop_during_wait_closes_listener(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import generation_worker as worker
+
+    listener = worker._listen_for_generation()
+    assert listener is not None
+    monkeypatch.setattr(worker, "_listen_for_generation", lambda: listener)
+    started = time.monotonic()
+    calls = []
+
+    def run(**kwargs: Any) -> int:
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(worker, "run_pg_worker_round", run)
+    worker.run_forever_pg(
+        worker_id="worker", idle_seconds=5, stop_requested=lambda: time.monotonic() - started > 0.3
+    )
+    assert len(calls) == 1
+    assert time.monotonic() - started < 1
+    assert listener.closed
 
 
 def test_idle_worker_rotates_eight_oldest_cursors(fair_state: str) -> None:

@@ -7,12 +7,13 @@ import signal
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import FrameType
 from typing import Any, Protocol
 
+import psycopg
 from fastapi import HTTPException
 
 from app import content_store
@@ -33,6 +34,7 @@ from app.character_image_generation import (
     run_next_character_generation_task,
 )
 from app.db_pg import (
+    GENERATION_WORK_CHANNEL,
     DatabaseMode,
     check_pg_ready,
     close_pg_pool,
@@ -1886,7 +1888,7 @@ def run_forever_pg(
 ) -> None:
     """常驻循环。
 
-    concurrency=1 与历史行为完全一致：单线程串行，每轮推进一个任务。
+    concurrency=1 在调用线程串行执行，每轮处理当前可领取任务。
     concurrency>1 时用线程池并行推进：每个线程各走一整轮（领取 → 调用上游 →
     落库），线程间不共享事务，也不会重复领取同一条任务——领取路径依赖数据库
     上的 FOR UPDATE SKIP LOCKED，本就不要求单线程。
@@ -1904,69 +1906,91 @@ def run_forever_pg(
     def _stopping() -> bool:
         return stop_requested is not None and stop_requested()
 
-    if concurrency <= 1:
-        _run_forever_serial(
-            worker_id=worker_id,
-            idle_seconds=idle_seconds,
-            viral_collection=viral_collection,
-            stop_requested=_stopping,
+    def run_round(slot_id: str) -> int:
+        try:
+            return run_pg_worker_round(worker_id=slot_id, viral_collection=viral_collection)
+        except HTTPException as exc:
+            code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
+            logger.error("generation worker configuration unavailable: %s", code)
+        except Exception:
+            logger.exception("generation worker iteration failed")
+        return 0
+
+    if concurrency > 1:
+        logger.info("generation worker concurrency=%d instance=%s", concurrency, worker_id)
+    pool_context = (
+        ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="gen-worker")
+        if concurrency > 1
+        else nullcontext(None)
+    )
+    listener = None
+    processed = 0
+    try:
+        with pool_context as pool:
+            while not _stopping():
+                # 先订阅再查库，避免扫描结束与等待之间的入队丢失。
+                if not processed and listener is None and idle_seconds > 0 and not viral_collection:
+                    listener = _listen_for_generation()
+                    if _stopping():
+                        break
+                if pool is None:
+                    processed = run_round(worker_id)
+                else:
+                    futures = [
+                        pool.submit(run_round, f"{worker_id}-{i}") for i in range(concurrency)
+                    ]
+                    processed = sum(future.result() for future in as_completed(futures))
+                if processed == 0:
+                    listener = _idle_wait(idle_seconds, _stopping, listener)
+    finally:
+        if listener is not None:
+            listener.close()
+
+
+def _listen_for_generation() -> psycopg.Connection | None:
+    # 常驻监听独占连接，不能挤占业务池或持有空闲事务。
+    listener = None
+    try:
+        dsn = resolve_database_config().dsn
+        if not dsn:
+            raise RuntimeError("Missing PostgreSQL DSN")
+        listener = psycopg.connect(
+            dsn,
+            autocommit=True,
+            connect_timeout=2,
+            options="-c statement_timeout=2000",
         )
-        return
-
-    logger.info("generation worker concurrency=%d instance=%s", concurrency, worker_id)
-    with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="gen-worker") as pool:
-        while not _stopping():
-            futures = [
-                pool.submit(
-                    run_pg_worker_round,
-                    worker_id=f"{worker_id}-{slot}",
-                    viral_collection=viral_collection,
-                )
-                for slot in range(concurrency)
-            ]
-            processed = 0
-            for future in as_completed(futures):
-                try:
-                    processed += int(future.result())
-                except HTTPException as exc:
-                    code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
-                    logger.error("generation worker configuration unavailable: %s", code)
-                except Exception:
-                    logger.exception("generation worker iteration failed")
-            if processed == 0:
-                _idle_wait(idle_seconds, _stopping)
+        listener.execute(f"LISTEN {GENERATION_WORK_CHANNEL}")
+        return listener
+    except Exception as exc:
+        if listener is not None:
+            listener.close()
+        logger.warning("生成任务监听不可用，将按原间隔扫描（%s）", type(exc).__name__)
+        return None
 
 
-def _idle_wait(idle_seconds: float, stopping: Callable[[], bool]) -> None:
-    """有界空闲等待：停机请求最多 0.2 秒内被观察到（信号只设无锁标志）。"""
+def _idle_wait(
+    idle_seconds: float, stopping: Callable[[], bool], listener: psycopg.Connection | None = None
+) -> psycopg.Connection | None:
+    """通知只提示重查，超时仍需回收租约、执行维护及轮转公平游标。"""
     deadline = time.monotonic() + max(0.0, idle_seconds)
     while not stopping():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(remaining, 0.2))
-
-
-def _run_forever_serial(
-    *,
-    worker_id: str,
-    idle_seconds: float,
-    viral_collection: bool,
-    stop_requested: Callable[[], bool] | None = None,
-) -> None:
-    """历史单线程循环（行为保持不变，仅新增停机开关）。"""
-    while stop_requested is None or not stop_requested():
+        interval = min(remaining, 0.2)
+        if listener is None:
+            time.sleep(interval)
+            continue
         try:
-            processed = run_pg_worker_round(worker_id=worker_id, viral_collection=viral_collection)
-        except HTTPException as exc:
-            code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
-            logger.error("generation worker configuration unavailable: %s", code)
-            processed = 0
-        except Exception:
-            logger.exception("generation worker iteration failed")
-            processed = 0
-        if processed == 0:
-            _idle_wait(idle_seconds, lambda: stop_requested is not None and stop_requested())
+            with closing(listener.notifies(timeout=interval, stop_after=1)) as notifications:
+                if next(notifications, None) is not None:
+                    break
+        except (psycopg.Error, OSError, ValueError) as exc:
+            logger.warning("生成任务监听中断，将按原间隔扫描（%s）", type(exc).__name__)
+            listener.close()
+            listener = None
+    return listener
 
 
 @contextmanager
