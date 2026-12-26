@@ -107,16 +107,17 @@ import {
   createState,
   createStudioWorkspaceState,
   draftCopyAnchor,
+  frameAsset,
   hasCopyResult,
   isReferenceAsset,
-  MAX_REFERENCE_MEDIA_SECONDS,
-  MIN_REFERENCE_MEDIA_SECONDS,
   mergeStudioAssets,
   navigateStudioState,
   normalizeOralDraft,
   normalizeStudioPage,
   patchStudioDraft,
-  referenceLimitIssue,
+  referenceAssetsById,
+  referenceSelectionIssue,
+  replaceAssets,
   studioHashForState,
   studioRouteFromHash,
   validateReferences,
@@ -713,7 +714,7 @@ export function StudioWorkspace({
       draftAccountGenerationRef.current += 1;
       operationRef.current += 1;
       referenceAssetsRequestRef.current += 1;
-      referenceAssetsDraftRef.current = undefined;
+      referenceAssetsDraftIdRef.current = undefined;
       restoredAssetsRef.current = [];
       setReferenceAssetsStatus("idle");
       closeGenerationDialog();
@@ -739,7 +740,7 @@ export function StudioWorkspace({
     progress,
   ]);
   const referenceAssetsRequestRef = useRef(0);
-  const referenceAssetsDraftRef = useRef<StudioDraft | undefined>(undefined);
+  const referenceAssetsDraftIdRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     return () => {
       saveOperationRef.current += 1;
@@ -815,7 +816,7 @@ export function StudioWorkspace({
   const restoreDraftAssets = useCallback(
     async (draft: StudioDraft) => {
       const request = ++referenceAssetsRequestRef.current;
-      referenceAssetsDraftRef.current = draft;
+      referenceAssetsDraftIdRef.current = draft.id;
       setReferenceAssetsStatus("loading");
       try {
         const restored = await loadDraftMaterials(draft);
@@ -846,8 +847,8 @@ export function StudioWorkspace({
   );
 
   const retryReferenceAssets = useCallback(() => {
-    const draft = referenceAssetsDraftRef.current;
-    if (!draft || draft.id !== readDraft().id) return;
+    const draft = readDraft();
+    if (referenceAssetsDraftIdRef.current !== draft.id) return;
     void restoreDraftAssets(draft);
   }, [restoreDraftAssets, readDraft]);
 
@@ -888,10 +889,15 @@ export function StudioWorkspace({
       .catch(() => {
         if (current()) setDraftReadErrorAccount(currentUser.id);
       });
+    const initialScripts = workspace.getSnapshot().savedScripts;
     void loadSavedScriptList()
       .then((saved) => {
         if (current() && saved.length)
-          setState((previous) => ({ ...previous, savedScripts: saved }));
+          setState((previous) =>
+            previous.savedScripts === initialScripts
+              ? { ...previous, savedScripts: saved }
+              : previous,
+          );
       })
       .catch(() => {});
     return () => {
@@ -903,6 +909,7 @@ export function StudioWorkspace({
     currentUser.id,
     currentUser.role,
     draftReadRevision,
+    workspace,
     isCurrentWorkspace,
     replaceDraft,
     setState,
@@ -1015,10 +1022,10 @@ export function StudioWorkspace({
   // 自动保存始终跟随最新草稿：导入项目、任务快照回填等不经 patchDraft 的
   // 路径也在这里并入追踪。
   useEffect(() => {
-    const restoringDraft = referenceAssetsDraftRef.current;
-    if (restoringDraft && restoringDraft.id !== state.draft.id) {
+    const restoringDraftId = referenceAssetsDraftIdRef.current;
+    if (restoringDraftId && restoringDraftId !== state.draft.id) {
       referenceAssetsRequestRef.current += 1;
-      referenceAssetsDraftRef.current = undefined;
+      referenceAssetsDraftIdRef.current = undefined;
       setReferenceAssetsStatus("idle");
     }
     if (draftTouchedRef.current) scheduleDraftSave(state.draft);
@@ -1843,10 +1850,7 @@ export function StudioWorkspace({
           throw new Error("请先填写视频名称");
         }
         if (mode === "i2v") {
-          const firstFrameId = state.draft.firstFrameId;
-          const frame =
-            data.assets.find((asset) => asset.id === firstFrameId) ??
-            data.materials.find((asset) => asset.id === firstFrameId);
+          const frame = frameAsset(data, state.draft.firstFrameId);
           if (!frame) throw new Error("请选择首帧图片");
           if (
             videoCapabilities &&
@@ -3002,10 +3006,20 @@ function StudioPicker({
   const person = data.people.find((item) => item.id === state.draft.ipId);
   const usesCloudImages =
     kind === "reference" || kind === "first-frame" || kind === "tail-frame";
+  const referenceCatalog = useMemo(
+    () =>
+      kind === "reference"
+        ? referenceAssetsById(data.assets, data.materials)
+        : undefined,
+    [kind, data.assets, data.materials],
+  );
   const cloudImageCandidates = useMemo(() => {
     if (!usesCloudImages) return [];
     const loaded = new Set(data.assets.map((asset) => asset.id));
-    return data.materials.filter(
+    const candidates = referenceCatalog
+      ? [...referenceCatalog.values()]
+      : data.materials;
+    return candidates.filter(
       (material) =>
         (kind === "reference"
           ? isReferenceAsset(material)
@@ -3021,6 +3035,7 @@ function StudioPicker({
     kind,
     state.draft.referenceIds,
     usesCloudImages,
+    referenceCatalog,
     matchesReferenceFilter,
   ]);
   const cloudImagePageSize = 6;
@@ -3044,26 +3059,26 @@ function StudioPicker({
   useEffect(() => {
     if (!usesCloudImages) return;
     const operation = ++cloudImageOperationRef.current;
-    const visible = visibleCloudImages;
+    const visible = visibleCloudImages.filter(
+      (asset) => !asset.url && asset.assetId,
+    );
     void Promise.allSettled(
       visible.map((asset) =>
-        asset.url
-          ? Promise.resolve(asset.url)
-          : asset.assetId
-            ? getAssetDownloadUrl(asset.assetId).then((result) => result.url)
-            : Promise.resolve(undefined),
+        asset.assetId
+          ? getAssetDownloadUrl(asset.assetId).then((result) => result.url)
+          : undefined,
       ),
     ).then((results) => {
       if (operation !== cloudImageOperationRef.current) return;
       const resolved = Object.fromEntries(
         visible.flatMap((asset, index) => {
           const result = results[index];
-          return result?.status === "fulfilled" && result.value
-            ? [[asset.id, result.value]]
+          return result?.status === "fulfilled" && result.value && asset.assetId
+            ? [[asset.assetId, result.value]]
             : [];
         }),
       );
-      // REFERENCE-MATERIAL-PREVIEW：按 id 合并而不是整表替换——翻页后上一页已
+      // REFERENCE-MATERIAL-PREVIEW：按资产 ID 合并而不是整表替换——翻页后上一页已
       // 签发的地址必须保留，否则已选中的素材缩略图会随翻页变空。
       if (!Object.keys(resolved).length) return;
       setCloudImageUrls((previous) => ({ ...previous, ...resolved }));
@@ -3108,9 +3123,25 @@ function StudioPicker({
   // 视频生成的帧/参考选择额外提供素材库图片（C9 通道，用户归属）。
   const materials = visibleCloudImages.map((material) => ({
     ...material,
-    url: material.url ?? cloudImageUrls[material.id],
+    url:
+      material.url ??
+      (material.assetId ? cloudImageUrls[material.assetId] : undefined),
   }));
-  const assets = [...materials, ...data.assets].filter((asset) =>
+  const loadedAssets = referenceCatalog
+    ? data.assets.map((asset) => {
+        const latest = referenceCatalog.get(asset.id);
+        if (
+          !latest ||
+          latest.url ||
+          !asset.url ||
+          !asset.assetId ||
+          latest.assetId !== asset.assetId
+        )
+          return latest ?? asset;
+        return { ...latest, url: asset.url };
+      })
+    : data.assets;
+  const assets = [...materials, ...loadedAssets].filter((asset) =>
     kind === "reference"
       ? isReferenceAsset(asset) &&
         matchesReferenceFilter(asset) &&
@@ -3227,11 +3258,8 @@ function StudioPicker({
                     type="button"
                     key={asset.id}
                     onClick={() => {
-                      // REFERENCE-MATERIAL-PREVIEW：云素材选中即写回 data.assets，
-                      // 不再要求「签名地址已就绪」——按页签发的地址是异步的，等它
-                      // 就绪才回写会让用户在签发完成前选中的素材永远没有预览。
-                      // 缺地址由参考页的批量解析补齐（mergeStudioAssets 保留已有 url）。
-                      if (usesCloudImages) {
+                      // 帧素材保留已签发地址，参考素材则在校验通过后写入最新资产。
+                      if (usesCloudImages && kind !== "reference") {
                         updateData((current) => ({
                           ...current,
                           assets: mergeStudioAssets(current.assets, [asset]),
@@ -3247,27 +3275,9 @@ function StudioPicker({
                           "已选择单张照片作为制作原料。照片尚不是口播分身，需完成制作后才能使用。",
                         );
                       } else if (kind === "reference") {
-                        if (referenceValidation.issues.length > 0) {
-                          notify("请先整理旧草稿中的无效参考素材。");
-                          return;
-                        }
-                        if (
-                          asset.kind !== "image" &&
-                          asset.durationSeconds !== undefined &&
-                          (asset.durationSeconds >
-                            MAX_REFERENCE_MEDIA_SECONDS ||
-                            asset.durationSeconds < MIN_REFERENCE_MEDIA_SECONDS)
-                        ) {
-                          notify(
-                            asset.kind === "video"
-                              ? `参考视频须为 ${MIN_REFERENCE_MEDIA_SECONDS}–${MAX_REFERENCE_MEDIA_SECONDS} 秒，请裁剪后再选取。`
-                              : `参考音频须为 ${MIN_REFERENCE_MEDIA_SECONDS}–${MAX_REFERENCE_MEDIA_SECONDS} 秒，请裁剪后再选取。`,
-                          );
-                          return;
-                        }
-                        const issue = referenceLimitIssue(
+                        const issue = referenceSelectionIssue(
                           referenceValidation,
-                          asset.kind,
+                          asset,
                         );
                         if (issue) {
                           notify(issue);
@@ -3281,6 +3291,10 @@ function StudioPicker({
                           notify(nextReferences.issues[0]);
                           return;
                         }
+                        updateData((current) => ({
+                          ...current,
+                          assets: replaceAssets(current.assets, [asset]),
+                        }));
                         select({
                           referenceIds: [
                             ...referenceValidation.referenceIds,

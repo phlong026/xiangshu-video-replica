@@ -1944,6 +1944,42 @@ describe("V1.4 workspace integration", () => {
       expect(live.persistCloudDraft).not.toHaveBeenCalled();
     });
 
+    it.each(["刷新", "清空"])(
+      "我的文案%s后，壳层旧预拉不能覆盖页签列表",
+      async (action) => {
+        live.loadStudioData.mockResolvedValue(emptyStudioData);
+        live.loadCloudDraft.mockResolvedValue(undefined);
+        const script = {
+          id: "saved-1",
+          title: "当前稿",
+          original: "",
+          text: "当前正文",
+          version: 2,
+          confirmed: false,
+        };
+        let finish!: (scripts: unknown[]) => void;
+        const latest = action === "刷新" ? [script] : [];
+        live.loadSavedScriptList
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          )
+          .mockResolvedValueOnce(latest);
+        render(<StudioWorkspace currentUser={reviewUser} />);
+        await openCopyPage();
+        fireEvent.click(screen.getByRole("tab", { name: "我的文案" }));
+        await waitFor(() =>
+          expect(live.loadSavedScriptList).toHaveBeenCalledTimes(2),
+        );
+        await waitFor(() =>
+          expect(currentExtractionContext().state.savedScripts).toBe(latest),
+        );
+        await act(async () => finish([{ ...script, title: "旧稿" }]));
+        expect(currentExtractionContext().state.savedScripts).toBe(latest);
+      },
+    );
+
     it("文案页同页换号后，旧账号迟到的已保存文案不能写入新账号", async () => {
       live.loadStudioData.mockResolvedValue(emptyStudioData);
       live.loadCloudDraft.mockResolvedValue(undefined);
@@ -4303,6 +4339,9 @@ describe("数字人口播提交", () => {
 
 describe("视频生成（C2 独立创作）", () => {
   it("参考选择器排除供应商直链条目并保留已归档资产", async () => {
+    api.getAssetDownloadUrl.mockResolvedValueOnce({
+      url: "https://storage.test/stored",
+    });
     live.loadStudioData.mockResolvedValue({
       ...emptyStudioData,
       materials: [
@@ -4672,6 +4711,147 @@ describe("视频生成（C2 独立创作）", () => {
     expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
   });
 
+  it("参考素材选择器与草稿校验按同 ID 的最新素材授权处理", async () => {
+    const asset = {
+      id: "same-image",
+      name: "授权变化.jpg",
+      kind: "image" as const,
+      source: "素材库",
+      group: "参考素材",
+      saved: true,
+    };
+    const initial = createState("reference");
+    initial.draft.referencePrompt = "参考素材";
+    live.loadStudioData.mockResolvedValue({
+      ...emptyStudioData,
+      assets: [{ ...asset, allowedUses: [] }],
+      materials: [{ ...asset, allowedUses: [] }],
+    });
+    render(<StudioWorkspace currentUser={reviewUser} initialState={initial} />);
+    const select = await screen.findByRole("button", { name: /从素材库选择/ });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.click(select);
+    const picker = screen.getByRole("dialog", { name: "选择参考素材" });
+    expect(
+      within(picker).queryByRole("button", { name: /授权变化/ }),
+    ).toBeNull();
+    act(() =>
+      currentExtractionContext().updateData((data) => ({
+        ...data,
+        materials: [{ ...asset, allowedUses: ["reference"] }],
+      })),
+    );
+    const restored = within(picker).getByRole("button", { name: /授权变化/ });
+    fireEvent.click(restored);
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      asset.id,
+    ]);
+  });
+
+  it("参考素材选择器按同 ID 当前时长拦截，预览和回写只使用当前资产地址", async () => {
+    const old = {
+      id: "same-video",
+      assetId: "old-video",
+      name: "运镜.mp4",
+      kind: "video" as const,
+      source: "素材库",
+      group: "参考素材",
+      saved: true,
+      url: "https://storage.test/old",
+    };
+    const latest = {
+      ...old,
+      assetId: "new-video",
+      url: "https://storage.test/new",
+      durationSeconds: 20,
+      allowedUses: ["reference"],
+    };
+    live.loadStudioData.mockResolvedValue({
+      ...emptyStudioData,
+      assets: [old],
+      materials: [latest],
+    });
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("reference")}
+      />,
+    );
+    const select = await screen.findByRole("button", { name: /从素材库选择/ });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.click(select);
+    const picker = screen.getByRole("dialog", { name: "选择参考素材" });
+    const item = within(picker).getByRole("button", { name: /运镜/ });
+    fireEvent.click(item);
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([]);
+    expect(
+      screen.getByText("参考视频须为 2–15 秒，请裁剪后再选取。"),
+    ).toBeVisible();
+    act(() =>
+      currentExtractionContext().updateData((data) => ({
+        ...data,
+        materials: [{ ...latest, name: "新版运镜.mp4", durationSeconds: 8 }],
+      })),
+    );
+    fireEvent.click(within(picker).getByRole("button", { name: /新版运镜/ }));
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      old.id,
+    ]);
+    expect(
+      currentExtractionContext().data.assets.find(
+        (asset) => asset.id === old.id,
+      ),
+    ).toMatchObject({
+      assetId: "new-video",
+      durationSeconds: 8,
+      url: latest.url,
+    });
+  });
+
+  it("参考素材选择器撤销同 ID 授权后隐藏旧项，物理资产替换时不复用旧签名", async () => {
+    const asset = {
+      id: "same-image",
+      assetId: "old-image",
+      name: "旧素材.jpg",
+      kind: "image" as const,
+      source: "素材库",
+      group: "参考素材",
+      saved: true,
+      allowedUses: ["reference"],
+    };
+    live.loadStudioData.mockResolvedValue({
+      ...emptyStudioData,
+      assets: [{ ...asset, url: "https://storage.test/old" }],
+      materials: [{ ...asset, allowedUses: [] }],
+    });
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("reference")}
+      />,
+    );
+    const select = await screen.findByRole("button", { name: /从素材库选择/ });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.click(select);
+    const picker = screen.getByRole("dialog", { name: "选择参考素材" });
+    expect(within(picker).queryByRole("button", { name: /旧素材/ })).toBeNull();
+    act(() =>
+      currentExtractionContext().updateData((data) => ({
+        ...data,
+        materials: [{ ...asset, assetId: "new-image", name: "新素材.jpg" }],
+      })),
+    );
+    const item = within(picker).getByRole("button", { name: /新素材/ });
+    expect(item.querySelector("img")?.getAttribute("src")).not.toBe(
+      "https://storage.test/old",
+    );
+    fireEvent.click(item);
+    expect(
+      currentExtractionContext().data.assets.find((row) => row.id === asset.id)
+        ?.url,
+    ).not.toBe("https://storage.test/old");
+  });
+
   it("参考素材选择器展示图片/视频/音频并按每类上限分别阻止", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
@@ -4891,6 +5071,25 @@ describe("视频生成（C2 独立创作）", () => {
       "https://storage.test/material-7",
     );
     expect(within(picker).queryByText("云端素材 1.jpg")).toBeNull();
+    fireEvent.click(within(picker).getByRole("button", { name: /云端素材 7/ }));
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      "material-7",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /从素材库选择/ }));
+    const reopened = screen.getByRole("dialog", { name: "选择参考素材" });
+    expect(
+      within(reopened).queryByRole("button", { name: /云端素材 7/ }),
+    ).toBeNull();
+    expect(
+      within(reopened).queryByRole("button", { name: "下一页素材" }),
+    ).toBeNull();
+    fireEvent.click(
+      within(reopened).getByRole("button", { name: /云端素材 1/ }),
+    );
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      "material-7",
+      "material-1",
+    ]);
   });
 
   it("参考生视频能力关闭时禁止进入提交确认", async () => {

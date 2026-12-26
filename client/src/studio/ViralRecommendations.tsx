@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useFavoriteButton, ViralCard } from "./ContentPages";
+import {
+  mergeFavoriteWrites,
+  useFavoriteButton,
+  ViralCard,
+  viralIdentity,
+} from "./ContentPages";
 import { useStudio } from "./context";
 import { loadViralVideos } from "./live";
 import type { StudioVideo, StudioViralTiming } from "./types";
@@ -72,7 +77,7 @@ function HomepageRecommendations() {
   const [homepage, setHomepage] = useState<HomepageResult>();
   const [loading, setLoading] = useState(!review);
   const [now, setNow] = useState(Date.now);
-  const [favorites, setFavorites] = useState<Record<string, boolean>>({});
+  const favoriteWrites = useRef(new Set<string>());
   const version = useRef(0);
   // 真实模式每次进入都先读当前精选，不用启动缓存闪回已下架内容。
   const source = review ? data.homepageVideos : homepage?.videos;
@@ -86,7 +91,15 @@ function HomepageRecommendations() {
     void readHomepage()
       .then((result) => {
         if (request !== version.current) return;
-        setHomepage(result);
+        const changed = new Set(favoriteWrites.current);
+        setHomepage((current) => ({
+          ...result,
+          videos: mergeFavoriteWrites(
+            result.videos,
+            current?.videos ?? [],
+            changed,
+          ),
+        }));
         setNow(Date.now());
       })
       .catch(() => {
@@ -172,14 +185,23 @@ function HomepageRecommendations() {
               favorite={favoriteButton({
                 compact: true,
                 video,
-                savedFromServer: review
-                  ? undefined
-                  : (favorites[video.id] ?? video.isFavorite),
-                onSavedChange: (saved) =>
-                  setFavorites((current) => ({
-                    ...current,
-                    [video.id]: saved,
-                  })),
+                savedFromServer: review ? undefined : video.isFavorite,
+                onSavedChange: (saved) => {
+                  if (review) return;
+                  const key = viralIdentity(video);
+                  favoriteWrites.current.add(key);
+                  setHomepage(
+                    (current) =>
+                      current && {
+                        ...current,
+                        videos: current.videos.map((item) =>
+                          viralIdentity(item) === key
+                            ? { ...item, isFavorite: saved }
+                            : item,
+                        ),
+                      },
+                  );
+                },
               })}
             />
           ))}

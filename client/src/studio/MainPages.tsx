@@ -54,7 +54,7 @@ import {
 } from "./state";
 import {
   isGenerationTask,
-  mergeReplicaDelivery,
+  mergeTaskPages,
   replicaDeliverySyncLabel,
   taskHasDeliverable,
   taskIsActive,
@@ -208,59 +208,6 @@ function StatusCell({ task }: { task: StudioTask }) {
       {hint && <small>{hint}</small>}
     </div>
   );
-}
-
-function mergePaginatedTasks(
-  current: StudioTask[],
-  incoming: StudioTask[],
-): StudioTask[] {
-  const combined = [...current, ...incoming];
-  const pipelineById = new Map<string, StudioTask>();
-  const pipelineByBatch = new Map<string, StudioTask>();
-  const generationByBatch = new Map<string, StudioTask>();
-  for (const task of combined) {
-    // generation list 会用 replica_pipeline_id 把关联批次映射成同一个前端 id，
-    // 但只有 pipeline list 返回真实阶段总数；无阶段的行仍是承载成片的 batch stub。
-    const isCanonicalPipeline =
-      task.backendKind === "replica_pipeline" &&
-      task.progressTotal !== undefined;
-    if (isCanonicalPipeline) {
-      pipelineById.set(task.id, task);
-      if (task.batchId) pipelineByBatch.set(task.batchId, task);
-    } else if (task.batchId) {
-      generationByBatch.set(task.batchId, task);
-    }
-  }
-
-  const merged: StudioTask[] = [];
-  const emitted = new Set<string>();
-  for (const task of combined) {
-    const pipeline =
-      pipelineById.get(task.id) ||
-      (task.batchId ? pipelineByBatch.get(task.batchId) : undefined);
-    if (pipeline) {
-      if (emitted.has(pipeline.id)) continue;
-      const batch = pipeline.batchId
-        ? generationByBatch.get(pipeline.batchId)
-        : undefined;
-      merged.push({
-        ...pipeline,
-        ...mergeReplicaDelivery(pipeline, batch),
-        poster: pipeline.poster ?? batch?.poster,
-        createdByUserId: pipeline.createdByUserId ?? batch?.createdByUserId,
-      });
-      emitted.add(pipeline.id);
-      continue;
-    }
-    if (emitted.has(task.id)) continue;
-    merged.push(task);
-    emitted.add(task.id);
-  }
-  return merged.sort((left, right) => {
-    const byTime =
-      (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0);
-    return byTime || left.id.localeCompare(right.id);
-  });
 }
 
 function withTaskResult(
@@ -1198,7 +1145,15 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [renameSavingId, setRenameSavingId] = useState<string | null>(null);
-  const [pendingRemove, setPendingRemove] = useState<StudioTask | null>(null);
+  const [pendingRemoveId, setPendingRemoveId] = useState<string>();
+  const pendingRemove = pendingRemoveId
+    ? data.tasks.find(
+        (task) =>
+          task.id === pendingRemoveId &&
+          (task.backendKind === "generation_batch" ||
+            task.backendKind === "oral_task"),
+      )
+    : undefined;
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState<
     "generation" | "replica" | "oral" | null
@@ -1206,6 +1161,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: 换号后立即释放旧账号占用的翻页按钮。
   useLayoutEffect(() => {
     setLoadingHistory(null);
+    setPendingRemoveId(undefined);
   }, [user.id]);
   // 页签计数看全部任务，类型计数只受状态筛选影响。
   const tasks: StudioTask[] = [];
@@ -1276,7 +1232,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
         currentAccount()
           ? {
               ...current,
-              tasks: mergePaginatedTasks(current.tasks, items),
+              tasks: mergeTaskPages([...current.tasks, ...items], "history"),
               pagination: { ...current.pagination, [`${source}Tasks`]: page },
             }
           : current,
@@ -1329,7 +1285,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
         ...current,
         tasks: current.tasks.filter((item) => item.id !== task.id),
       }));
-      setPendingRemove(null);
+      setPendingRemoveId(undefined);
       notify("任务已从列表移除。");
     } catch (cause) {
       notify(
@@ -1546,7 +1502,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                         <Button
                           variant="quiet"
                           disabled={removingId === task.id}
-                          onClick={() => setPendingRemove(task)}
+                          onClick={() => setPendingRemoveId(task.id)}
                         >
                           删除
                         </Button>
@@ -1626,7 +1582,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
       {pendingRemove ? (
         <StudioDialog
           title="从任务列表移除"
-          onClose={() => setPendingRemove(null)}
+          onClose={() => setPendingRemoveId(undefined)}
         >
           <div className="studio-confirm-panel">
             <p>
@@ -1634,7 +1590,10 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
               仅从本账号列表移除，不会取消正在进行的任务，也不影响已产生的费用与生成结果。
             </p>
             <div className="studio-confirm-actions">
-              <Button variant="quiet" onClick={() => setPendingRemove(null)}>
+              <Button
+                variant="quiet"
+                onClick={() => setPendingRemoveId(undefined)}
+              >
                 取消
               </Button>
               <Button

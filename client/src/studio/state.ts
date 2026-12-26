@@ -1,6 +1,5 @@
 import type { GenerationRatio, ShotCard } from "./../api";
 import type {
-  AssetKind,
   PersonAssetLoad,
   StudioAsset,
   StudioData,
@@ -646,11 +645,33 @@ export type ReferenceLimits = {
   maxReferenceAudios?: number;
 };
 
+export function frameAsset(data: StudioData, id?: string) {
+  if (!id) return;
+  return (
+    data.assets.find((asset) => asset.id === id) ??
+    data.materials.find((asset) => asset.id === id)
+  );
+}
+
 export function isReferenceAsset(asset: StudioAsset): boolean {
   return (
     asset.delivery !== "direct" &&
     (asset.allowedUses === undefined || asset.allowedUses.includes("reference"))
   );
+}
+
+// 后来的素材授权覆盖同 ID 的旧工作台快照。
+export function referenceAssetsById(
+  availableAssets: StudioAsset[],
+  materials: StudioAsset[],
+  wanted?: Set<string>,
+) {
+  const byId = new Map<string, StudioAsset>();
+  if (wanted?.size === 0) return byId;
+  for (const list of [availableAssets, materials])
+    for (const asset of list)
+      if (!wanted || wanted.has(asset.id)) byId.set(asset.id, asset);
+  return byId;
 }
 
 /**
@@ -665,14 +686,11 @@ export function validateReferences(
   limits: ReferenceLimits = {},
   materials: StudioAsset[] = [],
 ) {
-  // 只保留草稿引用的记录。后来的素材授权覆盖同 ID 的旧工作台快照。
-  const assetById = new Map<string, StudioAsset>();
-  if (referenceIds.length) {
-    const wanted = new Set(referenceIds);
-    for (const list of [availableAssets, materials])
-      for (const asset of list)
-        if (wanted.has(asset.id)) assetById.set(asset.id, asset);
-  }
+  const assetById = referenceAssetsById(
+    availableAssets,
+    materials,
+    new Set(referenceIds),
+  );
   const seen = new Set<string>();
   const assets: StudioAsset[] = [];
   const images: StudioAsset[] = [];
@@ -816,10 +834,23 @@ export function validateReferences(
   };
 }
 
-export function referenceLimitIssue(
+export function referenceSelectionIssue(
   selection: ReturnType<typeof validateReferences>,
-  kind: AssetKind,
+  asset: StudioAsset,
 ) {
+  if (selection.issues.length) return "请先整理旧草稿中的无效参考素材。";
+  if (selection.referenceIds.includes(asset.id))
+    return "该参考素材已选择，请勿重复添加。";
+  const { kind, durationSeconds } = asset;
+  if (
+    kind !== "image" &&
+    durationSeconds !== undefined &&
+    (durationSeconds > MAX_REFERENCE_MEDIA_SECONDS ||
+      durationSeconds < MIN_REFERENCE_MEDIA_SECONDS)
+  ) {
+    const media = kind === "video" ? "视频" : "音频";
+    return `参考${media}须为 ${MIN_REFERENCE_MEDIA_SECONDS}–${MAX_REFERENCE_MEDIA_SECONDS} 秒，请裁剪后再选取。`;
+  }
   const limit = selection[`${kind}Limit`];
   if (selection[`${kind}Count`] >= limit) {
     const unit = {

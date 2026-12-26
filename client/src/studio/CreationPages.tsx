@@ -134,12 +134,13 @@ import {
 import {
   blankScript,
   createDraft,
+  frameAsset,
   hasCopyResult,
   MAX_REFERENCE_MEDIA_SECONDS,
   MIN_REFERENCE_MEDIA_SECONDS,
   mergeStudioAssets,
   oralSelection,
-  referenceLimitIssue,
+  referenceSelectionIssue,
   sourceDraft,
   videoIntent,
   withUploadedSource,
@@ -540,10 +541,10 @@ export function CopyPage() {
   const [savedLoading, setSavedLoading] = useState(false);
   const [savedError, setSavedError] = useState("");
   // 「打开查看」弹窗：列表里只露预览，全文进弹层（用户要求两列表都可查看）。
-  const [viewingScript, setViewingScript] = useState<StudioScript | null>(null);
-  const [viewingExtraction, setViewingExtraction] =
-    useState<ViralCopyExtractionRecord | null>(null);
+  const [viewingScriptId, setViewingScriptId] = useState<string>();
+  const [viewingExtractionKey, setViewingExtractionKey] = useState<string>();
   const savedOperation = useRef(0);
+  const extractionsOperation = useRef(0);
   const latest = useRef({ readDraft, patchDraft, patchState, notify });
   latest.current = { readDraft, patchDraft, patchState, notify };
   const { draft } = state;
@@ -773,22 +774,31 @@ export function CopyPage() {
       savedOperation.current += 1;
     };
   }, [tab, review, refreshSaved]);
-  const refreshExtractions = useCallback(() => {
+  const refreshExtractions = useCallback(async () => {
     if (review) return;
+    const operation = ++extractionsOperation.current;
     setExtractionsLoading(true);
     setExtractionsError("");
-    fetchViralCopyExtractions()
-      .then((page) => setExtractions(page.items))
-      .catch((cause: unknown) =>
+    try {
+      const page = await fetchViralCopyExtractions();
+      if (extractionsOperation.current === operation)
+        setExtractions(page.items);
+    } catch (cause) {
+      if (extractionsOperation.current === operation)
         setExtractionsError(
           customerVisibleErrorMessage(cause, "读取提取记录失败，请稍后重试。"),
-        ),
-      )
-      .finally(() => setExtractionsLoading(false));
+        );
+    } finally {
+      if (extractionsOperation.current === operation)
+        setExtractionsLoading(false);
+    }
   }, [review]);
   useEffect(() => {
     // 每次进入页签都拉一次：提取记录是行为流水，不是可长期缓存的清单。
-    if (tab === "history" && !review) refreshExtractions();
+    if (tab === "history" && !review) void refreshExtractions();
+    return () => {
+      extractionsOperation.current += 1;
+    };
   }, [tab, review, refreshExtractions]);
   const reuseExtraction = (record: ViralCopyExtractionRecord) => {
     // 正文随本人任务直出后恒可复用（不再有「缓存归档正文过期」）；
@@ -895,6 +905,10 @@ export function CopyPage() {
   const originalVideo = copyMedia?.viral;
   const person = activePerson(data.people, state.draft.ipId);
   const saved = state.savedScripts;
+  const viewingScript = saved.find((script) => script.id === viewingScriptId);
+  const viewingExtraction = extractions?.find(
+    (record) => `${record.platform}:${record.videoId}` === viewingExtractionKey,
+  );
   const oralLengthExceeded =
     state.draft.script.text.length > 10000 ||
     state.draft.script.title.length > 120;
@@ -1002,7 +1016,11 @@ export function CopyPage() {
                   </small>
                   <span className="creation-script-card__meta-actions">
                     <button
-                      onClick={() => setViewingExtraction(record)}
+                      onClick={() =>
+                        setViewingExtractionKey(
+                          `${record.platform}:${record.videoId}`,
+                        )
+                      }
                       type="button"
                     >
                       查看
@@ -1092,7 +1110,7 @@ export function CopyPage() {
                     <small>{metaParts.join(" · ")}</small>
                     <span className="creation-script-card__meta-actions">
                       <button
-                        onClick={() => setViewingScript(script)}
+                        onClick={() => setViewingScriptId(script.id)}
                         type="button"
                       >
                         查看
@@ -1498,7 +1516,7 @@ export function CopyPage() {
       {viewingScript ? (
         <StudioDialog
           title={viewingScript.title || "查看文案"}
-          onClose={() => setViewingScript(null)}
+          onClose={() => setViewingScriptId(undefined)}
         >
           <div className="creation-copy-viewer">
             <p className="creation-copy-viewer__meta">
@@ -1517,12 +1535,15 @@ export function CopyPage() {
                 disabled={readOnly}
                 onClick={() => {
                   applySavedScript(viewingScript);
-                  setViewingScript(null);
+                  setViewingScriptId(undefined);
                 }}
               >
                 载入工坊编辑
               </Button>
-              <Button variant="outline" onClick={() => setViewingScript(null)}>
+              <Button
+                variant="outline"
+                onClick={() => setViewingScriptId(undefined)}
+              >
                 关闭
               </Button>
             </div>
@@ -1532,7 +1553,7 @@ export function CopyPage() {
       {viewingExtraction ? (
         <StudioDialog
           title="提取记录详情"
-          onClose={() => setViewingExtraction(null)}
+          onClose={() => setViewingExtractionKey(undefined)}
         >
           <div className="creation-copy-viewer">
             <p className="creation-copy-viewer__meta">
@@ -1557,14 +1578,14 @@ export function CopyPage() {
                 disabled={readOnly || !viewingExtraction.text}
                 onClick={() => {
                   reuseExtraction(viewingExtraction);
-                  setViewingExtraction(null);
+                  setViewingExtractionKey(undefined);
                 }}
               >
                 复用到工坊
               </Button>
               <Button
                 variant="outline"
-                onClick={() => setViewingExtraction(null)}
+                onClick={() => setViewingExtractionKey(undefined)}
               >
                 关闭
               </Button>
@@ -1575,8 +1596,6 @@ export function CopyPage() {
     </section>
   );
 }
-
-type ReplicaStage = "source" | "analyzing" | "ready";
 
 function sourceFrameTimestamp(
   selection: AnalysisVersion | null,
@@ -1958,9 +1977,6 @@ export function ReplicaPage() {
     firstFrameRatio?.source === firstFrameMediaKey
       ? firstFrameRatio.ratio
       : 9 / 16;
-  const [stage, setStage] = useState<ReplicaStage>(() =>
-    state.draft.projectId ? "ready" : "source",
-  );
   const [storyboard, setStoryboard] = useState(emptyStoryboard);
   const {
     shots,
@@ -1976,7 +1992,6 @@ export function ReplicaPage() {
       : {};
   const [savingShots, setSavingShots] = useState(false);
   const [shotSaveError, setShotSaveError] = useState("");
-  const [analysisBusy, setAnalysisBusy] = useState(false);
   // 已经扣过拆解费用，分镜读取失败时只允许重读这份结果。
   const [unreadAnalysis, setUnreadAnalysis] = useState<{
     projectId: string;
@@ -1987,8 +2002,12 @@ export function ReplicaPage() {
       ? unreadAnalysis.task
       : undefined;
   const [firstFrameBusy, setFirstFrameBusy] = useState(false);
-  const [analysisStatus, setAnalysisStatus] =
-    useState<AnalysisTask["status"]>();
+  // 在途进度仅属于当前拆解。离开后由草稿中的原任务标识接回。
+  const [analysisStatus, setAnalysisStatus] = useState<
+    AnalysisTask["status"] | "CONNECTING"
+  >();
+  const analysisBusy = analysisStatus !== undefined;
+  const ready = Boolean(state.draft.projectId) && !analysisBusy;
   const [analysisError, setAnalysisError] = useState("");
   const [analysisElapsed, setAnalysisElapsed] = useState(0);
   // S8（拆解进度跨会话恢复）：接回的任务用服务端 created_at 当等待起点，
@@ -2120,10 +2139,10 @@ export function ReplicaPage() {
   const displayShots =
     shots.length > 0 && shotVersions?.projectId === state.draft.projectId
       ? shots
-      : review && stage === "ready"
+      : review && ready
         ? REVIEW_SAMPLE_SHOTS
         : [];
-  const hasShots = stage === "ready" && displayShots.length > 0;
+  const hasShots = ready && displayShots.length > 0;
   // 可自动修正的位移方向矛盾在本地改完后即从待确认清单消失，无需等下一轮保存回包。
   const pendingShotIssues = useMemo(
     () => pendingShotConsistencyIssues(displayShots, shotIssues),
@@ -2139,7 +2158,7 @@ export function ReplicaPage() {
   const analysisPhase = analysisBusy
     ? analysisStatus === "FAILED"
       ? null
-      : (analysisStatus ?? "CONNECTING")
+      : analysisStatus
     : hasShots && !analysisError
       ? "COMPLETE"
       : null;
@@ -2191,7 +2210,6 @@ export function ReplicaPage() {
     if (!uploaded) setRestoreError("");
     // 换源或重来后，旧任务的轮询与结果读取不能再更新当前页面。
     analysisSessionRef.current += 1;
-    setAnalysisBusy(false);
     setUnreadAnalysis(undefined);
     setAnalysisError("");
     setAnalysisStatus(undefined);
@@ -2201,7 +2219,6 @@ export function ReplicaPage() {
     setShotSaveError("");
     compiledPromptRef.current = undefined;
     analysisProjectRef.current = undefined;
-    setStage(source ? "ready" : "source");
     // 同一个来源重选也要清空旧稿，不能只靠项目 ID 变化触发。
     patchDraft({
       ...sourceDraft(source),
@@ -2382,7 +2399,6 @@ export function ReplicaPage() {
           script,
           scriptEdited: keepLocalScript,
         });
-        setStage("ready");
         // S14：局部失败时告知缺了哪一块，并保留「重试读取历史分镜」入口补齐。
         if (partialFailures.length > 0) {
           setRestoreError(
@@ -2645,10 +2661,8 @@ export function ReplicaPage() {
     // S8：会话号 + 等待起点。手动启动与挂载期自动接回共用这一条路径。
     analysisWaitStartedRef.current = undefined;
     setAnalysisElapsed(0);
-    setAnalysisBusy(true);
+    setAnalysisStatus("CONNECTING");
     setAnalysisError("");
-    setAnalysisStatus(undefined);
-    setStage("analyzing");
     notify(
       completedAnalysis
         ? "正在重新读取已完成的拆解结果，不扣积分。"
@@ -2728,7 +2742,6 @@ export function ReplicaPage() {
           firstFrameSelectionVersionId: undefined,
           frameConfirmed: false,
         });
-        setStage("ready");
         setAnalysisError(
           "拆解已完成，分镜尚未就绪。请重新读取拆解结果，重读不扣积分。",
         );
@@ -2771,7 +2784,6 @@ export function ReplicaPage() {
         shotCardVersionId !== shotVersion.id
       )
         invalidateStaleFinalPrompt();
-      setStage("ready");
       notify("拆解完成。请确认文案和置换首帧，再合成最终提示词。");
     } catch (cause: unknown) {
       if (!isCurrentAnalysis()) return;
@@ -2782,7 +2794,6 @@ export function ReplicaPage() {
         if (task?.status === "FAILED")
           patchDraft({ analysisTaskStatus: "FAILED" });
       }
-      setStage("ready");
       const message = customerVisibleErrorMessage(
         cause,
         "AI 拆解失败，请稍后重试。",
@@ -2797,7 +2808,7 @@ export function ReplicaPage() {
     } finally {
       // 守卫提前返回时也要解除忙碌态，否则按钮会永久停在“拆解中”。
       // 已被换源 / 重来接管（会话号前进）时不清：忙碌指示已属于新会话。
-      if (analysisSessionRef.current === session) setAnalysisBusy(false);
+      if (analysisSessionRef.current === session) setAnalysisStatus(undefined);
     }
   };
   startAnalysisRef.current = startAnalysis;
@@ -3283,7 +3294,7 @@ export function ReplicaPage() {
               <Hint>正在读取原项目…</Hint>
             )
           ) : null}
-          {stage === "source" && !project && !missingProjectId ? (
+          {!state.draft.projectId ? (
             <Panel className="creation-empty-workspace">
               <Empty
                 title="先导入参考视频"
@@ -3627,7 +3638,7 @@ export function ReplicaPage() {
                     className="creation-shot-details"
                     open={
                       (!review && hasShots) ||
-                      analysisStatus === "SUCCEEDED" ||
+                      analysisTaskStatus === "SUCCEEDED" ||
                       pendingShotIssues.length > 0
                         ? true
                         : undefined
@@ -3947,18 +3958,18 @@ function ReplicaFirstFrameSection({
   const { state, data, review, patchDraft, notify, updateData, user } =
     useStudio();
   const readOnly = user.role === "auditor";
-  const [characterSelection, setCharacterSelection] =
-    useState<ProjectMainCharacter | null>(null);
-  const [sourceFrameSelection, setSourceFrameSelection] =
-    useState<AnalysisVersion | null>(null);
+  const [characterVersionId, setCharacterVersionId] = useState("");
+  const [sourceFrameSelection, setSourceFrameSelection] = useState<{
+    id: string;
+    timestamp?: number;
+  }>();
   const [referenceSelection, setReferenceSelection] =
     useState<CharacterReferenceSelection | null>(null);
   const [referenceError, setReferenceError] = useState("");
   const [referenceMatching, setReferenceMatching] = useState(false);
   const [referenceMatchRevision, setReferenceMatchRevision] = useState(0);
   const [referenceInputRevision, setReferenceInputRevision] = useState(0);
-  const [firstFrameSelection, setFirstFrameSelection] =
-    useState<AnalysisVersion | null>(null);
+  const [confirmedFirstFrame, setConfirmedFirstFrame] = useState(false);
   const [sourceFrameBusy, setSourceFrameBusy] = useState(false);
   const [sourceFrameRefreshToken, setSourceFrameRefreshToken] = useState(0);
   const referenceMatchInFlightRef = useRef<string | undefined>(undefined);
@@ -3988,11 +3999,6 @@ function ReplicaFirstFrameSection({
   const projectEffectMountedRef = useRef(false);
   /** 草稿素材补取的世代号：换项目或重选首帧后，旧请求的结果都作废。 */
   const draftMaterialsRequestRef = useRef(0);
-
-  const firstFrameAssetId = firstFrameSelection
-    ? (readFirstFrameSelectionPayload(firstFrameSelection)
-        ?.first_frame_asset_id ?? null)
-    : null;
 
   const clearConfirmedFirstFrame = useCallback(() => {
     if (readOnlyRef.current) return;
@@ -4053,7 +4059,7 @@ function ReplicaFirstFrameSection({
       previous.analysisVersionId === analysisVersionId
     )
       return;
-    setFirstFrameSelection(null);
+    setConfirmedFirstFrame(false);
     clearConfirmedFirstFrame();
   }, [projectId, analysisVersionId, clearConfirmedFirstFrame]);
   // 换项目时重置全部下游状态与草稿中的旧首帧。
@@ -4063,10 +4069,10 @@ function ReplicaFirstFrameSection({
       previousProjectIdRef.current !== projectId;
     projectEffectMountedRef.current = true;
     previousProjectIdRef.current = projectId;
-    setCharacterSelection(null);
-    setSourceFrameSelection(null);
+    setCharacterVersionId("");
+    setSourceFrameSelection(undefined);
     setReferenceSelection(null);
-    setFirstFrameSelection(null);
+    setConfirmedFirstFrame(false);
     setReferenceError("");
     setReferenceMatching(false);
     referenceMatchInFlightRef.current = undefined;
@@ -4086,9 +4092,8 @@ function ReplicaFirstFrameSection({
     }
   }, [projectId, review]);
 
-  const characterVersionId = characterSelection?.character_version_id ?? "";
   const sourceFrameSelectionId = sourceFrameSelection?.id ?? "";
-  const timestamp = sourceFrameTimestamp(sourceFrameSelection);
+  const timestamp = sourceFrameSelection?.timestamp;
   // 手动选择的后段帧仍使用开场衔接，不能套用第一镜头的人物描述；第一镜头之外的画面
   // 同理，哪怕它还在开场容差内（合成时服务端会要求补开场衔接）。
   const isOpening = isOpeningFrame(timestamp, firstShotWindow);
@@ -4174,11 +4179,11 @@ function ReplicaFirstFrameSection({
       const nextVersionId = selection?.character_version_id;
       if (characterVersionIdRef.current === nextVersionId) return;
       characterVersionIdRef.current = nextVersionId;
-      setCharacterSelection(selection);
+      setCharacterVersionId(nextVersionId ?? "");
       setReferenceInputRevision((revision) => revision + 1);
       setReferenceSelection(null);
       setReferenceError("");
-      setFirstFrameSelection(null);
+      setConfirmedFirstFrame(false);
       clearConfirmedFirstFrame();
     },
     [clearConfirmedFirstFrame],
@@ -4193,17 +4198,20 @@ function ReplicaFirstFrameSection({
       const nextSelectionId = selection?.id;
       if (sourceFrameSelectionIdRef.current === nextSelectionId) return;
       sourceFrameSelectionIdRef.current = nextSelectionId;
-      setSourceFrameSelection(selection);
+      const timestamp = sourceFrameTimestamp(selection);
+      setSourceFrameSelection(
+        selection ? { id: selection.id, timestamp } : undefined,
+      );
       if (!readOnlyRef.current) {
         patchDraftRef.current({
           sourceFrameSelectionVersionId: nextSelectionId,
-          sourceFrameTimestampSeconds: sourceFrameTimestamp(selection),
+          sourceFrameTimestampSeconds: timestamp,
         });
       }
       setReferenceInputRevision((revision) => revision + 1);
       setReferenceSelection(null);
       setReferenceError("");
-      setFirstFrameSelection(null);
+      setConfirmedFirstFrame(false);
       clearConfirmedFirstFrame();
     },
     [clearConfirmedFirstFrame],
@@ -4211,15 +4219,12 @@ function ReplicaFirstFrameSection({
 
   const handleFirstFrameChange = useCallback(
     (selection: AnalysisVersion | null) => {
-      setFirstFrameSelection(selection);
-      if (readOnlyRef.current) return;
-      if (!selection) {
-        clearConfirmedFirstFrame();
-        return;
-      }
       const assetId =
+        selection &&
         readFirstFrameSelectionPayload(selection)?.first_frame_asset_id;
-      if (!assetId) {
+      setConfirmedFirstFrame(Boolean(assetId));
+      if (readOnlyRef.current) return;
+      if (!selection || !assetId) {
         clearConfirmedFirstFrame();
         return;
       }
@@ -4528,7 +4533,7 @@ function ReplicaFirstFrameSection({
             </Panel>
           </ReplicaMediaRow>
           <Hint>
-            {firstFrameAssetId
+            {confirmedFirstFrame
               ? "首帧已确认"
               : "选定首帧后，可在下方合成提示词。"}
           </Hint>
@@ -5336,15 +5341,16 @@ export function VideoPage() {
   const [previewReferenceId, setPreviewReferenceId] = useState<string>();
   const [referencePreviewDialogId, setReferencePreviewDialogId] =
     useState<string>();
-  const [resolvedReferencePreview, setResolvedReferencePreview] =
-    useState<StudioAsset>();
-  const [referencePreviewLoading, setReferencePreviewLoading] = useState(false);
-  const [referencePreviewError, setReferencePreviewError] = useState("");
+  const [previewRequest, setPreviewRequest] = useState<{
+    assetId: string;
+    url?: string;
+    error?: string;
+  }>();
   const [shotTableImported, setShotTableImported] = useState(false);
-  const referencePreviewRequestRef = useRef(0);
   const referencePreviewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const closeReferencePreview = () => {
     setReferencePreviewDialogId(undefined);
+    setPreviewRequest(undefined);
     requestAnimationFrame(() =>
       referencePreviewTriggerRef.current?.focus({ preventScroll: true }),
     );
@@ -5360,10 +5366,7 @@ export function VideoPage() {
   const importedModeMismatch = Boolean(
     importedPromptMode && importedPromptMode !== currentPromptMode,
   );
-  const storedFirstFrame =
-    findAsset(data.assets, state.draft.firstFrameId) ??
-    findAsset(data.materials, state.draft.firstFrameId);
-  const [resolvedFirstFrame, setResolvedFirstFrame] = useState<StudioAsset>();
+  const storedFirstFrame = frameAsset(data, state.draft.firstFrameId);
   const [firstFrameLoading, setFirstFrameLoading] = useState(false);
   const [firstFrameError, setFirstFrameError] = useState("");
   const [firstFrameLoadAttempt, setFirstFrameLoadAttempt] = useState(0);
@@ -5376,24 +5379,19 @@ export function VideoPage() {
     | undefined
   >(undefined);
   const firstFrameId = state.draft.firstFrameId;
-  const usableStoredFirstFrame =
+  const firstFrame =
     storedFirstFrame?.kind === "image" && storedFirstFrame.url
       ? storedFirstFrame
       : undefined;
-  const firstFrame =
-    usableStoredFirstFrame ??
-    (resolvedFirstFrame?.id === firstFrameId ? resolvedFirstFrame : undefined);
 
   useEffect(() => {
     const requestId = ++firstFrameRequestRef.current;
-    if (referenceMode || review || !firstFrameId || usableStoredFirstFrame) {
-      setResolvedFirstFrame(undefined);
+    if (referenceMode || review || !firstFrameId || firstFrame) {
       setFirstFrameLoading(false);
       setFirstFrameError("");
       return;
     }
 
-    setResolvedFirstFrame(undefined);
     setFirstFrameLoading(true);
     setFirstFrameError("");
     const key = `${firstFrameId}:${firstFrameLoadAttempt}`;
@@ -5419,7 +5417,6 @@ export function VideoPage() {
           saved: true,
           delivery: storedFirstFrame?.delivery ?? "stored",
         };
-        setResolvedFirstFrame(asset);
         setFirstFrameLoading(false);
         updateData((previous) => ({
           ...previous,
@@ -5448,11 +5445,9 @@ export function VideoPage() {
     review,
     storedFirstFrame,
     updateData,
-    usableStoredFirstFrame,
+    firstFrame,
   ]);
-  const tailFrame =
-    findAsset(data.assets, state.draft.tailFrameId) ??
-    findAsset(data.materials, state.draft.tailFrameId);
+  const tailFrame = frameAsset(data, state.draft.tailFrameId);
   const referenceValidation = useDraftReferences();
   const references = referenceValidation.assets;
   const referencePreviews = useReferencePreviews(references, user.id);
@@ -5472,89 +5467,51 @@ export function VideoPage() {
   const referencePreviewDialogAsset = references.find(
     (asset) => asset.id === referencePreviewDialogId,
   );
-  const referencePreviewEntry = referencePreviewDialogAsset
-    ? referencePreviews.entries[
-        referencePreviewAssetId(referencePreviewDialogAsset)
-      ]
+  const previewAssetId = referencePreviewDialogAsset
+    ? referencePreviewAssetId(referencePreviewDialogAsset)
     : undefined;
-  const referencePreviewMedia = !referencePreviewDialogAsset
-    ? undefined
-    : resolvedReferencePreview &&
-        resolvedReferencePreview.id === referencePreviewDialogId
+  const referencePreviewEntry = previewAssetId
+    ? referencePreviews.entries[previewAssetId]
+    : undefined;
+  // 优先复用列表地址，只有按需授权的结果需要单独保留。
+  const availableUrl =
+    referencePreviewDialogAsset?.url || referencePreviewEntry?.mediaUrl;
+  const previewResult =
+    previewRequest?.assetId === previewAssetId ? previewRequest : undefined;
+  const previewUrl = availableUrl || previewResult?.url;
+  const referencePreviewMedia =
+    referencePreviewDialogAsset && previewUrl
       ? {
-          ...resolvedReferencePreview,
+          ...referencePreviewDialogAsset,
+          url: previewUrl,
           poster:
-            referencePreviewEntry?.poster ?? resolvedReferencePreview.poster,
+            referencePreviewEntry?.poster ?? referencePreviewDialogAsset.poster,
         }
-      : referencePreviewDialogAsset.url
-        ? {
-            ...referencePreviewDialogAsset,
-            poster:
-              referencePreviewEntry?.poster ??
-              referencePreviewDialogAsset.poster,
-          }
-        : referencePreviewEntry?.mediaUrl
-          ? {
-              ...referencePreviewDialogAsset,
-              url: referencePreviewEntry.mediaUrl,
-              poster:
-                referencePreviewEntry.poster ??
-                referencePreviewDialogAsset.poster,
-            }
-          : undefined;
+      : undefined;
+  const referencePreviewError = !previewUrl && previewResult?.error;
   useEffect(() => {
-    const requestId = ++referencePreviewRequestRef.current;
-    if (!referencePreviewDialogAsset) {
-      setResolvedReferencePreview(undefined);
-      setReferencePreviewLoading(false);
-      setReferencePreviewError("");
-      return;
-    }
-    if (referencePreviewDialogAsset.url) {
-      setResolvedReferencePreview(referencePreviewDialogAsset);
-      setReferencePreviewLoading(false);
-      setReferencePreviewError("");
-      return;
-    }
-    // 列表已经批量解析过的地址直接复用，弹窗不再重复授权一次。
-    const resolvedFromList =
-      referencePreviews.entries[
-        referencePreviewAssetId(referencePreviewDialogAsset)
-      ];
-    if (resolvedFromList?.status === "ready" && resolvedFromList.mediaUrl) {
-      setResolvedReferencePreview({
-        ...referencePreviewDialogAsset,
-        url: resolvedFromList.mediaUrl,
-      });
-      setReferencePreviewLoading(false);
-      setReferencePreviewError("");
-      return;
-    }
-
-    setResolvedReferencePreview(undefined);
-    setReferencePreviewLoading(true);
-    setReferencePreviewError("");
-    void getAssetDownloadUrl(
-      referencePreviewDialogAsset.assetId ?? referencePreviewDialogAsset.id,
-    )
+    if (!previewAssetId || availableUrl) return;
+    let active = true;
+    setPreviewRequest(undefined);
+    void getAssetDownloadUrl(previewAssetId)
       .then(({ url }) => {
-        if (referencePreviewRequestRef.current !== requestId) return;
-        setResolvedReferencePreview({ ...referencePreviewDialogAsset, url });
-        setReferencePreviewLoading(false);
+        if (active) setPreviewRequest({ assetId: previewAssetId, url });
       })
       .catch((cause: unknown) => {
-        if (referencePreviewRequestRef.current !== requestId) return;
-        setReferencePreviewLoading(false);
-        setReferencePreviewError(
-          customerVisibleErrorMessage(cause, "素材预览读取失败，请重试。"),
-        );
+        if (active) {
+          setPreviewRequest({
+            assetId: previewAssetId,
+            error: customerVisibleErrorMessage(
+              cause,
+              "素材预览读取失败，请重试。",
+            ),
+          });
+        }
       });
-
     return () => {
-      if (referencePreviewRequestRef.current === requestId)
-        referencePreviewRequestRef.current += 1;
+      active = false;
     };
-  }, [referencePreviewDialogAsset, referencePreviews.entries]);
+  }, [previewAssetId, availableUrl]);
   const effectiveCapabilitiesStatus = review
     ? "ready"
     : (videoCapabilitiesStatus ?? (videoCapabilities ? "ready" : "loading"));
@@ -5648,15 +5605,7 @@ export function VideoPage() {
 
   const addReference = (asset: StudioAsset) => {
     appendMaterial(asset);
-    if (referenceHasIssues) {
-      notify("请先整理旧草稿中的无效参考素材。");
-      return;
-    }
-    if (state.draft.referenceIds.includes(asset.id)) {
-      notify("该参考素材已选择，请勿重复添加。");
-      return;
-    }
-    const issue = referenceLimitIssue(referenceValidation, asset.kind);
+    const issue = referenceSelectionIssue(referenceValidation, asset);
     if (issue) {
       notify(issue);
       return;
@@ -6004,7 +5953,7 @@ export function VideoPage() {
                   title={`预览 ${referencePreviewDialogAsset.name}`}
                   onClose={closeReferencePreview}
                 >
-                  {referencePreviewLoading ? (
+                  {!referencePreviewMedia && !referencePreviewError ? (
                     <p role="status">正在读取素材预览…</p>
                   ) : referencePreviewError ? (
                     <p className="settings-error" role="alert">

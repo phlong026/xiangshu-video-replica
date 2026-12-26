@@ -1,6 +1,32 @@
 import type { GenerationTaskSummary, ReplicaPipelineStatus } from "../api";
 import type { StudioTask } from "./types";
 
+const REPLICA_TERMINAL_STATUS: Record<string, StudioTask["status"]> = {
+  DELIVERED: "completed",
+  DELIVERED_PARTIAL: "partial",
+  FAILED: "failed",
+  CANCELLED: "cancelled",
+  EXPIRED: "failed",
+};
+
+// NEEDS_REVIEW_SETTLED 仍有可能通过原任务的结果恢复而交付。
+export function replicaStopsPolling(status: string) {
+  return Object.hasOwn(REPLICA_TERMINAL_STATUS, status);
+}
+
+export function replicaTaskStatus(status: string): StudioTask["status"] {
+  const normalized = status.toUpperCase();
+  if (replicaStopsPolling(normalized))
+    return REPLICA_TERMINAL_STATUS[normalized];
+  if (
+    normalized === "NEEDS_REVIEW" ||
+    normalized === "NEEDS_REVIEW_SETTLED" ||
+    normalized === "AWAIT_CONFIRM"
+  )
+    return "uncertain";
+  return normalized === "ENQUEUED" ? "queued" : "running";
+}
+
 export function taskIsActive(task: StudioTask) {
   return task.status === "running" || task.status === "queued";
 }
@@ -20,6 +46,57 @@ export function mergeReplicaDelivery(
     resultId: primary.resultId ?? fallback?.resultId,
     credits: primary.credits ?? fallback?.credits,
   };
+}
+
+/** 复刻阶段由主任务决定，关联批次只补主任务缺失的字段。 */
+export function mergeReplicaTask(pipeline: StudioTask, batch?: StudioTask) {
+  if (!batch) return pipeline;
+  return {
+    ...pipeline,
+    ...mergeReplicaDelivery(pipeline, batch),
+    quantity: pipeline.quantity ?? batch.quantity,
+    poster: pipeline.poster ?? batch.poster,
+    createdByUserId: pipeline.createdByUserId ?? batch.createdByUserId,
+  };
+}
+
+/** 首屏保留服务端的同时间顺序，历史翻页按 ID 稳定排列。 */
+export function mergeTaskPages(
+  tasks: StudioTask[],
+  source: "initial" | "history",
+) {
+  const pipelines = new Map<string, StudioTask>();
+  const linked = new Map<string, StudioTask>();
+  const batches = new Map<string, StudioTask>();
+  for (const task of tasks) {
+    // 关联批次也会使用复刻 ID，但只有主任务有阶段总数。
+    if (
+      task.backendKind === "replica_pipeline" &&
+      task.progressTotal !== undefined
+    ) {
+      pipelines.set(task.id, task);
+      if (task.batchId) linked.set(task.batchId, task);
+    } else if (task.batchId) {
+      batches.set(task.batchId, task);
+    }
+  }
+  const merged = new Map<string, StudioTask>();
+  for (const task of tasks) {
+    const pipeline =
+      pipelines.get(task.id) ??
+      (task.batchId ? linked.get(task.batchId) : undefined);
+    const id = pipeline?.id ?? task.id;
+    if (merged.has(id)) continue;
+    const batch = pipeline?.batchId ? batches.get(pipeline.batchId) : undefined;
+    merged.set(id, pipeline ? mergeReplicaTask(pipeline, batch) : task);
+  }
+  return [...merged.values()].sort((left, right) => {
+    const byTime =
+      (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0);
+    return (
+      byTime || (source === "history" ? left.id.localeCompare(right.id) : 0)
+    );
+  });
 }
 
 /** 成片可能先于主任务状态恢复。旧版单条复刻没有返回生成数量。 */

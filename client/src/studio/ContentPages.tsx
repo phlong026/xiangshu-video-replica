@@ -102,6 +102,7 @@ import {
 import { createDraft, replaceAssets } from "./state";
 import {
   replicaDeliverySyncLabel,
+  replicaStopsPolling,
   replicaSubmissionReviewLabel,
   taskHasDeliverable,
 } from "./taskResults";
@@ -186,7 +187,7 @@ function formatCount(value: number | null) {
 const viralInitialCount = 12;
 const viralPageSize = 12;
 
-function viralIdentity(video: StudioVideo) {
+export function viralIdentity(video: StudioVideo) {
   return video.platformKey && video.nativeId
     ? `${video.platformKey}:${video.nativeId}`
     : video.id;
@@ -588,15 +589,6 @@ export const REPLICA_STAGE_LABELS: Record<string, string> = {
   EXPIRED: "已过期",
 };
 
-// NEEDS_REVIEW_SETTLED 仍有可能通过原任务的结果恢复而交付。
-const REPLICA_TERMINAL_STATUSES = new Set([
-  "DELIVERED",
-  "DELIVERED_PARTIAL",
-  "FAILED",
-  "CANCELLED",
-  "EXPIRED",
-]);
-
 /**
  * 全自动复刻入口与状态控制（M8 v1）.
  *
@@ -688,10 +680,13 @@ function ReplicaPipelineControl({
   const { notify, user, state, readDraft, navigate, refresh } = useStudio();
   const sourcePlatform = uploadedSource ? "upload" : video.platformKey;
   const sourceId = uploadedSource?.assetId ?? video.nativeId;
-  const [pipelineId, setPipelineId] = useState<string | null>(null);
-  const [status, setStatus] = useState<ReplicaPipelineStatus | null>(null);
+  const [pipeline, setPipeline] = useState<
+    ReplicaPipelineStatus | { id: string }
+  >();
+  const pipelineId = pipeline?.id;
+  const status = pipeline && "status" in pipeline ? pipeline : null;
   const [progressUnavailable, setProgressUnavailable] = useState(false);
-  const terminal = REPLICA_TERMINAL_STATUSES.has(status?.status ?? "");
+  const terminal = replicaStopsPolling(status?.status ?? "");
   const [quote, setQuote] = useState<ReplicaPipelineQuote | null>(null);
   const [reviewedVersion, setReviewedVersion] = useState<string>();
   const [quoteError, setQuoteError] = useState<string | null>(null);
@@ -802,7 +797,9 @@ function ReplicaPipelineControl({
     void findActiveReplicaPipeline(sourcePlatform, sourceId)
       .then((result) => {
         if (!cancelled) {
-          setPipelineId(result.pipelineId);
+          setPipeline(
+            result.pipelineId ? { id: result.pipelineId } : undefined,
+          );
           setBlockingPipelineId(result.blockingPipelineId);
           setFollowingBlocking(false);
         }
@@ -828,7 +825,7 @@ function ReplicaPipelineControl({
         const next = await fetchReplicaPipeline(pipelineId);
         if (cancelled) return;
         if (next?.id !== pipelineId) throw new Error("复刻任务响应不匹配。");
-        setStatus(next);
+        setPipeline(next);
         setProgressUnavailable(false);
         if (next.acceptedAttempt) {
           const { characterVersionId, key } = next.acceptedAttempt;
@@ -859,7 +856,7 @@ function ReplicaPipelineControl({
             }
           }
         }
-        if (REPLICA_TERMINAL_STATUSES.has(next.status)) return;
+        if (replicaStopsPolling(next.status)) return;
       } catch {
         if (cancelled) return;
         setProgressUnavailable(true);
@@ -909,7 +906,7 @@ function ReplicaPipelineControl({
         if (!mounted.current) return;
         if (previous.pipelineId) {
           clearViralImportIdempotencyKey(user.id, scope, previousKey);
-          setPipelineId(previous.pipelineId);
+          setPipeline({ id: previous.pipelineId });
           return;
         }
       }
@@ -977,7 +974,7 @@ function ReplicaPipelineControl({
           });
       clearViralImportIdempotencyKey(user.id, scope, attemptKey);
       if (!mounted.current) return;
-      setPipelineId(created.id);
+      setPipeline({ id: created.id });
       notify("AI 视频复刻已启动，后台处理中。");
       refresh();
     } catch (cause) {
@@ -1058,13 +1055,10 @@ function ReplicaPipelineControl({
     try {
       const accepted = await confirmReplicaPipeline(pipelineId, quote);
       if (!mounted.current) return;
-      setStatus(
-        (current) =>
-          current && {
-            ...current,
-            status: accepted.status,
-            batchId: accepted.batchId,
-          },
+      setPipeline((current) =>
+        current && "status" in current && current.id === pipelineId
+          ? { ...current, status: accepted.status, batchId: accepted.batchId }
+          : current,
       );
       notify("已确认，开始生成视频");
       setQuote(null);
@@ -1104,8 +1098,7 @@ function ReplicaPipelineControl({
       await cancelReplicaPipeline(pipelineId);
       if (!mounted.current) return;
       notify("已放弃全自动复刻（已产出内容保留在项目中）");
-      setPipelineId(null);
-      setStatus(null);
+      setPipeline(undefined);
       setQuote(null);
       setQuoteError(null);
       setRecoveryAttempt((attempt) => attempt + 1);
@@ -1126,7 +1119,7 @@ function ReplicaPipelineControl({
             variant="primary"
             onClick={() => {
               setFollowingBlocking(true);
-              setPipelineId(blockingPipelineId);
+              setPipeline({ id: blockingPipelineId });
             }}
           >
             继续已有复刻
@@ -1378,7 +1371,7 @@ function ReplicaPipelineControl({
           return;
         const accepted = await regenerateReplicaPipeline(pipelineId, price);
         if (!mounted.current) return;
-        setStatus({
+        setPipeline({
           ...status,
           status: accepted.status,
           batchId: accepted.batchId,
@@ -1386,7 +1379,7 @@ function ReplicaPipelineControl({
       } else {
         const accepted = await acceptPartialReplicaPipeline(pipelineId);
         if (!mounted.current) return;
-        setStatus({ ...status, status: accepted.status });
+        setPipeline({ ...status, status: accepted.status });
       }
       refresh();
     } catch (cause) {
@@ -1426,8 +1419,7 @@ function ReplicaPipelineControl({
             variant="quiet"
             disabled={busy}
             onClick={() => {
-              setPipelineId(null);
-              setStatus(null);
+              setPipeline(undefined);
               setQuote(null);
               setQuoteError(null);
               setRecoveryAttempt((attempt) => attempt + 1);
@@ -1633,8 +1625,7 @@ function ReplicaPipelineControl({
               // 重新发起 = 新尝试（评审 M8-r2#6/M8-r3#5）：换幂等键并清空
               // 状态与报价，回到入口按钮；网络结果不确定时用户可先留在
               // 本页重试原键（放弃路径亦会清键）。
-              setPipelineId(null);
-              setStatus(null);
+              setPipeline(undefined);
               setQuote(null);
               setQuoteError(null);
             }}
@@ -2057,7 +2048,7 @@ export function ViralCard({
 }
 
 // 只记录读取期间发生过写入的身份，收藏值仍从工作台视频读取。
-function mergeFavoriteWrites(
+export function mergeFavoriteWrites(
   incoming: StudioVideo[],
   current: StudioVideo[],
   changed: Set<string>,

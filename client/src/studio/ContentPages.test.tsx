@@ -6066,6 +6066,28 @@ describe("全自动复刻入口（M8 v1）", () => {
       vi.useRealTimers();
     });
 
+    it("历史回放：异号终态不能停止当前轮询，恢复后只采用本任务的进度", async () => {
+      fetchReplicaPipeline
+        .mockResolvedValueOnce({ id: "other", status: "DELIVERED" })
+        .mockResolvedValueOnce({ id: "pipe", status: "GENERATING" })
+        .mockResolvedValueOnce(delivered);
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+      expect(screen.queryByText("全自动复刻：已交付")).toBeNull();
+      await advance(5000);
+      expect(screen.getByText("全自动复刻：生成视频中")).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+      await advance(10000);
+      expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      expect(fetchReplicaPipeline.mock.calls).toEqual([
+        ["pipe"],
+        ["pipe"],
+        ["pipe"],
+      ]);
+      expect(confirmReplicaPipeline).not.toHaveBeenCalled();
+    });
+
     it("慢请求完成后再计时，离页终止下一轮", async () => {
       fetchReplicaPipeline.mockImplementation(
         () =>
