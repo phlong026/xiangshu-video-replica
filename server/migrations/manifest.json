@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261224T1000_replica_pipeline_diagnostic_refs"
+      "20261226T1000_billing_task_facts"
     ],
     "parents": {
       "001_core": null,
@@ -224,9 +224,10 @@
       "20261205T1000_character_left_45_face_view": "20261203T1100_replica_pipeline_list_indexes",
       "20261211T1000_training_material_cover": "20261205T1000_character_left_45_face_view",
       "20261223T1000_training_material_links": "20261211T1000_training_material_cover",
-      "20261224T1000_replica_pipeline_diagnostic_refs": "20261223T1000_training_material_links"
+      "20261224T1000_replica_pipeline_diagnostic_refs": "20261223T1000_training_material_links",
+      "20261226T1000_billing_task_facts": "20261224T1000_replica_pipeline_diagnostic_refs"
     },
-    "revision_count": 202
+    "revision_count": 203
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1048,6 +1049,10 @@
     "20261224T1000_replica_pipeline_diagnostic_refs": {
       "file": "versions/20261224T1000_replica_pipeline_diagnostic_refs.py",
       "sha256": "75d626c04170325149572c77aafb00d439f9ca21ffe3fa51c3163a8485c8b4e0"
+    },
+    "20261226T1000_billing_task_facts": {
+      "file": "versions/20261226T1000_billing_task_facts.py",
+      "sha256": "051ba06f822ab0bba8cdf7e69e95d0cb660fe50cf9690d070c3d166a08a090f0"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

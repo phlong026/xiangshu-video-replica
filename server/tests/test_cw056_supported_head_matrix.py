@@ -130,7 +130,7 @@ REPO_ROOT = SERVER_DIR.parent
 # 20261224T1000_replica_pipeline_diagnostic_refs（编排任务短编号）：给
 # replica_pipeline_tasks 挂 capture_task_diagnostic_ref INSERT 触发器，triggers +1
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
-HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
+HEAD_REVISION = "20261226T1000_billing_task_facts"
 
 
 @pytest.mark.pg
@@ -482,17 +482,19 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 经营核对与收入凭证新增两张表和一个经营视图。培训素材 COS 迁移再增加
 # storage_uri 列与存储定位 CHECK，按隔离 PG16 实测重算。复刻历史列表
 # 索引再增加两个非空部分索引和一个完整索引。
+# 账务来源与人工重试各增加一列，视图再增加 14 列（其中两个时间戳）。
+# 两个核对队列部分索引改按账单和历史无账单条目分别去重。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
-    "check_constraints": 422,
-    "columns": 1682,
-    "foreign_keys": 234,
+    "check_constraints": 423,
+    "columns": 1698,
+    "foreign_keys": 235,
     "identity_columns": 0,
     "jsonb_columns": 18,
     "partial_indexes": 54,
     "primary_keys": 147,
     "sequences": 8,
     "tables": 147,
-    "timestamptz_columns": 144,
+    "timestamptz_columns": 146,
     "triggers": 64,
     "unique_constraints": 47,
 }
@@ -780,7 +782,8 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # training_material_folders 新表 + training_materials 外链/文件夹字段。
 # 2026-12-24: Recomputed on PostgreSQL 16 after replica_pipeline_diagnostic_refs——
 # replica_pipeline_tasks 增任务诊断短编号触发器（triggers 63→64）。
-HEAD_SCHEMA_DIGEST = "b577a1d471556cb299d3610b423074d6943556ffa72ecef5223ca64a44ed2484"
+# 2026-12-26: 账务来源字段、改写任务关联、两个队列索引与只读事实视图（PG 16）。
+HEAD_SCHEMA_DIGEST = "b109ec35ec22d79d4edc40222870e0f04830561e2db11b267083fb25731d162a"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

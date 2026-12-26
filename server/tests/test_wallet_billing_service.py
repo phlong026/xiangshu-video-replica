@@ -778,7 +778,7 @@ def test_unique_conflict_discriminator_gates_non_target_constraints() -> None:
 
 
 def test_race_backstop_constraint_names_exist_in_schema(wallet_db: str) -> None:
-    """C1 应用点（r3 复审）：五个兜底约束名绑表核实且确为唯一约束。
+    """C1 应用点（r3 复审）：兜底约束名绑表核实且确为唯一约束。
 
     约束名写错（拼写/漂移）会让鉴别闸永远不命中——兜底退化为「非目标异常
     原样冒出」，并发竞争从 409/回放/重试退化为 500。本测试按「表 + 名 +
@@ -792,7 +792,8 @@ def test_race_backstop_constraint_names_exist_in_schema(wallet_db: str) -> None:
         ("generation_batches", "uq_generation_batches_user_project_key"),
         ("generation_batches", "uq_generation_batches_independent_idempotency"),
         ("script_rewrite_tasks", "uq_script_rewrite_tasks_active_project"),
-        ("billing_reconciliation_items", "billing_reconciliation_open_key"),
+        ("billing_reconciliation_items", "billing_reconciliation_active_operation"),
+        ("billing_reconciliation_items", "billing_reconciliation_legacy_key"),
         ("recharge_orders", "recharge_orders_merchant_order_no_key"),
     )
     with pg_transaction() as raw:

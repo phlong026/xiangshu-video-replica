@@ -66,7 +66,85 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
+HEAD_REVISION = "20261226T1000_billing_task_facts"
+
+
+def test_billing_task_facts_upgrade_and_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from alembic import command
+    from sqlalchemy.exc import DBAPIError
+
+    monkeypatch.delenv("VIDEO_REPLICA_DATABASE_URL", raising=False)
+    previous = "20261224T1000_replica_pipeline_diagnostic_refs"
+    dsn = _rehearsal_dsn()
+    _drop_database("t06_migrate_test")
+    with psycopg.connect(_admin_dsn(), autocommit=True) as conn:
+        conn.execute('CREATE DATABASE "t06_migrate_test"')
+    config = _alembic_config(dsn.replace("postgresql://", "postgresql+psycopg://"))
+    try:
+        command.upgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO users(id,username,display_name,role) VALUES ('u','u','User','user');"
+                "INSERT INTO billing_operations(id,user_id,service,module,source_id,"
+                "pricing_snapshot_json,unit,budget_units,reserved_credits) "
+                "VALUES ('old','u','analysis','replica','ref','{}','call',1,0)"
+            )
+            before = conn.execute("SELECT * FROM billing_operations").fetchall()
+        command.upgrade(config, "head")
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute(
+                "SELECT source_kind, task_kind FROM billing_task_facts"
+            ).fetchall() == [(None, None)]
+        command.downgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT * FROM billing_operations").fetchall() == before
+        command.upgrade(config, "head")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO billing_reconciliation_items(id,service,source_kind,source_id,"
+                "billing_operation_id,owner_user_id,reason) VALUES "
+                "('a','asr','asr','same','op-a','u','ORPHAN_SOURCE_MISSING'),"
+                "('b','asr','asr','same','op-b','other','ORPHAN_SOURCE_MISSING')"
+            )
+        with pytest.raises(DBAPIError, match="billing_reconciliation_active_key"):
+            command.downgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            assert (
+                conn.execute("UPDATE billing_reconciliation_items SET state='RESOLVED'").rowcount
+                == 2
+            )
+            conn.execute(
+                "INSERT INTO projects(id,owner_user_id,name) VALUES('p','u','test');"
+                "INSERT INTO billing_operations(id,user_id,service,module,source_id,"
+                "pricing_snapshot_json,unit,budget_units,reserved_credits) "
+                "VALUES ('retry','u','rewrite','replica','t','{}','call',1,0);"
+                "INSERT INTO script_rewrite_tasks(id,project_id,created_by_user_id,"
+                "idempotency_key,request_hash,request_json,billing_operation_id) "
+                "VALUES ('t','p','u','k','h','{}','retry')"
+            )
+        with pytest.raises(DBAPIError, match="billing_operation_id"):
+            command.downgrade(config, previous)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            insert = (
+                "INSERT INTO billing_operations(id,user_id,service,module,source_id,"
+                "pricing_snapshot_json,unit,budget_units,reserved_credits,source_kind) "
+                "VALUES ('new','u','analysis','replica','new','{}','call',1,0,%s)"
+            )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                conn.execute(insert, ("character_sheet_task",))
+            conn.execute(insert, ("replica_prompt_task",))
+            with pytest.raises(psycopg.Error, match="immutable"):
+                conn.execute(
+                    "UPDATE billing_operations SET source_kind='analysis_task' WHERE id='new'"
+                )
+        with pytest.raises(DBAPIError, match="source_kind"):
+            command.downgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute(
+                "SELECT task_kind FROM billing_task_facts WHERE id='new'"
+            ).fetchone() == ("replica_prompt_task",)
+    finally:
+        _drop_database("t06_migrate_test")
 
 
 def test_training_material_cos_locator_migration_and_lossless_downgrade(
