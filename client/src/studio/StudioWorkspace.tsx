@@ -2234,6 +2234,7 @@ export function StudioWorkspace({
   );
   const context: StudioContextValue = {
     captureAccount,
+    readDraft: () => latestDraftRef.current,
     extractionProgress: progress,
     readHomepage,
     state,

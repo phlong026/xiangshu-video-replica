@@ -499,6 +499,8 @@ export type LivePanel =
 export type StudioContextValue = {
   /** 在发起请求时捕获账号，换号或工作台卸载后旧回执失效。 */
   captureAccount?: () => () => boolean;
+  /** 同一事件内读取刚写入的草稿，不等待 React 下一次渲染。 */
+  readDraft?: () => StudioDraft;
   extractionProgress?: CopyExtractionProgress;
   readHomepage?: typeof import("./live").loadViralVideos;
   requireLogin?: () => void;

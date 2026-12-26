@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { Profiler, StrictMode, useState } from "react";
+import { Profiler, StrictMode, useState, useSyncExternalStore } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReplicaPipelineListPage } from "../api";
 import { measureStudio } from "../test/measureStudio";
@@ -5173,6 +5173,39 @@ describe("视频复刻（模块①）", () => {
     expect(replicaApi.listReplicaPipelines).not.toHaveBeenCalled();
   });
 
+  // 与工作台一致，写入后的草稿立即可读，界面随 React 更新重新渲染。
+  function mockReplicaWorkspace(value: StudioContextValue) {
+    let input = value.state.draft;
+    let latest = input;
+    const listeners = new Set<() => void>();
+    const subscribe = (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    };
+    const readDraft = () => latest;
+    const write: StudioContextValue["patchDraft"] = (patch, options) => {
+      if (options) value.patchDraft(patch, options);
+      else value.patchDraft(patch);
+      latest = patchStudioDraft(latest, patch, value.data.people);
+      for (const listener of listeners) listener();
+    };
+    useStudio.mockImplementation(function useReplicaWorkspace() {
+      if (input !== value.state.draft) {
+        input = value.state.draft;
+        latest = input;
+      }
+      return {
+        ...value,
+        state: {
+          ...value.state,
+          draft: useSyncExternalStore(subscribe, readDraft),
+        },
+        patchDraft: write,
+        readDraft,
+      };
+    });
+  }
+
   function replicaStudio(_legacyStep?: 1 | 3) {
     const value = studio({ review: false });
     value.state = {
@@ -5182,6 +5215,7 @@ describe("视频复刻（模块①）", () => {
         ...value.state.draft,
         projectId: "project-1",
         sourceAssetId: "asset-1",
+        sourceId: "asset-1",
         prompt: "",
       },
     };
@@ -5390,7 +5424,7 @@ describe("视频复刻（模块①）", () => {
   it("直接切换整份草稿时不把上一个项目的拆解版本带入新首帧", async () => {
     const value = replicaStudio();
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     const view = render(<ReplicaPage />);
     await screen.findByText(/已拆解/);
     fireEvent.change(screen.getByLabelText("最终提示词"), {
@@ -5984,7 +6018,7 @@ describe("视频复刻（模块①）", () => {
           consistency_issues: [{ code: "OLD_ISSUE", message: "旧卡问题" }],
         },
       });
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     await waitFor(() =>
       expect(screen.queryByText(/正在读取已保存/)).toBeNull(),
@@ -6084,7 +6118,7 @@ describe("视频复刻（模块①）", () => {
       ...value.state,
       draft: { ...value.state.draft, duration: 8 },
     };
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     mockAnalysisSuccess();
     render(<ReplicaPage />);
     await screen.findByText(/已拆解/);
@@ -6155,7 +6189,7 @@ describe("视频复刻（模块①）", () => {
         shots: [longShot],
       },
     });
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     await screen.findByText(/已拆解/);
     await prepareFinalReplica();
@@ -6212,7 +6246,7 @@ describe("视频复刻（模块①）", () => {
         shots: [longShot],
       },
     });
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     await screen.findByText(/已拆解/);
     await prepareFinalReplica();
@@ -6627,10 +6661,40 @@ describe("视频复刻（模块①）", () => {
     await waitFor(() => expect(submit).not.toHaveAttribute("data-blocked"));
   });
 
+  it("同项目恢复整稿后重新拆解保留新手写稿", async () => {
+    const value = replicaStudio();
+    mockSavedReplicaVersions();
+    mockReplicaWorkspace(value);
+    const view = render(<ReplicaPage />);
+    await screen.findByDisplayValue("保存的复刻 Prompt");
+    value.state = {
+      ...value.state,
+      draft: {
+        ...value.state.draft,
+        prompt: "同项目手写替换稿",
+        promptEdited: true,
+      },
+    };
+    view.rerender(<ReplicaPage />);
+    mockAnalysisSuccess();
+    fireEvent.click(screen.getByRole("button", { name: "重新拆解" }));
+    const dialog = await screen.findByRole("dialog", { name: "已有拆解结果" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "重新拆解" }));
+    await waitFor(() =>
+      expect(value.notify).toHaveBeenCalledWith(
+        expect.stringContaining("拆解完成"),
+      ),
+    );
+    expect(value.patchDraft).not.toHaveBeenCalledWith(
+      expect.objectContaining({ prompt: "" }),
+    );
+    expect(screen.getByLabelText("最终提示词")).toHaveValue("同项目手写替换稿");
+  });
+
   it("重拆解切换版本时保留原取帧位置，撤销旧确认和旧合成稿，非开场也传入当前版本", async () => {
     const value = replicaStudio();
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     await screen.findByDisplayValue("保存的复刻 Prompt");
     fireEvent.click(screen.getByText("stub-切换源画面"));
@@ -6673,7 +6737,7 @@ describe("视频复刻（模块①）", () => {
   it("重新拆解成功但分镜读取失败时撤销旧稿，重试只读取结果", async () => {
     const value = replicaStudio();
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     await screen.findByDisplayValue("保存的复刻 Prompt");
     fireEvent.click(screen.getByText("stub-确认源画面"));
@@ -6718,7 +6782,7 @@ describe("视频复刻（模块①）", () => {
         finish = () => resolve({ id: "task-1", status: "SUCCEEDED" });
       }),
     );
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     await waitFor(() =>
       expect(replicaApi.waitForAnalysisTask).toHaveBeenCalled(),
@@ -6740,7 +6804,7 @@ describe("视频复刻（模块①）", () => {
   it("手写终稿修改开场衔接后再重拆解，保留手写正文", async () => {
     const value = replicaStudio();
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     await screen.findByDisplayValue("保存的复刻 Prompt");
     fireEvent.change(screen.getByLabelText("最终提示词"), {
@@ -6887,7 +6951,7 @@ describe("视频复刻（模块①）", () => {
           },
         },
       };
-      useStudio.mockReturnValue(value);
+      mockReplicaWorkspace(value);
       render(<ReplicaPage />);
       await screen.findByText(/已拆解/);
       expect(value.patchDraft).toHaveBeenCalledWith(
@@ -6940,7 +7004,7 @@ describe("视频复刻（模块①）", () => {
         },
       },
     };
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     await screen.findByText("已保存为自定义 ✓");
@@ -6992,7 +7056,7 @@ describe("视频复刻（模块①）", () => {
       ...value.state.draft,
       sourceFrameTimestampSeconds: 0.8,
     };
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     await screen.findByText("已保存为自定义 ✓");
@@ -7212,9 +7276,12 @@ describe("视频复刻（模块①）", () => {
         shots,
       },
     });
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     const input = await screen.findByDisplayValue("保存的复刻 Prompt");
+    await waitFor(() =>
+      expect(value.patchDraft).toHaveBeenCalledWith({ duration: 15 }),
+    );
     await measureStudio(
       "storyboard-24",
       (i) => {
@@ -7222,14 +7289,54 @@ describe("视频复刻（模块①）", () => {
       },
       () => ({
         reads,
+        writes: vi.mocked(value.patchDraft).mock.calls.length,
         loads: replicaApi.getLatestProjectShotCards.mock.calls.length,
       }),
     );
     expect((input as HTMLTextAreaElement).value).toMatch(/^复刻终稿/);
+    expect(value.patchDraft).toHaveBeenLastCalledWith({
+      prompt: (input as HTMLTextAreaElement).value,
+      promptEdited: true,
+    });
     expect(replicaApi.getLatestProjectShotCards).toHaveBeenCalledTimes(1);
     expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
     expect(replicaApi.saveShotCards).not.toHaveBeenCalled();
   });
+
+  it.each(["文案", "提示词"])(
+    "历史%s读取失败且分镜迟到，编辑后再清空以工作台最后一次写入为准",
+    async (failed) => {
+      const value = replicaStudio();
+      mockSavedReplicaVersions();
+      let resolveShots!: (value: unknown) => void;
+      replicaApi.getLatestProjectShotCards.mockReturnValue(
+        new Promise((resolve) => {
+          resolveShots = resolve;
+        }),
+      );
+      const read =
+        failed === "文案"
+          ? replicaApi.getLatestScriptVersion
+          : replicaApi.getLatestGenerationPrompt;
+      read.mockRejectedValue(new Error("历史内容暂不可用"));
+      mockReplicaWorkspace(value);
+      render(<ReplicaPage />);
+      const input = await screen.findByLabelText("最终提示词");
+      fireEvent.change(input, { target: { value: "本地新稿" } });
+      fireEvent.change(input, { target: { value: "" } });
+      resolveShots({
+        id: "scv-saved",
+        payload: { source_analysis_version_id: "av-saved", shots: [shot] },
+      });
+      await screen.findByText(/部分历史内容读取失败/);
+      expect(input).toHaveValue("");
+      expect(value.patchDraft).toHaveBeenLastCalledWith(
+        expect.objectContaining({ prompt: "", promptEdited: true }),
+      );
+      expect(replicaApi.startVideoAnalysis).not.toHaveBeenCalled();
+      expect(value.requestGeneration).not.toHaveBeenCalled();
+    },
+  );
 
   it("返回复刻页时自动恢复分镜、脚本与 Prompt，不重新发起拆解", async () => {
     const value = replicaStudio(3);
@@ -7242,7 +7349,7 @@ describe("视频复刻（模块①）", () => {
       },
     };
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     await waitFor(() => expect(value.patchDraft).toHaveBeenCalled());
@@ -7281,7 +7388,7 @@ describe("视频复刻（模块①）", () => {
       },
     };
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     await waitFor(() => expect(value.patchDraft).toHaveBeenCalled());
@@ -7329,7 +7436,7 @@ describe("视频复刻（模块①）", () => {
       draft: { ...value.state.draft, prompt: "" },
     };
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     const textarea = await screen.findByLabelText("最终提示词");
@@ -7347,7 +7454,7 @@ describe("视频复刻（模块①）", () => {
   it("主动清空 Prompt 后离页再返回仍保留空草稿", async () => {
     const first = replicaStudio(3);
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(first);
+    mockReplicaWorkspace(first);
     const firstView = render(<ReplicaPage />);
     const textarea = await screen.findByLabelText("最终提示词");
     fireEvent.change(textarea, { target: { value: "准备清空" } });
@@ -7368,7 +7475,7 @@ describe("视频复刻（模块①）", () => {
       },
     };
     mockSavedReplicaVersions();
-    useStudio.mockReturnValue(reopened);
+    mockReplicaWorkspace(reopened);
     render(<ReplicaPage />);
 
     await waitFor(() => expect(reopened.patchDraft).toHaveBeenCalled());
@@ -7519,7 +7626,7 @@ describe("视频复刻（模块①）", () => {
       stale_reasons: ["analysis changed"],
       version: null,
     });
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     expect(await screen.findByText(/读取超时/)).toBeInTheDocument();
@@ -7539,7 +7646,7 @@ describe("视频复刻（模块①）", () => {
     replicaApi.getLatestGenerationPrompt.mockRejectedValueOnce(
       new Error("读取视频生成提示词失败（500）"),
     );
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     expect((await screen.findAllByDisplayValue(/院落/)).length).toBeGreaterThan(
@@ -7566,7 +7673,7 @@ describe("视频复刻（模块①）", () => {
     replicaApi.getLatestProjectAnalysis.mockRejectedValueOnce(
       new Error("读取视频拆解失败（500）"),
     );
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     expect((await screen.findAllByDisplayValue(/院落/)).length).toBeGreaterThan(
@@ -7590,7 +7697,7 @@ describe("视频复刻（模块①）", () => {
   ) {
     const value = replicaStudio();
     mockAnalysisSuccess(options);
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     const view = render(<ReplicaPage />);
     fireEvent.click(screen.getByRole("button", { name: "启动 AI 拆解" }));
     await screen.findAllByDisplayValue(/院落/);
@@ -8156,7 +8263,7 @@ describe("视频复刻（模块①）", () => {
       projectId: "project-upload-4",
       assetId: "asset-upload-4",
     });
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     fireEvent.click(screen.getByRole("button", { name: "更换来源视频" }));
@@ -8212,7 +8319,7 @@ describe("视频复刻（模块①）", () => {
             result ? resolve(result) : reject(new Error("offline"));
         }),
     );
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
     fireEvent.click(screen.getByRole("button", { name: "开始新的复刻" }));
     expect(
@@ -8256,7 +8363,7 @@ describe("视频复刻（模块①）", () => {
             finish = resolve;
           }),
       );
-      useStudio.mockReturnValue(value);
+      mockReplicaWorkspace(value);
       render(<ReplicaPage />);
 
       // 自动进入进度态：复用原任务，不再退回「启动 AI 拆解」。
@@ -8479,7 +8586,7 @@ describe("视频复刻（模块①）", () => {
           resolveSave = resolve;
         }),
     );
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     const textarea = await screen.findByLabelText("最终提示词");
@@ -8502,7 +8609,7 @@ describe("视频复刻（模块①）", () => {
     const value = replicaStudio(3);
     mockSavedReplicaVersions();
     replicaApi.saveGenerationPrompt.mockResolvedValue({ id: "prompt-new" });
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     render(<ReplicaPage />);
 
     const textarea = await screen.findByLabelText("最终提示词");
@@ -8530,7 +8637,6 @@ describe("视频复刻（模块①）", () => {
   it("保存响应在切换项目后返回，不清除新项目编辑标记", async () => {
     const value = replicaStudio(3);
     mockSavedReplicaVersions();
-    let current = value;
     let resolveSave: ((value: { id: string }) => void) | undefined;
     replicaApi.saveGenerationPrompt.mockImplementation(
       () =>
@@ -8538,15 +8644,13 @@ describe("视频复刻（模块①）", () => {
           resolveSave = resolve;
         }),
     );
-    useStudio.mockImplementation(() => current);
+    mockReplicaWorkspace(value);
     const view = render(<ReplicaPage />);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: "保存为自定义提示词" }),
-    );
+    await screen.findByDisplayValue("保存的复刻 Prompt");
+    fireEvent.click(screen.getByRole("button", { name: "保存为自定义提示词" }));
     fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
-    current = {
-      ...value,
+    Object.assign(value, {
       state: {
         ...value.state,
         draft: { ...value.state.draft, projectId: "project-2" },
@@ -8563,12 +8667,22 @@ describe("视频复刻（模块①）", () => {
           },
         ],
       },
-    };
+    });
     view.rerender(<ReplicaPage />);
-    resolveSave?.({ id: "prompt-a" });
-    await Promise.resolve();
-
-    expect(value.patchDraft).not.toHaveBeenCalledWith({ promptEdited: false });
+    await waitFor(() =>
+      expect(value.patchDraft).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: "project-2" }),
+      ),
+    );
+    expect(replicaApi.saveGenerationPrompt).toHaveBeenCalledWith(
+      "project-1",
+      expect.objectContaining({ prompt_text: "保存的复刻 Prompt" }),
+    );
+    vi.mocked(value.patchDraft).mockClear();
+    vi.mocked(value.notify).mockClear();
+    await act(async () => resolveSave?.({ id: "prompt-a" }));
+    expect(value.patchDraft).not.toHaveBeenCalled();
+    expect(value.notify).not.toHaveBeenCalled();
   });
 
   it("保存响应在页面卸载后返回，不再修改工作区标记", async () => {
@@ -8581,18 +8695,24 @@ describe("视频复刻（模块①）", () => {
           resolveSave = resolve;
         }),
     );
-    useStudio.mockReturnValue(value);
+    mockReplicaWorkspace(value);
     const view = render(<ReplicaPage />);
 
-    fireEvent.click(
-      await screen.findByRole("button", { name: "保存为自定义提示词" }),
-    );
+    await screen.findByDisplayValue("保存的复刻 Prompt");
+    fireEvent.click(screen.getByRole("button", { name: "保存为自定义提示词" }));
     fireEvent.click(screen.getByRole("button", { name: "确认保存" }));
     view.unmount();
-    resolveSave?.({ id: "prompt-a" });
-    await Promise.resolve();
-
-    expect(value.patchDraft).not.toHaveBeenCalledWith({ promptEdited: false });
+    expect(replicaApi.saveGenerationPrompt).toHaveBeenCalledWith(
+      "project-1",
+      expect.objectContaining({ prompt_text: "保存的复刻 Prompt" }),
+    );
+    vi.mocked(value.patchDraft).mockClear();
+    vi.mocked(value.notify).mockClear();
+    await act(async () => resolveSave?.({ id: "prompt-a" }));
+    expect(value.patchDraft).not.toHaveBeenCalled();
+    expect(value.notify).not.toHaveBeenCalledWith(
+      expect.stringContaining("已保存到我的提示词"),
+    );
   });
 
   it("存入我的提示词：一键直存并使用默认命名", async () => {

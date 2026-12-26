@@ -1781,6 +1781,7 @@ export function ReplicaPage() {
     review,
     discardSavedDraft,
     patchDraft,
+    readDraft = () => state.draft,
     updateData,
     navigate,
     notify,
@@ -1995,11 +1996,12 @@ export function ReplicaPage() {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [analysisBusy]);
-  const [promptText, setPromptText] = useState(state.draft.prompt);
-  const [finalSnapshot, setFinalSnapshot] =
-    useState<FinalReplicaSnapshot | null>(() =>
-      state.draft.projectId ? (state.draft.finalSnapshot ?? null) : null,
-    );
+  const promptText = state.draft.prompt;
+  // 未保存的分镜修改只影响当前交付资格，保存后才作废持久化版本。
+  const finalSnapshot =
+    state.draft.projectId && !shotsDirty
+      ? (state.draft.finalSnapshot ?? null)
+      : null;
   // 16–30s 源片走长档（video_768p_long 价目启用后 capabilities 放开到 30；
   // 2K 恒为 15——上游契约，价目启用也不放开）。档位未启用时钳回 15。
   // 终稿编译（finalInput）与生成上下文（PromptEditor duration_seconds）必须
@@ -2033,35 +2035,19 @@ export function ReplicaPage() {
   const finalReady =
     Boolean(promptText.trim()) &&
     finalSnapshot?.inputKey === replicaInputKey(finalInput);
-  // finalSnapshot 只在挂载时读一次草稿：草稿是异步恢复的，挂载时 projectId 还没到，
-  // 刷新后草稿里的快照就再也读不进来，「已完成」状态凭空消失。项目 id 变化时补读一次。
-  // 不能无差别跟随草稿：改镜头会就地清空快照（不落库），跟随会把清空结果复原。
   const snapshotProjectIdRef = useRef(state.draft.projectId);
   useEffect(() => {
-    if (snapshotProjectIdRef.current === state.draft.projectId) {
-      return;
-    }
+    if (snapshotProjectIdRef.current === state.draft.projectId) return;
     snapshotProjectIdRef.current = state.draft.projectId;
-    // 从云端直接恢复另一份草稿不会重挂页面，编辑状态与正文必须一并换源。
-    promptTypedThisMountRef.current = false;
-    promptTextRef.current = state.draft.prompt;
-    promptEditedRef.current = state.draft.promptEdited === true;
     compiledPromptRef.current = matchesCompiledPrompt(
       state.draft.prompt,
       state.draft.finalSnapshot,
-    );
-    setPromptText(state.draft.prompt);
+    )
+      ? state.draft.prompt
+      : undefined;
     setUnreadAnalysis(undefined);
     setDedupeDialogOpen(false);
-    setFinalSnapshot(
-      state.draft.projectId ? (state.draft.finalSnapshot ?? null) : null,
-    );
-  }, [
-    state.draft.projectId,
-    state.draft.finalSnapshot,
-    state.draft.prompt,
-    state.draft.promptEdited,
-  ]);
+  }, [state.draft.projectId, state.draft.prompt, state.draft.finalSnapshot]);
   const [promptNameOpen, setPromptNameOpen] = useState(false);
   const [promptName, setPromptName] = useState("");
   const [savingPrompt, setSavingPrompt] = useState(false);
@@ -2108,12 +2094,7 @@ export function ReplicaPage() {
   const promptEditVersionRef = useRef(0);
   // 拆解完成回调用：比对发起时的项目，防止换视频后的旧结果覆盖新状态。
   const analysisProjectRef = useRef<string | undefined>(undefined);
-  const promptTextRef = useRef(promptText);
-  const promptEditedRef = useRef(
-    state.draft.projectId === project?.id && state.draft.promptEdited === true,
-  );
-  const promptTypedThisMountRef = useRef(false);
-  const latestDraftRef = useRef(state.draft);
+  const readDraftRef = useRef(readDraft);
   const patchDraftRef = useRef(patchDraft);
   // S8：挂载期自动接回在途拆解任务（定义 startAnalysis 后立即回填）。
   const startAnalysisRef = useRef<() => Promise<void>>(async () => {});
@@ -2125,17 +2106,7 @@ export function ReplicaPage() {
   // 历史恢复的在途标记走 ref 镜像：挂载期自动接回要在同一个 effect 批次里
   // 判断恢复是否还在途（state 更新要到下一轮渲染才可见）。
   const restoreBusyRef = useRef(false);
-  if (
-    !promptTypedThisMountRef.current &&
-    state.draft.projectId === project?.id &&
-    state.draft.promptEdited === true
-  ) {
-    promptTextRef.current = state.draft.prompt;
-    promptEditedRef.current = true;
-  } else {
-    promptTextRef.current = promptText;
-  }
-  latestDraftRef.current = state.draft;
+  readDraftRef.current = readDraft;
   patchDraftRef.current = patchDraft;
 
   // hasShots 前置计算以避免前向引用问题（用于满足 biome 的完整性检查）
@@ -2181,27 +2152,23 @@ export function ReplicaPage() {
     [],
   );
 
-  // 终稿指纹只存在内存里的话，刷新或重进页面就会退回"待合成"，而上游其实没有任何变化。
-  // 与草稿一起持久化，恢复时按 inputKey 比对即可判定是否仍然有效。
-  const applyFinalSnapshot = (snapshot: FinalReplicaSnapshot | null) => {
-    setFinalSnapshot(snapshot);
-    patchDraftRef.current({ finalSnapshot: snapshot ?? undefined });
+  // 旧版合成稿可能没有快照。同项目整稿替换后，只能作废仍与原合成结果相同的正文。
+  const compiledPromptRef = useRef<string | undefined>(undefined);
+  const changePrompt = (text: string) => {
+    compiledPromptRef.current = undefined;
+    promptEditVersionRef.current += 1;
+    patchDraft({ prompt: text, promptEdited: true });
   };
 
-  // promptText 是否由"合成最终提示词"写入（而非用户手敲）：上游变化时只作废这一种。
-  const compiledPromptRef = useRef(false);
-
-  // 上游内容变化后旧稿已作废：留着它会让用户在"待合成"下点击送生成并撞 409。
-  // 返回是否真的清掉了由合成写入的正文，交给调用方决定怎么提示。
   const invalidateStaleFinalPrompt = () => {
-    applyFinalSnapshot(null);
-    if (!compiledPromptRef.current) return false;
-    compiledPromptRef.current = false;
-    setPromptText("");
-    promptTextRef.current = "";
-    promptEditedRef.current = false;
-    patchDraftRef.current({ prompt: "", promptEdited: false });
-    return true;
+    const compiled =
+      compiledPromptRef.current === readDraftRef.current().prompt;
+    compiledPromptRef.current = undefined;
+    patchDraftRef.current({
+      finalSnapshot: undefined,
+      ...(compiled ? { prompt: "", promptEdited: false } : {}),
+    });
+    return compiled;
   };
 
   const switchReplicaSource = (
@@ -2225,17 +2192,13 @@ export function ReplicaPage() {
     shotSaveOperationRef.current += 1;
     setSavingShots(false);
     setShotSaveError("");
-    compiledPromptRef.current = false;
-    applyFinalSnapshot(null);
+    compiledPromptRef.current = undefined;
     analysisProjectRef.current = undefined;
-    setPromptText("");
-    promptTextRef.current = "";
-    promptEditedRef.current = false;
-    promptTypedThisMountRef.current = false;
     setStage(source ? "ready" : "source");
     // 同一个来源重选也要清空旧稿，不能只靠项目 ID 变化触发。
     patchDraft({
       ...sourceDraft(source),
+      finalSnapshot: undefined,
       prompt: "",
       promptEdited: false,
       script: blankScript(title),
@@ -2285,7 +2248,7 @@ export function ReplicaPage() {
         // 切换到另一个尚在补查的项目时，下一次恢复还没有开始，操作号仍相同。
         if (
           !sessionCurrent() ||
-          latestDraftRef.current.projectId !== target.id
+          readDraftRef.current().projectId !== target.id
         ) {
           restoredProjectIdRef.current = undefined;
           return;
@@ -2352,7 +2315,7 @@ export function ReplicaPage() {
           !scriptState.stale && typeof savedScriptText === "string"
             ? scriptState.version
             : null;
-        const currentDraft = latestDraftRef.current;
+        const currentDraft = readDraftRef.current();
         const snapshot = currentDraft.finalSnapshot;
         const staleSnapshot = Boolean(
           snapshot &&
@@ -2361,19 +2324,17 @@ export function ReplicaPage() {
         );
         // 合成稿和手写稿都可能带 promptEdited，只有未改动的合成稿随分镜失效。
         const matchesSnapshot = matchesCompiledPrompt(
-          promptTextRef.current,
+          currentDraft.prompt,
           snapshot,
         );
         const discardCompiled = staleSnapshot && matchesSnapshot;
         const keepLocalScript = currentDraft.scriptEdited === true;
-        const keepLocalPrompt =
-          !discardCompiled &&
-          (currentDraft.promptEdited === true ||
-            promptEditedRef.current ||
-            promptEditVersionRef.current !== promptVersionAtStart);
         const promptStillEdited =
-          !discardCompiled &&
-          (currentDraft.promptEdited === true || promptEditedRef.current);
+          !discardCompiled && currentDraft.promptEdited === true;
+        const keepLocalPrompt =
+          promptStillEdited ||
+          (!discardCompiled &&
+            promptEditVersionRef.current !== promptVersionAtStart);
         const script = keepLocalScript
           ? {
               ...currentDraft.script,
@@ -2392,18 +2353,18 @@ export function ReplicaPage() {
               confirmed: false,
             };
         const restoredPrompt = keepLocalPrompt
-          ? promptTextRef.current
+          ? currentDraft.prompt
           : savedPrompt;
-        if (staleSnapshot) setFinalSnapshot(null);
-        if (discardCompiled) promptEditedRef.current = false;
-        compiledPromptRef.current = keepLocalPrompt
-          ? matchesSnapshot
-          : Boolean(savedPrompt);
+        compiledPromptRef.current = (
+          keepLocalPrompt
+            ? matchesSnapshot
+            : Boolean(savedPrompt)
+        )
+          ? restoredPrompt
+          : undefined;
 
         setStoryboard(restored);
         setShotSaveError("");
-        setPromptText(restoredPrompt);
-        promptTextRef.current = restoredPrompt;
         patchDraftRef.current({
           projectId: target.id,
           sourceId: target.reference_asset_id ?? undefined,
@@ -2436,23 +2397,6 @@ export function ReplicaPage() {
     },
     [],
   );
-
-  useEffect(() => {
-    if (
-      promptTypedThisMountRef.current ||
-      state.draft.projectId !== project?.id ||
-      state.draft.promptEdited !== true
-    )
-      return;
-    promptTextRef.current = state.draft.prompt;
-    promptEditedRef.current = true;
-    setPromptText(state.draft.prompt);
-  }, [
-    project?.id,
-    state.draft.projectId,
-    state.draft.prompt,
-    state.draft.promptEdited,
-  ]);
 
   const openAnalysisHistory = async () => {
     if (!project) return;
@@ -2497,7 +2441,7 @@ export function ReplicaPage() {
   const alignDraftRatio = (aspect: number) => {
     if (readOnly || review) return;
     const aligned = nearestSourceRatio(aspect);
-    if (latestDraftRef.current.ratio !== aligned)
+    if (readDraftRef.current().ratio !== aligned)
       patchDraft({ ratio: aligned });
   };
 
@@ -2689,7 +2633,7 @@ export function ReplicaPage() {
     const isCurrentAnalysis = () =>
       session === analysisSessionRef.current &&
       analysisProjectRef.current === projectId &&
-      latestDraftRef.current.projectId === projectId &&
+      readDraftRef.current().projectId === projectId &&
       sessionCurrent();
     // S8：会话号 + 等待起点。手动启动与挂载期自动接回共用这一条路径。
     analysisWaitStartedRef.current = undefined;
@@ -2796,7 +2740,7 @@ export function ReplicaPage() {
       // Analysis contains source facts only. Preserve any user-edited final draft.
       // 以内容判断"是否用户改过"：scriptEdited 一旦置位就不会自动复位，
       // 用它做守卫会让后续拆解结果永远回填不进草稿。
-      const draftScript = latestDraftRef.current.script;
+      const draftScript = readDraftRef.current().script;
       const scriptUntouched = draftScript.text === draftScript.original;
       if (
         !draftScript.confirmed &&
@@ -2824,7 +2768,7 @@ export function ReplicaPage() {
       notify("拆解完成。请确认文案和置换首帧，再合成最终提示词。");
     } catch (cause: unknown) {
       if (!isCurrentAnalysis()) return;
-      const taskId = latestDraftRef.current.analysisTaskId;
+      const taskId = readDraftRef.current().analysisTaskId;
       if (taskId) {
         const task = await getAnalysisTask(taskId).catch(() => null);
         if (!isCurrentAnalysis()) return;
@@ -2892,7 +2836,8 @@ export function ReplicaPage() {
       notify("审核示例不调用真实接口。");
       return;
     }
-    const projectId = state.draft.projectId;
+    const submitted = readDraftRef.current();
+    const projectId = submitted.projectId;
     if (!projectId) {
       notify("请先上传或选择来源视频。");
       return;
@@ -2900,34 +2845,34 @@ export function ReplicaPage() {
     setSavingPrompt(true);
     const operation = ++promptSaveOperationRef.current;
     const editVersion = promptEditVersionRef.current;
-    const submittedPrompt = promptTextRef.current;
     try {
       await saveGenerationPrompt(projectId, {
         name:
           customName.trim() ||
           `复刻提示词 ${new Date().toLocaleDateString("zh-CN")}`,
-        prompt_text: submittedPrompt,
+        prompt_text: submitted.prompt,
         generation_context: {
           route: "replica",
           project_id: projectId,
-          source_asset_id: latestDraftRef.current.sourceAssetId,
-          first_frame_asset_id: latestDraftRef.current.firstFrameId,
+          source_asset_id: submitted.sourceAssetId,
+          first_frame_asset_id: submitted.firstFrameId,
           duration_seconds: replicaDuration,
-          ratio: latestDraftRef.current.ratio as GenerationRatio,
+          ratio: submitted.ratio as GenerationRatio,
         },
       });
+      const current = readDraftRef.current();
       const stillCurrent =
         operation === promptSaveOperationRef.current &&
         editVersion === promptEditVersionRef.current &&
-        latestDraftRef.current.projectId === projectId &&
-        promptTextRef.current === submittedPrompt;
+        current.projectId === projectId &&
+        current.prompt === submitted.prompt;
       if (!stillCurrent) {
-        if (latestDraftRef.current.projectId === projectId)
+        if (current.projectId === projectId)
           notify("提交时的 Prompt 已保存，当前修改仍需再次保存。");
         return;
       }
       // Saving a reusable template does not revert the authoritative local draft.
-      patchDraftRef.current({ prompt: submittedPrompt, promptEdited: true });
+      patchDraftRef.current({ prompt: submitted.prompt, promptEdited: true });
       notify("已保存到我的提示词，视频生成页可直接导入。");
       setPromptNameOpen(false);
     } catch (cause: unknown) {
@@ -2947,7 +2892,7 @@ export function ReplicaPage() {
   // 与按钮 disabled 同源：上游变化会清空 finalReady，这里兜底挡住把过期稿
   // 带进生成页的其他调用路径。
   const goToVideoCreation = () => {
-    const text = promptTextRef.current;
+    const text = readDraftRef.current().prompt;
     if (!finalReady || !text) {
       notify("请先合成最终提示词，并确保与当前设置一致。");
       return;
@@ -2987,7 +2932,6 @@ export function ReplicaPage() {
         },
       }));
       setShotSaveError("");
-      setFinalSnapshot(null);
     },
     [shots, readOnly, savingShots],
   );
@@ -3007,7 +2951,7 @@ export function ReplicaPage() {
     setSavingShots(true);
     setShotSaveError("");
     const operation = ++shotSaveOperationRef.current;
-    const projectId = latestDraftRef.current.projectId;
+    const projectId = readDraftRef.current().projectId;
     // 场景位移与位移方向矛盾（FACTS_DIRECTION_CONFLICT）可直接归一，避免用户被
     // 卡在“确认不了分镜”。
     const repair = repairShotConsistencyConflicts(shots, shotIssues);
@@ -3023,7 +2967,7 @@ export function ReplicaPage() {
       const saved = await saveShotCards(analysisVersionId, shotsToSave);
       if (
         operation !== shotSaveOperationRef.current ||
-        latestDraftRef.current.projectId !== projectId
+        readDraftRef.current().projectId !== projectId
       )
         return;
       // 回显保存端按事实重新派生的分镜，不用提交前的旧字段覆盖。
@@ -3051,7 +2995,7 @@ export function ReplicaPage() {
         };
       });
       if (original !== undefined) {
-        const currentScript = latestDraftRef.current.script;
+        const currentScript = readDraftRef.current().script;
         if (currentScript.original !== original) {
           const untouched = currentScript.text === currentScript.original;
           patchDraft({
@@ -3079,7 +3023,7 @@ export function ReplicaPage() {
     } catch (cause: unknown) {
       if (
         operation !== shotSaveOperationRef.current ||
-        latestDraftRef.current.projectId !== projectId
+        readDraftRef.current().projectId !== projectId
       )
         return;
       setShotSaveError(customerVisibleErrorMessage(cause, "分镜保存失败。"));
@@ -3816,18 +3760,7 @@ export function ReplicaPage() {
                     }}
                     rows={12}
                     value={promptText}
-                    onChange={(text) => {
-                      compiledPromptRef.current = false;
-                      setPromptText(text);
-                      promptTextRef.current = text;
-                      promptEditedRef.current = true;
-                      promptTypedThisMountRef.current = true;
-                      promptEditVersionRef.current += 1;
-                      patchDraft({
-                        prompt: text,
-                        promptEdited: true,
-                      });
-                    }}
+                    onChange={changePrompt}
                     placeholder="确认文案和新首帧后合成最终提示词。"
                   />
                   {state.draft.firstFrameId ? (
@@ -3850,24 +3783,20 @@ export function ReplicaPage() {
                       snapshot={finalSnapshot}
                       onPrepared={(snapshot) => {
                         // 改开场或时间线仅清除快照，不会把手写正文变成合成稿。
-                        if (snapshot)
+                        if (snapshot) {
+                          const prompt = readDraftRef.current().prompt;
                           compiledPromptRef.current = matchesCompiledPrompt(
-                            promptTextRef.current,
+                            prompt,
                             snapshot,
-                          );
-                        applyFinalSnapshot(snapshot);
+                          )
+                            ? prompt
+                            : undefined;
+                        }
+                        patchDraft({ finalSnapshot: snapshot ?? undefined });
                       }}
                       readOnly={readOnly || review}
                       restoreEnabled={!review}
-                      onChange={(text) => {
-                        compiledPromptRef.current = false;
-                        setPromptText(text);
-                        promptTextRef.current = text;
-                        promptEditedRef.current = true;
-                        promptTypedThisMountRef.current = true;
-                        promptEditVersionRef.current += 1;
-                        patchDraft({ prompt: text, promptEdited: true });
-                      }}
+                      onChange={changePrompt}
                     />
                   ) : (
                     missingFirstFrameHint
