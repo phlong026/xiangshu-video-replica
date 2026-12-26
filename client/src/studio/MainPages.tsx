@@ -56,6 +56,7 @@ import {
   isGenerationTask,
   mergeTaskPages,
   replicaDeliverySyncLabel,
+  taskBackendId,
   taskHasDeliverable,
   taskIsActive,
   taskNeedsRefresh,
@@ -109,7 +110,7 @@ function taskDetailPatch(
   return {
     selectedTaskId: task.id,
     selectedTaskKind: task.backendKind,
-    selectedTaskBackendId: task.backendId ?? task.batchId ?? task.id,
+    selectedTaskBackendId: taskBackendId(task),
     returnTo,
   };
 }
@@ -133,9 +134,10 @@ const statusIcons: Record<StudioTask["status"], string> = {
   cancelled: "close",
 };
 
-function Status({ task }: { task: StudioTask }) {
+function Status({ task, withIcon }: { task: StudioTask; withIcon?: boolean }) {
   return (
     <span className={`studio-status studio-status--${task.status}`}>
+      {withIcon && <Icon name={statusIcons[task.status]} size={16} />}
       {replicaDeliverySyncLabel(task) ?? statusNames[task.status]}
       {task.progress !== undefined && task.status === "running"
         ? ` ${task.progress}%`
@@ -173,13 +175,7 @@ function StatusCell({ task }: { task: StudioTask }) {
     : undefined;
   return (
     <div className="studio-status-cell">
-      <span className={`studio-status studio-status--${task.status}`}>
-        <Icon name={statusIcons[task.status]} size={16} />
-        {statusNames[task.status]}
-        {task.progress !== undefined && task.status === "running"
-          ? ` ${task.progress}%`
-          : ""}
-      </span>
+      <Status task={task} withIcon />
       {stageText && (
         <div className="studio-task-stage">
           <small>{stageText}</small>
@@ -1713,6 +1709,7 @@ function replicaDetailRevision(task?: StudioTask) {
   if (task?.backendKind !== "replica_pipeline") return undefined;
   return JSON.stringify([
     task.backendStatus,
+    task.projectId,
     task.batchId,
     task.firstFrame?.checkedCount,
     task.submissionUncertain,
@@ -1770,7 +1767,7 @@ export function TaskDetailPage() {
   const taskMatchesRoute =
     task !== undefined &&
     task.backendKind === detailKind &&
-    (task.backendId ?? task.batchId ?? task.id) === detailId;
+    taskBackendId(task) === detailId;
   const taskIsVerified =
     review ||
     !detailContextKey ||

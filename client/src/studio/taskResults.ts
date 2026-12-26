@@ -27,6 +27,15 @@ export function replicaTaskStatus(status: string): StudioTask["status"] {
   return normalized === "ENQUEUED" ? "queued" : "running";
 }
 
+// 复刻行的 batchId 只用于读取成片；取消、改名、详情都定位主任务。
+export function taskBackendId(task: StudioTask) {
+  return (
+    task.backendId ||
+    (task.backendKind === "generation_batch" && task.batchId) ||
+    task.id
+  );
+}
+
 export function taskIsActive(task: StudioTask) {
   return task.status === "running" || task.status === "queued";
 }
@@ -36,27 +45,57 @@ export function taskNeedsRefresh(task: StudioTask) {
   return taskIsActive(task) || task.status === "uncertain";
 }
 
-/** 正常分页以主任务为准。主任务取数失败时，批次才是最新的成片与退款来源。 */
-export function mergeReplicaDelivery(
-  primary: StudioTask,
-  fallback?: StudioTask,
-) {
-  return {
-    deliverableCount: primary.deliverableCount ?? fallback?.deliverableCount,
-    resultId: primary.resultId ?? fallback?.resultId,
-    credits: primary.credits ?? fallback?.credits,
-  };
+// 关联批次也使用复刻 ID，只有主任务携带阶段进度。
+function isReplicaPrimary(task: StudioTask) {
+  return (
+    task.backendKind === "replica_pipeline" && task.progressTotal !== undefined
+  );
 }
 
 /** 复刻阶段由主任务决定，关联批次只补主任务缺失的字段。 */
 export function mergeReplicaTask(pipeline: StudioTask, batch?: StudioTask) {
-  if (!batch) return pipeline;
+  if (!batch || pipeline.batchId !== batch.batchId) return pipeline;
   return {
     ...pipeline,
-    ...mergeReplicaDelivery(pipeline, batch),
+    deliverableCount: pipeline.deliverableCount ?? batch.deliverableCount,
+    resultId: pipeline.resultId ?? batch.resultId,
+    credits: pipeline.credits ?? batch.credits,
     quantity: pipeline.quantity ?? batch.quantity,
     poster: pipeline.poster ?? batch.poster,
     createdByUserId: pipeline.createdByUserId ?? batch.createdByUserId,
+  };
+}
+
+export function mergeReplicaRefresh(previous: StudioTask, next: StudioTask) {
+  const sameBatch = previous.batchId === next.batchId;
+  if (next.syncUnavailable && !isReplicaPrimary(next)) {
+    // 仅收到批次页时，可补同一批的交付，但不能替主任务改绑。
+    if (sameBatch) {
+      return {
+        ...next,
+        ...previous,
+        deliverableCount: next.deliverableCount ?? previous.deliverableCount,
+        resultId: next.resultId ?? previous.resultId,
+        credits: next.credits ?? previous.credits,
+        poster: previous.poster ?? next.poster,
+        syncUnavailable: true,
+      };
+    }
+    if (isReplicaPrimary(previous))
+      return { ...previous, syncUnavailable: true };
+  }
+  const prior = sameBatch ? previous : undefined;
+  const sameProject =
+    next.projectId === undefined || next.projectId === previous.projectId;
+  return {
+    ...prior,
+    ...next,
+    sourceAssetId:
+      next.sourceAssetId ?? (sameProject ? previous.sourceAssetId : undefined),
+    sourceFrameAssetId:
+      next.sourceFrameAssetId ??
+      (sameProject ? previous.sourceFrameAssetId : undefined),
+    feeSummary: next.feeSummary ?? prior?.feeSummary,
   };
 }
 
@@ -69,16 +108,14 @@ export function mergeTaskPages(
   const linked = new Map<string, StudioTask>();
   const batches = new Map<string, StudioTask>();
   for (const task of tasks) {
-    // 关联批次也会使用复刻 ID，但只有主任务有阶段总数。
-    if (
-      task.backendKind === "replica_pipeline" &&
-      task.progressTotal !== undefined
-    ) {
+    if (isReplicaPrimary(task)) {
       pipelines.set(task.id, task);
-      if (task.batchId) linked.set(task.batchId, task);
     } else if (task.batchId) {
       batches.set(task.batchId, task);
     }
+  }
+  for (const pipeline of pipelines.values()) {
+    if (pipeline.batchId) linked.set(pipeline.batchId, pipeline);
   }
   const merged = new Map<string, StudioTask>();
   for (const task of tasks) {
@@ -155,11 +192,11 @@ export function taskHasDeliverable(
 export function currentBatchResult<T extends GenerationTaskSummary>(
   tasks: T[],
 ): T | undefined {
-  const live = tasks.filter(
-    (item) =>
-      item.status === "SUCCEEDED" &&
-      !item.superseded_by_task_id &&
-      (item.result_asset_id || item.direct_result_available),
-  );
-  return live.find((item) => item.result_asset_id) ?? live[0];
+  let direct: T | undefined;
+  for (const item of tasks) {
+    if (item.status !== "SUCCEEDED" || item.superseded_by_task_id) continue;
+    if (item.result_asset_id) return item;
+    if (item.direct_result_available) direct ??= item;
+  }
+  return direct;
 }

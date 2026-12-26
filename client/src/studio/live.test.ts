@@ -116,6 +116,7 @@ import {
   sameTasks,
   studioTaskStatus,
 } from "./live";
+import { mergeTaskPages } from "./taskResults";
 import type { StudioTask } from "./types";
 
 describe("studioTaskStatus（FIX-01 批次展示态）", () => {
@@ -178,6 +179,55 @@ describe("studioTaskStatus（FIX-01 批次展示态）", () => {
 });
 
 describe("一键复刻任务进入统一任务列表", () => {
+  it("翻页重复主任务按最新绑定更新，旧批次不补新批次的成片与费用", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    const [previous] = await reloadTasks(user);
+    const latest = {
+      ...previous,
+      batchId: "batch-2",
+      status: "queued" as const,
+    };
+    const old = {
+      ...previous,
+      batchId: "batch-1",
+      resultId: "old-result",
+      credits: { charged: 10, refunded: 0 },
+    };
+    expect(mergeTaskPages([old, latest], "history")).toEqual([latest]);
+    const oldBatch: StudioTask = {
+      ...old,
+      id: "batch-1",
+      backendKind: "generation_batch",
+    };
+    expect(mergeTaskPages([old, oldBatch, latest], "history")).toEqual([
+      oldBatch,
+      latest,
+    ]);
+    expect(latest.id).toBe(pipeline.id);
+  });
+
+  it("服务端收回项目访问后，列表和轮询都清除失效来源与首帧", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    const [previous] = await reloadTasks(user);
+    api.listReplicaPipelines.mockResolvedValue({
+      ...page,
+      items: [{ ...pipeline, projectId: null, firstFrame: undefined }],
+    });
+    const next = await reloadTasks(user);
+    const merged = mergePolledTasks(
+      [{ ...previous, sourceAssetId: "source", sourceFrameAssetId: "frame" }],
+      next,
+    );
+    expect(merged[0].projectId).toBeNull();
+    expect(merged[0].sourceAssetId).toBeUndefined();
+    expect(merged[0].sourceFrameAssetId).toBeUndefined();
+    expect(merged[0].firstFrame).toBeUndefined();
+    expect(sameTasks([previous], [{ ...previous, projectId: null }])).toBe(
+      false,
+    );
+  });
+
   beforeEach(() => {
     vi.resetAllMocks();
     api.listGenerationBatches.mockResolvedValue({ ...batchPage, items: [] });

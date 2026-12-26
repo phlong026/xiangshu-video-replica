@@ -146,7 +146,7 @@ import {
   withUploadedSource,
 } from "./state";
 import { cancelledTaskCreditsNote, failedTaskCreditsNote } from "./taskCredits";
-import { taskHasDeliverable } from "./taskResults";
+import { taskBackendId, taskHasDeliverable } from "./taskResults";
 import type {
   AssetKind,
   StudioAsset,
@@ -6231,9 +6231,7 @@ export function VideoPage() {
               <>
                 {/* 已出片可播放，剩余任务的状态与计费说明仍需保留。 */}
                 <StudioResultPreview
-                  batchId={
-                    videoTask.backendId ?? videoTask.batchId ?? videoTask.id
-                  }
+                  batchId={taskBackendId(videoTask)}
                   onOpenTasks={() => navigate("tasks")}
                   poster={
                     firstFrame ? (

@@ -4,6 +4,7 @@ import type {
   IndependentCapabilities,
   OralVoiceLanguage,
   Project,
+  ReplicaPipelineStatus,
   SavedPromptItem,
   ScriptFromAudioTask,
 } from "../api";
@@ -214,7 +215,7 @@ export type StudioTask = {
     | "cancelled";
   /** 生成批次中已可交付（已归档或直链可用）的成片条数；口播任务不填。 */
   deliverableCount?: number;
-  quantity?: number;
+  quantity?: number | null;
   canRegenerate?: boolean;
   /** 批次提交者；委派项目里可见他人提交的批次，但只有提交者本人能取消。 */
   createdByUserId?: string;
@@ -228,33 +229,18 @@ export type StudioTask = {
   /** 最近一次复刻列表取数确实失败；不用时间猜测断网。 */
   syncUnavailable?: boolean;
   sourceLabel?: string;
-  durationSeconds?: number;
+  durationSeconds?: number | null;
   sourceAssetId?: string;
   sourceFrameAssetId?: string;
-  feeSummary?: {
-    settledCredits: number;
-    reservedCredits: number;
-    newCredits: number;
-  };
-  failure?: { code: string; message: string; retryable: boolean };
-  firstFrame?: {
-    substage?: string;
-    generatedCount: number;
-    checkedCount: number;
-    passedCount: number;
-    reviewState?: string;
+  feeSummary?: ReplicaPipelineStatus["feeSummary"];
+  failure?: ReplicaPipelineStatus["failure"];
+  firstFrame?: NonNullable<ReplicaPipelineStatus["firstFrame"]> & {
     candidateAssetIds?: string[];
-    candidates?: Array<{
-      assetId: string;
-      state: "unchecked" | "passed" | "rejected";
-      issueCodes: string[];
-      issues: string[];
-    }>;
   };
   submitted: string;
   poster?: string;
   resultId?: string;
-  batchId?: string;
+  batchId?: string | null;
   /** 独立创作批次无项目归属（null）。 */
   projectId?: string | null;
   driverMode?: "text" | "audio";

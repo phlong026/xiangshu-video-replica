@@ -1057,7 +1057,12 @@ function ReplicaPipelineControl({
       if (!mounted.current) return;
       setPipeline((current) =>
         current && "status" in current && current.id === pipelineId
-          ? { ...current, status: accepted.status, batchId: accepted.batchId }
+          ? {
+              ...current,
+              status: accepted.status,
+              batchId: accepted.batchId,
+              progress: undefined,
+            }
           : current,
       );
       notify("已确认，开始生成视频");
@@ -1375,11 +1380,16 @@ function ReplicaPipelineControl({
           ...status,
           status: accepted.status,
           batchId: accepted.batchId,
+          progress: undefined,
         });
       } else {
         const accepted = await acceptPartialReplicaPipeline(pipelineId);
         if (!mounted.current) return;
-        setPipeline({ ...status, status: accepted.status });
+        setPipeline({
+          ...status,
+          status: accepted.status,
+          progress: undefined,
+        });
       }
       refresh();
     } catch (cause) {
@@ -1406,7 +1416,9 @@ function ReplicaPipelineControl({
     : candidatesVersionId
       ? "候选首帧待确认"
       : status
-        ? (REPLICA_STAGE_LABELS[status.status] ?? status.status)
+        ? status.progress?.label ||
+          REPLICA_STAGE_LABELS[status.status] ||
+          status.status
         : "启动中…";
   const quoteStale = quoteAgeMs > 300_000;
   const fees = status?.feeSummary;
