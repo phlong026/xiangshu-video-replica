@@ -1182,16 +1182,18 @@ def test_full_settlement_requires_reservation_and_survives_retry(client, route_s
 
 def test_batch_waits_for_wallet_before_assigning_ledger_order(client, route_state):
     _, uid = account(client)
+    _, other = account(client, "independent_wallet")
     with psycopg.connect(route_state) as first, psycopg.connect(route_state) as second:
-        first.execute(
-            """
-            INSERT INTO billing_operations(id,user_id,service,module,source_id,
-                pricing_snapshot_json,unit,budget_units,state,completed_at)
-            SELECT 'batch-'||n,%s,'viral_detail','viral','viral-detail:'||%s||':douyin:'||n,
-                '{}','call',1,'SUCCEEDED',now() FROM generate_series(1,4) n
-        """,
-            (uid, uid),
-        )
+        for owner, start, end in [(uid, 1, 4), (other, 5, 6)]:
+            first.execute(
+                """
+                INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                    pricing_snapshot_json,unit,budget_units,state,completed_at)
+                SELECT 'batch-'||n,%s,'viral_detail','viral','viral-detail:'||%s||':douyin:'||n,
+                    '{}','call',1,'SUCCEEDED',now() FROM generate_series(%s::int,%s::int) n
+                """,
+                (owner, owner, start, end),
+            )
         first.commit()
         insert = """
             INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
@@ -1200,6 +1202,13 @@ def test_batch_waits_for_wallet_before_assigning_ledger_order(client, route_stat
                 '2025-01-23T01:02:03Z' FROM generate_series(%s::int,%s::int) n ORDER BY n
         """
         assert first.execute(insert, (uid, 1, 2)).rowcount == 2
+        # 另一钱包的结算应能先提交，不能把行锁扩大成全局串行。
+        with second.transaction():
+            second.execute("SET LOCAL lock_timeout='1s'")
+            assert second.execute(insert, (other, 5, 6)).rowcount == 2
+        assert first.execute(
+            "SELECT count(*) FROM wallet_transactions WHERE user_id=%s AND type='SETTLE'", (other,)
+        ).fetchone() == (2,)
         with pytest.raises(psycopg.errors.LockNotAvailable), second.transaction():
             second.execute("SET LOCAL lock_timeout='150ms'")
             second.execute(insert, (uid, 3, 4))

@@ -2222,6 +2222,50 @@ def test_activity_preserves_month_boundaries_and_last_nonfuture_event(route_stat
             )
 
 
+def test_recent_failures_match_exact_customer_and_filtered_empty_page(client: TestClient) -> None:
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('fp','customer_u','统计');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json)
+            VALUES ('fb','fp','customer_u','fb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,archive_status,
+                quality_status,created_at)
+            SELECT id,'fb','demo','demo',state,archive,quality,
+                   to_char((now()-age) AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS')||'+08'
+            FROM (VALUES
+                ('old','FAILED','PENDING','PENDING',interval '7 days 1 hour'),
+                ('future','FAILED','PENDING','PENDING',interval '-1 day'),
+                ('both','CANCELLED','ARCHIVE_FAILED','PENDING',interval '6 days 23 hours'),
+                ('unknown','SUBMISSION_UNCERTAIN','PENDING','PENDING',interval '1 day'),
+                ('archive','SUCCEEDED','ARCHIVE_FAILED','PENDING',interval '2 days'),
+                ('audio','SUCCEEDED','DIRECT','AUDIO_QUALITY_FAILED',interval '3 days'),
+                ('visual','SUCCEEDED','DIRECT','VISUAL_QUALITY_FAILED',interval '4 days')
+            ) AS sample(id,state,archive,quality,age)
+        """)
+    headers = _admin_session(client, actor="auditor_u")
+
+    def listing(**params):
+        response = client.get("/api/control/customers", params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    exact = {"user_id": " customer_u ", "attention": "recent_failure", "sort": "month_consumed"}
+    page = listing(attention="recent_failure")
+    assert listing(**exact) == page
+    assert page["total"] == page["attention_counts"]["recent_failure"] == 1
+    assert page["items"][0]["generation_failed_7d"] == 5
+    assert page["items"][0]["generation_failed_30d"] == 6
+    assert listing(**exact, offset=1) == {**page, "items": [], "offset": 1}
+    assert listing(**exact, balance_min=51)["attention_counts"]["recent_failure"] == 0
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute(
+            "DELETE FROM generation_tasks WHERE batch_id='fb' AND id NOT IN ('old','future')"
+        )
+    assert listing(**exact) == listing(attention="recent_failure")
+    assert listing()["attention_counts"]["recent_failure"] == 0
+
+
 def test_activity_tracks_committed_failures_reassignment_and_removal(client: TestClient) -> None:
     headers = _admin_session(client)
 
