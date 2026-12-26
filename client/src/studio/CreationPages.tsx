@@ -511,6 +511,7 @@ function ExtractionCost() {
 export function CopyPage() {
   const {
     state,
+    readDraft = () => state.draft,
     data,
     patchDraft,
     navigate,
@@ -530,14 +531,12 @@ export function CopyPage() {
     method === "custom"
       ? ""
       : copyProfile(data.people.find((item) => item.id === state.draft.ipId));
-  const [rewriteError, setRewriteError] = useState("");
   const [tab, setTab] = useState<"rewrite" | "saved" | "history">("rewrite");
   const [extractions, setExtractions] = useState<
     ViralCopyExtractionRecord[] | null
   >(null);
   const [extractionsLoading, setExtractionsLoading] = useState(false);
   const [extractionsError, setExtractionsError] = useState("");
-  const [rewriting, setRewriting] = useState(false);
   const [savedLoading, setSavedLoading] = useState(false);
   const [savedError, setSavedError] = useState("");
   // 「打开查看」弹窗：列表里只露预览，全文进弹层（用户要求两列表都可查看）。
@@ -545,8 +544,8 @@ export function CopyPage() {
   const [viewingExtraction, setViewingExtraction] =
     useState<ViralCopyExtractionRecord | null>(null);
   const savedOperation = useRef(0);
-  const latest = useRef({ draft: state.draft, patchDraft, patchState, notify });
-  latest.current = { draft: state.draft, patchDraft, patchState, notify };
+  const latest = useRef({ readDraft, patchDraft, patchState, notify });
+  latest.current = { readDraft, patchDraft, patchState, notify };
   const { draft } = state;
   const { projectId, rewriteCandidate: candidate } = draft;
   const text = copySource(draft);
@@ -570,10 +569,18 @@ export function CopyPage() {
   if (scopeRef.current.key !== rewriteScopeKey)
     scopeRef.current = { key: rewriteScopeKey, operation: 0, busy: false };
   const scope = scopeRef.current;
+  const [rewriteStatus, setRewriteStatus] = useState<{
+    scope: typeof scope;
+    busy: boolean;
+    error?: string;
+  }>();
+  const rewriting = rewriteStatus?.scope === scope && rewriteStatus.busy;
+  const rewriteError =
+    rewriteStatus?.scope === scope ? rewriteStatus.error : undefined;
 
   const runRewrite = useCallback(
     async (recover: boolean) => {
-      const { draft } = latest.current;
+      const draft = latest.current.readDraft();
       const local = readPendingRewrite("copy", user.id);
       const pending = resolvePendingRewrite(
         scope.key,
@@ -638,8 +645,7 @@ export function CopyPage() {
             return;
         }
         scope.busy = true;
-        setRewriting(true);
-        setRewriteError("");
+        setRewriteStatus({ scope, busy: true });
         if (!task) {
           task = await submitRewriteTask(request, attempt, {
             scopeKey: scope.key,
@@ -668,7 +674,7 @@ export function CopyPage() {
               );
 
         clearPendingRewrite("copy", request, attempt);
-        const script = latest.current.draft.script;
+        const script = latest.current.readDraft().script;
         if (script.text !== request.resultText) {
           latest.current.patchDraft({
             pendingRewrite: undefined,
@@ -709,12 +715,12 @@ export function CopyPage() {
           cause,
           task ? "文案改写失败，请重试。" : "提交文案改写失败，请重试。",
         );
-        setRewriteError(message);
+        setRewriteStatus({ scope, busy: false, error: message });
         latest.current.notify(message);
       } finally {
         if (isCurrent() && scope.busy) {
           scope.busy = false;
-          setRewriting(false);
+          setRewriteStatus((current) => (current?.busy ? undefined : current));
         }
       }
     },
@@ -734,9 +740,10 @@ export function CopyPage() {
   );
 
   useEffect(() => {
-    scope.busy = false;
-    setRewriting(false);
-    setRewriteError("");
+    if (scope.busy) {
+      scope.busy = false;
+      setRewriteStatus(undefined);
+    }
     void runRewrite(true);
     return () => {
       scope.operation += 1;

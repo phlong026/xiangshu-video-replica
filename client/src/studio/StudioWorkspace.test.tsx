@@ -1944,6 +1944,39 @@ describe("V1.4 workspace integration", () => {
       expect(live.persistCloudDraft).not.toHaveBeenCalled();
     });
 
+    it("文案页同页换号后，旧账号迟到的已保存文案不能写入新账号", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let finish!: (scripts: unknown[]) => void;
+      live.loadSavedScriptList.mockResolvedValueOnce([]).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const view = render(<StudioWorkspace currentUser={reviewUser} />);
+      await openCopyPage();
+      fireEvent.click(screen.getByRole("tab", { name: "我的文案" }));
+      await waitFor(() =>
+        expect(live.loadSavedScriptList).toHaveBeenCalledTimes(2),
+      );
+      view.rerender(
+        <StudioWorkspace currentUser={{ ...reviewUser, id: "new-account" }} />,
+      );
+      await act(async () =>
+        finish([
+          {
+            id: "saved-private",
+            title: "账号A的私有稿",
+            original: "",
+            text: "账号A的私有正文",
+            version: 2,
+            confirmed: false,
+          },
+        ]),
+      );
+      expect(screen.queryByText("账号A的私有稿")).toBeNull();
+    });
+
     it("点「恢复上次内容」后才回填云端草稿，我的文案列表照常加载", async () => {
       live.loadStudioData.mockResolvedValue(emptyStudioData);
       live.loadCloudDraft.mockResolvedValue({
@@ -3228,6 +3261,144 @@ describe("V1.4 workspace integration", () => {
       expect(savedDraft.script.confirmed).toBe(true);
     });
 
+    it.each(["navigate", "patchState"] as const)(
+      "工作台草稿交接 %s 后立即编辑，只更新新稿",
+      async (method) => {
+        live.loadStudioData.mockResolvedValue(emptyStudioData);
+        live.loadCloudDraft.mockResolvedValue(undefined);
+        const initial = createState("copy");
+        initial.draft.projectId = "project-a";
+        initial.draft.script.text = "甲的正文";
+        let renders = 0;
+        render(
+          <Profiler
+            id="handoff"
+            onRender={() => {
+              renders++;
+            }}
+          >
+            <StudioWorkspace currentUser={reviewUser} initialState={initial} />
+          </Profiler>,
+        );
+        await act(async () => {});
+        const patches = vi.spyOn(studioState, "patchStudioDraft");
+        await measureStudio(
+          method,
+          async (index) => {
+            const context = currentExtractionContext();
+            const draft = restoredDraft();
+            draft.projectId = "project-b";
+            draft.sourceId = "asset-b";
+            draft.sourceAssetId = "asset-b";
+            const prompt = `编辑${index}`;
+            let visible: typeof draft | undefined;
+            await act(async () => {
+              if (method === "navigate") context.navigate("copy", { draft });
+              else context.patchState({ draft });
+              visible = context.readDraft?.();
+              context.patchDraft({ prompt });
+            });
+            expect(visible).toBe(draft);
+            expect(currentExtractionContext().state.draft).toMatchObject({
+              id: draft.id,
+              projectId: draft.projectId,
+              sourceAssetId: draft.sourceAssetId,
+              script: draft.script,
+              prompt,
+            });
+          },
+          () => ({
+            renders,
+            patches: patches.mock.calls.length,
+            writes: live.persistCloudDraft.mock.calls.length,
+            submissions: live.extractScriptFromUpload.mock.calls.length,
+            lookups: live.loadLatestScriptFromUpload.mock.calls.length,
+          }),
+        );
+        expect(live.persistCloudDraft).not.toHaveBeenCalled();
+        expect(live.extractScriptFromUpload).not.toHaveBeenCalled();
+      },
+    );
+
+    it("工作台基准：进入项目再编辑新稿，保留正文和来源", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let renders = 0;
+      render(
+        <Profiler
+          id="project"
+          onRender={() => {
+            renders++;
+          }}
+        >
+          <StudioWorkspace
+            currentUser={reviewUser}
+            initialState={createState("copy")}
+          />
+        </Profiler>,
+      );
+      await act(async () => {});
+      const patches = vi.spyOn(studioState, "patchStudioDraft");
+      try {
+        await measureStudio(
+          "project",
+          async (index) => {
+            const draft = restoredDraft();
+            draft.projectId = `project-${index}`;
+            draft.sourceId = `asset-${index}`;
+            draft.sourceAssetId = draft.sourceId;
+            const prompt = `编辑${index}`;
+            await act(async () =>
+              currentExtractionContext().navigate("copy", { draft }),
+            );
+            await act(async () => {
+              currentExtractionContext().patchDraft({ prompt });
+            });
+            expect(currentExtractionContext().state.draft).toMatchObject({
+              projectId: draft.projectId,
+              sourceAssetId: draft.sourceAssetId,
+              script: draft.script,
+              prompt,
+            });
+          },
+          () => ({
+            renders,
+            patches: patches.mock.calls.length,
+            writes: live.persistCloudDraft.mock.calls.length,
+            submissions: live.extractScriptFromUpload.mock.calls.length,
+            lookups: live.loadLatestScriptFromUpload.mock.calls.length,
+          }),
+        );
+      } finally {
+        patches.mockRestore();
+      }
+    });
+
+    it("工作台草稿交接换号后旧入口不能覆盖当前稿", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      const initial = createState("copy");
+      initial.draft.script.text = "甲的正文";
+      const view = render(
+        <StudioWorkspace currentUser={reviewUser} initialState={initial} />,
+      );
+      await act(async () => {});
+      const previous = currentExtractionContext();
+      view.rerender(
+        <StudioWorkspace currentUser={{ ...reviewUser, id: "account-b" }} />,
+      );
+      expect(currentExtractionContext().state.draft.script.text).toBe("");
+      view.rerender(<StudioWorkspace currentUser={reviewUser} />);
+      await act(async () => {
+        currentExtractionContext().patchDraft({ prompt: "新稿" });
+        previous.patchDraft({ prompt: "旧稿" }, { persistNow: true });
+        previous.navigate("copy", { draft: initial.draft });
+        previous.patchState({ draft: initial.draft });
+      });
+      expect(currentExtractionContext().state.draft.prompt).toBe("新稿");
+      expect(live.persistCloudDraft).not.toHaveBeenCalled();
+    });
+
     it("同批切换项目并确认时，保存和发布都使用确认时可见的项目和正文", async () => {
       live.loadStudioData.mockResolvedValue(emptyStudioData);
       live.loadCloudDraft.mockResolvedValue(undefined);
@@ -3243,6 +3414,10 @@ describe("V1.4 workspace integration", () => {
           script: { ...context.state.draft.script, text: "新稿" },
         });
         context.confirmFinalDraft();
+      });
+      expect(currentExtractionContext().state.draft).toMatchObject({
+        projectId: "project-b",
+        script: { text: "新稿", confirmed: false },
       });
       expect(live.persistCloudDraft.mock.calls[0]?.[0]).toMatchObject({
         projectId: "project-a",

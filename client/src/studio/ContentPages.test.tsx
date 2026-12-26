@@ -549,7 +549,15 @@ function studio(
     navigate: vi.fn(),
     patchDraft: vi.fn(),
     patchState: vi.fn(),
-    updateData: vi.fn(),
+    // 详情和列表从同一份视频数据读取，模拟工作台对子页面更新的提交。
+    updateData: vi.fn((update) => {
+      const current = useStudio();
+      if (
+        current.state.page === "viral-detail" ||
+        current.state.selectedVideoId
+      )
+        current.data = update(current.data);
+    }),
     notify: vi.fn(),
     openPicker: vi.fn(),
     openLive: vi.fn(),
@@ -3879,8 +3887,8 @@ describe("V1.4 内容与运营页面", () => {
   it("收藏使用持久化接口并在保存失败时回滚乐观状态", async () => {
     saveViralFavorite.mockRejectedValueOnce(new Error("收藏失败"));
     const value = studio({ review: false });
-    useStudio.mockReturnValue(value);
-    render(<ViralPage />);
+    listViralVideos.mockReturnValueOnce(new Promise(() => undefined));
+    render(<StatefulViralPage value={value} />);
 
     const button = screen.getByRole("button", {
       name: "收藏 农村建房预算，别只盯着主体",
@@ -3934,20 +3942,24 @@ describe("V1.4 内容与运营页面", () => {
       platform: "douyin",
       sort: "hot",
       categories: [],
-      items: [viralItem(1, { isFavorite: true })],
+      items: [
+        viralItem(1, {
+          isFavorite: true,
+          title: studio().data.videos[0].title,
+        }),
+      ],
       fetchedAt: null,
       hasMore: false,
       nextCursor: null,
       total: 1,
     });
     const value = studio({ review: false });
-    useStudio.mockReturnValue(value);
-    render(<ViralPage />);
+    render(<StatefulViralPage value={value} />);
 
-    const button = screen.getByRole("button", {
+    const button = await screen.findByRole("button", {
       name: "收藏 农村建房预算，别只盯着主体",
+      pressed: true,
     });
-    await waitFor(() => expect(button).toHaveAttribute("aria-pressed", "true"));
     fireEvent.click(button);
     fireEvent.click(button);
     expect(removeViralFavorite).toHaveBeenCalledTimes(1);
@@ -4425,6 +4437,130 @@ describe("V1.4 内容与运营页面", () => {
     // 与普通失败同一处理——展示原因，不打开钱包。
     expect(await screen.findByText("积分不足")).toBeInTheDocument();
     expect(value.openLive).not.toHaveBeenCalled();
+  });
+
+  it("刷新带路由视频标识的详情时只读取一次", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/?viralPlatform=douyin&viralVideoId=native-dy-1#studio/viral-detail?video=douyin-native-dy-1",
+    );
+    const base = studio();
+    const value = studio({
+      review: false,
+      data: { ...base.data, videos: [] },
+      state: {
+        ...base.state,
+        page: "viral-detail",
+        selectedVideoId: "douyin-native-dy-1",
+      },
+    });
+    function SharedDetail() {
+      const [data, setData] = useState(value.data);
+      useStudio.mockReturnValue({ ...value, data, updateData: setData });
+      return <ViralDetailPage />;
+    }
+    openViralVideoDetail.mockResolvedValue(viralDetailView(viralItem(1)));
+    render(<SharedDetail />);
+    await screen.findByLabelText("收藏 乡墅参考 1");
+    expect(openViralVideoDetail).toHaveBeenCalledExactlyOnceWith(
+      "douyin",
+      "native-dy-1",
+    );
+  });
+
+  it("缓存详情收藏成功后，悬挂的详情回执不能覆盖新收藏", async () => {
+    const base = studio();
+    const value = studio({
+      review: false,
+      state: { ...base.state, page: "viral-detail", selectedVideoId: "dy-1" },
+    });
+    let finish!: (result: ReturnType<typeof viralDetailView>) => void;
+    openViralVideoDetail.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    function SharedDetail() {
+      const [data, setData] = useState(value.data);
+      useStudio.mockReturnValue({ ...value, data, updateData: setData });
+      return <ViralDetailPage />;
+    }
+    render(<SharedDetail />);
+    const button = screen.getByLabelText("收藏 农村建房预算，别只盯着主体");
+    await act(async () => button.click());
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    await act(async () =>
+      finish(viralDetailView(viralItem(1, { isFavorite: false }))),
+    );
+    expect(screen.getByLabelText("收藏 乡墅参考 1")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(saveViralFavorite).toHaveBeenCalledTimes(1);
+  });
+
+  it("列表刷新期间收藏成功以后，迟到的旧列表不能覆盖新收藏", async () => {
+    const firstPage = {
+      platform: "douyin" as const,
+      sort: "hot" as const,
+      categories: [],
+      items: [viralItem(1, { isFavorite: false })],
+      fetchedAt: null,
+      hasMore: false,
+      nextCursor: null,
+      total: 1,
+    };
+    let finish!: (result: typeof firstPage) => void;
+    listViralVideos.mockResolvedValueOnce(firstPage).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<StatefulViralPage value={studio({ review: false })} />);
+    const button = await screen.findByLabelText("收藏 乡墅参考 1");
+    fireEvent(window, new Event("focus"));
+    expect(listViralVideos).toHaveBeenCalledTimes(2);
+    await act(async () => button.click());
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    await act(async () => finish(firstPage));
+    expect(screen.getByLabelText("收藏 乡墅参考 1")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(saveViralFavorite).toHaveBeenCalledTimes(1);
+  });
+
+  it("详情收藏写回共享视频，历史别名和新标识合并为同一条", async () => {
+    const base = studio();
+    const value = studio({
+      review: false,
+      state: { ...base.state, page: "viral-detail", selectedVideoId: "dy-1" },
+    });
+    function SharedDetail() {
+      const [data, setData] = useState(value.data);
+      useStudio.mockReturnValue({ ...value, data, updateData: setData });
+      return <ViralDetailPage />;
+    }
+    openViralVideoDetail.mockResolvedValueOnce(viralDetailView(viralItem(1)));
+    render(<SharedDetail />);
+    const button = await screen.findByLabelText("收藏 乡墅参考 1");
+    await act(async () => button.click());
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    expect(saveViralFavorite).toHaveBeenCalledExactlyOnceWith(
+      "douyin",
+      "native-dy-1",
+    );
+    expect(
+      (useStudio() as StudioContextValue).data.videos.filter(
+        (item) => item.nativeId === "native-dy-1",
+      ),
+    ).toEqual([
+      expect.objectContaining({ title: "乡墅参考 1", isFavorite: true }),
+    ]);
+    expect(value.patchState).not.toHaveBeenCalledWith(
+      expect.objectContaining({ favorites: expect.anything() }),
+    );
   });
 
   it("详情页切换账号后重新读取当前账号的收藏状态", async () => {

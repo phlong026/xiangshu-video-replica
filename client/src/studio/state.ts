@@ -13,6 +13,34 @@ import type {
   UploadedSource,
 } from "./types";
 
+// 路由、恢复和编辑共用一个快照。同一事件内连续操作也能读到前一步的结果。
+export function createStudioWorkspaceState(
+  accountId: string,
+  initial: StudioState,
+) {
+  let snapshot = initial;
+  const listeners = new Set<() => void>();
+  return {
+    accountId,
+    getSnapshot: () => snapshot,
+    readDraft: () => snapshot.draft,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    update(change: (previous: StudioState) => StudioState) {
+      const next = change(snapshot);
+      if (next !== snapshot) {
+        snapshot = next;
+        for (const listener of listeners) listener();
+      }
+      return next;
+    },
+  };
+}
+
 export function hasCopyResult(script: StudioScript): boolean {
   if (script.resultKind === "extracted") return false;
   if (script.resultKind === "rewritten" || script.resultKind === "manual")

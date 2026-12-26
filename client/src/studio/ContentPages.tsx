@@ -685,7 +685,7 @@ function ReplicaPipelineControl({
   presentation?: "default" | "detail";
   secondaryAction?: ReactNode;
 }) {
-  const { notify, user, state, navigate, refresh } = useStudio();
+  const { notify, user, state, readDraft, navigate, refresh } = useStudio();
   const sourcePlatform = uploadedSource ? "upload" : video.platformKey;
   const sourceId = uploadedSource?.assetId ?? video.nativeId;
   const [pipelineId, setPipelineId] = useState<string | null>(null);
@@ -1320,12 +1320,13 @@ function ReplicaPipelineControl({
       (typeof status.stageDetail?.sourceAssetId === "string"
         ? status.stageDetail.sourceAssetId
         : undefined);
+    const draft = readDraft?.() ?? state.draft;
     refresh();
     navigate("replica", {
       ...(forStoryboard ? { storyboardReviewProjectId: status.projectId } : {}),
       draft:
-        state.draft.projectId === status.projectId
-          ? state.draft
+        draft.projectId === status.projectId
+          ? draft
           : {
               ...createDraft(),
               projectId: status.projectId,
@@ -1705,7 +1706,7 @@ type FavoriteProps = {
 
 // 收藏列表可能在请求结束前就移除卡片。请求归列表所有，离页或换账号才取消回滚。
 export function useFavoriteButton(sourceId?: string) {
-  const { state, review, notify, patchState, user } = useStudio();
+  const { state, review, notify, patchState, updateData, user } = useStudio();
   const scope = useMemo(
     () => ({ account: user.id, sourceId }),
     [user.id, sourceId],
@@ -1734,6 +1735,17 @@ export function useFavoriteButton(sourceId?: string) {
     const saving = active.current === scope && pending.has(video.id);
     const apply = (next: boolean) => {
       onSavedChange?.(next);
+      if (!review && video.platformKey && video.nativeId) {
+        updateData((current) => ({
+          ...current,
+          videos: current.videos.map((candidate) =>
+            viralIdentity(candidate) === viralIdentity(video)
+              ? { ...candidate, isFavorite: next }
+              : candidate,
+          ),
+        }));
+        return;
+      }
       const ids = new Set(favorites.current);
       if (next) ids.add(video.id);
       else ids.delete(video.id);
@@ -2044,7 +2056,23 @@ export function ViralCard({
   );
 }
 
+// 只记录读取期间发生过写入的身份，收藏值仍从工作台视频读取。
+function mergeFavoriteWrites(
+  incoming: StudioVideo[],
+  current: StudioVideo[],
+  changed: Set<string>,
+) {
+  if (!changed.size) return incoming;
+  const latest = new Map(current.map((video) => [viralIdentity(video), video]));
+  return incoming.map((video) => {
+    const key = viralIdentity(video);
+    const local = changed.has(key) && latest.get(key);
+    return local ? { ...video, isFavorite: local.isFavorite } : video;
+  });
+}
+
 export function ViralPage() {
+  const favoriteWrites = useRef(new Set<string>());
   const favoriteButton = useFavoriteButton();
   const { data, review, updateData, user } = useStudio();
   const accountId = user.id;
@@ -2092,14 +2120,12 @@ export function ViralPage() {
     loadingMore: boolean;
     error?: string;
     refreshStatus?: string;
-    favoriteKeys: Set<string>;
     searchIds?: Set<string>;
     homepageNow: number;
     homepageClockOffset: number;
     nextHomepageChange: string | null;
   }>(() => ({
     loadingMore: false,
-    favoriteKeys: new Set(),
     homepageNow: Date.now(),
     homepageClockOffset: 0,
     nextHomepageChange: null,
@@ -2109,8 +2135,10 @@ export function ViralPage() {
     () =>
       list.context && list.context.query.accountId !== accountId
         ? new Set<string>()
-        : list.favoriteKeys,
-    [list.context, list.favoriteKeys, accountId],
+        : new Set(
+            data.videos.filter((video) => video.isFavorite).map(viralIdentity),
+          ),
+    [list.context, data.videos, accountId],
   );
   const listLoading = !review && list.context !== context;
   const searchIds = list.context?.query === query ? list.searchIds : undefined;
@@ -2280,6 +2308,8 @@ export function ViralPage() {
       const active = request.current;
       if (!active || active.context !== context || active.pending) return;
       active.pending = true;
+      const changed = new Set<string>();
+      favoriteWrites.current = changed;
       const { query, updateData } = context;
       const { scope, platformKey, sortKey, keyword, accountId } = query;
       const favorites = scope === "favorites";
@@ -2301,7 +2331,6 @@ export function ViralPage() {
           loadingMore: false,
           error: undefined,
           refreshStatus: favorites ? current.refreshStatus : undefined,
-          favoriteKeys: changedAccount ? new Set() : current.favoriteKeys,
         };
       });
       try {
@@ -2314,19 +2343,16 @@ export function ViralPage() {
                 ...(keyword ? { keyword } : {}),
               });
         if (request.current !== active) return;
-        const incoming = result.items.map(studioVideoFromViral);
+        const incoming = result.items.map((item) =>
+          studioVideoFromViral(
+            favorites ? { ...item, isFavorite: true } : item,
+          ),
+        );
         const ids = new Set(incoming.map((video) => video.id));
         const homepage = !favorites && !cursor ? result : undefined;
         const receivedAt = Date.now();
         const serverTime = Date.parse(homepage?.serverTime ?? "");
         setList((current) => {
-          const favoriteKeys = cursor
-            ? new Set(current.favoriteKeys)
-            : new Set<string>();
-          for (const video of incoming) {
-            if (favorites || video.isFavorite)
-              favoriteKeys.add(viralIdentity(video));
-          }
           const offset = homepage
             ? receivedAt -
               (Number.isFinite(serverTime) ? serverTime : receivedAt)
@@ -2337,7 +2363,6 @@ export function ViralPage() {
               ? (result.nextCursor ?? undefined)
               : undefined,
             loadingMore: false,
-            favoriteKeys,
             searchIds: keyword
               ? cursor
                 ? new Set([...(current.searchIds ?? []), ...ids])
@@ -2368,7 +2393,7 @@ export function ViralPage() {
                   ? !ids.has(video.id)
                   : video.platformKey !== platformKey,
             ),
-            ...incoming,
+            ...mergeFavoriteWrites(incoming, current.videos, changed),
           ],
         }));
         // 只有完整首屏能触发回收，搜索或追加页的结果不足以判断哪些视频已下架。
@@ -2570,17 +2595,11 @@ export function ViralPage() {
               favorite={favoriteButton({
                 compact: true,
                 video,
+                onSavedChange: () =>
+                  favoriteWrites.current.add(viralIdentity(video)),
                 savedFromServer: review
                   ? undefined
                   : favoriteKeys.has(viralIdentity(video)),
-                onSavedChange: (saved) =>
-                  setList((current) => {
-                    const nextKeys = new Set(current.favoriteKeys);
-                    const key = viralIdentity(video);
-                    if (saved) nextKeys.add(key);
-                    else nextKeys.delete(key);
-                    return { ...current, favoriteKeys: nextKeys };
-                  }),
               })}
               availability={video.availability}
               cacheProgress={cacheProgressFor(video)}
@@ -2843,9 +2862,15 @@ export function ViralDetailPage() {
   const selectedVideo = state.selectedVideoId
     ? data.videos.find((item) => item.id === state.selectedVideoId)
     : undefined;
+  const favoriteWrites = useRef(new Set<string>());
   const detailParams = useMemo(viralDetailParams, []);
   const targetPlatform = selectedVideo?.platformKey ?? detailParams?.platform;
   const targetVideoId = selectedVideo?.nativeId ?? detailParams?.videoId;
+  const selectedVideoId =
+    selectedVideo?.id ??
+    (state.selectedVideoId === `${targetPlatform}-${targetVideoId}`
+      ? state.selectedVideoId
+      : undefined);
   const target = useMemo(
     () =>
       !review && targetPlatform && targetVideoId
@@ -2855,11 +2880,13 @@ export function ViralDetailPage() {
   );
   const [detail, setDetail] = useState<{
     target: NonNullable<typeof target>;
-    video?: StudioVideo;
+    confirmedId?: string;
     error?: string;
   }>();
   const result = detail?.target === target ? detail : undefined;
-  const remoteVideo = result?.video;
+  const remoteVideo = result?.confirmedId
+    ? data.videos.find((item) => item.id === result.confirmedId)
+    : undefined;
   const video = remoteVideo ?? selectedVideo;
   const detailError = result?.error;
   const detailStatus =
@@ -2887,20 +2914,27 @@ export function ViralDetailPage() {
   useLayoutEffect(() => {
     if (!target) return;
     let current = true;
+    const changed = new Set<string>();
+    favoriteWrites.current = changed;
     void openViralVideoDetail(target.platform, target.videoId)
       .then(({ item }) => {
         if (!current) return;
         const restored = studioVideoFromViral(item);
-        setDetail({ target, video: restored });
+        // 旧卡片可能仍按本地别名选中，保留其路由标识并合并同平台的原生视频。
+        if (selectedVideoId && selectedVideoId !== restored.id)
+          restored.id = selectedVideoId;
         updateData((current) => ({
           ...current,
           videos: [
             ...current.videos.filter(
-              (candidate) => candidate.id !== restored.id,
+              (candidate) =>
+                candidate.id !== restored.id &&
+                viralIdentity(candidate) !== viralIdentity(restored),
             ),
-            restored,
+            ...mergeFavoriteWrites([restored], current.videos, changed),
           ],
         }));
+        setDetail({ target, confirmedId: restored.id });
       })
       .catch((cause) => {
         if (current)
@@ -2913,7 +2947,7 @@ export function ViralDetailPage() {
     return () => {
       current = false;
     };
-  }, [target, updateData]);
+  }, [target, updateData, selectedVideoId]);
 
   useEffect(() => {
     if (video) persistViralDetailUrl(video);
@@ -3096,13 +3130,13 @@ export function ViralDetailPage() {
             <h1 title={title}>{title}</h1>
             <ViralFavoriteButton
               video={video}
-              savedFromServer={remoteVideo && Boolean(remoteVideo.isFavorite)}
-              onSavedChange={(isFavorite) =>
-                setDetail((current) =>
-                  current?.video && current.target === target
-                    ? { ...current, video: { ...current.video, isFavorite } }
-                    : current,
-                )
+              savedFromServer={
+                !review && video.platformKey && video.nativeId
+                  ? Boolean(video.isFavorite)
+                  : undefined
+              }
+              onSavedChange={() =>
+                favoriteWrites.current.add(viralIdentity(video))
               }
             />
           </div>

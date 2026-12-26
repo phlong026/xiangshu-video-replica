@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   createIndependentVideoTask,
@@ -104,6 +105,7 @@ import {
   blankScript,
   buildOralInput,
   createState,
+  createStudioWorkspaceState,
   draftCopyAnchor,
   hasCopyResult,
   isReferenceAsset,
@@ -399,19 +401,35 @@ export function StudioWorkspace({
   );
   // Review is an explicit development entry; failed requests never enable it.
   const review = Boolean(import.meta.env.DEV && reviewData);
-  const [state, setState] = useState<StudioState>(() => {
-    if (initialState)
-      return {
-        ...initialState,
-        page: normalizeStudioPage(initialState.page),
-        returnTo: initialState.returnTo
-          ? normalizeStudioPage(initialState.returnTo)
-          : undefined,
-        draft: normalizeOralDraft(initialState.draft),
-      };
-    const route = studioRouteFromHash(window.location.hash);
-    return { ...createState(route.page), ...route };
+  const [workspace, setWorkspace] = useState(() => {
+    const initial = (): StudioState => {
+      if (initialState)
+        return {
+          ...initialState,
+          page: normalizeStudioPage(initialState.page),
+          returnTo: initialState.returnTo
+            ? normalizeStudioPage(initialState.returnTo)
+            : undefined,
+          draft: normalizeOralDraft(initialState.draft),
+        };
+      const route = studioRouteFromHash(window.location.hash);
+      return { ...createState(route.page), ...route };
+    };
+    return createStudioWorkspaceState(currentUser.id, initial());
   });
+  const state = useSyncExternalStore(
+    workspace.subscribe,
+    workspace.getSnapshot,
+  );
+  const { update: setState, readDraft } = workspace;
+  const activeWorkspace = useRef(workspace);
+  useLayoutEffect(() => {
+    activeWorkspace.current = workspace;
+  }, [workspace]);
+  const isCurrentWorkspace = useCallback(
+    () => mountedRef.current && activeWorkspace.current === workspace,
+    [workspace],
+  );
   useEffect(() => {
     const [path, query = ""] = window.location.hash
       .replace(/^#(?:studio\/)?/, "")
@@ -423,11 +441,17 @@ export function StudioWorkspace({
       window.history.replaceState(null, "", studioHashForState(state));
     }
   }, [state]);
-  const studioPageRef = useRef(state.page);
-  studioPageRef.current = state.page;
   const [data, setData] = useState<StudioData>(() =>
     review && reviewData ? reviewData : emptyData,
   );
+  if (workspace.accountId !== currentUser.id) {
+    const next = createState(state.page);
+    // 换号后清空内容，但正在手动写稿的用户可以继续在同一输入框编辑。
+    if (state.page === "copy" && hasCopyResult(state.draft.script))
+      next.draft.script.resultKind = "manual";
+    setWorkspace(createStudioWorkspaceState(currentUser.id, next));
+    setData(review && reviewData ? reviewData : emptyData);
+  }
   // 任务轮询在定时器闭包里读取最新任务清单（含「加载更多」出来的历史任务）。
   const tasksRef = useRef(data.tasks);
   tasksRef.current = data.tasks;
@@ -513,7 +537,6 @@ export function StudioWorkspace({
   const [videoSubmitRejected, setVideoSubmitRejected] = useState(false);
   const operationRef = useRef(0);
   const loadedPeopleRef = useRef(new Set<string>());
-  const dataAccountRef = useRef(workspaceUser.id);
   const restoredAssetsRef = useRef<StudioAsset[]>([]);
   const submissions = useRef<Record<GenerationKind, Submission>>({
     数字人口播: {},
@@ -629,19 +652,13 @@ export function StudioWorkspace({
   // ---- 云端草稿（C7）----
   // 编辑后防抖自动保存；恢复只在用户尚未做任何编辑时生效，绝不覆盖进行中的输入。
   const DRAFT_AUTOSAVE_DELAY_MS = 2000;
-  const latestDraftRef = useRef(state.draft);
-  // 同一事件内换来源后立即提取，异步回填门禁必须在 React 提交前读到新作用域。
   const replaceDraft = useCallback(
     (draft: StudioDraft, updateRoute = false) => {
-      latestDraftRef.current = draft;
-      setState((previous) => {
-        const next = { ...previous, draft };
-        if (updateRoute)
-          window.history.replaceState(null, "", studioHashForState(next));
-        return next;
-      });
+      const next = setState((previous) => ({ ...previous, draft }));
+      if (updateRoute)
+        window.history.replaceState(null, "", studioHashForState(next));
     },
-    [],
+    [setState],
   );
   generationRef.current = generation;
   const closeGenerationDialog = useCallback(() => {
@@ -694,6 +711,14 @@ export function StudioWorkspace({
     if (accountChanged) {
       // 单独记录换号，既挡住 A→B→A 的旧回执，也不把普通编辑当成换号。
       draftAccountGenerationRef.current += 1;
+      operationRef.current += 1;
+      referenceAssetsRequestRef.current += 1;
+      referenceAssetsDraftRef.current = undefined;
+      restoredAssetsRef.current = [];
+      setReferenceAssetsStatus("idle");
+      closeGenerationDialog();
+      setLivePanel(undefined);
+      setPicker(undefined);
       lastDraftRevisionRef.current = undefined;
       setDiscardBusy(false);
     }
@@ -710,6 +735,7 @@ export function StudioWorkspace({
     currentUser.id,
     renderedPermissionGeneration,
     renderedSaveScope,
+    closeGenerationDialog,
     progress,
   ]);
   const referenceAssetsRequestRef = useRef(0);
@@ -795,7 +821,7 @@ export function StudioWorkspace({
         const restored = await loadDraftMaterials(draft);
         if (
           request !== referenceAssetsRequestRef.current ||
-          latestDraftRef.current.id !== draft.id
+          readDraft().id !== draft.id
         )
           return;
         setReferenceAssetsStatus("idle");
@@ -810,20 +836,20 @@ export function StudioWorkspace({
       } catch {
         if (
           request !== referenceAssetsRequestRef.current ||
-          latestDraftRef.current.id !== draft.id
+          readDraft().id !== draft.id
         )
           return;
         setReferenceAssetsStatus("error");
       }
     },
-    [notify],
+    [notify, readDraft],
   );
 
   const retryReferenceAssets = useCallback(() => {
     const draft = referenceAssetsDraftRef.current;
-    if (!draft || draft.id !== latestDraftRef.current.id) return;
+    if (!draft || draft.id !== readDraft().id) return;
     void restoreDraftAssets(draft);
-  }, [restoreDraftAssets]);
+  }, [restoreDraftAssets, readDraft]);
 
   // Draft recovery is opt-in. A transient read failure is not an empty draft.
   useEffect(() => {
@@ -834,6 +860,7 @@ export function StudioWorkspace({
     const permission = permissionGenerationRef.current;
     const current = () =>
       active &&
+      isCurrentWorkspace() &&
       role === currentUserRoleRef.current &&
       permission === permissionGenerationRef.current;
     const previousRevision = lastDraftRevisionRef.current;
@@ -876,7 +903,9 @@ export function StudioWorkspace({
     currentUser.id,
     currentUser.role,
     draftReadRevision,
+    isCurrentWorkspace,
     replaceDraft,
+    setState,
     restoreDraftAssets,
   ]);
 
@@ -935,6 +964,7 @@ export function StudioWorkspace({
   /** 页面级重来入口（复刻页「开始新的复刻」等）用的放弃：即发即忘，
    * 失败只提示，不阻塞页面自己的清空动作。 */
   const discardSavedDraft = () => {
+    if (!isCurrentWorkspace()) return;
     if (review || currentUserRoleRef.current === "auditor") return;
     const accountGeneration = draftAccountGenerationRef.current;
     draftTouchedRef.current = false;
@@ -960,12 +990,7 @@ export function StudioWorkspace({
     void restoreDraftAssets(draft);
   };
 
-  const captureAccount = () => {
-    const accountGeneration = draftAccountGenerationRef.current;
-    return () =>
-      mountedRef.current &&
-      accountGeneration === draftAccountGenerationRef.current;
-  };
+  const captureAccount = () => isCurrentWorkspace;
   // 放弃只删「上次存下的那份」，不动用户这次已经敲进去的内容——
   // 提示还挂着时用户完全可能已经开始写新的了。
   const discardPendingRestore = () => {
@@ -990,7 +1015,6 @@ export function StudioWorkspace({
   // 自动保存始终跟随最新草稿：导入项目、任务快照回填等不经 patchDraft 的
   // 路径也在这里并入追踪。
   useEffect(() => {
-    latestDraftRef.current = state.draft;
     const restoringDraft = referenceAssetsDraftRef.current;
     if (restoringDraft && restoringDraft.id !== state.draft.id) {
       referenceAssetsRequestRef.current += 1;
@@ -1116,17 +1140,17 @@ export function StudioWorkspace({
     const dialogRevision = generationDialogRevisionRef.current;
     const permissionGeneration = permissionGenerationRef.current;
     const draftFingerprint = JSON.stringify(draft);
-    const page = studioPageRef.current;
+    const page = workspace.getSnapshot().page;
     const stillAuthorized = () =>
-      mountedRef.current &&
+      isCurrentWorkspace() &&
       currentUserRoleRef.current !== "auditor" &&
       permissionGenerationRef.current === permissionGeneration;
     const isCurrent = () =>
       stillAuthorized() &&
       generationDialogRevisionRef.current === dialogRevision &&
       generationRef.current === kind &&
-      studioPageRef.current === page &&
-      JSON.stringify(latestDraftRef.current) === draftFingerprint;
+      workspace.getSnapshot().page === page &&
+      JSON.stringify(readDraft()) === draftFingerprint;
     return { page, stillAuthorized, isCurrent };
   };
 
@@ -1257,7 +1281,7 @@ export function StudioWorkspace({
     }
     const submission = submissions.current[kind];
     if (submission.attempt) return;
-    const draft = latestDraftRef.current;
+    const draft = readDraft();
     const oral = kind === "数字人口播";
     let send: () => Promise<Pick<GenerationBatch, "id" | "status">>;
     if (oral) {
@@ -1418,12 +1442,7 @@ export function StudioWorkspace({
     // profile refresh. Its person cache must be invalidated at the same time.
     loadedPeopleRef.current.clear();
     let active = true;
-    const sameAccount = dataAccountRef.current === workspaceUser.id;
-    dataAccountRef.current = workspaceUser.id;
-    setData((previous) => ({
-      ...(sameAccount ? previous : emptyData),
-      loading: true,
-    }));
+    setData((previous) => ({ ...previous, loading: true }));
     const coreLoad = loadStudioData(workspaceUser, {
       includeViral: true,
       readHomepage,
@@ -1552,32 +1571,36 @@ export function StudioWorkspace({
       window.removeEventListener("hashchange", onHashChange);
       window.removeEventListener("popstate", onHashChange);
     };
-  }, [livePanel, refresh]);
+  }, [livePanel, refresh, setState]);
 
   const navigate: StudioContextValue["navigate"] = (page, patch = {}) => {
+    if (!isCurrentWorkspace()) return;
     operationRef.current += 1;
-    setState((previous) => {
-      const nextState = navigateStudioState(previous, page, patch);
-      window.history.pushState(null, "", studioHashForState(nextState));
-      return nextState;
-    });
-    setMenuOpen(false);
-    setShowSearch(false);
-    if (livePanel) refresh();
-    setLivePanel(undefined);
+    const next = setState((previous) =>
+      navigateStudioState(previous, page, patch),
+    );
+    window.history.pushState(null, "", studioHashForState(next));
+    if (menuOpen) setMenuOpen(false);
+    if (showSearch) setShowSearch(false);
+    if (livePanel) {
+      refresh();
+      setLivePanel(undefined);
+    }
     window.scrollTo?.({ top: 0 });
   };
   const patchDraft = (
     patch: Partial<StudioDraft>,
     options?: { persistNow?: boolean },
   ) => {
-    if (currentUserRoleRef.current === "auditor") return;
-    if (Object.hasOwn(patch, "ipId") && patch.ipId !== state.draft.ipId)
+    if (!isCurrentWorkspace() || currentUserRoleRef.current === "auditor")
+      return;
+    const current = readDraft();
+    if (Object.hasOwn(patch, "ipId") && patch.ipId !== current.ipId)
       notify(
         "人物已更换，请重新选择该人物的分身和声音，并核对文案中的自我介绍。",
       );
     draftTouchedRef.current = true;
-    const next = patchStudioDraft(latestDraftRef.current, patch, data.people);
+    const next = patchStudioDraft(current, patch, data.people);
     replaceDraft(next);
     // persistNow：跳转类调用（复刻页「去 AI 视频创作」）要求立即落库——
     // 用户下一屏就可能刷新或退出，这份草稿不能停在 2 秒防抖窗口里。
@@ -1637,9 +1660,9 @@ export function StudioWorkspace({
       saveAccountRef.current === currentUser.id &&
       permissionGenerationRef.current === renderedPermissionGeneration &&
       currentUserRoleRef.current !== "auditor" &&
-      latestDraftRef.current.id === extractionDraftId &&
-      latestDraftRef.current.projectId === extractionProjectId &&
-      latestDraftRef.current.sourceAssetId === extractionAssetId;
+      readDraft().id === extractionDraftId &&
+      readDraft().projectId === extractionProjectId &&
+      readDraft().sourceAssetId === extractionAssetId;
     let timer: number | undefined;
     // 与主动提取一致，最多轮询 5 分钟，超时释放提交锁。
     const maxRestoreAttempts = 150;
@@ -1656,7 +1679,7 @@ export function StudioWorkspace({
           request?.finish();
           return;
         }
-        const current = latestDraftRef.current;
+        const current = readDraft();
         if (task.status === "PENDING" || task.status === "RUNNING") {
           if (!request) {
             request = progress.begin("正在恢复上次文案提取任务…");
@@ -1736,9 +1759,11 @@ export function StudioWorkspace({
     extractionProjectId,
     extractionAssetId,
     restoringTaskId,
+    readDraft,
     notify,
   ]);
   const openLive: StudioContextValue["openLive"] = (panel, character) => {
+    if (!isCurrentWorkspace()) return;
     if (panel === "analysis") {
       navigate("replica");
       return;
@@ -1773,6 +1798,7 @@ export function StudioWorkspace({
     setLivePanel(panel);
   };
   const importProject = async (project: Project) => {
+    if (!isCurrentWorkspace()) return;
     const operation = ++operationRef.current;
     try {
       const imported = await loadProjectDraft(project);
@@ -1794,10 +1820,8 @@ export function StudioWorkspace({
     }
   };
   const requestGeneration = (kind: StudioTask["type"]) => {
-    if (
-      kind === "视频生成" &&
-      latestDraftRef.current.replicaPreparationPending
-    ) {
+    if (!isCurrentWorkspace()) return;
+    if (kind === "视频生成" && readDraft().replicaPreparationPending) {
       notify("请先完成复刻准备并交接新提示词与采用首帧。");
       return;
     }
@@ -1866,6 +1890,7 @@ export function StudioWorkspace({
     }
   };
   const saveDraft = () => {
+    if (!isCurrentWorkspace()) return;
     if (currentUserRoleRef.current === "auditor") {
       notify("当前账号为只读权限，不能保存或确认创作内容。");
       return;
@@ -1963,6 +1988,7 @@ export function StudioWorkspace({
       });
   };
   const confirmFinalDraft = () => {
+    if (!isCurrentWorkspace()) return;
     if (currentUserRoleRef.current === "auditor") {
       notify("当前账号为只读权限，不能保存或确认创作内容。");
       return;
@@ -1970,11 +1996,12 @@ export function StudioWorkspace({
     const script = { ...state.draft.script, confirmed: true };
     const accountId = currentUser.id;
     const previousScope = savedDraftScope(accountId, state.draft);
-    const inSync = latestDraftRef.current === state.draft;
-    const applied = patchDraft({ script });
-    if (!applied || review) return;
-    // 同批次可能已切到另一个项目，云端保存与发布都要绑定确认时可见的快照。
-    const draft = inSync ? applied : patchStudioDraft(state.draft, { script });
+    // 同批次已切换时仍确认用户看到的原稿，不能把原稿正文写入新项目。
+    const draft =
+      readDraft() === state.draft
+        ? patchDraft({ script })
+        : patchStudioDraft(state.draft, { script });
+    if (!draft || review) return;
     const confirmedScope = savedDraftScope(accountId, draft);
     // 立即持久化终稿（不等防抖），并软发布到项目脚本版本。
     const permissionGeneration = permissionGenerationRef.current;
@@ -2012,6 +2039,7 @@ export function StudioWorkspace({
     preparedTaskId?: string,
     options?: Parameters<StudioContextValue["extractScriptFromUpload"]>[3],
   ) => {
+    if (!isCurrentWorkspace()) return;
     if (review) {
       notify("审核示例不调用真实接口。");
       return;
@@ -2021,7 +2049,7 @@ export function StudioWorkspace({
       return;
     }
     if (progress.getSnapshot().active) {
-      const draft = latestDraftRef.current;
+      const draft = readDraft();
       if (
         options?.task &&
         (options.task.status === "PENDING" ||
@@ -2040,24 +2068,25 @@ export function StudioWorkspace({
       notify("文案提取任务进行中，请等待当前任务完成。");
       return;
     }
+    const currentDraft = readDraft();
     const explicitSource =
       importedProjectId !== undefined || importedAssetId !== undefined;
     // sourceId 存的是展示用来源（资产 ID 或爆款视频 ID），不能当项目 ID 用：
     // 早先 `projectId ?? sourceId` 会拿爆款 ID 去请求 /api/projects/{id}，必然 404。
     const projectId = explicitSource
       ? importedProjectId
-      : state.draft.projectId;
+      : currentDraft.projectId;
     const assetId = explicitSource
       ? importedAssetId
-      : (state.draft.sourceAssetId ??
+      : (currentDraft.sourceAssetId ??
         projectSourceAssetId(
           data.projects.find((project) => project.id === projectId),
         ));
     if (
       !explicitSource &&
-      state.draft.sourceId &&
+      currentDraft.sourceId &&
       assetId &&
-      state.draft.sourceId !== assetId
+      currentDraft.sourceId !== assetId
     ) {
       // 当前来源是爆款视频（草稿里还残留着上一个项目）：再点「提取文案」会去转写
       // 旧项目的视频并收转写费。来源对不上就停下，让用户回到该视频重新提取。
@@ -2078,11 +2107,11 @@ export function StudioWorkspace({
         draft.sourceId,
         draft.sourceAssetId,
       ]);
-    let extractionScope = sourceKey(latestDraftRef.current);
+    let extractionScope = sourceKey(currentDraft);
     const extractionAccount = currentUser.id;
-    const extractionDraftId = latestDraftRef.current.id;
+    const extractionDraftId = currentDraft.id;
     const scopeStillCurrent = () => {
-      const draft = latestDraftRef.current;
+      const draft = readDraft();
       return (
         mountedRef.current &&
         saveAccountRef.current === extractionAccount &&
@@ -2096,14 +2125,14 @@ export function StudioWorkspace({
       );
     };
     const permissionGeneration = permissionGenerationRef.current;
-    const copySource = latestDraftRef.current.copyExtractionSource;
+    const copySource = currentDraft.copyExtractionSource;
     patchDraft({ copyExtractionError: undefined });
     const request = progress.begin(
       options?.task ? "正在读取提取任务…" : "正在提交转写任务…",
     );
     navigate("copy", {
       returnTo: copySource?.viral ? "viral-detail" : "workbench",
-      copyAnchor: draftCopyAnchor(latestDraftRef.current),
+      copyAnchor: draftCopyAnchor(readDraft()),
     });
     const rememberAccepted: NonNullable<
       Parameters<typeof extractScriptFromUploadLive>[3]
@@ -2111,7 +2140,7 @@ export function StudioWorkspace({
       if (!request.isCurrent() || !scopeStillCurrent()) return;
       const acceptedProject = task.project_id;
       const acceptedAsset = task.source_asset_id;
-      const nextDraft = latestDraftRef.current;
+      const nextDraft = readDraft();
       patchDraft(
         {
           projectId: acceptedProject,
@@ -2124,15 +2153,15 @@ export function StudioWorkspace({
         },
         { persistNow: true },
       );
-      extractionScope = sourceKey(latestDraftRef.current);
-      const nextAnchor = draftCopyAnchor(latestDraftRef.current);
-      setState((previous) => {
-        if (previous.page !== "copy" || previous.copyAnchor === nextAnchor)
-          return previous;
-        const next = { ...previous, copyAnchor: nextAnchor };
-        window.history.replaceState(null, "", studioHashForState(next));
-        return next;
-      });
+      extractionScope = sourceKey(readDraft());
+      const nextAnchor = draftCopyAnchor(readDraft());
+      const current = workspace.getSnapshot();
+      if (current.page !== "copy" || current.copyAnchor === nextAnchor) return;
+      const next = setState((previous) => ({
+        ...previous,
+        copyAnchor: nextAnchor,
+      }));
+      window.history.replaceState(null, "", studioHashForState(next));
     };
     if (
       options?.task?.status === "PENDING" ||
@@ -2189,7 +2218,7 @@ export function StudioWorkspace({
         );
         patchDraft(
           extractionPatch(
-            latestDraftRef.current,
+            readDraft(),
             {
               ...result,
               projectId: result.projectId ?? projectId,
@@ -2224,17 +2253,25 @@ export function StudioWorkspace({
       });
   };
   const patchState = useCallback<StudioContextValue["patchState"]>(
-    (patch) =>
+    (patch) => {
+      if (!isCurrentWorkspace()) return;
       setState((previous) => ({
         ...previous,
         ...patch,
         draft: normalizeOralDraft(patch.draft ?? previous.draft),
-      })),
-    [],
+      }));
+    },
+    [isCurrentWorkspace, setState],
+  );
+  const updateData = useCallback<StudioContextValue["updateData"]>(
+    (change) => {
+      if (isCurrentWorkspace()) setData(change);
+    },
+    [isCurrentWorkspace],
   );
   const context: StudioContextValue = {
     captureAccount,
-    readDraft: () => latestDraftRef.current,
+    readDraft,
     extractionProgress: progress,
     readHomepage,
     state,
@@ -2251,7 +2288,7 @@ export function StudioWorkspace({
     navigate,
     patchDraft,
     patchState,
-    updateData: setData,
+    updateData,
     notify,
     openPicker: setPicker,
     openLive,
@@ -2497,6 +2534,7 @@ export function StudioWorkspace({
               />
             ) : (
               <StudioPageContent
+                key={currentUser.id}
                 page={state.page}
                 accountSummary={accountSummary}
                 customerAccount={customerAccount}
