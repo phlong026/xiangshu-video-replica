@@ -122,6 +122,7 @@ import {
   withImportedProject,
   withPersonScenes,
 } from "./state";
+import { taskIsActive } from "./taskResults";
 import type {
   LivePanel,
   PickerKind,
@@ -959,14 +960,17 @@ export function StudioWorkspace({
     void restoreDraftAssets(draft);
   };
 
+  const captureAccount = () => {
+    const accountGeneration = draftAccountGenerationRef.current;
+    return () =>
+      mountedRef.current &&
+      accountGeneration === draftAccountGenerationRef.current;
+  };
   // 放弃只删「上次存下的那份」，不动用户这次已经敲进去的内容——
   // 提示还挂着时用户完全可能已经开始写新的了。
   const discardPendingRestore = () => {
     if (currentUserRoleRef.current === "auditor" || discardBusy) return;
-    const accountGeneration = draftAccountGenerationRef.current;
-    const isCurrentAccount = () =>
-      mountedRef.current &&
-      accountGeneration === draftAccountGenerationRef.current;
+    const isCurrentAccount = captureAccount();
     setDiscardBusy(true);
     setRestoreError("");
     void discardStoredDraft()
@@ -2229,6 +2233,7 @@ export function StudioWorkspace({
     [],
   );
   const context: StudioContextValue = {
+    captureAccount,
     extractionProgress: progress,
     readHomepage,
     state,
@@ -2267,9 +2272,7 @@ export function StudioWorkspace({
       : creationPages.has(state.page)
         ? "replica"
         : state.page;
-  const activeCount = data.tasks.filter((task) =>
-    ["running", "queued"].includes(task.status),
-  ).length;
+  const activeCount = data.tasks.filter(taskIsActive).length;
   const closeLive = () => {
     operationRef.current += 1;
     setLivePanel(undefined);

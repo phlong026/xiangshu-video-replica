@@ -93,6 +93,7 @@ const live = vi.hoisted(() => ({
     replacement: "人物置换",
   },
   loadStudioData: vi.fn(),
+  loadMoreReplicaTasks: vi.fn(),
   readAudioDuration: vi.fn(async (): Promise<number> => 42),
   studioAssetFromMaterial: vi.fn((item: Record<string, unknown>) => ({
     id: item.asset_id,
@@ -822,6 +823,95 @@ describe("V1.4 workspace integration", () => {
       url: `https://signed.example/${assetId}.mp3`,
     }));
     window.history.replaceState(null, "", "/#studio/workbench");
+  });
+
+  it.each([
+    ["A→B", "成功"],
+    ["A→B", "失败"],
+    ["A→B→A", "成功"],
+    ["A→B→A", "失败"],
+    ["同账号", "成功"],
+    ["同账号", "失败"],
+    ["同账号离开任务页", "成功"],
+  ])("任务翻页延迟回执 %s %s", async (transition, outcome) => {
+    const accountA = { ...reviewUser, id: "account-a" };
+    const accountB = { ...reviewUser, id: "account-b" };
+    const page = {
+      items: [
+        { ...createReviewData().tasks[0], id: "late", title: "迟到的任务" },
+      ],
+      nextCursor: null,
+      total: 21,
+    };
+    let finish!: () => void;
+    live.loadMoreReplicaTasks.mockReturnValueOnce(
+      new Promise<typeof page>((resolve, reject) => {
+        finish = () =>
+          outcome === "成功"
+            ? resolve(page)
+            : reject(new Error("迟到的翻页错误"));
+      }),
+    );
+    live.loadStudioData.mockImplementation(async (user: typeof accountA) => ({
+      ...createReviewData(),
+      tasks: [],
+      pagination: { replicaTasks: { nextCursor: user.id, total: 21 } },
+    }));
+    const workspace = (currentUser: typeof accountA) => (
+      <StudioWorkspace
+        currentUser={currentUser}
+        initialState={createState("tasks")}
+      />
+    );
+    const view = render(workspace(accountA));
+    const button = "加载更多复刻任务";
+    fireEvent.click(await findEnabledButton(button));
+    expect(live.loadMoreReplicaTasks).toHaveBeenCalledWith(accountA.id);
+    const current = transition.startsWith("同账号");
+    if (transition === "同账号离开任务页") {
+      const nav = within(screen.getByRole("navigation", { name: "主要导航" }));
+      fireEvent.click(nav.getByRole("button", { name: "工作台" }));
+      expect(screen.queryByRole("button", { name: button })).toBeNull();
+      fireEvent.click(nav.getByRole("button", { name: /任务列表/ }));
+      await findEnabledButton(button);
+    }
+    if (!current) {
+      view.rerender(workspace(accountB));
+      await act(async () => {});
+    }
+    if (transition === "A→B→A") {
+      view.rerender(workspace(accountA));
+      await act(async () => {});
+    }
+    let finishCurrent!: () => void;
+    if (!current) {
+      live.loadMoreReplicaTasks.mockReturnValueOnce(
+        new Promise<typeof page>((resolve) => {
+          finishCurrent = () =>
+            resolve({
+              ...page,
+              items: [{ ...page.items[0], title: "当前任务" }],
+            });
+        }),
+      );
+      fireEvent.click(await findEnabledButton(button));
+    }
+    await act(async () => finish());
+    const accepted = current && outcome === "成功";
+    expect(!!screen.queryByText("迟到的任务")).toBe(accepted);
+    expect(!!screen.queryByText("迟到的翻页错误")).toBe(current && !accepted);
+    expect(
+      currentExtractionContext().data.pagination?.replicaTasks?.nextCursor,
+    ).toBe(accepted ? null : transition === "A→B" ? accountB.id : accountA.id);
+    if (!current) {
+      expect(
+        screen.getByRole("button", { name: "加载复刻任务中…" }),
+      ).toBeDisabled();
+      await act(async () => finishCurrent());
+      expect(screen.getByText("当前任务")).toBeInTheDocument();
+    } else if (!accepted) {
+      expect(screen.getByRole("button", { name: button })).toBeEnabled();
+    }
   });
 
   it("重新进入形象照片页读取新场景，不能永久复用首次空列表", async () => {

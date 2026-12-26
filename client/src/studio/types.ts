@@ -497,6 +497,8 @@ export type LivePanel =
   | "wallet"
   | "analysis";
 export type StudioContextValue = {
+  /** 在发起请求时捕获账号，换号或工作台卸载后旧回执失效。 */
+  captureAccount?: () => () => boolean;
   extractionProgress?: CopyExtractionProgress;
   readHomepage?: typeof import("./live").loadViralVideos;
   requireLogin?: () => void;

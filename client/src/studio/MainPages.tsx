@@ -52,7 +52,14 @@ import {
   sourceDraft,
   withUploadedSource,
 } from "./state";
-import { replicaDeliverySyncLabel, taskHasDeliverable } from "./taskResults";
+import {
+  isGenerationTask,
+  mergeReplicaDelivery,
+  replicaDeliverySyncLabel,
+  taskHasDeliverable,
+  taskIsActive,
+  taskNeedsRefresh,
+} from "./taskResults";
 import type {
   CopyExtractionOptions,
   ReplicaSource,
@@ -141,7 +148,7 @@ function StatusCell({ task }: { task: StudioTask }) {
   if (replicaDeliverySyncLabel(task)) return <Status task={task} />;
   const lastUpdate = task.updatedAt ? Date.parse(task.updatedAt) : Number.NaN;
   const syncDelayed =
-    ["running", "queued", "uncertain"].includes(task.status) &&
+    taskNeedsRefresh(task) &&
     Number.isFinite(lastUpdate) &&
     Date.now() - lastUpdate > 120_000;
   const firstFrameProgress =
@@ -238,10 +245,8 @@ function mergePaginatedTasks(
         : undefined;
       merged.push({
         ...pipeline,
-        deliverableCount: pipeline.deliverableCount ?? batch?.deliverableCount,
-        resultId: pipeline.resultId ?? batch?.resultId,
+        ...mergeReplicaDelivery(pipeline, batch),
         poster: pipeline.poster ?? batch?.poster,
-        credits: pipeline.credits ?? batch?.credits,
         createdByUserId: pipeline.createdByUserId ?? batch?.createdByUserId,
       });
       emitted.add(pipeline.id);
@@ -287,9 +292,7 @@ function WorkbenchWorks() {
         (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0),
     )
     .slice(0, 3);
-  const active = data.tasks.filter((task) =>
-    ["running", "queued", "uncertain"].includes(task.status),
-  );
+  const active = data.tasks.filter(taskNeedsRefresh);
   const thumbnailIds = work
     .flatMap((task) => (task.resultId && !task.poster ? [task.resultId] : []))
     .sort()
@@ -1179,6 +1182,7 @@ function WorkbenchTools() {
 
 export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const {
+    captureAccount,
     data,
     navigate,
     openLive,
@@ -1199,6 +1203,10 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const [loadingHistory, setLoadingHistory] = useState<
     "generation" | "replica" | "oral" | null
   >(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 换号后立即释放旧账号占用的翻页按钮。
+  useLayoutEffect(() => {
+    setLoadingHistory(null);
+  }, [user.id]);
   // 页签计数看全部任务，类型计数只受状态筛选影响。
   const tasks: StudioTask[] = [];
   const kindCounts = {
@@ -1214,7 +1222,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   let replicaCount = 0;
   for (const task of data.tasks) {
     const state = task.status;
-    const active = state === "running" || state === "queued";
+    const active = taskIsActive(task);
     const attention = state === "failed" || state === "uncertain";
     if (active) activeCount++;
     if (attention) attentionCount++;
@@ -1242,6 +1250,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const oralPage = data.pagination?.oralTasks;
   const loadHistory = async (source: "generation" | "replica" | "oral") => {
     if (review || loadingHistory) return;
+    const currentAccount = captureAccount?.() ?? (() => true);
     const labels = {
       generation: "普通批次",
       replica: "复刻任务",
@@ -1261,21 +1270,26 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
             oralPage.loaded < oralPage.total &&
             (await loadMoreOralTasks(oralPage.loaded))
           : cursor && (await load(cursor));
-      if (!result) return;
+      if (!result || !currentAccount()) return;
       const { items, ...page } = result;
-      updateData((current) => ({
-        ...current,
-        tasks: mergePaginatedTasks(current.tasks, items),
-        pagination: { ...current.pagination, [`${source}Tasks`]: page },
-      }));
+      updateData((current) =>
+        currentAccount()
+          ? {
+              ...current,
+              tasks: mergePaginatedTasks(current.tasks, items),
+              pagination: { ...current.pagination, [`${source}Tasks`]: page },
+            }
+          : current,
+      );
     } catch (cause) {
+      if (!currentAccount()) return;
       notify(
         cause instanceof Error && cause.message.trim()
           ? cause.message
           : `加载更多${labels[source]}失败，请重试。`,
       );
     } finally {
-      setLoadingHistory(null);
+      if (currentAccount()) setLoadingHistory(null);
     }
   };
   const cancelTask = async (task: StudioTask) => {
@@ -1461,30 +1475,29 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                 <td>{formatTaskTime(task.submitted)}</td>
                 <td>
                   <div className="studio-task-actions">
-                    {(task.backendKind === "generation_batch" ||
-                      task.backendKind === "replica_pipeline") &&
-                    renamingId === task.id ? (
-                      <>
-                        <Button
-                          variant="quiet"
-                          disabled={
-                            renameSavingId === task.id || !renameDraft.trim()
-                          }
-                          onClick={() => void saveTaskName(task)}
-                        >
-                          {renameSavingId === task.id ? "保存中…" : "保存名称"}
-                        </Button>
-                        <Button
-                          variant="quiet"
-                          disabled={renameSavingId === task.id}
-                          onClick={() => setRenamingId(null)}
-                        >
-                          取消
-                        </Button>
-                      </>
-                    ) : (
-                      (task.backendKind === "generation_batch" ||
-                        task.backendKind === "replica_pipeline") && (
+                    {isGenerationTask(task) &&
+                      (renamingId === task.id ? (
+                        <>
+                          <Button
+                            variant="quiet"
+                            disabled={
+                              renameSavingId === task.id || !renameDraft.trim()
+                            }
+                            onClick={() => void saveTaskName(task)}
+                          >
+                            {renameSavingId === task.id
+                              ? "保存中…"
+                              : "保存名称"}
+                          </Button>
+                          <Button
+                            variant="quiet"
+                            disabled={renameSavingId === task.id}
+                            onClick={() => setRenamingId(null)}
+                          >
+                            取消
+                          </Button>
+                        </>
+                      ) : (
                         <Button
                           variant="quiet"
                           onClick={() => {
@@ -1494,8 +1507,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                         >
                           重命名
                         </Button>
-                      )
-                    )}
+                      ))}
                     {task.status === "queued" &&
                     task.backendKind !== "replica_pipeline" &&
                     (task.backendKind !== "oral_task" ||

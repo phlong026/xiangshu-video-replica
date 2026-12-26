@@ -79,7 +79,9 @@ import { hasRef2vaStructure } from "./referencePrompt";
 import { createDraft } from "./state";
 import {
   currentBatchResult,
+  mergeReplicaDelivery,
   replicaSubmissionReviewLabel,
+  taskNeedsRefresh,
 } from "./taskResults";
 import type {
   PersonAssetLoad,
@@ -1139,7 +1141,7 @@ export async function removeStudioGenerationTask(
   await deleteGenerationBatch(task.backendId || task.batchId || task.id);
 }
 
-async function loadTasks(_currentUser: CurrentUser) {
+async function loadGenerationTasks(previous: StudioTask[] = []) {
   // The authenticated server scope includes delegated project tasks; filtering
   // by creator here would silently hide work the current customer can access.
   const [batchResult, replicaResult] = await Promise.allSettled([
@@ -1148,79 +1150,81 @@ async function loadTasks(_currentUser: CurrentUser) {
   ]);
   if (batchResult.status === "rejected" && replicaResult.status === "rejected")
     throw batchResult.reason;
-  const page =
-    batchResult.status === "fulfilled"
-      ? batchResult.value
-      : { items: [], nextCursor: null, total: 0 };
+  const empty = { items: [], nextCursor: null, total: 0 };
+  const page = batchResult.status === "fulfilled" ? batchResult.value : empty;
   const replicaPage =
-    replicaResult.status === "fulfilled"
-      ? replicaResult.value
-      : { items: [], nextCursor: null, total: 0 };
-  const errors = [
-    ...(batchResult.status === "rejected"
-      ? [`读取任务失败：${errorText(batchResult.reason)}`]
-      : []),
-    ...(replicaResult.status === "rejected"
-      ? [`读取复刻任务失败：${errorText(replicaResult.reason)}`]
-      : []),
-  ];
+    replicaResult.status === "fulfilled" ? replicaResult.value : empty;
+  const items = mergeReplicaTasks(page.items, replicaPage.items);
+  const errors: string[] = [];
+  if (batchResult.status === "rejected")
+    errors.push(`读取任务失败：${errorText(batchResult.reason)}`);
+  if (replicaResult.status === "rejected") {
+    errors.push(`读取复刻任务失败：${errorText(replicaResult.reason)}`);
+    for (const task of items)
+      if (task.backendKind === "replica_pipeline") task.syncUnavailable = true;
+    // 无关联批次的复刻主任务只能从上一轮保留，不能凭空推断终态。
+    const known = new Set(items.map((task) => task.id));
+    for (const task of previous) {
+      if (task.backendKind === "replica_pipeline" && !known.has(task.id))
+        items.push({ ...task, syncUnavailable: true });
+    }
+  }
   return {
-    items: mergeReplicaTasks(page.items, replicaPage.items).map((task) =>
-      replicaResult.status === "rejected" &&
-      task.backendKind === "replica_pipeline"
-        ? { ...task, syncUnavailable: true }
-        : task,
-    ),
+    items,
     generationTasks: { nextCursor: page.nextCursor, total: page.total },
     replicaTasks: {
       nextCursor: replicaPage.nextCursor,
       total: replicaPage.total,
     },
-    replicaSyncUnavailable: replicaResult.status === "rejected",
     errors,
   };
 }
 
-/** 每轮同时刷新生成批次和口播任务；单边失败不丢弃另一边的有效结果。 */
-export async function reloadTasks(
-  currentUser: CurrentUser,
-  previous: StudioTask[] = [],
-): Promise<StudioTask[]> {
-  const [generationResult, oralResult] = await Promise.allSettled([
-    loadTasks(currentUser),
-    loadMoreOralTasks(),
-  ]);
+/** 首屏按组重试。轮询整轮失败时保留旧数据，单边失败时仍接收另一边的新结果。 */
+async function loadTasks(previous?: StudioTask[]) {
+  const [generationResult, oralResult] = await Promise.allSettled(
+    previous
+      ? [loadGenerationTasks(previous), loadMoreOralTasks()]
+      : [retryOnce(loadGenerationTasks), retryOnce(loadMoreOralTasks)],
+  );
   if (
+    previous &&
     generationResult.status === "rejected" &&
     oralResult.status === "rejected"
   ) {
     throw generationResult.reason;
   }
-  const generationTasks =
-    generationResult.status === "fulfilled" ? generationResult.value.items : [];
-  const known = new Set(generationTasks.map((task) => task.id));
-  const retainedPipelines =
-    generationResult.status === "fulfilled" &&
-    generationResult.value.replicaSyncUnavailable
-      ? previous
-          .filter(
-            (task) =>
-              task.backendKind === "replica_pipeline" && !known.has(task.id),
-          )
-          .map((task) => ({ ...task, syncUnavailable: true }))
-      : [];
-  return [
-    ...generationTasks,
-    ...retainedPipelines,
-    ...(oralResult.status === "fulfilled" ? oralResult.value.items : []),
-  ];
+  const generation =
+    generationResult.status === "fulfilled"
+      ? generationResult.value
+      : undefined;
+  const oral = oralResult.status === "fulfilled" ? oralResult.value : undefined;
+  const errors = generation?.errors ?? [];
+  if (generationResult.status === "rejected")
+    errors.push(`读取任务失败：${errorText(generationResult.reason)}`);
+  if (oralResult.status === "rejected")
+    errors.push(`读取口播任务失败：${errorText(oralResult.reason)}`);
+  return {
+    tasks: [...(generation?.items ?? []), ...(oral?.items ?? [])],
+    errors,
+    pagination: {
+      generationTasks: generation?.generationTasks ?? {
+        nextCursor: null,
+        total: 0,
+      },
+      replicaTasks: generation?.replicaTasks ?? { nextCursor: null, total: 0 },
+      oralTasks: { loaded: oral?.loaded ?? 0, total: oral?.total ?? 0 },
+    },
+  };
 }
 
-const POLLED_ACTIVE_STATUSES = new Set<StudioTask["status"]>([
-  "running",
-  "queued",
-  "uncertain",
-]);
+export async function reloadTasks(
+  _currentUser: CurrentUser,
+  previous: StudioTask[] = [],
+): Promise<StudioTask[]> {
+  return (await loadTasks(previous)).tasks;
+}
+
 /** 每轮最多补刷几条翻页加载出来的进行中任务，避免历史很多时一次打出一串请求。 */
 const STALE_TASK_REFRESH_LIMIT = 10;
 
@@ -1231,39 +1235,33 @@ export async function refreshStaleTasks(
   refreshed: StudioTask[],
 ): Promise<StudioTask[]> {
   const refreshedIds = new Set(refreshed.map((task) => task.id));
-  const stale = previous
-    .filter(
-      (task) =>
-        !refreshedIds.has(task.id) &&
-        task.backendKind !== undefined &&
-        POLLED_ACTIVE_STATUSES.has(task.status),
+  const requests: Promise<StudioTask>[] = [];
+  for (const task of previous) {
+    if (
+      !task.backendKind ||
+      refreshedIds.has(task.id) ||
+      !taskNeedsRefresh(task)
     )
-    .slice(0, STALE_TASK_REFRESH_LIMIT);
-  const results = await Promise.allSettled(
-    stale.map((task) =>
+      continue;
+    requests.push(
       loadStudioTaskDetail(
-        task.backendKind as
-          | "generation_batch"
-          | "oral_task"
-          | "replica_pipeline",
+        task.backendKind,
         task.backendId || task.batchId || task.id,
-      ),
-    ),
-  );
-  return results.flatMap((result, index) => {
-    const old = stale[index];
-    if (result.status !== "fulfilled" || !old) return [];
-    // 详情接口不带列表口径的提交时间与提交者，沿用列表里的值，避免无谓抖动。
-    return [
-      {
-        ...old,
-        ...result.value,
+      ).then((detail) => ({
+        ...task,
+        ...detail,
         syncUnavailable: false,
-        submitted: old.submitted,
-        createdByUserId: old.createdByUserId,
-      },
-    ];
-  });
+        // 详情接口没有列表口径的提交时间与提交者。
+        submitted: task.submitted,
+        createdByUserId: task.createdByUserId,
+      })),
+    );
+    if (requests.length === STALE_TASK_REFRESH_LIMIT) break;
+  }
+  const results = await Promise.allSettled(requests);
+  return results.flatMap((result) =>
+    result.status === "fulfilled" ? [result.value] : [],
+  );
 }
 
 /** 合并轮询结果：已知任务原位更新、保持既有排序，新出现的任务放到最前。 */
@@ -1298,10 +1296,8 @@ export function mergePolledTasks(
       history.push({
         ...next,
         ...task,
-        deliverableCount: next.deliverableCount ?? task.deliverableCount,
-        resultId: next.resultId ?? task.resultId,
+        ...mergeReplicaDelivery(next, task),
         poster: task.poster ?? next.poster,
-        credits: next.credits ?? task.credits,
         syncUnavailable: true,
       });
     } else {
@@ -1406,8 +1402,8 @@ export async function uploadWorkbenchSourceVideo(
   }
 }
 
-function oralTask(row: OralTaskRecord): StudioTask {
-  const statusMap: Record<OralTaskRecord["status"], StudioTask["status"]> = {
+const ORAL_TASK_STATUS: Record<OralTaskRecord["status"], StudioTask["status"]> =
+  {
     QUEUED: "queued",
     SUBMITTING: "queued",
     RUNNING: "running",
@@ -1418,21 +1414,21 @@ function oralTask(row: OralTaskRecord): StudioTask {
     FAILED: "failed",
     CANCELLED: "cancelled",
   };
-  const availableActions = row.available_actions ?? [];
-  const retryAction = availableActions.includes("archive_retry")
-    ? "archive-retry"
-    : undefined;
+
+function oralTask(row: OralTaskRecord): StudioTask {
   return {
     id: `oral-${row.id}`,
     backendKind: "oral_task",
     backendId: row.id,
     backendStatus: row.status,
     billingStatus: row.billing_status ?? undefined,
-    retryAction,
+    retryAction: row.available_actions?.includes("archive_retry")
+      ? "archive-retry"
+      : undefined,
     batchId: undefined,
     title: row.title,
     type: "数字人口播",
-    status: statusMap[row.status] ?? "running",
+    status: ORAL_TASK_STATUS[row.status] ?? "running",
     submitted: row.created_at,
     resultId: row.result_asset_id ?? undefined,
     driverMode: row.mode === "AUDIO" ? "audio" : "text",
@@ -1620,31 +1616,31 @@ async function retryOnce<T>(factory: () => Promise<T>): Promise<T> {
 }
 
 export async function loadStudioData(
-  currentUser: CurrentUser,
+  _currentUser: CurrentUser,
   options: {
     includeViral?: boolean;
     readHomepage?: typeof loadViralVideos;
   } = {},
 ): Promise<StudioData> {
+  const [taskData, results] = await Promise.all([
+    loadTasks(),
+    Promise.allSettled([
+      retryOnce(loadProjects),
+      retryOnce(loadPeople),
+      retryOnce(getStudioStats),
+      options.includeViral === false
+        ? Promise.resolve({ videos: [], errors: [] })
+        : retryOnce(options.readHomepage ?? loadViralVideos),
+      retryOnce(loadVideoMaterialMetadata),
+    ]),
+  ]);
   const [
     projectsResult,
     peopleResult,
-    tasksResult,
     statsResult,
-    oralResult,
     viralResult,
     materialsResult,
-  ] = await Promise.allSettled([
-    retryOnce(loadProjects),
-    retryOnce(loadPeople),
-    retryOnce(() => loadTasks(currentUser)),
-    retryOnce(getStudioStats),
-    retryOnce(loadMoreOralTasks),
-    options.includeViral === false
-      ? Promise.resolve({ videos: [], errors: [] })
-      : retryOnce(options.readHomepage ?? loadViralVideos),
-    retryOnce(loadVideoMaterialMetadata),
-  ]);
+  ] = results;
   const errors: string[] = [];
   const projectData =
     projectsResult.status === "fulfilled"
@@ -1654,10 +1650,6 @@ export async function loadStudioData(
     peopleResult.status === "fulfilled"
       ? peopleResult.value
       : { people: [], assets: [], errors: [], nextCursor: null, total: 0 };
-  const tasks = [
-    ...(tasksResult.status === "fulfilled" ? tasksResult.value.items : []),
-    ...(oralResult.status === "fulfilled" ? oralResult.value.items : []),
-  ];
   // 统计加载失败不打断工作区：指标卡回退为 "—"，重试路径会再次拉取。
   const stats = statsResult.status === "fulfilled" ? statsResult.value : null;
 
@@ -1669,14 +1661,7 @@ export async function loadStudioData(
     errors.push(`读取人物失败：${errorText(peopleResult.reason)}`);
   }
   errors.push(...peopleData.errors);
-  if (tasksResult.status === "rejected") {
-    errors.push(`读取任务失败：${errorText(tasksResult.reason)}`);
-  } else {
-    errors.push(...tasksResult.value.errors);
-  }
-  if (oralResult.status === "rejected") {
-    errors.push(`读取口播任务失败：${errorText(oralResult.reason)}`);
-  }
+  errors.push(...taskData.errors);
   if (viralResult.status === "rejected") {
     errors.push(`读取爆款视频失败：${errorText(viralResult.reason)}`);
   } else {
@@ -1693,7 +1678,7 @@ export async function loadStudioData(
     videos: [],
     homepageVideos:
       viralResult.status === "fulfilled" ? viralResult.value.videos : [],
-    tasks,
+    tasks: taskData.tasks,
     projects: projectData.projects,
     errors,
     loading: false,
@@ -1704,21 +1689,7 @@ export async function loadStudioData(
         total: peopleData.total,
       },
       scenes: {},
-      generationTasks:
-        tasksResult.status === "fulfilled"
-          ? tasksResult.value.generationTasks
-          : { nextCursor: null, total: 0 },
-      replicaTasks:
-        tasksResult.status === "fulfilled"
-          ? tasksResult.value.replicaTasks
-          : { nextCursor: null, total: 0 },
-      oralTasks:
-        oralResult.status === "fulfilled"
-          ? {
-              loaded: oralResult.value.loaded,
-              total: oralResult.value.total,
-            }
-          : { loaded: 0, total: 0 },
+      ...taskData.pagination,
     },
   };
 }
