@@ -67,7 +67,7 @@ export function updateCustomerPricing(
   reason: string,
   idempotencyKey: string,
 ): Promise<CustomerPricing> {
-  return adminWrite<CustomerPricing>(
+  return adminWrite(
     "/api/control/settings/customer-pricing",
     { config, expected_version: expectedVersion },
     reason,
@@ -101,7 +101,7 @@ export function createRechargePackage(
   reason: string,
   idempotencyKey?: string,
 ): Promise<CustomerRechargePackage> {
-  return adminWrite<CustomerRechargePackage>(
+  return adminWrite(
     "/api/control/settings/recharge-packages",
     { ...draft },
     reason,
@@ -119,7 +119,7 @@ export function updateRechargePackage(
   reason: string,
   idempotencyKey?: string,
 ): Promise<CustomerRechargePackage> {
-  return adminWrite<CustomerRechargePackage>(
+  return adminWrite(
     `/api/control/settings/recharge-packages/${encodeURIComponent(packageId)}`,
     { ...draft, expected_version: expectedVersion },
     reason,
@@ -168,7 +168,7 @@ export type WechatSelfCheckResult = {
  * 掉了，才一直没被测试拦住。
  */
 export async function selfCheckWechatNative(): Promise<WechatSelfCheckResult> {
-  return adminWrite<WechatSelfCheckResult>(
+  return adminWrite(
     "/api/control/settings/customer-payments/wechat-native/self-check",
     {},
     "微信商户凭据自检",
@@ -775,7 +775,7 @@ export async function createActivationCodeBatch(
   >,
   idempotencyKey?: string,
 ): Promise<ActivationBatchResult> {
-  return adminWrite<ActivationBatchResult>(
+  return adminWrite(
     "/api/control/activation-code-batches",
     {
       name: input.name,
@@ -798,7 +798,7 @@ export async function generateActivationCodes(
   idempotencyKey?: string,
   autoIssue = false,
 ): Promise<ActivationGenerateResult> {
-  return adminWrite<ActivationGenerateResult>(
+  return adminWrite(
     `/api/control/activation-code-batches/${encodeURIComponent(batchId)}/generate`,
     autoIssue ? { quantity, auto_issue: true } : { quantity },
     reason,
@@ -853,7 +853,7 @@ export async function deliverActivationCode(
   input: NonNullFields<Omit<Schema["DeliverRequest"], "confirm">>,
   idempotencyKey?: string,
 ): Promise<ActivationDeliverResult> {
-  return adminWrite<ActivationDeliverResult>(
+  return adminWrite(
     `/api/control/activation-codes/${encodeURIComponent(codeId)}/deliver`,
     {
       channel: input.channel,
@@ -897,7 +897,7 @@ export async function replaceDeviceForPairing(
   reason: string,
   idempotencyKey?: string,
 ): Promise<PairingAdminResult> {
-  return adminWrite<PairingAdminResult>(
+  return adminWrite(
     `/api/control/device-pairings/${encodeURIComponent(pairingId)}/replace-device`,
     { replace_device_id: replaceDeviceId },
     reason,
@@ -1228,7 +1228,7 @@ export interface CustomerOwnerCandidate {
 export async function fetchCustomerAnnotation(
   userId: string,
 ): Promise<CustomerAnnotation> {
-  return adminRead<CustomerAnnotation>(
+  return adminRead(
     `/api/control/customers/${encodeURIComponent(userId)}/annotation`,
     "读取客户标注失败",
   );
@@ -1241,7 +1241,7 @@ export async function fetchCustomerAnnotation(
 export async function listCustomerOwnerCandidates(): Promise<{
   items: CustomerOwnerCandidate[];
 }> {
-  return adminRead<{ items: CustomerOwnerCandidate[] }>(
+  return adminRead(
     "/api/control/customers/owner-candidates",
     "读取负责人候选失败",
   );
@@ -1274,7 +1274,7 @@ export function batchAnnotateCustomers(
   reason: string,
   idempotencyKey?: string,
 ): Promise<BatchAnnotationResult> {
-  return adminWrite<BatchAnnotationResult>(
+  return adminWrite(
     "/api/control/customers/batch-annotation",
     {
       user_ids: input.userIds,
@@ -1302,7 +1302,7 @@ export function updateCustomerAnnotation(
   reason: string,
   idempotencyKey?: string,
 ): Promise<CustomerAnnotation> {
-  return adminWrite<CustomerAnnotation>(
+  return adminWrite(
     `/api/control/customers/${encodeURIComponent(userId)}/annotation`,
     fields,
     reason,
@@ -2341,7 +2341,7 @@ export async function revokeCustomerSession(
   reason: string,
   idempotencyKey: string,
 ): Promise<{ request_id: string }> {
-  return adminWrite<{ request_id: string }>(
+  return adminWrite(
     `/api/control/customer-sessions/${encodeURIComponent(sessionId)}/revoke`,
     { session_epoch: sessionEpoch },
     reason,
@@ -2545,10 +2545,7 @@ export type AdminFailureRateReport = Schema["FailureRateReport"];
  * 不走写契约；`alerting` 为真表示已有类型越过阈值且样本量达标。
  */
 export async function getFailureRateAlerts(): Promise<AdminFailureRateReport> {
-  return adminRead<AdminFailureRateReport>(
-    "/api/control/alerts/failure-rate",
-    "读取失败率告警失败",
-  );
+  return adminRead("/api/control/alerts/failure-rate", "读取失败率告警失败");
 }
 
 // ---------------------------------------------------------------------------
@@ -2589,17 +2586,14 @@ export interface AlertRecipientCandidate {
 }
 
 export function getAlertSettings(): Promise<AlertSettings> {
-  return adminRead<AlertSettings>(
-    "/api/control/settings/alerts",
-    "读取告警设置失败",
-  );
+  return adminRead("/api/control/settings/alerts", "读取告警设置失败");
 }
 
 /** 可作接收人的账号：启用中的管理员与审计员（读侧，普通管理员可见）。 */
 export function listAlertRecipientCandidates(): Promise<{
   items: AlertRecipientCandidate[];
 }> {
-  return adminRead<{ items: AlertRecipientCandidate[] }>(
+  return adminRead(
     "/api/control/settings/alerts/recipient-candidates",
     "读取告警接收人候选失败",
   );
@@ -2614,7 +2608,7 @@ export function updateAlertSettings(
   reason: string,
   idempotencyKey?: string,
 ): Promise<AlertSettings> {
-  return adminWrite<AlertSettings>(
+  return adminWrite(
     "/api/control/settings/alerts",
     fields,
     reason,
@@ -2638,7 +2632,7 @@ export type RegistrationBonusFields = Pick<
 >;
 
 export function getRegistrationBonusSettings(): Promise<RegistrationBonusSettings> {
-  return adminRead<RegistrationBonusSettings>(
+  return adminRead(
     "/api/control/settings/registration-bonus",
     "读取注册赠送设置失败",
   );
@@ -2653,7 +2647,7 @@ export function updateRegistrationBonusSettings(
   reason: string,
   idempotencyKey?: string,
 ): Promise<RegistrationBonusSettings> {
-  return adminWrite<RegistrationBonusSettings>(
+  return adminWrite(
     "/api/control/settings/registration-bonus",
     fields,
     reason,
@@ -2699,10 +2693,7 @@ export interface TeamMemberUpdateFields
   extends NonNullFields<AdminFields<Schema["TeamMemberUpdateRequest"]>> {}
 
 export function listTeamMembers(): Promise<{ items: TeamMember[] }> {
-  return adminRead<{ items: TeamMember[] }>(
-    "/api/control/team/members",
-    "读取团队成员失败",
-  );
+  return adminRead("/api/control/team/members", "读取团队成员失败");
 }
 
 export function createTeamMember(
@@ -2710,7 +2701,7 @@ export function createTeamMember(
   reason: string,
   idempotencyKey?: string,
 ): Promise<TeamMember> {
-  return adminWrite<TeamMember>(
+  return adminWrite(
     "/api/control/team/members",
     { ...fields },
     reason,
@@ -2730,7 +2721,7 @@ export function updateTeamMember(
   reason: string,
   idempotencyKey?: string,
 ): Promise<TeamMember> {
-  return adminWrite<TeamMember>(
+  return adminWrite(
     `/api/control/team/members/${encodeURIComponent(userId)}`,
     { ...fields },
     reason,
@@ -2747,11 +2738,7 @@ export function resetTeamMemberPassword(
   reason: string,
   idempotencyKey?: string,
 ): Promise<{ user_id: string; revoked_sessions: number; request_id: string }> {
-  return adminWrite<{
-    user_id: string;
-    revoked_sessions: number;
-    request_id: string;
-  }>(
+  return adminWrite(
     `/api/control/team/members/${encodeURIComponent(userId)}/password`,
     { password },
     reason,
@@ -2877,7 +2864,7 @@ export async function reconcileFirstFrameTask(
   taskId: string,
   reason: string,
 ): Promise<FirstFrameReconcileResult> {
-  return adminWrite<FirstFrameReconcileResult>(
+  return adminWrite(
     `/api/control/first-frame-tasks/${encodeURIComponent(taskId)}/reconcile`,
     {},
     reason,
@@ -3088,7 +3075,7 @@ export function grantCustomerPackage(
   reason: string,
   idempotencyKey?: string,
 ): Promise<PackageGrantResult> {
-  return adminWrite<PackageGrantResult>(
+  return adminWrite(
     `/api/control/customers/${encodeURIComponent(userId)}/package-grants`,
     {
       package_id: input.packageId,
@@ -3181,7 +3168,7 @@ export function deactivateCustomerDiscount(
 // ---------------------------------------------------------------------------
 
 export async function fetchQueueMode(): Promise<boolean> {
-  const payload = await adminRead<{ fair_queue_enabled: boolean }>(
+  const payload = await adminRead<Schema["QueueModeResponse"]>(
     "/api/control/settings/queue-mode",
     "读取队列模式失败",
   );
@@ -3193,7 +3180,7 @@ export async function updateQueueMode(
   reason: string,
   idempotencyKey?: string,
 ): Promise<boolean> {
-  const payload = await adminWrite<{ fair_queue_enabled: boolean }>(
+  const payload = await adminWrite<Schema["QueueModeResponse"]>(
     "/api/control/settings/queue-mode",
     { fair_queue_enabled: enabled },
     reason,
@@ -3243,7 +3230,7 @@ export async function updateViralRuntimeControls(
   reason: string,
   idempotencyKey?: string,
 ): Promise<ViralRuntimeControls> {
-  return adminWrite<ViralRuntimeControls>(
+  return adminWrite(
     "/api/control/settings/viral",
     controls,
     reason,
@@ -3511,7 +3498,7 @@ export function curateViralVideosBatch(
   idempotencyKey: string,
   expectedCostSnapshot?: string,
 ): Promise<ViralBatchCurationResult> {
-  return adminWrite<ViralBatchCurationResult>(
+  return adminWrite(
     "/api/control/viral/videos/curation:batch",
     {
       action,

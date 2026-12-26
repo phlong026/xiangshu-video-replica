@@ -38,10 +38,11 @@ export type JsonBody<
 export type JsonResult<
   P extends Route<M>,
   M extends Method,
+  Status extends number = 200 | 201,
 > = Routes<M>[P] extends {
   responses: infer Responses;
 }
-  ? Responses[Extract<keyof Responses, 200 | 201>] extends {
+  ? Responses[Extract<keyof Responses, Status>] extends {
       content: { "application/json": infer T };
     }
     ? T

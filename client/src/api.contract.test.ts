@@ -4,7 +4,12 @@ import {
   clearAdminCsrfToken,
   createScriptVersion,
   customerCreateSubAccount,
+  customerForgotPassword,
+  customerGetProfile,
+  customerResetPassword,
+  customerSendEmailBindCode,
   customerSetSubAccountQuota,
+  customerUpdateProfile,
   customerUpdateSubAccount,
   deleteStudioDraft,
   getStudioStats,
@@ -35,7 +40,8 @@ import {
   suspendCustomer,
   unbindDevice,
 } from "./api.admin";
-import type { components } from "./generated/api";
+import type { JsonBody, JsonResult, Route } from "./apiQuery";
+import type { components, paths } from "./generated/api";
 import { measureContracts } from "./test/measureContracts";
 
 const csrf = "mock-admin";
@@ -293,7 +299,81 @@ it("管理端保留旧筛选链接、显式 false 和批次确认的默认值", 
   expect(batch.headers["x-admin-csrf"]).toBe(csrf);
 });
 
+it("同一路径按方法区分读写，保留 202 回执和匿名请求", async () => {
+  const credential = { kind: "session" as const, token: mockWorkspaceSession };
+  await customerGetProfile(credential);
+  await customerUpdateProfile(credential, "昵称");
+  fetchMock.mockResolvedValueOnce(Response.json(result, { status: 202 }));
+  await expect(customerForgotPassword("user")).resolves.toEqual(result);
+  await customerResetPassword({
+    account: "user",
+    code: "mock-code",
+    newPassword: "mock-value",
+  });
+  const auth = { authorization: `Bearer ${mockWorkspaceSession}` };
+  const json = { "content-type": "application/json" };
+  const calls = requests();
+  expect(calls).toEqual([
+    {
+      url: "/api/customer/profile",
+      method: "GET",
+      headers: { ...auth, "x-request-id": expect.any(String) },
+    },
+    {
+      url: "/api/customer/profile",
+      method: "PATCH",
+      headers: { ...auth, ...json, "x-request-id": expect.any(String) },
+      body: '{"display_name":"昵称"}',
+    },
+    {
+      url: "/api/customer/password/forgot",
+      method: "POST",
+      headers: { ...json, "x-request-id": expect.any(String) },
+      body: '{"account":"user"}',
+    },
+    {
+      url: "/api/customer/password/reset",
+      method: "POST",
+      headers: { ...json, "x-request-id": expect.any(String) },
+      body: '{"account":"user","code":"mock-code","new_password":"mock-value"}',
+    },
+  ]);
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ detail: { code: "DENIED" } }, { status: 403 }),
+  );
+  await expect(
+    customerSendEmailBindCode(credential, "mock@example.test"),
+  ).rejects.toMatchObject({
+    status: 403,
+    code: "DENIED",
+    requestId: expect.any(String),
+  });
+});
+
+it("按方法核对响应与请求体，排除不匹配的方法和多参数路径", () => {
+  type Profile = paths["/api/customer/profile"];
+  type Forgot = paths["/api/customer/password/forgot"]["post"];
+  expectTypeOf(customerGetProfile).returns.resolves.toEqualTypeOf<
+    Profile["get"]["responses"][200]["content"]["application/json"]
+  >();
+  expectTypeOf(customerUpdateProfile).returns.resolves.toEqualTypeOf<
+    Profile["patch"]["responses"][200]["content"]["application/json"]
+  >();
+  expectTypeOf(customerForgotPassword).returns.resolves.toEqualTypeOf<
+    Forgot["responses"][202]["content"]["application/json"]
+  >();
+  expectTypeOf<JsonBody<"/api/customer/profile", "patch">>().toEqualTypeOf<
+    Profile["patch"]["requestBody"]["content"]["application/json"]
+  >();
+  expectTypeOf<JsonResult<"/api/customer/profile", "get">>().toEqualTypeOf<
+    Profile["get"]["responses"][200]["content"]["application/json"]
+  >();
+  expectTypeOf<"/api/customer/password/forgot">().not.toExtend<Route<"get">>();
+  expectTypeOf<"/api/task-references/:id/:id">().not.toExtend<Route<"get">>();
+});
+
 it("固定负载下每轮请求次数相同", async () => {
+  const credential = { kind: "session" as const, token: mockWorkspaceSession };
   await measureContracts(
     async () => {
       const before = fetchMock.mock.calls.length;
@@ -304,8 +384,12 @@ it("固定负载下每轮请求次数相同", async () => {
         await suspendActivationCode(id, reason, key);
         await listActivationCodes({ search: "a b", include_archived: true });
         await listSupportTickets({ userId: id, offset: 0 });
+        await customerGetProfile(credential);
+        await customerUpdateProfile(credential, "昵称");
+        await customerForgotPassword("user");
+        await customerSendEmailBindCode(credential, "mock@example.test");
       }
-      expect(fetchMock.mock.calls.length - before).toBe(60);
+      expect(fetchMock.mock.calls.length - before).toBe(100);
     },
     () => fetchMock.mock.calls.length,
   );
