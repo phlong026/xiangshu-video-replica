@@ -3483,8 +3483,7 @@ def _idempotent_task_operation(
 ) -> BusinessRow | None:
     row = conn.execute(
         """
-        SELECT request_hash, result_status, response_snapshot_json
-        FROM generation_task_operations
+        SELECT * FROM generation_task_operations
         WHERE actor_user_id = %s AND task_id = %s AND action = %s AND idempotency_key = %s
         """,
         (actor_id, task_id, action, idempotency_key),
@@ -3617,25 +3616,46 @@ def retry_generation_task(
     actor: CurrentUser,
     request: GenerationTaskRetryRequest,
 ) -> TaskResult:
-    action = "RETRY"
-    request_hash = generation_task_operation_hash(
-        action=action,
+    return _recover_generation_task(
+        conn,
         task_id=task_id,
-        payload={"retry_reason": request.retry_reason},
+        actor=actor,
+        action="RETRY",
+        reason=request.retry_reason,
+        idempotency_key=request.idempotency_key,
     )
-    try:
-        existing = _idempotent_task_operation(
-            conn,
-            actor_id=actor.id,
-            task_id=task_id,
-            action=action,
-            idempotency_key=request.idempotency_key,
-            request_hash=request_hash,
-        )
-        if existing is not None:
-            conn.commit()
-            return get_task_result(conn, task_id)
 
+
+def confirm_generation_task_not_charged(
+    conn: BusinessConnection,
+    *,
+    task_id: str,
+    actor: CurrentUser,
+    request: ConfirmNotChargedRequest,
+) -> TaskResult:
+    return _recover_generation_task(
+        conn,
+        task_id=task_id,
+        actor=actor,
+        action="CONFIRM_NOT_CHARGED",
+        reason=request.reason,
+        idempotency_key=request.idempotency_key,
+    )
+
+
+def _recover_generation_task(
+    conn: BusinessConnection,
+    *,
+    task_id: str,
+    actor: CurrentUser,
+    action: Literal["RETRY", "CONFIRM_NOT_CHARGED"],
+    reason: str,
+    idempotency_key: str,
+) -> TaskResult:
+    retry = action == "RETRY"
+    payload = {"retry_reason" if retry else "reason": reason}
+    request_hash = generation_task_operation_hash(action=action, task_id=task_id, payload=payload)
+    try:
         # 先锁任务再锁原账务，保持取消/完成路径的锁序，并冻结重试所依据的轮次状态。
         row = conn.execute(
             """
@@ -3664,170 +3684,56 @@ def retry_generation_task(
         if row is None:
             raise generation_error(404, "TASK_NOT_FOUND", "Generation task does not exist.")
 
-        status = str(row["status"])
-        archive_status = str(row["archive_status"])
-        quality_status = str(row["quality_status"])
-        provider_task_id = optional_text(row["provider_task_id"])
-        provider_result_url = optional_text(row["provider_result_url"])
-        error_code = optional_text(row["error_code"])
+        # 同键请求可能同时到达。取得任务行锁后再查，才能看见前一个事务的提交。
+        existing = _idempotent_task_operation(
+            conn,
+            actor_id=actor.id,
+            task_id=task_id,
+            action=action,
+            idempotency_key=idempotency_key,
+            request_hash=request_hash,
+        )
+        if existing is not None:
+            conn.commit()
+            return get_task_result(conn, task_id)
 
         if row["superseded_by_task_id"] is not None:
             raise generation_error(
                 409,
                 "TASK_SUPERSEDED",
-                "This historical task has already been replaced and cannot be retried.",
+                "This historical task has already been replaced and cannot be retried."
+                if retry
+                else "This historical task has already been replaced.",
             )
-
-        if archive_status == "ARCHIVE_FAILED":
-            if status != "SUCCEEDED":
-                raise generation_error(
-                    409,
-                    "TASK_RETRY_NOT_ALLOWED",
-                    "The saved result is already being recovered; refresh before retrying.",
-                )
-            if (
-                provider_result_url is None
-                or int(row["archive_retry_count"]) >= MAX_ARCHIVE_RETRIES
-            ):
-                raise generation_error(
-                    409,
-                    "ARCHIVE_RESULT_UNAVAILABLE",
-                    "The paid result can no longer be recovered from the provider URL.",
-                )
-            retry_path = "ARCHIVE_ONLY"
-            audit_action = "generation_task.archive_retry_queued"
-            updated = conn.execute(
-                """
-                UPDATE generation_tasks
-                SET
-                    status = 'SUCCEEDED',
-                    locked_by = NULL,
-                    locked_until = NULL,
-                    next_poll_at = CURRENT_TIMESTAMP,
-                    retry_reason = %s,
-                    retry_requested_by_user_id = %s,
-                    retry_requested_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                  AND status = 'SUCCEEDED'
-                  AND archive_status = 'ARCHIVE_FAILED'
-                  AND locked_by IS NULL AND locked_until IS NULL
-                  AND provider_result_url = %s
-                  AND archive_retry_count < %s
-                  AND superseded_by_task_id IS NULL
-                """,
-                (request.retry_reason, actor.id, task_id, provider_result_url, MAX_ARCHIVE_RETRIES),
-            )
-            # Queue acquisition commits separately from the initial read.
-            # Never clear a recovery lease or reopen a concurrently finished result.
-            if updated.rowcount != 1:
-                raise generation_error(
-                    409,
-                    "TASK_RETRY_NOT_ALLOWED",
-                    "The saved result changed or is being recovered; refresh before retrying.",
-                )
-        elif quality_status in {"AUDIO_QUALITY_FAILED", "VISUAL_QUALITY_FAILED"}:
-            raise generation_error(
-                409,
-                "REQUIRES_PAID_REGENERATION",
-                "Quality failures require an explicit paid video regeneration.",
-            )
-        elif status == "SUBMISSION_UNCERTAIN":
-            if provider_task_id is not None:
-                raise generation_error(
-                    409,
-                    "MUST_RECONCILE_SUBMISSION",
-                    "This task has a provider task id and must be reconciled.",
-                )
-            raise generation_error(
-                409,
-                "ADMIN_BILLING_CONFIRMATION_REQUIRED",
-                "An admin must confirm that the provider did not charge before requeueing.",
-            )
-        elif status == "FAILED":
-            if (
-                provider_task_id is not None
-                or provider_result_url is not None
-                or row["submitted_at"] is not None
-                or error_code not in SAFE_PRE_PROVIDER_FAILURE_CODES
-            ):
-                raise generation_error(
-                    409,
-                    "REQUIRES_PAID_REGENERATION",
-                    "This task may already have reached the provider and cannot be "
-                    "retried in place.",
-                )
-            retry_path = "PRE_PROVIDER"
-            audit_action = "generation_task.retry_queued"
-            if _batch_uses_single_total_authorization(conn, batch_id=str(row["batch_id"])):
-                raise generation_error(
-                    409,
-                    "REPLICA_NEW_AUTHORIZATION_REQUIRED",
-                    "一次总价授权不允许创建新的付费重试，请重新发起。",
-                )
-            retry_seconds = _seconds_from_prompt_snapshot(row["prompt_snapshot_json"])
-            retry_pricing = _pre_provider_retry_pricing_snapshot(
-                conn,
-                user_id=str(row["created_by_user_id"]),
-                task_id=task_id,
-                seconds=retry_seconds,
-                prompt_snapshot=str(row["prompt_snapshot_json"]),
-            )
-            conn.execute(
-                """
-                UPDATE generation_tasks
-                SET billed_seconds = COALESCE(billed_seconds, %s)
-                WHERE id = %s
-                """,
-                (retry_seconds, task_id),
-            )
-            _reserve_generation_credit(
-                conn,
-                user_id=str(row["created_by_user_id"]),
-                task_id=task_id,
-                billing_round=None,
-                seconds=retry_seconds,
-                pricing_snapshot=retry_pricing,
-            )
-            conn.execute(
-                """
-                UPDATE generation_tasks
-                SET
-                    status = 'PENDING',
-                    archive_status = 'PENDING',
-                    quality_status = 'PENDING',
-                    quality_issue_codes = '[]',
-                    error_code = NULL,
-                    error_message_redacted = NULL,
-                    locked_by = NULL,
-                    locked_until = NULL,
-                    next_poll_at = CURRENT_TIMESTAMP,
-                    submitted_at = NULL,
-                    started_at = NULL,
-                    completed_at = NULL,
-                    retry_reason = %s,
-                    retry_requested_by_user_id = %s,
-                    retry_requested_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s
-                """,
-                (request.retry_reason, actor.id, task_id),
+        metadata = {
+            "batch_id": str(row["batch_id"]),
+            "project_id": str(row["project_id"]),
+            "idempotency_key_hash": content_hash(idempotency_key),
+            **payload,
+        }
+        if retry:
+            audit_action, retry_path = _queue_retry(conn, row, task_id, actor, reason)
+            response = {"retry_path": retry_path}
+            metadata.update(
+                previous_status=str(row["status"]),
+                previous_archive_status=str(row["archive_status"]),
+                retry_path=retry_path,
+                billed_user_id=str(row["created_by_user_id"]),
+                requested_by_user_id=actor.id,
             )
         else:
-            raise generation_error(
-                409,
-                "TASK_RETRY_NOT_ALLOWED",
-                "The task is not in a safely retryable state.",
-            )
+            _confirm_unbilled(conn, row, task_id, actor, reason)
+            audit_action = "generation_task.billing_confirmed_not_charged"
+            response = {"billing_confirmation_status": "CONFIRMED_NOT_CHARGED"}
 
         _record_completed_task_operation(
             conn,
             actor=actor,
             task_id=task_id,
             action=action,
-            idempotency_key=request.idempotency_key,
+            idempotency_key=idempotency_key,
             request_hash=request_hash,
-            response={"retry_path": retry_path},
+            response=response,
         )
         insert_audit(
             conn,
@@ -3835,19 +3741,10 @@ def retry_generation_task(
             action=audit_action,
             entity_type="generation_task",
             entity_id=task_id,
-            metadata={
-                "batch_id": str(row["batch_id"]),
-                "project_id": str(row["project_id"]),
-                "previous_status": status,
-                "previous_archive_status": archive_status,
-                "retry_path": retry_path,
-                "retry_reason": request.retry_reason,
-                "idempotency_key_hash": content_hash(request.idempotency_key),
-                "billed_user_id": str(row["created_by_user_id"]),
-                "requested_by_user_id": actor.id,
-            },
+            metadata=metadata,
         )
         _refresh_batch_status_in_transaction(conn, batch_id=str(row["batch_id"]))
+        wake_generation_after_commit(conn)
         conn.commit()
     except Exception:
         conn.rollback()
@@ -3855,77 +3752,131 @@ def retry_generation_task(
     return get_task_result(conn, task_id)
 
 
-def confirm_generation_task_not_charged(
-    conn: BusinessConnection,
-    *,
-    task_id: str,
-    actor: CurrentUser,
-    request: ConfirmNotChargedRequest,
-) -> TaskResult:
-    action = "CONFIRM_NOT_CHARGED"
-    request_hash = generation_task_operation_hash(
-        action=action,
-        task_id=task_id,
-        payload={"reason": request.reason},
-    )
-    try:
-        existing = _idempotent_task_operation(
-            conn,
-            actor_id=actor.id,
-            task_id=task_id,
-            action=action,
-            idempotency_key=request.idempotency_key,
-            request_hash=request_hash,
-        )
-        if existing is not None:
-            conn.commit()
-            return get_task_result(conn, task_id)
+def _queue_retry(
+    conn: BusinessConnection, row: BusinessRow, task_id: str, actor: CurrentUser, reason: str
+) -> tuple[str, str]:
+    status = str(row["status"])
+    archive_status = str(row["archive_status"])
+    quality_status = str(row["quality_status"])
+    provider_task_id = optional_text(row["provider_task_id"])
+    provider_result_url = optional_text(row["provider_result_url"])
+    error_code = optional_text(row["error_code"])
 
-        row = conn.execute(
+    if archive_status == "ARCHIVE_FAILED":
+        if status != "SUCCEEDED":
+            raise generation_error(
+                409,
+                "TASK_RETRY_NOT_ALLOWED",
+                "The saved result is already being recovered; refresh before retrying.",
+            )
+        if provider_result_url is None or int(row["archive_retry_count"]) >= MAX_ARCHIVE_RETRIES:
+            raise generation_error(
+                409,
+                "ARCHIVE_RESULT_UNAVAILABLE",
+                "The paid result can no longer be recovered from the provider URL.",
+            )
+        retry_path = "ARCHIVE_ONLY"
+        audit_action = "generation_task.archive_retry_queued"
+        updated = conn.execute(
             """
-            SELECT
-                task.batch_id,
-                batch.project_id,
-                task.status,
-                task.provider_task_id,
-                task.provider_result_url,
-                task.result_asset_id,
-                task.superseded_by_task_id
-            FROM generation_tasks AS task
-            JOIN generation_batches AS batch ON batch.id = task.batch_id
-            WHERE task.id = %s
+            UPDATE generation_tasks
+            SET
+                status = 'SUCCEEDED',
+                locked_by = NULL,
+                locked_until = NULL,
+                next_poll_at = CURRENT_TIMESTAMP,
+                retry_reason = %s,
+                retry_requested_by_user_id = %s,
+                retry_requested_at = CURRENT_TIMESTAMP,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s
+              AND status = 'SUCCEEDED'
+              AND archive_status = 'ARCHIVE_FAILED'
+              AND locked_by IS NULL AND locked_until IS NULL
+              AND provider_result_url = %s
+              AND archive_retry_count < %s
+              AND superseded_by_task_id IS NULL
             """,
-            (task_id,),
-        ).fetchone()
-        if row is None:
-            raise generation_error(404, "TASK_NOT_FOUND", "Generation task does not exist.")
-        if row["superseded_by_task_id"] is not None:
+            (reason, actor.id, task_id, provider_result_url, MAX_ARCHIVE_RETRIES),
+        )
+        # Queue acquisition commits separately from the initial read.
+        # Never clear a recovery lease or reopen a concurrently finished result.
+        if updated.rowcount != 1:
             raise generation_error(
                 409,
-                "TASK_SUPERSEDED",
-                "This historical task has already been replaced.",
+                "TASK_RETRY_NOT_ALLOWED",
+                "The saved result changed or is being recovered; refresh before retrying.",
             )
-        if str(row["status"]) != "SUBMISSION_UNCERTAIN":
+    elif quality_status in {"AUDIO_QUALITY_FAILED", "VISUAL_QUALITY_FAILED"}:
+        raise generation_error(
+            409,
+            "REQUIRES_PAID_REGENERATION",
+            "Quality failures require an explicit paid video regeneration.",
+        )
+    elif status == "SUBMISSION_UNCERTAIN":
+        if provider_task_id is not None:
             raise generation_error(
                 409,
-                "TASK_NOT_UNCERTAIN",
-                "Only an uncertain submission can be confirmed as unbilled.",
+                "MUST_RECONCILE_SUBMISSION",
+                "This task has a provider task id and must be reconciled.",
             )
-        if any(
-            optional_text(row[column]) is not None
-            for column in ("provider_task_id", "provider_result_url", "result_asset_id")
+        raise generation_error(
+            409,
+            "ADMIN_BILLING_CONFIRMATION_REQUIRED",
+            "An admin must confirm that the provider did not charge before requeueing.",
+        )
+    elif status == "FAILED":
+        if (
+            provider_task_id is not None
+            or provider_result_url is not None
+            or row["submitted_at"] is not None
+            or error_code not in SAFE_PRE_PROVIDER_FAILURE_CODES
         ):
             raise generation_error(
                 409,
-                "SUBMISSION_MAY_HAVE_BEEN_CHARGED",
-                "Provider evidence exists; reconcile or use paid regeneration instead.",
+                "REQUIRES_PAID_REGENERATION",
+                "This task may already have reached the provider and cannot be retried in place.",
             )
-
+        retry_path = "PRE_PROVIDER"
+        audit_action = "generation_task.retry_queued"
+        if _batch_uses_single_total_authorization(conn, batch_id=str(row["batch_id"])):
+            raise generation_error(
+                409,
+                "REPLICA_NEW_AUTHORIZATION_REQUIRED",
+                "一次总价授权不允许创建新的付费重试，请重新发起。",
+            )
+        retry_seconds = _seconds_from_prompt_snapshot(row["prompt_snapshot_json"])
+        retry_pricing = _pre_provider_retry_pricing_snapshot(
+            conn,
+            user_id=str(row["created_by_user_id"]),
+            task_id=task_id,
+            seconds=retry_seconds,
+            prompt_snapshot=str(row["prompt_snapshot_json"]),
+        )
+        conn.execute(
+            """
+            UPDATE generation_tasks
+            SET billed_seconds = COALESCE(billed_seconds, %s)
+            WHERE id = %s
+            """,
+            (retry_seconds, task_id),
+        )
+        _reserve_generation_credit(
+            conn,
+            user_id=str(row["created_by_user_id"]),
+            task_id=task_id,
+            billing_round=None,
+            seconds=retry_seconds,
+            pricing_snapshot=retry_pricing,
+        )
         conn.execute(
             """
             UPDATE generation_tasks
             SET
                 status = 'PENDING',
+                archive_status = 'PENDING',
+                quality_status = 'PENDING',
+                quality_issue_codes = '[]',
                 error_code = NULL,
                 error_message_redacted = NULL,
                 locked_by = NULL,
@@ -3937,43 +3888,65 @@ def confirm_generation_task_not_charged(
                 retry_reason = %s,
                 retry_requested_by_user_id = %s,
                 retry_requested_at = CURRENT_TIMESTAMP,
-                billing_confirmation_status = 'CONFIRMED_NOT_CHARGED',
-                billing_confirmed_by_user_id = %s,
-                billing_confirmed_at = CURRENT_TIMESTAMP,
-                billing_confirmation_reason = %s,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = %s
             """,
-            (request.reason, actor.id, actor.id, request.reason, task_id),
+            (reason, actor.id, task_id),
         )
-        _record_completed_task_operation(
-            conn,
-            actor=actor,
-            task_id=task_id,
-            action=action,
-            idempotency_key=request.idempotency_key,
-            request_hash=request_hash,
-            response={"billing_confirmation_status": "CONFIRMED_NOT_CHARGED"},
+    else:
+        raise generation_error(
+            409,
+            "TASK_RETRY_NOT_ALLOWED",
+            "The task is not in a safely retryable state.",
         )
-        insert_audit(
-            conn,
-            actor=actor,
-            action="generation_task.billing_confirmed_not_charged",
-            entity_type="generation_task",
-            entity_id=task_id,
-            metadata={
-                "batch_id": str(row["batch_id"]),
-                "project_id": str(row["project_id"]),
-                "reason": request.reason,
-                "idempotency_key_hash": content_hash(request.idempotency_key),
-            },
+
+    return audit_action, retry_path
+
+
+def _confirm_unbilled(
+    conn: BusinessConnection, row: BusinessRow, task_id: str, actor: CurrentUser, reason: str
+) -> None:
+    if str(row["status"]) != "SUBMISSION_UNCERTAIN":
+        raise generation_error(
+            409,
+            "TASK_NOT_UNCERTAIN",
+            "Only an uncertain submission can be confirmed as unbilled.",
         )
-        _refresh_batch_status_in_transaction(conn, batch_id=str(row["batch_id"]))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    return get_task_result(conn, task_id)
+    if any(
+        optional_text(row[column]) is not None
+        for column in ("provider_task_id", "provider_result_url", "result_asset_id")
+    ):
+        raise generation_error(
+            409,
+            "SUBMISSION_MAY_HAVE_BEEN_CHARGED",
+            "Provider evidence exists; reconcile or use paid regeneration instead.",
+        )
+
+    conn.execute(
+        """
+        UPDATE generation_tasks
+        SET
+            status = 'PENDING',
+            error_code = NULL,
+            error_message_redacted = NULL,
+            locked_by = NULL,
+            locked_until = NULL,
+            next_poll_at = CURRENT_TIMESTAMP,
+            submitted_at = NULL,
+            started_at = NULL,
+            completed_at = NULL,
+            retry_reason = %s,
+            retry_requested_by_user_id = %s,
+            retry_requested_at = CURRENT_TIMESTAMP,
+            billing_confirmation_status = 'CONFIRMED_NOT_CHARGED',
+            billing_confirmed_by_user_id = %s,
+            billing_confirmed_at = CURRENT_TIMESTAMP,
+            billing_confirmation_reason = %s,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = %s
+        """,
+        (reason, actor.id, actor.id, reason, task_id),
+    )
 
 
 def enqueue_generation_reconcile_operation(
@@ -4009,25 +3982,22 @@ def enqueue_generation_reconcile_operation(
             "TASK_SUPERSEDED",
             "This historical task has already been replaced.",
         )
-    existing = conn.execute(
-        """
-        SELECT * FROM generation_task_operations
-        WHERE actor_user_id = %s AND task_id = %s AND action = %s
-          AND idempotency_key = %s
-        """,
-        (actor.id, task_id, action, request.idempotency_key),
-    ).fetchone()
+    try:
+        existing = _idempotent_task_operation(
+            conn,
+            actor_id=actor.id,
+            task_id=task_id,
+            action=action,
+            idempotency_key=request.idempotency_key,
+            request_hash=request_hash,
+        )
+    except HTTPException:
+        conn.rollback()
+        raise
     if existing is not None:
-        if str(existing["request_hash"]) != request_hash:
-            conn.rollback()
-            raise generation_error(
-                409,
-                "IDEMPOTENCY_CONFLICT",
-                "This idempotency key was already used for a different task operation.",
-            )
         if commit:
             conn.commit()
-        return cast(BusinessRow, existing)
+        return existing
     active = conn.execute(
         """
         SELECT * FROM generation_task_operations
