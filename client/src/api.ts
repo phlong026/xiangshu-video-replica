@@ -5689,7 +5689,7 @@ export function searchWorkspace(
   );
 }
 
-type JsonMethod = "GET" | "POST" | "PATCH" | "DELETE";
+type JsonMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 type ApiResult<
   P extends Route<Lowercase<M>>,
   M extends JsonMethod,
@@ -6987,25 +6987,44 @@ function customerTransportError(
   return new CustomerApiError({ message, requestId });
 }
 
+// 这三个操作一直发送空对象，服务端没有声明请求体。
+type EmptyCustomerPost =
+  | "/api/customer/api-keys/default"
+  | "/api/customer/api-keys/:id/rotate"
+  | "/api/customer/sessions/revoke-all";
+
 // 由调用处的路径和方法推导 JSON。未声明响应或需兼容旧字段时仍显式指定类型。
 function customerJson<
   P extends Route<Lowercase<M>>,
   M extends JsonMethod = "GET",
 >(
   path: P,
-  options: CustomerRequestOptions & { method?: M } & (JsonBody<
-      P,
+  options: CustomerRequestOptions & { method?: M } & (P extends ItemPath<
       Lowercase<M>
-    > extends never
-      ? { body?: never }
+    >
+      ? { id: string }
+      : { id?: never }) &
+    (JsonBody<P, Lowercase<M>> extends never
+      ? P extends EmptyCustomerPost
+        ? { body: Record<string, never> }
+        : { body?: never }
       : { body: JsonBody<P, Lowercase<M>> }),
-): Promise<{ response: Response; body: ApiResult<P, M> }>;
+): Promise<ApiResult<P, M>>;
 // 兼容分支只接受显式泛型，避免错误方法或请求体退回 unknown。
 function customerJson<T = never>(
   path: string,
   options: [T] extends [never] ? never : CustomerRequestOptions,
-): Promise<{ response: Response; body: NoInfer<T> }>;
+): Promise<NoInfer<T>>;
 async function customerJson<T>(
+  path: string,
+  options: CustomerRequestOptions & { id?: string },
+): Promise<T> {
+  const url = options.id === undefined ? path : itemPath(path, options.id);
+  return (await customerResponse<T>(url, options)).body;
+}
+
+// 只有登录、切换设备需要依据状态码和重放头区分新会话与重试。
+async function customerResponse<T>(
   path: string,
   options: CustomerRequestOptions,
 ): Promise<{ response: Response; body: T }> {
@@ -7066,17 +7085,13 @@ export async function customerPasswordLogin(
   input: Omit<Schema["CustomerPasswordLoginRequest"], "takeover">,
   idempotencyKey: string,
 ): Promise<CustomerPasswordSession> {
-  const { body } = await customerJson<CustomerPasswordSession>(
-    "/api/customer/login",
-    {
-      method: "POST",
-      browserSession: input.device_platform === "browser",
-      body: input,
-      idempotencyKey,
-      shouldDispatchLifecycle: () => false,
-    },
-  );
-  return body;
+  return customerJson<CustomerPasswordSession>("/api/customer/login", {
+    method: "POST",
+    browserSession: input.device_platform === "browser",
+    body: input,
+    idempotencyKey,
+    shouldDispatchLifecycle: () => false,
+  });
 }
 
 /** Browser JS receives only CSRF handles; bearer credentials stay HttpOnly. */
@@ -7084,14 +7099,13 @@ export async function customerBrowserCredentials(): Promise<{
   device_token: string | null;
   session_token: string | null;
 }> {
-  const { body } = await customerJson<{
+  return customerJson<{
     device_token: string | null;
     session_token: string | null;
   }>("/api/customer/browser-session", {
     browserSession: true,
     shouldDispatchLifecycle: () => false,
   });
-  return body;
 }
 
 export async function clearCustomerBrowserCredentials(
@@ -7113,7 +7127,7 @@ export async function clearCustomerBrowserCredentials(
  * 本函数保留仅为兼容旧代码（useCustomerSession.ts:495），将在后续 PR 中删除。
  */
 export async function customerActivate(input: CustomerActivateInput) {
-  const { body } = await customerJson("/api/customer/activate", {
+  return customerJson("/api/customer/activate", {
     method: "POST",
     browserSession: input.devicePlatform === "browser",
     body: {
@@ -7125,7 +7139,6 @@ export async function customerActivate(input: CustomerActivateInput) {
     idempotencyKey: input.idempotencyKey,
     requestId: input.requestId,
   });
-  return body;
 }
 
 export type CustomerLoginResult = {
@@ -7150,14 +7163,17 @@ async function customerEstablishSession(
   credential: CustomerDeviceCredential,
   options: CustomerLoginOptions,
 ): Promise<CustomerLoginResult> {
-  const { response, body } = await customerJson<CustomerLoginResponse>(path, {
-    method: "POST",
-    browserSession: options.browserSession,
-    credential,
-    body: { session_token: options.sessionToken ?? null },
-    idempotencyKey: options.idempotencyKey,
-    requestId: options.requestId,
-  });
+  const { response, body } = await customerResponse<CustomerLoginResponse>(
+    path,
+    {
+      method: "POST",
+      browserSession: options.browserSession,
+      credential,
+      body: { session_token: options.sessionToken ?? null },
+      idempotencyKey: options.idempotencyKey,
+      requestId: options.requestId,
+    },
+  );
   const status = response.status === 200 ? 200 : 201;
   return { status, replayed: isReplayed(response), session: body };
 }
@@ -7193,12 +7209,11 @@ export async function customerHeartbeat(
   credential: CustomerSessionCredential,
   options?: { shouldDispatchLifecycle?: () => boolean },
 ) {
-  const { body } = await customerJson("/api/customer/sessions/heartbeat", {
+  return customerJson("/api/customer/sessions/heartbeat", {
     method: "POST",
     credential,
     shouldDispatchLifecycle: options?.shouldDispatchLifecycle,
   });
-  return body;
 }
 
 /** End the session (POST /api/customer/sessions/logout → 204). */
@@ -7206,7 +7221,7 @@ export async function customerLogout(
   credential: CustomerSessionCredential,
   options: { idempotencyKey: string; requestId?: string },
 ): Promise<void> {
-  await customerJson<undefined>("/api/customer/sessions/logout", {
+  await customerJson("/api/customer/sessions/logout", {
     method: "POST",
     credential,
     idempotencyKey: options.idempotencyKey,
@@ -7218,8 +7233,7 @@ export async function customerLogout(
 export async function customerListDevices(
   credential: CustomerDeviceCredential,
 ) {
-  const { body } = await customerJson("/api/customer/devices", { credential });
-  return body;
+  return customerJson("/api/customer/devices", { credential });
 }
 
 /** Unbind one of the caller's own devices
@@ -7229,15 +7243,13 @@ export async function customerUnbindDevice(
   deviceId: string,
   options: { idempotencyKey: string; requestId?: string },
 ): Promise<void> {
-  await customerJson<undefined>(
-    `/api/customer/devices/${encodeURIComponent(deviceId)}`,
-    {
-      method: "DELETE",
-      credential,
-      idempotencyKey: options.idempotencyKey,
-      requestId: options.requestId,
-    },
-  );
+  await customerJson("/api/customer/devices/:id", {
+    id: deviceId,
+    method: "DELETE",
+    credential,
+    idempotencyKey: options.idempotencyKey,
+    requestId: options.requestId,
+  });
 }
 
 // 配对 enroll（POST /api/customer/devices/enroll）的客户端封装已随激活码方案
@@ -7250,11 +7262,11 @@ export async function customerApproveDevicePairing(
   credential: CustomerDeviceCredential,
   pairingId: string,
 ): Promise<CustomerPairingApproveResponse> {
-  const { body } = await customerJson<CustomerPairingApproveResponse>(
-    `/api/customer/device-pairings/${encodeURIComponent(pairingId)}/approve`,
-    { method: "POST", credential },
-  );
-  return body;
+  return customerJson("/api/customer/device-pairings/:id/approve", {
+    id: pairingId,
+    method: "POST",
+    credential,
+  });
 }
 
 /** Remove an invalid pending/approved pairing request from the customer's
@@ -7263,10 +7275,11 @@ export async function customerDismissDevicePairing(
   credential: CustomerDeviceCredential,
   pairingId: string,
 ): Promise<void> {
-  await customerJson<undefined>(
-    `/api/customer/device-pairings/${encodeURIComponent(pairingId)}`,
-    { method: "DELETE", credential },
-  );
+  await customerJson("/api/customer/device-pairings/:id", {
+    id: pairingId,
+    method: "DELETE",
+    credential,
+  });
 }
 
 // CustomerActivationCodeReset / customerResetActivationCode 已删除（激活码方案废弃，2026-09-19）
@@ -7275,7 +7288,7 @@ export async function customerDismissDevicePairing(
 export async function customerGetWallet(
   credential: CustomerSessionCredential,
 ): Promise<WalletSnapshot> {
-  const { body } = await customerJson("/api/customer/wallet", { credential });
+  const body = await customerJson("/api/customer/wallet", { credential });
   return requireWalletPricing(body);
 }
 
@@ -7299,22 +7312,19 @@ export type CustomerPasswordState = Schema["PasswordState"];
 export async function customerPasswordState(
   credential: CustomerSessionCredential,
 ) {
-  return (await customerJson("/api/customer/account/password", { credential }))
-    .body;
+  return customerJson("/api/customer/account/password", { credential });
 }
 export async function customerSetInitialPassword(
   credential: CustomerSessionCredential,
   input: JsonBody<"/api/customer/account/password", "post">,
   idempotencyKey: string,
 ) {
-  return (
-    await customerJson("/api/customer/account/password", {
-      credential,
-      method: "POST",
-      body: input,
-      idempotencyKey,
-    })
-  ).body;
+  return customerJson("/api/customer/account/password", {
+    credential,
+    method: "POST",
+    body: input,
+    idempotencyKey,
+  });
 }
 
 /** M2 公告中心（T34）：列表。复用共享客户请求器——浏览器传输头、
@@ -7322,17 +7332,8 @@ export async function customerSetInitialPassword(
  * 模式必然 401 且失败静默。 */
 export async function customerListAnnouncements(
   credential: CustomerCredential,
-): Promise<
-  Array<{
-    id: string;
-    title: string;
-    body: string;
-    tone: string;
-    pinned: boolean;
-    read: boolean;
-  }>
-> {
-  const { body } = await customerJson<{
+) {
+  const body = await customerJson<{
     items: Array<{
       id: string;
       title: string;
@@ -7351,33 +7352,32 @@ export async function customerMarkAnnouncementRead(
   credential: CustomerCredential,
   announcementId: string,
 ): Promise<void> {
-  await customerJson<undefined>(
-    `/api/announcements/${encodeURIComponent(announcementId)}/read`,
-    { credential, method: "POST" },
-  );
+  await customerJson("/api/announcements/:id/read", {
+    id: announcementId,
+    credential,
+    method: "POST",
+  });
 }
 
 export async function customerGetProfile(
   credential: CustomerSessionCredential,
   options?: { shouldDispatchLifecycle?: () => boolean },
 ) {
-  const { body } = await customerJson("/api/customer/profile", {
+  return customerJson("/api/customer/profile", {
     credential,
     shouldDispatchLifecycle: options?.shouldDispatchLifecycle,
   });
-  return body;
 }
 
 export async function customerUpdateProfile(
   credential: CustomerSessionCredential,
   displayName: string,
 ) {
-  const { body } = await customerJson("/api/customer/profile", {
+  return customerJson("/api/customer/profile", {
     method: "PATCH",
     credential,
     body: { display_name: displayName },
   });
-  return body;
 }
 
 /** CW-062 客户自助子账号（/api/customer/sub-accounts）：后端返回 dict，
@@ -7411,7 +7411,7 @@ export type CustomerSubAccount = {
 export async function customerListSubAccounts(
   credential: CustomerSessionCredential,
 ): Promise<CustomerSubAccount[]> {
-  const { body } = await customerJson<{
+  const body = await customerJson<{
     sub_accounts: CustomerSubAccount[];
     total_count: number;
   }>("/api/customer/sub-accounts", { credential });
@@ -7423,11 +7423,11 @@ export async function customerCreateSubAccount(
   credential: CustomerSessionCredential,
   input: NonNullFields<Schema["CreateSubAccountRequest"]>,
 ): Promise<CustomerSubAccount> {
-  const { body } = await customerJson<CustomerSubAccount>(
-    "/api/customer/sub-accounts",
-    { method: "POST", credential, body: input },
-  );
-  return body;
+  return customerJson<CustomerSubAccount>("/api/customer/sub-accounts", {
+    method: "POST",
+    credential,
+    body: input,
+  });
 }
 
 /** 角色变更限母账号操作，SUB_ADMIN 可代母账号管理普通子账号。 */
@@ -7436,11 +7436,10 @@ export async function customerUpdateSubAccount(
   subAccountId: string,
   input: NonNullFields<Schema["UpdateSubAccountRequest"]>,
 ): Promise<CustomerSubAccount> {
-  const { body } = await customerJson<CustomerSubAccount>(
+  return customerJson<CustomerSubAccount>(
     `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}`,
     { method: "PATCH", credential, body: input },
   );
-  return body;
 }
 
 export async function customerSetSubAccountPassword(
@@ -7448,11 +7447,10 @@ export async function customerSetSubAccountPassword(
   subAccountId: string,
   password: string,
 ): Promise<{ id: string; has_password: boolean }> {
-  const { body } = await customerJson<{ id: string; has_password: boolean }>(
+  return customerJson<{ id: string; has_password: boolean }>(
     `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}/password`,
     { method: "POST", credential, body: { password } },
   );
-  return body;
 }
 
 /** Phase 3a：设置（数字）或清除（null）子账号的月度积分上限。 */
@@ -7461,7 +7459,7 @@ export async function customerSetSubAccountQuota(
   subAccountId: string,
   monthlyQuotaCredits: number | null,
 ): Promise<CustomerSubAccount> {
-  const { body } = await customerJson<CustomerSubAccount>(
+  return customerJson<CustomerSubAccount>(
     `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}/quota`,
     {
       method: "PUT",
@@ -7469,7 +7467,6 @@ export async function customerSetSubAccountQuota(
       body: { monthly_quota_credits: monthlyQuotaCredits },
     },
   );
-  return body;
 }
 
 /** Phase 3b：设置功能权限；保存全开值 = 清除限制（后端删行，仅存受限态）。 */
@@ -7478,26 +7475,23 @@ export async function customerSetSubAccountPermissions(
   subAccountId: string,
   permissions: CustomerSubAccountPermissions,
 ): Promise<CustomerSubAccount> {
-  const { body } = await customerJson<CustomerSubAccount>(
+  return customerJson<CustomerSubAccount>(
     `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}/permissions`,
     { method: "PUT", credential, body: permissions },
   );
-  return body;
 }
 
 export async function customerDeleteSubAccount(
   credential: CustomerSessionCredential,
   subAccountId: string,
 ): Promise<{ id: string; deleted: boolean; is_active: boolean }> {
-  const { body } = await customerJson<{
-    id: string;
-    deleted: boolean;
-    is_active: boolean;
-  }>(`/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}`, {
-    method: "DELETE",
-    credential,
-  });
-  return body;
+  return customerJson<{ id: string; deleted: boolean; is_active: boolean }>(
+    `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}`,
+    {
+      method: "DELETE",
+      credential,
+    },
+  );
 }
 
 /** The customer's wallet transaction ledger (GET /api/customer/wallet/transactions). */
@@ -7513,7 +7507,7 @@ export async function customerListWalletTransactions(
     filters?: Record<string, string>;
   } = {},
 ): Promise<CustomerWalletTransactionPage> {
-  const { body } = await customerJson<CustomerWalletTransactionPage>(
+  return customerJson<CustomerWalletTransactionPage>(
     `/api/customer/wallet/transactions?${new URLSearchParams({
       limit: String(limit),
       offset: String(offset),
@@ -7521,7 +7515,6 @@ export async function customerListWalletTransactions(
     })}`,
     { credential },
   );
-  return body;
 }
 
 /** B3：聚合模式下一行——按子账号汇总的消费与退回。 */
@@ -7574,7 +7567,7 @@ export async function customerListWalletLedger(
     filters?: Record<string, string>;
   } = {},
 ): Promise<CustomerWalletLedgerPage> {
-  const { body } = await customerJson<CustomerWalletLedgerPage>(
+  return customerJson<CustomerWalletLedgerPage>(
     `/api/customer/wallet/ledger?${new URLSearchParams({
       limit: String(limit),
       offset: String(offset),
@@ -7582,7 +7575,6 @@ export async function customerListWalletLedger(
     })}`,
     { credential },
   );
-  return body;
 }
 
 /**
@@ -7599,11 +7591,10 @@ export async function customerGetConsumptionByBusiness(
   credential: CustomerSessionCredential,
   days = 30,
 ): Promise<CustomerConsumptionByBusiness> {
-  const { body } = await customerJson<CustomerConsumptionByBusiness>(
+  return customerJson<CustomerConsumptionByBusiness>(
     `/api/customer/wallet/consumption-by-business?days=${days}`,
     { credential },
   );
-  return body;
 }
 
 export async function customerExportWalletTransactionsCSV(
@@ -7651,14 +7642,13 @@ export async function customerGetPriceVersion(
   service: string,
   version: number,
 ): Promise<CustomerPriceVersion> {
-  const { body } = await customerJson<CustomerPriceVersion>(
+  return customerJson<CustomerPriceVersion>(
     `/api/customer/billing/price-version?${new URLSearchParams({
       service,
       version: String(version),
     })}`,
     { credential },
   );
-  return body;
 }
 
 /** The customer's own recharge orders (GET /api/customer/recharge-orders). */
@@ -7666,11 +7656,10 @@ export async function customerListRechargeOrders(
   credential: CustomerSessionCredential,
   { limit = 20, offset = 0 }: QueryFields<"/api/customer/recharge-orders"> = {},
 ): Promise<RechargeOrderPage> {
-  const { body } = await customerJson<RechargeOrderPage>(
+  return customerJson<RechargeOrderPage>(
     getPath("/api/customer/recharge-orders", { limit, offset }),
     { credential },
   );
-  return body;
 }
 
 /** 客户可见的充值套餐档位（GET /api/customer/recharge-packages，仅启用行）。 */
@@ -7684,7 +7673,7 @@ export type CustomerRechargePackage = RequiredFields<
 export async function customerListRechargePackages(
   credential: CustomerSessionCredential,
 ): Promise<CustomerRechargePackage[]> {
-  const { body } = await customerJson<{ items?: CustomerRechargePackage[] }>(
+  const body = await customerJson<{ items?: CustomerRechargePackage[] }>(
     "/api/customer/recharge-packages",
     { credential },
   );
@@ -7708,14 +7697,13 @@ export async function customerCreateRechargeOrder(
   if (options.packageId !== undefined) {
     payload.package_id = options.packageId;
   }
-  const { body } = await customerJson("/api/customer/recharge-orders", {
+  return customerJson("/api/customer/recharge-orders", {
     method: "POST",
     credential,
     body: payload,
     idempotencyKey: options.idempotencyKey,
     requestId: options.requestId,
   });
-  return body;
 }
 
 export type CustomerPaymentCode = Schema["CustomerPaymentCodeResponse"];
@@ -7726,11 +7714,11 @@ export async function customerCreateRechargePaymentCode(
   credential: CustomerSessionCredential,
   orderNo: string,
 ): Promise<CustomerPaymentCode> {
-  const { body } = await customerJson<CustomerPaymentCode>(
-    `/api/customer/recharge-orders/${encodeURIComponent(orderNo)}/payment-code`,
-    { method: "POST", credential },
-  );
-  return body;
+  return customerJson("/api/customer/recharge-orders/:id/payment-code", {
+    id: orderNo,
+    method: "POST",
+    credential,
+  });
 }
 
 /** Poll a customer recharge order
@@ -7739,11 +7727,10 @@ export async function customerGetRechargeOrder(
   credential: CustomerSessionCredential,
   orderNo: string,
 ): Promise<RechargeOrder> {
-  const { body } = await customerJson<RechargeOrder>(
-    `/api/customer/recharge-orders/${encodeURIComponent(orderNo)}`,
-    { credential },
-  );
-  return body;
+  return customerJson("/api/customer/recharge-orders/:id", {
+    id: orderNo,
+    credential,
+  });
 }
 
 /** Close an unpaid recharge order. The server keeps the CLOSED row for
@@ -7752,10 +7739,11 @@ export async function customerCloseRechargeOrder(
   credential: CustomerSessionCredential,
   orderNo: string,
 ): Promise<void> {
-  await customerJson<undefined>(
-    `/api/customer/recharge-orders/${encodeURIComponent(orderNo)}`,
-    { method: "DELETE", credential },
-  );
+  await customerJson("/api/customer/recharge-orders/:id", {
+    id: orderNo,
+    method: "DELETE",
+    credential,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -8576,9 +8564,7 @@ export const getWorkspacePricing = workspace.get<CustomerPricing>(
 export async function customerGetPricing(
   credential: CustomerSessionCredential,
 ): Promise<CustomerPricing> {
-  return (
-    await customerJson<CustomerPricing>("/api/customer/pricing", { credential })
-  ).body;
+  return customerJson<CustomerPricing>("/api/customer/pricing", { credential });
 }
 export type CreatedCustomerApiKey = OptionalFields<
   Schema["CreatedApiKeyResponse"],
@@ -8589,74 +8575,70 @@ export type CustomerCenterSummary = Schema["CustomerCenterSummaryResponse"];
 export async function customerGetCenterSummary(
   credential: CustomerSessionCredential,
 ) {
-  return (
-    await customerJson("/api/customer/center-summary", {
-      credential,
-    })
-  ).body;
+  return customerJson("/api/customer/center-summary", {
+    credential,
+  });
 }
 export async function customerListApiKeys(
   credential: CustomerSessionCredential,
 ): Promise<
   Omit<Schema["ApiKeyListResponse"], "items"> & { items: CustomerApiKey[] }
 > {
-  return (await customerJson("/api/customer/api-keys", { credential })).body;
+  return customerJson("/api/customer/api-keys", { credential });
 }
 export async function customerInitializeDefaultApiKey(
   credential: CustomerSessionCredential,
   idempotencyKey: string,
 ): Promise<CreatedCustomerApiKey> {
-  return (
-    await customerJson<CreatedCustomerApiKey>(
-      "/api/customer/api-keys/default",
-      { credential, method: "POST", body: {}, idempotencyKey },
-    )
-  ).body;
+  return customerJson("/api/customer/api-keys/default", {
+    credential,
+    method: "POST",
+    body: {},
+    idempotencyKey,
+  });
 }
 export async function customerCreateApiKey(
   credential: CustomerSessionCredential,
   label: string,
   idempotencyKey: string,
 ): Promise<CreatedCustomerApiKey> {
-  return (
-    await customerJson<CreatedCustomerApiKey>("/api/customer/api-keys", {
-      credential,
-      method: "POST",
-      body: { label },
-      idempotencyKey,
-    })
-  ).body;
+  return customerJson("/api/customer/api-keys", {
+    credential,
+    method: "POST",
+    body: { label },
+    idempotencyKey,
+  });
 }
 export async function customerRotateApiKey(
   credential: CustomerSessionCredential,
   id: string,
   idempotencyKey: string,
 ): Promise<CreatedCustomerApiKey> {
-  return (
-    await customerJson<CreatedCustomerApiKey>(
-      `/api/customer/api-keys/${encodeURIComponent(id)}/rotate`,
-      { credential, method: "POST", body: {}, idempotencyKey },
-    )
-  ).body;
+  return customerJson("/api/customer/api-keys/:id/rotate", {
+    id,
+    credential,
+    method: "POST",
+    body: {},
+    idempotencyKey,
+  });
 }
 export async function customerRevokeApiKey(
   credential: CustomerSessionCredential,
   id: string,
 ): Promise<void> {
-  await customerJson<undefined>(
-    `/api/customer/api-keys/${encodeURIComponent(id)}`,
-    { credential, method: "DELETE" },
-  );
+  await customerJson("/api/customer/api-keys/:id", {
+    id,
+    credential,
+    method: "DELETE",
+  });
 }
 export async function customerRevokeAllApiKeys(
   credential: CustomerSessionCredential,
 ) {
-  return (
-    await customerJson("/api/customer/api-keys", {
-      credential,
-      method: "DELETE",
-    })
-  ).body;
+  return customerJson("/api/customer/api-keys", {
+    credential,
+    method: "DELETE",
+  });
 }
 
 // CW-062 B4 账号安全：自助改密 / 退出所有设备 / 最近登录记录。
@@ -8668,43 +8650,34 @@ export async function customerChangePassword(
 ) {
   // 服务端不为此接口保留重放信封（改密本身就是一次性的），idempotencyKey 只作为
   // 事件与审计的追踪号，和兄弟接口保持同一调用形状。
-  return (
-    await customerJson("/api/customer/account/password/change", {
-      credential,
-      method: "POST",
-      body: {
-        current_password: input.currentPassword,
-        new_password: input.newPassword,
-      },
-      idempotencyKey,
-    })
-  ).body;
+  return customerJson("/api/customer/account/password/change", {
+    credential,
+    method: "POST",
+    body: {
+      current_password: input.currentPassword,
+      new_password: input.newPassword,
+    },
+    idempotencyKey,
+  });
 }
 export async function customerRevokeAllSessions(
   credential: CustomerSessionCredential,
 ): Promise<Schema["SessionRevokeResponse"]> {
-  return (
-    await customerJson<Schema["SessionRevokeResponse"]>(
-      "/api/customer/sessions/revoke-all",
-      {
-        credential,
-        method: "POST",
-        body: {},
-      },
-    )
-  ).body;
+  return customerJson("/api/customer/sessions/revoke-all", {
+    credential,
+    method: "POST",
+    body: {},
+  });
 }
 export type CustomerSessionEvent = Schema["SessionEventItem"];
 export async function customerListLoginHistory(
   credential: CustomerSessionCredential,
   limit: number,
 ): Promise<Schema["SessionHistoryResponse"]> {
-  return (
-    await customerJson<Schema["SessionHistoryResponse"]>(
-      `/api/customer/sessions/history?limit=${encodeURIComponent(String(limit))}`,
-      { credential },
-    )
-  ).body;
+  return customerJson<Schema["SessionHistoryResponse"]>(
+    `/api/customer/sessions/history?limit=${encodeURIComponent(String(limit))}`,
+    { credential },
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -8725,63 +8698,53 @@ export type CustomerPasswordResetResult = Schema["ResetPasswordResponse"];
 export async function customerEmailState(
   credential: CustomerSessionCredential,
 ) {
-  return (
-    await customerJson("/api/customer/account/email", {
-      credential,
-    })
-  ).body;
+  return customerJson("/api/customer/account/email", {
+    credential,
+  });
 }
 
 export async function customerSendEmailBindCode(
   credential: CustomerSessionCredential,
   email: string,
 ) {
-  return (
-    await customerJson("/api/customer/account/email/send-code", {
-      credential,
-      method: "POST",
-      body: { email },
-    })
-  ).body;
+  return customerJson("/api/customer/account/email/send-code", {
+    credential,
+    method: "POST",
+    body: { email },
+  });
 }
 
 export async function customerVerifyEmailBindCode(
   credential: CustomerSessionCredential,
   input: JsonBody<"/api/customer/account/email/verify", "post">,
 ) {
-  return (
-    await customerJson("/api/customer/account/email/verify", {
-      credential,
-      method: "POST",
-      body: input,
-    })
-  ).body;
+  return customerJson("/api/customer/account/email/verify", {
+    credential,
+    method: "POST",
+    body: input,
+  });
 }
 
 /** 无会话：按用户名或邮箱定位账号发验证码；对未知账号同样回 202（防枚举）。 */
 export async function customerForgotPassword(account: string) {
-  return (
-    await customerJson("/api/customer/password/forgot", {
-      method: "POST",
-      body: { account },
-    })
-  ).body;
+  return customerJson("/api/customer/password/forgot", {
+    method: "POST",
+    body: { account },
+  });
 }
 
 /** 无会话：凭验证码设新密码；成功后服务端撤销该账号全部在线会话。 */
 export async function customerResetPassword(
   input: CamelFields<JsonBody<"/api/customer/password/reset", "post">>,
 ) {
-  return (
-    await customerJson("/api/customer/password/reset", {
-      method: "POST",
-      body: {
-        account: input.account,
-        code: input.code,
-        new_password: input.newPassword,
-      },
-    })
-  ).body;
+  return customerJson("/api/customer/password/reset", {
+    method: "POST",
+    body: {
+      account: input.account,
+      code: input.code,
+      new_password: input.newPassword,
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -8937,91 +8900,41 @@ export function quoteReplicaTotal(
   );
 }
 
-export interface ReplicaPipelineStatus {
-  id: string;
-  projectId: string | null;
-  platform: string;
-  videoId: string | null;
-  status: string;
-  stage: string;
-  createdAt: string;
-  awaitingSince: string | null;
-  stageDetail?: Record<string, unknown>;
-  promptVersionId?: string;
-  firstFrameAssetId?: string;
-  batchId?: string;
-  deliverableCount?: number;
-  quantity?: number;
-  canRegenerate?: boolean;
-  reviewState?: string;
-  quoteReady?: boolean;
-  /** 新总报价契约已在发起时确认，避免旧 AWAIT_CONFIRM UI 再次收费确认。 */
-  totalQuoteConfirmed?: boolean;
-  acceptedAttempt?: { key: string; characterVersionId: string };
-  maxCredits?: number;
-  estimatedCredits?: number;
-  durationSeconds?: number;
-  coverUrl?: string;
-  sourceFrameAssetId?: string;
-  fingerprint?: string;
-  promptText?: string;
-  scriptText?: string;
-  feeSummary?: {
-    settledCredits: number;
-    reservedCredits: number;
-    newCredits: number;
-  };
-  title?: string;
-  sourceTitle?: string;
-  updatedAt?: string;
-  failure?: ReplicaPipelineListItem["failure"];
-  progress?: ReplicaPipelineListItem["progress"];
-  firstFrame?: ReplicaPipelineListItem["firstFrame"];
-}
+// 复刻列表与详情来自同一份公开投影。旧服务可能缺少子任务、费用和进度信息。
+type ReplicaFields<T> = Omit<T, "firstFrame"> & {
+  firstFrame?: OptionalFields<
+    Schema["ReplicaFirstFrame"],
+    "substage" | "candidates" | "candidatesVersionId"
+  >;
+};
 
-export interface ReplicaPipelineListItem {
-  id: string;
-  projectId: string | null;
-  /** 受理时冻结的角色版本；失败后转手动时沿用。 */
-  characterVersionId?: string;
-  platform: string;
-  videoId: string | null;
-  title: string;
-  sourceTitle: string;
-  status: string;
-  stage: string;
-  createdAt: string;
-  updatedAt: string;
-  batchId?: string;
-  deliverableCount?: number;
-  quantity?: number;
-  canRegenerate?: boolean;
-  reviewState?: string;
-  durationSeconds?: number;
-  coverUrl?: string;
-  failure?: { code: string; message: string; retryable: boolean };
-  progress: { step: number; total: number; label: string };
-  firstFrame?: {
-    substage?: string;
-    generatedCount: number;
-    checkedCount: number;
-    passedCount: number;
-    candidatesVersionId?: string;
-    reviewState?: string;
-    candidates?: Array<{
-      assetId: string;
-      state: "unchecked" | "passed" | "rejected";
-      issueCodes: string[];
-      issues: string[];
-    }>;
-  };
-}
+export type ReplicaPipelineStatus = ReplicaFields<
+  OptionalFields<
+    Schema["ReplicaDetail"],
+    | "title"
+    | "sourceTitle"
+    | "durationSeconds"
+    | "characterVersionId"
+    | "batchId"
+    | "updatedAt"
+    | "progress"
+    | "stageDetail"
+    | "quoteReady"
+    | "totalQuoteConfirmed"
+    | "feeSummary"
+  >
+>;
 
-export interface ReplicaPipelineListPage {
+export type ReplicaPipelineListItem = ReplicaFields<
+  OptionalFields<
+    Schema["ReplicaSummary"],
+    "batchId" | "characterVersionId" | "durationSeconds"
+  >
+>;
+
+export type ReplicaPipelineListPage = Omit<Schema["ReplicaPage"], "items"> & {
   items: ReplicaPipelineListItem[];
-  nextCursor: string | null;
-  total: number;
-}
+};
 
 export function listReplicaPipelines(
   input: QueryOptions<"/api/viral/replica-pipelines"> = {},

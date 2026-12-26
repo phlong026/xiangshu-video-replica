@@ -11,7 +11,7 @@ export type CamelFields<T> = {
   [K in keyof T as CamelKey<K & string>]: T[K];
 };
 
-type Method = "get" | "post" | "patch" | "delete";
+type Method = "get" | "post" | "put" | "patch" | "delete";
 // 工厂只接受无参数或单参数路径，保留既有 :id 写法并关联到对应操作。
 type Routes<M extends Method> = {
   [P in keyof paths as paths[P][M] extends undefined

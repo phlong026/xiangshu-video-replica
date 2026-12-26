@@ -54,13 +54,10 @@ type AdminForm<T> = CamelFields<AdminFields<T>> & {
 };
 
 export async function getCustomerPricing(): Promise<CustomerPricing> {
-  const response = await requestControl(
+  return adminJson(
     "/api/control/settings/customer-pricing",
-    {},
+    "读取积分价格失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取积分价格失败");
-  return (await response.json()) as CustomerPricing;
 }
 
 export function updateCustomerPricing(
@@ -82,7 +79,7 @@ export function updateCustomerPricing(
 /** 充值套餐的写入草稿（管理端新建/更新共用；客户侧类型同名复用）。 */
 // 折扣率为四位小数字符串，null 表示无折扣档位。
 export type RechargePackageDraft = RequiredFields<
-  Omit<Schema["RechargePackageWrite"], "confirm" | "reason" | "discount_rate">,
+  Omit<AdminFields<Schema["RechargePackageWrite"]>, "discount_rate">,
   "discount_interfaces"
 > & { discount_rate: string | null };
 
@@ -141,13 +138,10 @@ import type {
 
 export type CustomerPaymentSettings = Pick<ControlSettings, "billing" | "zpay">;
 export async function getCustomerPaymentSettings(): Promise<CustomerPaymentSettings> {
-  const response = await requestControl(
+  return adminJson(
     "/api/control/settings/customer-payments",
-    {},
+    "读取支付配置失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取支付配置失败");
-  return response.json();
 }
 export type WechatSelfCheckResult = {
   ok: boolean;
@@ -229,13 +223,10 @@ export function reconcileAccountRecharge(
 export async function getAccountCreditSummary(
   userId: string,
 ): Promise<AccountCreditSummary> {
-  const response = await requestControl(
+  return adminJson(
     `/api/control/customers/${encodeURIComponent(userId)}/account-summary`,
-    {},
+    "读取账号查账失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取账号查账失败");
-  return response.json();
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -358,6 +349,20 @@ const requestControl = createControlRequest({
   timeoutError: (message) => new AdminActivationError(message),
 });
 
+// 部分旧接口省略 method，只有 adminRead 显式指定 GET。
+async function adminJson<T>(
+  path: string,
+  fallback: string,
+  init: RequestInit = {},
+  timeoutMs?: number,
+): Promise<T> {
+  const response = await requestControl(path, init, timeoutMs);
+  if (!response.ok) {
+    throw await parseActivationError(response, fallback);
+  }
+  return response.json() as Promise<T>;
+}
+
 export async function adminWrite<T>(
   path: string,
   fields: Record<string, unknown>,
@@ -368,8 +373,9 @@ export async function adminWrite<T>(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
   const csrf = requireCsrfToken();
-  const response = await requestControl(
+  return adminJson(
     path,
+    fallback,
     {
       method,
       headers: {
@@ -380,18 +386,10 @@ export async function adminWrite<T>(
     },
     timeoutMs,
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, fallback);
-  }
-  return (await response.json()) as T;
 }
 
 export async function adminRead<T>(path: string, fallback: string): Promise<T> {
-  const response = await requestControl(path, { method: "GET" });
-  if (!response.ok) {
-    throw await parseActivationError(response, fallback);
-  }
-  return response.json() as Promise<T>;
+  return adminJson(path, fallback, { method: "GET" });
 }
 
 // 只有单个路径参数且请求体只有确认与原因的动作可以复用这个入口。
@@ -487,14 +485,14 @@ export async function loginAdminWithPassword(
   username: string,
   password: string,
 ): Promise<AdminExchangeResult> {
-  const response = await requestControl("/api/control/admin/session/password", {
-    method: "POST",
-    body: JSON.stringify({ username, password }),
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "后台登录失败");
-  }
-  const payload = (await response.json()) as AdminExchangeResult;
+  const payload = await adminJson<AdminExchangeResult>(
+    "/api/control/admin/session/password",
+    "后台登录失败",
+    {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    },
+  );
   setAdminCsrfToken(payload.csrf_token);
   return payload;
 }
@@ -502,27 +500,24 @@ export async function loginAdminWithPassword(
 export async function exchangeAdminSession(
   credential: string,
 ): Promise<AdminExchangeResult> {
-  const response = await requestControl("/api/control/admin/session/exchange", {
-    method: "POST",
-    body: JSON.stringify({ credential }),
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "管理登录失败");
-  }
-  const payload = (await response.json()) as AdminExchangeResult;
+  const payload = await adminJson<AdminExchangeResult>(
+    "/api/control/admin/session/exchange",
+    "管理登录失败",
+    {
+      method: "POST",
+      body: JSON.stringify({ credential }),
+    },
+  );
   // Memory only — never persisted (No-Go red line).
   setAdminCsrfToken(payload.csrf_token);
   return payload;
 }
 
 export async function fetchAdminSession(): Promise<AdminSessionInfo> {
-  const response = await requestControl("/api/control/admin/session", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取管理会话失败");
-  }
-  const payload = (await response.json()) as AdminSessionInfo;
+  const payload = await adminRead<AdminSessionInfo>(
+    "/api/control/admin/session",
+    "读取管理会话失败",
+  );
   if (payload.csrf_token) {
     setAdminCsrfToken(payload.csrf_token);
   } else {
@@ -1142,8 +1137,9 @@ export async function updateCustomerUnitPrice(
   idempotencyKey: string = newIdempotencyKey(),
 ): Promise<CustomerUnitPrice> {
   const csrf = requireCsrfToken();
-  const response = await requestControl(
+  return adminJson(
     `/api/control/customers/${encodeURIComponent(userId)}/unit-price`,
+    "保存客户单价失败",
     {
       method: "PUT",
       headers: {
@@ -1157,10 +1153,6 @@ export async function updateCustomerUnitPrice(
       }),
     },
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "保存客户单价失败");
-  }
-  return response.json() as Promise<CustomerUnitPrice>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2658,13 +2650,10 @@ export async function listGlobalExternalCalls(
   for (const [key, value] of Object.entries(filters)) {
     if (value !== undefined && value !== "") query.set(key, String(value));
   }
-  const response = await requestControl(
+  return adminJson(
     `/api/control/external-calls?${query}`,
-    {},
+    "读取接口调用日志失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取接口调用日志失败");
-  return response.json();
 }
 
 /**
@@ -3295,17 +3284,11 @@ export async function listCollectedViralVideos(
   if (options.sort && options.sort !== "created")
     query.set("sort", options.sort);
   if (options.query) query.set("query", options.query);
-  const response = await requestControl(
-    `/api/control/viral/videos?${query}`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取采集视频失败");
-  const result = (await response.json()) as {
+  const result = await adminJson<{
     items: CollectedViralVideo[];
     total: number;
     categories: string[];
-  };
+  }>(`/api/control/viral/videos?${query}`, "读取采集视频失败");
   return { ...result, items: result.items.map(withManagedCover) };
 }
 
@@ -3408,13 +3391,10 @@ export function refreshCollectedVideoStatistics(
 export async function previewCollectedViralVideo(
   video: CollectedViralVideo,
 ): Promise<{ url: string }> {
-  const response = await requestControl(
+  return adminJson(
     `/api/control/viral/videos/${encodeURIComponent(video.platform)}/${encodeURIComponent(video.video_id)}/preview`,
-    {},
+    "读取视频预览失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取视频预览失败");
-  return response.json();
 }
 
 export type AdminViralLinkImportResult = {
@@ -3450,8 +3430,9 @@ export type AdminViralLinkResolveResult = {
 export async function adminResolveViralLink(
   url: string,
 ): Promise<AdminViralLinkResolveResult> {
-  const response = await requestControl(
+  return adminJson(
     "/api/control/viral/link-resolve",
+    "链接解析失败",
     {
       method: "POST",
       // 控制面 POST 强制 CSRF（autoCsrfForWrites=false），缺头即 403
@@ -3462,8 +3443,6 @@ export async function adminResolveViralLink(
     // 解析通道外呼（视频号为三步链）+ 短链 302 还原，同采集量级。
     240_000,
   );
-  if (!response.ok) throw await parseActivationError(response, "链接解析失败");
-  return response.json();
 }
 
 /** 确认弹窗回传的覆盖字段：留空的字段不传（沿用解析结果）。 */
@@ -3507,8 +3486,9 @@ export async function adminUploadViralVideo(
 }> {
   data.set("confirm", "true");
   data.set("reason", "上传爆款视频");
-  const response = await requestControl(
+  return adminJson(
     "/api/control/viral/uploads",
+    "视频上传失败",
     {
       method: "POST",
       headers: {
@@ -3519,8 +3499,6 @@ export async function adminUploadViralVideo(
     },
     900_000,
   );
-  if (!response.ok) throw await parseActivationError(response, "视频上传失败");
-  return response.json();
 }
 
 // ---------------------------------------------------------------------------
@@ -3586,11 +3564,7 @@ export type DashboardSummary = {
 };
 
 export async function getDashboardSummary(): Promise<DashboardSummary> {
-  const response = await requestControl("/api/control/dashboard/summary", {});
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取仪表盘失败");
-  }
-  return (await response.json()) as DashboardSummary;
+  return adminJson("/api/control/dashboard/summary", "读取仪表盘失败");
 }
 
 // ---------------------------------------------------------------------------
@@ -3723,6 +3697,24 @@ function exportFilename(response: Response, fallback: string): string {
   return match?.[1]?.trim() || fallback;
 }
 
+async function downloadReport(
+  response: Response,
+  fallback: string,
+): Promise<BillingReportExport> {
+  if (!response.ok) {
+    throw await parseActivationError(response, "导出计费报表失败");
+  }
+  const blob = await response.blob();
+  const filename = exportFilename(response, fallback);
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { filename, bytes: blob.size };
+}
+
 /**
  * 导出计费统计报表（`POST /api/control/reports/export`，CSV + gzip）。
  *
@@ -3755,18 +3747,7 @@ export async function exportBillingReportCsv(
     },
     REPORT_EXPORT_TIMEOUT_MS,
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "导出计费报表失败");
-  }
-  const blob = await response.blob();
-  const filename = exportFilename(response, "计费报表.csv.gz");
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return { filename, bytes: blob.size };
+  return downloadReport(response, "计费报表.csv.gz");
 }
 
 export interface RecentExport {
@@ -3803,18 +3784,7 @@ export async function exportSummaryReportCsv(
     },
     REPORT_EXPORT_TIMEOUT_MS,
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "导出计费报表失败");
-  }
-  const blob = await response.blob();
-  const filename = exportFilename(response, "汇总报表.csv");
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return { filename, bytes: blob.size };
+  return downloadReport(response, "汇总报表.csv");
 }
 
 export type ViralOperationEstimateRequest = OptionalFields<
@@ -3839,17 +3809,12 @@ export function estimateViralOperation(payload: ViralOperationEstimateRequest) {
 async function readViralOperationEstimate(
   payload: ViralOperationEstimateRequest,
 ): Promise<ViralOperationEstimate> {
-  const response = await requestControl(
-    "/api/control/viral/operations/estimate",
-    {
-      method: "POST",
-      // 同 link-resolve：控制面 POST 缺 CSRF 头即 403 ADMIN_CSRF_REQUIRED.
-      headers: { [CSRF_HEADER]: requireCsrfToken() },
-      body: JSON.stringify(payload),
-    },
-  );
-  if (!response.ok) throw await parseActivationError(response, "费用预估失败");
-  return response.json();
+  return adminJson("/api/control/viral/operations/estimate", "费用预估失败", {
+    method: "POST",
+    // 同 link-resolve：控制面 POST 缺 CSRF 头即 403 ADMIN_CSRF_REQUIRED.
+    headers: { [CSRF_HEADER]: requireCsrfToken() },
+    body: JSON.stringify(payload),
+  });
 }
 
 // --- 账号诊断监控（只读）------------------------------------------------------

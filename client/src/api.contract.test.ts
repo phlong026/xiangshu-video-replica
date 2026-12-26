@@ -4,10 +4,14 @@ import {
   clearAdminCsrfToken,
   createScriptVersion,
   createViralImportTask,
+  customerCreateRechargeOrder,
   customerCreateSubAccount,
   customerForgotPassword,
   customerGetProfile,
+  customerGetRechargeOrder,
+  customerListRechargePackages,
   customerListSubAccounts,
+  customerListWalletLedger,
   customerResetPassword,
   customerSendEmailBindCode,
   customerSetSubAccountQuota,
@@ -21,6 +25,8 @@ import {
   listReplicaPipelines,
   markStudioMessagesRead,
   quoteReplicaTotal,
+  type ReplicaPipelineListPage,
+  type ReplicaPipelineStatus,
   setAdminCsrfToken,
   setCustomerSessionToken,
   updateMaterial,
@@ -34,6 +40,7 @@ import {
   type CustomerListOptions,
   createActivationCodeBatch,
   downloadActivationCodeExport,
+  getFailureRateAlerts,
   listActivationCodes,
   listAdminAccountDiagnosisReports,
   listAdminRechargeOrders,
@@ -52,6 +59,7 @@ import {
   suspendActivationCode,
   suspendCustomer,
   unbindDevice,
+  updateCustomerUnitPrice,
 } from "./api.admin";
 import type { JsonBody, JsonResult, Route } from "./apiQuery";
 import type { components, paths } from "./generated/api";
@@ -236,6 +244,20 @@ it("子账号的无限额与全权限保留 null，旧版汇总零值不转换",
 });
 
 it("筛选和管理写入保持原有可选字段和金额类型", () => {
+  expectTypeOf<
+    components["schemas"]["ReplicaDetail"]
+  >().toExtend<ReplicaPipelineStatus>();
+  expectTypeOf<
+    components["schemas"]["ReplicaPage"]
+  >().toExtend<ReplicaPipelineListPage>();
+  expectTypeOf<
+    Parameters<typeof customerSetSubAccountQuota>[2]
+  >().toEqualTypeOf<
+    JsonBody<
+      "/api/customer/sub-accounts/:id/quota",
+      "put"
+    >["monthly_quota_credits"]
+  >();
   expectTypeOf<Parameters<typeof listGenerationBatches>[0]>().toEqualTypeOf<
     | {
         projectId?: string;
@@ -551,21 +573,70 @@ it("按方法核对响应与请求体，排除不匹配的方法和多参数路�
   expectTypeOf<"/api/task-references/:id/:id">().not.toExtend<Route<"get">>();
 });
 
+it("客户账务保留旧套餐缺省与订单编号，管理写入独立携带确认和清空值", async () => {
+  const credential = { kind: "session" as const, token: mockWorkspaceSession };
+  fetchMock.mockResolvedValueOnce(Response.json({}));
+  expect(await customerListRechargePackages(credential)).toEqual([]);
+  await customerListWalletLedger(credential, {
+    limit: 0,
+    filters: { service: id },
+  });
+  await customerCreateRechargeOrder(credential, 100, {
+    idempotencyKey: key,
+    packageId: id,
+  });
+  await customerGetRechargeOrder(credential, id);
+  await getFailureRateAlerts();
+  await updateCustomerUnitPrice(id, null, reason, key);
+  const calls = requests();
+  expect(calls.map(({ url, method, body }) => [url, method, body])).toEqual([
+    ["/api/customer/recharge-packages", "GET", undefined],
+    [
+      "/api/customer/wallet/ledger?limit=0&offset=0&service=a%2Fb+%3F%23%25",
+      "GET",
+      undefined,
+    ],
+    [
+      "/api/customer/recharge-orders",
+      "POST",
+      JSON.stringify({ amount_fen: 100, package_id: id }),
+    ],
+    [`/api/customer/recharge-orders/${encoded}`, "GET", undefined],
+    ["/api/control/alerts/failure-rate", "GET", undefined],
+    [
+      `/api/control/customers/${encoded}/unit-price`,
+      "PUT",
+      '{"confirm":true,"reason":"核对","unit_price_fen":null}',
+    ],
+  ]);
+  for (const call of calls.slice(0, 4)) {
+    expect(call.headers.authorization).toBe(`Bearer ${mockWorkspaceSession}`);
+    expect(call.headers["x-admin-csrf"]).toBeUndefined();
+  }
+  expect(calls[2].headers["idempotency-key"]).toBe(key);
+  expect(calls[4]).toMatchObject({ credentials: "include", headers: {} });
+  expect(calls[5].headers).toEqual({
+    "content-type": "application/json",
+    "idempotency-key": key,
+    "x-admin-csrf": csrf,
+  });
+});
+
 it("固定负载下每轮请求次数相同", async () => {
   const credential = { kind: "session" as const, token: mockWorkspaceSession };
   await measureContracts(
     async () => {
       const before = fetchMock.mock.calls.length;
       for (let i = 0; i < 10; i++) {
-        await getStudioStats();
+        await getFailureRateAlerts();
         await createScriptVersion(id, script);
-        await updateMaterial(id, { hidden: false });
+        await updateCustomerUnitPrice(id, null, reason, key);
         await suspendActivationCode(id, reason, key);
         await listActivationCodes({ search: "a b", include_archived: true });
         await listSupportTickets({ userId: id, offset: 0 });
         await customerGetProfile(credential);
         await customerUpdateProfile(credential, "昵称");
-        await customerForgotPassword("user");
+        await customerGetRechargeOrder(credential, id);
         await customerSendEmailBindCode(credential, "mock@example.test");
       }
       expect(fetchMock.mock.calls.length - before).toBe(100);
