@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -364,6 +365,80 @@ def test_auditor_cannot_read_media_or_error_text_but_sees_cost(
     assert _audit_count(seeded, "t-direct") == 0
 
 
+def test_image_record_reads_version_and_execution_with_separate_fallbacks(
+    api: TestClient, seeded: str
+) -> None:
+    _insert_first_frame_task(seeded, "frame", version_id="image-version")
+    _insert_character_sheet_task(seeded, "sheet", asset_id="sheet")
+    with psycopg.connect(seeded) as conn:
+        conn.execute(
+            "UPDATE first_frame_tasks SET request_json=%s, result_json=%s WHERE id='frame'",
+            ('{"model":"request"}', '{"execution":{"provider":"executor","model":"executed"}}'),
+        )
+        conn.execute(
+            "UPDATE character_sheet_tasks SET result_json=%s WHERE id='sheet'",
+            ('{"generation_source":"uploaded","contact_sheet_asset_id":"sheet"}',),
+        )
+    path = "/api/control/generation-records"
+    items = {row["record_id"]: row for row in api.get(path).json()["items"]}
+    assert (items["frame"]["provider"], items["frame"]["model"]) == ("executor", "executed")
+    assert items["sheet"]["provider"] == "uploaded"
+    assert items["sheet"]["provider_cost_status"] == "NOT_APPLICABLE"
+    assert all(row["has_preview"] for row in items.values())
+    with psycopg.connect(seeded) as conn:
+        conn.execute("UPDATE first_frame_tasks SET result_json='[]' WHERE id='frame'")
+    item = api.get(path, params={"task_ref": "frame"}).json()["items"][0]
+    assert item["record_data_status"] == "CORRUPTED"
+    assert item["model"] == "request"
+    assert item["has_preview"]
+
+
+def test_mixed_image_ledger_preserves_customer_service_and_unknown_cost(
+    api_auditor: TestClient, seeded: str
+) -> None:
+    _insert_first_frame_task(seeded, "shared", version_id="image-version")
+    _insert_character_sheet_task(seeded, "shared", asset_id="sheet")
+    with psycopg.connect(seeded) as conn:
+        conn.execute(
+            "INSERT INTO billing_operations (id,user_id,service,module,source_id,"
+            "pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,"
+            "state,completed_at) "
+            "SELECT id,owner,service,service,'shared','{}','call',1,credits,credits,"
+            "'SUCCEEDED',now() FROM (VALUES ('f','u-1','first_frame',2),"
+            "('s','u-1','character',3),('a','u-1','analysis',4),"
+            "('other','admin_u','character',19)) AS op(id,owner,service,credits)"
+        )
+        conn.execute(
+            "INSERT INTO billing_attempts (id,operation_id,attempt_key,service,provider,"
+            "unit,cost_fen,state) SELECT id,id,'first',service,'demo','call',"
+            "CASE WHEN id='s' THEN NULL ELSE 30 END,"
+            "CASE WHEN id='s' THEN 'UNKNOWN' ELSE 'ACTUAL' END FROM billing_operations "
+            "WHERE source_id='shared'"
+        )
+    path = "/api/control/generation-records"
+    filters = {"task_ref": "shared", "user_id": "u-1", "status_group": "succeeded"}
+    page = api_auditor.get(path, params=filters).json()
+    assert page["total"] == 2
+    assert {row["record_type"] for row in page["items"]} == {
+        "FIRST_FRAME_IMAGE",
+        "CHARACTER_SHEET_IMAGE",
+    }
+    for row in page["items"]:
+        assert row["charged_credits"] == 5
+        assert row["provider_cost"] is None
+        assert not row["has_preview"]
+    assert api_auditor.get(path + "/summary", params=filters).json()["total"] == 2
+    response = api_auditor.get(path + ".csv", params=filters)
+    assert response.status_code == 200
+    assert response.headers["X-Export-Total"] == "2"
+    with psycopg.connect(seeded) as conn:
+        audit = conn.execute(
+            "SELECT metadata_json FROM audit_logs WHERE action='control.export'"
+        ).fetchone()
+        assert audit is not None
+        assert json.loads(audit[0])["filters"] == filters
+
+
 def test_generation_records_csv_export_is_audited_and_hides_upstream_names(
     api_auditor, seeded
 ) -> None:
@@ -480,8 +555,6 @@ def test_generation_records_list_exposes_has_preview(
     ],
 )
 def test_terminal_response_persistence_to_business_and_technical_display(api, seeded, kind, status):
-    import json
-
     from app.external_calls import external_call_context, record_external_call
 
     task_id = "matrix-task"

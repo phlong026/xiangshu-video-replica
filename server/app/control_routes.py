@@ -1127,18 +1127,16 @@ def list_generation_records(
     records: list[ControlGenerationRecord] = []
     if diagnostics:
         status = "FAILED,ARCHIVE_FAILED,SUBMISSION_UNCERTAIN,UNKNOWN"
-    status = _merge_status(status, status_group)
-    ref_filter = _task_ref_filter(conn, task_ref)
     where, params = _record_filters(
         postgres=conn.is_postgres,
         username=username,
         user_id=user_id,
-        status=status,
+        status=_merge_status(status, status_group),
         record_type=record_type,
         failure_phase=failure_phase,
         created_from=created_from,
         created_to=created_to,
-        task_ref=ref_filter,
+        task_ref=_task_ref_filter(conn, task_ref),
         project_name=project_name,
     )
     if record_type in {"SOURCE_FRAME_PROCESS", "SOURCE_FRAME_AI_SCORE"}:
@@ -1199,77 +1197,23 @@ def list_generation_records(
             )
         )
 
-    first_frame_rows = details["first"]
-    first_billing = _image_billing(conn, first_frame_rows)
-    for row in first_frame_rows:
-        request, request_status = _json_object(
-            row["request_json"],
-            record_id=str(row["id"]),
-            field_name="request_json",
-        )
-        result, result_status = _json_object(
-            row["payload_json"],
-            record_id=str(row["id"]),
-            field_name="payload_json",
-        )
-        task_result, task_result_status = _json_object(
-            row["result_json"],
-            record_id=str(row["id"]),
-            field_name="result_json",
-        )
-        execution = _execution_metadata(task_result)
-        records.append(
-            _image_generation_record(
-                billing=first_billing.get((row["id"], row["created_by_user_id"]), (0, None)),
-                row=row,
-                record_type="FIRST_FRAME_IMAGE",
-                operation="GENERATE",
-                provider=_optional_text(result.get("provider") or execution.get("provider")),
-                model=_optional_text(
-                    result.get("model") or execution.get("model") or request.get("model")
-                ),
-                result_reference=_optional_text(row["result_version_id"]),
-                has_preview=_has_candidate_asset(result),
-                record_data_status=_combined_record_data_status(
-                    request_status,
-                    result_status,
-                    task_result_status,
-                ),
+    # 首帧和人物表按同一组服务及任务、客户联合键结算；拆解独立核算。
+    image_billing = _image_billing(conn, details["first"] + details["sheet"])
+    for source in ("first", "sheet"):
+        for row in details[source]:
+            records.append(
+                _image_generation_record(
+                    row,
+                    billing=image_billing.get((row["id"], row["created_by_user_id"]), (0, None)),
+                    first_frame=source == "first",
+                )
             )
-        )
-
-    sheet_rows = details["sheet"]
-    sheet_billing = _image_billing(conn, sheet_rows)
-    for row in sheet_rows:
-        result, result_status = _json_object(
-            row["result_json"],
-            record_id=str(row["id"]),
-            field_name="result_json",
-        )
-        execution = _execution_metadata(result)
-        generation_source = _optional_text(result.get("generation_source"))
-        provider = _optional_text(result.get("provider") or execution.get("provider"))
-        if provider is None and generation_source not in {None, "image_provider"}:
-            provider = generation_source
-        records.append(
-            _image_generation_record(
-                billing=sheet_billing.get((row["id"], row["created_by_user_id"]), (0, None)),
-                row=row,
-                record_type="CHARACTER_SHEET_IMAGE",
-                operation=str(row["operation"]),
-                provider=provider,
-                model=_optional_text(result.get("model") or execution.get("model")),
-                result_reference=_optional_text(row["result_version_id"]),
-                has_preview=bool(result.get("contact_sheet_asset_id")),
-                record_data_status=result_status,
-            )
-        )
 
     for row in details["view"]:
         cost = None if row["cost_amount"] is None else float(row["cost_amount"])
         records.append(
             ControlGenerationRecord(
-                **_record_identity(row),
+                **_task_fields(row),
                 record_type="CHARACTER_VIEW_IMAGE",
                 operation=str(row["view_type"]),
                 project_id=None,
@@ -1282,9 +1226,6 @@ def list_generation_records(
                 charged_credits=0,
                 result_reference=_optional_text(row["provider_task_id"]),
                 provider_reference=_optional_text(row["provider_task_id"]),
-                error_code=_optional_text(row["error_code"]),
-                error_message=_optional_text(row["error_message_redacted"]),
-                completed_at=_optional_text(row["completed_at"]),
             )
         )
 
@@ -1321,7 +1262,7 @@ def list_generation_records(
         semantic_unknown = payload_status == "CORRUPTED"
         records.append(
             ControlGenerationRecord(
-                **_record_identity(row),
+                **_task_fields(row),
                 record_type=(
                     "SOURCE_FRAME_AI_SCORE" if semantic_requested else "SOURCE_FRAME_PROCESS"
                 ),
@@ -1347,9 +1288,6 @@ def list_generation_records(
                 result_reference=_optional_text(row["result_version_id"]),
                 has_preview=_has_candidate_asset(payload),
                 provider_reference=None,
-                error_code=_optional_text(row["error_code"]),
-                error_message=_optional_text(row["error_message_redacted"]),
-                completed_at=_optional_text(row["completed_at"]),
             )
         )
 
@@ -1436,7 +1374,7 @@ def list_generation_records(
         )
         records.append(
             ControlGenerationRecord(
-                **_record_identity(row),
+                **_task_fields(row),
                 record_type="ANALYSIS",
                 operation="ANALYZE_VIDEO",
                 project_id=str(row["project_id"]),
@@ -1450,9 +1388,6 @@ def list_generation_records(
                 charged_credits=charged_credits,
                 result_reference=_optional_text(row["result_version_id"]),
                 provider_reference=_optional_text(executed.get("response_id")),
-                error_code=_optional_text(row["error_code"]),
-                error_message=_optional_text(row["error_message_redacted"]),
-                completed_at=_optional_text(row["completed_at"]),
                 failure_phase=_optional_text(row["failure_phase"]),
                 # 该列在成功/进行中行上是默认 0——直接透出会把「不适用」说成
                 # 「不可重试」。只有失败行才谈「能不能重试」。
@@ -2066,7 +2001,6 @@ def summarize_generation_records(
     ``task_ref`` 与列表同一口径（方案 P0-12）：给了编号就必须落到同一条记录，
     否则列表能搜到、聚合却还算全量，两边数字又对不上。
     """
-    ref_filter = _task_ref_filter(conn, task_ref)
     status = _merge_status(status, status_group)
     where, params = _record_filters(
         postgres=conn.is_postgres,
@@ -2077,7 +2011,7 @@ def summarize_generation_records(
         failure_phase=failure_phase,
         created_from=created_from,
         created_to=created_to,
-        task_ref=ref_filter,
+        task_ref=_task_ref_filter(conn, task_ref),
         project_name=project_name,
     )
     # 汇总按审计留痕分组，列表展示另有 payload 兜底。
@@ -2751,6 +2685,19 @@ def export_recharge_orders_csv(
     )
 
 
+class _GenerationFilters(TypedDict):
+    username: str | None
+    user_id: str | None
+    status: str | None
+    status_group: Literal["queued", "running", "succeeded", "failed", "attention"] | None
+    record_type: GenerationRecordType | None
+    failure_phase: str | None
+    created_from: str | None
+    created_to: str | None
+    task_ref: str | None
+    project_name: str | None
+
+
 @router.get("/generation-records.csv")
 def export_generation_records_csv(
     conn: Database,
@@ -2774,46 +2721,26 @@ def export_generation_records_csv(
     不导出上游服务名与第三方任务号——对外材料里不出现数据源信息；成本只给金额与
     状态，状态不是「已核实」时不以 0 代替。
     """
+    filters: _GenerationFilters = {
+        "username": username,
+        "user_id": user_id,
+        "status": status,
+        "status_group": status_group,
+        "record_type": record_type,
+        "failure_phase": failure_phase,
+        "created_from": created_from,
+        "created_to": created_to,
+        "task_ref": task_ref,
+        "project_name": project_name,
+    }
     _guard_ledger_export(
         conn,
         actor,
         kind="generation_records",
-        filters={
-            key: str(value)
-            for key, value in [
-                ("username", username),
-                ("user_id", user_id),
-                ("status", status),
-                ("status_group", status_group),
-                ("record_type", record_type),
-                ("failure_phase", failure_phase),
-                ("created_from", created_from),
-                ("created_to", created_to),
-                ("task_ref", task_ref),
-                ("project_name", project_name),
-            ]
-            if value
-        },
+        filters={key: str(value) for key, value in filters.items() if value},
         row_limit=limit,
     )
-    page = list_generation_records(
-        conn=conn,
-        _actor=actor,
-        username=username,
-        user_id=user_id,
-        status=status,
-        status_group=status_group,
-        record_type=record_type,
-        failure_phase=failure_phase,
-        diagnostics=False,
-        failure_category=None,
-        created_from=created_from,
-        created_to=created_to,
-        task_ref=task_ref,
-        project_name=project_name,
-        limit=limit,
-        offset=0,
-    )
+    page = list_generation_records(conn, actor, limit=limit, offset=0, **filters)
     # 列名 → 记录字段。成本列对外叫 cost / cost_status：导出件里不带 provider 字样。
     columns = (
         ("record_id", "record_id"),
@@ -3240,14 +3167,8 @@ _STATUS_GROUPS: dict[str, str] = {
 
 def _merge_status(status: str | None, status_group: str | None) -> str | None:
     """status_group 展开成底层状态后与显式 status 合并（去重、保序）。"""
-    merged: list[str] = []
-    for source in (status, _STATUS_GROUPS.get(status_group or "", None)):
-        if not source:
-            continue
-        for value in _status_values(source):
-            if value not in merged:
-                merged.append(value)
-    return ",".join(merged) if merged else None
+    values = _status_values(status) + _status_values(_STATUS_GROUPS.get(status_group or ""))
+    return ",".join(dict.fromkeys(values)) or None
 
 
 def _status_values(status: str | None) -> list[str]:
@@ -3584,55 +3505,46 @@ def _record_filters(
     params: dict[str, tuple[object, ...]] = {}
     statuses = _status_values(status)
     # 即使项目条件排除了全部来源，日期无效时也必须返回 422。
-    date_clauses: list[str] = []
-    date_values: list[str] = []
+    common_clauses: list[str] = []
+    common_values: list[str] = []
     append_admin_date_filters(
-        date_clauses,
-        date_values,
+        common_clauses,
+        common_values,
         column="task.created_at",
         created_from=created_from,
         created_to=created_to,
         postgres=postgres,
     )
+    if task_ref is not None:
+        ref_clauses = [f"task.id IN ({', '.join(['%s'] * len(task_ref.ids))})"]
+        common_values.extend(task_ref.ids)
+        if task_ref.prefix:
+            ref_clauses.append("task.id LIKE %s")
+            common_values.append(task_ref.prefix)
+        common_clauses.append(f"({' OR '.join(ref_clauses)})")
+    if user_id:
+        common_clauses.append("users.id = %s")
+        common_values.append(user_id)
+    if username:
+        common_clauses.append("(users.username LIKE %s OR users.display_name LIKE %s)")
+        literal = username.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        common_values.extend((f"%{literal}%", f"%{literal}%"))
     for source, spec in _RECORD_SOURCES.items():
         if record_type is not None and record_type not in spec.types:
             continue
-        clauses = date_clauses.copy()
-        values = date_values.copy()
-        if task_ref is not None:
-            ref_clauses = [f"task.id IN ({', '.join(['%s'] * len(task_ref.ids))})"]
-            values.extend(task_ref.ids)
-            if task_ref.prefix:
-                ref_clauses.append("task.id LIKE %s")
-                values.append(task_ref.prefix)
-            clauses.append(f"({' OR '.join(ref_clauses)})")
-        if user_id:
-            clauses.append("users.id = %s")
-            values.append(user_id)
-        if username:
-            clauses.append("(users.username LIKE %s OR users.display_name LIKE %s)")
-            literal = username.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            values.extend((f"%{literal}%", f"%{literal}%"))
+        clauses = common_clauses.copy()
+        values = common_values.copy()
         if source == "analysis" and failure_phase:
             clauses.append("task.failure_phase = %s")
             values.append(failure_phase)
         if project_name and project_name.strip():
-            # 视频通过批次关联项目，口播与人物视图没有项目维度。
-            if source == "video":
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM generation_batches gb "
-                    "JOIN projects p ON p.id = gb.project_id "
-                    "WHERE gb.id = task.batch_id AND p.name LIKE %s)"
-                )
-                values.append(f"%{project_name.strip()}%")
-            elif spec.project:
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM projects p WHERE p.id=task.project_id "
-                    "AND p.name LIKE %s)"
-                )
-                values.append(f"%{project_name.strip()}%")
-            else:
+            # 批次已经加入视频来源，直接使用来源定义中的项目外键。
+            if not spec.project:
                 continue
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM projects p WHERE p.id={spec.project} AND p.name LIKE %s)"
+            )
+            values.append(f"%{project_name.strip()}%")
         if statuses:
             clauses.append(f"{spec.status} IN ({', '.join(['%s'] * len(statuses))})")
             values.extend(statuses)
@@ -3764,26 +3676,57 @@ def _record_identity(row: BusinessRow) -> _RecordIdentity:
     )
 
 
-def _image_generation_record(
-    *,
-    billing: tuple[int, float | None],
-    row: BusinessRow,
-    record_type: Literal["FIRST_FRAME_IMAGE", "CHARACTER_SHEET_IMAGE"],
-    operation: str,
-    provider: str | None,
-    model: str | None,
-    result_reference: str | None,
-    record_data_status: RecordDataStatus,
-    has_preview: bool = False,
-) -> ControlGenerationRecord:
-    return ControlGenerationRecord(
+class _TaskFields(_RecordIdentity):
+    error_code: str | None
+    error_message: str | None
+    completed_at: str | None
+
+
+def _task_fields(row: BusinessRow) -> _TaskFields:
+    """首帧、人物表、人物视图、画面与拆解共用已脱敏的任务字段。"""
+    return _TaskFields(
         **_record_identity(row),
-        record_type=record_type,
-        operation=operation,
+        error_code=_optional_text(row["error_code"]),
+        error_message=_optional_text(row["error_message_redacted"]),
+        completed_at=_optional_text(row["completed_at"]),
+    )
+
+
+def _image_generation_record(
+    row: BusinessRow, *, billing: tuple[int, float | None], first_frame: bool
+) -> ControlGenerationRecord:
+    record_id = str(row["id"])
+    task_result, status = _json_object(
+        row["result_json"], record_id=record_id, field_name="result_json"
+    )
+    execution = _execution_metadata(task_result)
+    request: dict[str, object] = {}
+    if first_frame:
+        # 首帧产物在版本上，人物表产物直接在任务结果中。
+        request, request_status = _json_object(
+            row["request_json"], record_id=record_id, field_name="request_json"
+        )
+        result, version_status = _json_object(
+            row["payload_json"], record_id=record_id, field_name="payload_json"
+        )
+        status = _combined_record_data_status(request_status, version_status, status)
+        has_preview = _has_candidate_asset(result)
+    else:
+        result = task_result
+        has_preview = bool(result.get("contact_sheet_asset_id"))
+    provider = _optional_text(result.get("provider") or execution.get("provider"))
+    if not first_frame and provider is None:
+        generation_source = _optional_text(result.get("generation_source"))
+        if generation_source != "image_provider":
+            provider = generation_source
+    return ControlGenerationRecord(
+        **_task_fields(row),
+        record_type="FIRST_FRAME_IMAGE" if first_frame else "CHARACTER_SHEET_IMAGE",
+        operation="GENERATE" if first_frame else str(row["operation"]),
         project_id=None if row["project_id"] is None else str(row["project_id"]),
         project_name=None if row["project_name"] is None else str(row["project_name"]),
         provider=provider,
-        model=model,
+        model=_optional_text(result.get("model") or execution.get("model") or request.get("model")),
         provider_cost=billing[1],
         provider_cost_status=(
             "NOT_APPLICABLE"
@@ -3792,14 +3735,11 @@ def _image_generation_record(
             if billing[1] is None
             else "ESTIMATED"
         ),
-        record_data_status=record_data_status,
+        record_data_status=status,
         charged_credits=billing[0],
-        result_reference=result_reference,
+        result_reference=_optional_text(row["result_version_id"]),
         has_preview=has_preview,
         provider_reference=None,
-        error_code=_optional_text(row["error_code"]),
-        error_message=_optional_text(row["error_message_redacted"]),
-        completed_at=_optional_text(row["completed_at"]),
     )
 
 
