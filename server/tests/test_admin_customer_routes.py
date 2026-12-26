@@ -2318,6 +2318,13 @@ def test_recent_failure_window_tracks_boundaries_and_corrections(route_state: st
         assert owners() == [(CUSTOMER_USER_ID,)]
         conn.execute("DELETE FROM generation_tasks WHERE id='edge'")
         assert owners() == []
+        conn.execute("""
+            UPDATE generation_tasks SET created_at=
+                to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI')||'+00' WHERE id='after'
+        """)
+        assert owners() == [(CUSTOMER_USER_ID,)]
+        conn.execute("UPDATE generation_tasks SET created_at='2024-03-01' WHERE id='after'")
+        assert owners() == []
 
 
 def test_activity_tracks_committed_failures_reassignment_and_removal(client: TestClient) -> None:
@@ -2442,6 +2449,25 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
     assert customer["generation_succeeded_30d"] == 3
     assert customer["generation_failed_30d"] == customer["generation_failed_7d"] == 5
     assert customer["credits_spent"] == 1
+
+    def recent() -> int:
+        page = client.get(
+            "/api/control/customers", headers=admin, params={"attention": "recent_failure"}
+        )
+        assert page.status_code == 200, page.text
+        return page.json()["total"]
+
+    with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
+        conn.execute("""
+            UPDATE generation_tasks SET status='RUNNING';
+            UPDATE oral_tasks SET status='RUNNING';
+            UPDATE oral_avatars SET submission_state='SUBMISSION_UNKNOWN' WHERE id='usage-avatar'
+        """)
+        assert recent() == 1
+        conn.execute("UPDATE oral_avatars SET submission_state='SUBMITTED' WHERE id='usage-avatar'")
+        assert recent() == 0
+        conn.execute("UPDATE oral_tasks SET status='ARCHIVE_FAILED' WHERE id='usage-oral-FAILED'")
+        assert recent() == 1
 
 
 def test_list_customers_supports_pagination_and_username_filter(

@@ -12,52 +12,25 @@ CustomerAttention = Literal["", "low_balance", "recent_failure", "inactive"]
 
 def utc_text_timestamp(column: str) -> str:
     """Legacy naive strings mean UTC; preserve explicit offsets from the PG clock."""
-    return (
-        f"({column} || CASE WHEN right({column},3) IN ('+08','+00') "
-        f"OR {column} ~ '(Z|[+-][0-9]{{2}}(:?[0-9]{{2}})?)$' "
-        "THEN '' ELSE '+00:00' END)::timestamptz"
-    )
-
-
-# Match management generation ownership. Payment orders are never generation jobs.
-_TASK_SOURCES = (
-    ("first_frame_tasks", "created_by_user_id", "首帧生成"),
-    ("character_sheet_tasks", "created_by_user_id", "角色设定"),
-    ("character_generation_tasks", "created_by", "角色生成"),
-    ("source_frame_tasks", "created_by_user_id", "素材首帧"),
-    ("analysis_tasks", "created_by_user_id", "视频分析"),
-    ("oral_tasks", "owner_user_id", "口播视频"),
-)
-_FACT_BRANCHES = [
-    "SELECT gt.id, gb.created_by_user_id AS user_id, '视频生成'::text AS label, "
-    f"{utc_text_timestamp('gt.created_at')} AS created_at, "
-    "(gt.status='SUCCEEDED' AND gt.archive_status IN ('ARCHIVED','DIRECT')) AS succeeded, "
-    "gt.status, 'video' AS kind, (gt.status='SUBMISSION_UNCERTAIN' "
-    "OR gt.archive_status='ARCHIVE_FAILED' "
-    "OR gt.quality_status IN ('AUDIO_QUALITY_FAILED','VISUAL_QUALITY_FAILED')) AS attention "
-    "FROM generation_tasks gt JOIN generation_batches gb ON gb.id=gt.batch_id"
-]
-for _table, _owner, _label in _TASK_SOURCES:
-    _kind = "'oral'" if _table == "oral_tasks" else "NULL"
-    _FACT_BRANCHES.append(
-        f"SELECT id, {_owner}, '{_label}', {utc_text_timestamp('created_at')}, "
-        f"(status='SUCCEEDED'), status, {_kind}, "
-        "(status IN ('SUBMISSION_UNCERTAIN','ARCHIVE_FAILED')) "
-        f"FROM {_table}"
-    )
-for _table, _label in [("oral_avatars", "数字人克隆"), ("oral_voices", "音色克隆")]:
-    _FACT_BRANCHES.append(
-        f"SELECT id, owner_user_id, '{_label}', {utc_text_timestamp('created_at')}, "
-        "(status='READY' AND submission_state IS DISTINCT FROM 'SUBMISSION_UNKNOWN'), "
-        "status, NULL, (submission_state='SUBMISSION_UNKNOWN') "
-        f"FROM {_table}"
-    )
+    return f"admin_event_text({column})::timestamptz"
 
 
 def _customer_facts_cte(*, single: bool, paged: bool = False) -> str:
     # 单客户按原表的归属索引过滤，全量查询只读时间窗口。
     activity = "SELECT user_id,created_at FROM admin_task_wallet_activity"
+    # 稀疏索引按状态和时间增量维护。历史非标准文本仍按原会话时区读取。
+    failures = """
+        SELECT user_id FROM admin_customer_tasks
+        WHERE failed AND failure_at BETWEEN now()-interval '7 days' AND now()
+        UNION ALL
+        SELECT user_id FROM admin_customer_tasks WHERE failed AND failure_at IS NULL
+            AND created_at <@ tstzrange(now()-interval '7 days', now(), '[]')
+    """
     if single:
+        failures = """
+            SELECT user_id FROM customer_task_facts
+            WHERE failed AND created_at BETWEEN now()-interval '7 days' AND now()
+        """
         activity = f"""
           SELECT user_id,{utc_text_timestamp("created_at")} AS created_at FROM wallet_transactions
           UNION ALL SELECT user_id, created_at FROM customer_task_facts
@@ -67,12 +40,12 @@ def _customer_facts_cte(*, single: bool, paged: bool = False) -> str:
     materialization = "NOT MATERIALIZED" if paged else ""
     return f"""
 WITH customer_task_facts AS {materialization} (
- SELECT *, status IN ('FAILED','CANCELLED') OR attention AS failed
- FROM ({" UNION ALL ".join(_FACT_BRANCHES)}) tasks {task_scope}
+ SELECT id,user_id,label,created_at,succeeded,status,kind,attention,failed
+ FROM admin_customer_tasks {task_scope}
 ),
 customer_activity_facts AS NOT MATERIALIZED (
  {activity} UNION ALL SELECT user_id, created_at FROM admin_session_activity
-)
+), recent_failures AS ({failures})
 """
 
 
@@ -103,12 +76,8 @@ def _task_join(scope: str = "") -> str:
 """
 
 
-# 全量卡片只需判断客户是否有失败。闭区间让旧文本时间只解析一次。
 _FAILURE_JOIN = """
- LEFT JOIN (
-   SELECT DISTINCT user_id FROM customer_task_facts
-   WHERE failed AND created_at <@ tstzrange(now()-interval '7 days', now(), '[]')
- ) recent ON recent.user_id=u.id
+ LEFT JOIN (SELECT DISTINCT user_id FROM recent_failures) recent ON recent.user_id=u.id
 """
 _ACTIVITY_JOIN = """
  LEFT JOIN (
