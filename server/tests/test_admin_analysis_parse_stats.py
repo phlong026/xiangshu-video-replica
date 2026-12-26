@@ -36,12 +36,8 @@ class _FakeConn:
                     ("gemini-3.8-flash", "PROVIDER_ERROR", 2),
                 ]
             )
-        if "error_message_redacted LIKE" in sql:
-            return _Result([(3,)])
-        if "upstream_diagnostic_json->>'reason'" in sql:
-            return _Result([(4,)])
         if "FROM analysis_task_attempts" in sql:
-            return _Result([(20,)])
+            return _Result([(20, 3, 4)])
         raise AssertionError(f"unexpected query: {sql}")
 
 
@@ -60,18 +56,25 @@ def test_empty_results_are_counted_separately_from_invalid_format() -> None:
     assert upstream["succeeded"] == 10
 
 
-def test_empty_result_query_covers_both_reasons() -> None:
-    """首调即空与修复后仍空必须一起统计，否则失败会漏一半。"""
+def test_attempt_counts_share_one_query_and_cover_both_empty_reasons() -> None:
     conn = _FakeConn()
 
     summarize_parse_stats(conn)
 
-    empty_params = [
-        params for sql, params in conn.queries if "upstream_diagnostic_json->>'reason'" in sql
-    ]
-    assert empty_params == [
-        (["empty_analysis", "empty_analysis_after_repair"],),
-    ]
+    assert len(conn.queries) == 2
+    [(sql, params)] = [query for query in conn.queries if "FROM analysis_task_attempts" in query[0]]
+    assert params == ("拆解结果格式无效%", ["empty_analysis", "empty_analysis_after_repair"])
+    assert "FILTER (WHERE error_message_redacted LIKE %s)" in sql
+    assert "FILTER (WHERE upstream_diagnostic_json->>'reason' = ANY(%s))" in sql
+
+
+def test_parse_stats_use_same_strict_window() -> None:
+    conn = _FakeConn()
+
+    summarize_parse_stats(conn)
+
+    for sql, _ in conn.queries:
+        assert "created_at > to_char(now() - interval '30 days', 'YYYY-MM-DD HH24:MI:SS')" in sql
 
 
 def test_zero_attempts_does_not_divide_by_zero() -> None:
@@ -80,9 +83,15 @@ def test_zero_attempts_does_not_divide_by_zero() -> None:
             self.queries.append((sql, params))
             if "GROUP BY model, outcome" in sql:
                 return _Result([])
-            return _Result([(0,)])
+            return _Result([(0, 0, 0)])
 
     stats = summarize_parse_stats(_EmptyConn())
 
-    assert stats["total_attempts"] == 0
-    assert stats["empty_result_rate"] == 0.0
+    assert stats == {
+        "lookback_days": 30,
+        "upstream_calls": {"total": 0, "succeeded": 0, "rows": []},
+        "invalid_format_attempts": 0,
+        "empty_result_attempts": 0,
+        "empty_result_rate": 0.0,
+        "total_attempts": 0,
+    }
