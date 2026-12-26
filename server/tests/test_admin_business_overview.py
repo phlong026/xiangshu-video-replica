@@ -703,6 +703,37 @@ def test_funds_summary_breaks_channels_and_flags_reconciliation(
     assert payload["reconciliation_problems"] == 0
 
 
+@pytest.mark.parametrize(("rate", "current", "previous"), [(400, 88, 50), (None, None, None)])
+def test_overview_and_funds_share_prepaid_rounding(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    overview_pg_dsn: str,
+    rate: int | None,
+    current: int | None,
+    previous: int | None,
+) -> None:
+    day = FIXTURE_DAY.isoformat()
+    with psycopg.connect(overview_pg_dsn, autocommit=True) as raw:
+        original = raw.execute(
+            "SELECT config_json FROM customer_credit_pricing WHERE id=1"
+        ).fetchone()
+        update = "UPDATE customer_credit_pricing SET config_json=%s WHERE id=1"
+        raw.execute(update, (json.dumps({"points_per_yuan": rate}),))
+        try:
+            overview = _get(client, admin_headers, day, day).json()
+            funds = client.get(
+                "/api/control/funds/summary",
+                params={"start": day, "end": day},
+                headers=admin_headers,
+            ).json()
+            assert overview["metrics"]["prepaid_fen"] == funds["prepaid_fen"] == current
+            assert overview["prev"]["prepaid_fen"] == previous
+            assert funds["prepaid_credits"] == 350
+            assert funds["net_fen"] == (None if rate is None else funds["recharge_fen"])
+        finally:
+            raw.execute(update, original)
+
+
 def test_funds_summary_counts_refund_credits(
     admin_headers: dict[str, str], client: TestClient, overview_pg_dsn: str
 ) -> None:
