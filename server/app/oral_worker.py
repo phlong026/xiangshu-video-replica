@@ -205,6 +205,10 @@ def _pg_oral_submit_candidate(
     per-user cursor slot and the cross-type concurrency ceiling, but full
     round-robin ordering across generation and oral queues remains follow-up.
     """
+    # No queued rows means no cursor to seed. This is only a negative
+    # shortcut; every actual claim still takes the shared capacity lock.
+    if conn.execute("SELECT 1 FROM oral_tasks WHERE status = 'QUEUED' LIMIT 1").fetchone() is None:
+        return None
     runtime = read_runtime_limits(conn)
     if not shared_generation_capacity_available(
         conn,

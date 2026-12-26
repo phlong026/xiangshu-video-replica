@@ -4802,197 +4802,88 @@ def cleanup_idle_queue_cursors(conn: BusinessConnection, *, idle_days: int) -> i
     return len(deleted)
 
 
-def _acquire_fair_queue_lease(
+def _claim_generation_task(
     conn: BusinessConnection,
     *,
     worker_id: str,
-) -> dict[str, Any] | None:
-    """Pattern A: user candidate check + task lease acquisition.
-
-    Lock order is cursor row first, then task row (ADR lock-order chapter):
-    the idle-user scan takes ``FOR UPDATE SKIP LOCKED`` on the cursor, the
-    per-user task pick takes ``FOR UPDATE SKIP LOCKED`` inside the UPDATE's
-    subquery (against generation_tasks only — the ownership EXISTS lookup
-    never locks batch rows), and the cursor counter update re-locks the
-    already-held cursor row. A user whose queue is empty, or whose only task
-    is locked by another worker, ends the round and rotates to the next idle
-    user (PostgreSQL: the same transaction keeps running, SKIP LOCKED skips
-    the held cursor; the commit calls are no-ops there). This function runs
-    only on the PostgreSQL lane — the desktop SQLite lane has no
-    fair_queue_enabled column and always takes the global FIFO below.
-    """
+    fair: bool,
+    managed: bool,
+    available: bool,
+) -> str | None:
+    """Both policies lease exactly the same recoverable states and honor submission holds."""
     from app.h3_account_pool import eligible_task_sql
 
-    locked_until = (datetime.now(UTC) + timedelta(seconds=GENERATION_LEASE_SECONDS)).isoformat()
-    for _ in range(_FAIR_QUEUE_MAX_ROUNDS):
-        cursor_row = conn.execute(
-            """
-            SELECT user_id
-            FROM user_queue_cursors
-            WHERE running_tasks_count = 0
-            ORDER BY last_dispatched_at ASC
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED
-            """
-        ).fetchone()
-        if cursor_row is None:
-            # No idle user at all — the whole queue is busy.
-            conn.commit()
-            return None
-        user_id = str(cursor_row["user_id"])
-        task_row = conn.execute(
-            f"""
-            UPDATE generation_tasks
-            SET
-                attempt = attempt + CASE WHEN status IN ('PENDING', 'QUEUED') THEN 1 ELSE 0 END,
-                status = 'SUBMITTING',
-                locked_by = %s,
-                locked_until = %s,
-                submitted_at = CASE
-                    WHEN status IN ('PENDING', 'QUEUED')
-                    THEN COALESCE(submitted_at::timestamptz, CURRENT_TIMESTAMP)
-                    ELSE submitted_at::timestamptz
-                END,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = (
-                SELECT t.id
-                FROM generation_tasks t
-                WHERE
-                    (
-                        t.status IN ('PENDING', 'QUEUED')
-                        OR (
-                            t.status = 'SUCCEEDED'
-                            AND t.archive_status = 'ARCHIVE_FAILED'
-                            AND t.provider_result_url IS NOT NULL
-                            AND t.provider_result_url != ''
-                        )
-                    )
-                    AND (t.locked_until IS NULL OR t.locked_until::timestamptz <= now())
-                    AND {eligible_task_sql(conn, "t")}
-                    -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取
-                    -- 防热循环与槽位抖动；开关恢复由 resume_from_suspension 清标记。
-                    AND (t.error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
-                    -- 旧记录可能用排队态标记未知提交，核对前不能再次发送。
-                    AND (t.status <> 'PENDING'
-                         OR t.error_code IS DISTINCT FROM 'SUBMISSION_UNCERTAIN')
-                    AND (t.next_poll_at IS NULL OR t.next_poll_at::timestamptz <= now())
-                    AND EXISTS (
-                        SELECT 1
-                        FROM generation_batches b
-                        WHERE b.id = t.batch_id
-                          AND b.created_by_user_id = %s
-                    )
-                ORDER BY t.created_at, t.id
-                LIMIT 1
-                FOR UPDATE SKIP LOCKED
-            )
-            RETURNING id
-            """,
-            (worker_id, locked_until, user_id),
-        ).fetchone()
-        if task_row is None:
-            # This user's queue is empty, or their only task is locked by
-            # another worker. Either way nothing is schedulable for them right
-            # now — advance the dispatcher timestamp so the rotation moves to
-            # the next idle user instead of pinning this one at the head of
-            # the line and starving everyone behind them (the empty user
-            # re-enters the rotation at the tail).
-            conn.execute(
-                """
-                UPDATE user_queue_cursors
-                SET last_dispatched_at = now()
-                WHERE user_id = %s
-                """,
-                (user_id,),
-            )
-            conn.commit()
-            continue
-        conn.execute(
-            """
-            UPDATE user_queue_cursors
-            SET running_tasks_count = running_tasks_count + 1,
-                last_dispatched_at = now()
-            WHERE user_id = %s
-            """,
-            (user_id,),
+    eligibility = eligible_task_sql(other_available=available) if managed else "TRUE"
+    owner_filter = (
+        """
+        AND EXISTS (
+            SELECT 1 FROM generation_batches b
+            WHERE b.id = t.batch_id AND b.created_by_user_id = (SELECT user_id FROM turn)
         )
-        conn.commit()
-        return load_worker_task(conn, str(task_row["id"]))
-    return None
-
-
-def _acquire_global_fifo_lease(
-    conn: BusinessConnection,
-    *,
-    worker_id: str,
-) -> dict[str, Any] | None:
-    """Legacy global FIFO acquisition (fair_queue_enabled = FALSE).
-
-    The revised ADR §4 keeps this path as the migration-safe default: the
-    switch stays off until the queue rollout is observed. The SQL is the same
-    as before with the SQLite-only ``datetime()`` predicates replaced by the
-    portable ``::timestamptz <= now()`` form (the translator parses both sides
-    on the SQLite lane).
     """
-    from app.h3_account_pool import eligible_task_sql
-
-    locked_until = (datetime.now(UTC) + timedelta(seconds=GENERATION_LEASE_SECONDS)).isoformat()
-    row = conn.execute(
-        f"""
+        if fair
+        else """
+        AND NOT EXISTS (
+            SELECT 1 FROM oral_tasks AS oral
+            JOIN generation_batches AS b ON b.id = t.batch_id
+            WHERE oral.owner_user_id = b.created_by_user_id
+              AND oral.status IN ('SUBMITTING', 'RUNNING', 'ARCHIVING')
+        )
+    """
+    )
+    claim = f"""
         UPDATE generation_tasks
-        SET
-            attempt = attempt + CASE WHEN status IN ('PENDING', 'QUEUED') THEN 1 ELSE 0 END,
+        SET attempt = attempt + CASE WHEN status IN ('PENDING', 'QUEUED') THEN 1 ELSE 0 END,
             status = 'SUBMITTING',
             locked_by = %s,
             locked_until = %s,
-            submitted_at = CASE
-                WHEN status IN ('PENDING', 'QUEUED')
+            submitted_at = CASE WHEN status IN ('PENDING', 'QUEUED')
                 THEN COALESCE(submitted_at::timestamptz, CURRENT_TIMESTAMP)
-                ELSE submitted_at::timestamptz
-            END,
+                ELSE submitted_at::timestamptz END,
             updated_at = CURRENT_TIMESTAMP
         WHERE id = (
-            SELECT id
-            FROM generation_tasks
-            WHERE
-                (
-                    status IN ('PENDING', 'QUEUED')
-                    OR (
-                        status = 'SUCCEEDED'
-                        AND archive_status = 'ARCHIVE_FAILED'
-                        AND provider_result_url IS NOT NULL
-                        AND provider_result_url != ''
-                    )
-                )
-                AND (
-                    locked_until IS NULL
-                    OR locked_until::timestamptz <= now()
-                )
-                AND {eligible_task_sql(conn, "generation_tasks")}
-                -- M6b/Codex r-P1：fencing hold 的任务被父编排挂起，排除领取。
-                AND (error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED')
-                AND (status <> 'PENDING' OR error_code IS DISTINCT FROM 'SUBMISSION_UNCERTAIN')
-                AND (next_poll_at IS NULL OR next_poll_at::timestamptz <= now())
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM oral_tasks AS oral
-                    JOIN generation_batches AS owner_batch
-                      ON owner_batch.id = generation_tasks.batch_id
-                    WHERE oral.owner_user_id = owner_batch.created_by_user_id
-                      AND oral.status IN ('SUBMITTING', 'RUNNING', 'ARCHIVING')
-                )
-            ORDER BY created_at, id
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED
+            SELECT t.id FROM generation_tasks t
+            WHERE (t.status IN ('PENDING', 'QUEUED') OR (
+                t.status = 'SUCCEEDED' AND t.archive_status = 'ARCHIVE_FAILED'
+                AND t.provider_result_url IS NOT NULL AND t.provider_result_url != ''
+            ))
+            AND (t.locked_until IS NULL OR t.locked_until::timestamptz <= now())
+            AND {eligibility}
+            AND t.error_code IS DISTINCT FROM 'REPLICA_PIPELINE_SUSPENDED'
+            AND (t.status <> 'PENDING' OR t.error_code IS DISTINCT FROM 'SUBMISSION_UNCERTAIN')
+            AND (t.next_poll_at IS NULL OR t.next_poll_at::timestamptz <= now())
+            {owner_filter}
+            ORDER BY t.created_at, t.id
+            LIMIT 1 FOR UPDATE SKIP LOCKED
         )
         RETURNING id
-        """,
-        (worker_id, locked_until),
-    ).fetchone()
-    conn.commit()
-    if row is None:
-        return None
-    return load_worker_task(conn, str(row["id"]))
+    """
+    until = (datetime.now(UTC) + timedelta(seconds=GENERATION_LEASE_SECONDS)).isoformat()
+    if not fair:
+        row = conn.execute(claim, (worker_id, until)).fetchone()
+        return str(row["id"]) if row else None
+
+    # Materialize the locked cursor before picking its task. Even an empty or
+    # locked queue rotates, but only a successful lease occupies a user slot.
+    rotate = f"""
+        WITH turn AS MATERIALIZED (
+            SELECT user_id FROM user_queue_cursors
+            WHERE running_tasks_count = 0
+            ORDER BY last_dispatched_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED
+        ), picked AS ({claim})
+        UPDATE user_queue_cursors
+        SET last_dispatched_at = now(),
+            running_tasks_count = running_tasks_count + (SELECT count(*) FROM picked)
+        WHERE user_id = (SELECT user_id FROM turn)
+        RETURNING (SELECT id FROM picked) AS task_id
+    """
+    for _ in range(_FAIR_QUEUE_MAX_ROUNDS):
+        row = conn.execute(rotate, (worker_id, until)).fetchone()
+        if row is None:
+            break
+        if row["task_id"] is not None:
+            return str(row["task_id"])
+    return None
 
 
 def acquire_generation_task_lease(
@@ -5015,27 +4906,31 @@ def acquire_generation_work(conn: BusinessConnection, *, worker_id: str) -> dict
 def _acquire_new_generation_task_lease(
     conn: BusinessConnection, *, worker_id: str
 ) -> dict[str, Any] | None:
-    try:
-        from app.h3_account_pool import assign_task_account, pool_capacity
+    from app.h3_account_pool import assign_task_account, pool_capacity
 
-        lock_shared_generation_capacity(conn)
-        runtime = read_runtime_limits(conn)
-        if pool_capacity(conn) is None and not shared_generation_capacity_available(
-            conn,
-            max_concurrent_tasks=runtime["max_concurrent_h3_tasks"],
-        ):
-            conn.commit()
-            return None
-        if _fair_queue_enabled(conn):
-            lease = _acquire_fair_queue_lease(conn, worker_id=worker_id)
-        else:
-            lease = _acquire_global_fifo_lease(conn, worker_id=worker_id)
-        if lease is not None:
-            assign_task_account(conn, lease)
-        return lease
-    except Exception:
-        conn.rollback()
-        raise
+    # Account configuration changes acquire this same lock. Do not re-read
+    # the pool and local budget on every empty turn of the fair queue.
+    lock_shared_generation_capacity(conn)
+    runtime = read_runtime_limits(conn)
+    managed = pool_capacity(conn) is not None
+    available = _local_capacity_available(
+        conn, managed=managed, max_concurrent_tasks=runtime["max_concurrent_h3_tasks"]
+    )
+    if not managed and not available:
+        return None
+    task_id = _claim_generation_task(
+        conn,
+        worker_id=worker_id,
+        fair=_fair_queue_enabled(conn),
+        managed=managed,
+        available=available,
+    )
+    if task_id is None:
+        return None
+    lease = load_worker_task(conn, task_id)
+    if managed:
+        assign_task_account(conn, lease)
+    return lease
 
 
 def acquire_generation_continuation_lease(
@@ -7684,9 +7579,17 @@ def shared_generation_capacity_available(
     lock_shared_generation_capacity(conn)
     from app.h3_account_pool import pool_capacity
 
+    return _local_capacity_available(
+        conn, managed=pool_capacity(conn) is not None, max_concurrent_tasks=max_concurrent_tasks
+    )
+
+
+def _local_capacity_available(
+    conn: BusinessConnection, *, managed: bool, max_concurrent_tasks: int
+) -> bool:
     # Managed H3 accounts have independent upstream slots. Oral/fake work keeps
     # its existing local budget and cannot consume those account entitlements.
-    provider_filter = "AND provider != 'metaso'" if pool_capacity(conn) is not None else ""
+    provider_filter = "AND provider != 'metaso'" if managed else ""
     active_count = conn.execute(
         f"""
         SELECT (

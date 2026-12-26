@@ -79,7 +79,7 @@ from app.generation import (
 )
 from app.generation_worker import (
     _cleanup_audio_objects,
-    _pg_audio_connection,
+    _worker_transaction,
     run_pg_worker_once,
     run_pg_worker_round,
 )
@@ -1827,7 +1827,7 @@ def _run_copy(dsn: str, storage: Any, worker: str = "copy-worker") -> Any:
 
     lease = _audio_lease(dsn, worker)
     assert lease is not None
-    _run_audio_lease(lease, storage=storage, connection=_pg_audio_connection)
+    _run_audio_lease(lease, storage=storage, connection=_worker_transaction)
     return lease
 
 
@@ -1884,8 +1884,8 @@ def test_asr_cleanup_failure_backs_off_and_keeps_the_object_receipt(
         raise RuntimeError("object store unavailable")
 
     monkeypatch.setattr(storage, "delete_object", failed_delete)
-    _cleanup_audio_objects(_pg_audio_connection, storage)
-    _cleanup_audio_objects(_pg_audio_connection, storage)
+    _cleanup_audio_objects(_worker_transaction, storage)
+    _cleanup_audio_objects(_worker_transaction, storage)
     assert calls == ["projects/proj-1/asr/cleanup.m4a"]
     row = _rows(
         pg_state,
@@ -1898,7 +1898,7 @@ def test_asr_cleanup_failure_backs_off_and_keeps_the_object_receipt(
         pg_state, "UPDATE script_from_audio_tasks SET next_attempt_at=NULL WHERE id='sfa-cleanup'"
     )
     monkeypatch.setattr(storage, "delete_object", lambda key, **kwargs: calls.append(key))
-    _cleanup_audio_objects(_pg_audio_connection, storage)
+    _cleanup_audio_objects(_worker_transaction, storage)
     assert len(calls) == 2
     assert (
         _rows(
