@@ -120,7 +120,13 @@ def _link_billing_attempt(conn: BusinessConnection, record_id: str) -> None:
     if service not in SERVICES:
         return
     source = str(row["generation_task_id"] or row["source_id"]).split(":")[0]
-    operation = find_operation(conn, source, service=service, user_id=row["user_id"])
+    operation = find_operation(
+        conn,
+        source,
+        service=service,
+        user_id=row["user_id"],
+        source_kind=row["source_type"] if service in {"analysis", "character"} else None,
+    )
     if operation is None:
         return
     attempt = conn.execute(

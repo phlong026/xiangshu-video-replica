@@ -392,10 +392,13 @@ def finalize_oral_billing(
     ).fetchone()
     if task is None:
         raise BillingInvariantError("oral task does not exist")
-    from app.usage_billing import find_operation, finish_operation
+    from app.usage_billing import finish_operation, latest_operation
 
-    operation_id = find_operation(conn, oral_task_id, service="oral")
-    if operation_id:
+    owner = str(task["owner_user_id"])
+    operation = latest_operation(conn, oral_task_id, services=("oral",), user_id=owner)
+    if operation:
+        operation_id = str(operation["id"])
+        billing_round = int(operation["billing_round"])
         status = str(task["status"])
         if status == "SUCCEEDED" and task["result_asset_id"] and task["storage_uri"]:
             duration = conn.execute(
@@ -407,7 +410,7 @@ def finalize_oral_billing(
                 conn, operation_id=operation_id, units=duration, succeeded=True
             )
             release_oral_queue_slot(conn, oral_task_id=oral_task_id)
-            return BillingFinalization(oral_task_id, 1, "SETTLE", credits)
+            return BillingFinalization(oral_task_id, billing_round, "SETTLE", credits)
         if status in {"FAILED", "CANCELLED"}:
             finish_operation(
                 conn,
@@ -417,11 +420,9 @@ def finalize_oral_billing(
                 cancelled=status == "CANCELLED",
             )
             release_oral_queue_slot(conn, oral_task_id=oral_task_id)
-            return BillingFinalization(oral_task_id, 1, "RELEASE", 0)
+            return BillingFinalization(oral_task_id, billing_round, "RELEASE", 0)
         raise BillingInvariantError("oral reservation must remain frozen for non-terminal status")
-    reservation = _LegacyReservation.load(
-        conn, kind="oral", task_id=oral_task_id, owner_id=str(task["owner_user_id"])
-    )
+    reservation = _LegacyReservation.load(conn, kind="oral", task_id=oral_task_id, owner_id=owner)
     if reservation is None:
         return BillingFinalization(oral_task_id, None, None)
     if reservation.existing_type:
@@ -461,14 +462,8 @@ def reconcile_oral_billing_by_evidence(
 ) -> BillingFinalization:
     """Apply an operator-evidenced terminal decision without guessing locally."""
     _lock_oral_capacity_row(conn)
-    from app.usage_billing import complete_source_attempt, find_operation, finish_operation
+    from app.usage_billing import complete_operation_attempt, find_operation, finish_operation
 
-    usage_operation_id = find_operation(conn, oral_task_id, service="oral")
-    if usage_operation_id is None and (resolution, provider_charge_state) not in {
-        ("SETTLE", "CHARGED"),
-        ("RELEASE", "NOT_CHARGED"),
-    }:
-        raise BillingInvariantError("billing resolution contradicts provider charge evidence")
     if provider_outcome not in {"SUCCEEDED", "FAILED", "CANCELLED", "NOT_FOUND"}:
         raise BillingInvariantError("provider outcome is unsupported")
 
@@ -534,6 +529,13 @@ def reconcile_oral_billing_by_evidence(
     ).fetchone()
     if task is None:
         raise BillingInvariantError("oral task does not exist")
+    owner = str(task["owner_user_id"])
+    usage_operation_id = find_operation(conn, oral_task_id, service="oral", user_id=owner)
+    if usage_operation_id is None and (resolution, provider_charge_state) not in {
+        ("SETTLE", "CHARGED"),
+        ("RELEASE", "NOT_CHARGED"),
+    }:
+        raise BillingInvariantError("billing resolution contradicts provider charge evidence")
     if usage_operation_id:
         usage = conn.execute(
             "SELECT state,billing_round FROM billing_operations WHERE id=%s FOR UPDATE",
@@ -551,8 +553,8 @@ def reconcile_oral_billing_by_evidence(
                 "undelivered oral requests must be released; successful results require "
                 "verified archive and duration"
             )
-        complete_source_attempt(
-            conn, oral_task_id, usage=0 if provider_charge_state == "NOT_CHARGED" else None
+        complete_operation_attempt(
+            conn, usage_operation_id, usage=0 if provider_charge_state == "NOT_CHARGED" else None
         )
         conn.execute(
             "UPDATE oral_tasks SET status='FAILED',submission_state='FAILED',"
@@ -567,7 +569,7 @@ def reconcile_oral_billing_by_evidence(
         release_oral_queue_slot(conn, oral_task_id=oral_task_id)
         return BillingFinalization(oral_task_id, int(usage["billing_round"]), "RELEASE")
     reservation = _LegacyReservation.load(
-        conn, kind="oral-manual", task_id=oral_task_id, owner_id=str(task["owner_user_id"])
+        conn, kind="oral-manual", task_id=oral_task_id, owner_id=owner
     )
     if reservation is None:
         raise BillingInvariantError("oral task has no billing reservation")

@@ -335,7 +335,12 @@ def create_character_generation_tasks(
                 from app.usage_billing import accept_operation
 
                 accept_operation(
-                    conn, user_id=actor.id, service="character", source_id=task_id, units=1
+                    conn,
+                    user_id=actor.id,
+                    service="character",
+                    source_kind="character_generation_task",
+                    source_id=task_id,
+                    units=1,
                 )
         conn.execute(
             "UPDATE character_versions SET status = 'GENERATING' WHERE id = %s",
@@ -784,6 +789,7 @@ def _run_character_generation_task(
             conn,
             str(task["id"]),
             service="character",
+            source_kind="character_generation_task",
             user_id=str(task["created_by"]),
             units=1,
             succeeded=True,
@@ -1052,6 +1058,7 @@ def finish_character_generation_failure(
                 conn,
                 str(task["id"]),
                 service="character",
+                source_kind="character_generation_task",
                 user_id=str(task["created_by"]),
                 units=0,
                 succeeded=False,

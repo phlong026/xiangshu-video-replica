@@ -15,10 +15,9 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
-from uuid import uuid4
 
 from app.api_errors import http_error as _http
+from app.billing_catalog import VIDEO_SERVICES
 from app.db_portable import BusinessConnection
 from app.usage_billing import finalize_pending_operation
 
@@ -26,9 +25,7 @@ from app.usage_billing import finalize_pending_operation
 # viral_* 等小额服务有自己的 30 分钟释放窗口，且它们的源行不在这几张任务表里，
 # 混进来会把正常条目误报成孤儿。
 _MONEY_SERVICES = (
-    "video_768p",
-    "video_768p_long",
-    "video_2k",
+    *VIDEO_SERVICES,
     "oral",
     "first_frame",
     "asr",
@@ -103,186 +100,77 @@ def next_step_for(state: str, reason: str) -> str:
     return "系统会继续检查。凭证补齐后，会按任务结果扣除积分或解除冻结。"
 
 
-def _classify(
-    service: str,
-    row: Any,
-) -> tuple[str, str] | None:
-    """返回 (reason, source_kind)；None 表示该条不属卡单，交回 reconcile。
-
-    每个服务的 source_kind 固定（同一服务只可能落在对应任务表上），
-    状态判断直接读行里的状态列。
-    """
-    if service in ("video_768p", "video_768p_long", "video_2k"):
-        if row["gen_status"] is None:
-            return ("ORPHAN_SOURCE_MISSING", "generation")
-        if row["gen_status"] == "SUCCEEDED":
-            if row["gen_seconds"] is None:
-                return ("SUCCESS_MISSING_DURATION", "generation")
-            return ("SUCCESS_EVIDENCE_MISSING", "generation")
-        if row["gen_status"] in ("SUBMISSION_UNCERTAIN", "ARCHIVE_FAILED"):
-            if row["gen_status"] == "SUBMISSION_UNCERTAIN":
-                return ("UNKNOWN_TIMEOUT", "generation")
-            return ("SUCCESS_EVIDENCE_MISSING", "generation")
-        return None
-    if service == "oral":
-        if row["ora_status"] is None:
-            return ("ORPHAN_SOURCE_MISSING", "oral")
-        if row["ora_status"] == "SUBMISSION_UNCERTAIN":
-            return ("UNKNOWN_TIMEOUT", "oral")
-        if row["ora_status"] in ("ARCHIVING", "ARCHIVE_FAILED", "SUCCEEDED"):
-            return ("SUCCESS_EVIDENCE_MISSING", "oral")
-        return None
-    if service == "first_frame":
-        if row["ff_status"] is None:
-            return ("ORPHAN_SOURCE_MISSING", "first_frame")
-        if row["ff_status"] == "SUCCEEDED":
-            return ("DELIVERY_UNFINALIZED", "first_frame")
-        return None
-    if service == "asr":
-        if row["asr_status"] is None:
-            return ("ORPHAN_SOURCE_MISSING", "asr")
-        # 只有「成功但缺时长」是卡单；FAILED/CANCELLED/SUBMISSION_UNCERTAIN
-        # 属 reconcile 资格内（会被释放），不能误标成成功类原因。
-        if row["asr_status"] == "SUCCEEDED" and row["asr_duration"] is None:
-            return ("SUCCESS_MISSING_DURATION", "asr")
-        return None
-    if service == "character":
-        if row["csheet_status"] is not None:
-            # sheet 任务的全部终态（含 SUBMISSION_UNCERTAIN）都在 reconcile 资格内。
-            return None
-        if row["cgen_status"] is not None:
-            return None
-        return ("ORPHAN_SOURCE_MISSING", "character")
-    return None
-
-
 def enqueue_stuck_billing_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
-    """把卡了超过时限的 PENDING 计费收进核对队列，返回新建条数。
+    """仅锁定超时预留，按其实际业务、操作人和任务类型批量取证。
 
-    已在队列里的条目只刷新原因与证据快照：冲突目标覆盖 OPEN 与 ESCALATED
-    两种活跃状态（20261115T1900 迁移把部分唯一索引从只护 OPEN 扩到全部活跃
-    态）——若只护 OPEN，条目升级后即脱离索引保护，下一轮扫描会为同一卡单
-    无限重建新行（新行继承计费行的 created_at，首轮重查即再升级，循环自我
-    放大；生产曾因此把一个卡单放大成两万余条）。升级态的行只更新证据快照，
-    不把状态重置回 OPEN。队列已收口的轮次若再出现新的 PENDING（新一轮预留），
-    键上已无活跃行，会另建新条目。供应商请求号不进扫描查询——task_diagnostic_refs
-    的主键是 (task_type, task_id)，按 task_id 单列捞会让卡单存续期内的每轮
-    扫描都退化为全表扫；这里只对已判定的卡单行（每轮最多 limit 条）按
-    (task_type, task_id) 做主键点查。
+    账单主键区分同号异主。优先补入缺失条目，已升级的只刷新证据，不重开。
     """
     rows = conn.execute(
         """
-        SELECT o.id AS operation_id, o.service, o.source_id, o.user_id,
-               COALESCE(o.billing_round, 1) AS billing_round, o.created_at,
-               gen.status AS gen_status, gen.actual_output_seconds AS gen_seconds,
-               ora.status AS ora_status,
-               asr.status AS asr_status,
-               asr.result_json::jsonb->>'duration_sec' AS asr_duration,
-               ff.status AS ff_status,
-               csheet.status AS csheet_status,
-               cgen.status AS cgen_status
-        FROM billing_operations o
-        LEFT JOIN generation_tasks gen ON gen.id = o.source_id
-        LEFT JOIN oral_tasks ora ON ora.id = o.source_id
-        LEFT JOIN script_from_audio_tasks asr ON asr.id = o.source_id
-        LEFT JOIN first_frame_tasks ff ON ff.id = o.source_id
-        LEFT JOIN character_sheet_tasks csheet ON csheet.id = o.source_id
-        LEFT JOIN character_generation_tasks cgen ON cgen.id = o.source_id
-        WHERE o.state = 'PENDING' AND o.user_id IS NOT NULL
-          AND o.service = ANY(%s)
-          AND o.created_at < now() - (%s * interval '1 minute')
-        ORDER BY o.created_at, o.id
-        LIMIT %s
-        FOR UPDATE OF o SKIP LOCKED
+        WITH pending AS MATERIALIZED (
+            SELECT o.id, o.service, o.source_id, o.user_id, o.billing_round, o.created_at,
+                   o.task_kind, CASE WHEN o.service=ANY(%s) THEN 'generation'
+                                     ELSE o.service END AS kind
+            FROM billing_task_facts o
+            WHERE o.state='PENDING' AND o.user_id IS NOT NULL AND o.service=ANY(%s)
+                AND o.created_at < now() - (%s * interval '1 minute')
+            ORDER BY EXISTS (SELECT FROM billing_reconciliation_items q
+                WHERE q.billing_operation_id=o.id AND q.state IN ('OPEN','ESCALATED')),
+                o.created_at, o.id LIMIT %s FOR UPDATE OF o SKIP LOCKED
+        ), evidence AS (
+            SELECT o.*,
+                   COALESCE(g.status, v.status, a.status, f.status, s.status, c.status) AS status,
+                   g.actual_output_seconds AS seconds,
+                   a.result_json::jsonb->>'duration_sec' AS duration,
+                   CASE WHEN g.id IS NOT NULL THEN 'VIDEO'
+                        WHEN v.id IS NOT NULL THEN 'ORAL_VIDEO'
+                        WHEN f.id IS NOT NULL THEN 'FIRST_FRAME_IMAGE' END AS diagnostic_type
+            FROM pending o
+            LEFT JOIN (generation_tasks g JOIN generation_batches b ON b.id=g.batch_id)
+                ON o.kind='generation' AND g.id=o.source_id AND b.created_by_user_id=o.user_id
+            LEFT JOIN oral_tasks v ON o.kind='oral'
+                AND v.id=o.source_id AND v.owner_user_id=o.user_id
+            LEFT JOIN script_from_audio_tasks a ON o.kind='asr'
+                AND a.id=o.source_id AND a.created_by_user_id=o.user_id
+            LEFT JOIN first_frame_tasks f ON o.kind='first_frame'
+                AND f.id=o.source_id AND f.created_by_user_id=o.user_id
+            LEFT JOIN character_sheet_tasks s ON o.task_kind='character_sheet_task'
+                AND s.id=o.source_id AND s.created_by_user_id=o.user_id
+            LEFT JOIN character_generation_tasks c ON o.task_kind='character_generation_task'
+                AND c.id=o.source_id AND c.created_by=o.user_id
+        ), classified AS (
+            SELECT e.*, CASE
+                WHEN status IS NULL THEN 'ORPHAN_SOURCE_MISSING'
+                WHEN kind IN ('generation','oral') AND status='SUBMISSION_UNCERTAIN'
+                    THEN 'UNKNOWN_TIMEOUT'
+                WHEN kind='first_frame' AND status='SUCCEEDED' THEN 'DELIVERY_UNFINALIZED'
+                WHEN status='SUCCEEDED' AND ((kind='generation' AND seconds IS NULL)
+                    OR (kind='asr' AND duration IS NULL)) THEN 'SUCCESS_MISSING_DURATION'
+                WHEN (kind IN ('generation','oral') AND status IN ('SUCCEEDED','ARCHIVE_FAILED'))
+                    OR (kind='oral' AND status='ARCHIVING') THEN 'SUCCESS_EVIDENCE_MISSING'
+            END AS reason FROM evidence e
+        )
+        INSERT INTO billing_reconciliation_items (
+            id, service, source_kind, source_id, billing_operation_id,
+            billing_round, owner_user_id, reason, detail_json,
+            provider_receipt_id, state, created_at, updated_at
+        )
+        SELECT gen_random_uuid()::text, x.service, x.kind, x.source_id, x.id,
+               x.billing_round, x.user_id, x.reason,
+               jsonb_strip_nulls(jsonb_build_object('task_status', x.status,
+                   'actual_output_seconds', x.seconds::float8, 'duration_sec', x.duration::float8)),
+               ref.request_id, 'OPEN', x.created_at, now()
+        FROM classified x LEFT JOIN task_diagnostic_refs ref
+            ON ref.task_type=x.diagnostic_type AND ref.task_id=x.source_id
+        WHERE x.reason IS NOT NULL
+        ON CONFLICT (billing_operation_id) WHERE state IN ('OPEN', 'ESCALATED')
+        DO UPDATE SET reason=EXCLUDED.reason, detail_json=EXCLUDED.detail_json, updated_at=now()
+        WHERE billing_reconciliation_items.owner_user_id=EXCLUDED.owner_user_id
+        RETURNING (xmax=0) AS inserted
         """,
-        (list(_MONEY_SERVICES), _stuck_after_minutes(), limit),
+        (list(VIDEO_SERVICES), list(_MONEY_SERVICES), _stuck_after_minutes(), limit),
     ).fetchall()
-    enqueued = 0
-    for row in rows:
-        classified = _classify(str(row["service"]), row)
-        if classified is None:
-            continue
-        reason, source_kind = classified
-        detail: dict[str, Any] = {}
-        if row["gen_status"] is not None:
-            detail["task_status"] = row["gen_status"]
-            if row["gen_seconds"] is not None:
-                detail["actual_output_seconds"] = float(row["gen_seconds"])
-        elif row["ora_status"] is not None:
-            detail["task_status"] = row["ora_status"]
-        elif row["asr_status"] is not None:
-            detail["task_status"] = row["asr_status"]
-            if row["asr_duration"] is not None:
-                detail["duration_sec"] = float(row["asr_duration"])
-        elif row["ff_status"] is not None:
-            detail["task_status"] = row["ff_status"]
-        elif row["csheet_status"] is not None:
-            detail["task_status"] = row["csheet_status"]
-        elif row["cgen_status"] is not None:
-            detail["task_status"] = row["cgen_status"]
-        result = conn.execute(
-            """
-            INSERT INTO billing_reconciliation_items (
-                id, service, source_kind, source_id, billing_operation_id,
-                billing_round, owner_user_id, reason, detail_json,
-                provider_receipt_id, state, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'OPEN',
-                      %s, now())
-            ON CONFLICT (service, source_id, billing_round)
-                WHERE state IN ('OPEN', 'ESCALATED')
-            DO UPDATE SET reason = EXCLUDED.reason,
-                          detail_json = EXCLUDED.detail_json,
-                          updated_at = now()
-            RETURNING (xmax = 0) AS inserted
-            """,
-            (
-                str(uuid4()),
-                str(row["service"]),
-                source_kind,
-                str(row["source_id"]),
-                str(row["operation_id"]),
-                int(row["billing_round"]),
-                None if row["user_id"] is None else str(row["user_id"]),
-                reason,
-                json.dumps(detail, ensure_ascii=False),
-                _provider_request_id(conn, str(row["service"]), str(row["source_id"])),
-                row["created_at"],
-            ),
-        ).fetchone()
-        enqueued += int(result[0]) if result is not None else 0
-    return enqueued
-
-
-# 服务 → task_diagnostic_refs 的 (task_type, 候选任务表) 映射；与迁移
-# 20261002T0630 的登记口径一致。asr 任务不登记诊断引用，恒为 None。
-_DIAGNOSTIC_REFS: dict[str, tuple[tuple[str, str], ...]] = {
-    "video_768p": (("generation_tasks", "VIDEO"),),
-    "video_768p_long": (("generation_tasks", "VIDEO"),),
-    "video_2k": (("generation_tasks", "VIDEO"),),
-    "oral": (("oral_tasks", "ORAL_VIDEO"),),
-    "first_frame": (("first_frame_tasks", "FIRST_FRAME_IMAGE"),),
-    "character": (
-        ("character_sheet_tasks", "CHARACTER_SHEET_IMAGE"),
-        ("character_generation_tasks", "CHARACTER_VIEW_IMAGE"),
-    ),
-}
-
-
-def _provider_request_id(conn: BusinessConnection, service: str, source_id: str) -> str | None:
-    """按主键查供应商请求号；查不到（含 asr 无登记）返回 None，不阻塞入队。"""
-    for task_type_key, task_type in _DIAGNOSTIC_REFS.get(service, ()):
-        found = conn.execute(
-            f"""
-            SELECT ref.request_id FROM task_diagnostic_refs ref
-            JOIN {task_type_key} task ON task.id = %s
-            WHERE ref.task_type = %s AND ref.task_id = task.id
-            LIMIT 1
-            """,  # noqa: S608 - 固定表名白名单
-            (source_id, task_type),
-        ).fetchone()
-        if found is not None:
-            return str(found["request_id"])
-    return None
+    return sum(bool(row[0]) for row in rows)
 
 
 def process_reconciliation_items(conn: BusinessConnection, *, limit: int = 50) -> dict[str, int]:
@@ -391,6 +279,19 @@ def process_reconciliation_items(conn: BusinessConnection, *, limit: int = 50) -
     return stats
 
 
+# 只允许以同一计费操作核对视频。列表与写入口共用，旧队列里的异主同号记录不能触发查询。
+GENERATION_ITEM_JOIN = """
+    (billing_operations bill
+     JOIN generation_tasks task ON task.id=bill.source_id
+     JOIN generation_batches batch ON batch.id=task.batch_id
+       AND batch.created_by_user_id=bill.user_id)
+    ON item.source_kind='generation' AND bill.service=ANY(%s)
+       AND bill.id=item.billing_operation_id AND bill.user_id=item.owner_user_id
+       AND bill.source_id=item.source_id AND bill.service=item.service
+       AND bill.billing_round=item.billing_round
+"""
+
+
 def list_reconciliation_items(
     conn: BusinessConnection,
     *,
@@ -412,12 +313,12 @@ def list_reconciliation_items(
     rows = conn.execute(
         f"""
         SELECT item.*, job.result_status AS generation_check_status,
-               (task.status='SUBMISSION_UNCERTAIN' AND task.superseded_by_task_id IS NULL
+               (bill.state='PENDING' AND task.status='SUBMISSION_UNCERTAIN'
+                AND task.superseded_by_task_id IS NULL
                 AND task.provider_task_id IS NOT NULL
                 AND trim(task.provider_task_id)<>'') AS can_verify_generation
         FROM billing_reconciliation_items AS item
-        LEFT JOIN generation_tasks AS task
-          ON item.source_kind='generation' AND task.id=item.source_id
+        LEFT JOIN {GENERATION_ITEM_JOIN}
         LEFT JOIN LATERAL (
             SELECT result_status FROM generation_task_operations
             WHERE task_id=task.id AND action='RECONCILE'
@@ -428,7 +329,7 @@ def list_reconciliation_items(
                  item.created_at, item.id
         LIMIT %s OFFSET %s
         """,  # noqa: S608 - fixed column list
-        (*params, limit, offset),
+        (list(VIDEO_SERVICES), *params, limit, offset),
     ).fetchall()
     total = conn.execute(
         f"SELECT COUNT(*) FROM billing_reconciliation_items AS item WHERE {where}",  # noqa: S608

@@ -33,7 +33,6 @@ from app import replica_pipeline as rp
 from app import replica_pipeline_confirm as confirm
 from app import replica_pipeline_generation as generation
 from app.auth import CurrentUser, Database, ReadDatabase, ShortAuthUser
-from app.billing_display import UNAMBIGUOUS_OPERATION_SQL
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection, BusinessRow
 from app.permissions import require_not_auditor
@@ -1216,7 +1215,7 @@ def _attach_review_material(
     reserved = 0
     if authorized_project_id is not None and (history_ids or analysis_id or first_frame_id):
         sums = conn.execute(
-            f"""
+            """
             WITH tasks AS (
                 SELECT id, created_by_user_id, 'analysis' AS service, id = %s AS linked
                 FROM analysis_tasks
@@ -1232,10 +1231,11 @@ def _attach_review_material(
                        AS settled,
                    COALESCE(SUM(CASE WHEN state NOT IN ('SUCCEEDED','CANCELLED','FAILED')
                        THEN reserved_credits END), 0) AS reserved
-            FROM candidates tasks JOIN billing_operations op ON op.source_id = tasks.id
+            FROM candidates tasks JOIN billing_task_facts op ON op.source_id = tasks.id
                 AND op.service = tasks.service AND op.user_id = tasks.created_by_user_id
             WHERE tasks.created_by_user_id = %s AND (tasks.linked OR tasks.matches = 1)
-              AND {UNAMBIGUOUS_OPERATION_SQL}
+              AND op.task_kind = CASE tasks.service
+                    WHEN 'analysis' THEN 'analysis_task' ELSE tasks.service END
             """,
             (
                 analysis_id,

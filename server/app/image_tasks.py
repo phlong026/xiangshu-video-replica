@@ -769,7 +769,14 @@ def enqueue_character_sheet_task(
             },
             commit=False,
         )
-    accept_operation(conn, user_id=actor.id, service="character", source_id=str(row["id"]), units=1)
+    accept_operation(
+        conn,
+        user_id=actor.id,
+        service="character",
+        source_kind="character_sheet_task",
+        source_id=str(row["id"]),
+        units=1,
+    )
     conn.commit()
     return cast(BusinessRow, row)
 
@@ -1681,6 +1688,7 @@ def complete_character_sheet_task(
             conn,
             prepared.lease.id,
             service="character",
+            source_kind="character_sheet_task",
             user_id=prepared.lease.created_by_user_id,
             units=1,
             succeeded=True,
@@ -2024,6 +2032,7 @@ def fail_image_task(
             conn,
             lease.id,
             service="first_frame" if table == "first_frame_tasks" else "character",
+            source_kind="character_sheet_task" if table == "character_sheet_tasks" else None,
             user_id=lease.created_by_user_id,
             units=0,
             succeeded=False,

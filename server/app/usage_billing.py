@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -21,6 +22,8 @@ from app.billing_catalog import (
 from app.db_portable import BusinessConnection, BusinessRow
 from app.sub_account_permissions import enforce_sub_account_feature
 from app.sub_account_quota import enforce_sub_account_quota
+
+_logger = logging.getLogger(__name__)
 
 
 def resolve_wallet_owner(conn: BusinessConnection, user_id: str) -> str:
@@ -44,6 +47,7 @@ def accept_operation(
     service: str,
     source_id: str,
     units: Decimal | str | int | float,
+    source_kind: str | None = None,
     billing_round: int = 1,
     submission_id: str | None = None,
     request_fingerprint: str = "",
@@ -59,15 +63,22 @@ def accept_operation(
     # A user-scoped lock also serializes free requests without a wallet row.
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("billing:user:" + user_id,))
     old = conn.execute(
-        "SELECT id, budget_units, request_fingerprint FROM billing_operations WHERE "
+        "SELECT id, budget_units, request_fingerprint, source_kind FROM billing_operations WHERE "
         "user_id=%s AND service=%s "
         "AND source_id=%s AND billing_round=%s",
         (user_id, service, source_id, billing_round),
     ).fetchone()
     if old:
+        kind = old["source_kind"]
+        if source_kind is not None and kind is None:
+            # 只为尚未标注来源的历史重放查证任务，正常受理直接使用不可变字段。
+            kind = conn.execute(
+                "SELECT task_kind FROM billing_task_facts WHERE id=%s", (old["id"],)
+            ).fetchone()[0]
         if (
             Decimal(str(old["budget_units"])) != amount(units)
             or old["request_fingerprint"] != request_fingerprint
+            or (source_kind is not None and kind != source_kind)
         ):
             raise HTTPException(
                 409,
@@ -188,8 +199,8 @@ def accept_operation(
         "INSERT INTO billing_operations(id,user_id,service,module,source_id,billing_round,"
         "submission_id,api_key_id,"
         "auth_source,pricing_snapshot_json,unit,budget_units,reserved_credits,funding_json,"
-        "request_fingerprint,collection_batch_id) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+        "request_fingerprint,collection_batch_id,source_kind) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
         (
             operation_id,
             user_id,
@@ -207,6 +218,7 @@ def accept_operation(
             json.dumps(funding),
             request_fingerprint,
             collection_batch_id,
+            source_kind,
         ),
     )
     if credits:
@@ -320,18 +332,35 @@ def _ledger(
 
 
 def latest_operation(
-    conn: BusinessConnection, source_id: str, *, services: tuple[str, ...], user_id: str | None
+    conn: BusinessConnection,
+    source_id: str,
+    *,
+    services: tuple[str, ...],
+    user_id: str | None,
+    source_kind: str | None = None,
 ) -> BusinessRow | None:
     # 轮次仅在同一操作人和业务范围内可比较，子账号使用自己的身份而非付款账号。
     allowed = list(services) or None
-    row: BusinessRow | None = conn.execute(
-        "SELECT id,state,billing_round,reserved_credits FROM billing_operations "
-        "WHERE source_id=%s AND (%s::text IS NULL OR user_id=%s) "
-        "AND (%s::text[] IS NULL OR service=ANY(%s::text[])) "
-        "ORDER BY billing_round DESC LIMIT 1",
-        (source_id, user_id, user_id, allowed, allowed),
-    ).fetchone()
-    return row
+    rows = conn.execute(
+        """SELECT DISTINCT ON (user_id, scope) id, state, billing_round, reserved_credits,
+                  user_id, CASE WHEN %s THEN 'video' ELSE COALESCE(task_kind, service) END AS scope
+           FROM billing_task_facts
+           WHERE source_id=%s AND (%s::text IS NULL OR user_id=%s)
+             AND (%s::text[] IS NULL OR service=ANY(%s::text[]))
+             AND (%s::text IS NULL OR task_kind=%s)
+           ORDER BY user_id, scope, billing_round DESC LIMIT 2""",
+        (
+            services == VIDEO_SERVICES,
+            source_id,
+            user_id,
+            user_id,
+            allowed,
+            allowed,
+            source_kind,
+            source_kind,
+        ),
+    ).fetchall()
+    return rows[0] if len(rows) == 1 else None
 
 
 def find_operation(
@@ -340,9 +369,14 @@ def find_operation(
     *,
     service: str | None = None,
     user_id: str | None = None,
+    source_kind: str | None = None,
 ) -> str | None:
     row = latest_operation(
-        conn, source_id, services=(service,) if service is not None else (), user_id=user_id
+        conn,
+        source_id,
+        services=(service,) if service is not None else (),
+        user_id=user_id,
+        source_kind=source_kind,
     )
     return str(row["id"]) if row else None
 
@@ -447,8 +481,11 @@ def finish_source(
     cancelled: bool = False,
     service: str | None = None,
     user_id: str | None = None,
+    source_kind: str | None = None,
 ) -> int | None:
-    operation_id = find_operation(conn, source_id, service=service, user_id=user_id)
+    operation_id = find_operation(
+        conn, source_id, service=service, user_id=user_id, source_kind=source_kind
+    )
     if operation_id is None:
         return None
     return finish_operation(
@@ -523,8 +560,25 @@ def begin_source_attempt(
     *,
     service: str | None = None,
     api_metadata: dict[str, str] | None = None,
+    user_id: str | None = None,
+    source_kind: str | None = None,
+    operation_id: str | None = None,
 ) -> str | None:
-    operation = find_operation(conn, source_id)
+    if operation_id is not None:
+        # 外呼可在调用方超时、开启下一轮后才返回，不能再取最新轮次。
+        match = conn.execute(
+            "SELECT id FROM billing_task_facts WHERE id=%s AND user_id=%s "
+            "AND source_id=%s AND task_kind=%s",
+            (operation_id, user_id, source_id, source_kind),
+        ).fetchone()
+        if not match:
+            raise RuntimeError("计费来源与已受理请求不一致")
+        operation: str | None = operation_id
+    elif source_kind == "video":
+        row = latest_operation(conn, source_id, services=VIDEO_SERVICES, user_id=user_id)
+        operation = str(row["id"]) if row else None
+    else:
+        operation = find_operation(conn, source_id, user_id=user_id, source_kind=source_kind)
     if operation is None:
         return None
     if api_metadata:
@@ -537,11 +591,21 @@ def begin_source_attempt(
 
 
 def complete_source_attempt(
-    conn: BusinessConnection, source_id: str, *, usage: float | int | None
+    conn: BusinessConnection,
+    source_id: str,
+    *,
+    usage: float | int | None,
+    service: str | None = None,
+    user_id: str | None = None,
 ) -> None:
-    operation = find_operation(conn, source_id)
-    if operation is None:
-        return
+    operation = find_operation(conn, source_id, service=service, user_id=user_id)
+    if operation:
+        complete_operation_attempt(conn, operation, usage=usage)
+
+
+def complete_operation_attempt(
+    conn: BusinessConnection, operation: str, *, usage: float | int | None
+) -> None:
     row = conn.execute(
         "SELECT id FROM billing_attempts WHERE operation_id=%s AND state='PENDING' "
         "ORDER BY created_at DESC,id DESC LIMIT 1",
@@ -551,50 +615,21 @@ def complete_source_attempt(
         complete_attempt(conn, attempt_id=str(row[0]), usage=usage)
 
 
-def _reconcile_first_frame_auxiliary_costs(conn: BusinessConnection, *, limit: int) -> None:
-    """Close orphaned checks without inventing provider usage or customer charges.
-
-    First-frame quality calls are bounded to 60 seconds. Require thirty minutes
-    since both the call and task/operation completion, with no task lease. Lock
-    the source task as well as the attempt so a concurrent state change cannot
-    reopen work between eligibility and publication; skip busy rows entirely.
-    Primary image submissions and uncertain/running tasks remain untouched.
-    """
-    conn.execute(
-        """WITH stale AS (
-            SELECT a.id FROM first_frame_tasks t
-            JOIN billing_operations o ON o.source_id=t.id AND o.user_id=t.created_by_user_id
-            JOIN billing_attempts a ON a.operation_id=o.id
-            WHERE o.service='first_frame' AND o.state IN ('SUCCEEDED','FAILED','CANCELLED')
-              AND o.completed_at < now()-interval '30 minutes'
-              AND t.status IN ('SUCCEEDED','FAILED')
-              AND t.locked_by IS NULL AND t.locked_until IS NULL
-              AND t.completed_at::timestamptz < now()-interval '30 minutes'
-              AND t.updated_at::timestamptz < now()-interval '30 minutes'
-              AND a.service='quality_inspection' AND a.state='PENDING'
-              AND a.usage IS NULL AND a.cost_fen IS NULL
-              AND a.created_at < now()-interval '30 minutes'
-            ORDER BY a.created_at,a.id LIMIT %s
-            FOR UPDATE OF t,a SKIP LOCKED
-        ) UPDATE billing_attempts a SET state='UNKNOWN',completed_at=now()
-          FROM stale WHERE a.id=stale.id AND a.state='PENDING'""",
-        (max(0, limit),),
-    )
-
-
-def _reconcile_source_review_costs(conn: BusinessConnection, *, limit: int) -> None:
-    """收口进程中断遗留的源片复核成本，不猜用量、不改变客户结算。"""
+def _reconcile_review_costs(conn: BusinessConnection, *, limit: int) -> None:
+    """收口进程中断遗留的首帧与源片复核成本，不猜用量、不改变客户结算。"""
     remaining = max(0, limit)
-    # 两类源片任务共用总上限；表名仅来自固定白名单，不接收调用者输入。
-    for table in ("analysis_tasks", "replica_prompt_tasks"):
+    # 保留首帧单独限额，两类源片共用另一份限额。
+    for kind in ("first_frame", "analysis_task", "replica_prompt_task"):
+        table = _RECONCILE_SOURCES[kind][0]
         if remaining == 0:
             break
         closed = conn.execute(
             f"""WITH stale AS (
                 SELECT a.id FROM {table} t
-                JOIN billing_operations o ON o.source_id=t.id AND o.user_id=t.created_by_user_id
+                JOIN billing_task_facts o ON o.source_id=t.id AND o.user_id=t.created_by_user_id
+                  AND o.task_kind=%s
                 JOIN billing_attempts a ON a.operation_id=o.id
-                WHERE o.service='analysis' AND o.state IN ('SUCCEEDED','FAILED','CANCELLED')
+                WHERE o.state IN ('SUCCEEDED','FAILED','CANCELLED')
                   AND o.completed_at < now()-interval '30 minutes'
                   AND t.status IN ('SUCCEEDED','FAILED')
                   AND t.locked_by IS NULL AND t.locked_until IS NULL
@@ -608,24 +643,96 @@ def _reconcile_source_review_costs(conn: BusinessConnection, *, limit: int) -> N
             ) UPDATE billing_attempts a SET state='UNKNOWN',completed_at=now()
               FROM stale WHERE a.id=stale.id AND a.state='PENDING'
               RETURNING a.id""",  # noqa: S608 - 固定任务表白名单
-            (remaining,),
+            (
+                kind,
+                remaining,
+            ),
         ).fetchall()
-        remaining -= len(closed)
+        if kind != "first_frame":
+            remaining -= len(closed)
 
 
-def _reconcile_table_for(service: str) -> str | None:
-    return {
-        "analysis": "analysis_tasks",
-        "rewrite": "script_rewrite_tasks",
-        "asr": "script_from_audio_tasks",
-        "character": "character_sheet_tasks",
-        "first_frame": "first_frame_tasks",
-        "avatar_clone": "oral_avatars",
-        "voice_clone": "oral_voices",
-        "link_resolution": "viral_link_resolution_receipts",
-        "prompt_optimize": "prompt_optimization_receipts",
-        "quality_inspection": "source_frame_tasks",
-    }.get(service)
+# 扫描和锁内复核共用一份来源、操作人和终态条件。仅允许下列固定 SQL。
+_COMPLETE = "t.status IN ('SUCCEEDED','FAILED','CANCELLED')"
+_UNCERTAIN = "t.status IN ('SUCCEEDED','FAILED','CANCELLED','SUBMISSION_UNCERTAIN')"
+_CLONE = "t.status IN ('READY','FAILED') OR t.submission_state='SUBMISSION_UNKNOWN'"
+# 旧版代重试沿用原任务，按全源轮号递增。每个历史轮须唯一且失败，首轮归原人。
+REWRITE_BILLING_MATCH = """
+(
+    o.id=t.billing_operation_id OR (
+        t.billing_operation_id IS NULL AND o.service='rewrite' AND o.state='PENDING'
+        AND (
+            o.user_id=t.created_by_user_id OR (
+                o.billing_round>1 AND t.attempt>=o.billing_round-1
+                AND EXISTS (SELECT FROM users u WHERE u.id=o.user_id AND u.role='admin')
+                AND EXISTS (
+                    SELECT FROM billing_operations prev
+                    LEFT JOIN users actor ON actor.id=prev.user_id
+                    WHERE prev.service='rewrite' AND prev.source_id=t.id
+                      AND prev.id<>o.id
+                    HAVING count(*)=o.billing_round-1
+                       AND count(DISTINCT prev.billing_round) FILTER (
+                           WHERE prev.billing_round BETWEEN 1 AND o.billing_round-1
+                             AND prev.state='FAILED'
+                             AND (prev.user_id=t.created_by_user_id
+                                  OR (prev.billing_round>1 AND actor.role='admin'))
+                       )=o.billing_round-1
+                )
+            )
+        )
+    )
+)
+"""
+_RECONCILE_SOURCES = {
+    "analysis_task": ("analysis_tasks", "t.created_by_user_id=o.user_id", _COMPLETE),
+    "replica_prompt_task": (
+        "replica_prompt_tasks",
+        "t.created_by_user_id=o.user_id",
+        "t.status IN ('SUCCEEDED','FAILED')",
+    ),
+    "rewrite": ("script_rewrite_tasks", REWRITE_BILLING_MATCH, _UNCERTAIN),
+    "asr": (
+        "script_from_audio_tasks",
+        "t.created_by_user_id=o.user_id",
+        "t.status IN ('FAILED','CANCELLED','SUBMISSION_UNCERTAIN') OR "
+        "(t.status='SUCCEEDED' AND t.result_json::jsonb->>'duration_sec' IS NOT NULL)",
+    ),
+    "character_sheet_task": ("character_sheet_tasks", "t.created_by_user_id=o.user_id", _UNCERTAIN),
+    "character_generation_task": (
+        "character_generation_tasks",
+        "t.created_by=o.user_id",
+        _COMPLETE,
+    ),
+    "first_frame": (
+        "first_frame_tasks",
+        "t.created_by_user_id=o.user_id",
+        "t.status IN ('FAILED','CANCELLED') OR (t.status='SUBMISSION_UNCERTAIN' AND "
+        "NOT EXISTS (SELECT FROM replica_pipeline_tasks p WHERE p.first_frame_task_id=t.id "
+        "AND p.stage_detail ? 'totalAuthorization'))",
+    ),
+    "avatar_clone": ("oral_avatars", "t.owner_user_id=o.user_id", _CLONE),
+    "voice_clone": ("oral_voices", "t.owner_user_id=o.user_id", _CLONE),
+    "link_resolution": (
+        "viral_link_resolution_receipts",
+        "t.owner_user_id=o.user_id",
+        "t.status IN ('SUCCEEDED','FAILED_SAFE','UNCERTAIN')",
+    ),
+    "prompt_optimize": (
+        "prompt_optimization_receipts",
+        "t.owner_user_id=o.user_id",
+        "t.status IN ('SUCCEEDED','FAILED','NEEDS_INPUT','SUBMISSION_UNCERTAIN')",
+    ),
+    "quality_inspection": (
+        "source_frame_tasks",
+        "t.created_by_user_id=o.user_id",
+        "t.status IN ('SUCCEEDED','FAILED')",
+    ),
+}
+_SOURCE_CASES = " ".join(
+    f"WHEN '{kind}' THEN EXISTS (SELECT FROM {table} t WHERE t.id=o.source_id "
+    f"AND {owner} AND ({eligible}))"
+    for kind, (table, owner, eligible) in _RECONCILE_SOURCES.items()
+)
 
 
 def finalize_pending_operation(
@@ -644,43 +751,57 @@ def finalize_pending_operation(
     """
     conn.execute("SAVEPOINT billing_reconcile_item")
     try:
+        fact = conn.execute(
+            "SELECT task_kind,user_id FROM billing_task_facts WHERE id=%s AND service=%s "
+            "AND source_id=%s AND state='PENDING' FOR UPDATE",
+            (operation_id, service, source_id),
+        ).fetchone()
+        if not fact or not fact["task_kind"] or not fact["user_id"]:
+            return False
         if service in VIDEO_SERVICES or service == "oral":
             from app.internal_billing import finalize_internal_billing, finalize_oral_billing
 
-            if service == "oral":
-                result = finalize_oral_billing(conn, oral_task_id=source_id)
-                return result.transaction_type is not None
-            status = conn.execute(
-                "SELECT status FROM generation_tasks WHERE id=%s", (source_id,)
+            oral = service == "oral"
+            task = conn.execute(
+                "SELECT status FROM oral_tasks WHERE id=%s AND owner_user_id=%s FOR UPDATE"
+                if oral
+                else "SELECT t.status FROM generation_tasks t "
+                "JOIN generation_batches b ON b.id=t.batch_id "
+                "WHERE t.id=%s AND b.created_by_user_id=%s FOR UPDATE OF t",
+                (source_id, fact["user_id"]),
             ).fetchone()
-            if status is None:
+            if not task or task["status"] not in {"SUCCEEDED", "FAILED", "CANCELLED"}:
                 return False
-            task_status = str(status[0])
-            result = finalize_internal_billing(
+            latest = latest_operation(
                 conn,
-                task_id=source_id,
-                outcome="success"
-                if task_status == "SUCCEEDED"
-                else "cancelled"
-                if task_status == "CANCELLED"
-                else "failed",
+                source_id,
+                services=("oral",) if oral else VIDEO_SERVICES,
+                user_id=fact["user_id"],
             )
+            if not latest or latest["id"] != operation_id:
+                return False
+            if oral:
+                result = finalize_oral_billing(conn, oral_task_id=source_id)
+            else:
+                result = finalize_internal_billing(
+                    conn,
+                    task_id=source_id,
+                    outcome="success"
+                    if task["status"] == "SUCCEEDED"
+                    else "cancelled"
+                    if task["status"] == "CANCELLED"
+                    else "failed",
+                )
             return result.transaction_type is not None
-        table = _reconcile_table_for(service)
-        if table is None:
+        source = _RECONCILE_SOURCES.get(fact["task_kind"])
+        if not source:
             return False
+        table, owner, eligible = source
         task = conn.execute(
-            f"SELECT * FROM {table} WHERE id=%s FOR UPDATE",
-            (source_id,),  # noqa: S608 - fixed table map
+            f"SELECT t.* FROM {table} t JOIN billing_operations o ON t.id=o.source_id "  # noqa: S608
+            f"AND {owner} WHERE o.id=%s AND ({eligible}) FOR UPDATE OF t",
+            (operation_id,),
         ).fetchone()
-        if task is None and service == "character":
-            task = conn.execute(
-                "SELECT * FROM character_generation_tasks WHERE id=%s FOR UPDATE", (source_id,)
-            ).fetchone()
-        if task is None and service == "analysis":
-            task = conn.execute(
-                "SELECT * FROM replica_prompt_tasks WHERE id=%s FOR UPDATE", (source_id,)
-            ).fetchone()
         if task is None:
             return False
         status = str(task["status"])
@@ -725,6 +846,7 @@ def finalize_pending_operation(
         return False
     except Exception:
         conn.execute("ROLLBACK TO SAVEPOINT billing_reconcile_item")
+        _logger.exception("计费对账失败 operation_id=%s service=%s", operation_id, service)
         return False
     finally:
         conn.execute("RELEASE SAVEPOINT billing_reconcile_item")
@@ -758,8 +880,7 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
     Stopped, undelivered operations release credits independently of supplier costs.
     Recoverable in-flight requests stay pending. No HTTP polling is billed.
     """
-    _reconcile_first_frame_auxiliary_costs(conn, limit=limit)
-    _reconcile_source_review_costs(conn, limit=limit)
+    _reconcile_review_costs(conn, limit=limit)
     # 人工重新入队可能清掉任务检查点，仍需按成本元数据收尾中断的后台解析。
     media_refreshes = conn.execute(
         "SELECT o.id FROM billing_operations o WHERE o.state='PENDING' "
@@ -818,7 +939,7 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
         "completed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP "
         "WHERE status='PREPARED' AND lease_expires_at::timestamptz<now() "
         "AND EXISTS(SELECT 1 FROM billing_operations o WHERE o.source_id=t.id "
-        "AND o.service='link_resolution' AND o.state='PENDING')"
+        "AND o.service='link_resolution' AND o.user_id=t.owner_user_id AND o.state='PENDING')"
     )
     # Expired paid requests are never requeued. Pending work has not been sent.
     conn.execute(
@@ -829,44 +950,21 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
         "WHERE status='RUNNING' AND lease_expires_at::timestamptz<now()"
     )
     operations = conn.execute(
-        """SELECT o.id,o.service,o.source_id FROM billing_operations o WHERE o.state='PENDING'
-        AND (
-          EXISTS(SELECT 1 FROM generation_tasks t WHERE t.id=o.source_id AND (t.status IN
-            ('FAILED','CANCELLED') OR (t.status='SUCCEEDED' AND t.actual_output_seconds IS
-            NOT NULL)))
-          OR EXISTS(SELECT 1 FROM oral_tasks t WHERE t.id=o.source_id AND (t.status IN
-            ('FAILED','CANCELLED') OR (t.status='SUCCEEDED' AND t.duration_sec IS NOT NULL
-            AND t.result_asset_id IS NOT NULL)))
-          OR EXISTS(SELECT 1 FROM analysis_tasks t WHERE t.id=o.source_id AND t.status IN
-            ('SUCCEEDED','FAILED','CANCELLED'))
-          OR EXISTS(SELECT 1 FROM replica_prompt_tasks t WHERE t.id=o.source_id AND t.status IN
-            ('SUCCEEDED','FAILED'))
-          OR EXISTS(SELECT 1 FROM script_rewrite_tasks t WHERE t.id=o.source_id AND t.status
-            IN ('SUCCEEDED','FAILED','CANCELLED','SUBMISSION_UNCERTAIN'))
-          OR EXISTS(SELECT 1 FROM script_from_audio_tasks t WHERE t.id=o.source_id AND
-            (t.status IN ('FAILED','CANCELLED','SUBMISSION_UNCERTAIN') OR (t.status='SUCCEEDED' AND
-            t.result_json::jsonb->>'duration_sec' IS NOT NULL)))
-          OR EXISTS(SELECT 1 FROM character_sheet_tasks t WHERE t.id=o.source_id AND t.status
-            IN ('SUCCEEDED','FAILED','CANCELLED','SUBMISSION_UNCERTAIN'))
-          OR EXISTS(SELECT 1 FROM character_generation_tasks t WHERE t.id=o.source_id AND
-            t.status IN ('SUCCEEDED','FAILED','CANCELLED'))
-          OR EXISTS(SELECT 1 FROM first_frame_tasks t WHERE t.id=o.source_id AND (
-            t.status IN ('FAILED','CANCELLED') OR (t.status='SUBMISSION_UNCERTAIN' AND
-            NOT EXISTS(SELECT 1 FROM replica_pipeline_tasks p WHERE p.first_frame_task_id=t.id
-              AND p.stage_detail ? 'totalAuthorization'))))
-          OR EXISTS(SELECT 1 FROM oral_avatars t WHERE t.id=o.source_id AND t.status IN
-            ('READY','FAILED') OR t.id=o.source_id AND t.submission_state='SUBMISSION_UNKNOWN')
-          OR EXISTS(SELECT 1 FROM oral_voices t WHERE t.id=o.source_id AND t.status IN
-            ('READY','FAILED') OR t.id=o.source_id AND t.submission_state='SUBMISSION_UNKNOWN')
-          OR EXISTS(SELECT 1 FROM source_frame_tasks t WHERE t.id=o.source_id AND t.status IN
-            ('SUCCEEDED','FAILED'))
-          OR EXISTS(SELECT 1 FROM viral_link_resolution_receipts t WHERE t.id=o.source_id AND
-            t.status IN ('SUCCEEDED','FAILED_SAFE','UNCERTAIN'))
-          OR EXISTS(SELECT 1 FROM prompt_optimization_receipts t WHERE t.id=o.source_id AND
-            t.status IN ('SUCCEEDED','FAILED','NEEDS_INPUT','SUBMISSION_UNCERTAIN'))
-        ) ORDER BY o.created_at,o.id LIMIT %s
-        FOR UPDATE OF o SKIP LOCKED""",
-        (limit,),
+        f"""SELECT o.id,o.service,o.source_id FROM billing_task_facts o
+        WHERE o.state='PENDING' AND CASE
+          WHEN o.service=ANY(%s) THEN EXISTS (
+            SELECT FROM generation_tasks t JOIN generation_batches b ON b.id=t.batch_id
+            WHERE t.id=o.source_id AND b.created_by_user_id=o.user_id AND (t.status IN
+            ('FAILED','CANCELLED') OR (t.status='SUCCEEDED' AND
+            t.actual_output_seconds IS NOT NULL)))
+          WHEN o.service='oral' THEN EXISTS (
+            SELECT FROM oral_tasks t WHERE t.id=o.source_id AND t.owner_user_id=o.user_id AND
+            (t.status IN ('FAILED','CANCELLED') OR (t.status='SUCCEEDED' AND t.duration_sec
+             IS NOT NULL AND t.result_asset_id IS NOT NULL)))
+          ELSE CASE o.task_kind {_SOURCE_CASES} ELSE FALSE END
+        END ORDER BY o.created_at,o.id LIMIT %s
+        FOR UPDATE OF o SKIP LOCKED""",  # noqa: S608 - fixed source map
+        (list(VIDEO_SERVICES), limit),
     ).fetchall()
     settled = media_settled + len(stale) + len(searches)
     for operation in operations:

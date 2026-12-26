@@ -369,7 +369,11 @@ def test_customer_and_admin_ledgers_share_causal_order_and_pagination(pricing_cl
 def test_image_billing_and_customer_service_filter_share_settled_evidence(
     pricing_client, route_state
 ):
-    from app.control_routes import image_task_billing
+    from app.control_routes import _task_billing
+
+    def image_task_billing(conn, *, task_id, user_id):
+        key = (task_id, user_id, "CHARACTER_SHEET_IMAGE")
+        return _task_billing(conn, {key}).get(key, (0, None, None))[:2]
 
     customer, uid = account(pricing_client)
     with psycopg.connect(route_state) as raw:
@@ -380,7 +384,12 @@ def test_image_billing_and_customer_service_filter_share_settled_evidence(
             "VALUES('character',true,5,1)"
         )
         op = accept_operation(
-            conn, user_id=uid, service="character", source_id="image-task", units=1
+            conn,
+            user_id=uid,
+            service="character",
+            source_id="image-task",
+            units=1,
+            source_kind="character_sheet_task",
         )
         record_attempt(conn, operation_id=op, attempt_key="first", usage=1)
         record_attempt(conn, operation_id=op, attempt_key="retry", usage=1)
@@ -1957,6 +1966,30 @@ def test_actual_tikhub_transport_is_attributed_to_user_or_platform(client, route
             (None, Decimal("0.0125")),
         ]
         assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone()[0] == 0
+
+
+def test_meter_uses_frozen_operation_even_after_retry(client, route_state):
+    from app.billing_meter import billing_context, meter_call
+
+    _, uid = account(client, "meter_round")
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute("UPDATE wallets SET available_credits=100 WHERE user_id=%s", (uid,))
+        args = dict(user_id=uid, service="viral_data", source_id="round", units=1)
+        first = accept_operation(conn, **args)
+        finish_operation(conn, operation_id=first, units=0, succeeded=False)
+        accept_operation(conn, **args, billing_round=2)
+    with billing_context("round", user_id=uid, source_kind="viral_data", operation_id=first):
+        with meter_call("viral_data"):
+            pass
+    with (
+        pytest.raises(RuntimeError, match="计费来源"),
+        billing_context("round", user_id="other", source_kind="viral_data", operation_id=first),
+        meter_call("viral_data"),
+    ):
+        pytest.fail("异主计费不应发出调用")
+    with psycopg.connect(route_state) as raw:
+        assert raw.execute("SELECT operation_id FROM billing_attempts").fetchall() == [(first,)]
 
 
 def test_douyin_refresh_records_metered_provider_call(client, route_state):

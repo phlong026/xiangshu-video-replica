@@ -1293,11 +1293,13 @@ def test_password_customer_xiaohongshu_resolution_import_and_replay_on_postgres(
         )
 
 
-@pytest.mark.parametrize("failure", ["lease", "verification", "storage"])
+@pytest.mark.parametrize("failure", ["lease", "verification", "storage", "collision", "success"])
 def test_link_media_failure_finishes_receipt_and_refunds(client, route_state, monkeypatch, failure):
     import app.viral_import_routes as routes
+    from app.db_portable import BusinessConnection
     from app.storage import FakeStorageAdapter, StorageBackendUnavailable
-    from app.viral_link import ResolvedViralLink
+    from app.usage_billing import accept_operation
+    from app.viral_link import ResolvedViralLink, ViralLinkError
     from app.viral_media_preparation import ViralMediaLeaseLost
     from app.viral_tikhub import ViralSourceError
 
@@ -1310,12 +1312,33 @@ def test_link_media_failure_finishes_receipt_and_refunds(client, route_state, mo
             "VALUES('link_resolution',true,5,2)"
         )
         conn.execute("UPDATE wallets SET available_credits=20 WHERE user_id=%s", (user["user_id"],))
+        if failure in {"collision", "success"}:
+            ids = iter(["shared-receipt", "lease-1", "replay-receipt", "lease-2"])
+            monkeypatch.setattr(routes, "uuid4", lambda: next(ids))
+            conn.execute(
+                "INSERT INTO users(id,username,display_name,role) "
+                "VALUES('other','other','Other','user')"
+            )
+            conn.execute(
+                "INSERT INTO wallets(user_id,available_credits,reserved_credits) "
+                "VALUES('other',20,0)"
+            )
+            accept_operation(
+                BusinessConnection.postgres(conn),
+                user_id="other",
+                service="link_resolution",
+                source_id="shared-receipt",
+                billing_round=2,
+                units=1,
+            )
 
     class Resolver:
         calls = 0
 
         def resolve(self, url, *, purpose):
             self.calls += 1
+            if failure == "collision":
+                raise ViralLinkError(503, "LINK_FAILED", "解析失败", retryable=False)
             return ResolvedViralLink(
                 platform="douyin",
                 video_id="failed-media",
@@ -1345,17 +1368,40 @@ def test_link_media_failure_finishes_receipt_and_refunds(client, route_state, mo
         routes, "get_media_storage", lambda conn: FakeStorageAdapter(provider="cos", bucket="test")
     )
     monkeypatch.setattr(routes, "ViralMediaPipeline", Pipeline)
+    if failure == "success":
+        monkeypatch.setattr(routes, "preflight_resolved_media", lambda *args, **kwargs: 10000)
     headers = {
         "Authorization": "Bearer " + session["session_token"],
         "Idempotency-Key": f"media-{failure}",
     }
     body = {"url": "https://v.douyin.com/test-media", "purpose": "replica"}
     result = client.post("/api/viral/link-resolutions", headers=headers, json=body)
-    assert result.status_code == 503, result.text
+    assert result.status_code == (200 if failure == "success" else 503), result.text
     assert "private-token" not in result.text
     replay = client.post("/api/viral/link-resolutions", headers=headers, json=body)
     assert replay.json() == result.json() and resolver.calls == 1
     with psycopg.connect(route_state) as conn:
+        if failure in {"collision", "success"}:
+            assert conn.execute(
+                "SELECT state,charged_credits FROM billing_operations WHERE user_id='other'"
+            ).fetchone() == ("PENDING", 0)
+            assert conn.execute(
+                "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='other'"
+            ).fetchone() == (15, 5)
+            assert conn.execute(
+                "SELECT o.user_id,a.state,a.usage FROM billing_attempts a "
+                "JOIN billing_operations o ON o.id=a.operation_id"
+            ).fetchall() == [
+                (user["user_id"], "ACTUAL", 1)
+                if failure == "success"
+                else (user["user_id"], "UNKNOWN", None)
+            ]
+        if failure == "success":
+            assert conn.execute(
+                "SELECT state,charged_credits FROM billing_operations WHERE user_id=%s",
+                (user["user_id"],),
+            ).fetchone() == ("SUCCEEDED", 5)
+            return
         assert (
             conn.execute(
                 "SELECT status FROM viral_link_resolution_receipts WHERE owner_user_id=%s",

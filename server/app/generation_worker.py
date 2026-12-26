@@ -361,7 +361,9 @@ def _run_pg_source_frame_once(
                 shared_inspector=shared_inspector,
             )
         with (
-            billing_context(lease.id),
+            billing_context(
+                lease.id, user_id=lease.created_by_user_id, source_kind="quality_inspection"
+            ),
             external_call_context("SOURCE_FRAME", lease.id, attempt=lease.attempt),
         ):
             stored = perform_source_frame_extraction(
@@ -1024,7 +1026,9 @@ def _run_video_task(
             )
         # 付费外呼在准备事务提交后进行；发布事务内再次校验成本回执。
         with (
-            billing_context(lease.id),
+            billing_context(
+                lease.id, user_id=lease.created_by_user_id, source_kind=f"{family}_task"
+            ),
             external_call_context(family.upper(), lease.id, attempt=lease.attempt),
         ):
             if isinstance(lease, ReplicaPromptTaskLease):
@@ -1115,7 +1119,12 @@ def _run_oral(
         from app.usage_billing import begin_source_attempt
 
         with _worker_transaction() as conn:
-            oral_attempt_id = begin_source_attempt(conn, prepared_oral.record_id)
+            oral_attempt_id = begin_source_attempt(
+                conn,
+                prepared_oral.record_id,
+                source_kind=prepared_oral.billing_service,
+                user_id=str(prepared_oral.row["owner_user_id"]),
+            )
     if resolved_oral_vendor is None:
         oral_result = _oral_settings_failure(prepared_oral.kind)
     else:
@@ -1223,7 +1232,11 @@ def _run_reconcile(
                 ),
             )
         with (
-            billing_context(reconcile_lease.task_id),
+            billing_context(
+                reconcile_lease.task_id,
+                user_id=reconcile_work.created_by_user_id,
+                source_kind="video",
+            ),
             external_call_context(
                 "VIDEO", reconcile_lease.task_id, attempt=reconcile_lease.attempt
             ),
@@ -1346,7 +1359,11 @@ def _run_first_frame(
                 if receipt_cost["status"] == "PENDING":
                     first_frame_cost_id = receipt_cost_id
         with (
-            billing_context(first_frame_lease.id),
+            billing_context(
+                first_frame_lease.id,
+                user_id=first_frame_lease.created_by_user_id,
+                source_kind="first_frame",
+            ),
             external_call_context(
                 "FIRST_FRAME_IMAGE",
                 first_frame_lease.id,
@@ -1605,7 +1622,9 @@ def run_pg_worker_once(
         if (lease := claim(acquire_generation_work)) is not None:
             try:
                 with (
-                    billing_context(str(lease["id"])),
+                    billing_context(
+                        str(lease["id"]), user_id=lease["created_by_user_id"], source_kind="video"
+                    ),
                     external_call_context("VIDEO", str(lease["id"]), attempt=lease["attempt"]),
                 ):
                     _run_pg_generation_step(

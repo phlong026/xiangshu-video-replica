@@ -22,7 +22,9 @@ from app.admin_write_contract import (
     AdminWriteContract,
     http_error,
 )
+from app.billing_catalog import VIDEO_SERVICES
 from app.billing_reconciliation import (
+    GENERATION_ITEM_JOIN,
     enqueue_stuck_billing_operations,
     list_reconciliation_items,
     process_reconciliation_items,
@@ -133,21 +135,17 @@ def verify_generation(
     def business(raw: psycopg.Connection, _request_id: str) -> dict[str, object]:
         conn = BusinessConnection.postgres(raw)
         item = conn.execute(
-            """
+            f"""
             SELECT task.id, task.batch_id, batch.project_id
             FROM billing_reconciliation_items AS item
-            JOIN billing_operations AS bill ON bill.id = item.billing_operation_id
-            JOIN generation_tasks AS task ON task.id = item.source_id
-            JOIN generation_batches AS batch ON batch.id = task.batch_id
-            WHERE item.id = %s AND item.source_kind = 'generation'
-              AND item.reason = 'UNKNOWN_TIMEOUT' AND item.state <> 'RESOLVED'
-              AND bill.state = 'PENDING' AND bill.service = item.service
-              AND bill.source_id = task.id AND bill.billing_round = item.billing_round
+            JOIN {GENERATION_ITEM_JOIN}
+            WHERE item.id = %s AND item.reason = 'UNKNOWN_TIMEOUT'
+              AND item.state <> 'RESOLVED' AND bill.state = 'PENDING'
               AND task.status = 'SUBMISSION_UNCERTAIN' AND task.superseded_by_task_id IS NULL
               AND task.provider_task_id IS NOT NULL AND trim(task.provider_task_id) <> ''
             FOR UPDATE OF task
-            """,
-            (item_id,),
+            """,  # noqa: S608 - fixed generation ownership join
+            (list(VIDEO_SERVICES), item_id),
         ).fetchone()
         if item is None:
             raise http_error(

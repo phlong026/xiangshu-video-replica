@@ -796,6 +796,7 @@ def prepare_reconcile(raw: psycopg.Connection) -> generation.PreparedReconcileOp
 def test_reconcile_takeover_fences_old_query_and_result(paid_dsn: str) -> None:
     with psycopg.connect(paid_dsn, connect_timeout=5) as raw:
         work = prepare_reconcile(raw)
+        assert work.created_by_user_id == OWNER.id
         first = work.lease
         conn = BusinessConnection.postgres(raw)
         raw.execute("UPDATE generation_task_operations SET locked_until='2000-01-01 00:00:00'")
@@ -907,6 +908,17 @@ def test_same_source_does_not_move_another_operation(paid_dsn: str, target: str)
         )
         own = accept_operation(conn, user_id=OWNER.id, service="character", source_id=ref, units=1)
         if target == "cost":
+            # 旧账没有类别，必须由唯一的实际人物任务确认。不能用异主同号或视频代替。
+            check.execute("""
+                INSERT INTO person_identities(id,owner_user_id,display_name,authorization_status,
+                    source_quality_status,status,created_by)
+                VALUES ('i','paid-owner','人物','AUTHORIZED','PASSED','ACTIVE','paid-owner');
+                INSERT INTO character_sheet_tasks(id,created_by_user_id,identity_id,idempotency_key,
+                    request_hash,request_json,operation,source_storage_uri,source_content_type,
+                    source_sha256,source_size_bytes,status)
+                VALUES ('same-1','paid-owner','i','ik','rh','{}','CREATE','fake://photo.png',
+                    'image/png',repeat('f',64),9,'RUNNING')
+            """)
             record_id = begin_operation_cost(
                 conn,
                 source_type="character_sheet_task",

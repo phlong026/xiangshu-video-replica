@@ -2969,6 +2969,7 @@ def enqueue_video_task(
         conn,
         user_id=created_by_user_id,
         service="analysis",
+        source_kind=f"{family}_task",
         source_id=task_id,
         units=1,
         pricing_snapshot=pricing_snapshot,

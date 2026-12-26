@@ -1215,6 +1215,15 @@ def test_pg_first_frame_quality_transport_records_parent_cost(pg_state: str, mon
             units=1,
         )
 
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="u1",
+            service="rewrite",
+            source_id="quality-cost",
+            units=1,
+            billing_round=2,
+        )
+
     class Transport:
         def post(self, *args, **kwargs):
             return b'{"choices":[{"message":{"content":"{}"}}]}', {}
@@ -1245,10 +1254,11 @@ def test_pg_first_frame_quality_transport_records_parent_cost(pg_state: str, mon
     assert (
         _one(
             pg_state,
-            "SELECT source_id FROM billing_operations WHERE id=(SELECT operation_id "
+            "SELECT service FROM billing_operations WHERE source_id='quality-cost' "
+            "AND id=(SELECT operation_id "
             "FROM billing_attempts WHERE service='quality_inspection')",
         )
-        == "quality-cost"
+        == "first_frame"
     )
 
 

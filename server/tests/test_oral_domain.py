@@ -3043,6 +3043,43 @@ def test_create_oral_task_rejects_unready_assets(scene: str) -> None:
         )
 
 
+def test_oral_billing_uses_task_owner(scene: str, fake_source_storage: FakeSourceStorage) -> None:
+    from app.usage_billing import accept_operation
+
+    avatar_id, voice_id = _seed_ready_assets()
+    task = _create_task(
+        actor=actor(),
+        identity_id="ident-1",
+        avatar_id=avatar_id,
+        voice_id=voice_id,
+        mode="TTS",
+        title="取消任务",
+        script_text="文案",
+        audio_asset_id=None,
+        subtitle=None,
+        idempotency_key="oral-cancel-billing",
+        vendor=make_vendor()[0],
+    )
+    with pg_transaction() as raw:
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="employee_2",
+            service="oral",
+            source_id=task.task_id,
+            units=2,
+            billing_round=2,
+        )
+    _cancel_task(task_id=task.task_id, actor=actor())
+    rows = _fetchall(
+        "SELECT user_id,state FROM billing_operations WHERE source_id=%s ORDER BY billing_round",
+        (task.task_id,),
+    )
+    assert [(row[0], row[1]) for row in rows] == [
+        ("employee_1", "CANCELLED"),
+        ("employee_2", "PENDING"),
+    ]
+
+
 @pytest.mark.parametrize("mode", ["TTS", "AUDIO"])
 def test_oral_billing_cancel_releases_once_and_success_settles_once(
     scene: str, fake_source_storage: FakeSourceStorage, mode: str
@@ -3776,6 +3813,7 @@ def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
     scene: str, kind: str, expired: bool
 ):
     from app.oral_worker import OralLeaseLostError, OralWorkResult, finalize_oral_work
+    from app.usage_billing import accept_operation
 
     _exec(
         "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES(%s,true,7)",
@@ -3801,6 +3839,15 @@ def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
             idempotency_key="paid-clone",
         )
     assert _wallet("employee_1") == (13, 7)
+    with pg_transaction() as raw:
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="employee_2",
+            service=f"{kind}_clone",
+            source_id=started.task_id,
+            units=1,
+            billing_round=2,
+        )
     lease = _claim("clone-worker")
     assert lease is not None
     if expired:
@@ -3816,6 +3863,7 @@ def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
                 BusinessConnection.postgres(raw), lease=lease, result=OralWorkResult("uncertain")
             )
     assert _wallet("employee_1") == (20, 0)
+    assert _wallet("employee_2") == (13, 7)
     with pytest.raises(OralLeaseLostError):
         with pg_transaction() as raw:
             finalize_oral_work(
@@ -4298,6 +4346,8 @@ def test_oral_outputs_use_existing_authorized_cloud_namespaces(
 def test_generation_worker_completes_oral_task_and_settles_once(
     scene: str, fake_source_storage: FakeSourceStorage
 ) -> None:
+    from app.usage_billing import accept_operation
+
     avatar_id, voice_id = _seed_ready_assets()
     vendor, transport = make_vendor()
     transport.on("POST", "/api/v2/hifly/video/create_by_tts", envelope({"task_id": "oral-vt-1"}))
@@ -4329,6 +4379,15 @@ def test_generation_worker_completes_oral_task_and_settles_once(
         subtitle=None,
         idempotency_key="oral-worker-success-key",
     )
+    with pg_transaction() as raw:
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="employee_2",
+            service="oral",
+            source_id=created.task_id,
+            units=2,
+            billing_round=2,
+        )
 
     for index in range(3):
         if index == 1:
@@ -4355,11 +4414,25 @@ def test_generation_worker_completes_oral_task_and_settles_once(
     assert task["result_asset_id"]
     assert task["provider_charge_state"] == "CHARGED"
     assert _wallet("employee_1") == (19, 0)
-    ledger = _fetchall(
-        "SELECT type FROM wallet_transactions WHERE oral_task_id = %s ORDER BY ledger_sequence",
+    attempts = _fetchall(
+        "SELECT o.user_id,a.usage FROM billing_attempts a JOIN billing_operations o "
+        "ON o.id=a.operation_id WHERE o.source_id=%s",
         (created.task_id,),
     )
-    assert [row["type"] for row in ledger] == ["RESERVE", "SETTLE"]
+    assert len(attempts) == 1
+    assert attempts[0]["user_id"] == "employee_1"
+    assert attempts[0]["usage"] > 0
+    assert _wallet("employee_2") == (19, 1)
+    ledger = _fetchall(
+        "SELECT user_id,type FROM wallet_transactions WHERE oral_task_id = %s "
+        "ORDER BY ledger_sequence",
+        (created.task_id,),
+    )
+    assert [(row["user_id"], row["type"]) for row in ledger] == [
+        ("employee_1", "RESERVE"),
+        ("employee_2", "RESERVE"),
+        ("employee_1", "SETTLE"),
+    ]
     assert sum(1 for _, url in transport.calls if url.endswith("video/create_by_tts")) == 1
 
 

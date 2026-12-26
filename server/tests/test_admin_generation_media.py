@@ -525,7 +525,7 @@ def test_cross_customer_refund_and_legacy_video_evidence(api: TestClient, seeded
     assert rows["VIDEO"]["charged_credits"] == 2
 
 
-def test_same_service_collision_has_no_attributable_task(api: TestClient, seeded: str) -> None:
+def _insert_colliding_tasks(seeded: str) -> None:
     _insert_character_sheet_task(seeded, "shared", asset_id="sheet")
     _insert_asset(seeded, "asset", "local://test/clip", content_type="video/mp4")
     with psycopg.connect(seeded) as raw:
@@ -549,6 +549,199 @@ def test_same_service_collision_has_no_attributable_task(api: TestClient, seeded
                 duration_seconds,status) VALUES ('shared','p-1','asset','u-1',8,'FAILED');
             INSERT INTO replica_prompt_tasks(id,project_id,asset_id,created_by_user_id,
                 duration_seconds,status) VALUES ('shared','p-1','asset','u-1',8,'FAILED');
+            """
+        )
+
+
+def test_untyped_replay_requires_a_single_owned_source(seeded: str) -> None:
+    from fastapi import HTTPException
+
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation
+
+    _insert_colliding_tasks(seeded)
+    with psycopg.connect(seeded) as raw:
+        conn = BusinessConnection.postgres(raw)
+
+        def accept(kind: str | None) -> str:
+            return accept_operation(
+                conn,
+                user_id="u-1",
+                service="analysis",
+                source_id="shared",
+                units=1,
+                source_kind=kind,
+            )
+
+        original = accept(None)
+        with pytest.raises(HTTPException) as ambiguous:
+            accept("analysis_task")
+        assert ambiguous.value.status_code == 409
+        raw.execute("DELETE FROM replica_prompt_tasks WHERE id='shared'")
+        assert accept("analysis_task") == original
+        with pytest.raises(HTTPException) as mismatch:
+            accept("replica_prompt_task")
+        assert mismatch.value.status_code == 409
+        rows = raw.execute(
+            "SELECT id,source_kind FROM billing_operations WHERE source_id='shared'"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [(original, None)]
+
+
+def test_ambiguous_legacy_reservations_are_not_settled(seeded: str) -> None:
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, reconcile_operations
+
+    _insert_colliding_tasks(seeded)
+    with psycopg.connect(seeded) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute(
+            "INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('u-1',100,0)"
+        )
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES "
+            "('analysis',true,3),('character',true,3) ON CONFLICT(service) "
+            "DO UPDATE SET enabled=true,unit_credits=3"
+        )
+        for service in ("character", "analysis"):
+            accept_operation(conn, user_id="u-1", service=service, source_id="shared", units=1)
+        before = tuple(
+            raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone()
+        )
+        assert before == (94, 6)
+        assert (
+            raw.execute("SELECT count(*) FROM wallet_transactions WHERE type='RESERVE'").fetchone()[
+                0
+            ]
+            == 2
+        )
+        assert reconcile_operations(conn) == 0
+        assert (
+            raw.execute("SELECT count(*) FROM billing_operations WHERE state='PENDING'").fetchone()[
+                0
+            ]
+            == 2
+        )
+        assert (
+            tuple(raw.execute("SELECT available_credits,reserved_credits FROM wallets").fetchone())
+            == before
+        )
+        assert not raw.execute(
+            "SELECT id FROM wallet_transactions WHERE type!='RESERVE'"
+        ).fetchall()
+
+
+@pytest.mark.parametrize(
+    ("service", "kind", "other", "visible"),
+    [
+        ("analysis", "analysis_task", "replica_prompt_task", "ANALYSIS"),
+        ("analysis", "replica_prompt_task", "analysis_task", None),
+        ("character", "character_sheet_task", "character_generation_task", "CHARACTER_SHEET_IMAGE"),
+        ("character", "character_generation_task", "character_sheet_task", "CHARACTER_VIEW_IMAGE"),
+    ],
+)
+def test_source_identity_survives_collision(
+    api: TestClient, seeded: str, service: str, kind: str, other: str, visible: str | None
+) -> None:
+    from fastapi import HTTPException
+
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, finish_source, reconcile_operations
+
+    _insert_colliding_tasks(seeded)
+    with psycopg.connect(seeded) as raw:
+        raw.execute(
+            "INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('u-1',100,0)"
+        )
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES (%s,true,3) "
+            "ON CONFLICT (service) DO UPDATE SET enabled=true, unit_credits=3",
+            (service,),
+        )
+        raw.execute("UPDATE replica_prompt_tasks SET status='SUCCEEDED'")
+        raw.execute("UPDATE character_generation_tasks SET status='SUCCEEDED'")
+        conn = BusinessConnection.postgres(raw)
+
+        def accept(source: str) -> str:
+            return accept_operation(
+                conn,
+                user_id="u-1",
+                service=service,
+                source_id="shared",
+                source_kind=source,
+                units=1,
+            )
+
+        operation = accept(kind)
+        assert accept(kind) == operation
+        with pytest.raises(HTTPException) as conflict:
+            accept(other)
+        assert conflict.value.status_code == 409
+        assert conflict.value.detail["code"] == "BILLING_REQUEST_CONFLICT"
+        assert (
+            finish_source(
+                conn,
+                "shared",
+                service=service,
+                source_kind=other,
+                user_id="u-1",
+                units=1,
+                succeeded=True,
+            )
+            is None
+        )
+        assert (
+            finish_source(
+                conn,
+                "shared",
+                service=service,
+                source_kind=kind,
+                user_id="admin_u",
+                units=1,
+                succeeded=True,
+            )
+            is None
+        )
+        assert reconcile_operations(conn) == 1
+        assert reconcile_operations(conn) == 0
+        success = kind in {"replica_prompt_task", "character_generation_task"}
+        assert tuple(
+            raw.execute(
+                "SELECT source_kind,state,charged_credits FROM billing_operations WHERE id=%s",
+                (operation,),
+            ).fetchone()
+        ) == (kind, "SUCCEEDED" if success else "FAILED", 3 if success else 0)
+        assert tuple(
+            raw.execute(
+                "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='u-1'"
+            ).fetchone()
+        ) == (97 if success else 100, 0)
+        assert [
+            r[0]
+            for r in raw.execute(
+                "SELECT type FROM wallet_transactions WHERE billing_operation_id=%s ORDER BY type",
+                (operation,),
+            )
+        ] == sorted(["RESERVE", "SETTLE" if success else "RELEASE"])
+    records = api.get("/api/control/generation-records", params={"task_ref": "shared"}).json()[
+        "items"
+    ]
+    assert {r["record_type"] for r in records} == {
+        "ANALYSIS",
+        "CHARACTER_SHEET_IMAGE",
+        "CHARACTER_VIEW_IMAGE",
+    }
+    for record in records:
+        matches = record["record_type"] == visible
+        assert record["charged_credits"] == (3 if matches and success else 0)
+        assert record["credits_refunded"] is (True if matches and not success else None)
+
+
+def test_same_service_collision_has_no_attributable_task(api: TestClient, seeded: str) -> None:
+    _insert_colliding_tasks(seeded)
+    with psycopg.connect(seeded) as raw:
+        raw.execute(
+            """
             INSERT INTO billing_operations(id,user_id,service,module,source_id,
                 pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
                 state,completed_at)
@@ -810,3 +1003,42 @@ def test_terminal_response_persistence_to_business_and_technical_display(api, se
     calls = api.get(f"/api/control/generation-records/{kind}/{task_id}/calls").json()
     assert calls["items"][0]["provider_message"] == "content policy violation"
     assert calls["items"][0]["has_response_body"] is True
+
+
+def test_scoped_billing_does_not_compare_unrelated_rounds(seeded: str) -> None:
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, find_operation, finish_source
+
+    with psycopg.connect(seeded) as raw:
+        raw.execute(
+            "INSERT INTO users(id,username,display_name,role) VALUES('u-2','u-2','B','user')"
+        )
+        raw.execute(
+            "INSERT INTO wallets(user_id,available_credits,reserved_credits) "
+            "VALUES ('u-1',100,0),('u-2',100,0)"
+        )
+        conn = BusinessConnection.postgres(raw)
+        for actor, service, round_no in [
+            ("u-1", "rewrite", 1),
+            ("u-1", "asr", 2),
+            ("u-2", "rewrite", 3),
+        ]:
+            op = accept_operation(
+                conn,
+                user_id=actor,
+                service=service,
+                source_id="same",
+                billing_round=round_no,
+                units=1,
+            )
+            assert find_operation(conn, "same", user_id=actor, service=service) == op
+        assert find_operation(conn, "same") is None
+        assert find_operation(conn, "same", user_id="u-1") is None
+        assert find_operation(conn, "same", service="rewrite") is None
+        finish_source(conn, "same", units=1, succeeded=True)
+        assert (
+            raw.execute("SELECT count(*) FROM billing_operations WHERE state='PENDING'").fetchone()[
+                0
+            ]
+            == 3
+        )

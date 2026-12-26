@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.analysis import get_version, insert_version, next_version_number
 from app.auth import CurrentUser, Role
+from app.billing_catalog import VIDEO_SERVICES
 from app.db_pg import is_customer_production
 from app.db_portable import (
     BusinessConnection,
@@ -536,6 +537,7 @@ class PreparedReconcileOperation:
     actor: CurrentUser
     batch_id: str
     project_id: str
+    created_by_user_id: str
     task_status: str
     provider_task_id: str | None
     provider: H3Provider | None
@@ -4348,7 +4350,7 @@ def prepare_generation_reconcile_operation(
         """
         SELECT op.result_status, op.locked_by, op.locked_until, op.attempt,
                task.status, task.provider_task_id, task.provider, task.prompt_snapshot_json,
-               batch.id AS batch_id, batch.project_id,
+               batch.id AS batch_id, batch.project_id, batch.created_by_user_id,
                users.username, users.display_name, users.role
         FROM generation_task_operations AS op
         LEFT JOIN generation_tasks AS task ON task.id = op.task_id
@@ -4386,6 +4388,7 @@ def prepare_generation_reconcile_operation(
         ),
         batch_id=str(row["batch_id"]),
         project_id=str(row["project_id"]),
+        created_by_user_id=str(row["created_by_user_id"]),
         task_status=task_status,
         provider_task_id=provider_task_id,
         provider=provider,
@@ -5198,14 +5201,20 @@ def abandon_uncertain_generation_task(
 
     finalization = finalize_internal_billing(conn, task_id=task_id, outcome="failed")
     # 收口行的 reserved_credits 就是本次释放的预占额（释放给客户展示金额）。
-    # 不按科目过滤：16–30 秒的任务走 video_768p_long 长档，按科目白名单查会漏掉。
+    # 与结算使用同一操作人和视频科目，避免同号异主或其他业务的预占额串入。
     settled = (
         conn.execute(
             """
             SELECT billing_round, reserved_credits FROM billing_operations
             WHERE source_id = %s AND billing_round = %s
+              AND user_id = %s AND service = ANY(%s)
             """,
-            (task_id, finalization.billing_round),
+            (
+                task_id,
+                finalization.billing_round,
+                locked["created_by_user_id"],
+                list(VIDEO_SERVICES),
+            ),
         ).fetchone()
         if finalization.billing_round is not None
         else None
@@ -7735,14 +7744,16 @@ def batch_credits_by_batch(
                COALESCE(SUM(-tx.reserved_delta) FILTER (WHERE tx.type = 'SETTLE'), 0) AS charged,
                COALESCE(SUM(tx.available_delta) FILTER (WHERE tx.type = 'RELEASE'), 0) AS refunded
         FROM generation_tasks AS task
+        JOIN generation_batches AS batch ON batch.id = task.batch_id
         JOIN billing_operations AS op
-          ON op.source_id = task.id AND op.service IN ('video_768p', 'video_2k')
+          ON op.source_id = task.id AND op.user_id = batch.created_by_user_id
+         AND op.service = ANY(%s)
         JOIN wallet_transactions AS tx
           ON tx.billing_operation_id = op.id AND tx.type IN ('SETTLE', 'RELEASE')
         WHERE task.batch_id IN ({placeholders})
         GROUP BY task.batch_id
         """,  # noqa: S608
-        tuple(batch_ids),
+        (list(VIDEO_SERVICES), *batch_ids),
     ).fetchall()
     return {
         str(row["batch_id"]): BatchCredits(

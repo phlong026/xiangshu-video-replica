@@ -61,7 +61,7 @@ class ConfirmedRewriteResponseError(HTTPException):
     **客户全额退费**——``fail_script_rewrite_task`` 对本异常以
     ``finish_source(units=0, succeeded=False)`` 结算，预留全额释放，客户
     不承担任何费用；供应商成本**仅记在 attempt 层**
-    （``complete_source_attempt(usage=1)`` + external_calls 流水），不进入
+    （``complete_operation_attempt(usage=1)`` + external_calls 流水），不进入
     客户账单。触码：DEEPSEEK_RESPONSE_INVALID / _TRUNCATED / _EMPTY。
     """
 
@@ -598,13 +598,17 @@ def enqueue_script_rewrite_task(
                     "source_id=%s AND service='rewrite'",
                     (replay["id"],),
                 ).fetchone()[0]
-                accept_operation(
+                operation_id = accept_operation(
                     conn,
                     user_id=actor.id,
                     service="rewrite",
                     source_id=str(replay["id"]),
                     units=1,
                     billing_round=int(latest_round) + 1,
+                )
+                conn.execute(
+                    "UPDATE script_rewrite_tasks SET billing_operation_id=%s WHERE id=%s",
+                    (operation_id, replay["id"]),
                 )
                 conn.commit()
                 return cast(BusinessRow, retried)
@@ -638,14 +642,14 @@ def enqueue_script_rewrite_task(
         return cast(BusinessRow, active)
 
     task_id = str(uuid4())
-    conn.execute(
+    row = conn.execute(
         """
         INSERT INTO script_rewrite_tasks (
             id, project_id, created_by_user_id, idempotency_key,
             request_hash, request_json, identity_id,
             ip_profile_snapshot_json, ip_profile_hash, status
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING')
-        ON CONFLICT DO NOTHING
+        ON CONFLICT DO NOTHING RETURNING *
         """,
         (
             task_id,
@@ -658,11 +662,8 @@ def enqueue_script_rewrite_task(
             profile_json,
             profile_hash,
         ),
-    )
-    row = conn.execute(
-        "SELECT * FROM script_rewrite_tasks WHERE id = %s",
-        (task_id,),
     ).fetchone()
+    inserted = row is not None
     if row is None:
         row = conn.execute(
             """
@@ -703,6 +704,8 @@ def enqueue_script_rewrite_task(
             "SCRIPT_REWRITE_ENQUEUE_CONFLICT",
             "改写任务状态已经变化，请重试。",
         )
+    if not inserted:
+        return cast(BusinessRow, row)
     from app.usage_billing import accept_operation
 
     accept_operation(conn, user_id=actor.id, service="rewrite", source_id=str(row["id"]), units=1)
@@ -773,6 +776,25 @@ def prepare_script_rewrite_task(
     )
 
 
+def _rewrite_operation(conn: BusinessConnection, task_id: str) -> str | None:
+    from app.usage_billing import REWRITE_BILLING_MATCH
+
+    row = conn.execute(
+        f"SELECT o.id, {REWRITE_BILLING_MATCH} AS matched "  # noqa: S608
+        "FROM script_rewrite_tasks t JOIN billing_operations o "
+        "ON o.source_id=t.id AND o.service='rewrite' "
+        "WHERE t.id=%s AND (o.state='PENDING' OR o.id=t.billing_operation_id) "
+        "ORDER BY matched DESC NULLS LAST, o.billing_round DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if not row["matched"]:
+        logger.warning("Ambiguous rewrite billing operation for task %s", task_id)
+        raise RuntimeError("Ambiguous rewrite billing operation")
+    return str(row["id"])
+
+
 def mark_script_rewrite_submission_started(
     conn: BusinessConnection,
     *,
@@ -793,16 +815,17 @@ def mark_script_rewrite_submission_started(
     )
     if updated.rowcount != 1:
         raise RuntimeError("script rewrite task lease was lost")
-    from app.usage_billing import begin_source_attempt
+    from app.usage_billing import begin_attempt
 
-    begin_source_attempt(conn, lease.id, service=service)
+    if operation := _rewrite_operation(conn, lease.id):
+        begin_attempt(conn, operation_id=operation, attempt_key=str(uuid4()), service=service)
     conn.commit()
 
 
 def switch_script_rewrite_to_fallback(
     conn: BusinessConnection, *, lease: ScriptRewriteTaskLease
 ) -> None:
-    from app.usage_billing import begin_source_attempt, complete_source_attempt
+    from app.usage_billing import begin_attempt, complete_operation_attempt
 
     current_time = datetime.now(UTC)
     now = _time_text(current_time)
@@ -817,8 +840,9 @@ def switch_script_rewrite_to_fallback(
     )
     if updated.rowcount != 1:
         raise RuntimeError("script rewrite task lease was lost")
-    complete_source_attempt(conn, lease.id, usage=0)
-    begin_source_attempt(conn, lease.id, service="rewrite")
+    if operation := _rewrite_operation(conn, lease.id):
+        complete_operation_attempt(conn, operation, usage=0)
+        begin_attempt(conn, operation_id=operation, attempt_key=str(uuid4()), service="rewrite")
     conn.commit()
 
 
@@ -923,10 +947,11 @@ def complete_script_rewrite_task(
     )
     if updated.rowcount != 1:
         raise RuntimeError("script rewrite task lease was lost")
-    from app.usage_billing import complete_source_attempt, finish_source
+    from app.usage_billing import complete_operation_attempt, finish_operation
 
-    complete_source_attempt(conn, lease.id, usage=1)
-    finish_source(conn, lease.id, units=1, succeeded=True)
+    if operation := _rewrite_operation(conn, lease.id):
+        complete_operation_attempt(conn, operation, usage=1)
+        finish_operation(conn, operation_id=operation, units=1, succeeded=True)
     conn.commit()
 
 
@@ -975,12 +1000,13 @@ def fail_script_rewrite_task(
     if updated.rowcount != 1:
         conn.rollback()
         return
-    from app.usage_billing import complete_source_attempt, finish_source
+    from app.usage_billing import complete_operation_attempt, finish_operation
 
-    complete_source_attempt(
-        conn, lease.id, usage=1 if isinstance(cause, ConfirmedRewriteResponseError) else None
-    )
-    finish_source(conn, lease.id, units=0, succeeded=False)
+    if operation := _rewrite_operation(conn, lease.id):
+        complete_operation_attempt(
+            conn, operation, usage=1 if isinstance(cause, ConfirmedRewriteResponseError) else None
+        )
+        finish_operation(conn, operation_id=operation, units=0, succeeded=False)
     conn.commit()
 
 
