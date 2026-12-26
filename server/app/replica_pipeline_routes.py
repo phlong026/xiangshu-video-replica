@@ -35,6 +35,7 @@ from app import replica_pipeline_generation as generation
 from app.auth import CurrentUser, Database, ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection, BusinessRow
+from app.generation import BatchDelivery, get_batch_delivery
 from app.permissions import require_not_auditor
 from app.replica_pipeline_total_quote import (
     ReplicaConsent,
@@ -347,6 +348,7 @@ class ReplicaFees(TypedDict):
 
 
 class ReplicaDetail(ReplicaSummary):
+    delivery: NotRequired[BatchDelivery]
     awaitingSince: str | None
     stageDetail: dict[str, object]
     totalQuoteConfirmed: bool
@@ -1195,7 +1197,7 @@ def find_active_replica_pipeline(
 
 @router.get("/replica-pipelines/{pipeline_id}", responses={200: {"model": ReplicaDetail}})
 def read_replica_pipeline(
-    pipeline_id: str, conn: ReadDatabase, actor: ShortAuthUser
+    pipeline_id: str, conn: ReadDatabase, actor: ShortAuthUser, include_delivery: bool = False
 ) -> dict[str, object]:
     """状态查询（owner 本人）：阶段/报价/产物断点/失败原因."""
     row = conn.execute(
@@ -1242,7 +1244,13 @@ def read_replica_pipeline(
         quote.pop("quantity", None)
     payload.update(quote)
     if row["authorized_batch_id"]:
-        payload["batchId"] = str(row["authorized_batch_id"])
+        batch_id = str(row["authorized_batch_id"])
+        payload["batchId"] = batch_id
+        if include_delivery:
+            # 保留批次二次鉴权和审计。按交付白名单序列化，绝不透传提示词、供应商或重试详情。
+            payload["delivery"] = get_batch_delivery(
+                conn, batch_id=batch_id, actor=actor
+            ).model_dump()
     # 确认卡核对内容（评审 M8-r1#2）：提示词/文案正文 + 三栏费用。
     _attach_review_material(conn, row, detail, payload)
     return payload

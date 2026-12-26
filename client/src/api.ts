@@ -170,6 +170,8 @@ export type SavedPromptInput = Omit<
 export type GenerationTask = Schema["TaskResult"];
 export type BatchProgress = Schema["BatchProgress"];
 export type GenerationBatch = Schema["BatchResult"];
+export type BatchDelivery = Schema["BatchDelivery"];
+export type DeliveryTask = Schema["DeliveryTask"];
 export type GenerationTaskSummary = Schema["TaskSummary"];
 export type GenerationTaskRetryInput = Schema["GenerationTaskRetryRequest"];
 export type ConfirmNotChargedInput = Schema["ConfirmNotChargedRequest"];
@@ -9076,9 +9078,10 @@ export function initiateUploadedReplicaPipeline(
 
 export function fetchReplicaPipeline(
   pipelineId: string,
+  includeDelivery = false,
 ): Promise<ReplicaPipelineStatus> {
   return requestApiJson(
-    `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}`,
+    `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}${includeDelivery ? "?include_delivery=true" : ""}`,
     "全自动复刻状态读取失败",
   );
 }

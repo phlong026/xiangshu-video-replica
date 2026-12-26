@@ -165,6 +165,8 @@ def test_pipeline_read_contract_describes_shared_progress_and_optional_delivery(
     assert "deliverableCount" not in summary["required"]
     assert "stageDetail" not in summary["properties"] and "stageDetail" in detail["properties"]
     assert "feeSummary" not in summary["properties"] and "feeSummary" in detail["properties"]
+    assert "delivery" not in summary["properties"] and "delivery" not in detail["required"]
+    assert detail["properties"]["delivery"]["$ref"].endswith("/BatchDelivery")
 
 
 def test_pipeline_list_is_owner_scoped_paginated_and_uses_source_filename(
@@ -677,6 +679,34 @@ def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
     actor = CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
     detail = read_replica_pipeline(pipeline_id, biz, actor)
     assert detail["title"] == "客户改名后的视频"
+    assert "delivery" not in detail
+    biz.execute(
+        "INSERT INTO generation_tasks (id, batch_id, provider, model, status, archive_status, "
+        "prompt_snapshot_json) VALUES ('ready', %s, 'fake_h3', 'm', 'SUCCEEDED', 'DIRECT', "
+        """'{"private":true}'), ('failed', %s, 'fake_h3', 'm', 'FAILED', 'PENDING', NULL)""",
+        (batch_id, batch_id),
+    )
+    statements: list[str] = []
+    biz.set_trace_callback(statements.append)
+    try:
+        snapshot = read_replica_pipeline(pipeline_id, biz, actor, include_delivery=True)
+    finally:
+        biz.set_trace_callback(None)
+    assert not any("prompt_snapshot_json" in sql for sql in statements)
+    delivery = snapshot.pop("delivery")
+    assert snapshot == detail
+    assert isinstance(delivery, dict)
+    assert set(delivery) == {"id", "quantity", "progress", "credits", "tasks"}
+    assert delivery["id"] == batch_id and delivery["quantity"] == 2
+    assert delivery["progress"]["counts"]["succeeded"] == 1
+    assert delivery["credits"] == {"charged_credits": 0, "refunded_credits": 0}
+    for task in delivery["tasks"]:
+        assert set(task) == {
+            "status",
+            "superseded_by_task_id",
+            "result_asset_id",
+            "direct_result_available",
+        }
     batch = list_generation_batches(biz, actor=actor).items[0]
     assert batch.id == batch_id
     assert batch.replica_pipeline_id == pipeline_id
@@ -947,6 +977,8 @@ def test_corrupt_cross_owner_links_do_not_leak_or_modify_foreign_records(
 
     listed = list_replica_pipelines(biz, actor)["items"][0]
     detail = read_replica_pipeline(pipeline_id, biz, actor)
+    expanded = read_replica_pipeline(pipeline_id, biz, actor, include_delivery=True)
+    assert "delivery" not in expanded and expanded == detail
     for payload in (listed, detail):
         assert payload["title"] == "自有任务冻结标题"
         assert payload["projectId"] is None

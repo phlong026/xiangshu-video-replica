@@ -953,16 +953,20 @@ class GenerationPriceQuote(BaseModel):
     discount_source: str | None = None
 
 
-class TaskSummary(BaseModel):
+class DeliveryTask(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    id: str
     status: str
+    result_asset_id: str | None
+    direct_result_available: bool
+    superseded_by_task_id: str | None
+
+
+class TaskSummary(DeliveryTask):
+    id: str
     archive_status: str
     quality_status: str
     quality_issue_codes: list[str]
-    result_asset_id: str | None
-    direct_result_available: bool
     stage: str
     provider: str
     model: str
@@ -978,7 +982,6 @@ class TaskSummary(BaseModel):
     completed_at: str | None
     duration_seconds: float | None
     retry_of_task_id: str | None
-    superseded_by_task_id: str | None
     superseded_at: str | None
     retry_reason: str | None
     retry_requested_at: str | None
@@ -1014,53 +1017,49 @@ class BatchCredits(BaseModel):
     refunded_credits: int = 0
 
 
-class BatchResult(BaseModel):
+class _BatchTotals(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
-    project_id: str | None = None
-    project_name: str | None = None
-    prompt_version_id: str
-    status: str
     quantity: int
-    stale: bool
-    display_name: str | None = None
-    source_batch_id: str | None = None
-    source_task_id: str | None = None
-    generation_reason: str | None = None
-    creation_kind: str = "replica"
     progress: BatchProgress
     credits: BatchCredits = Field(default_factory=BatchCredits)
-    tasks: list[TaskResult]
 
     @model_validator(mode="after")
-    def validate_quantity(self) -> BatchResult:
+    def validate_quantity(self) -> _BatchTotals:
         if self.quantity != self.progress.total_count:
             raise ValueError("quantity must match progress total_count")
         return self
 
 
-class GenerationBatchListItem(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class BatchDelivery(_BatchTotals):
+    tasks: list[DeliveryTask]
 
-    id: str
+
+class _BatchSnapshot(_BatchTotals):
     project_id: str | None = None
-    project_name: str
-    created_by_user_id: str
-    created_by_display_name: str
+    project_name: str | None = None
     prompt_version_id: str
     status: str
-    quantity: int
-    created_at: str
-    updated_at: str
     display_name: str | None = None
-    replica_pipeline_id: str | None = None
     source_batch_id: str | None = None
     source_task_id: str | None = None
     generation_reason: str | None = None
     creation_kind: str = "replica"
-    progress: BatchProgress
-    credits: BatchCredits = Field(default_factory=BatchCredits)
+
+
+class BatchResult(_BatchSnapshot):
+    stale: bool
+    tasks: list[TaskResult]
+
+
+class GenerationBatchListItem(_BatchSnapshot):
+    project_name: str
+    created_by_user_id: str
+    created_by_display_name: str
+    created_at: str
+    updated_at: str
+    replica_pipeline_id: str | None = None
     total_estimated_cost: float | None
     total_actual_cost: float | None
     needs_attention_count: int
@@ -6143,62 +6142,33 @@ def list_generation_batches(
         return GenerationBatchListPage(items=[], next_cursor=None, total=total)
     total = int(page_rows[0]["page_total"])
 
-    batch_ids = [str(row["id"]) for row in page_rows]
-    placeholders = ", ".join("%s" for _ in batch_ids)
-    task_rows = conn.execute(
-        f"""
-        SELECT task.batch_id, {_TASK_SUMMARY_COLUMNS}
-        FROM generation_tasks AS task
-        WHERE task.batch_id IN ({placeholders})
-        ORDER BY task.created_at, task.id
-        """,
-        tuple(batch_ids),
-    ).fetchall()
-    tasks_by_batch: dict[str, list[TaskSummary]] = {batch_id: [] for batch_id in batch_ids}
-    for row in task_rows:
-        tasks_by_batch[str(row["batch_id"])].append(task_summary(row))
-    credits_by_batch = batch_credits_by_batch(conn, batch_ids)
-
+    tasks_by_batch, credits = batch_tasks_and_credits(conn, [str(row["id"]) for row in page_rows])
     items: list[GenerationBatchListItem] = []
     for row in page_rows:
-        batch_id = str(row["id"])
-        tasks = tasks_by_batch[batch_id]
-        progress = calculate_progress(tasks)
+        tasks = tasks_by_batch[str(row["id"])]
+        fields = _batch_fields(
+            row, tasks, credits, request_prompt_version_id(row["request_snapshot_json"])
+        )
         items.append(
             GenerationBatchListItem(
-                id=batch_id,
-                project_id=(None if row["project_id"] is None else str(row["project_id"])),
-                project_name=str(row["project_name"]),
+                **fields,
                 created_by_user_id=str(row["created_by_user_id"]),
                 created_by_display_name=str(row["created_by_display_name"]),
-                prompt_version_id=request_prompt_version_id(row["request_snapshot_json"]),
-                status=batch_status(str(row["status"]), progress),
-                quantity=len(tasks),
                 created_at=str(row["created_at"]),
                 updated_at=str(row["updated_at"]),
-                display_name=batch_display_name(
-                    row["display_name"], row["creation_kind"], row["project_name"]
-                ),
                 replica_pipeline_id=(
                     str(row["replica_pipeline_id"])
                     if row["replica_pipeline_id"] is not None
                     and str(row["created_by_user_id"]) == actor.id
                     else None
                 ),
-                source_batch_id=optional_text(row["source_batch_id"]),
-                source_task_id=optional_text(row["source_task_id"]),
-                generation_reason=optional_text(row["generation_reason"]),
-                creation_kind=str(row["creation_kind"]),
-                progress=progress,
-                credits=credits_by_batch.get(batch_id, BatchCredits()),
                 total_estimated_cost=optional_cost_total([task.estimated_cost for task in tasks]),
                 total_actual_cost=optional_cost_total([task.actual_cost for task in tasks]),
-                needs_attention_count=progress.counts["needs_attention"],
+                needs_attention_count=fields["progress"].counts["needs_attention"],
                 has_results=any(
                     task.result_asset_id is not None or task.direct_result_available
                     for task in tasks
                 ),
-                tasks=tasks,
             )
         )
 
@@ -6279,12 +6249,7 @@ def decode_batch_list_cursor(value: str, *, filters_hash: str) -> tuple[str, str
     return created_at, batch_id
 
 
-def get_generation_batch(
-    conn: BusinessConnection,
-    *,
-    batch_id: str,
-    actor: CurrentUser,
-) -> BatchResult:
+def _visible_batch(conn: BusinessConnection, batch_id: str, actor: CurrentUser) -> BusinessRow:
     batch = conn.execute(
         """
         SELECT id, project_id, created_by_user_id, request_snapshot_json, status,
@@ -6298,48 +6263,44 @@ def get_generation_batch(
     ).fetchone()
     if batch is None:
         raise generation_error(404, "BATCH_NOT_FOUND", "Generation batch does not exist.")
-    if batch["project_id"] is None:
-        # 独立创作批次：归属人是唯一可见方（管理员除外），不存在项目门禁。
-        if actor.role != "admin" and str(batch["created_by_user_id"]) != actor.id:
-            raise generation_error(404, "BATCH_NOT_FOUND", "Generation batch does not exist.")
-    else:
-        try:
-            require_project_access(
-                conn,
-                actor=actor,
-                project_id=str(batch["project_id"]),
-                action="generation_batch.read",
-            )
-        except HTTPException as exc:
-            if exc.status_code == 404:
-                raise remap_security_denial(
-                    exc,
-                    status_code=404,
-                    detail={
-                        "code": "BATCH_NOT_FOUND",
-                        "message": "Generation batch does not exist.",
-                    },
-                ) from exc
-            raise
-    rows = conn.execute(
-        f"""
-        SELECT {_TASK_SUMMARY_COLUMNS}, prompt_snapshot_json
-        FROM generation_tasks
-        WHERE batch_id = %s
-        ORDER BY created_at, id
-        """,
-        (batch_id,),
-    ).fetchall()
-    tasks = [task_result(row) for row in rows]
-    progress = calculate_progress(tasks)
-    status = batch_status(str(batch["status"]), progress)
     try:
-        request_snapshot = json.loads(str(batch["request_snapshot_json"]))
-    except json.JSONDecodeError:
-        request_snapshot = {}
-    prompt_version_id = request_snapshot.get("prompt_version_id")
+        require_batch_access(
+            conn,
+            actor=actor,
+            project_id=str(batch["project_id"]) if batch["project_id"] is not None else None,
+            created_by_user_id=str(batch["created_by_user_id"]),
+            action="generation_batch.read",
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise remap_security_denial(
+                exc,
+                status_code=404,
+                detail={"code": "BATCH_NOT_FOUND", "message": "Generation batch does not exist."},
+            ) from exc
+        raise
+    return cast(BusinessRow, batch)
+
+
+def get_batch_delivery(
+    conn: BusinessConnection, *, batch_id: str, actor: CurrentUser
+) -> BatchDelivery:
+    _visible_batch(conn, batch_id, actor)
+    tasks, credits = batch_tasks_and_credits(conn, [batch_id])
+    return BatchDelivery(**_delivery_fields(batch_id, tasks[batch_id], credits))
+
+
+def get_generation_batch(
+    conn: BusinessConnection,
+    *,
+    batch_id: str,
+    actor: CurrentUser,
+) -> BatchResult:
+    batch = _visible_batch(conn, batch_id, actor)
+    tasks, credits = batch_tasks_and_credits(conn, [batch_id], detailed=True)
+    prompt_version_id = request_prompt_version_id(batch["request_snapshot_json"])
     stale = False
-    if isinstance(prompt_version_id, str):
+    if prompt_version_id is not None:
         try:
             prompt = require_version(
                 conn,
@@ -6351,26 +6312,8 @@ def get_generation_batch(
             stale = True
         else:
             stale = bool(version_stale_reasons(conn, row=prompt))
-    else:
-        prompt_version_id = "unknown"
     return BatchResult(
-        id=str(batch["id"]),
-        project_id=(None if batch["project_id"] is None else str(batch["project_id"])),
-        project_name=optional_text(batch["project_name"]),
-        prompt_version_id=prompt_version_id,
-        status=status,
-        quantity=len(tasks),
-        stale=stale,
-        display_name=batch_display_name(
-            batch["display_name"], batch["creation_kind"], batch["project_name"]
-        ),
-        source_batch_id=optional_text(batch["source_batch_id"]),
-        source_task_id=optional_text(batch["source_task_id"]),
-        generation_reason=optional_text(batch["generation_reason"]),
-        creation_kind=str(batch["creation_kind"]),
-        progress=progress,
-        credits=batch_credits_by_batch(conn, [batch_id]).get(batch_id, BatchCredits()),
-        tasks=tasks,
+        **_batch_fields(batch, tasks[batch_id], credits, prompt_version_id), stale=stale
     )
 
 
@@ -7433,42 +7376,81 @@ def calculate_progress(tasks: Sequence[TaskSummary | _ProgressTask]) -> BatchPro
     )
 
 
-def batch_credits_by_batch(
-    conn: BusinessConnection, batch_ids: Sequence[str]
-) -> dict[str, BatchCredits]:
-    """一次查出若干批次的实扣与退回积分。
-
-    路径是 任务 → 计费 operation（source_id 即任务 ID，仅视频科目）→ 流水，
-    每一跳都走现成索引（idx_billing_operations_source、uq_billing_operation_ledger_type）；
-    直接按 wallet_transactions.task_id 找会退化成全表扫描，而任务列表每 20 秒轮询一次。
-    多轮计费（重试）的 operation 都算进来：「本批共退回多少」应包含每一次失败的预扣。
-    """
+def batch_tasks_and_credits(
+    conn: BusinessConnection, batch_ids: Sequence[str], *, detailed: bool = False
+) -> tuple[dict[str, list[TaskSummary]], dict[str, BatchCredits]]:
+    """仅传入已授权批次。先按批次汇总所有重试的实扣和退回，避免联表放大任务数。"""
     if not batch_ids:
-        return {}
-    placeholders = ", ".join("%s" for _ in batch_ids)
+        return {}, {}
+    extra = ", prompt_snapshot_json" if detailed else ""
     rows = conn.execute(
         f"""
-        SELECT task.batch_id,
-               COALESCE(SUM(-tx.reserved_delta) FILTER (WHERE tx.type = 'SETTLE'), 0) AS charged,
-               COALESCE(SUM(tx.available_delta) FILTER (WHERE tx.type = 'RELEASE'), 0) AS refunded
+        SELECT task.batch_id, {_TASK_SUMMARY_COLUMNS}{extra}, cost.charged, cost.refunded
         FROM generation_tasks AS task
-        JOIN generation_batches AS batch ON batch.id = task.batch_id
-        JOIN billing_operations AS op
-          ON op.source_id = task.id AND op.user_id = batch.created_by_user_id
-         AND op.service = ANY(%s)
-        JOIN wallet_transactions AS tx
-          ON tx.billing_operation_id = op.id AND tx.type IN ('SETTLE', 'RELEASE')
-        WHERE task.batch_id IN ({placeholders})
-        GROUP BY task.batch_id
+        LEFT JOIN (
+            SELECT t.batch_id,
+                   COALESCE(SUM(-tx.reserved_delta) FILTER (WHERE tx.type='SETTLE'), 0) AS charged,
+                   COALESCE(SUM(tx.available_delta) FILTER (WHERE tx.type='RELEASE'), 0) AS refunded
+            FROM generation_tasks AS t
+            JOIN generation_batches AS b ON b.id = t.batch_id
+            JOIN billing_operations AS op
+              ON op.source_id = t.id AND op.user_id = b.created_by_user_id
+             AND op.service = ANY(%s)
+            JOIN wallet_transactions AS tx
+              ON tx.billing_operation_id = op.id AND tx.type IN ('SETTLE', 'RELEASE')
+            WHERE t.batch_id = ANY(%s)
+            GROUP BY t.batch_id
+        ) cost ON cost.batch_id = task.batch_id
+        WHERE task.batch_id = ANY(%s)
+        ORDER BY task.created_at, task.id
         """,  # noqa: S608
-        (list(VIDEO_SERVICES), *batch_ids),
+        (list(VIDEO_SERVICES), list(batch_ids), list(batch_ids)),
     ).fetchall()
-    return {
-        str(row["batch_id"]): BatchCredits(
-            charged_credits=int(row["charged"]), refunded_credits=int(row["refunded"])
-        )
-        for row in rows
-    }
+    tasks: dict[str, list[TaskSummary]] = {key: [] for key in batch_ids}
+    credits: dict[str, BatchCredits] = {}
+    for row in rows:
+        key = str(row["batch_id"])
+        if not tasks[key] and row["charged"] is not None:
+            credits[key] = BatchCredits(
+                charged_credits=int(row["charged"]), refunded_credits=int(row["refunded"])
+            )
+        tasks[key].append(task_result(row) if detailed else task_summary(row))
+    return tasks, credits
+
+
+def _delivery_fields(
+    batch_id: str, tasks: list[TaskSummary], credits: dict[str, BatchCredits]
+) -> dict[str, Any]:
+    return dict(
+        id=batch_id,
+        quantity=len(tasks),
+        progress=calculate_progress(tasks),
+        credits=credits.get(batch_id) or BatchCredits(),
+        tasks=tasks,
+    )
+
+
+def _batch_fields(
+    row: BusinessRow,
+    tasks: list[TaskSummary],
+    credits: dict[str, BatchCredits],
+    prompt_version_id: str | None,
+) -> dict[str, Any]:
+    delivery = _delivery_fields(str(row["id"]), tasks, credits)
+    return dict(
+        **delivery,
+        project_id=optional_text(row["project_id"]),
+        project_name=optional_text(row["project_name"]),
+        prompt_version_id=prompt_version_id if prompt_version_id is not None else "unknown",
+        status=batch_status(str(row["status"]), delivery["progress"]),
+        display_name=batch_display_name(
+            row["display_name"], row["creation_kind"], row["project_name"]
+        ),
+        source_batch_id=optional_text(row["source_batch_id"]),
+        source_task_id=optional_text(row["source_task_id"]),
+        generation_reason=optional_text(row["generation_reason"]),
+        creation_kind=str(row["creation_kind"]),
+    )
 
 
 def batch_status(stored_status: str, progress: BatchProgress) -> str:
@@ -7645,15 +7627,15 @@ def batch_display_name(name: Any, creation_kind: Any, project_name: Any) -> str:
     }.get(str(creation_kind), "视频作品")
 
 
-def request_prompt_version_id(value: Any) -> str:
+def request_prompt_version_id(value: Any) -> str | None:
     try:
         payload = json.loads(str(value))
     except json.JSONDecodeError:
-        return "unknown"
+        return None
     if not isinstance(payload, dict):
-        return "unknown"
+        return None
     prompt_version_id = payload.get("prompt_version_id")
-    return prompt_version_id if isinstance(prompt_version_id, str) else "unknown"
+    return prompt_version_id if isinstance(prompt_version_id, str) else None
 
 
 def optional_cost_total(values: Sequence[float | None]) -> float | None:

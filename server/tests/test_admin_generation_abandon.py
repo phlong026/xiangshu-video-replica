@@ -267,7 +267,7 @@ def test_abandon_and_batch_credits_exclude_other_actors_with_same_source(
     import psycopg
 
     from app.db_portable import BusinessConnection
-    from app.generation import batch_credits_by_batch
+    from app.generation import batch_tasks_and_credits
     from app.usage_billing import accept_operation, finish_operation
 
     with psycopg.connect(abandon_dsn) as raw:
@@ -308,7 +308,7 @@ def test_abandon_and_batch_credits_exclude_other_actors_with_same_source(
         assert raw.execute(
             "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='other'"
         ).fetchone() == (93, 0)
-        totals = batch_credits_by_batch(BusinessConnection.postgres(raw), ["b-1"])["b-1"]
+        totals = batch_tasks_and_credits(BusinessConnection.postgres(raw), ["b-1"])[1]["b-1"]
     assert (totals.charged_credits, totals.refunded_credits) == (0, 3)
     assert response.json()["released_credits"] == 3
 

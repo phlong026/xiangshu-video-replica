@@ -1,5 +1,6 @@
 import {
   archiveGenerationTask,
+  type BatchDelivery,
   type CurrentUser,
   cancelGenerationBatch,
   cancelOralTask,
@@ -937,31 +938,36 @@ function taskCredits(
     : undefined;
 }
 
+function batchDelivery(batch: BatchDelivery) {
+  return {
+    batchId: batch.id,
+    quantity: batch.quantity,
+    deliverableCount: batchDeliverableCount(batch),
+    credits: taskCredits(batch.credits),
+    resultId: currentBatchResult(batch.tasks)?.result_asset_id ?? undefined,
+  };
+}
+
 function studioTask(
   batch: GenerationBatchListItem | GenerationBatch,
 ): StudioTask {
   const item = "created_at" in batch ? batch : undefined;
   const pipelineId = item?.replica_pipeline_id || undefined;
-  const result = currentBatchResult(batch.tasks);
   return {
     id: pipelineId || batch.id,
     backendKind: pipelineId ? "replica_pipeline" : "generation_batch",
     backendId: pipelineId || batch.id,
     backendStatus: batch.status,
-    batchId: batch.id,
+    ...batchDelivery(batch),
     projectId: batch.project_id,
     title: batch.display_name?.trim() || batch.project_name || batch.id,
     type: CREATION_KIND_LABELS[batch.creation_kind] ?? "视频生成",
     status: studioTaskStatus(batch),
-    quantity: batch.quantity,
-    deliverableCount: batchDeliverableCount(batch),
     ...(item && { createdByUserId: item.created_by_user_id }),
-    credits: taskCredits(batch.credits),
     progress: batch.progress.progress_percent,
     submitted: item
       ? item.created_at
       : (batch.tasks.find((task) => task.submitted_at)?.submitted_at ?? "—"),
-    resultId: result?.result_asset_id ?? undefined,
   };
 }
 
@@ -1082,8 +1088,8 @@ async function loadGenerationTasks(previous: StudioTask[] = []) {
   // The authenticated server scope includes delegated project tasks; filtering
   // by creator here would silently hide work the current customer can access.
   const [batchResult, replicaResult] = await Promise.allSettled([
-    readGenerationPage(),
-    readReplicaPage(),
+    loadMoreGenerationTasks(),
+    loadMoreReplicaTasks(),
   ]);
   if (batchResult.status === "rejected" && replicaResult.status === "rejected")
     throw batchResult.reason;
@@ -1092,7 +1098,7 @@ async function loadGenerationTasks(previous: StudioTask[] = []) {
   const replicaPage =
     replicaResult.status === "fulfilled" ? replicaResult.value : empty;
   const items = mergeTaskPages(
-    [...replicaPage.items.map(replicaTask), ...page.items.map(studioTask)],
+    [...replicaPage.items, ...page.items],
     "initial",
   );
   const errors: string[] = [];
@@ -1366,33 +1372,22 @@ function oralTask(row: OralTaskRecord): StudioTask {
   };
 }
 
-async function readGenerationPage(cursor?: string) {
+export async function loadMoreGenerationTasks(cursor?: string) {
   const page = await listGenerationBatches(
     cursor ? { limit: 20, cursor } : { limit: 20 },
   );
   return {
-    items: page.items,
+    items: page.items.map(studioTask),
     nextCursor: page.next_cursor,
     total: page.total ?? page.items.length,
   };
 }
 
-function readReplicaPage(cursor?: string) {
-  return listReplicaPipelines(cursor ? { limit: 20, cursor } : { limit: 20 });
-}
-
-export async function loadMoreGenerationTasks(cursor: string) {
-  const page = await readGenerationPage(cursor);
-  return { ...page, items: page.items.map(studioTask) };
-}
-
-export async function loadMoreReplicaTasks(cursor: string) {
-  const page = await readReplicaPage(cursor);
-  return {
-    items: page.items.map(replicaTask),
-    nextCursor: page.nextCursor,
-    total: page.total,
-  };
+export async function loadMoreReplicaTasks(cursor?: string) {
+  const page = await listReplicaPipelines(
+    cursor ? { limit: 20, cursor } : { limit: 20 },
+  );
+  return { ...page, items: page.items.map(replicaTask) };
 }
 
 export async function loadMoreOralTasks(offset = 0) {
@@ -1411,11 +1406,14 @@ export async function loadStudioTaskDetail(
   if (kind === "oral_task") return oralTask(await getOralTask(id));
   if (kind === "generation_batch")
     return studioTask(await getGenerationBatch(id));
-  const pipeline = await fetchReplicaPipeline(id);
-  const batch = pipeline.batchId
-    ? await getGenerationBatch(pipeline.batchId)
-    : undefined;
-  return mergeReplicaTask(replicaTask(pipeline), batch && studioTask(batch));
+  const pipeline = await fetchReplicaPipeline(id, true);
+  const task = replicaTask(pipeline);
+  if (!pipeline.batchId) return task;
+  const batch =
+    pipeline.delivery?.id === pipeline.batchId
+      ? pipeline.delivery
+      : await getGenerationBatch(pipeline.batchId);
+  return mergeReplicaTask(task, batchDelivery(batch));
 }
 
 export async function retryStudioTask(task: StudioTask): Promise<void> {

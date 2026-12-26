@@ -9,7 +9,7 @@
 - `GET /api/viral/replica-pipelines?limit=20&cursor=…` 返回当前账号的 `items`、`nextCursor` 和 `total`，包含尚未创建成片批次的复刻。按提交时间与任务 ID 倒序翻页，首次请求省略游标；可选 `project_id` 只返回该项目的记录，`total` 随之只计该项目。每行提供 `id`、`title`、`status`、`progress`、受理时冻结的可选 `characterVersionId`（一键失败后转手动时沿用它）和可选的首帧质检数据、失败原因。已有站内封面或已抽取源开场时，分别提供 `coverUrl` 和 `sourceFrameAssetId`。无法确定历史失败阶段时，`progress.step` 为 0。
 - 列表和详情共用服务端 `ReplicaSummary`。列表页 `ReplicaPage` 和详情 `ReplicaDetail` 通过 OpenAPI 生成，修改后运行 `npm run generate:api` 与 `npm run check:api`。详情另有确认信息和费用摘要。项目授权失效时 `projectId` 为 `null`，不返回顶层 `sourceFrameAssetId`。历史记录的标题来源、时长、关联批次及候选版本可以为空，客户端保留旧响应的缺省处理。
 - `POST /api/viral/replica-pipelines/upload` 支持可选的 `source_filename`，用于在受理时保存本次上传文件的标题。相同幂等键再次发起沿用首次受理的标题。
-- `GET /api/viral/replica-pipelines/{id}` 可从任一登录设备恢复同一条任务的进度与费用摘要。关联批次的 `batchId` 用于读取交付详情。普通生成批次列表仅向对应复刻的所有者返回 `replica_pipeline_id` 以合并展示。
+- `GET /api/viral/replica-pipelines/{id}` 可从任一登录设备恢复同一条任务的进度与费用摘要。可选查询参数 `include_delivery=true` 在批次、项目和本人归属一致并通过批次鉴权时返回 `delivery`，含批次编号、数量、进度、实扣与退回积分，以及选择成片所需的状态、替代关系、资产编号和直连标志。默认不附带。老服务缺少该字段或编号与 `batchId` 不一致时仍按原编号读取批次。普通生成批次列表仅向对应复刻的所有者返回 `replica_pipeline_id` 以合并展示。
 - 列表与详情用 `firstFrame.reviewState` 或顶层 `reviewState` 的 `submission_uncertain` 标记首帧或成片待核对。仅在对应的在途状态下展示，核对期间保留原任务。
 - `NEEDS_REVIEW_SETTLED` 额外返回目标条数 `quantity`、有效交付条数 `deliverableCount`、当前是否允许重做 `canRegenerate`。已全部恢复时先等待主任务同步。此时旧页面调用 `POST …/regenerate` 或 `POST …/accept-partial` 将收到 HTTP 409 和 `REPLICA_PIPELINE_ALREADY_RECOVERED`，应刷新原任务。
 - `PATCH /api/viral/replica-pipelines/{id}/title` 接受 `{"title": "新作品名"}`，返回 `id` 和 `title`。标题长度为 1 至 120 个字符。

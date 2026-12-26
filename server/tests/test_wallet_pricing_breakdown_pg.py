@@ -279,14 +279,16 @@ def _seed_batch_with_mixed_outcomes(raw, uid):
 
 
 def test_batch_credits_sum_settled_and_released_per_batch(pricing_client, route_state):
-    from app.generation import batch_credits_by_batch
+    from app.generation import batch_tasks_and_credits
 
     _, uid = account(pricing_client)
     with psycopg.connect(route_state) as raw:
         _seed_batch_with_mixed_outcomes(raw, uid)
 
     with psycopg.connect(route_state) as raw:
-        totals = batch_credits_by_batch(BusinessConnection.postgres(raw), ["b-1", "b-2", "b-none"])
+        _, totals = batch_tasks_and_credits(
+            BusinessConnection.postgres(raw), ["b-1", "b-2", "b-none"]
+        )
 
     # 实扣 8 + 6；退回 部分成功剩下的 2 + 失败全额 8。进行中的预扣两边都不算。
     assert totals["b-1"].charged_credits == 14
@@ -294,7 +296,7 @@ def test_batch_credits_sum_settled_and_released_per_batch(pricing_client, route_
     # 只有进行中任务的批次没有落账，调用方按「零值」处理。
     assert "b-2" not in totals
     assert "b-none" not in totals
-    assert batch_credits_by_batch(BusinessConnection.postgres(raw), []) == {}
+    assert batch_tasks_and_credits(BusinessConnection.postgres(raw), []) == ({}, {})
 
 
 def test_batch_detail_and_list_expose_credits(pricing_client, route_state):
@@ -308,13 +310,27 @@ def test_batch_detail_and_list_expose_credits(pricing_client, route_state):
 
     with psycopg.connect(route_state) as raw:
         conn = BusinessConnection.postgres(raw)
+        queries: list[str] = []
+        conn.set_trace_callback(queries.append)
         detail = get_generation_batch(conn, batch_id="b-1", actor=actor)
+        detail_reads = len(queries)
+        queries.clear()
         page = list_generation_batches(conn, actor=actor, created_by_user_id=uid)
+        page_reads = len(queries)
 
     assert (detail.credits.charged_credits, detail.credits.refunded_credits) == (14, 10)
     by_id = {item.id: item for item in page.items}
     assert (by_id["b-1"].credits.charged_credits, by_id["b-1"].credits.refunded_credits) == (14, 10)
     assert (by_id["b-2"].credits.charged_credits, by_id["b-2"].credits.refunded_credits) == (0, 0)
+    listed = by_id["b-1"].model_dump()
+    assert all("prompt_snapshot" not in task for task in listed["tasks"])
+    assert listed["tasks"] == [
+        task.model_dump(exclude={"prompt_snapshot"}) for task in detail.tasks
+    ]
+    for key in ("id", "status", "quantity", "creation_kind", "progress", "credits"):
+        assert listed[key] == detail.model_dump()[key]
+    # 批次授权后，任务与账务必须在同一条语句中读取，避免轮询展示跨时刻的结果。
+    assert (detail_reads, page_reads) == (2, 2)
 
 
 # ---------------------------------------------------------------------------

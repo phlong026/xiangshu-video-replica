@@ -694,6 +694,48 @@ describe("一键复刻任务进入统一任务列表", () => {
     expect(sameTasks([detail], [{ ...detail, quantity: 2 }])).toBe(false);
   });
 
+  it("详情只采纳同批交付快照，旧服务或批次错配时仍取原批次", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    if (!pipeline) throw new Error("测试复刻任务缺失");
+    const batch = generationBatch([], { quantity: 2 });
+    const delivery = {
+      id: batch.id,
+      quantity: 2,
+      progress: batch.progress,
+      credits: { charged_credits: 8, refunded_credits: 3 },
+      tasks: ["old", "current"].map((id) => ({
+        status: "SUCCEEDED",
+        result_asset_id: id,
+        direct_result_available: false,
+        superseded_by_task_id: id === "old" ? "current" : null,
+      })),
+    };
+    const detail = {
+      ...pipeline,
+      batchId: batch.id,
+      awaitingSince: null,
+      quantity: 1,
+      delivery,
+    };
+    api.fetchReplicaPipeline.mockResolvedValue(detail);
+    api.getGenerationBatch.mockClear().mockResolvedValue(batch);
+    const load = () => loadStudioTaskDetail("replica_pipeline", pipeline.id);
+    expect(await load()).toMatchObject({
+      quantity: 1,
+      resultId: "current",
+      credits: { charged: 8, refunded: 3 },
+    });
+    expect(api.getGenerationBatch).not.toHaveBeenCalled();
+    for (const fallback of [undefined, { ...delivery, id: "other" }]) {
+      api.fetchReplicaPipeline.mockResolvedValue({
+        ...detail,
+        delivery: fallback,
+      });
+      expect((await load()).resultId).toBeUndefined();
+    }
+    expect(api.getGenerationBatch.mock.calls).toEqual([[batch.id], [batch.id]]);
+  });
+
   it("复刻列表暂不可用时仍用批次关联号保持同一主任务", async () => {
     const batch = batchPage.items[0];
     if (!batch) throw new Error("测试批次缺失");

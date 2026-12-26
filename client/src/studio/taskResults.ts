@@ -1,4 +1,4 @@
-import type { GenerationTaskSummary, ReplicaPipelineStatus } from "../api";
+import type { DeliveryTask, ReplicaPipelineStatus } from "../api";
 import type { StudioTask } from "./types";
 
 const REPLICA_TERMINAL_STATUS: Record<string, StudioTask["status"]> = {
@@ -53,7 +53,10 @@ function isReplicaPrimary(task: StudioTask) {
 }
 
 /** 复刻阶段由主任务决定，关联批次只补主任务缺失的字段。 */
-export function mergeReplicaTask(pipeline: StudioTask, batch?: StudioTask) {
+export function mergeReplicaTask(
+  pipeline: StudioTask,
+  batch?: Partial<StudioTask>,
+) {
   if (!batch || pipeline.batchId !== batch.batchId) return pipeline;
   return {
     ...pipeline,
@@ -189,7 +192,7 @@ export function taskHasDeliverable(
 }
 
 /** 轮询、任务详情和就地预览必须选择同一条成片。 */
-export function currentBatchResult<T extends GenerationTaskSummary>(
+export function currentBatchResult<T extends DeliveryTask>(
   tasks: T[],
 ): T | undefined {
   let direct: T | undefined;

@@ -10225,6 +10225,17 @@ export interface components {
        */
       refunded_credits: number;
     };
+    /** BatchDelivery */
+    BatchDelivery: {
+      /** Id */
+      id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
+      /** Tasks */
+      tasks: components["schemas"]["DeliveryTask"][];
+    };
     /** BatchProgress */
     BatchProgress: {
       /** Total Count */
@@ -10246,6 +10257,10 @@ export interface components {
     BatchResult: {
       /** Id */
       id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
       /** Project Id */
       project_id?: string | null;
       /** Project Name */
@@ -10254,10 +10269,6 @@ export interface components {
       prompt_version_id: string;
       /** Status */
       status: string;
-      /** Quantity */
-      quantity: number;
-      /** Stale */
-      stale: boolean;
       /** Display Name */
       display_name?: string | null;
       /** Source Batch Id */
@@ -10271,8 +10282,8 @@ export interface components {
        * @default replica
        */
       creation_kind: string;
-      progress: components["schemas"]["BatchProgress"];
-      credits?: components["schemas"]["BatchCredits"];
+      /** Stale */
+      stale: boolean;
       /** Tasks */
       tasks: components["schemas"]["TaskResult"][];
     };
@@ -11990,6 +12001,17 @@ export interface components {
       /** Recipient Ref */
       recipient_ref?: string | null;
     };
+    /** DeliveryTask */
+    DeliveryTask: {
+      /** Status */
+      status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
+    };
     /** DeploymentSettings */
     DeploymentSettings: {
       /** Gateway Url */
@@ -12651,28 +12673,20 @@ export interface components {
     GenerationBatchListItem: {
       /** Id */
       id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
       /** Project Id */
       project_id?: string | null;
       /** Project Name */
       project_name: string;
-      /** Created By User Id */
-      created_by_user_id: string;
-      /** Created By Display Name */
-      created_by_display_name: string;
       /** Prompt Version Id */
       prompt_version_id: string;
       /** Status */
       status: string;
-      /** Quantity */
-      quantity: number;
-      /** Created At */
-      created_at: string;
-      /** Updated At */
-      updated_at: string;
       /** Display Name */
       display_name?: string | null;
-      /** Replica Pipeline Id */
-      replica_pipeline_id?: string | null;
       /** Source Batch Id */
       source_batch_id?: string | null;
       /** Source Task Id */
@@ -12684,8 +12698,16 @@ export interface components {
        * @default replica
        */
       creation_kind: string;
-      progress: components["schemas"]["BatchProgress"];
-      credits?: components["schemas"]["BatchCredits"];
+      /** Created By User Id */
+      created_by_user_id: string;
+      /** Created By Display Name */
+      created_by_display_name: string;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Replica Pipeline Id */
+      replica_pipeline_id?: string | null;
       /** Total Estimated Cost */
       total_estimated_cost: number | null;
       /** Total Actual Cost */
@@ -14984,6 +15006,7 @@ export interface components {
       sourceFrameAssetId?: string;
       failure?: components["schemas"]["ReplicaFailure"];
       firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      delivery?: components["schemas"]["BatchDelivery"];
       /** Awaitingsince */
       awaitingSince: string | null;
       /** Stagedetail */
@@ -16406,20 +16429,22 @@ export interface components {
     };
     /** TaskResult */
     TaskResult: {
-      /** Id */
-      id: string;
       /** Status */
       status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
+      /** Id */
+      id: string;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */
       quality_status: string;
       /** Quality Issue Codes */
       quality_issue_codes: string[];
-      /** Result Asset Id */
-      result_asset_id: string | null;
-      /** Direct Result Available */
-      direct_result_available: boolean;
       /** Stage */
       stage: string;
       /** Provider */
@@ -16450,8 +16475,6 @@ export interface components {
       duration_seconds: number | null;
       /** Retry Of Task Id */
       retry_of_task_id: string | null;
-      /** Superseded By Task Id */
-      superseded_by_task_id: string | null;
       /** Superseded At */
       superseded_at: string | null;
       /** Retry Reason */
@@ -16472,20 +16495,22 @@ export interface components {
     };
     /** TaskSummary */
     TaskSummary: {
-      /** Id */
-      id: string;
       /** Status */
       status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
+      /** Id */
+      id: string;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */
       quality_status: string;
       /** Quality Issue Codes */
       quality_issue_codes: string[];
-      /** Result Asset Id */
-      result_asset_id: string | null;
-      /** Direct Result Available */
-      direct_result_available: boolean;
       /** Stage */
       stage: string;
       /** Provider */
@@ -16516,8 +16541,6 @@ export interface components {
       duration_seconds: number | null;
       /** Retry Of Task Id */
       retry_of_task_id: string | null;
-      /** Superseded By Task Id */
-      superseded_by_task_id: string | null;
       /** Superseded At */
       superseded_at: string | null;
       /** Retry Reason */
@@ -28161,7 +28184,9 @@ export interface operations {
   };
   read_replica_pipeline_api_viral_replica_pipelines__pipeline_id__get: {
     parameters: {
-      query?: never;
+      query?: {
+        include_delivery?: boolean;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
