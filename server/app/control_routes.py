@@ -1167,97 +1167,17 @@ def list_generation_records(
         failure_category=failure_category,
     )
     details = _record_details(conn, where, params, page_ids)
-    for row in details["video"]:
-        provider_cost = row["actual_cost"]
-        # Video completion multiplies measured usage by the frozen configured
-        # rate. The legacy actual_cost field is not a supplier invoice amount.
-        provider_cost_status: ProviderCostStatus = "ESTIMATED"
-        if provider_cost is None:
-            provider_cost = row["estimated_cost"]
-        if provider_cost is None:
-            provider_cost_status = "UNAVAILABLE"
-        records.append(
-            ControlGenerationRecord(
-                **_record_identity(row),
-                record_type="VIDEO",
-                operation=str(row["operation"]),
-                project_id=None if row["project_id"] is None else str(row["project_id"]),
-                project_name=None if row["project_name"] is None else str(row["project_name"]),
-                provider=str(row["provider"]),
-                model=str(row["model"]),
-                provider_cost=None if provider_cost is None else float(provider_cost),
-                provider_cost_status=provider_cost_status,
-                record_data_status="VALID",
-                charged_credits=0,
-                result_reference=(
-                    None if row["result_reference"] is None else str(row["result_reference"])
-                ),
-                has_preview=row["result_reference"] is not None
-                or (
-                    str(row["status"]) == "SUCCEEDED"
-                    and row["archive_status"] in {"DIRECT", "ARCHIVING", "ARCHIVE_FAILED"}
-                    and row["provider"] == "metaso"
-                    and bool(str(row["provider_result_url"] or "").strip())
-                ),
-                provider_reference=_optional_text(row["provider_task_id"]),
-                error_code=None if row["error_code"] is None else str(row["error_code"]),
-                error_message=_optional_text(row["error_message"]),
-                completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
-            )
-        )
 
     # 只为当前页的单服务任务取账，跨服务或跨用户的相同任务号不能合计。
     def billing_key(source: str, row: BusinessRow) -> tuple[str, str, str]:
         kind = _RECORD_SOURCES[source].types[0]
         return str(row["id"]), str(row["record_owner"]), _RECORD_SERVICES[kind][0]
 
+    billed_sources = ("first", "sheet", "view", "analysis", "avatar", "voice")
     billing = _task_billing(
         conn,
-        {
-            billing_key(source, row)
-            for source in ("first", "sheet", "view", "analysis", "avatar", "voice")
-            for row in details[source]
-        },
+        {billing_key(source, row) for source in billed_sources for row in details[source]},
     )
-
-    def billed(source: str, row: BusinessRow) -> tuple[int, float | None]:
-        return billing.get(billing_key(source, row), (0, None))
-
-    for source in ("first", "sheet"):
-        for row in details[source]:
-            records.append(
-                _image_generation_record(
-                    row,
-                    billing=billed(source, row),
-                    first_frame=source == "first",
-                )
-            )
-
-    for row in details["view"]:
-        credits, attempt_cost = billed("view", row)
-        cost = None if row["cost_amount"] is None else float(row["cost_amount"])
-        # 两个同步图片通道固定返回 0，实际成本取已归属的尝试记录。
-        if cost is None or (
-            cost == 0 and row["provider"] in (APILIO_CHARACTER_PROVIDER, METASO_H3_IMAGE_PROVIDER)
-        ):
-            cost = attempt_cost
-        records.append(
-            ControlGenerationRecord(
-                **_task_fields(row),
-                record_type="CHARACTER_VIEW_IMAGE",
-                operation=str(row["view_type"]),
-                project_id=None,
-                project_name=None,
-                provider=str(row["provider"]),
-                model=str(row["model"]),
-                provider_cost=cost,
-                provider_cost_status="UNAVAILABLE" if cost is None else "KNOWN",
-                record_data_status="VALID",
-                charged_credits=credits,
-                result_reference=_optional_text(row["provider_task_id"]),
-                provider_reference=_optional_text(row["provider_task_id"]),
-            )
-        )
 
     source_rows = details["source"]
     source_task_ids = [str(row["id"]) for row in source_rows]
@@ -1276,156 +1196,22 @@ def list_generation_records(
     source_quality_by_task: dict[str, object] = {}
     for audit in source_quality_audits:
         source_quality_by_task.setdefault(str(audit["entity_id"]), audit["metadata_json"])
-    for row in source_rows:
-        payload, payload_status = _json_object(
-            row["payload_json"],
-            record_id=str(row["id"]),
-            field_name="payload_json",
-        )
-        semantic_status = payload.get("semantic_quality_status")
-        audit_payload, _ = _json_object(
-            source_quality_by_task.get(str(row["id"])),
-            record_id=str(row["id"]),
-            field_name="source_quality_audit",
-        )
-        semantic_requested = semantic_status in {"VERIFIED", "UNAVAILABLE"} or bool(audit_payload)
-        semantic_unknown = payload_status == "CORRUPTED"
-        records.append(
-            ControlGenerationRecord(
-                **_task_fields(row),
-                record_type=(
-                    "SOURCE_FRAME_AI_SCORE" if semantic_requested else "SOURCE_FRAME_PROCESS"
-                ),
-                operation=(
-                    "SCORE_CANDIDATES"
-                    if semantic_requested
-                    else "UNKNOWN"
-                    if semantic_unknown
-                    else "EXTRACT_CANDIDATES"
-                ),
-                project_id=str(row["project_id"]),
-                project_name=str(row["project_name"]),
-                provider=_optional_text(
-                    payload.get("semantic_provider") or audit_payload.get("provider")
-                ),
-                model=_optional_text(payload.get("semantic_model") or audit_payload.get("model")),
-                provider_cost=None,
-                provider_cost_status=(
-                    "UNAVAILABLE" if semantic_requested or semantic_unknown else "NOT_APPLICABLE"
-                ),
-                record_data_status=payload_status,
-                charged_credits=0,
-                result_reference=_optional_text(row["result_version_id"]),
-                has_preview=_has_candidate_asset(payload),
-                provider_reference=None,
+    for source, rows in details.items():
+        for row in rows:
+            charge = (
+                billing.get(billing_key(source, row), (0, None))
+                if source in billed_sources
+                else (0, None)
             )
-        )
-
-    for row in details["oral"]:
-        oral_status = str(row["status"])
-        records.append(
-            ControlGenerationRecord(
-                **_record_identity(row),
-                record_type="ORAL_VIDEO",
-                operation=str(row["operation"]),
-                project_id=None,
-                project_name=None,
-                provider="hifly",
-                model=None,
-                provider_cost=None,
-                provider_cost_status="UNAVAILABLE",
-                record_data_status="VALID",
-                charged_credits=0,
-                result_reference=_optional_text(row["result_asset_id"]),
-                has_preview=row["result_asset_id"] is not None,
-                provider_reference=_optional_text(row["vendor_task_id"]),
-                error_code=_ORAL_ERRORS.get(oral_status),
-                error_message=_oral_admin_error_message(
-                    status=oral_status,
-                    raw_message=_optional_text(row["error_message"]),
-                ),
-                # 概要保持固定中文，原始报错（脱敏后）单独给出（P0-11）。
-                provider_message=summarize_provider_message(_optional_text(row["error_message"])),
-                completed_at=_oral_completed_at("ORAL_VIDEO", oral_status, row["updated_at"]),
-            )
-        )
-
-    for source in ("avatar", "voice"):
-        kind = _RECORD_SOURCES[source].types[0]
-        for row in details[source]:
-            state = str(row["admin_status"])
             records.append(
-                ControlGenerationRecord(
-                    **_record_identity(row),
-                    record_type=kind,
-                    operation="AVATAR_CLONE" if kind == "ORAL_AVATAR" else "VOICE_CLONE",
-                    project_id=None,
-                    project_name=None,
-                    provider="hifly",
-                    model=None,
-                    provider_cost=None,
-                    provider_cost_status="UNAVAILABLE",
-                    record_data_status="VALID",
-                    charged_credits=billed(source, row)[0],
-                    result_reference=None,
-                    has_preview=False,
-                    provider_reference=_optional_text(row["vendor_task_id"]),
-                    error_code=_clone_error_code(kind, state),
-                    error_message=(
-                        "克隆制作失败，请核对素材与服务商结果。"
-                        if state == "FAILED"
-                        else "提交结果待核对，避免重复提交。"
-                        if state == "SUBMISSION_UNCERTAIN"
-                        else None
-                    ),
-                    provider_message=summarize_provider_message(
-                        _optional_text(row["error_message"])
-                    ),
-                    completed_at=_oral_completed_at(kind, state, row["updated_at"]),
+                _generation_record(
+                    source,
+                    row,
+                    billing=charge,
+                    source_audit=source_quality_by_task.get(str(row["id"])),
+                    postgres=conn.is_postgres,
                 )
             )
-
-    for row in details["analysis"]:
-        row_status = str(row["status"])
-        payload, payload_status = _json_object(
-            row["payload_json"],
-            record_id=str(row["id"]),
-            field_name="payload_json",
-        )
-        provider_ref = payload.get("provider_response_ref")
-        executed = provider_ref if isinstance(provider_ref, dict) else {}
-        diagnostic_status, diagnostic_reason = _upstream_diagnostic(
-            row["upstream_diagnostic_json"] if conn.is_postgres else None
-        )
-        charged_credits, provider_cost = billed("analysis", row)
-        records.append(
-            ControlGenerationRecord(
-                **_task_fields(row),
-                record_type="ANALYSIS",
-                operation="ANALYZE_VIDEO",
-                project_id=str(row["project_id"]),
-                project_name=_optional_text(row["project_name"]),
-                # 失败行没有结果版本，上游服务/模型无处可取；不编造 apilio_gemini。
-                provider=_optional_text(executed.get("provider")),
-                model=_optional_text(executed.get("model")),
-                provider_cost=provider_cost,
-                provider_cost_status=("ESTIMATED" if provider_cost is not None else "UNAVAILABLE"),
-                record_data_status=payload_status,
-                charged_credits=charged_credits,
-                result_reference=_optional_text(row["result_version_id"]),
-                provider_reference=_optional_text(executed.get("response_id")),
-                failure_phase=_optional_text(row["failure_phase"]),
-                # 该列在成功/进行中行上是默认 0——直接透出会把「不适用」说成
-                # 「不可重试」。只有失败行才谈「能不能重试」。
-                retryable=(
-                    None
-                    if row_status != "FAILED" or row["retryable"] is None
-                    else bool(row["retryable"])
-                ),
-                upstream_status=diagnostic_status,
-                upstream_reason=diagnostic_reason,
-            )
-        )
 
     _attach_failure_explanations(conn, records)
     if failure_category:
@@ -3710,90 +3496,194 @@ def _has_candidate_asset(payload: dict[str, object]) -> bool:
     )
 
 
-class _RecordIdentity(TypedDict):
-    record_id: str
-    user_id: str
-    username: str
-    display_name: str
-    status: str
-    created_at: str
+def _generation_record(
+    source: str,
+    row: BusinessRow,
+    *,
+    billing: tuple[int, float | None],
+    source_audit: object,
+    postgres: bool,
+) -> ControlGenerationRecord:
+    spec = _RECORD_SOURCES[source]
+    kind = spec.types[0]
+    record_id = str(row["id"])
+    status = str(row["record_status"])
+    project_id = project_name = None
+    if spec.project is not None:
+        project_id = None if row["project_id"] is None else str(row["project_id"])
+        project_name = None if row["project_name"] is None else str(row["project_name"])
 
+    credits, cost = billing
+    cost_status: ProviderCostStatus = "ESTIMATED" if cost is not None else "UNAVAILABLE"
+    data_status: RecordDataStatus = "VALID"
+    provider: str | None
+    model: str | None
+    result_reference = provider_reference = provider_message = None
+    failure_phase = upstream_reason = None
+    upstream_status = None
+    retryable = None
+    has_preview = False
 
-def _record_identity(row: BusinessRow) -> _RecordIdentity:
-    return _RecordIdentity(
-        record_id=str(row["id"]),
+    if source in {"oral", "avatar", "voice"}:
+        # 克隆账本只提供扣费积分，口播类记录不展示尝试成本。
+        cost, cost_status = None, "UNAVAILABLE"
+        provider, model = "hifly", None
+        provider_reference = _optional_text(row["vendor_task_id"])
+        raw_error = _optional_text(row["error_message"])
+        provider_message = summarize_provider_message(raw_error)
+        completed_at = _oral_completed_at(kind, status, row["updated_at"])
+        if source == "oral":
+            operation = str(row["operation"])
+            result_reference = _optional_text(row["result_asset_id"])
+            has_preview = row["result_asset_id"] is not None
+            error_code = _ORAL_ERRORS.get(status)
+            # 概要保持固定中文，脱敏后的原话单独给出。
+            error_message = _oral_admin_error_message(status=status, raw_message=raw_error)
+        else:
+            operation = "AVATAR_CLONE" if source == "avatar" else "VOICE_CLONE"
+            error_code = _clone_error_code(kind, status)
+            error_message = (
+                "克隆制作失败，请核对素材与服务商结果。"
+                if status == "FAILED"
+                else "提交结果待核对，避免重复提交。"
+                if status == "SUBMISSION_UNCERTAIN"
+                else None
+            )
+    elif source == "video":
+        operation = str(row["operation"])
+        provider, model = str(row["provider"]), str(row["model"])
+        # 实测用量乘冻结单价仍是估算，不是服务商账单。零成本不能回退到预估值。
+        amount = row["actual_cost"]
+        if amount is None:
+            amount = row["estimated_cost"]
+        if amount is not None:
+            cost, cost_status = float(amount), "ESTIMATED"
+        result_reference = None if row["result_reference"] is None else str(row["result_reference"])
+        has_preview = result_reference is not None or (
+            status == "SUCCEEDED"
+            and row["archive_status"] in {"DIRECT", "ARCHIVING", "ARCHIVE_FAILED"}
+            and provider == "metaso"
+            and bool(str(row["provider_result_url"] or "").strip())
+        )
+        provider_reference = _optional_text(row["provider_task_id"])
+        error_code = None if row["error_code"] is None else str(row["error_code"])
+        error_message = _optional_text(row["error_message"])
+        completed_at = None if row["completed_at"] is None else str(row["completed_at"])
+    else:
+        error_code = _optional_text(row["error_code"])
+        error_message = _optional_text(row["error_message_redacted"])
+        completed_at = _optional_text(row["completed_at"])
+        if source == "view":
+            operation = str(row["view_type"])
+            provider, model = str(row["provider"]), str(row["model"])
+            reported = None if row["cost_amount"] is None else float(row["cost_amount"])
+            # 两个同步图片通道固定返回 0，实际成本取已归属的尝试记录。
+            if reported is not None and not (
+                reported == 0
+                and row["provider"] in (APILIO_CHARACTER_PROVIDER, METASO_H3_IMAGE_PROVIDER)
+            ):
+                cost = reported
+            cost_status = "UNAVAILABLE" if cost is None else "KNOWN"
+            result_reference = provider_reference = _optional_text(row["provider_task_id"])
+        elif source in {"first", "sheet"}:
+            result_reference = _optional_text(row["result_version_id"])
+            result, data_status = _json_object(
+                row["result_json"], record_id=record_id, field_name="result_json"
+            )
+            execution = _execution_metadata(result)
+            request: dict[str, object] = {}
+            if source == "first":
+                # 首帧产物在版本上，人物表产物直接在任务结果中。
+                operation = "GENERATE"
+                request, request_status = _json_object(
+                    row["request_json"], record_id=record_id, field_name="request_json"
+                )
+                result, version_status = _json_object(
+                    row["payload_json"], record_id=record_id, field_name="payload_json"
+                )
+                data_status = _combined_record_data_status(
+                    request_status, version_status, data_status
+                )
+                has_preview = _has_candidate_asset(result)
+            else:
+                operation = str(row["operation"])
+                has_preview = bool(result.get("contact_sheet_asset_id"))
+            provider = _optional_text(result.get("provider") or execution.get("provider"))
+            if source == "sheet" and provider is None:
+                generation_source = _optional_text(result.get("generation_source"))
+                if generation_source != "image_provider":
+                    provider = generation_source
+            model = _optional_text(
+                result.get("model") or execution.get("model") or request.get("model")
+            )
+            if provider in {"fake", "uploaded", "local_placeholder"}:
+                cost_status = "NOT_APPLICABLE"
+        else:
+            result_reference = _optional_text(row["result_version_id"])
+            payload, data_status = _json_object(
+                row["payload_json"], record_id=record_id, field_name="payload_json"
+            )
+            project_id = str(row["project_id"])
+            if source == "source":
+                project_name = str(row["project_name"])
+                audit, _ = _json_object(
+                    source_audit, record_id=record_id, field_name="source_quality_audit"
+                )
+                if payload.get("semantic_quality_status") in {"VERIFIED", "UNAVAILABLE"} or audit:
+                    kind = "SOURCE_FRAME_AI_SCORE"
+                    operation = "SCORE_CANDIDATES"
+                elif data_status == "CORRUPTED":
+                    operation = "UNKNOWN"
+                else:
+                    operation = "EXTRACT_CANDIDATES"
+                    cost_status = "NOT_APPLICABLE"
+                provider = _optional_text(payload.get("semantic_provider") or audit.get("provider"))
+                model = _optional_text(payload.get("semantic_model") or audit.get("model"))
+                has_preview = _has_candidate_asset(payload)
+            else:
+                operation = "ANALYZE_VIDEO"
+                project_name = _optional_text(row["project_name"])
+                # 失败行没有结果版本时，服务与模型未知。
+                ref = payload.get("provider_response_ref")
+                executed = ref if isinstance(ref, dict) else {}
+                provider = _optional_text(executed.get("provider"))
+                model = _optional_text(executed.get("model"))
+                provider_reference = _optional_text(executed.get("response_id"))
+                failure_phase = _optional_text(row["failure_phase"])
+                if status == "FAILED" and row["retryable"] is not None:
+                    retryable = bool(row["retryable"])
+                upstream_status, upstream_reason = _upstream_diagnostic(
+                    row["upstream_diagnostic_json"] if postgres else None
+                )
+
+    return ControlGenerationRecord(
+        record_id=record_id,
         user_id=str(row["record_owner"]),
         username=str(row["username"]),
         display_name=str(row["display_name"]),
-        status=str(row["record_status"]),
+        status=status,
         created_at=str(row["created_at"]),
-    )
-
-
-class _TaskFields(_RecordIdentity):
-    error_code: str | None
-    error_message: str | None
-    completed_at: str | None
-
-
-def _task_fields(row: BusinessRow) -> _TaskFields:
-    """首帧、人物表、人物视图、画面与拆解共用已脱敏的任务字段。"""
-    return _TaskFields(
-        **_record_identity(row),
-        error_code=_optional_text(row["error_code"]),
-        error_message=_optional_text(row["error_message_redacted"]),
-        completed_at=_optional_text(row["completed_at"]),
-    )
-
-
-def _image_generation_record(
-    row: BusinessRow, *, billing: tuple[int, float | None], first_frame: bool
-) -> ControlGenerationRecord:
-    record_id = str(row["id"])
-    task_result, status = _json_object(
-        row["result_json"], record_id=record_id, field_name="result_json"
-    )
-    execution = _execution_metadata(task_result)
-    request: dict[str, object] = {}
-    if first_frame:
-        # 首帧产物在版本上，人物表产物直接在任务结果中。
-        request, request_status = _json_object(
-            row["request_json"], record_id=record_id, field_name="request_json"
-        )
-        result, version_status = _json_object(
-            row["payload_json"], record_id=record_id, field_name="payload_json"
-        )
-        status = _combined_record_data_status(request_status, version_status, status)
-        has_preview = _has_candidate_asset(result)
-    else:
-        result = task_result
-        has_preview = bool(result.get("contact_sheet_asset_id"))
-    provider = _optional_text(result.get("provider") or execution.get("provider"))
-    if not first_frame and provider is None:
-        generation_source = _optional_text(result.get("generation_source"))
-        if generation_source != "image_provider":
-            provider = generation_source
-    return ControlGenerationRecord(
-        **_task_fields(row),
-        record_type="FIRST_FRAME_IMAGE" if first_frame else "CHARACTER_SHEET_IMAGE",
-        operation="GENERATE" if first_frame else str(row["operation"]),
-        project_id=None if row["project_id"] is None else str(row["project_id"]),
-        project_name=None if row["project_name"] is None else str(row["project_name"]),
+        record_type=kind,
+        operation=operation,
+        project_id=project_id,
+        project_name=project_name,
         provider=provider,
-        model=_optional_text(result.get("model") or execution.get("model") or request.get("model")),
-        provider_cost=billing[1],
-        provider_cost_status=(
-            "NOT_APPLICABLE"
-            if provider in {"fake", "uploaded", "local_placeholder"}
-            else "UNAVAILABLE"
-            if billing[1] is None
-            else "ESTIMATED"
-        ),
-        record_data_status=status,
-        charged_credits=billing[0],
-        result_reference=_optional_text(row["result_version_id"]),
+        model=model,
+        provider_cost=cost,
+        provider_cost_status=cost_status,
+        record_data_status=data_status,
+        charged_credits=credits,
+        result_reference=result_reference,
+        provider_reference=provider_reference,
         has_preview=has_preview,
-        provider_reference=None,
+        error_code=error_code,
+        error_message=error_message,
+        provider_message=provider_message,
+        completed_at=completed_at,
+        failure_phase=failure_phase,
+        retryable=retryable,
+        upstream_status=upstream_status,
+        upstream_reason=upstream_reason,
     )
 
 

@@ -1011,6 +1011,63 @@ def test_audit_event_group_filters_and_sensitive_flag(client: TestClient, route_
 
 
 @pytest.mark.pg
+@pytest.mark.parametrize("actor", ["admin_u", "auditor_u"])
+def test_audit_list_and_export_share_filtered_order_and_visibility(
+    client: TestClient, route_state: str, actor: str
+) -> None:
+    _admin_session(client, actor)
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "INSERT INTO audit_logs(id,actor_user_id,action,entity_type,entity_id,"
+            "metadata_json,created_at) VALUES "
+            "('b','admin_u','customer.resume','user','customer_u',"
+            "'{\"reason\":\"=复核\"}','2026-08-01T15:59:59+00:00'), "
+            "('a','admin_u','customer.suspend','user','customer_u',"
+            "'{\"reason\":\"暂停\"}','2026-08-01 15:59:59'), "
+            "('c','admin_u','customer.resume','user','customer_u','{}','2026-08-01T16:00:00Z'),"
+            "('d','customer_u','customer.resume','user','customer_u','{}','2026-08-01T15:59:59Z')"
+        )
+    filters = {
+        "event_group": " account, system ",
+        "actor_user_id": "admin_u",
+        "actor_username": "ADMIN",
+        "target_user_id": "customer_u",
+        "target_username": "Customer User",
+        "created_from": "2026-08-01",
+        "created_to": "2026-08-01",
+    }
+    page = client.get(AUDIT_PATH, params=filters).json()
+    assert page["total"] == 2
+    assert [item["event_id"] for item in page["items"]] == ["a", "b"]
+    assert client.get(AUDIT_PATH, params={**filters, "limit": 0}).json() == {
+        **page,
+        "items": [],
+        "limit": 0,
+    }
+    for params in ({"event_group": "invalid"}, {"created_to": "bad-date"}, {"limit": 0}):
+        assert client.get(AUDIT_PATH + ".csv", params=params).status_code == 422
+    with psycopg.connect(route_state) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM audit_logs WHERE action='control.export'"
+        ).fetchone() == (0,)
+    exported = client.get(AUDIT_PATH + ".csv", params=filters)
+    assert exported.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(exported.text)))
+    assert [row["reason"] for row in rows] == ["暂停", "'=复核"]
+    for row, item in zip(rows, page["items"], strict=True):
+        assert row["target_label"] == item["target_label"] == "Customer User"
+        assert row["event_label"] == item["event_label"]
+        assert row["change_summary"] == item["change_summary"]
+        assert row["sensitive"] == str(item["sensitive"])
+        assert row["created_at"] == "2026-08-01 15:59:59+00:00"
+        assert item["created_at"] == "2026-08-01T15:59:59+00:00"
+    with psycopg.connect(route_state) as conn:
+        assert conn.execute(
+            "SELECT actor_user_id FROM audit_logs WHERE action='control.export'"
+        ).fetchall() == [(actor,)]
+
+
+@pytest.mark.pg
 def test_audit_csv_export_streams_rows(client: TestClient, route_state: str):
     """审计导出：与列表同筛选口径，走 control.export 审计并限流。"""
     headers = _admin_session(client, "admin_u")
