@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261226T1100_wallet_key_index"
+HEAD_REVISION = "20261226T1200_failure_index"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -88,6 +88,10 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
     key_index = """
         SELECT pg_get_expr(indpred,indrelid) FROM pg_index
         WHERE indexrelid='ix_wallet_transaction_api_key'::regclass AND indisvalid
+    """
+    failure_index = """
+        SELECT pg_get_expr(indpred,indrelid) FROM pg_index
+        WHERE indexrelid=to_regclass('idx_generation_tasks_failed_batch') AND indisvalid
     """
     grants = """
         SELECT operation_id, wallet_owner_id, actor_user_id, platform, video_id, service
@@ -124,6 +128,16 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
         command.upgrade(config, "head")
         with psycopg.connect(dsn) as conn:
             assert conn.execute(key_index).fetchone() == ("(api_key_id IS NOT NULL)",)
+            [(predicate,)] = conn.execute(failure_index).fetchall()
+            for state in (
+                "FAILED",
+                "CANCELLED",
+                "SUBMISSION_UNCERTAIN",
+                "ARCHIVE_FAILED",
+                "AUDIO_QUALITY_FAILED",
+                "VISUAL_QUALITY_FAILED",
+            ):
+                assert f"'{state}'" in predicate
             [(source, owner, start, end)] = conn.execute(windows).fetchall()
             assert (source, owner, start) == ("wallet_transactions", "a:douyin:b", end)
             # 千行导入只能触发一次结算投影，避免按每笔流水重新关联账本。
@@ -179,6 +193,7 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
         command.downgrade(config, previous)
         with psycopg.connect(dsn) as conn:
             assert conn.execute(key_index).fetchone() == (None,)
+            assert conn.execute(failure_index).fetchone() is None
             assert conn.execute(
                 "SELECT to_regclass('admin_session_days'), "
                 "to_regclass('admin_video_authorizations'), to_regclass('admin_activity_windows'), "
@@ -187,6 +202,7 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
             ).fetchone() == (None, None, None, 6, 3)
         command.upgrade(config, "head")
         with psycopg.connect(dsn) as conn:
+            assert conn.execute(failure_index).fetchone() == (predicate,)
             assert conn.execute(windows).fetchall() == [(source, owner, start, end)]
             assert conn.execute(days).fetchall() == [(first, last)]
             assert conn.execute(grants).fetchall() == expected

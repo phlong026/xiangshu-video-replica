@@ -72,7 +72,7 @@ PERMISSIONS_DB = "t_sub_account_permission"
 # 20260926T0000 爆款首页策展排行与 20260925T1400 计费触发器追加修复，
 # 再后接 20261223T1000 培训素材外链与 20261224T1000 编排任务短编号，
 # 故链尾为该值。
-_HEAD_REVISION = "20261226T1100_wallet_key_index"
+_HEAD_REVISION = "20261226T1200_failure_index"
 _PRIOR_REVISION = "20260921T1200_sub_account_quotas"
 
 

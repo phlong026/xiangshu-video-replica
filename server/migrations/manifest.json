@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261226T1100_wallet_key_index"
+      "20261226T1200_failure_index"
     ],
     "parents": {
       "001_core": null,
@@ -231,9 +231,10 @@
       "20261225T1600_task_trace_insert": "20261225T1500_task_wallet_activity",
       "20261226T0900_admin_insert_cost": "20261225T1600_task_trace_insert",
       "20261226T1000_settlement_keys": "20261226T0900_admin_insert_cost",
-      "20261226T1100_wallet_key_index": "20261226T1000_settlement_keys"
+      "20261226T1100_wallet_key_index": "20261226T1000_settlement_keys",
+      "20261226T1200_failure_index": "20261226T1100_wallet_key_index"
     },
-    "revision_count": 209
+    "revision_count": 210
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1083,6 +1084,10 @@
     "20261226T1100_wallet_key_index": {
       "file": "versions/20261226T1100_wallet_key_index.py",
       "sha256": "8735bf734bba2363a720a0e90d36449adc03f3eaa0b404bdb3ae62216ced7a7f"
+    },
+    "20261226T1200_failure_index": {
+      "file": "versions/20261226T1200_failure_index.py",
+      "sha256": "c4de6c8b4d0434766e299ffa07c1c30a92aa76e8fea6a75fd4bb05e2f20e73a1"
     }
   },
   "task": "MIGRATION-GUARD-20260912"
