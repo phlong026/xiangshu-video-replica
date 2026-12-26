@@ -51,7 +51,6 @@ from app.simple_character import (
     SIMPLE_CONTACT_SHEET_MODEL,
     SIMPLE_UPLOAD_ALLOWED_TYPES,
     SIMPLE_UPLOAD_MAX_BYTES,
-    PreparedSimpleCharacterPublication,
     archive_simple_character_identity,
     cleanup_deleted_character_objects,
     create_simple_character,
@@ -304,49 +303,9 @@ async def generate_global_simple_character(
     display_name: Annotated[str, Form()],
     persona_name: Annotated[str, Form()] = "",
 ) -> SimpleCharacterResponse:
-    with db.write() as (conn, actor):
-        """Global one-click character creation (人物库精简流程，无项目上下文).
-
-        Mirrors the project-scoped endpoint but skips ``require_project_access``:
-        the character library page has no project context, and the creator's
-        identity ownership is recorded for later renames.
-        """
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="simple_character.create",
-            entity_type="character_version",
-            entity_id="collection",
-        )
-    (
-        content,
-        content_type,
-        effective_persona_name,
-        prepared,
-    ) = await _prepare_simple_character_upload(
-        file=file,
-        display_name=display_name,
-        persona_name=persona_name,
-        provider=provider,
-        actor=actor,
-        storage=storage,
+    return await _generate_character(
+        db, storage, provider, file, display_name, persona_name, project_id=None
     )
-    try:
-        with db.write() as (conn, actor):
-            return await _run_simple_character_creation(
-                conn=conn,
-                actor=actor,
-                storage=storage,
-                content=content,
-                content_type=content_type,
-                display_name=display_name,
-                persona_name=effective_persona_name,
-                project_id=None,
-                prepared_publication=prepared,
-            )
-    except Exception:
-        cleanup_publication_objects(storage, list(prepared.object_keys))
-        raise
 
 
 @router.post(
@@ -426,41 +385,7 @@ def read_simple_library(
         cursor=cursor,
         query=query,
     )
-    items = [
-        SimpleLibraryEntryResponse(
-            identity_id=entry.identity_id,
-            persona_id=entry.persona_id,
-            version_number=entry.version_number,
-            display_name=entry.display_name,
-            role=entry.role,
-            service_scope=entry.service_scope,
-            target_audience=entry.target_audience,
-            expression_style=entry.expression_style,
-            audience_needs=entry.audience_needs,
-            factual_background=entry.factual_background,
-            sample_script=entry.sample_script,
-            forbidden_claims=entry.forbidden_claims,
-            owner_user_id=entry.owner_user_id,
-            status=entry.status,
-            contact_sheet_asset_id=entry.contact_sheet_asset_id,
-            generation_source=entry.generation_source,
-            model=entry.model,
-            scene_look_count=entry.scene_look_count,
-            views=[
-                SimpleCharacterViewResponse(
-                    view_type=view.view_type,
-                    asset_id=view.asset_id,
-                )
-                for view in entry.views
-            ],
-        )
-        for entry in page.items
-    ]
-    return SimpleLibraryPageResponse(
-        items=items,
-        next_cursor=page.next_cursor,
-        total=page.total,
-    )
+    return SimpleLibraryPageResponse.model_validate(page, from_attributes=True)
 
 
 @router.get(
@@ -481,33 +406,7 @@ def read_scene_looks(
         limit=limit,
         offset=offset,
     )
-    items = [
-        SimpleSceneLookResponse(
-            identity_id=look.identity_id,
-            persona_id=look.persona_id,
-            character_version_id=look.character_version_id,
-            scene_name=look.scene_name,
-            scene_description=look.scene_description,
-            costume_description=look.costume_description,
-            contact_sheet_asset_id=look.contact_sheet_asset_id,
-            generation_source=look.generation_source,
-            views=[
-                SimpleCharacterViewResponse(
-                    view_type=view.view_type,
-                    asset_id=view.asset_id,
-                )
-                for view in look.views
-            ],
-            published_at=look.published_at,
-        )
-        for look in page.items
-    ]
-    return SimpleSceneLookPageResponse(
-        items=items,
-        total=page.total,
-        limit=page.limit,
-        offset=page.offset,
-    )
+    return SimpleSceneLookPageResponse.model_validate(page, from_attributes=True)
 
 
 @router.post(
@@ -644,33 +543,7 @@ def update_identity_profile(
             sample_script=request.sample_script,
             forbidden_claims=request.forbidden_claims,
         )
-        return SimpleLibraryEntryResponse(
-            identity_id=entry.identity_id,
-            persona_id=entry.persona_id,
-            version_number=entry.version_number,
-            display_name=entry.display_name,
-            role=entry.role,
-            service_scope=entry.service_scope,
-            target_audience=entry.target_audience,
-            expression_style=entry.expression_style,
-            audience_needs=entry.audience_needs,
-            factual_background=entry.factual_background,
-            sample_script=entry.sample_script,
-            forbidden_claims=entry.forbidden_claims,
-            owner_user_id=entry.owner_user_id,
-            status=entry.status,
-            contact_sheet_asset_id=entry.contact_sheet_asset_id,
-            generation_source=entry.generation_source,
-            model=entry.model,
-            scene_look_count=entry.scene_look_count,
-            views=[
-                SimpleCharacterViewResponse(
-                    view_type=view.view_type,
-                    asset_id=view.asset_id,
-                )
-                for view in entry.views
-            ],
-        )
+        return SimpleLibraryEntryResponse.model_validate(entry, from_attributes=True)
 
 
 @router.post(
@@ -717,23 +590,7 @@ def regenerate_contact_sheet(
                 "SIMPLE_CHARACTER_REGENERATION_FAILED",
                 "重新生成五视图失败，请稍后重试。",
             ) from exc
-        return SimpleCharacterRegenerationResponse(
-            identity_id=result.identity_id,
-            persona_id=result.persona_id,
-            character_version_id=result.character_version_id,
-            previous_version_id=result.previous_version_id,
-            version_number=result.version_number,
-            publication_hash=result.publication_hash,
-            contact_sheet_asset_id=result.contact_sheet_asset_id,
-            generation_source=result.generation_source,
-            views=[
-                SimpleCharacterViewResponse(
-                    view_type=view.view_type,
-                    asset_id=view.asset_id,
-                )
-                for view in result.views
-            ],
-        )
+        return SimpleCharacterRegenerationResponse.model_validate(result, from_attributes=True)
 
 
 @router.post(
@@ -930,83 +787,66 @@ async def generate_simple_character(
     display_name: Annotated[str, Form()],
     persona_name: Annotated[str, Form()] = "",
 ) -> SimpleCharacterResponse:
-    with db.write() as (conn, actor):
-        """Upload one authorization image and publish a five-view character.
-
-        The image is stored as both the authorization proof and the source asset,
-        a single five-view contact sheet plus the five standard views are
-        generated, auto-approved, and the resulting character version is
-        published so it immediately appears in the project's available character
-        version list.
-        """
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="simple_character.create",
-            entity_type="character_version",
-            entity_id="collection",
-        )
-        require_project_access(
-            conn,
-            actor=actor,
-            project_id=project_id,
-            action="simple_character.create",
-        )
-    (
-        content,
-        content_type,
-        effective_persona_name,
-        prepared,
-    ) = await _prepare_simple_character_upload(
-        file=file,
-        display_name=display_name,
-        persona_name=persona_name,
-        provider=provider,
-        actor=actor,
-        storage=storage,
+    return await _generate_character(
+        db, storage, provider, file, display_name, persona_name, project_id=project_id
     )
-    try:
-        with db.write() as (conn, actor):
-            return await _run_simple_character_creation(
-                conn=conn,
-                actor=actor,
-                storage=storage,
-                content=content,
-                content_type=content_type,
-                display_name=display_name,
-                persona_name=effective_persona_name,
-                project_id=project_id,
-                prepared_publication=prepared,
-            )
-    except Exception:
-        cleanup_publication_objects(storage, list(prepared.object_keys))
-        raise
 
 
-async def _prepare_simple_character_upload(
+def _require_creation_access(
+    conn: Database,
+    actor: AuthenticatedUser,
+    project_id: str | None,
     *,
+    task_entity: str | None = None,
+) -> None:
+    action = "simple_character.task.create" if task_entity else "simple_character.create"
+    require_not_auditor(
+        conn,
+        actor=actor,
+        action=action,
+        entity_type="character_sheet_task" if task_entity else "character_version",
+        entity_id=task_entity or "collection",
+    )
+    if project_id is not None:
+        require_project_access(conn, actor=actor, project_id=project_id, action=action)
+
+
+async def _read_portrait(
+    db: BusinessDbDep,
     file: UploadFile,
     display_name: str,
-    persona_name: str,
-    provider: ImageProvider,
-    actor: AuthenticatedUser,
-    storage: StorageAdapter,
-) -> tuple[bytes, str, str, PreparedSimpleCharacterPublication]:
-    """Render and archive every character object with no session row locked."""
-
+    project_id: str | None,
+    *,
+    task_entity: str | None = None,
+) -> tuple[AuthenticatedUser, bytes, str]:
+    with db.write() as (conn, actor):
+        _require_creation_access(conn, actor, project_id, task_entity=task_entity)
     if file.size is not None and file.size > SIMPLE_UPLOAD_MAX_BYTES:
         raise character_error(
-            422,
-            "SIMPLE_CHARACTER_IMAGE_TOO_LARGE",
-            "人物授权图片超过 10MB 限制。",
+            422, "SIMPLE_CHARACTER_IMAGE_TOO_LARGE", "人物授权图片超过 10MB 限制。"
         )
+    # 未声明长度时也限制内存占用，多读一个字节即可由规范化校验拒绝超限文件。
     content, content_type = await run_in_threadpool(
         normalize_simple_character_source,
-        await file.read(),
+        await file.read(SIMPLE_UPLOAD_MAX_BYTES + 1),
         file.content_type or "application/octet-stream",
         display_name,
     )
-    effective_persona_name = persona_name.strip() or display_name.strip()
+    return actor, content, content_type
+
+
+async def _generate_character(
+    db: BusinessDbDep,
+    storage: StorageAdapter,
+    provider: ImageProvider,
+    file: UploadFile,
+    display_name: str,
+    persona_name: str,
+    *,
+    project_id: str | None,
+) -> SimpleCharacterResponse:
+    # 上传、出图和对象存储都在两次写事务之间，不能跨网络调用持有会话锁。
+    actor, content, content_type = await _read_portrait(db, file, display_name, project_id)
     generation = await run_in_threadpool(
         prepare_simple_character_generation,
         source_content=content,
@@ -1023,61 +863,32 @@ async def _prepare_simple_character_upload(
         display_name=display_name,
         generation=generation,
     )
-    return content, content_type, effective_persona_name, prepared
-
-
-async def _run_simple_character_creation(
-    *,
-    conn: Database,
-    actor: AuthenticatedUser,
-    storage: StorageAdapter,
-    content: bytes,
-    content_type: str,
-    display_name: str,
-    persona_name: str,
-    project_id: str | None,
-    prepared_publication: PreparedSimpleCharacterPublication,
-) -> SimpleCharacterResponse:
-    """Shared body of the global and project-scoped generate endpoints."""
     try:
-        # Provider, image and object-storage work is already complete. Keep
-        # the short database publication off the FastAPI event loop as well.
-        result = await run_in_threadpool(
-            create_simple_character,
-            conn,
-            actor=actor,
-            project_id=project_id,
-            storage=storage,
-            source_content=content,
-            source_content_type=content_type,
-            display_name=display_name,
-            persona_name=persona_name,
-            prepared_publication=prepared_publication,
-        )
-    except HTTPException:
+        with db.write() as (conn, actor):
+            try:
+                result = await run_in_threadpool(
+                    create_simple_character,
+                    conn,
+                    actor=actor,
+                    project_id=project_id,
+                    storage=storage,
+                    source_content=content,
+                    source_content_type=content_type,
+                    display_name=display_name,
+                    persona_name=persona_name.strip() or display_name.strip(),
+                    prepared_publication=prepared,
+                )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.exception("Simple character generation failed unexpectedly")
+                raise character_error(
+                    500, "SIMPLE_CHARACTER_GENERATION_FAILED", "一键生成人物失败，请稍后重试。"
+                ) from exc
+            return SimpleCharacterResponse.model_validate(result, from_attributes=True)
+    except Exception:
+        cleanup_publication_objects(storage, list(prepared.object_keys))
         raise
-    except Exception as exc:  # pragma: no cover - defensive guard
-        logger.exception("Simple character generation failed unexpectedly")
-        raise character_error(
-            500,
-            "SIMPLE_CHARACTER_GENERATION_FAILED",
-            "一键生成人物失败，请稍后重试。",
-        ) from exc
-    return SimpleCharacterResponse(
-        identity_id=result.identity_id,
-        persona_id=result.persona_id,
-        character_version_id=result.character_version_id,
-        publication_hash=result.publication_hash,
-        contact_sheet_asset_id=result.contact_sheet_asset_id,
-        generation_source=result.generation_source,
-        views=[
-            SimpleCharacterViewResponse(
-                view_type=view.view_type,
-                asset_id=view.asset_id,
-            )
-            for view in result.views
-        ],
-    )
 
 
 async def _enqueue_simple_character_upload(
@@ -1104,39 +915,8 @@ async def _enqueue_simple_character_upload(
     if len(clean_key) < 8:
         raise character_error(422, "IDEMPOTENCY_KEY_REQUIRED", "请重新提交生成请求。")
 
-    # Reject unauthorized callers before reading or persisting their upload.
-    # Authorization is checked again in the enqueue transaction below to
-    # protect the interval between this preflight and the database write.
-    with db.write() as (conn, actor):
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="simple_character.task.create",
-            entity_type="character_sheet_task",
-            entity_id=project_id or "collection",
-        )
-        if project_id is not None:
-            require_project_access(
-                conn,
-                actor=actor,
-                project_id=project_id,
-                action="simple_character.task.create",
-            )
-
-    if file.size is not None and file.size > SIMPLE_UPLOAD_MAX_BYTES:
-        raise character_error(
-            422, "SIMPLE_CHARACTER_IMAGE_TOO_LARGE", "人物授权图片超过 10MB 限制。"
-        )
-    content = await file.read()
-    if len(content) > SIMPLE_UPLOAD_MAX_BYTES:
-        raise character_error(
-            422, "SIMPLE_CHARACTER_IMAGE_TOO_LARGE", "人物授权图片超过 10MB 限制。"
-        )
-    content, content_type = await run_in_threadpool(
-        normalize_simple_character_source,
-        content,
-        file.content_type or "application/octet-stream",
-        display_name,
+    _, content, content_type = await _read_portrait(
+        db, file, display_name, project_id, task_entity=project_id or "collection"
     )
     content_sha256 = hashlib.sha256(content).hexdigest()
     task_input_id = str(uuid4())
@@ -1150,20 +930,8 @@ async def _enqueue_simple_character_upload(
     )
     try:
         with db.write() as (conn, actor):
-            require_not_auditor(
-                conn,
-                actor=actor,
-                action="simple_character.task.create",
-                entity_type="character_sheet_task",
-                entity_id=task_input_id,
-            )
-            if project_id is not None:
-                require_project_access(
-                    conn,
-                    actor=actor,
-                    project_id=project_id,
-                    action="simple_character.task.create",
-                )
+            # 读取和保存上传对象期间权限可能变动，此处必须重查。
+            _require_creation_access(conn, actor, project_id, task_entity=task_input_id)
             row = enqueue_character_sheet_task(
                 conn,
                 actor=actor,
