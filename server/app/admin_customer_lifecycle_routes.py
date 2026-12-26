@@ -1,17 +1,4 @@
-"""M3 客户运营 v2（ADM-10）：生命周期分层与健康分（只读聚合）。
-
-规则（口径随响应下发，前端展示同文案）：
-
-- **生命周期**：new = 注册 14 天内；active = 30 天内有任务或消费；dormant =
-  30–90 天无活动；churned = 超过 90 天无活动。停用账号不参与分层。
-- **健康分**（0–100，越高越健康）：近 30 天有成功任务 +40；余额高于低余额阈值
-  （默认 100 积分，够一次最低消耗）+30；近 7 天无失败 +20；近 30 天有充值 +10。
-  低于预警线（默认 40）= 需要运营介入的信号组合。
-
-数据全部来自既有 CUSTOMER_FACTS_CTE / CUSTOMER_METRICS_JOINS 聚合；两条阈值来自
-runtime_settings 的运营参数（T29），与客户列表「余额不足」共用，本模块不新增表。
-批量赠送走既有逐户调账端点（前端按幂等键串行），不在服务端复制钱包写入逻辑。
-"""
+"""客户分层、健康分与留存共享客户活动事实，分层阈值与清单共用运营参数。"""
 
 from __future__ import annotations
 
@@ -49,12 +36,12 @@ def health_rule(params: CustomerOpsParams) -> str:
     )
 
 
-_STAGE_SQL = f"""
+_STAGE_SQL = """
 CASE
-  WHEN {utc_text_timestamp("u.created_at")} >= now()-interval '14 days' THEN 'new'
-  WHEN COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")})
+  WHEN u.created_at >= now()-interval '14 days' THEN 'new'
+  WHEN COALESCE(activity.last_at, u.created_at)
        >= now()-interval '30 days' THEN 'active'
-  WHEN COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")})
+  WHEN COALESCE(activity.last_at, u.created_at)
        >= now()-interval '90 days' THEN 'dormant'
   ELSE 'churned'
 END
@@ -89,20 +76,22 @@ def list_customer_lifecycle(
             rows = conn.execute(
                 CUSTOMER_FACTS_CTE
                 + f""",
-                staged AS (
-                  SELECT u.id, u.username, COALESCE(u.display_name, ''),
-                         {utc_text_timestamp("u.created_at")} AS created_at,
-                         COALESCE(activity.last_at, {utc_text_timestamp("u.created_at")}),
+                clients AS MATERIALIZED (
+                  SELECT id, username, COALESCE(display_name, '') AS display_name,
+                         {utc_text_timestamp("created_at")} AS created_at
+                  FROM users WHERE role = 'customer' AND is_active = 1
+                ), staged AS (
+                  SELECT u.id, u.username, u.display_name, u.created_at,
+                         COALESCE(activity.last_at, u.created_at),
                          COALESCE(w.available_credits, 0),
                          COALESCE(recharge.total_fen, 0),
                          COALESCE(recent.succeeded_30d, 0),
                          COALESCE(recent.failed_30d, 0),
                          {_STAGE_SQL} AS stage,
                          {_HEALTH_SQL} AS health_score
-                  FROM users u
+                  FROM clients u
                   LEFT JOIN wallets w ON w.user_id = u.id
                   {CUSTOMER_METRICS_JOINS}
-                  WHERE u.role = 'customer' AND u.is_active = 1
                 ), distribution AS (
                   SELECT stage, count(*) AS count, min(health_score) AS min_score,
                          max(health_score) AS max_score
@@ -125,7 +114,23 @@ def list_customer_lifecycle(
     # 卡片始终来自所有在役客户。即使当前页为空，左连接也保留汇总行。
     distribution = rows[0][-1] or []
     return {
-        "items": _lifecycle_rows(rows) if rows[0][0] is not None else [],
+        "items": [
+            {
+                "user_id": row[0],
+                "username": row[1],
+                "display_name": row[2],
+                "created_at": row[3].isoformat(),
+                "last_active_at": row[4].isoformat(),
+                "available_credits": int(row[5]),
+                "recharge_total_fen": int(row[6]),
+                "succeeded_30d": row[7],
+                "failed_30d": row[8],
+                "stage": row[9],
+                "health_score": row[10],
+            }
+            for row in rows
+            if row[0] is not None
+        ],
         "total": sum(d["count"] for d in distribution if not stage or d["stage"] == stage),
         "distribution": distribution,
         "lifecycleRule": LIFECYCLE_RULE,
@@ -135,29 +140,6 @@ def list_customer_lifecycle(
         "limit": bounded_limit,
         "offset": bounded_offset,
     }
-
-
-def _lifecycle_rows(rows: list[tuple[object, ...]]) -> list[dict[str, object]]:
-    items: list[dict[str, object]] = []
-    for row in rows:
-        items.append(
-            {
-                "user_id": str(row[0]),
-                "username": str(row[1]),
-                "display_name": str(row[2]),
-                "created_at": row[3].isoformat() if hasattr(row[3], "isoformat") else str(row[3]),
-                "last_active_at": row[4].isoformat()
-                if hasattr(row[4], "isoformat")
-                else str(row[4]),
-                "available_credits": int(row[5]),  # type: ignore[call-overload]
-                "recharge_total_fen": int(row[6]),  # type: ignore[call-overload]
-                "succeeded_30d": int(row[7]),  # type: ignore[call-overload]
-                "failed_30d": int(row[8]),  # type: ignore[call-overload]
-                "stage": str(row[9]),
-                "health_score": int(row[10]),  # type: ignore[call-overload]
-            }
-        )
-    return items
 
 
 @router.get("/customers/retention")

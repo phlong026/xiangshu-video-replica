@@ -15,43 +15,43 @@ def utc_text_timestamp(column: str) -> str:
     return f"admin_event_text({column})::timestamptz"
 
 
-def _customer_facts_cte(*, single: bool, paged: bool = False) -> str:
-    # 单客户按原表的归属索引过滤，全量查询只读时间窗口。
-    activity = "SELECT user_id,created_at FROM admin_task_wallet_activity"
-    # 稀疏索引按状态和时间增量维护。历史非标准文本仍按原会话时区读取。
-    failures = """
-        SELECT user_id FROM admin_customer_tasks
-        WHERE failed AND failure_at BETWEEN now()-interval '7 days' AND now()
-        UNION ALL
-        SELECT user_id FROM admin_customer_tasks WHERE failed AND failure_at IS NULL
-            AND created_at <@ tstzrange(now()-interval '7 days', now(), '[]')
-    """
-    if single:
-        failures = """
-            SELECT user_id FROM customer_task_facts
-            WHERE failed AND created_at BETWEEN now()-interval '7 days' AND now()
-        """
-        activity = f"""
-          SELECT user_id,{utc_text_timestamp("created_at")} AS created_at FROM wallet_transactions
-          UNION ALL SELECT user_id, created_at FROM customer_task_facts
-        """
-    # 全量列表的失败筛选和页内归属过滤都要下推到各任务表，避免物化全部任务。
-    task_scope = "WHERE user_id = %s" if single else ("" if paged else "OFFSET 0")
-    materialization = "NOT MATERIALIZED" if paged else ""
+def _task_window(state: Literal["succeeded", "failed"], days: int, columns: str) -> str:
+    # failure_at 是九类任务共用的时间键。旧文本没有安全的 UTC 键，按原时区回读。
+    start = f"now()-interval '{days} days'"
     return f"""
-WITH customer_task_facts AS {materialization} (
- SELECT id,user_id,label,created_at,succeeded,status,kind,attention,failed
- FROM admin_customer_tasks {task_scope}
-),
-customer_activity_facts AS NOT MATERIALIZED (
- {activity} UNION ALL SELECT user_id, created_at FROM admin_session_activity
-), recent_failures AS ({failures})
+        SELECT {columns} FROM admin_customer_tasks
+        WHERE {state} AND failure_at BETWEEN {start} AND now()
+        UNION ALL
+        SELECT {columns} FROM admin_customer_tasks
+        WHERE {state} AND failure_at IS NULL AND created_at <@ tstzrange({start}, now(), '[]')
+    """
+
+
+CUSTOMER_FACTS_CTE = """
+WITH customer_activity_facts AS NOT MATERIALIZED (
+ SELECT user_id,created_at FROM admin_task_wallet_activity
+ UNION ALL SELECT user_id,created_at FROM admin_session_activity
+)
 """
-
-
-CUSTOMER_FACTS_CTE = _customer_facts_cte(single=False)
-CUSTOMER_LIST_FACTS_CTE = _customer_facts_cte(single=False, paged=True)
-SINGLE_CUSTOMER_FACTS_CTE = _customer_facts_cte(single=True)
+_TASK_FACTS = """
+ SELECT id,user_id,label,created_at,succeeded,status,kind,attention,failed FROM admin_customer_tasks
+"""
+CUSTOMER_LIST_FACTS_CTE = f"""{CUSTOMER_FACTS_CTE},
+customer_task_facts AS NOT MATERIALIZED ({_TASK_FACTS}),
+recent_failures AS ({_task_window("failed", 7, "user_id")})
+"""
+# 单客户沿用归属索引，清单和明细都只读取本人的任务。
+SINGLE_CUSTOMER_FACTS_CTE = f"""
+WITH customer_task_facts AS ({_TASK_FACTS} WHERE user_id = %s),
+customer_activity_facts AS NOT MATERIALIZED (
+ SELECT user_id,{utc_text_timestamp("created_at")} AS created_at FROM wallet_transactions
+ UNION ALL SELECT user_id,created_at FROM customer_task_facts
+ UNION ALL SELECT user_id,created_at FROM admin_session_activity
+), recent_failures AS (
+ SELECT user_id FROM customer_task_facts
+ WHERE failed AND created_at BETWEEN now()-interval '7 days' AND now()
+)
+"""
 
 
 # 累计仅统计视频与口播，近期指标包含所有任务，并把待处理计入失败。
@@ -113,7 +113,18 @@ def _spend_join(scope: str = "") -> str:
 """
 
 
-CUSTOMER_METRICS_JOINS = _task_join() + _ACTIVITY_JOIN + _recharge_join()
+# 已归档且质检失败的任务分别贡献一次成功和失败。成功分支无需读取原始时间。
+_LIFECYCLE_JOIN = f"""
+ LEFT JOIN (
+   SELECT user_id, count(*) FILTER (WHERE ok) AS succeeded_30d,
+          count(*) FILTER (WHERE NOT ok) AS failed_30d,
+          count(*) FILTER (WHERE failed_at >= now()-interval '7 days') AS failed_7d
+   FROM ({_task_window("succeeded", 30, "user_id, true AS ok, NULL::timestamptz AS failed_at")}
+         UNION ALL {_task_window("failed", 30, "user_id, false, created_at")}) events
+   GROUP BY user_id
+ ) recent ON recent.user_id=u.id
+"""
+CUSTOMER_METRICS_JOINS = _LIFECYCLE_JOIN + _ACTIVITY_JOIN + _recharge_join()
 
 
 def customer_page_joins(*, single: bool) -> str:
