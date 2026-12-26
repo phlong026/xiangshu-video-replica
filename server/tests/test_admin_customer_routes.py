@@ -2278,6 +2278,67 @@ def test_recent_failures_match_exact_customer_and_filtered_empty_page(client: Te
     assert listing()["attention_counts"]["recent_failure"] == 0
 
 
+def test_normalized_task_time_preserves_offsets_and_legacy_fallback(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        for zone in ("UTC", "Asia/Shanghai", "America/New_York"):
+            conn.execute("SELECT set_config('TimeZone', %s, true)", (zone,))
+            assert conn.execute("""
+                SELECT bool_and(admin_failure_instant(t) IS NOT DISTINCT FROM
+                                '2026-01-01 00:00:00.123456+00'::timestamptz)
+                FROM unnest(ARRAY['2026-01-01T00:00:00.123456Z','2026-01-01 00:00:00.123456',
+                       '2026-01-01 08:00:00.123456+08','2026-01-01 08:00:00.123456+08:00',
+                       '2025-12-31 18:30:00.123456-0530']) AS v(t)
+            """).fetchone() == (True,)
+            assert conn.execute("""
+                SELECT count(admin_failure_instant(t))
+                FROM unnest(ARRAY['2026-01-01','2026-01-01 00:00','2026-02-29T00:00:00Z',
+                                  'bad','2026-01-01T00:00:00+29:00',NULL]) AS v(t)
+            """).fetchone() == (0,)
+
+
+def test_lifecycle_counts_follow_batch_owner_and_rolling_window(route_state: str) -> None:
+    from app.admin_customer_metrics import CUSTOMER_FACTS_CTE, CUSTOMER_METRICS_JOINS
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            SET LOCAL TIME ZONE 'Asia/Shanghai';
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('lp','customer_u','活动');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('lb','lp','customer_u','lb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,
+                                         archive_status,created_at)
+            SELECT id,'lb','demo','demo','SUCCEEDED','ARCHIVED',at FROM (VALUES
+              ('first',(now()-interval '30 days')::text),
+              ('old',(now()-interval '30 days 1 microsecond')::text),
+              ('both',(now()-interval '7 days')::text),
+              ('last',(now() AT TIME ZONE 'UTC')::text),
+              ('future',(now()+interval '1 microsecond')::text),
+              ('legacy',to_char(now()-interval '8 days','YYYY-MM-DD HH24:MI')||'+08')
+            ) AS events(id,at);
+            UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED'
+              WHERE id IN ('both','old','future','legacy')
+        """)
+
+        def counts():
+            return conn.execute(
+                CUSTOMER_FACTS_CTE
+                + "SELECT u.id,recent.succeeded_30d,recent.failed_30d,recent.failed_7d "
+                "FROM users u "
+                + CUSTOMER_METRICS_JOINS
+                + " WHERE recent.succeeded_30d > 0 OR recent.failed_30d > 0"
+            ).fetchall()
+
+        # 音频质检失败的已归档视频同时贡献一次成功和一次失败。
+        assert counts() == [(CUSTOMER_USER_ID, 4, 2, 1)]
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE generation_batches SET created_by_user_id='internal_u'")
+            conn.execute("DELETE FROM generation_tasks WHERE id='both'")
+            assert counts() == [(INTERNAL_USER_ID, 3, 1, 0)]
+        assert counts() == [(CUSTOMER_USER_ID, 4, 2, 1)]
+        conn.execute("UPDATE generation_tasks SET created_at=now() WHERE id='old'")
+        assert counts() == [(CUSTOMER_USER_ID, 5, 3, 2)]
+
+
 def test_recent_failure_window_tracks_boundaries_and_corrections(route_state: str) -> None:
     from app.admin_customer_metrics import CUSTOMER_LIST_FACTS_CTE, customer_list_joins
 
