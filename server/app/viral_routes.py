@@ -35,7 +35,7 @@ from app.permissions import require_not_auditor
 from app.script_from_audio import _iso_updated_at
 from app.settings import settings_encryption_key
 from app.storage import StorageBackendUnavailable, local_download_signature
-from app.usage_billing import accept_operation, finish_source, resolve_wallet_owner
+from app.usage_billing import finish_operation, resolve_wallet_owner
 from app.viral_keywords import configured_viral_categories
 from app.viral_media import (
     VIRAL_MEDIA_URL_TTL,
@@ -45,6 +45,7 @@ from app.viral_media import (
 )
 from app.viral_media_preparation import ViralMediaBusy
 from app.viral_resource_metering import measured_object_chunks
+from app.viral_search import release_viral_operation, reserve_search_operation
 from app.viral_store import (
     InvalidViralCursorError,
     ViralAvailability,
@@ -747,61 +748,29 @@ def fetch_viral_video_source(
                 conn, VIRAL_SOURCE_SERVICE, error_code="VIRAL_SOURCE_UNPRICED"
             )
             source_id = f"viral-source:{actor.id}:{key}"
-            latest = conn.execute(
-                "SELECT billing_round, state FROM billing_operations "
-                "WHERE user_id=%s AND service=%s AND source_id=%s "
-                "ORDER BY billing_round DESC LIMIT 1",
-                (actor.id, VIRAL_SOURCE_SERVICE, source_id),
-            ).fetchone()
-            billing_round = 1
-            if latest is not None:
-                billing_round = int(latest["billing_round"])
-                # 只有 PENDING（在途重试）复用轮次；SUCCEEDED 也开新一轮，
-                # 否则同一幂等键可以免费反复刷新一条视频的源站直链。
-                if str(latest["state"]) != "PENDING":
-                    billing_round += 1
-            accept_operation(
+            operation_id = reserve_search_operation(
                 conn,
                 user_id=actor.id,
                 service=VIRAL_SOURCE_SERVICE,
                 source_id=source_id,
-                units=1,
-                billing_round=billing_round,
                 request_fingerprint=f"{payload.platform}:{payload.videoId}:{key}",
             )
 
-    def release_reservation() -> None:
-        """外呼失败时释放预留（0 单位、未成功），避免凭空扣费。"""
-        with db.write() as (fail_conn, _fail_actor):
-            with fail_conn:
-                pending = fail_conn.execute(
-                    "SELECT state FROM billing_operations WHERE service=%s "
-                    "AND source_id=%s AND user_id=%s "
-                    "ORDER BY billing_round DESC LIMIT 1 FOR UPDATE",
-                    (VIRAL_SOURCE_SERVICE, source_id, actor.id),
-                ).fetchone()
-                if pending is not None and str(pending["state"]) == "PENDING":
-                    finish_source(
-                        fail_conn,
-                        source_id,
-                        units=0,
-                        succeeded=False,
-                        service=VIRAL_SOURCE_SERVICE,
-                    )
-
     try:
-        with billing_context(source_id):
+        with billing_context(
+            source_id, user_id=actor.id, source_kind=VIRAL_SOURCE_SERVICE, operation_id=operation_id
+        ):
             full_url, decode_key = _resolve_source_link(
                 client, video, platform=payload.platform, video_id=payload.videoId
             )
     except ViralSourceError as exc:
-        release_reservation()
+        release_viral_operation(db, operation_id)
         raise HTTPException(
             status_code=503,
             detail={"code": "VIRAL_SOURCE_UPSTREAM_FAILED", "message": str(exc)},
         ) from exc
     except Exception:
-        release_reservation()
+        release_viral_operation(db, operation_id)
         raise
     try:
         with db.write() as (conn, completed_actor):
@@ -811,19 +780,9 @@ def fetch_viral_video_source(
                 require_customer_viral_access(
                     conn, actor=completed_actor, platform=payload.platform, video_id=payload.videoId
                 )
-                finish_source(
-                    conn, source_id, units=1, succeeded=True, service=VIRAL_SOURCE_SERVICE
-                )
-                charged = int(
-                    conn.execute(
-                        "SELECT charged_credits FROM billing_operations "
-                        "WHERE service=%s AND source_id=%s AND user_id=%s "
-                        "ORDER BY billing_round DESC LIMIT 1",
-                        (VIRAL_SOURCE_SERVICE, source_id, actor.id),
-                    ).fetchone()[0]
-                )
+                charged = finish_operation(conn, operation_id=operation_id, units=1, succeeded=True)
     except Exception:
-        release_reservation()
+        release_viral_operation(db, operation_id)
         raise
     return ViralSourceResponse(
         platform=payload.platform,
