@@ -59,10 +59,10 @@ import logging
 import uuid
 from collections.abc import Callable
 from decimal import Decimal
-from typing import Literal, Never, cast
+from typing import Any, Literal, Never, cast
 
 import psycopg
-from fastapi import APIRouter, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import Response as HttpResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
@@ -1041,12 +1041,81 @@ MAX_LIST_LIMIT = 200
 # `admin_adjustment:refund:{adjustment_id}`），这里按同一规则反查，因此不需要
 # 在审计行上冗余一列流水 id，也不会误配到同客户的其它流水。反向调账的
 # credits / amount_fen 只有账本这一个事实源（`available_delta` 为负数）。
-_ADJUSTMENT_ORDER_AND_LEDGER_JOINS = """
+_ADJUSTMENT_FROM = """
+    FROM admin_adjustments aa
+    JOIN users admin_user ON admin_user.id = aa.admin_user_id
     LEFT JOIN recharge_orders ro ON ro.id = aa.recharge_order_id
     LEFT JOIN wallet_transactions tx ON tx.id = COALESCE(
         'admin_adjustment:charge:' || aa.recharge_order_id,
         'admin_adjustment:refund:' || aa.id)
 """
+_ALL_ADJUSTMENTS_FROM = (
+    _ADJUSTMENT_FROM + " JOIN users target_user ON target_user.id = aa.target_user_id"
+)
+_ADJUSTMENT_FIELDS = """
+    aa.source_document_type, aa.source_document_ref, aa.reason,
+    COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0)
+"""
+_ADJUSTMENT_COLUMNS = f"""
+    aa.id, aa.recharge_order_id, aa.admin_user_id, admin_user.username,
+    aa.request_id, aa.created_at, {_ADJUSTMENT_FIELDS},
+    COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''), aa.balance_after, aa.balance_before
+"""
+
+
+def _adjustment_item(row: tuple[Any, ...], user_id: str | None = None) -> dict[str, object]:
+    item: dict[str, object] = {
+        "adjustment_id": str(row[0]),
+        "order_id": str(row[1]) if row[1] is not None else "",
+        "admin_user_id": str(row[2]),
+        "admin_username": str(row[3]),
+        "target_user_id": user_id if user_id is not None else str(row[15]),
+        "source_document_type": str(row[6]),
+        "source_document_ref": str(row[7]),
+        "reason": str(row[8]),
+        "request_id": str(row[4]),
+        "created_at": str(row[5]) if row[5] is not None or user_id is None else "",
+        "amount_fen": int(row[9]),
+        "credits": int(row[10]),
+        "pricing_scope": str(row[11]),
+        "status": str(row[12]),
+        "balance_after": int(row[13]) if row[13] is not None else None,
+        "balance_before": int(row[14]) if row[14] is not None else None,
+    }
+    if user_id is None:
+        item["target_username"] = str(row[16])
+        item["target_display_name"] = str(row[17] or "")
+    return item
+
+
+def _adjustment_filters(
+    actor_username: str,
+    target_username: str,
+    source_document_type: str,
+    created_from: str,
+    created_to: str,
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if actor_username.strip():
+        clauses.append("admin_user.username ILIKE %s")
+        params.append(f"%{actor_username.strip()}%")
+    if target_username.strip():
+        clauses.append("(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)")
+        params.extend([f"%{target_username.strip()}%"] * 2)
+    if source_document_type.strip():
+        clauses.append("aa.source_document_type = %s")
+        params.append(source_document_type.strip())
+    append_admin_date_filters(
+        clauses, params, column="aa.created_at", created_from=created_from, created_to=created_to
+    )
+    return (f"WHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+def _adjustments_unavailable() -> HTTPException:
+    return _http(
+        503, "ADJUSTMENT_SERVICE_UNAVAILABLE", "Admin adjustments require the PostgreSQL runtime."
+    )
 
 
 @router.get("/customers/{user_id}/adjustments")
@@ -1065,15 +1134,7 @@ def list_admin_adjustments(
         with pg_transaction() as conn:
             rows = conn.execute(
                 f"""
-                SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
-                       aa.source_document_type, aa.source_document_ref,
-                       aa.reason, aa.request_id, aa.created_at,
-                       COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
-                       COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
-                       admin_user.username, aa.balance_after, aa.balance_before
-                FROM admin_adjustments aa
-                JOIN users admin_user ON admin_user.id=aa.admin_user_id
-                {_ADJUSTMENT_ORDER_AND_LEDGER_JOINS}
+                SELECT {_ADJUSTMENT_COLUMNS} {_ADJUSTMENT_FROM}
                 WHERE aa.target_user_id = %s
                 ORDER BY {order_by}
                 {PAGE_CLAUSE}
@@ -1085,36 +1146,9 @@ def list_admin_adjustments(
                 (user_id,),
             ).fetchone()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "ADJUSTMENT_SERVICE_UNAVAILABLE",
-            "Admin adjustments require the PostgreSQL runtime.",
-        ) from exc
+        raise _adjustments_unavailable() from exc
 
-    items = [
-        {
-            "adjustment_id": str(row[0]),
-            # "" for reverse adjustments (no recharge order — D4); the field
-            # stays a string so the response shape is unchanged.
-            "order_id": str(row[1]) if row[1] is not None else "",
-            "admin_user_id": str(row[2]),
-            "source_document_type": str(row[3]),
-            "source_document_ref": str(row[4]),
-            "reason": str(row[5]),
-            "request_id": str(row[6]),
-            "created_at": str(row[7]) if row[7] is not None else "",
-            "amount_fen": int(row[8]),
-            "credits": int(row[9]),
-            "pricing_scope": str(row[10]),
-            "status": str(row[11]),
-            "admin_username": str(row[12]),
-            "target_user_id": user_id,
-            "balance_after": int(row[13]) if row[13] is not None else None,
-            "balance_before": int(row[14]) if row[14] is not None else None,
-        }
-        for row in rows
-    ]
-
+    items = [_adjustment_item(row, user_id) for row in rows]
     total = int(total_row[0]) if total_row is not None else 0
     return {"items": items, "total": total, "limit": bounded_limit, "offset": bounded_offset}
 
@@ -1133,80 +1167,29 @@ def list_all_admin_adjustments(
     """List adjustment records across customers with deterministic ledger balances."""
     del actor
     bounded_limit, bounded_offset = page_bounds(limit, offset, max_limit=MAX_LIST_LIMIT)
-    clauses: list[str] = []
-    params: list[object] = []
-    if actor_username.strip():
-        clauses.append("admin_user.username ILIKE %s")
-        params.append(f"%{actor_username.strip()}%")
-    if target_username.strip():
-        clauses.append("(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)")
-        params.append(f"%{target_username.strip()}%")
-        params.append(f"%{target_username.strip()}%")
-    if source_document_type.strip():
-        clauses.append("aa.source_document_type = %s")
-        params.append(source_document_type.strip())
-    append_admin_date_filters(
-        clauses, params, column="aa.created_at", created_from=created_from, created_to=created_to
+    where, params = _adjustment_filters(
+        actor_username, target_username, source_document_type, created_from, created_to
     )
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    joins = f"""
-        FROM admin_adjustments aa
-        {_ADJUSTMENT_ORDER_AND_LEDGER_JOINS}
-        JOIN users admin_user ON admin_user.id = aa.admin_user_id
-        JOIN users target_user ON target_user.id = aa.target_user_id
-    """
     try:
         with pg_transaction() as conn:
             rows = conn.execute(
                 f"""
-                SELECT aa.id, aa.recharge_order_id, aa.admin_user_id,
-                       admin_user.username, aa.target_user_id, target_user.username,
-                       aa.source_document_type, aa.source_document_ref, aa.reason,
-                       aa.request_id, aa.created_at,
-                       COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0),
-                       COALESCE(ro.pricing_scope, ''), COALESCE(ro.status, ''),
-                        aa.balance_after, aa.balance_before, target_user.display_name
-                {joins}
+                SELECT {_ADJUSTMENT_COLUMNS}, aa.target_user_id, target_user.username,
+                       target_user.display_name
+                {_ALL_ADJUSTMENTS_FROM}
                 {where}
                 ORDER BY aa.created_at DESC, aa.id DESC {PAGE_CLAUSE}
                 """,  # noqa: S608
                 (*params, bounded_limit, bounded_offset),
             ).fetchall()
             total_row = conn.execute(
-                f"SELECT COUNT(*) {joins} {where}",  # noqa: S608
+                f"SELECT COUNT(*) {_ALL_ADJUSTMENTS_FROM} {where}",  # noqa: S608
                 params,
             ).fetchone()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "ADJUSTMENT_SERVICE_UNAVAILABLE",
-            "Admin adjustments require the PostgreSQL runtime.",
-        ) from exc
+        raise _adjustments_unavailable() from exc
     return {
-        "items": [
-            {
-                "adjustment_id": str(row[0]),
-                # "" for reverse adjustments (no recharge order — D4).
-                "order_id": str(row[1]) if row[1] is not None else "",
-                "admin_user_id": str(row[2]),
-                "admin_username": str(row[3]),
-                "target_user_id": str(row[4]),
-                "target_username": str(row[5]),
-                "target_display_name": str(row[17] or ""),
-                "source_document_type": str(row[6]),
-                "source_document_ref": str(row[7]),
-                "reason": str(row[8]),
-                "request_id": str(row[9]),
-                "created_at": str(row[10]),
-                "amount_fen": int(row[11]),
-                "credits": int(row[12]),
-                "pricing_scope": str(row[13]),
-                "status": str(row[14]),
-                "balance_after": None if row[15] is None else int(row[15]),
-                "balance_before": None if row[16] is None else int(row[16]),
-            }
-            for row in rows
-        ],
+        "items": [_adjustment_item(row) for row in rows],
         "total": int(total_row[0]) if total_row else 0,
         "limit": bounded_limit,
         "offset": bounded_offset,
@@ -1248,11 +1231,7 @@ def export_adjustments_csv(
     import io as io_mod
 
     if _sqlite_lane():
-        raise _http(
-            503,
-            "ADJUSTMENT_SERVICE_UNAVAILABLE",
-            "Admin adjustments require the PostgreSQL runtime.",
-        )
+        raise _adjustments_unavailable()
 
     try:
         with pg_transaction() as conn:
@@ -1269,36 +1248,16 @@ def export_adjustments_csv(
                     "CONTROL_EXPORT_RATE_LIMITED",
                     "Too many ledger exports; retry after the cooldown.",
                 )
-            clauses: list[str] = []
-            params: list[object] = []
-            if actor_username.strip():
-                clauses.append("admin_user.username ILIKE %s")
-                params.append(f"%{actor_username.strip()}%")
-            if target_username.strip():
-                clauses.append(
-                    "(target_user.username ILIKE %s OR target_user.display_name ILIKE %s)"
-                )
-                params.extend((f"%{target_username.strip()}%", f"%{target_username.strip()}%"))
-            if source_document_type.strip():
-                clauses.append("aa.source_document_type = %s")
-                params.append(source_document_type.strip())
-            append_admin_date_filters(
-                clauses,
-                params,
-                column="aa.created_at",
-                created_from=created_from,
-                created_to=created_to,
+            where, params = _adjustment_filters(
+                actor_username, target_username, source_document_type, created_from, created_to
             )
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = conn.execute(
-                "SELECT aa.created_at, admin_user.username, target_user.username, "
-                "aa.source_document_type, aa.source_document_ref, aa.reason, "
-                "COALESCE(ro.amount_fen, 0), COALESCE(ro.credits, tx.available_delta, 0) "
-                "FROM admin_adjustments aa "
-                + _ADJUSTMENT_ORDER_AND_LEDGER_JOINS
-                + " JOIN users admin_user ON admin_user.id = aa.admin_user_id "
-                + "JOIN users target_user ON target_user.id = aa.target_user_id "
-                + f"{where} ORDER BY aa.created_at DESC, aa.id DESC LIMIT %s",
+                f"""
+                SELECT aa.created_at, admin_user.username, target_user.username,
+                       {_ADJUSTMENT_FIELDS}
+                {_ALL_ADJUSTMENTS_FROM}
+                {where} ORDER BY aa.created_at DESC, aa.id DESC LIMIT %s
+                """,
                 (*params, max(1, min(limit, 5000))),
             ).fetchall()
             write_audit(
@@ -1324,11 +1283,7 @@ def export_adjustments_csv(
                 },
             )
     except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(
-            503,
-            "ADJUSTMENT_SERVICE_UNAVAILABLE",
-            "Admin adjustments require the PostgreSQL runtime.",
-        ) from exc
+        raise _adjustments_unavailable() from exc
 
     buffer = io_mod.StringIO()
     writer = csv_mod.writer(buffer)
