@@ -1224,6 +1224,85 @@ def test_fifo_double_claim_race_skips_locked_head(fair_state: str) -> None:
         holder.close()
 
 
+def test_idle_worker_rotates_eight_oldest_cursors(fair_state: str) -> None:
+    users = [f"u{i}" for i in range(10)]
+    _seed(fair_state, user_ids=users, tasks_per_user=0)
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "UPDATE user_queue_cursors SET last_dispatched_at = "
+            "now() - interval '1 hour' * (1 + right(user_id, 1)::int)"
+        )
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    assert run_pg_worker_once(worker_id="idle", storage=storage) == 0
+    with psycopg.connect(fair_state) as db:
+        rows = db.execute(
+            "SELECT user_id, running_tasks_count FROM user_queue_cursors "
+            "WHERE last_dispatched_at > now() - interval '1 minute' ORDER BY user_id"
+        ).fetchall()
+    assert rows == [(user, 0) for user in users[2:]]
+
+
+def test_worker_rechecks_after_first_task_commits(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一轮先生成再改写。前一个任务执行中入队的下游任务不能被旧快照忽略。"""
+    from test_cw030_worker_pg_matrix import _seed_script_rewrite_task
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1)
+    with psycopg.connect(fair_state) as db:
+        db.execute("UPDATE generation_tasks SET provider='fake_h3'")
+    seen = []
+
+    def enqueue(**kwargs: Any) -> None:
+        seen.append("video")
+        _seed_script_rewrite_task(fair_state, task_id="rewrite")
+
+    def rewrite(lease: Any) -> None:
+        seen.append(lease.id)
+
+    monkeypatch.setattr("app.generation_worker._run_pg_generation_step", enqueue)
+    monkeypatch.setattr("app.generation_worker._run_script_rewrite", rewrite)
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    assert run_pg_worker_once(worker_id="w", storage=storage, max_tasks=2) == 2
+    assert seen == ["video", "rewrite"]
+    with psycopg.connect(fair_state) as db:
+        assert db.execute(
+            "SELECT status,locked_by,attempt FROM script_rewrite_tasks WHERE id='rewrite'"
+        ).fetchone() == ("RUNNING", "w", 1)
+        db.execute("DELETE FROM script_rewrite_tasks WHERE id='rewrite'")
+
+
+def test_worker_recovers_uncertain_sheet_without_ready_tasks(fair_state: str) -> None:
+    from test_cw030_worker_pg_matrix import _seed_image_task
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "INSERT INTO person_identities (id, owner_user_id, display_name, authorization_status) "
+            "VALUES ('identity-owned', 'u1', '张工', 'AUTHORIZED')"
+        )
+    for task_id in ("expired", "fresh"):
+        _seed_image_task(
+            fair_state,
+            table="character_sheet_tasks",
+            task_id=task_id,
+            status="SUBMISSION_UNCERTAIN",
+        )
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "UPDATE character_sheet_tasks SET completed_at = now() - interval '6 minutes' "
+            "WHERE id = 'expired'"
+        )
+        db.execute("UPDATE character_sheet_tasks SET completed_at = now() WHERE id = 'fresh'")
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    assert run_pg_worker_once(worker_id="w", storage=storage) == 0
+    with psycopg.connect(fair_state) as db:
+        assert db.execute(
+            "SELECT id, status, attempt FROM character_sheet_tasks ORDER BY id"
+        ).fetchall() == [("expired", "FAILED", 0), ("fresh", "SUBMISSION_UNCERTAIN", 0)]
+        assert db.execute("SELECT count(*) FROM wallet_transactions").fetchone() == (0,)
+
+
 def test_pg_worker_once_loop_claims_processes_and_drains(fair_state: str) -> None:
     """The production worker loop: claim commits in its own fenced
     transaction, work in a second; max_tasks bounds a round; an empty round

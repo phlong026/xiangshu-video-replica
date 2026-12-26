@@ -1439,6 +1439,37 @@ class _Claim[T](Protocol):
     def __call__(self, conn: BusinessConnection, /, *, worker_id: str) -> T | None: ...
 
 
+# 只排除整组空队列。过期回收也会写库，不能只找可立即领取的任务。
+# 时限、权限、容量及租约仍由各域在认领事务内判断。
+_FOLLOW_UP_WORK = """
+    SELECT 1 FROM character_generation_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM analysis_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM replica_prompt_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM script_rewrite_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM script_from_audio_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM generation_task_operations
+    WHERE action = 'RECONCILE' AND result_status = 'PENDING'
+    UNION ALL
+    SELECT 1 FROM source_frame_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM first_frame_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM character_sheet_tasks
+    WHERE status IN ('PENDING', 'RUNNING', 'SUBMISSION_UNCERTAIN')
+    LIMIT 1
+"""
+
+
+def _has_follow_up_work() -> bool:
+    with _worker_transaction() as conn:
+        return conn.execute(_FOLLOW_UP_WORK).fetchone() is not None
+
+
 def run_pg_worker_once(
     *,
     worker_id: str,
@@ -1516,6 +1547,9 @@ def run_pg_worker_once(
                     "generation task superseded while running; late terminal write discarded"
                 )
             yield 1
+        # 视频认领即使为空也会轮转公平游标。此后再查下游，能看到同轮新任务。
+        if not _has_follow_up_work():
+            return
         if (character := claim(acquire_character_generation_task)) is not None:
             with _worker_transaction() as conn:
                 result = run_next_character_generation_task(

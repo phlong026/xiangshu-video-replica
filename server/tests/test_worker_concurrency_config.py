@@ -267,6 +267,7 @@ def worker_cycle(monkeypatch: pytest.MonkeyPatch):
         return take
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
+    monkeypatch.setattr(worker, "_has_follow_up_work", lambda: True)
     monkeypatch.setattr(worker, "_cleanup_audio_objects", lambda *args: None)
     monkeypatch.setattr(worker, "sweep_replica_pipelines", lambda **kwargs: None)
     monkeypatch.setattr(worker, "_reconcile_due", lambda: False)
@@ -306,6 +307,22 @@ def test_worker_order_and_limit_even_after_drive_failure(worker_cycle, monkeypat
     monkeypatch.setattr(generation_worker, "_log_replica_drive_failure", logged)
     assert run(2) == 2
     assert calls == ["prompt", _CLAIMS[0], "logged"]
+
+
+def test_oral_arriving_after_import_precedes_queued_video_at_limit(worker_cycle, monkeypatch):
+    run, calls, pending, active = worker_cycle
+    pending["acquire_generation_work"] = object()
+
+    def finish_import_scan(*args, **kwargs):
+        assert active
+        calls.append("acquire_viral_import_task")
+        pending["claim_oral_work"] = object()
+
+    monkeypatch.setattr(generation_worker, "acquire_viral_import_task", finish_import_scan)
+    monkeypatch.setattr(generation_worker, "_run_oral", lambda *args: True)
+    assert run(1) == 1
+    assert calls == ["prompt", *_CLAIMS[:3]]
+    assert set(pending) == {"acquire_generation_work"}
 
 
 def test_oral_preparation_lease_loss_restarts_without_counting(worker_cycle, monkeypatch):
