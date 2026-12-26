@@ -579,6 +579,7 @@ class BillingConnection:
                 "budget_units": params[11],
                 "reserved_credits": params[12],
                 "request_fingerprint": params[14],
+                "source_kind": params[16],
                 "pricing_snapshot_json": params[9],
                 "funding_json": params[13],
                 "billing_round": params[5],

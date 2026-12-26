@@ -486,8 +486,17 @@ def test_source_action_panorama_groups_operations_attempts_and_inspection_cost(
         assert action["unknown_cost_count"] == 0
         assert action["pending_count"] == 0
         assert set(action["services"]) == {"first_frame", "analysis_repair"}
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
         detail = source_action_detail(conn, source_id="action-1", user_id=uid)
+        assert len(statements) == 3
         assert detail is not None
+        assert {op["id"] for op in detail["operations"]} == {primary, repair}
+        assert all(
+            attempt["operation_id"] == op["id"]
+            for op in detail["operations"]
+            for attempt in op["attempts"]
+        )
         assert {row["service"] for row in detail["operations"]} == {
             "first_frame",
             "analysis_repair",
