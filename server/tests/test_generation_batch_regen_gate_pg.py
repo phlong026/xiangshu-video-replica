@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Literal
 
 import psycopg
@@ -32,11 +33,13 @@ from pg_test_kit import (
     upgrade_test_database_to_head,
 )
 
-from app import generation
+from app import generation, generation_routes
 from app.auth import CurrentUser
+from app.customer_fence import BusinessDb
 from app.db_portable import BusinessConnection
 from app.internal_billing import finalize_internal_billing
 from app.operation_costs import begin_operation_cost
+from app.permissions import AuditedSecurityDenial
 
 R0_DB_NAME = "r0_batch_regen_gate_test"
 
@@ -266,6 +269,79 @@ def paid_dsn(gate_dsn: str, monkeypatch: pytest.MonkeyPatch) -> str:
         raw.execute("SET LOCAL session_replication_role = DEFAULT")
         seed_paid_account(raw, 100)
     return gate_dsn
+
+
+@pytest.mark.parametrize(
+    ("route", "action", "empty_code"),
+    [
+        (generation_routes.retry_task, "retry", "RETRY_REQUEST_REQUIRED"),
+        (generation_routes.regenerate_task, "regenerate", "PAID_REGENERATION_REQUEST_REQUIRED"),
+        (
+            generation_routes.confirm_task_not_charged,
+            "confirm_not_charged",
+            "CONFIRM_NOT_CHARGED_REQUEST_REQUIRED",
+        ),
+        (generation_routes.reconcile_uncertain_task, "reconcile", "RECONCILE_REQUEST_REQUIRED"),
+    ],
+)
+def test_task_write_checks_before_empty_body(
+    paid_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    route: Callable[[str, BusinessDb], object],
+    action: str,
+    empty_code: str,
+) -> None:
+    db = BusinessDb(snapshot=None, authorization=None, dev_user_id=None)
+    with psycopg.connect(paid_dsn) as raw:
+        seed_paid_source(raw, "project")
+        seed_paid_source(raw, "independent", project_id=None)
+        conn = BusinessConnection.postgres(raw)
+
+        @contextmanager
+        def write(_: BusinessDb) -> Iterator[tuple[BusinessConnection, CurrentUser]]:
+            yield conn, actor
+
+        monkeypatch.setattr(BusinessDb, "write", write)
+        auditor = CurrentUser("paid-other", "paid-other", "审计员", "auditor")
+        actor = auditor
+        with pytest.raises(HTTPException) as missing:
+            route("missing", db)
+        assert missing.value.status_code == 404
+        assert isinstance(missing.value.detail, dict)
+        assert missing.value.detail == {"code": "TASK_NOT_FOUND"}
+
+        attempted = f"generation_task.{action}"
+        for actor in (auditor, OWNER) if action == "confirm_not_charged" else (auditor,):
+            with pytest.raises(AuditedSecurityDenial) as forbidden:
+                route("project-1", db)
+            assert forbidden.value.status_code == 403
+            audit = forbidden.value.audit
+            assert (audit.action, audit.entity_type, audit.entity_id) == (
+                "security.role_denied",
+                "generation_task",
+                "project-1",
+            )
+            assert json.loads(audit.metadata_json)["attempted_action"] == attempted
+
+        if action != "confirm_not_charged":
+            actor = CurrentUser("paid-other", "paid-other", "其他客户", "customer")
+            with pytest.raises(AuditedSecurityDenial) as denied:
+                route("project-1", db)
+            assert denied.value.status_code == 404
+            assert denied.value.audit.action == "security.project_denied"
+            assert json.loads(denied.value.audit.metadata_json)["attempted_action"] == attempted
+            with pytest.raises(HTTPException) as foreign:
+                route("independent-1", db)
+            assert foreign.value.status_code == 404
+            actor = OWNER
+        else:
+            actor = ADMIN
+
+        for task in ("project-1", "independent-1"):
+            with pytest.raises(HTTPException) as empty:
+                route(task, db)
+            assert isinstance(empty.value.detail, dict)
+            assert (empty.value.status_code, empty.value.detail) == (422, {"code": empty_code})
 
 
 @pytest.mark.parametrize("kind", ["batch", "task"])

@@ -1176,6 +1176,50 @@ def archive_generation_result(task_id: str, db: BusinessDbDep, storage: MediaSto
                 logger.warning("manual archive claim cleanup failed: %s", type(exc).__name__)
 
 
+def _require_task_request[T](
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    task_id: str,
+    request: T | None,
+    action: Literal["retry", "regenerate", "confirm_not_charged", "reconcile"],
+) -> tuple[BusinessRow, T]:
+    # 先查任务，再校验角色和归属。拒绝审计先于空请求体检查。
+    row = _generation_task_context(conn, task_id)
+    audit_action = f"generation_task.{action}"
+    if action == "confirm_not_charged":
+        require_role(
+            conn,
+            actor=actor,
+            allowed_roles={"admin"},
+            action=audit_action,
+            entity_type="generation_task",
+            entity_id=task_id,
+        )
+    else:
+        require_not_auditor(
+            conn,
+            actor=actor,
+            action=audit_action,
+            entity_type="generation_task",
+            entity_id=task_id,
+        )
+    require_batch_access(
+        conn,
+        actor=actor,
+        project_id=None if row["project_id"] is None else str(row["project_id"]),
+        created_by_user_id=str(row["created_by_user_id"]),
+        action=audit_action,
+    )
+    if request is None:
+        code = (
+            "PAID_REGENERATION_REQUEST_REQUIRED"
+            if action == "regenerate"
+            else f"{action.upper()}_REQUEST_REQUIRED"
+        )
+        raise HTTPException(status_code=422, detail={"code": code})
+    return row, request
+
+
 @router.post("/generation-tasks/{task_id}/retry", response_model=TaskResult)
 def retry_task(
     task_id: str,
@@ -1183,24 +1227,8 @@ def retry_task(
     request: GenerationTaskRetryRequest | None = None,
 ) -> TaskResult:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_task.retry",
-            entity_type="generation_task",
-            entity_id=task_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.retry",
-        )
-        if request is None:
-            raise HTTPException(status_code=422, detail={"code": "RETRY_REQUEST_REQUIRED"})
-        return retry_generation_task(conn, task_id=task_id, actor=actor, request=request)
+        _, checked_request = _require_task_request(conn, actor, task_id, request, "retry")
+        return retry_generation_task(conn, task_id=task_id, actor=actor, request=checked_request)
 
 
 @router.get(
@@ -1225,31 +1253,12 @@ def regenerate_task(
     request: PaidRegenerationRequest | None = None,
 ) -> BatchResult:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_task.regenerate",
-            entity_type="generation_task",
-            entity_id=task_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.regenerate",
-        )
-        if request is None:
-            raise HTTPException(
-                status_code=422,
-                detail={"code": "PAID_REGENERATION_REQUEST_REQUIRED"},
-            )
+        _, checked_request = _require_task_request(conn, actor, task_id, request, "regenerate")
         return regenerate_generation_task(
             conn,
             task_id=task_id,
             actor=actor,
-            request=request,
+            request=checked_request,
         )
 
 
@@ -1263,32 +1272,14 @@ def confirm_task_not_charged(
     request: ConfirmNotChargedRequest | None = None,
 ) -> TaskResult:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_role(
-            conn,
-            actor=actor,
-            allowed_roles={"admin"},
-            action="generation_task.confirm_not_charged",
-            entity_type="generation_task",
-            entity_id=task_id,
+        _, checked_request = _require_task_request(
+            conn, actor, task_id, request, "confirm_not_charged"
         )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.confirm_not_charged",
-        )
-        if request is None:
-            raise HTTPException(
-                status_code=422,
-                detail={"code": "CONFIRM_NOT_CHARGED_REQUEST_REQUIRED"},
-            )
         return confirm_generation_task_not_charged(
             conn,
             task_id=task_id,
             actor=actor,
-            request=request,
+            request=checked_request,
         )
 
 
@@ -1303,31 +1294,14 @@ def reconcile_uncertain_task(
     request: ReconcileGenerationTaskRequest | None = None,
 ) -> GenerationReconcileOperationResponse:
     with db.write() as (conn, actor):
-        row = _generation_task_context(conn, task_id)
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="generation_task.reconcile",
-            entity_type="generation_task",
-            entity_id=task_id,
-        )
-        require_batch_access(
-            conn,
-            actor=actor,
-            project_id=None if row["project_id"] is None else str(row["project_id"]),
-            created_by_user_id=str(row["created_by_user_id"]),
-            action="generation_task.reconcile",
-        )
-        if request is None:
-            raise HTTPException(status_code=422, detail={"code": "RECONCILE_REQUEST_REQUIRED"})
-
+        row, checked_request = _require_task_request(conn, actor, task_id, request, "reconcile")
         operation = enqueue_generation_reconcile_operation(
             conn,
             task_id=task_id,
             batch_id=str(row["batch_id"]),
             project_id=str(row["project_id"]),
             actor=actor,
-            request=request,
+            request=checked_request,
         )
         return generation_reconcile_operation_response(operation)
 
