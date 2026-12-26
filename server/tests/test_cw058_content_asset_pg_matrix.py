@@ -3339,6 +3339,99 @@ def test_project_list_optional_pagination(lane_env: str, pg: psycopg.Connection)
         app.dependency_overrides.clear()
 
 
+def test_project_read_scope_and_projection_on_real_pg(
+    lane_env: str, pg: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同时间按 ID 倒序，先过滤属主再分页，列表和详情给出同一份状态。"""
+    from app.main import app
+
+    pg.execute(
+        """
+        INSERT INTO projects (id, owner_user_id, name, created_at)
+        VALUES ('a', 'employee_1', 'A', %(now)s), ('b', 'employee_2', 'B', %(now)s),
+               ('c', 'employee_1', 'C', %(now)s), ('z', 'employee_1', 'Z', %(older)s)
+        """,
+        {"now": _NOW, "older": _DAYS_AGO},
+    )
+    pg.execute(
+        """
+        INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes,
+                            content_type, created_by_user_id, created_at)
+        VALUES
+            ('ref-z', 'a', 'reference_video', 'fake://bucket/z-old.mp4', 'a', 10,
+             'video/mp4', 'employee_1', %(older)s),
+            ('ref-b', 'a', 'reference_video', 'fake://bucket/b.mp4', 'b', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('legacy', 'c', 'video', 'fake://bucket/projects/c/uploads/c.mp4', 'c', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('output', 'c', 'video', 'fake://bucket/projects/c/results/out.mp4', 'd', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('audio-a', 'c', 'reference_audio', 'fake://bucket/a.m4a', 'e', 10,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('audio-b', 'c', 'reference_audio', 'fake://bucket/b.m4a', 'f', 10,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('audio-c', 'c', 'reference_audio', 'fake://bucket/c.m4a', '', 0,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('upload', 'z', 'reference_video', 'fake://bucket/z.mp4', '', 0,
+             'video/mp4', 'employee_1', %(now)s)
+        """,
+        {"now": _NOW, "older": _DAYS_AGO},
+    )
+    pg.execute(
+        """
+        INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id,
+                                    duration_seconds, status, error_message_redacted,
+                                    retryable, created_at)
+        VALUES
+            ('task-a', 'c', 'legacy', 'employee_1', 8, 'RUNNING', NULL, 0, %(now)s),
+            ('task-b', 'c', 'legacy', 'employee_1', 8, 'FAILED', '拆解失败', 1, %(now)s),
+            ('task-c', 'a', 'ref-b', 'employee_1', 8, 'FAILED', '重试失败', 0, %(now)s)
+        """,
+        {"now": _NOW},
+    )
+    pg.execute(
+        "INSERT INTO versions (id, project_id, asset_id, kind, version_number, "
+        "payload_json, created_by_user_id) "
+        "VALUES ('analysis-a', 'a', 'ref-b', 'analysis', 1, '{}', 'employee_1')"
+    )
+
+    client = TestClient(app)
+    by_id: dict[str, dict[str, Any]] = {}
+    for role in ("employee", "admin", "auditor"):
+        user = actor(f"{role}_1", role)
+        monkeypatch.setitem(app.dependency_overrides, get_current_user_short_tx, lambda: user)
+        response = client.get("/api/projects")
+        assert response.status_code == 200
+        rows = response.json()
+        expected = ["c", "a", "z"] if role == "employee" else ["c", "b", "a", "z"]
+        assert [row["id"] for row in rows] == expected
+        page = client.get("/api/projects?limit=1&offset=1")
+        assert page.status_code == 200
+        assert page.json() == rows[1:2]
+        for row in rows:
+            assert by_id.setdefault(row["id"], row) == row
+            detail = client.get(f"/api/projects/{row['id']}")
+            assert detail.status_code == 200
+            assert detail.json() == row
+        if role == "employee":
+            denied = client.get("/api/projects/b")
+            assert denied.status_code == 404
+            assert denied.json()["detail"]["code"] == "PROJECT_NOT_FOUND"
+
+    assert by_id["c"]["reference_asset_id"] == "legacy"
+    assert by_id["c"]["reference_upload_status"] == "READY"
+    assert by_id["c"]["script_source_asset_id"] == "audio-b"
+    assert by_id["c"]["analysis_status"] == "FAILED"
+    assert by_id["c"]["analysis_task_id"] == "task-b"
+    assert by_id["c"]["analysis_error_message"] == "拆解失败"
+    assert by_id["c"]["analysis_retryable"] is True
+    assert by_id["a"]["reference_asset_id"] == "ref-b"
+    assert by_id["a"]["analysis_task_id"] == "task-c"
+    assert by_id["a"]["analysis_status"] == "READY"
+    assert by_id["z"]["reference_upload_status"] == "UPLOAD_PENDING"
+    assert by_id["z"]["analysis_status"] == "NOT_READY"
+
+
 def test_cancel_batch_visible_but_not_own_is_forbidden_not_missing(
     lane_env: str, pg: psycopg.Connection
 ) -> None:
