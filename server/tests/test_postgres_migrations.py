@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261226T1500_task_time"
+HEAD_REVISION = "20261226T1600_admin_io"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -97,6 +97,18 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
         SELECT pg_get_expr(indpred,indrelid) FROM pg_index
         WHERE indexrelid='idx_wallet_transactions_type_created_at'::regclass AND indisvalid
     """
+    task_links = """
+        SELECT pg_get_indexdef(indexrelid,1,true),pg_get_expr(indpred,indrelid)
+        FROM pg_index WHERE indrelid='generation_tasks'::regclass
+          AND indisvalid AND indnkeyatts=1 AND NOT indisunique
+    """
+    links = {
+        "prompt_version_id",
+        "retry_of_task_id",
+        "superseded_by_task_id",
+        "retry_requested_by_user_id",
+        "billing_confirmed_by_user_id",
+    }
     grants = """
         SELECT operation_id, wallet_owner_id, actor_user_id, platform, video_id, service
         FROM admin_video_authorizations ORDER BY operation_id
@@ -132,6 +144,7 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
         command.upgrade(config, "head")
         with psycopg.connect(dsn) as conn:
             assert conn.execute(key_index).fetchone() == ("(api_key_id IS NOT NULL)",)
+            assert dict(conn.execute(task_links)) == {col: f"({col} IS NOT NULL)" for col in links}
             assert conn.execute(ledger_index).fetchone() == (
                 "((type <> 'SETTLE'::text) OR (billing_operation_id IS NULL))",
             )
@@ -223,6 +236,7 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
         command.downgrade(config, previous)
         with psycopg.connect(dsn) as conn:
             assert conn.execute(key_index).fetchone() == (None,)
+            assert dict(conn.execute(task_links)) == dict.fromkeys(links)
             assert conn.execute(ledger_index).fetchone() == (None,)
             assert conn.execute(failure_index).fetchone() is None
             assert conn.execute(
