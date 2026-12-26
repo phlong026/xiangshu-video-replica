@@ -14,6 +14,7 @@ import type {
   ReplicaPromptVersion,
 } from "../api";
 import { fetchReplicaPromptHistory } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import { sampleFactsShot } from "../test/shotFacts";
 import { clearAccountResidue } from "./draftResidue";
 import type { StudioContextValue } from "./types";
@@ -255,6 +256,23 @@ describe("长视频任务结果绑定", () => {
     expect(getLongReplicaSession("u-1").result?.id).toBe("version-a");
   });
 
+  it("复查确认任务后，版本读取期间保留取消入口，迟到的版本不能覆盖取消回执", async () => {
+    const version = deferred<ReplicaPromptVersion>();
+    getReplicaPromptVersionById.mockReturnValueOnce(version.promise);
+    cancelReplicaPromptTask.mockResolvedValueOnce({
+      ...runningTask(),
+      status: "FAILED",
+      error_code: "REPLICA_PROMPT_TASK_CANCELLED",
+    });
+    render(<LongReplicaPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "取消拆解" }));
+    expect(cancelReplicaPromptTask).toHaveBeenCalledExactlyOnceWith("task-r");
+    await screen.findByText(/本次长视频拆解已取消。积分变动/);
+    await act(async () => version.resolve(boundVersion()));
+    expect(screen.queryByText("本次任务绑定的版本 A")).toBeNull();
+    expect(getLongReplicaSession("u-1").result).toBeNull();
+  });
+
   it.each([false, true])(
     "成功任务缺少结果版本 ID 时明确失败（已有缓存：%s）",
     async (cached) => {
@@ -276,6 +294,78 @@ describe("长视频任务结果绑定", () => {
       expect(getLongReplicaSession("u-1").result).toBeNull();
     },
   );
+
+  it("工作台基准：重复浏览历史保留当前长片结果，重进按任务版本复用", async () => {
+    let shotReads = 0;
+    const version = boundVersion();
+    version.payload.shots = Array.from({ length: 32 }, (_, i) => ({
+      ...RESULT_PAYLOAD.shots[0],
+      shot_id: `s${i}`,
+      start_time: i,
+      end_time: i + 1,
+      get action() {
+        shotReads++;
+        return `庭院镜头 ${i}`;
+      },
+    }));
+    vi.mocked(getReplicaPromptVersionById).mockResolvedValue(version);
+    vi.mocked(fetchReplicaPromptHistory).mockResolvedValue([]);
+    const view = render(<LongReplicaPage />);
+    await screen.findByText("庭院镜头 31");
+    const history = screen.getByRole("button", { name: "拆解历史" });
+    await measureStudio(
+      "long-history",
+      async () => {
+        await act(async () => fireEvent.click(history));
+        const dialog = screen.getByRole("dialog", { name: "长视频拆解历史" });
+        fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+      },
+      () => ({
+        shotReads,
+        history: vi.mocked(fetchReplicaPromptHistory).mock.calls.length,
+        versions: getReplicaPromptVersionById.mock.calls.length,
+        starts: startReplicaPromptTask.mock.calls.length,
+      }),
+    );
+    expect(screen.getByText("庭院镜头 31")).toBeVisible();
+    expect(getLongReplicaSession("u-1").result).toBe(version);
+    view.unmount();
+    render(<LongReplicaPage />);
+    expect(await screen.findByText("庭院镜头 31")).toBeVisible();
+    expect(getReplicaPromptVersionById).toHaveBeenCalledOnce();
+    expect(getLatestReplicaPromptTask).toHaveBeenCalledTimes(2);
+    expect(startReplicaPromptTask).not.toHaveBeenCalled();
+  });
+
+  it("复查失败后重试，重进复用建任务请求且不能取消旧任务", async () => {
+    const cache = getLongReplicaSession("u-1");
+    cache.result = boundVersion();
+    getLatestReplicaPromptTask.mockRejectedValueOnce(new Error("复查失败"));
+    const creation = deferred<ReplicaPromptTask>();
+    startReplicaPromptTask.mockReturnValue(creation.promise);
+    waitForReplicaPromptTask.mockReturnValue(new Promise(() => {}));
+    const view = render(<LongReplicaPage />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("复查失败");
+    expect(cache.run?.taskId).toBe("task-r");
+    fireEvent.click(screen.getByRole("button", { name: "重新拆解" }));
+    expect(cache.result).toBeNull();
+    expect(cache.run?.taskId).toBe("");
+    view.unmount();
+    render(<LongReplicaPage />);
+    expect(screen.queryByText("本次任务绑定的版本 A")).toBeNull();
+    expect(screen.queryByRole("button", { name: "取消拆解" })).toBeNull();
+    await act(async () => creation.resolve({ ...runningTask(), id: "retry" }));
+    expect(screen.getByRole("button", { name: "取消拆解" })).toBeEnabled();
+    expect(cache.run?.taskId).toBe("retry");
+    expect(startReplicaPromptTask).toHaveBeenCalledOnce();
+    expect(waitForReplicaPromptTask).toHaveBeenCalledOnce();
+    expect(waitForReplicaPromptTask).toHaveBeenCalledWith(
+      "retry",
+      undefined,
+      expect.any(AbortSignal),
+    );
+    expect(cancelReplicaPromptTask).not.toHaveBeenCalled();
+  });
 
   it("指定结果版本不存在时明确失败，不回退项目最新结果", async () => {
     vi.mocked(getReplicaPromptVersionById).mockResolvedValue(null);
