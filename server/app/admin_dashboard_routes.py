@@ -256,15 +256,30 @@ def _known_amounts(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _overview_totals(item: dict[str, Any]) -> dict[str, Any]:
-    margin = item["profit_margin"]
+def _overview_totals(report: dict[str, Any]) -> dict[str, Any]:
+    # 卡片和导出沿用各科目展示金额之和；趋势按原始精度计算。
+    def displayed_sum(field: str) -> float:
+        return float(sum(Decimal(str(float(row[field] or 0))) for row in report["services"]))
+
+    item = report["totals"]
+    revenue = displayed_sum("known_revenue_fen")
+    cost = displayed_sum("known_cost_fen")
+    gross = (
+        None if item["profit_fen"] is None else float(Decimal(str(revenue)) - Decimal(str(cost)))
+    )
     return {
-        **_known_amounts(item),
+        "revenue_fen": revenue,
+        "cost_fen": cost,
+        "unknown_cost_count": item["unknown_cost_count"],
+        "unknown_revenue_count": item["unknown_revenue_count"],
+        "pending_count": item["pending_count"],
         "legacy_cost_count": item["legacy_cost_count"],
         "legacy_settlement_count": item["legacy_settlement_count"],
-        "gross_fen": _number_or_none(item["profit_fen"]),
+        "gross_fen": gross,
         "margin_pct": (
-            float(margin * 100) if margin is not None and item["known_revenue_fen"] > 0 else None
+            float(Decimal(str(gross)) / Decimal(str(revenue)) * 100)
+            if gross is not None and revenue > 0
+            else None
         ),
     }
 
@@ -382,7 +397,9 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
             business_conn, since=lower
         )
         economics = statistics(business_conn, start=start, end=end, include_services=True)
-        prev_economics = statistics(business_conn, start=prev_start, end=prev_end, grain="day")
+        prev_economics = statistics(
+            business_conn, start=prev_start, end=prev_end, include_services=True
+        )
         # ADM-16 月度趋势：无论当前查什么区间，始终附带近 6 个自然月（含当月）
         # 的按月汇总，看板不再只有"今日 + 近 7 日"两个时间维度。
         month_end = (datetime.now(UTC) + timedelta(hours=8)).date()
@@ -426,13 +443,13 @@ def business_overview(start: date, end: date, _actor: AdminReader) -> dict[str, 
         "monthly": monthly,
         "metrics": {
             **cur_recharge,
-            **_overview_totals(economics["totals"]),
+            **_overview_totals(economics),
             "prepaid_credits": prepaid_credits,
             "prepaid_fen": prepaid_fen,
         },
         "prev": {
             **prev_recharge,
-            **_overview_totals(prev_economics["totals"]),
+            **_overview_totals(prev_economics),
             "prepaid_credits": prev_prepaid_credits,
             "prepaid_fen": prev_prepaid_fen,
         },

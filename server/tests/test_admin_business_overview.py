@@ -618,6 +618,35 @@ def test_business_overview_period_metrics(
     assert payload["prev_end"] == yesterday.isoformat()
 
 
+def test_overview_and_export_keep_displayed_totals_for_subcent_differences(
+    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+) -> None:
+    day = "2024-02-12"
+    with psycopg.connect(overview_pg_dsn) as raw:
+        _billing_fact(
+            raw,
+            when_expr="'2024-02-12 12:00:00+08'::timestamptz",
+            service="oral",
+            module="oral",
+            unit="second",
+            revenue=1_000_000_000,
+            costs=("1000000000.00000001",),
+        )
+    data = _get(client, admin_headers, day, day).json()
+    following = _get(client, admin_headers, "2024-02-13", "2024-02-13").json()
+    for card in (data["metrics"], following["prev"]):
+        assert card["revenue_fen"] == card["cost_fen"] == 1_000_000_000
+        assert card["gross_fen"] == card["margin_pct"] == 0
+    assert data["daily"][0]["margin_pct"] == -1e-15
+    exported = client.post(
+        "/api/control/reports/summary/export",
+        headers=admin_headers,
+        json={"kind": "business", "start_date": day, "end_date": day},
+    )
+    assert exported.status_code == 200, exported.text
+    assert "毛利（分）,0" in exported.text and "毛利率（%）,0" in exported.text
+
+
 def test_overview_groups_ties_and_incomplete_charges_without_exposing_report_fields(
     client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
 ) -> None:
