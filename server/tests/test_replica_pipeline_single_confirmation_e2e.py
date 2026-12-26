@@ -662,19 +662,6 @@ class _GroupImageProvider(ApilioImageProvider):
         ]
 
 
-def _fake_video_frames(_content: bytes) -> list[Any]:
-    from app.first_frames import ImageInput
-
-    return [
-        ImageInput(
-            content=b"local-video-frame",
-            content_type="image/png",
-            filename=f"frame-{index}.png",
-        )
-        for index in range(5)
-    ]
-
-
 @pytest.mark.parametrize(
     ("source_kind", "duration_seconds", "candidate_people", "frame_case"),
     [
@@ -839,7 +826,6 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
                 source_frame_extractor=FFmpegSourceFrameExtractor(),
                 source_frame_quality_inspector=inspector,
                 generation_provider=provider,
-                video_frame_extractor=_fake_video_frames,
                 # 一轮同时让该 pipeline 的子任务出队，避免父任务轮询优先级
                 # 在单任务预算下饿死刚入队的分析/首帧/成片 worker。
                 max_tasks=None,

@@ -48,12 +48,6 @@ from app.external_calls import (
     redact_text,
     summarize_provider_message,
 )
-from app.first_frames import (
-    FirstFrameQualityInspector,
-    GeneratedVideoQualityResult,
-    ImageInput,
-    evaluate_generated_video_quality,
-)
 from app.h3_prompts import (
     FORMATTER_VERSION,
     GenerationContext,
@@ -84,6 +78,7 @@ from app.permissions import (
     write_audit,
 )
 from app.settings import SettingsRepository, SettingsUnavailableError
+from app.source_frames import latest_version as latest_version
 from app.storage import (
     StorageAdapter,
     StoredObject,
@@ -514,10 +509,6 @@ class ProviderRequestContractError(ValueError):
     “首帧 URL 签名失败”分开归类，避免误导排障。新提交已在建批
     入口（independent.py 422）拦下，这里只兜底存量/异常路径。
     """
-
-
-class GeneratedVideoValidationUnavailable(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -1097,28 +1088,6 @@ BatchStatusFilter = Literal[
 ]
 
 
-def latest_version(
-    conn: BusinessConnection,
-    *,
-    project_id: str,
-    kind: str,
-) -> BusinessRow | None:
-    return cast(
-        BusinessRow | None,
-        conn.execute(
-            """
-            SELECT id, project_id, asset_id, kind, version_number, payload_json,
-                   created_by_user_id, created_at
-            FROM versions
-            WHERE project_id = %s AND kind = %s
-            ORDER BY version_number DESC
-            LIMIT 1
-            """,
-            (project_id, kind),
-        ).fetchone(),
-    )
-
-
 def require_latest_version(
     conn: BusinessConnection,
     *,
@@ -1264,80 +1233,6 @@ def shot_card_stale_reasons(
     if analysis is None or source_analysis_version_id != str(analysis["id"]):
         return ["ANALYSIS_SUPERSEDED"]
     return []
-
-
-def confirmed_first_frame_sources(
-    conn: BusinessConnection,
-    *,
-    project_id: str,
-    first_frame_asset_id: str,
-) -> dict[str, Any]:
-    require_confirmed_first_frame(
-        conn,
-        project_id=project_id,
-        first_frame_asset_id=first_frame_asset_id,
-    )
-    selection = latest_version(
-        conn,
-        project_id=project_id,
-        kind="first_frame_selection",
-    )
-    if selection is None:
-        raise generation_error(
-            409,
-            "FIRST_FRAME_CONFIRMATION_REQUIRED",
-            "Confirm a first-frame candidate before compiling or submitting H3 generation.",
-        )
-    # 历史版本放开：来源绑定与确认记录同源——从 selection 指向的候选版本读取，
-    # 而不是最新版本（用户可能显式选择了历史图，其输入绑定属于旧版本）。
-    selection_payload = json.loads(str(selection["payload_json"]))
-    candidates_version_id = (
-        selection_payload.get("first_frame_candidates_version_id")
-        if isinstance(selection_payload, dict)
-        else None
-    )
-    candidates = (
-        conn.execute(
-            """
-            SELECT id, payload_json
-            FROM versions
-            WHERE id = %s AND project_id = %s AND kind = 'first_frame_candidates'
-            """,
-            (candidates_version_id, project_id),
-        ).fetchone()
-        if isinstance(candidates_version_id, str)
-        else None
-    )
-    if candidates is None:
-        raise generation_error(
-            409,
-            "FIRST_FRAME_CONFIRMATION_REQUIRED",
-            "Confirm a first-frame candidate before compiling or submitting H3 generation.",
-        )
-    candidate_payload = json.loads(str(candidates["payload_json"]))
-    # 生成时的外观快照保持不变，复用后的编译绑定本次人工复核的分镜。
-    appearance = selection_payload.get("reuse") or candidate_payload.get("project_appearance")
-    return {
-        "first_frame_candidates_version_id": str(candidates["id"]),
-        "first_frame_selection_version_id": str(selection["id"]),
-        "source_frame_selection_version_id": candidate_payload.get(
-            "source_frame_selection_version_id"
-        ),
-        "main_character_version_id": candidate_payload.get("main_character_version_id"),
-        "character_version_id": candidate_payload.get("character_version_id"),
-        "character_reference_selection_id": candidate_payload.get(
-            "character_reference_selection_id"
-        ),
-        "first_frame_reconstruction_mode": candidate_payload.get("reconstruction_mode"),
-        "first_frame_replace_scene": candidate_payload.get("replace_scene") is True,
-        "character_contract": candidate_payload.get("character_contract"),
-        "first_frame_shot_card_version_id": (
-            appearance.get("shot_card_version_id") if isinstance(appearance, dict) else None
-        ),
-        "project_character_appearance_version_id": candidate_payload.get(
-            "project_character_appearance_version_id"
-        ),
-    }
 
 
 def create_script_version(
@@ -3427,26 +3322,19 @@ def require_confirmed_first_frame(
     project_id: str,
     first_frame_asset_id: str,
 ) -> None:
-    selection = conn.execute(
-        """
-        SELECT id, payload_json, created_by_user_id
-        FROM versions
-        WHERE project_id = %s AND kind = 'first_frame_selection'
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id,),
-    ).fetchone()
-    latest_candidates = conn.execute(
-        """
-        SELECT id, payload_json
-        FROM versions
-        WHERE project_id = %s AND kind = 'first_frame_candidates'
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id,),
-    ).fetchone()
+    confirmed_first_frame_sources(
+        conn, project_id=project_id, first_frame_asset_id=first_frame_asset_id
+    )
+
+
+def confirmed_first_frame_sources(
+    conn: BusinessConnection,
+    *,
+    project_id: str,
+    first_frame_asset_id: str,
+) -> dict[str, Any]:
+    selection = latest_version(conn, project_id=project_id, kind="first_frame_selection")
+    latest_candidates = latest_version(conn, project_id=project_id, kind="first_frame_candidates")
     if selection is None or latest_candidates is None:
         raise generation_error(
             409,
@@ -3469,8 +3357,10 @@ def require_confirmed_first_frame(
         if isinstance(selection_payload, dict)
         else None
     )
-    confirmed_candidates = (
-        conn.execute(
+    is_current_confirmation = confirmed_candidates_id == str(latest_candidates["id"])
+    confirmed_candidates = latest_candidates if is_current_confirmation else None
+    if not is_current_confirmation and isinstance(confirmed_candidates_id, str):
+        confirmed_candidates = conn.execute(
             """
             SELECT id, payload_json
             FROM versions
@@ -3478,9 +3368,6 @@ def require_confirmed_first_frame(
             """,
             (confirmed_candidates_id, project_id),
         ).fetchone()
-        if isinstance(confirmed_candidates_id, str)
-        else None
-    )
     candidate_payload: object = None
     if confirmed_candidates is not None:
         try:
@@ -3508,6 +3395,8 @@ def require_confirmed_first_frame(
     )
     if (
         selected_candidate is None
+        or confirmed_candidates is None
+        or not isinstance(candidate_payload, dict)
         or not isinstance(selection_payload, dict)
         or selection_payload.get("first_frame_asset_id") != first_frame_asset_id
     ):
@@ -3516,17 +3405,36 @@ def require_confirmed_first_frame(
             "FIRST_FRAME_CONFIRMATION_REQUIRED",
             "Confirm a first-frame candidate from the latest candidate set before H3 generation.",
         )
+    # 编译只绑定本次通过门禁的版本，避免在复核期间改选时混入未经校验的新来源。
+    # 生成时的外观快照保持不变，复用后的编译绑定本次人工复核的分镜。
+    appearance = selection_payload.get("reuse") or candidate_payload.get("project_appearance")
+    sources = {
+        "first_frame_candidates_version_id": str(confirmed_candidates["id"]),
+        "first_frame_selection_version_id": str(selection["id"]),
+        "source_frame_selection_version_id": candidate_payload.get(
+            "source_frame_selection_version_id"
+        ),
+        "main_character_version_id": candidate_payload.get("main_character_version_id"),
+        "character_version_id": candidate_payload.get("character_version_id"),
+        "character_reference_selection_id": candidate_payload.get(
+            "character_reference_selection_id"
+        ),
+        "first_frame_reconstruction_mode": candidate_payload.get("reconstruction_mode"),
+        "first_frame_replace_scene": candidate_payload.get("replace_scene") is True,
+        "character_contract": candidate_payload.get("character_contract"),
+        "first_frame_shot_card_version_id": (
+            appearance.get("shot_card_version_id") if isinstance(appearance, dict) else None
+        ),
+        "project_character_appearance_version_id": candidate_payload.get(
+            "project_character_appearance_version_id"
+        ),
+    }
     if selection_payload.get("review_mode") == "SOURCE_OPENING":
         from app.first_frames import SOURCE_OPENING_RECONSTRUCTION_MODE
 
-        source_version = (
-            candidate_payload.get("source_frame_selection_version_id")
-            if isinstance(candidate_payload, dict)
-            else None
-        )
+        source_version = candidate_payload.get("source_frame_selection_version_id")
         if (
-            not isinstance(candidate_payload, dict)
-            or candidate_payload.get("reconstruction_mode") != SOURCE_OPENING_RECONSTRUCTION_MODE
+            candidate_payload.get("reconstruction_mode") != SOURCE_OPENING_RECONSTRUCTION_MODE
             or candidate_payload.get("source_frame_asset_id") != first_frame_asset_id
             or not isinstance(source_version, str)
         ):
@@ -3550,22 +3458,16 @@ def require_confirmed_first_frame(
             or opening_frame_requires_alignment(timestamp)
         ):
             raise generation_error(409, "FIRST_FRAME_ALIGNMENT_REQUIRED", "原片开场帧已失效。")
-        return
-    is_current_confirmation = confirmed_candidates is not None and str(
-        latest_candidates["id"]
-    ) == str(confirmed_candidates["id"])
+        return sources
     if selection_payload.get("reuse") is not None and not is_current_confirmation:
         raise generation_error(
             409, "FIRST_FRAME_CONFIRMATION_REQUIRED", "候选首帧已更新，请重新确认。"
         )
     quality = selected_candidate.get("quality") if isinstance(selected_candidate, dict) else None
     quality_passed = isinstance(quality, dict) and quality.get("passed") is True
-    quality_override = (
-        isinstance(selection_payload, dict) and selection_payload.get("quality_override") is True
-    )
+    quality_override = selection_payload.get("quality_override") is True
     manual_review_confirmed = (
-        isinstance(selection_payload, dict)
-        and selection_payload.get("review_mode") == "HUMAN_CONFIRMATION"
+        selection_payload.get("review_mode") == "HUMAN_CONFIRMATION"
         and bool(selection["created_by_user_id"])
         and selection_payload.get("reviewed_by_user_id") == selection["created_by_user_id"]
     )
@@ -3576,11 +3478,7 @@ def require_confirmed_first_frame(
             "The confirmed first frame has no current quality evidence; "
             "generate and confirm it again.",
         )
-    if (
-        is_current_confirmation
-        and isinstance(candidate_payload, dict)
-        and candidate_payload.get("schema_version") == "b5.first-frame.v1"
-    ):
+    if is_current_confirmation and candidate_payload.get("schema_version") == "b5.first-frame.v1":
         from app.first_frames import current_first_frame_candidates
 
         try:
@@ -3591,6 +3489,7 @@ def require_confirmed_first_frame(
                 "FIRST_FRAME_CONFIRMATION_REQUIRED",
                 "The confirmed first frame is stale; generate and confirm it again before H3.",
             ) from exc
+    return sources
 
 
 def require_cos_first_frame_storage(
@@ -4465,38 +4364,27 @@ def complete_generation_reconcile_operation(
                     lease.task_id,
                 ),
             )
+            applied = task_update.rowcount == 1
             billing_outcome: Literal["success", "cancelled", "failed"] = (
                 "cancelled" if outcome.status == "CANCELLED" else "failed"
             )
         elif outcome.status == "SUCCEEDED":
             if outcome.result_url is None:
                 raise RuntimeError("reconciled direct result is unavailable")
-            task_update = conn.execute(
-                """
-                UPDATE generation_tasks
-                SET status = 'SUCCEEDED', archive_status = 'DIRECT',
-                    quality_status = 'NOT_REQUIRED', quality_issue_codes = '[]',
-                    provider_result_url = %s, result_asset_id = NULL, error_code = NULL,
-                    error_message_redacted = NULL, locked_by = NULL,
-                    locked_until = NULL, completed_at = CURRENT_TIMESTAMP,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s AND status = 'SUBMISSION_UNCERTAIN'
-                  AND result_asset_id IS NULL
-                  AND superseded_by_task_id IS NULL
-                """,
-                (outcome.result_url, lease.task_id),
-            )
+            applied = _write_direct_result(conn, lease=lease, result_url=outcome.result_url)
             billing_outcome = "success"
         if outcome.status != "ALREADY_TERMINAL":
-            if task_update.rowcount != 1:
+            if not applied:
                 raise _reconcile_reservation_lost()
-            record_video_generation_cost(
+            # 进入待核对时已经归还队列槽，不能释放同用户下一笔任务的槽。
+            _settle_generation(
                 conn,
                 task_id=lease.task_id,
+                batch_id=work.batch_id,
+                outcome=billing_outcome,
+                release_slot=False,
                 output_seconds=outcome.output_seconds if billing_outcome == "success" else None,
             )
-            finalize_internal_billing(conn, task_id=lease.task_id, outcome=billing_outcome)
-            _refresh_batch_status_in_transaction(conn, batch_id=work.batch_id)
         result = get_task_result(conn, lease.task_id)
         operation_update = conn.execute(
             """
@@ -4961,6 +4849,7 @@ def load_worker_task(conn: BusinessConnection, task_id: str) -> dict[str, Any]:
             generation_tasks.locked_until,
             generation_tasks.archive_retry_count,
             generation_tasks.actual_output_seconds,
+            generation_tasks.cost_rate_subject_snapshot,
             generation_batches.project_id,
             generation_batches.created_by_user_id,
             generation_batches.request_snapshot_json,
@@ -5263,6 +5152,13 @@ def abandon_uncertain_generation_task(
     return result
 
 
+# 同一任务可在人工确认未扣费后重排，同一进程也可能再次领取。
+_SUBMISSION_LEASE = """
+    id = %s AND status = 'SUBMITTING' AND superseded_by_task_id IS NULL
+    AND attempt = %s AND locked_by = %s AND locked_until = %s
+"""
+
+
 def mark_generation_task_running(
     conn: BusinessConnection,
     *,
@@ -5275,7 +5171,7 @@ def mark_generation_task_running(
 
     task_id = str(lease["id"])
     update = conn.execute(
-        """
+        f"""
         UPDATE generation_tasks
         SET
             provider_task_id = %s,
@@ -5288,7 +5184,7 @@ def mark_generation_task_running(
             locked_by = %s,
             locked_until = %s,
             updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s AND status = 'SUBMITTING' AND superseded_by_task_id IS NULL
+        WHERE {_SUBMISSION_LEASE}
         """,
         (
             provider_task_id,
@@ -5296,6 +5192,9 @@ def mark_generation_task_running(
             None if release_lease else str(lease["locked_by"]),
             None if release_lease else str(lease["locked_until"]),
             task_id,
+            lease["attempt"],
+            lease["locked_by"],
+            lease["locked_until"],
         ),
     )
     if update.rowcount != 1:
@@ -5388,139 +5287,123 @@ def reschedule_generation_poll(
     _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
 
 
-def mark_generation_task_archiving(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
-    result_url: str,
-) -> None:
-    update = conn.execute(
-        """
+def _write_direct_result(
+    conn: BusinessConnection, *, lease: dict[str, Any] | ReconcileOperationLease, result_url: str
+) -> bool:
+    """三种来源共用一种交付格式。核对操作由调用方校验独立的操作租约。"""
+    if isinstance(lease, ReconcileOperationLease):
+        gate = "status = 'SUBMISSION_UNCERTAIN' AND result_asset_id IS NULL"
+        params: tuple[str, ...] = (lease.task_id,)
+    else:
+        # 同步供应商提交后的原租约仍写 SUBMITTING，数据库已推进到 RUNNING。
+        state = (
+            "status = 'ARCHIVING' AND provider_result_url IS NOT NULL"
+            if lease["status"] == "ARCHIVING"
+            else "status IN ('RUNNING','SUBMITTING')"
+        )
+        gate = f"{state} AND locked_by = %s AND locked_until = %s"
+        params = (str(lease["id"]), str(lease["locked_by"]), str(lease["locked_until"]))
+    updated = conn.execute(
+        f"""
         UPDATE generation_tasks
-        SET
-            status = 'ARCHIVING',
-            provider_result_url = %s,
-            next_poll_at = now(),
-            locked_by = NULL,
-            locked_until = NULL,
+        SET status = 'SUCCEEDED', archive_status = 'DIRECT',
+            quality_status = 'NOT_REQUIRED', quality_issue_codes = '[]',
+            provider_result_url = CASE WHEN status = 'ARCHIVING'
+                                       THEN provider_result_url ELSE %s END,
+            next_poll_at = CASE WHEN status = 'SUBMISSION_UNCERTAIN' THEN next_poll_at END,
+            result_asset_id = NULL, error_code = NULL, error_message_redacted = NULL,
+            locked_by = NULL, locked_until = NULL, completed_at = CURRENT_TIMESTAMP,
             updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s
-          AND status IN ('RUNNING', 'SUBMITTING')
-          AND locked_by = %s
-          AND locked_until = %s
-          AND superseded_by_task_id IS NULL
+        WHERE id = %s AND superseded_by_task_id IS NULL AND {gate}
+        RETURNING (SELECT prior.quality_issue_codes FROM generation_tasks prior
+                   WHERE prior.id = generation_tasks.id
+                     AND prior.status IN ('RUNNING','SUBMITTING'))
         """,
-        (
-            result_url,
-            str(lease["id"]),
-            str(lease["locked_by"]),
-            str(lease["locked_until"]),
-        ),
-    )
-    if update.rowcount != 1:
-        row = conn.execute(
-            "SELECT superseded_by_task_id FROM generation_tasks WHERE id = %s",
-            (str(lease["id"]),),
-        ).fetchone()
-        if row is not None and row["superseded_by_task_id"] is not None:
-            raise GenerationTaskSupersededError(str(lease["id"]))
-        raise RuntimeError("generation polling lease was lost before archiving")
-    _refresh_batch_status_in_transaction(conn, batch_id=str(lease["batch_id"]))
+        (result_url, *params),
+    ).fetchone()
+    if updated is None:
+        return False
+    # 原中间态会校验改写前的质量记录。坏数据仍须回滚，不能覆盖后继续扣款。
+    parse_json_list(updated[0])
+    return True
 
 
 def finalize_generation_direct_result(
     conn: BusinessConnection,
     *,
     lease: dict[str, Any],
+    result_url: str,
     output_seconds: float | None = None,
-) -> TaskResult:
-    """Settle a provider-hosted result without copying video bytes to storage.
-
-    直接交付的成片一律落「无需质检」：成片自动核对已于 2026-12-19 停掉，不再有
-    「未经复核」这一状态，账单核验按无需质检处理。
-    """
+) -> None:
     task_id = str(lease["id"])
-    update = conn.execute(
-        """
-        UPDATE generation_tasks
-        SET
-            status = 'SUCCEEDED',
-            archive_status = 'DIRECT',
-            quality_status = 'NOT_REQUIRED',
-            quality_issue_codes = '[]',
-            result_asset_id = NULL,
-            error_code = NULL,
-            error_message_redacted = NULL,
-            next_poll_at = NULL,
-            locked_by = NULL,
-            locked_until = NULL,
-            completed_at = CURRENT_TIMESTAMP,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s AND status = 'ARCHIVING'
-          AND provider_result_url IS NOT NULL
-          AND (%s <> 'ARCHIVING' OR (locked_by = %s AND locked_until = %s))
-          AND superseded_by_task_id IS NULL
-        """,
-        (task_id, str(lease["status"]), str(lease["locked_by"]), str(lease["locked_until"])),
-    )
-    if update.rowcount != 1:
+    if not _write_direct_result(conn, lease=lease, result_url=result_url):
         row = conn.execute(
             "SELECT superseded_by_task_id FROM generation_tasks WHERE id = %s", (task_id,)
         ).fetchone()
         if row is not None and row["superseded_by_task_id"] is not None:
             raise GenerationTaskSupersededError(task_id)
+        if lease["status"] != "ARCHIVING":
+            raise RuntimeError("generation polling lease was lost before archiving")
         raise RuntimeError("generation result lease was lost before direct delivery")
-    record_video_generation_cost(conn, task_id=task_id, output_seconds=output_seconds)
-    finalize_internal_billing(conn, task_id=task_id, outcome="success")
-    _refresh_batch_status_in_transaction(conn, batch_id=str(lease["batch_id"]))
-    release_user_queue_slot_for_task(conn, task_id=task_id)
-    return get_task_result(conn, task_id)
+    batch_id = str(lease["batch_id"])
+    _settle_generation(
+        conn, task_id=task_id, batch_id=batch_id, outcome="success", output_seconds=output_seconds
+    )
 
 
 def mark_task_submission_uncertain(
     conn: BusinessConnection,
     *,
-    task_id: str,
+    lease: dict[str, Any],
     message: str,
     provider_task_id: str | None = None,
     error_code: str = "SUBMISSION_UNCERTAIN",
 ) -> None:
+    task_id = str(lease["id"])
     with conn:
-        row = conn.execute(
-            "SELECT batch_id FROM generation_tasks WHERE id = %s",
-            (task_id,),
-        ).fetchone()
-        # CW-030: only an in-flight task (SUBMITTING = provider call in
-        # flight, RUNNING = submitted/polling) may transition to
-        # SUBMISSION_UNCERTAIN. A late duplicate signal for an already
-        # uncertain/reconciled/replacement task must not transition anything
-        # and must not release the owner's slot a second time — that would
-        # let the same user run a second concurrent task (the mark-side twin
-        # of the P1-5 reconcile guard).
         update = conn.execute(
-            """
+            f"""
             UPDATE generation_tasks
-            SET
-                provider_task_id = COALESCE(%s, provider_task_id),
+            SET provider_task_id = COALESCE(%s, provider_task_id),
                 status = 'SUBMISSION_UNCERTAIN',
                 error_code = %s,
                 error_message_redacted = %s,
                 locked_by = NULL,
                 locked_until = NULL,
                 updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND status IN ('SUBMITTING', 'RUNNING')
+            WHERE {_SUBMISSION_LEASE}
             RETURNING batch_id
             """,
-            (provider_task_id, error_code, message, task_id),
+            (
+                provider_task_id,
+                error_code,
+                message,
+                task_id,
+                lease["attempt"],
+                lease["locked_by"],
+                lease["locked_until"],
+            ),
         ).fetchone()
-        # The task leaves the runnable/running states here; its concurrency
-        # slot must be released with the transition, or the user's cursor
-        # stays pinned at 1 and no later task of theirs ever runs (M5 review
-        # P1-2 — the expiry sweeper cannot reach it: no lease remains).
-        if update is not None:
-            release_user_queue_slot_for_task(conn, task_id=task_id)
-        if row is not None:
-            _refresh_batch_status_in_transaction(conn, batch_id=str(row["batch_id"]))
+        if update is None:
+            if provider_task_id:
+                # 已换轮次时只能凭外呼日志核对，不能替新任务写回执或释放槽位。
+                _insert_worker_audit(
+                    conn,
+                    action="generation_task.late_submission",
+                    entity_type="generation_task",
+                    entity_id=task_id,
+                    metadata={
+                        "attempt": lease["attempt"],
+                        "provider_task_id_tail": redacted_provider_task_tail(provider_task_id),
+                    },
+                )
+                logger.warning(
+                    "late provider receipt requires reconciliation",
+                    extra={"task_id": task_id, "attempt": lease["attempt"]},
+                )
+            return
+        release_user_queue_slot_for_task(conn, task_id=task_id)
+        _refresh_batch_status_in_transaction(conn, batch_id=str(update["batch_id"]))
 
 
 def upgrade_legacy_pending_uncertain(conn: BusinessConnection, *, limit: int = 100) -> int:
@@ -5550,17 +5433,26 @@ def upgrade_legacy_pending_uncertain(conn: BusinessConnection, *, limit: int = 1
     return upgraded
 
 
-def _settle_generation_failure(
-    conn: BusinessConnection, *, task_id: str, batch_id: str, zero_provider_cost: bool
+def _settle_generation(
+    conn: BusinessConnection,
+    *,
+    task_id: str,
+    batch_id: str,
+    outcome: Literal["success", "failed", "cancelled"],
+    output_seconds: float | None = None,
+    zero_provider_cost: bool = False,
+    release_slot: bool = True,
 ) -> None:
-    # 只有赢得租约条件更新的 worker 可以结算并归还并发槽。
     if zero_provider_cost:
         record_video_generation_not_called(conn, task_id=task_id)
     else:
-        record_video_generation_cost(conn, task_id=task_id, output_seconds=None)
-    finalize_internal_billing(conn, task_id=task_id, outcome="failed")
+        record_video_generation_cost(conn, task_id=task_id, output_seconds=output_seconds)
+    finalize_internal_billing(conn, task_id=task_id, outcome=outcome)
+    if release_slot:
+        release_user_queue_slot_for_task(conn, task_id=task_id)
+    # 与管理员放弃保持钱包、队列、批次的锁序。等其他交付提交后再从新快照汇总。
+    conn.execute("SELECT id FROM generation_batches WHERE id=%s FOR NO KEY UPDATE", (batch_id,))
     _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
-    release_user_queue_slot_for_task(conn, task_id=task_id)
 
 
 def _fail_before_generation_submission(
@@ -5594,8 +5486,8 @@ def _fail_before_generation_submission(
         )
         if update.rowcount != 1:
             raise GenerationTaskSupersededError(task_id)
-        _settle_generation_failure(
-            conn, task_id=task_id, batch_id=batch_id, zero_provider_cost=True
+        _settle_generation(
+            conn, task_id=task_id, batch_id=batch_id, outcome="failed", zero_provider_cost=True
         )
 
 
@@ -5697,8 +5589,12 @@ def mark_task_provider_failed(
             # L1 (M4M5 review): the replacement flow owns the terminal
             # state, the billing settlement and the slot release now.
             raise GenerationTaskSupersededError(task_id)
-        _settle_generation_failure(
-            conn, task_id=task_id, batch_id=batch_id, zero_provider_cost=submission_rejected
+        _settle_generation(
+            conn,
+            task_id=task_id,
+            batch_id=batch_id,
+            outcome="failed",
+            zero_provider_cost=submission_rejected,
         )
 
 
@@ -7039,135 +6935,6 @@ def _h3_request_media_urls_are_https(request: dict[str, Any]) -> bool:
         if not (parsed and parsed.scheme == "https" and parsed.hostname):
             return False
     return True
-
-
-def inspect_generated_video_quality(
-    *,
-    content: bytes,
-    first_frame: ImageInput,
-    inspector: FirstFrameQualityInspector,
-    frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
-) -> GeneratedVideoQualityResult:
-    try:
-        sampled_frames = (frame_extractor or extract_generated_video_frames)(content)
-        inspection = inspector.inspect_generated_video(
-            first_frame=first_frame,
-            sampled_frames=sampled_frames,
-        )
-    except Exception as exc:
-        logger.warning("generated-video visual validation unavailable: %s", type(exc).__name__)
-        raise GeneratedVideoValidationUnavailable(
-            "generated-video visual validation is temporarily unavailable"
-        ) from exc
-    return evaluate_generated_video_quality(inspection)
-
-
-def final_generation_quality(
-    *,
-    content: bytes,
-    first_frame_uri: str,
-    first_frame_storage: StorageAdapter,
-    inspector: FirstFrameQualityInspector | None,
-    audio_quality_status: Literal["AUDIO_OK", "AUDIO_QUALITY_FAILED"],
-    quality_issue_codes: list[str],
-    frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
-) -> tuple[str, list[str]]:
-    if inspector is None:
-        return audio_quality_status, list(quality_issue_codes)
-    try:
-        reference = storage_object_ref_from_uri(first_frame_uri)
-        require_storage_match(first_frame_storage, reference)
-        metadata = first_frame_storage.head_object(reference.key)
-        first_frame = ImageInput(
-            content=first_frame_storage.get_object(reference.key),
-            content_type=metadata.content_type if metadata is not None else "image/png",
-            filename=Path(reference.key).name or "first-frame.png",
-        )
-    except Exception as exc:
-        logger.warning("generated-video first-frame loading failed: %s", type(exc).__name__)
-        raise GeneratedVideoValidationUnavailable(
-            "generated-video first-frame input is temporarily unavailable"
-        ) from exc
-    visual = inspect_generated_video_quality(
-        content=content,
-        first_frame=first_frame,
-        inspector=inspector,
-        frame_extractor=frame_extractor,
-    )
-    issues = list(dict.fromkeys([*quality_issue_codes, *visual.issue_codes]))
-    if not visual.passed:
-        return "VISUAL_QUALITY_FAILED", issues
-    return audio_quality_status, issues
-
-
-def extract_generated_video_frames(content: bytes) -> list[ImageInput]:
-    ffmpeg = shutil.which("ffmpeg")
-    ffprobe = shutil.which("ffprobe")
-    if ffmpeg is None or ffprobe is None:
-        raise GeneratedVideoValidationUnavailable("ffmpeg and ffprobe are required")
-    with tempfile.TemporaryDirectory() as directory:
-        video_path = Path(directory) / "generated.mp4"
-        video_path.write_bytes(content)
-        try:
-            duration_result = subprocess.run(
-                [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    str(video_path),
-                ],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=5,
-            )
-            duration = float(duration_result.stdout.strip())
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            raise GeneratedVideoValidationUnavailable("video duration is unavailable") from exc
-        if duration_result.returncode != 0 or duration <= 0:
-            raise GeneratedVideoValidationUnavailable("video duration is invalid")
-        frames: list[ImageInput] = []
-        for index, position in enumerate((0.05, 0.25, 0.5, 0.75, 0.95), start=1):
-            try:
-                result = subprocess.run(
-                    [
-                        ffmpeg,
-                        "-v",
-                        "error",
-                        "-ss",
-                        f"{duration * position:.3f}",
-                        "-i",
-                        str(video_path),
-                        "-frames:v",
-                        "1",
-                        "-f",
-                        "image2pipe",
-                        "-vcodec",
-                        "mjpeg",
-                        "pipe:1",
-                    ],
-                    capture_output=True,
-                    check=False,
-                    timeout=10,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise GeneratedVideoValidationUnavailable(
-                    "generated-video frame extraction failed"
-                ) from exc
-            if result.returncode != 0 or not result.stdout:
-                raise GeneratedVideoValidationUnavailable("generated-video frame extraction failed")
-            frames.append(
-                ImageInput(
-                    content=result.stdout,
-                    content_type="image/jpeg",
-                    filename=f"generated-{index}.jpg",
-                )
-            )
-    return frames
 
 
 def h3_audio_quality(

@@ -329,7 +329,6 @@ def test_replica_result_is_delivered_without_result_review(
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
     _run_pg_generation_step(
         lease=lease,
-        storage=storage,
         first_frame_storage=storage,
         provider_override=SimpleNamespace(query_image_to_video=query),
     )
@@ -371,18 +370,17 @@ def test_replica_result_crash_before_delivery_recovers_without_model_call(
         return _succeeded_result(task_id)
 
     crashing = {"on": True}
-    real_mark_archiving = generation_worker.mark_generation_task_archiving
+    deliver = generation_worker.finalize_generation_direct_result
 
-    def mark_or_crash(*args: Any, **kwargs: Any) -> None:
+    def deliver_or_crash(*args: Any, **kwargs: Any) -> None:
         if crashing["on"]:
             raise SystemExit("simulated worker exit before delivery")
-        real_mark_archiving(*args, **kwargs)
+        deliver(*args, **kwargs)
 
-    monkeypatch.setattr("app.generation_worker.mark_generation_task_archiving", mark_or_crash)
+    monkeypatch.setattr("app.generation_worker.finalize_generation_direct_result", deliver_or_crash)
     with pytest.raises(SystemExit):
         _run_pg_generation_step(
             lease=lease,
-            storage=storage,
             first_frame_storage=storage,
             provider_override=SimpleNamespace(query_image_to_video=query),
         )
@@ -399,7 +397,6 @@ def test_replica_result_crash_before_delivery_recovers_without_model_call(
     assert recovered is not None
     _run_pg_generation_step(
         lease=recovered,
-        storage=storage,
         first_frame_storage=storage,
         provider_override=SimpleNamespace(query_image_to_video=query),
     )
@@ -418,13 +415,12 @@ def test_replica_result_crash_before_delivery_recovers_without_model_call(
 def test_direct_delivery_does_not_flag_replica_prompts_for_review(fair_state: str) -> None:
     """直接交付（同步出片、归档重试等入口）时，带复核预期的旧稿同样落「无需质检」：
     停掉成片核对后不再有「未经复核」这一状态，账单核验按无需质检处理。"""
-    from app.generation import finalize_generation_direct_result, mark_generation_task_archiving
+    from app.generation_worker import _deliver_pg_generation_result
 
     lease = _seed_replica_poll(fair_state)
-    with pg_transaction() as raw:
-        conn = BusinessConnection.postgres(raw)
-        mark_generation_task_archiving(conn, lease=lease, result_url="https://example.com/r.mp4")
-        finalize_generation_direct_result(conn, lease=lease, output_seconds=10)
+    _deliver_pg_generation_result(
+        lease=lease, result_url="https://example.com/r.mp4", output_seconds=10
+    )
     with psycopg.connect(fair_state) as pg:
         assert pg.execute(
             "SELECT status,quality_status,quality_issue_codes,provider_result_url "
@@ -636,9 +632,7 @@ def test_archive_retry_cannot_clear_active_recovery_lease(
 
     monkeypatch.setattr("app.generation_worker.h3_provider_for_task", reject_provider)
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-    _run_pg_generation_step(
-        lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-    )
+    _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
     assert _cursor_count(fair_state, "u1") == 0
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
 
@@ -711,9 +705,7 @@ def test_archive_retry_task_lock_prevents_concurrent_recovery_claim(
 
     monkeypatch.setattr("app.generation_worker.h3_provider_for_task", reject_provider)
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-    _run_pg_generation_step(
-        lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-    )
+    _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
     with psycopg.connect(fair_state) as pg:
         assert pg.execute(
             "SELECT status, archive_status, locked_by, locked_until "
@@ -768,9 +760,7 @@ def test_archive_retry_replay_preserves_claim_and_safe_retry_still_completes(
     assert _cursor_count(fair_state, "u1") == 1
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-    _run_pg_generation_step(
-        lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-    )
+    _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
     assert _cursor_count(fair_state, "u1") == 0
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
 
@@ -792,9 +782,7 @@ def test_archive_retry_cannot_reopen_concurrently_completed_result(
         lease = _acquire(fair_state, "archive-recovery")
         assert lease is not None
         storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-        _run_pg_generation_step(
-            lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-        )
+        _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
 
     if complete_before_retry:
         complete_recovery()
@@ -1050,7 +1038,7 @@ def test_live_submission_uncertain_releases_slot(fair_state: str) -> None:
         conn = BusinessConnection.postgres(raw)
         mark_task_submission_uncertain(
             conn,
-            task_id=str(lease["id"]),
+            lease=lease,
             message="POST timed out",
             provider_task_id="pt-1",
         )
@@ -1082,7 +1070,7 @@ def test_uncertain_then_reconcile_failed_keeps_slot_free(fair_state: str) -> Non
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
         mark_task_submission_uncertain(
-            conn, task_id=str(lease["id"]), message="POST timed out", provider_task_id="pt-1"
+            conn, lease=lease, message="POST timed out", provider_task_id="pt-1"
         )
     assert _cursor_count(fair_state, "u1") == 0
     _seed_reserved(fair_state, task_id=str(lease["id"]), available_credits=999, reserved_credits=1)
@@ -1448,7 +1436,8 @@ def test_pg_saved_video_result_finishes_without_provider_or_quality_credentials(
         raise AssertionError("saved video URLs require neither a provider nor media processing")
 
     monkeypatch.setattr("app.generation_worker.h3_provider_for_task", reject_processing)
-    monkeypatch.setattr("app.generation.final_generation_quality", reject_processing)
+    monkeypatch.setattr(FakeStorageAdapter, "get_object", reject_processing)
+    monkeypatch.setattr(FakeStorageAdapter, "put_object", reject_processing)
     monkeypatch.setattr("app.generation.h3_audio_quality", reject_processing)
     assert (
         run_pg_worker_once(
@@ -1660,3 +1649,235 @@ def test_find_dangling_billing_reservations_detects_bill_03(fair_state: str) -> 
     assert {d.task_id for d in dangling} == {"task-u1-0", "task-u1-3"}
     assert {d.billing_round for d in dangling} == {1}
     assert {d.user_id for d in dangling} == {"u1"}
+
+
+def test_direct_delivery_rolls_back_after_settlement_and_replays_once(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import generation, generation_worker
+
+    lease = _seed_replica_poll(fair_state)
+    with psycopg.connect(fair_state) as pg:
+        pg.execute("UPDATE user_queue_cursors SET running_tasks_count=1")
+    wakes: list[tuple[str, str]] = []
+    monkeypatch.setattr(generation_worker, "_wake_replica_parent", lambda *args: wakes.append(args))
+
+    def deliver() -> None:
+        generation_worker._deliver_pg_generation_result(
+            lease=lease, result_url="https://example.com/result", output_seconds=10.25
+        )
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("crash after settlement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(generation, "release_user_queue_slot_for_task", crash)
+        with pytest.raises(RuntimeError, match="crash after settlement"):
+            deliver()
+    assert not wakes and _cursor_count(fair_state, "u1") == 1
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute(
+            "SELECT status,provider_result_url,actual_output_seconds FROM generation_tasks"
+        ).fetchone() == ("RUNNING", None, None)
+        assert pg.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='u1'"
+        ).fetchone() == (999, 1)
+    deliver()
+    with pytest.raises(RuntimeError, match="lease was lost"):
+        deliver()
+    assert wakes == [("proj-1", "batch-u1")]
+    assert _cursor_count(fair_state, "u1") == 0
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
+
+
+def test_historical_delivery_requires_current_lease_and_keeps_saved_url(fair_state: str) -> None:
+    from app.generation_worker import _deliver_pg_generation_result
+
+    lease = _seed_replica_poll(fair_state)
+    with psycopg.connect(fair_state) as pg:
+        pg.execute(
+            "UPDATE generation_tasks SET status='ARCHIVING', "
+            "provider_result_url='https://example.com/frozen',actual_output_seconds=7"
+        )
+    archive = {**lease, "status": "ARCHIVING", "actual_output_seconds": 7}
+    for stale in (lease, {**archive, "locked_until": "2001-01-01T00:00:00+00:00"}):
+        with pytest.raises(RuntimeError, match="lease was lost"):
+            _deliver_pg_generation_result(lease=stale, result_url="https://example.com/wrong")
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
+    _deliver_pg_generation_result(lease=archive, result_url="https://example.com/wrong")
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute(
+            "SELECT status,provider_result_url,actual_output_seconds FROM generation_tasks"
+        ).fetchone() == ("SUCCEEDED", "https://example.com/frozen", 7)
+
+
+@pytest.mark.parametrize("second_fails", [False, True])
+def test_concurrent_direct_delivery_finishes_whole_batch(
+    fair_state: str, second_fails: bool
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.generation import load_worker_task, mark_task_provider_failed
+    from app.generation_worker import _deliver_pg_generation_result
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=2, task_status="RUNNING")
+    for index in range(2):
+        _seed_reserved(
+            fair_state, task_id=f"task-u1-{index}", available_credits=998, reserved_credits=2
+        )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.execute("UPDATE user_queue_cursors SET running_tasks_count=1")
+        conn.execute(
+            "UPDATE generation_tasks SET locked_by=id,"
+            "locked_until=(now() + interval '3 minutes')::text"
+        )
+        leases = [load_worker_task(conn, f"task-u1-{i}") for i in range(2)]
+    start = threading.Barrier(2)
+
+    def deliver(lease: dict[str, Any]) -> None:
+        start.wait(timeout=10)
+        if second_fails and lease["id"] == "task-u1-1":
+            with pg_transaction() as raw:
+                mark_task_provider_failed(
+                    BusinessConnection.postgres(raw), lease=lease, provider_task_id="rejected"
+                )
+        else:
+            _deliver_pg_generation_result(lease=lease, result_url="https://example.com/result")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(deliver, leases))
+    with psycopg.connect(fair_state) as pg:
+        status = "COMPLETED_WITH_FAILURES" if second_fails else "SUCCEEDED"
+        assert pg.execute("SELECT status FROM generation_batches").fetchone() == (status,)
+        assert pg.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='u1'"
+        ).fetchone() == (999 if second_fails else 998, 0)
+    assert _cursor_count(fair_state, "u1") == 0
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
+    terminal = "RELEASE" if second_fails else "SETTLE"
+    assert _billing_rows(fair_state, "task-u1-1") == [("RESERVE", 1), (terminal, 1)]
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_delivery_locks_batch_after_wallet_before_refresh(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, success: bool
+) -> None:
+    from app import generation, generation_worker
+
+    lease = _seed_replica_poll(fair_state)
+    settle = generation.finalize_internal_billing
+    refresh = generation._refresh_batch_status_in_transaction
+    lock_sql = "SELECT id FROM generation_batches FOR NO KEY UPDATE NOWAIT"
+
+    def check_wallet(*args: Any, **kwargs: Any) -> None:
+        with psycopg.connect(fair_state, autocommit=True) as other:
+            other.execute(lock_sql)
+        settle(*args, **kwargs)
+
+    def check_refresh(*args: Any, **kwargs: Any) -> None:
+        with psycopg.connect(fair_state, autocommit=True) as other:
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                other.execute(lock_sql)
+        refresh(*args, **kwargs)
+
+    monkeypatch.setattr(generation, "finalize_internal_billing", check_wallet)
+    monkeypatch.setattr(generation, "_refresh_batch_status_in_transaction", check_refresh)
+    if success:
+        generation_worker._deliver_pg_generation_result(
+            lease=lease, result_url="https://example.com/result"
+        )
+    else:
+        with pg_transaction() as raw:
+            generation.mark_task_provider_failed(
+                BusinessConnection.postgres(raw), lease=lease, provider_task_id="rejected"
+            )
+    terminal = "SETTLE" if success else "RELEASE"
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), (terminal, 1)]
+
+
+def test_delivery_preserves_invalid_historical_issues(fair_state: str) -> None:
+    from app import generation_worker
+
+    lease = _seed_replica_poll(fair_state)
+    with psycopg.connect(fair_state) as pg:
+        pg.execute("UPDATE generation_tasks SET quality_issue_codes='['")
+    with pytest.raises(json.JSONDecodeError):
+        generation_worker._deliver_pg_generation_result(
+            lease=lease, result_url="https://example.com/result"
+        )
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute("SELECT status,quality_issue_codes FROM generation_tasks").fetchone() == (
+            "RUNNING",
+            "[",
+        )
+
+
+@pytest.mark.parametrize("new_receipt", [False, True])
+def test_late_submission_after_confirmed_retry_cannot_replace_new_attempt(
+    fair_state: str, new_receipt: bool
+) -> None:
+    from app.generation import (
+        ConfirmNotChargedRequest,
+        confirm_generation_task_not_charged,
+        mark_generation_task_running,
+    )
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1, wallet_credits=1000)
+    old = _acquire(fair_state, "same-worker")
+    assert old is not None
+    sql = (
+        "SELECT status,attempt,locked_by,locked_until,provider_task_id "
+        "FROM generation_tasks WHERE id='task-u1-0'"
+    )
+    snapshots = []
+
+    class Delayed(_StepwiseMetasoProvider):
+        def submit_image_to_video(self, request: dict[str, Any]) -> str:
+            with pg_transaction() as raw:
+                conn = BusinessConnection.postgres(raw)
+                conn.execute(
+                    "UPDATE generation_tasks SET locked_until=now()-interval '1 minute' "
+                    "WHERE id='task-u1-0'"
+                )
+                mark_expired_active_leases_needing_attention(conn)
+            with pg_transaction() as raw:
+                confirm_generation_task_not_charged(
+                    BusinessConnection.postgres(raw),
+                    task_id="task-u1-0",
+                    actor=CurrentUser("u1", "u1", "User One", "admin"),
+                    request=ConfirmNotChargedRequest(idempotency_key="retry", reason="confirmed"),
+                )
+            fresh = _acquire(fair_state, "same-worker")
+            assert fresh is not None and fresh["attempt"] != old["attempt"]
+            if new_receipt:
+                with pg_transaction() as raw:
+                    mark_generation_task_running(
+                        BusinessConnection.postgres(raw),
+                        lease=fresh,
+                        provider_task_id="new",
+                        provider_request={},
+                    )
+            with psycopg.connect(fair_state) as pg:
+                snapshots.append(pg.execute(sql).fetchone())
+            return super().submit_image_to_video(request)
+
+    _run_pg_generation_step(
+        lease=old,
+        first_frame_storage=FakeStorageAdapter(provider="cos", bucket="bucket"),
+        provider_override=Delayed(),
+    )
+    with psycopg.connect(fair_state) as pg:
+        assert snapshots == [pg.execute(sql).fetchone()]
+        audit = pg.execute(
+            "SELECT metadata_json FROM audit_logs WHERE entity_id='task-u1-0' "
+            "AND action='generation_task.late_submission'"
+        ).fetchall()
+        assert len(audit) == 1
+        metadata = json.loads(audit[0][0])
+        assert metadata["attempt"] == old["attempt"]
+        assert metadata["provider_task_id_tail"] == "epwise-1"
+        assert "provider-stepwise-1" not in audit[0][0]
+    assert _cursor_count(fair_state, "u1") == 1

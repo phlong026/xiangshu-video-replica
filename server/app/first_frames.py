@@ -145,9 +145,6 @@ MIN_SCENE_CONTACT_SHEET_SCENE_SCORE = _env_threshold("VIDEO_REPLICA_MIN_SHEET_SC
 MIN_SCENE_CONTACT_SHEET_HUMAN_APPEARANCE_SCORE = _env_threshold(
     "VIDEO_REPLICA_MIN_SHEET_HUMAN_APPEARANCE_SCORE", 0.75
 )
-MIN_GENERATED_VIDEO_IDENTITY_SCORE = 0.75
-MIN_GENERATED_VIDEO_OUTFIT_SCORE = 0.7
-MIN_GENERATED_VIDEO_MOTION_SCORE = 0.65
 APILIO_OUTPUT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"
@@ -242,29 +239,6 @@ class SceneContactSheetQualityResult(BaseModel):
     attempt: int = Field(ge=1)
     issue_codes: list[str]
     inspection: SceneContactSheetInspection
-
-
-class GeneratedVideoInspection(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    frame_count: int = Field(ge=0)
-    identity_consistency_score: float = Field(ge=0, le=1)
-    outfit_consistency_score: float = Field(ge=0, le=1)
-    motion_continuity_score: float = Field(ge=0, le=1)
-    anatomy_valid: bool
-    extra_people_detected: bool
-    severe_flicker_detected: bool
-    notes: list[str]
-    provider: str
-    model: str
-
-
-class GeneratedVideoQualityResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    passed: bool
-    issue_codes: list[str]
-    inspection: GeneratedVideoInspection
 
 
 @dataclass(frozen=True)
@@ -425,13 +399,6 @@ class FirstFrameQualityInspector(Protocol):
         frames: list[ExtractedSourceFrame],
     ) -> SourceFrameSemanticInspection: ...
 
-    def inspect_generated_video(
-        self,
-        *,
-        first_frame: ImageInput,
-        sampled_frames: list[ImageInput],
-    ) -> GeneratedVideoInspection: ...
-
 
 class ImageProviderFailed(RuntimeError):
     pass
@@ -570,27 +537,6 @@ class FakeFirstFrameQualityInspector:
             )
         return SourceFrameSemanticInspection(
             candidates=assessments,
-            provider="fake-first-frame-quality",
-            model="fake-first-frame-quality-v1",
-        )
-
-    def inspect_generated_video(
-        self,
-        *,
-        first_frame: ImageInput,
-        sampled_frames: list[ImageInput],
-    ) -> GeneratedVideoInspection:
-        if not first_frame.content or len(sampled_frames) != 5:
-            raise FirstFrameQualityInspectorFailed("generated-video quality input is invalid")
-        return GeneratedVideoInspection(
-            frame_count=5,
-            identity_consistency_score=0.95,
-            outfit_consistency_score=0.95,
-            motion_continuity_score=0.9,
-            anatomy_valid=True,
-            extra_people_detected=False,
-            severe_flicker_detected=False,
-            notes=["本地测试质检"],
             provider="fake-first-frame-quality",
             model="fake-first-frame-quality-v1",
         )
@@ -1189,50 +1135,6 @@ class ApilioFirstFrameQualityInspector:
         except ValidationError as exc:
             raise FirstFrameQualityInspectorFailed(
                 "source-frame semantic inspection response was invalid"
-            ) from exc
-
-    def inspect_generated_video(
-        self,
-        *,
-        first_frame: ImageInput,
-        sampled_frames: list[ImageInput],
-    ) -> GeneratedVideoInspection:
-        if len(sampled_frames) != 5:
-            raise FirstFrameQualityInspectorFailed("generated-video sample count is invalid")
-        _validate_quality_images(
-            (first_frame.content, *(frame.content for frame in sampled_frames))
-        )
-        content: list[dict[str, object]] = [
-            {
-                "type": "text",
-                "text": (
-                    "你是图生视频成片的严格视觉质检器。第一张图是已确认的首帧，后续五张图按时间顺序"
-                    "来自生成视频。只返回 JSON 对象，必须严格包含：frame_count、"
-                    "identity_consistency_score、outfit_consistency_score、motion_continuity_score"
-                    "（三项均为0到1）、anatomy_valid、extra_people_detected、"
-                    "severe_flicker_detected（布尔）、notes（中文短句数组）。"
-                    "身份、脸部、发型、身形、服装、鞋履和配饰均以首帧为准；检查五个时间点是否"
-                    "出现身份或服装漂移、额外人物、肢体异常、严重闪烁或不连续运动。"
-                ),
-            },
-            {"type": "text", "text": "已确认首帧："},
-            _chat_image_item(first_frame.content, first_frame.content_type),
-        ]
-        for index, frame in enumerate(sampled_frames, start=1):
-            content.extend(
-                [
-                    {"type": "text", "text": f"生成视频采样帧 {index}："},
-                    _chat_image_item(frame.content, frame.content_type),
-                ]
-            )
-        payload = self._chat_json(content)
-        payload["provider"] = "apilio_gemini"
-        payload["model"] = self.model
-        try:
-            return GeneratedVideoInspection.model_validate(payload)
-        except ValidationError as exc:
-            raise FirstFrameQualityInspectorFailed(
-                "generated-video inspection response was invalid"
             ) from exc
 
     def _chat_json(self, content: list[dict[str, object]]) -> dict[str, object]:
@@ -1952,31 +1854,6 @@ def evaluate_scene_contact_sheet_quality(
     return SceneContactSheetQualityResult(
         passed=not issues,
         attempt=attempt,
-        issue_codes=issues,
-        inspection=inspection,
-    )
-
-
-def evaluate_generated_video_quality(
-    inspection: GeneratedVideoInspection,
-) -> GeneratedVideoQualityResult:
-    issues: list[str] = []
-    if inspection.frame_count != 5:
-        issues.append("VIDEO_SAMPLE_COUNT_INVALID")
-    if inspection.identity_consistency_score < MIN_GENERATED_VIDEO_IDENTITY_SCORE:
-        issues.append("VIDEO_IDENTITY_DRIFT")
-    if inspection.outfit_consistency_score < MIN_GENERATED_VIDEO_OUTFIT_SCORE:
-        issues.append("VIDEO_OUTFIT_DRIFT")
-    if inspection.motion_continuity_score < MIN_GENERATED_VIDEO_MOTION_SCORE:
-        issues.append("VIDEO_MOTION_DISCONTINUITY")
-    if not inspection.anatomy_valid:
-        issues.append("VIDEO_ANATOMY_INVALID")
-    if inspection.extra_people_detected:
-        issues.append("VIDEO_EXTRA_PEOPLE_DETECTED")
-    if inspection.severe_flicker_detected:
-        issues.append("VIDEO_SEVERE_FLICKER")
-    return GeneratedVideoQualityResult(
-        passed=not issues,
         issue_codes=issues,
         inspection=inspection,
     )

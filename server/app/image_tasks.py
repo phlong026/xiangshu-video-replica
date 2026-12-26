@@ -51,6 +51,7 @@ from app.first_frames import (
     prepare_first_frame_generation,
     store_first_frame_generation,
 )
+from app.operation_costs import complete_operation_cost
 from app.permissions import require_not_auditor, require_project_access, write_audit
 from app.simple_character import (
     SIMPLE_CONTACT_SHEET_MODEL,
@@ -102,6 +103,8 @@ IMAGE_TASK_QUALITY_BACKOFF_BASE_SECONDS = 5.0
 IMAGE_TASK_QUALITY_BACKOFF_CAP_SECONDS = 30.0
 
 logger = logging.getLogger(__name__)
+
+type ImageTaskTable = Literal["first_frame_tasks", "character_sheet_tasks"]
 
 
 def _is_rate_limited_cause(cause: BaseException) -> bool:
@@ -361,6 +364,51 @@ def _load_first_frame_checkpoint_candidates(
     return loaded
 
 
+def _frame_parameters(payload: dict[str, Any]) -> dict[str, Any]:
+    # 升级前未启用的参数没有入指纹。受理、续跑与重试均按原规则重建。
+    params = {
+        "model": payload["model"],
+        "quantity": int(payload["quantity"]),
+        "prompt": payload.get("prompt"),
+        "character_version_id": payload.get("character_version_id"),
+        "character_reference_selection_id": payload.get("character_reference_selection_id"),
+    }
+    for key in ("replace_scene", "compensated"):
+        if payload.get(key) is True:
+            params[key] = True
+    for key in ("aspect_ratio", "shot_card_version_id", "pipeline_id"):
+        if payload.get(key) is not None:
+            params[key] = payload[key]
+    return params
+
+
+def _frame_request(params: dict[str, Any], plan: FirstFrameGenerationPlan) -> dict[str, Any]:
+    return {
+        **params,
+        "source_frame_selection_version_id": plan.source_frame_selection_version_id,
+        "source_frame_asset_id": plan.source_frame_asset_id,
+        "reference_asset_ids": plan.character_inputs.reference_asset_ids,
+        "project_appearance_fingerprint": plan.project_appearance.fingerprint,
+        "source_analysis_version_id": plan.project_appearance.source_analysis_version_id,
+    }
+
+
+def _active_image_task(
+    conn: BusinessConnection, table: ImageTaskTable, owner: str, request_hash: str
+) -> BusinessRow | None:
+    # 首帧按项目合并，未知回执另行核对。人物按创建者合并，未知任务继续占位。
+    if table == "first_frame_tasks":
+        scope = "project_id = %s AND status IN ('PENDING','RUNNING')"
+    else:
+        scope = "created_by_user_id = %s AND status IN ('PENDING','RUNNING','SUBMISSION_UNCERTAIN')"
+    row = conn.execute(
+        f"SELECT * FROM {table} WHERE {scope} AND request_hash = %s "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (owner, request_hash),
+    ).fetchone()
+    return cast(BusinessRow | None, row)
+
+
 def enqueue_first_frame_task(
     conn: BusinessConnection,
     *,
@@ -400,23 +448,20 @@ def enqueue_first_frame_task(
         raise _task_error(
             409, "FIRST_FRAME_COMPENSATED_REQUIRES_PIPELINE", "免费候选必须归属复刻任务。"
         )
-    request_parameters = {
-        "model": model,
-        "prompt": prompt,
-        "quantity": quantity,
-        "character_version_id": character_version_id,
-        "character_reference_selection_id": character_reference_selection_id,
-    }
-    if replace_scene:
-        request_parameters["replace_scene"] = True
-    if aspect_ratio is not None:
-        request_parameters["aspect_ratio"] = aspect_ratio
-    if shot_card_version_id is not None:
-        request_parameters["shot_card_version_id"] = shot_card_version_id
-    if pipeline_id is not None:
-        request_parameters["pipeline_id"] = pipeline_id
-    if compensated:
-        request_parameters["compensated"] = True
+    request_parameters = _frame_parameters(
+        {
+            "model": model,
+            "prompt": prompt,
+            "quantity": quantity,
+            "character_version_id": character_version_id,
+            "character_reference_selection_id": character_reference_selection_id,
+            "replace_scene": replace_scene,
+            "aspect_ratio": aspect_ratio,
+            "shot_card_version_id": shot_card_version_id,
+            "pipeline_id": pipeline_id,
+            "compensated": compensated,
+        }
+    )
     replay = conn.execute(
         "SELECT * FROM first_frame_tasks WHERE project_id = %s AND idempotency_key = %s",
         (project_id, idempotency_key),
@@ -460,26 +505,11 @@ def enqueue_first_frame_task(
         replace_scene=replace_scene,
         shot_card_version_id=shot_card_version_id,
     )
-    request_payload = {
-        **request_parameters,
-        "source_frame_selection_version_id": plan.source_frame_selection_version_id,
-        "source_frame_asset_id": plan.source_frame_asset_id,
-        "reference_asset_ids": plan.character_inputs.reference_asset_ids,
-        "project_appearance_fingerprint": plan.project_appearance.fingerprint,
-        "source_analysis_version_id": plan.project_appearance.source_analysis_version_id,
-    }
+    request_payload = _frame_request(request_parameters, plan)
     request_hash = canonical_request_hash(request_payload)
-    active = conn.execute(
-        """
-        SELECT * FROM first_frame_tasks
-        WHERE project_id = %s AND request_hash = %s
-          AND status IN ('PENDING','RUNNING')
-        ORDER BY created_at DESC, id DESC LIMIT 1
-        """,
-        (project_id, request_hash),
-    ).fetchone()
+    active = _active_image_task(conn, "first_frame_tasks", project_id, request_hash)
     if active is not None:
-        return cast(BusinessRow, active)
+        return active
     checkpoint_json: str | None = None
     previous = conn.execute(
         """
@@ -529,13 +559,13 @@ def enqueue_first_frame_task(
         checkpoint_payload.pop("provider_submission", None)
         checkpoint_json = json.dumps(checkpoint_payload, ensure_ascii=False, sort_keys=True)
     task_id = str(uuid4())
-    conn.execute(
+    row = conn.execute(
         """
         INSERT INTO first_frame_tasks (
             id, project_id, created_by_user_id, idempotency_key,
             request_hash, request_json, result_json, status
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'PENDING')
-        ON CONFLICT DO NOTHING
+        ON CONFLICT DO NOTHING RETURNING *
         """,
         (
             task_id,
@@ -546,18 +576,9 @@ def enqueue_first_frame_task(
             json.dumps(request_payload, ensure_ascii=False, sort_keys=True),
             checkpoint_json,
         ),
-    )
-    row = conn.execute("SELECT * FROM first_frame_tasks WHERE id = %s", (task_id,)).fetchone()
+    ).fetchone()
     if row is None:
-        row = conn.execute(
-            """
-            SELECT * FROM first_frame_tasks
-            WHERE project_id = %s AND request_hash = %s
-              AND status IN ('PENDING','RUNNING')
-            ORDER BY created_at DESC, id DESC LIMIT 1
-            """,
-            (project_id, request_hash),
-        ).fetchone()
+        row = _active_image_task(conn, "first_frame_tasks", project_id, request_hash)
     if row is None:
         raise _task_error(409, "FIRST_FRAME_TASK_ENQUEUE_CONFLICT", "任务状态已变化，请重试。")
     if not compensated:
@@ -584,7 +605,7 @@ def _bind_character_sheet_request(
     task_id: str,
 ) -> None:
     # 合并受理的其他窗口也必须留下持久 key；否则原任务完成后丢响应重试会新收费。
-    conn.execute(
+    inserted = conn.execute(
         """
         INSERT INTO character_sheet_task_requests
             (created_by_user_id, idempotency_key, request_hash, task_id)
@@ -593,6 +614,8 @@ def _bind_character_sheet_request(
         """,
         (owner_id, idempotency_key, request_hash, task_id),
     )
+    if inserted.rowcount == 1:
+        return
     bound = conn.execute(
         """
         SELECT request_hash, task_id FROM character_sheet_task_requests
@@ -688,34 +711,26 @@ def enqueue_character_sheet_task(
             )
         conn.commit()
         return cast(BusinessRow, replay)
-    active = conn.execute(
-        """
-        SELECT * FROM character_sheet_tasks
-        WHERE created_by_user_id = %s AND request_hash = %s
-          AND status IN ('PENDING','RUNNING','SUBMISSION_UNCERTAIN')
-        ORDER BY created_at DESC, id DESC LIMIT 1
-        """,
-        (actor.id, request_hash),
-    ).fetchone()
-    if active is not None:
+    row = _active_image_task(conn, "character_sheet_tasks", actor.id, request_hash)
+    if row is not None:
         _bind_character_sheet_request(
             conn,
             owner_id=actor.id,
             idempotency_key=idempotency_key,
             request_hash=request_hash,
-            task_id=str(active["id"]),
+            task_id=str(row["id"]),
         )
         conn.commit()
-        return cast(BusinessRow, active)
+        return row
     task_id = str(uuid4())
-    conn.execute(
+    row = conn.execute(
         """
         INSERT INTO character_sheet_tasks (
             id, project_id, identity_id, created_by_user_id, operation,
             source_storage_uri, source_content_type, source_sha256,
             source_size_bytes, idempotency_key, request_hash, request_json, status
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PENDING')
-        ON CONFLICT DO NOTHING
+        ON CONFLICT DO NOTHING RETURNING *
         """,
         (
             task_id,
@@ -731,18 +746,9 @@ def enqueue_character_sheet_task(
             request_hash,
             json.dumps(request_payload, ensure_ascii=False, sort_keys=True),
         ),
-    )
-    row = conn.execute("SELECT * FROM character_sheet_tasks WHERE id = %s", (task_id,)).fetchone()
+    ).fetchone()
     if row is None:
-        row = conn.execute(
-            """
-            SELECT * FROM character_sheet_tasks
-            WHERE created_by_user_id = %s AND request_hash = %s
-              AND status IN ('PENDING','RUNNING','SUBMISSION_UNCERTAIN')
-            ORDER BY created_at DESC, id DESC LIMIT 1
-            """,
-            (actor.id, request_hash),
-        ).fetchone()
+        row = _active_image_task(conn, "character_sheet_tasks", actor.id, request_hash)
     if row is None:
         raise _task_error(409, "CHARACTER_SHEET_TASK_ENQUEUE_CONFLICT", "任务状态已变化，请重试。")
     _bind_character_sheet_request(
@@ -778,7 +784,7 @@ def enqueue_character_sheet_task(
         units=1,
     )
     conn.commit()
-    return cast(BusinessRow, row)
+    return row
 
 
 def acquire_first_frame_task(conn: BusinessConnection, *, worker_id: str) -> ImageTaskLease | None:
@@ -794,7 +800,7 @@ def acquire_character_sheet_task(
 def _acquire_image_task(
     conn: BusinessConnection,
     *,
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     worker_id: str,
 ) -> ImageTaskLease | None:
     # 只回收本次锁定的过期租约，避免另一 worker 刚续租或重领的任务再被改写。
@@ -901,7 +907,7 @@ def _acquire_image_task(
 def renew_image_task_lease(
     conn: BusinessConnection,
     *,
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     lease: ImageTaskLease,
     lease_minutes: int = IMAGE_TASK_LEASE_MINUTES,
 ) -> None:
@@ -987,7 +993,7 @@ def cancel_first_frame_task_on_drain(conn: BusinessConnection, *, lease: ImageTa
 def record_image_task_provider(
     conn: BusinessConnection,
     *,
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     lease: ImageTaskLease,
     provider: str,
     model: str,
@@ -1101,28 +1107,7 @@ def prepare_first_frame_task(
                 "源画面或人物参考已变化，请重新提交首帧生成。",
             ) from exc
         raise
-    current_payload = {
-        "model": payload["model"],
-        "prompt": payload.get("prompt"),
-        "quantity": int(payload["quantity"]),
-        "character_version_id": payload.get("character_version_id"),
-        "character_reference_selection_id": payload.get("character_reference_selection_id"),
-        "source_frame_selection_version_id": plan.source_frame_selection_version_id,
-        "source_frame_asset_id": plan.source_frame_asset_id,
-        "reference_asset_ids": plan.character_inputs.reference_asset_ids,
-        "project_appearance_fingerprint": plan.project_appearance.fingerprint,
-        "source_analysis_version_id": plan.project_appearance.source_analysis_version_id,
-    }
-    if payload.get("replace_scene") is True:
-        current_payload["replace_scene"] = True
-    if payload.get("aspect_ratio") is not None:
-        current_payload["aspect_ratio"] = payload["aspect_ratio"]
-    if payload.get("shot_card_version_id") is not None:
-        current_payload["shot_card_version_id"] = payload["shot_card_version_id"]
-    if payload.get("pipeline_id") is not None:
-        current_payload["pipeline_id"] = payload["pipeline_id"]
-    if payload.get("compensated") is True:
-        current_payload["compensated"] = True
+    current_payload = _frame_request(_frame_parameters(payload), plan)
     if canonical_request_hash(current_payload) != str(row["request_hash"]):
         raise _task_error(
             409,
@@ -1356,6 +1341,66 @@ def run_first_frame_task_outside_transaction(
     return work, stored
 
 
+def _settle_image_task(
+    conn: BusinessConnection,
+    table: ImageTaskTable,
+    lease: ImageTaskLease,
+    *,
+    succeeded: bool,
+    units: int,
+) -> None:
+    from app.usage_billing import finish_source
+
+    finish_source(
+        conn,
+        lease.id,
+        service="first_frame" if table == "first_frame_tasks" else "character",
+        source_kind="character_sheet_task" if table == "character_sheet_tasks" else None,
+        user_id=lease.created_by_user_id,
+        units=units,
+        succeeded=succeeded,
+    )
+
+
+def _publish_image_result(
+    conn: BusinessConnection,
+    table: ImageTaskTable,
+    lease: ImageTaskLease,
+    *,
+    version_id: str,
+    payload: dict[str, Any],
+    units: int,
+    identity_id: str | None = None,
+) -> None:
+    # 与素材版本在同一事务发布。任一行失租，连同版本与结算一起回滚。
+    sheet = table == "character_sheet_tasks"
+    identity = "result_identity_id = %s," if sheet else ""
+    now = _now_text()
+    updated = conn.execute(
+        f"""
+        UPDATE {table}
+        SET status = 'SUCCEEDED', {identity} result_version_id = %s, result_json = %s,
+            error_code = NULL, error_message_redacted = NULL, retryable = 0,
+            locked_by = NULL, locked_until = NULL, completed_at = %s, updated_at = %s
+        WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
+        """,
+        (
+            *((identity_id,) if sheet else ()),
+            version_id,
+            json.dumps(payload, ensure_ascii=not sheet, sort_keys=True),
+            now,
+            now,
+            lease.id,
+            lease.worker_id,
+            lease.attempt,
+        ),
+    )
+    if updated.rowcount != 1:
+        name = "character-sheet" if sheet else "first-frame"
+        raise RuntimeError(f"{name} task lease was lost")
+    _settle_image_task(conn, table, lease, units=units, succeeded=True)
+
+
 def complete_first_frame_task(
     conn: BusinessConnection,
     *,
@@ -1366,44 +1411,19 @@ def complete_first_frame_task(
     _require_owned_task(conn, "first_frame_tasks", prepared.lease)
 
     def mark_task_succeeded(version: BusinessRow) -> None:
-        now = _now_text()
         current = _require_owned_task(conn, "first_frame_tasks", prepared.lease)
         result: dict[str, object] = {"version_id": str(version["id"])}
         receipt = _parse_first_frame_submission(current["result_json"])
         if receipt is not None:
             result["provider_submission"] = receipt
             result["execution"] = {"provider": prepared.provider.provider_name, "model": work.model}
-        updated = conn.execute(
-            """
-            UPDATE first_frame_tasks
-            SET status = 'SUCCEEDED', result_version_id = %s,
-                result_json = %s, error_code = NULL,
-                error_message_redacted = NULL, retryable = 0,
-                locked_by = NULL, locked_until = NULL,
-                completed_at = %s, updated_at = %s
-            WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
-            """,
-            (
-                str(version["id"]),
-                json.dumps(result, sort_keys=True),
-                now,
-                now,
-                prepared.lease.id,
-                prepared.lease.worker_id,
-                prepared.lease.attempt,
-            ),
-        )
-        if updated.rowcount != 1:
-            raise RuntimeError("first-frame task lease was lost")
-        from app.usage_billing import finish_source
-
-        finish_source(
+        _publish_image_result(
             conn,
-            prepared.lease.id,
-            service="first_frame",
-            user_id=prepared.lease.created_by_user_id,
+            "first_frame_tasks",
+            prepared.lease,
+            version_id=str(version["id"]),
+            payload=result,
             units=len(stored.candidates),
-            succeeded=True,
         )
 
     complete_first_frame_generation(
@@ -1658,40 +1678,14 @@ def complete_character_sheet_task(
         result_payload = asdict(result)
         result_payload["provider"] = prepared.provider.provider_name
         result_payload["model"] = prepared.model
-        now = _now_text()
-        updated = conn.execute(
-            """
-            UPDATE character_sheet_tasks
-            SET status = 'SUCCEEDED', result_identity_id = %s,
-                result_version_id = %s, result_json = %s,
-                error_code = NULL, error_message_redacted = NULL,
-                retryable = 0, locked_by = NULL, locked_until = NULL,
-                completed_at = %s, updated_at = %s
-            WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
-            """,
-            (
-                result.identity_id,
-                result.character_version_id,
-                json.dumps(result_payload, ensure_ascii=False, sort_keys=True),
-                now,
-                now,
-                prepared.lease.id,
-                prepared.lease.worker_id,
-                prepared.lease.attempt,
-            ),
-        )
-        if updated.rowcount != 1:
-            raise RuntimeError("character-sheet task lease was lost")
-        from app.usage_billing import finish_source
-
-        finish_source(
+        _publish_image_result(
             conn,
-            prepared.lease.id,
-            service="character",
-            source_kind="character_sheet_task",
-            user_id=prepared.lease.created_by_user_id,
+            "character_sheet_tasks",
+            prepared.lease,
+            version_id=result.character_version_id,
+            identity_id=result.identity_id,
+            payload=result_payload,
             units=1,
-            succeeded=True,
         )
 
     if prepared.operation == "CREATE":
@@ -1791,10 +1785,11 @@ def image_provider_failure_is_definitive(cause: Exception) -> bool:
 def fail_image_task(
     conn: BusinessConnection,
     *,
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     lease: ImageTaskLease,
     cause: Exception,
     submission_started: bool,
+    receipt_cost_id: str = "",
 ) -> None:
     code = "IMAGE_TASK_FAILED"
     message = "图像生成失败，请稍后重试。"
@@ -1846,155 +1841,78 @@ def fail_image_task(
         code = "IMAGE_TASK_PROVIDER_FAILED"
         message = "图像服务返回了不可用的结果，请重新生成。"
         retryable = True
-    current = conn.execute(
-        f"SELECT result_json FROM {table} WHERE id = %s AND status = 'RUNNING' AND "
-        "locked_by = %s AND attempt = %s",
-        (lease.id, lease.worker_id, lease.attempt),
-    ).fetchone()
-    resumable_checkpoint = (
-        table == "first_frame_tasks"
-        and current is not None
-        and _has_recoverable_first_frame_checkpoint(current["result_json"])
-    )
-    is_quality_checkpoint_failure = (
-        table == "first_frame_tasks"
-        and current is not None
-        and _parse_first_frame_checkpoint(current["result_json"]) is not None
-        and isinstance(cause, FirstFrameQualityInspectorFailed)
-    )
-    max_checkpoint_attempts = (
-        IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS if is_quality_checkpoint_failure else 2
-    )
-    if resumable_checkpoint and not known_failure and lease.attempt < max_checkpoint_attempts:
-        resume_code = "FIRST_FRAME_CHECKPOINT_RESUME" if is_quality_checkpoint_failure else code
-        resume_message = (
+    # 只有首帧能凭回执或候选续跑，人物五视图直接由条件更新裁决租约。
+    current = None
+    if table == "first_frame_tasks":
+        current = conn.execute(
+            "SELECT result_json FROM first_frame_tasks WHERE id=%s AND status='RUNNING' "
+            "AND locked_by=%s AND attempt=%s",
+            (lease.id, lease.worker_id, lease.attempt),
+        ).fetchone()
+    raw = current["result_json"] if current is not None else None
+    checkpoint = raw is not None and _parse_first_frame_checkpoint(raw) is not None
+    resumable = raw is not None and _has_recoverable_first_frame_checkpoint(raw)
+    quality = checkpoint and isinstance(cause, FirstFrameQualityInspectorFailed)
+    limit = IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS if quality else 2
+    busy = _is_rate_limited_cause(cause)
+    resume = resumable and not known_failure and lease.attempt < limit
+    clear_receipt = False
+    replacement = None
+    status = "PENDING"
+    if resume:
+        if quality:
+            code = "FIRST_FRAME_CHECKPOINT_RESUME"
+        message = (
             "生成图片已保存，质检服务暂不可用，将自动重试质检。"
-            if is_quality_checkpoint_failure
+            if quality
             else "生成图片已保存，将自动继续后续处理。"
         )
-        conn.execute(
-            """
-            UPDATE first_frame_tasks
-            SET status = 'PENDING', error_code = %s, error_message_redacted = %s,
-                retryable = 1, locked_by = NULL, locked_until = NULL,
-                completed_at = NULL, updated_at = %s
-            WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
-            """,
-            (
-                resume_code,
-                resume_message,
-                _now_text(),
-                lease.id,
-                lease.worker_id,
-                lease.attempt,
-            ),
-        )
-        conn.commit()
-        logger.warning(
-            "requeued first-frame task from archived checkpoint",
-            extra={"task_id": lease.id, "attempt": lease.attempt, "error_code": resume_code},
-        )
-        return
-    if (
-        _is_rate_limited_cause(cause)
-        and submission_started
-        and lease.attempt < IMAGE_TASK_RATE_LIMIT_MAX_ATTEMPTS
-    ):
-        # 429 放回队列错峰重试：上游未受理本次请求，重试不会重复计费；
-        # attempt 上限耗尽后走忙碌失败，交用户自助重新生成。
-        updated = conn.execute(
-            f"""
-            UPDATE {table}
-            SET status = 'PENDING', error_code = 'IMAGE_TASK_PROVIDER_BUSY',
-                error_message_redacted = '生成服务繁忙，正在自动错峰重试。',
-                retryable = 1, locked_by = NULL, locked_until = NULL,
-                completed_at = NULL, updated_at = %s
-            WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
-            """,
-            (_now_text(), lease.id, lease.worker_id, lease.attempt),
-        )
-        if updated.rowcount != 1:
-            # 租约在长调用期间被到期回收，状态已易手：不得再重排队。
-            conn.rollback()
-            raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
-        conn.commit()
-        logger.warning(
-            "requeued rate-limited image task for staggered retry",
-            extra={"task_id": lease.id, "attempt": lease.attempt},
-        )
-        return
-    has_archived_candidates = current is not None and (
-        _parse_first_frame_checkpoint(current["result_json"]) is not None
-    )
-    if (
+    elif busy and submission_started and lease.attempt < IMAGE_TASK_RATE_LIMIT_MAX_ATTEMPTS:
+        code = "IMAGE_TASK_PROVIDER_BUSY"
+        message = "生成服务繁忙，正在自动错峰重试。"
+    elif (
         _is_unusable_result_cause(cause)
         and submission_started
-        and table == "first_frame_tasks"
         and current is not None
-        and not has_archived_candidates
+        and not checkpoint
         and lease.attempt < IMAGE_TASK_UNUSABLE_RESULT_MAX_ATTEMPTS
         and conn.execute(
             "SELECT 1 FROM replica_pipeline_tasks WHERE first_frame_task_id = %s", (lease.id,)
         ).fetchone()
         is None
     ):
-        # 出图「结果不可用」：手动任务自动重新提交一次。旧回执对应的上下游任务
-        # 已经结束，续查只会拿到同一份结果，所以清掉回执、只留来源绑定。预占原样
-        # 保留到重试出结果再结算，失败那一次的上游成本由平台承担。一键复刻的单张
-        # 任务不走这里——管线会在付费预算内换下一张，两边都重试会让最坏情况下
-        # 的上游调用翻倍。已经有归档候选图的任务也不走这里，免得把已生成的图
-        # 连同检查点一起丢掉。
+        # 仅手动首帧可重发一次，保留来源绑定与预占。复刻由父任务控制预算。
+        clear_receipt = True
         try:
-            payload = json.loads(str(current["result_json"]))
+            payload = json.loads(str(raw))
         except json.JSONDecodeError:
             payload = None
         execution = payload.get("execution") if isinstance(payload, dict) else None
-        updated = conn.execute(
-            """
-            UPDATE first_frame_tasks
-            SET status = 'PENDING', error_code = %s,
-                error_message_redacted = '图像服务返回了不可用的结果，正在自动重试。',
-                retryable = 1, locked_by = NULL, locked_until = NULL,
-                completed_at = NULL, result_json = %s, updated_at = %s
-            WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
-            """,
-            (
-                IMAGE_TASK_RESULT_UNUSABLE,
-                json.dumps({"execution": execution}) if isinstance(execution, dict) else None,
-                _now_text(),
-                lease.id,
-                lease.worker_id,
-                lease.attempt,
-            ),
-        )
-        if updated.rowcount != 1:
-            conn.rollback()
-            raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
-        conn.commit()
-        logger.warning(
-            "requeued first-frame task after an unusable provider result",
-            extra={"task_id": lease.id, "attempt": lease.attempt},
-        )
-        return
-    if _is_rate_limited_cause(cause) and not resumable_checkpoint:
-        # 重排队耗尽后的 429 终态：落忙碌失败而不是"待核对"（上游从未受理，
-        # 没有可核对的东西）。有可恢复检查点/回执时保持"未知"，给回执续查
-        # 一个拯救已付费产出的机会。
-        known_failure = True
+        if isinstance(execution, dict):
+            replacement = json.dumps({"execution": execution})
+        code = IMAGE_TASK_RESULT_UNUSABLE
+        message = "图像服务返回了不可用的结果，正在自动重试。"
+    elif busy and not resumable:
+        status = "FAILED"
         code = "IMAGE_TASK_PROVIDER_BUSY"
         message = "生成服务繁忙，本次未扣除积分，请稍后重新生成。"
         retryable = True
-    status = "FAILED" if known_failure or not submission_started else "SUBMISSION_UNCERTAIN"
-    if status == "SUBMISSION_UNCERTAIN":
+    elif known_failure or not submission_started:
+        status = "FAILED"
+    else:
+        status = "SUBMISSION_UNCERTAIN"
         code = "IMAGE_TASK_SUBMISSION_UNCERTAIN"
         message = "任务执行结果需要核对，已停止自动重试，请联系管理员。"
         retryable = False
+
+    pending = status == "PENDING"
     now = _now_text()
     updated = conn.execute(
         f"""
         UPDATE {table}
         SET status = %s, error_code = %s, error_message_redacted = %s,
             retryable = %s, locked_by = NULL, locked_until = NULL,
+            result_json = CASE WHEN %s THEN %s ELSE result_json END,
             completed_at = %s, updated_at = %s
         WHERE id = %s AND status = 'RUNNING' AND locked_by = %s AND attempt = %s
         """,
@@ -2002,8 +1920,10 @@ def fail_image_task(
             status,
             code,
             message,
-            1 if retryable else 0,
-            now,
+            int(pending or retryable),
+            clear_receipt,
+            replacement,
+            None if pending else now,
             now,
             lease.id,
             lease.worker_id,
@@ -2012,12 +1932,19 @@ def fail_image_task(
     )
     if updated.rowcount != 1:
         conn.rollback()
+        if pending and not resume:
+            raise _task_error(409, "IMAGE_TASK_STATE_CHANGED", "任务状态已变化，请刷新后重试。")
         return
-    from app.usage_billing import finish_source
-
-    # 自动复刻结果未知时，保留原预占，直到回执核对成功或明确失败。
-    # 提前释放会让恢复后的同一批候选尝试二次结算已关闭的账单。
-    keep_reservation = (
+    # 重领者与原轮询共享回执。只有赢得状态更新且不再续查时才能关闭这笔成本。
+    if receipt_cost_id and not resume:
+        complete_operation_cost(conn, record_id=receipt_cost_id, usage_amount=None)
+    if pending:
+        logger.warning(
+            "requeued image task",
+            extra={"task_id": lease.id, "attempt": lease.attempt, "error_code": code},
+        )
+    # 结果未知的总价复刻必须保留原预占，等待供应商核对。
+    elif not (
         status == "SUBMISSION_UNCERTAIN"
         and table == "first_frame_tasks"
         and conn.execute(
@@ -2026,24 +1953,15 @@ def fail_image_task(
             (lease.id,),
         ).fetchone()
         is not None
-    )
-    if not keep_reservation:
-        finish_source(
-            conn,
-            lease.id,
-            service="first_frame" if table == "first_frame_tasks" else "character",
-            source_kind="character_sheet_task" if table == "character_sheet_tasks" else None,
-            user_id=lease.created_by_user_id,
-            units=0,
-            succeeded=False,
-        )
+    ):
+        _settle_image_task(conn, table, lease, units=0, succeeded=False)
     conn.commit()
 
 
 def load_image_task(
     conn: BusinessConnection,
     *,
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     task_id: str,
 ) -> BusinessRow:
     row = conn.execute(f"SELECT * FROM {table} WHERE id = %s", (task_id,)).fetchone()
@@ -2055,7 +1973,7 @@ def load_image_task(
 def latest_image_task(
     conn: BusinessConnection,
     *,
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     owner_column: Literal["project_id", "created_by_user_id"],
     owner_id: str,
 ) -> BusinessRow | None:
@@ -2124,7 +2042,7 @@ def require_character_sheet_task_access(*, actor: CurrentUser, row: BusinessRow)
 
 def _require_owned_task(
     conn: BusinessConnection,
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     lease: ImageTaskLease,
 ) -> BusinessRow:
     row = load_image_task(conn, table=table, task_id=lease.id)
@@ -2150,7 +2068,7 @@ def _task_error(status_code: int, code: str, message: str) -> HTTPException:
 
 
 def log_image_task_failure(
-    table: Literal["first_frame_tasks", "character_sheet_tasks"],
+    table: ImageTaskTable,
     lease: ImageTaskLease,
     cause: Exception,
 ) -> None:

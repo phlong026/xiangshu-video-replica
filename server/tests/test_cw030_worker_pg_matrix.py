@@ -374,7 +374,7 @@ def test_independent_late_uncertainty_cannot_disturb_replacement(pg_state: str) 
         conn = BusinessConnection.postgres(raw)
         mark_task_submission_uncertain(
             conn,
-            task_id="ind-1",
+            lease=lease,
             message="POST timed out",
             provider_task_id="prov-ind-1",
         )
@@ -391,7 +391,7 @@ def test_independent_late_uncertainty_cannot_disturb_replacement(pg_state: str) 
         conn = BusinessConnection.postgres(raw)
         mark_task_submission_uncertain(
             conn,
-            task_id="ind-1",
+            lease=lease,
             message="duplicate late signal",
             provider_task_id="prov-ind-1",
         )
@@ -2292,29 +2292,42 @@ def test_first_frame_generation_gate_keeps_b5_freshness_for_latest_selection(
                 "candidates": [{"asset_id": "ff-now", "quality": None}],
             },
         )
-        insert_version(
-            conn,
-            project_id="proj-1",
-            asset_id="ff-now",
-            kind="first_frame_selection",
-            created_by_user_id="u1",
-            payload={
-                "first_frame_candidates_version_id": str(candidates["id"]),
-                "first_frame_asset_id": "ff-now",
-                "review_mode": "HUMAN_CONFIRMATION",
-                "reviewed_by_user_id": "u1",
-            },
-        )
+
+        def select_frame():
+            return insert_version(
+                conn,
+                project_id="proj-1",
+                asset_id="ff-now",
+                kind="first_frame_selection",
+                created_by_user_id="u1",
+                payload={
+                    "first_frame_candidates_version_id": str(candidates["id"]),
+                    "first_frame_asset_id": "ff-now",
+                    "review_mode": "HUMAN_CONFIRMATION",
+                    "reviewed_by_user_id": "u1",
+                },
+            )
+
+        selection = select_frame()
 
         def _stale(*args: Any, **kwargs: Any) -> None:
             raise first_frames.stale_first_frame_inputs()
 
         monkeypatch.setattr(first_frames, "current_first_frame_candidates", _stale)
-        from app.generation import require_confirmed_first_frame
+        from app.generation import confirmed_first_frame_sources, require_confirmed_first_frame
 
         with pytest.raises(HTTPException) as exc:
             require_confirmed_first_frame(conn, project_id="proj-1", first_frame_asset_id="ff-now")
         assert exc.value.detail["code"] == "FIRST_FRAME_CONFIRMATION_REQUIRED"
+
+        # 校验完成后出现新确认，不能把没校验过的版本当作本次来源。
+        monkeypatch.setattr(
+            first_frames, "current_first_frame_candidates", lambda *a, **kw: select_frame()
+        )
+        sources = confirmed_first_frame_sources(
+            conn, project_id="proj-1", first_frame_asset_id="ff-now"
+        )
+        assert sources["first_frame_selection_version_id"] == str(selection["id"])
 
 
 def test_first_frame_confirm_default_path_still_accepts_latest_set_only(
@@ -3535,7 +3548,7 @@ def test_ip_extended_profile_roundtrip_and_legacy_update_preserves_fields(pg_sta
 # ---------------------------------------------------------------------------
 
 
-def _claim_first_frame_with_receipt(dsn: str, task_id: str):
+def _claim_first_frame_with_receipt(dsn: str, task_id: str, cost_id: str = "cost-rec-unusable"):
     """领取手动首帧任务并写入上游回执：出图「结果不可用」时任务的真实形态。"""
     _exec(dsn, "UPDATE first_frame_tasks SET request_hash=%s WHERE id=%s", (_SHA_A, task_id))
     with pg_transaction() as raw:
@@ -3554,7 +3567,7 @@ def _claim_first_frame_with_receipt(dsn: str, task_id: str):
                 "model": "gpt-image-2",
                 "output_count": 1,
             },
-            cost_record_id="cost-rec-unusable",
+            cost_record_id=cost_id,
         )
     assert lease is not None
     return lease
@@ -5346,3 +5359,142 @@ def test_resume_scan_limit_skips_locked_rows_and_accounts_time_once(pg_state: st
     assert len(totals) == 3
     assert all(row["suspended_at"] is None for row in totals)
     assert all(620 <= row["suspended_seconds_total"] < 625 for row in totals)
+
+
+@pytest.mark.parametrize("table", ["first_frame_tasks", "character_sheet_tasks"])
+def test_image_transition_preserves_receipt_and_fences_stale_busy_retry(pg_state: str, table: str):
+    _seed_base(pg_state)
+    payload = json.dumps({"execution": {"model": "existing"}, "provider_submission": "unknown"})
+    _seed_image_task(pg_state, table=table, task_id="receipt", result_json=payload)
+    acquire = (
+        acquire_first_frame_task if table == "first_frame_tasks" else acquire_character_sheet_task
+    )
+    with pg_transaction() as raw:
+        lease = acquire(BusinessConnection.postgres(raw), worker_id="original")
+    assert lease is not None
+    cause = character_error(429, "BUSY", "busy", failure_kind="rate_limited")
+
+    def fail() -> None:
+        with pg_transaction() as raw:
+            fail_image_task(
+                BusinessConnection.postgres(raw),
+                table=table,
+                lease=lease,
+                cause=cause,
+                submission_started=True,
+            )
+
+    fail()
+    with pytest.raises(HTTPException) as conflict:
+        fail()
+    assert conflict.value.status_code == 409
+    assert conflict.value.detail["code"] == "IMAGE_TASK_STATE_CHANGED"
+    assert _rows(
+        pg_state,
+        f"SELECT status,result_json,attempt,locked_by,completed_at FROM {table} WHERE id='receipt'",
+    ) == [
+        {
+            "status": "PENDING",
+            "result_json": payload,
+            "attempt": 1,
+            "locked_by": None,
+            "completed_at": None,
+        }
+    ]
+
+
+def test_image_receipt_can_link_after_reservation_and_replay_once(pg_state: str):
+    from app.operation_costs import begin_operation_cost, complete_operation_cost
+
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="late-ff")
+    with pg_transaction() as raw:
+        record = begin_operation_cost(
+            BusinessConnection.postgres(raw),
+            source_type="first_frame_task",
+            source_id="late-ff:1",
+            subject="first_frame_image",
+            user_id="u1",
+            unit_price_fen=12,
+        )
+    reserved = _reserve_first_frame_credits(pg_state, "late-ff")
+    assert reserved > 0
+    for _ in range(2):
+        with pg_transaction() as raw:
+            complete_operation_cost(
+                BusinessConnection.postgres(raw), record_id=record, usage_amount=2
+            )
+    with pytest.raises(RuntimeError, match="different result"):
+        with pg_transaction() as raw:
+            complete_operation_cost(
+                BusinessConnection.postgres(raw), record_id=record, usage_amount=3
+            )
+    assert (
+        _one(pg_state, "SELECT count(*) FROM billing_attempts WHERE attempt_key='late-ff:1'") == 1
+    )
+    assert (
+        _one(
+            pg_state,
+            "SELECT count(*) FROM operation_cost_records c JOIN billing_attempts a "
+            "ON a.id=c.billing_attempt_id WHERE c.source_id='late-ff:1' "
+            "AND c.cost_fen=24 AND a.usage=2 AND a.cost_fen=24",
+        )
+        == 1
+    )
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'") == reserved
+
+
+@pytest.mark.parametrize("reclaimed", [False, True])
+def test_late_frame_poll_closes_shared_cost_only_for_current_lease(
+    pg_state: str, reclaimed: bool
+) -> None:
+    from app.generation_worker import _ImageAttempt
+    from app.operation_costs import begin_operation_cost
+
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="late")
+    with pg_transaction() as raw:
+        record = begin_operation_cost(
+            BusinessConnection.postgres(raw),
+            source_type="first_frame_task",
+            source_id="late:1:1",
+            subject="first_frame_image",
+            user_id="u1",
+            unit_price_fen=12,
+        )
+    _claim_first_frame_with_receipt(pg_state, "late", record)
+
+    def reclaim(worker_id: str) -> _ImageAttempt:
+        _exec(
+            pg_state,
+            "UPDATE first_frame_tasks SET locked_until=now()-interval '1 minute' WHERE id='late'",
+        )
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            lease = acquire_first_frame_task(conn, worker_id=worker_id)
+            assert lease is not None
+            attempt = _ImageAttempt("first_frame_tasks", lease)
+            attempt.resume(conn, {"cost_record_id": record})
+            return attempt
+
+    old = reclaim("w2")
+    if not reclaimed:
+        old.fail(TimeoutError("current poll"))
+        assert (
+            _one(pg_state, "SELECT status FROM operation_cost_records WHERE id=%s", (record,))
+            == "UNKNOWN"
+        )
+        assert _task_status(pg_state, "first_frame_tasks", "late") == "SUBMISSION_UNCERTAIN"
+        return
+    fresh = reclaim("w3")
+    assert old.lease.attempt == 2 and fresh.lease.attempt == 3
+    old.fail(TimeoutError("late poll"))
+    assert (
+        _one(pg_state, "SELECT status FROM operation_cost_records WHERE id=%s", (record,))
+        == "PENDING"
+    )
+    assert _one(pg_state, "SELECT locked_by FROM first_frame_tasks WHERE id='late'") == "w3"
+    fresh.record_output(1)
+    assert (
+        _one(pg_state, "SELECT cost_fen FROM operation_cost_records WHERE id=%s", (record,)) == 12
+    )

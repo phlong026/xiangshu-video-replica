@@ -328,7 +328,7 @@ def test_submit_denied_is_settled_in_a_new_transaction(
 ):
     run, calls, pending, active = worker_cycle
     task = (
-        {"id": "sub", "attempt": 2, "status": "SUBMITTING"}
+        {"id": "sub", "attempt": 2, "status": "SUBMITTING", "created_by_user_id": "u1"}
         if domain == "generation"
         else SimpleNamespace(id="sub", attempt=2)
     )

@@ -7,7 +7,8 @@ import signal
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import FrameType
 from typing import Any, Protocol
@@ -48,8 +49,6 @@ from app.first_frame_routes import (
 )
 from app.first_frames import (
     FirstFrameQualityInspector,
-    FirstFrameQualityInspectorFailed,
-    ImageInput,
     ImageProvider,
     bounded_source_frame_quality_inspector,
 )
@@ -71,7 +70,6 @@ from app.generation import (
     h3_provider_for_task,
     hold_generation_task_submission,
     is_submission_rejection,
-    mark_generation_task_archiving,
     mark_generation_task_running,
     mark_task_first_frame_url_sign_failed,
     mark_task_provider_failed,
@@ -85,8 +83,10 @@ from app.generation import (
 )
 from app.hifly import HiflyClient, HiflySettingsUnavailable, hifly_client_from_settings
 from app.image_tasks import (
+    IMAGE_TASK_LEASE_MINUTES,
     IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS,
     ImageTaskLease,
+    ImageTaskTable,
     acquire_character_sheet_task,
     acquire_first_frame_task,
     cancel_first_frame_task_on_drain,
@@ -94,7 +94,6 @@ from app.image_tasks import (
     complete_first_frame_task,
     fail_image_task,
     hold_first_frame_task_submission,
-    image_provider_failure_is_definitive,
     inspect_character_sheet_task,
     log_image_task_failure,
     perform_character_sheet_task,
@@ -477,14 +476,11 @@ def _run_pg_viral_refresh(lease: ViralRefreshLease, storage: StorageAdapter) -> 
 def _deliver_pg_generation_result(
     *, lease: dict[str, Any], result_url: str, output_seconds: float | None = None
 ) -> None:
-    # 成片自动核对已停掉（2026-12-19）：拿到结果后在同一个事务里归档并交付，中间没有
-    # 外呼，也就没有「成片已落库、复核未完成」这个需要崩溃恢复的中间状态。
     with _worker_transaction() as conn:
-        if lease["status"] != "ARCHIVING":
-            mark_generation_task_archiving(conn, lease=lease, result_url=result_url)
         finalize_generation_direct_result(
             conn,
             lease=lease,
+            result_url=result_url,
             output_seconds=output_seconds
             if output_seconds is not None
             else lease.get("actual_output_seconds"),
@@ -522,11 +518,8 @@ def _submission_allowed(
 def _run_pg_generation_step(
     *,
     lease: dict[str, Any],
-    storage: StorageAdapter,
     first_frame_storage: StorageAdapter,
     provider_override: H3Provider | None = None,
-    visual_quality_inspector: FirstFrameQualityInspector | None = None,
-    video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
 ) -> None:
     """Run exactly one recoverable generation state transition.
 
@@ -539,17 +532,15 @@ def _run_pg_generation_step(
     task_id = str(lease["id"])
     status = str(lease["status"])
 
-    # Legacy archive-retry rows are claimed as SUBMITTING by the shared queue
-    # acquisition SQL.  They already have a paid result URL, so move directly
-    # to ARCHIVING and never issue another create call.
-    if (
+    # 历史归档、已付费重试都只需交付，不能重新提交。
+    if status == "ARCHIVING" or (
         status == "SUBMITTING"
         and lease.get("archive_status") == "ARCHIVE_FAILED"
         and lease.get("provider_result_url")
     ):
         _deliver_pg_generation_result(lease=lease, result_url=str(lease["provider_result_url"]))
         return
-    elif status == "SUBMITTING":
+    if status == "SUBMITTING":
         from app.replica_pipeline import INTENT_DOMAIN_GENERATION
 
         if not _submission_allowed(
@@ -592,107 +583,77 @@ def _run_pg_generation_step(
                 )
             return
 
-        with _worker_transaction() as cost_conn:
-            cost_task = cost_conn.execute(
-                "SELECT t.cost_rate_subject_snapshot, b.created_by_user_id "
-                "FROM generation_tasks t JOIN generation_batches b ON b.id=t.batch_id "
-                "WHERE t.id=%s",
-                (task_id,),
-            ).fetchone()
-            if cost_task and cost_task[0]:
+        if subject := lease.get("cost_rate_subject_snapshot"):
+            with _worker_transaction() as conn:
                 begin_operation_cost(
-                    cost_conn,
+                    conn,
                     source_type="generation_task",
                     source_id=f"{task_id}:{lease['attempt']}",
-                    subject=str(cost_task[0]),
-                    user_id=str(cost_task[1]),
+                    subject=str(subject),
+                    user_id=str(lease["created_by_user_id"]),
                     generation_task_id=task_id,
                 )
-        if isinstance(work.provider, MetasoH3Provider):
-            created_task_ids: list[str] = []
 
-            def persist_created_task(provider_task_id: str) -> None:
-                created_task_ids.append(provider_task_id)
-                with _worker_transaction() as conn:
-                    mark_generation_task_running(
-                        conn,
-                        lease=lease,
-                        provider_task_id=provider_task_id,
-                        provider_request=work.provider_request,
-                    )
+        created_id: str | None = None
 
-            work.provider.task_created_observer = persist_created_task
-            try:
-                work.provider.submit_image_to_video(work.provider_request)
-            except SubmissionUncertain as exc:
-                with _worker_transaction() as conn:
-                    mark_task_submission_uncertain(
-                        conn,
-                        task_id=task_id,
-                        message=str(exc),
-                        provider_task_id=created_task_ids[-1] if created_task_ids else None,
-                    )
-            except H3ProviderFailed as exc:
-                with _worker_transaction() as conn:
-                    if exc.provider_task_id is not None and not exc.terminal:
-                        mark_task_submission_uncertain(
-                            conn,
-                            task_id=task_id,
-                            message="Provider submission needs reconciliation.",
-                            provider_task_id=exc.provider_task_id,
-                        )
-                    else:
-                        mark_task_provider_failed(
-                            conn,
-                            lease=lease,
-                            provider_task_id=exc.provider_task_id,
-                            submission_rejected=is_submission_rejection(exc),
-                        )
-            except Exception:
-                # If the provider id was observed but its persistence callback
-                # failed, quarantine with that id.  A later reconciliation may
-                # recover it, while an automatic paid resubmit is forbidden.
-                if created_task_ids:
-                    with _worker_transaction() as conn:
-                        mark_task_submission_uncertain(
-                            conn,
-                            task_id=task_id,
-                            message="Provider task was created but persistence failed.",
-                            provider_task_id=created_task_ids[-1],
-                        )
-                    return
-                raise
-            return
+        def persist_created_task(provider_task_id: str) -> None:
+            nonlocal created_id
+            # 先记回执，再落库。即使落库异常也只允许核对，不能重新付费。
+            created_id = provider_task_id
+            with _worker_transaction() as conn:
+                mark_generation_task_running(
+                    conn,
+                    lease=lease,
+                    provider_task_id=provider_task_id,
+                    provider_request=work.provider_request,
+                    release_lease=asynchronous,
+                )
 
-        # Fake/test providers remain synchronous, but all provider and storage
-        # I/O is still outside PostgreSQL transactions.
+        asynchronous = isinstance(work.provider, MetasoH3Provider)
         try:
+            if isinstance(work.provider, MetasoH3Provider):
+                work.provider.task_created_observer = persist_created_task
+                work.provider.submit_image_to_video(work.provider_request)
+                return
             result = work.provider.create_image_to_video(work.provider_request)
+            persist_created_task(result.provider_task_id)
         except SubmissionUncertain as exc:
             with _worker_transaction() as conn:
                 mark_task_submission_uncertain(
                     conn,
-                    task_id=task_id,
+                    lease=lease,
                     message=str(exc),
+                    provider_task_id=created_id,
                 )
             return
         except H3ProviderFailed as exc:
             with _worker_transaction() as conn:
-                mark_task_provider_failed(
+                if asynchronous and exc.provider_task_id is not None and not exc.terminal:
+                    mark_task_submission_uncertain(
+                        conn,
+                        lease=lease,
+                        message="Provider submission needs reconciliation.",
+                        provider_task_id=exc.provider_task_id,
+                    )
+                else:
+                    mark_task_provider_failed(
+                        conn,
+                        lease=lease,
+                        provider_task_id=exc.provider_task_id,
+                        submission_rejected=is_submission_rejection(exc),
+                    )
+            return
+        except Exception:
+            if created_id is None:
+                raise
+            with _worker_transaction() as conn:
+                mark_task_submission_uncertain(
                     conn,
                     lease=lease,
-                    provider_task_id=exc.provider_task_id,
-                    submission_rejected=is_submission_rejection(exc),
+                    message="Provider task was created but persistence failed.",
+                    provider_task_id=created_id,
                 )
             return
-        with _worker_transaction() as conn:
-            mark_generation_task_running(
-                conn,
-                lease=lease,
-                provider_task_id=result.provider_task_id,
-                provider_request=work.provider_request,
-                release_lease=False,
-            )
         _deliver_pg_generation_result(
             lease=lease, result_url=result.result_url, output_seconds=result.output_seconds
         )
@@ -752,9 +713,6 @@ def _run_pg_generation_step(
             lease=lease, result_url=query.result_url, output_seconds=query.output_seconds
         )
         return
-
-    if status == "ARCHIVING":
-        _deliver_pg_generation_result(lease=lease, result_url=str(lease["provider_result_url"]))
 
 
 _RECONCILE_INTERVAL_ENV = "VIDEO_REPLICA_RECONCILE_INTERVAL_SECONDS"
@@ -1257,253 +1215,172 @@ def _run_reconcile(
             )
 
 
-def _run_first_frame(
-    first_frame_lease: ImageTaskLease,
-    storage: StorageAdapter,
-    image_provider: ImageProvider | None,
-    first_frame_quality_inspector: FirstFrameQualityInspector | None,
-) -> None:
-    submission_started = False
-    stored = None
-    work = None
-    first_frame_cost_id = ""
-    first_frame_call_number = 0
-    has_provider_receipt = False
+@dataclass
+class _ImageAttempt:
+    """外呼回执、上游实际产量和客户交付是三个不同的事实。"""
 
-    def mark_pg_submission_started() -> None:
-        nonlocal submission_started, first_frame_cost_id, first_frame_call_number
+    table: ImageTaskTable
+    lease: ImageTaskLease
+    cost_id: str = ""
+    usage: int | None = None
+    started: bool = False
+    has_receipt: bool = False
+    calls: int = 0
+
+    def begin_cost(self, conn: BusinessConnection) -> None:
+        if self.cost_id:
+            complete_operation_cost(conn, record_id=self.cost_id, usage_amount=None)
+        self.calls += 1
+        source_id = f"{self.lease.id}:{self.lease.attempt}"
+        frame = self.table == "first_frame_tasks"
+        self.cost_id = begin_operation_cost(
+            conn,
+            source_type="first_frame_task" if frame else "character_sheet_task",
+            source_id=f"{source_id}:{self.calls}" if frame else source_id,
+            subject="first_frame_image" if frame else "character_sheet_image",
+            user_id=self.lease.created_by_user_id,
+        )
+
+    def before_frame_call(self) -> None:
         with _worker_transaction() as conn:
-            # A retried transport response has no proven output count.
-            if first_frame_cost_id:
-                complete_operation_cost(conn, record_id=first_frame_cost_id, usage_amount=None)
-            first_frame_call_number += 1
-            first_frame_cost_id = begin_operation_cost(
-                conn,
-                source_type="first_frame_task",
-                source_id=f"{first_frame_lease.id}:{first_frame_lease.attempt}:{first_frame_call_number}",
-                subject="first_frame_image",
-                user_id=first_frame_lease.created_by_user_id,
-            )
-        submission_started = True
+            self.begin_cost(conn)
+        self.started = True
 
-    def record_pg_generated_images(count: int) -> None:
-        nonlocal first_frame_cost_id
-        # Record paid output before storage/QC, which can fail or resume
-        # entirely from checkpoints without another provider call.
+    def record_output(self, count: int) -> None:
+        # 首帧落盘和质检可独立重试，先持久化实际产量。
         with _worker_transaction() as conn:
-            complete_operation_cost(
-                conn,
-                record_id=first_frame_cost_id,
-                usage_amount=count,
-            )
-        first_frame_cost_id = ""
+            complete_operation_cost(conn, record_id=self.cost_id, usage_amount=count)
+        self.cost_id = ""
 
-    def renew_pg_first_frame_lease(*, quality_phase: bool = False) -> None:
+    def renew(self, *, quality: bool = False) -> None:
         with _worker_transaction() as conn:
             renew_image_task_lease(
                 conn,
-                table="first_frame_tasks",
-                lease=first_frame_lease,
-                lease_minutes=3 if quality_phase else 30,
+                table=self.table,
+                lease=self.lease,
+                lease_minutes=3 if quality else IMAGE_TASK_LEASE_MINUTES,
             )
 
-    def persist_pg_first_frame_checkpoint(candidates: list[Any]) -> None:
+    def checkpoint(self, candidates: list[Any]) -> None:
         with _worker_transaction() as conn:
-            save_first_frame_task_checkpoint(
-                conn,
-                lease=first_frame_lease,
-                candidates=candidates,
-            )
+            save_first_frame_task_checkpoint(conn, lease=self.lease, candidates=candidates)
 
-    def persist_pg_first_frame_submission(submission: dict[str, object]) -> None:
-        nonlocal has_provider_receipt
+    def save_receipt(self, submission: dict[str, object]) -> None:
         with _worker_transaction() as conn:
             save_first_frame_provider_submission(
-                conn,
-                lease=first_frame_lease,
-                submission=submission,
-                cost_record_id=first_frame_cost_id,
+                conn, lease=self.lease, submission=submission, cost_record_id=self.cost_id
             )
-        has_provider_receipt = True
+        self.has_receipt = True
 
+    def resume(self, conn: BusinessConnection, receipt: dict[str, object]) -> None:
+        self.has_receipt = self.started = True
+        cost_id = str(receipt["cost_record_id"])
+        row = conn.execute(
+            "SELECT status FROM operation_cost_records WHERE id=%s AND "
+            "source_type='first_frame_task' AND source_id LIKE %s AND user_id=%s",
+            (cost_id, f"{self.lease.id}:%", self.lease.created_by_user_id),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("first-frame receipt cost binding is missing")
+        if row["status"] == "PENDING":
+            self.cost_id = cost_id
+
+    def fail(self, exc: Exception) -> None:
+        with _worker_transaction() as conn:
+            # 无回执的成本只属本次调用，已产出的人物图即使失租也要保留用量。
+            if not self.has_receipt:
+                complete_operation_cost(conn, record_id=self.cost_id, usage_amount=self.usage)
+            fail_image_task(
+                conn,
+                table=self.table,
+                lease=self.lease,
+                cause=exc,
+                submission_started=self.started,
+                receipt_cost_id=self.cost_id if self.has_receipt else "",
+            )
+
+
+def _run_image_task(
+    table: ImageTaskTable,
+    lease: ImageTaskLease,
+    storage: StorageAdapter,
+    provider: ImageProvider | None,
+    inspector: FirstFrameQualityInspector | None,
+) -> None:
+    attempt = _ImageAttempt(table, lease)
+    work = stored = None
     try:
         with _worker_transaction() as conn:
-            prepared = prepare_first_frame_task(
-                conn,
-                lease=first_frame_lease,
-                provider=image_provider or get_image_provider(conn),
-                quality_inspector=first_frame_quality_inspector,
-                quality_inspector_factory=lambda: get_first_frame_quality_inspector(conn),
-            )
+            if table == "first_frame_tasks":
+                frame = prepare_first_frame_task(
+                    conn,
+                    lease=lease,
+                    provider=provider or get_image_provider(conn),
+                    quality_inspector=inspector,
+                    quality_inspector_factory=lambda: get_first_frame_quality_inspector(conn),
+                )
+                selected, model = frame.provider, frame.plan.model
+            else:
+                sheet = prepare_character_sheet_task(
+                    conn,
+                    lease=lease,
+                    storage=storage,
+                    provider=provider or get_character_sheet_image_provider(conn),
+                    quality_inspector=inspector or get_first_frame_quality_inspector(conn),
+                )
+                selected, model = sheet.provider, sheet.model
             record_image_task_provider(
-                conn,
-                table="first_frame_tasks",
-                lease=first_frame_lease,
-                provider=prepared.provider.provider_name,
-                model=prepared.plan.model,
+                conn, table=table, lease=lease, provider=selected.provider_name, model=model
             )
-            if prepared.provider_submission is not None:
-                has_provider_receipt = submission_started = True
-                receipt_cost_id = str(prepared.provider_submission["cost_record_id"])
-                receipt_cost = conn.execute(
-                    "SELECT status FROM operation_cost_records WHERE id=%s AND "
-                    "source_type='first_frame_task' AND source_id LIKE %s AND user_id=%s",
-                    (
-                        receipt_cost_id,
-                        f"{first_frame_lease.id}:%",
-                        first_frame_lease.created_by_user_id,
-                    ),
-                ).fetchone()
-                if receipt_cost is None:
-                    raise RuntimeError("first-frame receipt cost binding is missing")
-                if receipt_cost["status"] == "PENDING":
-                    first_frame_cost_id = receipt_cost_id
+            if table == "character_sheet_tasks":
+                attempt.begin_cost(conn)
+            elif frame.provider_submission is not None:
+                attempt.resume(conn, frame.provider_submission)
+
+        if table == "character_sheet_tasks":
+            attempt.started = True
+            with external_call_context("CHARACTER_SHEET_IMAGE", lease.id, attempt=lease.attempt):
+                generation = perform_character_sheet_task(sheet)
+            # 五视图上游已经产出，即使后续发布回滚也要保留用量。
+            attempt.usage = 1
+            attempt.renew()
+            with external_call_context("CHARACTER_SHEET_QUALITY", lease.id, attempt=lease.attempt):
+                generation = inspect_character_sheet_task(sheet, generation)
+            with _worker_transaction() as conn:
+                complete_operation_cost(conn, record_id=attempt.cost_id, usage_amount=attempt.usage)
+                complete_character_sheet_task(
+                    conn, prepared=sheet, generation=generation, storage=storage
+                )
+            return
+
         with (
-            billing_context(
-                first_frame_lease.id,
-                user_id=first_frame_lease.created_by_user_id,
-                source_kind="first_frame",
-            ),
-            external_call_context(
-                "FIRST_FRAME_IMAGE",
-                first_frame_lease.id,
-                attempt=first_frame_lease.attempt,
-            ),
+            billing_context(lease.id, user_id=lease.created_by_user_id, source_kind="first_frame"),
+            external_call_context("FIRST_FRAME_IMAGE", lease.id, attempt=lease.attempt),
         ):
             work, stored = run_first_frame_task_outside_transaction(
-                prepared,
+                frame,
                 storage=storage,
-                before_provider_call=mark_pg_submission_started,
-                on_generated_images=record_pg_generated_images,
-                heartbeat=renew_pg_first_frame_lease,
-                quality_heartbeat=lambda: renew_pg_first_frame_lease(quality_phase=True),
-                checkpoint_candidates=persist_pg_first_frame_checkpoint,
-                save_provider_submission=persist_pg_first_frame_submission,
+                before_provider_call=attempt.before_frame_call,
+                on_generated_images=attempt.record_output,
+                heartbeat=attempt.renew,
+                quality_heartbeat=lambda: attempt.renew(quality=True),
+                checkpoint_candidates=attempt.checkpoint,
+                save_provider_submission=attempt.save_receipt,
             )
         with _worker_transaction() as conn:
-            complete_first_frame_task(
-                conn,
-                prepared=prepared,
-                work=work,
-                stored=stored,
-            )
+            complete_first_frame_task(conn, prepared=frame, work=work, stored=stored)
     except Exception as exc:
-        log_image_task_failure("first_frame_tasks", first_frame_lease, exc)
-        _sleep_rate_limit_backoff(exc, first_frame_lease)
-        if has_provider_receipt:
-            _sleep_quality_inspector_backoff(exc, first_frame_lease)
+        log_image_task_failure(table, lease, exc)
+        _sleep_rate_limit_backoff(exc, lease)
+        if attempt.has_receipt:
+            _sleep_quality_inspector_backoff(exc, lease)
         if stored is not None and work is not None:
             from app.first_frames import delete_created_first_frames
 
-            delete_created_first_frames(
-                storage,
-                stored.created_assets,
-                actor_id=work.actor.id,
-            )
-        with _worker_transaction() as conn:
-            # The same receipt can resume after transient polling/storage failures.
-            # Keep its original cost pending until that recovery settles.
-            known_failure = image_provider_failure_is_definitive(exc)
-            quality_retry_pending = (
-                has_provider_receipt
-                and isinstance(exc, FirstFrameQualityInspectorFailed)
-                and first_frame_lease.attempt < IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS
-                and not known_failure
-            )
-            if not (
-                (has_provider_receipt and first_frame_lease.attempt < 2 and not known_failure)
-                or quality_retry_pending
-            ):
-                complete_operation_cost(conn, record_id=first_frame_cost_id, usage_amount=None)
-            fail_image_task(
-                conn,
-                table="first_frame_tasks",
-                lease=first_frame_lease,
-                cause=exc,
-                submission_started=submission_started,
-            )
+            delete_created_first_frames(storage, stored.created_assets, actor_id=work.actor.id)
+        attempt.fail(exc)
     else:
-        _wake_replica_parent(prepared.plan.project_id, first_frame_lease.id)
-
-
-def _run_character_sheet(
-    character_sheet_lease: ImageTaskLease,
-    storage: StorageAdapter,
-    image_provider: ImageProvider | None,
-    first_frame_quality_inspector: FirstFrameQualityInspector | None,
-) -> None:
-    submission_started = False
-    character_sheet_cost_id = ""
-    character_sheet_cost_usage: int | None = None
-    try:
-        with _worker_transaction() as conn:
-            prepared_sheet = prepare_character_sheet_task(
-                conn,
-                lease=character_sheet_lease,
-                storage=storage,
-                provider=image_provider or get_character_sheet_image_provider(conn),
-                quality_inspector=(
-                    first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
-                ),
-            )
-            record_image_task_provider(
-                conn,
-                table="character_sheet_tasks",
-                lease=character_sheet_lease,
-                provider=prepared_sheet.provider.provider_name,
-                model=prepared_sheet.model,
-            )
-            character_sheet_cost_id = begin_operation_cost(
-                conn,
-                source_type="character_sheet_task",
-                source_id=f"{character_sheet_lease.id}:{character_sheet_lease.attempt}",
-                subject="character_sheet_image",
-                user_id=character_sheet_lease.created_by_user_id,
-            )
-        submission_started = True
-        with external_call_context(
-            "CHARACTER_SHEET_IMAGE",
-            character_sheet_lease.id,
-            attempt=character_sheet_lease.attempt,
-        ):
-            sheet_generation = perform_character_sheet_task(prepared_sheet)
-        character_sheet_cost_usage = 1
-        with _worker_transaction() as conn:
-            renew_image_task_lease(
-                conn,
-                table="character_sheet_tasks",
-                lease=character_sheet_lease,
-            )
-        with external_call_context(
-            "CHARACTER_SHEET_QUALITY",
-            character_sheet_lease.id,
-            attempt=character_sheet_lease.attempt,
-        ):
-            sheet_generation = inspect_character_sheet_task(prepared_sheet, sheet_generation)
-        with _worker_transaction() as conn:
-            complete_operation_cost(conn, record_id=character_sheet_cost_id, usage_amount=1)
-            complete_character_sheet_task(
-                conn,
-                prepared=prepared_sheet,
-                generation=sheet_generation,
-                storage=storage,
-            )
-    except Exception as exc:
-        log_image_task_failure("character_sheet_tasks", character_sheet_lease, exc)
-        _sleep_rate_limit_backoff(exc, character_sheet_lease)
-        with _worker_transaction() as conn:
-            complete_operation_cost(
-                conn,
-                record_id=character_sheet_cost_id,
-                usage_amount=character_sheet_cost_usage,
-            )
-            fail_image_task(
-                conn,
-                table="character_sheet_tasks",
-                lease=character_sheet_lease,
-                cause=exc,
-                submission_started=submission_started,
-            )
+        _wake_replica_parent(frame.plan.project_id, lease.id)
 
 
 def _run_maintenance() -> None:
@@ -1566,7 +1443,6 @@ def run_pg_worker_once(
     *,
     worker_id: str,
     storage: StorageAdapter,
-    generation_storage: StorageAdapter | None = None,
     first_frame_storage: StorageAdapter | None = None,
     character_provider: CharacterImageProvider | None = None,
     analysis_provider: VideoAnalysisProvider | None = None,
@@ -1575,7 +1451,6 @@ def run_pg_worker_once(
     first_frame_quality_inspector: FirstFrameQualityInspector | None = None,
     source_frame_extractor: SourceFrameExtractor | None = None,
     source_frame_quality_inspector: SourceFrameQualityInspector | None = None,
-    video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
     oral_vendor: HiflyClient | None = None,
     max_tasks: int | None = None,
 ) -> int:
@@ -1629,11 +1504,8 @@ def run_pg_worker_once(
                 ):
                     _run_pg_generation_step(
                         lease=lease,
-                        storage=generation_storage or storage,
                         first_frame_storage=first_frame_storage or storage,
                         provider_override=generation_provider,
-                        visual_quality_inspector=first_frame_quality_inspector,
-                        video_frame_extractor=video_frame_extractor,
                     )
             except GenerationTaskSupersededError:
                 # L1 (M4M5 review): the task gained a paid replacement
@@ -1701,12 +1573,22 @@ def run_pg_worker_once(
             ):
                 yield 1
                 return
-            _run_first_frame(
-                frame, first_frame_storage or storage, image_provider, first_frame_quality_inspector
+            _run_image_task(
+                "first_frame_tasks",
+                frame,
+                first_frame_storage or storage,
+                image_provider,
+                first_frame_quality_inspector,
             )
             yield 1
         if (sheet := claim(acquire_character_sheet_task)) is not None:
-            _run_character_sheet(sheet, storage, image_provider, first_frame_quality_inspector)
+            _run_image_task(
+                "character_sheet_tasks",
+                sheet,
+                storage,
+                image_provider,
+                first_frame_quality_inspector,
+            )
             yield 1
 
     processed = 0
@@ -1854,18 +1736,11 @@ def sweep_replica_pipelines(
 
     result = {"expired": 0, "resumed": 0, "upgraded": 0}
     try:
-        if conn is not None:
-            # 测试/嵌入式注入：调用方负责事务边界。
-            result["expired"] = expire_pipelines(conn)
-            result["upgraded"] = _upgrade_legacy_uncertain_isolated(conn)
-            if rp.pipeline_enabled(conn):
-                result["resumed"] = resume_suspended_pipelines(conn)
-        else:
-            with _worker_transaction() as own_conn:
-                result["expired"] = expire_pipelines(own_conn)
-                result["upgraded"] = _upgrade_legacy_uncertain_isolated(own_conn)
-                if rp.pipeline_enabled(own_conn):
-                    result["resumed"] = resume_suspended_pipelines(own_conn)
+        with nullcontext(conn) if conn is not None else _worker_transaction() as db:
+            result["expired"] = expire_pipelines(db)
+            result["upgraded"] = _upgrade_legacy_uncertain_isolated(db)
+            if rp.pipeline_enabled(db):
+                result["resumed"] = resume_suspended_pipelines(db)
     except Exception:  # noqa: BLE001 - 维护扫描失败绝不阻塞任务路径
         logger.warning("replica pipeline sweep failed", exc_info=True)
         return result
@@ -1947,7 +1822,6 @@ def run_pg_worker_round(
         return run_pg_worker_once(
             worker_id=worker_id,
             storage=asset_storage,
-            generation_storage=asset_storage,
             first_frame_storage=asset_storage,
             max_tasks=max_tasks,
         )

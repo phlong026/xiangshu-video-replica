@@ -607,8 +607,8 @@ def test_quality_inspector_checkpoint_retry_budget_and_backoff():
         )
         assert conn.committed is True
         sql, params = conn.updates[-1]
-        assert "status = 'PENDING'" in sql
-        assert params[0] == "FIRST_FRAME_CHECKPOINT_RESUME"
+        assert "status = %s" in sql
+        assert params[:2] == ("PENDING", "FIRST_FRAME_CHECKPOINT_RESUME")
 
     # 达到上限后停止重试，保持 SUBMISSION_UNCERTAIN 并留给核对/超时收敛（不动预占）。
     conn_final = FakeConn()

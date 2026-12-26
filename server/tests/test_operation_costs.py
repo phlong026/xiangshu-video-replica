@@ -34,6 +34,7 @@ DB_NAME = "operation_costs_test"
         "provider_retry",
         "receipt_resume",
         "unusable_receipt",
+        "unusable_output",
         "transient_receipt",
         "invalid_response",
     ],
@@ -42,12 +43,31 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
     cost_dsn: str, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from app import generation_worker as worker
+    from app.image_tasks import ImageTaskLease
 
     task_id = f"frame-cost-{uuid.uuid4()}"
     user_id = f"frame-owner-{uuid.uuid4()}"
+    first_try = mode in {
+        "unusable_receipt",
+        "unusable_output",
+        "transient_receipt",
+        "invalid_response",
+    }
+    lease = ImageTaskLease(task_id, user_id, "cost-qa", 1 if first_try else 2)
     with psycopg.connect(cost_dsn) as conn:
         conn.execute(
             "INSERT INTO users (id, username, display_name) VALUES (%s,%s,'QA')", (user_id, user_id)
+        )
+        conn.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES (%s,%s,'QA')",
+            (task_id, user_id),
+        )
+        # 回执和成本共享任务租约，必须让真实失败事务决定是否关闭成本。
+        conn.execute(
+            "INSERT INTO first_frame_tasks (id,created_by_user_id,project_id,idempotency_key,"
+            "request_hash,request_json,status,attempt,locked_by) "
+            "VALUES (%s,%s,%s,%s,%s,'{}','RUNNING',%s,%s)",
+            (task_id, user_id, task_id, task_id, "a" * 64, lease.attempt, lease.worker_id),
         )
 
     @contextmanager
@@ -65,10 +85,8 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
         "_run_pg_source_frame_once",
     ):
         monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
-    first_try = mode in {"unusable_receipt", "transient_receipt", "invalid_response"}
-    lease = SimpleNamespace(id=task_id, attempt=1 if first_try else 2, created_by_user_id=user_id)
     monkeypatch.setattr(worker, "acquire_first_frame_task", lambda *args, **kwargs: lease)
-    provider = SimpleNamespace(provider_name="fake")
+    provider = SimpleNamespace(provider_name="apilio")
     receipt = None
     if mode == "receipt_resume":
         with psycopg.connect(cost_dsn) as conn:
@@ -82,27 +100,36 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
         receipt = {"cost_record_id": cost_id}
     prepared = SimpleNamespace(
         provider=provider,
-        plan=SimpleNamespace(model="gpt-image-2", project_id="frame-cost-project"),
+        plan=SimpleNamespace(model="gpt-image-2", project_id=task_id),
         provider_submission=receipt,
     )
     monkeypatch.setattr(worker, "prepare_first_frame_task", lambda *args, **kwargs: prepared)
-    for name in ("record_image_task_provider", "complete_first_frame_task", "fail_image_task"):
-        monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
-
-    monkeypatch.setattr(
-        worker, "save_first_frame_provider_submission", lambda *args, **kwargs: None
-    )
+    monkeypatch.setattr(worker, "complete_first_frame_task", lambda *args, **kwargs: None)
 
     def generate(*args, **kwargs):
         if first_try:
             from fastapi import HTTPException
 
-            from app.first_frames import ImageProviderFailed, RetryableImageProviderFailed
+            from app.first_frames import (
+                ImageProviderFailed,
+                ImageProviderResultUnusable,
+                RetryableImageProviderFailed,
+            )
 
             kwargs["before_provider_call"]()
-            kwargs["save_provider_submission"]({"task_id": "accepted"})
+            kwargs["save_provider_submission"](
+                {
+                    "schema_version": 1,
+                    "task_id": "accepted",
+                    "account_fingerprint": "b" * 64,
+                    "model": "gpt-image-2",
+                    "output_count": 1,
+                }
+            )
             if mode == "transient_receipt":
                 raise RetryableImageProviderFailed("poll timed out")
+            if mode == "unusable_output":
+                raise ImageProviderResultUnusable("empty output")
             if mode == "invalid_response":
                 raise HTTPException(502, detail={"code": "FIRST_FRAME_PROVIDER_RESPONSE_INVALID"})
             raise ImageProviderFailed("unexpected number of image outputs")
@@ -134,6 +161,18 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
             "WHERE source_type='first_frame_task' AND source_id LIKE %s ORDER BY source_id",
             (f"{task_id}%",),
         ).fetchall()
+        if first_try:
+            state, saved = conn.execute(
+                "SELECT status, result_json::jsonb ? 'provider_submission' "
+                "FROM first_frame_tasks WHERE id=%s",
+                (task_id,),
+            ).fetchone()
+            if mode == "unusable_output":
+                assert (state, saved) == ("PENDING", False)
+            elif mode == "transient_receipt":
+                assert (state, saved) == ("PENDING", True)
+            else:
+                assert (state, saved) == ("FAILED", True)
     expected = [] if mode == "checkpoint_resume" else [("ACTUAL", 2, 10)]
     if mode == "provider_retry":
         expected.insert(0, ("UNKNOWN", None, None))

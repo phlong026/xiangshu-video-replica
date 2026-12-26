@@ -166,7 +166,6 @@ def _build_providers(
             "source_frame_extractor": extraction,
             "source_frame_quality_inspector": inspector,
             "generation_provider": video,
-            "video_frame_extractor": e2e._fake_video_frames,
         },
         provider,
         ffmpeg,
@@ -236,7 +235,6 @@ def _worker_loop(
             processed = run_pg_worker_once(
                 worker_id=worker_id,
                 storage=asset_storage,
-                generation_storage=asset_storage,
                 first_frame_storage=asset_storage,
                 max_tasks=None,
                 **providers,
