@@ -266,3 +266,27 @@ def test_reconcile_route_fails_when_provider_config_changed(api, reconcile_dsn: 
     assert body["detail_code"] == "IMAGE_TASK_PROVIDER_CHANGED"
     row = _task_row(reconcile_dsn, "ff-route-6")
     assert row["status"] == "FAILED"
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_reconcile_must_not_use_another_actors_bill(api, reconcile_dsn: str, owned: bool) -> None:
+    import psycopg
+
+    client, stub = api
+    _seed_uncertain(reconcile_dsn, "ff-same", with_receipt=True)
+    with psycopg.connect(reconcile_dsn) as conn:
+        for actor, n in [("admin_u", 2), ("u1", 1)] if owned else [("admin_u", 2)]:
+            conn.execute(
+                "INSERT INTO billing_operations (id,user_id,service,module,source_id,"
+                "billing_round,pricing_snapshot_json,unit,budget_units,reserved_credits)"
+                " VALUES (%s,%s,'first_frame','first_frame','ff-same',%s,'{}','image',1,1)",
+                (actor, actor, n),
+            )
+    stub["provider"] = _StubProvider("success")
+    response = client.post("/api/control/first-frame-tasks/ff-same/reconcile")
+    assert response.status_code == 200
+    assert response.json()["result"] == ("RESUMED" if owned else "FAILED")
+    with psycopg.connect(reconcile_dsn) as conn:
+        assert conn.execute(
+            "SELECT state FROM billing_operations WHERE id='admin_u'"
+        ).fetchone() == ("PENDING",)

@@ -780,7 +780,14 @@ def _run_character_generation_task(
             raise CharacterGenerationLeaseLost
         from app.usage_billing import finish_source
 
-        finish_source(conn, str(task["id"]), units=1, succeeded=True)
+        finish_source(
+            conn,
+            str(task["id"]),
+            service="character",
+            user_id=str(task["created_by"]),
+            units=1,
+            succeeded=True,
+        )
         update_character_version_generation_status(
             conn,
             version_id=str(task["character_version_id"]),
@@ -1041,7 +1048,14 @@ def finish_character_generation_failure(
         if not should_retry:
             from app.usage_billing import finish_source
 
-            finish_source(conn, str(task["id"]), units=0, succeeded=False)
+            finish_source(
+                conn,
+                str(task["id"]),
+                service="character",
+                user_id=str(task["created_by"]),
+                units=0,
+                succeeded=False,
+            )
         update_character_version_generation_status(
             conn,
             version_id=str(task["character_version_id"]),

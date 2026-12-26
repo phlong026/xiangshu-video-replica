@@ -1275,7 +1275,14 @@ def mark_video_task_succeeded(
     )
     from app.usage_billing import finish_source
 
-    finish_source(conn, lease.id, units=1, succeeded=True)
+    finish_source(
+        conn,
+        lease.id,
+        service="analysis",
+        user_id=lease.created_by_user_id,
+        units=1,
+        succeeded=True,
+    )
     conn.commit()
 
 
@@ -1350,7 +1357,14 @@ def stop_analysis_task_submission(
     if draining:
         from app.usage_billing import finish_source
 
-        finish_source(conn, lease.id, units=0, succeeded=False)
+        finish_source(
+            conn,
+            lease.id,
+            service="analysis",
+            user_id=lease.created_by_user_id,
+            units=0,
+            succeeded=False,
+        )
     conn.commit()
 
 
@@ -1470,7 +1484,14 @@ def fail_video_task(
     )
     from app.usage_billing import finish_source
 
-    finish_source(conn, lease.id, units=0, succeeded=False)
+    finish_source(
+        conn,
+        lease.id,
+        service="analysis",
+        user_id=lease.created_by_user_id,
+        units=0,
+        succeeded=False,
+    )
     conn.commit()
 
 
@@ -1536,7 +1557,15 @@ def cancel_video_task(
     )
     from app.usage_billing import finish_source
 
-    finish_source(conn, task_id, units=0, succeeded=False, cancelled=True)
+    finish_source(
+        conn,
+        task_id,
+        service="analysis",
+        user_id=str(row["created_by_user_id"]),
+        units=0,
+        succeeded=False,
+        cancelled=True,
+    )
     if family == "replica_prompt":
         conn.commit()
     return cast(BusinessRow, updated)

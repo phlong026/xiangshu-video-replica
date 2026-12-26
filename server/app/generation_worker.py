@@ -378,7 +378,14 @@ def _run_pg_source_frame_once(
         with _worker_transaction() as conn:
             from app.usage_billing import finish_source
 
-            finish_source(conn, lease.id, units=1, succeeded=True)
+            finish_source(
+                conn,
+                lease.id,
+                service="quality_inspection",
+                user_id=lease.created_by_user_id,
+                units=1,
+                succeeded=True,
+            )
             complete_source_frame_task(
                 conn,
                 lease=lease,
@@ -585,7 +592,10 @@ def _run_pg_generation_step(
 
         with _worker_transaction() as cost_conn:
             cost_task = cost_conn.execute(
-                "SELECT cost_rate_subject_snapshot FROM generation_tasks WHERE id=%s", (task_id,)
+                "SELECT t.cost_rate_subject_snapshot, b.created_by_user_id "
+                "FROM generation_tasks t JOIN generation_batches b ON b.id=t.batch_id "
+                "WHERE t.id=%s",
+                (task_id,),
             ).fetchone()
             if cost_task and cost_task[0]:
                 begin_operation_cost(
@@ -593,6 +603,7 @@ def _run_pg_generation_step(
                     source_type="generation_task",
                     source_id=f"{task_id}:{lease['attempt']}",
                     subject=str(cost_task[0]),
+                    user_id=str(cost_task[1]),
                     generation_task_id=task_id,
                 )
         if isinstance(work.provider, MetasoH3Provider):

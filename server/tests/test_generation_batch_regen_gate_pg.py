@@ -882,3 +882,64 @@ def test_reconcile_takeover_before_receipt_rolls_back_settlement(paid_dsn: str) 
         assert raw.execute(
             "SELECT result_status,locked_by,attempt FROM generation_task_operations"
         ).fetchone() == ("PENDING", "winner", work.lease.attempt + 1)
+
+
+@pytest.mark.parametrize("target", ["video", "image", "cost"])
+def test_same_source_does_not_move_another_operation(paid_dsn: str, target: str) -> None:
+    from app.internal_billing import reserve_internal_billing
+    from app.usage_billing import accept_operation, finish_source
+
+    with psycopg.connect(paid_dsn) as raw, raw.cursor(row_factory=psycopg.rows.tuple_row) as check:
+        seed_paid_source(raw, "same")
+        check.execute("""
+            INSERT INTO wallets(user_id,available_credits,reserved_credits)
+                VALUES ('paid-other',100,0);
+            INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen)
+                VALUES ('first_frame',true,2,20),('character',true,3,30)
+        """)
+        conn = BusinessConnection.postgres(raw)
+        ref = "same-1"
+        foreign = accept_operation(
+            conn, user_id="paid-other", service="character", source_id=ref, units=1, billing_round=3
+        )
+        frame = accept_operation(
+            conn, user_id=OWNER.id, service="first_frame", source_id=ref, units=1, billing_round=2
+        )
+        own = accept_operation(conn, user_id=OWNER.id, service="character", source_id=ref, units=1)
+        if target == "cost":
+            record_id = begin_operation_cost(
+                conn,
+                source_type="character_sheet_task",
+                source_id=ref + ":1",
+                subject="character_sheet_image",
+                user_id=OWNER.id,
+            )
+            assert check.execute(
+                "SELECT a.operation_id FROM billing_attempts a JOIN operation_cost_records c "
+                "ON c.billing_attempt_id=a.id WHERE c.id=%s",
+                (record_id,),
+            ).fetchone() == (own,)
+        elif target == "image":
+            assert (
+                finish_source(
+                    conn, ref, service="character", user_id=OWNER.id, units=1, succeeded=True
+                )
+                == 3
+            )
+            assert check.execute(
+                "SELECT charged_credits FROM billing_operations WHERE id=%s", (own,)
+            ).fetchone() == (3,)
+        else:
+            assert reserve_internal_billing(conn, user_id=OWNER.id, task_id=ref, seconds=8) == 1
+            result = finalize_internal_billing(conn, task_id=ref, outcome="failed")
+            assert result.billing_round == 1
+            assert check.execute(
+                "SELECT reserved_credits FROM wallets WHERE user_id=%s", (OWNER.id,)
+            ).fetchone() == (5,)
+        assert check.execute(
+            "SELECT count(*) FROM billing_operations WHERE id IN (%s,%s) AND state='PENDING'",
+            (foreign, frame),
+        ).fetchone() == (2,)
+        assert check.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='paid-other'"
+        ).fetchone() == (97, 3)

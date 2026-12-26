@@ -25,7 +25,7 @@ from app.admin_write_contract import (
     require_write_contract as _require_write_contract,
 )
 from app.auth import Database, Role
-from app.billing_catalog import SERVICES
+from app.billing_catalog import SERVICES, VIDEO_SERVICES
 from app.billing_display import UNAMBIGUOUS_OPERATION_SQL
 from app.character_image_provider import APILIO_CHARACTER_PROVIDER, METASO_H3_IMAGE_PROVIDER
 from app.control_auth import (
@@ -3134,7 +3134,7 @@ def _attach_failure_explanations(
 
 
 _RECORD_SERVICES: dict[str, tuple[str, ...]] = {
-    "VIDEO": ("video_768p", "video_768p_long", "video_2k"),
+    "VIDEO": VIDEO_SERVICES,
     "ORAL_VIDEO": ("oral",),
     "ORAL_AVATAR": ("avatar_clone",),
     "ORAL_VOICE": ("voice_clone",),

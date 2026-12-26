@@ -68,6 +68,8 @@ SERVICES: dict[str, Service] = {
     "zpay": Service("支付通道", "call", "zpay", "infrastructure", False, True),
 }
 
+VIDEO_SERVICES = ("video_768p", "video_768p_long", "video_2k")
+
 # Existing cost hooks refer to these provider subjects; they share the same tariff.
 COST_SUBJECTS = {
     "video_generation_768p": "video_768p",

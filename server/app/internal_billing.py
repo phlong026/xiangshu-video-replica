@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from app.billing_catalog import generation_service_for
+from app.billing_catalog import VIDEO_SERVICES, generation_service_for
 from app.db_portable import BusinessConnection
 
 BillingOutcome = Literal["success", "failed", "cancelled"]
@@ -260,7 +260,7 @@ def reserve_internal_billing(
     seconds: int = 1,
     pricing_snapshot: dict[str, Any] | None = None,
 ) -> int:
-    from app.usage_billing import accept_operation
+    from app.usage_billing import accept_operation, latest_operation
 
     task = conn.execute(
         "SELECT task.prompt_snapshot_json,batch.created_by_user_id FROM generation_tasks task "
@@ -272,11 +272,7 @@ def reserve_internal_billing(
         raise BillingInvariantError("wallet owner does not match generation task owner")
     if seconds < 1:
         raise BillingInvariantError("reserved seconds must be positive")
-    latest = conn.execute(
-        "SELECT billing_round,state FROM billing_operations WHERE source_id=%s "
-        "ORDER BY billing_round DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
+    latest = latest_operation(conn, task_id, services=VIDEO_SERVICES, user_id=user_id)
     if billing_round is None:
         billing_round = (
             (int(latest["billing_round"]) + (latest["state"] != "PENDING")) if latest else 1
@@ -646,7 +642,7 @@ def finalize_internal_billing(
     task = conn.execute(
         """
         SELECT
-            task.status,
+            task.status, task.actual_output_seconds,
             task.archive_status,
             task.result_asset_id,
             task.provider_result_url,
@@ -663,92 +659,70 @@ def finalize_internal_billing(
     if task is None:
         raise BillingInvariantError("generation task does not exist")
 
-    from app.usage_billing import find_operation, finish_operation
+    from app.usage_billing import finish_operation, latest_operation
 
-    operation_id = find_operation(conn, task_id)
-    if operation_id:
-        recorded = conn.execute(
-            "SELECT state,billing_round,reserved_credits FROM billing_operations WHERE id=%s",
-            (operation_id,),
-        ).fetchone()
-        if recorded["state"] != "PENDING":
-            return BillingFinalization(
-                task_id,
-                int(recorded["billing_round"]),
-                "SETTLE" if recorded["state"] == "SUCCEEDED" else "RELEASE",
-                int(recorded["reserved_credits"]),
-            )
-        if outcome == "success":
-            deliverable = (
-                task["archive_status"] == "ARCHIVED"
-                and task["result_asset_id"]
-                and str(task["storage_uri"] or "").strip()
-                and (task["provider"] != "metaso" or str(task["storage_uri"]).startswith("cos://"))
-            ) or (
-                task["archive_status"] == "DIRECT"
-                and str(task["provider_result_url"] or "").strip()
-            )
-            if task["status"] != "SUCCEEDED" or not deliverable:
-                raise BillingInvariantError("successful billing requires a deliverable result")
-            usage = conn.execute(
-                "SELECT actual_output_seconds FROM generation_tasks WHERE id=%s",
-                (task_id,),
-            ).fetchone()[0]
-            if usage is None:
-                # 上游未回传成片秒数时保持 PENDING：计费口径必须等「已核验证据」
-                # 落账（billing_evidence.record_evidence）后再结算，不用提交时约定的
-                # 预留秒数去猜真实用量。对账侧同样不选它，避免在无证据时推进。
-                return BillingFinalization(task_id, None, None)
-        else:
-            if task["status"] not in {"FAILED", "CANCELLED"}:
-                raise BillingInvariantError("released billing requires a failed or cancelled task")
-            usage = 0
-        finish_operation(
-            conn,
-            operation_id=operation_id,
-            units=usage,
-            succeeded=outcome == "success",
-            cancelled=outcome == "cancelled",
-        )
-        row = conn.execute(
-            "SELECT billing_round,reserved_credits FROM billing_operations WHERE id=%s",
-            (operation_id,),
-        ).fetchone()
+    owner = str(task["created_by_user_id"])
+    recorded = latest_operation(conn, task_id, services=VIDEO_SERVICES, user_id=owner)
+    if recorded and recorded["state"] != "PENDING":
         return BillingFinalization(
-            task_id, int(row[0]), "SETTLE" if outcome == "success" else "RELEASE", int(row[1])
+            task_id,
+            int(recorded["billing_round"]),
+            "SETTLE" if recorded["state"] == "SUCCEEDED" else "RELEASE",
+            int(recorded["reserved_credits"]),
         )
-
-    reservation = _LegacyReservation.load(
-        conn, kind="generation", task_id=task_id, owner_id=str(task["created_by_user_id"])
-    )
-    if reservation is None:
-        # 计费启用前的历史任务不能补扣。
-        return BillingFinalization(task_id, None, None)
-    if reservation.existing_type:
-        return BillingFinalization(task_id, reservation.billing_round, reservation.existing_type)
+    reservation = None
+    if recorded is None:
+        reservation = _LegacyReservation.load(
+            conn, kind="generation", task_id=task_id, owner_id=owner
+        )
+        if reservation is None:
+            # 计费启用前的历史任务不能补扣。
+            return BillingFinalization(task_id, None, None)
+        if reservation.existing_type:
+            return BillingFinalization(
+                task_id, reservation.billing_round, reservation.existing_type
+            )
 
     if outcome == "success":
         storage_uri = task["storage_uri"]
-        archived_result = (
-            str(task["archive_status"]) == "ARCHIVED"
-            and task["result_asset_id"] is not None
-            and storage_uri is not None
-            and str(storage_uri).strip()
-            and (str(task["provider"]) != "metaso" or str(storage_uri).startswith("cos://"))
+        archived = (
+            task["archive_status"] == "ARCHIVED"
+            and (
+                task["result_asset_id"] is not None
+                if reservation
+                else bool(task["result_asset_id"])
+            )
+            and str(storage_uri or "").strip()
+            and (task["provider"] != "metaso" or str(storage_uri).startswith("cos://"))
         )
-        direct_result = (
-            str(task["archive_status"]) == "DIRECT"
-            and isinstance(task["provider_result_url"], str)
-            and bool(str(task["provider_result_url"]).strip())
+        direct = (
+            task["archive_status"] == "DIRECT" and str(task["provider_result_url"] or "").strip()
         )
-        if str(task["status"]) != "SUCCEEDED" or not (archived_result or direct_result):
+        if task["status"] != "SUCCEEDED" or not (archived or direct):
             raise BillingInvariantError("successful billing requires a deliverable result")
         transaction_type: TerminalTransactionType = "SETTLE"
     else:
-        if str(task["status"]) not in {"FAILED", "CANCELLED"}:
+        if task["status"] not in {"FAILED", "CANCELLED"}:
             raise BillingInvariantError("released billing requires a failed or cancelled task")
         transaction_type = "RELEASE"
-    return reservation.write_terminal(conn, transaction_type)
+    if reservation is not None:
+        return reservation.write_terminal(conn, transaction_type)
+
+    assert recorded is not None
+    usage = task["actual_output_seconds"] if outcome == "success" else 0
+    if usage is None:
+        # 按秒计费须等待真实时长证据，不能用预留时长代替。
+        return BillingFinalization(task_id, None, None)
+    finish_operation(
+        conn,
+        operation_id=str(recorded["id"]),
+        units=usage,
+        succeeded=outcome == "success",
+        cancelled=outcome == "cancelled",
+    )
+    return BillingFinalization(
+        task_id, int(recorded["billing_round"]), transaction_type, int(recorded["reserved_credits"])
+    )
 
 
 def reconcile_dangling_billing_reservations(

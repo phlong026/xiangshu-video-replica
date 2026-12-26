@@ -483,7 +483,7 @@ def enqueue_first_frame_task(
     checkpoint_json: str | None = None
     previous = conn.execute(
         """
-        SELECT id, result_json, error_code, status FROM first_frame_tasks
+        SELECT id, result_json, error_code, status, created_by_user_id FROM first_frame_tasks
         WHERE project_id = %s AND request_hash = %s
           AND status IN ('FAILED','SUBMISSION_UNCERTAIN')
           AND result_json IS NOT NULL
@@ -509,7 +509,14 @@ def enqueue_first_frame_task(
     if previous is not None:
         from app.usage_billing import finish_source
 
-        finish_source(conn, str(previous["id"]), units=0, succeeded=False)
+        finish_source(
+            conn,
+            str(previous["id"]),
+            service="first_frame",
+            user_id=str(previous["created_by_user_id"]),
+            units=0,
+            succeeded=False,
+        )
     if (
         previous is not None
         and not checkpoint_blocked
@@ -959,7 +966,14 @@ def cancel_first_frame_task_on_drain(conn: BusinessConnection, *, lease: ImageTa
         raise RuntimeError("first-frame task lease was lost")
     from app.usage_billing import finish_source
 
-    finish_source(conn, lease.id, units=0, succeeded=False)
+    finish_source(
+        conn,
+        lease.id,
+        service="first_frame",
+        user_id=lease.created_by_user_id,
+        units=0,
+        succeeded=False,
+    )
     conn.commit()
 
 
@@ -1376,7 +1390,14 @@ def complete_first_frame_task(
             raise RuntimeError("first-frame task lease was lost")
         from app.usage_billing import finish_source
 
-        finish_source(conn, prepared.lease.id, units=len(stored.candidates), succeeded=True)
+        finish_source(
+            conn,
+            prepared.lease.id,
+            service="first_frame",
+            user_id=prepared.lease.created_by_user_id,
+            units=len(stored.candidates),
+            succeeded=True,
+        )
 
     complete_first_frame_generation(
         conn,
@@ -1656,7 +1677,14 @@ def complete_character_sheet_task(
             raise RuntimeError("character-sheet task lease was lost")
         from app.usage_billing import finish_source
 
-        finish_source(conn, prepared.lease.id, units=1, succeeded=True)
+        finish_source(
+            conn,
+            prepared.lease.id,
+            service="character",
+            user_id=prepared.lease.created_by_user_id,
+            units=1,
+            succeeded=True,
+        )
 
     if prepared.operation == "CREATE":
         publication = store_simple_character_publication(
@@ -1992,7 +2020,14 @@ def fail_image_task(
         is not None
     )
     if not keep_reservation:
-        finish_source(conn, lease.id, units=0, succeeded=False)
+        finish_source(
+            conn,
+            lease.id,
+            service="first_frame" if table == "first_frame_tasks" else "character",
+            user_id=lease.created_by_user_id,
+            units=0,
+            succeeded=False,
+        )
     conn.commit()
 
 
@@ -2137,13 +2172,17 @@ class FirstFrameReconcilePlan:
 def _first_frame_billing_closed(
     conn: BusinessConnection, task_id: str, *, lock: bool = False
 ) -> bool:
+    # 同号异主的账单不能用于恢复，也不能误判为无账单的历史手工任务。
     row = conn.execute(
-        "SELECT state FROM billing_operations WHERE service='first_frame' AND source_id=%s "
-        "ORDER BY billing_round DESC LIMIT 1" + (" FOR UPDATE" if lock else ""),
+        "SELECT op.state, op.user_id=task.created_by_user_id AS owned "
+        "FROM billing_operations op JOIN first_frame_tasks task ON task.id=op.source_id "
+        "WHERE op.service='first_frame' AND op.source_id=%s "
+        "ORDER BY owned DESC NULLS LAST, op.billing_round DESC LIMIT 1"
+        + (" FOR UPDATE OF op" if lock else ""),
         (task_id,),
     ).fetchone()
     if row is not None:
-        return str(row["state"]) != "PENDING"
+        return not row["owned"] or str(row["state"]) != "PENDING"
     # 历史手工任务可没有计费项，已授权自动复刻必须绑定原账单。
     return (
         conn.execute(
@@ -2253,6 +2292,7 @@ def apply_first_frame_reconcile(
                 retryable = 1, locked_by = NULL, locked_until = NULL,
                 completed_at = %s, updated_at = %s
             WHERE id = %s AND status = 'SUBMISSION_UNCERTAIN'
+            RETURNING created_by_user_id
             """,
             (
                 detail_code or "IMAGE_TASK_RECONCILE_FAILED",
@@ -2278,7 +2318,14 @@ def apply_first_frame_reconcile(
         # delivered units so the user's wallet is released.
         from app.usage_billing import finish_source
 
-        finish_source(conn, task_id, units=0, succeeded=False)
+        finish_source(
+            conn,
+            task_id,
+            service="first_frame",
+            user_id=str(updated.fetchone()["created_by_user_id"]),
+            units=0,
+            succeeded=False,
+        )
     write_audit(
         conn,
         actor=actor,

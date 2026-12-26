@@ -11,13 +11,14 @@ from fastapi import HTTPException
 
 from app.billing_catalog import (
     SERVICES,
+    VIDEO_SERVICES,
     amount,
     credits_from_snapshot,
     read_tariff,
     retail_snapshot,
     snapshot_discount_rate,
 )
-from app.db_portable import BusinessConnection
+from app.db_portable import BusinessConnection, BusinessRow
 from app.sub_account_permissions import enforce_sub_account_feature
 from app.sub_account_quota import enforce_sub_account_quota
 
@@ -318,14 +319,31 @@ def _ledger(
     )
 
 
-def find_operation(
-    conn: BusinessConnection, source_id: str, *, service: str | None = None
-) -> str | None:
-    row = conn.execute(
-        "SELECT id FROM billing_operations WHERE source_id=%s AND (%s::text IS NULL OR service=%s) "
+def latest_operation(
+    conn: BusinessConnection, source_id: str, *, services: tuple[str, ...], user_id: str | None
+) -> BusinessRow | None:
+    # 轮次仅在同一操作人和业务范围内可比较，子账号使用自己的身份而非付款账号。
+    allowed = list(services) or None
+    row: BusinessRow | None = conn.execute(
+        "SELECT id,state,billing_round,reserved_credits FROM billing_operations "
+        "WHERE source_id=%s AND (%s::text IS NULL OR user_id=%s) "
+        "AND (%s::text[] IS NULL OR service=ANY(%s::text[])) "
         "ORDER BY billing_round DESC LIMIT 1",
-        (source_id, service, service),
+        (source_id, user_id, user_id, allowed, allowed),
     ).fetchone()
+    return row
+
+
+def find_operation(
+    conn: BusinessConnection,
+    source_id: str,
+    *,
+    service: str | None = None,
+    user_id: str | None = None,
+) -> str | None:
+    row = latest_operation(
+        conn, source_id, services=(service,) if service is not None else (), user_id=user_id
+    )
     return str(row["id"]) if row else None
 
 
@@ -428,8 +446,9 @@ def finish_source(
     succeeded: bool,
     cancelled: bool = False,
     service: str | None = None,
+    user_id: str | None = None,
 ) -> int | None:
-    operation_id = find_operation(conn, source_id, service=service)
+    operation_id = find_operation(conn, source_id, service=service, user_id=user_id)
     if operation_id is None:
         return None
     return finish_operation(
@@ -625,7 +644,7 @@ def finalize_pending_operation(
     """
     conn.execute("SAVEPOINT billing_reconcile_item")
     try:
-        if service in {"video_768p", "video_768p_long", "video_2k", "oral"}:
+        if service in VIDEO_SERVICES or service == "oral":
             from app.internal_billing import finalize_internal_billing, finalize_oral_billing
 
             if service == "oral":
