@@ -4,6 +4,7 @@ import { apiBaseUrl, resolveManagedMediaUrl } from "./apiBase";
 import {
   type AdjustmentFilters,
   adjustmentQuery,
+  type CamelFields,
   type GenerationRecordFilters,
   generationRecordsPath,
   getPath,
@@ -11,6 +12,7 @@ import {
   itemPath,
   type JsonBody,
   type JsonResult,
+  type NonNullFields,
   type Route,
 } from "./apiQuery";
 import {
@@ -109,12 +111,7 @@ export type ControlWalletTransaction = WalletTransaction & {
   source_id?: string | null;
 };
 
-export type ControlWalletTransactionPage = {
-  items: ControlWalletTransaction[];
-  total: number;
-  limit: number;
-  offset: number;
-};
+export type ControlWalletTransactionPage = OffsetPage<ControlWalletTransaction>;
 
 export type BillingSettings = Schema["BillingSettingsSnapshot"];
 
@@ -520,7 +517,7 @@ export type CharacterReferenceSelection = Schema["CharacterReferenceSelection"];
 export type SelectCharacterReferencesInput =
   Schema["SelectCharacterReferencesRequest"];
 
-export type FirstFrameModel = "gpt-image-2" | "nano-banana-pro-2k";
+export type FirstFrameModel = GenerateFirstFramesInput["model"];
 
 export type GenerateFirstFramesInput = Omit<
   Schema["EnqueueFirstFramesRequest"],
@@ -604,7 +601,8 @@ export type IdentityUploadIntent = Schema["CreatedIdentityUploadIntent"];
 export type CompletedIdentitySource = Schema["CompletedSourceImage"];
 export type RequiredCharacterViewType =
   Schema["CharacterGenerationTask"]["view_type"];
-export type CharacterReviewDecision = "APPROVED" | "REJECTED";
+export type CharacterReviewDecision =
+  Schema["CharacterAssetReviewRequest"]["decision"];
 
 export type CharacterPersonaInput = Schema["CharacterPersonaCreateRequest"];
 
@@ -687,7 +685,10 @@ export const getStudioStats = workspace.get(
   "读取工作台统计失败",
 );
 
-export type StudioNotificationPreferences = { enabled: boolean };
+export type StudioNotificationPreferences = Pick<
+  StudioMessagePreferences,
+  "enabled"
+>;
 
 /** 通知偏好（C10b）：GET /api/studio/notification-preferences。
  * 未保存过的用户按服务端默认（开启）返回。 */
@@ -929,14 +930,7 @@ export type OralVoiceRecord = {
 };
 
 /** 声音克隆样本语言：普通话与国内方言，键与服务端一致。 */
-export type OralVoiceLanguage =
-  | "zh"
-  | "zh_cantonese"
-  | "zh_sichuanese"
-  | "zh_shanghainese"
-  | "zh_tianjinese"
-  | "zh_zhengzhounese"
-  | "zh_wuhanese";
+export type OralVoiceLanguage = Schema["VoiceCloneRequest"]["language"];
 
 export type OralVoiceSettings = {
   speechRate: number;
@@ -947,11 +941,11 @@ export type OralVoiceSettings = {
 export type OralCloneCreated = { id: string; status: string };
 export type OralConsentCreated = { id: string };
 
-export async function createOralConsent(input: {
-  identityId: string;
-  sourceAssetId: string;
-  purpose: "AVATAR" | "VOICE";
-}): Promise<OralConsentCreated> {
+export async function createOralConsent(
+  input: CamelFields<Omit<Schema["OralConsentRequest"], "purpose">> & {
+    purpose: "AVATAR" | "VOICE";
+  },
+): Promise<OralConsentCreated> {
   return requestApiJson(
     "/api/oral/consents",
     "保存人物素材授权失败",
@@ -1016,14 +1010,9 @@ export async function renameOralVoice(
   );
 }
 
-export async function createOralAvatarClone(input: {
-  identityId: string;
-  title: string;
-  sourceAssetId: string;
-  sourceKind: "VIDEO";
-  consentId: string;
-  idempotencyKey: string;
-}): Promise<OralCloneCreated> {
+export async function createOralAvatarClone(
+  input: CamelFields<Schema["AvatarCloneRequest"]>,
+): Promise<OralCloneCreated> {
   return requestApiJson(
     "/api/oral/avatars",
     "提交口播分身制作失败",
@@ -1038,15 +1027,10 @@ export async function createOralAvatarClone(input: {
   );
 }
 
-export async function createOralVoiceClone(input: {
-  identityId: string;
-  title: string;
-  sourceAssetId: string;
-  consentId: string;
-  idempotencyKey: string;
-  /** 不传时服务端按普通话克隆。 */
-  language?: OralVoiceLanguage;
-}): Promise<OralCloneCreated> {
+/** 未指定语言时，服务端按普通话克隆。 */
+export async function createOralVoiceClone(
+  input: CamelFields<OptionalFields<Schema["VoiceCloneRequest"], "language">>,
+): Promise<OralCloneCreated> {
   return requestApiJson(
     "/api/oral/voices",
     "提交声音克隆失败",
@@ -1124,19 +1108,9 @@ export const deleteOralVoice = workspace.byId<OralCloneDeleted>(
   "DELETE",
 );
 
-export type OralTaskRequest = {
-  identityId: string;
-  avatarId: string;
-  voiceId?: string;
-  mode: "TTS" | "AUDIO";
-  title: string;
-  scriptText?: string;
-  audioAssetId?: string;
-  subtitle?: Record<string, unknown>;
-  idempotencyKey: string;
-  quoteToken?: string;
-  maxCredits?: number;
-};
+export type OralTaskRequest = CamelFields<
+  NonNullFields<Schema["OralTaskRequest"]>
+>;
 
 export type OralTaskCreated = {
   id: string;
@@ -1425,13 +1399,9 @@ export type ReconciliationAnomaly =
   | "paid_without_charge"
   | "charge_without_paid_order";
 
-export type ReconciliationItemsResponse = {
-  anomaly: ReconciliationAnomaly;
-  items: Record<string, unknown>[];
-  total: number;
-  limit: number;
-  offset: number;
-};
+export type ReconciliationItemsResponse = OffsetPage<
+  Record<string, unknown>
+> & { anomaly: ReconciliationAnomaly };
 
 export async function listReconciliationItems(
   anomaly: ReconciliationAnomaly,
@@ -1508,12 +1478,7 @@ export async function updateControlZPaySettings(
 }
 
 export async function updateControlBillingSettings(
-  input: {
-    internal_base_unit_price_fen: number;
-    oral_unit_price_fen: number;
-    min_recharge_fen: number;
-    recharge_step_fen: number;
-  },
+  input: Omit<Schema["BillingSettingsUpdate"], "confirm" | "reason">,
   reason = "更新后台计费配置",
 ): Promise<BillingSettings> {
   return requestControlJson<BillingSettings>(
@@ -1558,11 +1523,7 @@ export async function updateControlRuntimeSettings(
 export async function repairPaidRechargeLedger(
   orderNo: string,
   reason: string,
-): Promise<{
-  order_no: string;
-  outcome: "repaired" | "already_recorded";
-  credits: number;
-}> {
+): Promise<Schema["PaidLedgerRepairResponse"]> {
   return requestControlJson(
     `/api/control/recharge-orders/${encodeURIComponent(orderNo)}/repair-ledger`,
     "补记已支付订单积分失败",
@@ -2821,11 +2782,12 @@ export const listPersonIdentities = workspace.get(
   "读取人物身份失败",
 );
 
-export async function createPersonIdentity(input: {
-  display_name: string;
-  authorization_scope: string[];
-  authorization_expires_at: string | null;
-}): Promise<PersonIdentity> {
+export async function createPersonIdentity(
+  input: RequiredFields<
+    Omit<Schema["PersonIdentityCreateRequest"], "owner_user_id">,
+    "authorization_expires_at"
+  >,
+): Promise<PersonIdentity> {
   return requestApiJson(
     "/api/person-identities",
     "创建人物身份失败",
@@ -2910,11 +2872,7 @@ export const listCharacterAssets = workspace.byId(
 
 export async function generateCharacterAssets(
   versionId: string,
-  input: {
-    idempotency_key: string;
-    candidates_per_view: number;
-    view_types?: RequiredCharacterViewType[];
-  },
+  input: NonNullFields<Schema["CharacterGenerationRequest"]>,
 ): Promise<CharacterGenerationTask[]> {
   return requestApiJson(
     `/api/character-versions/${encodeURIComponent(versionId)}/generate-assets`,
@@ -3077,13 +3035,16 @@ export async function fetchCoverStyles(): Promise<
   return response.items ?? [];
 }
 
-export async function generateCoverFromTemplate(input: {
-  template: string;
-  content: string;
-  avatar?: string;
-  canvasPreset?: "9:16" | "3:4";
-  outputFormat?: "jpg" | "png";
-}): Promise<{ coverId: string; url: string; imageBase64: string }> {
+export async function generateCoverFromTemplate(
+  input: CamelFields<
+    NonNullFields<
+      OptionalFields<
+        Schema["CoverGenerateRequest"],
+        "canvas_preset" | "output_format"
+      >
+    >
+  >,
+): Promise<{ coverId: string; url: string; imageBase64: string }> {
   const response = await requestApiJson<{
     cover_id: string;
     url: string;
@@ -3437,19 +3398,13 @@ export type ScriptRewriteTask = OptionalFields<
     | "SUCCEEDED"
     | "FAILED"
     | "SUBMISSION_UNCERTAIN";
-  ip_profile_snapshot: {
-    display_name: string;
-    role: string;
-    service_scope: string;
-    target_audience: string;
-    expression_style: string;
-    audience_needs?: string;
-    factual_background?: string;
-    sample_script?: string;
-    forbidden_claims?: string;
-
-    profile_version: number;
-  } | null;
+  ip_profile_snapshot: OptionalFields<
+    Schema["ScriptRewriteIpProfileSummary"],
+    | "audience_needs"
+    | "factual_background"
+    | "sample_script"
+    | "forbidden_claims"
+  > | null;
 };
 
 export async function rewriteProjectScript(
@@ -3864,17 +3819,7 @@ export async function renamePersonIdentity(
 
 export async function updateSimpleCharacterProfile(
   identityId: string,
-  profile: {
-    display_name: string;
-    role: string;
-    service_scope: string;
-    target_audience: string;
-    expression_style: string;
-    audience_needs?: string;
-    factual_background?: string;
-    sample_script?: string;
-    forbidden_claims?: string;
-  },
+  profile: NonNullFields<Schema["SimpleCharacterProfileRequest"]>,
 ): Promise<SimpleLibraryEntry> {
   return requestApiJson(
     `/api/simple-characters/identities/${encodeURIComponent(identityId)}/profile`,
@@ -4104,12 +4049,10 @@ export async function listCharacterSceneLooksPage(
 
 export async function createCharacterSceneLook(
   identityId: string,
-  input: {
-    scene_name: string;
-    scene_description: string;
-    costume_description: string;
-    model?: FirstFrameModel;
-  },
+  input: OptionalFields<
+    Omit<Schema["SimpleSceneLookCreateRequest"], "idempotency_key">,
+    "model"
+  >,
   onTask?: (task: CharacterSheetTask) => void,
   newRoundAfterTask?: CharacterTaskTerminalReceipt,
 ): Promise<SimpleSceneLook> {
@@ -5537,12 +5480,9 @@ export async function updateRuntimeSettings(
   );
 }
 
-export async function updateBillingSettings(input: {
-  internal_base_unit_price_fen: number;
-  oral_unit_price_fen: number;
-  min_recharge_fen: number;
-  recharge_step_fen: number;
-}): Promise<BillingSettings> {
+export async function updateBillingSettings(
+  input: Schema["BillingSettingsRequest"],
+): Promise<BillingSettings> {
   return requestAdminJson<BillingSettings>(
     "/api/admin/settings/billing",
     "保存口播价格失败",
@@ -5693,11 +5633,9 @@ async function requestControlJson<T>(
 
 export type WorkspaceSearchKind = "video" | "script" | "person" | "material";
 
-export type StudioMessageCategory =
-  | "task"
-  | "billing"
-  | "announcement"
-  | "security";
+export type StudioMessageCategory = NonNullable<
+  Schema["StudioNotificationPreferences"]["muted"]
+>[number];
 export type StudioMessageTone =
   | "success"
   | "danger"
@@ -5751,18 +5689,18 @@ export const getStudioMessagesSummary = workspace.get<StudioMessagesSummary>(
   "/api/studio/messages/summary",
   "读取未读数失败",
 );
-export function markStudioMessagesRead(payload: {
-  keys?: string[];
-  category?: StudioMessageCategory | "all";
-}) {
-  return requestApiJson<{
-    marked: number;
-    read_before: Record<string, string>;
-  }>("/api/studio/messages/read", "标记已读失败", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+export function markStudioMessagesRead(
+  payload: NonNullFields<Schema["StudioMessagesReadRequest"]>,
+) {
+  return requestApiJson<Schema["StudioMessagesReadResponse"]>(
+    "/api/studio/messages/read",
+    "标记已读失败",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
 }
 export const getStudioMessagePreferences =
   workspace.get<StudioMessagePreferences>(
@@ -7145,12 +7083,7 @@ export async function customerRegister(
 }
 
 export async function customerPasswordLogin(
-  input: {
-    username: string;
-    password: string;
-    device_fingerprint: string;
-    device_platform: string;
-  },
+  input: Omit<Schema["CustomerPasswordLoginRequest"], "takeover">,
   idempotencyKey: string,
 ): Promise<CustomerPasswordSession> {
   const { body } = await customerJson<CustomerPasswordSession>(
@@ -7409,7 +7342,7 @@ export async function customerPasswordState(
 }
 export async function customerSetInitialPassword(
   credential: CustomerSessionCredential,
-  input: { username: string; password: string },
+  input: Schema["CustomerRegistrationRequest"],
   idempotencyKey: string,
 ): Promise<CustomerPasswordState> {
   return (
@@ -7527,17 +7460,10 @@ export async function customerListSubAccounts(
   return body.sub_accounts;
 }
 
+/** 缺省月度额度表示不限额，缺省功能权限表示全部允许。 */
 export async function customerCreateSubAccount(
   credential: CustomerSessionCredential,
-  input: {
-    username: string;
-    display_name: string;
-    password?: string;
-    /** Phase 3a：可选的初始月度额度；缺省 = 不限。 */
-    monthly_quota_credits?: number;
-    /** Phase 3b：可选的初始功能权限；缺省 = 全允许。 */
-    permissions?: CustomerSubAccountPermissions;
-  },
+  input: NonNullFields<Schema["CreateSubAccountRequest"]>,
 ): Promise<CustomerSubAccount> {
   const { body } = await customerJson<CustomerSubAccount>(
     "/api/customer/sub-accounts",
@@ -7546,15 +7472,11 @@ export async function customerCreateSubAccount(
   return body;
 }
 
+/** 角色变更限母账号操作，SUB_ADMIN 可代母账号管理普通子账号。 */
 export async function customerUpdateSubAccount(
   credential: CustomerSessionCredential,
   subAccountId: string,
-  input: {
-    display_name?: string;
-    is_active?: boolean;
-    /** Phase 3b：角色变更（母账号限定）；SUB_ADMIN 可代母账号管理普通子账号。 */
-    account_type?: "SUB" | "SUB_ADMIN";
-  },
+  input: NonNullFields<Schema["UpdateSubAccountRequest"]>,
 ): Promise<CustomerSubAccount> {
   const { body } = await customerJson<CustomerSubAccount>(
     `/api/customer/sub-accounts/${encodeURIComponent(subAccountId)}`,
@@ -7830,7 +7752,7 @@ export async function customerCreateRechargeOrder(
   amountFen: number,
   options: { idempotencyKey: string; packageId?: string; requestId?: string },
 ): Promise<CreatedRechargeOrder> {
-  const payload: { amount_fen: number; package_id?: string } = {
+  const payload: Schema["CreateRechargeOrderRequest"] = {
     amount_fen: amountFen,
   };
   if (options.packageId !== undefined) {
@@ -8061,10 +7983,10 @@ export type AccountDiagnosisHistoryItem = {
   account: AccountDiagnosisAccount | null;
 };
 
-export type ViralPlatform = "douyin" | "wechat_channels" | "xiaohongshu";
+export type ViralPlatform = Schema["ViralImportRequest"]["platform"];
 export type ViralSort = "hot" | "latest";
 /** 搜索时间范围（跨平台中立枚举；两个平台由服务端映射到各自的取值）。 */
-export type ViralSearchTimeRange = "all" | "day" | "week" | "half_year";
+export type ViralSearchTimeRange = Schema["ViralSearchRequest"]["time_range"];
 
 // pushedAt 标记已推送，detailCharged 只反映本账号的历史购买。播放仍走服务端转存。
 export type ViralVideoItem = RequiredFields<
@@ -8134,11 +8056,12 @@ export type ViralStatisticsResponse = Omit<
   "items"
 > & { items: ViralVideoItem[] };
 
-export type ViralImportPurpose = "copy" | "replica";
+export type ViralImportPurpose = Schema["ViralImportRequest"]["purpose"];
 export type ViralLinkResolution = Omit<
   Schema["ViralLinkResolutionResponse"],
   "item"
 > & { item: ViralVideoItem };
+// 历史任务只返回 taskId 或错误文案，缺省 id 和进度字段仍需可读。
 export type ViralImportTask = {
   id?: string;
   taskId?: string;
@@ -8651,12 +8574,11 @@ export async function listPublishAccounts(): Promise<PublishAccountItem[]> {
   ).then((payload) => payload.accounts);
 }
 
-export async function createPublishAccount(input: {
-  platform: PublishAccountItem["platform"];
-  display_name: string;
-  cookie: string;
-  security_sdk?: string;
-}): Promise<PublishAccountItem> {
+export async function createPublishAccount(
+  input: NonNullFields<
+    Omit<Schema["PublishAccountCreateRequest"], "platform">
+  > & { platform: PublishAccountItem["platform"] },
+): Promise<PublishAccountItem> {
   return requestApiJson(
     "/api/studio/publish/accounts",
     "连接发布账号失败",
@@ -8874,7 +8796,7 @@ export async function customerSendEmailBindCode(
 
 export async function customerVerifyEmailBindCode(
   credential: CustomerSessionCredential,
-  input: { email: string; code: string },
+  input: Schema["VerifyBindCodeRequest"],
 ): Promise<CustomerEmailState> {
   return (
     await customerJson<CustomerEmailState>(
@@ -8901,11 +8823,9 @@ export async function customerForgotPassword(
 }
 
 /** 无会话：凭验证码设新密码；成功后服务端撤销该账号全部在线会话。 */
-export async function customerResetPassword(input: {
-  account: string;
-  code: string;
-  newPassword: string;
-}): Promise<CustomerPasswordResetResult> {
+export async function customerResetPassword(
+  input: CamelFields<Schema["ResetPasswordRequest"]>,
+): Promise<CustomerPasswordResetResult> {
   return (
     await customerJson<CustomerPasswordResetResult>(
       "/api/customer/password/reset",
@@ -9060,13 +8980,11 @@ export interface ReplicaPipelineQuote {
 
 export type ReplicaTotalQuote = Schema["ReplicaTotalQuoteResponse"];
 
-export function quoteReplicaTotal(input: {
-  platform: string;
-  videoId: string;
-  characterVersionId: string;
-  projectId?: string;
-  idempotencyKey: string;
-}): Promise<ReplicaTotalQuote> {
+export function quoteReplicaTotal(
+  input: CamelFields<
+    NonNullFields<Omit<Schema["ReplicaTotalQuoteRequest"], "platform">>
+  > & { platform: string },
+): Promise<ReplicaTotalQuote> {
   return requestApiJson(
     "/api/viral/replica-total-quote",
     "复刻总报价获取失败",
@@ -9219,14 +9137,16 @@ export const listReplicaPipelineCharacters = workspace.get<{
   characters: ReplicaPipelineCharacter[];
 }>("/api/viral/replica-pipelines/characters", "人物列表暂不可用");
 
-export function initiateReplicaPipeline(input: {
-  platform: string;
-  videoId: string;
-  characterVersionId: string;
-  idempotencyKey: string;
-  totalQuoteToken?: string;
-  maxTotalCredits?: number;
-}): Promise<{
+export function initiateReplicaPipeline(
+  input: CamelFields<
+    NonNullFields<
+      Omit<
+        Schema["ReplicaPipelineInitiateRequest"],
+        "preprocess_acknowledged" | "platform"
+      >
+    >
+  > & { platform: string },
+): Promise<{
   id: string;
   projectId: string;
   status: string;
@@ -9264,15 +9184,13 @@ export function findActiveReplicaPipeline(
   );
 }
 
-export function initiateUploadedReplicaPipeline(input: {
-  projectId: string;
-  sourceAssetId: string;
-  sourceFilename?: string;
-  characterVersionId: string;
-  idempotencyKey: string;
-  totalQuoteToken?: string;
-  maxTotalCredits?: number;
-}): Promise<{
+export function initiateUploadedReplicaPipeline(
+  input: CamelFields<
+    NonNullFields<
+      Omit<Schema["UploadedReplicaPipelineRequest"], "preprocess_acknowledged">
+    >
+  >,
+): Promise<{
   id: string;
   projectId: string;
   status: string;

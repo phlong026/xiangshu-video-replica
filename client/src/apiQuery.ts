@@ -1,5 +1,16 @@
 import type { paths } from "./generated/api";
 
+// 旧调用方用省略表示缺省，不能把服务端可空字段扩大为允许显式 null。
+export type NonNullFields<T> = { [K in keyof T]: Exclude<T[K], null> };
+
+// 只映射请求顶层的字段名。传输层继续显式处理缺省、清空和幂等键。
+type CamelKey<S extends string> = S extends `${infer Head}_${infer Tail}`
+  ? `${Head}${Capitalize<CamelKey<Tail>>}`
+  : S;
+export type CamelFields<T> = {
+  [K in keyof T as CamelKey<K & string>]: T[K];
+};
+
 type Method = "get" | "post" | "patch" | "delete";
 // 工厂只接受无参数或单参数路径，保留既有 :id 写法并关联到对应操作。
 type Routes<M extends Method> = {

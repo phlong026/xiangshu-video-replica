@@ -19,7 +19,9 @@ import {
   clearAdminCsrfToken,
   getAdminCsrfToken,
   notifyAdminSessionExpired,
+  type OffsetPage,
   type OptionalFields,
+  type TrainingMaterialFolder as PublicTrainingFolder,
   type RequiredFields,
   resolveManagedMediaUrl,
   setAdminCsrfToken,
@@ -28,6 +30,7 @@ import { apiBaseUrl } from "./apiBase";
 import {
   type AdjustmentFilters,
   adjustmentQuery,
+  type CamelFields,
   type GenerationRecordFilters,
   type GenerationRecordListOptions,
   generationRecordsPath,
@@ -35,11 +38,18 @@ import {
   type ItemPath,
   itemPath,
   type JsonBody,
+  type NonNullFields,
 } from "./apiQuery";
 import { createControlRequest } from "./controlRequest";
 import type { components } from "./generated/api";
 
 type Schema = components["schemas"];
+// 管理写入统一注入确认和操作原因，表单只提供业务字段。
+type AdminFields<T> = Omit<T, keyof Schema["AdminWriteContract"]>;
+type AdminForm<T> = CamelFields<AdminFields<T>> & {
+  reason: Schema["AdminWriteContract"]["reason"];
+  idempotencyKey?: string;
+};
 
 export async function getCustomerPricing(): Promise<CustomerPricing> {
   const response = await requestControl(
@@ -180,13 +190,11 @@ export function updateCustomerPaymentBilling(
   );
 }
 export function updateCustomerPaymentZPay(
-  input: {
-    pid: string;
-    key?: string;
-    enabled_channels: Array<"alipay" | "wxpay">;
-    /** F4：换绑影响面显式确认（pid 变更/渠道收窄 + 在途单>0 时后端要求）。 */
-    rotation_acknowledged?: boolean;
-  },
+  // 换绑或渠道收窄且存在在途单时，后端要求显式确认影响面。
+  input: OptionalFields<
+    NonNullFields<AdminFields<Schema["ZPaySettingsUpdate"]>>,
+    "rotation_acknowledged"
+  >,
   reason: string,
   key?: string,
 ): Promise<ControlSettings["zpay"]> {
@@ -407,13 +415,6 @@ export type AdminRechargeOrder = OptionalFields<
 
 export type AdminWalletTransaction = Schema["ControlWalletTransaction"];
 
-interface AdminListPage<T> {
-  items: T[];
-  total: number;
-  limit: number;
-  offset: number;
-}
-
 export async function listAdminRechargeOrders(
   options: {
     status?: string;
@@ -426,7 +427,7 @@ export async function listAdminRechargeOrders(
     limit?: number;
     offset?: number;
   } = {},
-): Promise<AdminListPage<AdminRechargeOrder>> {
+): Promise<OffsetPage<AdminRechargeOrder>> {
   const params = new URLSearchParams({
     limit: String(options.limit ?? 50),
     offset: String(options.offset ?? 0),
@@ -456,7 +457,7 @@ export async function listAdminWalletTransactions(
     limit?: number;
     offset?: number;
   } = {},
-): Promise<AdminListPage<AdminWalletTransaction>> {
+): Promise<OffsetPage<AdminWalletTransaction>> {
   const params = new URLSearchParams({
     limit: String(options.limit ?? 50),
     offset: String(options.offset ?? 0),
@@ -626,12 +627,7 @@ export type ActivationCodeDevice = {
   revoked_at: string | null;
 };
 
-export type ActivationCodePage = {
-  items: ActivationCodeListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-};
+export type ActivationCodePage = OffsetPage<ActivationCodeListItem>;
 
 export type ActivationBatchResult = {
   batch_id: string;
@@ -773,15 +769,10 @@ export function renewSoftwareLicense(id: string, reason: string, key: string) {
 }
 
 export async function createActivationCodeBatch(
-  input: {
-    name: string;
-    face_value_fen: number;
-    credits: number;
-    quantity: number;
-    activation_expires_at: string;
-    confirm_grant?: boolean;
-    reason: string;
-  },
+  input: OptionalFields<
+    Omit<Schema["BatchCreateRequest"], "confirm">,
+    "confirm_grant"
+  >,
   idempotencyKey?: string,
 ): Promise<ActivationBatchResult> {
   return adminWrite<ActivationBatchResult>(
@@ -859,12 +850,7 @@ export const revealActivationCode = adminAction<ActivationCodeRevealResult>(
 
 export async function deliverActivationCode(
   codeId: string,
-  input: {
-    channel: string;
-    external_order_ref?: string;
-    recipient_ref?: string;
-    reason: string;
-  },
+  input: NonNullFields<Omit<Schema["DeliverRequest"], "confirm">>,
   idempotencyKey?: string,
 ): Promise<ActivationDeliverResult> {
   return adminWrite<ActivationDeliverResult>(
@@ -1025,11 +1011,7 @@ export interface CustomerListItem {
   low_balance?: boolean | null;
 }
 
-export interface CustomerListResponse {
-  items: CustomerListItem[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface CustomerListResponse extends OffsetPage<CustomerListItem> {
   attention_counts?: {
     low_balance: number | null;
     recent_failure: number;
@@ -1283,13 +1265,12 @@ export interface BatchAnnotationResult {
  * setOwner=false 表示不动负责人；setOwner=true 且 ownerUserId=null 表示清空。
  */
 export function batchAnnotateCustomers(
-  input: {
-    userIds: string[];
-    addTags: string[];
-    removeTags: string[];
-    setOwner: boolean;
-    ownerUserId: string | null;
-  },
+  input: CamelFields<
+    RequiredFields<
+      AdminFields<Schema["CustomerBatchAnnotationRequest"]>,
+      "owner_user_id"
+    >
+  >,
   reason: string,
   idempotencyKey?: string,
 ): Promise<BatchAnnotationResult> {
@@ -1314,7 +1295,10 @@ export function batchAnnotateCustomers(
  */
 export function updateCustomerAnnotation(
   userId: string,
-  fields: { tags: string[]; note: string; owner_user_id: string | null },
+  fields: RequiredFields<
+    AdminFields<Schema["CustomerAnnotationUpdateRequest"]>,
+    "owner_user_id"
+  >,
   reason: string,
   idempotencyKey?: string,
 ): Promise<CustomerAnnotation> {
@@ -1366,11 +1350,7 @@ export interface DeviceSummary {
   frequent_swaps_24h?: number;
 }
 
-export interface DeviceListResponse {
-  items: DeviceListItem[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface DeviceListResponse extends OffsetPage<DeviceListItem> {
   summary?: DeviceSummary;
 }
 
@@ -1474,12 +1454,8 @@ export async function listAllAdminAdjustments(
   );
 }
 
-export interface AdjustmentListResponse {
-  items: AdjustmentListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export interface AdjustmentListResponse
+  extends OffsetPage<AdjustmentListItem> {}
 
 // --- M2 公告与消息中心（ADM-09）---------------------------------------------
 
@@ -1501,13 +1477,9 @@ export interface AnnouncementItem {
   read?: boolean;
 }
 
-export interface AnnouncementPage {
-  items: AnnouncementItem[];
-  total: number;
+export interface AnnouncementPage extends OffsetPage<AnnouncementItem> {
   /** 触达率分母：当前启用的客户数。 */
   audience_total: number;
-  limit: number;
-  offset: number;
 }
 
 export async function listAnnouncements(
@@ -1523,16 +1495,11 @@ export async function listAnnouncements(
   );
 }
 
-export async function createAnnouncement(input: {
-  title: string;
-  body: string;
-  tone: string;
-  pinned: boolean;
-  startsAt?: string;
-  endsAt?: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createAnnouncement(
+  input: AdminForm<
+    OptionalFields<Schema["AnnouncementCreateRequest"], "starts_at" | "ends_at">
+  >,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/announcements",
     {
@@ -1598,13 +1565,7 @@ export async function deleteAnnouncement(input: {
 // --- 平台培训素材库（2026-12-23 改版：外链跳转 + 多级文件夹）------------------
 
 /** 管理端文件夹树节点（扁平列表；parent_id 空串 = 顶层）。 */
-export interface TrainingMaterialFolder {
-  id: string;
-  title: string;
-  parent_id: string;
-  sort_order: number;
-  material_count: number;
-}
+export interface TrainingMaterialFolder extends PublicTrainingFolder {}
 
 export interface TrainingMaterialItem {
   id: string;
@@ -1623,13 +1584,9 @@ export interface TrainingMaterialItem {
   updated_at: string;
 }
 
-export interface TrainingMaterialPage {
-  items: TrainingMaterialItem[];
+export interface TrainingMaterialPage extends OffsetPage<TrainingMaterialItem> {
   folders: TrainingMaterialFolder[];
   tag_facet: string[];
-  total: number;
-  limit: number;
-  offset: number;
 }
 
 export async function listTrainingMaterials(
@@ -1682,17 +1639,9 @@ export async function updateDisplaySetting(input: {
 }
 
 /** 新增外链素材：只保存标题/说明/标签/分类/排序/跳转网址，不上传文件。 */
-export async function createTrainingMaterial(input: {
-  title: string;
-  description: string;
-  tags: string[];
-  externalUrl: string;
-  folderId?: string | null;
-  sortOrder: number;
-  visible: boolean;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createTrainingMaterial(
+  input: AdminForm<Schema["TrainingMaterialCreateRequest"]>,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/training-materials",
     {
@@ -1711,19 +1660,18 @@ export async function createTrainingMaterial(input: {
   );
 }
 
+type TrainingMaterialPatch = Partial<
+  NonNullFields<Schema["TrainingMaterialUpdateRequest"]>
+>;
+
 /** 部分更新：未传的字段保持不变；externalUrl/folderId 显式传 null 表示清空/移出。 */
-export async function updateTrainingMaterial(input: {
-  id: string;
-  title?: string;
-  description?: string;
-  tags?: string[];
-  externalUrl?: string | null;
-  folderId?: string | null;
-  sortOrder?: number;
-  visible?: boolean;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function updateTrainingMaterial(
+  input: Omit<AdminForm<TrainingMaterialPatch>, "externalUrl" | "folderId"> & {
+    id: string;
+    externalUrl?: string | null;
+    folderId?: string | null;
+  },
+): Promise<{ id: string }> {
   const payload: Record<string, unknown> = {
     title: input.title ?? "",
     description: input.description ?? "",
@@ -1758,13 +1706,11 @@ export async function deleteTrainingMaterial(input: {
   );
 }
 
-export async function createTrainingMaterialFolder(input: {
-  title: string;
-  parentId?: string | null;
-  sortOrder?: number;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createTrainingMaterialFolder(
+  input: AdminForm<
+    OptionalFields<Schema["TrainingMaterialFolderCreateRequest"], "sort_order">
+  >,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/training-materials/folders",
     {
@@ -1779,14 +1725,11 @@ export async function createTrainingMaterialFolder(input: {
   );
 }
 
-export async function updateTrainingMaterialFolder(input: {
-  id: string;
-  title?: string;
-  parentId?: string | null;
-  sortOrder?: number;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function updateTrainingMaterialFolder(
+  input: AdminForm<
+    Partial<Omit<Schema["TrainingMaterialFolderUpdateRequest"], "sort_order">>
+  > & { id: string; sortOrder?: number },
+): Promise<{ id: string }> {
   const payload: Record<string, unknown> = {};
   if (input.title !== undefined) payload.title = input.title;
   if ("parentId" in input) payload.parent_id = input.parentId ?? null;
@@ -1955,11 +1898,8 @@ export interface AdminReplicaPipelineItem {
   finishedAt: string | null;
 }
 
-export interface AdminReplicaPipelines {
-  items: AdminReplicaPipelineItem[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface AdminReplicaPipelines
+  extends OffsetPage<AdminReplicaPipelineItem> {
   statusCounts: Record<string, number>;
 }
 
@@ -2002,14 +1942,7 @@ export interface PublishStatsItem {
 
 export async function listPublishStats(
   options: { username?: string; limit?: number; offset?: number } = {},
-): Promise<{
-  enabled: boolean;
-  items: PublishStatsItem[];
-  total: number;
-  rule: string;
-  limit: number;
-  offset: number;
-}> {
+): Promise<OffsetPage<PublishStatsItem> & { enabled: boolean; rule: string }> {
   return adminRead(
     getPath(
       "/api/control/publish-stats",
@@ -2151,12 +2084,7 @@ export async function listSupportTickets(
     limit?: number;
     offset?: number;
   } = {},
-): Promise<{
-  items: SupportTicket[];
-  total: number;
-  limit: number;
-  offset: number;
-}> {
+): Promise<OffsetPage<SupportTicket>> {
   return adminRead(
     getPath(
       "/api/control/support-tickets",
@@ -2174,15 +2102,11 @@ export async function listSupportTickets(
   );
 }
 
-export async function createSupportTicket(input: {
-  targetUserId: string;
-  category: string;
-  summary: string;
-  priority?: string;
-  relatedRef?: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createSupportTicket(
+  input: AdminForm<
+    OptionalFields<Schema["TicketCreateRequest"], "priority" | "related_ref">
+  >,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/support-tickets",
     {
@@ -2198,15 +2122,9 @@ export async function createSupportTicket(input: {
   );
 }
 
-export async function updateSupportTicket(input: {
-  id: string;
-  status?: string;
-  resolution?: string;
-  priority?: string;
-  handlerUserId?: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function updateSupportTicket(
+  input: AdminForm<Partial<Schema["TicketUpdateRequest"]>> & { id: string },
+): Promise<{ id: string }> {
   return adminWrite(
     `/api/control/support-tickets/${encodeURIComponent(input.id)}`,
     {
@@ -2247,12 +2165,7 @@ export interface RefundListItem {
   note: string;
 }
 
-export interface RefundListResponse {
-  items: RefundListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export interface RefundListResponse extends OffsetPage<RefundListItem> {}
 
 export async function listRefunds(
   options: {
@@ -2368,12 +2281,8 @@ export interface CustomerSessionListItem {
   device_status: string;
 }
 
-export interface CustomerSessionListResponse {
-  items: CustomerSessionListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export interface CustomerSessionListResponse
+  extends OffsetPage<CustomerSessionListItem> {}
 
 export interface CustomerSessionListOptions {
   status?: string;
@@ -2486,12 +2395,7 @@ export interface AuditLogItem {
   change_summary?: string;
 }
 
-export interface AuditLogResponse {
-  items: AuditLogItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export interface AuditLogResponse extends OffsetPage<AuditLogItem> {}
 
 export interface AuditLogOptions {
   scope?: "admin" | "customer" | "all";
@@ -2523,14 +2427,14 @@ export async function getGenerationRecordHistory(
   recordType: string,
   recordId: string,
   offset = 0,
-): Promise<{
-  items: { id: string; before: string | null; after: string; at: string }[];
-  total: number;
-  limit: number;
-  offset: number;
-  measurementStartedAt: string;
-  historyRule: string;
-}> {
+): Promise<
+  OffsetPage<{
+    id: string;
+    before: string | null;
+    after: string;
+    at: string;
+  }> & { measurementStartedAt: string; historyRule: string }
+> {
   return adminRead(
     `/api/control/generation-records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}/history?limit=20&offset=${offset}`,
     "读取状态历史失败",
@@ -2763,7 +2667,7 @@ export function updateRegistrationBonusSettings(
 // 团队与权限（方案 P2-4）—— /api/control/team，全部为超级管理员专属
 // ---------------------------------------------------------------------------
 
-export type TeamRole = "admin" | "auditor";
+export type TeamRole = Schema["TeamMemberCreateRequest"]["role"];
 
 export interface TeamMember {
   user_id: string;
@@ -2784,22 +2688,15 @@ export interface TeamMember {
 }
 
 /** 可分配给管理员的角色模板；超管由标记决定、审计员由角色决定。 */
-export type AssignableTemplate = "operations" | "finance" | "content";
+export type AssignableTemplate = NonNullable<
+  Schema["TeamMemberCreateRequest"]["template"]
+>;
 
-export interface TeamMemberCreateFields {
-  username: string;
-  display_name: string;
-  role: TeamRole;
-  password: string;
-  template?: AssignableTemplate;
-}
+export interface TeamMemberCreateFields
+  extends NonNullFields<AdminFields<Schema["TeamMemberCreateRequest"]>> {}
 
-export interface TeamMemberUpdateFields {
-  display_name?: string;
-  is_active?: boolean;
-  is_super_admin?: boolean;
-  template?: AssignableTemplate;
-}
+export interface TeamMemberUpdateFields
+  extends NonNullFields<AdminFields<Schema["TeamMemberUpdateRequest"]>> {}
 
 export function listTeamMembers(): Promise<{ items: TeamMember[] }> {
   return adminRead<{ items: TeamMember[] }>(
@@ -3162,13 +3059,9 @@ export async function createCustomerAdjustment(
 // 客户权益：代客开通套餐（线下已付款）与手工折扣
 // ---------------------------------------------------------------------------
 
-export interface PackageGrantInput {
-  packageId: string;
-  /** 操作员确认时看到的套餐版本；服务端版本不同即 409，避免按改过的套餐开通。 */
-  packageVersion: number;
-  /** 线下收款凭证号（转账流水号等）。 */
-  sourceDocumentRef: string;
-}
+/** 套餐版本按操作员确认时的版本提交，版本不符返回 409。收款凭证号取线下流水号等。 */
+export interface PackageGrantInput
+  extends CamelFields<AdminFields<Schema["PackageGrantRequest"]>> {}
 
 export interface PackageGrantResult {
   adjustment_id: string;
@@ -3236,11 +3129,10 @@ export async function listCustomerDiscounts(
   return body.items;
 }
 
-export interface ManualDiscountInput {
+/** validUntil 使用 ISO 时间，null 表示永久有效。 */
+export interface ManualDiscountInput
+  extends CamelFields<Required<AdminFields<Schema["ManualDiscountRequest"]>>> {
   discountRate: string;
-  applicableInterfaces: string[];
-  /** ISO 时间；null = 永久有效。 */
-  validUntil: string | null;
 }
 
 /** POST /api/control/customers/{user_id}/discounts（替换该客户当前的专项折扣）。 */
@@ -3726,15 +3618,9 @@ export async function adminResolveViralLink(
 }
 
 /** 确认弹窗回传的覆盖字段：留空的字段不传（沿用解析结果）。 */
-export type AdminViralLinkOverrides = {
-  title?: string;
-  author?: string;
-  likes?: number;
-  comments?: number;
-  shares?: number;
-  collects?: number;
-  tags?: string[];
-};
+export type AdminViralLinkOverrides = NonNullFields<
+  Omit<AdminFields<Schema["ViralAdminLinkImportRequest"]>, "url">
+>;
 
 /**
  * 管理端粘贴链接采集：解析（抖音 / 小红书 / 视频号）→ 入内容池 → 入队媒体
@@ -4082,11 +3968,10 @@ export async function exportSummaryReportCsv(
   return { filename, bytes: blob.size };
 }
 
-export type ViralOperationEstimateRequest = {
-  action: "search" | "prepare" | "statistics" | "feature" | "archive" | "push";
-  platform?: "douyin" | "wechat_channels";
-  items?: Pick<CollectedViralVideo, "platform" | "video_id">[];
-};
+export type ViralOperationEstimateRequest = OptionalFields<
+  Omit<Schema["OperationEstimateRequest"], "items">,
+  "platform"
+> & { items?: Pick<CollectedViralVideo, "platform" | "video_id">[] };
 export type ViralOperationEstimate = {
   snapshot: string;
   unitCostFen: number | null;
@@ -4141,11 +4026,8 @@ export interface AdminDiagnosisReport {
   completed_at: string | null;
 }
 
-export interface AdminDiagnosisReportPage {
-  items: AdminDiagnosisReport[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface AdminDiagnosisReportPage
+  extends OffsetPage<AdminDiagnosisReport> {
   statusCounts: Record<string, number>;
 }
 
