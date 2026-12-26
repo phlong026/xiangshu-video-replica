@@ -39,6 +39,8 @@ import {
   itemPath,
   type JsonBody,
   type NonNullFields,
+  type QueryFields,
+  type QueryOptions,
 } from "./apiQuery";
 import { createControlRequest } from "./controlRequest";
 import type { components } from "./generated/api";
@@ -416,16 +418,8 @@ export type AdminRechargeOrder = OptionalFields<
 export type AdminWalletTransaction = Schema["ControlWalletTransaction"];
 
 export async function listAdminRechargeOrders(
-  options: {
+  options: Omit<QueryOptions<"/api/control/recharge-orders">, "status"> & {
     status?: string;
-    orderNo?: string;
-    userId?: string;
-    username?: string;
-    channel?: string;
-    createdFrom?: string;
-    createdTo?: string;
-    limit?: number;
-    offset?: number;
   } = {},
 ): Promise<OffsetPage<AdminRechargeOrder>> {
   const params = new URLSearchParams({
@@ -448,14 +442,8 @@ export async function listAdminRechargeOrders(
 }
 
 export async function listAdminWalletTransactions(
-  options: {
-    userId?: string;
-    username?: string;
+  options: Omit<QueryOptions<"/api/control/wallet-transactions">, "type"> & {
     type?: string;
-    createdFrom?: string;
-    createdTo?: string;
-    limit?: number;
-    offset?: number;
   } = {},
 ): Promise<OffsetPage<AdminWalletTransaction>> {
   const params = new URLSearchParams({
@@ -721,7 +709,7 @@ export function getSoftwareLicenses(
 }
 
 export function issueSoftwareLicense(
-  fields: { authorization_years: number; activation_expires_at: string },
+  fields: AdminFields<Schema["IssueSoftwareLicense"]>,
   key: string,
 ) {
   return adminWrite<{ id: string }>(
@@ -820,16 +808,7 @@ export async function listActivationCodes({
   include_archived,
   limit = 50,
   offset = 0,
-}: {
-  batch_id?: string;
-  status?: string;
-  /** 服务端搜索：匹配掩码码或绑定用户名（A9）。 */
-  search?: string;
-  /** C7：true 时回看已归档码（归档只隐藏，不删史）。 */
-  include_archived?: boolean;
-  limit?: number;
-  offset?: number;
-} = {}): Promise<ActivationCodePage> {
+}: QueryFields<"/api/control/activation-codes"> = {}): Promise<ActivationCodePage> {
   return adminRead(
     getPath("/api/control/activation-codes", {
       batch_id,
@@ -1020,25 +999,10 @@ export interface CustomerListResponse extends OffsetPage<CustomerListItem> {
   low_balance_threshold?: number | null;
 }
 
-export interface CustomerListOptions {
-  userId?: string;
-  limit?: number;
-  offset?: number;
-  /** 关键字而非严格用户名：服务端同时匹配 username 与 display_name（公司名称）。 */
+// 负责人传 "none" 表示未分配，用户名同时匹配公司名称。
+export interface CustomerListOptions
+  extends Omit<QueryOptions<"/api/control/customers">, "username"> {
   username_filter?: string;
-  status?: string;
-  createdFrom?: string;
-  createdTo?: string;
-  balanceMin?: number;
-  balanceMax?: number;
-  /** 排序（方案 P1）：激活时间（默认）/ 累计充值 / 本月消耗 / 最近活跃。 */
-  sort?: "activated" | "recharge" | "month_consumed" | "last_active";
-  direction?: "asc" | "desc";
-  attention?: "low_balance" | "recent_failure" | "inactive" | "";
-  lowBalanceThreshold?: number;
-  /** 按标签 / 负责人筛选（整改 T30）；负责人传 "none" 表示未分配。 */
-  tag?: string;
-  ownerUserId?: string;
 }
 
 /**
@@ -1354,14 +1318,12 @@ export interface DeviceListResponse extends OffsetPage<DeviceListItem> {
   summary?: DeviceSummary;
 }
 
-export interface DeviceListOptions {
+export interface DeviceListOptions
+  extends Omit<
+    QueryOptions<"/api/control/devices">,
+    "activationCodeId" | "status"
+  > {
   status?: string;
-  platform?: string;
-  userId?: string;
-  limit?: number;
-  offset?: number;
-  keyword?: string;
-  attention?: "online" | "offline" | "at_slot_limit" | "frequent_swaps_24h";
 }
 
 /**
@@ -1483,7 +1445,7 @@ export interface AnnouncementPage extends OffsetPage<AnnouncementItem> {
 }
 
 export async function listAnnouncements(
-  options: { includeOffline?: boolean; limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/control/announcements"> = {},
 ): Promise<AnnouncementPage> {
   return adminRead(
     getPath("/api/control/announcements", {
@@ -1516,19 +1478,14 @@ export async function createAnnouncement(
   );
 }
 
-export async function updateAnnouncement(input: {
-  id: string;
-  pinned?: boolean;
-  title?: string;
-  body?: string;
-  tone?: string;
-  startsAt?: string;
-  endsAt?: string;
-  /** 把失效时间改回「不限」；endsAt 留空只表示不修改。 */
-  clearEndsAt?: boolean;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+/** clearEndsAt 把失效时间改回「不限」，endsAt 留空只表示不修改。 */
+export async function updateAnnouncement(
+  input: AdminForm<
+    Partial<NonNullFields<Schema["AnnouncementUpdateRequest"]>>
+  > & {
+    id: string;
+  },
+): Promise<{ id: string }> {
   return adminWrite(
     `/api/control/announcements/${encodeURIComponent(input.id)}`,
     {
@@ -1590,15 +1547,7 @@ export interface TrainingMaterialPage extends OffsetPage<TrainingMaterialItem> {
 }
 
 export async function listTrainingMaterials(
-  options: {
-    includeHidden?: boolean;
-    folderId?: string;
-    tag?: string;
-    /** 标题/说明模糊搜索（服务端 ILIKE）。 */
-    search?: string;
-    limit?: number;
-    offset?: number;
-  } = {},
+  options: QueryOptions<"/api/control/training-materials"> = {},
 ): Promise<TrainingMaterialPage> {
   return adminRead(
     getPath("/api/control/training-materials", {
@@ -1806,12 +1755,9 @@ export async function getCustomerOpsParams(): Promise<CustomerOpsParams> {
   return adminRead("/api/control/customer-ops-params", "读取运营参数失败");
 }
 
-export async function updateCustomerOpsParams(input: {
-  lowBalanceThreshold: number;
-  healthAlertScore: number;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<CustomerOpsParams> {
+export async function updateCustomerOpsParams(
+  input: AdminForm<Schema["CustomerOpsParamsRequest"]>,
+): Promise<CustomerOpsParams> {
   return adminWrite(
     "/api/control/customer-ops-params",
     {
@@ -1826,7 +1772,7 @@ export async function updateCustomerOpsParams(input: {
 }
 
 export async function listCustomerLifecycle(
-  options: { stage?: string; limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/control/customers/lifecycle"> = {},
 ): Promise<CustomerLifecycleResponse> {
   return adminRead(
     getPath(
@@ -1903,12 +1849,9 @@ export interface AdminReplicaPipelines
   statusCounts: Record<string, number>;
 }
 
-export async function listAdminReplicaPipelines(options?: {
-  status?: string;
-  q?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<AdminReplicaPipelines> {
+export async function listAdminReplicaPipelines(
+  options?: QueryOptions<"/api/control/replica-pipelines">,
+): Promise<AdminReplicaPipelines> {
   return adminRead(
     getPath("/api/control/replica-pipelines", {
       status: options?.status,
@@ -1941,7 +1884,7 @@ export interface PublishStatsItem {
 }
 
 export async function listPublishStats(
-  options: { username?: string; limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/control/publish-stats"> = {},
 ): Promise<OffsetPage<PublishStatsItem> & { enabled: boolean; rule: string }> {
   return adminRead(
     getPath(
@@ -2075,15 +2018,7 @@ export async function listTicketHandlers(): Promise<{
 }
 
 export async function listSupportTickets(
-  options: {
-    status?: string;
-    category?: string;
-    username?: string;
-    /** 客户编号，精确匹配（客户详情「工单」页签用）。 */
-    userId?: string;
-    limit?: number;
-    offset?: number;
-  } = {},
+  options: QueryOptions<"/api/control/support-tickets"> = {},
 ): Promise<OffsetPage<SupportTicket>> {
   return adminRead(
     getPath(
@@ -2168,11 +2103,8 @@ export interface RefundListItem {
 export interface RefundListResponse extends OffsetPage<RefundListItem> {}
 
 export async function listRefunds(
-  options: {
-    targetUsername?: string;
+  options: Omit<QueryOptions<"/api/control/refunds">, "executed"> & {
     executed?: "" | "pending" | "done";
-    limit?: number;
-    offset?: number;
   } = {},
 ): Promise<RefundListResponse> {
   return adminRead(
@@ -2211,11 +2143,8 @@ export async function markRefundExecution(input: {
   );
 }
 
-export interface AdjustmentListOptions {
-  limit?: number;
-  offset?: number;
-  sort?: "asc" | "desc";
-}
+export interface AdjustmentListOptions
+  extends QueryOptions<"/api/control/customers/{user_id}/adjustments"> {}
 
 /**
  * Fetch the adjustment history for a specific user with offset-based pagination.
@@ -2284,11 +2213,8 @@ export interface CustomerSessionListItem {
 export interface CustomerSessionListResponse
   extends OffsetPage<CustomerSessionListItem> {}
 
-export interface CustomerSessionListOptions {
-  status?: string;
-  limit?: number;
-  offset?: number;
-}
+export interface CustomerSessionListOptions
+  extends QueryOptions<"/api/control/customers/{user_id}/sessions"> {}
 
 /**
  * Overview of every currently live customer session (A11).
@@ -2296,7 +2222,7 @@ export interface CustomerSessionListOptions {
  * GET /api/control/customer-sessions/live?limit=&offset=
  */
 export async function listLiveSessions(
-  options: { keyword?: string; limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/control/customer-sessions/live"> = {},
 ): Promise<CustomerSessionListResponse> {
   return adminRead(
     getPath(
@@ -2397,20 +2323,8 @@ export interface AuditLogItem {
 
 export interface AuditLogResponse extends OffsetPage<AuditLogItem> {}
 
-export interface AuditLogOptions {
-  scope?: "admin" | "customer" | "all";
-  eventType?: string;
-  /** 方案 P1：分组筛选，逗号分隔多组（funds,login）；服务端映射成事件集合。 */
-  eventGroup?: string;
-  actorUserId?: string;
-  targetUserId?: string;
-  actorUsername?: string;
-  targetUsername?: string;
-  createdFrom?: string;
-  createdTo?: string;
-  limit?: number;
-  offset?: number;
-}
+export interface AuditLogOptions
+  extends QueryOptions<"/api/control/audit-log"> {}
 
 /**
  * Fetch the unified audit trail (A10: five audited surfaces UNIONed) with
@@ -2753,15 +2667,11 @@ export type AdminExternalCallList = Schema["ExternalCallList"];
 export type AdminExternalCallResponse = Schema["ExternalCallResponse"];
 
 export type GlobalExternalCallPage = Schema["GlobalExternalCallPage"];
-export type GlobalExternalCallFilters = {
-  provider?: string;
-  endpoint?: string;
+export type GlobalExternalCallFilters = Omit<
+  QueryFields<"/api/control/external-calls">,
+  "outcome"
+> & {
   outcome?: string;
-  task_ref?: string;
-  created_from?: string;
-  created_to?: string;
-  offset?: number;
-  limit?: number;
 };
 
 export async function listGlobalExternalCalls(
@@ -2925,7 +2835,7 @@ export type AdminAnalysisDiagnostics = Schema["AnalysisDiagnosticsResponse"];
 
 /** P1-8 失败诊断：按任务编号或问题编号取单个拆解任务的重试历史。 */
 export async function getAdminAnalysisDiagnostics(
-  options: { taskId?: string; requestId?: string } = {},
+  options: QueryOptions<"/api/control/analysis-diagnostics"> = {},
 ): Promise<AdminAnalysisDiagnostics> {
   return adminRead(
     getPath("/api/control/analysis-diagnostics", {
@@ -2940,15 +2850,14 @@ export async function getAdminAnalysisDiagnostics(
 // T23 — Admin adjustment write (ADM-02)
 // ---------------------------------------------------------------------------
 
-export interface AdjustmentWriteInput {
-  sourceDocumentType: string;
-  sourceDocumentRef: string;
-  /** 负数调账绑定的原已付款充值订单号，不是审批单号。 */
-  originalRechargeOrderNo?: string;
-  credits: number;
-  /** 同一业务操作跨重试、刷新和操作员保持不变。 */
-  operationId?: string;
-}
+// 负数调账须绑定原充值订单号，同次重试沿用操作编号。
+export interface AdjustmentWriteInput
+  extends CamelFields<
+    OptionalFields<
+      AdminFields<Schema["AdjustmentRequest"]>,
+      "operation_id" | "original_recharge_order_no"
+    >
+  > {}
 
 export interface AdjustmentRefundFunding {
   original_recharge_order_id: string;
@@ -3346,13 +3255,7 @@ export type CollectedViralVideo = {
   created_at: string;
   homepage_live?: boolean;
   homepage_pending?: boolean;
-  content_state?:
-    | "pending_prepare"
-    | "prepare_failed"
-    | "ready"
-    | "featured"
-    | "removed"
-    | "blocked";
+  content_state?: QueryFields<"/api/control/viral/videos">["content_state"];
   customer_visible?: boolean;
   homepage_featured: boolean;
   collection_published: boolean;
@@ -3367,7 +3270,9 @@ export type CollectedViralVideo = {
 };
 
 /** 列表状态分段：与后端 `status` 查询参数一一对应，服务端过滤后再分页。 */
-export type CollectedViralStatus = "ready" | "pending" | "failed" | "featured";
+export type CollectedViralStatus = NonNullable<
+  QueryFields<"/api/control/viral/videos">["status"]
+>;
 
 /**
  * 封面地址绝对化：服务端只给站内代理路径 `/api/viral/covers/...`（源站签名
@@ -3380,25 +3285,12 @@ function withManagedCover<T extends { cover_url?: string | null }>(item: T): T {
     : item;
 }
 
-export async function listCollectedViralVideos(options: {
-  platform?: string;
-  status?: CollectedViralStatus;
-  category?: string;
-  uncategorized?: boolean;
-  cohortStage?: "collected" | "prepared" | "homepage" | "detail";
-  collectedFrom?: string;
-  collectedTo?: string;
-  attention?: "missing_cover" | "unknown_statistics";
-  contentState?: CollectedViralVideo["content_state"];
-  sourceKeyword?: string;
-  publishedFrom?: string;
-  publishedTo?: string;
-  customerVisible?: boolean;
-  hasUsage?: boolean;
-  sort?: "created" | "likes" | "published" | "usage";
-  query?: string;
-  offset?: number;
-}): Promise<{
+export async function listCollectedViralVideos(
+  options: Omit<
+    QueryOptions<"/api/control/viral/videos">,
+    "platform" | "limit"
+  > & { platform?: string },
+): Promise<{
   items: CollectedViralVideo[];
   total: number;
   categories: string[];
@@ -3486,14 +3378,7 @@ export type ViralBatchCurationResult = {
  */
 export function curateViralVideosBatch(
   items: Pick<CollectedViralVideo, "platform" | "video_id">[],
-  action:
-    | "feature"
-    | "unfeature"
-    | "delete"
-    | "prepare"
-    | "hide"
-    | "block"
-    | "push",
+  action: Schema["ViralBatchCurationRequest"]["action"],
   reason: string,
   idempotencyKey: string,
   expectedCostSnapshot?: string,
@@ -3840,10 +3725,10 @@ export async function downloadBillingCsv(
 }
 
 /** 一次报表导出请求要看清的上下文：默认「本月至今」之外的窗口由调用方给出。 */
-export type BillingReportExportInput = {
-  start_date: string;
-  end_date: string;
-};
+export type BillingReportExportInput = Pick<
+  Schema["ExportRequest"],
+  "start_date" | "end_date"
+>;
 
 export type BillingReportExport = {
   /** 服务端 Content-Disposition 给出的带时间戳文件名。 */
@@ -4018,12 +3903,9 @@ export interface AdminDiagnosisReportPage
   statusCounts: Record<string, number>;
 }
 
-export async function listAdminAccountDiagnosisReports(params: {
-  status?: AdminDiagnosisReport["status"];
-  secUserId?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<AdminDiagnosisReportPage> {
+export async function listAdminAccountDiagnosisReports(
+  params: QueryOptions<"/api/control/account-diagnosis/reports">,
+): Promise<AdminDiagnosisReportPage> {
   return adminRead(
     getPath("/api/control/account-diagnosis/reports", {
       status: params.status,

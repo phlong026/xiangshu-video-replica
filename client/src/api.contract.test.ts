@@ -3,9 +3,11 @@ import {
   cancelSourceFrameTask,
   clearAdminCsrfToken,
   createScriptVersion,
+  createViralImportTask,
   customerCreateSubAccount,
   customerForgotPassword,
   customerGetProfile,
+  customerListSubAccounts,
   customerResetPassword,
   customerSendEmailBindCode,
   customerSetSubAccountQuota,
@@ -13,22 +15,33 @@ import {
   customerUpdateSubAccount,
   deleteStudioDraft,
   getStudioStats,
+  initiateReplicaPipeline,
+  listGenerationBatches,
   listPersonIdentities,
+  listReplicaPipelines,
   markStudioMessagesRead,
+  quoteReplicaTotal,
   setAdminCsrfToken,
   setCustomerSessionToken,
   updateMaterial,
 } from "./api";
 import {
+  type AdjustmentWriteInput,
   AdminActivationError,
   approveDevicePairing,
   archiveActivationCode,
+  type BillingReportExportInput,
+  type CustomerListOptions,
   createActivationCodeBatch,
   downloadActivationCodeExport,
   listActivationCodes,
   listAdminAccountDiagnosisReports,
+  listAdminRechargeOrders,
+  listAdminWalletTransactions,
   listCollectedViralVideos,
   listCustomerSessions,
+  listCustomers,
+  listDevices,
   listSupportTickets,
   resumeActivationCode,
   resumeCustomer,
@@ -97,6 +110,172 @@ const actions = [
   [revokeDeviceCredential, "devices", "revoke-credential"],
   [retryGenerationRecord, "generation-records", "retry"],
 ] as const;
+
+it("旧链接保留自由文本，当前客户筛选保留空值、零值与分流条件", async () => {
+  await listCustomers({
+    username_filter: "甲 乙",
+    sort: "activated",
+    attention: "",
+    balanceMin: 0,
+    ownerUserId: "none",
+  });
+  await listDevices({ status: "legacy", attention: "offline", limit: 0 });
+  await listAdminRechargeOrders({ userId: id, orderNo: "A+1", status: "old" });
+  await listAdminRechargeOrders({ userId: id, limit: 0 });
+  await listAdminWalletTransactions({ userId: id, type: "unknown", offset: 0 });
+  expect(requests().map(({ url }) => url)).toEqual([
+    "/api/control/customers?username=%E7%94%B2+%E4%B9%99&balance_min=0&owner_user_id=none",
+    "/api/control/devices?status=legacy&attention=offline&limit=0",
+    "/api/control/recharge-orders?limit=50&offset=0&order_no=A%2B1&status=old&user_id=a%2Fb+%3F%23%25",
+    `/api/control/customers/${encoded}/recharge-orders?limit=0&offset=0&user_id=a%2Fb+%3F%23%25`,
+    `/api/control/customers/${encoded}/wallet-transactions?limit=50&offset=0&user_id=a%2Fb+%3F%23%25&type=unknown`,
+  ]);
+});
+
+it("旧版批次、导入和复刻响应保留缺失字段，报价与发起按原金额和幂等键发送", async () => {
+  const page = { items: [], nextCursor: null };
+  const oldTask = { taskId: "legacy", status: "FAILED", error: null };
+  const quote = { totalCredits: 0, quoteToken: "mock-quote" };
+  const input = {
+    platform: "douyin",
+    videoId: id,
+    characterVersionId: "v1",
+    idempotencyKey: key,
+  };
+  fetchMock
+    .mockResolvedValueOnce(Response.json(page))
+    .mockResolvedValueOnce(Response.json(oldTask))
+    .mockResolvedValueOnce(Response.json(quote))
+    .mockResolvedValueOnce(
+      Response.json({ ...result, replay: true }, { status: 202 }),
+    )
+    .mockResolvedValueOnce(Response.json({ ...page, total: 0 }));
+  await expect(
+    listGenerationBatches({ needsAttention: false, limit: 0 }),
+  ).resolves.toEqual(page);
+  await expect(
+    createViralImportTask("douyin", id, "copy", key),
+  ).resolves.toEqual(oldTask);
+  await expect(quoteReplicaTotal(input)).resolves.toEqual(quote);
+  await expect(
+    initiateReplicaPipeline({
+      ...input,
+      totalQuoteToken: quote.quoteToken,
+      maxTotalCredits: 0,
+    }),
+  ).resolves.toEqual({ ...result, replay: true });
+  await expect(
+    listReplicaPipelines({ projectId: id, cursor: "", limit: 0 }),
+  ).resolves.toEqual({ ...page, total: 0 });
+  expect(
+    requests().map(({ url, body, headers }) => [
+      url,
+      body,
+      headers["idempotency-key"],
+    ]),
+  ).toEqual([
+    [
+      "/api/generation-batches?needs_attention=false&limit=0",
+      undefined,
+      undefined,
+    ],
+    [
+      "/api/viral/videos/import-tasks",
+      JSON.stringify({ platform: "douyin", videoId: id, purpose: "copy" }),
+      key,
+    ],
+    [
+      "/api/viral/replica-total-quote",
+      JSON.stringify({
+        platform: "douyin",
+        video_id: id,
+        character_version_id: "v1",
+        idempotency_key: key,
+      }),
+      undefined,
+    ],
+    [
+      "/api/viral/replica-pipelines",
+      JSON.stringify({
+        platform: "douyin",
+        video_id: id,
+        character_version_id: "v1",
+        idempotency_key: key,
+        preprocess_acknowledged: true,
+        total_quote_token: quote.quoteToken,
+        max_total_credits: 0,
+      }),
+      key,
+    ],
+    [
+      "/api/viral/replica-pipelines?limit=0&project_id=a%2Fb+%3F%23%25",
+      undefined,
+      undefined,
+    ],
+  ]);
+});
+
+it("子账号的无限额与全权限保留 null，旧版汇总零值不转换", async () => {
+  const sub = {
+    id: "sub",
+    account_type: "SUB",
+    monthly_quota_credits: null,
+    quota_used_credits: 0,
+    quota_remaining_credits: null,
+    permissions: null,
+  };
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ sub_accounts: [sub], total_count: 1 }),
+  );
+  await expect(
+    customerListSubAccounts({ kind: "session", token: mockWorkspaceSession }),
+  ).resolves.toEqual([sub]);
+  expect(requests()[0].headers.authorization).toBe(
+    `Bearer ${mockWorkspaceSession}`,
+  );
+});
+
+it("筛选和管理写入保持原有可选字段和金额类型", () => {
+  expectTypeOf<Parameters<typeof listGenerationBatches>[0]>().toEqualTypeOf<
+    | {
+        projectId?: string;
+        createdByUserId?: string;
+        status?:
+          | "PENDING"
+          | "QUEUED"
+          | "NEEDS_ATTENTION"
+          | "SUCCEEDED"
+          | "COMPLETED_WITH_FAILURES";
+        needsAttention?: boolean;
+        limit?: number;
+        cursor?: string;
+      }
+    | undefined
+  >();
+  expectTypeOf<CustomerListOptions["sort"]>().toEqualTypeOf<
+    "activated" | "recharge" | "month_consumed" | "last_active" | undefined
+  >();
+  expectTypeOf<CustomerListOptions["balanceMin"]>().toEqualTypeOf<
+    number | undefined
+  >();
+  expectTypeOf<AdjustmentWriteInput>().toEqualTypeOf<{
+    sourceDocumentType: string;
+    sourceDocumentRef: string;
+    originalRechargeOrderNo?: string;
+    credits: number;
+    operationId?: string;
+  }>();
+  expectTypeOf<BillingReportExportInput>().toEqualTypeOf<{
+    start_date: string;
+    end_date: string;
+  }>();
+  expectTypeOf<
+    Parameters<typeof initiateReplicaPipeline>[0]["maxTotalCredits"]
+  >().toEqualTypeOf<number | undefined>();
+  expectTypeOf<
+    Awaited<ReturnType<typeof createViralImportTask>>["errorMessage"]
+  >().toEqualTypeOf<string | null | undefined>();
+});
 
 it("工作台读写只使用当前会话，路径参数编码一次，保留原始请求体", async () => {
   await expect(getStudioStats()).resolves.toEqual(result);

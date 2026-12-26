@@ -53,11 +53,14 @@ export function itemPath(template: string, id: string) {
   return template.replace("/:id", `/${encodeURIComponent(id)}`);
 }
 
-// 筛选框与旧链接可带任意文本，枚举值继续由服务端校验。键名、数字与布尔值跟随 GET 契约。
-type Query<
-  P extends keyof paths,
-  Fields = NonNullable<NonNullable<paths[P]["get"]>["parameters"]["query"]>,
-> = {
+type GetQuery<P extends keyof paths> = NonNullable<
+  NonNullable<paths[P]["get"]>["parameters"]["query"]
+>;
+
+// 公开筛选项随 GET 契约生成。仅传输层允许旧链接中的任意文本。
+export type QueryFields<P extends keyof paths> = NonNullFields<GetQuery<P>>;
+export type QueryOptions<P extends keyof paths> = CamelFields<QueryFields<P>>;
+type Query<P extends keyof paths, Fields = GetQuery<P>> = {
   [K in keyof Fields]: NonNullable<Fields[K]> extends string
     ? string
     : Fields[K];
@@ -81,23 +84,18 @@ export function getPath<P extends keyof paths>(
   return path + (query ? `?${query}` : emptySuffix);
 }
 
-export type GenerationRecordFilters = {
-  userId?: string;
-  username?: string;
-  projectName?: string;
-  status?: string;
-  recordType?: string;
-  failurePhase?: string;
-  taskRef?: string;
-  createdFrom?: string;
-  createdTo?: string;
-};
-export type GenerationRecordListOptions = GenerationRecordFilters & {
-  limit?: number;
-  offset?: number;
-  diagnostics?: boolean;
-  failureCategory?: string;
-};
+// 旧链接可带已停用的记录类型和失败分类，汇总与导出只接受共同筛选项。
+export type GenerationRecordFilters = Omit<
+  QueryOptions<"/api/control/generation-records/summary">,
+  "statusGroup" | "recordType"
+> & { recordType?: string };
+export type GenerationRecordListOptions = GenerationRecordFilters &
+  Pick<
+    QueryOptions<"/api/control/generation-records">,
+    "limit" | "offset" | "diagnostics"
+  > & {
+    failureCategory?: string;
+  };
 
 export function generationRecordsPath(
   view: "list" | "summary" | "csv",
@@ -127,13 +125,10 @@ export function generationRecordsPath(
   });
 }
 
-export type AdjustmentFilters = {
-  actorUsername?: string;
-  targetUsername?: string;
-  sourceDocumentType?: string;
-  createdFrom?: string;
-  createdTo?: string;
-};
+export type AdjustmentFilters = Omit<
+  QueryOptions<"/api/control/adjustments">,
+  "limit" | "offset"
+>;
 
 export function adjustmentQuery(options: AdjustmentFilters) {
   return {

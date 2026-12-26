@@ -13,6 +13,8 @@ import {
   type JsonBody,
   type JsonResult,
   type NonNullFields,
+  type QueryFields,
+  type QueryOptions,
   type Route,
 } from "./apiQuery";
 import {
@@ -188,19 +190,8 @@ export type GenerationBatchListPage = Omit<
   Schema["GenerationBatchListPage"],
   "total"
 > & { total?: number };
-export type GenerationBatchListFilters = {
-  projectId?: string;
-  createdByUserId?: string;
-  status?:
-    | "PENDING"
-    | "QUEUED"
-    | "NEEDS_ATTENTION"
-    | "SUCCEEDED"
-    | "COMPLETED_WITH_FAILURES";
-  needsAttention?: boolean;
-  limit?: number;
-  cursor?: string;
-};
+export type GenerationBatchListFilters =
+  QueryOptions<"/api/generation-batches">;
 
 export type ProviderName =
   | "metaso"
@@ -274,7 +265,7 @@ export type MaterialGroupsResponse = Schema["MaterialGroupsResponse"];
 // MATERIAL-UX-05：标签聚合计数（/materials/tags）。
 export type MaterialTagItem = Schema["MaterialTagItem"];
 // MATERIAL-UX-10 / T28：单素材使用记录（/materials/{id}/usages，按需请求）。
-export type MaterialUsageRole = "producer" | "consumer";
+export type MaterialUsageRole = Schema["MaterialUsage"]["role"];
 export type MaterialUsage = Schema["MaterialUsage"];
 export type MaterialUsageSection = Schema["MaterialUsageSection"];
 export type MaterialUsagesResponse = Schema["MaterialUsagesResponse"];
@@ -784,7 +775,7 @@ export async function saveStudioSavedScript(
 
 /** 删除一条我的文案。 */
 export async function deleteStudioSavedScript(scriptId: string): Promise<void> {
-  await requestApiJson<{ deleted: boolean }>(
+  await requestApiJson<Schema["SavedScriptDeleteResponse"]>(
     `/api/studio/saved-scripts/${encodeURIComponent(scriptId)}`,
     "删除我的文案失败",
     { method: "DELETE" },
@@ -875,10 +866,9 @@ export type OralPrice = {
 };
 
 /** 按秒报价；预算与提交使用相同的服务端计算。 */
-export async function getOralPrice(input?: {
-  script_text?: string;
-  audio_asset_id?: string;
-}): Promise<OralPrice> {
+export async function getOralPrice(
+  input?: NonNullFields<Schema["OralBudgetRequest"]>,
+): Promise<OralPrice> {
   return input
     ? requestApiJson<OralPrice>("/api/oral/quote", "读取口播报价失败", {
         method: "POST",
@@ -1158,10 +1148,9 @@ export type OffsetPage<T> = {
 export async function listOralTasksPage({
   limit = 20,
   offset = 0,
-}: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<Schema["OralTaskPageResponse"]> {
+}: QueryFields<"/api/oral/tasks"> = {}): Promise<
+  Schema["OralTaskPageResponse"]
+> {
   const query = new URLSearchParams({
     limit: String(limit),
     offset: String(offset),
@@ -1276,10 +1265,7 @@ export async function getWallet(): Promise<WalletSnapshot> {
 export async function listWalletTransactions({
   limit = 20,
   offset = 0,
-}: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<WalletTransactionPage> {
+}: QueryFields<"/api/wallet/transactions"> = {}): Promise<WalletTransactionPage> {
   return requestApiJson(
     getPath("/api/wallet/transactions", { limit, offset }),
     "读取条数流水失败",
@@ -1299,10 +1285,7 @@ export async function createRechargeOrder(
 export async function listRechargeOrders({
   limit = 20,
   offset = 0,
-}: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<RechargeOrderPage> {
+}: QueryFields<"/api/recharge-orders"> = {}): Promise<RechargeOrderPage> {
   return requestApiJson(
     getPath("/api/recharge-orders", { limit, offset }),
     "读取充值订单失败",
@@ -1317,10 +1300,7 @@ export const getRechargeOrder = workspace.byId(
 export async function getControlAccounts({
   limit = 50,
   offset = 0,
-}: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<ControlAccountPage> {
+}: QueryFields<"/api/control/accounts"> = {}): Promise<ControlAccountPage> {
   return requestControlJson(
     getPath("/api/control/accounts", { limit, offset }),
     "读取内部账号失败",
@@ -1331,11 +1311,10 @@ export async function getControlRechargeOrders({
   status,
   limit = 50,
   offset = 0,
-}: {
-  status?: RechargeOrderStatus;
-  limit?: number;
-  offset?: number;
-} = {}): Promise<ControlRechargeOrderPage> {
+}: Pick<
+  QueryFields<"/api/control/recharge-orders">,
+  "status" | "limit" | "offset"
+> = {}): Promise<ControlRechargeOrderPage> {
   return requestControlJson(
     getPath("/api/control/recharge-orders", { limit, offset, status }),
     "读取充值订单失败",
@@ -1345,10 +1324,7 @@ export async function getControlRechargeOrders({
 export async function getControlWalletTransactions({
   limit = 50,
   offset = 0,
-}: {
-  limit?: number;
-  offset?: number;
-} = {}): Promise<ControlWalletTransactionPage> {
+}: QueryFields<"/api/control/wallet-transactions"> = {}): Promise<ControlWalletTransactionPage> {
   return requestControlJson(
     getPath("/api/control/wallet-transactions", { limit, offset }),
     "读取账务流水失败",
@@ -1395,9 +1371,7 @@ export async function getFundsSummary(
 
 /** 对账异常的三类清单键，与服务端 /billing-reconciliation/items 同枚举。 */
 export type ReconciliationAnomaly =
-  | "wallet_mismatch"
-  | "paid_without_charge"
-  | "charge_without_paid_order";
+  QueryFields<"/api/control/billing-reconciliation/items">["anomaly"];
 
 export type ReconciliationItemsResponse = OffsetPage<
   Record<string, unknown>
@@ -1405,7 +1379,10 @@ export type ReconciliationItemsResponse = OffsetPage<
 
 export async function listReconciliationItems(
   anomaly: ReconciliationAnomaly,
-  options: { limit?: number; offset?: number } = {},
+  options: Omit<
+    QueryFields<"/api/control/billing-reconciliation/items">,
+    "anomaly"
+  > = {},
 ): Promise<ReconciliationItemsResponse> {
   const params = new URLSearchParams({ anomaly });
   if (options.limit !== undefined) params.set("limit", String(options.limit));
@@ -1544,20 +1521,10 @@ export async function syncControlRechargeOrder(
 }
 
 export async function downloadCustomersCsv(
-  options: {
-    status?: string;
-    username?: string;
-    createdFrom?: string;
-    createdTo?: string;
-    balanceMin?: number;
-    balanceMax?: number;
-    attention?: string;
-    lowBalanceThreshold?: number;
-    tag?: string;
-    ownerUserId?: string;
-    sort?: string;
-    direction?: string;
-  } = {},
+  options: Omit<
+    QueryOptions<"/api/control/customers.csv">,
+    "attention" | "limit" | "sort" | "direction"
+  > & { attention?: string; sort?: string; direction?: string } = {},
 ): Promise<void> {
   await downloadControlCsv(
     getPath("/api/control/customers.csv", {
@@ -1593,12 +1560,10 @@ export type LedgerExportSummary = {
   returned: number;
   truncated: boolean;
 } | null;
-export type LedgerExportFilters = {
-  username?: string;
-  createdFrom?: string;
-  createdTo?: string;
-  userId?: string;
-};
+export type LedgerExportFilters = Pick<
+  QueryOptions<"/api/control/recharge-orders.csv">,
+  "username" | "createdFrom" | "createdTo" | "userId"
+>;
 
 function ledgerExportQuery(options: LedgerExportFilters): URLSearchParams {
   const query = new URLSearchParams();
@@ -2345,7 +2310,7 @@ export function waitForGenerationReconcileOperation(operationId: string) {
 
 /** 项目列表；不传 limit 返回全部，工作台首屏只取最近若干个（FIX-16）。 */
 export async function listProjects(
-  options: { limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/projects"> = {},
 ): Promise<Project[]> {
   const query = new URLSearchParams();
   if (options.limit !== undefined) query.set("limit", String(options.limit));
@@ -3506,11 +3471,8 @@ export type SimpleLibraryPage = Omit<
   "items"
 > & { items: SimpleLibraryEntry[] };
 
-export interface SimpleLibraryPageFilters {
-  limit?: number;
-  cursor?: string;
-  query?: string;
-}
+export interface SimpleLibraryPageFilters
+  extends QueryOptions<"/api/simple-characters/library"> {}
 
 export type DurableImageTaskStatus =
   | "PENDING"
@@ -5619,7 +5581,9 @@ async function requestControlJson<T>(
   return (await response.json()) as T;
 }
 
-export type WorkspaceSearchKind = "video" | "script" | "person" | "material";
+export type WorkspaceSearchKind = NonNullable<
+  QueryFields<"/api/studio/search">["kind"]
+>;
 
 export type StudioMessageCategory = NonNullable<
   Schema["StudioNotificationPreferences"]["muted"]
@@ -5655,12 +5619,7 @@ export type StudioMessagePreferences = RequiredFields<
 >;
 
 export function getStudioMessages(
-  params: {
-    category?: StudioMessageCategory | "all";
-    unreadOnly?: boolean;
-    limit?: number;
-    offset?: number;
-  } = {},
+  params: QueryOptions<"/api/studio/messages"> = {},
 ) {
   const search = new URLSearchParams({
     category: params.category ?? "all",
@@ -7081,11 +7040,9 @@ async function customerJson<T>(
  * @deprecated 激活码方案已废弃（2026-09-19），改用注册登录 + user_id 绑定。
  * 本类型保留仅为兼容旧代码（useCustomerSession.ts 等），将在后续 PR 中删除。
  */
-export type CustomerActivateInput = {
-  activationCode: string;
-  deviceFingerprint: string;
-  deviceName: string;
-  devicePlatform: string;
+export type CustomerActivateInput = CamelFields<
+  Schema["CustomerActivationRequest"]
+> & {
   /** Mandatory (dev doc §6.3): activation carries an idempotency key. */
   idempotencyKey: string;
   /** Optional correlation id; omitted, the transport mints one. */
@@ -7588,11 +7545,9 @@ export type WalletLedgerEntry = Schema["WalletLedgerEntry"];
 export type WalletLedgerOutcome = WalletLedgerEntry["outcome"];
 export type WalletLedgerPage = Schema["WalletLedgerPage"];
 /** 结果筛选：`refunded` 含按实际用量结算（有退回）与整笔退回，`posted` 是入账 / 转换 / 调账。 */
-export type WalletLedgerOutcomeFilter =
-  | "pending"
-  | "completed"
-  | "refunded"
-  | "posted";
+export type WalletLedgerOutcomeFilter = NonNullable<
+  QueryFields<"/api/customer/wallet/ledger">["outcome"]
+>;
 /** 同上：`sub_account_summary` 在生成契约里是宽松字典，这里收窄到真实形状。 */
 export type CustomerWalletLedgerPage = Omit<
   Schema["WalletLedgerPage"],
@@ -7709,13 +7664,7 @@ export async function customerGetPriceVersion(
 /** The customer's own recharge orders (GET /api/customer/recharge-orders). */
 export async function customerListRechargeOrders(
   credential: CustomerSessionCredential,
-  {
-    limit = 20,
-    offset = 0,
-  }: {
-    limit?: number;
-    offset?: number;
-  } = {},
+  { limit = 20, offset = 0 }: QueryFields<"/api/customer/recharge-orders"> = {},
 ): Promise<RechargeOrderPage> {
   const { body } = await customerJson<RechargeOrderPage>(
     getPath("/api/customer/recharge-orders", { limit, offset }),
@@ -8037,12 +7986,10 @@ export type ViralDetailViewResponse = Omit<
   "item"
 > & { item: ViralVideoItem };
 
-export type ViralListOptions = {
-  keyword?: string;
-  featuredOnly?: boolean;
-  limit?: number;
-  cursor?: string;
-};
+export type ViralListOptions = Omit<
+  QueryOptions<"/api/viral/videos">,
+  "platform" | "sort"
+>;
 
 export type ViralMediaResponse = Omit<
   Schema["ViralMediaResponse"],
@@ -8059,20 +8006,24 @@ export type ViralLinkResolution = Omit<
   Schema["ViralLinkResolutionResponse"],
   "item"
 > & { item: ViralVideoItem };
-// 历史任务只返回 taskId 或错误文案，缺省 id 和进度字段仍需可读。
-export type ViralImportTask = {
-  id?: string;
+// 历史任务可能只有 taskId 或错误文案，尚未关联项目时 projectId 也可为空。
+export type ViralImportTask = Partial<
+  Pick<
+    Schema["ViralImportTaskResponse"],
+    | "id"
+    | "sourceAssetId"
+    | "canTranscribe"
+    | "canAnalyze"
+    | "errorMessage"
+    | "retryable"
+  >
+> & {
   taskId?: string;
   status: "PENDING" | "RUNNING" | "SUCCEEDED" | "FAILED";
   projectId?: string | null;
-  sourceAssetId?: string | null;
   mediaKind?: "audio" | "video" | null;
-  canTranscribe?: boolean;
-  canAnalyze?: boolean;
   error?: string | null;
-  errorMessage?: string | null;
   message?: string | null;
-  retryable?: boolean;
 };
 
 /** 管理员已推送且归档就绪的爆款目录；可单独读取首页推荐位。 */
@@ -8180,12 +8131,11 @@ export function searchViralVideos(
     timeRange?: ViralSearchTimeRange;
   } = {},
 ): Promise<ViralSearchResponse> {
-  const payload: {
-    keyword: string;
-    platform: ViralPlatform;
-    time_range?: ViralSearchTimeRange;
-    cursor?: string;
-  } = { keyword: keyword.trim(), platform };
+  // 历史入口也接受小红书，搜索能力由服务端校验。
+  const payload: OptionalFields<
+    NonNullFields<Omit<Schema["ViralSearchRequest"], "platform">>,
+    "time_range"
+  > & { platform: ViralPlatform } = { keyword: keyword.trim(), platform };
   if (options.timeRange && options.timeRange !== "week") {
     payload.time_range = options.timeRange;
   }
@@ -8427,7 +8377,11 @@ export function fetchViralVideoMedia(
 export function fetchViralCacheReclaim(
   platform: ViralPlatform,
   videoIds: string[],
-): Promise<{ platform: ViralPlatform; reclaim: string[] }> {
+): Promise<
+  Omit<Schema["ViralCacheReclaimResponse"], "platform"> & {
+    platform: ViralPlatform;
+  }
+> {
   return requestApiJson(
     "/api/viral/videos/cache-reclaim",
     "本地缓存回收检查失败",
@@ -8480,9 +8434,9 @@ export type ViralCopyExtractionRecord = Schema["ViralCopyExtractionRecord"];
  * 的 SUCCEEDED 流水按视频聚合——自己的转写结果永远可复用，不再有「缓存已归档
  * 正文过期」的口径。
  */
-export function fetchViralCopyExtractions(): Promise<{
-  items: ViralCopyExtractionRecord[];
-}> {
+export function fetchViralCopyExtractions(): Promise<
+  Schema["ViralCopyExtractionsResponse"]
+> {
   return requestApiJson(
     "/api/viral/videos/copy/extractions",
     "读取提取记录失败",
@@ -8585,7 +8539,7 @@ export async function createPublishAccount(
 }
 
 export async function deletePublishAccount(accountId: string): Promise<void> {
-  await requestApiJson<{ deleted: boolean }>(
+  await requestApiJson<Schema["PublishAccountDeleteResponse"]>(
     `/api/studio/publish/accounts/${encodeURIComponent(accountId)}`,
     "删除发布账号失败",
     { method: "DELETE" },
@@ -8593,7 +8547,7 @@ export async function deletePublishAccount(accountId: string): Promise<void> {
 }
 
 export async function verifyPublishAccount(accountId: string): Promise<void> {
-  await requestApiJson<{ submitted: boolean }>(
+  await requestApiJson<Schema["PublishVerifyResponse"]>(
     `/api/studio/publish/accounts/${encodeURIComponent(accountId)}/verify`,
     "发起登录态校验失败",
     { method: "POST" },
@@ -8643,13 +8597,10 @@ export async function customerGetCenterSummary(
 }
 export async function customerListApiKeys(
   credential: CustomerSessionCredential,
-): Promise<{ items: CustomerApiKey[]; total: number }> {
-  return (
-    await customerJson<{ items: CustomerApiKey[]; total: number }>(
-      "/api/customer/api-keys",
-      { credential },
-    )
-  ).body;
+): Promise<
+  Omit<Schema["ApiKeyListResponse"], "items"> & { items: CustomerApiKey[] }
+> {
+  return (await customerJson("/api/customer/api-keys", { credential })).body;
 }
 export async function customerInitializeDefaultApiKey(
   credential: CustomerSessionCredential,
@@ -8731,11 +8682,15 @@ export async function customerChangePassword(
 }
 export async function customerRevokeAllSessions(
   credential: CustomerSessionCredential,
-): Promise<{ revoked_sessions: number }> {
+): Promise<Schema["SessionRevokeResponse"]> {
   return (
-    await customerJson<{ revoked_sessions: number }>(
+    await customerJson<Schema["SessionRevokeResponse"]>(
       "/api/customer/sessions/revoke-all",
-      { credential, method: "POST", body: {} },
+      {
+        credential,
+        method: "POST",
+        body: {},
+      },
     )
   ).body;
 }
@@ -8743,9 +8698,9 @@ export type CustomerSessionEvent = Schema["SessionEventItem"];
 export async function customerListLoginHistory(
   credential: CustomerSessionCredential,
   limit: number,
-): Promise<{ items: CustomerSessionEvent[]; total: number }> {
+): Promise<Schema["SessionHistoryResponse"]> {
   return (
-    await customerJson<{ items: CustomerSessionEvent[]; total: number }>(
+    await customerJson<Schema["SessionHistoryResponse"]>(
       `/api/customer/sessions/history?limit=${encodeURIComponent(String(limit))}`,
       { credential },
     )
@@ -8881,10 +8836,8 @@ export async function optimizePublishCopy(
 }
 
 export async function listPublishRecords(
-  filters: {
+  filters: Omit<QueryFields<"/api/studio/publish/records">, "status"> & {
     status?: PublishRecordStatus;
-    platform?: string;
-    limit?: number;
   } = {},
 ): Promise<PublishRecordItem[]> {
   const params = new URLSearchParams();
@@ -8928,7 +8881,7 @@ export const syncPublishRecord = (recordId: string) =>
   publishRecordAction(recordId, "sync", "发起数据同步失败");
 
 export async function deletePublishRecord(recordId: string): Promise<void> {
-  await requestApiJson<{ deleted: boolean }>(
+  await requestApiJson<Schema["PublishRecordDeleteResponse"]>(
     `${PUBLISH_RECORDS_BASE}/${encodeURIComponent(recordId)}`,
     "删除发布记录失败",
     { method: "DELETE" },
@@ -8957,13 +8910,11 @@ export async function markReplicaGuideSeen(
   );
 }
 
-export interface ReplicaPipelineQuote {
-  quoteToken: string;
-  maxCredits: number;
+export interface ReplicaPipelineQuote
+  extends CamelFields<Schema["ReplicaPipelineConfirmRequest"]> {
   estimatedCredits: number;
   priceTier: string;
   durationSeconds: number;
-  fingerprint: string;
 }
 
 export type ReplicaTotalQuote = Schema["ReplicaTotalQuoteResponse"];
@@ -9073,7 +9024,7 @@ export interface ReplicaPipelineListPage {
 }
 
 export function listReplicaPipelines(
-  input: { limit?: number; cursor?: string; projectId?: string } = {},
+  input: QueryOptions<"/api/viral/replica-pipelines"> = {},
 ): Promise<ReplicaPipelineListPage> {
   const query = new URLSearchParams();
   query.set("limit", String(input.limit ?? 20));
@@ -9253,7 +9204,7 @@ export type ReplicaPreflight = {
 };
 
 export async function getReplicaPreflight(
-  mode: "video" | "oral",
+  mode: Schema["ReplicaPreflightRequest"]["mode"],
   durationMs: number,
 ): Promise<ReplicaPreflight> {
   return requestApiJson(
