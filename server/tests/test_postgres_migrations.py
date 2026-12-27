@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261226T1600_admin_io"
+HEAD_REVISION = "20261227T0900_video_lookup"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -143,6 +143,10 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
         """
         command.upgrade(config, "head")
         with psycopg.connect(dsn) as conn:
+            assert conn.execute("""
+                SELECT pg_get_indexdef(indexrelid,1,true) FROM pg_index
+                WHERE indexrelid='idx_admin_video_settlements_video'::regclass AND indisvalid
+            """).fetchone() == ("hashtext(video_id)",)
             assert conn.execute(key_index).fetchone() == ("(api_key_id IS NOT NULL)",)
             assert dict(conn.execute(task_links)) == {col: f"({col} IS NOT NULL)" for col in links}
             assert conn.execute(ledger_index).fetchone() == (

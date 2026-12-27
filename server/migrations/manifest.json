@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261226T1600_admin_io"
+      "20261227T0900_video_lookup"
     ],
     "parents": {
       "001_core": null,
@@ -236,9 +236,10 @@
       "20261226T1300_settle_wal": "20261226T1200_failure_index",
       "20261226T1400_failure_events": "20261226T1300_settle_wal",
       "20261226T1500_task_time": "20261226T1400_failure_events",
-      "20261226T1600_admin_io": "20261226T1500_task_time"
+      "20261226T1600_admin_io": "20261226T1500_task_time",
+      "20261227T0900_video_lookup": "20261226T1600_admin_io"
     },
-    "revision_count": 214
+    "revision_count": 215
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1108,6 +1109,10 @@
     "20261226T1600_admin_io": {
       "file": "versions/20261226T1600_admin_io.py",
       "sha256": "b089f82fef4531f4828e2e1b05d0bd963a112d3843b342efb579c9086efea7fd"
+    },
+    "20261227T0900_video_lookup": {
+      "file": "versions/20261227T0900_video_lookup.py",
+      "sha256": "ea75dae2b439002bb818c2f34fb04bcd3599d562a3f96384d8109cad8559c1c7"
     }
   },
   "task": "MIGRATION-GUARD-20260912"
