@@ -50,11 +50,13 @@ def video_business_metrics(
         ), owners AS (
             SELECT wallet_owner_id,min(pos) AS first_pos,max(completed_at) AS last_used,
                    bool_or(service='viral_detail') AS detail,bool_or(service='viral_copy') AS copy,
-                   sum(charged_credits) AS credits,count(*)-count(revenue_fen) AS unknown,
-                   sum(revenue_fen::float8 ORDER BY pos) AS known
+                   sum(charged_credits) AS credits,count(*)-count(revenue_fen) AS unknown
             FROM facts GROUP BY wallet_owner_id
         ), page AS (
             SELECT * FROM owners ORDER BY first_pos {PAGE_CLAUSE}
+        ), page_revenue AS (
+            SELECT wallet_owner_id,sum(revenue_fen::float8 ORDER BY pos) AS known
+            FROM facts JOIN page USING (wallet_owner_id) GROUP BY wallet_owner_id
         ), totals AS (
             SELECT count(*) AS total,count(*) FILTER (WHERE detail) AS details,
                    count(*) FILTER (WHERE copy) AS copies,sum(credits) AS charged,
@@ -70,9 +72,11 @@ def video_business_metrics(
             ) ORDER BY a.first_pos) AS actors
             FROM actors a LEFT JOIN users u ON u.id=a.actor_user_id GROUP BY 1
         )
-        SELECT totals.*,p.*,coalesce(u.display_name,u.username,'历史客户') AS owner_name,n.actors
+        SELECT totals.*,p.*,r.known,
+               coalesce(u.display_name,u.username,'历史客户') AS owner_name,n.actors
         FROM totals LEFT JOIN page p ON true
         LEFT JOIN users u ON u.id=p.wallet_owner_id
+        LEFT JOIN page_revenue r ON r.wallet_owner_id=p.wallet_owner_id
         LEFT JOIN names n ON n.wallet_owner_id=p.wallet_owner_id ORDER BY p.first_pos
         """,
         # 兼容原来的 Python 空切片。只限制 PostgreSQL 参数，仍回显请求的偏移量。
