@@ -45,9 +45,9 @@ from app.character_image_generation import (
     CharacterImageResult,
     acquire_character_generation_task,
     character_provider_for_name,
+    character_task_from_row,
     create_character_generation_tasks,
     resolve_character_image_provider,
-    run_next_character_generation_task,
     validate_character_image_result,
 )
 from app.character_image_provider import (
@@ -706,11 +706,17 @@ def _run_character_round(
         lease = acquire_character_generation_task(conn, worker_id=worker_id)
     if lease is None:
         return None
+    from app.generation_worker import _run_view
+
+    _run_view(lease, storage, provider)
     with pg_transaction() as raw:
-        conn = BusinessConnection.postgres(raw)
-        return run_next_character_generation_task(
-            conn, worker_id=worker_id, storage=storage, provider=provider, lease=lease
+        row = (
+            BusinessConnection.postgres(raw)
+            .execute("SELECT * FROM character_generation_tasks WHERE id=%s", (lease["id"],))
+            .fetchone()
         )
+        assert row is not None
+        return character_task_from_row(row)
 
 
 def test_character_tasks_require_saved_provider_config(pg_state: str) -> None:
@@ -1063,3 +1069,273 @@ def test_terminal_provider_failure_settles_billing_and_fails_version_after_drain
         )
         == 0
     )
+
+
+@pytest.mark.parametrize("event", ["invalid", "storage", "replaced", "revoked"])
+def test_view_worker_guards_paid_result(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    from app.generation_worker import run_pg_worker_once
+    from app.storage import StoredObject
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    storage = cast(FakeStorageAdapter, graph["storage"])
+    put = storage.put_object
+    saved: list[str] = []
+
+    class Provider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            result = super().generate_view(request)
+            if event == "invalid":
+                return CharacterImageResult(b"bad", "image/png", result.provider_task_id, -1)
+            return result
+
+    provider = Provider()
+
+    def archive(key: str, content: bytes, *, content_type: str) -> StoredObject:
+        if event == "storage":
+            raise OSError("write failed")
+        obj = put(key, content, content_type=content_type)
+        saved.append(key)
+        if event == "replaced":
+            _exec(
+                pg_state,
+                "UPDATE character_generation_tasks SET locked_by='new', attempt=attempt+1 "
+                "WHERE id=%s",
+                (provider.requests[0].task_id,),
+            )
+        elif event == "revoked":
+            _exec(
+                pg_state,
+                "UPDATE person_identities SET authorization_expires_at=now()-interval '1 day'",
+            )
+        return obj
+
+    monkeypatch.setattr(storage, "put_object", archive)
+    assert (
+        run_pg_worker_once(
+            worker_id="view", storage=storage, character_provider=provider, max_tasks=1
+        )
+        == 1
+    )
+    assert len(provider.requests) == 1
+    task_id = provider.requests[0].task_id
+    task = _rows(
+        pg_state,
+        "SELECT status,locked_by,attempt,error_code,provider_task_id,cost_amount,next_poll_at "
+        "FROM character_generation_tasks WHERE id=%s",
+        (task_id,),
+    )[0]
+    assert _one(pg_state, "SELECT count(*) FROM character_assets") == 0
+    assert _one(pg_state, "SELECT count(*) FROM assets WHERE kind='character_generated_image'") == 0
+    assert len(saved) == int(event in ("replaced", "revoked"))
+    for key in saved:
+        with pytest.raises(KeyError):
+            storage.get_object(key)
+    assert (
+        _one(
+            pg_state,
+            "SELECT count(*) FROM operation_cost_records "
+            "WHERE source_type='character_generation_task' "
+            "AND source_id=%s AND status='ACTUAL' AND usage_amount=1",
+            (f"{task_id}:1",),
+        )
+        == 1
+    )
+    terminal = event in ("invalid", "revoked")
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets") == (4 if terminal else 5)
+    assert _one(
+        pg_state, "SELECT count(*) FROM billing_operations WHERE state='FAILED' AND actual_units=0"
+    ) == int(terminal)
+    if event == "replaced":
+        assert (task["status"], task["locked_by"], task["attempt"]) == ("RUNNING", "new", 2)
+        assert task["provider_task_id"] is None
+        assert (
+            _one(
+                pg_state,
+                "SELECT count(*) FROM audit_logs "
+                "WHERE action='character_generation.stale_worker_ignored'",
+            )
+            == 1
+        )
+    else:
+        assert task["status"] == ("FAILED" if terminal else "PENDING")
+        assert (task["next_poll_at"] is None) == terminal
+        assert task["provider_task_id"] == f"stub-apilio-{task_id[:8]}"
+        assert task["cost_amount"] == (None if event == "invalid" else 0.5)
+        assert (
+            task["error_code"]
+            == {
+                "invalid": "CHARACTER_PROVIDER_INVALID_RESPONSE",
+                "revoked": "IDENTITY_NOT_ACTIVE",
+                "storage": "CHARACTER_STORAGE_UNAVAILABLE",
+            }[event]
+        )
+
+
+def test_view_worker_releases_connection_during_paid_call(pg_state: str) -> None:
+    from app.db_pg import get_pg_pool
+    from app.generation_worker import run_pg_worker_once
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    observed: list[int] = []
+
+    class Provider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            stats = get_pg_pool().get_stats()
+            observed.append(stats["pool_size"] - stats["pool_available"])
+            return super().generate_view(request)
+
+    assert (
+        run_pg_worker_once(
+            worker_id="view",
+            storage=cast(StorageAdapter, graph["storage"]),
+            character_provider=Provider(),
+            max_tasks=1,
+        )
+        == 1
+    )
+    assert observed == [0]
+
+
+def test_view_worker_preserves_committed_asset_on_lost_ack(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    from app import generation_worker as worker
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    storage = cast(FakeStorageAdapter, graph["storage"])
+    transaction = worker._worker_transaction
+
+    @contextmanager
+    def lose_ack() -> Iterator[BusinessConnection]:
+        with transaction() as conn:
+            yield conn
+        if _one(pg_state, "SELECT count(*) FROM character_assets"):
+            raise ConnectionError("lost acknowledgement")
+
+    monkeypatch.setattr(worker, "_worker_transaction", lose_ack)
+    with pytest.raises(ConnectionError, match="lost acknowledgement"):
+        _run_character_round(storage=storage, provider=StubApilioProvider())
+    uri = _one(pg_state, "SELECT storage_uri FROM assets WHERE kind='character_generated_image'")
+    assert storage.get_object(storage_key_from_uri(uri)) == PNG_VIEW
+    assert _one(pg_state, "SELECT count(*) FROM billing_operations WHERE state='SUCCEEDED'") == 1
+
+
+def test_view_worker_expiry_skips_in_flight_publication(pg_state: str) -> None:
+    from app.character_image_generation import finalize_expired_character_generation_leases
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    _exec(
+        pg_state,
+        "UPDATE character_generation_tasks SET status='RUNNING', attempt=max_attempts, "
+        "locked_by='old', locked_until=now()-interval '1 minute'",
+    )
+
+    with psycopg.connect(pg_state) as winner:
+        winner.execute(
+            "UPDATE character_generation_tasks SET status='SUCCEEDED' "
+            "WHERE id=(SELECT min(id) FROM character_generation_tasks)"
+        )
+        with pg_transaction() as raw:
+            raw.execute("SET LOCAL lock_timeout='250ms'")
+            finalize_expired_character_generation_leases(BusinessConnection.postgres(raw))
+    assert (
+        _one(pg_state, "SELECT count(*) FROM character_generation_tasks WHERE status='SUCCEEDED'")
+        == 1
+    )
+    assert (
+        _one(
+            pg_state,
+            "SELECT count(*) FROM audit_logs WHERE action='character_generation.lease_expired'",
+        )
+        == 4
+    )
+
+
+def test_view_worker_rejects_incomplete_snapshot_before_charge(pg_state: str) -> None:
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    _exec(
+        pg_state,
+        "UPDATE character_generation_tasks "
+        "SET request_snapshot_json=(request_snapshot_json::jsonb - 'owner_user_id')::text",
+    )
+    provider = StubApilioProvider()
+    task = _run_character_round(storage=cast(StorageAdapter, graph["storage"]), provider=provider)
+    assert provider.requests == []
+    assert (
+        task and task.status == "FAILED" and task.error_code == "CHARACTER_VERSION_SOURCE_MISSING"
+    )
+    assert _one(pg_state, "SELECT count(*) FROM operation_cost_records") == 0
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets") == 4
+
+
+def test_view_worker_records_output_even_if_publication_rolls_back(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import character_image_generation as views
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    original = views.publish_character_view
+
+    def fail_after_write(*args: Any, **kwargs: Any) -> None:
+        original(*args, **kwargs)
+        raise RuntimeError("rollback publication")
+
+    monkeypatch.setattr(views, "publish_character_view", fail_after_write)
+    with pytest.raises(RuntimeError, match="rollback publication"):
+        _run_character_round(
+            storage=cast(StorageAdapter, graph["storage"]), provider=StubApilioProvider()
+        )
+    assert _one(pg_state, "SELECT status FROM operation_cost_records") == "ACTUAL"
+    assert _one(pg_state, "SELECT count(*) FROM character_assets") == 0
+    assert _one(pg_state, "SELECT reserved_credits FROM wallets") == 5
+
+
+def test_view_worker_retries_cost_write_without_second_paid_call(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import generation_worker as worker
+    from app.operation_costs import complete_operation_cost
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    provider = StubApilioProvider()
+    records: list[str] = []
+
+    def interrupt_once(conn: BusinessConnection, *, record_id: str, usage_amount: int) -> None:
+        complete_operation_cost(conn, record_id=record_id, usage_amount=usage_amount)
+        records.append(record_id)
+        if len(records) == 1:
+            raise psycopg.OperationalError("interrupted cost transaction")
+
+    monkeypatch.setattr(worker, "complete_operation_cost", interrupt_once)
+    task = _run_character_round(storage=cast(StorageAdapter, graph["storage"]), provider=provider)
+    assert task and task.status == "SUCCEEDED" and len(provider.requests) == 1
+    assert len(records) == 2 and records[0] == records[1]
+    assert _rows(pg_state, "SELECT id, status FROM operation_cost_records") == [
+        {"id": records[0], "status": "ACTUAL"}
+    ]
+    assert _one(pg_state, "SELECT count(*) FROM billing_operations WHERE state='SUCCEEDED'") == 1
