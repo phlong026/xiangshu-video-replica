@@ -130,15 +130,21 @@ def _spend_join(scope: str = "") -> str:
 """
 
 
-# 已归档且质检失败的任务分别贡献一次成功和失败。成功分支无需读取原始时间。
+# 两个时间索引各自按当前归属汇总，避免把两批明细合并后再排序。
+# 全连接保留只有成功或只有失败的客户，已归档且质检失败的任务仍各计一次。
 _LIFECYCLE_JOIN = f"""
  LEFT JOIN (
-   SELECT user_id, count(*) FILTER (WHERE ok) AS succeeded_30d,
-          count(*) FILTER (WHERE NOT ok) AS failed_30d,
-          count(*) FILTER (WHERE failed_at >= now()-interval '7 days') AS failed_7d
-   FROM ({_task_window("succeeded", 30, "user_id, true AS ok, NULL::timestamptz AS failed_at")}
-         UNION ALL {_task_window("failed", 30, "user_id, false, created_at")}) events
-   GROUP BY user_id
+   SELECT user_id, COALESCE(succeeded_30d, 0) AS succeeded_30d,
+          COALESCE(failed_30d, 0) AS failed_30d, COALESCE(failed_7d, 0) AS failed_7d
+   FROM (
+     SELECT user_id, count(*) AS succeeded_30d
+     FROM ({_task_window("succeeded", 30, "user_id")}) events GROUP BY user_id
+   ) successes
+   FULL JOIN (
+     SELECT user_id, count(*) AS failed_30d,
+            count(*) FILTER (WHERE created_at >= now()-interval '7 days') AS failed_7d
+     FROM ({_task_window("failed", 30, "user_id, created_at")}) events GROUP BY user_id
+   ) failures USING (user_id)
  ) recent ON recent.user_id=u.id
 """
 CUSTOMER_METRICS_JOINS = _LIFECYCLE_JOIN + _ACTIVITY_JOIN + _recharge_join()
