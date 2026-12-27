@@ -2537,6 +2537,108 @@ def test_normalized_task_time_preserves_offsets_and_legacy_fallback(route_state:
             """).fetchone() == (0,)
 
 
+def test_video_charge_rollback_release_and_retry(route_state: str) -> None:
+    from app.admin_viral_metrics import video_business_metrics
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, finish_operation
+
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        pricing = dict(
+            service="viral_detail",
+            unit="call",
+            unit_credits="3",
+            enabled=True,
+            unit_rounding="exact",
+            discount_basis_points=10000,
+            consumption_rounding="ceil",
+            points_per_yuan=100,
+        )
+
+        def accept(key: str) -> str:
+            return accept_operation(
+                conn,
+                user_id=CUSTOMER_USER_ID,
+                service="viral_detail",
+                source_id=f"viral-detail:{CUSTOMER_USER_ID}:douyin:{key}:尾",
+                units=1,
+                pricing_snapshot=pricing,
+            )
+
+        def accounts() -> object:
+            return video_business_metrics(conn, platform="douyin", video_id="ok:尾")[
+                "detailAccounts"
+            ]
+
+        operation = accept("ok")
+        failed = accept("failed")
+        raw.commit()
+        assert _wallet_balance(CUSTOMER_USER_ID) == (44, 6)
+        assert accounts() == 0
+        with raw.transaction(force_rollback=True):
+            assert finish_operation(conn, operation_id=operation, units=1, succeeded=True) == 3
+            assert accounts() == 1
+        assert accounts() == 0
+        assert finish_operation(conn, operation_id=failed, units=1, succeeded=False) == 0
+        assert (
+            video_business_metrics(conn, platform="douyin", video_id="failed:尾")["detailAccounts"]
+            == 0
+        )
+        assert accept("ok") == operation
+        for _ in range(2):
+            assert finish_operation(conn, operation_id=operation, units=1, succeeded=True) == 3
+            raw.commit()
+        assert _wallet_balance(CUSTOMER_USER_ID) == (47, 0)
+        assert accounts() == 1
+        entries = raw.execute(
+            "SELECT type,count(*) FROM wallet_transactions WHERE billing_operation_id IN (%s,%s) "
+            "GROUP BY type",
+            (operation, failed),
+        ).fetchall()
+        assert dict(entries) == {"RELEASE": 1, "RESERVE": 2, "SETTLE": 1}
+
+
+def test_lifecycle_daily_repeats_and_empty_page_keep_all_stages(admin_app: FastAPI) -> None:
+    from app.admin_customer_lifecycle_routes import router
+
+    admin_app.include_router(router)
+    path = "/api/control/customers/lifecycle"
+    with psycopg.connect(_t23_dsn()) as raw:
+        raw.execute("""
+            INSERT INTO users(id,username,display_name,role,created_at,is_active)
+            SELECT id,id,id,'customer',now()-interval '45 days',active FROM
+              (VALUES ('busy',1),('quiet',1),('disabled',0)) u(id,active);
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pg','busy','活动');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('bg','pg','busy','bg','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,archive_status,
+                created_at)
+            SELECT 'day-'||i,'bg','demo','demo','SUCCEEDED','ARCHIVED',now()-interval '2 days'
+            FROM generate_series(1,100) i;
+            UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED' WHERE id='day-1'
+        """)
+    with TestClient(admin_app) as client:
+        assert client.get(path).status_code == 401
+        headers = _admin_session(client, actor="auditor_u")
+        page = (
+            client.get(path, params={"stage": "active"}, headers=headers).raise_for_status().json()
+        )
+        assert page["total"] == 1
+        (item,) = page["items"]
+        assert (item["user_id"], item["succeeded_30d"], item["failed_30d"]) == ("busy", 100, 1)
+        assert page["distribution"] == [
+            {"stage": "active", "count": 1, "min_score": 40, "max_score": 40},
+            {"stage": "dormant", "count": 1, "min_score": 20, "max_score": 20},
+        ]
+        empty = (
+            client.get(path, params={"stage": "dormant", "offset": 1}, headers=headers)
+            .raise_for_status()
+            .json()
+        )
+        assert empty["total"] == 1 and empty["items"] == []
+        assert empty["distribution"] == page["distribution"]
+
+
 def test_lifecycle_counts_follow_batch_owner_and_rolling_window(route_state: str) -> None:
     from app.admin_customer_metrics import CUSTOMER_FACTS_CTE, CUSTOMER_METRICS_JOINS
 
