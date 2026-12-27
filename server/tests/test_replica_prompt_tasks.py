@@ -620,6 +620,74 @@ def test_mode_specific_create_does_not_reuse_completed_other_mode(
     assert _ledger(rp_state, task["id"]) == ["RESERVE"]
 
 
+@pytest.mark.parametrize(
+    ("family", "code"),
+    [("analysis", "ANALYSIS_TASK_NOT_FOUND"), ("replica-prompt", "REPLICA_PROMPT_TASK_NOT_FOUND")],
+)
+def test_completed_task_reuse_and_read_isolation(
+    rp_state: str, task_api: TestClient, family: str, code: str
+) -> None:
+    from app.main import app
+
+    if family == "analysis":
+        _seed_asset(rp_state, duration_seconds=10)
+        task_id = "complete-analysis"
+        with psycopg.connect(rp_state, autocommit=True) as pg:
+            pg.execute(
+                "INSERT INTO versions (id, project_id, asset_id, kind, "
+                "version_number, payload_json) "
+                "VALUES ('version-analysis', 'proj-1', 'asset-1', 'analysis', 1, '{}')"
+            )
+            pg.execute(
+                "INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id, "
+                "duration_seconds, status, result_version_id) "
+                "VALUES ('complete-analysis', 'proj-1', 'asset-1', 'owner-1', 10, "
+                "'SUCCEEDED', 'version-analysis')"
+            )
+    else:
+        task_id = _seed_completed_mode(rp_state, mode="prompt", created_at="2026-11-20T10:00:00Z")
+
+    reused = task_api.post(
+        f"/api/projects/proj-1/{family}-tasks", json={"asset_id": "asset-1", "reuse_existing": True}
+    )
+    assert reused.status_code == 202, reused.text
+    task = reused.json()
+    assert task["id"] == task_id
+    assert task["status"] == "SUCCEEDED"
+    assert task["project_id"] == "proj-1"
+    assert task["asset_id"] == "asset-1"
+    assert task["result_version_id"] == (
+        "version-analysis" if family == "analysis" else "version-prompt"
+    )
+    assert task["request_id"] is None
+    assert task["failure_phase"] is None
+    path = f"/api/{family}-tasks/{task_id}"
+    assert task_api.get(path).json() == task
+    if family == "analysis":
+        assert task_api.get("/api/analysis/version-analysis").json()["id"] == "version-analysis"
+    with psycopg.connect(rp_state, autocommit=True) as pg:
+        pg.execute(
+            "INSERT INTO users (id, username, display_name, role) VALUES "
+            "('other', 'other', 'Other', 'customer')"
+        )
+    app.dependency_overrides[get_current_user_short_tx] = lambda: CurrentUser(
+        id="other", username="other", display_name="Other", role="customer"
+    )
+    denied = task_api.get(path)
+    assert denied.status_code == 404
+    assert denied.json()["detail"] == {"code": code}
+    if family == "analysis":
+        version_denied = task_api.get("/api/analysis/version-analysis")
+        assert version_denied.status_code == 404
+        assert version_denied.json()["detail"] == {
+            "code": "ANALYSIS_NOT_FOUND",
+            "message": "Analysis version does not exist.",
+        }
+    assert _wallet(rp_state) == (10, 0)
+    with psycopg.connect(rp_state) as pg:
+        assert pg.execute("SELECT count(*) FROM wallet_transactions").fetchone() == (0,)
+
+
 def test_latest_and_reuse_choose_requested_mode(rp_state: str, task_api: TestClient) -> None:
     expected = {
         "prompt": _seed_completed_mode(rp_state, mode="prompt", created_at="2026-11-20T10:00:00Z"),

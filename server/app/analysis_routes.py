@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -259,6 +259,20 @@ class AnalysisTaskResponse(TaskResponse):
     # 客服不必先反查日志。存量任务与未带请求头的调用为 null。
     request_id: str | None
 
+    @classmethod
+    def from_task_row(cls, row: BusinessRow) -> Self:
+        return cls.from_row(
+            row,
+            project_id=str(row["project_id"]),
+            asset_id=str(row["asset_id"]),
+            status=str(row["status"]),
+            result_version_id=(
+                None if row["result_version_id"] is None else str(row["result_version_id"])
+            ),
+            failure_phase=None if row["failure_phase"] is None else str(row["failure_phase"]),
+            request_id=None if row["request_id"] is None else str(row["request_id"]),
+        )
+
 
 @dataclass(frozen=True)
 class AnalysisTaskLease:
@@ -301,45 +315,13 @@ def create_project_analysis(
     db: BusinessDbDep,
 ) -> VersionResponse:
     with db.write() as (conn, actor):
-        require_not_auditor(
+        asset = _require_analysis_asset(
             conn,
             actor=actor,
-            action="analysis.create",
-            entity_type="project",
-            entity_id=project_id,
-        )
-        require_project_access(conn, actor=actor, project_id=project_id, action="analysis.create")
-        asset = require_asset_access(
-            conn,
-            actor=actor,
+            project_id=project_id,
             asset_id=request.asset_id,
             action="analysis.create",
         )
-        if str(asset["project_id"]) != project_id:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "code": "ASSET_PROJECT_MISMATCH",
-                    "message": "Asset does not belong to the requested project.",
-                },
-            )
-        if not is_reference_video_asset(asset):
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "ANALYSIS_ASSET_NOT_REFERENCE_VIDEO",
-                    "message": "Analysis requires a reference video asset.",
-                },
-            )
-        if not str(asset["sha256"]) or int(asset["size_bytes"]) <= 0:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "REFERENCE_VIDEO_NOT_READY",
-                    "message": "Reference video upload is not ready for analysis.",
-                },
-            )
-
         should_reuse = request.duration_seconds is None or request.reuse_existing
         if should_reuse:
             existing = find_analysis_version_for_asset(
@@ -365,36 +347,12 @@ def create_project_analysis(
                 get_media_storage(conn),
                 asset_uri=video_uri,
             )
-        metadata_row = conn.execute(
-            "SELECT metadata_json FROM assets WHERE id = %s", (request.asset_id,)
-        ).fetchone()
-        measured_duration: float | None = None
-        if metadata_row is not None:
-            metadata = json.loads(str(metadata_row["metadata_json"]))
-            stored_duration = metadata.get("duration_seconds")
-            if isinstance(stored_duration, int | float):
-                measured_duration = float(stored_duration)
-        if measured_duration is None:
-            measured_duration = request.duration_seconds
-        if measured_duration is None:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "ANALYSIS_DURATION_UNAVAILABLE",
-                    "message": "Reference video duration is unavailable; upload it again.",
-                },
-            )
-        if (
-            request.duration_seconds is not None
-            and abs(measured_duration - request.duration_seconds) > 1.0
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "code": "ANALYSIS_DURATION_MISMATCH",
-                    "message": "Requested duration does not match the reference video.",
-                },
-            )
+        measured_duration = analysis_duration_for_asset(
+            conn,
+            asset_id=request.asset_id,
+            requested_duration=request.duration_seconds,
+            enforce_limit=False,
+        )
         try:
             result = analyze_video(
                 video_uri=video_uri,
@@ -468,14 +426,7 @@ def create_project_analysis_task(
             if existing is not None:
                 return analysis_task_response(existing)
         provider = get_video_analysis_provider(conn)
-        if provider.requires_https_video_url and str(asset["storage_uri"]).startswith("local://"):
-            raise HTTPException(
-                503,
-                detail={
-                    "code": "ANALYSIS_VIDEO_URL_UNAVAILABLE",
-                    "message": "当前视频位于本地，云端分析无法读取。请配置云端素材存储后重新上传。",
-                },
-            )
+        require_video_task_source(provider, asset, code="ANALYSIS_VIDEO_URL_UNAVAILABLE")
         row, created = enqueue_analysis_task(
             conn,
             project_id=project_id,
@@ -503,6 +454,35 @@ def create_project_analysis_task(
         return analysis_task_response(row)
 
 
+def require_video_task_source(
+    provider: VideoAnalysisProvider, asset: BusinessRow, *, code: str
+) -> None:
+    if provider.requires_https_video_url and str(asset["storage_uri"]).startswith("local://"):
+        raise HTTPException(
+            503,
+            detail={
+                "code": code,
+                "message": "当前视频位于本地，云端分析无法读取。请配置云端素材存储后重新上传。",
+            },
+        )
+
+
+def require_video_record_access(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    row: BusinessRow,
+    *,
+    action: str,
+    not_found: dict[str, str],
+) -> None:
+    try:
+        require_project_access(conn, actor=actor, project_id=str(row["project_id"]), action=action)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        raise remap_security_denial(exc, status_code=404, detail=not_found) from exc
+
+
 @router.get("/analysis-tasks/{task_id}", response_model=AnalysisTaskResponse)
 def read_analysis_task(
     task_id: str,
@@ -510,21 +490,9 @@ def read_analysis_task(
     actor: ShortAuthUser,
 ) -> AnalysisTaskResponse:
     row = load_analysis_task(conn, task_id)
-    try:
-        require_project_access(
-            conn,
-            actor=actor,
-            project_id=str(row["project_id"]),
-            action="analysis.task.read",
-        )
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={"code": "ANALYSIS_TASK_NOT_FOUND"},
-            ) from exc
-        raise
+    require_video_record_access(
+        conn, actor, row, action="analysis.task.read", not_found={"code": "ANALYSIS_TASK_NOT_FOUND"}
+    )
     return analysis_task_response(row)
 
 
@@ -545,24 +513,13 @@ def read_analysis(
     actor: ShortAuthUser,
 ) -> VersionResponse:
     row = load_analysis_version(conn, analysis_id)
-    try:
-        require_project_access(
-            conn,
-            actor=actor,
-            project_id=str(row["project_id"]),
-            action="analysis.read",
-        )
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={
-                    "code": "ANALYSIS_NOT_FOUND",
-                    "message": "Analysis version does not exist.",
-                },
-            ) from exc
-        raise
+    require_video_record_access(
+        conn,
+        actor,
+        row,
+        action="analysis.read",
+        not_found={"code": "ANALYSIS_NOT_FOUND", "message": "Analysis version does not exist."},
+    )
     return version_response(row)
 
 
@@ -699,31 +656,25 @@ def update_analysis_shots(
         return version_response(shot_card)
 
 
-def validate_analysis_enqueue(
+def require_video_task_asset(
     conn: BusinessConnection,
     *,
     actor: CurrentUser,
     project_id: str,
-    request: CreateAnalysisRequest,
-) -> tuple[BusinessRow, float]:
-    require_not_auditor(
-        conn,
-        actor=actor,
-        action="analysis.task.create",
-        entity_type="project",
-        entity_id=project_id,
-    )
+    asset_id: str,
+    action: str,
+) -> BusinessRow:
     require_project_access(
         conn,
         actor=actor,
         project_id=project_id,
-        action="analysis.task.create",
+        action=action,
     )
     asset = require_asset_access(
         conn,
         actor=actor,
-        asset_id=request.asset_id,
-        action="analysis.task.create",
+        asset_id=asset_id,
+        action=action,
     )
     if str(asset["project_id"]) != project_id:
         raise HTTPException(
@@ -733,6 +684,23 @@ def validate_analysis_enqueue(
                 "message": "Asset does not belong to the requested project.",
             },
         )
+    return asset
+
+
+def _require_analysis_asset(
+    conn: BusinessConnection,
+    *,
+    actor: CurrentUser,
+    project_id: str,
+    asset_id: str,
+    action: str,
+) -> BusinessRow:
+    require_not_auditor(
+        conn, actor=actor, action=action, entity_type="project", entity_id=project_id
+    )
+    asset = require_video_task_asset(
+        conn, actor=actor, project_id=project_id, asset_id=asset_id, action=action
+    )
     if not is_reference_video_asset(asset):
         raise HTTPException(
             status_code=422,
@@ -749,6 +717,23 @@ def validate_analysis_enqueue(
                 "message": "Reference video upload is not ready for analysis.",
             },
         )
+    return asset
+
+
+def validate_analysis_enqueue(
+    conn: BusinessConnection,
+    *,
+    actor: CurrentUser,
+    project_id: str,
+    request: CreateAnalysisRequest,
+) -> tuple[BusinessRow, float]:
+    asset = _require_analysis_asset(
+        conn,
+        actor=actor,
+        project_id=project_id,
+        asset_id=request.asset_id,
+        action="analysis.task.create",
+    )
     return asset, analysis_duration_for_asset(
         conn,
         asset_id=request.asset_id,
@@ -761,7 +746,9 @@ def analysis_duration_for_asset(
     *,
     asset_id: str,
     requested_duration: float | None,
+    enforce_limit: bool = True,
 ) -> float:
+    # 旧同步入口在复用和签名后读取时长，只对新任务强制实测上限。
     metadata_row = conn.execute(
         "SELECT metadata_json FROM assets WHERE id = %s", (asset_id,)
     ).fetchone()
@@ -781,7 +768,7 @@ def analysis_duration_for_asset(
                 "message": "Reference video duration is unavailable; upload it again.",
             },
         )
-    if measured_duration > MAX_ANALYSIS_DURATION_SECONDS:
+    if enforce_limit and measured_duration > MAX_ANALYSIS_DURATION_SECONDS:
         raise HTTPException(
             status_code=422,
             detail={
@@ -1582,17 +1569,7 @@ def load_analysis_task(conn: BusinessConnection, task_id: str) -> BusinessRow:
 
 
 def analysis_task_response(row: BusinessRow) -> AnalysisTaskResponse:
-    return AnalysisTaskResponse.from_row(
-        row,
-        project_id=str(row["project_id"]),
-        asset_id=str(row["asset_id"]),
-        status=str(row["status"]),
-        result_version_id=(
-            None if row["result_version_id"] is None else str(row["result_version_id"])
-        ),
-        failure_phase=None if row["failure_phase"] is None else str(row["failure_phase"]),
-        request_id=None if row["request_id"] is None else str(row["request_id"]),
-    )
+    return AnalysisTaskResponse.from_task_row(row)
 
 
 def _is_file_size_rejection(failure: AnalysisProviderFailed) -> bool:

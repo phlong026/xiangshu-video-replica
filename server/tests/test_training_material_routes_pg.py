@@ -605,6 +605,8 @@ def test_folder_crud_depth_cycle_and_delete_reparenting(client: TestClient) -> N
 
 
 def test_customer_listing_filters_facets_and_folder_tree(client: TestClient) -> None:
+    auth = _customer_auth(client)
+    assert client.get("/api/control/training-materials", headers=auth).status_code == 401
     headers = _admin_session(client)
     root = _create_folder(client, headers, title="入门", sort_order=10)
     root_id = str(root.json()["id"])
@@ -655,7 +657,6 @@ def test_customer_listing_filters_facets_and_folder_tree(client: TestClient) -> 
             ("1" * 64,),
         )
 
-    auth = _customer_auth(client)
     assert client.get("/api/training-materials").status_code == 401
     listing = client.get("/api/training-materials", headers=auth)
     assert listing.status_code == 200, listing.text
@@ -704,6 +705,40 @@ def test_customer_listing_filters_facets_and_folder_tree(client: TestClient) -> 
     assert pending["external_url"] == ""
     assert pending["visible"] is False
     assert pending["folder_id"] == ""
+
+    customer = client.get(
+        "/api/training-materials",
+        headers=auth,
+        params={"tag": " 入门教程, 剪映, ", "page": 1, "page_size": 1},
+    ).json()
+    assert customer["items"] == [item for item in payload["items"] if item["title"] == "封面视频"]
+    assert customer["items"][0]["created_by"] == ""
+    assert (customer["page"], customer["page_size"], customer["total"]) == (1, 1, 1)
+    assert customer["tag_facet"] == payload["tag_facet"]
+    assert customer["folders"] == payload["folders"]
+    paged = client.get(
+        "/api/training-materials", headers=auth, params={"page": 2, "page_size": 1}
+    ).json()
+    assert paged["items"] == payload["items"][1:2]
+    assert paged["total"] == 3
+
+    filtered = client.get(
+        "/api/control/training-materials",
+        headers=headers,
+        params={"include_hidden": False, "folder_id": root_id, "search": " 封面 ", "limit": 1},
+    ).json()
+    assert [item["title"] for item in filtered["items"]] == ["封面视频"]
+    assert filtered["items"][0]["created_by"] == "admin_u"
+    assert (filtered["limit"], filtered["offset"], filtered["total"]) == (1, 0, 1)
+    assert filtered["folders"] == admin_list["folders"]
+    assert filtered["tag_facet"] == admin_list["tag_facet"]
+    assert {"隐藏标签", "旧标签"} <= set(filtered["tag_facet"])
+    assert (
+        client.get(
+            "/api/control/training-materials", headers=headers, params={"tag": "入门教程,剪映"}
+        ).json()["total"]
+        == 0
+    )
 
     # 运营给存量素材补网址并上架 → 客户可见。
     patched = client.patch(

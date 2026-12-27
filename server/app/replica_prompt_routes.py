@@ -12,17 +12,18 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.analysis import LONG_ANALYSIS_KIND, REPLICA_PROMPT_KIND
-from app.analysis_routes import get_video_analysis_provider
+from app.analysis_routes import (
+    AnalysisTaskResponse,
+    get_video_analysis_provider,
+    require_video_record_access,
+    require_video_task_asset,
+    require_video_task_source,
+)
 from app.auth import ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessRow
 from app.ops_metrics import get_or_create_request_id
-from app.permissions import (
-    remap_security_denial,
-    require_asset_access,
-    require_project_access,
-    write_audit,
-)
+from app.permissions import require_project_access, write_audit
 from app.replica_prompt import (
     assert_replica_prompt_enqueue_allowed,
     cancel_replica_prompt_task,
@@ -32,7 +33,6 @@ from app.replica_prompt import (
     list_replica_prompt_versions,
     load_replica_prompt_task,
 )
-from app.task_response import TaskResponse
 from app.versions import VersionResponse
 
 router = APIRouter(prefix="/api", tags=["replica_prompt"])
@@ -47,14 +47,9 @@ class CreateReplicaPromptTaskRequest(BaseModel):
     mode: Literal["prompt", "storyboard"] = "prompt"
 
 
-class ReplicaPromptTaskResponse(TaskResponse):
-    model_config = ConfigDict(extra="forbid")
-
-    project_id: str
-    asset_id: str
-    result_version_id: str | None
-    failure_phase: str | None
-    request_id: str | None
+class ReplicaPromptTaskResponse(AnalysisTaskResponse):
+    # 保留已发布的 OpenAPI 类型名。
+    pass
 
 
 class ReplicaPromptVersionResponse(VersionResponse):
@@ -62,17 +57,7 @@ class ReplicaPromptVersionResponse(VersionResponse):
 
 
 def replica_prompt_task_response(row: BusinessRow) -> ReplicaPromptTaskResponse:
-    return ReplicaPromptTaskResponse.from_row(
-        row,
-        project_id=str(row["project_id"]),
-        asset_id=str(row["asset_id"]),
-        status=str(row["status"]),
-        result_version_id=(
-            None if row["result_version_id"] is None else str(row["result_version_id"])
-        ),
-        failure_phase=None if row["failure_phase"] is None else str(row["failure_phase"]),
-        request_id=None if row["request_id"] is None else str(row["request_id"]),
-    )
+    return ReplicaPromptTaskResponse.from_task_row(row)
 
 
 def _measured_asset_duration(asset: BusinessRow) -> float:
@@ -114,29 +99,15 @@ def create_project_replica_prompt_task(
     """校验并持久化长视频拆解任务；本请求内禁止 provider/storage 网络调用."""
     request_id = get_or_create_request_id(http_request)
     with db.write() as (conn, actor):
-        require_project_access(
+        asset = require_video_task_asset(
             conn,
             actor=actor,
             project_id=project_id,
-            action="replica_prompt.task.create",
-        )
-        asset = require_asset_access(
-            conn,
-            actor=actor,
             asset_id=request.asset_id,
             action="replica_prompt.task.create",
         )
-        if str(asset["project_id"]) != project_id:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "code": "ASSET_PROJECT_MISMATCH",
-                    "message": "Asset does not belong to the requested project.",
-                },
-            )
-        assert_replica_prompt_enqueue_allowed(
-            asset, measured_duration=_measured_asset_duration(asset)
-        )
+        measured_duration = _measured_asset_duration(asset)
+        assert_replica_prompt_enqueue_allowed(asset, measured_duration=measured_duration)
         if request.reuse_existing:
             existing = find_latest_replica_prompt_task(
                 conn, project_id=project_id, asset_id=request.asset_id, mode=request.mode
@@ -144,20 +115,13 @@ def create_project_replica_prompt_task(
             if existing is not None:
                 return replica_prompt_task_response(existing)
         provider = get_video_analysis_provider(conn)
-        if provider.requires_https_video_url and str(asset["storage_uri"]).startswith("local://"):
-            raise HTTPException(
-                503,
-                detail={
-                    "code": "REPLICA_PROMPT_VIDEO_URL_UNAVAILABLE",
-                    "message": "当前视频位于本地，云端分析无法读取。请配置云端素材存储后重新上传。",
-                },
-            )
+        require_video_task_source(provider, asset, code="REPLICA_PROMPT_VIDEO_URL_UNAVAILABLE")
         row, created = enqueue_replica_prompt_task(
             conn,
             project_id=project_id,
             asset_id=request.asset_id,
             created_by_user_id=actor.id,
-            duration_seconds=_measured_asset_duration(asset),
+            duration_seconds=measured_duration,
             request_id=request_id,
             mode=request.mode,
         )
@@ -187,21 +151,13 @@ def read_replica_prompt_task(
     actor: ShortAuthUser,
 ) -> ReplicaPromptTaskResponse:
     row = load_replica_prompt_task(conn, task_id)
-    try:
-        require_project_access(
-            conn,
-            actor=actor,
-            project_id=str(row["project_id"]),
-            action="replica_prompt.task.read",
-        )
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={"code": "REPLICA_PROMPT_TASK_NOT_FOUND"},
-            ) from exc
-        raise
+    require_video_record_access(
+        conn,
+        actor,
+        row,
+        action="replica_prompt.task.read",
+        not_found={"code": "REPLICA_PROMPT_TASK_NOT_FOUND"},
+    )
     return replica_prompt_task_response(row)
 
 
@@ -289,21 +245,13 @@ def read_replica_prompt_version_by_id(
             404,
             detail={"code": "REPLICA_PROMPT_VERSION_NOT_FOUND"},
         )
-    try:
-        require_project_access(
-            conn,
-            actor=actor,
-            project_id=str(row["project_id"]),
-            action="replica_prompt.read",
-        )
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={"code": "REPLICA_PROMPT_VERSION_NOT_FOUND"},
-            ) from exc
-        raise
+    require_video_record_access(
+        conn,
+        actor,
+        row,
+        action="replica_prompt.read",
+        not_found={"code": "REPLICA_PROMPT_VERSION_NOT_FOUND"},
+    )
     return ReplicaPromptVersionResponse.from_row(row, payload=_version_payload(row))
 
 
