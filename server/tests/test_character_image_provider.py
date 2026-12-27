@@ -1339,3 +1339,44 @@ def test_view_worker_retries_cost_write_without_second_paid_call(
         {"id": records[0], "status": "ACTUAL"}
     ]
     assert _one(pg_state, "SELECT count(*) FROM billing_operations WHERE state='SUCCEEDED'") == 1
+
+
+@pytest.mark.parametrize("frame_arrives", [False, True])
+def test_view_worker_probes_remaining_queues_after_delivery(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch, frame_arrives: bool
+) -> None:
+    from app import generation_worker as worker
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    _save_apilio_config(pg_state)
+    _create_tasks(pg_state, version_id=cast(str, graph["version_id"]))
+    _exec(pg_state, "INSERT INTO projects (id, owner_user_id, name) VALUES ('p','admin_1','p')")
+    order: list[str] = []
+
+    class Provider(StubApilioProvider):
+        def generate_view(self, request: CharacterImageRequest) -> CharacterImageResult:
+            if frame_arrives and not order:
+                _exec(
+                    pg_state,
+                    "INSERT INTO first_frame_tasks (id,created_by_user_id,project_id,"
+                    "idempotency_key,request_hash,request_json,status) "
+                    "VALUES ('f','admin_1','p','k',%s,'{}','PENDING')",
+                    ("a" * 64,),
+                )
+            order.append("view")
+            return super().generate_view(request)
+
+    def probe(*args: Any, **kwargs: Any) -> None:
+        order.append("frame")
+
+    monkeypatch.setattr(worker, "acquire_first_frame_task", probe)
+    count = worker.run_pg_worker_once(
+        worker_id="queue-probe",
+        storage=cast(StorageAdapter, graph["storage"]),
+        character_provider=Provider(),
+        max_tasks=2,
+    )
+    assert count == 2
+    assert order == (["view", "frame", "view"] if frame_arrives else ["view", "view"])
+    assert _one(pg_state, "SELECT count(*) FROM character_generation_tasks WHERE attempt=0") == 3

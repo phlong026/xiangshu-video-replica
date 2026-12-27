@@ -1546,7 +1546,7 @@ class _Claim[T](Protocol):
 # 只排除整组空队列。过期回收也会写库，不能只找可立即领取的任务。
 # 时限、权限、容量及租约仍由各域在认领事务内判断。
 _FOLLOW_UP_WORK = """
-    SELECT 1 FROM character_generation_tasks WHERE status IN ('PENDING', 'RUNNING')
+    SELECT 1 FROM character_generation_tasks WHERE %s AND status IN ('PENDING', 'RUNNING')
     UNION ALL
     SELECT 1 FROM analysis_tasks WHERE status IN ('PENDING', 'RUNNING')
     UNION ALL
@@ -1569,9 +1569,9 @@ _FOLLOW_UP_WORK = """
 """
 
 
-def _has_follow_up_work() -> bool:
+def _has_follow_up_work(*, include_views: bool = True) -> bool:
     with _worker_transaction() as conn:
-        return conn.execute(_FOLLOW_UP_WORK).fetchone() is not None
+        return conn.execute(_FOLLOW_UP_WORK, (include_views,)).fetchone() is not None
 
 
 def run_pg_worker_once(
@@ -1657,6 +1657,9 @@ def run_pg_worker_once(
         if (character := claim(acquire_character_generation_task)) is not None:
             _run_view(character, storage, character_provider)
             yield 1
+            # 出图期间可能有新任务到达。重新查剩余队列，避免为同一人物的下一张图空跑八次认领。
+            if not _has_follow_up_work(include_views=False):
+                return
         if (analysis := claim(acquire_analysis_task)) is not None:
             if not _submission_allowed(
                 rp.INTENT_DOMAIN_ANALYSIS,
