@@ -970,14 +970,14 @@ def test_reconciliation_items_reject_unknown_anomaly(
 def test_funds_keeps_unverified_and_free_orders_out_of_cash(
     client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
 ) -> None:
-    def summary() -> dict:
+    def summary() -> dict[str, object]:
         response = client.get(
             "/api/control/funds/summary",
             params={"start": "2025-02-01", "end": "2025-02-01"},
             headers=admin_headers,
         )
         assert response.status_code == 200, response.text
-        body: dict = response.json()
+        body: dict[str, object] = response.json()
         return body
 
     with psycopg.connect(overview_pg_dsn, autocommit=True) as raw:
