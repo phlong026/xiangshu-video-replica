@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from app.billing_catalog import SERVICES
+from app.billing_catalog import SERVICES, VIDEO_SERVICES
 from app.db_portable import BusinessConnection
 from app.sql_pagination import PAGE_CLAUSE
 
@@ -352,12 +352,12 @@ def statistics(
           sum(CASE WHEN unit='second' THEN actual_units ELSE 0 END) AS seconds,
           sum(CASE WHEN unit='image' THEN actual_units ELSE 0 END) AS images,
           sum(CASE WHEN unit='call' AND user_id IS NOT NULL THEN actual_units ELSE 0 END) AS calls,
-          sum(CASE WHEN service IN ('video_768p','video_2k','oral') AND state='SUCCEEDED'
+          sum(CASE WHEN service = ANY(%s) AND state='SUCCEEDED'
             THEN actual_units ELSE 0 END) AS video_seconds
         FROM facts GROUP BY GROUPING SETS ((period),() {", (service)" if include_services else ""})
         ORDER BY period NULLS LAST {service_order}
     """,
-        (*params, grain),
+        (*params, grain, [*VIDEO_SERVICES, "oral"]),
     ).fetchall()
     metrics = {}
     services = []

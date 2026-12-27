@@ -590,6 +590,10 @@ def test_dashboard_and_statistics_share_settled_financial_facts(
         _billing_fact(raw, when=lower, revenue=0, reserved=4, charged=4, costs=("1",))
         _billing_fact(raw, when=lower, service="oral", units=Decimal("9.08"), costs=("0",))
         _billing_fact(raw, when=lower, service="oral", units=13, state="FAILED", costs=("0",))
+        _billing_fact(raw, when=lower, service="video_768p_long", units=20, costs=("0",))
+        _billing_fact(
+            raw, when=lower, service="video_768p_long", units=21, state="FAILED", costs=("0",)
+        )
         _billing_fact(
             raw, when=lower, revenue=0, reserved=7, charged=0, state="FAILED", costs=("0.5",)
         )
@@ -625,7 +629,7 @@ def test_dashboard_and_statistics_share_settled_financial_facts(
     assert totals["profit_fen"] == 93
     assert totals["refunded_credits"] == 11
     assert payload["today"]["recharge_fen"] == 10000  # Never added to consumption income.
-    assert payload["today"]["output_seconds"] == 15.08
+    assert payload["today"]["output_seconds"] == 35.08
     assert payload["today"]["margin_pct"] == 93
     # 零成本配置会关闭待办，NULL 仍待配置。
     assert payload["todos"]["unconfigured_rates"] == len(missing_before) - 1

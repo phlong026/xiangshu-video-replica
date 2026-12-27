@@ -24,6 +24,7 @@ from test_customer_pricing import (  # noqa: F401
 
 from app.billing_catalog import retail_snapshot
 from app.db_portable import BusinessConnection
+from app.internal_billing import reserve_internal_billing
 from app.usage_billing import accept_operation, finish_operation
 
 # 95 折 + 向下取整：与默认值不同的组合，才能证明行上的数字真的来自冻结快照。
@@ -593,6 +594,105 @@ def _export_rows(client, headers, **query):
     reader = csv.reader(io.StringIO(response.content.decode("utf-8-sig")))
     header, *rows = list(reader)
     return header, rows
+
+
+def test_long_video_cycle_has_one_owned_task_across_ledger_and_export(pricing_client, route_state):
+    customer, uid = account(pricing_client)
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute("UPDATE wallets SET available_credits=500 WHERE user_id=%s", (uid,))
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('video_768p_long',true,1,1),('analysis',true,1,1)"
+        )
+        _seed_video_batch(raw, uid, "long-batch", ["shared"])
+        reserve_internal_billing(conn, user_id=uid, task_id="shared", seconds=20)
+        operation = raw.execute(
+            "SELECT id FROM billing_operations WHERE user_id=%s AND service='video_768p_long'",
+            (uid,),
+        ).fetchone()[0]
+        finish_operation(conn, operation_id=operation, units=18, succeeded=True)
+        # 同号另一业务不能借用视频批次。
+        accept_operation(conn, user_id=uid, service="analysis", source_id="shared", units=1)
+
+    entries = _ledger(pricing_client, customer, business="video")["items"]
+    assert [entry["key"] for entry in entries] == [operation]
+    assert entries[0]["charged_credits"] == 18
+    assert entries[0]["refunded_credits"] == 2
+    response = pricing_client.get(
+        "/api/customer/wallet/transactions", headers=customer, params={"business": "video"}
+    )
+    assert response.status_code == 200, response.text
+    for rows in (entries[0]["rows"], response.json()["items"]):
+        assert len(rows) == 3
+        assert {(row["task_id"], row["generation_batch_id"]) for row in rows} == {
+            ("shared", "long-batch")
+        }
+    _, exported = _export_rows(pricing_client, customer, business="video", outcome="refunded")
+    assert len(exported) == 3
+    assert {(row[4], row[6]) for row in exported} == {("video_768p_long", "shared")}
+    analysis = _ledger(pricing_client, customer, business="analysis")["items"][0]["rows"][0]
+    assert analysis["task_id"] is None and analysis["generation_batch_id"] is None
+
+
+def test_ledger_does_not_attribute_foreign_or_missing_video_sources(pricing_client, route_state):
+    customer, uid = account(pricing_client)
+    _, other_uid = account(pricing_client, "other_user")
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute("UPDATE wallets SET available_credits=500 WHERE user_id=%s", (uid,))
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('video_768p_long',true,1,1)"
+        )
+        _seed_video_batch(raw, other_uid, "other-batch", ["foreign"])
+        # 模拟缺失或错配的历史来源，绕过正常视频受理前的归属检查。
+        for source in ("foreign", "missing"):
+            accept_operation(
+                conn, user_id=uid, service="video_768p_long", source_id=source, units=20
+            )
+
+    entries = _ledger(pricing_client, customer, business="video")["items"]
+    assert len(entries) == 2
+    for entry in entries:
+        row = entry["rows"][0]
+        assert row["task_id"] is None and row["generation_batch_id"] is None
+    _, exported = _export_rows(pricing_client, customer, business="video")
+    assert [row[6] for row in exported] == ["", ""]
+
+
+def test_ledger_does_not_follow_conflicting_direct_task_references(pricing_client, route_state):
+    customer, uid = account(pricing_client)
+    with psycopg.connect(route_state) as raw:
+        _seed_video_batch(raw, uid, "same-batch", ["shared", "wrong"])
+        raw.execute(
+            """
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
+                state,completed_at)
+            SELECT service,%s,service,service,'shared','{}','second',1,3,3,'SUCCEEDED',now()
+            FROM (VALUES ('video_768p_long'),('analysis')) t(service)
+            """,
+            (uid,),
+        )
+        raw.execute(
+            """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_round,idempotency_key,billing_operation_id,task_id)
+            SELECT id,user_id,'SETTLE',0,-3,1,id,id,
+                CASE WHEN service='analysis' THEN 'shared' ELSE 'wrong' END
+            FROM billing_operations WHERE user_id=%s
+            """,
+            (uid,),
+        )
+
+    entries = _ledger(pricing_client, customer, business="video")["items"]
+    assert [entry["key"] for entry in entries] == ["video_768p_long"]
+    for entry in _ledger(pricing_client, customer)["items"]:
+        row = entry["rows"][0]
+        assert row["task_id"] is None and row["generation_batch_id"] is None
+    _, exported = _export_rows(pricing_client, customer)
+    assert len(exported) == 2 and all(row[6] == "" for row in exported)
 
 
 def test_export_with_outcome_matches_the_ledger_entries(pricing_client, route_state):

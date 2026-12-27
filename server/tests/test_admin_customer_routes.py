@@ -3580,6 +3580,45 @@ def _seed_refundable_opening() -> None:
         assert updated.rowcount == 1
 
 
+def _probe_refund_permissions(client: TestClient, template: str) -> tuple[int, int, int]:
+    _seed_refundable_opening()
+    actor = "auditor_u" if template == "auditor" else "admin_u"
+    if actor == "admin_u":
+        with psycopg.connect(_t23_dsn()) as conn:
+            conn.execute("UPDATE users SET admin_template=%s WHERE id=%s", (template, actor))
+    session = _admin_session(client, actor)
+    me = client.get("/api/control/admin/session").json()["actor"]
+    assert me["template"] == template
+    assert ("funds.write" in me["permissions"]) == (template == "finance")
+
+    def refund(endpoint: str) -> int:
+        return client.post(
+            f"/api/control/customers/{CUSTOMER_USER_ID}/{endpoint}",
+            headers={**session, IDEMPOTENCY_KEY_HEADER: f"key-{uuid.uuid4()}"},
+            json={
+                "confirm": True,
+                "reason": "隔离退款权限验证",
+                "credits": -8,
+                "source_document_type": "REFUND_APPROVAL",
+                "source_document_ref": f"test-{endpoint}",
+                "original_recharge_order_no": f"OPENING-{CUSTOMER_USER_ID}",
+            },
+        ).status_code
+
+    adjustment = refund("adjustments")
+    source_refund = refund("source-refunds")
+    return adjustment, source_refund, len(_ledger_rows(CUSTOMER_USER_ID, "REFUND"))
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"), [("finance", (201, 201, 2)), ("auditor", (403, 403, 0))]
+)
+def test_refund_permissions_across_routes(
+    client: TestClient, template: str, expected: tuple[int, int, int]
+) -> None:
+    assert _probe_refund_permissions(client, template) == expected
+
+
 def test_reversal_writes_refund_row_and_audit_row_without_order(client: TestClient) -> None:
     """DoD 1: 反向调账 → `REFUND` 负向流水 + 可审计的 admin_adjustments 行，且无充值单."""
     _seed_refundable_opening()

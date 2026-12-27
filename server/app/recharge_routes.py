@@ -57,6 +57,8 @@ from app.customer_ledger import (
     ENTRY_KEY_SQL,
     LEDGER_ROW_FROM,
     LEDGER_ROW_SELECT,
+    LEDGER_TASK_ID_SQL,
+    LEDGER_TRANSACTION_FROM,
     LedgerBusiness,
     LedgerOutcomeFilter,
     disable_jit,
@@ -1557,17 +1559,12 @@ def export_customer_wallet_transactions_csv(
             # 「金额」不再是单列：SETTLE 行的金额记在 reserved_delta 上（available_delta
             # 恒为 0），只导一列会让每一笔真实消费都显示成 0。导两列与界面一致。
             "SELECT wt.created_at, wt.type, wt.available_delta, wt.reserved_delta, "
-            "op.service, k.label, wt.task_id, k.credential_version, wt.auth_source, "
+            f"op.service, k.label, {LEDGER_TASK_ID_SQL}, k.credential_version, wt.auth_source, "
             "(SELECT u.display_name FROM users u WHERE u.id=wt.actor_user_id) as actor_name "
-            "FROM wallet_transactions wt "
-            "LEFT JOIN customer_api_keys k ON k.id = wt.api_key_id AND "
-            # T29：与列表同款组织归属条件（key 属钱包 owner 或其子账号），
-            # 否则子 key 行的标签在 CSV 与列表两侧不一致。
-            "(k.user_id = wt.user_id OR EXISTS (SELECT 1 FROM users sub "
-            "WHERE sub.id = k.user_id AND sub.parent_user_id = wt.user_id)) "
-            # 别名必须是 op：共用筛选子句里写的是 op.service（列表侧一直用的别名）。
-            "LEFT JOIN billing_operations op ON op.id=wt.billing_operation_id "
-            "WHERE " + where_sql + " ORDER BY wt.created_at DESC LIMIT %s OFFSET %s"
+            + LEDGER_TRANSACTION_FROM
+            + "WHERE "
+            + where_sql
+            + " ORDER BY wt.created_at DESC LIMIT %s OFFSET %s"
         )
         rows = conn.execute(sql, [*entry_params, *params, limit, offset]).fetchall()
         # 静默截断会让客户以为拿到的是全量账；与 billing_routes 同款信号头。
