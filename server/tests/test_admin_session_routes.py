@@ -2646,6 +2646,8 @@ def test_video_details_literal_keys_and_confirmed_revenue(
                 ('y','customer_u','customer_u:douyin:v:%_',NULL),
                 ('x','parent:1','parent:1:douyin:v:%_',10),
                 ('wild','child','parent:1:douyin:v:ab',99),
+                ('same-tail','child','parent:1:douyin:另一个:%_',99),
+                ('wrong-platform','child','parent:1:kuaishou:v:%_',99),
                 ('suffix','child','parent:1:douyin:other:douyin:v:%_',99),
                 ('mispaid','sibling','parent:1:douyin:v:%_',99),
                 ('wrong','child','child:douyin:v:%_',99)

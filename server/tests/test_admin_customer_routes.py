@@ -1850,6 +1850,16 @@ def test_settlement_key_follows_ledger_and_keeps_sequence(route_state: str) -> N
         ledger = "SELECT ledger_sequence FROM wallet_transactions WHERE id LIKE 'pay-%' ORDER BY id"
         first, second = conn.execute(ledger).fetchall()
         assert first[0] < second[0]
+        # 模拟序列误回拨。换一个钱包也不能复用已写入的全局序号。
+        with pytest.raises(psycopg.errors.UniqueViolation) as collision, conn.transaction():
+            conn.execute(f"ALTER SEQUENCE wallet_ledger_sequence_seq RESTART WITH {first[0]}")
+            conn.execute("""
+                INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                    billing_operation_id,billing_round,idempotency_key,auth_source)
+                VALUES ('collision','customer_u','SETTLE',0,-3,'op-3',1,'collision','internal')
+            """)
+        assert collision.value.diag.constraint_name == "uq_wallet_transactions_ledger_sequence"
+        assert conn.execute(ledger).fetchall() == [first, second]
         grants = """
             SELECT operation_id,wallet_owner_id,actor_user_id,video_id
             FROM admin_video_authorizations WHERE operation_id LIKE 'op-%' ORDER BY 1
@@ -2550,7 +2560,7 @@ def test_lifecycle_counts_follow_batch_owner_and_rolling_window(route_state: str
               WHERE id IN ('both','old','future','legacy')
         """)
 
-        def counts():
+        def counts() -> list[tuple[object, ...]]:
             return conn.execute(
                 CUSTOMER_FACTS_CTE
                 + "SELECT u.id,recent.succeeded_30d,recent.failed_30d,recent.failed_7d "
@@ -2567,6 +2577,13 @@ def test_lifecycle_counts_follow_batch_owner_and_rolling_window(route_state: str
             assert counts() == [(INTERNAL_USER_ID, 3, 1, 0)]
         assert counts() == [(CUSTOMER_USER_ID, 4, 2, 1)]
         conn.execute("UPDATE generation_tasks SET created_at=now() WHERE id='old'")
+        assert counts() == [(CUSTOMER_USER_ID, 5, 3, 2)]
+        with conn.transaction(force_rollback=True):
+            conn.execute("DELETE FROM generation_tasks WHERE id NOT IN ('both','legacy')")
+            conn.execute("UPDATE generation_tasks SET status='FAILED'")
+            assert counts() == [(CUSTOMER_USER_ID, 0, 2, 1)]
+            conn.execute("DELETE FROM generation_tasks")
+            assert counts() == []
         assert counts() == [(CUSTOMER_USER_ID, 5, 3, 2)]
 
 
