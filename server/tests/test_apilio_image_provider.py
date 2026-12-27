@@ -9,6 +9,7 @@ from fractions import Fraction
 from urllib.error import HTTPError
 
 import pytest
+from fastapi import HTTPException
 
 from app.first_frames import (
     FIRST_FRAME_IMAGE_SIZES,
@@ -21,6 +22,86 @@ from app.first_frames import (
     require_safe_provider_download_url,
     valid_provider_output_url,
 )
+
+
+@pytest.mark.parametrize(
+    ("production", "saved", "config", "image", "quality"),
+    [
+        (False, False, None, "fake", "fake"),
+        (True, False, None, "APILIO_SETTINGS_REQUIRED", "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE"),
+        (
+            False,
+            True,
+            None,
+            "APILIO_SETTINGS_UNAVAILABLE",
+            "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE",
+        ),
+        (False, True, {}, "fake", "fake"),
+        (True, False, {}, "APILIO_SETTINGS_REQUIRED", "FIRST_FRAME_QUALITY_SETTINGS_REQUIRED"),
+        (False, True, {"analysis_api_key": "quality"}, "APILIO_SETTINGS_UNAVAILABLE", "quality"),
+        (
+            False,
+            True,
+            {"api_key": "image", "base_url": "https://invalid.example"},
+            "image",
+            "image",
+        ),
+        (True, True, {"api_key": "image", "analysis_api_key": "quality"}, "image", "quality"),
+    ],
+)
+def test_route_provider_config_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    production: bool,
+    saved: bool,
+    config: dict[str, str] | None,
+    image: str,
+    quality: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from app import first_frame_routes as routes
+    from app.db_portable import BusinessConnection
+    from app.first_frames import (
+        APILIO_DEFAULT_BASE_URL,
+        ApilioFirstFrameQualityInspector,
+        FakeFirstFrameQualityInspector,
+        FakeImageProvider,
+    )
+    from app.settings import SettingsUnavailableError
+
+    conn = Mock(spec=BusinessConnection)
+    conn.execute.return_value.fetchone.return_value = (1,) if saved else None
+
+    class Settings:
+        def __init__(self, conn: BusinessConnection) -> None:
+            pass
+
+        def load_provider_config(self, provider: str) -> dict[str, str]:
+            assert provider == "apilio"
+            if config is None:
+                raise SettingsUnavailableError
+            return config
+
+    monkeypatch.delenv("VIDEO_REPLICA_FAKE_FIRST_FRAME_QUALITY_INSPECTOR", raising=False)
+    monkeypatch.setattr(routes, "is_customer_production", lambda: production)
+    monkeypatch.setattr(routes, "SettingsRepository", Settings)
+    for factory, fake, expected in (
+        (routes.get_image_provider, FakeImageProvider, image),
+        (routes.get_first_frame_quality_inspector, FakeFirstFrameQualityInspector, quality),
+    ):
+        if expected == "fake":
+            assert isinstance(factory(conn), fake)
+        elif expected in {"image", "quality"}:
+            provider = factory(conn)
+            assert isinstance(provider, (ApilioImageProvider, ApilioFirstFrameQualityInspector))
+            assert provider.api_key == expected
+            assert provider.base_url == APILIO_DEFAULT_BASE_URL
+        else:
+            with pytest.raises(HTTPException) as error:
+                factory(conn)
+            assert isinstance(error.value.detail, dict)
+            assert (error.value.status_code, error.value.detail["code"]) == (503, expected)
+        assert conn.execute.call_args.args[1] == ("apilio",)
 
 
 @dataclass

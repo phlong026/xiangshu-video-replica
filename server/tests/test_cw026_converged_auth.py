@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import secrets
 from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -472,6 +473,311 @@ def test_customer_session_reads_resolve_to_session_owner_only(
     stale = client.get("/api/wallet", headers=_bearer(str(first["session_token"])))
     assert stale.status_code == 401, stale.text
     assert stale.json()["detail"]["code"] == "SESSION_REPLACED"
+
+
+@pytest.fixture()
+def media_sessions(
+    customer_app: FastAPI, route_state: str
+) -> Iterator[tuple[TestClient, dict[str, str], dict[str, str]]]:
+    from app.main import app
+
+    with TestClient(app) as client:
+        owner = _activate_customer(client, route_state, suffix="a")
+        other = _activate_customer(client, route_state, suffix="b")
+        with psycopg.connect(route_state) as conn:
+            user = owner["user_id"]
+            conn.execute(
+                "INSERT INTO wallets (user_id, available_credits, reserved_credits) "
+                "VALUES (%s, 100, 0) ON CONFLICT (user_id) DO UPDATE SET available_credits=100",
+                (user,),
+            )
+            conn.execute(
+                "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES "
+                "('character',true,1) ON CONFLICT(service) "
+                "DO UPDATE SET enabled=true,unit_credits=1"
+            )
+            conn.execute(
+                "INSERT INTO projects(id,owner_user_id,name) VALUES ('media-project',%s,'项目')",
+                (user,),
+            )
+            conn.execute(
+                "INSERT INTO assets(id,kind,storage_uri,sha256,size_bytes,content_type,"
+                "created_by_user_id) "
+                "VALUES ('portrait','character_image','local://portrait.png',%s,32,'image/png',%s)",
+                ("a" * 64, user),
+            )
+            conn.execute(
+                "INSERT INTO person_identities(id,owner_user_id,display_name,authorization_status,"
+                "source_quality_status,status,created_by,source_asset_id) VALUES "
+                "('person',%s,'张工','AUTHORIZED','PASSED','ACTIVE',%s,'portrait')",
+                (user, user),
+            )
+            conn.execute(
+                "INSERT INTO first_frame_tasks(id,project_id,created_by_user_id,idempotency_key,"
+                "request_hash,request_json,status) VALUES "
+                "('frame','media-project',%s,'frame-key','h','{}','SUBMISSION_UNCERTAIN')",
+                (user,),
+            )
+            conn.execute(
+                "INSERT INTO source_frame_tasks(id,project_id,asset_id,created_by_user_id,"
+                "idempotency_key,request_hash,request_json,status) VALUES "
+                "('source','media-project','portrait',%s,'source-key','h',%s,'PENDING')",
+                (user, '{"timestamps_seconds":[1,2.5]}'),
+            )
+            conn.execute(
+                "INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,"
+                "request_hash,request_snapshot_json,status) VALUES "
+                "('project-batch','media-project',%s,'project-key','h','{}','FAILED'),"
+                "('solo-batch',NULL,%s,'solo-key','h','{}','FAILED')",
+                (user, user),
+            )
+            conn.execute(
+                "INSERT INTO generation_tasks(id,batch_id,provider,model,status,archive_status,"
+                "provider_task_id,provider_result_url) VALUES "
+                "('video','project-batch','metaso','MiniMax-H3','SUCCEEDED','DIRECT',"
+                "'provider-task','https://cdn.example/video.mp4')"
+            )
+        yield client, _bearer(owner["session_token"]), _bearer(other["session_token"])
+
+
+def test_media_task_reads_preserve_denial_audit_and_public_contract(
+    media_sessions: tuple[TestClient, dict[str, str], dict[str, str]], route_state: str
+) -> None:
+    client, owner, other = media_sessions
+    for path, code, message, field, value in (
+        (
+            "/api/first-frame-tasks/frame",
+            "IMAGE_TASK_NOT_FOUND",
+            "生成任务不存在。",
+            "stage",
+            "NEEDS_REVIEW",
+        ),
+        (
+            "/api/source-frame-tasks/source",
+            "SOURCE_FRAME_TASK_NOT_FOUND",
+            "取帧任务不存在。",
+            "timestamps_seconds",
+            [1, 2.5],
+        ),
+    ):
+        response = client.get(path, headers=owner)
+        assert response.status_code == 200
+        assert response.json()[field] == value
+        assert client.get(path).status_code == 401
+        denied = client.get(path, headers=other)
+        assert (denied.status_code, denied.json()) == (
+            404,
+            {"detail": {"code": code, "message": message}},
+        )
+        missing = client.get(path.rsplit("/", 1)[0] + "/missing", headers=owner)
+        assert missing.status_code == 404
+        assert missing.json()["detail"]["code"] == code
+    with psycopg.connect(route_state) as conn:
+        rows = conn.execute(
+            "SELECT metadata_json FROM audit_logs WHERE action='security.project_denied' "
+            "AND entity_id='media-project'"
+        ).fetchall()
+        assert sorted(json.loads(row[0])["attempted_action"] for row in rows) == [
+            "first_frame.task.read",
+            "source_frame.task.read",
+        ]
+
+
+def test_media_batch_write_scope_and_hide_replay(
+    media_sessions: tuple[TestClient, dict[str, str], dict[str, str]], route_state: str
+) -> None:
+    client, owner, other = media_sessions
+    for batch in ("project-batch", "solo-batch"):
+        path = f"/api/generation-batches/{batch}"
+        assert client.post(path + "/regenerate", headers=other).status_code == 404
+        response = client.post(path + "/regenerate", headers=owner)
+        assert (response.status_code, response.json()["detail"]) == (
+            422,
+            {"code": "PAID_REGENERATION_REQUEST_REQUIRED"},
+        )
+        denied = client.delete(path, headers=other)
+        assert (denied.status_code, denied.json()["detail"]) == (404, {"code": "BATCH_NOT_FOUND"})
+        for _ in range(2):
+            assert client.delete(path, headers=owner).status_code == 204
+    with psycopg.connect(route_state) as conn:
+        assert conn.execute("SELECT count(*) FROM customer_batch_visibility").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM generation_batches").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM billing_operations").fetchone() == (0,)
+        assert conn.execute(
+            "SELECT count(*) FROM audit_logs WHERE action='generation_batch.hide'"
+        ).fetchone() == (2,)
+
+
+def test_media_character_task_authorization_replay_and_reservation(
+    media_sessions: tuple[TestClient, dict[str, str], dict[str, str]], route_state: str
+) -> None:
+    client, owner, other = media_sessions
+    root = "/api/simple-characters/identities/person"
+    regenerate = root + "/regenerate-contact-sheet-task"
+    scene = root + "/scene-looks/tasks/generate"
+    scene_data = {
+        "scene_name": " 庭院 ",
+        "scene_description": " 户外 ",
+        "costume_description": " 西装 ",
+        "idempotency_key": "scene-key",
+    }
+    for headers in (owner, other):
+        response = client.post(regenerate, headers=headers, data={"idempotency_key": "short"})
+        assert (response.status_code, response.json()["detail"]["code"]) == (
+            422,
+            "IDEMPOTENCY_KEY_REQUIRED",
+        )
+    assert client.post(scene, headers=other, json=scene_data).status_code == 404
+    assert (
+        client.post(regenerate, headers=other, data={"idempotency_key": "regen-key"}).status_code
+        == 404
+    )
+    assert (
+        client.get(root + "/scene-looks/tasks/active-or-latest", headers=other).status_code == 404
+    )
+    assert (
+        client.post(scene, headers=owner, json={**scene_data, "scene_name": " "}).json()["detail"][
+            "code"
+        ]
+        == "SCENE_LOOK_NAME_REQUIRED"
+    )
+    for path, payload, operation in (
+        (scene, {"json": scene_data}, "SCENE"),
+        (regenerate, {"data": {"idempotency_key": " regen-key "}}, "REGENERATE"),
+    ):
+        first = client.post(path, headers=owner, **payload)
+        assert first.status_code == 202, first.text
+        assert first.json()["operation"] == operation
+        assert client.post(path, headers=owner, **payload).json() == first.json()
+    with psycopg.connect(route_state) as conn:
+        rows = conn.execute(
+            "SELECT idempotency_key,request_json FROM character_sheet_tasks "
+            "ORDER BY idempotency_key"
+        ).fetchall()
+        assert [row[0] for row in rows] == ["regen-key", "scene-key"]
+        assert [json.loads(row[1])["source_asset_id"] for row in rows] == ["portrait", "portrait"]
+        assert [json.loads(row[1])["persona_name"] for row in rows] == ["张工", "庭院"]
+        assert conn.execute(
+            "SELECT count(*) FROM billing_operations WHERE service='character'"
+        ).fetchone() == (2,)
+        assert conn.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE reserved_credits>0"
+        ).fetchall() == [(98, 2)]
+        conn.execute("UPDATE person_identities SET status='ARCHIVED' WHERE id='person'")
+    assert (
+        client.post(scene, headers=owner, json=scene_data).json()["detail"]["code"]
+        == "IDENTITY_ARCHIVED"
+    )
+    assert (
+        client.post(regenerate, headers=owner, data={"idempotency_key": "regen-key"}).json()[
+            "detail"
+        ]["code"]
+        == "IDENTITY_NOT_ACTIVE"
+    )
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "UPDATE person_identities SET status='ACTIVE',source_asset_id=NULL WHERE id='person'"
+        )
+    assert (
+        client.post(scene, headers=owner, json=scene_data).json()["detail"]["code"]
+        == "SIMPLE_CHARACTER_SOURCE_MISSING"
+    )
+    assert (
+        client.post(regenerate, headers=owner, data={"idempotency_key": "regen-key"}).json()[
+            "detail"
+        ]["code"]
+        == "SIMPLE_CHARACTER_SOURCE_MISSING"
+    )
+
+
+def test_media_selection_version_freshness(
+    media_sessions: tuple[TestClient, dict[str, str], dict[str, str]], route_state: str
+) -> None:
+    client, owner, _ = media_sessions
+    project = "/api/projects/media-project"
+    for kind in ("first-frames", "source-frames"):
+        for suffix in ("/latest", "/selection/latest"):
+            result = client.get(f"{project}/{kind}{suffix}", headers=owner)
+            assert result.status_code == 200 and result.json() is None
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "INSERT INTO versions(id,project_id,kind,version_number,payload_json) VALUES "
+            "('first','media-project','first_frame_selection',1,%s),"
+            "('source','media-project','source_frame_selection',1,%s),"
+            "('new','media-project','source_frame_candidates',2,'{}')",
+            (
+                '{"first_frame_candidates_version_id":"old"}',
+                '{"source_frame_candidates_version_id":"old"}',
+            ),
+        )
+    first = client.get(f"{project}/first-frames/selection/latest", headers=owner)
+    assert first.status_code == 200 and first.json()["id"] == "first"
+    source = client.get(f"{project}/source-frames/selection/latest", headers=owner)
+    assert (
+        source.status_code == 409
+        and source.json()["detail"]["code"] == "SOURCE_FRAME_SELECTION_STALE"
+    )
+
+
+@pytest.mark.parametrize("scene", [False, True])
+def test_media_delete_commits_before_storage_cleanup_and_audit(
+    media_sessions: tuple[TestClient, dict[str, str], dict[str, str]],
+    route_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    scene: bool,
+) -> None:
+    from app import simple_character_routes
+    from app.simple_character import CharacterStorageCleanupPlan, CharacterStorageCleanupResult
+
+    client, owner, other = media_sessions
+    path = "/api/simple-characters/identities/person"
+    action, entity_type = "simple_character.delete.storage_cleanup", "person_identity"
+    metadata: dict[str, int | str] = {"planned_count": 0, "deleted_count": 0, "failed_count": 1}
+    if scene:
+        path += "/scene-looks/contact"
+        action, entity_type = (
+            "simple_character.scene_look.delete.storage_cleanup",
+            "character_personas",
+        )
+        metadata["contact_sheet_asset_id"] = "contact"
+        with psycopg.connect(route_state) as conn:
+            conn.execute(
+                "INSERT INTO character_personas(id,identity_id,name,appearance_constraints_json) "
+                "VALUES ('look','person','庭院',%s)",
+                ('{"appearance_type":"scene"}',),
+            )
+            conn.execute(
+                "INSERT INTO character_versions(id,persona_id,version_number,status,"
+                "persona_snapshot_json,publication_snapshot_json,publication_hash) VALUES "
+                "('v1','look',1,'PUBLISHED','{}',%s,%s)",
+                ('{"contact_sheet_asset_id":"contact"}', "h" * 64),
+            )
+    else:
+        path += "?asset_mode=keep"
+
+    def cleanup(plan: CharacterStorageCleanupPlan) -> CharacterStorageCleanupResult:
+        assert plan.identity_id == "person"
+        with psycopg.connect(route_state) as conn:
+            row = conn.execute(
+                "SELECT count(*) FROM person_identities WHERE id='person'"
+            ).fetchone()
+            assert row == (int(scene),)
+            assert conn.execute(
+                "SELECT count(*) FROM character_personas WHERE id='look'"
+            ).fetchone() == (0,)
+        return CharacterStorageCleanupResult(deleted_count=0, failed_count=1)
+
+    monkeypatch.setattr(simple_character_routes, "cleanup_deleted_character_objects", cleanup)
+    assert client.delete(path, headers=other).status_code == 404
+    response = client.delete(path, headers=owner)
+    assert response.status_code == 204 and not response.content
+    with psycopg.connect(route_state) as conn:
+        row = conn.execute(
+            "SELECT entity_type,entity_id,metadata_json FROM audit_logs WHERE action=%s", (action,)
+        ).fetchone()
+        assert row is not None
+        assert row[:2] == (entity_type, "person")
+        assert json.loads(row[2]) == {**metadata, "request_id": response.headers["X-Request-Id"]}
 
 
 def test_slow_response_releases_session_lock_before_media_grants(

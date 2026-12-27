@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app import content_store
 from app.async_compat import reject_legacy_sync_operation
-from app.auth import AuthenticatedUser, Database, ReadDatabase, ShortAuthUser
+from app.auth import AuthenticatedUser, CurrentUser, Database, ReadDatabase, ShortAuthUser
 from app.character_asset_review import cleanup_publication_objects
 from app.character_contracts import PersonIdentity, PublishedCharacterViewType
 from app.character_identity import (
@@ -35,7 +35,7 @@ from app.character_identity import (
 )
 from app.character_identity_routes import get_character_storage
 from app.customer_fence import BusinessDbDep
-from app.db_portable import BusinessRow
+from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frame_routes import get_character_sheet_image_provider
 from app.first_frames import FirstFrameModel, ImageProvider
 from app.image_tasks import (
@@ -51,6 +51,7 @@ from app.simple_character import (
     SIMPLE_CONTACT_SHEET_MODEL,
     SIMPLE_UPLOAD_ALLOWED_TYPES,
     SIMPLE_UPLOAD_MAX_BYTES,
+    CharacterStorageCleanupPlan,
     archive_simple_character_identity,
     cleanup_deleted_character_objects,
     create_simple_character,
@@ -400,6 +401,92 @@ def read_scene_looks(
     return SimpleSceneLookPageResponse.model_validate(page, from_attributes=True)
 
 
+def _visible_identity(
+    conn: BusinessConnection, actor: CurrentUser, identity_id: str
+) -> BusinessRow:
+    identity = read_identity_row(conn, identity_id)
+    if actor.role != "admin" and str(identity["owner_user_id"]) != actor.id:
+        raise character_error(404, "PERSON_IDENTITY_NOT_FOUND", "人物身份不存在或不可用。")
+    return identity
+
+
+def _enqueue_identity_sheet(
+    conn: BusinessConnection,
+    actor: CurrentUser,
+    identity_id: str,
+    *,
+    model: FirstFrameModel,
+    idempotency_key: str,
+    scene: SimpleSceneLookCreateRequest | None = None,
+) -> CharacterSheetTaskResponse:
+    require_not_auditor(
+        conn,
+        actor=actor,
+        action="simple_character.scene_look.create"
+        if scene is not None
+        else "simple_character.regenerate",
+        entity_type="character_version",
+        entity_id=identity_id,
+    )
+    identity = _visible_identity(conn, actor, identity_id)
+    if scene is not None and str(identity["status"]) == "ARCHIVED":
+        raise character_error(
+            409,
+            "IDENTITY_ARCHIVED",
+            "已归档人物身份不能新增场景造型。",
+        )
+    require_identity_active(identity)
+    display_name = str(identity["display_name"])
+    persona_name = display_name
+    scene_description = costume_description = None
+    if scene is not None:
+        persona_name = required_text(
+            scene.scene_name,
+            "SCENE_LOOK_NAME_REQUIRED",
+            "场景名称不能为空。",
+        )
+        scene_description = required_text(
+            scene.scene_description,
+            "SCENE_LOOK_DESCRIPTION_REQUIRED",
+            "场景描述不能为空。",
+        )
+        costume_description = required_text(
+            scene.costume_description,
+            "SCENE_LOOK_COSTUME_REQUIRED",
+            "服装描述不能为空。",
+        )
+    source_asset_id = str(identity["source_asset_id"])
+    source_asset = conn.execute(
+        "SELECT storage_uri, content_type, sha256, size_bytes FROM assets WHERE id = %s",
+        (source_asset_id,),
+    ).fetchone()
+    if source_asset is None:
+        raise character_error(
+            409,
+            "SIMPLE_CHARACTER_SOURCE_MISSING",
+            "人物缺少原始授权照片。",
+        )
+    row = enqueue_character_sheet_task(
+        conn,
+        actor=actor,
+        operation="SCENE" if scene is not None else "REGENERATE",
+        model=model,
+        project_id=None,
+        identity_id=identity_id,
+        display_name=display_name,
+        persona_name=persona_name,
+        source_storage_uri=str(source_asset["storage_uri"]),
+        source_content_type=str(source_asset["content_type"]),
+        source_sha256=str(source_asset["sha256"]),
+        source_size_bytes=int(source_asset["size_bytes"]),
+        idempotency_key=idempotency_key,
+        scene_description=scene_description,
+        costume_description=costume_description,
+        source_asset_id=source_asset_id,
+    )
+    return character_sheet_task_response(row)
+
+
 @router.post(
     "/identities/{identity_id}/scene-looks/tasks/generate",
     response_model=CharacterSheetTaskResponse,
@@ -411,71 +498,14 @@ def enqueue_scene_look(
     db: BusinessDbDep,
 ) -> CharacterSheetTaskResponse:
     with db.write() as (conn, actor):
-        require_not_auditor(
+        return _enqueue_identity_sheet(
             conn,
-            actor=actor,
-            action="simple_character.scene_look.create",
-            entity_type="character_version",
-            entity_id=identity_id,
-        )
-        identity = read_identity_row(conn, identity_id)
-        if actor.role != "admin" and str(identity["owner_user_id"]) != actor.id:
-            raise character_error(
-                404,
-                "PERSON_IDENTITY_NOT_FOUND",
-                "人物身份不存在或不可用。",
-            )
-        if str(identity["status"]) == "ARCHIVED":
-            raise character_error(
-                409,
-                "IDENTITY_ARCHIVED",
-                "已归档人物身份不能新增场景造型。",
-            )
-        require_identity_active(identity)
-        scene_name = required_text(
-            payload.scene_name,
-            "SCENE_LOOK_NAME_REQUIRED",
-            "场景名称不能为空。",
-        )
-        scene_description = required_text(
-            payload.scene_description,
-            "SCENE_LOOK_DESCRIPTION_REQUIRED",
-            "场景描述不能为空。",
-        )
-        costume_description = required_text(
-            payload.costume_description,
-            "SCENE_LOOK_COSTUME_REQUIRED",
-            "服装描述不能为空。",
-        )
-        source_asset = conn.execute(
-            "SELECT storage_uri, content_type, sha256, size_bytes FROM assets WHERE id = %s",
-            (str(identity["source_asset_id"]),),
-        ).fetchone()
-        if source_asset is None:
-            raise character_error(
-                409,
-                "SIMPLE_CHARACTER_SOURCE_MISSING",
-                "人物缺少原始授权照片。",
-            )
-        row = enqueue_character_sheet_task(
-            conn,
-            actor=actor,
-            operation="SCENE",
+            actor,
+            identity_id,
             model=payload.model,
-            project_id=None,
-            identity_id=identity_id,
-            display_name=str(identity["display_name"]),
-            persona_name=scene_name,
-            source_storage_uri=str(source_asset["storage_uri"]),
-            source_content_type=str(source_asset["content_type"]),
-            source_sha256=str(source_asset["sha256"]),
-            source_size_bytes=int(source_asset["size_bytes"]),
             idempotency_key=payload.idempotency_key,
-            scene_description=scene_description,
-            costume_description=costume_description,
-            source_asset_id=str(identity["source_asset_id"]),
+            scene=payload,
         )
-        return character_sheet_task_response(row)
 
 
 @router.get(
@@ -487,9 +517,7 @@ def read_latest_scene_look_task(
     conn: ReadDatabase,
     actor: ShortAuthUser,
 ) -> CharacterSheetTaskResponse | None:
-    identity = read_identity_row(conn, identity_id)
-    if actor.role != "admin" and str(identity["owner_user_id"]) != actor.id:
-        raise character_error(404, "PERSON_IDENTITY_NOT_FOUND", "人物身份不存在或不可用。")
+    _visible_identity(conn, actor, identity_id)
     row = latest_scene_look_task(conn, actor=actor, identity_id=identity_id)
     return None if row is None else character_sheet_task_response(row)
 
@@ -595,47 +623,13 @@ def enqueue_regenerate_contact_sheet(
     db: BusinessDbDep,
     model: Annotated[FirstFrameModel, Query()] = SIMPLE_CONTACT_SHEET_MODEL,
 ) -> CharacterSheetTaskResponse:
-    if len(idempotency_key.strip()) < 8:
+    idempotency_key = idempotency_key.strip()
+    if len(idempotency_key) < 8:
         raise character_error(422, "IDEMPOTENCY_KEY_REQUIRED", "请重新提交生成请求。")
     with db.write() as (conn, actor):
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="simple_character.regenerate",
-            entity_type="character_version",
-            entity_id=identity_id,
+        return _enqueue_identity_sheet(
+            conn, actor, identity_id, model=model, idempotency_key=idempotency_key
         )
-        identity = read_identity_row(conn, identity_id)
-        if actor.role != "admin" and str(identity["owner_user_id"]) != actor.id:
-            raise character_error(
-                404,
-                "PERSON_IDENTITY_NOT_FOUND",
-                "人物身份不存在或不可用。",
-            )
-        require_identity_active(identity)
-        source_asset = conn.execute(
-            "SELECT storage_uri, content_type, sha256, size_bytes FROM assets WHERE id = %s",
-            (str(identity["source_asset_id"]),),
-        ).fetchone()
-        if source_asset is None:
-            raise character_error(409, "SIMPLE_CHARACTER_SOURCE_MISSING", "人物缺少原始授权照片。")
-        row = enqueue_character_sheet_task(
-            conn,
-            actor=actor,
-            operation="REGENERATE",
-            model=model,
-            project_id=None,
-            identity_id=identity_id,
-            display_name=str(identity["display_name"]),
-            persona_name=str(identity["display_name"]),
-            source_storage_uri=str(source_asset["storage_uri"]),
-            source_content_type=str(source_asset["content_type"]),
-            source_sha256=str(source_asset["sha256"]),
-            source_size_bytes=int(source_asset["size_bytes"]),
-            idempotency_key=idempotency_key.strip(),
-            source_asset_id=str(identity["source_asset_id"]),
-        )
-        return character_sheet_task_response(row)
 
 
 @router.get("/task-status/{task_id}", response_model=CharacterSheetTaskResponse)
@@ -669,6 +663,42 @@ def archive_identity(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _finish_character_delete(
+    db: BusinessDbDep,
+    actor: CurrentUser,
+    plan: CharacterStorageCleanupPlan,
+    *,
+    contact_sheet_asset_id: str | None = None,
+) -> Response:
+    # 先提交删除，再清理对象，独立审计失败也不能撤销已完成的删除。
+    result = cleanup_deleted_character_objects(plan)
+    metadata: dict[str, object] = {
+        "planned_count": len(plan.targets),
+        "deleted_count": result.deleted_count,
+        "failed_count": result.failed_count,
+    }
+    if contact_sheet_asset_id is None:
+        action = "simple_character.delete.storage_cleanup"
+        entity_type = "person_identity"
+    else:
+        action = "simple_character.scene_look.delete.storage_cleanup"
+        entity_type = "character_personas"
+        metadata["contact_sheet_asset_id"] = contact_sheet_asset_id
+    try:
+        with db.write() as (conn, _actor):
+            write_audit(
+                conn,
+                actor=actor,
+                action=action,
+                entity_type=entity_type,
+                entity_id=plan.identity_id,
+                metadata=metadata,
+            )
+    except Exception:  # noqa: BLE001 - primary database deletion already committed
+        logger.warning("unable to audit %s identity=%s", action, plan.identity_id, exc_info=True)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.delete("/identities/{identity_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_identity(
     identity_id: str,
@@ -676,10 +706,7 @@ def delete_identity(
     asset_mode: Literal["delete", "keep"] = "delete",
     remove_project_refs: bool = False,
 ) -> Response:
-    cleanup_plan = None
-    delete_actor = None
     with db.write() as (conn, actor):
-        """Delete a character identity with all derived assets (owner or admin)."""
         cleanup_plan = delete_simple_character_identity(
             conn,
             actor=actor,
@@ -688,31 +715,7 @@ def delete_identity(
             asset_mode=asset_mode,
             remove_project_refs=remove_project_refs,
         )
-        delete_actor = actor
-
-    assert cleanup_plan is not None and delete_actor is not None
-    cleanup_result = cleanup_deleted_character_objects(cleanup_plan)
-    try:
-        with db.write() as (conn, _actor):
-            write_audit(
-                conn,
-                actor=delete_actor,
-                action="simple_character.delete.storage_cleanup",
-                entity_type="person_identity",
-                entity_id=identity_id,
-                metadata={
-                    "planned_count": len(cleanup_plan.targets),
-                    "deleted_count": cleanup_result.deleted_count,
-                    "failed_count": cleanup_result.failed_count,
-                },
-            )
-    except Exception:  # noqa: BLE001 - primary database deletion already committed
-        logger.warning(
-            "unable to audit character storage cleanup identity=%s",
-            identity_id,
-            exc_info=True,
-        )
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return _finish_character_delete(db, actor, cleanup_plan)
 
 
 @router.delete(
@@ -725,8 +728,6 @@ def delete_scene_look(
     db: BusinessDbDep,
 ) -> Response:
     """删除单个场景造型（persona + PUBLISHED 版本 + 资产），守卫同人物删除。"""
-    cleanup_plan = None
-    delete_actor = None
     with db.write() as (conn, actor):
         cleanup_plan = delete_simple_scene_look(
             conn,
@@ -735,32 +736,9 @@ def delete_scene_look(
             contact_sheet_asset_id=contact_sheet_asset_id,
             storage_for_uri=storage_for_asset,
         )
-        delete_actor = actor
-
-    assert cleanup_plan is not None and delete_actor is not None
-    cleanup_result = cleanup_deleted_character_objects(cleanup_plan)
-    try:
-        with db.write() as (conn, _actor):
-            write_audit(
-                conn,
-                actor=delete_actor,
-                action="simple_character.scene_look.delete.storage_cleanup",
-                entity_type="character_personas",
-                entity_id=identity_id,
-                metadata={
-                    "contact_sheet_asset_id": contact_sheet_asset_id,
-                    "planned_count": len(cleanup_plan.targets),
-                    "deleted_count": cleanup_result.deleted_count,
-                    "failed_count": cleanup_result.failed_count,
-                },
-            )
-    except Exception:  # noqa: BLE001 - primary database deletion already committed
-        logger.warning(
-            "unable to audit scene look storage cleanup identity=%s",
-            identity_id,
-            exc_info=True,
-        )
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return _finish_character_delete(
+        db, actor, cleanup_plan, contact_sheet_asset_id=contact_sheet_asset_id
+    )
 
 
 @router.post(

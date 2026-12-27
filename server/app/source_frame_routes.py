@@ -11,8 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.auth import ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessRow
+from app.first_frame_routes import require_frame_task_access
 from app.media_routes import get_request_media_storage
-from app.permissions import remap_security_denial, require_project_access
+from app.permissions import require_project_access
 from app.source_frames import (
     SOURCE_FRAME_CANDIDATES_KIND,
     SOURCE_FRAME_SELECTION_KIND,
@@ -117,21 +118,7 @@ def read_source_frame_task(
     actor: ShortAuthUser,
 ) -> SourceFrameTaskResponse:
     row = load_source_frame_task(conn, task_id)
-    try:
-        require_project_access(
-            conn,
-            actor=actor,
-            project_id=str(row["project_id"]),
-            action="source_frame.task.read",
-        )
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={"code": "SOURCE_FRAME_TASK_NOT_FOUND", "message": "取帧任务不存在。"},
-            ) from exc
-        raise
+    require_frame_task_access(conn, actor, row, frame="source")
     return source_frame_task_response(row)
 
 

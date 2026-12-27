@@ -112,57 +112,66 @@ class ConfirmFirstFrameRequest(BaseModel):
         return self
 
 
-def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
-    has_saved_apilio_config = (
-        conn.execute(
-            "SELECT 1 FROM provider_settings WHERE provider = %s",
-            ("apilio",),
-        ).fetchone()
+def _apilio_api_key(conn: BusinessReadConn, *, quality: bool) -> str | None:
+    prefix = "FIRST_FRAME_QUALITY" if quality else "APILIO"
+    unavailable = f"{prefix}_SETTINGS_UNAVAILABLE"
+    required = {
+        "code": f"{prefix}_SETTINGS_REQUIRED",
+        "message": (
+            "首帧自动质检服务尚未配置，请联系管理员。"
+            if quality
+            else "图像生成服务尚未配置，请联系管理员。"
+        ),
+    }
+    saved = (
+        conn.execute("SELECT 1 FROM provider_settings WHERE provider = %s", ("apilio",)).fetchone()
         is not None
     )
+    missing: SettingsUnavailableError | None = None
     try:
         config = SettingsRepository(conn).load_provider_config("apilio")
     except SettingsUnavailableError as exc:
-        if has_saved_apilio_config:
+        # 生产质检把缺失配置也视为不可用，生图只在已保存配置无法解密时返回该错误。
+        if saved or (quality and is_customer_production()):
             raise HTTPException(
-                status_code=503,
+                503,
                 detail={
-                    "code": "APILIO_SETTINGS_UNAVAILABLE",
+                    "code": unavailable,
                     "message": (
-                        "Apilio settings cannot be decrypted. Ask an administrator to repair them."
+                        "首帧自动质检服务尚未正确配置，请联系管理员。"
+                        if quality
+                        else "Apilio settings cannot be decrypted. "
+                        "Ask an administrator to repair them."
                     ),
                 },
             ) from exc
-        if is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "APILIO_SETTINGS_REQUIRED",
-                    "message": "图像生成服务尚未配置，请联系管理员。",
-                },
-            ) from exc
-        return FakeImageProvider()
+        missing = exc
+        config = {}
     if not config:
         if is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "APILIO_SETTINGS_REQUIRED",
-                    "message": "图像生成服务尚未配置，请联系管理员。",
-                },
-            )
-        return FakeImageProvider()
-    api_key = config.get("api_key")
+            raise HTTPException(503, detail=required) from missing
+        return None
+    api_key = config.get("analysis_api_key") if quality else None
+    api_key = api_key or config.get("api_key")
     if not api_key:
         raise HTTPException(
-            status_code=503,
+            503,
             detail={
-                "code": "APILIO_SETTINGS_UNAVAILABLE",
+                "code": unavailable,
                 "message": (
-                    "Apilio API Key is unavailable. Ask an administrator to repair settings."
+                    "首帧自动质检密钥不可用，请联系管理员。"
+                    if quality
+                    else "Apilio API Key is unavailable. Ask an administrator to repair settings."
                 ),
             },
         )
+    return api_key
+
+
+def get_image_provider(conn: BusinessReadConn) -> ImageProvider:
+    api_key = _apilio_api_key(conn, quality=False)
+    if api_key is None:
+        return FakeImageProvider()
     return ApilioImageProvider(
         api_key=api_key,
         # The desktop settings page does not expose a custom Apilio endpoint.
@@ -203,44 +212,9 @@ def get_first_frame_quality_inspector(conn: BusinessReadConn) -> FirstFrameQuali
                 },
             )
         return FakeFirstFrameQualityInspector()
-    has_saved_apilio_config = (
-        conn.execute(
-            "SELECT 1 FROM provider_settings WHERE provider = %s",
-            ("apilio",),
-        ).fetchone()
-        is not None
-    )
-    try:
-        config = SettingsRepository(conn).load_provider_config("apilio")
-    except SettingsUnavailableError as exc:
-        if has_saved_apilio_config or is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE",
-                    "message": "首帧自动质检服务尚未正确配置，请联系管理员。",
-                },
-            ) from exc
+    api_key = _apilio_api_key(conn, quality=True)
+    if api_key is None:
         return FakeFirstFrameQualityInspector()
-    if not config:
-        if is_customer_production():
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "code": "FIRST_FRAME_QUALITY_SETTINGS_REQUIRED",
-                    "message": "首帧自动质检服务尚未配置，请联系管理员。",
-                },
-            )
-        return FakeFirstFrameQualityInspector()
-    api_key = config.get("analysis_api_key") or config.get("api_key")
-    if not api_key:
-        raise HTTPException(
-            status_code=503,
-            detail={
-                "code": "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE",
-                "message": "首帧自动质检密钥不可用，请联系管理员。",
-            },
-        )
     return ApilioFirstFrameQualityInspector(
         api_key=api_key,
         base_url=APILIO_DEFAULT_BASE_URL,
@@ -340,6 +314,34 @@ def create_project_first_frame_task(
         return first_frame_task_response(row)
 
 
+def require_frame_task_access(
+    conn: ReadDatabase,
+    actor: ShortAuthUser,
+    row: BusinessRow,
+    *,
+    frame: Literal["first", "source"],
+) -> None:
+    try:
+        if frame == "first":
+            require_first_frame_task_access(conn, actor=actor, row=row)
+        else:
+            require_project_access(
+                conn,
+                actor=actor,
+                project_id=str(row["project_id"]),
+                action="source_frame.task.read",
+            )
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        detail = (
+            {"code": "IMAGE_TASK_NOT_FOUND", "message": "生成任务不存在。"}
+            if frame == "first"
+            else {"code": "SOURCE_FRAME_TASK_NOT_FOUND", "message": "取帧任务不存在。"}
+        )
+        raise remap_security_denial(exc, status_code=404, detail=detail) from exc
+
+
 @router.get("/first-frame-tasks/{task_id}", response_model=FirstFrameTaskResponse)
 def read_first_frame_task(
     task_id: str,
@@ -347,16 +349,7 @@ def read_first_frame_task(
     actor: ShortAuthUser,
 ) -> FirstFrameTaskResponse:
     row = load_image_task(conn, table="first_frame_tasks", task_id=task_id)
-    try:
-        require_first_frame_task_access(conn, actor=actor, row=row)
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={"code": "IMAGE_TASK_NOT_FOUND", "message": "生成任务不存在。"},
-            ) from exc
-        raise
+    require_frame_task_access(conn, actor, row, frame="first")
     return first_frame_task_response(row)
 
 
