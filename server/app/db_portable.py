@@ -125,9 +125,11 @@ class PostgresBackend:
         self._conn = conn
         conn.row_factory = cast(Any, _named_row_factory)
 
-    def execute(self, sql: str, params: Sequence[object] = ()) -> psycopg.Cursor:
+    def execute(
+        self, sql: str, params: Sequence[object] = (), *, prepare: bool | None = None
+    ) -> psycopg.Cursor:
         try:
-            return self._conn.execute(sql, params)
+            return self._conn.execute(sql, params, prepare=prepare)
         except psycopg.IntegrityError as exc:
             raise _map_integrity_error(exc) from exc
 
@@ -320,7 +322,9 @@ class BusinessConnection:
 
     # --- sqlite3-shaped surface ---
 
-    def execute(self, sql: str, params: Sequence[object] = ()) -> _BusinessCursor:
+    def execute(
+        self, sql: str, params: Sequence[object] = (), *, prepare: bool | None = None
+    ) -> _BusinessCursor:
         if self._trace_callback is not None and isinstance(self._backend, PostgresBackend):
             # CW-054: sqlite3's trace hook only ever sees a statement that is
             # actually sent to the engine, so the swallowed BEGIN IMMEDIATE /
@@ -329,7 +333,7 @@ class BusinessConnection:
             # did. Traced text is the SQL template — psycopg does not expose
             # sqlite3's parameter-substituted form.
             self._trace_callback(sql)
-        return self._backend.execute(sql, params)
+        return self._backend.execute(sql, params, prepare=prepare)
 
     def executemany(self, sql: str, seq: Sequence[Sequence[object]]) -> _BusinessCursor:
         """sqlite3-shaped batch write; returns a cursor carrying ``rowcount``.

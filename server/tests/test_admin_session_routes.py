@@ -2771,11 +2771,22 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
         conn = BusinessConnection.postgres(raw)
         queries: list[str] = []
         conn.set_trace_callback(queries.append)
+        # 强制普通查询复用通用计划，热门和冷门视频的授权明细仍要按键规划。
+        raw.prepare_threshold = 0
+        raw.execute("SET LOCAL plan_cache_mode = force_generic_plan")
         video_business_metrics(conn, platform="douyin", video_id="admin-video/opaque=id")
         populated_count = len(queries)
         queries.clear()
         video_business_metrics(conn, platform="douyin", video_id="unused")
         assert populated_count == len(queries)
+        assert any("FROM admin_video_settlements" in query for query in queries)
+        [(details, favorites)] = raw.execute(
+            """SELECT count(*) FILTER (WHERE statement LIKE '%FROM admin_video_settlements%'),
+                      count(*) FILTER (WHERE statement LIKE '%FROM viral_video_favorites%')
+               FROM pg_prepared_statements WHERE generic_plans > 0""",
+            prepare=False,
+        ).fetchall()
+        assert (details, favorites) == (0, 1)
     assert body["media"]["audio"]["ready"] is True and body["media"]["video"]["ready"] is False
     assert body["copy"] is None and business["collectionCostFen"] is None
     for offset in (20, 2**63):

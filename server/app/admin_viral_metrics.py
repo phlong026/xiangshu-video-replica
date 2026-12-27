@@ -81,6 +81,8 @@ def video_business_metrics(
         """,
         # 兼容原来的 Python 空切片。只限制 PostgreSQL 参数，仍回显请求的偏移量。
         (platform, video_id, len(suffix), suffix, limit, min(offset, 2**63 - 1)),
+        # 热门视频的万条授权在通用计划中只估到一条，按本次视频键重新规划。
+        prepare=False,
     ).fetchall()
     totals = rows[0]
     known_revenue = float(totals["known_total"] or 0)
