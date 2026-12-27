@@ -105,19 +105,6 @@ export type ControlAccount = Schema["AccountWallet"];
 
 export type ControlAccountPage = Schema["AccountWalletPage"];
 
-// ZPay 与微信 Native 分别使用 provider_trade_no 和 transaction_id，未使用的字段为 null。
-export type ControlRechargeOrder = Schema["ControlRechargeOrder"] &
-  Pick<RechargeOrder, "gateway_paid">;
-
-export type ControlRechargeOrderPage = Schema["ControlRechargeOrderPage"];
-
-export type ControlWalletTransaction = WalletTransaction & {
-  username: string;
-  source_id?: string | null;
-};
-
-export type ControlWalletTransactionPage = OffsetPage<ControlWalletTransaction>;
-
 export type BillingSettings = Schema["BillingSettingsSnapshot"];
 
 export type ControlSettings = Omit<
@@ -592,15 +579,10 @@ export type CharacterVersion = Schema["CharacterVersion"];
 export type CharacterAsset = Schema["CharacterAsset"];
 export type CharacterAssetReview = Schema["CharacterAssetReview"];
 export type CharacterGenerationTask = Schema["CharacterGenerationTask"];
-export type IdentityUploadPurpose = "authorization" | "source";
-export type IdentityUploadIntent = Schema["CreatedIdentityUploadIntent"];
-export type CompletedIdentitySource = Schema["CompletedSourceImage"];
 export type RequiredCharacterViewType =
   Schema["CharacterGenerationTask"]["view_type"];
 export type CharacterReviewDecision =
   Schema["CharacterAssetReviewRequest"]["decision"];
-
-export type CharacterPersonaInput = Schema["CharacterPersonaCreateRequest"];
 
 export type CharacterVersionInput = Required<
   Schema["CharacterVersionCreateRequest"]
@@ -1323,30 +1305,6 @@ export async function getControlAccounts({
   return requestControlJson(
     getPath("/api/control/accounts", { limit, offset }),
     "读取内部账号失败",
-  );
-}
-
-export async function getControlRechargeOrders({
-  status,
-  limit = 50,
-  offset = 0,
-}: Pick<
-  QueryFields<"/api/control/recharge-orders">,
-  "status" | "limit" | "offset"
-> = {}): Promise<ControlRechargeOrderPage> {
-  return requestControlJson(
-    getPath("/api/control/recharge-orders", { limit, offset, status }),
-    "读取充值订单失败",
-  );
-}
-
-export async function getControlWalletTransactions({
-  limit = 50,
-  offset = 0,
-}: QueryFields<"/api/control/wallet-transactions"> = {}): Promise<ControlWalletTransactionPage> {
-  return requestControlJson(
-    getPath("/api/control/wallet-transactions", { limit, offset }),
-    "读取账务流水失败",
   );
 }
 
@@ -2400,15 +2358,6 @@ export function uploadReferenceVideo(
   );
 }
 
-export function uploadIdentityAsset(
-  intent: IdentityUploadIntent,
-  file: File,
-  onProgress: (progressPercent: number) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  return uploadStorageObject(intent, file, onProgress, "上传人物资料", signal);
-}
-
 export async function listMaterials(
   filters: {
     mediaType?: MaterialItem["media_type"];
@@ -2740,74 +2689,6 @@ export const listPersonIdentities = workspace.get(
   "/api/person-identities",
   "读取人物身份失败",
 );
-
-export async function createPersonIdentity(
-  input: RequiredFields<
-    Omit<Schema["PersonIdentityCreateRequest"], "owner_user_id">,
-    "authorization_expires_at"
-  >,
-): Promise<PersonIdentity> {
-  return requestApiJson(
-    "/api/person-identities",
-    "创建人物身份失败",
-    jsonBody("POST", input),
-  );
-}
-
-export async function createIdentityUploadIntent(
-  identityId: string,
-  purpose: IdentityUploadPurpose,
-  file: File,
-): Promise<IdentityUploadIntent> {
-  return requestApiJson(
-    `/api/person-identities/${encodeURIComponent(identityId)}/${purpose}-upload-intent`,
-    purpose === "authorization" ? "创建授权上传失败" : "创建源图上传失败",
-    jsonBody("POST", {
-      filename: file.name,
-      content_type: contentTypeForIdentityFile(file),
-      size_bytes: file.size,
-    }),
-  );
-}
-
-export async function completeIdentityAuthorizationUpload(
-  identityId: string,
-  assetId: string,
-): Promise<PersonIdentity> {
-  return requestApiJson(
-    `/api/person-identities/${encodeURIComponent(identityId)}/authorization-upload-complete`,
-    "确认授权文件失败",
-    jsonBody("POST", { asset_id: assetId }),
-    CLOUD_OP_TIMEOUT_MS,
-  );
-}
-
-export async function completeIdentitySourceUpload(
-  identityId: string,
-  assetId: string,
-): Promise<CompletedIdentitySource> {
-  return requestApiJson(
-    `/api/person-identities/${encodeURIComponent(identityId)}/source-upload-complete`,
-    "检查真人源图失败",
-    jsonBody("POST", { asset_id: assetId }),
-    CLOUD_OP_TIMEOUT_MS,
-  );
-}
-
-export const listCharacterPersonas = workspace.byId(
-  "/api/person-identities/:id/personas",
-  "读取人物人设失败",
-);
-
-export const createCharacterPersona = workspace.writeById(
-  "/api/person-identities/:id/personas",
-  "创建人物人设失败",
-);
-
-export const updateCharacterPersona = workspace.writeById<
-  CharacterPersonaInput,
-  CharacterPersona
->("/api/character-personas/:id", "更新人物人设失败", "PATCH");
 
 export const listCharacterVersions = workspace.byId(
   "/api/character-personas/:id/versions",
@@ -6491,20 +6372,6 @@ async function sha256ForUpload(file: File): Promise<string | null> {
   }
 }
 
-function contentTypeForIdentityFile(file: File): string {
-  const name = file.name.toLowerCase();
-  if (name.endsWith(".pdf")) {
-    return "application/pdf";
-  }
-  if (name.endsWith(".jpg") || name.endsWith(".jpeg")) {
-    return "image/jpeg";
-  }
-  if (name.endsWith(".png")) {
-    return "image/png";
-  }
-  return file.type || "application/octet-stream";
-}
-
 // CW-015: an upload URL is an "API upload" only when it targets the configured
 // API origin (the single address source). A direct-to-COS/Provider presigned
 // URL has a different origin and must not receive the workspace Bearer token.
@@ -7506,29 +7373,6 @@ export async function customerDeleteSubAccount(
   );
 }
 
-/** The customer's wallet transaction ledger (GET /api/customer/wallet/transactions). */
-export async function customerListWalletTransactions(
-  credential: CustomerSessionCredential,
-  {
-    limit = 20,
-    offset = 0,
-    filters = {},
-  }: {
-    limit?: number;
-    offset?: number;
-    filters?: Record<string, string>;
-  } = {},
-): Promise<CustomerWalletTransactionPage> {
-  return customerJson<CustomerWalletTransactionPage>(
-    `/api/customer/wallet/transactions?${new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset),
-      ...filters,
-    })}`,
-    { credential },
-  );
-}
-
 /** B3：聚合模式下一行——按子账号汇总的消费与退回。 */
 export type CustomerSubAccountSummary = {
   sub_account_id: string;
@@ -7538,11 +7382,6 @@ export type CustomerSubAccountSummary = {
   /** 退回到该子账号名下的额度（RELEASE） */
   credit_total: number;
   transaction_count: number;
-};
-
-// 将宽松字典限定为客户侧实际使用的子账号汇总。
-export type CustomerWalletTransactionPage = WalletTransactionPage & {
-  sub_account_summary?: CustomerSubAccountSummary[] | null;
 };
 
 /** 合并后的一条流水：一个计费周期（一条任务）或一笔独立记账。 */
@@ -7564,8 +7403,8 @@ export type CustomerWalletLedgerPage = Omit<
 /**
  * 消费记录（按任务合并）：GET /api/customer/wallet/ledger。
  *
- * 分页以「条」为单位，一条任务的暂扣 / 实扣 / 退回始终在同一条里；逐笔流水与 CSV
- * 导出仍走 `customerListWalletTransactions`，那是对账的事实来源。
+ * 分页以「条」为单位，一条任务的暂扣 / 实扣 / 退回始终在同一条里；对账 CSV
+ * 由 `customerExportWalletTransactionsCSV` 导出逐笔流水。
  */
 export async function customerListWalletLedger(
   credential: CustomerSessionCredential,
@@ -8474,48 +8313,6 @@ export function fetchViralVideoStatistics(
     VIRAL_STATISTICS_TIMEOUT_MS,
   );
 }
-
-// ---------------------------------------------------------------------------
-// C5 发布模块第一阶段（legacy）：手工粘贴 Cookie 的平台发布账号
-// （/api/studio/publish/accounts）。第二阶段的正式投递以扫码账号
-// （/publish/browser/accounts）与发布记录（/publish/records，见下文）为准。
-// ---------------------------------------------------------------------------
-
-export type PublishAccountItem = Omit<
-  Schema["PublishAccountResponse"],
-  "platform" | "status"
-> & { platform: "douyin" | "wechat_channels"; status: "connected" | "invalid" };
-
-export async function listPublishAccounts(): Promise<PublishAccountItem[]> {
-  return requestApiJson<{ accounts: PublishAccountItem[] }>(
-    "/api/studio/publish/accounts",
-    "读取发布账号失败",
-  ).then((payload) => payload.accounts);
-}
-
-export async function createPublishAccount(
-  input: NonNullFields<
-    Omit<Schema["PublishAccountCreateRequest"], "platform">
-  > & { platform: PublishAccountItem["platform"] },
-): Promise<PublishAccountItem> {
-  return requestApiJson(
-    "/api/studio/publish/accounts",
-    "连接发布账号失败",
-    jsonBody("POST", input),
-  );
-}
-
-export const deletePublishAccount = workspace.discard(
-  "/api/studio/publish/accounts/:id",
-  "删除发布账号失败",
-  "DELETE",
-);
-
-export const verifyPublishAccount = workspace.discard(
-  "/api/studio/publish/accounts/:id/verify",
-  "发起登录态校验失败",
-  "POST",
-);
 
 // 母账号可见子账号的密钥归属，旧响应可能不含归属字段。
 export type CustomerApiKey = OptionalFields<
