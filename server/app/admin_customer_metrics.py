@@ -45,6 +45,8 @@ WITH customer_activity_facts AS NOT MATERIALIZED (
  LEFT JOIN generation_batches b ON source='generation_tasks' AND b.id=subject_id
  WHERE first_at<=now()
  UNION ALL SELECT user_id,created_at FROM admin_session_activity
+ -- 限定在全量聚合内，避免把时间过滤下推后按用户排序整个活动窗口。
+ OFFSET 0
 )
 """
 _TASK_FACTS = """
@@ -93,9 +95,6 @@ def customer_page_joins(*, single: bool) -> str:
     return tasks + _recharge_join(f"AND ro.user_id = {ids}") + _spend_join(f"AND user_id = {ids}")
 
 
-_FAILURE_JOIN = """
- LEFT JOIN (SELECT DISTINCT user_id FROM recent_failures) recent ON recent.user_id=u.id
-"""
 _ACTIVITY_JOIN = """
  LEFT JOIN (
    SELECT user_id, MAX(created_at) AS last_at FROM customer_activity_facts
@@ -130,21 +129,17 @@ def _spend_join(scope: str = "") -> str:
 """
 
 
-# 两个时间索引各自按当前归属汇总，避免把两批明细合并后再排序。
-# 全连接保留只有成功或只有失败的客户，已归档且质检失败的任务仍各计一次。
+# 窗口内的失败时间一定非空。成功和失败各走自己的增量索引，归档后质检失败仍各计一次。
 _LIFECYCLE_JOIN = f"""
  LEFT JOIN (
-   SELECT user_id, COALESCE(succeeded_30d, 0) AS succeeded_30d,
-          COALESCE(failed_30d, 0) AS failed_30d, COALESCE(failed_7d, 0) AS failed_7d
+   SELECT user_id, count(*) FILTER (WHERE failed_at IS NULL) AS succeeded_30d,
+          count(failed_at) AS failed_30d,
+          count(*) FILTER (WHERE failed_at>=now()-interval '7 days') AS failed_7d
    FROM (
-     SELECT user_id, count(*) AS succeeded_30d
-     FROM ({_task_window("succeeded", 30, "user_id")}) events GROUP BY user_id
-   ) successes
-   FULL JOIN (
-     SELECT user_id, count(*) AS failed_30d,
-            count(*) FILTER (WHERE created_at >= now()-interval '7 days') AS failed_7d
-     FROM ({_task_window("failed", 30, "user_id, created_at")}) events GROUP BY user_id
-   ) failures USING (user_id)
+     {_task_window("succeeded", 30, "user_id, NULL::timestamptz AS failed_at")}
+     UNION ALL
+     {_task_window("failed", 30, "user_id, created_at")}
+   ) events GROUP BY user_id
  ) recent ON recent.user_id=u.id
 """
 CUSTOMER_METRICS_JOINS = _LIFECYCLE_JOIN + _ACTIVITY_JOIN + _recharge_join()
@@ -153,8 +148,7 @@ CUSTOMER_METRICS_JOINS = _LIFECYCLE_JOIN + _ACTIVITY_JOIN + _recharge_join()
 def customer_list_joins(sort: str, *, export: CustomerAttention | None = None) -> str:
     # 清单要输出全部卡片。导出只需要选中条件和排序所用的指标。
     return (
-        (_FAILURE_JOIN if export in (None, "recent_failure") else "")
-        + (_ACTIVITY_JOIN if sort == "last_active" or export in (None, "inactive") else "")
+        (_ACTIVITY_JOIN if sort == "last_active" or export in (None, "inactive") else "")
         + (_recharge_join() if sort == "recharge" else "")
         + (_spend_join() if sort == "month_consumed" else "")
     )
@@ -163,7 +157,7 @@ def customer_list_joins(sort: str, *, export: CustomerAttention | None = None) -
 # 清单、全量卡片与导出共用同一组关注条件。只有余额条件需要传阈值。
 ATTENTION_SQL = {
     "low_balance": "COALESCE(w.available_credits,0)<%s",
-    "recent_failure": "recent.user_id IS NOT NULL",
+    "recent_failure": "u.id IN (SELECT user_id FROM recent_failures WHERE user_id IS NOT NULL)",
     "inactive": (
         f"COALESCE(activity.last_at, {utc_text_timestamp('u.created_at')}) "
         "< now()-interval '30 days'"

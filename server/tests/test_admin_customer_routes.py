@@ -2588,7 +2588,7 @@ def test_lifecycle_counts_follow_batch_owner_and_rolling_window(route_state: str
 
 
 def test_recent_failure_window_tracks_boundaries_and_corrections(route_state: str) -> None:
-    from app.admin_customer_metrics import CUSTOMER_LIST_FACTS_CTE, customer_list_joins
+    from app.admin_customer_metrics import ATTENTION_SQL, CUSTOMER_LIST_FACTS_CTE
 
     with psycopg.connect(route_state) as conn:
         conn.execute("""
@@ -2605,9 +2605,8 @@ def test_recent_failure_window_tracks_boundaries_and_corrections(route_state: st
         """)
         query = (
             CUSTOMER_LIST_FACTS_CTE
-            + "SELECT u.id FROM users u "
-            + customer_list_joins("")
-            + " WHERE recent.user_id IS NOT NULL"
+            + "SELECT u.id FROM users u WHERE "
+            + ATTENTION_SQL["recent_failure"]
         )
 
         def owners():
