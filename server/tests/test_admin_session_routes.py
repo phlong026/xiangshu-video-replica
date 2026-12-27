@@ -2623,7 +2623,9 @@ def test_video_details_scope_history_and_pagination(client: TestClient, route_st
         }
 
 
-def test_video_details_literal_keys_and_confirmed_revenue(client, route_state):
+def test_video_details_literal_keys_and_confirmed_revenue(
+    client: TestClient, route_state: str
+) -> None:
     path = "/api/control/viral/videos/douyin/v:%25_/details"
     assert client.get(path).status_code == 401
     headers = _admin_session(client, "auditor_u")

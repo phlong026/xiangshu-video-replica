@@ -195,6 +195,23 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
                 ("paid", "a:douyin:b", "u", "wechat_channels", "c:douyin:d", "viral_copy"),
             ]
             assert conn.execute(grants).fetchall() == expected
+            # 历史来源允许长视频键，切换索引后也不能截断或拒绝结算。
+            with conn.transaction(force_rollback=True):
+                video_id = ":".join(map(str, range(450)))
+                conn.execute(
+                    """INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                        pricing_snapshot_json,unit,budget_units)
+                    VALUES ('long','u','viral_copy','viral',%s,'{}','call',1)""",
+                    (f"viral-copy:u:wechat_channels:{video_id}",),
+                )
+                conn.execute("""
+                    INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                        billing_operation_id,billing_round,idempotency_key,auth_source)
+                    VALUES ('long','u','SETTLE',0,-3,'long',1,'long','internal')
+                """)
+                assert conn.execute(
+                    "SELECT video_id FROM admin_video_settlements WHERE settlement_id='long'"
+                ).fetchone() == (video_id,)
             conn.execute(event_sql, ("abort", "HEARTBEAT", "2025-02-01T00:01:00Z"))
             assert len(conn.execute(days).fetchall()) == 2
             conn.rollback()

@@ -967,6 +967,43 @@ def test_reconciliation_items_reject_unknown_anomaly(
     assert response.status_code == 422
 
 
+def test_funds_keeps_unverified_and_free_orders_out_of_cash(
+    client: TestClient, admin_headers: dict[str, str], overview_pg_dsn: str
+) -> None:
+    def summary() -> dict:
+        response = client.get(
+            "/api/control/funds/summary",
+            params={"start": "2025-02-01", "end": "2025-02-01"},
+            headers=admin_headers,
+        )
+        assert response.status_code == 200, response.text
+        body: dict = response.json()
+        return body
+
+    with psycopg.connect(overview_pg_dsn, autocommit=True) as raw:
+        raw.execute("""
+            INSERT INTO recharge_orders(id,user_id,merchant_order_no,provider,status,pricing_scope,
+                amount_fen,credits,base_unit_price_fen_snapshot,charged_unit_price_fen_snapshot,
+                min_recharge_fen_snapshot,recharge_step_fen_snapshot,paid_at)
+            SELECT id,'cust_1',id,'admin_adjustment','PAID','INTERNAL',amount,credits,
+                1000,1000,10000,1000,'2025-01-31 16:00:00'
+            FROM (VALUES ('unverified',7000,7),('gift',0,8)) a(id,amount,credits)
+        """)
+        try:
+            funds = summary()
+            assert funds["by_method"] == funds["by_channel"] == []
+            assert funds["recharge_fen"] == funds["orders"] == funds["offline_fen"] == 0
+            assert funds["grant_credits"] == 8
+            assert funds["unverified_manual_orders"] == 1 and funds["unverified_manual_fen"] == 7000
+            raw.execute("UPDATE recharge_orders SET payment_method='offline' WHERE id='unverified'")
+            funds = summary()
+            assert funds["unverified_manual_orders"] == funds["unverified_manual_fen"] == 0
+            assert funds["recharge_fen"] == funds["offline_fen"] == 7000
+            assert funds["orders"] == 1 and funds["grant_credits"] == 8
+        finally:
+            raw.execute("DELETE FROM recharge_orders WHERE id IN ('unverified','gift')")
+
+
 def test_zero_amount_grants_are_not_paying_or_first_payment(
     admin_headers: dict[str, str],
     client: TestClient,
