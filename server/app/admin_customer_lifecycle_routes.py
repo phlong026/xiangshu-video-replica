@@ -8,8 +8,7 @@ from fastapi import APIRouter
 from app.admin_auth_routes import AdminReader
 from app.admin_customer_metrics import (
     CUSTOMER_FACTS_CTE,
-    CUSTOMER_METRICS_JOINS,
-    LAST_ACTIVITY_CTE,
+    LIFECYCLE_CTE,
     utc_text_timestamp,
 )
 from app.admin_customer_routes import DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT
@@ -37,26 +36,6 @@ def health_rule(params: CustomerOpsParams) -> str:
     )
 
 
-_STAGE_SQL = """
-CASE
-  WHEN u.created_at >= now()-interval '14 days' THEN 'new'
-  WHEN COALESCE(activity.last_at, u.created_at)
-       >= now()-interval '30 days' THEN 'active'
-  WHEN COALESCE(activity.last_at, u.created_at)
-       >= now()-interval '90 days' THEN 'dormant'
-  ELSE 'churned'
-END
-"""
-
-_HEALTH_SQL = """
-(CASE WHEN COALESCE(recent.succeeded_30d, 0) > 0 THEN 40 ELSE 0 END
- + CASE WHEN COALESCE(w.available_credits, 0) > %s THEN 30 ELSE 0 END
- + CASE WHEN COALESCE(recent.failed_7d, 0) = 0 THEN 20 ELSE 0 END
- + CASE WHEN COALESCE(recharge.total_fen, 0) > 0
-          AND recharge.last_at >= now()-interval '30 days' THEN 10 ELSE 0 END)
-"""
-
-
 @router.get("/customers/lifecycle")
 def list_customer_lifecycle(
     actor: AdminReader,
@@ -73,27 +52,10 @@ def list_customer_lifecycle(
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             ops_params = read_customer_ops_params(conn)
-            balance_floor = ops_params["low_balance_threshold"]
             rows = conn.execute(
-                LAST_ACTIVITY_CTE
+                LIFECYCLE_CTE
                 + f""",
-                clients AS MATERIALIZED (
-                  SELECT id, username, COALESCE(display_name, '') AS display_name,
-                         {utc_text_timestamp("created_at")} AS created_at
-                  FROM users WHERE role = 'customer' AND is_active = 1
-                ), staged AS (
-                  SELECT u.id, u.username, u.display_name, u.created_at,
-                         COALESCE(activity.last_at, u.created_at),
-                         COALESCE(w.available_credits, 0),
-                         COALESCE(recharge.total_fen, 0),
-                         COALESCE(recent.succeeded_30d, 0),
-                         COALESCE(recent.failed_30d, 0),
-                         {_STAGE_SQL} AS stage,
-                         {_HEALTH_SQL} AS health_score
-                  FROM clients u
-                  LEFT JOIN wallets w ON w.user_id = u.id
-                  {CUSTOMER_METRICS_JOINS}
-                ), distribution AS (
+                distribution AS (
                   SELECT stage, count(*) AS count, min(health_score) AS min_score,
                          max(health_score) AS max_score
                   FROM staged GROUP BY stage
@@ -106,7 +68,7 @@ def list_customer_lifecycle(
                 ) page ON true
                 ORDER BY page.health_score, page.created_at DESC
                 """,
-                (balance_floor, *row_params, bounded_limit, bounded_offset),
+                (ops_params["low_balance_threshold"], *row_params, bounded_limit, bounded_offset),
             ).fetchall()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
         raise _http(

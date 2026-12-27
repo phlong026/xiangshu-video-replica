@@ -15,14 +15,14 @@ def utc_text_timestamp(column: str) -> str:
     return f"admin_event_text({column})::timestamptz"
 
 
-def _task_window(state: Literal["succeeded", "failed"], days: int, columns: str) -> str:
-    # failure_at 是九类任务共用的时间键。旧文本没有安全的 UTC 键，按原时区回读。
+def _task_window(state: Literal["succeeded", "failed"], days: int) -> str:
+    # 直接读取增量索引的时间键，只有旧格式才按原时区解析文本。
     start = f"now()-interval '{days} days'"
     return f"""
-        SELECT {columns} FROM admin_customer_tasks
+        SELECT user_id, failure_at FROM admin_customer_tasks
         WHERE {state} AND failure_at BETWEEN {start} AND now()
         UNION ALL
-        SELECT {columns} FROM admin_customer_tasks
+        SELECT user_id, created_at FROM admin_customer_tasks
         WHERE {state} AND failure_at IS NULL AND created_at <@ tstzrange({start}, now(), '[]')
     """
 
@@ -54,7 +54,7 @@ _TASK_FACTS = """
 """
 CUSTOMER_LIST_FACTS_CTE = f"""{LAST_ACTIVITY_CTE},
 customer_task_facts AS NOT MATERIALIZED ({_TASK_FACTS}),
-recent_failures AS ({_task_window("failed", 7, "user_id")})
+recent_failures AS ({_task_window("failed", 7)})
 """
 # 单客户沿用归属索引，清单和明细都只读取本人的任务。
 SINGLE_CUSTOMER_FACTS_CTE = f"""
@@ -129,20 +129,45 @@ def _spend_join(scope: str = "") -> str:
 """
 
 
-# 窗口内的失败时间一定非空。成功和失败各走自己的增量索引，归档后质检失败仍各计一次。
-_LIFECYCLE_JOIN = f"""
+# 归档成功且质检失败的任务应各计一次。失败时间在窗口内一定非空。
+CUSTOMER_METRICS_JOINS = f"""
  LEFT JOIN (
    SELECT user_id, count(*) FILTER (WHERE failed_at IS NULL) AS succeeded_30d,
           count(failed_at) AS failed_30d,
           count(*) FILTER (WHERE failed_at>=now()-interval '7 days') AS failed_7d
    FROM (
-     {_task_window("succeeded", 30, "user_id, NULL::timestamptz AS failed_at")}
+     SELECT user_id,NULL::timestamptz AS failed_at FROM ({_task_window("succeeded", 30)}) ok
      UNION ALL
-     {_task_window("failed", 30, "user_id, created_at")}
+     {_task_window("failed", 30)}
    ) events GROUP BY user_id
  ) recent ON recent.user_id=u.id
+{_ACTIVITY_JOIN}{_recharge_join()}
 """
-CUSTOMER_METRICS_JOINS = _LIFECYCLE_JOIN + _ACTIVITY_JOIN + _recharge_join()
+LIFECYCLE_CTE = f"""{LAST_ACTIVITY_CTE},
+clients AS MATERIALIZED (
+ SELECT id, username, COALESCE(display_name, '') AS display_name,
+        {utc_text_timestamp("created_at")} AS created_at
+ FROM users WHERE role='customer' AND is_active=1
+), staged AS (
+ SELECT u.id, u.username, u.display_name, u.created_at,
+        COALESCE(activity.last_at, u.created_at), COALESCE(w.available_credits, 0),
+        COALESCE(recharge.total_fen, 0), COALESCE(recent.succeeded_30d, 0),
+        COALESCE(recent.failed_30d, 0),
+        CASE WHEN u.created_at >= now()-interval '14 days' THEN 'new'
+             WHEN COALESCE(activity.last_at,u.created_at) >= now()-interval '30 days'
+               THEN 'active'
+             WHEN COALESCE(activity.last_at,u.created_at) >= now()-interval '90 days'
+               THEN 'dormant'
+             ELSE 'churned' END AS stage,
+        (CASE WHEN recent.succeeded_30d > 0 THEN 40 ELSE 0 END
+         + CASE WHEN COALESCE(w.available_credits,0) > %s THEN 30 ELSE 0 END
+         + CASE WHEN COALESCE(recent.failed_7d,0) = 0 THEN 20 ELSE 0 END
+         + CASE WHEN recharge.total_fen > 0 AND recharge.last_at >= now()-interval '30 days'
+             THEN 10 ELSE 0 END) AS health_score
+ FROM clients u LEFT JOIN wallets w ON w.user_id=u.id
+ {CUSTOMER_METRICS_JOINS}
+)
+"""
 
 
 def customer_list_joins(sort: str, *, export: CustomerAttention | None = None) -> str:
