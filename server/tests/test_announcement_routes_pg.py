@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -364,6 +365,80 @@ def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
         ]
     }
     assert distribution.get("new") == 1 and distribution.get("active") == 1
+
+
+def test_lifecycle_replays_corrections_in_one_snapshot(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    from app import admin_customer_lifecycle_routes as lifecycle
+
+    headers = _admin_session(client, actor="auditor_u")
+    with psycopg.connect(_db_dsn()) as conn:
+        # 固定同一事务的 now()，精确验证边界内外一微秒。
+        monkeypatch.setattr(lifecycle, "pg_transaction", lambda **_: nullcontext(conn))
+        conn.execute("""
+            SET LOCAL TIME ZONE 'Asia/Shanghai';
+            UPDATE users SET created_at=(now()-interval '120 days')::text WHERE id='customer_u';
+            INSERT INTO users(id,username,display_name,role,created_at)
+            VALUES ('other','other','其他','customer',(now()-interval '130 days')::text);
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pr','customer_u','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('b','pr','customer_u','b','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,
+                                         archive_status,created_at)
+            SELECT id,'b','demo','demo','SUCCEEDED','ARCHIVED',stamp FROM (VALUES
+                ('edge',(now()-interval '30 days')::text),
+                ('old',(now()-interval '30 days 1 microsecond')::text),
+                ('both',(now()-interval '7 days')::text),
+                ('legacy',to_char(now()-interval '8 days','YYYY-MM-DD HH24:MI')||'+08'),
+                ('future',(now()+interval '1 microsecond')::text)
+            ) AS events(id,stamp);
+            UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED'
+            WHERE id IN ('both','legacy','future');
+        """)
+
+        def page(stage: str, offset: int = 0) -> dict[str, Any]:
+            response = client.get(
+                "/api/control/customers/lifecycle",
+                headers=headers,
+                params={"stage": stage, "limit": 1, "offset": offset},
+            )
+            assert response.status_code == 200, response.text
+            body: dict[str, Any] = response.json()
+            return body
+
+        before = page("active")
+        item = before["items"][0]
+        assert item["user_id"] == "customer_u"
+        assert (item["succeeded_30d"], item["failed_30d"], item["health_score"]) == (3, 2, 40)
+        boundary = conn.execute("SELECT now()-interval '7 days', now()").fetchone()
+        assert boundary is not None
+        assert datetime.fromisoformat(item["last_active_at"]) == boundary[0]
+        assert before["distribution"] == [
+            {"stage": "active", "count": 1, "min_score": 40, "max_score": 40},
+            {"stage": "churned", "count": 1, "min_score": 20, "max_score": 20},
+        ]
+        empty = page("active", offset=1)
+        assert empty["items"] == [] and empty["total"] == 1
+        assert empty["distribution"] == before["distribution"]
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE generation_batches SET created_by_user_id='other' WHERE id='b'")
+            conn.execute("DELETE FROM generation_tasks WHERE id='both'")
+            moved = page("active")["items"][0]
+            assert moved["user_id"] == "other"
+            assert (moved["succeeded_30d"], moved["failed_30d"], moved["health_score"]) == (
+                2,
+                1,
+                60,
+            )
+            assert page("churned")["items"][0]["user_id"] == "customer_u"
+        assert page("active") == before
+        conn.execute("UPDATE generation_tasks SET created_at=now() WHERE id='old'")
+        corrected = page("active")["items"][0]
+        assert corrected["succeeded_30d"] == 4
+        assert datetime.fromisoformat(corrected["last_active_at"]) == boundary[1]
 
 
 def test_customer_ops_params_default_update_and_health_follow(

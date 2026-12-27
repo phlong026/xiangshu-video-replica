@@ -2623,6 +2623,60 @@ def test_video_details_scope_history_and_pagination(client: TestClient, route_st
         }
 
 
+def test_video_details_literal_keys_and_confirmed_revenue(client, route_state):
+    path = "/api/control/viral/videos/douyin/v:%25_/details"
+    assert client.get(path).status_code == 401
+    headers = _admin_session(client, "auditor_u")
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO viral_videos(platform,video_id,title) VALUES ('douyin','v:%_','目标');
+            INSERT INTO users(id,username,display_name,role,parent_user_id,account_type)
+            VALUES ('parent:1','parent','母账号','user',NULL,'MASTER'),
+                   ('child','child','子账号','user','parent:1','SUB');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at,reserved_credits,
+                charged_credits,revenue_fen)
+            SELECT id,actor,'viral_detail','viral','viral-detail:'||source,
+                   '{}','call',1,'SUCCEEDED','2026-09-22T01:00:00Z',3,3,amount
+            FROM (VALUES
+                ('z','child','parent:1:douyin:v:%_',NULL),
+                ('y','customer_u','customer_u:douyin:v:%_',NULL),
+                ('x','parent:1','parent:1:douyin:v:%_',10),
+                ('wild','child','parent:1:douyin:v:ab',99),
+                ('suffix','child','parent:1:douyin:other:douyin:v:%_',99),
+                ('wrong','child','child:douyin:v:%_',99)
+            ) AS grants(id,actor,source,amount);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            VALUES ('paid','parent:1','SETTLE',0,-3,'z',1,'paid','internal');
+            INSERT INTO billing_revenue_confirmations
+                (operation_id,revenue_fen,proof_json,reference,actor_user_id)
+            VALUES ('z',2.5,'{}','settled','admin_u'),('x',100,'{}','original','admin_u')
+        """)
+        _managed_video_source(conn, "v:%_")
+    for offset, owner in enumerate(["parent:1", "customer_u", None]):
+        response = client.get(path, headers=headers, params={"offset": offset, "limit": 1})
+        assert response.status_code == 200, response.text
+        business = response.json()["business"]
+        assert business["detailAccounts"] == business["customerTotal"] == 2
+        assert business["copyAccounts"] == 0 and business["chargedCredits"] == 9
+        assert business["knownRevenueFen"] == 12.5 and business["revenueFen"] is None
+        assert business["unknownRevenueOperations"] == 1
+        if owner is None:
+            assert business["customers"] == []
+            continue
+        (customer,) = business["customers"]
+        assert customer["walletOwnerId"] == owner
+        if owner == "parent:1":
+            assert customer["name"] == "母账号" and customer["revenueFen"] == 12.5
+            assert customer["actors"] == [
+                {"id": "child", "name": "子账号"},
+                {"id": "parent:1", "name": "母账号"},
+            ]
+        else:
+            assert customer["revenueFen"] is None
+
+
 def test_viral_business_detail_shares_master_authorization_and_separates_audio(
     client: TestClient, route_state: str
 ) -> None:

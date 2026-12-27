@@ -1988,6 +1988,48 @@ def test_batch_writer_handoff_preserves_ledger_order_and_grants(route_state: str
         """).fetchall() == [("swap-1", "1"), ("swap-3", "3"), ("swap-5", "5"), ("swap-2", "2")]
 
 
+def test_blocked_second_wallet_rolls_back_the_entire_batch(route_state: str) -> None:
+    """第二个钱包被占用时，首行也要撤销，待重试才可同时看到两笔授权。"""
+    insert = """
+        INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+            billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+        SELECT id,owner,'SETTLE',0,-3,id,1,id,'internal','2025-01-23T01:02:03Z'
+        FROM (VALUES ('wait-1','customer_u'),('wait-2','internal_u')) v(id,owner)
+        ORDER BY id ON CONFLICT DO NOTHING
+    """
+    with psycopg.connect(route_state) as other, psycopg.connect(route_state) as writer:
+        other.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT id,'customer_u','viral_detail','viral',
+                'viral-detail:'||owner||':douyin:'||id,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES ('wait-1','customer_u'),('wait-2','internal_u')) v(id,owner)
+        """)
+        other.commit()
+        other.execute("SELECT 1 FROM wallets WHERE user_id='internal_u' FOR UPDATE")
+        with pytest.raises(psycopg.errors.LockNotAvailable), writer.transaction():
+            writer.execute("SET LOCAL lock_timeout='150ms'")
+            writer.execute(insert)
+        assert (
+            writer.execute("SELECT id FROM wallet_transactions WHERE id LIKE 'wait-%'").fetchall()
+            == []
+        )
+        grants = """
+            SELECT wallet_owner_id,video_id FROM admin_video_settlements
+            WHERE settlement_id LIKE 'wait-%' ORDER BY settlement_id
+        """
+        assert writer.execute(grants).fetchall() == []
+        other.rollback()
+        assert writer.execute(insert).rowcount == 2
+        assert writer.execute(insert).rowcount == 0
+        assert other.execute(grants).fetchall() == []
+        writer.commit()
+        assert other.execute(grants).fetchall() == [
+            ("customer_u", "wait-1"),
+            ("internal_u", "wait-2"),
+        ]
+
+
 def test_batch_replay_preserves_per_wallet_activity_and_owner(route_state: str) -> None:
     """批量导入夹杂重放与历史补录，拒绝将代扣授权转给操作人。"""
     with psycopg.connect(route_state) as conn:
