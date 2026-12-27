@@ -19,8 +19,7 @@ VIDEO_USAGE_SQL = """
 def video_business_metrics(
     conn: BusinessConnection, *, platform: str, video_id: str, offset: int = 0, limit: int = 20
 ) -> dict[str, object]:
-    # 授权键源自不可变的计费来源。后缀仅筛选候选，仍须核对结算键或未结算的完整来源。
-    suffix = f":{platform}:{video_id}"
+    # 视频 ID 和主体都能含冒号。末段散列只缩小范围，授权仍须匹配完整键与钱包主体。
     rows = conn.execute(
         f"""
         WITH target AS NOT MATERIALIZED (SELECT %s::text AS platform,%s::text AS video_id),
@@ -33,9 +32,10 @@ def video_business_metrics(
                 AND hashtext(s.video_id)=hashtext(t.video_id)
                 AND s.platform=t.platform AND s.video_id=t.video_id
             LEFT JOIN users u ON s.operation_id IS NULL AND u.id=o.user_id
-            WHERE o.state='SUCCEEDED' AND right(o.source_id,%s)=%s
+            WHERE o.state='SUCCEEDED' AND o.service IN ('viral_detail','viral_copy')
+              AND hashtext(split_part(o.source_id,':',-1))=hashtext(split_part(t.video_id,':',-1))
               AND (s.operation_id IS NOT NULL OR (
-                  o.user_id IS NOT NULL AND o.service IN ('viral_detail','viral_copy')
+                  o.user_id IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM wallet_transactions w
                                   WHERE w.billing_operation_id=o.id AND w.type='SETTLE')
                   AND EXISTS (SELECT 1 FROM admin_video_key_parts(
@@ -79,7 +79,7 @@ def video_business_metrics(
         LEFT JOIN names n ON n.wallet_owner_id=p.wallet_owner_id ORDER BY p.first_pos
         """,
         # 兼容原来的 Python 空切片。只限制 PostgreSQL 参数，仍回显请求的偏移量。
-        (platform, video_id, len(suffix), suffix, limit, min(offset, 2**63 - 1)),
+        (platform, video_id, limit, min(offset, 2**63 - 1)),
         # 热门视频的万条授权在通用计划中只估到一条，按本次视频键重新规划。
         prepare=False,
     ).fetchall()
