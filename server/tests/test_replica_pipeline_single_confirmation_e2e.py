@@ -662,25 +662,13 @@ class _GroupImageProvider(ApilioImageProvider):
         ]
 
 
-def _fake_video_frames(_content: bytes) -> list[Any]:
-    from app.first_frames import ImageInput
-
-    return [
-        ImageInput(
-            content=b"local-video-frame",
-            content_type="image/png",
-            filename=f"frame-{index}.png",
-        )
-        for index in range(5)
-    ]
-
-
 @pytest.mark.parametrize(
     ("source_kind", "duration_seconds", "candidate_people", "frame_case"),
     [
         ("upload", 15, 4, "normal"),
         ("upload", 24, 4, "receipt"),
         ("catalog", 15, 4, "normal"),
+        ("catalog", 15, 4, "missed-wake"),
         ("catalog", 24, 4, "normal"),
         ("catalog", 15, 3, "normal"),
         ("catalog", 15, 4, "insufficient-total"),
@@ -718,6 +706,12 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     exercise_recovery = frame_case == "receipt"
     insufficient_balance = frame_case.startswith("insufficient-")
     image_provider = _GroupImageProvider(candidate, frame_case=frame_case)
+    if frame_case == "missed-wake":
+
+        def fail_wake(*args: object, **kwargs: object) -> None:
+            raise psycopg.OperationalError("simulated wake failure")
+
+        monkeypatch.setattr("app.replica_pipeline.wake_for_completed_task", fail_wake)
     monkeypatch.setattr("app.generation_worker._sleep_rate_limit_backoff", lambda *_args: None)
     recovered = False
     inspector = _GroupQualityInspector()
@@ -832,7 +826,6 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
                 source_frame_extractor=FFmpegSourceFrameExtractor(),
                 source_frame_quality_inspector=inspector,
                 generation_provider=provider,
-                video_frame_extractor=_fake_video_frames,
                 # 一轮同时让该 pipeline 的子任务出队，避免父任务轮询优先级
                 # 在单任务预算下饿死刚入队的分析/首帧/成片 worker。
                 max_tasks=None,
@@ -845,6 +838,12 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
                 assert row is not None
                 status = str(row[0])
                 observed_statuses.append(status)
+                if source_kind == "upload" and frame_case == "normal":
+                    # 同一 Worker 处理完子任务后应能继续推进，不能依赖下方手动拨快轮询时钟。
+                    assert turn == 0 and status == "DELIVERED"
+                if frame_case == "missed-wake" and turn == 0:
+                    # 通知丢失只影响时延。下方模拟原轮询到期，交付、调用次数与扣费断言共用。
+                    assert status == "FIRST_FRAMING"
                 if exercise_recovery and not recovered:
                     child = raw.execute(
                         "SELECT f.id, f.status, b.state FROM first_frame_tasks f "

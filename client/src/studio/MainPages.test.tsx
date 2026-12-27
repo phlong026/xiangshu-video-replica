@@ -9,6 +9,7 @@ import {
 import { StrictMode, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import { saveReplicaPreference } from "./AdaptiveReplicaSetup";
 import { createState, patchStudioDraft } from "./state";
 import type {
@@ -52,11 +53,6 @@ const {
   getAssetDownloadUrl,
   getStudioNotificationPreferences,
   updateStudioNotificationPreferences,
-  PUBLISH_PLATFORM_LABELS,
-  connectPublishAccount,
-  loadPublishAccounts,
-  removePublishAccount,
-  requestPublishAccountVerify,
   extractLocalVideoAudio,
   findActiveReplicaPipeline,
   initiateUploadedReplicaPipeline,
@@ -135,13 +131,6 @@ const {
   })),
   getStudioNotificationPreferences: vi.fn(),
   updateStudioNotificationPreferences: vi.fn(),
-  // C5 发布账号（第一阶段）：live.ts 的这几个导出在测试里由替身接管。
-  // PUBLISH_PLATFORM_LABELS 是常量映射而非函数，给出同形状字面量即可。
-  PUBLISH_PLATFORM_LABELS: { douyin: "抖音", wechat_channels: "视频号" },
-  connectPublishAccount: vi.fn(),
-  loadPublishAccounts: vi.fn(),
-  removePublishAccount: vi.fn(),
-  requestPublishAccountVerify: vi.fn(),
 }));
 
 const {
@@ -214,11 +203,6 @@ vi.mock("./live", () => ({
   loadMoreOralTasks,
   loadMoreReplicaTasks,
   loadStudioTaskDetail,
-  PUBLISH_PLATFORM_LABELS,
-  connectPublishAccount,
-  loadPublishAccounts,
-  removePublishAccount,
-  requestPublishAccountVerify,
 }));
 
 import {
@@ -2826,6 +2810,69 @@ describe("V1.4 工作台上传与创作入口", () => {
     expect(value.refresh).toHaveBeenCalledTimes(1);
   });
 
+  it("阶段三导入：解析到复刻每次只交接一次，换来源后的迟到结果和无权限结果不写草稿", async () => {
+    const value = workbench();
+    useStudio.mockReturnValue(value);
+    resolveViralLink.mockResolvedValue({
+      item: { platform: "douyin", videoId: "source", title: "参考" },
+      importIdempotencyKey: "resolved-key",
+    });
+    const ready = {
+      status: "SUCCEEDED" as const,
+      projectId: "project",
+      sourceAssetId: "asset",
+      canAnalyze: true,
+    };
+    createViralImportTask.mockResolvedValue(ready);
+    render(<WorkbenchPage />);
+    const input = screen.getByLabelText("视频链接");
+    const button = screen.getByRole("button", { name: "开始复刻" });
+    const change = (id: string) =>
+      fireEvent.change(input, {
+        target: { value: `https://v.douyin.com/${id}/` },
+      });
+    change("first");
+    const click = async () => {
+      await act(async () => {
+        fireEvent.click(button);
+      });
+    };
+    const counts = () => ({
+      resolutions: resolveViralLink.mock.calls.length,
+      imports: createViralImportTask.mock.calls.length,
+      writes: vi.mocked(value.patchDraft).mock.calls.length,
+      navigations: vi.mocked(value.navigate).mock.calls.length,
+    });
+    await measureStudio("viral-handoff", click, counts);
+    const completed = counts().resolutions;
+    expect(completed).toBeGreaterThan(0);
+    expect(counts()).toEqual({
+      resolutions: completed,
+      imports: completed,
+      writes: completed,
+      navigations: completed,
+    });
+    expect(value.state.draft.sourceAssetId).toBe("asset");
+    const late = deferred<typeof ready>();
+    createViralImportTask.mockReturnValueOnce(late.promise);
+    await click();
+    expect(button).toBeDisabled();
+    change("second");
+    await act(async () => late.resolve(ready));
+    createViralImportTask.mockResolvedValueOnce({
+      ...ready,
+      canAnalyze: false,
+    });
+    await click();
+    expect(value.notify).toHaveBeenCalledWith("该来源暂不支持视频复刻");
+    expect(counts()).toEqual({
+      resolutions: completed + 2,
+      imports: completed + 2,
+      writes: completed,
+      navigations: completed,
+    });
+  });
+
   it("链接输入切换后忽略上一请求的迟到响应", async () => {
     const value = workbench();
     useStudio.mockReturnValue(value);
@@ -3145,6 +3192,99 @@ describe("V1.4 任务中心列表", () => {
     });
   }
 
+  it.each([40, 2000])(
+    "工作台基准：%i 条历史任务筛选同时保留状态、类型与分页计数",
+    async (size) => {
+      let statusReads = 0;
+      const tasks = Array.from({ length: size }, (_, i): StudioTask => {
+        const task = [runningTask, queuedTask, failedTask, doneTask][i % 4];
+        const status = i < 4 ? task.status : i % 2 ? "uncertain" : "cancelled";
+        return {
+          ...task,
+          id: `history-${i}`,
+          backendKind: ["generation_batch", "replica_pipeline", "oral_task"][
+            i % 3
+          ] as StudioTask["backendKind"],
+          get status() {
+            statusReads++;
+            return status;
+          },
+        };
+      });
+      const value = tasksPage({
+        data: {
+          ...data(tasks),
+          pagination: {
+            generationTasks: { nextCursor: "batch-next", total: size },
+            replicaTasks: { nextCursor: "replica-next", total: size },
+            oralTasks: { loaded: 20, total: size },
+          },
+        },
+      });
+      useStudio.mockReturnValue({ ...value, data: data(tasks.slice(0, 4)) });
+      const view = render(<TasksPage />);
+      fireEvent.click(screen.getByRole("tab", { name: "进行中 2" }));
+      useStudio.mockReturnValue(value);
+      await measureStudio(
+        `task-filter-${size}`,
+        () => view.rerender(<TasksPage />),
+        () => ({ statusReads }),
+      );
+      expect(screen.getByText("共 2 条任务")).toBeVisible();
+      expect(
+        screen.getByRole("tab", { name: `待处理 ${size / 2 - 1}` }),
+      ).toBeVisible();
+      expect(
+        screen.getByText(`普通批次已加载 ${Math.ceil(size / 3)} / ${size}`),
+      ).toBeVisible();
+      expect(
+        screen.getByText(
+          `复刻任务已加载 ${Math.floor((size + 1) / 3)} / ${size}`,
+        ),
+      ).toBeVisible();
+      expect(screen.getByText(`口播任务已加载 20 / ${size}`)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "类型：全部类型" }));
+      fireEvent.click(screen.getByRole("option", { name: "数字人口播 1" }));
+      expect(screen.getByText("共 1 条任务")).toBeVisible();
+      expect(screen.getByText(runningTask.title)).toBeVisible();
+      expect(screen.queryByText(queuedTask.title)).toBeNull();
+      expect(value.updateData).not.toHaveBeenCalled();
+      expect(loadMoreGenerationTasks).not.toHaveBeenCalled();
+      expect(loadMoreReplicaTasks).not.toHaveBeenCalled();
+      expect(loadMoreOralTasks).not.toHaveBeenCalled();
+    },
+  );
+
+  it("待核对或部分完成的可交付成片保留在成片页，已取消和无结果的口播不入列", () => {
+    const available: StudioTask = {
+      ...queuedTask,
+      backendKind: "replica_pipeline",
+      status: "uncertain",
+      deliverableCount: 1,
+    };
+    useStudio.mockReturnValue(
+      tasksPage({
+        data: data([
+          available,
+          {
+            ...failedTask,
+            status: "partial",
+            backendKind: "generation_batch",
+            deliverableCount: 1,
+          },
+          { ...doneTask, status: "cancelled" },
+          { ...runningTask, status: "uncertain", backendKind: "oral_task" },
+        ]),
+      }),
+    );
+    render(<TasksPage worksOnly />);
+    expect(screen.getByText("已加载 2 条成片记录")).toBeVisible();
+    expect(screen.getByText(queuedTask.title)).toBeVisible();
+    expect(screen.getByText(failedTask.title)).toBeVisible();
+    expect(screen.queryByText(doneTask.title)).toBeNull();
+    expect(screen.queryByText(runningTask.title)).toBeNull();
+  });
+
   it("状态页签展示进行中/待处理计数", () => {
     useStudio.mockReturnValue(tasksPage());
     render(<TasksPage />);
@@ -3456,6 +3596,59 @@ describe("V1.4 任务中心列表", () => {
     expect(value.updateData).not.toHaveBeenCalled();
   });
 
+  it("三路分页互斥，失败不推进游标，重试只更新对应页", async () => {
+    const pending = deferred<never>();
+    const value = tasksPage({
+      data: {
+        ...data([]),
+        pagination: {
+          generationTasks: { nextCursor: "batch-next", total: 21 },
+          replicaTasks: { nextCursor: "replica-next", total: 22 },
+          oralTasks: { loaded: 20, total: 23 },
+        },
+      },
+    });
+    useStudio.mockReturnValue(value);
+    loadMoreReplicaTasks.mockReturnValueOnce(pending.promise);
+    render(<TasksPage />);
+    fireEvent.click(screen.getByRole("button", { name: "加载更多复刻任务" }));
+    expect(
+      screen.getByRole("button", { name: "加载复刻任务中…" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "加载更多普通批次" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "加载更多口播任务" }),
+    ).toBeDisabled();
+    pending.reject(new Error(" "));
+    await waitFor(() =>
+      expect(value.notify).toHaveBeenCalledWith(
+        "加载更多复刻任务失败，请重试。",
+      ),
+    );
+    expect(value.updateData).not.toHaveBeenCalled();
+    loadMoreReplicaTasks.mockResolvedValueOnce({
+      items: [queuedTask],
+      nextCursor: null,
+      total: 22,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多复刻任务" }));
+    await waitFor(() => expect(value.updateData).toHaveBeenCalledOnce());
+    expect(loadMoreReplicaTasks.mock.calls).toEqual([
+      ["replica-next"],
+      ["replica-next"],
+    ]);
+    expect(loadMoreGenerationTasks).not.toHaveBeenCalled();
+    expect(loadMoreOralTasks).not.toHaveBeenCalled();
+    const next = vi.mocked(value.updateData).mock.calls[0][0](value.data);
+    expect(next.pagination).toEqual({
+      ...value.data.pagination,
+      replicaTasks: { nextCursor: null, total: 22 },
+    });
+    expect(next.tasks).toEqual([queuedTask]);
+  });
+
   it("普通批次和口播任务使用独立历史游标且按 id 去重追加", async () => {
     const value = tasksPage({
       data: {
@@ -3505,6 +3698,8 @@ describe("V1.4 任务中心列表", () => {
       type: "视频生成",
       status: "completed",
       submitted: "2026-12-03T12:00:00Z",
+      quantity: 2,
+      createdByUserId: "author",
       deliverableCount: 1,
       resultId: "result-page-2",
       credits: { charged: 12, refunded: 0 },
@@ -3557,6 +3752,8 @@ describe("V1.4 任务中心列表", () => {
         title: pipelineTask.title,
         sourceLabel: "抖音",
         progressStep: 5,
+        quantity: 2,
+        createdByUserId: "author",
         deliverableCount: 1,
         resultId: "result-page-2",
         credits: { charged: 12, refunded: 0 },
@@ -3589,6 +3786,7 @@ describe("V1.4 任务中心列表", () => {
       type: "视频生成",
       status: "completed",
       submitted: pipelineTask.submitted,
+      quantity: 4,
       deliverableCount: 2,
       resultId: "result-later",
       poster: "/poster-later.jpg",
@@ -3623,6 +3821,7 @@ describe("V1.4 任务中心列表", () => {
         progressLabel: pipelineTask.progressLabel,
         progressStep: 3,
         sourceLabel: "视频号",
+        quantity: 4,
         deliverableCount: 2,
         resultId: "result-later",
         poster: "/poster-later.jpg",

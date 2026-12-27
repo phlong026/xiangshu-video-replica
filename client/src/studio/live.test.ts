@@ -16,6 +16,7 @@ import type {
   StudioStats,
   ViralVideoItem,
 } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import * as live from "./live";
 import { createDraft } from "./state";
 
@@ -98,6 +99,7 @@ import {
   loadMoreGenerationTasks,
   loadMoreOralTasks,
   loadMorePeople,
+  loadMoreReplicaTasks,
   loadPeopleEntries,
   loadPersonAssets,
   loadProjectDraft,
@@ -114,6 +116,7 @@ import {
   sameTasks,
   studioTaskStatus,
 } from "./live";
+import { mergeTaskPages } from "./taskResults";
 import type { StudioTask } from "./types";
 
 describe("studioTaskStatus（FIX-01 批次展示态）", () => {
@@ -176,6 +179,55 @@ describe("studioTaskStatus（FIX-01 批次展示态）", () => {
 });
 
 describe("一键复刻任务进入统一任务列表", () => {
+  it("翻页重复主任务按最新绑定更新，旧批次不补新批次的成片与费用", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    const [previous] = await reloadTasks(user);
+    const latest = {
+      ...previous,
+      batchId: "batch-2",
+      status: "queued" as const,
+    };
+    const old = {
+      ...previous,
+      batchId: "batch-1",
+      resultId: "old-result",
+      credits: { charged: 10, refunded: 0 },
+    };
+    expect(mergeTaskPages([old, latest], "history")).toEqual([latest]);
+    const oldBatch: StudioTask = {
+      ...old,
+      id: "batch-1",
+      backendKind: "generation_batch",
+    };
+    expect(mergeTaskPages([old, oldBatch, latest], "history")).toEqual([
+      oldBatch,
+      latest,
+    ]);
+    expect(latest.id).toBe(pipeline.id);
+  });
+
+  it("服务端收回项目访问后，列表和轮询都清除失效来源与首帧", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    const [previous] = await reloadTasks(user);
+    api.listReplicaPipelines.mockResolvedValue({
+      ...page,
+      items: [{ ...pipeline, projectId: null, firstFrame: undefined }],
+    });
+    const next = await reloadTasks(user);
+    const merged = mergePolledTasks(
+      [{ ...previous, sourceAssetId: "source", sourceFrameAssetId: "frame" }],
+      next,
+    );
+    expect(merged[0].projectId).toBeNull();
+    expect(merged[0].sourceAssetId).toBeUndefined();
+    expect(merged[0].sourceFrameAssetId).toBeUndefined();
+    expect(merged[0].firstFrame).toBeUndefined();
+    expect(sameTasks([previous], [{ ...previous, projectId: null }])).toBe(
+      false,
+    );
+  });
+
   beforeEach(() => {
     vi.resetAllMocks();
     api.listGenerationBatches.mockResolvedValue({ ...batchPage, items: [] });
@@ -212,6 +264,237 @@ describe("一键复刻任务进入统一任务列表", () => {
       nextCursor: null,
       total: 1,
     });
+  });
+
+  it.each(["批次页缺项", "批次页失败"])(
+    "复刻重做后%s，主任务新绑定不能沿用旧成片和费用",
+    async (mode) => {
+      const page = await api.listReplicaPipelines();
+      const pipeline = page.items[0];
+      const batch = batchPage.items[0];
+      if (!pipeline || !batch) throw new Error("历史任务样本缺失");
+      api.listReplicaPipelines.mockResolvedValue({
+        ...page,
+        items: [{ ...pipeline, batchId: "batch-2" }],
+      });
+      if (mode === "批次页失败")
+        api.listGenerationBatches.mockRejectedValue(new Error("批次暂不可用"));
+      const previous: StudioTask = {
+        id: pipeline.id,
+        backendKind: "replica_pipeline",
+        backendId: pipeline.id,
+        title: pipeline.title,
+        type: "视频复刻",
+        submitted: pipeline.createdAt,
+        status: "completed",
+        progressTotal: 5,
+        batchId: batch.id,
+        resultId: "result-1",
+        credits: { charged: 6, refunded: 2 },
+        feeSummary: { settledCredits: 6, reservedCredits: 0, newCredits: 0 },
+        deliverableCount: 1,
+        quantity: 1,
+      };
+      const [current] = mergePolledTasks(
+        [previous],
+        await reloadTasks(user, [previous]),
+      );
+      expect(current?.batchId).toBe("batch-2");
+      expect(current?.resultId).toBeUndefined();
+      expect(current?.credits).toBeUndefined();
+      expect(current?.feeSummary).toBeUndefined();
+      expect(current?.deliverableCount).toBeUndefined();
+      expect(current?.quantity).toBeUndefined();
+    },
+  );
+
+  it.each(["batch-2", undefined])(
+    "复刻重做的翻页补刷切换批次至 %s 时不带回原批次的成片和费用",
+    async (batchId) => {
+      const pipeline = (await api.listReplicaPipelines()).items[0];
+      if (!pipeline) throw new Error("历史任务样本缺失");
+      const previous: StudioTask = {
+        id: pipeline.id,
+        backendKind: "replica_pipeline",
+        backendId: pipeline.id,
+        title: pipeline.title,
+        type: "视频复刻",
+        submitted: pipeline.createdAt,
+        status: "running",
+        progressTotal: 5,
+        batchId: "batch-1",
+        resultId: "result-1",
+        credits: { charged: 6, refunded: 2 },
+        feeSummary: { settledCredits: 6, reservedCredits: 0, newCredits: 0 },
+        deliverableCount: 1,
+        quantity: 1,
+      };
+      api.fetchReplicaPipeline.mockResolvedValue({
+        ...pipeline,
+        batchId,
+        awaitingSince: null,
+      });
+      api.getGenerationBatch.mockResolvedValue(
+        generationBatch([], { id: "batch-2" }),
+      );
+      const refreshed = await refreshStaleTasks([previous], []);
+      const [detail] = refreshed;
+      expect(detail).toBeDefined();
+      expect(detail?.batchId).toBe(batchId);
+      expect(detail?.resultId).toBeUndefined();
+      expect(detail?.credits).toBeUndefined();
+      expect(detail?.feeSummary).toBeUndefined();
+      expect(
+        mergePolledTasks([previous], refreshed)[0]?.resultId,
+      ).toBeUndefined();
+    },
+  );
+
+  it("复刻重做后主任务页失败，异批成片不能写入已确认的绑定", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    const batch = batchPage.items[0];
+    if (!pipeline || !batch) throw new Error("历史任务样本缺失");
+    const linked = {
+      ...batch,
+      id: "batch-2",
+      replica_pipeline_id: pipeline.id,
+      tasks: [generationTask({ result_asset_id: "result-2" })],
+      credits: { charged_credits: 20, refunded_credits: 0 },
+    };
+    api.listGenerationBatches.mockResolvedValue({
+      ...batchPage,
+      items: [linked],
+    });
+    api.listReplicaPipelines.mockRejectedValue(new Error("主任务暂不可用"));
+    const previous: StudioTask = {
+      id: pipeline.id,
+      backendKind: "replica_pipeline",
+      backendId: pipeline.id,
+      title: pipeline.title,
+      type: "视频复刻",
+      submitted: pipeline.createdAt,
+      status: "completed",
+      progressTotal: 5,
+      batchId: batch.id,
+      resultId: "result-1",
+      credits: { charged: 6, refunded: 2 },
+      feeSummary: { settledCredits: 6, reservedCredits: 0, newCredits: 0 },
+      deliverableCount: 1,
+      quantity: 1,
+    };
+    const [stub] = await reloadTasks(user, [previous]);
+    if (!stub) throw new Error("关联批次缺失");
+    expect(stub).toMatchObject({
+      batchId: "batch-2",
+      resultId: "result-2",
+      credits: { charged: 20, refunded: 0 },
+    });
+    expect(mergePolledTasks([previous], [stub])).toEqual([
+      { ...previous, syncUnavailable: true },
+    ]);
+    const confirmed = {
+      ...previous,
+      batchId: "batch-2",
+      resultId: "result-2",
+      credits: { charged: 20, refunded: 0 },
+    };
+    const older = {
+      ...stub,
+      batchId: batch.id,
+      resultId: "result-1",
+      credits: previous.credits,
+    };
+    expect(mergePolledTasks([confirmed], [older])).toEqual([
+      { ...confirmed, syncUnavailable: true },
+    ]);
+  });
+
+  it("历史回放：复刻状态待核对、取数中断、退款落账、恢复后过期", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    const batch = batchPage.items[0];
+    if (!pipeline || !batch) throw new Error("历史任务样本缺失");
+    const old = {
+      ...pipeline,
+      batchId: batch.id,
+      status: "GENERATING",
+      reviewState: "submission_uncertain",
+    };
+    const linked = { ...batch, replica_pipeline_id: pipeline.id };
+    api.listReplicaPipelines
+      .mockResolvedValueOnce({ ...page, items: [old] })
+      .mockRejectedValueOnce(new Error("暂未同步"))
+      .mockResolvedValueOnce({
+        ...page,
+        items: [{ ...old, status: "EXPIRED" }],
+      });
+    api.listGenerationBatches
+      .mockResolvedValueOnce({ ...batchPage, items: [linked] })
+      .mockResolvedValue({
+        ...batchPage,
+        items: [
+          {
+            ...linked,
+            status: "COMPLETED_WITH_FAILURES",
+            credits: { charged_credits: 6, refunded_credits: 2 },
+            progress: { ...batch.progress, counts: { succeeded: 1 } },
+          },
+        ],
+      });
+    const initial = await reloadTasks(user);
+    expect(initial).toHaveLength(1);
+    expect(initial[0]).toMatchObject({
+      status: "uncertain",
+      submissionUncertain: true,
+      progressLabel: "成片结果待核对",
+      deliverableCount: 0,
+    });
+    const interrupted = mergePolledTasks(
+      initial,
+      await reloadTasks(user, initial),
+    );
+    expect(interrupted).toEqual([
+      {
+        ...initial[0],
+        syncUnavailable: true,
+        deliverableCount: 1,
+        credits: { charged: 6, refunded: 2 },
+      },
+    ]);
+    const expired = mergePolledTasks(
+      interrupted,
+      await reloadTasks(user, interrupted),
+    );
+    expect(expired).toHaveLength(1);
+    expect(expired[0]).toMatchObject({
+      status: "failed",
+      backendStatus: "EXPIRED",
+      submissionUncertain: false,
+      progressLabel: pipeline.progress.label,
+      deliverableCount: 1,
+      credits: { charged: 6, refunded: 2 },
+    });
+    // 首屏列表未返回同步标记时沿用历史值，过期终态不再补刷。
+    expect(expired[0].syncUnavailable).toBe(true);
+    expect(await refreshStaleTasks(expired, [])).toEqual([]);
+    expect(api.fetchReplicaPipeline).not.toHaveBeenCalled();
+  });
+
+  it("轮询三路失败原样抛出批次错误，口播失败时保留成功批次", async () => {
+    const failure = new Error("批次不可用");
+    api.listGenerationBatches
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValue(batchPage);
+    api.listReplicaPipelines.mockRejectedValue(new Error("复刻不可用"));
+    api.listOralTasksPage.mockRejectedValue(new Error("口播不可用"));
+    await expect(reloadTasks(user)).rejects.toBe(failure);
+    const tasks = await reloadTasks(user);
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({ id: "batch-1", status: "running" });
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(2);
+    expect(api.listReplicaPipelines).toHaveBeenCalledTimes(2);
+    expect(api.listOralTasksPage).toHaveBeenCalledTimes(2);
   });
 
   it("尚未创建成片批次也立即显示原视频标题和首帧进度", async () => {
@@ -330,6 +613,52 @@ describe("一键复刻任务进入统一任务列表", () => {
     );
   });
 
+  it("历史复刻按批次数量回填，首屏排序保留同一时刻的原始顺序", async () => {
+    const page = await api.listReplicaPipelines();
+    const original = page.items[0];
+    const batch = batchPage.items[0];
+    if (!original || !batch) throw new Error("历史任务样本缺失");
+    const pipeline = { ...original, batchId: batch.id, quantity: undefined };
+    const linked = { ...batch, replica_pipeline_id: pipeline.id };
+    const other = {
+      ...batch,
+      id: "a-ordinary",
+      creation_kind: "independent",
+      created_at: pipeline.createdAt,
+    };
+    api.listReplicaPipelines.mockResolvedValue({ ...page, items: [pipeline] });
+    api.listGenerationBatches.mockResolvedValue({
+      ...batchPage,
+      items: [other, linked],
+    });
+    api.fetchReplicaPipeline.mockResolvedValue({
+      ...pipeline,
+      awaitingSince: null,
+    });
+    api.getGenerationBatch.mockResolvedValue(
+      generationBatch([], { quantity: 2 }),
+    );
+
+    const tasks = await reloadTasks(user);
+    expect(tasks.map((task) => task.id)).toEqual([pipeline.id, other.id]);
+    expect(tasks[0]).toMatchObject({
+      createdByUserId: batch.created_by_user_id,
+      quantity: 2,
+      progressTotal: pipeline.progress.total,
+    });
+    const detail = await loadStudioTaskDetail("replica_pipeline", pipeline.id);
+    expect(detail.quantity).toBe(2);
+    const [stub, canonical] = await Promise.all([
+      loadMoreGenerationTasks("batch-next"),
+      loadMoreReplicaTasks("replica-next"),
+    ]);
+    expect(stub.items[1]).toMatchObject({ id: pipeline.id, batchId: batch.id });
+    expect(canonical.items[0]).toMatchObject({
+      id: pipeline.id,
+      quantity: undefined,
+    });
+  });
+
   it("列表和详情都保留复刻重做许可与恢复数量，批次快照不会覆盖主任务", async () => {
     const page = await api.listReplicaPipelines();
     const original = page.items[0];
@@ -363,6 +692,48 @@ describe("一键复刻任务进入统一任务列表", () => {
       false,
     );
     expect(sameTasks([detail], [{ ...detail, quantity: 2 }])).toBe(false);
+  });
+
+  it("详情只采纳同批交付快照，旧服务或批次错配时仍取原批次", async () => {
+    const pipeline = (await api.listReplicaPipelines()).items[0];
+    if (!pipeline) throw new Error("测试复刻任务缺失");
+    const batch = generationBatch([], { quantity: 2 });
+    const delivery = {
+      id: batch.id,
+      quantity: 2,
+      progress: batch.progress,
+      credits: { charged_credits: 8, refunded_credits: 3 },
+      tasks: ["old", "current"].map((id) => ({
+        status: "SUCCEEDED",
+        result_asset_id: id,
+        direct_result_available: false,
+        superseded_by_task_id: id === "old" ? "current" : null,
+      })),
+    };
+    const detail = {
+      ...pipeline,
+      batchId: batch.id,
+      awaitingSince: null,
+      quantity: 1,
+      delivery,
+    };
+    api.fetchReplicaPipeline.mockResolvedValue(detail);
+    api.getGenerationBatch.mockClear().mockResolvedValue(batch);
+    const load = () => loadStudioTaskDetail("replica_pipeline", pipeline.id);
+    expect(await load()).toMatchObject({
+      quantity: 1,
+      resultId: "current",
+      credits: { charged: 8, refunded: 3 },
+    });
+    expect(api.getGenerationBatch).not.toHaveBeenCalled();
+    for (const fallback of [undefined, { ...delivery, id: "other" }]) {
+      api.fetchReplicaPipeline.mockResolvedValue({
+        ...detail,
+        delivery: fallback,
+      });
+      expect((await load()).resultId).toBeUndefined();
+    }
+    expect(api.getGenerationBatch.mock.calls).toEqual([[batch.id], [batch.id]]);
   });
 
   it("复刻列表暂不可用时仍用批次关联号保持同一主任务", async () => {
@@ -593,6 +964,77 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
     ]);
   });
 
+  it("工作台基准：补刷十条，忽略已刷新、无来源、终态及单条读取失败", async () => {
+    const history: StudioTask[] = Array.from({ length: 2000 }, (_, i) => ({
+      ...base,
+      id: `batch-${i}`,
+      backendId: `batch-${i}`,
+      batchId: `batch-${i}`,
+      status: i === 3 ? "uncertain" : "running",
+    }));
+    history[1].backendKind = undefined;
+    history[2].status = "failed";
+    api.getGenerationBatch
+      .mockReset()
+      .mockImplementation(async (id: string) => {
+        if (id === "batch-4") throw new Error("详情暂不可用");
+        return generationBatch([], { id, status: "FAILED" });
+      });
+    let refreshed: StudioTask[] = [];
+    await measureStudio(
+      "stale-2000",
+      async () => {
+        refreshed = await refreshStaleTasks(history, [history[0]]);
+      },
+      () => ({ details: api.getGenerationBatch.mock.calls.length }),
+    );
+    expect(
+      api.getGenerationBatch.mock.calls.slice(-10).map(([id]) => id),
+    ).toEqual(history.slice(3, 13).map((task) => task.id));
+    expect(refreshed.map((task) => task.id)).toEqual(
+      history
+        .slice(3, 13)
+        .filter((task) => task.id !== "batch-4")
+        .map((task) => task.id),
+    );
+    for (const task of refreshed)
+      expect(task).toMatchObject({
+        status: "failed",
+        submitted: base.submitted,
+        createdByUserId: base.createdByUserId,
+        syncUnavailable: false,
+      });
+    api.getGenerationBatch.mockReset();
+  });
+
+  it.each([40, 2000])(
+    "工作台基准：%i 条历史任务刷新保持顺序和退款变化",
+    async (size) => {
+      const previous = Array.from({ length: size }, (_, i) => ({
+        ...base,
+        id: `b${i}`,
+        batchId: `b${i}`,
+        backendId: `b${i}`,
+      }));
+      const refreshed = previous.slice(0, 20).map((task) => ({ ...task }));
+      let merged: StudioTask[] = [];
+      await measureStudio(
+        `poll-${size}`,
+        () => {
+          for (let i = 0; i < 50; i++)
+            merged = mergePolledTasks(previous, refreshed);
+        },
+        () => ({}),
+      );
+      expect(merged).toEqual(previous);
+      const refund = { ...refreshed[0], credits: { charged: 8, refunded: 8 } };
+      const changed = mergePolledTasks(previous, [refund]);
+      expect(changed[0]).toEqual(refund);
+      expect(live.sameTasks(previous, changed)).toBe(false);
+      expect(previous[0].credits).toBeUndefined();
+    },
+  );
+
   it("合并时原位更新并保持排序，新任务放最前", () => {
     const second: StudioTask = { ...base, id: "batch-2", title: "第二条" };
     const fresh: StudioTask = { ...base, id: "batch-new", title: "新任务" };
@@ -642,6 +1084,28 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
         resultId: "result-sync",
         syncUnavailable: true,
       }),
+    ]);
+  });
+
+  it("历史任务跨页重复时都能更新，旧任务保留来源和首帧", () => {
+    const old: StudioTask = {
+      ...base,
+      backendKind: "replica_pipeline",
+      sourceAssetId: "source",
+      sourceFrameAssetId: "frame",
+    };
+    const fresh: StudioTask = {
+      ...base,
+      backendKind: "replica_pipeline",
+      status: "completed",
+      resultId: "result",
+    };
+    const incoming = { ...base, id: "new" };
+    const updated = { ...old, ...fresh };
+    expect(mergePolledTasks([old, old], [fresh, incoming])).toEqual([
+      incoming,
+      updated,
+      updated,
     ]);
   });
 
@@ -1617,6 +2081,33 @@ describe("真实 Studio 只读适配器", () => {
       version: 1,
       confirmed: false,
     });
+  });
+
+  it("首屏批次与复刻同时失败才重试这组，口播单独恢复并保留各自游标", async () => {
+    api.listGenerationBatches
+      .mockRejectedValueOnce(new Error("批次超时"))
+      .mockResolvedValue({
+        ...batchPage,
+        next_cursor: "batch-next",
+        total: 21,
+      });
+    api.listReplicaPipelines
+      .mockRejectedValueOnce(new Error("复刻超时"))
+      .mockRejectedValueOnce(new Error("复刻仍不可用"));
+    api.listOralTasksPage
+      .mockRejectedValueOnce(new Error("口播超时"))
+      .mockResolvedValue({ items: [], total: 23 });
+    const data = await loadStudioData(user, { includeViral: false });
+    expect(data.tasks.map((task) => task.id)).toEqual(["batch-1"]);
+    expect(data.errors).toEqual(["读取复刻任务失败：复刻仍不可用"]);
+    expect(data.pagination).toMatchObject({
+      generationTasks: { nextCursor: "batch-next", total: 21 },
+      replicaTasks: { nextCursor: null, total: 0 },
+      oralTasks: { loaded: 0, total: 23 },
+    });
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(2);
+    expect(api.listReplicaPipelines).toHaveBeenCalledTimes(2);
+    expect(api.listOralTasksPage).toHaveBeenCalledTimes(2);
   });
 
   it("启动切片瞬时失败自动重试一次（P0-6）", async () => {
@@ -2818,6 +3309,34 @@ describe("studioAssetFromMaterial（素材映射数值时长）", () => {
     expect(asset.duration).toBe("00:12");
   });
 
+  it("恢复草稿按原回执顺序保留签名失败项、任务预览与无地址项", async () => {
+    const draft = createDraft();
+    draft.referenceIds = ["asset:video-1", "task", "unavailable"];
+    api.resolveMaterials.mockResolvedValueOnce({
+      items: [
+        baseMaterial,
+        {
+          ...baseMaterial,
+          id: "asset:task",
+          asset_id: null,
+          generation_task_id: "task",
+        },
+        { ...baseMaterial, id: "asset:empty", asset_id: null },
+      ],
+      unavailable_ids: ["asset:unavailable"],
+    });
+    api.getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+    api.createGenerationTaskPreviewUrl.mockResolvedValueOnce("/preview/task");
+    const restored = await loadDraftMaterials(draft);
+    expect(restored.assets.map(({ id, url }) => [id, url])).toEqual([
+      ["video-1", undefined],
+      ["asset:task", "/preview/task"],
+      ["asset:empty", undefined],
+    ]);
+    expect(restored.unavailableIds).toEqual(["unavailable"]);
+    api.getAssetDownloadUrl.mockClear();
+  });
+
   it("时长缺失时 durationSeconds 为 undefined（未知时长按放行处理）", () => {
     const asset = live.studioAssetFromMaterial({
       ...baseMaterial,
@@ -2993,13 +3512,17 @@ describe("素材按内容哈希去重命中时的复用", () => {
     api.getAssetDownloadUrl.mockResolvedValue({ url: "/signed/reused.mp4" });
   });
 
-  it("uploadVideoMaterial 不发起字节传输，直接返回已登记素材", async () => {
+  it("视频上传不发起字节传输，直接返回已登记素材", async () => {
     const file = new File(["same-bytes"], "reference.mp4", {
       type: "video/mp4",
     });
     const onProgress = vi.fn();
 
-    const asset = await live.uploadVideoMaterial(file, "参考素材", onProgress);
+    const asset = await live.uploadStudioMaterial(
+      file,
+      { group: "参考素材" },
+      onProgress,
+    );
 
     expect(api.uploadMaterial).not.toHaveBeenCalled();
     expect(api.completeMaterialUpload).not.toHaveBeenCalled();
@@ -3017,13 +3540,17 @@ describe("素材按内容哈希去重命中时的复用", () => {
     expect(asset.url).toBe("/signed/reused.mp4");
   });
 
-  it("uploadReferenceAudioMaterial 不发起字节传输，直接返回已登记素材", async () => {
+  it("参考音频上传不发起字节传输，直接返回已登记素材", async () => {
     const file = new File(["same-bytes"], "reference.mp3", {
       type: "audio/mpeg",
     });
     const onProgress = vi.fn();
 
-    const asset = await live.uploadReferenceAudioMaterial(file, 12, onProgress);
+    const asset = await live.uploadStudioMaterial(
+      file,
+      { group: "参考素材", audioPurpose: "reference", durationSeconds: 12 },
+      onProgress,
+    );
 
     expect(api.uploadMaterial).not.toHaveBeenCalled();
     expect(api.completeMaterialUpload).not.toHaveBeenCalled();
@@ -3039,6 +3566,42 @@ describe("素材按内容哈希去重命中时的复用", () => {
     });
     expect(asset.url).toBe("/signed/reused.mp4");
   });
+
+  it.each([
+    ["oral_audio", "完整口播音频"],
+    ["voice_clone", "声音克隆样本"],
+  ] as const)(
+    "上传 %s 保留用途、时长与取消信号，签名失败仍返回素材",
+    async (purpose, group) => {
+      const file = new File(["sample"], "sample.mp3");
+      const signal = new AbortController().signal;
+      const progress = vi.fn();
+      api.getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+      const asset = await live.uploadStudioMaterial(
+        file,
+        { group, audioPurpose: purpose, durationSeconds: 12 },
+        progress,
+        signal,
+      );
+      expect(api.createMaterialUploadIntent).toHaveBeenCalledExactlyOnceWith(
+        file,
+        {
+          title: file.name,
+          audioPurpose: purpose,
+          durationSeconds: 12,
+          group,
+        },
+      );
+      expect(api.putMaterial).toHaveBeenCalledExactlyOnceWith(
+        reusedIntent,
+        file,
+        progress,
+        signal,
+      );
+      expect(asset.id).toBe("reused-video");
+      expect(asset.url).toBeUndefined();
+    },
+  );
 });
 
 describe("爆款视频封面地址", () => {

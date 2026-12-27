@@ -13,7 +13,7 @@ import {
   savedScriptFromRecord,
   studioAssetFromMaterial,
 } from "./live";
-import { createDraft, pageTitles } from "./state";
+import { createDraft, pageTitles, replaceAssets } from "./state";
 import type { StudioPage } from "./types";
 import { Button, Empty } from "./ui";
 
@@ -104,12 +104,7 @@ export function WorkspaceSearch({
               ...previous.people.filter((p) => p.id !== item.id),
               ...loaded.people,
             ],
-            assets: [
-              ...previous.assets.filter(
-                (a) => !loaded.assets.some((next) => next.id === a.id),
-              ),
-              ...loaded.assets,
-            ],
+            assets: replaceAssets(previous.assets, loaded.assets),
           }));
         }
         navigate("person-ip", { selectedPersonId: item.id });
@@ -124,7 +119,7 @@ export function WorkspaceSearch({
           id = asset.id;
           updateData((previous) => ({
             ...previous,
-            assets: [...previous.assets.filter((a) => a.id !== id), asset],
+            assets: replaceAssets(previous.assets, [asset]),
           }));
         }
         navigate("materials", { selectedAssetId: id });

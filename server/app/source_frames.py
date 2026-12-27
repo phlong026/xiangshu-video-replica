@@ -36,6 +36,8 @@ from app.storage import (
     storage_object_ref_from_uri,
 )
 from app.task_lease import TaskLease, claim_source_frame_task
+from app.versions import latest_version as latest_version
+from app.versions import latest_versions
 
 SOURCE_FRAME_CANDIDATES_KIND = "source_frame_candidates"
 SOURCE_FRAME_SELECTION_KIND = "source_frame_selection"
@@ -263,10 +265,14 @@ class FFmpegSourceFrameExtractor:
                     trim = f"trim=start={timestamps_seconds[index]}"
                     image_path = directory_path / f"frame-{index}-%d.jpg"
                     gray_filter = f"{trim},{gray_filter}"
+                    # 低帧率尾部可能没有帧，仍需让空输出按 JPEG 全范围初始化。
+                    # 每路只编码一张，避免为每个输出启动整组线程。
                     command.extend(
                         [
                             "-vf",
-                            trim,
+                            f"{trim},format=pix_fmts=yuvj420p|yuvj422p|yuvj444p",
+                            "-threads:v",
+                            "1",
                             "-fps_mode",
                             "passthrough",
                             "-enc_time_base",
@@ -1097,23 +1103,25 @@ def confirm_source_frame(
     return row
 
 
-def latest_version(
+def current_source_frame_selection(
     conn: BusinessConnection,
+    *,
     project_id: str,
-    kind: str,
-) -> BusinessRow | None:
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
-               created_at
-        FROM versions
-        WHERE project_id = %s AND kind = %s
-        ORDER BY version_number DESC
-        LIMIT 1
-        """,
-        (project_id, kind),
-    ).fetchone()
-    return None if row is None else cast(BusinessRow, row)
+    required: str = "Confirm a source frame first.",
+    stale: str = "源画面候选已更新，请重新确认源画面后再生成候选首帧。",
+    decode: Callable[[str], dict[str, object]] = json.loads,
+) -> tuple[dict[str, object], BusinessRow]:
+    versions = latest_versions(
+        conn, project_id, SOURCE_FRAME_SELECTION_KIND, SOURCE_FRAME_CANDIDATES_KIND
+    )
+    selection = versions.get(SOURCE_FRAME_SELECTION_KIND)
+    candidates = versions.get(SOURCE_FRAME_CANDIDATES_KIND)
+    if selection is None or candidates is None:
+        raise source_frame_error(409, "SOURCE_FRAME_SELECTION_REQUIRED", required)
+    payload = decode(str(selection["payload_json"]))
+    if payload.get("source_frame_candidates_version_id") != str(candidates["id"]):
+        raise source_frame_error(409, "SOURCE_FRAME_SELECTION_STALE", stale)
+    return payload | {"id": str(selection["id"])}, candidates
 
 
 def source_frame_error(status_code: int, code: str, message: str) -> HTTPException:

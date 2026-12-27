@@ -247,14 +247,18 @@ def test_exact_historical_admin_import_audit_recovers_old_managed_material(
     assert response.status_code == 200, response.text
 
 
+@pytest.mark.parametrize("action", ["push", "feature"])
 def test_mixed_batch_is_rejected_without_publishing_the_managed_first_item(
-    client: TestClient, source_state: str
+    client: TestClient, source_state: str, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
     headers = _admin_session(client)
     with psycopg.connect(source_state) as raw:
-        _seed_video(raw, "managed", "admin_link_import", ready=True)
+        _seed_video(raw, "managed", "admin_link_import", ready=True, cover=action != "feature")
         _seed_video(raw, "personal", "customer_import", ready=True)
-    response = _batch(client, headers, "push", "managed", "personal")
+    monkeypatch.setattr(
+        "app.media_routes.get_media_storage", lambda conn: pytest.fail("整批来源通过前不能取封面")
+    )
+    response = _batch(client, headers, action, "managed", "personal")
     assert response.status_code == 404, response.text
     with psycopg.connect(source_state) as raw:
         assert (
@@ -337,3 +341,148 @@ def test_explicit_admin_link_import_adopts_previously_personal_video(
             raw.execute("SELECT collection_config_json FROM viral_refresh_tasks").fetchone()[0]
         )
         assert config["publish_after"]["actor_user_id"] == "admin_u"
+
+
+def test_curation_preserves_single_and_batch_rank_and_delivery_contracts(
+    client: TestClient, source_state: str
+) -> None:
+    headers = _admin_session(client)
+    with psycopg.connect(source_state) as raw:
+        for idx, key in enumerate(("old", "ready", "pending"), start=1):
+            _seed_video(raw, key, "admin_upload", ready=key != "pending")
+            raw.execute(
+                "UPDATE viral_videos SET homepage_rank=%s,homepage_featured=1,"
+                "homepage_intent_version=7,pushed_at=now() WHERE video_id=%s",
+                (-idx, key),
+            )
+
+    single = client.patch(
+        f"{VIDEOS}/douyin/old/curation",
+        headers={**headers, "Idempotency-Key": "rank-old"},
+        json={"action": "feature", "reason": "再次展示", "confirm": True},
+    )
+    assert single.status_code == 200, single.text
+    assert single.json() == {
+        "platform": "douyin",
+        "video_id": "old",
+        "homepage_featured": True,
+        "homepage_rank": None,
+        "deleted": False,
+    }
+    response = _batch(client, headers, "feature", "pending", "ready")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["count"], body["queued_count"]) == (1, 1)
+    pending, ready = body["items"]
+    assert pending["video_id"] == "pending" and pending["task_id"]
+    assert pending["publication_state"] == "preparing" and not pending["homepage_featured"]
+    assert ready == {
+        "platform": "douyin",
+        "video_id": "ready",
+        "homepage_featured": True,
+        "deleted": False,
+        "queued_for_preparation": False,
+        "customer_visible": True,
+        "publication_state": "visible",
+    }
+    replay = _batch(client, headers, "feature", "pending", "ready")
+    assert replay.headers["X-Idempotent-Replay"] == "true" and replay.json() == body
+    with psycopg.connect(source_state) as raw:
+        assert raw.execute(
+            "SELECT video_id,homepage_rank,homepage_intent_version FROM viral_videos "
+            "ORDER BY video_id"
+        ).fetchall() == [("old", None, 8), ("pending", -3, 8), ("ready", -2, 8)]
+        config = raw.execute(
+            "SELECT collection_config_json FROM viral_refresh_tasks WHERE id=%s",
+            (pending["task_id"],),
+        ).fetchone()
+        assert config and json.loads(config[0])["feature_after"]["versions"] == {"pending": 8}
+
+
+def test_feature_validates_legacy_metadata_even_with_cached_cover(
+    client: TestClient, source_state: str
+) -> None:
+    headers = _admin_session(client)
+    with psycopg.connect(source_state) as raw:
+        _seed_video(raw, "bad", "admin_upload", ready=True)
+        raw.execute("UPDATE viral_videos SET tags_json='invalid' WHERE video_id='bad'")
+    with pytest.raises(json.JSONDecodeError):
+        _batch(client, headers, "feature", "bad")
+    with psycopg.connect(source_state) as raw:
+        assert raw.execute(
+            "SELECT homepage_featured,homepage_intent_version FROM viral_videos "
+            "WHERE video_id='bad'"
+        ).fetchone() == (0, 0)
+
+
+def test_feature_matches_visibility_by_platform_and_id(
+    client: TestClient, source_state: str
+) -> None:
+    headers = _admin_session(client)
+    with psycopg.connect(source_state) as raw:
+        _seed_video(raw, "same", "admin_upload", ready=True)
+        raw.execute("UPDATE viral_videos SET pushed_at=now()")
+        raw.execute(
+            "INSERT INTO viral_videos(platform,video_id,title) "
+            "VALUES('wechat_channels','same','待准备')"
+        )
+        raw.execute(
+            "INSERT INTO viral_content_sources(batch_id,source_kind,platform,video_id,keyword) "
+            "VALUES('other','admin_upload','wechat_channels','same','')"
+        )
+    result = client.post(
+        BATCH,
+        headers={**headers, "Idempotency-Key": "source-test:same"},
+        json={
+            "items": [{"platform": p, "video_id": "same"} for p in ("wechat_channels", "douyin")],
+            "action": "feature",
+            "confirm": True,
+            "reason": "跨平台同编号",
+        },
+    )
+    assert result.status_code == 200, result.text
+    assert [(i["platform"], i["publication_state"]) for i in result.json()["items"]] == [
+        ("wechat_channels", "preparing"),
+        ("douyin", "visible"),
+    ]
+
+
+@pytest.mark.parametrize("action", ["feature", "prepare"])
+def test_batch_rejects_first_missing_target_before_binding_invalid_id(
+    client: TestClient, source_state: str, action: str
+) -> None:
+    response = client.post(
+        BATCH,
+        headers={**_admin_session(client), "Idempotency-Key": f"missing-first:{action}"},
+        json={
+            "action": action,
+            "confirm": True,
+            "items": [{"platform": "douyin", "video_id": key} for key in ("missing", "bad\0")],
+        },
+    )
+    assert response.status_code == 404, response.text
+    assert "VIRAL_VIDEO_NOT_FOUND" in response.text
+
+
+def test_feature_rechecks_later_covers_after_external_download(
+    client: TestClient, source_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with psycopg.connect(source_state) as raw:
+        for key in ("first", "later"):
+            _seed_video(raw, key, "admin_upload", ready=True, cover=False)
+        raw.execute("UPDATE viral_videos SET cover_url=NULL WHERE video_id='later'")
+
+    def download(platform: str, video_id: str) -> tuple[str, str]:
+        if video_id == "first":
+            with psycopg.connect(source_state) as raw:
+                raw.execute(
+                    "UPDATE viral_videos SET cover_url='https://cdn.example/later.jpg' "
+                    "WHERE video_id='later'"
+                )
+        name = "cover" if video_id == "first" else "later"
+        return f"https://cdn.example/{name}.jpg", f"viral/cover/{platform}/{video_id}"
+
+    monkeypatch.setattr("app.admin_runtime_routes._prepare_feature_cover", download)
+    response = _batch(client, _admin_session(client), "feature", "first", "later")
+    assert response.status_code == 200, response.text
+    assert response.json()["count"] == 2

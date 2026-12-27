@@ -4,11 +4,13 @@ import type {
   IndependentCapabilities,
   OralVoiceLanguage,
   Project,
+  ReplicaPipelineStatus,
   SavedPromptItem,
   ScriptFromAudioTask,
 } from "../api";
 
 import type { WorkspaceShellProps } from "../workspace-shell";
+import type { CopyExtractionProgress } from "./copyExtractionProgress";
 
 export type StudioPage =
   | "workbench"
@@ -213,7 +215,7 @@ export type StudioTask = {
     | "cancelled";
   /** 生成批次中已可交付（已归档或直链可用）的成片条数；口播任务不填。 */
   deliverableCount?: number;
-  quantity?: number;
+  quantity?: number | null;
   canRegenerate?: boolean;
   /** 批次提交者；委派项目里可见他人提交的批次，但只有提交者本人能取消。 */
   createdByUserId?: string;
@@ -227,33 +229,18 @@ export type StudioTask = {
   /** 最近一次复刻列表取数确实失败；不用时间猜测断网。 */
   syncUnavailable?: boolean;
   sourceLabel?: string;
-  durationSeconds?: number;
+  durationSeconds?: number | null;
   sourceAssetId?: string;
   sourceFrameAssetId?: string;
-  feeSummary?: {
-    settledCredits: number;
-    reservedCredits: number;
-    newCredits: number;
-  };
-  failure?: { code: string; message: string; retryable: boolean };
-  firstFrame?: {
-    substage?: string;
-    generatedCount: number;
-    checkedCount: number;
-    passedCount: number;
-    reviewState?: string;
+  feeSummary?: ReplicaPipelineStatus["feeSummary"];
+  failure?: ReplicaPipelineStatus["failure"];
+  firstFrame?: NonNullable<ReplicaPipelineStatus["firstFrame"]> & {
     candidateAssetIds?: string[];
-    candidates?: Array<{
-      assetId: string;
-      state: "unchecked" | "passed" | "rejected";
-      issueCodes: string[];
-      issues: string[];
-    }>;
   };
   submitted: string;
   poster?: string;
   resultId?: string;
-  batchId?: string;
+  batchId?: string | null;
   /** 独立创作批次无项目归属（null）。 */
   projectId?: string | null;
   driverMode?: "text" | "audio";
@@ -272,6 +259,23 @@ export type StudioStats = {
   needs_attention: number;
   total_completed: number;
 };
+export type UploadedSource = {
+  projectId: string;
+  assetId: string;
+  durationSeconds?: number;
+  project?: Project;
+  asset?: StudioAsset;
+  analysisTaskId?: string;
+  analysisTaskStatus?: string;
+};
+
+export type PersonAssetLoad = {
+  assets: StudioAsset[];
+  errors: string[];
+  loaded: number;
+  total: number;
+};
+
 export type StudioData = {
   people: StudioPerson[];
   assets: StudioAsset[];
@@ -446,16 +450,6 @@ export type StudioPublishDraft = {
   /** ISO timestamp for a scheduled delivery; absent = publish immediately. */
   scheduledAt?: string;
 };
-export type StudioPublishAccount = {
-  id: string;
-  platform: "douyin" | "wechat_channels";
-  displayName: string;
-  status: "connected" | "invalid";
-  lastVerifiedAt: string | null;
-  errorMessage: string | null;
-  securitySdkRequired: boolean;
-  createdAt: string;
-};
 export type StudioState = {
   /** 自动复刻的分镜复核入口；仅影响当前项目的保存反馈。 */
   storyboardReviewProjectId?: string;
@@ -480,11 +474,6 @@ export type StudioState = {
   savedScripts: StudioScript[];
   favorites: string[];
   publishDrafts?: StudioPublishDraft[];
-  /**
-   * C5 第一阶段：云端发布账号（正式模式由档案页「发布账号」tab 自行加载）。
-   * 发布记录 publishRecords 属第二阶段，本轮不引入。
-   */
-  publishAccounts?: StudioPublishAccount[];
 };
 export type LivePanel =
   | "projects"
@@ -494,6 +483,12 @@ export type LivePanel =
   | "wallet"
   | "analysis";
 export type StudioContextValue = {
+  /** 在发起请求时捕获账号，换号或工作台卸载后旧回执失效。 */
+  captureAccount?: () => () => boolean;
+  /** 同一事件内读取刚写入的草稿，不等待 React 下一次渲染。 */
+  readDraft?: () => StudioDraft;
+  extractionProgress?: CopyExtractionProgress;
+  readHomepage?: typeof import("./live").loadViralVideos;
   requireLogin?: () => void;
   state: StudioState;
   data: StudioData;

@@ -31,6 +31,7 @@ from pg_test_kit import (
 
 from app.admin_auth_routes import AdminActor, get_admin_writer
 from app.admin_generation_routes import router as admin_generation_router
+from app.control_routes import ControlGenerationRecord
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool
 
 RETRY_DB_NAME = "admin_gen_retry_test"
@@ -300,6 +301,64 @@ def test_retry_route_replays_same_key_without_second_charge(
     assert _wallet(retry_dsn) == (98, 2)
 
 
+@pytest.mark.parametrize("archive", [False, True])
+def test_concurrent_retries_replay_after_waiting_for_task_lock(
+    api: TestClient, retry_dsn: str, monkeypatch: pytest.MonkeyPatch, archive: bool
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from app.db_portable import BusinessConnection
+
+    task_id = "t-same-key"
+    if archive:
+        _insert_task(
+            retry_dsn,
+            task_id,
+            status="SUCCEEDED",
+            archive_status="ARCHIVE_FAILED",
+            provider_result_url="https://synthetic.invalid/already-paid.mp4",
+        )
+    else:
+        _insert_task(
+            retry_dsn,
+            task_id,
+            status="FAILED",
+            error_code="H3_SETTINGS_UNAVAILABLE",
+            prompt_snapshot_json='{"output_duration_seconds": 2, "resolution": "768P"}',
+        )
+        _record_released_quote(retry_dsn, task_id)
+
+    # 两个真实 HTTP 请求同时到达行锁，确保第二个请求在等待期间错过第一次提交。
+    ready = Barrier(2, timeout=10)
+    execute = BusinessConnection.execute
+
+    def at_lock(conn: BusinessConnection, sql: str, params: Any = ()) -> Any:
+        if (
+            "FOR UPDATE OF task" in sql
+            and "FROM generation_tasks AS task" in sql
+            and tuple(params) == (task_id,)
+        ):
+            ready.wait()
+        return execute(conn, sql, params)
+
+    monkeypatch.setattr(BusinessConnection, "execute", at_lock)
+    body = {"confirm": True, "reason": "并发重试"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = [pool.submit(_post, api, task_id, key="k-same", body=body) for _ in range(2)]
+        responses = [future.result(timeout=20) for future in pending]
+    assert [response.status_code for response in responses] == [200, 200]
+    assert responses[0].json() == responses[1].json()
+    assert _operation_count(retry_dsn, task_id) == 1
+    assert _wallet(retry_dsn) == ((100, 0) if archive else (98, 2))
+    with psycopg.connect(retry_dsn) as raw:
+        assert raw.execute(
+            "SELECT COUNT(*) FROM audit_logs WHERE entity_id=%s AND action IN "
+            "('generation_task.retry_queued', 'generation_task.archive_retry_queued')",
+            (task_id,),
+        ).fetchone() == (1,)
+
+
 def test_retry_waits_for_billing_release_and_preserves_original_quote(
     api: TestClient, retry_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -479,12 +538,27 @@ def test_retry_route_requeues_archive_recovery(api: TestClient, retry_dsn: str) 
     assert _wallet(retry_dsn) == (100, 0)
 
 
+def _listed_record(dsn: str, task_id: str) -> ControlGenerationRecord:
+    from app.auth import CurrentUser
+    from app.control_routes import list_generation_records
+    from app.db_portable import BusinessConnection
+
+    actor = CurrentUser(id="admin_u", username="admin_u", display_name="Admin", role="admin")
+    statements: list[str] = []
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.set_trace_callback(statements.append)
+        page = list_generation_records(conn, actor, record_type="VIDEO", limit=20, offset=0)
+    assert len(page.items) == 1 and page.items[0].record_id == task_id
+    # 建议须来自列表同一份任务快照，避免展示状态与重试判断错位。
+    assert len([sql for sql in statements if "archive_retry_count" in sql]) == 1
+    assert any("archive_retry_count" in sql and "record_owner" in sql for sql in statements)
+    return page.items[0]
+
+
 def test_archive_guidance_drives_existing_retry_without_new_charge(
     api: TestClient, retry_dsn: str
 ) -> None:
-    from app.control_routes import ControlGenerationRecord, _attach_retry_guidance
-    from app.db_portable import BusinessConnection
-
     _insert_task(
         retry_dsn,
         "t-guidance",
@@ -492,11 +566,7 @@ def test_archive_guidance_drives_existing_retry_without_new_charge(
         archive_status="ARCHIVE_FAILED",
         provider_result_url="https://synthetic.invalid/already-paid.mp4",
     )
-    record = ControlGenerationRecord.model_construct(
-        record_id="t-guidance", record_type="VIDEO", status="SUCCEEDED"
-    )
-    with psycopg.connect(retry_dsn) as conn:
-        _attach_retry_guidance(BusinessConnection.postgres(conn), [record])
+    record = _listed_record(retry_dsn, "t-guidance")
     assert record.retry_path == "ARCHIVE_ONLY"
     assert "不重新生成或扣费" in str(record.handling_advice)
     body = {"confirm": True, "reason": "恢复已付款归档"}
@@ -508,19 +578,13 @@ def test_archive_guidance_drives_existing_retry_without_new_charge(
 
 
 def test_paid_terminal_failure_has_no_retry_guidance(api: TestClient, retry_dsn: str) -> None:
-    from app.control_routes import ControlGenerationRecord, _attach_retry_guidance
-    from app.db_portable import BusinessConnection
-
     _insert_task(retry_dsn, "t-paid-terminal", status="FAILED", error_code="PROVIDER_FAILED")
     with psycopg.connect(retry_dsn) as conn:
         conn.execute(
             "UPDATE generation_tasks SET provider_task_id='synthetic-paid-task' WHERE id=%s",
             ("t-paid-terminal",),
         )
-        record = ControlGenerationRecord.model_construct(
-            record_id="t-paid-terminal", record_type="VIDEO", status="FAILED"
-        )
-        _attach_retry_guidance(BusinessConnection.postgres(conn), [record])
+    record = _listed_record(retry_dsn, "t-paid-terminal")
     assert record.retry_path is None
     assert "确认费用" in str(record.handling_advice)
     response = _post(

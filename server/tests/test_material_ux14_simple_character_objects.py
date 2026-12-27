@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from uuid import uuid4
 
 import psycopg
@@ -378,6 +379,23 @@ def test_prepared_path_writes_seven_objects_and_approved_reuses_generated(
     # 对象键恰好 OBJECT_BUDGET 个且唯一；approved 不再有自己的存储对象。
     assert len(publication.object_keys) == OBJECT_BUDGET
     assert len(set(publication.object_keys)) == OBJECT_BUDGET
+    _assert_single_object_budget(storage)
+
+    # 即使六个视图都在，也不能让被替换的整图绕过发布校验。
+    invalid = replace(publication, generation=replace(generation, contact_content=b"broken"))
+    with pytest.raises(HTTPException) as exc, pg.transaction(force_rollback=True):
+        create_simple_character(
+            bus,
+            actor=actor,
+            project_id=None,
+            storage=storage,
+            source_content=source,
+            source_content_type="image/png",
+            display_name=DISPLAY_NAME,
+            persona_name=PERSONA_NAME,
+            prepared_publication=invalid,
+        )
+    assert exc.value.detail["code"] == "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT"
     _assert_single_object_budget(storage)
 
     result = create_simple_character(
@@ -1247,3 +1265,56 @@ def test_delete_cannot_release_foreign_projects_for_non_admin(
         (project_id,),
     ).fetchone()
     assert selections is not None and selections[0] == 1
+
+
+@pytest.mark.parametrize("scene", [False, True])
+def test_lost_task_lease_rolls_back_publication_and_only_cleans_new_objects(
+    pg: psycopg.Connection,
+    bus: BusinessConnection,
+    scene: bool,
+) -> None:
+    user_id = _new_user("lost-lease")
+    _seed_user(pg, user_id)
+    actor, storage = _actor(user_id), _storage()
+    created = _create_character(
+        bus, actor=actor, storage=storage, source=_create_source_png(b"lease")
+    )
+    original = set(storage._objects)
+    published = []
+
+    def lose_lease(result: object) -> None:
+        published.append(result)
+        raise RuntimeError("character-sheet task lease was lost")
+
+    with pytest.raises(HTTPException) as error, pg.transaction():
+        if scene:
+            create_simple_scene_look(
+                bus,
+                actor=actor,
+                identity_id=created.identity_id,
+                storage=storage,
+                scene_name="书房",
+                scene_description="明亮书房",
+                costume_description="衬衫",
+                before_commit=lose_lease,
+            )
+        else:
+            regenerate_simple_character_contact_sheet(
+                bus,
+                actor=actor,
+                identity_id=created.identity_id,
+                storage=storage,
+                before_commit=lose_lease,
+            )
+    assert len(published) == 1
+    assert error.value.detail["code"] == (
+        "SCENE_LOOK_CREATION_FAILED" if scene else "SIMPLE_CHARACTER_REGENERATION_FAILED"
+    )
+    assert set(storage._objects) == original
+    assert [
+        r[0]
+        for r in pg.execute("SELECT id FROM character_versions WHERE created_by=%s", (user_id,))
+    ] == [created.character_version_id]
+    assert [
+        r[0] for r in pg.execute("SELECT action FROM audit_logs WHERE actor_user_id=%s", (user_id,))
+    ] == ["simple_character.create"]

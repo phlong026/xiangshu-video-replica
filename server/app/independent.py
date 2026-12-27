@@ -17,32 +17,28 @@ import json
 import math
 import re
 from typing import Any, Literal
-from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.db_pg import is_customer_production
 from app.db_portable import (
     BusinessConnection,
-    BusinessRow,
     IntegrityConstraintError,
     is_unique_conflict_on,
 )
 from app.generation import (
     H3_MODEL,
     BatchResult,
-    H3ProviderSettingsUnavailable,
-    _enforce_acceptance_generation_limit,
-    _reserve_generation_credit,
+    _find_idempotent_batch,
     content_hash,
-    ensure_user_queue_cursor,
+    enqueue_initial_generation,
     generation_error,
     get_generation_batch,
-    metaso_h3_provider_from_settings,
     read_runtime_limits,
     require_cos_first_frame_storage,
+    require_generation_capacity,
+    require_matching_idempotent_batch,
+    validate_initial_generation_price,
 )
-from app.operation_costs import snapshot_generation_rates
 from app.permissions import require_asset_access, require_not_auditor
 
 IndependentMode = Literal["t2v", "i2v", "l2v", "r2v"]
@@ -133,20 +129,6 @@ def _independent_request_hash(request: IndependentVideoRequest) -> str:
         mode="json", exclude={"idempotency_key", "quote_token", "max_credits"}
     )
     return content_hash(json.dumps(payload, ensure_ascii=True, sort_keys=True))
-
-
-def _find_independent_batch(
-    conn: BusinessConnection, *, actor_id: str, key: str
-) -> BusinessRow | None:
-    row: BusinessRow | None = conn.execute(
-        """
-        SELECT id, request_hash
-        FROM generation_batches
-        WHERE created_by_user_id = %s AND project_id IS NULL AND idempotency_key = %s
-        """,
-        (actor_id, key),
-    ).fetchone()
-    return row
 
 
 def _validated_frame_asset(
@@ -304,14 +286,11 @@ def create_independent_batch(
     _validate_independent_mode_assets(request)
 
     request_hash = _independent_request_hash(request)
-    existing = _find_independent_batch(conn, actor_id=actor.id, key=request.idempotency_key)
+    existing = _find_idempotent_batch(
+        conn, actor_id=actor.id, project_id=None, key=request.idempotency_key
+    )
     if existing is not None:
-        if str(existing["request_hash"]) != request_hash:
-            raise generation_error(
-                409,
-                "IDEMPOTENCY_CONFLICT",
-                "This idempotency key was already used for a different request.",
-            )
+        require_matching_idempotent_batch(existing, request_hash=request_hash)
         return get_generation_batch(conn, batch_id=str(existing["id"]), actor=actor)
 
     # 长档（16-30 秒）双重前置闸：2K 不支持超 15 秒（上游契约）；768P 长档必须
@@ -337,39 +316,13 @@ def create_independent_batch(
                 "16-30 秒时长档暂未开放，请选择 15 秒及以内的时长。",
             )
 
-    # 与复刻流同源的生产红线：客户生产禁止模拟任务；metaso 需配置就绪并
-    # 遵守付费试用限额。仅对“真正的新提交”生效——幂等回放已在上面返回，
-    # 否则网络超时后用同一个键重放会被限额误拒，而任务其实已经建好。
-    if request.provider == "fake_h3" and is_customer_production():
-        raise generation_error(
-            503,
-            "FAKE_H3_PROVIDER_FORBIDDEN",
-            "Customer production cannot create simulated H3 generation tasks.",
-        )
-    if request.provider == "metaso":
-        _enforce_acceptance_generation_limit(
-            conn,
-            user_id=actor.id,
-            requested_quantity=request.quantity,
-        )
-
-    runtime = read_runtime_limits(conn)
-    if request.quantity > runtime["max_generation_count_per_batch"]:
-        raise generation_error(
-            422,
-            "QUANTITY_EXCEEDS_LIMIT",
-            f"quantity must be less than or equal to {runtime['max_generation_count_per_batch']}",
-        )
-    if request.provider == "metaso":
-        try:
-            metaso_h3_provider_from_settings(conn)
-        except H3ProviderSettingsUnavailable as exc:
-            raise generation_error(
-                503,
-                "H3_SETTINGS_UNAVAILABLE",
-                "视频生成服务尚未配置完成，请联系管理员。",
-            ) from exc
-
+    require_generation_capacity(
+        conn,
+        user_id=actor.id,
+        provider=request.provider,
+        quantity=request.quantity,
+        independent=True,
+    )
     first_frame = (
         _validated_frame_asset(
             conn,
@@ -501,33 +454,15 @@ def create_independent_batch(
         raise generation_error(422, issues[0].code, message)
 
     try:
-        concurrent_existing = _find_independent_batch(
-            conn, actor_id=actor.id, key=request.idempotency_key
+        concurrent_existing = _find_idempotent_batch(
+            conn, actor_id=actor.id, project_id=None, key=request.idempotency_key
         )
         if concurrent_existing is not None:
             conn.rollback()
-            if str(concurrent_existing["request_hash"]) != request_hash:
-                raise generation_error(
-                    409,
-                    "IDEMPOTENCY_CONFLICT",
-                    "This idempotency key was already used for a different request.",
-                )
+            require_matching_idempotent_batch(concurrent_existing, request_hash=request_hash)
             return get_generation_batch(conn, batch_id=str(concurrent_existing["id"]), actor=actor)
 
-        from app.billing_catalog import generation_service_for
-        from app.quote_contracts import validate_quote
-
-        pricing_snapshot = validate_quote(
-            conn,
-            user_id=actor.id,
-            service=generation_service_for(request.resolution, request.output_duration_seconds),
-            units=request.output_duration_seconds,
-            quantity=request.quantity,
-            quote_token=request.quote_token,
-            max_credits=request.max_credits,
-        )
-
-        batch_id = str(uuid4())
+        pricing_snapshot = validate_initial_generation_price(conn, actor=actor, request=request)
         request_snapshot = {
             "schema_version": "independent.v1",
             "display_name": request.display_name,
@@ -557,75 +492,18 @@ def create_independent_batch(
             "reference_videos": reference_videos,
             "reference_audios": reference_audios,
         }
-        conn.execute(
-            """
-            INSERT INTO generation_batches (
-                id,
-                project_id,
-                created_by_user_id,
-                display_name,
-                idempotency_key,
-                request_hash,
-                request_snapshot_json,
-                creation_kind,
-                status
-            )
-            VALUES (%s, NULL, %s, %s, %s, %s, %s, 'independent', 'QUEUED')
-            """,
-            (
-                batch_id,
-                actor.id,
-                request.display_name.strip() if request.display_name else "视频生成",
-                request.idempotency_key,
-                request_hash,
-                json.dumps(request_snapshot, ensure_ascii=True, sort_keys=True),
-            ),
+        batch_id = enqueue_initial_generation(
+            conn,
+            actor=actor,
+            project_id=None,
+            request=request,
+            request_hash=request_hash,
+            request_snapshot=request_snapshot,
+            prompt_snapshot=task_prompt_snapshot,
+            mode=mode_upper,
+            display_name=request.display_name.strip() if request.display_name else "视频生成",
+            pricing_snapshot=pricing_snapshot,
         )
-        for _ in range(request.quantity):
-            task_id = str(uuid4())
-            conn.execute(
-                """
-                INSERT INTO generation_tasks (
-                    id,
-                    batch_id,
-                    generation_mode,
-                    provider,
-                    model,
-                    status,
-                    archive_status,
-                    quality_status,
-                    prompt_snapshot_json,
-                    next_poll_at,
-                    billed_seconds
-                )
-                VALUES (%s, %s, %s, %s, %s, 'PENDING', 'PENDING', 'PENDING', %s,
-                        CURRENT_TIMESTAMP, %s)
-                """,
-                (
-                    task_id,
-                    batch_id,
-                    mode_upper,
-                    request.provider,
-                    H3_MODEL,
-                    json.dumps(task_prompt_snapshot, ensure_ascii=True, sort_keys=True),
-                    request.output_duration_seconds,
-                ),
-            )
-            snapshot_generation_rates(
-                conn,
-                task_id=task_id,
-                resolution=request.resolution,
-                billed_seconds=request.output_duration_seconds,
-            )
-            _reserve_generation_credit(
-                conn,
-                user_id=actor.id,
-                task_id=task_id,
-                seconds=request.output_duration_seconds,
-                pricing_snapshot=pricing_snapshot,
-            )
-        ensure_user_queue_cursor(conn, user_id=actor.id)
-        conn.commit()
     except IntegrityConstraintError as exc:
         # 鉴别闸（r3 P1）：只有 075 独立批次幂等键部分唯一索引的冲突才按
         # 并发竞争处理；其他 235xx 是真实数据错误，必须原样冒出。
@@ -642,14 +520,11 @@ def create_independent_batch(
                 "IDEMPOTENCY_CONFLICT",
                 "Duplicate concurrent submission; retry to fetch the same batch.",
             ) from None
-        existing = _find_independent_batch(conn, actor_id=actor.id, key=request.idempotency_key)
+        existing = _find_idempotent_batch(
+            conn, actor_id=actor.id, project_id=None, key=request.idempotency_key
+        )
         if existing is not None:
-            if str(existing["request_hash"]) != request_hash:
-                raise generation_error(
-                    409,
-                    "IDEMPOTENCY_CONFLICT",
-                    "This idempotency key was already used for a different request.",
-                )
+            require_matching_idempotent_batch(existing, request_hash=request_hash)
             return get_generation_batch(conn, batch_id=str(existing["id"]), actor=actor)
         raise
     except Exception:

@@ -127,6 +127,7 @@ def _seed_uncertain(
     with_provider_id: bool,
     units: int = 2,
     service: str = "video_768p",
+    user_id: str = "u-owner",
 ) -> None:
     """插入一条 SUBMISSION_UNCERTAIN 任务并按真实路径预占费用。"""
     import psycopg
@@ -146,7 +147,7 @@ def _seed_uncertain(
         )
         accept_operation(
             conn,
-            user_id="u-owner",
+            user_id=user_id,
             service=service,
             source_id=task_id,
             units=units,
@@ -258,6 +259,58 @@ def test_abandon_reports_released_credits_for_long_tier(api: TestClient, abandon
             " AND entity_id = 't-long'"
         ).fetchone()
     assert audit is not None and '"released_credits": 3' in str(audit[0])
+
+
+def test_abandon_and_batch_credits_exclude_other_actors_with_same_source(
+    api: TestClient, abandon_dsn: str
+) -> None:
+    import psycopg
+
+    from app.db_portable import BusinessConnection
+    from app.generation import batch_tasks_and_credits
+    from app.usage_billing import accept_operation, finish_operation
+
+    with psycopg.connect(abandon_dsn) as raw:
+        raw.execute(
+            "INSERT INTO users (id,username,display_name,role) VALUES ('other','other','O','user')"
+        )
+        raw.execute(
+            "INSERT INTO wallets (user_id,available_credits,reserved_credits) "
+            "VALUES ('other',100,0)"
+        )
+    _seed_uncertain(abandon_dsn, "t-shared", with_provider_id=False, units=9, user_id="other")
+    with psycopg.connect(abandon_dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        foreign = raw.execute("SELECT id FROM billing_operations WHERE user_id='other'").fetchone()
+        assert foreign is not None
+        finish_operation(conn, operation_id=foreign[0], units=7, succeeded=True)
+        accept_operation(
+            conn, user_id="u-owner", service="video_768p_long", source_id="t-shared", units=3
+        )
+        from app.usage_billing import begin_source_attempt, complete_attempt
+
+        attempt = begin_source_attempt(
+            conn, "t-shared", user_id="u-owner", source_kind="video", service="quality_inspection"
+        )
+        assert attempt is not None
+        complete_attempt(conn, attempt_id=attempt, usage=1)
+        assert tuple(
+            raw.execute(
+                "SELECT o.user_id,o.service FROM billing_attempts a JOIN billing_operations o "
+                "ON o.id=a.operation_id WHERE a.id=%s",
+                (attempt,),
+            ).fetchone()
+        ) == ("u-owner", "video_768p_long")
+    response = _abandon(api, "t-shared")
+    assert response.status_code == 200, response.text
+    assert _wallet(abandon_dsn) == (100, 0)
+    with psycopg.connect(abandon_dsn) as raw:
+        assert raw.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='other'"
+        ).fetchone() == (93, 0)
+        totals = batch_tasks_and_credits(BusinessConnection.postgres(raw), ["b-1"])[1]["b-1"]
+    assert (totals.charged_credits, totals.refunded_credits) == (0, 3)
+    assert response.json()["released_credits"] == 3
 
 
 def test_abandon_replays_original_response_for_same_idempotency_key(

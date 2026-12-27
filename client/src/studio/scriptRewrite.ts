@@ -1,22 +1,170 @@
+import {
+  getLatestScriptRewriteTask,
+  getScriptRewriteTask,
+  rewriteProjectScript,
+  type ScriptRewriteTask,
+} from "../api";
 import type { StudioDraft } from "./types";
+
+type CopyPending = NonNullable<StudioDraft["pendingRewrite"]>;
+type RewriteAttempt = { requestKey: string; startedAt: number };
+type ReplicaPending = RewriteAttempt & {
+  resultText: string;
+  taskId?: string;
+};
+type PendingRecords = { copy: CopyPending; "replica-rewrite": ReplicaPending };
+type RewritePage = keyof PendingRecords;
+
+function pendingKey(page: RewritePage, accountId: string) {
+  return `studio:pending-${page}:${accountId}`;
+}
+
+export function readPendingRewrite<P extends RewritePage>(
+  page: P,
+  accountId: string,
+): PendingRecords[P] | undefined {
+  try {
+    const value = JSON.parse(
+      sessionStorage.getItem(pendingKey(page, accountId)) ?? "null",
+    );
+    if (typeof value?.resultText !== "string") return;
+    // 旧工坊记录允许缺少请求键和时间，复刻页用这两项判断是否可重试。
+    if (page === "copy")
+      return typeof value.scopeKey === "string" ? value : undefined;
+    return typeof value.requestKey === "string" &&
+      typeof value.startedAt === "number"
+      ? value
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function storePendingRewrite<P extends RewritePage>(
+  page: P,
+  accountId: string,
+  pending?: PendingRecords[P],
+) {
+  try {
+    const key = pendingKey(page, accountId);
+    if (pending) sessionStorage.setItem(key, JSON.stringify(pending));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // 会话存储不可用时仍可提交，工坊还会保存云端草稿。
+  }
+}
+
+export function lookupRewriteTask(
+  taskId: string | undefined,
+  projectId: string,
+  identityId: string | null,
+  sourceAssetId?: string | null,
+) {
+  return taskId
+    ? getScriptRewriteTask(taskId)
+    : getLatestScriptRewriteTask(projectId, identityId, sourceAssetId);
+}
+
+export function isRewriteRunning(task: ScriptRewriteTask) {
+  return task.status === "PENDING" || task.status === "RUNNING";
+}
+
+// 离页后仍可能收到回执。同一个幂等键可以重试，只有对应的提交才能改恢复记录。
+function ownsReplicaRewrite(accountId: string, attempt?: RewriteAttempt) {
+  const active = readPendingRewrite("replica-rewrite", accountId);
+  return (
+    active?.requestKey === attempt?.requestKey &&
+    active?.startedAt === attempt?.startedAt
+  );
+}
+
+export async function submitRewriteTask(
+  scope: ScriptRewriteScope,
+  attempt: RewriteAttempt,
+  copy?: {
+    scopeKey: string;
+    isCurrent: () => boolean;
+    patchDraft: (patch: Partial<StudioDraft>) => void;
+  },
+) {
+  const save = (record: ReplicaPending) => {
+    if (!copy)
+      return storePendingRewrite("replica-rewrite", scope.accountId, record);
+    const pendingRewrite = { ...record, scopeKey: copy.scopeKey };
+    storePendingRewrite("copy", scope.accountId, pendingRewrite);
+    copy.patchDraft(
+      "taskId" in record
+        ? { pendingRewrite }
+        : { pendingRewrite, rewriteCandidate: undefined },
+    );
+  };
+  const submitted = {
+    resultText: scope.resultText ?? scope.text,
+    ...attempt,
+  };
+  save(submitted);
+  const args = [
+    scope.projectId,
+    scope.text,
+    scope.identityId || undefined,
+    scope.sourceAssetId || undefined,
+    attempt.requestKey,
+  ] as const;
+  const task = copy
+    ? await rewriteProjectScript(...args, scope.instructions)
+    : await rewriteProjectScript(...args);
+  // 工坊只接管当前操作，复刻页离开后仍需留下任务 ID 供重进恢复。
+  if (copy ? copy.isCurrent() : ownsReplicaRewrite(scope.accountId, attempt))
+    save({ ...submitted, taskId: task.id });
+  return task;
+}
+
+export function clearPendingRewrite(
+  page: RewritePage,
+  scope: ScriptRewriteScope,
+  attempt?: RewriteAttempt,
+) {
+  // 会话存储不可写时仍需释放内存键。该操作独立校验作用域和请求键。
+  if (attempt) clearScriptRewriteIdempotencyKey(scope, attempt.requestKey);
+  if (
+    page === "replica-rewrite" &&
+    !ownsReplicaRewrite(scope.accountId, attempt)
+  )
+    return;
+  storePendingRewrite(page, scope.accountId);
+}
+
+export function rewrittenDraft(
+  script: StudioDraft["script"],
+  task: ScriptRewriteTask,
+  text: string,
+): Partial<StudioDraft> {
+  return {
+    script: {
+      ...script,
+      text,
+      confirmed: false,
+      resultKind: "rewritten",
+      rewriteTaskId: task.id,
+    },
+    scriptEdited: true,
+  };
+}
 
 export function resolvePendingRewrite(
   scopeKey: string,
   cloud: StudioDraft["pendingRewrite"],
   local: StudioDraft["pendingRewrite"],
 ): StudioDraft["pendingRewrite"] {
-  const matching = [cloud, local].filter(
-    (value): value is NonNullable<typeof value> => value?.scopeKey === scopeKey,
-  );
-  return matching.sort((a, b) => {
-    // A distinct newer request must not be replaced by an older accepted task.
-    // For the same request, acceptance is monotonic even if the cloud save lags.
-    if (!a.requestKey || a.requestKey !== b.requestKey) {
-      const order = (b.startedAt ?? 0) - (a.startedAt ?? 0);
-      if (order) return order;
-    }
-    return Number(Boolean(b.taskId)) - Number(Boolean(a.taskId));
-  })[0];
+  if (cloud?.scopeKey !== scopeKey)
+    return local?.scopeKey === scopeKey ? local : undefined;
+  if (local?.scopeKey !== scopeKey) return cloud;
+  // 不同请求优先最新一次，同一请求的受理状态优先于滞后的云端保存。
+  if (!cloud.requestKey || cloud.requestKey !== local.requestKey) {
+    const order = (local.startedAt ?? 0) - (cloud.startedAt ?? 0);
+    if (order) return order > 0 ? local : cloud;
+  }
+  return local.taskId && !cloud.taskId ? local : cloud;
 }
 
 export type ScriptRewriteScope = {

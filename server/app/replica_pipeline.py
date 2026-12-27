@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
 
+from app.db_pg import wake_generation_after_commit
 from app.db_portable import (
     BusinessConnection,
     BusinessRow,
@@ -187,6 +188,34 @@ class ReplicaPipelineError(Exception):
         self.retryable = retryable
 
 
+def lock_pipeline_project(conn: BusinessConnection, pipeline_id: str, owner_user_id: str) -> str:
+    """用户操作先锁关联项目。只锁 p，编排行由下一条持锁复核或条件更新锁定。"""
+    project = conn.execute(
+        """
+        SELECT p.id FROM projects p JOIN replica_pipeline_tasks t ON t.project_id = p.id
+        WHERE t.id = %s AND t.owner_user_id = %s FOR UPDATE OF p
+        """,
+        (pipeline_id, owner_user_id),
+    ).fetchone()
+    if project is None:
+        raise ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    return str(project["id"])
+
+
+def lock_owned_pipeline(
+    conn: BusinessConnection, pipeline_id: str, owner_user_id: str
+) -> BusinessRow:
+    project_id = lock_pipeline_project(conn, pipeline_id, owner_user_id)
+    row: BusinessRow | None = conn.execute(
+        "SELECT * FROM replica_pipeline_tasks WHERE id = %s AND project_id = %s "
+        "AND owner_user_id = %s FOR UPDATE",
+        (pipeline_id, project_id, owner_user_id),
+    ).fetchone()
+    if row is None:
+        raise ReplicaPipelineError(404, "REPLICA_PIPELINE_NOT_FOUND", "编排任务不存在。")
+    return row
+
+
 @dataclass(frozen=True)
 class ReplicaPipelineLease:
     """编排任务租约：attempt 校验拒绝失租 worker 的迟到提交（r1#8）."""
@@ -347,6 +376,7 @@ def enqueue_replica_pipeline(
             ) from exc
         return replay
     conn.execute("RELEASE SAVEPOINT replica_enqueue")
+    wake_generation_after_commit(conn)
     return {"id": new_id, "projectId": project_id, "status": STATUS_ENQUEUED, "replay": False}
 
 
@@ -577,6 +607,32 @@ def defer_generation_review(
         ),
     ).rowcount
     _assert_lease_write_applied(moved)
+
+
+def wake_for_completed_task(conn: BusinessConnection, *, project_id: str, task_id: str) -> int:
+    """只提前当前子任务所属的轮询，推进和授权仍由持有租约的驱动器复核。"""
+    moved = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks SET next_poll_at = clock_timestamp()
+        WHERE project_id = %s
+          AND status IN ('IMPORTING', 'ANALYZING', 'FIRST_FRAMING', 'GENERATING')
+          AND suspended_at IS NULL AND locked_by IS NULL
+          AND next_poll_at > clock_timestamp()
+          AND stage_detail ->> 'storyboardReview' IS NULL
+          AND stage_detail #>> '{firstFrame,review}' IS NULL
+          AND CASE status
+              WHEN 'IMPORTING' THEN import_task_id
+              WHEN 'ANALYZING' THEN analysis_task_id
+              WHEN 'FIRST_FRAMING' THEN COALESCE(
+                  first_frame_task_id,
+                  stage_detail #>> '{firstFrame,sourceFrameFallbackTaskId}',
+                  stage_detail #>> '{firstFrame,sourceFrameTaskId}')
+              WHEN 'GENERATING' THEN batch_id
+          END = %s
+        """,
+        (project_id, task_id),
+    ).rowcount
+    return int(moved)
 
 
 def wake_first_frame_review(conn: BusinessConnection, *, project_id: str) -> int:

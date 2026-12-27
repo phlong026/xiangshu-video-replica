@@ -14,6 +14,7 @@ import type {
   ViralDetailViewResponse,
   ViralVideoItem,
 } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import type {
   StudioContextValue,
   StudioData,
@@ -548,7 +549,15 @@ function studio(
     navigate: vi.fn(),
     patchDraft: vi.fn(),
     patchState: vi.fn(),
-    updateData: vi.fn(),
+    // 详情和列表从同一份视频数据读取，模拟工作台对子页面更新的提交。
+    updateData: vi.fn((update) => {
+      const current = useStudio();
+      if (
+        current.state.page === "viral-detail" ||
+        current.state.selectedVideoId
+      )
+        current.data = update(current.data);
+    }),
     notify: vi.fn(),
     openPicker: vi.fn(),
     openLive: vi.fn(),
@@ -3285,6 +3294,121 @@ describe("V1.4 内容与运营页面", () => {
     );
   });
 
+  it("阶段三榜单切换范围后追加一页，每次只请求当前范围的两页", async () => {
+    const base = studio({ review: false });
+    const first = {
+      items: Array.from({ length: 12 }, (_, index) => viralItem(index + 1)),
+      hasMore: true,
+      nextCursor: "cursor-2",
+      total: 13,
+    };
+    const page = (cursor?: string) =>
+      cursor === first.nextCursor
+        ? {
+            items: [viralItem(13)],
+            hasMore: false,
+            nextCursor: null,
+            total: 13,
+          }
+        : first;
+    listViralVideos.mockImplementation(async (_, __, options) =>
+      page(options.cursor),
+    );
+    listViralFavorites.mockImplementation(async (options) =>
+      page(options.cursor),
+    );
+    let renders = 0;
+    const view = render(
+      <Profiler
+        id="viral"
+        onRender={() => {
+          renders++;
+        }}
+      >
+        <StatefulViralPage
+          value={{ ...base, data: { ...base.data, videos: [] } }}
+        />
+      </Profiler>,
+    );
+    await act(async () => {});
+    const all = screen.getByRole("tab", { name: "全部爆款" });
+    const saved = screen.getByRole("tab", { name: "我的收藏" });
+    const counts = () => ({
+      renders,
+      videos: listViralVideos.mock.calls.length,
+      favorites: listViralFavorites.mock.calls.length,
+    });
+    await measureStudio(
+      "viral-list",
+      async () => {
+        const favorites = all.getAttribute("aria-selected") === "true";
+        const before = counts();
+        await act(async () => (favorites ? saved : all).click());
+        const more = view.container.querySelector<HTMLButtonElement>(
+          ".viral-reveal-sentinel",
+        );
+        expect(more).toHaveTextContent("加载更多视频");
+        await act(async () => more?.click());
+        expect(view.container.querySelectorAll(".viral-card")).toHaveLength(13);
+        expect(screen.getByText("乡墅参考 13")).toBeInTheDocument();
+        expect(more).not.toBeInTheDocument();
+        expect(counts().favorites - before.favorites).toBe(favorites ? 2 : 0);
+        expect(counts().videos - before.videos).toBe(favorites ? 0 : 2);
+      },
+      counts,
+    );
+  });
+
+  it("搜索切到收藏再回搜索时丢弃旧深页，只追加新游标对应的结果", async () => {
+    const base = studio({ review: false });
+    const first = {
+      items: [viralItem(1)],
+      hasMore: true,
+      nextCursor: "old",
+      total: 2,
+    };
+    let resolveLate!: (value: typeof first) => void;
+    const late = new Promise<typeof first>((resolve) => {
+      resolveLate = resolve;
+    });
+    listViralVideos
+      .mockResolvedValueOnce({ items: [viralItem(9)], total: 1 })
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(late)
+      .mockResolvedValueOnce({ ...first, nextCursor: "new" })
+      .mockResolvedValueOnce({
+        items: [viralItem(3)],
+        hasMore: false,
+        nextCursor: null,
+        total: 2,
+      });
+    render(<StatefulViralPage value={base} />);
+    await screen.findByText("乡墅参考 9");
+    fireEvent.change(screen.getByRole("searchbox"), {
+      target: { value: " 庭院 " },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "搜索已上架视频" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "加载更多视频" }),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "我的收藏" }));
+    await screen.findByText("暂无收藏视频");
+    fireEvent.click(screen.getByRole("tab", { name: "全部爆款" }));
+    const more = await screen.findByRole("button", { name: "加载更多视频" });
+    await act(async () => resolveLate({ ...first, items: [viralItem(2)] }));
+    expect(screen.queryByText("乡墅参考 2")).toBeNull();
+    fireEvent.click(more);
+    expect(await screen.findByText("乡墅参考 3")).toBeInTheDocument();
+    expect(screen.getByText("乡墅参考 1")).toBeInTheDocument();
+    expect(listViralVideos).toHaveBeenCalledTimes(5);
+    expect(listViralVideos).toHaveBeenLastCalledWith("douyin", "hot", {
+      keyword: "庭院",
+      limit: 12,
+      cursor: "new",
+    });
+    expect(listViralFavorites).toHaveBeenCalledOnce();
+  });
+
   it("连续加载至少三十条并去除跨页重复项", async () => {
     const base = studio({ review: false });
     listViralVideos
@@ -3763,8 +3887,8 @@ describe("V1.4 内容与运营页面", () => {
   it("收藏使用持久化接口并在保存失败时回滚乐观状态", async () => {
     saveViralFavorite.mockRejectedValueOnce(new Error("收藏失败"));
     const value = studio({ review: false });
-    useStudio.mockReturnValue(value);
-    render(<ViralPage />);
+    listViralVideos.mockReturnValueOnce(new Promise(() => undefined));
+    render(<StatefulViralPage value={value} />);
 
     const button = screen.getByRole("button", {
       name: "收藏 农村建房预算，别只盯着主体",
@@ -3778,6 +3902,35 @@ describe("V1.4 内容与运营页面", () => {
     expect(value.notify).toHaveBeenCalledWith("收藏失败，已恢复原状态");
   });
 
+  it("我的收藏移除卡片后请求失败仍由列表恢复，其他视频的选择不被回滚", async () => {
+    const value = studio({ review: false });
+    listViralFavorites.mockResolvedValueOnce({
+      items: [viralItem(1), viralItem(2)],
+      hasMore: false,
+      total: 2,
+    });
+    let reject!: (reason: Error) => void;
+    removeViralFavorite.mockReturnValueOnce(
+      new Promise((_, onError) => {
+        reject = onError;
+      }),
+    );
+    render(<StatefulViralPage value={value} />);
+    fireEvent.click(screen.getByRole("tab", { name: "我的收藏" }));
+    const first = await screen.findByLabelText("收藏 乡墅参考 1");
+    fireEvent.click(first);
+    expect(first).not.toBeInTheDocument();
+    await act(async () => screen.getByLabelText("收藏 乡墅参考 2").click());
+    await act(async () => reject(new Error("移除失败")));
+    expect(screen.getByLabelText("收藏 乡墅参考 1")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.queryByLabelText("收藏 乡墅参考 2")).toBeNull();
+    expect(value.notify).toHaveBeenCalledWith("收藏失败，已恢复原状态");
+    expect(removeViralFavorite).toHaveBeenCalledTimes(2);
+  });
+
   it("取消收藏失败时恢复收藏状态且请求未完成期间不重复提交", async () => {
     let rejectRemoval!: (reason: Error) => void;
     removeViralFavorite.mockReturnValueOnce(
@@ -3789,20 +3942,24 @@ describe("V1.4 内容与运营页面", () => {
       platform: "douyin",
       sort: "hot",
       categories: [],
-      items: [viralItem(1, { isFavorite: true })],
+      items: [
+        viralItem(1, {
+          isFavorite: true,
+          title: studio().data.videos[0].title,
+        }),
+      ],
       fetchedAt: null,
       hasMore: false,
       nextCursor: null,
       total: 1,
     });
     const value = studio({ review: false });
-    useStudio.mockReturnValue(value);
-    render(<ViralPage />);
+    render(<StatefulViralPage value={value} />);
 
-    const button = screen.getByRole("button", {
+    const button = await screen.findByRole("button", {
       name: "收藏 农村建房预算，别只盯着主体",
+      pressed: true,
     });
-    await waitFor(() => expect(button).toHaveAttribute("aria-pressed", "true"));
     fireEvent.click(button);
     fireEvent.click(button);
     expect(removeViralFavorite).toHaveBeenCalledTimes(1);
@@ -4282,6 +4439,130 @@ describe("V1.4 内容与运营页面", () => {
     expect(value.openLive).not.toHaveBeenCalled();
   });
 
+  it("刷新带路由视频标识的详情时只读取一次", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/?viralPlatform=douyin&viralVideoId=native-dy-1#studio/viral-detail?video=douyin-native-dy-1",
+    );
+    const base = studio();
+    const value = studio({
+      review: false,
+      data: { ...base.data, videos: [] },
+      state: {
+        ...base.state,
+        page: "viral-detail",
+        selectedVideoId: "douyin-native-dy-1",
+      },
+    });
+    function SharedDetail() {
+      const [data, setData] = useState(value.data);
+      useStudio.mockReturnValue({ ...value, data, updateData: setData });
+      return <ViralDetailPage />;
+    }
+    openViralVideoDetail.mockResolvedValue(viralDetailView(viralItem(1)));
+    render(<SharedDetail />);
+    await screen.findByLabelText("收藏 乡墅参考 1");
+    expect(openViralVideoDetail).toHaveBeenCalledExactlyOnceWith(
+      "douyin",
+      "native-dy-1",
+    );
+  });
+
+  it("缓存详情收藏成功后，悬挂的详情回执不能覆盖新收藏", async () => {
+    const base = studio();
+    const value = studio({
+      review: false,
+      state: { ...base.state, page: "viral-detail", selectedVideoId: "dy-1" },
+    });
+    let finish!: (result: ReturnType<typeof viralDetailView>) => void;
+    openViralVideoDetail.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    function SharedDetail() {
+      const [data, setData] = useState(value.data);
+      useStudio.mockReturnValue({ ...value, data, updateData: setData });
+      return <ViralDetailPage />;
+    }
+    render(<SharedDetail />);
+    const button = screen.getByLabelText("收藏 农村建房预算，别只盯着主体");
+    await act(async () => button.click());
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    await act(async () =>
+      finish(viralDetailView(viralItem(1, { isFavorite: false }))),
+    );
+    expect(screen.getByLabelText("收藏 乡墅参考 1")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(saveViralFavorite).toHaveBeenCalledTimes(1);
+  });
+
+  it("列表刷新期间收藏成功以后，迟到的旧列表不能覆盖新收藏", async () => {
+    const firstPage = {
+      platform: "douyin" as const,
+      sort: "hot" as const,
+      categories: [],
+      items: [viralItem(1, { isFavorite: false })],
+      fetchedAt: null,
+      hasMore: false,
+      nextCursor: null,
+      total: 1,
+    };
+    let finish!: (result: typeof firstPage) => void;
+    listViralVideos.mockResolvedValueOnce(firstPage).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(<StatefulViralPage value={studio({ review: false })} />);
+    const button = await screen.findByLabelText("收藏 乡墅参考 1");
+    fireEvent(window, new Event("focus"));
+    expect(listViralVideos).toHaveBeenCalledTimes(2);
+    await act(async () => button.click());
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    await act(async () => finish(firstPage));
+    expect(screen.getByLabelText("收藏 乡墅参考 1")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(saveViralFavorite).toHaveBeenCalledTimes(1);
+  });
+
+  it("详情收藏写回共享视频，历史别名和新标识合并为同一条", async () => {
+    const base = studio();
+    const value = studio({
+      review: false,
+      state: { ...base.state, page: "viral-detail", selectedVideoId: "dy-1" },
+    });
+    function SharedDetail() {
+      const [data, setData] = useState(value.data);
+      useStudio.mockReturnValue({ ...value, data, updateData: setData });
+      return <ViralDetailPage />;
+    }
+    openViralVideoDetail.mockResolvedValueOnce(viralDetailView(viralItem(1)));
+    render(<SharedDetail />);
+    const button = await screen.findByLabelText("收藏 乡墅参考 1");
+    await act(async () => button.click());
+    expect(button).toHaveAttribute("aria-pressed", "true");
+    expect(saveViralFavorite).toHaveBeenCalledExactlyOnceWith(
+      "douyin",
+      "native-dy-1",
+    );
+    expect(
+      (useStudio() as StudioContextValue).data.videos.filter(
+        (item) => item.nativeId === "native-dy-1",
+      ),
+    ).toEqual([
+      expect.objectContaining({ title: "乡墅参考 1", isFavorite: true }),
+    ]);
+    expect(value.patchState).not.toHaveBeenCalledWith(
+      expect.objectContaining({ favorites: expect.anything() }),
+    );
+  });
+
   it("详情页切换账号后重新读取当前账号的收藏状态", async () => {
     window.history.replaceState(
       null,
@@ -4531,6 +4812,71 @@ describe("V1.4 内容与运营页面", () => {
     fireEvent.click(link);
     await waitFor(() => expect(tauriNative.invoke).toHaveBeenCalledTimes(2));
   });
+
+  it.each([40, 4000])(
+    "发布标题编辑不改变成片和草稿，任务换页时重查可交付性（%i 张图）",
+    async (size) => {
+      const value = studio();
+      let reads = 0;
+      value.state.selectedAssetId = "v49";
+      value.state.publishDrafts = Array.from({ length: 50 }, (_, i) => ({
+        id: `d${i}`,
+        get assetId() {
+          reads++;
+          return `v${i}`;
+        },
+        title: `标题${i}`,
+        platform: "抖音",
+        account: "",
+        description: "发布内容",
+        tags: [],
+      }));
+      const image = {
+        ...value.data.assets[0],
+        personId: undefined,
+        kind: "image" as const,
+        group: "参考图",
+      };
+      value.data.assets = [
+        ...Array.from({ length: size }, (_, i) => ({ ...image, id: `i${i}` })),
+        ...Array.from({ length: 50 }, (_, i) => ({
+          ...image,
+          id: `v${i}`,
+          name: `视频${i}`,
+          kind: "video" as const,
+          poster: "/poster.jpg",
+        })),
+      ];
+      value.data.tasks = Array.from({ length: size }, (_, i) => ({
+        id: `t${i}`,
+        title: "作品",
+        type: "数字人口播",
+        status: "completed",
+        submitted: "今天",
+        resultId: i === 0 ? "v49" : "v0",
+      }));
+      useStudio.mockReturnValue(value);
+      const view = render(<PublishPage />);
+      const title = screen.getByLabelText("发布标题");
+      expect(title).toHaveValue("标题49");
+      await measureStudio(
+        `publish-title-${size}`,
+        (i) => {
+          fireEvent.change(title, { target: { value: `编辑${i}` } });
+        },
+        () => ({ reads }),
+      );
+      expect((title as HTMLInputElement).value).toMatch(/^编辑/);
+      expect(screen.getByAltText("视频49 视频预览")).toBeInTheDocument();
+      useStudio.mockReturnValue({
+        ...value,
+        data: { ...value.data, tasks: value.data.tasks.slice(1) },
+      });
+      view.rerender(<PublishPage />);
+      expect(screen.queryByAltText("视频49 视频预览")).not.toBeInTheDocument();
+      expect(value.patchState).not.toHaveBeenCalled();
+    },
+  );
 
   it("审核示例发布草稿独立保存，不覆盖口播脚本", () => {
     const base = studio();
@@ -5718,6 +6064,32 @@ describe("全自动复刻入口（M8 v1）", () => {
     });
     afterEach(() => {
       vi.useRealTimers();
+    });
+
+    it("历史回放：异号终态不能停止当前轮询，恢复后只采用本任务的进度", async () => {
+      fetchReplicaPipeline
+        .mockResolvedValueOnce({ id: "other", status: "DELIVERED" })
+        .mockResolvedValueOnce({
+          id: "pipe",
+          status: "GENERATING",
+          progress: { step: 4, total: 5, label: "正在生成成片" },
+        })
+        .mockResolvedValueOnce(delivered);
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+      expect(screen.queryByText("全自动复刻：已交付")).toBeNull();
+      await advance(5000);
+      expect(screen.getByText("全自动复刻：正在生成成片")).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+      await advance(10000);
+      expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      expect(fetchReplicaPipeline.mock.calls).toEqual([
+        ["pipe"],
+        ["pipe"],
+        ["pipe"],
+      ]);
+      expect(confirmReplicaPipeline).not.toHaveBeenCalled();
     });
 
     it("慢请求完成后再计时，离页终止下一轮", async () => {
@@ -6946,6 +7318,34 @@ describe("发布封面标题与确认", () => {
     expect(opened[0]).toEqual(["发布 A", "云端描述"]);
     expect(getStudioDraft).toHaveBeenCalledTimes(1);
     expect(resolveMaterials).toHaveBeenCalledTimes(1);
+  });
+
+  it("发布草稿仅签可预览素材，签名失败仍保留可下载成片及草稿", async () => {
+    resolveMaterials.mockResolvedValueOnce({
+      items: [
+        material("video-A", {
+          media_type: "video",
+          allowed_actions: ["download"],
+        }),
+        material("video-B", {
+          media_type: "video",
+          allowed_actions: ["preview", "download"],
+        }),
+        material("task", { asset_id: null, generation_task_id: "task" }),
+      ],
+    });
+    getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+    render(<StatefulPublishPage value={workspace()} />);
+    await screen.findByText(
+      "部分草稿素材预览暂时不可用，可重新加载；草稿内容已保留。",
+    );
+    expect(getAssetDownloadUrl).toHaveBeenCalledExactlyOnceWith("video-B");
+    expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A");
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeEnabled();
+    const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+    expect(
+      ctx.data.assets.find((asset) => asset.id === "video-B")?.url,
+    ).toBeUndefined();
   });
 
   it.each(["成片信息", "草稿副本", "发布账号"])(

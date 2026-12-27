@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import logging
-import uuid
 from typing import Any
 
 import psycopg
@@ -28,10 +27,9 @@ from fastapi import APIRouter, Request, Response
 from fastapi import HTTPException as _HTTPError
 
 from app.admin_auth_routes import AdminReader, CustomerWriter, SettingsWriter
-from app.admin_customer_routes import _write_with_idempotency
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 from app.db_portable import BusinessConnection
 from app.usage_billing import (
     accept_platform_operation,
@@ -55,15 +53,15 @@ def _flag(conn: psycopg.Connection) -> bool:
     return bool(row and int(row[0]) == 1)
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.get("/publish-stats/enabled")
 def get_publish_stats_enabled(actor: AdminReader) -> dict[str, bool]:
     """菜单显隐只需要开关状态：单独一个轻接口，避免为此拉一整页列表。"""
     del actor
-    try:
-        with pg_transaction() as conn:
-            return {"enabled": _flag(conn)}
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        return {"enabled": _flag(conn)}
 
 
 @router.get("/publish-stats")
@@ -82,32 +80,29 @@ def list_publish_stats(
         clauses.append("u.username ILIKE %s")
         params.append(f"%{username.strip()}%")
     where = " AND ".join(clauses)
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT pr.id, u.username, COALESCE(u.display_name, ''),
-                       pr.platform, pr.title, pr.platform_item_id,
-                       pr.platform_short_url, pr.stats, pr.stats_synced_at,
-                       pr.published_at, pr.created_at
-                FROM publish_records pr
-                JOIN users u ON u.id = pr.user_id
-                WHERE {where}
-                ORDER BY pr.published_at DESC NULLS LAST, pr.created_at DESC
-                LIMIT %s OFFSET %s
-                """,  # noqa: S608
-                (*params, bounded_limit, bounded_offset),
-            ).fetchall()
-            total = conn.execute(
-                f"""
-                SELECT count(*) FROM publish_records pr
-                JOIN users u ON u.id = pr.user_id WHERE {where}
-                """,  # noqa: S608
-                params,
-            ).fetchone()
-            enabled = _flag(conn)
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT pr.id, u.username, COALESCE(u.display_name, ''),
+                   pr.platform, pr.title, pr.platform_item_id,
+                   pr.platform_short_url, pr.stats, pr.stats_synced_at,
+                   pr.published_at, pr.created_at
+            FROM publish_records pr
+            JOIN users u ON u.id = pr.user_id
+            WHERE {where}
+            ORDER BY pr.published_at DESC NULLS LAST, pr.created_at DESC
+            LIMIT %s OFFSET %s
+            """,  # noqa: S608
+            (*params, bounded_limit, bounded_offset),
+        ).fetchall()
+        total = conn.execute(
+            f"""
+            SELECT count(*) FROM publish_records pr
+            JOIN users u ON u.id = pr.user_id WHERE {where}
+            """,  # noqa: S608
+            params,
+        ).fetchone()
+        enabled = _flag(conn)
     return {
         "enabled": enabled,
         "items": [
@@ -154,36 +149,22 @@ def toggle_publish_stats(
             "publish_stats_sync_enabled = EXCLUDED.publish_stats_sync_enabled",
             (1 if body.enabled else 0,),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'publish.stats.toggle',"
-            "'runtime_settings','publish_stats',%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "enabled": body.enabled,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="publish.stats.toggle",
+            entity_type="runtime_settings",
+            entity_id="publish_stats",
+            metadata={
+                "enabled": body.enabled,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"enabled": body.enabled, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 def canonical_publish_stats(matched: Any) -> dict[str, Any]:
@@ -298,30 +279,15 @@ def sync_publish_stats(
             "sync_requested=0, updated_at=now() WHERE id=%s AND status='published'",
             (json.dumps(stats, ensure_ascii=False), record_id),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'publish.stats.sync',"
-            "'publish_record',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                record_id,
-                json.dumps(
-                    {"stats": stats, "operation_id": operation_id, "request_id": request_id},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="publish.stats.sync",
+            entity_type="publish_record",
+            entity_id=record_id,
+            metadata={"stats": stats, "operation_id": operation_id, "request_id": request_id},
+            compact=True,
         )
         return {"id": record_id, "stats": stats, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)

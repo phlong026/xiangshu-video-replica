@@ -5,7 +5,7 @@
       "001_core"
     ],
     "heads": [
-      "20261227T1200_admin_read"
+      "20261227T1300_merge_admin_billing"
     ],
     "parents": {
       "001_core": null,
@@ -230,6 +230,7 @@
       "20261225T1500_task_wallet_activity": "20261225T1400_batch_settlement",
       "20261225T1600_task_trace_insert": "20261225T1500_task_wallet_activity",
       "20261226T0900_admin_insert_cost": "20261225T1600_task_trace_insert",
+      "20261226T1000_billing_task_facts": "20261224T1000_replica_pipeline_diagnostic_refs",
       "20261226T1000_settlement_keys": "20261226T0900_admin_insert_cost",
       "20261226T1100_wallet_key_index": "20261226T1000_settlement_keys",
       "20261226T1200_failure_index": "20261226T1100_wallet_key_index",
@@ -238,9 +239,13 @@
       "20261226T1500_task_time": "20261226T1400_failure_events",
       "20261226T1600_admin_io": "20261226T1500_task_time",
       "20261227T0900_video_lookup": "20261226T1600_admin_io",
-      "20261227T1200_admin_read": "20261227T0900_video_lookup"
+      "20261227T1200_admin_read": "20261227T0900_video_lookup",
+      "20261227T1300_merge_admin_billing": [
+        "20261227T1200_admin_read",
+        "20261226T1000_billing_task_facts"
+      ]
     },
-    "revision_count": 216
+    "revision_count": 218
   },
   "manifest_schema_version": 1,
   "naming_policy": {
@@ -1083,6 +1088,10 @@
       "file": "versions/20261226T0900_admin_insert_cost.py",
       "sha256": "13358ae7cc2d286afd8d5ad205096f424769042635f0a97f27104ca6f93d9f2b"
     },
+    "20261226T1000_billing_task_facts": {
+      "file": "versions/20261226T1000_billing_task_facts.py",
+      "sha256": "051ba06f822ab0bba8cdf7e69e95d0cb660fe50cf9690d070c3d166a08a090f0"
+    },
     "20261226T1000_settlement_keys": {
       "file": "versions/20261226T1000_settlement_keys.py",
       "sha256": "0716119933f45e98a38b825ff5295fad7b16be9f48eacf16aa5888fcd2d9266a"
@@ -1118,6 +1127,10 @@
     "20261227T1200_admin_read": {
       "file": "versions/20261227T1200_admin_read.py",
       "sha256": "d9f097781f6b4c22a4761c424d57828eaca15642c06708ba7b0776217856be14"
+    },
+    "20261227T1300_merge_admin_billing": {
+      "file": "versions/20261227T1300_merge_admin_billing.py",
+      "sha256": "bef02ed5f10f68a39342d43543d117426e4cc3535d33afc429d50ad86bf52db4"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

@@ -35,7 +35,7 @@ import psycopg
 from fastapi import APIRouter, Request, Response
 
 from app.admin_auth_routes import AdminReader, ContentWriter
-from app.admin_customer_routes import _write_with_idempotency
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import (
     AdminWriteContract as AdminWriteRequest,
 )
@@ -43,7 +43,6 @@ from app.admin_write_contract import (
     http_error as _http,
 )
 from app.auth import ReadDatabase, ShortAuthUser
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 from app.db_portable import BusinessConnection
 from app.sql_pagination import page_bounds
 
@@ -319,6 +318,9 @@ def _visible_filters(tag: str, folder_id: str) -> tuple[str, list[object]]:
 # --- 客户侧 -------------------------------------------------------------------
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.get("/training-materials")
 def list_training_materials(
     conn: ReadDatabase,
@@ -338,30 +340,27 @@ def list_training_materials(
         raise _http(422, "TRAINING_MATERIAL_VALIDATION_FAILED", "分页参数无效。")
     where, params = _visible_filters(tag, folder_id)
     offset = (page - 1) * page_size
-    try:
-        with pg_transaction() as pg:
-            business = BusinessConnection.postgres(pg)
-            rows = business.execute(
-                f"""
-                SELECT * FROM training_materials
-                WHERE {where}
-                ORDER BY sort_order DESC, created_at DESC
-                LIMIT %s OFFSET %s
-                """,
-                tuple(params) + (page_size, offset),
-            ).fetchall()
-            total_row = business.execute(
-                f"SELECT count(*) FROM training_materials WHERE {where}", tuple(params)
-            ).fetchone()
-            facet_rows = business.execute(
-                "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag "
-                "FROM training_materials WHERE deleted_at IS NULL AND visible = 1 "
-                "AND external_url IS NOT NULL ORDER BY tag",
-                (),
-            ).fetchall()
-            folders = _folder_tree(business, visible_only=True)
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as pg:
+        business = BusinessConnection.postgres(pg)
+        rows = business.execute(
+            f"""
+            SELECT * FROM training_materials
+            WHERE {where}
+            ORDER BY sort_order DESC, created_at DESC
+            LIMIT %s OFFSET %s
+            """,
+            tuple(params) + (page_size, offset),
+        ).fetchall()
+        total_row = business.execute(
+            f"SELECT count(*) FROM training_materials WHERE {where}", tuple(params)
+        ).fetchone()
+        facet_rows = business.execute(
+            "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag "
+            "FROM training_materials WHERE deleted_at IS NULL AND visible = 1 "
+            "AND external_url IS NOT NULL ORDER BY tag",
+            (),
+        ).fetchall()
+        folders = _folder_tree(business, visible_only=True)
     return {
         "items": [_material_row(row) for row in rows],
         "folders": folders,
@@ -421,39 +420,24 @@ def create_training_material_folder(
                 actor.user_id,
             ),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'training_material.folder.create',"
-            "'training_material_folder',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                folder_id,
-                json.dumps(
-                    {
-                        "title": title,
-                        "parent_id": parent_id or "",
-                        "sort_order": body.sort_order,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="training_material.folder.create",
+            entity_type="training_material_folder",
+            entity_id=folder_id,
+            metadata={
+                "title": title,
+                "parent_id": parent_id or "",
+                "sort_order": body.sort_order,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"id": folder_id, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=201,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business, success_status=201)
 
 
 @router.patch("/control/training-materials/folders/{folder_id}")
@@ -524,39 +508,24 @@ def update_training_material_folder(
             f"UPDATE training_material_folders SET {', '.join(sets)} WHERE id = %s",  # noqa: S608
             tuple(params),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'training_material.folder.update',"
-            "'training_material_folder',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                folder_id,
-                json.dumps(
-                    {
-                        "fields": sets,
-                        "title": new_title,
-                        "parent_id": new_parent or "",
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="training_material.folder.update",
+            entity_type="training_material_folder",
+            entity_id=folder_id,
+            metadata={
+                "fields": sets,
+                "title": new_title,
+                "parent_id": new_parent or "",
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"id": folder_id, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.delete("/control/training-materials/folders/{folder_id}")
@@ -587,40 +556,25 @@ def delete_training_material_folder(
             (parent_id, folder_id),
         ).rowcount
         conn.execute("DELETE FROM training_material_folders WHERE id = %s", (folder_id,))
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'training_material.folder.delete',"
-            "'training_material_folder',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                folder_id,
-                json.dumps(
-                    {
-                        "title": str(row[1]),
-                        "parent_id": parent_id or "",
-                        "moved_folders": int(moved_children),
-                        "moved_materials": int(moved_materials),
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="training_material.folder.delete",
+            entity_type="training_material_folder",
+            entity_id=folder_id,
+            metadata={
+                "title": str(row[1]),
+                "parent_id": parent_id or "",
+                "moved_folders": int(moved_children),
+                "moved_materials": int(moved_materials),
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"id": folder_id, "deleted": True, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 # --- 管理端：素材 --------------------------------------------------------------
@@ -679,31 +633,28 @@ def list_training_materials_admin(
         like = f"%{search_text}%"
         params.extend([like, like])
     where = " AND ".join(clauses)
-    try:
-        with pg_transaction() as pg:
-            business = BusinessConnection.postgres(pg)
-            rows = business.execute(
-                f"""
-                SELECT m.*, creator.username AS created_by
-                FROM training_materials m
-                LEFT JOIN users creator ON creator.id = m.created_by_user_id
-                WHERE {where}
-                ORDER BY m.sort_order DESC, m.created_at DESC
-                LIMIT %s OFFSET %s
-                """,
-                tuple(params) + (bounded_limit, bounded_offset),
-            ).fetchall()
-            total_row = business.execute(
-                f"SELECT count(*) FROM training_materials m WHERE {where}", tuple(params)
-            ).fetchone()
-            facet_rows = business.execute(
-                "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag "
-                "FROM training_materials WHERE deleted_at IS NULL ORDER BY tag",
-                (),
-            ).fetchall()
-            folders = _folder_tree(business, visible_only=False)
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as pg:
+        business = BusinessConnection.postgres(pg)
+        rows = business.execute(
+            f"""
+            SELECT m.*, creator.username AS created_by
+            FROM training_materials m
+            LEFT JOIN users creator ON creator.id = m.created_by_user_id
+            WHERE {where}
+            ORDER BY m.sort_order DESC, m.created_at DESC
+            LIMIT %s OFFSET %s
+            """,
+            tuple(params) + (bounded_limit, bounded_offset),
+        ).fetchall()
+        total_row = business.execute(
+            f"SELECT count(*) FROM training_materials m WHERE {where}", tuple(params)
+        ).fetchone()
+        facet_rows = business.execute(
+            "SELECT DISTINCT jsonb_array_elements_text(tags) AS tag "
+            "FROM training_materials WHERE deleted_at IS NULL ORDER BY tag",
+            (),
+        ).fetchall()
+        folders = _folder_tree(business, visible_only=False)
     return {
         "items": [_material_row(row) for row in rows],
         "folders": folders,
@@ -753,42 +704,27 @@ def create_training_material(
                 actor.user_id,
             ),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'training_material.create',"
-            "'training_material',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                material_id,
-                json.dumps(
-                    {
-                        "title": title,
-                        "tags": tags,
-                        "external_url": external_url,
-                        "folder_id": folder_id or "",
-                        "sort_order": sort_order,
-                        "visible": body.visible,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="training_material.create",
+            entity_type="training_material",
+            entity_id=material_id,
+            metadata={
+                "title": title,
+                "tags": tags,
+                "external_url": external_url,
+                "folder_id": folder_id or "",
+                "sort_order": sort_order,
+                "visible": body.visible,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"id": material_id, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=201,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business, success_status=201)
 
 
 @router.patch("/control/training-materials/{material_id}")
@@ -857,38 +793,23 @@ def update_training_material(
             f"UPDATE training_materials SET {', '.join(sets)} WHERE id=%s",  # noqa: S608
             tuple(params),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'training_material.update',"
-            "'training_material',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                material_id,
-                json.dumps(
-                    {
-                        "fields": sets,
-                        "external_url": new_external_url or "",
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="training_material.update",
+            entity_type="training_material",
+            entity_id=material_id,
+            metadata={
+                "fields": sets,
+                "external_url": new_external_url or "",
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {"id": material_id, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.delete("/control/training-materials/{material_id}")
@@ -909,30 +830,15 @@ def delete_training_material(
         ).fetchone()
         if result is None:
             raise _http(404, "TRAINING_MATERIAL_NOT_FOUND", "素材不存在或已删除。")
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'training_material.delete',"
-            "'training_material',%s,%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                material_id,
-                json.dumps(
-                    {"reason": body.reason.strip(), "request_id": request_id},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="training_material.delete",
+            entity_type="training_material",
+            entity_id=material_id,
+            metadata={"reason": body.reason.strip(), "request_id": request_id},
+            compact=True,
         )
         return {"id": material_id, "deleted": True, "request_id": request_id}
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)

@@ -66,7 +66,7 @@ def operation_estimate(
     conn: BusinessConnection, payload: OperationEstimateRequest
 ) -> dict[str, object]:
     from app.viral_statistics import _needs_refresh
-    from app.viral_store import _row_to_video
+    from app.viral_store import viral_video_from_row
 
     snapshot, price, link_price = _prices(conn)
     calls = 1 if payload.action == "search" else 0
@@ -97,7 +97,7 @@ def operation_estimate(
             raise http_error(404, "VIRAL_VIDEO_NOT_FOUND", "预估的视频不存在，请刷新列表。")
     for row in rows:
         if payload.action == "statistics":
-            video = _row_to_video(row)
+            video = viral_video_from_row(row)
             if (
                 video.platform == "wechat_channels"
                 and _needs_refresh(video)

@@ -861,7 +861,7 @@ def test_acceptance_limit_does_not_reject_idempotent_replay(
     monkeypatch.setenv("VIDEO_REPLICA_ACCEPTANCE_GENERATION_USER_ID", "employee_1")
     monkeypatch.setenv("VIDEO_REPLICA_ACCEPTANCE_PAID_GENERATION_LIMIT", "1")
     # 只验证建批前的门禁顺序：供应商配置与首帧 COS 校验用替身放行。
-    monkeypatch.setattr("app.independent.metaso_h3_provider_from_settings", lambda _conn: None)
+    monkeypatch.setattr("app.generation.metaso_h3_provider_from_settings", lambda _conn: None)
     monkeypatch.setattr("app.independent.require_cos_first_frame_storage", lambda *_a, **_k: None)
     request = IndependentVideoRequest(
         mode="i2v",

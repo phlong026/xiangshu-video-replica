@@ -10,9 +10,8 @@ Two independent tests each own their whole chain (fresh TRUNCATE state):
 1. ``test_customer_chain_activation_to_direct_task`` — activate (201),
    business-login, create the project through the fenced write route,
    script → compile → lock the prompt over the API, submit a batch
-   (provider=fake_h3), drain the queue with a real worker
-   (``run_next_generation_task`` inside fenced ``pg_transaction`` rounds —
-   the ``run_pg_worker_once`` shape) and prove the task lands SUCCEEDED /
+   (provider=fake_h3), drain the queue with ``run_pg_worker_once``
+   and prove the task lands SUCCEEDED /
    DIRECT with the fair-queue cursor slot released;
 2. ``test_customer_chain_second_device_conflict_switch_recharge`` —
    activate, enroll a second device (202 → first-device approve → same-key
@@ -48,9 +47,9 @@ from app.activation_code_service import (
     generate_activation_code,
     mask_activation_code,
 )
-from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
-from app.db_portable import BusinessConnection
-from app.generation import FakeH3Provider, run_next_generation_task
+from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+from app.generation import FakeH3Provider
+from app.generation_worker import run_pg_worker_once
 from app.storage import FakeStorageAdapter
 
 DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
@@ -447,26 +446,6 @@ def _create_locked_prompt(
     return prompt_version_id
 
 
-def _drain_pg_worker(dsn: str, *, worker_id: str = "e2e-worker") -> int:
-    """Process every eligible task in fenced per-task transactions — the
-    ``run_pg_worker_once`` shape — and return how many tasks completed."""
-    processed = 0
-    storage = FakeStorageAdapter(provider="fake", bucket="generation-results")
-    while True:
-        with pg_transaction() as raw:
-            conn = BusinessConnection.postgres(raw)
-            result = run_next_generation_task(
-                conn,
-                worker_id=worker_id,
-                provider=FakeH3Provider(),
-                storage=storage,
-                first_frame_storage=storage,
-            )
-        if result is None:
-            return processed
-        processed += 1
-
-
 def _signed_notify_params(
     order_no: str,
     *,
@@ -621,12 +600,17 @@ def test_customer_chain_activation_to_direct_task(
     assert batch_list.status_code == 200, batch_list.text
     assert batch_list.json()["items"][0]["id"] == batch_id
 
-    processed = _drain_pg_worker(chain_dsn)
+    processed = run_pg_worker_once(
+        worker_id="e2e-worker",
+        storage=FakeStorageAdapter(provider="fake", bucket="generation-results"),
+        generation_provider=FakeH3Provider(),
+    )
     assert processed == 1, f"worker must process the one submitted task, got {processed}"
 
     with psycopg.connect(chain_dsn, autocommit=True) as conn:
         task = conn.execute(
-            "SELECT status, archive_status, result_asset_id, locked_by "
+            "SELECT status, archive_status, result_asset_id, locked_by, "
+            "provider_task_id, provider_result_url, locked_until "
             "FROM generation_tasks WHERE batch_id = %s",
             (batch_id,),
         ).fetchone()
@@ -634,6 +618,9 @@ def test_customer_chain_activation_to_direct_task(
         assert task[0] == "SUCCEEDED" and task[1] == "DIRECT", task
         assert task[2] is None, "direct success must not copy the result into an asset"
         assert task[3] is None, "lease must be cleared after completion"
+        assert task[4].startswith("fake-h3-")
+        assert task[5] == f"fake://h3-results/{task[4]}.mp4"
+        assert task[6] is None
         billing = conn.execute(
             "SELECT type, available_delta, reserved_delta FROM wallet_transactions "
             "WHERE task_id = (SELECT id FROM generation_tasks WHERE batch_id = %s) "

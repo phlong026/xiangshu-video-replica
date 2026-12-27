@@ -1,21 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   archiveGenerationTask,
   type CustomerProfile,
   createGenerationResultPreviewUrl,
   createGenerationTaskPreviewUrl,
-  createViralImportTask,
   customerVisibleErrorMessage,
   DIRECT_RESULT_RETENTION_HINT,
   getAssetDownloadUrl,
   getMaterialBatchPreviews,
   getStudioNotificationPreferences,
-  getViralImportTask,
   isResultUrlExpired,
   RESULT_URL_EXPIRED_MESSAGE,
   resolveViralLink,
   updateStudioNotificationPreferences,
-  type ViralImportTask,
 } from "../api";
 import { VideoPreview } from "../VideoPreview";
 import { AdaptiveReplicaControl } from "./ContentPages";
@@ -24,7 +28,6 @@ import {
   copyQuoteText,
   useCopyExtractionTask,
   useCopyQuote,
-  viralCopySource,
 } from "./CopyExtractionControls";
 import { useStudio } from "./context";
 import { LocalPublishAccountsPanel as PublishAccountsPanel } from "./LocalPublishAccountsPanel";
@@ -43,8 +46,21 @@ import {
   studioVideoFromViral,
   uploadWorkbenchSourceVideo,
 } from "./live";
-import { createDraft, draftFromTask } from "./state";
-import { replicaDeliverySyncLabel, taskHasDeliverable } from "./taskResults";
+import {
+  createDraft,
+  draftFromTask,
+  sourceDraft,
+  withUploadedSource,
+} from "./state";
+import {
+  isGenerationTask,
+  mergeTaskPages,
+  replicaDeliverySyncLabel,
+  taskBackendId,
+  taskHasDeliverable,
+  taskIsActive,
+  taskNeedsRefresh,
+} from "./taskResults";
 import type {
   CopyExtractionOptions,
   ReplicaSource,
@@ -71,9 +87,8 @@ import { ViralRecommendations } from "./ViralRecommendations";
 import { extractLocalVideoAudio } from "./viralCache";
 import {
   clearViralImportIdempotencyKey,
-  shouldClearViralImportIdempotencyKey,
-  VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-  ViralImportPollingTimeoutError,
+  enterViralCreation,
+  importViralSource,
   viralImportIdempotencyKey,
 } from "./viralImport";
 
@@ -95,7 +110,7 @@ function taskDetailPatch(
   return {
     selectedTaskId: task.id,
     selectedTaskKind: task.backendKind,
-    selectedTaskBackendId: task.backendId ?? task.batchId ?? task.id,
+    selectedTaskBackendId: taskBackendId(task),
     returnTo,
   };
 }
@@ -119,9 +134,10 @@ const statusIcons: Record<StudioTask["status"], string> = {
   cancelled: "close",
 };
 
-function Status({ task }: { task: StudioTask }) {
+function Status({ task, withIcon }: { task: StudioTask; withIcon?: boolean }) {
   return (
     <span className={`studio-status studio-status--${task.status}`}>
+      {withIcon && <Icon name={statusIcons[task.status]} size={16} />}
       {replicaDeliverySyncLabel(task) ?? statusNames[task.status]}
       {task.progress !== undefined && task.status === "running"
         ? ` ${task.progress}%`
@@ -134,7 +150,7 @@ function StatusCell({ task }: { task: StudioTask }) {
   if (replicaDeliverySyncLabel(task)) return <Status task={task} />;
   const lastUpdate = task.updatedAt ? Date.parse(task.updatedAt) : Number.NaN;
   const syncDelayed =
-    ["running", "queued", "uncertain"].includes(task.status) &&
+    taskNeedsRefresh(task) &&
     Number.isFinite(lastUpdate) &&
     Date.now() - lastUpdate > 120_000;
   const firstFrameProgress =
@@ -159,13 +175,7 @@ function StatusCell({ task }: { task: StudioTask }) {
     : undefined;
   return (
     <div className="studio-status-cell">
-      <span className={`studio-status studio-status--${task.status}`}>
-        <Icon name={statusIcons[task.status]} size={16} />
-        {statusNames[task.status]}
-        {task.progress !== undefined && task.status === "running"
-          ? ` ${task.progress}%`
-          : ""}
-      </span>
+      <Status task={task} withIcon />
       {stageText && (
         <div className="studio-task-stage">
           <small>{stageText}</small>
@@ -196,59 +206,24 @@ function StatusCell({ task }: { task: StudioTask }) {
   );
 }
 
-function mergePaginatedTasks(
-  current: StudioTask[],
-  incoming: StudioTask[],
-): StudioTask[] {
-  const combined = [...current, ...incoming];
-  const pipelineById = new Map<string, StudioTask>();
-  const pipelineByBatch = new Map<string, StudioTask>();
-  const generationByBatch = new Map<string, StudioTask>();
-  for (const task of combined) {
-    // generation list 会用 replica_pipeline_id 把关联批次映射成同一个前端 id，
-    // 但只有 pipeline list 返回真实阶段总数；无阶段的行仍是承载成片的 batch stub。
-    const isCanonicalPipeline =
-      task.backendKind === "replica_pipeline" &&
-      task.progressTotal !== undefined;
-    if (isCanonicalPipeline) {
-      pipelineById.set(task.id, task);
-      if (task.batchId) pipelineByBatch.set(task.batchId, task);
-    } else if (task.batchId) {
-      generationByBatch.set(task.batchId, task);
-    }
-  }
-
-  const merged: StudioTask[] = [];
-  const emitted = new Set<string>();
-  for (const task of combined) {
-    const pipeline =
-      pipelineById.get(task.id) ||
-      (task.batchId ? pipelineByBatch.get(task.batchId) : undefined);
-    if (pipeline) {
-      if (emitted.has(pipeline.id)) continue;
-      const batch = pipeline.batchId
-        ? generationByBatch.get(pipeline.batchId)
-        : undefined;
-      merged.push({
-        ...pipeline,
-        deliverableCount: pipeline.deliverableCount ?? batch?.deliverableCount,
-        resultId: pipeline.resultId ?? batch?.resultId,
-        poster: pipeline.poster ?? batch?.poster,
-        credits: pipeline.credits ?? batch?.credits,
-        createdByUserId: pipeline.createdByUserId ?? batch?.createdByUserId,
-      });
-      emitted.add(pipeline.id);
-      continue;
-    }
-    if (emitted.has(task.id)) continue;
-    merged.push(task);
-    emitted.add(task.id);
-  }
-  return merged.sort((left, right) => {
-    const byTime =
-      (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0);
-    return byTime || left.id.localeCompare(right.id);
-  });
+function withTaskResult(
+  current: StudioData,
+  taskId: string,
+  asset: StudioAsset,
+  prepend = false,
+): StudioData {
+  const assets = prepend
+    ? [asset, ...current.assets.filter((item) => item.id !== asset.id)]
+    : current.assets.some((item) => item.id === asset.id)
+      ? current.assets.map((item) => (item.id === asset.id ? asset : item))
+      : [...current.assets, asset];
+  return {
+    ...current,
+    assets,
+    tasks: current.tasks.map((item) =>
+      item.id === taskId ? { ...item, resultId: asset.id } : item,
+    ),
+  };
 }
 
 function WorkbenchWorks() {
@@ -260,9 +235,7 @@ function WorkbenchWorks() {
         (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0),
     )
     .slice(0, 3);
-  const active = data.tasks.filter((task) =>
-    ["running", "queued", "uncertain"].includes(task.status),
-  );
+  const active = data.tasks.filter(taskNeedsRefresh);
   const thumbnailIds = work
     .flatMap((task) => (task.resultId && !task.poster ? [task.resultId] : []))
     .sort()
@@ -307,16 +280,7 @@ function WorkbenchWorks() {
         notify("请在任务详情保存成片后再发布。");
         return;
       }
-      updateData((current) => ({
-        ...current,
-        assets: [
-          asset,
-          ...current.assets.filter((item) => item.id !== asset.id),
-        ],
-        tasks: current.tasks.map((item) =>
-          item.id === task.id ? { ...item, resultId: asset.id } : item,
-        ),
-      }));
+      updateData((current) => withTaskResult(current, task.id, asset, true));
       navigate("publishing", { selectedAssetId: asset.id });
     } catch (error) {
       if (request === publishRequest.current)
@@ -467,6 +431,7 @@ function WorkbenchWorks() {
 }
 
 export function WorkbenchPage() {
+  const studio = useStudio();
   const {
     requireLogin,
     data,
@@ -480,11 +445,13 @@ export function WorkbenchPage() {
     updateData,
     state,
     extractScriptFromUpload,
-    refresh,
-  } = useStudio();
+  } = studio;
   const accountId = user.id || "anonymous";
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const linkOperationRef = useRef(0);
   const accountGenerationRef = useRef({ accountId, generation: 0 });
   if (accountGenerationRef.current.accountId !== accountId) {
+    linkOperationRef.current += 1;
     accountGenerationRef.current = {
       accountId,
       generation: accountGenerationRef.current.generation + 1,
@@ -586,11 +553,6 @@ export function WorkbenchPage() {
       }
     : undefined;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const uploadOperationRef = useRef(0);
-  const linkOperationRef = useRef(0);
-  const viralOperationRef = useRef(0);
-  const viralIdempotencyKeysRef = useRef(new Map<string, string>());
-  const uploadAbortRef = useRef<AbortController | null>(null);
   const [linkStateValue, setLinkState] = useState<{
     accountContextKey: string;
     status: "idle" | "loading" | "error";
@@ -601,175 +563,14 @@ export function WorkbenchPage() {
     linkStateValue.accountContextKey === accountContextKey
       ? linkStateValue
       : ({ accountContextKey, status: "idle" } as const);
-  const activeAccountRef = useRef(accountId);
-  if (activeAccountRef.current !== accountId) {
-    activeAccountRef.current = accountId;
-    uploadOperationRef.current += 1;
-    linkOperationRef.current += 1;
-    viralOperationRef.current += 1;
-    uploadAbortRef.current?.abort();
-    uploadAbortRef.current = null;
-  }
-  useEffect(
-    () => () => {
-      uploadOperationRef.current += 1;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 换账号与卸载都必须在新一帧可操作前作废旧链接和上传。
+  useLayoutEffect(() => {
+    return () => {
       linkOperationRef.current += 1;
-      viralOperationRef.current += 1;
       uploadAbortRef.current?.abort();
-    },
-    [],
-  );
-  const beginViralCreation = async (
-    video: StudioVideo,
-    purpose: "copy" | "replica" = "replica",
-    providedIdempotencyKey?: string,
-    requestAccount = accountId,
-    options?: CopyExtractionOptions,
-  ) => {
-    if (review) {
-      patchDraft({ sourceId: video.id });
-      navigate(purpose, {
-        selectedVideoId: video.id,
-        returnTo: "workbench",
-      });
-      return;
-    }
-    if (!video.platformKey || !video.nativeId) {
-      notify("该视频缺少可导入的平台标识");
-      return;
-    }
-    await beginViralImport(
-      video,
-      purpose,
-      providedIdempotencyKey,
-      requestAccount,
-      options,
-    );
-  };
-
-  // 爆款导入主体（服务端拉取素材 → 轮询任务 → 转写/复刻分流）。
-  const beginViralImport = async (
-    video: StudioVideo,
-    purpose: "copy" | "replica",
-    providedIdempotencyKey?: string,
-    requestAccount = accountId,
-    options?: CopyExtractionOptions,
-  ) => {
-    if (!video.platformKey || !video.nativeId) {
-      notify("该视频缺少可导入的平台标识");
-      return;
-    }
-    const operation = ++viralOperationRef.current;
-    const actionKey = `${video.platformKey}:${video.nativeId}:${purpose}`;
-    const memoryKey = `${requestAccount}:${actionKey}`;
-    const idempotencyKey =
-      providedIdempotencyKey ??
-      viralIdempotencyKeysRef.current.get(memoryKey) ??
-      viralImportIdempotencyKey(requestAccount, actionKey);
-    viralIdempotencyKeysRef.current.set(memoryKey, idempotencyKey);
-    const clearKey = () => {
-      viralIdempotencyKeysRef.current.delete(memoryKey);
-      clearViralImportIdempotencyKey(requestAccount, actionKey, idempotencyKey);
     };
-    try {
-      let task: ViralImportTask = await createViralImportTask(
-        video.platformKey,
-        video.nativeId,
-        purpose,
-        idempotencyKey,
-      );
-      if (
-        operation !== viralOperationRef.current ||
-        requestAccount !== activeAccountRef.current
-      )
-        return;
-      for (let attempt = 0; attempt < 120; attempt += 1) {
-        if (
-          operation !== viralOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        if (task.status === "SUCCEEDED" || task.status === "FAILED") break;
-        const taskId = task.taskId ?? task.id;
-        if (!taskId) throw new Error("导入任务缺少任务 ID");
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 1_000));
-        if (
-          operation !== viralOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        task = await getViralImportTask(taskId);
-      }
-      if (
-        operation !== viralOperationRef.current ||
-        requestAccount !== activeAccountRef.current
-      )
-        return;
-      if (task.status !== "SUCCEEDED" && task.status !== "FAILED") {
-        throw new ViralImportPollingTimeoutError(
-          VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-        );
-      }
-      if (task.status !== "SUCCEEDED") {
-        if (task.retryable === false) clearKey();
-        throw new Error(
-          task.errorMessage || task.error || task.message || "参考素材导入失败",
-        );
-      }
-      if (!task.projectId || !task.sourceAssetId) {
-        clearKey();
-        throw new Error("导入任务缺少项目或素材结果");
-      }
-      if (purpose === "replica" && !task.canAnalyze) {
-        clearKey();
-        throw new Error("该来源暂不支持视频复刻");
-      }
-      if (purpose === "copy" && !task.canTranscribe) {
-        clearKey();
-        throw new Error("该来源暂不支持提取文案");
-      }
-      const projectSource = {
-        projectId: task.projectId,
-        sourceId: task.sourceAssetId,
-        sourceAssetId: task.sourceAssetId,
-      };
-      if (purpose === "copy") {
-        patchDraft(
-          {
-            ...projectSource,
-            copyExtractionSource: viralCopySource(video, "workbench"),
-          },
-          { persistNow: true },
-        );
-      } else {
-        patchDraft(projectSource);
-      }
-      refresh();
-      if (purpose === "copy") {
-        if (options?.restart)
-          extractScriptFromUpload(
-            task.projectId,
-            task.sourceAssetId,
-            undefined,
-            options,
-          );
-        else extractScriptFromUpload(task.projectId, task.sourceAssetId);
-      } else {
-        navigate("replica", {
-          selectedVideoId: video.id,
-          returnTo: "workbench",
-        });
-      }
-    } catch (error) {
-      if (shouldClearViralImportIdempotencyKey(error)) clearKey();
-      if (
-        operation === viralOperationRef.current &&
-        requestAccount === activeAccountRef.current
-      ) {
-        notify(error instanceof Error ? error.message : "参考素材导入失败");
-      }
-    }
-  };
+  }, [accountContextKey]);
+
   const pendingViralSource = !state.draft.projectId
     ? data.videos.find((video) => video.id === state.draft.sourceId)
     : undefined;
@@ -791,23 +592,26 @@ export function WorkbenchPage() {
     const link = (overrideLink ?? sourceLink).trim();
     const existing = options?.task;
     if (mode === "copy" && existing) {
-      if (linkVideo) {
-        patchDraft(
-          {
-            projectId: existing.project_id,
-            sourceId: existing.source_asset_id,
-            sourceAssetId: existing.source_asset_id,
-            copyExtractionSource: viralCopySource(linkVideo, "workbench"),
-          },
-          { persistNow: true },
+      const source = {
+        projectId: existing.project_id,
+        sourceAssetId: existing.source_asset_id,
+      };
+      if (linkVideo)
+        enterViralCreation(
+          studio,
+          "workbench",
+          linkVideo,
+          mode,
+          source,
+          options,
         );
-      }
-      extractScriptFromUpload(
-        existing.project_id,
-        existing.source_asset_id,
-        undefined,
-        options,
-      );
+      else
+        extractScriptFromUpload(
+          source.projectId,
+          source.sourceAssetId,
+          undefined,
+          options,
+        );
       return;
     }
     if (overrideLink) {
@@ -816,100 +620,85 @@ export function WorkbenchPage() {
     if (link) {
       if (linkState.status === "loading") return;
       const operation = ++linkOperationRef.current;
-      const requestAccount = accountId;
-      if (mode === "copy" && linkCopy?.link === link) {
-        setLinkState({ accountContextKey, status: "loading", stage: "import" });
-        await beginViralCreation(
-          linkCopy.video,
-          "copy",
-          linkCopy.key,
-          requestAccount,
-          options,
-        );
-        if (
-          operation === linkOperationRef.current &&
-          requestAccount === activeAccountRef.current
-        )
-          setLinkState({ accountContextKey, status: "idle" });
-        return;
-      }
-      const linkActionKey = `link:${link}:${mode}`;
-      const resolutionKey = viralImportIdempotencyKey(
-        requestAccount,
-        linkActionKey,
-      );
-      setLinkState({
-        accountContextKey,
-        status: "loading",
-        stage: "resolve",
-      });
-      try {
-        const resolution = await resolveViralLink(link, mode, resolutionKey);
-        if (
-          operation !== linkOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        const video = studioVideoFromViral(resolution.item);
-        updateData((current) => ({
-          ...current,
-          videos: [
-            video,
-            ...current.videos.filter((candidate) => candidate.id !== video.id),
-          ],
-        }));
-        if (mode === "copy") {
-          setResolvedCopy({
+      const isCurrent = () => operation === linkOperationRef.current;
+      let resolved =
+        mode === "copy" && linkCopy?.link === link ? linkCopy : undefined;
+      if (!resolved) {
+        const action = `link:${link}:${mode}`;
+        const key = viralImportIdempotencyKey(accountId, action);
+        setLinkState({
+          accountContextKey,
+          status: "loading",
+          stage: "resolve",
+        });
+        try {
+          const resolution = await resolveViralLink(link, mode, key);
+          if (!isCurrent()) return;
+          const video = studioVideoFromViral(resolution.item);
+          updateData((current) => ({
+            ...current,
+            videos: [
+              video,
+              ...current.videos.filter(
+                (candidate) => candidate.id !== video.id,
+              ),
+            ],
+          }));
+          resolved = {
             accountContextKey,
             link,
             video,
             key: resolution.importIdempotencyKey,
+          };
+          if (mode === "copy") {
+            setResolvedCopy(resolved);
+            setLinkState({ accountContextKey, status: "idle" });
+            return;
+          }
+        } catch (error) {
+          if (!isCurrent()) return;
+          const { code, status } = error as { code?: string; status?: number };
+          if (
+            code !== "VIRAL_LINK_IN_PROGRESS" &&
+            code !== "VIRAL_LINK_SUBMISSION_UNCERTAIN" &&
+            (code === "VIRAL_LINK_MEDIA_DNS_UNAVAILABLE" ||
+              (status !== undefined && status >= 400 && status < 500))
+          )
+            clearViralImportIdempotencyKey(accountId, action, key);
+          setLinkState({
+            accountContextKey,
+            status: "error",
+            message:
+              error instanceof Error && error.message.trim()
+                ? error.message.trim()
+                : "视频链接解析失败，请上传 MP4/MOV 文件。",
           });
-          setLinkState({ accountContextKey, status: "idle" });
           return;
         }
-        setLinkState({ accountContextKey, status: "loading", stage: "import" });
-        await beginViralCreation(
-          video,
+      }
+      setLinkState({ accountContextKey, status: "loading", stage: "import" });
+      try {
+        const source = await importViralSource(
+          resolved.video,
           mode,
-          resolution.importIdempotencyKey,
-          requestAccount,
+          accountId,
+          isCurrent,
+          resolved.key,
         );
-        if (
-          operation === linkOperationRef.current &&
-          requestAccount === activeAccountRef.current
-        ) {
-          setLinkState({ accountContextKey, status: "idle" });
-        }
-      } catch (error) {
-        if (
-          operation !== linkOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
-        const requestError = error as { code?: string; status?: number };
-        if (
-          requestError.code !== "VIRAL_LINK_IN_PROGRESS" &&
-          requestError.code !== "VIRAL_LINK_SUBMISSION_UNCERTAIN" &&
-          (requestError.code === "VIRAL_LINK_MEDIA_DNS_UNAVAILABLE" ||
-            (requestError.status !== undefined &&
-              requestError.status >= 400 &&
-              requestError.status < 500))
-        ) {
-          clearViralImportIdempotencyKey(
-            requestAccount,
-            linkActionKey,
-            resolutionKey,
+        if (source && isCurrent())
+          enterViralCreation(
+            studio,
+            "workbench",
+            resolved.video,
+            mode,
+            source,
+            options,
           );
-        }
-        setLinkState({
-          accountContextKey,
-          status: "error",
-          message:
-            error instanceof Error && error.message.trim()
-              ? error.message.trim()
-              : "视频链接解析失败，请上传 MP4/MOV 文件。",
-        });
+      } catch (error) {
+        if (isCurrent())
+          notify(error instanceof Error ? error.message : "参考素材导入失败");
+      } finally {
+        if (isCurrent()) setLinkState({ accountContextKey, status: "idle" });
       }
       return;
     }
@@ -936,10 +725,9 @@ export function WorkbenchPage() {
       notify("目前仅支持 MP4 / MOV 视频文件。");
       return;
     }
-    const operation = ++uploadOperationRef.current;
-    const requestAccount = accountId;
     uploadAbortRef.current?.abort();
     const abortController = new AbortController();
+    const { signal } = abortController;
     uploadAbortRef.current = abortController;
     setUpload({
       accountContextKey,
@@ -961,7 +749,7 @@ export function WorkbenchPage() {
       } catch {
         duration = undefined;
       }
-      if (duration === undefined || duration <= 30)
+      if (signal.aborted || duration === undefined || duration <= 30)
         return { file, durationSeconds: duration };
       notify("正在提取视频音轨…");
       try {
@@ -970,6 +758,7 @@ export function WorkbenchPage() {
           durationSeconds: duration,
         };
       } catch (error) {
+        if (signal.aborted) return { file };
         notify(
           error instanceof Error && error.message
             ? `${error.message}（将改为直接上传视频）`
@@ -982,10 +771,7 @@ export function WorkbenchPage() {
     let audioOnlyUpload = false;
     void pickUploadFile()
       .then(({ file: uploadFile, durationSeconds: pickedDuration }) => {
-        if (
-          operation !== uploadOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        ) {
+        if (signal.aborted) {
           return null;
         }
         sourceDurationSeconds = pickedDuration;
@@ -993,35 +779,24 @@ export function WorkbenchPage() {
         return uploadWorkbenchSourceVideo(
           uploadFile,
           (progress) => {
-            if (
-              operation !== uploadOperationRef.current ||
-              requestAccount !== activeAccountRef.current
-            )
-              return;
+            if (signal.aborted) return;
             setUpload((current) =>
-              current?.accountContextKey === accountContextKey
-                ? { ...current, progress }
-                : current,
+              current ? { ...current, progress } : current,
             );
           },
-          abortController.signal,
+          signal,
           "script",
         );
       })
       .then((uploaded) => {
-        if (
-          !uploaded ||
-          operation !== uploadOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
+        if (!uploaded || signal.aborted) return;
         const { projectId, assetId } = uploaded;
         // 原片以服务端实测为准；仅抽音轨时保留原视频时长，避免音轨裁切改变分流。
         const durationSeconds = audioOnlyUpload
           ? (sourceDurationSeconds ?? uploaded.durationSeconds)
           : (uploaded.durationSeconds ?? sourceDurationSeconds);
         setUpload((current) =>
-          current?.accountContextKey === accountContextKey
+          current
             ? {
                 ...current,
                 progress: 100,
@@ -1034,49 +809,19 @@ export function WorkbenchPage() {
         );
         patchDraft(
           {
-            projectId,
-            sourceId: assetId,
-            sourceAssetId: assetId,
+            ...sourceDraft({ ...uploaded, durationSeconds }),
             copyExtractionSource: { title: file.name },
-            sourceDurationSeconds: durationSeconds,
-            analysisTaskId: uploaded.analysisTaskId,
-            analysisTaskStatus: uploaded.analysisTaskStatus,
-            firstFrameId: undefined,
-            firstFrameSelectionVersionId: undefined,
           },
           { persistNow: true },
         );
-        if (uploaded.project || uploaded.asset) {
-          updateData((current) => ({
-            ...current,
-            projects: uploaded.project
-              ? [
-                  uploaded.project,
-                  ...current.projects.filter(
-                    (project) => project.id !== uploaded.project?.id,
-                  ),
-                ]
-              : current.projects,
-            assets: uploaded.asset
-              ? [
-                  uploaded.asset,
-                  ...current.assets.filter(
-                    (asset) => asset.id !== uploaded.asset?.id,
-                  ),
-                ]
-              : current.assets,
-          }));
-        }
+        if (uploaded.project || uploaded.asset)
+          updateData((current) => withUploadedSource(current, uploaded));
         notify("视频已上传，来源已加入当前创作。");
       })
       .catch((error) => {
-        if (
-          operation !== uploadOperationRef.current ||
-          requestAccount !== activeAccountRef.current
-        )
-          return;
+        if (signal.aborted) return;
         setUpload((current) =>
-          current?.accountContextKey === accountContextKey
+          current
             ? {
                 ...current,
                 error:
@@ -1151,7 +896,6 @@ export function WorkbenchPage() {
               value={sourceLink}
               onChange={(event) => {
                 linkOperationRef.current += 1;
-                viralOperationRef.current += 1;
                 setSourceLinkState({
                   accountContextKey,
                   value: event.target.value,
@@ -1381,6 +1125,7 @@ function WorkbenchTools() {
 
 export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const {
+    captureAccount,
     data,
     navigate,
     openLive,
@@ -1396,123 +1141,107 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [renameSavingId, setRenameSavingId] = useState<string | null>(null);
-  const [pendingRemove, setPendingRemove] = useState<StudioTask | null>(null);
+  const [pendingRemoveId, setPendingRemoveId] = useState<string>();
+  const pendingRemove = pendingRemoveId
+    ? data.tasks.find(
+        (task) =>
+          task.id === pendingRemoveId &&
+          (task.backendKind === "generation_batch" ||
+            task.backendKind === "oral_task"),
+      )
+    : undefined;
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [loadingHistory, setLoadingHistory] = useState<
     "generation" | "replica" | "oral" | null
   >(null);
-  const matchesStatus = (task: StudioTask) =>
-    worksOnly
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 换号后立即释放旧账号占用的翻页按钮。
+  useLayoutEffect(() => {
+    setLoadingHistory(null);
+    setPendingRemoveId(undefined);
+  }, [user.id]);
+  // 页签计数看全部任务，类型计数只受状态筛选影响。
+  const tasks: StudioTask[] = [];
+  const kindCounts = {
+    全部: 0,
+    视频复刻: 0,
+    视频生成: 0,
+    数字人口播: 0,
+    人物置换: 0,
+  };
+  let activeCount = 0;
+  let attentionCount = 0;
+  let generationCount = 0;
+  let replicaCount = 0;
+  for (const task of data.tasks) {
+    const state = task.status;
+    const active = taskIsActive(task);
+    const attention = state === "failed" || state === "uncertain";
+    if (active) activeCount++;
+    if (attention) attentionCount++;
+    if (task.backendKind === "generation_batch") generationCount++;
+    if (task.backendKind === "replica_pipeline") replicaCount++;
+    const matches = worksOnly
       ? taskHasDeliverable(task)
       : status === "all" ||
-        (status === "active"
-          ? ["running", "queued"].includes(task.status)
-          : status === "attention"
-            ? ["failed", "uncertain"].includes(task.status)
-            : ["completed", "partial"].includes(task.status));
-  const tasks = data.tasks.filter(
-    (task) => matchesStatus(task) && (kind === "全部" || kind === task.type),
-  );
-  // 类型菜单计数与状态筛选联动：展示"当前状态下各类型还有几个"。
-  const kindItems = [
-    "全部",
-    "视频复刻",
-    "视频生成",
-    "数字人口播",
-    "人物置换",
-  ].map((label) => ({
-    id: label,
-    label: label === "全部" ? "全部类型" : label,
-    count: data.tasks.filter(
-      (task) =>
-        matchesStatus(task) && (label === "全部" || label === task.type),
-    ).length,
+        (status === "active" && active) ||
+        (status === "attention" && attention) ||
+        (status === "completed" &&
+          (state === "completed" || state === "partial"));
+    if (!matches) continue;
+    kindCounts.全部++;
+    kindCounts[task.type]++;
+    if (kind === "全部" || kind === task.type) tasks.push(task);
+  }
+  const kindItems = Object.entries(kindCounts).map(([id, count]) => ({
+    id,
+    label: id === "全部" ? "全部类型" : id,
+    count,
   }));
-  const activeCount = data.tasks.filter((task) =>
-    ["running", "queued"].includes(task.status),
-  ).length;
-  const attentionCount = data.tasks.filter((task) =>
-    ["failed", "uncertain"].includes(task.status),
-  ).length;
   const generationPage = data.pagination?.generationTasks;
   const replicaPage = data.pagination?.replicaTasks;
   const oralPage = data.pagination?.oralTasks;
-  const appendTasks = (
-    incoming: StudioTask[],
-    pagination: NonNullable<StudioData["pagination"]>,
-  ) => {
-    updateData((current) => {
-      return {
-        ...current,
-        tasks: mergePaginatedTasks(current.tasks, incoming),
-        pagination: { ...current.pagination, ...pagination },
-      };
-    });
-  };
-  const loadReplicaHistory = async () => {
-    if (review || loadingHistory || !replicaPage?.nextCursor) return;
-    setLoadingHistory("replica");
+  const loadHistory = async (source: "generation" | "replica" | "oral") => {
+    if (review || loadingHistory) return;
+    const currentAccount = captureAccount?.() ?? (() => true);
+    const labels = {
+      generation: "普通批次",
+      replica: "复刻任务",
+      oral: "口播任务",
+    };
+    setLoadingHistory(source);
     try {
-      const result = await loadMoreReplicaTasks(replicaPage.nextCursor);
-      appendTasks(result.items, {
-        replicaTasks: {
-          nextCursor: result.nextCursor,
-          total: result.total,
-        },
-      });
+      const cursor =
+        source === "replica"
+          ? replicaPage?.nextCursor
+          : generationPage?.nextCursor;
+      const load =
+        source === "replica" ? loadMoreReplicaTasks : loadMoreGenerationTasks;
+      const result =
+        source === "oral"
+          ? oralPage &&
+            oralPage.loaded < oralPage.total &&
+            (await loadMoreOralTasks(oralPage.loaded))
+          : cursor && (await load(cursor));
+      if (!result || !currentAccount()) return;
+      const { items, ...page } = result;
+      updateData((current) =>
+        currentAccount()
+          ? {
+              ...current,
+              tasks: mergeTaskPages([...current.tasks, ...items], "history"),
+              pagination: { ...current.pagination, [`${source}Tasks`]: page },
+            }
+          : current,
+      );
     } catch (cause) {
+      if (!currentAccount()) return;
       notify(
         cause instanceof Error && cause.message.trim()
           ? cause.message
-          : "加载更多复刻任务失败，请重试。",
+          : `加载更多${labels[source]}失败，请重试。`,
       );
     } finally {
-      setLoadingHistory(null);
-    }
-  };
-  const loadGenerationHistory = async () => {
-    if (review || loadingHistory || !generationPage?.nextCursor) return;
-    setLoadingHistory("generation");
-    try {
-      const result = await loadMoreGenerationTasks(generationPage.nextCursor);
-      appendTasks(result.items, {
-        generationTasks: {
-          nextCursor: result.nextCursor,
-          total: result.total,
-        },
-      });
-    } catch (cause) {
-      notify(
-        cause instanceof Error && cause.message.trim()
-          ? cause.message
-          : "加载更多普通批次失败，请重试。",
-      );
-    } finally {
-      setLoadingHistory(null);
-    }
-  };
-  const loadOralHistory = async () => {
-    if (
-      review ||
-      loadingHistory ||
-      !oralPage ||
-      oralPage.loaded >= oralPage.total
-    )
-      return;
-    setLoadingHistory("oral");
-    try {
-      const result = await loadMoreOralTasks(oralPage.loaded);
-      appendTasks(result.items, {
-        oralTasks: { loaded: result.loaded, total: result.total },
-      });
-    } catch (cause) {
-      notify(
-        cause instanceof Error && cause.message.trim()
-          ? cause.message
-          : "加载更多口播任务失败，请重试。",
-      );
-    } finally {
-      setLoadingHistory(null);
+      if (currentAccount()) setLoadingHistory(null);
     }
   };
   const cancelTask = async (task: StudioTask) => {
@@ -1552,7 +1281,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
         ...current,
         tasks: current.tasks.filter((item) => item.id !== task.id),
       }));
-      setPendingRemove(null);
+      setPendingRemoveId(undefined);
       notify("任务已从列表移除。");
     } catch (cause) {
       notify(
@@ -1698,30 +1427,29 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                 <td>{formatTaskTime(task.submitted)}</td>
                 <td>
                   <div className="studio-task-actions">
-                    {(task.backendKind === "generation_batch" ||
-                      task.backendKind === "replica_pipeline") &&
-                    renamingId === task.id ? (
-                      <>
-                        <Button
-                          variant="quiet"
-                          disabled={
-                            renameSavingId === task.id || !renameDraft.trim()
-                          }
-                          onClick={() => void saveTaskName(task)}
-                        >
-                          {renameSavingId === task.id ? "保存中…" : "保存名称"}
-                        </Button>
-                        <Button
-                          variant="quiet"
-                          disabled={renameSavingId === task.id}
-                          onClick={() => setRenamingId(null)}
-                        >
-                          取消
-                        </Button>
-                      </>
-                    ) : (
-                      (task.backendKind === "generation_batch" ||
-                        task.backendKind === "replica_pipeline") && (
+                    {isGenerationTask(task) &&
+                      (renamingId === task.id ? (
+                        <>
+                          <Button
+                            variant="quiet"
+                            disabled={
+                              renameSavingId === task.id || !renameDraft.trim()
+                            }
+                            onClick={() => void saveTaskName(task)}
+                          >
+                            {renameSavingId === task.id
+                              ? "保存中…"
+                              : "保存名称"}
+                          </Button>
+                          <Button
+                            variant="quiet"
+                            disabled={renameSavingId === task.id}
+                            onClick={() => setRenamingId(null)}
+                          >
+                            取消
+                          </Button>
+                        </>
+                      ) : (
                         <Button
                           variant="quiet"
                           onClick={() => {
@@ -1731,8 +1459,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                         >
                           重命名
                         </Button>
-                      )
-                    )}
+                      ))}
                     {task.status === "queued" &&
                     task.backendKind !== "replica_pipeline" &&
                     (task.backendKind !== "oral_task" ||
@@ -1771,7 +1498,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                         <Button
                           variant="quiet"
                           disabled={removingId === task.id}
-                          onClick={() => setPendingRemove(task)}
+                          onClick={() => setPendingRemoveId(task.id)}
                         >
                           删除
                         </Button>
@@ -1804,34 +1531,24 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
       {!review && (generationPage || replicaPage || oralPage) ? (
         <fieldset className="studio-page-actions" aria-label="任务历史分页">
           <span>
-            普通批次已加载{" "}
-            {
-              data.tasks.filter(
-                (task) => task.backendKind === "generation_batch",
-              ).length
-            }
+            普通批次已加载 {generationCount}
             {generationPage ? ` / ${generationPage.total}` : ""}
           </span>
           <Button
             disabled={loadingHistory !== null || !generationPage?.nextCursor}
-            onClick={() => void loadGenerationHistory()}
+            onClick={() => void loadHistory("generation")}
           >
             {loadingHistory === "generation"
               ? "加载普通批次中…"
               : "加载更多普通批次"}
           </Button>
           <span>
-            复刻任务已加载{" "}
-            {
-              data.tasks.filter(
-                (task) => task.backendKind === "replica_pipeline",
-              ).length
-            }
+            复刻任务已加载 {replicaCount}
             {replicaPage ? ` / ${replicaPage.total}` : ""}
           </span>
           <Button
             disabled={loadingHistory !== null || !replicaPage?.nextCursor}
-            onClick={() => void loadReplicaHistory()}
+            onClick={() => void loadHistory("replica")}
           >
             {loadingHistory === "replica"
               ? "加载复刻任务中…"
@@ -1847,7 +1564,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
               !oralPage ||
               oralPage.loaded >= oralPage.total
             }
-            onClick={() => void loadOralHistory()}
+            onClick={() => void loadHistory("oral")}
           >
             {loadingHistory === "oral" ? "加载口播任务中…" : "加载更多口播任务"}
           </Button>
@@ -1861,7 +1578,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
       {pendingRemove ? (
         <StudioDialog
           title="从任务列表移除"
-          onClose={() => setPendingRemove(null)}
+          onClose={() => setPendingRemoveId(undefined)}
         >
           <div className="studio-confirm-panel">
             <p>
@@ -1869,7 +1586,10 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
               仅从本账号列表移除，不会取消正在进行的任务，也不影响已产生的费用与生成结果。
             </p>
             <div className="studio-confirm-actions">
-              <Button variant="quiet" onClick={() => setPendingRemove(null)}>
+              <Button
+                variant="quiet"
+                onClick={() => setPendingRemoveId(undefined)}
+              >
                 取消
               </Button>
               <Button
@@ -1989,6 +1709,7 @@ function replicaDetailRevision(task?: StudioTask) {
   if (task?.backendKind !== "replica_pipeline") return undefined;
   return JSON.stringify([
     task.backendStatus,
+    task.projectId,
     task.batchId,
     task.firstFrame?.checkedCount,
     task.submissionUncertain,
@@ -2046,7 +1767,7 @@ export function TaskDetailPage() {
   const taskMatchesRoute =
     task !== undefined &&
     task.backendKind === detailKind &&
-    (task.backendId ?? task.batchId ?? task.id) === detailId;
+    taskBackendId(task) === detailId;
   const taskIsVerified =
     review ||
     !detailContextKey ||
@@ -2174,15 +1895,7 @@ export function TaskDetailPage() {
         setPreviewLoad({ key: requestedContext, status: "idle" });
         return;
       }
-      updateData((current) => ({
-        ...current,
-        assets: current.assets.some((item) => item.id === asset.id)
-          ? current.assets.map((item) => (item.id === asset.id ? asset : item))
-          : [...current.assets, asset],
-        tasks: current.tasks.map((item) =>
-          item.id === requestedTask.id ? { ...item, resultId: asset.id } : item,
-        ),
-      }));
+      updateData((current) => withTaskResult(current, requestedTask.id, asset));
       setPreviewLoad({ key: requestedContext, status: "ready", asset });
     } catch (cause) {
       if (
@@ -2364,16 +2077,7 @@ export function TaskDetailPage() {
         delivery: undefined,
         saved: true,
       };
-      updateData((current) => ({
-        ...current,
-        assets: [
-          asset,
-          ...current.assets.filter((item) => item.id !== asset.id),
-        ],
-        tasks: current.tasks.map((item) =>
-          item.id === task.id ? { ...item, resultId: id } : item,
-        ),
-      }));
+      updateData((current) => withTaskResult(current, task.id, asset, true));
       setPreviewLoad({
         key: context,
         status: preview ? "ready" : "error",

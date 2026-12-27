@@ -58,8 +58,7 @@ const live = vi.hoisted(() => ({
   loadSavedScriptList: vi.fn(async () => []),
   readVideoDuration: vi.fn(async () => 8),
   readAudioDuration: vi.fn(async () => 42),
-  uploadReferenceAudioMaterial: vi.fn(),
-  uploadVideoMaterial: vi.fn(),
+  uploadStudioMaterial: vi.fn(),
   runReplicaGeneration: vi.fn(),
 }));
 

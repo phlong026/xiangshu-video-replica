@@ -311,6 +311,16 @@ describe("CW-019 customer entry contract (source-level)", () => {
     );
   });
 
+  it.each([
+    ["./ProjectsPage.tsx", "projects-page"],
+    ["./TaskRecordsPanel.tsx", "task-records-layout"],
+    ["./FirstFrameSelection.tsx", "first-frame-selection"],
+    ["./ShotCardEditor.tsx", "shot-table"],
+  ])("%s 仍有对应的工作台布局规则", (component, name) => {
+    expect(readSource(component)).toContain(name);
+    expect(readSource("./legacy-panels.css")).toContain(`.${name} {`);
+  });
+
   it("客户侧拆分样式不得包含管理域选择器", () => {
     // CW-019 延伸：拆分产物只服务客户 lane，任何 .admin- 选择器进入客户
     // 制品都算管理域样式泄漏。横幅注释也不得出现该字面量，避免误命中。

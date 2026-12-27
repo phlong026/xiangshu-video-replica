@@ -3644,6 +3644,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/control/replica-pipelines": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List Admin Replica Pipelines
+     * @description 全站一键复刻任务（管理端只读列表）：状态筛选 + 关键词检索 + 偏移分页。
+     */
+    get: operations["list_admin_replica_pipelines_api_control_replica_pipelines_get"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/control/analysis-parse-stats": {
     parameters: {
       query?: never;
@@ -4433,7 +4453,7 @@ export interface paths {
      * @description 价格试算（只读）：输入客户（可选）、业务、数量，输出原价、命中折扣、
      *     实扣积分、折合金额、我方成本与毛利。
      *
-     *     计算必须调用与结算同一套计价函数（``retail_snapshot``），前端不复刻公式
+     *     计算必须调用与结算同一套计价函数（``RetailPrice.snapshot``），前端不复刻公式
      *     （方案 P1 验收：试算与实际扣费一致）。写契约仅用于留痕与幂等——本接口
      *     不落任何业务数据。
      */
@@ -9858,26 +9878,16 @@ export interface components {
     AnalysisTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
       error_message: string | null;
-      /** Failure Phase */
-      failure_phase: string | null;
       /** Retryable */
       retryable: boolean;
-      /** Request Id */
-      request_id: string | null;
       /** Created At */
       created_at: string;
       /** Updated At */
@@ -9886,6 +9896,16 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Failure Phase */
+      failure_phase: string | null;
+      /** Request Id */
+      request_id: string | null;
     };
     /** AnnouncementCreateRequest */
     AnnouncementCreateRequest: {
@@ -10052,6 +10072,55 @@ export interface components {
       /** Content Type */
       content_type: string | null;
     };
+    /** AuditLogItem */
+    AuditLogItem: {
+      /** Event Id */
+      event_id: string;
+      /** Event Type */
+      event_type: string;
+      /** Actor User Id */
+      actor_user_id: string;
+      /** Actor Username */
+      actor_username: string;
+      /** Target User Id */
+      target_user_id: string;
+      /** Target Username */
+      target_username: string;
+      /** Source Document Type */
+      source_document_type: string;
+      /** Source Document Ref */
+      source_document_ref: string;
+      /** Reason */
+      reason: string;
+      /** Request Id */
+      request_id: string;
+      /** Created At */
+      created_at: string;
+      /** Change Subject */
+      change_subject: string | null;
+      /** Old Unit Price Fen */
+      old_unit_price_fen: number | null;
+      /** New Unit Price Fen */
+      new_unit_price_fen: number | null;
+      /** Change Detail */
+      change_detail: {
+        [key: string]: unknown;
+      } | null;
+      /** Sensitive */
+      sensitive: boolean;
+      /** Target Company Name */
+      target_company_name: string;
+      /** Event Label */
+      event_label: string;
+      /** Event Group */
+      event_group: string;
+      /** Event Group Label */
+      event_group_label: string;
+      /** Target Label */
+      target_label: string;
+      /** Change Summary */
+      change_summary: string;
+    };
     /** AuditLogResponse */
     AuditLogResponse: {
       /** Id */
@@ -10156,6 +10225,17 @@ export interface components {
        */
       refunded_credits: number;
     };
+    /** BatchDelivery */
+    BatchDelivery: {
+      /** Id */
+      id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
+      /** Tasks */
+      tasks: components["schemas"]["DeliveryTask"][];
+    };
     /** BatchProgress */
     BatchProgress: {
       /** Total Count */
@@ -10177,6 +10257,10 @@ export interface components {
     BatchResult: {
       /** Id */
       id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
       /** Project Id */
       project_id?: string | null;
       /** Project Name */
@@ -10185,10 +10269,6 @@ export interface components {
       prompt_version_id: string;
       /** Status */
       status: string;
-      /** Quantity */
-      quantity: number;
-      /** Stale */
-      stale: boolean;
       /** Display Name */
       display_name?: string | null;
       /** Source Batch Id */
@@ -10202,8 +10282,8 @@ export interface components {
        * @default replica
        */
       creation_kind: string;
-      progress: components["schemas"]["BatchProgress"];
-      credits?: components["schemas"]["BatchCredits"];
+      /** Stale */
+      stale: boolean;
       /** Tasks */
       tasks: components["schemas"]["TaskResult"][];
     };
@@ -10802,26 +10882,10 @@ export interface components {
     CharacterSheetTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string | null;
-      /** Identity Id */
-      identity_id: string | null;
-      /** Operation */
-      operation: string;
-      /** Display Name */
-      display_name: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Identity Id */
-      result_identity_id: string | null;
-      /** Result Version Id */
-      result_version_id: string | null;
-      /** Result */
-      result: {
-        [key: string]: unknown;
-      } | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -10836,6 +10900,22 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string | null;
+      /** Identity Id */
+      identity_id: string | null;
+      /** Operation */
+      operation: string;
+      /** Display Name */
+      display_name: string;
+      /** Result Identity Id */
+      result_identity_id: string | null;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Result */
+      result: {
+        [key: string]: unknown;
+      } | null;
     };
     /** CharacterVersion */
     CharacterVersion: {
@@ -11822,6 +11902,35 @@ export interface components {
       /** Display Name */
       display_name: string;
     };
+    /** CustomerSessionListItem */
+    CustomerSessionListItem: {
+      /** Session Id */
+      session_id: string;
+      /** User Id */
+      user_id: string;
+      /** Username */
+      username: string;
+      /** Device Id */
+      device_id: string;
+      /** Session Epoch */
+      session_epoch: number;
+      /** Lease Until */
+      lease_until: string;
+      /** Last Heartbeat At */
+      last_heartbeat_at: string;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Device Name */
+      device_name: string;
+      /** Platform */
+      platform: string;
+      /** Slot No */
+      slot_no: number;
+      /** Device Status */
+      device_status: string;
+    };
     /** CustomerSignupRequest */
     CustomerSignupRequest: {
       /** Username */
@@ -11891,6 +12000,17 @@ export interface components {
       external_order_ref?: string | null;
       /** Recipient Ref */
       recipient_ref?: string | null;
+    };
+    /** DeliveryTask */
+    DeliveryTask: {
+      /** Status */
+      status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
     };
     /** DeploymentSettings */
     DeploymentSettings: {
@@ -12440,7 +12560,8 @@ export interface components {
         | "CHARACTER_VIEW_IMAGE"
         | "SOURCE_FRAME_AI_SCORE"
         | "SOURCE_FRAME_PROCESS"
-        | "ANALYSIS";
+        | "ANALYSIS"
+        | "REPLICA_PIPELINE";
       /** Error Code */
       error_code?: string | null;
       /** Threshold Percent */
@@ -12452,26 +12573,10 @@ export interface components {
     FirstFrameTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
       /** Status */
       status: string;
-      /**
-       * Stage
-       * @enum {string}
-       */
-      stage:
-        | "QUEUED"
-        | "PREPARING"
-        | "GENERATING"
-        | "VERIFYING"
-        | "SUCCEEDED"
-        | "FAILED"
-        | "NEEDS_REVIEW";
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -12486,6 +12591,22 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /**
+       * Stage
+       * @enum {string}
+       */
+      stage:
+        | "QUEUED"
+        | "PREPARING"
+        | "GENERATING"
+        | "VERIFYING"
+        | "SUCCEEDED"
+        | "FAILED"
+        | "NEEDS_REVIEW";
+      /** Result Version Id */
+      result_version_id: string | null;
     };
     /** ForgotPasswordRequest */
     ForgotPasswordRequest: {
@@ -12552,28 +12673,20 @@ export interface components {
     GenerationBatchListItem: {
       /** Id */
       id: string;
+      /** Quantity */
+      quantity: number;
+      progress: components["schemas"]["BatchProgress"];
+      credits?: components["schemas"]["BatchCredits"];
       /** Project Id */
       project_id?: string | null;
       /** Project Name */
       project_name: string;
-      /** Created By User Id */
-      created_by_user_id: string;
-      /** Created By Display Name */
-      created_by_display_name: string;
       /** Prompt Version Id */
       prompt_version_id: string;
       /** Status */
       status: string;
-      /** Quantity */
-      quantity: number;
-      /** Created At */
-      created_at: string;
-      /** Updated At */
-      updated_at: string;
       /** Display Name */
       display_name?: string | null;
-      /** Replica Pipeline Id */
-      replica_pipeline_id?: string | null;
       /** Source Batch Id */
       source_batch_id?: string | null;
       /** Source Task Id */
@@ -12585,8 +12698,16 @@ export interface components {
        * @default replica
        */
       creation_kind: string;
-      progress: components["schemas"]["BatchProgress"];
-      credits?: components["schemas"]["BatchCredits"];
+      /** Created By User Id */
+      created_by_user_id: string;
+      /** Created By Display Name */
+      created_by_display_name: string;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Replica Pipeline Id */
+      replica_pipeline_id?: string | null;
       /** Total Estimated Cost */
       total_estimated_cost: number | null;
       /** Total Actual Cost */
@@ -12743,8 +12864,6 @@ export interface components {
     GenerationReconcileOperationResponse: {
       /** Id */
       id: string;
-      /** Task Id */
-      task_id: string;
       /** Status */
       status: string;
       /** Attempt */
@@ -12763,6 +12882,8 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Task Id */
+      task_id: string;
     };
     /**
      * GenerationRecordCount
@@ -13473,6 +13594,34 @@ export interface components {
        * @default email
        */
       channel: "email" | null;
+    };
+    /**
+     * OffsetPage
+     * @description 只用于四字段一致的后台列表。窗口边界和总数来源仍由查询决定。
+     */
+    OffsetPage_AuditLogItem_: {
+      /** Items */
+      items: components["schemas"]["AuditLogItem"][];
+      /** Total */
+      total: number;
+      /** Limit */
+      limit: number;
+      /** Offset */
+      offset: number;
+    };
+    /**
+     * OffsetPage
+     * @description 只用于四字段一致的后台列表。窗口边界和总数来源仍由查询决定。
+     */
+    OffsetPage_CustomerSessionListItem_: {
+      /** Items */
+      items: components["schemas"]["CustomerSessionListItem"][];
+      /** Total */
+      total: number;
+      /** Limit */
+      limit: number;
+      /** Offset */
+      offset: number;
     };
     /** OperationEstimateRequest */
     OperationEstimateRequest: {
@@ -14793,6 +14942,143 @@ export interface components {
       /** Replace Device Id */
       replace_device_id: string;
     };
+    /** ReplicaAttempt */
+    ReplicaAttempt: {
+      /** Key */
+      key: string;
+      /** Characterversionid */
+      characterVersionId: string;
+    };
+    /** ReplicaCandidate */
+    ReplicaCandidate: {
+      /** Assetid */
+      assetId: string;
+      /**
+       * State
+       * @enum {string}
+       */
+      state: "unchecked" | "passed" | "rejected";
+      /** Issuecodes */
+      issueCodes: string[];
+      /** Issues */
+      issues: string[];
+    };
+    /** ReplicaDetail */
+    ReplicaDetail: {
+      /** Id */
+      id: string;
+      /** Projectid */
+      projectId: string | null;
+      /** Characterversionid */
+      characterVersionId: string;
+      /** Platform */
+      platform: string;
+      /** Videoid */
+      videoId: string | null;
+      /** Title */
+      title: string;
+      /** Sourcetitle */
+      sourceTitle: string | null;
+      /** Durationseconds */
+      durationSeconds: number | null;
+      /** Status */
+      status: string;
+      /** Stage */
+      stage: string;
+      /** Createdat */
+      createdAt: string;
+      /** Updatedat */
+      updatedAt: string;
+      /** Batchid */
+      batchId: string | null;
+      progress: components["schemas"]["ReplicaProgress"];
+      /** Deliverablecount */
+      deliverableCount?: number;
+      /** Quantity */
+      quantity?: number | null;
+      /** Canregenerate */
+      canRegenerate?: boolean;
+      /** Reviewstate */
+      reviewState?: string;
+      /** Coverurl */
+      coverUrl?: string;
+      /** Sourceframeassetid */
+      sourceFrameAssetId?: string;
+      failure?: components["schemas"]["ReplicaFailure"];
+      firstFrame?: components["schemas"]["ReplicaFirstFrame"];
+      delivery?: components["schemas"]["BatchDelivery"];
+      /** Awaitingsince */
+      awaitingSince: string | null;
+      /** Stagedetail */
+      stageDetail: {
+        [key: string]: unknown;
+      };
+      /** Totalquoteconfirmed */
+      totalQuoteConfirmed: boolean;
+      /** Quoteready */
+      quoteReady: boolean;
+      feeSummary: components["schemas"]["ReplicaFees"];
+      acceptedAttempt?: components["schemas"]["ReplicaAttempt"];
+      /** Promptversionid */
+      promptVersionId?: string;
+      /** Firstframeassetid */
+      firstFrameAssetId?: string;
+      /** Prompttext */
+      promptText?: string;
+      /** Scripttext */
+      scriptText?: string;
+      /** Resolution */
+      resolution?: string | null;
+      /** Pricetier */
+      priceTier?: string | null;
+      /** Unitcredits */
+      unitCredits?: number | null;
+      /** Estimatedcredits */
+      estimatedCredits?: number | null;
+      /** Maxcredits */
+      maxCredits?: number | null;
+      /** Estimatedpricefen */
+      estimatedPriceFen?: number | null;
+      /** Fingerprint */
+      fingerprint?: string | null;
+      /** Frozenat */
+      frozenAt?: string | null;
+    };
+    /** ReplicaFailure */
+    ReplicaFailure: {
+      /** Code */
+      code: string;
+      /** Message */
+      message: string;
+      /** Retryable */
+      retryable: boolean;
+    };
+    /** ReplicaFees */
+    ReplicaFees: {
+      /** Settledcredits */
+      settledCredits: number;
+      /** Reservedcredits */
+      reservedCredits: number;
+      /** Newcredits */
+      newCredits: number;
+    };
+    /** ReplicaFirstFrame */
+    ReplicaFirstFrame: {
+      /** Substage */
+      substage: string;
+      /** Generatedcount */
+      generatedCount: number;
+      /** Checkedcount */
+      checkedCount: number;
+      /** Passedcount */
+      passedCount: number;
+      /** Candidatesversionid */
+      candidatesVersionId: string | null;
+      /** Candidates */
+      candidates: components["schemas"]["ReplicaCandidate"][];
+      /** Reviewstate */
+      reviewState?: string;
+    };
     /** ReplicaGuideSeenRequest */
     ReplicaGuideSeenRequest: {
       /**
@@ -14800,6 +15086,15 @@ export interface components {
        * @default false
        */
       previously_seen: boolean;
+    };
+    /** ReplicaPage */
+    ReplicaPage: {
+      /** Items */
+      items: components["schemas"]["ReplicaSummary"][];
+      /** Nextcursor */
+      nextCursor: string | null;
+      /** Total */
+      total: number;
     };
     /** ReplicaPipelineConfirmRequest */
     ReplicaPipelineConfirmRequest: {
@@ -14855,30 +15150,29 @@ export interface components {
       /** Duration Ms */
       duration_ms: number;
     };
+    /** ReplicaProgress */
+    ReplicaProgress: {
+      /** Step */
+      step: number;
+      /** Total */
+      total: number;
+      /** Label */
+      label: string;
+    };
     /** ReplicaPromptTaskResponse */
     ReplicaPromptTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
       error_message: string | null;
-      /** Failure Phase */
-      failure_phase: string | null;
       /** Retryable */
       retryable: boolean;
-      /** Request Id */
-      request_id: string | null;
       /** Created At */
       created_at: string;
       /** Updated At */
@@ -14887,8 +15181,21 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Result Version Id */
+      result_version_id: string | null;
+      /** Failure Phase */
+      failure_phase: string | null;
+      /** Request Id */
+      request_id: string | null;
     };
-    /** ReplicaPromptVersionResponse */
+    /**
+     * ReplicaPromptVersionResponse
+     * @description 保留已发布的 OpenAPI 类型名。
+     */
     ReplicaPromptVersionResponse: {
       /** Id */
       id: string;
@@ -14908,6 +15215,50 @@ export interface components {
       created_by_user_id: string | null;
       /** Created At */
       created_at: string;
+    };
+    /** ReplicaSummary */
+    ReplicaSummary: {
+      /** Id */
+      id: string;
+      /** Projectid */
+      projectId: string | null;
+      /** Characterversionid */
+      characterVersionId: string;
+      /** Platform */
+      platform: string;
+      /** Videoid */
+      videoId: string | null;
+      /** Title */
+      title: string;
+      /** Sourcetitle */
+      sourceTitle: string | null;
+      /** Durationseconds */
+      durationSeconds: number | null;
+      /** Status */
+      status: string;
+      /** Stage */
+      stage: string;
+      /** Createdat */
+      createdAt: string;
+      /** Updatedat */
+      updatedAt: string;
+      /** Batchid */
+      batchId: string | null;
+      progress: components["schemas"]["ReplicaProgress"];
+      /** Deliverablecount */
+      deliverableCount?: number;
+      /** Quantity */
+      quantity?: number | null;
+      /** Canregenerate */
+      canRegenerate?: boolean;
+      /** Reviewstate */
+      reviewState?: string;
+      /** Coverurl */
+      coverUrl?: string;
+      /** Sourceframeassetid */
+      sourceFrameAssetId?: string;
+      failure?: components["schemas"]["ReplicaFailure"];
+      firstFrame?: components["schemas"]["ReplicaFirstFrame"];
     };
     /** ReplicaTotalQuoteRequest */
     ReplicaTotalQuoteRequest: {
@@ -15193,15 +15544,10 @@ export interface components {
     ScriptFromAudioTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Source Asset Id */
-      source_asset_id: string;
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      result: components["schemas"]["ScriptFromAudioResult"] | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -15216,6 +15562,11 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Source Asset Id */
+      source_asset_id: string;
+      result: components["schemas"]["ScriptFromAudioResult"] | null;
       /** Charged Credits */
       charged_credits?: number | null;
     };
@@ -15301,6 +15652,24 @@ export interface components {
     ScriptRewriteTaskResponse: {
       /** Id */
       id: string;
+      /** Status */
+      status: string;
+      /** Attempt */
+      attempt: number;
+      /** Error Code */
+      error_code: string | null;
+      /** Error Message */
+      error_message: string | null;
+      /** Retryable */
+      retryable: boolean;
+      /** Created At */
+      created_at: string;
+      /** Updated At */
+      updated_at: string;
+      /** Started At */
+      started_at: string | null;
+      /** Completed At */
+      completed_at: string | null;
       /** Project Id */
       project_id: string;
       /** Identity Id */
@@ -15319,25 +15688,7 @@ export interface components {
        * @default
        */
       instructions: string;
-      /** Status */
-      status: string;
-      /** Attempt */
-      attempt: number;
       result: components["schemas"]["ScriptRewriteResult"] | null;
-      /** Error Code */
-      error_code: string | null;
-      /** Error Message */
-      error_message: string | null;
-      /** Retryable */
-      retryable: boolean;
-      /** Created At */
-      created_at: string;
-      /** Updated At */
-      updated_at: string;
-      /** Started At */
-      started_at: string | null;
-      /** Completed At */
-      completed_at: string | null;
     };
     /** SelectCharacterReferencesRequest */
     SelectCharacterReferencesRequest: {
@@ -15666,18 +16017,10 @@ export interface components {
     SourceFrameTaskResponse: {
       /** Id */
       id: string;
-      /** Project Id */
-      project_id: string;
-      /** Asset Id */
-      asset_id: string;
-      /** Timestamps Seconds */
-      timestamps_seconds: number[];
       /** Status */
       status: string;
       /** Attempt */
       attempt: number;
-      /** Result Version Id */
-      result_version_id: string | null;
       /** Error Code */
       error_code: string | null;
       /** Error Message */
@@ -15692,6 +16035,14 @@ export interface components {
       started_at: string | null;
       /** Completed At */
       completed_at: string | null;
+      /** Project Id */
+      project_id: string;
+      /** Asset Id */
+      asset_id: string;
+      /** Timestamps Seconds */
+      timestamps_seconds: number[];
+      /** Result Version Id */
+      result_version_id: string | null;
     };
     /** SourceImageQualityResult */
     SourceImageQualityResult: {
@@ -16078,20 +16429,22 @@ export interface components {
     };
     /** TaskResult */
     TaskResult: {
-      /** Id */
-      id: string;
       /** Status */
       status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
+      /** Id */
+      id: string;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */
       quality_status: string;
       /** Quality Issue Codes */
       quality_issue_codes: string[];
-      /** Result Asset Id */
-      result_asset_id: string | null;
-      /** Direct Result Available */
-      direct_result_available: boolean;
       /** Stage */
       stage: string;
       /** Provider */
@@ -16122,8 +16475,6 @@ export interface components {
       duration_seconds: number | null;
       /** Retry Of Task Id */
       retry_of_task_id: string | null;
-      /** Superseded By Task Id */
-      superseded_by_task_id: string | null;
       /** Superseded At */
       superseded_at: string | null;
       /** Retry Reason */
@@ -16144,20 +16495,22 @@ export interface components {
     };
     /** TaskSummary */
     TaskSummary: {
-      /** Id */
-      id: string;
       /** Status */
       status: string;
+      /** Result Asset Id */
+      result_asset_id: string | null;
+      /** Direct Result Available */
+      direct_result_available: boolean;
+      /** Superseded By Task Id */
+      superseded_by_task_id: string | null;
+      /** Id */
+      id: string;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */
       quality_status: string;
       /** Quality Issue Codes */
       quality_issue_codes: string[];
-      /** Result Asset Id */
-      result_asset_id: string | null;
-      /** Direct Result Available */
-      direct_result_available: boolean;
       /** Stage */
       stage: string;
       /** Provider */
@@ -16188,8 +16541,6 @@ export interface components {
       duration_seconds: number | null;
       /** Retry Of Task Id */
       retry_of_task_id: string | null;
-      /** Superseded By Task Id */
-      superseded_by_task_id: string | null;
       /** Superseded At */
       superseded_at: string | null;
       /** Retry Reason */
@@ -16630,7 +16981,10 @@ export interface components {
       /** Created At */
       created_at: string;
     };
-    /** VersionResult */
+    /**
+     * VersionResult
+     * @description 保留已发布的 OpenAPI 类型名。
+     */
     VersionResult: {
       /** Id */
       id: string;
@@ -17888,7 +18242,8 @@ export interface operations {
           | "SOURCE_FRAME"
           | "ORAL_VIDEO"
           | "ORAL_AVATAR"
-          | "ORAL_VOICE";
+          | "ORAL_VOICE"
+          | "REPLICA_PIPELINE";
         task_id: string;
       };
       cookie?: never;
@@ -25640,6 +25995,42 @@ export interface operations {
       };
     };
   };
+  list_admin_replica_pipelines_api_control_replica_pipelines_get: {
+    parameters: {
+      query?: {
+        status?: string | null;
+        q?: string | null;
+        limit?: number;
+        offset?: number;
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            [key: string]: unknown;
+          };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
   read_analysis_parse_stats_api_control_analysis_parse_stats_get: {
     parameters: {
       query?: never;
@@ -26050,9 +26441,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_CustomerSessionListItem_"];
         };
       };
       /** @description Validation Error */
@@ -26087,9 +26476,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_CustomerSessionListItem_"];
         };
       };
       /** @description Validation Error */
@@ -27534,9 +27921,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["ReplicaPage"];
         };
       };
       /** @description Validation Error */
@@ -27799,7 +28184,9 @@ export interface operations {
   };
   read_replica_pipeline_api_viral_replica_pipelines__pipeline_id__get: {
     parameters: {
-      query?: never;
+      query?: {
+        include_delivery?: boolean;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;
@@ -27817,9 +28204,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["ReplicaDetail"];
         };
       };
       /** @description Validation Error */
@@ -30021,9 +30406,7 @@ export interface operations {
           [name: string]: unknown;
         };
         content: {
-          "application/json": {
-            [key: string]: unknown;
-          };
+          "application/json": components["schemas"]["OffsetPage_AuditLogItem_"];
         };
       };
       /** @description Validation Error */

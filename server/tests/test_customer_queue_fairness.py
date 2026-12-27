@@ -236,6 +236,23 @@ def fair_state(fair_dsn: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 # ---------------------------------------------------------------------------
 
 
+def test_no_claim_still_rotates_eight_oldest_cursors(fair_state: str) -> None:
+    users = [f"user-{i}" for i in range(1, 11)]
+    _seed(
+        fair_state,
+        user_ids=users,
+        tasks_per_user=0,
+        cursor_age_hours={user: i for i, user in enumerate(users, 1)},
+    )
+    assert _acquire(fair_state, "idle-worker") is None
+    with psycopg.connect(fair_state) as conn:
+        rows = conn.execute(
+            "SELECT user_id, running_tasks_count FROM user_queue_cursors "
+            "WHERE last_dispatched_at > now() - interval '1 minute' ORDER BY user_id"
+        ).fetchall()
+        assert rows == [(user, 0) for user in sorted(users[2:])]
+
+
 def test_fair_queue_disabled_keeps_global_fifo(fair_state: str) -> None:
     """Switch FALSE: the legacy global FIFO works with no cursor rows at all
     (a user with no cursor must still be served — the old behavior)."""

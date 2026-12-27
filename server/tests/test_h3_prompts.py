@@ -240,35 +240,29 @@ def test_confirmed_first_frame_sources_preserve_scene_replacement_flag(monkeypat
 
     from app import generation
 
-    monkeypatch.setattr(generation, "require_confirmed_first_frame", lambda *args, **kwargs: None)
-
-    # 历史版本放开：候选版本按 selection 指向的 id 查询（不再回落最新版本），
-    # 本测试让 selection 指向 candidates-v1，并让连接返回它的 payload。
-    candidates_row = {
-        "id": "candidates-v1",
-        "payload_json": json.dumps({"replace_scene": True}),
-    }
-    monkeypatch.setattr(
-        generation,
-        "latest_version",
-        lambda _conn, project_id, kind: {
+    rows = {
+        "first_frame_selection": {
             "id": "selection-v1",
-            "payload_json": json.dumps({"first_frame_candidates_version_id": "candidates-v1"}),
+            "payload_json": json.dumps(
+                {
+                    "first_frame_candidates_version_id": "candidates-v1",
+                    "first_frame_asset_id": "frame-1",
+                }
+            ),
         },
-    )
-
-    class _Cursor:
-        def fetchone(self):
-            return candidates_row
-
-    class _Conn:
-        """只承载 selection 指向的候选版本查询，其余 SQL 不参与本测试。"""
-
-        def execute(self, *_args, **_kwargs):
-            return _Cursor()
-
+        "first_frame_candidates": {
+            "id": "candidates-v1",
+            "payload_json": json.dumps(
+                {
+                    "replace_scene": True,
+                    "candidates": [{"asset_id": "frame-1", "quality": {"passed": True}}],
+                }
+            ),
+        },
+    }
+    monkeypatch.setattr(generation, "latest_versions", lambda *args: rows)
     sources = generation.confirmed_first_frame_sources(
-        _Conn(), project_id="project-1", first_frame_asset_id="frame-1"
+        object(), project_id="project-1", first_frame_asset_id="frame-1"
     )
 
     assert sources["first_frame_replace_scene"] is True
@@ -533,8 +527,8 @@ def test_project_preview_defaults_to_the_full_source(
     monkeypatch.setattr(generation, "require_project_access", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         generation,
-        "latest_version",
-        lambda *args, **kwargs: row if kwargs["kind"] == "shot_card" else None,
+        "latest_versions",
+        lambda *args: {"shot_card": row},
     )
     result = generation.preview_prompt_text(
         None,
@@ -589,9 +583,7 @@ def test_preview_uses_reviewed_shot_card_dialogue_including_explicit_silence(
             ),
         }
     monkeypatch.setattr(generation, "require_project_access", lambda *args, **kwargs: None)
-    monkeypatch.setattr(
-        generation, "latest_version", lambda *args, **kwargs: sources.get(kwargs["kind"])
-    )
+    monkeypatch.setattr(generation, "latest_versions", lambda *args: sources)
     result = generation.preview_prompt_text(
         None,
         project_id="project-1",
@@ -742,11 +734,13 @@ def test_compilation_freezes_review_inputs_and_revision_tracks_the_actual_prompt
     for name in (
         "require_not_auditor",
         "require_project_access",
-        "require_latest_version",
         "write_audit",
         "insert_audit",
     ):
         monkeypatch.setattr(generation, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        generation, "require_current_version", lambda *args, **kwargs: rows[kwargs["version_id"]]
+    )
     for name in ("version_stale_reasons", "shot_card_stale_reasons"):
         monkeypatch.setattr(generation, name, lambda *args, **kwargs: [])
     monkeypatch.setattr(

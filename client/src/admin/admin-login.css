@@ -52,34 +52,6 @@
   line-height: 1.8;
 }
 
-.admin-login__points {
-  display: grid;
-  gap: 10px;
-  margin: 0;
-  padding: 0;
-  color: var(--admin-copy-faint);
-  font-size: var(--font-label);
-  line-height: 1.7;
-  list-style: none;
-}
-
-.admin-login__points li {
-  position: relative;
-  padding-left: 18px;
-}
-
-.admin-login__points li::before {
-  content: "";
-  position: absolute;
-  top: 8px;
-  left: 0;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--admin-accent);
-  opacity: 0.75;
-}
-
 .admin-login__card {
   display: grid;
   gap: 14px;
@@ -263,9 +235,5 @@
   .admin-login {
     grid-template-columns: minmax(0, 1fr);
     width: min(460px, 100%);
-  }
-
-  .admin-login__points {
-    display: none;
   }
 }

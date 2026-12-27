@@ -25,7 +25,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 from typing import Literal
@@ -42,10 +41,9 @@ from app.admin_auth_routes import (
     hash_admin_password,
 )
 from app.admin_permissions import EFFECTIVE_TEMPLATE_SQL
+from app.admin_write_contract import AdminService, transaction_now_iso, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
 from app.admin_write_contract import http_error as _http
-from app.admin_write_contract import transaction_now_iso, write_with_idempotency
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 
 router = APIRouter(prefix="/api/control/team", tags=["admin-team"])
 logger = logging.getLogger(__name__)
@@ -182,18 +180,18 @@ class TeamMemberPasswordRequest(AdminWriteRequest):
     )
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.get("/members")
 def list_team_members(actor: SuperAdminReader) -> dict[str, object]:
     """团队成员列表（超管专属）：含角色 / 启用状态 / 是否超管 / 最近登录。"""
     del actor
-    try:
-        with pg_transaction() as conn:
-            rows = conn.execute(
-                _MEMBER_SELECT + "WHERE u.role = ANY(%s) ORDER BY u.username, u.id",
-                (list(_TEAM_ROLES),),
-            ).fetchall()
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        rows = conn.execute(
+            _MEMBER_SELECT + "WHERE u.role = ANY(%s) ORDER BY u.username, u.id",
+            (list(_TEAM_ROLES),),
+        ).fetchall()
     return {"items": [_member_payload(row) for row in rows]}
 
 
@@ -240,26 +238,20 @@ def create_team_member(
             "VALUES (%s, %s, 1, clock_timestamp())",
             (user_id, password_hash),
         )
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'team.member.create', 'team_member', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                user_id,
-                json.dumps(
-                    {
-                        "username": username,
-                        "role": body.role,
-                        "template": body.template,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="team.member.create",
+            entity_type="team_member",
+            entity_id=user_id,
+            metadata={
+                "username": username,
+                "role": body.role,
+                "template": body.template,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "team member created: user=%s username=%s role=%s actor=%s request=%s",
@@ -271,16 +263,7 @@ def create_team_member(
         )
         return _load_member(conn, user_id) | {"request_id": request_id}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=201,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business, success_status=201)
 
 
 @router.patch("/members/{user_id}")
@@ -348,32 +331,26 @@ def update_team_member(
             "admin_template = %s WHERE id = %s",
             (new_display_name, new_active, new_super, new_template, user_id),
         )
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'team.member.update', 'team_member', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                user_id,
-                json.dumps(
-                    {
-                        "old_display_name": before["display_name"],
-                        "new_display_name": new_display_name,
-                        "old_is_active": before["is_active"],
-                        "new_is_active": bool(new_active),
-                        "old_is_super_admin": before["is_super_admin"],
-                        "new_is_super_admin": bool(new_super),
-                        "old_template": before["template"],
-                        "new_template": new_template,
-                        "revoked_sessions": revoked_sessions,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="team.member.update",
+            entity_type="team_member",
+            entity_id=user_id,
+            metadata={
+                "old_display_name": before["display_name"],
+                "new_display_name": new_display_name,
+                "old_is_active": before["is_active"],
+                "new_is_active": bool(new_active),
+                "old_is_super_admin": before["is_super_admin"],
+                "new_is_super_admin": bool(new_super),
+                "old_template": before["template"],
+                "new_template": new_template,
+                "revoked_sessions": revoked_sessions,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "team member updated: user=%s active=%s super=%s revoked_sessions=%d "
@@ -387,16 +364,7 @@ def update_team_member(
         )
         return _load_member(conn, user_id) | {"request_id": request_id}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)
 
 
 @router.post("/members/{user_id}/password")
@@ -442,25 +410,19 @@ def reset_team_member_password(
         # 密码一换，旧会话就是「旧凭据签发的会话」——全部吊销，与
         # recover_admin_password 的语义一致。
         revoked_sessions = _revoke_all_sessions(conn, user_id, revoked_at=db_now)
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, 'team.member.password_reset', 'team_member', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                user_id,
-                # 不记密码哈希/版本外的任何凭据材料；审计回答「谁在何时重置了谁」。
-                json.dumps(
-                    {
-                        "revoked_sessions": revoked_sessions,
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="team.member.password_reset",
+            entity_type="team_member",
+            entity_id=user_id,
+            # 不记密码哈希/版本外的任何凭据材料；审计回答「谁在何时重置了谁」。
+            metadata={
+                "revoked_sessions": revoked_sessions,
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         logger.info(
             "team member password reset: user=%s revoked_sessions=%d actor=%s request=%s",
@@ -471,13 +433,4 @@ def reset_team_member_password(
         )
         return {"user_id": user_id, "revoked_sessions": revoked_sessions, "request_id": request_id}
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)

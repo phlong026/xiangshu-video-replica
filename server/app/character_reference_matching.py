@@ -27,11 +27,7 @@ from app.character_identity import (
 from app.character_policy import identity_values_are_current
 from app.db_portable import BusinessConnection, BusinessRow
 from app.permissions import require_not_auditor, require_project_access
-from app.source_frames import (
-    SOURCE_FRAME_CANDIDATES_KIND,
-    SOURCE_FRAME_SELECTION_KIND,
-    latest_version,
-)
+from app.source_frames import current_source_frame_selection
 
 logger = logging.getLogger(__name__)
 
@@ -407,22 +403,14 @@ def current_source_selection(
     *,
     project_id: str,
 ) -> dict[str, object]:
-    selection = latest_version(conn, project_id, SOURCE_FRAME_SELECTION_KIND)
-    candidates = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
-    if selection is None or candidates is None:
-        raise reference_error(
-            409,
-            "SOURCE_FRAME_SELECTION_REQUIRED",
-            "请先确认源画面。",
-        )
-    payload = decode_object(selection["payload_json"])
-    if payload.get("source_frame_candidates_version_id") != str(candidates["id"]):
-        raise reference_error(
-            409,
-            "SOURCE_FRAME_SELECTION_STALE",
-            "请从最新候选中重新确认源画面。",
-        )
-    return payload | {"id": str(selection["id"])}
+    selection, _ = current_source_frame_selection(
+        conn,
+        project_id=project_id,
+        decode=decode_object,
+        required="请先确认源画面。",
+        stale="请从最新候选中重新确认源画面。",
+    )
+    return selection
 
 
 def parse_source_frame_features(selection: dict[str, object]) -> SourceFrameFeatures:

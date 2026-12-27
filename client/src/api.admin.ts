@@ -19,21 +19,47 @@ import {
   clearAdminCsrfToken,
   getAdminCsrfToken,
   notifyAdminSessionExpired,
+  type OffsetPage,
+  type OptionalFields,
+  type TrainingMaterialFolder as PublicTrainingFolder,
+  type RequiredFields,
   resolveManagedMediaUrl,
   setAdminCsrfToken,
 } from "./api";
 import { apiBaseUrl } from "./apiBase";
+import {
+  type AdjustmentFilters,
+  adjustmentQuery,
+  type CamelFields,
+  type ConfirmationPath,
+  type EmptyItem,
+  type GenerationRecordFilters,
+  type GenerationRecordListOptions,
+  generationRecordsPath,
+  getPath,
+  type ItemPath,
+  itemPath,
+  type NonNullFields,
+  type QueryFields,
+  type QueryOptions,
+  type Route,
+} from "./apiQuery";
 import { createControlRequest } from "./controlRequest";
+import type { components } from "./generated/api";
 
-export async function getCustomerPricing(): Promise<CustomerPricing> {
-  const response = await requestControl(
-    "/api/control/settings/customer-pricing",
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取积分价格失败");
-  return (await response.json()) as CustomerPricing;
-}
+type Schema = components["schemas"];
+// 管理写入统一注入确认和操作原因，表单只提供业务字段。
+type AdminFields<T> = Omit<T, keyof Schema["AdminWriteContract"]>;
+type AdminForm<T> = CamelFields<AdminFields<T>> & {
+  reason: Schema["AdminWriteContract"]["reason"];
+  idempotencyKey?: string;
+};
+
+export const getCustomerPricing = adminGet<CustomerPricing>(
+  "/api/control/settings/customer-pricing",
+  "读取积分价格失败",
+  adminJson,
+);
 
 export function updateCustomerPricing(
   config: CustomerCreditConfig,
@@ -41,7 +67,7 @@ export function updateCustomerPricing(
   reason: string,
   idempotencyKey: string,
 ): Promise<CustomerPricing> {
-  return adminWrite<CustomerPricing>(
+  return adminWrite(
     "/api/control/settings/customer-pricing",
     { config, expected_version: expectedVersion },
     reason,
@@ -52,18 +78,11 @@ export function updateCustomerPricing(
 }
 
 /** 充值套餐的写入草稿（管理端新建/更新共用；客户侧类型同名复用）。 */
-export type RechargePackageDraft = {
-  name: string;
-  amount_fen: number;
-  credits: number;
-  /** 折扣率 4 位小数字符串（如 "0.9000"）；null = 无折扣档位。 */
-  discount_rate: string | null;
-  discount_interfaces: string[];
-  sort_order: number;
-  available_from?: string | null;
-  available_to?: string | null;
-  is_active: boolean;
-};
+// 折扣率为四位小数字符串，null 表示无折扣档位。
+export type RechargePackageDraft = RequiredFields<
+  Omit<AdminFields<Schema["RechargePackageWrite"]>, "discount_rate">,
+  "discount_interfaces"
+> & { discount_rate: string | null };
 
 /** 管理端套餐列表（含停用行；GET /api/control/settings/recharge-packages）。 */
 export async function listRechargePackages(): Promise<
@@ -82,7 +101,7 @@ export function createRechargePackage(
   reason: string,
   idempotencyKey?: string,
 ): Promise<CustomerRechargePackage> {
-  return adminWrite<CustomerRechargePackage>(
+  return adminWrite(
     "/api/control/settings/recharge-packages",
     { ...draft },
     reason,
@@ -100,7 +119,7 @@ export function updateRechargePackage(
   reason: string,
   idempotencyKey?: string,
 ): Promise<CustomerRechargePackage> {
-  return adminWrite<CustomerRechargePackage>(
+  return adminWrite(
     `/api/control/settings/recharge-packages/${encodeURIComponent(packageId)}`,
     { ...draft, expected_version: expectedVersion },
     reason,
@@ -117,18 +136,13 @@ import type {
   ProviderName,
   ProviderTestResult,
 } from "./api";
-import type { components } from "./generated/api";
 
 export type CustomerPaymentSettings = Pick<ControlSettings, "billing" | "zpay">;
-export async function getCustomerPaymentSettings(): Promise<CustomerPaymentSettings> {
-  const response = await requestControl(
-    "/api/control/settings/customer-payments",
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取支付配置失败");
-  return response.json();
-}
+export const getCustomerPaymentSettings = adminGet<CustomerPaymentSettings>(
+  "/api/control/settings/customer-payments",
+  "读取支付配置失败",
+  adminJson,
+);
 export type WechatSelfCheckResult = {
   ok: boolean;
   code: string | null;
@@ -150,7 +164,7 @@ export type WechatSelfCheckResult = {
  * 掉了，才一直没被测试拦住。
  */
 export async function selfCheckWechatNative(): Promise<WechatSelfCheckResult> {
-  return adminWrite<WechatSelfCheckResult>(
+  return adminWrite(
     "/api/control/settings/customer-payments/wechat-native/self-check",
     {},
     "微信商户凭据自检",
@@ -172,13 +186,11 @@ export function updateCustomerPaymentBilling(
   );
 }
 export function updateCustomerPaymentZPay(
-  input: {
-    pid: string;
-    key?: string;
-    enabled_channels: Array<"alipay" | "wxpay">;
-    /** F4：换绑影响面显式确认（pid 变更/渠道收窄 + 在途单>0 时后端要求）。 */
-    rotation_acknowledged?: boolean;
-  },
+  // 换绑或渠道收窄且存在在途单时，后端要求显式确认影响面。
+  input: OptionalFields<
+    NonNullFields<AdminFields<Schema["ZPaySettingsUpdate"]>>,
+    "rotation_acknowledged"
+  >,
   reason: string,
   key?: string,
 ): Promise<ControlSettings["zpay"]> {
@@ -191,13 +203,7 @@ export function updateCustomerPaymentZPay(
     "PATCH",
   );
 }
-export type AccountCreditSummary = {
-  user_id: string;
-  available_credits: number;
-  reserved_credits: number;
-  total_consumed_credits: number;
-  software_consumed_credits: number;
-  other_consumed_credits: number;
+export type AccountCreditSummary = Omit<Schema["AccountSummary"], "tokens"> & {
   tokens: CustomerApiKey[];
 };
 export function reconcileAccountRecharge(
@@ -214,17 +220,11 @@ export function reconcileAccountRecharge(
     key,
   );
 }
-export async function getAccountCreditSummary(
-  userId: string,
-): Promise<AccountCreditSummary> {
-  const response = await requestControl(
-    `/api/control/customers/${encodeURIComponent(userId)}/account-summary`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取账号查账失败");
-  return response.json();
-}
+export const getAccountCreditSummary = adminGetById<AccountCreditSummary>(
+  "/api/control/customers/:id/account-summary",
+  "读取账号查账失败",
+  adminJson,
+);
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 const CSRF_HEADER = "X-Admin-CSRF";
@@ -346,6 +346,20 @@ const requestControl = createControlRequest({
   timeoutError: (message) => new AdminActivationError(message),
 });
 
+// 部分旧接口省略 method，只有 adminRead 显式指定 GET。
+async function adminJson<T>(
+  path: string,
+  fallback: string,
+  init: RequestInit = {},
+  timeoutMs?: number,
+): Promise<T> {
+  const response = await requestControl(path, init, timeoutMs);
+  if (!response.ok) {
+    throw await parseActivationError(response, fallback);
+  }
+  return response.json() as Promise<T>;
+}
+
 export async function adminWrite<T>(
   path: string,
   fields: Record<string, unknown>,
@@ -356,8 +370,9 @@ export async function adminWrite<T>(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
   const csrf = requireCsrfToken();
-  const response = await requestControl(
+  return adminJson(
     path,
+    fallback,
     {
       method,
       headers: {
@@ -368,62 +383,78 @@ export async function adminWrite<T>(
     },
     timeoutMs,
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, fallback);
-  }
-  return (await response.json()) as T;
 }
 
 export async function adminRead<T>(path: string, fallback: string): Promise<T> {
-  const response = await requestControl(path, { method: "GET" });
-  if (!response.ok) {
-    throw await parseActivationError(response, fallback);
-  }
-  return response.json() as Promise<T>;
+  return adminJson(path, fallback, { method: "GET" });
 }
 
-export interface AdminRechargeOrder {
-  id: string;
-  user_id: string;
-  username: string;
-  display_name?: string;
-  order_no: string;
-  status: "PENDING" | "PAID" | "FAILED" | "CLOSED";
-  amount_fen: number;
-  credits: number;
-  channel: string;
-  provider: string;
-  /** ZPay settles here; a WeChat Native order keeps it null by constraint. */
-  provider_trade_no: string | null;
-  /** WeChat Native's trade reference; null for every other provider. */
-  transaction_id: string | null;
-  created_at: string;
-  paid_at: string | null;
+// 只接收契约中仅需确认和原因的操作。
+function adminAction<T>(
+  path: ConfirmationPath<"post">,
+  fallback: string,
+  requireKey: true,
+): (id: string, reason: string, idempotencyKey: string) => Promise<T>;
+function adminAction<T>(
+  path: ConfirmationPath<"post">,
+  fallback: string,
+): (id: string, reason: string, idempotencyKey?: string) => Promise<T>;
+function adminAction<T>(path: ConfirmationPath<"post">, fallback: string) {
+  return async (id: string, reason: string, idempotencyKey?: string) =>
+    adminWrite<T>(itemPath(path, id), {}, reason, fallback, idempotencyKey);
 }
 
-export type AdminWalletTransaction =
-  components["schemas"]["ControlWalletTransaction"];
-
-interface AdminListPage<T> {
-  items: T[];
-  total: number;
-  limit: number;
-  offset: number;
+function adminFormAction<T>(
+  ...args:
+    | [ConfirmationPath<"delete">, string, "DELETE"]
+    | [ConfirmationPath<"post">, string, "POST"]
+) {
+  const [path, fallback, method] = args;
+  return async (input: {
+    id: string;
+    reason: string;
+    idempotencyKey?: string;
+  }) =>
+    adminWrite<T>(
+      itemPath(path, input.id),
+      {},
+      input.reason,
+      fallback,
+      input.idempotencyKey,
+      method,
+    );
 }
+
+// 旧接口保留省略 method 的读法，其余显式发 GET。
+function adminGet<T>(
+  path: Exclude<Route<"get">, ItemPath<"get">>,
+  message: string,
+  read: typeof adminRead = adminRead,
+) {
+  return () => read<T>(path, message);
+}
+
+function adminGetById<T>(
+  path: EmptyItem<"get">,
+  message: string,
+  read: typeof adminRead = adminRead,
+) {
+  return async (id: string) => read<T>(itemPath(path, id), message);
+}
+
+// provider_trade_no 只供 ZPay 使用，transaction_id 只供微信 Native 使用。
+export type AdminRechargeOrder = OptionalFields<
+  Schema["ControlRechargeOrder"],
+  "display_name"
+>;
+
+export type AdminWalletTransaction = Schema["ControlWalletTransaction"];
 
 export async function listAdminRechargeOrders(
-  options: {
+  options: Omit<QueryOptions<"/api/control/recharge-orders">, "status"> & {
     status?: string;
-    orderNo?: string;
-    userId?: string;
-    username?: string;
-    channel?: string;
-    createdFrom?: string;
-    createdTo?: string;
-    limit?: number;
-    offset?: number;
   } = {},
-): Promise<AdminListPage<AdminRechargeOrder>> {
+): Promise<OffsetPage<AdminRechargeOrder>> {
   const params = new URLSearchParams({
     limit: String(options.limit ?? 50),
     offset: String(options.offset ?? 0),
@@ -444,16 +475,10 @@ export async function listAdminRechargeOrders(
 }
 
 export async function listAdminWalletTransactions(
-  options: {
-    userId?: string;
-    username?: string;
+  options: Omit<QueryOptions<"/api/control/wallet-transactions">, "type"> & {
     type?: string;
-    createdFrom?: string;
-    createdTo?: string;
-    limit?: number;
-    offset?: number;
   } = {},
-): Promise<AdminListPage<AdminWalletTransaction>> {
+): Promise<OffsetPage<AdminWalletTransaction>> {
   const params = new URLSearchParams({
     limit: String(options.limit ?? 50),
     offset: String(options.offset ?? 0),
@@ -475,51 +500,34 @@ export async function listAdminWalletTransactions(
 // Session (T09)
 // ---------------------------------------------------------------------------
 
-export type AdminActorInfo = {
-  user_id: string;
-  username: string;
-  display_name: string;
-  role: string;
-  /**
-   * 服务端一律返回；类型上保持可选是为了不破坏只关心 role 的既有夹具。
-   * 界面只用它决定是否露出「团队与权限」——真正的拦截在服务端（403）。
-   */
-  is_super_admin?: boolean;
-  /** 角色模板与权限点（整改 T41）；旧服务端 / 夹具可能没有，缺失时按角色回退。 */
-  template?: string;
-  template_label?: string;
-  permissions?: string[];
-};
+// 旧会话缺少权限点时按角色回退。is_super_admin 只控制展示，服务端负责拦截。
+export type AdminActorInfo = OptionalFields<
+  Schema["AdminActorInfo"],
+  "is_super_admin" | "template" | "template_label" | "permissions"
+>;
 
-export type AdminExchangeResult = {
-  session_id: string;
-  expires_at: string;
-  csrf_token: string;
-  actor: AdminActorInfo;
-  auth_method: "exchange" | "password";
-};
+export type AdminExchangeResult = Omit<
+  Schema["ExchangeResponse"],
+  "actor" | "auth_method"
+> & { actor: AdminActorInfo; auth_method: "exchange" | "password" };
 
-export type AdminSessionInfo = {
-  session_id: string;
-  expires_at: string;
-  last_activity_at: string;
-  csrf_token: string | null;
-  actor: AdminActorInfo;
-  auth_method: "exchange" | "password";
-};
+export type AdminSessionInfo = RequiredFields<
+  Omit<Schema["AdminSessionInfo"], "actor" | "auth_method">,
+  "csrf_token"
+> & { actor: AdminActorInfo; auth_method: "exchange" | "password" };
 
 export async function loginAdminWithPassword(
   username: string,
   password: string,
 ): Promise<AdminExchangeResult> {
-  const response = await requestControl("/api/control/admin/session/password", {
-    method: "POST",
-    body: JSON.stringify({ username, password }),
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "后台登录失败");
-  }
-  const payload = (await response.json()) as AdminExchangeResult;
+  const payload = await adminJson<AdminExchangeResult>(
+    "/api/control/admin/session/password",
+    "后台登录失败",
+    {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    },
+  );
   setAdminCsrfToken(payload.csrf_token);
   return payload;
 }
@@ -527,27 +535,24 @@ export async function loginAdminWithPassword(
 export async function exchangeAdminSession(
   credential: string,
 ): Promise<AdminExchangeResult> {
-  const response = await requestControl("/api/control/admin/session/exchange", {
-    method: "POST",
-    body: JSON.stringify({ credential }),
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "管理登录失败");
-  }
-  const payload = (await response.json()) as AdminExchangeResult;
+  const payload = await adminJson<AdminExchangeResult>(
+    "/api/control/admin/session/exchange",
+    "管理登录失败",
+    {
+      method: "POST",
+      body: JSON.stringify({ credential }),
+    },
+  );
   // Memory only — never persisted (No-Go red line).
   setAdminCsrfToken(payload.csrf_token);
   return payload;
 }
 
 export async function fetchAdminSession(): Promise<AdminSessionInfo> {
-  const response = await requestControl("/api/control/admin/session", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取管理会话失败");
-  }
-  const payload = (await response.json()) as AdminSessionInfo;
+  const payload = await adminRead<AdminSessionInfo>(
+    "/api/control/admin/session",
+    "读取管理会话失败",
+  );
   if (payload.csrf_token) {
     setAdminCsrfToken(payload.csrf_token);
   } else {
@@ -640,12 +645,7 @@ export type ActivationCodeDevice = {
   revoked_at: string | null;
 };
 
-export type ActivationCodePage = {
-  items: ActivationCodeListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-};
+export type ActivationCodePage = OffsetPage<ActivationCodeListItem>;
 
 export type ActivationBatchResult = {
   batch_id: string;
@@ -739,7 +739,7 @@ export function getSoftwareLicenses(
 }
 
 export function issueSoftwareLicense(
-  fields: { authorization_years: number; activation_expires_at: string },
+  fields: AdminFields<Schema["IssueSoftwareLicense"]>,
   key: string,
 ) {
   return adminWrite<{ id: string }>(
@@ -776,29 +776,20 @@ export function revealSoftwareLicense(id: string, key: string) {
   );
 }
 
-export function renewSoftwareLicense(id: string, reason: string, key: string) {
-  return adminWrite<{ authorized_until: string }>(
-    `/api/control/software-licenses/${encodeURIComponent(id)}/renew`,
-    {},
-    reason,
-    "续费失败",
-    key,
-  );
-}
+export const renewSoftwareLicense = adminAction<{ authorized_until: string }>(
+  "/api/control/software-licenses/:id/renew",
+  "续费失败",
+  true,
+);
 
 export async function createActivationCodeBatch(
-  input: {
-    name: string;
-    face_value_fen: number;
-    credits: number;
-    quantity: number;
-    activation_expires_at: string;
-    confirm_grant?: boolean;
-    reason: string;
-  },
+  input: OptionalFields<
+    Omit<Schema["BatchCreateRequest"], "confirm">,
+    "confirm_grant"
+  >,
   idempotencyKey?: string,
 ): Promise<ActivationBatchResult> {
-  return adminWrite<ActivationBatchResult>(
+  return adminWrite(
     "/api/control/activation-code-batches",
     {
       name: input.name,
@@ -821,7 +812,7 @@ export async function generateActivationCodes(
   idempotencyKey?: string,
   autoIssue = false,
 ): Promise<ActivationGenerateResult> {
-  return adminWrite<ActivationGenerateResult>(
+  return adminWrite(
     `/api/control/activation-code-batches/${encodeURIComponent(batchId)}/generate`,
     autoIssue ? { quantity, auto_issue: true } : { quantity },
     reason,
@@ -830,19 +821,11 @@ export async function generateActivationCodes(
   );
 }
 
-export async function downloadActivationCodeExport(
-  exportId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationDownloadResult> {
-  return adminWrite<ActivationDownloadResult>(
-    `/api/control/activation-code-exports/${encodeURIComponent(exportId)}/download`,
-    {},
-    reason,
+export const downloadActivationCodeExport =
+  adminAction<ActivationDownloadResult>(
+    "/api/control/activation-code-exports/:id/download",
     "下载明文码失败",
-    idempotencyKey,
   );
-}
 
 export async function listActivationCodes({
   batch_id,
@@ -851,66 +834,31 @@ export async function listActivationCodes({
   include_archived,
   limit = 50,
   offset = 0,
-}: {
-  batch_id?: string;
-  status?: string;
-  /** 服务端搜索：匹配掩码码或绑定用户名（A9）。 */
-  search?: string;
-  /** C7：true 时回看已归档码（归档只隐藏，不删史）。 */
-  include_archived?: boolean;
-  limit?: number;
-  offset?: number;
-} = {}): Promise<ActivationCodePage> {
-  const query = new URLSearchParams();
-  if (batch_id) {
-    query.set("batch_id", batch_id);
-  }
-  if (status) {
-    query.set("status", status);
-  }
-  if (search) {
-    query.set("search", search);
-  }
-  if (include_archived) {
-    query.set("include_archived", "true");
-  }
-  query.set("limit", String(limit));
-  query.set("offset", String(offset));
-  const response = await requestControl(
-    `/api/control/activation-codes?${query}`,
-    { method: "GET" },
+}: QueryFields<"/api/control/activation-codes"> = {}): Promise<ActivationCodePage> {
+  return adminRead(
+    getPath("/api/control/activation-codes", {
+      batch_id,
+      status,
+      search,
+      include_archived: include_archived || undefined,
+      limit,
+      offset,
+    }),
+    "读取激活码列表失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取激活码列表失败");
-  }
-  return (await response.json()) as ActivationCodePage;
 }
 
-export async function revealActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeRevealResult> {
-  return adminWrite<ActivationCodeRevealResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/reveal`,
-    {},
-    reason,
-    "读取激活码失败",
-    idempotencyKey,
-  );
-}
+export const revealActivationCode = adminAction<ActivationCodeRevealResult>(
+  "/api/control/activation-codes/:id/reveal",
+  "读取激活码失败",
+);
 
 export async function deliverActivationCode(
   codeId: string,
-  input: {
-    channel: string;
-    external_order_ref?: string;
-    recipient_ref?: string;
-    reason: string;
-  },
+  input: NonNullFields<Omit<Schema["DeliverRequest"], "confirm">>,
   idempotencyKey?: string,
 ): Promise<ActivationDeliverResult> {
-  return adminWrite<ActivationDeliverResult>(
+  return adminWrite(
     `/api/control/activation-codes/${encodeURIComponent(codeId)}/deliver`,
     {
       channel: input.channel,
@@ -923,75 +871,30 @@ export async function deliverActivationCode(
   );
 }
 
-export async function suspendActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeMutationResult> {
-  return adminWrite<ActivationCodeMutationResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/suspend`,
-    {},
-    reason,
-    "暂停激活码失败",
-    idempotencyKey,
-  );
-}
+export const suspendActivationCode = adminAction<ActivationCodeMutationResult>(
+  "/api/control/activation-codes/:id/suspend",
+  "暂停激活码失败",
+);
 
-export async function resumeActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeMutationResult> {
-  return adminWrite<ActivationCodeMutationResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/resume`,
-    {},
-    reason,
-    "恢复激活码失败",
-    idempotencyKey,
-  );
-}
+export const resumeActivationCode = adminAction<ActivationCodeMutationResult>(
+  "/api/control/activation-codes/:id/resume",
+  "恢复激活码失败",
+);
 
-export async function revokeActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeMutationResult> {
-  return adminWrite<ActivationCodeMutationResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/revoke`,
-    {},
-    reason,
-    "作废激活码失败",
-    idempotencyKey,
-  );
-}
+export const revokeActivationCode = adminAction<ActivationCodeMutationResult>(
+  "/api/control/activation-codes/:id/revoke",
+  "作废激活码失败",
+);
 
-export async function archiveActivationCode(
-  codeId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ActivationCodeArchiveResult> {
-  return adminWrite<ActivationCodeArchiveResult>(
-    `/api/control/activation-codes/${encodeURIComponent(codeId)}/archive`,
-    {},
-    reason,
-    "删除激活码失败",
-    idempotencyKey,
-  );
-}
+export const archiveActivationCode = adminAction<ActivationCodeArchiveResult>(
+  "/api/control/activation-codes/:id/archive",
+  "删除激活码失败",
+);
 
-export async function approveDevicePairing(
-  pairingId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<PairingAdminResult> {
-  return adminWrite<PairingAdminResult>(
-    `/api/control/device-pairings/${encodeURIComponent(pairingId)}/approve`,
-    {},
-    reason,
-    "批准设备配对失败",
-    idempotencyKey,
-  );
-}
+export const approveDevicePairing = adminAction<PairingAdminResult>(
+  "/api/control/device-pairings/:id/approve",
+  "批准设备配对失败",
+);
 
 export async function replaceDeviceForPairing(
   pairingId: string,
@@ -999,7 +902,7 @@ export async function replaceDeviceForPairing(
   reason: string,
   idempotencyKey?: string,
 ): Promise<PairingAdminResult> {
-  return adminWrite<PairingAdminResult>(
+  return adminWrite(
     `/api/control/device-pairings/${encodeURIComponent(pairingId)}/replace-device`,
     { replace_device_id: replaceDeviceId },
     reason,
@@ -1113,11 +1016,7 @@ export interface CustomerListItem {
   low_balance?: boolean | null;
 }
 
-export interface CustomerListResponse {
-  items: CustomerListItem[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface CustomerListResponse extends OffsetPage<CustomerListItem> {
   attention_counts?: {
     low_balance: number | null;
     recent_failure: number;
@@ -1126,25 +1025,10 @@ export interface CustomerListResponse {
   low_balance_threshold?: number | null;
 }
 
-export interface CustomerListOptions {
-  userId?: string;
-  limit?: number;
-  offset?: number;
-  /** 关键字而非严格用户名：服务端同时匹配 username 与 display_name（公司名称）。 */
+// 负责人传 "none" 表示未分配，用户名同时匹配公司名称。
+export interface CustomerListOptions
+  extends Omit<QueryOptions<"/api/control/customers">, "username"> {
   username_filter?: string;
-  status?: string;
-  createdFrom?: string;
-  createdTo?: string;
-  balanceMin?: number;
-  balanceMax?: number;
-  /** 排序（方案 P1）：激活时间（默认）/ 累计充值 / 本月消耗 / 最近活跃。 */
-  sort?: "activated" | "recharge" | "month_consumed" | "last_active";
-  direction?: "asc" | "desc";
-  attention?: "low_balance" | "recent_failure" | "inactive" | "";
-  lowBalanceThreshold?: number;
-  /** 按标签 / 负责人筛选（整改 T30）；负责人传 "none" 表示未分配。 */
-  tag?: string;
-  ownerUserId?: string;
 }
 
 /**
@@ -1158,69 +1042,44 @@ export interface CustomerListOptions {
 export async function listCustomers(
   options: CustomerListOptions = {},
 ): Promise<CustomerListResponse> {
-  const params = new URLSearchParams();
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  if (options.username_filter) params.set("username", options.username_filter);
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.status) params.set("status", options.status);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  if (options.balanceMin !== undefined)
-    params.set("balance_min", String(options.balanceMin));
-  if (options.balanceMax !== undefined)
-    params.set("balance_max", String(options.balanceMax));
-  if (options.sort && options.sort !== "activated")
-    params.set("sort", options.sort);
-  if (options.direction) params.set("direction", options.direction);
-  if (options.attention) params.set("attention", options.attention);
-  if (options.lowBalanceThreshold !== undefined)
-    params.set("low_balance_threshold", String(options.lowBalanceThreshold));
-  if (options.tag) params.set("tag", options.tag);
-  if (options.ownerUserId) params.set("owner_user_id", options.ownerUserId);
-
-  const response = await requestControl(
-    `/api/control/customers?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/customers",
+      {
+        limit: options.limit,
+        offset: options.offset,
+        username: options.username_filter,
+        user_id: options.userId,
+        status: options.status,
+        created_from: options.createdFrom,
+        created_to: options.createdTo,
+        balance_min: options.balanceMin,
+        balance_max: options.balanceMax,
+        sort: options.sort !== "activated" ? options.sort : undefined,
+        direction: options.direction,
+        attention: options.attention,
+        low_balance_threshold: options.lowBalanceThreshold,
+        tag: options.tag,
+        owner_user_id: options.ownerUserId,
+      },
+      "?",
+    ),
+    "读取客户列表失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取客户列表失败");
-  }
-
-  return response.json() as Promise<CustomerListResponse>;
 }
 
 /** 客户暂停 / 恢复（方案 P1 客户管理第 4 主操作）：
  *  暂停只禁止新登录与新任务并吊销当前会话，余额不动。走完整写契约。 */
-export async function suspendCustomer(
-  userId: string,
-  reason: string,
-  idempotencyKey: string,
-): Promise<{ user_id: string; is_active: number; session_revoked: boolean }> {
-  return adminWrite(
-    `/api/control/customers/${encodeURIComponent(userId)}/suspend`,
-    {},
-    reason,
-    "暂停客户失败",
-    idempotencyKey,
-  );
-}
+export const suspendCustomer = adminAction<{
+  user_id: string;
+  is_active: number;
+  session_revoked: boolean;
+}>("/api/control/customers/:id/suspend", "暂停客户失败", true);
 
-export async function resumeCustomer(
-  userId: string,
-  reason: string,
-  idempotencyKey: string,
-): Promise<{ user_id: string; is_active: number }> {
-  return adminWrite(
-    `/api/control/customers/${encodeURIComponent(userId)}/resume`,
-    {},
-    reason,
-    "恢复客户失败",
-    idempotencyKey,
-  );
-}
+export const resumeCustomer = adminAction<{
+  user_id: string;
+  is_active: number;
+}>("/api/control/customers/:id/resume", "恢复客户失败", true);
 
 // ---------------------------------------------------------------------------
 // 价格试算（方案 P1 价格与套餐）：POST /api/control/billing/quote
@@ -1266,30 +1125,16 @@ export async function submitBillingQuote(input: {
   );
 }
 
-export interface CustomerUnitPrice {
-  user_id: string;
-  unit_price_fen: number;
-  custom_unit_price_fen: number | null;
-  default_unit_price_fen: number;
-  min_recharge_fen: number;
-  recharge_step_fen: number;
-  updated_at: string | null;
-  request_id: string | null;
-}
+export type CustomerUnitPrice = RequiredFields<
+  Schema["CustomerUnitPriceResponse"],
+  "request_id"
+>;
 
 /** Read the effective sale price for one activated customer. */
-export async function fetchCustomerUnitPrice(
-  userId: string,
-): Promise<CustomerUnitPrice> {
-  const response = await requestControl(
-    `/api/control/customers/${encodeURIComponent(userId)}/unit-price`,
-    { method: "GET" },
-  );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取客户单价失败");
-  }
-  return response.json() as Promise<CustomerUnitPrice>;
-}
+export const fetchCustomerUnitPrice = adminGetById<CustomerUnitPrice>(
+  "/api/control/customers/:id/unit-price",
+  "读取客户单价失败",
+);
 
 /**
  * Set a customer's sale price in fen, or pass null to restore the global
@@ -1302,8 +1147,9 @@ export async function updateCustomerUnitPrice(
   idempotencyKey: string = newIdempotencyKey(),
 ): Promise<CustomerUnitPrice> {
   const csrf = requireCsrfToken();
-  const response = await requestControl(
+  return adminJson(
     `/api/control/customers/${encodeURIComponent(userId)}/unit-price`,
+    "保存客户单价失败",
     {
       method: "PUT",
       headers: {
@@ -1317,10 +1163,6 @@ export async function updateCustomerUnitPrice(
       }),
     },
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "保存客户单价失败");
-  }
-  return response.json() as Promise<CustomerUnitPrice>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,34 +1191,23 @@ export interface CustomerOwnerCandidate {
 }
 
 /** Read one customer's annotation; a missing row degrades to zero values. */
-export async function fetchCustomerAnnotation(
-  userId: string,
-): Promise<CustomerAnnotation> {
-  return adminRead<CustomerAnnotation>(
-    `/api/control/customers/${encodeURIComponent(userId)}/annotation`,
-    "读取客户标注失败",
-  );
-}
+export const fetchCustomerAnnotation = adminGetById<CustomerAnnotation>(
+  "/api/control/customers/:id/annotation",
+  "读取客户标注失败",
+);
 
 /**
  * 负责人候选：启用中的管理员账号（服务端排除审计员——审计员只读，
  * 不成为负责人）。
  */
-export async function listCustomerOwnerCandidates(): Promise<{
+export const listCustomerOwnerCandidates = adminGet<{
   items: CustomerOwnerCandidate[];
-}> {
-  return adminRead<{ items: CustomerOwnerCandidate[] }>(
-    "/api/control/customers/owner-candidates",
-    "读取负责人候选失败",
-  );
-}
+}>("/api/control/customers/owner-candidates", "读取负责人候选失败");
 
 /** 已用过的标签及使用客户数：列表筛选与批量打标签的候选。 */
-export async function listCustomerTags(): Promise<{
+export const listCustomerTags = adminGet<{
   items: Array<{ tag: string; count: number }>;
-}> {
-  return adminRead("/api/control/customers/tags", "读取标签失败");
-}
+}>("/api/control/customers/tags", "读取标签失败");
 
 export interface BatchAnnotationResult {
   results: Array<{ user_id: string; ok: boolean; message: string }>;
@@ -1389,17 +1220,16 @@ export interface BatchAnnotationResult {
  * setOwner=false 表示不动负责人；setOwner=true 且 ownerUserId=null 表示清空。
  */
 export function batchAnnotateCustomers(
-  input: {
-    userIds: string[];
-    addTags: string[];
-    removeTags: string[];
-    setOwner: boolean;
-    ownerUserId: string | null;
-  },
+  input: CamelFields<
+    RequiredFields<
+      AdminFields<Schema["CustomerBatchAnnotationRequest"]>,
+      "owner_user_id"
+    >
+  >,
   reason: string,
   idempotencyKey?: string,
 ): Promise<BatchAnnotationResult> {
-  return adminWrite<BatchAnnotationResult>(
+  return adminWrite(
     "/api/control/customers/batch-annotation",
     {
       user_ids: input.userIds,
@@ -1420,11 +1250,14 @@ export function batchAnnotateCustomers(
  */
 export function updateCustomerAnnotation(
   userId: string,
-  fields: { tags: string[]; note: string; owner_user_id: string | null },
+  fields: RequiredFields<
+    AdminFields<Schema["CustomerAnnotationUpdateRequest"]>,
+    "owner_user_id"
+  >,
   reason: string,
   idempotencyKey?: string,
 ): Promise<CustomerAnnotation> {
-  return adminWrite<CustomerAnnotation>(
+  return adminWrite(
     `/api/control/customers/${encodeURIComponent(userId)}/annotation`,
     fields,
     reason,
@@ -1472,22 +1305,16 @@ export interface DeviceSummary {
   frequent_swaps_24h?: number;
 }
 
-export interface DeviceListResponse {
-  items: DeviceListItem[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface DeviceListResponse extends OffsetPage<DeviceListItem> {
   summary?: DeviceSummary;
 }
 
-export interface DeviceListOptions {
+export interface DeviceListOptions
+  extends Omit<
+    QueryOptions<"/api/control/devices">,
+    "activationCodeId" | "status"
+  > {
   status?: string;
-  platform?: string;
-  userId?: string;
-  limit?: number;
-  offset?: number;
-  keyword?: string;
-  attention?: "online" | "offline" | "at_slot_limit" | "frequent_swaps_24h";
 }
 
 /**
@@ -1498,26 +1325,22 @@ export interface DeviceListOptions {
 export async function listDevices(
   options: DeviceListOptions = {},
 ): Promise<DeviceListResponse> {
-  const params = new URLSearchParams();
-  if (options.status) params.set("status", options.status);
-  if (options.platform) params.set("platform", options.platform);
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.keyword) params.set("keyword", options.keyword);
-  if (options.attention) params.set("attention", options.attention);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
-  const response = await requestControl(
-    `/api/control/devices?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/devices",
+      {
+        status: options.status,
+        platform: options.platform,
+        user_id: options.userId,
+        keyword: options.keyword,
+        attention: options.attention,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
+    "读取设备列表失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取设备列表失败");
-  }
-
-  return response.json() as Promise<DeviceListResponse>;
 }
 
 export interface DeviceOperationResult {
@@ -1527,33 +1350,15 @@ export interface DeviceOperationResult {
   request_id: string;
 }
 
-export async function unbindDevice(
-  deviceId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<DeviceOperationResult> {
-  return adminWrite<DeviceOperationResult>(
-    `/api/control/devices/${encodeURIComponent(deviceId)}/unbind`,
-    {},
-    reason,
-    "解绑设备失败",
-    idempotencyKey,
-  );
-}
+export const unbindDevice = adminAction<DeviceOperationResult>(
+  "/api/control/devices/:id/unbind",
+  "解绑设备失败",
+);
 
-export async function revokeDeviceCredential(
-  deviceId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<DeviceOperationResult> {
-  return adminWrite<DeviceOperationResult>(
-    `/api/control/devices/${encodeURIComponent(deviceId)}/revoke-credential`,
-    {},
-    reason,
-    "永久禁用设备失败",
-    idempotencyKey,
-  );
-}
+export const revokeDeviceCredential = adminAction<DeviceOperationResult>(
+  "/api/control/devices/:id/revoke-credential",
+  "永久禁用设备失败",
+);
 
 // ---------------------------------------------------------------------------
 // T33 — Adjustment history APIs (ADM-02)
@@ -1582,41 +1387,28 @@ export interface AdjustmentListItem {
   balance_after?: number | null;
 }
 
-export interface GlobalAdjustmentListOptions extends AdjustmentListOptions {
-  actorUsername?: string;
-  targetUsername?: string;
-  sourceDocumentType?: string;
-  createdFrom?: string;
-  createdTo?: string;
-}
+export type GlobalAdjustmentListOptions = AdjustmentListOptions &
+  AdjustmentFilters;
 
 export async function listAllAdminAdjustments(
   options: GlobalAdjustmentListOptions = {},
 ): Promise<AdjustmentListResponse> {
-  const params = new URLSearchParams();
-  if (options.actorUsername)
-    params.set("actor_username", options.actorUsername);
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.sourceDocumentType)
-    params.set("source_document_type", options.sourceDocumentType);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  return adminRead<AdjustmentListResponse>(
-    `/api/control/adjustments?${params.toString()}`,
+  return adminRead(
+    getPath(
+      "/api/control/adjustments",
+      {
+        ...adjustmentQuery(options),
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取调账记录失败",
   );
 }
 
-export interface AdjustmentListResponse {
-  items: AdjustmentListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export interface AdjustmentListResponse
+  extends OffsetPage<AdjustmentListItem> {}
 
 // --- M2 公告与消息中心（ADM-09）---------------------------------------------
 
@@ -1638,40 +1430,29 @@ export interface AnnouncementItem {
   read?: boolean;
 }
 
-export interface AnnouncementPage {
-  items: AnnouncementItem[];
-  total: number;
+export interface AnnouncementPage extends OffsetPage<AnnouncementItem> {
   /** 触达率分母：当前启用的客户数。 */
   audience_total: number;
-  limit: number;
-  offset: number;
 }
 
 export async function listAnnouncements(
-  options: { includeOffline?: boolean; limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/control/announcements"> = {},
 ): Promise<AnnouncementPage> {
-  const params = new URLSearchParams();
-  if (options.includeOffline === false) params.set("include_offline", "false");
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  const query = params.toString();
   return adminRead(
-    `/api/control/announcements${query ? `?${query}` : ""}`,
+    getPath("/api/control/announcements", {
+      include_offline: options.includeOffline === false ? false : undefined,
+      limit: options.limit,
+      offset: options.offset,
+    }),
     "读取公告失败",
   );
 }
 
-export async function createAnnouncement(input: {
-  title: string;
-  body: string;
-  tone: string;
-  pinned: boolean;
-  startsAt?: string;
-  endsAt?: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createAnnouncement(
+  input: AdminForm<
+    OptionalFields<Schema["AnnouncementCreateRequest"], "starts_at" | "ends_at">
+  >,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/announcements",
     {
@@ -1688,19 +1469,14 @@ export async function createAnnouncement(input: {
   );
 }
 
-export async function updateAnnouncement(input: {
-  id: string;
-  pinned?: boolean;
-  title?: string;
-  body?: string;
-  tone?: string;
-  startsAt?: string;
-  endsAt?: string;
-  /** 把失效时间改回「不限」；endsAt 留空只表示不修改。 */
-  clearEndsAt?: boolean;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+/** clearEndsAt 把失效时间改回「不限」，endsAt 留空只表示不修改。 */
+export async function updateAnnouncement(
+  input: AdminForm<
+    Partial<NonNullFields<Schema["AnnouncementUpdateRequest"]>>
+  > & {
+    id: string;
+  },
+): Promise<{ id: string }> {
   return adminWrite(
     `/api/control/announcements/${encodeURIComponent(input.id)}`,
     {
@@ -1719,31 +1495,15 @@ export async function updateAnnouncement(input: {
   );
 }
 
-export async function deleteAnnouncement(input: {
+export const deleteAnnouncement = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; deleted: boolean }> {
-  return adminWrite(
-    `/api/control/announcements/${encodeURIComponent(input.id)}`,
-    {},
-    input.reason,
-    "下线公告失败",
-    input.idempotencyKey,
-    "DELETE",
-  );
-}
+  deleted: boolean;
+}>("/api/control/announcements/:id", "下线公告失败", "DELETE");
 
 // --- 平台培训素材库（2026-12-23 改版：外链跳转 + 多级文件夹）------------------
 
 /** 管理端文件夹树节点（扁平列表；parent_id 空串 = 顶层）。 */
-export interface TrainingMaterialFolder {
-  id: string;
-  title: string;
-  parent_id: string;
-  sort_order: number;
-  material_count: number;
-}
+export interface TrainingMaterialFolder extends PublicTrainingFolder {}
 
 export interface TrainingMaterialItem {
   id: string;
@@ -1762,50 +1522,32 @@ export interface TrainingMaterialItem {
   updated_at: string;
 }
 
-export interface TrainingMaterialPage {
-  items: TrainingMaterialItem[];
+export interface TrainingMaterialPage extends OffsetPage<TrainingMaterialItem> {
   folders: TrainingMaterialFolder[];
   tag_facet: string[];
-  total: number;
-  limit: number;
-  offset: number;
 }
 
 export async function listTrainingMaterials(
-  options: {
-    includeHidden?: boolean;
-    folderId?: string;
-    tag?: string;
-    /** 标题/说明模糊搜索（服务端 ILIKE）。 */
-    search?: string;
-    limit?: number;
-    offset?: number;
-  } = {},
+  options: QueryOptions<"/api/control/training-materials"> = {},
 ): Promise<TrainingMaterialPage> {
-  const params = new URLSearchParams();
-  if (options.includeHidden === false) params.set("include_hidden", "false");
-  if (options.folderId) params.set("folder_id", options.folderId);
-  if (options.tag) params.set("tag", options.tag);
-  if (options.search?.trim()) params.set("search", options.search.trim());
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  const query = params.toString();
   return adminRead(
-    `/api/control/training-materials${query ? `?${query}` : ""}`,
+    getPath("/api/control/training-materials", {
+      include_hidden: options.includeHidden === false ? false : undefined,
+      folder_id: options.folderId,
+      tag: options.tag,
+      search: options.search?.trim(),
+      limit: options.limit,
+      offset: options.offset,
+    }),
     "读取培训素材失败",
   );
 }
 
 /** 展示配置（KV）：管理端读写，客户端只读白名单键。 */
-export async function getDisplaySetting(
-  key: string,
-): Promise<{ key: string; value: string }> {
-  return adminRead(
-    `/api/admin/settings/display/${encodeURIComponent(key)}`,
-    "读取展示配置失败",
-  );
-}
+export const getDisplaySetting = adminGetById<{ key: string; value: string }>(
+  "/api/admin/settings/display/:id",
+  "读取展示配置失败",
+);
 
 export async function updateDisplaySetting(input: {
   key: string;
@@ -1823,17 +1565,9 @@ export async function updateDisplaySetting(input: {
 }
 
 /** 新增外链素材：只保存标题/说明/标签/分类/排序/跳转网址，不上传文件。 */
-export async function createTrainingMaterial(input: {
-  title: string;
-  description: string;
-  tags: string[];
-  externalUrl: string;
-  folderId?: string | null;
-  sortOrder: number;
-  visible: boolean;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createTrainingMaterial(
+  input: AdminForm<Schema["TrainingMaterialCreateRequest"]>,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/training-materials",
     {
@@ -1852,19 +1586,18 @@ export async function createTrainingMaterial(input: {
   );
 }
 
+type TrainingMaterialPatch = Partial<
+  NonNullFields<Schema["TrainingMaterialUpdateRequest"]>
+>;
+
 /** 部分更新：未传的字段保持不变；externalUrl/folderId 显式传 null 表示清空/移出。 */
-export async function updateTrainingMaterial(input: {
-  id: string;
-  title?: string;
-  description?: string;
-  tags?: string[];
-  externalUrl?: string | null;
-  folderId?: string | null;
-  sortOrder?: number;
-  visible?: boolean;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function updateTrainingMaterial(
+  input: Omit<AdminForm<TrainingMaterialPatch>, "externalUrl" | "folderId"> & {
+    id: string;
+    externalUrl?: string | null;
+    folderId?: string | null;
+  },
+): Promise<{ id: string }> {
   const payload: Record<string, unknown> = {
     title: input.title ?? "",
     description: input.description ?? "",
@@ -1884,28 +1617,16 @@ export async function updateTrainingMaterial(input: {
   );
 }
 
-export async function deleteTrainingMaterial(input: {
+export const deleteTrainingMaterial = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; deleted: boolean }> {
-  return adminWrite(
-    `/api/control/training-materials/${encodeURIComponent(input.id)}`,
-    {},
-    input.reason,
-    "删除培训素材失败",
-    input.idempotencyKey,
-    "DELETE",
-  );
-}
+  deleted: boolean;
+}>("/api/control/training-materials/:id", "删除培训素材失败", "DELETE");
 
-export async function createTrainingMaterialFolder(input: {
-  title: string;
-  parentId?: string | null;
-  sortOrder?: number;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createTrainingMaterialFolder(
+  input: AdminForm<
+    OptionalFields<Schema["TrainingMaterialFolderCreateRequest"], "sort_order">
+  >,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/training-materials/folders",
     {
@@ -1920,14 +1641,11 @@ export async function createTrainingMaterialFolder(input: {
   );
 }
 
-export async function updateTrainingMaterialFolder(input: {
-  id: string;
-  title?: string;
-  parentId?: string | null;
-  sortOrder?: number;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function updateTrainingMaterialFolder(
+  input: AdminForm<
+    Partial<Omit<Schema["TrainingMaterialFolderUpdateRequest"], "sort_order">>
+  > & { id: string; sortOrder?: number },
+): Promise<{ id: string }> {
   const payload: Record<string, unknown> = {};
   if (input.title !== undefined) payload.title = input.title;
   if ("parentId" in input) payload.parent_id = input.parentId ?? null;
@@ -1942,20 +1660,10 @@ export async function updateTrainingMaterialFolder(input: {
   );
 }
 
-export async function deleteTrainingMaterialFolder(input: {
+export const deleteTrainingMaterialFolder = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; deleted: boolean }> {
-  return adminWrite(
-    `/api/control/training-materials/folders/${encodeURIComponent(input.id)}`,
-    {},
-    input.reason,
-    "删除文件夹失败",
-    input.idempotencyKey,
-    "DELETE",
-  );
-}
+  deleted: boolean;
+}>("/api/control/training-materials/folders/:id", "删除文件夹失败", "DELETE");
 
 // --- M3 客户运营 v2（ADM-10）--------------------------------------------------
 
@@ -2000,16 +1708,14 @@ export interface CustomerOpsParams {
   rule: string;
 }
 
-export async function getCustomerOpsParams(): Promise<CustomerOpsParams> {
-  return adminRead("/api/control/customer-ops-params", "读取运营参数失败");
-}
+export const getCustomerOpsParams = adminGet<CustomerOpsParams>(
+  "/api/control/customer-ops-params",
+  "读取运营参数失败",
+);
 
-export async function updateCustomerOpsParams(input: {
-  lowBalanceThreshold: number;
-  healthAlertScore: number;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<CustomerOpsParams> {
+export async function updateCustomerOpsParams(
+  input: AdminForm<Schema["CustomerOpsParamsRequest"]>,
+): Promise<CustomerOpsParams> {
   return adminWrite(
     "/api/control/customer-ops-params",
     {
@@ -2024,15 +1730,14 @@ export async function updateCustomerOpsParams(input: {
 }
 
 export async function listCustomerLifecycle(
-  options: { stage?: string; limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/control/customers/lifecycle"> = {},
 ): Promise<CustomerLifecycleResponse> {
-  const params = new URLSearchParams();
-  if (options.stage) params.set("stage", options.stage);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
   return adminRead(
-    `/api/control/customers/lifecycle?${params.toString()}`,
+    getPath(
+      "/api/control/customers/lifecycle",
+      { stage: options.stage, limit: options.limit, offset: options.offset },
+      "?",
+    ),
     "读取客户运营数据失败",
   );
 }
@@ -2069,9 +1774,10 @@ export interface WorkerObservations {
   rule: string;
 }
 
-export async function listWorkerObservations(): Promise<WorkerObservations> {
-  return adminRead("/api/control/worker-observations", "读取队列观测失败");
-}
+export const listWorkerObservations = adminGet<WorkerObservations>(
+  "/api/control/worker-observations",
+  "读取队列观测失败",
+);
 
 // --- 全自动复刻编排任务（管理端只读）------------------------------------------
 
@@ -2097,27 +1803,21 @@ export interface AdminReplicaPipelineItem {
   finishedAt: string | null;
 }
 
-export interface AdminReplicaPipelines {
-  items: AdminReplicaPipelineItem[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface AdminReplicaPipelines
+  extends OffsetPage<AdminReplicaPipelineItem> {
   statusCounts: Record<string, number>;
 }
 
-export async function listAdminReplicaPipelines(options?: {
-  status?: string;
-  q?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<AdminReplicaPipelines> {
-  const params = new URLSearchParams();
-  if (options?.status) params.set("status", options.status);
-  if (options?.q?.trim()) params.set("q", options.q.trim());
-  params.set("limit", String(options?.limit ?? 50));
-  params.set("offset", String(options?.offset ?? 0));
+export async function listAdminReplicaPipelines(
+  options?: QueryOptions<"/api/control/replica-pipelines">,
+): Promise<AdminReplicaPipelines> {
   return adminRead(
-    `/api/control/replica-pipelines?${params.toString()}`,
+    getPath("/api/control/replica-pipelines", {
+      status: options?.status,
+      q: options?.q?.trim(),
+      limit: options?.limit ?? 50,
+      offset: options?.offset ?? 0,
+    }),
     "读取复刻任务失败",
   );
 }
@@ -2143,22 +1843,18 @@ export interface PublishStatsItem {
 }
 
 export async function listPublishStats(
-  options: { username?: string; limit?: number; offset?: number } = {},
-): Promise<{
-  enabled: boolean;
-  items: PublishStatsItem[];
-  total: number;
-  rule: string;
-  limit: number;
-  offset: number;
-}> {
-  const params = new URLSearchParams();
-  if (options.username) params.set("username", options.username);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
+  options: QueryOptions<"/api/control/publish-stats"> = {},
+): Promise<OffsetPage<PublishStatsItem> & { enabled: boolean; rule: string }> {
   return adminRead(
-    `/api/control/publish-stats?${params.toString()}`,
+    getPath(
+      "/api/control/publish-stats",
+      {
+        username: options.username,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取发布成效失败",
   );
 }
@@ -2181,14 +1877,9 @@ export async function globalSearch(
 }
 
 /** 菜单显隐用：开关关闭时「发布成效」不出现在侧边栏。 */
-export async function readPublishStatsEnabled(): Promise<{
+export const readPublishStatsEnabled = adminGet<{
   enabled: boolean;
-}> {
-  return adminRead(
-    "/api/control/publish-stats/enabled",
-    "读取发布成效开关失败",
-  );
-}
+}>("/api/control/publish-stats/enabled", "读取发布成效开关失败");
 
 export async function setPublishStatsEnabled(input: {
   enabled: boolean;
@@ -2205,19 +1896,10 @@ export async function setPublishStatsEnabled(input: {
   );
 }
 
-export async function syncPublishStats(input: {
+export const syncPublishStats = adminFormAction<{
   id: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string; stats: PublishStatsItem["stats"] }> {
-  return adminWrite(
-    `/api/control/publish-stats/${encodeURIComponent(input.id)}/sync`,
-    {},
-    input.reason,
-    "同步发布效果失败",
-    input.idempotencyKey,
-  );
-}
+  stats: PublishStatsItem["stats"];
+}>("/api/control/publish-stats/:id/sync", "同步发布效果失败", "POST");
 
 // --- ADM-23 客户队列留存 -------------------------------------------------------
 
@@ -2271,54 +1953,35 @@ export interface TicketHandler {
 }
 
 /** 可指派的工单负责人：启用中的管理员。 */
-export async function listTicketHandlers(): Promise<{
+export const listTicketHandlers = adminGet<{
   items: TicketHandler[];
-}> {
-  return adminRead(
-    "/api/control/support-tickets/handlers",
-    "读取可指派负责人失败",
-  );
-}
+}>("/api/control/support-tickets/handlers", "读取可指派负责人失败");
 
 export async function listSupportTickets(
-  options: {
-    status?: string;
-    category?: string;
-    username?: string;
-    /** 客户编号，精确匹配（客户详情「工单」页签用）。 */
-    userId?: string;
-    limit?: number;
-    offset?: number;
-  } = {},
-): Promise<{
-  items: SupportTicket[];
-  total: number;
-  limit: number;
-  offset: number;
-}> {
-  const params = new URLSearchParams();
-  if (options.status) params.set("status", options.status);
-  if (options.category) params.set("category", options.category);
-  if (options.username) params.set("username", options.username);
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
+  options: QueryOptions<"/api/control/support-tickets"> = {},
+): Promise<OffsetPage<SupportTicket>> {
   return adminRead(
-    `/api/control/support-tickets?${params.toString()}`,
+    getPath(
+      "/api/control/support-tickets",
+      {
+        status: options.status,
+        category: options.category,
+        username: options.username,
+        user_id: options.userId,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取工单失败",
   );
 }
 
-export async function createSupportTicket(input: {
-  targetUserId: string;
-  category: string;
-  summary: string;
-  priority?: string;
-  relatedRef?: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function createSupportTicket(
+  input: AdminForm<
+    OptionalFields<Schema["TicketCreateRequest"], "priority" | "related_ref">
+  >,
+): Promise<{ id: string }> {
   return adminWrite(
     "/api/control/support-tickets",
     {
@@ -2334,15 +1997,9 @@ export async function createSupportTicket(input: {
   );
 }
 
-export async function updateSupportTicket(input: {
-  id: string;
-  status?: string;
-  resolution?: string;
-  priority?: string;
-  handlerUserId?: string;
-  reason: string;
-  idempotencyKey?: string;
-}): Promise<{ id: string }> {
+export async function updateSupportTicket(
+  input: AdminForm<Partial<Schema["TicketUpdateRequest"]>> & { id: string },
+): Promise<{ id: string }> {
   return adminWrite(
     `/api/control/support-tickets/${encodeURIComponent(input.id)}`,
     {
@@ -2383,30 +2040,24 @@ export interface RefundListItem {
   note: string;
 }
 
-export interface RefundListResponse {
-  items: RefundListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export interface RefundListResponse extends OffsetPage<RefundListItem> {}
 
 export async function listRefunds(
-  options: {
-    targetUsername?: string;
+  options: Omit<QueryOptions<"/api/control/refunds">, "executed"> & {
     executed?: "" | "pending" | "done";
-    limit?: number;
-    offset?: number;
   } = {},
 ): Promise<RefundListResponse> {
-  const params = new URLSearchParams();
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.executed) params.set("executed", options.executed);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-  return adminRead<RefundListResponse>(
-    `/api/control/refunds?${params.toString()}`,
+  return adminRead(
+    getPath(
+      "/api/control/refunds",
+      {
+        target_username: options.targetUsername,
+        executed: options.executed,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
     "读取退款清单失败",
   );
 }
@@ -2432,11 +2083,8 @@ export async function markRefundExecution(input: {
   );
 }
 
-export interface AdjustmentListOptions {
-  limit?: number;
-  offset?: number;
-  sort?: "asc" | "desc";
-}
+export interface AdjustmentListOptions
+  extends QueryOptions<"/api/control/customers/{user_id}/adjustments"> {}
 
 /**
  * Fetch the adjustment history for a specific user with offset-based pagination.
@@ -2486,34 +2134,12 @@ export async function listAdminAdjustments(
 
 export const AdminSessionError = AdminControlError;
 
-export interface CustomerSessionListItem {
-  session_id: string;
-  user_id: string;
-  username: string;
-  device_id: string;
-  session_epoch: number;
-  lease_until: string;
-  last_heartbeat_at: string;
-  created_at: string;
-  updated_at: string;
-  device_name: string;
-  platform: string;
-  slot_no: number;
-  device_status: string;
-}
+export type CustomerSessionListItem = Schema["CustomerSessionListItem"];
+export type CustomerSessionListResponse =
+  Schema["OffsetPage_CustomerSessionListItem_"];
 
-export interface CustomerSessionListResponse {
-  items: CustomerSessionListItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
-
-export interface CustomerSessionListOptions {
-  status?: string;
-  limit?: number;
-  offset?: number;
-}
+export interface CustomerSessionListOptions
+  extends QueryOptions<"/api/control/customers/{user_id}/sessions"> {}
 
 /**
  * Overview of every currently live customer session (A11).
@@ -2521,24 +2147,20 @@ export interface CustomerSessionListOptions {
  * GET /api/control/customer-sessions/live?limit=&offset=
  */
 export async function listLiveSessions(
-  options: { keyword?: string; limit?: number; offset?: number } = {},
+  options: QueryOptions<"/api/control/customer-sessions/live"> = {},
 ): Promise<CustomerSessionListResponse> {
-  const params = new URLSearchParams();
-  if (options.keyword) params.set("keyword", options.keyword);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
-  const response = await requestControl(
-    `/api/control/customer-sessions/live?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/customer-sessions/live",
+      {
+        keyword: options.keyword,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
+    "读取在线会话失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取在线会话失败");
-  }
-
-  return response.json() as Promise<CustomerSessionListResponse>;
 }
 
 /**
@@ -2550,22 +2172,18 @@ export async function listCustomerSessions(
   userId: string,
   options: CustomerSessionListOptions = {},
 ): Promise<CustomerSessionListResponse> {
-  const params = new URLSearchParams();
-  if (options.status) params.set("status", options.status);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
-  const response = await requestControl(
-    `/api/control/customers/${encodeURIComponent(userId)}/sessions?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/customers/{user_id}/sessions",
+      {
+        status: options.status,
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ).replace("{user_id}", encodeURIComponent(userId)),
+    "读取客户会话失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取客户会话失败");
-  }
-
-  return response.json() as Promise<CustomerSessionListResponse>;
 }
 
 export async function revokeCustomerSession(
@@ -2574,7 +2192,7 @@ export async function revokeCustomerSession(
   reason: string,
   idempotencyKey: string,
 ): Promise<{ request_id: string }> {
-  return adminWrite<{ request_id: string }>(
+  return adminWrite(
     `/api/control/customer-sessions/${encodeURIComponent(sessionId)}/revoke`,
     { session_epoch: sessionEpoch },
     reason,
@@ -2597,58 +2215,33 @@ export interface AuditTariffSnapshot {
   version?: number;
 }
 
-export interface AuditLogItem {
-  event_id: string;
-  event_type: string;
-  actor_user_id: string;
-  actor_username: string;
-  target_user_id: string;
-  target_username?: string;
-  source_document_type: string;
-  source_document_ref: string;
-  reason: string;
-  request_id: string;
-  created_at: string;
-  change_subject?: string | null;
-  old_unit_price_fen?: number | null;
-  new_unit_price_fen?: number | null;
+// 旧版服务端可能省略审计增强字段。历史快照沿用界面支持的明细格式。
+export type AuditLogItem = OptionalFields<
+  Omit<Schema["AuditLogItem"], "change_detail">,
+  | "target_username"
+  | "change_subject"
+  | "old_unit_price_fen"
+  | "new_unit_price_fen"
+  | "sensitive"
+  | "event_label"
+  | "event_group"
+  | "event_group_label"
+  | "target_label"
+  | "target_company_name"
+  | "change_summary"
+> & {
   /** 服务端派生的费率快照或采集设置变更（不含密钥）。 */
   change_detail?: {
     old?: AuditTariffSnapshot | null;
     new?: AuditTariffSnapshot | null;
     changes?: Record<string, { before: unknown; after: unknown }> | null;
   } | null;
-  /** 方案 P1：高敏事件（退款扣减、密钥明文、数据导出等），列表整行标红。 */
-  sensitive?: boolean;
-  event_label?: string;
-  event_group?: string;
-  event_group_label?: string;
-  target_label?: string;
-  target_company_name?: string;
-  change_summary?: string;
-}
+};
 
-export interface AuditLogResponse {
-  items: AuditLogItem[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export interface AuditLogResponse extends OffsetPage<AuditLogItem> {}
 
-export interface AuditLogOptions {
-  scope?: "admin" | "customer" | "all";
-  eventType?: string;
-  /** 方案 P1：分组筛选，逗号分隔多组（funds,login）；服务端映射成事件集合。 */
-  eventGroup?: string;
-  actorUserId?: string;
-  targetUserId?: string;
-  actorUsername?: string;
-  targetUsername?: string;
-  createdFrom?: string;
-  createdTo?: string;
-  limit?: number;
-  offset?: number;
-}
+export interface AuditLogOptions
+  extends QueryOptions<"/api/control/audit-log"> {}
 
 /**
  * Fetch the unified audit trail (A10: five audited surfaces UNIONed) with
@@ -2665,72 +2258,60 @@ export async function getGenerationRecordHistory(
   recordType: string,
   recordId: string,
   offset = 0,
-): Promise<{
-  items: { id: string; before: string | null; after: string; at: string }[];
-  total: number;
-  limit: number;
-  offset: number;
-  measurementStartedAt: string;
-  historyRule: string;
-}> {
-  const response = await requestControl(
+): Promise<
+  OffsetPage<{
+    id: string;
+    before: string | null;
+    after: string;
+    at: string;
+  }> & { measurementStartedAt: string; historyRule: string }
+> {
+  return adminRead(
     `/api/control/generation-records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}/history?limit=20&offset=${offset}`,
-    { method: "GET" },
+    "读取状态历史失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取状态历史失败");
-  return response.json();
+}
+
+function auditQuery(options: AuditLogOptions, view: "list" | "csv") {
+  // 导出只按用户名筛选，不发送用户 ID 或分页。
+  return {
+    scope: options.scope,
+    event_type: options.eventType,
+    event_group: options.eventGroup,
+    actor_user_id: view === "list" ? options.actorUserId : undefined,
+    target_user_id: view === "list" ? options.targetUserId : undefined,
+    actor_username: options.actorUsername,
+    target_username: options.targetUsername,
+    created_from: options.createdFrom,
+    created_to: options.createdTo,
+  };
 }
 
 export async function listAuditLog(
   options: AuditLogOptions = {},
 ): Promise<AuditLogResponse> {
-  const params = new URLSearchParams();
-  if (options.scope) params.set("scope", options.scope);
-  if (options.eventType) params.set("event_type", options.eventType);
-  if (options.eventGroup) params.set("event_group", options.eventGroup);
-  if (options.actorUserId) params.set("actor_user_id", options.actorUserId);
-  if (options.targetUserId) params.set("target_user_id", options.targetUserId);
-  if (options.actorUsername)
-    params.set("actor_username", options.actorUsername);
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  if (options.limit !== undefined) params.set("limit", String(options.limit));
-  if (options.offset !== undefined)
-    params.set("offset", String(options.offset));
-
-  const response = await requestControl(
-    `/api/control/audit-log?${params.toString()}`,
-    { method: "GET" },
+  return adminRead(
+    getPath(
+      "/api/control/audit-log",
+      {
+        ...auditQuery(options, "list"),
+        limit: options.limit,
+        offset: options.offset,
+      },
+      "?",
+    ),
+    "读取审计日志失败",
   );
-
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取审计日志失败");
-  }
-
-  return response.json() as Promise<AuditLogResponse>;
 }
 
 /** 审计导出（方案 P1）：与列表同筛选口径的 audit-log.csv。 */
 export async function downloadAuditLogCsv(
   options: AuditLogOptions = {},
 ): Promise<void> {
-  const params = new URLSearchParams();
-  if (options.scope) params.set("scope", options.scope);
-  if (options.eventType) params.set("event_type", options.eventType);
-  if (options.eventGroup) params.set("event_group", options.eventGroup);
-  if (options.actorUsername)
-    params.set("actor_username", options.actorUsername);
-  if (options.targetUsername)
-    params.set("target_username", options.targetUsername);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  const suffix = params.toString() ? `?${params.toString()}` : "";
-  const response = await requestControl(`/api/control/audit-log.csv${suffix}`, {
-    method: "GET",
-  });
+  const response = await requestControl(
+    getPath("/api/control/audit-log.csv", auditQuery(options, "csv")),
+    { method: "GET" },
+  );
   if (!response.ok) {
     throw new Error(`下载审计导出失败（${response.status}）`);
   }
@@ -2747,212 +2328,78 @@ export async function downloadAuditLogCsv(
 // Generation records — paid media and AI-operation traceability
 // ---------------------------------------------------------------------------
 
-export type AdminGenerationRecord =
-  components["schemas"]["ControlGenerationRecord"] & {
-    short_ref?: string | null;
-    root_task_id?: string | null;
-    retry_path?: "ARCHIVE_ONLY" | "PRE_PROVIDER" | null;
-    handling_advice?: string | null;
-  };
-export type AdminGenerationRecordPage =
-  components["schemas"]["ControlGenerationRecordPage"];
+export type AdminGenerationRecord = Schema["ControlGenerationRecord"];
+export type AdminGenerationRecordPage = Schema["ControlGenerationRecordPage"];
 export type AdminGenerationRecordSummary =
-  components["schemas"]["ControlGenerationRecordSummary"];
-/** 方案 P1 聚合卡字段：服务端已返回，OpenAPI 类型待整体重生成前先本地补齐
- * （与失败率报告同一处理方式）。 */
-export type AdminGenerationRecordSummaryCards = AdminGenerationRecordSummary & {
-  succeeded_count?: number;
-  failed_count?: number;
-  success_rate_pct?: number | null;
-  avg_duration_seconds?: number | null;
-};
+  Schema["ControlGenerationRecordSummary"];
+export type AdminGenerationRecordSummaryCards = AdminGenerationRecordSummary;
 
 export async function getAdminGenerationRecords(
-  options: {
-    limit?: number;
-    offset?: number;
-    username?: string;
-    projectName?: string;
-    userId?: string;
-    status?: string;
-    recordType?: string;
-    failurePhase?: string;
-    diagnostics?: boolean;
-    failureCategory?: string;
-    taskRef?: string;
-    createdFrom?: string;
-    createdTo?: string;
-  } = {},
+  options: GenerationRecordListOptions = {},
 ): Promise<AdminGenerationRecordPage> {
-  const params = new URLSearchParams({
-    limit: String(options.limit ?? 50),
-    offset: String(options.offset ?? 0),
-  });
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.username) params.set("username", options.username);
-  if (options.projectName) params.set("project_name", options.projectName);
-  if (options.status) params.set("status", options.status);
-  if (options.recordType) params.set("record_type", options.recordType);
-  if (options.diagnostics) params.set("diagnostics", "true");
-  if (options.failureCategory)
-    params.set("failure_category", options.failureCategory);
-  if (options.failurePhase) params.set("failure_phase", options.failurePhase);
-  // P0-9 检索：服务端 task_ref 口径按任务编号匹配。
-  if (options.taskRef) params.set("task_ref", options.taskRef);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  const response = await requestControl(
-    `/api/control/generation-records?${params.toString()}`,
-    { method: "GET" },
-  );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取生成记录失败");
-  }
-  return response.json() as Promise<AdminGenerationRecordPage>;
+  return adminRead(generationRecordsPath("list", options), "读取生成记录失败");
 }
 
 export async function getAdminGenerationRecordSummary(
-  options: {
-    username?: string;
-    projectName?: string;
-    userId?: string;
-    status?: string;
-    recordType?: string;
-    failurePhase?: string;
-    taskRef?: string;
-    createdFrom?: string;
-    createdTo?: string;
-  } = {},
+  options: GenerationRecordFilters = {},
 ): Promise<AdminGenerationRecordSummaryCards> {
-  const params = new URLSearchParams();
-  if (options.userId) params.set("user_id", options.userId);
-  if (options.username) params.set("username", options.username);
-  if (options.projectName) params.set("project_name", options.projectName);
-  if (options.status) params.set("status", options.status);
-  if (options.recordType) params.set("record_type", options.recordType);
-  if (options.failurePhase) params.set("failure_phase", options.failurePhase);
-  // task_ref 与列表同发，聚合口径跟随筛选。
-  if (options.taskRef) params.set("task_ref", options.taskRef);
-  if (options.createdFrom) params.set("created_from", options.createdFrom);
-  if (options.createdTo) params.set("created_to", options.createdTo);
-  const query = params.toString();
-  const response = await requestControl(
-    `/api/control/generation-records/summary${query ? `?${query}` : ""}`,
-    { method: "GET" },
+  return adminRead(
+    generationRecordsPath("summary", options),
+    "读取生成记录聚合失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取生成记录聚合失败");
-  }
-  return response.json() as Promise<AdminGenerationRecordSummaryCards>;
 }
 
 /** 告警总览单条（方案 P2）：四类告警（失败率/成本未配置/对账异常/高敏审计）。 */
-export type AdminAlertOverviewItem = {
-  key: string;
-  severity: "danger" | "warn";
-  headline: string;
-  detail: string;
-  count: number;
-};
+export type AdminAlertOverviewItem = Omit<
+  Schema["AlertOverviewItem"],
+  "dedup_period"
+>;
 
-export type AdminAlertsOverview = {
+export type AdminAlertsOverview = Omit<Schema["AlertsOverview"], "items"> & {
   items: AdminAlertOverviewItem[];
-  recipient_display_name: string | null;
-  generated_at: string;
 };
 
-export async function getAlertsOverview(): Promise<AdminAlertsOverview> {
-  const response = await requestControl("/api/control/alerts/overview", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取告警总览失败");
-  }
-  return response.json() as Promise<AdminAlertsOverview>;
-}
+export const getAlertsOverview = adminGet<AdminAlertsOverview>(
+  "/api/control/alerts/overview",
+  "读取告警总览失败",
+);
 
 // ---------------------------------------------------------------------------
 // 失败率告警（方案 P1-5）—— GET /api/control/alerts/failure-rate
 // ---------------------------------------------------------------------------
 
-export type AdminFailureRateError =
-  components["schemas"]["FailureRateError"] & {
-    total?: number;
-    failure_rate_percent?: number;
-    threshold_percent?: number;
-    min_sample_size?: number;
-    exceeded?: boolean;
-  };
-export type AdminFailureRateGroup = Omit<
-  components["schemas"]["FailureRateGroup"],
-  "top_errors"
-> & {
-  threshold_percent?: number;
-  min_sample_size?: number;
-  top_errors: AdminFailureRateError[];
-};
-// 生成类型落后于服务端：报告已带上告警接收人（P2-4），这里按服务端契约补齐，
-// 等下一次整体重生成 OpenAPI 类型后可删掉交叉部分。
-export type AdminFailureRateReport = Omit<
-  components["schemas"]["FailureRateReport"],
-  "groups"
-> & {
-  groups: AdminFailureRateGroup[];
-  recipient_user_id?: string | null;
-  recipient_display_name?: string | null;
-};
+export type AdminFailureRateError = Schema["FailureRateError"];
+export type AdminFailureRateGroup = Schema["FailureRateGroup"];
+export type AdminFailureRateReport = Schema["FailureRateReport"];
 
 /**
  * 近 1 小时失败率报告（「通知与告警」页）。只读端点（AdminReader），
  * 不走写契约；`alerting` 为真表示已有类型越过阈值且样本量达标。
  */
-export async function getFailureRateAlerts(): Promise<AdminFailureRateReport> {
-  return adminRead<AdminFailureRateReport>(
-    "/api/control/alerts/failure-rate",
-    "读取失败率告警失败",
-  );
-}
+export const getFailureRateAlerts = adminGet<AdminFailureRateReport>(
+  "/api/control/alerts/failure-rate",
+  "读取失败率告警失败",
+);
 
 // ---------------------------------------------------------------------------
 // 通知与告警设置（方案 P2-4）—— /api/control/settings/alerts
 // ---------------------------------------------------------------------------
 
-/**
- * 告警设置快照：接收人（可空）+ 失败率口径。手写而非取自生成类型——
- * 与客户标注同理，避免为一个端点重生成整份 OpenAPI 类型。
- */
-export interface AlertNotificationPolicy {
-  key:
-    | "failure_rate"
-    | "unconfigured_rates"
-    | "reconciliation"
-    | "sensitive_events"
-    | "collection_budget"
-    | "provider_balance_error"
-    | "uncertain_generation_review";
-  enabled: boolean;
-  threshold_count: number;
-  window_minutes: number;
-  channel: "email" | null;
-  recipient_user_id: string | null;
-}
-export interface AlertFailureRule {
-  record_type: string;
-  error_code: string | null;
-  threshold_percent: number;
-  min_sample_size: number;
-}
-export interface AlertSettings {
-  recipient_user_id: string | null;
-  recipient_display_name: string | null;
-  failure_rate_window_minutes: number;
-  failure_rate_threshold_percent: number;
-  failure_rate_min_sample: number;
+export type AlertNotificationPolicy = RequiredFields<
+  Schema["NotificationPolicy"],
+  "recipient_user_id"
+>;
+export type AlertFailureRule = RequiredFields<
+  Omit<Schema["FailureRule"], "record_type">,
+  "error_code"
+> & { record_type: string };
+export type AlertSettings = Omit<
+  Schema["AlertSettingsSnapshot"],
+  "notification_policies" | "failure_rules"
+> & {
   notification_policies?: AlertNotificationPolicy[];
   failure_rules?: AlertFailureRule[];
-  updated_by_user_id: string | null;
-  updated_at: string | null;
-}
+};
 
 export type AlertSettingsFields = Pick<
   AlertSettings,
@@ -2971,22 +2418,18 @@ export interface AlertRecipientCandidate {
   role: string;
 }
 
-export function getAlertSettings(): Promise<AlertSettings> {
-  return adminRead<AlertSettings>(
-    "/api/control/settings/alerts",
-    "读取告警设置失败",
-  );
-}
+export const getAlertSettings = adminGet<AlertSettings>(
+  "/api/control/settings/alerts",
+  "读取告警设置失败",
+);
 
 /** 可作接收人的账号：启用中的管理员与审计员（读侧，普通管理员可见）。 */
-export function listAlertRecipientCandidates(): Promise<{
+export const listAlertRecipientCandidates = adminGet<{
   items: AlertRecipientCandidate[];
-}> {
-  return adminRead<{ items: AlertRecipientCandidate[] }>(
-    "/api/control/settings/alerts/recipient-candidates",
-    "读取告警接收人候选失败",
-  );
-}
+}>(
+  "/api/control/settings/alerts/recipient-candidates",
+  "读取告警接收人候选失败",
+);
 
 /**
  * 全量更新告警设置（写契约：confirm + reason + 幂等键，旧值 / 新值入审计）。
@@ -2997,7 +2440,7 @@ export function updateAlertSettings(
   reason: string,
   idempotencyKey?: string,
 ): Promise<AlertSettings> {
-  return adminWrite<AlertSettings>(
+  return adminWrite(
     "/api/control/settings/alerts",
     fields,
     reason,
@@ -3011,29 +2454,19 @@ export function updateAlertSettings(
 // 注册赠送积分 —— /api/control/settings/registration-bonus
 // ---------------------------------------------------------------------------
 
-/**
- * 注册赠送积分设置快照：新注册主账号一次性获得的积分数（0 = 关闭）。
- * 手写而非取自生成类型——与告警设置同理，避免为一个端点重生成整份
- * OpenAPI 类型。
- */
-export interface RegistrationBonusSettings {
-  bonus_credits: number;
-  updated_by_user_id: string | null;
-  updated_by_display_name: string | null;
-  updated_at: string | null;
-}
+/** 新注册主账号一次性获得的积分数，0 表示关闭。 */
+export type RegistrationBonusSettings =
+  Schema["RegistrationBonusSettingsSnapshot"];
 
 export type RegistrationBonusFields = Pick<
   RegistrationBonusSettings,
   "bonus_credits"
 >;
 
-export function getRegistrationBonusSettings(): Promise<RegistrationBonusSettings> {
-  return adminRead<RegistrationBonusSettings>(
-    "/api/control/settings/registration-bonus",
-    "读取注册赠送设置失败",
-  );
-}
+export const getRegistrationBonusSettings = adminGet<RegistrationBonusSettings>(
+  "/api/control/settings/registration-bonus",
+  "读取注册赠送设置失败",
+);
 
 /**
  * 全量更新注册赠送积分（写契约：confirm + reason + 幂等键，旧值 / 新值
@@ -3044,7 +2477,7 @@ export function updateRegistrationBonusSettings(
   reason: string,
   idempotencyKey?: string,
 ): Promise<RegistrationBonusSettings> {
-  return adminWrite<RegistrationBonusSettings>(
+  return adminWrite(
     "/api/control/settings/registration-bonus",
     fields,
     reason,
@@ -3058,7 +2491,7 @@ export function updateRegistrationBonusSettings(
 // 团队与权限（方案 P2-4）—— /api/control/team，全部为超级管理员专属
 // ---------------------------------------------------------------------------
 
-export type TeamRole = "admin" | "auditor";
+export type TeamRole = Schema["TeamMemberCreateRequest"]["role"];
 
 export interface TeamMember {
   user_id: string;
@@ -3079,36 +2512,27 @@ export interface TeamMember {
 }
 
 /** 可分配给管理员的角色模板；超管由标记决定、审计员由角色决定。 */
-export type AssignableTemplate = "operations" | "finance" | "content";
+export type AssignableTemplate = NonNullable<
+  Schema["TeamMemberCreateRequest"]["template"]
+>;
 
-export interface TeamMemberCreateFields {
-  username: string;
-  display_name: string;
-  role: TeamRole;
-  password: string;
-  template?: AssignableTemplate;
-}
+export interface TeamMemberCreateFields
+  extends NonNullFields<AdminFields<Schema["TeamMemberCreateRequest"]>> {}
 
-export interface TeamMemberUpdateFields {
-  display_name?: string;
-  is_active?: boolean;
-  is_super_admin?: boolean;
-  template?: AssignableTemplate;
-}
+export interface TeamMemberUpdateFields
+  extends NonNullFields<AdminFields<Schema["TeamMemberUpdateRequest"]>> {}
 
-export function listTeamMembers(): Promise<{ items: TeamMember[] }> {
-  return adminRead<{ items: TeamMember[] }>(
-    "/api/control/team/members",
-    "读取团队成员失败",
-  );
-}
+export const listTeamMembers = adminGet<{ items: TeamMember[] }>(
+  "/api/control/team/members",
+  "读取团队成员失败",
+);
 
 export function createTeamMember(
   fields: TeamMemberCreateFields,
   reason: string,
   idempotencyKey?: string,
 ): Promise<TeamMember> {
-  return adminWrite<TeamMember>(
+  return adminWrite(
     "/api/control/team/members",
     { ...fields },
     reason,
@@ -3128,7 +2552,7 @@ export function updateTeamMember(
   reason: string,
   idempotencyKey?: string,
 ): Promise<TeamMember> {
-  return adminWrite<TeamMember>(
+  return adminWrite(
     `/api/control/team/members/${encodeURIComponent(userId)}`,
     { ...fields },
     reason,
@@ -3145,11 +2569,7 @@ export function resetTeamMemberPassword(
   reason: string,
   idempotencyKey?: string,
 ): Promise<{ user_id: string; revoked_sessions: number; request_id: string }> {
-  return adminWrite<{
-    user_id: string;
-    revoked_sessions: number;
-    request_id: string;
-  }>(
+  return adminWrite(
     `/api/control/team/members/${encodeURIComponent(userId)}/password`,
     { password },
     reason,
@@ -3158,41 +2578,17 @@ export function resetTeamMemberPassword(
   );
 }
 
-export type AdminExternalCall = components["schemas"]["ExternalCallSummary"] & {
-  task_id?: string | null;
-  request_id?: string | null;
-  exception_type?: string | null;
-  failure_category?: string | null;
-  /** T36/T37：责任侧（platform/our_service/config/user_content），后端归类器给出。 */
-  failure_owner?: string | null;
-  advice?: string | null;
-  mapping_revision?: string | null;
-  mapping_evidence?: string | null;
-};
-export type AdminExternalCallList = components["schemas"]["ExternalCallList"];
-export type AdminExternalCallResponse =
-  components["schemas"]["ExternalCallResponse"];
+// failure_owner 由服务端分类器判定。
+export type AdminExternalCall = Schema["ExternalCallSummary"];
+export type AdminExternalCallList = Schema["ExternalCallList"];
+export type AdminExternalCallResponse = Schema["ExternalCallResponse"];
 
-export type GlobalExternalCallPage = Omit<
-  components["schemas"]["GlobalExternalCallPage"],
-  "items"
+export type GlobalExternalCallPage = Schema["GlobalExternalCallPage"];
+export type GlobalExternalCallFilters = Omit<
+  QueryFields<"/api/control/external-calls">,
+  "outcome"
 > & {
-  items: Array<{
-    call: AdminExternalCall;
-    task_type: string | null;
-    task_id: string | null;
-    request_id: string | null;
-  }>;
-};
-export type GlobalExternalCallFilters = {
-  provider?: string;
-  endpoint?: string;
   outcome?: string;
-  task_ref?: string;
-  created_from?: string;
-  created_to?: string;
-  offset?: number;
-  limit?: number;
 };
 
 export async function listGlobalExternalCalls(
@@ -3202,13 +2598,10 @@ export async function listGlobalExternalCalls(
   for (const [key, value] of Object.entries(filters)) {
     if (value !== undefined && value !== "") query.set(key, String(value));
   }
-  const response = await requestControl(
+  return adminJson(
     `/api/control/external-calls?${query}`,
-    {},
+    "读取接口调用日志失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取接口调用日志失败");
-  return response.json();
 }
 
 /**
@@ -3226,19 +2619,15 @@ export async function getAdminGenerationRecordCalls(
   const query = page
     ? `?limit=${encodeURIComponent(page.limit)}&offset=${encodeURIComponent(page.offset)}`
     : "";
-  const response = await requestControl(
+  return adminRead(
     `/api/control/generation-records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}/calls${query}`,
-    { method: "GET" },
+    "读取第三方调用记录失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取第三方调用记录失败");
-  }
-  return response.json() as Promise<AdminExternalCallList>;
 }
 
 /** 生成结果的派生缩略图（方案 P2-1）；没有可签的图时 `url` 为 null。 */
 export type AdminGenerationRecordThumbnail =
-  components["schemas"]["GenerationRecordThumbnail"];
+  Schema["GenerationRecordThumbnail"];
 
 /**
  * 签发某条生成记录的缩略图地址。
@@ -3250,14 +2639,10 @@ export async function getAdminGenerationRecordThumbnail(
   recordType: string,
   recordId: string,
 ): Promise<AdminGenerationRecordThumbnail> {
-  const response = await requestControl(
+  return adminRead(
     `/api/control/generation-records/${encodeURIComponent(recordType)}/${encodeURIComponent(recordId)}/thumbnail`,
-    { method: "GET" },
+    "读取生成结果缩略图失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取生成结果缩略图失败");
-  }
-  return response.json() as Promise<AdminGenerationRecordThumbnail>;
 }
 
 /**
@@ -3267,18 +2652,10 @@ export async function getAdminGenerationRecordThumbnail(
  * 审计（external_call.response_view），因此不做缓存、不自动调用，只在
  * 运营显式点击时读取；审计员角色被服务端 403 拦截，界面据此隐藏入口。
  */
-export async function getExternalCallResponse(
-  callId: string,
-): Promise<AdminExternalCallResponse> {
-  const response = await requestControl(
-    `/api/control/external-calls/${encodeURIComponent(callId)}/response`,
-    { method: "GET" },
-  );
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取调用原始响应失败");
-  }
-  return response.json() as Promise<AdminExternalCallResponse>;
-}
+export const getExternalCallResponse = adminGetById<AdminExternalCallResponse>(
+  "/api/control/external-calls/:id/response",
+  "读取调用原始响应失败",
+);
 
 export interface FirstFrameReconcileResult {
   task_id: string;
@@ -3307,7 +2684,7 @@ export async function reconcileFirstFrameTask(
   taskId: string,
   reason: string,
 ): Promise<FirstFrameReconcileResult> {
-  return adminWrite<FirstFrameReconcileResult>(
+  return adminWrite(
     `/api/control/first-frame-tasks/${encodeURIComponent(taskId)}/reconcile`,
     {},
     reason,
@@ -3332,19 +2709,10 @@ export interface GenerationRetryResult {
  * 每次都自动换新键，第二次确认服务端就认不出这是同一次操作，任务已经变成
  * PENDING 之后只会被回一句「不可重试」。不传时才自动生成。
  */
-export function retryGenerationRecord(
-  recordId: string,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<GenerationRetryResult> {
-  return adminWrite<GenerationRetryResult>(
-    `/api/control/generation-records/${encodeURIComponent(recordId)}/retry`,
-    {},
-    reason,
-    "重试生成任务失败",
-    idempotencyKey,
-  );
-}
+export const retryGenerationRecord = adminAction<GenerationRetryResult>(
+  "/api/control/generation-records/:id/retry",
+  "重试生成任务失败",
+);
 
 /**
  * 「查看成片 / 查看图片」：读取生成记录的原件（方案 P2-2）。
@@ -3371,43 +2739,35 @@ export async function getGenerationRecordContent(
 }
 
 export type AdminAnalysisDiagnosticAttempt =
-  components["schemas"]["AnalysisDiagnosticAttempt"];
-export type AdminAnalysisDiagnosticRecord =
-  components["schemas"]["AnalysisDiagnosticRecord"];
-export type AdminAnalysisDiagnostics =
-  components["schemas"]["AnalysisDiagnosticsResponse"];
+  Schema["AnalysisDiagnosticAttempt"];
+export type AdminAnalysisDiagnosticRecord = Schema["AnalysisDiagnosticRecord"];
+export type AdminAnalysisDiagnostics = Schema["AnalysisDiagnosticsResponse"];
 
 /** P1-8 失败诊断：按任务编号或问题编号取单个拆解任务的重试历史。 */
 export async function getAdminAnalysisDiagnostics(
-  options: { taskId?: string; requestId?: string } = {},
+  options: QueryOptions<"/api/control/analysis-diagnostics"> = {},
 ): Promise<AdminAnalysisDiagnostics> {
-  const params = new URLSearchParams();
-  if (options.taskId) params.set("task_id", options.taskId);
-  if (options.requestId) params.set("request_id", options.requestId);
-  const query = params.toString();
-  const response = await requestControl(
-    `/api/control/analysis-diagnostics${query ? `?${query}` : ""}`,
-    { method: "GET" },
+  return adminRead(
+    getPath("/api/control/analysis-diagnostics", {
+      task_id: options.taskId,
+      request_id: options.requestId,
+    }),
+    "查询任务诊断失败",
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "查询任务诊断失败");
-  }
-  return response.json() as Promise<AdminAnalysisDiagnostics>;
 }
 
 // ---------------------------------------------------------------------------
 // T23 — Admin adjustment write (ADM-02)
 // ---------------------------------------------------------------------------
 
-export interface AdjustmentWriteInput {
-  sourceDocumentType: string;
-  sourceDocumentRef: string;
-  /** 负数调账绑定的原已付款充值订单号，不是审批单号。 */
-  originalRechargeOrderNo?: string;
-  credits: number;
-  /** 同一业务操作跨重试、刷新和操作员保持不变。 */
-  operationId?: string;
-}
+// 负数调账须绑定原充值订单号，同次重试沿用操作编号。
+export interface AdjustmentWriteInput
+  extends CamelFields<
+    OptionalFields<
+      AdminFields<Schema["AdjustmentRequest"]>,
+      "operation_id" | "original_recharge_order_no"
+    >
+  > {}
 
 export interface AdjustmentRefundFunding {
   original_recharge_order_id: string;
@@ -3505,13 +2865,9 @@ export async function createCustomerAdjustment(
 // 客户权益：代客开通套餐（线下已付款）与手工折扣
 // ---------------------------------------------------------------------------
 
-export interface PackageGrantInput {
-  packageId: string;
-  /** 操作员确认时看到的套餐版本；服务端版本不同即 409，避免按改过的套餐开通。 */
-  packageVersion: number;
-  /** 线下收款凭证号（转账流水号等）。 */
-  sourceDocumentRef: string;
-}
+/** 套餐版本按操作员确认时的版本提交，版本不符返回 409。收款凭证号取线下流水号等。 */
+export interface PackageGrantInput
+  extends CamelFields<AdminFields<Schema["PackageGrantRequest"]>> {}
 
 export interface PackageGrantResult {
   adjustment_id: string;
@@ -3538,7 +2894,7 @@ export function grantCustomerPackage(
   reason: string,
   idempotencyKey?: string,
 ): Promise<PackageGrantResult> {
-  return adminWrite<PackageGrantResult>(
+  return adminWrite(
     `/api/control/customers/${encodeURIComponent(userId)}/package-grants`,
     {
       package_id: input.packageId,
@@ -3579,11 +2935,10 @@ export async function listCustomerDiscounts(
   return body.items;
 }
 
-export interface ManualDiscountInput {
+/** validUntil 使用 ISO 时间，null 表示永久有效。 */
+export interface ManualDiscountInput
+  extends CamelFields<Required<AdminFields<Schema["ManualDiscountRequest"]>>> {
   discountRate: string;
-  applicableInterfaces: string[];
-  /** ISO 时间；null = 永久有效。 */
-  validUntil: string | null;
 }
 
 /** POST /api/control/customers/{user_id}/discounts（替换该客户当前的专项折扣）。 */
@@ -3632,13 +2987,10 @@ export function deactivateCustomerDiscount(
 // ---------------------------------------------------------------------------
 
 export async function fetchQueueMode(): Promise<boolean> {
-  const response = await requestControl("/api/control/settings/queue-mode", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取队列模式失败");
-  }
-  const payload = (await response.json()) as { fair_queue_enabled: boolean };
+  const payload = await adminRead<Schema["QueueModeResponse"]>(
+    "/api/control/settings/queue-mode",
+    "读取队列模式失败",
+  );
   return payload.fair_queue_enabled;
 }
 
@@ -3647,7 +2999,7 @@ export async function updateQueueMode(
   reason: string,
   idempotencyKey?: string,
 ): Promise<boolean> {
-  const payload = await adminWrite<{ fair_queue_enabled: boolean }>(
+  const payload = await adminWrite<Schema["QueueModeResponse"]>(
     "/api/control/settings/queue-mode",
     { fair_queue_enabled: enabled },
     reason,
@@ -3658,67 +3010,26 @@ export async function updateQueueMode(
   return payload.fair_queue_enabled;
 }
 
-export type ViralRuntimeControls = {
-  collection_enabled: boolean;
-  import_enabled: boolean;
-  pending_imports: number;
-  running_imports: number;
-  failed_imports: number;
-  pending_refreshes: number;
-  running_refreshes: number;
-  failed_refreshes: number;
-  source_configured: boolean;
-  keywords?: Array<{
-    platform: "douyin" | "wechat_channels";
-    category: string;
-    keyword: string;
-    enabled?: boolean;
-    limit?: number | null;
-  }>;
-  per_keyword_limit?: number;
-  next_collection_at?: string | null;
-  collection_interval_days?: number;
-  collection_time?: string | null;
-  last_collection_at?: string | null;
-  /** 采集质量规则与月度预算（方案 P1 采集设置）。 */
-  quality_min_likes?: number | null;
-  quality_duration_min_ms?: number | null;
-  quality_duration_max_ms?: number | null;
-  quality_exclude_words?: string[];
-  monthly_budget_fen?: number | null;
-  homepage_capacity?: number | null;
-  month_spend_fen?: number;
-  month_unknown_cost_count?: number;
-  month_pending_cost_count?: number;
-  month_total_cost_fen?: number | null;
-  budget_status?: "unlimited" | "normal" | "warning" | "exhausted";
-  budget_usage_percent?: number | null;
-  budget_period_start?: string | null;
-  budget_period_end?: string | null;
-  budget_scope?: string;
-  platforms: Array<{
-    platform: "douyin" | "wechat_channels";
-    cached_videos: number;
-    last_fetched_at: string | null;
-    refresh_status:
-      | "not_configured"
-      | "configured_only"
-      | "refreshing"
-      | "ok"
-      | "error";
-    last_refresh_error: string | null;
-  }>;
+// 旧采集配置可能没有质量规则与月度预算统计。
+export type ViralRuntimeControls = OptionalFields<
+  Omit<Schema["ViralRuntimeResponse"], "keywords">,
+  | "per_keyword_limit"
+  | "collection_interval_days"
+  | "month_spend_fen"
+  | "month_unknown_cost_count"
+  | "month_pending_cost_count"
+  | "budget_status"
+  | "budget_scope"
+> & {
+  keywords?: Array<
+    Omit<Schema["ViralKeywordConfig"], "enabled"> & { enabled?: boolean }
+  >;
 };
 
-export async function fetchViralRuntimeControls(): Promise<ViralRuntimeControls> {
-  const response = await requestControl("/api/control/settings/viral", {
-    method: "GET",
-  });
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取爆款视频运行状态失败");
-  }
-  return (await response.json()) as ViralRuntimeControls;
-}
+export const fetchViralRuntimeControls = adminGet<ViralRuntimeControls>(
+  "/api/control/settings/viral",
+  "读取爆款视频运行状态失败",
+);
 
 export async function updateViralRuntimeControls(
   controls: Pick<
@@ -3739,7 +3050,7 @@ export async function updateViralRuntimeControls(
   reason: string,
   idempotencyKey?: string,
 ): Promise<ViralRuntimeControls> {
-  return adminWrite<ViralRuntimeControls>(
+  return adminWrite(
     "/api/control/settings/viral",
     controls,
     reason,
@@ -3786,29 +3097,10 @@ export type ViralCollectionEstimate = {
   totalCostFen: null;
   note: string;
 };
-export function estimateViralCollection(): Promise<ViralCollectionEstimate> {
-  return adminRead(
-    "/api/control/viral/collection/estimate",
-    "读取采集预估失败",
-  );
-}
-
-export async function updateViralVideoAvailability(
-  platform: "douyin" | "wechat_channels",
-  videoId: string,
-  status: "AVAILABLE" | "HIDDEN" | "UNAVAILABLE",
-  reason: string,
-  idempotencyKey?: string,
-): Promise<{ platform: string; video_id: string; status: string }> {
-  return adminWrite(
-    `/api/control/viral/videos/${encodeURIComponent(platform)}/${encodeURIComponent(videoId)}/availability`,
-    { status },
-    reason,
-    "更新爆款视频可用状态失败",
-    idempotencyKey,
-    "PATCH",
-  );
-}
+export const estimateViralCollection = adminGet<ViralCollectionEstimate>(
+  "/api/control/viral/collection/estimate",
+  "读取采集预估失败",
+);
 
 export async function collectViralNow(
   reason: string,
@@ -3872,13 +3164,7 @@ export type CollectedViralVideo = {
   created_at: string;
   homepage_live?: boolean;
   homepage_pending?: boolean;
-  content_state?:
-    | "pending_prepare"
-    | "prepare_failed"
-    | "ready"
-    | "featured"
-    | "removed"
-    | "blocked";
+  content_state?: QueryFields<"/api/control/viral/videos">["content_state"];
   customer_visible?: boolean;
   homepage_featured: boolean;
   collection_published: boolean;
@@ -3893,7 +3179,9 @@ export type CollectedViralVideo = {
 };
 
 /** 列表状态分段：与后端 `status` 查询参数一一对应，服务端过滤后再分页。 */
-export type CollectedViralStatus = "ready" | "pending" | "failed" | "featured";
+export type CollectedViralStatus = NonNullable<
+  QueryFields<"/api/control/viral/videos">["status"]
+>;
 
 /**
  * 封面地址绝对化：服务端只给站内代理路径 `/api/viral/covers/...`（源站签名
@@ -3906,118 +3194,12 @@ function withManagedCover<T extends { cover_url?: string | null }>(item: T): T {
     : item;
 }
 
-/** 采集关键词单条新增（方案 P1 C-12）：不再先读后整表覆盖。 */
-export function addViralKeyword(
-  input: { platform: string; category: string; keyword: string },
-  reason: string,
-  idempotencyKey: string,
-) {
-  return adminWrite(
-    "/api/control/viral/keywords",
-    { ...input, confirm: true },
-    reason,
-    "加入采集关键词失败",
-    idempotencyKey,
-  );
-}
-
-export type ViralKeyword = {
-  platform: "douyin" | "wechat_channels";
-  category: string;
-  keyword: string;
-  enabled: boolean;
-  limit: number | null;
-};
-export type ViralKeywordPerformance = ViralKeyword & {
-  collected: number;
-  featured: number;
-  uses: number;
-  details: number;
-  copies: number;
-  effect: "high" | "medium" | "low" | "unknown";
-  lastRun: {
-    status: "RUNNING" | "SUCCEEDED" | "FAILED";
-    started_at: string;
-    finished_at: string | null;
-  } | null;
-};
-export type ViralKeywordPage = {
-  items: ViralKeywordPerformance[];
-  categories: string[];
-  from: string;
-  to: string;
-  measurementStartedAt: string;
-  coverageComplete: boolean;
-  rule: string;
-  effectRule: string;
-};
-export async function listViralKeywords(): Promise<ViralKeywordPage> {
-  const response = await requestControl("/api/control/viral/keywords", {});
-  if (!response.ok)
-    throw await parseActivationError(response, "读取关键词经营数据失败");
-  return response.json();
-}
-export function editViralKeyword(
-  expected: ViralKeyword,
-  replacement: ViralKeyword,
-  reason: string,
-  key: string,
-) {
-  return adminWrite(
-    "/api/control/viral/keywords",
-    { expected, replacement },
-    reason,
-    "保存关键词失败",
-    key,
-    "PATCH",
-  );
-}
-export function addViralKeywords(
-  keywords: ViralKeyword[],
-  reason: string,
-  key: string,
-): Promise<{ added: number; duplicates: number; total: number }> {
-  return adminWrite(
-    "/api/control/viral/keywords/batch",
-    { keywords },
-    reason,
-    "新增关键词失败",
-    key,
-  );
-}
-export function deleteViralKeyword(
-  keyword: ViralKeyword,
-  reason: string,
-  key: string,
-) {
-  return adminWrite(
-    "/api/control/viral/keywords/delete",
-    { platform: keyword.platform, keyword: keyword.keyword },
-    reason,
-    "删除关键词失败",
-    key,
-  );
-}
-
-export async function listCollectedViralVideos(options: {
-  platform?: string;
-  status?: CollectedViralStatus;
-  category?: string;
-  uncategorized?: boolean;
-  cohortStage?: "collected" | "prepared" | "homepage" | "detail";
-  collectedFrom?: string;
-  collectedTo?: string;
-  attention?: "missing_cover" | "unknown_statistics";
-  contentState?: CollectedViralVideo["content_state"];
-  sourceKeyword?: string;
-  publishedFrom?: string;
-  publishedTo?: string;
-  customerVisible?: boolean;
-  hasUsage?: boolean;
-  sort?: "created" | "likes" | "published" | "usage";
-  query?: string;
-  offset?: number;
-}): Promise<{
+export async function listCollectedViralVideos(
+  options: Omit<
+    QueryOptions<"/api/control/viral/videos">,
+    "platform" | "limit"
+  > & { platform?: string },
+): Promise<{
   items: CollectedViralVideo[];
   total: number;
   categories: string[];
@@ -4045,17 +3227,11 @@ export async function listCollectedViralVideos(options: {
   if (options.sort && options.sort !== "created")
     query.set("sort", options.sort);
   if (options.query) query.set("query", options.query);
-  const response = await requestControl(
-    `/api/control/viral/videos?${query}`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取采集视频失败");
-  const result = (await response.json()) as {
+  const result = await adminJson<{
     items: CollectedViralVideo[];
     total: number;
     categories: string[];
-  };
+  }>(`/api/control/viral/videos?${query}`, "读取采集视频失败");
   return { ...result, items: result.items.map(withManagedCover) };
 }
 
@@ -4072,34 +3248,6 @@ export function archiveCollectedViralVideo(
     "提交转存失败",
     idempotencyKey,
     "POST",
-  );
-}
-
-export function curateViralVideo(
-  video: CollectedViralVideo,
-  action:
-    | "feature"
-    | "unfeature"
-    | "delete"
-    | "block"
-    | "pin"
-    | "unpin"
-    | "prepare",
-  reason: string,
-  idempotencyKey: string,
-  expectedCostSnapshot?: string,
-) {
-  return adminWrite<{
-    homepage_featured: boolean;
-    queued_for_preparation?: boolean;
-    homepage_rank?: number | null;
-  }>(
-    `/api/control/viral/videos/${encodeURIComponent(video.platform)}/${encodeURIComponent(video.video_id)}/curation`,
-    { action, expected_cost_snapshot: expectedCostSnapshot },
-    reason,
-    "更新爆款视频失败",
-    idempotencyKey,
-    "PATCH",
   );
 }
 
@@ -4133,19 +3281,12 @@ export type ViralBatchCurationResult = {
  */
 export function curateViralVideosBatch(
   items: Pick<CollectedViralVideo, "platform" | "video_id">[],
-  action:
-    | "feature"
-    | "unfeature"
-    | "delete"
-    | "prepare"
-    | "hide"
-    | "block"
-    | "push",
+  action: Schema["ViralBatchCurationRequest"]["action"],
   reason: string,
   idempotencyKey: string,
   expectedCostSnapshot?: string,
 ): Promise<ViralBatchCurationResult> {
-  return adminWrite<ViralBatchCurationResult>(
+  return adminWrite(
     "/api/control/viral/videos/curation:batch",
     {
       action,
@@ -4159,187 +3300,6 @@ export function curateViralVideosBatch(
     "批量操作爆款视频失败",
     idempotencyKey,
     "POST",
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 爆款视频库概览（管理端）：数字卡与采集计划
-// ---------------------------------------------------------------------------
-
-export type ViralLibraryOverview = {
-  missing_cover?: number;
-  content_total: number;
-  archive_ready: number;
-  homepage_featured: number;
-  pending_archive: number;
-  archive_failed: number;
-  added_today: number;
-  last_created_at: string | null;
-  collection_enabled: boolean;
-  keyword_count: { douyin: number; wechat_channels: number };
-  next_collection_at: string | null;
-  collection_interval_days: number;
-  last_fetched_at: string | null;
-};
-
-export async function viralLibraryOverview(): Promise<ViralLibraryOverview> {
-  const response = await requestControl("/api/control/viral/overview", {});
-  if (!response.ok)
-    throw await parseActivationError(response, "读取爆款视频概览失败");
-  return response.json();
-}
-
-export type ViralHomepageVideo = CollectedViralVideo & {
-  homepage_live: boolean;
-  homepage_starts_at: string | null;
-  homepage_ends_at: string | null;
-  homepage_featured_at: string | null;
-  opens_after_homepage?: number | null;
-};
-
-export type ViralContentOverview = {
-  from: string;
-  to: string;
-  platform?: string | null;
-  measurementStartedAt: string;
-  cohortRule: string;
-  historyNote: string;
-  funnel: Array<{
-    stage: "collected" | "prepared" | "homepage" | "detail";
-    name: string;
-    count: number;
-    conversion: number | null;
-  }>;
-  // 漏斗口径为全来源（关键词采集/管理端搜索/客户导入/迁移回填）后的来源分布。
-  sourcesByKind: Array<{
-    sourceKind: string;
-    videos: number;
-  }>;
-  finance: {
-    knownRevenueFen: number;
-    unknownRevenueCount: number;
-    revenueFen: number | null;
-    knownCostFen: number;
-    unknownCostCount: number;
-    costFen: number | null;
-    grossFen: number | null;
-    grossRate: number | null;
-    countingRule: string;
-  };
-  topVideos: Array<{
-    platform: string;
-    video_id: string;
-    title: string | null;
-    requests: number;
-  }>;
-  bestKeywords: Array<{
-    keyword: string;
-    platform: string;
-    collected: number;
-    used: number;
-  }>;
-  worstKeywords: Array<{
-    keyword: string;
-    platform: string;
-    collected: number;
-    used: number;
-  }>;
-  keywordRule: string;
-};
-export async function getViralContentOverview(
-  from?: string,
-  to?: string,
-  platform?: string,
-): Promise<ViralContentOverview> {
-  const query = new URLSearchParams();
-  if (from) query.set("from", from);
-  if (to) query.set("to", to);
-  if (platform) query.set("platform", platform);
-  const response = await requestControl(
-    `/api/control/viral/content-overview?${query}`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取内容经营数据失败");
-  return response.json();
-}
-export type ViralHomepage = {
-  platform: "douyin" | "wechat_channels";
-  revision?: string;
-  items: ViralHomepageVideo[];
-  preparing?: ViralHomepageVideo[];
-  measurement_started_at?: string;
-  preview: ViralHomepageVideo[];
-  preview_limit: number;
-  capacity: number | null;
-  counting_rule: string;
-};
-export async function getViralHomepage(
-  platform: ViralHomepage["platform"],
-): Promise<ViralHomepage> {
-  const response = await requestControl(
-    `/api/control/viral/homepage?platform=${platform}`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取首页编排失败");
-  const result = (await response.json()) as ViralHomepage;
-  return {
-    ...result,
-    items: result.items.map(withManagedCover) as ViralHomepageVideo[],
-    preparing: result.preparing?.map(withManagedCover) as ViralHomepageVideo[],
-    preview: result.preview.map(withManagedCover) as ViralHomepageVideo[],
-  };
-}
-export function moveViralHomepage(
-  platform: ViralHomepage["platform"],
-  video_id: string,
-  position: number,
-  expected_revision: string,
-  key: string,
-) {
-  return adminWrite(
-    "/api/control/viral/homepage/move",
-    { platform, video_id, position, expected_revision },
-    "调整首页顺序",
-    "保存首页顺序失败",
-    key,
-  );
-}
-
-export function reorderViralHomepage(
-  platform: ViralHomepage["platform"],
-  video_ids: string[],
-  expected_video_ids: string[],
-  key: string,
-) {
-  return adminWrite(
-    "/api/control/viral/homepage/order",
-    { platform, video_ids, expected_video_ids },
-    "调整首页顺序",
-    "保存首页顺序失败",
-    key,
-    "PUT",
-  );
-}
-export function scheduleViralHomepage(
-  video: ViralHomepageVideo,
-  starts_at: string | null,
-  ends_at: string | null,
-  key: string,
-) {
-  return adminWrite(
-    `/api/control/viral/homepage/${video.platform}/${encodeURIComponent(video.video_id)}/schedule`,
-    {
-      starts_at,
-      ends_at,
-      expected_starts_at: video.homepage_starts_at,
-      expected_ends_at: video.homepage_ends_at,
-    },
-    "设置首页排期",
-    "保存首页排期失败",
-    key,
-    "PATCH",
   );
 }
 
@@ -4374,100 +3334,11 @@ export function refreshCollectedVideoStatistics(
 export async function previewCollectedViralVideo(
   video: CollectedViralVideo,
 ): Promise<{ url: string }> {
-  const response = await requestControl(
+  return adminJson(
     `/api/control/viral/videos/${encodeURIComponent(video.platform)}/${encodeURIComponent(video.video_id)}/preview`,
-    {},
+    "读取视频预览失败",
   );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取视频预览失败");
-  return response.json();
 }
-
-export type ViralVideoBusinessDetails = {
-  video: CollectedViralVideo;
-  media: Record<
-    "audio" | "video",
-    {
-      status: string;
-      ready: boolean;
-      errorCode: string | null;
-      updatedAt: string | null;
-    }
-  >;
-  copy: { text: string; updatedAt: string } | null;
-  sourceDescription: string | null;
-  originalUrl: string | null;
-  sourceKeywords: string[];
-  relatedVideos: CollectedViralVideo[];
-  business: {
-    window: string;
-    countingRule: string;
-    detailAccounts: number;
-    copyAccounts: number;
-    favoriteAccounts: number;
-    chargedCredits: number;
-    revenueFen: number | null;
-    knownRevenueFen: number;
-    unknownRevenueOperations: number;
-    collectionCostFen: number | null;
-    attributedDataCalls?: number;
-    transcriptionCalls?: number;
-    knownTranscriptionCostFen?: number;
-    unknownTranscriptionCostCalls?: number;
-    knownDataCostFen?: number;
-    unknownDataCostCalls?: number;
-    pendingDataCostCalls?: number;
-    costNote: string;
-    customerTotal: number;
-    offset: number;
-    limit: number;
-    customers: Array<{
-      walletOwnerId: string;
-      name: string;
-      detailAuthorized: boolean;
-      copyAuthorized: boolean;
-      chargedCredits: number;
-      revenueFen: number | null;
-      knownRevenueFen: number;
-      unknownRevenueOperations: number;
-      lastUsedAt: string;
-      actors: Array<{ id: string; name: string }>;
-    }>;
-  };
-};
-
-export async function getViralVideoBusinessDetails(
-  video: Pick<CollectedViralVideo, "platform" | "video_id">,
-  offset = 0,
-): Promise<ViralVideoBusinessDetails> {
-  const response = await requestControl(
-    `/api/control/viral/videos/${encodeURIComponent(video.platform)}/${encodeURIComponent(video.video_id)}/details?offset=${offset}&limit=20`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取视频经营详情失败");
-  const result: ViralVideoBusinessDetails = await response.json();
-  return {
-    ...result,
-    video: withManagedCover(result.video),
-    relatedVideos: result.relatedVideos.map(withManagedCover),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// 爆款实时搜索（管理端）：外呼上游并把命中视频并入内容池
-// ---------------------------------------------------------------------------
-
-export type AdminViralSearchTimeRange = "all" | "day" | "week" | "half_year";
-
-export type AdminViralSearchResult = {
-  items: CollectedViralVideo[];
-  cursor: string | null;
-  hasMore: boolean;
-  keyword: string;
-  platform: string;
-  timeRange: string;
-};
 
 export type AdminViralLinkImportResult = {
   items: CollectedViralVideo[];
@@ -4476,36 +3347,6 @@ export type AdminViralLinkImportResult = {
   /** false = 平台转存槽位被占用：条目已入库，需稍后手动转存 */
   archiveQueued: boolean;
 };
-
-/**
- * 管理端实时搜索：走管理端写契约（confirm + reason + 幂等键），结果直接
- * upsert 进内容池，但**不扣任何客户积分**（供应商成本记平台账）。响应行
- * 与爆款视频库同构，可继续转存 / 展示到首页。
- */
-export async function adminSearchViralVideos(
-  payload: {
-    keyword: string;
-    platform: "douyin" | "wechat_channels";
-    time_range: AdminViralSearchTimeRange;
-    cursor?: string;
-  },
-  reason: string,
-  idempotencyKey: string,
-  expectedCostSnapshot?: string,
-): Promise<AdminViralSearchResult> {
-  const result = await adminWrite<AdminViralSearchResult>(
-    "/api/control/viral/search",
-    { ...payload, expected_cost_snapshot: expectedCostSnapshot },
-    reason,
-    "搜索爆款视频失败",
-    idempotencyKey,
-    "POST",
-    // 与客户侧搜索同量级：上游检索 + 并发归档封面，远慢于普通管理读。
-    240_000,
-  );
-  // 命中行与爆款视频库同构，封面同样是站内代理地址，必须一并绝对化后再 `<img>`。
-  return { ...result, items: result.items.map(withManagedCover) };
-}
 
 /** 解析预检结果（不入库）：确认弹窗的数据源。 */
 export type AdminViralLinkResolveResult = {
@@ -4532,8 +3373,9 @@ export type AdminViralLinkResolveResult = {
 export async function adminResolveViralLink(
   url: string,
 ): Promise<AdminViralLinkResolveResult> {
-  const response = await requestControl(
+  return adminJson(
     "/api/control/viral/link-resolve",
+    "链接解析失败",
     {
       method: "POST",
       // 控制面 POST 强制 CSRF（autoCsrfForWrites=false），缺头即 403
@@ -4544,20 +3386,12 @@ export async function adminResolveViralLink(
     // 解析通道外呼（视频号为三步链）+ 短链 302 还原，同采集量级。
     240_000,
   );
-  if (!response.ok) throw await parseActivationError(response, "链接解析失败");
-  return response.json();
 }
 
 /** 确认弹窗回传的覆盖字段：留空的字段不传（沿用解析结果）。 */
-export type AdminViralLinkOverrides = {
-  title?: string;
-  author?: string;
-  likes?: number;
-  comments?: number;
-  shares?: number;
-  collects?: number;
-  tags?: string[];
-};
+export type AdminViralLinkOverrides = NonNullFields<
+  Omit<AdminFields<Schema["ViralAdminLinkImportRequest"]>, "url">
+>;
 
 /**
  * 管理端粘贴链接采集：解析（抖音 / 小红书 / 视频号）→ 入内容池 → 入队媒体
@@ -4595,8 +3429,9 @@ export async function adminUploadViralVideo(
 }> {
   data.set("confirm", "true");
   data.set("reason", "上传爆款视频");
-  const response = await requestControl(
+  return adminJson(
     "/api/control/viral/uploads",
+    "视频上传失败",
     {
       method: "POST",
       headers: {
@@ -4606,164 +3441,6 @@ export async function adminUploadViralVideo(
       body: data,
     },
     900_000,
-  );
-  if (!response.ok) throw await parseActivationError(response, "视频上传失败");
-  return response.json();
-}
-
-// ---------------------------------------------------------------------------
-// 用户搜索发现（管理端）：每日聚合 + 关键词下钻明细
-// ---------------------------------------------------------------------------
-
-export type ViralDiscoverySummary = {
-  keyword: string;
-  platform: "douyin" | "wechat_channels";
-  discoveries: number;
-  users: number;
-  videos: number;
-  searches?: number | null;
-  zero_results?: number;
-  inventory?: number;
-  configured?: boolean;
-  collectionEnabled?: boolean | null;
-  trend?: { date: string; searches: number | null; partial: boolean }[];
-};
-
-export type ViralRecycleVideo = CollectedViralVideo & {
-  deleted_at: string;
-  restore_before: string;
-  restorable: boolean;
-};
-
-export function listViralRecycleBin(offset = 0) {
-  return adminRead<{ items: ViralRecycleVideo[]; total: number; rule: string }>(
-    `/api/control/viral/recycle?offset=${offset}&limit=25`,
-    "读取回收站失败",
-  );
-}
-
-export function restoreViralVideo(
-  video: ViralRecycleVideo,
-  reason: string,
-  key: string,
-) {
-  return adminWrite(
-    `/api/control/viral/videos/${encodeURIComponent(video.platform)}/${encodeURIComponent(video.video_id)}/restore`,
-    { confirm: true },
-    reason,
-    "恢复视频失败",
-    key,
-  );
-}
-
-export type ViralDiscoveryAggregate = {
-  date: string;
-  from?: string;
-  to?: string;
-  measurementStartedAt?: string | null;
-  countingRule?: string;
-  categories?: string[];
-  inventoryRule?: string;
-  priorityRule?: string;
-  hitRecords?: number;
-  total: number;
-  users: number;
-  videos: number;
-  keywords: ViralDiscoverySummary[];
-};
-
-export async function listViralDiscoveries(
-  date: string,
-  range?: { from: string; to: string },
-): Promise<ViralDiscoveryAggregate> {
-  // 方案 P1 客户需求洞察：给了 range 就按区间聚合（近 7/30 天），
-  // 否则回落到单日 date，兼容既有调用。
-  const query = range
-    ? `from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`
-    : `date=${encodeURIComponent(date)}`;
-  const response = await requestControl(
-    `/api/control/viral/discoveries?${query}`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取搜索发现失败");
-  return response.json();
-}
-
-export type ViralDiscoveryDetail = {
-  keyword: string;
-  platform: "douyin" | "wechat_channels";
-  videoId: string;
-  discoveries: number;
-  users: number;
-  lastSearchedAt: string;
-  /** 内容池里已删除或从未入库的视频为 null，此时只能查看不能操作。 */
-  video: CollectedViralVideo | null;
-};
-
-export async function listViralDiscoveryDetails(options: {
-  date: string;
-  from?: string;
-  to?: string;
-  keyword?: string;
-  platform?: string;
-  offset?: number;
-  limit?: number;
-}): Promise<{ date: string; total: number; items: ViralDiscoveryDetail[] }> {
-  const query = new URLSearchParams({ date: options.date });
-  if (options.from && options.to) {
-    query.delete("date");
-    query.set("from", options.from);
-    query.set("to", options.to);
-  }
-  if (options.keyword) query.set("keyword", options.keyword);
-  if (options.platform) query.set("platform", options.platform);
-  query.set("offset", String(options.offset ?? 0));
-  query.set("limit", String(options.limit ?? 20));
-  const response = await requestControl(
-    `/api/control/viral/discoveries/detail?${query}`,
-    {},
-  );
-  if (!response.ok)
-    throw await parseActivationError(response, "读取搜索发现明细失败");
-  const result = (await response.json()) as {
-    date: string;
-    total: number;
-    items: ViralDiscoveryDetail[];
-  };
-  return {
-    ...result,
-    items: result.items.map((item) => ({
-      ...item,
-      video: item.video ? withManagedCover(item.video) : null,
-    })),
-  };
-}
-
-export type ViralDemandCustomer = {
-  user_id: string;
-  customer_user_id: string | null;
-  username: string | null;
-  display_name: string | null;
-  searches: number | null;
-  zero_results: number | null;
-  videos: number;
-  last_searched_at: string;
-};
-export function listViralDemandCustomers(options: {
-  from: string;
-  to: string;
-  keyword: string;
-  platform: string;
-  offset: number;
-}): Promise<{
-  items: ViralDemandCustomer[];
-  total: number;
-  countingRule: string;
-}> {
-  return adminRead(
-    `/api/control/viral/discoveries/customers?${new URLSearchParams({ ...options, offset: String(options.offset), limit: "20" })}`,
-    "读取搜索客户失败",
   );
 }
 
@@ -4829,13 +3506,11 @@ export type DashboardSummary = {
   };
 };
 
-export async function getDashboardSummary(): Promise<DashboardSummary> {
-  const response = await requestControl("/api/control/dashboard/summary", {});
-  if (!response.ok) {
-    throw await parseActivationError(response, "读取仪表盘失败");
-  }
-  return (await response.json()) as DashboardSummary;
-}
+export const getDashboardSummary = adminGet<DashboardSummary>(
+  "/api/control/dashboard/summary",
+  "读取仪表盘失败",
+  adminJson,
+);
 
 // ---------------------------------------------------------------------------
 // 付费探针（管理端入口）—— POST /api/control/settings/providers/{provider}/paid-test
@@ -4946,10 +3621,10 @@ export async function downloadBillingCsv(
 }
 
 /** 一次报表导出请求要看清的上下文：默认「本月至今」之外的窗口由调用方给出。 */
-export type BillingReportExportInput = {
-  start_date: string;
-  end_date: string;
-};
+export type BillingReportExportInput = Pick<
+  Schema["ExportRequest"],
+  "start_date" | "end_date"
+>;
 
 export type BillingReportExport = {
   /** 服务端 Content-Disposition 给出的带时间戳文件名。 */
@@ -4965,6 +3640,24 @@ function exportFilename(response: Response, fallback: string): string {
   const header = response.headers.get("Content-Disposition") ?? "";
   const match = /filename="?([^";]+)"?/i.exec(header);
   return match?.[1]?.trim() || fallback;
+}
+
+async function downloadReport(
+  response: Response,
+  fallback: string,
+): Promise<BillingReportExport> {
+  if (!response.ok) {
+    throw await parseActivationError(response, "导出计费报表失败");
+  }
+  const blob = await response.blob();
+  const filename = exportFilename(response, fallback);
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { filename, bytes: blob.size };
 }
 
 /**
@@ -4999,18 +3692,7 @@ export async function exportBillingReportCsv(
     },
     REPORT_EXPORT_TIMEOUT_MS,
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "导出计费报表失败");
-  }
-  const blob = await response.blob();
-  const filename = exportFilename(response, "计费报表.csv.gz");
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return { filename, bytes: blob.size };
+  return downloadReport(response, "计费报表.csv.gz");
 }
 
 export interface RecentExport {
@@ -5022,9 +3704,10 @@ export interface RecentExport {
 }
 
 /** 最近 10 次导出（谁、何时、什么范围），来自导出审计（整改 T42）。 */
-export async function listRecentExports(): Promise<{ items: RecentExport[] }> {
-  return adminRead("/api/control/reports/exports/recent", "读取导出记录失败");
-}
+export const listRecentExports = adminGet<{ items: RecentExport[] }>(
+  "/api/control/reports/exports/recent",
+  "读取导出记录失败",
+);
 
 export async function exportSummaryReportCsv(
   input: BillingReportExportInput & { kind: "business" | "funds" },
@@ -5047,25 +3730,13 @@ export async function exportSummaryReportCsv(
     },
     REPORT_EXPORT_TIMEOUT_MS,
   );
-  if (!response.ok) {
-    throw await parseActivationError(response, "导出计费报表失败");
-  }
-  const blob = await response.blob();
-  const filename = exportFilename(response, "汇总报表.csv");
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = filename;
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return { filename, bytes: blob.size };
+  return downloadReport(response, "汇总报表.csv");
 }
 
-export type ViralOperationEstimateRequest = {
-  action: "search" | "prepare" | "statistics" | "feature" | "archive" | "push";
-  platform?: "douyin" | "wechat_channels";
-  items?: Pick<CollectedViralVideo, "platform" | "video_id">[];
-};
+export type ViralOperationEstimateRequest = OptionalFields<
+  Omit<Schema["OperationEstimateRequest"], "items">,
+  "platform"
+> & { items?: Pick<CollectedViralVideo, "platform" | "video_id">[] };
 export type ViralOperationEstimate = {
   snapshot: string;
   unitCostFen: number | null;
@@ -5081,97 +3752,15 @@ export function estimateViralOperation(payload: ViralOperationEstimateRequest) {
   return readViralOperationEstimate(payload);
 }
 
-export type ViralResourceRecord = {
-  id: string;
-  platform: string;
-  video_id: string;
-  label: string;
-  kind: string;
-  unit: string;
-  quantity: number | string | null;
-  state: string;
-  created_at: string;
-  cost_fen: number | null;
-  evidence: {
-    id: string;
-    bill_reference: string;
-    reason: string;
-    verified_at: string;
-    operator_id: string;
-  } | null;
-};
-export type ViralResourceSummary = {
-  records: ViralResourceRecord[];
-  total: number;
-  offset: number;
-  limit: number;
-  components: Array<{
-    kind: string;
-    label: string;
-    unit: string;
-    events: number;
-    knownQuantity: number | string;
-    unknownQuantityEvents: number;
-    knownCostFen: number;
-    unknownCostEvents: number;
-    costFen: number | null;
-  }>;
-  knownCostFen: number;
-  costFen: number | null;
-  coverageComplete: boolean;
-  missingEvidence: string[];
-  countingRule: string;
-};
-export function getViralResourceEvents(options: {
-  platform?: string;
-  videoId?: string;
-  from?: string;
-  to?: string;
-  offset?: number;
-}): Promise<ViralResourceSummary> {
-  const query = new URLSearchParams({ offset: String(options.offset ?? 0) });
-  if (options.platform) query.set("platform", options.platform);
-  if (options.videoId) query.set("video_id", options.videoId);
-  if (options.from) query.set("from", options.from);
-  if (options.to) query.set("to", options.to);
-  return adminRead(
-    `/api/control/viral/resource-events?${query}`,
-    "读取素材计量失败",
-  );
-}
-export function verifyViralResourceCost(
-  record: ViralResourceRecord,
-  costFen: string,
-  billReference: string,
-  reason: string,
-  key: string,
-) {
-  return adminWrite(
-    `/api/control/viral/resource-events/${encodeURIComponent(record.id)}/verify-cost`,
-    {
-      cost_fen: costFen,
-      bill_reference: billReference,
-      expected_evidence_id: record.evidence?.id ?? null,
-    },
-    reason,
-    "账单核对失败",
-    key,
-  );
-}
 async function readViralOperationEstimate(
   payload: ViralOperationEstimateRequest,
 ): Promise<ViralOperationEstimate> {
-  const response = await requestControl(
-    "/api/control/viral/operations/estimate",
-    {
-      method: "POST",
-      // 同 link-resolve：控制面 POST 缺 CSRF 头即 403 ADMIN_CSRF_REQUIRED.
-      headers: { [CSRF_HEADER]: requireCsrfToken() },
-      body: JSON.stringify(payload),
-    },
-  );
-  if (!response.ok) throw await parseActivationError(response, "费用预估失败");
-  return response.json();
+  return adminJson("/api/control/viral/operations/estimate", "费用预估失败", {
+    method: "POST",
+    // 同 link-resolve：控制面 POST 缺 CSRF 头即 403 ADMIN_CSRF_REQUIRED.
+    headers: { [CSRF_HEADER]: requireCsrfToken() },
+    body: JSON.stringify(payload),
+  });
 }
 
 // --- 账号诊断监控（只读）------------------------------------------------------
@@ -5197,28 +3786,21 @@ export interface AdminDiagnosisReport {
   completed_at: string | null;
 }
 
-export interface AdminDiagnosisReportPage {
-  items: AdminDiagnosisReport[];
-  total: number;
-  limit: number;
-  offset: number;
+export interface AdminDiagnosisReportPage
+  extends OffsetPage<AdminDiagnosisReport> {
   statusCounts: Record<string, number>;
 }
 
-export async function listAdminAccountDiagnosisReports(params: {
-  status?: AdminDiagnosisReport["status"];
-  secUserId?: string;
-  limit?: number;
-  offset?: number;
-}): Promise<AdminDiagnosisReportPage> {
-  const query = new URLSearchParams();
-  if (params.status) query.set("status", params.status);
-  if (params.secUserId) query.set("sec_user_id", params.secUserId);
-  if (params.limit !== undefined) query.set("limit", String(params.limit));
-  if (params.offset !== undefined) query.set("offset", String(params.offset));
-  const suffix = query.toString();
-  return adminRead<AdminDiagnosisReportPage>(
-    `/api/control/account-diagnosis/reports${suffix ? `?${suffix}` : ""}`,
+export async function listAdminAccountDiagnosisReports(
+  params: QueryOptions<"/api/control/account-diagnosis/reports">,
+): Promise<AdminDiagnosisReportPage> {
+  return adminRead(
+    getPath("/api/control/account-diagnosis/reports", {
+      status: params.status,
+      sec_user_id: params.secUserId,
+      limit: params.limit,
+      offset: params.offset,
+    }),
     "账号诊断监控数据读取失败",
   );
 }

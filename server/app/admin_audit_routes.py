@@ -35,7 +35,7 @@ table stores a real actor id; machine-only rows surface with an empty actor.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, cast
+from typing import Literal, TypedDict, cast
 
 from fastapi import APIRouter
 from fastapi import Response as HttpResponse
@@ -55,7 +55,7 @@ from app.security_rate_limit import (
     control_export_account_limit,
     rate_limit_window_seconds,
 )
-from app.sql_pagination import PAGE_CLAUSE, page_bounds
+from app.sql_pagination import PAGE_CLAUSE, OffsetPage, page_bounds
 
 router = APIRouter(prefix="/api/control", tags=["admin-audit"])
 
@@ -324,6 +324,98 @@ _UNION_SQL = _UNION_SQL.replace("d.delivered_at::timestamptz", utc_timestamp_sql
 _UNION_SQL = _UNION_SQL.replace("al.created_at::timestamptz", utc_timestamp_sql("al.created_at"))
 
 
+_AUDIT_COLUMNS = """
+    ev.event_type, ev.created_at, ev.actor_username, COALESCE(tu.username, ''),
+    ev.source_document_type, ev.source_document_ref, ev.reason,
+    ev.change_subject, ev.old_unit_price_fen, ev.new_unit_price_fen,
+    ev.change_detail, COALESCE(tu.display_name, '')
+"""
+_AUDIT_FROM = f"""
+    FROM ({_UNION_SQL}) AS ev(
+        event_id, event_type, actor_user_id, actor_username, target_user_id,
+        source_document_type, source_document_ref, reason, request_id, created_at,
+        change_subject, old_unit_price_fen, new_unit_price_fen, change_detail, actor_scope)
+    LEFT JOIN users tu ON tu.id = ev.target_user_id
+"""
+_AUDIT_ORDER = "ORDER BY ev.created_at DESC, ev.event_id"
+
+
+def _audit_scope(
+    *,
+    event_type: str | None,
+    event_group: str | None,
+    actor_user_id: str | None,
+    target_user_id: str | None,
+    actor_username: str | None,
+    target_username: str | None,
+    created_from: str | None,
+    created_to: str | None,
+    scope: Literal["admin", "customer", "all"],
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if scope != "all":
+        clauses.append("ev.actor_scope = %s")
+        params.append(scope)
+    if event_type:
+        clauses.append("ev.event_type = %s")
+        params.append(event_type)
+    if event_group:
+        # 「分组 → 事件」两级筛选的组级入参；逗号分隔多组，映射成事件集合
+        # 交给 ANY 过滤。未登记的组名显式 422，避免静默空列表。
+        groups = [key.strip() for key in event_group.split(",") if key.strip()]
+        unknown = [key for key in groups if key not in EVENT_GROUPS]
+        if unknown:
+            raise _http(422, "AUDIT_EVENT_GROUP_UNKNOWN", "未知的事件分组。")
+        merged: list[str] = []
+        for key in groups:
+            merged.extend(EVENT_GROUPS[key])
+        if merged:
+            clauses.append("ev.event_type = ANY(%s)")
+            params.append(merged)
+    if actor_user_id:
+        clauses.append("ev.actor_user_id = %s")
+        params.append(actor_user_id)
+    if target_user_id:
+        clauses.append("ev.target_user_id = %s")
+        params.append(target_user_id)
+    if actor_username:
+        clauses.append("ev.actor_username ILIKE %s")
+        params.append(f"%{actor_username}%")
+    if target_username:
+        clauses.append("(tu.username ILIKE %s OR tu.display_name ILIKE %s)")
+        params.extend([f"%{target_username}%"] * 2)
+    append_admin_date_filters(
+        clauses, params, column="ev.created_at", created_from=created_from, created_to=created_to
+    )
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return f"{_AUDIT_FROM} {where}", params
+
+
+def _audit_fields(row: tuple[object, ...]) -> dict[str, object]:
+    fields = audit_business_fields(
+        {
+            "event_type": str(row[0]),
+            "source_document_type": str(row[4]),
+            "source_document_ref": str(row[5]),
+            "target_username": str(row[3]),
+            "change_subject": row[7],
+            "old_unit_price_fen": row[8],
+            "new_unit_price_fen": row[9],
+            "change_detail": row[10],
+            "target_company_name": row[11],
+        },
+        EVENT_GROUPS,
+    )
+    negative = fields.pop("negative_adjustment")
+    return {
+        "change_detail": fields.pop("change_detail"),
+        "sensitive": _is_sensitive(str(row[0]), str(row[4])) or negative,
+        "target_company_name": str(row[11]),
+        **fields,
+    }
+
+
 @router.get("/audit-log.csv")
 def export_audit_log_csv(
     actor: AdminExporter,
@@ -351,41 +443,17 @@ def export_audit_log_csv(
     if limit < 1 or limit > 5000:
         raise _http(422, "AUDIT_EXPORT_LIMIT_INVALID", "导出条数需在 1–5000 之间。")
     bounded_limit, _ = page_bounds(limit, 0, max_limit=5000)
-    clauses: list[str] = []
-    params: list[object] = []
-    if scope != "all":
-        clauses.append("ev.actor_scope = %s")
-        params.append(scope)
-    if event_type:
-        clauses.append("ev.event_type = %s")
-        params.append(event_type)
-    if event_group:
-        groups = [key.strip() for key in event_group.split(",") if key.strip()]
-        unknown = [key for key in groups if key not in EVENT_GROUPS]
-        if unknown:
-            raise _http(422, "AUDIT_EVENT_GROUP_UNKNOWN", "未知的事件分组。")
-        merged: list[str] = []
-        for key in groups:
-            merged.extend(EVENT_GROUPS[key])
-        if merged:
-            clauses.append("ev.event_type = ANY(%s)")
-            params.append(merged)
-    if actor_user_id:
-        clauses.append("ev.actor_user_id = %s")
-        params.append(actor_user_id)
-    if target_user_id:
-        clauses.append("ev.target_user_id = %s")
-        params.append(target_user_id)
-    if actor_username:
-        clauses.append("ev.actor_username ILIKE %s")
-        params.append(f"%{actor_username}%")
-    if target_username:
-        clauses.append("(tu.username ILIKE %s OR tu.display_name ILIKE %s)")
-        params.extend([f"%{target_username}%"] * 2)
-    append_admin_date_filters(
-        clauses, params, column="ev.created_at", created_from=created_from, created_to=created_to
+    query, params = _audit_scope(
+        event_type=event_type,
+        event_group=event_group,
+        actor_user_id=actor_user_id,
+        target_user_id=target_user_id,
+        actor_username=actor_username,
+        target_username=target_username,
+        created_from=created_from,
+        created_to=created_to,
+        scope=scope,
     )
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
@@ -430,22 +498,9 @@ def export_audit_log_csv(
             )
             rows = conn.execute(
                 f"""
-                SELECT ev.event_type, ev.created_at, ev.actor_username,
-                       COALESCE(tu.username, '') AS target_username,
-                       ev.source_document_type, ev.source_document_ref,
-                       ev.reason,ev.change_subject,ev.old_unit_price_fen,
-                       ev.new_unit_price_fen,ev.change_detail,COALESCE(tu.display_name,'')
-                FROM ({_UNION_SQL}) AS ev(event_id, event_type, actor_user_id,
-                                          actor_username, target_user_id,
-                                          source_document_type,
-                                          source_document_ref, reason,
-                                          request_id, created_at,
-                                          change_subject, old_unit_price_fen,
-                                          new_unit_price_fen, change_detail,
-                                          actor_scope)
-                LEFT JOIN users tu ON tu.id = ev.target_user_id
-                {where}
-                ORDER BY ev.created_at DESC, ev.event_id
+                SELECT {_AUDIT_COLUMNS}
+                {query}
+                {_AUDIT_ORDER}
                 LIMIT %s
                 """,  # noqa: S608
                 tuple(params) + (bounded_limit,),
@@ -472,27 +527,14 @@ def export_audit_log_csv(
         ]
     )
     for row in rows:
-        fields = audit_business_fields(
-            {
-                "event_type": str(row[0]),
-                "source_document_type": str(row[4]),
-                "source_document_ref": str(row[5]),
-                "target_username": str(row[3]),
-                "change_subject": row[7],
-                "old_unit_price_fen": row[8],
-                "new_unit_price_fen": row[9],
-                "change_detail": row[10],
-                "target_company_name": row[11],
-            },
-            EVENT_GROUPS,
-        )
+        fields = _audit_fields(row)
         business_row = (
             *row[:7],
             fields["event_label"],
             fields["event_group_label"],
             fields["target_label"],
             fields["change_summary"],
-            _is_sensitive(str(row[0]), str(row[4])) or fields["negative_adjustment"],
+            fields["sensitive"],
         )
         writer.writerow([spreadsheet_safe_cell(str(value)) for value in business_row])
     payload = buffer.getvalue().encode("utf-8")
@@ -503,7 +545,32 @@ def export_audit_log_csv(
     )
 
 
-@router.get("/audit-log")
+class AuditLogItem(TypedDict):
+    event_id: str
+    event_type: str
+    actor_user_id: str
+    actor_username: str
+    target_user_id: str
+    target_username: str
+    source_document_type: str
+    source_document_ref: str
+    reason: str
+    request_id: str
+    created_at: str
+    change_subject: str | None
+    old_unit_price_fen: int | None
+    new_unit_price_fen: int | None
+    change_detail: dict[str, object] | None
+    sensitive: bool
+    target_company_name: str
+    event_label: str
+    event_group: str
+    event_group_label: str
+    target_label: str
+    change_summary: str
+
+
+@router.get("/audit-log", response_model=OffsetPage[AuditLogItem])
 def list_audit_log(
     actor: AdminReader,
     event_type: str | None = None,
@@ -528,66 +595,26 @@ def list_audit_log(
     """
     bounded_limit, bounded_offset = page_bounds(limit, offset, max_limit=MAX_LIST_LIMIT)
 
-    clauses: list[str] = []
-    params: list[object] = []
-    if scope != "all":
-        clauses.append("ev.actor_scope = %s")
-        params.append(scope)
-    if event_type:
-        clauses.append("ev.event_type = %s")
-        params.append(event_type)
-    if event_group:
-        # 「分组 → 事件」两级筛选的组级入参；逗号分隔多组，映射成事件集合
-        # 交给 ANY 过滤。未登记的组名显式 422，避免静默空列表。
-        groups = [key.strip() for key in event_group.split(",") if key.strip()]
-        unknown = [key for key in groups if key not in EVENT_GROUPS]
-        if unknown:
-            raise _http(422, "AUDIT_EVENT_GROUP_UNKNOWN", "未知的事件分组。")
-        merged: list[str] = []
-        for key in groups:
-            merged.extend(EVENT_GROUPS[key])
-        if merged:
-            clauses.append("ev.event_type = ANY(%s)")
-            params.append(merged)
-    if actor_user_id:
-        clauses.append("ev.actor_user_id = %s")
-        params.append(actor_user_id)
-    if target_user_id:
-        clauses.append("ev.target_user_id = %s")
-        params.append(target_user_id)
-    if actor_username:
-        clauses.append("ev.actor_username ILIKE %s")
-        params.append(f"%{actor_username}%")
-    if target_username:
-        clauses.append("(tu.username ILIKE %s OR tu.display_name ILIKE %s)")
-        params.extend([f"%{target_username}%"] * 2)
-    append_admin_date_filters(
-        clauses, params, column="ev.created_at", created_from=created_from, created_to=created_to
+    query, params = _audit_scope(
+        event_type=event_type,
+        event_group=event_group,
+        actor_user_id=actor_user_id,
+        target_user_id=target_user_id,
+        actor_username=actor_username,
+        target_username=target_username,
+        created_from=created_from,
+        created_to=created_to,
+        scope=scope,
     )
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
             rows = conn.execute(
                 f"""
-                SELECT ev.event_id, ev.event_type, ev.actor_user_id,
-                       ev.actor_username, ev.target_user_id,
-                       COALESCE(tu.username, '') AS target_username,
-                       ev.source_document_type, ev.source_document_ref,
-                       ev.reason, ev.request_id, ev.created_at,
-                       ev.change_subject, ev.old_unit_price_fen,
-                       ev.new_unit_price_fen, ev.change_detail,COALESCE(tu.display_name,'')
-                FROM ({_UNION_SQL}) AS ev(event_id, event_type, actor_user_id,
-                                          actor_username, target_user_id,
-                                          source_document_type,
-                                          source_document_ref, reason,
-                                          request_id, created_at,
-                                          change_subject, old_unit_price_fen,
-                                          new_unit_price_fen, change_detail,
-                                          actor_scope)
-                LEFT JOIN users tu ON tu.id = ev.target_user_id
-                {where}
-                ORDER BY ev.created_at DESC, ev.event_id
+                SELECT {_AUDIT_COLUMNS}, ev.event_id, ev.actor_user_id,
+                       ev.target_user_id, ev.request_id
+                {query}
+                {_AUDIT_ORDER}
                 {PAGE_CLAUSE}
                 """,
                 (*params, bounded_limit, bounded_offset),
@@ -604,16 +631,7 @@ def list_audit_log(
             # （customer_session_events 全表扫只留 1/2000 行）的 partial index，需要
             # 新迁移（迁移链同步成本见该文档 §3.1），触发线见 §4。
             total_row = conn.execute(
-                f"""
-                SELECT COUNT(*) FROM ({_UNION_SQL}) AS ev(
-                    event_id, event_type, actor_user_id, actor_username,
-                    target_user_id, source_document_type, source_document_ref,
-                    reason, request_id, created_at, change_subject,
-                    old_unit_price_fen, new_unit_price_fen, change_detail,
-                    actor_scope)
-                LEFT JOIN users tu ON tu.id = ev.target_user_id
-                {where}
-                """,
+                f"SELECT COUNT(*) {query}",
                 tuple(params),
             ).fetchone()
     except (RuntimeError, MissingDatabaseConfigError) as exc:
@@ -625,32 +643,24 @@ def list_audit_log(
 
     items = [
         {
-            "event_id": str(row[0]),
-            "event_type": str(row[1]),
-            "actor_user_id": str(row[2]),
-            "actor_username": str(row[3]),
-            "target_user_id": str(row[4]),
-            "target_username": str(row[5]),
-            "source_document_type": str(row[6]),
-            "source_document_ref": str(row[7]),
-            "reason": str(row[8]),
-            "request_id": str(row[9]),
-            "created_at": _format_created_at(row[10]),
-            "change_subject": str(row[11]) if row[11] else None,
-            "old_unit_price_fen": int(row[12]) if row[12] is not None else None,
-            "new_unit_price_fen": int(row[13]) if row[13] is not None else None,
-            "change_detail": row[14] if row[14] is not None else None,
-            "sensitive": _is_sensitive(str(row[1]), str(row[6])),
-            "target_company_name": str(row[15]),
+            "event_id": str(row[12]),
+            "event_type": str(row[0]),
+            "actor_user_id": str(row[13]),
+            "actor_username": str(row[2]),
+            "target_user_id": str(row[14]),
+            "target_username": str(row[3]),
+            "source_document_type": str(row[4]),
+            "source_document_ref": str(row[5]),
+            "reason": str(row[6]),
+            "request_id": str(row[15]),
+            "created_at": _format_created_at(row[1]),
+            "change_subject": str(row[7]) if row[7] else None,
+            "old_unit_price_fen": int(row[8]) if row[8] is not None else None,
+            "new_unit_price_fen": int(row[9]) if row[9] is not None else None,
+            **_audit_fields(row),
         }
         for row in rows
     ]
-
-    for item in items:
-        business = audit_business_fields(item, EVENT_GROUPS)
-        item.update(business)
-        item["sensitive"] = bool(item["sensitive"] or business["negative_adjustment"])
-        item.pop("negative_adjustment", None)
 
     total = int(total_row[0]) if total_row is not None else 0
 

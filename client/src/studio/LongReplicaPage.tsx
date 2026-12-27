@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -56,6 +57,7 @@ const COPY_FEEDBACK_MS = 2000;
 type Stage =
   | "idle"
   | "uploading"
+  | "checking"
   | "analyzing"
   | "ready"
   | "failed"
@@ -150,11 +152,9 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
   const [cache] = useState(() => getLongReplicaSession(accountId));
   const [stage, setStage] = useState<Stage>(cache.result ? "ready" : "idle");
   const [error, setError] = useState("");
-  const [result, setResult] = useState<ReplicaPromptVersion | null>(
-    cache.result,
-  );
-  const [currentRun, setCurrentRun] = useState(cache.run);
-  const resultTaskIdRef = useRef(cache.result ? cache.run?.taskId : null);
+  // 账号会话持有任务和结果，页面只记录交互阶段。复查期间保留上次任务供重进，
+  // 但在服务端确认当前任务前不能拿旧 ID 发起取消。
+  const analyzing = stage === "checking" || stage === "analyzing";
   const [uploadPercent, setUploadPercent] = useState(-1);
   const [elapsed, setElapsed] = useState(0);
   const [cancelling, setCancelling] = useState(false);
@@ -203,14 +203,14 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
   );
 
   useEffect(() => {
-    if (stage !== "analyzing") return;
+    if (!analyzing) return;
     setElapsed(0);
     const startedAt = Date.now();
     const timer = window.setInterval(() => {
       setElapsed(Math.floor((Date.now() - startedAt) / 1000));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [stage]);
+  }, [analyzing]);
 
   const showFailure = useCallback(
     (cause: unknown, session: number) => {
@@ -263,18 +263,15 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
       // 轮询可能先于取消回执拿到结果；仅复用精确匹配的版本，避免旧缓存串到本次任务。
       if (
         task.result_version_id &&
-        resultTaskIdRef.current === task.id &&
+        cache.run?.taskId === task.id &&
         cache.result &&
         matchesTask(cache.result)
       ) {
-        setResult(cache.result);
         setCancelError("");
         setStage("ready");
         return;
       }
       cache.result = null;
-      resultTaskIdRef.current = null;
-      setResult(null);
       if (!task.result_version_id) {
         throw new Error("本次拆解缺少结果版本，请重新拆解。");
       }
@@ -287,8 +284,6 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
         throw new Error("结果版本与本次拆解不匹配，请重新拆解。");
       }
       cache.result = version;
-      resultTaskIdRef.current = task.id;
-      setResult(version);
       setCancelError("");
       setStage("ready");
     },
@@ -317,13 +312,14 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
       cache.starting = pending;
       try {
         const task = await pending;
+        const startedRun = { ...run, taskId: task.id };
         if (
           isCurrentLongReplicaSession(accountId, cache) &&
           cache.starting === pending
         ) {
-          cache.run = { ...run, taskId: task.id };
+          cache.run = startedRun;
         }
-        return task;
+        return startedRun;
       } finally {
         if (cache.starting === pending) cache.starting = null;
       }
@@ -333,6 +329,7 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
 
   const awaitTaskRun = useCallback(
     (run: LongReplicaRun, session: number) => {
+      setStage("analyzing");
       pollAbortRef.current?.abort();
       const controller = new AbortController();
       pollAbortRef.current = controller;
@@ -356,17 +353,14 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
   const resumeRun = useCallback(
     (run: LongReplicaRun) => {
       const session = ++sessionRef.current;
-      setCurrentRun({ ...run, taskId: "" });
-      setStage("analyzing");
+      setStage("checking");
       setError("");
       void (async () => {
         try {
           if (cache.pendingAutoStart || cache.starting) {
             cache.pendingAutoStart = false;
-            const task = await startTask(run);
+            const startedRun = await startTask(run);
             if (!isActive(session)) return;
-            const startedRun = { ...run, taskId: task.id };
-            setCurrentRun(startedRun);
             awaitTaskRun(startedRun, session);
             return;
           }
@@ -378,21 +372,16 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
           if (!task || task.asset_id !== run.assetId) {
             cache.run = null;
             cache.result = null;
-            setCurrentRun(null);
-            setResult(null);
             setStage("idle");
             return;
           }
           const restoredRun = { ...run, taskId: task.id };
           // 服务端可能已由另一个页面启动新任务；更新任务定位时不能保留旧任务的结果。
-          if (task.id !== run.taskId) {
-            cache.result = null;
-            resultTaskIdRef.current = null;
-            setResult(null);
-          }
+          if (task.id !== run.taskId) cache.result = null;
           cache.run = restoredRun;
-          setCurrentRun(restoredRun);
           if (task.status === "SUCCEEDED" || task.status === "FAILED") {
+            // 任务 ID 已确认，结果版本尚在读取时仍允许取消。
+            setStage("analyzing");
             await showTerminalTask(task, restoredRun, session);
             return;
           }
@@ -445,11 +434,8 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
     pollAbortRef.current?.abort();
     cache.run = null;
     cache.result = null;
-    resultTaskIdRef.current = null;
     cache.pendingAutoStart = false;
     cache.starting = null;
-    setCurrentRun(null);
-    setResult(null);
     setUploadPercent(-1);
     setPendingFile(file);
     setPendingDuration(duration);
@@ -469,11 +455,8 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
     abortRef.current = abortController;
     cache.run = null;
     cache.result = null;
-    resultTaskIdRef.current = null;
     cache.pendingAutoStart = false;
     cache.starting = null;
-    setCurrentRun(null);
-    setResult(null);
     setPendingFile(null);
     setUploadPercent(0);
     setStage("uploading");
@@ -500,14 +483,11 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
       );
       if (!isActive(session)) return;
       setUploadPercent(-1);
-      setStage("analyzing");
+      setStage("checking");
       const run = { ...uploaded, taskId: "" };
       cache.run = run;
-      setCurrentRun(run);
-      const task = await startTask(run);
+      const startedRun = await startTask(run);
       if (!isActive(session)) return;
-      const startedRun = { ...run, taskId: task.id };
-      setCurrentRun(startedRun);
       notify("上传完成，已开始长视频拆解，预计 5–15 分钟。");
       awaitTaskRun(startedRun, session);
     } catch (cause: unknown) {
@@ -518,9 +498,15 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
   };
 
   const handleCancel = async () => {
-    const run = currentRun;
+    const run = cache.run;
     const session = sessionRef.current;
-    if (!run?.taskId || cancelPendingRef.current || !isActive(session)) return;
+    if (
+      stage !== "analyzing" ||
+      !run?.taskId ||
+      cancelPendingRef.current ||
+      !isActive(session)
+    )
+      return;
     cancelPendingRef.current = true;
     setCancelling(true);
     setCancelError("");
@@ -556,25 +542,19 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
   };
 
   const handleRetry = () => {
-    const previous = currentRun;
+    const previous = cache.run;
     if (!previous || cancelPendingRef.current) return;
     const session = ++sessionRef.current;
     if (!isActive(session)) return;
     cache.result = null;
-    resultTaskIdRef.current = null;
-    const pendingRun = { ...previous, taskId: "" };
-    cache.run = pendingRun;
-    setCurrentRun(pendingRun);
-    setResult(null);
-    setStage("analyzing");
+    cache.run = { ...previous, taskId: "" };
+    setStage("checking");
     setError("");
     setCancelError("");
     void (async () => {
       try {
-        const task = await startTask(previous, true);
+        const run = await startTask(previous, true);
         if (!isActive(session)) return;
-        const run = { ...previous, taskId: task.id };
-        setCurrentRun(run);
         awaitTaskRun(run, session);
       } catch (cause: unknown) {
         showFailure(cause, session);
@@ -615,11 +595,8 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
       cache.pendingAutoStart = false;
       cache.starting = null;
       cache.result = version;
-      setCurrentRun(null);
       setPendingFile(null);
       setPendingDuration(undefined);
-      setResult(version);
-      resultTaskIdRef.current = null;
       setHistoryOpen(false);
       setError("");
       setCancelError("");
@@ -632,38 +609,43 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
     }
   };
 
-  const payload: ReplicaPromptResult | null = result
-    ? {
-        schema_version: String(result.payload.schema_version ?? ""),
-        summary: {
-          theme: String(result.payload.summary?.theme ?? ""),
-          visual_style: String(result.payload.summary?.visual_style ?? ""),
-          pace: String(result.payload.summary?.pace ?? ""),
-          camera_language: String(
-            result.payload.summary?.camera_language ?? "",
-          ),
-          color_tone: String(result.payload.summary?.color_tone ?? ""),
-        },
-        spoken_script: readReplicaPromptSpokenScript(
-          result.payload.spoken_script,
-        ),
-        shots: readReplicaPromptShots(result.payload.shots),
-        source_review: readSourceReview(result.payload.source_review),
-        replica_prompt: String(result.payload.replica_prompt ?? ""),
-        warnings: [
-          ...readShotConsistencyIssues(result.payload.warnings),
-          ...readShotConsistencyIssues(result.payload.consistency_issues),
-        ].filter(
-          (issue, index, issues) =>
-            issues.findIndex(
-              (item) =>
-                item.code === issue.code &&
-                item.shot_id === issue.shot_id &&
-                item.message === issue.message,
-            ) === index,
-        ),
-      }
-    : null;
+  const result = cache.result;
+  const payload = useMemo<ReplicaPromptResult | null>(
+    () =>
+      result
+        ? {
+            schema_version: String(result.payload.schema_version ?? ""),
+            summary: {
+              theme: String(result.payload.summary?.theme ?? ""),
+              visual_style: String(result.payload.summary?.visual_style ?? ""),
+              pace: String(result.payload.summary?.pace ?? ""),
+              camera_language: String(
+                result.payload.summary?.camera_language ?? "",
+              ),
+              color_tone: String(result.payload.summary?.color_tone ?? ""),
+            },
+            spoken_script: readReplicaPromptSpokenScript(
+              result.payload.spoken_script,
+            ),
+            shots: readReplicaPromptShots(result.payload.shots),
+            source_review: readSourceReview(result.payload.source_review),
+            replica_prompt: String(result.payload.replica_prompt ?? ""),
+            warnings: [
+              ...readShotConsistencyIssues(result.payload.warnings),
+              ...readShotConsistencyIssues(result.payload.consistency_issues),
+            ].filter(
+              (issue, index, issues) =>
+                issues.findIndex(
+                  (item) =>
+                    item.code === issue.code &&
+                    item.shot_id === issue.shot_id &&
+                    item.message === issue.message,
+                ) === index,
+            ),
+          }
+        : null,
+    [result],
+  );
 
   const copyShotTable = async () => {
     if (!payload?.shots?.length) return;
@@ -721,7 +703,7 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
           </Panel>
         ) : null}
 
-        {stage === "analyzing" ? (
+        {analyzing ? (
           <Panel className="long-replica-progress">
             <p role="status">
               <Icon name="clock" size={16} /> 正在看片拆解… 已进行{" "}
@@ -732,7 +714,7 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
               分钟；可以先去处理其他事情，稍后回到本页查看。
             </p>
             {cancelError ? <p role="alert">{cancelError}</p> : null}
-            {currentRun?.taskId ? (
+            {stage === "analyzing" && cache.run?.taskId ? (
               <Button
                 variant="outline"
                 disabled={cancelling}
@@ -749,7 +731,7 @@ function LongReplicaAccountPage({ accountId }: { accountId: string }) {
             <p role="alert" className="settings-error">
               {error}
             </p>
-            {currentRun ? (
+            {cache.run ? (
               <Button
                 variant="primary"
                 disabled={cancelling}

@@ -7,9 +7,10 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { StrictMode } from "react";
+import { Profiler, StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationPriceQuote, ViralVideoItem } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import { createReviewData, createReviewState, reviewUser } from "./fixtures";
 import {
   constrainReferenceVideoPrompt,
@@ -17,6 +18,7 @@ import {
   REFERENCE_VIDEO_VISUAL_ONLY_RULE,
 } from "./referencePrompt";
 import { StudioWorkspace } from "./StudioWorkspace";
+import * as studioState from "./state";
 import { createState } from "./state";
 import type { StudioContextValue, StudioData, StudioState } from "./types";
 
@@ -91,6 +93,7 @@ const live = vi.hoisted(() => ({
     replacement: "人物置换",
   },
   loadStudioData: vi.fn(),
+  loadMoreReplicaTasks: vi.fn(),
   readAudioDuration: vi.fn(async (): Promise<number> => 42),
   studioAssetFromMaterial: vi.fn((item: Record<string, unknown>) => ({
     id: item.asset_id,
@@ -106,7 +109,7 @@ const live = vi.hoisted(() => ({
   })),
   loadViralVideos: vi.fn(async () => ({
     videos: [] as ReturnType<typeof createReviewData>["videos"],
-    errors: [],
+    errors: [] as string[],
   })),
   loadPersonAssets: vi.fn(),
   loadProjectDraft: vi.fn(),
@@ -140,6 +143,9 @@ const live = vi.hoisted(() => ({
     async (
       _projectId: string,
       _assetId: string,
+      _restart: boolean,
+      _onAccepted: unknown,
+      _onProgress: (detail: string) => void,
     ): Promise<{ text: string }> => ({
       text: "",
     }),
@@ -267,6 +273,12 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  listProjects: async () => [],
+  listGenerationBatches: async () => ({ items: [], total: 0 }),
+  listReplicaPipelines: async () => ({ items: [], total: 0 }),
+  listSimpleCharacterLibraryPage: async () => ({ items: [], total: 0 }),
+  listOralTasksPage: async () => ({ items: [], total: 0 }),
+  getStudioStats: async () => null,
   ...api,
 }));
 
@@ -813,6 +825,95 @@ describe("V1.4 workspace integration", () => {
     window.history.replaceState(null, "", "/#studio/workbench");
   });
 
+  it.each([
+    ["A→B", "成功"],
+    ["A→B", "失败"],
+    ["A→B→A", "成功"],
+    ["A→B→A", "失败"],
+    ["同账号", "成功"],
+    ["同账号", "失败"],
+    ["同账号离开任务页", "成功"],
+  ])("任务翻页延迟回执 %s %s", async (transition, outcome) => {
+    const accountA = { ...reviewUser, id: "account-a" };
+    const accountB = { ...reviewUser, id: "account-b" };
+    const page = {
+      items: [
+        { ...createReviewData().tasks[0], id: "late", title: "迟到的任务" },
+      ],
+      nextCursor: null,
+      total: 21,
+    };
+    let finish!: () => void;
+    live.loadMoreReplicaTasks.mockReturnValueOnce(
+      new Promise<typeof page>((resolve, reject) => {
+        finish = () =>
+          outcome === "成功"
+            ? resolve(page)
+            : reject(new Error("迟到的翻页错误"));
+      }),
+    );
+    live.loadStudioData.mockImplementation(async (user: typeof accountA) => ({
+      ...createReviewData(),
+      tasks: [],
+      pagination: { replicaTasks: { nextCursor: user.id, total: 21 } },
+    }));
+    const workspace = (currentUser: typeof accountA) => (
+      <StudioWorkspace
+        currentUser={currentUser}
+        initialState={createState("tasks")}
+      />
+    );
+    const view = render(workspace(accountA));
+    const button = "加载更多复刻任务";
+    fireEvent.click(await findEnabledButton(button));
+    expect(live.loadMoreReplicaTasks).toHaveBeenCalledWith(accountA.id);
+    const current = transition.startsWith("同账号");
+    if (transition === "同账号离开任务页") {
+      const nav = within(screen.getByRole("navigation", { name: "主要导航" }));
+      fireEvent.click(nav.getByRole("button", { name: "工作台" }));
+      expect(screen.queryByRole("button", { name: button })).toBeNull();
+      fireEvent.click(nav.getByRole("button", { name: /任务列表/ }));
+      await findEnabledButton(button);
+    }
+    if (!current) {
+      view.rerender(workspace(accountB));
+      await act(async () => {});
+    }
+    if (transition === "A→B→A") {
+      view.rerender(workspace(accountA));
+      await act(async () => {});
+    }
+    let finishCurrent!: () => void;
+    if (!current) {
+      live.loadMoreReplicaTasks.mockReturnValueOnce(
+        new Promise<typeof page>((resolve) => {
+          finishCurrent = () =>
+            resolve({
+              ...page,
+              items: [{ ...page.items[0], title: "当前任务" }],
+            });
+        }),
+      );
+      fireEvent.click(await findEnabledButton(button));
+    }
+    await act(async () => finish());
+    const accepted = current && outcome === "成功";
+    expect(!!screen.queryByText("迟到的任务")).toBe(accepted);
+    expect(!!screen.queryByText("迟到的翻页错误")).toBe(current && !accepted);
+    expect(
+      currentExtractionContext().data.pagination?.replicaTasks?.nextCursor,
+    ).toBe(accepted ? null : transition === "A→B" ? accountB.id : accountA.id);
+    if (!current) {
+      expect(
+        screen.getByRole("button", { name: "加载复刻任务中…" }),
+      ).toBeDisabled();
+      await act(async () => finishCurrent());
+      expect(screen.getByText("当前任务")).toBeInTheDocument();
+    } else if (!accepted) {
+      expect(screen.getByRole("button", { name: button })).toBeEnabled();
+    }
+  });
+
   it("重新进入形象照片页读取新场景，不能永久复用首次空列表", async () => {
     const data = createReviewData();
     live.loadStudioData.mockResolvedValue({
@@ -953,6 +1054,51 @@ describe("V1.4 workspace integration", () => {
     },
   );
 
+  it("阶段三精选：工作台启动和首页使用真实聚合路径，重新聚焦必须重新读取", async () => {
+    const loaders = await vi.importActual<typeof import("./live")>("./live");
+    await measureStudio(
+      "homepage-start",
+      async () => {
+        live.loadStudioData.mockImplementationOnce(loaders.loadStudioData);
+        live.loadViralVideos.mockImplementationOnce(loaders.loadViralVideos);
+        const view = render(
+          <StudioWorkspace
+            currentUser={reviewUser}
+            initialState={createState("workbench")}
+          />,
+        );
+        await act(async () => {});
+        expect(currentExtractionContext().data.loading).toBe(false);
+        expect(currentExtractionContext().data.errors).toEqual([]);
+        expect(screen.getByText("暂无推荐视频")).toBeInTheDocument();
+        view.unmount();
+      },
+      () => ({
+        platformRequests: api.listViralVideos.mock.calls.length,
+        coreLoads: live.loadStudioData.mock.calls.length,
+      }),
+    );
+    live.loadStudioData.mockImplementationOnce(loaders.loadStudioData);
+    live.loadViralVideos.mockImplementationOnce(loaders.loadViralVideos);
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("workbench")}
+      />,
+    );
+    await act(async () => {});
+    const before = api.listViralVideos.mock.calls.length;
+    expect(before).toBe(3 * live.loadStudioData.mock.calls.length);
+    for (const platform of ["douyin", "wechat_channels", "xiaohongshu"]) {
+      expect(api.listViralVideos).toHaveBeenCalledWith(platform, "hot", {
+        featuredOnly: true,
+      });
+    }
+    live.loadViralVideos.mockImplementationOnce(loaders.loadViralVideos);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(api.listViralVideos).toHaveBeenCalledTimes(before + 3);
+  });
+
   it("侧栏爆款入口恢复列表，正式工作区启用独立首页精选加载", async () => {
     render(
       <StudioWorkspace
@@ -963,6 +1109,7 @@ describe("V1.4 workspace integration", () => {
     await waitFor(() =>
       expect(live.loadStudioData).toHaveBeenCalledWith(reviewUser, {
         includeViral: true,
+        readHomepage: expect.any(Function),
       }),
     );
     const nav = within(screen.getByRole("navigation", { name: "主要导航" }));
@@ -1795,6 +1942,75 @@ describe("V1.4 workspace integration", () => {
         screen.queryByRole("button", { name: "重试读取草稿" }),
       ).not.toBeInTheDocument();
       expect(live.persistCloudDraft).not.toHaveBeenCalled();
+    });
+
+    it.each(["刷新", "清空"])(
+      "我的文案%s后，壳层旧预拉不能覆盖页签列表",
+      async (action) => {
+        live.loadStudioData.mockResolvedValue(emptyStudioData);
+        live.loadCloudDraft.mockResolvedValue(undefined);
+        const script = {
+          id: "saved-1",
+          title: "当前稿",
+          original: "",
+          text: "当前正文",
+          version: 2,
+          confirmed: false,
+        };
+        let finish!: (scripts: unknown[]) => void;
+        const latest = action === "刷新" ? [script] : [];
+        live.loadSavedScriptList
+          .mockReturnValueOnce(
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+          )
+          .mockResolvedValueOnce(latest);
+        render(<StudioWorkspace currentUser={reviewUser} />);
+        await openCopyPage();
+        fireEvent.click(screen.getByRole("tab", { name: "我的文案" }));
+        await waitFor(() =>
+          expect(live.loadSavedScriptList).toHaveBeenCalledTimes(2),
+        );
+        await waitFor(() =>
+          expect(currentExtractionContext().state.savedScripts).toBe(latest),
+        );
+        await act(async () => finish([{ ...script, title: "旧稿" }]));
+        expect(currentExtractionContext().state.savedScripts).toBe(latest);
+      },
+    );
+
+    it("文案页同页换号后，旧账号迟到的已保存文案不能写入新账号", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let finish!: (scripts: unknown[]) => void;
+      live.loadSavedScriptList.mockResolvedValueOnce([]).mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const view = render(<StudioWorkspace currentUser={reviewUser} />);
+      await openCopyPage();
+      fireEvent.click(screen.getByRole("tab", { name: "我的文案" }));
+      await waitFor(() =>
+        expect(live.loadSavedScriptList).toHaveBeenCalledTimes(2),
+      );
+      view.rerender(
+        <StudioWorkspace currentUser={{ ...reviewUser, id: "new-account" }} />,
+      );
+      await act(async () =>
+        finish([
+          {
+            id: "saved-private",
+            title: "账号A的私有稿",
+            original: "",
+            text: "账号A的私有正文",
+            version: 2,
+            confirmed: false,
+          },
+        ]),
+      );
+      expect(screen.queryByText("账号A的私有稿")).toBeNull();
     });
 
     it("点「恢复上次内容」后才回填云端草稿，我的文案列表照常加载", async () => {
@@ -3081,6 +3297,215 @@ describe("V1.4 workspace integration", () => {
       expect(savedDraft.script.confirmed).toBe(true);
     });
 
+    it.each(["navigate", "patchState"] as const)(
+      "工作台草稿交接 %s 后立即编辑，只更新新稿",
+      async (method) => {
+        live.loadStudioData.mockResolvedValue(emptyStudioData);
+        live.loadCloudDraft.mockResolvedValue(undefined);
+        const initial = createState("copy");
+        initial.draft.projectId = "project-a";
+        initial.draft.script.text = "甲的正文";
+        let renders = 0;
+        render(
+          <Profiler
+            id="handoff"
+            onRender={() => {
+              renders++;
+            }}
+          >
+            <StudioWorkspace currentUser={reviewUser} initialState={initial} />
+          </Profiler>,
+        );
+        await act(async () => {});
+        const patches = vi.spyOn(studioState, "patchStudioDraft");
+        await measureStudio(
+          method,
+          async (index) => {
+            const context = currentExtractionContext();
+            const draft = restoredDraft();
+            draft.projectId = "project-b";
+            draft.sourceId = "asset-b";
+            draft.sourceAssetId = "asset-b";
+            const prompt = `编辑${index}`;
+            let visible: typeof draft | undefined;
+            await act(async () => {
+              if (method === "navigate") context.navigate("copy", { draft });
+              else context.patchState({ draft });
+              visible = context.readDraft?.();
+              context.patchDraft({ prompt });
+            });
+            expect(visible).toBe(draft);
+            expect(currentExtractionContext().state.draft).toMatchObject({
+              id: draft.id,
+              projectId: draft.projectId,
+              sourceAssetId: draft.sourceAssetId,
+              script: draft.script,
+              prompt,
+            });
+          },
+          () => ({
+            renders,
+            patches: patches.mock.calls.length,
+            writes: live.persistCloudDraft.mock.calls.length,
+            submissions: live.extractScriptFromUpload.mock.calls.length,
+            lookups: live.loadLatestScriptFromUpload.mock.calls.length,
+          }),
+        );
+        expect(live.persistCloudDraft).not.toHaveBeenCalled();
+        expect(live.extractScriptFromUpload).not.toHaveBeenCalled();
+      },
+    );
+
+    it("工作台基准：进入项目再编辑新稿，保留正文和来源", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let renders = 0;
+      render(
+        <Profiler
+          id="project"
+          onRender={() => {
+            renders++;
+          }}
+        >
+          <StudioWorkspace
+            currentUser={reviewUser}
+            initialState={createState("copy")}
+          />
+        </Profiler>,
+      );
+      await act(async () => {});
+      const patches = vi.spyOn(studioState, "patchStudioDraft");
+      try {
+        await measureStudio(
+          "project",
+          async (index) => {
+            const draft = restoredDraft();
+            draft.projectId = `project-${index}`;
+            draft.sourceId = `asset-${index}`;
+            draft.sourceAssetId = draft.sourceId;
+            const prompt = `编辑${index}`;
+            await act(async () =>
+              currentExtractionContext().navigate("copy", { draft }),
+            );
+            await act(async () => {
+              currentExtractionContext().patchDraft({ prompt });
+            });
+            expect(currentExtractionContext().state.draft).toMatchObject({
+              projectId: draft.projectId,
+              sourceAssetId: draft.sourceAssetId,
+              script: draft.script,
+              prompt,
+            });
+          },
+          () => ({
+            renders,
+            patches: patches.mock.calls.length,
+            writes: live.persistCloudDraft.mock.calls.length,
+            submissions: live.extractScriptFromUpload.mock.calls.length,
+            lookups: live.loadLatestScriptFromUpload.mock.calls.length,
+          }),
+        );
+      } finally {
+        patches.mockRestore();
+      }
+    });
+
+    it("工作台草稿交接换号后旧入口不能覆盖当前稿", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      const initial = createState("copy");
+      initial.draft.script.text = "甲的正文";
+      const view = render(
+        <StudioWorkspace currentUser={reviewUser} initialState={initial} />,
+      );
+      await act(async () => {});
+      const previous = currentExtractionContext();
+      view.rerender(
+        <StudioWorkspace currentUser={{ ...reviewUser, id: "account-b" }} />,
+      );
+      expect(currentExtractionContext().state.draft.script.text).toBe("");
+      view.rerender(<StudioWorkspace currentUser={reviewUser} />);
+      await act(async () => {
+        currentExtractionContext().patchDraft({ prompt: "新稿" });
+        previous.patchDraft({ prompt: "旧稿" }, { persistNow: true });
+        previous.navigate("copy", { draft: initial.draft });
+        previous.patchState({ draft: initial.draft });
+      });
+      expect(currentExtractionContext().state.draft.prompt).toBe("新稿");
+      expect(live.persistCloudDraft).not.toHaveBeenCalled();
+    });
+
+    it("同批切换项目并确认时，保存和发布都使用确认时可见的项目和正文", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      const state = createState("workbench");
+      state.draft.projectId = "project-a";
+      state.draft.script.text = "原稿";
+      render(<StudioWorkspace currentUser={reviewUser} initialState={state} />);
+      await openCopyPage();
+      const context = currentExtractionContext();
+      await act(async () => {
+        context.patchDraft({
+          projectId: "project-b",
+          script: { ...context.state.draft.script, text: "新稿" },
+        });
+        context.confirmFinalDraft();
+      });
+      expect(currentExtractionContext().state.draft).toMatchObject({
+        projectId: "project-b",
+        script: { text: "新稿", confirmed: false },
+      });
+      expect(live.persistCloudDraft.mock.calls[0]?.[0]).toMatchObject({
+        projectId: "project-a",
+        script: { text: "原稿", confirmed: true },
+      });
+      expect(live.publishScriptVersion.mock.calls[0]).toEqual([
+        "project-a",
+        "原稿",
+      ]);
+    });
+
+    it("工作台基准：跨页确认终稿，云端和工作区使用同一版草稿", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      const state = createState("workbench");
+      state.draft.projectId = "project-1";
+      state.draft.script.text = "项目终稿".repeat(1000);
+      render(<StudioWorkspace currentUser={reviewUser} initialState={state} />);
+      await openCopyPage();
+      const patches = vi.spyOn(studioState, "patchStudioDraft");
+      try {
+        await measureStudio(
+          "confirm",
+          async () => {
+            const before = currentExtractionContext().state.draft;
+            await act(async () =>
+              currentExtractionContext().confirmFinalDraft(),
+            );
+            const draft = currentExtractionContext().state.draft;
+            expect(draft.quoteRevision).toBe(before.quoteRevision + 1);
+            expect(draft.script.confirmed).toBe(true);
+            expect(live.persistCloudDraft.mock.lastCall?.[0]).toEqual(draft);
+            expect(live.publishScriptVersion.mock.lastCall).toEqual([
+              draft.projectId,
+              draft.script.text,
+            ]);
+          },
+          () => ({
+            patches: patches.mock.calls.length,
+            writes: live.persistCloudDraft.mock.calls.length,
+            publishes: live.publishScriptVersion.mock.calls.length,
+          }),
+        );
+      } finally {
+        patches.mockRestore();
+      }
+      fireEvent.click(screen.getByRole("button", { name: "工作台" }));
+      expect(currentExtractionContext().state.draft.script.confirmed).toBe(
+        true,
+      );
+    });
+
     it("确认终稿无项目来源时不发布脚本版本", async () => {
       live.loadStudioData.mockResolvedValue(emptyStudioData);
       live.loadCloudDraft.mockResolvedValue(undefined);
@@ -3097,6 +3522,135 @@ describe("V1.4 workspace integration", () => {
     // 爆款数据功能已下线（2026-11-16 定价决策）：
     // 「首页爆款提取使用刚导入的项目素材」「工作台导入受理失败」「工作台爆款提取」
     // 三个流程测试随功能下线删除（恢复功能时 revert 本段上方历史可找回）。
+
+    it("阶段三提取：跨页保留进度，单次提交并回填原文", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let finish!: (result: { text: string }) => void;
+      live.extractScriptFromUpload.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const state = createState("workbench");
+      state.draft.projectId = "project-1";
+      state.draft.sourceAssetId = "asset-1";
+      let renders = 0;
+      render(
+        <Profiler
+          id="extraction"
+          onRender={() => {
+            renders++;
+          }}
+        >
+          <StudioWorkspace currentUser={reviewUser} initialState={state} />
+        </Profiler>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "提取文案" }));
+      expect(await screen.findByText("正在提交转写任务…")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "工作台" }));
+      expect(screen.queryByText("正在提交转写任务…")).toBeNull();
+      const update = live.extractScriptFromUpload.mock.calls[0][4];
+      act(() => update("转写任务排队中…"));
+      fireEvent.click(screen.getByRole("button", { name: "文案工坊" }));
+      expect(screen.getByText("转写任务排队中…")).toBeInTheDocument();
+      await measureStudio(
+        "extraction",
+        (i) => {
+          const detail = i % 2 ? "转写任务排队中…" : "正在转写音频为文案…";
+          act(() => update(detail));
+          expect(screen.getByText(detail)).toBeInTheDocument();
+        },
+        () => ({
+          renders,
+          submissions: live.extractScriptFromUpload.mock.calls.length,
+          writes: live.persistCloudDraft.mock.calls.length,
+        }),
+      );
+      await act(async () => finish({ text: "跨页转写原文" }));
+      expect(screen.queryByText(/已等待/)).toBeNull();
+      expect(screen.getByLabelText("来源原文")).toHaveValue("跨页转写原文");
+      expect(live.extractScriptFromUpload).toHaveBeenCalledTimes(1);
+      expect(live.persistCloudDraft).toHaveBeenCalledTimes(1);
+    });
+
+    it("阶段三提取：换号后旧任务结束不影响新账号进度和回填", async () => {
+      live.loadStudioData.mockResolvedValue(emptyStudioData);
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let completeA!: (value: { text: string }) => void;
+      let completeB!: (value: { text: string }) => void;
+      live.extractScriptFromUpload
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            completeA = resolve;
+          }),
+        )
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            completeB = resolve;
+          }),
+        );
+      const view = render(
+        <StudioWorkspace
+          currentUser={reviewUser}
+          initialState={createState("workbench")}
+        />,
+      );
+      act(() =>
+        currentExtractionContext().extractScriptFromUpload("a", "asset-a"),
+      );
+      expect(await screen.findByText("正在提交转写任务…")).toBeInTheDocument();
+      view.rerender(
+        <StudioWorkspace currentUser={{ ...reviewUser, id: "account-b" }} />,
+      );
+      expect(screen.queryByText("正在提交转写任务…")).toBeNull();
+      act(() =>
+        currentExtractionContext().extractScriptFromUpload("b", "asset-b"),
+      );
+      expect(live.extractScriptFromUpload).toHaveBeenCalledTimes(2);
+      act(() => live.extractScriptFromUpload.mock.calls[0][4]("旧任务转写中"));
+      expect(screen.queryByText("旧任务转写中")).toBeNull();
+      await act(async () => completeA({ text: "旧账号原文" }));
+      expect(screen.getByText("正在提交转写任务…")).toBeInTheDocument();
+      expect(
+        screen.getByText(/请登录原账号后回到原视频或原项目查看结果/),
+      ).toBeInTheDocument();
+      act(() =>
+        currentExtractionContext().extractScriptFromUpload("b", "asset-b"),
+      );
+      expect(live.extractScriptFromUpload).toHaveBeenCalledTimes(2);
+      expect(live.persistCloudDraft).not.toHaveBeenCalled();
+      await act(async () => completeB({ text: "新账号原文" }));
+      expect(screen.getByLabelText("来源原文")).toHaveValue("新账号原文");
+      expect(live.persistCloudDraft).toHaveBeenCalledTimes(1);
+    });
+
+    it("阶段三提取：迟到的恢复查询不能覆盖手动提取的新稿", async () => {
+      live.loadCloudDraft.mockResolvedValue(undefined);
+      let restore!: (task: unknown) => void;
+      live.loadLatestScriptFromUpload.mockReturnValueOnce(
+        new Promise((resolve) => {
+          restore = resolve;
+        }),
+      );
+      live.extractScriptFromUpload.mockResolvedValueOnce({ text: "当前转写" });
+      const state = createState("workbench");
+      state.draft.projectId = "project-1";
+      state.draft.sourceAssetId = "asset-1";
+      render(<StudioWorkspace currentUser={reviewUser} initialState={state} />);
+      fireEvent.click(screen.getByRole("button", { name: "提取文案" }));
+      expect(await screen.findByLabelText("来源原文")).toHaveValue("当前转写");
+      await act(async () =>
+        restore({
+          id: "older-task",
+          sourceAssetId: "asset-1",
+          status: "SUCCEEDED",
+          result: { text: "旧转写" },
+        }),
+      );
+      expect(screen.getByLabelText("来源原文")).toHaveValue("当前转写");
+      expect(live.persistCloudDraft).toHaveBeenCalledTimes(1);
+    });
 
     it("提取文案后往返视频复刻不会被空项目版本覆盖", async () => {
       live.loadStudioData.mockResolvedValue({
@@ -3146,6 +3700,7 @@ describe("V1.4 workspace integration", () => {
           "project-1",
           "asset-1",
           false,
+          expect.any(Function),
           expect.any(Function),
         ),
       );
@@ -3253,6 +3808,7 @@ describe("V1.4 workspace integration", () => {
           "asset-1",
           false,
           expect.any(Function),
+          expect.any(Function),
         ),
       );
       view.rerender(
@@ -3297,6 +3853,7 @@ describe("V1.4 workspace integration", () => {
           "project-1",
           "asset-1",
           false,
+          expect.any(Function),
           expect.any(Function),
         ),
       );
@@ -3520,7 +4077,7 @@ describe("V1.4 workspace integration", () => {
         expect(screen.getByText(/已恢复上次文案提取任务/)).toBeInTheDocument();
 
         // 上限 2s × 150 = 5 分钟：跨过后轮询必须停（不再打接口）、
-        // extractingRef 必须复位、用户得到明确提示而不是静默锁死。
+        // 提取状态必须复位、用户得到明确提示而不是静默锁死。
         await act(async () => {
           await vi.advanceTimersByTimeAsync(2_000 * 150);
         });
@@ -3540,13 +4097,14 @@ describe("V1.4 workspace integration", () => {
         vi.useRealTimers();
       }
 
-      // extractingRef 已复位：手动提取恢复可用，不再被静默吞掉。
+      // 提取状态已复位：手动提取恢复可用，不再被静默吞掉。
       fireEvent.click(screen.getByRole("button", { name: "提取文案" }));
       await waitFor(() =>
         expect(live.extractScriptFromUpload).toHaveBeenCalledWith(
           "project-1",
           "asset-1",
           false,
+          expect.any(Function),
           expect.any(Function),
         ),
       );
@@ -3781,6 +4339,9 @@ describe("数字人口播提交", () => {
 
 describe("视频生成（C2 独立创作）", () => {
   it("参考选择器排除供应商直链条目并保留已归档资产", async () => {
+    api.getAssetDownloadUrl.mockResolvedValueOnce({
+      url: "https://storage.test/stored",
+    });
     live.loadStudioData.mockResolvedValue({
       ...emptyStudioData,
       materials: [
@@ -4150,6 +4711,189 @@ describe("视频生成（C2 独立创作）", () => {
     expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
   });
 
+  it("参考素材选择器与草稿校验按同 ID 的最新素材授权处理", async () => {
+    const asset = {
+      id: "same-image",
+      name: "授权变化.jpg",
+      kind: "image" as const,
+      source: "素材库",
+      group: "参考素材",
+      saved: true,
+    };
+    const initial = createState("reference");
+    initial.draft.referencePrompt = "参考素材";
+    live.loadStudioData.mockResolvedValue({
+      ...emptyStudioData,
+      assets: [{ ...asset, allowedUses: [] }],
+      materials: [{ ...asset, allowedUses: [] }],
+    });
+    render(<StudioWorkspace currentUser={reviewUser} initialState={initial} />);
+    const select = await screen.findByRole("button", { name: /从素材库选择/ });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.click(select);
+    const picker = screen.getByRole("dialog", { name: "选择参考素材" });
+    expect(
+      within(picker).queryByRole("button", { name: /授权变化/ }),
+    ).toBeNull();
+    act(() =>
+      currentExtractionContext().updateData((data) => ({
+        ...data,
+        materials: [{ ...asset, allowedUses: ["reference"] }],
+      })),
+    );
+    const restored = within(picker).getByRole("button", { name: /授权变化/ });
+    fireEvent.click(restored);
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      asset.id,
+    ]);
+  });
+
+  it("参考素材选择器按同 ID 当前时长拦截，预览和回写只使用当前资产地址", async () => {
+    const old = {
+      id: "same-video",
+      assetId: "old-video",
+      name: "运镜.mp4",
+      kind: "video" as const,
+      source: "素材库",
+      group: "参考素材",
+      saved: true,
+      url: "https://storage.test/old",
+    };
+    const latest = {
+      ...old,
+      assetId: "new-video",
+      url: "https://storage.test/new",
+      durationSeconds: 20,
+      allowedUses: ["reference"],
+    };
+    live.loadStudioData.mockResolvedValue({
+      ...emptyStudioData,
+      assets: [old],
+      materials: [latest],
+    });
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("reference")}
+      />,
+    );
+    const select = await screen.findByRole("button", { name: /从素材库选择/ });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.click(select);
+    const picker = screen.getByRole("dialog", { name: "选择参考素材" });
+    const item = within(picker).getByRole("button", { name: /运镜/ });
+    fireEvent.click(item);
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([]);
+    expect(
+      screen.getByText("参考视频须为 2–15 秒，请裁剪后再选取。"),
+    ).toBeVisible();
+    act(() =>
+      currentExtractionContext().updateData((data) => ({
+        ...data,
+        materials: [{ ...latest, name: "新版运镜.mp4", durationSeconds: 8 }],
+      })),
+    );
+    fireEvent.click(within(picker).getByRole("button", { name: /新版运镜/ }));
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      old.id,
+    ]);
+    expect(
+      currentExtractionContext().data.assets.find(
+        (asset) => asset.id === old.id,
+      ),
+    ).toMatchObject({
+      assetId: "new-video",
+      durationSeconds: 8,
+      url: latest.url,
+    });
+  });
+
+  it("音频选择器只签可用且用途匹配的素材，单个签名失败仍允许选取", async () => {
+    const audio = {
+      media_type: "audio",
+      status: "ready",
+      allowed_uses: ["oral_audio"],
+    };
+    api.listMaterials.mockResolvedValueOnce({
+      items: [
+        { ...audio, asset_id: "first", title: "首条.mp3" },
+        { ...audio, asset_id: "second", title: "次条.mp3" },
+        { ...audio, asset_id: "other", allowed_uses: ["voice_clone"] },
+        { ...audio, asset_id: "pending", status: "pending" },
+      ],
+      page: 1,
+      page_size: 12,
+      total: 4,
+    });
+    api.getAssetDownloadUrl
+      .mockReset()
+      .mockRejectedValueOnce(new Error("签名失败"))
+      .mockResolvedValueOnce({ url: "https://signed.example/second.mp3" });
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("oral")}
+      />,
+    );
+    await waitFor(() =>
+      expect(currentExtractionContext().data.loading).toBe(false),
+    );
+    act(() => currentExtractionContext().openPicker("audio"));
+    const select = await screen.findByRole("button", { name: "选择首条.mp3" });
+    expect(api.getAssetDownloadUrl.mock.calls).toEqual([["first"], ["second"]]);
+    expect(screen.getByText("预听地址暂不可用")).toBeVisible();
+    expect(screen.getByLabelText("预听次条.mp3")).toHaveAttribute(
+      "src",
+      "https://signed.example/second.mp3",
+    );
+    fireEvent.click(select);
+    expect(currentExtractionContext().state.draft.audioId).toBe("first");
+  });
+
+  it("参考素材选择器撤销同 ID 授权后隐藏旧项，物理资产替换时不复用旧签名", async () => {
+    const asset = {
+      id: "same-image",
+      assetId: "old-image",
+      name: "旧素材.jpg",
+      kind: "image" as const,
+      source: "素材库",
+      group: "参考素材",
+      saved: true,
+      allowedUses: ["reference"],
+    };
+    live.loadStudioData.mockResolvedValue({
+      ...emptyStudioData,
+      assets: [{ ...asset, url: "https://storage.test/old" }],
+      materials: [{ ...asset, allowedUses: [] }],
+    });
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("reference")}
+      />,
+    );
+    const select = await screen.findByRole("button", { name: /从素材库选择/ });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.click(select);
+    const picker = screen.getByRole("dialog", { name: "选择参考素材" });
+    expect(within(picker).queryByRole("button", { name: /旧素材/ })).toBeNull();
+    act(() =>
+      currentExtractionContext().updateData((data) => ({
+        ...data,
+        materials: [{ ...asset, assetId: "new-image", name: "新素材.jpg" }],
+      })),
+    );
+    const item = within(picker).getByRole("button", { name: /新素材/ });
+    expect(item.querySelector("img")?.getAttribute("src")).not.toBe(
+      "https://storage.test/old",
+    );
+    fireEvent.click(item);
+    expect(
+      currentExtractionContext().data.assets.find((row) => row.id === asset.id)
+        ?.url,
+    ).not.toBe("https://storage.test/old");
+  });
+
   it("参考素材选择器展示图片/视频/音频并按每类上限分别阻止", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
@@ -4369,6 +5113,25 @@ describe("视频生成（C2 独立创作）", () => {
       "https://storage.test/material-7",
     );
     expect(within(picker).queryByText("云端素材 1.jpg")).toBeNull();
+    fireEvent.click(within(picker).getByRole("button", { name: /云端素材 7/ }));
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      "material-7",
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: /从素材库选择/ }));
+    const reopened = screen.getByRole("dialog", { name: "选择参考素材" });
+    expect(
+      within(reopened).queryByRole("button", { name: /云端素材 7/ }),
+    ).toBeNull();
+    expect(
+      within(reopened).queryByRole("button", { name: "下一页素材" }),
+    ).toBeNull();
+    fireEvent.click(
+      within(reopened).getByRole("button", { name: /云端素材 1/ }),
+    );
+    expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+      "material-7",
+      "material-1",
+    ]);
   });
 
   it("参考生视频能力关闭时禁止进入提交确认", async () => {
@@ -4506,7 +5269,7 @@ describe("视频生成（C2 独立创作）", () => {
     expect(screen.queryByRole("button", { name: "整理参考素材" })).toBeNull();
   });
 
-  it("云端草稿参考图解析失败时保留引用并可重试恢复", async () => {
+  it("工作台基准：云端草稿参考图解析失败时保留引用并可重试恢复", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
       t2v_enabled: true,
@@ -4526,38 +5289,72 @@ describe("视频生成（C2 独立创作）", () => {
       updatedAt: freshUpdatedAt(),
     });
     live.loadStudioData.mockResolvedValue(emptyStudioData);
-    live.loadDraftMaterials
-      .mockRejectedValueOnce(new Error("解析接口失败"))
-      .mockResolvedValueOnce({
-        assets: [
-          {
-            id: "image-restored",
-            name: "恢复参考图.jpg",
-            kind: "image",
-            group: "参考素材",
-            source: "云端草稿",
-            saved: true,
-          },
-        ],
-        unavailableIds: [],
-      });
+    live.loadDraftMaterials.mockRejectedValueOnce(new Error("解析接口失败"));
+    let renders = 0;
     render(
-      <StudioWorkspace
-        currentUser={reviewUser}
-        initialState={createState("reference")}
-      />,
+      <Profiler
+        id="恢复参考图"
+        onRender={() => {
+          renders++;
+        }}
+      >
+        <StudioWorkspace
+          currentUser={reviewUser}
+          initialState={createState("reference")}
+        />
+      </Profiler>,
     );
     await acceptRestorePrompt();
-
     expect(
       await screen.findByText("草稿参考图读取失败，请重试。"),
     ).toBeInTheDocument();
+    const retry = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "重试读取草稿参考图" }),
+      );
+    await measureStudio(
+      "reference-retry",
+      async () => {
+        live.loadDraftMaterials.mockRejectedValueOnce(
+          new Error("解析接口失败"),
+        );
+        retry();
+        expect(currentExtractionContext().referenceAssetsPending).toBe(true);
+        expect(currentExtractionContext().referenceAssetsError).toBe(false);
+        await act(async () => {});
+        expect(currentExtractionContext().referenceAssetsPending).toBe(false);
+        expect(currentExtractionContext().referenceAssetsError).toBe(true);
+        expect(currentExtractionContext().state.draft.referenceIds).toEqual([
+          "image-restored",
+        ]);
+        expect(screen.getByRole("button", { name: "生成视频" })).toBeDisabled();
+      },
+      () => ({
+        renders,
+        reads: live.loadDraftMaterials.mock.calls.length,
+        writes: live.persistCloudDraft.mock.calls.length,
+      }),
+    );
+    const reads = live.loadDraftMaterials.mock.calls.length;
+    live.loadDraftMaterials.mockResolvedValueOnce({
+      assets: [
+        {
+          id: "image-restored",
+          name: "恢复参考图.jpg",
+          kind: "image",
+          group: "参考素材",
+          source: "云端草稿",
+          saved: true,
+        },
+      ],
+      unavailableIds: [],
+    });
     expect(screen.queryByRole("button", { name: "整理参考素材" })).toBeNull();
     expect(live.persistCloudDraft).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "重试读取草稿参考图" }));
+    retry();
 
     expect(await screen.findByText("恢复参考图.jpg")).toBeInTheDocument();
-    expect(live.loadDraftMaterials).toHaveBeenCalledTimes(2);
+    expect(live.loadDraftMaterials).toHaveBeenCalledTimes(reads + 1);
     expect(screen.queryByRole("button", { name: "整理参考素材" })).toBeNull();
     expect(live.persistCloudDraft).not.toHaveBeenCalled();
   });
@@ -4779,6 +5576,153 @@ describe("视频生成（C2 独立创作）", () => {
     expect(retryInput.quote_token).toBe("qa-1");
   });
 
+  it.each([30, 5000])(
+    "工作台基准：%i 个素材时编辑文案，授权变化立即重新校验",
+    async (size) => {
+      let reads = 0;
+      const materials = Array.from({ length: size }, (_, index) => ({
+        get id() {
+          reads++;
+          return `ref-${index}`;
+        },
+        name: `参考图${index}`,
+        kind: "image" as const,
+        source: "素材库",
+        group: "参考素材",
+        saved: true,
+      }));
+      const initial = createState("reference");
+      initial.draft.referenceIds = ["ref-0"];
+      initial.draft.referencePrompt = "外立面";
+      live.loadStudioData.mockResolvedValue({ ...emptyStudioData, materials });
+      render(
+        <StudioWorkspace currentUser={reviewUser} initialState={initial} />,
+      );
+      const submit = await findEnabledButton("生成视频");
+      await measureStudio(
+        `edit-${size}`,
+        (i) => {
+          act(() =>
+            currentExtractionContext().patchDraft({
+              referencePrompt: `外立面${i}`,
+            }),
+          );
+        },
+        () => ({ reads }),
+      );
+      expect(submit).toBeEnabled();
+      const update = currentExtractionContext().updateData;
+      act(() =>
+        update((data) => ({
+          ...data,
+          materials: [{ ...materials[0], allowedUses: [] }],
+        })),
+      );
+      expect(submit).toBeDisabled();
+      act(() => update((data) => ({ ...data, materials })));
+      expect(submit).toBeEnabled();
+    },
+  );
+
+  it("工作台基准：重复打开视频报价不提交，修改时长后仅接受当前报价", async () => {
+    live.loadStudioData.mockResolvedValue(emptyStudioData);
+    let renders = 0;
+    render(
+      <Profiler
+        id="quote"
+        onRender={() => {
+          renders++;
+        }}
+      >
+        <StudioWorkspace currentUser={reviewUser} />
+      </Profiler>,
+    );
+    await openVideoPage();
+    act(() => currentExtractionContext().patchDraft({ prompt: "庭院" }));
+    const open = () =>
+      act(async () => currentExtractionContext().requestGeneration("视频生成"));
+    const close = () => {
+      const button = document.querySelector<HTMLButtonElement>(
+        'dialog [aria-label="关闭"]',
+      );
+      if (!button) throw new Error("未打开报价弹窗");
+      fireEvent.click(button);
+    };
+    await measureStudio(
+      "quote",
+      async () => {
+        await open();
+        close();
+      },
+      () => ({
+        quotes: api.getGenerationPriceQuote.mock.calls.length,
+        renders,
+      }),
+    );
+    let finish!: () => void;
+    api.getGenerationPriceQuote.mockImplementationOnce(
+      (input) =>
+        new Promise((resolve) => {
+          finish = () => resolve(videoQuote(input, 900));
+        }),
+    );
+    await open();
+    expect(
+      screen.getByRole("button", { name: "确认费用并提交" }),
+    ).toBeDisabled();
+    await act(async () =>
+      currentExtractionContext().patchDraft({ duration: 8 }),
+    );
+    await act(async () => finish());
+    expect(screen.getByText(/960 积分/)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "确认费用并提交" }),
+    ).toBeEnabled();
+    expect(api.createIndependentVideoTask).not.toHaveBeenCalled();
+  });
+
+  it("工作台基准：长草稿视频重试时双击只发一次，相同内容沿用幂等键", async () => {
+    const initial = createState("video");
+    const text = "庭院".repeat(10000);
+    let reads = 0;
+    initial.draft.prompt = "航拍庭院";
+    initial.draft.script = {
+      ...initial.draft.script,
+      get original() {
+        reads++;
+        return text;
+      },
+    };
+    live.loadStudioData.mockResolvedValue(emptyStudioData);
+    api.createIndependentVideoTask.mockRejectedValue(
+      new Error("结果未知，请重试"),
+    );
+    render(<StudioWorkspace currentUser={reviewUser} initialState={initial} />);
+    fireEvent.click(await findEnabledButton("生成视频"));
+    const submit = await findEnabledButton("确认费用并提交");
+    let attempts = 0;
+    await measureStudio(
+      "submit",
+      async () => {
+        attempts++;
+        await act(async () => {
+          submit.click();
+          submit.click();
+        });
+      },
+      () => ({
+        reads,
+        requests: api.createIndependentVideoTask.mock.calls.length,
+      }),
+    );
+    const calls = api.createIndependentVideoTask.mock.calls;
+    expect(calls).toHaveLength(attempts);
+    expect(new Set(calls.map(([input]) => input.idempotency_key)).size).toBe(1);
+    expect(screen.getByText("结果未知，请重试")).toBeVisible();
+    expect(submit).toBeEnabled();
+    api.createIndependentVideoTask.mockReset();
+  });
+
   it("确认弹窗打开后参考图失效也不能绕过最终提交校验", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
@@ -4809,10 +5753,11 @@ describe("视频生成（C2 独立创作）", () => {
     initial.draft.referenceIds = ["image-a"];
     render(<StudioWorkspace currentUser={reviewUser} initialState={initial} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: "生成视频" }));
+    fireEvent.click(await findEnabledButton("生成视频"));
     expect(await screen.findByText("生成确认 · 视频生成")).toBeInTheDocument();
+    const confirm = await findEnabledButton("确认费用并提交");
     fireEvent.click(screen.getByRole("button", { name: "移除 外立面 A.jpg" }));
-    fireEvent.click(screen.getByRole("button", { name: "确认费用并提交" }));
+    fireEvent.click(confirm);
 
     expect(
       await screen.findByText("请至少选择一个参考素材"),

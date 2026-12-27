@@ -6,27 +6,8 @@ import {
   type ScriptFromAudioTask,
   type ViralPlatform,
 } from "../api";
-import type { CopyExtractionSource, StudioVideo } from "./types";
+import type { StudioVideo } from "./types";
 import { Button, StudioDialog } from "./ui";
-
-export function viralCopySource(
-  video: StudioVideo,
-  returnTo: "viral" | "workbench",
-): CopyExtractionSource {
-  return {
-    title: video.title.trim() || "未命名视频",
-    viral:
-      video.platformKey && video.nativeId
-        ? {
-            platform: video.platformKey,
-            label: video.platform,
-            videoId: video.nativeId,
-            studioId: video.id,
-            returnTo,
-          }
-        : undefined,
-  };
-}
 
 export function persistViralDetailUrl(
   video: Pick<StudioVideo, "platformKey" | "nativeId">,

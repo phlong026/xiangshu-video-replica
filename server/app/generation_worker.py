@@ -7,31 +7,37 @@ import signal
 import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from types import FrameType
-from typing import Any
+from typing import Any, Protocol
+from uuid import uuid4
 
+import psycopg
 from fastapi import HTTPException
 
+from app import character_image_generation as views
 from app import content_store
 from app.analysis import VideoAnalysisProvider
 from app.analysis_routes import (
+    AnalysisTaskLease,
+    AnalysisTaskWork,
     acquire_analysis_task,
-    cancel_analysis_task_on_drain,
     complete_analysis_task,
     fail_analysis_task,
-    hold_analysis_task_submission,
     perform_analysis_task,
     prepare_analysis_task,
+    stop_analysis_task_submission,
 )
 from app.billing_meter import billing_context
 from app.character_image_generation import (
     CharacterImageProvider,
     acquire_character_generation_task,
-    run_next_character_generation_task,
 )
 from app.db_pg import (
+    GENERATION_WORK_CHANNEL,
     DatabaseMode,
     check_pg_ready,
     close_pg_pool,
@@ -39,7 +45,7 @@ from app.db_pg import (
     resolve_database_config,
     validate_customer_production,
 )
-from app.db_portable import BusinessConnection
+from app.db_portable import BusinessConnection, BusinessRow
 from app.external_calls import external_call_context
 from app.first_frame_routes import (
     get_character_sheet_image_provider,
@@ -48,22 +54,22 @@ from app.first_frame_routes import (
 )
 from app.first_frames import (
     FirstFrameQualityInspector,
-    FirstFrameQualityInspectorFailed,
-    ImageInput,
     ImageProvider,
     bounded_source_frame_quality_inspector,
+    delete_created_first_frames,
 )
 from app.generation import (
+    GenerationSubmissionWork,
     GenerationTaskSupersededError,
     H3Provider,
     H3ProviderFailed,
     H3ProviderSettingsUnavailable,
     MetasoH3Provider,
     ProviderRequestContractError,
+    ReconcileOperationLease,
     SubmissionUncertain,
-    acquire_generation_continuation_lease,
     acquire_generation_reconcile_operation,
-    acquire_generation_task_lease,
+    acquire_generation_work,
     cancel_generation_task_on_drain,
     complete_generation_reconcile_operation,
     fail_generation_reconcile_operation,
@@ -71,7 +77,6 @@ from app.generation import (
     h3_provider_for_task,
     hold_generation_task_submission,
     is_submission_rejection,
-    mark_generation_task_archiving,
     mark_generation_task_running,
     mark_task_first_frame_url_sign_failed,
     mark_task_provider_failed,
@@ -82,11 +87,15 @@ from app.generation import (
     prepare_generation_reconcile_operation,
     prepare_generation_submission,
     reschedule_generation_poll,
-    run_next_generation_task,
 )
 from app.hifly import HiflyClient, HiflySettingsUnavailable, hifly_client_from_settings
 from app.image_tasks import (
+    IMAGE_TASK_LEASE_MINUTES,
     IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS,
+    CharacterSheetTaskPrepared,
+    FirstFrameTaskPrepared,
+    ImageTaskLease,
+    ImageTaskTable,
     acquire_character_sheet_task,
     acquire_first_frame_task,
     cancel_first_frame_task_on_drain,
@@ -94,7 +103,6 @@ from app.image_tasks import (
     complete_first_frame_task,
     fail_image_task,
     hold_first_frame_task_submission,
-    image_provider_failure_is_definitive,
     inspect_character_sheet_task,
     log_image_task_failure,
     perform_character_sheet_task,
@@ -113,6 +121,7 @@ from app.operation_costs import begin_operation_cost, complete_operation_cost
 from app.oral_worker import (
     OralLeaseLostError,
     OralWorkKind,
+    OralWorkLease,
     OralWorkResult,
     claim_oral_work,
     discard_uncommitted_oral_asset,
@@ -121,6 +130,8 @@ from app.oral_worker import (
     prepare_oral_work,
 )
 from app.replica_prompt import (
+    ReplicaPromptTaskLease,
+    ReplicaPromptTaskWork,
     acquire_replica_prompt_task,
     complete_replica_prompt_task,
     fail_replica_prompt_task,
@@ -139,6 +150,7 @@ from app.script_from_audio import (
 )
 from app.script_rewrite import (
     GEMINI_REWRITE_SERVICE,
+    ScriptRewriteTaskLease,
     acquire_script_rewrite_task,
     complete_script_rewrite_task,
     fail_script_rewrite_task,
@@ -149,6 +161,7 @@ from app.script_rewrite import (
 )
 from app.source_frames import (
     FFmpegSourceFrameExtractor,
+    SourceFrameExtractionPlan,
     SourceFrameExtractor,
     SourceFrameQualityInspector,
     SourceFrameTaskLease,
@@ -166,6 +179,7 @@ from app.storage import (
     StoragePermissionError,
 )
 from app.viral_import import (
+    ViralImportLease,
     acquire_viral_import_task,
     complete_viral_import_task,
     discard_viral_import_outcome,
@@ -185,12 +199,7 @@ logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def _sqlite_audio_connection(conn: BusinessConnection) -> Iterator[BusinessConnection]:
-    yield conn
-
-
-@contextmanager
-def _pg_audio_connection() -> Iterator[BusinessConnection]:
+def _worker_transaction() -> Iterator[BusinessConnection]:
     with pg_transaction() as raw_conn:
         yield BusinessConnection.postgres(raw_conn)
 
@@ -318,67 +327,13 @@ def _record_pg_source_frame_quality_started(
     lease: SourceFrameTaskLease,
     inspector: SourceFrameQualityInspector,
 ) -> None:
-    with pg_transaction() as raw_conn:
+    with _worker_transaction() as conn:
         record_source_frame_quality_started(
-            BusinessConnection.postgres(raw_conn),
+            conn,
             lease=lease,
             provider=getattr(inspector, "provider_name", None),
             model=getattr(inspector, "model", None),
         )
-
-
-def _run_source_frame_once(
-    conn: BusinessConnection,
-    *,
-    worker_id: str,
-    storage: StorageAdapter,
-    extractor: SourceFrameExtractor | None,
-    quality_inspector: SourceFrameQualityInspector | None,
-    shared_inspector: FirstFrameQualityInspector | None,
-) -> bool:
-    lease = acquire_source_frame_task(conn, worker_id=worker_id)
-    if lease is None:
-        return False
-    plan = None
-    stored = None
-    try:
-        plan = prepare_source_frame_task(conn, lease=lease)
-        semantic_inspector = source_frame_semantic_inspector(
-            conn,
-            override=quality_inspector,
-            shared_inspector=shared_inspector,
-        )
-
-        def mark_quality_started() -> None:
-            record_source_frame_quality_started(
-                conn,
-                lease=lease,
-                provider=getattr(semantic_inspector, "provider_name", None),
-                model=getattr(semantic_inspector, "model", None),
-            )
-
-        stored = perform_source_frame_extraction(
-            plan,
-            storage=storage,
-            extractor=extractor or FFmpegSourceFrameExtractor(),
-            quality_inspector=semantic_inspector,
-            before_quality_call=(mark_quality_started if semantic_inspector is not None else None),
-        )
-        complete_source_frame_task(
-            conn,
-            lease=lease,
-            plan=plan,
-            stored=stored,
-        )
-    except Exception as exc:
-        if plan is not None and stored is not None:
-            delete_created_source_frames(
-                storage,
-                stored.created_assets,
-                actor_id=plan.actor.id,
-            )
-        fail_source_frame_task(conn, lease=lease, cause=exc)
-    return True
 
 
 def _run_pg_source_frame_once(
@@ -389,71 +344,74 @@ def _run_pg_source_frame_once(
     quality_inspector: SourceFrameQualityInspector | None,
     shared_inspector: FirstFrameQualityInspector | None,
 ) -> bool:
-    with pg_transaction() as raw_conn:
-        lease = acquire_source_frame_task(
-            BusinessConnection.postgres(raw_conn),
-            worker_id=worker_id,
-        )
+    from app.usage_billing import accept_operation, finish_source
+
+    with _worker_transaction() as conn:
+        lease = acquire_source_frame_task(conn, worker_id=worker_id)
     if lease is None:
         return False
-    plan = None
-    stored = None
-    try:
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
-            plan = prepare_source_frame_task(conn, lease=lease)
-            from app.usage_billing import accept_operation
+    cleanup: Callable[[], None] | None = None
 
-            accept_operation(
-                conn,
-                user_id=lease.created_by_user_id,
-                service="quality_inspection",
-                source_id=lease.id,
-                units=1,
-            )
-            semantic_inspector = source_frame_semantic_inspector(
-                conn,
-                override=quality_inspector,
-                shared_inspector=shared_inspector,
-            )
+    def prepare(conn: BusinessConnection) -> _Perform:
+        plan = prepare_source_frame_task(conn, lease=lease)
+        accept_operation(
+            conn,
+            user_id=lease.created_by_user_id,
+            service="quality_inspection",
+            source_id=lease.id,
+            units=1,
+        )
+        inspector = source_frame_semantic_inspector(
+            conn, override=quality_inspector, shared_inspector=shared_inspector
+        )
+        return partial(perform, plan, inspector)
+
+    def perform(
+        plan: SourceFrameExtractionPlan, inspector: SourceFrameQualityInspector | None
+    ) -> _Publish:
+        nonlocal cleanup
         with (
-            billing_context(lease.id),
+            billing_context(
+                lease.id, user_id=lease.created_by_user_id, source_kind="quality_inspection"
+            ),
             external_call_context("SOURCE_FRAME", lease.id, attempt=lease.attempt),
         ):
             stored = perform_source_frame_extraction(
                 plan,
                 storage=storage,
                 extractor=extractor or FFmpegSourceFrameExtractor(),
-                quality_inspector=semantic_inspector,
-                before_quality_call=(
-                    lambda: _record_pg_source_frame_quality_started(lease, semantic_inspector)
+                quality_inspector=inspector,
+                before_quality_call=partial(
+                    _record_pg_source_frame_quality_started, lease, inspector
                 )
-                if semantic_inspector is not None
+                if inspector is not None
                 else None,
             )
-        with pg_transaction() as raw_conn:
-            from app.usage_billing import finish_source
+        cleanup = partial(
+            delete_created_source_frames, storage, stored.created_assets, actor_id=plan.actor.id
+        )
 
-            finish_source(BusinessConnection.postgres(raw_conn), lease.id, units=1, succeeded=True)
-            complete_source_frame_task(
-                BusinessConnection.postgres(raw_conn),
-                lease=lease,
-                plan=plan,
-                stored=stored,
+        def publish(conn: BusinessConnection) -> tuple[str, str]:
+            finish_source(
+                conn,
+                lease.id,
+                service="quality_inspection",
+                user_id=lease.created_by_user_id,
+                units=1,
+                succeeded=True,
             )
-    except Exception as exc:
-        if plan is not None and stored is not None:
-            delete_created_source_frames(
-                storage,
-                stored.created_assets,
-                actor_id=plan.actor.id,
-            )
-        with pg_transaction() as raw_conn:
-            fail_source_frame_task(
-                BusinessConnection.postgres(raw_conn),
-                lease=lease,
-                cause=exc,
-            )
+            complete_source_frame_task(conn, lease=lease, plan=plan, stored=stored)
+            return plan.project_id, lease.id
+
+        return publish
+
+    def fail(exc: Exception) -> None:
+        if cleanup:
+            cleanup()
+        with _worker_transaction() as conn:
+            fail_source_frame_task(conn, lease=lease, cause=exc)
+
+    _execute_media(prepare, fail)
     return True
 
 
@@ -490,35 +448,6 @@ def _oral_settings_failure(kind: OralWorkKind) -> OralWorkResult:
     return OralWorkResult("waiting", message="数字人服务暂不可用")
 
 
-def _run_sqlite_oral_step(
-    conn: BusinessConnection,
-    *,
-    worker_id: str,
-    storage: StorageAdapter,
-    vendor_override: HiflyClient | None,
-) -> bool:
-    lease = claim_oral_work(conn, worker_id=worker_id)
-    if lease is None:
-        return False
-    prepared = prepare_oral_work(conn, lease)
-    try:
-        vendor = vendor_override or hifly_client_from_settings(conn)
-    except HiflySettingsUnavailable:
-        result = _oral_settings_failure(prepared.kind)
-    else:
-        result = perform_oral_work(prepared, vendor=vendor, storage=storage)
-    try:
-        finalize_oral_work(conn, lease=prepared, result=result)
-    except OralLeaseLostError:
-        discard_uncommitted_oral_asset(
-            storage,
-            result=result,
-            actor_id=str(prepared.row.get("owner_user_id") or "") or None,
-        )
-        logger.warning("oral worker finalize discarded after lease loss: kind=%s", prepared.kind)
-    return True
-
-
 def _fail_viral_refresh_if_current(
     conn: BusinessConnection, *, lease: ViralRefreshLease, cause: Exception
 ) -> None:
@@ -541,733 +470,339 @@ def _run_pg_viral_refresh(lease: ViralRefreshLease, storage: StorageAdapter) -> 
         # 方案 P0-9：采集过程中的数据源调用归到本条刷新任务，管理端能按任务查到。
         with external_call_context("VIRAL_REFRESH", lease.id, attempt=lease.attempt):
             run_viral_collection(lease, storage)
-        with pg_transaction() as raw_conn:
-            complete_viral_refresh_task(BusinessConnection.postgres(raw_conn), lease=lease)
+        with _worker_transaction() as conn:
+            complete_viral_refresh_task(conn, lease=lease)
     except Exception as exc:
-        with pg_transaction() as raw_conn:
-            _fail_viral_refresh_if_current(
-                BusinessConnection.postgres(raw_conn), lease=lease, cause=exc
-            )
+        with _worker_transaction() as conn:
+            _fail_viral_refresh_if_current(conn, lease=lease, cause=exc)
 
 
-def run_worker_once(
-    conn: BusinessConnection,
+type _Publish = Callable[[BusinessConnection], tuple[str, str] | None]
+
+
+type _Perform = Callable[[], _Publish | None]
+
+
+def _execute_media(
+    prepare: Callable[[BusinessConnection], _Perform],
+    fail: Callable[[Exception], None],
     *,
-    worker_id: str,
-    storage: StorageAdapter,
-    generation_storage: StorageAdapter | None = None,
-    first_frame_storage: StorageAdapter | None = None,
-    character_provider: CharacterImageProvider | None = None,
-    analysis_provider: VideoAnalysisProvider | None = None,
-    image_provider: ImageProvider | None = None,
-    first_frame_quality_inspector: FirstFrameQualityInspector | None = None,
-    source_frame_extractor: SourceFrameExtractor | None = None,
-    source_frame_quality_inspector: SourceFrameQualityInspector | None = None,
-    video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
-    reconcile_provider: H3Provider | None = None,
-    oral_vendor: HiflyClient | None = None,
-    max_tasks: int | None = None,
-) -> int:
-    """Process all currently eligible tasks, then return so SQLite connections stay short-lived."""
-    if max_tasks is not None and max_tasks < 1:
-        raise ValueError("max_tasks must be at least 1")
-    _cleanup_audio_objects(lambda: _sqlite_audio_connection(conn), storage)
-    processed = 0
-    while True:
-        processed_round = False
-        viral_import_lease = acquire_viral_import_task(conn, worker_id=worker_id)
-        if viral_import_lease is not None:
-            viral_import_work = None
-            viral_import_outcome = None
-            try:
-                viral_import_work = prepare_viral_import_task(
-                    conn, lease=viral_import_lease, storage=storage
-                )
-                viral_import_outcome = perform_viral_import_task(viral_import_work)
-                complete_viral_import_task(
-                    conn, lease=viral_import_lease, outcome=viral_import_outcome
-                )
-            except Exception as exc:
-                if viral_import_outcome is not None:
-                    discard_viral_import_outcome(
-                        storage,
-                        outcome=viral_import_outcome,
-                        actor_id=viral_import_lease.owner_user_id,
-                    )
-                conn.rollback()
-                fail_viral_import_task(conn, lease=viral_import_lease, cause=exc)
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        if _run_sqlite_oral_step(
-            conn,
-            worker_id=worker_id,
-            storage=storage,
-            vendor_override=oral_vendor,
-        ):
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        generation_handled = False
-        try:
-            # 注意（Codex r-P3 闭环）：本循环是已退役的 SQLite 车道（CW-042-b），
-            # 生产 PG 入口只走 run_pg_worker_once → _run_pg_generation_step（已接
-            # M6b 发送意图 fencing）。此处的生成提交不经 fencing 是车道退役的
-            # 既有事实，不是缺口；如复活本车道必须先补 fencing。
-            generation_handled = (
-                run_next_generation_task(
-                    conn,
-                    worker_id=worker_id,
-                    provider=None,
-                    storage=generation_storage or storage,
-                    first_frame_storage=first_frame_storage or storage,
-                    visual_quality_inspector=first_frame_quality_inspector,
-                    video_frame_extractor=video_frame_extractor,
-                )
-                is not None
-            )
-        except GenerationTaskSupersededError:
-            # L1 (M4M5 review): the task gained a paid replacement
-            # mid-flight and the late terminal write was discarded by
-            # design — the lease left with the write, so this counts as a
-            # processed task, not a worker fault.
-            logger.info("generation task superseded while running; late terminal write discarded")
-            generation_handled = True
-        if generation_handled:
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        if (
-            run_next_character_generation_task(
-                conn,
-                worker_id=worker_id,
-                provider=character_provider,
-                storage=storage,
-            )
-            is not None
-        ):
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        analysis_lease = acquire_analysis_task(conn, worker_id=worker_id)
-        if analysis_lease is not None:
-            from app import replica_pipeline as _rp
+    fail_only_before_call: bool = False,
+) -> None:
+    """领取后只推进一步。准备和交付各自提交，耗时的调用不持有连接。"""
+    prepared = written = False
+    try:
+        with _worker_transaction() as conn:
+            perform = prepare(conn)
+        prepared = True
+        publish = perform()
+        if publish is None:  # 异步受理，回执已经持久化
+            return
+        with _worker_transaction() as conn:
+            parent = publish(conn)
+            written = True
+    except Exception as exc:
+        # 写完后退出事务时报错，提交结果未知。不能删素材或把已完成的任务改回失败。
+        if written or (prepared and fail_only_before_call):
+            raise
+        fail(exc)
+        return
+    if parent is not None:
+        _wake_replica_parent(*parent)
 
-            if not _pipeline_submission_allowed(
-                conn,
-                domain=_rp.INTENT_DOMAIN_ANALYSIS,
-                sub_task_id=analysis_lease.id,
-                attempt=analysis_lease.attempt,
-            ):
-                hold_analysis_task_submission(conn, lease=analysis_lease)
-                processed += 1
-                processed_round = True
-                if max_tasks is not None and processed >= max_tasks:
-                    return processed
-                continue
-            try:
-                analysis_work = prepare_analysis_task(
-                    conn,
-                    lease=analysis_lease,
-                    storage=storage,
-                    provider=analysis_provider,
-                )
-                with (
-                    billing_context(analysis_lease.id),
-                    external_call_context(
-                        "ANALYSIS", analysis_lease.id, attempt=analysis_lease.attempt
-                    ),
-                ):
-                    analysis_result = perform_analysis_task(analysis_work)
-                complete_analysis_task(conn, work=analysis_work, result=analysis_result)
-            except Exception as exc:
-                fail_analysis_task(conn, lease=analysis_lease, cause=exc)
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        prompt_lease = acquire_replica_prompt_task(conn, worker_id=worker_id)
-        if prompt_lease is not None:
-            try:
-                prompt_work = prepare_replica_prompt_task(
-                    conn,
-                    lease=prompt_lease,
-                    storage=storage,
-                )
-                with (
-                    billing_context(prompt_lease.id),
-                    external_call_context(
-                        "REPLICA_PROMPT", prompt_lease.id, attempt=prompt_lease.attempt
-                    ),
-                ):
-                    prompt_payload = perform_replica_prompt_task(prompt_work)
-                complete_replica_prompt_task(conn, work=prompt_work, payload=prompt_payload)
-            except Exception as exc:
-                fail_replica_prompt_task(conn, lease=prompt_lease, cause=exc)
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        script_rewrite_lease = acquire_script_rewrite_task(conn, worker_id=worker_id)
-        if script_rewrite_lease is not None:
-            submission_started = False
-            try:
-                rewrite_work = prepare_script_rewrite_task(
-                    conn,
-                    lease=script_rewrite_lease,
-                )
-                mark_script_rewrite_submission_started(
-                    conn,
-                    lease=script_rewrite_lease,
-                    service=GEMINI_REWRITE_SERVICE if rewrite_work.primary else "rewrite",
-                )
-                submission_started = True
-                with external_call_context(
-                    "SCRIPT_REWRITE",
-                    script_rewrite_lease.id,
-                    attempt=script_rewrite_lease.attempt,
-                ):
-                    rewrite_result = perform_script_rewrite_task(
-                        rewrite_work,
-                        on_fallback=lambda: switch_script_rewrite_to_fallback(
-                            conn, lease=rewrite_work.lease
-                        ),
-                    )
-                complete_script_rewrite_task(
-                    conn,
-                    lease=script_rewrite_lease,
-                    result=rewrite_result,
-                )
-            except Exception as exc:
-                fail_script_rewrite_task(
-                    conn,
-                    lease=script_rewrite_lease,
-                    cause=exc,
-                    submission_started=submission_started,
-                )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        script_from_audio_lease = acquire_script_from_audio_task(conn, worker_id=worker_id)
-        if script_from_audio_lease is not None:
-            _run_audio_lease(
-                script_from_audio_lease,
-                storage=storage,
-                connection=lambda: _sqlite_audio_connection(conn),
-            )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        reconcile_lease = acquire_generation_reconcile_operation(
-            conn,
-            worker_id=worker_id,
+
+def _run_view(
+    task: BusinessRow, storage: StorageAdapter, provider: CharacterImageProvider | None
+) -> None:
+    result: views.CharacterImageResult | None = None
+    stored_key: str | None = None
+    asset_id = str(uuid4())
+
+    def storage_error(exc: Exception) -> views.CharacterImageProviderFailed:
+        logger.warning("Character storage failed task=%s: %s", task["id"], type(exc).__name__)
+        return views.CharacterImageProviderFailed(
+            "CHARACTER_STORAGE_UNAVAILABLE",
+            "character source or output storage is unavailable",
+            retriable=True,
         )
-        if reconcile_lease is not None:
-            reconcile_work = None
-            reconcile_outcome = None
-            try:
-                reconcile_work = prepare_generation_reconcile_operation(
-                    conn,
-                    lease=reconcile_lease,
-                    provider_factory=lambda active_conn, provider_name: (
-                        reconcile_provider
-                        or h3_provider_for_task(
-                            active_conn, provider_name, task_id=reconcile_lease.task_id
-                        )
-                    ),
-                )
-                reconcile_outcome = perform_generation_reconcile_operation(
-                    reconcile_work,
-                    storage=generation_storage or storage,
-                    first_frame_storage=first_frame_storage or storage,
-                    visual_quality_inspector=first_frame_quality_inspector,
-                    video_frame_extractor=video_frame_extractor,
-                )
-                complete_generation_reconcile_operation(
-                    conn,
-                    work=reconcile_work,
-                    outcome=reconcile_outcome,
-                )
-            except Exception as exc:
-                fail_generation_reconcile_operation(
-                    conn,
-                    lease=reconcile_lease,
-                    cause=exc,
-                )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        if _run_source_frame_once(
-            conn,
-            worker_id=worker_id,
-            storage=storage,
-            extractor=source_frame_extractor,
-            quality_inspector=source_frame_quality_inspector,
-            shared_inspector=first_frame_quality_inspector,
-        ):
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        first_frame_lease = acquire_first_frame_task(conn, worker_id=worker_id)
-        if first_frame_lease is not None:
-            from app import replica_pipeline as _rp
 
-            if not _pipeline_submission_allowed(
+    def prepare(conn: BusinessConnection) -> _Perform:
+        uri = views.view_source_uri(conn, task)
+        return partial(perform, uri, views.view_object_key(task, asset_id))
+
+    def perform(source_uri: str, key: str) -> _Publish:
+        nonlocal result, stored_key
+        request = views.load_character_image_request(storage, task, source_uri)
+        with _worker_transaction() as conn:
+            views.require_view_access(conn, task)
+            selected = views.resolve_character_image_provider(
+                conn, provider=provider, provider_name=str(task["provider"])
+            )
+            cost_id = begin_operation_cost(
                 conn,
-                domain=_rp.INTENT_DOMAIN_FIRST_FRAME,
-                sub_task_id=first_frame_lease.id,
-                attempt=first_frame_lease.attempt,
-            ):
-                hold_first_frame_task_submission(conn, lease=first_frame_lease)
-                processed += 1
-                processed_round = True
-                if max_tasks is not None and processed >= max_tasks:
-                    return processed
-                continue
-            submission_started = False
-            stored = None
-            work = None
+                source_type="character_generation_task",
+                source_id=f"{request.task_id}:{request.attempt}",
+                subject="character_sheet_image",
+                user_id=str(task["created_by"]),
+                metadata={"view_type": request.view_type},
+            )
 
-            def mark_submission_started() -> None:
-                nonlocal submission_started
-                submission_started = True
-
-            def mark_submission_completed() -> None:
-                # The next step archives the paid output and writes a durable
-                # checkpoint before quality inspection begins.
-                return
-
-            def renew_first_frame_lease(*, quality_phase: bool = False) -> None:
-                renew_image_task_lease(
-                    conn,
-                    table="first_frame_tasks",
-                    lease=first_frame_lease,
-                    lease_minutes=3 if quality_phase else 30,
-                )
-
-            def persist_first_frame_checkpoint(candidates: list[Any]) -> None:
-                save_first_frame_task_checkpoint(
-                    conn,
-                    lease=first_frame_lease,
-                    candidates=candidates,
-                )
-
-            def persist_first_frame_submission(submission: dict[str, object]) -> None:
-                save_first_frame_provider_submission(
-                    conn, lease=first_frame_lease, submission=submission
-                )
-
-            try:
-                prepared = prepare_first_frame_task(
-                    conn,
-                    lease=first_frame_lease,
-                    provider=image_provider or get_image_provider(conn),
-                    quality_inspector=first_frame_quality_inspector,
-                    quality_inspector_factory=lambda: get_first_frame_quality_inspector(conn),
-                )
-                record_image_task_provider(
-                    conn,
-                    table="first_frame_tasks",
-                    lease=first_frame_lease,
-                    provider=prepared.provider.provider_name,
-                    model=prepared.plan.model,
-                )
-                submission_started = prepared.provider_submission is not None
-                with (
-                    billing_context(first_frame_lease.id),
-                    external_call_context(
-                        "FIRST_FRAME_IMAGE",
-                        first_frame_lease.id,
-                        attempt=first_frame_lease.attempt,
-                    ),
-                ):
-                    work, stored = run_first_frame_task_outside_transaction(
-                        prepared,
-                        storage=first_frame_storage or storage,
-                        before_provider_call=mark_submission_started,
-                        after_provider_call=mark_submission_completed,
-                        heartbeat=renew_first_frame_lease,
-                        quality_heartbeat=lambda: renew_first_frame_lease(quality_phase=True),
-                        checkpoint_candidates=persist_first_frame_checkpoint,
-                        save_provider_submission=persist_first_frame_submission,
+        try:
+            result = selected.generate_view(request)
+        finally:
+            # 供应商成本与客户交付分开提交，质检、失租或发布回滚都不能抹掉真实产量。
+            for retry in (False, True):
+                try:
+                    with _worker_transaction() as conn:
+                        complete_operation_cost(
+                            conn, record_id=cost_id, usage_amount=1 if result else None
+                        )
+                    break
+                except psycopg.OperationalError:
+                    if retry:
+                        raise
+                    # 只重放同一条幂等记账，不能重调供应商。
+                    logger.warning(
+                        "Retrying character cost write task=%s", task["id"], exc_info=True
                     )
-                complete_first_frame_task(
-                    conn,
-                    prepared=prepared,
-                    work=work,
-                    stored=stored,
-                )
-            except Exception as exc:
-                log_image_task_failure("first_frame_tasks", first_frame_lease, exc)
-                if stored is not None and work is not None:
-                    from app.first_frames import delete_created_first_frames
+        image, quality = views.inspect_view(result, request)
+        with _worker_transaction() as conn:
+            views.require_view_access(conn, task)
+        try:
+            stored = storage.put_object(key, image.content, content_type=image.content_type)
+        except (OSError, StorageBackendUnavailable, ValueError) as exc:
+            raise storage_error(exc) from exc
+        stored_key = key
 
-                    delete_created_first_frames(
-                        first_frame_storage or storage,
-                        stored.created_assets,
-                        actor_id=work.actor.id,
-                    )
-                fail_image_task(
-                    conn,
-                    table="first_frame_tasks",
-                    lease=first_frame_lease,
-                    cause=exc,
-                    submission_started=submission_started,
-                )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        character_sheet_lease = acquire_character_sheet_task(conn, worker_id=worker_id)
-        if character_sheet_lease is not None:
-            submission_started = False
-            try:
-                prepared_sheet = prepare_character_sheet_task(
-                    conn,
-                    lease=character_sheet_lease,
-                    storage=storage,
-                    provider=image_provider or get_character_sheet_image_provider(conn),
-                    quality_inspector=(
-                        first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
-                    ),
-                )
-                record_image_task_provider(
-                    conn,
-                    table="character_sheet_tasks",
-                    lease=character_sheet_lease,
-                    provider=prepared_sheet.provider.provider_name,
-                    model=prepared_sheet.model,
-                )
-                submission_started = True
-                with external_call_context(
-                    "CHARACTER_SHEET_IMAGE",
-                    character_sheet_lease.id,
-                    attempt=character_sheet_lease.attempt,
-                ):
-                    sheet_generation = perform_character_sheet_task(prepared_sheet)
-                renew_image_task_lease(
-                    conn,
-                    table="character_sheet_tasks",
-                    lease=character_sheet_lease,
-                )
-                with external_call_context(
-                    "CHARACTER_SHEET_QUALITY",
-                    character_sheet_lease.id,
-                    attempt=character_sheet_lease.attempt,
-                ):
-                    sheet_generation = inspect_character_sheet_task(
-                        prepared_sheet, sheet_generation
-                    )
-                complete_character_sheet_task(
-                    conn,
-                    prepared=prepared_sheet,
-                    generation=sheet_generation,
-                    storage=storage,
-                )
-            except Exception as exc:
-                log_image_task_failure("character_sheet_tasks", character_sheet_lease, exc)
-                fail_image_task(
-                    conn,
-                    table="character_sheet_tasks",
-                    lease=character_sheet_lease,
-                    cause=exc,
-                    submission_started=submission_started,
-                )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        if not processed_round:
-            break
-    return processed
+        def publish(conn: BusinessConnection) -> None:
+            views.publish_character_view(
+                conn,
+                task=task,
+                result=image,
+                auto_quality=quality,
+                core_asset_id=asset_id,
+                stored=stored,
+            )
+
+        return publish
+
+    def fail(exc: Exception) -> None:
+        if stored_key is not None:
+            views.delete_character_object_quietly(storage, stored_key)
+        if isinstance(
+            exc, (views.CharacterImageProviderFailed, views.CharacterGenerationLeaseLost)
+        ):
+            error = exc
+        elif result is None and isinstance(
+            exc, (KeyError, OSError, StorageBackendUnavailable, ValueError)
+        ):
+            error = storage_error(exc)
+        else:
+            raise exc
+        with _worker_transaction() as conn:
+            views.fail_character_view(conn, task, error, result)
+
+    with external_call_context(
+        "CHARACTER_VIEW_IMAGE", str(task["id"]), attempt=int(task["attempt"])
+    ):
+        _execute_media(prepare, fail)
+
+
+def _video_delivery(
+    lease: dict[str, Any], result_url: str, output_seconds: float | None = None
+) -> _Publish:
+    def publish(conn: BusinessConnection) -> tuple[str, str]:
+        finalize_generation_direct_result(
+            conn,
+            lease=lease,
+            result_url=result_url,
+            output_seconds=output_seconds
+            if output_seconds is not None
+            else lease.get("actual_output_seconds"),
+        )
+        return str(lease["project_id"]), str(lease["batch_id"])
+
+    return publish
 
 
 def _deliver_pg_generation_result(
     *, lease: dict[str, Any], result_url: str, output_seconds: float | None = None
 ) -> None:
-    # 成片自动核对已停掉（2026-12-19）：拿到结果后在同一个事务里归档并交付，中间没有
-    # 外呼，也就没有「成片已落库、复核未完成」这个需要崩溃恢复的中间状态。
-    with pg_transaction() as raw_conn:
-        conn = BusinessConnection.postgres(raw_conn)
-        if lease["status"] != "ARCHIVING":
-            mark_generation_task_archiving(conn, lease=lease, result_url=result_url)
-        finalize_generation_direct_result(
-            conn,
-            lease=lease,
-            output_seconds=output_seconds
-            if output_seconds is not None
-            else lease.get("actual_output_seconds"),
+    with _worker_transaction() as conn:
+        parent = _video_delivery(lease, result_url, output_seconds)(conn)
+    if parent is not None:
+        _wake_replica_parent(*parent)
+
+
+def _submit_video(lease: dict[str, Any], work: GenerationSubmissionWork) -> _Publish | None:
+    if subject := lease.get("cost_rate_subject_snapshot"):
+        with _worker_transaction() as conn:
+            begin_operation_cost(
+                conn,
+                source_type="generation_task",
+                source_id=f"{lease['id']}:{lease['attempt']}",
+                subject=str(subject),
+                user_id=str(lease["created_by_user_id"]),
+                generation_task_id=str(lease["id"]),
+            )
+    created_id: str | None = None
+    provider = work.provider
+
+    def persist(provider_task_id: str) -> None:
+        nonlocal created_id
+        # 落库失败时仍要带着已受理的任务号进入核对，禁止重发。
+        created_id = provider_task_id
+        with _worker_transaction() as conn:
+            mark_generation_task_running(
+                conn,
+                lease=lease,
+                provider_task_id=provider_task_id,
+                provider_request=work.provider_request,
+                release_lease=isinstance(provider, MetasoH3Provider),
+            )
+
+    def uncertain(message: str, receipt: str | None) -> _Publish:
+        return partial(
+            mark_task_submission_uncertain, lease=lease, message=message, provider_task_id=receipt
         )
+
+    try:
+        if isinstance(provider, MetasoH3Provider):
+            provider.task_created_observer = persist
+            provider.submit_image_to_video(work.provider_request)
+            return None
+        result = provider.create_image_to_video(work.provider_request)
+        persist(result.provider_task_id)
+    except SubmissionUncertain as exc:
+        return uncertain(str(exc), created_id)
+    except H3ProviderFailed as exc:
+        if (
+            isinstance(provider, MetasoH3Provider)
+            and exc.provider_task_id is not None
+            and not exc.terminal
+        ):
+            return uncertain("Provider submission needs reconciliation.", exc.provider_task_id)
+        return partial(
+            mark_task_provider_failed,
+            lease=lease,
+            provider_task_id=exc.provider_task_id,
+            submission_rejected=is_submission_rejection(exc),
+        )
+    except Exception:
+        if created_id is None:
+            raise
+        return uncertain("Provider task was created but persistence failed.", created_id)
+    return _video_delivery(lease, result.result_url, result.output_seconds)
+
+
+def _poll_video(lease: dict[str, Any], provider: H3Provider) -> _Publish:
+    receipt = str(lease["provider_task_id"])
+    retry = partial(reschedule_generation_poll, lease=lease, delay_seconds=15)
+    failed = partial(mark_task_provider_failed, lease=lease, provider_task_id=receipt)
+    try:
+        query = provider.query_image_to_video(receipt)
+    except H3ProviderFailed as exc:
+        return (
+            partial(failed, provider_reason=exc.provider_reason or str(exc))
+            if exc.terminal
+            else retry
+        )
+
+    if query.status == "RUNNING":
+        return partial(reschedule_generation_poll, lease=lease)
+    if query.status in {"FAILED", "CANCELLED"}:
+        return partial(failed, provider_reason=query.failure_reason)
+    if query.result_url is None:
+        return retry
+    return _video_delivery(lease, query.result_url, query.output_seconds)
+
+
+def _submission_allowed(
+    domain: str,
+    task_id: str,
+    attempt: int,
+    *,
+    on_drain: Callable[[BusinessConnection], None],
+    on_hold: Callable[[BusinessConnection], None],
+) -> bool:
+    """先提交父行锁下的发送意图，再允许外呼。手工任务没有父编排。"""
+    from app import replica_pipeline as rp
+
+    with _worker_transaction() as conn:
+        parent = rp.pipeline_id_for_sub_task(conn, domain=domain, sub_task_id=task_id)
+        if parent is None or rp.issue_submit_intent(
+            conn, pipeline_id=parent, sub_task_id=task_id, domain=domain, attempt=attempt
+        ):
+            return True
+    # 拒绝后重新读取父状态。只有排空或终态可以释放预占，挂起要等待恢复。
+    with _worker_transaction() as conn:
+        status = rp.pipeline_status_of(conn, parent)
+        if status == rp.STATUS_DRAINING or status in rp.TERMINAL_STATUSES:
+            on_drain(conn)
+        else:
+            on_hold(conn)
+    return False
 
 
 def _run_pg_generation_step(
     *,
     lease: dict[str, Any],
-    storage: StorageAdapter,
     first_frame_storage: StorageAdapter,
     provider_override: H3Provider | None = None,
-    visual_quality_inspector: FirstFrameQualityInspector | None = None,
-    video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
 ) -> None:
-    """Run exactly one recoverable generation state transition.
+    from app.replica_pipeline import INTENT_DOMAIN_GENERATION
 
-    Every database mutation is fenced by its own short ``pg_transaction``.
-    Provider POST/query and input object storage calls deliberately happen
-    between those transactions, so a slow vendor can never exhaust the API
-    connection pool or make the desktop appear offline.
-    """
-
-    task_id = str(lease["id"])
     status = str(lease["status"])
-
-    # Legacy archive-retry rows are claimed as SUBMITTING by the shared queue
-    # acquisition SQL.  They already have a paid result URL, so move directly
-    # to ARCHIVING and never issue another create call.
-    if (
+    # 历史归档和付费重试只做交付，不再依赖供应商配置。
+    if status == "ARCHIVING" or (
         status == "SUBMITTING"
         and lease.get("archive_status") == "ARCHIVE_FAILED"
         and lease.get("provider_result_url")
     ):
         _deliver_pg_generation_result(lease=lease, result_url=str(lease["provider_result_url"]))
         return
-    elif status == "SUBMITTING":
-        # M6b #1：付费提交前签发发送意图（父行锁内线性化）；无意图不得调用供应商。
-        from app import replica_pipeline as _rp
-
-        with pg_transaction() as raw_conn:
-            fence_conn = BusinessConnection.postgres(raw_conn)
-            fence_pipeline_id = _rp.pipeline_id_for_sub_task(
-                fence_conn,
-                domain=_rp.INTENT_DOMAIN_GENERATION,
-                sub_task_id=task_id,
-            )
-            fence_allowed = fence_pipeline_id is None or _rp.issue_submit_intent(
-                fence_conn,
-                pipeline_id=fence_pipeline_id,
-                sub_task_id=task_id,
-                domain=_rp.INTENT_DOMAIN_GENERATION,
-                attempt=int(lease["attempt"]),
-            )
-        if not fence_allowed:
-            # fence_allowed=False 蕴含 fence_pipeline_id 非空（无归属任务直接放行）。
-            assert fence_pipeline_id is not None
-            with pg_transaction() as raw_conn:
-                fence_conn = BusinessConnection.postgres(raw_conn)
-                fence_parent = _rp.pipeline_status_of(fence_conn, fence_pipeline_id)
-                # DRAINING/终态：无意图=确定未发送，终态 + 预占释放（r6#3，与
-                # 批次取消同款结算）；挂起：hold 等开关恢复。
-                if fence_parent == _rp.STATUS_DRAINING or fence_parent in _rp.TERMINAL_STATUSES:
-                    cancel_generation_task_on_drain(fence_conn, lease=lease)
-                else:
-                    hold_generation_task_submission(fence_conn, lease=lease)
-            return
-        try:
-            with pg_transaction() as raw_conn:
-                conn = BusinessConnection.postgres(raw_conn)
-                work = prepare_generation_submission(
-                    conn,
-                    lease=lease,
-                    first_frame_storage=first_frame_storage,
-                    provider=provider_override,
-                )
-        except H3ProviderSettingsUnavailable:
-            with pg_transaction() as raw_conn:
-                mark_task_provider_settings_unavailable(
-                    BusinessConnection.postgres(raw_conn),
-                    lease=lease,
-                )
-            return
-        except ProviderRequestContractError:
-            # 参数违反供应商契约（如存量 T2V+adaptive），单独归类，
-            # 避免误标为首帧 URL 签名失败误导排障。
-            with pg_transaction() as raw_conn:
-                mark_task_provider_request_contract_failed(
-                    BusinessConnection.postgres(raw_conn),
-                    lease=lease,
-                )
-            return
-        except (StorageBackendUnavailable, StoragePermissionError, ValueError):
-            with pg_transaction() as raw_conn:
-                mark_task_first_frame_url_sign_failed(
-                    BusinessConnection.postgres(raw_conn),
-                    lease=lease,
-                )
-            return
-
-        with pg_transaction() as raw_conn:
-            cost_conn = BusinessConnection.postgres(raw_conn)
-            cost_task = cost_conn.execute(
-                "SELECT cost_rate_subject_snapshot FROM generation_tasks WHERE id=%s", (task_id,)
-            ).fetchone()
-            if cost_task and cost_task[0]:
-                begin_operation_cost(
-                    cost_conn,
-                    source_type="generation_task",
-                    source_id=f"{task_id}:{lease['attempt']}",
-                    subject=str(cost_task[0]),
-                    generation_task_id=task_id,
-                )
-        if isinstance(work.provider, MetasoH3Provider):
-            created_task_ids: list[str] = []
-
-            def persist_created_task(provider_task_id: str) -> None:
-                created_task_ids.append(provider_task_id)
-                with pg_transaction() as raw_conn:
-                    mark_generation_task_running(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=lease,
-                        provider_task_id=provider_task_id,
-                        provider_request=work.provider_request,
-                    )
-
-            work.provider.task_created_observer = persist_created_task
-            try:
-                work.provider.submit_image_to_video(work.provider_request)
-            except SubmissionUncertain as exc:
-                with pg_transaction() as raw_conn:
-                    mark_task_submission_uncertain(
-                        BusinessConnection.postgres(raw_conn),
-                        task_id=task_id,
-                        message=str(exc),
-                        provider_task_id=created_task_ids[-1] if created_task_ids else None,
-                    )
-            except H3ProviderFailed as exc:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    if exc.provider_task_id is not None and not exc.terminal:
-                        mark_task_submission_uncertain(
-                            conn,
-                            task_id=task_id,
-                            message="Provider submission needs reconciliation.",
-                            provider_task_id=exc.provider_task_id,
-                        )
-                    else:
-                        mark_task_provider_failed(
-                            conn,
-                            lease=lease,
-                            provider_task_id=exc.provider_task_id,
-                            submission_rejected=is_submission_rejection(exc),
-                        )
-            except Exception:
-                # If the provider id was observed but its persistence callback
-                # failed, quarantine with that id.  A later reconciliation may
-                # recover it, while an automatic paid resubmit is forbidden.
-                if created_task_ids:
-                    with pg_transaction() as raw_conn:
-                        mark_task_submission_uncertain(
-                            BusinessConnection.postgres(raw_conn),
-                            task_id=task_id,
-                            message="Provider task was created but persistence failed.",
-                            provider_task_id=created_task_ids[-1],
-                        )
-                    return
-                raise
-            return
-
-        # Fake/test providers remain synchronous, but all provider and storage
-        # I/O is still outside PostgreSQL transactions.
-        try:
-            result = work.provider.create_image_to_video(work.provider_request)
-        except SubmissionUncertain as exc:
-            with pg_transaction() as raw_conn:
-                mark_task_submission_uncertain(
-                    BusinessConnection.postgres(raw_conn),
-                    task_id=task_id,
-                    message=str(exc),
-                )
-            return
-        except H3ProviderFailed as exc:
-            with pg_transaction() as raw_conn:
-                conn = BusinessConnection.postgres(raw_conn)
-                mark_task_provider_failed(
-                    conn,
-                    lease=lease,
-                    provider_task_id=exc.provider_task_id,
-                    submission_rejected=is_submission_rejection(exc),
-                )
-            return
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
-            mark_generation_task_running(
-                conn,
-                lease=lease,
-                provider_task_id=result.provider_task_id,
-                provider_request=work.provider_request,
-                release_lease=False,
-            )
-        _deliver_pg_generation_result(
-            lease=lease, result_url=result.result_url, output_seconds=result.output_seconds
-        )
+    if status not in {"SUBMITTING", "RUNNING"}:
+        return
+    task_id = str(lease["id"])
+    if status == "SUBMITTING" and not _submission_allowed(
+        INTENT_DOMAIN_GENERATION,
+        task_id,
+        int(lease["attempt"]),
+        on_drain=lambda conn: cancel_generation_task_on_drain(conn, lease=lease),
+        on_hold=lambda conn: hold_generation_task_submission(conn, lease=lease),
+    ):
         return
 
-    if status == "RUNNING":
-        provider_task_id = str(lease["provider_task_id"])
-        try:
-            with pg_transaction() as raw_conn:
-                conn = BusinessConnection.postgres(raw_conn)
-                provider = provider_override or h3_provider_for_task(
-                    conn, str(lease["provider"]), task_id=str(lease["id"])
-                )
-        except H3ProviderSettingsUnavailable:
-            with pg_transaction() as raw_conn:
-                reschedule_generation_poll(
-                    BusinessConnection.postgres(raw_conn),
-                    lease=lease,
-                    delay_seconds=60,
-                )
-            return
-        try:
-            query = provider.query_image_to_video(provider_task_id)
-        except H3ProviderFailed as exc:
-            with pg_transaction() as raw_conn:
-                conn = BusinessConnection.postgres(raw_conn)
-                if exc.terminal:
-                    mark_task_provider_failed(
-                        conn,
-                        lease=lease,
-                        provider_task_id=provider_task_id,
-                        provider_reason=exc.provider_reason or str(exc),
-                    )
-                else:
-                    reschedule_generation_poll(conn, lease=lease, delay_seconds=15)
-            return
-        if query.status == "RUNNING":
-            with pg_transaction() as raw_conn:
-                reschedule_generation_poll(BusinessConnection.postgres(raw_conn), lease=lease)
-            return
-        if query.status in {"FAILED", "CANCELLED"}:
-            with pg_transaction() as raw_conn:
-                conn = BusinessConnection.postgres(raw_conn)
-                mark_task_provider_failed(
-                    conn,
-                    lease=lease,
-                    provider_task_id=provider_task_id,
-                    provider_reason=query.failure_reason,
-                )
-            return
-        if query.result_url is None:
-            with pg_transaction() as raw_conn:
-                reschedule_generation_poll(
-                    BusinessConnection.postgres(raw_conn),
-                    lease=lease,
-                    delay_seconds=15,
-                )
-            return
-        _deliver_pg_generation_result(
-            lease=lease, result_url=query.result_url, output_seconds=query.output_seconds
+    def prepare(conn: BusinessConnection) -> _Perform:
+        if status == "RUNNING":
+            provider = provider_override or h3_provider_for_task(
+                conn, str(lease["provider"]), task_id=task_id
+            )
+            return partial(_poll_video, lease, provider)
+        work = prepare_generation_submission(
+            conn, lease=lease, first_frame_storage=first_frame_storage, provider=provider_override
         )
-        return
+        return partial(_submit_video, lease, work)
 
-    if status == "ARCHIVING":
-        _deliver_pg_generation_result(lease=lease, result_url=str(lease["provider_result_url"]))
+    def fail(exc: Exception) -> None:
+        if isinstance(exc, H3ProviderSettingsUnavailable):
+            write = (
+                partial(reschedule_generation_poll, lease=lease, delay_seconds=60)
+                if status == "RUNNING"
+                else partial(mark_task_provider_settings_unavailable, lease=lease)
+            )
+        elif status != "SUBMITTING":
+            raise exc
+        elif isinstance(exc, ProviderRequestContractError):
+            write = partial(mark_task_provider_request_contract_failed, lease=lease)
+        elif isinstance(exc, (StorageBackendUnavailable, StoragePermissionError, ValueError)):
+            write = partial(mark_task_first_frame_url_sign_failed, lease=lease)
+        else:
+            raise exc
+        with _worker_transaction() as conn:
+            write(conn)
+
+    _execute_media(prepare, fail, fail_only_before_call=True)
 
 
 _RECONCILE_INTERVAL_ENV = "VIDEO_REPLICA_RECONCILE_INTERVAL_SECONDS"
@@ -1503,11 +1038,546 @@ def _worker_concurrency(cli_value: int | None = None) -> int:
         return 1
 
 
+def _run_video_task(
+    lease: AnalysisTaskLease | ReplicaPromptTaskLease,
+    *,
+    storage: StorageAdapter,
+    analysis_provider: VideoAnalysisProvider | None = None,
+) -> None:
+    family = "replica_prompt" if isinstance(lease, ReplicaPromptTaskLease) else "analysis"
+    cost_id = ""
+    usage: float | None = None
+
+    def record_response() -> None:
+        nonlocal usage
+        # 先记用量，回执事务失败时仍能在失败处理里补记已知成本。
+        usage = 1
+        with _worker_transaction() as conn:
+            complete_operation_cost(conn, record_id=cost_id, usage_amount=1)
+
+    def prepare(conn: BusinessConnection) -> _Perform:
+        nonlocal cost_id
+        work: ReplicaPromptTaskWork | AnalysisTaskWork
+        if isinstance(lease, ReplicaPromptTaskLease):
+            work = prepare_replica_prompt_task(conn, lease=lease, storage=storage)
+        else:
+            work = prepare_analysis_task(
+                conn, lease=lease, storage=storage, provider=analysis_provider
+            )
+        cost_id = begin_operation_cost(
+            conn,
+            source_type=f"{family}_task",
+            source_id=f"{lease.id}:{lease.attempt}",
+            subject="video_analysis_768p",
+            user_id=lease.created_by_user_id,
+            resolution="768P",
+            metadata={"resolution_basis": "default_generation_tier"},
+        )
+        return partial(perform, work)
+
+    def perform(work: ReplicaPromptTaskWork | AnalysisTaskWork) -> _Publish:
+        nonlocal usage
+        with (
+            billing_context(
+                lease.id, user_id=lease.created_by_user_id, source_kind=f"{family}_task"
+            ),
+            external_call_context(family.upper(), lease.id, attempt=lease.attempt),
+        ):
+            if isinstance(work, ReplicaPromptTaskWork):
+                payload = perform_replica_prompt_task(work, on_provider_result=record_response)
+                finish = partial(complete_replica_prompt_task, work=work, payload=payload)
+            else:
+                result = perform_analysis_task(work, on_provider_result=record_response)
+                finish = partial(complete_analysis_task, work=work, result=result)
+        usage = 1
+
+        def publish(conn: BusinessConnection) -> tuple[str, str] | None:
+            complete_operation_cost(conn, record_id=cost_id, usage_amount=usage)
+            finish(conn)
+            return (
+                None if isinstance(lease, ReplicaPromptTaskLease) else (lease.project_id, lease.id)
+            )
+
+        return publish
+
+    def fail(exc: Exception) -> None:
+        with _worker_transaction() as conn:
+            complete_operation_cost(conn, record_id=cost_id, usage_amount=usage)
+            if isinstance(lease, ReplicaPromptTaskLease):
+                fail_replica_prompt_task(conn, lease=lease, cause=exc)
+            else:
+                fail_analysis_task(conn, lease=lease, cause=exc)
+
+    _execute_media(prepare, fail)
+
+
+def _run_viral_import(viral_import_lease: ViralImportLease, storage: StorageAdapter) -> None:
+    viral_import_work = None
+    viral_import_outcome = None
+    viral_import_ready_to_commit = False
+    try:
+        with _worker_transaction() as conn:
+            viral_import_work = prepare_viral_import_task(
+                conn,
+                lease=viral_import_lease,
+                storage=storage,
+            )
+        viral_import_outcome = perform_viral_import_task(viral_import_work)
+        with _worker_transaction() as conn:
+            complete_viral_import_task(
+                conn,
+                lease=viral_import_lease,
+                outcome=viral_import_outcome,
+            )
+            # A lost COMMIT acknowledgement can still mean this asset exists.
+            # Keep its immutable project copy when the transaction outcome is unknown.
+            viral_import_ready_to_commit = True
+    except Exception as exc:
+        if viral_import_outcome is not None and not viral_import_ready_to_commit:
+            discard_viral_import_outcome(
+                storage,
+                outcome=viral_import_outcome,
+                actor_id=viral_import_lease.owner_user_id,
+            )
+        with _worker_transaction() as import_conn:
+            fail_viral_import_task(
+                import_conn,
+                lease=viral_import_lease,
+                cause=exc,
+            )
+    else:
+        _wake_replica_parent(viral_import_lease.project_id, viral_import_lease.id)
+
+
+def _run_oral(
+    oral_lease: OralWorkLease, storage: StorageAdapter, oral_vendor: HiflyClient | None
+) -> bool:
+    # T24：分身/声音在排队期间被删时，提交准备会按租约丢失抛出。这里
+    # 只放弃本条（隔离交给租约到期兜底），不让一条孤儿任务顶穿整轮。
+    try:
+        with _worker_transaction() as conn:
+            prepared_oral = prepare_oral_work(conn, oral_lease)
+    except OralLeaseLostError:
+        logger.warning(
+            "oral work lost before preparation: %s (%s)",
+            oral_lease.record_id,
+            oral_lease.kind,
+        )
+        return False
+    with _worker_transaction() as conn:
+        try:
+            resolved_oral_vendor = oral_vendor or hifly_client_from_settings(conn)
+        except HiflySettingsUnavailable:
+            resolved_oral_vendor = None
+    oral_attempt_id = None
+    if resolved_oral_vendor is not None and prepared_oral.kind.endswith("submit"):
+        from app.usage_billing import begin_source_attempt
+
+        with _worker_transaction() as conn:
+            oral_attempt_id = begin_source_attempt(
+                conn,
+                prepared_oral.record_id,
+                source_kind=prepared_oral.billing_service,
+                user_id=str(prepared_oral.row["owner_user_id"]),
+            )
+    if resolved_oral_vendor is None:
+        oral_result = _oral_settings_failure(prepared_oral.kind)
+    else:
+        oral_result = perform_oral_work(
+            prepared_oral,
+            vendor=resolved_oral_vendor,
+            storage=storage,
+        )
+    if oral_attempt_id:
+        from app.usage_billing import complete_attempt
+
+        if prepared_oral.kind != "task_submit" and oral_result.outcome == "submitted":
+            with _worker_transaction() as conn:
+                complete_attempt(
+                    conn,
+                    attempt_id=oral_attempt_id,
+                    usage=1,
+                )
+        elif oral_result.outcome in {"failed", "uncertain"}:
+            with _worker_transaction() as conn:
+                complete_attempt(
+                    conn,
+                    attempt_id=oral_attempt_id,
+                    usage=None,
+                )
+    try:
+        with _worker_transaction() as conn:
+            finalize_oral_work(
+                conn,
+                lease=prepared_oral,
+                result=oral_result,
+            )
+    except OralLeaseLostError:
+        discard_uncommitted_oral_asset(
+            storage,
+            result=oral_result,
+            actor_id=(str(prepared_oral.row.get("owner_user_id") or "") or None),
+        )
+        logger.warning(
+            "oral worker finalize discarded after lease loss: kind=%s",
+            prepared_oral.kind,
+        )
+    return True
+
+
+def _run_script_rewrite(script_rewrite_lease: ScriptRewriteTaskLease) -> None:
+    submission_started = False
+    try:
+        with _worker_transaction() as conn:
+            rewrite_work = prepare_script_rewrite_task(
+                conn,
+                lease=script_rewrite_lease,
+            )
+        with _worker_transaction() as conn:
+            mark_script_rewrite_submission_started(
+                conn,
+                lease=script_rewrite_lease,
+                service=GEMINI_REWRITE_SERVICE if rewrite_work.primary else "rewrite",
+            )
+        submission_started = True
+
+        def start_rewrite_fallback() -> None:
+            with _worker_transaction() as conn:
+                switch_script_rewrite_to_fallback(conn, lease=rewrite_work.lease)
+
+        with external_call_context(
+            "SCRIPT_REWRITE",
+            script_rewrite_lease.id,
+            attempt=script_rewrite_lease.attempt,
+        ):
+            rewrite_result = perform_script_rewrite_task(
+                rewrite_work, on_fallback=start_rewrite_fallback
+            )
+        with _worker_transaction() as conn:
+            complete_script_rewrite_task(
+                conn,
+                lease=script_rewrite_lease,
+                result=rewrite_result,
+            )
+    except Exception as exc:
+        with _worker_transaction() as conn:
+            fail_script_rewrite_task(
+                conn,
+                lease=script_rewrite_lease,
+                cause=exc,
+                submission_started=submission_started,
+            )
+
+
+def _run_reconcile(lease: ReconcileOperationLease, provider: H3Provider | None) -> None:
+    def prepare(conn: BusinessConnection) -> _Perform:
+        work = prepare_generation_reconcile_operation(
+            conn,
+            lease=lease,
+            provider_factory=lambda active, name: (
+                provider or h3_provider_for_task(active, name, task_id=lease.task_id)
+            ),
+        )
+
+        def perform() -> _Publish:
+            with (
+                billing_context(
+                    lease.task_id, user_id=work.created_by_user_id, source_kind="video"
+                ),
+                external_call_context("VIDEO", lease.task_id, attempt=lease.attempt),
+            ):
+                outcome = perform_generation_reconcile_operation(work)
+
+            def publish(conn: BusinessConnection) -> None:
+                complete_generation_reconcile_operation(conn, work=work, outcome=outcome)
+
+            return publish
+
+        return perform
+
+    def fail(exc: Exception) -> None:
+        with _worker_transaction() as conn:
+            fail_generation_reconcile_operation(conn, lease=lease, cause=exc)
+
+    _execute_media(prepare, fail)
+
+
+@dataclass
+class _ImageAttempt:
+    """外呼回执、上游实际产量和客户交付是三个不同的事实。"""
+
+    table: ImageTaskTable
+    lease: ImageTaskLease
+    cost_id: str = ""
+    usage: int | None = None
+    started: bool = False
+    has_receipt: bool = False
+    calls: int = 0
+
+    def begin_cost(self, conn: BusinessConnection) -> None:
+        if self.cost_id:
+            complete_operation_cost(conn, record_id=self.cost_id, usage_amount=None)
+        self.calls += 1
+        source_id = f"{self.lease.id}:{self.lease.attempt}"
+        frame = self.table == "first_frame_tasks"
+        self.cost_id = begin_operation_cost(
+            conn,
+            source_type="first_frame_task" if frame else "character_sheet_task",
+            source_id=f"{source_id}:{self.calls}" if frame else source_id,
+            subject="first_frame_image" if frame else "character_sheet_image",
+            user_id=self.lease.created_by_user_id,
+        )
+
+    def before_frame_call(self) -> None:
+        with _worker_transaction() as conn:
+            self.begin_cost(conn)
+        self.started = True
+
+    def record_output(self, count: int) -> None:
+        # 首帧落盘和质检可独立重试，先持久化实际产量。
+        with _worker_transaction() as conn:
+            complete_operation_cost(conn, record_id=self.cost_id, usage_amount=count)
+        self.cost_id = ""
+
+    def renew(self, *, quality: bool = False) -> None:
+        with _worker_transaction() as conn:
+            renew_image_task_lease(
+                conn,
+                table=self.table,
+                lease=self.lease,
+                lease_minutes=3 if quality else IMAGE_TASK_LEASE_MINUTES,
+            )
+
+    def checkpoint(self, candidates: list[Any]) -> None:
+        with _worker_transaction() as conn:
+            save_first_frame_task_checkpoint(conn, lease=self.lease, candidates=candidates)
+
+    def save_receipt(self, submission: dict[str, object]) -> None:
+        with _worker_transaction() as conn:
+            save_first_frame_provider_submission(
+                conn, lease=self.lease, submission=submission, cost_record_id=self.cost_id
+            )
+        self.has_receipt = True
+
+    def resume(self, conn: BusinessConnection, receipt: dict[str, object]) -> None:
+        self.has_receipt = self.started = True
+        cost_id = str(receipt["cost_record_id"])
+        row = conn.execute(
+            "SELECT status FROM operation_cost_records WHERE id=%s AND "
+            "source_type='first_frame_task' AND source_id LIKE %s AND user_id=%s",
+            (cost_id, f"{self.lease.id}:%", self.lease.created_by_user_id),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("first-frame receipt cost binding is missing")
+        if row["status"] == "PENDING":
+            self.cost_id = cost_id
+
+    def fail(self, exc: Exception) -> None:
+        with _worker_transaction() as conn:
+            # 无回执的成本只属本次调用，已产出的人物图即使失租也要保留用量。
+            if not self.has_receipt:
+                complete_operation_cost(conn, record_id=self.cost_id, usage_amount=self.usage)
+            fail_image_task(
+                conn,
+                table=self.table,
+                lease=self.lease,
+                cause=exc,
+                submission_started=self.started,
+                receipt_cost_id=self.cost_id if self.has_receipt else "",
+            )
+
+
+def _run_image_task(
+    table: ImageTaskTable,
+    lease: ImageTaskLease,
+    storage: StorageAdapter,
+    provider: ImageProvider | None,
+    inspector: FirstFrameQualityInspector | None,
+) -> None:
+    attempt = _ImageAttempt(table, lease)
+    cleanup: Callable[[], None] | None = None
+
+    def prepare(conn: BusinessConnection) -> _Perform:
+        if table == "first_frame_tasks":
+            frame = prepare_first_frame_task(
+                conn,
+                lease=lease,
+                provider=provider or get_image_provider(conn),
+                quality_inspector=inspector,
+                quality_inspector_factory=lambda: get_first_frame_quality_inspector(conn),
+            )
+            record_image_task_provider(
+                conn,
+                table=table,
+                lease=lease,
+                provider=frame.provider.provider_name,
+                model=frame.plan.model,
+            )
+            if frame.provider_submission is not None:
+                attempt.resume(conn, frame.provider_submission)
+            return partial(perform_frame, frame)
+
+        sheet = prepare_character_sheet_task(
+            conn,
+            lease=lease,
+            storage=storage,
+            provider=provider or get_character_sheet_image_provider(conn),
+            quality_inspector=inspector or get_first_frame_quality_inspector(conn),
+        )
+        record_image_task_provider(
+            conn, table=table, lease=lease, provider=sheet.provider.provider_name, model=sheet.model
+        )
+        attempt.begin_cost(conn)
+        return partial(perform_sheet, sheet)
+
+    def perform_sheet(sheet: CharacterSheetTaskPrepared) -> _Publish:
+        attempt.started = True
+        with external_call_context("CHARACTER_SHEET_IMAGE", lease.id, attempt=lease.attempt):
+            generation = perform_character_sheet_task(sheet)
+        attempt.usage = 1
+        attempt.renew()
+        with external_call_context("CHARACTER_SHEET_QUALITY", lease.id, attempt=lease.attempt):
+            generation = inspect_character_sheet_task(sheet, generation)
+
+        def publish_sheet(conn: BusinessConnection) -> None:
+            complete_operation_cost(conn, record_id=attempt.cost_id, usage_amount=attempt.usage)
+            complete_character_sheet_task(
+                conn, prepared=sheet, generation=generation, storage=storage
+            )
+
+        return publish_sheet
+
+    def perform_frame(frame: FirstFrameTaskPrepared) -> _Publish:
+        nonlocal cleanup
+        with (
+            billing_context(lease.id, user_id=lease.created_by_user_id, source_kind="first_frame"),
+            external_call_context("FIRST_FRAME_IMAGE", lease.id, attempt=lease.attempt),
+        ):
+            work, stored = run_first_frame_task_outside_transaction(
+                frame,
+                storage=storage,
+                before_provider_call=attempt.before_frame_call,
+                on_generated_images=attempt.record_output,
+                heartbeat=attempt.renew,
+                quality_heartbeat=lambda: attempt.renew(quality=True),
+                checkpoint_candidates=attempt.checkpoint,
+                save_provider_submission=attempt.save_receipt,
+            )
+
+        def discard() -> None:
+            delete_created_first_frames(storage, stored.created_assets, actor_id=work.actor.id)
+
+        cleanup = discard
+
+        def publish_frame(conn: BusinessConnection) -> tuple[str, str]:
+            complete_first_frame_task(conn, prepared=frame, work=work, stored=stored)
+            return frame.plan.project_id, lease.id
+
+        return publish_frame
+
+    def fail(exc: Exception) -> None:
+        log_image_task_failure(table, lease, exc)
+        _sleep_rate_limit_backoff(exc, lease)
+        if attempt.has_receipt:
+            _sleep_quality_inspector_backoff(exc, lease)
+        if cleanup is not None:
+            cleanup()
+        attempt.fail(exc)
+
+    _execute_media(prepare, fail)
+
+
+def _run_maintenance() -> None:
+    from app.usage_billing import reconcile_operations
+
+    # 对账是兜底维护，不是任务路径。旧实现放在循环顶部无条件执行，空转时
+    # 每个 worker 每秒扫一遍 11 张表，多实例还会成倍重复。现在按周期节流，
+    # 并用事务级 advisory lock 保证同一时刻全集群只有一个 worker 真正在跑；
+    # 拿不到锁说明别人正在对账，本轮直接跳过。
+    if _reconcile_due():
+        with _worker_transaction() as reconcile_conn:
+            if reconcile_conn.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s))",
+                (_RECONCILE_LOCK_NAMESPACE,),
+            ).fetchone()[0]:
+                reconcile_operations(reconcile_conn)
+                # 卡单核对队列（T40）：reconcile 资格条件之外的悬留预留
+                # （成功缺时长、未知超时、孤儿源）在这里入队、重查与升级；
+                # 与主扫描共用节流和 advisory lock，避免双跑。
+                from app.billing_reconciliation import (
+                    enqueue_stuck_billing_operations,
+                    process_reconciliation_items,
+                )
+
+                enqueue_stuck_billing_operations(reconcile_conn)
+                process_reconciliation_items(reconcile_conn)
+                # UNCERTAIN 自动处置（2026-11-11 极简化 WP-C）：超阈值的转写/改写
+                # 不确定任务自动重开新一轮计费（先收口旧轮防双扣，逐候选
+                # SAVEPOINT 隔离），与主扫描共用节流和 advisory lock。
+                from app.uncertain_auto_reopen import (
+                    read_uncertain_auto_reopen_params,
+                    reopen_uncertain_script_from_audio_tasks,
+                    reopen_uncertain_script_rewrite_tasks,
+                )
+
+                params = read_uncertain_auto_reopen_params(reconcile_conn)
+                reopen_uncertain_script_from_audio_tasks(
+                    reconcile_conn,
+                    threshold_minutes=params["threshold_minutes"],
+                    max_reopens=params["max_reopens"],
+                )
+                reopen_uncertain_script_rewrite_tasks(
+                    reconcile_conn,
+                    threshold_minutes=params["threshold_minutes"],
+                    max_reopens=params["max_reopens"],
+                )
+    # 待支付充值订单兜底（2026-11-15 审计 M3）：查单补账 + 过期关闭。
+    # compose 部署没有 systemd maintenance timer，CLI 版 sweep 在生产从未
+    # 跑过，挂单 8 天无人处理；这里挂进常驻循环，按自己的周期节流。外呼
+    # 支付网关期间不持事务，函数内部自管 autocommit 连接与会话级锁。
+    if _recharge_sweep_due():
+        _run_recharge_order_sweep_once()
+
+
+class _Claim[T](Protocol):
+    def __call__(self, conn: BusinessConnection, /, *, worker_id: str) -> T | None: ...
+
+
+# 只排除整组空队列。过期回收也会写库，不能只找可立即领取的任务。
+# 时限、权限、容量及租约仍由各域在认领事务内判断。
+_FOLLOW_UP_WORK = """
+    SELECT 1 FROM character_generation_tasks WHERE %s AND status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM analysis_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM replica_prompt_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM script_rewrite_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM script_from_audio_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM generation_task_operations
+    WHERE action = 'RECONCILE' AND result_status = 'PENDING'
+    UNION ALL
+    SELECT 1 FROM source_frame_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM first_frame_tasks WHERE status IN ('PENDING', 'RUNNING')
+    UNION ALL
+    SELECT 1 FROM character_sheet_tasks
+    WHERE status IN ('PENDING', 'RUNNING', 'SUBMISSION_UNCERTAIN')
+    LIMIT 1
+"""
+
+
+def _has_follow_up_work(*, include_views: bool = True) -> bool:
+    with _worker_transaction() as conn:
+        return conn.execute(_FOLLOW_UP_WORK, (include_views,)).fetchone() is not None
+
+
 def run_pg_worker_once(
     *,
     worker_id: str,
     storage: StorageAdapter,
-    generation_storage: StorageAdapter | None = None,
     first_frame_storage: StorageAdapter | None = None,
     character_provider: CharacterImageProvider | None = None,
     analysis_provider: VideoAnalysisProvider | None = None,
@@ -1516,7 +1586,6 @@ def run_pg_worker_once(
     first_frame_quality_inspector: FirstFrameQualityInspector | None = None,
     source_frame_extractor: SourceFrameExtractor | None = None,
     source_frame_quality_inspector: SourceFrameQualityInspector | None = None,
-    video_frame_extractor: Callable[[bytes], list[ImageInput]] | None = None,
     oral_vendor: HiflyClient | None = None,
     max_tasks: int | None = None,
 ) -> int:
@@ -1530,224 +1599,48 @@ def run_pg_worker_once(
     """
     if max_tasks is not None and max_tasks < 1:
         raise ValueError("max_tasks must be at least 1")
-    _cleanup_audio_objects(_pg_audio_connection, storage)
+    _cleanup_audio_objects(_worker_transaction, storage)
     # 全自动复刻维护扫描（评审 B-r2#2 接入运行路径）：过期确认 + 开关重开
     # 后的挂起恢复。挂起行按设计不被领取，必须由独立扫描唤醒。
     sweep_replica_pipelines(storage=storage)
-    processed = 0
-    from app.usage_billing import reconcile_operations
+    from app import replica_pipeline as rp
+    from app.prompt_optimizer import run_prompt_task
 
-    while True:
-        # 对账是兜底维护，不是任务路径。旧实现放在循环顶部无条件执行，空转时
-        # 每个 worker 每秒扫一遍 11 张表，多实例还会成倍重复。现在按周期节流，
-        # 并用事务级 advisory lock 保证同一时刻全集群只有一个 worker 真正在跑；
-        # 拿不到锁说明别人正在对账，本轮直接跳过。
-        if _reconcile_due():
-            with pg_transaction() as raw_conn:
-                reconcile_conn = BusinessConnection.postgres(raw_conn)
-                if reconcile_conn.execute(
-                    "SELECT pg_try_advisory_xact_lock(hashtext(%s))",
-                    (_RECONCILE_LOCK_NAMESPACE,),
-                ).fetchone()[0]:
-                    reconcile_operations(reconcile_conn)
-                    # 卡单核对队列（T40）：reconcile 资格条件之外的悬留预留
-                    # （成功缺时长、未知超时、孤儿源）在这里入队、重查与升级；
-                    # 与主扫描共用节流和 advisory lock，避免双跑。
-                    from app.billing_reconciliation import (
-                        enqueue_stuck_billing_operations,
-                        process_reconciliation_items,
-                    )
+    def claim[T](acquire: _Claim[T]) -> T | None:
+        with _worker_transaction() as conn:
+            return acquire(conn, worker_id=worker_id)
 
-                    enqueue_stuck_billing_operations(reconcile_conn)
-                    process_reconciliation_items(reconcile_conn)
-                    # UNCERTAIN 自动处置（2026-11-11 极简化 WP-C）：超阈值的转写/改写
-                    # 不确定任务自动重开新一轮计费（先收口旧轮防双扣，逐候选
-                    # SAVEPOINT 隔离），与主扫描共用节流和 advisory lock。
-                    from app.uncertain_auto_reopen import (
-                        read_uncertain_auto_reopen_params,
-                        reopen_uncertain_script_from_audio_tasks,
-                        reopen_uncertain_script_rewrite_tasks,
-                    )
-
-                    params = read_uncertain_auto_reopen_params(reconcile_conn)
-                    reopen_uncertain_script_from_audio_tasks(
-                        reconcile_conn,
-                        threshold_minutes=params["threshold_minutes"],
-                        max_reopens=params["max_reopens"],
-                    )
-                    reopen_uncertain_script_rewrite_tasks(
-                        reconcile_conn,
-                        threshold_minutes=params["threshold_minutes"],
-                        max_reopens=params["max_reopens"],
-                    )
-        processed_round = False
-        # 待支付充值订单兜底（2026-11-15 审计 M3）：查单补账 + 过期关闭。
-        # compose 部署没有 systemd maintenance timer，CLI 版 sweep 在生产从未
-        # 跑过，挂单 8 天无人处理；这里挂进常驻循环，按自己的周期节流。外呼
-        # 支付网关期间不持事务，函数内部自管 autocommit 连接与会话级锁。
-        if _recharge_sweep_due():
-            _run_recharge_order_sweep_once()
-        from app.prompt_optimizer import run_prompt_task
-
-        if run_prompt_task(_pg_audio_connection, worker_id=worker_id, storage=storage):
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        # 全自动复刻编排（评审 B-r3#2）：PG-only 域——每轮领取一条编排任务并
-        # 推进一个阶段（drive 内部按 status 分派 handler，等待/失败/推进收尾
-        # 全在 drive_pipeline_once 完成）。异常不拖垮 worker。
-        with pg_transaction() as raw_conn:
-            replica_lease = _acquire_replica_pipeline_lease(
-                BusinessConnection.postgres(raw_conn), worker_id=worker_id
-            )
-        if replica_lease is not None:
+    def cycle() -> Iterator[int]:
+        # 每类任务每轮至多领取一次。只在事务退出后交回计数，达到限额不预领下一项。
+        if run_prompt_task(_worker_transaction, worker_id=worker_id, storage=storage):
+            yield 1
+        if (replica_lease := claim(_acquire_replica_pipeline_lease)) is not None:
             try:
-                with pg_transaction() as raw_conn:
-                    _drive_replica_pipeline(BusinessConnection.postgres(raw_conn), replica_lease)
+                with _worker_transaction() as conn:
+                    _drive_replica_pipeline(conn, replica_lease)
             except Exception as exc:  # noqa: BLE001 - 编排异常不得拖垮 worker
                 _log_replica_drive_failure(replica_lease, exc)
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            viral_import_lease = acquire_viral_import_task(
-                BusinessConnection.postgres(raw_conn), worker_id=worker_id
-            )
-        if viral_import_lease is not None:
-            viral_import_work = None
-            viral_import_outcome = None
-            viral_import_ready_to_commit = False
-            try:
-                with pg_transaction() as raw_conn:
-                    viral_import_work = prepare_viral_import_task(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=viral_import_lease,
-                        storage=storage,
-                    )
-                viral_import_outcome = perform_viral_import_task(viral_import_work)
-                with pg_transaction() as raw_conn:
-                    complete_viral_import_task(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=viral_import_lease,
-                        outcome=viral_import_outcome,
-                    )
-                    # A lost COMMIT acknowledgement can still mean this asset exists.
-                    # Keep its immutable project copy when the transaction outcome is unknown.
-                    viral_import_ready_to_commit = True
-            except Exception as exc:
-                if viral_import_outcome is not None and not viral_import_ready_to_commit:
-                    discard_viral_import_outcome(
-                        storage,
-                        outcome=viral_import_outcome,
-                        actor_id=viral_import_lease.owner_user_id,
-                    )
-                with pg_transaction() as raw_conn:
-                    import_conn = BusinessConnection.postgres(raw_conn)
-                    fail_viral_import_task(
-                        import_conn,
-                        lease=viral_import_lease,
-                        cause=exc,
-                    )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            oral_lease = claim_oral_work(BusinessConnection.postgres(raw_conn), worker_id=worker_id)
-        if oral_lease is not None:
-            # T24：分身/声音在排队期间被删时，提交准备会按租约丢失抛出。这里
-            # 只放弃本条（隔离交给租约到期兜底），不让一条孤儿任务顶穿整轮。
-            try:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    prepared_oral = prepare_oral_work(conn, oral_lease)
-            except OralLeaseLostError:
-                logger.warning(
-                    "oral work lost before preparation: %s (%s)",
-                    oral_lease.record_id,
-                    oral_lease.kind,
-                )
-                continue
-            with pg_transaction() as raw_conn:
-                conn = BusinessConnection.postgres(raw_conn)
-                try:
-                    resolved_oral_vendor = oral_vendor or hifly_client_from_settings(conn)
-                except HiflySettingsUnavailable:
-                    resolved_oral_vendor = None
-            oral_attempt_id = None
-            if resolved_oral_vendor is not None and prepared_oral.kind.endswith("submit"):
-                from app.usage_billing import begin_source_attempt
-
-                with pg_transaction() as raw_conn:
-                    oral_attempt_id = begin_source_attempt(
-                        BusinessConnection.postgres(raw_conn), prepared_oral.record_id
-                    )
-            if resolved_oral_vendor is None:
-                oral_result = _oral_settings_failure(prepared_oral.kind)
-            else:
-                oral_result = perform_oral_work(
-                    prepared_oral,
-                    vendor=resolved_oral_vendor,
-                    storage=storage,
-                )
-            if oral_attempt_id:
-                from app.usage_billing import complete_attempt
-
-                if prepared_oral.kind != "task_submit" and oral_result.outcome == "submitted":
-                    with pg_transaction() as raw_conn:
-                        complete_attempt(
-                            BusinessConnection.postgres(raw_conn),
-                            attempt_id=oral_attempt_id,
-                            usage=1,
-                        )
-                elif oral_result.outcome in {"failed", "uncertain"}:
-                    with pg_transaction() as raw_conn:
-                        complete_attempt(
-                            BusinessConnection.postgres(raw_conn),
-                            attempt_id=oral_attempt_id,
-                            usage=None,
-                        )
-            try:
-                with pg_transaction() as raw_conn:
-                    finalize_oral_work(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=prepared_oral,
-                        result=oral_result,
-                    )
-            except OralLeaseLostError:
-                discard_uncommitted_oral_asset(
-                    storage,
-                    result=oral_result,
-                    actor_id=(str(prepared_oral.row.get("owner_user_id") or "") or None),
-                )
-                logger.warning(
-                    "oral worker finalize discarded after lease loss: kind=%s",
-                    prepared_oral.kind,
-                )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
-            lease = acquire_generation_continuation_lease(conn, worker_id=worker_id)
-            if lease is None:
-                lease = acquire_generation_task_lease(conn, worker_id=worker_id)
-        if lease is not None:
+            yield 1
+        if (viral := claim(acquire_viral_import_task)) is not None:
+            _run_viral_import(viral, storage)
+            yield 1
+        if (oral := claim(claim_oral_work)) is not None:
+            if not _run_oral(oral, storage, oral_vendor):
+                yield 0  # 准备时租约丢失，重新开始一轮，不占用限额。
+                return
+            yield 1
+        if (lease := claim(acquire_generation_work)) is not None:
             try:
                 with (
-                    billing_context(str(lease["id"])),
+                    billing_context(
+                        str(lease["id"]), user_id=lease["created_by_user_id"], source_kind="video"
+                    ),
                     external_call_context("VIDEO", str(lease["id"]), attempt=lease["attempt"]),
                 ):
                     _run_pg_generation_step(
                         lease=lease,
-                        storage=generation_storage or storage,
                         first_frame_storage=first_frame_storage or storage,
                         provider_override=generation_provider,
-                        visual_quality_inspector=first_frame_quality_inspector,
-                        video_frame_extractor=video_frame_extractor,
                     )
             except GenerationTaskSupersededError:
                 # L1 (M4M5 review): the task gained a paid replacement
@@ -1757,317 +1650,44 @@ def run_pg_worker_once(
                 logger.info(
                     "generation task superseded while running; late terminal write discarded"
                 )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
-            char_lease = acquire_character_generation_task(conn, worker_id=worker_id)
-        if char_lease is not None:
-            with pg_transaction() as raw_conn:
-                conn = BusinessConnection.postgres(raw_conn)
-                if (
-                    run_next_character_generation_task(
-                        conn,
-                        worker_id=worker_id,
-                        provider=character_provider,
-                        storage=storage,
-                        lease=char_lease,
-                    )
-                    is not None
-                ):
-                    processed += 1
-                    processed_round = True
-                    if max_tasks is not None and processed >= max_tasks:
-                        return processed
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
-            analysis_lease = acquire_analysis_task(conn, worker_id=worker_id)
-        if analysis_lease is not None:
-            from app import replica_pipeline as _rp
-
-            with pg_transaction() as raw_conn:
-                fence_conn = BusinessConnection.postgres(raw_conn)
-                fence_pipeline_id = _rp.pipeline_id_for_sub_task(
-                    fence_conn,
-                    domain=_rp.INTENT_DOMAIN_ANALYSIS,
-                    sub_task_id=analysis_lease.id,
-                )
-                fence_allowed = fence_pipeline_id is None or _rp.issue_submit_intent(
-                    fence_conn,
-                    pipeline_id=fence_pipeline_id,
-                    sub_task_id=analysis_lease.id,
-                    domain=_rp.INTENT_DOMAIN_ANALYSIS,
-                    attempt=analysis_lease.attempt,
-                )
-            if not fence_allowed:
-                # fence_allowed=False 蕴含 fence_pipeline_id 非空（无归属任务直接放行）。
-                assert fence_pipeline_id is not None
-                with pg_transaction() as raw_conn:
-                    fence_conn = BusinessConnection.postgres(raw_conn)
-                    fence_parent = _rp.pipeline_status_of(fence_conn, fence_pipeline_id)
-                    # DRAINING/终态：无意图=确定未发送，直接终态释放预占（r6#3）；
-                    # 挂起：hold 等开关恢复。
-                    if fence_parent == _rp.STATUS_DRAINING or fence_parent in _rp.TERMINAL_STATUSES:
-                        cancel_analysis_task_on_drain(fence_conn, lease=analysis_lease)
-                    else:
-                        hold_analysis_task_submission(fence_conn, lease=analysis_lease)
-                processed += 1
-                processed_round = True
-                if max_tasks is not None and processed >= max_tasks:
-                    return processed
-                continue
-            analysis_cost_id = ""
-            analysis_cost_usage: float | None = None
-
-            def record_analysis_response() -> None:
-                nonlocal analysis_cost_usage
-                analysis_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    complete_operation_cost(
-                        BusinessConnection.postgres(raw_conn),
-                        record_id=analysis_cost_id,
-                        usage_amount=1,
-                    )
-
-            try:
-                # Preparation only reads settings/asset state and creates the
-                # short-lived signed URL.  The paid provider call below runs
-                # after this transaction has committed.
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    analysis_work = prepare_analysis_task(
-                        conn,
-                        lease=analysis_lease,
-                        storage=storage,
-                        provider=analysis_provider,
-                    )
-                    analysis_cost_id = begin_operation_cost(
-                        conn,
-                        source_type="analysis_task",
-                        source_id=f"{analysis_lease.id}:{analysis_lease.attempt}",
-                        subject="video_analysis_768p",
-                        user_id=analysis_lease.created_by_user_id,
-                        resolution="768P",
-                        metadata={"resolution_basis": "default_generation_tier"},
-                    )
-                with (
-                    billing_context(analysis_lease.id),
-                    external_call_context(
-                        "ANALYSIS", analysis_lease.id, attempt=analysis_lease.attempt
-                    ),
-                ):
-                    analysis_result = perform_analysis_task(
-                        analysis_work, on_provider_result=record_analysis_response
-                    )
-                analysis_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn,
-                        record_id=analysis_cost_id,
-                        usage_amount=1,
-                    )
-                    complete_analysis_task(
-                        conn,
-                        work=analysis_work,
-                        result=analysis_result,
-                    )
-            except Exception as exc:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn, record_id=analysis_cost_id, usage_amount=analysis_cost_usage
-                    )
-                    fail_analysis_task(conn, lease=analysis_lease, cause=exc)
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
-            prompt_lease = acquire_replica_prompt_task(conn, worker_id=worker_id)
-        if prompt_lease is not None:
-            prompt_cost_id = ""
-            prompt_cost_usage: float | None = None
-
-            def record_prompt_response() -> None:
-                nonlocal prompt_cost_usage
-                prompt_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    complete_operation_cost(
-                        BusinessConnection.postgres(raw_conn),
-                        record_id=prompt_cost_id,
-                        usage_amount=1,
-                    )
-
-            try:
-                # 与拆解同一纪律：prepare 只读配置/素材状态并生成签名 URL，
-                # 付费 provider 调用发生在该事务提交之后。
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    prompt_work = prepare_replica_prompt_task(
-                        conn,
-                        lease=prompt_lease,
-                        storage=storage,
-                    )
-                    prompt_cost_id = begin_operation_cost(
-                        conn,
-                        source_type="replica_prompt_task",
-                        source_id=f"{prompt_lease.id}:{prompt_lease.attempt}",
-                        subject="video_analysis_768p",
-                        user_id=prompt_lease.created_by_user_id,
-                        resolution="768P",
-                        metadata={"resolution_basis": "default_generation_tier"},
-                    )
-                with (
-                    billing_context(prompt_lease.id),
-                    external_call_context(
-                        "REPLICA_PROMPT", prompt_lease.id, attempt=prompt_lease.attempt
-                    ),
-                ):
-                    prompt_payload = perform_replica_prompt_task(
-                        prompt_work, on_provider_result=record_prompt_response
-                    )
-                prompt_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn,
-                        record_id=prompt_cost_id,
-                        usage_amount=1,
-                    )
-                    complete_replica_prompt_task(
-                        conn,
-                        work=prompt_work,
-                        payload=prompt_payload,
-                    )
-            except Exception as exc:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn, record_id=prompt_cost_id, usage_amount=prompt_cost_usage
-                    )
-                    fail_replica_prompt_task(conn, lease=prompt_lease, cause=exc)
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            script_rewrite_lease = acquire_script_rewrite_task(
-                BusinessConnection.postgres(raw_conn),
-                worker_id=worker_id,
-            )
-        if script_rewrite_lease is not None:
-            submission_started = False
-            try:
-                with pg_transaction() as raw_conn:
-                    rewrite_work = prepare_script_rewrite_task(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=script_rewrite_lease,
-                    )
-                with pg_transaction() as raw_conn:
-                    mark_script_rewrite_submission_started(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=script_rewrite_lease,
-                        service=GEMINI_REWRITE_SERVICE if rewrite_work.primary else "rewrite",
-                    )
-                submission_started = True
-
-                def start_rewrite_fallback() -> None:
-                    with pg_transaction() as raw:
-                        switch_script_rewrite_to_fallback(
-                            BusinessConnection.postgres(raw), lease=rewrite_work.lease
-                        )
-
-                with external_call_context(
-                    "SCRIPT_REWRITE",
-                    script_rewrite_lease.id,
-                    attempt=script_rewrite_lease.attempt,
-                ):
-                    rewrite_result = perform_script_rewrite_task(
-                        rewrite_work, on_fallback=start_rewrite_fallback
-                    )
-                with pg_transaction() as raw_conn:
-                    complete_script_rewrite_task(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=script_rewrite_lease,
-                        result=rewrite_result,
-                    )
-            except Exception as exc:
-                with pg_transaction() as raw_conn:
-                    fail_script_rewrite_task(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=script_rewrite_lease,
-                        cause=exc,
-                        submission_started=submission_started,
-                    )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            audio_lease = acquire_script_from_audio_task(
-                BusinessConnection.postgres(raw_conn),
-                worker_id=worker_id,
-            )
-        if audio_lease is not None:
-            _run_audio_lease(audio_lease, storage=storage, connection=_pg_audio_connection)
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            reconcile_lease = acquire_generation_reconcile_operation(
-                BusinessConnection.postgres(raw_conn),
-                worker_id=worker_id,
-            )
-        if reconcile_lease is not None:
-            reconcile_work = None
-            reconcile_outcome = None
-            try:
-                with pg_transaction() as raw_conn:
-                    reconcile_work = prepare_generation_reconcile_operation(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=reconcile_lease,
-                        provider_factory=lambda active_conn, provider_name: (
-                            generation_provider
-                            or h3_provider_for_task(
-                                active_conn, provider_name, task_id=reconcile_lease.task_id
-                            )
-                        ),
-                    )
-                with (
-                    billing_context(reconcile_lease.task_id),
-                    external_call_context(
-                        "VIDEO", reconcile_lease.task_id, attempt=reconcile_lease.attempt
-                    ),
-                ):
-                    reconcile_outcome = perform_generation_reconcile_operation(
-                        reconcile_work,
-                        storage=generation_storage or storage,
-                        first_frame_storage=first_frame_storage or storage,
-                        visual_quality_inspector=first_frame_quality_inspector,
-                        video_frame_extractor=video_frame_extractor,
-                    )
-                with pg_transaction() as raw_conn:
-                    complete_generation_reconcile_operation(
-                        BusinessConnection.postgres(raw_conn),
-                        work=reconcile_work,
-                        outcome=reconcile_outcome,
-                    )
-            except Exception as exc:
-                with pg_transaction() as raw_conn:
-                    fail_generation_reconcile_operation(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=reconcile_lease,
-                        cause=exc,
-                    )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
+            yield 1
+        # 视频认领即使为空也会轮转公平游标。此后再查下游，能看到同轮新任务。
+        if not _has_follow_up_work():
+            return
+        if (character := claim(acquire_character_generation_task)) is not None:
+            _run_view(character, storage, character_provider)
+            yield 1
+            # 出图期间可能有新任务到达。重新查剩余队列，避免为同一人物的下一张图空跑八次认领。
+            if not _has_follow_up_work(include_views=False):
+                return
+        if (analysis := claim(acquire_analysis_task)) is not None:
+            if not _submission_allowed(
+                rp.INTENT_DOMAIN_ANALYSIS,
+                analysis.id,
+                analysis.attempt,
+                on_drain=lambda conn: stop_analysis_task_submission(
+                    conn, lease=analysis, draining=True
+                ),
+                on_hold=lambda conn: stop_analysis_task_submission(
+                    conn, lease=analysis, draining=False
+                ),
+            ):
+                yield 1
+                return
+            _run_video_task(analysis, storage=storage, analysis_provider=analysis_provider)
+            yield 1
+        if (prompt := claim(acquire_replica_prompt_task)) is not None:
+            _run_video_task(prompt, storage=storage)
+            yield 1
+        if (rewrite := claim(acquire_script_rewrite_task)) is not None:
+            _run_script_rewrite(rewrite)
+            yield 1
+        if (audio := claim(acquire_script_from_audio_task)) is not None:
+            _run_audio_lease(audio, storage=storage, connection=_worker_transaction)
+            yield 1
+        if (reconcile := claim(acquire_generation_reconcile_operation)) is not None:
+            _run_reconcile(reconcile, generation_provider)
+            yield 1
         if _run_pg_source_frame_once(
             worker_id=worker_id,
             storage=storage,
@@ -2075,308 +1695,46 @@ def run_pg_worker_once(
             quality_inspector=source_frame_quality_inspector,
             shared_inspector=first_frame_quality_inspector,
         ):
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            first_frame_lease = acquire_first_frame_task(
-                BusinessConnection.postgres(raw_conn), worker_id=worker_id
+            yield 1
+        if (frame := claim(acquire_first_frame_task)) is not None:
+            if not _submission_allowed(
+                rp.INTENT_DOMAIN_FIRST_FRAME,
+                frame.id,
+                frame.attempt,
+                on_drain=lambda conn: cancel_first_frame_task_on_drain(conn, lease=frame),
+                on_hold=lambda conn: hold_first_frame_task_submission(conn, lease=frame),
+            ):
+                yield 1
+                return
+            _run_image_task(
+                "first_frame_tasks",
+                frame,
+                first_frame_storage or storage,
+                image_provider,
+                first_frame_quality_inspector,
             )
-        if first_frame_lease is not None:
-            from app import replica_pipeline as _rp
-
-            with pg_transaction() as raw_conn:
-                fence_conn = BusinessConnection.postgres(raw_conn)
-                fence_pipeline_id = _rp.pipeline_id_for_sub_task(
-                    fence_conn,
-                    domain=_rp.INTENT_DOMAIN_FIRST_FRAME,
-                    sub_task_id=first_frame_lease.id,
-                )
-                fence_allowed = fence_pipeline_id is None or _rp.issue_submit_intent(
-                    fence_conn,
-                    pipeline_id=fence_pipeline_id,
-                    sub_task_id=first_frame_lease.id,
-                    domain=_rp.INTENT_DOMAIN_FIRST_FRAME,
-                    attempt=first_frame_lease.attempt,
-                )
-            if not fence_allowed:
-                # fence_allowed=False 蕴含 fence_pipeline_id 非空（无归属任务直接放行）。
-                assert fence_pipeline_id is not None
-                with pg_transaction() as raw_conn:
-                    fence_conn = BusinessConnection.postgres(raw_conn)
-                    fence_parent = _rp.pipeline_status_of(fence_conn, fence_pipeline_id)
-                    # DRAINING/终态：无意图=确定未发送，直接终态释放预占（r6#3）；
-                    # 挂起：hold 等开关恢复。
-                    if fence_parent == _rp.STATUS_DRAINING or fence_parent in _rp.TERMINAL_STATUSES:
-                        cancel_first_frame_task_on_drain(fence_conn, lease=first_frame_lease)
-                    else:
-                        hold_first_frame_task_submission(fence_conn, lease=first_frame_lease)
-                processed += 1
-                processed_round = True
-                if max_tasks is not None and processed >= max_tasks:
-                    return processed
-                continue
-            submission_started = False
-            stored = None
-            work = None
-            first_frame_cost_id = ""
-            first_frame_call_number = 0
-            has_provider_receipt = False
-
-            def mark_pg_submission_started() -> None:
-                nonlocal submission_started, first_frame_cost_id, first_frame_call_number
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    # A retried transport response has no proven output count.
-                    if first_frame_cost_id:
-                        complete_operation_cost(
-                            conn, record_id=first_frame_cost_id, usage_amount=None
-                        )
-                    first_frame_call_number += 1
-                    first_frame_cost_id = begin_operation_cost(
-                        conn,
-                        source_type="first_frame_task",
-                        source_id=f"{first_frame_lease.id}:{first_frame_lease.attempt}:{first_frame_call_number}",
-                        subject="first_frame_image",
-                        user_id=first_frame_lease.created_by_user_id,
-                    )
-                submission_started = True
-
-            def record_pg_generated_images(count: int) -> None:
-                nonlocal first_frame_cost_id
-                # Record paid output before storage/QC, which can fail or resume
-                # entirely from checkpoints without another provider call.
-                with pg_transaction() as raw_conn:
-                    complete_operation_cost(
-                        BusinessConnection.postgres(raw_conn),
-                        record_id=first_frame_cost_id,
-                        usage_amount=count,
-                    )
-                first_frame_cost_id = ""
-
-            def renew_pg_first_frame_lease(*, quality_phase: bool = False) -> None:
-                with pg_transaction() as raw_conn:
-                    renew_image_task_lease(
-                        BusinessConnection.postgres(raw_conn),
-                        table="first_frame_tasks",
-                        lease=first_frame_lease,
-                        lease_minutes=3 if quality_phase else 30,
-                    )
-
-            def persist_pg_first_frame_checkpoint(candidates: list[Any]) -> None:
-                with pg_transaction() as raw_conn:
-                    save_first_frame_task_checkpoint(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=first_frame_lease,
-                        candidates=candidates,
-                    )
-
-            def persist_pg_first_frame_submission(submission: dict[str, object]) -> None:
-                nonlocal has_provider_receipt
-                with pg_transaction() as raw_conn:
-                    save_first_frame_provider_submission(
-                        BusinessConnection.postgres(raw_conn),
-                        lease=first_frame_lease,
-                        submission=submission,
-                        cost_record_id=first_frame_cost_id,
-                    )
-                has_provider_receipt = True
-
-            try:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    prepared = prepare_first_frame_task(
-                        conn,
-                        lease=first_frame_lease,
-                        provider=image_provider or get_image_provider(conn),
-                        quality_inspector=first_frame_quality_inspector,
-                        quality_inspector_factory=lambda: get_first_frame_quality_inspector(conn),
-                    )
-                    record_image_task_provider(
-                        conn,
-                        table="first_frame_tasks",
-                        lease=first_frame_lease,
-                        provider=prepared.provider.provider_name,
-                        model=prepared.plan.model,
-                    )
-                    if prepared.provider_submission is not None:
-                        has_provider_receipt = submission_started = True
-                        receipt_cost_id = str(prepared.provider_submission["cost_record_id"])
-                        receipt_cost = conn.execute(
-                            "SELECT status FROM operation_cost_records WHERE id=%s AND "
-                            "source_type='first_frame_task' AND source_id LIKE %s AND user_id=%s",
-                            (
-                                receipt_cost_id,
-                                f"{first_frame_lease.id}:%",
-                                first_frame_lease.created_by_user_id,
-                            ),
-                        ).fetchone()
-                        if receipt_cost is None:
-                            raise RuntimeError("first-frame receipt cost binding is missing")
-                        if receipt_cost["status"] == "PENDING":
-                            first_frame_cost_id = receipt_cost_id
-                with (
-                    billing_context(first_frame_lease.id),
-                    external_call_context(
-                        "FIRST_FRAME_IMAGE",
-                        first_frame_lease.id,
-                        attempt=first_frame_lease.attempt,
-                    ),
-                ):
-                    work, stored = run_first_frame_task_outside_transaction(
-                        prepared,
-                        storage=first_frame_storage or storage,
-                        before_provider_call=mark_pg_submission_started,
-                        on_generated_images=record_pg_generated_images,
-                        heartbeat=renew_pg_first_frame_lease,
-                        quality_heartbeat=lambda: renew_pg_first_frame_lease(quality_phase=True),
-                        checkpoint_candidates=persist_pg_first_frame_checkpoint,
-                        save_provider_submission=persist_pg_first_frame_submission,
-                    )
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_first_frame_task(
-                        conn,
-                        prepared=prepared,
-                        work=work,
-                        stored=stored,
-                    )
-            except Exception as exc:
-                log_image_task_failure("first_frame_tasks", first_frame_lease, exc)
-                _sleep_rate_limit_backoff(exc, first_frame_lease)
-                if has_provider_receipt:
-                    _sleep_quality_inspector_backoff(exc, first_frame_lease)
-                if stored is not None and work is not None:
-                    from app.first_frames import delete_created_first_frames
-
-                    delete_created_first_frames(
-                        first_frame_storage or storage,
-                        stored.created_assets,
-                        actor_id=work.actor.id,
-                    )
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    # The same receipt can resume after transient polling/storage failures.
-                    # Keep its original cost pending until that recovery settles.
-                    known_failure = image_provider_failure_is_definitive(exc)
-                    quality_retry_pending = (
-                        has_provider_receipt
-                        and isinstance(exc, FirstFrameQualityInspectorFailed)
-                        and first_frame_lease.attempt < IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS
-                        and not known_failure
-                    )
-                    if not (
-                        (
-                            has_provider_receipt
-                            and first_frame_lease.attempt < 2
-                            and not known_failure
-                        )
-                        or quality_retry_pending
-                    ):
-                        complete_operation_cost(
-                            conn, record_id=first_frame_cost_id, usage_amount=None
-                        )
-                    fail_image_task(
-                        conn,
-                        table="first_frame_tasks",
-                        lease=first_frame_lease,
-                        cause=exc,
-                        submission_started=submission_started,
-                    )
-            processed += 1
-            processed_round = True
-            if max_tasks is not None and processed >= max_tasks:
-                return processed
-        with pg_transaction() as raw_conn:
-            character_sheet_lease = acquire_character_sheet_task(
-                BusinessConnection.postgres(raw_conn), worker_id=worker_id
+            yield 1
+        if (sheet := claim(acquire_character_sheet_task)) is not None:
+            _run_image_task(
+                "character_sheet_tasks",
+                sheet,
+                storage,
+                image_provider,
+                first_frame_quality_inspector,
             )
-        if character_sheet_lease is not None:
-            submission_started = False
-            character_sheet_cost_id = ""
-            character_sheet_cost_usage: int | None = None
-            try:
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    prepared_sheet = prepare_character_sheet_task(
-                        conn,
-                        lease=character_sheet_lease,
-                        storage=storage,
-                        provider=image_provider or get_character_sheet_image_provider(conn),
-                        quality_inspector=(
-                            first_frame_quality_inspector or get_first_frame_quality_inspector(conn)
-                        ),
-                    )
-                    record_image_task_provider(
-                        conn,
-                        table="character_sheet_tasks",
-                        lease=character_sheet_lease,
-                        provider=prepared_sheet.provider.provider_name,
-                        model=prepared_sheet.model,
-                    )
-                    character_sheet_cost_id = begin_operation_cost(
-                        conn,
-                        source_type="character_sheet_task",
-                        source_id=f"{character_sheet_lease.id}:{character_sheet_lease.attempt}",
-                        subject="character_sheet_image",
-                        user_id=character_sheet_lease.created_by_user_id,
-                    )
-                submission_started = True
-                with external_call_context(
-                    "CHARACTER_SHEET_IMAGE",
-                    character_sheet_lease.id,
-                    attempt=character_sheet_lease.attempt,
-                ):
-                    sheet_generation = perform_character_sheet_task(prepared_sheet)
-                character_sheet_cost_usage = 1
-                with pg_transaction() as raw_conn:
-                    renew_image_task_lease(
-                        BusinessConnection.postgres(raw_conn),
-                        table="character_sheet_tasks",
-                        lease=character_sheet_lease,
-                    )
-                with external_call_context(
-                    "CHARACTER_SHEET_QUALITY",
-                    character_sheet_lease.id,
-                    attempt=character_sheet_lease.attempt,
-                ):
-                    sheet_generation = inspect_character_sheet_task(
-                        prepared_sheet, sheet_generation
-                    )
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(conn, record_id=character_sheet_cost_id, usage_amount=1)
-                    complete_character_sheet_task(
-                        conn,
-                        prepared=prepared_sheet,
-                        generation=sheet_generation,
-                        storage=storage,
-                    )
-            except Exception as exc:
-                log_image_task_failure("character_sheet_tasks", character_sheet_lease, exc)
-                _sleep_rate_limit_backoff(exc, character_sheet_lease)
-                with pg_transaction() as raw_conn:
-                    conn = BusinessConnection.postgres(raw_conn)
-                    complete_operation_cost(
-                        conn,
-                        record_id=character_sheet_cost_id,
-                        usage_amount=character_sheet_cost_usage,
-                    )
-                    fail_image_task(
-                        conn,
-                        table="character_sheet_tasks",
-                        lease=character_sheet_lease,
-                        cause=exc,
-                        submission_started=submission_started,
-                    )
-            processed += 1
-            processed_round = True
+            yield 1
+
+    processed = 0
+    while True:
+        _run_maintenance()
+        idle = True
+        for completed in cycle():
+            idle = False
+            processed += completed
             if max_tasks is not None and processed >= max_tasks:
                 return processed
-        if not processed_round:
-            break
-    return processed
+        if idle:
+            return processed
 
 
 def run_pg_collection_once(*, worker_id: str, storage: StorageAdapter) -> int:
@@ -2395,14 +1753,13 @@ def run_pg_collection_once(*, worker_id: str, storage: StorageAdapter) -> int:
     from app.viral_collection_billing import settle_collection_charges
     from app.viral_content_observations import observe_due_homepages
 
-    with pg_transaction() as raw:
-        business_conn = BusinessConnection.postgres(raw)
+    with _worker_transaction() as business_conn:
         recover_interrupted_search_records(business_conn)
         observe_due_homepages(business_conn)
         enqueue_due_viral_collections(business_conn)
     settle_collection_charges()
-    with pg_transaction() as raw:
-        lease = acquire_viral_refresh_task(BusinessConnection.postgres(raw), worker_id=worker_id)
+    with _worker_transaction() as conn:
+        lease = acquire_viral_refresh_task(conn, worker_id=worker_id)
     if lease is None:
         return 0
     _run_pg_viral_refresh(lease, storage)
@@ -2422,6 +1779,25 @@ _last_content_reclaim_at = 0.0
 
 _REPLICA_PIPELINE_SWEEP_INTERVAL_SECONDS = 60.0
 _last_replica_pipeline_sweep_at = 0.0
+
+
+def _wake_replica_parent(project_id: str, task_id: str) -> None:
+    # 子任务已提交。通知失败时保留原轮询，不能触发报错补偿或重复付费。
+    from app.replica_pipeline import wake_for_completed_task
+
+    try:
+        with pg_transaction() as raw:
+            raw.execute("SET LOCAL lock_timeout = '200ms'")
+            wake_for_completed_task(
+                BusinessConnection.postgres(raw), project_id=project_id, task_id=task_id
+            )
+    except Exception:
+        logger.warning(
+            "replica wake failed, polling retained project=%s task=%s",
+            project_id,
+            task_id,
+            exc_info=True,
+        )
 
 
 def _acquire_replica_pipeline_lease(conn: BusinessConnection, *, worker_id: str) -> object | None:
@@ -2453,32 +1829,6 @@ def _drive_replica_pipeline(conn: BusinessConnection, lease: object) -> str:
     from app.replica_pipeline_stages import drive_pipeline_once
 
     return drive_pipeline_once(conn, lease)  # type: ignore[arg-type]
-
-
-def _pipeline_submission_allowed(
-    conn: BusinessConnection, *, domain: str, sub_task_id: str, attempt: int
-) -> bool:
-    """提交点 fencing（M6b #1）：有编排归属时持父行锁签发发送意图.
-
-    返回 True 才允许发起供应商调用。无编排归属（手工任务）直接放行。
-    意图落库与父行锁在同一事务：关闭/挂起/撤销在同一把锁下发生，只能拦住
-    尚未落意图的新增付费调用（方案 §6 线性化点）。
-    """
-    from app import replica_pipeline as rp
-
-    pipeline_id = rp.pipeline_id_for_sub_task(conn, domain=domain, sub_task_id=sub_task_id)
-    if pipeline_id is None:
-        conn.commit()
-        return True
-    allowed = rp.issue_submit_intent(
-        conn,
-        pipeline_id=pipeline_id,
-        sub_task_id=sub_task_id,
-        domain=domain,
-        attempt=attempt,
-    )
-    conn.commit()
-    return allowed
 
 
 def _upgrade_legacy_uncertain_isolated(conn: BusinessConnection) -> int:
@@ -2519,19 +1869,11 @@ def sweep_replica_pipelines(
 
     result = {"expired": 0, "resumed": 0, "upgraded": 0}
     try:
-        if conn is not None:
-            # 测试/嵌入式注入：调用方负责事务边界。
-            result["expired"] = expire_pipelines(conn)
-            result["upgraded"] = _upgrade_legacy_uncertain_isolated(conn)
-            if rp.pipeline_enabled(conn):
-                result["resumed"] = resume_suspended_pipelines(conn)
-        else:
-            with pg_transaction() as raw_conn:
-                own_conn = BusinessConnection.postgres(raw_conn)
-                result["expired"] = expire_pipelines(own_conn)
-                result["upgraded"] = _upgrade_legacy_uncertain_isolated(own_conn)
-                if rp.pipeline_enabled(own_conn):
-                    result["resumed"] = resume_suspended_pipelines(own_conn)
+        with nullcontext(conn) if conn is not None else _worker_transaction() as db:
+            result["expired"] = expire_pipelines(db)
+            result["upgraded"] = _upgrade_legacy_uncertain_isolated(db)
+            if rp.pipeline_enabled(db):
+                result["resumed"] = resume_suspended_pipelines(db)
     except Exception:  # noqa: BLE001 - 维护扫描失败绝不阻塞任务路径
         logger.warning("replica pipeline sweep failed", exc_info=True)
         return result
@@ -2553,8 +1895,7 @@ def reclaim_expired_content_objects_throttled(storage: StorageAdapter) -> dict[s
         return {}
     _last_content_reclaim_at = now
     try:
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
+        with _worker_transaction() as conn:
             result = content_store.reclaim_expired_content_objects(conn, storage)
             from app.viral_copy_uploads import reclaim_staged_uploads
 
@@ -2605,8 +1946,7 @@ def run_pg_worker_round(
     try:
         # The media-storage configuration lives in the business database;
         # read it once per round inside a short fenced transaction.
-        with pg_transaction() as raw_conn:
-            conn = BusinessConnection.postgres(raw_conn)
+        with _worker_transaction() as conn:
             asset_storage = get_media_storage(conn)
         reclaim_expired_content_objects_throttled(asset_storage)
         dispatch_alert_digest_throttled()
@@ -2615,7 +1955,6 @@ def run_pg_worker_round(
         return run_pg_worker_once(
             worker_id=worker_id,
             storage=asset_storage,
-            generation_storage=asset_storage,
             first_frame_storage=asset_storage,
             max_tasks=max_tasks,
         )
@@ -2623,8 +1962,8 @@ def run_pg_worker_round(
         if not _is_quality_settings_failure(exc):
             raise
         logger.warning("visual quality settings unavailable; processing source frames locally")
-        with pg_transaction() as raw_conn:
-            asset_storage = get_media_storage(BusinessConnection.postgres(raw_conn))
+        with _worker_transaction() as conn:
+            asset_storage = get_media_storage(conn)
         return int(
             _run_pg_source_frame_once(
                 worker_id=worker_id,
@@ -2646,7 +1985,7 @@ def run_forever_pg(
 ) -> None:
     """常驻循环。
 
-    concurrency=1 与历史行为完全一致：单线程串行，每轮推进一个任务。
+    concurrency=1 在调用线程串行执行，每轮处理当前可领取任务。
     concurrency>1 时用线程池并行推进：每个线程各走一整轮（领取 → 调用上游 →
     落库），线程间不共享事务，也不会重复领取同一条任务——领取路径依赖数据库
     上的 FOR UPDATE SKIP LOCKED，本就不要求单线程。
@@ -2664,69 +2003,91 @@ def run_forever_pg(
     def _stopping() -> bool:
         return stop_requested is not None and stop_requested()
 
-    if concurrency <= 1:
-        _run_forever_serial(
-            worker_id=worker_id,
-            idle_seconds=idle_seconds,
-            viral_collection=viral_collection,
-            stop_requested=_stopping,
+    def run_round(slot_id: str) -> int:
+        try:
+            return run_pg_worker_round(worker_id=slot_id, viral_collection=viral_collection)
+        except HTTPException as exc:
+            code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
+            logger.error("generation worker configuration unavailable: %s", code)
+        except Exception:
+            logger.exception("generation worker iteration failed")
+        return 0
+
+    if concurrency > 1:
+        logger.info("generation worker concurrency=%d instance=%s", concurrency, worker_id)
+    pool_context = (
+        ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="gen-worker")
+        if concurrency > 1
+        else nullcontext(None)
+    )
+    listener = None
+    processed = 0
+    try:
+        with pool_context as pool:
+            while not _stopping():
+                # 先订阅再查库，避免扫描结束与等待之间的入队丢失。
+                if not processed and listener is None and idle_seconds > 0 and not viral_collection:
+                    listener = _listen_for_generation()
+                    if _stopping():
+                        break
+                if pool is None:
+                    processed = run_round(worker_id)
+                else:
+                    futures = [
+                        pool.submit(run_round, f"{worker_id}-{i}") for i in range(concurrency)
+                    ]
+                    processed = sum(future.result() for future in as_completed(futures))
+                if processed == 0:
+                    listener = _idle_wait(idle_seconds, _stopping, listener)
+    finally:
+        if listener is not None:
+            listener.close()
+
+
+def _listen_for_generation() -> psycopg.Connection | None:
+    # 常驻监听独占连接，不能挤占业务池或持有空闲事务。
+    listener = None
+    try:
+        dsn = resolve_database_config().dsn
+        if not dsn:
+            raise RuntimeError("Missing PostgreSQL DSN")
+        listener = psycopg.connect(
+            dsn,
+            autocommit=True,
+            connect_timeout=2,
+            options="-c statement_timeout=2000",
         )
-        return
-
-    logger.info("generation worker concurrency=%d instance=%s", concurrency, worker_id)
-    with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="gen-worker") as pool:
-        while not _stopping():
-            futures = [
-                pool.submit(
-                    run_pg_worker_round,
-                    worker_id=f"{worker_id}-{slot}",
-                    viral_collection=viral_collection,
-                )
-                for slot in range(concurrency)
-            ]
-            processed = 0
-            for future in as_completed(futures):
-                try:
-                    processed += int(future.result())
-                except HTTPException as exc:
-                    code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
-                    logger.error("generation worker configuration unavailable: %s", code)
-                except Exception:
-                    logger.exception("generation worker iteration failed")
-            if processed == 0:
-                _idle_wait(idle_seconds, _stopping)
+        listener.execute(f"LISTEN {GENERATION_WORK_CHANNEL}")
+        return listener
+    except Exception as exc:
+        if listener is not None:
+            listener.close()
+        logger.warning("生成任务监听不可用，将按原间隔扫描（%s）", type(exc).__name__)
+        return None
 
 
-def _idle_wait(idle_seconds: float, stopping: Callable[[], bool]) -> None:
-    """有界空闲等待：停机请求最多 0.2 秒内被观察到（信号只设无锁标志）。"""
+def _idle_wait(
+    idle_seconds: float, stopping: Callable[[], bool], listener: psycopg.Connection | None = None
+) -> psycopg.Connection | None:
+    """通知只提示重查，超时仍需回收租约、执行维护及轮转公平游标。"""
     deadline = time.monotonic() + max(0.0, idle_seconds)
     while not stopping():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        time.sleep(min(remaining, 0.2))
-
-
-def _run_forever_serial(
-    *,
-    worker_id: str,
-    idle_seconds: float,
-    viral_collection: bool,
-    stop_requested: Callable[[], bool] | None = None,
-) -> None:
-    """历史单线程循环（行为保持不变，仅新增停机开关）。"""
-    while stop_requested is None or not stop_requested():
+        interval = min(remaining, 0.2)
+        if listener is None:
+            time.sleep(interval)
+            continue
         try:
-            processed = run_pg_worker_round(worker_id=worker_id, viral_collection=viral_collection)
-        except HTTPException as exc:
-            code = exc.detail.get("code") if isinstance(exc.detail, dict) else exc.detail
-            logger.error("generation worker configuration unavailable: %s", code)
-            processed = 0
-        except Exception:
-            logger.exception("generation worker iteration failed")
-            processed = 0
-        if processed == 0:
-            _idle_wait(idle_seconds, lambda: stop_requested is not None and stop_requested())
+            with closing(listener.notifies(timeout=interval, stop_after=1)) as notifications:
+                if next(notifications, None) is not None:
+                    break
+        except (psycopg.Error, OSError, ValueError) as exc:
+            logger.warning("生成任务监听中断，将按原间隔扫描（%s）", type(exc).__name__)
+            listener.close()
+            listener = None
+    return listener
 
 
 @contextmanager

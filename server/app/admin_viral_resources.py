@@ -12,10 +12,10 @@ from pydantic import Field
 
 from app.admin_auth_routes import AdminReader, ContentWriter
 from app.admin_write_contract import (
+    AdminService,
     AdminWriteContract,
     http_error,
     require_write_contract,
-    write_with_idempotency,
 )
 from app.billing_reports import date_bounds
 from app.db_pg import pg_transaction
@@ -55,6 +55,9 @@ def read_resource_events(
     summary = resource_summary(rows)
     summary["records"] = rows[offset : offset + limit]
     return {**summary, "total": len(rows), "offset": offset, "limit": limit}
+
+
+_service = AdminService("VIRAL_RESOURCE_UNAVAILABLE", "素材计量证据暂不可用。")
 
 
 @router.post("/resource-events/{measurement_id}/verify-cost")
@@ -124,13 +127,4 @@ def verify_resource_cost(
         )
         return evidence
 
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="VIRAL_RESOURCE_UNAVAILABLE",
-        unavailable_message="素材计量证据暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business)

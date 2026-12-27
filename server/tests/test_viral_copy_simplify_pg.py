@@ -226,7 +226,7 @@ def _enqueue(
 
 def _run_worker(dsn: str, worker: str = "simplify-worker") -> None:
     """把队列跑空：任何用例遗留的 PENDING 任务都要被清掉，避免串场."""
-    from app.generation_worker import _pg_audio_connection, _run_audio_lease
+    from app.generation_worker import _run_audio_lease, _worker_transaction
     from app.script_from_audio import acquire_script_from_audio_task
     from app.storage import FakeStorageAdapter
 
@@ -239,7 +239,7 @@ def _run_worker(dsn: str, worker: str = "simplify-worker") -> None:
             )
         if lease is None:
             return
-        _run_audio_lease(lease, storage=storage, connection=_pg_audio_connection)
+        _run_audio_lease(lease, storage=storage, connection=_worker_transaction)
 
 
 def _task_row(dsn: str, task_id: str) -> dict:

@@ -32,35 +32,26 @@ def _usage_sql(account: str) -> str:
     )
 
 
-def eligible_task_sql(conn: BusinessConnection, alias: str) -> str:
-    """Static internal SQL aliases only; called under the runtime capacity lock."""
-    if alias not in {"t", "generation_tasks"}:
-        raise ValueError("Unsupported task alias")
-    if pool_capacity(conn) is None:
-        return "TRUE"
-    from app.generation import read_runtime_limits, shared_generation_capacity_available
-
-    other_available = shared_generation_capacity_available(
-        conn, max_concurrent_tasks=read_runtime_limits(conn)["max_concurrent_h3_tasks"]
-    )
+def eligible_task_sql(*, other_available: bool) -> str:
+    """Eligibility for generation_tasks AS t in managed account mode."""
     other_sql = "TRUE" if other_available else "FALSE"
     return f"""(
-        ({alias}.provider != 'metaso' AND {other_sql})
-        OR {alias}.status = 'SUCCEEDED'
-        OR ({alias}.provider = 'metaso' AND EXISTS (
+        (t.provider != 'metaso' AND {other_sql})
+        OR t.status = 'SUCCEEDED'
+        OR (t.provider = 'metaso' AND EXISTS (
           SELECT 1 FROM h3_provider_accounts account
           WHERE account.enabled
             AND {_usage_sql("account")} < account.concurrency_limit
             AND (NOT EXISTS (SELECT 1 FROM h3_provider_task_accounts pin
-                             WHERE pin.task_id={alias}.id)
+                             WHERE pin.task_id=t.id)
                  OR EXISTS (SELECT 1 FROM h3_provider_task_accounts pin
-                            WHERE pin.task_id={alias}.id AND pin.account_id=account.id))
+                            WHERE pin.task_id=t.id AND pin.account_id=account.id))
         ))
     )"""
 
 
 def assign_task_account(conn: BusinessConnection, task: dict[str, Any]) -> None:
-    if task["provider"] != "metaso" or pool_capacity(conn) is None:
+    if task["provider"] != "metaso":
         return
     task_id = str(task["id"])
     if conn.execute(

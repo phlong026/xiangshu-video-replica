@@ -99,51 +99,6 @@
   color: #c97768;
 }
 
-.activation-pairings-summary {
-  padding-top: 0;
-}
-
-.activation-pairings-header {
-  display: flex;
-  align-items: baseline;
-  gap: 18px;
-  padding: 16px 18px;
-}
-
-.activation-pairings-header > p {
-  margin: 0;
-}
-
-.activation-pairing-table {
-  width: 100%;
-  border-collapse: collapse;
-}
-
-.activation-pairing-table th,
-.activation-pairing-table td {
-  padding: 13px 18px;
-  border-top: 1px solid var(--admin-line-soft);
-  color: var(--admin-text);
-  text-align: left;
-  vertical-align: middle;
-}
-
-.activation-pairing-table th {
-  color: var(--admin-muted);
-  font-size: var(--font-caption);
-  font-weight: 500;
-}
-
-.activation-pairing-table td strong,
-.activation-pairing-table td small {
-  display: block;
-}
-
-.activation-pairing-table td small {
-  margin-top: 4px;
-  color: var(--admin-muted);
-}
-
 @media (max-width: 1050px) {
   .activation-code-list-header {
     align-items: flex-start;

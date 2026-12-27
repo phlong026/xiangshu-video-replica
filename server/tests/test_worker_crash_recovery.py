@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,12 +57,12 @@ from app.generation import (
     GenerationTaskRetryRequest,
     H3QueryResult,
     MetasoH3Provider,
-    ReconcileReservation,
+    ReconcileGenerationTaskRequest,
     acquire_generation_continuation_lease,
     acquire_generation_task_lease,
+    enqueue_generation_reconcile_operation,
     mark_expired_active_leases_needing_attention,
     mark_task_submission_uncertain,
-    reconcile_submission_uncertain_task,
     reschedule_generation_poll,
     retry_generation_task,
 )
@@ -329,7 +330,6 @@ def test_replica_result_is_delivered_without_result_review(
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
     _run_pg_generation_step(
         lease=lease,
-        storage=storage,
         first_frame_storage=storage,
         provider_override=SimpleNamespace(query_image_to_video=query),
     )
@@ -371,18 +371,17 @@ def test_replica_result_crash_before_delivery_recovers_without_model_call(
         return _succeeded_result(task_id)
 
     crashing = {"on": True}
-    real_mark_archiving = generation_worker.mark_generation_task_archiving
+    deliver = generation_worker.finalize_generation_direct_result
 
-    def mark_or_crash(*args: Any, **kwargs: Any) -> None:
+    def deliver_or_crash(*args: Any, **kwargs: Any) -> None:
         if crashing["on"]:
             raise SystemExit("simulated worker exit before delivery")
-        real_mark_archiving(*args, **kwargs)
+        deliver(*args, **kwargs)
 
-    monkeypatch.setattr("app.generation_worker.mark_generation_task_archiving", mark_or_crash)
+    monkeypatch.setattr("app.generation_worker.finalize_generation_direct_result", deliver_or_crash)
     with pytest.raises(SystemExit):
         _run_pg_generation_step(
             lease=lease,
-            storage=storage,
             first_frame_storage=storage,
             provider_override=SimpleNamespace(query_image_to_video=query),
         )
@@ -399,7 +398,6 @@ def test_replica_result_crash_before_delivery_recovers_without_model_call(
     assert recovered is not None
     _run_pg_generation_step(
         lease=recovered,
-        storage=storage,
         first_frame_storage=storage,
         provider_override=SimpleNamespace(query_image_to_video=query),
     )
@@ -418,13 +416,12 @@ def test_replica_result_crash_before_delivery_recovers_without_model_call(
 def test_direct_delivery_does_not_flag_replica_prompts_for_review(fair_state: str) -> None:
     """直接交付（同步出片、归档重试等入口）时，带复核预期的旧稿同样落「无需质检」：
     停掉成片核对后不再有「未经复核」这一状态，账单核验按无需质检处理。"""
-    from app.generation import finalize_generation_direct_result, mark_generation_task_archiving
+    from app.generation_worker import _deliver_pg_generation_result
 
     lease = _seed_replica_poll(fair_state)
-    with pg_transaction() as raw:
-        conn = BusinessConnection.postgres(raw)
-        mark_generation_task_archiving(conn, lease=lease, result_url="https://example.com/r.mp4")
-        finalize_generation_direct_result(conn, lease=lease, output_seconds=10)
+    _deliver_pg_generation_result(
+        lease=lease, result_url="https://example.com/r.mp4", output_seconds=10
+    )
     with psycopg.connect(fair_state) as pg:
         assert pg.execute(
             "SELECT status,quality_status,quality_issue_codes,provider_result_url "
@@ -636,9 +633,7 @@ def test_archive_retry_cannot_clear_active_recovery_lease(
 
     monkeypatch.setattr("app.generation_worker.h3_provider_for_task", reject_provider)
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-    _run_pg_generation_step(
-        lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-    )
+    _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
     assert _cursor_count(fair_state, "u1") == 0
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
 
@@ -711,9 +706,7 @@ def test_archive_retry_task_lock_prevents_concurrent_recovery_claim(
 
     monkeypatch.setattr("app.generation_worker.h3_provider_for_task", reject_provider)
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-    _run_pg_generation_step(
-        lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-    )
+    _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
     with psycopg.connect(fair_state) as pg:
         assert pg.execute(
             "SELECT status, archive_status, locked_by, locked_until "
@@ -768,9 +761,7 @@ def test_archive_retry_replay_preserves_claim_and_safe_retry_still_completes(
     assert _cursor_count(fair_state, "u1") == 1
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-    _run_pg_generation_step(
-        lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-    )
+    _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
     assert _cursor_count(fair_state, "u1") == 0
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
 
@@ -792,9 +783,7 @@ def test_archive_retry_cannot_reopen_concurrently_completed_result(
         lease = _acquire(fair_state, "archive-recovery")
         assert lease is not None
         storage = FakeStorageAdapter(provider="cos", bucket="bucket")
-        _run_pg_generation_step(
-            lease=cast(dict[str, Any], lease), storage=storage, first_frame_storage=storage
-        )
+        _run_pg_generation_step(lease=cast(dict[str, Any], lease), first_frame_storage=storage)
 
     if complete_before_retry:
         complete_recovery()
@@ -836,58 +825,85 @@ def test_archive_retry_cannot_reopen_concurrently_completed_result(
 # ---------------------------------------------------------------------------
 
 
-class _ReconcileSucceededProvider(MetasoH3Provider):
+class _ReconcileProvider(MetasoH3Provider):
+    def __init__(self, dsn: str, *, status: str, reserved_credits: int = 1) -> None:
+        super().__init__(api_key="test-key")
+        self.dsn = dsn
+        self.status = status
+        self.reserved_credits = reserved_credits
+        self.queries: list[str] = []
+
+    def submit_image_to_video(self, request: dict[str, Any]) -> str:
+        raise AssertionError("reconciliation must never submit a paid task")
+
+    def download_result(self, url: str) -> bytes:
+        raise AssertionError("direct reconciliation must not download the result")
+
     def _query_task(self, provider_task_id: str) -> dict[str, Any]:
+        self.queries.append(provider_task_id)
+        # A separate connection must see the committed claim before vendor I/O.
+        with psycopg.connect(self.dsn) as pg:
+            assert pg.execute(
+                "SELECT op.result_status, op.locked_by, op.attempt, t.status, w.reserved_credits "
+                "FROM generation_task_operations op "
+                "JOIN generation_tasks t ON t.id = op.task_id "
+                "JOIN generation_batches b ON b.id = t.batch_id "
+                "JOIN wallets w ON w.user_id = b.created_by_user_id "
+                "WHERE t.provider_task_id = %s AND op.result_status = 'PENDING'",
+                (provider_task_id,),
+            ).fetchone() == (
+                "PENDING",
+                "reconcile-worker",
+                1,
+                "SUBMISSION_UNCERTAIN",
+                self.reserved_credits,
+            )
+        if self.status == "cancelled":
+            return {"id": provider_task_id, "status": "cancelled"}
         return {
             "id": provider_task_id,
             "status": "succeeded",
             "content": {"url": "https://example.com/results/ok.mp4"},
         }
 
-    def download_result(self, url: str) -> bytes:
-        return b"reconciled-mp4-bytes"
 
-
-class _ReconcileCancelledProvider(MetasoH3Provider):
-    def _query_task(self, provider_task_id: str) -> dict[str, Any]:
-        return {"id": provider_task_id, "status": "cancelled"}
-
-
-def _reconcile(fair_state: str, task_id: str, provider: MetasoH3Provider) -> object:
-    """Reconcile the way the API route does: create the RECONCILE operation
-    row, then hand its reservation to the business function (M5 review P1-5
-    — the reservation marks the reconciliation path, which must NOT release
-    the concurrency slot of the user's replacement task)."""
-    operation_id = f"op-{uuid4()}"
-    with psycopg.connect(fair_state, autocommit=True) as pg:
-        pg.execute(
-            "INSERT INTO generation_task_operations ("
-            " id, task_id, actor_user_id, action, idempotency_key, "
-            " request_hash, result_task_id, result_status"
-            ") VALUES (%s, %s, 'proj-owner', 'RECONCILE', %s, %s, %s, 'PENDING')",
-            (operation_id, task_id, f"ik-{operation_id}", f"rh-{operation_id}", task_id),
-        )
+def _reconcile(fair_state: str, task_id: str, provider: _ReconcileProvider) -> object:
+    """Enqueue as the API does, then let the PG worker claim and complete the operation."""
     with pg_transaction() as raw:
-        conn = BusinessConnection.postgres(raw)
-        return reconcile_submission_uncertain_task(
-            conn,
+        operation = enqueue_generation_reconcile_operation(
+            BusinessConnection.postgres(raw),
             task_id=task_id,
             batch_id="batch-u1",
             project_id="proj-1",
-            created_by_user_id="u1",
-            storage_factory=lambda: FakeStorageAdapter(provider="cos", bucket="generation-results"),
-            provider=provider,
-            reconcile_reservation=ReconcileReservation(
-                id=operation_id,
-                actor=CurrentUser(
-                    id="proj-owner",
-                    username="proj_owner",
-                    display_name="Project Owner",
-                    role="employee",
-                ),
-                idempotency_key=f"ik-{operation_id}",
-            ),
+            actor=CurrentUser("proj-owner", "proj_owner", "Project Owner", "employee"),
+            request=ReconcileGenerationTaskRequest(idempotency_key=f"ik-{uuid4()}"),
+            commit=False,
         )
+    assert operation["result_status"] == "PENDING"
+    assert provider.queries == []
+    assert (
+        run_pg_worker_once(
+            worker_id="reconcile-worker",
+            storage=FakeStorageAdapter(provider="cos", bucket="generation-results"),
+            generation_provider=provider,
+            max_tasks=1,
+        )
+        == 1
+    )
+    with psycopg.connect(fair_state) as pg:
+        row = pg.execute(
+            "SELECT op.result_status, op.locked_by, op.locked_until, op.attempt, "
+            "op.response_snapshot_json, t.provider_task_id, t.status "
+            "FROM generation_task_operations op JOIN generation_tasks t ON t.id = op.task_id "
+            "WHERE op.id = %s",
+            (operation["id"],),
+        ).fetchone()
+    assert row is not None
+    assert row[:4] == ("COMPLETED", None, None, 1)
+    assert provider.queries == [row[5]]
+    result = json.loads(row[4])
+    assert result["status"] == row[6]
+    return result
 
 
 def test_reconcile_success_settles_exactly_once(
@@ -911,7 +927,7 @@ def test_reconcile_success_settles_exactly_once(
         pg.execute("UPDATE generation_tasks SET provider_task_id = 'pt-1' WHERE id = 'task-u1-0'")
     _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
 
-    result = _reconcile(fair_state, "task-u1-0", _ReconcileSucceededProvider(api_key="test-key"))
+    result = _reconcile(fair_state, "task-u1-0", _ReconcileProvider(fair_state, status="succeeded"))
     assert result is not None
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
@@ -937,7 +953,11 @@ def test_reconcile_success_settles_exactly_once(
             "error_code = 'SUBMISSION_UNCERTAIN', result_asset_id = NULL "
             "WHERE id = 'task-u1-0'"
         )
-    _reconcile(fair_state, "task-u1-0", _ReconcileSucceededProvider(api_key="test-key"))
+    _reconcile(
+        fair_state,
+        "task-u1-0",
+        _ReconcileProvider(fair_state, status="succeeded", reserved_credits=0),
+    )
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
 
 
@@ -955,7 +975,7 @@ def test_reconcile_cancelled_releases_exactly_once(fair_state: str) -> None:
         pg.execute("UPDATE generation_tasks SET provider_task_id = 'pt-1' WHERE id = 'task-u1-0'")
     _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
 
-    result = _reconcile(fair_state, "task-u1-0", _ReconcileCancelledProvider(api_key="test-key"))
+    result = _reconcile(fair_state, "task-u1-0", _ReconcileProvider(fair_state, status="cancelled"))
     assert result is not None
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
@@ -981,11 +1001,15 @@ def test_reconcile_refuses_without_provider_task_id(fair_state: str) -> None:
     )
     _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
 
+    provider = _ReconcileProvider(fair_state, status="cancelled")
     with pytest.raises(HTTPException) as exc_info:
-        _reconcile(fair_state, "task-u1-0", _ReconcileCancelledProvider(api_key="test-key"))
+        _reconcile(fair_state, "task-u1-0", provider)
     assert exc_info.value.status_code == 409
     detail = cast(dict[str, object], exc_info.value.detail)
     assert detail["code"] == "SUBMISSION_REQUIRES_MANUAL_CONFIRMATION"
+    assert provider.queries == []
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute("SELECT count(*) FROM generation_task_operations").fetchone() == (0,)
     assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
@@ -1015,7 +1039,7 @@ def test_live_submission_uncertain_releases_slot(fair_state: str) -> None:
         conn = BusinessConnection.postgres(raw)
         mark_task_submission_uncertain(
             conn,
-            task_id=str(lease["id"]),
+            lease=lease,
             message="POST timed out",
             provider_task_id="pt-1",
         )
@@ -1047,15 +1071,23 @@ def test_uncertain_then_reconcile_failed_keeps_slot_free(fair_state: str) -> Non
     with pg_transaction() as raw:
         conn = BusinessConnection.postgres(raw)
         mark_task_submission_uncertain(
-            conn, task_id=str(lease["id"]), message="POST timed out", provider_task_id="pt-1"
+            conn, lease=lease, message="POST timed out", provider_task_id="pt-1"
         )
     assert _cursor_count(fair_state, "u1") == 0
     _seed_reserved(fair_state, task_id=str(lease["id"]), available_credits=999, reserved_credits=1)
+    # The worker claims runnable generation tasks before reconciliation.
+    with psycopg.connect(fair_state, autocommit=True) as pg:
+        pg.execute(
+            "UPDATE generation_tasks SET next_poll_at = now() + interval '1 day' "
+            "WHERE id = 'task-u1-1'"
+        )
     result = _reconcile(
-        fair_state, str(lease["id"]), _ReconcileCancelledProvider(api_key="test-key")
+        fair_state, str(lease["id"]), _ReconcileProvider(fair_state, status="cancelled")
     )
     assert result is not None
     assert _cursor_count(fair_state, "u1") == 0
+    with psycopg.connect(fair_state, autocommit=True) as pg:
+        pg.execute("UPDATE generation_tasks SET next_poll_at = NULL WHERE id = 'task-u1-1'")
     lease2 = _acquire(fair_state, "w2")
     assert lease2 is not None
     assert str(lease2["id"]) == "task-u1-1"
@@ -1103,7 +1135,7 @@ def test_reconcile_does_not_release_replacement_slot(
         reserved_credits=1,
     )
     result = _reconcile(
-        fair_state, str(lease_x["id"]), _ReconcileSucceededProvider(api_key="test-key")
+        fair_state, str(lease_x["id"]), _ReconcileProvider(fair_state, status="succeeded")
     )
     assert result is not None
     assert _cursor_count(fair_state, "u1") == 1  # Y's slot untouched
@@ -1191,6 +1223,315 @@ def test_fifo_double_claim_race_skips_locked_head(fair_state: str) -> None:
     finally:
         holder.rollback()
         holder.close()
+
+
+def _event_enqueue(conn: BusinessConnection) -> None:
+    from app.billing_catalog import retail_snapshot
+    from app.generation import GenerationTaskInput, _enqueue_batch
+
+    _enqueue_batch(
+        conn,
+        batch_id="new",
+        project_id="proj-1",
+        billed_user_id="u1",
+        creation_kind="replica",
+        key="new",
+        request_hash="new",
+        request_snapshot=_REQUEST_SNAPSHOT,
+        tasks=[GenerationTaskInput("I2V", "fake_h3", "h3", "pv-1", _PROMPT_SNAPSHOT)],
+        resolution="768P",
+        seconds=10,
+        pricing_snapshot=retail_snapshot(conn, "video_768p", 10, user_id="u1"),
+    )
+
+
+def test_event_committed_only_once_and_rollback_silent(fair_state: str) -> None:
+    from app.replica_pipeline import enqueue_replica_pipeline
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    with psycopg.connect(fair_state, autocommit=True) as observer:
+        observer.execute("LISTEN generation_work")
+        with pytest.raises(RuntimeError, match="撤销"):
+            with pg_transaction() as raw:
+                _event_enqueue(BusinessConnection.postgres(raw))
+                assert not list(observer.notifies(timeout=0.05))
+                raise RuntimeError("撤销")
+        with pg_transaction() as raw:
+            assert raw.execute("SELECT count(*) FROM generation_tasks").fetchone() == (0,)
+        assert not list(observer.notifies(timeout=0.05))
+        with pg_transaction() as raw:
+            conn = BusinessConnection.postgres(raw)
+            _event_enqueue(conn)
+            params = dict(
+                owner_user_id="u1",
+                platform="douyin",
+                video_id="video",
+                character_version_id="person",
+                idempotency_key="pipeline",
+                request_hash="hash",
+            )
+            assert not enqueue_replica_pipeline(conn, **params)["replay"]
+            assert not list(observer.notifies(timeout=0.05))
+        events = list(observer.notifies(timeout=0.1))
+        assert [event.payload for event in events] == [""]
+        assert observer.execute("SELECT count(*) FROM generation_tasks").fetchone() == (1,)
+        assert observer.execute("SELECT count(*) FROM replica_pipeline_tasks").fetchone() == (1,)
+        with pg_transaction() as raw:
+            assert enqueue_replica_pipeline(BusinessConnection.postgres(raw), **params)["replay"]
+        assert not list(observer.notifies(timeout=0.05))
+        assert observer.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_event_arriving_between_scan_and_wait_wakes_worker(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, concurrency: int
+) -> None:
+    from app import generation_worker as worker
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    with psycopg.connect(fair_state) as db:
+        db.execute("DELETE FROM replica_pipeline_tasks")
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    rounds: list[int] = []
+    first_batch = threading.Barrier(concurrency)
+    enqueued = threading.Event()
+
+    def run(*, worker_id: str, viral_collection: bool) -> int:
+        processed = run_pg_worker_once(worker_id=worker_id, storage=storage)
+        rounds.append(processed)
+        if not enqueued.is_set():
+            # 等所有 slot 都扫完再入队，覆盖检查与等待之间的窗口。
+            if first_batch.wait(timeout=4) == 0:
+                with pg_transaction() as raw:
+                    _event_enqueue(BusinessConnection.postgres(raw))
+                enqueued.set()
+        return processed
+
+    monkeypatch.setattr(worker, "run_pg_worker_round", run)
+    started = time.monotonic()
+    worker.run_forever_pg(
+        worker_id="worker",
+        idle_seconds=4,
+        concurrency=concurrency,
+        stop_requested=lambda: len(rounds) >= concurrency * 2 or time.monotonic() - started > 6,
+    )
+    assert time.monotonic() - started < 3
+    assert rounds[:concurrency] == [0] * concurrency
+    assert sum(rounds) == 1
+    assert _cursor_count(fair_state, "u1") == 0
+    with psycopg.connect(fair_state) as db:
+        assert db.execute("SELECT status,attempt FROM generation_tasks").fetchall() == [
+            ("SUCCEEDED", 1)
+        ]
+        assert db.execute("SELECT type FROM wallet_transactions ORDER BY type").fetchall() == [
+            ("RESERVE",),
+            ("SETTLE",),
+        ]
+
+
+def test_event_marker_is_scoped_to_one_checkout(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.db_pg import wake_generation_after_commit
+
+    # 两次借用同一连接，另一个事务在第一个事务提交前独立完成。
+    monkeypatch.setenv("VIDEO_REPLICA_PG_POOL_MIN", "1")
+    monkeypatch.setenv("VIDEO_REPLICA_PG_POOL_MAX", "2")
+    close_pg_pool()
+    with psycopg.connect(fair_state, autocommit=True) as observer:
+        observer.execute("LISTEN generation_work")
+        with pg_transaction() as first:
+            wake_generation_after_commit(first)
+            with pg_transaction() as second:
+                assert second is not first
+            assert not list(observer.notifies(timeout=0.05))
+        assert len(list(observer.notifies(timeout=0.1))) == 1
+        monkeypatch.setenv("VIDEO_REPLICA_PG_POOL_MAX", "1")
+        close_pg_pool()
+        with pytest.raises(RuntimeError, match="撤销"):
+            with pg_transaction() as rolled_back:
+                wake_generation_after_commit(rolled_back)
+                raise RuntimeError("撤销")
+        with pg_transaction() as reused:
+            assert reused is rolled_back
+        assert not list(observer.notifies(timeout=0.05))
+
+
+def test_event_notification_failure_does_not_undo_billing(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    original = psycopg.Connection.execute
+
+    def fail_notify(
+        self: psycopg.Connection, sql: str, *args: Any, **kwargs: Any
+    ) -> psycopg.Cursor:
+        if sql == "NOTIFY generation_work":
+            raise psycopg.OperationalError("模拟通知失败")
+        return original(self, sql, *args, **kwargs)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", fail_notify)
+    with pg_transaction() as raw:
+        _event_enqueue(BusinessConnection.postgres(raw))
+    assert "生成任务唤醒失败" in caplog.text
+    assert "模拟通知失败" not in caplog.text
+    with pg_transaction() as raw:
+        assert raw.execute("SELECT status FROM generation_tasks").fetchall() == [("PENDING",)]
+        assert raw.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_event_timeout_and_reconnect_recover_expired_work(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    from app import generation_worker as worker
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1, task_status="SUBMITTING")
+    _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    listeners = []
+    original = worker._listen_for_generation
+
+    def listen() -> psycopg.Connection:
+        listener = original()
+        assert listener is not None
+        listeners.append(listener)
+        return listener
+
+    rounds = []
+
+    def run(*, worker_id: str, viral_collection: bool) -> int:
+        processed = run_pg_worker_once(worker_id=worker_id, storage=storage)
+        rounds.append(time.monotonic())
+        if len(rounds) == 1:
+            with psycopg.connect(fair_state, autocommit=True) as db:
+                db.execute("UPDATE generation_tasks SET locked_until=now()-interval '1 hour'")
+                if disconnect:
+                    db.execute("SELECT pg_terminate_backend(%s)", (listeners[0].info.backend_pid,))
+        return processed
+
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "UPDATE generation_tasks SET locked_by='lost',locked_until=now()+interval '1 hour'"
+        )
+        db.execute("UPDATE user_queue_cursors SET running_tasks_count=1")
+    monkeypatch.setattr(worker, "_listen_for_generation", listen)
+    monkeypatch.setattr(worker, "run_pg_worker_round", run)
+    worker.run_forever_pg(
+        worker_id="worker", idle_seconds=0.2, stop_requested=lambda: len(rounds) >= 2
+    )
+    assert len(listeners) == 1 + int(disconnect)
+    assert all(listener.closed for listener in listeners)
+    assert rounds[1] - rounds[0] >= 0.2
+    assert _cursor_count(fair_state, "u1") == 0
+    with psycopg.connect(fair_state) as db:
+        assert db.execute("SELECT status FROM generation_tasks").fetchall() == [
+            ("SUBMISSION_UNCERTAIN",)
+        ]
+        assert db.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
+
+
+def test_event_stop_during_wait_closes_listener(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import generation_worker as worker
+
+    listener = worker._listen_for_generation()
+    assert listener is not None
+    monkeypatch.setattr(worker, "_listen_for_generation", lambda: listener)
+    started = time.monotonic()
+    calls = []
+
+    def run(**kwargs: Any) -> int:
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(worker, "run_pg_worker_round", run)
+    worker.run_forever_pg(
+        worker_id="worker", idle_seconds=5, stop_requested=lambda: time.monotonic() - started > 0.3
+    )
+    assert len(calls) == 1
+    assert time.monotonic() - started < 1
+    assert listener.closed
+
+
+def test_idle_worker_rotates_eight_oldest_cursors(fair_state: str) -> None:
+    users = [f"u{i}" for i in range(10)]
+    _seed(fair_state, user_ids=users, tasks_per_user=0)
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "UPDATE user_queue_cursors SET last_dispatched_at = "
+            "now() - interval '1 hour' * (1 + right(user_id, 1)::int)"
+        )
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    assert run_pg_worker_once(worker_id="idle", storage=storage) == 0
+    with psycopg.connect(fair_state) as db:
+        rows = db.execute(
+            "SELECT user_id, running_tasks_count FROM user_queue_cursors "
+            "WHERE last_dispatched_at > now() - interval '1 minute' ORDER BY user_id"
+        ).fetchall()
+    assert rows == [(user, 0) for user in users[2:]]
+
+
+def test_worker_rechecks_after_first_task_commits(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一轮先生成再改写。前一个任务执行中入队的下游任务不能被旧快照忽略。"""
+    from test_cw030_worker_pg_matrix import _seed_script_rewrite_task
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1)
+    with psycopg.connect(fair_state) as db:
+        db.execute("UPDATE generation_tasks SET provider='fake_h3'")
+    seen = []
+
+    def enqueue(**kwargs: Any) -> None:
+        seen.append("video")
+        _seed_script_rewrite_task(fair_state, task_id="rewrite")
+
+    def rewrite(lease: Any) -> None:
+        seen.append(lease.id)
+
+    monkeypatch.setattr("app.generation_worker._run_pg_generation_step", enqueue)
+    monkeypatch.setattr("app.generation_worker._run_script_rewrite", rewrite)
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    assert run_pg_worker_once(worker_id="w", storage=storage, max_tasks=2) == 2
+    assert seen == ["video", "rewrite"]
+    with psycopg.connect(fair_state) as db:
+        assert db.execute(
+            "SELECT status,locked_by,attempt FROM script_rewrite_tasks WHERE id='rewrite'"
+        ).fetchone() == ("RUNNING", "w", 1)
+        db.execute("DELETE FROM script_rewrite_tasks WHERE id='rewrite'")
+
+
+def test_worker_recovers_uncertain_sheet_without_ready_tasks(fair_state: str) -> None:
+    from test_cw030_worker_pg_matrix import _seed_image_task
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=0)
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "INSERT INTO person_identities (id, owner_user_id, display_name, authorization_status) "
+            "VALUES ('identity-owned', 'u1', '张工', 'AUTHORIZED')"
+        )
+    for task_id in ("expired", "fresh"):
+        _seed_image_task(
+            fair_state,
+            table="character_sheet_tasks",
+            task_id=task_id,
+            status="SUBMISSION_UNCERTAIN",
+        )
+    with psycopg.connect(fair_state) as db:
+        db.execute(
+            "UPDATE character_sheet_tasks SET completed_at = now() - interval '6 minutes' "
+            "WHERE id = 'expired'"
+        )
+        db.execute("UPDATE character_sheet_tasks SET completed_at = now() WHERE id = 'fresh'")
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    assert run_pg_worker_once(worker_id="w", storage=storage) == 0
+    with psycopg.connect(fair_state) as db:
+        assert db.execute(
+            "SELECT id, status, attempt FROM character_sheet_tasks ORDER BY id"
+        ).fetchall() == [("expired", "FAILED", 0), ("fresh", "SUBMISSION_UNCERTAIN", 0)]
+        assert db.execute("SELECT count(*) FROM wallet_transactions").fetchone() == (0,)
 
 
 def test_pg_worker_once_loop_claims_processes_and_drains(fair_state: str) -> None:
@@ -1405,7 +1746,8 @@ def test_pg_saved_video_result_finishes_without_provider_or_quality_credentials(
         raise AssertionError("saved video URLs require neither a provider nor media processing")
 
     monkeypatch.setattr("app.generation_worker.h3_provider_for_task", reject_processing)
-    monkeypatch.setattr("app.generation.final_generation_quality", reject_processing)
+    monkeypatch.setattr(FakeStorageAdapter, "get_object", reject_processing)
+    monkeypatch.setattr(FakeStorageAdapter, "put_object", reject_processing)
     monkeypatch.setattr("app.generation.h3_audio_quality", reject_processing)
     assert (
         run_pg_worker_once(
@@ -1617,3 +1959,235 @@ def test_find_dangling_billing_reservations_detects_bill_03(fair_state: str) -> 
     assert {d.task_id for d in dangling} == {"task-u1-0", "task-u1-3"}
     assert {d.billing_round for d in dangling} == {1}
     assert {d.user_id for d in dangling} == {"u1"}
+
+
+def test_direct_delivery_rolls_back_after_settlement_and_replays_once(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import generation, generation_worker
+
+    lease = _seed_replica_poll(fair_state)
+    with psycopg.connect(fair_state) as pg:
+        pg.execute("UPDATE user_queue_cursors SET running_tasks_count=1")
+    wakes: list[tuple[str, str]] = []
+    monkeypatch.setattr(generation_worker, "_wake_replica_parent", lambda *args: wakes.append(args))
+
+    def deliver() -> None:
+        generation_worker._deliver_pg_generation_result(
+            lease=lease, result_url="https://example.com/result", output_seconds=10.25
+        )
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("crash after settlement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(generation, "release_user_queue_slot_for_task", crash)
+        with pytest.raises(RuntimeError, match="crash after settlement"):
+            deliver()
+    assert not wakes and _cursor_count(fair_state, "u1") == 1
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute(
+            "SELECT status,provider_result_url,actual_output_seconds FROM generation_tasks"
+        ).fetchone() == ("RUNNING", None, None)
+        assert pg.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='u1'"
+        ).fetchone() == (999, 1)
+    deliver()
+    with pytest.raises(RuntimeError, match="lease was lost"):
+        deliver()
+    assert wakes == [("proj-1", "batch-u1")]
+    assert _cursor_count(fair_state, "u1") == 0
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
+
+
+def test_historical_delivery_requires_current_lease_and_keeps_saved_url(fair_state: str) -> None:
+    from app.generation_worker import _deliver_pg_generation_result
+
+    lease = _seed_replica_poll(fair_state)
+    with psycopg.connect(fair_state) as pg:
+        pg.execute(
+            "UPDATE generation_tasks SET status='ARCHIVING', "
+            "provider_result_url='https://example.com/frozen',actual_output_seconds=7"
+        )
+    archive = {**lease, "status": "ARCHIVING", "actual_output_seconds": 7}
+    for stale in (lease, {**archive, "locked_until": "2001-01-01T00:00:00+00:00"}):
+        with pytest.raises(RuntimeError, match="lease was lost"):
+            _deliver_pg_generation_result(lease=stale, result_url="https://example.com/wrong")
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
+    _deliver_pg_generation_result(lease=archive, result_url="https://example.com/wrong")
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute(
+            "SELECT status,provider_result_url,actual_output_seconds FROM generation_tasks"
+        ).fetchone() == ("SUCCEEDED", "https://example.com/frozen", 7)
+
+
+@pytest.mark.parametrize("second_fails", [False, True])
+def test_concurrent_direct_delivery_finishes_whole_batch(
+    fair_state: str, second_fails: bool
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.generation import load_worker_task, mark_task_provider_failed
+    from app.generation_worker import _deliver_pg_generation_result
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=2, task_status="RUNNING")
+    for index in range(2):
+        _seed_reserved(
+            fair_state, task_id=f"task-u1-{index}", available_credits=998, reserved_credits=2
+        )
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.execute("UPDATE user_queue_cursors SET running_tasks_count=1")
+        conn.execute(
+            "UPDATE generation_tasks SET locked_by=id,"
+            "locked_until=(now() + interval '3 minutes')::text"
+        )
+        leases = [load_worker_task(conn, f"task-u1-{i}") for i in range(2)]
+    start = threading.Barrier(2)
+
+    def deliver(lease: dict[str, Any]) -> None:
+        start.wait(timeout=10)
+        if second_fails and lease["id"] == "task-u1-1":
+            with pg_transaction() as raw:
+                mark_task_provider_failed(
+                    BusinessConnection.postgres(raw), lease=lease, provider_task_id="rejected"
+                )
+        else:
+            _deliver_pg_generation_result(lease=lease, result_url="https://example.com/result")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(deliver, leases))
+    with psycopg.connect(fair_state) as pg:
+        status = "COMPLETED_WITH_FAILURES" if second_fails else "SUCCEEDED"
+        assert pg.execute("SELECT status FROM generation_batches").fetchone() == (status,)
+        assert pg.execute(
+            "SELECT available_credits,reserved_credits FROM wallets WHERE user_id='u1'"
+        ).fetchone() == (999 if second_fails else 998, 0)
+    assert _cursor_count(fair_state, "u1") == 0
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
+    terminal = "RELEASE" if second_fails else "SETTLE"
+    assert _billing_rows(fair_state, "task-u1-1") == [("RESERVE", 1), (terminal, 1)]
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_delivery_locks_batch_after_wallet_before_refresh(
+    fair_state: str, monkeypatch: pytest.MonkeyPatch, success: bool
+) -> None:
+    from app import generation, generation_worker
+
+    lease = _seed_replica_poll(fair_state)
+    settle = generation.finalize_internal_billing
+    refresh = generation._refresh_batch_status_in_transaction
+    lock_sql = "SELECT id FROM generation_batches FOR NO KEY UPDATE NOWAIT"
+
+    def check_wallet(*args: Any, **kwargs: Any) -> None:
+        with psycopg.connect(fair_state, autocommit=True) as other:
+            other.execute(lock_sql)
+        settle(*args, **kwargs)
+
+    def check_refresh(*args: Any, **kwargs: Any) -> None:
+        with psycopg.connect(fair_state, autocommit=True) as other:
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                other.execute(lock_sql)
+        refresh(*args, **kwargs)
+
+    monkeypatch.setattr(generation, "finalize_internal_billing", check_wallet)
+    monkeypatch.setattr(generation, "_refresh_batch_status_in_transaction", check_refresh)
+    if success:
+        generation_worker._deliver_pg_generation_result(
+            lease=lease, result_url="https://example.com/result"
+        )
+    else:
+        with pg_transaction() as raw:
+            generation.mark_task_provider_failed(
+                BusinessConnection.postgres(raw), lease=lease, provider_task_id="rejected"
+            )
+    terminal = "SETTLE" if success else "RELEASE"
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), (terminal, 1)]
+
+
+def test_delivery_preserves_invalid_historical_issues(fair_state: str) -> None:
+    from app import generation_worker
+
+    lease = _seed_replica_poll(fair_state)
+    with psycopg.connect(fair_state) as pg:
+        pg.execute("UPDATE generation_tasks SET quality_issue_codes='['")
+    with pytest.raises(json.JSONDecodeError):
+        generation_worker._deliver_pg_generation_result(
+            lease=lease, result_url="https://example.com/result"
+        )
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1)]
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute("SELECT status,quality_issue_codes FROM generation_tasks").fetchone() == (
+            "RUNNING",
+            "[",
+        )
+
+
+@pytest.mark.parametrize("new_receipt", [False, True])
+def test_late_submission_after_confirmed_retry_cannot_replace_new_attempt(
+    fair_state: str, new_receipt: bool
+) -> None:
+    from app.generation import (
+        ConfirmNotChargedRequest,
+        confirm_generation_task_not_charged,
+        mark_generation_task_running,
+    )
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1, wallet_credits=1000)
+    old = _acquire(fair_state, "same-worker")
+    assert old is not None
+    sql = (
+        "SELECT status,attempt,locked_by,locked_until,provider_task_id "
+        "FROM generation_tasks WHERE id='task-u1-0'"
+    )
+    snapshots = []
+
+    class Delayed(_StepwiseMetasoProvider):
+        def submit_image_to_video(self, request: dict[str, Any]) -> str:
+            with pg_transaction() as raw:
+                conn = BusinessConnection.postgres(raw)
+                conn.execute(
+                    "UPDATE generation_tasks SET locked_until=now()-interval '1 minute' "
+                    "WHERE id='task-u1-0'"
+                )
+                mark_expired_active_leases_needing_attention(conn)
+            with pg_transaction() as raw:
+                confirm_generation_task_not_charged(
+                    BusinessConnection.postgres(raw),
+                    task_id="task-u1-0",
+                    actor=CurrentUser("u1", "u1", "User One", "admin"),
+                    request=ConfirmNotChargedRequest(idempotency_key="retry", reason="confirmed"),
+                )
+            fresh = _acquire(fair_state, "same-worker")
+            assert fresh is not None and fresh["attempt"] != old["attempt"]
+            if new_receipt:
+                with pg_transaction() as raw:
+                    mark_generation_task_running(
+                        BusinessConnection.postgres(raw),
+                        lease=fresh,
+                        provider_task_id="new",
+                        provider_request={},
+                    )
+            with psycopg.connect(fair_state) as pg:
+                snapshots.append(pg.execute(sql).fetchone())
+            return super().submit_image_to_video(request)
+
+    _run_pg_generation_step(
+        lease=old,
+        first_frame_storage=FakeStorageAdapter(provider="cos", bucket="bucket"),
+        provider_override=Delayed(),
+    )
+    with psycopg.connect(fair_state) as pg:
+        assert snapshots == [pg.execute(sql).fetchone()]
+        audit = pg.execute(
+            "SELECT metadata_json FROM audit_logs WHERE entity_id='task-u1-0' "
+            "AND action='generation_task.late_submission'"
+        ).fetchall()
+        assert len(audit) == 1
+        metadata = json.loads(audit[0][0])
+        assert metadata["attempt"] == old["attempt"]
+        assert metadata["provider_task_id_tail"] == "epwise-1"
+        assert "provider-stepwise-1" not in audit[0][0]
+    assert _cursor_count(fair_state, "u1") == 1

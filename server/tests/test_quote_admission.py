@@ -273,11 +273,11 @@ def test_accepted_replay_ignores_missing_or_expired_quote(
         quote_contracts, "validate_quote", lambda *a, **k: pytest.fail("回放不应重新校验报价")
     )
     monkeypatch.setattr(
-        module, "_reserve_generation_credit", lambda *a, **k: pytest.fail("回放不应重复预扣")
+        generation, "_reserve_generation_credit", lambda *a, **k: pytest.fail("回放不应重复预扣")
     )
     monkeypatch.setattr(module, "require_not_auditor", lambda *a, **k: None)
     monkeypatch.setattr(generation, "require_project_access", lambda *a, **k: None)
-    monkeypatch.setattr(independent, "is_customer_production", lambda: False)
+    monkeypatch.setattr(generation, "is_customer_production", lambda: False)
     monkeypatch.setattr(module, "get_generation_batch", lambda *a, **k: "original-batch")
     if kind == "replica":
         request = generation.GenerationBatchRequest(**fields, first_frame_asset_id="frame")
@@ -299,7 +299,7 @@ def test_accepted_replay_ignores_missing_or_expired_quote(
         request = independent.IndependentVideoRequest(**fields, mode="t2v", ratio="16:9")
         monkeypatch.setattr(
             independent,
-            "_find_independent_batch",
+            "_find_idempotent_batch",
             lambda *a, **k: {
                 "id": "original-batch",
                 "request_hash": independent._independent_request_hash(request),
@@ -491,9 +491,9 @@ def test_new_paid_entrypoints_reject_legacy_request_before_task_or_wallet_write(
                 idempotency_key="new-attempt",
             )
     else:
-        monkeypatch.setattr(module, "is_customer_production", lambda: False)
+        monkeypatch.setattr(generation, "is_customer_production", lambda: False)
         monkeypatch.setattr(
-            module, "read_runtime_limits", lambda *a: {"max_generation_count_per_batch": 4}
+            generation, "read_runtime_limits", lambda *a: {"max_generation_count_per_batch": 4}
         )
         fields: dict[str, Any] = {
             "quantity": 1,
@@ -530,7 +530,7 @@ def test_new_paid_entrypoints_reject_legacy_request_before_task_or_wallet_write(
                     conn, actor=actor, project_id="project", request=replica_request
                 )
         else:
-            monkeypatch.setattr(independent, "_find_independent_batch", lambda *a, **k: None)
+            monkeypatch.setattr(independent, "_find_idempotent_batch", lambda *a, **k: None)
             independent_request = independent.IndependentVideoRequest(
                 **fields, prompt_text="有效提示词", mode="t2v", ratio="16:9"
             )
@@ -579,6 +579,7 @@ class BillingConnection:
                 "budget_units": params[11],
                 "reserved_credits": params[12],
                 "request_fingerprint": params[14],
+                "source_kind": params[16],
                 "pricing_snapshot_json": params[9],
                 "funding_json": params[13],
                 "billing_round": params[5],
@@ -711,7 +712,10 @@ class RegenerationConnection:
             row = self.tasks[0] if "FROM generation_tasks" in statement else self.batch
             return SimpleNamespace(fetchone=lambda: row, fetchall=lambda: self.tasks)
         self.writes.append(statement)
-        return SimpleNamespace(rowcount=self.write_rowcount)
+        return SimpleNamespace(
+            rowcount=self.write_rowcount,
+            fetchone=lambda: self.tasks[0] if self.write_rowcount else None,
+        )
 
     def rollback(self) -> None:
         self.rollbacks += 1
@@ -730,7 +734,6 @@ def regeneration(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "require_batch_access",
         "require_regeneration_provider_ready",
         "require_task_paid_regeneration_state",
-        "snapshot_generation_rates",
         "ensure_user_queue_cursor",
         "insert_audit",
         "_refresh_batch_status_in_transaction",

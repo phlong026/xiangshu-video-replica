@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -11,8 +11,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.auth import ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessRow
+from app.first_frame_routes import require_frame_task_access
 from app.media_routes import get_request_media_storage
-from app.permissions import remap_security_denial, require_project_access
+from app.permissions import require_project_access
 from app.source_frames import (
     SOURCE_FRAME_CANDIDATES_KIND,
     SOURCE_FRAME_SELECTION_KIND,
@@ -26,6 +27,8 @@ from app.source_frames import (
     load_source_frame_task,
 )
 from app.storage import StorageAdapter
+from app.task_response import TaskResponse
+from app.versions import VersionResponse
 
 router = APIRouter(prefix="/api", tags=["source-frames"])
 
@@ -66,34 +69,11 @@ class ConfirmSourceFrameRequest(BaseModel):
     character_features: SourceFrameCharacterFeatures | None = None
 
 
-class VersionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
-    project_id: str
-    asset_id: str | None
-    kind: str
-    version_number: int
-    payload: dict[str, Any]
-    created_by_user_id: str | None
-    created_at: str
-
-
-class SourceFrameTaskResponse(BaseModel):
-    id: str
+class SourceFrameTaskResponse(TaskResponse):
     project_id: str
     asset_id: str
     timestamps_seconds: list[float]
-    status: str
-    attempt: int
     result_version_id: str | None
-    error_code: str | None
-    error_message: str | None
-    retryable: bool
-    created_at: str
-    updated_at: str
-    started_at: str | None
-    completed_at: str | None
 
 
 def get_source_frame_extractor() -> SourceFrameExtractor:
@@ -138,21 +118,7 @@ def read_source_frame_task(
     actor: ShortAuthUser,
 ) -> SourceFrameTaskResponse:
     row = load_source_frame_task(conn, task_id)
-    try:
-        require_project_access(
-            conn,
-            actor=actor,
-            project_id=str(row["project_id"]),
-            action="source_frame.task.read",
-        )
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            raise remap_security_denial(
-                exc,
-                status_code=404,
-                detail={"code": "SOURCE_FRAME_TASK_NOT_FOUND", "message": "取帧任务不存在。"},
-            ) from exc
-        raise
+    require_frame_task_access(conn, actor, row, frame="source")
     return source_frame_task_response(row)
 
 
@@ -203,7 +169,7 @@ def read_latest_source_frames(
     row = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
     if row is None:
         return None
-    return version_response(row)
+    return VersionResponse.from_row(row)
 
 
 @router.post("/projects/{project_id}/source-frames/confirm", response_model=VersionResponse)
@@ -224,7 +190,7 @@ def confirm_project_source_frame(
                 else request.character_features.model_dump()
             ),
         )
-        return version_response(row)
+        return VersionResponse.from_row(row)
 
 
 @router.get(
@@ -251,46 +217,21 @@ def read_latest_source_frame_selection(
                 "message": "源画面候选已更新，请重新确认源画面。",
             },
         )
-    return version_response(row)
-
-
-def version_response(row: BusinessRow) -> VersionResponse:
-    return VersionResponse(
-        id=str(row["id"]),
-        project_id=str(row["project_id"]),
-        asset_id=None if row["asset_id"] is None else str(row["asset_id"]),
-        kind=str(row["kind"]),
-        version_number=int(row["version_number"]),
-        payload=json.loads(str(row["payload_json"])),
-        created_by_user_id=None
-        if row["created_by_user_id"] is None
-        else str(row["created_by_user_id"]),
-        created_at=str(row["created_at"]),
-    )
+    return VersionResponse.from_row(row)
 
 
 def source_frame_task_response(row: BusinessRow) -> SourceFrameTaskResponse:
     request = json.loads(str(row["request_json"]))
     timestamps = request.get("timestamps_seconds")
-    return SourceFrameTaskResponse(
-        id=str(row["id"]),
+    return SourceFrameTaskResponse.from_row(
+        row,
         project_id=str(row["project_id"]),
         asset_id=str(row["asset_id"]),
         timestamps_seconds=(
             [float(value) for value in timestamps] if isinstance(timestamps, list) else []
         ),
         status=str(row["status"]),
-        attempt=int(row["attempt"]),
         result_version_id=(
             None if row["result_version_id"] is None else str(row["result_version_id"])
         ),
-        error_code=None if row["error_code"] is None else str(row["error_code"]),
-        error_message=(
-            None if row["error_message_redacted"] is None else str(row["error_message_redacted"])
-        ),
-        retryable=bool(row["retryable"]),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-        started_at=None if row["started_at"] is None else str(row["started_at"]),
-        completed_at=(None if row["completed_at"] is None else str(row["completed_at"])),
     )

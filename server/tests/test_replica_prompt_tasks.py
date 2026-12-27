@@ -43,7 +43,7 @@ from app.analysis import FakeGemini
 from app.auth import CurrentUser, Role, get_current_user_short_tx
 from app.customer_fence import get_business_db
 from app.db_pg import DATABASE_URL_ENV, close_pg_pool, pg_transaction
-from app.db_portable import BusinessConnection
+from app.db_portable import BusinessConnection, BusinessRow
 from app.replica_prompt import (
     ERROR_CANCELLED,
     ERROR_INTERRUPTED,
@@ -1111,3 +1111,232 @@ def test_crashed_long_source_review_releases_parent_then_recovers_unknown_cost_o
         assert pg.execute("SELECT count(*) FROM billing_attempts").fetchone() == (1,)
     assert _wallet(rp_state) == (10, 0)
     assert _ledger(rp_state) == ["RESERVE", "RELEASE"]
+
+
+def seed_worker_video_task(dsn: str, kind: str) -> None:
+    """两类任务复用同一素材和钱包，基准也使用此入口。"""
+    _seed_asset(dsn, task_status="PENDING" if kind == "replica_prompt" else None)
+    with pg_transaction() as raw:
+        raw.execute(
+            "INSERT INTO runtime_settings "
+            "(id, max_generation_count_per_batch, max_concurrent_h3_tasks, "
+            "internal_base_unit_price_fen, min_recharge_fen, recharge_step_fen, "
+            "fair_queue_enabled) "
+            "VALUES (1, 4, 100, 1000, 10000, 1000, true) ON CONFLICT (id) DO NOTHING"
+        )
+        if kind == "analysis":
+            raw.execute(
+                "INSERT INTO analysis_tasks "
+                "(id,project_id,asset_id,created_by_user_id,duration_seconds) "
+                "VALUES ('task-1','proj-1','asset-1','owner-1',12)"
+            )
+        raw.execute("UPDATE billing_tariffs SET unit_cost_fen=9 WHERE service='analysis'")
+        accept_operation(
+            BusinessConnection.postgres(raw),
+            user_id="owner-1",
+            service="analysis",
+            source_id="task-1",
+            units=1,
+        )
+
+
+@pytest.mark.parametrize("kind", ["analysis", "replica_prompt"])
+@pytest.mark.parametrize("stage", ["success", "provider", "receipt", "publication", "cancel"])
+def test_worker_video_task_cost_and_publication(
+    rp_state: str, monkeypatch: pytest.MonkeyPatch, kind: str, stage: str
+) -> None:
+    from app import generation_worker as worker
+    from app.analysis import AnalysisProviderFailed
+    from app.analysis_routes import cancel_analysis_task
+
+    seed_worker_video_task(rp_state, kind)
+    model = FakeGemini()
+    method = "analyze" if kind == "analysis" else "analyze_replica_prompt"
+    original = getattr(model, method)
+    calls: list[str] = []
+    wakes: list[str] = []
+
+    def respond(**kwargs: Any) -> Any:
+        calls.append("model")
+        if stage == "provider":
+            raise AnalysisProviderFailed("模型请求失败", retryable=True)
+        if stage == "cancel":
+            cancel = cancel_analysis_task if kind == "analysis" else cancel_replica_prompt_task
+            with pg_transaction() as raw:
+                cancel(BusinessConnection.postgres(raw), task_id="task-1", actor=_owner())
+        return original(**kwargs)
+
+    monkeypatch.setattr(model, method, respond)
+    monkeypatch.setattr("app.replica_prompt.build_long_video_provider", lambda *a, **kw: model)
+    monkeypatch.setattr(worker, "_wake_replica_parent", lambda project, task: wakes.append(task))
+
+    committed_receipts = []
+
+    def interrupt_publication(*args: Any, **kwargs: Any) -> None:
+        with psycopg.connect(rp_state) as pg:
+            committed_receipts.extend(
+                pg.execute("SELECT status, usage_amount FROM operation_cost_records").fetchall()
+            )
+        raise RuntimeError("发布失败")
+
+    if stage == "publication":
+        monkeypatch.setattr(worker, f"complete_{kind}_task", interrupt_publication)
+    if stage == "receipt":
+        complete_cost = worker.complete_operation_cost
+
+        def interrupt_receipt(*args: Any, **kwargs: Any) -> None:
+            if "receipt" not in calls:
+                calls.append("receipt")
+                raise RuntimeError("首次成本记录失败")
+            complete_cost(*args, **kwargs)
+
+        monkeypatch.setattr(worker, "complete_operation_cost", interrupt_receipt)
+
+    assert (
+        worker.run_pg_worker_once(
+            worker_id="worker-a",
+            storage=FakeStorageAdapter(provider="cos", bucket="bucket"),
+            analysis_provider=model,
+            max_tasks=1,
+        )
+        == 1
+    )
+    assert calls.count("model") == 1
+    if stage == "publication":
+        assert committed_receipts == [("ACTUAL", 1)]
+    assert wakes == (["task-1"] if kind == "analysis" and stage in {"success", "cancel"} else [])
+    assert _wallet(rp_state) == ((9, 0) if stage == "success" else (10, 0))
+    assert _ledger(rp_state) == ["RESERVE", "SETTLE" if stage == "success" else "RELEASE"]
+    with psycopg.connect(rp_state) as pg:
+        task = pg.execute(
+            f"SELECT status, error_code, locked_by, locked_until FROM {kind}_tasks"
+        ).fetchone()
+        assert task is not None
+        assert task[0] == ("SUCCEEDED" if stage == "success" else "FAILED")
+        assert task[2:] == (None, None)
+        if stage == "cancel":
+            assert task[1] == ("ANALYSIS_TASK_CANCELLED" if kind == "analysis" else ERROR_CANCELLED)
+        versions = pg.execute("SELECT kind FROM versions ORDER BY kind").fetchall()
+        expected = [("analysis",), ("shot_card",)] if kind == "analysis" else [("replica_prompt",)]
+        assert versions == (expected if stage == "success" else [])
+        cost = ("UNKNOWN", None, None) if stage == "provider" else ("ACTUAL", 1, 9)
+        assert pg.execute(
+            "SELECT source_type, source_id, status, usage_amount, cost_fen "
+            "FROM operation_cost_records"
+        ).fetchall() == [(f"{kind}_task", "task-1:1", *cost)]
+        assert pg.execute("SELECT state, usage, cost_fen FROM billing_attempts").fetchall() == [
+            cost
+        ]
+
+
+@pytest.mark.parametrize("other_context", ["same", "different"])
+def test_analysis_enqueue_conflict_after_concurrent_insert(
+    rp_state: str, monkeypatch: pytest.MonkeyPatch, other_context: str
+) -> None:
+    from app.analysis import enqueue_analysis_task
+
+    _seed_asset(rp_state)
+    guard = Barrier(2)
+    execute = BusinessConnection.execute
+
+    def simultaneous_lookup(
+        conn: BusinessConnection, sql: str, params: Sequence[object] = ()
+    ) -> Any:
+        result = execute(conn, sql, params)
+        if "SELECT * FROM analysis_tasks" in sql and "status IN" in sql:
+            if conn not in seen:
+                seen.append(conn)
+                guard.wait(timeout=10)
+        return result
+
+    seen: list[BusinessConnection] = []
+    monkeypatch.setattr(BusinessConnection, "execute", simultaneous_lookup)
+
+    def submit(context: str) -> tuple[BusinessRow, bool] | HTTPException:
+        try:
+            with pg_transaction() as raw:
+                return enqueue_analysis_task(
+                    BusinessConnection.postgres(raw),
+                    project_id="proj-1",
+                    asset_id="asset-1",
+                    created_by_user_id="owner-1",
+                    duration_seconds=12,
+                    generation_context={"name": context},
+                    request_id=context,
+                )
+        except HTTPException as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ["same", other_context], timeout=20))
+    successes = [result for result in results if not isinstance(result, HTTPException)]
+    failures = [result for result in results if isinstance(result, HTTPException)]
+    assert sum(created for _, created in successes) == 1
+    if other_context == "same":
+        assert not failures
+        assert successes[0][0]["id"] == successes[1][0]["id"]
+    else:
+        assert len(failures) == 1
+        assert failures[0].status_code == 409
+        assert failures[0].detail["code"] == "ANALYSIS_CONTEXT_CONFLICT"
+    assert _wallet(rp_state) == (9, 1)
+    assert _ledger(rp_state, str(successes[0][0]["id"])) == ["RESERVE"]
+
+
+@pytest.mark.parametrize("kind", ["analysis", "replica_prompt"])
+def test_video_task_old_attempt_cannot_prepare_or_fail_new_lease(rp_state: str, kind: str) -> None:
+    from app.analysis_routes import acquire_analysis_task, fail_analysis_task, prepare_analysis_task
+
+    seed_worker_video_task(rp_state, kind)
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        if kind == "analysis":
+            analysis_lease = acquire_analysis_task(conn, worker_id="worker-a")
+            assert analysis_lease is not None
+        else:
+            prompt_lease = acquire_replica_prompt_task(conn, worker_id="worker-a")
+            assert prompt_lease is not None
+        raw.execute(f"UPDATE {kind}_tasks SET attempt = 2 WHERE id = 'task-1'")
+    storage = FakeStorageAdapter(provider="fake", bucket="test-bucket")
+    with pytest.raises(HTTPException) as caught, pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        if kind == "analysis":
+            prepare_analysis_task(
+                conn, lease=analysis_lease, storage=storage, provider=FakeGemini()
+            )
+        else:
+            prepare_replica_prompt_task(
+                conn, lease=prompt_lease, storage=storage, provider=FakeGemini()
+            )
+    assert caught.value.status_code == 409
+    assert caught.value.detail["code"] == f"{kind.upper()}_TASK_INPUT_UNAVAILABLE"
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        if kind == "analysis":
+            fail_analysis_task(conn, lease=analysis_lease, cause=RuntimeError("过期尝试"))
+        else:
+            fail_replica_prompt_task(conn, lease=prompt_lease, cause=RuntimeError("过期尝试"))
+    with psycopg.connect(rp_state) as pg:
+        assert pg.execute(
+            f"SELECT status, attempt, locked_by, error_code FROM {kind}_tasks"
+        ).fetchone() == ("RUNNING", 2, "worker-a", None)
+        assert pg.execute("SELECT count(*) FROM audit_logs").fetchone() == (0,)
+    assert _wallet(rp_state) == (9, 1)
+    assert _ledger(rp_state) == ["RESERVE"]
+
+
+def test_auditor_cannot_cancel_replica_prompt_task(rp_state: str) -> None:
+    seed_worker_video_task(rp_state, "replica_prompt")
+    auditor = CurrentUser(
+        id="auditor-1", username="auditor_1", display_name="Auditor", role="auditor"
+    )
+    with pytest.raises(HTTPException) as caught, pg_transaction() as raw:
+        cancel_replica_prompt_task(
+            BusinessConnection.postgres(raw), task_id="task-1", actor=auditor
+        )
+    assert caught.value.status_code == 403
+    assert caught.value.detail["code"] == "ROLE_FORBIDDEN"
+    assert _wallet(rp_state) == (9, 1)
+    assert _ledger(rp_state) == ["RESERVE"]
+    with psycopg.connect(rp_state) as pg:
+        assert pg.execute("SELECT status FROM replica_prompt_tasks").fetchone() == ("PENDING",)

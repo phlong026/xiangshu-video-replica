@@ -6,7 +6,7 @@
 - ``_reconcile_interval_seconds``：默认周期与非法值回退；
 - ``_reconcile_due``：进程内节流语义（这是把对账移出 worker 热路径的关键）；
 - ``run_forever_pg``：``concurrency<=1`` 时必须走历史串行路径（向后兼容）；
-- ``run_forever_pg`` / ``_run_forever_serial`` / ``_idle_wait``：优雅停机语义
+- ``run_forever_pg`` / ``_idle_wait``：优雅停机语义
   （P1-3：SIGTERM 后在途一轮跑完、不再开新一轮，空闲等待小片观察停机标志）。
 
 涉及数据库的两处改动——对账候选 SQL 的放宽与加锁、R1 缺秒数兜底结算——
@@ -16,7 +16,10 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 # 必须在导入 app 模块前设置：审计写入依赖该密钥。
 os.environ.setdefault(
@@ -25,13 +28,16 @@ os.environ.setdefault(
 )
 
 import pytest
+from fastapi import HTTPException
 
 import app.generation_worker as generation_worker
+from app import prompt_optimizer, replica_pipeline
 from app.generation_worker import (
     _DEFAULT_RECONCILE_INTERVAL_SECONDS,
     _RECONCILE_INTERVAL_ENV,
     _WORKER_CONCURRENCY_ENV,
 )
+from app.storage import FakeStorageAdapter
 
 
 def test_worker_concurrency_defaults_to_serial(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,27 +101,27 @@ def test_reconcile_due_always_true_at_zero_interval(monkeypatch: pytest.MonkeyPa
 
 def test_run_forever_pg_keeps_serial_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """concurrency<=1 必须走历史串行循环，不得改变既有部署行为。"""
-    seen: list[tuple[str, float, bool]] = []
+    seen: list[tuple[str, int, bool]] = []
 
-    def fake_serial(
-        *,
-        worker_id: str,
-        idle_seconds: float,
-        viral_collection: bool,
-        stop_requested: object = None,
-    ) -> None:
-        seen.append((worker_id, idle_seconds, viral_collection))
+    def fake_round(*, worker_id: str, viral_collection: bool) -> int:
+        seen.append((worker_id, threading.get_ident(), viral_collection))
+        return 1
 
     def fake_pool(**_: object) -> None:
         raise AssertionError("concurrency<=1 时不应进入线程池路径")
 
-    monkeypatch.setattr(generation_worker, "_run_forever_serial", fake_serial)
+    monkeypatch.setattr(generation_worker, "run_pg_worker_round", fake_round)
     monkeypatch.setattr(generation_worker, "ThreadPoolExecutor", fake_pool)
 
-    generation_worker.run_forever_pg(worker_id="w-1", idle_seconds=0.0, concurrency=1)
-    generation_worker.run_forever_pg(worker_id="w-2", idle_seconds=0.0, concurrency=0)
-
-    assert seen == [("w-1", 0.0, False), ("w-2", 0.0, False)]
+    for n in (1, 0):
+        limit = len(seen) + 1
+        generation_worker.run_forever_pg(
+            worker_id=f"w-{n}",
+            idle_seconds=0.0,
+            concurrency=n,
+            stop_requested=lambda: len(seen) >= limit,
+        )
+    assert seen == [("w-1", threading.get_ident(), False), ("w-0", threading.get_ident(), False)]
 
 
 def test_serial_loop_finishes_in_flight_round_then_stops(
@@ -129,7 +135,7 @@ def test_serial_loop_finishes_in_flight_round_then_stops(
         return 1
 
     monkeypatch.setattr(generation_worker, "run_pg_worker_round", fake_round)
-    generation_worker._run_forever_serial(
+    generation_worker.run_forever_pg(
         worker_id="w-stop",
         idle_seconds=0.0,
         viral_collection=False,
@@ -176,6 +182,38 @@ def test_idle_wait_observes_stop_promptly() -> None:
     assert time.monotonic() - started < 2.0
 
 
+@pytest.mark.parametrize("concurrency", [1, 3])
+@pytest.mark.parametrize("error", [RuntimeError("失联"), HTTPException(503)])
+def test_event_loop_recovers_after_failed_round(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    concurrency: int,
+    error: Exception,
+) -> None:
+    rounds: list[tuple[str, int, bool]] = []
+    owner = threading.get_ident()
+
+    def run(*, worker_id: str, viral_collection: bool) -> int:
+        rounds.append((worker_id, threading.get_ident(), viral_collection))
+        if len(rounds) <= concurrency:
+            raise error
+        return 1
+
+    monkeypatch.setattr(generation_worker, "run_pg_worker_round", run)
+    generation_worker.run_forever_pg(
+        worker_id="w",
+        concurrency=concurrency,
+        idle_seconds=0,
+        viral_collection=True,
+        stop_requested=lambda: len(rounds) >= 2 * concurrency,
+    )
+    assert len(rounds) == 2 * concurrency
+    assert all(viral for _, _, viral in rounds)
+    assert all((thread == owner) == (concurrency == 1) for _, thread, _ in rounds)
+    assert all(name == "w" if concurrency == 1 else name.startswith("w-") for name, _, _ in rounds)
+    assert "generation worker" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # M3（2026-11-15 审计修复）：待支付订单 sweep 的节流与入口冒烟（纯单元）。
 # ---------------------------------------------------------------------------
@@ -219,3 +257,198 @@ def test_recharge_sweep_entry_is_safe_on_non_pg_config(
     monkeypatch.setenv("VIDEO_REPLICA_DATABASE_URL", "sqlite:///:memory:")
     # 不得 raise；非 PG 配置下静默返回。
     generation_worker._run_recharge_order_sweep_once()
+
+
+_CLAIMS = (
+    "_acquire_replica_pipeline_lease",
+    "acquire_viral_import_task",
+    "claim_oral_work",
+    "acquire_generation_work",
+    "acquire_character_generation_task",
+    "acquire_analysis_task",
+    "acquire_replica_prompt_task",
+    "acquire_script_rewrite_task",
+    "acquire_script_from_audio_task",
+    "acquire_generation_reconcile_operation",
+    "_run_pg_source_frame_once",
+    "acquire_first_frame_task",
+    "acquire_character_sheet_task",
+)
+
+
+@pytest.fixture()
+def worker_cycle(monkeypatch: pytest.MonkeyPatch):
+    worker = generation_worker
+    active = []
+    calls = []
+    pending = {}
+
+    @contextmanager
+    def transaction():
+        assert not active
+        active.append(SimpleNamespace())
+        try:
+            yield active[0]
+        finally:
+            active.pop()
+
+    def claim(name):
+        def take(*args, **kwargs):
+            assert bool(active) == (name not in {"prompt", "_run_pg_source_frame_once"})
+            calls.append(name)
+            return pending.pop(name, None)
+
+        return take
+
+    monkeypatch.setattr(worker, "pg_transaction", transaction)
+    monkeypatch.setattr(worker, "_has_follow_up_work", lambda: True)
+    monkeypatch.setattr(worker, "_cleanup_audio_objects", lambda *args: None)
+    monkeypatch.setattr(worker, "sweep_replica_pipelines", lambda **kwargs: None)
+    monkeypatch.setattr(worker, "_reconcile_due", lambda: False)
+    monkeypatch.setattr(worker, "_recharge_sweep_due", lambda: False)
+    monkeypatch.setattr(prompt_optimizer, "run_prompt_task", claim("prompt"))
+    for name in _CLAIMS:
+        monkeypatch.setattr(worker, name, claim(name))
+
+    def run(limit=None):
+        count = worker.run_pg_worker_once(
+            worker_id="worker",
+            storage=FakeStorageAdapter(provider="cos", bucket="qa"),
+            max_tasks=limit,
+        )
+        assert not active
+        return count
+
+    return run, calls, pending, active
+
+
+def test_worker_order_and_limit_even_after_drive_failure(worker_cycle, monkeypatch):
+    run, calls, pending, active = worker_cycle
+    assert run() == 0
+    assert calls == ["prompt", *_CLAIMS]
+    calls.clear()
+    pending.update(prompt=True, _acquire_replica_pipeline_lease=object())
+
+    def fail(*args):
+        assert active
+        raise RuntimeError("drive failed")
+
+    def logged(lease, exc):
+        assert not active and str(exc) == "drive failed"
+        calls.append("logged")
+
+    monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", fail)
+    monkeypatch.setattr(generation_worker, "_log_replica_drive_failure", logged)
+    assert run(2) == 2
+    assert calls == ["prompt", _CLAIMS[0], "logged"]
+
+
+def test_oral_arriving_after_import_precedes_queued_video_at_limit(worker_cycle, monkeypatch):
+    run, calls, pending, active = worker_cycle
+    pending["acquire_generation_work"] = object()
+
+    def finish_import_scan(*args, **kwargs):
+        assert active
+        calls.append("acquire_viral_import_task")
+        pending["claim_oral_work"] = object()
+
+    monkeypatch.setattr(generation_worker, "acquire_viral_import_task", finish_import_scan)
+    monkeypatch.setattr(generation_worker, "_run_oral", lambda *args: True)
+    assert run(1) == 1
+    assert calls == ["prompt", *_CLAIMS[:3]]
+    assert set(pending) == {"acquire_generation_work"}
+
+
+def test_oral_preparation_lease_loss_restarts_without_counting(worker_cycle, monkeypatch):
+    run, calls, pending, active = worker_cycle
+    pending["claim_oral_work"] = SimpleNamespace(record_id="oral", kind="submit")
+
+    def lose(*args):
+        assert active
+        raise generation_worker.OralLeaseLostError()
+
+    monkeypatch.setattr(generation_worker, "prepare_oral_work", lose)
+    assert run(1) == 0
+    assert calls == ["prompt", *_CLAIMS[:3], "prompt", *_CLAIMS]
+
+
+@pytest.mark.parametrize("domain,index", [("analysis", 5), ("generation", 3), ("first_frame", 11)])
+@pytest.mark.parametrize("status", ["SUSPENDED", "DRAINING", "DELIVERED"])
+def test_submit_denied_is_settled_in_a_new_transaction(
+    worker_cycle, monkeypatch, domain, index, status
+):
+    run, calls, pending, active = worker_cycle
+    task = (
+        {"id": "sub", "attempt": 2, "status": "SUBMITTING", "created_by_user_id": "u1"}
+        if domain == "generation"
+        else SimpleNamespace(id="sub", attempt=2)
+    )
+    pending[_CLAIMS[index]] = task
+    transactions = []
+    actions = []
+
+    def parent(conn, **kwargs):
+        assert kwargs == {"domain": domain, "sub_task_id": "sub"}
+        transactions.append(active[0])
+        return "pipeline"
+
+    def deny(conn, **kwargs):
+        assert kwargs == {
+            "domain": domain,
+            "sub_task_id": "sub",
+            "attempt": 2,
+            "pipeline_id": "pipeline",
+        }
+        assert transactions == active
+        return False
+
+    def current(conn, pipeline_id):
+        assert pipeline_id == "pipeline" and active[0] is not transactions[0]
+        transactions.append(active[0])
+        return status
+
+    def stop(conn, *, lease, draining):
+        assert active[0] is transactions[1] and lease is task
+        actions.append(draining)
+
+    monkeypatch.setattr(replica_pipeline, "pipeline_id_for_sub_task", parent)
+    monkeypatch.setattr(replica_pipeline, "issue_submit_intent", deny)
+    monkeypatch.setattr(replica_pipeline, "pipeline_status_of", current)
+    if domain == "analysis":
+        monkeypatch.setattr(generation_worker, "stop_analysis_task_submission", stop)
+    else:
+        monkeypatch.setattr(
+            generation_worker,
+            f"cancel_{domain}_task_on_drain",
+            lambda conn, lease: stop(conn, lease=lease, draining=True),
+        )
+        monkeypatch.setattr(
+            generation_worker,
+            f"hold_{domain}_task_submission",
+            lambda conn, lease: stop(conn, lease=lease, draining=False),
+        )
+    assert run() == 1
+    assert actions == [status != "SUSPENDED"]
+    first_pass = _CLAIMS if domain == "generation" else _CLAIMS[: index + 1]
+    assert calls == ["prompt", *first_pass, "prompt", *_CLAIMS]
+
+
+@pytest.mark.parametrize("pipeline", [None, "pipeline"])
+def test_allowed_analysis_runs_after_intent_commit(worker_cycle, monkeypatch, pipeline):
+    run, calls, pending, active = worker_cycle
+    pending["acquire_analysis_task"] = SimpleNamespace(id="sub", attempt=1)
+
+    def issue(*args, **kwargs):
+        assert active and pipeline
+        calls.append("intent")
+        return True
+
+    def execute(*args, **kwargs):
+        assert not active
+        calls.append("paid")
+
+    monkeypatch.setattr(replica_pipeline, "pipeline_id_for_sub_task", lambda *a, **kw: pipeline)
+    monkeypatch.setattr(replica_pipeline, "issue_submit_intent", issue)
+    monkeypatch.setattr(generation_worker, "_run_video_task", execute)
+    assert run(1) == 1
+    assert calls == ["prompt", *_CLAIMS[:6], *(["intent"] if pipeline else []), "paid"]

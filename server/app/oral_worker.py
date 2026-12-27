@@ -94,6 +94,14 @@ class OralWorkLease:
     attempt_count: int
     row: dict[str, Any]
 
+    @property
+    def billing_service(self) -> str:
+        if self.kind.startswith("avatar"):
+            return "avatar_clone"
+        if self.kind.startswith("voice"):
+            return "voice_clone"
+        return "oral"
+
 
 @dataclass(frozen=True)
 class OralWorkResult:
@@ -150,7 +158,7 @@ def _claim_row(
 
 
 def _quarantine_expired_submissions(conn: BusinessConnection, now: str) -> None:
-    for table in ("oral_avatars", "oral_voices"):
+    for table, service in (("oral_avatars", "avatar_clone"), ("oral_voices", "voice_clone")):
         stopped = conn.execute(
             f"""
             UPDATE {table}
@@ -158,14 +166,21 @@ def _quarantine_expired_submissions(conn: BusinessConnection, now: str) -> None:
                 lease_expires_at = NULL, error_message = %s,
                 updated_at = CURRENT_TIMESTAMP
             WHERE submission_state = 'SUBMITTING' AND lease_expires_at <= %s
-            RETURNING id
+            RETURNING id, owner_user_id
             """,  # noqa: S608 - fixed table names
             ("供应商提交结果未知，已停止自动重试", now),
         ).fetchall()
         from app.usage_billing import finish_source
 
         for clone in stopped:
-            finish_source(conn, str(clone["id"]), units=0, succeeded=False)
+            finish_source(
+                conn,
+                str(clone["id"]),
+                units=0,
+                succeeded=False,
+                service=service,
+                user_id=str(clone["owner_user_id"]),
+            )
     uncertain_tasks = conn.execute(
         """
         UPDATE oral_tasks
@@ -205,6 +220,10 @@ def _pg_oral_submit_candidate(
     per-user cursor slot and the cross-type concurrency ceiling, but full
     round-robin ordering across generation and oral queues remains follow-up.
     """
+    # No queued rows means no cursor to seed. This is only a negative
+    # shortcut; every actual claim still takes the shared capacity lock.
+    if conn.execute("SELECT 1 FROM oral_tasks WHERE status = 'QUEUED' LIMIT 1").fetchone() is None:
+        return None
     runtime = read_runtime_limits(conn)
     if not shared_generation_capacity_available(
         conn,
@@ -928,7 +947,14 @@ def finalize_oral_work(
             if table != "oral_tasks" and result.outcome != "submitted":
                 from app.usage_billing import finish_source
 
-                finish_source(conn, lease.record_id, units=0, succeeded=False)
+                finish_source(
+                    conn,
+                    lease.record_id,
+                    units=0,
+                    succeeded=False,
+                    service=lease.billing_service,
+                    user_id=str(lease.row["owner_user_id"]),
+                )
             return
 
         if lease.kind in {"avatar_poll", "voice_poll"}:
@@ -1015,7 +1041,14 @@ def finalize_oral_work(
             if result.outcome != "waiting":
                 from app.usage_billing import finish_source
 
-                finish_source(conn, lease.record_id, units=1, succeeded=result.outcome != "failed")
+                finish_source(
+                    conn,
+                    lease.record_id,
+                    units=1,
+                    succeeded=result.outcome != "failed",
+                    service=lease.billing_service,
+                    user_id=str(lease.row["owner_user_id"]),
+                )
             return
 
         poll_timed_out = False
@@ -1190,7 +1223,13 @@ def finalize_oral_work(
             if cursor.rowcount == 1:
                 from app.usage_billing import complete_source_attempt
 
-                complete_source_attempt(conn, lease.record_id, usage=result.duration_sec)
+                complete_source_attempt(
+                    conn,
+                    lease.record_id,
+                    usage=result.duration_sec,
+                    service="oral",
+                    user_id=str(lease.row["owner_user_id"]),
+                )
                 finalize_oral_billing(conn, oral_task_id=lease.record_id)
         else:
             cursor = conn.execute(

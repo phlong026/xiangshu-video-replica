@@ -1,5 +1,6 @@
 import {
   archiveGenerationTask,
+  type BatchDelivery,
   type CurrentUser,
   cancelGenerationBatch,
   cancelOralTask,
@@ -11,7 +12,6 @@ import {
   createGenerationTaskPreviewUrl,
   createMaterialUploadIntent,
   createProject,
-  createPublishAccount,
   createScriptFromAudioTask,
   createScriptVersion,
   createVideoUploadIntent,
@@ -19,7 +19,6 @@ import {
   deleteGenerationBatch,
   deleteOralTask,
   deleteProject,
-  deletePublishAccount,
   deleteStudioDraft,
   downloadMaterialAsset,
   fetchReplicaPipeline,
@@ -45,7 +44,6 @@ import {
   listOralTasksPage,
   listOralVoices,
   listProjects,
-  listPublishAccounts,
   listReplicaPipelines,
   listSimpleCharacterLibraryPage,
   listStudioSavedScripts,
@@ -55,9 +53,7 @@ import {
   type OralTaskRecord,
   type OralVoiceRecord,
   type Project,
-  type PublishAccountItem,
   putMaterial,
-  type ReplicaPipelineListItem,
   type ReplicaPipelineStatus,
   readAnalysisPayload,
   renameGenerationBatch,
@@ -72,7 +68,6 @@ import {
   saveStudioSavedScript,
   uploadReferenceVideo,
   type ViralVideoItem,
-  verifyPublishAccount,
 } from "../api";
 import { resolveManagedMediaUrl } from "../apiBase";
 import {
@@ -80,26 +75,32 @@ import {
   restoreIdempotencyRecord,
   restoreOrCreateIdempotencyRecord,
 } from "../useGenerationDrafts";
-import { updateCopyExtractionProgress } from "./copyExtractionProgress";
 import { hasRef2vaStructure } from "./referencePrompt";
 import { createDraft } from "./state";
 import {
   currentBatchResult,
+  mergeReplicaRefresh,
+  mergeReplicaTask,
+  mergeTaskPages,
   replicaSubmissionReviewLabel,
+  replicaTaskStatus,
+  taskBackendId,
+  taskNeedsRefresh,
 } from "./taskResults";
 import type {
+  PersonAssetLoad,
   StudioAsset,
   StudioAvatar,
   StudioData,
   StudioDraft,
   StudioPerson,
-  StudioPublishAccount,
   StudioScript,
   StudioStats,
   StudioTask,
   StudioVideo,
   StudioViralTiming,
   StudioVoice,
+  UploadedSource,
 } from "./types";
 import { readAppliedOptimization } from "./usePromptOptimization";
 
@@ -356,36 +357,65 @@ function draftAssetIds(draft: StudioDraft): string[] {
   ].filter((id): id is string => Boolean(id));
 }
 
-/** 草稿只保存物理资产 ID；恢复时由服务端重新校验归属并补齐元数据。 */
-export async function loadDraftMaterials(draft: StudioDraft): Promise<{
-  assets: StudioAsset[];
-  unavailableIds: string[];
-}> {
-  const assetIds = [...new Set(draftAssetIds(draft))];
-  if (!assetIds.length) return { assets: [], unavailableIds: [] };
-  const materialIds = assetIds.map((id) =>
-    id.startsWith("asset:") ? id : `asset:${id}`,
-  );
-  const resolved = await resolveMaterials(materialIds);
-  const assets = resolved.items.map(studioAssetFromMaterial);
-  const previewResults = await Promise.allSettled(
-    assets.map((asset) =>
-      asset.assetId
-        ? getAssetDownloadUrl(asset.assetId).then((result) => result.url)
-        : asset.generationTaskId
-          ? createGenerationTaskPreviewUrl(asset.generationTaskId)
-          : Promise.resolve(undefined),
-    ),
+// 各入口共享签发结果的顺序与失败降级，生成任务预览仅用于恢复创作草稿。
+export async function previewStudioAssets(
+  assets: StudioAsset[],
+  source: "draft" | "publishing" | "picker",
+) {
+  const previews = await Promise.allSettled(
+    assets.map(async (asset) => {
+      if (source === "publishing" && !asset.allowedActions?.includes("preview"))
+        return;
+      if (asset.assetId) return (await getAssetDownloadUrl(asset.assetId)).url;
+      if (source === "draft" && asset.generationTaskId)
+        return createGenerationTaskPreviewUrl(asset.generationTaskId);
+    }),
   );
   return {
     assets: assets.map((asset, index) => ({
       ...asset,
       url:
-        previewResults[index]?.status === "fulfilled"
-          ? previewResults[index].value
+        previews[index].status === "fulfilled"
+          ? previews[index].value
           : undefined,
     })),
-    unavailableIds: resolved.unavailable_ids.map((id) =>
+    previewFailed: previews.some((result) => result.status === "rejected"),
+  };
+}
+
+function requireCurrentOperation(isCurrent?: () => boolean) {
+  if (isCurrent && !isCurrent())
+    throw new DOMException("操作已取消", "AbortError");
+}
+
+/** 草稿只保存物理资产 ID；恢复时由服务端重新校验归属并补齐元数据。 */
+export async function resolveDraftAssets(
+  ids: string[],
+  source: "draft" | "publishing",
+  isCurrent?: () => boolean,
+) {
+  const materialIds = [...new Set(ids)].map((id) =>
+    id.startsWith("asset:") ? id : `asset:${id}`,
+  );
+  const resolved = materialIds.length
+    ? await resolveMaterials(materialIds)
+    : { items: [], unavailable_ids: [] };
+  requireCurrentOperation(isCurrent);
+  const previews = await previewStudioAssets(
+    resolved.items.map(studioAssetFromMaterial),
+    source,
+  );
+  return { ...resolved, ...previews };
+}
+
+export async function loadDraftMaterials(draft: StudioDraft) {
+  const { assets, unavailable_ids } = await resolveDraftAssets(
+    draftAssetIds(draft),
+    "draft",
+  );
+  return {
+    assets,
+    unavailableIds: unavailable_ids.map((id) =>
       id.startsWith("asset:") ? id.slice("asset:".length) : id,
     ),
   };
@@ -895,6 +925,8 @@ export function sameTasks(a: StudioTask[], b: StudioTask[]): boolean {
     if (!other) return false;
     return (
       task.id === other.id &&
+      task.projectId === other.projectId &&
+      task.sourceAssetId === other.sourceAssetId &&
       task.batchId === other.batchId &&
       task.resultId === other.resultId &&
       task.title === other.title &&
@@ -912,6 +944,10 @@ export function sameTasks(a: StudioTask[], b: StudioTask[]): boolean {
       task.feeSummary?.reservedCredits === other.feeSummary?.reservedCredits &&
       task.failure?.code === other.failure?.code &&
       task.firstFrame?.checkedCount === other.firstFrame?.checkedCount &&
+      task.firstFrame?.generatedCount === other.firstFrame?.generatedCount &&
+      task.firstFrame?.passedCount === other.firstFrame?.passedCount &&
+      task.firstFrame?.candidatesVersionId ===
+        other.firstFrame?.candidatesVersionId &&
       task.deliverableCount === other.deliverableCount &&
       task.submitted === other.submitted &&
       // 退回金额可能比状态晚一拍落账；不比较它，轮询会一直沿用旧引用，
@@ -931,59 +967,38 @@ function taskCredits(
     : undefined;
 }
 
-function studioTask(batch: GenerationBatchListItem): StudioTask {
-  const pipelineId = batch.replica_pipeline_id || undefined;
-  const result = currentBatchResult(batch.tasks);
+function batchDelivery(batch: BatchDelivery) {
+  return {
+    batchId: batch.id,
+    quantity: batch.quantity,
+    deliverableCount: batchDeliverableCount(batch),
+    credits: taskCredits(batch.credits),
+    resultId: currentBatchResult(batch.tasks)?.result_asset_id ?? undefined,
+  };
+}
+
+function studioTask(
+  batch: GenerationBatchListItem | GenerationBatch,
+): StudioTask {
+  const item = "created_at" in batch ? batch : undefined;
+  const pipelineId = item?.replica_pipeline_id || undefined;
   return {
     id: pipelineId || batch.id,
     backendKind: pipelineId ? "replica_pipeline" : "generation_batch",
     backendId: pipelineId || batch.id,
     backendStatus: batch.status,
-    batchId: batch.id,
+    ...batchDelivery(batch),
     projectId: batch.project_id,
     title: batch.display_name?.trim() || batch.project_name || batch.id,
     type: CREATION_KIND_LABELS[batch.creation_kind] ?? "视频生成",
     status: studioTaskStatus(batch),
-    deliverableCount: batchDeliverableCount(batch),
-    createdByUserId: batch.created_by_user_id,
-    credits: taskCredits(batch.credits),
+    ...(item && { createdByUserId: item.created_by_user_id }),
     progress: batch.progress.progress_percent,
-    submitted: batch.created_at,
-    resultId: result?.result_asset_id ?? undefined,
+    submitted: item
+      ? item.created_at
+      : (batch.tasks.find((task) => task.submitted_at)?.submitted_at ?? "—"),
   };
 }
-
-function studioTaskFromBatch(batch: GenerationBatch): StudioTask {
-  const result = currentBatchResult(batch.tasks);
-  return {
-    id: batch.id,
-    backendKind: "generation_batch",
-    backendId: batch.id,
-    backendStatus: batch.status,
-    batchId: batch.id,
-    projectId: batch.project_id,
-    title: batch.display_name?.trim() || batch.project_name || batch.id,
-    type: CREATION_KIND_LABELS[batch.creation_kind] ?? "视频生成",
-    status: studioTaskStatus(batch),
-    deliverableCount: batchDeliverableCount(batch),
-    credits: taskCredits(batch.credits),
-    progress: batch.progress.progress_percent,
-    submitted:
-      batch.tasks.find((task) => task.submitted_at)?.submitted_at ?? "—",
-    resultId: result?.result_asset_id ?? undefined,
-  };
-}
-
-const REPLICA_TERMINAL_STATUS: Record<string, StudioTask["status"]> = {
-  DELIVERED: "completed",
-  DELIVERED_PARTIAL: "partial",
-  FAILED: "failed",
-  CANCELLED: "cancelled",
-  EXPIRED: "failed",
-  NEEDS_REVIEW: "uncertain",
-  NEEDS_REVIEW_SETTLED: "uncertain",
-  AWAIT_CONFIRM: "uncertain",
-};
 
 const REPLICA_SOURCE_LABELS: Record<string, string> = {
   douyin: "抖音",
@@ -992,114 +1007,58 @@ const REPLICA_SOURCE_LABELS: Record<string, string> = {
   upload: "本地上传",
 };
 
-function replicaTaskStatus(status: string): StudioTask["status"] {
-  const normalized = status.toUpperCase();
-  if (REPLICA_TERMINAL_STATUS[normalized])
-    return REPLICA_TERMINAL_STATUS[normalized];
-  return normalized === "ENQUEUED" ? "queued" : "running";
-}
-
 function replicaTask(
-  pipeline: ReplicaPipelineListItem,
-  batch?: GenerationBatchListItem,
+  pipeline: Omit<ReplicaPipelineStatus, "awaitingSince">,
 ): StudioTask {
-  const batchTask = batch ? studioTask(batch) : undefined;
   const reviewLabel = replicaSubmissionReviewLabel(pipeline);
+  const progress = pipeline.progress ?? {
+    step: 0,
+    total: 5,
+    label: "读取任务状态",
+  };
+  const source = pipeline.stageDetail?.sourceAssetId;
   return {
-    ...batchTask,
     id: pipeline.id,
     backendKind: "replica_pipeline",
     backendId: pipeline.id,
     backendStatus: pipeline.status,
     batchId: pipeline.batchId,
     canRegenerate: pipeline.canRegenerate,
-    quantity: pipeline.quantity ?? batch?.quantity,
-    deliverableCount: pipeline.deliverableCount ?? batchTask?.deliverableCount,
+    quantity: pipeline.quantity,
+    deliverableCount: pipeline.deliverableCount,
     projectId: pipeline.projectId,
-    title: pipeline.title,
+    title: pipeline.title || pipeline.sourceTitle || "复刻视频",
     type: "视频复刻",
     status: reviewLabel ? "uncertain" : replicaTaskStatus(pipeline.status),
     submissionUncertain: Boolean(reviewLabel),
     progress: undefined,
-    progressLabel: reviewLabel ?? pipeline.progress.label,
-    progressStep: pipeline.progress.step,
-    progressTotal: pipeline.progress.total,
+    progressLabel: reviewLabel ?? progress.label,
+    progressStep: progress.step,
+    progressTotal: progress.total,
     submitted: pipeline.createdAt,
-    updatedAt: pipeline.updatedAt,
+    updatedAt: pipeline.updatedAt || pipeline.createdAt,
     sourceLabel: REPLICA_SOURCE_LABELS[pipeline.platform] ?? pipeline.platform,
     durationSeconds: pipeline.durationSeconds,
     poster: pipeline.coverUrl,
     failure: pipeline.failure,
+    feeSummary: pipeline.feeSummary,
+    sourceAssetId:
+      typeof source === "string" && source
+        ? source
+        : pipeline.platform === "upload"
+          ? (pipeline.videoId ?? undefined)
+          : undefined,
+    sourceFrameAssetId:
+      pipeline.projectId === null ? undefined : pipeline.sourceFrameAssetId,
     firstFrame: pipeline.firstFrame
       ? {
-          substage: pipeline.firstFrame.substage,
-          generatedCount: pipeline.firstFrame.generatedCount,
-          checkedCount: pipeline.firstFrame.checkedCount,
-          passedCount: pipeline.firstFrame.passedCount,
-          reviewState: pipeline.firstFrame.reviewState,
+          ...pipeline.firstFrame,
           candidateAssetIds: pipeline.firstFrame.candidates?.map(
             (candidate) => candidate.assetId,
           ),
-          candidates: pipeline.firstFrame.candidates,
         }
       : undefined,
   };
-}
-
-function replicaTaskFromStatus(
-  pipeline: ReplicaPipelineStatus,
-  batch?: GenerationBatch,
-): StudioTask {
-  const stageSourceAssetId = pipeline.stageDetail?.sourceAssetId;
-  const pipelineTask = replicaTask({
-    ...pipeline,
-    title: pipeline.title || pipeline.sourceTitle || "复刻视频",
-    sourceTitle: pipeline.sourceTitle || "",
-    updatedAt: pipeline.updatedAt || pipeline.createdAt,
-    progress: pipeline.progress || { step: 0, total: 5, label: "读取任务状态" },
-  });
-  pipelineTask.sourceAssetId =
-    typeof stageSourceAssetId === "string" && stageSourceAssetId
-      ? stageSourceAssetId
-      : pipeline.platform === "upload"
-        ? (pipeline.videoId ?? undefined)
-        : undefined;
-  pipelineTask.feeSummary = pipeline.feeSummary;
-  pipelineTask.sourceFrameAssetId = pipeline.sourceFrameAssetId;
-  if (!batch) return pipelineTask;
-  const batchTask = studioTaskFromBatch(batch);
-  return {
-    ...batchTask,
-    ...pipelineTask,
-    quantity: pipeline.quantity ?? batch.quantity,
-    deliverableCount: pipeline.deliverableCount ?? batchTask.deliverableCount,
-    credits: batchTask.credits,
-    resultId: batchTask.resultId,
-  };
-}
-
-function mergeReplicaTasks(
-  batches: GenerationBatchListItem[],
-  pipelines: ReplicaPipelineListItem[],
-): StudioTask[] {
-  const batchById = new Map(batches.map((batch) => [batch.id, batch]));
-  const linkedBatches = new Set(
-    pipelines.flatMap((pipeline) =>
-      pipeline.batchId ? [pipeline.batchId] : [],
-    ),
-  );
-  return [
-    ...pipelines.map((pipeline) =>
-      replicaTask(
-        pipeline,
-        pipeline.batchId ? batchById.get(pipeline.batchId) : undefined,
-      ),
-    ),
-    ...batches.filter((batch) => !linkedBatches.has(batch.id)).map(studioTask),
-  ].sort(
-    (left, right) =>
-      (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0),
-  );
 }
 
 /** 任务中心"取消任务"：仅服务端判定为仍可取消（全部任务未认领）的
@@ -1111,14 +1070,14 @@ export async function cancelStudioTask(
     if (task.backendStatus !== "QUEUED") {
       throw new Error("只有仍在排队的口播任务可以取消。");
     }
-    const result = await cancelOralTask(task.backendId || task.id);
+    const result = await cancelOralTask(taskBackendId(task));
     return { billingStatus: result.billing_status ?? undefined };
   }
   if (task.backendKind === "replica_pipeline") {
-    const result = await cancelReplicaPipeline(task.backendId || task.id);
+    const result = await cancelReplicaPipeline(taskBackendId(task));
     return { billingStatus: result.status };
   }
-  await cancelGenerationBatch(task.backendId || task.batchId || task.id);
+  await cancelGenerationBatch(taskBackendId(task));
   return {};
 }
 
@@ -1129,21 +1088,13 @@ export async function renameStudioGenerationTask(
   const name = displayName.trim();
   if (!name) throw new Error("视频名称不能为空。");
   if (task.backendKind === "replica_pipeline") {
-    const updated = await renameReplicaPipeline(
-      task.backendId || task.id,
-      name,
-    );
+    const updated = await renameReplicaPipeline(taskBackendId(task), name);
     return { ...task, title: updated.title };
   }
   if (task.backendKind !== "generation_batch") {
     throw new Error("当前任务类型不支持重命名。");
   }
-  return studioTaskFromBatch(
-    await renameGenerationBatch(
-      task.backendId || task.batchId || task.id,
-      name,
-    ),
-  );
+  return studioTask(await renameGenerationBatch(taskBackendId(task), name));
 }
 
 /** 任务中心「删除」：仅把任务从本账号列表隐藏（普通批次写
@@ -1153,96 +1104,102 @@ export async function removeStudioGenerationTask(
   task: StudioTask,
 ): Promise<void> {
   if (task.backendKind === "oral_task") {
-    await deleteOralTask(task.backendId || task.id);
+    await deleteOralTask(taskBackendId(task));
     return;
   }
   if (task.backendKind !== "generation_batch") {
     throw new Error("当前任务类型不支持从列表移除。");
   }
-  await deleteGenerationBatch(task.backendId || task.batchId || task.id);
+  await deleteGenerationBatch(taskBackendId(task));
 }
 
-async function loadTasks(_currentUser: CurrentUser) {
+async function loadGenerationTasks(previous: StudioTask[] = []) {
   // The authenticated server scope includes delegated project tasks; filtering
   // by creator here would silently hide work the current customer can access.
   const [batchResult, replicaResult] = await Promise.allSettled([
-    listGenerationBatches({ limit: 20 }),
-    listReplicaPipelines({ limit: 20 }),
+    loadMoreGenerationTasks(),
+    loadMoreReplicaTasks(),
   ]);
   if (batchResult.status === "rejected" && replicaResult.status === "rejected")
     throw batchResult.reason;
-  const page =
-    batchResult.status === "fulfilled"
-      ? batchResult.value
-      : { items: [], next_cursor: null, total: 0 };
+  const empty = { items: [], nextCursor: null, total: 0 };
+  const page = batchResult.status === "fulfilled" ? batchResult.value : empty;
   const replicaPage =
-    replicaResult.status === "fulfilled"
-      ? replicaResult.value
-      : { items: [], nextCursor: null, total: 0 };
-  const errors = [
-    ...(batchResult.status === "rejected"
-      ? [`读取任务失败：${errorText(batchResult.reason)}`]
-      : []),
-    ...(replicaResult.status === "rejected"
-      ? [`读取复刻任务失败：${errorText(replicaResult.reason)}`]
-      : []),
-  ];
+    replicaResult.status === "fulfilled" ? replicaResult.value : empty;
+  const items = mergeTaskPages(
+    [...replicaPage.items, ...page.items],
+    "initial",
+  );
+  const errors: string[] = [];
+  if (batchResult.status === "rejected")
+    errors.push(`读取任务失败：${errorText(batchResult.reason)}`);
+  if (replicaResult.status === "rejected") {
+    errors.push(`读取复刻任务失败：${errorText(replicaResult.reason)}`);
+    for (const task of items)
+      if (task.backendKind === "replica_pipeline") task.syncUnavailable = true;
+    // 无关联批次的复刻主任务只能从上一轮保留，不能凭空推断终态。
+    const known = new Set(items.map((task) => task.id));
+    for (const task of previous) {
+      if (task.backendKind === "replica_pipeline" && !known.has(task.id))
+        items.push({ ...task, syncUnavailable: true });
+    }
+  }
   return {
-    items: mergeReplicaTasks(page.items, replicaPage.items).map((task) =>
-      replicaResult.status === "rejected" &&
-      task.backendKind === "replica_pipeline"
-        ? { ...task, syncUnavailable: true }
-        : task,
-    ),
-    nextCursor: page.next_cursor,
-    total: page.total ?? page.items.length,
-    replicaNextCursor: replicaPage.nextCursor,
-    replicaTotal: replicaPage.total,
-    replicaSyncUnavailable: replicaResult.status === "rejected",
+    items,
+    generationTasks: { nextCursor: page.nextCursor, total: page.total },
+    replicaTasks: {
+      nextCursor: replicaPage.nextCursor,
+      total: replicaPage.total,
+    },
     errors,
   };
 }
 
-/** 每轮同时刷新生成批次和口播任务；单边失败不丢弃另一边的有效结果。 */
-export async function reloadTasks(
-  currentUser: CurrentUser,
-  previous: StudioTask[] = [],
-): Promise<StudioTask[]> {
-  const [generationResult, oralResult] = await Promise.allSettled([
-    loadTasks(currentUser),
-    loadOralTasks(),
-  ]);
+/** 首屏按组重试。轮询整轮失败时保留旧数据，单边失败时仍接收另一边的新结果。 */
+async function loadTasks(previous?: StudioTask[]) {
+  const [generationResult, oralResult] = await Promise.allSettled(
+    previous
+      ? [loadGenerationTasks(previous), loadMoreOralTasks()]
+      : [retryOnce(loadGenerationTasks), retryOnce(loadMoreOralTasks)],
+  );
   if (
+    previous &&
     generationResult.status === "rejected" &&
     oralResult.status === "rejected"
   ) {
     throw generationResult.reason;
   }
-  const generationTasks =
-    generationResult.status === "fulfilled" ? generationResult.value.items : [];
-  const known = new Set(generationTasks.map((task) => task.id));
-  const retainedPipelines =
-    generationResult.status === "fulfilled" &&
-    generationResult.value.replicaSyncUnavailable
-      ? previous
-          .filter(
-            (task) =>
-              task.backendKind === "replica_pipeline" && !known.has(task.id),
-          )
-          .map((task) => ({ ...task, syncUnavailable: true }))
-      : [];
-  return [
-    ...generationTasks,
-    ...retainedPipelines,
-    ...(oralResult.status === "fulfilled" ? oralResult.value.items : []),
-  ];
+  const generation =
+    generationResult.status === "fulfilled"
+      ? generationResult.value
+      : undefined;
+  const oral = oralResult.status === "fulfilled" ? oralResult.value : undefined;
+  const errors = generation?.errors ?? [];
+  if (generationResult.status === "rejected")
+    errors.push(`读取任务失败：${errorText(generationResult.reason)}`);
+  if (oralResult.status === "rejected")
+    errors.push(`读取口播任务失败：${errorText(oralResult.reason)}`);
+  return {
+    tasks: [...(generation?.items ?? []), ...(oral?.items ?? [])],
+    errors,
+    pagination: {
+      generationTasks: generation?.generationTasks ?? {
+        nextCursor: null,
+        total: 0,
+      },
+      replicaTasks: generation?.replicaTasks ?? { nextCursor: null, total: 0 },
+      oralTasks: { loaded: oral?.loaded ?? 0, total: oral?.total ?? 0 },
+    },
+  };
 }
 
-const POLLED_ACTIVE_STATUSES = new Set<StudioTask["status"]>([
-  "running",
-  "queued",
-  "uncertain",
-]);
+export async function reloadTasks(
+  _currentUser: CurrentUser,
+  previous: StudioTask[] = [],
+): Promise<StudioTask[]> {
+  return (await loadTasks(previous)).tasks;
+}
+
 /** 每轮最多补刷几条翻页加载出来的进行中任务，避免历史很多时一次打出一串请求。 */
 const STALE_TASK_REFRESH_LIMIT = 10;
 
@@ -1253,39 +1210,33 @@ export async function refreshStaleTasks(
   refreshed: StudioTask[],
 ): Promise<StudioTask[]> {
   const refreshedIds = new Set(refreshed.map((task) => task.id));
-  const stale = previous
-    .filter(
-      (task) =>
-        !refreshedIds.has(task.id) &&
-        task.backendKind !== undefined &&
-        POLLED_ACTIVE_STATUSES.has(task.status),
+  const requests: Promise<StudioTask>[] = [];
+  for (const task of previous) {
+    if (
+      !task.backendKind ||
+      refreshedIds.has(task.id) ||
+      !taskNeedsRefresh(task)
     )
-    .slice(0, STALE_TASK_REFRESH_LIMIT);
-  const results = await Promise.allSettled(
-    stale.map((task) =>
-      loadStudioTaskDetail(
-        task.backendKind as
-          | "generation_batch"
-          | "oral_task"
-          | "replica_pipeline",
-        task.backendId || task.batchId || task.id,
+      continue;
+    requests.push(
+      loadStudioTaskDetail(task.backendKind, taskBackendId(task)).then(
+        (detail) => ({
+          // 复刻可能已重做且尚未绑定批次。旧交付只允许由轮询合并时按批次继承。
+          ...(task.backendKind !== "replica_pipeline" && task),
+          ...detail,
+          syncUnavailable: false,
+          // 详情接口没有列表口径的提交时间与提交者。
+          submitted: task.submitted,
+          createdByUserId: task.createdByUserId,
+        }),
       ),
-    ),
+    );
+    if (requests.length === STALE_TASK_REFRESH_LIMIT) break;
+  }
+  const results = await Promise.allSettled(requests);
+  return results.flatMap((result) =>
+    result.status === "fulfilled" ? [result.value] : [],
   );
-  return results.flatMap((result, index) => {
-    const old = stale[index];
-    if (result.status !== "fulfilled" || !old) return [];
-    // 详情接口不带列表口径的提交时间与提交者，沿用列表里的值，避免无谓抖动。
-    return [
-      {
-        ...old,
-        ...result.value,
-        syncUnavailable: false,
-        submitted: old.submitted,
-        createdByUserId: old.createdByUserId,
-      },
-    ];
-  });
 }
 
 /** 合并轮询结果：已知任务原位更新、保持既有排序，新出现的任务放到最前。 */
@@ -1293,54 +1244,36 @@ export function mergePolledTasks(
   previous: StudioTask[],
   refreshed: StudioTask[],
 ): StudioTask[] {
-  const linkedBatchIds = new Set(
-    refreshed.flatMap((task) =>
-      task.backendKind === "replica_pipeline" && task.batchId
-        ? [task.batchId]
-        : [],
-    ),
-  );
-  const canonicalPrevious = previous.filter(
-    (task) =>
-      task.backendKind !== "generation_batch" ||
-      !linkedBatchIds.has(task.batchId || task.backendId || task.id),
-  );
-  const byId = new Map(refreshed.map((task) => [task.id, task]));
-  const known = new Set(canonicalPrevious.map((task) => task.id));
-  return [
-    ...refreshed.filter((task) => !known.has(task.id)),
-    ...canonicalPrevious.map((task) => {
-      const next = byId.get(task.id);
-      if (
-        next?.syncUnavailable &&
-        next.backendKind === "replica_pipeline" &&
-        next.progressTotal === undefined &&
-        task.backendKind === "replica_pipeline"
-      )
-        return {
-          ...next,
-          ...task,
-          deliverableCount: next.deliverableCount ?? task.deliverableCount,
-          resultId: next.resultId ?? task.resultId,
-          poster: task.poster ?? next.poster,
-          credits: next.credits ?? task.credits,
-          syncUnavailable: true,
-        };
-      if (
-        next?.backendKind === "replica_pipeline" &&
-        task.backendKind === "replica_pipeline"
-      )
-        return {
-          ...task,
-          ...next,
-          sourceAssetId: next.sourceAssetId ?? task.sourceAssetId,
-          sourceFrameAssetId:
-            next.sourceFrameAssetId ?? task.sourceFrameAssetId,
-          feeSummary: next.feeSummary ?? task.feeSummary,
-        };
-      return next ?? task;
-    }),
-  ];
+  // 单轮只有一页更新。只索引这页，历史记录只走一遍，跨页同 id 仍逐条更新。
+  const linked = new Set<string>();
+  const byId = new Map<string, StudioTask>();
+  for (const next of refreshed) {
+    byId.set(next.id, next);
+    if (next.backendKind === "replica_pipeline" && next.batchId)
+      linked.add(next.batchId);
+  }
+  const unseen = new Set(byId.keys());
+  const history: StudioTask[] = [];
+  for (const task of previous) {
+    if (
+      task.backendKind === "generation_batch" &&
+      linked.has(task.batchId || taskBackendId(task))
+    )
+      continue;
+    const next = byId.get(task.id);
+    if (next) unseen.delete(task.id);
+    if (
+      next?.backendKind !== "replica_pipeline" ||
+      task.backendKind !== "replica_pipeline"
+    ) {
+      history.push(next ?? task);
+      continue;
+    }
+    history.push(mergeReplicaRefresh(task, next));
+  }
+  return unseen.size
+    ? refreshed.filter((task) => unseen.has(task.id)).concat(history)
+    : history;
 }
 
 /** Workbench quick upload: create a project, PUT the raw video to cloud
@@ -1351,15 +1284,7 @@ export async function uploadWorkbenchSourceVideo(
   onProgress: (percent: number) => void,
   signal?: AbortSignal,
   purpose: "replica" | "script" | "replica_prompt" = "replica",
-): Promise<{
-  projectId: string;
-  assetId: string;
-  durationSeconds?: number;
-  project?: Project;
-  asset?: StudioAsset;
-  analysisTaskId?: string;
-  analysisTaskStatus?: string;
-}> {
+): Promise<UploadedSource> {
   const base = file.name.replace(/\.(mp4|mov|m4a|mp3|wav|aac)$/i, "").trim();
   signal?.throwIfAborted();
   const sessionCurrent = capturePromptSession();
@@ -1438,8 +1363,8 @@ export async function uploadWorkbenchSourceVideo(
   }
 }
 
-function oralTask(row: OralTaskRecord): StudioTask {
-  const statusMap: Record<OralTaskRecord["status"], StudioTask["status"]> = {
+const ORAL_TASK_STATUS: Record<OralTaskRecord["status"], StudioTask["status"]> =
+  {
     QUEUED: "queued",
     SUBMITTING: "queued",
     RUNNING: "running",
@@ -1450,21 +1375,21 @@ function oralTask(row: OralTaskRecord): StudioTask {
     FAILED: "failed",
     CANCELLED: "cancelled",
   };
-  const availableActions = row.available_actions ?? [];
-  const retryAction = availableActions.includes("archive_retry")
-    ? "archive-retry"
-    : undefined;
+
+function oralTask(row: OralTaskRecord): StudioTask {
   return {
     id: `oral-${row.id}`,
     backendKind: "oral_task",
     backendId: row.id,
     backendStatus: row.status,
     billingStatus: row.billing_status ?? undefined,
-    retryAction,
+    retryAction: row.available_actions?.includes("archive_retry")
+      ? "archive-retry"
+      : undefined,
     batchId: undefined,
     title: row.title,
     type: "数字人口播",
-    status: statusMap[row.status] ?? "running",
+    status: ORAL_TASK_STATUS[row.status] ?? "running",
     submitted: row.created_at,
     resultId: row.result_asset_id ?? undefined,
     driverMode: row.mode === "AUDIO" ? "audio" : "text",
@@ -1476,17 +1401,10 @@ function oralTask(row: OralTaskRecord): StudioTask {
   };
 }
 
-async function loadOralTasks() {
-  const page = await listOralTasksPage({ limit: 20 });
-  return {
-    items: page.items.map(oralTask),
-    loaded: page.items.length,
-    total: page.total ?? page.items.length,
-  };
-}
-
-export async function loadMoreGenerationTasks(cursor: string) {
-  const page = await listGenerationBatches({ limit: 20, cursor });
+export async function loadMoreGenerationTasks(cursor?: string) {
+  const page = await listGenerationBatches(
+    cursor ? { limit: 20, cursor } : { limit: 20 },
+  );
   return {
     items: page.items.map(studioTask),
     nextCursor: page.next_cursor,
@@ -1494,21 +1412,19 @@ export async function loadMoreGenerationTasks(cursor: string) {
   };
 }
 
-export async function loadMoreReplicaTasks(cursor: string) {
-  const page = await listReplicaPipelines({ limit: 20, cursor });
-  return {
-    items: page.items.map((pipeline) => replicaTask(pipeline)),
-    nextCursor: page.nextCursor,
-    total: page.total,
-  };
+export async function loadMoreReplicaTasks(cursor?: string) {
+  const page = await listReplicaPipelines(
+    cursor ? { limit: 20, cursor } : { limit: 20 },
+  );
+  return { ...page, items: page.items.map(replicaTask) };
 }
 
-export async function loadMoreOralTasks(offset: number) {
+export async function loadMoreOralTasks(offset = 0) {
   const page = await listOralTasksPage({ limit: 20, offset });
   return {
     items: page.items.map(oralTask),
     loaded: offset + page.items.length,
-    total: page.total,
+    total: page.total ?? offset + page.items.length,
   };
 }
 
@@ -1518,19 +1434,22 @@ export async function loadStudioTaskDetail(
 ): Promise<StudioTask> {
   if (kind === "oral_task") return oralTask(await getOralTask(id));
   if (kind === "generation_batch")
-    return studioTaskFromBatch(await getGenerationBatch(id));
-  const pipeline = await fetchReplicaPipeline(id);
-  const batch = pipeline.batchId
-    ? await getGenerationBatch(pipeline.batchId)
-    : undefined;
-  return replicaTaskFromStatus(pipeline, batch);
+    return studioTask(await getGenerationBatch(id));
+  const pipeline = await fetchReplicaPipeline(id, true);
+  const task = replicaTask(pipeline);
+  if (!pipeline.batchId) return task;
+  const batch =
+    pipeline.delivery?.id === pipeline.batchId
+      ? pipeline.delivery
+      : await getGenerationBatch(pipeline.batchId);
+  return mergeReplicaTask(task, batchDelivery(batch));
 }
 
 export async function retryStudioTask(task: StudioTask): Promise<void> {
   if (task.backendKind !== "oral_task" || !task.retryAction) {
     throw new Error("当前任务状态不支持重试。");
   }
-  const taskId = task.backendId || task.id;
+  const taskId = taskBackendId(task);
   if (task.retryAction === "archive-retry") {
     await retryOralTaskArchive(taskId);
     return;
@@ -1650,28 +1569,31 @@ async function retryOnce<T>(factory: () => Promise<T>): Promise<T> {
 }
 
 export async function loadStudioData(
-  currentUser: CurrentUser,
-  options: { includeViral?: boolean } = {},
+  _currentUser: CurrentUser,
+  options: {
+    includeViral?: boolean;
+    readHomepage?: typeof loadViralVideos;
+  } = {},
 ): Promise<StudioData> {
+  const [taskData, results] = await Promise.all([
+    loadTasks(),
+    Promise.allSettled([
+      retryOnce(loadProjects),
+      retryOnce(loadPeople),
+      retryOnce(getStudioStats),
+      options.includeViral === false
+        ? Promise.resolve({ videos: [], errors: [] })
+        : retryOnce(options.readHomepage ?? loadViralVideos),
+      retryOnce(loadVideoMaterialMetadata),
+    ]),
+  ]);
   const [
     projectsResult,
     peopleResult,
-    tasksResult,
     statsResult,
-    oralResult,
     viralResult,
     materialsResult,
-  ] = await Promise.allSettled([
-    retryOnce(loadProjects),
-    retryOnce(loadPeople),
-    retryOnce(() => loadTasks(currentUser)),
-    retryOnce(getStudioStats),
-    retryOnce(loadOralTasks),
-    options.includeViral === false
-      ? Promise.resolve({ videos: [], errors: [] })
-      : retryOnce(loadViralVideos),
-    retryOnce(loadVideoMaterialMetadata),
-  ]);
+  ] = results;
   const errors: string[] = [];
   const projectData =
     projectsResult.status === "fulfilled"
@@ -1681,10 +1603,6 @@ export async function loadStudioData(
     peopleResult.status === "fulfilled"
       ? peopleResult.value
       : { people: [], assets: [], errors: [], nextCursor: null, total: 0 };
-  const tasks = [
-    ...(tasksResult.status === "fulfilled" ? tasksResult.value.items : []),
-    ...(oralResult.status === "fulfilled" ? oralResult.value.items : []),
-  ];
   // 统计加载失败不打断工作区：指标卡回退为 "—"，重试路径会再次拉取。
   const stats = statsResult.status === "fulfilled" ? statsResult.value : null;
 
@@ -1696,14 +1614,7 @@ export async function loadStudioData(
     errors.push(`读取人物失败：${errorText(peopleResult.reason)}`);
   }
   errors.push(...peopleData.errors);
-  if (tasksResult.status === "rejected") {
-    errors.push(`读取任务失败：${errorText(tasksResult.reason)}`);
-  } else {
-    errors.push(...tasksResult.value.errors);
-  }
-  if (oralResult.status === "rejected") {
-    errors.push(`读取口播任务失败：${errorText(oralResult.reason)}`);
-  }
+  errors.push(...taskData.errors);
   if (viralResult.status === "rejected") {
     errors.push(`读取爆款视频失败：${errorText(viralResult.reason)}`);
   } else {
@@ -1720,7 +1631,7 @@ export async function loadStudioData(
     videos: [],
     homepageVideos:
       viralResult.status === "fulfilled" ? viralResult.value.videos : [],
-    tasks,
+    tasks: taskData.tasks,
     projects: projectData.projects,
     errors,
     loading: false,
@@ -1731,27 +1642,7 @@ export async function loadStudioData(
         total: peopleData.total,
       },
       scenes: {},
-      generationTasks:
-        tasksResult.status === "fulfilled"
-          ? {
-              nextCursor: tasksResult.value.nextCursor,
-              total: tasksResult.value.total,
-            }
-          : { nextCursor: null, total: 0 },
-      replicaTasks:
-        tasksResult.status === "fulfilled"
-          ? {
-              nextCursor: tasksResult.value.replicaNextCursor,
-              total: tasksResult.value.replicaTotal,
-            }
-          : { nextCursor: null, total: 0 },
-      oralTasks:
-        oralResult.status === "fulfilled"
-          ? {
-              loaded: oralResult.value.loaded,
-              total: oralResult.value.total,
-            }
-          : { loaded: 0, total: 0 },
+      ...taskData.pagination,
     },
   };
 }
@@ -1762,71 +1653,34 @@ async function loadVideoMaterialMetadata(): Promise<StudioAsset[]> {
   return page.items.map(studioAssetFromMaterial);
 }
 
-/** 视频生成页本机上传图片：素材三步通道，返回可直接引用的签名资产。 */
-export async function uploadVideoMaterial(
+// 发布封面必须有预览且离页后应停止后续请求。创作上传只需保留已登记的素材。
+export async function uploadStudioMaterial(
   file: File,
-  group: string,
+  input: {
+    group: string;
+    audioPurpose?: StudioAsset["audioPurpose"];
+    durationSeconds?: number;
+  },
   onProgress: (progress: number) => void,
   signal?: AbortSignal,
+  coverIsCurrent?: () => boolean,
 ): Promise<StudioAsset> {
   const intent = await createMaterialUploadIntent(file, {
     title: file.name,
-    group,
+    ...input,
   });
+  requireCurrentOperation(coverIsCurrent);
   const material = await putMaterial(intent, file, onProgress, signal);
   const asset = studioAssetFromMaterial(material);
-  const url = material.asset_id
-    ? await getAssetDownloadUrl(material.asset_id)
-        .then((result) => result.url)
-        .catch(() => undefined)
-    : undefined;
-  return { ...asset, url };
-}
-
-export async function uploadOralAudioMaterial(
-  file: File,
-  purpose: OralAudioPurpose,
-  durationSeconds: number | undefined,
-  onProgress: (progress: number) => void,
-  signal?: AbortSignal,
-): Promise<StudioAsset> {
-  const intent = await createMaterialUploadIntent(file, {
-    title: file.name,
-    group: purpose === "oral_audio" ? "完整口播音频" : "声音克隆样本",
-    audioPurpose: purpose,
-    durationSeconds,
-  });
-  const material = await putMaterial(intent, file, onProgress, signal);
-  const asset = studioAssetFromMaterial(material);
-  const url = material.asset_id
-    ? await getAssetDownloadUrl(material.asset_id)
-        .then((result) => result.url)
-        .catch(() => undefined)
-    : undefined;
-  return { ...asset, url };
-}
-
-/** R2V 参考音频：以 reference 用途上传（后端强制 ≤15s 并探测时长），供参考选取器消费。 */
-export async function uploadReferenceAudioMaterial(
-  file: File,
-  durationSeconds: number,
-  onProgress: (progress: number) => void,
-  signal?: AbortSignal,
-): Promise<StudioAsset> {
-  const intent = await createMaterialUploadIntent(file, {
-    title: file.name,
-    group: "参考素材",
-    audioPurpose: "reference",
-    durationSeconds,
-  });
-  const material = await putMaterial(intent, file, onProgress, signal);
-  const asset = studioAssetFromMaterial(material);
-  const url = material.asset_id
-    ? await getAssetDownloadUrl(material.asset_id)
-        .then((result) => result.url)
-        .catch(() => undefined)
-    : undefined;
-  return { ...asset, url };
+  requireCurrentOperation(coverIsCurrent);
+  const id = coverIsCurrent ? asset.id : asset.assetId;
+  if (!id) return asset;
+  try {
+    asset.url = (await getAssetDownloadUrl(id)).url;
+  } catch (cause) {
+    if (coverIsCurrent) throw cause;
+  }
+  return asset;
 }
 
 /** 静默轮询用的统计刷新：失败返回 null，由调用方保留旧值。 */
@@ -2073,12 +1927,7 @@ export async function publishScriptVersion(
   }
 }
 
-export type PersonAssetLoad = {
-  assets: StudioAsset[];
-  errors: string[];
-  loaded: number;
-  total: number;
-};
+export type { PersonAssetLoad } from "./types";
 
 export async function loadPersonAssets(
   identityId: string,
@@ -2193,6 +2042,7 @@ export async function extractScriptFromUpload(
   onAccepted?: (
     task: Awaited<ReturnType<typeof getScriptFromAudioTask>>,
   ) => void,
+  onProgress?: (detail: string) => void,
 ): Promise<ScriptExtractionResult> {
   const submitted = await createScriptFromAudioTask(
     projectId,
@@ -2203,13 +2053,14 @@ export async function extractScriptFromUpload(
   if (submitted.status === "SUCCEEDED")
     return scriptExtractionResult(submitted, !restart);
   onAccepted?.(submitted);
-  return awaitScriptFromAudioTask(submitted.id);
+  return awaitScriptFromAudioTask(submitted.id, undefined, onProgress);
 }
 
 /** 轮询既有提取任务直到终态（2s × 150 = 5 分钟上限，长音频异步转写兜底）。 */
 export async function awaitScriptFromAudioTask(
   taskId: string,
   initial?: Awaited<ReturnType<typeof getScriptFromAudioTask>>,
+  onProgress?: (detail: string) => void,
 ): Promise<ScriptExtractionResult> {
   const maxAttempts = 150;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -2226,7 +2077,7 @@ export async function awaitScriptFromAudioTask(
       throw new Error(task.error_message || "文案提取失败，请稍后重试。");
     }
     // 任务没有真实进度字段，把排队/转写状态同步到进度横幅，让等待可见。
-    updateCopyExtractionProgress(
+    onProgress?.(
       task.status === "PENDING" ? "转写任务排队中…" : "正在转写音频为文案…",
     );
   }
@@ -2355,59 +2206,4 @@ export async function runReplicaGeneration(
   const batch = await createGenerationBatch(projectId, request);
   clearFrozenReplicaRequest(prepared);
   return batch;
-}
-
-// ---------------------------------------------------------------------------
-// C5 发布模块第一阶段：平台发布账号连接与登录态校验
-// 发布记录（草稿持久化 / 真实发布提交）属第二阶段，本轮不提供调用。
-// ---------------------------------------------------------------------------
-
-export const PUBLISH_PLATFORM_LABELS: Record<
-  StudioPublishAccount["platform"],
-  "抖音" | "视频号"
-> = { douyin: "抖音", wechat_channels: "视频号" };
-
-function studioPublishAccountFromApi(
-  item: PublishAccountItem,
-): StudioPublishAccount {
-  return {
-    id: item.id,
-    platform: item.platform,
-    displayName: item.display_name,
-    status: item.status,
-    lastVerifiedAt: item.last_verified_at,
-    errorMessage: item.error_message,
-    securitySdkRequired: item.security_sdk_required,
-    createdAt: item.created_at,
-  };
-}
-
-export async function loadPublishAccounts(): Promise<StudioPublishAccount[]> {
-  const accounts = await listPublishAccounts();
-  return accounts.map(studioPublishAccountFromApi);
-}
-
-export async function connectPublishAccount(input: {
-  platform: StudioPublishAccount["platform"];
-  displayName: string;
-  cookie: string;
-  securitySdk?: string;
-}): Promise<StudioPublishAccount> {
-  const created = await createPublishAccount({
-    platform: input.platform,
-    display_name: input.displayName,
-    cookie: input.cookie,
-    ...(input.securitySdk ? { security_sdk: input.securitySdk } : {}),
-  });
-  return studioPublishAccountFromApi(created);
-}
-
-export async function removePublishAccount(accountId: string): Promise<void> {
-  await deletePublishAccount(accountId);
-}
-
-export async function requestPublishAccountVerify(
-  accountId: string,
-): Promise<void> {
-  await verifyPublishAccount(accountId);
 }
