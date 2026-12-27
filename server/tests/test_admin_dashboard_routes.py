@@ -198,6 +198,60 @@ def test_dashboard_requires_admin_session(client: TestClient) -> None:
     assert client.get("/api/control/dashboard/summary").status_code == 401
 
 
+def test_alerts_share_dashboard_snapshot(
+    admin_headers: dict[str, str],
+    client: TestClient,
+    dashboard_pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import failure_rate_alerts
+
+    build = failure_rate_alerts.build_alerts_overview
+    with psycopg.connect(dashboard_pg_dsn, autocommit=True) as writer:
+        update = "UPDATE wallets SET available_credits=%s WHERE user_id='cust_1'"
+        seen = []
+
+        def interleave(conn, **kwargs):
+            writer.execute(update, (10,))
+            overview = build(conn, **kwargs)
+            balance = conn.execute(
+                "SELECT available_credits FROM wallets WHERE user_id='cust_1'"
+            ).fetchone()[0]
+            seen.append(
+                (balance, sum(i.count for i in overview.items if i.key == "reconciliation"))
+            )
+            return overview
+
+        monkeypatch.setattr(failure_rate_alerts, "build_alerts_overview", interleave)
+        try:
+            writer.execute(update, (5,))
+            path = "/api/control/dashboard/summary"
+            first = client.get(path, headers=admin_headers).json()["todos"]
+            second = client.get(path, headers=admin_headers).json()["todos"]
+            assert seen == [(5, 1), (10, 0)]
+            assert (first["reconciliation_problems"], second["reconciliation_problems"]) == (1, 0)
+            assert first["active_alerts"] == second["active_alerts"] + 1
+        finally:
+            writer.execute(update, (10,))
+
+
+def test_dashboard_keeps_totals_when_alert_query_fails(
+    admin_headers: dict[str, str], client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import failure_rate_alerts
+
+    def fail(conn, **kwargs):
+        conn.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr(failure_rate_alerts, "build_alerts_overview", fail)
+    response = client.get("/api/control/dashboard/summary", headers=admin_headers)
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["todos"]["active_alerts"] is None
+    assert summary["todos"]["reconciliation_problems"] == 0
+    assert summary["today"]["recharge_fen"] == 10000
+
+
 def test_dashboard_summary_counts(
     admin_headers: dict[str, str], client: TestClient, dashboard_pg_dsn: str
 ) -> None:
@@ -275,7 +329,11 @@ def test_global_todos_match_their_target_lists(
                     to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
             """
         )
-    todos = client.get("/api/control/dashboard/summary", headers=admin_headers).json()["todos"]
+    updated = client.get("/api/control/dashboard/summary", headers=admin_headers).json()
+    assert updated["today"]["recharge_fen"] == payload["today"]["recharge_fen"] == 10000
+    assert updated["today"]["recharge_orders"] == payload["today"]["recharge_orders"] == 1
+    todos = updated["todos"]
+    assert todos["frozen_billing_reviews"] == 0
     # 已解决工单不计入「未结案」。
     assert todos["open_tickets"] == 2
     assert todos["pending_orders"] == 1
@@ -368,7 +426,17 @@ def test_failed_todo_counts_oral_failures_when_no_video_failed(
         assert response.json()["trend"][-1]["failed"] == 1
         with psycopg.connect(dashboard_pg_dsn, autocommit=True) as conn:
             conn.execute(
-                "UPDATE oral_tasks SET status = 'SUCCEEDED' WHERE id = 'dashboard-oral-failed'"
+                "UPDATE oral_tasks SET created_at=(now()+interval '2 days')::text "
+                "WHERE id='dashboard-oral-failed'"
+            )
+            future = client.get("/api/control/dashboard/summary", headers=admin_headers).json()
+            # 既有待办只设起点，趋势和今日合计都有自然日终点。
+            assert future["todos"]["failed_tasks_7d"] == 1
+            assert future["today"]["generation_count"] == 2
+            assert future["trend"][-1]["failed"] == 0
+            conn.execute(
+                "UPDATE oral_tasks SET status='SUCCEEDED',created_at=now()::text "
+                "WHERE id='dashboard-oral-failed'"
             )
         succeeded = client.get("/api/control/dashboard/summary", headers=admin_headers).json()
         assert succeeded["today"]["succeeded"] == 2
@@ -731,6 +799,16 @@ def test_dashboard_surfaces_analysis_failures_with_upstream_reasons(
         assert reasons[1]["failure_phase"] == "network"
         assert reasons[1]["reason"] == "URLError"
         assert reasons[1]["count"] == 1
+        with psycopg.connect(dashboard_pg_dsn, autocommit=True) as conn:
+            conn.execute(
+                "INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id, "
+                "duration_seconds, status, attempt, error_code, failure_phase, retryable) "
+                "SELECT 'dash-analysis-extra-'||n,'p1','dash-analysis-asset','cust_1',8,"
+                "'FAILED',1,'OTHER_'||n,'http',1 FROM generate_series(1,2) n"
+            )
+        todos = client.get("/api/control/dashboard/summary", headers=admin_headers).json()["todos"]
+        assert todos["analysis_failures_7d"] == 5
+        assert len(todos["analysis_failure_reasons"]) == 3
     finally:
         with psycopg.connect(dashboard_pg_dsn, autocommit=True) as conn:
             conn.execute("DELETE FROM analysis_tasks WHERE id LIKE 'dash-analysis-%'")

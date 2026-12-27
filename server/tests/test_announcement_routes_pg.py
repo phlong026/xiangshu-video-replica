@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -75,8 +76,8 @@ def route_state(announcements_dsn: str) -> Iterator[str]:
         conn.execute("SET session_replication_role = replica")
         conn.execute(
             "TRUNCATE announcement_reads, announcements, admin_write_idempotency, "
-            "admin_sessions, audit_logs, admin_adjustments, wallet_transactions, "
-            "recharge_orders, wallets, users, security_rate_limit_counters, "
+            "admin_sessions, audit_logs, admin_adjustments, admin_activity_windows, "
+            "wallet_transactions, recharge_orders, wallets, users, security_rate_limit_counters, "
             "security_auth_failures CASCADE"
         )
         conn.execute("SET session_replication_role = DEFAULT")
@@ -249,6 +250,44 @@ def test_announcement_schedule_status_edit_and_reach(client: TestClient) -> None
     assert item["ends_at"] == ""
 
 
+def test_lifecycle_and_retention_require_operator_and_exclude_disabled(client: TestClient) -> None:
+    lifecycle = "/api/control/customers/lifecycle"
+    retention = "/api/control/customers/retention"
+    for path in (lifecycle, retention):
+        assert client.get(path).status_code == 401
+    headers = _admin_session(client, actor="auditor_u")
+    with psycopg.connect(_db_dsn()) as conn:
+        conn.execute("""
+            UPDATE users SET created_at=(now()-interval '120 days')::text WHERE id='customer_u';
+            INSERT INTO users(id,username,display_name,role,is_active,created_at)
+            VALUES ('off','off','停用','customer',0,(now()-interval '120 days')::text);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                                            idempotency_key,auth_source,created_at)
+            SELECT id,owner,'REFUND',-1,0,id,'internal',stamp::text
+            FROM (VALUES
+                ('old','customer_u',date_trunc('month',now())-interval '1 month'),
+                ('out','customer_u',date_trunc('month',now())-interval '1 month 1 second'),
+                ('now','customer_u',now()),
+                ('future','customer_u',date_trunc('month',now())+interval '1 month'),
+                ('disabled','off',now())
+            ) AS events(id,owner,stamp)
+        """)
+        month_keys = conn.execute("""
+            SELECT to_char(now()+n*interval '1 month','YYYY-MM') FROM generate_series(-1,1) n
+        """).fetchall()
+    page = client.get(lifecycle, headers=headers).json()
+    assert page["total"] == 1
+    assert page["items"][0]["user_id"] == "customer_u"
+    assert page["items"][0]["stage"] == "active"
+    assert datetime.fromisoformat(page["items"][0]["last_active_at"]) <= datetime.now(UTC)
+    result = client.get(retention, params={"months": 0}, headers=headers).json()
+    assert result["months"] == 1
+    assert len(result["cohorts"]) == 1
+    assert result["cohorts"][0]["size"] == 1
+    assert result["cohorts"][0]["activeByMonth"] == {month: 1 for (month,) in month_keys}
+    assert client.get(retention, params={"months": 13}, headers=headers).json()["months"] == 12
+
+
 def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
     headers = _admin_session(client)
     # 夹具已有一名当天注册客户（customer_u）：SQL 必须可执行且分层落在 new。
@@ -296,6 +335,14 @@ def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
     assert result.json()["total"] == 1
     filtered_stages = {row["stage"] for row in result.json()["distribution"]}
     assert filtered_stages == {"new", "active"}
+    for stage, total in [(" new ", 1), ("dormant", 0), ("", 2)]:
+        empty = client.get(
+            "/api/control/customers/lifecycle",
+            params={"stage": stage, "offset": 2},
+            headers=headers,
+        ).json()
+        assert empty["items"] == [] and empty["total"] == total
+        assert empty["distribution"] == result.json()["distribution"]
 
     paged = client.get(
         "/api/control/customers/lifecycle",
@@ -318,6 +365,80 @@ def test_lifecycle_sql_runs_and_classifies(client: TestClient) -> None:
         ]
     }
     assert distribution.get("new") == 1 and distribution.get("active") == 1
+
+
+def test_lifecycle_replays_corrections_in_one_snapshot(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import nullcontext
+
+    from app import admin_customer_lifecycle_routes as lifecycle
+
+    headers = _admin_session(client, actor="auditor_u")
+    with psycopg.connect(_db_dsn()) as conn:
+        # 固定同一事务的 now()，精确验证边界内外一微秒。
+        monkeypatch.setattr(lifecycle, "pg_transaction", lambda **_: nullcontext(conn))
+        conn.execute("""
+            SET LOCAL TIME ZONE 'Asia/Shanghai';
+            UPDATE users SET created_at=(now()-interval '120 days')::text WHERE id='customer_u';
+            INSERT INTO users(id,username,display_name,role,created_at)
+            VALUES ('other','other','其他','customer',(now()-interval '130 days')::text);
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pr','customer_u','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('b','pr','customer_u','b','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,
+                                         archive_status,created_at)
+            SELECT id,'b','demo','demo','SUCCEEDED','ARCHIVED',stamp FROM (VALUES
+                ('edge',(now()-interval '30 days')::text),
+                ('old',(now()-interval '30 days 1 microsecond')::text),
+                ('both',(now()-interval '7 days')::text),
+                ('legacy',to_char(now()-interval '8 days','YYYY-MM-DD HH24:MI')||'+08'),
+                ('future',(now()+interval '1 microsecond')::text)
+            ) AS events(id,stamp);
+            UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED'
+            WHERE id IN ('both','legacy','future');
+        """)
+
+        def page(stage: str, offset: int = 0) -> dict[str, Any]:
+            response = client.get(
+                "/api/control/customers/lifecycle",
+                headers=headers,
+                params={"stage": stage, "limit": 1, "offset": offset},
+            )
+            assert response.status_code == 200, response.text
+            body: dict[str, Any] = response.json()
+            return body
+
+        before = page("active")
+        item = before["items"][0]
+        assert item["user_id"] == "customer_u"
+        assert (item["succeeded_30d"], item["failed_30d"], item["health_score"]) == (3, 2, 40)
+        boundary = conn.execute("SELECT now()-interval '7 days', now()").fetchone()
+        assert boundary is not None
+        assert datetime.fromisoformat(item["last_active_at"]) == boundary[0]
+        assert before["distribution"] == [
+            {"stage": "active", "count": 1, "min_score": 40, "max_score": 40},
+            {"stage": "churned", "count": 1, "min_score": 20, "max_score": 20},
+        ]
+        empty = page("active", offset=1)
+        assert empty["items"] == [] and empty["total"] == 1
+        assert empty["distribution"] == before["distribution"]
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE generation_batches SET created_by_user_id='other' WHERE id='b'")
+            conn.execute("DELETE FROM generation_tasks WHERE id='both'")
+            moved = page("active")["items"][0]
+            assert moved["user_id"] == "other"
+            assert (moved["succeeded_30d"], moved["failed_30d"], moved["health_score"]) == (
+                2,
+                1,
+                60,
+            )
+            assert page("churned")["items"][0]["user_id"] == "customer_u"
+        assert page("active") == before
+        conn.execute("UPDATE generation_tasks SET created_at=now() WHERE id='old'")
+        corrected = page("active")["items"][0]
+        assert corrected["succeeded_30d"] == 4
+        assert datetime.fromisoformat(corrected["last_active_at"]) == boundary[1]
 
 
 def test_customer_ops_params_default_update_and_health_follow(
@@ -484,16 +605,69 @@ def test_support_ticket_priority_related_ref_and_handlers(client: TestClient) ->
     assert item["priority"] == "P1" and item["handler_username"] == "admin_u"
 
 
-def test_worker_observations_aggregate_runs(client: TestClient) -> None:
-    """M4：观测 SQL 在迁移库上可执行，空队列与隔离区计数形状正确。"""
+def test_worker_observations_aggregate_runs(client: TestClient, route_state: str) -> None:
+    from app.admin_worker_observation_routes import queue_attention_count
+
     headers = _admin_session(client)
     response = client.get("/api/control/worker-observations", headers=headers)
     assert response.status_code == 200, response.text
     body = response.json()
     assert set(body["queues"]) == {"video", "oral", "viralRefresh", "publish"}
+    assert body["queues"]["oral"] == []
+    assert body["attention"]["oralStaleMinutes"] is None
     assert body["attention"]["oralQuarantinedTasks"] == 0
     assert body["attention"]["stuckPreparations"] == 0
     assert body["attention"]["videoStaleThresholdMinutes"] == 30
+
+    with psycopg.connect(route_state, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO person_identities (id, owner_user_id, display_name, authorization_status, "
+            "source_quality_status, status, created_by) VALUES "
+            "('person', 'customer_u', '口播人物', 'AUTHORIZED', 'PASSED', 'ACTIVE', 'customer_u')"
+        )
+        conn.execute(
+            "INSERT INTO oral_avatars (id, identity_id, owner_user_id, title, status, "
+            "source_kind, source_asset_id) VALUES "
+            "('avatar', 'person', 'customer_u', '口播分身', 'READY', 'IMAGE', 'source')"
+        )
+        # 两个隔离条件分别命中、同时命中和均未命中。交集只计一次。
+        conn.execute(
+            """
+            INSERT INTO oral_tasks (
+                id, owner_user_id, identity_id, avatar_id, mode, title, estimated_cost_fen,
+                idempotency_key, status, submission_state, created_at
+            )
+            SELECT id, 'customer_u', 'person', 'avatar', 'TTS', id, 100, id, status, submission,
+                   (now() AT TIME ZONE 'UTC' - make_interval(mins => age))::text
+            FROM (VALUES
+                ('a', 'SUBMISSION_UNCERTAIN', 'SUBMITTED', 60),
+                ('b', 'SUBMISSION_UNCERTAIN', 'SUBMISSION_UNKNOWN', 45),
+                ('c', 'RUNNING', 'SUBMISSION_UNKNOWN', 20),
+                ('d', 'RUNNING', 'SUBMITTED', 30)
+            ) AS tasks(id, status, submission, age)
+            """
+        )
+        try:
+            assert queue_attention_count(conn) == 3
+            response = client.get("/api/control/worker-observations", headers=headers)
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["queues"]["oral"] == [
+                {"status": "RUNNING", "count": 2, "oldest_minutes": pytest.approx(30, abs=0.2)},
+                {
+                    "status": "SUBMISSION_UNCERTAIN",
+                    "count": 2,
+                    "oldest_minutes": pytest.approx(60, abs=0.2),
+                },
+            ]
+            assert (
+                body["attention"]["oralStaleMinutes"] == body["queues"]["oral"][0]["oldest_minutes"]
+            )
+            assert body["attention"]["oralQuarantinedTasks"] == 3
+        finally:
+            conn.execute("DELETE FROM oral_tasks WHERE avatar_id = 'avatar'")
+            conn.execute("DELETE FROM oral_avatars WHERE id = 'avatar'")
+            conn.execute("DELETE FROM person_identities WHERE id = 'person'")
 
 
 def test_support_ticket_lifecycle_and_publish_stats_guard(client: TestClient) -> None:
@@ -592,10 +766,59 @@ def test_customer_retention_sql_runs_and_buckets(client: TestClient) -> None:
     assert len(body["cohorts"]) >= 1
     current = [c for c in body["cohorts"] if c["cohort"].startswith("20")]
     assert current, "至少应有一个队列"
-    # 队列 size 与活跃矩阵都来自同一批用户，size 不得小于活跃数。
-    for cohort in body["cohorts"]:
-        active_total = sum(cohort["activeByMonth"].values())
-        assert cohort["size"] >= active_total
+    assert current[0]["size"] == 1 and current[0]["activeByMonth"] == {}
+    # 跨月可以重复活跃，同一个月只能计一次。注册前的活动不计，最多保留 12 个队列。
+    with psycopg.connect(_db_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,created_at)
+            SELECT 'cohort-'||n,'cohort-'||n,'组'||n,'customer',
+                   date_trunc('month',now()) - n * interval '1 month'
+            FROM generate_series(1,12) n
+        """)
+        conn.execute("""
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                                            idempotency_key,auth_source,created_at)
+            SELECT 'ev'||n,'cohort-1','REFUND',-1,0,'ev'||n,'internal',
+                   date_trunc('month',now()) - d * interval '1 day'
+            FROM (VALUES (1,0),(2,0),(3,10),(4,40)) AS activity(n,d)
+        """)
+    cohorts = client.get("/api/control/customers/retention?months=12", headers=headers).json()[
+        "cohorts"
+    ]
+    assert len(cohorts) == 12
+    assert cohorts[1]["activeByMonth"] == {cohorts[0]["cohort"]: 1, cohorts[1]["cohort"]: 1}
+    assert all(c["size"] == 1 and c["activeByMonth"] == {} for c in cohorts[2:])
+
+
+def test_retention_uses_activation_month_and_deduplicates_activity_sources(
+    client: TestClient,
+) -> None:
+    from test_admin_customer_routes import _seed_customer_activation
+
+    headers = _admin_session(client)
+    with psycopg.connect(_db_dsn()) as conn:
+        _seed_customer_activation(conn)
+        conn.execute("""
+            UPDATE users SET created_at=(now()-interval '1 year')::text WHERE id='customer_u';
+            UPDATE activation_code_activations
+            SET activated_at=(date_trunc('month',now())+interval '1 month')::text
+            WHERE user_id='customer_u';
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                                            idempotency_key,auth_source,created_at)
+            SELECT id,'customer_u','REFUND',-1,0,id,'internal',stamp::text
+            FROM (VALUES ('before',now()),('after',date_trunc('month',now())+interval '1 month'))
+                AS events(id,stamp);
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pr','customer_u','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('b','pr','customer_u','b','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+            VALUES ('t','b','demo','demo','RUNNING',
+                    (date_trunc('month',now())+interval '1 month')::text)
+        """)
+        month = conn.execute("SELECT to_char(now()+interval '1 month','YYYY-MM')").fetchone()
+        assert month is not None
+    result = client.get("/api/control/customers/retention", headers=headers).json()
+    assert result["cohorts"] == [{"cohort": month[0], "size": 1, "activeByMonth": {month[0]: 1}}]
 
 
 def test_billing_reconciliation_queue_route_is_registered(client: TestClient) -> None:

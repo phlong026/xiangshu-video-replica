@@ -130,7 +130,9 @@ REPO_ROOT = SERVER_DIR.parent
 # 20261224T1000_replica_pipeline_diagnostic_refs（编排任务短编号）：给
 # replica_pipeline_tasks 挂 capture_task_diagnostic_ref INSERT 触发器，triggers +1
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
-HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
+# 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
+# 十类来源各自处理新增、更正和清空，共用活动窗口表与带归属的活动视图。
+HEAD_REVISION = "20261227T1200_admin_read"
 
 
 @pytest.mark.pg
@@ -484,16 +486,16 @@ FAILSTATE_DATABASE = "cw056_failstate_test"
 # 索引再增加两个非空部分索引和一个完整索引。
 HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "check_constraints": 422,
-    "columns": 1682,
-    "foreign_keys": 234,
+    "columns": 1724,
+    "foreign_keys": 236,
     "identity_columns": 0,
     "jsonb_columns": 18,
-    "partial_indexes": 54,
-    "primary_keys": 147,
+    "partial_indexes": 81,
+    "primary_keys": 150,
     "sequences": 8,
-    "tables": 147,
-    "timestamptz_columns": 144,
-    "triggers": 64,
+    "tables": 150,
+    "timestamptz_columns": 154,
+    "triggers": 97,
     "unique_constraints": 47,
 }
 
@@ -524,6 +526,7 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "activation_code_events",
     "activation_code_exports",
     "activation_codes",
+    "admin_activity_windows",
     "admin_adjustment_operation_keys",
     "admin_adjustment_operations",
     "admin_adjustments",
@@ -531,7 +534,9 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
     "admin_password_credentials",
     "admin_refund_allocations",
     "admin_role_templates",
+    "admin_session_days",
     "admin_sessions",
+    "admin_video_settlements",
     "admin_write_idempotency",
     "alembic_version",
     "alert_deliveries",
@@ -780,7 +785,14 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # training_material_folders 新表 + training_materials 外链/文件夹字段。
 # 2026-12-24: Recomputed on PostgreSQL 16 after replica_pipeline_diagnostic_refs——
 # replica_pipeline_tasks 增任务诊断短编号触发器（triggers 63→64）。
-HEAD_SCHEMA_DIGEST = "b577a1d471556cb299d3610b423074d6943556ffa72ecef5223ca64a44ed2484"
+# PG16 重算，任务诊断编号函数调整，表结构和触发器数量不变。
+# 批量活动、充值过滤及视频诊断触发器在 PG16 升降级后复核，结构计数不变。
+# 直接从新流水提取授权，PG16 往返复核表结构和触发器数量不变。
+# 钱包密钥索引仅覆盖非空凭据，部分索引增加一个。
+# 客户七日失败统计新增任务部分索引，PG16 升降级后计数与摘要一致。
+# 生命周期成功时间键新增九个部分索引，PG16 升降级往返核验。
+# PG16 往返验证：视频结算索引改用表达式 B 树，成功视频计费新增一个部分索引。
+HEAD_SCHEMA_DIGEST = "29997623a50b71814f70eb0db4c39d6ae131f050d7cc1e6f89b4336ebb31a2e5"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (

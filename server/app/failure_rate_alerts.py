@@ -224,11 +224,12 @@ def build_failure_rate_report(
     *,
     now: datetime | None = None,
     settings: FailureRateSettings | None = None,
+    alert_rules: tuple[list[NotificationPolicy], list[FailureRule]] | None = None,
 ) -> FailureRateReport:
-    """窗口内各类型任务的终局失败率；口径读 ``alert_settings``（两个参数仅测试注入）。"""
+    """窗口内各类型任务的终局失败率，聚合时复用同一份告警设置和规则。"""
     moment = now.astimezone(UTC) if now else datetime.now(UTC)
     effective = settings or load_failure_rate_settings(conn)
-    policies, rules = load_alert_rules(conn)
+    policies, rules = alert_rules or load_alert_rules(conn)
     cutoff = (moment - timedelta(minutes=effective.window_minutes)).isoformat()
     timestamp_sql = utc_timestamp_sql("task.updated_at", postgres=conn.is_postgres)
     window_parameter = "%s::timestamptz" if conn.is_postgres else "datetime(%s)"
@@ -413,7 +414,7 @@ class AlertsOverview(BaseModel):
     generated_at: str
 
 
-def _reconciliation_bucket_counts(conn: BusinessConnection) -> dict[str, int]:
+def reconciliation_bucket_counts(conn: BusinessConnection) -> dict[str, int]:
     """三类对账异常的分桶计数（与 /billing-reconciliation 汇总逐字同口径）。"""
     row = conn.execute(
         """
@@ -513,14 +514,19 @@ def _stale_uncertain_generation_reviews(conn: BusinessConnection) -> int:
     return int(row[0] or 0) if row is not None else 0
 
 
-def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
+def build_alerts_overview(
+    conn: BusinessConnection,
+    *,
+    buckets: dict[str, int] | None = None,
+    unconfigured: int | None = None,
+) -> AlertsOverview:
     """六类告警聚合：失败率 / 余额不足 / 成本未配置 / 对账异常 / 高敏审计 / 待核对超时。"""
     from app.billing_catalog import unconfigured_cost_services
 
-    failure = build_failure_rate_report(conn)
+    settings = load_failure_rate_settings(conn)
+    policies, rules = load_alert_rules(conn)
+    failure = build_failure_rate_report(conn, settings=settings, alert_rules=(policies, rules))
     items: list[AlertOverviewItem] = []
-
-    policies, _rules = load_alert_rules(conn)
     breach = [
         group
         for group in failure.groups
@@ -584,13 +590,14 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
                 count=balance_errors,
             )
         )
-    unconfigured = unconfigured_cost_services(conn)
+    if unconfigured is None:
+        unconfigured = len(unconfigured_cost_services(conn))
     if unconfigured:
         items.append(
             AlertOverviewItem(
                 key="unconfigured_rates",
                 severity="warn",
-                headline=f"{len(unconfigured)} 项服务未配置成本单价",
+                headline=f"{unconfigured} 项服务未配置成本单价",
                 detail=(
                     # 实测指路纠偏（ADM-07）：系统设置没有"服务配置"页签，
                     # 实际入口是"价格与套餐 → 逐项成本与售价"。
@@ -598,10 +605,11 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
                     "「系统设置 → 价格与套餐 → 逐项成本与售价」配置后续单价。"
                     "历史账目仍按当时的凭证核对。"
                 ),
-                count=len(unconfigured),
+                count=unconfigured,
             )
         )
-    buckets = _reconciliation_bucket_counts(conn)
+    if buckets is None:
+        buckets = reconciliation_bucket_counts(conn)
     recon_total = sum(buckets.values())
     if recon_total:
         items.append(
@@ -655,7 +663,6 @@ def build_alerts_overview(conn: BusinessConnection) -> AlertsOverview:
         if policy_for(item.key, policies).enabled
         and item.count >= policy_for(item.key, policies).threshold_count
     ]
-    settings = load_failure_rate_settings(conn)
     return AlertsOverview(
         items=items,
         recipient_display_name=settings.recipient_display_name,

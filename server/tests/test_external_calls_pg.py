@@ -1337,6 +1337,37 @@ def test_response_cleanup_gate_keeps_shared_content_references(
             )
 
 
+def test_new_diagnostics_skip_empty_scans_and_keep_first_trace(pg_env: str) -> None:
+    with psycopg.connect(pg_env) as raw:
+        raw.execute("TRUNCATE task_diagnostic_refs; ANALYZE task_diagnostic_refs")
+        raw.execute("SET LOCAL app.request_id='initial'")
+        raw.execute("SET LOCAL enable_indexscan=off; SET LOCAL enable_indexonlyscan=off")
+        raw.execute("SET LOCAL enable_bitmapscan=off")
+        # ANALYZE 自身也会计入本事务统计，只计算登记操作新增的扫描。
+        scan_count = (
+            "SELECT seq_scan FROM pg_stat_xact_user_tables WHERE relname='task_diagnostic_refs'"
+        )
+        before = raw.execute(scan_count).fetchone()[0]
+        raw.execute(
+            "SELECT register_task_diagnostic_ref('VIDEO','trace-'||n,'{}') "
+            "FROM generate_series(1,32) n"
+        ).fetchall()
+        after = raw.execute(scan_count).fetchone()[0]
+        raw.execute("SET LOCAL app.request_id='retry'")
+        raw.execute(
+            """SELECT register_task_diagnostic_ref('VIDEO','leaf',
+               '{"retry_of_task_id":"trace-1","batch_id":"first"}')"""
+        )
+        raw.execute("SELECT register_task_diagnostic_ref('VIDEO','leaf','{}')")
+        trace = raw.execute(
+            "SELECT root_task_id,parent_task_id,request_id,enqueue_request_id,batch_id "
+            "FROM task_diagnostic_refs WHERE task_type='VIDEO' AND task_id='leaf'"
+        ).fetchone()
+        raw.rollback()
+    assert trace == ("trace-1", "trace-1", "initial", "retry", "first")
+    assert after == before
+
+
 def test_short_reference_collision_and_ambiguous_legacy_prefix(pg_env: str) -> None:
     from app.control_routes import _task_ref_filter
 

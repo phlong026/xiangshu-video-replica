@@ -56,6 +56,7 @@ import os
 import secrets
 import uuid
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 
 import psycopg
@@ -189,7 +190,8 @@ def route_state(adjustments_dsn: str) -> Iterator[str]:
             "customer_devices, activation_code_events, activation_code_activations, "
             "activation_code_deliveries, activation_code_exports, activation_codes, "
             "activation_code_batches, admin_write_idempotency, admin_sessions, "
-            "wallet_transactions, recharge_orders, wallets, users, "
+            # replica 模式也会跳过活动表的清理触发器，必须一起清空。
+            "admin_activity_windows, wallet_transactions, recharge_orders, wallets, users, "
             "security_rate_limit_counters, security_auth_failures CASCADE"
         )
         conn.execute("SET session_replication_role = DEFAULT")
@@ -1629,12 +1631,32 @@ def test_list_adjustments_returns_audit_trail(client: TestClient) -> None:
         key="adj-list-2",
     )
     assert first.status_code == 201 and second.status_code == 201
+    other = _create_adjustment(client, admin, user_id=INTERNAL_USER_ID, key="adj-list-other")
+    assert other.status_code == 201
 
     listing = client.get(_adjustment_path(CUSTOMER_USER_ID), headers=admin)
     assert listing.status_code == 200, listing.text
     payload = listing.json()
     items = payload["items"]
-    assert len(items) == 2
+    assert [item["source_document_ref"] for item in items] == ["T-A", "COMP-B"]
+    assert set(items[0]) == {
+        "adjustment_id",
+        "order_id",
+        "admin_user_id",
+        "admin_username",
+        "target_user_id",
+        "source_document_type",
+        "source_document_ref",
+        "reason",
+        "request_id",
+        "created_at",
+        "amount_fen",
+        "credits",
+        "pricing_scope",
+        "status",
+        "balance_after",
+        "balance_before",
+    }
     by_ref = {item["source_document_ref"]: item for item in items}
     assert set(by_ref) == {"T-A", "COMP-B"}
     assert by_ref["T-A"]["credits"] == 1
@@ -1659,6 +1681,10 @@ def test_list_adjustments_returns_audit_trail(client: TestClient) -> None:
     assert paged.status_code == 200, paged.text
     assert len(paged.json()["items"]) == 1
     assert paged.json()["items"][0]["source_document_ref"] == "COMP-B"
+    assert paged.json()["total"] == 2
+    beyond = client.get(_adjustment_path(CUSTOMER_USER_ID), params={"offset": 2}, headers=admin)
+    assert beyond.json()["items"] == []
+    assert beyond.json()["total"] == 2
 
     newest_first = client.get(
         _adjustment_path(CUSTOMER_USER_ID),
@@ -1695,6 +1721,12 @@ def test_list_all_adjustments_includes_users_filters_and_balances(client: TestCl
     assert item["admin_username"] == "admin_u"
     assert item["target_username"] == "customer_u"
     assert item["balance_after"] == item["balance_before"] + 5
+    single = client.get(_adjustment_path(CUSTOMER_USER_ID), headers=admin).json()["items"][0]
+    assert item == {
+        **single,
+        "target_username": "customer_u",
+        "target_display_name": "Customer User",
+    }
 
     with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
         with pytest.raises(psycopg.Error, match="immutable"):
@@ -1719,6 +1751,35 @@ def test_list_customers_with_real_request_observability(client: TestClient) -> N
     assert response.status_code == 200, response.text
     assert response.json()["total"] >= 1
     assert response.headers["X-Request-ID"]
+
+
+def test_customer_tied_registration_matches_single_and_page(client: TestClient, route_state: str):
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,
+                              created_at,password_hash)
+            SELECT 'self-1','self-1','自注册','customer','self_register',activated_at,'unused'
+            FROM activation_code_activations WHERE user_id='customer_u'
+        """)
+    headers = _admin_session(client, actor="auditor_u")
+
+    def listing(**params):
+        response = client.get("/api/control/customers", params=params, headers=headers)
+        assert response.status_code == 200
+        return response.json()
+
+    page = listing(limit=1)
+    assert page["total"] == 2
+    registered = page["items"][0]
+    activated = listing(limit=1, offset=1)["items"][0]
+    assert registered["activation_code"] == "账号注册"
+    assert registered["created_at"] == activated["created_at"]
+    assert activated["activation_code_id"] == "code-cu"
+    assert listing(direction="asc")["items"] == [activated, registered]
+    assert listing(user_id="self-1")["items"] == [registered]
+    assert listing(user_id="customer_u")["items"] == [activated]
+    assert listing(user_id="internal_u")["total"] == 0
+    assert listing(offset=2)["attention_counts"] == page["attention_counts"]
 
 
 def test_list_customers_returns_activated_customers(client: TestClient) -> None:
@@ -1771,6 +1832,964 @@ def test_list_customers_filters_status_time_and_balance(client: TestClient) -> N
     )
     assert excluded.status_code == 200, excluded.text
     assert excluded.json()["items"] == []
+
+
+def test_settlement_key_follows_ledger_and_keeps_sequence(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'op-'||n,'customer_u','viral_detail','viral',
+                   'viral-detail:internal_u:douyin:key:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM generate_series(1,3) n;
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            SELECT 'pay-'||n,'internal_u','SETTLE',0,-3,'op-'||n,1,'pay-'||n,'internal'
+            FROM generate_series(1,2) n
+        """)
+        ledger = "SELECT ledger_sequence FROM wallet_transactions WHERE id LIKE 'pay-%' ORDER BY id"
+        first, second = conn.execute(ledger).fetchall()
+        assert first[0] < second[0]
+        # 模拟序列误回拨。换一个钱包也不能复用已写入的全局序号。
+        with pytest.raises(psycopg.errors.UniqueViolation) as collision, conn.transaction():
+            conn.execute(f"ALTER SEQUENCE wallet_ledger_sequence_seq RESTART WITH {first[0]}")
+            conn.execute("""
+                INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                    billing_operation_id,billing_round,idempotency_key,auth_source)
+                VALUES ('collision','customer_u','SETTLE',0,-3,'op-3',1,'collision','internal')
+            """)
+        assert collision.value.diag.constraint_name == "uq_wallet_transactions_ledger_sequence"
+        assert conn.execute(ledger).fetchall() == [first, second]
+        grants = """
+            SELECT operation_id,wallet_owner_id,actor_user_id,video_id
+            FROM admin_video_authorizations WHERE operation_id LIKE 'op-%' ORDER BY 1
+        """
+        expected = [(f"op-{n}", "internal_u", "customer_u", f"key:{n}") for n in (1, 2, 3)]
+        assert conn.execute(grants).fetchall() == expected[:2]
+        with conn.transaction(force_rollback=True):
+            conn.execute(
+                "UPDATE wallet_transactions SET billing_operation_id='op-3' WHERE id='pay-1'"
+            )
+            conn.execute("DELETE FROM wallet_transactions WHERE id='pay-2'")
+            assert conn.execute(grants).fetchall() == expected[2:]
+        assert conn.execute(ledger).fetchall() == [first, second]
+        assert conn.execute(grants).fetchall() == expected[:2]
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE wallet_transactions SET id='renamed' WHERE id='pay-1'")
+            conn.execute("UPDATE wallet_transactions SET user_id='customer_u' WHERE id='pay-2'")
+            assert conn.execute(grants).fetchall() == expected[:1]
+            assert conn.execute(
+                "SELECT settlement_id FROM admin_video_settlements WHERE operation_id='op-1'"
+            ).fetchall() == [("renamed",)]
+            conn.execute(
+                "UPDATE wallet_transactions SET type='RELEASE',available_delta=3 WHERE id='renamed'"
+            )
+            assert conn.execute(grants).fetchall() == []
+        assert conn.execute(grants).fetchall() == expected[:2]
+        conn.rollback()
+
+
+def test_concurrent_settlement_retry_keeps_one_ordered_grant(route_state: str) -> None:
+    """首笔未提交时，同钱包后续落账必须等待。重试只创建一份授权。"""
+    insert = """
+        INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+            billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+        VALUES (%(id)s,'internal_u','SETTLE',0,-3,%(id)s,1,%(id)s,'internal',%(at)s)
+        ON CONFLICT DO NOTHING RETURNING ledger_sequence
+    """
+    one = {"id": "serial-1", "at": "2024-07-03T10:00:00Z"}
+    two = {"id": "serial-2", "at": "2024-07-03T09:00:00Z"}
+    with psycopg.connect(route_state) as first, psycopg.connect(route_state) as second:
+        first.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'serial-'||n,'customer_u','viral_copy','viral',
+                   'viral-copy:internal_u:douyin:key:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM generate_series(1,2) n
+        """)
+        first.commit()
+        seq = first.execute(insert, one).fetchone()[0]
+        grants = """
+            SELECT operation_id,video_id FROM admin_video_authorizations
+            WHERE operation_id LIKE 'serial-%' ORDER BY 1
+        """
+        assert second.execute(grants).fetchall() == []
+        with pytest.raises(psycopg.errors.LockNotAvailable), second.transaction():
+            second.execute("SET LOCAL lock_timeout='150ms'")
+            second.execute(insert, two)
+        first.commit()
+        assert second.execute(grants).fetchall() == [("serial-1", "key:1")]
+        with second.transaction(force_rollback=True):
+            assert second.execute(insert, two).fetchone()[0] > seq
+        assert second.execute(grants).fetchall() == [("serial-1", "key:1")]
+        assert second.execute(insert, two).fetchone()[0] > seq
+        assert second.execute(insert, two).fetchone() is None
+        second.commit()
+        assert first.execute(grants).fetchall() == [("serial-1", "key:1"), ("serial-2", "key:2")]
+        assert first.execute("""
+            SELECT first_at,last_at FROM admin_activity_windows WHERE source='wallet_transactions'
+              AND subject_id='internal_u' AND first_at='2024-07-03T09:00:00Z'
+        """).fetchall() == [(datetime.fromisoformat(two["at"]), datetime.fromisoformat(one["at"]))]
+
+
+def test_wrong_settlement_owner_blocks_legacy_parent_grant(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,account_type,parent_user_id)
+            VALUES ('legacy-sub','legacy-sub','子账户','customer','SUB','customer_u');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            VALUES ('legacy-op','legacy-sub','viral_detail','viral',
+                    'viral-detail:customer_u:douyin:v:1','{}','call',1,'SUCCEEDED',now())
+        """)
+        grants = """
+            SELECT actor_user_id,wallet_owner_id,video_id FROM admin_video_authorizations
+            WHERE operation_id='legacy-op'
+        """
+        expected = [("legacy-sub", "customer_u", "v:1")]
+        assert conn.execute(grants).fetchall() == expected
+        conn.execute("""
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            VALUES ('legacy-tx','internal_u','SETTLE',0,-3,'legacy-op',1,'legacy-tx','internal')
+        """)
+        assert conn.execute(grants).fetchall() == []
+        conn.execute("DELETE FROM wallet_transactions WHERE id='legacy-tx'")
+        assert conn.execute(grants).fetchall() == expected
+        conn.rollback()
+
+
+def test_batch_writer_handoff_preserves_ledger_order_and_grants(route_state: str) -> None:
+    """两个连接轮换钱包，序号必须跟随钱包写入顺序，回滚不能留下授权。"""
+    with psycopg.connect(route_state) as a, psycopg.connect(route_state) as b:
+        for writer in (a, b):
+            writer.execute("SET lock_timeout='5s'")
+        a.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'swap-'||i,'customer_u','viral_detail','viral',
+                'viral-detail:'||owner||':douyin:'||i,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES (1,'customer_u'),(2,'internal_u'),(3,'customer_u'),
+                         (4,'internal_u'),(5,'customer_u')) v(i,owner)
+        """)
+        a.commit()
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            VALUES ('swap-'||%s,%s,'SETTLE',0,-3,'swap-'||%s,1,'swap-'||%s,'internal',
+                    '2025-01-23T01:02:03Z')
+        """
+        a.execute(insert, (1, CUSTOMER_USER_ID, 1, 1))
+        b.execute(insert, (2, INTERNAL_USER_ID, 2, 2))
+        assert b.execute(
+            "SELECT settlement_id FROM admin_video_settlements WHERE settlement_id LIKE 'swap-%'"
+        ).fetchall() == [("swap-2",)]
+        a.commit()
+        b.commit()
+        b.execute(insert, (3, CUSTOMER_USER_ID, 3, 3))
+        a.execute(insert, (4, INTERNAL_USER_ID, 4, 4))
+        a.rollback()
+        b.commit()
+        a.execute(insert, (5, CUSTOMER_USER_ID, 5, 5))
+        assert a.execute("""
+            SELECT w.id,s.video_id FROM wallet_transactions w
+            JOIN admin_video_settlements s ON s.settlement_id=w.id AND s.wallet_owner_id=w.user_id
+            WHERE w.id LIKE 'swap-%' ORDER BY w.user_id,w.ledger_sequence
+        """).fetchall() == [("swap-1", "1"), ("swap-3", "3"), ("swap-5", "5"), ("swap-2", "2")]
+
+
+def test_blocked_second_wallet_rolls_back_the_entire_batch(route_state: str) -> None:
+    """第二个钱包被占用时，首行也要撤销，待重试才可同时看到两笔授权。"""
+    insert = """
+        INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+            billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+        SELECT id,owner,'SETTLE',0,-3,id,1,id,'internal','2025-01-23T01:02:03Z'
+        FROM (VALUES ('wait-1','customer_u'),('wait-2','internal_u')) v(id,owner)
+        ORDER BY id ON CONFLICT DO NOTHING
+    """
+    with psycopg.connect(route_state) as other, psycopg.connect(route_state) as writer:
+        other.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT id,'customer_u','viral_detail','viral',
+                'viral-detail:'||owner||':douyin:'||id,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES ('wait-1','customer_u'),('wait-2','internal_u')) v(id,owner)
+        """)
+        other.commit()
+        other.execute("SELECT 1 FROM wallets WHERE user_id='internal_u' FOR UPDATE")
+        with pytest.raises(psycopg.errors.LockNotAvailable), writer.transaction():
+            writer.execute("SET LOCAL lock_timeout='150ms'")
+            writer.execute(insert)
+        assert (
+            writer.execute("SELECT id FROM wallet_transactions WHERE id LIKE 'wait-%'").fetchall()
+            == []
+        )
+        grants = """
+            SELECT wallet_owner_id,video_id FROM admin_video_settlements
+            WHERE settlement_id LIKE 'wait-%' ORDER BY settlement_id
+        """
+        assert writer.execute(grants).fetchall() == []
+        other.rollback()
+        assert writer.execute(insert).rowcount == 2
+        assert writer.execute(insert).rowcount == 0
+        assert other.execute(grants).fetchall() == []
+        writer.commit()
+        assert other.execute(grants).fetchall() == [
+            ("customer_u", "wait-1"),
+            ("internal_u", "wait-2"),
+        ]
+
+
+def test_batch_replay_preserves_per_wallet_activity_and_owner(route_state: str) -> None:
+    """批量导入夹杂重放与历史补录，拒绝将代扣授权转给操作人。"""
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'b11-'||n,'customer_u','viral_detail','viral',
+                'viral-detail:'||owner||':douyin:id:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES (1,'internal_u'),(2,'customer_u'),(3,'internal_u')) v(n,owner)
+        """)
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            SELECT 'b11-'||n,owner,'SETTLE',0,-3,'b11-'||n,1,'b11-'||n,'internal',ts
+            FROM (VALUES (1,'internal_u','2025-01-02T00:00:00Z'),
+                         (2,'customer_u','2025-01-02T00:00:00Z'),
+                         (3,'internal_u','2025-01-01T09:00:00+08')) v(n,owner,ts)
+            WHERE n<=%s ON CONFLICT DO NOTHING
+        """
+        assert conn.execute(insert, (1,)).rowcount == 1
+        conn.commit()
+        for rollback in (True, False):
+            with conn.transaction(force_rollback=rollback):
+                assert conn.execute(insert, (3,)).rowcount == 2
+                assert conn.execute(insert, (3,)).rowcount == 0
+                assert conn.execute("""
+                    SELECT wallet_owner_id,video_id FROM admin_video_settlements
+                    WHERE operation_id LIKE 'b11-%' ORDER BY operation_id
+                """).fetchall() == [
+                    ("internal_u", "id:1"),
+                    ("customer_u", "id:2"),
+                    ("internal_u", "id:3"),
+                ]
+                assert conn.execute("""
+                    SELECT subject_id,first_at AT TIME ZONE 'UTC',last_at AT TIME ZONE 'UTC'
+                    FROM admin_activity_windows WHERE source='wallet_transactions'
+                      AND first_at >= '2025-01-01T00:00:00Z' AND last_at < '2025-01-03T00:00:00Z'
+                    ORDER BY 1
+                """).fetchall() == [
+                    ("customer_u", datetime(2025, 1, 2), datetime(2025, 1, 2)),
+                    ("internal_u", datetime(2025, 1, 1, 1), datetime(2025, 1, 2)),
+                ]
+
+
+@pytest.mark.parametrize("suffix", ["", ".csv"])
+def test_customer_threshold_reuses_query_connection(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    from unittest.mock import Mock
+
+    from app import db_pg
+
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("UPDATE runtime_settings SET customer_low_balance_threshold=73 WHERE id=1")
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,created_at)
+            VALUES ('threshold','threshold','测试','customer','activation_code',now())
+        """)
+    headers = _admin_session(client)
+    path = "/api/control/customers" + suffix
+    params = {"username": "threshold", "attention": "low_balance"}
+    borrow = Mock(wraps=db_pg.get_pg_pool)
+    monkeypatch.setattr(db_pg, "get_pg_pool", borrow)
+    explicit = client.get(path, params={**params, "low_balance_threshold": 0}, headers=headers)
+    calls = borrow.call_count
+    borrow.reset_mock()
+    default = client.get(path, params=params, headers=headers)
+    assert explicit.status_code == default.status_code == 200
+    if suffix:
+        assert "threshold" not in explicit.text and "threshold" in default.text
+    else:
+        assert explicit.json()["low_balance_threshold"] == 0 and explicit.json()["items"] == []
+        assert default.json()["low_balance_threshold"] == 73
+        assert [item["username"] for item in default.json()["items"]] == ["threshold"]
+    assert borrow.call_count == calls > 0
+
+
+def test_tied_customer_pages_keep_global_counts_and_task_corrections(client: TestClient) -> None:
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,created_at)
+            SELECT 'tie-'||n,'tie-'||n,'公司','customer','activation_code',now()-interval '40 days'
+            FROM generate_series(1,3) n;
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('tp','tie-2','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('tb','tp','tie-2','tb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,archive_status,
+                quality_status,created_at)
+            SELECT 'tt-'||n,'tb','demo','demo','SUCCEEDED','DIRECT','AUDIO_QUALITY_FAILED',now()
+            FROM generate_series(1,2) n
+        """)
+    headers = _admin_session(client, actor="auditor_u")
+
+    def page(**params):
+        response = client.get(
+            "/api/control/customers",
+            headers=headers,
+            params={"username": "tie-", "limit": 1, **params},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = page(direction="asc")
+    assert first["items"][0]["user_id"] == "tie-1"
+    assert page()["items"][0]["user_id"] == "tie-3"
+    counts = first["attention_counts"]
+    assert counts["recent_failure"] == 1
+    filtered = page(attention="recent_failure")
+    assert filtered["total"] == 1
+    assert filtered["items"] == page(offset=1)["items"]
+    assert filtered["items"][0]["generation_succeeded_30d"] == 2
+    assert filtered["items"][0]["generation_failed_7d"] == 2
+    assert page(attention="recent_failure", offset=1)["attention_counts"] == counts
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute(
+            "UPDATE generation_tasks SET created_at=now()-interval '31 days' WHERE batch_id='tb'"
+        )
+    assert page()["attention_counts"]["recent_failure"] == 0
+    assert page(offset=1)["items"][0]["generation_succeeded_30d"] == 0
+
+
+def test_batch_settlement_uses_complete_owner_prefix(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role) VALUES ('主:01','u001','账户','user');
+            INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('主:01',10,0);
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'prefix-'||n,'customer_u',service,'viral',src,'{}','call',1,'SUCCEEDED',now()
+            FROM (VALUES
+                (1,'viral_detail','viral-detail:主:01:douyin:01:片段'),
+                (2,'viral_copy','viral-copy:主:01:wechat_channels:02'),
+                (3,'viral_copy','viral-detail:主:01:douyin:mismatch'),
+                (4,'viral_detail','viral-detail:主:010:douyin:wrong'),
+                (5,'viral_copy','viral-copy:主:01:missing_separator')
+            ) AS sample(n,service,src);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source)
+            SELECT 'prefix-'||n,'主:01','SETTLE',0,-3,'prefix-'||n,1,'prefix-'||n,'internal'
+            FROM generate_series(1,5) n
+        """)
+        assert conn.execute("""
+            SELECT operation_id,wallet_owner_id,actor_user_id,platform,video_id
+            FROM admin_video_authorizations WHERE operation_id LIKE 'prefix-%' ORDER BY 1
+        """).fetchall() == [
+            ("prefix-1", "主:01", "customer_u", "douyin", "01:片段"),
+            ("prefix-2", "主:01", "customer_u", "wechat_channels", "02"),
+        ]
+        assert (
+            conn.execute("""
+            (SELECT * FROM admin_video_keys WHERE settlement_id IS NOT NULL
+             EXCEPT ALL SELECT * FROM admin_video_settlements)
+            UNION ALL
+            (SELECT * FROM admin_video_settlements EXCEPT ALL
+             SELECT * FROM admin_video_keys WHERE settlement_id IS NOT NULL)
+        """).fetchall()
+            == []
+        )
+        conn.rollback()
+
+
+def test_batch_same_wallet_orders_grants_and_retries_after_rollback(route_state: str):
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'op-'||n,'customer_u','viral_detail','viral',
+                'viral-detail:customer_u:douyin:key:'||n,'{}','call',1,'SUCCEEDED',now()
+            FROM generate_series(1,3) n
+        """)
+        conn.commit()
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            SELECT 'tx-'||n,'customer_u','SETTLE',0,-3,'op-'||n,1,'tx-'||n,'internal',
+                '2025-01-23T01:02:03Z' FROM generate_series(3,1,-1) n ORDER BY n DESC
+            ON CONFLICT DO NOTHING
+        """
+        grants = """
+            SELECT w.id,a.video_id FROM wallet_transactions w JOIN admin_video_authorizations a
+              ON a.operation_id=w.billing_operation_id
+            WHERE w.user_id='customer_u' ORDER BY w.ledger_sequence
+        """
+        assert conn.execute(insert).rowcount == 3
+        conn.rollback()
+        assert conn.execute(grants).fetchall() == []
+        assert conn.execute(insert).rowcount == 3
+        assert conn.execute(insert).rowcount == 0
+        conn.commit()
+        assert conn.execute(grants).fetchall() == [
+            ("tx-3", "key:3"),
+            ("tx-2", "key:2"),
+            ("tx-1", "key:1"),
+        ]
+
+
+def test_batch_settlement_filters_mixed_keys_and_rolls_back(route_state: str) -> None:
+    """一个语句内混合代扣、非视频、前缀不匹配、未终态和重复结算。"""
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,state,completed_at)
+            SELECT 'batch-'||n,'customer_u',service,'viral',source_id,'{}','call',1,
+                CASE WHEN n=5 THEN 'PENDING' ELSE 'SUCCEEDED' END,
+                CASE WHEN n<>5 THEN now() END
+            FROM (VALUES
+                (1,'viral_detail','viral-detail:internal_u:douyin:x:y'),
+                (2,'viral_copy','viral-copy:customer_u:wechat_channels:v2'),
+                (3,'viral_detail','viral-detail:customer_u:douyin:other'),
+                (4,'other','unrelated'),
+                (5,'viral_copy','viral-copy:customer_u:douyin:late')
+            ) AS sample(n,service,source_id)
+        """)
+        insert = """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_operation_id,billing_round,idempotency_key,auth_source,created_at)
+            SELECT 'tx-'||n,CASE WHEN n IN (1,3) THEN 'internal_u' ELSE 'customer_u' END,
+                'SETTLE',0,-3,'batch-'||n,1,'tx-'||n,'internal',
+                CASE n WHEN 3 THEN '2025-01-02T08:00:00+08'
+                       WHEN 4 THEN '2025-01-01 00:00:00' ELSE '2025-01-01T12:00:00Z' END
+            FROM generate_series(1,5) n
+            ON CONFLICT DO NOTHING
+        """
+        grants = """
+            SELECT operation_id,wallet_owner_id,actor_user_id,platform,video_id
+            FROM admin_video_authorizations WHERE operation_id LIKE 'batch-%' ORDER BY 1
+        """
+        assert conn.execute(insert).rowcount == 5
+        assert conn.execute(insert).rowcount == 0
+        assert conn.execute("""
+            SELECT subject_id,first_at AT TIME ZONE 'UTC',last_at AT TIME ZONE 'UTC'
+            FROM admin_activity_windows WHERE source='wallet_transactions'
+              AND first_at >= '2025-01-01T00:00:00Z' AND last_at < '2025-01-03T00:00:00Z'
+            ORDER BY 1
+        """).fetchall() == [
+            ("customer_u", datetime(2025, 1, 1), datetime(2025, 1, 1, 12)),
+            ("internal_u", datetime(2025, 1, 1, 12), datetime(2025, 1, 2)),
+        ]
+        assert conn.execute(grants).fetchall() == [
+            ("batch-1", "internal_u", "customer_u", "douyin", "x:y"),
+            ("batch-2", "customer_u", "customer_u", "wechat_channels", "v2"),
+        ]
+        conn.execute(
+            "UPDATE billing_operations SET state='SUCCEEDED',completed_at=now() WHERE id='batch-5'"
+        )
+        assert conn.execute(grants).fetchall()[-1][-1] == "late"
+        conn.execute(
+            "UPDATE wallet_transactions SET user_id='internal_u' WHERE id IN ('tx-2','tx-5')"
+        )
+        assert [row[0] for row in conn.execute(grants)] == ["batch-1"]
+        conn.rollback()
+        assert conn.execute(grants).fetchall() == []
+        assert conn.execute("SELECT count(*) FROM admin_video_settlements").fetchone() == (0,)
+
+
+def test_activity_tracks_task_and_wallet_corrections(route_state: str) -> None:
+    """跨月、未来、时区、归属移动、删除、回滚后，首末活动和留存仍取原事件。"""
+    from app.admin_customer_metrics import CUSTOMER_FACTS_CTE, LAST_ACTIVITY_CTE, utc_text_timestamp
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pr','customer_u','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json)
+            VALUES ('b1','pr','customer_u','b1','x','{}'),('b2','pr','internal_u','b2','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at) VALUES
+                ('t1','b1','demo','demo','FAILED','2025-01-31T15:00:00Z'),
+                ('t2','b1','demo','demo','FAILED','2025-01-31T23:59:00+05:00'),
+                ('t3','b1','demo','demo','RUNNING','2025-02-28 17:00:00'),
+                ('t4','b1','demo','demo','RUNNING',(now()+interval '1 hour')::text),
+                ('date-only','b2','demo','demo','RUNNING','2025-03-01');
+            UPDATE wallet_transactions SET created_at='2024-01-01 00:00:00';
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                task_id,billing_round,idempotency_key,created_at)
+            VALUES ('move','customer_u','SETTLE',0,-3,'t1',1,'move','2025-03-01T01:00:00+08')
+        """)
+
+        def compare() -> None:
+            stats = """
+                SELECT user_id,max(created_at) FILTER (WHERE created_at<=now()),
+                    array_agg(DISTINCT date_trunc('month',created_at)
+                              ORDER BY date_trunc('month',created_at))
+                FROM {} GROUP BY user_id ORDER BY 1
+            """
+            raw = f"""(
+                SELECT b.created_by_user_id user_id,{utc_text_timestamp("t.created_at")} created_at
+                FROM generation_tasks t JOIN generation_batches b ON b.id=t.batch_id
+                UNION ALL SELECT user_id,{utc_text_timestamp("created_at")} FROM wallet_transactions
+            ) events"""
+            for zone in ("UTC", "Asia/Shanghai"):
+                conn.execute("SELECT set_config('TimeZone',%s,true)", (zone,))
+                expected = conn.execute(stats.format(raw)).fetchall()
+                assert (
+                    conn.execute(
+                        CUSTOMER_FACTS_CTE + stats.format("customer_activity_facts")
+                    ).fetchall()
+                    == expected
+                )
+                latest = conn.execute(
+                    LAST_ACTIVITY_CTE
+                    + """
+                    SELECT user_id,max(created_at) FROM customer_activity_facts
+                    WHERE created_at<=now() GROUP BY 1 ORDER BY 1
+                    """
+                ).fetchall()
+                assert latest == [(user, at) for user, at, _ in expected if at is not None]
+
+        compare()
+        conn.execute("SET LOCAL TIME ZONE 'UTC'")
+        conn.execute("DELETE FROM generation_tasks WHERE id='date-only'")
+        compare()
+        # 同一窗口里未来事件不能遮蔽最后一笔已经发生的活动。
+        conn.execute("""
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+            SELECT 'future-'||n,'b1','demo','demo','RUNNING',
+                   now()+n*interval '1 second' FROM generate_series(-2,1) n;
+        """)
+        compare()
+        conn.execute("DELETE FROM generation_tasks WHERE id LIKE 'future-%'")
+        compare()
+        conn.execute("UPDATE generation_tasks SET batch_id='b2' WHERE id IN ('t2','t3')")
+        conn.execute(
+            "UPDATE generation_batches SET created_by_user_id='walletless_u' WHERE id='b1'"
+        )
+        conn.execute("""
+            UPDATE wallet_transactions SET user_id='walletless_u',created_at='2025-12-31T18:00:00Z'
+            WHERE id='move'
+        """)
+        compare()
+        with conn.transaction(force_rollback=True):
+            conn.execute("DELETE FROM generation_tasks WHERE id='t2'")
+            conn.execute(
+                "UPDATE generation_tasks SET created_at='2025-04-01 00:01:00' WHERE id='t1'"
+            )
+            conn.execute("DELETE FROM wallet_transactions WHERE id='move'")
+            compare()
+        compare()
+
+
+def test_activity_correction_cannot_hide_concurrent_insert(route_state: str) -> None:
+    """固定快照后另一事务补入中间值，旧快照不能用旧边界覆盖它。"""
+    insert = """
+        INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+        SELECT 'rr-'||n,'rr','demo','demo','FAILED',
+            timestamptz '2025-03-02 00:00+00'+n*interval '1 second' FROM unnest(%s::int[]) n
+    """
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('rr','customer_u','并发');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('rr','rr','customer_u','rr','x','{}')
+        """)
+        conn.execute(insert, ([1, 3],))
+        conn.commit()
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        conn.execute("SELECT count(*) FROM generation_tasks").fetchone()
+        with psycopg.connect(route_state) as other:
+            other.execute(insert, ([2],))
+        try:
+            conn.execute("DELETE FROM generation_tasks WHERE id='rr-3'")
+            conn.commit()
+        except psycopg.errors.SerializationFailure:
+            conn.rollback()
+            conn.execute("DELETE FROM generation_tasks WHERE id='rr-3'")
+        assert conn.execute("""
+            SELECT extract(second FROM last_at) FROM admin_activity_windows
+            WHERE source='generation_tasks' AND subject_id='rr'
+        """).fetchall() == [(2,)]
+
+
+def test_last_activity_ignores_future_wallet_entry_in_same_window(route_state: str) -> None:
+    from app.admin_customer_metrics import CUSTOMER_LIST_FACTS_CTE
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role)
+            VALUES ('last','last','时间','customer');
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                idempotency_key,auth_source,created_at)
+            SELECT 'time-'||n,'last','CONVERSION',1,0,'time-'||n,'internal',
+                   now()+n*interval '1 minute' FROM unnest(ARRAY[-3,-1,1]) n
+        """)
+        assert conn.execute(
+            CUSTOMER_LIST_FACTS_CTE
+            + """
+            SELECT max(created_at) = now()-interval '1 minute' FROM customer_activity_facts
+            WHERE user_id='last' AND created_at <= now()
+            """
+        ).fetchone() == (True,)
+
+
+def test_activity_preserves_month_boundaries_and_last_nonfuture_event(route_state: str) -> None:
+    from app.admin_customer_metrics import CUSTOMER_FACTS_CTE
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role) VALUES ('tz','tz','月末','customer');
+            INSERT INTO customer_devices(id,user_id,slot_no,display_name,platform,
+                fingerprint_hmac,fingerprint_key_version,token_digest,token_key_version,status)
+            VALUES ('tz','tz',1,'d','windows','d',1,'tz',1,'BOUND');
+            INSERT INTO customer_session_events(id,event,user_id,device_id,session_id,
+                session_epoch,created_at)
+            SELECT id,event,'tz','tz','s',1,ts FROM (VALUES
+                ('a','LOGIN','2024-01-31T15:00:00Z'),
+                ('b','HEARTBEAT','2024-01-31T19:00:00Z'),
+                ('c','LOGIN','2024-03-31 19:00:00'),
+                ('d','HEARTBEAT',(now()-interval '2 minutes')::text),
+                ('e','HEARTBEAT',(now()-interval '1 minute')::text),
+                ('f','LOGIN',(now()+interval '1 minute')::text),
+                ('g','LOGOUT',now()::text)) events(id,event,ts)
+        """)
+        metrics = """
+            SELECT max(ts) FILTER (WHERE ts <= now()),
+                   array_agg(DISTINCT date_trunc('month',ts) ORDER BY date_trunc('month',ts))
+            FROM ({}) activity
+        """
+        for zone in ("UTC", "Asia/Shanghai"):
+            conn.execute("SELECT set_config('TimeZone',%s,true)", (zone,))
+            expected = conn.execute(
+                metrics.format(
+                    "SELECT created_at::timestamptz ts FROM customer_session_events "
+                    "WHERE user_id='tz' AND event IN ('LOGIN','HEARTBEAT')"
+                )
+            ).fetchone()
+            assert (
+                conn.execute(
+                    CUSTOMER_FACTS_CTE
+                    + metrics.format(
+                        "SELECT created_at ts FROM customer_activity_facts WHERE user_id='tz'"
+                    )
+                ).fetchone()
+                == expected
+            )
+
+
+def test_recent_failures_match_exact_customer_and_filtered_empty_page(client: TestClient) -> None:
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('fp','customer_u','统计');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json)
+            VALUES ('fb','fp','customer_u','fb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,archive_status,
+                quality_status,created_at)
+            SELECT id,'fb','demo','demo',state,archive,quality,
+                   to_char((now()-age) AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD HH24:MI:SS')||'+08'
+            FROM (VALUES
+                ('old','FAILED','PENDING','PENDING',interval '7 days 1 hour'),
+                ('future','FAILED','PENDING','PENDING',interval '-1 day'),
+                ('both','CANCELLED','ARCHIVE_FAILED','PENDING',interval '6 days 23 hours'),
+                ('unknown','SUBMISSION_UNCERTAIN','PENDING','PENDING',interval '1 day'),
+                ('archive','SUCCEEDED','ARCHIVE_FAILED','PENDING',interval '2 days'),
+                ('audio','SUCCEEDED','DIRECT','AUDIO_QUALITY_FAILED',interval '3 days'),
+                ('visual','SUCCEEDED','DIRECT','VISUAL_QUALITY_FAILED',interval '4 days')
+            ) AS sample(id,state,archive,quality,age)
+        """)
+    headers = _admin_session(client, actor="auditor_u")
+
+    def listing(**params):
+        response = client.get("/api/control/customers", params=params, headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    exact = {"user_id": " customer_u ", "attention": "recent_failure", "sort": "month_consumed"}
+    page = listing(attention="recent_failure")
+    assert listing(**exact) == page
+    assert page["total"] == page["attention_counts"]["recent_failure"] == 1
+    assert page["items"][0]["generation_failed_7d"] == 5
+    assert page["items"][0]["generation_failed_30d"] == 6
+    assert listing(**exact, offset=1) == {**page, "items": [], "offset": 1}
+    assert listing(**exact, balance_min=51)["attention_counts"]["recent_failure"] == 0
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute(
+            "DELETE FROM generation_tasks WHERE batch_id='fb' AND id NOT IN ('old','future')"
+        )
+    assert listing(**exact) == listing(attention="recent_failure")
+    assert listing()["attention_counts"]["recent_failure"] == 0
+
+
+def test_normalized_task_time_preserves_offsets_and_legacy_fallback(route_state: str) -> None:
+    with psycopg.connect(route_state) as conn:
+        for zone in ("UTC", "Asia/Shanghai", "America/New_York"):
+            conn.execute("SELECT set_config('TimeZone', %s, true)", (zone,))
+            assert conn.execute("""
+                SELECT bool_and(admin_failure_instant(t) IS NOT DISTINCT FROM
+                                '2026-01-01 00:00:00.123456+00'::timestamptz)
+                FROM unnest(ARRAY['2026-01-01T00:00:00.123456Z','2026-01-01 00:00:00.123456',
+                       '2026-01-01 08:00:00.123456+08','2026-01-01 08:00:00.123456+08:00',
+                       '2025-12-31 18:30:00.123456-0530']) AS v(t)
+            """).fetchone() == (True,)
+            assert conn.execute("""
+                SELECT count(admin_failure_instant(t))
+                FROM unnest(ARRAY['2026-01-01','2026-01-01 00:00','2026-02-29T00:00:00Z',
+                                  'bad','2026-01-01T00:00:00+29:00',NULL]) AS v(t)
+            """).fetchone() == (0,)
+
+
+def test_video_charge_rollback_release_and_retry(route_state: str) -> None:
+    from app.admin_viral_metrics import video_business_metrics
+    from app.db_portable import BusinessConnection
+    from app.usage_billing import accept_operation, finish_operation
+
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        pricing = dict(
+            service="viral_detail",
+            unit="call",
+            unit_credits="3",
+            enabled=True,
+            unit_rounding="exact",
+            discount_basis_points=10000,
+            consumption_rounding="ceil",
+            points_per_yuan=100,
+        )
+
+        def accept(key: str) -> str:
+            return accept_operation(
+                conn,
+                user_id=CUSTOMER_USER_ID,
+                service="viral_detail",
+                source_id=f"viral-detail:{CUSTOMER_USER_ID}:douyin:{key}:尾",
+                units=1,
+                pricing_snapshot=pricing,
+            )
+
+        def accounts() -> object:
+            return video_business_metrics(conn, platform="douyin", video_id="ok:尾")[
+                "detailAccounts"
+            ]
+
+        operation = accept("ok")
+        failed = accept("failed")
+        raw.commit()
+        assert _wallet_balance(CUSTOMER_USER_ID) == (44, 6)
+        assert accounts() == 0
+        with raw.transaction(force_rollback=True):
+            assert finish_operation(conn, operation_id=operation, units=1, succeeded=True) == 3
+            assert accounts() == 1
+        assert accounts() == 0
+        assert finish_operation(conn, operation_id=failed, units=1, succeeded=False) == 0
+        assert (
+            video_business_metrics(conn, platform="douyin", video_id="failed:尾")["detailAccounts"]
+            == 0
+        )
+        assert accept("ok") == operation
+        for _ in range(2):
+            assert finish_operation(conn, operation_id=operation, units=1, succeeded=True) == 3
+            raw.commit()
+        assert _wallet_balance(CUSTOMER_USER_ID) == (47, 0)
+        assert accounts() == 1
+        entries = raw.execute(
+            "SELECT type,count(*) FROM wallet_transactions WHERE billing_operation_id IN (%s,%s) "
+            "GROUP BY type",
+            (operation, failed),
+        ).fetchall()
+        assert dict(entries) == {"RELEASE": 1, "RESERVE": 2, "SETTLE": 1}
+
+
+def test_lifecycle_daily_repeats_and_empty_page_keep_all_stages(admin_app: FastAPI) -> None:
+    from app.admin_customer_lifecycle_routes import router
+
+    admin_app.include_router(router)
+    path = "/api/control/customers/lifecycle"
+    with psycopg.connect(_t23_dsn()) as raw:
+        raw.execute("""
+            INSERT INTO users(id,username,display_name,role,created_at,is_active)
+            SELECT id,id,id,'customer',now()-interval '45 days',active FROM
+              (VALUES ('busy',1),('quiet',1),('disabled',0)) u(id,active);
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pg','busy','活动');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('bg','pg','busy','bg','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,archive_status,
+                created_at)
+            SELECT 'day-'||i,'bg','demo','demo','SUCCEEDED','ARCHIVED',now()-interval '2 days'
+            FROM generate_series(1,100) i;
+            UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED' WHERE id='day-1'
+        """)
+    with TestClient(admin_app) as client:
+        assert client.get(path).status_code == 401
+        headers = _admin_session(client, actor="auditor_u")
+        page = (
+            client.get(path, params={"stage": "active"}, headers=headers).raise_for_status().json()
+        )
+        assert page["total"] == 1
+        (item,) = page["items"]
+        assert (item["user_id"], item["succeeded_30d"], item["failed_30d"]) == ("busy", 100, 1)
+        assert page["distribution"] == [
+            {"stage": "active", "count": 1, "min_score": 40, "max_score": 40},
+            {"stage": "dormant", "count": 1, "min_score": 20, "max_score": 20},
+        ]
+        empty = (
+            client.get(path, params={"stage": "dormant", "offset": 1}, headers=headers)
+            .raise_for_status()
+            .json()
+        )
+        assert empty["total"] == 1 and empty["items"] == []
+        assert empty["distribution"] == page["distribution"]
+
+
+def test_lifecycle_counts_follow_batch_owner_and_rolling_window(route_state: str) -> None:
+    from app.admin_customer_metrics import CUSTOMER_FACTS_CTE, CUSTOMER_METRICS_JOINS
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            SET LOCAL TIME ZONE 'Asia/Shanghai';
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('lp','customer_u','活动');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('lb','lp','customer_u','lb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,
+                                         archive_status,created_at)
+            SELECT id,'lb','demo','demo','SUCCEEDED','ARCHIVED',at FROM (VALUES
+              ('first',(now()-interval '30 days')::text),
+              ('old',(now()-interval '30 days 1 microsecond')::text),
+              ('both',(now()-interval '7 days')::text),
+              ('last',(now() AT TIME ZONE 'UTC')::text),
+              ('future',(now()+interval '1 microsecond')::text),
+              ('legacy',to_char(now()-interval '8 days','YYYY-MM-DD HH24:MI')||'+08')
+            ) AS events(id,at);
+            UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED'
+              WHERE id IN ('both','old','future','legacy')
+        """)
+
+        def counts() -> list[tuple[object, ...]]:
+            return conn.execute(
+                CUSTOMER_FACTS_CTE
+                + "SELECT u.id,recent.succeeded_30d,recent.failed_30d,recent.failed_7d "
+                "FROM users u "
+                + CUSTOMER_METRICS_JOINS
+                + " WHERE recent.succeeded_30d > 0 OR recent.failed_30d > 0"
+            ).fetchall()
+
+        # 音频质检失败的已归档视频同时贡献一次成功和一次失败。
+        assert counts() == [(CUSTOMER_USER_ID, 4, 2, 1)]
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE generation_batches SET created_by_user_id='internal_u'")
+            conn.execute("DELETE FROM generation_tasks WHERE id='both'")
+            assert counts() == [(INTERNAL_USER_ID, 3, 1, 0)]
+        assert counts() == [(CUSTOMER_USER_ID, 4, 2, 1)]
+        conn.execute("UPDATE generation_tasks SET created_at=now() WHERE id='old'")
+        assert counts() == [(CUSTOMER_USER_ID, 5, 3, 2)]
+        with conn.transaction(force_rollback=True):
+            conn.execute("DELETE FROM generation_tasks WHERE id NOT IN ('both','legacy')")
+            conn.execute("UPDATE generation_tasks SET status='FAILED'")
+            assert counts() == [(CUSTOMER_USER_ID, 0, 2, 1)]
+            conn.execute("DELETE FROM generation_tasks")
+            assert counts() == []
+        assert counts() == [(CUSTOMER_USER_ID, 5, 3, 2)]
+
+
+def test_recent_failure_window_tracks_boundaries_and_corrections(route_state: str) -> None:
+    from app.admin_customer_metrics import ATTENTION_SQL, CUSTOMER_LIST_FACTS_CTE
+
+    with psycopg.connect(route_state) as conn:
+        conn.execute("""
+            SET LOCAL TIME ZONE 'Asia/Shanghai';
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('fp','customer_u','统计');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json) VALUES ('fb','fp','customer_u','fb','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at)
+            SELECT id,'fb','demo','demo','FAILED',at FROM (VALUES
+                ('edge', (now()-interval '7 days')::text),
+                ('before', (now()-interval '7 days 1 microsecond')::text),
+                ('after', (now()+interval '1 microsecond')::text)
+            ) AS events(id,at)
+        """)
+        query = (
+            CUSTOMER_LIST_FACTS_CTE
+            + "SELECT u.id FROM users u WHERE "
+            + ATTENTION_SQL["recent_failure"]
+        )
+
+        def owners():
+            return conn.execute(query).fetchall()
+
+        assert owners() == [(CUSTOMER_USER_ID,)]
+        conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id='edge'")
+        assert owners() == []
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE generation_tasks SET created_at=now() AT TIME ZONE 'UTC'")
+            conn.execute("UPDATE generation_batches SET created_by_user_id='internal_u'")
+            assert owners() == [(INTERNAL_USER_ID,)]
+        assert owners() == []
+        conn.execute(
+            "UPDATE generation_tasks SET quality_status='AUDIO_QUALITY_FAILED' WHERE id='edge'"
+        )
+        assert owners() == [(CUSTOMER_USER_ID,)]
+        conn.execute("DELETE FROM generation_tasks WHERE id='edge'")
+        assert owners() == []
+        conn.execute("""
+            UPDATE generation_tasks SET created_at=
+                to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI')||'+00' WHERE id='after'
+        """)
+        assert owners() == [(CUSTOMER_USER_ID,)]
+        conn.execute("UPDATE generation_tasks SET created_at='2024-03-01' WHERE id='after'")
+        assert owners() == []
+
+
+def test_activity_tracks_committed_failures_reassignment_and_removal(client: TestClient) -> None:
+    headers = _admin_session(client)
+
+    def failures() -> int:
+        response = client.get(
+            "/api/control/customers", headers=headers, params={"user_id": CUSTOMER_USER_ID}
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (
+            body["attention_counts"]["recent_failure"] == body["items"][0]["generation_failed_30d"]
+        )
+        return body["attention_counts"]["recent_failure"]
+
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute(
+            "INSERT INTO projects(id,owner_user_id,name) VALUES ('act-p',%s,'活动')",
+            (CUSTOMER_USER_ID,),
+        )
+        conn.execute(
+            "INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,"
+            "request_hash,request_snapshot_json) VALUES ('act-b','act-p',%s,'act','act','{}')",
+            (CUSTOMER_USER_ID,),
+        )
+        conn.execute(
+            "INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at) "
+            "VALUES ('act-t','act-b','demo','demo','FAILED',now()-interval '1 day')"
+        )
+        assert failures() == 0
+        conn.commit()
+        assert failures() == 1
+        conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id='act-t'")
+        conn.rollback()
+        assert failures() == 1
+        conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id='act-t'")
+        conn.commit()
+        assert failures() == 0
+        conn.execute("UPDATE generation_tasks SET status='FAILED' WHERE id='act-t'")
+        conn.execute(
+            "UPDATE generation_batches SET created_by_user_id=%s WHERE id='act-b'",
+            (INTERNAL_USER_ID,),
+        )
+        conn.commit()
+        assert failures() == 0
+        conn.execute(
+            "UPDATE generation_batches SET created_by_user_id=%s WHERE id='act-b'",
+            (CUSTOMER_USER_ID,),
+        )
+        conn.commit()
+        assert failures() == 1
+        conn.execute("DELETE FROM generation_tasks WHERE id='act-t'")
+        conn.commit()
+        assert failures() == 0
 
 
 def test_list_customers_aggregates_generation_usage_and_settled_credits(
@@ -1835,7 +2854,30 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
     assert customer["generation_failed"] == 2
     assert customer["generation_in_progress"] == 2
     assert customer["generation_attention"] == 3
+    # 分身也计入近期任务，待处理同时算近期失败，不计入累计失败。
+    assert customer["generation_total_30d"] == 10
+    assert customer["generation_succeeded_30d"] == 3
+    assert customer["generation_failed_30d"] == customer["generation_failed_7d"] == 5
     assert customer["credits_spent"] == 1
+
+    def recent() -> int:
+        page = client.get(
+            "/api/control/customers", headers=admin, params={"attention": "recent_failure"}
+        )
+        assert page.status_code == 200, page.text
+        return page.json()["total"]
+
+    with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
+        conn.execute("""
+            UPDATE generation_tasks SET status='RUNNING';
+            UPDATE oral_tasks SET status='RUNNING';
+            UPDATE oral_avatars SET submission_state='SUBMISSION_UNKNOWN' WHERE id='usage-avatar'
+        """)
+        assert recent() == 1
+        conn.execute("UPDATE oral_avatars SET submission_state='SUBMITTED' WHERE id='usage-avatar'")
+        assert recent() == 0
+        conn.execute("UPDATE oral_tasks SET status='ARCHIVE_FAILED' WHERE id='usage-oral-FAILED'")
+        assert recent() == 1
 
 
 def test_list_customers_supports_pagination_and_username_filter(
@@ -2067,6 +3109,34 @@ def test_customer_unit_price_requires_an_activated_customer(client: TestClient) 
     )
     assert response.status_code == 404
     assert response.json()["detail"]["code"] == "CUSTOMER_NOT_FOUND"
+
+
+def test_ledger_exports_share_quota_and_rollback_on_audit_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import admin_customer_routes
+
+    headers = _admin_session(client)
+    monkeypatch.setattr(admin_customer_routes, "control_export_account_limit", lambda: 1)
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("audit unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(admin_customer_routes, "write_audit", unavailable)
+        assert client.get("/api/control/adjustments.csv", headers=headers).status_code == 503
+
+    # 失败的导出不能扣额度，成功后另一张报表不能绕过同一账号的限流。
+    response = client.get("/api/control/customers.csv?limit=12", headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-disposition"] == 'attachment; filename="customers.csv"'
+    denied = client.get("/api/control/adjustments.csv", headers=headers)
+    assert denied.status_code == 429
+    assert denied.json()["detail"]["code"] == "CONTROL_EXPORT_RATE_LIMITED"
+    assert _fetch_all(
+        "SELECT entity_type, entity_id, metadata_json::jsonb->>'limit' FROM audit_logs "
+        "WHERE action='control.export' AND actor_user_id='admin_u'"
+    ) == [("control_ledger", "customers", "12")]
 
 
 def test_customers_csv_export_is_audited_and_filtered(client: TestClient) -> None:
@@ -2541,6 +3611,10 @@ def test_reversal_is_visible_in_the_audit_listings(client: TestClient) -> None:
 
     global_list = client.get("/api/control/adjustments", headers=admin)
     assert global_list.status_code == 200, global_list.text
+    assert [item["adjustment_id"] for item in global_list.json()["items"]] == [
+        forward.json()["adjustment_id"],
+        created.json()["adjustment_id"],
+    ]
     global_items = {item["adjustment_id"]: item for item in global_list.json()["items"]}
     assert global_list.json()["total"] == 2
     global_reversal = global_items[created.json()["adjustment_id"]]
@@ -2558,6 +3632,12 @@ def test_reversal_is_visible_in_the_audit_listings(client: TestClient) -> None:
     )
     assert filtered.status_code == 200, filtered.text
     assert filtered.json()["total"] == 1
+    exported = client.get(
+        "/api/control/adjustments.csv?source_document_type=REFUND_APPROVAL", headers=admin
+    )
+    assert exported.status_code == 200
+    # 负数仍须按导出防公式注入规则转义。
+    assert exported.text.splitlines()[1].endswith(",0,'-6")
 
 
 def test_reversal_beyond_available_balance_is_rejected_with_a_business_code(
@@ -2843,8 +3923,13 @@ def test_reconcile_invariants_stay_green_after_a_refund(client: TestClient) -> N
     assert wallet_total == ledger_total
 
 
-def test_adjustments_csv_exports_rows_with_same_filters(client: TestClient) -> None:
+def test_adjustments_csv_exports_rows_with_same_filters(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """资金中心·人工调整导出：与 /adjustments 同筛选口径，走 control.export 审计。"""
+    from app import admin_customer_routes
+
+    monkeypatch.setattr(admin_customer_routes, "control_export_account_limit", lambda: 2)
     headers = _admin_session(client)
     created = _create_adjustment(
         client,
@@ -2862,12 +3947,50 @@ def test_adjustments_csv_exports_rows_with_same_filters(client: TestClient) -> N
     assert "customer_u" in exported.text
     assert "资金中心导出：月度对账用" in exported.text
     # 表头与列表字段同口径。
-    assert exported.text.splitlines()[0].startswith("created_at,")
+    assert exported.text.splitlines()[0] == (
+        "created_at,actor_username,target_username,source_document_type,"
+        "source_document_ref,reason,amount_fen,credits"
+    )
 
     # 筛选不匹配时只有表头，不泄漏其他客户行。
     empty = client.get("/api/control/adjustments.csv?target_username=nobody", headers=headers)
     assert empty.status_code == 200
     assert len(empty.text.splitlines()) == 1
+    denied = client.get("/api/control/adjustments.csv", headers=headers)
+    assert denied.status_code == 429
+    assert denied.json()["detail"]["code"] == "CONTROL_EXPORT_RATE_LIMITED"
+    audits = _fetch_all(
+        "SELECT metadata_json FROM audit_logs WHERE action='control.export' "
+        "AND entity_id='admin_adjustments' AND actor_user_id='admin_u'"
+    )
+    assert sorted(json.loads(str(row[0]))["filters"]["target_username"] for row in audits) == [
+        "customer_u",
+        "nobody",
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        _adjustment_path(CUSTOMER_USER_ID),
+        "/api/control/adjustments",
+        "/api/control/adjustments.csv",
+    ],
+)
+def test_adjustment_reads_fail_closed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from app import admin_customer_routes
+
+    headers = _admin_session(client)
+
+    def unavailable():
+        raise RuntimeError("数据库不可用")
+
+    monkeypatch.setattr(admin_customer_routes, "pg_transaction", unavailable)
+    response = client.get(path, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "ADJUSTMENT_SERVICE_UNAVAILABLE"
 
 
 def _suspend_headers(client: TestClient, key: str) -> dict[str, str]:
@@ -3076,6 +4199,9 @@ def test_suspend_rejects_blank_reason_and_missing_user(client: TestClient) -> No
 
 
 def test_customer_attention_is_global_sorted_and_matches_export(client: TestClient) -> None:
+    import csv
+    import io
+
     with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
         for index in range(25):
             conn.execute(
@@ -3119,6 +4245,29 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
         assert filtered.status_code == 200, filtered.text
         assert filtered.json()["total"] == expected
         assert filtered.json()["attention_counts"] == page.json()["attention_counts"]
+        past_end = client.get(
+            "/api/control/customers",
+            params={**params, "attention": attention, "offset": expected},
+            headers=headers,
+        ).json()
+        assert past_end["items"] == [] and past_end["total"] == expected
+        assert past_end["attention_counts"] == page.json()["attention_counts"]
+    empty = client.get(
+        "/api/control/customers", params={**params, "username": "scope-%"}, headers=headers
+    ).json()
+    assert empty["items"] == [] and empty["total"] == 0
+    assert empty["attention_counts"] == {"low_balance": 0, "recent_failure": 0, "inactive": 0}
+    no_failures = client.get(
+        "/api/control/customers",
+        params={**params, "balance_min": 50, "attention": "recent_failure"},
+        headers=headers,
+    ).json()
+    assert no_failures["items"] == [] and no_failures["total"] == 0
+    assert no_failures["attention_counts"] == {
+        "low_balance": 0,
+        "recent_failure": 0,
+        "inactive": 24,
+    }
     target = client.get(
         "/api/control/customers",
         params={"user_id": "scope-24", "low_balance_threshold": 50},
@@ -3147,6 +4296,24 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
     )
     assert exported.status_code == 200, exported.text
     assert "scope-24" in exported.text and "scope-23" not in exported.text
+    filters = {
+        "username": "公司",
+        "status": "active",
+        "attention": "inactive",
+        "balance_min": 50,
+        "owner_user_id": "none",
+        "sort": "last_active",
+        "direction": "asc",
+    }
+    filtered = client.get(
+        "/api/control/customers", params={**filters, "limit": 50}, headers=headers
+    ).json()
+    exported = client.get("/api/control/customers.csv", params=filters, headers=headers)
+    assert exported.status_code == 200, exported.text
+    assert filtered["total"] == 24
+    assert [row["username"] for row in csv.DictReader(io.StringIO(exported.text))] == [
+        row["username"] for row in filtered["items"]
+    ]
     for sort in ["recharge", "month_consumed", "last_active"]:
         for direction in ["asc", "desc"]:
             ids = []
@@ -3166,6 +4333,122 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
             assert len(ids) == len(set(ids)) == 25
             if sort == "last_active":
                 assert ids[0 if direction == "desc" else -1] == "scope-24"
+
+
+def test_customer_page_keeps_filtered_summary_and_row_metrics(client: TestClient) -> None:
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,created_at)
+            SELECT 'page-'||n,'page-'||n,'公司','customer','activation_code',
+                CASE WHEN n=4 THEN '2025-01-01T16:00:00Z' ELSE '2024-12-31T16:00:00Z' END
+            FROM generate_series(1,6) n;
+            INSERT INTO wallets(user_id,available_credits,reserved_credits)
+            SELECT 'page-'||n,10*n,0 FROM generate_series(1,6) n;
+            INSERT INTO customer_annotations(
+                user_id,tags_json,note,owner_user_id,updated_by_user_id)
+            SELECT 'page-'||n,'["跟进"]'::jsonb,'备注'||n,
+                CASE WHEN n=5 THEN NULL ELSE 'admin_u' END,'admin_u'
+            FROM generate_series(1,5) n;
+            INSERT INTO customer_discounts(id,user_id,discount_rate)
+            VALUES ('discount','page-2',0.85);
+            INSERT INTO recharge_orders(id,user_id,merchant_order_no,provider,status,pricing_scope,
+                base_unit_price_fen_snapshot,charged_unit_price_fen_snapshot,
+                min_recharge_fen_snapshot,recharge_step_fen_snapshot,
+                amount_fen,credits,paid_at,payment_method)
+            VALUES ('page-order','page-2','page-order','admin_adjustment','PAID',
+                'CUSTOMER_STANDARD',
+                1000,1000,10000,1000,20000,20,now(),'offline')
+        """)
+    params = {
+        "username": "page-",
+        "created_from": "2025-01-01",
+        "created_to": "2025-01-01",
+        "balance_min": 20,
+        "balance_max": 60,
+        "tag": "跟进",
+        "owner_user_id": "admin_u",
+        "low_balance_threshold": 30,
+        "sort": "recharge",
+        "limit": 1,
+    }
+    headers = _admin_session(client)
+    for direction, expected in [("desc", [2, 3]), ("asc", [3, 2])]:
+        for offset, index in enumerate([*expected, None]):
+            response = client.get(
+                "/api/control/customers",
+                headers=headers,
+                params={**params, "direction": direction, "offset": offset},
+            )
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["total"] == 2
+            assert body["attention_counts"] == {
+                "low_balance": 1,
+                "recent_failure": 0,
+                "inactive": 2,
+            }
+            if index is None:
+                assert body["items"] == []
+                continue
+            (item,) = body["items"]
+            assert item["user_id"] == f"page-{index}"
+            assert item["tags"] == ["跟进"] and item["note"] == f"备注{index}"
+            assert item["owner_username"] == "admin_u"
+            assert item["available_credits"] == 10 * index
+            assert item["low_balance"] is (index == 2)
+            assert item["total_recharge_fen"] == (20000 if index == 2 else 0)
+            assert item["current_benefit"] == ("专项 8.5000 折" if index == 2 else "")
+
+
+@pytest.mark.parametrize(
+    ("sort", "attention"),
+    [
+        ("activated", ""),
+        ("month_consumed", "recent_failure"),
+        ("recharge", "inactive"),
+        ("last_active", "low_balance"),
+    ],
+)
+def test_export_keeps_customer_order_and_attention(
+    client: TestClient, sort: str, attention: str
+) -> None:
+    import csv
+    import io
+
+    with psycopg.connect(_t23_dsn()) as conn:
+        conn.execute("""
+            INSERT INTO users(id,username,display_name,role,registration_source,created_at)
+            SELECT 'export-'||n,'export-'||n,'公司','customer','activation_code',
+                now()-(40+n)*interval '1 day' FROM generate_series(1,4) n;
+            INSERT INTO projects(id,owner_user_id,name) VALUES ('pr','export-1','项目');
+            INSERT INTO generation_batches(id,project_id,created_by_user_id,idempotency_key,
+                request_hash,request_snapshot_json)
+            VALUES ('b1','pr','export-1','b1','x','{}'),('b2','pr','export-2','b2','x','{}');
+            INSERT INTO generation_tasks(id,batch_id,provider,model,status,created_at) VALUES
+                ('t1','b1','demo','demo','FAILED',now()-interval '2 days'),
+                ('t2','b2','demo','demo','FAILED',now()-interval '1 day');
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                task_id,billing_round,idempotency_key)
+            VALUES ('tx','export-2','SETTLE',0,-3,'t2',1,'tx')
+        """)
+    headers = _admin_session(client)
+    params = {"username": "export-", "sort": sort, "attention": attention}
+    listing = client.get("/api/control/customers", params=params, headers=headers)
+    exported = client.get("/api/control/customers.csv", params=params, headers=headers)
+    assert listing.status_code == exported.status_code == 200
+    names = [row["username"] for row in listing.json()["items"]]
+    assert len(names) == (2 if attention in ("inactive", "recent_failure") else 4)
+    assert [row["username"] for row in csv.DictReader(io.StringIO(exported.text))] == names
+    if sort == "month_consumed":
+        assert names == ["export-2", "export-1"]
+    for offset, expected in enumerate(listing.json()["items"]):
+        page = client.get(
+            "/api/control/customers",
+            params={**params, "offset": offset, "limit": 1},
+            headers=headers,
+        ).json()
+        assert page["items"] == [expected]
+        assert page["attention_counts"] == listing.json()["attention_counts"]
 
 
 def test_customer_overview_has_thirty_days_and_five_mixed_events(client: TestClient) -> None:
@@ -3254,9 +4537,11 @@ def test_customer_text_times_preserve_offsets(client: TestClient) -> None:
         conn.execute("SET TIME ZONE 'Asia/Shanghai'")
         rows = conn.execute(
             "SELECT " + utc_text_timestamp("value") + " FROM (VALUES ('2026-10-02T05:00:00'),"
-            "('2026-10-02T13:00:00+08:00'),('2026-10-02T05:00:00Z')) times(value)"
+            "('2026-10-02T13:00:00+08:00'),('2026-10-02T05:00:00Z'),"
+            "('2026-10-02 13:00:00+08'),('2026-10-02 05:00:00+00'),"
+            "('2026-10-02 00:00:00-05:00')) times(value)"
         ).fetchall()
-    assert rows[0][0] == rows[1][0] == rows[2][0]
+    assert len({row[0] for row in rows}) == 1
     assert rows[0][0].timestamp() == 1790917200
 
 

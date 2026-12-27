@@ -66,7 +66,229 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
+HEAD_REVISION = "20261227T1200_admin_read"
+
+
+def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """历史回填、同事务增量、并发乱序、回滚重建都应与原账本相符。"""
+    from alembic import command
+
+    monkeypatch.delenv("VIDEO_REPLICA_DATABASE_URL", raising=False)
+    previous = "20261224T1000_replica_pipeline_diagnostic_refs"
+    dsn = _rehearsal_dsn()
+    _drop_database("t06_migrate_test")
+    with psycopg.connect(_admin_dsn(), autocommit=True) as conn:
+        conn.execute('CREATE DATABASE "t06_migrate_test"')
+    config = _alembic_config(dsn.replace("postgresql://", "postgresql+psycopg://"))
+    event_sql = """
+        INSERT INTO customer_session_events(id,event,user_id,device_id,session_id,
+            session_epoch,created_at) VALUES (%s,%s,'u','d','s',1,%s)
+    """
+    days = "SELECT first_at, last_at FROM admin_session_days WHERE user_id='u' ORDER BY first_at"
+    key_index = """
+        SELECT pg_get_expr(indpred,indrelid) FROM pg_index
+        WHERE indexrelid='ix_wallet_transaction_api_key'::regclass AND indisvalid
+    """
+    failure_index = """
+        SELECT pg_get_expr(indpred,indrelid) FROM pg_index
+        WHERE indexrelid=to_regclass('idx_generation_tasks_failed_batch') AND indisvalid
+    """
+    ledger_index = """
+        SELECT pg_get_expr(indpred,indrelid) FROM pg_index
+        WHERE indexrelid='idx_wallet_transactions_type_created_at'::regclass AND indisvalid
+    """
+    task_links = """
+        SELECT pg_get_indexdef(indexrelid,1,true),pg_get_expr(indpred,indrelid)
+        FROM pg_index WHERE indrelid='generation_tasks'::regclass
+          AND indisvalid AND indnkeyatts=1 AND NOT indisunique
+    """
+    links = {
+        "prompt_version_id",
+        "retry_of_task_id",
+        "superseded_by_task_id",
+        "retry_requested_by_user_id",
+        "billing_confirmed_by_user_id",
+    }
+    grants = """
+        SELECT operation_id, wallet_owner_id, actor_user_id, platform, video_id, service
+        FROM admin_video_authorizations ORDER BY operation_id
+    """
+    try:
+        command.upgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            conn.execute("""
+                INSERT INTO users(id,username,display_name,role) VALUES
+                    ('u','u','客户','customer'), ('a:douyin:b','owner','母账号','customer');
+                INSERT INTO customer_devices(id,user_id,slot_no,display_name,platform,
+                    fingerprint_hmac,fingerprint_key_version,token_digest,token_key_version,status)
+                VALUES ('d','u',1,'d','windows','d',1,'d',1,'BOUND');
+                INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                    pricing_snapshot_json,unit,budget_units,state,completed_at)
+                VALUES ('paid','u','viral_copy','viral',
+                        'viral-copy:a:douyin:b:wechat_channels:c:douyin:d','{}','call',1,
+                        'SUCCEEDED',now()),
+                       ('free','u','viral_detail','viral','viral-detail:u:douyin:x:y',
+                        '{}','call',1,'SUCCEEDED',now()),
+                       ('bad','u','viral_copy','viral','viral-detail:u:douyin:x:y',
+                        '{}','call',1,'SUCCEEDED',now());
+                INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                    billing_operation_id,billing_round,idempotency_key,auth_source)
+                VALUES ('tx','a:douyin:b','SETTLE',0,-3,'paid',1,'tx','internal')
+            """)
+            conn.execute(event_sql, ("first", "LOGIN", "2025-01-31T15:00:00Z"))
+            conn.execute(event_sql, ("skip", "LOGOUT", "2025-02-02T01:00:00Z"))
+        windows = """
+            SELECT source,subject_id,first_at,last_at FROM admin_activity_windows
+            WHERE source='wallet_transactions'
+        """
+        command.upgrade(config, "head")
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("""
+                SELECT pg_get_indexdef(indexrelid,1,true) FROM pg_index
+                WHERE indexrelid='idx_admin_video_settlements_video'::regclass AND indisvalid
+            """).fetchone() == ("hashtext(video_id)",)
+            # 热门视频在升级后第一次读取就需要表达式分布，不能等到自动分析。
+            assert conn.execute("""
+                SELECT attname FROM pg_stats WHERE schemaname='public'
+                  AND tablename='idx_admin_video_settlements_video'
+            """).fetchall() == [("hashtext",)]
+            assert conn.execute("""
+                SELECT indisvalid AND indpred IS NOT NULL FROM pg_index
+                WHERE indexrelid=to_regclass('idx_billing_video_source')
+            """).fetchone() == (True,)
+            assert conn.execute(key_index).fetchone() == ("(api_key_id IS NOT NULL)",)
+            assert dict(conn.execute(task_links)) == {col: f"({col} IS NOT NULL)" for col in links}
+            assert conn.execute(ledger_index).fetchone() == (
+                "((type <> 'SETTLE'::text) OR (billing_operation_id IS NULL))",
+            )
+            assert conn.execute(
+                "SELECT reloptions FROM pg_class WHERE oid='admin_activity_windows'::regclass"
+            ).fetchone() == (["fillfactor=50"],)
+            [(predicate,)] = conn.execute(failure_index).fetchall()
+            # pg_restore 重建表达式索引时清空 search_path，不能依赖调用方可见的函数。
+            conn.execute("SET LOCAL search_path = ''")
+            assert conn.execute("""
+                SELECT public.admin_failure_instant('2026-03-01T04:00:00')
+                    = '2026-03-01T04:00:00Z'::timestamptz
+            """).fetchone() == (True,)
+            conn.execute("RESET search_path")
+            assert conn.execute("""
+                SELECT count(*) FILTER (WHERE indexname LIKE '%_success_time'),
+                       count(*) FILTER (WHERE indexname LIKE '%_failure_time'
+                                         OR indexname='idx_generation_tasks_failed_batch')
+                FROM pg_indexes WHERE schemaname='public'
+                    AND indexdef LIKE '%admin_failure_instant(created_at)%'
+            """).fetchone() == (9, 9)
+            assert conn.execute("""
+                SELECT admin_failure_instant('2026-01-01 08:00:00+08')
+                     = admin_failure_instant('2026-01-01T00:00:00'),
+                       admin_failure_instant('2026-01-01') IS NULL,
+                       admin_failure_instant('2026-02-30T12:00:00Z') IS NULL
+            """).fetchone() == (True, True, True)
+            for state in (
+                "FAILED",
+                "CANCELLED",
+                "SUBMISSION_UNCERTAIN",
+                "ARCHIVE_FAILED",
+                "AUDIO_QUALITY_FAILED",
+                "VISUAL_QUALITY_FAILED",
+            ):
+                assert f"'{state}'" in predicate
+            [(source, owner, start, end)] = conn.execute(windows).fetchall()
+            assert (source, owner, start) == ("wallet_transactions", "a:douyin:b", end)
+            # 千行导入只能触发一次结算投影，避免按每笔流水重新关联账本。
+            assert conn.execute("""
+                SELECT action_orientation FROM information_schema.triggers
+                WHERE event_object_table='wallet_transactions' AND event_manipulation='INSERT'
+                  AND trigger_name='capture_admin_video_settlement'
+            """).fetchall() == [("STATEMENT",)]
+            assert len(conn.execute(days).fetchall()) == 1
+            expected = [
+                ("free", "u", "u", "douyin", "x:y", "viral_detail"),
+                ("paid", "a:douyin:b", "u", "wechat_channels", "c:douyin:d", "viral_copy"),
+            ]
+            assert conn.execute(grants).fetchall() == expected
+            # 历史来源允许长视频键，切换索引后也不能截断或拒绝结算。
+            with conn.transaction(force_rollback=True):
+                video_id = ":".join(map(str, range(450)))
+                conn.execute(
+                    """INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                        pricing_snapshot_json,unit,budget_units)
+                    VALUES ('long','u','viral_copy','viral',%s,'{}','call',1)""",
+                    (f"viral-copy:u:wechat_channels:{video_id}",),
+                )
+                conn.execute("""
+                    INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                        billing_operation_id,billing_round,idempotency_key,auth_source)
+                    VALUES ('long','u','SETTLE',0,-3,'long',1,'long','internal')
+                """)
+                assert conn.execute(
+                    "SELECT video_id FROM admin_video_settlements WHERE settlement_id='long'"
+                ).fetchone() == (video_id,)
+            conn.execute(event_sql, ("abort", "HEARTBEAT", "2025-02-01T00:01:00Z"))
+            assert len(conn.execute(days).fetchall()) == 2
+            conn.rollback()
+            assert len(conn.execute(days).fetchall()) == 1
+            # 结算可以早于终态。结算主体修正、删除与回滚后都以当前账本为准。
+            conn.execute("""
+                INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                    pricing_snapshot_json,unit,budget_units)
+                VALUES ('next','u','viral_detail','viral','viral-detail:u:douyin:id:2',
+                        '{}','call',1);
+                INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                    billing_operation_id,billing_round,idempotency_key,auth_source)
+                VALUES ('tx2','u','SETTLE',0,-3,'next',1,'tx2','internal')
+            """)
+            assert conn.execute(grants).fetchall() == expected
+            conn.execute(
+                "UPDATE billing_operations SET state='SUCCEEDED',completed_at=now() WHERE id='next'"
+            )
+            extra = ("next", "u", "u", "douyin", "id:2", "viral_detail")
+            assert conn.execute(grants).fetchall() == sorted([*expected, extra])
+            conn.execute("UPDATE wallet_transactions SET user_id='a:douyin:b' WHERE id='tx2'")
+            assert conn.execute(grants).fetchall() == expected
+            conn.execute("DELETE FROM wallet_transactions WHERE id='tx2'")
+            assert conn.execute(grants).fetchall() == sorted([*expected, extra])
+            conn.rollback()
+            assert conn.execute(grants).fetchall() == expected
+
+        def beat(hour: int) -> None:
+            with psycopg.connect(dsn, connect_timeout=5) as raw:
+                raw.execute("SET LOCAL lock_timeout='5s'")
+                raw.execute(event_sql, (f"h{hour}", "HEARTBEAT", f"2025-01-31T{hour}:00:00Z"))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(beat, (19, 13, 17, 11)))
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET TIME ZONE 'UTC'")
+            [(first, last)] = conn.execute(days).fetchall()
+            assert (first.hour, last.hour) == (11, 19)
+        command.downgrade(config, previous)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT to_regclass('idx_billing_video_source')").fetchone() == (
+                None,
+            )
+            assert conn.execute(key_index).fetchone() == (None,)
+            assert dict(conn.execute(task_links)) == dict.fromkeys(links)
+            assert conn.execute(ledger_index).fetchone() == (None,)
+            assert conn.execute(failure_index).fetchone() is None
+            assert conn.execute(
+                "SELECT to_regprocedure('admin_failure_instant(text)')"
+            ).fetchone() == (None,)
+            assert conn.execute(
+                "SELECT to_regclass('admin_session_days'), "
+                "to_regclass('admin_video_authorizations'), to_regclass('admin_activity_windows'), "
+                "(SELECT count(*) FROM customer_session_events), "
+                "(SELECT count(*) FROM billing_operations)"
+            ).fetchone() == (None, None, None, 6, 3)
+        command.upgrade(config, "head")
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute(failure_index).fetchone() == (predicate,)
+            assert conn.execute(windows).fetchall() == [(source, owner, start, end)]
+            assert conn.execute(days).fetchall() == [(first, last)]
+            assert conn.execute(grants).fetchall() == expected
+    finally:
+        _drop_database("t06_migrate_test")
 
 
 def test_training_material_cos_locator_migration_and_lossless_downgrade(

@@ -21,6 +21,8 @@ from app.db_portable import BusinessConnection
 from app.sub_account_permissions import enforce_sub_account_feature
 from app.sub_account_quota import enforce_sub_account_quota
 
+_WALLET_OWNER = "COALESCE((SELECT parent_user_id FROM users WHERE id=%s), %s)"
+
 
 def resolve_wallet_owner(conn: BusinessConnection, user_id: str) -> str:
     """The wallet that pays for this operator's work (T2.10).
@@ -30,10 +32,8 @@ def resolve_wallet_owner(conn: BusinessConnection, user_id: str) -> str:
     *actor* that submitted the work. Masters, and rows with no parent —
     including a vanished row — resolve to themselves.
     """
-    row = conn.execute("SELECT parent_user_id FROM users WHERE id = %s", (user_id,)).fetchone()
-    if row is not None and row[0] is not None:
-        return str(row[0])
-    return user_id
+    row = conn.execute(f"SELECT {_WALLET_OWNER}", (user_id, user_id)).fetchone()
+    return str(row[0])
 
 
 def accept_operation(
@@ -209,16 +209,12 @@ def accept_operation(
         ),
     )
     if credits:
-        _ledger(
-            conn,
-            operation_id,
-            wallet_owner_id,
-            billing_round,
-            "RESERVE",
-            -credits,
-            credits,
-            snapshot,
-            actor_user_id=user_id,
+        conn.execute(
+            "WITH posted AS (SELECT b.*, %s::text AS payer FROM billing_operations b WHERE id=%s)"
+            + _POST_LEDGER
+            + " CROSS JOIN LATERAL (VALUES ('RESERVE',-b.reserved_credits,b.reserved_credits))"
+            " AS d(kind,available,reserved)",
+            (wallet_owner_id, operation_id, snapshot_discount_rate(snapshot)),
         )
     return operation_id
 
@@ -271,51 +267,24 @@ def next_platform_billing_round(conn: BusinessConnection, *, service: str, sourc
     return int(row[0])
 
 
-def _ledger(
-    conn: BusinessConnection,
-    operation_id: str,
-    user_id: str,
-    billing_round: int,
-    kind: str,
-    available: int,
-    reserved: int,
-    snapshot: dict[str, Any],
-    *,
-    actor_user_id: str,
-) -> None:
-    """Append one wallet entry (T29 归属修正).
-
-    ``user_id`` 参数是钱包 owner（余额/lot 记账的口径，T2.10）；但流水行的
-    归属受 ``fk_wallet_api_key_owner`` 约束——凡操作带 API Key，行必须落在
-    **key 归属者**名下（子 key → 子账号），否则写入即违反复合外键。读侧
-    （customer_ledger / center-summary）按组织范围并集读取两代形状。
-    """
-    # 行归属：有 key 用 key owner（外键要求），无 key 用钱包 owner。
-    conn.execute(
-        "INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,"
-        "billing_operation_id,"
-        "billing_round,idempotency_key,pricing_snapshot_json,api_key_id,auth_source,task_id,"
-        "oral_task_id,actor_user_id,discount_rate) "
-        "SELECT %s,COALESCE((SELECT k.user_id FROM customer_api_keys k "
-        "WHERE k.id = billing_operations.api_key_id), %s),"
-        "%s,%s,%s,id,%s,%s,%s,api_key_id,auth_source, "
-        "CASE WHEN service IN ('video_768p','video_2k') THEN source_id END, "
-        "CASE WHEN service='oral' THEN source_id END,%s,%s FROM billing_operations "
-        "WHERE id=%s",
-        (
-            str(uuid4()),
-            user_id,
-            kind,
-            available,
-            reserved,
-            billing_round,
-            f"usage:{kind}:{operation_id}",
-            json.dumps(snapshot),
-            actor_user_id,
-            snapshot_discount_rate(snapshot),
-            operation_id,
-        ),
-    )
+# 余额和批次归主钱包，带 Key 的流水必须归 Key 持有人（复合外键）。
+# 预留与结算都从本次计费记录取归属、轮次和冻结价格。
+_POST_LEDGER = """
+    INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+        billing_operation_id,billing_round,idempotency_key,pricing_snapshot_json,
+        api_key_id,auth_source,task_id,oral_task_id,actor_user_id,discount_rate)
+    SELECT gen_random_uuid()::text,
+        COALESCE((SELECT k.user_id FROM customer_api_keys k WHERE k.id=b.api_key_id),b.payer),
+        d.kind,d.available,d.reserved,b.id,b.billing_round,'usage:'||d.kind||':'||b.id,
+        b.pricing_snapshot_json,b.api_key_id,b.auth_source,
+        CASE WHEN b.service IN ('video_768p','video_2k') THEN b.source_id END,
+        CASE WHEN b.service='oral' THEN b.source_id END,b.user_id,%s
+    FROM posted b
+"""
+_FINISH = """
+    UPDATE billing_operations b SET state=%s,actual_units=%s,charged_credits=%s,revenue_fen=%s,
+        nominal_revenue_fen=%s,completed_at=now()
+"""
 
 
 def find_operation(
@@ -353,70 +322,63 @@ def finish_operation(
         return int(operation["charged_credits"])
     reserved = int(operation["reserved_credits"])
     refund = reserved - charged
-    if reserved:
-        # Always lock the wallet before funding lots, matching acceptance lock
-        # order. The payer is the master's wallet when the actor is a sub.
-        wallet_owner_id = resolve_wallet_owner(conn, str(operation["user_id"]))
-        conn.execute("SELECT user_id FROM wallets WHERE user_id=%s FOR UPDATE", (wallet_owner_id,))
+    returns: list[tuple[int, str]] = []
     revenue: Decimal | None = Decimal(0)
     remaining = charged
     for part in json.loads(str(operation["funding_json"])):
         consumed = min(remaining, part["credits"])
         returned = part["credits"] - consumed
         if returned and part["lot_id"]:
-            conn.execute(
-                "UPDATE billing_credit_lots SET remaining_credits=remaining_credits+%s WHERE id=%s",
-                (returned, part["lot_id"]),
-            )
+            returns.append((returned, part["lot_id"]))
         if consumed:
             if part["amount_fen"] is None:
                 revenue = None
             elif revenue is not None:
                 revenue += Decimal(part["amount_fen"]) * consumed / part["lot_credits"]
         remaining -= consumed
-    if reserved:
-        updated = conn.execute(
-            "UPDATE wallets SET available_credits=available_credits+%s,"
-            "reserved_credits=reserved_credits-%s,"
-            "updated_at=now() WHERE user_id=%s AND reserved_credits>=%s",
-            (refund, reserved, wallet_owner_id, reserved),
-        )
-        if updated.rowcount != 1:
-            raise RuntimeError("钱包预留积分不一致")
-        if charged:
-            _ledger(
-                conn,
-                operation_id,
-                wallet_owner_id,
-                int(operation["billing_round"]),
-                "SETTLE",
-                0,
-                -charged,
-                snapshot,
-                actor_user_id=str(operation["user_id"]),
-            )
-        if refund:
-            _ledger(
-                conn,
-                operation_id,
-                wallet_owner_id,
-                int(operation["billing_round"]),
-                "RELEASE",
-                refund,
-                -refund,
-                snapshot,
-                actor_user_id=str(operation["user_id"]),
-            )
     nominal = (
         Decimal(charged) * 100 / Decimal(str(snapshot["points_per_yuan"]))
         if snapshot["points_per_yuan"]
         else (Decimal(0) if not charged else None)
     )
-    conn.execute(
-        "UPDATE billing_operations SET state=%s,actual_units=%s,charged_credits=%s,revenue_fen=%s,"
-        "nominal_revenue_fen=%s,completed_at=now() WHERE id=%s",
-        (state, usage, charged, revenue, nominal, operation_id),
+    result = (state, usage, charged, revenue, nominal, operation_id)
+    if not reserved:
+        conn.execute(_FINISH + " WHERE b.id=%s", result)
+        return charged
+
+    # 保持先锁主钱包再写批次和流水的顺序。预留不足时下游无行可写。
+    actor = str(operation["user_id"])
+    wallet_sql = (
+        "UPDATE wallets SET available_credits=available_credits+%s,"
+        "reserved_credits=reserved_credits-%s,updated_at=now() "
+        f"WHERE user_id=(SELECT user_id FROM wallets WHERE user_id={_WALLET_OWNER} FOR UPDATE) "
+        "AND reserved_credits>=%s RETURNING user_id"
     )
+    wallet_params: tuple[object, ...] = (refund, reserved, actor, actor, reserved)
+    if returns:
+        wallet = conn.execute(wallet_sql, wallet_params).fetchone()
+        if wallet is None:
+            raise RuntimeError("钱包预留积分不一致")
+        conn.executemany(
+            "UPDATE billing_credit_lots SET remaining_credits=remaining_credits+%s WHERE id=%s",
+            returns,
+        )
+        wallet_sql, wallet_params = "SELECT %s::text AS user_id", (wallet[0],)
+    posted = conn.execute(
+        f"WITH wallet AS ({wallet_sql}), posted AS ({_FINISH} FROM wallet "
+        "WHERE b.id=%s RETURNING b.*,wallet.user_id AS payer)"
+        + _POST_LEDGER
+        + """
+        CROSS JOIN LATERAL (VALUES
+            (1,'SETTLE',0,-b.charged_credits),
+            (2,'RELEASE',b.reserved_credits-b.charged_credits,b.charged_credits-b.reserved_credits)
+        ) AS d(seq,kind,available,reserved)
+        WHERE d.reserved<>0 ORDER BY d.seq
+        """,
+        (*wallet_params, *result, snapshot_discount_rate(snapshot)),
+    )
+    if not posted.rowcount:
+        raise RuntimeError("钱包预留积分不一致")
     return charged
 
 

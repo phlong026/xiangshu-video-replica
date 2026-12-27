@@ -46,37 +46,21 @@ def summarize_parse_stats(conn: Any) -> dict[str, object]:
         ORDER BY count(*) DESC
         """
     ).fetchall()
-    invalid_attempts = conn.execute(
+    attempts = conn.execute(
         f"""
-        SELECT count(*)
-        FROM analysis_task_attempts
-        WHERE error_message_redacted LIKE %s
-          AND created_at > {_LOOKBACK_START}
-        """,
-        (_INVALID_FORMAT_PREFIX + "%",),
-    ).fetchone()
-    empty_attempts = conn.execute(
-        f"""
-        SELECT count(*)
-        FROM analysis_task_attempts
-        WHERE upstream_diagnostic_json->>'reason' = ANY(%s)
-          AND created_at > {_LOOKBACK_START}
-        """,
-        (list(_EMPTY_RESULT_REASONS),),
-    ).fetchone()
-    total_attempts = conn.execute(
-        f"""
-        SELECT count(*)
+        SELECT count(*),
+               count(*) FILTER (WHERE error_message_redacted LIKE %s),
+               count(*) FILTER (WHERE upstream_diagnostic_json->>'reason' = ANY(%s))
         FROM analysis_task_attempts
         WHERE created_at > {_LOOKBACK_START}
-        """
+        """,
+        (_INVALID_FORMAT_PREFIX + "%", list(_EMPTY_RESULT_REASONS)),
     ).fetchone()
 
     call_rows = [{"model": row[0], "outcome": row[1], "count": int(row[2])} for row in calls]
     total_calls = sum(row["count"] for row in call_rows)
     ok_calls = sum(row["count"] for row in call_rows if row["outcome"] == "SUCCEEDED")
-    total = int(total_attempts[0]) if total_attempts else 0
-    empty = int(empty_attempts[0]) if empty_attempts else 0
+    total, invalid, empty = map(int, attempts or (0, 0, 0))
     return {
         "lookback_days": _LOOKBACK_DAYS,
         "upstream_calls": {
@@ -84,7 +68,7 @@ def summarize_parse_stats(conn: Any) -> dict[str, object]:
             "succeeded": ok_calls,
             "rows": call_rows,
         },
-        "invalid_format_attempts": int(invalid_attempts[0]) if invalid_attempts else 0,
+        "invalid_format_attempts": invalid,
         # 空壳单独成列：格式修复对它无效，混进 invalid_format 会掩盖真实的
         # 上游行为变化（例如再次换回只约束信封的 schema）。
         "empty_result_attempts": empty,

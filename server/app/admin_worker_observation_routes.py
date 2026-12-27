@@ -40,10 +40,9 @@ def _minutes(alias: str, column: str = "created_at", *, text_utc: bool = True) -
     return f"EXTRACT(EPOCH FROM (now()-({ts})))/60"
 
 
-_QUARANTINE_ORAL_SQL = """
-SELECT count(*) FROM oral_tasks
-WHERE status = 'SUBMISSION_UNCERTAIN'
-   OR submission_state = 'SUBMISSION_UNKNOWN'
+_ORAL_QUARANTINE = "status = 'SUBMISSION_UNCERTAIN' OR submission_state = 'SUBMISSION_UNKNOWN'"
+_QUARANTINE_ORAL_SQL = f"""
+SELECT count(*) FROM oral_tasks WHERE {_ORAL_QUARANTINE}
 """
 _QUARANTINE_CLONES_SQL = """
 SELECT
@@ -86,7 +85,8 @@ def read_worker_observations(actor: AdminReader) -> dict[str, object]:
             ).fetchall()
             oral = conn.execute(
                 f"""
-                SELECT status, count(*), COALESCE(MAX({_minutes("t")}), 0)
+                SELECT status, count(*), COALESCE(MAX({_minutes("t")}), 0),
+                       count(*) FILTER (WHERE {_ORAL_QUARANTINE})
                 FROM oral_tasks t GROUP BY status ORDER BY status
                 """
             ).fetchall()
@@ -103,7 +103,6 @@ def read_worker_observations(actor: AdminReader) -> dict[str, object]:
                 FROM publish_records t GROUP BY status ORDER BY status
                 """
             ).fetchall()
-            quarantine_oral = conn.execute(_QUARANTINE_ORAL_SQL).fetchone() or (0,)
             quarantine_clones = conn.execute(_QUARANTINE_CLONES_SQL).fetchone() or (0, 0)
             stale_leases = conn.execute(_STUCK_PREPARATION_SQL).fetchone() or (0, 0)
     except (RuntimeError, MissingDatabaseConfigError) as exc:
@@ -151,7 +150,7 @@ def read_worker_observations(actor: AdminReader) -> dict[str, object]:
             "oralStaleThresholdMinutes": _ORAL_STALE_MINUTES,
             "publishStaleMinutes": _oldest(publish_rows, ("queued", "publishing")),
             "publishStaleThresholdMinutes": _PUBLISH_STALE_MINUTES,
-            "oralQuarantinedTasks": int(quarantine_oral[0]),
+            "oralQuarantinedTasks": sum(row[3] for row in oral),
             "oralQuarantinedAvatars": int(quarantine_clones[0]),
             "oralQuarantinedVoices": int(quarantine_clones[1]),
             "stuckPreparations": int(stale_leases[0]),

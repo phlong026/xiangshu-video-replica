@@ -144,19 +144,13 @@ def list_devices(
           COALESCE(cd.status='BOUND' AND {ONLINE_SESSION_PREDICATE},false) AS online,
           u.display_name AS company_name,css.session_id,css.session_epoch,
           LEAST({bound_time},{created_time}) AS first_bound_at,
-          GREATEST({seen_time},{heartbeat_time},{active_time},history.last_active_at)
-            AS last_active_at,
+          GREATEST({seen_time},{heartbeat_time},{active_time}) AS last_active_at,
           flags.at_slot_limit,flags.frequent_swaps_24h,
           {bound_time} AS bound_time,{revoked_time} AS revoked_time
         FROM customer_devices cd JOIN users u ON u.id=cd.user_id
         LEFT JOIN activation_codes ac ON ac.id=cd.activation_code_id
         LEFT JOIN customer_session_state css ON css.device_id=cd.id AND css.user_id=cd.user_id
         JOIN customer_flags flags ON flags.user_id=cd.user_id
-        LEFT JOIN LATERAL (
-          SELECT max({utc_text_timestamp("se.created_at")}) AS last_active_at
-          FROM customer_session_events se WHERE se.device_id=cd.id
-            AND se.event IN ('ACTIVATED','LOGIN','SWITCH','HEARTBEAT')
-        ) history ON true
         {where}
       )
     """
@@ -174,30 +168,39 @@ def list_devices(
     list_where = f"WHERE {' AND '.join(list_clauses)}" if list_clauses else ""
     try:
         with pg_transaction(isolation="REPEATABLE READ") as conn:
-            total_row = conn.execute(
-                cte + f"SELECT count(*) FROM scoped {list_where}", list_params
-            ).fetchone()
+            # 会话历史只补充当页的最后活动时间，不参与在线判定、筛选和卡片。
             rows = conn.execute(
-                cte + "SELECT id,activation_code_id,user_id,slot_no,display_name,platform,"
-                "status,bound_at,unbound_at,revoked_at,username,masked_code,last_heartbeat_at,"
-                "online,company_name,session_id,session_epoch,first_bound_at,last_active_at "
-                f"FROM scoped {list_where} ORDER BY bound_time DESC,id DESC {PAGE_CLAUSE}",
+                cte
+                + f""",
+                filtered AS (SELECT * FROM scoped {list_where}),
+                page AS (
+                    SELECT * FROM filtered ORDER BY bound_time DESC,id DESC {PAGE_CLAUSE}
+                ), history AS (
+                    SELECT se.device_id, max({utc_text_timestamp("se.created_at")}) AS last_at
+                    FROM customer_session_events se JOIN page p ON p.id=se.device_id
+                    WHERE se.event IN ('ACTIVATED','LOGIN','SWITCH','HEARTBEAT')
+                    GROUP BY se.device_id
+                ), summary AS (
+                    SELECT ARRAY[
+                      count(*) FILTER (WHERE status='BOUND'), count(*) FILTER (WHERE online),
+                      count(*) FILTER (WHERE revoked_time >= date_trunc('day',now() AT TIME ZONE
+                        'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'),
+                      count(*) FILTER (WHERE status='UNBOUND'),
+                      count(DISTINCT user_id) FILTER (WHERE online),
+                      count(DISTINCT user_id) FILTER (WHERE at_slot_limit),
+                      count(DISTINCT user_id) FILTER (WHERE frequent_swaps_24h)
+                    ] AS counts FROM scoped
+                )
+                SELECT p.id,p.activation_code_id,p.user_id,p.slot_no,p.display_name,p.platform,
+                       p.status,p.bound_at,p.unbound_at,p.revoked_at,p.username,p.masked_code,
+                       p.last_heartbeat_at,p.online,p.company_name,p.session_id,p.session_epoch,
+                       p.first_bound_at,GREATEST(p.last_active_at,h.last_at),
+                       (SELECT count(*) FROM filtered), summary.counts
+                FROM summary LEFT JOIN page p ON true LEFT JOIN history h ON h.device_id=p.id
+                ORDER BY p.bound_time DESC,p.id DESC
+                """,
                 (*list_params, bounded_limit, bounded_offset),
             ).fetchall()
-            summary_row = conn.execute(
-                cte
-                + """
-                SELECT count(*) FILTER (WHERE status='BOUND'),count(*) FILTER (WHERE online),
-                  count(*) FILTER (WHERE revoked_time >= date_trunc('day',now() AT TIME ZONE
-                    'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai'),
-                  count(*) FILTER (WHERE status='UNBOUND'),
-                  count(DISTINCT user_id) FILTER (WHERE online),
-                  count(DISTINCT user_id) FILTER (WHERE at_slot_limit),
-                  count(DISTINCT user_id) FILTER (WHERE frequent_swaps_24h)
-                FROM scoped
-                """,
-                params,
-            ).fetchone()
     except RuntimeError as exc:
         raise _http(503, DEVICE_SERVICE_UNAVAILABLE, DEVICE_SERVICE_UNAVAILABLE_MESSAGE) from exc
     items = [
@@ -224,6 +227,7 @@ def list_devices(
             "last_active_at": row[18],
         }
         for row in rows
+        if row[0] is not None
     ]
     keys = [
         "bound",
@@ -236,10 +240,10 @@ def list_devices(
     ]
     return {
         "items": items,
-        "total": int(total_row[0]) if total_row else 0,
+        "total": int(rows[0][-2]),
         "limit": bounded_limit,
         "offset": bounded_offset,
-        "summary": {key: int(summary_row[i]) if summary_row else 0 for i, key in enumerate(keys)},
+        "summary": dict(zip(keys, rows[0][-1], strict=True)),
     }
 
 

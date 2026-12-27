@@ -84,7 +84,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 用的是这个常量——此前那两处把 head 字面量写在断言里，追加迁移时漏掉一处就会红
 # 而没有任何自动化提示。B1 追加 20260923T1200 时正是被这两个断言抓到的，
 # 因此顺手收敛成一个常量。
-_HEAD_REVISION = "20261224T1000_replica_pipeline_diagnostic_refs"
+_HEAD_REVISION = "20261227T1200_admin_read"
 
 T16_DB_NAME = "t16_customer_devices_test"
 
@@ -2294,11 +2294,30 @@ def test_admin_device_history_cards_share_customer_scope_and_stable_pagination(
                     customer["device_id"],
                 ),
             )
+        conn.execute(
+            "INSERT INTO customer_session_events(id,event,user_id,device_id,session_id,"
+            "session_epoch,created_at) VALUES "
+            "('prior','HEARTBEAT',%s,'history-000','old',1,now()-interval '70 minutes'),"
+            "('later','LOGOUT',%s,'history-000','old',1,now()-interval '60 minutes')",
+            (customer["user_id"], customer["user_id"]),
+        )
+        prior = conn.execute(
+            "SELECT created_at::timestamptz FROM customer_session_events WHERE id='prior'"
+        ).fetchone()[0]
     headers = _admin_session(client)
     params = {"keyword": "历史设备公司", "user_id": customer["user_id"], "limit": 50}
     first = client.get(ADMIN_DEVICES_PATH, headers=headers, params=params).json()
     second = client.get(ADMIN_DEVICES_PATH, headers=headers, params={**params, "offset": 50}).json()
     assert first["total"] == second["total"] == 55
+    past_end = client.get(
+        ADMIN_DEVICES_PATH, headers=headers, params={**params, "offset": 55}
+    ).json()
+    assert past_end["items"] == [] and past_end["total"] == 55
+    assert past_end["summary"] == first["summary"]
+    historical = next(
+        row for row in first["items"] + second["items"] if row["device_id"] == "history-000"
+    )
+    assert datetime.fromisoformat(historical["last_active_at"]) == prior
     assert len(first["items"]) == 50 and len(second["items"]) == 5
     assert {row["device_id"] for row in first["items"]}.isdisjoint(
         {row["device_id"] for row in second["items"]}

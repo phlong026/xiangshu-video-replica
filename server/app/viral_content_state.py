@@ -79,6 +79,23 @@ def content_state_sql(alias: str = "v") -> str:
     )
 
 
+def prepare_failed_sql() -> str:
+    # 失败只能来自视频准备或归档。先缩小候选，再按统一状态排除已就绪、下架和重试中的素材。
+    return f"""
+        (v.platform,v.video_id) IN (
+            SELECT platform,video_id FROM viral_media_preparations
+            WHERE media_kind='video' AND status='FAILED'
+            UNION ALL
+            SELECT platform,jsonb_array_elements_text(CASE
+                WHEN cfg->>'kind'='single_archive' THEN jsonb_build_array(cfg->>'video_id')
+                WHEN cfg->>'kind'='archive_batch' AND jsonb_typeof(cfg->'video_ids')='array'
+                    THEN cfg->'video_ids' END)
+            FROM (SELECT platform,collection_config_json::jsonb AS cfg FROM viral_refresh_tasks
+                  WHERE sort='latest' AND status='FAILED') tasks
+        ) AND ({content_state_sql()})='prepare_failed'
+    """
+
+
 def customer_visible_sql(alias: str = "v", *, at: str = "now()") -> str:
     # 只有管理员上传或手工推送授予公共展示权限；历史采集的首页标记不能代替推送。
     # 发布期由运营排期和下架控制，与源站发布时间、采集快照无关。
