@@ -66,7 +66,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 20261117T1000_kuaishou_publish_platform 仅扩发布域三张表的平台 CHECK。
 # 20261120T1000_account_diagnosis 新建账号诊断报告与免费额度两张表并种子价目行。
 # 20261211T1000_training_material_cover 追加培训素材封面列 cover_uri（TEXT 可空）。
-HEAD_REVISION = "20261227T0900_video_lookup"
+HEAD_REVISION = "20261227T1200_admin_read"
 
 
 def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -152,6 +152,10 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
                 SELECT attname FROM pg_stats WHERE schemaname='public'
                   AND tablename='idx_admin_video_settlements_video'
             """).fetchall() == [("hashtext",)]
+            assert conn.execute("""
+                SELECT indisvalid AND indpred IS NOT NULL FROM pg_index
+                WHERE indexrelid=to_regclass('idx_billing_video_source')
+            """).fetchone() == (True,)
             assert conn.execute(key_index).fetchone() == ("(api_key_id IS NOT NULL)",)
             assert dict(conn.execute(task_links)) == {col: f"({col} IS NOT NULL)" for col in links}
             assert conn.execute(ledger_index).fetchone() == (
@@ -261,6 +265,9 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
             assert (first.hour, last.hour) == (11, 19)
         command.downgrade(config, previous)
         with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT to_regclass('idx_billing_video_source')").fetchone() == (
+                None,
+            )
             assert conn.execute(key_index).fetchone() == (None,)
             assert dict(conn.execute(task_links)) == dict.fromkeys(links)
             assert conn.execute(ledger_index).fetchone() == (None,)

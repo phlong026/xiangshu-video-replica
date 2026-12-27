@@ -132,7 +132,7 @@ REPO_ROOT = SERVER_DIR.parent
 # （63→64），表名集与其余计数不变；digest 在空库→新 head 的 PG16 探针库重算。
 # 日活动与视频结算键两张表、两个触发器及旧时间部分索引，列计数含三个视图。
 # 十类来源各自处理新增、更正和清空，共用活动窗口表与带归属的活动视图。
-HEAD_REVISION = "20261227T0900_video_lookup"
+HEAD_REVISION = "20261227T1200_admin_read"
 
 
 @pytest.mark.pg
