@@ -23,12 +23,17 @@ def video_business_metrics(
     suffix = f":{platform}:{video_id}"
     rows = conn.execute(
         f"""
-        WITH target AS (SELECT %s::text AS platform,%s::text AS video_id), keys AS (
-            SELECT operation_id,wallet_owner_id
-            FROM admin_video_settlements JOIN target USING (platform,video_id)
+        WITH target AS NOT MATERIALIZED (SELECT %s::text AS platform,%s::text AS video_id),
+        operations AS (
+            SELECT operation_id,wallet_owner_id,o.user_id AS actor_user_id,o.service,
+                   o.charged_credits,o.effective_revenue_fen AS revenue_fen,o.completed_at
+            FROM admin_video_settlements s JOIN target USING (platform,video_id)
+            JOIN billing_effective_operations o ON o.id=operation_id
+            WHERE hashtext(s.video_id)=hashtext(target.video_id) AND o.state='SUCCEEDED'
             UNION ALL
-            SELECT o.id,coalesce(u.parent_user_id,o.user_id)
-            FROM billing_operations o LEFT JOIN users u ON u.id=o.user_id
+            SELECT o.id,coalesce(u.parent_user_id,o.user_id),o.user_id,o.service,
+                   o.charged_credits,o.effective_revenue_fen,o.completed_at
+            FROM billing_effective_operations o LEFT JOIN users u ON u.id=o.user_id
             CROSS JOIN target CROSS JOIN LATERAL admin_video_key_parts(
                 o.service,o.source_id,coalesce(u.parent_user_id,o.user_id)
             ) k
@@ -39,11 +44,9 @@ def video_business_metrics(
               AND NOT EXISTS (SELECT 1 FROM wallet_transactions w
                               WHERE w.billing_operation_id=o.id AND w.type='SETTLE')
         ), facts AS (
-            SELECT wallet_owner_id,o.user_id AS actor_user_id,o.service,
-                   o.charged_credits,o.effective_revenue_fen AS revenue_fen,o.completed_at,
+            SELECT operations.*,
                    row_number() OVER (ORDER BY completed_at DESC,operation_id DESC) AS pos
-            FROM keys JOIN billing_effective_operations o ON o.id=keys.operation_id
-            WHERE o.state='SUCCEEDED'
+            FROM operations
         ), owners AS (
             SELECT wallet_owner_id,min(pos) AS first_pos,max(completed_at) AS last_used,
                    bool_or(service='viral_detail') AS detail,bool_or(service='viral_copy') AS copy,
