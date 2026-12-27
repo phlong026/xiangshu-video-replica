@@ -265,6 +265,13 @@ def test_content_supports_range_requests(api: TestClient, seeded: str, media_roo
     assert response.status_code == 206
     assert response.headers["content-range"] == f"bytes 0-3/{len(_VIDEO_PAYLOAD)}"
     assert response.content == _VIDEO_PAYLOAD[:4]
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["content-disposition"].startswith("inline")
+    for value in ("bytes=+1-2", "bytes=0-1,2-3", "bytes=-0", "bytes=" + "0" * 100 + "-"):
+        response = api.get(_content_url("VIDEO", "t-media"), headers={"Range": value})
+        assert response.status_code == 416, response.text
+        assert response.json()["detail"]["code"] == "OBJECT_RANGE_INVALID"
+        assert response.headers["content-range"] == f"bytes */{len(_VIDEO_PAYLOAD)}"
 
 
 def _seed_direct_result(

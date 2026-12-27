@@ -15,7 +15,6 @@ from typing import Annotated, Any, Literal, NoReturn
 from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response, status
-from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.auth import (
@@ -30,7 +29,7 @@ from app.billing_meter import billing_context
 from app.customer_fence import BusinessDbDep
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
-from app.media_routes import api_base_url, get_media_storage
+from app.media_routes import api_base_url, get_media_storage, read_stored_object
 from app.permissions import require_not_auditor
 from app.script_from_audio import _iso_updated_at
 from app.settings import settings_encryption_key
@@ -44,7 +43,6 @@ from app.viral_media import (
     viral_cover_key,
 )
 from app.viral_media_preparation import ViralMediaBusy
-from app.viral_resource_metering import measured_object_chunks
 from app.viral_search import release_viral_operation, reserve_search_operation
 from app.viral_store import (
     InvalidViralCursorError,
@@ -949,64 +947,13 @@ def download_viral_media_file(
         )
     if not authorized:
         raise HTTPException(status_code=404, detail={"code": "OBJECT_NOT_FOUND"})
-    start, end, is_partial = _requested_byte_range(range_header, stored.size)
-    content_length = end - start + 1
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "private, max-age=3600",
-        "Content-Length": str(content_length),
-    }
-    if is_partial:
-        headers["Content-Range"] = f"bytes {start}-{end}/{stored.size}"
-    return StreamingResponse(
-        measured_object_chunks(
-            storage.iter_object(key, start=start, end=end),
-            namespace=storage.cache_namespace,
-            key=stored.key,
-        ),
-        status_code=206 if is_partial else 200,
-        media_type=stored.content_type,
-        headers=headers,
+    return read_stored_object(
+        storage,
+        object_key=key,
+        authorized_viral=stored,
+        range_header=range_header,
+        cache_control="private, max-age=3600",
     )
-
-
-def _requested_byte_range(value: str | None, size: int) -> tuple[int, int, bool]:
-    if size <= 0:
-        raise HTTPException(
-            status_code=416,
-            detail={"code": "VIRAL_MEDIA_RANGE_INVALID"},
-            headers={"Content-Range": "bytes */0"},
-        )
-    if value is None:
-        return 0, size - 1, False
-    if not value.startswith("bytes=") or "," in value:
-        raise HTTPException(
-            status_code=416,
-            detail={"code": "VIRAL_MEDIA_RANGE_INVALID"},
-            headers={"Content-Range": f"bytes */{size}"},
-        )
-    raw_start, separator, raw_end = value[6:].partition("-")
-    try:
-        if not separator:
-            raise ValueError
-        if raw_start:
-            start = int(raw_start)
-            end = size - 1 if not raw_end else min(int(raw_end), size - 1)
-        else:
-            suffix_length = int(raw_end)
-            if suffix_length <= 0:
-                raise ValueError
-            start = max(0, size - suffix_length)
-            end = size - 1
-        if start < 0 or start >= size or end < start:
-            raise ValueError
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=416,
-            detail={"code": "VIRAL_MEDIA_RANGE_INVALID"},
-            headers={"Content-Range": f"bytes */{size}"},
-        ) from exc
-    return start, end, True
 
 
 VIRAL_DETAIL_SERVICE = "viral_detail"
