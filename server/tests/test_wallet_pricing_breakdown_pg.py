@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 
 import psycopg
+import pytest
 from test_customer_pricing import (  # noqa: F401
     account,
     client,
@@ -942,3 +943,21 @@ def test_export_with_outcome_follows_legacy_cycles(pricing_client, route_state):
     assert sorted(row[1] for row in refunded) == ["RELEASE", "RESERVE"]
     _, completed = _export_rows(pricing_client, customer, outcome="completed")
     assert len(completed) == 4
+
+
+@pytest.mark.parametrize("filters", [{}, {"outcome": "completed"}])
+def test_export_pages_match_single_export_for_simultaneous_transactions(
+    pricing_client, route_state, filters
+):
+    customer, uid = account(pricing_client)
+    with psycopg.connect(route_state) as raw:
+        _seed_legacy_cycles(raw, uid)
+
+    _, entire = _export_rows(pricing_client, customer, **filters)
+    assert len(entire) == (4 if filters else 6)
+    assert len({row[0] for row in entire}) == 1
+    pages = []
+    for offset in range(0, len(entire), 2):
+        _, rows = _export_rows(pricing_client, customer, limit=2, offset=offset, **filters)
+        pages.extend(rows)
+    assert pages == entire

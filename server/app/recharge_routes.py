@@ -1564,7 +1564,9 @@ def export_customer_wallet_transactions_csv(
             + LEDGER_TRANSACTION_FROM
             + "WHERE "
             + where_sql
-            + " ORDER BY wt.created_at DESC LIMIT %s OFFSET %s"
+            # 同一事务的流水时间可能相同，分页必须对并列行给出唯一顺序。
+            + " ORDER BY wt.created_at DESC, wt.ledger_sequence DESC NULLS LAST, wt.id DESC"
+            + " LIMIT %s OFFSET %s"
         )
         rows = conn.execute(sql, [*entry_params, *params, limit, offset]).fetchall()
         # 静默截断会让客户以为拿到的是全量账；与 billing_routes 同款信号头。
