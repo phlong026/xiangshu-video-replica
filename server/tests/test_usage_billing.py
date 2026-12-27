@@ -1662,6 +1662,110 @@ def credit_lot(raw, user_id, *, key, credits, amount_fen, provider="zpay"):
     )
 
 
+@pytest.fixture()
+def refundable_cash(pricing_client, route_state):
+    from test_admin_customer_routes import _create_adjustment
+
+    from app.admin_customer_routes import router
+
+    pricing_client.app.include_router(router)
+    _, uid = account(pricing_client)
+    admin = admin_login(pricing_client, route_state)
+    with psycopg.connect(route_state) as raw:
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES('first_frame',true,1)"
+        )
+        credit_lot(raw, uid, key="cash", credits=100, amount_fen=10000)
+        raw.execute(
+            "UPDATE recharge_orders SET status='PAID',provider_trade_no='fixture-paid' "
+            "WHERE id='cash'"
+        )
+
+    def refund(credits):
+        response = _create_adjustment(
+            pricing_client,
+            admin,
+            user_id=uid,
+            credits=-credits,
+            original_recharge_order_no="cash",
+            source_document_type="REFUND_APPROVAL",
+            source_document_ref=f"refund-{credits}",
+        )
+        assert response.status_code == 201, response.text
+
+    # 从独立连接核对每次提交后可见的余额、来源和流水。
+    with psycopg.connect(route_state, autocommit=True) as check:
+        yield uid, refund, check
+
+
+def test_partial_reservation_refund_then_actual_settlement_releases_to_same_source(
+    refundable_cash, route_state
+):
+    uid, refund, check = refundable_cash
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+
+        def balances():
+            return check.execute(
+                "SELECT available_credits,reserved_credits,remaining_credits FROM wallets "
+                "JOIN billing_credit_lots USING(user_id) WHERE id='cash'"
+            ).fetchone()
+
+        op = accept_operation(
+            conn, user_id=uid, service="first_frame", source_id="partial", units=30
+        )
+        raw.commit()
+        refund(60)
+        assert balances() == (10, 30, 10)
+        assert finish_operation(conn, operation_id=op, units=10, succeeded=True) == 10
+        raw.commit()
+        assert balances() == (30, 0, 30)
+        refund(30)
+        assert balances() == (0, 0, 0)
+        assert check.execute(
+            "SELECT charged_credits,revenue_fen FROM billing_operations WHERE id=%s", (op,)
+        ).fetchone() == (10, 1000)
+        assert check.execute(
+            "SELECT SUM(credits) FROM admin_refund_allocations WHERE credit_lot_id='cash'"
+        ).fetchone() == (90,)
+        assert check.execute(
+            "SELECT type,available_delta,reserved_delta FROM wallet_transactions "
+            "WHERE billing_operation_id=%s ORDER BY ledger_sequence",
+            (op,),
+        ).fetchall() == [("RESERVE", -30, 30), ("SETTLE", 0, -10), ("RELEASE", 20, -20)]
+
+
+def test_refunded_cash_is_not_available_to_later_gift_funded_revenue(refundable_cash, route_state):
+    uid, refund, check = refundable_cash
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+
+        def lots():
+            return check.execute(
+                "SELECT id,remaining_credits FROM billing_credit_lots WHERE user_id=%s ORDER BY id",
+                (uid,),
+            ).fetchall()
+
+        credit_lot(raw, uid, key="gift", credits=100, amount_fen=0, provider="admin_adjustment")
+        raw.commit()
+        refund(60)
+        assert lots() == [("cash", 40), ("gift", 100)]
+        op = accept_operation(
+            conn, user_id=uid, service="first_frame", source_id="mixed", units=100
+        )
+        assert finish_operation(conn, operation_id=op, units=100, succeeded=True) == 100
+        raw.commit()
+        assert lots() == [("cash", 0), ("gift", 40)]
+        assert check.execute(
+            "SELECT revenue_fen,available_credits,w.reserved_credits FROM billing_operations "
+            "JOIN wallets w USING(user_id) WHERE id=%s",
+            (op,),
+        ).fetchone() == (4000, 40, 0)
+        assert check.execute(
+            "SELECT credits FROM admin_refund_allocations WHERE credit_lot_id='cash'"
+        ).fetchall() == [(60,)]
+
+
 def test_recharge_and_gift_consumption_revenue_are_distinct_from_point_face_value(
     client, route_state
 ):
