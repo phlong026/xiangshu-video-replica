@@ -301,7 +301,7 @@ def worker_cycle(monkeypatch: pytest.MonkeyPatch):
         return take
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
-    monkeypatch.setattr(worker, "_has_follow_up_work", lambda: True)
+    monkeypatch.setattr(worker, "_follow_up_work", lambda: (True, True, True))
     monkeypatch.setattr(worker, "_cleanup_audio_objects", lambda *args: None)
     monkeypatch.setattr(worker, "sweep_replica_pipelines", lambda **kwargs: None)
     monkeypatch.setattr(worker, "_reconcile_due", lambda: False)

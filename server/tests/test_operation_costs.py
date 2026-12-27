@@ -225,7 +225,7 @@ def test_worker_keeps_known_cost_after_image_or_analysis_returns(
         monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
     lease = SimpleNamespace(id=task_id, created_by_user_id=user_id, duration_seconds=4, attempt=1)
     # 此用例只模拟租约，没有对应的任务行。探测和认领使用同一份模拟工作。
-    monkeypatch.setattr(worker, "_has_follow_up_work", lambda: True)
+    monkeypatch.setattr(worker, "_follow_up_work", lambda: (True, True, True))
     monkeypatch.setattr(worker, f"acquire_{kind}_task", lambda *args, **kwargs: lease)
     provider = SimpleNamespace(provider_name="fake")
     prepared = SimpleNamespace(provider=provider, model="nano-banana-pro-2k")

@@ -1380,3 +1380,53 @@ def test_view_worker_probes_remaining_queues_after_delivery(
     assert count == 2
     assert order == (["view", "frame", "view"] if frame_arrives else ["view", "view"])
     assert _one(pg_state, "SELECT count(*) FROM character_generation_tasks WHERE attempt=0") == 3
+
+
+@pytest.mark.parametrize("frame", [True, False])
+def test_image_only_round_skips_unrelated_claims(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch, frame: bool
+) -> None:
+    from app import generation_worker as worker
+
+    _seed_base(pg_state)
+    graph = _seed_character_graph(pg_state)
+    if frame:
+        _exec(pg_state, "INSERT INTO projects (id, owner_user_id, name) VALUES ('p','admin_1','p')")
+        _exec(
+            pg_state,
+            "INSERT INTO first_frame_tasks (id, created_by_user_id, project_id, "
+            "idempotency_key, request_hash, request_json, status) "
+            "VALUES ('f', 'admin_1', 'p', 'k', %s, '{}', 'RUNNING')",
+            ("a" * 64,),
+        )
+    else:
+        _exec(
+            pg_state,
+            "INSERT INTO character_sheet_tasks (id, created_by_user_id, identity_id, "
+            "idempotency_key, request_hash, request_json, status, operation, source_storage_uri, "
+            "source_content_type, source_sha256, source_size_bytes) "
+            "VALUES ('s','admin_1','identity-1','k',%s,'{}','SUBMISSION_UNCERTAIN','CREATE',"
+            "'fake://cos/p.png','image/png',%s,9)",
+            ("a" * 64, "b" * 64),
+        )
+
+    calls: list[str] = []
+    for name in (
+        "acquire_character_generation_task",
+        "acquire_analysis_task",
+        "acquire_replica_prompt_task",
+        "acquire_script_rewrite_task",
+        "acquire_script_from_audio_task",
+        "acquire_generation_reconcile_operation",
+        "_run_pg_source_frame_once",
+        "acquire_first_frame_task",
+        "acquire_character_sheet_task",
+    ):
+        monkeypatch.setattr(worker, name, lambda *a, key=name, **kw: calls.append(key))
+    assert (
+        worker.run_pg_worker_once(
+            worker_id="probe", storage=cast(StorageAdapter, graph["storage"]), max_tasks=1
+        )
+        == 0
+    )
+    assert calls == (["acquire_first_frame_task"] if frame else ["acquire_character_sheet_task"])
