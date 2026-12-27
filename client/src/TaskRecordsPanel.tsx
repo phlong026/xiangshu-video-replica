@@ -22,7 +22,6 @@ import {
   getLatestGenerationReconcileOperation,
   getRegenerationQuote,
   isResultUrlExpired,
-  listGenerationBatches,
   openVideoDownloadFolder,
   RESULT_URL_EXPIRED_MESSAGE,
   reconcileUncertainTask,
@@ -41,6 +40,12 @@ import {
   readPendingRegeneration,
   savePendingRegeneration,
 } from "./regenerationPending";
+import { useStudio } from "./studio/context";
+import {
+  loadMoreGenerationTasks,
+  mergeGenerationPage,
+  updateGenerationBatch,
+} from "./studio/live";
 import { isCurrentQuote, isQuoteRejection } from "./studio/quoteConfirmation";
 import { formatTaskStatus } from "./taskStatusLabels";
 import { VideoPreview } from "./VideoPreview";
@@ -89,6 +94,7 @@ export function TaskRecordsPanel({
   onHandoffConsumed,
   userRole,
 }: TaskRecordsPanelProps) {
+  const { data, updateData } = useStudio();
   const storageKey = batchStorageKey(currentUserId);
   const restoredBatchId =
     handoffBatch?.id ?? readStoredBatchId(storageKey) ?? "";
@@ -99,6 +105,7 @@ export function TaskRecordsPanel({
   const [pollingRevision, setPollingRevision] = useState(0);
   const [batch, setBatch] = useState<GenerationBatch | null>(handoffBatch);
   const latestBatchRef = useRef<GenerationBatch | null>(handoffBatch);
+  const initialHandoff = useRef(handoffBatch);
   const [batchError, setBatchError] = useState("");
   const [isBatchLoading, setIsBatchLoading] = useState(false);
   // 客户默认只看结果舞台；对账/重试等低频能力由舞台底部的
@@ -107,14 +114,12 @@ export function TaskRecordsPanel({
   const [retryDelaySeconds, setRetryDelaySeconds] = useState<number | null>(
     null,
   );
-  const [batchHistory, setBatchHistory] = useState<GenerationBatchListItem[]>(
-    [],
-  );
-  const batchHistoryRef = useRef(batchHistory);
-  batchHistoryRef.current = batchHistory;
+  const [visibleCount, setVisibleCount] = useState(20);
+  const batchHistory = data.generationBatches?.slice(0, visibleCount) ?? [];
+  const nextCursor = data.pagination?.generationTasks?.nextCursor;
+  const hasMoreLoaded = (data.generationBatches?.length ?? 0) > visibleCount;
   const accountRef = useRef(currentUserId);
   accountRef.current = currentUserId;
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState("");
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
   // 批次卡重命名/删除与列表加载共用侧栏，操作消息单独一条通道。
@@ -124,6 +129,7 @@ export function TaskRecordsPanel({
   const [deletingBatchId, setDeletingBatchId] = useState("");
   const [batchActionError, setBatchActionError] = useState("");
   const historyRequestRef = useRef(0);
+  const pendingHandoffId = useRef<string | undefined>(undefined);
   // 在线播放：预签名 URL 由服务端管理过期，本地只缓存 task → url 映射。
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const isMountedRef = useRef(true);
@@ -172,40 +178,43 @@ export function TaskRecordsPanel({
     setRegenerationError("");
   }, [currentUserId, activeBatchId, userRole]);
 
-  const updateBatch = useCallback((nextBatch: GenerationBatch | null) => {
-    const changed = new Set(
-      (nextBatch?.tasks ?? [])
-        .filter((task) => {
-          const previous = latestBatchRef.current?.tasks.find(
-            (item) => item.id === task.id,
-          );
-          return (
-            previous &&
-            previewSourceVersion(previous) !== previewSourceVersion(task)
-          );
-        })
-        .map((task) => task.id),
-    );
-    if (changed.size) {
-      setPreviewUrls((current) =>
-        Object.fromEntries(
-          Object.entries(current).filter(([id]) => !changed.has(id)),
-        ),
+  const updateBatch = useCallback(
+    (nextBatch: GenerationBatch | null) => {
+      const changed = new Set(
+        (nextBatch?.tasks ?? [])
+          .filter((task) => {
+            const previous = latestBatchRef.current?.tasks.find(
+              (item) => item.id === task.id,
+            );
+            return (
+              previous &&
+              previewSourceVersion(previous) !== previewSourceVersion(task)
+            );
+          })
+          .map((task) => task.id),
       );
-      setResultErrors((current) =>
-        Object.fromEntries(
-          Object.entries(current).filter(([id]) => !changed.has(id)),
-        ),
-      );
-    }
-    latestBatchRef.current = nextBatch;
-    setBatch(nextBatch);
-    if (nextBatch) {
-      setBatchHistory((current) =>
-        current.map((item) => mergeBatchSnapshot(item, nextBatch)),
-      );
-    }
-  }, []);
+      if (changed.size) {
+        setPreviewUrls((current) =>
+          Object.fromEntries(
+            Object.entries(current).filter(([id]) => !changed.has(id)),
+          ),
+        );
+        setResultErrors((current) =>
+          Object.fromEntries(
+            Object.entries(current).filter(([id]) => !changed.has(id)),
+          ),
+        );
+      }
+      latestBatchRef.current = nextBatch;
+      setBatch(nextBatch);
+      if (nextBatch) {
+        updateData((current) =>
+          updateGenerationBatch(current, nextBatch.id, nextBatch),
+        );
+      }
+    },
+    [updateData],
+  );
 
   // 切换/清空批次时只需丢弃本地 URL 缓存；切回后会重新自动签发。
   const releasePreviewUrls = useCallback(() => {
@@ -246,36 +255,37 @@ export function TaskRecordsPanel({
     };
   }, []);
 
+  const forgetBatch = useCallback(
+    (id: string) => {
+      // 删除或 404 后，未完成的旧列表不能把已隐藏的记录重新插回。
+      historyRequestRef.current += 1;
+      setIsHistoryLoading(false);
+      updateData((current) => updateGenerationBatch(current, id, null));
+    },
+    [updateData],
+  );
+
   const loadHistory = useCallback(
-    async (cursor?: string, append = false) => {
+    async (
+      cursor?: string,
+      mode: "append" | "replace" | "refresh" = "replace",
+    ) => {
       const requestId = historyRequestRef.current + 1;
       historyRequestRef.current = requestId;
       setIsHistoryLoading(true);
       try {
-        const page = await listGenerationBatches({
-          limit: 20,
-          ...(cursor ? { cursor } : {}),
+        const page = await loadMoreGenerationTasks(cursor);
+        if (historyRequestRef.current !== requestId) return;
+        const latest = latestBatchRef.current;
+        updateData((current) => {
+          const merged = mergeGenerationPage(current, page, mode);
+          return latest
+            ? updateGenerationBatch(merged, latest.id, latest)
+            : merged;
         });
-        if (historyRequestRef.current !== requestId) {
-          return;
-        }
-        // 列表响应可能比详情轮询更旧，保留当前批次刚收到的状态。
-        const items = (Array.isArray(page.items) ? page.items : []).map(
-          (item) =>
-            latestBatchRef.current
-              ? mergeBatchSnapshot(item, latestBatchRef.current)
-              : item,
-        );
-        const pageCursor =
-          typeof page.next_cursor === "string" ? page.next_cursor : null;
-        setBatchHistory((current) =>
-          append ? appendUniqueBatches(current, items) : items,
-        );
-        setNextCursor(pageCursor);
+        if (mode === "append") setVisibleCount((count) => count + 20);
+        else if (mode === "replace") setVisibleCount(20);
         setHistoryError("");
-        if (!activeBatchIdRef.current && items[0]) {
-          selectBatch(items[0].id);
-        }
       } catch (error) {
         if (historyRequestRef.current === requestId) {
           setHistoryError(
@@ -291,23 +301,46 @@ export function TaskRecordsPanel({
         }
       }
     },
-    [selectBatch],
+    [updateData],
   );
 
-  useEffect(() => {
-    void loadHistory();
-    return () => {
+  useEffect(
+    () => () => {
       historyRequestRef.current += 1;
-    };
-  }, [loadHistory]);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!handoffBatch) {
       return;
     }
+    pendingHandoffId.current = handoffBatch.id;
     selectBatch(handoffBatch.id, handoffBatch);
     onHandoffConsumed();
   }, [handoffBatch, onHandoffConsumed, selectBatch]);
+
+  useEffect(() => {
+    if (data.loading || isHistoryLoading || historyError) return;
+    const batches = data.generationBatches;
+    const id = pendingHandoffId.current;
+    pendingHandoffId.current = undefined;
+    if (!batches || (id && !batches.some((row) => row.id === id))) {
+      void loadHistory(undefined, "refresh");
+    }
+  }, [
+    data.loading,
+    data.generationBatches,
+    isHistoryLoading,
+    historyError,
+    loadHistory,
+  ]);
+
+  useEffect(() => {
+    const first = data.generationBatches?.[0];
+    if (!activeBatchIdRef.current && first && !batchError)
+      selectBatch(first.id);
+  }, [data.generationBatches, selectBatch, batchError]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: pollingRevision intentionally restarts a poller that stopped on a terminal batch.
   useEffect(() => {
@@ -358,6 +391,7 @@ export function TaskRecordsPanel({
           setBatchError("该任务记录不存在，已停止自动刷新。");
           setRetryDelaySeconds(null);
           clearStoredBatchId(storageKey);
+          forgetBatch(activeBatchId);
           activeBatchIdRef.current = "";
           setActiveBatchId("");
           updateBatch(null);
@@ -385,7 +419,10 @@ export function TaskRecordsPanel({
 
     window.addEventListener("online", resumePolling);
     window.addEventListener("focus", resumePolling);
-    void loadBatch();
+    const known = initialHandoff.current;
+    initialHandoff.current = null;
+    if (known?.id !== activeBatchId) void loadBatch();
+    else if (!isTerminalBatch(known)) scheduleLoad(POLL_INTERVAL_MS);
     return () => {
       isActive = false;
       window.removeEventListener("online", resumePolling);
@@ -394,7 +431,7 @@ export function TaskRecordsPanel({
         window.clearTimeout(timeoutId);
       }
     };
-  }, [activeBatchId, pollingRevision, storageKey, updateBatch]);
+  }, [activeBatchId, pollingRevision, storageKey, updateBatch, forgetBatch]);
 
   const reconcileRecoveryKey = (batch?.tasks ?? [])
     .filter((task) => task.status === "SUBMISSION_UNCERTAIN")
@@ -492,12 +529,13 @@ export function TaskRecordsPanel({
     setBatchActionError("");
     try {
       const updated = await renameGenerationBatch(item.id, displayName);
-      setBatchHistory((current) =>
-        current.map((entry) =>
-          entry.id === updated.id
-            ? { ...entry, display_name: updated.display_name ?? null }
-            : entry,
-        ),
+      if (!isMountedRef.current) return;
+      historyRequestRef.current += 1;
+      setIsHistoryLoading(false);
+      updateData((current) =>
+        updateGenerationBatch(current, updated.id, {
+          display_name: updated.display_name ?? null,
+        }),
       );
       if (activeBatchIdRef.current === updated.id) {
         const current = latestBatchRef.current;
@@ -532,14 +570,8 @@ export function TaskRecordsPanel({
       await deleteGenerationBatch(item.id);
       if (!isMountedRef.current || accountRef.current !== accountAtStart)
         return;
-      // 丢弃删除前发出的列表响应，避免旧快照把已隐藏记录重新插回。
-      historyRequestRef.current += 1;
-      setIsHistoryLoading(false);
-      const remaining = batchHistoryRef.current.filter(
-        (entry) => entry.id !== item.id,
-      );
-      batchHistoryRef.current = remaining;
-      setBatchHistory(remaining);
+      const remaining = batchHistory.filter((entry) => entry.id !== item.id);
+      forgetBatch(item.id);
       if (activeBatchIdRef.current === item.id) {
         if (remaining[0]) {
           selectBatch(remaining[0].id);
@@ -1208,11 +1240,14 @@ export function TaskRecordsPanel({
               );
             })}
           </ul>
-          {nextCursor ? (
+          {hasMoreLoaded || nextCursor ? (
             <button
               className="load-more-button"
               disabled={isHistoryLoading}
-              onClick={() => void loadHistory(nextCursor, true)}
+              onClick={() => {
+                if (hasMoreLoaded) setVisibleCount((count) => count + 20);
+                else if (nextCursor) void loadHistory(nextCursor, "append");
+              }}
               type="button"
             >
               加载更多任务记录
@@ -1951,31 +1986,6 @@ function EmptyBatchState({ hasHistory }: { hasHistory: boolean }) {
       </p>
     </div>
   );
-}
-
-function appendUniqueBatches(
-  current: GenerationBatchListItem[],
-  incoming: GenerationBatchListItem[],
-): GenerationBatchListItem[] {
-  const existingIds = new Set(current.map((item) => item.id));
-  return [...current, ...incoming.filter((item) => !existingIds.has(item.id))];
-}
-
-function mergeBatchSnapshot(
-  item: GenerationBatchListItem,
-  detail: GenerationBatch,
-): GenerationBatchListItem {
-  if (item.id !== detail.id) {
-    return item;
-  }
-  return {
-    ...item,
-    status: detail.status,
-    progress: detail.progress,
-    tasks: detail.tasks,
-    needs_attention_count: detail.progress.counts.needs_attention,
-    has_results: detail.tasks.some(hasGenerationResultSource),
-  };
 }
 
 function operationIdempotencyKey(

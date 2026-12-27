@@ -72,8 +72,9 @@ import {
   loadProjectDraft,
   loadSavedScriptList,
   loadStudioData,
+  loadStudioEntities,
   loadViralVideos,
-  mergePolledTasks,
+  mergeTaskPoll,
   persistCloudDraft,
   persistSavedScript,
   previewStudioAssets,
@@ -82,7 +83,6 @@ import {
   reloadStats,
   reloadTasks,
   type ScriptExtractionResult,
-  sameTasks,
   studioAssetFromMaterial,
 } from "./live";
 import {
@@ -454,9 +454,11 @@ export function StudioWorkspace({
     setData(review && reviewData ? reviewData : emptyData);
   }
   // 任务轮询在定时器闭包里读取最新任务清单（含「加载更多」出来的历史任务）。
-  const tasksRef = useRef(data.tasks);
-  tasksRef.current = data.tasks;
-  const [revision, setRevision] = useState(0);
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const [revision, setRevision] = useState<{
+    preserveTasksFor?: typeof workspace;
+  }>({});
   const [notice, setNotice] = useState("");
   const noticeTimerRef = useRef<number>(undefined);
   const [picker, setPicker] = useState<PickerKind>();
@@ -719,6 +721,7 @@ export function StudioWorkspace({
       setReferenceAssetsStatus("idle");
       closeGenerationDialog();
       setLivePanel(undefined);
+      setHandoffBatch(null);
       setPicker(undefined);
       lastDraftRevisionRef.current = undefined;
       setDiscardBusy(false);
@@ -1162,7 +1165,7 @@ export function StudioWorkspace({
   };
 
   const refresh = useCallback(() => {
-    setRevision((value) => value + 1);
+    setRevision({});
     setWalletRevision((value) => value + 1);
   }, []);
 
@@ -1449,29 +1452,52 @@ export function StudioWorkspace({
     // profile refresh. Its person cache must be invalidated at the same time.
     loadedPeopleRef.current.clear();
     let active = true;
+    const options = { includeViral: true, readHomepage };
+    const entitiesOnly = revision.preserveTasksFor === workspace;
+    const start = dataRef.current.generationBatches;
     setData((previous) => ({ ...previous, loading: true }));
-    const coreLoad = loadStudioData(workspaceUser, {
-      includeViral: true,
-      readHomepage,
-    });
+    const coreLoad = entitiesOnly
+      ? loadStudioEntities(options)
+      : loadStudioData(workspaceUser, options);
     void coreLoad
       .then((result) => {
         if (active)
-          setData((previous) => ({
-            ...result,
-            videos: previous.videos,
-            assets: mergeStudioAssets(result.assets, restoredAssetsRef.current),
-          }));
+          setData((previous) => {
+            // 刷新期间发生翻页或批次操作时，列表、投影和分页一起保留。
+            const preserveTasks =
+              entitiesOnly || previous.generationBatches !== start;
+            return {
+              ...emptyData,
+              ...result,
+              videos: previous.videos,
+              assets: mergeStudioAssets(
+                result.assets,
+                restoredAssetsRef.current,
+              ),
+              ...(preserveTasks && {
+                tasks: previous.tasks,
+                generationBatches: previous.generationBatches,
+                pagination: {
+                  ...result.pagination,
+                  generationTasks: previous.pagination?.generationTasks,
+                  replicaTasks: previous.pagination?.replicaTasks,
+                  oralTasks: previous.pagination?.oralTasks,
+                },
+              }),
+            };
+          });
       })
       .catch((cause: unknown) => {
         if (active)
-          setData({
-            ...emptyData,
+          setData((previous) => ({
+            ...(entitiesOnly || previous.generationBatches !== start
+              ? previous
+              : emptyData),
             loading: false,
             errors: [
               customerVisibleErrorMessage(cause, "工作区暂不可用，请重试。"),
             ],
-          });
+          }));
       });
     return () => {
       active = false;
@@ -1496,23 +1522,23 @@ export function StudioWorkspace({
       if (document.hidden || running || !current()) return;
       running = true;
       retryWallet();
-      const tasks = reloadTasks(currentUser, tasksRef.current).then(
-        async (firstPage) => {
-          if (!current()) return;
-          const stale = await refreshStaleTasks(tasksRef.current, firstPage);
-          if (!current()) return;
-          setData((previous) => {
-            if (!current()) return previous;
-            const merged = mergePolledTasks(previous.tasks, [
-              ...firstPage,
-              ...stale,
-            ]);
-            return sameTasks(previous.tasks, merged)
-              ? previous
-              : { ...previous, tasks: merged };
-          });
-        },
-      );
+      const start = dataRef.current;
+      const tasks = reloadTasks(currentUser, start.tasks).then(async (page) => {
+        if (!current()) return;
+        const stale = await refreshStaleTasks(
+          dataRef.current.tasks,
+          page.tasks,
+        );
+        if (!current()) return;
+        setData((previous) =>
+          current()
+            ? mergeTaskPoll(start, previous, {
+                ...page,
+                tasks: [...page.tasks, ...stale],
+              })
+            : previous,
+        );
+      });
       const stats = reloadStats().then((result) => {
         if (current() && result)
           setData((previous) =>
@@ -2315,6 +2341,12 @@ export function StudioWorkspace({
         ? "replica"
         : state.page;
   const activeCount = data.tasks.filter(taskIsActive).length;
+  const consumeHandoff = () => {
+    setHandoffBatch(null);
+    setWalletRevision((value) => value + 1);
+    // 交接只更新其它实体。已读取的批次及其翻页游标由工作台保留。
+    if (!data.loading) setRevision({ preserveTasksFor: workspace });
+  };
   const closeLive = () => {
     operationRef.current += 1;
     setLivePanel(undefined);
@@ -2527,10 +2559,7 @@ export function StudioWorkspace({
                 customerWallet={customerWallet}
                 handoffBatch={handoffBatch}
                 onClose={closeLive}
-                onHandoffConsumed={() => {
-                  setHandoffBatch(null);
-                  refresh();
-                }}
+                onHandoffConsumed={consumeHandoff}
                 onProjectSelected={(project) => {
                   void importProject(project);
                 }}

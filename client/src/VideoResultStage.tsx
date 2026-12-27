@@ -8,6 +8,10 @@ import {
   type GenerationTaskSummary,
   type VideoDownloadResult,
 } from "./api";
+import { hasGenerationResultSource } from "./studio/taskResults";
+
+export { hasGenerationResultSource };
+
 import { formatTaskStatus } from "./taskStatusLabels";
 import { VideoPreview } from "./VideoPreview";
 
@@ -903,18 +907,6 @@ type TaskOutcome =
   | "failed"
   | "needs_attention"
   | "superseded";
-
-export function hasGenerationResultSource(
-  task: Pick<
-    GenerationTask,
-    "direct_result_available" | "result_asset_id" | "archive_status"
-  >,
-): boolean {
-  return Boolean(
-    task.direct_result_available ||
-      (task.result_asset_id && task.archive_status === "ARCHIVED"),
-  );
-}
 
 // Legacy quality flags are audit facts, not failed deliveries. Only normalize
 // a complete task snapshot; a truncated history page must keep server status.

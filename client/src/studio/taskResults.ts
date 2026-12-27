@@ -1,4 +1,8 @@
-import type { DeliveryTask, ReplicaPipelineStatus } from "../api";
+import type {
+  DeliveryTask,
+  GenerationTask,
+  ReplicaPipelineStatus,
+} from "../api";
 import type { StudioTask } from "./types";
 
 const REPLICA_TERMINAL_STATUS: Record<string, StudioTask["status"]> = {
@@ -46,7 +50,7 @@ export function taskNeedsRefresh(task: StudioTask) {
 }
 
 // 关联批次也使用复刻 ID，只有主任务携带阶段进度。
-function isReplicaPrimary(task: StudioTask) {
+export function isReplicaPrimary(task: StudioTask) {
   return (
     task.backendKind === "replica_pipeline" && task.progressTotal !== undefined
   );
@@ -202,4 +206,16 @@ export function currentBatchResult<T extends DeliveryTask>(
     if (item.direct_result_available) direct ??= item;
   }
   return direct;
+}
+
+export function hasGenerationResultSource(
+  task: Pick<
+    GenerationTask,
+    "direct_result_available" | "result_asset_id" | "archive_status"
+  >,
+): boolean {
+  return Boolean(
+    task.direct_result_available ||
+      (task.result_asset_id && task.archive_status === "ARCHIVED"),
+  );
 }

@@ -1,14 +1,23 @@
 import {
   act,
   fireEvent,
-  render,
+  render as renderWithUI,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
+import { type ReactElement, StrictMode, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "./api";
+import { StudioContext } from "./studio/context";
+import { createReviewData, reviewUser } from "./studio/fixtures";
+import * as live from "./studio/live";
+import { StudioWorkspace } from "./studio/StudioWorkspace";
+import { createState } from "./studio/state";
+import type { StudioContextValue, StudioData } from "./studio/types";
 import { TaskRecordsPanel } from "./TaskRecordsPanel";
+import { measureStudio } from "./test/measureStudio";
 
 vi.mock("./api", async () => {
   const actual = await vi.importActual<typeof import("./api")>("./api");
@@ -33,6 +42,32 @@ vi.mock("./api", async () => {
     waitForGenerationReconcileOperation: vi.fn(),
   };
 });
+
+function TestWorkspace({ children }: { children: ReactElement }) {
+  const [data, updateData] = useState<StudioData>(() => ({
+    ...createReviewData(),
+    tasks: [],
+    loading: false,
+  }));
+  return (
+    <StudioContext.Provider value={{ data, updateData } as StudioContextValue}>
+      {children}
+    </StudioContext.Provider>
+  );
+}
+
+function render(panel: ReactElement<{ currentUserId?: string }>) {
+  function wrap(element: typeof panel) {
+    return (
+      <TestWorkspace key={element.props.currentUserId}>{element}</TestWorkspace>
+    );
+  }
+  const view = renderWithUI(wrap(panel));
+  return {
+    ...view,
+    rerender: (element: typeof panel) => view.rerender(wrap(element)),
+  };
+}
 
 function task(overrides: Partial<api.GenerationTask> = {}): api.GenerationTask {
   return {
@@ -491,6 +526,586 @@ describe("TaskRecordsPanel", () => {
     vi.restoreAllMocks();
     vi.useRealTimers();
     window.localStorage.clear();
+  });
+
+  it("关联批次占位行更新结果和退款，复刻主任务保留阶段", async () => {
+    const old = batch().progress;
+    const item = listItem({
+      replica_pipeline_id: "pipeline-1",
+      tasks: [],
+      has_results: false,
+      progress: { ...old, counts: { ...old.counts, succeeded: 0 } },
+    });
+    vi.mocked(api.listGenerationBatches).mockResolvedValue({
+      items: [item],
+      next_cursor: null,
+    });
+    const page = await live.loadMoreGenerationTasks();
+    const placeholder = { ...page.items[0], syncUnavailable: true };
+    const detail = batch({
+      credits: { charged_credits: 2, refunded_credits: 1 },
+    });
+    const initial = {
+      ...createReviewData(),
+      generationBatches: [item],
+      tasks: [placeholder],
+    };
+    const updated = live.updateGenerationBatch(initial, item.id, detail);
+    expect(updated.tasks[0]).toMatchObject({
+      id: "pipeline-1",
+      syncUnavailable: true,
+      deliverableCount: 2,
+      credits: { charged: 2, refunded: 1 },
+    });
+    const primary = {
+      ...placeholder,
+      deliverableCount: 0,
+      progressTotal: 5,
+      progress: 2,
+      status: "running" as const,
+    };
+    const delivered = live.updateGenerationBatch(
+      { ...initial, tasks: [primary] },
+      item.id,
+      detail,
+    );
+    expect(delivered.tasks[0]).toMatchObject({
+      status: "running",
+      progress: 2,
+      progressTotal: 5,
+      deliverableCount: 2,
+      resultId: "asset-ok",
+      credits: { charged: 2, refunded: 1 },
+    });
+    const replaced = live.updateGenerationBatch(
+      delivered,
+      item.id,
+      batch({ tasks: [task({ result_asset_id: "new-asset" })] }),
+    );
+    expect(replaced.tasks[0]).toMatchObject({
+      id: "pipeline-1",
+      progress: 2,
+      resultId: "new-asset",
+      credits: { charged: 2, refunded: 1 },
+    });
+  });
+
+  it("无缓存直接交接时只读取一次历史首屏", async () => {
+    render(
+      <TaskRecordsPanel
+        handoffBatch={batch({ id: "batch-2" })}
+        onHandoffConsumed={vi.fn()}
+        userRole="customer"
+      />,
+    );
+    await screen.findByRole("button", { name: "打开批次 batch-1" });
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(1);
+    expect(api.getGenerationBatch).not.toHaveBeenCalled();
+  });
+
+  it("首次历史请求进行中收到交接，旧首屏落地后补读缺失批次", async () => {
+    let finish!: (value: api.GenerationBatchListPage) => void;
+    vi.mocked(api.listGenerationBatches)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        items: [listItem({ id: "batch-2" })],
+        next_cursor: null,
+      });
+    const props = { userRole: "customer" as const, onHandoffConsumed: vi.fn() };
+    const { rerender } = render(
+      <TaskRecordsPanel {...props} handoffBatch={null} />,
+    );
+    rerender(
+      <TaskRecordsPanel {...props} handoffBatch={batch({ id: "batch-2" })} />,
+    );
+    await act(async () => finish({ items: [listItem()], next_cursor: null }));
+    expect(
+      await screen.findByRole("button", { name: "打开批次 batch-2" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "打开批次 batch-1" }),
+    ).toBeInTheDocument();
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(2);
+  });
+
+  it("StrictMode 重挂载仍读取缺失的历史首屏", async () => {
+    renderWithUI(
+      <StrictMode>
+        <TestWorkspace>
+          <TaskRecordsPanel
+            handoffBatch={null}
+            onHandoffConsumed={vi.fn()}
+            userRole="customer"
+          />
+        </TestWorkspace>
+      </StrictMode>,
+    );
+    expect(
+      await screen.findByRole("button", { name: "打开批次 batch-1" }),
+    ).toBeInTheDocument();
+  });
+
+  it("慢轮询保留改名和删除，仍刷新其他批次、口播和复刻", async () => {
+    vi.mocked(api.listGenerationBatches).mockResolvedValue({
+      items: [
+        listItem(),
+        listItem({ id: "removed" }),
+        listItem({ id: "other" }),
+      ],
+      next_cursor: "next",
+    });
+    const page = await live.loadMoreGenerationTasks();
+    const oral = {
+      ...page.items[0],
+      id: "oral",
+      backendKind: "oral_task" as const,
+      batchId: undefined,
+    };
+    const replica = {
+      ...page.items[0],
+      id: "replica",
+      backendKind: "replica_pipeline" as const,
+      batchId: "different",
+      progressTotal: 5,
+    };
+    const start = {
+      ...createReviewData(),
+      tasks: [...page.items, oral, replica],
+      generationBatches: page.batches,
+      pagination: { generationTasks: { nextCursor: "next", total: 4 } },
+    };
+    const renamed = live.updateGenerationBatch(start, "batch-1", {
+      display_name: "新名称",
+    });
+    const current = live.updateGenerationBatch(renamed, "removed", null);
+    const fresh = {
+      tasks: start.tasks.map((row) => ({
+        ...row,
+        status: "completed" as const,
+      })),
+      generationBatches: page.batches.map((row) => ({
+        ...row,
+        display_name: "轮询返回",
+      })),
+      pagination: {
+        generationTasks: { nextCursor: null, total: 3 },
+        replicaTasks: { nextCursor: null, total: 1 },
+        oralTasks: { loaded: 1, total: 1 },
+      },
+      errors: [],
+    };
+    const merged = live.mergeTaskPoll(start, current, fresh);
+    expect(merged.generationBatches?.map((row) => row.display_name)).toEqual([
+      "新名称",
+      "轮询返回",
+    ]);
+    expect(merged.tasks.map((row) => row.id)).toEqual([
+      "batch-1",
+      "other",
+      "oral",
+      "replica",
+    ]);
+    expect(merged.tasks[0].title).toBe("新名称");
+    expect(merged.tasks.slice(1).map((row) => row.status)).toEqual([
+      "completed",
+      "completed",
+      "completed",
+    ]);
+    expect(merged.pagination?.generationTasks?.nextCursor).toBe("next");
+  });
+
+  it("历史首屏恢复后沿用轮询游标，详情回写不改变批次顺序", async () => {
+    const timer = vi.spyOn(window, "setInterval");
+    const initial = createReviewData();
+    vi.spyOn(live, "loadStudioData").mockResolvedValue({
+      ...initial,
+      tasks: [],
+      generationBatches: undefined,
+      pagination: { generationTasks: { nextCursor: null, total: 0 } },
+    });
+    const first = listItem();
+    const second = listItem({ id: "batch-2" });
+    const result = {
+      tasks: [],
+      errors: [],
+      generationBatches: [first, second],
+      pagination: {
+        generationTasks: { nextCursor: "third", total: 3 },
+        replicaTasks: { nextCursor: null, total: 0 },
+        oralTasks: { loaded: 0, total: 0 },
+      },
+    };
+    const reload = vi.spyOn(live, "reloadTasks").mockResolvedValue(result);
+    renderWithUI(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("tasks")}
+      />,
+    );
+    const open = await screen.findByRole("button", { name: "历史任务与下载" });
+    const poll = timer.mock.calls.find(
+      ([, delay]) => delay === 20_000,
+    )?.[0] as () => void;
+    await act(async () => poll());
+    let finish!: (value: typeof result) => void;
+    reload.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await act(async () => poll());
+    fireEvent.click(open);
+    await screen.findByLabelText("结果预览 task-ok");
+    await act(async () =>
+      finish({
+        ...result,
+        generationBatches: [
+          { ...first, display_name: "旧轮询名称" },
+          {
+            ...second,
+            display_name: "第二批已更新",
+            updated_at: "2026-08-16 10:01:00",
+          },
+        ],
+      }),
+    );
+    expect(
+      screen.getByRole("button", { name: "打开批次 batch-1" }),
+    ).toHaveTextContent("夏日咖啡馆口播复刻");
+    expect(
+      screen.getByRole("button", { name: "打开批次 batch-2" }),
+    ).toHaveTextContent("第二批已更新");
+    expect(
+      screen
+        .getAllByRole("button", { name: /^打开批次/ })
+        .map((button) => button.getAttribute("aria-label")),
+    ).toEqual(["打开批次 batch-1", "打开批次 batch-2"]);
+    expect(
+      screen.getByRole("button", { name: "加载更多任务记录" }),
+    ).toBeInTheDocument();
+  });
+
+  it("工作台收到首屏缺失的新批次时只补列表，继续展示交接详情", async () => {
+    const latest = batch({ tasks: [task({ id: "latest" })] });
+    vi.mocked(api.getGenerationBatch).mockResolvedValue(latest);
+    const initial = createReviewData();
+    const row = {
+      ...initial.tasks[0],
+      id: latest.id,
+      batchId: latest.id,
+      status: "uncertain" as const,
+    };
+    vi.spyOn(live, "loadStudioData").mockResolvedValue({
+      ...initial,
+      tasks: [row],
+      generationBatches: Array.from({ length: 40 }, (_, index) =>
+        listItem({ id: `old-${index}` }),
+      ),
+      pagination: {
+        generationTasks: { nextCursor: "next-after-40", total: 41 },
+      },
+    });
+    const { tasks: _tasks, ...entities } = initial;
+    vi.spyOn(live, "loadStudioEntities").mockResolvedValue(entities);
+    renderWithUI(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={{ ...createState("task-detail"), selectedTaskId: row.id }}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "核对任务状态" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "打开批次 batch-1" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByLabelText("结果预览 latest")).toBeInTheDocument();
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(1);
+    expect(api.getGenerationBatch).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "加载更多任务记录" }));
+    expect(
+      await screen.findByRole("button", { name: "打开批次 old-38" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "加载更多任务记录" }));
+    expect(
+      await screen.findByRole("button", { name: "打开批次 old-39" }),
+    ).toBeInTheDocument();
+    expect(api.listGenerationBatches).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "加载更多任务记录" }));
+    expect(api.listGenerationBatches).toHaveBeenLastCalledWith({
+      limit: 20,
+      cursor: "next-after-40",
+    });
+  });
+
+  it("详情返回 404 后，翻页更新列表不自动重启已停止的批次", async () => {
+    vi.mocked(api.getGenerationBatch).mockRejectedValue({ status: 404 });
+    vi.mocked(api.listGenerationBatches).mockResolvedValueOnce({
+      items: [listItem()],
+      next_cursor: "next",
+    });
+    render(
+      <TaskRecordsPanel
+        handoffBatch={null}
+        onHandoffConsumed={vi.fn()}
+        userRole="customer"
+      />,
+    );
+    expect(await screen.findByText(/该任务记录不存在/)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "打开批次 batch-1" }),
+    ).toBeNull();
+    vi.mocked(api.listGenerationBatches).mockResolvedValueOnce({
+      items: [listItem({ id: "batch-2" })],
+      next_cursor: null,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多任务记录" }));
+    await screen.findByRole("button", { name: "打开批次 batch-2" });
+    expect(api.getGenerationBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it("工作台从任务详情交接一份最新详情，保留批次列表和手动刷新", async () => {
+    const wallet = vi.spyOn(api, "getWallet").mockResolvedValue({
+      available_credits: 21,
+      reserved_credits: 0,
+      internal_unit_price_fen: 100,
+      min_recharge_fen: 100,
+      recharge_step_fen: 100,
+    });
+    const latest = batch({ tasks: [task({ id: "latest" })] });
+    vi.mocked(api.getGenerationBatch).mockResolvedValue(latest);
+    const initial = createReviewData();
+    const row = {
+      ...initial.tasks[0],
+      id: latest.id,
+      batchId: latest.id,
+      status: "uncertain" as const,
+    };
+    const load = vi.spyOn(live, "loadStudioData").mockResolvedValue({
+      ...initial,
+      tasks: [row],
+      generationBatches: [listItem()],
+      loading: false,
+    });
+    const { tasks: _tasks, ...entities } = initial;
+    const loadEntities = vi
+      .spyOn(live, "loadStudioEntities")
+      .mockResolvedValue(entities);
+    renderWithUI(
+      <StudioWorkspace
+        currentUser={{ ...reviewUser, role: "employee" }}
+        initialState={{ ...createState("task-detail"), selectedTaskId: row.id }}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "核对任务状态" }),
+    );
+    expect(await screen.findByLabelText("结果预览 latest")).toHaveAttribute(
+      "src",
+      "https://stage-preview/asset-ok",
+    );
+    expect(api.getGenerationBatch).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(loadEntities).toHaveBeenCalledTimes(1);
+    expect(wallet).toHaveBeenCalledTimes(2);
+    expect(api.listGenerationBatches).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: "打开批次 batch-1" }),
+    ).toHaveTextContent("夏日咖啡馆口播复刻");
+    vi.mocked(api.getGenerationBatch).mockResolvedValue(
+      batch({ tasks: [task({ id: "refreshed" })] }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(
+      await screen.findByLabelText("结果预览 refreshed"),
+    ).toBeInTheDocument();
+    expect(api.getGenerationBatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("工作台历史复用已加载批次，翻页期间改名、删除后旧响应不能回写", async () => {
+    const first = listItem();
+    const second = listItem({ id: "batch-2", project_name: "第二批" });
+    vi.mocked(api.listGenerationBatches).mockResolvedValue({
+      items: [first],
+      next_cursor: "next",
+      total: 2,
+    });
+    const page = await live.loadMoreGenerationTasks();
+    vi.mocked(api.listGenerationBatches).mockClear();
+    vi.mocked(api.getGenerationBatch).mockImplementation(async (id) =>
+      batch({ id }),
+    );
+    const initial = {
+      ...createReviewData(),
+      tasks: page.items,
+      generationBatches: page.batches,
+      pagination: {
+        generationTasks: { nextCursor: page.nextCursor, total: page.total },
+      },
+    };
+    const load = vi.spyOn(live, "loadStudioData").mockResolvedValue(initial);
+    renderWithUI(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("publishing")}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^(选择|更换)(发布)?成片$/ }),
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "历史任务与下载" }),
+    );
+    const card = await screen.findByRole("button", {
+      name: "打开批次 batch-1",
+    });
+    expect(card).toHaveTextContent("夏日咖啡馆口播复刻");
+    expect(api.listGenerationBatches).not.toHaveBeenCalled();
+    expect(api.getGenerationBatch).toHaveBeenCalledTimes(1);
+    let finish!: (page: api.GenerationBatchListPage) => void;
+    const more = () => {
+      vi.mocked(api.listGenerationBatches).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "加载更多任务记录" }));
+    };
+    more();
+    fireEvent.click(
+      within(card.closest("li") as HTMLElement).getByRole("button", {
+        name: "重命名",
+      }),
+    );
+    fireEvent.change(screen.getByLabelText("修改批次名称"), {
+      target: { value: "新名称" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await screen.findByRole("button", { name: "删除批次 新名称" });
+    await act(async () =>
+      finish({ items: [first, second], next_cursor: null }),
+    );
+    expect(
+      screen.getByRole("button", { name: "打开批次 batch-1" }),
+    ).toHaveTextContent("新名称");
+    more();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(screen.getByRole("button", { name: "删除批次 新名称" }));
+    await screen.findByRole("heading", { name: "还没有任务记录" });
+    await act(async () =>
+      finish({ items: [first, second], next_cursor: null }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "打开批次 batch-1" }),
+    ).toBeNull();
+    vi.mocked(api.listGenerationBatches).mockResolvedValue({
+      items: [second],
+      next_cursor: null,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "加载更多任务记录" }));
+    await screen.findByRole("button", { name: "打开批次 batch-2" });
+    expect(api.listGenerationBatches).toHaveBeenLastCalledWith({
+      limit: 20,
+      cursor: "next",
+    });
+    load.mockResolvedValue({ ...initial, tasks: [], generationBatches: [] });
+    fireEvent.click(screen.getByRole("button", { name: "返回新工作台" }));
+    await screen.findByRole("button", { name: "历史任务与下载" });
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it("历史面板基准：切换批次后只显示本批次的成片", async () => {
+    const ids = ["batch-1", "batch-2"];
+    vi.mocked(api.listGenerationBatches).mockResolvedValue({
+      items: ids.map((id) => listItem({ id })),
+      next_cursor: null,
+    });
+    vi.mocked(api.getGenerationBatch).mockImplementation(async (id) =>
+      batch({ id, tasks: [task({ id, result_asset_id: `asset-${id}` })] }),
+    );
+    render(
+      <TaskRecordsPanel
+        handoffBatch={null}
+        onHandoffConsumed={vi.fn()}
+        userRole="customer"
+      />,
+    );
+    await screen.findByLabelText("结果预览 batch-1");
+    const buttons = ids.map((id) =>
+      screen.getByRole("button", { name: `打开批次 ${id}` }),
+    );
+    await measureStudio(
+      "panel-switch",
+      async (index) => {
+        const selected = (index + 1) % 2;
+        const id = ids[selected];
+        await act(async () => buttons[selected].click());
+        expect(screen.getByLabelText(`结果预览 ${id}`)).toHaveAttribute(
+          "src",
+          `https://stage-preview/asset-${id}`,
+        );
+        expect(
+          screen.queryByLabelText(`结果预览 ${ids[1 - selected]}`),
+        ).toBeNull();
+      },
+      () => ({
+        details: vi.mocked(api.getGenerationBatch).mock.calls.length,
+        previews: vi.mocked(api.createGenerationResultPreviewUrl).mock.calls
+          .length,
+        lists: vi.mocked(api.listGenerationBatches).mock.calls.length,
+      }),
+    );
+  });
+
+  it("历史面板基准：从详情交接指定批次，手动刷新后更新成片", async () => {
+    const id = "batch-selected";
+    const selected = batch({ id, tasks: [task({ id: "selected" })] });
+    vi.mocked(api.getGenerationBatch).mockResolvedValue(selected);
+    const onHandoffConsumed = vi.fn();
+    let view: ReturnType<typeof render> | undefined;
+    await measureStudio(
+      "panel-handoff",
+      async () => {
+        view?.unmount();
+        const handoffBatch = await api.getGenerationBatch(id);
+        view = render(
+          <TaskRecordsPanel
+            handoffBatch={handoffBatch}
+            onHandoffConsumed={onHandoffConsumed}
+            userRole="customer"
+          />,
+        );
+        await act(async () => {});
+        expect(screen.getByLabelText("结果预览 selected")).toHaveAttribute(
+          "src",
+          "https://stage-preview/asset-ok",
+        );
+        expect(screen.queryByLabelText("结果预览 task-ok")).toBeNull();
+      },
+      () => ({
+        details: vi.mocked(api.getGenerationBatch).mock.calls.length,
+        previews: vi.mocked(api.createGenerationResultPreviewUrl).mock.calls
+          .length,
+        lists: vi.mocked(api.listGenerationBatches).mock.calls.length,
+        consumed: onHandoffConsumed.mock.calls.length,
+      }),
+    );
+    expect(onHandoffConsumed).toHaveBeenCalled();
+    vi.mocked(api.getGenerationBatch).mockResolvedValue(
+      batch({ id, tasks: [task({ id: "new-result" })] }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    expect(
+      await screen.findByLabelText("结果预览 new-result"),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("结果预览 selected")).toBeNull();
   });
 
   it("opens the newest batch on the result stage with automatic streaming preview", async () => {

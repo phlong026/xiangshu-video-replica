@@ -39,11 +39,13 @@ import {
   loadMoreReplicaTasks,
   loadStudioTaskDetail,
   loadTaskPreview,
+  mergeGenerationPage,
   readVideoDuration,
   removeStudioGenerationTask,
   renameStudioGenerationTask,
   retryStudioTask,
   studioVideoFromViral,
+  updateGenerationBatch,
   uploadWorkbenchSourceVideo,
 } from "./live";
 import {
@@ -1197,6 +1199,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     label: id === "全部" ? "全部类型" : id,
     count,
   }));
+  const generationRequest = useRef(0);
   const generationPage = data.pagination?.generationTasks;
   const replicaPage = data.pagination?.replicaTasks;
   const oralPage = data.pagination?.oralTasks;
@@ -1210,18 +1213,27 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     };
     setLoadingHistory(source);
     try {
-      const cursor =
-        source === "replica"
-          ? replicaPage?.nextCursor
-          : generationPage?.nextCursor;
-      const load =
-        source === "replica" ? loadMoreReplicaTasks : loadMoreGenerationTasks;
+      if (source === "generation") {
+        if (!generationPage?.nextCursor) return;
+        const request = ++generationRequest.current;
+        const page = await loadMoreGenerationTasks(generationPage.nextCursor);
+        if (currentAccount() && generationRequest.current === request) {
+          updateData((current) =>
+            current.pagination?.generationTasks?.nextCursor ===
+            generationPage.nextCursor
+              ? mergeGenerationPage(current, page, "append")
+              : current,
+          );
+        }
+        return;
+      }
       const result =
         source === "oral"
           ? oralPage &&
             oralPage.loaded < oralPage.total &&
             (await loadMoreOralTasks(oralPage.loaded))
-          : cursor && (await load(cursor));
+          : replicaPage?.nextCursor &&
+            (await loadMoreReplicaTasks(replicaPage.nextCursor));
       if (!result || !currentAccount()) return;
       const { items, ...page } = result;
       updateData((current) =>
@@ -1277,10 +1289,16 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     try {
       // 审核示例没有真实批次可隐藏，只做本地移除，保持与人物库删除一致。
       if (!review) await removeStudioGenerationTask(task);
-      updateData((current) => ({
-        ...current,
-        tasks: current.tasks.filter((item) => item.id !== task.id),
-      }));
+      if (task.backendKind === "generation_batch")
+        generationRequest.current += 1;
+      updateData((current) =>
+        task.backendKind === "generation_batch"
+          ? updateGenerationBatch(current, taskBackendId(task), null)
+          : {
+              ...current,
+              tasks: current.tasks.filter((item) => item.id !== task.id),
+            },
+      );
       setPendingRemoveId(undefined);
       notify("任务已从列表移除。");
     } catch (cause) {
@@ -1303,12 +1321,20 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     setRenameSavingId(task.id);
     try {
       const updated = await renameStudioGenerationTask(task, name);
-      updateData((current) => ({
-        ...current,
-        tasks: current.tasks.map((item) =>
-          item.id === task.id ? { ...item, title: updated.title } : item,
-        ),
-      }));
+      if (task.backendKind === "generation_batch")
+        generationRequest.current += 1;
+      updateData((current) =>
+        task.backendKind === "generation_batch"
+          ? updateGenerationBatch(current, taskBackendId(task), {
+              display_name: updated.title,
+            })
+          : {
+              ...current,
+              tasks: current.tasks.map((item) =>
+                item.id === task.id ? { ...item, title: updated.title } : item,
+              ),
+            },
+      );
       setRenamingId(null);
       setRenameDraft("");
       notify("视频名称已更新。");

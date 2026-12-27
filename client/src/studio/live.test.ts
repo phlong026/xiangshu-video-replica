@@ -181,7 +181,7 @@ describe("studioTaskStatus（FIX-01 批次展示态）", () => {
 describe("一键复刻任务进入统一任务列表", () => {
   it("翻页重复主任务按最新绑定更新，旧批次不补新批次的成片与费用", async () => {
     const pipeline = (await api.listReplicaPipelines()).items[0];
-    const [previous] = await reloadTasks(user);
+    const [previous] = await reloadTaskRows(user);
     const latest = {
       ...previous,
       batchId: "batch-2",
@@ -209,12 +209,12 @@ describe("一键复刻任务进入统一任务列表", () => {
   it("服务端收回项目访问后，列表和轮询都清除失效来源与首帧", async () => {
     const page = await api.listReplicaPipelines();
     const pipeline = page.items[0];
-    const [previous] = await reloadTasks(user);
+    const [previous] = await reloadTaskRows(user);
     api.listReplicaPipelines.mockResolvedValue({
       ...page,
       items: [{ ...pipeline, projectId: null, firstFrame: undefined }],
     });
-    const next = await reloadTasks(user);
+    const next = await reloadTaskRows(user);
     const merged = mergePolledTasks(
       [{ ...previous, sourceAssetId: "source", sourceFrameAssetId: "frame" }],
       next,
@@ -297,7 +297,7 @@ describe("一键复刻任务进入统一任务列表", () => {
       };
       const [current] = mergePolledTasks(
         [previous],
-        await reloadTasks(user, [previous]),
+        await reloadTaskRows(user, [previous]),
       );
       expect(current?.batchId).toBe("batch-2");
       expect(current?.resultId).toBeUndefined();
@@ -383,7 +383,7 @@ describe("一键复刻任务进入统一任务列表", () => {
       deliverableCount: 1,
       quantity: 1,
     };
-    const [stub] = await reloadTasks(user, [previous]);
+    const [stub] = await reloadTaskRows(user, [previous]);
     if (!stub) throw new Error("关联批次缺失");
     expect(stub).toMatchObject({
       batchId: "batch-2",
@@ -442,7 +442,7 @@ describe("一键复刻任务进入统一任务列表", () => {
           },
         ],
       });
-    const initial = await reloadTasks(user);
+    const initial = await reloadTaskRows(user);
     expect(initial).toHaveLength(1);
     expect(initial[0]).toMatchObject({
       status: "uncertain",
@@ -452,7 +452,7 @@ describe("一键复刻任务进入统一任务列表", () => {
     });
     const interrupted = mergePolledTasks(
       initial,
-      await reloadTasks(user, initial),
+      await reloadTaskRows(user, initial),
     );
     expect(interrupted).toEqual([
       {
@@ -464,7 +464,7 @@ describe("一键复刻任务进入统一任务列表", () => {
     ]);
     const expired = mergePolledTasks(
       interrupted,
-      await reloadTasks(user, interrupted),
+      await reloadTaskRows(user, interrupted),
     );
     expect(expired).toHaveLength(1);
     expect(expired[0]).toMatchObject({
@@ -488,8 +488,8 @@ describe("一键复刻任务进入统一任务列表", () => {
       .mockResolvedValue(batchPage);
     api.listReplicaPipelines.mockRejectedValue(new Error("复刻不可用"));
     api.listOralTasksPage.mockRejectedValue(new Error("口播不可用"));
-    await expect(reloadTasks(user)).rejects.toBe(failure);
-    const tasks = await reloadTasks(user);
+    await expect(reloadTaskRows(user)).rejects.toBe(failure);
+    const tasks = await reloadTaskRows(user);
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toMatchObject({ id: "batch-1", status: "running" });
     expect(api.listGenerationBatches).toHaveBeenCalledTimes(2);
@@ -498,7 +498,7 @@ describe("一键复刻任务进入统一任务列表", () => {
   });
 
   it("尚未创建成片批次也立即显示原视频标题和首帧进度", async () => {
-    const [task] = await reloadTasks(user);
+    const [task] = await reloadTaskRows(user);
 
     expect(task).toEqual(
       expect.objectContaining({
@@ -545,7 +545,7 @@ describe("一键复刻任务进入统一任务列表", () => {
       ],
     });
 
-    const [task] = await reloadTasks(user);
+    const [task] = await reloadTaskRows(user);
     expect(task).toMatchObject({
       status: "uncertain",
       progressLabel: label,
@@ -600,7 +600,7 @@ describe("一键复刻任务进入统一任务列表", () => {
       total: 1,
     });
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toEqual(
@@ -639,7 +639,7 @@ describe("一键复刻任务进入统一任务列表", () => {
       generationBatch([], { quantity: 2 }),
     );
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
     expect(tasks.map((task) => task.id)).toEqual([pipeline.id, other.id]);
     expect(tasks[0]).toMatchObject({
       createdByUserId: batch.created_by_user_id,
@@ -680,7 +680,7 @@ describe("一键复刻任务进入统一任务列表", () => {
     api.getGenerationBatch.mockResolvedValue(
       generationBatch([], { quantity: 2 }),
     );
-    const [listed] = await reloadTasks(user);
+    const [listed] = await reloadTaskRows(user);
     const detail = await loadStudioTaskDetail("replica_pipeline", pipeline.id);
     for (const task of [listed, detail])
       expect(task).toMatchObject({
@@ -753,7 +753,7 @@ describe("一键复刻任务进入统一任务列表", () => {
     });
     api.listReplicaPipelines.mockRejectedValue(new Error("暂未同步"));
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(tasks).toHaveLength(1);
     expect(tasks[0]).toEqual(
@@ -783,7 +783,7 @@ describe("一键复刻任务进入统一任务列表", () => {
       updatedAt: "2026-12-03T15:10:56Z",
     };
 
-    await expect(reloadTasks(user, [previous])).resolves.toEqual([
+    await expect(reloadTaskRows(user, [previous])).resolves.toEqual([
       { ...previous, syncUnavailable: true },
     ]);
   });
@@ -1167,6 +1167,10 @@ it("sameTasks 判定任务清单是否无实质变化（P1-3）", () => {
   ).toBe(false);
   expect(sameTasks([failed], [{ ...failed, credits: undefined }])).toBe(false);
 });
+
+async function reloadTaskRows(...args: Parameters<typeof reloadTasks>) {
+  return (await reloadTasks(...args)).tasks;
+}
 
 const user: CurrentUser = {
   id: "user-1",
@@ -2099,6 +2103,7 @@ describe("真实 Studio 只读适配器", () => {
       .mockResolvedValue({ items: [], total: 23 });
     const data = await loadStudioData(user, { includeViral: false });
     expect(data.tasks.map((task) => task.id)).toEqual(["batch-1"]);
+    expect(data.generationBatches).toEqual(batchPage.items);
     expect(data.errors).toEqual(["读取复刻任务失败：复刻仍不可用"]);
     expect(data.pagination).toMatchObject({
       generationTasks: { nextCursor: "batch-next", total: 21 },
@@ -2776,7 +2781,7 @@ describe("批次类型映射与取消", () => {
       },
     ] satisfies OralTaskRecord[]);
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(tasks).toEqual(
       expect.arrayContaining([
@@ -2807,7 +2812,7 @@ describe("批次类型映射与取消", () => {
     });
     api.listOralTasks.mockResolvedValue([]);
 
-    const tasks = await reloadTasks(user);
+    const tasks = await reloadTaskRows(user);
 
     expect(
       tasks.find((task) => task.id === "batch-with-credits")?.credits,
@@ -2841,7 +2846,7 @@ describe("批次类型映射与取消", () => {
       },
     ] satisfies OralTaskRecord[]);
 
-    await expect(reloadTasks(user)).resolves.toEqual([
+    await expect(reloadTaskRows(user)).resolves.toEqual([
       expect.objectContaining({
         backendKind: "oral_task",
         backendId: "oral-keep",
@@ -2878,7 +2883,7 @@ describe("批次类型映射与取消", () => {
         },
       ] as OralTaskRecord[]);
 
-      const [task] = await reloadTasks(user);
+      const [task] = await reloadTaskRows(user);
 
       expect(task).toEqual(
         expect.objectContaining({ status, backendStatus, retryAction }),
@@ -2908,7 +2913,7 @@ describe("批次类型映射与取消", () => {
       },
     ] as OralTaskRecord[]);
 
-    const [task] = await reloadTasks(user);
+    const [task] = await reloadTaskRows(user);
 
     expect(task.retryAction).toBe("archive-retry");
   });

@@ -79,6 +79,8 @@ import { hasRef2vaStructure } from "./referencePrompt";
 import { createDraft } from "./state";
 import {
   currentBatchResult,
+  hasGenerationResultSource,
+  isReplicaPrimary,
   mergeReplicaRefresh,
   mergeReplicaTask,
   mergeTaskPages,
@@ -1146,6 +1148,10 @@ async function loadGenerationTasks(previous: StudioTask[] = []) {
   }
   return {
     items,
+    generationBatches:
+      batchResult.status === "fulfilled"
+        ? batchResult.value.batches
+        : undefined,
     generationTasks: { nextCursor: page.nextCursor, total: page.total },
     replicaTasks: {
       nextCursor: replicaPage.nextCursor,
@@ -1181,6 +1187,7 @@ async function loadTasks(previous?: StudioTask[]) {
     errors.push(`读取口播任务失败：${errorText(oralResult.reason)}`);
   return {
     tasks: [...(generation?.items ?? []), ...(oral?.items ?? [])],
+    generationBatches: generation?.generationBatches,
     errors,
     pagination: {
       generationTasks: generation?.generationTasks ?? {
@@ -1196,8 +1203,8 @@ async function loadTasks(previous?: StudioTask[]) {
 export async function reloadTasks(
   _currentUser: CurrentUser,
   previous: StudioTask[] = [],
-): Promise<StudioTask[]> {
-  return (await loadTasks(previous)).tasks;
+) {
+  return loadTasks(previous);
 }
 
 /** 每轮最多补刷几条翻页加载出来的进行中任务，避免历史很多时一次打出一串请求。 */
@@ -1405,10 +1412,177 @@ export async function loadMoreGenerationTasks(cursor?: string) {
   const page = await listGenerationBatches(
     cursor ? { limit: 20, cursor } : { limit: 20 },
   );
+  const batches = Array.isArray(page.items) ? page.items : [];
   return {
-    items: page.items.map(studioTask),
-    nextCursor: page.next_cursor,
-    total: page.total ?? page.items.length,
+    items: batches.map(studioTask),
+    batches,
+    nextCursor: typeof page.next_cursor === "string" ? page.next_cursor : null,
+    total: page.total ?? batches.length,
+  };
+}
+
+function mergeGenerationBatches(
+  first: GenerationBatchListItem[],
+  tail: GenerationBatchListItem[],
+) {
+  const seen = new Set(first.map((item) => item.id));
+  return [...first, ...tail.filter((item) => !seen.has(item.id))];
+}
+
+// 保留请求期间改动的行。删除的行不再出现，其余首屏记录仍按原顺序更新。
+function reconcilePollRows<T extends { id: string }>(
+  start: T[],
+  current: T[],
+  fresh: T[],
+) {
+  if (start === current) return fresh;
+  const before = new Map(start.map((row) => [row.id, row]));
+  const now = new Map(current.map((row) => [row.id, row]));
+  return fresh.flatMap((row) => {
+    const latest = now.get(row.id);
+    if (latest === before.get(row.id)) return [row];
+    return latest ? [latest] : [];
+  });
+}
+
+export function mergeTaskPoll(
+  start: StudioData,
+  current: StudioData,
+  page: Awaited<ReturnType<typeof reloadTasks>>,
+) {
+  const fresh = reconcilePollRows(start.tasks, current.tasks, page.tasks);
+  const tasks = mergePolledTasks(current.tasks, fresh);
+  const previous = current.generationBatches;
+  const batches =
+    page.generationBatches &&
+    reconcilePollRows(
+      start.generationBatches ?? [],
+      previous ?? [],
+      page.generationBatches,
+    );
+  if (
+    sameTasks(current.tasks, tasks) &&
+    batches?.every(
+      (batch, index) =>
+        batch.id === previous?.[index]?.id &&
+        batch.updated_at === previous[index].updated_at,
+    ) !== false
+  )
+    return current;
+  return {
+    ...current,
+    tasks,
+    generationBatches: batches
+      ? mergeGenerationBatches(batches, previous ?? [])
+      : previous,
+    pagination:
+      batches && !previous
+        ? {
+            ...current.pagination,
+            generationTasks: page.pagination.generationTasks,
+          }
+        : current.pagination,
+  };
+}
+
+/** 仅历史面板保留批次行，任务中心继续按主任务折叠。 */
+export function mergeGenerationPage(
+  data: StudioData,
+  page: Awaited<ReturnType<typeof loadMoreGenerationTasks>>,
+  mode: "append" | "replace" | "refresh",
+) {
+  const previous = data.generationBatches ?? [];
+  const append = mode === "append";
+  const generationBatches = append
+    ? mergeGenerationBatches(previous, page.batches)
+    : mode === "refresh"
+      ? mergeGenerationBatches(page.batches, previous)
+      : page.batches;
+  return {
+    ...data,
+    generationBatches,
+    tasks: append
+      ? mergeTaskPages([...data.tasks, ...page.items], "history")
+      : mergePolledTasks(data.tasks, page.items),
+    pagination: {
+      ...data.pagination,
+      generationTasks:
+        mode === "refresh" && previous.length >= 20
+          ? data.pagination?.generationTasks
+          : { nextCursor: page.nextCursor, total: page.total },
+    },
+  };
+}
+
+/** 当前详情只覆盖同批次的运行字段，保留列表专有的项目、创建者和复刻关联。 */
+export function updateGenerationBatch(
+  data: StudioData,
+  id: string,
+  change: GenerationBatch | { display_name: string | null } | null,
+): StudioData {
+  const batches = data.generationBatches;
+  const item = batches?.find((row) => row.id === id);
+  const updated =
+    item &&
+    change &&
+    ("progress" in change
+      ? {
+          ...item,
+          status: change.status,
+          progress: change.progress,
+          tasks: change.tasks,
+          credits: change.credits ?? item.credits,
+          needs_attention_count: change.progress.counts.needs_attention,
+          has_results: change.tasks.some(hasGenerationResultSource),
+        }
+      : { ...item, display_name: change.display_name });
+  const detail = change && "progress" in change ? change : undefined;
+  const projection = updated
+    ? studioTask(updated)
+    : detail && studioTask(detail);
+  return {
+    ...data,
+    generationBatches: batches?.flatMap((row) =>
+      row.id !== id ? [row] : updated ? [updated] : [],
+    ),
+    tasks: data.tasks.flatMap((row) => {
+      const replica =
+        row.backendKind === "replica_pipeline" && row.batchId === id;
+      if (
+        !replica &&
+        (row.backendKind !== "generation_batch" || taskBackendId(row) !== id)
+      )
+        return [row];
+      if (isReplicaPrimary(row)) {
+        if (!detail || !projection) return [row];
+        // 主任务决定当前阶段，同批新详情决定可交付数量和成片，旧结果可能已被替换。
+        return [
+          {
+            ...mergeReplicaTask(row, projection),
+            deliverableCount: projection.deliverableCount,
+            resultId: projection.resultId,
+            credits: projection.credits ?? row.credits,
+          },
+        ];
+      }
+      if (!change) return [];
+      if (projection) {
+        if (updated) return [{ ...row, ...projection }];
+        return [
+          {
+            ...row,
+            ...projection,
+            id: row.id,
+            backendId: row.backendId,
+            backendKind: row.backendKind,
+            title: change.display_name ?? row.title,
+            submitted: row.submitted,
+            credits: projection.credits ?? row.credits,
+          },
+        ];
+      }
+      return [{ ...row, title: change.display_name ?? row.title }];
+    }),
   };
 }
 
@@ -1570,22 +1744,35 @@ async function retryOnce<T>(factory: () => Promise<T>): Promise<T> {
 
 export async function loadStudioData(
   _currentUser: CurrentUser,
+  options: Parameters<typeof loadStudioEntities>[0] = {},
+): Promise<StudioData> {
+  const [taskData, entities] = await Promise.all([
+    loadTasks(),
+    loadStudioEntities(options),
+  ]);
+  return {
+    ...entities,
+    tasks: taskData.tasks,
+    generationBatches: taskData.generationBatches,
+    errors: [...entities.errors, ...taskData.errors],
+    pagination: { ...entities.pagination, ...taskData.pagination },
+  };
+}
+
+export async function loadStudioEntities(
   options: {
     includeViral?: boolean;
     readHomepage?: typeof loadViralVideos;
   } = {},
-): Promise<StudioData> {
-  const [taskData, results] = await Promise.all([
-    loadTasks(),
-    Promise.allSettled([
-      retryOnce(loadProjects),
-      retryOnce(loadPeople),
-      retryOnce(getStudioStats),
-      options.includeViral === false
-        ? Promise.resolve({ videos: [], errors: [] })
-        : retryOnce(options.readHomepage ?? loadViralVideos),
-      retryOnce(loadVideoMaterialMetadata),
-    ]),
+): Promise<Omit<StudioData, "tasks" | "generationBatches">> {
+  const results = await Promise.allSettled([
+    retryOnce(loadProjects),
+    retryOnce(loadPeople),
+    retryOnce(getStudioStats),
+    options.includeViral === false
+      ? Promise.resolve({ videos: [], errors: [] })
+      : retryOnce(options.readHomepage ?? loadViralVideos),
+    retryOnce(loadVideoMaterialMetadata),
   ]);
   const [
     projectsResult,
@@ -1614,7 +1801,6 @@ export async function loadStudioData(
     errors.push(`读取人物失败：${errorText(peopleResult.reason)}`);
   }
   errors.push(...peopleData.errors);
-  errors.push(...taskData.errors);
   if (viralResult.status === "rejected") {
     errors.push(`读取爆款视频失败：${errorText(viralResult.reason)}`);
   } else {
@@ -1631,7 +1817,6 @@ export async function loadStudioData(
     videos: [],
     homepageVideos:
       viralResult.status === "fulfilled" ? viralResult.value.videos : [],
-    tasks: taskData.tasks,
     projects: projectData.projects,
     errors,
     loading: false,
@@ -1642,7 +1827,6 @@ export async function loadStudioData(
         total: peopleData.total,
       },
       scenes: {},
-      ...taskData.pagination,
     },
   };
 }

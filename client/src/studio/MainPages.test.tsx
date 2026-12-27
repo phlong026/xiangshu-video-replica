@@ -188,7 +188,8 @@ vi.mock("../api", async (importOriginal) => ({
   saveViralFavorite,
   removeViralFavorite,
 }));
-vi.mock("./live", () => ({
+vi.mock("./live", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./live")>()),
   loadTaskPreview,
   loadViralVideos,
   uploadWorkbenchSourceVideo,
@@ -3661,6 +3662,7 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreGenerationTasks.mockResolvedValue({
+      batches: [],
       items: [runningTask, queuedTask],
       nextCursor: null,
       total: 21,
@@ -3802,6 +3804,7 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreGenerationTasks.mockResolvedValue({
+      batches: [],
       items: [linkedBatchStub],
       nextCursor: null,
       total: 2,

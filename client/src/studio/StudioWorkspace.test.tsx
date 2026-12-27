@@ -113,7 +113,9 @@ const live = vi.hoisted(() => ({
   })),
   loadPersonAssets: vi.fn(),
   loadProjectDraft: vi.fn(),
-  reloadTasks: vi.fn(async (): Promise<unknown[]> => []),
+  reloadTasks: vi.fn(
+    async (): Promise<{ tasks: unknown[] }> => ({ tasks: [] }),
+  ),
   reloadStats: vi.fn(async (): Promise<unknown> => null),
   // C7 云端草稿：默认无草稿/空列表，具体用例再覆盖。
   loadCloudDraft: vi.fn(async (): Promise<unknown> => undefined),
@@ -1790,9 +1792,9 @@ describe("V1.4 workspace integration", () => {
       stats: null,
       tasks: [runningTask],
     });
-    live.reloadTasks.mockResolvedValue([
-      { ...runningTask, status: "completed" as const, progress: 100 },
-    ]);
+    live.reloadTasks.mockResolvedValue({
+      tasks: [{ ...runningTask, status: "completed" as const, progress: 100 }],
+    });
 
     render(
       <StudioWorkspace

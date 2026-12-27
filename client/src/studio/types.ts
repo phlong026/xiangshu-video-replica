@@ -1,5 +1,6 @@
 import type {
   CurrentUser,
+  GenerationBatchListItem,
   GenerationVersion,
   IndependentCapabilities,
   OralVoiceLanguage,
@@ -285,6 +286,8 @@ export type StudioData = {
   /** 独立的人工精选集合，普通榜单/解析结果不能替换它。 */
   homepageVideos?: StudioVideo[];
   tasks: StudioTask[];
+  /** 批次原始顺序与完整字段。复刻主任务折叠后仍可在历史面板查阅关联批次。 */
+  generationBatches?: GenerationBatchListItem[];
   projects: Project[];
   errors: string[];
   loading: boolean;
