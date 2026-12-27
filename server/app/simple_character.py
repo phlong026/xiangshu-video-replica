@@ -355,15 +355,11 @@ def store_simple_character_publication(
 
     validate_simple_character_source(source_content, source_content_type, display_name)
     crops = generation.cropped_views()
-    identity_id = str(uuid.uuid4())
-    persona_id = str(uuid.uuid4())
     object_keys: list[str] = []
     try:
-        source = _put_portrait(
-            storage, actor, identity_id, source_content, source_content_type, object_keys
+        return _put_initial_publication(
+            storage, actor, source_content, source_content_type, generation, crops, object_keys
         )
-        sheet = _put_sheet(storage, actor, identity_id, generation, object_keys)
-        views = _put_views(storage, actor, persona_id, generation.version_id, crops, object_keys)
     except (
         KeyError,
         OSError,
@@ -377,6 +373,23 @@ def store_simple_character_publication(
             "SIMPLE_CHARACTER_STORAGE_UNAVAILABLE",
             "人物素材写入素材库失败，请稍后重试。",
         ) from exc
+
+
+def _put_initial_publication(
+    storage: StorageAdapter,
+    actor: CurrentUser,
+    source_content: bytes,
+    source_content_type: str,
+    generation: PreparedSimpleCharacterGeneration,
+    crops: Mapping[PublishedCharacterViewType, bytes],
+    object_keys: list[str],
+) -> PreparedSimpleCharacterPublication:
+    identity_id, persona_id = str(uuid.uuid4()), str(uuid.uuid4())
+    source = _put_portrait(
+        storage, actor, identity_id, source_content, source_content_type, object_keys
+    )
+    sheet = _put_sheet(storage, actor, identity_id, generation, object_keys)
+    views = _put_views(storage, actor, persona_id, generation.version_id, crops, object_keys)
     return PreparedSimpleCharacterPublication(
         identity_id=identity_id,
         persona_id=persona_id,
@@ -444,30 +457,38 @@ def create_simple_character(
     validate_simple_character_source(source_content, source_content_type, display_name)
 
     now_iso = _utc_now_iso()
-    if prepared_publication is not None:
-        identity_id = prepared_publication.identity_id
-        persona_id = prepared_publication.persona_id
-        generation = prepared_publication.generation
-    else:
-        identity_id, persona_id = str(uuid.uuid4()), str(uuid.uuid4())
-        generation = prepared_generation or _generate_contact_sheet_content(
+    if prepared_publication is None and prepared_generation is None:
+        prepared_generation = _generate_contact_sheet_content(
             image_provider,
             source_content=source_content,
             source_content_type=source_content_type.split(";", 1)[0].strip().lower(),
         )
-    version_id = generation.version_id
     with _publication_write(
         storage, "SIMPLE_CHARACTER_CREATION_FAILED", "一键生成人物失败，请稍后重试。"
     ) as keys:
-        source = (
-            prepared_publication.source_asset
-            if prepared_publication
-            else _put_portrait(
-                storage, actor, identity_id, source_content, source_content_type, keys
+        if prepared_publication is None:
+            assert prepared_generation is not None
+            prepared_publication = _put_initial_publication(
+                storage,
+                actor,
+                source_content,
+                source_content_type,
+                prepared_generation,
+                prepared_generation.cropped_views(),
+                keys,
             )
-        )
+        else:
+            # 预存对象可跨事务传入，发布时仍需校验整图。
+            prepared_publication.generation.cropped_views()
+        identity_id = prepared_publication.identity_id
+        persona_id = prepared_publication.persona_id
+        generation = prepared_publication.generation
         source_asset_id = _store_source_asset(
-            conn, storage=storage, actor=actor, identity_id=identity_id, source=source
+            conn,
+            storage=storage,
+            actor=actor,
+            identity_id=identity_id,
+            source=prepared_publication.source_asset,
         )
         _insert_identity(
             conn,
@@ -497,26 +518,12 @@ def create_simple_character(
             source_asset_id=source_asset_id,
             source_sha256=hashlib.sha256(source_content).hexdigest(),
             prepared=prepared_publication,
-        )
-        write_audit(
-            conn,
-            actor=actor,
-            action="simple_character.create",
-            entity_type="character_version",
-            entity_id=version_id,
-            metadata={
-                "identity_id": identity_id,
-                "persona_id": persona_id,
-                "publication_hash": publication_hash,
-                "contact_sheet_asset_id": contact_sheet_asset_id,
-                **({"project_id": project_id} if project_id else {}),
-            },
-            commit=False,
+            project_id=project_id,
         )
         result = SimpleCharacterCreationResult(
             identity_id=identity_id,
             persona_id=persona_id,
-            character_version_id=version_id,
+            character_version_id=generation.version_id,
             publication_hash=publication_hash,
             contact_sheet_asset_id=contact_sheet_asset_id,
             generation_source=generation.contact_source,
@@ -1089,6 +1096,45 @@ class SimpleSceneLookEntry(SimpleSceneLookResult):
     published_at: str
 
 
+def _require_existing_identity(
+    conn: BusinessConnection, actor: CurrentUser, identity_id: str, *, scene: bool
+) -> BusinessRow:
+    identity = read_identity_row(conn, identity_id)
+    if actor.role != "admin" and str(identity["owner_user_id"]) != actor.id:
+        raise character_error(404, "PERSON_IDENTITY_NOT_FOUND", "人物身份不存在或不可用。")
+    if str(identity["status"]) == "ARCHIVED":
+        action = "新增场景造型" if scene else "重新生成"
+        raise character_error(409, "IDENTITY_ARCHIVED", f"已归档人物身份不能{action}。")
+    # 生成期间授权可能已过期。入库前复核，发布时仍要锁定并复核。
+    require_identity_active(identity)
+    return identity
+
+
+def _read_generation_source(
+    conn: BusinessConnection,
+    identity: BusinessRow,
+    source_asset_id_override: str | None,
+    *,
+    scene: bool,
+) -> tuple[str, BusinessRow]:
+    # Worker 使用受理时冻结的原照，避免排队期间补传新照改变发布来源。
+    source_asset_id = source_asset_id_override or identity["source_asset_id"]
+    source_asset = (
+        conn.execute(
+            "SELECT storage_uri, content_type, sha256 FROM assets WHERE id = %s",
+            (str(source_asset_id),),
+        ).fetchone()
+        if source_asset_id
+        else None
+    )
+    if source_asset is None:
+        action = "生成场景造型" if scene else "重新生成五视图"
+        raise character_error(
+            409, "SIMPLE_CHARACTER_SOURCE_MISSING", f"人物缺少原始授权照片，无法{action}。"
+        )
+    return str(source_asset_id), source_asset
+
+
 def regenerate_simple_character_contact_sheet(
     conn: BusinessConnection,
     *,
@@ -1111,36 +1157,10 @@ def regenerate_simple_character_contact_sheet(
     stay valid), while the library preview switches to the new version
     immediately because it always shows the latest published version.
     """
-    identity = read_identity_row(conn, identity_id)
-    if actor.role != "admin" and str(identity["owner_user_id"]) != actor.id:
-        raise character_error(
-            404,
-            "PERSON_IDENTITY_NOT_FOUND",
-            "人物身份不存在或不可用。",
-        )
-    if str(identity["status"]) == "ARCHIVED":
-        raise character_error(409, "IDENTITY_ARCHIVED", "已归档人物身份不能重新生成。")
-    # 付费出图与发布之间可能隔着几十秒到几分钟的排队与生成；这里再复核一次，
-    # 调用返回后才失效的任务停止发布，成本已在任务层记录。
-    require_identity_active(identity)
-
-    # Worker 路径把受理那一刻的原照 ID 冻结在任务里；排队期间管理员补传新照
-    # 不应改变这次发布所用原照。同步路径沿用身份当前原照。
-    source_asset_id = source_asset_id_override or identity["source_asset_id"]
-    source_asset = (
-        conn.execute(
-            "SELECT storage_uri, content_type, sha256 FROM assets WHERE id = %s",
-            (str(source_asset_id),),
-        ).fetchone()
-        if source_asset_id
-        else None
+    identity = _require_existing_identity(conn, actor, identity_id, scene=False)
+    source_asset_id, source_asset = _read_generation_source(
+        conn, identity, source_asset_id_override, scene=False
     )
-    if source_asset is None:
-        raise character_error(
-            409,
-            "SIMPLE_CHARACTER_SOURCE_MISSING",
-            "人物缺少原始授权照片，无法重新生成五视图。",
-        )
 
     personas = conn.execute(
         """
@@ -1181,8 +1201,6 @@ def regenerate_simple_character_contact_sheet(
             "SIMPLE_CHARACTER_VERSION_MISSING",
             "人物没有可用的角色版本，请重新创建。",
         )
-    persona_snapshot_json = str(baseline["persona_snapshot_json"])
-    previous_version_id = str(baseline["id"])
 
     if source_content_override is None:
         source_content_override = _read_original(storage, source_asset)
@@ -1195,7 +1213,6 @@ def regenerate_simple_character_contact_sheet(
         .strip()
         .lower(),
     )
-    version_id = generation.version_id
     with _publication_write(
         storage, "SIMPLE_CHARACTER_REGENERATION_FAILED", "重新生成五视图失败，请稍后重试。"
     ) as keys:
@@ -1209,32 +1226,16 @@ def regenerate_simple_character_contact_sheet(
             persona_id=persona_id,
             now_iso=now_iso,
             generation=generation,
-            source_asset_id=str(source_asset_id),
+            source_asset_id=source_asset_id,
             source_sha256=str(source_asset["sha256"]),
             version_number=next_version_number,
-            previous_snapshot=persona_snapshot_json,
-        )
-        write_audit(
-            conn,
-            actor=actor,
-            action="simple_character.regenerate",
-            entity_type="character_version",
-            entity_id=version_id,
-            metadata={
-                "identity_id": identity_id,
-                "persona_id": persona_id,
-                "previous_version_id": previous_version_id,
-                "version_number": next_version_number,
-                "publication_hash": publication_hash,
-                "contact_sheet_asset_id": contact_sheet_asset_id,
-            },
-            commit=False,
+            baseline=baseline,
         )
         result = SimpleCharacterRegenerationResult(
             identity_id=identity_id,
             persona_id=persona_id,
-            character_version_id=version_id,
-            previous_version_id=previous_version_id,
+            character_version_id=generation.version_id,
+            previous_version_id=str(baseline["id"]),
             version_number=next_version_number,
             publication_hash=publication_hash,
             contact_sheet_asset_id=contact_sheet_asset_id,
@@ -1261,12 +1262,7 @@ def create_simple_scene_look(
     before_commit: Callable[[SimpleSceneLookResult], None] | None = None,
 ) -> SimpleSceneLookResult:
     """Generate, auto-approve and publish one scene-specific appearance."""
-    identity = read_identity_row(conn, identity_id)
-    if actor.role != "admin" and str(identity["owner_user_id"]) != actor.id:
-        raise character_error(404, "PERSON_IDENTITY_NOT_FOUND", "人物身份不存在或不可用。")
-    if str(identity["status"]) == "ARCHIVED":
-        raise character_error(409, "IDENTITY_ARCHIVED", "已归档人物身份不能新增场景造型。")
-    require_identity_active(identity)
+    identity = _require_existing_identity(conn, actor, identity_id, scene=True)
 
     clean_name = required_text(scene_name, "SCENE_LOOK_NAME_REQUIRED", "场景名称不能为空。")
     clean_scene = required_text(
@@ -1279,17 +1275,9 @@ def create_simple_scene_look(
         "SCENE_LOOK_COSTUME_REQUIRED",
         "服装描述不能为空。",
     )
-    source_asset_id = source_asset_id_override or identity["source_asset_id"]
-    source_asset = conn.execute(
-        "SELECT storage_uri, content_type, sha256 FROM assets WHERE id = %s",
-        (str(source_asset_id),),
-    ).fetchone()
-    if source_asset is None:
-        raise character_error(
-            409,
-            "SIMPLE_CHARACTER_SOURCE_MISSING",
-            "人物缺少原始授权照片，无法生成场景造型。",
-        )
+    source_asset_id, source_asset = _read_generation_source(
+        conn, identity, source_asset_id_override, scene=True
+    )
 
     if prepared_generation is None:
         source_content = _read_original(storage, source_asset)
@@ -1303,7 +1291,6 @@ def create_simple_scene_look(
         )
 
     persona_id = str(uuid.uuid4())
-    version_id = prepared_generation.version_id
     now_iso = _utc_now_iso()
     with _publication_write(
         storage, "SCENE_LOOK_CREATION_FAILED", "场景造型生成失败，请稍后重试。"
@@ -1327,28 +1314,14 @@ def create_simple_scene_look(
             persona_id=persona_id,
             now_iso=now_iso,
             generation=prepared_generation,
-            source_asset_id=str(source_asset_id),
+            source_asset_id=source_asset_id,
             source_sha256=str(source_asset["sha256"]),
-            scene=True,
-        )
-        write_audit(
-            conn,
-            actor=actor,
-            action="simple_character.scene_look.create",
-            entity_type="character_version",
-            entity_id=version_id,
-            metadata={
-                "identity_id": identity_id,
-                "persona_id": persona_id,
-                "scene_name": clean_name,
-                "publication_hash": publication_hash,
-            },
-            commit=False,
+            scene_name=clean_name,
         )
         result = SimpleSceneLookResult(
             identity_id=identity_id,
             persona_id=persona_id,
-            character_version_id=version_id,
+            character_version_id=prepared_generation.version_id,
             scene_name=clean_name,
             scene_description=clean_scene,
             costume_description=clean_costume,
@@ -3122,17 +3095,18 @@ def _deliver_version(
     source_asset_id: str,
     source_sha256: str,
     prepared: PreparedSimpleCharacterPublication | None = None,
-    previous_snapshot: str | None = None,
+    baseline: BusinessRow | None = None,
     version_number: int = 1,
-    scene: bool = False,
+    scene_name: str | None = None,
+    project_id: str | None = None,
 ) -> tuple[str, str, tuple[SimpleCharacterView, ...]]:
     """首版、重生与场景造型共用一次版本写入、审批与发布，事务由调用方持有。"""
-    if previous_snapshot is None:
+    if baseline is None:
         persona_row = conn.execute(
             "SELECT * FROM character_personas WHERE id = %s", (persona_id,)
         ).fetchone()
         if persona_row is None:
-            if scene:
+            if scene_name is not None:
                 raise character_error(
                     500, "SCENE_LOOK_PERSONA_MISSING", "场景造型写入失败，请重试。"
                 )
@@ -3141,7 +3115,7 @@ def _deliver_version(
             )
         persona_snapshot_json = encode_json(persona_snapshot(persona_row))
     else:
-        persona_snapshot_json = previous_snapshot
+        persona_snapshot_json = str(baseline["persona_snapshot_json"])
     version_id = generation.version_id
     provider_name, model = "local_simple_upload", "deterministic-v1"
     if generation.contact_source == "image_provider":
@@ -3173,9 +3147,8 @@ def _deliver_version(
             now_iso,
         ),
     )
-    crops = generation.cropped_views()
     if prepared is None:
-        views = _put_views(storage, actor, persona_id, version_id, crops, keys)
+        views = _put_views(storage, actor, persona_id, version_id, generation.cropped_views(), keys)
     else:
         views = prepared.views
         if tuple(view.view_type for view in views) != tuple(CHARACTER_PUBLISHED_VIEW_TYPES):
@@ -3189,7 +3162,7 @@ def _deliver_version(
     contact_sheet_asset_id = _store_contact_sheet_asset(
         conn, actor, identity_id, version_id, generation.contact_source, sheet
     )
-    if scene or previous_snapshot is not None:
+    if scene_name is not None or baseline is not None:
         # 使用既有人物时，生成期间可能已撤权。进入发布前仍需锁定并复核。
         _lock_identity_for_publication(conn, identity_id)
     publication_hash = _publish_views(
@@ -3202,6 +3175,33 @@ def _deliver_version(
         generation_source=generation.contact_source,
         now_iso=now_iso,
         scene_quality=generation.scene_quality,
+    )
+    metadata: dict[str, object] = {
+        "identity_id": identity_id,
+        "persona_id": persona_id,
+        "publication_hash": publication_hash,
+    }
+    if scene_name is not None:
+        action = "simple_character.scene_look.create"
+        metadata["scene_name"] = scene_name
+    else:
+        metadata["contact_sheet_asset_id"] = contact_sheet_asset_id
+        if baseline is not None:
+            action = "simple_character.regenerate"
+            metadata["previous_version_id"] = str(baseline["id"])
+            metadata["version_number"] = version_number
+        else:
+            action = "simple_character.create"
+            if project_id:
+                metadata["project_id"] = project_id
+    write_audit(
+        conn,
+        actor=actor,
+        action=action,
+        entity_type="character_version",
+        entity_id=version_id,
+        metadata=metadata,
+        commit=False,
     )
     return (
         publication_hash,

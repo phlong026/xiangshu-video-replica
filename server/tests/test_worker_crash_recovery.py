@@ -1620,6 +1620,9 @@ class _StepwiseMetasoProvider(MetasoH3Provider):
         self.submit_count = 0
         self.query_count = 0
 
+    def create_image_to_video(self, request: dict[str, Any]) -> Any:
+        raise AssertionError("真实视频任务必须先持久化回执再由下一轮查询")
+
     def submit_image_to_video(self, request: dict[str, Any]) -> str:
         self.submit_count += 1
         provider_task_id = "provider-stepwise-1"
@@ -1651,6 +1654,7 @@ def test_pg_worker_persists_provider_id_and_resumes_without_resubmit(
     """
 
     _seed(fair_state, user_ids=["u1"], tasks_per_user=1, wallet_credits=1000)
+    _seed_reserved(fair_state, task_id="task-u1-0", available_credits=999, reserved_credits=1)
     storage = FakeStorageAdapter(provider="cos", bucket="bucket")
     provider = _StepwiseMetasoProvider()
 
@@ -1668,6 +1672,7 @@ def test_pg_worker_persists_provider_id_and_resumes_without_resubmit(
             "SELECT status, provider_task_id FROM generation_tasks WHERE id = 'task-u1-0'"
         ).fetchone()
         assert row == ("RUNNING", "provider-stepwise-1")
+        assert (provider.submit_count, provider.query_count) == (1, 0)
         pg.execute("UPDATE generation_tasks SET next_poll_at = now() WHERE id = 'task-u1-0'")
 
     assert (
@@ -1724,6 +1729,9 @@ def test_pg_worker_persists_provider_id_and_resumes_without_resubmit(
         assert pg.execute(
             "SELECT quality_status FROM generation_tasks WHERE id = 'task-u1-0'"
         ).fetchone() == ("NOT_REQUIRED",)
+    assert (provider.submit_count, provider.query_count) == (1, 2)
+    assert _billing_rows(fair_state, "task-u1-0") == [("RESERVE", 1), ("SETTLE", 1)]
+    assert _cursor_count(fair_state, "u1") == 0
 
 
 @pytest.mark.parametrize(
@@ -1748,7 +1756,7 @@ def test_pg_saved_video_result_finishes_without_provider_or_quality_credentials(
     monkeypatch.setattr("app.generation_worker.h3_provider_for_task", reject_processing)
     monkeypatch.setattr(FakeStorageAdapter, "get_object", reject_processing)
     monkeypatch.setattr(FakeStorageAdapter, "put_object", reject_processing)
-    monkeypatch.setattr("app.generation.h3_audio_quality", reject_processing)
+    monkeypatch.setattr("subprocess.run", reject_processing)
     assert (
         run_pg_worker_once(
             worker_id="saved-result",

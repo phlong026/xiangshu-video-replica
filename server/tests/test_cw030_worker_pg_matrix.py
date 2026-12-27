@@ -625,11 +625,11 @@ def test_first_frame_expiry_scan_does_not_steal_a_new_lease(
         result_json=_FIRST_FRAME_CHECKPOINT_JSON,
     )
     _expire_running_lease(pg_state, "first_frame_tasks", "ff-race")
-    check = image_tasks._has_recoverable_first_frame_checkpoint
+    check = image_tasks._read_first_frame_result
     claims = []
 
-    def concurrent_claim(payload: object) -> bool:
-        monkeypatch.setattr(image_tasks, "_has_recoverable_first_frame_checkpoint", check)
+    def concurrent_claim(payload: object) -> image_tasks._FirstFrameResult:
+        monkeypatch.setattr(image_tasks, "_read_first_frame_result", check)
         with psycopg.connect(pg_state) as other:
             other.execute("SET LOCAL lock_timeout = '1s'")
             claims.append(
@@ -637,7 +637,7 @@ def test_first_frame_expiry_scan_does_not_steal_a_new_lease(
             )
         return check(payload)
 
-    monkeypatch.setattr(image_tasks, "_has_recoverable_first_frame_checkpoint", concurrent_claim)
+    monkeypatch.setattr(image_tasks, "_read_first_frame_result", concurrent_claim)
     with pg_transaction() as raw:
         claims.append(acquire_first_frame_task(BusinessConnection.postgres(raw), worker_id="a"))
     assert len(claims) == 2
@@ -2423,8 +2423,7 @@ def test_first_frame_async_receipt_is_fenced_and_resumes_original_task(pg_state)
     import json
 
     from app.image_tasks import (
-        _first_frame_checkpoint_candidates,
-        _parse_first_frame_submission,
+        _read_first_frame_result,
         record_image_task_provider,
         save_first_frame_provider_submission,
     )
@@ -2450,8 +2449,9 @@ def test_first_frame_async_receipt_is_fenced_and_resumes_original_task(pg_state)
             conn, lease=lease, submission=receipt, cost_record_id="cost-original"
         )
     row = _rows(pg_state, "SELECT result_json FROM first_frame_tasks WHERE id='ff-1'")[0]
-    assert _first_frame_checkpoint_candidates(row) == []
-    assert _parse_first_frame_submission(row["result_json"])["cost_record_id"] == "cost-original"
+    result = _read_first_frame_result(row["result_json"])
+    assert result.ready_candidates() == []
+    assert result.submission is not None and result.submission["cost_record_id"] == "cost-original"
     _expire_running_lease(pg_state, "first_frame_tasks", "ff-1")
     with pg_transaction() as raw:
         resumed = acquire_first_frame_task(BusinessConnection.postgres(raw), worker_id="worker-b")
@@ -2465,6 +2465,45 @@ def test_first_frame_async_receipt_is_fenced_and_resumes_original_task(pg_state)
             )
     row = _rows(pg_state, "SELECT result_json FROM first_frame_tasks WHERE id='ff-1'")[0]
     assert json.loads(row["result_json"])["provider_submission"]["task_id"] == "vendor-1"
+
+
+def test_first_frame_reclaim_keeps_both_receipt_and_archived_candidate(pg_state: str) -> None:
+    from app.first_frames import GeneratedImage
+    from app.image_tasks import (
+        _read_first_frame_result,
+        save_first_frame_task_checkpoint,
+    )
+
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-1")
+    lease = _claim_first_frame_with_receipt(pg_state, "ff-1")
+    candidate = _candidate("saved")
+    with pg_transaction() as raw:
+        save_first_frame_task_checkpoint(
+            BusinessConnection.postgres(raw),
+            lease=lease,
+            candidates=[
+                GeneratedImage(
+                    content=b"candidate",
+                    content_type="image/png",
+                    stored_candidate=candidate,
+                    quality_attempt=1,
+                )
+            ],
+        )
+    _expire_running_lease(pg_state, "first_frame_tasks", "ff-1")
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        resumed = acquire_first_frame_task(conn, worker_id="worker-b")
+        assert resumed is not None and resumed.attempt == 2 and not resumed.fresh_submission
+        with pytest.raises(RuntimeError, match="lease was lost"):
+            save_first_frame_task_checkpoint(conn, lease=lease, candidates=[])
+        row = conn.execute("SELECT result_json FROM first_frame_tasks WHERE id='ff-1'").fetchone()
+        result = _read_first_frame_result(row["result_json"])
+        assert result.ready_candidates() == [{**candidate, "quality_attempt": 1}]
+        receipt = result.submission
+        assert receipt is not None and receipt["task_id"] == "vendor-unusable-1"
+        assert receipt["cost_record_id"] == "cost-rec-unusable"
 
 
 def _seed_source_frame_asset(dsn: str, asset_id: str = "source-asset") -> None:
@@ -3600,7 +3639,7 @@ def test_unusable_first_frame_result_requeues_a_manual_task_once(pg_state: str) 
     留到重试出结果再结算，客户不会被重复扣费。生产上手动任务遇到这类失败后，
     客户重新发起的两次两次都成，所以值得自动试一次。
     """
-    from app.image_tasks import _first_frame_checkpoint_candidates
+    from app.image_tasks import _read_first_frame_result
 
     _seed_base(pg_state)
     _seed_image_task(pg_state, table="first_frame_tasks", task_id="ff-unusable-a")
@@ -3651,7 +3690,10 @@ def test_unusable_first_frame_result_requeues_a_manual_task_once(pg_state: str) 
         saved = conn.execute(
             "SELECT result_json FROM first_frame_tasks WHERE id = %s", (retry.id,)
         ).fetchone()
-        assert _first_frame_checkpoint_candidates(saved, fresh_submission=True) == []
+        assert (
+            _read_first_frame_result(saved["result_json"]).ready_candidates(fresh_submission=True)
+            == []
+        )
 
 
 @pytest.mark.parametrize(
@@ -3893,7 +3935,7 @@ def test_character_sheet_rate_limit_requeues_until_attempts_exhausted(pg_state: 
 
 
 def test_first_frame_rate_limit_cannot_discard_an_unknown_or_invalid_receipt() -> None:
-    from app.image_tasks import _first_frame_checkpoint_candidates
+    from app.image_tasks import _read_first_frame_result
 
     binding = {"execution": {"provider": "apilio", "model": "gpt-image-2"}}
     for rate_limited, payload in (
@@ -3902,8 +3944,8 @@ def test_first_frame_rate_limit_cannot_discard_an_unknown_or_invalid_receipt() -
         (True, {**binding, "checkpoint": {}}),
     ):
         with pytest.raises(HTTPException) as error:
-            _first_frame_checkpoint_candidates(
-                {"result_json": json.dumps(payload)}, fresh_submission=rate_limited
+            _read_first_frame_result(json.dumps(payload)).ready_candidates(
+                fresh_submission=rate_limited
             )
         assert error.value.detail["code"] == "FIRST_FRAME_CHECKPOINT_INVALID"
 
@@ -3984,6 +4026,61 @@ def test_character_sheet_transport_outage_stays_uncertain(pg_state: str) -> None
     )[0]
     assert row["status"] == "SUBMISSION_UNCERTAIN"
     assert row["error_code"] == "IMAGE_TASK_SUBMISSION_UNCERTAIN"
+
+
+def test_character_sheet_create_lost_lease_rolls_back_version_and_preserves_upload(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import image_tasks
+    from app.auth import CurrentUser
+    from app.character_image_generation import deterministic_png
+    from app.first_frames import FakeFirstFrameQualityInspector, FakeImageProvider
+
+    _seed_base(pg_state)
+    _seed_image_task(pg_state, table="character_sheet_tasks", task_id="cs-1")
+    source = deterministic_png(b"portrait")
+    storage = FakeStorageAdapter(provider="fake", bucket="sf-uploads")
+    storage.put_object("identity-owned.png", source, content_type="image/png")
+    with pg_transaction() as raw:
+        lease = acquire_character_sheet_task(BusinessConnection.postgres(raw), worker_id="worker-a")
+    assert lease is not None
+    prepared = image_tasks.CharacterSheetTaskPrepared(
+        lease=lease,
+        actor=CurrentUser(id="u1", username="u1", display_name="User One", role="employee"),
+        operation="CREATE",
+        project_id=None,
+        identity_id=None,
+        display_name="张工",
+        persona_name="张工",
+        scene_description=None,
+        costume_description=None,
+        source_content=source,
+        source_content_type="image/png",
+        source_storage_key="identity-owned.png",
+        provider=FakeImageProvider(),
+        quality_inspector=FakeFirstFrameQualityInspector(),
+    )
+    generation = image_tasks.perform_character_sheet_task(prepared)
+    publish = image_tasks._publish_image_result
+
+    def lose_lease(conn: BusinessConnection, *args: Any, **kwargs: Any) -> None:
+        conn.execute("UPDATE character_sheet_tasks SET attempt=attempt+1 WHERE id='cs-1'")
+        publish(conn, *args, **kwargs)
+
+    monkeypatch.setattr(image_tasks, "_publish_image_result", lose_lease)
+    with pytest.raises((HTTPException, RuntimeError)) as error, pg_transaction() as raw:
+        image_tasks.complete_character_sheet_task(
+            BusinessConnection.postgres(raw),
+            prepared=prepared,
+            generation=generation,
+            storage=storage,
+        )
+    assert "lease was lost" in str(error.value.__cause__ or error.value)
+    assert _one(pg_state, "SELECT count(*) FROM character_versions") == 0
+    assert _one(pg_state, "SELECT count(*) FROM assets") == 0
+    assert _one(pg_state, "SELECT status FROM character_sheet_tasks") == "RUNNING"
+    assert set(storage._objects) == {"identity-owned.png"}
+    assert storage.get_object("identity-owned.png") == source
 
 
 def test_character_sheet_expired_authorization_stops_before_paid_call_and_releases_reservation(

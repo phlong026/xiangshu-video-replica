@@ -2128,18 +2128,35 @@ def perform_first_frame_generation(
             heartbeat=heartbeat,
         )
     else:
-        generated = edit_once_with_retry(
-            provider,
-            model=work.model,
-            prompt=work.effective_prompt,
-            source_image=work.source_image,
-            character_reference_images=work.reference_images,
-            quantity=work.quantity,
-            max_attempts=1,
-            aspect_ratio=getattr(work, "aspect_ratio", None),
-            before_provider_call=before_paid_call,
-            after_provider_call=after_provider_call,
-        )
+        # 只有任务层能依据回执和拒绝原因判定是否允许再付费。
+        try:
+            before_paid_call()
+            if isinstance(provider, ApilioImageProvider):
+                generated = provider.edit(
+                    model=work.model,
+                    prompt=work.effective_prompt,
+                    source_image=work.source_image,
+                    character_reference_images=work.reference_images,
+                    output_count=work.quantity,
+                    aspect_ratio=getattr(work, "aspect_ratio", None)
+                    or image_aspect_ratio(work.source_image),
+                )
+            else:
+                generated = provider.edit(
+                    model=work.model,
+                    prompt=work.effective_prompt,
+                    source_image=work.source_image,
+                    character_reference_images=work.reference_images,
+                    output_count=work.quantity,
+                )
+            if after_provider_call is not None:
+                after_provider_call()
+        except ImageProviderFailed as exc:
+            raise first_frame_error(
+                502,
+                "FIRST_FRAME_PROVIDER_FAILED",
+                "The image provider could not generate a first frame.",
+            ) from exc
     if on_generated_images is not None:
         on_generated_images(len(generated))
     if len(generated) != work.quantity or any(
@@ -3238,64 +3255,6 @@ def generate_scene_async(
             pass
         time.sleep(5)
     raise RetryableImageProviderFailed("Apilio task polling timed out; receipt retained")
-
-
-def edit_once_with_retry(
-    provider: ImageProvider,
-    *,
-    model: FirstFrameModel,
-    prompt: str,
-    source_image: ImageInput,
-    character_reference_images: list[ImageInput],
-    quantity: int,
-    max_attempts: int = 2,
-    aspect_ratio: str | None = None,
-    before_provider_call: Callable[[], None] | None = None,
-    after_provider_call: Callable[[], None] | None = None,
-) -> list[GeneratedImage]:
-    for attempt in range(max_attempts):
-        try:
-            if before_provider_call is not None:
-                before_provider_call()
-            if isinstance(provider, ApilioImageProvider):
-                generated = provider.edit(
-                    model=model,
-                    prompt=prompt,
-                    source_image=source_image,
-                    character_reference_images=character_reference_images,
-                    output_count=quantity,
-                    aspect_ratio=aspect_ratio or image_aspect_ratio(source_image),
-                )
-            else:
-                generated = provider.edit(
-                    model=model,
-                    prompt=prompt,
-                    source_image=source_image,
-                    character_reference_images=character_reference_images,
-                    output_count=quantity,
-                )
-            if after_provider_call is not None:
-                after_provider_call()
-            return generated
-        except RetryableImageProviderFailed as exc:
-            if attempt + 1 < max_attempts and after_provider_call is not None:
-                # A retryable provider response is known and the helper owns
-                # the safe retry. Only the final unresolved call stays marked
-                # as uncertain for the durable task state machine.
-                after_provider_call()
-            if attempt + 1 == max_attempts:
-                raise first_frame_error(
-                    502,
-                    "FIRST_FRAME_PROVIDER_FAILED",
-                    "The image provider could not generate a first frame.",
-                ) from exc
-        except ImageProviderFailed as exc:
-            raise first_frame_error(
-                502,
-                "FIRST_FRAME_PROVIDER_FAILED",
-                "The image provider could not generate a first frame.",
-            ) from exc
-    raise AssertionError("image provider retry loop must return or raise")
 
 
 def normalize_prompt(

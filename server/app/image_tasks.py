@@ -188,61 +188,70 @@ def canonical_request_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _first_frame_checkpoint_candidates(
-    row: BusinessRow, *, fresh_submission: bool = False
-) -> list[dict[str, object]]:
-    raw = row["result_json"]
-    if raw is None:
-        return []
-    candidates = _parse_first_frame_checkpoint(raw)
-    if candidates is None and _parse_first_frame_submission(raw) is not None:
-        return []
-    if candidates is None and fresh_submission:
+@dataclass(frozen=True)
+class _FirstFrameResult:
+    """每次读任务行独立解析，重新领租或保存检查点时须以当前行重新判断。"""
+
+    payload: dict[str, object]
+    candidates: list[dict[str, object]] | None
+    submission: dict[str, object] | None
+    missing: bool
+
+    def ready_candidates(self, *, fresh_submission: bool = False) -> list[dict[str, object]]:
+        if self.candidates is not None:
+            return self.candidates
+        if self.missing or self.submission is not None:
+            return []
         # 明确拒绝的提交只留下来源绑定。保留原记录，付费前仍须核验服务与模型。
-        try:
-            payload = json.loads(str(raw))
-        except json.JSONDecodeError:
-            payload = None
         if (
-            isinstance(payload, dict)
-            and set(payload) == {"execution"}
-            and isinstance(payload["execution"], dict)
+            fresh_submission
+            and set(self.payload) == {"execution"}
+            and isinstance(self.payload["execution"], dict)
         ):
             return []
-    if candidates is None:
         raise _task_error(
             409,
             "FIRST_FRAME_CHECKPOINT_INVALID",
             "已保存的首帧生成结果无效，请联系管理员核对。",
         )
-    return candidates
+
+    @property
+    def recoverable(self) -> bool:
+        execution = self.payload.get("execution")
+        if not isinstance(execution, dict):
+            return False
+        if not str(execution.get("provider") or "") or not str(execution.get("model") or ""):
+            return False
+        if self.submission is not None:
+            return True
+        for candidate in self.candidates or []:
+            quality = candidate.get("quality")
+            if quality is None or (isinstance(quality, dict) and quality.get("passed") is True):
+                return True
+        return False
 
 
-def _parse_first_frame_checkpoint(raw: object) -> list[dict[str, object]] | None:
+def _read_first_frame_result(raw: object) -> _FirstFrameResult:
     try:
-        payload = json.loads(str(raw))
+        value = json.loads(str(raw)) if raw is not None else None
     except json.JSONDecodeError:
-        return None
-    if not isinstance(payload, dict):
-        return None
+        value = None
+    payload = value if isinstance(value, dict) else {}
     checkpoint = payload.get("checkpoint")
-    if not isinstance(checkpoint, dict) or checkpoint.get("schema_version") != 1:
-        return None
-    candidates = checkpoint.get("candidates")
-    if not isinstance(candidates, list) or not candidates:
-        return None
-    if not all(isinstance(candidate, dict) for candidate in candidates):
-        return None
-    return cast(list[dict[str, object]], candidates)
+    candidates = None
+    if isinstance(checkpoint, dict) and checkpoint.get("schema_version") == 1:
+        items = checkpoint.get("candidates")
+        if isinstance(items, list) and items and all(isinstance(item, dict) for item in items):
+            candidates = items
+    return _FirstFrameResult(
+        payload=payload,
+        candidates=candidates,
+        submission=_validated_first_frame_submission(payload),
+        missing=raw is None,
+    )
 
 
-def _parse_first_frame_submission(raw: object) -> dict[str, object] | None:
-    try:
-        payload = json.loads(str(raw))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(payload, dict):
-        return None
+def _validated_first_frame_submission(payload: dict[str, object]) -> dict[str, object] | None:
     receipt = payload.get("provider_submission")
     execution = payload.get("execution")
     if not isinstance(receipt, dict) or not isinstance(execution, dict):
@@ -269,30 +278,6 @@ def _parse_first_frame_submission(raw: object) -> dict[str, object] | None:
     except Exception:
         return None
     return receipt
-
-
-def _has_recoverable_first_frame_checkpoint(raw: object) -> bool:
-    try:
-        payload = json.loads(str(raw))
-    except json.JSONDecodeError:
-        return False
-    if not isinstance(payload, dict):
-        return False
-    execution = payload.get("execution")
-    if not isinstance(execution, dict):
-        return False
-    if not str(execution.get("provider") or "") or not str(execution.get("model") or ""):
-        return False
-    if _parse_first_frame_submission(raw) is not None:
-        return True
-    candidates = _parse_first_frame_checkpoint(raw)
-    if candidates is None:
-        return False
-    for candidate in candidates:
-        quality = candidate.get("quality")
-        if quality is None or (isinstance(quality, dict) and quality.get("passed") is True):
-            return True
-    return False
 
 
 def _checkpoint_candidate_payload(candidate: GeneratedImage) -> dict[str, object]:
@@ -521,24 +506,20 @@ def enqueue_first_frame_task(
         """,
         (project_id, request_hash),
     ).fetchone()
-    checkpoint_blocked = previous is not None and previous["error_code"] in {
-        "IMAGE_TASK_PROVIDER_CHANGED",
-        "IMAGE_TASK_EXECUTION_UNKNOWN",
-    }
-    if (
-        previous is not None
-        and previous["status"] == "SUBMISSION_UNCERTAIN"
-        and _parse_first_frame_submission(previous["result_json"]) is not None
-        and _parse_first_frame_checkpoint(previous["result_json"]) is None
-    ):
-        raise _task_error(
-            409,
-            "FIRST_FRAME_PROVIDER_TASK_UNRESOLVED",
-            "已有图像任务等待供应商结果核对，请勿重复提交。",
-        )
     if previous is not None:
         from app.usage_billing import finish_source
 
+        result = _read_first_frame_result(previous["result_json"])
+        if (
+            previous["status"] == "SUBMISSION_UNCERTAIN"
+            and result.submission is not None
+            and result.candidates is None
+        ):
+            raise _task_error(
+                409,
+                "FIRST_FRAME_PROVIDER_TASK_UNRESOLVED",
+                "已有图像任务等待供应商结果核对，请勿重复提交。",
+            )
         finish_source(
             conn,
             str(previous["id"]),
@@ -547,17 +528,15 @@ def enqueue_first_frame_task(
             units=0,
             succeeded=False,
         )
-    if (
-        previous is not None
-        and not checkpoint_blocked
-        and _has_recoverable_first_frame_checkpoint(previous["result_json"])
-        and _parse_first_frame_checkpoint(previous["result_json"]) is not None
-    ):
-        checkpoint_payload = json.loads(str(previous["result_json"]))
-        # A new customer operation may reuse archived images, never another
-        # operation's in-flight supplier receipt or cost record.
-        checkpoint_payload.pop("provider_submission", None)
-        checkpoint_json = json.dumps(checkpoint_payload, ensure_ascii=False, sort_keys=True)
+        if (
+            previous["error_code"]
+            not in {"IMAGE_TASK_PROVIDER_CHANGED", "IMAGE_TASK_EXECUTION_UNKNOWN"}
+            and result.candidates is not None
+            and result.recoverable
+        ):
+            # 新操作只复用归档图片，不能继承另一笔操作的供应商回执和成本记录。
+            result.payload.pop("provider_submission", None)
+            checkpoint_json = json.dumps(result.payload, ensure_ascii=False, sort_keys=True)
     task_id = str(uuid4())
     row = conn.execute(
         """
@@ -818,7 +797,7 @@ def _acquire_image_task(
         if (
             table != "first_frame_tasks"
             or int(task["attempt"]) >= 3
-            or not _has_recoverable_first_frame_checkpoint(task["result_json"])
+            or not _read_first_frame_result(task["result_json"]).recoverable
         ):
             uncertain_ids.append(str(task["id"]))
             continue
@@ -1079,7 +1058,8 @@ def prepare_first_frame_task(
 ) -> FirstFrameTaskPrepared:
     row = _require_owned_task(conn, "first_frame_tasks", lease)
     # 已受理的外部回执和已归档候选应继续恢复，不能因另一任务排队而丢弃。
-    if not _has_recoverable_first_frame_checkpoint(row["result_json"]):
+    result = _read_first_frame_result(row["result_json"])
+    if not result.recoverable:
         require_stable_first_frame_inputs(conn, str(row["project_id"]))
     payload = json.loads(str(row["request_json"]))
     actor = load_image_task_actor(conn, lease.created_by_user_id)
@@ -1114,7 +1094,7 @@ def prepare_first_frame_task(
             "FIRST_FRAME_TASK_INPUTS_CHANGED",
             "源画面或人物参考已变化，请重新提交首帧生成。",
         )
-    submission = _parse_first_frame_submission(row["result_json"])
+    submission = result.submission
     if submission is not None and (
         submission["request_hash"] != str(row["request_hash"])
         or not isinstance(provider, ApilioImageProvider)
@@ -1173,9 +1153,7 @@ def prepare_first_frame_task(
         provider=provider,
         quality_inspector=inspector or FakeFirstFrameQualityInspector(),
         auto_inspect=auto_inspect,
-        checkpoint_candidates=_first_frame_checkpoint_candidates(
-            row, fresh_submission=lease.fresh_submission
-        ),
+        checkpoint_candidates=result.ready_candidates(fresh_submission=lease.fresh_submission),
         provider_submission=submission,
     )
 
@@ -1198,7 +1176,7 @@ def save_first_frame_provider_submission(
         raise RuntimeError("first-frame provider receipt cannot be replaced")
     payload["provider_submission"] = receipt
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    if _parse_first_frame_submission(encoded) is None:
+    if _validated_first_frame_submission(payload) is None:
         raise RuntimeError("invalid first-frame provider receipt")
     updated = conn.execute(
         "UPDATE first_frame_tasks SET result_json=%s, updated_at=CURRENT_TIMESTAMP "
@@ -1223,15 +1201,8 @@ def save_first_frame_task_checkpoint(
     ).fetchone()
     if current is None:
         raise RuntimeError("first-frame task lease was lost")
-    execution: object = None
-    submission = _parse_first_frame_submission(current["result_json"])
-    if current is not None and current["result_json"] is not None:
-        try:
-            current_payload = json.loads(str(current["result_json"]))
-            if isinstance(current_payload, dict):
-                execution = current_payload.get("execution")
-        except json.JSONDecodeError:
-            execution = None
+    result = _read_first_frame_result(current["result_json"])
+    execution = result.payload.get("execution")
     payload: dict[str, object] = {
         "checkpoint": {
             "schema_version": 1,
@@ -1240,8 +1211,8 @@ def save_first_frame_task_checkpoint(
     }
     if isinstance(execution, dict):
         payload["execution"] = execution
-    if submission is not None:
-        payload["provider_submission"] = submission
+    if result.submission is not None:
+        payload["provider_submission"] = result.submission
     updated = conn.execute(
         """
         UPDATE first_frame_tasks
@@ -1413,7 +1384,7 @@ def complete_first_frame_task(
     def mark_task_succeeded(version: BusinessRow) -> None:
         current = _require_owned_task(conn, "first_frame_tasks", prepared.lease)
         result: dict[str, object] = {"version_id": str(version["id"])}
-        receipt = _parse_first_frame_submission(current["result_json"])
+        receipt = _read_first_frame_result(current["result_json"]).submission
         if receipt is not None:
             result["provider_submission"] = receipt
             result["execution"] = {"provider": prepared.provider.provider_name, "model": work.model}
@@ -1849,9 +1820,9 @@ def fail_image_task(
             "AND locked_by=%s AND attempt=%s",
             (lease.id, lease.worker_id, lease.attempt),
         ).fetchone()
-    raw = current["result_json"] if current is not None else None
-    checkpoint = raw is not None and _parse_first_frame_checkpoint(raw) is not None
-    resumable = raw is not None and _has_recoverable_first_frame_checkpoint(raw)
+    result = _read_first_frame_result(current["result_json"] if current is not None else None)
+    checkpoint = result.candidates is not None
+    resumable = result.recoverable
     quality = checkpoint and isinstance(cause, FirstFrameQualityInspectorFailed)
     limit = IMAGE_TASK_QUALITY_CHECKPOINT_MAX_ATTEMPTS if quality else 2
     busy = _is_rate_limited_cause(cause)
@@ -1883,11 +1854,7 @@ def fail_image_task(
     ):
         # 仅手动首帧可重发一次，保留来源绑定与预占。复刻由父任务控制预算。
         clear_receipt = True
-        try:
-            payload = json.loads(str(raw))
-        except json.JSONDecodeError:
-            payload = None
-        execution = payload.get("execution") if isinstance(payload, dict) else None
+        execution = result.payload.get("execution")
         if isinstance(execution, dict):
             replacement = json.dumps({"execution": execution})
         code = IMAGE_TASK_RESULT_UNUSABLE
@@ -2137,7 +2104,7 @@ def prepare_first_frame_reconcile(
         )
     return FirstFrameReconcilePlan(
         task_id=task_id,
-        receipt=_parse_first_frame_submission(row["result_json"]),
+        receipt=_read_first_frame_result(row["result_json"]).submission,
         billing_closed=_first_frame_billing_closed(conn, task_id),
     )
 

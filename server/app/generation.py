@@ -8,10 +8,7 @@ import json
 import logging
 import os
 import re
-import shutil
 import socket
-import subprocess
-import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -670,33 +667,18 @@ def _metaso_failure_reason(item: Mapping[str, Any]) -> str | None:
 
 
 class MetasoH3Provider(H3Provider):
-    """Runs the verified METASO create, query-list, and signed-download protocol."""
+    """Submit and query in separate worker rounds so the paid receipt survives restarts."""
 
     def __init__(
         self,
         *,
         api_key: str,
         transport: MetasoHttpTransport | None = None,
-        poll_interval_seconds: float = 3.0,
-        max_poll_attempts: int = 100,
-        sleeper: Callable[[float], None] = time.sleep,
-        audio_quality_checker: Callable[
-            [bytes], tuple[Literal["AUDIO_OK", "AUDIO_QUALITY_FAILED"], list[str]]
-        ]
-        | None = None,
         task_created_observer: Callable[[str], None] | None = None,
     ) -> None:
         self.api_key = api_key
         self.transport = transport or UrllibMetasoHttpTransport()
-        self.poll_interval_seconds = poll_interval_seconds
-        self.max_poll_attempts = max_poll_attempts
-        self.sleeper = sleeper
-        self.audio_quality_checker = audio_quality_checker or h3_audio_quality
         self.task_created_observer = task_created_observer
-
-    def create_image_to_video(self, request: dict[str, Any]) -> H3CreateResult:
-        provider_task_id = self.submit_image_to_video(request)
-        return self._poll_for_result(provider_task_id)
 
     def submit_image_to_video(self, request: dict[str, Any]) -> str:
         validate_h3_request(request)
@@ -760,39 +742,6 @@ class MetasoH3Provider(H3Provider):
             )
         return H3QueryResult(status="RUNNING")
 
-    def _poll_for_result(self, provider_task_id: str) -> H3CreateResult:
-        for attempt in range(self.max_poll_attempts):
-            result = self.query_image_to_video(provider_task_id)
-            if result.status == "SUCCEEDED":
-                if result.result_url is None:
-                    raise H3ProviderFailed(
-                        "H3 succeeded task is missing a result URL",
-                        provider_task_id=provider_task_id,
-                        terminal=True,
-                    )
-                return H3CreateResult(
-                    provider_task_id=provider_task_id,
-                    status="SUCCEEDED",
-                    result_url=result.result_url,
-                    result_content=b"",
-                    audio_quality_status="NOT_REQUIRED",
-                    quality_issue_codes=[],
-                    output_seconds=result.output_seconds,
-                )
-            if result.status in {"FAILED", "CANCELLED"}:
-                raise H3ProviderFailed(
-                    f"H3 task finished with status {result.status.lower()}",
-                    provider_task_id=provider_task_id,
-                    terminal=True,
-                    provider_reason=result.failure_reason,
-                )
-            if attempt < self.max_poll_attempts - 1:
-                self.sleeper(self.poll_interval_seconds)
-        raise H3ProviderFailed(
-            "H3 query did not return the created task as completed",
-            provider_task_id=provider_task_id,
-        )
-
     def download_result(self, url: str) -> bytes:
         parsed = urlparse(url)
         if parsed.scheme != "https" or not parsed.hostname:
@@ -828,12 +777,7 @@ def metaso_h3_provider_from_settings(
         raise H3ProviderSettingsUnavailable("H3 provider settings cannot be read") from exc
     if not api_key:
         raise H3ProviderSettingsUnavailable("H3 provider API key is not configured")
-    return MetasoH3Provider(
-        api_key=api_key,
-        # Real H3 rendering routinely exceeds five minutes; poll up to ~1.5h.
-        poll_interval_seconds=5.0,
-        max_poll_attempts=1080,
-    )
+    return MetasoH3Provider(api_key=api_key)
 
 
 def h3_provider_for_task(
@@ -6810,46 +6754,6 @@ def _h3_request_media_urls_are_https(request: dict[str, Any]) -> bool:
         if not (parsed and parsed.scheme == "https" and parsed.hostname):
             return False
     return True
-
-
-def h3_audio_quality(
-    content: bytes,
-) -> tuple[Literal["AUDIO_OK", "AUDIO_QUALITY_FAILED"], list[str]]:
-    ffprobe = shutil.which("ffprobe")
-    if ffprobe is None:
-        return "AUDIO_QUALITY_FAILED", ["AUDIO_VALIDATION_UNAVAILABLE"]
-    with tempfile.NamedTemporaryFile(suffix=".mp4") as temporary_video:
-        temporary_video.write(content)
-        temporary_video.flush()
-        try:
-            result = subprocess.run(
-                [
-                    ffprobe,
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "stream=codec_type",
-                    "-of",
-                    "json",
-                    temporary_video.name,
-                ],
-                capture_output=True,
-                check=False,
-                text=True,
-                timeout=5,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            return "AUDIO_QUALITY_FAILED", ["AUDIO_VALIDATION_UNAVAILABLE"]
-    if result.returncode != 0:
-        return "AUDIO_QUALITY_FAILED", ["AUDIO_VALIDATION_UNAVAILABLE"]
-    try:
-        streams = json.loads(result.stdout).get("streams", [])
-    except (AttributeError, json.JSONDecodeError):
-        return "AUDIO_QUALITY_FAILED", ["AUDIO_VALIDATION_UNAVAILABLE"]
-    has_audio = any(
-        isinstance(stream, dict) and stream.get("codec_type") == "audio" for stream in streams
-    )
-    return ("AUDIO_OK", []) if has_audio else ("AUDIO_QUALITY_FAILED", ["AUDIO_QUALITY_FAILED"])
 
 
 def require_version(

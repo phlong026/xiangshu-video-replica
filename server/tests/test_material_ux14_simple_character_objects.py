@@ -546,6 +546,67 @@ def test_published_version_freezes_the_source_photo_it_was_generated_from(
     assert asset_ids == [created.contact_sheet_asset_id, source_a_id]
     assert roles == ["contact_sheet", "source_photo"]
 
+    # 排队时已冻结 A，发布前身份已指向 B。两种交付都应沿用 A，各记一条对应审计。
+    generation = prepare_simple_character_generation(
+        source_content=source_a,
+        source_content_type="image/png",
+        display_name=DISPLAY_NAME,
+        image_provider=None,
+    )
+    regenerated = regenerate_simple_character_contact_sheet(
+        bus,
+        actor=actor,
+        identity_id=created.identity_id,
+        storage=storage,
+        prepared_generation=generation,
+        source_content_override=source_a,
+        source_asset_id_override=source_a_id,
+    )
+    scene = create_simple_scene_look(
+        bus,
+        actor=actor,
+        identity_id=created.identity_id,
+        storage=storage,
+        scene_name="书房",
+        scene_description="明亮书房",
+        costume_description="衬衫",
+        prepared_generation=replace(generation, version_id=str(uuid4())),
+        source_asset_id_override=source_a_id,
+    )
+    assert regenerated.previous_version_id == created.character_version_id
+    assert regenerated.version_number == 2
+    assert scene.persona_id != created.persona_id
+    assert len(storage._objects) == OBJECT_BUDGET + 2 * (VIEW_COUNT + 1)
+    for result, action in (
+        (regenerated, "simple_character.regenerate"),
+        (scene, "simple_character.scene_look.create"),
+    ):
+        rows = pg.execute(
+            "SELECT v.source_asset_id, v.source_sha256, v.publication_hash, a.action, "
+            "a.metadata_json FROM character_versions v JOIN audit_logs a ON a.entity_id = v.id "
+            "WHERE v.id = %s AND a.actor_user_id = %s AND a.entity_type = 'character_version'",
+            (result.character_version_id, actor.id),
+        ).fetchall()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["source_asset_id"] == source_a_id
+        assert row["source_sha256"] == hashlib.sha256(source_a).hexdigest()
+        assert row["action"] == action
+        metadata = {
+            "identity_id": created.identity_id,
+            "persona_id": result.persona_id,
+            "publication_hash": row["publication_hash"],
+        }
+        if result is regenerated:
+            metadata.update(
+                previous_version_id=created.character_version_id,
+                version_number=2,
+                contact_sheet_asset_id=regenerated.contact_sheet_asset_id,
+            )
+        else:
+            metadata["scene_name"] = "书房"
+        assert json.loads(str(row["metadata_json"])) == metadata
+
 
 def test_regeneration_stops_publishing_when_authorization_expired(
     pg: psycopg.Connection, bus: BusinessConnection
