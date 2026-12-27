@@ -1112,7 +1112,7 @@
     },
     "20261227T0900_video_lookup": {
       "file": "versions/20261227T0900_video_lookup.py",
-      "sha256": "ea75dae2b439002bb818c2f34fb04bcd3599d562a3f96384d8109cad8559c1c7"
+      "sha256": "6f1424d662d0f51a7d655760fe0d49b16095a58591292426e97c7c3d8f3c02d7"
     }
   },
   "task": "MIGRATION-GUARD-20260912"

@@ -147,6 +147,11 @@ def test_admin_activity_and_video_grants_round_trip(monkeypatch: pytest.MonkeyPa
                 SELECT pg_get_indexdef(indexrelid,1,true) FROM pg_index
                 WHERE indexrelid='idx_admin_video_settlements_video'::regclass AND indisvalid
             """).fetchone() == ("hashtext(video_id)",)
+            # 热门视频在升级后第一次读取就需要表达式分布，不能等到自动分析。
+            assert conn.execute("""
+                SELECT attname FROM pg_stats WHERE schemaname='public'
+                  AND tablename='idx_admin_video_settlements_video'
+            """).fetchall() == [("hashtext",)]
             assert conn.execute(key_index).fetchone() == ("(api_key_id IS NOT NULL)",)
             assert dict(conn.execute(task_links)) == {col: f"({col} IS NOT NULL)" for col in links}
             assert conn.execute(ledger_index).fetchone() == (

@@ -14,7 +14,8 @@ def _replace(method: str) -> None:
     op.execute(f"""
         CREATE INDEX idx_admin_video_next ON admin_video_settlements USING {method};
         DROP INDEX idx_admin_video_settlements_video;
-        ALTER INDEX idx_admin_video_next RENAME TO idx_admin_video_settlements_video
+        ALTER INDEX idx_admin_video_next RENAME TO idx_admin_video_settlements_video;
+        ANALYZE admin_video_settlements
     """)
 
 
