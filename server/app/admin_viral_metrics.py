@@ -19,30 +19,29 @@ VIDEO_USAGE_SQL = """
 def video_business_metrics(
     conn: BusinessConnection, *, platform: str, video_id: str, offset: int = 0, limit: int = 20
 ) -> dict[str, object]:
-    # 仅历史回退需要解析来源。后缀只排除无关操作，含冒号的主体和视频仍按完整键核对。
+    # 授权键源自不可变的计费来源。后缀仅筛选候选，仍须核对结算键或未结算的完整来源。
     suffix = f":{platform}:{video_id}"
     rows = conn.execute(
         f"""
         WITH target AS NOT MATERIALIZED (SELECT %s::text AS platform,%s::text AS video_id),
         operations AS (
-            SELECT operation_id,wallet_owner_id,o.user_id AS actor_user_id,o.service,
-                   o.charged_credits,o.effective_revenue_fen AS revenue_fen,o.completed_at
-            FROM admin_video_settlements s JOIN target USING (platform,video_id)
-            JOIN billing_effective_operations o ON o.id=operation_id
-            WHERE hashtext(s.video_id)=hashtext(target.video_id) AND o.state='SUCCEEDED'
-            UNION ALL
-            SELECT o.id,coalesce(u.parent_user_id,o.user_id),o.user_id,o.service,
-                   o.charged_credits,o.effective_revenue_fen,o.completed_at
-            FROM billing_effective_operations o LEFT JOIN users u ON u.id=o.user_id
-            CROSS JOIN target CROSS JOIN LATERAL admin_video_key_parts(
-                o.service,o.source_id,coalesce(u.parent_user_id,o.user_id)
-            ) k
-            WHERE o.state='SUCCEEDED' AND o.user_id IS NOT NULL
-              AND o.service IN ('viral_detail','viral_copy')
-              AND right(o.source_id,%s)=%s
-              AND k.platform=target.platform AND k.video_id=target.video_id
-              AND NOT EXISTS (SELECT 1 FROM wallet_transactions w
-                              WHERE w.billing_operation_id=o.id AND w.type='SETTLE')
+            SELECT o.id AS operation_id,coalesce(s.wallet_owner_id,u.parent_user_id,o.user_id)
+                   AS wallet_owner_id,o.user_id AS actor_user_id,o.service,o.charged_credits,
+                   o.effective_revenue_fen AS revenue_fen,o.completed_at
+            FROM billing_effective_operations o CROSS JOIN target t
+            LEFT JOIN admin_video_settlements s ON s.operation_id=o.id
+                AND hashtext(s.video_id)=hashtext(t.video_id)
+                AND s.platform=t.platform AND s.video_id=t.video_id
+            LEFT JOIN users u ON s.operation_id IS NULL AND u.id=o.user_id
+            WHERE o.state='SUCCEEDED' AND right(o.source_id,%s)=%s
+              AND (s.operation_id IS NOT NULL OR (
+                  o.user_id IS NOT NULL AND o.service IN ('viral_detail','viral_copy')
+                  AND NOT EXISTS (SELECT 1 FROM wallet_transactions w
+                                  WHERE w.billing_operation_id=o.id AND w.type='SETTLE')
+                  AND EXISTS (SELECT 1 FROM admin_video_key_parts(
+                      o.service,o.source_id,coalesce(u.parent_user_id,o.user_id)
+                  ) k WHERE k.platform=t.platform AND k.video_id=t.video_id)
+              ))
         ), facts AS (
             SELECT operations.*,
                    row_number() OVER (ORDER BY completed_at DESC,operation_id DESC) AS pos

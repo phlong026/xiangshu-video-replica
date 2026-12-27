@@ -2634,6 +2634,7 @@ def test_video_details_literal_keys_and_confirmed_revenue(
             INSERT INTO viral_videos(platform,video_id,title) VALUES ('douyin','v:%_','目标');
             INSERT INTO users(id,username,display_name,role,parent_user_id,account_type)
             VALUES ('parent:1','parent','母账号','user',NULL,'MASTER'),
+                   ('sibling','sibling','另一子账号','user','parent:1','SUB'),
                    ('child','child','子账号','user','parent:1','SUB');
             INSERT INTO billing_operations(id,user_id,service,module,source_id,
                 pricing_snapshot_json,unit,budget_units,state,completed_at,reserved_credits,
@@ -2646,11 +2647,14 @@ def test_video_details_literal_keys_and_confirmed_revenue(
                 ('x','parent:1','parent:1:douyin:v:%_',10),
                 ('wild','child','parent:1:douyin:v:ab',99),
                 ('suffix','child','parent:1:douyin:other:douyin:v:%_',99),
+                ('mispaid','sibling','parent:1:douyin:v:%_',99),
                 ('wrong','child','child:douyin:v:%_',99)
             ) AS grants(id,actor,source,amount);
             INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
                 billing_operation_id,billing_round,idempotency_key,auth_source)
-            VALUES ('paid','parent:1','SETTLE',0,-3,'z',1,'paid','internal');
+            VALUES ('paid','parent:1','SETTLE',0,-3,'z',1,'paid','internal'),
+                   ('other-key','parent:1','SETTLE',0,-3,'suffix',1,'other-key','internal'),
+                   ('other-owner','customer_u','SETTLE',0,-3,'mispaid',1,'other-owner','internal');
             INSERT INTO billing_revenue_confirmations
                 (operation_id,revenue_fen,proof_json,reference,actor_user_id)
             VALUES ('z',2.5,'{}','settled','admin_u'),('x',100,'{}','original','admin_u')
@@ -2779,9 +2783,11 @@ def test_viral_business_detail_shares_master_authorization_and_separates_audio(
         queries.clear()
         video_business_metrics(conn, platform="douyin", video_id="unused")
         assert populated_count == len(queries)
-        assert any("FROM admin_video_settlements" in query for query in queries)
+        # 已结算与无流水的旧记录共用一次计费读取，避免持续写入后重复扫描整张表。
+        (usage,) = [query for query in queries if "admin_video_settlements" in query]
+        assert usage.count("billing_effective_operations") == 1
         [(details, favorites)] = raw.execute(
-            """SELECT count(*) FILTER (WHERE statement LIKE '%FROM admin_video_settlements%'),
+            """SELECT count(*) FILTER (WHERE statement LIKE '%admin_video_settlements%'),
                       count(*) FILTER (WHERE statement LIKE '%FROM viral_video_favorites%')
                FROM pg_prepared_statements WHERE generic_plans > 0""",
             prepare=False,
