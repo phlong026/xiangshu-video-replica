@@ -490,7 +490,7 @@ HEAD_SCHEMA_COUNTS: dict[str, int] = {
     "foreign_keys": 236,
     "identity_columns": 0,
     "jsonb_columns": 18,
-    "partial_indexes": 80,
+    "partial_indexes": 81,
     "primary_keys": 150,
     "sequences": 8,
     "tables": 150,
@@ -791,7 +791,8 @@ HEAD_TABLE_NAMES: tuple[str, ...] = (
 # 钱包密钥索引仅覆盖非空凭据，部分索引增加一个。
 # 客户七日失败统计新增任务部分索引，PG16 升降级后计数与摘要一致。
 # 生命周期成功时间键新增九个部分索引，PG16 升降级往返核验。
-HEAD_SCHEMA_DIGEST = "a33979ce694841394b7606529bd2b0d051968ea613db91a7598114dfbc3308f9"
+# PG16 往返验证：视频结算索引改用表达式 B 树，成功视频计费新增一个部分索引。
+HEAD_SCHEMA_DIGEST = "29997623a50b71814f70eb0db4c39d6ae131f050d7cc1e6f89b4336ebb31a2e5"
 
 _SCHEMA_COUNT_QUERIES: dict[str, str] = {
     "tables": (
