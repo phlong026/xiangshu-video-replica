@@ -3309,6 +3309,34 @@ describe("studioAssetFromMaterial（素材映射数值时长）", () => {
     expect(asset.duration).toBe("00:12");
   });
 
+  it("恢复草稿按原回执顺序保留签名失败项、任务预览与无地址项", async () => {
+    const draft = createDraft();
+    draft.referenceIds = ["asset:video-1", "task", "unavailable"];
+    api.resolveMaterials.mockResolvedValueOnce({
+      items: [
+        baseMaterial,
+        {
+          ...baseMaterial,
+          id: "asset:task",
+          asset_id: null,
+          generation_task_id: "task",
+        },
+        { ...baseMaterial, id: "asset:empty", asset_id: null },
+      ],
+      unavailable_ids: ["asset:unavailable"],
+    });
+    api.getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+    api.createGenerationTaskPreviewUrl.mockResolvedValueOnce("/preview/task");
+    const restored = await loadDraftMaterials(draft);
+    expect(restored.assets.map(({ id, url }) => [id, url])).toEqual([
+      ["video-1", undefined],
+      ["asset:task", "/preview/task"],
+      ["asset:empty", undefined],
+    ]);
+    expect(restored.unavailableIds).toEqual(["unavailable"]);
+    api.getAssetDownloadUrl.mockClear();
+  });
+
   it("时长缺失时 durationSeconds 为 undefined（未知时长按放行处理）", () => {
     const asset = live.studioAssetFromMaterial({
       ...baseMaterial,
@@ -3484,13 +3512,17 @@ describe("素材按内容哈希去重命中时的复用", () => {
     api.getAssetDownloadUrl.mockResolvedValue({ url: "/signed/reused.mp4" });
   });
 
-  it("uploadVideoMaterial 不发起字节传输，直接返回已登记素材", async () => {
+  it("视频上传不发起字节传输，直接返回已登记素材", async () => {
     const file = new File(["same-bytes"], "reference.mp4", {
       type: "video/mp4",
     });
     const onProgress = vi.fn();
 
-    const asset = await live.uploadVideoMaterial(file, "参考素材", onProgress);
+    const asset = await live.uploadStudioMaterial(
+      file,
+      { group: "参考素材" },
+      onProgress,
+    );
 
     expect(api.uploadMaterial).not.toHaveBeenCalled();
     expect(api.completeMaterialUpload).not.toHaveBeenCalled();
@@ -3508,13 +3540,17 @@ describe("素材按内容哈希去重命中时的复用", () => {
     expect(asset.url).toBe("/signed/reused.mp4");
   });
 
-  it("uploadReferenceAudioMaterial 不发起字节传输，直接返回已登记素材", async () => {
+  it("参考音频上传不发起字节传输，直接返回已登记素材", async () => {
     const file = new File(["same-bytes"], "reference.mp3", {
       type: "audio/mpeg",
     });
     const onProgress = vi.fn();
 
-    const asset = await live.uploadReferenceAudioMaterial(file, 12, onProgress);
+    const asset = await live.uploadStudioMaterial(
+      file,
+      { group: "参考素材", audioPurpose: "reference", durationSeconds: 12 },
+      onProgress,
+    );
 
     expect(api.uploadMaterial).not.toHaveBeenCalled();
     expect(api.completeMaterialUpload).not.toHaveBeenCalled();
@@ -3530,6 +3566,42 @@ describe("素材按内容哈希去重命中时的复用", () => {
     });
     expect(asset.url).toBe("/signed/reused.mp4");
   });
+
+  it.each([
+    ["oral_audio", "完整口播音频"],
+    ["voice_clone", "声音克隆样本"],
+  ] as const)(
+    "上传 %s 保留用途、时长与取消信号，签名失败仍返回素材",
+    async (purpose, group) => {
+      const file = new File(["sample"], "sample.mp3");
+      const signal = new AbortController().signal;
+      const progress = vi.fn();
+      api.getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+      const asset = await live.uploadStudioMaterial(
+        file,
+        { group, audioPurpose: purpose, durationSeconds: 12 },
+        progress,
+        signal,
+      );
+      expect(api.createMaterialUploadIntent).toHaveBeenCalledExactlyOnceWith(
+        file,
+        {
+          title: file.name,
+          audioPurpose: purpose,
+          durationSeconds: 12,
+          group,
+        },
+      );
+      expect(api.putMaterial).toHaveBeenCalledExactlyOnceWith(
+        reusedIntent,
+        file,
+        progress,
+        signal,
+      );
+      expect(asset.id).toBe("reused-video");
+      expect(asset.url).toBeUndefined();
+    },
+  );
 });
 
 describe("爆款视频封面地址", () => {

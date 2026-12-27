@@ -7320,6 +7320,34 @@ describe("发布封面标题与确认", () => {
     expect(resolveMaterials).toHaveBeenCalledTimes(1);
   });
 
+  it("发布草稿仅签可预览素材，签名失败仍保留可下载成片及草稿", async () => {
+    resolveMaterials.mockResolvedValueOnce({
+      items: [
+        material("video-A", {
+          media_type: "video",
+          allowed_actions: ["download"],
+        }),
+        material("video-B", {
+          media_type: "video",
+          allowed_actions: ["preview", "download"],
+        }),
+        material("task", { asset_id: null, generation_task_id: "task" }),
+      ],
+    });
+    getAssetDownloadUrl.mockRejectedValueOnce(new Error("签名失败"));
+    render(<StatefulPublishPage value={workspace()} />);
+    await screen.findByText(
+      "部分草稿素材预览暂时不可用，可重新加载；草稿内容已保留。",
+    );
+    expect(getAssetDownloadUrl).toHaveBeenCalledExactlyOnceWith("video-B");
+    expect(screen.getByLabelText("发布标题")).toHaveValue("发布 A");
+    expect(screen.getByRole("button", { name: "保存草稿" })).toBeEnabled();
+    const ctx = useStudio.mock.results.at(-1)?.value as StudioContextValue;
+    expect(
+      ctx.data.assets.find((asset) => asset.id === "video-B")?.url,
+    ).toBeUndefined();
+  });
+
   it.each(["成片信息", "草稿副本", "发布账号"])(
     "刷新%s不覆盖当前未保存的发布文案",
     async (source) => {

@@ -85,10 +85,8 @@ const replicaLive = vi.hoisted(() => ({
   readAudioDuration: vi.fn(),
   readVideoDuration: vi.fn(),
   readVideoFirstFrame: vi.fn(),
-  uploadOralAudioMaterial: vi.fn(),
-  uploadReferenceAudioMaterial: vi.fn(),
   uploadWorkbenchSourceVideo: vi.fn(),
-  uploadVideoMaterial: vi.fn(),
+  uploadStudioMaterial: vi.fn(),
   runReplicaGeneration: vi.fn(),
   loadSavedScriptList: vi.fn(async () => []),
   validateOralAudioFile: vi.fn(),
@@ -442,7 +440,7 @@ describe("V1.4 创作页面", () => {
     replicaApi.getScriptRewriteTask.mockReset();
     replicaApi.rewriteProjectScript.mockReset();
     replicaApi.waitForScriptRewriteTask.mockReset();
-    replicaLive.uploadVideoMaterial.mockReset();
+    replicaLive.uploadStudioMaterial.mockReset();
     replicaLive.readAudioDuration.mockReset();
     replicaLive.readVideoDuration.mockReset();
     replicaLive.readVideoFirstFrame.mockReset();
@@ -452,8 +450,6 @@ describe("V1.4 创作页面", () => {
       previews: {},
       thumbnails: {},
     });
-    replicaLive.uploadReferenceAudioMaterial.mockReset();
-    replicaLive.uploadOralAudioMaterial.mockReset();
     replicaLive.validateOralAudioFile.mockReset();
     replicaLive.readAudioDuration.mockResolvedValue(42);
     replicaLive.validateOralAudioFile.mockReturnValue(undefined);
@@ -3283,7 +3279,7 @@ describe("V1.4 创作页面", () => {
       page: "video",
       draft: { ...value.state.draft, firstFrameId: undefined },
     };
-    replicaLive.uploadVideoMaterial.mockResolvedValue({
+    replicaLive.uploadStudioMaterial.mockResolvedValue({
       id: "local-first",
       name: "first.jpg",
       kind: "image",
@@ -3578,7 +3574,7 @@ describe("V1.4 创作页面", () => {
     fireEvent.drop(screen.getByRole("button", { name: "上传文件" }), {
       dataTransfer: { files: [file] },
     });
-    expect(replicaLive.uploadVideoMaterial).not.toHaveBeenCalled();
+    expect(replicaLive.uploadStudioMaterial).not.toHaveBeenCalled();
     value.videoCapabilities = {
       extended_modes_enabled: true,
       t2v_enabled: true,
@@ -3594,11 +3590,11 @@ describe("V1.4 创作页面", () => {
     fireEvent.drop(screen.getByRole("button", { name: "上传文件" }), {
       dataTransfer: { files: [file, file] },
     });
-    expect(replicaLive.uploadVideoMaterial).not.toHaveBeenCalled();
+    expect(replicaLive.uploadStudioMaterial).not.toHaveBeenCalled();
     expect(value.notify).toHaveBeenCalledWith(
       "请每次添加一个文件，便于核对参考素材编号。",
     );
-    replicaLive.uploadVideoMaterial.mockResolvedValue({
+    replicaLive.uploadStudioMaterial.mockResolvedValue({
       id: "dropped",
       name: "reference.jpg",
       kind: "image",
@@ -3614,7 +3610,7 @@ describe("V1.4 创作页面", () => {
         referenceIds: ["reference-1", "dropped"],
       }),
     );
-    expect(replicaLive.uploadVideoMaterial).toHaveBeenCalledTimes(1);
+    expect(replicaLive.uploadStudioMaterial).toHaveBeenCalledTimes(1);
   });
 
   it("顶部切入 AI 视频不能绕过尚未完成的复刻交接", () => {
@@ -4209,7 +4205,7 @@ describe("V1.4 创作页面", () => {
     replicaLive.readVideoFirstFrame.mockResolvedValue(
       "data:image/jpeg;base64,FRAME",
     );
-    replicaLive.uploadVideoMaterial.mockResolvedValue({
+    replicaLive.uploadStudioMaterial.mockResolvedValue({
       id: "dropped-video",
       name: "庭院.mp4",
       kind: "video",
@@ -4296,12 +4292,12 @@ describe("V1.4 创作页面", () => {
         "参考视频时长不能超过 15 秒，请裁剪后再上传。",
       ),
     );
-    expect(replicaLive.uploadVideoMaterial).not.toHaveBeenCalled();
+    expect(replicaLive.uploadStudioMaterial).not.toHaveBeenCalled();
   });
 
   it("参考素材本机上传接受不超过 15 秒的视频", async () => {
     replicaLive.readVideoDuration.mockResolvedValue(12);
-    replicaLive.uploadVideoMaterial.mockResolvedValue({
+    replicaLive.uploadStudioMaterial.mockResolvedValue({
       id: "reference-video",
       name: "庭院.mp4",
       kind: "video",
@@ -4338,9 +4334,9 @@ describe("V1.4 创作页面", () => {
     });
 
     await waitFor(() =>
-      expect(replicaLive.uploadVideoMaterial).toHaveBeenCalledWith(
+      expect(replicaLive.uploadStudioMaterial).toHaveBeenCalledWith(
         expect.any(File),
-        "参考素材",
+        { group: "参考素材" },
         expect.any(Function),
       ),
     );
@@ -4382,12 +4378,12 @@ describe("V1.4 创作页面", () => {
         "参考音频时长不能超过 15 秒，请裁剪后再上传。",
       ),
     );
-    expect(replicaLive.uploadReferenceAudioMaterial).not.toHaveBeenCalled();
+    expect(replicaLive.uploadStudioMaterial).not.toHaveBeenCalled();
   });
 
   it("参考素材本机上传以 reference 用途接受不超过 15 秒的音频", async () => {
     replicaLive.readAudioDuration.mockResolvedValue(10);
-    replicaLive.uploadReferenceAudioMaterial.mockResolvedValue({
+    replicaLive.uploadStudioMaterial.mockResolvedValue({
       id: "reference-audio",
       name: "环境声.mp3",
       kind: "audio",
@@ -4424,9 +4420,9 @@ describe("V1.4 创作页面", () => {
     });
 
     await waitFor(() =>
-      expect(replicaLive.uploadReferenceAudioMaterial).toHaveBeenCalledWith(
+      expect(replicaLive.uploadStudioMaterial).toHaveBeenCalledWith(
         expect.any(File),
-        10,
+        { group: "参考素材", audioPurpose: "reference", durationSeconds: 10 },
         expect.any(Function),
       ),
     );
@@ -4457,12 +4453,12 @@ describe("V1.4 创作页面", () => {
         "参考音频时长不能短于 2 秒，请更换素材或裁剪后上传。",
       ),
     );
-    expect(replicaLive.uploadReferenceAudioMaterial).not.toHaveBeenCalled();
+    expect(replicaLive.uploadStudioMaterial).not.toHaveBeenCalled();
   });
 
   it("参考音频按扩展名放行常见容器，不依赖浏览器给出的 MIME", async () => {
     replicaLive.readAudioDuration.mockResolvedValue(9);
-    replicaLive.uploadReferenceAudioMaterial.mockResolvedValue({
+    replicaLive.uploadStudioMaterial.mockResolvedValue({
       id: "reference-wav",
       name: "环境声.m4a",
       kind: "audio",
@@ -4490,9 +4486,9 @@ describe("V1.4 创作页面", () => {
     });
 
     await waitFor(() =>
-      expect(replicaLive.uploadReferenceAudioMaterial).toHaveBeenCalledWith(
+      expect(replicaLive.uploadStudioMaterial).toHaveBeenCalledWith(
         expect.any(File),
-        9,
+        { group: "参考素材", audioPurpose: "reference", durationSeconds: 9 },
         expect.any(Function),
       ),
     );
@@ -4525,7 +4521,7 @@ describe("V1.4 创作页面", () => {
         "无法读取音频时长，请重新选择声音文件。",
       ),
     );
-    expect(replicaLive.uploadReferenceAudioMaterial).not.toHaveBeenCalled();
+    expect(replicaLive.uploadStudioMaterial).not.toHaveBeenCalled();
   });
 
   it("参考素材上传区显示用量并隐藏重复的静态时长说明", () => {
@@ -4560,7 +4556,7 @@ describe("V1.4 创作页面", () => {
 
   it("参考图上传完成时按最新草稿追加而不复活已移除引用", async () => {
     let resolveUpload: ((asset: StudioAsset) => void) | undefined;
-    replicaLive.uploadVideoMaterial.mockImplementation(
+    replicaLive.uploadStudioMaterial.mockImplementation(
       () =>
         new Promise((resolve) => {
           resolveUpload = resolve;
@@ -4633,7 +4629,7 @@ describe("V1.4 创作页面", () => {
 
   it("参考图上传期间达到上限时不再回填迟到结果", async () => {
     let resolveUpload: ((asset: StudioAsset) => void) | undefined;
-    replicaLive.uploadVideoMaterial.mockImplementation(
+    replicaLive.uploadStudioMaterial.mockImplementation(
       () =>
         new Promise((resolve) => {
           resolveUpload = resolve;
@@ -4691,7 +4687,7 @@ describe("V1.4 创作页面", () => {
 
   it("离开参考生视频后忽略仍在上传的参考图", async () => {
     let resolveUpload: ((asset: StudioAsset) => void) | undefined;
-    replicaLive.uploadVideoMaterial.mockImplementation(
+    replicaLive.uploadStudioMaterial.mockImplementation(
       () =>
         new Promise((resolve) => {
           resolveUpload = resolve;
@@ -4741,7 +4737,7 @@ describe("V1.4 创作页面", () => {
 
   it("切换草稿后不把旧草稿仍在上传的参考图写入新草稿", async () => {
     let resolveUpload: ((asset: StudioAsset) => void) | undefined;
-    replicaLive.uploadVideoMaterial.mockImplementation(
+    replicaLive.uploadStudioMaterial.mockImplementation(
       () =>
         new Promise((resolve) => {
           resolveUpload = resolve;

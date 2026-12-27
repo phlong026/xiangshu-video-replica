@@ -52,7 +52,7 @@ const live = vi.hoisted(() => ({
   loadPersonAssets: vi.fn(),
   readAudioDuration: vi.fn(async () => 30),
   loadStudioVoice: vi.fn(),
-  uploadOralAudioMaterial: vi.fn(),
+  uploadStudioMaterial: vi.fn(),
   validateOralAudioFile: vi.fn(),
 }));
 
@@ -379,7 +379,7 @@ describe("PeoplePages", () => {
         ? undefined
         : "仅支持 MP3 音频。",
     );
-    oralLive.uploadOralAudioMaterial.mockResolvedValue({
+    oralLive.uploadStudioMaterial.mockResolvedValue({
       id: "audio-upload",
       name: "voice.mp3",
       kind: "audio",
@@ -1530,7 +1530,7 @@ describe("PeoplePages", () => {
   it("上传本地 MP3 后提交声音克隆", async () => {
     currentPage = "person-voices";
     review = false;
-    oralLive.uploadOralAudioMaterial.mockResolvedValue({
+    oralLive.uploadStudioMaterial.mockResolvedValue({
       id: "audio-asset",
       name: "voice.mp3",
       kind: "audio",
@@ -1561,10 +1561,13 @@ describe("PeoplePages", () => {
     screen.getByRole("checkbox", { name: "确认声音克隆授权" }).click();
     screen.getByRole("button", { name: "开始克隆" }).click();
 
-    expect(oralLive.uploadOralAudioMaterial).toHaveBeenCalledWith(
+    expect(oralLive.uploadStudioMaterial).toHaveBeenCalledWith(
       expect.any(File),
-      "voice_clone",
-      30,
+      {
+        group: "声音克隆样本",
+        audioPurpose: "voice_clone",
+        durationSeconds: 30,
+      },
       expect.any(Function),
       expect.any(AbortSignal),
     );
@@ -1595,10 +1598,13 @@ describe("PeoplePages", () => {
       },
     });
     await screen.findByText("已上传：voice.wma");
-    expect(oralLive.uploadOralAudioMaterial).toHaveBeenCalledWith(
+    expect(oralLive.uploadStudioMaterial).toHaveBeenCalledWith(
       expect.any(File),
-      "voice_clone",
-      undefined,
+      {
+        group: "声音克隆样本",
+        audioPurpose: "voice_clone",
+        durationSeconds: undefined,
+      },
       expect.any(Function),
       expect.any(AbortSignal),
     );
@@ -1616,7 +1622,7 @@ describe("PeoplePages", () => {
       saved: boolean;
       allowedUses: string[];
     }) => void;
-    oralLive.uploadOralAudioMaterial.mockImplementation(
+    oralLive.uploadStudioMaterial.mockImplementation(
       () =>
         new Promise((resolve) => {
           finishUpload = resolve;
@@ -1636,8 +1642,8 @@ describe("PeoplePages", () => {
       },
     });
     const cancel = await screen.findByRole("button", { name: "取消上传" });
-    const signal = oralLive.uploadOralAudioMaterial.mock
-      .calls[0][4] as AbortSignal;
+    const signal = oralLive.uploadStudioMaterial.mock
+      .calls[0][3] as AbortSignal;
     fireEvent.click(cancel);
     expect(signal.aborted).toBe(true);
 
@@ -1670,7 +1676,7 @@ describe("PeoplePages", () => {
       saved: boolean;
       allowedUses: string[];
     }) => void;
-    oralLive.uploadOralAudioMaterial.mockImplementation(
+    oralLive.uploadStudioMaterial.mockImplementation(
       () =>
         new Promise((resolve) => {
           finishUpload = resolve;
@@ -1689,7 +1695,7 @@ describe("PeoplePages", () => {
       },
     });
     await vi.waitFor(() =>
-      expect(oralLive.uploadOralAudioMaterial).toHaveBeenCalledOnce(),
+      expect(oralLive.uploadStudioMaterial).toHaveBeenCalledOnce(),
     );
 
     selectedPersonId = "p2";
@@ -1722,7 +1728,7 @@ describe("PeoplePages", () => {
       saved: boolean;
       allowedUses: string[];
     }) => void;
-    oralLive.uploadOralAudioMaterial.mockImplementation(
+    oralLive.uploadStudioMaterial.mockImplementation(
       () =>
         new Promise((resolve) => {
           finishUpload = resolve;
@@ -1741,10 +1747,10 @@ describe("PeoplePages", () => {
       },
     });
     await vi.waitFor(() =>
-      expect(oralLive.uploadOralAudioMaterial).toHaveBeenCalledOnce(),
+      expect(oralLive.uploadStudioMaterial).toHaveBeenCalledOnce(),
     );
-    const signal = oralLive.uploadOralAudioMaterial.mock
-      .calls[0][4] as AbortSignal;
+    const signal = oralLive.uploadStudioMaterial.mock
+      .calls[0][3] as AbortSignal;
 
     view.unmount();
     expect(signal.aborted).toBe(true);
@@ -1921,7 +1927,7 @@ describe("PeoplePages", () => {
     });
     expect(await screen.findByRole("alert")).toHaveTextContent("20 MB");
     expect(oralLive.readAudioDuration).not.toHaveBeenCalled();
-    expect(oralLive.uploadOralAudioMaterial).not.toHaveBeenCalled();
+    expect(oralLive.uploadStudioMaterial).not.toHaveBeenCalled();
   });
 
   it("声音样本选择使用独立用途选择器", () => {
@@ -1957,7 +1963,7 @@ describe("PeoplePages", () => {
     });
 
     expect(await screen.findByRole("alert")).toHaveTextContent("5–180 秒");
-    expect(oralLive.uploadOralAudioMaterial).not.toHaveBeenCalled();
+    expect(oralLive.uploadStudioMaterial).not.toHaveBeenCalled();
   });
 
   it("切换声音素材后清空旧授权状态", () => {

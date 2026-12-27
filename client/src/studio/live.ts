@@ -357,36 +357,65 @@ function draftAssetIds(draft: StudioDraft): string[] {
   ].filter((id): id is string => Boolean(id));
 }
 
-/** 草稿只保存物理资产 ID；恢复时由服务端重新校验归属并补齐元数据。 */
-export async function loadDraftMaterials(draft: StudioDraft): Promise<{
-  assets: StudioAsset[];
-  unavailableIds: string[];
-}> {
-  const assetIds = [...new Set(draftAssetIds(draft))];
-  if (!assetIds.length) return { assets: [], unavailableIds: [] };
-  const materialIds = assetIds.map((id) =>
-    id.startsWith("asset:") ? id : `asset:${id}`,
-  );
-  const resolved = await resolveMaterials(materialIds);
-  const assets = resolved.items.map(studioAssetFromMaterial);
-  const previewResults = await Promise.allSettled(
-    assets.map((asset) =>
-      asset.assetId
-        ? getAssetDownloadUrl(asset.assetId).then((result) => result.url)
-        : asset.generationTaskId
-          ? createGenerationTaskPreviewUrl(asset.generationTaskId)
-          : Promise.resolve(undefined),
-    ),
+// 各入口共享签发结果的顺序与失败降级，生成任务预览仅用于恢复创作草稿。
+export async function previewStudioAssets(
+  assets: StudioAsset[],
+  source: "draft" | "publishing" | "picker",
+) {
+  const previews = await Promise.allSettled(
+    assets.map(async (asset) => {
+      if (source === "publishing" && !asset.allowedActions?.includes("preview"))
+        return;
+      if (asset.assetId) return (await getAssetDownloadUrl(asset.assetId)).url;
+      if (source === "draft" && asset.generationTaskId)
+        return createGenerationTaskPreviewUrl(asset.generationTaskId);
+    }),
   );
   return {
     assets: assets.map((asset, index) => ({
       ...asset,
       url:
-        previewResults[index]?.status === "fulfilled"
-          ? previewResults[index].value
+        previews[index].status === "fulfilled"
+          ? previews[index].value
           : undefined,
     })),
-    unavailableIds: resolved.unavailable_ids.map((id) =>
+    previewFailed: previews.some((result) => result.status === "rejected"),
+  };
+}
+
+function requireCurrentOperation(isCurrent?: () => boolean) {
+  if (isCurrent && !isCurrent())
+    throw new DOMException("操作已取消", "AbortError");
+}
+
+/** 草稿只保存物理资产 ID；恢复时由服务端重新校验归属并补齐元数据。 */
+export async function resolveDraftAssets(
+  ids: string[],
+  source: "draft" | "publishing",
+  isCurrent?: () => boolean,
+) {
+  const materialIds = [...new Set(ids)].map((id) =>
+    id.startsWith("asset:") ? id : `asset:${id}`,
+  );
+  const resolved = materialIds.length
+    ? await resolveMaterials(materialIds)
+    : { items: [], unavailable_ids: [] };
+  requireCurrentOperation(isCurrent);
+  const previews = await previewStudioAssets(
+    resolved.items.map(studioAssetFromMaterial),
+    source,
+  );
+  return { ...resolved, ...previews };
+}
+
+export async function loadDraftMaterials(draft: StudioDraft) {
+  const { assets, unavailable_ids } = await resolveDraftAssets(
+    draftAssetIds(draft),
+    "draft",
+  );
+  return {
+    assets,
+    unavailableIds: unavailable_ids.map((id) =>
       id.startsWith("asset:") ? id.slice("asset:".length) : id,
     ),
   };
@@ -1624,71 +1653,34 @@ async function loadVideoMaterialMetadata(): Promise<StudioAsset[]> {
   return page.items.map(studioAssetFromMaterial);
 }
 
-/** 视频生成页本机上传图片：素材三步通道，返回可直接引用的签名资产。 */
-export async function uploadVideoMaterial(
+// 发布封面必须有预览且离页后应停止后续请求。创作上传只需保留已登记的素材。
+export async function uploadStudioMaterial(
   file: File,
-  group: string,
+  input: {
+    group: string;
+    audioPurpose?: StudioAsset["audioPurpose"];
+    durationSeconds?: number;
+  },
   onProgress: (progress: number) => void,
   signal?: AbortSignal,
+  coverIsCurrent?: () => boolean,
 ): Promise<StudioAsset> {
   const intent = await createMaterialUploadIntent(file, {
     title: file.name,
-    group,
+    ...input,
   });
+  requireCurrentOperation(coverIsCurrent);
   const material = await putMaterial(intent, file, onProgress, signal);
   const asset = studioAssetFromMaterial(material);
-  const url = material.asset_id
-    ? await getAssetDownloadUrl(material.asset_id)
-        .then((result) => result.url)
-        .catch(() => undefined)
-    : undefined;
-  return { ...asset, url };
-}
-
-export async function uploadOralAudioMaterial(
-  file: File,
-  purpose: OralAudioPurpose,
-  durationSeconds: number | undefined,
-  onProgress: (progress: number) => void,
-  signal?: AbortSignal,
-): Promise<StudioAsset> {
-  const intent = await createMaterialUploadIntent(file, {
-    title: file.name,
-    group: purpose === "oral_audio" ? "完整口播音频" : "声音克隆样本",
-    audioPurpose: purpose,
-    durationSeconds,
-  });
-  const material = await putMaterial(intent, file, onProgress, signal);
-  const asset = studioAssetFromMaterial(material);
-  const url = material.asset_id
-    ? await getAssetDownloadUrl(material.asset_id)
-        .then((result) => result.url)
-        .catch(() => undefined)
-    : undefined;
-  return { ...asset, url };
-}
-
-/** R2V 参考音频：以 reference 用途上传（后端强制 ≤15s 并探测时长），供参考选取器消费。 */
-export async function uploadReferenceAudioMaterial(
-  file: File,
-  durationSeconds: number,
-  onProgress: (progress: number) => void,
-  signal?: AbortSignal,
-): Promise<StudioAsset> {
-  const intent = await createMaterialUploadIntent(file, {
-    title: file.name,
-    group: "参考素材",
-    audioPurpose: "reference",
-    durationSeconds,
-  });
-  const material = await putMaterial(intent, file, onProgress, signal);
-  const asset = studioAssetFromMaterial(material);
-  const url = material.asset_id
-    ? await getAssetDownloadUrl(material.asset_id)
-        .then((result) => result.url)
-        .catch(() => undefined)
-    : undefined;
-  return { ...asset, url };
+  requireCurrentOperation(coverIsCurrent);
+  const id = coverIsCurrent ? asset.id : asset.assetId;
+  if (!id) return asset;
+  try {
+    asset.url = (await getAssetDownloadUrl(id)).url;
+  } catch (cause) {
+    if (coverIsCurrent) throw cause;
+  }
+  return asset;
 }
 
 /** 静默轮询用的统计刷新：失败返回 null，由调用方保留旧值。 */

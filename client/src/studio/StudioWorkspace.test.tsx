@@ -4808,6 +4808,48 @@ describe("视频生成（C2 独立创作）", () => {
     });
   });
 
+  it("音频选择器只签可用且用途匹配的素材，单个签名失败仍允许选取", async () => {
+    const audio = {
+      media_type: "audio",
+      status: "ready",
+      allowed_uses: ["oral_audio"],
+    };
+    api.listMaterials.mockResolvedValueOnce({
+      items: [
+        { ...audio, asset_id: "first", title: "首条.mp3" },
+        { ...audio, asset_id: "second", title: "次条.mp3" },
+        { ...audio, asset_id: "other", allowed_uses: ["voice_clone"] },
+        { ...audio, asset_id: "pending", status: "pending" },
+      ],
+      page: 1,
+      page_size: 12,
+      total: 4,
+    });
+    api.getAssetDownloadUrl
+      .mockReset()
+      .mockRejectedValueOnce(new Error("签名失败"))
+      .mockResolvedValueOnce({ url: "https://signed.example/second.mp3" });
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={createState("oral")}
+      />,
+    );
+    await waitFor(() =>
+      expect(currentExtractionContext().data.loading).toBe(false),
+    );
+    act(() => currentExtractionContext().openPicker("audio"));
+    const select = await screen.findByRole("button", { name: "选择首条.mp3" });
+    expect(api.getAssetDownloadUrl.mock.calls).toEqual([["first"], ["second"]]);
+    expect(screen.getByText("预听地址暂不可用")).toBeVisible();
+    expect(screen.getByLabelText("预听次条.mp3")).toHaveAttribute(
+      "src",
+      "https://signed.example/second.mp3",
+    );
+    fireEvent.click(select);
+    expect(currentExtractionContext().state.draft.audioId).toBe("first");
+  });
+
   it("参考素材选择器撤销同 ID 授权后隐藏旧项，物理资产替换时不复用旧签名", async () => {
     const asset = {
       id: "same-image",

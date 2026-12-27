@@ -24,7 +24,6 @@ import {
   cancelReplicaPipeline,
   confirmFirstFrame,
   confirmReplicaPipeline,
-  createMaterialUploadIntent,
   createPublishRecord,
   customerVisibleErrorMessage,
   downloadMaterialAsset,
@@ -45,7 +44,6 @@ import {
   listViralFavorites,
   listViralVideos,
   openViralVideoDetail,
-  putMaterial,
   quoteReplicaPipeline,
   quoteReplicaTotal,
   type ReplicaPipelineCharacter,
@@ -55,7 +53,6 @@ import {
   readShotConsistencyIssues,
   regenerateReplicaPipeline,
   removeViralFavorite,
-  resolveMaterials,
   saveStudioDraft,
   saveViralFavorite,
 } from "../api";
@@ -78,7 +75,11 @@ import {
   useCopyQuote,
 } from "./CopyExtractionControls";
 import { useStudio } from "./context";
-import { studioAssetFromMaterial, studioVideoFromViral } from "./live";
+import {
+  resolveDraftAssets,
+  studioVideoFromViral,
+  uploadStudioMaterial,
+} from "./live";
 import {
   type CloudPublishAccount,
   canUseLocalPublishAccounts,
@@ -3791,10 +3792,9 @@ export function PublishPage() {
   const [recordsToken, setRecordsToken] = useState(0);
   const [scheduleMode, setScheduleMode] = useState<"now" | "later">("now");
   const [scheduleInput, setScheduleInput] = useState("");
-  const [cloudVideos, setCloudVideos] = useState<{
-    requested: string[];
-    available: string[];
-  }>({ requested: [], available: [] });
+  const [cloudVideoAccess, setCloudVideoAccess] = useState(
+    () => new Map<string, boolean>(),
+  );
   const operation = useRef(0);
   const mutationPending = useRef(false);
   const coverOperation = useRef(0);
@@ -3834,60 +3834,40 @@ export function PublishPage() {
     if (review) return;
     setLoadedDraft(null);
     setCloudError("");
-    setCloudVideos({ requested: [], available: [] });
+    setCloudVideoAccess(new Map());
     void (async () => {
       try {
         const record = await getStudioDraft("publishing");
         const drafts = parsePublishDrafts(record.payload.drafts);
-        const ids = [
-          ...new Set(
-            drafts.flatMap((draft) => [
-              draft.assetId,
-              ...(draft.coverId ? [draft.coverId] : []),
-            ]),
-          ),
-        ];
-        const materials = ids.length
-          ? await resolveMaterials(
-              ids.map((id) => (id.startsWith("asset:") ? id : `asset:${id}`)),
-            )
-          : { items: [] };
-        if (operation.current !== current) return;
-        const previewResults = await Promise.allSettled(
-          materials.items.map(async (item) => {
-            const asset = studioAssetFromMaterial(item);
-            if (!item.asset_id || !item.allowed_actions.includes("preview"))
-              return asset;
-            return {
-              ...asset,
-              url: (await getAssetDownloadUrl(item.asset_id)).url,
-            };
-          }),
+        const materials = await resolveDraftAssets(
+          drafts.flatMap((draft) => [
+            draft.assetId,
+            ...(draft.coverId ? [draft.coverId] : []),
+          ]),
+          "publishing",
+          () => operation.current === current,
         );
         if (operation.current !== current) return;
-        const assets = previewResults.map((result, index) =>
-          result.status === "fulfilled"
-            ? result.value
-            : studioAssetFromMaterial(materials.items[index]),
-        );
-        if (previewResults.some((result) => result.status === "rejected"))
+        if (materials.previewFailed)
           setActionError(
             "部分草稿素材预览暂时不可用，可重新加载；草稿内容已保留。",
           );
-        setCloudVideos({
-          requested: drafts.map((draft) => draft.assetId),
-          available: materials.items
-            .filter(
-              (item) =>
-                item.media_type === "video" &&
-                item.status === "ready" &&
-                item.allowed_actions.includes("download"),
-            )
-            .map((item) => item.asset_id ?? item.id),
-        });
+        // 缺失与不可下载都显式拒绝，历史草稿不可回退到任务快照。
+        const access = new Map(drafts.map((draft) => [draft.assetId, false]));
+        for (const item of materials.items) {
+          const id = item.asset_id ?? item.id;
+          if (
+            access.has(id) &&
+            item.media_type === "video" &&
+            item.status === "ready" &&
+            item.allowed_actions.includes("download")
+          )
+            access.set(id, true);
+        }
+        setCloudVideoAccess(access);
         updateData((previous) => ({
           ...previous,
-          assets: replaceAssets(previous.assets, assets),
+          assets: replaceAssets(previous.assets, materials.assets),
         }));
         patchState({ publishDrafts: drafts });
         setLoadedDraft({ userId: user.id, reload, revision: record.revision });
@@ -3951,8 +3931,8 @@ export function PublishPage() {
       const saved = publishDrafts?.find((draft) => draft.assetId === id);
       // 云端草稿显式要求下载权限，不能靠工作台中残留的任务解锁。
       let allowed = true;
-      if (id !== undefined && cloudVideos.requested.includes(id)) {
-        allowed = cloudVideos.available.includes(id);
+      if (id !== undefined && cloudVideoAccess.has(id)) {
+        allowed = cloudVideoAccess.get(id) === true;
       } else {
         for (const task of data.tasks) {
           if (!task.resultId || !taskHasDeliverable(task)) continue;
@@ -3994,7 +3974,7 @@ export function PublishPage() {
       data.assets,
       data.tasks,
       state.selectedAssetId,
-      cloudVideos,
+      cloudVideoAccess,
       publishDrafts,
       review,
     ]);
@@ -4426,16 +4406,13 @@ export function PublishPage() {
     setActionBusy(true);
     setActionError("");
     try {
-      const intent = await createMaterialUploadIntent(file, {
-        title: file.name,
-        group: "发布封面",
-      });
-      if (!isCurrent()) return;
-      const asset = studioAssetFromMaterial(
-        await putMaterial(intent, file, () => {}, controller.signal),
+      const asset = await uploadStudioMaterial(
+        file,
+        { group: "发布封面" },
+        () => {},
+        controller.signal,
+        isCurrent,
       );
-      if (!isCurrent()) return;
-      asset.url = (await getAssetDownloadUrl(asset.assetId ?? asset.id)).url;
       if (!isCurrent() || !matchesGeneratedInputs()) return;
       if (!asset.url) throw new Error("读取封面预览失败，请重试。");
       updateData((previous) => ({

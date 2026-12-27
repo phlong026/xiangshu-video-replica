@@ -89,8 +89,7 @@ import {
   readAudioDuration,
   readVideoDuration,
   readVideoFirstFrame,
-  uploadReferenceAudioMaterial,
-  uploadVideoMaterial,
+  uploadStudioMaterial,
   uploadWorkbenchSourceVideo,
 } from "./live";
 import {
@@ -4988,14 +4987,11 @@ function VideoMaterialUpload({
     uploadingRef.current = true;
     setProgress(0);
     try {
-      let asset: StudioAsset;
-      if (kind === "image") {
-        asset = await uploadVideoMaterial(file, group, setProgress);
-      } else {
+      let duration: number | undefined;
+      if (kind !== "image") {
         // 视频/音频参考上传前先探测时长，超出 2–15 秒直接拦截、不发上传请求。
         // 探测失败的报错本身可操作（换格式/裁剪），单独成支透出，不再落到
         // 下面的「上传失败，请稍后重试」通用分支。
-        let duration: number;
         try {
           duration =
             kind === "video"
@@ -5031,11 +5027,16 @@ function VideoMaterialUpload({
             );
           return;
         }
-        asset =
-          kind === "video"
-            ? await uploadVideoMaterial(file, group, setProgress)
-            : await uploadReferenceAudioMaterial(file, duration, setProgress);
       }
+      const input =
+        kind === "audio"
+          ? {
+              group: "参考素材",
+              audioPurpose: "reference" as const,
+              durationSeconds: duration,
+            }
+          : { group };
+      let asset = await uploadStudioMaterial(file, input, setProgress);
       if (kind === "video") {
         // REFERENCE-MATERIAL-PREVIEW：本机上传的视频就地抽一帧，列表立刻有图，
         // 不必等服务端首帧缩略图；失败只损失缩略图，不影响上传结果。

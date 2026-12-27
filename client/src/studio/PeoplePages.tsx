@@ -46,7 +46,7 @@ import {
   loadPersonAssets,
   loadStudioVoice,
   readAudioDuration,
-  uploadOralAudioMaterial,
+  uploadStudioMaterial,
   VOICE_CLONE_ACCEPT,
   validateOralAudioFile,
 } from "./live";
@@ -1339,10 +1339,13 @@ function useCloneLibrary(
           setError("声音克隆样本时长必须为 5–180 秒。");
           return;
         }
-        const audio = await uploadOralAudioMaterial(
+        const audio = await uploadStudioMaterial(
           file,
-          "voice_clone",
-          duration,
+          {
+            group: "声音克隆样本",
+            audioPurpose: "voice_clone",
+            durationSeconds: duration,
+          },
           progress,
           controller.signal,
         );

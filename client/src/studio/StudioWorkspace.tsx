@@ -17,7 +17,6 @@ import {
   type GenerationBatch,
   type GenerationPriceQuote,
   type GenerationRatio,
-  getAssetDownloadUrl,
   getGenerationBatch,
   getGenerationPriceQuote,
   getIndependentCapabilities,
@@ -77,6 +76,7 @@ import {
   mergePolledTasks,
   persistCloudDraft,
   persistSavedScript,
+  previewStudioAssets,
   publishScriptVersion,
   refreshStaleTasks,
   reloadStats,
@@ -2852,21 +2852,13 @@ function AudioMaterialPicker({
             item.asset_id &&
             item.allowed_uses.includes(purpose),
         );
-        const urls = await Promise.allSettled(
-          usable.map((item) =>
-            getAssetDownloadUrl(item.asset_id as string).then(
-              (response) => response.url,
-            ),
-          ),
+        const { assets } = await previewStudioAssets(
+          usable.map(studioAssetFromMaterial),
+          "picker",
         );
         if (operation !== operationRef.current) return;
-        const next = usable.map((item, index) => ({
-          ...studioAssetFromMaterial(item),
-          url:
-            urls[index]?.status === "fulfilled" ? urls[index].value : undefined,
-        }));
         setItems((current) =>
-          page === 1 ? next : mergeStudioAssets(current, next),
+          page === 1 ? assets : mergeStudioAssets(current, assets),
         );
         setHasMore(result.page * result.page_size < result.total);
         setStatus("ready");
@@ -2994,49 +2986,55 @@ function StudioPicker({
   >("all");
   const [referenceFileQuery, setReferenceFileQuery] = useState("");
   const normalizedReferenceQuery = referenceFileQuery.trim().toLowerCase();
-  const matchesReferenceFilter = useCallback(
-    (asset: StudioAsset) =>
-      kind !== "reference" ||
-      ((referenceMediaFilter === "all" ||
-        asset.kind === referenceMediaFilter) &&
-        (!normalizedReferenceQuery ||
-          asset.name.toLowerCase().includes(normalizedReferenceQuery))),
-    [kind, normalizedReferenceQuery, referenceMediaFilter],
-  );
   const person = data.people.find((item) => item.id === state.draft.ipId);
   const usesCloudImages =
     kind === "reference" || kind === "first-frame" || kind === "tail-frame";
-  const referenceCatalog = useMemo(
-    () =>
-      kind === "reference"
-        ? referenceAssetsById(data.assets, data.materials)
-        : undefined,
-    [kind, data.assets, data.materials],
-  );
-  const cloudImageCandidates = useMemo(() => {
-    if (!usesCloudImages) return [];
+  const { cloudImageCandidates, loadedAssets } = useMemo(() => {
+    if (!usesCloudImages)
+      return { cloudImageCandidates: [], loadedAssets: data.assets };
     const loaded = new Set(data.assets.map((asset) => asset.id));
-    const candidates = referenceCatalog
-      ? [...referenceCatalog.values()]
-      : data.materials;
-    return candidates.filter(
-      (material) =>
-        (kind === "reference"
-          ? isReferenceAsset(material)
-          : material.kind === "image") &&
-        matchesReferenceFilter(material) &&
-        !loaded.has(material.id) &&
-        (kind !== "reference" ||
-          !state.draft.referenceIds.includes(material.id)),
-    );
+    if (kind !== "reference")
+      return {
+        cloudImageCandidates: data.materials.filter(
+          (asset) => asset.kind === "image" && !loaded.has(asset.id),
+        ),
+        loadedAssets: data.assets,
+      };
+    const catalog = referenceAssetsById(data.assets, data.materials);
+    const selected = new Set(state.draft.referenceIds);
+    const cloudImageCandidates: StudioAsset[] = [];
+    for (const asset of catalog.values()) {
+      if (
+        !isReferenceAsset(asset) ||
+        selected.has(asset.id) ||
+        (referenceMediaFilter !== "all" &&
+          asset.kind !== referenceMediaFilter) ||
+        (normalizedReferenceQuery &&
+          !asset.name.toLowerCase().includes(normalizedReferenceQuery))
+      ) {
+        catalog.delete(asset.id);
+      } else if (!loaded.has(asset.id)) cloudImageCandidates.push(asset);
+    }
+    // 已加载项保留原顺序，仅同一物理资产可复用已签地址。
+    const loadedAssets = data.assets.flatMap((asset) => {
+      const latest = catalog.get(asset.id);
+      if (!latest) return [];
+      return !latest.url &&
+        asset.url &&
+        asset.assetId &&
+        latest.assetId === asset.assetId
+        ? [{ ...latest, url: asset.url }]
+        : [latest];
+    });
+    return { cloudImageCandidates, loadedAssets };
   }, [
     data.assets,
     data.materials,
     kind,
     state.draft.referenceIds,
     usesCloudImages,
-    referenceCatalog,
-    matchesReferenceFilter,
+    referenceMediaFilter,
+    normalizedReferenceQuery,
   ]);
   const cloudImagePageSize = 6;
   const [cloudImagePage, setCloudImagePage] = useState(1);
@@ -3062,21 +3060,12 @@ function StudioPicker({
     const visible = visibleCloudImages.filter(
       (asset) => !asset.url && asset.assetId,
     );
-    void Promise.allSettled(
-      visible.map((asset) =>
-        asset.assetId
-          ? getAssetDownloadUrl(asset.assetId).then((result) => result.url)
-          : undefined,
-      ),
-    ).then((results) => {
+    void previewStudioAssets(visible, "picker").then(({ assets }) => {
       if (operation !== cloudImageOperationRef.current) return;
       const resolved = Object.fromEntries(
-        visible.flatMap((asset, index) => {
-          const result = results[index];
-          return result?.status === "fulfilled" && result.value && asset.assetId
-            ? [[asset.assetId, result.value]]
-            : [];
-        }),
+        assets.flatMap((asset) =>
+          asset.assetId && asset.url ? [[asset.assetId, asset.url]] : [],
+        ),
       );
       // REFERENCE-MATERIAL-PREVIEW：按资产 ID 合并而不是整表替换——翻页后上一页已
       // 签发的地址必须保留，否则已选中的素材缩略图会随翻页变空。
@@ -3127,32 +3116,19 @@ function StudioPicker({
       material.url ??
       (material.assetId ? cloudImageUrls[material.assetId] : undefined),
   }));
-  const loadedAssets = referenceCatalog
-    ? data.assets.map((asset) => {
-        const latest = referenceCatalog.get(asset.id);
-        if (
-          !latest ||
-          latest.url ||
-          !asset.url ||
-          !asset.assetId ||
-          latest.assetId !== asset.assetId
-        )
-          return latest ?? asset;
-        return { ...latest, url: asset.url };
-      })
-    : data.assets;
-  const assets = [...materials, ...loadedAssets].filter((asset) =>
+  const candidates = [...materials, ...loadedAssets];
+  const assets =
     kind === "reference"
-      ? isReferenceAsset(asset) &&
-        matchesReferenceFilter(asset) &&
-        !state.draft.referenceIds.includes(asset.id)
-      : asset.kind === "image" &&
-        !asset.composite &&
-        (kind !== "avatar-photo" || asset.source === "人物库场景造型") &&
-        ((kind !== "image" && kind !== "avatar-photo") ||
-          !person ||
-          asset.personId === person.id),
-  );
+      ? candidates
+      : candidates.filter(
+          (asset) =>
+            asset.kind === "image" &&
+            !asset.composite &&
+            (kind !== "avatar-photo" || asset.source === "人物库场景造型") &&
+            ((kind !== "image" && kind !== "avatar-photo") ||
+              !person ||
+              asset.personId === person.id),
+        );
   return (
     <StudioDialog title={title[kind]} onClose={onClose}>
       <p>只带入本次需要的素材，取消不会修改当前创作。</p>
