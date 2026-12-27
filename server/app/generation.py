@@ -908,6 +908,7 @@ class DeliveryTask(BaseModel):
 
 class TaskSummary(DeliveryTask):
     id: str
+    short_ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
     archive_status: str
     quality_status: str
     quality_issue_codes: list[str]

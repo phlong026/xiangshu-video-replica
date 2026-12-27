@@ -29,14 +29,15 @@ export async function attachCustomerTaskReferences(
                   ? "REPLICA_PIPELINE"
                   : null;
   if (!family) return payload;
+  const validRef = (ref: unknown): ref is string =>
+    typeof ref === "string" && /^[0-9A-F]{8}$/.test(ref);
   const pending = new Map<string, Promise<string>>();
   const reference = (id: string) => {
     let request = pending.get(id);
     if (!request) {
       request = readReference(family, id)
         .then((result) => {
-          if (!/^[0-9A-F]{8}$/.test(result.short_ref))
-            throw new Error("Invalid reference");
+          if (!validRef(result.short_ref)) throw new Error("Invalid reference");
           return `错误编号：${result.short_ref}`;
         })
         .catch(() => `任务编号：${id}`);
@@ -79,7 +80,11 @@ export async function attachCustomerTaskReferences(
       row[field],
       "本次任务未完成，请核对任务状态后重试。",
     );
-    row[field] = `${message} ${await reference(row.id)}`;
+    const label =
+      family === "VIDEO" && validRef(row.short_ref)
+        ? `错误编号：${row.short_ref}`
+        : await reference(row.id);
+    row[field] = `${message} ${label}`;
     return row;
   }
   return visit(payload);

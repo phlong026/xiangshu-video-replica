@@ -16439,6 +16439,8 @@ export interface components {
       superseded_by_task_id: string | null;
       /** Id */
       id: string;
+      /** Short Ref */
+      short_ref?: string | null;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */
@@ -16505,6 +16507,8 @@ export interface components {
       superseded_by_task_id: string | null;
       /** Id */
       id: string;
+      /** Short Ref */
+      short_ref?: string | null;
       /** Archive Status */
       archive_status: string;
       /** Quality Status */

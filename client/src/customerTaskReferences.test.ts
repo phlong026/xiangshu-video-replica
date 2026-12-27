@@ -102,3 +102,36 @@ describe("客户失败任务编号", () => {
     expect(result).toEqual({ id: "rplc-2", status: "DELIVERED" });
   });
 });
+
+it("批次复用已授权的错误编号，旧服务和无效编号逐项回退", async () => {
+  const read = vi.fn().mockResolvedValue({ short_ref: "AAAA1111" });
+  const tasks = [
+    { id: "inline", status: "FAILED", short_ref: "0123ABCD" },
+    {
+      id: "archive",
+      status: "SUCCEEDED",
+      archive_status: "ARCHIVE_FAILED",
+      short_ref: "FEED1234",
+    },
+    { id: "invalid", status: "UNKNOWN", short_ref: "not-an-id" },
+    { id: "old", status: "SUBMISSION_UNCERTAIN" },
+    { id: "success", status: "SUCCEEDED" },
+  ];
+  const result = (await attachCustomerTaskReferences(
+    "/api/generation-batches",
+    { items: [{ tasks }] },
+    read,
+    () => "提示",
+  )) as { items: { tasks: { error_message?: string }[] }[] };
+  expect(result.items[0].tasks.map((t) => t.error_message)).toEqual([
+    "提示 错误编号：0123ABCD",
+    "提示 错误编号：FEED1234",
+    "提示 错误编号：AAAA1111",
+    "提示 错误编号：AAAA1111",
+    undefined,
+  ]);
+  expect(read.mock.calls).toEqual([
+    ["VIDEO", "invalid"],
+    ["VIDEO", "old"],
+  ]);
+});

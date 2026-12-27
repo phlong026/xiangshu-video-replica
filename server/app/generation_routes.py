@@ -5,9 +5,11 @@ import hashlib
 import json
 import logging
 import math
+from collections.abc import Iterable
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 
@@ -42,6 +44,7 @@ from app.generation import (
     SavedPromptRequest,
     ScriptRequest,
     TaskResult,
+    TaskSummary,
     VersionResult,
     VersionState,
     apply_saved_prompt,
@@ -118,6 +121,7 @@ from app.script_rewrite import (
     validated_script_rewrite_request,
 )
 from app.storage import StorageAdapter, StorageBackendUnavailable
+from app.task_diagnostic_routes import customer_task_references
 from app.task_response import TaskResponse
 
 router = APIRouter(prefix="/api", tags=["generation"])
@@ -612,8 +616,36 @@ def create_project_generation_batch(
         )
 
 
+def _include_failure_refs(
+    conn: BusinessConnection, actor: CurrentUser, response: Response, tasks: Iterable[TaskSummary]
+) -> None:
+    # generation 权限允许读取批次，但 API Key 无权访问 /task-references。
+    if conn.auth_source == "api_key":
+        return
+    failed = [
+        task
+        for task in tasks
+        if task.status in {"FAILED", "SUBMISSION_UNCERTAIN", "UNKNOWN", "ARCHIVE_FAILED"}
+        or task.archive_status == "ARCHIVE_FAILED"
+    ]
+    if failed:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            # 取号失败只回退到客户端原有查询，不使批次读取事务失效。
+            with conn.raw.transaction():
+                refs = customer_task_references(conn, actor, "VIDEO", [task.id for task in failed])
+        except psycopg.Error as exc:
+            logger.warning(
+                "Batch reference lookup failed for %d tasks: %s", len(failed), type(exc).__name__
+            )
+            return
+        for task in failed:
+            task.short_ref = refs.get(task.id)
+
+
 @router.get("/generation-batches", response_model=GenerationBatchListPage)
 def list_generation_batch_records(
+    response: Response,
     conn: ReadDatabase,
     actor: ShortAuthUser,
     project_id: str | None = Query(default=None, min_length=1, max_length=128),
@@ -623,7 +655,7 @@ def list_generation_batch_records(
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None, min_length=1, max_length=512),
 ) -> GenerationBatchListPage:
-    return list_generation_batches(
+    page = list_generation_batches(
         conn,
         actor=actor,
         project_id=project_id,
@@ -633,15 +665,22 @@ def list_generation_batch_records(
         limit=limit,
         cursor=cursor,
     )
+    _include_failure_refs(
+        conn, actor, response, (task for item in page.items for task in item.tasks)
+    )
+    return page
 
 
 @router.get("/generation-batches/{batch_id}", response_model=BatchResult)
 def read_generation_batch(
+    response: Response,
     batch_id: str,
     conn: ReadDatabase,
     actor: ShortAuthUser,
 ) -> BatchResult:
-    return get_generation_batch(conn, batch_id=batch_id, actor=actor)
+    batch = get_generation_batch(conn, batch_id=batch_id, actor=actor)
+    _include_failure_refs(conn, actor, response, batch.tasks)
+    return batch
 
 
 @router.post("/generation-batches/{batch_id}/cancel", response_model=BatchResult)
