@@ -423,39 +423,34 @@ def funds_summary(start: date, end: date, _actor: AdminReader) -> dict[str, Any]
     with pg_transaction(isolation="REPEATABLE READ") as conn:
         # 命名行访问统一走 BusinessConnection 包装（见 business_overview 注释）。
         business_conn = BusinessConnection.postgres(conn)
-        rows = business_conn.execute(
+        totals, *groups = business_conn.execute(
             f"""
-            SELECT provider, CASE WHEN {OFFLINE_CASH_EVIDENCE} THEN 'offline'
-              ELSE payment_method END AS payment_method, COUNT(*) AS orders,
-                   COALESCE(SUM(amount_fen), 0) AS amount_fen
-            FROM recharge_orders ro
-            WHERE status = 'PAID' AND paid_at IS NOT NULL AND amount_fen > 0
-              AND {CASH_ORDER_ELIGIBLE}
-              AND {utc_text_timestamp("paid_at")} >= %s
-              AND {utc_text_timestamp("paid_at")} < %s
-            GROUP BY provider, 2
-            """,
-            (lower, upper),
-        ).fetchall()
-        manual = business_conn.execute(
-            f"""
-            WITH adjustments AS (
-                SELECT credits, amount_fen, amount_fen=0 OR {NONCASH_ADJUSTMENT} AS is_grant,
-                       amount_fen>0 AND NOT ({CASH_ORDER_ELIGIBLE})
-                           AND NOT ({NONCASH_ADJUSTMENT}) AS unverified
+            WITH paid AS MATERIALIZED (
+                SELECT provider, amount_fen, credits,
+                       CASE WHEN {OFFLINE_CASH_EVIDENCE} THEN 'offline'
+                            WHEN payment_method IN ('alipay','wxpay') THEN payment_method
+                            ELSE 'unknown' END AS method,
+                       CASE WHEN amount_fen>0 AND {CASH_ORDER_ELIGIBLE} THEN 'cash'
+                            WHEN provider='admin_adjustment'
+                                AND (amount_fen=0 OR {NONCASH_ADJUSTMENT}) THEN 'grant'
+                            WHEN provider='admin_adjustment' AND amount_fen>0 THEN 'unverified'
+                       END AS kind
                 FROM recharge_orders ro
-                WHERE status='PAID' AND provider='admin_adjustment'
+                WHERE status='PAID' AND paid_at IS NOT NULL
                   AND {utc_text_timestamp("paid_at")} >= %s
                   AND {utc_text_timestamp("paid_at")} < %s
             )
-            SELECT COALESCE(SUM(credits) FILTER (WHERE is_grant),0) AS grants,
-                   COUNT(*) FILTER (WHERE unverified) AS orders,
-                   COALESCE(SUM(amount_fen) FILTER (WHERE unverified),0) AS amount
-            FROM adjustments
+            SELECT provider, method, count(*) FILTER (WHERE kind='cash') AS orders,
+                   sum(amount_fen) FILTER (WHERE kind='cash') AS amount_fen,
+                   sum(amount_fen) FILTER (WHERE kind='cash' AND method='offline') AS offline,
+                   sum(credits) FILTER (WHERE kind='grant') AS grants,
+                   count(*) FILTER (WHERE kind='unverified') AS unverified,
+                   sum(amount_fen) FILTER (WHERE kind='unverified') AS unverified_fen
+            FROM paid GROUP BY GROUPING SETS ((), (provider), (method))
+            ORDER BY grouping(provider, method) DESC, method, provider
             """,
             (lower, upper),
-        ).fetchone()
-        assert manual is not None
+        ).fetchall()
         refund_row = business_conn.execute(
             f"""
             SELECT COALESCE(SUM(-t.available_delta), 0)
@@ -470,42 +465,31 @@ def funds_summary(start: date, end: date, _actor: AdminReader) -> dict[str, Any]
         prepaid_credits, points_per_yuan = _customer_prepaid(business_conn)
         problems = sum(failure_rate_alerts.reconciliation_bucket_counts(business_conn).values())
 
-    # 通道承担多种支付方式；只使用支付核验后持久化的实际 payment_method，缺失即未知。
-    method_totals: dict[str, dict[str, Any]] = {}
-    provider_totals: dict[str, dict[str, Any]] = {}
-    for item in rows:
-        method = item["payment_method"]
-        if method not in {"alipay", "wxpay", "offline"}:
-            method = "unknown"
-        for key, field, target in (
-            (method, "method", method_totals),
-            (str(item["provider"]), "provider", provider_totals),
-        ):
-            group = target.setdefault(key, {field: key, "orders": 0, "amount_fen": 0})
-            group["orders"] += int(item["orders"])
-            group["amount_fen"] += int(item["amount_fen"])
-    by_channel = list(provider_totals.values())
-    by_method = sorted(method_totals.values(), key=lambda item: item["method"])
-    recharge_fen = sum(item["amount_fen"] for item in by_method)
-    # 线下收款 = 管理员代开的已收款套餐（金额 > 0）；金额为 0 的同渠道行是赠送。
-    offline_fen = sum(item["amount_fen"] for item in by_method if item["method"] == "offline")
+    def breakdown(field: str) -> list[dict[str, Any]]:
+        return [
+            {field: row[field], "orders": row["orders"], "amount_fen": int(row["amount_fen"])}
+            for row in groups
+            if row[field] is not None and row["orders"]
+        ]
+
+    recharge_fen = int(totals["amount_fen"] or 0)
     refund_credits = int(refund_row[0] or 0)
     refund_fen = _credits_to_fen(refund_credits, points_per_yuan)
     return {
         "start": start.isoformat(),
         "end": end.isoformat(),
         "recharge_fen": recharge_fen,
-        "orders": sum(item["orders"] for item in by_channel),
-        "offline_fen": offline_fen,
-        "grant_credits": int(manual["grants"]),
+        "orders": totals["orders"],
+        "offline_fen": int(totals["offline"] or 0),
+        "grant_credits": int(totals["grants"] or 0),
         "refund_credits": refund_credits,
         "refund_fen": refund_fen,
         # 净收入 = 充值实收 − 退款扣减；兑换比例未配置时退款只有积分数。
         "net_fen": None if refund_fen is None else recharge_fen - refund_fen,
-        "by_channel": by_channel,
-        "by_method": by_method,
-        "unverified_manual_orders": int(manual["orders"]),
-        "unverified_manual_fen": int(manual["amount"]),
+        "by_channel": breakdown("provider"),
+        "by_method": breakdown("method"),
+        "unverified_manual_orders": totals["unverified"],
+        "unverified_manual_fen": int(totals["unverified_fen"] or 0),
         "prepaid_credits": prepaid_credits,
         "prepaid_fen": _credits_to_fen(prepaid_credits, points_per_yuan),
         "reconciliation_problems": problems,
