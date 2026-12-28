@@ -260,7 +260,7 @@ def test_recharge_sweep_entry_is_safe_on_non_pg_config(
 
 
 _CLAIMS = (
-    "_acquire_replica_pipeline_lease",
+    "acquire_replica_pipeline",
     "acquire_viral_import_task",
     "claim_oral_work",
     "acquire_generation_work",
@@ -301,6 +301,7 @@ def worker_cycle(monkeypatch: pytest.MonkeyPatch):
         return take
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
+    monkeypatch.setattr(worker, "_has_input_work", lambda: True)
     monkeypatch.setattr(worker, "_render_work", lambda: (True, True))
     monkeypatch.setattr(worker, "_follow_up_work", lambda: (True, True, True))
     monkeypatch.setattr(worker, "_cleanup_audio_objects", lambda *args: None)
@@ -308,7 +309,8 @@ def worker_cycle(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(worker, "_reconcile_due", lambda: False)
     monkeypatch.setattr(worker, "_recharge_sweep_due", lambda: False)
     monkeypatch.setattr(prompt_optimizer, "run_prompt_task", claim("prompt"))
-    for name in _CLAIMS:
+    monkeypatch.setattr(replica_pipeline, "acquire_replica_pipeline", claim(_CLAIMS[0]))
+    for name in _CLAIMS[1:]:
         monkeypatch.setattr(worker, name, claim(name))
 
     def run(limit=None):
@@ -328,7 +330,7 @@ def test_worker_order_and_limit_even_after_drive_failure(worker_cycle, monkeypat
     assert run() == 0
     assert calls == ["prompt", *_CLAIMS]
     calls.clear()
-    pending.update(prompt=True, _acquire_replica_pipeline_lease=object())
+    pending.update(prompt=True, acquire_replica_pipeline=object())
 
     def fail(*args):
         assert active
@@ -342,6 +344,35 @@ def test_worker_order_and_limit_even_after_drive_failure(worker_cycle, monkeypat
     monkeypatch.setattr(generation_worker, "_log_replica_drive_failure", logged)
     assert run(2) == 2
     assert calls == ["prompt", _CLAIMS[0], "logged"]
+
+
+def test_empty_inputs_do_not_skip_video_or_preclaim_follow_up(worker_cycle, monkeypatch):
+    run, calls, pending, _ = worker_cycle
+    monkeypatch.setattr(generation_worker, "_has_input_work", lambda: False)
+    pending["acquire_generation_work"] = {"id": "video", "created_by_user_id": "u", "attempt": 1}
+    monkeypatch.setattr(generation_worker, "_run_pg_generation_step", lambda **kwargs: None)
+    assert run(1) == 1
+    assert calls == ["claim_oral_work", "acquire_generation_work"]
+
+
+def test_pipeline_drive_makes_import_available_before_video(worker_cycle, monkeypatch):
+    run, calls, pending, active = worker_cycle
+    pending[_CLAIMS[0]] = object()
+    pending["acquire_generation_work"] = object()
+
+    def drive(*args):
+        assert active
+        pending["acquire_viral_import_task"] = "import"
+
+    def imported(lease, storage):
+        assert not active and lease == "import"
+        calls.append("imported")
+
+    monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", drive)
+    monkeypatch.setattr(generation_worker, "_run_viral_import", imported)
+    assert run(2) == 2
+    assert calls == ["prompt", *_CLAIMS[:2], "imported"]
+    assert set(pending) == {"acquire_generation_work"}
 
 
 def test_oral_arriving_after_import_precedes_queued_video_at_limit(worker_cycle, monkeypatch):

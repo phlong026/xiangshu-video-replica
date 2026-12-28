@@ -1576,6 +1576,29 @@ def _follow_up_work(*, include_views: bool = True) -> tuple[bool, bool, bool]:
         return row["earlier"], row["frame"], row["sheet"]
 
 
+def _has_input_work() -> bool:
+    from app.replica_pipeline import POLL_STATUSES
+
+    # 只跳过整组空认领。复刻推进能在同轮产生导入任务，不能复用推进前的导入状态。
+    with _worker_transaction() as conn:
+        return bool(
+            conn.execute(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM prompt_optimization_receipts WHERE status = 'PENDING'
+                    UNION ALL
+                    SELECT 1 FROM replica_pipeline_tasks
+                    WHERE status = ANY(%s) AND next_poll_at <= clock_timestamp()
+                      AND suspended_at IS NULL
+                    UNION ALL
+                    SELECT 1 FROM viral_import_tasks WHERE status IN ('PENDING', 'RUNNING')
+                )
+                """,
+                (sorted(POLL_STATUSES),),
+            ).fetchone()[0]
+        )
+
+
 def _render_work() -> tuple[bool, bool]:
     # 导入提交后再看口播和视频。只排除整条空队列，不在这里判断租约、到期时间或容量。
     with _worker_transaction() as conn:
@@ -1641,11 +1664,10 @@ def run_pg_worker_once(
         with _worker_transaction() as conn:
             return acquire(conn, worker_id=worker_id)
 
-    def cycle() -> Iterator[int]:
-        # 每类任务每轮至多领取一次。只在事务退出后交回计数，达到限额不预领下一项。
+    def inputs() -> Iterator[int]:
         if run_prompt_task(_worker_transaction, worker_id=worker_id, storage=storage):
             yield 1
-        if (replica_lease := claim(_acquire_replica_pipeline_lease)) is not None:
+        if (replica_lease := claim(rp.acquire_replica_pipeline)) is not None:
             try:
                 with _worker_transaction() as conn:
                     _drive_replica_pipeline(conn, replica_lease)
@@ -1655,6 +1677,11 @@ def run_pg_worker_once(
         if (viral := claim(acquire_viral_import_task)) is not None:
             _run_viral_import(viral, storage)
             yield 1
+
+    def cycle() -> Iterator[int]:
+        # 每类任务每轮至多领取一次。只在事务退出后交回计数，达到限额不预领下一项。
+        if _has_input_work():
+            yield from inputs()
         oral_due, video_due = _render_work()
         if oral_due and (oral := claim(claim_oral_work)) is not None:
             if not _run_oral(oral, storage, oral_vendor):
@@ -1832,13 +1859,6 @@ def _wake_replica_parent(project_id: str, task_id: str) -> None:
             task_id,
             exc_info=True,
         )
-
-
-def _acquire_replica_pipeline_lease(conn: BusinessConnection, *, worker_id: str) -> object | None:
-    """领取一条全自动复刻编排任务（生产调用点，评审 B-r3#2）."""
-    from app.replica_pipeline import acquire_replica_pipeline
-
-    return acquire_replica_pipeline(conn, worker_id=worker_id)
 
 
 def _log_replica_drive_failure(lease: object, exc: Exception) -> None:
