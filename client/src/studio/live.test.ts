@@ -1237,6 +1237,13 @@ it("首屏先展示批次，历史按时间混排，下一轮只前插新任务"
     pagination: undefined,
   };
   const merged = live.mergeTaskPoll(history, history, page);
+  const displayed = { ...history, tasks: selectTasks(history.taskFacts) };
+  expect(live.mergeTaskPoll(displayed, history, page)).toEqual(merged);
+  // 等待列表响应时加载了历史页，沿用最新混排顺序。
+  const beforeHistory = { ...store, tasks: selectTasks(store.taskFacts) };
+  expect(live.mergeTaskPoll(beforeHistory, history, page)).toEqual(
+    live.mergeTaskPoll(store, history, page),
+  );
   expect(selectTasks(merged.taskFacts).map((row) => row.id)).toEqual([
     "new",
     "oral-one",

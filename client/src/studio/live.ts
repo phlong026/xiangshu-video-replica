@@ -92,6 +92,7 @@ import type {
   ReplicaFact,
   StudioAsset,
   StudioAvatar,
+  StudioData,
   StudioDraft,
   StudioPerson,
   StudioScript,
@@ -1454,7 +1455,7 @@ function findDetail(facts: TaskFacts, { kind, row }: TaskDetail) {
 }
 
 export function mergeTaskPoll(
-  start: StudioStore,
+  start: StudioStore | StudioData,
   current: StudioStore,
   page: { taskFacts: TaskFacts; pagination: StudioStore["pagination"] },
   stale: TaskDetail[] = [],
@@ -1522,7 +1523,13 @@ export function mergeTaskPoll(
       ? { ...updated, syncUnavailable: true }
       : updated;
   });
-  const prior = old.order ?? selectTasks(old).map((row) => row.id);
+  // 复用发起请求时的展示顺序，期间发生增删或翻页时从最新事实重算。
+  const prior =
+    old.order ??
+    (current.taskFacts === start.taskFacts && "tasks" in start
+      ? start.tasks
+      : selectTasks(old)
+    ).map((row) => row.id);
   const known = new Set(prior);
   const added = selectTasks({ batches, replicas, oral }).flatMap((row) =>
     known.has(row.id) ? [] : [row.id],

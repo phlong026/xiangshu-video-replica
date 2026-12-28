@@ -468,10 +468,8 @@ export function StudioWorkspace({
     setData(initialStore());
   }
   // 任务轮询在定时器闭包里读取最新任务清单（含「加载更多」出来的历史任务）。
-  const dataRef = useRef(store);
-  dataRef.current = store;
-  const tasksRef = useRef(tasks);
-  tasksRef.current = tasks;
+  const dataRef = useRef(data);
+  dataRef.current = data;
   const [revision, setRevision] = useState<{
     preserveTasksFor?: typeof workspace;
   }>({});
@@ -1560,7 +1558,7 @@ export function StudioWorkspace({
       const tasks = reloadTasks(currentUser).then(async (page) => {
         if (!current()) return;
         const stale = await refreshStaleTasks(
-          tasksRef.current,
+          dataRef.current.tasks,
           selectTasks(page.taskFacts),
           page.taskFacts.replicaUnavailable,
         );
