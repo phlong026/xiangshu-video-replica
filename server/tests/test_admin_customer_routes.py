@@ -625,6 +625,19 @@ def test_wallet_business_references_show_order_number_and_generation_project(
             source_id="ledger-asr-business",
             units=1,
         )
+        raw.execute(
+            """
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits)
+            VALUES ('child-op','internal_u','analysis','analysis','child-source','{}','second',1,2);
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_round,idempotency_key,actor_user_id,billing_operation_id,task_id)
+            VALUES ('child-hold','customer_u','RESERVE',-2,2,1,'child-hold','internal_u',
+                    'child-op',NULL),
+                   ('wrong-hold','customer_u','RESERVE',-1,1,2,'wrong-hold','internal_u',
+                    NULL,'ledger-task')
+            """
+        )
     # Exercise the real per-operator cookie path on the isolated fixture DB.
     monkeypatch.setenv("VIDEO_REPLICA_CUSTOMER_PRODUCTION", "1")
     result = client.get(
@@ -636,7 +649,8 @@ def test_wallet_business_references_show_order_number_and_generation_project(
         next(row for row in rows if row["recharge_order_id"] == order)["business_label"]
         == f"充值订单 · {number}"
     )
-    task = next(row for row in rows if row["task_id"] == "ledger-task")
+    task = next(row for row in rows if row["id"] == "ledger-hold")
+    assert task["task_id"] == "ledger-task"
     assert task["business_label"] == "视频生成 · 庭院视频项目" and task["billing_round"] == 1
     assert task["project_name"] == "庭院视频项目"
     from app.billing_catalog import SERVICES
@@ -645,6 +659,12 @@ def test_wallet_business_references_show_order_number_and_generation_project(
     assert business["source_id"] == "ledger-asr-business"
     assert business["business_label"] == SERVICES["asr"].name
     assert business["task_id"] is None and business["oral_task_id"] is None
+    child = next(row for row in rows if row["id"] == "child-hold")
+    assert child["source_id"] == "child-source"
+    assert child["business_label"] == SERVICES["analysis"].name
+    foreign = next(row for row in rows if row["id"] == "wrong-hold")
+    assert foreign["project_name"] is None
+    assert foreign["business_label"] == "视频生成 · 历史项目未记录"
     exported = client.get(
         "/api/control/wallet-transactions.csv",
         headers=headers,
@@ -2817,6 +2837,14 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
             "('usage-attention', 'usage-batch', 'metaso', 'h3', "
             " 'SUBMISSION_UNCERTAIN', 'PENDING')"
         )
+        # 终态与待处理可以重叠，未来任务只计入历史总数。
+        conn.execute("""
+            INSERT INTO generation_tasks
+                (id, batch_id, provider, model, status, archive_status, created_at)
+            VALUES ('usage-overlap','usage-batch','metaso','h3','FAILED','ARCHIVE_FAILED',now()),
+                   ('usage-future','usage-batch','metaso','h3','SUCCEEDED','DIRECT',
+                    now()+interval '1 day')
+        """)
         conn.execute(
             "INSERT INTO person_identities (id,owner_user_id,display_name,authorization_status,"
             "source_quality_status,status,created_by) VALUES "
@@ -2849,15 +2877,15 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
 
     assert response.status_code == 200, response.text
     customer = response.json()["items"][0]
-    assert customer["generation_total"] == 9
-    assert customer["generation_succeeded"] == 2
-    assert customer["generation_failed"] == 2
+    assert customer["generation_total"] == 11
+    assert customer["generation_succeeded"] == 3
+    assert customer["generation_failed"] == 3
     assert customer["generation_in_progress"] == 2
-    assert customer["generation_attention"] == 3
+    assert customer["generation_attention"] == 4
     # 分身也计入近期任务，待处理同时算近期失败，不计入累计失败。
-    assert customer["generation_total_30d"] == 10
+    assert customer["generation_total_30d"] == 11
     assert customer["generation_succeeded_30d"] == 3
-    assert customer["generation_failed_30d"] == customer["generation_failed_7d"] == 5
+    assert customer["generation_failed_30d"] == customer["generation_failed_7d"] == 6
     assert customer["credits_spent"] == 1
 
     def recent() -> int:
@@ -2869,7 +2897,7 @@ def test_list_customers_aggregates_generation_usage_and_settled_credits(
 
     with psycopg.connect(_t23_dsn(), autocommit=True) as conn:
         conn.execute("""
-            UPDATE generation_tasks SET status='RUNNING';
+            UPDATE generation_tasks SET status='RUNNING', archive_status='PENDING';
             UPDATE oral_tasks SET status='RUNNING';
             UPDATE oral_avatars SET submission_state='SUBMISSION_UNKNOWN' WHERE id='usage-avatar'
         """)
@@ -3012,21 +3040,24 @@ def test_admin_can_set_read_and_reset_customer_unit_price(client: TestClient) ->
     assert initial.json()["unit_price_fen"] == BASE_UNIT_PRICE_FEN
     assert initial.json()["custom_unit_price_fen"] is None
 
-    update = client.put(
-        _unit_price_path(),
-        headers={**admin, IDEMPOTENCY_KEY_HEADER: "price-set-500"},
-        json={
-            "confirm": True,
-            "reason": "客户合同约定价格",
-            "unit_price_fen": 500,
-        },
-    )
+    price_headers = {**admin, IDEMPOTENCY_KEY_HEADER: "price-set-500"}
+    price = {"confirm": True, "reason": "客户合同约定价格", "unit_price_fen": 500}
+    update = client.put(_unit_price_path(), headers=price_headers, json=price)
     assert update.status_code == 200, update.text
     assert update.json()["unit_price_fen"] == 500
     assert update.json()["custom_unit_price_fen"] == 500
     assert update.json()["default_unit_price_fen"] == BASE_UNIT_PRICE_FEN
     assert update.json()["min_recharge_fen"] == MIN_RECHARGE_FEN
     assert update.json()["recharge_step_fen"] == RECHARGE_STEP_FEN
+
+    replay = client.put(_unit_price_path(), headers=price_headers, json=price)
+    assert replay.status_code == 200 and replay.json() == update.json()
+    assert replay.headers["X-Idempotent-Replay"] == "true"
+    assert _fetch_one(
+        "SELECT COUNT(*) FROM audit_logs WHERE action='customer_unit_price.update' "
+        "AND entity_id=%s",
+        (CUSTOMER_USER_ID,),
+    ) == (1,)
 
     stored = _fetch_one(
         "SELECT unit_price_fen, updated_by_user_id FROM customer_unit_prices WHERE user_id = %s",
@@ -3322,6 +3353,60 @@ def test_customers_csv_escapes_formula_prefix_usernames(client: TestClient) -> N
     assert "customer_u" in usernames
 
 
+def test_wallet_page_balances_include_hidden_history_but_never_other_users(
+    route_state: str,
+) -> None:
+    from app.auth import CurrentUser
+    from app.control_routes import ControlWalletTransactionPage, list_wallet_transactions
+    from app.db_portable import BusinessConnection
+
+    actor = CurrentUser(id="admin_u", username="admin_u", display_name="Admin User", role="admin")
+    with psycopg.connect(route_state) as raw:
+        # 临时表复现迁移前未编号的历史行，不关闭真实账本的不可变触发器。
+        raw.execute(
+            "CREATE TEMP TABLE wallet_transactions AS TABLE wallet_transactions WITH NO DATA"
+        )
+        raw.execute(
+            """
+            INSERT INTO wallet_transactions
+                (id, user_id, type, available_delta, reserved_delta, ledger_sequence, created_at)
+            VALUES
+                ('legacy','customer_u','CHARGE',20,0,NULL,'2024-01-01'),
+                ('other','admin_u','CHARGE',700,0,1,'2024-01-01'),
+                ('a','customer_u','RESERVE',-3,3,2,'2024-02-04'),
+                ('b','customer_u','RELEASE',3,-3,3,'2024-02-03'),
+                ('c','customer_u','RESERVE',-4,4,4,'2024-02-03'),
+                ('d','customer_u','RESERVE',-2,2,5,'2024-02-01')
+            """
+        )
+        conn = BusinessConnection.postgres(raw)
+
+        def balances(
+            page: ControlWalletTransactionPage,
+        ) -> list[tuple[str, int | None, int | None]]:
+            return [(r.id, r.available_balance_after, r.reserved_balance_after) for r in page.items]
+
+        page = list_wallet_transactions(conn, actor, limit=10, offset=0)
+        assert balances(page) == [
+            ("d", 14, 6),
+            ("c", 16, 4),
+            ("b", 20, 0),
+            ("a", 17, 3),
+            ("other", 700, 0),
+            ("legacy", None, None),
+        ]
+        filtered = list_wallet_transactions(
+            conn, actor, user_id="customer_u", type="RESERVE", limit=1, offset=1
+        )
+        assert filtered.total == 3
+        assert balances(filtered) == [("c", 16, 4)]
+        assert balances(list_wallet_transactions(conn, actor, limit=1, offset=5)) == [
+            ("legacy", None, None)
+        ]
+        empty = list_wallet_transactions(conn, actor, limit=1, offset=6)
+        assert empty.total == 6 and not empty.items
+
+
 @pytest.mark.parametrize("timezone", ["UTC", "Asia/Tokyo", "America/Los_Angeles"])
 def test_w15_order_and_wallet_exports_match_shanghai_filters(
     route_state: str, timezone: str
@@ -3493,6 +3578,45 @@ def _seed_refundable_opening() -> None:
             (f"opening-charge-{CUSTOMER_USER_ID}",),
         )
         assert updated.rowcount == 1
+
+
+def _probe_refund_permissions(client: TestClient, template: str) -> tuple[int, int, int]:
+    _seed_refundable_opening()
+    actor = "auditor_u" if template == "auditor" else "admin_u"
+    if actor == "admin_u":
+        with psycopg.connect(_t23_dsn()) as conn:
+            conn.execute("UPDATE users SET admin_template=%s WHERE id=%s", (template, actor))
+    session = _admin_session(client, actor)
+    me = client.get("/api/control/admin/session").json()["actor"]
+    assert me["template"] == template
+    assert ("funds.write" in me["permissions"]) == (template == "finance")
+
+    def refund(endpoint: str) -> int:
+        return client.post(
+            f"/api/control/customers/{CUSTOMER_USER_ID}/{endpoint}",
+            headers={**session, IDEMPOTENCY_KEY_HEADER: f"key-{uuid.uuid4()}"},
+            json={
+                "confirm": True,
+                "reason": "隔离退款权限验证",
+                "credits": -8,
+                "source_document_type": "REFUND_APPROVAL",
+                "source_document_ref": f"test-{endpoint}",
+                "original_recharge_order_no": f"OPENING-{CUSTOMER_USER_ID}",
+            },
+        ).status_code
+
+    adjustment = refund("adjustments")
+    source_refund = refund("source-refunds")
+    return adjustment, source_refund, len(_ledger_rows(CUSTOMER_USER_ID, "REFUND"))
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"), [("finance", (201, 201, 2)), ("auditor", (403, 403, 0))]
+)
+def test_refund_permissions_across_routes(
+    client: TestClient, template: str, expected: tuple[int, int, int]
+) -> None:
+    assert _probe_refund_permissions(client, template) == expected
 
 
 def test_reversal_writes_refund_row_and_audit_row_without_order(client: TestClient) -> None:
@@ -3927,6 +4051,9 @@ def test_adjustments_csv_exports_rows_with_same_filters(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """资金中心·人工调整导出：与 /adjustments 同筛选口径，走 control.export 审计。"""
+    import csv
+    import io
+
     from app import admin_customer_routes
 
     monkeypatch.setattr(admin_customer_routes, "control_export_account_limit", lambda: 2)
@@ -3939,9 +4066,15 @@ def test_adjustments_csv_exports_rows_with_same_filters(
     )
     assert created.status_code == 201, created.text
 
-    exported = client.get(
-        "/api/control/adjustments.csv?target_username=customer_u", headers=headers
-    )
+    filters = {
+        "actor_username": " admin ",
+        "target_username": " Customer User ",
+        "source_document_type": " CS_TICKET ",
+        "created_from": "2000-01-01",
+        "created_to": "2099-12-31",
+    }
+    listing = client.get("/api/control/adjustments", params=filters, headers=headers)
+    exported = client.get("/api/control/adjustments.csv", params=filters, headers=headers)
     assert exported.status_code == 200, exported.text
     assert exported.headers["content-type"].startswith("text/csv")
     assert "customer_u" in exported.text
@@ -3951,6 +4084,11 @@ def test_adjustments_csv_exports_rows_with_same_filters(
         "created_at,actor_username,target_username,source_document_type,"
         "source_document_ref,reason,amount_fen,credits"
     )
+
+    assert listing.status_code == 200, listing.text
+    rows = list(csv.DictReader(io.StringIO(exported.text)))
+    assert len(rows) == listing.json()["total"] == 1
+    assert rows[0]["source_document_ref"] == listing.json()["items"][0]["source_document_ref"]
 
     # 筛选不匹配时只有表头，不泄漏其他客户行。
     empty = client.get("/api/control/adjustments.csv?target_username=nobody", headers=headers)
@@ -3964,7 +4102,7 @@ def test_adjustments_csv_exports_rows_with_same_filters(
         "AND entity_id='admin_adjustments' AND actor_user_id='admin_u'"
     )
     assert sorted(json.loads(str(row[0]))["filters"]["target_username"] for row in audits) == [
-        "customer_u",
+        " Customer User ",
         "nobody",
     ]
 
@@ -3980,14 +4118,14 @@ def test_adjustments_csv_exports_rows_with_same_filters(
 def test_adjustment_reads_fail_closed(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    from app import admin_customer_routes
+    from app import admin_write_contract
 
     headers = _admin_session(client)
 
     def unavailable():
         raise RuntimeError("数据库不可用")
 
-    monkeypatch.setattr(admin_customer_routes, "pg_transaction", unavailable)
+    monkeypatch.setattr(admin_write_contract, "pg_transaction", unavailable)
     response = client.get(path, headers=headers)
     assert response.status_code == 503
     assert response.json()["detail"]["code"] == "ADJUSTMENT_SERVICE_UNAVAILABLE"
@@ -4228,6 +4366,29 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
             "('scope-failed','scope-b','metaso','h3','FAILED','PENDING',now()),"
             "('scope-old','scope-b','metaso','h3','FAILED','PENDING',now()-interval '31 days')"
         )
+        # 只有有线下收款凭据的实付才参与充值排序，普通调账不算现金。
+        conn.execute("""
+            INSERT INTO recharge_orders
+                (id, user_id, merchant_order_no, provider, status, pricing_scope,
+                 base_unit_price_fen_snapshot, charged_unit_price_fen_snapshot,
+                 min_recharge_fen_snapshot, recharge_step_fen_snapshot,
+                 amount_fen, credits, paid_at, payment_method)
+            SELECT uid, uid, 'order-' || uid, 'admin_adjustment', 'PAID', 'CUSTOMER_STANDARD',
+                   1000, 1000, 10000, 1000, amount, amount / 1000, now(), method
+            FROM (VALUES ('scope-5', 20000, 'offline'), ('scope-8', 11000, 'offline'),
+                         ('scope-9', 90000, NULL)) AS orders(uid, amount, method);
+            WITH boundary AS (
+                SELECT date_trunc('month', now() AT TIME ZONE 'Asia/Shanghai')
+                       - interval '8 hours' AS start_utc
+            )
+            INSERT INTO wallet_transactions
+                (id, user_id, type, available_delta, reserved_delta, task_id,
+                 billing_round, idempotency_key, created_at)
+            SELECT task, 'scope-24', 'SETTLE', 0, delta, task, 1, task,
+                   start_utc - seconds * interval '1 second'
+            FROM boundary CROSS JOIN (VALUES ('scope-success', -7, 0), ('scope-old', -19, 1))
+                 AS usage(task, delta, seconds)
+        """)
     headers = _admin_session(client)
     params = {"username": "scope-", "low_balance_threshold": 50, "limit": 1}
     page = client.get("/api/control/customers", params=params, headers=headers)
@@ -4274,6 +4435,13 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
         headers=headers,
     ).json()["items"][0]
     assert target["generation_total_30d"] == 2 and target["generation_failed_30d"] == 1
+    assert target["month_consumed_credits"] == 7 and target["credits_spent"] == 26
+    cash = client.get(
+        "/api/control/customers",
+        params={**params, "sort": "recharge", "limit": 25},
+        headers=headers,
+    ).json()["items"]
+    assert [row["total_recharge_fen"] for row in cash] == [20000, 11000] + [0] * 23
     assert target["success_rate_30d"] == 50 and target["low_balance"] is True
     target = client.get(
         "/api/control/customers",
@@ -4314,9 +4482,9 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
     assert [row["username"] for row in csv.DictReader(io.StringIO(exported.text))] == [
         row["username"] for row in filtered["items"]
     ]
-    for sort in ["recharge", "month_consumed", "last_active"]:
+    for sort in ["activated", "recharge", "month_consumed", "last_active"]:
         for direction in ["asc", "desc"]:
-            ids = []
+            ids: list[str] = []
             for offset in [0, 10, 20]:
                 rows = client.get(
                     "/api/control/customers",
@@ -4331,8 +4499,18 @@ def test_customer_attention_is_global_sorted_and_matches_export(client: TestClie
                 ).json()["items"]
                 ids.extend(row["user_id"] for row in rows)
             assert len(ids) == len(set(ids)) == 25
-            if sort == "last_active":
-                assert ids[0 if direction == "desc" else -1] == "scope-24"
+            export = client.get(
+                "/api/control/customers.csv",
+                params={**params, "limit": 25, "sort": sort, "direction": direction},
+                headers=headers,
+            )
+            assert export.status_code == 200, export.text
+            assert [row["username"] for row in csv.DictReader(io.StringIO(export.text))] == ids
+            ranked = ids if direction == "desc" else ids[::-1]
+            if sort == "recharge":
+                assert ranked[:2] == ["scope-5", "scope-8"]
+            if sort in ("last_active", "month_consumed"):
+                assert ranked[0] == "scope-24"
 
 
 def test_customer_page_keeps_filtered_summary_and_row_metrics(client: TestClient) -> None:

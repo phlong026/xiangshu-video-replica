@@ -794,11 +794,11 @@ def test_pool_exhaustion_fails_within_the_configured_timeout() -> None:
         }
     ):
         with pg_transaction(), pg_transaction():
-            started = time.monotonic()
+            started = time.perf_counter()
             with pytest.raises(PoolTimeout):
                 with pg_transaction():
                     pytest.fail("池已耗尽，第三次借用不得拿到连接")
-            elapsed = time.monotonic() - started
+            elapsed = time.perf_counter() - started
 
     assert elapsed >= timeout, f"必须真的等到配置超时才失败，实际 {elapsed:.3f}s"
     assert elapsed < DEFAULT_POOL_TIMEOUT, (

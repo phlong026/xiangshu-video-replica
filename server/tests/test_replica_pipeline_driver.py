@@ -224,17 +224,7 @@ def test_advance_follows_transition_table_and_rejects_illegal(biz: BusinessConne
     pipeline_id = _seed(biz, slot="trans")
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease is not None and lease.id == pipeline_id
-    rp.advance_status(
-        biz,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_IMPORTING,
-            next_stage=rp.STAGE_IMPORT,
-            sub_task_id="imp-1",
-            sub_task_column="import_task_id",
-        ),
-    )
+    rp.advance_status(biz, lease, rp.STATUS_IMPORTING, sub_task_id="imp-1")
     row = biz.execute(
         "SELECT status, stage, import_task_id, locked_by FROM replica_pipeline_tasks WHERE id = %s",
         (pipeline_id,),
@@ -247,14 +237,25 @@ def test_advance_follows_transition_table_and_rejects_illegal(biz: BusinessConne
     lease2 = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease2 is not None
     with pytest.raises(rp.ReplicaPipelineError) as excinfo:
-        rp.advance_status(
-            biz,
-            lease2,
-            decision=rp.AdvanceDecision(
-                kind="completed", next_status=rp.STATUS_COMPOSING, next_stage=rp.STAGE_COMPOSE
-            ),
-        )
+        rp.advance_status(biz, lease2, rp.STATUS_COMPOSING)
     assert excinfo.value.code == "REPLICA_PIPELINE_ILLEGAL_TRANSITION"
+
+
+def test_advance_rejects_failure_and_unrelated_reference(biz: BusinessConnection) -> None:
+    pipeline_id = _seed(biz, status=rp.STATUS_ANALYZING, slot="wrong-target")
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+    for status in (rp.STATUS_FAILED, rp.STATUS_SCRIPT_VERSIONING):
+        with pytest.raises(rp.ReplicaPipelineError) as excinfo:
+            rp.advance_status(biz, lease, status, sub_task_id="unrelated")
+        assert excinfo.value.code == "REPLICA_PIPELINE_ADVANCE_MISUSE"
+    rp.advance_status(biz, lease, rp.STATUS_SCRIPT_VERSIONING)
+    row = biz.execute(
+        "SELECT status, stage, analysis_task_id FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["analysis_task_id"] is None
+    assert row["status"] == rp.STATUS_SCRIPT_VERSIONING and row["stage"] == rp.STAGE_SCRIPT
 
 
 def test_set_next_poll_backs_off_and_releases_lease(biz: BusinessConnection) -> None:
@@ -822,15 +823,7 @@ def test_composing_can_return_to_first_framing(biz: BusinessConnection) -> None:
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease is not None and lease.id == pipeline_id
 
-    rp.advance_status(
-        biz,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_FIRST_FRAMING,
-            next_stage=rp.STAGE_FIRST_FRAME,
-        ),
-    )
+    rp.advance_status(biz, lease, rp.STATUS_FIRST_FRAMING)
 
     row = biz.execute(
         "SELECT status, stage, stage_retry_no FROM replica_pipeline_tasks WHERE id = %s",
@@ -854,6 +847,139 @@ def _mark_waiting_for_first_frame_choice(biz: BusinessConnection, pipeline_id: s
             pipeline_id,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("status", "column"),
+    [
+        (rp.STATUS_IMPORTING, "import_task_id"),
+        (rp.STATUS_ANALYZING, "analysis_task_id"),
+        (rp.STATUS_FIRST_FRAMING, "first_frame_task_id"),
+        (rp.STATUS_GENERATING, "batch_id"),
+    ],
+)
+def test_child_completion_only_schedules_the_current_parent(
+    biz: BusinessConnection, status: str, column: str
+) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    key = _seed(biz, status=status, slot="wake", poll_offset_seconds=300)
+    biz.execute(f"UPDATE replica_pipeline_tasks SET {column} = 'child' WHERE id = %s", (key,))
+    assert rp.wake_for_completed_task(biz, project_id="other", task_id="child") == 0
+    assert rp.wake_for_completed_task(biz, project_id="p-wake", task_id="old") == 0
+    assert rp.wake_for_completed_task(biz, project_id="p-wake", task_id="child") == 1
+    assert rp.wake_for_completed_task(biz, project_id="p-wake", task_id="child") == 0
+    lease = rp.acquire_replica_pipeline(biz, worker_id="next")
+    assert lease and lease.id == key and lease.status == status and lease.attempt == 1
+
+
+@pytest.mark.parametrize("notify_current", [True, False])
+def test_child_finishes_between_observation_and_backoff(
+    dsn: str, monkeypatch: pytest.MonkeyPatch, notify_current: bool
+) -> None:
+    from app import replica_pipeline_stages as stages
+
+    with psycopg.connect(dsn) as raw:
+        biz = BusinessConnection.postgres(raw)
+        biz.execute("DELETE FROM replica_pipeline_tasks")
+        key = _seed(biz, status=rp.STATUS_IMPORTING, slot=f"race-{notify_current}")
+        _seed_open_import_subtask(biz, key, status="RUNNING")
+        lease = rp.acquire_replica_pipeline(biz, worker_id="parent")
+        assert lease and lease.id == key
+    observe = stages.run_pipeline_stage
+    task_id = f"imp-{key}"
+
+    def finish_after_read(
+        conn: BusinessConnection, active: rp.ReplicaPipelineLease
+    ) -> stages.StageResult:
+        result = observe(conn, active)
+        assert result.kind == "waiting"
+        with psycopg.connect(dsn) as raw:
+            child = BusinessConnection.postgres(raw)
+            assert (
+                child.execute(
+                    "UPDATE viral_import_tasks SET status='SUCCEEDED' WHERE id=%s", (task_id,)
+                ).rowcount
+                == 1
+            )
+            raw.commit()
+            rp.wake_for_completed_task(
+                child, project_id=active.project_id, task_id=task_id if notify_current else "old"
+            )
+            if notify_current:
+                rp.wake_for_completed_task(child, project_id=active.project_id, task_id=task_id)
+            assert rp.acquire_replica_pipeline(child, worker_id="other") is None
+        return result
+
+    monkeypatch.setattr(rp, "pipeline_enabled", lambda _: True)
+    monkeypatch.setattr(stages, "run_pipeline_stage", finish_after_read)
+    with psycopg.connect(dsn) as raw:
+        assert stages.drive_pipeline_once(BusinessConnection.postgres(raw), lease) == "waiting"
+    with psycopg.connect(dsn) as raw:
+        next_lease = rp.acquire_replica_pipeline(BusinessConnection.postgres(raw), worker_id="next")
+    if notify_current:
+        assert next_lease and next_lease.id == key and next_lease.attempt == lease.attempt + 1
+    else:
+        assert next_lease is None
+
+
+def test_child_notification_after_committed_backoff(dsn: str) -> None:
+    with psycopg.connect(dsn) as raw:
+        biz = BusinessConnection.postgres(raw)
+        biz.execute("DELETE FROM replica_pipeline_tasks")
+        key = _seed(biz, status=rp.STATUS_IMPORTING, slot="after-poll")
+        _seed_open_import_subtask(biz, key, status="RUNNING")
+        lease = rp.acquire_replica_pipeline(biz, worker_id="parent")
+        assert lease and lease.id == key
+        rp.set_next_poll(biz, lease)
+
+    with psycopg.connect(dsn) as raw:
+        child = BusinessConnection.postgres(raw)
+        assert rp.acquire_replica_pipeline(child, worker_id="early") is None
+        task_id = f"imp-{key}"
+        assert (
+            child.execute(
+                "UPDATE viral_import_tasks SET status='SUCCEEDED' WHERE id=%s", (task_id,)
+            ).rowcount
+            == 1
+        )
+        raw.commit()
+        assert rp.wake_for_completed_task(child, project_id=lease.project_id, task_id=task_id) == 1
+        assert rp.wake_for_completed_task(child, project_id=lease.project_id, task_id=task_id) == 0
+
+    with psycopg.connect(dsn) as raw:
+        next_lease = rp.acquire_replica_pipeline(BusinessConnection.postgres(raw), worker_id="next")
+        assert next_lease and next_lease.id == key and next_lease.attempt == lease.attempt + 1
+
+
+def test_source_wake_respects_fallback_review_lease_and_suspension(biz: BusinessConnection) -> None:
+    biz.execute("DELETE FROM replica_pipeline_tasks")
+    key = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="source", poll_offset_seconds=300)
+    biz.execute(
+        """UPDATE replica_pipeline_tasks SET stage_detail =
+           '{"firstFrame":{"sourceFrameTaskId":"src","sourceFrameFallbackTaskId":"new"}}'
+           WHERE id = %s""",
+        (key,),
+    )
+    assert rp.wake_for_completed_task(biz, project_id="p-source", task_id="src") == 0
+    assert rp.wake_for_completed_task(biz, project_id="p-source", task_id="new") == 1
+    for guard in (
+        "suspended_at = now()",
+        "locked_by = 'busy', locked_until = now() + interval '5 minutes'",
+        """stage_detail = '{"firstFrame":{"sourceFrameTaskId":"new","review":{}}}'""",
+        "status = 'AWAIT_CONFIRM'",
+    ):
+        biz.execute(
+            f"UPDATE replica_pipeline_tasks SET next_poll_at = now() + interval '5 minutes', "
+            f"{guard} WHERE id = %s",
+            (key,),
+        )
+        assert rp.wake_for_completed_task(biz, project_id="p-source", task_id="new") == 0
+        biz.execute(
+            """UPDATE replica_pipeline_tasks SET suspended_at = NULL, locked_by = NULL,
+               locked_until = NULL, stage_detail = '{"firstFrame":{"sourceFrameTaskId":"new"}}'
+               WHERE id = %s""",
+            (key,),
+        )
 
 
 def test_wake_first_frame_review_pulls_only_review_waiters_forward(
@@ -993,15 +1119,7 @@ def test_lease_expiry_enforced_across_transaction_boundary(
         elif writer == "defer_review":
             rp.defer_generation_review(biz, lease, code="GENERATION_BATCH_MISSING")
         elif writer == "advance_status":
-            rp.advance_status(
-                biz,
-                lease,
-                decision=rp.AdvanceDecision(
-                    kind="completed",
-                    next_status=rp.STATUS_ANALYZING,
-                    next_stage=rp.STAGE_ANALYZE,
-                ),
-            )
+            rp.advance_status(biz, lease, rp.STATUS_ANALYZING)
         else:
             rp.settle_failure(biz, lease, code="X", message="x")
     assert excinfo.value.code == "REPLICA_PIPELINE_LEASE_LOST"

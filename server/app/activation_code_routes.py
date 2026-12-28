@@ -43,10 +43,7 @@ fails closed with 503 (SQLite stays the internal P0 lane).
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import logging
-import os
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -64,6 +61,11 @@ from app.activation_code_service import (
     normalize_activation_code,
 )
 from app.api_errors import http_error as _http
+from app.customer_device_service import (
+    fingerprint_digests_for,
+    highest_device_domain_key,
+    keyed_digest,
+)
 from app.customer_idempotency import (
     EnvelopeRecord,
     IdempotencyKeyError,
@@ -94,13 +96,10 @@ from app.security_rate_limit import (
     _server_now,
     activation_code_limit,
     activation_ip_limit,
-    apply_anti_enumeration_delay,
+    audit_code_rejection,
     client_ip_from_request,
     consume_rate_limit,
-    failure_alert_active,
-    failure_alert_threshold,
     rate_limit_window_seconds,
-    record_auth_failure,
 )
 from app.software_licenses import bind_legacy_device_license, software_license_expired
 
@@ -111,15 +110,11 @@ REQUEST_ID_HEADER = "X-Request-Id"
 REPLAY_HEADER = "X-Idempotent-Replay"
 RETRY_AFTER_HEADER = "Retry-After"
 
-DEVICE_FINGERPRINT_HMAC_KEY_ENV = "VIDEO_REPLICA_DEVICE_FINGERPRINT_HMAC_KEY"
-
 # T19 / SES-01: heartbeat every 30 seconds, lease 90 seconds. The activation
 # transaction grants the first lease with the SAME constant the T19 renewals
 # use — imported from customer_session_service so the two can never drift
 # apart (a mismatched pair would make the activation lease longer or shorter
 # than every heartbeat renewal).
-MIN_HMAC_KEY_BYTES = 32
-MAX_KEY_VERSION = 64
 USERNAME_MAX_ATTEMPTS = 5
 FINGERPRINT_UNIQUE_CONSTRAINT = "uq_customer_devices_fingerprint"
 # M2 review M1: the cross-version probe key (revision 034) — its unique
@@ -157,48 +152,6 @@ def _is_unified_rejection(exc: HTTPException) -> bool:
         and isinstance(detail, dict)
         and detail.get("code") == "ACTIVATION_UNAVAILABLE"
     )
-
-
-def _audit_code_rejection(
-    *,
-    code_identifier: str,
-    request_id: str,
-) -> None:
-    """T15 / ACT-08: audit one unified rejection and burn the constant delay.
-
-    The failure event lands in its own autocommit transaction so a rolled-
-    back activation transaction never refunds the audit trail. Recording is
-    best-effort: a flaky audit write must not turn a legal 400 into a 500,
-    so it logs and swallows its own failure. The trailing-window alert
-    threshold is checked here and crosses as an ERROR-level log record —
-    the hook the T37 / OPS-02 alerting pipeline consumes.
-    """
-    try:
-        window = rate_limit_window_seconds()
-        with pg_transaction() as conn:
-            record_auth_failure(
-                conn,
-                dimension=DIMENSION_ACTIVATE_CODE,
-                identifier=code_identifier,
-                request_id=request_id,
-            )
-            if failure_alert_active(
-                conn,
-                dimension=DIMENSION_ACTIVATE_CODE,
-                window_seconds=window,
-                threshold=failure_alert_threshold(),
-            ):
-                logger.error(
-                    "security alert: activation code-side failures crossed the "
-                    "alert threshold (window=%ss threshold=%s)",
-                    window,
-                    failure_alert_threshold(),
-                )
-    except Exception:
-        logger.warning("security failure audit unavailable", exc_info=True)
-    # The constant-cost delay runs even when the audit write failed: the
-    # timing profile must not depend on database health.
-    apply_anti_enumeration_delay()
 
 
 def _probe_replayable_response(
@@ -264,58 +217,6 @@ def _probe_replayable_response(
 def _generate_customer_username() -> str:
     """Server-generated identity: no code fragment, phone or enumerable order."""
     return f"customer-{secrets.token_hex(6)}"
-
-
-# ---------------------------------------------------------------------------
-# Versioned keys (T11 activation-code-service precedent, device domain)
-# ---------------------------------------------------------------------------
-
-
-def _env_key_candidates(base_env: str, key_version: int) -> list[str]:
-    candidates = [f"{base_env}_V{key_version}"]
-    if key_version == 1:
-        candidates.append(base_env)
-    return candidates
-
-
-def _configured_key_versions(base_env: str) -> list[int]:
-    return [
-        version
-        for version in range(1, MAX_KEY_VERSION + 1)
-        if any(os.environ.get(name, "").strip() for name in _env_key_candidates(base_env, version))
-    ]
-
-
-def _device_domain_hmac_key(key_version: int) -> bytes:
-    """The device-domain HMAC key (raw bytes): fingerprints and credentials."""
-    for name in _env_key_candidates(DEVICE_FINGERPRINT_HMAC_KEY_ENV, key_version):
-        value = os.environ.get(name, "").strip()
-        if not value:
-            continue
-        raw = value.encode("utf-8")
-        if len(raw) < MIN_HMAC_KEY_BYTES:
-            raise ActivationKeyError(f"{name} must be at least {MIN_HMAC_KEY_BYTES} bytes")
-        return raw
-    raise ActivationKeyError(
-        f"{DEVICE_FINGERPRINT_HMAC_KEY_ENV} for key version {key_version} is not configured"
-    )
-
-
-def _highest_device_domain_key() -> tuple[int, bytes]:
-    configured = _configured_key_versions(DEVICE_FINGERPRINT_HMAC_KEY_ENV)
-    if not configured:
-        raise ActivationKeyError(f"no {DEVICE_FINGERPRINT_HMAC_KEY_ENV} key version is configured")
-    version = max(configured)
-    return version, _device_domain_hmac_key(version)
-
-
-# ---------------------------------------------------------------------------
-# Keyed digests (§7 / §12.1)
-# ---------------------------------------------------------------------------
-
-
-def _keyed_digest(key: bytes, value: str) -> str:
-    return hmac.new(key, value.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -458,7 +359,7 @@ def _recover_or_bind_active_device(
     user_id = bound_user_id
     username = str(account[0])
     device_token = secrets.token_urlsafe(32)
-    token_digest = _keyed_digest(hmac_key, device_token)
+    token_digest = keyed_digest(hmac_key, device_token)
     now_iso = server_now.replace(microsecond=0).isoformat()
 
     if row is None:
@@ -641,7 +542,7 @@ def _run_activation(
 
     device_id = str(uuid.uuid4())
     device_token = secrets.token_urlsafe(32)
-    token_digest = _keyed_digest(hmac_key, device_token)
+    token_digest = keyed_digest(hmac_key, device_token)
     conn.execute(
         "INSERT INTO customer_devices "
         "(id, activation_code_id, user_id, slot_no, display_name, platform, "
@@ -767,7 +668,7 @@ def _run_activation(
 
     # Epoch-1 session on the server clock with the 7-day sliding expiry.
     session_token = secrets.token_urlsafe(32)
-    session_token_digest = _keyed_digest(hmac_key, session_token)
+    session_token_digest = keyed_digest(hmac_key, session_token)
     session_id = str(uuid.uuid4())
     lease_until = (server_now + timedelta(seconds=SESSION_VALIDITY_SECONDS)).replace(microsecond=0)
     conn.execute(
@@ -852,7 +753,7 @@ def activate_first_device(
         ) from exc
 
     try:
-        fingerprint_key_version, hmac_key = _highest_device_domain_key()
+        fingerprint_key_version, hmac_key = highest_device_domain_key()
         aead_key_version, aead_key = highest_customer_aead_key()
         key_digests = idempotency_key_digests(idempotency_key)
         key_digest = key_digests[0]
@@ -875,10 +776,7 @@ def activate_first_device(
     # and the envelope-scope lookup below must both recognize an identity
     # established under an older version, while new rows always carry the
     # highest version's digest.
-    fingerprint_digests = [
-        _keyed_digest(_device_domain_hmac_key(version), fingerprint)
-        for version in _configured_key_versions(DEVICE_FINGERPRINT_HMAC_KEY_ENV)
-    ]
+    fingerprint_digests, _ = fingerprint_digests_for(fingerprint)
     fingerprint_hmac = fingerprint_digests[-1]
     scope_candidates = list(reversed(fingerprint_digests))
     # canonical_code is None only for malformed codes; those requests are
@@ -976,7 +874,9 @@ def activate_first_device(
         # T15 / ACT-08: the malformed rejection joins the unified audit and
         # constant-delay path (no valid digest exists for it — the fixed
         # "malformed" identifier keeps the failure countable).
-        _audit_code_rejection(
+        audit_code_rejection(
+            logger=logger,
+            channel="activation",
             code_identifier="malformed",
             request_id=get_or_create_request_id(request),
         )
@@ -1164,7 +1064,9 @@ def activate_first_device(
         # expired, suspended, revoked and already-active codes share one
         # response body *and* one latency profile.
         if _is_unified_rejection(exc):
-            _audit_code_rejection(
+            audit_code_rejection(
+                logger=logger,
+                channel="activation",
                 code_identifier=code_digests[0] if code_digests else fingerprint_hmac,
                 request_id=request_id,
             )

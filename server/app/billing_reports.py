@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
-from app.billing_catalog import SERVICES
+from app.billing_catalog import SERVICES, VIDEO_SERVICES
 from app.db_portable import BusinessConnection
 from app.sql_pagination import PAGE_CLAUSE
 
@@ -276,7 +276,7 @@ def source_action_detail(
     )
     if not actions:
         return None
-    operations = []
+    operations: dict[str, dict[str, Any]] = {}
     for row in conn.execute(
         "SELECT o.*,COALESCE(u.username,'平台后台') AS username "
         "FROM billing_effective_operations o "
@@ -287,16 +287,17 @@ def source_action_detail(
     ).fetchall():
         item = dict(row)
         item["revenue_fen"] = item.pop("effective_revenue_fen")
-        item["attempts"] = [
-            dict(attempt)
-            for attempt in conn.execute(
-                "SELECT * FROM billing_effective_attempts WHERE operation_id=%s ORDER BY "
-                "created_at,id",
-                (item["id"],),
-            ).fetchall()
-        ]
-        operations.append(item)
-    return {"action": actions[0], "operations": operations, "scopes": actions}
+        item["attempts"] = []
+        operations[item["id"]] = item
+    if operations:
+        # 仅按已通过作用域筛选的操作取调用，避免同号动作跨用户混账。
+        for attempt in conn.execute(
+            "SELECT * FROM billing_effective_attempts WHERE operation_id=ANY(%s) "
+            "ORDER BY operation_id,created_at,id",
+            (list(operations),),
+        ).fetchall():
+            operations[attempt["operation_id"]]["attempts"].append(dict(attempt))
+    return {"action": actions[0], "operations": list(operations.values()), "scopes": actions}
 
 
 def statistics(
@@ -351,12 +352,12 @@ def statistics(
           sum(CASE WHEN unit='second' THEN actual_units ELSE 0 END) AS seconds,
           sum(CASE WHEN unit='image' THEN actual_units ELSE 0 END) AS images,
           sum(CASE WHEN unit='call' AND user_id IS NOT NULL THEN actual_units ELSE 0 END) AS calls,
-          sum(CASE WHEN service IN ('video_768p','video_2k','oral') AND state='SUCCEEDED'
+          sum(CASE WHEN service = ANY(%s) AND state='SUCCEEDED'
             THEN actual_units ELSE 0 END) AS video_seconds
         FROM facts GROUP BY GROUPING SETS ((period),() {", (service)" if include_services else ""})
         ORDER BY period NULLS LAST {service_order}
     """,
-        (*params, grain),
+        (*params, grain, [*VIDEO_SERVICES, "oral"]),
     ).fetchall()
     metrics = {}
     services = []

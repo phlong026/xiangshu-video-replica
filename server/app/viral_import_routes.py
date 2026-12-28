@@ -63,6 +63,7 @@ from app.viral_wechat_link import WechatLinkClient, wechat_link_client_from_sett
 
 router = APIRouter(prefix="/api/viral", tags=["viral"])
 _LINK_RECEIPT_LEASE = timedelta(minutes=2)
+_LINK_RESOLUTION_SERVICE = "link_resolution"
 # 与上传/拆解预检保持一致：30 秒硬上限 + 舍入容差。
 _MAX_LINK_DURATION_SECONDS = MAX_DURATION_SECONDS + DURATION_ROUNDING_TOLERANCE_SECONDS
 _MAX_LINK_DURATION_MS = int(_MAX_LINK_DURATION_SECONDS * 1000)
@@ -450,6 +451,8 @@ def resolve_viral_link(
                     normalized_url=normalized_url,
                     purpose=request.purpose,
                 )
+                receipt_id = str(receipt["id"])
+                owner_user_id = str(receipt["owner_user_id"])
             if created:
                 with conn:
                     # 按域名分发解析通道：抖音/小红书走去水印网关，视频号走
@@ -464,8 +467,8 @@ def resolve_viral_link(
                     accept_operation(
                         conn,
                         user_id=actor.id,
-                        service="link_resolution",
-                        source_id=str(receipt["id"]),
+                        service=_LINK_RESOLUTION_SERVICE,
+                        source_id=receipt_id,
                         units=1,
                     )
         if not created:
@@ -476,17 +479,21 @@ def resolve_viral_link(
                     raise HTTPException(status_code=401, detail={"code": "SESSION_REPLACED"})
                 _mark_link_request_sent(
                     conn,
-                    receipt_id=str(receipt["id"]),
+                    receipt_id=receipt_id,
                     lease_owner=str(receipt["lease_owner"]),
                 )
                 from app.usage_billing import begin_source_attempt
 
-                begin_source_attempt(conn, str(receipt["id"]))
+                begin_source_attempt(
+                    conn, receipt_id, user_id=owner_user_id, source_kind=_LINK_RESOLUTION_SERVICE
+                )
         resolved = resolver.resolve(normalized_url, purpose=request.purpose)
         with db.write() as (conn, _cost_actor):
             from app.usage_billing import complete_source_attempt
 
-            complete_source_attempt(conn, str(receipt["id"]), usage=1)
+            complete_source_attempt(
+                conn, receipt_id, usage=1, user_id=owner_user_id, service=_LINK_RESOLUTION_SERVICE
+            )
         with db.write() as (conn, media_actor):
             if media_actor.id != actor.id:
                 raise HTTPException(status_code=401, detail={"code": "SESSION_REPLACED"})
@@ -507,11 +514,24 @@ def resolve_viral_link(
         if "receipt" in locals():
             with db.write() as (conn, _actor):
                 with conn:
-                    _record_link_failure(conn, receipt_id=str(receipt["id"]), error=exc)
+                    _record_link_failure(conn, receipt_id=receipt_id, error=exc)
                     from app.usage_billing import complete_source_attempt, finish_source
 
-                    complete_source_attempt(conn, str(receipt["id"]), usage=None)
-                    finish_source(conn, str(receipt["id"]), units=0, succeeded=False)
+                    complete_source_attempt(
+                        conn,
+                        receipt_id,
+                        usage=None,
+                        user_id=owner_user_id,
+                        service=_LINK_RESOLUTION_SERVICE,
+                    )
+                    finish_source(
+                        conn,
+                        receipt_id,
+                        units=0,
+                        succeeded=False,
+                        user_id=owner_user_id,
+                        service=_LINK_RESOLUTION_SERVICE,
+                    )
         raise HTTPException(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": exc.message},
@@ -554,7 +574,14 @@ def resolve_viral_link(
                 )
             from app.usage_billing import finish_source
 
-            finish_source(conn, str(receipt["id"]), units=1, succeeded=True)
+            finish_source(
+                conn,
+                receipt_id,
+                units=1,
+                succeeded=True,
+                user_id=owner_user_id,
+                service=_LINK_RESOLUTION_SERVICE,
+            )
             # 个人解析回执保存本次结果；共享记录只补新行，避免客户重复粘贴覆盖
             # 运营维护的信息。customer_import 只记录个人来源，不授予运营资格。
             inserted = upsert_viral_videos(conn, [video], commit=False, update_existing=False)

@@ -393,6 +393,46 @@ def test_enqueued_enqueues_import_and_advances(
     assert kwargs["idempotency_key"] == f"pipeline:{pipeline_id}:import:0"
 
 
+def test_import_recovery_keeps_retry_budget_and_waits(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_IMPORTING, slot="recover-import")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_retry_no = 1 WHERE id = %s", (pipeline_id,)
+    )
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot="recover-import")) == "waiting"
+    row = biz.execute(
+        """
+        SELECT status, import_task_id, stage_retry_no, locked_by, next_poll_at > now() AS deferred
+        FROM replica_pipeline_tasks WHERE id = %s
+        """,
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_IMPORTING and row["stage_retry_no"] == 1
+    assert row["import_task_id"] == "imp-1" and row["locked_by"] is None and row["deferred"]
+    kwargs = _stub_domains["import_enqueue_kwargs"]
+    assert kwargs["idempotency_key"] == f"pipeline:{pipeline_id}:import:1"
+    assert kwargs["request"].purpose == "replica"
+
+
+def test_advance_preserves_bound_import(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_ENQUEUED, slot="bound-import")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET import_task_id = 'bound' WHERE id = %s", (pipeline_id,)
+    )
+    assert stages.drive_pipeline_once(biz, _acquire(biz, slot="bound-import")) == "advanced"
+    row = biz.execute(
+        "SELECT status, stage, import_task_id FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None
+    assert row["status"] == rp.STATUS_IMPORTING and row["stage"] == rp.STAGE_IMPORT
+    assert row["import_task_id"] == "bound"
+
+
 def test_authorized_analysis_uses_frozen_snapshot(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:

@@ -14,8 +14,9 @@ import type {
   TrainingMaterialFolder,
   TrainingMaterialPublicItem,
   ViralImportPurpose,
-  ViralImportTask,
+  ViralListResponse,
   ViralPlatform,
+  ViralSort,
   ViralVideoItem,
 } from "../api";
 import {
@@ -23,9 +24,7 @@ import {
   cancelReplicaPipeline,
   confirmFirstFrame,
   confirmReplicaPipeline,
-  createMaterialUploadIntent,
   createPublishRecord,
-  createViralImportTask,
   customerVisibleErrorMessage,
   downloadMaterialAsset,
   downloadVideoToFile,
@@ -34,11 +33,9 @@ import {
   fetchViralVideoMedia,
   findActiveReplicaPipeline,
   generateCoverFromTemplate,
-  getAssetDownloadUrl,
   getRegenerationQuote,
   getReplicaPreflight,
   getStudioDraft,
-  getViralImportTask,
   initiateReplicaPipeline,
   initiateUploadedReplicaPipeline,
   listReplicaPipelineCharacters,
@@ -46,7 +43,6 @@ import {
   listViralFavorites,
   listViralVideos,
   openViralVideoDetail,
-  putMaterial,
   quoteReplicaPipeline,
   quoteReplicaTotal,
   type ReplicaPipelineCharacter,
@@ -56,7 +52,6 @@ import {
   readShotConsistencyIssues,
   regenerateReplicaPipeline,
   removeViralFavorite,
-  resolveMaterials,
   saveStudioDraft,
   saveViralFavorite,
 } from "../api";
@@ -77,10 +72,13 @@ import {
   persistViralDetailUrl,
   useCopyExtractionTask,
   useCopyQuote,
-  viralCopySource,
 } from "./CopyExtractionControls";
 import { useStudio } from "./context";
-import { studioAssetFromMaterial, studioVideoFromViral } from "./live";
+import {
+  resolveDraftAssets,
+  studioVideoFromViral,
+  uploadStudioMaterial,
+} from "./live";
 import {
   type CloudPublishAccount,
   canUseLocalPublishAccounts,
@@ -101,9 +99,10 @@ import {
   KUAISHOU_VERIFICATION_MESSAGE,
   PublishRecordsPanel,
 } from "./PublishRecordsPanel";
-import { createDraft } from "./state";
+import { createDraft, replaceAssets } from "./state";
 import {
   replicaDeliverySyncLabel,
+  replicaStopsPolling,
   replicaSubmissionReviewLabel,
   taskHasDeliverable,
 } from "./taskResults";
@@ -123,6 +122,7 @@ import {
   Panel,
   StudioDialog,
 } from "./ui";
+import { useAssetPreview } from "./useAssetPreview";
 import {
   awaitViralCacheReady,
   CACHE_BADGE_LABELS,
@@ -144,10 +144,10 @@ import {
 } from "./viralCache";
 import {
   clearViralImportIdempotencyKey,
+  enterViralCreation,
+  type ImportedSource,
+  importViralSource,
   previousViralImportIdempotencyKey,
-  shouldClearViralImportIdempotencyKey,
-  VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-  ViralImportPollingTimeoutError,
   viralImportIdempotencyKey,
 } from "./viralImport";
 import { isPublishedViralVideo } from "./viralVisibility";
@@ -188,7 +188,7 @@ function formatCount(value: number | null) {
 const viralInitialCount = 12;
 const viralPageSize = 12;
 
-function viralIdentity(video: StudioVideo) {
+export function viralIdentity(video: StudioVideo) {
   return video.platformKey && video.nativeId
     ? `${video.platformKey}:${video.nativeId}`
     : video.id;
@@ -590,15 +590,6 @@ export const REPLICA_STAGE_LABELS: Record<string, string> = {
   EXPIRED: "已过期",
 };
 
-// NEEDS_REVIEW_SETTLED 仍有可能通过原任务的结果恢复而交付。
-const REPLICA_TERMINAL_STATUSES = new Set([
-  "DELIVERED",
-  "DELIVERED_PARTIAL",
-  "FAILED",
-  "CANCELLED",
-  "EXPIRED",
-]);
-
 /**
  * 全自动复刻入口与状态控制（M8 v1）.
  *
@@ -608,53 +599,38 @@ const REPLICA_TERMINAL_STATUSES = new Set([
  */
 function ReplicaFramePreview({
   assetId,
+  projectId,
   alt,
   choice,
 }: {
   assetId: string;
+  projectId: string | null;
   alt: string;
   choice?: { label: string; disabled: boolean; onClick: () => void };
 }) {
-  const [url, setUrl] = useState<string>();
-  const [loadedUrl, setLoadedUrl] = useState<string>();
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let current = true;
-    setUrl(undefined);
-    setLoadedUrl(undefined);
-    setFailed(false);
-    void getAssetDownloadUrl(assetId, { fresh: attempt > 0 }).then(
-      (result) => {
-        if (current) setUrl(result.url);
-      },
-      () => {
-        if (current) setFailed(true);
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [assetId, attempt]);
-  if (failed)
+  const preview = useAssetPreview(assetId, {
+    projectId: projectId ?? undefined,
+    mode: "candidate",
+  });
+  if (preview.failed)
     return (
-      <Button variant="quiet" onClick={() => setAttempt((value) => value + 1)}>
+      <Button variant="quiet" onClick={preview.retry}>
         重试加载{alt}
       </Button>
     );
-  return url ? (
+  return preview.url ? (
     <div className="replica-opening-preview">
       <img
         className="replica-opening-frame"
-        src={url}
+        src={preview.url}
         alt={alt}
-        onLoad={() => setLoadedUrl(url)}
-        onError={() => setFailed(true)}
+        onLoad={preview.onLoad}
+        onError={preview.onError}
       />
       {choice && (
         <Button
           variant="outline"
-          disabled={choice.disabled || loadedUrl !== url}
+          disabled={choice.disabled || !preview.loaded}
           onClick={choice.onClick}
         >
           {choice.label}
@@ -687,13 +663,16 @@ function ReplicaPipelineControl({
   presentation?: "default" | "detail";
   secondaryAction?: ReactNode;
 }) {
-  const { notify, user, state, navigate, refresh } = useStudio();
+  const { notify, user, state, readDraft, navigate, refresh } = useStudio();
   const sourcePlatform = uploadedSource ? "upload" : video.platformKey;
   const sourceId = uploadedSource?.assetId ?? video.nativeId;
-  const [pipelineId, setPipelineId] = useState<string | null>(null);
-  const [status, setStatus] = useState<ReplicaPipelineStatus | null>(null);
+  const [pipeline, setPipeline] = useState<
+    ReplicaPipelineStatus | { id: string }
+  >();
+  const pipelineId = pipeline?.id;
+  const status = pipeline && "status" in pipeline ? pipeline : null;
   const [progressUnavailable, setProgressUnavailable] = useState(false);
-  const terminal = REPLICA_TERMINAL_STATUSES.has(status?.status ?? "");
+  const terminal = replicaStopsPolling(status?.status ?? "");
   const [quote, setQuote] = useState<ReplicaPipelineQuote | null>(null);
   const [reviewedVersion, setReviewedVersion] = useState<string>();
   const [quoteError, setQuoteError] = useState<string | null>(null);
@@ -804,7 +783,9 @@ function ReplicaPipelineControl({
     void findActiveReplicaPipeline(sourcePlatform, sourceId)
       .then((result) => {
         if (!cancelled) {
-          setPipelineId(result.pipelineId);
+          setPipeline(
+            result.pipelineId ? { id: result.pipelineId } : undefined,
+          );
           setBlockingPipelineId(result.blockingPipelineId);
           setFollowingBlocking(false);
         }
@@ -830,7 +811,7 @@ function ReplicaPipelineControl({
         const next = await fetchReplicaPipeline(pipelineId);
         if (cancelled) return;
         if (next?.id !== pipelineId) throw new Error("复刻任务响应不匹配。");
-        setStatus(next);
+        setPipeline(next);
         setProgressUnavailable(false);
         if (next.acceptedAttempt) {
           const { characterVersionId, key } = next.acceptedAttempt;
@@ -861,7 +842,7 @@ function ReplicaPipelineControl({
             }
           }
         }
-        if (REPLICA_TERMINAL_STATUSES.has(next.status)) return;
+        if (replicaStopsPolling(next.status)) return;
       } catch {
         if (cancelled) return;
         setProgressUnavailable(true);
@@ -911,7 +892,7 @@ function ReplicaPipelineControl({
         if (!mounted.current) return;
         if (previous.pipelineId) {
           clearViralImportIdempotencyKey(user.id, scope, previousKey);
-          setPipelineId(previous.pipelineId);
+          setPipeline({ id: previous.pipelineId });
           return;
         }
       }
@@ -979,7 +960,7 @@ function ReplicaPipelineControl({
           });
       clearViralImportIdempotencyKey(user.id, scope, attemptKey);
       if (!mounted.current) return;
-      setPipelineId(created.id);
+      setPipeline({ id: created.id });
       notify("AI 视频复刻已启动，后台处理中。");
       refresh();
     } catch (cause) {
@@ -1060,13 +1041,15 @@ function ReplicaPipelineControl({
     try {
       const accepted = await confirmReplicaPipeline(pipelineId, quote);
       if (!mounted.current) return;
-      setStatus(
-        (current) =>
-          current && {
-            ...current,
-            status: accepted.status,
-            batchId: accepted.batchId,
-          },
+      setPipeline((current) =>
+        current && "status" in current && current.id === pipelineId
+          ? {
+              ...current,
+              status: accepted.status,
+              batchId: accepted.batchId,
+              progress: undefined,
+            }
+          : current,
       );
       notify("已确认，开始生成视频");
       setQuote(null);
@@ -1106,8 +1089,7 @@ function ReplicaPipelineControl({
       await cancelReplicaPipeline(pipelineId);
       if (!mounted.current) return;
       notify("已放弃全自动复刻（已产出内容保留在项目中）");
-      setPipelineId(null);
-      setStatus(null);
+      setPipeline(undefined);
       setQuote(null);
       setQuoteError(null);
       setRecoveryAttempt((attempt) => attempt + 1);
@@ -1128,7 +1110,7 @@ function ReplicaPipelineControl({
             variant="primary"
             onClick={() => {
               setFollowingBlocking(true);
-              setPipelineId(blockingPipelineId);
+              setPipeline({ id: blockingPipelineId });
             }}
           >
             继续已有复刻
@@ -1322,12 +1304,13 @@ function ReplicaPipelineControl({
       (typeof status.stageDetail?.sourceAssetId === "string"
         ? status.stageDetail.sourceAssetId
         : undefined);
+    const draft = readDraft?.() ?? state.draft;
     refresh();
     navigate("replica", {
       ...(forStoryboard ? { storyboardReviewProjectId: status.projectId } : {}),
       draft:
-        state.draft.projectId === status.projectId
-          ? state.draft
+        draft.projectId === status.projectId
+          ? draft
           : {
               ...createDraft(),
               projectId: status.projectId,
@@ -1379,15 +1362,20 @@ function ReplicaPipelineControl({
           return;
         const accepted = await regenerateReplicaPipeline(pipelineId, price);
         if (!mounted.current) return;
-        setStatus({
+        setPipeline({
           ...status,
           status: accepted.status,
           batchId: accepted.batchId,
+          progress: undefined,
         });
       } else {
         const accepted = await acceptPartialReplicaPipeline(pipelineId);
         if (!mounted.current) return;
-        setStatus({ ...status, status: accepted.status });
+        setPipeline({
+          ...status,
+          status: accepted.status,
+          progress: undefined,
+        });
       }
       refresh();
     } catch (cause) {
@@ -1414,7 +1402,9 @@ function ReplicaPipelineControl({
     : candidatesVersionId
       ? "候选首帧待确认"
       : status
-        ? (REPLICA_STAGE_LABELS[status.status] ?? status.status)
+        ? status.progress?.label ||
+          REPLICA_STAGE_LABELS[status.status] ||
+          status.status
         : "启动中…";
   const quoteStale = quoteAgeMs > 300_000;
   const fees = status?.feeSummary;
@@ -1427,8 +1417,7 @@ function ReplicaPipelineControl({
             variant="quiet"
             disabled={busy}
             onClick={() => {
-              setPipelineId(null);
-              setStatus(null);
+              setPipeline(undefined);
               setQuote(null);
               setQuoteError(null);
               setRecoveryAttempt((attempt) => attempt + 1);
@@ -1478,6 +1467,7 @@ function ReplicaPipelineControl({
           {openingShot && <p>第一镜头 · {openingShot}</p>}
           {sourceFrameAssetId && (
             <ReplicaFramePreview
+              projectId={status.projectId}
               assetId={sourceFrameAssetId}
               alt={sourceFrameTime ? `原片 ${sourceFrameTime} 秒` : "原片画面"}
             />
@@ -1493,6 +1483,7 @@ function ReplicaPipelineControl({
             {frameCandidates.map((assetId, index) => (
               <ReplicaFramePreview
                 key={assetId}
+                projectId={status.projectId}
                 assetId={assetId}
                 alt={`候选首帧 ${index + 1}`}
                 choice={{
@@ -1545,6 +1536,7 @@ function ReplicaPipelineControl({
               <div className="replica-opening-candidates">
                 {sourceFrameAssetId && (
                   <ReplicaFramePreview
+                    projectId={status.projectId}
                     assetId={sourceFrameAssetId}
                     alt={
                       sourceFrameTime
@@ -1555,6 +1547,7 @@ function ReplicaPipelineControl({
                 )}
                 {firstFrame?.preservedOpening !== true && (
                   <ReplicaFramePreview
+                    projectId={status.projectId}
                     assetId={status.firstFrameAssetId}
                     alt="已确认首帧"
                   />
@@ -1634,8 +1627,7 @@ function ReplicaPipelineControl({
               // 重新发起 = 新尝试（评审 M8-r2#6/M8-r3#5）：换幂等键并清空
               // 状态与报价，回到入口按钮；网络结果不确定时用户可先留在
               // 本页重试原键（放弃路径亦会清键）。
-              setPipelineId(null);
-              setStatus(null);
+              setPipeline(undefined);
               setQuote(null);
               setQuoteError(null);
             }}
@@ -1698,100 +1690,104 @@ function ReplicaPipelineControl({
   );
 }
 
-export function ViralFavoriteButton({
-  video,
-  savedFromServer,
-  onSavedChange,
-  compact = false,
-}: {
+type FavoriteProps = {
   video: StudioVideo;
   savedFromServer?: boolean;
   onSavedChange?: (saved: boolean) => void;
   compact?: boolean;
-}) {
-  const { state, review, notify, patchState, user } = useStudio();
-  const [saved, setSaved] = useState(
-    savedFromServer ?? state.favorites.includes(video.id),
+};
+
+// 收藏列表可能在请求结束前就移除卡片。请求归列表所有，离页或换账号才取消回滚。
+export function useFavoriteButton(sourceId?: string) {
+  const { state, review, notify, patchState, updateData, user } = useStudio();
+  const scope = useMemo(
+    () => ({ account: user.id, sourceId }),
+    [user.id, sourceId],
   );
-  const [savingOperation, setSavingOperation] = useState<{
-    accountId: string;
-    operationId: number;
-  }>();
-  const accountRef = useRef(user.id);
-  const operationRef = useRef(0);
-  if (accountRef.current !== user.id) {
-    accountRef.current = user.id;
-    operationRef.current += 1;
-  }
-  const saving = Boolean(
-    savingOperation &&
-      savingOperation.accountId === user.id &&
-      savingOperation.operationId === operationRef.current,
-  );
-  useEffect(() => {
-    if (savedFromServer !== undefined) setSaved(savedFromServer);
-  }, [savedFromServer]);
-  useEffect(() => {
+  const active = useRef<typeof scope | null>(scope);
+  const favorites = useRef(state.favorites);
+  const [pending, setPending] = useState(new Set<string>());
+  useLayoutEffect(() => {
+    favorites.current = state.favorites;
+  }, [state.favorites]);
+  useLayoutEffect(() => {
+    active.current = scope;
+    setPending((current) => (current.size ? new Set() : current));
     return () => {
-      operationRef.current += 1;
+      active.current = null;
     };
-  }, []);
+  }, [scope]);
 
-  const toggle = async () => {
-    if (saving) return;
-    const operation = {
-      accountId: user.id,
-      operationId: ++operationRef.current,
-    };
-    const isCurrent = () =>
-      accountRef.current === operation.accountId &&
-      operationRef.current === operation.operationId;
-    const nextSaved = !saved;
-    if (!isCurrent()) return;
-    setSaved(nextSaved);
-    onSavedChange?.(nextSaved);
-    patchState({
-      favorites: nextSaved
-        ? [...new Set([...state.favorites, video.id])]
-        : state.favorites.filter((id) => id !== video.id),
-    });
-    if (review || !video.platformKey || !video.nativeId) return;
-    setSavingOperation(operation);
-    try {
-      if (nextSaved) {
-        await saveViralFavorite(video.platformKey, video.nativeId);
-      } else {
-        await removeViralFavorite(video.platformKey, video.nativeId);
+  return ({
+    video,
+    savedFromServer,
+    onSavedChange,
+    compact,
+  }: FavoriteProps) => {
+    const saved = savedFromServer ?? state.favorites.includes(video.id);
+    const saving = active.current === scope && pending.has(video.id);
+    const apply = (next: boolean) => {
+      onSavedChange?.(next);
+      if (!review && video.platformKey && video.nativeId) {
+        updateData((current) => ({
+          ...current,
+          videos: current.videos.map((candidate) =>
+            viralIdentity(candidate) === viralIdentity(video)
+              ? { ...candidate, isFavorite: next }
+              : candidate,
+          ),
+        }));
+        return;
       }
-    } catch {
-      if (!isCurrent()) return;
-      setSaved(saved);
-      onSavedChange?.(saved);
-      patchState({
-        favorites: saved
-          ? [...new Set([...state.favorites, video.id])]
-          : state.favorites.filter((id) => id !== video.id),
-      });
-      notify("收藏失败，已恢复原状态");
-    } finally {
-      if (isCurrent()) setSavingOperation(undefined);
-    }
-  };
+      const ids = new Set(favorites.current);
+      if (next) ids.add(video.id);
+      else ids.delete(video.id);
+      favorites.current = [...ids];
+      patchState({ favorites: favorites.current });
+    };
 
-  return (
-    <Button
-      variant="outline"
-      className={compact ? "viral-card-favorite" : undefined}
-      aria-label={`收藏 ${video.title}`}
-      aria-pressed={saved}
-      title={saved ? "取消收藏" : "收藏视频"}
-      disabled={saving}
-      onClick={() => void toggle()}
-    >
-      <Icon name="star" size={18} />
-      {!compact && (saved ? "已收藏" : "收藏")}
-    </Button>
-  );
+    const toggle = async () => {
+      if (saving || active.current !== scope) return;
+      apply(!saved);
+      if (review || !video.platformKey || !video.nativeId) return;
+      setPending((current) => new Set(current).add(video.id));
+      try {
+        const change = saved ? removeViralFavorite : saveViralFavorite;
+        await change(video.platformKey, video.nativeId);
+      } catch {
+        if (active.current !== scope) return;
+        apply(saved);
+        notify("收藏失败，已恢复原状态");
+      } finally {
+        if (active.current === scope)
+          setPending((current) => {
+            const next = new Set(current);
+            next.delete(video.id);
+            return next;
+          });
+      }
+    };
+
+    return (
+      <Button
+        variant="outline"
+        className={compact ? "viral-card-favorite" : undefined}
+        aria-label={`收藏 ${video.title}`}
+        aria-pressed={saved}
+        title={saved ? "取消收藏" : "收藏视频"}
+        disabled={saving}
+        onClick={() => void toggle()}
+      >
+        <Icon name="star" size={18} />
+        {!compact && (saved ? "已收藏" : "收藏")}
+      </Button>
+    );
+  };
+}
+
+export function ViralFavoriteButton(props: FavoriteProps) {
+  const button = useFavoriteButton(props.video.id);
+  return button(props);
 }
 
 /** 缓存占用与清理入口（决策 #16 下载管理面板的轻量版）。非桌面端不渲染。
@@ -1879,8 +1875,7 @@ export function ViralCard({
   video,
   active,
   onActivate,
-  savedFromServer,
-  onFavoriteChange,
+  favorite,
   availability = "available",
   cacheProgress,
   detailReturnTo = "viral",
@@ -1888,8 +1883,7 @@ export function ViralCard({
   video: StudioVideo;
   active: boolean;
   onActivate: () => void;
-  savedFromServer?: boolean;
-  onFavoriteChange?: (saved: boolean) => void;
+  favorite?: ReactNode;
   availability?: ViralVideoItem["availability"];
   cacheProgress?: ViralCacheProgress;
   /** 详情页返回目标：爆款页列表默认 viral，工作台内嵌卡片回到 workbench。 */
@@ -1994,12 +1988,7 @@ export function ViralCard({
         cacheProgress={cacheProgress}
         onOpenDetail={openDetail}
       />
-      <ViralFavoriteButton
-        compact
-        video={video}
-        savedFromServer={savedFromServer}
-        onSavedChange={onFavoriteChange}
-      />
+      {favorite ?? <ViralFavoriteButton compact video={video} />}
       <div className="viral-card-body">
         {/* 布局重设计（用户拍板 2026-11-15）：标题/统计/标签全部浮层压在封面
             上（见 ViralCover 的 overlay-text），卡片高度由封面 9:16 统一决定，
@@ -2060,7 +2049,24 @@ export function ViralCard({
   );
 }
 
+// 只记录读取期间发生过写入的身份，收藏值仍从工作台视频读取。
+export function mergeFavoriteWrites(
+  incoming: StudioVideo[],
+  current: StudioVideo[],
+  changed: Set<string>,
+) {
+  if (!changed.size) return incoming;
+  const latest = new Map(current.map((video) => [viralIdentity(video), video]));
+  return incoming.map((video) => {
+    const key = viralIdentity(video);
+    const local = changed.has(key) && latest.get(key);
+    return local ? { ...video, isFavorite: local.isFavorite } : video;
+  });
+}
+
 export function ViralPage() {
+  const favoriteWrites = useRef(new Set<string>());
+  const favoriteButton = useFavoriteButton();
   const { data, review, updateData, user } = useStudio();
   const accountId = user.id;
   const [platform, setPlatform] = useState<"抖音" | "视频号" | "小红书">(
@@ -2071,81 +2077,68 @@ export function ViralPage() {
   const [searchInput, setSearchInput] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
   const keyword = scope === "all" ? submittedSearch : "";
-  const [searchResults, setSearchResults] = useState<{
-    key: string;
-    ids: Set<string>;
-  }>();
   const [visibleCount, setVisibleCount] = useState(viralInitialCount);
   const [activeVideoId, setActiveVideoId] = useState<string>();
-  const [listError, setListError] = useState<string>();
-  const [refreshStatus, setRefreshStatus] = useState<string>();
-  const [listLoading, setListLoading] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [nextCursor, setNextCursor] = useState<string>();
-  const [hasMore, setHasMore] = useState(false);
-  const [listReloadRevision, setListReloadRevision] = useState(0);
-  const [homepageNow, setHomepageNow] = useState(Date.now);
-  const [homepageClockOffset, setHomepageClockOffset] = useState(0);
-  const homepageClockOffsetRef = useRef(homepageClockOffset);
-  homepageClockOffsetRef.current = homepageClockOffset;
-  const [nextHomepageChange, setNextHomepageChange] = useState<string | null>(
-    null,
-  );
-  const [favoriteKeys, setFavoriteKeys] = useState(new Set<string>());
-  const [availabilityByKey, setAvailabilityByKey] = useState(
-    new Map<string, ViralVideoItem["availability"]>(),
-  );
+  const [revision, setRevision] = useState(0);
   const sentinelRef = useRef<HTMLButtonElement | null>(null);
-  const listRequestRef = useRef(0);
-  const loadingMoreRef = useRef(false);
-  const listReloadRevisionRef = useRef(listReloadRevision);
-  listReloadRevisionRef.current = listReloadRevision;
   const platformKey: ViralPlatform =
     platform === "抖音"
       ? "douyin"
       : platform === "小红书"
         ? "xiaohongshu"
         : "wechat_channels";
-  const sortKey = sort === "最新" ? "latest" : "hot";
-  const paginationContextKey = JSON.stringify([
-    accountId,
-    scope,
-    platformKey,
-    sortKey,
-    keyword,
-  ]);
-  const paginationContextKeyRef = useRef(paginationContextKey);
-  const paginationOperationRef = useRef(0);
-  const activePaginationContextRef = useRef({
-    key: `${paginationContextKey}:${listReloadRevision}`,
-    operationId: 0,
-  });
-  const renderedPaginationContextKey = `${paginationContextKey}:${listReloadRevision}`;
-  if (activePaginationContextRef.current.key !== renderedPaginationContextKey) {
-    activePaginationContextRef.current = {
-      key: renderedPaginationContextKey,
-      operationId: ++paginationOperationRef.current,
-    };
-  }
-  const renderedPaginationContext = activePaginationContextRef.current;
-  const confirmedPaginationContextRef = useRef<
-    typeof renderedPaginationContext | undefined
-  >(undefined);
-  const paginationSnapshotsRef = useRef(
-    new Map<string, { nextCursor?: string; hasMore: boolean }>(),
+  const sortKey: ViralSort = sort === "最新" ? "latest" : "hot";
+  const query = useMemo(
+    () => ({ accountId, scope, platformKey, sortKey, keyword }),
+    [accountId, scope, platformKey, sortKey, keyword],
   );
-  paginationContextKeyRef.current = paginationContextKey;
+  // 同一筛选条件回切时也要重新确认首屏。刷新保留原查询结果，但旧游标立即失效。
+  const context = useMemo(
+    () => ({ query, revision, review, updateData }),
+    [query, revision, review, updateData],
+  );
+  const request = useRef<{ context: typeof context; pending: boolean } | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    request.current = { context, pending: false };
+    return () => {
+      request.current = null;
+    };
+  }, [context]);
 
-  // 首页缓存与公共列表共用推送标记；私有导入和历史抓取不进入客户目录。
+  const [list, setList] = useState<{
+    context?: typeof context;
+    cursor?: string;
+    loadingMore: boolean;
+    error?: string;
+    refreshStatus?: string;
+    searchIds?: Set<string>;
+    homepageNow: number;
+    homepageClockOffset: number;
+    nextHomepageChange: string | null;
+  }>(() => ({
+    loadingMore: false,
+    homepageNow: Date.now(),
+    homepageClockOffset: 0,
+    nextHomepageChange: null,
+  }));
+  const { homepageNow, homepageClockOffset, nextHomepageChange } = list;
+  const favoriteKeys = useMemo(
+    () =>
+      list.context && list.context.query.accountId !== accountId
+        ? new Set<string>()
+        : new Set(
+            data.videos.filter((video) => video.isFavorite).map(viralIdentity),
+          ),
+    [list.context, data.videos, accountId],
+  );
+  const listLoading = !review && list.context !== context;
+  const searchIds = list.context?.query === query ? list.searchIds : undefined;
   const curated = useMemo(
     () =>
-      data.videos.filter(
-        (item) =>
-          isPublishedViralVideo(item, homepageNow) &&
-          (availabilityByKey.get(viralIdentity(item)) ?? "available") ===
-            "available",
-      ),
-    [data.videos, homepageNow, availabilityByKey],
+      data.videos.filter((item) => isPublishedViralVideo(item, homepageNow)),
+    [data.videos, homepageNow],
   );
   useEffect(() => {
     if (review) return;
@@ -2163,8 +2156,11 @@ export function ViralPage() {
       .filter((value) => Number.isFinite(value) && value > now);
     const refresh = () => {
       // 先移除过期条目；网络失败也不能把已到期内容留在公共列表。
-      setHomepageNow(Date.now() - homepageClockOffset);
-      setListReloadRevision((revision) => revision + 1);
+      setList((current) => ({
+        ...current,
+        homepageNow: Date.now() - homepageClockOffset,
+      }));
+      setRevision((value) => value + 1);
     };
     const timer = boundaries.length
       ? window.setTimeout(
@@ -2191,56 +2187,49 @@ export function ViralPage() {
     review,
   ]);
   const shown = useMemo(() => {
-    const source = curated;
-    return source
-      .filter(
-        (item) =>
-          item.platform === platform &&
-          (scope !== "favorites" || favoriteKeys.has(viralIdentity(item))) &&
-          (!keyword ||
-            (review
-              ? [item.title, item.author, item.description].some((value) =>
-                  value?.toLowerCase().includes(keyword.toLowerCase()),
-                )
-              : searchResults?.key === paginationContextKey &&
-                searchResults.ids.has(item.id))),
-      )
-      .sort((left, right) => {
-        // API已按完整首页顺序分页；再次按点赞排序会把管理员移到首位的内容挤走。
-        if (scope === "all" && !review) return 0;
-        if (sort === "热门优先") {
-          return (
-            (scope === "all"
-              ? (left.homepageRank ?? 2147483647) -
-                (right.homepageRank ?? 2147483647)
-              : 0) ||
-            (right.likes ?? -1) - (left.likes ?? -1) ||
-            left.id.localeCompare(right.id, undefined, { numeric: true })
-          );
-        }
-        return (right.publishedAt ?? 0) - (left.publishedAt ?? 0);
-      });
+    const filtered = curated.filter(
+      (item) =>
+        item.platform === platform &&
+        (scope !== "favorites" || favoriteKeys.has(viralIdentity(item))) &&
+        (!keyword ||
+          (review
+            ? [item.title, item.author, item.description].some((value) =>
+                value?.toLowerCase().includes(keyword.toLowerCase()),
+              )
+            : searchIds?.has(item.id))),
+    );
+    // 服务端已按管理员指定的顺序分页。
+    if (scope === "all" && !review) return filtered;
+    return filtered.sort((left, right) => {
+      if (sort === "热门优先") {
+        return (
+          (scope === "all"
+            ? (left.homepageRank ?? 2147483647) -
+              (right.homepageRank ?? 2147483647)
+            : 0) ||
+          (right.likes ?? -1) - (left.likes ?? -1) ||
+          left.id.localeCompare(right.id, undefined, { numeric: true })
+        );
+      }
+      return (right.publishedAt ?? 0) - (left.publishedAt ?? 0);
+    });
   }, [
     curated,
     favoriteKeys,
     keyword,
-    paginationContextKey,
     platform,
     scope,
-    searchResults,
+    searchIds,
     sort,
     review,
   ]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 更换列表条件后重置滚动加载计数。
   useEffect(() => {
-    setVisibleCount(viralInitialCount);
-  }, [platform, scope, sort, keyword]);
+    if (review) setVisibleCount(viralInitialCount);
+  }, [platform, scope, sort, keyword, review]);
 
-  const current = review ? shown.slice(0, visibleCount) : shown;
-
-  // 浏览列表直接展示 current；缓存 hook 喂实际展示的列表（§6.2 翻页即缓存）。
-  const gridVideos = current;
+  const gridVideos = review ? shown.slice(0, visibleCount) : shown;
   // 归档未就绪的条目由这里补一条合成状态，否则覆盖不到（Rust 侧压根没入队）。
   const cacheFallback = useViralAutoCache(gridVideos);
   // 卡片角标/进度条的数据源；只喂完整的平台+ID 对，避免半条记录产生 ":xxx" 这类废键。
@@ -2307,101 +2296,101 @@ export function ViralPage() {
     });
   }, [cachedOnPage, favoriteKeys]);
 
-  useEffect(() => {
-    void accountId;
-    setFavoriteKeys(new Set());
-  }, [accountId]);
-
-  useEffect(() => {
-    if (review || scope !== "all") return;
-    const requestContext = renderedPaginationContext;
-    const requestId = ++listRequestRef.current;
-    const requestReloadRevision = listReloadRevision;
-    loadingMoreRef.current = false;
-    setLoadingMore(false);
-    let cancelled = false;
-    setListError(undefined);
-    setRefreshStatus(undefined);
-    setListLoading(true);
-    setNextCursor(undefined);
-    setHasMore(false);
-    void listViralVideos(platformKey, sortKey, {
-      limit: viralPageSize,
-      ...(keyword ? { keyword } : {}),
-    })
-      .then((result) => {
+  const load = useCallback(
+    async (cursor?: string) => {
+      const active = request.current;
+      if (!active || active.context !== context || active.pending) return;
+      active.pending = true;
+      const changed = new Set<string>();
+      favoriteWrites.current = changed;
+      const { query, updateData } = context;
+      const { scope, platformKey, sortKey, keyword, accountId } = query;
+      const favorites = scope === "favorites";
+      setList((current) => {
+        if (cursor) return { ...current, loadingMore: true, error: undefined };
+        const changedAccount =
+          current.context && current.context.query.accountId !== accountId;
         if (
-          cancelled ||
-          requestId !== listRequestRef.current ||
-          requestReloadRevision !== listReloadRevisionRef.current ||
-          requestContext !== activePaginationContextRef.current ||
-          paginationContextKey !== paginationContextKeyRef.current
+          !changedAccount &&
+          !current.cursor &&
+          !current.loadingMore &&
+          !current.error &&
+          !current.refreshStatus
         )
-          return;
-        const incoming = result.items.map(studioVideoFromViral);
-        if (keyword)
-          setSearchResults({
-            key: paginationContextKey,
-            ids: new Set(incoming.map((video) => video.id)),
-          });
-        const serverTime = result.serverTime
-          ? Date.parse(result.serverTime)
-          : NaN;
-        const offset = Number.isFinite(serverTime)
-          ? Date.now() - serverTime
-          : 0;
-        setHomepageClockOffset(offset);
-        setHomepageNow(Date.now() - offset);
-        setNextHomepageChange(result.nextChangeAt ?? null);
-        const confirmedNextCursor = result.nextCursor ?? undefined;
-        const confirmedHasMore = Boolean(result.hasMore && result.nextCursor);
-        confirmedPaginationContextRef.current = requestContext;
-        paginationSnapshotsRef.current.set(paginationContextKey, {
-          nextCursor: confirmedNextCursor,
-          hasMore: confirmedHasMore,
+          return current;
+        return {
+          ...current,
+          cursor: undefined,
+          loadingMore: false,
+          error: undefined,
+          refreshStatus: favorites ? current.refreshStatus : undefined,
+        };
+      });
+      try {
+        const options = { limit: viralPageSize, ...(cursor ? { cursor } : {}) };
+        const result: Partial<ViralListResponse> & { items: ViralVideoItem[] } =
+          favorites
+            ? await listViralFavorites({ platform: platformKey, ...options })
+            : await listViralVideos(platformKey, sortKey, {
+                ...options,
+                ...(keyword ? { keyword } : {}),
+              });
+        if (request.current !== active) return;
+        const incoming = result.items.map((item) =>
+          studioVideoFromViral(
+            favorites ? { ...item, isFavorite: true } : item,
+          ),
+        );
+        const ids = new Set(incoming.map((video) => video.id));
+        const homepage = !favorites && !cursor ? result : undefined;
+        const receivedAt = Date.now();
+        const serverTime = Date.parse(homepage?.serverTime ?? "");
+        setList((current) => {
+          const offset = homepage
+            ? receivedAt -
+              (Number.isFinite(serverTime) ? serverTime : receivedAt)
+            : current.homepageClockOffset;
+          return {
+            context,
+            cursor: result.hasMore
+              ? (result.nextCursor ?? undefined)
+              : undefined,
+            loadingMore: false,
+            searchIds: keyword
+              ? cursor
+                ? new Set([...(current.searchIds ?? []), ...ids])
+                : ids
+              : undefined,
+            homepageClockOffset: offset,
+            homepageNow: receivedAt - offset,
+            nextHomepageChange: homepage
+              ? (homepage.nextChangeAt ?? null)
+              : current.nextHomepageChange,
+            refreshStatus: !homepage
+              ? current.refreshStatus
+              : homepage.refreshing
+                ? "正在采集爆款视频，当前先展示已缓存内容…"
+                : homepage.refreshError ||
+                  (homepage.stale
+                    ? "当前展示缓存内容，等待下次刷新。"
+                    : undefined),
+          };
         });
-        setNextCursor(confirmedNextCursor);
-        setHasMore(confirmedHasMore);
-        setRefreshStatus(
-          result.refreshing
-            ? "正在采集爆款视频，当前先展示已缓存内容…"
-            : result.refreshError
-              ? result.refreshError
-              : result.stale
-                ? "当前展示缓存内容，等待下次刷新。"
-                : undefined,
-        );
-        setFavoriteKeys(
-          new Set(
-            result.items
-              .filter((item) => item.isFavorite)
-              .map((item) => `${item.platform}:${item.videoId}`),
-          ),
-        );
-        setAvailabilityByKey(
-          new Map(
-            result.items.map((item) => [
-              `${item.platform}:${item.videoId}`,
-              item.availability,
-            ]),
-          ),
-        );
-        const incomingIds = new Set(incoming.map((video) => video.id));
-        updateData((currentData) => ({
-          ...currentData,
+        updateData((current) => ({
+          ...current,
           videos: [
-            ...currentData.videos.filter((video) =>
-              keyword
-                ? !incomingIds.has(video.id)
-                : video.platformKey !== platformKey,
+            ...current.videos.filter((video) =>
+              cursor
+                ? video.platformKey !== platformKey || !ids.has(video.id)
+                : keyword
+                  ? !ids.has(video.id)
+                  : video.platformKey !== platformKey,
             ),
-            ...incoming,
+            ...mergeFavoriteWrites(incoming, current.videos, changed),
           ],
         }));
-        // 删除与下架只有服务端看得见（条目只是不再出现在下发结果里），所以每次
-        // 列表刷新后把本地多余的缓存交给服务端判定再回收（D5）。保留集 = 本次仍
-        // 可用的条目 + 收藏 + 已知的非首页条目；下架的条目已经播不了，不保留。
-        if (!keyword)
+        // 只有完整首屏能触发回收，搜索或追加页的结果不足以判断哪些视频已下架。
+        if (!keyword && !cursor) {
           void reclaimViralCache(platformKey, [
             ...result.items
               .filter(
@@ -2413,270 +2402,52 @@ export function ViralPage() {
               })),
             ...(knownCacheKeysRef.current.get(platformKey) ?? []),
           ]);
-      })
-      .catch(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListError("视频列表暂时无法更新，已保留当前内容");
         }
-      })
-      .finally(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListLoading(false);
+      } catch (error) {
+        if (request.current !== active) return;
+        if (cursor && apiErrorCode(error) === "VIRAL_CURSOR_INVALID") {
+          setList((current) => ({
+            ...current,
+            cursor: undefined,
+            loadingMore: false,
+          }));
+          setRevision((value) => value + 1);
+          return;
         }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    keyword,
-    listReloadRevision,
-    paginationContextKey,
-    platformKey,
-    review,
-    renderedPaginationContext,
-    scope,
-    sortKey,
-    updateData,
-  ]);
+        setList((current) => ({
+          ...current,
+          context,
+          searchIds:
+            current.context?.query === query ? current.searchIds : undefined,
+          loadingMore: false,
+          error: cursor
+            ? "加载更多失败，请重试"
+            : favorites
+              ? "收藏列表暂时无法更新"
+              : "视频列表暂时无法更新，已保留当前内容",
+        }));
+      } finally {
+        active.pending = false;
+      }
+    },
+    [context],
+  );
 
   useEffect(() => {
-    if (review || scope !== "favorites") return;
-    const requestContext = renderedPaginationContext;
-    const requestId = ++listRequestRef.current;
-    const requestReloadRevision = listReloadRevision;
-    loadingMoreRef.current = false;
-    setLoadingMore(false);
-    let cancelled = false;
-    setListError(undefined);
-    setListLoading(true);
-    setNextCursor(undefined);
-    setHasMore(false);
-    void listViralFavorites({ platform: platformKey, limit: viralPageSize })
-      .then((result) => {
-        if (
-          cancelled ||
-          requestId !== listRequestRef.current ||
-          requestReloadRevision !== listReloadRevisionRef.current ||
-          requestContext !== activePaginationContextRef.current ||
-          paginationContextKey !== paginationContextKeyRef.current
-        )
-          return;
-        const incoming = result.items.map(studioVideoFromViral);
-        setHomepageNow(Date.now() - homepageClockOffsetRef.current);
-        setFavoriteKeys(
-          new Set(
-            result.items.map((item) => `${item.platform}:${item.videoId}`),
-          ),
-        );
-        setAvailabilityByKey(
-          new Map(
-            result.items.map((item) => [
-              `${item.platform}:${item.videoId}`,
-              item.availability,
-            ]),
-          ),
-        );
-        const confirmedNextCursor = result.nextCursor ?? undefined;
-        const confirmedHasMore = Boolean(result.hasMore && result.nextCursor);
-        confirmedPaginationContextRef.current = requestContext;
-        paginationSnapshotsRef.current.set(paginationContextKey, {
-          nextCursor: confirmedNextCursor,
-          hasMore: confirmedHasMore,
-        });
-        setNextCursor(confirmedNextCursor);
-        setHasMore(confirmedHasMore);
-        updateData((currentData) => ({
-          ...currentData,
-          videos: [
-            ...currentData.videos.filter(
-              (video) => video.platformKey !== platformKey,
-            ),
-            ...incoming,
-          ],
-        }));
-        // 删除与下架只有服务端看得见（条目只是不再出现在下发结果里），所以每次
-        // 列表刷新后把本地多余的缓存交给服务端判定再回收（D5）。保留集 = 本次仍
-        // 可用的条目 + 收藏 + 已知的非首页条目；下架的条目已经播不了，不保留。
-        void reclaimViralCache(platformKey, [
-          ...result.items
-            .filter(
-              (item) => item.availability === "available" || item.isFavorite,
-            )
-            .map((item) => ({
-              platform: item.platform,
-              videoId: item.videoId,
-            })),
-          ...(knownCacheKeysRef.current.get(platformKey) ?? []),
-        ]);
-      })
-      .catch(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListError("收藏列表暂时无法更新");
-        }
-      })
-      .finally(() => {
-        if (
-          !cancelled &&
-          requestId === listRequestRef.current &&
-          requestReloadRevision === listReloadRevisionRef.current &&
-          requestContext === activePaginationContextRef.current &&
-          paginationContextKey === paginationContextKeyRef.current
-        ) {
-          setListLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    listReloadRevision,
-    paginationContextKey,
-    platformKey,
-    review,
-    renderedPaginationContext,
-    scope,
-    updateData,
-  ]);
+    if (!review) void load();
+  }, [review, load]);
 
-  const loadMore = useCallback(async () => {
+  const loadMore = useCallback(() => {
     if (review) {
       setVisibleCount((count) => Math.min(count + viralPageSize, shown.length));
-      return;
+    } else if (list.context === context && list.cursor) {
+      void load(list.cursor);
     }
-    if (
-      !hasMore ||
-      !nextCursor ||
-      loadingMoreRef.current ||
-      confirmedPaginationContextRef.current !== renderedPaginationContext
-    )
-      return;
-    const requestId = listRequestRef.current;
-    const requestContextKey = paginationContextKey;
-    const requestContext = renderedPaginationContext;
-    const isCurrent = () =>
-      requestId === listRequestRef.current &&
-      requestContext === activePaginationContextRef.current &&
-      requestContext === confirmedPaginationContextRef.current &&
-      requestContextKey === paginationContextKeyRef.current;
-    loadingMoreRef.current = true;
-    setLoadingMore(true);
-    setListError(undefined);
-    try {
-      const result =
-        scope === "favorites"
-          ? await listViralFavorites({
-              platform: platformKey,
-              limit: viralPageSize,
-              cursor: nextCursor,
-            })
-          : await listViralVideos(platformKey, sortKey, {
-              limit: viralPageSize,
-              cursor: nextCursor,
-              ...(keyword ? { keyword } : {}),
-            });
-      if (!isCurrent()) return;
-      const incoming = result.items.map(studioVideoFromViral);
-      if (keyword)
-        setSearchResults((current) => ({
-          key: paginationContextKey,
-          ids: new Set([
-            ...(current?.key === paginationContextKey ? current.ids : []),
-            ...incoming.map((video) => video.id),
-          ]),
-        }));
-      setHomepageNow(Date.now() - homepageClockOffsetRef.current);
-      const confirmedNextCursor = result.nextCursor ?? undefined;
-      const confirmedHasMore = Boolean(result.hasMore && result.nextCursor);
-      paginationSnapshotsRef.current.set(paginationContextKey, {
-        nextCursor: confirmedNextCursor,
-        hasMore: confirmedHasMore,
-      });
-      setNextCursor(confirmedNextCursor);
-      setHasMore(confirmedHasMore);
-      setFavoriteKeys((currentKeys) => {
-        const nextKeys = new Set(currentKeys);
-        result.items.forEach((item) => {
-          if (scope === "favorites" || item.isFavorite) {
-            nextKeys.add(`${item.platform}:${item.videoId}`);
-          }
-        });
-        return nextKeys;
-      });
-      setAvailabilityByKey((currentAvailability) => {
-        const nextAvailability = new Map(currentAvailability);
-        result.items.forEach((item) => {
-          nextAvailability.set(
-            `${item.platform}:${item.videoId}`,
-            item.availability,
-          );
-        });
-        return nextAvailability;
-      });
-      updateData((currentData) => {
-        const incomingIds = new Set(incoming.map((video) => video.id));
-        return {
-          ...currentData,
-          videos: [
-            ...currentData.videos.filter(
-              (video) =>
-                video.platformKey !== platformKey || !incomingIds.has(video.id),
-            ),
-            ...incoming,
-          ],
-        };
-      });
-    } catch (error) {
-      if (isCurrent()) {
-        if (apiErrorCode(error) === "VIRAL_CURSOR_INVALID") {
-          paginationSnapshotsRef.current.delete(paginationContextKey);
-          setNextCursor(undefined);
-          setHasMore(false);
-          setListError(undefined);
-          setListReloadRevision((revision) => revision + 1);
-          return;
-        }
-        setListError("加载更多失败，请重试");
-      }
-    } finally {
-      if (isCurrent()) {
-        loadingMoreRef.current = false;
-        setLoadingMore(false);
-      }
-    }
-  }, [
-    hasMore,
-    keyword,
-    nextCursor,
-    paginationContextKey,
-    platformKey,
-    renderedPaginationContext,
-    review,
-    scope,
-    shown.length,
-    sortKey,
-    updateData,
-  ]);
+  }, [review, shown.length, list.context, context, list.cursor, load]);
 
-  // 浏览列表在非 review 态直接按 hasMore 无限滚动。
-  const canLoadMore = review ? visibleCount < shown.length : hasMore;
+  const canLoadMore = review
+    ? visibleCount < shown.length
+    : Boolean(list.cursor);
   useEffect(() => {
     const node = sentinelRef.current;
     if (!node || !canLoadMore) return;
@@ -2791,14 +2562,14 @@ export function ViralPage() {
         )}
       </div>
       {!review && <ViralCacheUsage revision={cachedOnPage} />}
-      {listError && (
+      {list.error && (
         <p className="viral-media-status is-error" role="status">
-          {listError}
+          {list.error}
         </p>
       )}
-      {refreshStatus && (
+      {list.refreshStatus && (
         <p className="viral-media-status" role="status">
-          {refreshStatus}
+          {list.refreshStatus}
         </p>
       )}
       {listLoading && (
@@ -2814,19 +2585,16 @@ export function ViralPage() {
               video={video}
               active={activeVideoId === video.id}
               onActivate={() => setActiveVideoId(video.id)}
-              savedFromServer={
-                review ? undefined : favoriteKeys.has(viralIdentity(video))
-              }
-              onFavoriteChange={(saved) =>
-                setFavoriteKeys((currentKeys) => {
-                  const nextKeys = new Set(currentKeys);
-                  const key = viralIdentity(video);
-                  if (saved) nextKeys.add(key);
-                  else nextKeys.delete(key);
-                  return nextKeys;
-                })
-              }
-              availability={availabilityByKey.get(viralIdentity(video))}
+              favorite={favoriteButton({
+                compact: true,
+                video,
+                onSavedChange: () =>
+                  favoriteWrites.current.add(viralIdentity(video)),
+                savedFromServer: review
+                  ? undefined
+                  : favoriteKeys.has(viralIdentity(video)),
+              })}
+              availability={video.availability}
               cacheProgress={cacheProgressFor(video)}
             />
           ))}
@@ -2846,8 +2614,8 @@ export function ViralPage() {
                 ? "试试其他标题、作者或话题关键词。"
                 : scope === "favorites"
                   ? "收藏爆款视频后，可以在这里统一查看。"
-                  : refreshStatus
-                    ? refreshStatus
+                  : list.refreshStatus
+                    ? list.refreshStatus
                     : "暂无已发布且可用的爆款视频，发布后自动展示。"
             }
           />
@@ -2858,7 +2626,7 @@ export function ViralPage() {
           type="button"
           className="viral-reveal-sentinel"
           ref={sentinelRef}
-          disabled={loadingMore}
+          disabled={list.loadingMore}
           onClick={() => void loadMore()}
           onKeyDown={(event) => {
             if (event.key === "Enter" || event.key === " ") {
@@ -2867,7 +2635,7 @@ export function ViralPage() {
             }
           }}
         >
-          {loadingMore
+          {list.loadingMore
             ? "正在加载…"
             : review
               ? "上拉加载更多…"
@@ -2888,7 +2656,6 @@ function useViralImport(sourceId?: string, accountId = "anonymous") {
   const requestRef = useRef(0);
   const sourceRef = useRef(sourceId);
   const accountRef = useRef(accountId);
-  const idempotencyKeysRef = useRef(new Map<string, string>());
   // 详情返回后视频 ID 可能改变，按钮首次可点击前必须切换归属并失效旧请求。
   useLayoutEffect(() => {
     sourceRef.current = sourceId;
@@ -2899,92 +2666,35 @@ function useViralImport(sourceId?: string, accountId = "anonymous") {
     };
   }, [sourceId, accountId]);
 
-  const waitForCompletion = async (
-    initial: ViralImportTask,
-    request: number,
-  ) => {
-    let task = initial;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
-      if (request !== requestRef.current) return undefined;
-      if (task.status === "SUCCEEDED" || task.status === "FAILED") return task;
-      const taskId = task.taskId ?? task.id;
-      if (!taskId) throw new Error("导入任务缺少任务 ID");
-      await new Promise<void>((resolve) => window.setTimeout(resolve, 1_000));
-      if (request !== requestRef.current) return undefined;
-      task = await getViralImportTask(taskId);
-    }
-    if (request !== requestRef.current) return undefined;
-    if (task.status === "SUCCEEDED" || task.status === "FAILED") return task;
-    throw new ViralImportPollingTimeoutError(
-      VIRAL_IMPORT_POLLING_TIMEOUT_MESSAGE,
-    );
-  };
-
   return {
     importState: state,
     start: async (
       video: ReplicaSource,
       purpose: ViralImportPurpose,
-      onReady?: (task: ViralImportTask) => void,
+      onReady?: (source: ImportedSource) => void,
     ) => {
       if (video.id !== sourceRef.current || accountId !== accountRef.current)
         return;
-      if (!video.platformKey || !video.nativeId) {
-        setState({ status: "error", message: "该视频缺少可导入的平台标识" });
-        return;
-      }
       const request = ++requestRef.current;
-      const actionKey = `${video.platformKey}:${video.nativeId}:${purpose}`;
-      const memoryKey = `${accountId}:${actionKey}`;
-      const idempotencyKey =
-        idempotencyKeysRef.current.get(memoryKey) ??
-        viralImportIdempotencyKey(accountId, actionKey);
-      idempotencyKeysRef.current.set(memoryKey, idempotencyKey);
-      const clearKey = () => {
-        idempotencyKeysRef.current.delete(memoryKey);
-        clearViralImportIdempotencyKey(accountId, actionKey, idempotencyKey);
-      };
+      const isCurrent = () => request === requestRef.current;
       setState({ status: "loading", message: "正在导入参考素材…" });
       try {
-        const created = await createViralImportTask(
-          video.platformKey,
-          video.nativeId,
+        const source = await importViralSource(
+          video,
           purpose,
-          idempotencyKey,
+          accountId,
+          isCurrent,
         );
-        const completed = await waitForCompletion(created, request);
-        if (!completed || request !== requestRef.current) return;
-        if (completed.status === "FAILED") {
-          if (completed.retryable === false) clearKey();
-          throw new Error(
-            completed.errorMessage ||
-              completed.error ||
-              completed.message ||
-              "导入任务执行失败",
-          );
-        }
-        if (!completed.projectId || !completed.sourceAssetId) {
-          clearKey();
-          throw new Error("导入任务缺少项目或素材结果");
-        }
-        if (purpose === "copy" && !completed.canTranscribe) {
-          clearKey();
-          throw new Error("该来源暂不支持提取文案");
-        }
-        if (purpose === "replica" && !completed.canAnalyze) {
-          clearKey();
-          throw new Error("该来源暂不支持视频复刻");
-        }
+        if (!source || !isCurrent()) return;
         setState({ status: "ready", message: "参考素材已导入" });
-        onReady?.(completed);
-        return completed;
+        onReady?.(source);
+        return source;
       } catch (error) {
-        if (request !== requestRef.current) return;
-        if (shouldClearViralImportIdempotencyKey(error)) clearKey();
-        setState({
-          status: "error",
-          message: error instanceof Error ? error.message : "导入任务失败",
-        });
+        if (isCurrent())
+          setState({
+            status: "error",
+            message: error instanceof Error ? error.message : "导入任务失败",
+          });
       }
     },
   };
@@ -3129,6 +2839,7 @@ export function AdaptiveReplicaControl({
 }
 
 export function ViralDetailPage() {
+  const studio = useStudio();
   const {
     data,
     state,
@@ -3136,48 +2847,55 @@ export function ViralDetailPage() {
     review,
     navigate,
     notify,
-    patchDraft,
     patchState,
     updateData,
-    extractScriptFromUpload,
-  } = useStudio();
+  } = studio;
   const accountId = user.id;
   const [guideOpen, setGuideOpen] = useState(false);
   const selectedVideo = state.selectedVideoId
     ? data.videos.find((item) => item.id === state.selectedVideoId)
     : undefined;
-  const [remoteDetail, setRemoteDetail] = useState<{
-    accountId: string;
-    video: StudioVideo;
-  }>();
-  const remoteVideo =
-    remoteDetail && remoteDetail.accountId === accountId
-      ? remoteDetail.video
-      : undefined;
-  const [detailStatus, setDetailStatus] = useState<
-    "idle" | "loading" | "error"
-  >("idle");
-  const [detailAvailability, setDetailAvailability] = useState<
-    ViralVideoItem["availability"]
-  >(review ? "available" : "unavailable");
-  const [detailFavorite, setDetailFavorite] = useState<boolean>();
-  // 查看详情免费（2026-10-13 拍板）：进入详情读一次服务端权威数据（含互动统计），
-  // 不再展示计费回执；失败时只透传原因。
-  const [detailError, setDetailError] = useState<string>();
-  const detailAccountRef = useRef(accountId);
-  const detailRequestRef = useRef(0);
-  detailAccountRef.current = accountId;
+  const favoriteWrites = useRef(new Set<string>());
   const detailParams = useMemo(viralDetailParams, []);
   const targetPlatform = selectedVideo?.platformKey ?? detailParams?.platform;
   const targetVideoId = selectedVideo?.nativeId ?? detailParams?.videoId;
-  const video = remoteVideo ?? selectedVideo;
-  const { importState, start } = useViralImport(video?.id, accountId);
-  const latestCopy = useCopyExtractionTask(
-    accountId,
-    !review && targetPlatform && targetVideoId
-      ? { platform: targetPlatform, videoId: targetVideoId }
-      : undefined,
+  const selectedVideoId =
+    selectedVideo?.id ??
+    (state.selectedVideoId === `${targetPlatform}-${targetVideoId}`
+      ? state.selectedVideoId
+      : undefined);
+  const target = useMemo(
+    () =>
+      !review && targetPlatform && targetVideoId
+        ? { accountId, platform: targetPlatform, videoId: targetVideoId }
+        : undefined,
+    [review, accountId, targetPlatform, targetVideoId],
   );
+  const [detail, setDetail] = useState<{
+    target: NonNullable<typeof target>;
+    confirmedId?: string;
+    error?: string;
+  }>();
+  const result = detail?.target === target ? detail : undefined;
+  const remoteVideo = result?.confirmedId
+    ? data.videos.find((item) => item.id === result.confirmedId)
+    : undefined;
+  const video = remoteVideo ?? selectedVideo;
+  const detailError = result?.error;
+  const detailStatus =
+    detailError !== undefined
+      ? "error"
+      : target && !result
+        ? "loading"
+        : "idle";
+  // 缓存只提供预览，需等当前账号的详情确认后才可导入。
+  const detailAvailability = review
+    ? "available"
+    : remoteVideo
+      ? (remoteVideo.availability ?? "available")
+      : "unavailable";
+  const { importState, start } = useViralImport(video?.id, accountId);
+  const latestCopy = useCopyExtractionTask(accountId, target);
   const copyPrice = useCopyQuote(
     accountId,
     "asr",
@@ -3186,51 +2904,43 @@ export function ViralDetailPage() {
       : undefined,
   );
 
-  useEffect(() => {
-    setRemoteDetail(undefined);
-    setDetailFavorite(undefined);
-    setDetailAvailability(review ? "available" : "unavailable");
-    setDetailError(undefined);
-    if (review || !targetPlatform || !targetVideoId) {
-      setDetailStatus("idle");
-      return;
-    }
-    const requestAccountId = accountId;
-    const requestId = ++detailRequestRef.current;
-    const isCurrent = () =>
-      detailAccountRef.current === requestAccountId &&
-      detailRequestRef.current === requestId;
-    setDetailStatus("loading");
-    void openViralVideoDetail(targetPlatform, targetVideoId)
+  useLayoutEffect(() => {
+    if (!target) return;
+    let current = true;
+    const changed = new Set<string>();
+    favoriteWrites.current = changed;
+    void openViralVideoDetail(target.platform, target.videoId)
       .then(({ item }) => {
-        if (!isCurrent()) return;
+        if (!current) return;
         const restored = studioVideoFromViral(item);
-        setDetailAvailability(item.availability ?? "available");
-        setDetailFavorite(Boolean(item.isFavorite));
-        setRemoteDetail({ accountId: requestAccountId, video: restored });
-        setDetailStatus("idle");
+        // 旧卡片可能仍按本地别名选中，保留其路由标识并合并同平台的原生视频。
+        if (selectedVideoId && selectedVideoId !== restored.id)
+          restored.id = selectedVideoId;
         updateData((current) => ({
           ...current,
           videos: [
             ...current.videos.filter(
-              (candidate) => candidate.id !== restored.id,
+              (candidate) =>
+                candidate.id !== restored.id &&
+                viralIdentity(candidate) !== viralIdentity(restored),
             ),
-            restored,
+            ...mergeFavoriteWrites([restored], current.videos, changed),
           ],
         }));
+        setDetail({ target, confirmedId: restored.id });
       })
       .catch((cause) => {
-        if (!isCurrent()) return;
-        setDetailStatus("error");
-        setDetailAvailability("unavailable");
-        setDetailError(
-          cause instanceof Error ? cause.message : "查看详情失败，请重试。",
-        );
+        if (current)
+          setDetail({
+            target,
+            error:
+              cause instanceof Error ? cause.message : "查看详情失败，请重试。",
+          });
       });
     return () => {
-      if (detailRequestRef.current === requestId) detailRequestRef.current += 1;
+      current = false;
     };
-  }, [targetPlatform, targetVideoId, review, updateData, accountId]);
+  }, [target, updateData, selectedVideoId]);
 
   useEffect(() => {
     if (video) persistViralDetailUrl(video);
@@ -3290,45 +3000,26 @@ export function ViralDetailPage() {
     (video.publishedAt
       ? new Date(video.publishedAt * 1000).toLocaleDateString("zh-CN")
       : "—");
-  const openCopy = (projectId: string, assetId: string) => {
-    patchDraft(
-      {
-        projectId,
-        sourceId: assetId,
-        sourceAssetId: assetId,
-        copyExtractionSource: viralCopySource(
-          video,
-          state.returnTo === "workbench" ? "workbench" : "viral",
-        ),
-      },
-      { persistNow: true },
-    );
-  };
   const requestExtract = (restart = false, existing?: ScriptFromAudioTask) => {
     if (existing) {
-      openCopy(existing.project_id, existing.source_asset_id);
-      extractScriptFromUpload(
-        existing.project_id,
-        existing.source_asset_id,
-        undefined,
+      enterViralCreation(
+        studio,
+        "viral-detail",
+        video,
+        "copy",
+        {
+          projectId: existing.project_id,
+          sourceAssetId: existing.source_asset_id,
+        },
         { task: existing },
       );
       return;
     }
-    void start(video, "copy", (task) => {
-      if (!task.canTranscribe || !task.projectId || !task.sourceAssetId) {
-        notify("该来源暂不支持提取文案");
-        return;
-      }
-      openCopy(task.projectId, task.sourceAssetId);
-      if (restart) {
-        extractScriptFromUpload(task.projectId, task.sourceAssetId, undefined, {
-          restart,
-        });
-      } else {
-        extractScriptFromUpload(task.projectId, task.sourceAssetId);
-      }
-    });
+    void start(video, "copy", (source) =>
+      enterViralCreation(studio, "viral-detail", video, "copy", source, {
+        restart,
+      }),
+    );
   };
   // 复刻方向只适用于 4–30s 的爆款；与服务端参考视频校验保持一致。
   // 时长未知或超限时隐藏入口，视频仍可走「提取文案→口播数字人」方向。
@@ -3336,27 +3027,14 @@ export function ViralDetailPage() {
     typeof video.durationMs === "number" &&
     video.durationMs >= 4_000 &&
     video.durationMs <= 30_000;
-  const goReplica = (task: ViralImportTask) => {
-    if (!task.canAnalyze || !task.projectId || !task.sourceAssetId) {
-      notify("该来源暂不支持视频复刻");
-      return;
-    }
-    patchDraft({
-      projectId: task.projectId,
-      sourceId: task.sourceAssetId,
-      sourceAssetId: task.sourceAssetId,
-    });
-    navigate("replica", {
-      selectedVideoId: video.id,
-      returnTo: "viral-detail",
-    });
-  };
   const beginReplicate = () => {
     if (review) {
       notify("审核模式仅演示，不执行导入");
       return;
     }
-    void start(video, "replica", goReplica);
+    void start(video, "replica", (source) =>
+      enterViralCreation(studio, "viral-detail", video, "replica", source),
+    );
   };
   const title =
     video.title.trim() ||
@@ -3445,8 +3123,14 @@ export function ViralDetailPage() {
             <h1 title={title}>{title}</h1>
             <ViralFavoriteButton
               video={video}
-              savedFromServer={review ? undefined : detailFavorite}
-              onSavedChange={setDetailFavorite}
+              savedFromServer={
+                !review && video.platformKey && video.nativeId
+                  ? Boolean(video.isFavorite)
+                  : undefined
+              }
+              onSavedChange={() =>
+                favoriteWrites.current.add(viralIdentity(video))
+              }
             />
           </div>
           <div className="content-detail-author">
@@ -3938,12 +3622,6 @@ type GeneratedCoverPreview = {
   appliedAssetId?: string;
 };
 
-function formCoverId(
-  drafts: StudioPublishDraft[] | undefined,
-  assetId: string | undefined,
-) {
-  return drafts?.find((draft) => draft.assetId === assetId)?.coverId;
-}
 export function parsePublishDrafts(value: unknown): StudioPublishDraft[] {
   if (!Array.isArray(value) || value.length > 50)
     throw new Error("云端发布草稿格式不正确，请联系支持。");
@@ -4080,11 +3758,6 @@ export function PublishPage() {
   const [generatingCover, setGeneratingCover] = useState(false);
   const [generatedCover, setGeneratedCover] =
     useState<GeneratedCoverPreview | null>(null);
-  const completedResultIds = new Set(
-    data.tasks
-      .filter((task) => taskHasDeliverable(task) && task.resultId)
-      .map((task) => task.resultId),
-  );
   const [reload, setReload] = useState(0);
   const [loadedDraft, setLoadedDraft] = useState<{
     userId: string;
@@ -4108,10 +3781,9 @@ export function PublishPage() {
   const [recordsToken, setRecordsToken] = useState(0);
   const [scheduleMode, setScheduleMode] = useState<"now" | "later">("now");
   const [scheduleInput, setScheduleInput] = useState("");
-  const [cloudVideos, setCloudVideos] = useState<{
-    requested: string[];
-    available: string[];
-  }>({ requested: [], available: [] });
+  const [cloudVideoAccess, setCloudVideoAccess] = useState(
+    () => new Map<string, boolean>(),
+  );
   const operation = useRef(0);
   const mutationPending = useRef(false);
   const coverOperation = useRef(0);
@@ -4151,65 +3823,40 @@ export function PublishPage() {
     if (review) return;
     setLoadedDraft(null);
     setCloudError("");
-    setCloudVideos({ requested: [], available: [] });
+    setCloudVideoAccess(new Map());
     void (async () => {
       try {
         const record = await getStudioDraft("publishing");
         const drafts = parsePublishDrafts(record.payload.drafts);
-        const ids = [
-          ...new Set(
-            drafts.flatMap((draft) => [
-              draft.assetId,
-              ...(draft.coverId ? [draft.coverId] : []),
-            ]),
-          ),
-        ];
-        const materials = ids.length
-          ? await resolveMaterials(
-              ids.map((id) => (id.startsWith("asset:") ? id : `asset:${id}`)),
-            )
-          : { items: [] };
-        if (operation.current !== current) return;
-        const previewResults = await Promise.allSettled(
-          materials.items.map(async (item) => {
-            const asset = studioAssetFromMaterial(item);
-            if (!item.asset_id || !item.allowed_actions.includes("preview"))
-              return asset;
-            return {
-              ...asset,
-              url: (await getAssetDownloadUrl(item.asset_id)).url,
-            };
-          }),
+        const materials = await resolveDraftAssets(
+          drafts.flatMap((draft) => [
+            draft.assetId,
+            ...(draft.coverId ? [draft.coverId] : []),
+          ]),
+          "publishing",
+          () => operation.current === current,
         );
         if (operation.current !== current) return;
-        const assets = previewResults.map((result, index) =>
-          result.status === "fulfilled"
-            ? result.value
-            : studioAssetFromMaterial(materials.items[index]),
-        );
-        if (previewResults.some((result) => result.status === "rejected"))
+        if (materials.previewFailed)
           setActionError(
             "部分草稿素材预览暂时不可用，可重新加载；草稿内容已保留。",
           );
-        setCloudVideos({
-          requested: drafts.map((draft) => draft.assetId),
-          available: materials.items
-            .filter(
-              (item) =>
-                item.media_type === "video" &&
-                item.status === "ready" &&
-                item.allowed_actions.includes("download"),
-            )
-            .map((item) => item.asset_id ?? item.id),
-        });
+        // 缺失与不可下载都显式拒绝，历史草稿不可回退到任务快照。
+        const access = new Map(drafts.map((draft) => [draft.assetId, false]));
+        for (const item of materials.items) {
+          const id = item.asset_id ?? item.id;
+          if (
+            access.has(id) &&
+            item.media_type === "video" &&
+            item.status === "ready" &&
+            item.allowed_actions.includes("download")
+          )
+            access.set(id, true);
+        }
+        setCloudVideoAccess(access);
         updateData((previous) => ({
           ...previous,
-          assets: [
-            ...previous.assets.filter(
-              (asset) => !assets.some((next) => next.id === asset.id),
-            ),
-            ...assets,
-          ],
+          assets: replaceAssets(previous.assets, materials.assets),
         }));
         patchState({ publishDrafts: drafts });
         setLoadedDraft({ userId: user.id, reload, revision: record.revision });
@@ -4267,32 +3914,59 @@ export function PublishPage() {
   // 工作台可能还保留着上个用户的草稿，当前用户读取成功后才能显示。
   const publishDrafts =
     cloudRevision === null ? undefined : state.publishDrafts;
-  const selectedAsset = data.assets.find(
-    (asset) =>
-      asset.id === state.selectedAssetId &&
-      asset.kind === "video" &&
-      (cloudVideos.requested.includes(asset.id)
-        ? cloudVideos.available.includes(asset.id)
-        : completedResultIds.size === 0 || completedResultIds.has(asset.id)),
-  );
-  const coverCandidates = [
-    ...(selectedAsset ? [selectedAsset] : []),
-    ...data.assets.filter(
-      (asset) =>
-        asset.id !== selectedAsset?.id &&
-        asset.kind === "image" &&
-        (asset.id === formCoverId(publishDrafts, state.selectedAssetId) ||
-          Boolean(asset.personId) ||
-          asset.group.includes("场景") ||
-          asset.group === "发布封面"),
-    ),
-  ];
-  const savedDraftForAsset = publishDrafts?.find(
-    (draft) => draft.assetId === selectedAsset?.id,
-  );
-  const visibleDrafts =
-    publishDrafts ??
-    (review && selectedAsset ? [newPublishDraft(selectedAsset, review)] : []);
+  const { selectedAsset, coverCandidates, savedDraftForAsset, visibleDrafts } =
+    useMemo(() => {
+      const id = state.selectedAssetId;
+      const saved = publishDrafts?.find((draft) => draft.assetId === id);
+      // 云端草稿显式要求下载权限，不能靠工作台中残留的任务解锁。
+      let allowed = true;
+      if (id !== undefined && cloudVideoAccess.has(id)) {
+        allowed = cloudVideoAccess.get(id) === true;
+      } else {
+        for (const task of data.tasks) {
+          if (!task.resultId || !taskHasDeliverable(task)) continue;
+          allowed = task.resultId === id;
+          if (allowed) break;
+        }
+      }
+      const byId = new Map<string, StudioAsset>();
+      let video: StudioAsset | undefined;
+      const covers: StudioAsset[] = [];
+      for (const asset of data.assets) {
+        if (!byId.has(asset.id)) byId.set(asset.id, asset);
+        if (asset.kind === "video" && asset.id === id && allowed)
+          video ??= asset;
+        if (
+          asset.kind === "image" &&
+          (asset.id === saved?.coverId ||
+            asset.personId ||
+            asset.group.includes("场景") ||
+            asset.group === "发布封面")
+        )
+          covers.push(asset);
+      }
+      const drafts =
+        publishDrafts ??
+        (review && video ? [newPublishDraft(video, review)] : []);
+      return {
+        selectedAsset: video,
+        coverCandidates: video
+          ? [video, ...covers.filter((asset) => asset.id !== id)]
+          : covers,
+        savedDraftForAsset: video ? saved : undefined,
+        visibleDrafts: drafts.map((draft) => ({
+          draft,
+          draftAsset: byId.get(draft.assetId),
+        })),
+      };
+    }, [
+      data.assets,
+      data.tasks,
+      state.selectedAssetId,
+      cloudVideoAccess,
+      publishDrafts,
+      review,
+    ]);
   const [form, setForm] = useState<StudioPublishDraft>(
     () => savedDraftForAsset ?? newPublishDraft(selectedAsset, review),
   );
@@ -4350,7 +4024,51 @@ export function PublishPage() {
     form.assetId !== selectedAsset.id ||
     cloudRevision === null ||
     actionBusy;
-  const draftCount = visibleDrafts.length;
+  const draftCards = useMemo(
+    () =>
+      visibleDrafts.map(({ draft, draftAsset }) => {
+        const isReviewSample = !publishDrafts;
+        return (
+          <button
+            className="content-publish-draft-card"
+            key={draft.id}
+            disabled={actionBusy || cloudRevision === null}
+            onClick={() => {
+              setForm(draft);
+              setSaveNotice(false);
+              setScheduleMode(
+                draft.scheduledAt && draft.platform !== "快手"
+                  ? "later"
+                  : "now",
+              );
+              setScheduleInput(localDateTimeInputFromIso(draft.scheduledAt));
+              setPublishTab("editor");
+              patchState({ selectedAssetId: draft.assetId });
+            }}
+            type="button"
+          >
+            {draftAsset ? (
+              <Media
+                asset={draftAsset}
+                alt={`${draft.title} 草稿封面`}
+                presentation="video"
+              />
+            ) : (
+              <div className="content-publish-draft-card-empty">
+                <Icon name="video" />
+              </div>
+            )}
+            <span>
+              <strong>{draft.title || "未命名发布草稿"}</strong>
+              <small>来源：任务中心</small>
+              <i>已保存 · 待发布</i>
+              <small>{isReviewSample ? "审核示例" : "云端草稿"}</small>
+            </span>
+          </button>
+        );
+      }),
+    [visibleDrafts, publishDrafts, actionBusy, cloudRevision, patchState],
+  );
   const kuaishou = form.platform === "快手";
   const isScheduled = !kuaishou && scheduleMode === "later";
   const tagLimit = kuaishou ? KUAISHOU_TAG_LIMIT : 10;
@@ -4457,7 +4175,7 @@ export function PublishPage() {
     setTagError("");
   }
 
-  const savePublishDraft = async () => {
+  async function changePublishDraft(action: "save" | "remove") {
     if (
       !selectedAsset ||
       mutationPending.current ||
@@ -4465,54 +4183,61 @@ export function PublishPage() {
       user.role === "auditor"
     )
       return;
-    const scheduledAt = isScheduled
-      ? (isoFromLocalDateTimeInput(scheduleInput) ?? undefined)
-      : undefined;
-    const savedDraft = {
-      ...form,
-      scheduledAt,
-      id: savedDraftForAsset?.id ?? `publish-${selectedAsset.id}`,
-      assetId: selectedAsset.id,
-      coverId: selectedCover?.id,
-    };
     const currentDrafts = publishDrafts ?? [];
-    const drafts = savedDraftForAsset
-      ? currentDrafts.map((draft) =>
-          draft.id === savedDraftForAsset.id ? savedDraft : draft,
-        )
-      : [...currentDrafts, savedDraft];
-    if (drafts.length > 50) {
-      setActionError("最多保存 50 条发布草稿，请先移除旧草稿。");
-      return;
-    }
-    mutationPending.current = true;
-    setActionBusy(true);
-    setActionError("");
-    const current = operation.current;
-    try {
-      if (!review) {
-        const record = await saveStudioDraft(
-          "publishing",
-          { drafts },
-          false,
-          cloudRevision,
-        );
-        if (current !== operation.current) return;
-        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
+    let saved: StudioPublishDraft | undefined;
+    let drafts: StudioPublishDraft[];
+    if (action === "remove") {
+      if (
+        !savedDraftForAsset ||
+        !window.confirm("移除当前发布草稿？视频与封面素材会保留。")
+      )
+        return;
+      drafts = currentDrafts.filter(
+        (draft) => draft.id !== savedDraftForAsset.id,
+      );
+    } else {
+      const next = {
+        ...form,
+        scheduledAt: scheduledIso ?? undefined,
+        id: savedDraftForAsset?.id ?? `publish-${selectedAsset.id}`,
+        assetId: selectedAsset.id,
+        coverId: selectedCover?.id,
+      };
+      saved = next;
+      drafts = savedDraftForAsset
+        ? currentDrafts.map((draft) =>
+            draft.id === savedDraftForAsset.id ? next : draft,
+          )
+        : [...currentDrafts, next];
+      if (drafts.length > 50) {
+        setActionError("最多保存 50 条发布草稿，请先移除旧草稿。");
+        return;
       }
-      patchState({ publishDrafts: drafts });
-      setForm(savedDraft);
-      setSaveNotice(true);
-    } catch (cause) {
-      if (current === operation.current)
-        setActionError(
-          cause instanceof Error ? cause.message : "保存草稿失败，请重试。",
-        );
-    } finally {
-      mutationPending.current = false;
-      if (current === operation.current) setActionBusy(false);
     }
-  };
+    const current = operation.current;
+    await perform(
+      async () => {
+        if (!review) {
+          const record = await saveStudioDraft(
+            "publishing",
+            { drafts },
+            false,
+            cloudRevision,
+          );
+          if (current !== operation.current) return;
+          setLoadedDraft({
+            userId: user.id,
+            reload,
+            revision: record.revision,
+          });
+        }
+        patchState({ publishDrafts: drafts });
+        setForm(saved ?? newPublishDraft(selectedAsset, review));
+        setSaveNotice(Boolean(saved));
+      },
+      action === "save" ? current : undefined,
+    );
+  }
 
   async function submitPublish() {
     if (
@@ -4522,9 +4247,7 @@ export function PublishPage() {
       mutationPending.current
     )
       return;
-    const scheduledAt = isScheduled
-      ? isoFromLocalDateTimeInput(scheduleInput)
-      : null;
+    const scheduledAt = scheduledIso;
     if (isScheduled && scheduledAt === null) {
       setActionError("请填写定时发布时间。");
       return;
@@ -4672,24 +4395,18 @@ export function PublishPage() {
     setActionBusy(true);
     setActionError("");
     try {
-      const intent = await createMaterialUploadIntent(file, {
-        title: file.name,
-        group: "发布封面",
-      });
-      if (!isCurrent()) return;
-      const asset = studioAssetFromMaterial(
-        await putMaterial(intent, file, () => {}, controller.signal),
+      const asset = await uploadStudioMaterial(
+        file,
+        { group: "发布封面" },
+        () => {},
+        controller.signal,
+        isCurrent,
       );
-      if (!isCurrent()) return;
-      asset.url = (await getAssetDownloadUrl(asset.assetId ?? asset.id)).url;
       if (!isCurrent() || !matchesGeneratedInputs()) return;
       if (!asset.url) throw new Error("读取封面预览失败，请重试。");
       updateData((previous) => ({
         ...previous,
-        assets: [
-          ...previous.assets.filter((item) => item.id !== asset.id),
-          asset,
-        ],
+        assets: replaceAssets(previous.assets, [asset]),
       }));
       updateForm({
         coverId: asset.id,
@@ -4720,20 +4437,27 @@ export function PublishPage() {
       }
     }
   }
-  async function perform(action: () => Promise<void>) {
+  async function perform(action: () => Promise<void>, saveOperation?: number) {
     if (mutationPending.current) return;
     mutationPending.current = true;
     setActionBusy(true);
     setActionError("");
+    const active = () =>
+      saveOperation === undefined || saveOperation === operation.current;
     try {
       await action();
     } catch (cause) {
-      setActionError(
-        cause instanceof Error ? cause.message : "操作失败，请重试。",
-      );
+      if (active())
+        setActionError(
+          cause instanceof Error
+            ? cause.message
+            : saveOperation === undefined
+              ? "操作失败，请重试。"
+              : "保存草稿失败，请重试。",
+        );
     } finally {
       mutationPending.current = false;
-      setActionBusy(false);
+      if (active()) setActionBusy(false);
     }
   }
 
@@ -4757,34 +4481,6 @@ export function PublishPage() {
           .join("\n"),
       ),
     );
-
-  async function removeCurrentDraft() {
-    if (
-      !savedDraftForAsset ||
-      cloudRevision === null ||
-      !window.confirm("移除当前发布草稿？视频与封面素材会保留。")
-    )
-      return;
-    const current = operation.current;
-    const drafts = (publishDrafts ?? []).filter(
-      (draft) => draft.id !== savedDraftForAsset.id,
-    );
-    await perform(async () => {
-      if (!review) {
-        const record = await saveStudioDraft(
-          "publishing",
-          { drafts },
-          false,
-          cloudRevision,
-        );
-        if (current !== operation.current) return;
-        setLoadedDraft({ userId: user.id, reload, revision: record.revision });
-      }
-      patchState({ publishDrafts: drafts });
-      setForm(newPublishDraft(selectedAsset, review));
-      setSaveNotice(false);
-    });
-  }
 
   return (
     <section className="content-page content-publish">
@@ -4819,57 +4515,12 @@ export function PublishPage() {
         <Panel className="content-publish-drafts">
           <div className="content-publish-draft-tabs">
             <strong>
-              发布草稿 <b>{draftCount}</b>
+              发布草稿 <b>{draftCards.length}</b>
             </strong>
             <span>草稿保存在云端，可反复编辑</span>
           </div>
-          {visibleDrafts.length ? (
-            visibleDrafts.map((draft) => {
-              const draftAsset = data.assets.find(
-                (asset) => asset.id === draft.assetId,
-              );
-              const isReviewSample = !publishDrafts;
-              return (
-                <button
-                  className="content-publish-draft-card"
-                  key={draft.id}
-                  disabled={actionBusy || cloudRevision === null}
-                  onClick={() => {
-                    setForm(draft);
-                    setSaveNotice(false);
-                    setScheduleMode(
-                      draft.scheduledAt && draft.platform !== "快手"
-                        ? "later"
-                        : "now",
-                    );
-                    setScheduleInput(
-                      localDateTimeInputFromIso(draft.scheduledAt),
-                    );
-                    setPublishTab("editor");
-                    patchState({ selectedAssetId: draft.assetId });
-                  }}
-                  type="button"
-                >
-                  {draftAsset ? (
-                    <Media
-                      asset={draftAsset}
-                      alt={`${draft.title} 草稿封面`}
-                      presentation="video"
-                    />
-                  ) : (
-                    <div className="content-publish-draft-card-empty">
-                      <Icon name="video" />
-                    </div>
-                  )}
-                  <span>
-                    <strong>{draft.title || "未命名发布草稿"}</strong>
-                    <small>来源：任务中心</small>
-                    <i>已保存 · 待发布</i>
-                    <small>{isReviewSample ? "审核示例" : "云端草稿"}</small>
-                  </span>
-                </button>
-              );
-            })
+          {draftCards.length ? (
+            draftCards
           ) : (
             <Empty
               title="暂无发布草稿"
@@ -4889,7 +4540,7 @@ export function PublishPage() {
                 generatingCover ||
                 user.role === "auditor"
               }
-              onClick={() => void removeCurrentDraft()}
+              onClick={() => void changePublishDraft("remove")}
             >
               移除当前草稿
             </Button>
@@ -5586,7 +5237,7 @@ export function PublishPage() {
               cloudRevision === null ||
               user.role === "auditor"
             }
-            onClick={() => void savePublishDraft()}
+            onClick={() => void changePublishDraft("save")}
             variant="outline"
           >
             保存草稿

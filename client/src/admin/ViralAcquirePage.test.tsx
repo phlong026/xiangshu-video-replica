@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -7,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { setAdminCsrfToken } from "../api";
+import { measureStudio } from "../test/measureStudio";
 import { ViralAcquirePage } from "./ViralAcquirePage";
 
 afterEach(() => {
@@ -211,6 +213,211 @@ it("粘贴链接采集：先解析预检弹确认窗，补填统计后入库", a
   expect(listCalls.length).toBeGreaterThanOrEqual(2);
 });
 
+it("两份互动草稿独立预填、取消和重开，上传不覆盖链接统计", async () => {
+  installFetch({
+    write: (url) =>
+      url.includes("link-resolve")
+        ? {
+            body: {
+              platform: "douyin",
+              videoId: "link-new",
+              title: "链接标题",
+              author: "解析作者",
+              durationMs: 1000,
+              likes: 0,
+              comments: 12,
+              shares: null,
+              collects: 3,
+              tags: ["探店", "奶茶"],
+            },
+          }
+        : undefined,
+  });
+  render(<ViralAcquirePage readOnly={false} />);
+  await screen.findByText(/秋天第一杯奶茶/);
+  fireEvent.change(screen.getByLabelText("视频链接"), {
+    target: { value: "https://v.douyin.com/acquire-one" },
+  });
+  const openLink = () =>
+    fireEvent.click(screen.getByRole("button", { name: "采集入库" }));
+  openLink();
+  const link = within(
+    await screen.findByRole("dialog", { name: "链接采集 · 确认信息" }),
+  );
+  expect(link.getByLabelText("点赞")).toHaveValue(0);
+  expect(link.getByLabelText("评论")).toHaveValue(12);
+  expect(link.getByLabelText("转发")).toHaveValue(null);
+  expect(link.getByLabelText("收藏")).toHaveValue(3);
+  expect(link.getByLabelText("标签")).toHaveValue("探店 奶茶");
+  fireEvent.change(link.getByLabelText("点赞"), { target: { value: "51" } });
+  const openUpload = () =>
+    fireEvent.change(screen.getByLabelText("选择视频文件"), {
+      target: {
+        files: [new File(["clip"], "case.mp4", { type: "video/mp4" })],
+      },
+    });
+  await act(async () => {
+    openUpload();
+  });
+  const upload = within(
+    screen.getByRole("dialog", { name: "上传视频 · 补充信息" }),
+  );
+  expect(upload.getByLabelText("点赞")).toHaveValue(null);
+  fireEvent.change(upload.getByLabelText("点赞"), { target: { value: "8" } });
+  fireEvent.change(upload.getByLabelText("标签"), {
+    target: { value: "#上传" },
+  });
+  fireEvent.keyDown(link.getByLabelText("点赞"), { key: "Escape" });
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  expect(upload.getByLabelText("点赞")).toHaveValue(8);
+  await act(async () => {
+    openLink();
+  });
+  const reopenedLink = within(
+    screen.getByRole("dialog", { name: "链接采集 · 确认信息" }),
+  );
+  expect(reopenedLink.getByLabelText("点赞")).toHaveValue(0);
+  fireEvent.click(upload.getByRole("button", { name: "取消" }));
+  expect(screen.getAllByRole("dialog")).toHaveLength(1);
+  await act(async () => {
+    openUpload();
+  });
+  const reopenedUpload = within(
+    screen.getByRole("dialog", { name: "上传视频 · 补充信息" }),
+  );
+  expect(reopenedUpload.getByLabelText("点赞")).toHaveValue(null);
+  expect(reopenedUpload.getByLabelText("标签")).toHaveValue("");
+  expect(reopenedLink.getByLabelText("标签")).toHaveValue("探店 奶茶");
+});
+
+it("只允许空闲时从遮罩或键盘关闭，上传提交中保持可见", async () => {
+  installFetch();
+  render(<ViralAcquirePage readOnly={false} />);
+  await screen.findByText(/秋天第一杯奶茶/);
+  const show = async () => {
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText("选择视频文件"), {
+        target: {
+          files: [new File(["clip"], "abc.mp4", { type: "video/mp4" })],
+        },
+      });
+    });
+    return screen.getByRole("dialog");
+  };
+  const first = await show();
+  fireEvent.click(first);
+  expect(first).toBeVisible();
+  fireEvent.click(screen.getByRole("presentation"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryAllByRole("dialog", { hidden: true })).toHaveLength(0);
+  const dialog = await show();
+  fireEvent.change(within(dialog).getByLabelText("视频标题"), {
+    target: { value: "庭院" },
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "确认上传入库" }));
+  expect(within(dialog).getByRole("button", { name: "关闭" })).toBeDisabled();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  fireEvent.click(screen.getByRole("presentation"));
+  expect(dialog).toBeVisible();
+  expect(await screen.findByText(/已入库并自动上架/)).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it.each(["link", "upload"])(
+  "互动表单基准：%s 从选择到提交、反馈和刷新",
+  async (source) => {
+    const fetchMock = installFetch();
+    render(<ViralAcquirePage readOnly={false} />);
+    await screen.findByText(/秋天第一杯奶茶/);
+    const isLink = source === "link";
+    const url = "https://v.douyin.com/case";
+    const file = new File(["clip"], "case.mp4", { type: "video/mp4" });
+    const fields = [
+      ["点赞", "0"],
+      ["评论", "2.5"],
+      ["转发", "-1"],
+      ["收藏", ""],
+      ["标签", "  #庭院，探店 #设计  "],
+    ] as const;
+    let feedback = 0;
+    await measureStudio(
+      `acquire-${source}`,
+      async () => {
+        const start = fetchMock.mock.calls.length;
+        await act(async () => {
+          if (isLink) {
+            fireEvent.change(screen.getByLabelText("视频链接"), {
+              target: { value: url },
+            });
+            fireEvent.click(screen.getByRole("button", { name: "采集入库" }));
+          } else {
+            fireEvent.click(screen.getByRole("button", { name: "上传视频" }));
+            fireEvent.change(screen.getByLabelText("选择视频文件"), {
+              target: { files: [file] },
+            });
+          }
+        });
+        const dialog = within(screen.getByRole("dialog"));
+        if (!isLink) {
+          fireEvent.change(dialog.getByLabelText("视频标题"), {
+            target: { value: "庭院" },
+          });
+        }
+        for (const [label, value] of fields) {
+          fireEvent.change(dialog.getByLabelText(label), { target: { value } });
+        }
+        const confirm = dialog.getByRole("button", {
+          name: isLink ? "确认采集入库" : "确认上传入库",
+        });
+        fireEvent.click(confirm);
+        expect(dialog.getByLabelText("点赞")).toBeDisabled();
+        expect(dialog.getByLabelText("标签")).toBeDisabled();
+        await act(async () => {
+          await fetchMock.mock.results.at(-1)?.value;
+        });
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(
+          screen.getByText(
+            isLink ? /已入库（抖音 · link-new）/ : /已入库并自动上架/,
+          ),
+        ).toBeVisible();
+        expect(screen.getByRole("button", { name: /刷新/ })).toBeEnabled();
+        const calls = fetchMock.mock.calls.slice(start);
+        expect(calls).toHaveLength(isLink ? 3 : 2);
+        expect(String(calls.at(-1)?.[0])).toContain("/viral/videos?");
+        const [path, init] = calls[isLink ? 1 : 0];
+        expect(new Headers(init?.headers).get("Idempotency-Key")).toBeTruthy();
+        if (isLink) {
+          expect(String(path)).toContain("link-import");
+          expect(JSON.parse(String(init?.body))).toEqual({
+            url,
+            likes: 0,
+            comments: 3,
+            tags: ["庭院", "探店", "设计"],
+            confirm: true,
+            reason: "粘贴链接采集",
+          });
+        } else {
+          expect(String(path)).toContain("/uploads");
+          expect(Object.fromEntries(init?.body as FormData)).toEqual({
+            file,
+            title: "庭院",
+            platform: "wechat_channels",
+            verified: "false",
+            likes: "0",
+            comments: "3",
+            tags: "#庭院，探店 #设计",
+            confirm: "true",
+            reason: "上传爆款视频",
+          });
+        }
+        feedback++;
+      },
+      () => ({ requests: fetchMock.mock.calls.length, feedback }),
+    );
+  },
+);
+
 it("链接解析失败：弹窗不出现，错误展示在页面上", async () => {
   installFetch({
     write: (url) => {
@@ -302,6 +509,8 @@ it("详情弹窗：就绪条目拉预览并渲染完整字段", async () => {
   expect(screen.getByText("23.1w / 1852")).toBeTruthy();
   expect(screen.getByText("4371 / 9620")).toBeTruthy();
   expect(screen.getByText("#探店 #奶茶")).toBeTruthy();
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
 
 it("上传弹窗：本地预读失败不阻塞补填，提交携带平台与文件", async () => {

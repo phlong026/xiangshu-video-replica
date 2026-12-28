@@ -222,6 +222,7 @@ def run_prompt_task(
         if row is None:
             return False
         task_id = str(row["id"])
+        owner_user_id = str(row["owner_user_id"])
         snapshot = json.loads(str(row["request_json"]))
     sent = False
     usage: int | None = None
@@ -232,7 +233,7 @@ def run_prompt_task(
         with connection() as conn:
             user = conn.execute(
                 "SELECT id,username,display_name,role FROM users WHERE id=%s",
-                (row["owner_user_id"],),
+                (owner_user_id,),
             ).fetchone()
             if user is None:
                 raise HTTPException(404, detail={"code": "USER_NOT_FOUND"})
@@ -335,7 +336,11 @@ def run_prompt_task(
                         return True
                     # 用户结算对应一次优化，每次上游调用单独留存成本证据。
                     attempt_id = begin_source_attempt(
-                        conn, task_id, service=PROMPT_OPTIMIZE_SERVICE
+                        conn,
+                        task_id,
+                        service=PROMPT_OPTIMIZE_SERVICE,
+                        user_id=owner_user_id,
+                        source_kind=PROMPT_OPTIMIZE_SERVICE,
                     )
                 sent = True
                 usage = None
@@ -410,5 +415,7 @@ def run_prompt_task(
                 task_id,
                 units=1 if state == "SUCCEEDED" else 0,
                 succeeded=state == "SUCCEEDED",
+                user_id=owner_user_id,
+                service=PROMPT_OPTIMIZE_SERVICE,
             )
     return True

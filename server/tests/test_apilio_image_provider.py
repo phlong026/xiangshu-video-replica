@@ -9,6 +9,7 @@ from fractions import Fraction
 from urllib.error import HTTPError
 
 import pytest
+from fastapi import HTTPException
 
 from app.first_frames import (
     FIRST_FRAME_IMAGE_SIZES,
@@ -21,6 +22,202 @@ from app.first_frames import (
     require_safe_provider_download_url,
     valid_provider_output_url,
 )
+
+
+@pytest.mark.parametrize("outcome", ["success", "denied", "provider", "commit"])
+def test_sync_first_frame_keeps_external_work_outside_write_fences(monkeypatch, outcome):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app import first_frame_routes as routes
+    from app import first_frames
+    from app.storage import FakeStorageAdapter
+
+    events = []
+    actor = SimpleNamespace(id="owner")
+    storage = FakeStorageAdapter(provider="fake", bucket="frames")
+    storage.put_object("original", b"source", content_type="image/png")
+    provider = first_frames.FakeImageProvider()
+    plan = SimpleNamespace(
+        project_id="project",
+        actor=actor,
+        model="gpt-image-2",
+        quantity=2,
+        source_frame_asset_id="source",
+        source_frame_selection_version_id="selection",
+        character_inputs=None,
+        source_asset={},
+        reference_assets=[],
+        project_appearance=None,
+        effective_prompt="prompt",
+        aspect_ratio=None,
+        replace_scene=False,
+    )
+
+    @contextmanager
+    def write():
+        events.append("begin")
+        try:
+            yield object(), actor
+            if outcome == "commit" and events[-1] == "publish":
+                raise RuntimeError("commit failed")
+        finally:
+            events.append("end")
+
+    def prepare(conn, **kwargs):
+        events.append("prepare")
+        assert kwargs["actor"] is actor and kwargs["quantity"] == 2
+        if outcome == "denied":
+            raise HTTPException(403, "denied")
+        return plan
+
+    def read(storage, asset):
+        events.append("read")
+        return ImageInput(storage.get_object("original"), "image/png", "source.png")
+
+    edit = provider.edit
+
+    def generate(**kwargs):
+        events.append("generate")
+        if outcome == "provider":
+            raise ImageProviderFailed("failed")
+        return edit(**kwargs)
+
+    put = storage.put_object
+
+    def archive(*args, **kwargs):
+        events.append("archive")
+        return put(*args, **kwargs)
+
+    def publish(conn, *, work, provider, stored):
+        events.append("publish")
+        assert work.actor is actor and provider.provider_name == "fake"
+        assert len(stored.candidates) == 2
+        assert all(item["quality"] is None for item in stored.candidates)
+        assert all(
+            storage.get_object(item["storage_key"]) == b"source" for item in stored.candidates
+        )
+        return {
+            "id": "version",
+            "project_id": "project",
+            "asset_id": None,
+            "kind": "first_frame",
+            "version_number": 1,
+            "payload_json": "{}",
+            "created_by_user_id": actor.id,
+            "created_at": "now",
+        }
+
+    monkeypatch.setattr(routes, "prepare_first_frame_generation", prepare)
+    monkeypatch.setattr(first_frames, "read_asset_image", read)
+    monkeypatch.setattr(provider, "edit", generate)
+    monkeypatch.setattr(storage, "put_object", archive)
+    monkeypatch.setattr(routes, "complete_first_frame_generation", publish)
+
+    def invoke():
+        return routes.generate_project_first_frames(
+            "project",
+            routes.GenerateFirstFramesRequest(quantity=2),
+            storage,
+            provider,
+            SimpleNamespace(write=write),
+        )
+
+    expected = ["begin", "prepare", "end"]
+    if outcome != "denied":
+        expected += ["read", "generate"]
+    if outcome in {"success", "commit"}:
+        expected += ["archive", "archive", "begin", "publish", "end"]
+    if outcome == "success":
+        assert invoke().id == "version"
+        assert len(storage._objects) == 3
+    else:
+        with pytest.raises(RuntimeError if outcome == "commit" else HTTPException) as error:
+            invoke()
+        if outcome != "commit":
+            assert error.value.status_code == (403 if outcome == "denied" else 502)
+        assert set(storage._objects) == {"original"}
+    assert events == expected
+
+
+@pytest.mark.parametrize(
+    ("production", "saved", "config", "image", "quality"),
+    [
+        (False, False, None, "fake", "fake"),
+        (True, False, None, "APILIO_SETTINGS_REQUIRED", "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE"),
+        (
+            False,
+            True,
+            None,
+            "APILIO_SETTINGS_UNAVAILABLE",
+            "FIRST_FRAME_QUALITY_SETTINGS_UNAVAILABLE",
+        ),
+        (False, True, {}, "fake", "fake"),
+        (True, False, {}, "APILIO_SETTINGS_REQUIRED", "FIRST_FRAME_QUALITY_SETTINGS_REQUIRED"),
+        (False, True, {"analysis_api_key": "quality"}, "APILIO_SETTINGS_UNAVAILABLE", "quality"),
+        (
+            False,
+            True,
+            {"api_key": "image", "base_url": "https://invalid.example"},
+            "image",
+            "image",
+        ),
+        (True, True, {"api_key": "image", "analysis_api_key": "quality"}, "image", "quality"),
+    ],
+)
+def test_route_provider_config_policy(
+    monkeypatch: pytest.MonkeyPatch,
+    production: bool,
+    saved: bool,
+    config: dict[str, str] | None,
+    image: str,
+    quality: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from app import first_frame_routes as routes
+    from app.db_portable import BusinessConnection
+    from app.first_frames import (
+        APILIO_DEFAULT_BASE_URL,
+        ApilioFirstFrameQualityInspector,
+        FakeFirstFrameQualityInspector,
+        FakeImageProvider,
+    )
+    from app.settings import SettingsUnavailableError
+
+    conn = Mock(spec=BusinessConnection)
+    conn.execute.return_value.fetchone.return_value = (1,) if saved else None
+
+    class Settings:
+        def __init__(self, conn: BusinessConnection) -> None:
+            pass
+
+        def load_provider_config(self, provider: str) -> dict[str, str]:
+            assert provider == "apilio"
+            if config is None:
+                raise SettingsUnavailableError
+            return config
+
+    monkeypatch.delenv("VIDEO_REPLICA_FAKE_FIRST_FRAME_QUALITY_INSPECTOR", raising=False)
+    monkeypatch.setattr(routes, "is_customer_production", lambda: production)
+    monkeypatch.setattr(routes, "SettingsRepository", Settings)
+    for factory, fake, expected in (
+        (routes.get_image_provider, FakeImageProvider, image),
+        (routes.get_first_frame_quality_inspector, FakeFirstFrameQualityInspector, quality),
+    ):
+        if expected == "fake":
+            assert isinstance(factory(conn), fake)
+        elif expected in {"image", "quality"}:
+            provider = factory(conn)
+            assert isinstance(provider, (ApilioImageProvider, ApilioFirstFrameQualityInspector))
+            assert provider.api_key == expected
+            assert provider.base_url == APILIO_DEFAULT_BASE_URL
+        else:
+            with pytest.raises(HTTPException) as error:
+                factory(conn)
+            assert isinstance(error.value.detail, dict)
+            assert (error.value.status_code, error.value.detail["code"]) == (503, expected)
+        assert conn.execute.call_args.args[1] == ("apilio",)
 
 
 @dataclass
@@ -607,8 +804,8 @@ def test_quality_inspector_checkpoint_retry_budget_and_backoff():
         )
         assert conn.committed is True
         sql, params = conn.updates[-1]
-        assert "status = 'PENDING'" in sql
-        assert params[0] == "FIRST_FRAME_CHECKPOINT_RESUME"
+        assert "status = %s" in sql
+        assert params[:2] == ("PENDING", "FIRST_FRAME_CHECKPOINT_RESUME")
 
     # 达到上限后停止重试，保持 SUBMISSION_UNCERTAIN 并留给核对/超时收敛（不动预占）。
     conn_final = FakeConn()
@@ -1265,21 +1462,12 @@ def test_person_free_replica_still_stops_when_the_opening_frame_shows_a_person(m
     ],
 )
 def test_selected_source_frame_person_count_falls_back_when_record_is_unusable(candidates_payload):
-    from types import SimpleNamespace
-
     from app.first_frames import selected_source_frame_person_count
-
-    conn = SimpleNamespace(
-        execute=lambda *_args: SimpleNamespace(
-            fetchone=lambda: {"payload_json": candidates_payload}
-        )
-    )
 
     # 读不到可用的实测人数就返回 None，由调用方回落到分镜人数。
     assert (
         selected_source_frame_person_count(
-            conn,
-            project_id="project",
+            {"payload_json": candidates_payload},
             selection={
                 "source_frame_candidates_version_id": "frames",
                 "source_frame_asset_id": "picked-frame",

@@ -23,7 +23,7 @@ import re
 import unicodedata
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NotRequired, TypedDict
 from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, HTTPException, Query
@@ -35,6 +35,7 @@ from app import replica_pipeline_generation as generation
 from app.auth import CurrentUser, Database, ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection, BusinessRow
+from app.generation import BatchDelivery, get_batch_delivery
 from app.permissions import require_not_auditor
 from app.replica_pipeline_total_quote import (
     ReplicaConsent,
@@ -44,6 +45,7 @@ from app.replica_pipeline_total_quote import (
     issue_total,
     request_hash,
 )
+from app.versions import project_payloads
 from app.viral_media import CoverEnricher
 from app.viral_store import apply_customer_resolution, get_viral_video
 
@@ -274,12 +276,105 @@ def _decode_pipeline_cursor(cursor: str) -> tuple[str, str]:
     return value[0], value[1]
 
 
+class ReplicaCandidate(TypedDict):
+    assetId: str
+    state: Literal["unchecked", "passed", "rejected"]
+    issueCodes: list[str]
+    issues: list[str]
+
+
+class ReplicaFirstFrame(TypedDict):
+    substage: str
+    generatedCount: int
+    checkedCount: int
+    passedCount: int
+    candidatesVersionId: str | None
+    candidates: list[ReplicaCandidate]
+    reviewState: NotRequired[str]
+
+
+class ReplicaProgress(TypedDict):
+    step: int
+    total: int
+    label: str
+
+
+class ReplicaFailure(TypedDict):
+    code: str
+    message: str
+    retryable: bool
+
+
+class ReplicaSummary(TypedDict):
+    id: str
+    projectId: str | None
+    characterVersionId: str
+    platform: str
+    videoId: str | None
+    title: str
+    sourceTitle: str | None
+    durationSeconds: int | None
+    status: str
+    stage: str
+    createdAt: str
+    updatedAt: str
+    batchId: str | None
+    progress: ReplicaProgress
+    deliverableCount: NotRequired[int]
+    quantity: NotRequired[int | None]
+    canRegenerate: NotRequired[bool]
+    reviewState: NotRequired[str]
+    coverUrl: NotRequired[str]
+    sourceFrameAssetId: NotRequired[str]
+    failure: NotRequired[ReplicaFailure]
+    firstFrame: NotRequired[ReplicaFirstFrame]
+
+
+class ReplicaPage(TypedDict):
+    items: list[ReplicaSummary]
+    nextCursor: str | None
+    total: int
+
+
+class ReplicaAttempt(TypedDict):
+    key: str
+    characterVersionId: str
+
+
+class ReplicaFees(TypedDict):
+    settledCredits: int
+    reservedCredits: int
+    newCredits: int
+
+
+class ReplicaDetail(ReplicaSummary):
+    delivery: NotRequired[BatchDelivery]
+    awaitingSince: str | None
+    stageDetail: dict[str, object]
+    totalQuoteConfirmed: bool
+    quoteReady: bool
+    feeSummary: ReplicaFees
+    acceptedAttempt: NotRequired[ReplicaAttempt]
+    promptVersionId: NotRequired[str]
+    firstFrameAssetId: NotRequired[str]
+    promptText: NotRequired[str]
+    scriptText: NotRequired[str]
+    resolution: NotRequired[str | None]
+    priceTier: NotRequired[str | None]
+    unitCredits: NotRequired[int | None]
+    estimatedCredits: NotRequired[int | None]
+    maxCredits: NotRequired[int | None]
+    estimatedPriceFen: NotRequired[int | None]
+    fingerprint: NotRequired[str | None]
+    frozenAt: NotRequired[str | None]
+
+
 def _first_frame_candidates(
     *,
     result_version_id: object,
     payload_json: object,
     first_frame: dict[str, object],
-) -> dict[str, object] | None:
+) -> ReplicaFirstFrame | None:
     version_id = str(result_version_id) if result_version_id else None
     review = first_frame.get("review")
     if version_id is None and isinstance(review, dict):
@@ -296,7 +391,7 @@ def _first_frame_candidates(
         candidates = payload["candidates"]
     if not candidates and isinstance(review, dict) and isinstance(review.get("assetIds"), list):
         candidates = [{"asset_id": value, "quality": None} for value in review["assetIds"]]
-    rendered: list[dict[str, object]] = []
+    rendered: list[ReplicaCandidate] = []
     for candidate in candidates:
         if not isinstance(candidate, dict) or not isinstance(candidate.get("asset_id"), str):
             continue
@@ -422,7 +517,7 @@ def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[st
 
 def _pipeline_summary(
     row: BusinessRow, review: generation.SettledReview | None = None
-) -> dict[str, object]:
+) -> ReplicaSummary:
     detail = dict(row["stage_detail"] or {})
     title, source_title = _pipeline_title(row, detail)
     status = str(row["status"])
@@ -443,32 +538,11 @@ def _pipeline_summary(
     checkpoint_generated = int(row["first_frame_checkpoint_generated_count"] or 0)
     checkpoint_checked = int(row["first_frame_checkpoint_checked_count"] or 0)
     checkpoint_passed = int(row["first_frame_checkpoint_passed_count"] or 0)
-    if checkpoint_generated:
-        rendered_first_frame = rendered_first_frame or {
-            "substage": "candidates",
-            "generatedCount": 0,
-            "checkedCount": 0,
-            "passedCount": 0,
-            "candidatesVersionId": None,
-            "candidates": [],
-        }
-        rendered_first_frame["generatedCount"] = max(
-            int(str(rendered_first_frame["generatedCount"])), checkpoint_generated
-        )
-        rendered_first_frame["checkedCount"] = max(
-            int(str(rendered_first_frame["checkedCount"])), checkpoint_checked
-        )
-        rendered_first_frame["passedCount"] = max(
-            int(str(rendered_first_frame["passedCount"])), checkpoint_passed
-        )
-        if status == rp.STATUS_FIRST_FRAMING:
-            label = f"首帧已检查 {checkpoint_checked}/{checkpoint_generated}"
-    # 已归档的候选数量不能覆盖仍有请求待核对的事实。
-    if first_frame_status == "SUBMISSION_UNCERTAIN" and status in {
+    uncertain = first_frame_status == "SUBMISSION_UNCERTAIN" and status in {
         rp.STATUS_FIRST_FRAMING,
         rp.STATUS_DRAINING,
-    }:
-        step, label = 3, "首帧结果待核对"
+    }
+    if checkpoint_generated or uncertain:
         rendered_first_frame = rendered_first_frame or {
             "substage": "candidates",
             "generatedCount": 0,
@@ -477,7 +551,22 @@ def _pipeline_summary(
             "candidatesVersionId": None,
             "candidates": [],
         }
-        rendered_first_frame["reviewState"] = "submission_uncertain"
+        if checkpoint_generated:
+            rendered_first_frame["generatedCount"] = max(
+                rendered_first_frame["generatedCount"], checkpoint_generated
+            )
+            rendered_first_frame["checkedCount"] = max(
+                rendered_first_frame["checkedCount"], checkpoint_checked
+            )
+            rendered_first_frame["passedCount"] = max(
+                rendered_first_frame["passedCount"], checkpoint_passed
+            )
+            if status == rp.STATUS_FIRST_FRAMING:
+                label = f"首帧已检查 {checkpoint_checked}/{checkpoint_generated}"
+        # 已归档的候选数量不能覆盖仍有请求待核对的事实。
+        if uncertain:
+            step, label = 3, "首帧结果待核对"
+            rendered_first_frame["reviewState"] = "submission_uncertain"
     if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
         review_marker = first_frame.get("review")
         if isinstance(review_marker, dict):
@@ -493,7 +582,7 @@ def _pipeline_summary(
         step, label = 4, "成片结果待核对"
     if review and review.deliverable >= review.quantity:
         step, label = 4, "成片已恢复，正在同步"
-    payload: dict[str, object] = {
+    payload: ReplicaSummary = {
         "id": str(row["id"]),
         "projectId": (
             None if row["authorized_project_id"] is None else str(row["authorized_project_id"])
@@ -527,7 +616,11 @@ def _pipeline_summary(
         payload["reviewState"] = "submission_uncertain"
     if row["catalog_cover_key"]:
         payload["coverUrl"] = CoverEnricher.stable_url(str(row["platform"]), str(row["video_id"]))
-    if isinstance(first_frame, dict) and first_frame.get("sourceFrameAssetId"):
+    if (
+        row["authorized_project_id"] is not None
+        and isinstance(first_frame, dict)
+        and first_frame.get("sourceFrameAssetId")
+    ):
         payload["sourceFrameAssetId"] = first_frame["sourceFrameAssetId"]
     if failure_code:
         payload["failure"] = {
@@ -560,22 +653,22 @@ def mark_replica_guide_seen(request: ReplicaGuideSeenRequest, db: BusinessDbDep)
     return {"show": claimed is not None and not request.previously_seen}
 
 
-def _catalog_duration(
+def _source_duration_ms(
     conn: BusinessConnection, actor: CurrentUser, source: ReplicaTotalQuoteRequest
-) -> int:
-    video = get_viral_video(conn, platform=source.platform, video_id=source.video_id)
-    if video is not None:
-        video = apply_customer_resolution(conn, video, user_id=actor.id)
-    return rp.require_output_duration(None if video is None else video.duration_ms)
+) -> int | float | None:
+    if source.project_id is None:
+        video = get_viral_video(conn, platform=source.platform, video_id=source.video_id)
+        if video is None:
+            return None
+        return apply_customer_resolution(conn, video, user_id=actor.id).duration_ms
 
-
-def _upload_duration_ms(
-    conn: BusinessConnection, actor: CurrentUser, project_id: str, asset_id: str
-) -> float:
     from app.analysis_routes import CreateAnalysisRequest, validate_analysis_enqueue
 
     _, measured = validate_analysis_enqueue(
-        conn, actor=actor, project_id=project_id, request=CreateAnalysisRequest(asset_id=asset_id)
+        conn,
+        actor=actor,
+        project_id=source.project_id,
+        request=CreateAnalysisRequest(asset_id=source.video_id),
     )
     if not math.isfinite(measured):
         raise rp.ReplicaPipelineError(
@@ -606,11 +699,7 @@ def quote_replica_total(request: ReplicaTotalQuoteRequest, db: BusinessDbDep) ->
                     is None
                 ):
                     raise rp.ReplicaPipelineError(404, "PROJECT_NOT_FOUND", "项目不存在或不可用。")
-                duration = rp.require_output_duration(
-                    _upload_duration_ms(conn, actor, request.project_id, request.video_id)
-                )
-            else:
-                duration = _catalog_duration(conn, actor, request)
+            duration = rp.require_output_duration(_source_duration_ms(conn, actor, request))
             return issue_total(conn, actor.id, request, duration)
         except rp.ReplicaPipelineError as exc:
             raise HTTPException(
@@ -624,82 +713,7 @@ def initiate_replica_pipeline(
     db: BusinessDbDep,
 ) -> dict[str, object]:
     """发起全自动复刻（幂等受理；人物预检在收费拆解前）."""
-    with db.write() as (conn, actor):
-        require_not_auditor(
-            conn,
-            actor=actor,
-            action="replica_pipeline.initiate",
-            entity_type="viral_video",
-            entity_id=f"{request.platform}:{request.video_id}",
-        )
-        if not request.preprocess_acknowledged:
-            raise HTTPException(
-                422,
-                detail={
-                    "code": "REPLICA_PREPROCESS_NOT_ACKNOWLEDGED",
-                    "message": "请先确认预处理费用说明。",
-                },
-            )
-        source = ReplicaTotalQuoteRequest(
-            platform=request.platform,
-            video_id=request.video_id,
-            character_version_id=request.character_version_id,
-            idempotency_key=request.idempotency_key,
-        )
-        try:
-            result = rp.enqueue_replica_pipeline(
-                conn,
-                owner_user_id=actor.id,
-                platform=request.platform,
-                video_id=request.video_id,
-                character_version_id=request.character_version_id,
-                idempotency_key=request.idempotency_key,
-                request_hash=request_hash(source, request),
-            )
-        except rp.ReplicaPipelineError as exc:
-            raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message})
-        if result["replay"]:
-            return result
-        try:
-            rp.require_pipeline_enabled(conn)
-            duration = _catalog_duration(conn, actor, source)
-            accept_total(conn, actor.id, source, duration, request, str(result["id"]))
-        except rp.ReplicaPipelineError as exc:
-            raise HTTPException(
-                exc.status_code, detail={"code": exc.code, "message": exc.message}
-            ) from exc
-        # 人物可用性校验（评审 B-r3#1：复用既有人物域判定，而非自造 SQL）：
-        # enqueue 已在**同一事务**建好项目，用项目上下文跑权威校验——
-        # 发布快照/参考图/授权凭据不满足时抛 HTTPException，事务整体回滚
-        # （项目与 pipeline 行一并撤销），绝不带着不可用人物进入收费链路。
-        from app.project_character_selection import (
-            list_available_project_character_versions,
-        )
-
-        options = list_available_project_character_versions(
-            conn,
-            actor=actor,
-            project_id=str(result["projectId"]),
-            character_version_id=request.character_version_id,
-        )
-        if not options:
-            raise HTTPException(
-                422,
-                detail={
-                    "code": "REPLICA_CHARACTER_NOT_FOUND",
-                    "message": "所选人物不存在或不可用。",
-                },
-            )
-        video = get_viral_video(conn, platform=request.platform, video_id=request.video_id)
-        if video is not None:
-            video = apply_customer_resolution(conn, video, user_id=actor.id)
-        _freeze_pipeline_title(
-            conn,
-            pipeline_id=str(result["id"]),
-            source_title=None if video is None else video.title,
-            rename_project=True,
-        )
-        return result
+    return _initiate_pipeline(request, db)
 
 
 @router.post("/replica-pipelines/upload", status_code=202)
@@ -707,15 +721,28 @@ def initiate_uploaded_replica_pipeline(
     request: UploadedReplicaPipelineRequest, db: BusinessDbDep
 ) -> dict[str, object]:
     """已上传来源直接接自动编排；不新建项目、不再次下载或上传原片。"""
+    return _initiate_pipeline(request, db)
+
+
+def _initiate_pipeline(
+    request: ReplicaPipelineInitiateRequest | UploadedReplicaPipelineRequest, db: BusinessDbDep
+) -> dict[str, object]:
     from app.project_character_selection import list_available_project_character_versions
 
     with db.write() as (conn, actor):
+        platform: Literal["upload", "douyin", "xiaohongshu", "wechat_channels"]
+        if isinstance(request, UploadedReplicaPipelineRequest):
+            entity_type, entity_id = "project", request.project_id
+            platform, project_id, video_id = "upload", request.project_id, request.source_asset_id
+        else:
+            entity_type, entity_id = "viral_video", f"{request.platform}:{request.video_id}"
+            platform, project_id, video_id = request.platform, None, request.video_id
         require_not_auditor(
             conn,
             actor=actor,
             action="replica_pipeline.initiate",
-            entity_type="project",
-            entity_id=request.project_id,
+            entity_type=entity_type,
+            entity_id=entity_id,
         )
         if not request.preprocess_acknowledged:
             raise HTTPException(
@@ -726,9 +753,9 @@ def initiate_uploaded_replica_pipeline(
                 },
             )
         source = ReplicaTotalQuoteRequest(
-            platform="upload",
-            project_id=request.project_id,
-            video_id=request.source_asset_id,
+            platform=platform,
+            project_id=project_id,
+            video_id=video_id,
             character_version_id=request.character_version_id,
             idempotency_key=request.idempotency_key,
         )
@@ -736,37 +763,39 @@ def initiate_uploaded_replica_pipeline(
             result = rp.enqueue_replica_pipeline(
                 conn,
                 owner_user_id=actor.id,
-                platform="upload",
-                video_id=request.source_asset_id,
-                character_version_id=request.character_version_id,
-                idempotency_key=request.idempotency_key,
+                platform=source.platform,
+                video_id=source.video_id,
+                character_version_id=source.character_version_id,
+                idempotency_key=source.idempotency_key,
                 request_hash=request_hash(source, request),
-                existing_project_id=request.project_id,
-                source_asset_id=request.source_asset_id,
+                existing_project_id=source.project_id,
+                source_asset_id=source.video_id if source.project_id is not None else None,
             )
-            if result["replay"] is False:
-                rp.require_pipeline_enabled(conn)
-                measured_ms = _upload_duration_ms(
-                    conn, actor, request.project_id, request.source_asset_id
+            if result["replay"]:
+                return result
+            rp.require_pipeline_enabled(conn)
+            measured_ms = _source_duration_ms(conn, actor, source)
+            duration = rp.require_output_duration(measured_ms)
+            pipeline_id = str(result["id"])
+            accept_total(conn, actor.id, source, duration, request, pipeline_id)
+            # 人物不可用时，同一事务内的授权、任务和新建项目一起回滚。
+            if not list_available_project_character_versions(
+                conn,
+                actor=actor,
+                project_id=str(result["projectId"]),
+                character_version_id=request.character_version_id,
+            ):
+                raise HTTPException(
+                    422,
+                    detail={
+                        "code": "REPLICA_CHARACTER_NOT_FOUND",
+                        "message": "所选人物不存在或不可用。",
+                    },
                 )
-                duration = rp.require_output_duration(measured_ms)
-                accept_total(conn, actor.id, source, duration, request, str(result["id"]))
-                if not list_available_project_character_versions(
-                    conn,
-                    actor=actor,
-                    project_id=request.project_id,
-                    character_version_id=request.character_version_id,
-                ):
-                    raise HTTPException(
-                        422,
-                        detail={
-                            "code": "REPLICA_CHARACTER_NOT_FOUND",
-                            "message": "所选人物不存在或不可用。",
-                        },
-                    )
+            if isinstance(request, UploadedReplicaPipelineRequest):
                 _freeze_pipeline_title(
                     conn,
-                    pipeline_id=str(result["id"]),
+                    pipeline_id=pipeline_id,
                     source_title=_request_source_title(request.source_filename)
                     or _uploaded_source_title(
                         conn,
@@ -780,8 +809,20 @@ def initiate_uploaded_replica_pipeline(
                     "WHERE id = %s",
                     (json.dumps({"sourceDurationMs": measured_ms}), result["id"]),
                 )
+            else:
+                video = get_viral_video(conn, platform=request.platform, video_id=request.video_id)
+                if video is not None:
+                    video = apply_customer_resolution(conn, video, user_id=actor.id)
+                _freeze_pipeline_title(
+                    conn,
+                    pipeline_id=pipeline_id,
+                    source_title=None if video is None else video.title,
+                    rename_project=True,
+                )
         except rp.ReplicaPipelineError as exc:
-            raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message})
+            raise HTTPException(
+                exc.status_code, detail={"code": exc.code, "message": exc.message}
+            ) from exc
         return result
 
 
@@ -829,7 +870,6 @@ def quote_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, obj
 
     方案 §4.1：确认必须携带**当前有效**报价凭证；确认卡过期重核价走本端点。
     """
-    expired_now = False
     with db.write() as (conn, actor):
         row = conn.execute(
             "SELECT * FROM replica_pipeline_tasks WHERE id = %s AND owner_user_id = %s",
@@ -850,24 +890,8 @@ def quote_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, obj
                 409,
                 detail={"code": "REPLICA_PIPELINE_QUOTE_MISSING", "message": "报价快照缺失。"},
             )
-        # 72h 确认期限（评审 M8-r1#7）：过期直接拒绝报价，不依赖扫描先跑。
-        # 总开关关闭期间计时冻结（与 expire_pipelines 同口径）：客户此时无法确认，
-        # 维护窗口不应把任务判过期。
-        awaiting_since = row["awaiting_since"]
-        if awaiting_since is not None and rp.pipeline_enabled(conn):
-            elapsed = conn.execute(
-                "SELECT EXTRACT(EPOCH FROM (now() - %s::timestamptz)) AS seconds",
-                (awaiting_since,),
-            ).fetchone()
-            if elapsed is not None and float(elapsed["seconds"]) > rp.CONFIRM_WINDOW_SECONDS:
-                # 先落 EXPIRED 并提交（评审 M8-r2#5：异常回滚会撤销状态迁移），
-                # 退出事务后再返回 410。
-                conn.execute(
-                    "UPDATE replica_pipeline_tasks SET status = %s, finished_at = now(), "
-                    "updated_at = now() WHERE id = %s AND status = %s",
-                    (rp.STATUS_EXPIRED, pipeline_id, rp.STATUS_AWAIT_CONFIRM),
-                )
-                expired_now = True
+        # 先提交过期状态，退出事务后再返回 410。
+        expired_now = confirm.expire_confirmation_if_due(conn, row)
         quote_response: dict[str, object] = {}
         if not expired_now:
             from app.generation import generation_price_quote
@@ -1026,7 +1050,8 @@ def _pipeline_summary_select(where: str) -> str:
     )
 
 
-@router.get("/replica-pipelines")
+# 响应类型用于契约生成。保留原有字典序列化，避免过滤历史快照或改变缺省字段。
+@router.get("/replica-pipelines", responses={200: {"model": ReplicaPage}})
 def list_replica_pipelines(
     conn: ReadDatabase,
     actor: ShortAuthUser,
@@ -1170,9 +1195,9 @@ def find_active_replica_pipeline(
     return result
 
 
-@router.get("/replica-pipelines/{pipeline_id}")
+@router.get("/replica-pipelines/{pipeline_id}", responses={200: {"model": ReplicaDetail}})
 def read_replica_pipeline(
-    pipeline_id: str, conn: ReadDatabase, actor: ShortAuthUser
+    pipeline_id: str, conn: ReadDatabase, actor: ShortAuthUser, include_delivery: bool = False
 ) -> dict[str, object]:
     """状态查询（owner 本人）：阶段/报价/产物断点/失败原因."""
     row = conn.execute(
@@ -1187,7 +1212,9 @@ def read_replica_pipeline(
 
     detail = dict(_stage_detail(row))
     total_confirmed = detail.pop("totalAuthorization", None) is not None
-    payload = _pipeline_summary(row, generation.settled_reviews(conn, [row]).get(pipeline_id))
+    payload: dict[str, object] = dict(
+        _pipeline_summary(row, generation.settled_reviews(conn, [row]).get(pipeline_id))
+    )
     payload.update(
         {
             "awaitingSince": (
@@ -1217,7 +1244,13 @@ def read_replica_pipeline(
         quote.pop("quantity", None)
     payload.update(quote)
     if row["authorized_batch_id"]:
-        payload["batchId"] = str(row["authorized_batch_id"])
+        batch_id = str(row["authorized_batch_id"])
+        payload["batchId"] = batch_id
+        if include_delivery:
+            # 保留批次二次鉴权和审计。按交付白名单序列化，绝不透传提示词、供应商或重试详情。
+            payload["delivery"] = get_batch_delivery(
+                conn, batch_id=batch_id, actor=actor
+            ).model_dump()
     # 确认卡核对内容（评审 M8-r1#2）：提示词/文案正文 + 三栏费用。
     _attach_review_material(conn, row, detail, payload)
     return payload
@@ -1233,92 +1266,73 @@ def _attach_review_material(
 
     三栏：已结算（charged_credits 汇总）/ 仍预占（reserved_credits 汇总，
     按尚未终态的计费操作）/ 本次新增（冻结报价 estimatedCredits）。
-    计费按子任务 source_id 关联（billing_operations 无 project 维度）。
+    计费按子任务、提交人及服务关联（billing_operations 无 project 维度）。
     """
     authorized_project_id = row["authorized_project_id"]
-    prompt_version_id = detail.get("promptVersionId")
-    if isinstance(prompt_version_id, str) and prompt_version_id:
-        version = conn.execute(
-            "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s",
-            (prompt_version_id, authorized_project_id),
-        ).fetchone()
-        if version is not None:
-            prompt_payload = version["payload_json"]
-            if isinstance(prompt_payload, str):
-                import json as _json
-
-                try:
-                    prompt_payload = _json.loads(prompt_payload)
-                except ValueError:
-                    prompt_payload = None
-            if isinstance(prompt_payload, dict) and isinstance(
-                prompt_payload.get("prompt_text"), str
-            ):
-                payload["promptText"] = prompt_payload["prompt_text"]
-    script_version_id = detail.get("scriptVersionId")
-    if isinstance(script_version_id, str) and script_version_id:
-        version = conn.execute(
-            "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s",
-            (script_version_id, authorized_project_id),
-        ).fetchone()
-        if version is not None:
-            script_payload = version["payload_json"]
-            if isinstance(script_payload, str):
-                import json as _json
-
-                try:
-                    script_payload = _json.loads(script_payload)
-                except ValueError:
-                    script_payload = None
-            if isinstance(script_payload, dict):
-                text = script_payload.get("full_text") or script_payload.get("text")
-                if isinstance(text, str):
-                    payload["scriptText"] = text
-    # 三栏费用（按预处理子任务 source 汇总）。
-    source_ids = [
-        value
-        for value in (
-            (
-                str(row["authorized_analysis_task_id"])
-                if row["authorized_analysis_task_id"]
-                else None
-            ),
-            (
-                str(row["authorized_first_frame_task_id"])
-                if row["authorized_first_frame_task_id"]
-                else None
-            ),
-        )
-        if value
-    ]
+    prompt_id = detail.get("promptVersionId")
+    script_id = detail.get("scriptVersionId")
+    versions = project_payloads(
+        conn,
+        authorized_project_id,
+        [key for key in (prompt_id, script_id) if isinstance(key, str) and key],
+    )
+    for key, body in versions.items():
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except ValueError:
+                continue
+        if not isinstance(body, dict):
+            continue
+        if key == prompt_id and isinstance(body.get("prompt_text"), str):
+            payload["promptText"] = body["prompt_text"]
+        if key == script_id:
+            text = body.get("full_text") or body.get("text")
+            if isinstance(text, str):
+                payload["scriptText"] = text
     # 重试替换掉的旧尝试也计入（评审 M8-r2#4）：费用汇总必须覆盖全部已收费
     # 尝试，否则「旧尝试已结算、新尝试成功」时确认卡会丢失已结算金额。
     history = detail.get("history")
-    if isinstance(history, list) and authorized_project_id is not None:
-        history_ids = [str(value) for value in history if value]
-        if history_ids:
-            authorized_history = conn.execute(
-                """
-                SELECT id FROM analysis_tasks WHERE id = ANY(%s) AND project_id = %s
-                UNION
-                SELECT id FROM first_frame_tasks WHERE id = ANY(%s) AND project_id = %s
-                """,
-                (history_ids, authorized_project_id, history_ids, authorized_project_id),
-            ).fetchall()
-            source_ids.extend(str(item["id"]) for item in authorized_history)
-    source_ids = list(dict.fromkeys(source_ids))
+    history_ids = [str(value) for value in history if value] if isinstance(history, list) else []
+    analysis_id = row["authorized_analysis_task_id"]
+    first_frame_id = row["authorized_first_frame_task_id"]
     settled = 0
     reserved = 0
-    if source_ids:
+    if authorized_project_id is not None and (history_ids or analysis_id or first_frame_id):
         sums = conn.execute(
             """
+            WITH tasks AS (
+                SELECT id, created_by_user_id, 'analysis' AS service, id = %s AS linked
+                FROM analysis_tasks
+                WHERE project_id = %s AND (id = %s OR id = ANY(%s))
+                UNION ALL
+                SELECT id, created_by_user_id, 'first_frame', id = %s FROM first_frame_tasks
+                WHERE project_id = %s AND (id = %s OR id = ANY(%s))
+            ), candidates AS (
+                SELECT *, COUNT(*) OVER (PARTITION BY id, created_by_user_id) AS matches
+                FROM tasks
+            )
             SELECT COALESCE(SUM(CASE WHEN state = 'SUCCEEDED' THEN charged_credits END), 0)
                        AS settled,
                    COALESCE(SUM(CASE WHEN state NOT IN ('SUCCEEDED','CANCELLED','FAILED')
                        THEN reserved_credits END), 0) AS reserved
-            FROM billing_operations WHERE source_id = ANY(%s)
+            FROM candidates tasks JOIN billing_task_facts op ON op.source_id = tasks.id
+                AND op.service = tasks.service AND op.user_id = tasks.created_by_user_id
+            WHERE tasks.created_by_user_id = %s AND (tasks.linked OR tasks.matches = 1)
+              AND op.task_kind = CASE tasks.service
+                    WHEN 'analysis' THEN 'analysis_task' ELSE tasks.service END
             """,
-            (source_ids,),
+            (
+                analysis_id,
+                authorized_project_id,
+                analysis_id,
+                history_ids,
+                first_frame_id,
+                authorized_project_id,
+                first_frame_id,
+                history_ids,
+                row["owner_user_id"],
+            ),
         ).fetchone()
         if sums is not None:
             settled = int(sums["settled"] or 0)

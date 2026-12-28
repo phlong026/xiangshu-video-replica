@@ -43,6 +43,7 @@ from app.admin_permissions import (
     POINT_LABELS,
     SETTINGS_WRITE,
 )
+from app.admin_write_contract import write_admin_audit
 from app.api_errors import http_error as _http
 from app.auth import CurrentUser
 from app.db_pg import is_customer_production, pg_transaction
@@ -647,19 +648,15 @@ def _create_admin_session_for_actor(
         # M1 review M1: credential consumption (login) is a security-critical
         # lifecycle event — same transaction as the session row so the audit
         # trail can never drift from what actually happened.
-        conn.execute(
-            "INSERT INTO audit_logs "
-            "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-            "VALUES (%s, %s, %s, 'admin_session', %s, %s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                audit_action,
-                actor.session_id,
-                json.dumps(
-                    {"ttl_seconds": ttl_seconds, "auth_method": auth_method},
-                    separators=(",", ":"),
-                ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action=audit_action,
+            entity_type="admin_session",
+            entity_id=actor.session_id,
+            metadata=json.dumps(
+                {"ttl_seconds": ttl_seconds, "auth_method": auth_method},
+                separators=(",", ":"),
             ),
         )
     return actor, session_token, csrf_token, ttl_seconds
@@ -762,17 +759,13 @@ def load_admin_session(
                 "UPDATE admin_sessions SET revoked_at = %s WHERE id = %s",
                 (db_now.isoformat(), str(row[0])),
             )
-            conn.execute(
-                "INSERT INTO audit_logs "
-                "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-                "VALUES (%s, %s, 'admin_session.security_rejected', "
-                "'admin_session', %s, %s)",
-                (
-                    str(uuid.uuid4()),
-                    str(row[5]),
-                    str(row[0]),
-                    json.dumps({"code": rejection[0]}, separators=(",", ":")),
-                ),
+            write_admin_audit(
+                conn,
+                actor_user_id=str(row[5]),
+                action="admin_session.security_rejected",
+                entity_type="admin_session",
+                entity_id=str(row[0]),
+                metadata=json.dumps({"code": rejection[0]}, separators=(",", ":")),
             )
         else:
             conn.execute(
@@ -1380,16 +1373,13 @@ def change_own_admin_password(
                     "WHERE actor_user_id = %s AND revoked_at IS NULL AND id <> %s",
                     (changed_at, actor.user_id, actor.session_id),
                 )
-                conn.execute(
-                    "INSERT INTO audit_logs "
-                    "(id, actor_user_id, action, entity_type, entity_id, metadata_json) "
-                    "VALUES (%s, %s, 'admin_password.change', 'user', %s, %s)",
-                    (
-                        str(uuid.uuid4()),
-                        actor.user_id,
-                        actor.user_id,
-                        json.dumps({"request_id": request_id}, separators=(",", ":")),
-                    ),
+                write_admin_audit(
+                    conn,
+                    actor_user_id=actor.user_id,
+                    action="admin_password.change",
+                    entity_type="user",
+                    entity_id=actor.user_id,
+                    metadata=json.dumps({"request_id": request_id}, separators=(",", ":")),
                 )
     except RuntimeError as exc:
         raise _http(503, "ADMIN_SESSIONS_UNAVAILABLE", _PG_REQUIRED_MESSAGE) from exc

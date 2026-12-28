@@ -41,11 +41,10 @@ from app.permissions import (
 )
 from app.source_frames import (
     SOURCE_FRAME_CANDIDATES_KIND,
-    SOURCE_FRAME_SELECTION_KIND,
     ExtractedSourceFrame,
     SourceFrameCandidateAssessment,
     SourceFrameSemanticInspection,
-    latest_version,
+    current_source_frame_selection,
 )
 from app.storage import (
     StorageAdapter,
@@ -54,6 +53,7 @@ from app.storage import (
     require_storage_match,
     storage_object_ref_from_uri,
 )
+from app.versions import latest_version, latest_versions
 from app.viral_media import ViralMediaError
 from app.viral_media import pinned_connection as _pinned_connection
 
@@ -145,9 +145,6 @@ MIN_SCENE_CONTACT_SHEET_SCENE_SCORE = _env_threshold("VIDEO_REPLICA_MIN_SHEET_SC
 MIN_SCENE_CONTACT_SHEET_HUMAN_APPEARANCE_SCORE = _env_threshold(
     "VIDEO_REPLICA_MIN_SHEET_HUMAN_APPEARANCE_SCORE", 0.75
 )
-MIN_GENERATED_VIDEO_IDENTITY_SCORE = 0.75
-MIN_GENERATED_VIDEO_OUTFIT_SCORE = 0.7
-MIN_GENERATED_VIDEO_MOTION_SCORE = 0.65
 APILIO_OUTPUT_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0 Safari/537.36"
@@ -242,29 +239,6 @@ class SceneContactSheetQualityResult(BaseModel):
     attempt: int = Field(ge=1)
     issue_codes: list[str]
     inspection: SceneContactSheetInspection
-
-
-class GeneratedVideoInspection(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    frame_count: int = Field(ge=0)
-    identity_consistency_score: float = Field(ge=0, le=1)
-    outfit_consistency_score: float = Field(ge=0, le=1)
-    motion_continuity_score: float = Field(ge=0, le=1)
-    anatomy_valid: bool
-    extra_people_detected: bool
-    severe_flicker_detected: bool
-    notes: list[str]
-    provider: str
-    model: str
-
-
-class GeneratedVideoQualityResult(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    passed: bool
-    issue_codes: list[str]
-    inspection: GeneratedVideoInspection
 
 
 @dataclass(frozen=True)
@@ -425,13 +399,6 @@ class FirstFrameQualityInspector(Protocol):
         frames: list[ExtractedSourceFrame],
     ) -> SourceFrameSemanticInspection: ...
 
-    def inspect_generated_video(
-        self,
-        *,
-        first_frame: ImageInput,
-        sampled_frames: list[ImageInput],
-    ) -> GeneratedVideoInspection: ...
-
 
 class ImageProviderFailed(RuntimeError):
     pass
@@ -570,27 +537,6 @@ class FakeFirstFrameQualityInspector:
             )
         return SourceFrameSemanticInspection(
             candidates=assessments,
-            provider="fake-first-frame-quality",
-            model="fake-first-frame-quality-v1",
-        )
-
-    def inspect_generated_video(
-        self,
-        *,
-        first_frame: ImageInput,
-        sampled_frames: list[ImageInput],
-    ) -> GeneratedVideoInspection:
-        if not first_frame.content or len(sampled_frames) != 5:
-            raise FirstFrameQualityInspectorFailed("generated-video quality input is invalid")
-        return GeneratedVideoInspection(
-            frame_count=5,
-            identity_consistency_score=0.95,
-            outfit_consistency_score=0.95,
-            motion_continuity_score=0.9,
-            anatomy_valid=True,
-            extra_people_detected=False,
-            severe_flicker_detected=False,
-            notes=["本地测试质检"],
             provider="fake-first-frame-quality",
             model="fake-first-frame-quality-v1",
         )
@@ -1189,50 +1135,6 @@ class ApilioFirstFrameQualityInspector:
         except ValidationError as exc:
             raise FirstFrameQualityInspectorFailed(
                 "source-frame semantic inspection response was invalid"
-            ) from exc
-
-    def inspect_generated_video(
-        self,
-        *,
-        first_frame: ImageInput,
-        sampled_frames: list[ImageInput],
-    ) -> GeneratedVideoInspection:
-        if len(sampled_frames) != 5:
-            raise FirstFrameQualityInspectorFailed("generated-video sample count is invalid")
-        _validate_quality_images(
-            (first_frame.content, *(frame.content for frame in sampled_frames))
-        )
-        content: list[dict[str, object]] = [
-            {
-                "type": "text",
-                "text": (
-                    "你是图生视频成片的严格视觉质检器。第一张图是已确认的首帧，后续五张图按时间顺序"
-                    "来自生成视频。只返回 JSON 对象，必须严格包含：frame_count、"
-                    "identity_consistency_score、outfit_consistency_score、motion_continuity_score"
-                    "（三项均为0到1）、anatomy_valid、extra_people_detected、"
-                    "severe_flicker_detected（布尔）、notes（中文短句数组）。"
-                    "身份、脸部、发型、身形、服装、鞋履和配饰均以首帧为准；检查五个时间点是否"
-                    "出现身份或服装漂移、额外人物、肢体异常、严重闪烁或不连续运动。"
-                ),
-            },
-            {"type": "text", "text": "已确认首帧："},
-            _chat_image_item(first_frame.content, first_frame.content_type),
-        ]
-        for index, frame in enumerate(sampled_frames, start=1):
-            content.extend(
-                [
-                    {"type": "text", "text": f"生成视频采样帧 {index}："},
-                    _chat_image_item(frame.content, frame.content_type),
-                ]
-            )
-        payload = self._chat_json(content)
-        payload["provider"] = "apilio_gemini"
-        payload["model"] = self.model
-        try:
-            return GeneratedVideoInspection.model_validate(payload)
-        except ValidationError as exc:
-            raise FirstFrameQualityInspectorFailed(
-                "generated-video inspection response was invalid"
             ) from exc
 
     def _chat_json(self, content: list[dict[str, object]]) -> dict[str, object]:
@@ -1957,31 +1859,6 @@ def evaluate_scene_contact_sheet_quality(
     )
 
 
-def evaluate_generated_video_quality(
-    inspection: GeneratedVideoInspection,
-) -> GeneratedVideoQualityResult:
-    issues: list[str] = []
-    if inspection.frame_count != 5:
-        issues.append("VIDEO_SAMPLE_COUNT_INVALID")
-    if inspection.identity_consistency_score < MIN_GENERATED_VIDEO_IDENTITY_SCORE:
-        issues.append("VIDEO_IDENTITY_DRIFT")
-    if inspection.outfit_consistency_score < MIN_GENERATED_VIDEO_OUTFIT_SCORE:
-        issues.append("VIDEO_OUTFIT_DRIFT")
-    if inspection.motion_continuity_score < MIN_GENERATED_VIDEO_MOTION_SCORE:
-        issues.append("VIDEO_MOTION_DISCONTINUITY")
-    if not inspection.anatomy_valid:
-        issues.append("VIDEO_ANATOMY_INVALID")
-    if inspection.extra_people_detected:
-        issues.append("VIDEO_EXTRA_PEOPLE_DETECTED")
-    if inspection.severe_flicker_detected:
-        issues.append("VIDEO_SEVERE_FLICKER")
-    return GeneratedVideoQualityResult(
-        passed=not issues,
-        issue_codes=issues,
-        inspection=inspection,
-    )
-
-
 def scene_contact_sheet_retry_prompt(
     base_prompt: str,
     issue_codes: list[str],
@@ -2046,7 +1923,9 @@ def prepare_first_frame_generation(
             f"Generate between 1 and {MAX_FIRST_FRAME_CANDIDATES} candidates.",
         )
 
-    source_selection = current_source_frame_selection(conn, project_id=project_id)
+    source_selection, source_candidates = current_source_frame_selection(
+        conn, project_id=project_id
+    )
     source_frame_asset_id = str(source_selection["source_frame_asset_id"])
     source_frame = require_asset_access(
         conn,
@@ -2080,7 +1959,7 @@ def prepare_first_frame_generation(
         shot_card_version_id=shot_card_version_id,
     )
     measured_person_count = selected_source_frame_person_count(
-        conn, project_id=project_id, selection=source_selection
+        source_candidates, selection=source_selection
     )
     if measured_person_count is not None:
         # 人数以选定这一帧的画面为准，而不是分镜对整段镜头的统计：有人稍后才入镜时，
@@ -2249,18 +2128,35 @@ def perform_first_frame_generation(
             heartbeat=heartbeat,
         )
     else:
-        generated = edit_once_with_retry(
-            provider,
-            model=work.model,
-            prompt=work.effective_prompt,
-            source_image=work.source_image,
-            character_reference_images=work.reference_images,
-            quantity=work.quantity,
-            max_attempts=1,
-            aspect_ratio=getattr(work, "aspect_ratio", None),
-            before_provider_call=before_paid_call,
-            after_provider_call=after_provider_call,
-        )
+        # 只有任务层能依据回执和拒绝原因判定是否允许再付费。
+        try:
+            before_paid_call()
+            if isinstance(provider, ApilioImageProvider):
+                generated = provider.edit(
+                    model=work.model,
+                    prompt=work.effective_prompt,
+                    source_image=work.source_image,
+                    character_reference_images=work.reference_images,
+                    output_count=work.quantity,
+                    aspect_ratio=getattr(work, "aspect_ratio", None)
+                    or image_aspect_ratio(work.source_image),
+                )
+            else:
+                generated = provider.edit(
+                    model=work.model,
+                    prompt=work.effective_prompt,
+                    source_image=work.source_image,
+                    character_reference_images=work.reference_images,
+                    output_count=work.quantity,
+                )
+            if after_provider_call is not None:
+                after_provider_call()
+        except ImageProviderFailed as exc:
+            raise first_frame_error(
+                502,
+                "FIRST_FRAME_PROVIDER_FAILED",
+                "The image provider could not generate a first frame.",
+            ) from exc
     if on_generated_images is not None:
         on_generated_images(len(generated))
     if len(generated) != work.quantity or any(
@@ -2705,38 +2601,12 @@ def confirm_first_frame(
     return row
 
 
-def current_source_frame_selection(
-    conn: BusinessConnection, *, project_id: str
-) -> dict[str, object]:
-    selection = latest_version(conn, project_id, SOURCE_FRAME_SELECTION_KIND)
-    candidates = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
-    if selection is None or candidates is None:
-        raise first_frame_error(
-            409, "SOURCE_FRAME_SELECTION_REQUIRED", "Confirm a source frame first."
-        )
-    payload = json.loads(str(selection["payload_json"]))
-    if payload.get("source_frame_candidates_version_id") != str(candidates["id"]):
-        raise first_frame_error(
-            409,
-            "SOURCE_FRAME_SELECTION_STALE",
-            "源画面候选已更新，请重新确认源画面后再生成候选首帧。",
-        )
-    return cast(dict[str, object], payload | {"id": str(selection["id"])})
-
-
 def selected_source_frame_person_count(
-    conn: BusinessConnection, *, project_id: str, selection: Mapping[str, object]
+    row: BusinessRow, *, selection: Mapping[str, object]
 ) -> int | None:
-    """已确认源画面里实际有的人数；没有逐帧评估记录时返回 None，由调用方回落到分镜人数。"""
-    candidates_version_id = selection.get("source_frame_candidates_version_id")
+    """沿用已验证的同一候选集；缺少逐帧人数时由调用方回落到分镜。"""
     asset_id = selection.get("source_frame_asset_id")
-    if not isinstance(candidates_version_id, str) or not isinstance(asset_id, str):
-        return None
-    row = conn.execute(
-        "SELECT payload_json FROM versions WHERE id = %s AND project_id = %s AND kind = %s",
-        (candidates_version_id, project_id, SOURCE_FRAME_CANDIDATES_KIND),
-    ).fetchone()
-    if row is None:
+    if not isinstance(asset_id, str):
         return None
     try:
         payload = json.loads(str(row["payload_json"]))
@@ -2935,8 +2805,9 @@ def _first_frame_reuse_target(
 ) -> dict[str, str]:
     """允许人工复核同一原片和同一源画面上的旧图，保留生成时的原始证据。"""
     appearance = payload["project_appearance"]
-    source = latest_version(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND)
-    shot = latest_version(conn, project_id, "shot_card")
+    versions = latest_versions(conn, project_id, SOURCE_FRAME_CANDIDATES_KIND, "shot_card")
+    source = versions.get(SOURCE_FRAME_CANDIDATES_KIND)
+    shot = versions.get("shot_card")
     if (
         payload.get("schema_version") != FIRST_FRAME_SCHEMA_VERSION
         or payload.get("reconstruction_mode") != FIRST_FRAME_RECONSTRUCTION_MODE
@@ -3161,56 +3032,39 @@ def require_current_first_frame_inputs(
     character_version_id: str | None = None,
     require_usable_character: bool = False,
 ) -> dict[str, object]:
-    if character_reference_selection_id is not None and character_version_id is not None:
-        try:
-            source_selection = current_source_frame_selection(conn, project_id=project_id)
-            reference_selection = current_character_reference_selection_for_generation(
+    if (character_reference_selection_id is None) != (character_version_id is None):
+        raise stale_first_frame_inputs()
+    try:
+        selection, _ = current_source_frame_selection(conn, project_id=project_id)
+        if character_reference_selection_id is not None:
+            reference = current_character_reference_selection_for_generation(
                 conn,
                 project_id=project_id,
                 source_frame_version_id=source_frame_selection_version_id,
                 expected_selection_id=character_reference_selection_id,
                 require_usable_character=require_usable_character,
             )
-        except HTTPException as exc:
-            if exc.status_code in {404, 409}:
-                raise stale_first_frame_inputs() from exc
-            raise
-        if (
-            str(source_selection["id"]) != source_frame_selection_version_id
-            or reference_selection is None
-            or reference_selection.character_version_id != character_version_id
-            or reference_selection.character_version_snapshot_json.get("main_character_version_id")
-            != main_character_version_id
-        ):
-            raise stale_first_frame_inputs()
-        return source_selection
-    if character_reference_selection_id is not None or character_version_id is not None:
-        raise stale_first_frame_inputs()
-
-    try:
-        source_selection = current_source_frame_selection(conn, project_id=project_id)
-        main_character = get_project_main_character(conn, project_id=project_id)
-        character = read_character(conn, str(main_character["character_id"]))
+            matches = (
+                reference is not None
+                and reference.character_version_id == character_version_id
+                and reference.character_version_snapshot_json.get("main_character_version_id")
+                == main_character_version_id
+            )
+        else:
+            main = get_project_main_character(conn, project_id=project_id)
+            character = read_character(conn, str(main["character_id"]))
+            matches = str(
+                main["version_id"]
+            ) == main_character_version_id and character_is_available(
+                character, project_id=project_id
+            )
     except HTTPException as exc:
         if exc.status_code in {404, 409}:
-            raise first_frame_error(
-                409,
-                "FIRST_FRAME_CANDIDATES_STALE",
-                "Generate first-frame candidates again using the current source frame "
-                "and character.",
-            ) from exc
+            raise stale_first_frame_inputs() from exc
         raise
-    if (
-        str(source_selection["id"]) != source_frame_selection_version_id
-        or str(main_character["version_id"]) != main_character_version_id
-        or not character_is_available(character, project_id=project_id)
-    ):
-        raise first_frame_error(
-            409,
-            "FIRST_FRAME_CANDIDATES_STALE",
-            "Generate first-frame candidates again using the current source frame and character.",
-        )
-    return source_selection
+    if str(selection["id"]) != source_frame_selection_version_id or not matches:
+        raise stale_first_frame_inputs()
+    return selection
 
 
 def stale_first_frame_inputs() -> HTTPException:
@@ -3401,64 +3255,6 @@ def generate_scene_async(
             pass
         time.sleep(5)
     raise RetryableImageProviderFailed("Apilio task polling timed out; receipt retained")
-
-
-def edit_once_with_retry(
-    provider: ImageProvider,
-    *,
-    model: FirstFrameModel,
-    prompt: str,
-    source_image: ImageInput,
-    character_reference_images: list[ImageInput],
-    quantity: int,
-    max_attempts: int = 2,
-    aspect_ratio: str | None = None,
-    before_provider_call: Callable[[], None] | None = None,
-    after_provider_call: Callable[[], None] | None = None,
-) -> list[GeneratedImage]:
-    for attempt in range(max_attempts):
-        try:
-            if before_provider_call is not None:
-                before_provider_call()
-            if isinstance(provider, ApilioImageProvider):
-                generated = provider.edit(
-                    model=model,
-                    prompt=prompt,
-                    source_image=source_image,
-                    character_reference_images=character_reference_images,
-                    output_count=quantity,
-                    aspect_ratio=aspect_ratio or image_aspect_ratio(source_image),
-                )
-            else:
-                generated = provider.edit(
-                    model=model,
-                    prompt=prompt,
-                    source_image=source_image,
-                    character_reference_images=character_reference_images,
-                    output_count=quantity,
-                )
-            if after_provider_call is not None:
-                after_provider_call()
-            return generated
-        except RetryableImageProviderFailed as exc:
-            if attempt + 1 < max_attempts and after_provider_call is not None:
-                # A retryable provider response is known and the helper owns
-                # the safe retry. Only the final unresolved call stays marked
-                # as uncertain for the durable task state machine.
-                after_provider_call()
-            if attempt + 1 == max_attempts:
-                raise first_frame_error(
-                    502,
-                    "FIRST_FRAME_PROVIDER_FAILED",
-                    "The image provider could not generate a first frame.",
-                ) from exc
-        except ImageProviderFailed as exc:
-            raise first_frame_error(
-                502,
-                "FIRST_FRAME_PROVIDER_FAILED",
-                "The image provider could not generate a first frame.",
-            ) from exc
-    raise AssertionError("image provider retry loop must return or raise")
 
 
 def normalize_prompt(

@@ -11,6 +11,7 @@ import pytest
 from pg_test_kit import require_pg_or_explicit_skip
 
 from app.db_portable import BusinessConnection
+from app.generation import GenerationTaskInput
 from app.operation_costs import (
     begin_operation_cost,
     complete_operation_cost,
@@ -33,6 +34,7 @@ DB_NAME = "operation_costs_test"
         "provider_retry",
         "receipt_resume",
         "unusable_receipt",
+        "unusable_output",
         "transient_receipt",
         "invalid_response",
     ],
@@ -41,12 +43,31 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
     cost_dsn: str, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from app import generation_worker as worker
+    from app.image_tasks import ImageTaskLease
 
     task_id = f"frame-cost-{uuid.uuid4()}"
     user_id = f"frame-owner-{uuid.uuid4()}"
+    first_try = mode in {
+        "unusable_receipt",
+        "unusable_output",
+        "transient_receipt",
+        "invalid_response",
+    }
+    lease = ImageTaskLease(task_id, user_id, "cost-qa", 1 if first_try else 2)
     with psycopg.connect(cost_dsn) as conn:
         conn.execute(
             "INSERT INTO users (id, username, display_name) VALUES (%s,%s,'QA')", (user_id, user_id)
+        )
+        conn.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES (%s,%s,'QA')",
+            (task_id, user_id),
+        )
+        # 回执和成本共享任务租约，必须让真实失败事务决定是否关闭成本。
+        conn.execute(
+            "INSERT INTO first_frame_tasks (id,created_by_user_id,project_id,idempotency_key,"
+            "request_hash,request_json,status,attempt,locked_by) "
+            "VALUES (%s,%s,%s,%s,%s,'{}','RUNNING',%s,%s)",
+            (task_id, user_id, task_id, task_id, "a" * 64, lease.attempt, lease.worker_id),
         )
 
     @contextmanager
@@ -56,8 +77,7 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
     for name in (
-        "acquire_generation_continuation_lease",
-        "acquire_generation_task_lease",
+        "acquire_generation_work",
         "acquire_character_generation_task",
         "acquire_analysis_task",
         "acquire_script_rewrite_task",
@@ -65,10 +85,8 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
         "_run_pg_source_frame_once",
     ):
         monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
-    first_try = mode in {"unusable_receipt", "transient_receipt", "invalid_response"}
-    lease = SimpleNamespace(id=task_id, attempt=1 if first_try else 2, created_by_user_id=user_id)
     monkeypatch.setattr(worker, "acquire_first_frame_task", lambda *args, **kwargs: lease)
-    provider = SimpleNamespace(provider_name="fake")
+    provider = SimpleNamespace(provider_name="apilio")
     receipt = None
     if mode == "receipt_resume":
         with psycopg.connect(cost_dsn) as conn:
@@ -81,26 +99,37 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
             )
         receipt = {"cost_record_id": cost_id}
     prepared = SimpleNamespace(
-        provider=provider, plan=SimpleNamespace(model="gpt-image-2"), provider_submission=receipt
+        provider=provider,
+        plan=SimpleNamespace(model="gpt-image-2", project_id=task_id),
+        provider_submission=receipt,
     )
     monkeypatch.setattr(worker, "prepare_first_frame_task", lambda *args, **kwargs: prepared)
-    for name in ("record_image_task_provider", "complete_first_frame_task", "fail_image_task"):
-        monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
-
-    monkeypatch.setattr(
-        worker, "save_first_frame_provider_submission", lambda *args, **kwargs: None
-    )
+    monkeypatch.setattr(worker, "complete_first_frame_task", lambda *args, **kwargs: None)
 
     def generate(*args, **kwargs):
         if first_try:
             from fastapi import HTTPException
 
-            from app.first_frames import ImageProviderFailed, RetryableImageProviderFailed
+            from app.first_frames import (
+                ImageProviderFailed,
+                ImageProviderResultUnusable,
+                RetryableImageProviderFailed,
+            )
 
             kwargs["before_provider_call"]()
-            kwargs["save_provider_submission"]({"task_id": "accepted"})
+            kwargs["save_provider_submission"](
+                {
+                    "schema_version": 1,
+                    "task_id": "accepted",
+                    "account_fingerprint": "b" * 64,
+                    "model": "gpt-image-2",
+                    "output_count": 1,
+                }
+            )
             if mode == "transient_receipt":
                 raise RetryableImageProviderFailed("poll timed out")
+            if mode == "unusable_output":
+                raise ImageProviderResultUnusable("empty output")
             if mode == "invalid_response":
                 raise HTTPException(502, detail={"code": "FIRST_FRAME_PROVIDER_RESPONSE_INVALID"})
             raise ImageProviderFailed("unexpected number of image outputs")
@@ -132,6 +161,18 @@ def test_first_frame_worker_cost_tracks_provider_output_before_checkpoint(
             "WHERE source_type='first_frame_task' AND source_id LIKE %s ORDER BY source_id",
             (f"{task_id}%",),
         ).fetchall()
+        if first_try:
+            state, saved = conn.execute(
+                "SELECT status, result_json::jsonb ? 'provider_submission' "
+                "FROM first_frame_tasks WHERE id=%s",
+                (task_id,),
+            ).fetchone()
+            if mode == "unusable_output":
+                assert (state, saved) == ("PENDING", False)
+            elif mode == "transient_receipt":
+                assert (state, saved) == ("PENDING", True)
+            else:
+                assert (state, saved) == ("FAILED", True)
     expected = [] if mode == "checkpoint_resume" else [("ACTUAL", 2, 10)]
     if mode == "provider_retry":
         expected.insert(0, ("UNKNOWN", None, None))
@@ -173,8 +214,7 @@ def test_worker_keeps_known_cost_after_image_or_analysis_returns(
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
     for name in (
-        "acquire_generation_continuation_lease",
-        "acquire_generation_task_lease",
+        "acquire_generation_work",
         "acquire_character_generation_task",
         "acquire_analysis_task",
         "acquire_script_rewrite_task",
@@ -184,6 +224,8 @@ def test_worker_keeps_known_cost_after_image_or_analysis_returns(
     ):
         monkeypatch.setattr(worker, name, lambda *args, **kwargs: None)
     lease = SimpleNamespace(id=task_id, created_by_user_id=user_id, duration_seconds=4, attempt=1)
+    # 此用例只模拟租约，没有对应的任务行。探测和认领使用同一份模拟工作。
+    monkeypatch.setattr(worker, "_follow_up_work", lambda: (True, True, True))
     monkeypatch.setattr(worker, f"acquire_{kind}_task", lambda *args, **kwargs: lease)
     provider = SimpleNamespace(provider_name="fake")
     prepared = SimpleNamespace(provider=provider, model="nano-banana-pro-2k")
@@ -282,22 +324,24 @@ def _seed_generation_task(conn: psycopg.Connection) -> None:
         "request_snapshot_json) "
         "VALUES ('b1', 'p1', 'u1', 'idem-b1', 'hash-b1', '{}')"
     )
-    conn.execute(
-        "INSERT INTO generation_tasks (id, batch_id, provider, model, billed_seconds) "
-        "VALUES ('t1', 'b1', 'metaso', 'MiniMax-H3', 15)"
+
+
+def _seed_frozen_task(conn: BusinessConnection, task_id: str, resolution: str, seconds: int):
+    rates = snapshot_generation_rates(conn, resolution=resolution, billed_seconds=seconds)
+    GenerationTaskInput("I2V", "metaso", "MiniMax-H3", None, "{}").insert(
+        conn,
+        batch_id="b1",
+        task_id=task_id,
+        rates=rates,
     )
+    return rates
 
 
 def test_generation_cost_uses_submission_rate_and_real_output_seconds(cost_dsn: str) -> None:
     with psycopg.connect(cost_dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as raw:
         _seed_generation_task(raw)
         conn = BusinessConnection.postgres(raw)
-        snapshot = snapshot_generation_rates(
-            conn,
-            task_id="t1",
-            resolution="768P",
-            billed_seconds=15,
-        )
+        snapshot = _seed_frozen_task(conn, "t1", "768P", 15)
         assert snapshot.cost_unit_price_fen == 9
         assert snapshot.external_unit_price_fen == 12
 
@@ -338,12 +382,8 @@ def test_generation_cost_uses_submission_rate_and_real_output_seconds(cost_dsn: 
 
 def test_missing_provider_usage_is_recorded_as_unknown(cost_dsn: str) -> None:
     with psycopg.connect(cost_dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as raw:
-        raw.execute(
-            "INSERT INTO generation_tasks (id, batch_id, provider, model, billed_seconds) "
-            "VALUES ('t2', 'b1', 'metaso', 'MiniMax-H3', 4)"
-        )
         conn = BusinessConnection.postgres(raw)
-        snapshot_generation_rates(conn, task_id="t2", resolution="2K", billed_seconds=4)
+        _seed_frozen_task(conn, "t2", "2K", 4)
         record_video_generation_cost(conn, task_id="t2", output_seconds=None)
 
         task = raw.execute(
@@ -357,12 +397,8 @@ def test_missing_provider_usage_is_recorded_as_unknown(cost_dsn: str) -> None:
 
 def test_provider_not_called_closes_snapshots_as_known_zero(cost_dsn: str) -> None:
     with psycopg.connect(cost_dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as raw:
-        raw.execute(
-            "INSERT INTO generation_tasks (id, batch_id, provider, model, billed_seconds) "
-            "VALUES ('t_not_called', 'b1', 'metaso', 'MiniMax-H3', 4)"
-        )
         conn = BusinessConnection.postgres(raw)
-        snapshot_generation_rates(conn, task_id="t_not_called", resolution="768P", billed_seconds=4)
+        _seed_frozen_task(conn, "t_not_called", "768P", 4)
 
         record_video_generation_not_called(conn, task_id="t_not_called")
         record_video_generation_not_called(conn, task_id="t_not_called")

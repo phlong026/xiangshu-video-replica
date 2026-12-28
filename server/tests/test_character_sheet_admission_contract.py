@@ -121,6 +121,8 @@ class AdmissionConnection:
             )
             row = dict(zip(fields, params, strict=True), status="PENDING")
             self.store.rows.append(row)
+            if "RETURNING *" in sql:
+                self.row = row
             self.rowcount = 1
         else:
             raise AssertionError(sql)

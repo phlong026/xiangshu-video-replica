@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 
 import psycopg
+import pytest
 from test_customer_pricing import (  # noqa: F401
     account,
     client,
@@ -24,6 +25,7 @@ from test_customer_pricing import (  # noqa: F401
 
 from app.billing_catalog import retail_snapshot
 from app.db_portable import BusinessConnection
+from app.internal_billing import reserve_internal_billing
 from app.usage_billing import accept_operation, finish_operation
 
 # 95 折 + 向下取整：与默认值不同的组合，才能证明行上的数字真的来自冻结快照。
@@ -279,14 +281,16 @@ def _seed_batch_with_mixed_outcomes(raw, uid):
 
 
 def test_batch_credits_sum_settled_and_released_per_batch(pricing_client, route_state):
-    from app.generation import batch_credits_by_batch
+    from app.generation import batch_tasks_and_credits
 
     _, uid = account(pricing_client)
     with psycopg.connect(route_state) as raw:
         _seed_batch_with_mixed_outcomes(raw, uid)
 
     with psycopg.connect(route_state) as raw:
-        totals = batch_credits_by_batch(BusinessConnection.postgres(raw), ["b-1", "b-2", "b-none"])
+        _, totals = batch_tasks_and_credits(
+            BusinessConnection.postgres(raw), ["b-1", "b-2", "b-none"]
+        )
 
     # 实扣 8 + 6；退回 部分成功剩下的 2 + 失败全额 8。进行中的预扣两边都不算。
     assert totals["b-1"].charged_credits == 14
@@ -294,7 +298,7 @@ def test_batch_credits_sum_settled_and_released_per_batch(pricing_client, route_
     # 只有进行中任务的批次没有落账，调用方按「零值」处理。
     assert "b-2" not in totals
     assert "b-none" not in totals
-    assert batch_credits_by_batch(BusinessConnection.postgres(raw), []) == {}
+    assert batch_tasks_and_credits(BusinessConnection.postgres(raw), []) == ({}, {})
 
 
 def test_batch_detail_and_list_expose_credits(pricing_client, route_state):
@@ -308,13 +312,27 @@ def test_batch_detail_and_list_expose_credits(pricing_client, route_state):
 
     with psycopg.connect(route_state) as raw:
         conn = BusinessConnection.postgres(raw)
+        queries: list[str] = []
+        conn.set_trace_callback(queries.append)
         detail = get_generation_batch(conn, batch_id="b-1", actor=actor)
+        detail_reads = len(queries)
+        queries.clear()
         page = list_generation_batches(conn, actor=actor, created_by_user_id=uid)
+        page_reads = len(queries)
 
     assert (detail.credits.charged_credits, detail.credits.refunded_credits) == (14, 10)
     by_id = {item.id: item for item in page.items}
     assert (by_id["b-1"].credits.charged_credits, by_id["b-1"].credits.refunded_credits) == (14, 10)
     assert (by_id["b-2"].credits.charged_credits, by_id["b-2"].credits.refunded_credits) == (0, 0)
+    listed = by_id["b-1"].model_dump()
+    assert all("prompt_snapshot" not in task for task in listed["tasks"])
+    assert listed["tasks"] == [
+        task.model_dump(exclude={"prompt_snapshot"}) for task in detail.tasks
+    ]
+    for key in ("id", "status", "quantity", "creation_kind", "progress", "credits"):
+        assert listed[key] == detail.model_dump()[key]
+    # 批次授权后，任务与账务必须在同一条语句中读取，避免轮询展示跨时刻的结果。
+    assert (detail_reads, page_reads) == (2, 2)
 
 
 # ---------------------------------------------------------------------------
@@ -579,6 +597,105 @@ def _export_rows(client, headers, **query):
     return header, rows
 
 
+def test_long_video_cycle_has_one_owned_task_across_ledger_and_export(pricing_client, route_state):
+    customer, uid = account(pricing_client)
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute("UPDATE wallets SET available_credits=500 WHERE user_id=%s", (uid,))
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('video_768p_long',true,1,1),('analysis',true,1,1)"
+        )
+        _seed_video_batch(raw, uid, "long-batch", ["shared"])
+        reserve_internal_billing(conn, user_id=uid, task_id="shared", seconds=20)
+        operation = raw.execute(
+            "SELECT id FROM billing_operations WHERE user_id=%s AND service='video_768p_long'",
+            (uid,),
+        ).fetchone()[0]
+        finish_operation(conn, operation_id=operation, units=18, succeeded=True)
+        # 同号另一业务不能借用视频批次。
+        accept_operation(conn, user_id=uid, service="analysis", source_id="shared", units=1)
+
+    entries = _ledger(pricing_client, customer, business="video")["items"]
+    assert [entry["key"] for entry in entries] == [operation]
+    assert entries[0]["charged_credits"] == 18
+    assert entries[0]["refunded_credits"] == 2
+    response = pricing_client.get(
+        "/api/customer/wallet/transactions", headers=customer, params={"business": "video"}
+    )
+    assert response.status_code == 200, response.text
+    for rows in (entries[0]["rows"], response.json()["items"]):
+        assert len(rows) == 3
+        assert {(row["task_id"], row["generation_batch_id"]) for row in rows} == {
+            ("shared", "long-batch")
+        }
+    _, exported = _export_rows(pricing_client, customer, business="video", outcome="refunded")
+    assert len(exported) == 3
+    assert {(row[4], row[6]) for row in exported} == {("video_768p_long", "shared")}
+    analysis = _ledger(pricing_client, customer, business="analysis")["items"][0]["rows"][0]
+    assert analysis["task_id"] is None and analysis["generation_batch_id"] is None
+
+
+def test_ledger_does_not_attribute_foreign_or_missing_video_sources(pricing_client, route_state):
+    customer, uid = account(pricing_client)
+    _, other_uid = account(pricing_client, "other_user")
+    with psycopg.connect(route_state) as raw:
+        conn = BusinessConnection.postgres(raw)
+        raw.execute("UPDATE wallets SET available_credits=500 WHERE user_id=%s", (uid,))
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('video_768p_long',true,1,1)"
+        )
+        _seed_video_batch(raw, other_uid, "other-batch", ["foreign"])
+        # 模拟缺失或错配的历史来源，绕过正常视频受理前的归属检查。
+        for source in ("foreign", "missing"):
+            accept_operation(
+                conn, user_id=uid, service="video_768p_long", source_id=source, units=20
+            )
+
+    entries = _ledger(pricing_client, customer, business="video")["items"]
+    assert len(entries) == 2
+    for entry in entries:
+        row = entry["rows"][0]
+        assert row["task_id"] is None and row["generation_batch_id"] is None
+    _, exported = _export_rows(pricing_client, customer, business="video")
+    assert [row[6] for row in exported] == ["", ""]
+
+
+def test_ledger_does_not_follow_conflicting_direct_task_references(pricing_client, route_state):
+    customer, uid = account(pricing_client)
+    with psycopg.connect(route_state) as raw:
+        _seed_video_batch(raw, uid, "same-batch", ["shared", "wrong"])
+        raw.execute(
+            """
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,charged_credits,
+                state,completed_at)
+            SELECT service,%s,service,service,'shared','{}','second',1,3,3,'SUCCEEDED',now()
+            FROM (VALUES ('video_768p_long'),('analysis')) t(service)
+            """,
+            (uid,),
+        )
+        raw.execute(
+            """
+            INSERT INTO wallet_transactions(id,user_id,type,available_delta,reserved_delta,
+                billing_round,idempotency_key,billing_operation_id,task_id)
+            SELECT id,user_id,'SETTLE',0,-3,1,id,id,
+                CASE WHEN service='analysis' THEN 'shared' ELSE 'wrong' END
+            FROM billing_operations WHERE user_id=%s
+            """,
+            (uid,),
+        )
+
+    entries = _ledger(pricing_client, customer, business="video")["items"]
+    assert [entry["key"] for entry in entries] == ["video_768p_long"]
+    for entry in _ledger(pricing_client, customer)["items"]:
+        row = entry["rows"][0]
+        assert row["task_id"] is None and row["generation_batch_id"] is None
+    _, exported = _export_rows(pricing_client, customer)
+    assert len(exported) == 2 and all(row[6] == "" for row in exported)
+
+
 def test_export_with_outcome_matches_the_ledger_entries(pricing_client, route_state):
     customer, uid = account(pricing_client)
     with psycopg.connect(route_state) as raw:
@@ -826,3 +943,21 @@ def test_export_with_outcome_follows_legacy_cycles(pricing_client, route_state):
     assert sorted(row[1] for row in refunded) == ["RELEASE", "RESERVE"]
     _, completed = _export_rows(pricing_client, customer, outcome="completed")
     assert len(completed) == 4
+
+
+@pytest.mark.parametrize("filters", [{}, {"outcome": "completed"}])
+def test_export_pages_match_single_export_for_simultaneous_transactions(
+    pricing_client, route_state, filters
+):
+    customer, uid = account(pricing_client)
+    with psycopg.connect(route_state) as raw:
+        _seed_legacy_cycles(raw, uid)
+
+    _, entire = _export_rows(pricing_client, customer, **filters)
+    assert len(entire) == (4 if filters else 6)
+    assert len({row[0] for row in entire}) == 1
+    pages = []
+    for offset in range(0, len(entire), 2):
+        _, rows = _export_rows(pricing_client, customer, limit=2, offset=offset, **filters)
+        pages.extend(rows)
+    assert pages == entire

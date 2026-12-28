@@ -19,8 +19,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from app.admin_dates import SHANGHAI
+from app.customer_fence import BusinessDb
 from app.db_portable import BusinessConnection
-from app.usage_billing import accept_operation, finish_source
+from app.usage_billing import accept_operation, finish_operation, latest_operation
 from app.viral_media import CoverEnricher, UrlFetcher, ViralStorage
 from app.viral_store import mark_viral_discoveries, update_viral_cover, upsert_viral_videos
 from app.viral_tikhub import (
@@ -99,6 +100,7 @@ def run_viral_search_bounded(
     time_range: str = "week",
     deadline_seconds: float = SEARCH_DEADLINE_SECONDS,
     billing_batch_id: str | None = None,
+    billing_source: tuple[str, str, str] | None = None,
 ) -> ViralSearchPage:
     """把一次搜索外呼关进带总时限的工作线程（DNS 挂起也能按时返回）.
 
@@ -110,13 +112,23 @@ def run_viral_search_bounded(
     try:
 
         def search() -> ViralSearchPage:
-            from contextlib import nullcontext
+            from contextlib import AbstractContextManager, nullcontext
 
-            from app.billing_meter import collection_billing_context
+            from app.billing_meter import billing_context, collection_billing_context
 
-            with (
-                collection_billing_context(billing_batch_id) if billing_batch_id else nullcontext()
-            ):
+            # 只把计费身份传入工作线程，隔离请求和会话上下文。
+            context: AbstractContextManager[None] = nullcontext()
+            if billing_batch_id:
+                context = collection_billing_context(billing_batch_id)
+            elif billing_source:
+                source_id, user_id, operation_id = billing_source
+                context = billing_context(
+                    source_id,
+                    user_id=user_id,
+                    source_kind=SEARCH_SERVICE,
+                    operation_id=operation_id,
+                )
+            with context:
                 return run_viral_search(
                     client, keyword=keyword, platform=platform, cursor=cursor, time_range=time_range
                 )
@@ -169,6 +181,7 @@ def reserve_search_operation(
     user_id: str,
     source_id: str,
     request_fingerprint: str,
+    service: str = SEARCH_SERVICE,
 ) -> str:
     """幂等预留一次搜索计费（1 单位）；每次真实外呼都必须对应一次扣费.
 
@@ -179,11 +192,7 @@ def reserve_search_operation(
     - **SUCCEEDED** 同样开新一轮——旧行为复用轮次会让同一幂等键免费重刷
       上游（同关键词每次结果都会更新），出现“调用了但没扣费”。
     """
-    latest = conn.execute(
-        "SELECT billing_round, state FROM billing_operations WHERE user_id=%s AND service=%s "
-        "AND source_id=%s ORDER BY billing_round DESC LIMIT 1",
-        (user_id, SEARCH_SERVICE, source_id),
-    ).fetchone()
+    latest = latest_operation(conn, source_id, services=(service,), user_id=user_id)
     billing_round = 1
     if latest is not None:
         billing_round = int(latest["billing_round"])
@@ -192,12 +201,22 @@ def reserve_search_operation(
     return accept_operation(
         conn,
         user_id=user_id,
-        service=SEARCH_SERVICE,
+        service=service,
         source_id=source_id,
         units=1,
         billing_round=billing_round,
         request_fingerprint=request_fingerprint,
     )
+
+
+def release_viral_operation(db: BusinessDb, operation_id: str) -> None:
+    with db.write() as (conn, _actor):
+        with conn:
+            row = conn.execute(
+                "SELECT state FROM billing_operations WHERE id=%s FOR UPDATE", (operation_id,)
+            ).fetchone()
+            if row and row["state"] == "PENDING":
+                finish_operation(conn, operation_id=operation_id, units=0, succeeded=False)
 
 
 def persist_viral_search(
@@ -210,7 +229,8 @@ def persist_viral_search(
     videos: list[ViralVideo],
     search_date: str,
     searched_at: str,
-) -> None:
+    operation_id: str | None = None,
+) -> int:
     """搜索结果落库（内容池 + 封面 key + 发现记录 + 计费结算），不提交事务.
 
     调用方必须已在 ``db.write()`` 事务内、且已通过 SESSION_REPLACED 校验。
@@ -236,19 +256,17 @@ def persist_viral_search(
         searched_at=searched_at,
     )
     # 计费轮次是一次真实交付的身份：重放不重复计数，重复搜索的新轮次单独计数。
-    operation = conn.execute(
-        "SELECT id FROM billing_operations WHERE user_id=%s AND service=%s "
-        "AND source_id=%s ORDER BY billing_round DESC LIMIT 1",
-        (user_id, SEARCH_SERVICE, source_id),
-    ).fetchone()
-    if operation is None:
-        raise RuntimeError("搜索交付缺少预留计费轮次")
+    if operation_id is None:
+        operation = latest_operation(conn, source_id, services=(SEARCH_SERVICE,), user_id=user_id)
+        if operation is None:
+            raise RuntimeError("搜索交付缺少预留计费轮次")
+        operation_id = str(operation["id"])
     conn.execute(
         "INSERT INTO viral_search_events "
         "(id,user_id,keyword,platform,search_date,searched_at,video_ids_json) "
         "VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(id) DO NOTHING",
         (
-            operation["id"],
+            operation_id,
             user_id,
             keyword,
             platform,
@@ -257,4 +275,4 @@ def persist_viral_search(
             json.dumps(list(dict.fromkeys(video.video_id for video in videos))),
         ),
     )
-    finish_source(conn, source_id, units=1, succeeded=True, service=SEARCH_SERVICE)
+    return finish_operation(conn, operation_id=operation_id, units=1, succeeded=True)

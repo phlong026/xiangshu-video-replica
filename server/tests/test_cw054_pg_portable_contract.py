@@ -252,7 +252,7 @@ class TestRowcountAndReturningPGLane:
 class TestLiteralPercentInQueryText:
     """PG-02 查询契约: a literal ``%`` in the SQL text is a placeholder introducer.
 
-    ``PostgresBackend.execute`` always hands psycopg a parameter sequence (the
+    ``BusinessConnection.execute`` always hands psycopg a parameter sequence (the
     facade default is ``()``), and psycopg parses the query for placeholders
     whenever one is given — so a bare ``%`` is rejected client-side and never
     reaches the server. Every migrated service already spells a literal percent
@@ -378,6 +378,21 @@ class TestSetTraceCallbackPGLane:
         pg_business.execute("SELECT 2")
         assert statements == ["SELECT 1", "SELECT 2"]
 
+    def test_unprepared_query_keeps_row_and_trace_contract(
+        self, pg_business: BusinessConnection
+    ) -> None:
+        statements: list[str] = []
+        pg_business.set_trace_callback(statements.append)
+        sql = 'SELECT %s::int AS "Total", %s::int AS total'
+        pg_business.raw.prepare_threshold = 0
+        row = pg_business.execute(sql, (5, 9), prepare=False).fetchone()
+        assert statements == [sql]
+        assert (row["total"], row[1]) == (5, 9)
+        assert not pg_business.raw.execute(
+            "SELECT 1 FROM pg_prepared_statements WHERE statement LIKE %s",
+            ('SELECT $1::int AS "Total"%',),
+        ).fetchall()
+
     def test_setting_none_disables_tracing(self, pg_business: BusinessConnection) -> None:
         statements: list[str] = []
         pg_business.set_trace_callback(statements.append)
@@ -452,6 +467,19 @@ class TestRowAccessPGLane:
         assert len(row) == 3
         first, second, third = row
         assert (first, second, third) == (1, "x", None)
+
+    def test_result_columns_are_scoped_to_each_query(self, pg_business: BusinessConnection) -> None:
+        rows = pg_business.execute(
+            'SELECT n AS "Task", n+1 AS "task", n+2 AS "ID" FROM generate_series(1,2) n'
+        ).fetchall()
+        other = pg_business.execute('SELECT 0 AS "ID", 7 AS "Task"').fetchone()
+        for n, row in enumerate(rows, 1):
+            assert row["task"] == row["TASK"] == n
+            assert row[1] == n + 1 and row[-1] == row["id"] == n + 2
+            row.keys().clear()
+            assert row.keys() == ["Task", "task", "ID"]
+            assert row[:2] == (n, n + 1)
+        assert other["id"] == 0 and other["task"] == 7
 
     def test_unknown_column_name_raises_index_error(self, pg_business: BusinessConnection) -> None:
         """sqlite3.Row raises IndexError for an unknown name; the PG lane used

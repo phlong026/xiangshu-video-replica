@@ -325,6 +325,40 @@ def test_ledger_and_csv_agree_on_sub_key_group_filter(client, org) -> None:
     assert len(settle_rows) == 2
 
 
+def test_sub_account_video_batch_must_belong_to_the_operation_actor(client, org) -> None:
+    from test_wallet_pricing_breakdown_pg import _seed_video_batch
+
+    from app.db_portable import BusinessConnection
+    from app.internal_billing import reserve_internal_billing
+    from app.usage_billing import accept_operation
+
+    with psycopg.connect(str(org["dsn"])) as raw:
+        conn = BusinessConnection.postgres(raw)
+        master, actor = str(org["master_id"]), str(org["sub1"])
+        raw.execute("UPDATE wallets SET available_credits=500 WHERE user_id=%s", (master,))
+        raw.execute(
+            "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+            "VALUES('video_768p_long',true,1,1)"
+        )
+        _seed_video_batch(raw, actor, "sub-batch", ["own"])
+        _seed_video_batch(raw, str(org["sub2"]), "sibling-batch", ["sibling"])
+        reserve_internal_billing(conn, user_id=actor, task_id="own", seconds=20)
+        accept_operation(
+            conn, user_id=actor, service="video_768p_long", source_id="sibling", units=20
+        )
+
+    response = client.get(
+        LEDGER_PATH, headers=org["headers"], params={"business": "video", "sub_account_id": actor}
+    )
+    assert response.status_code == 200, response.text
+    rows = [entry["rows"][0] for entry in response.json()["items"]]
+    assert len(rows) == 2
+    assert {(row["task_id"], row["generation_batch_id"]) for row in rows} == {
+        ("own", "sub-batch"),
+        (None, None),
+    }
+
+
 def test_foreign_group_filter_matches_nothing(client, org) -> None:
     """T29 验收：跨组织 token 分组过滤必须为空。"""
     headers = dict(org["headers"])

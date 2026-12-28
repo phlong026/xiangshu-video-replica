@@ -141,7 +141,7 @@ CUSTOMER_METRICS_JOINS = f"""
      {_task_window("failed", 30)}
    ) events GROUP BY user_id
  ) recent ON recent.user_id=u.id
-{_ACTIVITY_JOIN}{_recharge_join()}
+{_ACTIVITY_JOIN}
 """
 LIFECYCLE_CTE = f"""{LAST_ACTIVITY_CTE},
 clients AS MATERIALIZED (
@@ -166,6 +166,7 @@ clients AS MATERIALIZED (
              THEN 10 ELSE 0 END) AS health_score
  FROM clients u LEFT JOIN wallets w ON w.user_id=u.id
  {CUSTOMER_METRICS_JOINS}
+ {_recharge_join("AND ro.user_id IN (SELECT id FROM clients)")}
 )
 """
 

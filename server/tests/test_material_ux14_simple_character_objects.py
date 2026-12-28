@@ -18,14 +18,18 @@ PG 约束：共享库 ``customer_v3_test``（TEST_POSTGRESQL_URL，经
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
 import json
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from uuid import uuid4
 
 import psycopg
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 from pg_test_kit import (
     database_name_of,
     require_pg_or_explicit_skip,
@@ -42,6 +46,7 @@ from app.character_identity import (
 from app.character_image_generation import deterministic_png
 from app.db_pg import close_pg_pool
 from app.db_portable import BusinessConnection
+from app.first_frames import FakeImageProvider
 from app.materials import list_materials
 from app.media import storage_key_from_uri
 from app.simple_character import (
@@ -55,6 +60,7 @@ from app.simple_character import (
     regenerate_simple_character_contact_sheet,
     store_simple_character_publication,
 )
+from app.simple_character_routes import generate_global_simple_character
 from app.storage import (
     FakeStorageAdapter,
     StorageBackendUnavailable,
@@ -347,6 +353,57 @@ def _create_source_png(tag: bytes) -> bytes:
     return deterministic_png(tag, width=1024, height=1536)
 
 
+@pytest.mark.parametrize("outcome", ["success", "storage", "commit"])
+def test_sync_creation_stages_once_and_cleans_failed_publication(
+    pg: psycopg.Connection, bus: BusinessConnection, outcome: str
+) -> None:
+    user_id = _new_user("sync")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _FailingPutStorage(fail_at=6 if outcome == "storage" else OBJECT_BUDGET + 1)
+    writes = []
+
+    class Db:
+        @contextmanager
+        def write(self):
+            writes.append(storage.put_calls)
+            with pg.transaction():
+                yield bus, actor
+                if outcome == "commit" and len(writes) == 2:
+                    raise RuntimeError("commit failed")
+
+    def invoke():
+        return asyncio.run(
+            generate_global_simple_character(
+                storage=storage,
+                provider=FakeImageProvider(),
+                db=Db(),
+                file=UploadFile(
+                    file=io.BytesIO(_create_source_png(b"ux14-sync")),
+                    filename="source.png",
+                    headers={"content-type": "image/png"},
+                ),
+                display_name=DISPLAY_NAME,
+            )
+        )
+
+    if outcome == "success":
+        result = invoke()
+        _assert_single_object_budget(storage)
+        _assert_approved_rows_reuse_generated(pg, result.character_version_id)
+    else:
+        with pytest.raises(HTTPException if outcome == "storage" else RuntimeError) as error:
+            invoke()
+        if outcome == "storage":
+            assert error.value.status_code == 503
+            assert error.value.detail["code"] == "SIMPLE_CHARACTER_STORAGE_UNAVAILABLE"
+        assert not storage._objects
+        assert not pg.execute(
+            "SELECT id FROM assets WHERE created_by_user_id = %s", (user_id,)
+        ).fetchall()
+    assert writes == ([0] if outcome == "storage" else [0, OBJECT_BUDGET])
+
+
 # ---------------------------------------------------------------------------
 # prepared 路径（生产 worker 主路径）：store_simple_character_publication
 # ---------------------------------------------------------------------------
@@ -378,6 +435,23 @@ def test_prepared_path_writes_seven_objects_and_approved_reuses_generated(
     # 对象键恰好 OBJECT_BUDGET 个且唯一；approved 不再有自己的存储对象。
     assert len(publication.object_keys) == OBJECT_BUDGET
     assert len(set(publication.object_keys)) == OBJECT_BUDGET
+    _assert_single_object_budget(storage)
+
+    # 即使六个视图都在，也不能让被替换的整图绕过发布校验。
+    invalid = replace(publication, generation=replace(generation, contact_content=b"broken"))
+    with pytest.raises(HTTPException) as exc, pg.transaction(force_rollback=True):
+        create_simple_character(
+            bus,
+            actor=actor,
+            project_id=None,
+            storage=storage,
+            source_content=source,
+            source_content_type="image/png",
+            display_name=DISPLAY_NAME,
+            persona_name=PERSONA_NAME,
+            prepared_publication=invalid,
+        )
+    assert exc.value.detail["code"] == "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT"
     _assert_single_object_budget(storage)
 
     result = create_simple_character(
@@ -527,6 +601,67 @@ def test_published_version_freezes_the_source_photo_it_was_generated_from(
     )
     assert asset_ids == [created.contact_sheet_asset_id, source_a_id]
     assert roles == ["contact_sheet", "source_photo"]
+
+    # 排队时已冻结 A，发布前身份已指向 B。两种交付都应沿用 A，各记一条对应审计。
+    generation = prepare_simple_character_generation(
+        source_content=source_a,
+        source_content_type="image/png",
+        display_name=DISPLAY_NAME,
+        image_provider=None,
+    )
+    regenerated = regenerate_simple_character_contact_sheet(
+        bus,
+        actor=actor,
+        identity_id=created.identity_id,
+        storage=storage,
+        prepared_generation=generation,
+        source_content_override=source_a,
+        source_asset_id_override=source_a_id,
+    )
+    scene = create_simple_scene_look(
+        bus,
+        actor=actor,
+        identity_id=created.identity_id,
+        storage=storage,
+        scene_name="书房",
+        scene_description="明亮书房",
+        costume_description="衬衫",
+        prepared_generation=replace(generation, version_id=str(uuid4())),
+        source_asset_id_override=source_a_id,
+    )
+    assert regenerated.previous_version_id == created.character_version_id
+    assert regenerated.version_number == 2
+    assert scene.persona_id != created.persona_id
+    assert len(storage._objects) == OBJECT_BUDGET + 2 * (VIEW_COUNT + 1)
+    for result, action in (
+        (regenerated, "simple_character.regenerate"),
+        (scene, "simple_character.scene_look.create"),
+    ):
+        rows = pg.execute(
+            "SELECT v.source_asset_id, v.source_sha256, v.publication_hash, a.action, "
+            "a.metadata_json FROM character_versions v JOIN audit_logs a ON a.entity_id = v.id "
+            "WHERE v.id = %s AND a.actor_user_id = %s AND a.entity_type = 'character_version'",
+            (result.character_version_id, actor.id),
+        ).fetchall()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["source_asset_id"] == source_a_id
+        assert row["source_sha256"] == hashlib.sha256(source_a).hexdigest()
+        assert row["action"] == action
+        metadata = {
+            "identity_id": created.identity_id,
+            "persona_id": result.persona_id,
+            "publication_hash": row["publication_hash"],
+        }
+        if result is regenerated:
+            metadata.update(
+                previous_version_id=created.character_version_id,
+                version_number=2,
+                contact_sheet_asset_id=regenerated.contact_sheet_asset_id,
+            )
+        else:
+            metadata["scene_name"] = "书房"
+        assert json.loads(str(row["metadata_json"])) == metadata
 
 
 def test_regeneration_stops_publishing_when_authorization_expired(
@@ -1247,3 +1382,56 @@ def test_delete_cannot_release_foreign_projects_for_non_admin(
         (project_id,),
     ).fetchone()
     assert selections is not None and selections[0] == 1
+
+
+@pytest.mark.parametrize("scene", [False, True])
+def test_lost_task_lease_rolls_back_publication_and_only_cleans_new_objects(
+    pg: psycopg.Connection,
+    bus: BusinessConnection,
+    scene: bool,
+) -> None:
+    user_id = _new_user("lost-lease")
+    _seed_user(pg, user_id)
+    actor, storage = _actor(user_id), _storage()
+    created = _create_character(
+        bus, actor=actor, storage=storage, source=_create_source_png(b"lease")
+    )
+    original = set(storage._objects)
+    published = []
+
+    def lose_lease(result: object) -> None:
+        published.append(result)
+        raise RuntimeError("character-sheet task lease was lost")
+
+    with pytest.raises(HTTPException) as error, pg.transaction():
+        if scene:
+            create_simple_scene_look(
+                bus,
+                actor=actor,
+                identity_id=created.identity_id,
+                storage=storage,
+                scene_name="书房",
+                scene_description="明亮书房",
+                costume_description="衬衫",
+                before_commit=lose_lease,
+            )
+        else:
+            regenerate_simple_character_contact_sheet(
+                bus,
+                actor=actor,
+                identity_id=created.identity_id,
+                storage=storage,
+                before_commit=lose_lease,
+            )
+    assert len(published) == 1
+    assert error.value.detail["code"] == (
+        "SCENE_LOOK_CREATION_FAILED" if scene else "SIMPLE_CHARACTER_REGENERATION_FAILED"
+    )
+    assert set(storage._objects) == original
+    assert [
+        r[0]
+        for r in pg.execute("SELECT id FROM character_versions WHERE created_by=%s", (user_id,))
+    ] == [created.character_version_id]
+    assert [
+        r[0] for r in pg.execute("SELECT action FROM audit_logs WHERE actor_user_id=%s", (user_id,))
+    ] == ["simple_character.create"]

@@ -184,7 +184,7 @@ def reclaim_content_objects(
     """
     if not 1 <= limit <= 1000:
         raise ValueError("reclaim requires a bounded page")
-    # No row_factory here: PostgresBackend installs its own on wrap, and passing a
+    # No row_factory here: BusinessConnection installs its own on wrap, and passing a
     # dict_row connection would also widen the type BusinessConnection.postgres
     # accepts. The reclaim helpers read rows through the business surface.
     with psycopg.connect(resolve_cli_pg_dsn(dsn)) as raw:

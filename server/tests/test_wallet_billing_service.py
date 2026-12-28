@@ -349,6 +349,26 @@ def test_finalize_dangling_reservation_terminal_key_is_frozen(wallet_db: str) ->
     assert _terminal_keys() == ["release:task_1:1"]
 
 
+def test_legacy_terminal_insert_conflict_rolls_back_wallet(wallet_db: str) -> None:
+    seed_task(wallet_db, available_credits=7)
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        conn.execute("UPDATE wallets SET reserved_credits=3 WHERE user_id='user_1'")
+        conn.execute("UPDATE generation_tasks SET status='FAILED' WHERE id='task_1'")
+        conn.execute(
+            "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+            "task_id,billing_round,idempotency_key) "
+            "VALUES ('old','user_1','RESERVE',-3,3,'task_1',2,'release:task_1:2')"
+        )
+    with pytest.raises(IntegrityConstraintError) as error, pg_transaction() as raw:
+        finalize_internal_billing(
+            BusinessConnection.postgres(raw), task_id="task_1", outcome="failed"
+        )
+    assert error.value.sqlstate == "23505"
+    assert wallet_state() == (7, 3)
+    assert _deltas() == [("RESERVE", -3, 3)]
+
+
 def test_reserve_moves_one_credit_and_is_idempotent(wallet_db: str) -> None:
     seed_task(wallet_db)
     with pg_transaction() as raw:
@@ -758,7 +778,7 @@ def test_unique_conflict_discriminator_gates_non_target_constraints() -> None:
 
 
 def test_race_backstop_constraint_names_exist_in_schema(wallet_db: str) -> None:
-    """C1 应用点（r3 复审）：五个兜底约束名绑表核实且确为唯一约束。
+    """C1 应用点（r3 复审）：兜底约束名绑表核实且确为唯一约束。
 
     约束名写错（拼写/漂移）会让鉴别闸永远不命中——兜底退化为「非目标异常
     原样冒出」，并发竞争从 409/回放/重试退化为 500。本测试按「表 + 名 +
@@ -772,7 +792,8 @@ def test_race_backstop_constraint_names_exist_in_schema(wallet_db: str) -> None:
         ("generation_batches", "uq_generation_batches_user_project_key"),
         ("generation_batches", "uq_generation_batches_independent_idempotency"),
         ("script_rewrite_tasks", "uq_script_rewrite_tasks_active_project"),
-        ("billing_reconciliation_items", "billing_reconciliation_open_key"),
+        ("billing_reconciliation_items", "billing_reconciliation_active_operation"),
+        ("billing_reconciliation_items", "billing_reconciliation_legacy_key"),
         ("recharge_orders", "recharge_orders_merchant_order_no_key"),
     )
     with pg_transaction() as raw:

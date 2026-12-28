@@ -45,7 +45,10 @@ from app.storyboard_facts import (
     storyboard_facts_issues,
     storyboard_facts_review_gaps,
 )
+from app.versions import get_version as get_version
 
+# SQL 表名只允许来自固定映射，任务参数不能参与标识符拼接。
+VIDEO_TASK_TABLES = {"analysis": "analysis_tasks", "replica_prompt": "replica_prompt_tasks"}
 ANALYSIS_KIND = "analysis"
 SHOT_CARD_KIND = "shot_card"
 # 长视频复刻提示词：独立任务族与结果 kind（4–180 秒源片 → 一段完整复刻提示词）。
@@ -2880,79 +2883,21 @@ def enqueue_analysis_task(
             for key in ("fps", "resolution", "aspect_ratio")
             if metadata.get(key) is not None
         }
-    existing = conn.execute(
-        """
-        SELECT * FROM analysis_tasks
-        WHERE project_id = %s AND asset_id = %s
-          AND status IN ('PENDING', 'RUNNING')
-        ORDER BY created_at DESC, id DESC
-        LIMIT 1
-        """,
-        (project_id, asset_id),
-    ).fetchone()
-    if existing is not None:
-        if json.loads(str(existing["generation_context_json"] or "null")) != generation_context:
-            from fastapi import HTTPException
-
-            raise HTTPException(
-                409,
-                detail={
-                    "code": "ANALYSIS_CONTEXT_CONFLICT",
-                    "message": "该视频正在按其他素材或参数拆解，请等待当前任务完成后重试。",
-                },
-            )
-        return existing, False
-
-    require_first_frame_idle(conn, project_id)
-    task_id = str(uuid4())
-    conn.execute(
-        """
-        INSERT INTO analysis_tasks (
-            id, project_id, asset_id, created_by_user_id,
-            duration_seconds, status, generation_context_json, request_id
-        ) VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s)
-        ON CONFLICT DO NOTHING
-        """,
-        (
-            task_id,
-            project_id,
-            asset_id,
-            created_by_user_id,
-            duration_seconds,
-            json.dumps(generation_context) if generation_context is not None else None,
-            request_id,
-        ),
+    row, created = enqueue_video_task(
+        conn,
+        family="analysis",
+        project_id=project_id,
+        asset_id=asset_id,
+        created_by_user_id=created_by_user_id,
+        duration_seconds=duration_seconds,
+        request_id=request_id,
+        task_value=generation_context,
+        pricing_snapshot=pricing_snapshot,
     )
-    inserted = conn.execute(
-        "SELECT * FROM analysis_tasks WHERE id = %s",
-        (task_id,),
-    ).fetchone()
-    if inserted is not None:
-        from app.usage_billing import accept_operation
-
-        accept_operation(
-            conn,
-            user_id=created_by_user_id,
-            service="analysis",
-            source_id=task_id,
-            units=1,
-            pricing_snapshot=pricing_snapshot,
-        )
-        return inserted, True
-
-    concurrent = conn.execute(
-        """
-        SELECT * FROM analysis_tasks
-        WHERE project_id = %s AND asset_id = %s
-          AND status IN ('PENDING', 'RUNNING')
-        ORDER BY created_at DESC, id DESC
-        LIMIT 1
-        """,
-        (project_id, asset_id),
-    ).fetchone()
-    if concurrent is None:
-        raise RuntimeError("analysis task enqueue conflict left no active task")
-    if json.loads(str(concurrent["generation_context_json"] or "null")) != generation_context:
+    if (
+        not created
+        and json.loads(str(row["generation_context_json"] or "null")) != generation_context
+    ):
         from fastapi import HTTPException
 
         raise HTTPException(
@@ -2962,7 +2907,75 @@ def enqueue_analysis_task(
                 "message": "该视频正在按其他素材或参数拆解，请等待当前任务完成后重试。",
             },
         )
-    return concurrent, False
+    return row, created
+
+
+def enqueue_video_task(
+    conn: BusinessConnection,
+    *,
+    family: Literal["analysis", "replica_prompt"],
+    project_id: str,
+    asset_id: str,
+    created_by_user_id: str,
+    duration_seconds: float,
+    request_id: str | None,
+    task_value: str | dict[str, Any],
+    pricing_snapshot: dict[str, Any] | None = None,
+) -> tuple[BusinessRow, bool]:
+    """同素材活跃任务由唯一索引裁决，只有插入成功者可以预扣。"""
+    active_sql = f"""
+        SELECT * FROM {VIDEO_TASK_TABLES[family]}
+        WHERE project_id = %s AND asset_id = %s
+          AND status IN ('PENDING', 'RUNNING')
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+    """
+    existing = conn.execute(active_sql, (project_id, asset_id)).fetchone()
+    if existing is not None:
+        return cast(BusinessRow, existing), False
+
+    if family == "analysis":
+        require_first_frame_idle(conn, project_id)
+    column = "generation_context_json" if family == "analysis" else "mode"
+    task_id = str(uuid4())
+    inserted = conn.execute(
+        f"""
+        INSERT INTO {VIDEO_TASK_TABLES[family]} (
+            id, project_id, asset_id, created_by_user_id,
+            duration_seconds, status, request_id, {column}
+        ) VALUES (%s, %s, %s, %s, %s, 'PENDING', %s, %s)
+        ON CONFLICT DO NOTHING RETURNING *
+        """,
+        (
+            task_id,
+            project_id,
+            asset_id,
+            created_by_user_id,
+            duration_seconds,
+            request_id,
+            json.dumps(task_value) if family == "analysis" else task_value,
+        ),
+    ).fetchone()
+    if inserted is None:
+        concurrent = conn.execute(active_sql, (project_id, asset_id)).fetchone()
+        if concurrent is None:
+            raise RuntimeError(
+                f"{family.replace('_', ' ')} task enqueue conflict left no active task"
+            )
+        return cast(BusinessRow, concurrent), False
+
+    from app.usage_billing import accept_operation
+
+    accept_operation(
+        conn,
+        user_id=created_by_user_id,
+        service="analysis",
+        source_kind=f"{family}_task",
+        source_id=task_id,
+        units=1,
+        pricing_snapshot=pricing_snapshot,
+    )
+    return cast(BusinessRow, inserted), True
 
 
 def _insert_version(
@@ -3000,21 +3013,6 @@ def _insert_version(
         ),
     )
     return get_version(conn, version_id)
-
-
-def get_version(conn: BusinessConnection, version_id: str) -> BusinessRow:
-    row = conn.execute(
-        """
-        SELECT id, project_id, asset_id, kind, version_number, payload_json, created_by_user_id,
-               created_at
-        FROM versions
-        WHERE id = %s
-        """,
-        (version_id,),
-    ).fetchone()
-    if row is None:
-        raise LookupError("version not found")
-    return cast(BusinessRow, row)
 
 
 def next_version_number(conn: BusinessConnection, *, project_id: str, kind: str) -> int:

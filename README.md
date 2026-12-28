@@ -21,6 +21,7 @@ AI 短视频复刻生产工作台：参考视频上传 → AI 拆解分镜 → �
 - **培训素材库**改为管理端录入外部跳转网址与多级文件夹，客户只读浏览并点击卡片在软件端打开网址（不再上传文件）。[接口与上线说明](docs/development/training-materials.md)
 - **生产运维**：`/health` `/live` `/ready` 探针，结构化请求日志与 request id，集群异常探针，
   PG16 物理备份 + PITR 恢复演练脚本，滚动发布与失败回滚。
+- **桌面自动更新**沿用签名校验、系统代理和 TLS。Windows 只发布签名 EXE，关闭更新插件的 ZIP 解包。macOS 保留默认解包功能，继续安装签名的 .app.tar.gz。调整发布格式时同步验证两端更新插件。
 - **桌面端本地缓存**：源站素材由客户端直取并本地缓存（多线程分段下载、视频号本地解密），
   播放与文案提取都在本地文件上进行——音频抽取在客户端完成后再上传转写，平台不需要留存原片。
 
@@ -101,6 +102,10 @@ uv sync --project server --locked
 
 ## 验证与门禁
 
+安装前后端依赖后，在仓库根目录执行 `npm run check:api`，离线比对 FastAPI 契约与
+`client/src/generated/api.ts`。契约变更时运行 `npm run generate:api` 更新类型。
+两个命令均直接调用 `app.openapi()`，无需启动服务或连接数据库。
+
 开发期每轮迭代只跑受影响专项（秒级）：
 
 ```bash
@@ -112,7 +117,7 @@ uv run ruff check . && uv run ruff format --check . && uv run mypy app
 收尾提交前跑一次全仓门禁（等价于 CI 的 Linux 质量门）：
 
 ```bash
-npm run check:static            # secret 扫描 → 前端 Biome/tsc/vitest → e2e lint → Tauri cargo → Ruff/mypy
+npm run check:static            # secret 扫描 → API 契约 → 前端 Biome/tsc/vitest → e2e lint → Tauri cargo → Ruff/mypy
 npm run check:sharded           # 四分片并行 pytest，每片一个独立 PG 容器
 # 等价顺序回退：scripts/pg-fixture.sh start && npm run check && scripts/pg-fixture.sh stop
 ```

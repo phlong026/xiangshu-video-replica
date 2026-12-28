@@ -84,7 +84,7 @@ DEFAULT_DSN = "postgresql://testuser:testpass@localhost:5433/customer_v3_test"
 # 用的是这个常量——此前那两处把 head 字面量写在断言里，追加迁移时漏掉一处就会红
 # 而没有任何自动化提示。B1 追加 20260923T1200 时正是被这两个断言抓到的，
 # 因此顺手收敛成一个常量。
-_HEAD_REVISION = "20261227T1200_admin_read"
+_HEAD_REVISION = "20261227T1300_merge_admin_billing"
 
 T16_DB_NAME = "t16_customer_devices_test"
 
@@ -283,7 +283,7 @@ def customer_app(monkeypatch: pytest.MonkeyPatch, route_state: str) -> Iterator[
     monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_ACTIVATE_IP", "1000")
     monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_ACTIVATE_CODE", "1000")
     monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_WINDOW_SECONDS", "300")
-    monkeypatch.setattr("app.activation_code_routes.apply_anti_enumeration_delay", lambda: None)
+    monkeypatch.setattr("app.security_rate_limit.apply_anti_enumeration_delay", lambda: None)
     # The admin lanes must run on real admin sessions, never a dev identity
     # header shortcut (the T12 fixture precedent).
     monkeypatch.delenv("VIDEO_REPLICA_AUTH_MODE", raising=False)
@@ -1179,7 +1179,7 @@ def test_enroll_pending_status_polls_do_not_spend_rate_limit_budget(
     monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_ACTIVATE_IP", "1000")
     monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_ACTIVATE_CODE", "5")
     monkeypatch.setenv("VIDEO_REPLICA_RATE_LIMIT_WINDOW_SECONDS", "300")
-    monkeypatch.setattr("app.activation_code_routes.apply_anti_enumeration_delay", lambda: None)
+    monkeypatch.setattr("app.security_rate_limit.apply_anti_enumeration_delay", lambda: None)
 
     with TestClient(app) as tight_client:
         _activated_customer(tight_client, code=FIRST_CODE, fingerprint="fp-poll-1", suffix="pl1")

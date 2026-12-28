@@ -2,14 +2,13 @@
 
 import json
 from decimal import Decimal
-from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app.admin_auth_routes import AdminReader, SettingsWriter
-from app.admin_write_contract import AdminWriteContract, write_with_idempotency
+from app.admin_write_contract import AdminService, AdminWriteContract, write_admin_audit
 from app.billing_catalog import SERVICES, Tariff, read_tariff, retail_snapshot
 from app.customer_fence import customer_read_transaction
 from app.customer_pricing import PricingConfig, read_pricing
@@ -80,6 +79,9 @@ def admin_prices(_actor: AdminReader, response: Response) -> PricingResponse:
         return pricing_response(BusinessConnection.postgres(conn), admin=True)
 
 
+_service = AdminService("PRICING_UNAVAILABLE", "积分配置暂不可用。")
+
+
 @router.put("/api/control/settings/customer-pricing", response_model=PricingResponse)
 def update_prices(
     payload: PricingUpdate, request: Request, response: Response, actor: SettingsWriter
@@ -120,60 +122,40 @@ def update_prices(
                 )
                 # BILLING-OBS P2-3：同一版本轴上的隐式上调同样要留科目审计，
                 # 否则版本序列断档，历史账单的「费率 V{n}」无法事后回查。
-                conn.execute(
-                    "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, entity_id, "
-                    "metadata_json) VALUES (%s, %s, 'billing.tariff.update', 'billing_tariff', "
-                    "%s, %s)",
-                    (
-                        str(uuid4()),
-                        actor.user_id,
-                        subject,
-                        json.dumps(
-                            {
-                                "old": previous.model_dump(mode="json") if previous else None,
-                                "new": Tariff(
-                                    enabled=value > 0,
-                                    unit_credits=Decimal(value).quantize(Decimal("0.000001")),
-                                    unit_cost_fen=previous.unit_cost_fen if previous else None,
-                                    unit_rounding=previous.unit_rounding if previous else "ceil",
-                                    version=(previous.version if previous else 0) + 1,
-                                ).model_dump(mode="json"),
-                                "reason": payload.reason,
-                                "request_id": request_id,
-                            },
-                            ensure_ascii=False,
-                        ),
-                    ),
-                )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, entity_id, "
-            "metadata_json) VALUES (%s, %s, 'customer_pricing.update', "
-            "'customer_pricing', '1', %s)",
-            (
-                str(uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "old": json.loads(old[1]) if old[1] else None,
-                        "new": payload.config.model_dump(),
-                        "version": int(old[0]) + 1,
+                write_admin_audit(
+                    conn,
+                    actor_user_id=actor.user_id,
+                    action="billing.tariff.update",
+                    entity_type="billing_tariff",
+                    entity_id=subject,
+                    metadata={
+                        "old": previous.model_dump(mode="json") if previous else None,
+                        "new": Tariff(
+                            enabled=value > 0,
+                            unit_credits=Decimal(value).quantize(Decimal("0.000001")),
+                            unit_cost_fen=previous.unit_cost_fen if previous else None,
+                            unit_rounding=previous.unit_rounding if previous else "ceil",
+                            version=(previous.version if previous else 0) + 1,
+                        ).model_dump(mode="json"),
                         "reason": payload.reason,
                         "request_id": request_id,
                     },
-                    ensure_ascii=False,
-                ),
-            ),
+                )
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="customer_pricing.update",
+            entity_type="customer_pricing",
+            entity_id="1",
+            metadata={
+                "old": json.loads(old[1]) if old[1] else None,
+                "new": payload.config.model_dump(),
+                "version": int(old[0]) + 1,
+                "reason": payload.reason,
+                "request_id": request_id,
+            },
         )
         return pricing_response(BusinessConnection.postgres(conn), admin=True).model_dump()
 
     response.headers["Cache-Control"] = "no-store"
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="PRICING_UNAVAILABLE",
-        unavailable_message="积分配置暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business)

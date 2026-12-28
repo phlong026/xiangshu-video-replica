@@ -15,14 +15,13 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
-from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field, StrictInt
 
 from app.admin_auth_routes import AdminReader, SettingsWriter
-from app.admin_write_contract import AdminWriteContract, write_with_idempotency
+from app.admin_write_contract import AdminService, AdminWriteContract, write_admin_audit
 from app.customer_fence import customer_read_transaction
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
@@ -153,16 +152,13 @@ def _write_package_audit(
         for key, value in metadata.items()
         if key not in {"old", "reason", "request_id", "package_id"}
     }
-    conn.execute(
-        "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, entity_id, "
-        "metadata_json) VALUES (%s, %s, %s, 'recharge_package', %s, %s)",
-        (
-            str(uuid4()),
-            actor_user_id,
-            action,
-            package.id,
-            json.dumps(metadata, ensure_ascii=False, sort_keys=True),
-        ),
+    write_admin_audit(
+        conn,
+        actor_user_id=actor_user_id,
+        action=action,
+        entity_type="recharge_package",
+        entity_id=package.id,
+        metadata=json.dumps(metadata, ensure_ascii=False, sort_keys=True),
     )
 
 
@@ -187,6 +183,9 @@ def _invalid_package_error(exc: ValueError) -> HTTPException:
         status_code=422,
         detail={"code": "INVALID_RECHARGE_PACKAGE", "message": str(exc)},
     )
+
+
+_service = AdminService("RECHARGE_PACKAGE_UNAVAILABLE", "充值套餐管理暂不可用。")
 
 
 @router.post(
@@ -231,16 +230,7 @@ def create_recharge_package(
         return _view(package).model_dump()
 
     response.headers["Cache-Control"] = "no-store"
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=201,
-        unavailable_code="RECHARGE_PACKAGE_UNAVAILABLE",
-        unavailable_message="充值套餐管理暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business, success_status=201)
 
 
 @router.put(
@@ -326,13 +316,4 @@ def update_recharge_package(
         return _view(package).model_dump()
 
     response.headers["Cache-Control"] = "no-store"
-    return write_with_idempotency(
-        request,
-        response,
-        actor,
-        payload,
-        business,
-        success_status=200,
-        unavailable_code="RECHARGE_PACKAGE_UNAVAILABLE",
-        unavailable_message="充值套餐管理暂不可用。",
-    )
+    return _service.write(request, response, actor, payload, business)

@@ -21,16 +21,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.auth import Database, ReadDatabase, ShortAuthUser
 from app.billing_catalog import SERVICES
-from app.billing_meter import billing_context
 from app.customer_fence import BusinessDbDep
 from app.media_routes import api_base_url, get_media_storage
 from app.permissions import require_not_auditor
-from app.usage_billing import finish_source
 from app.viral_routes import ViralVideoItem
 from app.viral_search import (
     SEARCH_SERVICE,
     archive_search_covers_bounded,
     persist_viral_search,
+    release_viral_operation,
     reserve_search_operation,
     run_viral_search_bounded,
     search_date_shanghai,
@@ -195,26 +194,10 @@ def search_viral_videos(
         )
     fingerprint = f"{payload.platform}:{keyword}:{payload.time_range}:{cursor or ''}"
 
-    def _release_pending() -> None:
-        """外呼失败/超时后释放预留（0 单位、未成功），避免凭空扣费."""
-        with db.write() as (fail_conn, _fail_actor):
-            with fail_conn:
-                latest = fail_conn.execute(
-                    "SELECT state FROM billing_operations WHERE service=%s "
-                    "AND source_id=%s AND user_id=%s "
-                    "ORDER BY billing_round DESC LIMIT 1 FOR UPDATE",
-                    (SEARCH_SERVICE, source_id, actor.id),
-                ).fetchone()
-                if latest is not None and str(latest["state"]) == "PENDING":
-                    finish_source(
-                        fail_conn, source_id, units=0, succeeded=False, service=SEARCH_SERVICE
-                    )
-
     with db.write() as (conn, actor):
         with conn:
             # 带 user_id 的 source_id 防跨用户计费串号。必须在栅栏内取 actor：
             # 外层已不再有预解析的 actor，且此处绑定的是行锁下复核过的权威身份。
-            # 块外的 billing_context / 失败释放路径都引用 source_id，故在本块内先赋值。
             source_id = f"viral-search:{actor.id}:{key}"
             require_not_auditor(
                 conn,
@@ -224,31 +207,31 @@ def search_viral_videos(
                 entity_id=payload.platform,
             )
             require_priced_viral_service(conn, SEARCH_SERVICE, error_code="VIRAL_SEARCH_UNPRICED")
-            reserve_search_operation(
+            operation_id = reserve_search_operation(
                 conn, user_id=actor.id, source_id=source_id, request_fingerprint=fingerprint
             )
             storage = get_media_storage(conn)
     try:
-        with billing_context(source_id):
-            # 限时外呼：DNS/出网挂起是 urllib 超时盖不住的盲区，必须在
-            # 服务端有界失败，否则客户端只能等到自己的 240s 并把请求
-            # 报成 "Failed to fetch"。
-            page = run_viral_search_bounded(
-                client,
-                keyword=keyword,
-                platform=payload.platform,
-                cursor=cursor,
-                time_range=payload.time_range,
-            )
+        # 限时外呼：DNS/出网挂起是 urllib 超时盖不住的盲区，必须在
+        # 服务端有界失败，否则客户端只能等到自己的 240s 并把请求
+        # 报成 "Failed to fetch"。
+        page = run_viral_search_bounded(
+            client,
+            keyword=keyword,
+            platform=payload.platform,
+            cursor=cursor,
+            time_range=payload.time_range,
+            billing_source=(source_id, actor.id, operation_id),
+        )
     except ViralSourceError as exc:
         # Release reserved credits for upstream search failure
-        _release_pending()
+        release_viral_operation(db, operation_id)
         raise HTTPException(
             status_code=503,
             detail={"code": "VIRAL_SEARCH_UPSTREAM_FAILED", "message": str(exc)},
         ) from exc
     except TimeoutError as exc:
-        _release_pending()
+        release_viral_operation(db, operation_id)
         raise HTTPException(
             status_code=503,
             detail={
@@ -258,7 +241,7 @@ def search_viral_videos(
         ) from exc
     except Exception:
         # Fallback: release reserved credits for all unexpected exceptions
-        _release_pending()
+        release_viral_operation(db, operation_id)
         raise
     try:
         # 封面归档同样限时；超时不放弃整页结果——未归档条目保留源站
@@ -271,23 +254,16 @@ def search_viral_videos(
         with conn:
             if completed_actor.id != actor.id:
                 raise HTTPException(status_code=401, detail={"code": "SESSION_REPLACED"})
-            persist_viral_search(
+            charged = persist_viral_search(
                 conn,
                 user_id=actor.id,
                 source_id=source_id,
+                operation_id=operation_id,
                 keyword=keyword,
                 platform=payload.platform,
                 videos=enriched,
                 search_date=search_date_shanghai(),
                 searched_at=searched_at,
-            )
-            charged = int(
-                conn.execute(
-                    "SELECT charged_credits FROM billing_operations "
-                    "WHERE service=%s AND source_id=%s AND user_id=%s "
-                    "ORDER BY billing_round DESC LIMIT 1",
-                    (SEARCH_SERVICE, source_id, actor.id),
-                ).fetchone()[0]
             )
             video_ids = [video.video_id for video in enriched]
             favorite_ids = favorite_viral_video_ids(

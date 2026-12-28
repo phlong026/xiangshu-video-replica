@@ -488,3 +488,71 @@ def test_days_window_is_clamped_on_real_pg(bus: BusinessConnection, pg: psycopg.
     assert len(ninety_days.daily) == 90
     # 30 天窗口外的 t9（08-30）在 90 天窗口内计入。
     assert ninety_days.range_completed == 8
+
+
+def test_analytics_beijing_buckets_preserve_utc_text_and_offset(
+    bus: BusinessConnection, pg: psycopg.Connection
+) -> None:
+    _seed_analytics_scene(pg)
+    pg.execute("SET TIME ZONE 'Asia/Shanghai'")
+    pg.execute("UPDATE generation_tasks SET updated_at = '2026-09-05 16:30:00' WHERE id='t1'")
+    pg.execute("UPDATE generation_tasks SET updated_at = '2026-09-06T01:00:00+08:00' WHERE id='t2'")
+    result = studio_analytics(bus, actor=actor("employee_1", "employee"), now=_NOW, days=2)
+    works = [item for item in result.recent_works if item.task_id in {"t1", "t2"}]
+    assert [item.task_id for item in works] == ["t2", "t1"]
+    assert [item.completed_at for item in works] == [
+        "2026-09-06T01:00:00+08:00",
+        "2026-09-05 16:30:00",
+    ]
+    # 旧窗口筛选与今日总数仍用 PG 会话时区，分桶和排序把无偏移文本视作 UTC。
+    assert result.today_generation_batches == 3
+    assert result.today_completed == 5
+    assert [item.completed for item in result.daily] == [1, 4]
+
+    padded = "2026-09-05T23:30:00+08:00 "
+    pg.execute("UPDATE generation_tasks SET updated_at=%s WHERE id='t2'", (padded,))
+    result = studio_analytics(bus, actor=actor("employee_1", "employee"), now=_NOW, days=2)
+    works = [item for item in result.recent_works if item.task_id in {"t1", "t2"}]
+    assert [item.task_id for item in works] == ["t1", "t2"]
+    assert works[1].completed_at == padded
+    assert result.today_generation_batches == 2
+    assert [item.completed for item in result.daily] == [2, 3]
+
+
+def test_analytics_without_visible_tasks_returns_empty_window(
+    bus: BusinessConnection, pg: psycopg.Connection
+) -> None:
+    _seed_analytics_scene(pg)
+    result = studio_analytics(bus, actor=actor("no_tasks", "employee"), now=_NOW, days=2)
+    assert result.recent_works == result.kind_breakdown == []
+    assert result.total_completed == result.total_generation_batches == 0
+    assert [(item.completed, item.failed) for item in result.daily] == [(0, 0), (0, 0)]
+
+
+def test_analytics_shared_task_id_and_latest_reserve(
+    bus: BusinessConnection, pg: psycopg.Connection
+) -> None:
+    _seed_analytics_scene(pg)
+    pg.execute("UPDATE oral_tasks SET id='t1', updated_at=%s WHERE id='oral-succeeded'", (_TODAY,))
+    pg.execute(
+        "INSERT INTO wallet_transactions (id, user_id, type, available_delta, reserved_delta, "
+        "task_id, billing_round, idempotency_key) "
+        "VALUES ('wt-round-2', 'employee_1', 'RESERVE', -12, 12, 't1', 2, 'reserve:t1:2')"
+    )
+    pg.execute(
+        "INSERT INTO wallet_transactions (id, user_id, type, available_delta, reserved_delta, "
+        "oral_task_id, billing_round, idempotency_key) "
+        "VALUES ('wt-oral', 'employee_1', 'RESERVE', -5, 5, 't1', 1, 'reserve:oral:t1')"
+    )
+    pg.execute("UPDATE generation_tasks SET archive_status='ARCHIVE_FAILED' WHERE id='t1'")
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
+    result = studio_analytics(bus, actor=actor("employee_1", "customer"), now=_NOW)
+    assert len(statements) == 1
+    assert [(item.task_kind, item.cost_credits) for item in result.recent_works[:2]] == [
+        ("generation", 12),
+        ("oral", 5),
+    ]
+    assert (result.daily[-1].completed, result.daily[-1].failed) == (4, 3)
+    assert result.range_completed == 5
+    assert result.total_generation_batches == 3

@@ -479,20 +479,6 @@ class ViralImportOutcome:
     duration_seconds: float | None
 
 
-def discard_viral_import_outcome(
-    storage: StorageAdapter, *, outcome: ViralImportOutcome, actor_id: str
-) -> None:
-    """Retained for its call sites; no longer deletes anything.
-
-    This used to delete the private project copy an import had just written when
-    the asset row failed to commit. Imports no longer write a copy — the outcome
-    points at the shared cache object — so there is nothing here that this task
-    owns, and deleting it would destroy a video every other import depends on.
-    The bytes are released (if ever) through ``content_objects.ref_count``.
-    """
-    return None
-
-
 def _time_text(value: datetime) -> str:
     return value.strftime("%Y-%m-%d %H:%M:%S")
 

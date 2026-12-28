@@ -135,7 +135,8 @@ export function MessageCenter() {
   const [view, setView] = useState<"list" | "settings">("list");
   const [category, setCategory] = useState<CategoryTab>("all");
   const [unreadOnly, setUnreadOnly] = useState(false);
-  const [page, setPage] = useState<StudioMessagesPage | null>(null);
+  const [page, setPage] =
+    useState<Pick<StudioMessagesPage, "total" | "has_more">>();
   const [items, setItems] = useState<StudioMessage[]>([]);
   const [summary, setSummary] = useState<StudioMessagesSummary | null>(null);
   const [loading, setLoading] = useState(false);
@@ -197,7 +198,7 @@ export function MessageCenter() {
           offset,
         });
         if (generation !== listGeneration.current) return;
-        setPage(next);
+        setPage({ total: next.total, has_more: next.has_more });
         setItems((current) =>
           append ? [...current, ...next.items] : next.items,
         );

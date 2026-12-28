@@ -593,8 +593,13 @@ def test_stale_conflicts_name_the_changed_stage(
         assert failure.value.detail["code"] == "FIRST_FRAME_QUALITY_NOT_VERIFIED"
 
 
+@pytest.mark.parametrize("collision", [False, True])
 def test_async_request_replay_and_single_charge(
-    client: TestClient, route_state: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    client: TestClient,
+    route_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    collision: bool,
 ) -> None:
     user, headers = _customer(client, route_state, credits=10)
     provider = Provider()
@@ -613,6 +618,22 @@ def test_async_request_replay_and_single_charge(
         ).status_code
         == 409
     )
+    if collision:
+        from app.usage_billing import accept_operation
+
+        with psycopg.connect(route_state) as raw:
+            raw.execute(
+                "INSERT INTO billing_tariffs(service,enabled,unit_credits,unit_cost_fen) "
+                "VALUES('link_resolution',true,2,1)"
+            )
+            accept_operation(
+                BusinessConnection.postgres(raw),
+                user_id=user["user_id"],
+                service="link_resolution",
+                source_id=task["task_id"],
+                billing_round=2,
+                units=1,
+            )
     assert run_one(route_state, tmp_path)
     result = client.get(OPTIMIZE_PATH + "/" + task["task_id"], headers=headers).json()
     assert result["status"] == "SUCCEEDED", result
@@ -624,11 +645,17 @@ def test_async_request_replay_and_single_charge(
         assert conn.execute(
             "SELECT available_credits,reserved_credits FROM wallets WHERE user_id=%s",
             (user["user_id"],),
-        ).fetchone() == (7, 0)
+        ).fetchone() == ((5, 2) if collision else (7, 0))
         assert conn.execute("SELECT count(*) FROM generation_batches").fetchone()[0] == 0
         assert conn.execute(
-            "SELECT state,usage FROM billing_attempts WHERE service='prompt_optimize'"
+            "SELECT a.state,a.usage FROM billing_attempts a "
+            "JOIN billing_operations o ON o.id=a.operation_id "
+            "WHERE o.service='prompt_optimize' AND a.service='prompt_optimize'"
         ).fetchone() == ("ACTUAL", 1)
+        if collision:
+            assert conn.execute(
+                "SELECT state FROM billing_operations WHERE service='link_resolution'"
+            ).fetchone() == ("PENDING",)
 
 
 @pytest.mark.parametrize("bad", ["network", "json", "structure", "fallback_network", "filtered"])

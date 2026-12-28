@@ -587,6 +587,13 @@ def test_prelaunch_search_is_scoped_paginated_and_literal(bus: BusinessConnectio
     assert len(first.items) == 2 and len(second.items) == 1
     assert len({item.id for item in first.items + second.items}) == 3
     assert all(item.id.startswith("employee_1-") for item in first.items + second.items)
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
+    beyond = search_studio(
+        bus, actor=actor("employee_1", "employee"), query="%", kind="script", page=3, page_size=2
+    )
+    assert len(statements) == 1
+    assert beyond.total == 3 and beyond.items == []
     assert (
         search_studio(
             bus,
@@ -1328,9 +1335,12 @@ def test_studio_task_stats_scope_and_hidden_batch_on_real_pg(
     ::timestamptz 聚合在真实 PG 上执行）。"""
     _seed_stats_scene(pg)
 
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
     admin_stats = studio_task_stats(
         bus, actor=actor("admin_1", "admin"), now=datetime(2026, 9, 6, 12, 0, tzinfo=UTC)
     )
+    assert len(statements) == 1
     assert admin_stats == StudioStatsResponse(
         today_completed=4, running=1, queued=1, needs_attention=3, total_completed=5
     )
@@ -3339,6 +3349,99 @@ def test_project_list_optional_pagination(lane_env: str, pg: psycopg.Connection)
         app.dependency_overrides.clear()
 
 
+def test_project_read_scope_and_projection_on_real_pg(
+    lane_env: str, pg: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同时间按 ID 倒序，先过滤属主再分页，列表和详情给出同一份状态。"""
+    from app.main import app
+
+    pg.execute(
+        """
+        INSERT INTO projects (id, owner_user_id, name, created_at)
+        VALUES ('a', 'employee_1', 'A', %(now)s), ('b', 'employee_2', 'B', %(now)s),
+               ('c', 'employee_1', 'C', %(now)s), ('z', 'employee_1', 'Z', %(older)s)
+        """,
+        {"now": _NOW, "older": _DAYS_AGO},
+    )
+    pg.execute(
+        """
+        INSERT INTO assets (id, project_id, kind, storage_uri, sha256, size_bytes,
+                            content_type, created_by_user_id, created_at)
+        VALUES
+            ('ref-z', 'a', 'reference_video', 'fake://bucket/z-old.mp4', 'a', 10,
+             'video/mp4', 'employee_1', %(older)s),
+            ('ref-b', 'a', 'reference_video', 'fake://bucket/b.mp4', 'b', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('legacy', 'c', 'video', 'fake://bucket/projects/c/uploads/c.mp4', 'c', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('output', 'c', 'video', 'fake://bucket/projects/c/results/out.mp4', 'd', 10,
+             'video/mp4', 'employee_1', %(now)s),
+            ('audio-a', 'c', 'reference_audio', 'fake://bucket/a.m4a', 'e', 10,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('audio-b', 'c', 'reference_audio', 'fake://bucket/b.m4a', 'f', 10,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('audio-c', 'c', 'reference_audio', 'fake://bucket/c.m4a', '', 0,
+             'audio/mp4', 'employee_1', %(now)s),
+            ('upload', 'z', 'reference_video', 'fake://bucket/z.mp4', '', 0,
+             'video/mp4', 'employee_1', %(now)s)
+        """,
+        {"now": _NOW, "older": _DAYS_AGO},
+    )
+    pg.execute(
+        """
+        INSERT INTO analysis_tasks (id, project_id, asset_id, created_by_user_id,
+                                    duration_seconds, status, error_message_redacted,
+                                    retryable, created_at)
+        VALUES
+            ('task-a', 'c', 'legacy', 'employee_1', 8, 'RUNNING', NULL, 0, %(now)s),
+            ('task-b', 'c', 'legacy', 'employee_1', 8, 'FAILED', '拆解失败', 1, %(now)s),
+            ('task-c', 'a', 'ref-b', 'employee_1', 8, 'FAILED', '重试失败', 0, %(now)s)
+        """,
+        {"now": _NOW},
+    )
+    pg.execute(
+        "INSERT INTO versions (id, project_id, asset_id, kind, version_number, "
+        "payload_json, created_by_user_id) "
+        "VALUES ('analysis-a', 'a', 'ref-b', 'analysis', 1, '{}', 'employee_1')"
+    )
+
+    client = TestClient(app)
+    by_id: dict[str, dict[str, Any]] = {}
+    for role in ("employee", "admin", "auditor"):
+        user = actor(f"{role}_1", role)
+        monkeypatch.setitem(app.dependency_overrides, get_current_user_short_tx, lambda: user)
+        response = client.get("/api/projects")
+        assert response.status_code == 200
+        rows = response.json()
+        expected = ["c", "a", "z"] if role == "employee" else ["c", "b", "a", "z"]
+        assert [row["id"] for row in rows] == expected
+        page = client.get("/api/projects?limit=1&offset=1")
+        assert page.status_code == 200
+        assert page.json() == rows[1:2]
+        for row in rows:
+            assert by_id.setdefault(row["id"], row) == row
+            detail = client.get(f"/api/projects/{row['id']}")
+            assert detail.status_code == 200
+            assert detail.json() == row
+        if role == "employee":
+            denied = client.get("/api/projects/b")
+            assert denied.status_code == 404
+            assert denied.json()["detail"]["code"] == "PROJECT_NOT_FOUND"
+
+    assert by_id["c"]["reference_asset_id"] == "legacy"
+    assert by_id["c"]["reference_upload_status"] == "READY"
+    assert by_id["c"]["script_source_asset_id"] == "audio-b"
+    assert by_id["c"]["analysis_status"] == "FAILED"
+    assert by_id["c"]["analysis_task_id"] == "task-b"
+    assert by_id["c"]["analysis_error_message"] == "拆解失败"
+    assert by_id["c"]["analysis_retryable"] is True
+    assert by_id["a"]["reference_asset_id"] == "ref-b"
+    assert by_id["a"]["analysis_task_id"] == "task-c"
+    assert by_id["a"]["analysis_status"] == "READY"
+    assert by_id["z"]["reference_upload_status"] == "UPLOAD_PENDING"
+    assert by_id["z"]["analysis_status"] == "NOT_READY"
+
+
 def test_cancel_batch_visible_but_not_own_is_forbidden_not_missing(
     lane_env: str, pg: psycopg.Connection
 ) -> None:
@@ -3636,6 +3739,8 @@ def test_materials_pagination_hide_rename_and_audit_on_pg(
             (f"asset-mat-{index}", f"local://materials/{index}.mp3", f"sha-{index}"),
         )
 
+    statements: list[str] = []
+    bus.set_trace_callback(statements.append)
     page_one = list_materials(
         bus,
         actor=actor("employee_1", "employee"),
@@ -3645,6 +3750,7 @@ def test_materials_pagination_hide_rename_and_audit_on_pg(
         page=1,
         page_size=2,
     )
+    assert len(statements) == 1
     assert page_one.total == 4
     assert page_one.page == 1
     page_two = list_materials(
@@ -4403,7 +4509,7 @@ def test_weekly_wechat_cached_media_refreshes_statistics_but_pause_prevents_deta
         assert pg.execute("SELECT collection_published FROM viral_videos").fetchone()[0] == 0
     else:
         assert detail_calls == ["test-export"]
-        # 显式入队要求先把 pg 包成 BusinessConnection，而 PostgresBackend
+        # 显式入队要求先把 pg 包成 BusinessConnection，而它
         # 会把该连接的 row_factory 永久换成 _NamedRow（db_portable.py:112）；
         # _NamedRow == tuple 设计上恒为 False（镜像 sqlite3.Row），故先显式转 tuple。
         assert tuple(
@@ -4662,12 +4768,16 @@ def test_viral_list_reads_only_and_weekly_worker_prepares_cloud_media_on_pg(
     # PG worker 消费：租约获取/完成走 pg_transaction 短事务。
     # A configured collection cannot occupy the generation worker pool.
     advanced: list[str] = []
+    monkeypatch.setattr("app.generation_worker._render_work", lambda: (True, True))
     monkeypatch.setattr("app.generation_worker.claim_oral_work", lambda *args, **kwargs: None)
-    # mock 需与真实 lease 同形：worker 把 lease 的 attempt 带进调用归属
-    # 上下文（P0-9），真实行由 load_worker_task 构造、始终含 attempt。
+    # 真实租约同时按操作人和尝试轮次定位调用。
     monkeypatch.setattr(
-        "app.generation_worker.acquire_generation_continuation_lease",
-        lambda *args, **kwargs: {"id": "queued-generation", "attempt": 1},
+        "app.generation_worker.acquire_generation_work",
+        lambda *args, **kwargs: {
+            "id": "queued-generation",
+            "attempt": 1,
+            "created_by_user_id": "employee_1",
+        },
     )
     monkeypatch.setattr(
         "app.generation_worker._run_pg_generation_step",

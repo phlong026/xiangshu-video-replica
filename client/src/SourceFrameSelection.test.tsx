@@ -340,6 +340,36 @@ describe("SourceFrameSelection", () => {
     expect(confirmSourceFrame).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])(
+    "当前画面加载失败只禁用对应候选，仍可改选且不会写入（卡片带 %s）",
+    async (strip) => {
+      render(
+        <SourceFrameSelection
+          candidatesAlwaysVisible={strip}
+          projectId="project-1"
+          referenceAssetId="reference-1"
+          simplified
+        />,
+      );
+      const current = await screen.findByAltText("当前原画面");
+      if (!strip) fireEvent.click(screen.getByText("查看或更换源画面"));
+      const [failed, fallback] = screen.getAllByRole("radio");
+      expect(failed).toBeChecked();
+      fireEvent.error(current);
+      expect(screen.getByText("画面预览加载失败，请重新取帧。")).toBeVisible();
+      expect(failed).toBeDisabled();
+      expect(fallback).toBeEnabled();
+      fireEvent.click(fallback);
+      expect(screen.getByAltText("当前原画面")).toHaveAttribute(
+        "src",
+        "https://private.example/source-2.jpg",
+      );
+      expect(fallback).toBeChecked();
+      expect(extractSourceFrames).not.toHaveBeenCalled();
+      expect(confirmSourceFrame).not.toHaveBeenCalled();
+    },
+  );
+
   it("renders the current frame and candidates as one equal-size strip in the replica row layout", async () => {
     render(
       <SourceFrameSelection

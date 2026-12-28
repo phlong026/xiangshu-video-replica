@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from uuid import uuid4
 
-from app.db_portable import BusinessConnection
+from app.db_portable import BusinessConnection, BusinessRow
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,6 @@ def _rate(conn: BusinessConnection, subject: str) -> tuple[str, Decimal | None]:
 def snapshot_generation_rates(
     conn: BusinessConnection,
     *,
-    task_id: str,
     resolution: str,
     billed_seconds: int,
 ) -> GenerationRateSnapshot:
@@ -48,32 +47,17 @@ def snapshot_generation_rates(
     cost_subject = f"video_generation_{suffix}" + ("_long" if billed_seconds > 15 else "")
     if not getattr(conn, "is_postgres", False):
         return GenerationRateSnapshot(cost_subject, None, None, billed_seconds)
-    from app.billing_catalog import generation_service_for, retail_snapshot
+    from app.billing_catalog import COST_SUBJECTS, generation_service_for, read_retail_price
 
-    quote = retail_snapshot(conn, generation_service_for(resolution, billed_seconds), 1)
-    _, cost_price = _rate(conn, cost_subject)
+    price = read_retail_price(conn, generation_service_for(resolution, billed_seconds))
+    quote = price.snapshot(1)
+    cost_price = (
+        price.tariff.unit_cost_fen
+        if price.tariff and COST_SUBJECTS.get(cost_subject) == price.service
+        else None
+    )
     ratio = quote["points_per_yuan"]
     external_price = int(Decimal(str(quote["credits"])) * 100 / Decimal(str(ratio))) if ratio else 0
-    updated = conn.execute(
-        """
-        UPDATE generation_tasks
-        SET cost_rate_subject_snapshot = %s,
-            cost_unit_price_fen_snapshot = %s,
-            external_unit_price_fen_snapshot = %s,
-            billed_seconds = %s,
-            cost_status = 'PENDING'
-        WHERE id = %s
-        """,
-        (
-            cost_subject,
-            int(cost_price) if cost_price is not None else None,
-            external_price,
-            billed_seconds,
-            task_id,
-        ),
-    )
-    if updated.rowcount != 1:
-        raise RuntimeError("generation task disappeared before rate snapshot")
     return GenerationRateSnapshot(cost_subject, cost_price, external_price, billed_seconds)
 
 
@@ -103,7 +87,8 @@ def begin_operation_cost(
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (source_type, source_id, subject) DO UPDATE SET
             source_id = excluded.source_id
-        RETURNING id
+        RETURNING id, subject, user_id, source_type, source_id, generation_task_id,
+                  unit_price_fen, billing_attempt_id
         """,
         (
             record_id,
@@ -119,26 +104,30 @@ def begin_operation_cost(
         ),
     ).fetchone()
     assert row is not None
-    _link_billing_attempt(conn, str(row["id"]))
+    _link_billing_attempt(conn, row)
     return str(row["id"])
 
 
-def _link_billing_attempt(conn: BusinessConnection, record_id: str) -> None:
+def _link_billing_attempt(conn: BusinessConnection, row: BusinessRow) -> str | None:
+    """写入已锁定成本行。复用 RETURNING 的费率与来源，补挂迟到的预占。"""
     from app.billing_catalog import COST_SUBJECTS, SERVICES
     from app.usage_billing import find_operation
 
-    row = conn.execute(
-        "SELECT * FROM operation_cost_records WHERE id=%s FOR UPDATE", (record_id,)
-    ).fetchone()
-    if row is None or row["billing_attempt_id"]:
-        return
+    if row["billing_attempt_id"]:
+        return str(row["billing_attempt_id"])
     service = COST_SUBJECTS.get(str(row["subject"]), str(row["subject"]))
     if service not in SERVICES:
-        return
+        return None
     source = str(row["generation_task_id"] or row["source_id"]).split(":")[0]
-    operation = find_operation(conn, source)
+    operation = find_operation(
+        conn,
+        source,
+        service=service,
+        user_id=row["user_id"],
+        source_kind=row["source_type"] if service in {"analysis", "character"} else None,
+    )
     if operation is None:
-        return
+        return None
     attempt = conn.execute(
         "INSERT INTO billing_attempts(id,operation_id,attempt_key,service,provider,unit,"
         "unit_cost_fen) "
@@ -156,8 +145,9 @@ def _link_billing_attempt(conn: BusinessConnection, record_id: str) -> None:
     ).fetchone()
     conn.execute(
         "UPDATE operation_cost_records SET billing_attempt_id=%s WHERE id=%s",
-        (attempt["id"], record_id),
+        (attempt["id"], row["id"]),
     )
+    return str(attempt["id"])
 
 
 def complete_operation_cost(
@@ -189,10 +179,11 @@ def complete_operation_cost(
         "UPDATE operation_cost_records SET usage_amount=%s,cost_fen=%s,status=%s,"
         "completed_at=now() "
         "WHERE id=%s AND (status='PENDING' OR (status=%s AND usage_amount IS NOT DISTINCT "
-        "FROM %s::numeric))",
+        "FROM %s::numeric)) RETURNING id, subject, user_id, source_type, source_id, "
+        "generation_task_id, unit_price_fen, billing_attempt_id",
         (usage, cost, status, record_id, status, usage),
-    )
-    if updated.rowcount != 1:
+    ).fetchone()
+    if updated is None:
         existing = conn.execute(
             "SELECT status, usage_amount FROM operation_cost_records WHERE id = %s", (record_id,)
         ).fetchone()
@@ -203,51 +194,37 @@ def complete_operation_cost(
             f"status={existing['status']}, usage_amount={existing['usage_amount']}"
         )
 
-    _link_billing_attempt(conn, record_id)
-    linked = conn.execute(
-        "SELECT billing_attempt_id FROM operation_cost_records WHERE id=%s", (record_id,)
-    ).fetchone()
-    if linked and linked[0]:
+    if attempt_id := _link_billing_attempt(conn, updated):
         from app.usage_billing import complete_attempt
 
-        complete_attempt(conn, attempt_id=str(linked[0]), usage=usage)
+        complete_attempt(conn, attempt_id=attempt_id, usage=usage)
 
 
 def record_video_generation_cost(
     conn: BusinessConnection, *, task_id: str, output_seconds: float | None
 ) -> None:
-    row = conn.execute(
-        "SELECT cost_rate_subject_snapshot FROM generation_tasks WHERE id=%s", (task_id,)
-    ).fetchone()
-    if row is None:
-        raise RuntimeError("generation task does not exist")
     record = conn.execute(
         "SELECT id FROM operation_cost_records WHERE generation_task_id=%s "
         "ORDER BY occurred_at DESC,id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     if record is None:
-        conn.execute(
+        updated = conn.execute(
             "UPDATE generation_tasks SET actual_output_seconds=%s,cost_status='UNKNOWN' "
             "WHERE id=%s",
             (output_seconds, task_id),
         )
-        return
-    record_id = str(record[0])
-    complete_operation_cost(conn, record_id=record_id, usage_amount=output_seconds)
-    cost = conn.execute(
-        "SELECT cost_fen,status FROM operation_cost_records WHERE id=%s", (record_id,)
-    ).fetchone()
-    conn.execute(
-        "UPDATE generation_tasks SET actual_output_seconds=%s,actual_cost=%s,"
-        "cost_status=%s WHERE id=%s",
-        (
-            output_seconds,
-            Decimal(str(cost[0])) / 100 if cost[0] is not None else None,
-            cost[1],
-            task_id,
-        ),
-    )
+    else:
+        record_id = str(record["id"])
+        complete_operation_cost(conn, record_id=record_id, usage_amount=output_seconds)
+        updated = conn.execute(
+            "UPDATE generation_tasks SET actual_output_seconds=%s, actual_cost=c.cost_fen/100, "
+            "cost_status=c.status FROM operation_cost_records c WHERE generation_tasks.id=%s "
+            "AND c.id=%s",
+            (output_seconds, task_id, record_id),
+        )
+    if updated.rowcount != 1:
+        raise RuntimeError("generation task does not exist")
 
 
 def record_video_generation_not_called(

@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from io import BytesIO
 from ssl import SSLCertVerificationError
 from types import SimpleNamespace
@@ -13,6 +13,7 @@ from urllib3.exceptions import ProtocolError
 from urllib3.response import HTTPResponse
 
 from app import analysis_routes, rbac_routes
+from app.versions import VersionResponse
 
 
 def test_voice_clone_rejects_over_20mb_before_consent_or_billing(monkeypatch):
@@ -376,6 +377,62 @@ def test_real_analysis_rejects_local_asset_before_creating_task(monkeypatch):
         )
     assert failure.value.detail["code"] == "ANALYSIS_VIDEO_URL_UNAVAILABLE"
     enqueue.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("metadata", "existing", "duration", "expected"),
+    [
+        ('{"duration_seconds": 81}', True, None, "reused"),
+        ('{"duration_seconds": 81}', False, 10, "ANALYSIS_DURATION_MISMATCH"),
+        ("{}", False, None, "ANALYSIS_DURATION_UNAVAILABLE"),
+    ],
+)
+def test_sync_analysis_preserves_reuse_and_duration_order(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: str,
+    existing: bool,
+    duration: float | None,
+    expected: str,
+) -> None:
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = {"metadata_json": metadata}
+    db = Mock()
+    db.write.return_value = nullcontext((conn, SimpleNamespace(id="user-1")))
+    monkeypatch.setattr(analysis_routes, "require_not_auditor", Mock())
+    monkeypatch.setattr(analysis_routes, "require_project_access", Mock())
+    monkeypatch.setattr(
+        analysis_routes,
+        "require_asset_access",
+        Mock(
+            return_value={
+                "project_id": "project-1",
+                "kind": "reference_video",
+                "sha256": "verified",
+                "size_bytes": 1024,
+                "storage_uri": "local://video.mp4",
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        analysis_routes,
+        "find_analysis_version_for_asset",
+        Mock(return_value={"id": "version-1"} if existing else None),
+    )
+    version = Mock(spec=VersionResponse)
+    monkeypatch.setattr(analysis_routes, "version_response", Mock(return_value=version))
+    monkeypatch.setattr(analysis_routes, "write_audit", Mock())
+    provider = Mock(return_value=SimpleNamespace(requires_https_video_url=False))
+    monkeypatch.setattr(analysis_routes, "get_video_analysis_provider", provider)
+    request = analysis_routes.CreateAnalysisRequest(asset_id="asset-1", duration_seconds=duration)
+    if existing:
+        assert analysis_routes.create_project_analysis("project-1", request, db) is version
+        provider.assert_not_called()
+        conn.execute.assert_not_called()
+    else:
+        with pytest.raises(HTTPException) as failure:
+            analysis_routes.create_project_analysis("project-1", request, db)
+        assert isinstance(failure.value.detail, dict)
+        assert failure.value.detail["code"] == expected
 
 
 def test_analysis_duration_rejects_reference_video_over_limit() -> None:

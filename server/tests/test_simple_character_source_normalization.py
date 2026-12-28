@@ -552,3 +552,139 @@ def test_enqueue_route_stores_and_queues_the_normalized_png(
     assert queued["source_content_type"] == "image/png"
     assert queued["source_sha256"] == hashlib.sha256(stored_bytes).hexdigest()
     assert queued["source_size_bytes"] == len(stored_bytes)
+
+
+@pytest.mark.parametrize("channels", [3, 4])
+def test_filtered_png_keeps_exact_rgb_and_rejects_invalid_streams(channels: int) -> None:
+    """六张裁图依赖原始 RGB。透明像素也不能先与背景合成。"""
+    import zlib
+
+    header = struct.pack(">IIBBBBB", 2, 5, 8, 2 if channels == 3 else 6, 0, 0, 0)
+
+    def png(payload: bytes) -> bytes:
+        return (
+            PNG_SIGNATURE
+            + png_chunk(b"IHDR", header)
+            + png_chunk(b"IDAT", payload)
+            + png_chunk(b"IEND", b"")
+        )
+
+    color = bytes((240, 7, 29, 0))[:channels]
+    zero = bytes(channels)
+    # 同一色块依次采用 None、Sub、Up、Average 和 Paeth。
+    raw = (
+        b"\x00"
+        + color * 2
+        + b"\x01"
+        + color
+        + zero
+        + b"\x02"
+        + zero * 2
+        + b"\x03"
+        + bytes(v - v // 2 for v in color)
+        + zero
+        + b"\x04"
+        + zero * 2
+    )
+    packed = zlib.compress(raw)
+    assert _decode_png_rgb(png(packed)) == (2, 5, [color[:3] * 2] * 5)
+    for bad in (
+        packed[:-1],
+        packed + packed,
+        zlib.compress(raw + b"x"),
+        zlib.compress(b"\x05" + raw[1:]),
+    ):
+        assert _decode_png_rgb(png(bad)) is None
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_project_creation_checks_access_before_reading_upload(
+    monkeypatch: pytest.MonkeyPatch,
+    queued: bool,
+) -> None:
+    calls = []
+
+    def deny(_conn: object, **kwargs: Any) -> None:
+        calls.append((kwargs["project_id"], kwargs["action"]))
+        raise HTTPException(403)
+
+    monkeypatch.setattr(simple_character_routes, "require_not_auditor", lambda *_a, **_k: None)
+    monkeypatch.setattr(simple_character_routes, "require_project_access", deny)
+    file = UploadFile(file=io.BytesIO(b"private"), filename="private.png")
+    storage = FakeStorageAdapter(provider="fake", bucket="deny")
+    args: dict[str, Any] = dict(
+        storage=storage, db=_FakeDb(), file=file, display_name=DISPLAY_NAME, project_id="other"
+    )
+    with pytest.raises(HTTPException) as exc:
+        if queued:
+            asyncio.run(
+                simple_character_routes.enqueue_project_simple_character(
+                    **args,
+                    idempotency_key="deny-upload",
+                    image_consent_version="2026-09-14-v1",
+                    image_consent_accepted=True,
+                )
+            )
+        else:
+            asyncio.run(
+                simple_character_routes.generate_simple_character(
+                    **args, provider=_RecordingProvider()
+                )
+            )
+    assert exc.value.status_code == 403
+    assert calls == [
+        ("other", "simple_character.task.create" if queued else "simple_character.create")
+    ]
+    assert file.file.tell() == 0 and not storage._objects
+
+
+@pytest.mark.parametrize(
+    ("name", "code"),
+    [(" ", "SIMPLE_CHARACTER_NAME_REQUIRED"), (DISPLAY_NAME, "SIMPLE_CHARACTER_IMAGE_TOO_LARGE")],
+)
+def test_queued_oversize_upload_without_declared_size(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    code: str,
+) -> None:
+    monkeypatch.setattr(simple_character_routes, "require_not_auditor", lambda *_a, **_k: None)
+    monkeypatch.setattr(simple_character_routes, "SIMPLE_UPLOAD_MAX_BYTES", 4)
+    monkeypatch.setattr(simple_character, "SIMPLE_UPLOAD_MAX_BYTES", 4)
+    storage = FakeStorageAdapter(provider="fake", bucket="limit")
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(
+            simple_character_routes.enqueue_global_simple_character(
+                db=_FakeDb(),
+                storage=storage,
+                file=UploadFile(file=io.BytesIO(b"12345")),
+                display_name=name,
+                idempotency_key="limit-upload",
+                image_consent_version="2026-09-14-v1",
+                image_consent_accepted=True,
+            )
+        )
+    assert exc.value.status_code == 422
+    assert exc.value.detail["code"] == code
+    assert not storage._objects
+
+
+def test_generation_reuses_crops_only_for_the_validated_picture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    crop = Mock(wraps=simple_character.crop_contact_sheet_views)
+    monkeypatch.setattr(simple_character, "crop_contact_sheet_views", crop)
+    generation = prepare_simple_character_generation(
+        source_content=contact_sheet_placeholder_png(b"input"),
+        source_content_type="image/png",
+        display_name=DISPLAY_NAME,
+        image_provider=_RecordingProvider(),  # type: ignore[arg-type]
+    )
+    assert len(replace(generation).cropped_views()) == 6
+    assert crop.call_count == 1
+    with pytest.raises(HTTPException) as exc:
+        replace(generation, contact_content=b"invalid").cropped_views()
+    assert exc.value.detail["code"] == "CONTACT_SHEET_PROVIDER_INVALID_OUTPUT"
+    assert crop.call_count == 2

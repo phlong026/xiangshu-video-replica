@@ -19,6 +19,7 @@ from typing import Annotated, Any, Literal, cast
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.admin_dates import utc_timestamp_sql
 from app.auth import AuthenticatedUser, CurrentUser, Database, ReadDatabase, ShortAuthUser
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection
@@ -66,89 +67,65 @@ class StudioStatsResponse(BaseModel):
     total_completed: int
 
 
+def _visible_tasks(actor: CurrentUser) -> tuple[str, tuple[object, ...]]:
+    # 生成任务按项目属主或独立批次创建者可见，口播只认任务属主。
+    generation_scope = oral_scope = ""
+    params: tuple[object, ...] = (actor.id,)
+    if actor.role in {"employee", "customer"}:
+        generation_scope = """
+            AND (project.owner_user_id = %s
+                 OR (batch.project_id IS NULL AND batch.created_by_user_id = %s))
+        """
+        oral_scope = "WHERE task.owner_user_id = %s"
+        params += (actor.id, actor.id, actor.id)
+    return (
+        f"""
+        SELECT task.id AS task_id, 'generation' AS task_kind, task.batch_id, batch.project_id,
+               COALESCE(project.name, batch.display_name, '') AS title,
+               COALESCE(NULLIF(batch.creation_kind, ''), 'replica') AS creation_kind,
+               task.updated_at AS completed_at, task.status,
+               (task.status IN ('FAILED','SUBMISSION_UNCERTAIN')
+                   OR task.archive_status = 'ARCHIVE_FAILED') AS failed
+        FROM generation_tasks AS task
+        JOIN generation_batches AS batch ON batch.id = task.batch_id
+        LEFT JOIN projects AS project ON project.id = batch.project_id
+        WHERE task.superseded_by_task_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM customer_batch_visibility AS visibility
+                          WHERE visibility.user_id = %s AND visibility.batch_id = task.batch_id)
+          {generation_scope}
+        UNION ALL
+        SELECT task.id, 'oral', NULL, NULL, COALESCE(task.title, ''), 'oral',
+               task.updated_at, task.status,
+               task.status IN ('FAILED','SUBMISSION_UNCERTAIN','ARCHIVE_FAILED')
+        FROM oral_tasks AS task
+        {oral_scope}
+    """,
+        params,
+    )
+
+
 def studio_task_stats(
     conn: BusinessConnection,
     *,
     actor: CurrentUser,
     now: datetime | None = None,
 ) -> StudioStatsResponse:
-    cutoff = utc_cutoff_for_beijing_day(now)
-    clauses = [
-        "task.superseded_by_task_id IS NULL",
-        "NOT EXISTS ("
-        "SELECT 1 FROM customer_batch_visibility AS visibility "
-        "WHERE visibility.user_id = %s AND visibility.batch_id = task.batch_id)",
-    ]
-    # Placeholder order mirrors the SQL text: the SELECT's cutoff comes first,
-    # then the visibility clause, then the optional owner clause.
-    parameters: list[object] = [cutoff, actor.id]
-    if actor.role in {"employee", "customer"}:
-        clauses.append(
-            "(project.owner_user_id = %s "
-            "OR (batch.project_id IS NULL AND batch.created_by_user_id = %s))"
-        )
-        parameters.extend([actor.id, actor.id])
-
-    generation_row = conn.execute(
+    visible, params = _visible_tasks(actor)
+    row = conn.execute(
         f"""
-        SELECT
-            COALESCE(SUM(CASE WHEN task.status = 'SUCCEEDED'
-                AND task.updated_at::timestamptz >= %s::timestamptz
-                THEN 1 ELSE 0 END), 0) AS today_completed,
-            COALESCE(SUM(CASE WHEN task.status IN ('SUBMITTING', 'RUNNING', 'ARCHIVING')
-                THEN 1 ELSE 0 END), 0) AS running,
-            COALESCE(SUM(CASE WHEN task.status IN ('PENDING', 'QUEUED')
-                THEN 1 ELSE 0 END), 0) AS queued,
-            COALESCE(SUM(CASE WHEN task.status = 'FAILED'
-                OR task.status = 'SUBMISSION_UNCERTAIN'
-                OR task.archive_status = 'ARCHIVE_FAILED'
-                THEN 1 ELSE 0 END), 0) AS needs_attention,
-            COALESCE(SUM(CASE WHEN task.status = 'SUCCEEDED'
-                THEN 1 ELSE 0 END), 0) AS total_completed
-        FROM generation_tasks AS task
-        JOIN generation_batches AS batch ON batch.id = task.batch_id
-        LEFT JOIN projects AS project ON project.id = batch.project_id
-        WHERE {" AND ".join(clauses)}
+        WITH visible AS ({visible})
+        SELECT count(*) FILTER (WHERE status = 'SUCCEEDED'
+                   AND completed_at::timestamptz >= %s::timestamptz) AS today_completed,
+               count(*) FILTER (WHERE status IN ('SUBMITTING','RUNNING','ARCHIVING')) AS running,
+               count(*) FILTER (WHERE status = 'QUEUED'
+                   OR (task_kind = 'generation' AND status = 'PENDING')) AS queued,
+               count(*) FILTER (WHERE failed) AS needs_attention,
+               count(*) FILTER (WHERE status = 'SUCCEEDED') AS total_completed
+        FROM visible
         """,
-        tuple(parameters),
+        (*params, utc_cutoff_for_beijing_day(now)),
     ).fetchone()
-    oral_clauses: list[str] = []
-    oral_parameters: list[object] = [cutoff]
-    if actor.role in {"employee", "customer"}:
-        oral_clauses.append("owner_user_id = %s")
-        oral_parameters.append(actor.id)
-    oral_where = f"WHERE {' AND '.join(oral_clauses)}" if oral_clauses else ""
-    oral_row = conn.execute(
-        f"""
-        SELECT
-            COALESCE(SUM(CASE WHEN status = 'SUCCEEDED'
-                AND updated_at::timestamptz >= %s::timestamptz
-                THEN 1 ELSE 0 END), 0) AS today_completed,
-            COALESCE(SUM(CASE WHEN status IN ('SUBMITTING', 'RUNNING', 'ARCHIVING')
-                THEN 1 ELSE 0 END), 0) AS running,
-            COALESCE(SUM(CASE WHEN status = 'QUEUED'
-                THEN 1 ELSE 0 END), 0) AS queued,
-            COALESCE(SUM(CASE WHEN status IN (
-                'FAILED', 'SUBMISSION_UNCERTAIN', 'ARCHIVE_FAILED'
-            ) THEN 1 ELSE 0 END), 0) AS needs_attention,
-            COALESCE(SUM(CASE WHEN status = 'SUCCEEDED'
-                THEN 1 ELSE 0 END), 0) AS total_completed
-        FROM oral_tasks
-        {oral_where}
-        """,
-        tuple(oral_parameters),
-    ).fetchone()
-
-    def combined(field: str) -> int:
-        return int(generation_row[field]) + int(oral_row[field])
-
-    return StudioStatsResponse(
-        today_completed=combined("today_completed"),
-        running=combined("running"),
-        queued=combined("queued"),
-        needs_attention=combined("needs_attention"),
-        total_completed=combined("total_completed"),
-    )
+    return StudioStatsResponse.model_validate(dict(row))
 
 
 @router.get("/studio/stats", response_model=StudioStatsResponse)
@@ -211,14 +188,6 @@ class StudioAnalyticsResponse(BaseModel):
 _RECENT_WORKS_CAP = 20
 
 
-def _utc_moment(value: str) -> datetime:
-    """UTC 文本时间戳（SQLite 文本 / PG 文本或 datetime 序列化）→ UTC 时刻。"""
-    moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return moment.astimezone(UTC)
-
-
 def studio_analytics(
     conn: BusinessConnection,
     *,
@@ -234,202 +203,92 @@ def studio_analytics(
     """
     days = max(1, min(int(days), 90))
     moment = now or datetime.now(tz=UTC)
-    stats = studio_task_stats(conn, actor=actor, now=moment)
     start_day = moment.astimezone(_BEIJING_TZ).date() - timedelta(days=days - 1)
-    range_start = (
-        datetime(start_day.year, start_day.month, start_day.day, tzinfo=_BEIJING_TZ)
-        .astimezone(UTC)
-        .strftime(_CUTOFF_FORMAT)
-    )
-
-    clauses = [
-        "task.superseded_by_task_id IS NULL",
-        "NOT EXISTS ("
-        "SELECT 1 FROM customer_batch_visibility AS visibility "
-        "WHERE visibility.user_id = %s AND visibility.batch_id = task.batch_id)",
-    ]
-    # 占位符顺序随 SQL 文本：可见性 → 归属（可选）→ 窗口起点。
-    parameters: list[object] = [actor.id]
-    if actor.role in {"employee", "customer"}:
-        clauses.append(
-            "(project.owner_user_id = %s "
-            "OR (batch.project_id IS NULL AND batch.created_by_user_id = %s))"
+    range_start = datetime.combine(start_day, datetime.min.time(), tzinfo=_BEIJING_TZ)
+    visible, params = _visible_tasks(actor)
+    # 旧窗口和今日总数沿用 PG 的原始比较，分桶与排序按 UTC 解释无偏移文本。
+    finished_at = utc_timestamp_sql("time_text")
+    # 只对最近成片查账本。两类任务允许同号，且同一任务只认最后一轮预留。
+    row = conn.execute(
+        f"""
+        WITH visible AS ({visible}),
+        normalized AS (
+            SELECT *, btrim(completed_at, E' \\t\\n\\r\\f' || chr(11)) AS time_text
+            FROM visible WHERE completed_at::timestamptz >= %s::timestamptz
+        ), windowed AS (
+            SELECT *, {finished_at} AS finished_at,
+                   ({finished_at} AT TIME ZONE INTERVAL '+08:00')::date AS day
+            FROM normalized
+        ), recent AS (
+            SELECT task_id, task_kind, batch_id, project_id, title, creation_kind, completed_at,
+                   finished_at
+            FROM windowed WHERE status = 'SUCCEEDED'
+            ORDER BY finished_at DESC, task_id COLLATE "C", task_kind LIMIT %s
+        ), reserves AS (
+            SELECT 'generation' AS task_kind, task_id, billing_round, -available_delta AS cost
+            FROM wallet_transactions WHERE type = 'RESERVE' AND task_id IS NOT NULL
+            UNION ALL
+            SELECT 'oral', oral_task_id, billing_round, -available_delta
+            FROM wallet_transactions WHERE type = 'RESERVE' AND oral_task_id IS NOT NULL
+        ), works AS (
+            SELECT DISTINCT ON (task_kind, task_id) recent.*, reserves.cost AS cost_credits
+            FROM recent LEFT JOIN reserves USING (task_kind, task_id)
+            ORDER BY task_kind, task_id, reserves.billing_round DESC
+        ), daily AS (
+            SELECT day, count(*) FILTER (WHERE status = 'SUCCEEDED') AS completed,
+                   count(*) FILTER (WHERE failed) AS failed
+            FROM windowed GROUP BY day
+        ), kinds AS (
+            SELECT creation_kind AS kind, count(*) AS completed
+            FROM windowed WHERE status = 'SUCCEEDED' GROUP BY creation_kind
+        ), totals AS (
+            SELECT count(*) FILTER (WHERE status = 'SUCCEEDED'
+                   AND completed_at::timestamptz >= %s::timestamptz) AS today_completed,
+                   count(*) FILTER (WHERE status = 'SUCCEEDED') AS total_completed,
+                   count(DISTINCT batch_id) FILTER (WHERE status = 'SUCCEEDED') AS total_batches
+            FROM visible
         )
-        parameters.extend([actor.id, actor.id])
-    clauses.append("task.updated_at::timestamptz >= %s::timestamptz")
-    parameters.append(range_start)
-
-    generation_rows = conn.execute(
-        f"""
-        SELECT task.id, task.batch_id, task.status, task.updated_at,
-               task.archive_status, batch.creation_kind, batch.project_id,
-               COALESCE(project.name, batch.display_name, '') AS project_name,
-               (
-                   SELECT -wt.available_delta
-                   FROM wallet_transactions AS wt
-                   WHERE wt.task_id = task.id AND wt.type = 'RESERVE'
-                   ORDER BY wt.billing_round DESC
-                   LIMIT 1
-               ) AS cost_credits
-        FROM generation_tasks AS task
-        JOIN generation_batches AS batch ON batch.id = task.batch_id
-        LEFT JOIN projects AS project ON project.id = batch.project_id
-        WHERE {" AND ".join(clauses)}
+        SELECT totals.*,
+               count(DISTINCT batch_id) FILTER (WHERE day = %s) AS today_batches,
+               count(DISTINCT batch_id) AS range_batches,
+               count(*) FILTER (WHERE task_kind = 'generation') AS generation_outputs,
+               count(*) FILTER (WHERE task_kind = 'oral') AS oral_outputs,
+               (SELECT jsonb_agg(daily) FROM daily) AS daily,
+               (SELECT jsonb_agg(kinds ORDER BY completed DESC, kind COLLATE "C")
+                   FROM kinds) AS kinds,
+               (SELECT jsonb_agg(to_jsonb(works) - 'finished_at'
+                       ORDER BY finished_at DESC, task_id COLLATE "C", task_kind)
+                   FROM works) AS works
+        FROM totals LEFT JOIN windowed ON status = 'SUCCEEDED'
+        GROUP BY totals.today_completed, totals.total_completed, totals.total_batches
         """,
-        tuple(parameters),
-    ).fetchall()
-
-    oral_clauses = ["task.updated_at::timestamptz >= %s::timestamptz"]
-    oral_parameters: list[object] = [range_start]
-    if actor.role in {"employee", "customer"}:
-        oral_clauses.append("task.owner_user_id = %s")
-        oral_parameters.append(actor.id)
-    oral_rows = conn.execute(
-        f"""
-        SELECT task.id, task.status, task.updated_at, task.title,
-               (
-                   SELECT -wt.available_delta
-                   FROM wallet_transactions AS wt
-                   WHERE wt.oral_task_id = task.id AND wt.type = 'RESERVE'
-                   ORDER BY wt.billing_round DESC
-                   LIMIT 1
-               ) AS cost_credits
-        FROM oral_tasks AS task
-        WHERE {" AND ".join(oral_clauses)}
-        """,
-        tuple(oral_parameters),
-    ).fetchall()
-
-    total_batch_clauses = [
-        "task.status = 'SUCCEEDED'",
-        "task.superseded_by_task_id IS NULL",
-        "NOT EXISTS ("
-        "SELECT 1 FROM customer_batch_visibility AS visibility "
-        "WHERE visibility.user_id = %s AND visibility.batch_id = task.batch_id)",
-    ]
-    total_batch_parameters: list[object] = [actor.id]
-    if actor.role in {"employee", "customer"}:
-        total_batch_clauses.append(
-            "(project.owner_user_id = %s "
-            "OR (batch.project_id IS NULL AND batch.created_by_user_id = %s))"
-        )
-        total_batch_parameters.extend([actor.id, actor.id])
-    total_batch_row = conn.execute(
-        f"""
-        SELECT COUNT(DISTINCT task.batch_id) AS completed_batches
-        FROM generation_tasks AS task
-        JOIN generation_batches AS batch ON batch.id = task.batch_id
-        LEFT JOIN projects AS project ON project.id = batch.project_id
-        WHERE {" AND ".join(total_batch_clauses)}
-        """,
-        tuple(total_batch_parameters),
+        (
+            *params,
+            range_start.astimezone(UTC).strftime(_CUTOFF_FORMAT),
+            _RECENT_WORKS_CAP,
+            utc_cutoff_for_beijing_day(moment),
+            moment.astimezone(_BEIJING_TZ).date(),
+        ),
     ).fetchone()
-
-    range_generation_outputs = 0
-    range_oral_outputs = 0
-    today_generation_batches: set[str] = set()
-    range_generation_batches: set[str] = set()
-    completed_by_day: dict[str, int] = {}
-    failed_by_day: dict[str, int] = {}
-    completed_by_kind: dict[str, int] = {}
-    works: list[tuple[datetime, str, StudioAnalyticsWorkItem]] = []
-    for row in generation_rows:
-        status = str(row["status"])
-        completed_at = _utc_moment(str(row["updated_at"]))
-        day_label = completed_at.astimezone(_BEIJING_TZ).date().isoformat()
-        if status in {"FAILED", "SUBMISSION_UNCERTAIN"} or str(row["archive_status"]) == (
-            "ARCHIVE_FAILED"
-        ):
-            failed_by_day[day_label] = failed_by_day.get(day_label, 0) + 1
-        if status in {"FAILED", "SUBMISSION_UNCERTAIN"}:
-            continue
-        if status != "SUCCEEDED":
-            continue
-        range_generation_outputs += 1
-        batch_id = str(row["batch_id"])
-        range_generation_batches.add(batch_id)
-        if day_label == moment.astimezone(_BEIJING_TZ).date().isoformat():
-            today_generation_batches.add(batch_id)
-        completed_by_day[day_label] = completed_by_day.get(day_label, 0) + 1
-        kind = str(row["creation_kind"] or "replica")
-        completed_by_kind[kind] = completed_by_kind.get(kind, 0) + 1
-        cost_raw = row["cost_credits"]
-        works.append(
-            (
-                completed_at,
-                str(row["id"]),
-                StudioAnalyticsWorkItem(
-                    task_id=str(row["id"]),
-                    task_kind="generation",
-                    batch_id=batch_id,
-                    project_id=(None if row["project_id"] is None else str(row["project_id"])),
-                    title=str(row["project_name"] or ""),
-                    creation_kind=kind,
-                    completed_at=str(row["updated_at"]),
-                    cost_credits=int(cost_raw) if cost_raw is not None else None,
-                ),
-            )
-        )
-    for row in oral_rows:
-        status = str(row["status"])
-        completed_at = _utc_moment(str(row["updated_at"]))
-        day_label = completed_at.astimezone(_BEIJING_TZ).date().isoformat()
-        if status in {"FAILED", "SUBMISSION_UNCERTAIN", "ARCHIVE_FAILED"}:
-            failed_by_day[day_label] = failed_by_day.get(day_label, 0) + 1
-            continue
-        if status != "SUCCEEDED":
-            continue
-        range_oral_outputs += 1
-        completed_by_day[day_label] = completed_by_day.get(day_label, 0) + 1
-        completed_by_kind["oral"] = completed_by_kind.get("oral", 0) + 1
-        cost_raw = row["cost_credits"]
-        works.append(
-            (
-                completed_at,
-                str(row["id"]),
-                StudioAnalyticsWorkItem(
-                    task_id=str(row["id"]),
-                    task_kind="oral",
-                    batch_id=None,
-                    project_id=None,
-                    title=str(row["title"] or ""),
-                    creation_kind="oral",
-                    completed_at=str(row["updated_at"]),
-                    cost_credits=int(cost_raw) if cost_raw is not None else None,
-                ),
-            )
-        )
-    # 最近成片：完成时刻倒序，同一时刻按任务编号稳定排序，截断到看板表格容量。
-    works.sort(key=lambda item: (-item[0].timestamp(), item[1]))
-    daily = [
-        StudioAnalyticsDay(
-            day=(start_day + timedelta(days=offset)).isoformat(),
-            completed=completed_by_day.get((start_day + timedelta(days=offset)).isoformat(), 0),
-            failed=failed_by_day.get((start_day + timedelta(days=offset)).isoformat(), 0),
-        )
-        for offset in range(days)
-    ]
-    kind_breakdown = [
-        StudioAnalyticsKindCount(kind=kind, completed=count)
-        for kind, count in sorted(completed_by_kind.items(), key=lambda item: (-item[1], item[0]))
-    ]
-    range_completed = range_generation_outputs + range_oral_outputs
+    daily = {item["day"]: StudioAnalyticsDay(**item) for item in row["daily"] or []}
+    days_in_range = [(start_day + timedelta(days=i)).isoformat() for i in range(days)]
     return StudioAnalyticsResponse(
         range_days=days,
         generated_at=moment.isoformat(),
-        today_completed=stats.today_completed,
-        range_completed=range_completed,
-        total_completed=stats.total_completed,
-        today_generation_batches=len(today_generation_batches),
-        range_generation_batches=len(range_generation_batches),
-        total_generation_batches=(
-            int(total_batch_row["completed_batches"]) if total_batch_row is not None else 0
-        ),
-        range_generation_outputs=range_generation_outputs,
-        range_oral_outputs=range_oral_outputs,
-        daily=daily,
-        kind_breakdown=kind_breakdown,
-        recent_works=[item for _, _, item in works[:_RECENT_WORKS_CAP]],
+        today_completed=row["today_completed"],
+        range_completed=row["generation_outputs"] + row["oral_outputs"],
+        total_completed=row["total_completed"],
+        today_generation_batches=row["today_batches"],
+        range_generation_batches=row["range_batches"],
+        total_generation_batches=row["total_batches"],
+        range_generation_outputs=row["generation_outputs"],
+        range_oral_outputs=row["oral_outputs"],
+        daily=[
+            daily.get(day) or StudioAnalyticsDay(day=day, completed=0, failed=0)
+            for day in days_in_range
+        ],
+        kind_breakdown=[StudioAnalyticsKindCount(**item) for item in row["kinds"] or []],
+        recent_works=[StudioAnalyticsWorkItem(**item) for item in row["works"] or []],
     )
 
 

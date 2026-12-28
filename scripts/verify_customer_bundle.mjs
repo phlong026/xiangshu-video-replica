@@ -325,7 +325,11 @@ function countNeedleFiles(textArtifacts, needles) {
 // ─────────────────────────────────────────────────────────────────────────────
 const REQUIRED_CUSTOMER_CSS_NEEDLES = Object.freeze([
   ".customer-access", // 账户屏样式锚点
-  ".stage-block", // 拆解工作台老组件样式锚点
+  // 只检查在用的布局，避免已退役的容器规则掩盖深创作面板缺样式。
+  ".projects-page{",
+  ".task-records-layout{",
+  ".first-frame-selection{",
+  ".shot-table{",
   ".recharge-dialog", // 客户充值弹窗样式锚点（收款主链路）
 ]);
 const FORBIDDEN_CUSTOMER_CSS_NEEDLE = ".admin-";

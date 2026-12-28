@@ -719,25 +719,47 @@ def test_revoke_session_rejects_stale_epoch_and_auditor(client: TestClient):
 
 
 @pytest.mark.pg
-def test_list_customer_sessions_returns_live_session(client: TestClient):
-    """The 029 model: one live session row per user with its device columns."""
-    _admin_session(client)
-    response = client.get(SESSIONS_PATH.format(user_id="customer_u"))
-    assert response.status_code == 200
-    data = response.json()
-    assert data["total"] == 1
-    assert data["limit"] == 20
-    assert data["offset"] == 0
-    item = data["items"][0]
-    assert item["session_id"] == "session-1"
-    assert item["user_id"] == "customer_u"
-    assert item["username"] == "customer_u"
-    assert item["device_id"] == "device-1"
-    assert item["session_epoch"] == 3
-    assert item["device_name"] == "测试设备"
-    assert item["platform"] == "windows"
-    assert item["slot_no"] == 1
-    assert item["device_status"] == "BOUND"
+@pytest.mark.parametrize("actor", ["admin_u", "auditor_u"])
+def test_list_customer_sessions_returns_live_session(
+    client: TestClient, route_state: str, actor: str
+) -> None:
+    _admin_session(client, actor)
+    with psycopg.connect(route_state) as conn:
+        conn.execute(
+            "UPDATE customer_session_state SET created_at='2026-08-01T00:00:00+00:00', "
+            "last_heartbeat_at=NULL, updated_at=NULL, last_seen_at=NULL"
+        )
+    item = {
+        "session_id": "session-1",
+        "user_id": "customer_u",
+        "username": "customer_u",
+        "device_id": "device-1",
+        "session_epoch": 3,
+        "lease_until": "2099-06-01T00:00:00+00:00",
+        "last_heartbeat_at": "",
+        "created_at": "2026-08-01T00:00:00+00:00",
+        "updated_at": "",
+        "device_name": "测试设备",
+        "platform": "windows",
+        "slot_no": 1,
+        "device_status": "BOUND",
+    }
+    live = "/api/control/customer-sessions/live"
+    customer = SESSIONS_PATH.format(user_id="customer_u")
+    for path in (live, customer):
+        response = client.get(path)
+        assert response.status_code == 200
+        page = {"items": [item], "total": 1, "limit": 20, "offset": 0}
+        assert response.json() == page
+        capped = client.get(path, params={"limit": 101, "offset": -1})
+        assert capped.json() == {**page, "limit": 100}
+        empty = {**page, "items": []}
+        assert client.get(path, params={"limit": 0}).json() == {**empty, "limit": 0}
+        assert client.get(path, params={"offset": 1}).json() == {**empty, "offset": 1}
+        assert client.get(path, params={"limit": "bad"}).status_code == 422
+    assert client.get(live, params={"keyword": "  CUSTOMER USER  "}).json()["items"] == [item]
+    assert client.get(live, params={"keyword": "missing"}).json()["total"] == 0
+    assert client.get(customer, params={"status": "bound"}).json()["total"] == 0
 
 
 @pytest.mark.pg
@@ -2392,14 +2414,27 @@ def test_live_sessions_overview_lists_all_users_sessions(client: TestClient):
             "'session-tok-digest-3', 1, '1999-01-01T00:00:00+00:00', "
             "'2000-01-01T00:00:00+00:00')"
         )
+        # 同时间的会话按编号稳定排序，单客户视图不能带出另一个账号。
+        conn.execute(
+            "UPDATE customer_session_state SET created_at='2026-08-01T00:00:00+00:00' "
+            "WHERE session_id IN ('session-1', 'session-2')"
+        )
         conn.commit()
 
     response = client.get("/api/control/customer-sessions/live")
     assert response.status_code == 200, response.text
     data = response.json()
-    session_ids = {item["session_id"] for item in data["items"]}
-    assert session_ids == {"session-1", "session-2"}
+    assert [item["session_id"] for item in data["items"]] == ["session-1", "session-2"]
     assert data["total"] == 2
+    for offset, expected in enumerate(("session-1", "session-2")):
+        page = client.get(
+            "/api/control/customer-sessions/live", params={"limit": 1, "offset": offset}
+        ).json()
+        assert page["total"] == 2
+        assert [item["session_id"] for item in page["items"]] == [expected]
+    customer = client.get(SESSIONS_PATH.format(user_id="customer_u")).json()
+    assert customer["total"] == 1
+    assert [item["session_id"] for item in customer["items"]] == ["session-1"]
 
     # 未登录（新 client、无会话 Cookie）一律 401，与单客户视图同一道门。
     from fastapi import FastAPI as _FastAPI
@@ -6771,3 +6806,62 @@ def test_admin_link_import_skips_archive_when_platform_slot_busy(
             == 1
         )
         assert raw.execute("SELECT id FROM viral_refresh_tasks").fetchall() == [("busy-task",)]
+
+
+def test_admin_list_contracts_preserve_public_fields() -> None:
+    from app.admin_audit_routes import router as audit
+    from app.admin_session_routes import router as sessions
+
+    app = FastAPI()
+    app.include_router(sessions)
+    app.include_router(audit)
+    schema = app.openapi()
+    models = schema["components"]["schemas"]
+    for path, item in (
+        ("/api/control/customer-sessions/live", "CustomerSessionListItem"),
+        ("/api/control/customers/{user_id}/sessions", "CustomerSessionListItem"),
+        ("/api/control/audit-log", "AuditLogItem"),
+    ):
+        content = schema["paths"][path]["get"]["responses"]["200"]["content"]
+        page = models[content["application/json"]["schema"]["$ref"].split("/")[-1]]
+        assert set(page["required"]) == {"items", "total", "limit", "offset"}
+        assert page["properties"]["items"]["items"]["$ref"] == f"#/components/schemas/{item}"
+    assert set(models["CustomerSessionListItem"]["properties"]) == {
+        "session_id",
+        "user_id",
+        "username",
+        "device_id",
+        "session_epoch",
+        "lease_until",
+        "last_heartbeat_at",
+        "created_at",
+        "updated_at",
+        "device_name",
+        "platform",
+        "slot_no",
+        "device_status",
+    }
+    assert set(models["AuditLogItem"]["properties"]) == {
+        "event_id",
+        "event_type",
+        "actor_user_id",
+        "actor_username",
+        "target_user_id",
+        "target_username",
+        "source_document_type",
+        "source_document_ref",
+        "reason",
+        "request_id",
+        "created_at",
+        "change_subject",
+        "old_unit_price_fen",
+        "new_unit_price_fen",
+        "change_detail",
+        "sensitive",
+        "target_company_name",
+        "event_label",
+        "event_group",
+        "event_group_label",
+        "target_label",
+        "change_summary",
+    }

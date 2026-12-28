@@ -45,7 +45,8 @@ _GATE_CALLERS: dict[str, str] = {
     "first_frames.py": "delete_object_outside_content_namespace",
     "image_tasks.py": "delete_object_if_unreferenced",
     "generation_worker.py": "delete_object_if_unreferenced",
-    "oral.py": "delete_object_outside_content_namespace",
+    # 头像转码产物可能已被并发请求引用，未提交的成片和试听文件由工作进程清理。
+    "oral.py": "delete_object_if_unreferenced",
     "oral_worker.py": "delete_object_outside_content_namespace",
     "rbac_routes.py": "delete_object_if_unreferenced",
     "script_from_audio.py": "delete_object_outside_content_namespace",

@@ -8,8 +8,9 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
+from app.billing_catalog import VIDEO_SERVICES
 from app.db_portable import BusinessConnection
-from app.usage_billing import finish_operation
+from app.usage_billing import finish_operation, latest_operation
 
 
 def record_evidence(
@@ -61,6 +62,20 @@ def record_evidence(
         ).fetchone()  # noqa: S608 - fixed table map
         if task is None or task["status"] != "SUCCEEDED":
             raise HTTPException(409, detail="任务尚未成功交付，不能按成功扣费")
+        services: tuple[str, ...]
+        if service in VIDEO_SERVICES:
+            owner = conn.execute(
+                "SELECT created_by_user_id FROM generation_batches WHERE id=%s", (task["batch_id"],)
+            ).fetchone()[0]
+            services = VIDEO_SERVICES
+        else:
+            owner = task["owner_user_id" if service == "oral" else "created_by_user_id"]
+            services = (service,)
+        current = latest_operation(
+            conn, str(operation["source_id"]), services=services, user_id=str(owner)
+        )
+        if current is None or current["id"] != operation_id or current["state"] != "PENDING":
+            raise HTTPException(409, detail="计费单与任务归属或当前轮次不符，请刷新查看")
         value = task[column]
         if service == "asr":
             payload = json.loads(str(value or "{}"))

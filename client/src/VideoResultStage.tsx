@@ -8,6 +8,10 @@ import {
   type GenerationTaskSummary,
   type VideoDownloadResult,
 } from "./api";
+import { hasGenerationResultSource } from "./studio/taskResults";
+
+export { hasGenerationResultSource };
+
 import { formatTaskStatus } from "./taskStatusLabels";
 import { VideoPreview } from "./VideoPreview";
 
@@ -904,24 +908,19 @@ type TaskOutcome =
   | "needs_attention"
   | "superseded";
 
-export function hasGenerationResultSource(
-  task: Pick<
-    GenerationTask,
-    "direct_result_available" | "result_asset_id" | "archive_status"
-  >,
-): boolean {
-  return Boolean(
-    task.direct_result_available ||
-      (task.result_asset_id && task.archive_status === "ARCHIVED"),
-  );
-}
-
 // Legacy quality flags are audit facts, not failed deliveries. Only normalize
 // a complete task snapshot; a truncated history page must keep server status.
 export function generationBatchDisplayStatus(batch: {
   status: string;
   quantity: number;
-  tasks: GenerationTaskSummary[];
+  tasks: readonly Pick<
+    GenerationTaskSummary,
+    | "status"
+    | "superseded_by_task_id"
+    | "archive_status"
+    | "result_asset_id"
+    | "direct_result_available"
+  >[];
 }): string {
   const tasks = batch.tasks.filter((task) => !task.superseded_by_task_id);
   if (tasks.length !== batch.quantity || tasks.length === 0)

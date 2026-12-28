@@ -11,18 +11,13 @@
 
 from __future__ import annotations
 
-import json
-import uuid
-
 import psycopg
 from fastapi import APIRouter, Request, Response
 from pydantic import Field
 
 from app.admin_auth_routes import AdminReader, SettingsWriter
-from app.admin_customer_routes import _write_with_idempotency
+from app.admin_write_contract import AdminService, write_admin_audit
 from app.admin_write_contract import AdminWriteContract as AdminWriteRequest
-from app.admin_write_contract import http_error as _http
-from app.db_pg import MissingDatabaseConfigError, pg_transaction
 from app.uncertain_auto_reopen import (
     UncertainAutoReopenParams,
     read_uncertain_auto_reopen_params,
@@ -50,14 +45,14 @@ def _response(params: UncertainAutoReopenParams) -> dict[str, object]:
     return {**params, "rule": PARAMS_RULE}
 
 
+_service = AdminService(_UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE)
+
+
 @router.get("/uncertain-auto-reopen")
 def get_uncertain_auto_reopen(actor: AdminReader) -> dict[str, object]:
     del actor
-    try:
-        with pg_transaction() as conn:
-            return _response(read_uncertain_auto_reopen_params(conn))
-    except (RuntimeError, MissingDatabaseConfigError) as exc:
-        raise _http(503, _UNAVAILABLE_CODE, _UNAVAILABLE_MESSAGE) from exc
+    with _service.transaction() as conn:
+        return _response(read_uncertain_auto_reopen_params(conn))
 
 
 @router.put("/uncertain-auto-reopen")
@@ -77,27 +72,22 @@ def update_uncertain_auto_reopen(
             "uncertain_auto_reopen_max = EXCLUDED.uncertain_auto_reopen_max",
             (body.threshold_minutes, body.max_reopens),
         )
-        conn.execute(
-            "INSERT INTO audit_logs (id, actor_user_id, action, entity_type, "
-            "entity_id, metadata_json) VALUES (%s,%s,'uncertain.auto_reopen_params.update',"
-            "'runtime_settings','uncertain_auto_reopen',%s)",
-            (
-                str(uuid.uuid4()),
-                actor.user_id,
-                json.dumps(
-                    {
-                        "before": before,
-                        "after": {
-                            "threshold_minutes": body.threshold_minutes,
-                            "max_reopens": body.max_reopens,
-                        },
-                        "reason": body.reason.strip(),
-                        "request_id": request_id,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-            ),
+        write_admin_audit(
+            conn,
+            actor_user_id=actor.user_id,
+            action="uncertain.auto_reopen_params.update",
+            entity_type="runtime_settings",
+            entity_id="uncertain_auto_reopen",
+            metadata={
+                "before": before,
+                "after": {
+                    "threshold_minutes": body.threshold_minutes,
+                    "max_reopens": body.max_reopens,
+                },
+                "reason": body.reason.strip(),
+                "request_id": request_id,
+            },
+            compact=True,
         )
         return {
             **_response(
@@ -109,13 +99,4 @@ def update_uncertain_auto_reopen(
             "request_id": request_id,
         }
 
-    return _write_with_idempotency(
-        request,
-        response,
-        actor,
-        body,
-        business,
-        success_status=200,
-        unavailable_code=_UNAVAILABLE_CODE,
-        unavailable_message=_UNAVAILABLE_MESSAGE,
-    )
+    return _service.write(request, response, actor, body, business)

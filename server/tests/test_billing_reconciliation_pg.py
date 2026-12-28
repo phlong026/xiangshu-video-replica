@@ -251,6 +251,21 @@ def test_console_queues_video_receipt_without_touching_frozen_credits(reconcile_
             == "PENDING"
         )
 
+        # 旧版队列可能以其他人的同号预留记录为依据，读写必须同时拒绝。
+        with psycopg.connect(reconcile_db) as raw:
+            raw.execute("UPDATE billing_reconciliation_items SET owner_user_id='verify-admin'")
+        mismatched = client.get(
+            "/api/control/billing-reconciliation/queue", headers=headers
+        ).json()["items"][0]
+        denied = client.post(
+            path, headers={**headers, "Idempotency-Key": "video-verify-wrong"}, json=payload
+        )
+        assert (
+            mismatched["can_verify_generation"],
+            mismatched["generation_check_status"],
+            denied.status_code,
+        ) == (False, None, 409)
+
     with psycopg.connect(reconcile_db) as conn:
         assert conn.execute(
             "SELECT state FROM billing_operations WHERE id='verify_bill'"
@@ -590,3 +605,82 @@ def test_recheck_cap_stops_rechecking(reconcile_db: str, monkeypatch: pytest.Mon
     assert rows["video_cap"]["state"] == "RESOLVED"
     assert rows["video_cap"]["resolution"] == "AUTO_TERMINAL_CANCELLED"
     assert int(rows["video_cap"]["check_count"]) == 1
+
+
+def test_scoped_billing_orphan_does_not_inherit_video_details(reconcile_db: str) -> None:
+    _reset(reconcile_db)
+    _seed_video_task(reconcile_db, task_id="same", status="SUCCEEDED", seconds=None)
+    _seed_pending_operation(reconcile_db, operation_id="op", service="asr", source_id="same")
+    with psycopg.connect(reconcile_db) as raw:
+        assert enqueue_stuck_billing_operations(BusinessConnection.postgres(raw)) == 1
+        reason, detail = raw.execute(
+            "SELECT reason,detail_json::text FROM billing_reconciliation_items "
+            "WHERE billing_operation_id='op'"
+        ).fetchone()
+        assert reason == "ORPHAN_SOURCE_MISSING"
+        assert json.loads(detail) == {}
+
+
+def test_scoped_billing_protected_first_frame_cannot_use_failed_video(reconcile_db: str) -> None:
+    from app.usage_billing import finalize_pending_operation, reconcile_operations
+
+    _reset(reconcile_db)
+    _seed_video_task(reconcile_db, task_id="same", status="FAILED", seconds=None)
+    _seed_pending_operation(
+        reconcile_db, operation_id="op", service="first_frame", source_id="same"
+    )
+    with psycopg.connect(reconcile_db) as raw:
+        raw.execute("""
+            INSERT INTO first_frame_tasks(id,created_by_user_id,project_id,idempotency_key,
+                request_hash,request_json,status)
+            VALUES ('same','user_1','proj_same','ff','hash','{}','SUBMISSION_UNCERTAIN');
+            INSERT INTO replica_pipeline_tasks(id,owner_user_id,project_id,platform,video_id,
+                request_hash,status,stage,idempotency_key,next_poll_at,first_frame_task_id,stage_detail)
+            VALUES ('pipeline','user_1','proj_same','upload','asset','hash','FIRST_FRAMING',
+                'first_frame','receipt',now(),'same','{"totalAuthorization":{}}')
+        """)
+        conn = BusinessConnection.postgres(raw)
+        assert reconcile_operations(conn) == 0
+        assert not finalize_pending_operation(
+            conn, operation_id="op", service="first_frame", source_id="same"
+        )
+        assert (
+            raw.execute("SELECT state FROM billing_operations WHERE id='op'").fetchone()[0]
+            == "PENDING"
+        )
+        assert raw.execute("SELECT count(*) FROM wallet_transactions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("state", ["BATCH", "OPEN", "ESCALATED"])
+def test_same_number_reconciliation_is_unique_per_operation(reconcile_db: str, state: str) -> None:
+    _reset(reconcile_db)
+    _seed_pending_operation(reconcile_db, operation_id="first", service="asr", source_id="shared")
+    with psycopg.connect(reconcile_db) as raw:
+        conn = BusinessConnection.postgres(raw)
+        if state != "BATCH":
+            assert enqueue_stuck_billing_operations(conn) == 1
+            raw.execute("UPDATE billing_reconciliation_items SET state=%s", (state,))
+        raw.execute("""
+            INSERT INTO users(id, username, display_name, role) VALUES ('other','other','O','user');
+            INSERT INTO billing_operations(id,user_id,service,module,source_id,billing_round,
+                pricing_snapshot_json,unit,budget_units,reserved_credits,state,created_at)
+            SELECT 'second','other',service,module,source_id,billing_round,
+                pricing_snapshot_json,unit,budget_units,0,state,created_at
+            FROM billing_operations WHERE id='first'
+        """)
+        raw.commit()
+        if state == "BATCH":
+            assert enqueue_stuck_billing_operations(conn) == 2
+        else:
+            with psycopg.connect(reconcile_db) as concurrent:
+                concurrent.execute("SELECT id FROM billing_operations WHERE id='first' FOR UPDATE")
+                assert enqueue_stuck_billing_operations(conn, limit=1) == 1
+        assert enqueue_stuck_billing_operations(conn) == 0
+        rows = raw.execute(
+            "SELECT billing_operation_id,owner_user_id,state FROM billing_reconciliation_items "
+            "ORDER BY billing_operation_id"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("first", "user_1", "OPEN" if state == "BATCH" else state),
+            ("second", "other", "OPEN"),
+        ]

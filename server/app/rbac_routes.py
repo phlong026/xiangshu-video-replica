@@ -449,6 +449,54 @@ def write_login_failure(
     conn.commit()
 
 
+# 范围和分页只选择项目，随后列表和详情按同一规则读取最新素材与分析任务。
+_PROJECT_SOURCE = "SELECT id, owner_user_id, name, status, created_at FROM projects"
+_PROJECT_STATE = """
+    SELECT p.id, p.owner_user_id, p.name, p.status,
+        ref.id AS reference_asset_id,
+        CASE
+            WHEN ref.id IS NULL THEN 'NOT_STARTED'
+            WHEN ref.sha256 = '' OR ref.size_bytes = 0 THEN 'UPLOAD_PENDING'
+            ELSE 'READY'
+        END AS reference_upload_status,
+        CASE
+            WHEN ref.id IS NULL OR ref.sha256 = '' OR ref.size_bytes = 0 THEN 'NOT_READY'
+            WHEN EXISTS (
+                SELECT 1 FROM versions
+                WHERE project_id = p.id AND kind = 'analysis' AND asset_id = ref.id
+            ) THEN 'READY'
+            WHEN task.status IN ('PENDING', 'RUNNING') THEN 'PENDING'
+            WHEN task.status = 'FAILED' THEN 'FAILED'
+            ELSE 'NOT_READY'
+        END AS analysis_status,
+        task.id AS analysis_task_id,
+        task.error_message_redacted AS analysis_error_message,
+        COALESCE(task.retryable, 0) AS analysis_retryable,
+        (
+            SELECT id FROM assets
+            WHERE project_id = p.id AND kind = 'reference_audio'
+                AND sha256 <> '' AND size_bytes > 0
+            ORDER BY created_at DESC, id DESC LIMIT 1
+        ) AS script_source_asset_id
+    FROM visible_projects AS p
+    LEFT JOIN LATERAL (
+        SELECT id, sha256, size_bytes FROM assets
+        WHERE project_id = p.id AND (
+            kind = 'reference_video' OR (
+                kind = 'video' AND storage_uri LIKE ('%%/projects/' || p.id || '/uploads/%%')
+            )
+        )
+        ORDER BY created_at DESC, id DESC LIMIT 1
+    ) AS ref ON true
+    LEFT JOIN LATERAL (
+        SELECT id, status, error_message_redacted, retryable FROM analysis_tasks
+        WHERE project_id = p.id AND asset_id = ref.id
+        ORDER BY created_at DESC, id DESC LIMIT 1
+    ) AS task ON true
+"""
+_PROJECT_ORDER = " ORDER BY created_at DESC, id DESC"
+
+
 @router.get("/projects", response_model=list[ProjectResponse])
 def list_projects(
     conn: ReadDatabase,
@@ -458,155 +506,17 @@ def list_projects(
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> list[ProjectResponse]:
-    page_sql = "" if limit is None else " LIMIT %s OFFSET %s"
-    page_params: tuple[int, ...] = () if limit is None else (limit, offset)
-    if actor.role in {"admin", "auditor"}:
-        rows = conn.execute(
-            """
-            SELECT
-                projects.id,
-                projects.owner_user_id,
-                projects.name,
-                projects.status,
-                reference_assets.id AS reference_asset_id,
-                CASE
-                    WHEN reference_assets.id IS NULL THEN 'NOT_STARTED'
-                    WHEN reference_assets.sha256 = '' OR reference_assets.size_bytes = 0
-                        THEN 'UPLOAD_PENDING'
-                    ELSE 'READY'
-                END AS reference_upload_status,
-                CASE
-                    WHEN reference_assets.id IS NULL
-                        OR reference_assets.sha256 = ''
-                        OR reference_assets.size_bytes = 0
-                        THEN 'NOT_READY'
-                    WHEN EXISTS (
-                        SELECT 1 FROM versions
-                        WHERE versions.project_id = projects.id
-                            AND versions.kind = 'analysis'
-                            AND versions.asset_id = reference_assets.id
-                    ) THEN 'READY'
-                    WHEN latest_analysis_task.status IN ('PENDING', 'RUNNING')
-                        THEN 'PENDING'
-                    WHEN latest_analysis_task.status = 'FAILED' THEN 'FAILED'
-                    ELSE 'NOT_READY'
-                END AS analysis_status,
-                latest_analysis_task.id AS analysis_task_id,
-                latest_analysis_task.error_message_redacted AS analysis_error_message,
-                COALESCE(latest_analysis_task.retryable, 0) AS analysis_retryable,
-                (
-                    SELECT script_assets.id FROM assets AS script_assets
-                    WHERE script_assets.project_id = projects.id
-                        AND script_assets.kind = 'reference_audio'
-                        AND script_assets.sha256 <> '' AND script_assets.size_bytes > 0
-                    ORDER BY script_assets.created_at DESC, script_assets.id DESC
-                    LIMIT 1
-                ) AS script_source_asset_id
-            FROM projects
-            LEFT JOIN assets AS reference_assets ON reference_assets.id = (
-                SELECT assets.id
-                FROM assets
-                WHERE assets.project_id = projects.id
-                    AND (
-                        assets.kind = 'reference_video'
-                        OR (
-                            assets.kind = 'video'
-                            AND assets.storage_uri LIKE (
-                                '%%/projects/' || projects.id || '/uploads/%%'
-                            )
-                        )
-                    )
-                ORDER BY assets.created_at DESC, assets.id DESC
-                LIMIT 1
-            )
-            LEFT JOIN analysis_tasks AS latest_analysis_task
-                ON latest_analysis_task.id = (
-                    SELECT analysis_tasks.id
-                    FROM analysis_tasks
-                    WHERE analysis_tasks.project_id = projects.id
-                      AND analysis_tasks.asset_id = reference_assets.id
-                    ORDER BY analysis_tasks.created_at DESC, analysis_tasks.id DESC
-                    LIMIT 1
-                )
-            ORDER BY projects.created_at DESC, projects.id DESC
-            """
-            + page_sql,
-            page_params,
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT
-                projects.id,
-                projects.owner_user_id,
-                projects.name,
-                projects.status,
-                reference_assets.id AS reference_asset_id,
-                CASE
-                    WHEN reference_assets.id IS NULL THEN 'NOT_STARTED'
-                    WHEN reference_assets.sha256 = '' OR reference_assets.size_bytes = 0
-                        THEN 'UPLOAD_PENDING'
-                    ELSE 'READY'
-                END AS reference_upload_status,
-                CASE
-                    WHEN reference_assets.id IS NULL
-                        OR reference_assets.sha256 = ''
-                        OR reference_assets.size_bytes = 0
-                        THEN 'NOT_READY'
-                    WHEN EXISTS (
-                        SELECT 1 FROM versions
-                        WHERE versions.project_id = projects.id
-                            AND versions.kind = 'analysis'
-                            AND versions.asset_id = reference_assets.id
-                    ) THEN 'READY'
-                    WHEN latest_analysis_task.status IN ('PENDING', 'RUNNING')
-                        THEN 'PENDING'
-                    WHEN latest_analysis_task.status = 'FAILED' THEN 'FAILED'
-                    ELSE 'NOT_READY'
-                END AS analysis_status,
-                latest_analysis_task.id AS analysis_task_id,
-                latest_analysis_task.error_message_redacted AS analysis_error_message,
-                COALESCE(latest_analysis_task.retryable, 0) AS analysis_retryable,
-                (
-                    SELECT script_assets.id FROM assets AS script_assets
-                    WHERE script_assets.project_id = projects.id
-                        AND script_assets.kind = 'reference_audio'
-                        AND script_assets.sha256 <> '' AND script_assets.size_bytes > 0
-                    ORDER BY script_assets.created_at DESC, script_assets.id DESC
-                    LIMIT 1
-                ) AS script_source_asset_id
-            FROM projects
-            LEFT JOIN assets AS reference_assets ON reference_assets.id = (
-                SELECT assets.id
-                FROM assets
-                WHERE assets.project_id = projects.id
-                    AND (
-                        assets.kind = 'reference_video'
-                        OR (
-                            assets.kind = 'video'
-                            AND assets.storage_uri LIKE (
-                                '%%/projects/' || projects.id || '/uploads/%%'
-                            )
-                        )
-                    )
-                ORDER BY assets.created_at DESC, assets.id DESC
-                LIMIT 1
-            )
-            LEFT JOIN analysis_tasks AS latest_analysis_task
-                ON latest_analysis_task.id = (
-                    SELECT analysis_tasks.id
-                    FROM analysis_tasks
-                    WHERE analysis_tasks.project_id = projects.id
-                      AND analysis_tasks.asset_id = reference_assets.id
-                    ORDER BY analysis_tasks.created_at DESC, analysis_tasks.id DESC
-                    LIMIT 1
-                )
-            WHERE projects.owner_user_id = %s
-            ORDER BY projects.created_at DESC, projects.id DESC
-            """
-            + page_sql,
-            (actor.id, *page_params),
-        ).fetchall()
+    scope = _PROJECT_SOURCE
+    params: tuple[object, ...] = ()
+    if actor.role not in {"admin", "auditor"}:
+        scope += " WHERE owner_user_id = %s"
+        params = (actor.id,)
+    if limit is not None:
+        scope += _PROJECT_ORDER + " LIMIT %s OFFSET %s"
+        params += (limit, offset)
+    rows = conn.execute(
+        f"WITH visible_projects AS ({scope}) " + _PROJECT_STATE + _PROJECT_ORDER, params
+    ).fetchall()
     return [project_response(row) for row in rows]
 
 
@@ -899,72 +809,7 @@ def project_detail_row(
     return cast(
         "BusinessRow | None",
         conn.execute(
-            """
-        SELECT
-            projects.id,
-            projects.owner_user_id,
-            projects.name,
-            projects.status,
-            reference_assets.id AS reference_asset_id,
-            CASE
-                WHEN reference_assets.id IS NULL THEN 'NOT_STARTED'
-                WHEN reference_assets.sha256 = '' OR reference_assets.size_bytes = 0
-                    THEN 'UPLOAD_PENDING'
-                ELSE 'READY'
-            END AS reference_upload_status,
-            CASE
-                WHEN reference_assets.id IS NULL
-                    OR reference_assets.sha256 = ''
-                    OR reference_assets.size_bytes = 0
-                    THEN 'NOT_READY'
-                WHEN EXISTS (
-                    SELECT 1 FROM versions
-                    WHERE versions.project_id = projects.id
-                        AND versions.kind = 'analysis'
-                        AND versions.asset_id = reference_assets.id
-                ) THEN 'READY'
-                WHEN latest_analysis_task.status IN ('PENDING', 'RUNNING')
-                    THEN 'PENDING'
-                WHEN latest_analysis_task.status = 'FAILED' THEN 'FAILED'
-                ELSE 'NOT_READY'
-            END AS analysis_status,
-            latest_analysis_task.id AS analysis_task_id,
-            latest_analysis_task.error_message_redacted AS analysis_error_message,
-            COALESCE(latest_analysis_task.retryable, 0) AS analysis_retryable,
-            (
-                SELECT script_assets.id FROM assets AS script_assets
-                WHERE script_assets.project_id = projects.id
-                    AND script_assets.kind = 'reference_audio'
-                    AND script_assets.sha256 <> '' AND script_assets.size_bytes > 0
-                ORDER BY script_assets.created_at DESC, script_assets.id DESC
-                LIMIT 1
-            ) AS script_source_asset_id
-        FROM projects
-        LEFT JOIN assets AS reference_assets ON reference_assets.id = (
-            SELECT assets.id
-            FROM assets
-            WHERE assets.project_id = projects.id
-                AND (
-                    assets.kind = 'reference_video'
-                    OR (
-                        assets.kind = 'video'
-                        AND assets.storage_uri LIKE '%%/projects/' || projects.id || '/uploads/%%'
-                    )
-                )
-            ORDER BY assets.created_at DESC, assets.id DESC
-            LIMIT 1
-        )
-        LEFT JOIN analysis_tasks AS latest_analysis_task
-            ON latest_analysis_task.id = (
-                SELECT analysis_tasks.id
-                FROM analysis_tasks
-                WHERE analysis_tasks.project_id = projects.id
-                  AND analysis_tasks.asset_id = reference_assets.id
-                ORDER BY analysis_tasks.created_at DESC, analysis_tasks.id DESC
-                LIMIT 1
-            )
-        WHERE projects.id = %s
-        """,
+            f"WITH visible_projects AS ({_PROJECT_SOURCE} WHERE id = %s) " + _PROJECT_STATE,
             (project_id,),
         ).fetchone(),
     )
@@ -1424,49 +1269,18 @@ def asset_response(row: BusinessRow) -> AssetResponse:
 
 
 def project_response(row: BusinessRow) -> ProjectResponse:
-    reference_asset_id = (
-        None
-        if "reference_asset_id" not in row.keys() or row["reference_asset_id"] is None
-        else str(row["reference_asset_id"])
-    )
-    reference_upload_status = (
-        "NOT_STARTED"
-        if "reference_upload_status" not in row.keys()
-        else str(row["reference_upload_status"])
-    )
-    analysis_status = (
-        "NOT_READY" if "analysis_status" not in row.keys() else str(row["analysis_status"])
-    )
-    analysis_task_id = (
-        None
-        if "analysis_task_id" not in row.keys() or row["analysis_task_id"] is None
-        else str(row["analysis_task_id"])
-    )
-    analysis_error_message = (
-        None
-        if "analysis_error_message" not in row.keys() or row["analysis_error_message"] is None
-        else str(row["analysis_error_message"])
-    )
-    analysis_retryable = (
-        False if "analysis_retryable" not in row.keys() else bool(row["analysis_retryable"])
-    )
-    script_source_asset_id = (
-        None
-        if "script_source_asset_id" not in row.keys() or row["script_source_asset_id"] is None
-        else str(row["script_source_asset_id"])
-    )
     return ProjectResponse(
         id=str(row["id"]),
         owner_user_id=str(row["owner_user_id"]),
         name=str(row["name"]),
         status=str(row["status"]),
-        reference_asset_id=reference_asset_id,
-        reference_upload_status=reference_upload_status,
-        analysis_status=analysis_status,
-        analysis_task_id=analysis_task_id,
-        analysis_error_message=analysis_error_message,
-        analysis_retryable=analysis_retryable,
-        script_source_asset_id=script_source_asset_id,
+        reference_asset_id=row["reference_asset_id"],
+        reference_upload_status=row["reference_upload_status"],
+        analysis_status=row["analysis_status"],
+        analysis_task_id=row["analysis_task_id"],
+        analysis_error_message=row["analysis_error_message"],
+        analysis_retryable=bool(row["analysis_retryable"]),
+        script_source_asset_id=row["script_source_asset_id"],
     )
 
 

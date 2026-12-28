@@ -27,6 +27,11 @@ from app import replica_pipeline as rp
 from app import replica_pipeline_confirm as confirm
 from app import replica_pipeline_generation as generation
 from app.db_portable import BusinessConnection
+from app.replica_pipeline_routes import (
+    ReplicaPipelineConfirmRequest,
+    confirm_replica_pipeline,
+    quote_replica_pipeline,
+)
 
 DATABASE = "rplc_pipeline_confirm_test"
 
@@ -189,9 +194,10 @@ def _clear(biz: BusinessConnection) -> None:
 
 @pytest.fixture(autouse=True)
 def _stub_domains(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    registry: dict[str, Any] = {}
+    registry: dict[str, Any] = {"calls": []}
 
     def fake_batch(conn: object, **kwargs: Any) -> Any:
+        registry["calls"].append("batch")
         registry["batch_kwargs"] = kwargs
         if "batch_error" in registry:
             raise registry["batch_error"]
@@ -200,6 +206,8 @@ def _stub_domains(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return SimpleNamespace(id="batch-new")
 
     def fake_lock(conn: object, **kwargs: Any) -> dict[str, Any]:
+        registry["calls"].append("lock")
+        registry["lock_kwargs"] = kwargs
         return {"id": "pv-locked"}
 
     def fake_quote(conn: object, **kwargs: Any) -> Any:
@@ -253,6 +261,21 @@ def test_confirm_happy_path_moves_to_generating(
         expected_fingerprint=str(_SNAPSHOT["fingerprint"]),
     )
     assert result["batchId"] == "batch-new"
+    assert _stub_domains["calls"] == ["lock", "batch"]
+    batch = _stub_domains["batch_kwargs"]
+    assert batch["actor"] == _stub_domains["lock_kwargs"]["actor"]
+    assert batch["actor"].id == "u-ok" and batch["actor"].role == "customer"
+    assert batch["project_id"] == _stub_domains["lock_kwargs"]["project_id"] == "p-ok"
+    assert batch["provider_client"] is None and "authorized_pricing_snapshot" not in batch
+    request = batch["request"]
+    assert request.idempotency_key == f"pipeline:{pipeline_id}:confirm"
+    assert (request.prompt_version_id, request.first_frame_asset_id) == ("pv-1", "ff-1")
+    assert (request.quantity, request.resolution, request.ratio, request.provider) == (
+        1,
+        "768P",
+        "adaptive",
+        "metaso",
+    )
     row = biz.execute(
         "SELECT status, batch_id, confirmed_at FROM replica_pipeline_tasks WHERE id = %s",
         (pipeline_id,),
@@ -262,8 +285,9 @@ def test_confirm_happy_path_moves_to_generating(
     assert row["batch_id"] == "batch-new" and row["confirmed_at"] is not None
 
 
+@pytest.mark.parametrize("expired", [False, True])
 def test_authorized_pipeline_creates_generation_from_frozen_snapshot_without_quote_token(
-    biz: BusinessConnection, _stub_domains: dict[str, Any]
+    biz: BusinessConnection, _stub_domains: dict[str, Any], expired: bool
 ) -> None:
     slot = "auto"
     pipeline_id = f"rplc-cfm-{slot}"
@@ -294,6 +318,26 @@ def test_authorized_pipeline_creates_generation_from_frozen_snapshot_without_quo
         stage=rp.STAGE_COMPOSE,
         stage_retry_no=0,
     )
+    if expired:
+        biz.execute(
+            "UPDATE replica_pipeline_tasks SET locked_until = now() - interval '1 minute' "
+            "WHERE id=%s",
+            (pipeline_id,),
+        )
+        with pytest.raises(rp.ReplicaPipelineError) as error:
+            confirm.auto_confirm_authorized_pipeline(
+                biz,
+                lease=lease,
+                detail={**detail, "scriptVersionId": "scr-1"},
+                prompt_version_id="pv-1",
+                duration_seconds=8,
+            )
+        assert error.value.code == "REPLICA_PIPELINE_LEASE_LOST"
+        assert _stub_domains["calls"] == ["lock", "batch"]
+        row = _row(biz, pipeline_id)
+        assert row["status"] == rp.STATUS_COMPOSING and row["batch_id"] is None
+        assert row["stage_detail"] == detail
+        return
     result = confirm.auto_confirm_authorized_pipeline(
         biz,
         lease=lease,
@@ -307,6 +351,15 @@ def test_authorized_pipeline_creates_generation_from_frozen_snapshot_without_quo
         "status": rp.STATUS_GENERATING,
     }
     request = _stub_domains["batch_kwargs"]["request"]
+    assert _stub_domains["calls"] == ["lock", "batch"]
+    assert request.idempotency_key == f"pipeline:{pipeline_id}:authorized-generation"
+    assert (request.prompt_version_id, request.first_frame_asset_id) == ("pv-1", "ff-1")
+    assert (request.quantity, request.resolution, request.ratio, request.provider) == (
+        1,
+        "768P",
+        "adaptive",
+        "metaso",
+    )
     assert request.quote_token is None and request.max_credits == 16
     pricing = _stub_domains["batch_kwargs"]["authorized_pricing_snapshot"]
     assert pricing["credits"] == 16 and pricing["quote_expires_at"] == 1
@@ -393,6 +446,31 @@ def test_cancel_only_from_await_confirm(biz: BusinessConnection) -> None:
     # 再取消（已非待确认）→ 拒绝（行锁与状态裁决竞争的唯一赢家语义）。
     with pytest.raises(rp.ReplicaPipelineError):
         confirm.cancel_pipeline(biz, pipeline_id=pipeline_id, owner_user_id="u-cnl")
+
+
+def test_confirmation_uses_time_after_project_lock(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    _enable_pipeline(biz)
+    pipeline_id = _seed_pipeline(biz, status=rp.STATUS_AWAIT_CONFIRM, slot="deadline")
+    # 事务开始时恰好跨到第 72 小时，执行确认语句时期限已过。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET awaiting_since=now()-interval '72 hours' WHERE id=%s",
+        (pipeline_id,),
+    )
+    with pytest.raises(rp.ReplicaPipelineError) as error:
+        confirm.confirm_pipeline(
+            biz,
+            pipeline_id=pipeline_id,
+            owner_user_id="u-deadline",
+            quote_token="qt-1",
+            max_credits=16,
+            expected_fingerprint=str(_SNAPSHOT["fingerprint"]),
+        )
+    assert error.value.status_code == 410
+    assert error.value.code == "REPLICA_PIPELINE_EXPIRED"
+    assert _stub_domains["calls"] == []
+    assert _row(biz, pipeline_id)["batch_id"] is None
 
 
 def test_expire_scan_hits_only_aged_awaiting(biz: BusinessConnection) -> None:
@@ -889,6 +967,46 @@ def test_generation_history_only_counts_own_project_and_subaccount(biz: Business
     assert generation.deliverable_count(biz, _row(biz, pipeline_id)) == 1
 
 
+def test_generation_history_is_counted_once_and_uncertainty_blocks_delivery(
+    biz: BusinessConnection,
+) -> None:
+    history = ["previous", "previous", "batch-obs"]
+    pipeline_id = _seed_pipeline(
+        biz,
+        status=rp.STATUS_GENERATING,
+        slot="history",
+        detail={"generation": {"batchHistory": history, "regenNo": 2}},
+        snapshot={"quantity": 2},
+    )
+    _seed_batch_with_tasks(biz, pipeline_id, task_statuses=[("SUCCEEDED", "DIRECT")])
+    biz.execute(
+        "INSERT INTO generation_batches (id,project_id,created_by_user_id,idempotency_key,"
+        "request_hash,request_snapshot_json,status) VALUES "
+        "('previous','p-history','u-history','old','h','{}','COMPLETED_WITH_FAILURES')"
+    )
+    biz.execute(
+        "INSERT INTO generation_tasks (id,batch_id,provider,model,status,error_code) VALUES "
+        "('pending','previous','fake_h3','stub','PENDING','SUBMISSION_UNCERTAIN')"
+    )
+    lease = rp.acquire_replica_pipeline(biz, worker_id="history")
+    assert lease is not None
+    result = generation.observe_generation(biz, lease, _row(biz, pipeline_id))
+    assert (result.kind, result.failure_code) == ("review", "SUBMISSION_UNCERTAIN")
+    biz.execute("UPDATE generation_tasks SET error_code = NULL WHERE id = 'pending'")
+    assert generation.observe_generation(biz, lease, _row(biz, pipeline_id)).kind == "waiting"
+    biz.execute("UPDATE generation_tasks SET status = 'FAILED' WHERE id = 'pending'")
+    assert generation.observe_generation(biz, lease, _row(biz, pipeline_id)).kind == "advanced"
+    row = _row(biz, pipeline_id)
+    assert row["status"] == rp.STATUS_NEEDS_REVIEW_SETTLED
+    assert row["stage_detail"]["generation"] == {
+        "regenNo": 2,
+        "batchHistory": history,
+        "deliverable": 1,
+        "expected": 2,
+        "batchStatus": "RUNNING",
+    }
+
+
 def test_accept_partial_requires_settled_and_deliverable(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:
@@ -1032,3 +1150,49 @@ def test_confirm_uses_exact_compiled_duration_quote(
         1,
     )
     assert request.max_credits == seconds * 2 and request.quote_token == "qt-long"
+
+
+@pytest.mark.parametrize("quote", [False, True])
+def test_expired_window_transaction_boundary(dsn: str, quote: bool) -> None:
+    from typing import cast
+
+    from fastapi import HTTPException
+    from test_replica_pipeline_single_confirmation_e2e import _RouteDb
+
+    from app.auth import CurrentUser
+    from app.customer_fence import BusinessDb
+
+    slot = f"expired-{quote}"
+    owner = f"u-{slot}"
+    actor = CurrentUser(id=owner, username=owner, display_name="测试", role="customer")
+    db = cast(BusinessDb, _RouteDb(dsn, actor))
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        _enable_pipeline(conn)
+        pipeline_id = _seed_pipeline(conn, status=rp.STATUS_AWAIT_CONFIRM, slot=slot)
+        conn.execute(
+            "UPDATE replica_pipeline_tasks SET awaiting_since=now()-interval '73 hours' "
+            "WHERE id=%s",
+            (pipeline_id,),
+        )
+    with pytest.raises(HTTPException) as expired:
+        if quote:
+            quote_replica_pipeline(pipeline_id, db)
+        else:
+            confirm_replica_pipeline(
+                pipeline_id,
+                ReplicaPipelineConfirmRequest(
+                    quote_token="qt-1", max_credits=16, fingerprint=str(_SNAPSHOT["fingerprint"])
+                ),
+                db,
+            )
+    assert expired.value.status_code == 410
+    assert expired.value.detail == {
+        "code": "REPLICA_PIPELINE_EXPIRED",
+        "message": "确认窗口已过期。" if quote else "确认窗口已过期，请重新发起。",
+    }
+    with psycopg.connect(dsn) as raw:
+        row = _row(BusinessConnection.postgres(raw), pipeline_id)
+        assert row["status"] == (rp.STATUS_EXPIRED if quote else rp.STATUS_AWAIT_CONFIRM)
+        assert (row["finished_at"] is not None) is quote
+        assert row["batch_id"] is None

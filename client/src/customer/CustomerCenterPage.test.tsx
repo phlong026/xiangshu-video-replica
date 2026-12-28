@@ -39,7 +39,6 @@ vi.mock("../studio/context", () => ({
 vi.mock("../studio/MainPages", () => ({
   PublishAccountsPanel: () => <div>发布账号真实面板</div>,
 }));
-vi.mock("../studio/live", () => ({ loadPublishAccounts: async () => [] }));
 vi.mock("../api", async (original) => ({
   ...(await original<typeof import("../api")>()),
   customerListApiKeys: mocks.list,
