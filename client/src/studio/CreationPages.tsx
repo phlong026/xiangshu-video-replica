@@ -25,7 +25,6 @@ import {
   type GenerationRatio,
   type GenerationVersionState,
   getAnalysisTask,
-  getAssetDownloadUrl,
   getLatestGenerationPrompt,
   getLatestProjectAnalysis,
   getLatestProjectShotCards,
@@ -167,6 +166,7 @@ import {
   StudioDialog,
   Tabs,
 } from "./ui";
+import { useAssetPreview } from "./useAssetPreview";
 import { useDraftReferences } from "./useDraftReferences";
 import { type MediaRowStyle, useMediaRowFit } from "./useMediaRowFit";
 import { readAppliedOptimization } from "./usePromptOptimization";
@@ -1913,47 +1913,20 @@ export function ReplicaPage() {
   const sourceIsReference = Boolean(
     referenceAssetId && source?.id === referenceAssetId,
   );
-  const [sourceUrl, setSourceUrl] = useState<{
-    assetId: string;
-    url?: string;
-    failed?: boolean;
-  }>();
-  const resignSourceUrl = useCallback(() => {
-    if (!sourceIsReference || !source) return;
-    const assetId = source.id;
-    setSourceUrl({ assetId });
-    void getAssetDownloadUrl(assetId, { fresh: true })
-      .then((result) => setSourceUrl({ assetId, url: result.url }))
-      .catch(() => setSourceUrl({ assetId, failed: true }));
-  }, [source, sourceIsReference]);
-  useEffect(() => {
-    if (review || !sourceIsReference || source?.url) return;
-    if (sourceUrl?.assetId === source?.id) return;
-    resignSourceUrl();
-  }, [
-    resignSourceUrl,
-    review,
-    source?.id,
-    source?.url,
-    sourceIsReference,
-    sourceUrl,
-  ]);
+  const sourcePreview = useAssetPreview(
+    sourceIsReference ? source?.id : undefined,
+    {
+      projectId: state.draft.projectId,
+      mode: "source",
+      enabled: !review && !source?.url,
+    },
+  );
   // 新签的地址优先于首屏签的那个；签失败时把旧地址也拿掉——留着它播放器会
   // 再报一次错，重签就停不下来。
   const playableSource =
-    source && sourceUrl?.assetId === source.id
-      ? sourceUrl.url
-        ? { ...source, url: sourceUrl.url }
-        : sourceUrl.failed
-          ? { ...source, url: undefined }
-          : source
+    source && (sourcePreview.url || sourcePreview.failed)
+      ? { ...source, url: sourcePreview.url }
       : source;
-  const sourceUnplayable = Boolean(
-    sourceIsReference &&
-      sourceUrl &&
-      sourceUrl.assetId === source?.id &&
-      sourceUrl.failed,
-  );
   const sourceMediaKey =
     playableSource?.url || playableSource?.poster || playableSource?.id || "";
   const [sourceRatio, setSourceRatio] = useState<{
@@ -3350,14 +3323,12 @@ export function ReplicaPage() {
                       onError={(failedUrl) => {
                         // 新签的地址也播不了就不再重试，交给下面的重试入口。
                         if (!sourceIsReference) return;
-                        if (sourceUrl?.url && sourceUrl.url === failedUrl) {
-                          setSourceUrl({
-                            assetId: sourceUrl.assetId,
-                            failed: true,
-                          });
-                          return;
-                        }
-                        resignSourceUrl();
+                        if (
+                          sourcePreview.url &&
+                          sourcePreview.url === failedUrl
+                        )
+                          sourcePreview.onError();
+                        else if (!sourcePreview.loading) sourcePreview.retry();
                       }}
                       onAspectRatioChange={(ratio) => {
                         setSourceRatio({ source: sourceMediaKey, ratio });
@@ -3380,10 +3351,10 @@ export function ReplicaPage() {
                       presentation="video"
                       aspectRatio="adaptive"
                     />
-                    {sourceUnplayable && (
+                    {sourcePreview.failed && (
                       <Hint>
                         参考视频暂时无法播放，重新读取后再继续。
-                        <Button onClick={resignSourceUrl}>
+                        <Button onClick={sourcePreview.retry}>
                           重新读取参考视频
                         </Button>
                       </Hint>
@@ -3999,16 +3970,26 @@ function ReplicaFirstFrameSection({
   /** 草稿素材补取的世代号：换项目或重选首帧后，旧请求的结果都作废。 */
   const draftMaterialsRequestRef = useRef(0);
 
-  const clearConfirmedFirstFrame = useCallback(() => {
-    if (readOnlyRef.current) return;
-    confirmedSelectionKeyRef.current = undefined;
-    draftMaterialsRequestRef.current += 1;
-    patchDraftRef.current({
-      firstFrameId: undefined,
-      firstFrameSelectionVersionId: undefined,
-      frameConfirmed: false,
-    } as Partial<StudioDraft>);
-  }, []);
+  const clearConfirmedFirstFrame = useCallback(
+    (
+      source?: Pick<
+        StudioDraft,
+        "sourceFrameSelectionVersionId" | "sourceFrameTimestampSeconds"
+      >,
+    ) => {
+      setConfirmedFirstFrame(false);
+      if (readOnlyRef.current) return;
+      confirmedSelectionKeyRef.current = undefined;
+      draftMaterialsRequestRef.current += 1;
+      patchDraftRef.current({
+        ...source,
+        firstFrameId: undefined,
+        firstFrameSelectionVersionId: undefined,
+        frameConfirmed: false,
+      });
+    },
+    [],
+  );
 
   const projectId = project.id;
   const referenceAssetId =
@@ -4058,7 +4039,6 @@ function ReplicaFirstFrameSection({
       previous.analysisVersionId === analysisVersionId
     )
       return;
-    setConfirmedFirstFrame(false);
     clearConfirmedFirstFrame();
   }, [projectId, analysisVersionId, clearConfirmedFirstFrame]);
   // 换项目时重置全部下游状态与草稿中的旧首帧。
@@ -4182,7 +4162,6 @@ function ReplicaFirstFrameSection({
       setReferenceInputRevision((revision) => revision + 1);
       setReferenceSelection(null);
       setReferenceError("");
-      setConfirmedFirstFrame(false);
       clearConfirmedFirstFrame();
     },
     [clearConfirmedFirstFrame],
@@ -4201,17 +4180,13 @@ function ReplicaFirstFrameSection({
       setSourceFrameSelection(
         selection ? { id: selection.id, timestamp } : undefined,
       );
-      if (!readOnlyRef.current) {
-        patchDraftRef.current({
-          sourceFrameSelectionVersionId: nextSelectionId,
-          sourceFrameTimestampSeconds: timestamp,
-        });
-      }
       setReferenceInputRevision((revision) => revision + 1);
       setReferenceSelection(null);
       setReferenceError("");
-      setConfirmedFirstFrame(false);
-      clearConfirmedFirstFrame();
+      clearConfirmedFirstFrame({
+        sourceFrameSelectionVersionId: nextSelectionId,
+        sourceFrameTimestampSeconds: timestamp,
+      });
     },
     [clearConfirmedFirstFrame],
   );
@@ -4221,12 +4196,12 @@ function ReplicaFirstFrameSection({
       const assetId =
         selection &&
         readFirstFrameSelectionPayload(selection)?.first_frame_asset_id;
-      setConfirmedFirstFrame(Boolean(assetId));
-      if (readOnlyRef.current) return;
       if (!selection || !assetId) {
         clearConfirmedFirstFrame();
         return;
       }
+      setConfirmedFirstFrame(true);
+      if (readOnlyRef.current) return;
       const selectionKey = `${selection.id}:${assetId}`;
       if (confirmedSelectionKeyRef.current === selectionKey) return;
       confirmedSelectionKeyRef.current = selectionKey;
@@ -5342,16 +5317,10 @@ export function VideoPage() {
   const [previewReferenceId, setPreviewReferenceId] = useState<string>();
   const [referencePreviewDialogId, setReferencePreviewDialogId] =
     useState<string>();
-  const [previewRequest, setPreviewRequest] = useState<{
-    assetId: string;
-    url?: string;
-    error?: string;
-  }>();
   const [shotTableImported, setShotTableImported] = useState(false);
   const referencePreviewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const closeReferencePreview = () => {
     setReferencePreviewDialogId(undefined);
-    setPreviewRequest(undefined);
     requestAnimationFrame(() =>
       referencePreviewTriggerRef.current?.focus({ preventScroll: true }),
     );
@@ -5368,44 +5337,17 @@ export function VideoPage() {
     importedPromptMode && importedPromptMode !== currentPromptMode,
   );
   const storedFirstFrame = frameAsset(data, state.draft.firstFrameId);
-  const [firstFrameLoading, setFirstFrameLoading] = useState(false);
-  const [firstFrameError, setFirstFrameError] = useState("");
-  const [firstFrameLoadAttempt, setFirstFrameLoadAttempt] = useState(0);
-  const firstFrameRequestRef = useRef(0);
-  const firstFramePromiseRef = useRef<
-    | {
-        key: string;
-        promise: ReturnType<typeof getAssetDownloadUrl>;
-      }
-    | undefined
-  >(undefined);
   const firstFrameId = state.draft.firstFrameId;
   const firstFrame =
     storedFirstFrame?.kind === "image" && storedFirstFrame.url
       ? storedFirstFrame
       : undefined;
-
-  useEffect(() => {
-    const requestId = ++firstFrameRequestRef.current;
-    if (referenceMode || review || !firstFrameId || firstFrame) {
-      setFirstFrameLoading(false);
-      setFirstFrameError("");
-      return;
-    }
-
-    setFirstFrameLoading(true);
-    setFirstFrameError("");
-    const key = `${firstFrameId}:${firstFrameLoadAttempt}`;
-    const existing = firstFramePromiseRef.current;
-    const promise =
-      existing?.key === key
-        ? existing.promise
-        : getAssetDownloadUrl(firstFrameId);
-    firstFramePromiseRef.current = { key, promise };
-
-    void promise
-      .then(({ url }) => {
-        if (firstFrameRequestRef.current !== requestId) return;
+  const firstFramePreview = useAssetPreview(
+    referenceMode || review || firstFrame ? undefined : firstFrameId,
+    {
+      projectId: state.draft.projectId,
+      onResolved: (url) => {
+        if (!firstFrameId) return;
         const asset: StudioAsset = {
           ...storedFirstFrame,
           id: firstFrameId,
@@ -5418,7 +5360,6 @@ export function VideoPage() {
           saved: true,
           delivery: storedFirstFrame?.delivery ?? "stored",
         };
-        setFirstFrameLoading(false);
         updateData((previous) => ({
           ...previous,
           assets: [
@@ -5426,28 +5367,15 @@ export function VideoPage() {
             ...previous.assets.filter((item) => item.id !== asset.id),
           ],
         }));
-      })
-      .catch((cause: unknown) => {
-        if (firstFrameRequestRef.current !== requestId) return;
-        setFirstFrameLoading(false);
-        setFirstFrameError(
-          customerVisibleErrorMessage(cause, "首帧预览读取失败，请重试。"),
-        );
-      });
-
-    return () => {
-      if (firstFrameRequestRef.current === requestId)
-        firstFrameRequestRef.current += 1;
-    };
-  }, [
-    firstFrameId,
-    firstFrameLoadAttempt,
-    referenceMode,
-    review,
-    storedFirstFrame,
-    updateData,
-    firstFrame,
-  ]);
+      },
+    },
+  );
+  const firstFrameError = firstFramePreview.failed
+    ? customerVisibleErrorMessage(
+        firstFramePreview.cause,
+        "首帧预览读取失败，请重试。",
+      )
+    : "";
   const tailFrame = frameAsset(data, state.draft.tailFrameId);
   const referenceValidation = useDraftReferences();
   const references = referenceValidation.assets;
@@ -5477,9 +5405,10 @@ export function VideoPage() {
   // 优先复用列表地址，只有按需授权的结果需要单独保留。
   const availableUrl =
     referencePreviewDialogAsset?.url || referencePreviewEntry?.mediaUrl;
-  const previewResult =
-    previewRequest?.assetId === previewAssetId ? previewRequest : undefined;
-  const previewUrl = availableUrl || previewResult?.url;
+  const preview = useAssetPreview(availableUrl ? undefined : previewAssetId, {
+    projectId: state.draft.projectId,
+  });
+  const previewUrl = availableUrl || preview.url;
   const referencePreviewMedia =
     referencePreviewDialogAsset && previewUrl
       ? {
@@ -5489,30 +5418,9 @@ export function VideoPage() {
             referencePreviewEntry?.poster ?? referencePreviewDialogAsset.poster,
         }
       : undefined;
-  const referencePreviewError = !previewUrl && previewResult?.error;
-  useEffect(() => {
-    if (!previewAssetId || availableUrl) return;
-    let active = true;
-    setPreviewRequest(undefined);
-    void getAssetDownloadUrl(previewAssetId)
-      .then(({ url }) => {
-        if (active) setPreviewRequest({ assetId: previewAssetId, url });
-      })
-      .catch((cause: unknown) => {
-        if (active) {
-          setPreviewRequest({
-            assetId: previewAssetId,
-            error: customerVisibleErrorMessage(
-              cause,
-              "素材预览读取失败，请重试。",
-            ),
-          });
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [previewAssetId, availableUrl]);
+  const referencePreviewError = preview.failed
+    ? customerVisibleErrorMessage(preview.cause, "素材预览读取失败，请重试。")
+    : undefined;
   const effectiveCapabilitiesStatus = review
     ? "ready"
     : (videoCapabilitiesStatus ?? (videoCapabilities ? "ready" : "loading"));
@@ -6207,7 +6115,7 @@ export function VideoPage() {
                 : "9:16"}
             </small>
           </div>
-          {!referenceMode && firstFrameLoading ? (
+          {!referenceMode && firstFramePreview.loading ? (
             <Empty
               title="正在加载首帧预览"
               description="正在读取已确认置换首帧的签名地址。"
@@ -6217,12 +6125,7 @@ export function VideoPage() {
               title="首帧预览加载失败"
               description={firstFrameError}
               action={
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    setFirstFrameLoadAttempt((attempt) => attempt + 1)
-                  }
-                >
+                <Button variant="outline" onClick={firstFramePreview.retry}>
                   重试加载首帧
                 </Button>
               }

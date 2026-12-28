@@ -514,6 +514,110 @@ describe("V1.4 创作页面", () => {
     });
   });
 
+  it("签名基准：来源视频重签后仍无法播放时，等待手动重试并保留草稿", async () => {
+    const value = studio({ review: false });
+    value.data.assets.push({
+      id: "source-1",
+      name: "来源视频",
+      kind: "video",
+      group: "项目",
+      source: "上传",
+      saved: true,
+    });
+    useStudio.mockReturnValue(value);
+    const draft = structuredClone(value.state.draft);
+    const view = render(<ReplicaPage />);
+    const video = () =>
+      view.container.querySelector(".creation-replica-video video");
+    await waitFor(() =>
+      expect(video()).toHaveAttribute(
+        "src",
+        "https://signed.example/source-1.png",
+      ),
+    );
+    const sign = replicaApi.getAssetDownloadUrl;
+    await measureStudio(
+      "source-sign-retry",
+      async () => {
+        const current = video();
+        if (!current) throw new Error("参考视频缺失");
+        const before = sign.mock.calls.length;
+        fireEvent.error(current);
+        const retry = screen.getByRole("button", { name: "重新读取参考视频" });
+        expect(video()).toBeNull();
+        expect(sign).toHaveBeenCalledTimes(before);
+        await act(async () => {
+          fireEvent.click(retry);
+        });
+        expect(sign).toHaveBeenCalledTimes(before + 1);
+        expect(sign).toHaveBeenLastCalledWith("source-1", { fresh: true });
+        expect(video()).toHaveAttribute(
+          "src",
+          "https://signed.example/source-1.png",
+        );
+        expect(value.state.draft).toEqual(draft);
+      },
+      () => ({
+        signatures: sign.mock.calls.length,
+        writes: vi.mocked(value.patchDraft).mock.calls.length,
+        generations: vi.mocked(value.requestGeneration).mock.calls.length,
+      }),
+    );
+    expect(value.patchDraft).not.toHaveBeenCalled();
+    expect(value.requestGeneration).not.toHaveBeenCalled();
+  });
+
+  it("切换项目后迟到的来源签名不能覆盖新视频或触发重复重签", async () => {
+    let resolveOld: ((response: { url: string }) => void) | undefined;
+    const sign = replicaApi.getAssetDownloadUrl;
+    sign.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveOld = resolve;
+      }),
+    );
+    const value = studio({ review: false });
+    for (const id of ["source-1", "source-2"]) {
+      value.data.assets.push({
+        id,
+        name: "来源视频",
+        kind: "video",
+        group: "项目",
+        source: "上传",
+        saved: true,
+      });
+    }
+    useStudio.mockReturnValue(value);
+    const view = render(<ReplicaPage />);
+    expect(sign).toHaveBeenCalledExactlyOnceWith("source-1", { fresh: true });
+    value.state = {
+      ...value.state,
+      draft: {
+        ...value.state.draft,
+        projectId: "project-2",
+        sourceId: "source-2",
+        sourceAssetId: "source-2",
+      },
+    };
+    view.rerender(<ReplicaPage />);
+    const video = () =>
+      view.container.querySelector(".creation-replica-video video");
+    await waitFor(() =>
+      expect(video()).toHaveAttribute(
+        "src",
+        "https://signed.example/source-2.png",
+      ),
+    );
+    await act(async () => {
+      resolveOld?.({ url: "https://signed.example/old.mp4" });
+    });
+    expect(video()).toHaveAttribute(
+      "src",
+      "https://signed.example/source-2.png",
+    );
+    expect(sign).toHaveBeenCalledTimes(2);
+    expect(value.patchDraft).not.toHaveBeenCalled();
+  });
+
   it("项目来源没有可播放地址时主动签一次", async () => {
     const value = studio({ review: false });
     value.data.assets.push({
@@ -2494,6 +2598,38 @@ describe("V1.4 创作页面", () => {
       firstFrameId: undefined,
       firstFrameSelectionVersionId: undefined,
       frameConfirmed: false,
+    });
+  });
+
+  it("切换源画面时一次写入新取帧并撤销旧首帧，保留用户输入", () => {
+    const value = replacementStudio();
+    const draft = {
+      ...value.state.draft,
+      firstFrameId: "old-frame",
+      firstFrameSelectionVersionId: "old-selection",
+      frameConfirmed: true,
+      promptEdited: true,
+    };
+    value.state.draft = draft;
+    useStudio.mockReturnValue(value);
+    render(<ReplacementPage />);
+    vi.mocked(value.patchDraft).mockClear();
+    let latest = value.state.draft;
+    vi.mocked(value.patchDraft).mockImplementation((patch) => {
+      latest = patchStudioDraft(latest, patch);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "stub-确认源画面" }));
+    expect(value.patchDraft).toHaveBeenCalledTimes(1);
+    expect(latest).toMatchObject({
+      sourceFrameSelectionVersionId: "sfv-1",
+      sourceFrameTimestampSeconds: 0.1,
+      firstFrameId: undefined,
+      firstFrameSelectionVersionId: undefined,
+      frameConfirmed: false,
+      quoteRevision: draft.quoteRevision + 1,
+      prompt: draft.prompt,
+      promptEdited: true,
+      script: draft.script,
     });
   });
 

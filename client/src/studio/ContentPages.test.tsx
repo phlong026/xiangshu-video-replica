@@ -6953,7 +6953,7 @@ describe("全自动复刻入口（M8 v1）", () => {
     ).toBeInTheDocument();
   });
 
-  it("首帧候选可见后提交原批次确认，打开的是已拆解项目", async () => {
+  function setupFrameReview() {
     const base = studio();
     const value = studio({
       review: false,
@@ -6984,6 +6984,61 @@ describe("全自动复刻入口（M8 v1）", () => {
         },
       },
     });
+    return value;
+  }
+
+  it("签名基准：候选首帧失效后只重签该图，加载成功才可选择", async () => {
+    const value = setupFrameReview();
+    getAssetDownloadUrl.mockImplementation(async (id: string) => ({
+      url: `https://signed/${id}/${getAssetDownloadUrl.mock.calls.length}`,
+    }));
+    render(<ViralDetailPage />);
+    const image = () => screen.getByRole("img", { name: "候选首帧 1" });
+    const choose = () => screen.getByRole("button", { name: "使用候选 1" });
+    await screen.findByRole("img", { name: "候选首帧 1" });
+    expect(getAssetDownloadUrl).toHaveBeenCalledWith("candidate-image", {
+      fresh: false,
+    });
+    fireEvent.load(image());
+    await measureStudio(
+      "candidate-sign-retry",
+      async () => {
+        expect(choose()).toBeEnabled();
+        const before = getAssetDownloadUrl.mock.calls.length;
+        fireEvent.error(image());
+        const retry = screen.getByRole("button", {
+          name: "重试加载候选首帧 1",
+        });
+        await act(async () => {
+          fireEvent.click(retry);
+        });
+        expect(getAssetDownloadUrl).toHaveBeenCalledTimes(before + 1);
+        expect(getAssetDownloadUrl).toHaveBeenLastCalledWith(
+          "candidate-image",
+          {
+            fresh: true,
+          },
+        );
+        expect(image()).toHaveAttribute(
+          "src",
+          `https://signed/candidate-image/${before + 1}`,
+        );
+        expect(choose()).toBeDisabled();
+        fireEvent.load(image());
+        expect(choose()).toBeEnabled();
+      },
+      () => ({
+        signatures: getAssetDownloadUrl.mock.calls.length,
+        confirmations: confirmFirstFrame.mock.calls.length,
+        writes: vi.mocked(value.patchDraft).mock.calls.length,
+      }),
+    );
+    expect(confirmFirstFrame).not.toHaveBeenCalled();
+    expect(value.patchDraft).not.toHaveBeenCalled();
+  });
+
+  it("首帧候选可见后提交原批次确认，打开的是已拆解项目", async () => {
+    const value = setupFrameReview();
     getAssetDownloadUrl
       .mockResolvedValueOnce({ url: "https://signed/source-frame" })
       .mockResolvedValueOnce({ url: "https://signed/candidate-image" });

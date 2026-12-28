@@ -33,7 +33,6 @@ import {
   fetchViralVideoMedia,
   findActiveReplicaPipeline,
   generateCoverFromTemplate,
-  getAssetDownloadUrl,
   getRegenerationQuote,
   getReplicaPreflight,
   getStudioDraft,
@@ -123,6 +122,7 @@ import {
   Panel,
   StudioDialog,
 } from "./ui";
+import { useAssetPreview } from "./useAssetPreview";
 import {
   awaitViralCacheReady,
   CACHE_BADGE_LABELS,
@@ -599,53 +599,38 @@ export const REPLICA_STAGE_LABELS: Record<string, string> = {
  */
 function ReplicaFramePreview({
   assetId,
+  projectId,
   alt,
   choice,
 }: {
   assetId: string;
+  projectId: string | null;
   alt: string;
   choice?: { label: string; disabled: boolean; onClick: () => void };
 }) {
-  const [url, setUrl] = useState<string>();
-  const [loadedUrl, setLoadedUrl] = useState<string>();
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let current = true;
-    setUrl(undefined);
-    setLoadedUrl(undefined);
-    setFailed(false);
-    void getAssetDownloadUrl(assetId, { fresh: attempt > 0 }).then(
-      (result) => {
-        if (current) setUrl(result.url);
-      },
-      () => {
-        if (current) setFailed(true);
-      },
-    );
-    return () => {
-      current = false;
-    };
-  }, [assetId, attempt]);
-  if (failed)
+  const preview = useAssetPreview(assetId, {
+    projectId: projectId ?? undefined,
+    mode: "candidate",
+  });
+  if (preview.failed)
     return (
-      <Button variant="quiet" onClick={() => setAttempt((value) => value + 1)}>
+      <Button variant="quiet" onClick={preview.retry}>
         重试加载{alt}
       </Button>
     );
-  return url ? (
+  return preview.url ? (
     <div className="replica-opening-preview">
       <img
         className="replica-opening-frame"
-        src={url}
+        src={preview.url}
         alt={alt}
-        onLoad={() => setLoadedUrl(url)}
-        onError={() => setFailed(true)}
+        onLoad={preview.onLoad}
+        onError={preview.onError}
       />
       {choice && (
         <Button
           variant="outline"
-          disabled={choice.disabled || loadedUrl !== url}
+          disabled={choice.disabled || !preview.loaded}
           onClick={choice.onClick}
         >
           {choice.label}
@@ -1482,6 +1467,7 @@ function ReplicaPipelineControl({
           {openingShot && <p>第一镜头 · {openingShot}</p>}
           {sourceFrameAssetId && (
             <ReplicaFramePreview
+              projectId={status.projectId}
               assetId={sourceFrameAssetId}
               alt={sourceFrameTime ? `原片 ${sourceFrameTime} 秒` : "原片画面"}
             />
@@ -1497,6 +1483,7 @@ function ReplicaPipelineControl({
             {frameCandidates.map((assetId, index) => (
               <ReplicaFramePreview
                 key={assetId}
+                projectId={status.projectId}
                 assetId={assetId}
                 alt={`候选首帧 ${index + 1}`}
                 choice={{
@@ -1549,6 +1536,7 @@ function ReplicaPipelineControl({
               <div className="replica-opening-candidates">
                 {sourceFrameAssetId && (
                   <ReplicaFramePreview
+                    projectId={status.projectId}
                     assetId={sourceFrameAssetId}
                     alt={
                       sourceFrameTime
@@ -1559,6 +1547,7 @@ function ReplicaPipelineControl({
                 )}
                 {firstFrame?.preservedOpening !== true && (
                   <ReplicaFramePreview
+                    projectId={status.projectId}
                     assetId={status.firstFrameAssetId}
                     alt="已确认首帧"
                   />
