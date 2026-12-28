@@ -50,7 +50,7 @@ READ_ENDPOINT_BUDGETS: tuple[tuple[str, int], ...] = (
     ("/api/customer/wallet", 16),
     ("/api/customer/billing/catalog", 13),
 )
-IDLE_ROUND_STATEMENT_BUDGET = 71
+IDLE_ROUND_STATEMENT_BUDGET = 16
 POLL_BACKOFF_SECONDS_BUDGET = 30
 
 

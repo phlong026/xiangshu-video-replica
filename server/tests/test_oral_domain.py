@@ -3771,7 +3771,7 @@ def test_oral_clone_claim_is_exclusive_and_expired_submit_is_quarantined(
 @pytest.mark.parametrize("kind", ["avatar", "voice"])
 @pytest.mark.parametrize("expired", [False, True])
 def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
-    scene: str, kind: str, expired: bool
+    scene: str, kind: str, expired: bool, fake_source_storage: FakeSourceStorage
 ):
     from app.oral_worker import OralLeaseLostError, OralWorkResult, finalize_oral_work
     from app.usage_billing import accept_operation
@@ -3817,6 +3817,8 @@ def test_stopped_clone_refunds_budget_and_rejects_late_receipt(
             "lease_expires_at='2000-01-01T00:00:00Z' WHERE id=%s",
             (started.task_id,),
         )
+        assert _run_pg_worker(worker_id="recovery", storage=fake_source_storage) == 0
+        assert _wallet("employee_1") == (20, 0)
         assert _claim("recovery-worker") is None
     else:
         with pg_transaction() as raw:
@@ -4137,7 +4139,9 @@ def test_manual_oral_reconciliation_rejects_non_attention_states(
         )
 
 
-def test_expired_oral_submission_releases_queue_slot_once(scene: str) -> None:
+def test_expired_oral_submission_releases_queue_slot_once(
+    scene: str, fake_source_storage: FakeSourceStorage
+) -> None:
     avatar_id, voice_id = _seed_ready_assets()
     task = _create_task(
         actor=actor(),
@@ -4158,6 +4162,11 @@ def test_expired_oral_submission_releases_queue_slot_once(scene: str) -> None:
         (task.task_id,),
     )
 
+    assert _run_pg_worker(worker_id="expiry-worker", storage=fake_source_storage) == 0
+    assert (
+        _fetch("SELECT status FROM oral_tasks WHERE id = %s", (task.task_id,))["status"]
+        == "SUBMISSION_UNCERTAIN"
+    )
     assert _claim("expiry-worker") is None
     assert _claim("expiry-worker-2") is None
     row = _fetch(

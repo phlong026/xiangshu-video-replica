@@ -1455,6 +1455,35 @@ def test_event_stop_during_wait_closes_listener(
     assert listener.closed
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [("SUBMITTING", "SUBMISSION_UNCERTAIN"), ("ARCHIVING", "SUCCEEDED")],
+)
+def test_idle_fifo_recovers_last_expired_lease(fair_state: str, status: str, expected: str) -> None:
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1, task_status=status)
+    with psycopg.connect(fair_state) as db:
+        db.execute("UPDATE runtime_settings SET fair_queue_enabled = false")
+        db.execute("UPDATE user_queue_cursors SET running_tasks_count = 1")
+        db.execute(
+            "UPDATE generation_tasks SET locked_by = 'lost', locked_until = now() - interval '1h'"
+        )
+        if status == "ARCHIVING":
+            db.execute(
+                "UPDATE generation_tasks SET archive_status = 'ARCHIVE_FAILED', "
+                "provider_result_url = 'cos://bucket/retry.mp4'"
+            )
+    storage = FakeStorageAdapter(provider="cos", bucket="bucket")
+    for _ in range(2):
+        assert run_pg_worker_once(worker_id="recover", storage=storage) == 0
+    with psycopg.connect(fair_state) as db:
+        assert db.execute("SELECT status, locked_by FROM generation_tasks").fetchone() == (
+            expected,
+            None,
+        )
+    assert _cursor_count(fair_state, "u1") == 0
+    assert len(_audit_actions(fair_state)) == 1
+
+
 def test_idle_worker_rotates_eight_oldest_cursors(fair_state: str) -> None:
     users = [f"u{i}" for i in range(10)]
     _seed(fair_state, user_ids=users, tasks_per_user=0)

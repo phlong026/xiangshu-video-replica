@@ -4768,6 +4768,7 @@ def test_viral_list_reads_only_and_weekly_worker_prepares_cloud_media_on_pg(
     # PG worker 消费：租约获取/完成走 pg_transaction 短事务。
     # A configured collection cannot occupy the generation worker pool.
     advanced: list[str] = []
+    monkeypatch.setattr("app.generation_worker._render_work", lambda: (True, True))
     monkeypatch.setattr("app.generation_worker.claim_oral_work", lambda *args, **kwargs: None)
     # 真实租约同时按操作人和尝试轮次定位调用。
     monkeypatch.setattr(

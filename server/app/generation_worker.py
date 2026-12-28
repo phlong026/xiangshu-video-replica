@@ -1557,6 +1557,35 @@ def _follow_up_work(*, include_views: bool = True) -> tuple[bool, bool, bool]:
         return row["earlier"], row["frame"], row["sheet"]
 
 
+def _render_work() -> tuple[bool, bool]:
+    # 导入提交后再看口播和视频。只排除整条空队列，不在这里判断租约、到期时间或容量。
+    with _worker_transaction() as conn:
+        row = conn.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM oral_tasks
+                WHERE status IN ('QUEUED', 'SUBMITTING', 'RUNNING', 'ARCHIVING')
+                UNION ALL
+                SELECT 1 FROM oral_avatars
+                WHERE submission_state IN ('LOCAL_PENDING', 'SUBMITTING')
+                   OR (submission_state = 'SUBMITTED' AND status = 'RUNNING')
+                UNION ALL
+                SELECT 1 FROM oral_voices
+                WHERE submission_state IN ('LOCAL_PENDING', 'SUBMITTING')
+                   OR (submission_state = 'SUBMITTED' AND status = 'RUNNING')
+            ) AS oral, fair_queue_enabled OR EXISTS (
+                SELECT 1 FROM generation_tasks
+                WHERE status IN ('PENDING', 'QUEUED', 'SUBMITTING', 'RUNNING', 'ARCHIVING')
+                   OR (status = 'SUCCEEDED' AND archive_status = 'ARCHIVE_FAILED')
+            ) AS video
+            FROM runtime_settings WHERE id = 1
+            """
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("runtime settings capacity row is missing")
+        return row["oral"], row["video"]
+
+
 def run_pg_worker_once(
     *,
     worker_id: str,
@@ -1607,12 +1636,14 @@ def run_pg_worker_once(
         if (viral := claim(acquire_viral_import_task)) is not None:
             _run_viral_import(viral, storage)
             yield 1
-        if (oral := claim(claim_oral_work)) is not None:
+        oral_due, video_due = _render_work()
+        if oral_due and (oral := claim(claim_oral_work)) is not None:
             if not _run_oral(oral, storage, oral_vendor):
                 yield 0  # 准备时租约丢失，重新开始一轮，不占用限额。
                 return
             yield 1
-        if (lease := claim(acquire_generation_work)) is not None:
+        # 口播即使只回收过期租约，也可能在认领期间有视频入队。
+        if (oral_due or video_due) and (lease := claim(acquire_generation_work)) is not None:
             try:
                 with (
                     billing_context(

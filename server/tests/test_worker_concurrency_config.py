@@ -301,6 +301,7 @@ def worker_cycle(monkeypatch: pytest.MonkeyPatch):
         return take
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
+    monkeypatch.setattr(worker, "_render_work", lambda: (True, True))
     monkeypatch.setattr(worker, "_follow_up_work", lambda: (True, True, True))
     monkeypatch.setattr(worker, "_cleanup_audio_objects", lambda *args: None)
     monkeypatch.setattr(worker, "sweep_replica_pipelines", lambda **kwargs: None)
@@ -357,6 +358,27 @@ def test_oral_arriving_after_import_precedes_queued_video_at_limit(worker_cycle,
     assert run(1) == 1
     assert calls == ["prompt", *_CLAIMS[:3]]
     assert set(pending) == {"acquire_generation_work"}
+
+
+def test_video_arriving_during_unsuccessful_oral_claim_runs_in_same_cycle(
+    worker_cycle, monkeypatch
+):
+    run, calls, pending, active = worker_cycle
+    monkeypatch.setattr(generation_worker, "_render_work", lambda: (True, False))
+
+    def quarantine_expired_oral(*args, **kwargs):
+        assert active
+        calls.append("claim_oral_work")
+        pending["acquire_generation_work"] = {
+            "id": "video",
+            "created_by_user_id": "owner",
+            "attempt": 1,
+        }
+
+    monkeypatch.setattr(generation_worker, "claim_oral_work", quarantine_expired_oral)
+    monkeypatch.setattr(generation_worker, "_run_pg_generation_step", lambda **kwargs: None)
+    assert run(1) == 1
+    assert calls == ["prompt", *_CLAIMS[:4]]
 
 
 def test_oral_preparation_lease_loss_restarts_without_counting(worker_cycle, monkeypatch):
