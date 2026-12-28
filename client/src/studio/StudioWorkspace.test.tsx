@@ -31,6 +31,7 @@ import type {
   StudioState,
   TaskFacts,
 } from "./types";
+import * as ui from "./ui";
 
 // 恢复爆款列表后会挂载滚动分页观察器，jsdom 需要提供浏览器边界替身。
 vi.stubGlobal(
@@ -5772,6 +5773,32 @@ describe("视频生成（C2 独立创作）", () => {
       expect(submit).toBeEnabled();
     },
   );
+
+  it("报价弹窗开关不重绘导航，折叠和切换页面仍能更新导航", async () => {
+    live.loadStudioData.mockResolvedValue(emptyStudioData);
+    render(<StudioWorkspace currentUser={reviewUser} />);
+    await openVideoPage();
+    act(() => currentExtractionContext().patchDraft({ prompt: "庭院" }));
+    const icons = vi.spyOn(ui, "Icon");
+    await act(async () =>
+      currentExtractionContext().requestGeneration("视频生成"),
+    );
+    fireEvent.click(within(screen.getByRole("dialog")).getByLabelText("关闭"));
+    const homeIcons = icons.mock.calls.filter(
+      ([props]) => props.name === "home",
+    );
+    icons.mockRestore();
+    expect(homeIcons).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "收起侧边栏" }));
+    const navigation = within(
+      screen.getByRole("navigation", { name: "主要导航" }),
+    );
+    const tasks = navigation.getByRole("button", { name: "任务列表" });
+    expect(tasks).toHaveAttribute("title", "任务列表");
+    fireEvent.click(tasks);
+    expect(tasks).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("heading", { name: "任务列表" })).toBeVisible();
+  });
 
   it("工作台基准：重复打开视频报价不提交，修改时长后仅接受当前报价", async () => {
     live.loadStudioData.mockResolvedValue(emptyStudioData);

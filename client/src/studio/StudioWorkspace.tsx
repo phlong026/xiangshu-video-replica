@@ -1634,21 +1634,24 @@ export function StudioWorkspace({
     };
   }, [livePanel, refresh, setState]);
 
-  const navigate: StudioContextValue["navigate"] = (page, patch = {}) => {
-    if (!isCurrentWorkspace()) return;
-    operationRef.current += 1;
-    const next = setState((previous) =>
-      navigateStudioState(previous, page, patch),
-    );
-    window.history.pushState(null, "", studioHashForState(next));
-    if (menuOpen) setMenuOpen(false);
-    if (showSearch) setShowSearch(false);
-    if (livePanel) {
-      refresh();
-      setLivePanel(undefined);
-    }
-    window.scrollTo?.({ top: 0 });
-  };
+  const navigate = useCallback<StudioContextValue["navigate"]>(
+    (page, patch = {}) => {
+      if (!isCurrentWorkspace()) return;
+      operationRef.current += 1;
+      const next = setState((previous) =>
+        navigateStudioState(previous, page, patch),
+      );
+      window.history.pushState(null, "", studioHashForState(next));
+      if (menuOpen) setMenuOpen(false);
+      if (showSearch) setShowSearch(false);
+      if (livePanel) {
+        refresh();
+        setLivePanel(undefined);
+      }
+      window.scrollTo?.({ top: 0 });
+    },
+    [isCurrentWorkspace, setState, menuOpen, showSearch, livePanel, refresh],
+  );
   const patchDraft = (
     patch: Partial<StudioDraft>,
     options?: { persistNow?: boolean },
@@ -2379,18 +2382,54 @@ export function StudioWorkspace({
     setLivePanel(undefined);
     refresh();
   };
-  const visibleNavGroups =
-    currentUser.role === "admin"
-      ? [
-          ...navGroups,
-          {
-            label: "系统",
-            pages: [
-              { id: "settings" as const, title: "系统设置", icon: "settings" },
-            ],
-          },
-        ]
-      : navGroups;
+  const navigation = useMemo(() => {
+    const visibleNavGroups =
+      currentUser.role === "admin"
+        ? [
+            ...navGroups,
+            {
+              label: "系统",
+              pages: [
+                {
+                  id: "settings" as const,
+                  title: "系统设置",
+                  icon: "settings",
+                },
+              ],
+            },
+          ]
+        : navGroups;
+    return (
+      <nav aria-label="主要导航">
+        {visibleNavGroups.map((group, index) => (
+          <div
+            className="studio-nav-group"
+            key={group.label || `main-${index}`}
+          >
+            {group.label && (
+              <span className="studio-nav-label">{group.label}</span>
+            )}
+            {group.pages.map((item) => (
+              <button
+                type="button"
+                key={item.id}
+                aria-current={activeNav === item.id ? "page" : undefined}
+                className={activeNav === item.id ? "is-active" : ""}
+                title={sidebarCollapsed ? item.title : undefined}
+                onClick={() => navigate(item.id)}
+              >
+                <Icon name={item.icon} />
+                <span>{item.title}</span>
+                {item.id === "tasks" && activeCount > 0 && (
+                  <small>{activeCount}</small>
+                )}
+              </button>
+            ))}
+          </div>
+        ))}
+      </nav>
+    );
+  }, [currentUser.role, activeNav, activeCount, sidebarCollapsed, navigate]);
 
   const creationWorkspace =
     ["replica", "long-replica", "replacement", "video", "reference"].includes(
@@ -2430,34 +2469,7 @@ export function StudioWorkspace({
           >
             <BrandIdentity />
           </button>
-          <nav aria-label="主要导航">
-            {visibleNavGroups.map((group, index) => (
-              <div
-                className="studio-nav-group"
-                key={group.label || `main-${index}`}
-              >
-                {group.label && (
-                  <span className="studio-nav-label">{group.label}</span>
-                )}
-                {group.pages.map((item) => (
-                  <button
-                    type="button"
-                    key={item.id}
-                    aria-current={activeNav === item.id ? "page" : undefined}
-                    className={activeNav === item.id ? "is-active" : ""}
-                    title={sidebarCollapsed ? item.title : undefined}
-                    onClick={() => navigate(item.id)}
-                  >
-                    <Icon name={item.icon} />
-                    <span>{item.title}</span>
-                    {item.id === "tasks" && activeCount > 0 && (
-                      <small>{activeCount}</small>
-                    )}
-                  </button>
-                ))}
-              </div>
-            ))}
-          </nav>
+          {navigation}
           <button
             type="button"
             className={`studio-account-entry ${state.page === "profile" ? "is-active" : ""}`}

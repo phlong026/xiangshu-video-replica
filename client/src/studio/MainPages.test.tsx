@@ -3303,6 +3303,104 @@ describe("V1.4 任务中心列表", () => {
     },
   );
 
+  it("筛选和无关更新不重扫历史任务，轮询替换列表后重新统计", () => {
+    let reads = 0;
+    const history = Array.from(
+      { length: 2000 },
+      (_, index): StudioTask => ({
+        ...doneTask,
+        id: `old-${index}`,
+        get status() {
+          reads++;
+          return "cancelled" as const;
+        },
+      }),
+    );
+    const value = tasksPage();
+    useStudio.mockReturnValue(value);
+    const view = render(<TasksPage />);
+    fireEvent.click(screen.getByRole("tab", { name: "进行中 2" }));
+    const tasks = [runningTask, ...history, queuedTask, failedTask, doneTask];
+    useStudio.mockReturnValue({ ...value, data: data(tasks) });
+    view.rerender(<TasksPage />);
+    reads = 0;
+    const attention = screen.getByRole("tab", { name: "待处理 1" });
+    const active = screen.getByRole("tab", { name: "进行中 2" });
+    fireEvent.click(attention);
+    expect(screen.getByText(failedTask.title)).toBeVisible();
+    fireEvent.click(active);
+    view.rerender(<TasksPage />);
+    expect(screen.getByText("共 2 条任务")).toBeVisible();
+    expect(reads).toBe(0);
+    useStudio.mockReturnValue({
+      ...value,
+      data: data([{ ...runningTask, status: "uncertain" }, ...tasks.slice(1)]),
+    });
+    view.rerender(<TasksPage />);
+    expect(screen.getByRole("tab", { name: "待处理 2" })).toBeVisible();
+    expect(screen.getByText("共 1 条任务")).toBeVisible();
+    expect(screen.queryByText(runningTask.title)).toBeNull();
+    expect(screen.getByText(queuedTask.title)).toBeVisible();
+  });
+
+  it("工作台基准：2000 条历史任务切换页签和更名输入", async () => {
+    let reads = 0;
+    const history = Array.from(
+      { length: 1998 },
+      (_, index): StudioTask => ({
+        ...doneTask,
+        id: `history-${index}`,
+        get status() {
+          reads++;
+          return index < 39 ? "completed" : "cancelled";
+        },
+      }),
+    );
+    const generation: StudioTask = {
+      ...doneTask,
+      id: "generation-name",
+      backendKind: "generation_batch",
+      type: "视频生成",
+      title: "原名称",
+    };
+    const value = tasksPage();
+    useStudio.mockReturnValue(value);
+    const view = render(<TasksPage />);
+    const active = screen.getByRole("tab", { name: "进行中 2" });
+    const attention = screen.getByRole("tab", { name: "待处理 1" });
+    const completed = screen.getByRole("tab", { name: "已完成" });
+    fireEvent.click(active);
+    useStudio.mockReturnValue({
+      ...value,
+      data: data([generation, ...history, runningTask, failedTask]),
+    });
+    view.rerender(<TasksPage />);
+    await measureStudio(
+      "task-tabs",
+      () => {
+        fireEvent.click(attention);
+        fireEvent.click(active);
+      },
+      () => ({ reads }),
+    );
+    expect(screen.getByText("共 1 条任务")).toBeVisible();
+    fireEvent.click(completed);
+    expect(screen.getByText("共 40 条任务")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重命名" }));
+    const input = screen.getByLabelText("重命名 原名称");
+    let name = "";
+    await measureStudio(
+      "task-rename",
+      (index) => {
+        name = `庭院${index}`;
+        fireEvent.change(input, { target: { value: name } });
+      },
+      () => ({ reads }),
+    );
+    expect(input).toHaveValue(name);
+    expect(renameStudioGenerationTask).not.toHaveBeenCalled();
+  });
+
   it("待核对或部分完成的可交付成片保留在成片页，已取消和无结果的口播不入列", () => {
     const available: StudioTask = {
       ...queuedTask,
@@ -3498,7 +3596,15 @@ describe("V1.4 任务中心列表", () => {
       title: "原视频名称",
       type: "视频生成",
     };
-    const value = tasksPage({ data: data([generationTask]) });
+    let reads = 0;
+    const other: StudioTask = {
+      ...failedTask,
+      get status() {
+        reads++;
+        return "failed" as const;
+      },
+    };
+    const value = tasksPage({ data: data([generationTask, other]) });
     useStudio.mockReturnValue(value);
     renameStudioGenerationTask.mockResolvedValue({
       ...generationTask,
@@ -3507,9 +3613,25 @@ describe("V1.4 任务中心列表", () => {
     render(<TasksPage />);
 
     fireEvent.click(screen.getByRole("button", { name: "重命名" }));
+    const input = screen.getByLabelText("重命名 原视频名称");
+    const save = screen.getByRole("button", { name: "保存名称" });
+    fireEvent.change(input, { target: { value: " " } });
+    expect(save).toBeDisabled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(renameStudioGenerationTask).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: "乡墅" } });
+    expect(save).toBeEnabled();
+    reads = 0;
     fireEvent.change(screen.getByLabelText("重命名 原视频名称"), {
       target: { value: "乡墅庭院成片" },
     });
+    expect(reads).toBe(0);
+    fireEvent.click(screen.getByRole("tab", { name: "待处理 1" }));
+    expect(screen.queryByLabelText("重命名 原视频名称")).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "全部" }));
+    expect(screen.getByLabelText("重命名 原视频名称")).toHaveValue(
+      "乡墅庭院成片",
+    );
     fireEvent.click(screen.getByRole("button", { name: "保存名称" }));
 
     await waitFor(() =>
@@ -3520,6 +3642,53 @@ describe("V1.4 任务中心列表", () => {
     );
     expect(value.updateData).toHaveBeenCalled();
     expect(value.notify).toHaveBeenCalledWith("视频名称已更新。");
+  });
+
+  it("更名失败保留输入，切换和取消后恢复对应任务原标题", async () => {
+    const first: StudioTask = {
+      ...doneTask,
+      backendKind: "generation_batch",
+      title: "第一条",
+    };
+    const second = { ...first, id: "second", title: "第二条" };
+    const value = tasksPage({ data: data([first, second]) });
+    useStudio.mockReturnValue(value);
+    const pending = deferred<StudioTask>();
+    renameStudioGenerationTask.mockReset().mockReturnValueOnce(pending.promise);
+    const view = render(<TasksPage />);
+    const rename = (title: string) => {
+      const row = screen.getByRole("row", { name: new RegExp(title) });
+      fireEvent.click(within(row).getByRole("button", { name: "重命名" }));
+      return screen.getByLabelText(`重命名 ${title}`);
+    };
+    const input = rename(first.title);
+    fireEvent.compositionStart(input);
+    fireEvent.input(input, { target: { value: "xin" }, isComposing: true });
+    fireEvent.compositionEnd(input, { data: "新" });
+    fireEvent.input(input, { target: { value: "  新名称  " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(renameStudioGenerationTask).toHaveBeenCalledWith(first, "新名称");
+    expect(screen.getByRole("button", { name: "保存中…" })).toBeDisabled();
+    fireEvent.change(input, { target: { value: "提交后继续编辑" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(renameStudioGenerationTask).toHaveBeenCalledTimes(1);
+    await act(async () => pending.reject(new Error("保存失败")));
+    expect(value.notify).toHaveBeenCalledWith("保存失败");
+    expect(value.updateData).not.toHaveBeenCalled();
+    expect(input).toHaveValue("提交后继续编辑");
+    useStudio.mockReturnValue({ ...value, data: data([second]) });
+    view.rerender(<TasksPage />);
+    expect(screen.queryByLabelText("重命名 第一条")).toBeNull();
+    useStudio.mockReturnValue(value);
+    view.rerender(<TasksPage />);
+    expect(screen.getByLabelText("重命名 第一条")).toHaveValue(
+      "提交后继续编辑",
+    );
+    const next = rename(second.title);
+    expect(next).toHaveValue(second.title);
+    fireEvent.keyDown(next, { key: "Escape" });
+    expect(screen.queryByLabelText("重命名 第二条")).toBeNull();
+    expect(rename(first.title)).toHaveValue(first.title);
   });
 
   it("普通视频批次支持从任务列表删除，且需二次确认", async () => {

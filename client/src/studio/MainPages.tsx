@@ -1154,11 +1154,20 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     updateData,
     user,
   } = useStudio();
-  const [status, setStatus] = useState("all");
+  const [status, setStatus] = useState<
+    "all" | "active" | "attention" | "completed"
+  >("all");
   const [kind, setKind] = useState("全部");
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState("");
+  // 筛选隐藏输入框后仍可恢复草稿，只有保存按钮的可用性变化才需要重绘列表。
+  const renameDraft = useRef("");
+  const [canSaveName, setCanSaveName] = useState(false);
+  const changeName = (value: string) => {
+    renameDraft.current = value;
+    const valid = Boolean(value.trim());
+    if (valid !== canSaveName) setCanSaveName(valid);
+  };
   const [renameSavingId, setRenameSavingId] = useState<string | null>(null);
   const [pendingRemoveId, setPendingRemoveId] = useState<string>();
   const pendingRemove = pendingRemoveId
@@ -1178,44 +1187,53 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
     setLoadingHistory(null);
     setPendingRemoveId(undefined);
   }, [user.id]);
-  // 页签计数看全部任务，类型计数只受状态筛选影响。
-  const tasks: StudioTask[] = [];
-  const kindCounts = {
-    全部: 0,
-    视频复刻: 0,
-    视频生成: 0,
-    数字人口播: 0,
-    人物置换: 0,
-  };
-  let activeCount = 0;
-  let attentionCount = 0;
-  let generationCount = 0;
-  let replicaCount = 0;
-  for (const task of data.tasks) {
-    const state = task.status;
-    const active = taskIsActive(task);
-    const attention = state === "failed" || state === "uncertain";
-    if (active) activeCount++;
-    if (attention) attentionCount++;
-    if (task.backendKind === "generation_batch") generationCount++;
-    if (task.backendKind === "replica_pipeline") replicaCount++;
-    const matches = worksOnly
-      ? taskHasDeliverable(task)
-      : status === "all" ||
-        (status === "active" && active) ||
-        (status === "attention" && attention) ||
-        (status === "completed" &&
-          (state === "completed" || state === "partial"));
-    if (!matches) continue;
-    kindCounts.全部++;
-    kindCounts[task.type]++;
-    if (kind === "全部" || kind === task.type) tasks.push(task);
-  }
-  const kindItems = Object.entries(kindCounts).map(([id, count]) => ({
-    id,
-    label: id === "全部" ? "全部类型" : id,
-    count,
-  }));
+  // 页签和分页统计只随任务快照变化，切换筛选时沿用原顺序。
+  const { byStatus, generationCount, replicaCount } = useMemo(() => {
+    const byStatus = {
+      all: data.tasks,
+      active: [] as StudioTask[],
+      attention: [] as StudioTask[],
+      completed: [] as StudioTask[],
+      works: [] as StudioTask[],
+    };
+    let generationCount = 0;
+    let replicaCount = 0;
+    for (const task of data.tasks) {
+      const state = task.status;
+      if (taskIsActive(task)) byStatus.active.push(task);
+      else if (state === "failed" || state === "uncertain")
+        byStatus.attention.push(task);
+      else if (state === "completed" || state === "partial")
+        byStatus.completed.push(task);
+      if (worksOnly && taskHasDeliverable(task)) byStatus.works.push(task);
+      if (task.backendKind === "generation_batch") generationCount++;
+      if (task.backendKind === "replica_pipeline") replicaCount++;
+    }
+    return { byStatus, generationCount, replicaCount };
+  }, [data.tasks, worksOnly]);
+  const activeCount = byStatus.active.length;
+  const attentionCount = byStatus.attention.length;
+  const matches = byStatus[worksOnly ? "works" : status];
+  const kindItems = useMemo(() => {
+    const counts = {
+      全部: matches.length,
+      视频复刻: 0,
+      视频生成: 0,
+      数字人口播: 0,
+      人物置换: 0,
+    };
+    for (const task of matches) counts[task.type]++;
+    return Object.entries(counts).map(([id, count]) => ({
+      id,
+      label: id === "全部" ? "全部类型" : id,
+      count,
+    }));
+  }, [matches]);
+  const tasks = useMemo(
+    () =>
+      kind === "全部" ? matches : matches.filter((task) => task.type === kind),
+    [matches, kind],
+  );
   const generationRequest = useRef(0);
   const generationPage = data.pagination?.generationTasks;
   const replicaPage = data.pagination?.replicaTasks;
@@ -1320,7 +1338,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   };
   const saveTaskName = async (task: StudioTask) => {
     if (review || renameSavingId) return;
-    const name = renameDraft.trim();
+    const name = renameDraft.current.trim();
     if (!name) {
       notify("视频名称不能为空。");
       return;
@@ -1334,7 +1352,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
         applyTaskEdit(current, task, { title: updated.title }),
       );
       setRenamingId(null);
-      setRenameDraft("");
+      changeName("");
       notify("视频名称已更新。");
     } catch (cause) {
       notify(
@@ -1419,8 +1437,8 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                       <input
                         aria-label={`重命名 ${task.title}`}
                         maxLength={120}
-                        value={renameDraft}
-                        onChange={(event) => setRenameDraft(event.target.value)}
+                        defaultValue={renameDraft.current}
+                        onChange={(event) => changeName(event.target.value)}
                         onKeyDown={(event) => {
                           if (event.key === "Enter") void saveTaskName(task);
                           if (event.key === "Escape") setRenamingId(null);
@@ -1457,7 +1475,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                           <Button
                             variant="quiet"
                             disabled={
-                              renameSavingId === task.id || !renameDraft.trim()
+                              renameSavingId === task.id || !canSaveName
                             }
                             onClick={() => void saveTaskName(task)}
                           >
@@ -1478,7 +1496,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
                           variant="quiet"
                           onClick={() => {
                             setRenamingId(task.id);
-                            setRenameDraft(task.title);
+                            changeName(task.title);
                           }}
                         >
                           重命名
