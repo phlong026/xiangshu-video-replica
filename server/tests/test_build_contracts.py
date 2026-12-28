@@ -440,6 +440,90 @@ def _matrix_entry(workflow: str, platform: str) -> str:
     return "\n".join(lines[start:end])
 
 
+@pytest.fixture
+def fake_cargo(tmp_path: Path) -> Path:
+    mock = tmp_path / "cargo.cjs"
+    mock.write_text(
+        """
+        const {existsSync} = require("node:fs");
+        require("node:child_process").spawnSync = (command, args, options) => {
+          if (command !== "cargo" || args[0] !== "tree" || !args.includes("--locked") ||
+              !args.includes("--target") || !args.includes("normal,build") ||
+              !existsSync(options.cwd + "/client/src-tauri/Cargo.toml")) {
+            throw new Error("unexpected cargo tree command");
+          }
+          process.stdout.write(args[args.indexOf("--target") + 1] + "\\n");
+          return {stdout: process.env.TREE, status: Number(process.env.STATUS)};
+        };
+        require("node:module").syncBuiltinESMExports();
+        """,
+        encoding="utf-8",
+    )
+    return mock
+
+
+def test_customer_dependency_gate_checks_target_tree_and_fails_closed(fake_cargo: Path) -> None:
+    gate = "scripts/release/check-desktop-deps.mjs"
+    package = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+    assert package["scripts"]["check:tauri"].startswith(f"node {gate} && ")
+    workflow = (REPO_ROOT / ".github/workflows/desktop-build.yml").read_text(encoding="utf-8")
+    assert f'node {gate} "$RUST_TARGET"' in workflow
+    for line, code, success in [
+        ("gzip v1.0.0", 0, True),
+        ("zip v4.6.1", 0, False),
+        ("glib v0.18.5 (*)", 0, False),
+        ("proc-macro-error v1.0.4", 0, False),
+        ("chrono v0.4.45", 0, False),
+        ("", 0, False),
+        ("", 1, False),
+    ]:
+        result = subprocess.run(
+            ["node", "--require", str(fake_cargo), gate, "x86_64-pc-windows-msvc"],
+            env={**os.environ, "TREE": line, "STATUS": str(code)},
+            check=False,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            timeout=15,
+        )
+        assert (result.returncode == 0) == success, line
+        assert result.stdout.splitlines() == [b"x86_64-pc-windows-msvc"]
+
+
+@pytest.mark.parametrize("tree, allowed", [("gzip v1.0.0", True), ("zip v4.6.1", False)])
+def test_tauri_build_checks_desktop_dependencies_before_frontend(
+    fake_cargo: Path, tree: str, allowed: bool
+) -> None:
+    client = REPO_ROOT / "client"
+    config = json.loads((client / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+    hook = config["build"]["beforeBuildCommand"]
+    assert hook == "node ../scripts/release/check-desktop-deps.mjs && npm run build"
+    for overlay in ("customer", "macos"):
+        path = client / f"src-tauri/tauri.{overlay}.conf.json"
+        assert "beforeBuildCommand" not in json.loads(path.read_text(encoding="utf-8")).get(
+            "build", {}
+        )
+
+    result = subprocess.run(
+        hook.replace("node ", f'node --require "{fake_cargo}" ').replace(
+            "npm run build", "echo frontend"
+        ),
+        shell=True,
+        cwd=client,
+        env={**os.environ, "TREE": tree, "STATUS": "0"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert (result.returncode == 0) == allowed, result.stderr
+    assert result.stdout.splitlines() == (
+        ["x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin", "frontend"]
+        if allowed
+        else ["x86_64-pc-windows-msvc"]
+    )
+
+
 def test_desktop_installer_workflow_builds_three_internal_test_targets() -> None:
     workflow_path = REPO_ROOT / ".github/workflows/desktop-build.yml"
 

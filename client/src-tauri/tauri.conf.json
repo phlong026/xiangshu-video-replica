@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node ../scripts/release/check-desktop-deps.mjs && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
