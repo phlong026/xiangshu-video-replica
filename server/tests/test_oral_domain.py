@@ -47,7 +47,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -4311,6 +4311,61 @@ def test_oral_outputs_use_existing_authorized_cloud_namespaces(
     assert result.stored is not None
     assert result.stored.key in fake_source_storage.objects
     assert all(method == "GET" for method, _ in transport.calls)
+
+
+def test_oral_delivery_rejects_stale_attempt_and_replayed_asset(
+    scene: str, fake_source_storage: FakeSourceStorage
+) -> None:
+    avatar, voice = _seed_ready_assets()
+    task = _create_task(
+        actor=actor(),
+        identity_id="ident-1",
+        avatar_id=avatar,
+        voice_id=voice,
+        mode="TTS",
+        title="口播交付",
+        script_text="旧轮次不能改变本轮归档。",
+        audio_asset_id=None,
+        subtitle=None,
+        idempotency_key="oral-delivery-attempt",
+    )
+    submit = _claim("submit")
+    assert submit is not None and submit.kind == "task_submit"
+    _finalize_work(lease=submit, result=OralWorkResult("submitted", provider_task_id="vt"))
+    _exec("UPDATE oral_tasks SET next_attempt_at=NULL WHERE id=%s", (task.task_id,))
+    poll = _claim("poll")
+    assert poll is not None and poll.kind == "task_poll"
+    with pytest.raises(OralLeaseLostError, match="oral poll"):
+        _finalize_work(
+            lease=replace(poll, attempt_count=poll.attempt_count - 1),
+            result=OralWorkResult("failed", message="晚到的失败"),
+        )
+    _finalize_work(
+        lease=poll,
+        result=OralWorkResult("archive", provider_result_url="https://media.example/out.mp4"),
+    )
+    archive = _claim("archive")
+    assert archive is not None and archive.kind == "task_archive"
+    stored = fake_source_storage.put_object("result.mp4", b"result", content_type="video/mp4")
+    result = OralWorkResult("ready", stored=stored, duration_sec=1)
+    with pytest.raises(OralLeaseLostError, match="oral archive"):
+        _finalize_work(
+            lease=replace(archive, attempt_count=archive.attempt_count - 1), result=result
+        )
+    assert not _fetchall("SELECT id FROM assets WHERE storage_uri=%s", (stored.uri,))
+    assert _wallet("employee_1") == (19, 1)
+    _finalize_work(lease=archive, result=result)
+    with pytest.raises(OralLeaseLostError, match="oral archive"):
+        _finalize_work(lease=archive, result=OralWorkResult("failed", message="晚到的归档失败"))
+    assert len(_fetchall("SELECT id FROM assets WHERE storage_uri=%s", (stored.uri,))) == 1
+    assert _wallet("employee_1") == (19, 0)
+    assert [
+        row["type"]
+        for row in _fetchall(
+            "SELECT type FROM wallet_transactions WHERE oral_task_id=%s ORDER BY ledger_sequence",
+            (task.task_id,),
+        )
+    ] == ["RESERVE", "SETTLE"]
 
 
 def test_generation_worker_completes_oral_task_and_settles_once(
