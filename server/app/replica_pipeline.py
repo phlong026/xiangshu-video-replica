@@ -551,6 +551,7 @@ def set_next_poll(
     lease: ReplicaPipelineLease,
     *,
     wait_failures: int = 1,
+    observed_poll_at: datetime | None = None,
 ) -> None:
     """子任务未完成：置退避后的下次可领时间并立即释放租约（方案 §3.3）."""
     # 已结清的待处理任务只需观察原产物是否恢复。主动重生成会单独重置调度时间。
@@ -559,13 +560,18 @@ def set_next_poll(
         if lease.status == STATUS_NEEDS_REVIEW_SETTLED
         else _backoff_seconds(wait_failures)
     )
+    # 读完子任务后可能已有完成通知。只在本轮观察仍有效时退避，业务重试始终退避。
     moved = conn.execute(
-        "UPDATE replica_pipeline_tasks SET next_poll_at = clock_timestamp() "
-        "+ (%s || ' seconds')::interval, "
-        "locked_by = NULL, locked_until = NULL, updated_at = now() "
-        "WHERE id = %s AND attempt = %s AND locked_by = %s "
-        "AND locked_until IS NOT NULL AND locked_until > clock_timestamp()",
-        (str(delay), lease.id, lease.attempt, lease.worker_id),
+        """
+        UPDATE replica_pipeline_tasks SET next_poll_at = CASE
+            WHEN next_poll_at = COALESCE(%s::timestamptz, next_poll_at)
+            THEN clock_timestamp() + (%s || ' seconds')::interval
+            ELSE next_poll_at END,
+            locked_by = NULL, locked_until = NULL, updated_at = now()
+        WHERE id = %s AND attempt = %s AND locked_by = %s
+            AND locked_until IS NOT NULL AND locked_until > clock_timestamp()
+        """,
+        (observed_poll_at, str(delay), lease.id, lease.attempt, lease.worker_id),
     ).rowcount
     _assert_lease_write_applied(moved)
 
@@ -613,11 +619,15 @@ def wake_for_completed_task(conn: BusinessConnection, *, project_id: str, task_i
     """只提前当前子任务所属的轮询，推进和授权仍由持有租约的驱动器复核。"""
     moved = conn.execute(
         """
-        UPDATE replica_pipeline_tasks SET next_poll_at = clock_timestamp()
+        UPDATE replica_pipeline_tasks SET next_poll_at = CASE
+            WHEN locked_by IS NULL THEN clock_timestamp()
+            ELSE GREATEST(clock_timestamp(), next_poll_at + interval '1 microsecond') END
         WHERE project_id = %s
           AND status IN ('IMPORTING', 'ANALYZING', 'FIRST_FRAMING', 'GENERATING')
-          AND suspended_at IS NULL AND locked_by IS NULL
-          AND next_poll_at > clock_timestamp()
+          AND suspended_at IS NULL
+          AND ((locked_by IS NULL AND next_poll_at > clock_timestamp())
+               OR (locked_by IS NOT NULL AND locked_until > clock_timestamp()
+                   AND next_poll_at <= clock_timestamp()))
           AND stage_detail ->> 'storyboardReview' IS NULL
           AND stage_detail #>> '{firstFrame,review}' IS NULL
           AND CASE status

@@ -2021,7 +2021,7 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
         rp.defer_generation_review(conn, lease, code=result.failure_code)
         return "waiting"
     if result.kind == "waiting":
-        rp.set_next_poll(conn, lease, wait_failures=1)
+        rp.set_next_poll(conn, lease, observed_poll_at=row["next_poll_at"])
         return "waiting"
     if result.kind == "advanced":
         return "advanced"

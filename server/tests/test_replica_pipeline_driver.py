@@ -879,6 +879,54 @@ def test_child_completion_only_schedules_the_current_parent(
     assert lease and lease.id == key and lease.status == status and lease.attempt == 1
 
 
+@pytest.mark.parametrize("notify_current", [True, False])
+def test_child_finishes_between_observation_and_backoff(
+    dsn: str, monkeypatch: pytest.MonkeyPatch, notify_current: bool
+) -> None:
+    from app import replica_pipeline_stages as stages
+
+    with psycopg.connect(dsn) as raw:
+        biz = BusinessConnection.postgres(raw)
+        biz.execute("DELETE FROM replica_pipeline_tasks")
+        key = _seed(biz, status=rp.STATUS_IMPORTING, slot=f"race-{notify_current}")
+        _seed_open_import_subtask(biz, key, status="RUNNING")
+        lease = rp.acquire_replica_pipeline(biz, worker_id="parent")
+        assert lease and lease.id == key
+    observe = stages.run_pipeline_stage
+    task_id = f"imp-{key}"
+
+    def finish_after_read(
+        conn: BusinessConnection, active: rp.ReplicaPipelineLease
+    ) -> stages.StageResult:
+        result = observe(conn, active)
+        assert result.kind == "waiting"
+        with psycopg.connect(dsn) as raw:
+            child = BusinessConnection.postgres(raw)
+            assert (
+                child.execute(
+                    "UPDATE viral_import_tasks SET status='SUCCEEDED' WHERE id=%s", (task_id,)
+                ).rowcount
+                == 1
+            )
+            raw.commit()
+            rp.wake_for_completed_task(
+                child, project_id=active.project_id, task_id=task_id if notify_current else "old"
+            )
+            assert rp.acquire_replica_pipeline(child, worker_id="other") is None
+        return result
+
+    monkeypatch.setattr(rp, "pipeline_enabled", lambda _: True)
+    monkeypatch.setattr(stages, "run_pipeline_stage", finish_after_read)
+    with psycopg.connect(dsn) as raw:
+        assert stages.drive_pipeline_once(BusinessConnection.postgres(raw), lease) == "waiting"
+    with psycopg.connect(dsn) as raw:
+        next_lease = rp.acquire_replica_pipeline(BusinessConnection.postgres(raw), worker_id="next")
+    if notify_current:
+        assert next_lease and next_lease.id == key and next_lease.attempt == lease.attempt + 1
+    else:
+        assert next_lease is None
+
+
 def test_source_wake_respects_fallback_review_lease_and_suspension(biz: BusinessConnection) -> None:
     biz.execute("DELETE FROM replica_pipeline_tasks")
     key = _seed(biz, status=rp.STATUS_FIRST_FRAMING, slot="source", poll_offset_seconds=300)
