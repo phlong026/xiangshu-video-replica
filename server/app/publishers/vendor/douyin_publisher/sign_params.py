@@ -569,7 +569,9 @@ def fetch_ms_token_from_mssdk(
         if seed_token:
             params["msToken"] = seed_token
 
-        from http_client import http_post
+        # 必须相对导入：本包按 app.publishers.vendor.douyin_publisher 加载，顶层没有
+        # http_client；绝对导入会让 mssdk 换票抛 ModuleNotFoundError（VENDOR-NOTES 改造点 3）。
+        from .http_client import http_post
 
         for url in (MSSDK_TOKEN_URL, MSSDK_COMMON_URL):
             try:

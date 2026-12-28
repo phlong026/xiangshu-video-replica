@@ -28,6 +28,10 @@
    → 相对导入。
 2. 运行依赖：`requests`、`curl-cffi`、`cryptography`（已在 pyproject）+ 外部 **Node.js ≥ 18**
    （部署前置条件，缺失时适配层 fail-fast）。
+3. `sign_params.py`：mssdk 换票里的 `from http_client import http_post` → 相对导入。上游按
+   独立脚本运行所以用绝对导入；包导入下这一行抛 `ModuleNotFoundError`，且被 `probe_douyin`
+   的探测边界只记成类型名——生产上唯一一次抖音发布（2026-12-03）与之后的登录态校验
+   都因此失败（回归测试见 `tests/test_publish_douyin_mssdk.py`）。
 
 ## 已知运行约束
 
