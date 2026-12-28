@@ -21,8 +21,12 @@ failover owned by the database layer.
 - Budget connections for two API processes, four Workers, maintenance and one
   migration session. Tune the per-process `VIDEO_REPLICA_PG_POOL_MAX` so the
   total remains below the service connection limit with failover headroom.
-- Run `deploy/postgres/migrate.sh` from one designated migration host before
-  rolling application processes. Its `flock` is host-local and is not a
+- For the standalone host deployment, stop all application writers and
+  verify quiescence before running `deploy/postgres/migrate.sh` on the
+  designated host. Keep traffic closed until the unique revision, indexes,
+  accounting and application compatibility are verified. For customer Compose,
+  follow the maintenance procedure in [the customer runbook](../customer/README.md#7-部署文件tls-与受控升级上线评审-r02r06).
+  Its `flock` is host-local and is not a
   distributed migration lock. The script runs the customer PostgreSQL/TLS
   validator before Alembic can touch the target.
 - After the complete migration, a truly empty database may use the guarded

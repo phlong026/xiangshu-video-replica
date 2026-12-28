@@ -35,6 +35,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = REPO_ROOT / "deploy" / "customer"
 COMPOSE = PACKAGE_DIR / "compose.yaml"
@@ -114,7 +116,7 @@ def test_compose_declares_exactly_the_rollout_topology() -> None:
     assert optional_line is not None
     assert required_line.group(1).split() + optional_line.group(1).split() == list(ROLLOUT_SERVICES)
     # Optional services are only rolled when the target compose declares them.
-    assert "mapfile -t CONFIGURED_SERVICES < <(compose config --services)" in rollout
+    assert "configured=$(compose config --services)" in rollout
     assert "OPTIONAL_SERVICES=(" in rollout
     assert 'SERVICES+=("$service")' in rollout
 
@@ -133,14 +135,20 @@ def test_migrate_is_the_only_schema_ddl_role() -> None:
 
 def test_connection_pool_budget_fits_the_database_limit() -> None:
     text = (REPO_ROOT / "server" / "app" / "db_pg.py").read_text(encoding="utf-8")
-    default_max = int(re.search(r"DEFAULT_POOL_MAX = (\d+)", text).group(1))
+    match = re.search(r"DEFAULT_POOL_MAX = (\d+)", text)
+    assert match is not None
+    default_max = int(match.group(1))
     assert default_max == 8
     processes = sum(1 for service in ROLLOUT_SERVICES if service.startswith(("api", "worker")))
     assert processes == 8
     budget = processes * default_max
     compose = _compose_text()
-    max_connections = int(re.search(r"max_connections=(\d+)", compose).group(1))
-    reserved = int(re.search(r"superuser_reserved_connections=(\d+)", compose).group(1))
+    match = re.search(r"max_connections=(\d+)", compose)
+    assert match is not None
+    max_connections = int(match.group(1))
+    match = re.search(r"superuser_reserved_connections=(\d+)", compose)
+    assert match is not None
+    reserved = int(match.group(1))
     # 64 + 1 transient migrate + 3 reserved <= declared limit (README §3).
     assert budget + 1 + reserved <= max_connections, (budget, max_connections)
     assert "VIDEO_REPLICA_PG_POOL_MAX" in compose
@@ -281,7 +289,9 @@ def test_container_health_probe_preserves_ingress_headers_and_fails_on_not_ready
         thread.join(timeout=5)
 
 
-def test_readiness_probe_headers_pass_production_boundary_without_bypassing_it(monkeypatch) -> None:
+def test_readiness_probe_headers_pass_production_boundary_without_bypassing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fastapi.testclient import TestClient
 
     from app import main as main_module
