@@ -942,10 +942,13 @@ describe("TaskRecordsPanel", () => {
       "src",
       "https://stage-preview/asset-ok",
     );
+    // 预览可先于交接后的实体和钱包刷新显示。
+    await waitFor(() => {
+      expect(loadEntities).toHaveBeenCalledTimes(1);
+      expect(wallet).toHaveBeenCalledTimes(2);
+    });
     expect(api.getGenerationBatch).toHaveBeenCalledTimes(1);
     expect(load).toHaveBeenCalledTimes(1);
-    expect(loadEntities).toHaveBeenCalledTimes(1);
-    expect(wallet).toHaveBeenCalledTimes(2);
     expect(api.listGenerationBatches).not.toHaveBeenCalled();
     expect(
       screen.getByRole("button", { name: "打开批次 batch-1" }),

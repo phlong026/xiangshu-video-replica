@@ -5454,6 +5454,13 @@ describe("视频生成（C2 独立创作）", () => {
       fireEvent.click(
         screen.getByRole("button", { name: "重试读取草稿参考图" }),
       );
+    if (process.env.STUDIO_BENCH_DIR) {
+      // 恢复提示定时消失产生一次渲染，不能算作重试成本。
+      const notice = "已恢复上次云端草稿，请核对内容并确认终稿。";
+      await waitFor(() => expect(screen.queryByText(notice)).toBeNull(), {
+        timeout: 5_000,
+      });
+    }
     await measureStudio(
       "reference-retry",
       async () => {
