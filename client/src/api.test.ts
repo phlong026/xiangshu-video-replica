@@ -73,6 +73,7 @@ import {
   getMaterialCachedPreview,
   getMaterialCachedPreviews,
   getMaterialCacheUsage,
+  getOralResultLink,
   getOralTask,
   getProject,
   getScriptFromAudioTask,
@@ -2158,6 +2159,32 @@ describe("人物 IP 口播资产 API", () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       "http://127.0.0.1:8000/api/oral/tasks?limit=20&offset=20",
     );
+  });
+
+  it("口播成片直链通过当前会话按原生任务 ID 发起无请求体 POST", async () => {
+    const link = { url: "https://example.invalid/video.mp4" };
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      Response.json(link),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const token = crypto.randomUUID();
+    const detach = attachCustomerSessionToken(token);
+    try {
+      await expect(getOralResultLink("oral 1")).resolves.toEqual(link);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(new URL(url).pathname).toBe(
+        "/api/oral/tasks/oral%201/result-link",
+      );
+      expect(init.method).toBe("POST");
+      expect(init.body).toBeUndefined();
+      expect(new Headers(init.headers).get("Authorization")).toBe(
+        `Bearer ${token}`,
+      );
+    } finally {
+      detach();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("口播详情按编码后的原生任务 ID 读取", async () => {

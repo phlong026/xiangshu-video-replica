@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
+from app.oral_delivery import ORAL_RESULT_HOST
+
 if TYPE_CHECKING:
     import psycopg
 
@@ -127,7 +129,7 @@ _KEPT_RESPONSE_HEADERS = frozenset(
         "x-ratelimit-reset",
     }
 )
-_URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+")
+_URL_PATTERN = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
 _NORMALIZED_SECRET_KEYS = frozenset(re.sub(r"[^a-z0-9]", "", key) for key in _SECRET_KEYS)
 _BEARER_PATTERN = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
 _COOKIE_HEADER_PATTERN = re.compile(
@@ -242,6 +244,8 @@ def redact_url(url: str) -> str:
     try:
         parts = urlsplit(url)
         host = parts.hostname or ""
+        if host == ORAL_RESULT_HOST:
+            return REDACTED
         netloc = f"[{host}]" if ":" in host else host
         if parts.port:
             netloc = f"{netloc}:{parts.port}"

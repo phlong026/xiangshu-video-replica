@@ -141,6 +141,7 @@ export function bindWorkspace({
       ),
       refreshVoice: workspace.item("/api/oral/voices/:id/refresh", "post"),
       confirmVoice: workspace.item("/api/oral/voices/:id/confirm", "post"),
+      oralResultLink: workspace.item("/api/oral/tasks/:id/result-link", "post"),
       cancelOralGenerationTask: workspace.item(
         "/api/oral/tasks/:id/cancel",
         "post",

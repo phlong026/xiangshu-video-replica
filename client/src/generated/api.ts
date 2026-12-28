@@ -1807,6 +1807,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/oral/tasks/{task_id}/result-link": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Oral Result Link */
+    post: operations["oral_result_link_api_oral_tasks__task_id__result_link_post"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/oral/tasks/{task_id}/archive-retry": {
     parameters: {
       query?: never;
@@ -13688,6 +13705,11 @@ export interface components {
        */
       purpose: "AVATAR" | "VOICE" | "AVATAR_CLONE" | "VOICE_CLONE";
     };
+    /** OralResultLinkResponse */
+    OralResultLinkResponse: {
+      /** Url */
+      url: string;
+    };
     /** OralSubmissionResolutionRequest */
     OralSubmissionResolutionRequest: {
       /** Idempotency Key */
@@ -22286,6 +22308,37 @@ export interface operations {
           "application/json": {
             [key: string]: unknown;
           };
+        };
+      };
+      /** @description Validation Error */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["HTTPValidationError"];
+        };
+      };
+    };
+  };
+  oral_result_link_api_oral_tasks__task_id__result_link_post: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        task_id: string;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Successful Response */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["OralResultLinkResponse"];
         };
       };
       /** @description Validation Error */

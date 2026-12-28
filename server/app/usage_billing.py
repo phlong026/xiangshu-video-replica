@@ -946,7 +946,8 @@ def reconcile_operations(conn: BusinessConnection, *, limit: int = 100) -> int:
           WHEN o.service='oral' THEN EXISTS (
             SELECT FROM oral_tasks t WHERE t.id=o.source_id AND t.owner_user_id=o.user_id AND
             (t.status IN ('FAILED','CANCELLED') OR (t.status='SUCCEEDED' AND t.duration_sec
-             IS NOT NULL AND t.result_asset_id IS NOT NULL)))
+             IS NOT NULL AND (t.result_asset_id IS NOT NULL OR (t.provider_result_url IS NOT NULL
+             AND t.billing_round=o.billing_round AND t.duration_sec > 0)))))
           ELSE CASE o.task_kind {_SOURCE_CASES} ELSE FALSE END
         END ORDER BY o.created_at,o.id LIMIT %s
         FOR UPDATE OF o SKIP LOCKED""",  # noqa: S608 - fixed source map

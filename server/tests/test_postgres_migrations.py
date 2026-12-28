@@ -2798,8 +2798,9 @@ def test_generation_capacity_claim_is_atomic_across_oral_and_generation_workers(
                 "lease_owner=NULL, lease_expires_at=NULL"
             )
             conn.execute(
-                "UPDATE oral_tasks SET status='ARCHIVE_FAILED', "
-                "provider_result_url='https://provider.invalid/result.mp4' "
+                "UPDATE oral_tasks SET status='ARCHIVE_FAILED', submission_state='SUBMITTED', "
+                "provider_charge_state='CHARGED', vendor_task_id='capacity-v2', "
+                "provider_result_url='https://hfcdn.lingverse.co/result.mp4' "
                 "WHERE id='capacity-o2'"
             )
             conn.execute(
@@ -2809,7 +2810,7 @@ def test_generation_capacity_claim_is_atomic_across_oral_and_generation_workers(
             conn.execute("UPDATE user_queue_cursors SET running_tasks_count=0")
         with psycopg.connect(dsn) as raw:
             conn = BusinessConnection.postgres(raw)
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="shared generation capacity is full"):
                 oral_worker.request_oral_archive_retry(
                     conn,
                     task_id="capacity-o2",
@@ -2817,6 +2818,18 @@ def test_generation_capacity_claim_is_atomic_across_oral_and_generation_workers(
                 )
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute("UPDATE generation_tasks SET status='FAILED' WHERE id='capacity-g1'")
+            conn.execute("UPDATE oral_tasks SET vendor_task_id=NULL WHERE id='capacity-o2'")
+        with psycopg.connect(dsn) as raw:
+            with pytest.raises(ValueError, match="submitted oral task"):
+                oral_worker.request_oral_archive_retry(
+                    BusinessConnection.postgres(raw),
+                    task_id="capacity-o2",
+                    owner_user_id="capacity-u2",
+                )
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(
+                "UPDATE oral_tasks SET vendor_task_id='capacity-v2' WHERE id='capacity-o2'"
+            )
         with psycopg.connect(dsn) as raw:
             conn = BusinessConnection.postgres(raw)
             retried = oral_worker.request_oral_archive_retry(

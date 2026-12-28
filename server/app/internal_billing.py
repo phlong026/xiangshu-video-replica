@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from app.billing_catalog import VIDEO_SERVICES, generation_service_for
 from app.db_portable import BusinessConnection
+from app.oral_delivery import has_direct_result
 
 BillingOutcome = Literal["success", "failed", "cancelled"]
 TerminalTransactionType = Literal["SETTLE", "RELEASE"]
@@ -220,7 +221,10 @@ def find_dangling_billing_reservations(
                     AND terminal.type IN ('SETTLE', 'RELEASE')
               )
               AND (
-                  (task.status = 'SUCCEEDED' AND task.result_asset_id IS NOT NULL)
+                  (task.status = 'SUCCEEDED' AND (task.result_asset_id IS NOT NULL OR (
+                      task.provider_result_url IS NOT NULL AND task.duration_sec > 0
+                      AND task.owner_user_id = wt.user_id AND task.billing_round = wt.billing_round
+                  )))
                   OR (
                       task.status IN ('FAILED', 'CANCELLED')
                       AND task.provider_charge_state IN ('NOT_SUBMITTED', 'NOT_CHARGED')
@@ -376,14 +380,15 @@ def finalize_oral_billing(
     *,
     oral_task_id: str,
 ) -> BillingFinalization:
-    """Settle archived success or release an explicitly failed/cancelled oral task."""
+    """Settle confirmed delivery or release an explicitly failed/cancelled oral task."""
     if conn.is_postgres:
         _lock_oral_capacity_row(conn)
         conn.execute("SELECT id FROM oral_tasks WHERE id = %s FOR UPDATE", (oral_task_id,))
     task = conn.execute(
         """
         SELECT task.status, task.owner_user_id, task.result_asset_id,
-               task.provider_charge_state, asset.storage_uri
+               task.provider_charge_state, task.submission_state, task.billing_round,
+               task.duration_sec, task.vendor_task_id, task.provider_result_url, asset.storage_uri
         FROM oral_tasks AS task
         LEFT JOIN assets AS asset ON asset.id = task.result_asset_id
         WHERE task.id = %s
@@ -394,16 +399,18 @@ def finalize_oral_billing(
         raise BillingInvariantError("oral task does not exist")
     from app.usage_billing import finish_operation, latest_operation
 
+    direct = has_direct_result(dict(task))
+    archived = bool(task["result_asset_id"] and str(task["storage_uri"] or "").strip())
     owner = str(task["owner_user_id"])
     operation = latest_operation(conn, oral_task_id, services=("oral",), user_id=owner)
     if operation:
         operation_id = str(operation["id"])
         billing_round = int(operation["billing_round"])
         status = str(task["status"])
-        if status == "SUCCEEDED" and task["result_asset_id"] and task["storage_uri"]:
-            duration = conn.execute(
-                "SELECT duration_sec FROM oral_tasks WHERE id=%s", (oral_task_id,)
-            ).fetchone()[0]
+        if direct and billing_round != task["billing_round"]:
+            raise BillingInvariantError("oral delivery does not match billing round")
+        if status == "SUCCEEDED" and (archived or direct):
+            duration = task["duration_sec"]
             if duration is None:
                 return BillingFinalization(oral_task_id, None, None)
             credits = finish_operation(
@@ -423,6 +430,12 @@ def finalize_oral_billing(
             return BillingFinalization(oral_task_id, billing_round, "RELEASE", 0)
         raise BillingInvariantError("oral reservation must remain frozen for non-terminal status")
     reservation = _LegacyReservation.load(conn, kind="oral", task_id=oral_task_id, owner_id=owner)
+    if direct and (
+        reservation is None
+        or reservation.billing_round != task["billing_round"]
+        or reservation.existing_type == "RELEASE"
+    ):
+        raise BillingInvariantError("oral delivery requires a matching reservation")
     if reservation is None:
         return BillingFinalization(oral_task_id, None, None)
     if reservation.existing_type:
@@ -432,8 +445,8 @@ def finalize_oral_billing(
 
     status = str(task["status"])
     if status == "SUCCEEDED":
-        if task["result_asset_id"] is None or not str(task["storage_uri"] or "").strip():
-            raise BillingInvariantError("successful oral billing requires an archived asset")
+        if not archived and not direct:
+            raise BillingInvariantError("successful oral billing requires delivery evidence")
         transaction_type: TerminalTransactionType = "SETTLE"
     elif status in {"FAILED", "CANCELLED"} and str(task["provider_charge_state"]) in {
         "NOT_SUBMITTED",

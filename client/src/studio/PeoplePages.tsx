@@ -401,7 +401,7 @@ function PersonCard({
     `${person.avatars.length} 个口播分身`,
     `${person.voices.length} 个声音档案`,
     photoCount === undefined ? "全部形象照片" : `${photoCount} 张形象照片`,
-    "已生成的口播成片与声音试听样例",
+    "已存档的口播成片与声音试听样例",
   ];
   const deletePerson = async () => {
     if (deleting || archiving) return;
@@ -581,7 +581,7 @@ function PersonCard({
                 />
                 <strong>只删除人物，保留素材</strong>
                 <small>
-                  形象照片、场景照、口播成片与声音样本转存素材库「我的上传」；
+                  形象照片、场景照、已存档的口播成片与声音样本转存素材库「我的上传」；
                   口播分身与声音档案配置会一并删除
                 </small>
               </label>

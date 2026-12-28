@@ -215,7 +215,7 @@ FAILURE_RUNBOOK: dict[str, str] = {
     # ---- 口播视频（管理端按任务状态映射的展示码）----
     "ORAL_TASK_FAILED": "口播视频生成失败。查看错误说明；重试或更换素材；持续失败检查服务配置。",
     "ORAL_SUBMISSION_UNCERTAIN": "口播提交结果待核对。等待系统对账，避免重复提交。",
-    "ORAL_ARCHIVE_FAILED": "口播成片归档失败。检查对象存储状态后重试归档。",
+    "ORAL_ARCHIVE_FAILED": "核对原订单、成片地址和时长，重新获取链接，勿重复生成。",
     # ---- 爆款采集（viral 任务）----
     "VIRAL_IMPORT_FAILED": "爆款视频导入失败。确认链接可访问后重试；持续失败检查采集与存储配置。",
     "VIRAL_MEDIA_PREPARATION_FAILED": ("爆款媒体准备失败。重试；检查源媒体与对象存储配置。"),

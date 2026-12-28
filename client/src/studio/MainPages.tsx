@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   archiveGenerationTask,
   type CustomerProfile,
@@ -16,6 +17,7 @@ import {
   DIRECT_RESULT_RETENTION_HINT,
   getAssetDownloadUrl,
   getMaterialBatchPreviews,
+  getOralResultLink,
   getStudioNotificationPreferences,
   isResultUrlExpired,
   RESULT_URL_EXPIRED_MESSAGE,
@@ -23,6 +25,7 @@ import {
   updateStudioNotificationPreferences,
 } from "../api";
 import { VideoPreview } from "../VideoPreview";
+import previewStyles from "../video-preview.css?inline";
 import { AdaptiveReplicaControl } from "./ContentPages";
 import {
   CopyExtractionAction,
@@ -1816,6 +1819,149 @@ function replicaDetailRevision(task?: StudioTask) {
   ]);
 }
 
+// 链接只在当前详情组件内有效，避免写入共享素材、草稿或任务缓存。
+// 原片请求不携带站点来源。只隔离播放器，页面其余请求保持原有策略。
+function OralPreview({ url, onError }: { url: string; onError: () => void }) {
+  const [host, setHost] = useState<HTMLElement | null>(null);
+  return (
+    <>
+      {host &&
+        createPortal(
+          <>
+            <style>{previewStyles}</style>
+            <VideoPreview
+              src={url}
+              controls
+              aria-label="口播原片"
+              onError={onError}
+            />
+          </>,
+          host,
+        )}
+      <iframe
+        title="口播原片播放"
+        className="studio-media studio-result-preview studio-oral-player"
+        sandbox="allow-same-origin"
+        allowFullScreen
+        referrerPolicy="no-referrer"
+        srcDoc='<!doctype html><meta name="referrer" content="no-referrer"><body style="margin:0"></body>'
+        onLoad={({ currentTarget }) =>
+          setHost(currentTarget.contentDocument?.body ?? null)
+        }
+      />
+    </>
+  );
+}
+
+function OralResultLink({ task }: { task: StudioTask }) {
+  const { notify, refresh, user } = useStudio();
+  const [url, setUrl] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const canPreview =
+    user.role !== "auditor" && task.directOralResult && !task.retryAction;
+  const requested = useRef(false);
+
+  const getLink = useCallback(async () => {
+    setLoading(true);
+    setUrl("");
+    setError("");
+    try {
+      if (task.retryAction) {
+        await retryStudioTask(task);
+        notify("已提交重新获取成片链接的请求。");
+        refresh();
+        return;
+      }
+      const result = await getOralResultLink(taskBackendId(task));
+      if (
+        !/^https:\/\/hfcdn\.lingverse\.co\/[^?\\#\s][^\\#\s]*$/i.test(
+          result.url,
+        )
+      ) {
+        setError("成片链接无效，请重新获取。");
+        return;
+      }
+      setUrl(result.url);
+    } catch (error) {
+      setError(
+        error instanceof Error && "status" in error && error.status === 409
+          ? "成片链接暂不可用，请刷新任务状态后重试。"
+          : "暂时无法获取成片链接，请稍后重试。",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [task, notify, refresh]);
+
+  async function copyLink() {
+    try {
+      await navigator.clipboard.writeText(url);
+      notify("已复制成片链接。");
+    } catch {
+      notify("复制失败，请检查剪贴板权限后重试。");
+    }
+  }
+
+  useEffect(() => {
+    // 详情按账号、角色和任务重新挂载。轮询和 StrictMode 重跑不重复查单。
+    if (!canPreview || requested.current) return;
+    requested.current = true;
+    void getLink();
+  }, [canPreview, getLink]);
+
+  return (
+    <>
+      {canPreview &&
+        (url && !error ? (
+          <OralPreview
+            url={url}
+            onError={() => setError("原片播放失败，请重新获取链接或下载原片。")}
+          />
+        ) : (
+          <Media
+            className="studio-result-preview"
+            alt={error ? "预览暂不可用" : "正在加载预览…"}
+          />
+        ))}
+      <Panel className={canPreview ? "studio-oral-actions" : ""}>
+        <h2>{canPreview ? "动作" : "口播成片"}</h2>
+        {user.role === "auditor" ? (
+          <Hint>当前账号仅可查看任务状态。</Hint>
+        ) : (
+          <>
+            <div className="studio-result-actions">
+              {url && (
+                <>
+                  <a
+                    className="studio-button studio-button--outline"
+                    href={url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    <Icon name="download" />
+                    下载原片
+                  </a>
+                  <Button onClick={copyLink}>复制链接</Button>
+                </>
+              )}
+              <Button disabled={loading} onClick={getLink}>
+                {loading ? "获取中…" : "重新获取链接"}
+              </Button>
+            </div>
+            {error && <Hint>{error}</Hint>}
+            {url && <Hint>视频生成后，请尽快下载原片。</Hint>}
+            {task.retryAction && !error && (
+              <Hint>成片链接准备失败，请重新获取。</Hint>
+            )}
+          </>
+        )}
+      </Panel>
+    </>
+  );
+}
+
 export function TaskDetailPage() {
   const {
     state,
@@ -1826,12 +1972,9 @@ export function TaskDetailPage() {
     review,
     updateData,
     notify,
-    refresh,
     user,
   } = useStudio();
-  const [actionBusy, setActionBusy] = useState<
-    "download" | "retry" | "archive"
-  >();
+  const [actionBusy, setActionBusy] = useState<"download" | "archive">();
   const [previewLoad, setPreviewLoad] = useState<{
     key?: string;
     asset?: StudioAsset;
@@ -2011,6 +2154,7 @@ export function TaskDetailPage() {
   // 部分完成 / 待核对的批次里已成功的成片同样可看、可存、可发布，
   // 不能只认「已完成」，否则已付费的成片在详情页不可见。
   const taskDeliverable = task ? taskHasDeliverable(task) : false;
+  const oralLink = !review && (task?.directOralResult || task?.retryAction);
   const showFirstFrameComparisonFirst =
     task?.backendKind === "replica_pipeline" &&
     task.status === "failed" &&
@@ -2023,6 +2167,7 @@ export function TaskDetailPage() {
       !review &&
       taskIsVerified &&
       taskDeliverable &&
+      !oralLink &&
       !result?.url &&
       previewStatus === "idle"
     )
@@ -2031,6 +2176,7 @@ export function TaskDetailPage() {
     review,
     taskIsVerified,
     taskDeliverable,
+    oralLink,
     result?.url,
     previewStatus,
     previewResult,
@@ -2217,22 +2363,6 @@ export function TaskDetailPage() {
       setActionBusy(undefined);
     }
   };
-  const retryTask = async () => {
-    setActionBusy("retry");
-    try {
-      await retryStudioTask(task);
-      notify("已提交成片归档重试。");
-      refresh();
-    } catch (error) {
-      notify(
-        error instanceof Error && error.message.trim()
-          ? error.message.trim()
-          : "重试失败，请刷新后再试。",
-      );
-    } finally {
-      setActionBusy(undefined);
-    }
-  };
   return (
     <section className="studio-task-detail">
       <h1>任务详情与结果</h1>
@@ -2270,7 +2400,9 @@ export function TaskDetailPage() {
                 : "任务状态实时以服务端记录为准"}
       </p>
       <div className="studio-result-grid">
-        {showFirstFrameComparisonFirst ? (
+        {oralLink ? (
+          <OralResultLink key={previewContextKey} task={task} />
+        ) : showFirstFrameComparisonFirst ? (
           <ReplicaCandidateGallery task={task} />
         ) : (
           <Media
@@ -2360,132 +2492,126 @@ export function TaskDetailPage() {
         {!showFirstFrameComparisonFirst && (
           <ReplicaCandidateGallery task={task} />
         )}
-        <Panel>
-          <h2>动作</h2>
-          <div className="studio-result-actions">
-            {!review &&
-              taskDeliverable &&
-              previewStatus !== "expired" &&
-              (!result?.url || previewStatus === "error") && (
+        {!oralLink && (
+          <Panel>
+            <h2>动作</h2>
+            <div className="studio-result-actions">
+              {!review &&
+                taskDeliverable &&
+                previewStatus !== "expired" &&
+                (!result?.url || previewStatus === "error") && (
+                  <Button
+                    variant="primary"
+                    onClick={previewResult}
+                    disabled={previewStatus === "loading"}
+                  >
+                    <Icon name="play" />
+                    {previewStatus === "loading"
+                      ? "正在加载预览…"
+                      : previewStatus === "error"
+                        ? "重试预览"
+                        : previewStatus === "empty"
+                          ? "重新尝试"
+                          : "预览成片"}
+                  </Button>
+                )}
+              <Button
+                onClick={() => void downloadResult()}
+                disabled={!taskDeliverable || actionBusy === "download"}
+              >
+                <Icon name="download" />
+                {actionBusy === "download" ? "正在下载…" : "下载成片"}
+              </Button>
+              {!review &&
+                user.role !== "auditor" &&
+                result?.delivery === "direct" &&
+                previewStatus !== "expired" && (
+                  <Button
+                    disabled={Boolean(actionBusy)}
+                    onClick={() => void archiveResult()}
+                  >
+                    {actionBusy === "archive" ? "保存中…" : "保存成片"}
+                  </Button>
+                )}
+              <Button
+                variant="primary"
+                disabled={
+                  !result?.saved || !taskDeliverable || user.role === "auditor"
+                }
+                onClick={() =>
+                  navigate("publishing", { selectedAssetId: result?.id })
+                }
+              >
+                <Icon name="upload" />
+                去发布管理
+              </Button>
+            </div>
+            {previewStatus === "empty" && (
+              <Hint>该批次暂时没有可预览的成功结果。</Hint>
+            )}
+            {previewStatus === "error" && <Hint>预览加载失败，请重试。</Hint>}
+            {previewStatus === "expired" && (
+              <Hint>{RESULT_URL_EXPIRED_MESSAGE}</Hint>
+            )}
+            {result && !result.saved && previewStatus !== "expired" && (
+              <Hint>
+                {DIRECT_RESULT_RETENTION_HINT}
+                请在有效期内下载留存，或保存成片后前往发布。
+              </Hint>
+            )}
+            {!review && taskDeliverable && (
+              <Hint>
+                预览仅展示首个可用结果；完整结果与下载请进入“历史任务与下载”。
+              </Hint>
+            )}
+            <Hint>进入发布管理仅创建发布草稿，不会自动发布。</Hint>
+            {task.status === "uncertain" &&
+              !task.retryAction &&
+              !deliverySyncLabel && (
                 <Button
-                  variant="primary"
-                  onClick={previewResult}
-                  disabled={previewStatus === "loading"}
+                  onClick={() => {
+                    if (
+                      task.submissionUncertain &&
+                      !task.batchId &&
+                      detailContextKey
+                    ) {
+                      verifiedDetailRef.current = undefined;
+                      setDetailRetry((value) => value + 1);
+                    } else openLive("tasks");
+                  }}
                 >
-                  <Icon name="play" />
-                  {previewStatus === "loading"
-                    ? "正在加载预览…"
-                    : previewStatus === "error"
-                      ? "重试预览"
-                      : previewStatus === "empty"
-                        ? "重新尝试"
-                        : "预览成片"}
+                  核对任务状态
                 </Button>
               )}
-            <Button
-              onClick={() => void downloadResult()}
-              disabled={!taskDeliverable || actionBusy === "download"}
-            >
-              <Icon name="download" />
-              {actionBusy === "download" ? "正在下载…" : "下载成片"}
-            </Button>
-            {!review &&
-              user.role !== "auditor" &&
-              result?.delivery === "direct" &&
-              previewStatus !== "expired" && (
+            {task.status === "failed" &&
+              task.backendKind === "replica_pipeline" &&
+              task.projectId &&
+              task.sourceAssetId && (
                 <Button
-                  disabled={Boolean(actionBusy)}
-                  onClick={() => void archiveResult()}
+                  onClick={() => {
+                    // 与爆款详情的同名入口同一写法：当前草稿已是这个项目就沿用，
+                    // 否则新建草稿。就地改当前草稿会把别的项目已改写的文案和
+                    // 首帧字段带进原项目。
+                    const projectId = task.projectId as string;
+                    const sourceAssetId = task.sourceAssetId;
+                    navigate("replica", {
+                      draft:
+                        state.draft.projectId === projectId
+                          ? state.draft
+                          : {
+                              ...createDraft(),
+                              projectId,
+                              sourceId: sourceAssetId,
+                              sourceAssetId,
+                            },
+                    });
+                  }}
                 >
-                  {actionBusy === "archive" ? "保存中…" : "保存成片"}
+                  打开原项目继续
                 </Button>
               )}
-            <Button
-              variant="primary"
-              disabled={
-                !result?.saved || !taskDeliverable || user.role === "auditor"
-              }
-              onClick={() =>
-                navigate("publishing", { selectedAssetId: result?.id })
-              }
-            >
-              <Icon name="upload" />
-              去发布管理
-            </Button>
-          </div>
-          {previewStatus === "empty" && (
-            <Hint>该批次暂时没有可预览的成功结果。</Hint>
-          )}
-          {previewStatus === "error" && <Hint>预览加载失败，请重试。</Hint>}
-          {previewStatus === "expired" && (
-            <Hint>{RESULT_URL_EXPIRED_MESSAGE}</Hint>
-          )}
-          {result && !result.saved && previewStatus !== "expired" && (
-            <Hint>
-              {DIRECT_RESULT_RETENTION_HINT}
-              请在有效期内下载留存，或保存成片后前往发布。
-            </Hint>
-          )}
-          {!review && taskDeliverable && (
-            <Hint>
-              预览仅展示首个可用结果；完整结果与下载请进入“历史任务与下载”。
-            </Hint>
-          )}
-          <Hint>进入发布管理仅创建发布草稿，不会自动发布。</Hint>
-          {!review && task.retryAction && (
-            <Button
-              disabled={actionBusy === "retry"}
-              onClick={() => void retryTask()}
-            >
-              重试归档
-            </Button>
-          )}
-          {task.status === "uncertain" &&
-            !task.retryAction &&
-            !deliverySyncLabel && (
-              <Button
-                onClick={() => {
-                  if (
-                    task.submissionUncertain &&
-                    !task.batchId &&
-                    detailContextKey
-                  ) {
-                    verifiedDetailRef.current = undefined;
-                    setDetailRetry((value) => value + 1);
-                  } else openLive("tasks");
-                }}
-              >
-                核对任务状态
-              </Button>
-            )}
-          {task.status === "failed" &&
-            task.backendKind === "replica_pipeline" &&
-            task.projectId &&
-            task.sourceAssetId && (
-              <Button
-                onClick={() => {
-                  // 与爆款详情的同名入口同一写法：当前草稿已是这个项目就沿用，
-                  // 否则新建草稿。就地改当前草稿会把别的项目已改写的文案和
-                  // 首帧字段带进原项目。
-                  const projectId = task.projectId as string;
-                  const sourceAssetId = task.sourceAssetId;
-                  navigate("replica", {
-                    draft:
-                      state.draft.projectId === projectId
-                        ? state.draft
-                        : {
-                            ...createDraft(),
-                            projectId,
-                            sourceId: sourceAssetId,
-                            sourceAssetId,
-                          },
-                  });
-                }}
-              >
-                打开原项目继续
-              </Button>
-            )}
-        </Panel>
+          </Panel>
+        )}
         {!hideRecreate && (
           <Panel>
             <h2>基于此任务再创作</h2>

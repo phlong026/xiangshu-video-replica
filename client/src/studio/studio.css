@@ -1287,6 +1287,16 @@ html:has(.studio-shell) {
   min-height: 68px;
   padding: 10px;
 }
+.studio-oral-player {
+  border: 0;
+}
+.studio-oral-actions {
+  grid-area: 2 / 1;
+}
+.studio-oral-actions a {
+  text-decoration: none;
+  padding: 10px;
+}
 .studio-recreate {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
