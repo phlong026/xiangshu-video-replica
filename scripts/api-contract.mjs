@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import openapiTS, { astToString, COMMENT_HEADER } from "openapi-typescript";
 
 import { bindings } from "./api-bindings.mjs";
+
 const root = new URL("../", import.meta.url);
 process.chdir(fileURLToPath(root));
 
@@ -32,7 +33,20 @@ const schema = execFileSync(
     "-X",
     "utf8",
     "-c",
-    "import json, sys; sys.path.insert(0, 'server'); from app.main import app; print(json.dumps(app.openapi()))",
+    `import json, sys
+sys.path.insert(0, "server")
+from app.main import app
+from app.admin_audit_business import EVENT_LABELS, GROUP_LABELS
+from app.admin_audit_routes import EVENT_GROUPS
+from app.billing_catalog import SERVICES
+
+audit = {
+    "eventLabels": EVENT_LABELS,
+    "groupLabels": GROUP_LABELS,
+    "eventGroups": EVENT_GROUPS,
+    "serviceNames": {key: service.name for key, service in SERVICES.items()},
+}
+print(json.dumps({"spec": app.openapi(), "audit": audit}))`,
   ],
   {
     ...options,
@@ -41,10 +55,11 @@ const schema = execFileSync(
   },
 );
 
-const spec = JSON.parse(schema);
+const { spec, audit } = JSON.parse(schema);
 const ast = await openapiTS(spec, { cwd: root });
 const outputs = {
   api: astToString(ast),
+  audit: `export const audit = ${JSON.stringify(audit)};`,
   workspace: bindings(spec, readFileSync("client/src/api.ts", "utf8"), false),
   control: bindings(
     spec,
