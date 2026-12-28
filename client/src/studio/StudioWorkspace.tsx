@@ -454,11 +454,11 @@ export function StudioWorkspace({
     () => selectTasks(store.taskFacts, fixture?.tasks),
     [store.taskFacts, fixture?.tasks],
   );
-  const data: StudioData = {
-    ...store,
-    tasks,
-    generationBatches: store.taskFacts?.batches,
-  };
+  const data = useMemo<StudioData>(
+    () => ({ ...store, tasks, generationBatches: store.taskFacts?.batches }),
+    [store, tasks],
+  );
+  const activeCount = useMemo(() => tasks.filter(taskIsActive).length, [tasks]);
   if (workspace.accountId !== currentUser.id) {
     const next = createState(state.page);
     // 换号后清空内容，但正在手动写稿的用户可以继续在同一输入框编辑。
@@ -2368,7 +2368,6 @@ export function StudioWorkspace({
       : creationPages.has(state.page)
         ? "replica"
         : state.page;
-  const activeCount = data.tasks.filter(taskIsActive).length;
   const consumeHandoff = () => {
     setHandoffBatch(null);
     setWalletRevision((value) => value + 1);

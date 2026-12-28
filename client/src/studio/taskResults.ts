@@ -77,19 +77,23 @@ export function mergeReplicaTask(
 export function mergeTaskPages(
   tasks: StudioTask[],
   source: "initial" | "history" | "poll",
+  oral: StudioTask[] = [],
+  order?: readonly string[],
 ) {
   const pipelines = new Map<string, StudioTask>();
   const linked = new Map<string, StudioTask>();
-  const batches = new Map<string, StudioTask>();
   for (const task of tasks) {
-    if (isReplicaPrimary(task)) {
-      pipelines.set(task.id, task);
-    } else if (task.batchId) {
-      batches.set(task.batchId, task);
-    }
+    if (isReplicaPrimary(task)) pipelines.set(task.id, task);
   }
   for (const pipeline of pipelines.values()) {
     if (pipeline.batchId) linked.set(pipeline.batchId, pipeline);
+  }
+  const batches = new Map<string, StudioTask>();
+  if (linked.size) {
+    for (const task of tasks) {
+      if (task.batchId && !isReplicaPrimary(task) && linked.has(task.batchId))
+        batches.set(task.batchId, task);
+    }
   }
   const merged = new Map<string, StudioTask>();
   for (const task of tasks) {
@@ -101,14 +105,31 @@ export function mergeTaskPages(
     const batch = pipeline?.batchId ? batches.get(pipeline.batchId) : undefined;
     merged.set(id, pipeline ? mergeReplicaTask(pipeline, batch) : task);
   }
-  if (source === "poll") return [...merged.values()];
-  return [...merged.values()].sort((left, right) => {
+  if (order) {
+    // 轮询时口播和批次共用已有顺序。直接消费去重后的索引，避免重建整表。
+    for (const task of oral) merged.set(task.id, task);
+    const known: StudioTask[] = [];
+    for (const id of order) {
+      const task = merged.get(id);
+      if (task) known.push(task);
+      merged.delete(id);
+    }
+    return [...merged.values(), ...known];
+  }
+  const rows = [...merged.values()];
+  if (source === "poll") return rows.concat(oral);
+  // 服务端列表通常已排好序。比较同一时间戳时沿用原始顺序。
+  rows.sort((left, right) => {
     const byTime =
-      (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0);
+      left.submitted === right.submitted
+        ? 0
+        : (Date.parse(right.submitted) || 0) -
+          (Date.parse(left.submitted) || 0);
     return (
       byTime || (source === "history" ? left.id.localeCompare(right.id) : 0)
     );
   });
+  return oral.length ? rows.concat(oral) : rows;
 }
 
 /** 成片可能先于主任务状态恢复。旧版单条复刻没有返回生成数量。 */
@@ -165,7 +186,7 @@ export function taskHasDeliverable(
 
 /** 轮询、任务详情和就地预览必须选择同一条成片。 */
 export function currentBatchResult<T extends DeliveryTask>(
-  tasks: T[],
+  tasks: readonly T[],
 ): T | undefined {
   let direct: T | undefined;
   for (const item of tasks) {

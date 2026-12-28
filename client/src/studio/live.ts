@@ -928,7 +928,7 @@ function taskCredits(
     : undefined;
 }
 
-function batchDelivery(batch: BatchDelivery) {
+function batchDelivery(batch: NonNullable<BatchFact["delivery"]>) {
   return {
     batchId: batch.id,
     quantity: batch.quantity,
@@ -1328,6 +1328,19 @@ function projectReplica(row: ReplicaFact) {
   return task;
 }
 
+// 轮询、编辑和详情更新都会替换变动的事实对象。只复用同一来源的纯投影，
+// 让未变的历史批次随原对象一起回收，避免同 ID 跨账号串行。
+const batchTasks = new WeakMap<BatchFact, StudioTask>();
+
+function projectBatch(row: BatchFact): StudioTask {
+  const cached = batchTasks.get(row);
+  if (cached) return cached;
+  const task = studioTask(row);
+  if (task.credits) Object.freeze(task.credits);
+  batchTasks.set(row, Object.freeze(task));
+  return task;
+}
+
 /** 只有这里把服务端事实转换成任务中心的展示行。 */
 export function selectTasks(
   facts: TaskFacts = {},
@@ -1339,41 +1352,35 @@ export function selectTasks(
   } else {
     const replicas = (facts.replicas ?? []).map(projectReplica);
     const generation = (facts.batches ?? []).map((row) => {
-      const task = studioTask(row);
-      if (facts.replicaUnavailable && row.replica_pipeline_id)
-        task.syncUnavailable = true;
-      return task;
+      const task = projectBatch(row);
+      return facts.replicaUnavailable && row.replica_pipeline_id
+        ? { ...task, syncUnavailable: true }
+        : task;
     });
     const oral = (facts.oral ?? []).map(oralTask);
     const combined = [
       ...replicas,
       ...generation,
-      ...(facts.details ?? []).map(studioTask),
+      ...(facts.details ?? []).map(projectBatch),
     ];
     rows =
       facts.history && !facts.order
         ? mergeTaskPages([...combined, ...oral], "history")
-        : mergeTaskPages(combined, facts.order ? "poll" : "initial").concat(
+        : mergeTaskPages(
+            combined,
+            facts.order ? "poll" : "initial",
             oral,
+            facts.order,
           );
-    if (facts.order) {
-      const byId = new Map(rows.map((row) => [row.id, row]));
-      const known: StudioTask[] = [];
-      for (const id of facts.order) {
-        const row = byId.get(id);
-        if (row) known.push(row);
-        byId.delete(id);
-      }
-      rows = [...byId.values(), ...known];
-    }
   }
   if (!facts.previews) return rows;
-  const sources = new Map(
-    [...(facts.batches ?? []), ...(facts.details ?? [])].map((row) => [
-      row.id,
-      row.tasks,
-    ]),
-  );
+  const sources = new Map<string, BatchFact["tasks"]>();
+  if (
+    Object.values(facts.previews).some((preview) => preview.generationTaskId)
+  ) {
+    for (const row of facts.batches ?? []) sources.set(row.id, row.tasks);
+    for (const row of facts.details ?? []) sources.set(row.id, row.tasks);
+  }
   return rows.map((task) => {
     const preview = facts.previews?.[task.id];
     if (
@@ -1617,7 +1624,7 @@ export function mergeGenerationPage(
   const batches = append
     ? appendRows(previous, page.batches)
     : mode === "refresh"
-      ? appendRows(page.batches, previous)
+      ? appendRows<BatchFact<GenerationBatchListItem>>(page.batches, previous)
       : page.batches;
   const ids = new Set(batches.map((row) => row.id));
   return {
@@ -1695,14 +1702,16 @@ export function updateGenerationBatch(
 ): StudioStore {
   const facts = data.taskFacts ?? {};
   const detail = change && "progress" in change ? change : undefined;
-  const update = <T extends BatchFact>(row: T) => {
-    if (row.id !== id) return [row];
-    if (!change) return [];
-    if (!("progress" in change))
-      return [{ ...row, display_name: change.display_name }];
-    if (!("status" in change)) return [{ ...row, delivery: change }];
-    return [
-      {
+  let hasBatch = false;
+  const update = <T extends BatchFact>(rows: T[] | undefined) => {
+    if (!change) return rows?.filter((row) => row.id !== id);
+    return rows?.map((row) => {
+      if (row.id !== id) return row;
+      hasBatch = true;
+      if (!("progress" in change))
+        return { ...row, display_name: change.display_name };
+      if (!("status" in change)) return { ...row, delivery: change };
+      return {
         ...row,
         delivery: undefined,
         status: change.status,
@@ -1711,14 +1720,11 @@ export function updateGenerationBatch(
         credits: change.credits ?? row.credits,
         needs_attention_count: change.progress.counts.needs_attention,
         has_results: change.tasks.some(hasGenerationResultSource),
-      },
-    ];
+      };
+    });
   };
-  const batches = facts.batches?.flatMap(update);
-  const details = facts.details?.flatMap(update);
-  const hasBatch =
-    batches?.some((row) => row.id === id) ||
-    details?.some((row) => row.id === id);
+  const batches = update(facts.batches);
+  const details = update(facts.details);
   return {
     ...data,
     taskFacts: {

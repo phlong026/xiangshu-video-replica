@@ -123,7 +123,21 @@ import {
   type TaskDetail,
 } from "./live";
 import { mergeTaskPages } from "./taskResults";
-import type { StudioStore, StudioTask } from "./types";
+import type { StudioStore, StudioTask, TaskFacts } from "./types";
+
+function taskStore(taskFacts: TaskFacts): StudioStore {
+  return {
+    people: [],
+    assets: [],
+    materials: [],
+    videos: [],
+    projects: [],
+    errors: [],
+    loading: false,
+    stats: null,
+    taskFacts,
+  };
+}
 
 describe("studioTaskStatus（FIX-01 批次展示态）", () => {
   const progress = (counts: Record<string, number>) => ({
@@ -1062,6 +1076,79 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
     },
   );
 
+  it("首屏单项变化时保留历史行，退款和任务归属按最新事实展示", () => {
+    const batches = Array.from({ length: 2000 }, (_, i) =>
+      batchFixture({
+        ...base,
+        id: `b${i}`,
+        credits: { charged: 8, refunded: 0 },
+      }),
+    );
+    const store = taskStore({ batches });
+    const before = selectTasks(store.taskFacts);
+    const firstPage = structuredClone(batches.slice(0, 20));
+    firstPage[0].display_name = "新名称";
+    firstPage[0].credits = { charged_credits: 8, refunded_credits: 2 };
+    const changed = live.mergeTaskPoll({ ...store, tasks: before }, store, {
+      taskFacts: { batches: firstPage },
+      pagination: undefined,
+    });
+    const after = selectTasks(changed.taskFacts);
+    expect(after.map((row) => row.id)).toEqual(before.map((row) => row.id));
+    expect(after[0]).toMatchObject({
+      title: "新名称",
+      credits: { charged: 8, refunded: 2 },
+    });
+    expect(before[0].credits?.refunded).toBe(0);
+    const reassigned = selectTasks({
+      batches: [{ ...batches[0], created_by_user_id: "user-2" }],
+    });
+    expect(reassigned[0].createdByUserId).toBe("user-2");
+    expect(reassigned[0].title).toBe(base.title);
+    expect(changed.taskFacts?.batches?.[1]).toBe(firstPage[1]);
+    expect(
+      after.slice(20).every((row, index) => row === before[index + 20]),
+    ).toBe(true);
+    expect(Object.isFrozen(after[20])).toBe(true);
+    expect(Object.isFrozen(after[20].credits)).toBe(true);
+    const edited = live.applyTaskEdit(changed, after[0], { title: "手动改名" });
+    const renamed = selectTasks(edited.taskFacts);
+    expect(renamed[0].title).toBe("手动改名");
+    expect(renamed[20]).toBe(after[20]);
+    expect(after[0].title).toBe("新名称");
+  });
+
+  it("复刻断联只影响当前投影，恢复后不残留上轮标记", () => {
+    const batch = { ...batchFixture(base), replica_pipeline_id: "replica-1" };
+    const facts = { batches: [batch] };
+    const connected = selectTasks(facts);
+    const offline = selectTasks({ ...facts, replicaUnavailable: true });
+    expect(offline[0].syncUnavailable).toBe(true);
+    expect(connected[0].syncUnavailable).toBeUndefined();
+    expect(selectTasks(facts)[0].syncUnavailable).toBeUndefined();
+  });
+
+  it("同一批次的预览覆盖受当前生成任务约束，替换成片后撤销旧覆盖", () => {
+    const batch = batchFixture({ ...base, resultId: "original" });
+    const previews = {
+      [batch.id]: {
+        batchId: batch.id,
+        previous: "original",
+        resultId: "preview",
+        generationTaskId: "task-1",
+      },
+    };
+    const facts = {
+      batches: [{ ...batch, tasks: [{ ...batch.tasks[0], id: "task-1" }] }],
+    };
+    expect(selectTasks({ ...facts, previews })[0].resultId).toBe("preview");
+    expect(selectTasks(facts)[0].resultId).toBe("original");
+    const updated = { ...batch, tasks: [{ ...batch.tasks[0], id: "task-2" }] };
+    expect(selectTasks({ batches: [updated], previews })[0].resultId).toBe(
+      "original",
+    );
+  });
+
   it("合并时原位更新并保持排序，新任务放最前", () => {
     const second: StudioTask = { ...base, id: "batch-2", title: "第二条" };
     const fresh: StudioTask = { ...base, id: "batch-new", title: "新任务" };
@@ -1182,9 +1269,7 @@ it("轮询比较原始首屏，保持无变化引用并识别项目、交付、�
     submitted: batch.created_at,
     batchId: batch.id,
   });
-  const store = {
-    taskFacts: { batches: [batch], replicas: [replica] },
-  } as StudioStore;
+  const store = taskStore({ batches: [batch], replicas: [replica] });
   const poll = (nextBatch = batch, nextReplica = replica) =>
     live.mergeTaskPoll(store, store, {
       taskFacts: { batches: [nextBatch], replicas: [nextReplica] },
@@ -1218,9 +1303,7 @@ it("首屏先展示批次，历史按时间混排，下一轮只前插新任务"
     status: "running",
     submitted: "2027-01-01",
   });
-  const store = {
-    taskFacts: { batches: [batch], oral: [oral] },
-  } as StudioStore;
+  const store = taskStore({ batches: [batch], oral: [oral] });
   expect(selectTasks(store.taskFacts).map((row) => row.id)).toEqual([
     batch.id,
     "oral-one",
@@ -1374,9 +1457,7 @@ it("正在读取的旧复刻详情不能覆盖新名称，精简交付归入已�
     submitted: batch.created_at,
     batchId: batch.id,
   });
-  const before = {
-    taskFacts: { batches: [batch], replicas: [row] },
-  } as StudioStore;
+  const before = taskStore({ batches: [batch], replicas: [row] });
   const current = {
     ...before,
     taskFacts: { ...before.taskFacts, replicas: [{ ...row, title: "新名" }] },

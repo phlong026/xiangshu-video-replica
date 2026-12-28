@@ -88,6 +88,11 @@ function previewSourceVersion(task: GenerationTask): string {
     : `direct:${task.id}:${task.attempt}`;
 }
 
+type BatchLabel = Pick<
+  GenerationBatchListItem,
+  "id" | "display_name" | "project_name"
+>;
+
 export function TaskRecordsPanel({
   currentUserId,
   handoffBatch,
@@ -499,11 +504,11 @@ export function TaskRecordsPanel({
     }
   }
 
-  function batchDisplayName(item: GenerationBatchListItem): string {
+  function batchDisplayName(item: BatchLabel): string {
     return item.display_name ?? item.project_name;
   }
 
-  function startBatchRename(item: GenerationBatchListItem) {
+  function startBatchRename(item: BatchLabel) {
     setEditingBatchId(item.id);
     setEditingBatchName(batchDisplayName(item));
     setBatchActionError("");
@@ -515,7 +520,7 @@ export function TaskRecordsPanel({
     setRenamingBatchId("");
   }
 
-  async function saveBatchRename(item: GenerationBatchListItem) {
+  async function saveBatchRename(item: BatchLabel) {
     const displayName = editingBatchName.trim();
     if (!displayName) {
       setBatchActionError("批次名称不能为空。");
@@ -554,7 +559,7 @@ export function TaskRecordsPanel({
   }
 
   // 服务端仅隐藏当前账号的列表记录，不能取消任务或删除后台财务证据。
-  async function handleDeleteBatch(item: GenerationBatchListItem) {
+  async function handleDeleteBatch(item: BatchLabel) {
     if (!canOperate) return;
     const accountAtStart = currentUserId;
     const displayName = batchDisplayName(item);

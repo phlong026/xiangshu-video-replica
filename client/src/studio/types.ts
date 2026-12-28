@@ -290,12 +290,16 @@ export type ReplicaFact = (ReplicaPipelineListItem | ReplicaPipelineStatus) & {
 };
 
 // 精简交付缺少子任务 ID，只用于成片投影，列表保留原始归档和成本字段。
-export type BatchFact = (GenerationBatch | GenerationBatchListItem) & {
-  delivery?: BatchDelivery;
-};
+// 投影按对象身份复用，进度、积分与交付变更都必须替换整个批次。
+type Snapshot<T> = T extends object
+  ? { readonly [K in keyof T]: Snapshot<T[K]> }
+  : T;
+export type BatchFact<T = GenerationBatch | GenerationBatchListItem> = Snapshot<
+  T & { delivery?: BatchDelivery }
+>;
 
 export type TaskFacts = {
-  batches?: (GenerationBatchListItem & { delivery?: BatchDelivery })[];
+  batches?: BatchFact<GenerationBatchListItem>[];
   replicas?: ReplicaFact[];
   oral?: OralTaskRecord[];
   // 深链接或面板刷新后仍在任务中心展示的批次，与当前列表按 ID 互斥。
@@ -340,7 +344,7 @@ export type StudioStore = {
 };
 export type StudioData = StudioStore & {
   readonly tasks: readonly StudioTask[];
-  readonly generationBatches?: readonly GenerationBatchListItem[];
+  readonly generationBatches?: readonly BatchFact<GenerationBatchListItem>[];
 };
 export type StudioScript = {
   resultKind?: "extracted" | "rewritten" | "manual";

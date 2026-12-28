@@ -913,7 +913,14 @@ type TaskOutcome =
 export function generationBatchDisplayStatus(batch: {
   status: string;
   quantity: number;
-  tasks: GenerationTaskSummary[];
+  tasks: readonly Pick<
+    GenerationTaskSummary,
+    | "status"
+    | "superseded_by_task_id"
+    | "archive_status"
+    | "result_asset_id"
+    | "direct_result_available"
+  >[];
 }): string {
   const tasks = batch.tasks.filter((task) => !task.superseded_by_task_id);
   if (tasks.length !== batch.quantity || tasks.length === 0)

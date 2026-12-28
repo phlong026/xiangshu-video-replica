@@ -1892,6 +1892,70 @@ describe("V1.4 workspace integration", () => {
     expect(screen.queryByText("生成中 45%")).not.toBeInTheDocument();
   });
 
+  it("同一批次 ID 换号后，旧账号迟到的轮询不能覆盖新账号的进度或名称", async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers();
+    const page = (title: string, progress: number) => ({
+      taskFacts: {
+        batches: [
+          batchFixture({
+            id: "shared-batch",
+            title,
+            type: "视频生成",
+            status: "running",
+            progress,
+            submitted: "2026-09-06T09:00:00Z",
+          }),
+        ],
+      },
+    });
+    let resolvePoll: (result: ReturnType<typeof page>) => void;
+    live.reloadTasks.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePoll = resolve;
+        }),
+    );
+    const empty = {
+      people: [],
+      assets: [],
+      videos: [],
+      projects: [],
+      errors: [],
+      loading: false,
+      stats: null,
+    };
+    live.loadStudioData
+      .mockResolvedValueOnce({ ...empty, ...page("甲的批次", 10) })
+      .mockResolvedValueOnce({ ...empty, ...page("乙的批次", 20) });
+    try {
+      const view = render(
+        <StudioWorkspace
+          currentUser={reviewUser}
+          initialState={createState("tasks")}
+        />,
+      );
+      await act(async () => {});
+      expect(screen.getByText("生成中 10%")).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(live.reloadTasks).toHaveBeenCalledWith(reviewUser);
+      view.rerender(
+        <StudioWorkspace currentUser={{ ...reviewUser, id: "account-b" }} />,
+      );
+      await act(async () => {});
+      expect(screen.getByText("生成中 20%")).toBeInTheDocument();
+      await act(async () => {
+        resolvePoll(page("旧回执", 90));
+      });
+      expect(screen.getByText("生成中 20%")).toBeInTheDocument();
+      expect(screen.queryByText("旧回执")).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   describe("C7 云端草稿", () => {
     // 前面的轮询用例开启了 fake timers 且不恢复；本组用例的 waitFor 依赖
     // 真实 setTimeout，先显式切回，防止用例间定时器状态泄漏。
