@@ -31,7 +31,7 @@ import pytest
 from fastapi import HTTPException
 
 import app.generation_worker as generation_worker
-from app import prompt_optimizer, replica_pipeline
+from app import prompt_optimizer, replica_pipeline, usage_billing, viral_collection
 from app.generation_worker import (
     _DEFAULT_RECONCILE_INTERVAL_SECONDS,
     _RECONCILE_INTERVAL_ENV,
@@ -474,3 +474,222 @@ def test_allowed_analysis_runs_after_intent_commit(worker_cycle, monkeypatch, pi
     monkeypatch.setattr(generation_worker, "_run_video_task", execute)
     assert run(1) == 1
     assert calls == ["prompt", *_CLAIMS[:6], *(["intent"] if pipeline else []), "paid"]
+
+
+@pytest.fixture()
+def execution_trace(monkeypatch):
+    events = []
+    active = []
+    commit_errors = {}
+
+    @contextmanager
+    def transaction():
+        assert not active
+        conn = SimpleNamespace(rollback=lambda: events.append("rollback"))
+        active.append(conn)
+        try:
+            yield conn
+            if events[-1] in commit_errors:
+                raise commit_errors[events[-1]]
+            events.append("commit")
+        except Exception:
+            events.append("abort")
+            raise
+        finally:
+            active.pop()
+
+    monkeypatch.setattr(generation_worker, "_worker_transaction", transaction)
+    return events, active, commit_errors
+
+
+@pytest.mark.parametrize(
+    "kind,outcome,usage",
+    [
+        ("voice_submit", "submitted", 1),
+        ("task_submit", "submitted", "deferred"),
+        ("task_submit", "uncertain", None),
+        ("avatar_submit", "failed", None),
+    ],
+)
+def test_oral_billing_precedes_delivery(execution_trace, monkeypatch, kind, outcome, usage):
+    events, active, _ = execution_trace
+    worker = generation_worker
+    lease = worker.OralWorkLease(kind, "oral", "worker", "lease", 1, {"owner_user_id": "owner"})
+    result = worker.OralWorkResult(outcome)
+    vendor = object()
+
+    def prepare(conn, claimed):
+        assert active == [conn] and claimed is lease
+        events.append("prepare")
+        return lease
+
+    def resolve(conn):
+        assert active == [conn]
+        events.append("resolve")
+        return vendor
+
+    def begin(conn, source_id, **kwargs):
+        assert active == [conn] and source_id == lease.record_id
+        assert kwargs == {"source_kind": lease.billing_service, "user_id": "owner"}
+        events.append("begin")
+        return "attempt"
+
+    def perform(prepared, **kwargs):
+        assert not active and prepared is lease and kwargs["vendor"] is vendor
+        events.append("provider")
+        return result
+
+    def complete(conn, **kwargs):
+        assert active == [conn] and kwargs == {"attempt_id": "attempt", "usage": usage}
+        events.append("charge")
+
+    def finalize(conn, **kwargs):
+        assert active == [conn] and kwargs == {"lease": lease, "result": result}
+        events.append("publish")
+
+    monkeypatch.setattr(worker, "prepare_oral_work", prepare)
+    monkeypatch.setattr(worker, "hifly_client_from_settings", resolve)
+    monkeypatch.setattr(usage_billing, "begin_source_attempt", begin)
+    monkeypatch.setattr(worker, "perform_oral_work", perform)
+    monkeypatch.setattr(usage_billing, "complete_attempt", complete)
+    monkeypatch.setattr(worker, "finalize_oral_work", finalize)
+    assert worker._run_oral(lease, object(), None)
+    expected = ["prepare", "commit", "resolve", "commit", "begin", "commit", "provider"]
+    if usage != "deferred":
+        expected.extend(["charge", "commit"])
+    assert events == [*expected, "publish", "commit"]
+
+
+@pytest.mark.parametrize("failure", ["prepare", "provider", "publish", "commit"])
+def test_oral_discard_only_on_delivery_lease_loss(execution_trace, monkeypatch, failure):
+    events, active, commit_errors = execution_trace
+    worker = generation_worker
+    lease = worker.OralWorkLease(
+        "task_archive", "oral", "worker", "lease", 1, {"owner_user_id": "owner"}
+    )
+    result = worker.OralWorkResult("ready")
+    storage = object()
+    lost = worker.OralLeaseLostError()
+
+    def prepare(conn, claimed):
+        events.append("prepare")
+        if failure == "prepare":
+            raise lost
+        return claimed
+
+    def perform(*args, **kwargs):
+        assert not active
+        events.append("provider")
+        if failure == "provider":
+            raise lost
+        return result
+
+    def publish(conn, **kwargs):
+        events.append("publish")
+        if failure == "publish":
+            raise lost
+
+    def discard(target, **kwargs):
+        assert not active and target is storage
+        assert kwargs == {"result": result, "actor_id": "owner"}
+        events.append("discard")
+
+    monkeypatch.setattr(worker, "prepare_oral_work", prepare)
+    monkeypatch.setattr(worker, "perform_oral_work", perform)
+    monkeypatch.setattr(worker, "finalize_oral_work", publish)
+    monkeypatch.setattr(worker, "discard_uncommitted_oral_asset", discard)
+    if failure == "prepare":
+        assert not worker._run_oral(lease, storage, object())
+        assert events == ["prepare", "abort"]
+        return
+    if failure == "commit":
+        commit_errors["publish"] = RuntimeError("unknown commit")
+    expected = ["prepare", "commit", "commit", "provider"]
+    if failure == "publish":
+        assert worker._run_oral(lease, storage, object())
+        assert events == [*expected, "publish", "abort", "discard"]
+    else:
+        with pytest.raises(RuntimeError) as raised:
+            worker._run_oral(lease, storage, object())
+        assert raised.value is (lost if failure == "provider" else commit_errors["publish"])
+        assert events == (expected if failure == "provider" else [*expected, "publish", "abort"])
+
+
+@pytest.mark.parametrize("failure", [None, "provider", "publish", "commit", "lost"])
+def test_collection_recovery_after_external_call(execution_trace, monkeypatch, failure):
+    events, active, commit_errors = execution_trace
+    worker = generation_worker
+    lease = worker.ViralRefreshLease("refresh", "worker", "platform", "sort", 1)
+    error = RuntimeError("refresh failed")
+
+    def collect(claimed, storage):
+        assert not active and claimed is lease
+        events.append("provider")
+        if failure == "provider":
+            raise error
+
+    def complete(conn, **kwargs):
+        assert active == [conn] and kwargs == {"lease": lease}
+        events.append("publish")
+        if failure == "publish":
+            raise error
+
+    def fail(conn, **kwargs):
+        assert active == [conn] and kwargs == {"lease": lease, "cause": error}
+        events.append("fail")
+        if failure == "lost":
+            raise HTTPException(409, detail={"code": "VIRAL_REFRESH_LEASE_LOST"})
+
+    monkeypatch.setattr(viral_collection, "run_viral_collection", collect)
+    monkeypatch.setattr(worker, "complete_viral_refresh_task", complete)
+    monkeypatch.setattr(worker, "fail_viral_refresh_task", fail)
+    if failure in {"commit", "lost"}:
+        commit_errors["publish"] = error
+    worker._run_pg_viral_refresh(lease, object())
+    expected = ["provider"]
+    if failure != "provider":
+        expected.extend(["publish", "abort" if failure else "commit"])
+    if failure:
+        expected.append("fail")
+    if failure == "lost":
+        expected.append("rollback")
+    if failure:
+        expected.append("commit")
+    assert events == expected
+
+
+@pytest.mark.parametrize("commit_lost", [False, True])
+def test_archiving_wakes_only_after_delivery_commit(execution_trace, monkeypatch, commit_lost):
+    events, active, commit_errors = execution_trace
+    worker = generation_worker
+    lease = {
+        "status": "ARCHIVING",
+        "project_id": "project",
+        "batch_id": "batch",
+        "provider_result_url": "https://example.com/video",
+        "actual_output_seconds": 7,
+    }
+
+    def publish(conn, **kwargs):
+        assert active == [conn]
+        assert kwargs == {
+            "lease": lease,
+            "result_url": lease["provider_result_url"],
+            "output_seconds": 7,
+        }
+        events.append("publish")
+
+    def wake(project, batch):
+        assert not active and (project, batch) == ("project", "batch")
+        events.append("wake")
+
+    monkeypatch.setattr(worker, "finalize_generation_direct_result", publish)
+    monkeypatch.setattr(worker, "_wake_replica_parent", wake)
+    if commit_lost:
+        commit_errors["publish"] = RuntimeError("unknown commit")
+        with pytest.raises(RuntimeError, match="unknown commit"):
+            worker._run_pg_generation_step(lease=lease, first_frame_storage=object())
+        assert events == ["publish", "abort"]
+    else:
+        worker._run_pg_generation_step(lease=lease, first_frame_storage=object())
+        assert events == ["publish", "commit", "wake"]

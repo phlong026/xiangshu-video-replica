@@ -5698,7 +5698,8 @@ def test_late_frame_poll_closes_shared_cost_only_for_current_lease(
 
     old = reclaim("w2")
     if not reclaimed:
-        old.fail(TimeoutError("current poll"))
+        with pg_transaction() as raw:
+            old.fail(BusinessConnection.postgres(raw), TimeoutError("current poll"))
         assert (
             _one(pg_state, "SELECT status FROM operation_cost_records WHERE id=%s", (record,))
             == "UNKNOWN"
@@ -5707,7 +5708,8 @@ def test_late_frame_poll_closes_shared_cost_only_for_current_lease(
         return
     fresh = reclaim("w3")
     assert old.lease.attempt == 2 and fresh.lease.attempt == 3
-    old.fail(TimeoutError("late poll"))
+    with pg_transaction() as raw:
+        old.fail(BusinessConnection.postgres(raw), TimeoutError("late poll"))
     assert (
         _one(pg_state, "SELECT status FROM operation_cost_records WHERE id=%s", (record,))
         == "PENDING"

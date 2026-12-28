@@ -295,15 +295,14 @@ def _run_audio_lease(
             audio_deleted=prepared.audio_deleted,
         )
 
-    def fail(exc: Exception) -> None:
-        with _worker_transaction() as conn:
-            fail_script_from_audio_task(
-                conn,
-                lease=lease,
-                cause=exc,
-                submission_started=submission_started,
-                audio_deleted=work.audio_deleted if work is not None else False,
-            )
+    def fail(exc: Exception) -> _FailureWrite:
+        return partial(
+            fail_script_from_audio_task,
+            lease=lease,
+            cause=exc,
+            submission_started=submission_started,
+            audio_deleted=work.audio_deleted if work is not None else False,
+        )
 
     _execute_media(prepare, fail, failure_policy="lease_guarded")
 
@@ -411,11 +410,10 @@ def _run_pg_source_frame_once(
 
         return publish
 
-    def fail(exc: Exception) -> None:
+    def fail(exc: Exception) -> _FailureWrite:
         if cleanup:
             cleanup()
-        with _worker_transaction() as conn:
-            fail_source_frame_task(conn, lease=lease, cause=exc)
+        return partial(fail_source_frame_task, lease=lease, cause=exc)
 
     _execute_media(prepare, fail)
     return True
@@ -472,35 +470,57 @@ def _fail_viral_refresh_if_current(
 def _run_pg_viral_refresh(lease: ViralRefreshLease, storage: StorageAdapter) -> None:
     from app.viral_collection import run_viral_collection
 
-    try:
+    def perform() -> _Publish:
         # 方案 P0-9：采集过程中的数据源调用归到本条刷新任务，管理端能按任务查到。
         with external_call_context("VIRAL_REFRESH", lease.id, attempt=lease.attempt):
             run_viral_collection(lease, storage)
-        with _worker_transaction() as conn:
-            complete_viral_refresh_task(conn, lease=lease)
-    except Exception as exc:
-        with _worker_transaction() as conn:
-            _fail_viral_refresh_if_current(conn, lease=lease, cause=exc)
+        return partial(complete_viral_refresh_task, lease=lease)
+
+    def fail(exc: Exception) -> _FailureWrite:
+        return partial(_fail_viral_refresh_if_current, lease=lease, cause=exc)
+
+    _perform_media(perform, fail, lease_guarded=True)
 
 
 type _Publish = Callable[[BusinessConnection], tuple[str, str] | None]
-
-
 type _Perform = Callable[[], _Publish | None]
+type _FailureWrite = Callable[[BusinessConnection], None]
+type _Failure = Callable[[Exception], _FailureWrite | None]
+
+
+def _record_failure(fail: _Failure, exc: Exception) -> None:
+    # 清理和退避先在事务外完成，失租后也可能无需写库。
+    write = fail(exc)
+    if write is not None:
+        with _worker_transaction() as conn:
+            write(conn)
 
 
 def _execute_media(
     prepare: Callable[[BusinessConnection], _Perform],
-    fail: Callable[[Exception], None],
+    fail: _Failure,
     *,
     failure_policy: Literal["prepare_only", "before_commit", "lease_guarded"] = "before_commit",
 ) -> None:
     """领取后只推进一步。准备和交付各自提交，耗时的调用不持有连接。"""
-    prepared = written = False
     try:
         with _worker_transaction() as conn:
             perform = prepare(conn)
-        prepared = True
+    except Exception as exc:
+        _record_failure(fail, exc)
+        return
+    _perform_media(
+        perform,
+        None if failure_policy == "prepare_only" else fail,
+        lease_guarded=failure_policy == "lease_guarded",
+    )
+
+
+def _perform_media(
+    perform: _Perform, fail: _Failure | None, *, lease_guarded: bool = False
+) -> None:
+    written = False
+    try:
         publish = perform()
         if publish is None:  # 异步受理，回执已经持久化
             return
@@ -509,11 +529,9 @@ def _execute_media(
             written = True
     except Exception as exc:
         # 提交回执丢失时，只有按原租约更新 RUNNING 任务且无资产补偿的失败处理可重试。
-        if (written and failure_policy != "lease_guarded") or (
-            prepared and failure_policy == "prepare_only"
-        ):
+        if fail is None or (written and not lease_guarded):
             raise
-        fail(exc)
+        _record_failure(fail, exc)
         return
     if parent is not None:
         _wake_replica_parent(*parent)
@@ -594,7 +612,7 @@ def _run_view(
 
         return publish
 
-    def fail(exc: Exception) -> None:
+    def fail(exc: Exception) -> _FailureWrite:
         if stored_key is not None:
             views.delete_character_object_quietly(storage, stored_key)
         if isinstance(
@@ -607,8 +625,7 @@ def _run_view(
             error = storage_error(exc)
         else:
             raise exc
-        with _worker_transaction() as conn:
-            views.fail_character_view(conn, task, error, result)
+        return partial(views.fail_character_view, task=task, error=error, result=result)
 
     with external_call_context(
         "CHARACTER_VIEW_IMAGE", str(task["id"]), attempt=int(task["attempt"])
@@ -636,10 +653,7 @@ def _video_delivery(
 def _deliver_pg_generation_result(
     *, lease: dict[str, Any], result_url: str, output_seconds: float | None = None
 ) -> None:
-    with _worker_transaction() as conn:
-        parent = _video_delivery(lease, result_url, output_seconds)(conn)
-    if parent is not None:
-        _wake_replica_parent(*parent)
+    _perform_media(partial(_video_delivery, lease, result_url, output_seconds), None)
 
 
 def _submit_video(lease: dict[str, Any], work: GenerationSubmissionWork) -> _Publish | None:
@@ -792,23 +806,20 @@ def _run_pg_generation_step(
         )
         return partial(_submit_video, lease, work)
 
-    def fail(exc: Exception) -> None:
+    def fail(exc: Exception) -> _FailureWrite:
         if isinstance(exc, H3ProviderSettingsUnavailable):
-            write = (
+            return (
                 partial(reschedule_generation_poll, lease=lease, delay_seconds=60)
                 if status == "RUNNING"
                 else partial(mark_task_provider_settings_unavailable, lease=lease)
             )
-        elif status != "SUBMITTING":
+        if status != "SUBMITTING":
             raise exc
-        elif isinstance(exc, ProviderRequestContractError):
-            write = partial(mark_task_provider_request_contract_failed, lease=lease)
-        elif isinstance(exc, (StorageBackendUnavailable, StoragePermissionError, ValueError)):
-            write = partial(mark_task_first_frame_url_sign_failed, lease=lease)
-        else:
-            raise exc
-        with _worker_transaction() as conn:
-            write(conn)
+        if isinstance(exc, ProviderRequestContractError):
+            return partial(mark_task_provider_request_contract_failed, lease=lease)
+        if isinstance(exc, (StorageBackendUnavailable, StoragePermissionError, ValueError)):
+            return partial(mark_task_first_frame_url_sign_failed, lease=lease)
+        raise exc
 
     _execute_media(prepare, fail, failure_policy="prepare_only")
 
@@ -1108,13 +1119,15 @@ def _run_video_task(
 
         return publish
 
-    def fail(exc: Exception) -> None:
-        with _worker_transaction() as conn:
+    def fail(exc: Exception) -> _FailureWrite:
+        def write(conn: BusinessConnection) -> None:
             complete_operation_cost(conn, record_id=cost_id, usage_amount=usage)
             if isinstance(lease, ReplicaPromptTaskLease):
                 fail_replica_prompt_task(conn, lease=lease, cause=exc)
             else:
                 fail_analysis_task(conn, lease=lease, cause=exc)
+
+        return write
 
     _execute_media(prepare, fail)
 
@@ -1134,28 +1147,15 @@ def _run_viral_import(lease: ViralImportLease, storage: StorageAdapter) -> None:
 
         return perform
 
-    def fail(exc: Exception) -> None:
-        with _worker_transaction() as conn:
-            fail_viral_import_task(conn, lease=lease, cause=exc)
+    def fail(exc: Exception) -> _FailureWrite:
+        return partial(fail_viral_import_task, lease=lease, cause=exc)
 
     _execute_media(prepare, fail, failure_policy="lease_guarded")
 
 
-def _run_oral(
-    oral_lease: OralWorkLease, storage: StorageAdapter, oral_vendor: HiflyClient | None
-) -> bool:
-    # T24：分身/声音在排队期间被删时，提交准备会按租约丢失抛出。这里
-    # 只放弃本条（隔离交给租约到期兜底），不让一条孤儿任务顶穿整轮。
-    try:
-        with _worker_transaction() as conn:
-            prepared_oral = prepare_oral_work(conn, oral_lease)
-    except OralLeaseLostError:
-        logger.warning(
-            "oral work lost before preparation: %s (%s)",
-            oral_lease.record_id,
-            oral_lease.kind,
-        )
-        return False
+def _perform_oral(
+    prepared_oral: OralWorkLease, storage: StorageAdapter, oral_vendor: HiflyClient | None
+) -> OralWorkResult:
     with _worker_transaction() as conn:
         try:
             resolved_oral_vendor = oral_vendor or hifly_client_from_settings(conn)
@@ -1197,24 +1197,49 @@ def _run_oral(
                     attempt_id=oral_attempt_id,
                     usage=None,
                 )
-    try:
-        with _worker_transaction() as conn:
-            finalize_oral_work(
-                conn,
-                lease=prepared_oral,
-                result=oral_result,
+    return oral_result
+
+
+def _run_oral(
+    oral_lease: OralWorkLease, storage: StorageAdapter, oral_vendor: HiflyClient | None
+) -> bool:
+    prepared: OralWorkLease | None = None
+    result: OralWorkResult | None = None
+
+    def prepare(conn: BusinessConnection) -> _Perform:
+        return partial(perform, prepare_oral_work(conn, oral_lease))
+
+    def perform(work: OralWorkLease) -> _Publish:
+        nonlocal prepared, result
+        prepared = work
+        result = _perform_oral(work, storage, oral_vendor)
+        return partial(finalize_oral_work, lease=work, result=result)
+
+    def fail(exc: Exception) -> None:
+        if not isinstance(exc, OralLeaseLostError):
+            raise exc
+        # T24：分身或声音在排队期间被删时，只放弃本条，交给租约到期兜底。
+        if prepared is None:
+            logger.warning(
+                "oral work lost before preparation: %s (%s)",
+                oral_lease.record_id,
+                oral_lease.kind,
             )
-    except OralLeaseLostError:
+            return
+        if result is None:
+            raise exc
         discard_uncommitted_oral_asset(
             storage,
-            result=oral_result,
-            actor_id=(str(prepared_oral.row.get("owner_user_id") or "") or None),
+            result=result,
+            actor_id=str(prepared.row.get("owner_user_id") or "") or None,
         )
         logger.warning(
             "oral worker finalize discarded after lease loss: kind=%s",
-            prepared_oral.kind,
+            prepared.kind,
         )
-    return True
+
+    _execute_media(prepare, fail)
+    return prepared is not None
 
 
 def _run_script_rewrite(lease: ScriptRewriteTaskLease) -> None:
@@ -1241,14 +1266,10 @@ def _run_script_rewrite(lease: ScriptRewriteTaskLease) -> None:
             result = perform_script_rewrite_task(work, on_fallback=start_rewrite_fallback)
         return partial(complete_script_rewrite_task, lease=lease, result=result)
 
-    def fail(exc: Exception) -> None:
-        with _worker_transaction() as conn:
-            fail_script_rewrite_task(
-                conn,
-                lease=lease,
-                cause=exc,
-                submission_started=submission_started,
-            )
+    def fail(exc: Exception) -> _FailureWrite:
+        return partial(
+            fail_script_rewrite_task, lease=lease, cause=exc, submission_started=submission_started
+        )
 
     _execute_media(prepare, fail, failure_policy="lease_guarded")
 
@@ -1279,9 +1300,8 @@ def _run_reconcile(lease: ReconcileOperationLease, provider: H3Provider | None) 
 
         return perform
 
-    def fail(exc: Exception) -> None:
-        with _worker_transaction() as conn:
-            fail_generation_reconcile_operation(conn, lease=lease, cause=exc)
+    def fail(exc: Exception) -> _FailureWrite:
+        return partial(fail_generation_reconcile_operation, lease=lease, cause=exc)
 
     _execute_media(prepare, fail)
 
@@ -1356,19 +1376,18 @@ class _ImageAttempt:
         if row["status"] == "PENDING":
             self.cost_id = cost_id
 
-    def fail(self, exc: Exception) -> None:
-        with _worker_transaction() as conn:
-            # 无回执的成本只属本次调用，已产出的人物图即使失租也要保留用量。
-            if not self.has_receipt:
-                complete_operation_cost(conn, record_id=self.cost_id, usage_amount=self.usage)
-            fail_image_task(
-                conn,
-                table=self.table,
-                lease=self.lease,
-                cause=exc,
-                submission_started=self.started,
-                receipt_cost_id=self.cost_id if self.has_receipt else "",
-            )
+    def fail(self, conn: BusinessConnection, exc: Exception) -> None:
+        # 无回执的成本只属本次调用，已产出的人物图即使失租也要保留用量。
+        if not self.has_receipt:
+            complete_operation_cost(conn, record_id=self.cost_id, usage_amount=self.usage)
+        fail_image_task(
+            conn,
+            table=self.table,
+            lease=self.lease,
+            cause=exc,
+            submission_started=self.started,
+            receipt_cost_id=self.cost_id if self.has_receipt else "",
+        )
 
 
 def _run_image_task(
@@ -1459,14 +1478,14 @@ def _run_image_task(
 
         return publish_frame
 
-    def fail(exc: Exception) -> None:
+    def fail(exc: Exception) -> _FailureWrite:
         log_image_task_failure(table, lease, exc)
         _sleep_rate_limit_backoff(exc, lease)
         if attempt.has_receipt:
             _sleep_quality_inspector_backoff(exc, lease)
         if cleanup is not None:
             cleanup()
-        attempt.fail(exc)
+        return partial(attempt.fail, exc=exc)
 
     _execute_media(prepare, fail)
 
