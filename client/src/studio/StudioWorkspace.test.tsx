@@ -5774,11 +5774,12 @@ describe("视频生成（C2 独立创作）", () => {
     },
   );
 
-  it("报价弹窗开关不重绘导航，折叠和切换页面仍能更新导航", async () => {
+  it("报价弹窗开关不刷新工作区和导航，折叠和切换页面仍能更新导航", async () => {
     live.loadStudioData.mockResolvedValue(emptyStudioData);
     render(<StudioWorkspace currentUser={reviewUser} />);
     await openVideoPage();
     act(() => currentExtractionContext().patchDraft({ prompt: "庭院" }));
+    const workspace = currentExtractionContext();
     const icons = vi.spyOn(ui, "Icon");
     await act(async () =>
       currentExtractionContext().requestGeneration("视频生成"),
@@ -5789,6 +5790,7 @@ describe("视频生成（C2 独立创作）", () => {
     );
     icons.mockRestore();
     expect(homeIcons).toHaveLength(0);
+    expect(currentExtractionContext() === workspace).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "收起侧边栏" }));
     const navigation = within(
       screen.getByRole("navigation", { name: "主要导航" }),

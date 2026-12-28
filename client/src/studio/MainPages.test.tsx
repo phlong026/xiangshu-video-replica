@@ -3395,6 +3395,7 @@ describe("V1.4 任务中心列表", () => {
     const row = screen.getByText(batch.title).closest("tr") as HTMLElement;
     const firstButton = () => row.querySelector("button") as HTMLButtonElement;
     expect(firstButton()).toHaveTextContent("重命名");
+    const initialReads = unchangedReads;
     await measureStudio(
       "task-open-cancel",
       () => {
@@ -3406,6 +3407,7 @@ describe("V1.4 任务中心列表", () => {
       },
       () => ({ unchangedReads }),
     );
+    expect(unchangedReads).toBe(initialReads);
     expect(screen.getByText(batch.title)).toBeVisible();
     expect(screen.getByText("院落-38")).toBeVisible();
     expect(value.updateData).not.toHaveBeenCalled();

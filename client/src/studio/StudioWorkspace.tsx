@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -484,7 +485,7 @@ export function StudioWorkspace({
   const [handoffBatch, setHandoffBatch] = useState<GenerationBatch | null>(
     null,
   );
-  const [generation, setGeneration] = useState<StudioTask["type"]>();
+  const confirmation = useRef<ShowConfirmation | null>(null);
   const generationRef = useRef<StudioTask["type"] | undefined>(undefined);
   const generationDialogRevisionRef = useRef(0);
   const mountedRef = useRef(true);
@@ -532,8 +533,6 @@ export function StudioWorkspace({
     profile: customerAccount?.profile ?? null,
     profileLoadError: customerAccount?.profileLoadError ?? "",
   };
-  const [quote, setQuote] = useState<StudioQuote>(idleQuote);
-  const [quoteRevision, setQuoteRevision] = useState(0);
   const [oralSubmitting, setOralSubmitting] = useState(false);
   // ---- 视频生成（C2 独立创作）----
   const [capability, setCapability] = useState<
@@ -677,12 +676,10 @@ export function StudioWorkspace({
     },
     [setState],
   );
-  generationRef.current = generation;
   const closeGenerationDialog = useCallback(() => {
     generationDialogRevisionRef.current += 1;
     generationRef.current = undefined;
-    setGeneration(undefined);
-    setQuote(idleQuote);
+    confirmation.current?.();
   }, []);
   useEffect(() => {
     mountedRef.current = true;
@@ -1071,93 +1068,6 @@ export function StudioWorkspace({
   );
 
   // 同一时刻只有一个确认弹窗，重取报价只依赖当前模式的计价参数。
-  const { resolution, duration_seconds, quantity } = videoQuoteInput(
-    state.draft,
-    videoCapabilities,
-  );
-  const videoInput = useMemo(
-    () =>
-      generation === "视频生成"
-        ? { resolution, duration_seconds, quantity }
-        : undefined,
-    [generation, resolution, duration_seconds, quantity],
-  );
-  const oralScript =
-    generation === "数字人口播" ? state.draft.script.text : undefined;
-  const oralQuote = quote.status === "oral" ? quote.value : null;
-  const videoQuote = quote.status === "video" ? quote.value : null;
-  const videoQuoteReady =
-    videoInput && quoteMatchesInput(videoQuote, videoInput);
-  // 套餐折扣（后端「取更优」后随报价带出）：费用行标注折后口径。
-  const videoQuoteDiscountZhe = videoQuoteReady
-    ? formatDiscountZhe(videoQuote?.discount_rate)
-    : null;
-  const videoQuoteDiscountSource = videoQuoteReady
-    ? discountSourceLabel(videoQuote?.discount_source)
-    : null;
-  // 长档费率可由后台独立配置，不能用固定倍数替代当前报价。
-  const videoQuoteTierNote =
-    videoQuoteReady && videoQuote?.price_tier === "16-30s"
-      ? "长视频档独立定价，按输出秒数和生成数量计费"
-      : null;
-  const videoQuoteDiscountNote = videoQuoteDiscountZhe
-    ? `已享${videoQuoteDiscountZhe}优惠${videoQuoteDiscountSource ? `（${videoQuoteDiscountSource}）` : ""}`
-    : null;
-  useEffect(() => {
-    void quoteRevision;
-    if (!videoInput && oralScript === undefined) return;
-    if (review) {
-      setQuote(idleQuote);
-      return;
-    }
-    let active = true;
-    setQuote(loadingQuote);
-    async function load() {
-      try {
-        if (videoInput) {
-          const price = await getGenerationPriceQuote(videoInput);
-          if (active)
-            setQuote(
-              quoteMatchesInput(price, videoInput)
-                ? { status: "video", value: price }
-                : quoteError("视频报价参数与当前生成参数不一致，请重新获取。"),
-            );
-        } else if (oralScript !== undefined) {
-          const price = await getOralPrice({ script_text: oralScript });
-          if (active)
-            setQuote(
-              isCurrentQuote(price)
-                ? { status: "oral", value: price }
-                : quoteError("口播报价已失效，请重新获取并确认。"),
-            );
-        }
-      } catch (cause) {
-        if (active)
-          setQuote(
-            quoteError(
-              customerVisibleErrorMessage(
-                cause,
-                videoInput
-                  ? "视频报价读取失败，请重试。"
-                  : "口播报价读取失败，请重试。",
-              ),
-            ),
-          );
-      }
-    }
-    void load();
-    return () => {
-      active = false;
-    };
-  }, [review, videoInput, oralScript, quoteRevision]);
-
-  useEffect(() => {
-    if (quote.status !== "oral" && quote.status !== "video") return;
-    const label = quote.status === "oral" ? "口播" : "视频";
-    return watchQuoteExpiry(quote.value, () => {
-      setQuote(quoteError(`${label}报价已过期，请重新获取并确认后再提交。`));
-    });
-  }, [quote]);
 
   // 权限失效要静默丢弃响应。仅编辑上下文变化时仍要提示已经受理的任务。
   const submissionContext = (kind: GenerationKind, draft: StudioDraft) => {
@@ -1297,8 +1207,12 @@ export function StudioWorkspace({
 
   const submitGeneration = async (
     kind: GenerationKind,
+    quote: StudioQuote,
+    rejectQuote: (message: string) => void,
     autoOptimizeRetried = false,
   ) => {
+    const oralQuote = quote.status === "oral" ? quote.value : null;
+    const videoQuote = quote.status === "video" ? quote.value : null;
     if (currentUserRoleRef.current === "auditor") {
       notify("当前账号为只读权限，不能提交生成。");
       return;
@@ -1314,7 +1228,7 @@ export function StudioWorkspace({
         oralQuote?.unit_price_fen == null ||
         !isCurrentQuote(oralQuote)
       ) {
-        setQuote(quoteError("请重新获取并确认口播报价后再提交。"));
+        rejectQuote("请重新获取并确认口播报价后再提交。");
         notify("请先取得有效口播报价后再提交。");
         return;
       }
@@ -1331,7 +1245,7 @@ export function StudioWorkspace({
       }
       const input = videoQuoteInput(draft, videoCapabilities);
       if (!quoteMatchesInput(videoQuote, input)) {
-        setQuote(quoteError("请重新获取并确认当前参数的视频报价后再提交。"));
+        rejectQuote("请重新获取并确认当前参数的视频报价后再提交。");
         notify("请先取得与当前参数一致的视频报价后再提交。");
         return;
       }
@@ -1380,7 +1294,7 @@ export function StudioWorkspace({
     } catch (cause: unknown) {
       if (!isCurrent()) return;
       if (isQuoteRejection(cause))
-        setQuote(quoteError("报价已改变或过期，请重新获取并确认后再提交。"));
+        rejectQuote("报价已改变或过期，请重新获取并确认后再提交。");
       if (oral) {
         notify(
           customerVisibleErrorMessage(cause, "口播任务提交失败，请稍后重试。"),
@@ -1410,7 +1324,7 @@ export function StudioWorkspace({
           if (!isCurrent()) return;
           if (optimized) {
             patchDraft({ referencePrompt: optimized });
-            void submitGeneration(kind, true);
+            void submitGeneration(kind, quote, rejectQuote, true);
             return;
           }
           notify(
@@ -1938,14 +1852,11 @@ export function StudioWorkspace({
           }
         }
       }
-      setQuote(
-        kind === "数字人口播" || kind === "视频生成" ? loadingQuote : idleQuote,
-      );
       generationDialogRevisionRef.current += 1;
       generationRef.current = kind;
       setVideoSubmitError("");
       setVideoSubmitRejected(false);
-      setGeneration(kind);
+      confirmation.current?.(kind);
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : "请检查生成原材料");
     }
@@ -2634,149 +2545,15 @@ export function StudioWorkspace({
         {picker && (
           <StudioPicker kind={picker} onClose={() => setPicker(undefined)} />
         )}
-        {generation && (
-          <StudioDialog
-            title={`生成确认 · ${generation}`}
-            onClose={closeGenerationDialog}
-          >
-            <Hint>
-              {review
-                ? "当前为效果审核，不会创建真实生成任务，也不会扣费。"
-                : generation === "数字人口播"
-                  ? "将创建一条数字人口播任务，提交前请核对文案与声音。"
-                  : generation === "视频生成"
-                    ? "将按提示词与参数创建视频生成任务，按秒计费，提交前请核对。"
-                    : "此独立创作接口尚未接入。现有项目复刻可通过已实现的生成流程报价与提交。"}
-            </Hint>
-            {generation === "视频生成" ? (
-              <label className="studio-generation-name">
-                <span>视频名称</span>
-                <input
-                  aria-label="视频名称"
-                  maxLength={120}
-                  value={state.draft.videoName ?? ""}
-                  onChange={(event) =>
-                    patchDraft({ videoName: event.target.value })
-                  }
-                  placeholder="请输入视频名称"
-                />
-              </label>
-            ) : null}
-            <dl className="studio-details">
-              <div>
-                <dt>作品</dt>
-                <dd>
-                  {generation === "视频生成" ? (
-                    state.draft.videoName?.trim() || "未命名视频"
-                  ) : generation === "数字人口播" ? (
-                    <input
-                      aria-label="作品名称"
-                      className="studio-generation-title"
-                      maxLength={120}
-                      onChange={(event) =>
-                        patchDraft({
-                          script: {
-                            ...state.draft.script,
-                            title: event.target.value,
-                          },
-                        })
-                      }
-                      placeholder="未命名口播"
-                      value={state.draft.script.title}
-                    />
-                  ) : (
-                    state.draft.script.title || "未命名创作"
-                  )}
-                </dd>
-              </div>
-              <div>
-                <dt>费用</dt>
-                <dd>
-                  {generation === "数字人口播" &&
-                  oralQuote?.unit_price_fen != null
-                    ? oralQuote.unit_credits != null
-                      ? `${oralQuote.unit_credits} 积分/秒${oralQuote.budget_seconds !== undefined && oralQuote.estimated_credits !== undefined ? `，预计 ${oralQuote.budget_seconds} 秒，预留 ${oralQuote.estimated_credits} 积分` : ""}（按成功时长结算，多余退回，最高不超过本次预留）`
-                      : `${(oralQuote.unit_price_fen / 100).toFixed(2)} 元/秒`
-                    : generation === "视频生成" && videoQuoteReady
-                      ? videoQuote.estimated_credits !== undefined
-                        ? `${videoQuote.estimated_credits} 积分（${videoQuote.unit_credits} 积分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
-                        : `${(videoQuote.estimated_price_fen / 100).toFixed(2)} 元（${videoQuote.unit_price_fen_per_second} 分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
-                      : quote.status === "loading"
-                        ? "正在读取服务端报价…"
-                        : "待服务端报价"}
-                </dd>
-              </div>
-              <div>
-                <dt>提交状态</dt>
-                <dd>
-                  {generation === "视频生成" && videoSubmitError
-                    ? videoSubmitRejected
-                      ? "提交被拒绝 · 未创建任务 · 未扣费"
-                      : "提交未成功确认，请核对任务及流水"
-                    : "尚未提交 · 未扣费"}
-                </dd>
-              </div>
-            </dl>
-            {generation === "视频生成" && videoSubmitError ? (
-              <div className="settings-error" role="alert">
-                {videoSubmitError}
-              </div>
-            ) : null}
-            {quote.status === "error" &&
-            (generation === "数字人口播" || generation === "视频生成") ? (
-              <div className="settings-error" role="alert">
-                <p>{quote.message}</p>
-                <Button
-                  onClick={() => setQuoteRevision((value) => value + 1)}
-                  variant="outline"
-                >
-                  {generation === "数字人口播"
-                    ? "重新获取口播报价"
-                    : "重新获取视频报价"}
-                </Button>
-              </div>
-            ) : null}
-            {review ||
-            generation === "人物置换" ||
-            generation === "视频复刻" ? (
-              <Button variant="primary" disabled>
-                确认费用并提交
-              </Button>
-            ) : generation === "视频生成" ? (
-              <Button
-                variant="primary"
-                disabled={
-                  videoSubmitting ||
-                  !videoQuoteReady ||
-                  !state.draft.videoName?.trim()
-                }
-                onClick={() => void submitGeneration("视频生成")}
-              >
-                {videoSubmitting ? "提交中…" : "确认费用并提交"}
-              </Button>
-            ) : (
-              <Button
-                disabled={oralSubmitting || oralQuote?.unit_price_fen == null}
-                variant="primary"
-                onClick={() => void submitGeneration("数字人口播")}
-              >
-                {oralSubmitting ? "提交中…" : "确认费用并提交"}
-              </Button>
-            )}
-            {!review &&
-              generation !== "数字人口播" &&
-              generation !== "视频生成" && (
-                <Button
-                  onClick={() => {
-                    closeGenerationDialog();
-                    navigate("replica");
-                  }}
-                >
-                  进入视频拆解
-                </Button>
-              )}
-          </StudioDialog>
-        )}
+        <GenerationConfirmation
+          ref={confirmation}
+          closeGenerationDialog={closeGenerationDialog}
+          onSubmit={submitGeneration}
+          oralSubmitting={oralSubmitting}
+          videoSubmitting={videoSubmitting}
+          videoSubmitError={videoSubmitError}
+          videoSubmitRejected={videoSubmitRejected}
+        />
         {showSearch && (
           <StudioDialog title="搜索工作区" onClose={() => setShowSearch(false)}>
             <WorkspaceSearch
@@ -2787,6 +2564,271 @@ export function StudioWorkspace({
         )}
       </div>
     </StudioContext.Provider>
+  );
+}
+
+type ShowConfirmation = (kind?: StudioTask["type"]) => void;
+
+// 弹窗只在确认时交出报价，打开、重试、过期和关闭都无需刷新创作页。
+function GenerationConfirmation({
+  ref,
+  closeGenerationDialog,
+  onSubmit,
+  oralSubmitting,
+  videoSubmitting,
+  videoSubmitError,
+  videoSubmitRejected,
+}: {
+  ref: React.Ref<ShowConfirmation>;
+  closeGenerationDialog: () => void;
+  onSubmit: (
+    kind: GenerationKind,
+    quote: StudioQuote,
+    reject: (message: string) => void,
+  ) => Promise<void>;
+  oralSubmitting: boolean;
+  videoSubmitting: boolean;
+  videoSubmitError: string;
+  videoSubmitRejected: boolean;
+}) {
+  const { state, videoCapabilities, review, patchDraft, navigate } =
+    useStudio();
+  const [generation, setGeneration] = useState<StudioTask["type"]>();
+  const [quote, setQuote] = useState<StudioQuote>(idleQuote);
+  const [quoteRevision, setQuoteRevision] = useState(0);
+  useImperativeHandle(
+    ref,
+    () => (kind) => {
+      setQuote(
+        kind === "数字人口播" || kind === "视频生成" ? loadingQuote : idleQuote,
+      );
+      setGeneration(kind);
+    },
+    [],
+  );
+  const { resolution, duration_seconds, quantity } = videoQuoteInput(
+    state.draft,
+    videoCapabilities,
+  );
+  const videoInput = useMemo(
+    () =>
+      generation === "视频生成"
+        ? { resolution, duration_seconds, quantity }
+        : undefined,
+    [generation, resolution, duration_seconds, quantity],
+  );
+  const oralScript =
+    generation === "数字人口播" ? state.draft.script.text : undefined;
+  const oralQuote = quote.status === "oral" ? quote.value : null;
+  const videoQuote = quote.status === "video" ? quote.value : null;
+  const videoQuoteReady =
+    videoInput && quoteMatchesInput(videoQuote, videoInput);
+  // 套餐折扣（后端「取更优」后随报价带出）：费用行标注折后口径。
+  const videoQuoteDiscountZhe = videoQuoteReady
+    ? formatDiscountZhe(videoQuote?.discount_rate)
+    : null;
+  const videoQuoteDiscountSource = videoQuoteReady
+    ? discountSourceLabel(videoQuote?.discount_source)
+    : null;
+  // 长档费率可由后台独立配置，不能用固定倍数替代当前报价。
+  const videoQuoteTierNote =
+    videoQuoteReady && videoQuote?.price_tier === "16-30s"
+      ? "长视频档独立定价，按输出秒数和生成数量计费"
+      : null;
+  const videoQuoteDiscountNote = videoQuoteDiscountZhe
+    ? `已享${videoQuoteDiscountZhe}优惠${videoQuoteDiscountSource ? `（${videoQuoteDiscountSource}）` : ""}`
+    : null;
+  useEffect(() => {
+    void quoteRevision;
+    if (!videoInput && oralScript === undefined) return;
+    if (review) {
+      setQuote(idleQuote);
+      return;
+    }
+    let active = true;
+    setQuote(loadingQuote);
+    async function load() {
+      try {
+        if (videoInput) {
+          const price = await getGenerationPriceQuote(videoInput);
+          if (active)
+            setQuote(
+              quoteMatchesInput(price, videoInput)
+                ? { status: "video", value: price }
+                : quoteError("视频报价参数与当前生成参数不一致，请重新获取。"),
+            );
+        } else if (oralScript !== undefined) {
+          const price = await getOralPrice({ script_text: oralScript });
+          if (active)
+            setQuote(
+              isCurrentQuote(price)
+                ? { status: "oral", value: price }
+                : quoteError("口播报价已失效，请重新获取并确认。"),
+            );
+        }
+      } catch (cause) {
+        if (active)
+          setQuote(
+            quoteError(
+              customerVisibleErrorMessage(
+                cause,
+                videoInput
+                  ? "视频报价读取失败，请重试。"
+                  : "口播报价读取失败，请重试。",
+              ),
+            ),
+          );
+      }
+    }
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [review, videoInput, oralScript, quoteRevision]);
+
+  useEffect(() => {
+    if (quote.status !== "oral" && quote.status !== "video") return;
+    const label = quote.status === "oral" ? "口播" : "视频";
+    return watchQuoteExpiry(quote.value, () => {
+      setQuote(quoteError(`${label}报价已过期，请重新获取并确认后再提交。`));
+    });
+  }, [quote]);
+  if (!generation) return null;
+  const ready =
+    generation === "视频生成"
+      ? videoQuoteReady && state.draft.videoName?.trim()
+      : generation === "数字人口播" && oralQuote?.unit_price_fen != null;
+  const submitting =
+    !review &&
+    (generation === "视频生成"
+      ? videoSubmitting
+      : generation === "数字人口播" && oralSubmitting);
+  return (
+    <StudioDialog
+      title={`生成确认 · ${generation}`}
+      onClose={closeGenerationDialog}
+    >
+      <Hint>
+        {review
+          ? "当前为效果审核，不会创建真实生成任务，也不会扣费。"
+          : generation === "数字人口播"
+            ? "将创建一条数字人口播任务，提交前请核对文案与声音。"
+            : generation === "视频生成"
+              ? "将按提示词与参数创建视频生成任务，按秒计费，提交前请核对。"
+              : "此独立创作接口尚未接入。现有项目复刻可通过已实现的生成流程报价与提交。"}
+      </Hint>
+      {generation === "视频生成" ? (
+        <label className="studio-generation-name">
+          <span>视频名称</span>
+          <input
+            aria-label="视频名称"
+            maxLength={120}
+            value={state.draft.videoName ?? ""}
+            onChange={(event) => patchDraft({ videoName: event.target.value })}
+            placeholder="请输入视频名称"
+          />
+        </label>
+      ) : null}
+      <dl className="studio-details">
+        <div>
+          <dt>作品</dt>
+          <dd>
+            {generation === "视频生成" ? (
+              state.draft.videoName?.trim() || "未命名视频"
+            ) : generation === "数字人口播" ? (
+              <input
+                aria-label="作品名称"
+                className="studio-generation-title"
+                maxLength={120}
+                onChange={(event) =>
+                  patchDraft({
+                    script: {
+                      ...state.draft.script,
+                      title: event.target.value,
+                    },
+                  })
+                }
+                placeholder="未命名口播"
+                value={state.draft.script.title}
+              />
+            ) : (
+              state.draft.script.title || "未命名创作"
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>费用</dt>
+          <dd>
+            {generation === "数字人口播" && oralQuote?.unit_price_fen != null
+              ? oralQuote.unit_credits != null
+                ? `${oralQuote.unit_credits} 积分/秒${oralQuote.budget_seconds !== undefined && oralQuote.estimated_credits !== undefined ? `，预计 ${oralQuote.budget_seconds} 秒，预留 ${oralQuote.estimated_credits} 积分` : ""}（按成功时长结算，多余退回，最高不超过本次预留）`
+                : `${(oralQuote.unit_price_fen / 100).toFixed(2)} 元/秒`
+              : generation === "视频生成" && videoQuoteReady
+                ? videoQuote.estimated_credits !== undefined
+                  ? `${videoQuote.estimated_credits} 积分（${videoQuote.unit_credits} 积分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
+                  : `${(videoQuote.estimated_price_fen / 100).toFixed(2)} 元（${videoQuote.unit_price_fen_per_second} 分/秒 × ${videoQuote.estimated_seconds} 秒）${videoQuoteDiscountNote ? ` · ${videoQuoteDiscountNote}` : ""}${videoQuoteTierNote ? ` · ${videoQuoteTierNote}` : ""}`
+                : quote.status === "loading"
+                  ? "正在读取服务端报价…"
+                  : "待服务端报价"}
+          </dd>
+        </div>
+        <div>
+          <dt>提交状态</dt>
+          <dd>
+            {generation === "视频生成" && videoSubmitError
+              ? videoSubmitRejected
+                ? "提交被拒绝 · 未创建任务 · 未扣费"
+                : "提交未成功确认，请核对任务及流水"
+              : "尚未提交 · 未扣费"}
+          </dd>
+        </div>
+      </dl>
+      {generation === "视频生成" && videoSubmitError ? (
+        <div className="settings-error" role="alert">
+          {videoSubmitError}
+        </div>
+      ) : null}
+      {quote.status === "error" &&
+      (generation === "数字人口播" || generation === "视频生成") ? (
+        <div className="settings-error" role="alert">
+          <p>{quote.message}</p>
+          <Button
+            onClick={() => setQuoteRevision((value) => value + 1)}
+            variant="outline"
+          >
+            {generation === "数字人口播"
+              ? "重新获取口播报价"
+              : "重新获取视频报价"}
+          </Button>
+        </div>
+      ) : null}
+      <Button
+        variant="primary"
+        disabled={review || !ready || submitting}
+        onClick={() => {
+          if (
+            !review &&
+            (generation === "视频生成" || generation === "数字人口播")
+          ) {
+            void onSubmit(generation, quote, (message) =>
+              setQuote(quoteError(message)),
+            );
+          }
+        }}
+      >
+        {submitting ? "提交中…" : "确认费用并提交"}
+      </Button>
+      {!review && generation !== "数字人口播" && generation !== "视频生成" && (
+        <Button
+          onClick={() => {
+            closeGenerationDialog();
+            navigate("replica");
+          }}
+        >
+          进入视频拆解
+        </Button>
+      )}
+    </StudioDialog>
   );
 }
 
