@@ -567,16 +567,14 @@ export function SourceFrameSelection({
     </button>
   ) : null;
 
-  // 复刻页两栏形态（源画面行）：左栏源画面预览与确认按钮，右栏「查看或更换
-  // 源画面」候选区；不再把预览、候选与取帧工具纵向堆叠成多层。
-  const replicaRowLayout = candidatesAlwaysVisible;
   const currentFramePreview =
     materialReady &&
-    simplified &&
+    (simplified || candidatesAlwaysVisible) &&
     selectedAssetId &&
     previewUrls[selectedAssetId] ? (
       <VideoPreview
         className="source-frame-current"
+        fitContainer={candidatesAlwaysVisible}
         frameRatio="adaptive"
         alt="当前原画面"
         poster={previewUrls[selectedAssetId]}
@@ -592,39 +590,23 @@ export function SourceFrameSelection({
     ) : null;
   const rowConfirmButton =
     simplified && candidates.length > 0 ? confirmButton : null;
-  // 复刻页行布局（2026-11-21 改版）：当前画面与候选帧合并为一条等大卡片带，
-  // 一行并排、同宽同高；图下说明文字与顶部状态行一并移除（图 1 需求），
-  // 「推荐」改为图角徽标，取帧工具收进卡片带下方的折叠区。
-  const stripCurrentPreview =
-    replicaRowLayout &&
-    materialReady &&
-    selectedAssetId &&
-    previewUrls[selectedAssetId] ? (
-      <VideoPreview
-        className="source-frame-current"
-        fitContainer
-        frameRatio="adaptive"
-        alt="当前原画面"
-        poster={previewUrls[selectedAssetId]}
-        onPosterError={() => {
-          setPreviewUrls((current) => {
-            const next = { ...current };
-            delete next[selectedAssetId];
-            return next;
-          });
-          setError("画面预览加载失败，请重新取帧。");
-        }}
-      />
-    ) : null;
-  const replicaStrip =
-    replicaRowLayout &&
-    materialReady &&
-    (stripCurrentPreview || candidates.length > 0) ? (
-      <fieldset className="source-frame-strip">
-        <legend>选择源画面</legend>
-        {stripCurrentPreview ? (
+  // 复刻页把当前画面与候选放在同一条卡片带，取帧工具始终独立于候选加载。
+  const showCandidates = materialReady && candidates.length > 0;
+  const options =
+    showCandidates || (candidatesAlwaysVisible && currentFramePreview) ? (
+      <fieldset
+        className={
+          candidatesAlwaysVisible
+            ? "source-frame-strip"
+            : "source-frame-options"
+        }
+      >
+        <legend>
+          {readOnly && !candidatesAlwaysVisible ? "源画面记录" : "选择源画面"}
+        </legend>
+        {candidatesAlwaysVisible && currentFramePreview ? (
           <div className="source-frame-strip__item source-frame-strip__item--current">
-            {stripCurrentPreview}
+            {currentFramePreview}
             {rowConfirmButton}
           </div>
         ) : null}
@@ -651,7 +633,6 @@ export function SourceFrameSelection({
               <VideoPreview
                 alt={`候选源画面 ${index + 1}`}
                 fitContainer
-                frameRatio="adaptive"
                 poster={previewUrls[candidate.asset_id]}
               />
             ) : (
@@ -663,166 +644,29 @@ export function SourceFrameSelection({
                     : "预览加载中"}
               </span>
             )}
-            {candidate.asset_id === preferredAssetId ? (
-              <span className="source-frame-strip__badge">推荐</span>
-            ) : null}
+            {candidatesAlwaysVisible ? (
+              candidate.asset_id === preferredAssetId ? (
+                <span className="source-frame-strip__badge">推荐</span>
+              ) : null
+            ) : (
+              <span>
+                <strong>
+                  画面 {index + 1}
+                  {candidate.asset_id === preferredAssetId ? " · 推荐" : ""}
+                </strong>
+                <small>
+                  {candidate.timestamp_seconds.toFixed(1)} 秒
+                  {candidateNote(candidate.timestamp_seconds, firstShotWindow)}
+                </small>
+              </span>
+            )}
           </label>
         ))}
       </fieldset>
     ) : null;
-  const replicaToolbar = !readOnly ? (
-    <details className="source-frame-advanced" open>
-      <summary>查看或更换源画面</summary>
-      <div className="source-frame-advanced__body">
-        <div className="source-frame-toolbar">
-          <button
-            className="secondary-button"
-            disabled={contextLoading || isSubmitting || !referenceAssetId}
-            onClick={handleExtract}
-            type="button"
-          >
-            {isSubmitting ? "正在处理" : "重新取帧"}
-          </button>
-          <label>
-            取帧时间（秒）
-            <input
-              disabled={isSubmitting}
-              max={
-                videoDurationSeconds === null
-                  ? undefined
-                  : Math.max(0, videoDurationSeconds - 0.1)
-              }
-              min="0"
-              onChange={(event) =>
-                setManualTimestamp(Number(event.target.value))
-              }
-              step="0.1"
-              type="number"
-              value={manualTimestamp}
-            />
-          </label>
-          <button
-            className="secondary-button"
-            disabled={contextLoading || isSubmitting || !referenceAssetId}
-            onClick={() => void handleManualExtract()}
-            type="button"
-          >
-            取出画面
-          </button>
-        </div>
-      </div>
-    </details>
-  ) : null;
-  const alternativesPanel =
-    materialReady && candidates.length > 0 ? (
-      <details
-        className="source-frame-advanced"
-        open={!simplified && manualConfirmationRequired}
-      >
-        <summary>{readOnly ? "查看源画面记录" : "查看或更换源画面"}</summary>
-        <div className="source-frame-advanced__body">
-          {!readOnly ? (
-            <div className="source-frame-toolbar">
-              <p>
-                开场 {OPENING_FRAME_TOLERANCE_SECONDS}{" "}
-                秒内、且仍在第一镜头里的画面可以直接作为首帧；其余画面也能作为人物与构图参考，确认后需在最终提示词中填写开场衔接。
-              </p>
-              <button
-                className="secondary-button"
-                disabled={contextLoading || isSubmitting || !referenceAssetId}
-                onClick={handleExtract}
-                type="button"
-              >
-                {isSubmitting ? "正在处理" : "重新取帧"}
-              </button>
-              <label>
-                取帧时间（秒）
-                <input
-                  disabled={isSubmitting}
-                  max={
-                    videoDurationSeconds === null
-                      ? undefined
-                      : Math.max(0, videoDurationSeconds - 0.1)
-                  }
-                  min="0"
-                  onChange={(event) =>
-                    setManualTimestamp(Number(event.target.value))
-                  }
-                  step="0.1"
-                  type="number"
-                  value={manualTimestamp}
-                />
-              </label>
-              <button
-                className="secondary-button"
-                disabled={contextLoading || isSubmitting || !referenceAssetId}
-                onClick={() => void handleManualExtract()}
-                type="button"
-              >
-                取出画面
-              </button>
-            </div>
-          ) : null}
-          <fieldset className="source-frame-options">
-            <legend>{readOnly ? "源画面记录" : "选择源画面"}</legend>
-            {candidates.map((candidate, index) => (
-              <label
-                className={
-                  selectedAssetId === candidate.asset_id
-                    ? "source-frame-option source-frame-option--selected"
-                    : "source-frame-option"
-                }
-                key={candidate.asset_id}
-              >
-                <input
-                  checked={selectedAssetId === candidate.asset_id}
-                  disabled={
-                    readOnly || isSubmitting || !previewUrls[candidate.asset_id]
-                  }
-                  name="source-frame"
-                  onChange={() => selectCandidate(candidate.asset_id)}
-                  type="radio"
-                  value={candidate.asset_id}
-                />
-                {previewUrls[candidate.asset_id] ? (
-                  <VideoPreview
-                    alt={`候选源画面 ${index + 1}`}
-                    fitContainer
-                    poster={previewUrls[candidate.asset_id]}
-                  />
-                ) : (
-                  <span className="source-frame-placeholder">
-                    {failedPreviewAssetIds.includes(candidate.asset_id)
-                      ? "预览加载失败"
-                      : readOnly
-                        ? "预览不可用"
-                        : "预览加载中"}
-                  </span>
-                )}
-                <span>
-                  <strong>
-                    画面 {index + 1}
-                    {candidate.asset_id === preferredAssetId ? " · 推荐" : ""}
-                  </strong>
-                  <small>
-                    {candidate.timestamp_seconds.toFixed(1)} 秒
-                    {candidateNote(
-                      candidate.timestamp_seconds,
-                      firstShotWindow,
-                    )}
-                  </small>
-                </span>
-              </label>
-            ))}
-          </fieldset>
-          {readOnly ? (
-            <p className="status-note">只读身份不能更换源画面。</p>
-          ) : !simplified ? (
-            confirmButton
-          ) : null}
-        </div>
-      </details>
-    ) : null;
+  const showDetails = candidatesAlwaysVisible ? !readOnly : showCandidates;
+  const extractionDisabled =
+    contextLoading || isSubmitting || !referenceAssetId;
 
   return (
     <section
@@ -837,7 +681,7 @@ export function SourceFrameSelection({
         <div>
           <h3 id="source-frame-title">原视频画面</h3>
           {/* 复刻页两栏形态不再渲染整段说明，标题与状态徽章已足够表意。 */}
-          {replicaRowLayout ? null : (
+          {candidatesAlwaysVisible ? null : (
             <p>
               选择人物清晰、无遮挡的画面；开头有字幕、贴纸或多人遮挡时，可改用后段画面。
             </p>
@@ -877,7 +721,7 @@ export function SourceFrameSelection({
       ) : null}
       {/* 复刻页行布局：状态行移除（图 1 需求），状态由右上角徽标表达；
           错误与取帧进度提示不受影响。 */}
-      {!inputMismatch && status && !replicaRowLayout ? (
+      {!inputMismatch && status && !candidatesAlwaysVisible ? (
         <p className="setup-success">{status}</p>
       ) : null}
       {!inputMismatch && !readOnly && activeTask ? (
@@ -922,18 +766,77 @@ export function SourceFrameSelection({
       {materialReady && !error && candidates.length === 0 ? (
         <p className="file-note">尚未提取候选源画面。</p>
       ) : null}
-      {replicaRowLayout ? (
-        <>
-          {replicaStrip}
-          {replicaToolbar}
-        </>
+      {candidatesAlwaysVisible ? (
+        options
       ) : (
         <>
           {currentFramePreview}
           {rowConfirmButton}
-          {alternativesPanel}
         </>
       )}
+      {showDetails ? (
+        <details
+          className="source-frame-advanced"
+          open={
+            candidatesAlwaysVisible ||
+            (!simplified && manualConfirmationRequired)
+          }
+        >
+          <summary>{readOnly ? "查看源画面记录" : "查看或更换源画面"}</summary>
+          <div className="source-frame-advanced__body">
+            {!readOnly ? (
+              <div className="source-frame-toolbar">
+                {!candidatesAlwaysVisible ? (
+                  <p>
+                    开场 {OPENING_FRAME_TOLERANCE_SECONDS}{" "}
+                    秒内、且仍在第一镜头里的画面可以直接作为首帧；其余画面也能作为人物与构图参考，确认后需在最终提示词中填写开场衔接。
+                  </p>
+                ) : null}
+                <button
+                  className="secondary-button"
+                  disabled={extractionDisabled}
+                  onClick={handleExtract}
+                  type="button"
+                >
+                  {isSubmitting ? "正在处理" : "重新取帧"}
+                </button>
+                <label>
+                  取帧时间（秒）
+                  <input
+                    disabled={isSubmitting}
+                    max={
+                      videoDurationSeconds === null
+                        ? undefined
+                        : Math.max(0, videoDurationSeconds - 0.1)
+                    }
+                    min="0"
+                    onChange={(event) =>
+                      setManualTimestamp(Number(event.target.value))
+                    }
+                    step="0.1"
+                    type="number"
+                    value={manualTimestamp}
+                  />
+                </label>
+                <button
+                  className="secondary-button"
+                  disabled={extractionDisabled}
+                  onClick={() => void handleManualExtract()}
+                  type="button"
+                >
+                  取出画面
+                </button>
+              </div>
+            ) : null}
+            {candidatesAlwaysVisible ? null : options}
+            {readOnly ? (
+              <p className="status-note">只读身份不能更换源画面。</p>
+            ) : !candidatesAlwaysVisible && !simplified ? (
+              confirmButton
+            ) : null}
+          </div>
+        </details>
+      ) : null}
     </section>
   );
 }
