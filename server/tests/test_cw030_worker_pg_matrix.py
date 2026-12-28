@@ -1470,6 +1470,32 @@ def test_script_rewrite_stale_completion_cannot_overwrite_recovered_state(
     assert row["result_json"] is None, "the late result must not overwrite recovered state"
 
 
+@pytest.mark.parametrize("submitted", [False, True])
+def test_rewrite_worker_timeout_follows_submission_boundary(pg_state, monkeypatch, submitted):
+    from app import generation_worker, script_rewrite
+
+    _seed_base(pg_state)
+    _configure_deepseek(monkeypatch)
+    _seed_script_rewrite_task(pg_state, task_id="sr-timeout")
+
+    def timeout(*args, **kwargs):
+        raise HTTPException(504, detail={"code": "DEEPSEEK_NETWORK_FAILED"})
+
+    if submitted:
+        monkeypatch.setattr(script_rewrite, "_request_deepseek", timeout)
+    else:
+        monkeypatch.setattr(generation_worker, "prepare_script_rewrite_task", timeout)
+    assert _run_worker("rewrite-timeout") == 1
+    row = _rows(
+        pg_state,
+        "SELECT status,retryable,provider_started_at FROM script_rewrite_tasks "
+        "WHERE id='sr-timeout'",
+    )[0]
+    assert (row["provider_started_at"] is not None) == submitted
+    expected = ("SUBMISSION_UNCERTAIN", 0) if submitted else ("FAILED", 1)
+    assert (row["status"], row["retryable"]) == expected
+
+
 def test_script_rewrite_worker_settles_on_pg(
     pg_state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1837,8 +1863,67 @@ def _run_copy(dsn: str, storage: Any, worker: str = "copy-worker") -> Any:
 
     lease = _audio_lease(dsn, worker)
     assert lease is not None
-    _run_audio_lease(lease, storage=storage, connection=_worker_transaction)
+    _run_audio_lease(lease, storage=storage)
     return lease
+
+
+def test_asr_worker_resumes_recorded_receipt_without_second_submission(pg_state, monkeypatch):
+    from test_asr_provider import StubTransport, make_config
+
+    from app.asr import DashScopeFunAsr
+
+    storage, _ = _copy_fixture(pg_state, monkeypatch)
+    _seed_viral_copy(pg_state, "u1")
+    task = _enqueue_copy(pg_state, "u1", "resume")
+    monkeypatch.setattr(storage, "_signed_url", lambda *args: "https://media.example/audio.m4a")
+    transport = StubTransport(
+        [
+            (200, b'{"output":{"task_id":"durable-task"}}'),
+            (200, b'{"output":{"task_status":"RUNNING"}}'),
+            (
+                200,
+                json.dumps(
+                    {
+                        "output": {
+                            "task_status": "SUCCEEDED",
+                            "results": [
+                                {
+                                    "subtask_status": "SUCCEEDED",
+                                    "transcription_url": "https://result.example/text",
+                                }
+                            ],
+                        }
+                    }
+                ).encode(),
+            ),
+            (200, json.dumps({"transcripts": [{"text": "恢复查询后交付"}]}).encode()),
+        ]
+    )
+    provider = DashScopeFunAsr(
+        make_config(flash_threshold_sec=1, poll_max_attempts=1), transport=transport
+    )
+    monkeypatch.setattr("app.script_from_audio._configured_asr", lambda conn: provider)
+    _run_copy(pg_state, storage)
+    row = _rows(
+        pg_state,
+        "SELECT status,provider_task_id,audio_object_key FROM script_from_audio_tasks WHERE id=%s",
+        (task["id"],),
+    )[0]
+    assert row["status"] == "PENDING" and row["provider_task_id"] == "durable-task"
+    assert storage.head_object(row["audio_object_key"]) is not None
+    _exec(
+        pg_state,
+        "UPDATE script_from_audio_tasks SET next_attempt_at=NULL WHERE id=%s",
+        (task["id"],),
+    )
+    _run_copy(pg_state, storage, worker="replacement")
+    assert [method for method, _ in transport.calls] == ["POST", "GET", "GET", "GET"]
+    assert _task_status(pg_state, "script_from_audio_tasks", task["id"]) == "SUCCEEDED"
+    assert storage.head_object(row["audio_object_key"]) is None
+    assert _one(pg_state, "SELECT count(*) FROM billing_attempts WHERE service='asr'") == 1
+    assert (
+        _one(pg_state, "SELECT charged_credits FROM billing_operations WHERE service='asr'") == 24
+    )
 
 
 def test_script_from_audio_claim_is_exclusive(pg_state: str) -> None:

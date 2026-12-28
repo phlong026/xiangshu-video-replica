@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import FrameType
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 import psycopg
@@ -139,6 +139,7 @@ from app.replica_prompt import (
     prepare_replica_prompt_task,
 )
 from app.script_from_audio import (
+    PreparedScriptFromAudio,
     ScriptFromAudioTaskLease,
     acquire_script_from_audio_task,
     checkpoint_script_from_audio_task,
@@ -150,6 +151,7 @@ from app.script_from_audio import (
 )
 from app.script_rewrite import (
     GEMINI_REWRITE_SERVICE,
+    PreparedScriptRewrite,
     ScriptRewriteTaskLease,
     acquire_script_rewrite_task,
     complete_script_rewrite_task,
@@ -182,7 +184,6 @@ from app.viral_import import (
     ViralImportLease,
     acquire_viral_import_task,
     complete_viral_import_task,
-    discard_viral_import_outcome,
     fail_viral_import_task,
     perform_viral_import_task,
     prepare_viral_import_task,
@@ -257,42 +258,45 @@ def _run_audio_lease(
     lease: ScriptFromAudioTaskLease,
     *,
     storage: StorageAdapter,
-    connection: Callable[[], AbstractContextManager[BusinessConnection]],
 ) -> None:
     submission_started = False
     work = None
 
     def before_provider_call() -> None:
         nonlocal submission_started
-        with connection() as conn:
+        with _worker_transaction() as conn:
             mark_script_from_audio_submission_started(conn, lease=lease)
         submission_started = True
 
     def checkpoint(provider_task_id: str | None = None) -> None:
-        with connection() as conn:
+        with _worker_transaction() as conn:
             checkpoint_script_from_audio_task(conn, lease=lease, provider_task_id=provider_task_id)
 
-    try:
-        with connection() as conn:
-            work = prepare_script_from_audio_task(conn, lease=lease, storage=storage)
-        submission_started = work.provider_task_id is not None
+    def prepare(conn: BusinessConnection) -> _Perform:
+        nonlocal work
+        work = prepare_script_from_audio_task(conn, lease=lease, storage=storage)
+        return partial(perform, work)
+
+    def perform(prepared: PreparedScriptFromAudio) -> _Publish:
+        nonlocal submission_started
+        submission_started = prepared.provider_task_id is not None
         # 方案 P0-9：语音转写的第三方调用归到本条任务（含轮询恢复），失败原因可查。
         with external_call_context("SCRIPT_FROM_AUDIO", lease.id, attempt=lease.attempt):
             result = perform_script_from_audio_task(
-                work,
+                prepared,
                 before_provider_call=before_provider_call,
                 on_submitted=checkpoint,
                 heartbeat=checkpoint,
             )
-        with connection() as conn:
-            complete_script_from_audio_task(
-                conn,
-                lease=lease,
-                result=result,
-                audio_deleted=work.audio_deleted,
-            )
-    except Exception as exc:
-        with connection() as conn:
+        return partial(
+            complete_script_from_audio_task,
+            lease=lease,
+            result=result,
+            audio_deleted=prepared.audio_deleted,
+        )
+
+    def fail(exc: Exception) -> None:
+        with _worker_transaction() as conn:
             fail_script_from_audio_task(
                 conn,
                 lease=lease,
@@ -300,6 +304,8 @@ def _run_audio_lease(
                 submission_started=submission_started,
                 audio_deleted=work.audio_deleted if work is not None else False,
             )
+
+    _execute_media(prepare, fail, failure_policy="lease_guarded")
 
 
 def source_frame_semantic_inspector(
@@ -487,7 +493,7 @@ def _execute_media(
     prepare: Callable[[BusinessConnection], _Perform],
     fail: Callable[[Exception], None],
     *,
-    fail_only_before_call: bool = False,
+    failure_policy: Literal["prepare_only", "before_commit", "lease_guarded"] = "before_commit",
 ) -> None:
     """领取后只推进一步。准备和交付各自提交，耗时的调用不持有连接。"""
     prepared = written = False
@@ -502,8 +508,10 @@ def _execute_media(
             parent = publish(conn)
             written = True
     except Exception as exc:
-        # 写完后退出事务时报错，提交结果未知。不能删素材或把已完成的任务改回失败。
-        if written or (prepared and fail_only_before_call):
+        # 提交回执丢失时，只有按原租约更新 RUNNING 任务且无资产补偿的失败处理可重试。
+        if (written and failure_policy != "lease_guarded") or (
+            prepared and failure_policy == "prepare_only"
+        ):
             raise
         fail(exc)
         return
@@ -802,7 +810,7 @@ def _run_pg_generation_step(
         with _worker_transaction() as conn:
             write(conn)
 
-    _execute_media(prepare, fail, fail_only_before_call=True)
+    _execute_media(prepare, fail, failure_policy="prepare_only")
 
 
 _RECONCILE_INTERVAL_ENV = "VIDEO_REPLICA_RECONCILE_INTERVAL_SECONDS"
@@ -1111,42 +1119,26 @@ def _run_video_task(
     _execute_media(prepare, fail)
 
 
-def _run_viral_import(viral_import_lease: ViralImportLease, storage: StorageAdapter) -> None:
-    viral_import_work = None
-    viral_import_outcome = None
-    viral_import_ready_to_commit = False
-    try:
+def _run_viral_import(lease: ViralImportLease, storage: StorageAdapter) -> None:
+    def prepare(conn: BusinessConnection) -> _Perform:
+        work = prepare_viral_import_task(conn, lease=lease, storage=storage)
+
+        def perform() -> _Publish:
+            outcome = perform_viral_import_task(work)
+
+            def publish(conn: BusinessConnection) -> tuple[str, str]:
+                complete_viral_import_task(conn, lease=lease, outcome=outcome)
+                return lease.project_id, lease.id
+
+            return publish
+
+        return perform
+
+    def fail(exc: Exception) -> None:
         with _worker_transaction() as conn:
-            viral_import_work = prepare_viral_import_task(
-                conn,
-                lease=viral_import_lease,
-                storage=storage,
-            )
-        viral_import_outcome = perform_viral_import_task(viral_import_work)
-        with _worker_transaction() as conn:
-            complete_viral_import_task(
-                conn,
-                lease=viral_import_lease,
-                outcome=viral_import_outcome,
-            )
-            # A lost COMMIT acknowledgement can still mean this asset exists.
-            # Keep its immutable project copy when the transaction outcome is unknown.
-            viral_import_ready_to_commit = True
-    except Exception as exc:
-        if viral_import_outcome is not None and not viral_import_ready_to_commit:
-            discard_viral_import_outcome(
-                storage,
-                outcome=viral_import_outcome,
-                actor_id=viral_import_lease.owner_user_id,
-            )
-        with _worker_transaction() as import_conn:
-            fail_viral_import_task(
-                import_conn,
-                lease=viral_import_lease,
-                cause=exc,
-            )
-    else:
-        _wake_replica_parent(viral_import_lease.project_id, viral_import_lease.id)
+            fail_viral_import_task(conn, lease=lease, cause=exc)
+
+    _execute_media(prepare, fail, failure_policy="lease_guarded")
 
 
 def _run_oral(
@@ -1225,48 +1217,40 @@ def _run_oral(
     return True
 
 
-def _run_script_rewrite(script_rewrite_lease: ScriptRewriteTaskLease) -> None:
+def _run_script_rewrite(lease: ScriptRewriteTaskLease) -> None:
     submission_started = False
-    try:
-        with _worker_transaction() as conn:
-            rewrite_work = prepare_script_rewrite_task(
-                conn,
-                lease=script_rewrite_lease,
-            )
+
+    def prepare(conn: BusinessConnection) -> _Perform:
+        return partial(perform, prepare_script_rewrite_task(conn, lease=lease))
+
+    def perform(work: PreparedScriptRewrite) -> _Publish:
+        nonlocal submission_started
         with _worker_transaction() as conn:
             mark_script_rewrite_submission_started(
                 conn,
-                lease=script_rewrite_lease,
-                service=GEMINI_REWRITE_SERVICE if rewrite_work.primary else "rewrite",
+                lease=lease,
+                service=GEMINI_REWRITE_SERVICE if work.primary else "rewrite",
             )
         submission_started = True
 
         def start_rewrite_fallback() -> None:
             with _worker_transaction() as conn:
-                switch_script_rewrite_to_fallback(conn, lease=rewrite_work.lease)
+                switch_script_rewrite_to_fallback(conn, lease=work.lease)
 
-        with external_call_context(
-            "SCRIPT_REWRITE",
-            script_rewrite_lease.id,
-            attempt=script_rewrite_lease.attempt,
-        ):
-            rewrite_result = perform_script_rewrite_task(
-                rewrite_work, on_fallback=start_rewrite_fallback
-            )
-        with _worker_transaction() as conn:
-            complete_script_rewrite_task(
-                conn,
-                lease=script_rewrite_lease,
-                result=rewrite_result,
-            )
-    except Exception as exc:
+        with external_call_context("SCRIPT_REWRITE", lease.id, attempt=lease.attempt):
+            result = perform_script_rewrite_task(work, on_fallback=start_rewrite_fallback)
+        return partial(complete_script_rewrite_task, lease=lease, result=result)
+
+    def fail(exc: Exception) -> None:
         with _worker_transaction() as conn:
             fail_script_rewrite_task(
                 conn,
-                lease=script_rewrite_lease,
+                lease=lease,
                 cause=exc,
                 submission_started=submission_started,
             )
+
+    _execute_media(prepare, fail, failure_policy="lease_guarded")
 
 
 def _run_reconcile(lease: ReconcileOperationLease, provider: H3Provider | None) -> None:
@@ -1680,7 +1664,7 @@ def run_pg_worker_once(
                 _run_script_rewrite(rewrite)
                 yield 1
             if (audio := claim(acquire_script_from_audio_task)) is not None:
-                _run_audio_lease(audio, storage=storage, connection=_worker_transaction)
+                _run_audio_lease(audio, storage=storage)
                 yield 1
             if (reconcile := claim(acquire_generation_reconcile_operation)) is not None:
                 _run_reconcile(reconcile, generation_provider)
