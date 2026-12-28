@@ -1317,13 +1317,13 @@ export function StudioWorkspace({
         notify(
           "提示词还不是标准六段式：正在按参考素材自动生成标准提示词（含 1 次提示词优化计费），完成后自动提交。",
         );
-        // 允许修正后的请求重入；旧请求的 finally 不得释放下一次的锁。
-        release();
         try {
           const optimized = await autoOptimizeReferencePrompt(draft);
           if (!isCurrent()) return;
           if (optimized) {
             patchDraft({ referencePrompt: optimized });
+            // 优化按次计费，等待期间保持锁定，只在自动重提前交出提交权。
+            release();
             void submitGeneration(kind, quote, rejectQuote, true);
             return;
           }

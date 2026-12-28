@@ -5615,7 +5615,7 @@ describe("视频生成（C2 独立创作）", () => {
     expect(screen.getByRole("button", { name: "生成视频" })).toBeEnabled();
   });
 
-  it("参考生视频自由文本被结构门禁拦下后自动优化并重提", async () => {
+  it("参考生视频被结构门禁拦下后禁止重复付费优化并自动重提一次", async () => {
     api.getIndependentCapabilities.mockResolvedValue({
       extended_modes_enabled: true,
       t2v_enabled: true,
@@ -5705,11 +5705,15 @@ describe("视频生成（C2 独立创作）", () => {
     render(<StudioWorkspace currentUser={reviewUser} initialState={initial} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "生成视频" }));
-    fireEvent.click(await findEnabledButton("确认费用并提交"));
+    const confirm = await findEnabledButton("确认费用并提交");
+    fireEvent.click(confirm);
 
     await waitFor(() =>
       expect(api.createPromptOptimization).toHaveBeenCalledOnce(),
     );
+    fireEvent.click(confirm);
+    expect(api.createIndependentVideoTask).toHaveBeenCalledOnce();
+    expect(confirm).toBeDisabled();
     expect(api.createPromptOptimization.mock.calls[0][0]).toMatchObject({
       route: "reference",
       prompt_text: "将视频1中的人物更换成图2中的人物，保持其他内容不变",
@@ -5724,6 +5728,7 @@ describe("视频生成（C2 独立创作）", () => {
     };
     expect(retryInput.prompt_text).toContain("subject_definitions:");
     expect(retryInput.quote_token).toBe("qa-1");
+    expect(api.createPromptOptimization).toHaveBeenCalledOnce();
   });
 
   it.each([30, 5000])(
