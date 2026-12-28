@@ -3343,6 +3343,74 @@ describe("V1.4 任务中心列表", () => {
     expect(screen.getByText(queuedTask.title)).toBeVisible();
   });
 
+  it("相同任务快照在跨日、进展过期或换号后更新时间和操作权限", () => {
+    const batch: StudioTask = {
+      ...queuedTask,
+      backendKind: "generation_batch",
+      createdByUserId: "owner",
+      updatedAt: "2026-09-06T09:59:00",
+    };
+    const value = tasksPage({
+      data: data([batch, doneTask]),
+      user: { id: "owner" } as StudioContextValue["user"],
+    });
+    useStudio.mockReturnValue(value);
+    const view = render(<TasksPage />);
+    expect(screen.getByText("今天 09:25")).toBeVisible();
+    expect(screen.queryByText(/上次进展/)).toBeNull();
+    expect(screen.getByRole("button", { name: "取消任务" })).toBeEnabled();
+    vi.setSystemTime(new Date("2026-09-06T10:01:01"));
+    view.rerender(<TasksPage />);
+    expect(screen.getByText("上次进展 今天 09:59")).toBeVisible();
+    vi.setSystemTime(new Date("2026-09-07T00:01:00"));
+    view.rerender(<TasksPage />);
+    expect(screen.getByText("昨天 09:25")).toBeVisible();
+    expect(screen.getByText("上次进展 昨天 09:59")).toBeVisible();
+    useStudio.mockReturnValue({
+      ...value,
+      user: { ...value.user, id: "guest" },
+    });
+    view.rerender(<TasksPage />);
+    expect(screen.queryByRole("button", { name: "取消任务" })).toBeNull();
+  });
+
+  it("工作台基准：40 行任务中编辑一条并取消，保留其它行和原始名称", async () => {
+    let unchangedReads = 0;
+    const batch: StudioTask = {
+      ...doneTask,
+      backendKind: "generation_batch",
+      title: "庭院设计",
+    };
+    const other = Array.from({ length: 39 }, (_, index) => ({
+      ...doneTask,
+      id: `other-${index}`,
+      get title() {
+        unchangedReads++;
+        return `院落-${index}`;
+      },
+    }));
+    const value = tasksPage({ data: data([batch, ...other]) });
+    useStudio.mockReturnValue(value);
+    render(<TasksPage />);
+    const row = screen.getByText(batch.title).closest("tr") as HTMLElement;
+    const firstButton = () => row.querySelector("button") as HTMLButtonElement;
+    expect(firstButton()).toHaveTextContent("重命名");
+    await measureStudio(
+      "task-open-cancel",
+      () => {
+        fireEvent.click(firstButton());
+        const input = row.querySelector("input") as HTMLInputElement;
+        fireEvent.change(input, { target: { value: "" } });
+        expect(firstButton()).toBeDisabled();
+        fireEvent.keyDown(input, { key: "Escape" });
+      },
+      () => ({ unchangedReads }),
+    );
+    expect(screen.getByText(batch.title)).toBeVisible();
+    expect(screen.getByText("院落-38")).toBeVisible();
+    expect(value.updateData).not.toHaveBeenCalled();
+  });
+
   it("工作台基准：2000 条历史任务切换页签和更名输入", async () => {
     let reads = 0;
     const history = Array.from(

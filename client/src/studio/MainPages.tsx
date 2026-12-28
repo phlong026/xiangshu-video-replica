@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -152,13 +153,20 @@ function Status({ task, withIcon }: { task: StudioTask; withIcon?: boolean }) {
   );
 }
 
-function StatusCell({ task }: { task: StudioTask }) {
+function taskFreshness(task: StudioTask) {
+  if (!task.updatedAt || !taskNeedsRefresh(task)) return;
+  if (Date.now() - Date.parse(task.updatedAt) > 120_000)
+    return `${task.syncUnavailable ? "进度暂未同步 · " : ""}上次进展 ${formatTaskTime(task.updatedAt)}`;
+}
+
+function StatusCell({
+  task,
+  freshness,
+}: {
+  task: StudioTask;
+  freshness?: string;
+}) {
   if (replicaDeliverySyncLabel(task)) return <Status task={task} />;
-  const lastUpdate = task.updatedAt ? Date.parse(task.updatedAt) : Number.NaN;
-  const syncDelayed =
-    taskNeedsRefresh(task) &&
-    Number.isFinite(lastUpdate) &&
-    Date.now() - lastUpdate > 120_000;
   const firstFrameProgress =
     task.firstFrame && task.firstFrame.generatedCount > 0
       ? `已检查 ${task.firstFrame.checkedCount}/${task.firstFrame.generatedCount} 张首帧`
@@ -176,9 +184,6 @@ function StatusCell({ task }: { task: StudioTask }) {
     task.failure?.message ||
     (!stageText && !firstFrameProgress ? task.progressLabel : undefined) ||
     (!firstFrameProgress ? statusHints[task.status] : undefined);
-  const freshness = syncDelayed
-    ? `${task.syncUnavailable ? "进度暂未同步 · " : ""}上次进展 ${formatTaskTime(task.updatedAt as string)}`
-    : undefined;
   return (
     <div className="studio-status-cell">
       <Status task={task} withIcon />
@@ -1142,6 +1147,144 @@ function WorkbenchTools() {
   );
 }
 
+const TaskRow = memo(function TaskRow({
+  task,
+  submitted,
+  freshness,
+  userId,
+  editor,
+  cancelling,
+  removing,
+  startRename,
+  openTask,
+  cancelTask,
+  setPendingRemoveId,
+}: {
+  task: StudioTask;
+  submitted: string;
+  freshness?: string;
+  userId: string;
+  editor?: {
+    draft: string;
+    saving: boolean;
+    valid: boolean;
+    change: (name: string) => void;
+    close: () => void;
+    save: () => Promise<void>;
+  };
+  cancelling: boolean;
+  removing: boolean;
+  startRename: (task: StudioTask) => void;
+  openTask: (task: StudioTask) => void;
+  cancelTask: (task: StudioTask) => Promise<void>;
+  setPendingRemoveId: (id: string) => void;
+}) {
+  return (
+    <tr>
+      <td>
+        <div className="studio-task-name">
+          {task.poster ? (
+            <VideoPreview className="studio-task-thumb" poster={task.poster} />
+          ) : (
+            <span aria-hidden="true" className="studio-task-thumb is-empty">
+              <Icon name="video" size={16} />
+            </span>
+          )}
+          {editor ? (
+            <input
+              aria-label={`重命名 ${task.title}`}
+              maxLength={120}
+              defaultValue={editor.draft}
+              onChange={(event) => editor.change(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void editor.save();
+                if (event.key === "Escape") editor.close();
+              }}
+            />
+          ) : (
+            <span className="studio-task-title-copy">
+              <strong className="studio-task-title-text">{task.title}</strong>
+              {task.backendKind === "replica_pipeline" && (
+                <small className="studio-task-title-meta">
+                  一键复刻
+                  {task.sourceLabel ? ` · ${task.sourceLabel}` : ""}
+                  {task.durationSeconds
+                    ? ` · ${Math.round(task.durationSeconds)} 秒`
+                    : ""}
+                </small>
+              )}
+            </span>
+          )}
+        </div>
+      </td>
+      <td>{task.type}</td>
+      <td>
+        <StatusCell task={task} freshness={freshness} />
+      </td>
+      <td>{submitted}</td>
+      <td>
+        <div className="studio-task-actions">
+          {isGenerationTask(task) &&
+            (editor ? (
+              <>
+                <Button
+                  variant="quiet"
+                  disabled={editor.saving || !editor.valid}
+                  onClick={() => void editor.save()}
+                >
+                  {editor.saving ? "保存中…" : "保存名称"}
+                </Button>
+                <Button
+                  variant="quiet"
+                  disabled={editor.saving}
+                  onClick={() => editor.close()}
+                >
+                  取消
+                </Button>
+              </>
+            ) : (
+              <Button variant="quiet" onClick={() => startRename(task)}>
+                重命名
+              </Button>
+            ))}
+          {task.status === "queued" &&
+          task.backendKind !== "replica_pipeline" &&
+          (task.backendKind !== "oral_task" ||
+            task.backendStatus === "QUEUED") &&
+          // 委派项目里他人提交的批次只能查看，取消（释放对方预扣）仅限提交者。
+          (!task.createdByUserId ||
+            !userId ||
+            task.createdByUserId === userId) ? (
+            <Button
+              variant="quiet"
+              disabled={cancelling}
+              onClick={() => void cancelTask(task)}
+            >
+              {cancelling ? "取消中…" : "取消任务"}
+            </Button>
+          ) : (
+            <Button variant="quiet" onClick={() => openTask(task)}>
+              {taskHasDeliverable(task) ? "查看结果" : "查看详情"}
+            </Button>
+          )}
+          {/* 两类任务都有账号级隐藏接口：仅从列表移除，不取消任务。 */}
+          {(task.backendKind === "generation_batch" ||
+            task.backendKind === "oral_task") &&
+            !editor && (
+              <Button
+                variant="quiet"
+                disabled={removing}
+                onClick={() => setPendingRemoveId(task.id)}
+              >
+                删除
+              </Button>
+            )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   const {
     captureAccount,
@@ -1163,11 +1306,26 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
   // 筛选隐藏输入框后仍可恢复草稿，只有保存按钮的可用性变化才需要重绘列表。
   const renameDraft = useRef("");
   const [canSaveName, setCanSaveName] = useState(false);
-  const changeName = (value: string) => {
+  const changeName = useCallback((value: string) => {
     renameDraft.current = value;
-    const valid = Boolean(value.trim());
-    if (valid !== canSaveName) setCanSaveName(valid);
-  };
+    setCanSaveName(Boolean(value.trim()));
+  }, []);
+  const startRename = useCallback(
+    (task: StudioTask) => {
+      setRenamingId(task.id);
+      changeName(task.title);
+    },
+    [changeName],
+  );
+  const openTask = useCallback(
+    (task: StudioTask) => {
+      navigate(
+        "task-detail",
+        taskDetailPatch(task, worksOnly ? "works" : "tasks"),
+      );
+    },
+    [navigate, worksOnly],
+  );
   const [renameSavingId, setRenameSavingId] = useState<string | null>(null);
   const [pendingRemoveId, setPendingRemoveId] = useState<string>();
   const pendingRemove = pendingRemoveId
@@ -1286,33 +1444,36 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
       if (currentAccount()) setLoadingHistory(null);
     }
   };
-  const cancelTask = async (task: StudioTask) => {
-    if (review) {
-      notify("审核示例不执行真实取消。");
-      return;
-    }
-    setCancellingId(task.id);
-    try {
-      const result = await cancelStudioTask(task);
-      notify(
-        result.billingStatus === "RELEASED" ||
-          result.billingStatus === "RELEASE"
-          ? "任务已取消，暂扣的积分已退回。"
-          : result.billingStatus
-            ? "任务已取消，计费状态处理中，请稍后刷新核对。"
-            : "任务已取消，请刷新核对计费状态。",
-      );
-      refresh();
-    } catch (error) {
-      notify(
-        error instanceof Error && error.message.trim()
-          ? error.message.trim()
-          : "取消失败，请重试。",
-      );
-    } finally {
-      setCancellingId(null);
-    }
-  };
+  const cancelTask = useCallback(
+    async (task: StudioTask) => {
+      if (review) {
+        notify("审核示例不执行真实取消。");
+        return;
+      }
+      setCancellingId(task.id);
+      try {
+        const result = await cancelStudioTask(task);
+        notify(
+          result.billingStatus === "RELEASED" ||
+            result.billingStatus === "RELEASE"
+            ? "任务已取消，暂扣的积分已退回。"
+            : result.billingStatus
+              ? "任务已取消，计费状态处理中，请稍后刷新核对。"
+              : "任务已取消，请刷新核对计费状态。",
+        );
+        refresh();
+      } catch (error) {
+        notify(
+          error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "取消失败，请重试。",
+        );
+      } finally {
+        setCancellingId(null);
+      }
+    },
+    [review, notify, refresh],
+  );
   const removeTask = async (task: StudioTask) => {
     if (removingId) return;
     setRemovingId(task.id);
@@ -1417,137 +1578,31 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
           </thead>
           <tbody>
             {tasks.map((task) => (
-              <tr key={task.id}>
-                <td>
-                  <div className="studio-task-name">
-                    {task.poster ? (
-                      <VideoPreview
-                        className="studio-task-thumb"
-                        poster={task.poster}
-                      />
-                    ) : (
-                      <span
-                        aria-hidden="true"
-                        className="studio-task-thumb is-empty"
-                      >
-                        <Icon name="video" size={16} />
-                      </span>
-                    )}
-                    {renamingId === task.id ? (
-                      <input
-                        aria-label={`重命名 ${task.title}`}
-                        maxLength={120}
-                        defaultValue={renameDraft.current}
-                        onChange={(event) => changeName(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") void saveTaskName(task);
-                          if (event.key === "Escape") setRenamingId(null);
-                        }}
-                      />
-                    ) : (
-                      <span className="studio-task-title-copy">
-                        <strong className="studio-task-title-text">
-                          {task.title}
-                        </strong>
-                        {task.backendKind === "replica_pipeline" && (
-                          <small className="studio-task-title-meta">
-                            一键复刻
-                            {task.sourceLabel ? ` · ${task.sourceLabel}` : ""}
-                            {task.durationSeconds
-                              ? ` · ${Math.round(task.durationSeconds)} 秒`
-                              : ""}
-                          </small>
-                        )}
-                      </span>
-                    )}
-                  </div>
-                </td>
-                <td>{task.type}</td>
-                <td>
-                  <StatusCell task={task} />
-                </td>
-                <td>{formatTaskTime(task.submitted)}</td>
-                <td>
-                  <div className="studio-task-actions">
-                    {isGenerationTask(task) &&
-                      (renamingId === task.id ? (
-                        <>
-                          <Button
-                            variant="quiet"
-                            disabled={
-                              renameSavingId === task.id || !canSaveName
-                            }
-                            onClick={() => void saveTaskName(task)}
-                          >
-                            {renameSavingId === task.id
-                              ? "保存中…"
-                              : "保存名称"}
-                          </Button>
-                          <Button
-                            variant="quiet"
-                            disabled={renameSavingId === task.id}
-                            onClick={() => setRenamingId(null)}
-                          >
-                            取消
-                          </Button>
-                        </>
-                      ) : (
-                        <Button
-                          variant="quiet"
-                          onClick={() => {
-                            setRenamingId(task.id);
-                            changeName(task.title);
-                          }}
-                        >
-                          重命名
-                        </Button>
-                      ))}
-                    {task.status === "queued" &&
-                    task.backendKind !== "replica_pipeline" &&
-                    (task.backendKind !== "oral_task" ||
-                      task.backendStatus === "QUEUED") &&
-                    // 委派项目里他人提交的批次只能查看，取消（释放对方预扣）仅限提交者。
-                    (!task.createdByUserId ||
-                      !user.id ||
-                      task.createdByUserId === user.id) ? (
-                      <Button
-                        variant="quiet"
-                        disabled={cancellingId === task.id}
-                        onClick={() => void cancelTask(task)}
-                      >
-                        {cancellingId === task.id ? "取消中…" : "取消任务"}
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="quiet"
-                        onClick={() =>
-                          navigate(
-                            "task-detail",
-                            taskDetailPatch(
-                              task,
-                              worksOnly ? "works" : "tasks",
-                            ),
-                          )
-                        }
-                      >
-                        {taskHasDeliverable(task) ? "查看结果" : "查看详情"}
-                      </Button>
-                    )}
-                    {/* 两类任务都有账号级隐藏接口：仅从列表移除，不取消任务。 */}
-                    {(task.backendKind === "generation_batch" ||
-                      task.backendKind === "oral_task") &&
-                      renamingId !== task.id && (
-                        <Button
-                          variant="quiet"
-                          disabled={removingId === task.id}
-                          onClick={() => setPendingRemoveId(task.id)}
-                        >
-                          删除
-                        </Button>
-                      )}
-                  </div>
-                </td>
-              </tr>
+              <TaskRow
+                key={task.id}
+                task={task}
+                submitted={formatTaskTime(task.submitted)}
+                freshness={taskFreshness(task)}
+                userId={user.id}
+                cancelling={cancellingId === task.id}
+                removing={removingId === task.id}
+                startRename={startRename}
+                openTask={openTask}
+                cancelTask={cancelTask}
+                setPendingRemoveId={setPendingRemoveId}
+                editor={
+                  renamingId === task.id
+                    ? {
+                        draft: renameDraft.current,
+                        change: changeName,
+                        valid: canSaveName,
+                        saving: renameSavingId === task.id,
+                        save: () => saveTaskName(task),
+                        close: () => setRenamingId(null),
+                      }
+                    : undefined
+                }
+              />
             ))}
           </tbody>
         </table>
