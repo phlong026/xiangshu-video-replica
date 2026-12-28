@@ -57,9 +57,12 @@ import os
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 import psycopg
 from fastapi import Request
+
+from app.db_pg import pg_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -498,6 +501,51 @@ def failure_alert_active(
 # ---------------------------------------------------------------------------
 # Anti-enumeration constant cost
 # ---------------------------------------------------------------------------
+
+
+def audit_code_rejection(
+    *,
+    logger: logging.Logger,
+    channel: Literal["activation", "pairing"],
+    code_identifier: str,
+    request_id: str,
+) -> None:
+    """T15 / ACT-08: audit one unified rejection and burn the constant delay.
+
+    The failure event lands in its own autocommit transaction so a rolled-
+    back activation or pairing transaction never refunds the audit trail. Recording is
+    best-effort: a flaky audit write must not turn a legal 400 into a 500,
+    so it logs and swallows its own failure. The trailing-window alert
+    threshold is checked here and crosses as an ERROR-level log record —
+    the hook the T37 / OPS-02 alerting pipeline consumes.
+    """
+    try:
+        window = rate_limit_window_seconds()
+        with pg_transaction() as conn:
+            record_auth_failure(
+                conn,
+                dimension=DIMENSION_ACTIVATE_CODE,
+                identifier=code_identifier,
+                request_id=request_id,
+            )
+            if failure_alert_active(
+                conn,
+                dimension=DIMENSION_ACTIVATE_CODE,
+                window_seconds=window,
+                threshold=failure_alert_threshold(),
+            ):
+                logger.error(
+                    "security alert: %s code-side failures crossed the "
+                    "alert threshold (window=%ss threshold=%s)",
+                    channel,
+                    window,
+                    failure_alert_threshold(),
+                )
+    except Exception:
+        logger.warning("security failure audit unavailable", exc_info=True)
+    # The constant-cost delay runs even when the audit write failed: the
+    # timing profile must not depend on database health.
+    apply_anti_enumeration_delay()
 
 
 def apply_anti_enumeration_delay() -> None:
