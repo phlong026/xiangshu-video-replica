@@ -2025,6 +2025,43 @@ def test_script_from_audio_expired_presubmission_lease_resets_to_pending(pg_stat
     assert int(row["attempt"]) == 1
 
 
+def test_script_from_audio_receipt_waits_then_reclaims_atomically(pg_state: str) -> None:
+    _seed_base(pg_state)
+    _seed_source_frame_task(pg_state, task_id="sf-asset")
+    _seed_audio_task(pg_state, task_id="sfa-1", status="RUNNING")
+    _exec(
+        pg_state,
+        """UPDATE script_from_audio_tasks
+           SET locked_by = 'old', locked_until = (now() AT TIME ZONE 'UTC') - interval '1 hour',
+               provider_started_at = (now() AT TIME ZONE 'UTC')::text,
+               provider_task_id = 'receipt',
+               next_attempt_at = (now() AT TIME ZONE 'UTC') + interval '1 hour',
+               attempt = 2
+           WHERE id = 'sfa-1'""",
+    )
+    assert _audio_lease(pg_state, "too-soon") is None
+    query = "SELECT * FROM script_from_audio_tasks WHERE id = 'sfa-1'"
+    waiting = _rows(pg_state, query)[0]
+    assert waiting["status"] == "PENDING" and waiting["locked_by"] is None
+    assert waiting["attempt"] == 2 and waiting["provider_task_id"] == "receipt"
+    _exec(
+        pg_state,
+        """UPDATE script_from_audio_tasks
+           SET next_attempt_at = (now() AT TIME ZONE 'UTC') - interval '1 hour'
+           WHERE id = 'sfa-1'""",
+    )
+    with pytest.raises(RuntimeError, match="abort claim"):
+        with pg_transaction() as raw:
+            lease = acquire_script_from_audio_task(
+                BusinessConnection.postgres(raw), worker_id="lost"
+            )
+            assert lease is not None and lease.attempt == 3
+            raise RuntimeError("abort claim")
+    retry = _audio_lease(pg_state, "winner")
+    assert retry is not None and retry.attempt == 3
+    assert _rows(pg_state, query)[0]["provider_task_id"] == "receipt"
+
+
 def test_script_from_audio_expired_inflight_submission_quarantines(pg_state: str) -> None:
     _seed_base(pg_state)
     _seed_source_frame_task(pg_state, task_id="sf-asset")
