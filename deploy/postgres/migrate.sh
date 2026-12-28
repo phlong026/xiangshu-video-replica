@@ -43,24 +43,19 @@ flock -n "$LOCK_FILE" .venv/bin/alembic upgrade head
 # nothing" -- and the second case is the one that pages someone at 3am.
 # Read-only, so it is safe to run after the lock is released.
 #
-# Count the heads instead of taking the first. `alembic heads` prints one
-# "NNN_slug (head)" line per head, and the previous `awk 'NR == 1'` would
-# silently pick one of them; `alembic current` likewise prints one line per row
-# in alembic_version, so a database left at more than one revision could be
-# compared on its first row alone and reported as "reached the expected head".
-# customer-git-rollout.sh guards the same way; keep the two in step.
+# Count every line. A database may have one head and an extra non-head row.
 HEADS_OUTPUT="$(.venv/bin/alembic heads)"
-HEAD_COUNT="$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {count++} END {print count + 0}')"
-EXPECTED_HEAD="$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {print $1}' | tail -n 1)"
+HEAD_COUNT="$(printf '%s\n' "$HEADS_OUTPUT" | awk 'END {print NR}')"
 CURRENT_OUTPUT="$(.venv/bin/alembic current)"
-CURRENT_COUNT="$(printf '%s\n' "$CURRENT_OUTPUT" | awk '/\(head\)/ {count++} END {print count + 0}')"
-ACTUAL_HEAD="$(printf '%s\n' "$CURRENT_OUTPUT" | awk '/\(head\)/ {print $1}' | tail -n 1)"
-if [ "$HEAD_COUNT" != "1" ] || [ -z "$EXPECTED_HEAD" ]; then
-    echo "migration script tree must have exactly one head, found ${HEAD_COUNT}" >&2
+CURRENT_COUNT="$(printf '%s\n' "$CURRENT_OUTPUT" | awk 'END {print NR}')"
+pattern='^([a-zA-Z0-9_]+) \(head\)( \(mergepoint\))?$'
+if [[ "$HEAD_COUNT" != 1 || ! "$HEADS_OUTPUT" =~ $pattern ]]; then
+    echo "migration script tree must have exactly one head, found ${HEAD_COUNT} lines" >&2
     exit 70
 fi
-if [ "$CURRENT_COUNT" != "1" ] || [ "$ACTUAL_HEAD" != "$EXPECTED_HEAD" ]; then
-    echo "migration did not reach the expected head: current='${ACTUAL_HEAD}' expected head='${EXPECTED_HEAD}'" >&2
+EXPECTED_HEAD="${BASH_REMATCH[1]}"
+if [[ "$CURRENT_COUNT" != 1 || "$CURRENT_OUTPUT" != "$HEADS_OUTPUT" ]]; then
+    echo "migration did not reach the expected head: current='${CURRENT_OUTPUT}' expected head='${EXPECTED_HEAD}'" >&2
     exit 70
 fi
-echo "migration verified at expected head: ${ACTUAL_HEAD}"
+echo "migration verified at expected head: ${EXPECTED_HEAD}"

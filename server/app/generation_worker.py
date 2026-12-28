@@ -1561,42 +1561,43 @@ _FOLLOW_UP_WORK = """
         UNION ALL
         SELECT 1 FROM generation_task_operations
         WHERE action = 'RECONCILE' AND result_status = 'PENDING'
-        UNION ALL
-        SELECT 1 FROM source_frame_tasks WHERE status IN ('PENDING', 'RUNNING')
     ) AS earlier,
+    EXISTS (SELECT 1 FROM source_frame_tasks WHERE status IN ('PENDING', 'RUNNING')) AS source,
     EXISTS (SELECT 1 FROM first_frame_tasks WHERE status IN ('PENDING', 'RUNNING')) AS frame,
     EXISTS (SELECT 1 FROM character_sheet_tasks
             WHERE status IN ('PENDING', 'RUNNING', 'SUBMISSION_UNCERTAIN')) AS sheet
 """
 
 
-def _follow_up_work(*, include_views: bool = True) -> tuple[bool, bool, bool]:
+def _follow_up_work(*, include_views: bool = True) -> tuple[bool, bool, bool, bool]:
     with _worker_transaction() as conn:
         row = conn.execute(_FOLLOW_UP_WORK, (include_views,)).fetchone()
-        return row["earlier"], row["frame"], row["sheet"]
+        return row["earlier"], row["source"], row["frame"], row["sheet"]
 
 
-def _has_input_work() -> bool:
+def _input_work() -> tuple[bool, bool]:
     from app.replica_pipeline import POLL_STATUSES
 
-    # 只跳过整组空认领。复刻推进能在同轮产生导入任务，不能复用推进前的导入状态。
+    # 单独排除空提示词队列。复刻推进能在同轮产生导入任务，不能复用推进前的导入状态。
     with _worker_transaction() as conn:
-        return bool(
-            conn.execute(
-                """
-                SELECT EXISTS (
+        row = conn.execute(
+            """
+            SELECT
+                EXISTS (
                     SELECT 1 FROM prompt_optimization_receipts WHERE status = 'PENDING'
-                    UNION ALL
+                ) AS prompt,
+                EXISTS (
                     SELECT 1 FROM replica_pipeline_tasks
                     WHERE status = ANY(%s) AND next_poll_at <= clock_timestamp()
                       AND suspended_at IS NULL
+                      AND (locked_until IS NULL OR locked_until <= clock_timestamp())
                     UNION ALL
                     SELECT 1 FROM viral_import_tasks WHERE status IN ('PENDING', 'RUNNING')
-                )
-                """,
-                (sorted(POLL_STATUSES),),
-            ).fetchone()[0]
-        )
+                ) AS pipeline_or_import
+            """,
+            (sorted(POLL_STATUSES),),
+        ).fetchone()
+        return row["prompt"], row["pipeline_or_import"]
 
 
 def _render_work() -> tuple[bool, bool]:
@@ -1664,8 +1665,10 @@ def run_pg_worker_once(
         with _worker_transaction() as conn:
             return acquire(conn, worker_id=worker_id)
 
-    def inputs() -> Iterator[int]:
-        if run_prompt_task(_worker_transaction, worker_id=worker_id, storage=storage):
+    def inputs(prompt_due: bool) -> Iterator[int]:
+        if prompt_due and run_prompt_task(
+            _worker_transaction, worker_id=worker_id, storage=storage
+        ):
             yield 1
         if (replica_lease := claim(rp.acquire_replica_pipeline)) is not None:
             try:
@@ -1680,8 +1683,9 @@ def run_pg_worker_once(
 
     def cycle() -> Iterator[int]:
         # 每类任务每轮至多领取一次。只在事务退出后交回计数，达到限额不预领下一项。
-        if _has_input_work():
-            yield from inputs()
+        prompt_due, pipeline_or_import = _input_work()
+        if prompt_due or pipeline_or_import:
+            yield from inputs(prompt_due)
         oral_due, video_due = _render_work()
         if oral_due and (oral := claim(claim_oral_work)) is not None:
             if not _run_oral(oral, storage, oral_vendor):
@@ -1712,11 +1716,11 @@ def run_pg_worker_once(
                 )
             yield 1
         # 视频认领即使为空也会轮转公平游标。此后再查下游，能看到同轮新任务。
-        earlier, frame_due, sheet_due = _follow_up_work()
+        earlier, source_due, frame_due, sheet_due = _follow_up_work()
         if earlier and (character := claim(acquire_character_generation_task)) is not None:
             _run_view(character, storage, character_provider)
             yield 1
-            earlier, frame_due, sheet_due = _follow_up_work(include_views=False)
+            earlier, source_due, frame_due, sheet_due = _follow_up_work(include_views=False)
         if earlier:
             if (analysis := claim(acquire_analysis_task)) is not None:
                 if not _submission_allowed(
@@ -1746,6 +1750,7 @@ def run_pg_worker_once(
             if (reconcile := claim(acquire_generation_reconcile_operation)) is not None:
                 _run_reconcile(reconcile, generation_provider)
                 yield 1
+        if earlier or source_due:
             if _run_pg_source_frame_once(
                 worker_id=worker_id,
                 storage=storage,

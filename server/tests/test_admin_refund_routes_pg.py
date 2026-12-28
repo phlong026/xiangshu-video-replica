@@ -281,6 +281,59 @@ def test_execution_writes_audit_once_and_marks_sensitive(client: TestClient) -> 
     assert [r[0] for r in rows] == ["refund.execution.mark"]
 
 
+def test_cutover_reports_match_refund_facts_and_wallet_totals(client: TestClient) -> None:
+    from app.admin_refund_routes import REFUND_FACT_JOIN, REFUND_SOURCE_EVIDENCE
+    from app.usage_billing import REWRITE_BILLING_MATCH
+
+    directory = Path(__file__).resolve().parents[2] / "deploy" / "postgres"
+    pre = (directory / "admin-billing-preflight.sql").read_text(encoding="utf-8")
+    post = (directory / "admin-billing-postflight.sql").read_text(encoding="utf-8")
+    for clause in (REFUND_FACT_JOIN, REFUND_SOURCE_EVIDENCE):
+        assert " ".join(clause.split()) in " ".join(pre.split())
+    assert " ".join(REWRITE_BILLING_MATCH.split()) in " ".join(post.split())
+    session = _admin_session(client)
+    good, old = str(uuid.uuid4()), str(uuid.uuid4())
+    _seed_refund_adjustment(adjustment_id=good)
+    _seed_refund_adjustment(adjustment_id=old, source_verified=False)
+    assert _mark(client, session, good).status_code == 200
+    assert _mark(client, session, old).status_code == 422
+
+    with psycopg.connect(_db_dsn(), autocommit=True) as conn:
+
+        def report(query: str) -> dict[str, int]:
+            assert "REPEATABLE READ READ ONLY" in query
+            cursor = conn.execute(query)
+            while cursor.description is None:
+                assert cursor.nextset()
+            counts = dict(cursor.fetchall())
+            assert cursor.nextset() and cursor.statusmessage == "ROLLBACK"
+            assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+            return counts
+
+        counts = report(pre)
+        assert counts["negative_adjustments_review_historical_grants"] == 2
+        assert counts["refund_approval_no_usable_source"] == 1
+        assert counts["refund_approval_no_execution"] == 1
+        assert counts["refund_execution_no_verified_approval"] == 0
+        assert counts["ledger_user_missing_wallet"] == 1
+        assert report(post)["rewrite_unbound_multi_pending_groups"] == 0
+        conn.execute("""
+            INSERT INTO wallets(user_id,available_credits,reserved_credits)
+            SELECT user_id,sum(available_delta)+1,1 FROM wallet_transactions
+            WHERE user_id='customer_u' GROUP BY user_id
+        """)
+        for difference in (1, 0):
+            counts = report(pre)
+            assert counts["ledger_user_missing_wallet"] == 0
+            assert counts["wallet_available_difference_review_opening"] == difference
+            assert counts["wallet_reserved_difference_review_opening"] == difference
+            if difference:
+                conn.execute(
+                    "UPDATE wallets SET available_credits=available_credits-1, "
+                    "reserved_credits=0 WHERE user_id='customer_u'"
+                )
+
+
 def test_historical_unverified_refund_stays_visible_but_cannot_be_newly_executed(client):
     headers = _admin_session(client)
     historical = str(uuid.uuid4())

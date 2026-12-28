@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib
 import io
 import struct
 import subprocess
@@ -41,6 +42,26 @@ from app.storage import FakeStorageAdapter
 
 DISPLAY_NAME = "规范化测试人物"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def test_image_math_disabled_without_changing_png_consumers(tmp_path: Path) -> None:
+    import base64
+
+    from app.publishers.vendor.weixinshipinhao_publisher.channels_publisher import (
+        parse_image_size,
+    )
+    from app.recharge_routes import _native_payment_code_response
+
+    for name in ("PIL.ImageMath", "PIL._imagingmath"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(name)
+    payment = _native_payment_code_response("test", 100, 1, "weixin://test")
+    qr = base64.b64decode(payment.qr_image_url.split(",", 1)[1], validate=True)
+    assert qr.startswith(PNG_SIGNATURE)
+    cover = tmp_path / "cover.png"
+    Image.new("RGB", (2, 1), (1, 2, 3)).save(cover)
+    assert parse_image_size(str(cover)) == (2, 1)
+    assert _decode_png_rgb(cover.read_bytes()) == (2, 1, [b"\x01\x02\x03" * 2])
 
 
 def _encode(

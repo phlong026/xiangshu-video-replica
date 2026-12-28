@@ -35,8 +35,8 @@ docker compose --env-file /etc/video-replica/compose.env -f deploy/customer/comp
 
 `migrate` 是唯一执行 schema DDL 的角色（一次性容器）；api/worker 通过
 `depends_on: service_completed_successfully` 等待其完成后才启动，自身不运行
-alembic——多实例不会竞争改 schema。后续发版沿用 `deploy/customer-git-rollout.sh`
-（灰度、健康检查、回滚均按既有脚本执行，其迁移步骤同样是单次执行）。
+alembic——多实例不会竞争改 schema。后续发版按 §7 维护窗口执行
+`deploy/customer-git-rollout.sh`，迁移期间停掉全部旧 API 和 Worker。
 
 Admin 页面（`client/dist-admin`）由 `customer-git-rollout.sh` 的 SITE 步骤发布到
 nginx 的 `/admin/`；空白环境首装时先按手册构建前端制品后再执行该脚本。
@@ -164,7 +164,7 @@ COS 导入文件只通过 §2 的一次性 `--volume` 挂载，不留在常驻�
 升级脚本默认从**脚本所在的已安装交付包**读取 compose，与待 clone 的新 SHA 分开；
 `CUSTOMER_COMPOSE` 可指定另一个经审核拓扑，`CUSTOMER_COMPOSE_ENV` 可指定配置文件。
 先安装/审核本包及其 `../postgres/customer-pg_hba.conf`，再运行升级脚本；源码构建更新
-不会隐式更改运行拓扑。拓扑/网段/TLS 变更先在维护窗口按新包完成，不由应用滚动升级代办。
+不会隐式更改运行拓扑。拓扑/网段/TLS 变更先在维护窗口按新包完成。
 
 每次升级写 `/opt/video-replica-candidate/app-image.override.json`，覆盖 API、所有已配置
 Worker 和 migrate 的镜像，不编辑 compose 原文或密钥文件。升级后人工 Compose 操作必须：
@@ -175,11 +175,97 @@ docker compose --env-file /etc/video-replica/compose.env \
   -f /opt/video-replica-candidate/app-image.override.json ps
 ```
 
-失败时恢复原覆盖文件（原本不存在则删除），恢复站点、启动并检查原有服务；新引入的
-可选 Worker 保持停止。回滚未就绪标记 `FAILED_ROLLBACK_INCOMPLETE`，不会冒报恢复成功。
-数据库只前向兼容回滚，保留 pg_dump 证据。首次基础镜像与后续镜像都记录完整 Git SHA、
-源码树和唯一 migration head，镜像构建内核验 head；需从已提交、干净 server 目录构建。
-应用修复不等同部署批准，真实 HA/COS/反代及故障回滚仍需 staging 验收。
+### 维护窗口与核查
+
+发布前由 DBA 核定实际数据库、应用 DSN、旧镜像标签、单一修订、目标提交和拓扑。
+用实际起点在隔离副本演练升级、故障和恢复，核实物理备份、异地 WAL、PITR 及恢复时长。
+按业务批准的恢复目标确定最迟中止时间。发布脚本的 pg_dump 只供留证。
+主机须有 Python 3.11+ 和支持 `config --format json --no-env-resolution` 的 Compose v2。
+脚本核验所有应用服务使用同一绝对路径的 env_file 和同一数据库地址。两次确认后复核
+环境文件路径、两份源文件及 Compose 生效环境的摘要。维护期间保持配置和 shell 覆盖
+稳定，避免输出已解析的密钥。迁移容器通过实际 DSN 比对备份库的数据库名、库 OID、
+PG 启动时间和唯一旧修订，全部相符后才执行升级。
+
+1. 关闭外部业务入口，保留发布机访问健康检查、客户与管理页面的白名单。排空在途任务，
+   核清支付、退款和外部请求，记录回执水位，确保回调可持久暂存或幂等重投。暂停人工及
+   定时对账、旧版工具、额外实例、自动拉起任务和直连数据库的监控。维护期间禁止其他
+   部署或重启宿主。核对 Compose 项目及全部写入方，包含可选的采集、发布 Worker。
+2. 在已审核的交付包根目录，通过 `ssh -t` 登录唯一发布主机后执行下列命令。
+   将 `RELEASE_SHA` 设置为审核通过的完整提交。无终端时按[生产部署手册](../../docs/生产服务器增量部署手册.md)
+   使用 `--confirm-files`，逐次人工提交当次确认文件。
+   脚本验证旧镜像与数据库修订相符，构建新镜像并记录旧镜像 ID、站点和配置。
+   停止各服务后核验容器状态、数据库其他客户端连接和预备事务，再备份数据库。
+
+   ```bash
+   bash deploy/customer-git-rollout.sh --commit "$RELEASE_SHA" --maintenance
+   ```
+
+3. 在 `WAIT_PRE` 时从第二个操作会话复核停写、物理恢复点、旧修订、索引、备份校验和、
+   任务队列及账务基线。下列命令适用于默认拓扑，`RELEASE_SHA` 为核准的完整 40 位提交。
+   使用自定义拓扑或配置时须与发布脚本一致。保存核查结果并退出所有数据库会话。
+
+   ```bash
+   stack=(docker compose --env-file /etc/video-replica/compose.env -f deploy/customer/compose.yaml)
+   override=/opt/video-replica-candidate/app-image.override.json
+   if [[ -f "$override" ]]; then stack+=(-f "$override"); fi
+   sql=/opt/video-replica-candidate/releases/$RELEASE_SHA/deploy/postgres
+   "${stack[@]}" ps --all
+   "${stack[@]}" exec -T db sh -lc 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+     < "$sql/admin-billing-preflight.sql"
+   ```
+
+   确认冲减凭证、钱包余额、冻结、流水、待结算和回执记录，解释所有异常后，在发布
+   终端输入 `PRE <完整 SHA>`。脚本再次检查停写和旧修订，固定新镜像 ID，执行一次
+   迁移。默认锁等待上限为 5 秒。超时或断线后先核实事务状态。
+4. 在 `WAIT_POST` 时保持停写，重复上面的核查，并补做下列检查。
+
+   ```bash
+   "${stack[@]}" exec -T db sh -lc 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -f -' \
+     < "$sql/admin-billing-postflight.sql"
+   ```
+
+   核对目标单头、新索引、归属和绑定，比较原列摘要、钱包、队列及回执水位。SQL
+   退出码只表示执行结果。由 DBA 与财务共同核准核查内容后输入 `POST <完整 SHA>`。
+   两次确认分别限时 30 分钟。输入错误、超时或发现差异时中止并维持维护状态。
+5. 脚本复核停写、修订和覆盖文件后重建 API 和 Worker，再更新两套站点并检查各容器
+   镜像 ID、版本、探活及资产。新进程启动即可能写入。收到 `SUCCESS` 后由负责人核验
+   内部白名单，逐步恢复对账、回执消费和外部流量。真实 HA、COS、反代和故障恢复
+   仍须在 staging 验收。
+
+### 失败处置与限定回退
+
+停写后失败时，脚本尝试停止应用，保留现场和备份，不自动恢复旧镜像、站点或数据库。
+`FAILED_MAINTENANCE` 表示已核验应用停止。`FAILED_STOP_UNCONFIRMED`、进程被杀、
+主机故障或日志中断均须按停止状态未知处理。保持外部隔离，检查全部容器、残留迁移、
+PG 事务、所有修订、索引和外部回执，禁止直接重跑发布或执行 `compose up`。
+
+仅限经演练且另行批准的 #247 起点 `20261227T1200_admin_read` 已升级至单头
+`20261227T1300_merge_admin_billing`，确认持续停写、无新业务或外部副作用、
+无新增来源、绑定或旧键冲突，才可用新版本的迁移代码执行一次分支降级。
+确认 `source_kind_present`、`rewrite_binding_present`、`active_old_key_collision_groups`
+均为 0，另行核实所有业务写入和外部副作用。先核实当前覆盖文件指向此次已验证的新镜像。
+默认拓扑下在新候选版本的
+`server` 目录执行下列命令，使用该版本的虚拟环境和已核验的生产连接配置。
+
+```bash
+PGOPTIONS='-c lock_timeout=5s' .venv/bin/alembic downgrade 20261226T1000_billing_task_facts@20261224T1000_replica_pipeline_diagnostic_refs
+```
+
+若使用默认交付镜像，以上命令等价于在同一已核验的 Compose 项目内执行以下一次性任务。
+二者只选一个。
+
+```bash
+"${stack[@]}" run --rm --no-deps --pull never -T migrate sh -lc \
+  'cd /opt/video-replica/server && PGOPTIONS="-c lock_timeout=5s" alembic downgrade 20261226T1000_billing_task_facts@20261224T1000_replica_pipeline_diagnostic_refs'
+```
+
+仅当确认迁移未提交或已完整回退，且 `SELECT version_num FROM alembic_version`
+仅有原修订一行，原索引（含 `billing_reconciliation_active_key` 和
+`billing_reconciliation_open_key`）、账务摘要、队列和回执水位均一致，旧版对账在副本验证通过，
+才可另行批准按备份恢复旧版成套制品。核对 `running-images-before.json` 的逐服务
+镜像 ID 和原启用清单，不启动原本未运行的可选 Worker。若有新写入、未知状态、
+索引冲突或回退失败，保持停写，保留新事实并优先验证兼容现有数据库的修复版。
+灾备恢复须先在隔离环境对齐新增事实并由业务与 DBA 核准。
 
 探针脚本来自已安装交付包，以只读 bind 挂载到镜像外固定路径；回滚到没有新探针模块的旧应用镜像时也能执行，无需为探针预先升级应用。
 

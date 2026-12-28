@@ -3,21 +3,26 @@
 set -Eeuo pipefail
 
 usage() {
-  echo "usage: $0 --commit <40-character-git-sha>" >&2
+  echo "usage: $0 --commit <40-character-git-sha> --maintenance [--confirm-files]" >&2
   exit 2
 }
 
 RELEASE_SHA=""
+MAINTENANCE=0
+CONFIRM_FILES=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --commit)
       RELEASE_SHA="${2:-}"
       shift 2
       ;;
+    --maintenance) MAINTENANCE=1; shift ;;
+    --confirm-files) CONFIRM_FILES=1; shift ;;
     *) usage ;;
   esac
 done
 [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || usage
+[[ "$MAINTENANCE" == 1 && ( -t 0 || "$CONFIRM_FILES" == 1 ) ]] || usage
 
 ROOT="/opt/video-replica-candidate"
 REPO_URL="${VIDEO_REPLICA_GIT_REPO_URL:-https://github.com/z7hh2s48ct-cmyk/xiangshu-video-replica}"
@@ -30,7 +35,7 @@ SITE="/www/wwwroot/video.zszhj.cn"
 #   location ^~ /admin/ { alias <ADMIN_SITE>/; try_files $uri $uri/ /admin/index.html; }
 # (deploy/nginx/customer.conf.example). That location block must already be in
 # place before the first release built by this script is rolled out, otherwise
-# the VERIFY step below fails on purpose and the run rolls back.
+# the VERIFY step below fails and the script attempts to stop the application.
 ADMIN_SITE="${SITE}-admin"
 # CW-032: the compose topology is a registered in-repo artifact
 # (deploy/customer/compose.yaml — the single default delivery package), not an
@@ -41,7 +46,6 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE="${CUSTOMER_COMPOSE:-$SCRIPT_DIR/customer/compose.yaml}"
 COMPOSE_ENV="${CUSTOMER_COMPOSE_ENV:-/etc/video-replica/compose.env}"
 IMAGE_OVERRIDE="$ROOT/app-image.override.json"
-CUSTOMER_ENV="/etc/video-replica/customer.env"
 SERVICE_USER="video-replica"
 PUBLIC_ORIGIN="https://video.zszhj.cn"
 NODE_BUILD_IMAGE="node:24-bookworm-slim"
@@ -53,7 +57,7 @@ STAGE_SITE="$ROOT/site-git-$SHORT_SHA-$STAMP"
 STAGE_ADMIN_SITE="$ROOT/admin-site-git-$SHORT_SHA-$STAMP"
 LOG="$ROOT/deploy-git-$SHORT_SHA-$STAMP.log"
 STATUS="$ROOT/deploy-git-$SHORT_SHA-$STAMP.status"
-NEW_IMAGE="video-replica-rehearsal-app:$SHORT_SHA-git"
+NEW_IMAGE="video-replica-rehearsal-app:$RELEASE_SHA-git"
 REQUIRED_SERVICES=(api-1 api-2 worker-1 worker-2 worker-3 worker-4)
 OPTIONAL_SERVICES=(worker-viral worker-publish)
 WORKER_SERVICES=(worker-1 worker-2 worker-3 worker-4)
@@ -61,10 +65,7 @@ SERVICES=("${REQUIRED_SERVICES[@]}")
 ROLLBACK_SERVICES=()
 declare -A ROLLBACK_IMAGE_IDS=()
 ROLLBACK_IMAGE_ROWS=""
-ROLLBACK_PINNED=0
-ROLLOUT_STARTED=0
-IMAGE_SWITCHED=0
-SITE_SWITCHED=0
+CUTOVER_STARTED=0
 umask 077
 
 compose() {
@@ -72,10 +73,7 @@ compose() {
   if [[ -f "$IMAGE_OVERRIDE" ]]; then
     files+=(-f "$IMAGE_OVERRIDE")
   fi
-  if [[ "$ROLLBACK_PINNED" == "1" ]]; then
-    files+=(-f "$BACKUP/rollback-images.json")
-  fi
-  docker compose --env-file "$COMPOSE_ENV" "${files[@]}" "$@"
+  timeout -k 10s 360s docker compose --env-file "$COMPOSE_ENV" "${files[@]}" "$@"
 }
 
 write_image_override() {
@@ -126,7 +124,7 @@ snapshot_running_images() {
       OLD_IMAGE="$image"
       OLD_IMAGE_DB_HEAD="$head"
     fi
-    # 热修可能只发布 API；允许镜像不同，但未知或不同 schema 契约不能自动恢复。
+    # 热修可能只发布 API；允许镜像不同，但必须共享同一 schema 契约。
     if [[ -z "$head" || "$head" == "<no value>" || "$head" != "$OLD_IMAGE_DB_HEAD" ]]; then
       echo "PRECHECK_FAILED: incompatible running image database head: $service" >&2
       return 1
@@ -222,7 +220,7 @@ wait_ready() {
     local cid state
     cid=$(compose ps -q "$service")
     if [[ -n "$cid" ]]; then
-      state=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid")
+      state=$(timeout -k 10s 30s docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid")
       if [[ "$state" == "healthy" || "$state" == "running" ]]; then
         return 0
       fi
@@ -232,72 +230,168 @@ wait_ready() {
   return 1
 }
 
-rollback() {
-  local code="$1"
-  local failed_line="$2"
-  local failed_command="$3"
-  trap - ERR
-  local recovery_failed=0 cid restored_image
-  printf 'DEPLOY_FAILED exit=%s line=%s command=%q\n' "$code" "$failed_line" "$failed_command"
-  mark ROLLING_BACK
-  # Stop only newly introduced optional roles; restore those previously running.
-  if [[ "$ROLLOUT_STARTED" == "1" ]]; then
-    for service in "${OPTIONAL_SERVICES[@]}"; do
-      if printf '%s\n' "${SERVICES[@]}" | grep -Fxq "$service" &&
-         ! printf '%s\n' "${ROLLBACK_SERVICES[@]}" | grep -Fxq "$service"; then
-        if ! compose stop "$service"; then
-          recovery_failed=1
-        fi
-        if ! cid=$(compose ps -q "$service") || [[ -n "$cid" ]]; then
-          recovery_failed=1
-        fi
-      fi
-    done
-  fi
-  if [[ "$IMAGE_SWITCHED" == "1" ]]; then
-    if [[ -f "$BACKUP/image-before.json" ]]; then
-      cp -a "$BACKUP/image-before.json" "$IMAGE_OVERRIDE" || recovery_failed=1
-    else
-      rm -f -- "$IMAGE_OVERRIDE" || recovery_failed=1
-    fi
-  fi
-  if [[ "$SITE_SWITCHED" == "1" ]]; then
-    if [[ -f "$BACKUP/site-before.tar.gz" ]]; then
-      find "$SITE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || recovery_failed=1
-      tar -xzf "$BACKUP/site-before.tar.gz" -C "$SITE" || recovery_failed=1
-    fi
-    # CW-019: 首次引入管理站点时没有旧制品；仅恢复本轮实际备份的管理站点。
-    if [[ -f "$BACKUP/admin-site-before.tar.gz" ]]; then
-      find "$ADMIN_SITE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || recovery_failed=1
-      tar -xzf "$BACKUP/admin-site-before.tar.gz" -C "$ADMIN_SITE" || recovery_failed=1
-    fi
-  fi
-  if [[ "$ROLLOUT_STARTED" == "1" ]]; then
-    # 恢复原覆盖文件后，额外用只读快照固定每个角色的真实镜像 ID。
-    ROLLBACK_PINNED=1
-    if [[ ! -s "$BACKUP/rollback-images.json" ]] ||
-       ! compose up -d --no-deps "${ROLLBACK_SERVICES[@]}"; then
-      recovery_failed=1
-    else
-      for service in "${ROLLBACK_SERVICES[@]}"; do
-        if ! wait_ready "$service" || ! cid=$(compose ps -q "$service") || [[ -z "$cid" ]] ||
-           ! restored_image=$(docker inspect -f '{{.Image}}' "$cid") ||
-           [[ "$restored_image" != "${ROLLBACK_IMAGE_IDS[$service]}" ]]; then
-          recovery_failed=1
-        fi
-      done
-    fi
-  fi
-  if [[ "$recovery_failed" != "0" ]]; then
-    mark FAILED_ROLLBACK_INCOMPLETE
-    exit "$code"
-  fi
-  mark FAILED_ROLLED_BACK
-  printf 'ROLLBACK_IMAGES=%s\nDATABASE_BACKUP=%s\nDATABASE_HEAD_LEFT_FORWARD_COMPATIBLE=%s\n' \
-    "$BACKUP/running-images-before.json" "$BACKUP/database-before.dump" "${IMAGE_DB_HEAD:-unknown}"
-  exit "$code"
+# 只接受唯一修订。多行结果即使最后一行正确也必须拒绝。
+single_head() {
+  local output="$1" pattern='^([a-zA-Z0-9_]+) \(head\)( \(mergepoint\))?$'
+  [[ "$output" =~ $pattern ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
 }
-trap 'rollback "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
+database_head() {
+  compose exec -T db sh -lc \
+    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "
+      SELECT version_num FROM alembic_version WHERE (SELECT count(*) FROM alembic_version) = 1"'
+}
+
+customer_env_path() {
+  compose config --format json --no-env-resolution | python3 -c '
+import json, os, sys
+services = json.load(sys.stdin)["services"]
+paths = set()
+for name in sys.argv[1:]:
+    files = services[name].get("env_file", [])
+    if len(files) != 1:
+        sys.exit("PRECHECK_FAILED: expected one application env file")
+    entry = files[0]
+    paths.add(entry["path"] if isinstance(entry, dict) else entry)
+if len(paths) != 1 or not os.path.isabs(next(iter(paths))):
+    sys.exit("PRECHECK_FAILED: expected one absolute application env path")
+print(paths.pop())
+' "${IMAGE_SERVICES[@]}"
+}
+
+environment_state() {
+  # Compose 的 shell 插值、env_file 和 service.environment 均可能覆盖源文件。
+  # 只保留摘要，避免输出已解析的密钥。
+  [[ "$(customer_env_path)" == "$CUSTOMER_ENV" ]] || return 1
+  sha256sum "$COMPOSE_ENV" "$CUSTOMER_ENV" || return 1
+  compose config --format json | python3 -c '
+import hashlib, json, sys
+config = json.load(sys.stdin)
+services = config["services"]
+env = {name: services[name]["environment"] for name in sys.argv[1:]}
+targets = {env[name].get("VIDEO_REPLICA_DATABASE_URL") for name in sys.argv[2:]}
+if len(targets) != 1 or not next(iter(targets)):
+    sys.exit("PRECHECK_FAILED: application database targets differ or are missing")
+print(hashlib.sha256(json.dumps([config["name"], env], sort_keys=True).encode()).hexdigest())
+' db "${IMAGE_SERVICES[@]}"
+}
+
+verify_environment() {
+  local current
+  current=$(environment_state) || return 1
+  [[ "$current" == "$ENVIRONMENT_BEFORE" ]] || {
+    echo "PRECHECK_FAILED: application or compose environment changed" >&2
+    return 1
+  }
+}
+
+DATABASE_ID_SQL="SELECT current_database(), oid, extract(epoch from pg_postmaster_start_time()) FROM pg_database WHERE datname = current_database()"
+database_identity() {
+  compose exec -T db sh -lc \
+    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "$1"' sh "$DATABASE_ID_SQL"
+}
+
+verify_migration_target() {
+  # 在执行迁移的同一容器中，用应用实际 DSN 对照备份库及其唯一旧修订。
+  compose run --rm --no-deps --pull never -T "$MIGRATION_SERVICE" \
+    sh -lc 'cd /opt/video-replica/server && python -c "$1" "$2" "$3" "$4" &&
+      PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lock_timeout=${VIDEO_REPLICA_MIGRATION_LOCK_TIMEOUT:-5s}" alembic upgrade head' \
+    sh '
+import sys
+import psycopg
+from app.db_pg import resolve_database_config, validate_customer_production
+try:
+    config = resolve_database_config()
+    validate_customer_production(config)
+    with psycopg.connect(config.dsn, connect_timeout=10) as connection:
+        identity = connection.execute(sys.argv[1]).fetchone()
+        heads = connection.execute("SELECT version_num FROM alembic_version").fetchall()
+        if "|".join(map(str, identity)) != sys.argv[2] or heads != [(sys.argv[3],)]:
+            raise ValueError("target mismatch")
+except Exception:
+    sys.exit("PRECHECK_FAILED: migration target identity or revision mismatch")
+' "$DATABASE_ID_SQL" "$DB_IDENTITY" "$CURRENT_HEAD_BEFORE"
+}
+
+require_database_head() {
+  local actual
+  actual=$(database_head) || return 1
+  [[ "$actual" == "$1" ]] || {
+    echo "HEAD_CHECK_FAILED: expected $1" >&2
+    return 1
+  }
+}
+
+verify_stopped() {
+  local ids cid status db
+  ids=$(compose ps --all -q) || return 1
+  [[ -n "$ids" ]] || return 1
+  for cid in $ids; do
+    [[ "$cid" == "$DB_CONTAINER" ]] && continue
+    status=$(timeout -k 10s 30s docker inspect -f '{{.State.Status}} {{.HostConfig.RestartPolicy.Name}}' "$cid") || return 1
+    if [[ "$status" != "exited unless-stopped" && "$status" != "exited no" ]]; then
+      echo "STOP_CHECK_FAILED: $cid $status" >&2
+      return 1
+    fi
+  done
+  db=$(compose ps -q db) || return 1
+  [[ "$db" == "$DB_CONTAINER" ]]
+}
+
+verify_quiescence() {
+  local connections
+  verify_stopped || return 1
+  connections=$(compose exec -T db sh -lc \
+    'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "
+      SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+        AND backend_type = '\''client backend'\'' AND pid <> pg_backend_pid()
+      UNION ALL
+      SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database()"') || return 1
+  [[ "$connections" == $'0\n0' ]] || {
+    echo "STOP_CHECK_FAILED: active or idle clients / prepared transactions remain" >&2
+    return 1
+  }
+}
+
+confirm_phase() {
+  local phase="$1" answer file deadline
+  mark "WAIT_$phase"
+  printf 'MAINTENANCE phase=%s sha=%s backup=%s old=%s target=%s\n' \
+    "$phase" "$RELEASE_SHA" "$BACKUP" "$CURRENT_HEAD_BEFORE" "$IMAGE_DB_HEAD"
+  printf 'Complete the checks in deploy/customer/README.md, then enter "%s %s" within 30 minutes.\n' "$phase" "$RELEASE_SHA"
+  if [[ "$CONFIRM_FILES" == 1 ]]; then
+    # Each confirmation path exists only after its own checks become available.
+    file=$(mktemp -d "$BACKUP/confirm-$phase.XXXXXXXX")
+    file+=/approved
+    printf 'Submit the confirmation atomically to %s\n' "$file"
+    deadline=$((SECONDS + 1800))
+    while [[ ! -e "$file" && "$SECONDS" -lt "$deadline" ]]; do sleep 2; done
+    [[ "$SECONDS" -lt "$deadline" && -f "$file" && -O "$file" && ! -L "$file" ]] || return 1
+    answer=$(cat "$file")
+  else
+    read -r -t 1800 answer </dev/tty
+  fi
+  [[ "$answer" == "$phase $RELEASE_SHA" ]] || return 1
+  printf 'CONFIRMED phase=%s sha=%s\n' "$phase" "$RELEASE_SHA"
+}
+
+on_exit() {
+  local code="$1"
+  trap - EXIT
+  if [[ "$code" == 0 || "$CUTOVER_STARTED" == 0 ]]; then
+    return
+  fi
+  # 迁移可能已提交，启动也可能已写入新事实。只停应用，保留现场供核对。
+  printf 'CUTOVER_FAILED exit=%s backup=%s; keep maintenance active\n' "$code" "$BACKUP" >&2
+  if compose stop "${IMAGE_SERVICES[@]}" && verify_stopped; then
+    mark FAILED_MAINTENANCE
+  else
+    mark FAILED_STOP_UNCONFIRMED
+  fi
+}
+trap 'on_exit "$?"' EXIT
+trap 'exit 130' HUP INT TERM
 
 require_command() {
   command -v "$1" >/dev/null || {
@@ -337,16 +431,17 @@ print(hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":"))
 
 cd "$ROOT"
 mark PREFLIGHT
-for command in git docker curl python3 flock; do
+for command in git docker curl python3 flock timeout mktemp; do
   require_command "$command"
 done
 exec 9>"$ROOT/deploy.lock"
 flock -n 9 || { echo "PRECHECK_FAILED: another rollout is running" >&2; exit 1; }
-[[ -f "$COMPOSE" && -r "$COMPOSE_ENV" && -d "$SITE" && -r "$CUSTOMER_ENV" ]]
+[[ -f "$COMPOSE" && -r "$COMPOSE_ENV" && -d "$SITE" ]]
 [[ ! -e "$BUILD_CTX" && ! -e "$STAGE_SITE" && ! -e "$STAGE_ADMIN_SITE" && ! -e "$BACKUP" ]]
 [[ "$(df -Pk "$ROOT" | awk 'NR == 2 {print $4}')" -gt 4194304 ]]
 compose config --quiet
-mapfile -t CONFIGURED_SERVICES < <(compose config --services)
+configured=$(compose config --services)
+mapfile -t CONFIGURED_SERVICES <<< "$configured"
 for service in "${REQUIRED_SERVICES[@]}"; do
   printf '%s\n' "${CONFIGURED_SERVICES[@]}" | grep -Fxq "$service" || {
     echo "PRECHECK_FAILED: compose is missing required service: $service" >&2
@@ -359,6 +454,15 @@ for service in "${OPTIONAL_SERVICES[@]}"; do
     WORKER_SERVICES+=("$service")
   fi
 done
+MIGRATION_SERVICE=api-1
+IMAGE_SERVICES=("${SERVICES[@]}")
+if printf '%s\n' "${CONFIGURED_SERVICES[@]}" | grep -Fxq migrate; then
+  IMAGE_SERVICES+=(migrate)
+  MIGRATION_SERVICE=migrate
+fi
+CUSTOMER_ENV=$(customer_env_path)
+[[ -f "$CUSTOMER_ENV" && -r "$CUSTOMER_ENV" ]]
+ENVIRONMENT_BEFORE=$(environment_state)
 snapshot_running_images
 curl -fsS --max-time 20 "$PUBLIC_ORIGIN/health?preflight=$STAMP" >/dev/null
 id "$SERVICE_USER" >/dev/null
@@ -414,15 +518,14 @@ for dependency_file in server/pyproject.toml server/uv.lock; do
 done
 HEADS_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro" --entrypoint sh "$OLD_IMAGE" -lc \
   'cd /source && alembic heads')
-HEAD_COUNT=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {count++} END {print count + 0}')
-EXPECTED_DB_HEAD=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {print $1}' | tail -n 1)
-[[ "$HEAD_COUNT" == "1" && -n "$EXPECTED_DB_HEAD" ]]
-CURRENT_HEAD_BEFORE=$(compose exec -T db sh -lc \
-  'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "SELECT version_num FROM alembic_version"')
-if [[ "$CURRENT_HEAD_BEFORE" != "$OLD_IMAGE_DB_HEAD" && "$CURRENT_HEAD_BEFORE" != "$EXPECTED_DB_HEAD" ]]; then
-  echo "PRECHECK_FAILED: database revision is neither the active image head nor the target release head" >&2
+EXPECTED_DB_HEAD=$(single_head "$HEADS_OUTPUT")
+CURRENT_HEAD_BEFORE=$(database_head)
+DB_IDENTITY=$(database_identity)
+[[ -n "$DB_IDENTITY" ]]
+[[ "$CURRENT_HEAD_BEFORE" =~ ^[a-zA-Z0-9_]+$ && "$CURRENT_HEAD_BEFORE" == "$OLD_IMAGE_DB_HEAD" ]] || {
+  echo "PRECHECK_FAILED: database must have exactly the running image revision" >&2
   exit 1
-fi
+}
 
 mark BACKUP
 mkdir -p "$BACKUP"
@@ -440,21 +543,11 @@ printf '%s\n' "$RELEASE_TREE" > "$BACKUP/release-tree.txt"
 compose ps > "$BACKUP/compose-before.txt"
 tar -czf "$BACKUP/site-before.tar.gz" -C "$SITE" .
 # CW-019: archive the admin artifact as well. Absent on the first release that
-# introduces dist-admin; rollback() keys off this file's existence.
+# introduces dist-admin; only an existing site can be restored.
 if [[ -d "$ADMIN_SITE" ]]; then
   tar -czf "$BACKUP/admin-site-before.tar.gz" -C "$ADMIN_SITE" .
 fi
 printf '%s\n' "$CURRENT_HEAD_BEFORE" > "$BACKUP/database-revision-before.txt"
-compose exec -T db sh -lc \
-  'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP/database-before.dump"
-[[ -s "$BACKUP/database-before.dump" ]]
-docker exec -i "$DB_CONTAINER" pg_restore --list < "$BACKUP/database-before.dump" >/dev/null
-sha256sum "$BACKUP/site-before.tar.gz" "$BACKUP/database-before.dump" > "$BACKUP/BACKUP-SHA256SUMS"
-sha256sum "$BACKUP/running-images-before.json" "$BACKUP/rollback-images.json" "$BACKUP/build-base-image.json" >> "$BACKUP/BACKUP-SHA256SUMS"
-if [[ -s "$BACKUP/admin-site-before.tar.gz" ]]; then
-  sha256sum "$BACKUP/admin-site-before.tar.gz" >> "$BACKUP/BACKUP-SHA256SUMS"
-fi
-
 mark BUILD
 mkdir -p "$BUILD_CTX/server" "$BUILD_CTX/scripts"
 cp -a "$SOURCE/server/app" "$BUILD_CTX/server/app"
@@ -505,10 +598,12 @@ docker build \
   --label "video-replica.database-head=$EXPECTED_DB_HEAD" \
   -t "$NEW_IMAGE" \
   "$BUILD_CTX"
-HEADS_OUTPUT=$(docker run --rm --entrypoint sh "$NEW_IMAGE" -lc 'cd /opt/video-replica/server && alembic heads')
-HEAD_COUNT=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {count++} END {print count + 0}')
-IMAGE_DB_HEAD=$(printf '%s\n' "$HEADS_OUTPUT" | awk '/\(head\)/ {print $1}' | tail -n 1)
-[[ "$HEAD_COUNT" == "1" && "$IMAGE_DB_HEAD" == "$EXPECTED_DB_HEAD" ]]
+NEW_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$NEW_IMAGE")
+[[ "$NEW_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$NEW_IMAGE_ID")" == "$RELEASE_SHA" ]]
+HEADS_OUTPUT=$(docker run --rm --entrypoint sh "$NEW_IMAGE_ID" -lc 'cd /opt/video-replica/server && alembic heads')
+IMAGE_DB_HEAD=$(single_head "$HEADS_OUTPUT")
+[[ "$IMAGE_DB_HEAD" == "$EXPECTED_DB_HEAD" ]]
 
 # 构建期间发生其他发布时，不以过期快照覆盖或回滚新的线上版本。
 verify_running_image_snapshot
@@ -518,42 +613,65 @@ if [[ -f "$BACKUP/image-before.json" ]]; then
 else
   [[ ! -e "$IMAGE_OVERRIDE" ]]
 fi
-mark MIGRATE
-MIGRATION_SERVICE=api-1
-IMAGE_SERVICES=("${SERVICES[@]}")
-if printf '%s\n' "${CONFIGURED_SERVICES[@]}" | grep -Fxq migrate; then
-  IMAGE_SERVICES+=(migrate)
-  MIGRATION_SERVICE=migrate
+verify_environment
+mark STOP_WRITERS
+CUTOVER_STARTED=1
+compose stop "${IMAGE_SERVICES[@]}"
+verify_quiescence
+require_database_head "$CURRENT_HEAD_BEFORE"
+[[ "$(database_identity)" == "$DB_IDENTITY" ]]
+mark BACKUP_DATABASE
+compose exec -T db sh -lc \
+  'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP/database-before.dump"
+[[ -s "$BACKUP/database-before.dump" ]]
+timeout -k 10s 360s docker exec -i "$DB_CONTAINER" pg_restore --list < "$BACKUP/database-before.dump" >/dev/null
+sha256sum "$BACKUP/site-before.tar.gz" "$BACKUP/database-before.dump" > "$BACKUP/BACKUP-SHA256SUMS"
+sha256sum "$BACKUP/running-images-before.json" "$BACKUP/rollback-images.json" "$BACKUP/build-base-image.json" >> "$BACKUP/BACKUP-SHA256SUMS"
+if [[ -s "$BACKUP/admin-site-before.tar.gz" ]]; then
+  sha256sum "$BACKUP/admin-site-before.tar.gz" >> "$BACKUP/BACKUP-SHA256SUMS"
 fi
-write_image_override "$IMAGE_OVERRIDE" "$NEW_IMAGE" "${IMAGE_SERVICES[@]}"
-IMAGE_SWITCHED=1
+
+confirm_phase PRE
+verify_quiescence
+verify_environment
+require_database_head "$CURRENT_HEAD_BEFORE"
+[[ "$(database_identity)" == "$DB_IDENTITY" ]]
+sha256sum --check "$BACKUP/compose.sha256" "$BACKUP/BACKUP-SHA256SUMS"
+write_image_override "$IMAGE_OVERRIDE" "$NEW_IMAGE_ID" "${IMAGE_SERVICES[@]}"
+sha256sum "$IMAGE_OVERRIDE" > "$BACKUP/override.sha256"
 compose config --quiet
-# Same fail-fast lock policy as deploy/postgres/migrate.sh: a DDL wait queued
-# behind peak traffic blocks wallet requests behind itself. Re-run at low peak
-# if this aborts on lock contention. The timeout variable expands inside the
-# container, so set it in the compose env file, not the host shell.
-compose run --rm --no-deps "$MIGRATION_SERVICE" \
-  sh -lc 'cd /opt/video-replica/server && PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c lock_timeout=${VIDEO_REPLICA_MIGRATION_LOCK_TIMEOUT:-5s}" alembic upgrade head'
+mark MIGRATE
+# DDL 排队会阻塞后续请求，保留锁等待上限；超时后不得推断事务结果。
+verify_migration_target
+CURRENT_DB_HEAD=$(database_head)
+[[ "$CURRENT_DB_HEAD" == "$IMAGE_DB_HEAD" ]]
+CURRENT_OUTPUT=$(compose run --rm --no-deps --pull never -T "$MIGRATION_SERVICE" \
+  sh -lc 'cd /opt/video-replica/server && alembic current')
+[[ "$(single_head "$CURRENT_OUTPUT")" == "$IMAGE_DB_HEAD" ]]
+verify_quiescence
+confirm_phase POST
+verify_quiescence
+verify_environment
+[[ "$(database_identity)" == "$DB_IDENTITY" ]]
+require_database_head "$IMAGE_DB_HEAD"
+sha256sum --check "$BACKUP/compose.sha256" "$BACKUP/override.sha256"
+compose config --quiet
 
 mark ROLL_API
-ROLLOUT_STARTED=1
 for service in api-1 api-2; do
   mark "ROLLING_$service"
-  compose up -d --no-deps "$service"
+  compose up -d --no-deps --pull never --force-recreate "$service"
   wait_ready "$service"
 done
 
 mark ROLL_WORKERS
 for service in "${WORKER_SERVICES[@]}"; do
   mark "ROLLING_$service"
-  compose up -d --no-deps "$service"
+  compose up -d --no-deps --pull never --force-recreate "$service"
   wait_ready "$service"
 done
 
-CURRENT_DB_HEAD=$(compose exec -T api-1 \
-  sh -lc 'cd /opt/video-replica/server && alembic current' \
-  | awk '/\(head\)/ {print $1}' | tail -n 1)
-[[ "$CURRENT_DB_HEAD" == "$IMAGE_DB_HEAD" ]]
+require_database_head "$IMAGE_DB_HEAD"
 
 mark SITE
 mkdir -p "$STAGE_SITE" "$STAGE_ADMIN_SITE"
@@ -561,7 +679,6 @@ cp -a "$SOURCE/client/dist"/. "$STAGE_SITE"/
 grep -q "$EXPECTED_ASSET" "$STAGE_SITE/index.html"
 cp -a "$SOURCE/client/dist-admin"/. "$STAGE_ADMIN_SITE"/
 grep -q "$EXPECTED_ADMIN_ASSET" "$STAGE_ADMIN_SITE/index.html"
-SITE_SWITCHED=1
 find "$SITE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 cp -a "$STAGE_SITE"/. "$SITE"/
 # CW-019: replace the admin artifact immediately after the customer one, both from
@@ -575,13 +692,13 @@ mark VERIFY
 for service in "${SERVICES[@]}"; do
   cid=$(compose ps -q "$service")
   [[ -n "$cid" ]]
-  [[ "$(docker inspect -f '{{.Config.Image}}' "$cid")" == "$NEW_IMAGE" ]]
-  [[ "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")" == "$RELEASE_SHA" ]]
+  [[ "$(timeout -k 10s 30s docker inspect -f '{{.Image}}' "$cid")" == "$NEW_IMAGE_ID" ]]
+  [[ "$(timeout -k 10s 30s docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")" == "$RELEASE_SHA" ]]
 done
 grep -q "$EXPECTED_ASSET" "$SITE/index.html"
 grep -q "$EXPECTED_ADMIN_ASSET" "$ADMIN_SITE/index.html"
 # 容器 running 不等于应用已能服务：uvicorn 启动窗口内 nginx 一律回 502，单次
-# curl 会把健康的新版本误判成失败并触发回滚（2026-10-04 62f6214 发版连续两次
+# curl 会把健康的新版本误判成失败（2026-10-04 62f6214 发版连续两次
 # 因此回滚）。轮询至多 5 分钟，每次失败留一条 HEALTH_RETRY 日志便于定位。
 for _health_attempt in $(seq 1 30); do
   curl -fsS --max-time 10 "$PUBLIC_ORIGIN/health?release=$SHORT_SHA" >/dev/null && break
@@ -601,8 +718,8 @@ grep -q "$EXPECTED_ADMIN_ASSET" <<< "$ADMIN_HTML"
 compose exec -T api-1 sh -lc \
   "cd /opt/video-replica/server && python -c 'from app.main import app; assert \"/api/control/customer-sessions/live\" in app.openapi()[\"paths\"]'"
 
-trap - ERR
 mark SUCCESS
+trap - EXIT HUP INT TERM
 printf 'DEPLOYED=%s\nRELEASE_SHA=%s\nRELEASE_TREE=%s\nPREVIOUS_IMAGE=%s\nNEW_IMAGE=%s\nDATABASE_HEAD_BEFORE=%s\nDATABASE_HEAD_AFTER=%s\nCLIENT_ASSET=%s\nADMIN_SITE=%s\nADMIN_ASSET=%s\nDATABASE_BACKUP=%s\n' \
   "$STAMP" "$RELEASE_SHA" "$RELEASE_TREE" "$OLD_IMAGE" "$NEW_IMAGE" \
   "$CURRENT_HEAD_BEFORE" "$CURRENT_DB_HEAD" "$EXPECTED_ASSET" \

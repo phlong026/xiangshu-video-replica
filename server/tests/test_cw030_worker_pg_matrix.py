@@ -5149,6 +5149,53 @@ def _seed_pipeline_for_first_frame(dsn: str) -> None:
     )
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_worker_skips_empty_claims_around_replica_lease(
+    pg_state: str, monkeypatch: pytest.MonkeyPatch, expired: bool
+) -> None:
+    from app import generation_worker as worker
+    from app import prompt_optimizer, replica_pipeline
+
+    _seed_base(pg_state, fair_queue=False)
+    _seed_pipeline_for_first_frame(pg_state)
+    _exec(
+        pg_state,
+        "UPDATE replica_pipeline_tasks SET next_poll_at = now(), locked_by = 'other',"
+        " locked_until = now() + %s::interval, attempt = 1",
+        ("-1 hour" if expired else "1 hour",),
+    )
+    _seed_source_frame_task(pg_state, task_id="sf-1", status="RUNNING")
+    _expire_running_lease(pg_state, "source_frame_tasks", "sf-1")
+    empty_claims = []
+    for module, name in (
+        (prompt_optimizer, "run_prompt_task"),
+        (worker, "acquire_character_generation_task"),
+        (worker, "acquire_analysis_task"),
+        (worker, "acquire_replica_prompt_task"),
+        (worker, "acquire_script_rewrite_task"),
+        (worker, "acquire_script_from_audio_task"),
+        (worker, "acquire_generation_reconcile_operation"),
+    ):
+        monkeypatch.setattr(module, name, lambda *a, claim=name, **kw: empty_claims.append(claim))
+
+    claims = []
+    acquire = replica_pipeline.acquire_replica_pipeline
+
+    def claim_pipeline(conn, *, worker_id):
+        claims.append(worker_id)
+        return acquire(conn, worker_id=worker_id)
+
+    monkeypatch.setattr(replica_pipeline, "acquire_replica_pipeline", claim_pipeline)
+    drives = []
+    monkeypatch.setattr(worker, "_drive_replica_pipeline", lambda conn, lease: drives.append(lease))
+    assert _run_worker("worker", max_tasks=None) == int(expired)
+    assert claims == (["worker"] if expired else [])
+    assert [lease.attempt for lease in drives] == ([2] if expired else [])
+    assert _task_status(pg_state, "source_frame_tasks", "sf-1") == "FAILED"
+    assert _one(pg_state, "SELECT count(*) FROM replica_pipeline_submit_intents") == 0
+    assert empty_claims == []
+
+
 def test_first_frame_pipeline_fence_holds_when_switch_off(pg_state: str) -> None:
     """总开关关闭：已入队首帧任务被领取后不得发起供应商调用，退回 PENDING."""
     _seed_base(pg_state)

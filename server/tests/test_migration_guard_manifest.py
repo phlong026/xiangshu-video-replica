@@ -385,8 +385,9 @@ def test_rollout_guard_idiom_is_the_one_we_mirror() -> None:
     应该一起复核而不是各自漂移。
     """
     body = ROLLOUT_SH.read_text(encoding="utf-8")
-    assert "HEAD_COUNT" in body
-    assert "EXPECTED_DB_HEAD" in body
+    assert "single_head()" in body
+    assert 'EXPECTED_DB_HEAD=$(single_head "$HEADS_OUTPUT")' in body
+    assert 'IMAGE_DB_HEAD=$(single_head "$HEADS_OUTPUT")' in body
 
 
 def _revisions_at_or_after(graph_parents: dict[str, Any], head: str) -> set[str]:

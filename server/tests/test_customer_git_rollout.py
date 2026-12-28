@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
-import tarfile
 from pathlib import Path
 
 import pytest
@@ -22,7 +22,9 @@ def test_rollout_uses_installed_topology_before_fetching_new_release() -> None:
     sys.platform == "win32",
     reason="POSIX-only：断言 0600 权限位，Windows 的 st_mode 结构性不满足",
 )
-def test_image_override_changes_parameterized_images_without_touching_topology(tmp_path) -> None:
+def test_image_override_changes_parameterized_images_without_touching_topology(
+    tmp_path: Path,
+) -> None:
     script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
     start = script.index("write_image_override() {")
     function = script[start : script.index("\n}\n", start) + 3]
@@ -66,6 +68,260 @@ _NEW_IMAGE = "sha256:" + "c" * 64
 _DRIFTED_IMAGE = "sha256:" + "d" * 64
 _REQUIRED = ["api-1", "api-2", "worker-1", "worker-2", "worker-3", "worker-4"]
 _OPTIONAL = ["worker-viral", "worker-publish"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "",
+        "stop",
+        "restarted",
+        "extra-client",
+        "prepared",
+        "compose-env",
+        "customer-env",
+        "env-path",
+        "shell-env",
+        "worker-dsn",
+        "wrong-target",
+        "target-multi-head",
+        "post-env",
+        "bad-override",
+        "drift",
+        "migration",
+        "unknown-head",
+        "multi-head",
+        "mixed-revision",
+        "wrong-head",
+        "pre-denied",
+        "post-denied",
+        "new-write",
+        "stop-after-write",
+    ],
+)
+def test_cutover_stops_old_processes_and_never_restarts_them_after_migration(
+    tmp_path: Path, failure: str
+) -> None:
+    bash = shutil.which("bash")
+    if sys.platform == "win32":
+        bash = r"C:\Program Files\Git\bin\bash.exe"
+    assert bash
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    functions = script[script.index("single_head() {") : script.index("require_command() {")]
+    cutover = script[script.index("mark STOP_WRITERS") : script.index("mark SITE")]
+    harness = r"""
+set -Eeuo pipefail
+cd "$1"
+failure="$2"
+PYTHON_EXE="$3"
+CUTOVER_STARTED=0
+RELEASE_SHA=1234567890123456789012345678901234567890
+BACKUP=backup
+mkdir "$BACKUP"
+COMPOSE=compose.yaml
+COMPOSE_ENV=compose.env
+CUSTOMER_ENV="$PWD/customer.env"
+EFFECTIVE_PATH="$CUSTOMER_ENV"
+echo source > "$COMPOSE_ENV"
+echo original > "$CUSTOMER_ENV"
+echo topology > "$COMPOSE"
+sha256sum "$COMPOSE" > "$BACKUP/compose.sha256"
+IMAGE_OVERRIDE=image.json
+NEW_IMAGE_ID=new
+IMAGE_DB_HEAD=schema2
+CURRENT_HEAD_BEFORE=schema1
+DB_CONTAINER=db
+MIGRATION_SERVICE=migrate
+SERVICES=(api-1 api-2 worker-1 worker-2 worker-3 worker-4 worker-viral worker-publish)
+WORKER_SERVICES=("${SERVICES[@]:2}")
+IMAGE_SERVICES=("${SERVICES[@]}" migrate)
+DB_IDENTITY='business|123|456.000000'
+EFFECTIVE_ENV=source
+for file in site-before.tar.gz running-images-before.json \
+            rollback-images.json build-base-image.json; do
+    echo backup > "backup/$file"
+done
+echo schema1 > revision
+echo running > processes
+mark() { echo "$1" > status; echo "$1" >> events; }
+timeout() { shift 3; "$@"; }
+python3() { "$PYTHON_EXE" "$@"; }
+wait_ready() { [[ "$failure" != *write ]]; }
+write_image_override() {
+    [[ "$failure" != bad-override ]] || return 1
+    echo "$2" > "$1"
+}
+compose() {
+    echo "$*" >> events
+    case "$*" in
+        stop*)
+            if [[ "$failure" == stop || ( "$failure" == stop-after-write && -e wrote ) ]]; then
+                return 1
+            fi
+            echo exited > processes ;;
+        'ps --all -q') printf '%s\n' db "${IMAGE_SERVICES[@]}" ;;
+        'ps -q db') echo db ;;
+        *pg_stat_activity*)
+            if [[ "$failure" == extra-client ]]; then printf '1\n0\n'
+            elif [[ "$failure" == prepared ]]; then printf '0\n1\n'
+            else printf '0\n0\n'; fi ;;
+        exec*pg_postmaster_start_time*) echo "$DB_IDENTITY" ;;
+        exec*version_num*) cat revision ;;
+        *pg_dump*) echo dump ;;
+        *upgrade*)
+            # 保留真实的 sh -lc 与 Python 校验，只替换容器目录和外部程序。
+            shift 7
+            cd() { :; }
+            sh() { local command="$2"; shift 3; eval "$command"; }
+            python() { "$PYTHON_EXE" "$@"; }
+            alembic() { [[ "$*" == 'upgrade head' ]]; }
+            "$@" || return 1
+            echo applied > ddl
+            echo schema2 > revision
+            case "$failure" in
+                migration) return 124 ;;
+                unknown-head) : > revision ;;
+                wrong-head) echo schema1 > revision ;;
+                multi-head) printf 'schema1\nschema2\n' > revision ;;
+            esac ;;
+        *current*)
+            if [[ "$failure" == mixed-revision ]]; then echo schema1; fi
+            echo 'schema2 (head) (mergepoint)' ;;
+        up*)
+            [[ $(cat "$IMAGE_OVERRIDE") == new && $(cat revision) == schema2 ]]
+            echo running > processes
+            echo wrote > wrote ;;
+        'config --quiet') ;;
+        'config --format json'|'config --format json --no-env-resolution')
+            printf '{"name":"release","services":{"db":{"environment":{}}'
+            for service in "${IMAGE_SERVICES[@]}"; do
+                target="$EFFECTIVE_ENV"
+                if [[ "$failure" == worker-dsn && "$service" == worker-2 ]]; then
+                    target=other
+                fi
+                printf ',"%s":{"env_file":[{"path":"%s"}],' "$service" "$EFFECTIVE_PATH"
+                printf '"environment":{"VIDEO_REPLICA_DATABASE_URL":"%s"}}' "$target"
+            done
+            echo '}}' ;;
+        *) return 1 ;;
+    esac
+}
+docker() {
+    if [[ "$1" == inspect ]]; then
+        if [[ "$failure" == restarted && "${!#}" == worker-viral ]]; then
+            echo 'running unless-stopped'
+        else
+            echo "$(cat processes) unless-stopped"
+        fi
+    else
+        [[ "$1" == exec ]]
+    fi
+}
+"""
+    confirm = r"""
+ENVIRONMENT_BEFORE=$(environment_state)
+: > events
+confirm_phase() {
+    echo "confirm $1" >> events
+    case "$failure:$1" in
+        compose-env:PRE) echo other > "$COMPOSE_ENV" ;;
+        customer-env:PRE|post-env:POST) echo other > "$CUSTOMER_ENV" ;;
+        env-path:PRE) EFFECTIVE_PATH="$PWD/another.env" ;;
+        shell-env:PRE) EFFECTIVE_ENV=other ;;
+    esac
+    if [[ "$failure" == drift && "$1" == POST ]]; then
+        echo old > "$IMAGE_OVERRIDE"
+    fi
+    [[ "$failure" != "${1,,}-denied" ]]
+}
+"""
+    check = tmp_path / "cutover.sh"
+    check.write_text(harness + functions + confirm + cutover, encoding="utf-8", newline="\n")
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "__init__.py").touch()
+    (tmp_path / "app" / "db_pg.py").write_text(
+        "from types import SimpleNamespace\n"
+        "def resolve_database_config(): return SimpleNamespace(dsn='effective')\n"
+        "def validate_customer_production(config): assert config.dsn == 'effective'\n"
+    )
+    heads = [("schema1",), ("schema2",)] if failure == "target-multi-head" else [("schema1",)]
+    (tmp_path / "psycopg.py").write_text(
+        f"""class Connection:
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def execute(self, sql):
+        self.sql = sql
+        return self
+    def fetchone(self):
+        assert 'pg_postmaster_start_time()' in self.sql
+        return ({"other" if failure == "wrong-target" else "business"!r}, 123, '456.000000')
+    def fetchall(self):
+        assert self.sql == 'SELECT version_num FROM alembic_version'
+        return {heads!r}
+def connect(dsn, connect_timeout):
+    assert dsn == 'effective' and connect_timeout == 10
+    return Connection()
+"""
+    )
+    result = subprocess.run(
+        [bash, check.as_posix(), tmp_path.as_posix(), failure, Path(sys.executable).as_posix()],
+        capture_output=True,
+        timeout=30,
+    )
+    if failure == "worker-dsn":
+        assert result.returncode != 0
+        assert b"application database targets differ" in result.stderr
+        assert not (tmp_path / "status").exists()
+        return
+    assert (tmp_path / "events").exists(), result.stderr
+    events = (tmp_path / "events").read_text().splitlines()
+    starts = [event for event in events if event.startswith("up ")]
+    upgrades = [event for event in events if "alembic upgrade" in event]
+    if failure in {
+        "stop",
+        "restarted",
+        "extra-client",
+        "prepared",
+        "bad-override",
+        "pre-denied",
+        "compose-env",
+        "customer-env",
+        "shell-env",
+        "env-path",
+    }:
+        assert not upgrades
+    elif failure in {"wrong-target", "target-multi-head"}:
+        assert len(upgrades) == 1
+        assert b"migration target identity or revision mismatch" in result.stderr
+        assert not (tmp_path / "ddl").exists()
+    else:
+        assert len(upgrades) == 1, (events, result.stderr)
+        upgrade = events.index(upgrades[0])
+        assert all(service in events[1] for service in _REQUIRED + _OPTIONAL + ["migrate"])
+        assert events[1].startswith("stop ")
+        assert events.index("confirm PRE") < upgrade
+        assert (tmp_path / "backup/database-before.dump").read_text().strip() == "dump"
+    if failure:
+        assert result.returncode != 0
+        if failure.endswith("write"):
+            assert len(starts) == 1
+            assert (tmp_path / "image.json").read_text().strip() == "new"
+            assert (tmp_path / "wrote").exists()
+        else:
+            assert not starts
+        if failure == "post-env":
+            assert (tmp_path / "ddl").exists()
+        status = (tmp_path / "status").read_text().strip()
+        if failure in {"stop", "restarted", "stop-after-write"}:
+            assert status == "FAILED_STOP_UNCONFIRMED"
+        else:
+            assert status == "FAILED_MAINTENANCE"
+            assert (tmp_path / "processes").read_text().strip() == "exited"
+    else:
+        assert result.returncode == 0, (events, result.stderr)
+        assert [event.split()[-1] for event in starts] == _REQUIRED + _OPTIONAL
+        assert upgrade < events.index("confirm POST") < events.index(starts[0])
+
 
 # 真实执行发布函数，Docker 边界用本地进程模拟；不连接守护进程或生产服务。
 _MOCK_DOCKER = r"""#!/usr/bin/env python3
@@ -119,30 +375,6 @@ elif args[0] == "compose":
         service = command[-1]
         if state["containers"][service]["running"]:
             result = service
-    elif command[0] == "stop":
-        if state["failure"] == "stop":
-            exit_code = 1
-        else:
-            state["containers"][command[-1]]["running"] = False
-    elif command[0] == "up":
-        rollback = any(f.endswith("rollback-images.json") for f in files)
-        if rollback and state["failure"] == "up":
-            exit_code = 1
-        else:
-            images = {}
-            for file in files:
-                document = json.loads(Path(file).read_text())
-                images.update({k: v["image"] for k, v in document["services"].items()})
-            for service in command[3:]:
-                reference = images[service]
-                image = state["aliases"].get(reference, reference)
-                if rollback and state["failure"] == "wrong-image" and service == "worker-1":
-                    image = state["aliases"]["new"]
-                state["containers"][service] = {
-                    "reference": reference, "image": image, "running": True,
-                }
-            if not rollback:
-                state["aliases"]["api:stable"] = state["drifted_image"]
     else:
         raise AssertionError(command)
 else:
@@ -155,8 +387,13 @@ sys.exit(exit_code)
 
 
 def _run_rollout_mock(
-    tmp_path, *, mode="rollback", previous=False, failure="", incompatible=False, base_override=""
-):
+    tmp_path: Path,
+    *,
+    mode: str = "select",
+    previous: bool = False,
+    incompatible: str | bool = False,
+    base_override: str = "",
+) -> tuple[subprocess.CompletedProcess[bytes], str]:
     import os
 
     services = _REQUIRED + _OPTIONAL
@@ -181,7 +418,6 @@ def _run_rollout_mock(
             else "schema1",
         },
         "aliases": {"api:stable": _API_IMAGE, "worker:old": _WORKER_IMAGE, "new": _NEW_IMAGE},
-        "failure": failure,
         "drifted_image": _DRIFTED_IMAGE,
     }
     (tmp_path / "docker-state.json").write_text(json.dumps(state))
@@ -190,13 +426,6 @@ def _run_rollout_mock(
     previous_text = '{"services":{"api-1":{"image":"api:stable"}},"x-keep":{"value":42}}'
     if previous:
         (tmp_path / "image.json").write_text(previous_text)
-    previous_site = tmp_path / "previous-index.html"
-    previous_site.write_text("previous-artifact")
-    for name in ("site", "admin"):
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "index.html").write_text("current-artifact")
-        with tarfile.open(tmp_path / f"{name}-before.tar.gz", "w:gz") as archive:
-            archive.add(previous_site, arcname="index.html")
     (tmp_path / "bin").mkdir()
     docker = tmp_path / "bin/docker"
     docker.write_text(_MOCK_DOCKER)
@@ -214,17 +443,12 @@ SITE="$ROOT/site"
 ADMIN_SITE="$ROOT/admin"
 SHORT_SHA=1234567
 STAMP=test-release
-ROLLOUT_STARTED=0
-IMAGE_SWITCHED=0
-SITE_SWITCHED=0
-ROLLBACK_PINNED=0
 declare -A ROLLBACK_IMAGE_IDS=()
 REQUIRED_SERVICES=(api-1 api-2 worker-1 worker-2 worker-3 worker-4)
 OPTIONAL_SERVICES=(worker-viral worker-publish)
 SERVICES=("${REQUIRED_SERVICES[@]}" worker-viral worker-publish)
 mark() { echo "$1" > "$ROOT/status"; }
-wait_ready() { [[ "$2" != not-ready ]]; }
-""".replace('[[ "$2" != not-ready ]]', f'[[ "{failure}" != not-ready ]]')
+"""
     functions = "\n".join(
         _rollout_function(name)
         for name in (
@@ -235,15 +459,12 @@ wait_ready() { [[ "$2" != not-ready ]]; }
             "write_image_override",
             "resolve_build_base_image",
             "pin_build_base_image",
-            "rollback",
         )
     )
     invocation = r"""
 snapshot_running_images
 mkdir "$BACKUP"
 write_rollback_images
-cp "$ROOT/site-before.tar.gz" "$BACKUP/site-before.tar.gz"
-cp "$ROOT/admin-before.tar.gz" "$BACKUP/admin-site-before.tar.gz"
 if [[ -f "$IMAGE_OVERRIDE" ]]; then cp -a "$IMAGE_OVERRIDE" "$BACKUP/image-before.json"; fi
 """
     if mode == "drift":
@@ -261,7 +482,6 @@ PY
     invocation += r"""
 verify_running_image_snapshot
 write_image_override "$IMAGE_OVERRIDE" new "${SERVICES[@]}"
-IMAGE_SWITCHED=1
 """
     if mode == "build":
         invocation += r"""
@@ -284,18 +504,10 @@ path.write_text(json.dumps(state))
 PY
 pin_build_base_image
 """
-        script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text()
+        script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
         start = script.index("{\n  printf 'FROM ")
-        end = script.index('HEADS_OUTPUT=$(docker run --rm --entrypoint sh "$NEW_IMAGE"')
+        end = script.index("NEW_IMAGE_ID=$(docker image inspect")
         invocation += script[start:end]
-    if mode == "site-rollback":
-        invocation += "\nSITE_SWITCHED=1\n"
-    if mode in {"rollback", "site-rollback"}:
-        invocation += r"""
-ROLLOUT_STARTED=1
-compose up -d --no-deps api-1 worker-publish
-rollback 17 1 simulated-mid-rollout-failure
-"""
     environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     environment.pop("VIDEO_REPLICA_BUILD_BASE_IMAGE", None)
     if base_override:
@@ -306,14 +518,11 @@ rollback 17 1 simulated-mid-rollout-failure
         env=environment,
     )
     assert (tmp_path / "compose.json").read_text() == topology
-    expected_site = "previous-artifact" if mode == "site-rollback" else "current-artifact"
-    for name in ("site", "admin"):
-        assert (tmp_path / name / "index.html").read_text() == expected_site
     return result, previous_text
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
-def test_rollout_accepts_mixed_images_and_pins_actual_running_ids(tmp_path) -> None:
+def test_rollout_accepts_mixed_images_and_pins_actual_running_ids(tmp_path: Path) -> None:
     result, _ = _run_rollout_mock(tmp_path, mode="select")
     assert result.returncode == 0, result.stderr.decode()
     inventory = json.loads((tmp_path / "backup/running-images-before.json").read_text())
@@ -334,33 +543,9 @@ def test_rollout_accepts_mixed_images_and_pins_actual_running_ids(tmp_path) -> N
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
-@pytest.mark.parametrize("has_previous", [False, True])
-@pytest.mark.parametrize("failure", ["", "not-ready", "up", "wrong-image", "stop"])
-def test_rollout_restores_image_selection_and_checks_recovery(
-    tmp_path, has_previous, failure
-) -> None:
-    result, previous = _run_rollout_mock(tmp_path, previous=has_previous, failure=failure)
-    assert result.returncode == 17, result.stderr.decode()
-    if has_previous:
-        assert (tmp_path / "image.json").read_text() == previous
-    else:
-        assert not (tmp_path / "image.json").exists()
-    expected = "FAILED_ROLLBACK_INCOMPLETE" if failure else "FAILED_ROLLED_BACK"
-    assert (tmp_path / "status").read_text().strip() == expected
-    state = json.loads((tmp_path / "docker-state.json").read_text())
-    assert state["aliases"]["api:stable"] == _DRIFTED_IMAGE
-    if failure != "up":
-        assert state["containers"]["api-1"]["image"] == _API_IMAGE
-        assert state["containers"]["worker-2"]["image"] == _WORKER_IMAGE
-        assert state["containers"]["worker-viral"]["running"] is True
-    if failure != "stop":
-        assert state["containers"]["worker-publish"]["running"] is False
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
 @pytest.mark.parametrize("incompatible", ["different", "missing"])
 def test_rollout_rejects_incompatible_running_schema_before_mutation(
-    tmp_path, incompatible
+    tmp_path: Path, incompatible: str
 ) -> None:
     result, _ = _run_rollout_mock(tmp_path, incompatible=incompatible)
     assert result.returncode != 0
@@ -376,7 +561,7 @@ def test_rollout_rejects_incompatible_running_schema_before_mutation(
 @pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
 @pytest.mark.parametrize("mode", ["missing-required", "drift"])
 def test_rollout_refuses_missing_or_changed_baseline_without_switching_override(
-    tmp_path, mode
+    tmp_path: Path, mode: str
 ) -> None:
     result, previous = _run_rollout_mock(tmp_path, mode=mode, previous=True)
     assert result.returncode != 0
@@ -388,18 +573,11 @@ def test_rollout_refuses_missing_or_changed_baseline_without_switching_override(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
-def test_rollout_restores_sites_only_after_switching_the_site_artifacts(tmp_path) -> None:
-    result, _ = _run_rollout_mock(tmp_path, mode="site-rollback")
-    assert result.returncode == 17, result.stderr.decode()
-    assert (tmp_path / "status").read_text().strip() == "FAILED_ROLLED_BACK"
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
 @pytest.mark.parametrize(
     "base_override,expected", [("", _API_IMAGE), ("worker:old", _WORKER_IMAGE)]
 )
 def test_build_dockerfile_uses_named_anchor_pinned_before_source_tag_drift(
-    tmp_path, base_override, expected
+    tmp_path: Path, base_override: str, expected: str
 ) -> None:
     result, _ = _run_rollout_mock(tmp_path, mode="build", base_override=base_override)
     assert result.returncode == 0, result.stderr.decode()
@@ -419,6 +597,95 @@ def test_build_dockerfile_uses_named_anchor_pinned_before_source_tag_drift(
     evidence = json.loads((tmp_path / "backup/build-base-image.json").read_text())
     assert evidence["image_id"] == expected
     assert evidence["reference"] == (base_override or _API_IMAGE)
+
+
+@pytest.mark.parametrize("current", ["schema2 (head)", "schema1\nschema2 (head)"])
+def test_standalone_migration_rejects_a_mixed_current_revision(
+    tmp_path: Path, current: str
+) -> None:
+    bash = r"C:\Program Files\Git\bin\bash.exe" if sys.platform == "win32" else "bash"
+    script = (REPO_ROOT / "deploy/postgres/migrate.sh").read_text(encoding="utf-8")
+    check = script[script.index('HEADS_OUTPUT="') :]
+    harness = r"""
+set -euo pipefail
+.venv/bin/alembic() {
+    if [[ "$1" == heads ]]; then echo 'schema2 (head)'; else printf '%s\n' "$current"; fi
+}
+current="$1"
+"""
+    result = subprocess.run(
+        [bash, "-c", harness + check, "test", current],
+        cwd=tmp_path,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == (70 if "\n" in current else 0), result.stderr
+
+
+@pytest.mark.parametrize(
+    "flags", [[], ["--maintenance"], ["--confirm-files"], ["--maintenance", "--confirm-files"]]
+)
+def test_release_requires_explicit_maintenance_and_confirmation_channel(flags: list[str]) -> None:
+    bash = r"C:\Program Files\Git\bin\bash.exe" if sys.platform == "win32" else "bash"
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    guard = script[: script.index('ROOT="/opt/')]
+    result = subprocess.run(
+        [bash, "-c", guard, "test", "--commit", "a" * 40, *flags],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == (0 if len(flags) == 2 else 2)
+
+
+@pytest.mark.parametrize("approval", ["both", "pre-only", "wrong-sha", "expired"])
+def test_noninteractive_confirmation_requires_a_new_phase_specific_submission(
+    tmp_path: Path, approval: str
+) -> None:
+    bash = r"C:\Program Files\Git\bin\bash.exe" if sys.platform == "win32" else "bash"
+    harness = r"""
+set -Eeuo pipefail
+cd "$1"
+mode="$2"
+umask 077
+BACKUP=backup
+mkdir "$BACKUP"
+CONFIRM_FILES=1
+RELEASE_SHA=1234567890123456789012345678901234567890
+CURRENT_HEAD_BEFORE=old
+IMAGE_DB_HEAD=new
+mark() { echo "$1" >> status; }
+sleep() {
+    if [[ "$mode" == expired || ( "$mode" == pre-only && "$phase" == POST ) ]]; then
+        SECONDS=$deadline
+    elif [[ "$mode" == wrong-sha ]]; then
+        echo "PRE stale" > "$file"
+    else
+        printf '%s %s\n' "$phase" "$RELEASE_SHA" > "$file"
+    fi
+}
+"""
+    result = subprocess.run(
+        [
+            bash,
+            "-c",
+            harness
+            + _rollout_function("confirm_phase")
+            + "\nconfirm_phase PRE\nconfirm_phase POST",
+            "test",
+            tmp_path.as_posix(),
+            approval,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=10,
+    )
+    assert (result.returncode == 0) == (approval == "both"), result.stderr
+    assert (tmp_path / "status").read_text().splitlines() == (
+        ["WAIT_PRE", "WAIT_POST"] if approval in {"both", "pre-only"} else ["WAIT_PRE"]
+    )
+    files = list(tmp_path.glob("backup/confirm-*/approved"))
+    assert len(files) == {"both": 2, "pre-only": 1, "wrong-sha": 1, "expired": 0}[approval]
 
 
 def test_customer_git_rollout_requires_an_exact_revision_before_any_mutation() -> None:
@@ -452,9 +719,12 @@ def test_customer_git_rollout_builds_web_and_preserves_database_rollback_evidenc
     assert 'require_command "node"' not in script
     assert 'require_command "npm"' not in script
     assert "pg_dump -Fc" in script
-    assert "DATABASE_HEAD_LEFT_FORWARD_COMPATIBLE" in script
-    assert 'trap \'rollback "$?" "$LINENO" "$BASH_COMMAND"\' ERR' in script
-    assert "VIDEO_REPLICA_DATABASE_URL" not in script
+    assert "FAILED_MAINTENANCE" in script
+    assert "FAILED_STOP_UNCONFIRMED" in script
+    assert "trap 'on_exit" in script
+    assert "VIDEO_REPLICA_DATABASE_URL=" not in script
+    assert "postgresql://" not in script
+    assert "print(hashlib.sha256(json.dumps(" in _rollout_function("environment_state")
     assert "VIDEO_REPLICA_SETTINGS_KEY" not in script
 
 
@@ -469,22 +739,18 @@ def test_customer_git_rollout_only_rolls_optional_services_when_configured() -> 
     script = (REPO_ROOT / "deploy" / "customer-git-rollout.sh").read_text(encoding="utf-8")
 
     assert "OPTIONAL_SERVICES=(worker-viral worker-publish)" in script
-    assert ("mapfile -t CONFIGURED_SERVICES < <(compose config --services)") in script
+    assert "configured=$(compose config --services)" in script
     assert 'SERVICES+=("$service")' in script
     assert 'WORKER_SERVICES+=("$service")' in script
     assert 'for service in "${WORKER_SERVICES[@]}"; do' in script
 
 
-def test_customer_git_rollout_allows_retry_after_forward_compatible_rollback() -> None:
-    script = (REPO_ROOT / "deploy" / "customer-git-rollout.sh").read_text(encoding="utf-8")
-
-    assert (
-        '"$CURRENT_HEAD_BEFORE" != "$OLD_IMAGE_DB_HEAD" '
-        '&& "$CURRENT_HEAD_BEFORE" != "$EXPECTED_DB_HEAD"'
-    ) in script
-    assert (
-        "database revision is neither the active image head nor the target release head" in script
-    )
+def test_customer_git_rollout_only_accepts_the_running_image_head() -> None:
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    assert '"$CURRENT_HEAD_BEFORE" == "$OLD_IMAGE_DB_HEAD"' in script
+    assert "CURRENT_HEAD_BEFORE=$(database_head)" in script
+    assert "tail -n 1" not in script
+    assert '[[ "$(single_head "$CURRENT_OUTPUT")" == "$IMAGE_DB_HEAD" ]]' in script
 
 
 def test_customer_git_rollout_ignores_only_root_package_version_metadata() -> None:
@@ -500,7 +766,7 @@ def test_customer_git_rollout_ignores_only_root_package_version_metadata() -> No
 
 
 def test_customer_git_rollout_ships_admin_artifact_in_the_same_release_run() -> None:
-    """CW-019：管理制品必须与客户制品同 SHA 同轮替换，且失败要能回滚。
+    """CW-019：管理制品必须与客户制品同 SHA 同轮替换，且备份保留供人工核验。
 
     本脚本是仓库里唯一的客户站部署可执行路径。拆分后 nginx 从 $ADMIN_SITE 提供
     /admin/，若脚本不产出、不备份、不原子替换 dist-admin，合并后首次发布仍会照常
@@ -524,9 +790,7 @@ def test_customer_git_rollout_ships_admin_artifact_in_the_same_release_run() -> 
     # 备份与回滚：归档存在才恢复（首次引入 dist-admin 的发布没有前一版可回滚）
     assert 'tar -czf "$BACKUP/admin-site-before.tar.gz" -C "$ADMIN_SITE" .' in script
     assert 'sha256sum "$BACKUP/admin-site-before.tar.gz" >> "$BACKUP/BACKUP-SHA256SUMS"' in script
-    assert 'if [[ -f "$BACKUP/admin-site-before.tar.gz" ]]; then' in script
-    assert 'tar -xzf "$BACKUP/admin-site-before.tar.gz" -C "$ADMIN_SITE"' in script
-    # 原子替换：先清空再落盘，紧随客户站之后，两制品永不出自不同 release SHA
+    # 同一轮发布紧随客户站替换管理站，维护窗口内保持外部流量关闭。
     assert 'mkdir -p "$STAGE_SITE" "$STAGE_ADMIN_SITE"' in script
     assert 'cp -a "$SOURCE/client/dist-admin"/. "$STAGE_ADMIN_SITE"/' in script
     assert 'grep -q "$EXPECTED_ADMIN_ASSET" "$STAGE_ADMIN_SITE/index.html"' in script

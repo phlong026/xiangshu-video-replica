@@ -100,18 +100,18 @@ def _close_stale_rounds(
     user_id: str,
     operation_id: str | None = None,
 ) -> None:
-    """旧轮收口（Codex 阻塞 1）：全部 PENDING 计费单按失败释放（只退不收），
+    """改写只收口已确认归属的单笔，其他服务按原操作人收口。
     旧供应商调用按 UNKNOWN 语义收口（成本记为未知，不虚构也不清零）。"""
     conn.execute(
         "UPDATE billing_attempts a SET usage=NULL,cost_fen=NULL,state='UNKNOWN',"
         "completed_at=now() FROM billing_operations o "
         "WHERE a.operation_id=o.id AND o.service=%s AND o.source_id=%s "
-        "AND (o.user_id=%s OR o.id=%s) AND a.state='PENDING'",
+        "AND ((o.service<>'rewrite' AND o.user_id=%s) OR o.id=%s) AND a.state='PENDING'",
         (service, source_id, user_id, operation_id),
     )
     stale = conn.execute(
         "SELECT id FROM billing_operations WHERE service=%s AND source_id=%s "
-        "AND (user_id=%s OR id=%s) AND state='PENDING' FOR UPDATE",
+        "AND ((service<>'rewrite' AND user_id=%s) OR id=%s) AND state='PENDING' FOR UPDATE",
         (service, source_id, user_id, operation_id),
     ).fetchall()
     if not stale:

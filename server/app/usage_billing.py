@@ -309,14 +309,25 @@ def latest_operation(
 ) -> BusinessRow | None:
     # 轮次仅在同一操作人和业务范围内可比较，子账号使用自己的身份而非付款账号。
     allowed = list(services) or None
+    # 视频、人物、首帧等已明确服务的查询无需关联改写任务和历轮账单。
+    evidence = "FALSE AS orphan_rewrite, TRUE AS matched"
+    join = order = ""
+    if not services or "rewrite" in services:
+        evidence = f"""(o.service='rewrite' AND t.id IS NULL) AS orphan_rewrite,
+                       (t.id IS NULL OR (t.billing_operation_id IS NULL AND o.state<>'PENDING')
+                        OR {REWRITE_BILLING_MATCH}) AS matched"""
+        join = "LEFT JOIN script_rewrite_tasks t ON o.service='rewrite' AND t.id=o.source_id"
+        order = "(o.id=t.billing_operation_id) DESC NULLS LAST,"
     rows = conn.execute(
-        """SELECT DISTINCT ON (user_id, scope) id, state, billing_round, reserved_credits,
-                  user_id, CASE WHEN %s THEN 'video' ELSE COALESCE(task_kind, service) END AS scope
-           FROM billing_task_facts
-           WHERE source_id=%s AND (%s::text IS NULL OR user_id=%s)
-             AND (%s::text[] IS NULL OR service=ANY(%s::text[]))
-             AND (%s::text IS NULL OR task_kind=%s)
-           ORDER BY user_id, scope, billing_round DESC LIMIT 2""",
+        f"""SELECT DISTINCT ON (o.user_id, scope) o.id, o.state, o.billing_round,
+                  o.reserved_credits, o.user_id,
+                  CASE WHEN %s THEN 'video' ELSE COALESCE(o.task_kind, o.service) END AS scope,
+                  {evidence}
+           FROM billing_task_facts o {join}
+           WHERE o.source_id=%s AND (%s::text IS NULL OR o.user_id=%s)
+             AND (%s::text[] IS NULL OR o.service=ANY(%s::text[]))
+             AND (%s::text IS NULL OR o.task_kind=%s)
+           ORDER BY o.user_id, scope, {order} o.billing_round DESC LIMIT 2""",  # noqa: S608
         (
             services == VIDEO_SERVICES,
             source_id,
@@ -328,7 +339,7 @@ def latest_operation(
             source_kind,
         ),
     ).fetchall()
-    return rows[0] if len(rows) == 1 else None
+    return rows[0] if len(rows) == 1 and rows[0]["matched"] else None
 
 
 def find_operation(
@@ -444,13 +455,22 @@ def finish_source(
     user_id: str | None = None,
     source_kind: str | None = None,
 ) -> int | None:
-    operation_id = find_operation(
-        conn, source_id, service=service, user_id=user_id, source_kind=source_kind
+    operation = latest_operation(
+        conn,
+        source_id,
+        services=(service,) if service is not None else (),
+        user_id=user_id,
+        source_kind=source_kind,
     )
-    if operation_id is None:
+    # 孤儿账单仍可按用户查阅，但缺少任务证据时不能按来源结算。
+    if operation is None or operation["orphan_rewrite"]:
         return None
     return finish_operation(
-        conn, operation_id=operation_id, units=units, succeeded=succeeded, cancelled=cancelled
+        conn,
+        operation_id=str(operation["id"]),
+        units=units,
+        succeeded=succeeded,
+        cancelled=cancelled,
     )
 
 
@@ -617,15 +637,20 @@ def _reconcile_review_costs(conn: BusinessConnection, *, limit: int) -> None:
 _COMPLETE = "t.status IN ('SUCCEEDED','FAILED','CANCELLED')"
 _UNCERTAIN = "t.status IN ('SUCCEEDED','FAILED','CANCELLED','SUBMISSION_UNCERTAIN')"
 _CLONE = "t.status IN ('READY','FAILED') OR t.submission_state='SUBMISSION_UNKNOWN'"
-# 旧版代重试沿用原任务，按全源轮号递增。每个历史轮须唯一且失败，首轮归原人。
+# 首轮只认创建人的唯一账单。旧版重试须有完整、唯一且全部失败的历史轮次。
 REWRITE_BILLING_MATCH = """
 (
     o.id=t.billing_operation_id OR (
         t.billing_operation_id IS NULL AND o.service='rewrite' AND o.state='PENDING'
         AND (
-            o.user_id=t.created_by_user_id OR (
+            (o.billing_round=1 AND o.user_id=t.created_by_user_id AND NOT EXISTS (
+                SELECT FROM billing_operations prev
+                WHERE prev.service='rewrite' AND prev.source_id=t.id AND prev.id<>o.id
+                  AND (prev.user_id=o.user_id OR prev.billing_round>1 OR prev.state='SUCCEEDED')
+            )) OR (
                 o.billing_round>1 AND t.attempt>=o.billing_round-1
-                AND EXISTS (SELECT FROM users u WHERE u.id=o.user_id AND u.role='admin')
+                AND (o.user_id=t.created_by_user_id OR
+                     EXISTS (SELECT FROM users u WHERE u.id=o.user_id AND u.role='admin'))
                 AND EXISTS (
                     SELECT FROM billing_operations prev
                     LEFT JOIN users actor ON actor.id=prev.user_id

@@ -226,6 +226,38 @@ def test_rejects_delete_with_pending_character_reservation(guard_db: str) -> Non
     assert tuple(counts) == (1, 1, 1)
 
 
+@pytest.mark.parametrize("creator", ["user_1", None])
+def test_rejects_delete_with_ambiguous_character_reservation(
+    guard_db: str, creator: str | None
+) -> None:
+    _reset(guard_db)
+    _seed_identity(guard_db)
+    _seed_generation_task(guard_db, task_id="same", identity_id="identity-1")
+    _seed_sheet_task(guard_db, task_id="same", identity_id="identity-1", status="FAILED")
+    _seed_billing(guard_db, operation_id="op", source_id="same")
+    with psycopg.connect(guard_db) as pg:
+        pg.execute(
+            "UPDATE character_generation_tasks SET created_by=%s WHERE id='same'", (creator,)
+        )
+    with pytest.raises(HTTPException) as exc:
+        _attempt_delete(guard_db, identity_id="identity-1")
+    assert exc.value.detail["code"] == "IDENTITY_DELETE_HAS_UNSETTLED_BILLING"
+    with psycopg.connect(guard_db) as pg:
+        assert tuple(
+            pg.execute("SELECT task_kind,state FROM billing_task_facts WHERE id='op'").fetchone()
+        ) == (None, "PENDING")
+        assert (
+            pg.execute(
+                "SELECT count(*) FROM character_generation_tasks WHERE id='same'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            pg.execute("SELECT count(*) FROM character_sheet_tasks WHERE id='same'").fetchone()[0]
+            == 1
+        )
+
+
 def test_rejects_delete_with_uncertain_sheet_task(guard_db: str) -> None:
     dsn = guard_db
     _reset(dsn)

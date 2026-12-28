@@ -71,7 +71,6 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from app.admin_auth_routes import (
     AdminExporter,
     AdminReader,
-    AdminWriter,
     CustomerWriter,
     FundsWriter,
 )
@@ -965,7 +964,7 @@ def create_source_refund(
     body: AdjustmentRequest,
     request: Request,
     response: Response,
-    actor: AdminWriter,
+    actor: FundsWriter,
 ) -> dict[str, object]:
     """独立受理入口使新客户端遇到旧服务端时失败关闭，不能退回旧钱包扣减路径。"""
     if body.credits >= 0:

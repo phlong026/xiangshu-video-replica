@@ -66,6 +66,7 @@ from app import replica_pipeline as rp
 from app.auth import CurrentUser
 from app.db_portable import BusinessConnection
 from app.rbac_routes import delete_project
+from app.usage_billing import accept_operation, reconcile_operations
 
 CW059_RBAC_DB_NAME = "cw059_rbac_test"
 
@@ -189,6 +190,63 @@ def _count(dsn: str, sql: str, params: tuple[object, ...] = ()) -> int:
 # ---------------------------------------------------------------------------
 # The guard, both directions, driving the real delete_project route on real PG.
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("same_owner", "source_kind"), [(True, None), (False, None), (True, "analysis_task")]
+)
+def test_project_delete_preserves_ambiguous_analysis_source(
+    rbac_dsn: str, same_owner: bool, source_kind: str | None
+) -> None:
+    _reset_and_seed(rbac_dsn, task_status="SUCCEEDED")
+    with psycopg.connect(rbac_dsn) as raw, raw.transaction(force_rollback=True):
+        conn = BusinessConnection.postgres(raw)
+        raw.execute("""
+            INSERT INTO users (id,username,display_name,role)
+            VALUES ('user_2','user_2','Two','employee');
+            INSERT INTO projects (id,name,owner_user_id) VALUES ('proj_2','Second','user_1');
+            INSERT INTO assets (id,project_id,kind,storage_uri,sha256,size_bytes,content_type)
+            VALUES ('a1','proj_1','generated_video','local://test/a1','a',0,'video/mp4'),
+                   ('a2','proj_2','generated_video','local://test/a2','b',0,'video/mp4');
+            INSERT INTO analysis_tasks(id,project_id,asset_id,created_by_user_id,
+                duration_seconds,status)
+            VALUES ('same','proj_2','a2','user_1',8,'FAILED');
+            INSERT INTO wallets(user_id,available_credits,reserved_credits) VALUES ('user_1',100,0);
+            INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES ('analysis',true,3)
+            ON CONFLICT(service) DO UPDATE SET enabled=true,unit_credits=3;
+        """)
+        raw.execute(
+            "INSERT INTO replica_prompt_tasks(id,project_id,asset_id,created_by_user_id,"
+            "duration_seconds,status) "
+            "VALUES ('same','proj_1','a1',%s,8,'SUCCEEDED')",
+            ("user_1" if same_owner else "user_2",),
+        )
+        accept_operation(
+            conn,
+            user_id="user_1",
+            service="analysis",
+            source_id="same",
+            units=1,
+            source_kind=source_kind,
+        )
+        if same_owner and source_kind is None:
+            assert reconcile_operations(conn) == 0
+            with pytest.raises(HTTPException) as exc:
+                delete_project(project_id="proj_1", conn=conn, actor=_owner_actor())
+            assert exc.value.status_code == 409
+            assert (
+                raw.execute("SELECT count(*) FROM replica_prompt_tasks WHERE id='same'").fetchone()[
+                    0
+                ]
+                == 1
+            )
+            assert reconcile_operations(conn) == 0
+        else:
+            assert (
+                delete_project(project_id="proj_1", conn=conn, actor=_owner_actor()).status_code
+                == 204
+            )
+            assert reconcile_operations(conn) == 1
 
 
 @pytest.mark.parametrize("task_status", _ACTIVE_STATUSES)

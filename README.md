@@ -20,7 +20,7 @@ AI 短视频复刻生产工作台：参考视频上传 → AI 拆解分镜 → �
   auditor 只读合规审计。
 - **培训素材库**改为管理端录入外部跳转网址与多级文件夹，客户只读浏览并点击卡片在软件端打开网址（不再上传文件）。[接口与上线说明](docs/development/training-materials.md)
 - **生产运维**：`/health` `/live` `/ready` 探针，结构化请求日志与 request id，集群异常探针，
-  PG16 物理备份 + PITR 恢复演练脚本，滚动发布与失败回滚。
+  PG16 物理备份 + PITR 恢复演练脚本，停写迁移与分阶段回退。
 - **桌面自动更新**沿用签名校验、系统代理和 TLS。Windows 只发布签名 EXE，关闭更新插件的 ZIP 解包。macOS 保留默认解包功能，继续安装签名的 .app.tar.gz。调整发布格式时同步验证两端更新插件。
 - **桌面端本地缓存**：源站素材由客户端直取并本地缓存（多线程分段下载、视频号本地解密），
   播放与文案提取都在本地文件上进行——音频抽取在客户端完成后再上传转写，平台不需要留存原片。
@@ -137,8 +137,13 @@ npm run test:customer-e2e      # 客户浏览器 E2E（激活 / 设备配对 / �
 
 - 发布前必须运行 `scripts/customer_release_preflight.py` 并得到 `T45_PREFLIGHT_OK`。
 - 部署模板见 [`deploy/`](deploy/)（nginx / systemd / PG PITR 脚本 / 环境变量样例），
-  `deploy/customer-git-rollout.sh` 从明确的 40 位提交拉取代码、本机构建前端并滚动更新 API 与 Worker，
-  失败自动恢复旧镜像与静态站点。
+  按[客户部署手册](deploy/customer/README.md)用 `deploy/customer-git-rollout.sh --commit <40 位 SHA> --maintenance`
+  停写切换 API 与全部 Worker。迁移前后人工核对账务与数据库版本。失败时保持停写，按写入阶段选择恢复路径。
+- 退款受理和执行都要求资金写权限。旧账缺少唯一归属时保留原账，先按订单、支付回执和操作时授权复核，不批量扣款或退款。
+- 停写后先运行 [迁移前核对](deploy/postgres/admin-billing-preflight.sql)，迁移后重跑并追加[来源核对](deploy/postgres/admin-billing-postflight.sql)。
+  `pending_rewrite_unresolved` 等未核实项须按原始凭证逐笔确认。两份 SQL 仅读取汇总计数，不能替代支付侧对账。
+- 服务端暂时禁用 Pillow 的 ImageMath 和原生算术模块，待 [GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+  修复后升级并复测。桌面构建通过 `node scripts/release/check-desktop-deps.mjs` 按目标平台检查实际依赖树，重新引入 ZIP 等已排除依赖前须单独评审。
 - 桌面安装包由 `.github/workflows/desktop-build.yml` 构建（Windows 未签名，macOS 为 ad-hoc 签名且未公证）。
 
 ## 工程红线

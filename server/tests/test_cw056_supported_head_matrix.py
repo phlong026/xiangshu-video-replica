@@ -1691,7 +1691,15 @@ def test_admin_and_billing_heads_converge(
                 "SELECT source_kind, task_kind FROM billing_task_facts WHERE id='new'"
             ).fetchone() == ("replica_prompt_task", "replica_prompt_task")
 
-    # 直接降到父节点只会解开 merge，必须限定另一分支才能回到单一旧版本。
+    # 父节点和管理分支中途的版本都可能留下独立的账务分支。
+    for target in (starting_head, "20261227T0900_video_lookup"):
+        with pytest.raises(RuntimeError, match="multiple revisions"):
+            _downgrade(matrix_database, target)
+        with psycopg.connect(matrix_database) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
+                (HEAD_REVISION,)
+            ]
+            assert _inventory_digest(_schema_inventory(conn)) == HEAD_SCHEMA_DIGEST
     _downgrade(matrix_database, f"{other_head}@20261224T1000_replica_pipeline_diagnostic_refs")
     with psycopg.connect(matrix_database) as conn:
         assert conn.execute("SELECT version_num FROM alembic_version").fetchall() == [
