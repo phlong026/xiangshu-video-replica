@@ -10,7 +10,14 @@ import { StrictMode, useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Project } from "../api";
 import { measureStudio } from "../test/measureStudio";
+import {
+  batchFixture,
+  oralFixture,
+  replicaFixture,
+  taskFactsFixture,
+} from "../test/studioTaskFacts";
 import { saveReplicaPreference } from "./AdaptiveReplicaSetup";
+import { selectTasks } from "./live";
 import { createState, patchStudioDraft } from "./state";
 import type {
   StudioAsset,
@@ -250,6 +257,7 @@ function data(
     videos,
     homepageVideos: videos.filter((video) => video.homepageFeatured === true),
     tasks,
+    taskFacts: taskFactsFixture(tasks),
     projects: [],
     errors: [],
     materials: [],
@@ -512,7 +520,7 @@ describe("V1.4 任务详情真实成片预览", () => {
     };
     loadStudioTaskDetail
       .mockRejectedValueOnce(new Error("任务不存在或无权访问"))
-      .mockResolvedValueOnce(loaded);
+      .mockResolvedValueOnce({ kind: "oral_task", row: oralFixture(loaded) });
     const value = studio("oral-deep", {
       state: {
         ...createState("task-detail"),
@@ -536,9 +544,14 @@ describe("V1.4 任务详情真实成片预览", () => {
   });
 
   it("A到B再到A及账号切换时忽略所有旧详情响应", async () => {
-    const oldA = deferred<StudioTask>();
-    const oldB = deferred<StudioTask>();
-    const currentA = deferred<StudioTask>();
+    const detailFixture = (task: StudioTask) => ({
+      ...batchFixture(task),
+      stale: false,
+      tasks: [],
+    });
+    const oldA = deferred<import("./live").TaskDetail>();
+    const oldB = deferred<import("./live").TaskDetail>();
+    const currentA = deferred<import("./live").TaskDetail>();
     loadStudioTaskDetail
       .mockReturnValueOnce(oldA.promise)
       .mockReturnValueOnce(oldB.promise)
@@ -566,13 +579,22 @@ describe("V1.4 任务详情真实成片预览", () => {
     view.rerender(<TaskDetailPage />);
 
     await act(async () => {
-      oldA.resolve({ ...taskA, id: "a" });
-      oldB.resolve({ ...taskB, id: "b" });
+      oldA.resolve({
+        kind: "generation_batch",
+        row: detailFixture({ ...taskA, id: "a" }),
+      });
+      oldB.resolve({
+        kind: "generation_batch",
+        row: detailFixture({ ...taskB, id: "b" }),
+      });
       await Promise.resolve();
     });
     expect(updateData).not.toHaveBeenCalled();
     await act(async () => {
-      currentA.resolve({ ...taskA, id: "a" });
+      currentA.resolve({
+        kind: "generation_batch",
+        row: detailFixture({ ...taskA, id: "a" }),
+      });
       await Promise.resolve();
     });
     expect(updateData).toHaveBeenCalledOnce();
@@ -580,7 +602,7 @@ describe("V1.4 任务详情真实成片预览", () => {
 
   it("同ID换账号时首屏隐藏旧详情且旧预览不得写入新账号", async () => {
     const preview = deferred<StudioAsset | undefined>();
-    const detailB = deferred<StudioTask>();
+    const detailB = deferred<import("./live").TaskDetail>();
     const updateData = vi.fn();
     const layoutSnapshots: string[] = [];
     let value = studio(taskA.id, {
@@ -598,9 +620,12 @@ describe("V1.4 任务详情真实成片预览", () => {
     });
     loadStudioTaskDetail
       .mockResolvedValueOnce({
-        ...taskA,
-        backendKind: "generation_batch",
-        backendId: taskA.id,
+        kind: "generation_batch",
+        row: batchFixture({
+          ...taskA,
+          backendKind: "generation_batch",
+          backendId: taskA.id,
+        }),
       })
       .mockReturnValueOnce(detailB.promise);
     loadTaskPreview.mockReturnValue(preview.promise);
@@ -728,12 +753,16 @@ describe("V1.4 任务详情真实成片预览", () => {
     const update = vi.mocked(value.updateData).mock.calls[0][0];
     const next = update(value.data);
     expect(next.assets).toContainEqual(asset);
-    expect(next.tasks.find((item) => item.id === taskA.id)?.resultId).toBe(
-      asset.id,
-    );
-    expect(next.tasks.find((item) => item.id === taskB.id)?.resultId).toBe(
-      undefined,
-    );
+    expect(
+      selectTasks(next.taskFacts, value.data.tasks).find(
+        (item) => item.id === taskA.id,
+      )?.resultId,
+    ).toBe(asset.id);
+    expect(
+      selectTasks(next.taskFacts, value.data.tasks).find(
+        (item) => item.id === taskB.id,
+      )?.resultId,
+    ).toBe(undefined);
   });
 
   it("同一复刻任务切换重生成批次后换成新视频", async () => {
@@ -970,7 +999,10 @@ describe("V1.4 任务详情真实成片预览", () => {
       status: "partial",
       deliverableCount: 3,
     };
-    loadStudioTaskDetail.mockResolvedValue(partial);
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "generation_batch",
+      row: batchFixture(partial),
+    });
     loadTaskPreview.mockReturnValue(new Promise(() => {}));
     useStudio.mockReturnValue(
       studio(taskA.id, {
@@ -1001,7 +1033,10 @@ describe("V1.4 任务详情真实成片预览", () => {
       status: "uncertain",
       deliverableCount: 0,
     };
-    loadStudioTaskDetail.mockResolvedValue(uncertain);
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "generation_batch",
+      row: batchFixture(uncertain),
+    });
     useStudio.mockReturnValue(
       studio(taskA.id, {
         state: {
@@ -1097,7 +1132,10 @@ describe("V1.4 任务详情真实成片预览", () => {
       },
       data: data([pending]),
     });
-    loadStudioTaskDetail.mockResolvedValue(pending);
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "replica_pipeline",
+      row: replicaFixture(pending),
+    });
     useStudio.mockReturnValue(value);
     render(<TaskDetailPage />);
     fireEvent.click(
@@ -1191,14 +1229,23 @@ describe("V1.4 任务详情真实成片预览", () => {
       },
       data: data([initial]),
       updateData: (update) => {
-        value.data = update(value.data);
+        const store = update(value.data);
+        value.data = { ...store, tasks: selectTasks(store.taskFacts) };
       },
     });
-    loadStudioTaskDetail.mockResolvedValueOnce(initial).mockResolvedValue({
-      ...failed,
-      sourceAssetId: "imported-video",
-      feeSummary: { settledCredits: 30, reservedCredits: 0, newCredits: 0 },
-    });
+    loadStudioTaskDetail
+      .mockResolvedValueOnce({
+        kind: "replica_pipeline",
+        row: replicaFixture(initial),
+      })
+      .mockResolvedValue({
+        kind: "replica_pipeline",
+        row: replicaFixture({
+          ...failed,
+          sourceAssetId: "imported-video",
+          feeSummary: { settledCredits: 30, reservedCredits: 0, newCredits: 0 },
+        }),
+      });
     useStudio.mockReturnValue(value);
     const view = render(<TaskDetailPage />);
     expect(await screen.findByText("6 积分")).toBeVisible();
@@ -3630,7 +3677,7 @@ describe("V1.4 任务中心列表", () => {
     );
     expect(value.updateData).not.toHaveBeenCalled();
     loadMoreReplicaTasks.mockResolvedValueOnce({
-      items: [queuedTask],
+      items: [replicaFixture(queuedTask)],
       nextCursor: null,
       total: 22,
     });
@@ -3647,7 +3694,13 @@ describe("V1.4 任务中心列表", () => {
       ...value.data.pagination,
       replicaTasks: { nextCursor: null, total: 22 },
     });
-    expect(next.tasks).toEqual([queuedTask]);
+    expect(selectTasks(next.taskFacts)).toEqual([
+      expect.objectContaining({
+        id: queuedTask.id,
+        title: queuedTask.title,
+        status: queuedTask.status,
+      }),
+    ]);
   });
 
   it("普通批次和口播任务使用独立历史游标且按 id 去重追加", async () => {
@@ -3662,13 +3715,14 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreGenerationTasks.mockResolvedValue({
-      batches: [],
-      items: [runningTask, queuedTask],
+      batches: [batchFixture(runningTask), batchFixture(queuedTask)],
       nextCursor: null,
       total: 21,
     });
     loadMoreOralTasks.mockResolvedValue({
-      items: [{ ...doneTask, id: "oral-deep", backendKind: "oral_task" }],
+      items: [
+        oralFixture({ ...doneTask, id: "oral-deep", backendKind: "oral_task" }),
+      ],
       loaded: 21,
       total: 21,
     });
@@ -3680,11 +3734,9 @@ describe("V1.4 任务中心列表", () => {
     );
     const generationUpdate = vi.mocked(value.updateData).mock.calls[0]?.[0];
     const generationData = generationUpdate?.(value.data);
-    expect(generationData?.tasks.map((task) => task.id)).toEqual([
-      queuedTask.id,
-      runningTask.id,
-      doneTask.id,
-    ]);
+    expect(
+      selectTasks(generationData?.taskFacts).map((task) => task.id),
+    ).toEqual([queuedTask.id, runningTask.id, `oral-${doneTask.id}`]);
 
     fireEvent.click(screen.getByRole("button", { name: "加载更多口播任务" }));
     await waitFor(() => expect(loadMoreOralTasks).toHaveBeenCalledWith(20));
@@ -3735,7 +3787,7 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreReplicaTasks.mockResolvedValue({
-      items: [pipelineTask],
+      items: [replicaFixture(pipelineTask)],
       nextCursor: null,
       total: 2,
     });
@@ -3747,7 +3799,7 @@ describe("V1.4 任务中心列表", () => {
     );
     const update = vi.mocked(value.updateData).mock.calls[0]?.[0];
     const updated = update?.(value.data);
-    expect(updated?.tasks).toEqual([
+    expect(selectTasks(updated?.taskFacts)).toEqual([
       expect.objectContaining({
         id: pipelineTask.id,
         backendKind: "replica_pipeline",
@@ -3760,7 +3812,10 @@ describe("V1.4 任务中心列表", () => {
         resultId: "result-page-2",
         credits: { charged: 12, refunded: 0 },
       }),
-      sameTimeTask,
+      expect.objectContaining({
+        id: sameTimeTask.id,
+        submitted: sameTimeTask.submitted,
+      }),
     ]);
   });
 
@@ -3778,6 +3833,7 @@ describe("V1.4 任务中心列表", () => {
       progressStep: 3,
       progressTotal: 5,
       sourceLabel: "视频号",
+      poster: "/poster-later.jpg",
     };
     const linkedBatchStub: StudioTask = {
       id: pipelineTask.id,
@@ -3804,8 +3860,7 @@ describe("V1.4 任务中心列表", () => {
     });
     useStudio.mockReturnValue(value);
     loadMoreGenerationTasks.mockResolvedValue({
-      batches: [],
-      items: [linkedBatchStub],
+      batches: [batchFixture(linkedBatchStub)],
       nextCursor: null,
       total: 2,
     });
@@ -3817,7 +3872,7 @@ describe("V1.4 任务中心列表", () => {
     );
     const update = vi.mocked(value.updateData).mock.calls[0]?.[0];
     const updated = update?.(value.data);
-    expect(updated?.tasks).toEqual([
+    expect(selectTasks(updated?.taskFacts)).toEqual([
       expect.objectContaining({
         id: pipelineTask.id,
         title: pipelineTask.title,

@@ -15,9 +15,10 @@ import { createReviewData, reviewUser } from "./studio/fixtures";
 import * as live from "./studio/live";
 import { StudioWorkspace } from "./studio/StudioWorkspace";
 import { createState } from "./studio/state";
-import type { StudioContextValue, StudioData } from "./studio/types";
+import type { StudioContextValue, StudioStore } from "./studio/types";
 import { TaskRecordsPanel } from "./TaskRecordsPanel";
 import { measureStudio } from "./test/measureStudio";
+import { oralFixture, replicaFixture } from "./test/studioTaskFacts";
 
 vi.mock("./api", async () => {
   const actual = await vi.importActual<typeof import("./api")>("./api");
@@ -44,13 +45,20 @@ vi.mock("./api", async () => {
 });
 
 function TestWorkspace({ children }: { children: ReactElement }) {
-  const [data, updateData] = useState<StudioData>(() => ({
-    ...createReviewData(),
-    tasks: [],
+  const { tasks: _tasks, ...fixture } = createReviewData();
+  const [store, updateData] = useState<StudioStore>(() => ({
+    ...fixture,
     loading: false,
   }));
+  const data = {
+    ...store,
+    tasks: live.selectTasks(store.taskFacts),
+    generationBatches: store.taskFacts?.batches,
+  };
   return (
-    <StudioContext.Provider value={{ data, updateData } as StudioContextValue}>
+    <StudioContext.Provider
+      value={{ data, updateData } as unknown as StudioContextValue}
+    >
       {children}
     </StudioContext.Provider>
   );
@@ -541,17 +549,16 @@ describe("TaskRecordsPanel", () => {
       next_cursor: null,
     });
     const page = await live.loadMoreGenerationTasks();
-    const placeholder = { ...page.items[0], syncUnavailable: true };
+    const placeholder = live.selectTasks({ batches: page.batches })[0];
     const detail = batch({
       credits: { charged_credits: 2, refunded_credits: 1 },
     });
     const initial = {
       ...createReviewData(),
-      generationBatches: [item],
-      tasks: [placeholder],
+      taskFacts: { batches: [item], replicaUnavailable: true },
     };
     const updated = live.updateGenerationBatch(initial, item.id, detail);
-    expect(updated.tasks[0]).toMatchObject({
+    expect(live.selectTasks(updated.taskFacts)[0]).toMatchObject({
       id: "pipeline-1",
       syncUnavailable: true,
       deliverableCount: 2,
@@ -561,17 +568,23 @@ describe("TaskRecordsPanel", () => {
       ...placeholder,
       deliverableCount: 0,
       progressTotal: 5,
-      progress: 2,
+      progressStep: 2,
       status: "running" as const,
     };
     const delivered = live.updateGenerationBatch(
-      { ...initial, tasks: [primary] },
+      {
+        ...initial,
+        taskFacts: {
+          ...initial.taskFacts,
+          replicas: [replicaFixture(primary)],
+        },
+      },
       item.id,
       detail,
     );
-    expect(delivered.tasks[0]).toMatchObject({
+    expect(live.selectTasks(delivered.taskFacts)[0]).toMatchObject({
       status: "running",
-      progress: 2,
+      progressStep: 2,
       progressTotal: 5,
       deliverableCount: 2,
       resultId: "asset-ok",
@@ -582,9 +595,9 @@ describe("TaskRecordsPanel", () => {
       item.id,
       batch({ tasks: [task({ result_asset_id: "new-asset" })] }),
     );
-    expect(replaced.tasks[0]).toMatchObject({
+    expect(live.selectTasks(replaced.taskFacts)[0]).toMatchObject({
       id: "pipeline-1",
-      progress: 2,
+      progressStep: 2,
       resultId: "new-asset",
       credits: { charged: 2, refunded: 1 },
     });
@@ -661,13 +674,14 @@ describe("TaskRecordsPanel", () => {
     });
     const page = await live.loadMoreGenerationTasks();
     const oral = {
-      ...page.items[0],
-      id: "oral",
+      ...live.selectTasks({ batches: page.batches })[0],
+      id: "oral-oral",
+      backendId: "oral",
       backendKind: "oral_task" as const,
       batchId: undefined,
     };
     const replica = {
-      ...page.items[0],
+      ...live.selectTasks({ batches: page.batches })[0],
       id: "replica",
       backendKind: "replica_pipeline" as const,
       batchId: "different",
@@ -675,8 +689,12 @@ describe("TaskRecordsPanel", () => {
     };
     const start = {
       ...createReviewData(),
-      tasks: [...page.items, oral, replica],
-      generationBatches: page.batches,
+      taskFacts: {
+        batches: page.batches,
+        oral: [oralFixture(oral)],
+        replicas: [replicaFixture(replica)],
+        order: ["batch-1", "removed", "other", "oral-oral", "replica"],
+      },
       pagination: { generationTasks: { nextCursor: "next", total: 4 } },
     };
     const renamed = live.updateGenerationBatch(start, "batch-1", {
@@ -684,14 +702,18 @@ describe("TaskRecordsPanel", () => {
     });
     const current = live.updateGenerationBatch(renamed, "removed", null);
     const fresh = {
-      tasks: start.tasks.map((row) => ({
-        ...row,
-        status: "completed" as const,
-      })),
-      generationBatches: page.batches.map((row) => ({
-        ...row,
-        display_name: "轮询返回",
-      })),
+      taskFacts: {
+        batches: page.batches.map((row) => ({
+          ...row,
+          status: "SUCCEEDED",
+          display_name: "轮询返回",
+          progress: { ...row.progress, counts: { succeeded: 2 } },
+          needs_attention_count: 0,
+        })),
+        oral: [{ ...oralFixture(oral), status: "SUCCEEDED" as const }],
+        replicas: [{ ...replicaFixture(replica), status: "DELIVERED" }],
+        replicaUnavailable: false,
+      },
       pagination: {
         generationTasks: { nextCursor: null, total: 3 },
         replicaTasks: { nextCursor: null, total: 1 },
@@ -700,22 +722,23 @@ describe("TaskRecordsPanel", () => {
       errors: [],
     };
     const merged = live.mergeTaskPoll(start, current, fresh);
-    expect(merged.generationBatches?.map((row) => row.display_name)).toEqual([
+    expect(merged.taskFacts?.batches?.map((row) => row.display_name)).toEqual([
       "新名称",
       "轮询返回",
     ]);
-    expect(merged.tasks.map((row) => row.id)).toEqual([
+    expect(live.selectTasks(merged.taskFacts).map((row) => row.id)).toEqual([
       "batch-1",
       "other",
-      "oral",
+      "oral-oral",
       "replica",
     ]);
-    expect(merged.tasks[0].title).toBe("新名称");
-    expect(merged.tasks.slice(1).map((row) => row.status)).toEqual([
-      "completed",
-      "completed",
-      "completed",
-    ]);
+    expect(live.selectTasks(merged.taskFacts)[0].title).toBe("新名称");
+    expect(
+      live
+        .selectTasks(merged.taskFacts)
+        .slice(1)
+        .map((row) => row.status),
+    ).toEqual(["completed", "completed", "completed"]);
     expect(merged.pagination?.generationTasks?.nextCursor).toBe("next");
   });
 
@@ -724,16 +747,19 @@ describe("TaskRecordsPanel", () => {
     const initial = createReviewData();
     vi.spyOn(live, "loadStudioData").mockResolvedValue({
       ...initial,
-      tasks: [],
-      generationBatches: undefined,
+      taskFacts: {},
       pagination: { generationTasks: { nextCursor: null, total: 0 } },
     });
     const first = listItem();
     const second = listItem({ id: "batch-2" });
     const result = {
-      tasks: [],
       errors: [],
-      generationBatches: [first, second],
+      taskFacts: {
+        batches: [first, second],
+        replicas: [],
+        oral: [],
+        replicaUnavailable: false,
+      },
       pagination: {
         generationTasks: { nextCursor: "third", total: 3 },
         replicaTasks: { nextCursor: null, total: 0 },
@@ -765,14 +791,17 @@ describe("TaskRecordsPanel", () => {
     await act(async () =>
       finish({
         ...result,
-        generationBatches: [
-          { ...first, display_name: "旧轮询名称" },
-          {
-            ...second,
-            display_name: "第二批已更新",
-            updated_at: "2026-08-16 10:01:00",
-          },
-        ],
+        taskFacts: {
+          ...result.taskFacts,
+          batches: [
+            { ...first, display_name: "旧轮询名称" },
+            {
+              ...second,
+              display_name: "第二批已更新",
+              updated_at: "2026-08-16 10:01:00",
+            },
+          ],
+        },
       }),
     );
     expect(
@@ -792,6 +821,7 @@ describe("TaskRecordsPanel", () => {
   });
 
   it("工作台收到首屏缺失的新批次时只补列表，继续展示交接详情", async () => {
+    vi.spyOn(live, "loadTaskPreview").mockResolvedValue(undefined);
     const latest = batch({ tasks: [task({ id: "latest" })] });
     vi.mocked(api.getGenerationBatch).mockResolvedValue(latest);
     const initial = createReviewData();
@@ -803,10 +833,12 @@ describe("TaskRecordsPanel", () => {
     };
     vi.spyOn(live, "loadStudioData").mockResolvedValue({
       ...initial,
-      tasks: [row],
-      generationBatches: Array.from({ length: 40 }, (_, index) =>
-        listItem({ id: `old-${index}` }),
-      ),
+      taskFacts: {
+        batches: Array.from({ length: 40 }, (_, index) =>
+          listItem({ id: `old-${index}` }),
+        ),
+        details: [batch({ status: "NEEDS_ATTENTION" })],
+      },
       pagination: {
         generationTasks: { nextCursor: "next-after-40", total: 41 },
       },
@@ -878,6 +910,7 @@ describe("TaskRecordsPanel", () => {
       min_recharge_fen: 100,
       recharge_step_fen: 100,
     });
+    vi.spyOn(live, "loadTaskPreview").mockResolvedValue(undefined);
     const latest = batch({ tasks: [task({ id: "latest" })] });
     vi.mocked(api.getGenerationBatch).mockResolvedValue(latest);
     const initial = createReviewData();
@@ -889,8 +922,7 @@ describe("TaskRecordsPanel", () => {
     };
     const load = vi.spyOn(live, "loadStudioData").mockResolvedValue({
       ...initial,
-      tasks: [row],
-      generationBatches: [listItem()],
+      taskFacts: { batches: [listItem({ status: "NEEDS_ATTENTION" })] },
       loading: false,
     });
     const { tasks: _tasks, ...entities } = initial;
@@ -943,8 +975,7 @@ describe("TaskRecordsPanel", () => {
     );
     const initial = {
       ...createReviewData(),
-      tasks: page.items,
-      generationBatches: page.batches,
+      taskFacts: { batches: page.batches },
       pagination: {
         generationTasks: { nextCursor: page.nextCursor, total: page.total },
       },
@@ -1015,7 +1046,7 @@ describe("TaskRecordsPanel", () => {
       limit: 20,
       cursor: "next",
     });
-    load.mockResolvedValue({ ...initial, tasks: [], generationBatches: [] });
+    load.mockResolvedValue({ ...initial, taskFacts: { batches: [] } });
     fireEvent.click(screen.getByRole("button", { name: "返回新工作台" }));
     await screen.findByRole("button", { name: "历史任务与下载" });
     expect(load).toHaveBeenCalledTimes(2);

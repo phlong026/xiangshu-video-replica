@@ -2,12 +2,12 @@ import type { GenerationRatio, ShotCard } from "./../api";
 import type {
   PersonAssetLoad,
   StudioAsset,
-  StudioData,
   StudioDraft,
   StudioPage,
   StudioPerson,
   StudioScript,
   StudioState,
+  StudioStore,
   StudioTask,
   UploadedSource,
 } from "./types";
@@ -526,9 +526,9 @@ export function sourceDraft(source?: Partial<UploadedSource>) {
 }
 
 export function withUploadedSource(
-  data: StudioData,
+  data: StudioStore,
   { project, asset }: UploadedSource,
-): StudioData {
+): StudioStore {
   return {
     ...data,
     projects: project
@@ -554,11 +554,11 @@ export function replaceAssets(current: StudioAsset[], incoming: StudioAsset[]) {
 }
 
 export function withPersonScenes(
-  current: StudioData,
+  current: StudioStore,
   personId: string,
   result: PersonAssetLoad,
   mode: "open" | "refresh" | "more",
-): StudioData {
+): StudioStore {
   const { assets, loaded, total } = result;
   const scene = (asset: StudioAsset) => asset.source === "人物库场景造型";
   const added = mode === "more" ? newEntries(current.assets, assets) : assets;
@@ -645,7 +645,7 @@ export type ReferenceLimits = {
   maxReferenceAudios?: number;
 };
 
-export function frameAsset(data: StudioData, id?: string) {
+export function frameAsset(data: StudioStore, id?: string) {
   if (!id) return;
   return (
     data.assets.find((asset) => asset.id === id) ??

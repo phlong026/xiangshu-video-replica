@@ -17,7 +17,6 @@ import type {
 import { measureStudio } from "../test/measureStudio";
 import type {
   StudioContextValue,
-  StudioData,
   StudioPublishDraft,
   StudioState,
   StudioVideo,
@@ -605,8 +604,8 @@ function material(
 function StatefulViralPage({ value }: { value: StudioContextValue }) {
   const [data, setData] = useState(value.data);
   const updateData = useCallback(
-    (update: (current: StudioData) => StudioData) =>
-      setData((current) => update(current)),
+    (update: Parameters<StudioContextValue["updateData"]>[0]) =>
+      setData((current) => ({ ...current, ...update(current) })),
     [],
   );
   useStudio.mockReturnValue({
@@ -628,9 +627,9 @@ function StatefulPublishPage({ value }: { value: StudioContextValue }) {
     [value.patchState],
   );
   const updateData = useCallback(
-    (update: (current: StudioData) => StudioData) => {
+    (update: Parameters<StudioContextValue["updateData"]>[0]) => {
       value.updateData(update);
-      setData(update);
+      setData((current) => ({ ...current, ...update(current) }));
     },
     [value.updateData],
   );
@@ -4847,14 +4846,17 @@ describe("V1.4 内容与运营页面", () => {
           poster: "/poster.jpg",
         })),
       ];
-      value.data.tasks = Array.from({ length: size }, (_, i) => ({
-        id: `t${i}`,
-        title: "作品",
-        type: "数字人口播",
-        status: "completed",
-        submitted: "今天",
-        resultId: i === 0 ? "v49" : "v0",
-      }));
+      value.data = {
+        ...value.data,
+        tasks: Array.from({ length: size }, (_, i) => ({
+          id: `t${i}`,
+          title: "作品",
+          type: "数字人口播",
+          status: "completed",
+          submitted: "今天",
+          resultId: i === 0 ? "v49" : "v0",
+        })),
+      };
       useStudio.mockReturnValue(value);
       const view = render(<PublishPage />);
       const title = screen.getByLabelText("发布标题");
@@ -5143,9 +5145,9 @@ describe("V1.4 内容与运营页面", () => {
       ]);
       if (available) {
         const update = vi.mocked(value.updateData).mock.calls.at(-1)?.[0];
-        const next = (update as (data: StudioData) => StudioData)(value.data);
+        const next = update?.(value.data);
         expect(
-          next.assets.find((asset) => asset.id === "historical-video")?.url,
+          next?.assets.find((asset) => asset.id === "historical-video")?.url,
         ).toBe("https://storage.test/material");
       }
       const save = screen.getByRole("button", { name: "保存草稿" });

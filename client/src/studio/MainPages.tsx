@@ -32,20 +32,25 @@ import {
 import { useStudio } from "./context";
 import { LocalPublishAccountsPanel as PublishAccountsPanel } from "./LocalPublishAccountsPanel";
 import {
+  applyTaskEdit,
   cancelStudioTask,
+  detailTask,
   downloadStudioTaskResult,
+  findBatch,
   loadMoreGenerationTasks,
   loadMoreOralTasks,
   loadMoreReplicaTasks,
   loadStudioTaskDetail,
   loadTaskPreview,
   mergeGenerationPage,
+  mergeTaskHistory,
   readVideoDuration,
   removeStudioGenerationTask,
   renameStudioGenerationTask,
   retryStudioTask,
+  studioTask,
   studioVideoFromViral,
-  updateGenerationBatch,
+  updateTaskDetail,
   uploadWorkbenchSourceVideo,
 } from "./live";
 import {
@@ -56,7 +61,6 @@ import {
 } from "./state";
 import {
   isGenerationTask,
-  mergeTaskPages,
   replicaDeliverySyncLabel,
   taskBackendId,
   taskHasDeliverable,
@@ -67,8 +71,8 @@ import type {
   CopyExtractionOptions,
   ReplicaSource,
   StudioAsset,
-  StudioData,
   StudioPage,
+  StudioStore,
   StudioTask,
   StudioVideo,
 } from "./types";
@@ -209,11 +213,12 @@ function StatusCell({ task }: { task: StudioTask }) {
 }
 
 function withTaskResult(
-  current: StudioData,
-  taskId: string,
+  current: StudioStore,
+  task: StudioTask,
   asset: StudioAsset,
   prepend = false,
-): StudioData {
+): StudioStore {
+  const previous = current.taskFacts?.previews?.[task.id];
   const assets = prepend
     ? [asset, ...current.assets.filter((item) => item.id !== asset.id)]
     : current.assets.some((item) => item.id === asset.id)
@@ -222,9 +227,21 @@ function withTaskResult(
   return {
     ...current,
     assets,
-    tasks: current.tasks.map((item) =>
-      item.id === taskId ? { ...item, resultId: asset.id } : item,
-    ),
+    taskFacts: {
+      ...current.taskFacts,
+      previews: {
+        ...current.taskFacts?.previews,
+        [task.id]: {
+          batchId: task.batchId,
+          previous:
+            previous && previous.resultId === task.resultId
+              ? previous.previous
+              : task.resultId,
+          resultId: asset.id,
+          generationTaskId: asset.generationTaskId,
+        },
+      },
+    },
   };
 }
 
@@ -282,7 +299,7 @@ function WorkbenchWorks() {
         notify("请在任务详情保存成片后再发布。");
         return;
       }
-      updateData((current) => withTaskResult(current, task.id, asset, true));
+      updateData((current) => withTaskResult(current, task, asset, true));
       navigate("publishing", { selectedAssetId: asset.id });
     } catch (error) {
       if (request === publishRequest.current)
@@ -1227,23 +1244,18 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
         }
         return;
       }
-      const result =
+      const history =
         source === "oral"
           ? oralPage &&
-            oralPage.loaded < oralPage.total &&
-            (await loadMoreOralTasks(oralPage.loaded))
-          : replicaPage?.nextCursor &&
-            (await loadMoreReplicaTasks(replicaPage.nextCursor));
-      if (!result || !currentAccount()) return;
-      const { items, ...page } = result;
-      updateData((current) =>
-        currentAccount()
-          ? {
-              ...current,
-              tasks: mergeTaskPages([...current.tasks, ...items], "history"),
-              pagination: { ...current.pagination, [`${source}Tasks`]: page },
+            oralPage.loaded < oralPage.total && {
+              oral: await loadMoreOralTasks(oralPage.loaded),
             }
-          : current,
+          : replicaPage?.nextCursor && {
+              replica: await loadMoreReplicaTasks(replicaPage.nextCursor),
+            };
+      if (!history || !currentAccount()) return;
+      updateData((current) =>
+        currentAccount() ? mergeTaskHistory(current, history) : current,
       );
     } catch (cause) {
       if (!currentAccount()) return;
@@ -1292,12 +1304,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
       if (task.backendKind === "generation_batch")
         generationRequest.current += 1;
       updateData((current) =>
-        task.backendKind === "generation_batch"
-          ? updateGenerationBatch(current, taskBackendId(task), null)
-          : {
-              ...current,
-              tasks: current.tasks.filter((item) => item.id !== task.id),
-            },
+        applyTaskEdit(current, task, review ? "hideReview" : "hide"),
       );
       setPendingRemoveId(undefined);
       notify("任务已从列表移除。");
@@ -1324,16 +1331,7 @@ export function TasksPage({ worksOnly = false }: { worksOnly?: boolean }) {
       if (task.backendKind === "generation_batch")
         generationRequest.current += 1;
       updateData((current) =>
-        task.backendKind === "generation_batch"
-          ? updateGenerationBatch(current, taskBackendId(task), {
-              display_name: updated.title,
-            })
-          : {
-              ...current,
-              tasks: current.tasks.map((item) =>
-                item.id === task.id ? { ...item, title: updated.title } : item,
-              ),
-            },
+        applyTaskEdit(current, task, { title: updated.title }),
       );
       setRenamingId(null);
       setRenameDraft("");
@@ -1780,7 +1778,16 @@ export function TaskDetailPage() {
     { key: string; userId: string; replicaRevision?: string } | undefined
   >(undefined);
   detailUserIdRef.current = user.id;
-  const task = data.tasks.find((item) => item.id === state.selectedTaskId);
+  const selected = data.tasks.find((item) => item.id === state.selectedTaskId);
+  const batch =
+    !selected && state.selectedTaskKind === "generation_batch"
+      ? findBatch(data.taskFacts, state.selectedTaskBackendId)
+      : undefined;
+  const task =
+    selected ??
+    (batch && studioTask({ ...batch, replica_pipeline_id: undefined }));
+  const factsRef = useRef(data.taskFacts);
+  factsRef.current = data.taskFacts;
   const replicaRevision = replicaDetailRevision(task);
   const currentResultIdRef = useRef(task?.resultId);
   currentResultIdRef.current = task?.resultId;
@@ -1820,6 +1827,7 @@ export function TaskDetailPage() {
       verifiedDetailRef.current?.replicaRevision === replicaRevision
     )
       return;
+    const start = factsRef.current;
     const requestId = ++detailRequestRef.current;
     const requestedUserId = user.id;
     let active = true;
@@ -1835,16 +1843,9 @@ export function TaskDetailPage() {
         verifiedDetailRef.current = {
           key: detailContextKey as string,
           userId: requestedUserId,
-          replicaRevision: replicaDetailRevision(loaded),
+          replicaRevision: replicaDetailRevision(detailTask(loaded)),
         };
-        updateData((current) => ({
-          ...current,
-          tasks: current.tasks.some((item) => item.id === loaded.id)
-            ? current.tasks.map((item) =>
-                item.id === loaded.id ? loaded : item,
-              )
-            : [...current.tasks, loaded],
-        }));
+        updateData((current) => updateTaskDetail(current, loaded, start));
         setDetailLoad({ key: detailContextKey, status: "ready" });
       })
       .catch((cause: unknown) => {
@@ -1921,7 +1922,7 @@ export function TaskDetailPage() {
         setPreviewLoad({ key: requestedContext, status: "idle" });
         return;
       }
-      updateData((current) => withTaskResult(current, requestedTask.id, asset));
+      updateData((current) => withTaskResult(current, requestedTask, asset));
       setPreviewLoad({ key: requestedContext, status: "ready", asset });
     } catch (cause) {
       if (
@@ -2103,7 +2104,7 @@ export function TaskDetailPage() {
         delivery: undefined,
         saved: true,
       };
-      updateData((current) => withTaskResult(current, task.id, asset, true));
+      updateData((current) => withTaskResult(current, task, asset, true));
       setPreviewLoad({
         key: context,
         status: preview ? "ready" : "error",

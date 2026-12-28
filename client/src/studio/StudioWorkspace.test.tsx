@@ -11,6 +11,11 @@ import { Profiler, StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GenerationPriceQuote, ViralVideoItem } from "../api";
 import { measureStudio } from "../test/measureStudio";
+import {
+  batchFixture,
+  replicaFixture,
+  taskFactsFixture,
+} from "../test/studioTaskFacts";
 import { createReviewData, createReviewState, reviewUser } from "./fixtures";
 import {
   constrainReferenceVideoPrompt,
@@ -20,7 +25,12 @@ import {
 import { StudioWorkspace } from "./StudioWorkspace";
 import * as studioState from "./state";
 import { createState } from "./state";
-import type { StudioContextValue, StudioData, StudioState } from "./types";
+import type {
+  StudioContextValue,
+  StudioData,
+  StudioState,
+  TaskFacts,
+} from "./types";
 
 // 恢复爆款列表后会挂载滚动分页观察器，jsdom 需要提供浏览器边界替身。
 vi.stubGlobal(
@@ -93,6 +103,7 @@ const live = vi.hoisted(() => ({
     replacement: "人物置换",
   },
   loadStudioData: vi.fn(),
+  loadStudioTaskDetail: vi.fn(),
   loadMoreReplicaTasks: vi.fn(),
   readAudioDuration: vi.fn(async (): Promise<number> => 42),
   studioAssetFromMaterial: vi.fn((item: Record<string, unknown>) => ({
@@ -114,7 +125,7 @@ const live = vi.hoisted(() => ({
   loadPersonAssets: vi.fn(),
   loadProjectDraft: vi.fn(),
   reloadTasks: vi.fn(
-    async (): Promise<{ tasks: unknown[] }> => ({ tasks: [] }),
+    async (): Promise<{ taskFacts: TaskFacts }> => ({ taskFacts: {} }),
   ),
   reloadStats: vi.fn(async (): Promise<unknown> => null),
   // C7 云端草稿：默认无草稿/空列表，具体用例再覆盖。
@@ -827,6 +838,59 @@ describe("V1.4 workspace integration", () => {
     window.history.replaceState(null, "", "/#studio/workbench");
   });
 
+  it("深链详情先于首屏返回时保留列表和三路分页", async () => {
+    const first = createReviewData().tasks[0];
+    const row = { ...batchFixture({ ...first, id: "detail" }), stale: false };
+    const pagination = {
+      generationTasks: { nextCursor: "g", total: 21 },
+      replicaTasks: { nextCursor: "r", total: 21 },
+      oralTasks: { loaded: 1, total: 21 },
+    };
+    let finish!: () => void;
+    live.loadStudioData.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () =>
+          resolve({
+            people: [],
+            assets: [],
+            materials: [],
+            videos: [],
+            projects: [],
+            errors: [],
+            loading: false,
+            stats: null,
+            taskFacts: { batches: [batchFixture({ ...first, id: "list" })] },
+            pagination,
+          });
+      }),
+    );
+    live.loadStudioTaskDetail.mockResolvedValueOnce({
+      kind: "generation_batch",
+      row,
+    });
+    render(
+      <StudioWorkspace
+        currentUser={reviewUser}
+        initialState={{
+          ...createState("task-detail"),
+          selectedTaskId: row.id,
+          selectedTaskBackendId: row.id,
+          selectedTaskKind: "generation_batch",
+        }}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        currentExtractionContext().data.tasks.map((task) => task.id),
+      ).toEqual(["detail"]),
+    );
+    await act(async () => finish());
+    expect(
+      currentExtractionContext().data.tasks.map((task) => task.id),
+    ).toEqual(["list", "detail"]);
+    expect(currentExtractionContext().data.pagination).toEqual(pagination);
+  });
+
   it.each([
     ["A→B", "成功"],
     ["A→B", "失败"],
@@ -840,7 +904,11 @@ describe("V1.4 workspace integration", () => {
     const accountB = { ...reviewUser, id: "account-b" };
     const page = {
       items: [
-        { ...createReviewData().tasks[0], id: "late", title: "迟到的任务" },
+        replicaFixture({
+          ...createReviewData().tasks[0],
+          id: "late",
+          title: "迟到的任务",
+        }),
       ],
       nextCursor: null,
       total: 21,
@@ -1030,7 +1098,7 @@ describe("V1.4 workspace integration", () => {
   it.each(["viral", "viral-detail"] as const)(
     "旧书签的 %s 深链恢复对应爆款页面",
     (page) => {
-      const reviewData = createReviewData();
+      const reviewData = { ...createReviewData() };
       window.history.replaceState(
         null,
         "",
@@ -1317,7 +1385,7 @@ describe("V1.4 workspace integration", () => {
   });
 
   it("侧边栏恢复任务列表，显示进行中数量并直接进入任务页面", () => {
-    const reviewData = createReviewData();
+    const reviewData = { ...createReviewData() };
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -1359,7 +1427,7 @@ describe("V1.4 workspace integration", () => {
     expect(tasks).toHaveAttribute("aria-current", "page");
   });
   it("任务详情与人物子页把对象和返回位置写入可恢复 URL", async () => {
-    const reviewData = createReviewData();
+    const reviewData = { ...createReviewData() };
     reviewData.tasks = [
       {
         ...reviewData.tasks[0],
@@ -1461,7 +1529,7 @@ describe("V1.4 workspace integration", () => {
   ])(
     "发布页 $entry 通过任务详情交接新成片并更新发布预览",
     ({ entry, hasSelection, inTools }) => {
-      const reviewData = createReviewData();
+      const reviewData = { ...createReviewData() };
       reviewData.assets = [
         {
           id: "publish-old-result",
@@ -1559,7 +1627,7 @@ describe("V1.4 workspace integration", () => {
   );
 
   it("普通导航清除旧详情返回位置且每个详情入口写入当前来源", () => {
-    const reviewData = createReviewData();
+    const reviewData = { ...createReviewData() };
     reviewData.tasks = [
       {
         ...reviewData.tasks[0],
@@ -1758,7 +1826,11 @@ describe("V1.4 workspace integration", () => {
   });
 
   it("工作台用已加载的进行中任务显示进度条，点击后进入任务列表", async () => {
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(<StudioWorkspace currentUser={reviewUser} />);
 
     const works = screen.getByRole("region", { name: "我的成片" });
@@ -1790,10 +1862,14 @@ describe("V1.4 workspace integration", () => {
       errors: [],
       loading: false,
       stats: null,
-      tasks: [runningTask],
+      taskFacts: { batches: [batchFixture(runningTask)] },
     });
     live.reloadTasks.mockResolvedValue({
-      tasks: [{ ...runningTask, status: "completed" as const, progress: 100 }],
+      taskFacts: {
+        batches: [
+          batchFixture({ ...runningTask, status: "completed", progress: 100 }),
+        ],
+      },
     });
 
     render(
@@ -1810,7 +1886,7 @@ describe("V1.4 workspace integration", () => {
       await vi.advanceTimersByTimeAsync(20_000);
     });
 
-    expect(live.reloadTasks).toHaveBeenCalledWith(reviewUser, [runningTask]);
+    expect(live.reloadTasks).toHaveBeenCalledWith(reviewUser);
     // "已完成" appears as both the filter tab and the refreshed row status.
     expect(screen.getAllByText("已完成")).toHaveLength(2);
     expect(screen.queryByText("生成中 45%")).not.toBeInTheDocument();
@@ -5837,7 +5913,11 @@ describe("视频生成（C2 独立创作）", () => {
 
   it("口播确认弹窗可改作品名并随任务提交", async () => {
     api.createOralTask.mockResolvedValue({ id: "oral-1", status: "QUEUED" });
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -5868,7 +5948,11 @@ describe("视频生成（C2 独立创作）", () => {
         quote_expires_at: Math.floor(Date.now() / 1000) + 300,
         max_credits: 500,
       });
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -5889,7 +5973,11 @@ describe("视频生成（C2 独立创作）", () => {
 
   it("文案口播关闭字幕时不提交供应商字幕配置", async () => {
     api.createOralTask.mockResolvedValue({ id: "oral-1", status: "QUEUED" });
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -5909,7 +5997,11 @@ describe("视频生成（C2 独立创作）", () => {
 
   it("文案口播开启字幕时提交供应商原生字幕配置", async () => {
     api.createOralTask.mockResolvedValue({ id: "oral-1", status: "QUEUED" });
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -5948,7 +6040,11 @@ describe("视频生成（C2 独立创作）", () => {
       updatedAt: freshUpdatedAt(),
       revision: 1,
     });
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(<StudioWorkspace currentUser={reviewUser} />);
 
     fireEvent.click(await screen.findByRole("button", { name: RESTORE }));
@@ -5978,7 +6074,11 @@ describe("视频生成（C2 独立创作）", () => {
 
   it("旧本地音频快照按文案报价，确认费用后仅提交 TTS", async () => {
     api.createOralTask.mockResolvedValue({ id: "oral-1", status: "QUEUED" });
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     const initial = createReviewState("oral");
     // 模拟旧版本持久化快照：活动页面类型已不再允许该入口。
     initial.page = "oral-audio" as typeof initial.page;
@@ -6025,7 +6125,11 @@ describe("视频生成（C2 独立创作）", () => {
           resolveTask = resolve;
         }),
     );
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -6069,7 +6173,11 @@ describe("视频生成（C2 独立创作）", () => {
           resolveTask = resolve;
         }),
     );
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -6106,7 +6214,11 @@ describe("视频生成（C2 独立创作）", () => {
     api.createOralTask
       .mockRejectedValueOnce(new Error("提交结果未知，请安全重试。"))
       .mockRejectedValueOnce(new Error("提交结果仍未知，请继续安全重试。"));
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -6151,7 +6263,11 @@ describe("视频生成（C2 独立创作）", () => {
           resolveTask = resolve;
         }),
     );
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -6196,7 +6312,11 @@ describe("视频生成（C2 独立创作）", () => {
           resolveTask = resolve;
         }),
     );
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     const view = render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -6240,7 +6360,11 @@ describe("视频生成（C2 独立创作）", () => {
           resolveTasks.push(resolve);
         }),
     );
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     const state = createReviewState("oral");
     const view = render(
       <StudioWorkspace currentUser={reviewUser} initialState={state} />,
@@ -6287,7 +6411,11 @@ describe("视频生成（C2 独立创作）", () => {
           resolveTask = resolve;
         }),
     );
-    live.loadStudioData.mockResolvedValue(createReviewData());
+    const { tasks, ...fixture } = createReviewData();
+    live.loadStudioData.mockResolvedValue({
+      ...fixture,
+      taskFacts: taskFactsFixture(tasks),
+    });
     const view = render(
       <StudioWorkspace
         currentUser={reviewUser}
@@ -6339,12 +6467,12 @@ describe("视频生成（C2 独立创作）", () => {
       status: "running",
       progress: 40,
       submitted: "2026-09-06 12:00:00",
-    };
+    } as const;
     live.loadStudioData
       .mockResolvedValueOnce(emptyStudioData)
       .mockResolvedValue({
         ...emptyStudioData,
-        tasks: [runningTask],
+        taskFacts: { batches: [batchFixture(runningTask)] },
       });
     render(<StudioWorkspace currentUser={reviewUser} />);
     await openVideoPage();

@@ -73,43 +73,10 @@ export function mergeReplicaTask(
   };
 }
 
-export function mergeReplicaRefresh(previous: StudioTask, next: StudioTask) {
-  const sameBatch = previous.batchId === next.batchId;
-  if (next.syncUnavailable && !isReplicaPrimary(next)) {
-    // 仅收到批次页时，可补同一批的交付，但不能替主任务改绑。
-    if (sameBatch) {
-      return {
-        ...next,
-        ...previous,
-        deliverableCount: next.deliverableCount ?? previous.deliverableCount,
-        resultId: next.resultId ?? previous.resultId,
-        credits: next.credits ?? previous.credits,
-        poster: previous.poster ?? next.poster,
-        syncUnavailable: true,
-      };
-    }
-    if (isReplicaPrimary(previous))
-      return { ...previous, syncUnavailable: true };
-  }
-  const prior = sameBatch ? previous : undefined;
-  const sameProject =
-    next.projectId === undefined || next.projectId === previous.projectId;
-  return {
-    ...prior,
-    ...next,
-    sourceAssetId:
-      next.sourceAssetId ?? (sameProject ? previous.sourceAssetId : undefined),
-    sourceFrameAssetId:
-      next.sourceFrameAssetId ??
-      (sameProject ? previous.sourceFrameAssetId : undefined),
-    feeSummary: next.feeSummary ?? prior?.feeSummary,
-  };
-}
-
 /** 首屏保留服务端的同时间顺序，历史翻页按 ID 稳定排列。 */
 export function mergeTaskPages(
   tasks: StudioTask[],
-  source: "initial" | "history",
+  source: "initial" | "history" | "poll",
 ) {
   const pipelines = new Map<string, StudioTask>();
   const linked = new Map<string, StudioTask>();
@@ -134,6 +101,7 @@ export function mergeTaskPages(
     const batch = pipeline?.batchId ? batches.get(pipeline.batchId) : undefined;
     merged.set(id, pipeline ? mergeReplicaTask(pipeline, batch) : task);
   }
+  if (source === "poll") return [...merged.values()];
   return [...merged.values()].sort((left, right) => {
     const byTime =
       (Date.parse(right.submitted) || 0) - (Date.parse(left.submitted) || 0);

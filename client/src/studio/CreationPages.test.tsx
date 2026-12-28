@@ -2826,7 +2826,9 @@ describe("V1.4 创作页面", () => {
       saved: true,
     });
     useStudio.mockImplementation(function useVideoWorkspace() {
-      const [data, updateData] = useState(value.data);
+      const [data, setData] = useState(value.data);
+      const updateData: StudioContextValue["updateData"] = (update) =>
+        setData((current) => ({ ...current, ...update(current) }));
       return { ...value, data, updateData };
     });
 

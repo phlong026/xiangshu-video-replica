@@ -83,6 +83,7 @@ import {
   reloadStats,
   reloadTasks,
   type ScriptExtractionResult,
+  selectTasks,
   studioAssetFromMaterial,
 } from "./live";
 import {
@@ -135,6 +136,7 @@ import type {
   StudioDraft,
   StudioPage,
   StudioState,
+  StudioStore,
   StudioTask,
 } from "./types";
 import { Button, Empty, Hint, Icon, Media, StudioDialog } from "./ui";
@@ -255,12 +257,11 @@ function videoQuoteInput(
   };
 }
 
-const emptyData: StudioData = {
+const emptyData: StudioStore = {
   people: [],
   assets: [],
   materials: [],
   videos: [],
-  tasks: [],
   projects: [],
   errors: [],
   loading: true,
@@ -442,20 +443,35 @@ export function StudioWorkspace({
       window.history.replaceState(null, "", studioHashForState(state));
     }
   }, [state]);
-  const [data, setData] = useState<StudioData>(() =>
-    review && reviewData ? reviewData : emptyData,
+  const fixture = review ? reviewData : undefined;
+  const initialStore = () => {
+    if (!fixture) return emptyData;
+    const { tasks: _tasks, generationBatches: _batches, ...initial } = fixture;
+    return initial;
+  };
+  const [store, setData] = useState<StudioStore>(initialStore);
+  const tasks = useMemo(
+    () => selectTasks(store.taskFacts, fixture?.tasks),
+    [store.taskFacts, fixture?.tasks],
   );
+  const data: StudioData = {
+    ...store,
+    tasks,
+    generationBatches: store.taskFacts?.batches,
+  };
   if (workspace.accountId !== currentUser.id) {
     const next = createState(state.page);
     // 换号后清空内容，但正在手动写稿的用户可以继续在同一输入框编辑。
     if (state.page === "copy" && hasCopyResult(state.draft.script))
       next.draft.script.resultKind = "manual";
     setWorkspace(createStudioWorkspaceState(currentUser.id, next));
-    setData(review && reviewData ? reviewData : emptyData);
+    setData(initialStore());
   }
   // 任务轮询在定时器闭包里读取最新任务清单（含「加载更多」出来的历史任务）。
-  const dataRef = useRef(data);
-  dataRef.current = data;
+  const dataRef = useRef(store);
+  dataRef.current = store;
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
   const [revision, setRevision] = useState<{
     preserveTasksFor?: typeof workspace;
   }>({});
@@ -1454,9 +1470,9 @@ export function StudioWorkspace({
     let active = true;
     const options = { includeViral: true, readHomepage };
     const entitiesOnly = revision.preserveTasksFor === workspace;
-    const start = dataRef.current.generationBatches;
+    const start = dataRef.current.taskFacts;
     setData((previous) => ({ ...previous, loading: true }));
-    const coreLoad = entitiesOnly
+    const coreLoad: Promise<StudioStore> = entitiesOnly
       ? loadStudioEntities(options)
       : loadStudioData(workspaceUser, options);
     void coreLoad
@@ -1464,8 +1480,14 @@ export function StudioWorkspace({
         if (active)
           setData((previous) => {
             // 刷新期间发生翻页或批次操作时，列表、投影和分页一起保留。
+            const detailFirst =
+              !entitiesOnly &&
+              !start &&
+              previous.taskFacts &&
+              !previous.taskFacts.batches &&
+              result.taskFacts;
             const preserveTasks =
-              entitiesOnly || previous.generationBatches !== start;
+              entitiesOnly || (previous.taskFacts !== start && !detailFirst);
             return {
               ...emptyData,
               ...result,
@@ -1474,9 +1496,21 @@ export function StudioWorkspace({
                 result.assets,
                 restoredAssetsRef.current,
               ),
+              ...(detailFirst && {
+                taskFacts: {
+                  ...mergeTaskPoll(
+                    { ...previous, taskFacts: start },
+                    previous,
+                    {
+                      taskFacts: detailFirst,
+                      pagination: result.pagination,
+                    },
+                  ).taskFacts,
+                  order: undefined,
+                },
+              }),
               ...(preserveTasks && {
-                tasks: previous.tasks,
-                generationBatches: previous.generationBatches,
+                taskFacts: previous.taskFacts,
                 pagination: {
                   ...result.pagination,
                   generationTasks: previous.pagination?.generationTasks,
@@ -1490,7 +1524,7 @@ export function StudioWorkspace({
       .catch((cause: unknown) => {
         if (active)
           setData((previous) => ({
-            ...(entitiesOnly || previous.generationBatches !== start
+            ...(entitiesOnly || previous.taskFacts !== start
               ? previous
               : emptyData),
             loading: false,
@@ -1523,20 +1557,16 @@ export function StudioWorkspace({
       running = true;
       retryWallet();
       const start = dataRef.current;
-      const tasks = reloadTasks(currentUser, start.tasks).then(async (page) => {
+      const tasks = reloadTasks(currentUser).then(async (page) => {
         if (!current()) return;
         const stale = await refreshStaleTasks(
-          dataRef.current.tasks,
-          page.tasks,
+          tasksRef.current,
+          selectTasks(page.taskFacts),
+          page.taskFacts.replicaUnavailable,
         );
         if (!current()) return;
         setData((previous) =>
-          current()
-            ? mergeTaskPoll(start, previous, {
-                ...page,
-                tasks: [...page.tasks, ...stale],
-              })
-            : previous,
+          current() ? mergeTaskPoll(start, previous, page, stale) : previous,
         );
       });
       const stats = reloadStats().then((result) => {

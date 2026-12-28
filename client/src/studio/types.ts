@@ -1,10 +1,14 @@
 import type {
+  BatchDelivery,
   CurrentUser,
+  GenerationBatch,
   GenerationBatchListItem,
   GenerationVersion,
   IndependentCapabilities,
+  OralTaskRecord,
   OralVoiceLanguage,
   Project,
+  ReplicaPipelineListItem,
   ReplicaPipelineStatus,
   SavedPromptItem,
   ScriptFromAudioTask,
@@ -277,7 +281,43 @@ export type PersonAssetLoad = {
   total: number;
 };
 
-export type StudioData = {
+export type ReplicaFact = (ReplicaPipelineListItem | ReplicaPipelineStatus) & {
+  delivery?: ReplicaPipelineStatus["delivery"];
+  stageDetail?: ReplicaPipelineStatus["stageDetail"];
+  feeSummary?: ReplicaPipelineStatus["feeSummary"];
+  syncUnavailable?: boolean;
+  detailDelivery?: boolean;
+};
+
+// 精简交付缺少子任务 ID，只用于成片投影，列表保留原始归档和成本字段。
+export type BatchFact = (GenerationBatch | GenerationBatchListItem) & {
+  delivery?: BatchDelivery;
+};
+
+export type TaskFacts = {
+  batches?: (GenerationBatchListItem & { delivery?: BatchDelivery })[];
+  replicas?: ReplicaFact[];
+  oral?: OralTaskRecord[];
+  // 深链接或面板刷新后仍在任务中心展示的批次，与当前列表按 ID 互斥。
+  details?: BatchFact[];
+  replicaUnavailable?: boolean;
+  // 轮询保持已展示任务的位置，只记录顺序，不复制任务字段。
+  order?: string[];
+  history?: boolean;
+  previews?: Record<
+    string,
+    {
+      batchId?: string | null;
+      previous?: string;
+      resultId: string;
+      generationTaskId?: string;
+    }
+  >;
+  hiddenReviewIds?: string[];
+};
+
+export type StudioStore = {
+  taskFacts?: TaskFacts;
   people: StudioPerson[];
   assets: StudioAsset[];
   /** 素材库图片（视频生成页首帧/尾帧/参考素材的素材库选择来源）。 */
@@ -285,9 +325,6 @@ export type StudioData = {
   videos: StudioVideo[];
   /** 独立的人工精选集合，普通榜单/解析结果不能替换它。 */
   homepageVideos?: StudioVideo[];
-  tasks: StudioTask[];
-  /** 批次原始顺序与完整字段。复刻主任务折叠后仍可在历史面板查阅关联批次。 */
-  generationBatches?: GenerationBatchListItem[];
   projects: Project[];
   errors: string[];
   loading: boolean;
@@ -300,6 +337,10 @@ export type StudioData = {
     replicaTasks?: { nextCursor: string | null; total: number };
     oralTasks?: { loaded: number; total: number };
   };
+};
+export type StudioData = StudioStore & {
+  readonly tasks: readonly StudioTask[];
+  readonly generationBatches?: readonly GenerationBatchListItem[];
 };
 export type StudioScript = {
   resultKind?: "extracted" | "rewritten" | "manual";
@@ -512,7 +553,11 @@ export type StudioContextValue = {
     options?: { persistNow?: boolean },
   ) => void;
   patchState: (patch: Partial<StudioState>) => void;
-  updateData: (update: (data: StudioData) => StudioData) => void;
+  updateData: (
+    update: (
+      data: StudioStore,
+    ) => StudioStore & { tasks?: never; generationBatches?: never },
+  ) => void;
   notify: (message: string) => void;
   openPicker: (kind: PickerKind) => void;
   openLive: (

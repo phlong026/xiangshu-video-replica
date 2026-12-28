@@ -54,7 +54,6 @@ import {
   type OralVoiceRecord,
   type Project,
   putMaterial,
-  type ReplicaPipelineStatus,
   readAnalysisPayload,
   renameGenerationBatch,
   renameReplicaPipeline,
@@ -80,8 +79,6 @@ import { createDraft } from "./state";
 import {
   currentBatchResult,
   hasGenerationResultSource,
-  isReplicaPrimary,
-  mergeReplicaRefresh,
   mergeReplicaTask,
   mergeTaskPages,
   replicaSubmissionReviewLabel,
@@ -90,18 +87,21 @@ import {
   taskNeedsRefresh,
 } from "./taskResults";
 import type {
+  BatchFact,
   PersonAssetLoad,
+  ReplicaFact,
   StudioAsset,
   StudioAvatar,
-  StudioData,
   StudioDraft,
   StudioPerson,
   StudioScript,
   StudioStats,
+  StudioStore,
   StudioTask,
   StudioVideo,
   StudioViralTiming,
   StudioVoice,
+  TaskFacts,
   UploadedSource,
 } from "./types";
 import { readAppliedOptimization } from "./usePromptOptimization";
@@ -918,48 +918,6 @@ export const CREATION_KIND_LABELS: Record<string, StudioTask["type"]> = {
   replacement: "人物置换",
 };
 
-/** MATERIAL-PERF-D（P1-3）：任务清单是否无实质变化（id/名称/状态/进度/提交时间/积分去向一致）。
- * 任务轮询据此在无变化时返回原 data 引用，避免每 20s 全树重渲染。 */
-export function sameTasks(a: StudioTask[], b: StudioTask[]): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((task, index) => {
-    const other = b[index];
-    if (!other) return false;
-    return (
-      task.id === other.id &&
-      task.projectId === other.projectId &&
-      task.sourceAssetId === other.sourceAssetId &&
-      task.batchId === other.batchId &&
-      task.resultId === other.resultId &&
-      task.title === other.title &&
-      task.status === other.status &&
-      task.backendStatus === other.backendStatus &&
-      task.submissionUncertain === other.submissionUncertain &&
-      task.canRegenerate === other.canRegenerate &&
-      task.quantity === other.quantity &&
-      task.progress === other.progress &&
-      task.progressLabel === other.progressLabel &&
-      task.updatedAt === other.updatedAt &&
-      task.syncUnavailable === other.syncUnavailable &&
-      task.sourceFrameAssetId === other.sourceFrameAssetId &&
-      task.feeSummary?.settledCredits === other.feeSummary?.settledCredits &&
-      task.feeSummary?.reservedCredits === other.feeSummary?.reservedCredits &&
-      task.failure?.code === other.failure?.code &&
-      task.firstFrame?.checkedCount === other.firstFrame?.checkedCount &&
-      task.firstFrame?.generatedCount === other.firstFrame?.generatedCount &&
-      task.firstFrame?.passedCount === other.firstFrame?.passedCount &&
-      task.firstFrame?.candidatesVersionId ===
-        other.firstFrame?.candidatesVersionId &&
-      task.deliverableCount === other.deliverableCount &&
-      task.submitted === other.submitted &&
-      // 退回金额可能比状态晚一拍落账；不比较它，轮询会一直沿用旧引用，
-      // 失败卡片就永远停在「还没退」。
-      task.credits?.charged === other.credits?.charged &&
-      task.credits?.refunded === other.credits?.refunded
-    );
-  });
-}
-
 /** 服务端批次的积分去向 → 任务上的精简形状；旧服务端没有该字段时保持 undefined。 */
 function taskCredits(
   credits: { charged_credits: number; refunded_credits: number } | undefined,
@@ -979,9 +937,7 @@ function batchDelivery(batch: BatchDelivery) {
   };
 }
 
-function studioTask(
-  batch: GenerationBatchListItem | GenerationBatch,
-): StudioTask {
+export function studioTask(batch: BatchFact): StudioTask {
   const item = "created_at" in batch ? batch : undefined;
   const pipelineId = item?.replica_pipeline_id || undefined;
   return {
@@ -989,7 +945,7 @@ function studioTask(
     backendKind: pipelineId ? "replica_pipeline" : "generation_batch",
     backendId: pipelineId || batch.id,
     backendStatus: batch.status,
-    ...batchDelivery(batch),
+    ...batchDelivery(batch.delivery ?? batch),
     projectId: batch.project_id,
     title: batch.display_name?.trim() || batch.project_name || batch.id,
     type: CREATION_KIND_LABELS[batch.creation_kind] ?? "视频生成",
@@ -1009,9 +965,7 @@ const REPLICA_SOURCE_LABELS: Record<string, string> = {
   upload: "本地上传",
 };
 
-function replicaTask(
-  pipeline: Omit<ReplicaPipelineStatus, "awaitingSince">,
-): StudioTask {
+function replicaTask(pipeline: ReplicaFact): StudioTask {
   const reviewLabel = replicaSubmissionReviewLabel(pipeline);
   const progress = pipeline.progress ?? {
     step: 0,
@@ -1024,6 +978,7 @@ function replicaTask(
     backendKind: "replica_pipeline",
     backendId: pipeline.id,
     backendStatus: pipeline.status,
+    ...(pipeline.syncUnavailable && { syncUnavailable: true }),
     batchId: pipeline.batchId,
     canRegenerate: pipeline.canRegenerate,
     quantity: pipeline.quantity,
@@ -1115,7 +1070,7 @@ export async function removeStudioGenerationTask(
   await deleteGenerationBatch(taskBackendId(task));
 }
 
-async function loadGenerationTasks(previous: StudioTask[] = []) {
+async function loadGenerationTasks() {
   // The authenticated server scope includes delegated project tasks; filtering
   // by creator here would silently hide work the current customer can access.
   const [batchResult, replicaResult] = await Promise.allSettled([
@@ -1128,30 +1083,18 @@ async function loadGenerationTasks(previous: StudioTask[] = []) {
   const page = batchResult.status === "fulfilled" ? batchResult.value : empty;
   const replicaPage =
     replicaResult.status === "fulfilled" ? replicaResult.value : empty;
-  const items = mergeTaskPages(
-    [...replicaPage.items, ...page.items],
-    "initial",
-  );
   const errors: string[] = [];
   if (batchResult.status === "rejected")
     errors.push(`读取任务失败：${errorText(batchResult.reason)}`);
-  if (replicaResult.status === "rejected") {
+  if (replicaResult.status === "rejected")
     errors.push(`读取复刻任务失败：${errorText(replicaResult.reason)}`);
-    for (const task of items)
-      if (task.backendKind === "replica_pipeline") task.syncUnavailable = true;
-    // 无关联批次的复刻主任务只能从上一轮保留，不能凭空推断终态。
-    const known = new Set(items.map((task) => task.id));
-    for (const task of previous) {
-      if (task.backendKind === "replica_pipeline" && !known.has(task.id))
-        items.push({ ...task, syncUnavailable: true });
-    }
-  }
   return {
-    items,
-    generationBatches:
+    batches:
       batchResult.status === "fulfilled"
         ? batchResult.value.batches
         : undefined,
+    replicas: replicaPage.items,
+    replicaUnavailable: replicaResult.status === "rejected",
     generationTasks: { nextCursor: page.nextCursor, total: page.total },
     replicaTasks: {
       nextCursor: replicaPage.nextCursor,
@@ -1162,14 +1105,14 @@ async function loadGenerationTasks(previous: StudioTask[] = []) {
 }
 
 /** 首屏按组重试。轮询整轮失败时保留旧数据，单边失败时仍接收另一边的新结果。 */
-async function loadTasks(previous?: StudioTask[]) {
+async function loadTasks(poll = false) {
   const [generationResult, oralResult] = await Promise.allSettled(
-    previous
-      ? [loadGenerationTasks(previous), loadMoreOralTasks()]
+    poll
+      ? [loadGenerationTasks(), loadMoreOralTasks()]
       : [retryOnce(loadGenerationTasks), retryOnce(loadMoreOralTasks)],
   );
   if (
-    previous &&
+    poll &&
     generationResult.status === "rejected" &&
     oralResult.status === "rejected"
   ) {
@@ -1186,8 +1129,12 @@ async function loadTasks(previous?: StudioTask[]) {
   if (oralResult.status === "rejected")
     errors.push(`读取口播任务失败：${errorText(oralResult.reason)}`);
   return {
-    tasks: [...(generation?.items ?? []), ...(oral?.items ?? [])],
-    generationBatches: generation?.generationBatches,
+    taskFacts: {
+      batches: generation?.batches,
+      replicas: generation?.replicas,
+      replicaUnavailable: generation?.replicaUnavailable,
+      oral: oral?.items,
+    } satisfies TaskFacts,
     errors,
     pagination: {
       generationTasks: generation?.generationTasks ?? {
@@ -1200,11 +1147,8 @@ async function loadTasks(previous?: StudioTask[]) {
   };
 }
 
-export async function reloadTasks(
-  _currentUser: CurrentUser,
-  previous: StudioTask[] = [],
-) {
-  return loadTasks(previous);
+export async function reloadTasks(_currentUser: CurrentUser) {
+  return loadTasks(true);
 }
 
 /** 每轮最多补刷几条翻页加载出来的进行中任务，避免历史很多时一次打出一串请求。 */
@@ -1213,74 +1157,27 @@ const STALE_TASK_REFRESH_LIMIT = 10;
 /** 轮询只取第一页；「加载更多」出来的旧任务若仍在进行中，按 ID 逐条补刷（FIX-07），
  * 否则它们会永远停在旧状态。单条失败静默跳过，下一轮再试。 */
 export async function refreshStaleTasks(
-  previous: StudioTask[],
-  refreshed: StudioTask[],
-): Promise<StudioTask[]> {
+  previous: readonly StudioTask[],
+  refreshed: readonly StudioTask[],
+  replicaUnavailable = false,
+) {
   const refreshedIds = new Set(refreshed.map((task) => task.id));
-  const requests: Promise<StudioTask>[] = [];
+  const requests: Promise<TaskDetail>[] = [];
   for (const task of previous) {
     if (
       !task.backendKind ||
+      (replicaUnavailable && task.backendKind === "replica_pipeline") ||
       refreshedIds.has(task.id) ||
       !taskNeedsRefresh(task)
     )
       continue;
-    requests.push(
-      loadStudioTaskDetail(task.backendKind, taskBackendId(task)).then(
-        (detail) => ({
-          // 复刻可能已重做且尚未绑定批次。旧交付只允许由轮询合并时按批次继承。
-          ...(task.backendKind !== "replica_pipeline" && task),
-          ...detail,
-          syncUnavailable: false,
-          // 详情接口没有列表口径的提交时间与提交者。
-          submitted: task.submitted,
-          createdByUserId: task.createdByUserId,
-        }),
-      ),
-    );
+    requests.push(loadStudioTaskDetail(task.backendKind, taskBackendId(task)));
     if (requests.length === STALE_TASK_REFRESH_LIMIT) break;
   }
   const results = await Promise.allSettled(requests);
   return results.flatMap((result) =>
     result.status === "fulfilled" ? [result.value] : [],
   );
-}
-
-/** 合并轮询结果：已知任务原位更新、保持既有排序，新出现的任务放到最前。 */
-export function mergePolledTasks(
-  previous: StudioTask[],
-  refreshed: StudioTask[],
-): StudioTask[] {
-  // 单轮只有一页更新。只索引这页，历史记录只走一遍，跨页同 id 仍逐条更新。
-  const linked = new Set<string>();
-  const byId = new Map<string, StudioTask>();
-  for (const next of refreshed) {
-    byId.set(next.id, next);
-    if (next.backendKind === "replica_pipeline" && next.batchId)
-      linked.add(next.batchId);
-  }
-  const unseen = new Set(byId.keys());
-  const history: StudioTask[] = [];
-  for (const task of previous) {
-    if (
-      task.backendKind === "generation_batch" &&
-      linked.has(task.batchId || taskBackendId(task))
-    )
-      continue;
-    const next = byId.get(task.id);
-    if (next) unseen.delete(task.id);
-    if (
-      next?.backendKind !== "replica_pipeline" ||
-      task.backendKind !== "replica_pipeline"
-    ) {
-      history.push(next ?? task);
-      continue;
-    }
-    history.push(mergeReplicaRefresh(task, next));
-  }
-  return unseen.size
-    ? refreshed.filter((task) => unseen.has(task.id)).concat(history)
-    : history;
 }
 
 /** Workbench quick upload: create a project, PUT the raw video to cloud
@@ -1414,26 +1311,97 @@ export async function loadMoreGenerationTasks(cursor?: string) {
   );
   const batches = Array.isArray(page.items) ? page.items : [];
   return {
-    items: batches.map(studioTask),
     batches,
     nextCursor: typeof page.next_cursor === "string" ? page.next_cursor : null,
     total: page.total ?? batches.length,
   };
 }
 
-function mergeGenerationBatches(
-  first: GenerationBatchListItem[],
-  tail: GenerationBatchListItem[],
+function projectReplica(row: ReplicaFact) {
+  const task = replicaTask(row);
+  const delivery = row.delivery?.id === row.batchId ? row.delivery : undefined;
+  if (delivery) return mergeReplicaTask(task, batchDelivery(delivery));
+  // 同批详情与复刻失联时，由关联批次提供最新交付计数。
+  if (row.detailDelivery || row.syncUnavailable)
+    task.deliverableCount = undefined;
+  return task;
+}
+
+/** 只有这里把服务端事实转换成任务中心的展示行。 */
+export function selectTasks(
+  facts: TaskFacts = {},
+  review?: readonly StudioTask[],
 ) {
+  let rows: StudioTask[];
+  if (review) {
+    rows = review.filter((task) => !facts.hiddenReviewIds?.includes(task.id));
+  } else {
+    const replicas = (facts.replicas ?? []).map(projectReplica);
+    const generation = (facts.batches ?? []).map((row) => {
+      const task = studioTask(row);
+      if (facts.replicaUnavailable && row.replica_pipeline_id)
+        task.syncUnavailable = true;
+      return task;
+    });
+    const oral = (facts.oral ?? []).map(oralTask);
+    const combined = [
+      ...replicas,
+      ...generation,
+      ...(facts.details ?? []).map(studioTask),
+    ];
+    rows =
+      facts.history && !facts.order
+        ? mergeTaskPages([...combined, ...oral], "history")
+        : mergeTaskPages(combined, facts.order ? "poll" : "initial").concat(
+            oral,
+          );
+    if (facts.order) {
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      const known: StudioTask[] = [];
+      for (const id of facts.order) {
+        const row = byId.get(id);
+        if (row) known.push(row);
+        byId.delete(id);
+      }
+      rows = [...byId.values(), ...known];
+    }
+  }
+  if (!facts.previews) return rows;
+  const sources = new Map(
+    [...(facts.batches ?? []), ...(facts.details ?? [])].map((row) => [
+      row.id,
+      row.tasks,
+    ]),
+  );
+  return rows.map((task) => {
+    const preview = facts.previews?.[task.id];
+    if (
+      !preview ||
+      preview.batchId !== task.batchId ||
+      preview.previous !== task.resultId
+    )
+      return task;
+    const source = task.batchId && sources.get(task.batchId);
+    if (
+      preview.generationTaskId &&
+      source &&
+      currentBatchResult(source)?.id !== preview.generationTaskId
+    )
+      return task;
+    return { ...task, resultId: preview.resultId };
+  });
+}
+
+function appendRows<T extends { id: string }>(first: T[], tail: T[]) {
   const seen = new Set(first.map((item) => item.id));
   return [...first, ...tail.filter((item) => !seen.has(item.id))];
 }
 
-// 保留请求期间改动的行。删除的行不再出现，其余首屏记录仍按原顺序更新。
+// 只索引活动页，留住请求期间改名、隐藏或更新的行。
 function reconcilePollRows<T extends { id: string }>(
-  start: T[],
-  current: T[],
-  fresh: T[],
+  start: T[] = [],
+  current: T[] = [],
+  fresh: T[] = [],
 ) {
   if (start === current) return fresh;
   const before = new Map(start.map((row) => [row.id, row]));
@@ -1445,65 +1413,225 @@ function reconcilePollRows<T extends { id: string }>(
   });
 }
 
-export function mergeTaskPoll(
-  start: StudioData,
-  current: StudioData,
-  page: Awaited<ReturnType<typeof reloadTasks>>,
-) {
-  const fresh = reconcilePollRows(start.tasks, current.tasks, page.tasks);
-  const tasks = mergePolledTasks(current.tasks, fresh);
-  const previous = current.generationBatches;
-  const batches =
-    page.generationBatches &&
-    reconcilePollRows(
-      start.generationBatches ?? [],
-      previous ?? [],
-      page.generationBatches,
-    );
-  if (
-    sameTasks(current.tasks, tasks) &&
-    batches?.every(
-      (batch, index) =>
-        batch.id === previous?.[index]?.id &&
-        batch.updated_at === previous[index].updated_at,
-    ) !== false
-  )
-    return current;
+function refreshReplica(previous: ReplicaFact, next: ReplicaFact): ReplicaFact {
+  const sameProject =
+    next.projectId === undefined || next.projectId === previous.projectId;
+  const sameBatch = next.batchId === previous.batchId;
+  const prior = sameProject ? previous.stageDetail : undefined;
+  const stageDetail = next.stageDetail;
   return {
-    ...current,
-    tasks,
-    generationBatches: batches
-      ? mergeGenerationBatches(batches, previous ?? [])
-      : previous,
-    pagination:
-      batches && !previous
-        ? {
-            ...current.pagination,
-            generationTasks: page.pagination.generationTasks,
-          }
-        : current.pagination,
+    ...next,
+    sourceFrameAssetId:
+      next.sourceFrameAssetId ??
+      (sameProject ? previous.sourceFrameAssetId : undefined),
+    stageDetail:
+      stageDetail?.sourceAssetId || !prior?.sourceAssetId
+        ? stageDetail
+        : { ...stageDetail, sourceAssetId: prior.sourceAssetId },
+    ...(sameBatch && {
+      syncUnavailable: next.syncUnavailable ?? previous.syncUnavailable,
+      delivery: next.delivery ?? previous.delivery,
+      detailDelivery: next.detailDelivery ?? previous.detailDelivery,
+      feeSummary: next.feeSummary ?? previous.feeSummary,
+    }),
   };
 }
 
-/** 仅历史面板保留批次行，任务中心继续按主任务折叠。 */
+export function findBatch(
+  facts: TaskFacts | undefined,
+  id: string | undefined,
+) {
+  return (
+    facts?.batches?.find((row) => row.id === id) ??
+    facts?.details?.find((row) => row.id === id)
+  );
+}
+
+function findDetail(facts: TaskFacts, { kind, row }: TaskDetail) {
+  if (kind === "generation_batch") return findBatch(facts, row.id);
+  const rows = kind === "oral_task" ? facts.oral : facts.replicas;
+  return rows?.find((item) => item.id === row.id);
+}
+
+export function mergeTaskPoll(
+  start: StudioStore,
+  current: StudioStore,
+  page: { taskFacts: TaskFacts; pagination: StudioStore["pagination"] },
+  stale: TaskDetail[] = [],
+) {
+  const before = start.taskFacts ?? {};
+  const old = current.taskFacts ?? {};
+  const fresh = page.taskFacts;
+  // 只比较首屏，避免无变化时遍历和重建全部历史任务。
+  const unchanged = <T>(
+    rows: T[] | undefined,
+    incoming: T[] | undefined,
+    merge?: (old: T, row: T) => T,
+  ) =>
+    !incoming ||
+    incoming.every((row, index) => {
+      const previous = rows?.[index];
+      if (row === previous) return true;
+      return (
+        previous !== undefined &&
+        JSON.stringify(previous) ===
+          JSON.stringify(merge ? merge(previous, row) : row)
+      );
+    });
+  if (
+    !stale.length &&
+    !fresh.replicaUnavailable &&
+    !old.replicaUnavailable &&
+    (!fresh.batches || old.batches) &&
+    unchanged(old.batches, fresh.batches) &&
+    unchanged(old.oral, fresh.oral) &&
+    unchanged(old.replicas, fresh.replicas, refreshReplica)
+  )
+    return current;
+  // 详情页可以引入首屏之外的批次，删除或改名后同样要拒绝旧轮询。
+  const removed = new Set<string>();
+  if (before.details !== old.details && before.details?.length) {
+    for (const row of before.details) removed.add(row.id);
+    for (const row of old.batches ?? []) removed.delete(row.id);
+    for (const row of old.details ?? []) removed.delete(row.id);
+  }
+  const batches = reconcilePollRows(
+    before.batches,
+    old.batches,
+    fresh.batches,
+  ).filter((row) => !removed.has(row.id));
+  const replicas = reconcilePollRows(
+    before.replicas,
+    old.replicas,
+    fresh.replicas,
+  );
+  const oral = reconcilePollRows(before.oral, old.oral, fresh.oral);
+  const previous = new Map(old.replicas?.map((row) => [row.id, row]));
+  const listed = new Set(batches.map((row) => row.id));
+  const nextReplicas = appendRows(replicas, old.replicas ?? []).map((row) => {
+    const prior = previous.get(row.id);
+    const updated = prior && prior !== row ? refreshReplica(prior, row) : row;
+    if (updated.batchId && listed.has(updated.batchId) && updated.delivery)
+      return {
+        ...updated,
+        delivery: undefined,
+        detailDelivery: true,
+        syncUnavailable: fresh.replicaUnavailable || updated.syncUnavailable,
+      };
+    return fresh.replicaUnavailable
+      ? { ...updated, syncUnavailable: true }
+      : updated;
+  });
+  const prior = old.order ?? selectTasks(old).map((row) => row.id);
+  const known = new Set(prior);
+  const added = selectTasks({ batches, replicas, oral }).flatMap((row) =>
+    known.has(row.id) ? [] : [row.id],
+  );
+  const facts: TaskFacts = {
+    ...old,
+    batches: fresh.batches
+      ? appendRows(batches, old.batches ?? [])
+      : old.batches,
+    replicas: nextReplicas,
+    oral: appendRows(oral, old.oral ?? []),
+    replicaUnavailable: fresh.replicaUnavailable,
+    order: added.length ? [...added, ...prior] : prior,
+  };
+  if (facts.details && batches.length) {
+    facts.details = facts.details.filter((row) => !listed.has(row.id));
+  }
+  let next: StudioStore = {
+    ...current,
+    taskFacts: facts,
+    pagination:
+      fresh.batches && !old.batches
+        ? {
+            ...current.pagination,
+            generationTasks: page.pagination?.generationTasks,
+          }
+        : current.pagination,
+  };
+  for (const detail of stale) {
+    if (
+      before !== old &&
+      findDetail(before, detail) !== findDetail(old, detail)
+    )
+      continue;
+    next = updateTaskDetail(next, detail);
+  }
+  return next;
+}
+
+export function mergeTaskHistory(
+  data: StudioStore,
+  page:
+    | { oral: Awaited<ReturnType<typeof loadMoreOralTasks>> }
+    | { replica: Awaited<ReturnType<typeof loadMoreReplicaTasks>> },
+): StudioStore {
+  const facts = data.taskFacts ?? {};
+
+  return {
+    ...data,
+    taskFacts: {
+      ...facts,
+      order: undefined,
+      history: true,
+      ...("oral" in page
+        ? { oral: appendRows(facts.oral ?? [], page.oral.items) }
+        : {
+            replicas: appendRows<ReplicaFact>(
+              page.replica.items,
+              facts.replicas ?? [],
+            ),
+          }),
+    },
+    pagination: {
+      ...data.pagination,
+      ...("oral" in page
+        ? { oralTasks: { loaded: page.oral.loaded, total: page.oral.total } }
+        : {
+            replicaTasks: {
+              nextCursor: page.replica.nextCursor,
+              total: page.replica.total,
+            },
+          }),
+    },
+  };
+}
+
 export function mergeGenerationPage(
-  data: StudioData,
+  data: StudioStore,
   page: Awaited<ReturnType<typeof loadMoreGenerationTasks>>,
   mode: "append" | "replace" | "refresh",
 ) {
-  const previous = data.generationBatches ?? [];
+  const facts = data.taskFacts ?? {};
+  const previous = facts.batches ?? [];
   const append = mode === "append";
-  const generationBatches = append
-    ? mergeGenerationBatches(previous, page.batches)
+  const batches = append
+    ? appendRows(previous, page.batches)
     : mode === "refresh"
-      ? mergeGenerationBatches(page.batches, previous)
+      ? appendRows(page.batches, previous)
       : page.batches;
+  const ids = new Set(batches.map((row) => row.id));
   return {
     ...data,
-    generationBatches,
-    tasks: append
-      ? mergeTaskPages([...data.tasks, ...page.items], "history")
-      : mergePolledTasks(data.tasks, page.items),
+    taskFacts: {
+      ...facts,
+      batches,
+      replicas: facts.replicas?.map((row) =>
+        row.batchId && ids.has(row.batchId) && row.delivery
+          ? { ...row, delivery: undefined, detailDelivery: true }
+          : row,
+      ),
+      details: (mode === "replace"
+        ? appendRows(previous, facts.details ?? [])
+        : facts.details
+      )?.filter((row) => !ids.has(row.id)),
+      order: append
+        ? undefined
+        : (facts.order ?? selectTasks(facts).map((task) => task.id)),
+      history: append,
+    },
     pagination: {
       ...data.pagination,
       generationTasks:
@@ -1514,109 +1642,198 @@ export function mergeGenerationPage(
   };
 }
 
+/** 页面只提交已经确认的操作，列表、深链和复刻关联由这里一起更新。 */
+export function applyTaskEdit(
+  data: StudioStore,
+  task: StudioTask,
+  edit: "hide" | "hideReview" | { title: string },
+): StudioStore {
+  const facts = data.taskFacts ?? {};
+  const id = taskBackendId(task);
+  if (edit === "hideReview") {
+    const hiddenReviewIds = [...(facts.hiddenReviewIds ?? []), task.id];
+    return { ...data, taskFacts: { ...facts, hiddenReviewIds } };
+  }
+  if (task.backendKind === "generation_batch")
+    return updateGenerationBatch(
+      data,
+      id,
+      edit === "hide" ? null : { display_name: edit.title },
+    );
+  if (edit === "hide") {
+    const oral = facts.oral?.filter((row) => row.id !== id);
+    return { ...data, taskFacts: { ...facts, oral } };
+  }
+  const rename = <T extends BatchFact>(row: T) =>
+    "replica_pipeline_id" in row && row.replica_pipeline_id === task.id
+      ? { ...row, display_name: edit.title }
+      : row;
+  const batches = facts.batches?.map(rename);
+  const details = facts.details?.map(rename);
+  const replicas = facts.replicas?.map((row) =>
+    row.id === task.id ? { ...row, title: edit.title } : row,
+  );
+  return { ...data, taskFacts: { ...facts, batches, details, replicas } };
+}
+
 /** 当前详情只覆盖同批次的运行字段，保留列表专有的项目、创建者和复刻关联。 */
 export function updateGenerationBatch(
-  data: StudioData,
+  data: StudioStore,
   id: string,
-  change: GenerationBatch | { display_name: string | null } | null,
-): StudioData {
-  const batches = data.generationBatches;
-  const item = batches?.find((row) => row.id === id);
-  const updated =
-    item &&
-    change &&
-    ("progress" in change
-      ? {
-          ...item,
-          status: change.status,
-          progress: change.progress,
-          tasks: change.tasks,
-          credits: change.credits ?? item.credits,
-          needs_attention_count: change.progress.counts.needs_attention,
-          has_results: change.tasks.some(hasGenerationResultSource),
-        }
-      : { ...item, display_name: change.display_name });
+  change:
+    | GenerationBatch
+    | BatchDelivery
+    | { display_name: string | null }
+    | null,
+): StudioStore {
+  const facts = data.taskFacts ?? {};
   const detail = change && "progress" in change ? change : undefined;
-  const projection = updated
-    ? studioTask(updated)
-    : detail && studioTask(detail);
+  const update = <T extends BatchFact>(row: T) => {
+    if (row.id !== id) return [row];
+    if (!change) return [];
+    if (!("progress" in change))
+      return [{ ...row, display_name: change.display_name }];
+    if (!("status" in change)) return [{ ...row, delivery: change }];
+    return [
+      {
+        ...row,
+        delivery: undefined,
+        status: change.status,
+        progress: change.progress,
+        tasks: change.tasks,
+        credits: change.credits ?? row.credits,
+        needs_attention_count: change.progress.counts.needs_attention,
+        has_results: change.tasks.some(hasGenerationResultSource),
+      },
+    ];
+  };
+  const batches = facts.batches?.flatMap(update);
+  const details = facts.details?.flatMap(update);
+  const hasBatch =
+    batches?.some((row) => row.id === id) ||
+    details?.some((row) => row.id === id);
   return {
     ...data,
-    generationBatches: batches?.flatMap((row) =>
-      row.id !== id ? [row] : updated ? [updated] : [],
-    ),
-    tasks: data.tasks.flatMap((row) => {
-      const replica =
-        row.backendKind === "replica_pipeline" && row.batchId === id;
-      if (
-        !replica &&
-        (row.backendKind !== "generation_batch" || taskBackendId(row) !== id)
-      )
-        return [row];
-      if (isReplicaPrimary(row)) {
-        if (!detail || !projection) return [row];
-        // 主任务决定当前阶段，同批新详情决定可交付数量和成片，旧结果可能已被替换。
-        return [
-          {
-            ...mergeReplicaTask(row, projection),
-            deliverableCount: projection.deliverableCount,
-            resultId: projection.resultId,
-            credits: projection.credits ?? row.credits,
-          },
-        ];
-      }
-      if (!change) return [];
-      if (projection) {
-        if (updated) return [{ ...row, ...projection }];
-        return [
-          {
-            ...row,
-            ...projection,
-            id: row.id,
-            backendId: row.backendId,
-            backendKind: row.backendKind,
-            title: change.display_name ?? row.title,
-            submitted: row.submitted,
-            credits: projection.credits ?? row.credits,
-          },
-        ];
-      }
-      return [{ ...row, title: change.display_name ?? row.title }];
-    }),
+    taskFacts: {
+      ...facts,
+      batches,
+      details,
+      replicas: detail
+        ? facts.replicas?.map((row) =>
+            row.batchId === id
+              ? {
+                  ...row,
+                  delivery: hasBatch ? undefined : detail,
+                  detailDelivery: true,
+                }
+              : row,
+          )
+        : facts.replicas,
+    },
   };
+}
+
+export function updateTaskDetail(
+  data: StudioStore,
+  detail: TaskDetail,
+  start?: TaskFacts,
+): StudioStore {
+  const facts = data.taskFacts ?? {};
+  const id = detail.row.id;
+  const order = facts.order ?? selectTasks(facts).map((row) => row.id);
+  const displayId = detail.kind === "oral_task" ? `oral-${id}` : id;
+  const nextOrder = order.includes(displayId) ? order : [...order, displayId];
+  if (detail.kind === "generation_batch") {
+    if (findBatch(facts, id))
+      return updateGenerationBatch(data, id, detail.row);
+    const next = {
+      ...data,
+      taskFacts: {
+        ...facts,
+        order: nextOrder,
+        details: [detail.row, ...(facts.details ?? [])],
+      },
+    };
+    return facts.replicas?.some((row) => row.batchId === id)
+      ? updateGenerationBatch(next, id, detail.row)
+      : next;
+  }
+  if (detail.kind === "oral_task") {
+    const previous = facts.oral?.find((row) => row.id === id);
+    const row = previous
+      ? { ...detail.row, created_at: previous.created_at }
+      : detail.row;
+    return {
+      ...data,
+      taskFacts: {
+        ...facts,
+        order: nextOrder,
+        oral: appendRows([row], facts.oral ?? []),
+      },
+    };
+  }
+  const previous = facts.replicas?.find((row) => row.id === id);
+  const initial = start?.replicas?.find((row) => row.id === id);
+  const row = {
+    ...(previous ? refreshReplica(previous, detail.row) : detail.row),
+    syncUnavailable: false,
+  };
+  if (start && previous && previous.title !== initial?.title)
+    row.title = previous.title;
+  const next = {
+    ...data,
+    taskFacts: {
+      ...facts,
+      order: nextOrder,
+      replicas: appendRows<ReplicaFact>([row], facts.replicas ?? []),
+    },
+  };
+  const delivery = row.delivery;
+  if (delivery && delivery.id === row.batchId)
+    return updateGenerationBatch(next, delivery.id, delivery);
+  return next;
 }
 
 export async function loadMoreReplicaTasks(cursor?: string) {
   const page = await listReplicaPipelines(
     cursor ? { limit: 20, cursor } : { limit: 20 },
   );
-  return { ...page, items: page.items.map(replicaTask) };
+  return page;
 }
 
 export async function loadMoreOralTasks(offset = 0) {
   const page = await listOralTasksPage({ limit: 20, offset });
   return {
-    items: page.items.map(oralTask),
+    items: page.items,
     loaded: offset + page.items.length,
     total: page.total ?? offset + page.items.length,
   };
 }
 
+export type TaskDetail =
+  | { kind: "generation_batch"; row: GenerationBatch }
+  | { kind: "oral_task"; row: OralTaskRecord }
+  | { kind: "replica_pipeline"; row: ReplicaFact };
+
 export async function loadStudioTaskDetail(
-  kind: "generation_batch" | "oral_task" | "replica_pipeline",
+  kind: TaskDetail["kind"],
   id: string,
-): Promise<StudioTask> {
-  if (kind === "oral_task") return oralTask(await getOralTask(id));
+): Promise<TaskDetail> {
+  if (kind === "oral_task") return { kind, row: await getOralTask(id) };
   if (kind === "generation_batch")
-    return studioTask(await getGenerationBatch(id));
-  const pipeline = await fetchReplicaPipeline(id, true);
-  const task = replicaTask(pipeline);
-  if (!pipeline.batchId) return task;
-  const batch =
-    pipeline.delivery?.id === pipeline.batchId
-      ? pipeline.delivery
-      : await getGenerationBatch(pipeline.batchId);
-  return mergeReplicaTask(task, batchDelivery(batch));
+    return { kind, row: await getGenerationBatch(id) };
+  const row = await fetchReplicaPipeline(id, true);
+  if (!row.batchId || row.delivery?.id === row.batchId) return { kind, row };
+  return {
+    kind,
+    row: { ...row, delivery: await getGenerationBatch(row.batchId) },
+  };
+}
+
+export function detailTask(detail: TaskDetail) {
+  if (detail.kind === "oral_task") return oralTask(detail.row);
+  if (detail.kind === "generation_batch") return studioTask(detail.row);
+  return projectReplica(detail.row);
 }
 
 export async function retryStudioTask(task: StudioTask): Promise<void> {
@@ -1745,15 +1962,14 @@ async function retryOnce<T>(factory: () => Promise<T>): Promise<T> {
 export async function loadStudioData(
   _currentUser: CurrentUser,
   options: Parameters<typeof loadStudioEntities>[0] = {},
-): Promise<StudioData> {
+): Promise<StudioStore> {
   const [taskData, entities] = await Promise.all([
     loadTasks(),
     loadStudioEntities(options),
   ]);
   return {
     ...entities,
-    tasks: taskData.tasks,
-    generationBatches: taskData.generationBatches,
+    taskFacts: taskData.taskFacts,
     errors: [...entities.errors, ...taskData.errors],
     pagination: { ...entities.pagination, ...taskData.pagination },
   };
@@ -1764,7 +1980,7 @@ export async function loadStudioEntities(
     includeViral?: boolean;
     readHomepage?: typeof loadViralVideos;
   } = {},
-): Promise<Omit<StudioData, "tasks" | "generationBatches">> {
+): Promise<Omit<StudioStore, "taskFacts">> {
   const results = await Promise.allSettled([
     retryOnce(loadProjects),
     retryOnce(loadPeople),
