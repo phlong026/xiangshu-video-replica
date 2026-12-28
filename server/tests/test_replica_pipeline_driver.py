@@ -905,6 +905,8 @@ def test_child_finishes_between_observation_and_backoff(
             rp.wake_for_completed_task(
                 child, project_id=active.project_id, task_id=task_id if notify_current else "old"
             )
+            if notify_current:
+                rp.wake_for_completed_task(child, project_id=active.project_id, task_id=task_id)
             assert rp.acquire_replica_pipeline(child, worker_id="other") is None
         return result
 
@@ -918,6 +920,35 @@ def test_child_finishes_between_observation_and_backoff(
         assert next_lease and next_lease.id == key and next_lease.attempt == lease.attempt + 1
     else:
         assert next_lease is None
+
+
+def test_child_notification_after_committed_backoff(dsn: str) -> None:
+    with psycopg.connect(dsn) as raw:
+        biz = BusinessConnection.postgres(raw)
+        biz.execute("DELETE FROM replica_pipeline_tasks")
+        key = _seed(biz, status=rp.STATUS_IMPORTING, slot="after-poll")
+        _seed_open_import_subtask(biz, key, status="RUNNING")
+        lease = rp.acquire_replica_pipeline(biz, worker_id="parent")
+        assert lease and lease.id == key
+        rp.set_next_poll(biz, lease)
+
+    with psycopg.connect(dsn) as raw:
+        child = BusinessConnection.postgres(raw)
+        assert rp.acquire_replica_pipeline(child, worker_id="early") is None
+        task_id = f"imp-{key}"
+        assert (
+            child.execute(
+                "UPDATE viral_import_tasks SET status='SUCCEEDED' WHERE id=%s", (task_id,)
+            ).rowcount
+            == 1
+        )
+        raw.commit()
+        assert rp.wake_for_completed_task(child, project_id=lease.project_id, task_id=task_id) == 1
+        assert rp.wake_for_completed_task(child, project_id=lease.project_id, task_id=task_id) == 0
+
+    with psycopg.connect(dsn) as raw:
+        next_lease = rp.acquire_replica_pipeline(BusinessConnection.postgres(raw), worker_id="next")
+        assert next_lease and next_lease.id == key and next_lease.attempt == lease.attempt + 1
 
 
 def test_source_wake_respects_fallback_review_lease_and_suspension(biz: BusinessConnection) -> None:
