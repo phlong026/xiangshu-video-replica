@@ -1375,7 +1375,7 @@ def test_event_notification_failure_does_not_undo_billing(
         _event_enqueue(BusinessConnection.postgres(raw))
     assert "生成任务唤醒失败" in caplog.text
     assert "模拟通知失败" not in caplog.text
-    with pg_transaction() as raw:
+    with psycopg.connect(fair_state) as raw:
         assert raw.execute("SELECT status FROM generation_tasks").fetchall() == [("PENDING",)]
         assert raw.execute("SELECT type FROM wallet_transactions").fetchall() == [("RESERVE",)]
 
