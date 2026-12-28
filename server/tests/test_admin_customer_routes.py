@@ -3581,18 +3581,27 @@ def _seed_refundable_opening() -> None:
 
 
 def _probe_refund_permissions(client: TestClient, template: str) -> tuple[int, int, int]:
+    from app.admin_refund_routes import router as refund_router
+
+    client.app.include_router(refund_router)
     _seed_refundable_opening()
     actor = "auditor_u" if template == "auditor" else "admin_u"
     if actor == "admin_u":
         with psycopg.connect(_t23_dsn()) as conn:
-            conn.execute("UPDATE users SET admin_template=%s WHERE id=%s", (template, actor))
+            if template == "super_admin":
+                conn.execute("UPDATE users SET is_super_admin=1 WHERE id=%s", (actor,))
+            else:
+                conn.execute("UPDATE users SET admin_template=%s WHERE id=%s", (template, actor))
     session = _admin_session(client, actor)
     me = client.get("/api/control/admin/session").json()["actor"]
     assert me["template"] == template
-    assert ("funds.write" in me["permissions"]) == (template == "finance")
+    allowed = template in {"finance", "operations", "super_admin"}
+    assert ("funds.write" in me["permissions"]) == allowed
+    adjustment_id = "missing"
 
     def refund(endpoint: str) -> int:
-        return client.post(
+        nonlocal adjustment_id
+        response = client.post(
             f"/api/control/customers/{CUSTOMER_USER_ID}/{endpoint}",
             headers={**session, IDEMPOTENCY_KEY_HEADER: f"key-{uuid.uuid4()}"},
             json={
@@ -3603,15 +3612,47 @@ def _probe_refund_permissions(client: TestClient, template: str) -> tuple[int, i
                 "source_document_ref": f"test-{endpoint}",
                 "original_recharge_order_no": f"OPENING-{CUSTOMER_USER_ID}",
             },
-        ).status_code
+        )
+        if response.status_code == 201:
+            adjustment_id = response.json()["adjustment_id"]
+        return response.status_code
 
     adjustment = refund("adjustments")
     source_refund = refund("source-refunds")
+    execution = client.post(
+        f"/api/control/refunds/{adjustment_id}/execution",
+        headers={**session, IDEMPOTENCY_KEY_HEADER: f"key-{uuid.uuid4()}"},
+        json={
+            "confirm": True,
+            "reason": "隔离退付登记",
+            "channel": "wechat_manual",
+            "provider_ref": "fixture",
+        },
+    )
+    assert execution.status_code == (200 if allowed else 403)
+    balance = 34 if allowed else 50
+    assert _wallet_balance(CUSTOMER_USER_ID) == (balance, 0)
+    assert _fetch_one(
+        """SELECT remaining_credits,
+                  (SELECT count(*) FROM admin_adjustments WHERE target_user_id=l.user_id),
+                  (SELECT count(*) FROM admin_refund_allocations WHERE credit_lot_id=l.id),
+                  (SELECT count(*) FROM recharge_orders WHERE user_id=l.user_id),
+                  (SELECT count(*) FROM refund_executions WHERE adjustment_id=%s)
+           FROM billing_credit_lots l WHERE id=%s""",
+        (adjustment_id, f"opening-charge-{CUSTOMER_USER_ID}"),
+    ) == ((balance, 2, 2, 2, 1) if allowed else (balance, 0, 0, 2, 0))
     return adjustment, source_refund, len(_ledger_rows(CUSTOMER_USER_ID, "REFUND"))
 
 
 @pytest.mark.parametrize(
-    ("template", "expected"), [("finance", (201, 201, 2)), ("auditor", (403, 403, 0))]
+    ("template", "expected"),
+    [
+        ("finance", (201, 201, 2)),
+        ("operations", (201, 201, 2)),
+        ("super_admin", (201, 201, 2)),
+        ("auditor", (403, 403, 0)),
+        ("content", (403, 403, 0)),
+    ],
 )
 def test_refund_permissions_across_routes(
     client: TestClient, template: str, expected: tuple[int, int, int]
