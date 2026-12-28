@@ -168,10 +168,10 @@ def observe_generation(
     detail["generation"] = generation_detail
     _save(conn, lease.id, detail)
     if deliverable >= expected:
-        _advance(conn, lease, rp.STATUS_DELIVERED, rp.STAGE_DELIVER)
+        rp.advance_status(conn, lease, rp.STATUS_DELIVERED)
         return ADVANCED
     # 收口但未达交付：待人工选择（重生成/接受部分/转手动）。
-    _advance(conn, lease, rp.STATUS_NEEDS_REVIEW_SETTLED, rp.STAGE_GENERATE)
+    rp.advance_status(conn, lease, rp.STATUS_NEEDS_REVIEW_SETTLED)
     return ADVANCED
 
 
@@ -186,7 +186,7 @@ def observe_settled_recovery(
     deliverable = deliverable_count(conn, row)
     expected = _expected_quantity(row)
     if deliverable >= expected:
-        _advance(conn, lease, rp.STATUS_DELIVERED, rp.STAGE_DELIVER)
+        rp.advance_status(conn, lease, rp.STATUS_DELIVERED)
         return ADVANCED
     return WAITING
 
@@ -385,14 +385,4 @@ def _save(conn: BusinessConnection, pipeline_id: str, detail: dict[str, object])
     conn.execute(
         "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
         (json.dumps(detail, ensure_ascii=False), pipeline_id),
-    )
-
-
-def _advance(
-    conn: BusinessConnection, lease: rp.ReplicaPipelineLease, status: str, stage: str
-) -> None:
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(kind="completed", next_status=status, next_stage=stage),
     )

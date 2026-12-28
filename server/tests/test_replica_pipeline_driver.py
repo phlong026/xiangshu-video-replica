@@ -224,17 +224,7 @@ def test_advance_follows_transition_table_and_rejects_illegal(biz: BusinessConne
     pipeline_id = _seed(biz, slot="trans")
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease is not None and lease.id == pipeline_id
-    rp.advance_status(
-        biz,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_IMPORTING,
-            next_stage=rp.STAGE_IMPORT,
-            sub_task_id="imp-1",
-            sub_task_column="import_task_id",
-        ),
-    )
+    rp.advance_status(biz, lease, rp.STATUS_IMPORTING, sub_task_id="imp-1")
     row = biz.execute(
         "SELECT status, stage, import_task_id, locked_by FROM replica_pipeline_tasks WHERE id = %s",
         (pipeline_id,),
@@ -247,14 +237,25 @@ def test_advance_follows_transition_table_and_rejects_illegal(biz: BusinessConne
     lease2 = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease2 is not None
     with pytest.raises(rp.ReplicaPipelineError) as excinfo:
-        rp.advance_status(
-            biz,
-            lease2,
-            decision=rp.AdvanceDecision(
-                kind="completed", next_status=rp.STATUS_COMPOSING, next_stage=rp.STAGE_COMPOSE
-            ),
-        )
+        rp.advance_status(biz, lease2, rp.STATUS_COMPOSING)
     assert excinfo.value.code == "REPLICA_PIPELINE_ILLEGAL_TRANSITION"
+
+
+def test_advance_rejects_failure_and_unrelated_reference(biz: BusinessConnection) -> None:
+    pipeline_id = _seed(biz, status=rp.STATUS_ANALYZING, slot="wrong-target")
+    lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
+    assert lease is not None and lease.id == pipeline_id
+    for status in (rp.STATUS_FAILED, rp.STATUS_SCRIPT_VERSIONING):
+        with pytest.raises(rp.ReplicaPipelineError) as excinfo:
+            rp.advance_status(biz, lease, status, sub_task_id="unrelated")
+        assert excinfo.value.code == "REPLICA_PIPELINE_ADVANCE_MISUSE"
+    rp.advance_status(biz, lease, rp.STATUS_SCRIPT_VERSIONING)
+    row = biz.execute(
+        "SELECT status, stage, analysis_task_id FROM replica_pipeline_tasks WHERE id = %s",
+        (pipeline_id,),
+    ).fetchone()
+    assert row is not None and row["analysis_task_id"] is None
+    assert row["status"] == rp.STATUS_SCRIPT_VERSIONING and row["stage"] == rp.STAGE_SCRIPT
 
 
 def test_set_next_poll_backs_off_and_releases_lease(biz: BusinessConnection) -> None:
@@ -822,15 +823,7 @@ def test_composing_can_return_to_first_framing(biz: BusinessConnection) -> None:
     lease = rp.acquire_replica_pipeline(biz, worker_id="w1")
     assert lease is not None and lease.id == pipeline_id
 
-    rp.advance_status(
-        biz,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_FIRST_FRAMING,
-            next_stage=rp.STAGE_FIRST_FRAME,
-        ),
-    )
+    rp.advance_status(biz, lease, rp.STATUS_FIRST_FRAMING)
 
     row = biz.execute(
         "SELECT status, stage, stage_retry_no FROM replica_pipeline_tasks WHERE id = %s",
@@ -1095,15 +1088,7 @@ def test_lease_expiry_enforced_across_transaction_boundary(
         elif writer == "defer_review":
             rp.defer_generation_review(biz, lease, code="GENERATION_BATCH_MISSING")
         elif writer == "advance_status":
-            rp.advance_status(
-                biz,
-                lease,
-                decision=rp.AdvanceDecision(
-                    kind="completed",
-                    next_status=rp.STATUS_ANALYZING,
-                    next_stage=rp.STAGE_ANALYZE,
-                ),
-            )
+            rp.advance_status(biz, lease, rp.STATUS_ANALYZING)
         else:
             rp.settle_failure(biz, lease, code="X", message="x")
     assert excinfo.value.code == "REPLICA_PIPELINE_LEASE_LOST"

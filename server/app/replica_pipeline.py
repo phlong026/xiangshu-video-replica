@@ -14,6 +14,7 @@ import math
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import cast
 
 from app.db_pg import wake_generation_after_commit
@@ -430,20 +431,6 @@ def _assert_lease_write_applied(moved: int) -> None:
         raise ReplicaPipelineError(409, "REPLICA_PIPELINE_LEASE_LOST", "编排任务租约已失效。")
 
 
-@dataclass(frozen=True)
-class AdvanceDecision:
-    """阶段 handler 的推进裁决（M3 注入具体逻辑，M2 用桩测试骨架）."""
-
-    kind: str  # "completed" | "waiting" | "failed"
-    next_status: str | None = None
-    next_stage: str | None = None
-    sub_task_id: str | None = None  # 该阶段产出的子任务/版本 id
-    sub_task_column: str | None = None  # 回填列名（产出阶段的列，非进入阶段）
-    failure_reason: str = ""
-    failure_code: str = ""
-    retryable: bool = False
-
-
 # 转换表（方案 §3.2，r5#7/r7#4 统一口径 + m2-r1#1 撤销出口）：合法迁移集合.
 TRANSITIONS: dict[str, frozenset[str]] = {
     # 推进态：主链出口 + 撤销事件出口（DRAINING，r4#2/r5#2）+ 失败出口（FAILED
@@ -666,43 +653,55 @@ def wake_first_frame_review(conn: BusinessConnection, *, project_id: str) -> int
     return int(moved)
 
 
+# 只有正常推进可以回填引用。阶段和允许写入的列都取自内部定义。
+_ADVANCE_TARGETS: MappingProxyType[str, tuple[str, str | None]] = MappingProxyType(
+    {
+        STATUS_IMPORTING: (STAGE_IMPORT, "import_task_id"),
+        STATUS_ANALYZING: (STAGE_ANALYZE, "analysis_task_id"),
+        STATUS_SCRIPT_VERSIONING: (STAGE_SCRIPT, None),
+        STATUS_FIRST_FRAMING: (STAGE_FIRST_FRAME, "script_version_id"),
+        STATUS_COMPOSING: (STAGE_COMPOSE, None),
+        STATUS_AWAIT_CONFIRM: (STAGE_CONFIRM, "prompt_version_id"),
+        STATUS_NEEDS_REVIEW_SETTLED: (STAGE_GENERATE, None),
+        STATUS_DELIVERED: (STAGE_DELIVER, None),
+    }
+)
+
+
 def advance_status(
     conn: BusinessConnection,
     lease: ReplicaPipelineLease,
+    next_status: str,
     *,
-    decision: AdvanceDecision,
+    sub_task_id: str | None = None,
 ) -> None:
-    """状态机单向迁移：转换表校验 + 断点/引用回填，非法迁移视为内部违例."""
-    row = _require_lease(conn, lease)
-    current = str(row["status"])
-    if decision.kind != "completed" or decision.next_status is None:
-        raise ReplicaPipelineError(500, "REPLICA_PIPELINE_ADVANCE_MISUSE", "推进裁决不完整。")
-    if decision.next_status not in TRANSITIONS.get(current, frozenset()):
+    """每次推进在同一次持租写回里切换阶段、清空重试预算并保留原有引用。"""
+    current = str(_require_lease(conn, lease)["status"])
+    if next_status not in TRANSITIONS.get(current, frozenset()):
         raise ReplicaPipelineError(
             500,
             "REPLICA_PIPELINE_ILLEGAL_TRANSITION",
-            f"非法状态迁移：{current} -> {decision.next_status}",
+            f"非法状态迁移：{current} -> {next_status}",
         )
+    target = _ADVANCE_TARGETS.get(next_status)
+    if target is None or (sub_task_id is not None and target[1] is None):
+        raise ReplicaPipelineError(500, "REPLICA_PIPELINE_ADVANCE_MISUSE", "推进裁决不完整。")
+    stage, column = target
     updates = [
         "status = %s",
+        "stage = %s",
         "updated_at = now()",
         "next_poll_at = now()",
-        "stage_retry_no = 0",  # 阶段推进重置业务重试预算（评审 A-r2#9）
+        "stage_retry_no = 0",
         "locked_by = NULL",
         "locked_until = NULL",
     ]
-    params: list[object] = [decision.next_status]
-    if decision.next_status in TERMINAL_STATUSES:
+    params: list[object] = [next_status, stage]
+    if next_status in TERMINAL_STATUSES:
         updates.append("finished_at = now()")
-    if decision.next_stage:
-        updates.insert(1, "stage = %s")
-        params.append(decision.next_stage)
-    if decision.sub_task_id is not None:
-        column = decision.sub_task_column
-        # 严格白名单防止列名注入（AdvanceDecision 由本模块构造，仍不信任字面量）。
-        if column is not None and column in _SUB_TASK_COLUMNS:
-            updates.insert(2, f"{column} = COALESCE({column}, %s)")
-            params.append(decision.sub_task_id)
+    if column is not None and sub_task_id is not None:
+        updates.append(f"{column} = COALESCE({column}, %s)")
+        params.append(sub_task_id)
     params.extend([lease.id, lease.attempt, lease.worker_id])
     moved = conn.execute(
         f"UPDATE replica_pipeline_tasks SET {', '.join(updates)} "
@@ -711,19 +710,6 @@ def advance_status(
         tuple(params),
     ).rowcount
     _assert_lease_write_applied(moved)
-
-
-# 子任务/版本引用可回填列的白名单（列名来自本文件常量，SQL 拼接安全）。
-_SUB_TASK_COLUMNS: frozenset[str] = frozenset(
-    {
-        "import_task_id",
-        "analysis_task_id",
-        "script_version_id",
-        "first_frame_task_id",
-        "prompt_version_id",
-        "batch_id",
-    }
-)
 
 
 def settle_failure(

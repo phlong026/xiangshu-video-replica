@@ -461,16 +461,10 @@ def run_pipeline_stage(conn: BusinessConnection, lease: rp.ReplicaPipelineLease)
 def _stage_enqueue_import(
     conn: BusinessConnection, lease: rp.ReplicaPipelineLease, row: BusinessRow
 ) -> StageResult:
-    """ENQUEUED → 入队 purpose=replica 导入（挂既有 project）→ IMPORTING."""
+    """首次入队和恢复引用都使用当前重试轮次的操作键。"""
     if lease.platform == "upload":
         # 上传受理已验证原项目和素材，保留相同状态机但跳过平台下载。
-        rp.advance_status(
-            conn,
-            lease,
-            decision=rp.AdvanceDecision(
-                kind="completed", next_status=rp.STATUS_IMPORTING, next_stage=rp.STAGE_IMPORT
-            ),
-        )
+        rp.advance_status(conn, lease, rp.STATUS_IMPORTING)
         return ADVANCED
     actor = _pipeline_actor(conn, lease.owner_user_id)
     key = rp.stage_operation_key(lease.id, rp.STAGE_IMPORT, lease.stage_retry_no)
@@ -496,17 +490,13 @@ def _stage_enqueue_import(
         if existing is None:
             raise
         task = existing
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_IMPORTING,
-            next_stage=rp.STAGE_IMPORT,
-            sub_task_id=str(task["id"]),
-            sub_task_column="import_task_id",
-        ),
-    )
+    if row["status"] == rp.STATUS_IMPORTING:
+        conn.execute(
+            "UPDATE replica_pipeline_tasks SET import_task_id = %s WHERE id = %s",
+            (str(task["id"]), lease.id),
+        )
+        return WAITING
+    rp.advance_status(conn, lease, rp.STATUS_IMPORTING, sub_task_id=str(task["id"]))
     return ADVANCED
 
 
@@ -520,7 +510,7 @@ def _stage_poll_import(
     if not import_task_id:
         # 引用未回填（崩溃窗口/重试清引用后）：同状态重新入队，不迁移
         # （IMPORTING→IMPORTING 是非法自迁移，评审 A-r1#8）。
-        return _enqueue_import_again(conn, lease)
+        return _stage_enqueue_import(conn, lease, row)
     observed = _sub_task_status(conn, "viral_import_tasks", str(import_task_id))
     if observed is None:
         return _failed("IMPORT_TASK_MISSING", "导入任务不存在，请重试。")
@@ -651,17 +641,7 @@ def _enqueue_source_analysis(
             (str(analysis_task["id"]), lease.id),
         )
         return WAITING
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_ANALYZING,
-            next_stage=rp.STAGE_ANALYZE,
-            sub_task_id=str(analysis_task["id"]),
-            sub_task_column="analysis_task_id",
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_ANALYZING, sub_task_id=str(analysis_task["id"]))
     return ADVANCED
 
 
@@ -777,15 +757,7 @@ def _stage_poll_analysis(
         ) + max(0.0, elapsed - started)
         detail.pop("storyboardReview", None)
     _save_stage_detail(conn, lease.id, detail)
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_SCRIPT_VERSIONING,
-            next_stage=rp.STAGE_SCRIPT,
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_SCRIPT_VERSIONING)
     return ADVANCED
 
 
@@ -840,17 +812,7 @@ def _stage_bridge_script(
         )
     detail["scriptSource"] = request.source
     _save_stage_detail(conn, lease.id, detail)
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_FIRST_FRAMING,
-            next_stage=rp.STAGE_FIRST_FRAME,
-            sub_task_id=str(script_version["id"]),
-            sub_task_column="script_version_id",
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_FIRST_FRAMING, sub_task_id=str(script_version["id"]))
     return ADVANCED
 
 
@@ -1102,13 +1064,7 @@ def _first_frame_source_frames(
             }
         )
         _save_stage_detail(conn, lease.id, detail)
-        rp.advance_status(
-            conn,
-            lease,
-            decision=rp.AdvanceDecision(
-                kind="completed", next_status=rp.STATUS_COMPOSING, next_stage=rp.STAGE_COMPOSE
-            ),
-        )
+        rp.advance_status(conn, lease, rp.STATUS_COMPOSING)
         return ADVANCED
     first_frame["substage"] = "candidates"
     _save_stage_detail(conn, lease.id, detail)
@@ -1506,15 +1462,7 @@ def _advance_with_first_frame_selection(
     first_frame["firstFrameSelectionVersionId"] = str(selection["id"])
     first_frame["firstFrameAssetId"] = asset_id
     _save_stage_detail(conn, lease.id, detail)
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_COMPOSING,
-            next_stage=rp.STAGE_COMPOSE,
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_COMPOSING)
     return ADVANCED
 
 
@@ -1593,15 +1541,7 @@ def _return_to_first_frame_choice(
         # 本来就在首帧阶段（自动选中的候选确认后才发现失效）：不用迁移，
         # 同一轮直接进「等客户选择」。
         return _request_authorized_first_frame_choice(conn, lease, detail, first_frame)
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_FIRST_FRAMING,
-            next_stage=rp.STAGE_FIRST_FRAME,
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_FIRST_FRAMING)
     return ADVANCED
 
 
@@ -1932,50 +1872,8 @@ def _stage_compose(
         "awaiting_since = now() WHERE id = %s",
         (json.dumps(snapshot, ensure_ascii=False), lease.id),
     )
-    rp.advance_status(
-        conn,
-        lease,
-        decision=rp.AdvanceDecision(
-            kind="completed",
-            next_status=rp.STATUS_AWAIT_CONFIRM,
-            next_stage=rp.STAGE_CONFIRM,
-            sub_task_id=str(prompt_version["id"]),
-            sub_task_column="prompt_version_id",
-        ),
-    )
+    rp.advance_status(conn, lease, rp.STATUS_AWAIT_CONFIRM, sub_task_id=str(prompt_version["id"]))
     return ADVANCED
-
-
-def _enqueue_import_again(conn: BusinessConnection, lease: rp.ReplicaPipelineLease) -> StageResult:
-    """同状态（IMPORTING）重新入队导入：操作键复用同一 retry_no（崩溃找回）."""
-    actor = _pipeline_actor(conn, lease.owner_user_id)
-    key = rp.stage_operation_key(lease.id, rp.STAGE_IMPORT, lease.stage_retry_no)
-    request = ViralImportRequest.model_validate(
-        {
-            "platform": lease.platform,
-            "videoId": lease.video_id,
-            "purpose": "replica",
-            "projectId": lease.project_id,
-        }
-    )
-    try:
-        task = enqueue_viral_import_task(conn, actor=actor, request=request, idempotency_key=key)
-    except ViralImportError as exc:
-        detail = cast("dict[str, str]", exc.detail)
-        return _failed(detail["code"], detail["message"], retryable=exc.retryable)
-    except IntegrityConstraintError:
-        existing = conn.execute(
-            "SELECT * FROM viral_import_tasks WHERE owner_user_id = %s AND idempotency_key = %s",
-            (lease.owner_user_id, key),
-        ).fetchone()
-        if existing is None:
-            raise
-        task = existing
-    conn.execute(
-        "UPDATE replica_pipeline_tasks SET import_task_id = %s WHERE id = %s",
-        (str(task["id"]), lease.id),
-    )
-    return WAITING
 
 
 def _enqueue_analysis_again(
