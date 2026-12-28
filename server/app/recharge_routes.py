@@ -10,6 +10,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, cast
 from uuid import uuid4
 
+import cv2
+import numpy as np
 import psycopg
 import qrcode  # type: ignore[import-untyped]
 from fastapi import (
@@ -1086,13 +1088,21 @@ def _native_order_deadline(
 def _native_payment_code_response(
     order_no: str, amount_fen: int, credits: int, code_url: str
 ) -> CustomerPaymentCodeResponse:
-    buffer = io.BytesIO()
-    qrcode.make(code_url).save(buffer, format="PNG")
+    qr = qrcode.QRCode()
+    qr.add_data(code_url)
+    # 矩阵已含四格静区，按原来的每格十像素放大，避免插值产生灰边。
+    modules = np.where(qr.get_matrix(), 0, 255).astype(np.uint8)
+    pixels = cv2.resize(
+        modules, None, fx=qr.box_size, fy=qr.box_size, interpolation=cv2.INTER_NEAREST
+    )
+    ok, png = cv2.imencode(".png", pixels, [cv2.IMWRITE_PNG_BILEVEL, 1])
+    if not ok:
+        raise RuntimeError("支付二维码编码失败")
     return CustomerPaymentCodeResponse(
         order_no=order_no,
         amount_fen=amount_fen,
         credits=credits,
-        qr_image_url="data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"),
+        qr_image_url="data:image/png;base64," + base64.b64encode(png).decode("ascii"),
         payment_url=code_url,
     )
 

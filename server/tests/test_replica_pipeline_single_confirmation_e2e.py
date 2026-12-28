@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import shutil
 import subprocess
@@ -18,6 +17,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 import psycopg
 import pytest
 from cryptography.fernet import Fernet
@@ -29,7 +30,6 @@ from pg_test_kit import (
     require_pg_or_explicit_skip,
     upgrade_test_database_to_head,
 )
-from PIL import Image, ImageDraw
 
 from app.auth import CurrentUser, get_current_user_short_tx, get_read_database
 from app.character_identity import REQUIRED_CHARACTER_VIEW_TYPES, encode_json
@@ -368,23 +368,32 @@ def test_total_quote_then_same_key_initiation_reserves_one_total_authorization(
 
 def _group_picture(*, count: int, replace_lead: bool) -> bytes:
     """四个固定站位便于隔离质检器从实际解码帧读取人数，第一位是目标主角。"""
-    picture = Image.new("RGB", (320, 568), "#20364a")
-    pen = ImageDraw.Draw(picture)
+    picture = np.full((568, 320, 3), (74, 54, 32), np.uint8)
     for index, shirt in enumerate(
-        ("#3988e0" if replace_lead else "#e24444", "#65a262", "#cf9944", "#886ab0")[:count]
+        (
+            (224, 136, 57) if replace_lead else (68, 68, 226),
+            (98, 162, 101),
+            (68, 153, 207),
+            (176, 106, 136),
+        )[:count]
     ):
         x = 40 + index * 80
-        pen.ellipse((x - 13, 250, x + 13, 276), fill="#f2ccaa")
-        pen.rectangle((x - 15, 278, x + 15, 340), fill=shirt)
-    encoded = io.BytesIO()
-    picture.save(encoded, format="PNG")
-    return encoded.getvalue()
+        cv2.circle(picture, (x, 263), 13, (170, 204, 242), -1)
+        cv2.rectangle(picture, (x - 15, 278), (x + 15, 340), shirt, -1)
+    ok, encoded = cv2.imencode(".png", picture)
+    assert ok
+    return encoded.tobytes()
+
+
+def _decode_picture(content: bytes) -> np.ndarray:
+    picture = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
+    assert picture is not None
+    return picture
 
 
 def _picture_people(content: bytes) -> int:
-    with Image.open(io.BytesIO(content)) as image:
-        pixels = image.convert("RGB")
-        return sum(pixels.getpixel((40 + index * 80, 263))[0] > 190 for index in range(4))
+    pixels = _decode_picture(content)
+    return sum(int(pixels[263, 40 + index * 80, 2]) > 190 for index in range(4))
 
 
 def _write_opening_clip(tmp_path: Path, fps: int) -> Path:
@@ -432,9 +441,8 @@ def test_opening_frames_keep_decoded_time_and_exclude_late_duplicates(
     for frame in frames:
         t = frame.timestamp_seconds
         assert abs(t - round(t * fps) / fps) < 0.000001
-        with Image.open(io.BytesIO(frame.image)) as image:
-            red, _, blue = image.convert("RGB").getpixel((10, 10))
-            assert red > blue
+        blue, _, red = _decode_picture(frame.image)[10, 10]
+        assert red > blue
 
 
 @pytest.mark.parametrize("fps", [7, 24, 30])
@@ -455,9 +463,8 @@ def test_later_opening_frames_keep_decoded_time_within_one_second(tmp_path: Path
     for frame in frames:
         t = frame.timestamp_seconds
         assert abs(t - round(t * fps) / fps) < 0.000001
-        with Image.open(io.BytesIO(frame.image)) as image:
-            red, _, blue = image.convert("RGB").getpixel((10, 10))
-            assert blue > red
+        blue, _, red = _decode_picture(frame.image)[10, 10]
+        assert blue > red
 
 
 def _write_mp4_fixture(path: Path, *, duration_seconds: int, tone_hz: int, picture: bytes) -> bytes:
