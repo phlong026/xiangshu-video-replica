@@ -260,6 +260,11 @@ def test_retry_route_requeues_pre_provider_failure_and_recharges(
     _record_released_quote(retry_dsn, "t-pre")
     with psycopg.connect(retry_dsn) as conn:
         conn.execute("UPDATE billing_tariffs SET unit_credits=10,version=version+1")
+        conn.execute(
+            "UPDATE generation_tasks SET quality_status='PASSED', "
+            "quality_issue_codes='[\"history\"]', started_at=now(), completed_at=now(), "
+            "error_message_redacted='旧错误' WHERE id='t-pre'"
+        )
 
     response = _post(
         api, "t-pre", key="k-pre", body={"confirm": True, "reason": "运营重试：设置不可用已恢复"}
@@ -274,6 +279,12 @@ def test_retry_route_requeues_pre_provider_failure_and_recharges(
     assert row["error_code"] is None
     assert row["retry_reason"] == "运营重试：设置不可用已恢复"
     assert row["retry_requested_by_user_id"] == "admin_u"
+    with psycopg.connect(retry_dsn) as conn:
+        reset = conn.execute(
+            "SELECT quality_status, quality_issue_codes, started_at, completed_at, "
+            "error_message_redacted FROM generation_tasks WHERE id='t-pre'"
+        ).fetchone()
+    assert reset == ("PENDING", "[]", None, None, None)
     # PRE_PROVIDER 路径按 2 秒档位重新预扣：100 → 98 available，0 → 2 reserved。
     assert _wallet(retry_dsn) == (98, 2)
 

@@ -729,8 +729,17 @@ def test_archive_retry_replay_preserves_claim_and_safe_retry_still_completes(
             "UPDATE generation_tasks SET status='SUCCEEDED', archive_status='ARCHIVE_FAILED', "
             "provider_task_id='saved-paid-result', "
             "provider_result_url='https://example.com/result.mp4', "
+            "quality_status='PASSED', quality_issue_codes='[\"history\"]', "
+            "submitted_at=now(), started_at=now(), completed_at=now(), "
+            "error_code='ARCHIVE_FAILED', error_message_redacted='旧归档失败', "
             "next_poll_at=now() + interval '1 hour'"
         )
+        history_sql = (
+            "SELECT provider_task_id, provider_result_url, quality_status, quality_issue_codes, "
+            "submitted_at, started_at, completed_at, error_code, error_message_redacted "
+            "FROM generation_tasks"
+        )
+        history = pg.execute(history_sql).fetchone()
     actor = CurrentUser("u1", "u1", "User One", "employee")
     request = GenerationTaskRetryRequest(
         idempotency_key="safe-archive-retry", retry_reason="Retry saved result"
@@ -739,6 +748,8 @@ def test_archive_retry_replay_preserves_claim_and_safe_retry_still_completes(
         retry_generation_task(
             BusinessConnection.postgres(raw), task_id="task-u1-0", actor=actor, request=request
         )
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute(history_sql).fetchone() == history
     lease = _acquire(fair_state, "archive-recovery")
     assert lease is not None
     with pg_transaction() as raw:
@@ -2160,6 +2171,71 @@ def test_delivery_preserves_invalid_historical_issues(fair_state: str) -> None:
             "RUNNING",
             "[",
         )
+
+
+@pytest.mark.parametrize("has_receipt", [False, True])
+def test_confirm_unbilled_preserves_reservation_and_historical_quality(
+    fair_state: str, has_receipt: bool
+) -> None:
+    from app.generation import ConfirmNotChargedRequest, confirm_generation_task_not_charged
+
+    _seed(fair_state, user_ids=["u1"], tasks_per_user=1, task_status="SUBMISSION_UNCERTAIN")
+    task_id = "task-u1-0"
+    _seed_reserved(fair_state, task_id=task_id, available_credits=999, reserved_credits=1)
+    with psycopg.connect(fair_state) as pg:
+        pg.execute(
+            "UPDATE generation_tasks SET provider_task_id=%s, quality_status='PASSED', "
+            "quality_issue_codes='[\"history\"]', submitted_at=now(), started_at=now(), "
+            "completed_at=now(), error_code='SUBMISSION_UNCERTAIN', "
+            "error_message_redacted='待核对'",
+            ("paid" if has_receipt else None,),
+        )
+    actor = CurrentUser("u1", "u1", "User One", "admin")
+    request = ConfirmNotChargedRequest(idempotency_key="confirm", reason="已核对未扣费")
+    with pg_transaction() as raw:
+        conn = BusinessConnection.postgres(raw)
+        if has_receipt:
+            with pytest.raises(HTTPException) as rejected:
+                confirm_generation_task_not_charged(
+                    conn, task_id=task_id, actor=actor, request=request
+                )
+            detail = cast(dict[str, object], rejected.value.detail)
+            assert detail["code"] == "SUBMISSION_MAY_HAVE_BEEN_CHARGED"
+        else:
+            for _ in range(2):
+                confirm_generation_task_not_charged(
+                    conn, task_id=task_id, actor=actor, request=request
+                )
+    assert _billing_rows(fair_state, task_id) == [("RESERVE", 1)]
+    with psycopg.connect(fair_state) as pg:
+        assert pg.execute("SELECT available_credits, reserved_credits FROM wallets").fetchone() == (
+            999,
+            1,
+        )
+        assert pg.execute("SELECT count(*) FROM generation_task_operations").fetchone() == (
+            0 if has_receipt else 1,
+        )
+        row = pg.execute(
+            "SELECT status, quality_status, quality_issue_codes, submitted_at, started_at, "
+            "completed_at, error_code, error_message_redacted, billing_confirmation_status, "
+            "billing_confirmed_by_user_id, billing_confirmation_reason, retry_reason "
+            "FROM generation_tasks"
+        ).fetchone()
+        assert row is not None
+        assert row[1:3] == ("PASSED", '["history"]')
+        if has_receipt:
+            assert row[0] == "SUBMISSION_UNCERTAIN"
+            assert all(row[3:6])
+            assert row[6:8] == ("SUBMISSION_UNCERTAIN", "待核对")
+            assert row[9:] == (None, None, None)
+            assert _audit_actions(fair_state) == []
+        else:
+            assert row[0] == "PENDING"
+            assert row[3:8] == (None,) * 5
+            assert row[8:] == ("CONFIRMED_NOT_CHARGED", actor.id, request.reason, request.reason)
+            assert _audit_actions(fair_state) == [
+                ("generation_task.billing_confirmed_not_charged", actor.id, task_id)
+            ]
 
 
 @pytest.mark.parametrize("new_receipt", [False, True])

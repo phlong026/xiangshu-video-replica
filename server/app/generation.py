@@ -3656,8 +3656,10 @@ def _recover_generation_task(
             "idempotency_key_hash": content_hash(idempotency_key),
             **payload,
         }
+        retry_path: Literal["ARCHIVE_ONLY", "PRE_PROVIDER", "CONFIRM_NOT_CHARGED"]
+        response: dict[str, str]
         if retry:
-            audit_action, retry_path = _queue_retry(conn, row, task_id, actor, reason)
+            audit_action, retry_path = _prepare_retry(conn, row, task_id)
             response = {"retry_path": retry_path}
             metadata.update(
                 previous_status=str(row["status"]),
@@ -3667,10 +3669,12 @@ def _recover_generation_task(
                 requested_by_user_id=actor.id,
             )
         else:
-            _confirm_unbilled(conn, row, task_id, actor, reason)
+            _require_unbilled(row)
+            retry_path = "CONFIRM_NOT_CHARGED"
             audit_action = "generation_task.billing_confirmed_not_charged"
             response = {"billing_confirmation_status": "CONFIRMED_NOT_CHARGED"}
 
+        _requeue_generation_task(conn, row, task_id, retry_path, actor, reason)
         _record_completed_task_operation(
             conn,
             actor=actor,
@@ -3724,14 +3728,13 @@ def generation_retry_path(
     return None
 
 
-def _queue_retry(
-    conn: BusinessConnection, row: BusinessRow, task_id: str, actor: CurrentUser, reason: str
-) -> tuple[str, str]:
+def _prepare_retry(
+    conn: BusinessConnection, row: BusinessRow, task_id: str
+) -> tuple[str, Literal["ARCHIVE_ONLY", "PRE_PROVIDER"]]:
     status = str(row["status"])
     archive_status = str(row["archive_status"])
     quality_status = str(row["quality_status"])
     provider_task_id = optional_text(row["provider_task_id"])
-    provider_result_url = optional_text(row["provider_result_url"])
     retry_path = generation_retry_path(row)
 
     if archive_status == "ARCHIVE_FAILED":
@@ -3747,37 +3750,7 @@ def _queue_retry(
                 "ARCHIVE_RESULT_UNAVAILABLE",
                 "The paid result can no longer be recovered from the provider URL.",
             )
-        audit_action = "generation_task.archive_retry_queued"
-        updated = conn.execute(
-            """
-            UPDATE generation_tasks
-            SET
-                status = 'SUCCEEDED',
-                locked_by = NULL,
-                locked_until = NULL,
-                next_poll_at = CURRENT_TIMESTAMP,
-                retry_reason = %s,
-                retry_requested_by_user_id = %s,
-                retry_requested_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s
-              AND status = 'SUCCEEDED'
-              AND archive_status = 'ARCHIVE_FAILED'
-              AND locked_by IS NULL AND locked_until IS NULL
-              AND provider_result_url = %s
-              AND archive_retry_count < %s
-              AND superseded_by_task_id IS NULL
-            """,
-            (reason, actor.id, task_id, provider_result_url, MAX_ARCHIVE_RETRIES),
-        )
-        # Queue acquisition commits separately from the initial read.
-        # Never clear a recovery lease or reopen a concurrently finished result.
-        if updated.rowcount != 1:
-            raise generation_error(
-                409,
-                "TASK_RETRY_NOT_ALLOWED",
-                "The saved result changed or is being recovered; refresh before retrying.",
-            )
+        return "generation_task.archive_retry_queued", retry_path
     elif quality_status in {"AUDIO_QUALITY_FAILED", "VISUAL_QUALITY_FAILED"}:
         raise generation_error(
             409,
@@ -3803,7 +3776,6 @@ def _queue_retry(
                 "REQUIRES_PAID_REGENERATION",
                 "This task may already have reached the provider and cannot be retried in place.",
             )
-        audit_action = "generation_task.retry_queued"
         if _batch_uses_single_total_authorization(conn, batch_id=str(row["batch_id"])):
             raise generation_error(
                 409,
@@ -3834,30 +3806,7 @@ def _queue_retry(
             seconds=retry_seconds,
             pricing_snapshot=retry_pricing,
         )
-        conn.execute(
-            """
-            UPDATE generation_tasks
-            SET
-                status = 'PENDING',
-                archive_status = 'PENDING',
-                quality_status = 'PENDING',
-                quality_issue_codes = '[]',
-                error_code = NULL,
-                error_message_redacted = NULL,
-                locked_by = NULL,
-                locked_until = NULL,
-                next_poll_at = CURRENT_TIMESTAMP,
-                submitted_at = NULL,
-                started_at = NULL,
-                completed_at = NULL,
-                retry_reason = %s,
-                retry_requested_by_user_id = %s,
-                retry_requested_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s
-            """,
-            (reason, actor.id, task_id),
-        )
+        return "generation_task.retry_queued", retry_path
     else:
         raise generation_error(
             409,
@@ -3865,12 +3814,8 @@ def _queue_retry(
             "The task is not in a safely retryable state.",
         )
 
-    return audit_action, retry_path
 
-
-def _confirm_unbilled(
-    conn: BusinessConnection, row: BusinessRow, task_id: str, actor: CurrentUser, reason: str
-) -> None:
+def _require_unbilled(row: BusinessRow) -> None:
     if str(row["status"]) != "SUBMISSION_UNCERTAIN":
         raise generation_error(
             409,
@@ -3887,31 +3832,65 @@ def _confirm_unbilled(
             "Provider evidence exists; reconcile or use paid regeneration instead.",
         )
 
-    conn.execute(
+
+def _requeue_generation_task(
+    conn: BusinessConnection,
+    row: BusinessRow,
+    task_id: str,
+    path: Literal["ARCHIVE_ONLY", "PRE_PROVIDER", "CONFIRM_NOT_CHARGED"],
+    actor: CurrentUser,
+    reason: str,
+) -> None:
+    # 归档重试只能重新调度已付费成片。领取租约独立提交，不能清掉后来领取的租约。
+    gate = ""
+    params: tuple[object, ...] = (task_id,)
+    if path == "ARCHIVE_ONLY":
+        changes = "status = 'SUCCEEDED'"
+        gate = """
+            AND status = 'SUCCEEDED' AND archive_status = 'ARCHIVE_FAILED'
+            AND locked_by IS NULL AND locked_until IS NULL
+            AND provider_result_url = %s AND archive_retry_count < %s
+            AND superseded_by_task_id IS NULL
         """
+        params = (task_id, optional_text(row["provider_result_url"]), MAX_ARCHIVE_RETRIES)
+    else:
+        changes = """
+            status = 'PENDING', error_code = NULL, error_message_redacted = NULL,
+            submitted_at = NULL, started_at = NULL, completed_at = NULL,
+        """
+        if path == "PRE_PROVIDER":
+            changes += """
+                archive_status = 'PENDING', quality_status = 'PENDING', quality_issue_codes = '[]'
+            """
+        else:
+            # 确认未扣费保留已有预占和质量记录。
+            changes += """
+                billing_confirmation_status = 'CONFIRMED_NOT_CHARGED',
+                billing_confirmed_at = CURRENT_TIMESTAMP,
+                billing_confirmed_by_user_id = %s, billing_confirmation_reason = %s
+            """
+            params = (actor.id, reason, task_id)
+
+    updated = conn.execute(
+        f"""
         UPDATE generation_tasks
-        SET
-            status = 'PENDING',
-            error_code = NULL,
-            error_message_redacted = NULL,
-            locked_by = NULL,
-            locked_until = NULL,
+        SET locked_by = NULL, locked_until = NULL,
             next_poll_at = CURRENT_TIMESTAMP,
-            submitted_at = NULL,
-            started_at = NULL,
-            completed_at = NULL,
             retry_reason = %s,
             retry_requested_by_user_id = %s,
             retry_requested_at = CURRENT_TIMESTAMP,
-            billing_confirmation_status = 'CONFIRMED_NOT_CHARGED',
-            billing_confirmed_by_user_id = %s,
-            billing_confirmed_at = CURRENT_TIMESTAMP,
-            billing_confirmation_reason = %s,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = %s
+            updated_at = CURRENT_TIMESTAMP,
+            {changes}
+        WHERE id = %s {gate}
         """,
-        (reason, actor.id, actor.id, reason, task_id),
+        (reason, actor.id, *params),
     )
+    if path == "ARCHIVE_ONLY" and updated.rowcount != 1:
+        raise generation_error(
+            409,
+            "TASK_RETRY_NOT_ALLOWED",
+            "The saved result changed or is being recovered; refresh before retrying.",
+        )
 
 
 def enqueue_generation_reconcile_operation(
@@ -4240,26 +4219,24 @@ def complete_generation_reconcile_operation(
                     lease.task_id,
                 ),
             )
-            applied = task_update.rowcount == 1
-            billing_outcome: Literal["success", "cancelled", "failed"] = (
-                "cancelled" if outcome.status == "CANCELLED" else "failed"
-            )
-        elif outcome.status == "SUCCEEDED":
-            if outcome.result_url is None:
-                raise RuntimeError("reconciled direct result is unavailable")
-            applied = _write_direct_result(conn, lease=lease, result_url=outcome.result_url)
-            billing_outcome = "success"
-        if outcome.status != "ALREADY_TERMINAL":
-            if not applied:
+            if task_update.rowcount != 1:
                 raise _reconcile_reservation_lost()
             # 进入待核对时已经归还队列槽，不能释放同用户下一笔任务的槽。
             _settle_generation(
                 conn,
                 task_id=lease.task_id,
                 batch_id=work.batch_id,
-                outcome=billing_outcome,
+                outcome="cancelled" if outcome.status == "CANCELLED" else "failed",
                 release_slot=False,
-                output_seconds=outcome.output_seconds if billing_outcome == "success" else None,
+            )
+        elif outcome.status == "SUCCEEDED":
+            if outcome.result_url is None:
+                raise RuntimeError("reconciled direct result is unavailable")
+            finalize_generation_direct_result(
+                conn,
+                lease=work,
+                result_url=outcome.result_url,
+                output_seconds=outcome.output_seconds,
             )
         result = get_task_result(conn, lease.task_id)
         operation_update = conn.execute(
@@ -5163,13 +5140,19 @@ def reschedule_generation_poll(
     _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
 
 
-def _write_direct_result(
-    conn: BusinessConnection, *, lease: dict[str, Any] | ReconcileOperationLease, result_url: str
-) -> bool:
-    """三种来源共用一种交付格式。核对操作由调用方校验独立的操作租约。"""
-    if isinstance(lease, ReconcileOperationLease):
+def finalize_generation_direct_result(
+    conn: BusinessConnection,
+    *,
+    lease: dict[str, Any] | PreparedReconcileOperation,
+    result_url: str,
+    output_seconds: float | None = None,
+) -> None:
+    """交付和清算同一事务。核对操作由调用方校验独立的操作租约。"""
+    if isinstance(lease, PreparedReconcileOperation):
         gate = "status = 'SUBMISSION_UNCERTAIN' AND result_asset_id IS NULL"
-        params: tuple[str, ...] = (lease.task_id,)
+        task_id = lease.lease.task_id
+        batch_id = lease.batch_id
+        params: tuple[str, ...] = (task_id,)
     else:
         # 同步供应商提交后的原租约仍写 SUBMITTING，数据库已推进到 RUNNING。
         state = (
@@ -5178,7 +5161,9 @@ def _write_direct_result(
             else "status IN ('RUNNING','SUBMITTING')"
         )
         gate = f"{state} AND locked_by = %s AND locked_until = %s"
-        params = (str(lease["id"]), str(lease["locked_by"]), str(lease["locked_until"]))
+        task_id = str(lease["id"])
+        batch_id = str(lease["batch_id"])
+        params = (task_id, str(lease["locked_by"]), str(lease["locked_until"]))
     updated = conn.execute(
         f"""
         UPDATE generation_tasks
@@ -5198,21 +5183,8 @@ def _write_direct_result(
         (result_url, *params),
     ).fetchone()
     if updated is None:
-        return False
-    # 原中间态会校验改写前的质量记录。坏数据仍须回滚，不能覆盖后继续扣款。
-    parse_json_list(updated[0])
-    return True
-
-
-def finalize_generation_direct_result(
-    conn: BusinessConnection,
-    *,
-    lease: dict[str, Any],
-    result_url: str,
-    output_seconds: float | None = None,
-) -> None:
-    task_id = str(lease["id"])
-    if not _write_direct_result(conn, lease=lease, result_url=result_url):
+        if isinstance(lease, PreparedReconcileOperation):
+            raise _reconcile_reservation_lost()
         row = conn.execute(
             "SELECT superseded_by_task_id FROM generation_tasks WHERE id = %s", (task_id,)
         ).fetchone()
@@ -5221,9 +5193,16 @@ def finalize_generation_direct_result(
         if lease["status"] != "ARCHIVING":
             raise RuntimeError("generation polling lease was lost before archiving")
         raise RuntimeError("generation result lease was lost before direct delivery")
-    batch_id = str(lease["batch_id"])
+    # 原中间态会校验改写前的质量记录。坏数据仍须回滚，不能覆盖后继续扣款。
+    parse_json_list(updated[0])
+    # 待核对时已经归还队列槽，不能释放同用户下一笔任务的槽。
     _settle_generation(
-        conn, task_id=task_id, batch_id=batch_id, outcome="success", output_seconds=output_seconds
+        conn,
+        task_id=task_id,
+        batch_id=batch_id,
+        outcome="success",
+        output_seconds=output_seconds,
+        release_slot=not isinstance(lease, PreparedReconcileOperation),
     )
 
 
@@ -5331,20 +5310,33 @@ def _settle_generation(
     _refresh_batch_status_in_transaction(conn, batch_id=batch_id)
 
 
-def _fail_before_generation_submission(
-    conn: BusinessConnection, *, lease: dict[str, Any], error_code: str, message: str
+def _fail_generation_task(
+    conn: BusinessConnection,
+    *,
+    lease: dict[str, Any],
+    error_code: str,
+    message: str,
+    provider_task_id: str | None = None,
 ) -> None:
     task_id = str(lease["id"])
     batch_id = str(lease["batch_id"])
+    before_submission = error_code in SAFE_PRE_PROVIDER_FAILURE_CODES
+    # 提交前不能补写完成时间或覆盖已有回执。完成时间是历史文本列。
+    params: tuple[str | None, ...] = ()
+    if before_submission:
+        changes = "submitted_at = NULL"
+    else:
+        changes = "provider_task_id = %s, completed_at = CURRENT_TIMESTAMP"
+        params = (provider_task_id,)
     with conn:
         update = conn.execute(
-            """
+            f"""
             UPDATE generation_tasks
             SET
                 status = 'FAILED',
                 error_code = %s,
                 error_message_redacted = %s,
-                submitted_at = NULL,
+                {changes},
                 locked_by = NULL,
                 locked_until = NULL,
                 updated_at = CURRENT_TIMESTAMP
@@ -5354,6 +5346,7 @@ def _fail_before_generation_submission(
             (
                 error_code,
                 message,
+                *params,
                 task_id,
                 str(lease["status"]),
                 str(lease["locked_by"]),
@@ -5363,7 +5356,11 @@ def _fail_before_generation_submission(
         if update.rowcount != 1:
             raise GenerationTaskSupersededError(task_id)
         _settle_generation(
-            conn, task_id=task_id, batch_id=batch_id, outcome="failed", zero_provider_cost=True
+            conn,
+            task_id=task_id,
+            batch_id=batch_id,
+            outcome="failed",
+            zero_provider_cost=before_submission or error_code == "H3_SUBMISSION_REJECTED",
         )
 
 
@@ -5372,7 +5369,7 @@ def mark_task_provider_settings_unavailable(
     *,
     lease: dict[str, Any],
 ) -> None:
-    _fail_before_generation_submission(
+    _fail_generation_task(
         conn,
         lease=lease,
         error_code="H3_SETTINGS_UNAVAILABLE",
@@ -5385,7 +5382,7 @@ def mark_task_first_frame_url_sign_failed(
     *,
     lease: dict[str, Any],
 ) -> None:
-    _fail_before_generation_submission(
+    _fail_generation_task(
         conn,
         lease=lease,
         error_code="FIRST_FRAME_URL_SIGN_FAILED",
@@ -5398,7 +5395,7 @@ def mark_task_provider_request_contract_failed(
     *,
     lease: dict[str, Any],
 ) -> None:
-    _fail_before_generation_submission(
+    _fail_generation_task(
         conn,
         lease=lease,
         error_code="PROVIDER_REQUEST_CONTRACT",
@@ -5423,8 +5420,6 @@ def mark_task_provider_failed(
     in external_call_logs for operators.
     """
     provider_reason = summarize_provider_message(provider_reason)
-    task_id = str(lease["id"])
-    batch_id = str(lease["batch_id"])
     if submission_rejected:
         error_code = "H3_SUBMISSION_REJECTED"
         message = SUBMISSION_REJECTED_CUSTOMER_MESSAGE
@@ -5435,43 +5430,9 @@ def mark_task_provider_failed(
             if provider_reason
             else "视频生成失败或返回了无效结果，服务商未给出原因。"
         )
-    with conn:
-        provider_failed_update = conn.execute(
-            """
-            UPDATE generation_tasks
-            SET
-                provider_task_id = %s,
-                status = 'FAILED',
-                error_code = %s,
-                error_message_redacted = %s,
-                locked_by = NULL,
-                locked_until = NULL,
-                completed_at = CURRENT_TIMESTAMP,
-                updated_at = CURRENT_TIMESTAMP
-            WHERE id = %s AND status = %s AND locked_by = %s AND locked_until = %s
-              AND superseded_by_task_id IS NULL
-            """,
-            (
-                provider_task_id,
-                error_code,
-                message,
-                task_id,
-                str(lease["status"]),
-                str(lease["locked_by"]),
-                str(lease["locked_until"]),
-            ),
-        )
-        if provider_failed_update.rowcount != 1:
-            # L1 (M4M5 review): the replacement flow owns the terminal
-            # state, the billing settlement and the slot release now.
-            raise GenerationTaskSupersededError(task_id)
-        _settle_generation(
-            conn,
-            task_id=task_id,
-            batch_id=batch_id,
-            outcome="failed",
-            zero_provider_cost=submission_rejected,
-        )
+    _fail_generation_task(
+        conn, lease=lease, error_code=error_code, message=message, provider_task_id=provider_task_id
+    )
 
 
 def _insert_worker_audit(
