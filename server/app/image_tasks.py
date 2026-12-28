@@ -12,7 +12,7 @@ import json
 import logging
 import random
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import uuid4
@@ -21,7 +21,6 @@ from fastapi import HTTPException
 
 from app import content_store
 from app.auth import CurrentUser, Role
-from app.character_asset_review import cleanup_publication_objects
 from app.character_identity import read_identity_row, require_identity_active
 from app.db_portable import BusinessConnection, BusinessRow
 from app.first_frame_guards import require_stable_first_frame_inputs
@@ -59,11 +58,10 @@ from app.simple_character import (
     SimpleCharacterCreationResult,
     SimpleCharacterRegenerationResult,
     SimpleSceneLookResult,
-    create_simple_character,
     create_simple_scene_look,
     prepare_simple_character_generation,
     regenerate_simple_character_contact_sheet,
-    store_simple_character_publication,
+    stage_simple_character_creation,
 )
 from app.storage import (
     StorageAdapter,
@@ -152,15 +150,19 @@ class ImageTaskLease:
     fresh_submission: bool = False
 
 
-@dataclass(frozen=True)
-class FirstFrameTaskPrepared:
-    lease: ImageTaskLease
+@dataclass(frozen=True, kw_only=True)
+class FirstFrameExecution:
     plan: FirstFrameGenerationPlan
     provider: ImageProvider
-    quality_inspector: FirstFrameQualityInspector
-    auto_inspect: bool
-    checkpoint_candidates: list[dict[str, object]]
+    quality_inspector: FirstFrameQualityInspector | None = None
+    auto_inspect: bool = False
+    checkpoint_candidates: list[dict[str, object]] = field(default_factory=list)
     provider_submission: dict[str, object] | None = None
+
+
+@dataclass(frozen=True)
+class FirstFrameTaskPrepared(FirstFrameExecution):
+    lease: ImageTaskLease
 
 
 @dataclass(frozen=True)
@@ -1236,7 +1238,7 @@ def save_first_frame_task_checkpoint(
 
 
 def run_first_frame_task_outside_transaction(
-    prepared: FirstFrameTaskPrepared,
+    prepared: FirstFrameExecution,
     *,
     storage: StorageAdapter,
     before_provider_call: Callable[[], None] | None = None,
@@ -1660,30 +1662,18 @@ def complete_character_sheet_task(
         )
 
     if prepared.operation == "CREATE":
-        publication = store_simple_character_publication(
+        with stage_simple_character_creation(
             actor=prepared.actor,
             storage=storage,
             source_content=prepared.source_content,
             source_content_type=prepared.source_content_type,
             display_name=prepared.display_name,
+            persona_name=prepared.persona_name,
+            project_id=prepared.project_id,
             generation=generation,
-        )
-        try:
-            create_simple_character(
-                conn,
-                actor=prepared.actor,
-                project_id=prepared.project_id,
-                storage=storage,
-                source_content=prepared.source_content,
-                source_content_type=prepared.source_content_type,
-                display_name=prepared.display_name,
-                persona_name=prepared.persona_name,
-                prepared_publication=publication,
-                before_commit=mark_task_succeeded,
-            )
-        except Exception:
-            cleanup_publication_objects(storage, list(publication.object_keys))
-            raise
+            before_commit=mark_task_succeeded,
+        ) as publish:
+            publish(conn, prepared.actor)
     elif prepared.operation == "REGENERATE":
         if prepared.identity_id is None:
             raise _task_error(409, "CHARACTER_SHEET_IDENTITY_MISSING", "人物身份不存在。")

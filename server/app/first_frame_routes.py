@@ -25,16 +25,15 @@ from app.first_frames import (
     confirm_first_frame,
     current_first_frame_candidates,
     delete_created_first_frames,
-    load_first_frame_generation_work,
-    perform_first_frame_generation,
     prepare_first_frame_generation,
-    store_first_frame_generation,
 )
 from app.image_tasks import (
+    FirstFrameExecution,
     enqueue_first_frame_task,
     latest_image_task,
     load_image_task,
     require_first_frame_task_access,
+    run_first_frame_task_outside_transaction,
 )
 from app.media_routes import get_request_media_storage
 from app.permissions import remap_security_denial, require_project_access
@@ -256,16 +255,10 @@ def generate_project_first_frames(
             character_version_id=request.character_version_id,
             character_reference_selection_id=request.character_reference_selection_id,
         )
-    # COS reads, provider generation and COS writes routinely take 1–3
-    # minutes. They
-    # must run after the fenced customer transaction releases its session-row
-    # lock; otherwise every concurrent desktop request appears to be offline.
-    work = load_first_frame_generation_work(plan, storage=storage)
-    generated = perform_first_frame_generation(
-        work,
-        provider=provider,
+    # 外呼和对象存储耗时较长，先释放客户会话锁，避免阻塞同一会话的其他请求。
+    work, stored = run_first_frame_task_outside_transaction(
+        FirstFrameExecution(plan=plan, provider=provider), storage=storage
     )
-    stored = store_first_frame_generation(work, storage=storage, generated=generated)
     try:
         with db.write() as (conn, _actor):
             row = complete_first_frame_generation(

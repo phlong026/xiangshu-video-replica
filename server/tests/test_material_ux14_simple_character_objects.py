@@ -18,15 +18,18 @@ PG 约束：共享库 ``customer_v3_test``（TEST_POSTGRESQL_URL，经
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import io
 import json
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from uuid import uuid4
 
 import psycopg
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 from pg_test_kit import (
     database_name_of,
     require_pg_or_explicit_skip,
@@ -43,6 +46,7 @@ from app.character_identity import (
 from app.character_image_generation import deterministic_png
 from app.db_pg import close_pg_pool
 from app.db_portable import BusinessConnection
+from app.first_frames import FakeImageProvider
 from app.materials import list_materials
 from app.media import storage_key_from_uri
 from app.simple_character import (
@@ -56,6 +60,7 @@ from app.simple_character import (
     regenerate_simple_character_contact_sheet,
     store_simple_character_publication,
 )
+from app.simple_character_routes import generate_global_simple_character
 from app.storage import (
     FakeStorageAdapter,
     StorageBackendUnavailable,
@@ -346,6 +351,57 @@ def _assert_library_and_reference_chain_intact(
 
 def _create_source_png(tag: bytes) -> bytes:
     return deterministic_png(tag, width=1024, height=1536)
+
+
+@pytest.mark.parametrize("outcome", ["success", "storage", "commit"])
+def test_sync_creation_stages_once_and_cleans_failed_publication(
+    pg: psycopg.Connection, bus: BusinessConnection, outcome: str
+) -> None:
+    user_id = _new_user("sync")
+    _seed_user(pg, user_id)
+    actor = _actor(user_id)
+    storage = _FailingPutStorage(fail_at=6 if outcome == "storage" else OBJECT_BUDGET + 1)
+    writes = []
+
+    class Db:
+        @contextmanager
+        def write(self):
+            writes.append(storage.put_calls)
+            with pg.transaction():
+                yield bus, actor
+                if outcome == "commit" and len(writes) == 2:
+                    raise RuntimeError("commit failed")
+
+    def invoke():
+        return asyncio.run(
+            generate_global_simple_character(
+                storage=storage,
+                provider=FakeImageProvider(),
+                db=Db(),
+                file=UploadFile(
+                    file=io.BytesIO(_create_source_png(b"ux14-sync")),
+                    filename="source.png",
+                    headers={"content-type": "image/png"},
+                ),
+                display_name=DISPLAY_NAME,
+            )
+        )
+
+    if outcome == "success":
+        result = invoke()
+        _assert_single_object_budget(storage)
+        _assert_approved_rows_reuse_generated(pg, result.character_version_id)
+    else:
+        with pytest.raises(HTTPException if outcome == "storage" else RuntimeError) as error:
+            invoke()
+        if outcome == "storage":
+            assert error.value.status_code == 503
+            assert error.value.detail["code"] == "SIMPLE_CHARACTER_STORAGE_UNAVAILABLE"
+        assert not storage._objects
+        assert not pg.execute(
+            "SELECT id FROM assets WHERE created_by_user_id = %s", (user_id,)
+        ).fetchall()
+    assert writes == ([0] if outcome == "storage" else [0, OBJECT_BUDGET])
 
 
 # ---------------------------------------------------------------------------

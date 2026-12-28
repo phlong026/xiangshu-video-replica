@@ -24,6 +24,122 @@ from app.first_frames import (
 )
 
 
+@pytest.mark.parametrize("outcome", ["success", "denied", "provider", "commit"])
+def test_sync_first_frame_keeps_external_work_outside_write_fences(monkeypatch, outcome):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app import first_frame_routes as routes
+    from app import first_frames
+    from app.storage import FakeStorageAdapter
+
+    events = []
+    actor = SimpleNamespace(id="owner")
+    storage = FakeStorageAdapter(provider="fake", bucket="frames")
+    storage.put_object("original", b"source", content_type="image/png")
+    provider = first_frames.FakeImageProvider()
+    plan = SimpleNamespace(
+        project_id="project",
+        actor=actor,
+        model="gpt-image-2",
+        quantity=2,
+        source_frame_asset_id="source",
+        source_frame_selection_version_id="selection",
+        character_inputs=None,
+        source_asset={},
+        reference_assets=[],
+        project_appearance=None,
+        effective_prompt="prompt",
+        aspect_ratio=None,
+        replace_scene=False,
+    )
+
+    @contextmanager
+    def write():
+        events.append("begin")
+        try:
+            yield object(), actor
+            if outcome == "commit" and events[-1] == "publish":
+                raise RuntimeError("commit failed")
+        finally:
+            events.append("end")
+
+    def prepare(conn, **kwargs):
+        events.append("prepare")
+        assert kwargs["actor"] is actor and kwargs["quantity"] == 2
+        if outcome == "denied":
+            raise HTTPException(403, "denied")
+        return plan
+
+    def read(storage, asset):
+        events.append("read")
+        return ImageInput(storage.get_object("original"), "image/png", "source.png")
+
+    edit = provider.edit
+
+    def generate(**kwargs):
+        events.append("generate")
+        if outcome == "provider":
+            raise ImageProviderFailed("failed")
+        return edit(**kwargs)
+
+    put = storage.put_object
+
+    def archive(*args, **kwargs):
+        events.append("archive")
+        return put(*args, **kwargs)
+
+    def publish(conn, *, work, provider, stored):
+        events.append("publish")
+        assert work.actor is actor and provider.provider_name == "fake"
+        assert len(stored.candidates) == 2
+        assert all(item["quality"] is None for item in stored.candidates)
+        assert all(
+            storage.get_object(item["storage_key"]) == b"source" for item in stored.candidates
+        )
+        return {
+            "id": "version",
+            "project_id": "project",
+            "asset_id": None,
+            "kind": "first_frame",
+            "version_number": 1,
+            "payload_json": "{}",
+            "created_by_user_id": actor.id,
+            "created_at": "now",
+        }
+
+    monkeypatch.setattr(routes, "prepare_first_frame_generation", prepare)
+    monkeypatch.setattr(first_frames, "read_asset_image", read)
+    monkeypatch.setattr(provider, "edit", generate)
+    monkeypatch.setattr(storage, "put_object", archive)
+    monkeypatch.setattr(routes, "complete_first_frame_generation", publish)
+
+    def invoke():
+        return routes.generate_project_first_frames(
+            "project",
+            routes.GenerateFirstFramesRequest(quantity=2),
+            storage,
+            provider,
+            SimpleNamespace(write=write),
+        )
+
+    expected = ["begin", "prepare", "end"]
+    if outcome != "denied":
+        expected += ["read", "generate"]
+    if outcome in {"success", "commit"}:
+        expected += ["archive", "archive", "begin", "publish", "end"]
+    if outcome == "success":
+        assert invoke().id == "version"
+        assert len(storage._objects) == 3
+    else:
+        with pytest.raises(RuntimeError if outcome == "commit" else HTTPException) as error:
+            invoke()
+        if outcome != "commit":
+            assert error.value.status_code == (403 if outcome == "denied" else 502)
+        assert set(storage._objects) == {"original"}
+    assert events == expected
+
+
 @pytest.mark.parametrize(
     ("production", "saved", "config", "image", "quality"),
     [

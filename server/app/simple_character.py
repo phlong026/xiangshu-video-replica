@@ -375,6 +375,50 @@ def store_simple_character_publication(
         ) from exc
 
 
+@contextmanager
+def stage_simple_character_creation(
+    *,
+    actor: CurrentUser,
+    storage: StorageAdapter,
+    source_content: bytes,
+    source_content_type: str,
+    display_name: str,
+    persona_name: str,
+    project_id: str | None,
+    generation: PreparedSimpleCharacterGeneration,
+    before_commit: Callable[[SimpleCharacterCreationResult], None] | None = None,
+) -> Iterator[Callable[[BusinessConnection, CurrentUser], SimpleCharacterCreationResult]]:
+    """预存一次。调用方决定发布事务边界，并传入事务内重新核验的用户。"""
+    publication = store_simple_character_publication(
+        actor=actor,
+        storage=storage,
+        source_content=source_content,
+        source_content_type=source_content_type,
+        display_name=display_name,
+        generation=generation,
+    )
+
+    def publish(conn: BusinessConnection, writer: CurrentUser) -> SimpleCharacterCreationResult:
+        return create_simple_character(
+            conn,
+            actor=writer,
+            project_id=project_id,
+            storage=storage,
+            source_content=source_content,
+            source_content_type=source_content_type,
+            display_name=display_name,
+            persona_name=persona_name,
+            prepared_publication=publication,
+            before_commit=before_commit,
+        )
+
+    try:
+        yield publish
+    except Exception:
+        cleanup_publication_objects(storage, list(publication.object_keys))
+        raise
+
+
 def _put_initial_publication(
     storage: StorageAdapter,
     actor: CurrentUser,

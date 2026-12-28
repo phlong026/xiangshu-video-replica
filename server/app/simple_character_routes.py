@@ -19,13 +19,13 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.concurrency import contextmanager_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from app import content_store
 from app.async_compat import reject_legacy_sync_operation
 from app.auth import AuthenticatedUser, CurrentUser, Database, ReadDatabase, ShortAuthUser
-from app.character_asset_review import cleanup_publication_objects
 from app.character_contracts import PersonIdentity, PublishedCharacterViewType
 from app.character_identity import (
     character_error,
@@ -54,7 +54,6 @@ from app.simple_character import (
     CharacterStorageCleanupPlan,
     archive_simple_character_identity,
     cleanup_deleted_character_objects,
-    create_simple_character,
     delete_simple_character_identity,
     delete_simple_scene_look,
     list_simple_library_page,
@@ -63,7 +62,7 @@ from app.simple_character import (
     prepare_simple_character_generation,
     regenerate_simple_character_contact_sheet,
     rename_simple_character_identity,
-    store_simple_character_publication,
+    stage_simple_character_creation,
     update_simple_character_profile,
 )
 from app.storage import (
@@ -823,30 +822,20 @@ async def _generate_character(
         display_name=display_name,
         image_provider=provider,
     )
-    prepared = await run_in_threadpool(
-        store_simple_character_publication,
+    creation = stage_simple_character_creation(
         actor=actor,
         storage=storage,
         source_content=content,
         source_content_type=content_type,
         display_name=display_name,
+        persona_name=persona_name.strip() or display_name.strip(),
+        project_id=project_id,
         generation=generation,
     )
-    try:
+    async with contextmanager_in_threadpool(creation) as publish:
         with db.write() as (conn, actor):
             try:
-                result = await run_in_threadpool(
-                    create_simple_character,
-                    conn,
-                    actor=actor,
-                    project_id=project_id,
-                    storage=storage,
-                    source_content=content,
-                    source_content_type=content_type,
-                    display_name=display_name,
-                    persona_name=persona_name.strip() or display_name.strip(),
-                    prepared_publication=prepared,
-                )
+                result = await run_in_threadpool(publish, conn, actor)
             except HTTPException:
                 raise
             except Exception as exc:
@@ -855,9 +844,6 @@ async def _generate_character(
                     500, "SIMPLE_CHARACTER_GENERATION_FAILED", "一键生成人物失败，请稍后重试。"
                 ) from exc
             return SimpleCharacterResponse.model_validate(result, from_attributes=True)
-    except Exception:
-        cleanup_publication_objects(storage, list(prepared.object_keys))
-        raise
 
 
 async def _enqueue_simple_character_upload(
