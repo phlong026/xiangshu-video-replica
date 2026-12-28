@@ -19,7 +19,7 @@ import os
 from app.api_errors import http_error as _http
 from app.billing_catalog import VIDEO_SERVICES
 from app.db_portable import BusinessConnection
-from app.usage_billing import finalize_pending_operation
+from app.usage_billing import REWRITE_BILLING_MATCH, finalize_pending_operation
 
 # 只扫真金白银的服务线（768P 16-30 秒长档与 768P 同走 generation_tasks）；
 # viral_* 等小额服务有自己的 30 分钟释放窗口，且它们的源行不在这几张任务表里，
@@ -35,7 +35,12 @@ _MONEY_SERVICES = (
 # 这些原因禁止自动收口：未知结果必须先核对（不自动重投也不自动退分），
 # first_frame 的交付数只认发布事务，孤儿没有源任务可核对。
 _NEVER_AUTO_FINALIZE = frozenset(
-    {"UNKNOWN_TIMEOUT", "DELIVERY_UNFINALIZED", "ORPHAN_SOURCE_MISSING"}
+    {
+        "UNKNOWN_TIMEOUT",
+        "DELIVERY_UNFINALIZED",
+        "ORPHAN_SOURCE_MISSING",
+        "SOURCE_OWNERSHIP_UNRESOLVED",
+    }
 )
 
 _REASON_LABELS = {
@@ -44,6 +49,7 @@ _REASON_LABELS = {
     "UNKNOWN_TIMEOUT": "任务结果迟迟未确认",
     "DELIVERY_UNFINALIZED": "任务已完成，实际交付数量还未确认",
     "ORPHAN_SOURCE_MISSING": "积分已冻结，找不到对应任务",
+    "SOURCE_OWNERSHIP_UNRESOLVED": "积分已冻结，任务归属或计费轮次待核对",
 }
 
 _STUCK_MINUTES_ENV = "VIDEO_REPLICA_BILLING_STUCK_AFTER_MINUTES"
@@ -106,13 +112,19 @@ def enqueue_stuck_billing_operations(conn: BusinessConnection, *, limit: int = 1
     账单主键区分同号异主。优先补入缺失条目，已升级的只刷新证据，不重开。
     """
     rows = conn.execute(
-        """
+        f"""  -- 对改写和分析，只收录无法归属的旧预留。
         WITH pending AS MATERIALIZED (
             SELECT o.id, o.service, o.source_id, o.user_id, o.billing_round, o.created_at,
                    o.task_kind, CASE WHEN o.service=ANY(%s) THEN 'generation'
                                      ELSE o.service END AS kind
             FROM billing_task_facts o
-            WHERE o.state='PENDING' AND o.user_id IS NOT NULL AND o.service=ANY(%s)
+            WHERE o.state='PENDING' AND o.user_id IS NOT NULL
+                AND (o.service=ANY(%s)
+                  OR (o.service='analysis' AND o.task_kind IS NULL)
+                  OR (o.service='rewrite' AND NOT EXISTS (
+                      SELECT FROM script_rewrite_tasks t
+                      WHERE t.id=o.source_id AND {REWRITE_BILLING_MATCH}
+                  )))
                 AND o.created_at < now() - (%s * interval '1 minute')
             ORDER BY EXISTS (SELECT FROM billing_reconciliation_items q
                 WHERE q.billing_operation_id=o.id AND q.state IN ('OPEN','ESCALATED')),
@@ -140,6 +152,7 @@ def enqueue_stuck_billing_operations(conn: BusinessConnection, *, limit: int = 1
                 AND c.id=o.source_id AND c.created_by=o.user_id
         ), classified AS (
             SELECT e.*, CASE
+                WHEN kind IN ('analysis','rewrite') THEN 'SOURCE_OWNERSHIP_UNRESOLVED'
                 WHEN status IS NULL THEN 'ORPHAN_SOURCE_MISSING'
                 WHEN kind IN ('generation','oral') AND status='SUBMISSION_UNCERTAIN'
                     THEN 'UNKNOWN_TIMEOUT'
@@ -167,7 +180,7 @@ def enqueue_stuck_billing_operations(conn: BusinessConnection, *, limit: int = 1
         DO UPDATE SET reason=EXCLUDED.reason, detail_json=EXCLUDED.detail_json, updated_at=now()
         WHERE billing_reconciliation_items.owner_user_id=EXCLUDED.owner_user_id
         RETURNING (xmax=0) AS inserted
-        """,
+        """,  # noqa: S608 - 仅插入固定的改写归属条件
         (list(VIDEO_SERVICES), list(_MONEY_SERVICES), _stuck_after_minutes(), limit),
     ).fetchall()
     return sum(bool(row[0]) for row in rows)

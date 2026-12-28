@@ -27,8 +27,10 @@ from test_customer_pricing import (  # noqa: F401
 _COPY_TEXT = "任务接口里必须被门禁住的一段共享文案"
 
 
-@pytest.mark.parametrize("service", ["rewrite", "asr", "asr_evidence"])
-def test_script_billing_uses_task_owner(gate_client, route_state, service):
+@pytest.mark.parametrize(
+    ("service", "foreign_round"), [("rewrite", 1), ("rewrite", 2), ("asr", 2), ("asr_evidence", 2)]
+)
+def test_script_billing_uses_task_owner(gate_client, route_state, service, foreign_round):
     from decimal import Decimal
 
     from fastapi import HTTPException
@@ -72,7 +74,12 @@ def test_script_billing_uses_task_owner(gate_client, route_state, service):
         kind = "rewrite" if source == "rewrite" else "asr"
         own = accept_operation(conn, user_id=owner, service=kind, source_id=source, units=3)
         foreign = accept_operation(
-            conn, user_id=other, service=kind, source_id=source, units=9, billing_round=2
+            conn,
+            user_id=other,
+            service=kind,
+            source_id=source,
+            units=9,
+            billing_round=foreign_round,
         )
         if service == "asr_evidence":
             raw.execute("UPDATE script_from_audio_tasks SET result_json='{}' WHERE id='audio'")
@@ -84,6 +91,15 @@ def test_script_billing_uses_task_owner(gate_client, route_state, service):
         elif service == "rewrite":
             lease = acquire_script_rewrite_task(conn, worker_id="worker")
             assert lease is not None
+            if foreign_round == 2:
+                # 跨人重试无法仅凭创建人判定归属。核实当前轮绑定后才可提交。
+                with pytest.raises(RuntimeError, match="Ambiguous rewrite"), raw.transaction():
+                    mark_script_rewrite_submission_started(conn, lease=lease)
+                assert raw.execute("SELECT count(*) FROM billing_attempts").fetchone()[0] == 0
+                raw.execute(
+                    "UPDATE script_rewrite_tasks SET billing_operation_id=%s WHERE id='rewrite'",
+                    (own,),
+                )
             mark_script_rewrite_submission_started(conn, lease=lease)
             complete_script_rewrite_task(
                 conn,
@@ -99,14 +115,14 @@ def test_script_billing_uses_task_owner(gate_client, route_state, service):
                 conn, lease=audio_lease, result=TranscriptResult("稿", None, "zh")
             )
         rows = raw.execute(
-            "SELECT id,state,charged_credits FROM billing_operations WHERE source_id=%s "
-            "ORDER BY billing_round",
+            "SELECT id,state,charged_credits FROM billing_operations WHERE source_id=%s",
             (source,),
         ).fetchall()
-        assert [(row[0], row[1], row[2]) for row in rows] == [
-            (own, "SUCCEEDED", {"asr": 6, "rewrite": 2, "asr_evidence": 4}[service]),
-            (foreign, "PENDING", 0),
-        ]
+        assert len(rows) == 2
+        assert {row[0]: (row[1], row[2]) for row in rows} == {
+            own: ("SUCCEEDED", {"asr": 6, "rewrite": 2, "asr_evidence": 4}[service]),
+            foreign: ("PENDING", 0),
+        }
         if service != "asr_evidence":
             assert [row[0] for row in raw.execute("SELECT operation_id FROM billing_attempts")] == [
                 own

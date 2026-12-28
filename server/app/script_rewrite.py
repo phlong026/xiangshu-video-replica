@@ -784,7 +784,7 @@ def _rewrite_operation(conn: BusinessConnection, task_id: str) -> str | None:
         "FROM script_rewrite_tasks t JOIN billing_operations o "
         "ON o.source_id=t.id AND o.service='rewrite' "
         "WHERE t.id=%s AND (o.state='PENDING' OR o.id=t.billing_operation_id) "
-        "ORDER BY matched DESC NULLS LAST, o.billing_round DESC LIMIT 1",
+        "ORDER BY matched DESC NULLS LAST LIMIT 1",
         (task_id,),
     ).fetchone()
     if row is None:

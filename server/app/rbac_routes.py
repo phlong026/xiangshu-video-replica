@@ -674,6 +674,14 @@ def delete_project(
             WHERE analysis_tasks.project_id = %s
               AND analysis_tasks.status IN ('PENDING', 'RUNNING')
             UNION ALL
+            -- 删除任一候选都会让未注明来源的旧账误归到另一项目。
+            SELECT a.project_id
+            FROM analysis_tasks a
+            JOIN replica_prompt_tasks p ON p.id=a.id AND p.created_by_user_id=a.created_by_user_id
+            JOIN billing_operations o ON o.source_id=a.id AND o.user_id=a.created_by_user_id
+            WHERE o.service='analysis' AND o.source_kind IS NULL AND o.state='PENDING'
+              AND a.project_id<>p.project_id AND %s IN (a.project_id, p.project_id)
+            UNION ALL
             SELECT first_frame_tasks.project_id
             FROM first_frame_tasks
             WHERE first_frame_tasks.project_id = %s
@@ -681,7 +689,7 @@ def delete_project(
         ) AS active_project_tasks
         LIMIT 1
         """,
-        (project_id, project_id, project_id, project_id),
+        (project_id, project_id, project_id, project_id, project_id),
     ).fetchone()
     if has_active_tasks:
         raise HTTPException(
