@@ -186,7 +186,18 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            # PostgreSQL 回退合并点时，直接指定父版本只会拆成两条分支。
+            # 在 DDL 提交前拒绝这种结果，已有双头仍可用 current 诊断并合并。
+            migration = context.get_context()
+            from_merge = connection.dialect.name == "postgresql" and (
+                migration.get_current_heads() == ("20261227T1300_merge_admin_billing",)
+            )
             context.run_migrations()
+            if from_merge and len(migration.get_current_heads()) > 1:
+                raise RuntimeError(
+                    "rollback would leave multiple revisions; use the branch-qualified "
+                    "downgrade in the customer deployment runbook"
+                )
 
 
 if context.is_offline_mode():
