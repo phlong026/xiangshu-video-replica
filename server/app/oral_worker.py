@@ -18,6 +18,7 @@ from uuid import uuid4
 import psycopg
 
 from app import content_store
+from app.billing_catalog import CreditOverflow
 from app.db_portable import BusinessConnection
 from app.external_calls import external_call_context, parse_provider_error
 from app.generation import (
@@ -44,7 +45,7 @@ from app.media_tools import (
     normalize_audio_to_mp3,
 )
 from app.oral import DEFAULT_VOICE_LANGUAGE, oral_vendor_title
-from app.oral_delivery import confirmed_result
+from app.oral_delivery import confirmed_result, matches_order
 from app.storage import StorageAdapter, StoredObject
 
 logger = logging.getLogger(__name__)
@@ -606,6 +607,8 @@ def _perform_oral_work(
                     duration_sec=video_snapshot.duration,
                 )
             if video_snapshot.status == "FAILED":
+                if not matches_order(row, video_snapshot):
+                    return OralWorkResult("invalid")
                 _, reason = parse_provider_error(json.dumps(video_snapshot.raw), provider="hifly")
                 return OralWorkResult("failed", message=reason or "生成服务返回失败，未附原因")
             return OralWorkResult("waiting")
@@ -935,23 +938,33 @@ def finalize_oral_work(
             return
 
         if result.outcome == "ready":
-            transition(
-                """status = 'SUCCEEDED', provider_result_url = %s, duration_sec = %s,
-                   next_attempt_at = NULL, error_message = NULL""",
-                result.provider_result_url,
-                result.duration_sec,
-            )
             from app.usage_billing import complete_source_attempt
 
-            complete_source_attempt(
-                conn,
-                lease.record_id,
-                usage=result.duration_sec,
-                service="oral",
-                user_id=str(lease.row["owner_user_id"]),
-            )
-            finalize_oral_billing(conn, oral_task_id=lease.record_id)
-            return
+            try:
+                # 成本和积分都有存储上限。溢出时一起撤销交付与结算，保留外层租约。
+                with conn.raw.transaction():
+                    transition(
+                        """status = 'SUCCEEDED', provider_result_url = %s, duration_sec = %s,
+                           next_attempt_at = NULL, error_message = NULL""",
+                        result.provider_result_url,
+                        result.duration_sec,
+                    )
+                    complete_source_attempt(
+                        conn,
+                        lease.record_id,
+                        usage=result.duration_sec,
+                        service="oral",
+                        user_id=str(lease.row["owner_user_id"]),
+                    )
+                    finalize_oral_billing(conn, oral_task_id=lease.record_id)
+                return
+            except (CreditOverflow, psycopg.errors.NumericValueOutOfRange) as exc:
+                logger.warning(
+                    "oral settlement out of range: task=%s error=%s",
+                    lease.record_id,
+                    type(exc).__name__,
+                )
+                result = OralWorkResult("invalid")
 
         if lease.kind == "task_archive" or result.outcome == "invalid":
             # 缺少可信回执时保留原冻结。仅用户主动重试时复查，不重提、不退款。

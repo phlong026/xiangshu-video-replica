@@ -4343,6 +4343,66 @@ def test_oral_delivery_requires_matching_unreleased_legacy_reservation(scene: st
     assert _wallet("employee_1") == (20, 0)
 
 
+def test_oral_legacy_review_requires_same_owner_round_and_direct_proof(scene: str) -> None:
+    from app.billing_reviews import save_review
+
+    avatar, _ = _seed_ready_assets()
+    _seed_oral_task_row("direct", owner_user_id="employee_1", avatar_id=avatar, status="SUCCEEDED")
+    url = "https://hfcdn.lingverse.co/sample.mp4"
+    _exec(
+        "UPDATE oral_tasks SET provider_charge_state='CHARGED', submission_state='SUBMITTED', "
+        "vendor_task_id='original', billing_round=1, duration_sec=2, provider_result_url=%s "
+        "WHERE id='direct'",
+        (url,),
+    )
+    _exec("UPDATE wallets SET available_credits=17, reserved_credits=3 WHERE user_id='employee_1'")
+    _exec(
+        "INSERT INTO wallet_transactions (id,user_id,type,available_delta,reserved_delta,"
+        "oral_task_id,billing_round,idempotency_key,auth_source,pricing_snapshot_json) "
+        "VALUES ('old','employee_1','RESERVE',-3,3,'direct',1,'old-key','session',%s)",
+        ('{"unit_credits":3}',),
+    )
+    assert _finalize_billing(oral_task_id="direct").transaction_type == "SETTLE"
+    settlement = _fetch(
+        "SELECT id FROM wallet_transactions WHERE oral_task_id='direct' AND type='SETTLE'"
+    )
+
+    def verify() -> dict[str, object]:
+        with pg_transaction() as raw:
+            return save_review(
+                BusinessConnection.postgres(raw),
+                subject_id=settlement["id"],
+                kind="legacy_settlement",
+                state="verified",
+                owner="admin_1",
+                actor_id="admin_1",
+                next_step="已核对原始订单",
+                next_review_on=None,
+                evidence_ref="receipt",
+                expected_version=0,
+            )
+
+    for owner, billing_round, proof in [
+        ("admin_1", 1, url),
+        ("employee_1", 2, url),
+        ("employee_1", 1, "https://example.org/wrong.mp4"),
+        ("employee_1", 1, url),
+    ]:
+        _exec(
+            "UPDATE oral_tasks SET owner_user_id=%s, billing_round=%s, provider_result_url=%s "
+            "WHERE id='direct'",
+            (owner, billing_round, proof),
+        )
+        if (owner, billing_round, proof) == ("employee_1", 1, url):
+            assert verify()["state"] == "verified"
+        else:
+            with pytest.raises(HTTPException) as err:
+                verify()
+            assert err.value.status_code == 409
+    assert _wallet() == (17, 0)
+    assert _count("SELECT count(*) FROM wallet_transactions WHERE oral_task_id='direct'") == 2
+
+
 def test_oral_delivery_rejects_stale_attempt_and_replayed_result(
     scene: str, fake_source_storage: FakeSourceStorage
 ) -> None:
@@ -4699,7 +4759,10 @@ def test_oral_receipt_requires_original_task_duration_and_private_url() -> None:
     assert confirmed_result(row, snapshot)
     assert not confirmed_result(row, replace(snapshot, raw={"task_id": "order-2"}))
     assert not confirmed_result(row, replace(snapshot, duration=13))
-    for invalid in [None, 0, -1, True, 10**12]:
+    assert confirmed_result(
+        {"vendor_task_id": "order-1"}, replace(snapshot, duration=2_147_483_647)
+    )
+    for invalid in [None, 0, -1, True, 2_147_483_648, 10**12]:
         assert not confirmed_result(
             {"vendor_task_id": "order-1"}, replace(snapshot, duration=invalid)
         )
@@ -4722,10 +4785,32 @@ def test_oral_non_integer_status_cannot_determine_billing(status: object) -> Non
     assert vendor.video_task("order-1").status == "UNKNOWN"
 
 
+@pytest.mark.parametrize(
+    ("receipt", "price", "cost"),
+    [
+        (
+            {"status": 3, "video_url": "https://tmp.example/invalid-result.mp4", "duration": 12},
+            0.1,
+            0.05,
+        ),
+        ({"status": 4, "task_id": "other-order"}, 0.1, 0.05),
+        ({"status": 3, "duration": 2_147_483_648}, 0.1, 0.05),
+        ({"status": 3, "duration": 1_073_741_824}, 2, 0.05),
+        ({"status": 3, "duration": 100_000_000}, 0.1, 100_000_000),
+    ],
+)
 def test_oral_worker_rejects_invalid_provider_video_without_settlement(
-    scene: str, fake_source_storage: FakeSourceStorage
+    scene: str,
+    fake_source_storage: FakeSourceStorage,
+    receipt: dict[str, object],
+    price: float,
+    cost: float,
 ) -> None:
     avatar_id, voice_id = _seed_ready_assets()
+    _exec(
+        "UPDATE billing_tariffs SET unit_credits=%s, unit_cost_fen=%s WHERE service='oral'",
+        (price, cost),
+    )
     vendor, transport = make_vendor()
     transport.on(
         "POST",
@@ -4735,13 +4820,7 @@ def test_oral_worker_rejects_invalid_provider_video_without_settlement(
     transport.on(
         "GET",
         "/api/v2/hifly/video/task",
-        envelope(
-            {
-                "status": 3,
-                "video_url": "https://tmp.example/invalid-result.mp4",
-                "duration": 12,
-            }
-        ),
+        envelope({"video_url": "https://hfcdn.lingverse.co/sample.mp4", **receipt}),
     )
     transport.on("GET", "https://tmp.example/invalid-result.mp4", b"not-a-video")
     created = _create_task(
@@ -4757,8 +4836,20 @@ def test_oral_worker_rejects_invalid_provider_video_without_settlement(
         idempotency_key="oral-invalid-result-key",
         vendor=vendor,
     )
+    reserved_wallet = _wallet()
+    assert reserved_wallet[1] > 0
 
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
+    from app.usage_billing import begin_attempt
+
+    operation = _fetch(
+        "SELECT id FROM billing_operations WHERE service='oral' AND source_id=%s",
+        (created.task_id,),
+    )
+    with pg_transaction() as raw:
+        attempt = begin_attempt(
+            BusinessConnection.postgres(raw), operation_id=operation["id"], attempt_key="submit"
+        )
     _exec("UPDATE oral_tasks SET next_attempt_at = NULL WHERE id = %s", (created.task_id,))
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
     _run_oral_worker_step(vendor=vendor, storage=fake_source_storage)
@@ -4769,7 +4860,11 @@ def test_oral_worker_rejects_invalid_provider_video_without_settlement(
     )
     assert task is not None
     assert tuple(task) == ("ARCHIVE_FAILED", None, "口播成片链接或时长无效")
-    assert _wallet("employee_1") == (19, 1)
+    assert _wallet() == reserved_wallet
+    assert (
+        _fetch("SELECT state FROM billing_attempts WHERE id=%s", (attempt,))["state"] == "PENDING"
+    )
+    assert _count("SELECT queue_slot_acquired FROM oral_tasks WHERE id=%s", (created.task_id,)) == 0
     ledger = _fetchall(
         "SELECT type FROM wallet_transactions WHERE oral_task_id = %s ORDER BY ledger_sequence",
         (created.task_id,),

@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from app.billing_catalog import MAX_BILLABLE_UNITS
+
 if TYPE_CHECKING:
     from app.hifly import HiflyVideoTaskSnapshot
 
@@ -28,16 +30,20 @@ def valid_result_url(value: object) -> bool:
     )
 
 
+def matches_order(row: dict[str, Any], snapshot: HiflyVideoTaskSnapshot) -> bool:
+    order = str(row.get("vendor_task_id") or "")
+    return bool(order.strip()) and str(snapshot.raw.get("task_id", order)) == order
+
+
 def confirmed_result(row: dict[str, Any], snapshot: HiflyVideoTaskSnapshot) -> bool:
     """只接受原任务的成功回执。历史重试和再次领取都不能改写计费时长。"""
     return (
         snapshot.status == "DONE"
-        and bool(row.get("vendor_task_id"))
-        and str(snapshot.raw.get("task_id", row["vendor_task_id"])) == str(row["vendor_task_id"])
+        and matches_order(row, snapshot)
         and valid_result_url(snapshot.video_url)
         and isinstance(snapshot.duration, int)
         and not isinstance(snapshot.duration, bool)
-        and 0 < snapshot.duration < 10**12  # duration_sec 为 numeric(18,6)
+        and 0 < snapshot.duration <= MAX_BILLABLE_UNITS
         and row.get("duration_sec") in (None, snapshot.duration)
     )
 
