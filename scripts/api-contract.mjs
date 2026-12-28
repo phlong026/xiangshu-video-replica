@@ -4,9 +4,10 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import openapiTS, { astToString, COMMENT_HEADER } from "openapi-typescript";
 
+import { bindings } from "./api-bindings.mjs";
 const root = new URL("../", import.meta.url);
 process.chdir(fileURLToPath(root));
-const target = "client/src/generated/api.ts";
+
 const biome = createRequire(import.meta.url).resolve(
   "@biomejs/biome/bin/biome",
 );
@@ -40,20 +41,30 @@ const schema = execFileSync(
   },
 );
 
-const ast = await openapiTS(JSON.parse(schema), {
-  cwd: root,
-});
-const generated = execFileSync(
-  process.execPath,
-  [biome, "format", "--stdin-file-path", target],
-  { ...options, encoding: "utf8", input: COMMENT_HEADER + astToString(ast) },
-);
-
-if (process.argv[2] === "--write") {
-  writeFileSync(target, generated);
-} else if (readFileSync(target, "utf8") !== generated) {
-  console.error(
-    `${target} 与服务端契约不一致，请在仓库根目录运行 npm run generate:api。`,
+const spec = JSON.parse(schema);
+const ast = await openapiTS(spec, { cwd: root });
+const outputs = {
+  api: astToString(ast),
+  workspace: bindings(spec, readFileSync("client/src/api.ts", "utf8"), false),
+  control: bindings(
+    spec,
+    readFileSync("client/src/api.admin.ts", "utf8"),
+    true,
+  ),
+};
+for (const [name, source] of Object.entries(outputs)) {
+  const target = `client/src/generated/${name}.ts`;
+  const generated = execFileSync(
+    process.execPath,
+    [biome, "format", "--stdin-file-path", target],
+    { ...options, encoding: "utf8", input: COMMENT_HEADER + source },
   );
-  process.exitCode = 1;
+  if (process.argv[2] === "--write") {
+    writeFileSync(target, generated);
+  } else if (readFileSync(target, "utf8") !== generated) {
+    console.error(
+      `${target} 与服务端契约不一致，请在仓库根目录运行 npm run generate:api。`,
+    );
+    process.exitCode = 1;
+  }
 }

@@ -29,6 +29,7 @@ import {
 import { createControlRequest } from "./controlRequest";
 import { attachCustomerTaskReferences } from "./customerTaskReferences";
 import type { components } from "./generated/api";
+import { bindWorkspace } from "./generated/workspace";
 
 // MATERIAL-PERF-C（P0-6）：启动扇出约 20–40 个请求，5 秒硬超时会让任何一片
 // 慢请求把对应数据降级为空（首开缺内容）。默认放宽到 10 秒，配合 loadStudioData
@@ -588,79 +589,6 @@ export type CharacterVersionInput = Required<
   Schema["CharacterVersionCreateRequest"]
 >;
 
-// 仅用于工作台中无额外请求头、无自定义超时的 JSON 接口。
-// 路径参数统一编码。生成接口沿用自己的冲突提示，管理端和客户中心不共用凭据。
-type BodylessAction =
-  | [EmptyItem<"post">, string, "POST", number?]
-  | [EmptyItem<"delete">, string, "DELETE"];
-
-function workspaceRequests(request: typeof requestGenerationJson) {
-  // 仅在生成契约缺失或业务需要收窄类型时显式指定泛型。
-  type GetPath = Exclude<EmptyRoute<"get">, ItemPath<"get">>;
-  function get<P extends GetPath>(
-    path: P,
-    message: string,
-  ): () => Promise<JsonResult<P, "get">>;
-  function get<T>(path: GetPath, message: string): () => Promise<T>;
-  function get<T>(path: GetPath, message: string) {
-    return () => request<T>(path, message);
-  }
-
-  function byId<P extends EmptyItem<"get">>(
-    path: P,
-    message: string,
-  ): (id: string) => Promise<JsonResult<P, "get">>;
-  function byId<T, Id extends string = string>(
-    ...args: [ItemPath<"get">, string] | BodylessAction
-  ): (id: Id) => Promise<T>;
-  function byId<T>(
-    path: string,
-    message: string,
-    method?: "POST" | "DELETE",
-    timeoutMs?: number,
-  ) {
-    return async (id: string) =>
-      request<T>(
-        itemPath(path, id),
-        message,
-        method ? { method } : {},
-        timeoutMs,
-      );
-  }
-
-  function writeById<P extends ItemPath<"post">>(
-    path: P,
-    message: string,
-  ): (id: string, input: JsonBody<P, "post">) => Promise<JsonResult<P, "post">>;
-  function writeById<P extends ItemPath<"patch">>(
-    path: P,
-    message: string,
-    method: "PATCH",
-  ): (
-    id: string,
-    input: JsonBody<P, "patch">,
-  ) => Promise<JsonResult<P, "patch">>;
-  function writeById<Input, Result>(
-    ...args: [ItemPath<"post">, string] | [ItemPath<"patch">, string, "PATCH"]
-  ): (id: string, input: Input) => Promise<Result>;
-  function writeById<Input, Result>(
-    path: string,
-    message: string,
-    method: "POST" | "PATCH" = "POST",
-  ) {
-    return async (id: string, input: Input) =>
-      request<Result>(itemPath(path, id), message, jsonBody(method, input));
-  }
-  // 成功后仍需解析 JSON，保留原有错误处理与任务编号补全。
-  function discard(...args: BodylessAction) {
-    const run = byId<unknown>(...args);
-    return async (id: string) => {
-      await run(id);
-    };
-  }
-  return { get, byId, writeById, discard };
-}
-
 function jsonBody<M extends "POST" | "PUT" | "PATCH">(
   method: M,
   value: unknown,
@@ -668,17 +596,79 @@ function jsonBody<M extends "POST" | "PUT" | "PATCH">(
   return { method, body: JSON.stringify(value) };
 }
 
-const workspace = workspaceRequests(requestApiJson);
-const generation = workspaceRequests(requestGenerationJson);
-
-// 204 接口没有 JSON，错误仍走原有工作台文案。
-function removeById(path: EmptyItem<"delete">, message: string) {
-  return async (id: string) => {
-    const response = await requestApi(itemPath(path, id), { method: "DELETE" });
-    if (!response.ok)
-      throw new Error(await responseErrorMessage(response, message));
+// 方法和路径由服务端契约提供。生成冲突提示、超时和成功时是否返回数据由客户端决定。
+function workspaceRequests(request: typeof requestGenerationJson) {
+  return {
+    get:
+      <P extends Exclude<EmptyRoute<"get">, ItemPath<"get">>>(path: P) =>
+      <Result = JsonResult<P, "get">>(message: string) =>
+      () =>
+        request<Result>(path, message),
+    item:
+      <
+        M extends "get" | "post" | "delete",
+        P extends M extends "get" ? ItemPath<"get"> : EmptyItem<M>,
+      >(
+        path: P,
+        method: M,
+      ) =>
+      <Result = JsonResult<P & Route<M>, M>, Id extends string = string>(
+        message: string,
+        timeoutMs?: number,
+      ) =>
+      async (id: Id) =>
+        request<Result>(
+          itemPath(path, id),
+          message,
+          method === "get" ? {} : { method: method.toUpperCase() },
+          timeoutMs,
+        ),
+    write:
+      <M extends "post" | "patch", P extends ItemPath<M>>(path: P, method: M) =>
+      <Input = JsonBody<P, M>, Result = JsonResult<P, M>>(message: string) =>
+      async (id: string, input: Input) =>
+        request<Result>(
+          itemPath(path, id),
+          message,
+          jsonBody(method === "post" ? "POST" : "PATCH", input),
+        ),
   };
 }
+
+const requests = {
+  workspace: workspaceRequests(requestApiJson),
+  generation: workspaceRequests(requestGenerationJson),
+  // 仅 204 跳过响应体解析。其他丢弃结果的操作仍需解析 JSON 和补全任务编号。
+  remove:
+    (path: EmptyItem<"delete">) => (message: string) => async (id: string) => {
+      const response = await requestApi(itemPath(path, id), {
+        method: "DELETE",
+      });
+      if (!response.ok)
+        throw new Error(await responseErrorMessage(response, message));
+    },
+  discard:
+    (
+      path: EmptyItem<"delete"> | EmptyItem<"post">,
+      method: "DELETE" | "POST",
+    ) =>
+    (message: string) =>
+    async (id: string) => {
+      await requestApiJson(itemPath(path, id), message, { method });
+    },
+};
+export type WorkspaceBindings = typeof requests;
+const {
+  workspace,
+  workspaceAction,
+  generation,
+  generationAction,
+  discard,
+  discardDelete,
+  workspacePatch,
+  workspaceDelete,
+  workspaceRemove,
+} = bindWorkspace(requests);
 
 export async function getHealth(): Promise<HealthResponse> {
   return requestJson<HealthResponse>("/health", "本地服务暂不可用");
@@ -688,10 +678,7 @@ export type StudioStats = Schema["StudioStatsResponse"];
 
 /** 平台侧真实工作台统计（C6/C10a）：GET /api/studio/stats。
  * 统计可见普通生成和口播任务；播放/互动等外部平台数据不在其中。 */
-export const getStudioStats = workspace.get(
-  "/api/studio/stats",
-  "读取工作台统计失败",
-);
+export const getStudioStats = workspace.readStudioStats("读取工作台统计失败");
 
 export type StudioNotificationPreferences = Pick<
   StudioMessagePreferences,
@@ -701,8 +688,7 @@ export type StudioNotificationPreferences = Pick<
 /** 通知偏好（C10b）：GET /api/studio/notification-preferences。
  * 未保存过的用户按服务端默认（开启）返回。 */
 export const getStudioNotificationPreferences =
-  workspace.get<StudioNotificationPreferences>(
-    "/api/studio/notification-preferences",
+  workspace.readStudioNotificationPreferences<StudioNotificationPreferences>(
     "读取通知偏好失败",
   );
 
@@ -731,10 +717,10 @@ export type StudioSavedScriptInput = Omit<
 > & { source_kind?: string | null };
 
 /** 云端工作草稿（C7）：GET /api/studio/drafts/{kind}，404 表示尚无草稿。 */
-export const getStudioDraft = workspace.byId<
+export const getStudioDraft = workspace.readStudioDraft<
   StudioDraftCloudRecord,
   StudioDraftKind
->("/api/studio/drafts/:id", "读取云端草稿失败");
+>("读取云端草稿失败");
 
 /** 云端工作草稿自动保存（C7）：PUT /api/studio/drafts/{kind}，last-write-wins。 */
 export async function saveStudioDraft(
@@ -755,10 +741,10 @@ export async function saveStudioDraft(
 }
 
 /** 放弃云端工作草稿：DELETE /api/studio/drafts/{kind}。 */
-export const deleteStudioDraft = workspace.byId<
+export const deleteStudioDraft = workspaceDelete.removeStudioDraft<
   Schema["StudioDraftDeleteResponse"],
   StudioDraftKind
->("/api/studio/drafts/:id", "删除云端草稿失败", "DELETE");
+>("删除云端草稿失败");
 
 /** 我的文案列表（C7）：GET /api/studio/saved-scripts，最新在前，上限 50。 */
 export async function listStudioSavedScripts(): Promise<
@@ -771,10 +757,8 @@ export async function listStudioSavedScripts(): Promise<
   return page.items;
 }
 
-export const getStudioSavedScript = workspace.byId(
-  "/api/studio/saved-scripts/:id",
-  "读取保存文案失败",
-);
+export const getStudioSavedScript =
+  workspace.readUserSavedScript("读取保存文案失败");
 
 /** 保存/覆盖一条我的文案（按 script_id 幂等）。 */
 export async function saveStudioSavedScript(
@@ -788,11 +772,8 @@ export async function saveStudioSavedScript(
 }
 
 /** 删除一条我的文案。 */
-export const deleteStudioSavedScript = workspace.discard(
-  "/api/studio/saved-scripts/:id",
-  "删除我的文案失败",
-  "DELETE",
-);
+export const deleteStudioSavedScript =
+  discardDelete.removeSavedScript("删除我的文案失败");
 
 export type ScriptFromAudioTask = Omit<
   Schema["ScriptFromAudioTaskResponse"],
@@ -825,10 +806,10 @@ export async function createScriptFromAudioTask(
 }
 
 /** 按提交回执中的任务 ID 读取转写，避免项目 latest 被其他任务替换。 */
-export const getScriptFromAudioTask = workspace.byId<ScriptFromAudioTask>(
-  "/api/script-from-audio-tasks/:id",
-  "读取文案提取任务失败",
-);
+export const getScriptFromAudioTask =
+  workspace.readScriptFromAudioTask<ScriptFromAudioTask>(
+    "读取文案提取任务失败",
+  );
 
 /** 读取项目最近的提取文案任务；尚无任务返回 null。 */
 export async function getLatestScriptFromAudioTask(
@@ -1069,29 +1050,20 @@ export async function updateOralVoiceSettings(
   );
 }
 
-export const refreshOralAvatar = workspace.byId<OralAvatarRecord>(
-  "/api/oral/avatars/:id/refresh",
-  "刷新口播分身状态失败",
-  "POST",
-);
+export const refreshOralAvatar =
+  workspaceAction.refreshAvatar<OralAvatarRecord>("刷新口播分身状态失败");
 
-export const repairOralAvatarCompatibility = workspace.byId<OralAvatarRecord>(
-  "/api/oral/avatars/:id/compatibility",
-  "修复视频预览失败",
-  "POST",
-);
+export const repairOralAvatarCompatibility =
+  workspaceAction.repairAvatarCompatibility<OralAvatarRecord>(
+    "修复视频预览失败",
+  );
 
-export const refreshOralVoice = workspace.byId<OralVoiceRecord>(
-  "/api/oral/voices/:id/refresh",
+export const refreshOralVoice = workspaceAction.refreshVoice<OralVoiceRecord>(
   "刷新声音克隆状态失败",
-  "POST",
 );
 
-export const confirmOralVoice = workspace.byId<OralVoiceRecord>(
-  "/api/oral/voices/:id/confirm",
-  "确认声音失败",
-  "POST",
-);
+export const confirmOralVoice =
+  workspaceAction.confirmVoice<OralVoiceRecord>("确认声音失败");
 
 export type OralCloneDeleted = { id: string; deleted_at: string };
 
@@ -1100,18 +1072,12 @@ export type OralCloneDeleted = { id: string; deleted_at: string };
  * 分身仍在制作中或被进行中的口播任务引用时返回 409 ORAL_RESOURCE_IN_USE，
  * 其 message 已是可直接展示的中文原因。
  */
-export const deleteOralAvatar = workspace.byId<OralCloneDeleted>(
-  "/api/oral/avatars/:id",
-  "删除口播分身失败",
-  "DELETE",
-);
+export const deleteOralAvatar =
+  workspaceDelete.deleteAvatar<OralCloneDeleted>("删除口播分身失败");
 
 /** 软删除声音档案。后端仅本地隐藏，源音频与试听资产保留；冲突时同 409。 */
-export const deleteOralVoice = workspace.byId<OralCloneDeleted>(
-  "/api/oral/voices/:id",
-  "删除声音失败",
-  "DELETE",
-);
+export const deleteOralVoice =
+  workspaceDelete.deleteVoice<OralCloneDeleted>("删除声音失败");
 
 export type OralTaskRequest = CamelFields<
   NonNullFields<Schema["OralTaskRequest"]>
@@ -1177,28 +1143,18 @@ export async function listOralTasks(limit = 20): Promise<OralTaskRecord[]> {
   return (await listOralTasksPage({ limit })).items;
 }
 
-export const getOralTask = workspace.byId<OralTaskRecord>(
-  "/api/oral/tasks/:id",
-  "读取口播任务失败",
-);
+export const getOralTask =
+  workspace.readOralGenerationTask<OralTaskRecord>("读取口播任务失败");
 
-export const cancelOralTask = workspace.byId<OralTaskRecord>(
-  "/api/oral/tasks/:id/cancel",
-  "取消口播任务失败",
-  "POST",
-);
+export const cancelOralTask =
+  workspaceAction.cancelOralGenerationTask<OralTaskRecord>("取消口播任务失败");
 
-export const retryOralTaskArchive = workspace.byId<OralTaskRecord>(
-  "/api/oral/tasks/:id/archive-retry",
-  "重试归档口播成片失败",
-  "POST",
-);
+export const retryOralTaskArchive =
+  workspaceAction.retryOralArchive<OralTaskRecord>("重试归档口播成片失败");
 
 /** 把口播任务从本账号任务列表隐藏（服务端只写偏好，不取消任务、不动计费）。 */
-export const deleteOralTask = removeById(
-  "/api/oral/tasks/:id",
-  "删除口播任务失败",
-);
+export const deleteOralTask =
+  workspaceRemove.deleteOralTaskRecord("删除口播任务失败");
 
 export async function getCurrentUser(): Promise<CurrentUser> {
   const user = await requestApiJson<unknown>("/api/auth/me", "身份验证失败");
@@ -1293,10 +1249,8 @@ export async function listRechargeOrders({
   );
 }
 
-export const getRechargeOrder = workspace.byId(
-  "/api/recharge-orders/:id",
-  "读取充值状态失败",
-);
+export const getRechargeOrder =
+  workspace.readRechargeOrderStatus("读取充值状态失败");
 
 export async function getControlAccounts({
   limit = 50,
@@ -1576,35 +1530,28 @@ export async function downloadControlWalletTransactionsCsv(
   );
 }
 
-export const createScriptVersion = generation.writeById(
-  "/api/projects/:id/scripts",
-  "保存口播稿失败",
-);
+export const createScriptVersion =
+  generationAction.createProjectScript("保存口播稿失败");
 
-export const getLatestScriptVersion = generation.byId(
-  "/api/projects/:id/scripts/latest",
-  "读取口播稿失败",
-);
+export const getLatestScriptVersion =
+  generation.readLatestProjectScript("读取口播稿失败");
 
-export const compileGenerationPrompt = generation.writeById<
+export const compileGenerationPrompt = generationAction.compileProjectPrompt<
   PromptCompileInput,
   GenerationVersion
->("/api/projects/:id/prompts/compile", "编译视频生成提示词失败");
+>("编译视频生成提示词失败");
 
-export const reviseGenerationPrompt = generation.writeById(
-  "/api/projects/:id/prompts/revise",
+export const reviseGenerationPrompt = generationAction.reviseProjectPrompt(
   "保存视频生成提示词失败",
 );
 
-export const saveGenerationPrompt = generation.writeById<
+export const saveGenerationPrompt = generationAction.createSavedPrompt<
   SavedPromptInput,
   GenerationVersion
->("/api/projects/:id/saved-prompts", "另存提示词失败");
+>("另存提示词失败");
 
-export const listSavedGenerationPrompts = generation.byId(
-  "/api/projects/:id/saved-prompts",
-  "读取我的提示词失败",
-);
+export const listSavedGenerationPrompts =
+  generation.readSavedPrompts("读取我的提示词失败");
 
 export async function applySavedGenerationPrompt(
   projectId: string,
@@ -1658,8 +1605,7 @@ function previewRequestError(error: unknown): Error {
   return error instanceof Error ? error : new Error("生成提示词预览失败");
 }
 
-export const getLatestGenerationPrompt = generation.byId(
-  "/api/projects/:id/prompts/latest",
+export const getLatestGenerationPrompt = generation.readLatestProjectPrompt(
   "读取视频生成提示词失败",
 );
 
@@ -1674,10 +1620,8 @@ export async function lockGenerationPrompt(
   );
 }
 
-export const getGenerationRuntimeLimits = generation.get(
-  "/api/generation/runtime-limits",
-  "读取生成数量上限失败",
-);
+export const getGenerationRuntimeLimits =
+  generation.readGenerationRuntimeLimits("读取生成数量上限失败");
 
 export async function getGenerationPriceQuote(input: {
   resolution: "768P" | "2K";
@@ -1716,10 +1660,7 @@ export type IndependentCapabilities = OptionalFields<
 >;
 
 export const getIndependentCapabilities =
-  workspace.get<IndependentCapabilities>(
-    "/api/independent/capabilities",
-    "读取视频生成能力失败",
-  );
+  workspace.readCapabilities<IndependentCapabilities>("读取视频生成能力失败");
 
 export type IndependentVideoTaskInput = OptionalFields<
   Omit<
@@ -1763,15 +1704,14 @@ export async function listUserSavedPrompts(): Promise<SavedPromptItem[]> {
   return page.items;
 }
 
-export const createGenerationBatch = generation.writeById<
-  GenerationBatchInput,
-  GenerationBatch
->("/api/projects/:id/generation-batches", "创建视频生成批次失败");
+export const createGenerationBatch =
+  generationAction.createProjectGenerationBatch<
+    GenerationBatchInput,
+    GenerationBatch
+  >("创建视频生成批次失败");
 
-export const getGenerationBatch = workspace.byId(
-  "/api/generation-batches/:id",
-  "任务批次暂不可用",
-);
+export const getGenerationBatch =
+  workspace.readGenerationBatch("任务批次暂不可用");
 
 export async function getRegenerationQuote(
   kind: "batch" | "task",
@@ -1787,10 +1727,10 @@ export async function getRegenerationQuote(
   );
 }
 
-export const regenerateGenerationBatch = generation.writeById<
+export const regenerateGenerationBatch = generationAction.regenerateBatch<
   PaidRegenerationInput,
   GenerationBatch
->("/api/generation-batches/:id/regenerate", "整批重新生成失败");
+>("整批重新生成失败");
 
 export async function renameGenerationBatch(
   batchId: string,
@@ -1803,10 +1743,8 @@ export async function renameGenerationBatch(
   );
 }
 
-export const deleteGenerationBatch = removeById(
-  "/api/generation-batches/:id",
-  "删除批次失败",
-);
+export const deleteGenerationBatch =
+  workspaceRemove.deleteGenerationBatchRecord("删除批次失败");
 
 export async function listGenerationBatches(
   filters: GenerationBatchListFilters = {},
@@ -1824,27 +1762,27 @@ export async function listGenerationBatches(
   );
 }
 
-export const archiveGenerationTask = generation.byId<GenerationTask>(
-  "/api/generation-tasks/:id/archive",
-  "保存结果暂未确认，请刷新任务核对；不会重新生成或扣费",
-  "POST",
-  RESULT_ARCHIVE_TIMEOUT_MS,
-);
+export const archiveGenerationTask =
+  generationAction.archiveGenerationResult<GenerationTask>(
+    "保存结果暂未确认，请刷新任务核对；不会重新生成或扣费",
+    RESULT_ARCHIVE_TIMEOUT_MS,
+  );
 
-export const retryGenerationTask = generation.writeById<
+export const retryGenerationTask = generationAction.retryTask<
   GenerationTaskRetryInput,
   GenerationTask
->("/api/generation-tasks/:id/retry", "重试生成任务失败");
+>("重试生成任务失败");
 
-export const regenerateGenerationTask = generation.writeById<
+export const regenerateGenerationTask = generationAction.regenerateTask<
   PaidRegenerationInput,
   GenerationBatch
->("/api/generation-tasks/:id/regenerate", "重新生成视频任务失败");
+>("重新生成视频任务失败");
 
-export const confirmGenerationTaskNotCharged = generation.writeById<
-  ConfirmNotChargedInput,
-  GenerationTask
->("/api/generation-tasks/:id/confirm-not-charged", "确认任务未计费失败");
+export const confirmGenerationTaskNotCharged =
+  generationAction.confirmTaskNotCharged<
+    ConfirmNotChargedInput,
+    GenerationTask
+  >("确认任务未计费失败");
 
 export async function getGenerationResultDownloadUrl(
   assetId: string,
@@ -2230,21 +2168,17 @@ async function validateGenerationDownloadBlob(
   return blob.slice(0, blob.size, "video/mp4");
 }
 
-export const reconcileUncertainTask = workspace.writeById<
+export const reconcileUncertainTask = workspaceAction.reconcileUncertainTask<
   ReconcileGenerationTaskInput,
   GenerationReconcileOperation
->("/api/generation-tasks/:id/reconcile", "任务对账失败");
+>("任务对账失败");
 
 /** 取消仍在排队的生成批次；取消与计费终态均以服务端为准。 */
-export const cancelGenerationBatch = workspace.discard(
-  "/api/generation-batches/:id/cancel",
-  "取消任务失败",
-  "POST",
-);
+export const cancelGenerationBatch =
+  discard.cancelGenerationBatchRecord("取消任务失败");
 
 export const getGenerationReconcileOperation =
-  workspace.byId<GenerationReconcileOperation>(
-    "/api/generation-reconcile-operations/:id",
+  workspace.readGenerationReconcileOperation<GenerationReconcileOperation>(
     "读取任务对账进度失败",
   );
 
@@ -2289,10 +2223,7 @@ export async function listProjects(
   );
 }
 
-export const getProject = workspace.byId<Project>(
-  "/api/projects/:id",
-  "读取原项目失败",
-);
+export const getProject = workspace.readProject<Project>("读取原项目失败");
 
 export async function createProject(name: string): Promise<Project> {
   return requestApiJson(
@@ -2302,7 +2233,7 @@ export async function createProject(name: string): Promise<Project> {
   );
 }
 
-export const deleteProject = removeById("/api/projects/:id", "删除项目失败");
+export const deleteProject = workspaceRemove.deleteProject("删除项目失败");
 
 export async function renameProject(
   projectId: string,
@@ -2552,29 +2483,18 @@ export async function putMaterial(
   return completeMaterialUpload(intent.asset_id, signal);
 }
 
-export const updateMaterial = workspace.writeById(
-  "/api/studio/materials/:id",
-  "更新素材失败",
-  "PATCH",
-);
+export const updateMaterial = workspacePatch.patchMaterial("更新素材失败");
 
 // MATERIAL-UX-01：分组导航计数（对当前用户可见、未隐藏素材按有效分组聚合）。
-export const listMaterialGroups = workspace.get(
-  "/api/studio/materials/groups",
-  "读取素材分组失败",
-);
+export const listMaterialGroups =
+  workspace.readMaterialGroups("读取素材分组失败");
 
 // MATERIAL-UX-10：单素材被哪些任务引用（按需请求，最多 20 条 + 全量计数）。
-export const getMaterialUsages = workspace.byId(
-  "/api/studio/materials/:id/usages",
-  "读取使用记录失败",
-);
+export const getMaterialUsages =
+  workspace.readMaterialUsages("读取使用记录失败");
 
 // MATERIAL-UX-05：当前用户可见素材的标签聚合（count DESC, tag ASC）。
-export const listMaterialTags = workspace.get(
-  "/api/studio/materials/tags",
-  "读取素材标签失败",
-);
+export const listMaterialTags = workspace.readMaterialTags("读取素材标签失败");
 
 // MATERIAL-UX-01：批量分组/隐藏。越权或不支持的素材由服务端逐条跳过。
 export async function bulkUpdateMaterials(
@@ -2587,10 +2507,7 @@ export async function bulkUpdateMaterials(
   );
 }
 
-export const hideMaterial = removeById(
-  "/api/studio/materials/:id",
-  "移除素材失败",
-);
+export const hideMaterial = workspaceRemove.removeMaterial("移除素材失败");
 
 export async function downloadMaterialAsset(
   assetId: string,
@@ -2685,28 +2602,22 @@ function uploadStorageObject(
   });
 }
 
-export const listPersonIdentities = workspace.get(
-  "/api/person-identities",
-  "读取人物身份失败",
-);
+export const listPersonIdentities =
+  workspace.readPersonIdentities("读取人物身份失败");
 
-export const listCharacterVersions = workspace.byId(
-  "/api/character-personas/:id/versions",
-  "读取角色版本失败",
-);
+export const listCharacterVersions =
+  workspace.readCharacterVersions("读取角色版本失败");
 
-export const createCharacterVersion = workspace.writeById<
-  CharacterVersionInput,
-  CharacterVersion
->("/api/character-personas/:id/versions", "创建角色版本失败");
+export const createCharacterVersion =
+  workspaceAction.createCharacterVersionRoute<
+    CharacterVersionInput,
+    CharacterVersion
+  >("创建角色版本失败");
 
-export const listCharacterGenerationTasks = workspace.byId(
-  "/api/character-versions/:id/generation-tasks",
-  "读取人物生成任务失败",
-);
+export const listCharacterGenerationTasks =
+  workspace.readCharacterGenerationTasks("读取人物生成任务失败");
 
-export const listCharacterAssets = workspace.byId(
-  "/api/character-versions/:id/assets",
+export const listCharacterAssets = workspace.readCharacterAssets(
   "读取人物视角资产失败",
 );
 
@@ -2762,12 +2673,11 @@ export async function publishCharacterVersion(
   );
 }
 
-export const completeVideoUpload = workspace.byId<CompletedUpload>(
-  "/api/assets/:id/complete",
-  "参考视频预检失败",
-  "POST",
-  CLOUD_OP_TIMEOUT_MS,
-);
+export const completeVideoUpload =
+  workspaceAction.completeAssetUpload<CompletedUpload>(
+    "参考视频预检失败",
+    CLOUD_OP_TIMEOUT_MS,
+  );
 
 // The reference duration is never sent from here: the server already stores the
 // ffprobe measurement taken during upload, and echoing it back only risks a
@@ -2818,8 +2728,7 @@ export async function fetchDisplaySetting(key: string): Promise<string> {
   }
 }
 
-export const getAnalysisTask = workspace.byId<AnalysisTask>(
-  "/api/analysis-tasks/:id",
+export const getAnalysisTask = workspace.readAnalysisTask<AnalysisTask>(
   "读取视频拆解任务失败",
 );
 
@@ -2855,10 +2764,8 @@ export function waitForAnalysisTask(
   return waitForAnalysis(taskId, onUpdate);
 }
 
-export const getLatestProjectAnalysis = workspace.byId(
-  "/api/projects/:id/analysis/latest",
-  "读取视频拆解失败",
-);
+export const getLatestProjectAnalysis =
+  workspace.readLatestProjectAnalysis("读取视频拆解失败");
 // 飞影封面模板（发布页「模板封面」来源）：生成是同步接口、实测 60-90s，
 // 客户端留出生成（180 秒）与下载图片（60 秒）的总预算，再加传输余量。
 // 服务端把图片转成 base64 内联返回（绕开 CDN 时效/CORS）。
@@ -2910,7 +2817,7 @@ export async function generateCoverFromTemplate(
 }
 
 /** 拆解历史：项目全部拆解版本的轻量列表（新→旧，不含 payload）。 */
-export const fetchAnalysisVersions = workspace.byId<{
+export const fetchAnalysisVersions = workspace.listProjectAnalysisVersions<{
   items: Array<{
     id: string;
     version_number: number;
@@ -2918,13 +2825,11 @@ export const fetchAnalysisVersions = workspace.byId<{
     created_at: string;
   }>;
   total: number;
-}>("/api/projects/:id/analysis/versions", "读取拆解历史失败");
+}>("读取拆解历史失败");
 
 /** 按版本号载入任一拆解版本（复刻页「拆解历史」→ 载入此版本）。 */
-export const fetchAnalysisVersionById = workspace.byId(
-  "/api/analysis/:id",
-  "读取拆解版本失败",
-);
+export const fetchAnalysisVersionById =
+  workspace.readAnalysis("读取拆解版本失败");
 
 // ---------------------------------------------------------------------------
 // 长视频复刻提示词（replica_prompt）：4–180 秒源片 → 一段完整复刻提示词 +
@@ -3173,8 +3078,7 @@ export async function fetchReplicaPromptHistory(
 }
 
 export const getReplicaPromptVersionById =
-  workspace.byId<ReplicaPromptVersion | null>(
-    "/api/replica-prompt-versions/:id",
+  workspace.readReplicaPromptVersionById<ReplicaPromptVersion | null>(
     "读取长视频拆解历史版本失败",
   );
 
@@ -3217,10 +3121,8 @@ export async function saveShotCards(
 // 旧轨 GET /api/characters 的封装（listProjectCharacters）已删：前端人物
 // 列表全面走新轨端点，本封装零调用方（2026-11-01 T1 第一步）。
 
-export const listProjectCharacterVersions = workspace.byId(
-  "/api/projects/:id/character-versions/available",
-  "读取可用角色版本失败",
-);
+export const listProjectCharacterVersions =
+  workspace.readAvailableProjectCharacterVersions("读取可用角色版本失败");
 
 export type ScriptRewriteResult = Schema["ScriptRewriteResult"];
 
@@ -3264,10 +3166,8 @@ export async function rewriteProjectScript(
   );
 }
 
-export const getScriptRewriteTask = workspace.byId<ScriptRewriteTask>(
-  "/api/script-rewrite-tasks/:id",
-  "读取 AI 改写任务失败",
-);
+export const getScriptRewriteTask =
+  workspace.readScriptRewriteTask<ScriptRewriteTask>("读取 AI 改写任务失败");
 
 export async function getLatestScriptRewriteTask(
   projectId: string,
@@ -3766,21 +3666,18 @@ export async function regenerateContactSheet(
   return completed.result as SimpleCharacterRegenerationResult;
 }
 
-export const getCharacterSheetTask = workspace.byId<CharacterSheetTask>(
-  "/api/simple-characters/task-status/:id",
-  "读取人物生成任务失败",
-);
+export const getCharacterSheetTask =
+  workspace.readCharacterSheetTask<CharacterSheetTask>("读取人物生成任务失败");
 
 export const getLatestCharacterSheetTask =
-  workspace.get<CharacterSheetTask | null>(
-    "/api/simple-characters/tasks/active-or-latest",
+  workspace.readLatestCharacterSheetTask<CharacterSheetTask | null>(
     "读取人物生成任务失败",
   );
 
-export const getLatestSceneLookTask = workspace.byId<CharacterSheetTask | null>(
-  "/api/simple-characters/identities/:id/scene-looks/tasks/active-or-latest",
-  "读取场景造型生成任务失败",
-);
+export const getLatestSceneLookTask =
+  workspace.readLatestSceneLookTask<CharacterSheetTask | null>(
+    "读取场景造型生成任务失败",
+  );
 
 // 场景造型最坏要两轮生成加质检（约 16 分钟），重新进入时立即回放最新进度。
 const waitForSheet = taskPoller(getCharacterSheetTask, {
@@ -4030,16 +3927,13 @@ export async function extractSourceFrames(
   );
 }
 
-export const getSourceFrameTask = workspace.byId<SourceFrameTask>(
-  "/api/source-frame-tasks/:id",
-  "读取候选源画面任务失败",
-);
+export const getSourceFrameTask =
+  workspace.readSourceFrameTask<SourceFrameTask>("读取候选源画面任务失败");
 
-export const cancelSourceFrameTask = workspace.byId<SourceFrameTask>(
-  "/api/source-frame-tasks/:id/cancel",
-  "停止候选源画面任务失败",
-  "POST",
-);
+export const cancelSourceFrameTask =
+  workspaceAction.cancelProjectSourceFrameTask<SourceFrameTask>(
+    "停止候选源画面任务失败",
+  );
 
 export async function getLatestProjectSourceFrameTask(
   projectId: string,
@@ -4084,10 +3978,8 @@ export async function confirmSourceFrame(
   );
 }
 
-export const getCharacterReferenceRecommendation = workspace.byId(
-  "/api/projects/:id/character-reference-recommendation",
-  "读取人物参考图推荐失败",
-);
+export const getCharacterReferenceRecommendation =
+  workspace.readCharacterReferenceRecommendation("读取人物参考图推荐失败");
 
 export async function getLatestCharacterReferenceSelection(
   projectId: string,
@@ -4105,10 +3997,8 @@ export async function getLatestCharacterReferenceSelection(
   return (await response.json()) as CharacterReferenceSelection | null;
 }
 
-export const selectCharacterReferences = workspace.writeById(
-  "/api/projects/:id/character-reference-selection",
-  "确认人物参考图失败",
-);
+export const selectCharacterReferences =
+  workspaceAction.selectCharacterReferences("确认人物参考图失败");
 
 function isFirstFrameReuse(value: unknown): value is FirstFrameReuse {
   return (
@@ -4226,15 +4116,14 @@ export async function resumeFirstFrameGeneration(
   return latest.version;
 }
 
-export const getFirstFrameTask = workspace.byId<FirstFrameTask>(
-  "/api/first-frame-tasks/:id",
+export const getFirstFrameTask = workspace.readFirstFrameTask<FirstFrameTask>(
   "读取首帧生成任务失败",
 );
 
-export const getLatestFirstFrameTask = workspace.byId<FirstFrameTask | null>(
-  "/api/projects/:id/first-frame-tasks/active-or-latest",
-  "读取首帧生成任务失败",
-);
+export const getLatestFirstFrameTask =
+  workspace.readLatestFirstFrameTask<FirstFrameTask | null>(
+    "读取首帧生成任务失败",
+  );
 
 // 超时后任务仍在云端继续，重新进入项目通过 active-or-latest 接上。
 const waitForFirstFrame = taskPoller(getFirstFrameTask, {
@@ -5506,10 +5395,8 @@ export function getStudioMessages(
     "读取消息失败",
   );
 }
-export const getStudioMessagesSummary = workspace.get<StudioMessagesSummary>(
-  "/api/studio/messages/summary",
-  "读取未读数失败",
-);
+export const getStudioMessagesSummary =
+  workspace.readStudioMessagesSummary<StudioMessagesSummary>("读取未读数失败");
 export function markStudioMessagesRead(
   payload: NonNullFields<Schema["StudioMessagesReadRequest"]>,
 ) {
@@ -5520,8 +5407,7 @@ export function markStudioMessagesRead(
   });
 }
 export const getStudioMessagePreferences =
-  workspace.get<StudioMessagePreferences>(
-    "/api/studio/notification-preferences",
+  workspace.readStudioNotificationPreferences<StudioMessagePreferences>(
     "读取消息设置失败",
   );
 export function updateStudioMessagePreferences(
@@ -7869,8 +7755,7 @@ export function listViralVideos(
 
 /** 账号诊断的可用状态：免费额度是否还在、是否付费会员、单次价格。 */
 export const getAccountDiagnosisAvailability =
-  workspace.get<AccountDiagnosisAvailability>(
-    "/api/account-diagnosis/availability",
+  workspace.accountDiagnosisAvailability<AccountDiagnosisAvailability>(
     "账号诊断状态读取失败",
   );
 
@@ -7911,10 +7796,8 @@ export function listAccountDiagnoses(
   );
 }
 
-export const getAccountDiagnosis = workspace.byId<AccountDiagnosisResult>(
-  "/api/account-diagnosis/:id",
-  "诊断报告读取失败",
-);
+export const getAccountDiagnosis =
+  workspace.getAccountDiagnosis<AccountDiagnosisResult>("诊断报告读取失败");
 
 /**
  * 关键词搜索爆款视频：服务端上游检索 → 封面归档自有存储 → 结果落库 → 返回。
@@ -8142,20 +8025,16 @@ export function createPromptOptimization(
     jsonBody("POST", input),
   );
 }
-export const getPromptOptimization = workspace.byId<PromptOptimizeResult>(
-  "/api/prompt-optimizations/:id",
-  "查询提示词优化失败",
-);
+export const getPromptOptimization =
+  workspace.readPromptOptimization<PromptOptimizeResult>("查询提示词优化失败");
 /** Keep authentication material private; callers only get a session equality check. */
 export function capturePromptSession(): () => boolean {
   const token = workspaceAccessToken();
   return () => workspaceAccessToken() === token;
 }
 
-export const getViralImportTask = workspace.byId<ViralImportTask>(
-  "/api/viral/import-tasks/:id",
-  "读取导入任务失败",
-);
+export const getViralImportTask =
+  workspace.readViralImportTask<ViralImportTask>("读取导入任务失败");
 
 /** 按需取媒体：缺省音频优先；kind=video 时取低清视频（播放用）。 */
 export function fetchViralVideoMedia(
@@ -8328,10 +8207,8 @@ export type CustomerPricing = Omit<Schema["PricingResponse"], "config"> & {
   config: CustomerCreditConfig | null;
 };
 
-export const getWorkspacePricing = workspace.get<CustomerPricing>(
-  "/api/customer/pricing",
-  "读取功能价格失败",
-);
+export const getWorkspacePricing =
+  workspace.customerPrices<CustomerPricing>("读取功能价格失败");
 
 export async function customerGetPricing(
   credential: CustomerSessionCredential,
@@ -8599,16 +8476,11 @@ export const retryPublishRecord = (recordId: string) =>
 export const syncPublishRecord = (recordId: string) =>
   publishRecordAction(recordId, "sync", "发起数据同步失败");
 
-export const deletePublishRecord = workspace.discard(
-  "/api/studio/publish/records/:id",
-  "删除发布记录失败",
-  "DELETE",
-);
+export const deletePublishRecord =
+  discardDelete.deletePublishRecord("删除发布记录失败");
 
-export const getPublishSummary = workspace.get<PublishSummary>(
-  "/api/studio/publish/records/summary",
-  "读取发布统计失败",
-);
+export const getPublishSummary =
+  workspace.readPublishSummary<PublishSummary>("读取发布统计失败");
 
 // ---------------------------------------------------------------- 全自动复刻（replica pipeline）
 
@@ -8740,9 +8612,9 @@ export function replicaPipelineIdempotencyKey(
   return `replica-pipeline:${accountId}:${platformKey}:${nativeId}`;
 }
 
-export const listReplicaPipelineCharacters = workspace.get<{
+export const listReplicaPipelineCharacters = workspace.listPipelineCharacters<{
   characters: ReplicaPipelineCharacter[];
-}>("/api/viral/replica-pipelines/characters", "人物列表暂不可用");
+}>("人物列表暂不可用");
 
 export function initiateReplicaPipeline(
   input: CamelFields<
@@ -8839,11 +8711,8 @@ export function fetchReplicaPipeline(
   );
 }
 
-export const quoteReplicaPipeline = workspace.byId<ReplicaPipelineQuote>(
-  "/api/viral/replica-pipelines/:id/quote",
-  "报价获取失败",
-  "POST",
-);
+export const quoteReplicaPipeline =
+  workspaceAction.quoteReplicaPipeline<ReplicaPipelineQuote>("报价获取失败");
 
 export function confirmReplicaPipeline(
   pipelineId: string,
@@ -8897,14 +8766,11 @@ export function regenerateReplicaPipeline(
   );
 }
 
-export const acceptPartialReplicaPipeline = workspace.byId<{
-  pipelineId: string;
-  status: string;
-}>(
-  "/api/viral/replica-pipelines/:id/accept-partial",
-  "接受部分成果失败",
-  "POST",
-);
+export const acceptPartialReplicaPipeline =
+  workspaceAction.acceptPartialReplicaPipeline<{
+    pipelineId: string;
+    status: string;
+  }>("接受部分成果失败");
 
 export function resolveOralSubmission(
   idempotencyKey: string,
@@ -8916,8 +8782,6 @@ export function resolveOralSubmission(
   );
 }
 
-export const cancelReplicaPipeline = workspace.byId<{ status: string }>(
-  "/api/viral/replica-pipelines/:id/cancel",
-  "放弃任务失败",
-  "POST",
-);
+export const cancelReplicaPipeline = workspaceAction.cancelReplicaPipeline<{
+  status: string;
+}>("放弃任务失败");

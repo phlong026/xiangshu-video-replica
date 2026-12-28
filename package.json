@@ -11,7 +11,7 @@
     "build:all": "npm run build && npm run build:admin",
     "check": "bash scripts/verify_no_secrets.sh && npm run check:api && npm run check --workspace client && npm run check:e2e && npm run check:tauri && uv --cache-dir .uv-cache run --project server --locked ruff check server && uv --cache-dir .uv-cache run --project server --locked ruff format --check server && uv --cache-dir .uv-cache run --project server --locked python -m mypy --config-file server/pyproject.toml server/app && uv --cache-dir .uv-cache run --project server --locked python -m pytest --rootdir server server/tests",
     "check:e2e": "biome check e2e",
-    "check:api": "node scripts/api-contract.mjs",
+    "check:api": "node --test scripts/api-bindings.test.mjs && node scripts/api-contract.mjs",
     "check:security": "bash scripts/verify_no_secrets.sh",
     "check:sharded": "npm run check:static && bash scripts/ci/run-pytest-shards.sh",
     "check:full": "bash scripts/ci/run-full-gate.sh",
