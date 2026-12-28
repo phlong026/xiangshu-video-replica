@@ -50,11 +50,28 @@ test("重名、找不到、跨权限、额外参数及不支持的请求体必�
 
 test("204 不解析 JSON，管理写入必须保留显式确认模式", () => {
   const remove = route(path, "delete", { responses: { 204: {} } });
-  assert.match(generate(remove, "workspaceRemove"), /bind\.remove\(/);
+  assert.match(generate(remove, "workspaceRemove"), /remove\(/);
   assert.throws(() => generate(remove, "discard"));
   const post = route("/api/control/rows/{id}", "post", { requestBody: json });
-  assert.match(generate(post, "keyedControl", true), /bind\.action\(.*true\)/);
+  assert.match(generate(post, "keyedControl", true), /action\(.*true\)/);
   assert.throws(() => generate(post, "control", true));
+});
+
+test("直接写入绑定请求体和权限域，拒绝缺失或不兼容的签名", () => {
+  const url = "/api/control/rows";
+  const schema = {type:"object",properties:{confirm:{type:"boolean"},reason:{type:"string"}}};
+  const body = { requestBody: {required:true,content:{"application/json":{schema}}} };
+  assert.throws(() => generate(route(url, "put", {requestBody:json}), "controlPut", true));
+  assert.throws(() => generate(route(url, "put", {requestBody:{...body.requestBody, required:false}}), "controlPut", true));
+  assert.throws(() => generate(route(url, "put", {requestBody:{required:true,content:{"application/json":{schema:{type:"object"}}}}}), "controlPut", true));
+  assert.match(generate(route(url, "put", body), "controlPut", true), /fields\(.*"put"\)/);
+  assert.match(generate(route("/api/rows", "post", body), "workspaceAction"), /workspace\.submit\(/);
+  assert.throws(() => generate(route(url, "put"), "controlPut", true));
+  assert.throws(() => generate(route(url, "patch", body), "controlPut", true));
+  assert.throws(() => generate(route("/api/rows", "put", body), "controlPut", true));
+  assert.throws(() => generate(route(url, "post", body), "workspaceAction"));
+  assert.throws(() => generate(route(url, "put", { ...body, parameters: [{in:"header", required: true}] }), "controlPut", true));
+  assert.throws(() => generate(route("/api/rows", "post"), "workspaceAction"));
 });
 
 test("异步对账接受 202 和可选 JSON 体", () => {

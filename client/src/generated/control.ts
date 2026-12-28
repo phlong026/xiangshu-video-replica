@@ -4,132 +4,144 @@
  */
 
 import type { ControlBindings } from "../api.admin";
-export function bindControl(bind: ControlBindings) {
+export function bindControl({
+  legacyControl,
+  fields,
+  action,
+  control,
+  itemFields,
+  form,
+}: ControlBindings) {
   return {
     control: {
-      readCustomerUnitPrice: bind.control.item(
+      readCustomerUnitPrice: control.item(
         "/api/control/customers/:id/unit-price",
       ),
-      readCustomerAnnotation: bind.control.item(
+      readCustomerAnnotation: control.item(
         "/api/control/customers/:id/annotation",
       ),
-      listOwnerCandidates: bind.control.get(
+      listOwnerCandidates: control.get(
         "/api/control/customers/owner-candidates",
       ),
-      listCustomerTags: bind.control.get("/api/control/customers/tags"),
-      readDisplaySettingAdmin: bind.control.item(
-        "/api/admin/settings/display/:id",
-      ),
-      getCustomerOpsParams: bind.control.get(
-        "/api/control/customer-ops-params",
-      ),
-      readWorkerObservations: bind.control.get(
-        "/api/control/worker-observations",
-      ),
-      getPublishStatsEnabled: bind.control.get(
-        "/api/control/publish-stats/enabled",
-      ),
-      listTicketHandlers: bind.control.get(
-        "/api/control/support-tickets/handlers",
-      ),
-      readAlertsOverview: bind.control.get("/api/control/alerts/overview"),
-      readFailureRateReport: bind.control.get(
-        "/api/control/alerts/failure-rate",
-      ),
-      readAlertSettings: bind.control.get("/api/control/settings/alerts"),
-      listAlertRecipientCandidates: bind.control.get(
+      listCustomerTags: control.get("/api/control/customers/tags"),
+      readDisplaySettingAdmin: control.item("/api/admin/settings/display/:id"),
+      getCustomerOpsParams: control.get("/api/control/customer-ops-params"),
+      readWorkerObservations: control.get("/api/control/worker-observations"),
+      getPublishStatsEnabled: control.get("/api/control/publish-stats/enabled"),
+      listTicketHandlers: control.get("/api/control/support-tickets/handlers"),
+      readAlertsOverview: control.get("/api/control/alerts/overview"),
+      readFailureRateReport: control.get("/api/control/alerts/failure-rate"),
+      readAlertSettings: control.get("/api/control/settings/alerts"),
+      listAlertRecipientCandidates: control.get(
         "/api/control/settings/alerts/recipient-candidates",
       ),
-      readRegistrationBonusSettings: bind.control.get(
+      readRegistrationBonusSettings: control.get(
         "/api/control/settings/registration-bonus",
       ),
-      listTeamMembers: bind.control.get("/api/control/team/members"),
-      readExternalCallResponse: bind.control.item(
+      listTeamMembers: control.get("/api/control/team/members"),
+      readExternalCallResponse: control.item(
         "/api/control/external-calls/:id/response",
       ),
-      readViralRuntime: bind.control.get("/api/control/settings/viral"),
-      estimateViralCollection: bind.control.get(
+      readViralRuntime: control.get("/api/control/settings/viral"),
+      estimateViralCollection: control.get(
         "/api/control/viral/collection/estimate",
       ),
-      recentExports: bind.control.get("/api/control/reports/exports/recent"),
+      recentExports: control.get("/api/control/reports/exports/recent"),
     },
     legacyControl: {
-      adminPrices: bind.legacyControl.get(
-        "/api/control/settings/customer-pricing",
-      ),
-      paymentSettings: bind.legacyControl.get(
+      adminPrices: legacyControl.get("/api/control/settings/customer-pricing"),
+      paymentSettings: legacyControl.get(
         "/api/control/settings/customer-payments",
       ),
-      accountSummary: bind.legacyControl.item(
+      accountSummary: legacyControl.item(
         "/api/control/customers/:id/account-summary",
       ),
-      dashboardSummary: bind.legacyControl.get(
-        "/api/control/dashboard/summary",
+      dashboardSummary: legacyControl.get("/api/control/dashboard/summary"),
+    },
+    controlPost: {
+      createRechargePackage: fields(
+        "/api/control/settings/recharge-packages",
+        "post",
+      ),
+      createTeamMember: fields("/api/control/team/members", "post"),
+    },
+    controlPut: {
+      updateCustomerAnnotation: itemFields(
+        "/api/control/customers/:id/annotation",
+        "put",
+      ),
+      updateAlertSettings: fields("/api/control/settings/alerts", "put"),
+      updateRegistrationBonusSettings: fields(
+        "/api/control/settings/registration-bonus",
+        "put",
       ),
     },
+    controlPatch: {
+      saveBilling: fields(
+        "/api/control/settings/customer-payments/billing",
+        "patch",
+      ),
+      saveZpay: fields("/api/control/settings/customer-payments/zpay", "patch"),
+      updateTeamMember: itemFields("/api/control/team/members/:id", "patch"),
+      updateViralRuntime: fields("/api/control/settings/viral", "patch"),
+    },
     controlAction: {
-      downloadActivationCodeExport: bind.action(
+      downloadActivationCodeExport: action(
         "/api/control/activation-code-exports/:id/download",
         false,
       ),
-      revealActivationCode: bind.action(
+      revealActivationCode: action(
         "/api/control/activation-codes/:id/reveal",
         false,
       ),
-      suspendActivationCode: bind.action(
+      suspendActivationCode: action(
         "/api/control/activation-codes/:id/suspend",
         false,
       ),
-      resumeActivationCode: bind.action(
+      resumeActivationCode: action(
         "/api/control/activation-codes/:id/resume",
         false,
       ),
-      revokeActivationCode: bind.action(
+      revokeActivationCode: action(
         "/api/control/activation-codes/:id/revoke",
         false,
       ),
-      archiveActivationCode: bind.action(
+      archiveActivationCode: action(
         "/api/control/activation-codes/:id/archive",
         false,
       ),
-      adminApproveDevicePairing: bind.action(
+      adminApproveDevicePairing: action(
         "/api/control/device-pairings/:id/approve",
         false,
       ),
-      adminUnbindDeviceRoute: bind.action(
-        "/api/control/devices/:id/unbind",
-        false,
-      ),
-      adminRevokeDeviceCredential: bind.action(
+      adminUnbindDeviceRoute: action("/api/control/devices/:id/unbind", false),
+      adminRevokeDeviceCredential: action(
         "/api/control/devices/:id/revoke-credential",
         false,
       ),
-      retryGenerationRecord: bind.action(
+      retryGenerationRecord: action(
         "/api/control/generation-records/:id/retry",
         false,
       ),
     },
     keyedControl: {
-      renewSoftwareLicense: bind.action(
+      renewSoftwareLicense: action(
         "/api/control/software-licenses/:id/renew",
         true,
       ),
-      suspendCustomer: bind.action("/api/control/customers/:id/suspend", true),
-      resumeCustomer: bind.action("/api/control/customers/:id/resume", true),
+      suspendCustomer: action("/api/control/customers/:id/suspend", true),
+      resumeCustomer: action("/api/control/customers/:id/resume", true),
     },
     controlForm: {
-      syncPublishStats: bind.form(
-        "/api/control/publish-stats/:id/sync",
-        "POST",
-      ),
+      syncPublishStats: form("/api/control/publish-stats/:id/sync", "POST"),
     },
     controlDelete: {
-      deleteAnnouncement: bind.form("/api/control/announcements/:id", "DELETE"),
-      deleteTrainingMaterial: bind.form(
+      deleteAnnouncement: form("/api/control/announcements/:id", "DELETE"),
+      deleteTrainingMaterial: form(
         "/api/control/training-materials/:id",
         "DELETE",
       ),
-      deleteTrainingMaterialFolder: bind.form(
+      deleteTrainingMaterialFolder: form(
         "/api/control/training-materials/folders/:id",
         "DELETE",
       ),

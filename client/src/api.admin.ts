@@ -39,6 +39,7 @@ import {
   getPath,
   type ItemPath,
   itemPath,
+  type JsonResult,
   type NonNullFields,
   type QueryFields,
   type QueryOptions,
@@ -52,19 +53,63 @@ import { bindControl } from "./generated/control";
 function adminReads(read: typeof adminRead) {
   return {
     get:
-      (path: Exclude<Route<"get">, ItemPath<"get">>) =>
-      <Result>(message: string) =>
+      <P extends Exclude<Route<"get">, ItemPath<"get">>>(path: P) =>
+      <Result = JsonResult<P, "get">>(message: string) =>
       () =>
         read<Result>(path, message),
     item:
-      (path: EmptyItem<"get">) =>
-      <Result>(message: string) =>
+      <P extends EmptyItem<"get">>(path: P) =>
+      <Result = JsonResult<P, "get">>(message: string) =>
       async (id: string) =>
         read<Result>(itemPath(path, id), message),
   };
 }
 
+type WriteMethod = "post" | "put" | "patch";
+type ControlWrite<M extends WriteMethod> = Extract<
+  Route<M>,
+  `/api/control/${string}`
+>;
+
 const adminRequests = {
+  fields:
+    <
+      M extends WriteMethod,
+      P extends Exclude<ControlWrite<M>, ItemPath<M>> & string,
+    >(
+      path: P,
+      method: M,
+    ) =>
+    <Fields extends object, Result>(message: string) =>
+    async (fields: Fields, reason: string, idempotencyKey?: string) =>
+      adminWrite<Result>(
+        path,
+        fields as Record<string, unknown>,
+        reason,
+        message,
+        idempotencyKey,
+        method.toUpperCase() as Uppercase<M>,
+      ),
+  itemFields:
+    <M extends WriteMethod, P extends Extract<ControlWrite<M>, ItemPath<M>>>(
+      path: P,
+      method: M,
+    ) =>
+    <Fields extends object, Result>(message: string) =>
+    async (
+      id: string,
+      fields: Fields,
+      reason: string,
+      idempotencyKey?: string,
+    ) =>
+      adminWrite<Result>(
+        itemPath(path, id),
+        fields as Record<string, unknown>,
+        reason,
+        message,
+        idempotencyKey,
+        method.toUpperCase() as Uppercase<M>,
+      ),
   control: adminReads(adminRead),
   legacyControl: adminReads(adminJson),
   action:
@@ -99,6 +144,9 @@ export type ControlBindings = typeof adminRequests;
 const {
   control,
   controlAction,
+  controlPost,
+  controlPut,
+  controlPatch,
   legacyControl,
   controlForm,
   controlDelete,
@@ -151,20 +199,10 @@ export async function listRechargePackages(): Promise<
 }
 
 /** 新建套餐（POST；写契约 + 幂等快照 + 审计）。 */
-export function createRechargePackage(
-  draft: RechargePackageDraft,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<CustomerRechargePackage> {
-  return adminWrite(
-    "/api/control/settings/recharge-packages",
-    { ...draft },
-    reason,
-    "新建充值套餐失败",
-    idempotencyKey,
-    "POST",
-  );
-}
+export const createRechargePackage = controlPost.createRechargePackage<
+  RechargePackageDraft,
+  CustomerRechargePackage
+>("新建充值套餐失败");
 
 /** 更新套餐（PUT；乐观锁 expected_version 不符 → 409）。 */
 export function updateRechargePackage(
@@ -223,38 +261,18 @@ export async function selfCheckWechatNative(): Promise<WechatSelfCheckResult> {
     "凭据自检失败",
   );
 }
-export function updateCustomerPaymentBilling(
-  input: Omit<BillingSettings, "charged_unit_price_fen">,
-  reason: string,
-  key?: string,
-): Promise<BillingSettings> {
-  return adminWrite(
-    "/api/control/settings/customer-payments/billing",
-    input,
-    reason,
-    "保存支付配置失败",
-    key,
-    "PATCH",
-  );
-}
-export function updateCustomerPaymentZPay(
-  // 换绑或渠道收窄且存在在途单时，后端要求显式确认影响面。
-  input: OptionalFields<
+export const updateCustomerPaymentBilling = controlPatch.saveBilling<
+  Omit<BillingSettings, "charged_unit_price_fen">,
+  BillingSettings
+>("保存支付配置失败");
+// 换绑或渠道收窄且存在在途单时，后端要求显式确认影响面。
+export const updateCustomerPaymentZPay = controlPatch.saveZpay<
+  OptionalFields<
     NonNullFields<AdminFields<Schema["ZPaySettingsUpdate"]>>,
     "rotation_acknowledged"
   >,
-  reason: string,
-  key?: string,
-): Promise<ControlSettings["zpay"]> {
-  return adminWrite(
-    "/api/control/settings/customer-payments/zpay",
-    input,
-    reason,
-    "保存支付配置失败",
-    key,
-    "PATCH",
-  );
-}
+  ControlSettings["zpay"]
+>("保存支付配置失败");
 export type AccountCreditSummary = Omit<Schema["AccountSummary"], "tokens"> & {
   tokens: CustomerApiKey[];
 };
@@ -1237,24 +1255,13 @@ export function batchAnnotateCustomers(
  * 整体替换一条客户标注：三字段一律覆盖；全空收缩为删除整行（服务端语义，
  * 空标注不落行）。reason 必填（写契约四段之一），旧值 / 新值一并入审计。
  */
-export function updateCustomerAnnotation(
-  userId: string,
-  fields: RequiredFields<
+export const updateCustomerAnnotation = controlPut.updateCustomerAnnotation<
+  RequiredFields<
     AdminFields<Schema["CustomerAnnotationUpdateRequest"]>,
     "owner_user_id"
   >,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<CustomerAnnotation> {
-  return adminWrite(
-    `/api/control/customers/${encodeURIComponent(userId)}/annotation`,
-    fields,
-    reason,
-    "保存客户标注失败",
-    idempotencyKey,
-    "PUT",
-  );
-}
+  CustomerAnnotation
+>("保存客户标注失败");
 
 // ---------------------------------------------------------------------------
 // T33 — Device management APIs (ADM-02)
@@ -2358,7 +2365,7 @@ export type AdminFailureRateReport = Schema["FailureRateReport"];
  * 不走写契约；`alerting` 为真表示已有类型越过阈值且样本量达标。
  */
 export const getFailureRateAlerts =
-  control.readFailureRateReport<AdminFailureRateReport>("读取失败率告警失败");
+  control.readFailureRateReport("读取失败率告警失败");
 
 // ---------------------------------------------------------------------------
 // 通知与告警设置（方案 P2-4）—— /api/control/settings/alerts
@@ -2410,20 +2417,10 @@ export const listAlertRecipientCandidates =
  * 全量更新告警设置（写契约：confirm + reason + 幂等键，旧值 / 新值入审计）。
  * `recipient_user_id` 为 null 表示显式「不指定接收人」。
  */
-export function updateAlertSettings(
-  fields: AlertSettingsFields,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<AlertSettings> {
-  return adminWrite(
-    "/api/control/settings/alerts",
-    fields,
-    reason,
-    "保存告警设置失败",
-    idempotencyKey,
-    "PUT",
-  );
-}
+export const updateAlertSettings = controlPut.updateAlertSettings<
+  AlertSettingsFields,
+  AlertSettings
+>("保存告警设置失败");
 
 // ---------------------------------------------------------------------------
 // 注册赠送积分 —— /api/control/settings/registration-bonus
@@ -2439,28 +2436,17 @@ export type RegistrationBonusFields = Pick<
 >;
 
 export const getRegistrationBonusSettings =
-  control.readRegistrationBonusSettings<RegistrationBonusSettings>(
-    "读取注册赠送设置失败",
-  );
+  control.readRegistrationBonusSettings("读取注册赠送设置失败");
 
 /**
  * 全量更新注册赠送积分（写契约：confirm + reason + 幂等键，旧值 / 新值
  * 入审计）。只影响此后新注册的主账号，不补发存量。
  */
-export function updateRegistrationBonusSettings(
-  fields: RegistrationBonusFields,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<RegistrationBonusSettings> {
-  return adminWrite(
-    "/api/control/settings/registration-bonus",
-    fields,
-    reason,
-    "保存注册赠送设置失败",
-    idempotencyKey,
-    "PUT",
-  );
-}
+export const updateRegistrationBonusSettings =
+  controlPut.updateRegistrationBonusSettings<
+    RegistrationBonusFields,
+    RegistrationBonusSettings
+  >("保存注册赠送设置失败");
 
 // ---------------------------------------------------------------------------
 // 团队与权限（方案 P2-4）—— /api/control/team，全部为超级管理员专属
@@ -2501,40 +2487,20 @@ export const listTeamMembers = control.listTeamMembers<{ items: TeamMember[] }>(
   "读取团队成员失败",
 );
 
-export function createTeamMember(
-  fields: TeamMemberCreateFields,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<TeamMember> {
-  return adminWrite(
-    "/api/control/team/members",
-    { ...fields },
-    reason,
-    "新增团队成员失败",
-    idempotencyKey,
-  );
-}
+export const createTeamMember = controlPost.createTeamMember<
+  TeamMemberCreateFields,
+  TeamMember
+>("新增团队成员失败");
 
 /**
  * 更新成员：显示名 / 启用状态 / 超管标记，至少带一项。停用会同时吊销该成员
  * 的全部管理会话；不能停用自己、不能动自己的超管标记、不能移除最后一个超管
  * （服务端 400，界面直接展示其中文说明）。
  */
-export function updateTeamMember(
-  userId: string,
-  fields: TeamMemberUpdateFields,
-  reason: string,
-  idempotencyKey?: string,
-): Promise<TeamMember> {
-  return adminWrite(
-    `/api/control/team/members/${encodeURIComponent(userId)}`,
-    { ...fields },
-    reason,
-    "更新团队成员失败",
-    idempotencyKey,
-    "PATCH",
-  );
-}
+export const updateTeamMember = controlPatch.updateTeamMember<
+  TeamMemberUpdateFields,
+  TeamMember
+>("更新团队成员失败");
 
 /** 超管为成员设置新密码；旧密码立即失效，该成员全部管理会话被吊销。 */
 export function resetTeamMemberPassword(
@@ -2626,10 +2592,9 @@ export async function getAdminGenerationRecordThumbnail(
  * 审计（external_call.response_view），因此不做缓存、不自动调用，只在
  * 运营显式点击时读取；审计员角色被服务端 403 拦截，界面据此隐藏入口。
  */
-export const getExternalCallResponse =
-  control.readExternalCallResponse<AdminExternalCallResponse>(
-    "读取调用原始响应失败",
-  );
+export const getExternalCallResponse = control.readExternalCallResponse(
+  "读取调用原始响应失败",
+);
 
 export interface FirstFrameReconcileResult {
   task_id: string;
@@ -3003,8 +2968,8 @@ export type ViralRuntimeControls = OptionalFields<
 export const fetchViralRuntimeControls =
   control.readViralRuntime<ViralRuntimeControls>("读取爆款视频运行状态失败");
 
-export async function updateViralRuntimeControls(
-  controls: Pick<
+export const updateViralRuntimeControls = controlPatch.updateViralRuntime<
+  Pick<
     ViralRuntimeControls,
     | "collection_enabled"
     | "import_enabled"
@@ -3019,18 +2984,8 @@ export async function updateViralRuntimeControls(
     | "monthly_budget_fen"
     | "homepage_capacity"
   > & { expected_keywords?: ViralRuntimeControls["keywords"] },
-  reason: string,
-  idempotencyKey?: string,
-): Promise<ViralRuntimeControls> {
-  return adminWrite(
-    "/api/control/settings/viral",
-    controls,
-    reason,
-    "更新爆款视频运行开关失败",
-    idempotencyKey,
-    "PATCH",
-  );
-}
+  ViralRuntimeControls
+>("更新爆款视频运行开关失败");
 
 export type ViralCollectionEstimate = {
   enabledKeywords: number;

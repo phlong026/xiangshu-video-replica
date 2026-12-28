@@ -4,274 +4,259 @@
  */
 
 import type { WorkspaceBindings } from "../api";
-export function bindWorkspace(bind: WorkspaceBindings) {
+export function bindWorkspace({
+  workspace,
+  discard,
+  remove,
+  generation,
+}: WorkspaceBindings) {
   return {
     workspace: {
-      readStudioStats: bind.workspace.get("/api/studio/stats"),
-      readStudioNotificationPreferences: bind.workspace.get(
+      readStudioStats: workspace.get("/api/studio/stats"),
+      readStudioNotificationPreferences: workspace.get(
         "/api/studio/notification-preferences",
       ),
-      readStudioDraft: bind.workspace.item("/api/studio/drafts/:id", "get"),
-      readUserSavedScript: bind.workspace.item(
+      readStudioDraft: workspace.item("/api/studio/drafts/:id", "get"),
+      readUserSavedScript: workspace.item(
         "/api/studio/saved-scripts/:id",
         "get",
       ),
-      readScriptFromAudioTask: bind.workspace.item(
+      readScriptFromAudioTask: workspace.item(
         "/api/script-from-audio-tasks/:id",
         "get",
       ),
-      readOralGenerationTask: bind.workspace.item("/api/oral/tasks/:id", "get"),
-      readRechargeOrderStatus: bind.workspace.item(
+      readOralGenerationTask: workspace.item("/api/oral/tasks/:id", "get"),
+      readRechargeOrderStatus: workspace.item(
         "/api/recharge-orders/:id",
         "get",
       ),
-      readCapabilities: bind.workspace.get("/api/independent/capabilities"),
-      readGenerationBatch: bind.workspace.item(
-        "/api/generation-batches/:id",
-        "get",
-      ),
-      readGenerationReconcileOperation: bind.workspace.item(
+      readCapabilities: workspace.get("/api/independent/capabilities"),
+      readGenerationBatch: workspace.item("/api/generation-batches/:id", "get"),
+      readGenerationReconcileOperation: workspace.item(
         "/api/generation-reconcile-operations/:id",
         "get",
       ),
-      readProject: bind.workspace.item("/api/projects/:id", "get"),
-      readMaterialGroups: bind.workspace.get("/api/studio/materials/groups"),
-      readMaterialUsages: bind.workspace.item(
+      readProject: workspace.item("/api/projects/:id", "get"),
+      readMaterialGroups: workspace.get("/api/studio/materials/groups"),
+      readMaterialUsages: workspace.item(
         "/api/studio/materials/:id/usages",
         "get",
       ),
-      readMaterialTags: bind.workspace.get("/api/studio/materials/tags"),
-      readPersonIdentities: bind.workspace.get("/api/person-identities"),
-      readCharacterVersions: bind.workspace.item(
+      readMaterialTags: workspace.get("/api/studio/materials/tags"),
+      readPersonIdentities: workspace.get("/api/person-identities"),
+      readCharacterVersions: workspace.item(
         "/api/character-personas/:id/versions",
         "get",
       ),
-      readCharacterGenerationTasks: bind.workspace.item(
+      readCharacterGenerationTasks: workspace.item(
         "/api/character-versions/:id/generation-tasks",
         "get",
       ),
-      readCharacterAssets: bind.workspace.item(
+      readCharacterAssets: workspace.item(
         "/api/character-versions/:id/assets",
         "get",
       ),
-      readAnalysisTask: bind.workspace.item("/api/analysis-tasks/:id", "get"),
-      readLatestProjectAnalysis: bind.workspace.item(
+      readAnalysisTask: workspace.item("/api/analysis-tasks/:id", "get"),
+      readLatestProjectAnalysis: workspace.item(
         "/api/projects/:id/analysis/latest",
         "get",
       ),
-      listProjectAnalysisVersions: bind.workspace.item(
+      listProjectAnalysisVersions: workspace.item(
         "/api/projects/:id/analysis/versions",
         "get",
       ),
-      readAnalysis: bind.workspace.item("/api/analysis/:id", "get"),
-      readReplicaPromptVersionById: bind.workspace.item(
+      readAnalysis: workspace.item("/api/analysis/:id", "get"),
+      readReplicaPromptVersionById: workspace.item(
         "/api/replica-prompt-versions/:id",
         "get",
       ),
-      readAvailableProjectCharacterVersions: bind.workspace.item(
+      readAvailableProjectCharacterVersions: workspace.item(
         "/api/projects/:id/character-versions/available",
         "get",
       ),
-      readScriptRewriteTask: bind.workspace.item(
+      readScriptRewriteTask: workspace.item(
         "/api/script-rewrite-tasks/:id",
         "get",
       ),
-      readCharacterSheetTask: bind.workspace.item(
+      readCharacterSheetTask: workspace.item(
         "/api/simple-characters/task-status/:id",
         "get",
       ),
-      readLatestCharacterSheetTask: bind.workspace.get(
+      readLatestCharacterSheetTask: workspace.get(
         "/api/simple-characters/tasks/active-or-latest",
       ),
-      readLatestSceneLookTask: bind.workspace.item(
+      readLatestSceneLookTask: workspace.item(
         "/api/simple-characters/identities/:id/scene-looks/tasks/active-or-latest",
         "get",
       ),
-      readSourceFrameTask: bind.workspace.item(
-        "/api/source-frame-tasks/:id",
-        "get",
-      ),
-      readCharacterReferenceRecommendation: bind.workspace.item(
+      readSourceFrameTask: workspace.item("/api/source-frame-tasks/:id", "get"),
+      readCharacterReferenceRecommendation: workspace.item(
         "/api/projects/:id/character-reference-recommendation",
         "get",
       ),
-      readFirstFrameTask: bind.workspace.item(
-        "/api/first-frame-tasks/:id",
-        "get",
-      ),
-      readLatestFirstFrameTask: bind.workspace.item(
+      readFirstFrameTask: workspace.item("/api/first-frame-tasks/:id", "get"),
+      readLatestFirstFrameTask: workspace.item(
         "/api/projects/:id/first-frame-tasks/active-or-latest",
         "get",
       ),
-      readStudioMessagesSummary: bind.workspace.get(
-        "/api/studio/messages/summary",
-      ),
-      accountDiagnosisAvailability: bind.workspace.get(
+      readStudioMessagesSummary: workspace.get("/api/studio/messages/summary"),
+      accountDiagnosisAvailability: workspace.get(
         "/api/account-diagnosis/availability",
       ),
-      getAccountDiagnosis: bind.workspace.item(
-        "/api/account-diagnosis/:id",
-        "get",
-      ),
-      readPromptOptimization: bind.workspace.item(
+      getAccountDiagnosis: workspace.item("/api/account-diagnosis/:id", "get"),
+      readPromptOptimization: workspace.item(
         "/api/prompt-optimizations/:id",
         "get",
       ),
-      readViralImportTask: bind.workspace.item(
-        "/api/viral/import-tasks/:id",
-        "get",
-      ),
-      customerPrices: bind.workspace.get("/api/customer/pricing"),
-      readPublishSummary: bind.workspace.get(
-        "/api/studio/publish/records/summary",
-      ),
-      listPipelineCharacters: bind.workspace.get(
+      readViralImportTask: workspace.item("/api/viral/import-tasks/:id", "get"),
+      customerPrices: workspace.get("/api/customer/pricing"),
+      readPublishSummary: workspace.get("/api/studio/publish/records/summary"),
+      listPipelineCharacters: workspace.get(
         "/api/viral/replica-pipelines/characters",
       ),
     },
     generation: {
-      readLatestProjectScript: bind.generation.item(
+      readLatestProjectScript: generation.item(
         "/api/projects/:id/scripts/latest",
         "get",
       ),
-      readSavedPrompts: bind.generation.item(
+      readSavedPrompts: generation.item(
         "/api/projects/:id/saved-prompts",
         "get",
       ),
-      readLatestProjectPrompt: bind.generation.item(
+      readLatestProjectPrompt: generation.item(
         "/api/projects/:id/prompts/latest",
         "get",
       ),
-      readGenerationRuntimeLimits: bind.generation.get(
+      readGenerationRuntimeLimits: generation.get(
         "/api/generation/runtime-limits",
       ),
     },
     workspaceAction: {
-      refreshAvatar: bind.workspace.item(
-        "/api/oral/avatars/:id/refresh",
-        "post",
-      ),
-      repairAvatarCompatibility: bind.workspace.item(
+      createSavedScript: workspace.submit("/api/studio/saved-scripts", "post"),
+      refreshAvatar: workspace.item("/api/oral/avatars/:id/refresh", "post"),
+      repairAvatarCompatibility: workspace.item(
         "/api/oral/avatars/:id/compatibility",
         "post",
       ),
-      refreshVoice: bind.workspace.item("/api/oral/voices/:id/refresh", "post"),
-      confirmVoice: bind.workspace.item("/api/oral/voices/:id/confirm", "post"),
-      cancelOralGenerationTask: bind.workspace.item(
+      refreshVoice: workspace.item("/api/oral/voices/:id/refresh", "post"),
+      confirmVoice: workspace.item("/api/oral/voices/:id/confirm", "post"),
+      cancelOralGenerationTask: workspace.item(
         "/api/oral/tasks/:id/cancel",
         "post",
       ),
-      retryOralArchive: bind.workspace.item(
+      retryOralArchive: workspace.item(
         "/api/oral/tasks/:id/archive-retry",
         "post",
       ),
-      reconcileUncertainTask: bind.workspace.write(
+      reconcileUncertainTask: workspace.write(
         "/api/generation-tasks/:id/reconcile",
         "post",
       ),
-      createCharacterVersionRoute: bind.workspace.write(
+      createCharacterVersionRoute: workspace.write(
         "/api/character-personas/:id/versions",
         "post",
       ),
-      completeAssetUpload: bind.workspace.item(
-        "/api/assets/:id/complete",
+      generateCharacterAssets: workspace.write(
+        "/api/character-versions/:id/generate-assets",
         "post",
       ),
-      cancelProjectSourceFrameTask: bind.workspace.item(
+      completeAssetUpload: workspace.item("/api/assets/:id/complete", "post"),
+      cancelProjectSourceFrameTask: workspace.item(
         "/api/source-frame-tasks/:id/cancel",
         "post",
       ),
-      selectCharacterReferences: bind.workspace.write(
+      selectCharacterReferences: workspace.write(
         "/api/projects/:id/character-reference-selection",
         "post",
       ),
-      quoteReplicaPipeline: bind.workspace.item(
+      createPromptOptimization: workspace.submit(
+        "/api/prompt-optimizations",
+        "post",
+      ),
+      createPublishRecord: workspace.submit(
+        "/api/studio/publish/records",
+        "post",
+      ),
+      quoteReplicaPipeline: workspace.item(
         "/api/viral/replica-pipelines/:id/quote",
         "post",
       ),
-      acceptPartialReplicaPipeline: bind.workspace.item(
+      acceptPartialReplicaPipeline: workspace.item(
         "/api/viral/replica-pipelines/:id/accept-partial",
         "post",
       ),
-      cancelReplicaPipeline: bind.workspace.item(
+      cancelReplicaPipeline: workspace.item(
         "/api/viral/replica-pipelines/:id/cancel",
         "post",
       ),
     },
     generationAction: {
-      createProjectScript: bind.generation.write(
+      createProjectScript: generation.write(
         "/api/projects/:id/scripts",
         "post",
       ),
-      compileProjectPrompt: bind.generation.write(
+      compileProjectPrompt: generation.write(
         "/api/projects/:id/prompts/compile",
         "post",
       ),
-      reviseProjectPrompt: bind.generation.write(
+      reviseProjectPrompt: generation.write(
         "/api/projects/:id/prompts/revise",
         "post",
       ),
-      createSavedPrompt: bind.generation.write(
+      createSavedPrompt: generation.write(
         "/api/projects/:id/saved-prompts",
         "post",
       ),
-      createProjectGenerationBatch: bind.generation.write(
+      createProjectGenerationBatch: generation.write(
         "/api/projects/:id/generation-batches",
         "post",
       ),
-      regenerateBatch: bind.generation.write(
+      regenerateBatch: generation.write(
         "/api/generation-batches/:id/regenerate",
         "post",
       ),
-      archiveGenerationResult: bind.generation.item(
+      archiveGenerationResult: generation.item(
         "/api/generation-tasks/:id/archive",
         "post",
       ),
-      retryTask: bind.generation.write(
-        "/api/generation-tasks/:id/retry",
-        "post",
-      ),
-      regenerateTask: bind.generation.write(
+      retryTask: generation.write("/api/generation-tasks/:id/retry", "post"),
+      regenerateTask: generation.write(
         "/api/generation-tasks/:id/regenerate",
         "post",
       ),
-      confirmTaskNotCharged: bind.generation.write(
+      confirmTaskNotCharged: generation.write(
         "/api/generation-tasks/:id/confirm-not-charged",
         "post",
       ),
     },
     workspacePatch: {
-      patchMaterial: bind.workspace.write("/api/studio/materials/:id", "patch"),
+      patchMaterial: workspace.write("/api/studio/materials/:id", "patch"),
+      patchMaterialsBulk: workspace.submit(
+        "/api/studio/materials/bulk",
+        "patch",
+      ),
     },
     workspaceDelete: {
-      removeStudioDraft: bind.workspace.item(
-        "/api/studio/drafts/:id",
-        "delete",
-      ),
-      deleteAvatar: bind.workspace.item("/api/oral/avatars/:id", "delete"),
-      deleteVoice: bind.workspace.item("/api/oral/voices/:id", "delete"),
+      removeStudioDraft: workspace.item("/api/studio/drafts/:id", "delete"),
+      deleteAvatar: workspace.item("/api/oral/avatars/:id", "delete"),
+      deleteVoice: workspace.item("/api/oral/voices/:id", "delete"),
     },
     workspaceRemove: {
-      deleteOralTaskRecord: bind.remove("/api/oral/tasks/:id"),
-      deleteGenerationBatchRecord: bind.remove("/api/generation-batches/:id"),
-      deleteProject: bind.remove("/api/projects/:id"),
-      removeMaterial: bind.remove("/api/studio/materials/:id"),
+      deleteOralTaskRecord: remove("/api/oral/tasks/:id"),
+      deleteGenerationBatchRecord: remove("/api/generation-batches/:id"),
+      deleteProject: remove("/api/projects/:id"),
+      removeMaterial: remove("/api/studio/materials/:id"),
     },
     discard: {
-      cancelGenerationBatchRecord: bind.discard(
+      cancelGenerationBatchRecord: discard(
         "/api/generation-batches/:id/cancel",
         "POST",
       ),
     },
     discardDelete: {
-      removeSavedScript: bind.discard(
-        "/api/studio/saved-scripts/:id",
-        "DELETE",
-      ),
-      deletePublishRecord: bind.discard(
-        "/api/studio/publish/records/:id",
-        "DELETE",
-      ),
+      removeSavedScript: discard("/api/studio/saved-scripts/:id", "DELETE"),
+      deletePublishRecord: discard("/api/studio/publish/records/:id", "DELETE"),
     },
   };
 }

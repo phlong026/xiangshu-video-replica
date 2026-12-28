@@ -623,6 +623,21 @@ function workspaceRequests(request: typeof requestGenerationJson) {
           method === "get" ? {} : { method: method.toUpperCase() },
           timeoutMs,
         ),
+    submit:
+      <
+        M extends "post" | "patch",
+        P extends Exclude<Route<M>, ItemPath<M>> & string,
+      >(
+        path: P,
+        method: M,
+      ) =>
+      <Input = JsonBody<P, M>, Result = JsonResult<P, M>>(message: string) =>
+      async (input: Input) =>
+        request<Result>(
+          path,
+          message,
+          jsonBody(method === "post" ? "POST" : "PATCH", input),
+        ),
     write:
       <M extends "post" | "patch", P extends ItemPath<M>>(path: P, method: M) =>
       <Input = JsonBody<P, M>, Result = JsonResult<P, M>>(message: string) =>
@@ -761,15 +776,10 @@ export const getStudioSavedScript =
   workspace.readUserSavedScript("读取保存文案失败");
 
 /** 保存/覆盖一条我的文案（按 script_id 幂等）。 */
-export async function saveStudioSavedScript(
-  input: StudioSavedScriptInput,
-): Promise<StudioSavedScriptRecord> {
-  return requestApiJson(
-    "/api/studio/saved-scripts",
-    "保存我的文案失败",
-    jsonBody("POST", input),
-  );
-}
+export const saveStudioSavedScript = workspaceAction.createSavedScript<
+  StudioSavedScriptInput,
+  StudioSavedScriptRecord
+>("保存我的文案失败");
 
 /** 删除一条我的文案。 */
 export const deleteStudioSavedScript =
@@ -2497,15 +2507,8 @@ export const getMaterialUsages =
 export const listMaterialTags = workspace.readMaterialTags("读取素材标签失败");
 
 // MATERIAL-UX-01：批量分组/隐藏。越权或不支持的素材由服务端逐条跳过。
-export async function bulkUpdateMaterials(
-  request: MaterialBulkRequest,
-): Promise<MaterialBulkResult> {
-  return requestApiJson(
-    "/api/studio/materials/bulk",
-    "批量更新素材失败",
-    jsonBody("PATCH", request),
-  );
-}
+export const bulkUpdateMaterials =
+  workspacePatch.patchMaterialsBulk("批量更新素材失败");
 
 export const hideMaterial = workspaceRemove.removeMaterial("移除素材失败");
 
@@ -2621,17 +2624,10 @@ export const listCharacterAssets = workspace.readCharacterAssets(
   "读取人物视角资产失败",
 );
 
-export async function generateCharacterAssets(
-  versionId: string,
-  input: NonNullFields<Schema["CharacterGenerationRequest"]>,
-): Promise<CharacterGenerationTask[]> {
-  return requestApiJson(
-    `/api/character-versions/${encodeURIComponent(versionId)}/generate-assets`,
-    "启动人物视角生成失败",
-    jsonBody("POST", input),
-    CLOUD_OP_TIMEOUT_MS,
-  );
-}
+export const generateCharacterAssets = workspaceAction.generateCharacterAssets<
+  NonNullFields<Schema["CharacterGenerationRequest"]>,
+  CharacterGenerationTask[]
+>("启动人物视角生成失败");
 
 export async function regenerateCharacterAsset(
   characterAssetId: string,
@@ -8016,15 +8012,11 @@ export type PromptOptimizeResult = {
     needs_confirmation?: PromptReviewNote[];
   } | null;
 };
-export function createPromptOptimization(
-  input: PromptOptimizeInput,
-): Promise<PromptOptimizeResult> {
-  return requestApiJson(
-    "/api/prompt-optimizations",
-    "启动提示词优化失败",
-    jsonBody("POST", input),
-  );
-}
+export const createPromptOptimization =
+  workspaceAction.createPromptOptimization<
+    PromptOptimizeInput,
+    PromptOptimizeResult
+  >("启动提示词优化失败");
 export const getPromptOptimization =
   workspace.readPromptOptimization<PromptOptimizeResult>("查询提示词优化失败");
 /** Keep authentication material private; callers only get a session equality check. */
@@ -8447,15 +8439,10 @@ export async function listPublishRecords(
   ).then((payload) => payload.records);
 }
 
-export async function createPublishRecord(
-  input: PublishRecordCreateInput,
-): Promise<PublishRecordItem> {
-  return requestApiJson(
-    PUBLISH_RECORDS_BASE,
-    "提交发布失败",
-    jsonBody("POST", input),
-  );
-}
+export const createPublishRecord = workspaceAction.createPublishRecord<
+  PublishRecordCreateInput,
+  PublishRecordItem
+>("提交发布失败");
 
 async function publishRecordAction(
   recordId: string,
@@ -8480,7 +8467,7 @@ export const deletePublishRecord =
   discardDelete.deletePublishRecord("删除发布记录失败");
 
 export const getPublishSummary =
-  workspace.readPublishSummary<PublishSummary>("读取发布统计失败");
+  workspace.readPublishSummary("读取发布统计失败");
 
 // ---------------------------------------------------------------- 全自动复刻（replica pipeline）
 

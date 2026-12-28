@@ -10,7 +10,11 @@ function handlers(schema) {
       const name = op.operationId
         .slice(0, -suffix.length)
         .replace(/_([a-z])/g, (_, c) => c.toUpperCase());
-      index.set(name, index.has(name) ? null : { path, method, op });
+      const body = op.requestBody?.content?.["application/json"]?.schema;
+      const request = body?.$ref
+        ? schema.components?.schemas?.[body.$ref.split("/").at(-1)]
+        : body;
+      index.set(name, index.has(name) ? null : { path, method, op, request });
     }
   }
   return index;
@@ -31,6 +35,9 @@ const workspaceMethods = {
 const controlMethods = {
   control: "get",
   legacyControl: "get",
+  controlPost: "post",
+  controlPut: "put",
+  controlPatch: "patch",
   controlAction: "post",
   keyedControl: "post",
   controlForm: "post",
@@ -39,7 +46,7 @@ const controlMethods = {
 
 function initializer(name, route, group, admin) {
   if (!route) throw Error(`${name} 未找到唯一的服务端操作`);
-  const { path, method, op } = route;
+  const { path, method, op, request } = route;
   const item = path.includes("{");
   const url = JSON.stringify(path.replace(/\{[^}]+\}/g, ":id"));
   const body = op.requestBody?.content?.["application/json"];
@@ -69,7 +76,19 @@ function initializer(name, route, group, admin) {
     if (!item) return `${group}.get(${url})`;
     return admin ? `${group}.item(${url})` : `${group}.item(${url},"get")`;
   }
-  if (!item) invalid();
+  if (admin && ["controlPost", "controlPut", "controlPatch"].includes(group)) {
+    if (
+      !path.startsWith("/api/control/") ||
+      !op.requestBody?.required ||
+      request?.properties?.confirm?.type !== "boolean" ||
+      request.properties.reason?.type !== "string"
+    ) invalid();
+    return `${item ? "itemFields" : "fields"}(${url},"${method}")`;
+  }
+  if (!item) {
+    if (admin || !op.requestBody?.required || !request || !["workspaceAction", "workspacePatch"].includes(group)) invalid();
+    return `workspace.submit(${url},"${method}")`;
+  }
   if (admin) {
     if (!body) invalid();
     if (group === "controlForm" || group === "controlDelete")
@@ -91,6 +110,7 @@ export function bindings(schema, source, admin) {
   const groups = Object.keys(admin ? controlMethods : workspaceMethods);
   const routes = handlers(schema);
   const selected = new Map(groups.map((group) => [group, new Map()]));
+  const transports = new Set();
   const file = ts.createSourceFile("api.ts", source, ts.ScriptTarget.Latest);
   for (const statement of file.statements) {
     if (
@@ -110,7 +130,8 @@ export function bindings(schema, source, admin) {
       if (!selected.has(group)) continue;
       const name = call.expression.name.text;
       const value = initializer(name, routes.get(name), group, admin);
-      selected.get(group).set(name, `${name}: bind.${value}`);
+      transports.add(value.split(/[.(]/, 1)[0]);
+      selected.get(group).set(name, `${name}: ${value}`);
     }
   }
   const properties = Array.from(
@@ -118,7 +139,7 @@ export function bindings(schema, source, admin) {
     ([group, members]) => `${group}: { ${[...members.values()].join(",")} }`,
   );
   return `import type { ${domain}Bindings } from "../api${admin ? ".admin" : ""}";
-    export function bind${domain}(bind: ${domain}Bindings) {
+    export function bind${domain}({ ${[...transports].join(",")} }: ${domain}Bindings) {
       return { ${properties.join(",")} };
     }`;
 }

@@ -21,7 +21,10 @@ import {
   customerSetSubAccountQuota,
   customerUpdateProfile,
   customerUpdateSubAccount,
+  deleteProject,
   deleteStudioDraft,
+  deleteStudioSavedScript,
+  type getStudioDraft,
   getStudioStats,
   initiateReplicaPipeline,
   listGenerationBatches,
@@ -31,6 +34,7 @@ import {
   quoteReplicaTotal,
   type ReplicaPipelineListPage,
   type ReplicaPipelineStatus,
+  saveStudioSavedScript,
   setAdminCsrfToken,
   setCustomerSessionToken,
   updateMaterial,
@@ -43,7 +47,9 @@ import {
   type BillingReportExportInput,
   type CustomerListOptions,
   createActivationCodeBatch,
+  deleteAnnouncement,
   downloadActivationCodeExport,
+  getCustomerPricing,
   getFailureRateAlerts,
   listActivationCodes,
   listAdminAccountDiagnosisReports,
@@ -65,6 +71,8 @@ import {
   suspendCustomer,
   unbindDevice,
   updateCustomerUnitPrice,
+  updateRegistrationBonusSettings,
+  updateTeamMember,
 } from "./api.admin";
 import type {
   ConfirmationPath,
@@ -129,6 +137,81 @@ const actions = [
   [revokeDeviceCredential, "devices", "revoke-credential"],
   [retryGenerationRecord, "generation-records", "retry"],
 ] as const;
+
+it("直接写入保留原始负载、管理员确认与权限检查", async () => {
+  const input = { text: "文案", script_id: "s1", title: "标题", version: 1 };
+  await saveStudioSavedScript(input);
+  await updateRegistrationBonusSettings({ bonus_credits: 0 }, reason, key);
+  await updateTeamMember(id, { is_active: false }, reason, key);
+  const calls = requests();
+  expect(calls[0]).toMatchObject({
+    url: "/api/studio/saved-scripts",
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  for (const call of calls.slice(1)) {
+    expect(call.headers).toMatchObject({
+      "x-admin-csrf": csrf,
+      "idempotency-key": key,
+    });
+    expect(call.credentials).toBe("include");
+  }
+  expect(calls[1]).toMatchObject({
+    method: "PUT",
+    body: JSON.stringify({ bonus_credits: 0, confirm: true, reason }),
+  });
+  expect(calls[2]).toMatchObject({
+    method: "PATCH",
+    url: `/api/control/team/members/${encoded}`,
+    body: JSON.stringify({ is_active: false, confirm: true, reason }),
+  });
+  clearAdminCsrfToken();
+  await expect(
+    updateRegistrationBonusSettings({ bonus_credits: 0 }, reason, key),
+  ).rejects.toThrow();
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+});
+
+it("删除操作区分空响应、丢弃 JSON 与管理确认表单", async () => {
+  fetchMock
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  await expect(deleteProject(id)).resolves.toBeUndefined();
+  await expect(deleteStudioSavedScript(id)).rejects.toThrow();
+  await expect(
+    deleteAnnouncement({ id, reason, idempotencyKey: key }),
+  ).resolves.toEqual(result);
+  const calls = requests();
+  expect(calls.map(({ method }) => method)).toEqual([
+    "DELETE",
+    "DELETE",
+    "DELETE",
+  ]);
+  expect(calls[2]).toMatchObject({
+    url: `/api/control/announcements/${encoded}`,
+    credentials: "include",
+    headers: { "x-admin-csrf": csrf, "idempotency-key": key },
+    body: JSON.stringify({ confirm: true, reason }),
+  });
+});
+
+it("管理读取区分旧版默认动词与显式 GET，绑定保留参数约束", async () => {
+  await getCustomerPricing();
+  await getFailureRateAlerts();
+  expect(requests().map(({ method }) => method)).toEqual([undefined, "GET"]);
+  expectTypeOf<Parameters<typeof getStudioDraft>>().toEqualTypeOf<
+    [kind: "copy" | "oral" | "replica" | "publishing"]
+  >();
+  expectTypeOf<Parameters<typeof suspendCustomer>>().toEqualTypeOf<
+    [id: string, reason: string, key: string]
+  >();
+  expectTypeOf<Parameters<typeof suspendActivationCode>>().toEqualTypeOf<
+    [id: string, reason: string, key?: string]
+  >();
+  expectTypeOf<ReturnType<typeof getFailureRateAlerts>>().toEqualTypeOf<
+    Promise<components["schemas"]["FailureRateReport"]>
+  >();
+});
 
 it("旧链接保留自由文本，当前客户筛选保留空值、零值与分流条件", async () => {
   await listCustomers({
