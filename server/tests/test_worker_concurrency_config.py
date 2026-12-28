@@ -301,9 +301,9 @@ def worker_cycle(monkeypatch: pytest.MonkeyPatch):
         return take
 
     monkeypatch.setattr(worker, "pg_transaction", transaction)
-    monkeypatch.setattr(worker, "_has_input_work", lambda: True)
+    monkeypatch.setattr(worker, "_input_work", lambda: (True, True))
     monkeypatch.setattr(worker, "_render_work", lambda: (True, True))
-    monkeypatch.setattr(worker, "_follow_up_work", lambda: (True, True, True))
+    monkeypatch.setattr(worker, "_follow_up_work", lambda: (True, True, True, True))
     monkeypatch.setattr(worker, "_cleanup_audio_objects", lambda *args: None)
     monkeypatch.setattr(worker, "sweep_replica_pipelines", lambda **kwargs: None)
     monkeypatch.setattr(worker, "_reconcile_due", lambda: False)
@@ -348,7 +348,7 @@ def test_worker_order_and_limit_even_after_drive_failure(worker_cycle, monkeypat
 
 def test_empty_inputs_do_not_skip_video_or_preclaim_follow_up(worker_cycle, monkeypatch):
     run, calls, pending, _ = worker_cycle
-    monkeypatch.setattr(generation_worker, "_has_input_work", lambda: False)
+    monkeypatch.setattr(generation_worker, "_input_work", lambda: (False, False))
     pending["acquire_generation_work"] = {"id": "video", "created_by_user_id": "u", "attempt": 1}
     monkeypatch.setattr(generation_worker, "_run_pg_generation_step", lambda **kwargs: None)
     assert run(1) == 1
@@ -357,6 +357,7 @@ def test_empty_inputs_do_not_skip_video_or_preclaim_follow_up(worker_cycle, monk
 
 def test_pipeline_drive_makes_import_available_before_video(worker_cycle, monkeypatch):
     run, calls, pending, active = worker_cycle
+    monkeypatch.setattr(generation_worker, "_input_work", lambda: (False, True))
     pending[_CLAIMS[0]] = object()
     pending["acquire_generation_work"] = object()
 
@@ -371,7 +372,7 @@ def test_pipeline_drive_makes_import_available_before_video(worker_cycle, monkey
     monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", drive)
     monkeypatch.setattr(generation_worker, "_run_viral_import", imported)
     assert run(2) == 2
-    assert calls == ["prompt", *_CLAIMS[:2], "imported"]
+    assert calls == [*_CLAIMS[:2], "imported"]
     assert set(pending) == {"acquire_generation_work"}
 
 
