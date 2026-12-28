@@ -73,6 +73,17 @@ export function mergeReplicaTask(
   };
 }
 
+// 仅复用冻结行的时间值，未冻结的行可能在两次排序间被更新。
+const submittedTimes = new WeakMap<StudioTask, number>();
+
+function submittedTime(task: StudioTask) {
+  const cached = submittedTimes.get(task);
+  if (cached !== undefined) return cached;
+  const value = Date.parse(task.submitted) || 0;
+  if (Object.isFrozen(task)) submittedTimes.set(task, value);
+  return value;
+}
+
 /** 首屏保留服务端的同时间顺序，历史翻页按 ID 稳定排列。 */
 export function mergeTaskPages(
   tasks: StudioTask[],
@@ -123,8 +134,7 @@ export function mergeTaskPages(
     const byTime =
       left.submitted === right.submitted
         ? 0
-        : (Date.parse(right.submitted) || 0) -
-          (Date.parse(left.submitted) || 0);
+        : submittedTime(right) - submittedTime(left);
     return (
       byTime || (source === "history" ? left.id.localeCompare(right.id) : 0)
     );

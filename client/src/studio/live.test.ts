@@ -945,6 +945,37 @@ describe("任务轮询补刷与合并（FIX-07）", () => {
     createdByUserId: "user-1",
   };
 
+  it("历史按实际时刻排序，同刻按 ID 排序，未冻结的行变更时间后重新排序", () => {
+    const fixed = Object.freeze({ ...base, id: "b" });
+    const edit = { ...base, id: "a", submitted: "2026-09-01T18:00:00+08:00" };
+    const unknown = Object.freeze({ ...base, id: "c", submitted: "—" });
+    const rows = [fixed, unknown, edit];
+    expect(mergeTaskPages(rows, "initial")).toEqual([fixed, edit, unknown]);
+    expect(mergeTaskPages(rows, "history")).toEqual([edit, fixed, unknown]);
+    edit.submitted = "2026-09-01T09:00:00Z";
+    expect(mergeTaskPages(rows, "history")).toEqual([fixed, edit, unknown]);
+  });
+
+  it("同一批冻结的历史行再次排序时不再解析提交时间", () => {
+    const rows = [
+      Object.freeze({ ...base }),
+      Object.freeze({
+        ...base,
+        id: "later",
+        submitted: "2026-09-02T10:00:00Z",
+      }),
+    ];
+    const first = mergeTaskPages(rows, "history");
+    const parse = vi.spyOn(Date, "parse");
+    try {
+      const second = mergeTaskPages(rows, "history");
+      expect(parse).not.toHaveBeenCalled();
+      expect(second).toEqual(first);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   it("只补刷第一页之外仍在进行中的任务，终态任务不再请求", async () => {
     const oralRunning: StudioTask = {
       ...base,
