@@ -1156,11 +1156,15 @@ export async function listOralTasks(limit = 20): Promise<OralTaskRecord[]> {
 export const getOralTask =
   workspace.readOralGenerationTask<OralTaskRecord>("读取口播任务失败");
 
+export const getOralResultLink = workspaceAction.oralResultLink<
+  Schema["OralResultLinkResponse"]
+>("获取口播成片链接失败");
+
 export const cancelOralTask =
   workspaceAction.cancelOralGenerationTask<OralTaskRecord>("取消口播任务失败");
 
 export const retryOralTaskArchive =
-  workspaceAction.retryOralArchive<OralTaskRecord>("重试归档口播成片失败");
+  workspaceAction.retryOralArchive<OralTaskRecord>("重新获取口播成片链接失败");
 
 /** 把口播任务从本账号任务列表隐藏（服务端只写偏好，不取消任务、不动计费）。 */
 export const deleteOralTask =

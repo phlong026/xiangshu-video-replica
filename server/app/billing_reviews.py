@@ -12,6 +12,7 @@ from app.admin_customer_metrics import utc_text_timestamp
 from app.admin_write_contract import http_error
 from app.billing_reports import UNMETERED_DELIVERED_CHARGE, date_bounds
 from app.db_portable import BusinessConnection, BusinessRow
+from app.oral_delivery import has_direct_result
 from app.usage_billing import resolve_wallet_owner
 
 ReviewKind = Literal["cost", "revenue", "legacy_settlement"]
@@ -285,7 +286,12 @@ def save_review(
                  OR (g.archive_status='ARCHIVED'
                      AND NULLIF(trim(video_asset.storage_uri),'') IS NOT NULL)))
               OR (oral.status='SUCCEEDED' AND NULLIF(trim(oral_asset.storage_uri),'') IS NOT NULL)
-            ) AND EXISTS (
+            ) AS delivered,
+            oral.status, oral.vendor_task_id, oral.provider_charge_state, oral.submission_state,
+            oral.duration_sec, oral.result_asset_id, oral.provider_result_url,
+            (t.task_id IS NULL AND oral.owner_user_id=t.user_id
+              AND oral.billing_round=t.billing_round) AS same_oral_order,
+            EXISTS (
               SELECT 1 FROM wallet_transactions m
               WHERE m.user_id=t.user_id AND m.billing_round=t.billing_round
                 AND m.billing_operation_id IS NULL AND m.type IN ('RESERVE','SETTLE','RELEASE')
@@ -293,7 +299,7 @@ def save_review(
                   OR (t.oral_task_id IS NOT NULL AND m.oral_task_id=t.oral_task_id))
               HAVING count(*) FILTER (WHERE m.type='RESERVE')=1
                 AND count(*) FILTER (WHERE m.type='SETTLE')=1 AND sum(m.reserved_delta)=0
-            ) AS verified_source
+            ) AS closed_ledger
             FROM wallet_transactions t
             LEFT JOIN generation_tasks g ON g.id=t.task_id
             LEFT JOIN oral_tasks oral ON oral.id=t.oral_task_id
@@ -336,7 +342,13 @@ def save_review(
     if state == "verified":
         if not evidence_ref:
             raise http_error(422, "BILLING_REVIEW_REFERENCE_REQUIRED", "请填写凭证编号。")
-        if kind == "legacy_settlement" and not operation["verified_source"]:
+        if kind == "legacy_settlement" and not (
+            operation["closed_ledger"]
+            and (
+                operation["delivered"]
+                or (operation["same_oral_order"] and has_direct_result(dict(operation)))
+            )
+        ):
             raise http_error(
                 409, "BILLING_REVIEW_EVIDENCE_REQUIRED", "请核实原任务、交付结果和冻结扣分流水。"
             )

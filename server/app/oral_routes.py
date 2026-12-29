@@ -69,6 +69,7 @@ from app.oral import (
     start_voice_clone,
     transcode_avatar_video_compatibility,
 )
+from app.oral_delivery import has_direct_result
 from app.oral_worker import request_oral_archive_retry
 from app.permissions import require_not_auditor, require_role, write_audit
 
@@ -80,6 +81,10 @@ def get_oral_vendor(conn: Database) -> HiflyClient:
 
 
 OralVendor = Annotated[HiflyClient, Depends(get_oral_vendor)]
+
+
+class OralResultLinkResponse(BaseModel):
+    url: str
 
 
 class OralTaskResponse(BaseModel):
@@ -149,7 +154,7 @@ def _serialize(row: dict[str, Any]) -> dict[str, Any]:
         key: value
         for key, value in row.items()
         if not key.startswith("vendor_")
-        and key not in {"idempotency_key", "request_hash", "subtitle_json"}
+        and key not in {"idempotency_key", "request_hash", "subtitle_json", "provider_result_url"}
     }
     # 音色参数在库里是 NUMERIC（Decimal），默认会被序列化成字符串；按数值下发给界面。
     for field in VOICE_SETTING_RANGES:
@@ -734,6 +739,42 @@ def refresh_oral_generation_task(
     return _serialize_tasks_for_owner(conn, [row])[0]
 
 
+@router.post("/tasks/{task_id}/result-link", response_model=OralResultLinkResponse)
+def oral_result_link(
+    task_id: str,
+    db: BusinessDbDep,
+    response: Response,
+) -> OralResultLinkResponse:
+    # 只领取完成时核验过的原片，不依赖飞影再次查单，也不重新结算。
+    with db.write() as (conn, actor):
+        require_not_auditor(
+            conn,
+            actor=actor,
+            action="oral.task.result_link",
+            entity_type="oral_task",
+            entity_id=task_id,
+        )
+        try:
+            row = read_oral_task(conn, task_id=task_id, actor=actor)
+        except OralDomainError as exc:
+            raise _domain_guard(exc) from exc
+        if not has_direct_result(row):
+            raise OralError(
+                "ORAL_RESULT_NOT_READY", "此任务没有可领取的成片链接。", status_code=409
+            )
+        write_audit(
+            conn,
+            actor=actor,
+            action="oral.task.result_link",
+            entity_type="oral_task",
+            entity_id=task_id,
+            metadata={},
+            commit=False,
+        )
+    response.headers["Cache-Control"] = "private, no-store"
+    return OralResultLinkResponse(url=row["provider_result_url"])
+
+
 @router.post("/tasks/{task_id}/archive-retry")
 def retry_oral_archive(
     task_id: str,
@@ -752,7 +793,7 @@ def retry_oral_archive(
         except ValueError as exc:
             raise OralError(
                 "ORAL_ARCHIVE_RETRY_NOT_ALLOWED",
-                "只有保留了成片地址的归档失败任务可重试归档。",
+                "只有已提交且交付失败的原任务可重新获取成片。",
                 status_code=409,
             ) from exc
         return _serialize_tasks_for_owner(conn, [row])[0]

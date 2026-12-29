@@ -80,6 +80,14 @@ library) to call `put-wal` with PostgreSQL's quoted `%p` and `%f` placeholders;
 the helper must preserve the WAL filename, including eight-hex-digit timeline
 `.history` files.
 
+Run the drill on an isolated staging host with a read-only archive identity.
+It does not require access to the source database. Before the drill, ensure
+the archive covers a transaction beyond the target time. Use a free loopback
+port and a fresh recovery root for each attempt with the same backup label.
+Existing directories are never cleared. The restored copy disables archiving,
+Unix sockets and hot standby. Startup and promotion share a five-minute
+readiness budget. Check that the copy stopped before retiring its directory.
+
 Run the daily base backup only through
 `video-replica-pitr-backup.timer`; the legacy
 `video-replica-backup.timer` is internal SQLite P0 tooling and must not be

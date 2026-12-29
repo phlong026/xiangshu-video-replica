@@ -142,8 +142,8 @@ npm run test:customer-e2e      # 客户浏览器 E2E（激活 / 设备配对 / �
 - 退款受理和执行都要求资金写权限。旧账缺少唯一归属时保留原账，先按订单、支付回执和操作时授权复核，不批量扣款或退款。
 - 停写后先运行 [迁移前核对](deploy/postgres/admin-billing-preflight.sql)，迁移后重跑并追加[来源核对](deploy/postgres/admin-billing-postflight.sql)。
   `pending_rewrite_unresolved` 等未核实项须按原始凭证逐笔确认。两份 SQL 仅读取汇总计数，不能替代支付侧对账。
-- 服务端暂时禁用 Pillow 的 ImageMath 和原生算术模块，待 [GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
-  修复后升级并复测。桌面构建通过 `node scripts/release/check-desktop-deps.mjs` 按目标平台检查实际依赖树，重新引入 ZIP 等已排除依赖前须单独评审。
+- 服务端用 OpenCV 解码已校验的 PNG 并编码支付二维码，视频号图文素材从文件头读取尺寸。
+  桌面构建通过 `node scripts/release/check-desktop-deps.mjs` 按目标平台检查实际依赖树，重新引入 ZIP 等已排除依赖前须单独评审。
 - 桌面安装包由 `.github/workflows/desktop-build.yml` 构建（Windows 未签名，macOS 为 ad-hoc 签名且未公证）。
 
 ## 工程红线

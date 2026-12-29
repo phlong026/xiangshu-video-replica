@@ -427,7 +427,7 @@ export async function loadDraftMaterials(draft: StudioDraft) {
 export async function loadTaskPreview(
   task: StudioTask,
 ): Promise<StudioAsset | undefined> {
-  // 数字人口播任务没有生成批次：成片按平台资产直取签名地址。
+  // 历史口播成片按资产取签名地址，新任务的直链只在详情页主动领取。
   if (task.backendKind === "oral_task" && task.resultId) {
     const url = (await getAssetDownloadUrl(task.resultId)).url;
     return {
@@ -1297,6 +1297,10 @@ function oralTask(row: OralTaskRecord): StudioTask {
     status: ORAL_TASK_STATUS[row.status] ?? "running",
     submitted: row.created_at,
     resultId: row.result_asset_id ?? undefined,
+    directOralResult:
+      row.status === "SUCCEEDED" &&
+      !row.result_asset_id &&
+      row.available_actions?.includes("direct_result"),
     driverMode: row.mode === "AUDIO" ? "audio" : "text",
     ipId: row.identity_id,
     avatarId: row.avatar_id,

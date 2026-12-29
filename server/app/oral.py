@@ -37,6 +37,7 @@ from app.hifly import (
 from app.internal_billing import finalize_oral_billing, reserve_oral_billing
 from app.media_routes import storage_for_asset
 from app.media_tools import inspect_media_bytes, normalize_generated_video
+from app.oral_delivery import has_direct_result, submitted_without_asset
 from app.permissions import require_asset_access, require_not_auditor, write_audit
 from app.sql_pagination import PAGE_CLAUSE, page_bounds
 from app.storage import (
@@ -2005,14 +2006,9 @@ def oral_price_quote(
 
 
 def oral_task_available_actions(row: dict[str, Any]) -> list[str]:
-    """Safe retry hints for the customer task center.
-
-    ``archive_retry`` maps to POST /tasks/{id}/archive-retry, which further
-    requires an archived provider result URL. Submission-uncertain work needs
-    provider evidence and manual reconciliation; it must never be re-posted.
-    """
-    status = str(row["status"])
-    if status == "ARCHIVE_FAILED" and str(row.get("provider_result_url") or "").strip():
+    if has_direct_result(row):
+        return ["direct_result"]
+    if row["status"] == "ARCHIVE_FAILED" and submitted_without_asset(row):
         return ["archive_retry"]
     return []
 

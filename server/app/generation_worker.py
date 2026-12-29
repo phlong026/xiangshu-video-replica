@@ -448,7 +448,7 @@ def _oral_settings_failure(kind: OralWorkKind) -> OralWorkResult:
     if kind.endswith("submit"):
         return OralWorkResult("failed", message="数字人服务未配置，任务未提交")
     if kind == "task_archive":
-        return OralWorkResult("failed", message="数字人服务暂不可用，成片归档失败")
+        return OralWorkResult("failed", message="数字人服务暂不可用，成片链接获取失败")
     return OralWorkResult("waiting", message="数字人服务暂不可用")
 
 

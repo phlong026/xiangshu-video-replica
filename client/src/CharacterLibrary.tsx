@@ -992,7 +992,7 @@ export function CharacterLibrary({
                 />
                 <strong>只删除人物，保留素材</strong>
                 <small>
-                  形象照片、场景照、口播成片与声音样本转存素材库「我的上传」
+                  形象照片、场景照、已存档的口播成片与声音样本转存素材库「我的上传」
                 </small>
               </label>
             </fieldset>

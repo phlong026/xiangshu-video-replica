@@ -16,6 +16,11 @@ if TYPE_CHECKING:
     from app.discount_service import DiscountRecord
 
 Unit = Literal["second", "image", "call"]
+MAX_BILLABLE_UNITS = 2_147_483_647
+
+
+class CreditOverflow(ValueError):
+    """按冻结的价格计算出的积分超出账本范围。"""
 
 
 @dataclass(frozen=True)
@@ -163,7 +168,7 @@ def amount(value: Decimal | str | int | float) -> Decimal:
         result = Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError("计费用量格式不正确") from exc
-    if not result.is_finite() or result < 0 or result > Decimal("2147483647"):
+    if not result.is_finite() or result < 0 or result > MAX_BILLABLE_UNITS:
         raise ValueError("计费用量必须是有限非负数且不超出允许范围")
     return result.quantize(Decimal("0.000001"))
 
@@ -190,7 +195,7 @@ def calculate_credits(
         ),
     )
     if credits > 2_147_483_647:
-        raise ValueError("积分金额超出允许范围")
+        raise CreditOverflow("积分金额超出允许范围")
     return credits
 
 

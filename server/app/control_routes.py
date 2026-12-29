@@ -3519,7 +3519,7 @@ def _generation_failure_reasons(
 def _oral_admin_error_message(*, status: str, raw_message: str | None) -> str | None:
     messages = {
         "SUBMISSION_UNCERTAIN": "数字人服务提交结果未知，请人工核对供应商任务。",
-        "ARCHIVE_FAILED": "口播成片归档失败，请核对存储状态。",
+        "ARCHIVE_FAILED": "口播成片链接获取失败，请核对原订单、成片地址和时长。",
         "FAILED": "数字人口播生成失败，请核对供应商任务和服务配置。",
     }
     if message := messages.get(status):

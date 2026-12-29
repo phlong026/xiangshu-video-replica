@@ -1064,6 +1064,193 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(loadTaskPreview).not.toHaveBeenCalled();
   });
 
+  it("口播详情直接显示预览封面，共用一次查单完成播放、下载和复制，切换用户清除", async () => {
+    const [task] = selectTasks({
+      oral: [
+        {
+          ...oralFixture({ ...taskA, id: "oral-direct", backendId: "direct" }),
+          result_asset_id: null,
+          available_actions: ["direct_result"],
+        },
+      ],
+    });
+    const value = studio(task.id, { data: data([task]) });
+    useStudio.mockReturnValue(value);
+    const url = "https://hfcdn.lingverse.co/test/video.mp4?signature=a%2Bb&b=1";
+    const renewed = url.replace("a%2Bb", "new");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ url }))
+      .mockResolvedValueOnce(Response.json({ url: renewed }))
+      .mockResolvedValueOnce(Response.json({}, { status: 404 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const writeText = vi.fn(async () => {});
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      const view = render(
+        <StrictMode>
+          <TaskDetailPage />
+        </StrictMode>,
+      );
+      const frame = await screen.findByTitle<HTMLIFrameElement>("口播原片播放");
+      expect(frame).toHaveClass("studio-result-preview");
+      expect(frame).toHaveAttribute("sandbox", "allow-same-origin");
+      expect(frame.srcdoc).toContain('name="referrer" content="no-referrer"');
+      expect(frame.srcdoc).not.toContain(url);
+      // jsdom 不会加载 srcdoc，手动触发文档就绪。
+      fireEvent.load(frame);
+      const video = frame.contentDocument?.querySelector("video");
+      if (!video) throw new Error("未显示成片预览");
+      expect(video.src).toBe(url);
+      expect(video.controls).toBe(true);
+      expect(video.autoplay).toBe(false);
+      expect(video.preload).toBe("metadata");
+      expect(video.closest(".video-preview")).toBeTruthy();
+      expect(
+        screen.queryByRole("button", {
+          name: /在线播放|获取成片链接|保存成片|去发布管理/,
+        }),
+      ).toBeNull();
+      const link = screen.getByRole("link", { name: "下载原片" });
+      expect(link).toHaveAttribute("href", url);
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+      const reminder = "视频生成后，请尽快下载原片。";
+      expect(screen.getByText(reminder)).toBeVisible();
+      fireEvent.click(video);
+      fireEvent.click(screen.getByRole("button", { name: "复制链接" }));
+      expect(writeText).toHaveBeenCalledWith(url);
+      expect(value.updateData).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      fireEvent.error(video);
+      expect(screen.getByText(/播放失败/)).toBeVisible();
+      expect(screen.getByText(reminder)).toBeVisible();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      const next = await screen.findByTitle<HTMLIFrameElement>("口播原片播放");
+      fireEvent.load(next);
+      expect(next.contentDocument?.querySelector("video")?.src).toBe(renewed);
+      expect(screen.getByRole("link", { name: "下载原片" })).toHaveAttribute(
+        "href",
+        renewed,
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(retryStudioTask).not.toHaveBeenCalled();
+      expect(loadTaskPreview).not.toHaveBeenCalled();
+      useStudio.mockReturnValue({
+        ...value,
+        user: { ...value.user, id: "other" },
+      });
+      view.rerender(
+        <StrictMode>
+          <TaskDetailPage />
+        </StrictMode>,
+      );
+      expect(screen.queryByTitle("口播原片播放")).toBeNull();
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      await screen.findByText("暂时无法获取成片链接，请稍后重试。");
+      useStudio.mockReturnValue({
+        ...value,
+        user: { ...value.user, role: "auditor" },
+      });
+      view.rerender(
+        <StrictMode>
+          <TaskDetailPage />
+        </StrictMode>,
+      );
+      expect(screen.getByText("当前账号仅可查看任务状态。")).toBeVisible();
+      expect(screen.queryByText(reminder)).toBeNull();
+      expect(screen.queryByTitle("口播原片播放")).toBeNull();
+      expect(screen.queryByRole("button", { name: "重新获取链接" })).toBeNull();
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("口播直链获取失败后可重试，拒绝非网页链接", async () => {
+    const [task] = selectTasks({
+      oral: [
+        {
+          ...oralFixture({ ...taskA, id: "oral-direct", backendId: "direct" }),
+          result_asset_id: null,
+          available_actions: ["direct_result"],
+        },
+      ],
+    });
+    useStudio.mockReturnValue(studio(task.id, { data: data([task]) }));
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({}, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ url: "javascript:alert(1)" }))
+      .mockResolvedValueOnce(
+        Response.json({ url: "http://example.invalid/video" }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          url: "https://hfcdn.lingverse.co.example.invalid/video",
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ url: "https://hfcdn.lingverse.co/test/video" }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      render(<TaskDetailPage />);
+      await screen.findByText("成片链接暂不可用，请刷新任务状态后重试。");
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      await screen.findByText("暂时无法获取成片链接，请稍后重试。");
+      fireEvent.click(
+        await screen.findByRole("button", { name: "重新获取链接" }),
+      );
+      await screen.findByText("成片链接无效，请重新获取。");
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      await screen.findByText("成片链接无效，请重新获取。");
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      await screen.findByText("成片链接无效，请重新获取。");
+      expect(screen.queryByRole("link", { name: "下载原片" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+      expect(
+        await screen.findByRole("link", { name: "下载原片" }),
+      ).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("口播链接准备失败时通过任务重试恢复领取", async () => {
+    const [task] = selectTasks({
+      oral: [
+        {
+          ...oralFixture({ ...taskA, id: "oral-failed", backendId: "failed" }),
+          status: "ARCHIVE_FAILED",
+          result_asset_id: null,
+          available_actions: ["archive_retry"],
+        },
+      ],
+    });
+    const value = studio(task.id, { data: data([task]) });
+    useStudio.mockReturnValue(value);
+    render(<TaskDetailPage />);
+    expect(screen.queryByRole("button", { name: "重试归档" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "下载成片" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "去发布管理" })).toBeNull();
+    expect(screen.getByText("成片链接准备失败，请重新获取。")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "重新获取链接" }));
+    expect(retryStudioTask).toHaveBeenCalledWith(task);
+    await waitFor(() => expect(value.refresh).toHaveBeenCalled());
+    expect(loadTaskPreview).not.toHaveBeenCalled();
+  });
+
   it("口播成片下载直接使用结果资产，不再打开旧任务面板", async () => {
     const oralTask: StudioTask = {
       ...taskA,

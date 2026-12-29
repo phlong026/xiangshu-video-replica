@@ -11,7 +11,6 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-import io
 import json
 import logging
 import struct
@@ -24,8 +23,9 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Literal, cast
 
+import cv2
+import numpy as np
 from fastapi import HTTPException
-from PIL import Image
 
 from app import content_store
 from app.auth import CurrentUser
@@ -3486,7 +3486,7 @@ def _decode_png_rgb(data: bytes) -> tuple[int, int, list[bytes]] | None:
     if parsed is None:
         return None
     width, height = parsed.width, parsed.height
-    # 只把通过限长解压、CRC 和滤波检查的像素交给 Pillow。与旧版相同，
+    # 只把通过限长解压、CRC 和滤波检查的像素交给解码器。
     # 不解释 EXIF、色彩配置或动画扩展，透明通道直接丢弃，不合成背景。
     header = struct.pack(">IIBBBBB", width, height, 8, parsed.color_type, 0, 0, 0)
     png = (
@@ -3496,12 +3496,13 @@ def _decode_png_rgb(data: bytes) -> tuple[int, int, list[bytes]] | None:
         + png_chunk(b"IEND", b"")
     )
     try:
-        with Image.open(io.BytesIO(png), formats=["PNG"]) as image:
-            rgb = image.convert("RGB").tobytes()
-    except (OSError, ValueError):
+        image = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+        if image is None or image.shape != (height, width, 3):
+            return None
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB, dst=image)
+    except cv2.error:
         return None
-    stride = width * 3
-    return width, height, [rgb[i : i + stride] for i in range(0, len(rgb), stride)]
+    return width, height, [row.tobytes() for row in rgb]
 
 
 def _contact_sheet_panels_from_pixels(

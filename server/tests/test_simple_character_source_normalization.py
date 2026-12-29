@@ -10,18 +10,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
-import importlib
 import io
 import struct
 import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
 import pytest
+import qrcode
 from fastapi import HTTPException, UploadFile
-from PIL import Image
 from starlette.datastructures import Headers
 
 from app import simple_character, simple_character_routes
@@ -44,36 +47,93 @@ DISPLAY_NAME = "规范化测试人物"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
-def test_image_math_disabled_without_changing_png_consumers(tmp_path: Path) -> None:
-    import base64
+@pytest.mark.parametrize(
+    "code_url", ["weixin://test", "weixin://" + "a" * 2039], ids=["short", "max"]
+)
+def test_native_payment_qr_without_pillow(monkeypatch: pytest.MonkeyPatch, code_url: str) -> None:
+    from app.recharge_routes import _native_payment_code_response
 
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    payment = _native_payment_code_response("test", 100, 1, code_url)
+    assert payment.payment_url == code_url
+    assert payment.qr_image_url.startswith("data:image/png;base64,")
+    qr = base64.b64decode(payment.qr_image_url.split(",", 1)[1], validate=True)
+    assert qr.startswith(PNG_SIGNATURE)
+    pixels = cv2.imdecode(np.frombuffer(qr, np.uint8), cv2.IMREAD_GRAYSCALE)
+    expected = qrcode.QRCode(box_size=10, border=4, error_correction=qrcode.ERROR_CORRECT_M)
+    expected.add_data(code_url)
+    modules = np.array(expected.get_matrix())
+    assert np.array_equal(pixels, np.where(modules, 0, 255).repeat(10, 0).repeat(10, 1))
+    if len(code_url) < 100:
+        assert cv2.QRCodeDetector().detectAndDecode(pixels)[0] == code_url
+
+
+@pytest.mark.parametrize("extension", [".jpg", ".png", ".webp", ".bmp", ".gif"])
+def test_channels_image_size_without_pillow(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extension: str
+) -> None:
     from app.publishers.vendor.weixinshipinhao_publisher.channels_publisher import (
         parse_image_size,
     )
-    from app.recharge_routes import _native_payment_code_response
 
-    for name in ("PIL.ImageMath", "PIL._imagingmath"):
-        with pytest.raises(ModuleNotFoundError):
-            importlib.import_module(name)
-    payment = _native_payment_code_response("test", 100, 1, "weixin://test")
-    qr = base64.b64decode(payment.qr_image_url.split(",", 1)[1], validate=True)
-    assert qr.startswith(PNG_SIGNATURE)
-    cover = tmp_path / "cover.png"
-    Image.new("RGB", (2, 1), (1, 2, 3)).save(cover)
-    assert parse_image_size(str(cover)) == (2, 1)
-    assert _decode_png_rgb(cover.read_bytes()) == (2, 1, [b"\x01\x02\x03" * 2])
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    path = tmp_path / ("封面" + extension)
+    if extension == ".gif":
+        content = _encode_frames("testsrc=s=64x32:d=1:r=2", "gif")
+    else:
+        content = _encode_image(extension, np.full((32, 64, 3), (3, 2, 1), np.uint8))
+    if extension == ".jpg":
+        content = _with_exif(content, 6)
+    path.write_bytes(content)
+    assert parse_image_size(str(path)) == (64, 32)
+    if extension == ".png":
+        assert _decode_png_rgb(content) == (64, 32, [b"\x01\x02\x03" * 64] * 32)
+
+
+def test_channels_image_size_reads_jpeg_segments_without_pixel_data(tmp_path: Path) -> None:
+    from app.publishers.vendor.weixinshipinhao_publisher.channels_publisher import (
+        parse_image_size,
+    )
+
+    photo = _encode_image(".jpg", np.zeros((32, 64, 3), np.uint8))
+    # 大型元数据块及填充字节都可能位于 SOF 前。
+    path = tmp_path / "large-metadata.jpg"
+    path.write_bytes(photo[:2] + b"\xff\xff\xe2\x80\x02" + b"\0" * 32768 + photo[2:])
+    assert parse_image_size(str(path)) == (64, 32)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"GIF89a" + b"\0" * 24,
+        b"BM" + b"\0" * 28,
+        b"\xff\xd8\xff\xda\x00\x02\xff\xc0\x00\x11\x08\0\x20\0\x40\0",
+        b"RIFF" + b"\0" * 4 + b"WEBP",
+    ],
+)
+def test_channels_image_size_rejects_invalid_headers(tmp_path: Path, content: bytes) -> None:
+    from app.publishers.vendor.weixinshipinhao_publisher.channels_publisher import (
+        parse_image_size,
+    )
+
+    path = tmp_path / "invalid"
+    path.write_bytes(content)
+    with pytest.raises(RuntimeError, match="无法解析图片尺寸"):
+        parse_image_size(str(path))
+
+
+def _encode_image(extension: str, image: np.ndarray) -> bytes:
+    ok, output = cv2.imencode(extension, image)
+    assert ok
+    return output.tobytes()
 
 
 def _encode(
     source: str, codec: str, *, fmt: str = "image2pipe", pix_fmt: str | None = None
 ) -> bytes:
-    # 本机精简 ffmpeg 不一定带 libwebp 编码器；WebP 样本只用于验证解码，
-    # Pillow 能生成合法样本时不必要求编码器存在。
+    # 本机精简 ffmpeg 不一定带 libwebp 编码器。
     if codec == "libwebp":
-        image = Image.new("RGB", (120, 80), "red")
-        buffer = io.BytesIO()
-        image.save(buffer, format="WEBP")
-        output = buffer.getvalue()
+        output = _encode_image(".webp", np.full((80, 120, 3), (0, 0, 255), np.uint8))
     else:
         command = [resolve_media_binary("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", source]
         command += ["-frames:v", "1"]
@@ -500,12 +560,10 @@ def test_models_receive_same_original_and_publish_croppable_images(
     model: str, expected_size: str | None, image_format: str, content_type: str
 ) -> None:
     original = _marker_jpeg()
-    output = io.BytesIO()
     # 灰度 PNG 模拟网关按图片内容选择不同编码的返回值。
-    Image.new("L" if image_format == "PNG" else "RGB", (1600, 900)).save(output, image_format)
-    provider = _RecordingProvider(
-        GeneratedImage(content=output.getvalue(), content_type=content_type)
-    )
+    shape = (900, 1600) if image_format == "PNG" else (900, 1600, 3)
+    output = _encode_image("." + image_format.lower(), np.zeros(shape, np.uint8))
+    provider = _RecordingProvider(GeneratedImage(content=output, content_type=content_type))
     result = prepare_simple_character_generation(
         source_content=original,
         source_content_type="image/jpeg",
@@ -576,7 +634,9 @@ def test_enqueue_route_stores_and_queues_the_normalized_png(
 
 
 @pytest.mark.parametrize("channels", [3, 4])
-def test_filtered_png_keeps_exact_rgb_and_rejects_invalid_streams(channels: int) -> None:
+def test_filtered_png_keeps_exact_rgb_and_rejects_invalid_streams(
+    channels: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """六张裁图依赖原始 RGB。透明像素也不能先与背景合成。"""
     import zlib
 
@@ -609,6 +669,13 @@ def test_filtered_png_keeps_exact_rgb_and_rejects_invalid_streams(channels: int)
     )
     packed = zlib.compress(raw)
     assert _decode_png_rgb(png(packed)) == (2, 5, [color[:3] * 2] * 5)
+
+    def reject_decode(*args: object) -> None:
+        pytest.fail("无效输入须在调用图像解码器之前拒绝")
+
+    monkeypatch.setattr(cv2, "imdecode", reject_decode)
+    assert _decode_png_rgb(png(packed)[:-1]) is None
+    assert _decode_png_rgb(png(packed) + b"trailing") is None
     for bad in (
         packed[:-1],
         packed + packed,
@@ -616,6 +683,16 @@ def test_filtered_png_keeps_exact_rgb_and_rejects_invalid_streams(channels: int)
         zlib.compress(b"\x05" + raw[1:]),
     ):
         assert _decode_png_rgb(png(bad)) is None
+
+
+def test_png_decoder_strips_metadata_and_handles_decode_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = _encode_image(".png", np.full((2, 3, 4), (3, 2, 1, 0), np.uint8))
+    with_exif = image[:33] + png_chunk(b"eXIf", _exif_tiff(6)) + image[33:]
+    assert _decode_png_rgb(with_exif) == (3, 2, [b"\x01\x02\x03" * 3] * 2)
+    monkeypatch.setattr(cv2, "imdecode", lambda *_: None)
+    assert _decode_png_rgb(with_exif) is None
 
 
 @pytest.mark.parametrize("queued", [False, True])

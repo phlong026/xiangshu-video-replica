@@ -28,13 +28,16 @@ pitr_is_positive_integer() {
     [[ "$1" =~ ^[1-9][0-9]*$ ]]
 }
 
-pitr_configure_service() {
+pitr_require_customer_mode() {
     : "${VIDEO_REPLICA_CUSTOMER_PRODUCTION:?VIDEO_REPLICA_CUSTOMER_PRODUCTION=true is required}"
     case "${VIDEO_REPLICA_CUSTOMER_PRODUCTION,,}" in
         1|true|yes|on) ;;
         *) pitr_fail 'customer PITR requires VIDEO_REPLICA_CUSTOMER_PRODUCTION=true' ;;
     esac
+}
 
+pitr_configure_service() {
+    pitr_require_customer_mode
     : "${VIDEO_REPLICA_PG_BACKUP_SERVICE_FILE:?backup libpq service file is required}"
     : "${VIDEO_REPLICA_PG_BACKUP_SERVICE:?backup libpq service name is required}"
     : "${VIDEO_REPLICA_PG_PITR_ARCHIVE_HELPER:?archive helper is required}"
