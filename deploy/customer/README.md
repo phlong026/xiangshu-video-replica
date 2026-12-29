@@ -125,8 +125,12 @@ docker compose --env-file /etc/video-replica/compose.env -f deploy/customer/comp
 ## 5. 健康检查与发布验证
 
 - 容器级：db `pg_isready`；api `GET /ready`（容器内 `python /opt/video-replica/customer-healthcheck.py`，保留 Host/HTTPS/单客户端转发头）。
-- 发布级：`customer-git-rollout.sh` VERIFY——镜像 revision 标签逐容器比对、
-  前端/admin 资产指纹、`/health?release=<sha>`、OpenAPI 路径存在性。
+- `customer-git-rollout.sh` 在预检阶段暂存客户站和管理站，对照构建产物逐文件
+  校验 SHA-256，检查首页及入口 JS。仅公开副本的目录设为 `0755`、普通文件设为
+  `0644`。隐藏项、链接或特殊文件会阻止发布。全局 `umask 077` 保持不变。
+- 停写前和替换站点前分别复查暂存目录，复制后复查站点目录。VERIFY 逐容器比对镜像 revision 标签，
+  检查 `/health?release=<sha>` 和 OpenAPI 路径，并从公开地址读取两站入口和全部静态资源。
+  每个响应都须为 HTTP 200 且内容摘要与构建清单一致，返回首页的图标请求也会使验证失败。
 - 配置 fail-fast（每项独立、可定位）：缺/错 PG DSN、缺 settings/admin/激活码等
   Fernet/HMAC 根密钥、缺私有 COS、缺 ffmpeg/ffprobe —— 均在启动或就绪检查中
   拒绝启动（可执行验收见 `server/tests/test_cw032_delivery_package.py` 的矩阵，

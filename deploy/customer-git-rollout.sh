@@ -508,6 +508,110 @@ print(hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":"))
 ' "$1" "$2"
 }
 
+# 全局 umask 077 保护配置和备份。只有新建的静态副本需要公开，
+# 不继承 Git 检出文件的私有权限、ACL 或链接，也不对源目录递归 chmod。
+static_manifest() {
+  python3 - "$@" <<'PY'
+import hashlib
+import json
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+stage = Path(sys.argv[2]) if len(sys.argv) == 3 else None
+files = {}
+
+
+def visit(path):
+    relative = path.relative_to(root)
+    info = path.lstat()
+    directory = stat.S_ISDIR(info.st_mode)
+    regular = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if path == root and not directory:
+        sys.exit(f"静态制品根目录无效 {path}")
+    if path.name.startswith(".") or not (directory or regular):
+        sys.exit(f"静态制品包含隐藏文件、链接或特殊文件 {path}")
+    mode = 0o755 if directory else 0o644
+    if stage is not None:
+        target = stage / relative
+        if directory:
+            target.mkdir()
+        else:
+            shutil.copyfile(path, target)
+        target.chmod(mode)
+    elif stat.S_IMODE(info.st_mode) != mode:
+        sys.exit(f"静态资源权限异常 {path}，期望 {mode:04o}，实际 {stat.S_IMODE(info.st_mode):04o}")
+    if directory:
+        for child in path.iterdir():
+            visit(child)
+    else:
+        with path.open("rb") as stream:
+            files[str(relative)] = hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+visit(root)
+print(json.dumps(files, sort_keys=True))
+PY
+}
+
+entry_asset() {
+  local site="$1" asset
+  if [[ ! -f "$site/index.html" || ! -s "$site/index.html" || ! -d "$site/assets" ]] ||
+     ! asset=$(grep -oE 'assets/[[:alnum:]_.-]+\.js' "$site/index.html" | head -n 1) ||
+     [[ -z "$asset" || ! -f "$site/$asset" || ! -s "$site/$asset" ]]; then
+    echo "静态制品缺少有效首页或入口脚本 $site" >&2
+    exit 1
+  fi
+  printf '%s\n' "$asset"
+}
+
+check_static_sites() {
+  local customer admin
+  [[ -d "$SITE" && ! -L "$SITE" && ! -L "$ADMIN_SITE" && ( ! -e "$ADMIN_SITE" || -d "$ADMIN_SITE" ) ]] || {
+    echo "静态站点目录无效或为链接，停止发布" >&2
+    exit 1
+  }
+  customer=$(static_manifest "$1")
+  admin=$(static_manifest "$2")
+  [[ "$customer" == "$CUSTOMER_MANIFEST" && "$admin" == "$ADMIN_MANIFEST" ]] || {
+    echo "静态资源清单与构建产物不一致，请检查 $1 和 $2" >&2
+    exit 1
+  }
+}
+
+# nginx 可能给不可读的图标返回 200 和首页。按清单验证每个响应，包括两个入口。
+verify_public_static() {
+  printf '%s\n' "$CUSTOMER_MANIFEST" "$ADMIN_MANIFEST" | timeout 90s python3 -c '
+import hashlib
+import http.client
+import json
+import sys
+from urllib.parse import quote, urlsplit
+
+origin = urlsplit(sys.argv[1])
+connection = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
+client = connection(origin.netloc, timeout=15)
+for prefix, index in [("/", "/customer"), ("/admin/", "/admin/")]:
+    files = json.loads(sys.stdin.readline())
+    for name, digest in files.items():
+        path = index if name == "index.html" else prefix + quote(name)
+        try:
+            url = path + "?release=" + sys.argv[2]
+            client.request("GET", url, headers={"Cache-Control": "no-cache"})
+            with client.getresponse() as response:
+                if response.status != 200:
+                    sys.exit(f"静态资源请求失败 {path} HTTP {response.status}")
+                if hashlib.file_digest(response, "sha256").hexdigest() != digest:
+                    sys.exit(f"静态资源内容不符 {path}，请检查权限和首页回退")
+        except (OSError, http.client.HTTPException) as exc:
+            sys.exit(f"静态资源请求异常 {path} {exc}")
+    print(f"静态资源核验通过 {prefix} {len(files)} 个文件")
+client.close()
+' "$PUBLIC_ORIGIN" "$SHORT_SHA"
+}
+
 cd "$ROOT"
 mark PREFLIGHT
 for command in git docker curl python3 flock timeout mktemp; do
@@ -517,6 +621,7 @@ exec 9>"$ROOT/deploy.lock"
 flock -n 9 || { echo "PRECHECK_FAILED: another rollout is running" >&2; exit 1; }
 [[ -f "$COMPOSE" && -r "$COMPOSE_ENV" && -d "$SITE" ]]
 [[ ! -e "$BUILD_CTX" && ! -e "$STAGE_SITE" && ! -e "$STAGE_ADMIN_SITE" && ! -e "$BACKUP" ]]
+[[ ! -L "$STAGE_SITE" && ! -L "$STAGE_ADMIN_SITE" ]]
 [[ "$(df -Pk "$ROOT" | awk 'NR == 2 {print $4}')" -gt 4194304 ]]
 compose config --quiet
 configured=$(compose config --services)
@@ -569,16 +674,13 @@ docker run --rm -v "$SOURCE:/workspace" -w /workspace \
   -e "VITE_API_BASE_URL=$PUBLIC_ORIGIN" \
   -e "VITE_CLOUD_ADMIN_ORIGIN=$PUBLIC_ORIGIN" "$NODE_BUILD_IMAGE" sh -lc \
   'npm ci --ignore-scripts && npm run build:all && npm run verify:customer-bundle'
-[[ -s "$SOURCE/client/dist/index.html" && -d "$SOURCE/client/dist/assets" ]]
-EXPECTED_ASSET=$(grep -oE 'assets/[^" ]+\.js' "$SOURCE/client/dist/index.html" | head -n 1)
-[[ -n "$EXPECTED_ASSET" ]]
-# CW-019: build:all also produces the admin artifact, and verify:customer-bundle
-# (inside the same container) fails the run if any admin or internal entry leaked
-# into client/dist. This is the only place the deployed bytes are produced, so the
-# CW-019 exclusion evidence belongs to the release chain here, not just to CI.
-[[ -s "$SOURCE/client/dist-admin/index.html" && -d "$SOURCE/client/dist-admin/assets" ]]
-EXPECTED_ADMIN_ASSET=$(grep -oE 'assets/[^" ]+\.js' "$SOURCE/client/dist-admin/index.html" | head -n 1)
-[[ -n "$EXPECTED_ADMIN_ASSET" ]]
+# 在停写前重新读取两站暂存文件，避免在迁移后才发现制品不可用。
+[[ ! -L "$SOURCE/client" ]]
+CUSTOMER_MANIFEST=$(static_manifest "$SOURCE/client/dist" "$STAGE_SITE")
+ADMIN_MANIFEST=$(static_manifest "$SOURCE/client/dist-admin" "$STAGE_ADMIN_SITE")
+check_static_sites "$STAGE_SITE" "$STAGE_ADMIN_SITE"
+EXPECTED_ASSET=$(entry_asset "$STAGE_SITE")
+EXPECTED_ADMIN_ASSET=$(entry_asset "$STAGE_ADMIN_SITE")
 
 API_CONTAINER=$(compose ps -q api-1)
 DB_CONTAINER=$(compose ps -q db)
@@ -697,6 +799,7 @@ else
   [[ ! -e "$IMAGE_OVERRIDE" ]]
 fi
 verify_environment
+check_static_sites "$STAGE_SITE" "$STAGE_ADMIN_SITE"
 mark STOP_WRITERS
 CUTOVER_STARTED=1
 compose stop "${IMAGE_SERVICES[@]}"
@@ -763,11 +866,7 @@ done
 require_database_head "$IMAGE_DB_HEAD"
 
 mark SITE
-mkdir -p "$STAGE_SITE" "$STAGE_ADMIN_SITE"
-cp -a "$SOURCE/client/dist"/. "$STAGE_SITE"/
-grep -q "$EXPECTED_ASSET" "$STAGE_SITE/index.html"
-cp -a "$SOURCE/client/dist-admin"/. "$STAGE_ADMIN_SITE"/
-grep -q "$EXPECTED_ADMIN_ASSET" "$STAGE_ADMIN_SITE/index.html"
+check_static_sites "$STAGE_SITE" "$STAGE_ADMIN_SITE"
 find "$SITE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 cp -a "$STAGE_SITE"/. "$SITE"/
 # CW-019: replace the admin artifact immediately after the customer one, both from
@@ -776,6 +875,7 @@ cp -a "$STAGE_SITE"/. "$SITE"/
 mkdir -p "$ADMIN_SITE"
 find "$ADMIN_SITE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 cp -a "$STAGE_ADMIN_SITE"/. "$ADMIN_SITE"/
+check_static_sites "$SITE" "$ADMIN_SITE"
 
 mark VERIFY
 for service in "${SERVICES[@]}"; do
@@ -784,8 +884,6 @@ for service in "${SERVICES[@]}"; do
   [[ "$(timeout -k 10s 30s docker inspect -f '{{.Image}}' "$cid")" == "$NEW_IMAGE_ID" ]]
   [[ "$(timeout -k 10s 30s docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$cid")" == "$RELEASE_SHA" ]]
 done
-grep -q "$EXPECTED_ASSET" "$SITE/index.html"
-grep -q "$EXPECTED_ADMIN_ASSET" "$ADMIN_SITE/index.html"
 # 容器 running 不等于应用已能服务：uvicorn 启动窗口内 nginx 一律回 502，单次
 # curl 会把健康的新版本误判成失败（2026-10-04 62f6214 发版连续两次
 # 因此回滚）。轮询至多 5 分钟，每次失败留一条 HEALTH_RETRY 日志便于定位。
@@ -795,15 +893,7 @@ for _health_attempt in $(seq 1 30); do
   sleep 10
 done
 curl -fsS --max-time 10 "$PUBLIC_ORIGIN/health?release=$SHORT_SHA" >/dev/null
-CUSTOMER_HTML=$(curl -fsS --max-time 20 "$PUBLIC_ORIGIN/customer?release=$SHORT_SHA")
-grep -q "$EXPECTED_ASSET" <<< "$CUSTOMER_HTML"
-# CW-019: prove /admin is really served from the new admin artifact. Before this
-# task the customer bundle itself rendered AdminApp at /admin; now it cannot, so a
-# missing nginx `location ^~ /admin/` block or a missing dist-admin would otherwise
-# degrade to the customer activation screen (or a 500 redirect cycle) while this
-# script still reported SUCCESS.
-ADMIN_HTML=$(curl -fsS --max-time 20 "$PUBLIC_ORIGIN/admin/?release=$SHORT_SHA")
-grep -q "$EXPECTED_ADMIN_ASSET" <<< "$ADMIN_HTML"
+verify_public_static
 compose exec -T api-1 sh -lc \
   "cd /opt/video-replica/server && python -c 'from app.main import app; assert \"/api/control/customer-sessions/live\" in app.openapi()[\"paths\"]'"
 

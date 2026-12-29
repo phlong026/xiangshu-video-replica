@@ -4,7 +4,9 @@ import json
 import shutil
 import subprocess
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -68,6 +70,224 @@ def _rollout_function(name: str) -> str:
     script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
     start = script.index(f"{name}() {{")
     return script[start : script.index("\n}\n", start) + 3]
+
+
+@pytest.fixture
+def static_release(tmp_path: Path) -> Path:
+    # 模拟 Git 在 umask 077 下检出 public，构建器另外生成可读的 JS。
+    for dist, prefix in [("dist", "/"), ("dist-admin", "/admin/")]:
+        root = tmp_path / "client" / dist
+        (root / "assets").mkdir(parents=True)
+        (root / "index.html").write_text(f'<script src="{prefix}assets/app.js"></script>')
+        (root / "assets/app.js").write_text(dist)
+        for ext in ("ico", "svg", "png"):
+            icon = root / f"favicon.{ext}"
+            icon.write_bytes(b"\x00" + icon.name.encode() + dist.encode())
+            icon.chmod(0o600)
+    platforms = tmp_path / "client/dist/platforms"
+    platforms.mkdir(mode=0o700)
+    for name in (
+        "douyin.ico",
+        "kuaishou.ico",
+        "wechat_channels.ico",
+        "xiaohongshu.ico",
+        "sources.json",
+    ):
+        (platforms / name).write_text(name)
+        (platforms / name).chmod(0o600)
+    (tmp_path / "site").mkdir(mode=0o700)
+    (tmp_path / "site/old").touch()
+    (tmp_path / "backup").mkdir(mode=0o700)
+    (tmp_path / "backup/settings").touch(mode=0o600)
+    return tmp_path
+
+
+def _run_static_release(
+    root: Path, before_site: str = "", origin: str = "", during_build: str = ""
+) -> subprocess.CompletedProcess[str]:
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    definitions = "".join(
+        _rollout_function(name)
+        for name in ("static_manifest", "entry_asset", "check_static_sites", "verify_public_static")
+    )
+    build_end = script.index("\n", script.index("npm run verify:customer-bundle'"))
+    preflight = script[build_end : script.index("API_CONTAINER=$(compose ps -q api-1)")]
+    stop = script.index("mark STOP_WRITERS")
+    last_check = script[script.rindex("\nverify_environment\n", 0, stop) : stop]
+    cutover = script[script.index("mark SITE") : script.index("mark VERIFY")]
+    public = ""
+    if origin:
+        start = script.index("\n", script.rindex('curl -fsS --max-time 10 "$PUBLIC_ORIGIN/health?'))
+        public = script[start : script.index("compose exec -T api-1 sh", start)]
+    setup = """
+set -Eeuo pipefail
+SHORT_SHA=abc1234
+PUBLIC_ORIGIN=$1
+SOURCE=$PWD
+STAGE_SITE=$PWD/stage
+STAGE_ADMIN_SITE=$PWD/stage-admin
+SITE=$PWD/site
+ADMIN_SITE=$PWD/admin
+mark() { echo "$1"; }
+verify_environment() { :; }
+"""
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            "\n".join(
+                [
+                    definitions,
+                    setup,
+                    script[script.index("umask ") : script.index("compose() {")],
+                    preflight,
+                    "touch backup/new",
+                    during_build,
+                    last_check,
+                    "mark STOP_WRITERS",
+                    before_site,
+                    cutover,
+                    public,
+                ]
+            ),
+            "test",
+            origin,
+        ],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+def test_static_release_repairs_only_public_copies(static_release: Path) -> None:
+    result = _run_static_release(static_release)
+    assert result.returncode == 0, result.stderr
+    for name, stage, dist in [("site", "stage", "dist"), ("admin", "stage-admin", "dist-admin")]:
+        source = static_release / "client" / dist
+        for target in [static_release / name, static_release / stage]:
+            for path in [target, *target.rglob("*")]:
+                assert path.stat().st_mode & 0o7777 == (0o755 if path.is_dir() else 0o644), path
+            for path in source.rglob("*"):
+                if path.is_file():
+                    assert (target / path.relative_to(source)).read_bytes() == path.read_bytes()
+        assert (source / "favicon.ico").stat().st_mode & 0o777 == 0o600
+    for name, mode in [
+        ("client/dist/platforms", 0o700),
+        ("backup", 0o700),
+        ("backup/settings", 0o600),
+        ("backup/new", 0o600),
+    ]:
+        assert (static_release / name).stat().st_mode & 0o777 == mode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+def test_static_changes_during_build_are_caught_before_stopping_writers(
+    static_release: Path,
+) -> None:
+    result = _run_static_release(static_release, during_build="chmod 0600 stage-admin/favicon.ico")
+    assert result.returncode != 0
+    assert "stage-admin/favicon.ico" in result.stderr
+    assert "STOP_WRITERS" not in result.stdout
+    assert (static_release / "site/old").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+@pytest.mark.parametrize(
+    "fault", ["link", "hardlink", "missing-js", "fifo", "hidden", "site-link", "stage-link"]
+)
+def test_static_preflight_aborts_before_backup_and_site(static_release: Path, fault: str) -> None:
+    admin = static_release / "client/dist-admin"
+    if fault == "link":
+        (admin / "assets/external").symlink_to(static_release / "backup")
+    elif fault == "hardlink":
+        (admin / "external").hardlink_to(static_release / "backup/settings")
+    elif fault == "missing-js":
+        (admin / "assets/app.js").unlink()
+    elif fault == "fifo":
+        subprocess.run(["mkfifo", admin / "pipe"], check=True, timeout=5)
+    elif fault in {"site-link", "stage-link"}:
+        name = "admin" if fault == "site-link" else "stage-admin"
+        (static_release / name).symlink_to(static_release / "backup")
+    else:
+        (admin / ".env").touch()
+    result = _run_static_release(static_release)
+    assert result.returncode != 0
+    assert "SITE" not in result.stdout
+    assert not (static_release / "backup/new").exists()
+    assert (static_release / "site/old").exists()
+    assert (static_release / "backup/settings").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+@pytest.mark.parametrize(
+    "drift", ["chmod 0700 stage/platforms", "echo stale > stage-admin/favicon.ico"]
+)
+def test_static_stage_drift_blocks_both_replacements(static_release: Path, drift: str) -> None:
+    result = _run_static_release(static_release, drift)
+    assert "SITE" in result.stdout
+    assert result.returncode != 0
+    assert (static_release / "site/old").exists()
+    assert not (static_release / "admin").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+def test_static_cutover_rechecks_installed_permissions(static_release: Path) -> None:
+    result = _run_static_release(
+        static_release,
+        'cp() { command cp "$@"; chmod 0600 "$SITE/favicon.svg"; }',
+    )
+    assert result.returncode != 0
+    assert "静态资源权限异常" in result.stderr
+    assert "site/favicon.svg" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+@pytest.mark.parametrize("fault", ["", "/admin/favicon.ico", "/platforms/douyin.ico", "/admin/"])
+def test_static_public_checks_detect_forbidden_and_spa_fallback(
+    static_release: Path, fault: str
+) -> None:
+    expected = {}
+    for name, prefix, index in [("dist", "/", "/customer"), ("dist-admin", "/admin/", "/admin/")]:
+        root = static_release / "client" / name
+        for file in root.rglob("*"):
+            if file.is_file():
+                url = (
+                    index
+                    if file.name == "index.html"
+                    else prefix + file.relative_to(root).as_posix()
+                )
+                expected[url] = file.read_bytes()
+    visited = set()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            url = self.path.removesuffix("?release=abc1234")
+            visited.add(url)
+            if url == fault == "/admin/favicon.ico":
+                self.send_error(403)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(expected["/customer"] if url == fault else expected[url])
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            result = _run_static_release(
+                static_release, origin=f"http://127.0.0.1:{server.server_port}"
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    if fault:
+        assert result.returncode != 0
+        assert fault in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert visited == expected.keys()
 
 
 _API_IMAGE = "sha256:" + "a" * 64
@@ -1010,7 +1230,7 @@ def test_customer_git_rollout_ships_admin_artifact_in_the_same_release_run() -> 
     """CW-019：管理制品必须与客户制品同 SHA 同轮替换，且备份保留供人工核验。
 
     本脚本是仓库里唯一的客户站部署可执行路径。拆分后 nginx 从 $ADMIN_SITE 提供
-    /admin/，若脚本不产出、不备份、不原子替换 dist-admin，合并后首次发布仍会照常
+    /admin/，若脚本不产出、不备份、不同轮替换 dist-admin，合并后首次发布仍会照常
     打印 SUCCESS，而 /admin 静默 500——失败发生在脚本的成功判据之外，故必须由
     断言锁住，不能只靠人工评审。
     """
@@ -1019,33 +1239,30 @@ def test_customer_git_rollout_ships_admin_artifact_in_the_same_release_run() -> 
     # 管理站与客户站并列，且暂存目录同样按 release SHA + STAMP 命名（同轮）
     assert 'ADMIN_SITE="${SITE}-admin"' in script
     assert 'STAGE_ADMIN_SITE="$ROOT/admin-site-git-$SHORT_SHA-$STAMP"' in script
-    # 构建产物落地校验：与客户站同规格（index.html 非空 + assets 目录 + 提取资源名）
+    # 在备份和停写之前，从同一轮构建产物生成清单并检查两站暂存目录。
+    preflight = script[script.index("mark PREFLIGHT") : script.index("mark BACKUP")]
+    assert 'CUSTOMER_MANIFEST=$(static_manifest "$SOURCE/client/dist" "$STAGE_SITE")' in preflight
     assert (
-        '[[ -s "$SOURCE/client/dist-admin/index.html" '
-        '&& -d "$SOURCE/client/dist-admin/assets" ]]' in script
+        'ADMIN_MANIFEST=$(static_manifest "$SOURCE/client/dist-admin" "$STAGE_ADMIN_SITE")'
+        in preflight
     )
-    assert (
-        "EXPECTED_ADMIN_ASSET=$(grep -oE 'assets/[^\" ]+\\.js' "
-        '"$SOURCE/client/dist-admin/index.html" | head -n 1)' in script
-    )
+    assert 'check_static_sites "$STAGE_SITE" "$STAGE_ADMIN_SITE"' in preflight
+    assert 'EXPECTED_ASSET=$(entry_asset "$STAGE_SITE")' in preflight
+    assert 'EXPECTED_ADMIN_ASSET=$(entry_asset "$STAGE_ADMIN_SITE")' in preflight
+    assert script.index("mark BACKUP") < script.index("mark STOP_WRITERS")
     # 备份与回滚：归档存在才恢复（首次引入 dist-admin 的发布没有前一版可回滚）
     assert 'tar -czf "$BACKUP/admin-site-before.tar.gz" -C "$ADMIN_SITE" .' in script
     assert 'sha256sum "$BACKUP/admin-site-before.tar.gz" >> "$BACKUP/BACKUP-SHA256SUMS"' in script
     # 同一轮发布紧随客户站替换管理站，维护窗口内保持外部流量关闭。
-    assert 'mkdir -p "$STAGE_SITE" "$STAGE_ADMIN_SITE"' in script
-    assert 'cp -a "$SOURCE/client/dist-admin"/. "$STAGE_ADMIN_SITE"/' in script
-    assert 'grep -q "$EXPECTED_ADMIN_ASSET" "$STAGE_ADMIN_SITE/index.html"' in script
     assert 'cp -a "$STAGE_ADMIN_SITE"/. "$ADMIN_SITE"/' in script
     assert script.index('cp -a "$STAGE_SITE"/. "$SITE"/') < script.index(
         'cp -a "$STAGE_ADMIN_SITE"/. "$ADMIN_SITE"/'
     )
-    # 真实探活：只比对落盘文件不够，必须证明 /admin/ 经 nginx 真的返回新资源名。
-    # 拆分前 /admin 由客户 bundle 自己渲染，缺 nginx location 或缺 dist-admin 会
-    # 降级到客户激活页而非报错，脚本会误判 SUCCESS。
+    # 两站入口及公开静态文件必须全部经过 HTTP 内容核验才能报告成功。
     assert (
-        'ADMIN_HTML=$(curl -fsS --max-time 20 "$PUBLIC_ORIGIN/admin/?release=$SHORT_SHA")' in script
+        "\nverify_public_static\n"
+        in script[script.index("mark VERIFY") : script.index("mark SUCCESS")]
     )
-    assert 'grep -q "$EXPECTED_ADMIN_ASSET" <<< "$ADMIN_HTML"' in script
     assert "ADMIN_SITE=%s\\nADMIN_ASSET=%s" in script
     # 暂存残留会让 cp -a 混入上一轮字节，precheck 必须拒绝
     assert '! -e "$STAGE_ADMIN_SITE"' in script
