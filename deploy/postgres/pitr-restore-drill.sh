@@ -43,51 +43,69 @@ done
 [[ "$VIDEO_REPLICA_PG_PITR_RECOVERY_DB" =~ ^[A-Za-z0-9_]+$ ]] || restore_fail 'recovery database name is invalid'
 [[ "$VIDEO_REPLICA_PG_PITR_RECOVERY_USER" =~ ^[A-Za-z0-9_]+$ ]] || restore_fail 'recovery role is invalid'
 
-pitr_preflight
+# The source may be unavailable. Only the backup job may force a WAL switch.
+pitr_require_customer_mode
+pitr_require_absolute_executable "${VIDEO_REPLICA_PG_PITR_ARCHIVE_HELPER:?archive helper is required}"
+pitr_require_command pg_verifybackup
+pitr_require_command psql
 pitr_require_command pg_ctl
 pitr_require_command pg_isready
+unset PGSERVICE PGSERVICEFILE PGHOSTADDR
 
 recovery_root="$(realpath -e -- "$VIDEO_REPLICA_PG_PITR_RECOVERY_ROOT")"
 [[ "$recovery_root" != '/' ]] || restore_fail 'PITR recovery root must not be the filesystem root'
 recovery_dir="$recovery_root/$backup_label"
 [[ "$recovery_dir" == "$recovery_root"/* && "$recovery_dir" != "$recovery_root" ]] || restore_fail 'recovery directory escapes its root'
-if [[ -e "$recovery_dir" ]]; then
-    [[ ! -L "$recovery_dir" ]] || restore_fail 'recovery directory must not be a symlink'
-    rm -rf -- "$recovery_dir"
-fi
-pg_isready --host=127.0.0.1 --port="$port" >/dev/null 2>&1 && restore_fail 'recovery port is already in use'
-
-mkdir -m 0700 "$recovery_dir"
-"$VIDEO_REPLICA_PG_PITR_ARCHIVE_HELPER" get-base "$backup_label" "$recovery_dir" >/dev/null
-pg_verifybackup "$recovery_dir"
-chmod 0700 "$recovery_dir"
+probe=0
+pg_isready --host=127.0.0.1 --port="$port" --quiet || probe=$?
+[[ "$probe" -eq 2 ]] || restore_fail 'recovery port is already in use or cannot be checked'
 
 python_bin="${VIDEO_REPLICA_PG_PITR_PYTHON:-/opt/video-replica/app/server/.venv/bin/python}"
 [[ "$python_bin" = /* && -x "$python_bin" ]] || restore_fail 'protected application Python is unavailable'
 server_dir="$(realpath -e -- "$SCRIPT_DIR/../../server")"
 [[ -f "$server_dir/scripts/pitr_recovery_facts.py" ]] || restore_fail 'PITR recovery verifier is unavailable'
 recovery_target_time="$(cd "$server_dir" && "$python_bin" -m scripts.pitr_recovery_facts target --manifest "$manifest")" || restore_fail 'recovery manifest is invalid'
+mkdir -m 0700 "$recovery_dir" || restore_fail 'a fresh recovery directory is required'
+"$VIDEO_REPLICA_PG_PITR_ARCHIVE_HELPER" get-base "$backup_label" "$recovery_dir" >/dev/null
+pg_verifybackup "$recovery_dir"
+chmod 0700 "$recovery_dir"
+[[ ! -e "$recovery_dir/postmaster.pid" && ! -e "$recovery_dir/standby.signal" ]] || restore_fail 'unexpected instance state in backup'
 fetch_wal="$SCRIPT_DIR/pitr-fetch-wal.sh"
 printf "\nrestore_command = '%s %%f %%p'\nrecovery_target_time = '%s'\nrecovery_target_action = 'promote'\n" \
     "$fetch_wal" "$recovery_target_time" >>"$recovery_dir/postgresql.auto.conf"
 touch "$recovery_dir/recovery.signal"
 
-started=0
 stop_recovery() {
-    if [[ "$started" -eq 1 ]]; then
-        pg_ctl -D "$recovery_dir" -m fast -w stop >/dev/null 2>&1 || true
+    if [[ -e "$recovery_dir/postmaster.pid" ]]; then
+        [[ "$(sed -n '2p' "$recovery_dir/postmaster.pid")" == "$recovery_dir" ]] || restore_fail 'unexpected recovery instance directory'
+        pg_ctl -D "$recovery_dir" -m fast -w stop >/dev/null || restore_fail 'could not stop recovery instance'
     fi
 }
 trap stop_recovery EXIT
-pg_ctl -D "$recovery_dir" -o "-p $port -c listen_addresses=127.0.0.1" -w start
-started=1
+# Never publish a staging timeline. pg_ctl can return while replay is still in progress.
+deadline=$((SECONDS + 300))
+instance="pitr-drill-$$"
+(cd "$recovery_dir" && pg_ctl -D "$recovery_dir" -w -t 300 \
+    -o "-p $port -c data_directory=. -c cluster_name=$instance -c listen_addresses=127.0.0.1" \
+    -o "-c unix_socket_directories= -c archive_mode=off -c hot_standby=off" start) \
+    || restore_fail 'recovery instance failed to start'
+until pg_isready --host=127.0.0.1 --port="$port" --timeout=2 \
+    --username="$VIDEO_REPLICA_PG_PITR_RECOVERY_USER" --dbname="$VIDEO_REPLICA_PG_PITR_RECOVERY_DB" --quiet; do
+    pg_ctl -D "$recovery_dir" status >/dev/null || restore_fail 'recovery instance exited before promotion'
+    (( SECONDS < deadline )) || restore_fail 'timed out waiting for recovery instance'
+    sleep 1
+done
+(( SECONDS < deadline )) || restore_fail 'timed out waiting for recovery instance'
+pg_ctl -D "$recovery_dir" status >/dev/null || restore_fail 'recovery instance stopped'
 
 psql --no-psqlrc --quiet --tuples-only --no-align \
     --host=127.0.0.1 --port="$port" --username="$VIDEO_REPLICA_PG_PITR_RECOVERY_USER" \
     --dbname="$VIDEO_REPLICA_PG_PITR_RECOVERY_DB" -v ON_ERROR_STOP=1 \
-    -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovering' ELSE 'promoted' END" \
-    | grep -qx 'promoted' || restore_fail 'recovery did not reach the requested PITR target'
+    -c "SELECT current_setting('cluster_name') WHERE NOT pg_is_in_recovery() AND current_setting('archive_mode') = 'off'" \
+    | grep -Fxq "$instance" || restore_fail 'recovery did not reach the requested PITR target'
 
 (cd "$server_dir" && "$python_bin" -m scripts.pitr_recovery_facts verify --manifest "$manifest" \
     --conninfo "host=127.0.0.1 port=$port dbname=$VIDEO_REPLICA_PG_PITR_RECOVERY_DB user=$VIDEO_REPLICA_PG_PITR_RECOVERY_USER")
+trap - EXIT
+stop_recovery
 printf 'PITR staging recovery drill verified 100 cross-domain facts\n'

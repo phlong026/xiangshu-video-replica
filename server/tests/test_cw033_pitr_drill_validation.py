@@ -1,22 +1,8 @@
-"""CW-033 pre-GA rehearsal: PITR restore-drill fail-fast validation surface.
+"""CW-033 PITR drill validation and isolated instance lifecycle.
 
-T38 shipped the drill script and its structural contract tests
-(``test_customer_pitr.py``); those tests grep the script body but never invoke
-it, so a regression in the argument/env validation order would stay silent.
-
-CW-033 is the "execute the drill" work package.  The full staging drill
-(``pg_ctl`` + real base backup + WAL archive + 100-fact verify) is
-GA-trigger-frozen per ``CW001-RELEASE-BASELINE.md`` §5.5 and
-``CW005-DATA-DISPOSITION.md`` §7 — pre-GA has no real customer data and no
-production archive, so any local rehearsal must stop before ``pitr_preflight``
-touches ``psql``/``pg_basebackup``/``pg_verifybackup``.
-
-These tests exercise the ~10 fail-fast paths that fire *before* that boundary:
-CLI arg parsing, drill-env gating (``VIDEO_REPLICA_PITR_DRILL_ENV`` /
-``_CONFIRM``), and recovery-root presence checks.  Every case asserts the
-script exits non-zero with the documented stderr substring and creates no
-side effects on disk.  Nothing here claims ``STAGING_VERIFIED`` — see
-``docs/evidence/CW033-EVIDENCE.md`` for the honest scope boundary.
+Invalid input must fail before any database operation. Lifecycle tests use
+stand-ins for database and archive commands and never touch real PostgreSQL.
+Actual staging verification requires separate evidence.
 """
 
 from __future__ import annotations
@@ -359,3 +345,105 @@ def test_invalid_recovery_user_is_rejected(tmp_path: Path) -> None:
     assert completed.returncode == 64, completed.stderr
     assert "recovery role is invalid" in completed.stderr
     assert list(recovery_root.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "promoted",
+        "recovering",
+        "other_instance",
+        "crashed",
+        "busy",
+        "rejecting",
+        "existing",
+        "stale",
+        "timeout",
+        "stop_failed",
+    ],
+)
+def test_drill_waits_for_the_isolated_instance(tmp_path: Path, outcome: str) -> None:
+    """pg_ctl can finish before the restored instance accepts connections."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    stub = tools / "stub"
+    stub.write_text(
+        r"""#!/usr/bin/env bash
+set -eu
+case "${0##*/}" in
+    psql)
+        case "$*" in
+            *pg_is_in_recovery*)
+                test -f "$HOME/ready"
+                test -z "${PGSERVICE-}${PGSERVICEFILE-}${PGHOSTADDR-}"
+                if test "$OUTCOME" = other_instance; then
+                    echo other-instance
+                elif test "$OUTCOME" != recovering; then
+                    sed -n 's/.*cluster_name=\([^ ]*\) .*/\1/p' "$HOME/start"
+                fi ;;
+            *) exit 70 ;;
+        esac ;;
+    archive)
+        test "$1" = get-base
+        if test "$OUTCOME" = stale; then touch "$3/postmaster.pid"; fi ;;
+    pg_ctl)
+        case "$*" in
+            *start)
+                printf '123\n%s\n' "$2" >"$2/postmaster.pid"
+                echo "$*" >"$HOME/start"
+                test "$OUTCOME" != timeout ;;
+            *status) test "$OUTCOME" != crashed ;;
+            *stop) touch "$HOME/stopped"; test "$OUTCOME" != stop_failed ;;
+        esac ;;
+    pg_isready)
+        if test "$OUTCOME" = busy; then exit 0; fi
+        if test "$OUTCOME" = rejecting; then exit 1; fi
+        test -f "$HOME/start" || exit 2
+        if ! test -f "$HOME/probe"; then touch "$HOME/probe"; exit 1; fi
+        touch "$HOME/ready" ;;
+    verifier)
+        case "$3" in
+            target) echo '2026-01-01 00:00:00+00' ;;
+            verify) touch "$HOME/verified" ;;
+        esac ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o700)
+    for command in ("psql", "pg_ctl", "pg_isready", "pg_verifybackup", "archive", "verifier"):
+        (tools / command).symlink_to(stub)
+    manifest = tmp_path / "manifest"
+    manifest.touch()
+    env = _drill_env(
+        **_staging_gates(),
+        PATH=f"{tools}:/usr/bin:/bin",
+        HOME=str(tmp_path),
+        OUTCOME=outcome,
+        PGHOSTADDR="192.0.2.1",
+        PGSERVICE="source",
+        PGSERVICEFILE=str(tmp_path / "unavailable"),
+        VIDEO_REPLICA_CUSTOMER_PRODUCTION="true",
+        VIDEO_REPLICA_PG_PITR_ARCHIVE_HELPER=str(tools / "archive"),
+        VIDEO_REPLICA_PG_PITR_RECOVERY_ROOT=str(tmp_path),
+        VIDEO_REPLICA_PG_PITR_RECOVERY_DB="lab",
+        VIDEO_REPLICA_PG_PITR_RECOVERY_USER="lab",
+        VIDEO_REPLICA_PG_PITR_PYTHON=str(tools / "verifier"),
+    )
+    if outcome == "existing":
+        (tmp_path / "lab").mkdir()
+        (tmp_path / "lab" / "previous").touch()
+
+    result = _run_drill(["--label", "lab", "--manifest", str(manifest)], env)
+    assert result.returncode == (0 if outcome == "promoted" else 64), result.stderr
+    if outcome in ("busy", "rejecting", "existing", "stale"):
+        assert not (tmp_path / "start").exists()
+        assert not (tmp_path / "stopped").exists()
+        assert (tmp_path / "lab" / "previous").exists() == (outcome == "existing")
+        return
+    start = (tmp_path / "start").read_text()
+    assert "archive_mode=off" in start and "hot_standby=off" in start and "-t 300" in start
+    assert (tmp_path / "stopped").exists()
+    assert (tmp_path / "verified").exists() == (outcome in ("promoted", "stop_failed"))
+    assert (tmp_path / "ready").exists() == (outcome not in ("crashed", "timeout"))
+    assert ("verified 100" in result.stdout) == (outcome == "promoted")
