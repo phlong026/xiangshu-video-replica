@@ -4,7 +4,9 @@ import json
 import shutil
 import subprocess
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -56,10 +58,236 @@ def test_bootstrap_records_the_database_head_required_by_first_upgrade() -> None
     assert "org.opencontainers.image.revision=$RELEASE_SHA" in script
 
 
+def test_target_schema_is_read_with_the_verified_build_dependencies() -> None:
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    start = script.index('HEADS_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro"')
+    query = script[start : script.index("EXPECTED_DB_HEAD=", start)]
+    assert '--entrypoint sh "$BUILD_BASE_IMAGE_ID"' in query
+    assert "cd /source && alembic heads" in query
+
+
 def _rollout_function(name: str) -> str:
     script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
     start = script.index(f"{name}() {{")
     return script[start : script.index("\n}\n", start) + 3]
+
+
+@pytest.fixture
+def static_release(tmp_path: Path) -> Path:
+    # 模拟 Git 在 umask 077 下检出 public，构建器另外生成可读的 JS。
+    for dist, prefix in [("dist", "/"), ("dist-admin", "/admin/")]:
+        root = tmp_path / "client" / dist
+        (root / "assets").mkdir(parents=True)
+        (root / "index.html").write_text(f'<script src="{prefix}assets/app.js"></script>')
+        (root / "assets/app.js").write_text(dist)
+        for ext in ("ico", "svg", "png"):
+            icon = root / f"favicon.{ext}"
+            icon.write_bytes(b"\x00" + icon.name.encode() + dist.encode())
+            icon.chmod(0o600)
+    platforms = tmp_path / "client/dist/platforms"
+    platforms.mkdir(mode=0o700)
+    for name in (
+        "douyin.ico",
+        "kuaishou.ico",
+        "wechat_channels.ico",
+        "xiaohongshu.ico",
+        "sources.json",
+    ):
+        (platforms / name).write_text(name)
+        (platforms / name).chmod(0o600)
+    (tmp_path / "site").mkdir(mode=0o700)
+    (tmp_path / "site/old").touch()
+    (tmp_path / "backup").mkdir(mode=0o700)
+    (tmp_path / "backup/settings").touch(mode=0o600)
+    return tmp_path
+
+
+def _run_static_release(
+    root: Path, before_site: str = "", origin: str = "", during_build: str = ""
+) -> subprocess.CompletedProcess[str]:
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    definitions = "".join(
+        _rollout_function(name)
+        for name in ("static_manifest", "entry_asset", "check_static_sites", "verify_public_static")
+    )
+    build_end = script.index("\n", script.index("npm run verify:customer-bundle'"))
+    preflight = script[build_end : script.index("API_CONTAINER=$(compose ps -q api-1)")]
+    stop = script.index("mark STOP_WRITERS")
+    last_check = script[script.rindex("\nverify_environment\n", 0, stop) : stop]
+    cutover = script[script.index("mark SITE") : script.index("mark VERIFY")]
+    public = ""
+    if origin:
+        start = script.index("\n", script.rindex('curl -fsS --max-time 10 "$PUBLIC_ORIGIN/health?'))
+        public = script[start : script.index("compose exec -T api-1 sh", start)]
+    setup = """
+set -Eeuo pipefail
+SHORT_SHA=abc1234
+PUBLIC_ORIGIN=$1
+SOURCE=$PWD
+STAGE_SITE=$PWD/stage
+STAGE_ADMIN_SITE=$PWD/stage-admin
+SITE=$PWD/site
+ADMIN_SITE=$PWD/admin
+mark() { echo "$1"; }
+verify_environment() { :; }
+"""
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            "\n".join(
+                [
+                    definitions,
+                    setup,
+                    script[script.index("umask ") : script.index("compose() {")],
+                    preflight,
+                    "touch backup/new",
+                    during_build,
+                    last_check,
+                    "mark STOP_WRITERS",
+                    before_site,
+                    cutover,
+                    public,
+                ]
+            ),
+            "test",
+            origin,
+        ],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+def test_static_release_repairs_only_public_copies(static_release: Path) -> None:
+    result = _run_static_release(static_release)
+    assert result.returncode == 0, result.stderr
+    for name, stage, dist in [("site", "stage", "dist"), ("admin", "stage-admin", "dist-admin")]:
+        source = static_release / "client" / dist
+        for target in [static_release / name, static_release / stage]:
+            for path in [target, *target.rglob("*")]:
+                assert path.stat().st_mode & 0o7777 == (0o755 if path.is_dir() else 0o644), path
+            for path in source.rglob("*"):
+                if path.is_file():
+                    assert (target / path.relative_to(source)).read_bytes() == path.read_bytes()
+        assert (source / "favicon.ico").stat().st_mode & 0o777 == 0o600
+    for name, mode in [
+        ("client/dist/platforms", 0o700),
+        ("backup", 0o700),
+        ("backup/settings", 0o600),
+        ("backup/new", 0o600),
+    ]:
+        assert (static_release / name).stat().st_mode & 0o777 == mode
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+def test_static_changes_during_build_are_caught_before_stopping_writers(
+    static_release: Path,
+) -> None:
+    result = _run_static_release(static_release, during_build="chmod 0600 stage-admin/favicon.ico")
+    assert result.returncode != 0
+    assert "stage-admin/favicon.ico" in result.stderr
+    assert "STOP_WRITERS" not in result.stdout
+    assert (static_release / "site/old").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+@pytest.mark.parametrize(
+    "fault", ["link", "hardlink", "missing-js", "fifo", "hidden", "site-link", "stage-link"]
+)
+def test_static_preflight_aborts_before_backup_and_site(static_release: Path, fault: str) -> None:
+    admin = static_release / "client/dist-admin"
+    if fault == "link":
+        (admin / "assets/external").symlink_to(static_release / "backup")
+    elif fault == "hardlink":
+        (admin / "external").hardlink_to(static_release / "backup/settings")
+    elif fault == "missing-js":
+        (admin / "assets/app.js").unlink()
+    elif fault == "fifo":
+        subprocess.run(["mkfifo", admin / "pipe"], check=True, timeout=5)
+    elif fault in {"site-link", "stage-link"}:
+        name = "admin" if fault == "site-link" else "stage-admin"
+        (static_release / name).symlink_to(static_release / "backup")
+    else:
+        (admin / ".env").touch()
+    result = _run_static_release(static_release)
+    assert result.returncode != 0
+    assert "SITE" not in result.stdout
+    assert not (static_release / "backup/new").exists()
+    assert (static_release / "site/old").exists()
+    assert (static_release / "backup/settings").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+@pytest.mark.parametrize(
+    "drift", ["chmod 0700 stage/platforms", "echo stale > stage-admin/favicon.ico"]
+)
+def test_static_stage_drift_blocks_both_replacements(static_release: Path, drift: str) -> None:
+    result = _run_static_release(static_release, drift)
+    assert "SITE" in result.stdout
+    assert result.returncode != 0
+    assert (static_release / "site/old").exists()
+    assert not (static_release / "admin").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+def test_static_cutover_rechecks_installed_permissions(static_release: Path) -> None:
+    result = _run_static_release(
+        static_release,
+        'cp() { command cp "$@"; chmod 0600 "$SITE/favicon.svg"; }',
+    )
+    assert result.returncode != 0
+    assert "静态资源权限异常" in result.stderr
+    assert "site/favicon.svg" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="需要 POSIX 权限位和 Bash")
+@pytest.mark.parametrize("fault", ["", "/admin/favicon.ico", "/platforms/douyin.ico", "/admin/"])
+def test_static_public_checks_detect_forbidden_and_spa_fallback(
+    static_release: Path, fault: str
+) -> None:
+    expected = {}
+    for name, prefix, index in [("dist", "/", "/customer"), ("dist-admin", "/admin/", "/admin/")]:
+        root = static_release / "client" / name
+        for file in root.rglob("*"):
+            if file.is_file():
+                url = (
+                    index
+                    if file.name == "index.html"
+                    else prefix + file.relative_to(root).as_posix()
+                )
+                expected[url] = file.read_bytes()
+    visited = set()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            url = self.path.removesuffix("?release=abc1234")
+            visited.add(url)
+            if url == fault == "/admin/favicon.ico":
+                self.send_error(403)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(expected["/customer"] if url == fault else expected[url])
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, args=(0.02,))
+        thread.start()
+        try:
+            result = _run_static_release(
+                static_release, origin=f"http://127.0.0.1:{server.server_port}"
+            )
+        finally:
+            server.shutdown()
+            thread.join()
+    if fault:
+        assert result.returncode != 0
+        assert fault in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert visited == expected.keys()
 
 
 _API_IMAGE = "sha256:" + "a" * 64
@@ -347,6 +575,8 @@ if args[0] == "inspect":
     }[args[2]]
 elif args[:2] == ["image", "inspect"]:
     image = state["aliases"].get(args[-1], args[-1])
+    if not image:
+        sys.exit("No such image")
     if args[3] == "{{.Id}}":
         result = image
     elif args[3] == "{{.Config.User}}":
@@ -355,6 +585,12 @@ elif args[:2] == ["image", "inspect"]:
         result = state["heads"][image]
 elif args[:2] == ["image", "tag"]:
     state["aliases"][args[-1]] = args[-2]
+elif args[0] == "run":
+    image = args[4]
+    manifest = Path(args[-1]).name
+    result = (root / "server" / manifest).read_text()
+    if image == state["incompatible_image"] and manifest == state["incompatible_dependency"]:
+        result = result.replace("1.0", "2.0")
 elif args[0] == "build":
     dockerfile = (Path(args[-1]) / "Dockerfile").read_text()
     reference = dockerfile.splitlines()[0].removeprefix("FROM ")
@@ -393,6 +629,9 @@ def _run_rollout_mock(
     previous: bool = False,
     incompatible: str | bool = False,
     base_override: str = "",
+    incompatible_image: str = "",
+    incompatible_dependency: str = "",
+    inspected_id: str = _NEW_IMAGE,
 ) -> tuple[subprocess.CompletedProcess[bytes], str]:
     import os
 
@@ -407,6 +646,9 @@ def _run_rollout_mock(
     }
     if mode == "missing-required":
         baseline["worker-1"]["running"] = False
+    aliases = {"api:stable": _API_IMAGE, "worker:old": _WORKER_IMAGE, "new": _NEW_IMAGE}
+    if inspected_id != _NEW_IMAGE:
+        aliases[_NEW_IMAGE] = inspected_id
     state = {
         "containers": baseline,
         "heads": {
@@ -417,8 +659,10 @@ def _run_rollout_mock(
             if incompatible
             else "schema1",
         },
-        "aliases": {"api:stable": _API_IMAGE, "worker:old": _WORKER_IMAGE, "new": _NEW_IMAGE},
+        "aliases": aliases,
         "drifted_image": _DRIFTED_IMAGE,
+        "incompatible_image": incompatible_image,
+        "incompatible_dependency": incompatible_dependency,
     }
     (tmp_path / "docker-state.json").write_text(json.dumps(state))
     topology = json.dumps({"services": {k: {"image": v["reference"]} for k, v in baseline.items()}})
@@ -458,11 +702,22 @@ mark() { echo "$1" > "$ROOT/status"; }
             "write_rollback_images",
             "write_image_override",
             "resolve_build_base_image",
+            "dependency_manifest_hash",
             "pin_build_base_image",
         )
     )
-    invocation = r"""
-snapshot_running_images
+    invocation = "snapshot_running_images\n"
+    if mode == "build":
+        (tmp_path / "server").mkdir()
+        (tmp_path / "server/pyproject.toml").write_text(
+            '[project]\nrequires-python = ">=3.12"\ndependencies = ["demo==1.0"]\n'
+        )
+        (tmp_path / "server/uv.lock").write_text('[[package]]\nname = "demo"\nversion = "1.0"\n')
+        script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+        start = script.index("\nresolve_build_base_image\n")
+        end = script.index("\nHEADS_OUTPUT=", start)
+        invocation += 'SOURCE="$ROOT"\n' + script[start:end] + "\n"
+    invocation += r"""
 mkdir "$BACKUP"
 write_rollback_images
 if [[ -f "$IMAGE_OVERRIDE" ]]; then cp -a "$IMAGE_OVERRIDE" "$BACKUP/image-before.json"; fi
@@ -491,7 +746,6 @@ RELEASE_SHA=1234567890123456789012345678901234567890
 RELEASE_TREE=abcdefabcdefabcdefabcdefabcdefabcdefabcd
 EXPECTED_DB_HEAD=schema1
 NEW_IMAGE=new
-resolve_build_base_image
 python3 - "$ROOT/docker-state.json" <<'PY'
 import json
 import sys
@@ -504,7 +758,6 @@ path.write_text(json.dumps(state))
 PY
 pin_build_base_image
 """
-        script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
         start = script.index("{\n  printf 'FROM ")
         end = script.index("NEW_IMAGE_ID=$(docker image inspect")
         invocation += script[start:end]
@@ -574,12 +827,27 @@ def test_rollout_refuses_missing_or_changed_baseline_without_switching_override(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
 @pytest.mark.parametrize(
-    "base_override,expected", [("", _API_IMAGE), ("worker:old", _WORKER_IMAGE)]
+    "base_override,local_id,expected",
+    [
+        ("", "", _API_IMAGE),
+        ("", _NEW_IMAGE + "\n", _NEW_IMAGE),
+        ("", _NEW_IMAGE, _NEW_IMAGE),
+        ("worker:old", _NEW_IMAGE, _WORKER_IMAGE),
+        ("worker:old", "invalid", _WORKER_IMAGE),
+    ],
 )
 def test_build_dockerfile_uses_named_anchor_pinned_before_source_tag_drift(
-    tmp_path: Path, base_override: str, expected: str
+    tmp_path: Path, base_override: str, local_id: str, expected: str
 ) -> None:
-    result, _ = _run_rollout_mock(tmp_path, mode="build", base_override=base_override)
+    if local_id:
+        (tmp_path / "build-base-image.id").write_text(local_id)
+    result, _ = _run_rollout_mock(
+        tmp_path,
+        mode="build",
+        base_override=base_override,
+        incompatible_image=_API_IMAGE if local_id else "",
+        incompatible_dependency="uv.lock",
+    )
     assert result.returncode == 0, result.stderr.decode()
     state = json.loads((tmp_path / "docker-state.json").read_text())
     assert state["aliases"]["api:stable"] == state["aliases"]["worker:old"] == _DRIFTED_IMAGE
@@ -596,7 +864,59 @@ def test_build_dockerfile_uses_named_anchor_pinned_before_source_tag_drift(
     )
     evidence = json.loads((tmp_path / "backup/build-base-image.json").read_text())
     assert evidence["image_id"] == expected
-    assert evidence["reference"] == (base_override or _API_IMAGE)
+    assert evidence["reference"] == (base_override or expected)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
+@pytest.mark.parametrize(
+    "content,inspected_id",
+    [
+        ("", _NEW_IMAGE),
+        ("worker:old", _NEW_IMAGE),
+        (_NEW_IMAGE + "\n\n", _NEW_IMAGE),
+        (_NEW_IMAGE + "\n" + _API_IMAGE, _NEW_IMAGE),
+        (_NEW_IMAGE + "\x00", _NEW_IMAGE),
+        (_NEW_IMAGE, _DRIFTED_IMAGE),
+    ],
+)
+def test_build_rejects_invalid_local_base_image_before_backup(
+    tmp_path: Path, content: str, inspected_id: str
+) -> None:
+    (tmp_path / "build-base-image.id").write_text(content)
+    result, _ = _run_rollout_mock(tmp_path, mode="build", inspected_id=inspected_id)
+    assert result.returncode != 0
+    assert b"PRECHECK_FAILED" in result.stderr
+    assert not (tmp_path / "backup").exists()
+    assert not (tmp_path / "image.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
+@pytest.mark.parametrize("missing", ["file-target", "image"])
+def test_build_rejects_missing_local_base_image_before_backup(tmp_path: Path, missing: str) -> None:
+    path = tmp_path / "build-base-image.id"
+    if missing == "file-target":
+        path.symlink_to("missing")
+    else:
+        path.write_text(_NEW_IMAGE)
+    result, _ = _run_rollout_mock(tmp_path, mode="build", inspected_id="")
+    assert result.returncode != 0
+    assert not (tmp_path / "backup").exists()
+    assert not (tmp_path / "image.json").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="本地 Linux Docker mock 验证 POSIX 发布函数")
+@pytest.mark.parametrize("manifest", ["pyproject.toml", "uv.lock"])
+def test_build_rejects_incompatible_local_base_image_before_backup(
+    tmp_path: Path, manifest: str
+) -> None:
+    (tmp_path / "build-base-image.id").write_text(_NEW_IMAGE)
+    result, _ = _run_rollout_mock(
+        tmp_path, mode="build", incompatible_image=_NEW_IMAGE, incompatible_dependency=manifest
+    )
+    assert result.returncode != 0
+    assert f"base-image release: server/{manifest}".encode() in result.stderr
+    assert not (tmp_path / "backup").exists()
+    assert not (tmp_path / "image.json").exists()
 
 
 @pytest.mark.parametrize("current", ["schema2 (head)", "schema1\nschema2 (head)"])
@@ -636,6 +956,147 @@ def test_release_requires_explicit_maintenance_and_confirmation_channel(flags: l
         timeout=10,
     )
     assert result.returncode == (0 if len(flags) == 2 else 2)
+
+
+@pytest.mark.parametrize(
+    ("flags", "valid"),
+    [
+        (["--maintenance", "--local-backup", "a" * 64], True),
+        (["--local-backup", "a" * 64], False),
+        (["--maintenance", "--local-backup"], False),
+        (["--maintenance", "--local-backup", "bad"], False),
+        (["--maintenance", "--local-backup", "a" * 64, "--local-backup", "a" * 64], False),
+        (["--maintenance", "--confirm-files", "--local-backup", "a" * 64], False),
+    ],
+)
+def test_local_backup_requires_maintenance_and_reviewed_baseline(
+    flags: list[str], valid: bool
+) -> None:
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    guard = script[: script.index('ROOT="/opt/')]
+    bash = r"C:\Program Files\Git\bin\bash.exe" if sys.platform == "win32" else "bash"
+    result = subprocess.run(
+        [bash, "-c", guard, "test", "--commit", "a" * 40, *flags],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=10,
+    )
+    assert result.returncode == (0 if valid else 2)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "ok",
+        "schema",
+        "sql",
+        "empty",
+        "missing",
+        "duplicate",
+        "wallet",
+        "baseline",
+        "changed",
+        "substitute",
+        "numeric",
+        "index",
+        "pending",
+        "bad-facts",
+        "payment",
+        "after-start",
+    ],
+)
+def test_local_backup_checks_without_confirmation(tmp_path: Path, failure: str) -> None:
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    assert script.index("check_local_backup LIVE") < script.index("mark STOP_WRITERS")
+    assert script.index("pg_restore --exit-on-error") < script.index("confirm_phase PRE")
+    harness = r"""
+set -Eeuo pipefail
+cd "$1"
+failure="$2"
+SCRIPT_DIR="$3"
+BACKUP=backup
+mkdir "$BACKUP"
+CURRENT_HEAD_BEFORE=same
+IMAGE_DB_HEAD=same
+if [[ $failure == schema ]]; then IMAGE_DB_HEAD=changed; fi
+LOCAL_BASELINE=$(printf 'a%.0s' {1..64})
+if [[ $failure == numeric ]]; then LOCAL_BASELINE=$(printf '1%.0s' {1..64}); fi
+mark() { echo "$1" >> events; }
+compose() {
+    cat >/dev/null
+    case "$failure" in sql) return 1;; empty) return 0;; esac
+    echo "billing_without_user|162"
+    echo "legacy_consumption_rows|14"
+    echo "source_kind_present|7"
+    echo "rewrite_binding_present|2"
+    echo "terminal_unresolved_total|79"
+    echo "wallet_available_difference_review_opening|0"
+    echo "pending_unresolved_total|0"
+    for i in {1..32}; do echo "check_$i|0"; done
+    case "$failure" in
+        missing) ;;
+        substitute) echo "unrelated_check|0";;
+        duplicate) echo "check_1|0";;
+        wallet) echo "wallet_reserved_difference_review_opening|1";;
+        *) echo "wallet_reserved_difference_review_opening|0";;
+    esac
+    if [[ $failure == pending ]]; then echo "unsafe_pending|1"; else echo "unsafe_pending|0"; fi
+    if [[ $failure == index ]]; then echo "invalid_indexes|1"; else echo "invalid_indexes|0"; fi
+    if [[ $failure == payment || ( $failure == after-start && $phase == VERIFY ) ]]; then
+        echo "payment_mismatch|1"
+    else echo "payment_mismatch|0"; fi
+    if [[ $failure == baseline ]]; then echo "baseline|${LOCAL_BASELINE/a/b}"
+    elif [[ $failure == numeric ]]; then echo "baseline|${LOCAL_BASELINE%?}2"
+    else echo "baseline|$LOCAL_BASELINE"; fi
+    if [[ $failure == changed && $phase == POST ]]; then echo "facts|${LOCAL_BASELINE/a/c}"
+    elif [[ $failure == bad-facts ]]; then echo "facts|short"
+    else echo "facts|$LOCAL_BASELINE"; fi
+}
+"""
+    bash = r"C:\Program Files\Git\bin\bash.exe" if sys.platform == "win32" else "bash"
+    result = subprocess.run(
+        [
+            bash,
+            "-c",
+            harness
+            + _rollout_function("check_local_backup")
+            + _rollout_function("confirm_phase")
+            + "\ncheck_local_backup LIVE\nconfirm_phase PRE"
+            + "\nconfirm_phase POST\ncheck_local_backup VERIFY",
+            "test",
+            str(tmp_path),
+            failure,
+            str(REPO_ROOT / "deploy"),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if failure == "ok":
+        assert result.returncode == 0, result.stderr
+        assert (tmp_path / "events").read_text().splitlines() == [
+            "CHECK_LIVE",
+            "CHECK_PRE",
+            "CHECK_POST",
+            "CHECK_VERIFY",
+        ]
+        assert (
+            script.index("mark VERIFY")
+            < script.index("check_local_backup VERIFY")
+            < script.index("mark SUCCESS")
+        )
+    else:
+        assert result.returncode != 0
+        if failure == "after-start":
+            assert (tmp_path / "events").read_text().splitlines()[-1] == "CHECK_VERIFY"
+        elif failure != "changed":
+            assert "CHECK_PRE" not in (tmp_path / "events").read_text()
+
+
+def test_backup_directory_is_private_before_writing_any_artifacts() -> None:
+    script = (REPO_ROOT / "deploy/customer-git-rollout.sh").read_text(encoding="utf-8")
+    assert script.index('mkdir -m 0700 "$BACKUP"') < script.index('cp -a "$COMPOSE"')
 
 
 @pytest.mark.parametrize("approval", ["both", "pre-only", "wrong-sha", "expired"])
@@ -769,7 +1230,7 @@ def test_customer_git_rollout_ships_admin_artifact_in_the_same_release_run() -> 
     """CW-019：管理制品必须与客户制品同 SHA 同轮替换，且备份保留供人工核验。
 
     本脚本是仓库里唯一的客户站部署可执行路径。拆分后 nginx 从 $ADMIN_SITE 提供
-    /admin/，若脚本不产出、不备份、不原子替换 dist-admin，合并后首次发布仍会照常
+    /admin/，若脚本不产出、不备份、不同轮替换 dist-admin，合并后首次发布仍会照常
     打印 SUCCESS，而 /admin 静默 500——失败发生在脚本的成功判据之外，故必须由
     断言锁住，不能只靠人工评审。
     """
@@ -778,33 +1239,30 @@ def test_customer_git_rollout_ships_admin_artifact_in_the_same_release_run() -> 
     # 管理站与客户站并列，且暂存目录同样按 release SHA + STAMP 命名（同轮）
     assert 'ADMIN_SITE="${SITE}-admin"' in script
     assert 'STAGE_ADMIN_SITE="$ROOT/admin-site-git-$SHORT_SHA-$STAMP"' in script
-    # 构建产物落地校验：与客户站同规格（index.html 非空 + assets 目录 + 提取资源名）
+    # 在备份和停写之前，从同一轮构建产物生成清单并检查两站暂存目录。
+    preflight = script[script.index("mark PREFLIGHT") : script.index("mark BACKUP")]
+    assert 'CUSTOMER_MANIFEST=$(static_manifest "$SOURCE/client/dist" "$STAGE_SITE")' in preflight
     assert (
-        '[[ -s "$SOURCE/client/dist-admin/index.html" '
-        '&& -d "$SOURCE/client/dist-admin/assets" ]]' in script
+        'ADMIN_MANIFEST=$(static_manifest "$SOURCE/client/dist-admin" "$STAGE_ADMIN_SITE")'
+        in preflight
     )
-    assert (
-        "EXPECTED_ADMIN_ASSET=$(grep -oE 'assets/[^\" ]+\\.js' "
-        '"$SOURCE/client/dist-admin/index.html" | head -n 1)' in script
-    )
+    assert 'check_static_sites "$STAGE_SITE" "$STAGE_ADMIN_SITE"' in preflight
+    assert 'EXPECTED_ASSET=$(entry_asset "$STAGE_SITE")' in preflight
+    assert 'EXPECTED_ADMIN_ASSET=$(entry_asset "$STAGE_ADMIN_SITE")' in preflight
+    assert script.index("mark BACKUP") < script.index("mark STOP_WRITERS")
     # 备份与回滚：归档存在才恢复（首次引入 dist-admin 的发布没有前一版可回滚）
     assert 'tar -czf "$BACKUP/admin-site-before.tar.gz" -C "$ADMIN_SITE" .' in script
     assert 'sha256sum "$BACKUP/admin-site-before.tar.gz" >> "$BACKUP/BACKUP-SHA256SUMS"' in script
     # 同一轮发布紧随客户站替换管理站，维护窗口内保持外部流量关闭。
-    assert 'mkdir -p "$STAGE_SITE" "$STAGE_ADMIN_SITE"' in script
-    assert 'cp -a "$SOURCE/client/dist-admin"/. "$STAGE_ADMIN_SITE"/' in script
-    assert 'grep -q "$EXPECTED_ADMIN_ASSET" "$STAGE_ADMIN_SITE/index.html"' in script
     assert 'cp -a "$STAGE_ADMIN_SITE"/. "$ADMIN_SITE"/' in script
     assert script.index('cp -a "$STAGE_SITE"/. "$SITE"/') < script.index(
         'cp -a "$STAGE_ADMIN_SITE"/. "$ADMIN_SITE"/'
     )
-    # 真实探活：只比对落盘文件不够，必须证明 /admin/ 经 nginx 真的返回新资源名。
-    # 拆分前 /admin 由客户 bundle 自己渲染，缺 nginx location 或缺 dist-admin 会
-    # 降级到客户激活页而非报错，脚本会误判 SUCCESS。
+    # 两站入口及公开静态文件必须全部经过 HTTP 内容核验才能报告成功。
     assert (
-        'ADMIN_HTML=$(curl -fsS --max-time 20 "$PUBLIC_ORIGIN/admin/?release=$SHORT_SHA")' in script
+        "\nverify_public_static\n"
+        in script[script.index("mark VERIFY") : script.index("mark SUCCESS")]
     )
-    assert 'grep -q "$EXPECTED_ADMIN_ASSET" <<< "$ADMIN_HTML"' in script
     assert "ADMIN_SITE=%s\\nADMIN_ASSET=%s" in script
     # 暂存残留会让 cp -a 混入上一轮字节，precheck 必须拒绝
     assert '! -e "$STAGE_ADMIN_SITE"' in script
