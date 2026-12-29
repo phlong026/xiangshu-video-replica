@@ -3,13 +3,14 @@
 set -Eeuo pipefail
 
 usage() {
-  echo "usage: $0 --commit <40-character-git-sha> --maintenance [--confirm-files]" >&2
+  echo "usage: $0 --commit <40-character-git-sha> --maintenance [--local-backup <baseline-sha256> | --confirm-files]" >&2
   exit 2
 }
 
 RELEASE_SHA=""
 MAINTENANCE=0
 CONFIRM_FILES=0
+LOCAL_BASELINE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --commit)
@@ -17,12 +18,22 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --maintenance) MAINTENANCE=1; shift ;;
+    --local-backup)
+      [[ -z "$LOCAL_BASELINE" && "${2:-}" =~ ^[0-9a-f]{64}$ ]] || usage
+      LOCAL_BASELINE="$2"
+      shift 2
+      ;;
     --confirm-files) CONFIRM_FILES=1; shift ;;
     *) usage ;;
   esac
 done
 [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || usage
-[[ "$MAINTENANCE" == 1 && ( -t 0 || "$CONFIRM_FILES" == 1 ) ]] || usage
+[[ "$MAINTENANCE" == 1 ]] || usage
+if [[ -n "$LOCAL_BASELINE" ]]; then
+  [[ "$CONFIRM_FILES" == 0 ]] || usage
+else
+  [[ -t 0 || "$CONFIRM_FILES" == 1 ]] || usage
+fi
 
 ROOT="/opt/video-replica-candidate"
 REPO_URL="${VIDEO_REPLICA_GIT_REPO_URL:-https://github.com/z7hh2s48ct-cmyk/xiangshu-video-replica}"
@@ -184,9 +195,33 @@ if not inventory:
 }
 
 resolve_build_base_image() {
+  local id_file="$ROOT/build-base-image.id"
   BUILD_BASE_IMAGE_REFERENCE="${VIDEO_REPLICA_BUILD_BASE_IMAGE:-$OLD_IMAGE}"
+  # 运行镜像可能落后于目标依赖，主机只接受已验证的不可变镜像 ID。
+  if [[ -z "${VIDEO_REPLICA_BUILD_BASE_IMAGE:-}" && ( -e "$id_file" || -L "$id_file" ) ]]; then
+    [[ -f "$id_file" && ! -L "$id_file" ]] || {
+      echo "PRECHECK_FAILED: 构建基底配置必须是普通文件：$id_file" >&2
+      return 1
+    }
+    BUILD_BASE_IMAGE_REFERENCE=$(python3 -c '
+import re
+import sys
+from pathlib import Path
+
+with Path(sys.argv[1]).open("rb") as stream:
+    data = stream.read(len(b"sha256:") + 64 + 2)
+if not re.fullmatch(rb"sha256:[0-9a-f]{64}\n?", data):
+    raise SystemExit("PRECHECK_FAILED: build-base-image.id 必须仅包含一行完整镜像 ID")
+print(data.decode().strip())
+' "$id_file") || return 1
+  fi
   BUILD_BASE_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$BUILD_BASE_IMAGE_REFERENCE") || return 1
   [[ "$BUILD_BASE_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  if [[ "$BUILD_BASE_IMAGE_REFERENCE" =~ ^sha256:[0-9a-f]{64}$ &&
+        "$BUILD_BASE_IMAGE_REFERENCE" != "$BUILD_BASE_IMAGE_ID" ]]; then
+    echo "PRECHECK_FAILED: 构建基底镜像 ID 与实际镜像不一致" >&2
+    return 1
+  fi
   BUILD_BASE_IMAGE_USER=$(docker image inspect -f '{{.Config.User}}' "$BUILD_BASE_IMAGE_ID") || return 1
   [[ -z "$BUILD_BASE_IMAGE_USER" || "$BUILD_BASE_IMAGE_USER" =~ ^[A-Za-z0-9_.:-]+$ ]] || return 1
   BUILD_BASE_IMAGE="video-replica-rollback:$SHORT_SHA-$STAMP-build-base"
@@ -354,8 +389,52 @@ verify_quiescence() {
   }
 }
 
+check_local_backup() {
+  local phase="$1" sql="$SCRIPT_DIR/postgres" result="$BACKUP/billing-$1.txt"
+  mark "CHECK_$phase"
+  [[ -n "$CURRENT_HEAD_BEFORE" && "$CURRENT_HEAD_BEFORE" == "$IMAGE_DB_HEAD" ]] || {
+    echo "CHECK_FAILED: 本机备份自动核账仅支持数据库修订不变的发布" >&2
+    return 1
+  }
+  # 三份 SQL 只读。保留项与独立基线比对，不能用当轮现场数据给自己放行。
+  cat "$sql/admin-billing-preflight.sql" "$sql/admin-billing-postflight.sql" \
+      "$sql/incremental-billing.sql" |
+    compose exec -T db sh -lc \
+      'psql -XqAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$result" || return 1
+  awk -F '|' -v baseline="$LOCAL_BASELINE" '
+    NF != 2 || seen[$1]++ { exit 1 }
+    $1 == "baseline" { if ("x" $2 != "x" baseline) exit 1; next }
+    $1 == "facts" { if (length($2) != 64 || $2 ~ /[^0-9a-f]/) exit 1; next }
+    $1 !~ /^[a-z][a-z0-9_]*$/ || $2 !~ /^[0-9]+$/ { exit 1 }
+    $2 != 0 && $1 !~ /^(billing_without_user|legacy_consumption_rows|source_kind_present|rewrite_binding_present|terminal_unresolved_total)$/ {
+      print "CHECK_FAILED: " $1 " = " $2 > "/dev/stderr"; exit 1
+    }
+    END {
+      # 25 项前检、15 项后检和 5 项增量检查。缺失关键项时不得拿其他计数补足。
+      if (NR != 45 || !seen["baseline"] || !seen["facts"] || !seen["unsafe_pending"] || !seen["payment_mismatch"] ||
+          !seen["invalid_indexes"] || !seen["wallet_available_difference_review_opening"] ||
+          !seen["wallet_reserved_difference_review_opening"] || !seen["pending_unresolved_total"] ||
+          !seen["billing_without_user"] || !seen["legacy_consumption_rows"] ||
+          !seen["terminal_unresolved_total"]) exit 1
+    }
+  ' "$result" || {
+    echo "CHECK_FAILED: $phase 账务、索引或保留项基线异常，详见 $result" >&2
+    return 1
+  }
+  if [[ "$phase" == POST ]]; then
+    cmp -- "$BACKUP/billing-PRE.txt" "$result" || {
+      echo "CHECK_FAILED: 停写后账务或任务发生变化" >&2
+      return 1
+    }
+  fi
+}
+
 confirm_phase() {
   local phase="$1" answer file deadline
+  if [[ -n "${LOCAL_BASELINE:-}" ]]; then
+    check_local_backup "$phase"
+    return
+  fi
   mark "WAIT_$phase"
   printf 'MAINTENANCE phase=%s sha=%s backup=%s old=%s target=%s\n' \
     "$phase" "$RELEASE_SHA" "$BACKUP" "$CURRENT_HEAD_BEFORE" "$IMAGE_DB_HEAD"
@@ -516,7 +595,7 @@ for dependency_file in server/pyproject.toml server/uv.lock; do
     exit 1
   }
 done
-HEADS_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro" --entrypoint sh "$OLD_IMAGE" -lc \
+HEADS_OUTPUT=$(docker run --rm -v "$SOURCE/server:/source:ro" --entrypoint sh "$BUILD_BASE_IMAGE_ID" -lc \
   'cd /source && alembic heads')
 EXPECTED_DB_HEAD=$(single_head "$HEADS_OUTPUT")
 CURRENT_HEAD_BEFORE=$(database_head)
@@ -528,7 +607,8 @@ DB_IDENTITY=$(database_identity)
 }
 
 mark BACKUP
-mkdir -p "$BACKUP"
+mkdir -p "$ROOT/backups"
+mkdir -m 0700 "$BACKUP"
 cp -a "$COMPOSE" "$BACKUP/compose-before.yaml"
 if [[ -f "$IMAGE_OVERRIDE" ]]; then
   cp -a "$IMAGE_OVERRIDE" "$BACKUP/image-before.json"
@@ -604,6 +684,9 @@ NEW_IMAGE_ID=$(docker image inspect -f '{{.Id}}' "$NEW_IMAGE")
 HEADS_OUTPUT=$(docker run --rm --entrypoint sh "$NEW_IMAGE_ID" -lc 'cd /opt/video-replica/server && alembic heads')
 IMAGE_DB_HEAD=$(single_head "$HEADS_OUTPUT")
 [[ "$IMAGE_DB_HEAD" == "$EXPECTED_DB_HEAD" ]]
+if [[ -n "$LOCAL_BASELINE" ]]; then
+  check_local_backup LIVE
+fi
 
 # 构建期间发生其他发布时，不以过期快照覆盖或回滚新的线上版本。
 verify_running_image_snapshot
@@ -625,6 +708,9 @@ compose exec -T db sh -lc \
   'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP/database-before.dump"
 [[ -s "$BACKUP/database-before.dump" ]]
 timeout -k 10s 360s docker exec -i "$DB_CONTAINER" pg_restore --list < "$BACKUP/database-before.dump" >/dev/null
+if [[ -n "${LOCAL_BASELINE:-}" ]]; then
+  timeout -k 10s 360s docker exec -i "$DB_CONTAINER" pg_restore --exit-on-error --file=/dev/null < "$BACKUP/database-before.dump"
+fi
 sha256sum "$BACKUP/site-before.tar.gz" "$BACKUP/database-before.dump" > "$BACKUP/BACKUP-SHA256SUMS"
 sha256sum "$BACKUP/running-images-before.json" "$BACKUP/rollback-images.json" "$BACKUP/build-base-image.json" >> "$BACKUP/BACKUP-SHA256SUMS"
 if [[ -s "$BACKUP/admin-site-before.tar.gz" ]]; then
@@ -650,6 +736,9 @@ CURRENT_OUTPUT=$(compose run --rm --no-deps --pull never -T "$MIGRATION_SERVICE"
 [[ "$(single_head "$CURRENT_OUTPUT")" == "$IMAGE_DB_HEAD" ]]
 verify_quiescence
 confirm_phase POST
+if [[ -n "${LOCAL_BASELINE:-}" ]]; then
+  sha256sum --check "$BACKUP/BACKUP-SHA256SUMS"
+fi
 verify_quiescence
 verify_environment
 [[ "$(database_identity)" == "$DB_IDENTITY" ]]
@@ -718,6 +807,9 @@ grep -q "$EXPECTED_ADMIN_ASSET" <<< "$ADMIN_HTML"
 compose exec -T api-1 sh -lc \
   "cd /opt/video-replica/server && python -c 'from app.main import app; assert \"/api/control/customer-sessions/live\" in app.openapi()[\"paths\"]'"
 
+if [[ -n "${LOCAL_BASELINE:-}" ]]; then
+  check_local_backup VERIFY
+fi
 mark SUCCESS
 trap - EXIT HUP INT TERM
 printf 'DEPLOYED=%s\nRELEASE_SHA=%s\nRELEASE_TREE=%s\nPREVIOUS_IMAGE=%s\nNEW_IMAGE=%s\nDATABASE_HEAD_BEFORE=%s\nDATABASE_HEAD_AFTER=%s\nCLIENT_ASSET=%s\nADMIN_SITE=%s\nADMIN_ASSET=%s\nDATABASE_BACKUP=%s\n' \
