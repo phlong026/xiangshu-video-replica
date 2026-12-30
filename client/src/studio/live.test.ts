@@ -562,33 +562,8 @@ describe("一键复刻任务进入统一任务列表", () => {
       status: "running",
       submissionUncertain: false,
       pendingAction: "first_frame_choice",
-      // 任务详情内嵌的处理卡片按这两个字段找回在途任务。
-      sourcePlatform: pipeline.platform,
-      sourceVideoId: pipeline.videoId ?? undefined,
       firstFrame: { autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE" },
     });
-  });
-
-  it("本地上传的复刻只带素材编号，不把素材号当成平台原视频号", async () => {
-    const page = await api.listReplicaPipelines();
-    const pipeline = page.items[0];
-    api.listReplicaPipelines.mockResolvedValue({
-      ...page,
-      items: [
-        {
-          ...pipeline,
-          platform: "upload",
-          videoId: "uploaded-asset-1",
-        },
-      ],
-    });
-
-    const [task] = await reloadTaskRows(user);
-    expect(task).toMatchObject({
-      sourcePlatform: "upload",
-      sourceAssetId: "uploaded-asset-1",
-    });
-    expect(task.sourceVideoId).toBeUndefined();
   });
 
   it.each([

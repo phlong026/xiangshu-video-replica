@@ -192,50 +192,22 @@ function pendingActionButton(task: StudioTask) {
   return task.pendingAction ? pendingActionCopy[task.pendingAction].button : "";
 }
 
-/** 任务详情内嵌的处理卡片（选首帧 / 确认分镜 / 确认费用都在它上面操作）要按
- * 来源找回在途的复刻任务：平台来源给平台与原视频号，本地上传给已导入的素材。
- * 缺来源信息时返回 undefined，调用方退回到只带跳转按钮的入口。 */
-const REPLICA_PLATFORM_KEYS = [
-  "douyin",
-  "wechat_channels",
-  "xiaohongshu",
-] as const;
-
-function taskReplicaSource(task: StudioTask):
-  | {
-      video: ReplicaSource;
-      uploadedSource?: { projectId: string; assetId: string };
-    }
-  | undefined {
-  const durationMs =
-    typeof task.durationSeconds === "number"
-      ? task.durationSeconds * 1000
-      : undefined;
-  if (task.sourcePlatform === "upload") {
-    return task.projectId && task.sourceAssetId
-      ? {
-          video: { id: task.id, title: task.title, durationMs },
-          uploadedSource: {
-            projectId: task.projectId,
-            assetId: task.sourceAssetId,
-          },
-        }
-      : undefined;
-  }
-  const platformKey = REPLICA_PLATFORM_KEYS.find(
-    (key) => key === task.sourcePlatform,
-  );
-  return platformKey && task.sourceVideoId
-    ? {
-        video: {
-          id: task.id,
-          title: task.title,
-          durationMs,
-          platformKey,
-          nativeId: task.sourceVideoId,
-        },
-      }
-    : undefined;
+/** 任务详情内嵌的处理卡片（选首帧 / 确认分镜 / 确认费用都在它上面操作）直接按这条
+ * 流水线编号读取，不按来源找回：同一来源先后有两条流水线时，按来源找回可能拿到
+ * 另一条，客户会在 A 的详情里操作 B（评审 R2-03）。 */
+function embeddedReplicaTarget(task: StudioTask) {
+  if (task.backendKind !== "replica_pipeline" || !task.pendingAction)
+    return undefined;
+  const pipelineId = task.backendId ?? task.id;
+  return {
+    pipelineId,
+    // 卡片只需要视频的标识做 key；项目与已导入素材供「打开原项目」拼草稿。
+    video: { id: pipelineId, title: task.title },
+    uploadedSource:
+      task.projectId && task.sourceAssetId
+        ? { projectId: task.projectId, assetId: task.sourceAssetId }
+        : undefined,
+  };
 }
 
 function Status({ task, withIcon }: { task: StudioTask; withIcon?: boolean }) {
@@ -2279,13 +2251,14 @@ export function TaskDetailPage() {
   const oralLink = !review && (task?.directOralResult || task?.retryAction);
   // 轮到客户操作时把处理卡片直接嵌进详情：选首帧、确认分镜、确认费用都在这张
   // 卡片上完成。此前详情按钮跳到的是手动的复刻页，那里没有在途任务的处理入口
-  // （评审 F06）。缺来源信息时退回到只带跳转按钮的入口。
+  // （评审 F06）。卡片按这条任务的流水线编号读取；审核模式与已有成片时不嵌，
+  // 退回到只带跳转按钮的入口。
   const replicaSource =
     task?.backendKind === "replica_pipeline" &&
     task.pendingAction &&
     !review &&
     !taskDeliverable
-      ? taskReplicaSource(task)
+      ? embeddedReplicaTarget(task)
       : undefined;
   const showFirstFrameComparisonFirst =
     !replicaSource &&
@@ -2564,11 +2537,11 @@ export function TaskDetailPage() {
           <ReplicaCandidateGallery task={task} />
         ) : replicaSource ? (
           <AdaptiveReplicaControl
-            key={`${user.id}:${task.id}`}
+            key={`${user.id}:${replicaSource.pipelineId}`}
             video={replicaSource.video}
             uploadedSource={replicaSource.uploadedSource}
             presentation="detail"
-            embedded
+            targetPipelineId={replicaSource.pipelineId}
           />
         ) : (
           <Media

@@ -66,6 +66,7 @@ const {
   initiateUploadedReplicaPipeline,
   listReplicaPipelineCharacters,
   fetchReplicaPipeline,
+  cancelReplicaPipeline,
 } = vi.hoisted(() => ({
   useStudio: vi.fn<() => StudioContextValue>(),
   findActiveReplicaPipeline: vi.fn<
@@ -105,6 +106,7 @@ const {
     status: "ANALYZING",
     stage: "analyze",
   })),
+  cancelReplicaPipeline: vi.fn(async () => ({})),
   loadTaskPreview: vi.fn(),
   loadViralVideos: vi.fn<typeof import("./live").loadViralVideos>(async () => ({
     videos: [],
@@ -203,6 +205,7 @@ vi.mock("../api", async (importOriginal) => ({
   initiateUploadedReplicaPipeline,
   listReplicaPipelineCharacters,
   fetchReplicaPipeline,
+  cancelReplicaPipeline,
   createViralImportTask,
   resolveViralLink,
   getViralImportTask,
@@ -1357,25 +1360,11 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(retryStudioTask).not.toHaveBeenCalled();
   });
 
-  it("等客户选首帧的复刻在详情页内嵌处理卡片：按来源找回在途任务，候选就地选定", async () => {
-    // 2026-12-30 生产：等客户选图三个多小时零提醒，客户进了详情页也只看到
-    // 「任务状态实时以服务端记录为准」。此前的「去选择首帧」跳到的是手动的复刻页，
-    // 那里没有在途任务的处理入口（评审 F06）。
-    const candidates = [
-      {
-        assetId: "candidate-image",
-        state: "rejected" as const,
-        issueCodes: ["HEAD_ONLY_REPLACEMENT"],
-        issues: ["只替换了局部头脸"],
-      },
-      {
-        assetId: "candidate-image-2",
-        state: "rejected" as const,
-        issueCodes: ["IDENTITY_REVIEW"],
-        issues: ["目标人物相似度中等，需人工确认"],
-      },
-    ];
-    const waiting: StudioTask = {
+  function embeddedReplicaTask(overrides: Partial<StudioTask>): {
+    task: StudioTask;
+    value: StudioContextValue;
+  } {
+    const task: StudioTask = {
       id: "rplc-waiting",
       backendId: "rplc-waiting",
       backendKind: "replica_pipeline",
@@ -1389,42 +1378,46 @@ describe("V1.4 任务详情真实成片预览", () => {
       progressTotal: 5,
       pendingAction: "first_frame_choice",
       projectId: "project-1",
-      sourcePlatform: "wechat_channels",
-      sourceVideoId: "wx-source-1",
       sourceAssetId: "asset-source",
       sourceFrameAssetId: "frame-source",
-      durationSeconds: 8,
-      firstFrame: {
-        substage: "candidates",
-        generatedCount: 2,
-        checkedCount: 2,
-        passedCount: 0,
-        candidatesVersionId: "frame-pool",
-        autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE",
-        candidates,
-        candidateAssetIds: candidates.map((candidate) => candidate.assetId),
-      },
+      ...overrides,
     };
-    const value = studio(waiting.id, {
+    const value = studio(task.id, {
       state: {
         ...createState("task-detail"),
-        selectedTaskId: waiting.id,
+        selectedTaskId: task.id,
         selectedTaskKind: "replica_pipeline",
-        selectedTaskBackendId: waiting.id,
+        selectedTaskBackendId: task.backendId,
       },
-      data: data([waiting]),
+      data: data([task]),
       user: { ...studio().user, id: "waiting-owner" },
     });
     loadStudioTaskDetail.mockResolvedValue({
       kind: "replica_pipeline",
-      row: replicaFixture(waiting),
+      row: replicaFixture(task),
     });
     useStudio.mockReturnValue(value);
-    findActiveReplicaPipeline.mockResolvedValueOnce({
-      pipelineId: waiting.id,
-    });
-    fetchReplicaPipeline.mockResolvedValue({
-      id: waiting.id,
+    return { task, value };
+  }
+
+  const rejectedCandidates = [
+    {
+      assetId: "candidate-image",
+      state: "rejected" as const,
+      issueCodes: ["HEAD_ONLY_REPLACEMENT"],
+      issues: ["只替换了局部头脸"],
+    },
+    {
+      assetId: "candidate-image-2",
+      state: "rejected" as const,
+      issueCodes: ["IDENTITY_REVIEW"],
+      issues: ["目标人物相似度中等，需人工确认"],
+    },
+  ];
+
+  function waitingPipeline(overrides: Record<string, unknown> = {}) {
+    return {
+      id: "rplc-waiting",
       projectId: "project-1",
       platform: "wechat_channels",
       videoId: "wx-source-1",
@@ -1437,12 +1430,42 @@ describe("V1.4 任务详情真实成片预览", () => {
         firstFrame: {
           review: {
             candidatesVersionId: "frame-pool",
-            assetIds: candidates.map((candidate) => candidate.assetId),
+            assetIds: rejectedCandidates.map((candidate) => candidate.assetId),
           },
         },
       },
-      firstFrame: waiting.firstFrame,
-    });
+      firstFrame: {
+        substage: "candidates",
+        generatedCount: 2,
+        checkedCount: 2,
+        passedCount: 0,
+        candidatesVersionId: "frame-pool",
+        autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE",
+        candidates: rejectedCandidates,
+      },
+      ...overrides,
+    };
+  }
+
+  it("等客户选首帧的复刻在详情页内嵌处理卡片：按这条流水线读取，候选就地选定", async () => {
+    // 2026-12-30 生产：等客户选图三个多小时零提醒，客户进了详情页也只看到
+    // 「任务状态实时以服务端记录为准」。此前的「去选择首帧」跳到的是手动的复刻页，
+    // 那里没有在途任务的处理入口（评审 F06）。
+    const firstFrame = {
+      substage: "candidates" as const,
+      generatedCount: 2,
+      checkedCount: 2,
+      passedCount: 0,
+      candidatesVersionId: "frame-pool",
+      autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE",
+      candidates: rejectedCandidates,
+      candidateAssetIds: rejectedCandidates.map(
+        (candidate) => candidate.assetId,
+      ),
+    };
+    const { value } = embeddedReplicaTask({ firstFrame });
+    findActiveReplicaPipeline.mockClear();
+    fetchReplicaPipeline.mockResolvedValue(waitingPipeline());
     confirmFirstFrame.mockClear();
     render(<TaskDetailPage />);
     expect(await screen.findByText("待你选择首帧")).toBeVisible();
@@ -1452,13 +1475,12 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(
       screen.queryByText("任务状态实时以服务端记录为准"),
     ).not.toBeInTheDocument();
-    // 处理卡片按任务带来的来源找回同一条在途任务，客户已经在任务页，不再回跳。
+    // 处理卡片按这条任务的流水线编号直接读取，不按来源找回（评审 R2-03）；
+    // 客户已经在任务页，不再回跳。
     await waitFor(() =>
-      expect(findActiveReplicaPipeline).toHaveBeenCalledWith(
-        "wechat_channels",
-        "wx-source-1",
-      ),
+      expect(fetchReplicaPipeline).toHaveBeenCalledWith("rplc-waiting"),
     );
+    expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
     expect(await screen.findByText("只替换了局部头脸")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "去选择首帧" }),
@@ -1494,38 +1516,83 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(screen.queryByText("首帧对照")).not.toBeInTheDocument();
   });
 
+  it("缺时长与来源信息的旧任务同样嵌入处理卡片，不留没有入口的详情", async () => {
+    // 评审 R2-02：视频时长与来源信息只是「发起新复刻」的前提；此前缺时长时卡片
+    // 不挂载，详情只剩「待你选择首帧」与一句无法发起的提示，没有可操作入口。
+    embeddedReplicaTask({
+      sourceAssetId: undefined,
+      sourceFrameAssetId: undefined,
+    });
+    fetchReplicaPipeline.mockResolvedValue(waitingPipeline());
+    confirmFirstFrame.mockClear();
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你选择首帧")).toBeVisible();
+    expect(
+      screen.queryByText(/视频时长未知、不足 4 秒或缺少来源信息/),
+    ).not.toBeInTheDocument();
+    fireEvent.load(await screen.findByRole("img", { name: "候选首帧 1" }));
+    const choose = screen.getByRole("button", { name: "使用候选 1" });
+    await waitFor(() => expect(choose).toBeEnabled());
+    fireEvent.click(choose);
+    // 项目与候选都来自这条流水线自己的进度，不依赖任务行上的来源信息。
+    await waitFor(() =>
+      expect(confirmFirstFrame).toHaveBeenCalledWith(
+        "project-1",
+        "candidate-image",
+        {
+          candidatesVersionId: "frame-pool",
+          allowUnverified: true,
+        },
+      ),
+    );
+  });
+
+  it("流水线读取回来的不是这条任务时只提示同步中，不露出别的任务的处理入口", async () => {
+    // 评审 R2-03：同一来源先后两条流水线，A 的详情不能露出 B 的候选与确认按钮。
+    embeddedReplicaTask({});
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({ id: "rplc-other", firstFrame: undefined }),
+    );
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你选择首帧")).toBeVisible();
+    expect(
+      await screen.findByText(/复刻进度暂未同步，正在自动核对原任务/),
+    ).toBeVisible();
+    // 不替换成别的任务，也不露出新发起入口。
+    expect(screen.queryByText(/启动中/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "使用候选 1" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "打开原项目" }),
+    ).not.toBeInTheDocument();
+    expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
+  });
+
   it("等客户重新生成首帧时，详情按「去原项目重新生成」说明，不让客户选已失效的候选", async () => {
     // 候选随人物或源画面变化整体失效：没有图可选（评审 F13）。
-    const regenerate: StudioTask = {
+    embeddedReplicaTask({
       id: "rplc-regenerate",
       backendId: "rplc-regenerate",
-      backendKind: "replica_pipeline",
-      backendStatus: "FIRST_FRAMING",
-      type: "视频复刻",
-      status: "running",
       title: "换了人物的复刻",
-      submitted: "2026-12-30T08:00:00Z",
       progressLabel: "等待重新选定首帧",
-      pendingAction: "first_frame_choice",
-      projectId: "project-1",
-      sourceAssetId: "asset-source",
-      durationSeconds: 8,
-    };
-    const value = studio(regenerate.id, {
-      state: {
-        ...createState("task-detail"),
-        selectedTaskId: regenerate.id,
-        selectedTaskKind: "replica_pipeline",
-        selectedTaskBackendId: regenerate.id,
-      },
-      data: data([regenerate]),
-      user: { ...studio().user, id: "regenerate-owner" },
+      sourceFrameAssetId: undefined,
     });
-    loadStudioTaskDetail.mockResolvedValue({
-      kind: "replica_pipeline",
-      row: replicaFixture(regenerate),
-    });
-    useStudio.mockReturnValue(value);
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({
+        id: "rplc-regenerate",
+        stageDetail: {
+          sourceAssetId: "asset-source",
+          firstFrame: {
+            review: {
+              candidatesVersionId: "frame-pool",
+              assetIds: [],
+              inputsChanged: true,
+            },
+          },
+        },
+      }),
+    );
     render(<TaskDetailPage />);
     expect(await screen.findByText("待你选择首帧")).toBeVisible();
     expect(
@@ -1534,80 +1601,101 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(
       screen.queryByText(/候选首帧已生成，在下方选定一张/),
     ).not.toBeInTheDocument();
-    // 缺平台与原视频号时处理卡片嵌不进来：退回跳转入口，话术也换成重新生成。
+    // 处理卡片同样只给去原项目的入口，不摆任何可选候选。
     expect(
-      await screen.findByRole("button", { name: "去重新生成首帧" }),
+      await screen.findByText(/请在原项目重新生成首帧并选定/),
     ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "打开原项目" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "使用候选 1" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "去重新生成首帧" }),
+    ).not.toBeInTheDocument();
   });
 
-  it("等客户确认分镜的复刻（本地上传来源）在详情里沿用既有的分镜复核入口", async () => {
-    const waiting: StudioTask = {
+  it("内嵌卡片放弃后保留这条任务直到读回终态，不给重新发起入口，并刷新详情", async () => {
+    // 内嵌模式没有「重新发起」：放弃后若像独立页那样清掉当前任务，详情会只剩一句
+    // 状态文案，客户既看不到结果也没有入口。
+    const { value } = embeddedReplicaTask({});
+    fetchReplicaPipeline.mockResolvedValueOnce(waitingPipeline());
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({
+        status: "FAILED",
+        firstFrame: undefined,
+        stageDetail: {
+          sourceAssetId: "asset-source",
+          firstFrame: {},
+          failureMessage: "任务已停止，已产出的内容保留在项目中。",
+        },
+      }),
+    );
+    cancelReplicaPipeline.mockClear();
+    vi.mocked(value.refresh).mockClear();
+    render(<TaskDetailPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "放弃" }));
+    await waitFor(() =>
+      expect(cancelReplicaPipeline).toHaveBeenCalledWith("rplc-waiting"),
+    );
+    expect(
+      await screen.findByText("任务已停止，已产出的内容保留在项目中。"),
+    ).toBeVisible();
+    expect(
+      await screen.findByRole("button", { name: "打开原项目继续" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "重新发起" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "使用候选 1" }),
+    ).not.toBeInTheDocument();
+    // 终态一到就刷新任务列表，详情不必等下一轮轮询才离开「待处理」。
+    await waitFor(() => expect(value.refresh).toHaveBeenCalled());
+  });
+
+  it("等客户确认分镜的复刻在详情里沿用既有的分镜复核入口", async () => {
+    const { value } = embeddedReplicaTask({
       id: "rplc-story",
       backendId: "rplc-story",
-      backendKind: "replica_pipeline",
       backendStatus: "ANALYZING",
-      type: "视频复刻",
-      status: "running",
       title: "分镜待确认的复刻",
       submitted: "2026-12-30T09:00:00Z",
       progressLabel: "拆解已完成，1 处待确认",
       progressStep: 2,
-      progressTotal: 5,
       pendingAction: "storyboard_review",
-      projectId: "project-1",
-      sourcePlatform: "upload",
-      sourceAssetId: "asset-source",
-      durationSeconds: 8,
-    };
-    const value = studio(waiting.id, {
-      state: {
-        ...createState("task-detail"),
-        selectedTaskId: waiting.id,
-        selectedTaskKind: "replica_pipeline",
-        selectedTaskBackendId: waiting.id,
-      },
-      data: data([waiting]),
-      user: { ...studio().user, id: "story-owner" },
+      sourceFrameAssetId: undefined,
     });
-    loadStudioTaskDetail.mockResolvedValue({
-      kind: "replica_pipeline",
-      row: replicaFixture(waiting),
-    });
-    useStudio.mockReturnValue(value);
-    findActiveReplicaPipeline.mockResolvedValueOnce({ pipelineId: waiting.id });
-    fetchReplicaPipeline.mockResolvedValue({
-      id: waiting.id,
-      projectId: "project-1",
-      platform: "upload",
-      videoId: "asset-source",
-      status: "ANALYZING",
-      stage: "analyze",
-      createdAt: "2026-12-30T09:00:00Z",
-      awaitingSince: null,
-      stageDetail: {
-        sourceAssetId: "asset-source",
-        storyboardReview: {
-          analysisVersionId: "analysis-review",
-          shotCardVersionId: "shots-review",
-          issues: [
-            {
-              code: "MOTION_CONFLICT",
-              shot_id: "s1",
-              message: "人物动作与运动状态矛盾",
-            },
-          ],
+    findActiveReplicaPipeline.mockClear();
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({
+        id: "rplc-story",
+        platform: "upload",
+        videoId: "asset-source",
+        status: "ANALYZING",
+        stage: "analyze",
+        firstFrame: undefined,
+        stageDetail: {
+          sourceAssetId: "asset-source",
+          storyboardReview: {
+            analysisVersionId: "analysis-review",
+            shotCardVersionId: "shots-review",
+            issues: [
+              {
+                code: "MOTION_CONFLICT",
+                shot_id: "s1",
+                message: "人物动作与运动状态矛盾",
+              },
+            ],
+          },
         },
-      },
-    });
+      }),
+    );
     render(<TaskDetailPage />);
     expect(await screen.findByText("待你确认分镜")).toBeVisible();
-    // 本地上传来源按已导入的素材找回在途任务。
     await waitFor(() =>
-      expect(findActiveReplicaPipeline).toHaveBeenCalledWith(
-        "upload",
-        "asset-source",
-      ),
+      expect(fetchReplicaPipeline).toHaveBeenCalledWith("rplc-story"),
     );
+    expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
     expect(
       await screen.findByText("s1：人物动作与运动状态矛盾"),
     ).toBeInTheDocument();

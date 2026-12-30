@@ -674,7 +674,7 @@ function ReplicaPipelineControl({
   onHandled,
   presentation = "default",
   secondaryAction,
-  embedded = false,
+  targetPipelineId,
 }: {
   video: ReplicaSource;
   uploadedSource?: {
@@ -687,16 +687,19 @@ function ReplicaPipelineControl({
   onHandled: () => void;
   presentation?: "default" | "detail";
   secondaryAction?: ReactNode;
-  /** 嵌在任务详情里：客户已经在任务页，不再给「查看任务进度」的回跳。 */
-  embedded?: boolean;
+  /** 任务详情内嵌：按这条流水线编号直接读取，不按来源找回（同一来源先后两条流水线
+   * 时按来源可能拿到另一条，客户会操作错任务，评审 R2-03）；只处理这条任务，不给
+   * 「查看任务进度」回跳与「重新发起」入口，也不要求视频时长（那是发起新任务的前提，
+   * 评审 R2-02）。 */
+  targetPipelineId?: string;
 }) {
   const { notify, user, state, readDraft, navigate, refresh } = useStudio();
   const sourcePlatform = uploadedSource ? "upload" : video.platformKey;
   const sourceId = uploadedSource?.assetId ?? video.nativeId;
   const projectId = uploadedSource?.projectId;
   const [pipeline, setPipeline] = useState<
-    ReplicaPipelineStatus | { id: string }
-  >();
+    ReplicaPipelineStatus | { id: string } | undefined
+  >(() => (targetPipelineId ? { id: targetPipelineId } : undefined));
   const pipelineId = pipeline?.id;
   const status = pipeline && "status" in pipeline ? pipeline : null;
   const [progressUnavailable, setProgressUnavailable] = useState(false);
@@ -768,7 +771,8 @@ function ReplicaPipelineControl({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: 用户点击重试时重新核对档位和费用。
   useEffect(() => {
-    if (typeof durationMs !== "number") return;
+    // 档位与费用预估只在发起前有意义；内嵌的是已经在途的任务。
+    if (targetPipelineId || typeof durationMs !== "number") return;
     let current = true;
     setPreflight(undefined);
     void getReplicaPreflight("video", durationMs).then(
@@ -790,7 +794,7 @@ function ReplicaPipelineControl({
     return () => {
       current = false;
     };
-  }, [durationMs, recoveryAttempt, user.id]);
+  }, [durationMs, recoveryAttempt, user.id, targetPipelineId]);
   const feeEstimate =
     preflight?.analysisCredits !== undefined &&
     preflight.firstFrameCredits !== undefined
@@ -802,7 +806,7 @@ function ReplicaPipelineControl({
     let cancelled = false;
     setRecovering(true);
     setRecoveryError(false);
-    if (!sourcePlatform || !sourceId) {
+    if (targetPipelineId || !sourcePlatform || !sourceId) {
       setRecovering(false);
       return;
     }
@@ -825,7 +829,7 @@ function ReplicaPipelineControl({
     return () => {
       cancelled = true;
     };
-  }, [sourcePlatform, sourceId, recoveryAttempt]);
+  }, [sourcePlatform, sourceId, recoveryAttempt, targetPipelineId]);
 
   useEffect(() => {
     // 操作期间停下轮询，清理函数会丢弃操作前发出、操作后才抵达的旧响应。
@@ -881,6 +885,12 @@ function ReplicaPipelineControl({
       window.clearTimeout(timer);
     };
   }, [pipelineId, quote, user.id, busy, terminal]);
+
+  // 内嵌在任务详情里：这条流水线一到终态，详情要跟着离开「待处理」，不等下一轮
+  // 任务列表轮询。
+  useEffect(() => {
+    if (targetPipelineId && terminal) refresh();
+  }, [targetPipelineId, terminal, refresh]);
 
   // 报价 300 秒有效期：倒计时用于置灰确认。
   useEffect(() => {
@@ -1127,6 +1137,11 @@ function ReplicaPipelineControl({
       await cancelReplicaPipeline(pipelineId);
       if (!mounted.current) return;
       notify("已放弃全自动复刻（已产出内容保留在项目中）");
+      if (targetPipelineId) {
+        // 内嵌在任务详情里：放弃后这条任务就结束了，没有「重新发起」的入口，保留
+        // 当前任务不清；操作结束轮询恢复，读回终态后由终态分支刷新详情。
+        return;
+      }
       setPipeline(undefined);
       setQuote(null);
       setQuoteError(null);
@@ -1472,7 +1487,10 @@ function ReplicaPipelineControl({
         ? status.progress?.label ||
           REPLICA_STAGE_LABELS[status.status] ||
           status.status
-        : "启动中…";
+        : // 内嵌的任务早已在途，进度没读回来之前不能说成「启动中」。
+          targetPipelineId
+          ? "读取中…"
+          : "启动中…";
   const quoteStale = quoteAgeMs > 300_000;
   const fees = status?.feeSummary;
   return (
@@ -1501,7 +1519,7 @@ function ReplicaPipelineControl({
         <p role="alert">复刻进度暂未同步，正在自动核对原任务。请勿重新提交。</p>
       )}
       {reviewLabel && <p>已保留原任务，核对期间无需重复提交。</p>}
-      {pipelineId && !embedded && (
+      {pipelineId && !targetPipelineId && (
         <Button variant="quiet" onClick={() => navigate("tasks")}>
           查看任务进度
         </Button>
@@ -1680,7 +1698,9 @@ function ReplicaPipelineControl({
             {status.projectId
               ? "打开原项目可查看已有成果。"
               : "原项目暂不可用。"}
-            重新发起会重新报价，确认后将重新拆解并按新任务计费。
+            {targetPipelineId
+              ? ""
+              : "重新发起会重新报价，确认后将重新拆解并按新任务计费。"}
           </p>
           {status.projectId && (
             <Button
@@ -1691,20 +1711,22 @@ function ReplicaPipelineControl({
               打开原项目继续
             </Button>
           )}
-          <Button
-            disabled={busy}
-            variant="outline"
-            onClick={() => {
-              // 重新发起 = 新尝试（评审 M8-r2#6/M8-r3#5）：换幂等键并清空
-              // 状态与报价，回到入口按钮；网络结果不确定时用户可先留在
-              // 本页重试原键（放弃路径亦会清键）。
-              setPipeline(undefined);
-              setQuote(null);
-              setQuoteError(null);
-            }}
-          >
-            重新发起
-          </Button>
+          {!targetPipelineId && (
+            <Button
+              disabled={busy}
+              variant="outline"
+              onClick={() => {
+                // 重新发起 = 新尝试（评审 M8-r2#6/M8-r3#5）：换幂等键并清空
+                // 状态与报价，回到入口按钮；网络结果不确定时用户可先留在
+                // 本页重试原键（放弃路径亦会清键）。
+                setPipeline(undefined);
+                setQuote(null);
+                setQuoteError(null);
+              }}
+            >
+              重新发起
+            </Button>
+          )}
         </div>
       ) : null}
       {status?.status === "NEEDS_REVIEW_SETTLED" && !deliverySyncLabel && (
@@ -2775,7 +2797,7 @@ export function AdaptiveReplicaControl({
   uploadedSource,
   presentation = "default",
   secondaryAction,
-  embedded = false,
+  targetPipelineId,
 }: {
   video: ReplicaSource;
   uploadedSource?: {
@@ -2785,20 +2807,22 @@ export function AdaptiveReplicaControl({
   };
   presentation?: "default" | "detail";
   secondaryAction?: ReactNode;
-  embedded?: boolean;
+  /** 任务详情内嵌：只处理这条流水线，见 ReplicaPipelineControl。 */
+  targetPipelineId?: string;
 }) {
   const { state, user, patchState, notify } = useStudio();
   const [guide, setGuide] = useState<"first" | "manual" | null>(null);
   const [requested, setRequested] = useState(false);
   const { start, importState } = useViralImport(video.id, user.id);
   const duration = video.durationMs;
-  const supported =
-    typeof duration === "number" &&
-    Number.isFinite(duration) &&
-    duration >= 4_000;
-  const canStart =
-    supported &&
-    Boolean(uploadedSource || (video.platformKey && video.nativeId));
+  // 视频时长与来源信息是「发起一条新复刻」的前提；内嵌的是已经在途的任务，按
+  // 流水线编号直接处理，不受这两项限制（评审 R2-02）。
+  const canStart = targetPipelineId
+    ? true
+    : typeof duration === "number" &&
+      Number.isFinite(duration) &&
+      duration >= 4_000 &&
+      Boolean(uploadedSource || (video.platformKey && video.nativeId));
   const guideRequest = useRef<{ accountId: string; videoId: string } | null>(
     null,
   );
@@ -2849,7 +2873,8 @@ export function AdaptiveReplicaControl({
   return (
     <>
       {canStart &&
-        (duration > 30_000 ? (
+        // 内嵌的一定是短视频复刻流水线，不按视频时长分流到口播复刻。
+        (!targetPipelineId && duration !== undefined && duration > 30_000 ? (
           <OralReplicaControl
             video={video}
             presentation={presentation}
@@ -2879,7 +2904,7 @@ export function AdaptiveReplicaControl({
             requested={requested}
             onRequest={onRequest}
             onHandled={() => setRequested(false)}
-            embedded={embedded}
+            targetPipelineId={targetPipelineId}
           />
         ))}
       {presentation === "detail" && !canStart && (
