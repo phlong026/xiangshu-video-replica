@@ -41,8 +41,8 @@ from app.generation import (
     PromptCompileRequest,
     ScriptRequest,
     compile_prompt_version,
+    confirmed_first_frame_sources,
     create_script_version,
-    require_confirmed_first_frame,
     shot_timeline_duration,
 )
 from app.h3_prompts import OPENING_FRAME_TOLERANCE_SECONDS, opening_frame_requires_alignment
@@ -1379,7 +1379,7 @@ def _decide_authorized_first_frame(
             if not _is_stale_first_frame_error(exc):
                 raise
             return _return_to_first_frame_choice(conn, lease, detail, first_frame)
-        if not _first_frame_still_confirmed(conn, lease.project_id, chosen_asset_id):
+        if not _first_frame_still_confirmed(conn, lease, detail, chosen_asset_id):
             # 候选生成之后输入又变了（客户同时在原项目重选了源画面或人物）：
             # 不能带着已经过期的首帧去合成。
             return _return_to_first_frame_choice(conn, lease, detail, first_frame)
@@ -1509,13 +1509,32 @@ def _is_stale_first_frame_error(exc: HTTPException) -> bool:
     return isinstance(exc.detail, dict) and exc.detail.get("code") in _STALE_FIRST_FRAME_CODES
 
 
-def _first_frame_still_confirmed(conn: BusinessConnection, project_id: str, asset_id: str) -> bool:
+def _matches_pipeline_scene(
+    lease: rp.ReplicaPipelineLease, detail: dict[str, object], payload: object
+) -> bool:
+    if detail.get("sceneLookRequired") is not True:
+        return True
+    return (
+        isinstance(payload, dict)
+        and bool(lease.character_version_id)
+        and payload.get("character_version_id") == lease.character_version_id
+    )
+
+
+def _first_frame_still_confirmed(
+    conn: BusinessConnection,
+    lease: rp.ReplicaPipelineLease,
+    detail: dict[str, object],
+    asset_id: str,
+) -> bool:
     """与合成、生成用的是同一道校验：这里通过，合成阶段就不会再因首帧失效而失败。"""
     try:
-        require_confirmed_first_frame(conn, project_id=project_id, first_frame_asset_id=asset_id)
+        sources = confirmed_first_frame_sources(
+            conn, project_id=lease.project_id, first_frame_asset_id=asset_id
+        )
     except HTTPException:
         return False
-    return True
+    return _matches_pipeline_scene(lease, detail, sources)
 
 
 def _return_to_first_frame_choice(
@@ -1546,7 +1565,7 @@ def _return_to_first_frame_choice(
 
 
 def _current_human_first_frame_selection(
-    conn: BusinessConnection, lease: rp.ReplicaPipelineLease
+    conn: BusinessConnection, lease: rp.ReplicaPipelineLease, detail: dict[str, object]
 ) -> BusinessRow | None:
     """客户最新的一条人工确认，且它对当前输入仍然有效；否则返回 None。
 
@@ -1570,22 +1589,24 @@ def _current_human_first_frame_selection(
         and payload.get("first_frame_asset_id") == asset_id
     ):
         return None
-    if not _first_frame_still_confirmed(conn, lease.project_id, asset_id):
+    if not _first_frame_still_confirmed(conn, lease, detail, asset_id):
         return None
     return selection
 
 
 def _current_first_frame_pool(
-    conn: BusinessConnection, project_id: str
+    conn: BusinessConnection, lease: rp.ReplicaPipelineLease, detail: dict[str, object]
 ) -> tuple[str, list[str]] | None:
     """当前输入下仍然有效的候选池（最新候选版本）；输入已变、暂无有效候选时返回 None。"""
     try:
-        version = current_first_frame_candidates(conn, project_id=project_id)
+        version = current_first_frame_candidates(conn, project_id=lease.project_id)
     except HTTPException:
         return None
     try:
         payload = json.loads(str(version["payload_json"]))
     except (TypeError, ValueError):
+        return None
+    if not _matches_pipeline_scene(lease, detail, payload):
         return None
     candidates = payload.get("candidates") if isinstance(payload, dict) else None
     asset_ids = (
@@ -1615,7 +1636,7 @@ def _request_authorized_first_frame_choice(
     候选随输入变化失效时，卡片自动换成客户最新的一批；暂时没有可用候选时提示去
     原项目重新生成。
     """
-    selection = _current_human_first_frame_selection(conn, lease)
+    selection = _current_human_first_frame_selection(conn, lease, detail)
     if selection is not None:
         return _advance_with_first_frame_selection(
             conn,
@@ -1636,7 +1657,7 @@ def _request_authorized_first_frame_choice(
         if isinstance(previous, dict) and previous.get("candidatesVersionId")
         else None
     )
-    pool = _current_first_frame_pool(conn, lease.project_id)
+    pool = _current_first_frame_pool(conn, lease, detail)
     if pool is None:
         # 上一批候选随输入变化整体失效，客户还没做出新的：卡片只保留去原项目的入口。
         version_id = previous_version or str(first_frame.get("candidatesVersionId") or "")
@@ -1790,13 +1811,19 @@ def _stage_compose(
         script_version_id = str(row["script_version_id"] or "")
     if not isinstance(shot_card_version_id, str) or not isinstance(first_frame_asset_id, str):
         return _failed("COMPOSE_INPUT_MISSING", "编译输入缺失。")
-    if has_total_authorization(detail):
+    authorized = has_total_authorization(detail)
+    check_scene = detail.get("sceneLookRequired") is True and not first_frame.get(
+        "preservedOpening"
+    )
+    if authorized:
         # 客户可能在选定后进了原项目重选人物或源画面。合成前用与生成相同的校验
         # 确认首帧仍然有效；失效就回到首帧阶段等客户重新选定，而不是判失败。
         try:
-            require_confirmed_first_frame(
+            sources = confirmed_first_frame_sources(
                 conn, project_id=lease.project_id, first_frame_asset_id=first_frame_asset_id
             )
+            if check_scene and not _matches_pipeline_scene(lease, detail, sources):
+                return _return_to_first_frame_choice(conn, lease, detail, first_frame)
         except HTTPException as exc:
             if _is_stale_first_frame_error(exc):
                 return _return_to_first_frame_choice(conn, lease, detail, first_frame)
@@ -1827,10 +1854,17 @@ def _stage_compose(
         if code == "REPLICA_VOICE_CONFLICT":
             return _failed(code, "分镜中混入语音指令，请手动核对动作描述后重新合成。")
         return _failed(code, "提示词编译冲突，请转手动处理。")
+    # 合成会重新读取确认记录，需比对实际编译出的版本，避免两次读取间改选了人物。
+    if check_scene and not _matches_pipeline_scene(
+        lease, detail, json.loads(str(prompt_version["payload_json"]))
+    ):
+        if authorized:
+            return _return_to_first_frame_choice(conn, lease, detail, first_frame)
+        return _failed("REPLICA_PIPELINE_CHARACTER_STALE", "首帧场景形象已变化，请转手动处理。")
     detail["scriptVersionId"] = script_version_id
     detail["promptVersionId"] = str(prompt_version["id"])
     detail["outputDurationSeconds"] = duration_seconds
-    if has_total_authorization(detail):
+    if authorized:
         try:
             auto_confirm_authorized_pipeline(
                 conn,

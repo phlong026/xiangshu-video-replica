@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
@@ -29,6 +30,15 @@ from app import replica_pipeline as rp
 from app.db_portable import BusinessConnection
 
 DATABASE = "rplc_pipeline_routes_test"
+
+
+def _scene_option() -> SimpleNamespace:
+    return SimpleNamespace(
+        persona_snapshot_json={
+            "name": "工地",
+            "appearance_constraints_json": {"appearance_type": "scene"},
+        }
+    )
 
 
 def _seed_user(conn: BusinessConnection, user_id: str) -> None:
@@ -384,6 +394,41 @@ def test_pipeline_list_and_detail_expose_safe_first_frame_failure(
         }
         assert "provider_task_id" not in str(payload)
         assert "内部识别细节" not in str(payload)
+
+    # 用户在原项目重新选图后，复刻卡片只能显示当前可选的那一批。
+    biz.execute(
+        "INSERT INTO versions (id, project_id, kind, version_number, "
+        "payload_json, created_by_user_id) "
+        "VALUES ('new-pool', %s, 'first_frame_candidates', 2, %s, %s)",
+        (
+            project_id,
+            json.dumps(
+                {
+                    "candidates": [
+                        {"asset_id": "new-choice", "quality": {"passed": True}},
+                        {"asset_id": "excluded", "quality": {"passed": True}},
+                    ]
+                }
+            ),
+            owner,
+        ),
+    )
+    for allowed in (["new-choice"], []):
+        review = {"candidatesVersionId": "new-pool", "assetIds": allowed}
+        biz.execute(
+            "UPDATE replica_pipeline_tasks SET status='FIRST_FRAMING', "
+            "next_poll_at=now() + interval '1 day', "
+            "stage_detail=jsonb_set(stage_detail, '{firstFrame,review}', %s::jsonb) WHERE id=%s",
+            (json.dumps(review), pipeline_id),
+        )
+        for item in (
+            list_replica_pipelines(biz, actor)["items"][0],
+            read_replica_pipeline(pipeline_id, biz, actor),
+        ):
+            frame = item["firstFrame"]
+            assert frame["candidatesVersionId"] == "new-pool"
+            assert [candidate["assetId"] for candidate in frame["candidates"]] == allowed
+            assert frame["generatedCount"] == frame["passedCount"] == len(allowed)
 
 
 def test_first_frame_issue_messages_explain_review_band_and_overlay_text():
@@ -1420,7 +1465,7 @@ def test_initiation_guards_and_replay(
     def available_versions(*args: Any, **kwargs: Any) -> list[object]:
         assert kwargs["actor"] == actor and kwargs["character_version_id"] == "person"
         calls.append(kwargs["project_id"])
-        return [object()] if available else []
+        return [_scene_option()] if available else []
 
     monkeypatch.setattr(
         "app.project_character_selection.list_available_project_character_versions",
@@ -1562,7 +1607,7 @@ def test_initiation_checks_thirty_second_price_before_work_and_preserves_replay(
 
     monkeypatch.setattr(
         "app.project_character_selection.list_available_project_character_versions",
-        lambda *args, **kwargs: [object()],
+        lambda *args, **kwargs: [_scene_option()],
     )
     test_cipher = Fernet(Fernet.generate_key())
     monkeypatch.setattr("app.quote_contracts._cipher", lambda: test_cipher)
@@ -1680,7 +1725,7 @@ def test_personal_resolution_controls_pipeline_preflight_without_changing_catalo
 
     monkeypatch.setattr(
         "app.project_character_selection.list_available_project_character_versions",
-        lambda *args, **kwargs: [object()],
+        lambda *args, **kwargs: [_scene_option()],
     )
     with psycopg.connect(dsn) as raw:
         conn = BusinessConnection.postgres(raw)
@@ -1818,7 +1863,7 @@ def uploaded_source(dsn: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]
         )
     monkeypatch.setattr(
         "app.project_character_selection.list_available_project_character_versions",
-        lambda *args, **kwargs: [object()],
+        lambda *args, **kwargs: [_scene_option()],
     )
     cipher = Fernet(Fernet.generate_key())
     monkeypatch.setattr("app.quote_contracts._cipher", lambda: cipher)

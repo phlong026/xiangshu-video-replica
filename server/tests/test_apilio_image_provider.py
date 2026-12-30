@@ -1056,6 +1056,54 @@ def test_scene_reference_never_adds_identity_original_photo():
     ) == (["scene-front-full"], ["scene_image"])
 
 
+@pytest.mark.parametrize(
+    ("ids", "roles"),
+    [
+        (["approved"], ["scene_image"]),
+        (["sheet", "photo"], ["contact_sheet", "source_photo"]),
+        (["unrelated"], ["scene_image"]),
+        (["approved", "photo"], ["scene_image", "source_photo"]),
+    ],
+)
+def test_scene_appearance_requires_exact_approved_reference(
+    ids: list[str], roles: list[str]
+) -> None:
+    from app.first_frames import (
+        FirstFrameCharacterInputs,
+        apply_selected_scene_look,
+        derive_project_appearance_spec,
+    )
+
+    inputs = FirstFrameCharacterInputs(
+        main_character_version_id="binding",
+        character_version_id="scene-version",
+        character_name="场景人物",
+        character_snapshot={
+            "persona_snapshot_json": {
+                "name": "场景人物",
+                "appearance_constraints_json": {"appearance_type": "scene"},
+            },
+            "publication_snapshot_json": {
+                "assets_by_view": {"FRONT_FULL": {"approved_asset_id": "approved"}}
+            },
+        },
+        reference_asset_ids=ids,
+        reference_asset_roles=roles,
+        authorized_project_ids=[],
+    )
+    appearance = derive_project_appearance_spec(
+        analysis_payload={}, source_analysis_version_id=None, source_timestamp_seconds=None
+    )
+    if ids == ["approved"]:
+        selected = apply_selected_scene_look(appearance, character_inputs=inputs)
+        assert selected.appearance_source == "SCENE_LOOK"
+        assert selected.scene_look_version_id == "scene-version"
+        return
+    with pytest.raises(HTTPException) as error:
+        apply_selected_scene_look(appearance, character_inputs=inputs)
+    assert error.value.status_code == 409
+
+
 def test_simple_character_reference_uses_version_frozen_source_photo():
     """基础形象重做时，原照取所选版本冻结的那张，不跟随身份当前原照漂移。
 
@@ -1104,16 +1152,26 @@ def test_legacy_simple_character_version_falls_back_to_identity_current_source_p
     ) == (["sheet-legacy", "source-current"], ["contact_sheet", "source_photo"])
 
 
-def test_legacy_scene_reference_sends_only_one_selected_scene_image():
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        {},
+        {"assets_by_view": {"FRONT_FACE": {"approved_asset_id": "face"}}},
+        {"assets_by_view": {"FRONT_FULL": {"approved_asset_id": " "}}},
+    ],
+)
+def test_scene_reference_requires_approved_front_full(snapshot: dict[str, object]) -> None:
     import json
     from types import SimpleNamespace
+    from typing import cast
 
+    from app.db_portable import BusinessConnection
     from app.first_frames import effective_reference_asset_ids
 
     conn = SimpleNamespace(
         execute=lambda *args: SimpleNamespace(
             fetchone=lambda: {
-                "snapshot_json": json.dumps({}),
+                "snapshot_json": json.dumps(snapshot),
                 "persona_snapshot_json": json.dumps(
                     {"appearance_constraints_json": {"appearance_type": "scene"}}
                 ),
@@ -1121,11 +1179,13 @@ def test_legacy_scene_reference_sends_only_one_selected_scene_image():
             }
         )
     )
-    assert effective_reference_asset_ids(
-        conn,
-        character_version_id="legacy-scene-version",
-        legacy_selected=["selected-scene", "unused-view-2", "unused-view-3"],
-    ) == (["selected-scene"], ["scene_image"])
+    with pytest.raises(HTTPException) as error:
+        effective_reference_asset_ids(
+            cast(BusinessConnection, conn),
+            character_version_id="legacy-scene-version",
+            legacy_selected=["selected-scene", "unused-view-2", "unused-view-3"],
+        )
+    assert error.value.status_code == 409
 
 
 def test_primary_subject_replacement_contract_versions_both_appearance_fingerprints():
@@ -1516,6 +1576,9 @@ def test_scene_prompt_uses_images_even_without_scene_text():
         project_appearance=appearance,
     )
     assert "唯一外观依据" in prompt
+    assert "第 2 张场景参考图" in prompt
+    assert "服装相同" in prompt
+    assert "不能只换脸" in prompt
     assert "禁止模糊补边" in prompt
     assert "去除原图中的叠加字幕" in prompt
     # 工装不要求渲染品牌字；场景招牌文字仍保留（口径与质检 text_detected 一致）。
@@ -1568,6 +1631,7 @@ def test_scene_replacement_uses_target_background_without_preservation_conflict(
         replace_scene=True,
     )
     assert "场景参考图的背景" in prompt
+    assert "服装相同" in prompt
     assert "替换原背景" in prompt
     assert "去除原图中的叠加字幕" in prompt
     assert "目标场景参考图中实际存在的招牌文字与 Logo 保持原样" in prompt
@@ -1792,7 +1856,10 @@ def test_multi_person_quality_accepts_target_replacement_with_bystanders_preserv
     assert quality.issue_codes == []
 
 
-def test_first_frame_inspection_and_retry_distinguish_overlays_from_scene_text():
+@pytest.mark.parametrize("scene_look", [False, True])
+def test_first_frame_inspection_and_retry_distinguish_overlays_from_scene_text(
+    scene_look: bool,
+) -> None:
     from app.first_frames import (
         ApilioFirstFrameQualityInspector,
         GeneratedImage,
@@ -1820,28 +1887,56 @@ def test_first_frame_inspection_and_retry_distinguish_overlays_from_scene_text()
     inspector = ApilioFirstFrameQualityInspector(api_key="test-key", transport=transport)
     candidate = inspector.inspect_candidate(
         source_image=image(b"source", "image/jpeg", "source.jpg"),
-        character_reference_images=[
+        character_reference_images=[image(b"scene", "image/png", "scene.png")]
+        if scene_look
+        else [
             image(b"sheet", "image/png", "sheet.png"),
             image(b"photo", "image/jpeg", "photo.jpg"),
         ],
-        reference_roles=["contact_sheet", "source_photo"],
+        reference_roles=["scene_image"] if scene_look else ["contact_sheet", "source_photo"],
         candidate=GeneratedImage(content=b"candidate", content_type="image/png"),
-        expected_outfit="带标识的工装",
+        expected_outfit="身穿黄色马甲" if scene_look else "带标识的工装",
         expected_person_count=1,
-        expected_subject="左侧穿红衣的主讲人",
+        expected_subject="左侧穿黄色马甲的主讲人",
     )
     quality = evaluate_first_frame_candidate_quality(candidate, attempt=1)
     assert not quality.passed and quality.issue_codes == ["TEXT_DETECTED"]
     content = json.loads(transport.requests[0].body)["messages"][0]["content"]
     prompt = content[0]["text"]
     assert "叠加字幕" in prompt and "不计入 text_detected" in prompt
-    assert "左侧穿红衣的主讲人" in prompt and "只用于定位" in prompt
+    assert "左侧穿黄色马甲的主讲人" in prompt and "只用于定位" in prompt
     assert "实际可见真人" in prompt and "镜面反射不重复计数" in prompt
-    assert "五视图" in content[3]["text"] and "原始照片" in content[5]["text"]
-    assert "面部特征以此图为准" in content[5]["text"]
+    if scene_look:
+        assert "场景形象" in content[3]["text"]
+        assert [
+            base64.b64decode(item["image_url"]["url"].split(",")[1])
+            for item in content
+            if item["type"] == "image_url"
+        ] == [b"source", b"scene", b"candidate"]
+        assert "服装相同" in prompt and "不能仅凭" in prompt
+        assert "服装描述仅作辅助" in prompt and "以场景参考图为准" in prompt
+        assert "身穿黄色马甲" in prompt
+        assert "只换脸" in prompt and "姿态" in prompt
+    else:
+        assert "五视图" in content[3]["text"] and "原始照片" in content[5]["text"]
+        assert "面部特征以此图为准" in content[5]["text"]
+        assert "候选服装要求为：带标识的工装" in prompt
     correction = quality_retry_prompt("保留原画面", quality.issue_codes, attempt=2)
     assert "叠加字幕" in correction and "移除所有文字" not in correction
     assert "招牌" in correction and "工装" in correction
+
+
+def test_scene_retry_keeps_matching_outfit_but_requires_body_reconstruction() -> None:
+    from app.first_frames import quality_retry_prompt
+
+    correction = quality_retry_prompt(
+        "原提示词",
+        ["OUTFIT_MISMATCH", "HEAD_ONLY_REPLACEMENT", "ORIGINAL_BODY_RETAINED", "POSE_CHANGED"],
+        attempt=2,
+    )
+    assert "服装相同" in correction
+    assert "不得保留原人物服装" not in correction
+    assert "禁止只换脸" in correction and "身体" in correction and "姿态" in correction
 
 
 @pytest.mark.parametrize(
@@ -2870,6 +2965,7 @@ def test_automatic_first_frames_resume_inspection_without_regenerating_images():
 
         def edit(self, **kwargs):
             self.calls += 1
+            assert kwargs["character_reference_images"] == work.reference_images
             return [GeneratedImage(str(n).encode(), "image/png") for n in range(3)]
 
     seen = []
@@ -2877,6 +2973,8 @@ def test_automatic_first_frames_resume_inspection_without_regenerating_images():
     class Inspector(FakeFirstFrameQualityInspector):
         def inspect_candidate(self, **kwargs):
             assert kwargs["reference_roles"] == ["scene_image"]
+            assert kwargs["character_reference_images"] == work.reference_images
+            assert kwargs["expected_outfit"] == "身穿黄色马甲"
             candidate = kwargs["candidate"]
             seen.append(candidate.content)
             if seen == [b"0", b"1"]:
@@ -2892,7 +2990,8 @@ def test_automatic_first_frames_resume_inspection_without_regenerating_images():
         source_image=image(b"source", "image/png", "source.png"),
         reference_images=[image(b"reference", "image/png", "reference.png")],
         project_appearance=SimpleNamespace(
-            outfit_description="深色工作服",
+            appearance_source="SCENE_LOOK",
+            outfit_description="身穿黄色马甲",
             expected_person_count=1,
             subject="主讲人",
         ),

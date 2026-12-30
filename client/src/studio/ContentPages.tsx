@@ -642,6 +642,26 @@ function ReplicaFramePreview({
   );
 }
 
+function replicaSceneLabel(scene: ReplicaPipelineCharacter) {
+  return `${scene.name} · 版本 ${scene.versionNumber}`;
+}
+
+function resolveReplicaScenes(
+  characters: ReplicaPipelineCharacter[],
+  saved: string | null | undefined,
+) {
+  const scenes = characters.filter((item) => item.appearanceType === "scene");
+  if (!saved) return { scenes };
+  const selected = scenes.find((item) => item.characterVersionId === saved);
+  if (selected) return { scenes, selected };
+  const matches = scenes.filter(
+    (item) =>
+      Array.isArray(item.baseCharacterVersionIds) &&
+      item.baseCharacterVersionIds.includes(saved),
+  );
+  return { scenes, selected: matches.length === 1 ? matches[0] : undefined };
+}
+
 function ReplicaPipelineControl({
   video,
   uploadedSource,
@@ -666,6 +686,7 @@ function ReplicaPipelineControl({
   const { notify, user, state, readDraft, navigate, refresh } = useStudio();
   const sourcePlatform = uploadedSource ? "upload" : video.platformKey;
   const sourceId = uploadedSource?.assetId ?? video.nativeId;
+  const projectId = uploadedSource?.projectId;
   const [pipeline, setPipeline] = useState<
     ReplicaPipelineStatus | { id: string }
   >();
@@ -701,16 +722,14 @@ function ReplicaPipelineControl({
       return;
     }
     setDefaultCharacter({ accountId, loading: true });
-    void listReplicaPipelineCharacters()
+    void listReplicaPipelineCharacters(projectId)
       .then(({ characters: available }) => {
         if (
           cancelled ||
           replicaPreference(accountId, "short-character") !== saved
         )
           return;
-        const character = available.find(
-          (item) => item.characterVersionId === saved,
-        );
+        const { selected: character } = resolveReplicaScenes(available, saved);
         setDefaultCharacter({ accountId, character, unavailable: !character });
       })
       .catch(() => {
@@ -723,7 +742,7 @@ function ReplicaPipelineControl({
     return () => {
       cancelled = true;
     };
-  }, [presentation, user.id]);
+  }, [presentation, user.id, projectId]);
   const startRef = useRef(false);
   const mounted = useRef(false);
   useEffect(() => {
@@ -866,7 +885,7 @@ function ReplicaPipelineControl({
     return () => window.clearInterval(timer);
   }, [quote, status?.status]);
 
-  const submitPreparation = async (characterVersionId: string) => {
+  const submitPreparation = async (scene: ReplicaPipelineCharacter) => {
     if (
       !sourcePlatform ||
       !sourceId ||
@@ -875,6 +894,7 @@ function ReplicaPipelineControl({
       preflight?.unavailableReason
     )
       return;
+    const { characterVersionId } = scene;
     setCharacters(null);
     let submissionStarted = false;
     startRef.current = true;
@@ -902,7 +922,7 @@ function ReplicaPipelineControl({
         platform: sourcePlatform,
         videoId: sourceId,
         characterVersionId,
-        projectId: uploadedSource?.projectId,
+        projectId,
         idempotencyKey: attemptKey,
       });
       if (!mounted.current) return;
@@ -929,6 +949,7 @@ function ReplicaPipelineControl({
       }
       const acknowledged = window.confirm(
         `复刻总报价（最高 ${total.totalCredits} 积分）\n` +
+          `人物场景形象：${replicaSceneLabel(scene)}\n` +
           `拆解 ${total.analysisCredits}，首帧 ${total.firstFrameCredits}（${total.firstFrameQuantity} 张），` +
           `成片 ${total.generationCredits}，时长 ${total.durationSeconds} 秒。\n` +
           "确认后将按本报价发起任务，重试不会自动换价。是否确认？",
@@ -982,29 +1003,39 @@ function ReplicaPipelineControl({
     startRef.current = true;
     setBusy(true);
     try {
-      const result = await listReplicaPipelineCharacters();
+      const result = await listReplicaPipelineCharacters(projectId);
       if (!mounted.current) return;
       const saved = replicaPreference(user.id, "short-character");
-      const validated = result.characters.find(
-        (item) => item.characterVersionId === saved,
+      const { scenes, selected: validated } = resolveReplicaScenes(
+        result.characters,
+        saved,
       );
+      const previous = currentDefault?.character;
+      const changed =
+        previous &&
+        previous.characterVersionId !== validated?.characterVersionId;
+      // 关闭选择框后重试也需要明确选定新版本，避免旧基础偏好悄悄映射到另一场景。
+      const selected =
+        changed || currentDefault?.unavailable ? undefined : validated;
       setDefaultCharacter({
         accountId: user.id,
-        character: validated,
-        unavailable: Boolean(saved && !validated),
+        character: selected,
+        unavailable: Boolean(saved && !selected),
       });
-      if (!choose && validated) {
+      if (!choose && selected) {
         startRef.current = false;
-        await submitPreparation(validated.characterVersionId);
+        await submitPreparation(selected);
         return;
       }
-      setCharacterId(validated?.characterVersionId ?? "");
+      setCharacterId(selected?.characterVersionId ?? "");
       setEditDefaultsOnly(choose);
-      setCharacters(result.characters);
+      setCharacters(scenes);
     } catch (cause) {
       if (mounted.current)
         notify(
-          cause instanceof Error ? cause.message : "人物列表暂不可用，请重试。",
+          cause instanceof Error
+            ? cause.message
+            : "人物场景形象列表暂不可用，请重试。",
         );
     } finally {
       startRef.current = false;
@@ -1168,10 +1199,11 @@ function ReplicaPipelineControl({
           <ReplicaDetailActions
             settings={
               <ReplicaDefaultSummary
-                label="默认人物"
+                label="默认场景形象"
+                emptyLabel="选择场景形象"
                 name={
                   currentDefault?.character
-                    ? `${currentDefault.character.name} · 版本 ${currentDefault.character.versionNumber}`
+                    ? replicaSceneLabel(currentDefault.character)
                     : undefined
                 }
                 loading={currentDefault?.loading}
@@ -1183,7 +1215,7 @@ function ReplicaPipelineControl({
             secondaryAction={secondaryAction}
             feeNote={
               feeEstimate
-                ? `${feeEstimate}选择人物后可查看含成片的总价。`
+                ? `${feeEstimate}选择场景形象后可查看含成片的总价。`
                 : preflight?.unavailableReason
                   ? "自动复刻暂不可用，可选择手动复刻。"
                   : "正在核对复刻档位和费用。"
@@ -1199,29 +1231,29 @@ function ReplicaPipelineControl({
               variant="quiet"
               onClick={() => void loadCharacters(true)}
             >
-              更换默认人物
+              更换默认场景形象
             </Button>
           </>
         )}
         {characters && (
           <StudioDialog
-            title="设置 AI 视频默认人物"
+            title="设置 AI 视频默认场景形象"
             onClose={() => setCharacters(null)}
           >
             {characters.length ? (
               <>
-                <Field label="人物版本">
+                <Field label="人物场景形象">
                   <select
                     value={characterId}
                     onChange={(event) => setCharacterId(event.target.value)}
                   >
-                    <option value="">请选择</option>
+                    <option value="">请选择已发布的场景形象</option>
                     {characters.map((item) => (
                       <option
                         key={item.characterVersionId}
                         value={item.characterVersionId}
                       >
-                        {item.name} · 版本 {item.versionNumber}
+                        {replicaSceneLabel(item)}
                       </option>
                     ))}
                   </select>
@@ -1230,6 +1262,10 @@ function ReplicaPipelineControl({
                   variant="primary"
                   disabled={!characterId || busy}
                   onClick={() => {
+                    const scene = characters.find(
+                      (item) => item.characterVersionId === characterId,
+                    );
+                    if (!scene) return;
                     saveReplicaPreference(
                       user.id,
                       "short-character",
@@ -1237,19 +1273,19 @@ function ReplicaPipelineControl({
                     );
                     setDefaultCharacter({
                       accountId: user.id,
-                      character: characters.find(
-                        (item) => item.characterVersionId === characterId,
-                      ),
+                      character: scene,
                     });
                     if (editDefaultsOnly) setCharacters(null);
-                    else void submitPreparation(characterId);
+                    else void submitPreparation(scene);
                   }}
                 >
-                  {editDefaultsOnly ? "保存默认人物" : "保存默认人物并继续"}
+                  {editDefaultsOnly
+                    ? "保存默认场景形象"
+                    : "保存默认场景形象并继续"}
                 </Button>
               </>
             ) : (
-              <p>没有可用人物版本，请先在人物库创建并发布人物。</p>
+              <p>暂无可用场景形象，请先在人物库创建并发布场景形象。</p>
             )}
           </StudioDialog>
         )}
@@ -2798,7 +2834,7 @@ export function AdaptiveReplicaControl({
           />
         ) : (
           <ReplicaPipelineControl
-            key={`${user.id}:${video.id}`}
+            key={`${user.id}:${video.id}:${uploadedSource?.projectId ?? ""}`}
             video={video}
             presentation={presentation}
             secondaryAction={secondaryAction}

@@ -270,7 +270,7 @@ def _stub_domains(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(stages, "_version_payload", fake_version_payload)
 
     # 首帧有效性与当前候选池：默认「确认仍然有效、没有有效候选」，用例按需配置。
-    def fake_require_confirmed(conn: object, **kwargs: Any) -> None:
+    def fake_require_confirmed(conn: object, **kwargs: Any) -> dict[str, Any]:
         registry["confirmed_checks"] = registry.get("confirmed_checks", 0) + 1
         if "confirm_check_error" in registry:
             raise registry["confirm_check_error"]
@@ -280,13 +280,15 @@ def _stub_domains(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         ):
             raise HTTPException(409, detail={"code": "FIRST_FRAME_CONFIRMATION_REQUIRED"})
 
+        return {"character_version_id": registry.get("confirmed_version", "char-1")}
+
     def fake_current_candidates(conn: object, **kwargs: Any) -> dict[str, Any]:
         configured = registry.get("current_first_frame_candidates")
         if configured is None:
             raise HTTPException(409, detail={"code": "FIRST_FRAME_CANDIDATES_NOT_FOUND"})
         return configured
 
-    monkeypatch.setattr(stages, "require_confirmed_first_frame", fake_require_confirmed)
+    monkeypatch.setattr(stages, "confirmed_first_frame_sources", fake_require_confirmed)
     monkeypatch.setattr(stages, "current_first_frame_candidates", fake_current_candidates)
     monkeypatch.setattr(
         stages, "current_character_reference_selection_for_generation", fake_character_binding
@@ -2620,6 +2622,83 @@ def test_authorized_first_frame_adopts_confirmation_made_in_original_project(
     assert first_frame["firstFrameAssetId"] == "manual-9"
     assert first_frame["firstFrameSelectionVersionId"] == "sel-manual-9"
     assert "review" not in first_frame
+
+
+@pytest.mark.parametrize("version", ["char-1", "different-look", None])
+def test_new_pipeline_only_adopts_manual_frames_of_the_authorized_scene(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    version: str | None,
+) -> None:
+    slot = f"manual-scene-{version}"
+    pipeline_id = _authorized_waiting_for_first_frame_choice(biz, _stub_domains, slot=slot)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=stage_detail || "
+        "'{\"sceneLookRequired\":true}'::jsonb WHERE id=%s",
+        (pipeline_id,),
+    )
+    selection = _human_first_frame_selection(slot, asset_id="manual", version_id="ffc-manual")
+    monkeypatch.setattr(stages, "latest_version", lambda *_args: selection)
+    _stub_domains["confirmed_version"] = version
+    _stub_domains["current_first_frame_candidates"] = {
+        "id": "ffc-manual",
+        "payload_json": json.dumps(
+            {"character_version_id": version, "candidates": [{"asset_id": "manual"}]}
+        ),
+    }
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id=%s", (pipeline_id,)
+    ).fetchone()
+    frame = row["stage_detail"]["firstFrame"]
+    if version == "char-1":
+        assert result.kind == "advanced" and row["status"] == rp.STATUS_COMPOSING
+        assert frame["firstFrameAssetId"] == "manual"
+    else:
+        assert result.kind == "waiting" and row["status"] == rp.STATUS_FIRST_FRAMING
+        assert frame["review"]["assetIds"] == []
+        assert "firstFrameAssetId" not in frame
+    assert _stub_domains["first_frame_enqueue_count"] == 6
+    assert "compile_request" not in _stub_domains
+
+
+@pytest.mark.parametrize("change_at", ["confirmation", "compile"])
+def test_authorized_scene_change_before_paid_video_returns_to_review(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    change_at: str,
+) -> None:
+    slot = f"scene-change-{change_at}"
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _candidate_succeeded(_stub_domains, 1, [{"asset_id": "auto-1", "quality": {"passed": True}}])
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    _release_for_next_round(biz, pipeline_id)
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail=stage_detail || "
+        '\'{"sceneLookRequired":true,"scriptVersionId":"script-1"}\'::jsonb WHERE id=%s',
+        (pipeline_id,),
+    )
+    _stub_domains["confirmed_version"] = (
+        "different-look" if change_at == "confirmation" else "char-1"
+    )
+
+    def changed_prompt(*args: Any, **kwargs: Any) -> dict[str, str]:
+        assert change_at == "compile", "确认时已换场景，应在编译前停止"
+        return {"id": "pv-other", "payload_json": '{"character_version_id":"other"}'}
+
+    monkeypatch.setattr(stages, "compile_prompt_version", changed_prompt)
+    monkeypatch.setattr(
+        stages, "auto_confirm_authorized_pipeline", lambda *a, **kw: pytest.fail("不应创建成片批次")
+    )
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id=%s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_FIRST_FRAMING
+    assert row["stage_detail"]["firstFrame"]["reviewRequired"] is True
+    assert _stub_domains["first_frame_enqueue_count"] == 1
 
 
 def test_authorized_first_frame_ignores_confirmation_that_is_no_longer_valid(

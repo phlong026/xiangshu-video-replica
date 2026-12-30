@@ -89,6 +89,7 @@ import {
   listOralVoices,
   listProjectCharacterVersions,
   listProjects,
+  listReplicaPipelineCharacters,
   listReplicaPipelines,
   listSavedGenerationPrompts,
   listSimpleCharacterLibraryPage,
@@ -232,6 +233,23 @@ describe("上传复刻发起契约", () => {
 
 describe("复刻任务列表页结构", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it("上传项目查询场景时传编码后的 project_id，爆款查询不带项目", async () => {
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Response(JSON.stringify({ characters: [] }), {
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await listReplicaPipelineCharacters();
+    await listReplicaPipelineCharacters("project/a");
+
+    const path = "http://127.0.0.1:8000/api/viral/replica-pipelines/characters";
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(path);
+    expect(fetchMock.mock.calls[1]?.[0]).toBe(`${path}?project_id=project%2Fa`);
+  });
 
   it("页响应缺少 items 时在 API 边界拒绝，不让上层误清其他任务", async () => {
     vi.stubGlobal(

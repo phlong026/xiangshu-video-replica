@@ -76,7 +76,13 @@ const {
   })),
   listReplicaPipelineCharacters: vi.fn(async () => ({
     characters: [
-      { characterVersionId: "cv-upload", name: "默认人物", versionNumber: 1 },
+      {
+        characterVersionId: "cv-upload",
+        name: "默认人物",
+        versionNumber: 1,
+        appearanceType: "scene",
+        baseCharacterVersionIds: ["base-upload"],
+      },
     ],
   })),
   fetchReplicaPipeline: vi.fn(async () => ({
@@ -2525,7 +2531,7 @@ describe("V1.4 工作台上传与创作入口", () => {
       });
       useStudio.mockReturnValue(value);
       saveReplicaPreference(value.user.id, "guide-v1", "1");
-      saveReplicaPreference(value.user.id, "short-character", "cv-upload");
+      saveReplicaPreference(value.user.id, "short-character", "base-upload");
       readVideoDuration.mockResolvedValue(duration);
       uploadWorkbenchSourceVideo.mockResolvedValue({
         projectId: "proj-1",
@@ -2542,6 +2548,10 @@ describe("V1.4 工作台上传与创作入口", () => {
       await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
       expect(initiateUploadedReplicaPipeline).not.toHaveBeenCalled();
       expect(confirm.mock.calls[0]?.[0]).toContain(`最高 ${total} 积分`);
+      expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith("proj-1");
+      expect(quoteReplicaTotal).toHaveBeenLastCalledWith(
+        expect.objectContaining({ characterVersionId: "cv-upload" }),
+      );
       confirm.mockReturnValue(true);
       fireEvent.click(entry);
       await waitFor(() =>
@@ -2592,7 +2602,7 @@ describe("V1.4 工作台上传与创作入口", () => {
       });
       useStudio.mockReturnValue(value);
       saveReplicaPreference(value.user.id, "guide-v1", "1");
-      saveReplicaPreference(value.user.id, "short-character", "cv-upload");
+      saveReplicaPreference(value.user.id, "short-character", "base-upload");
       uploadWorkbenchSourceVideo.mockResolvedValue({
         projectId: "proj-recovery",
         assetId: "asset-recovery",

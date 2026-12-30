@@ -273,7 +273,8 @@ class FirstFrameCharacterInputs:
     character_reference_selection_id: str | None = None
     character_version_id: str | None = None
     # Mirrors reference_asset_ids for audit trails: "contact_sheet" /
-    # "source_photo" for simple-upload characters, "legacy_view" otherwise.
+    # "source_photo" for simple-upload characters, "scene_image" for the
+    # approved FRONT_FULL of a scene look, "legacy_view" otherwise.
     reference_asset_roles: list[str] = field(default_factory=list)
 
 
@@ -989,6 +990,17 @@ class ApilioFirstFrameQualityInspector:
                 candidate.content,
             )
         )
+        outfit_rule = f"候选服装要求为：{expected_outfit}"
+        if reference_roles == ["scene_image"]:
+            outfit_rule = (
+                "人物身份、身形、肤色和服装只以场景参考图为准。"
+                "对照候选图与场景参考图中实际可见的服饰，忽略姿态、透视和光照带来的差异。"
+                "服装描述仅作辅助，与图像冲突时以场景参考图为准。"
+                f"服装描述：{json.dumps(expected_outfit, ensure_ascii=False)}。"
+                "源人物与场景人物服装相同也应保留场景造型。不能仅凭同款、同色或相同姿态"
+                "判定服装错误、只换脸或保留原身体。请核对头颈衔接、身形、肤色和肢体，"
+                "有明确的原身体残留或只换脸证据时仍须标记。"
+            )
         content: list[dict[str, object]] = [
             {
                 "type": "text",
@@ -1016,8 +1028,7 @@ class ApilioFirstFrameQualityInspector:
                     "原有工装、随身物品的标识和场景招牌等实物文字不计入 text_detected。"
                     "outfit_match_score 只比对服装款式、配色和配饰类型，不要求出现品牌名"
                     "或文字标识，服饰上没有文字不算不符。"
-                    "候选服装要求为："
-                    f"{expected_outfit}"
+                    f"{outfit_rule}"
                 ),
             },
             {"type": "text", "text": "原视频源画面："},
@@ -1574,11 +1585,20 @@ def apply_selected_scene_look(
     *,
     character_inputs: FirstFrameCharacterInputs,
 ) -> ProjectAppearanceSpec:
-    return _apply_scene_look_snapshot(
+    selected = _apply_scene_look_snapshot(
         appearance,
         character_snapshot=character_inputs.character_snapshot,
         character_version_id=character_inputs.character_version_id,
     )
+    if selected.appearance_source == "SCENE_LOOK":
+        approved_id = _scene_front_full_id(
+            character_inputs.character_snapshot.get("publication_snapshot_json")
+        )
+        if character_inputs.reference_asset_roles != ["scene_image"]:
+            raise stale_first_frame_inputs()
+        if character_inputs.reference_asset_ids != [approved_id]:
+            raise stale_first_frame_inputs()
+    return selected
 
 
 def _apply_scene_look_snapshot(
@@ -1817,13 +1837,15 @@ def quality_retry_prompt(base_prompt: str, issue_codes: list[str], attempt: int)
         "FULL_PERSON_RECONSTRUCTION_INCOMPLETE": (
             "只重构目标人物的全部可见区域，确保头、颈、身体、服装、手脚属于同一人物。"
         ),
-        "OUTFIT_MISMATCH": "服装必须完整符合项目场景造型，不得保留原人物服装。",
+        "OUTFIT_MISMATCH": (
+            "服装必须完整符合指定造型。源人物与目标人物服装相同时，仍按目标造型还原。"
+        ),
         "POSE_CHANGED": "严格恢复源画面人物姿态和动作。",
         "FRAMING_CHANGED": "严格恢复源画面构图、人物位置和画面比例。",
         "SCENE_CHANGED": "严格恢复源画面场景、道具、光线和色调。",
         "ANATOMY_INVALID": "修正手指、四肢、颈部和身体连接，保证真实人体结构。",
         "HEAD_ONLY_REPLACEMENT": "禁止只换脸或只覆盖头部，必须完整重构目标人物的可见区域。",
-        "ORIGINAL_BODY_RETAINED": "不得保留原视频人物的身体、肤色或服装。",
+        "ORIGINAL_BODY_RETAINED": "按目标人物的身形和肤色重构身体，不得沿用原人物身体。",
         "OTHER_PEOPLE_CHANGED": (
             "只替换目标主体，其他人的身份、服装、位置、动作和遮挡关系保持不变。"
         ),
@@ -2636,6 +2658,15 @@ def selected_source_frame_person_count(
     return None
 
 
+def _scene_front_full_id(publication: object) -> str:
+    assets = publication.get("assets_by_view") if isinstance(publication, dict) else None
+    front_full = assets.get("FRONT_FULL") if isinstance(assets, dict) else None
+    asset_id = front_full.get("approved_asset_id") if isinstance(front_full, dict) else None
+    if not isinstance(asset_id, str) or not asset_id.strip():
+        raise stale_first_frame_inputs()
+    return asset_id
+
+
 def effective_reference_asset_ids(
     conn: BusinessConnection,
     *,
@@ -2682,19 +2713,7 @@ def effective_reference_asset_ids(
         persona = None
     constraints = persona.get("appearance_constraints_json") if isinstance(persona, dict) else None
     if isinstance(constraints, dict) and constraints.get("appearance_type") == "scene":
-        snapshot_assets = snapshot.get("assets_by_view") if isinstance(snapshot, dict) else None
-        front_full = (
-            snapshot_assets.get("FRONT_FULL") if isinstance(snapshot_assets, dict) else None
-        )
-        front_full_asset_id = (
-            front_full.get("approved_asset_id") if isinstance(front_full, dict) else None
-        )
-        if isinstance(front_full_asset_id, str) and front_full_asset_id:
-            return [front_full_asset_id], ["scene_image"]
-        # A scene look is already a complete authored appearance. One selected
-        # scene image is sufficient; additional views only add conflicting cues.
-        selected_scene = legacy_selected[:1]
-        return selected_scene, ["scene_image"] * len(selected_scene)
+        return [_scene_front_full_id(snapshot)], ["scene_image"]
     # 原照优先取所选版本冻结的那张：补传新原照发布 V2 后，V1 重做仍应拿到
     # 当年那张 A。冻结字段出现之前发布的版本没有值，回退到身份当前原照。
     source_asset_id = row["version_source_asset_id"] or row["source_asset_id"]
@@ -3292,7 +3311,7 @@ def normalize_prompt(
     )
     primary_subject_contract = (
         f"目标替换对象仅为源画面中承担“{appearance.subject}”角色的主要人物。"
-        "这段源人物描述只用于定位，不沿用原人物的长相、体型或衣着。"
+        "这段源人物描述只用于定位，目标人物的长相、体型和衣着由指定造型决定。"
         "如果画面中有多人，只重构这一名主要人物；"
         "其他人物的身份、服装、数量、位置、动作和遮挡关系均保持不变，"
         "不得把目标人物外观扩散到旁人。"
@@ -3306,6 +3325,7 @@ def normalize_prompt(
             f"将源画面的主要人物完整替换为所选场景形象“{character_name}”。\n"
             "第 1 张源画面提供人物姿态、动作、机位、画幅和主体占比；保留这些空间关系。\n"
             "第 2 张场景参考图是人物身份、服装造型与目标环境的唯一外观依据。"
+            "即使两人服装相同，也要按照场景参考图还原服装。"
             f"{primary_subject_contract}\n"
             "使用场景参考图的背景替换原背景，结合源画面的透视重建自然完整场景；"
             "光照、人物阴影与目标环境一致，不保留与目标场景冲突的原建筑或道具。\n"
@@ -3319,9 +3339,10 @@ def normalize_prompt(
     if appearance.appearance_source == "SCENE_LOOK":
         server_template = (
             f"将第 1 张原视频源画面中的主要人物，替换为用户选中的场景形象“{character_name}”。\n"
-            "第 2 张及后续输入图是同一个已完成造型的场景人物，是唯一外观依据："
+            "第 2 张场景参考图是目标人物的唯一外观依据："
             "完整沿用其面容、发型、肤色、体型、服装、鞋履和配饰。"
-            "不要重新设计服饰，不要保留原视频人物的外貌或衣服。\n"
+            "即使两人服装相同，也要按照场景参考图还原服装。"
+            "完整重构目标人物的身体和肢体连接，不能只换脸。\n"
             f"{primary_subject_contract}\n"
             "原视频源画面只提供人物姿态、动作、位置、朝向、遮挡关系、构图、机位、背景、道具和光照；"
             "这些内容保持不变。将目标形象自然适配原姿态和透视。\n"

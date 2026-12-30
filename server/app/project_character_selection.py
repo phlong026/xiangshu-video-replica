@@ -39,8 +39,9 @@ def list_available_project_character_versions(
     actor: CurrentUser,
     project_id: str,
     character_version_id: str | None = None,
+    owner_only: bool = False,
 ) -> list[ProjectCharacterVersionOption]:
-    can_read_all = actor.role in {"admin", "auditor"}
+    can_read_all = not owner_only and actor.role in {"admin", "auditor"}
     version_rows = conn.execute(
         """
         SELECT
@@ -97,9 +98,9 @@ def list_available_project_character_versions(
         WHERE version.status = 'PUBLISHED'
           AND character_asset.review_status = 'APPROVED'
           AND character_asset.is_published_selection = 1
-          AND (%s::text IS NULL OR version.id = %s)
+          AND version.id = ANY(%s)
         """,
-        (character_version_id, character_version_id),
+        ([str(row["character_version_id"]) for row in version_rows],),
     ).fetchall()
     assets_by_version: dict[str, list[BusinessRow]] = defaultdict(list)
     for row in asset_rows:
@@ -265,6 +266,11 @@ def available_option_from_rows(
         if hashlib.sha256(publication_json.encode()).hexdigest() != publication_hash:
             return None
         publication = decode_object(publication_json)
+        # 新版发布记录把人物设定和审核图一起冻结，防止图片未变、场景设定已被替换。
+        if "persona_snapshot_hash" in publication and publication["persona_snapshot_hash"] != (
+            hashlib.sha256(str(version["persona_snapshot_json"]).encode()).hexdigest()
+        ):
+            return None
         assets_snapshot = publication.get("assets_by_view")
         publication_views = publication.get("required_view_types")
         if (
