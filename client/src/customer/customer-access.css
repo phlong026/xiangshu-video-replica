@@ -62,7 +62,8 @@ button {
     color 180ms ease,
     transform 180ms ease;
 }
-button:not(:disabled):hover {
+/* 工作台和弹窗中的按钮有各自的深色背景与选中态。 */
+button:not(:disabled):hover:where(:not(.studio-shell *, .studio-dialog *)) {
   background: var(--accent-strong);
 }
 button:not(:disabled):active {
@@ -99,6 +100,45 @@ select {
 input:focus {
   border-color: #e0a83f;
   outline: 2px solid rgba(224, 168, 63, 0.2);
+}
+.session-conflict-dialog {
+  width: min(520px, calc(100% - 32px));
+  margin: clamp(24px, 16vh, 160px) auto;
+  padding: clamp(20px, 3vw, 32px);
+  border: 1px solid #756038;
+  border-radius: 14px;
+  background: #17181b;
+  overflow-wrap: anywhere;
+}
+.session-conflict-dialog h1 {
+  margin: 0 0 20px;
+  font-size: var(--font-title);
+}
+.session-conflict-dialog p {
+  margin: 0 0 10px;
+  line-height: 1.7;
+}
+.session-conflict-dialog .lease-info,
+.session-conflict-dialog .slot-info {
+  color: #a2a5ad;
+}
+.session-conflict-dialog .action-message {
+  margin-top: 20px;
+}
+.session-conflict-dialog .dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 12px;
+  margin-top: 24px;
+}
+.session-conflict-dialog .btn-secondary {
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  background: transparent;
+}
+.session-conflict-dialog .btn-secondary:hover {
+  background: var(--line);
 }
 @keyframes upload-pulse {
   from {
@@ -629,11 +669,14 @@ button.danger-button:not(:disabled):hover {
 }
 .recharge-dialog__panel {
   display: grid;
-  width: min(1100px, 100%);
-  gap: 24px;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(960px, 100%);
+  max-height: calc(100dvh - 56px);
+  overflow-y: auto;
+  gap: 18px;
   border: 1px solid #3f3525;
   border-radius: 18px;
-  padding: 32px;
+  padding: 24px;
   background: #121216;
   box-shadow: 0 28px 90px rgba(0, 0, 0, 0.62);
 }
@@ -650,7 +693,8 @@ button.danger-button:not(:disabled):hover {
 }
 .recharge-dialog__chooser {
   display: grid;
-  gap: 22px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
 }
 .recharge-dialog__chooser > p {
   margin: 0;
@@ -1130,11 +1174,11 @@ button.table-action-button--danger {
     padding: 16px;
   }
   .recharge-dialog {
-    align-items: start;
     padding: 14px;
   }
   .recharge-dialog__panel {
-    padding: 18px;
+    max-height: calc(100dvh - 28px);
+    padding: 16px;
   }
   .recharge-dialog__presets,
   .recharge-dialog__packages,
@@ -1144,7 +1188,37 @@ button.table-action-button--danger {
   }
   .recharge-dialog__custom {
     gap: 14px;
-    padding: 18px;
+    padding: 14px;
+  }
+  .recharge-dialog .recharge-dialog__packages > .recharge-package-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 12px;
+    text-align: left;
+  }
+  .recharge-dialog .recharge-package-card__head {
+    justify-content: flex-start;
+  }
+  .recharge-dialog .recharge-package-card__tier {
+    font-size: 16px;
+  }
+  .recharge-dialog .recharge-package-card__badge {
+    position: static;
+  }
+  .recharge-dialog .recharge-package-card__price {
+    grid-column: 2;
+    grid-row: 1;
+    margin: 0;
+    font-size: 20px;
+  }
+  .recharge-dialog .recharge-package-card__credits {
+    font-size: 14px;
+  }
+  .recharge-dialog .recharge-package-card__benefit,
+  .recharge-dialog .recharge-package-card__note {
+    grid-column: 1 / -1;
+    padding-top: 6px;
   }
   .recharge-dialog__checkout {
     align-items: stretch;
@@ -1246,7 +1320,7 @@ button.table-action-button--danger {
 .customer-announcements {
   display: grid;
   gap: 8px;
-  padding: 10px 14px 0;
+  padding: 12px var(--uc-gutter, 16px) 0;
 }
 
 .customer-announcement {
@@ -1269,6 +1343,7 @@ button.table-action-button--danger {
 .customer-announcement__head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -1278,9 +1353,10 @@ button.table-action-button--danger {
 
 .customer-announcement__head button {
   margin-left: auto;
+  flex-shrink: 0;
 }
 
-.customer-announcement__body {
+.customer-announcement .customer-announcement__body {
   display: block;
   width: 100%;
 
@@ -1288,8 +1364,12 @@ button.table-action-button--danger {
   padding: 0;
   border: 0;
   background: none;
-  color: var(--text-muted, #a49e95);
+  color: #d1c8bb;
   font: inherit;
   text-align: left;
   cursor: pointer;
+}
+.customer-announcement .customer-announcement__body:hover:not(:disabled) {
+  background: none;
+  color: #f3eee6;
 }

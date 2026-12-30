@@ -52,6 +52,7 @@ export function Icon({ name, size = 22 }: { name: string; size?: number }) {
     share:
       "M18 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM6 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Zm12 7a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM8.6 13.5l6.8 4M15.4 6.5l-6.8 4",
     download: "M12 2v14m-5-5 5 5 5-5M3 16v6h18v-6",
+    menu: "M3 5h18M3 12h18M3 19h18",
     more: "M4 12h1m6 0h1m6 0h1",
     refresh: "M21 8V2l-3 3A9 9 0 1 0 3 18m18-10h-6",
     clock: "M12 6v7l4 2M2 12a10 10 0 1 0 20 0 10 10 0 0 0-20 0",

@@ -1892,8 +1892,8 @@ export function ViralCard({
   const { review, navigate, notify, openLive } = useStudio();
   const playerRef = useRef<HTMLVideoElement | null>(null);
   const [downloadBusy, setDownloadBusy] = useState(false);
-  // 一键复刻爆款按钮常驻（用户拍板 2026-11-15）：按时长在详情页意图里分流
-  // ——≤30s 走 AI 视频复刻，>30s 走数字人口播路线，不再按门槛隐藏入口。
+  const replicateLabel =
+    detailReturnTo === "workbench" ? "一键复刻" : "一键复刻爆款";
   const { playback, play, retry, markFailed, activate } = useViralPlayback(
     video,
     active,
@@ -1995,11 +1995,10 @@ export function ViralCard({
             不再被下方文字撑出参差；统计来源元数据行整体取消。body 只留按钮
             区，等宽两列。 */}
         <div className="content-card-actions">
-          {/* 一键复刻爆款=卡片主 CTA，常驻按时长分流：≤30s 直接 AI 视频复刻，
-              >30s 直接数字人口播路线（详见详情页意图消费）。 */}
+          {/* 复刻入口常驻，详情页按时长分流到 AI 视频复刻或数字人口播。 */}
           <Button
             variant="primary"
-            aria-label={`一键复刻爆款：${video.title}`}
+            aria-label={`${replicateLabel}：${video.title}`}
             onClick={() => {
               navigate("viral-detail", {
                 selectedVideoId: video.id,
@@ -2009,7 +2008,7 @@ export function ViralCard({
               persistViralDetailUrl(video);
             }}
           >
-            一键复刻爆款
+            {replicateLabel}
           </Button>
           {video.platformKey && video.nativeId ? (
             <Button
@@ -3390,23 +3389,23 @@ export function MaterialsPage() {
           <h1>素材库</h1>
           <p className="le-sub">平台统一提供的培训课程、示例资料与文档链接。</p>
         </div>
+        <div className="content-material-toolbar">
+          <input
+            aria-label="搜索素材"
+            className="content-material-search"
+            onChange={(event) => {
+              setSearch(event.target.value);
+              setPage(1);
+            }}
+            placeholder="搜索标题、描述、标签"
+            type="search"
+            value={search}
+          />
+          {!loading ? (
+            <span className="content-material-total">共 {total} 个素材</span>
+          ) : null}
+        </div>
       </header>
-      <div className="content-material-toolbar">
-        <input
-          aria-label="搜索素材"
-          className="content-material-search"
-          onChange={(event) => {
-            setSearch(event.target.value);
-            setPage(1);
-          }}
-          placeholder="搜索标题、描述、标签"
-          type="search"
-          value={search}
-        />
-        {!loading ? (
-          <span className="content-material-total">共 {total} 个素材</span>
-        ) : null}
-      </div>
       {tagFacet.length > 0 ? (
         <fieldset
           className="content-material-tags"

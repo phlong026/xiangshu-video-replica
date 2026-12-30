@@ -6337,6 +6337,7 @@ export function OralPage() {
     navigate(page, { returnTo: "oral", selectedPersonId: state.draft.ipId });
   return (
     <section className="creation-page creation-oral oral-composer">
+      <CreationNavigation />
       <header className="creation-heading creation-heading-back">
         <Button
           variant="quiet"
@@ -6349,7 +6350,6 @@ export function OralPage() {
           <p>选好视频分身和自己的声音，让文案成为新口播。</p>
         </div>
       </header>
-      <CreationNavigation />
       <OralJourney step={journeyStep} done={journeyDone} />
       <div className="oral-composer-grid">
         <Panel className="oral-source-panel">

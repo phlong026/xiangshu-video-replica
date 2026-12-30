@@ -1720,6 +1720,16 @@ describe("V1.4 工作台首页爆款精选", () => {
       "精选视频 1",
       "精选视频 5",
     ]);
+    const replicate = within(panel).getByRole("button", {
+      name: "一键复刻：精选视频 2",
+    });
+    expect(replicate).toHaveTextContent(/^一键复刻$/);
+    fireEvent.click(replicate);
+    expect(value.navigate).toHaveBeenCalledWith("viral-detail", {
+      selectedVideoId: videos[1].id,
+      returnTo: "workbench",
+      viralReplicateIntent: true,
+    });
     // 点标题进详情，返回目标为工作台。
     fireEvent.click(within(panel).getByRole("button", { name: "精选视频 2" }));
     expect(value.navigate).toHaveBeenCalledWith("viral-detail", {

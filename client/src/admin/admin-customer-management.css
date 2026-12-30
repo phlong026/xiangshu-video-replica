@@ -78,9 +78,6 @@
   overflow-wrap: anywhere;
   padding: 12px 8px;
 }
-.customers-table :is(th, td):first-child {
-  width: 23%;
-}
 .customers-table td small {
   display: block;
   margin-top: 5px;
@@ -109,9 +106,6 @@
 .admin-shell--control .customer-detail-title h1 {
   overflow-wrap: anywhere;
   font-size: 24px;
-}
-.admin-shell--control .customer-detail-kpis {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 .customer-detail-kpis article {
   min-width: 0;
@@ -155,9 +149,6 @@
   border: 1px solid #38362e;
 }
 @media (max-width: 1200px) {
-  .admin-shell--control .customer-detail-kpis {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
   .admin-shell--control .admin-workspace .customers-table {
     font-size: 11px;
   }
@@ -240,7 +231,7 @@
   align-items: center;
   gap: 12px 16px;
   padding: 12px 0;
-  border-top: 1px solid var(--admin-border, #e5e7eb);
+  border-top: 1px solid var(--admin-line);
 }
 
 .admin-feature-switch > div {
@@ -257,8 +248,8 @@
   width: min(520px, 100vw);
   padding: 20px;
   overflow-y: auto;
-  background: var(--admin-surface, #fff);
-  border-left: 1px solid var(--admin-border, #e5e7eb);
+  background: var(--admin-panel-raised);
+  border-left: 1px solid var(--admin-line);
   box-shadow: -8px 0 24px rgba(15, 23, 42, 0.12);
 }
 
@@ -294,7 +285,8 @@
 /* 顶栏全局搜索：输入框 + 结果下拉，挂在顶栏会话区左侧。 */
 .admin-global-search {
   position: relative;
-  display: block;
+  flex: 1;
+  min-width: 0;
 }
 
 .admin-global-search__form {
@@ -304,13 +296,30 @@
 }
 
 .admin-global-search input {
-  width: 240px;
-  max-width: 40vw;
+  width: clamp(140px, 18vw, 260px);
+  min-width: 0;
+  height: 38px;
+  border: 1px solid var(--admin-line);
+  border-radius: 7px;
+  padding: 0 10px;
+  color: var(--admin-text);
+  background: var(--admin-sidebar);
+}
+
+@media (max-width: 760px) {
+  .admin-global-search input {
+    width: 100%;
+  }
 }
 
 .admin-global-search__message {
-  font-size: 12px;
-  color: var(--admin-muted, #6b7280);
+  position: absolute;
+  top: 100%;
+  left: 0;
+  padding: 6px 10px;
+  background: var(--admin-panel-raised);
+  font-size: var(--font-caption);
+  color: var(--admin-muted);
 }
 
 .admin-global-search__results {
@@ -318,14 +327,16 @@
   top: calc(100% + 4px);
   left: 0;
   z-index: 40;
-  min-width: 280px;
+  width: min(360px, 90vw);
+  max-height: 52dvh;
+  overflow: auto;
   margin: 0;
   padding: 4px;
   list-style: none;
-  background: var(--admin-surface, #fff);
-  border: 1px solid var(--admin-border, #e5e7eb);
+  background: var(--admin-panel-raised);
+  border: 1px solid var(--admin-line);
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
 }
 
 .admin-global-search__results button {
