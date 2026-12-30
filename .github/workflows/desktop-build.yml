@@ -28,6 +28,8 @@ on:
 permissions:
   contents: read
 
+# 运维备忘（2026-12-30 2.6.24 续）：run 52776288605 中 Build macos-x86_64 同样 0 steps
+# cancelled（arm64 成功）；同批 macos runner 持续抖动，再次按路径①重触发。
 # 运维备忘（2026-12-30 2.6.24）：push main 触发 run 52769584880 中 Build macos-arm64
 # 在任何 step 开始前被 cancelled（0 steps，同备忘所述 hosted macOS runner 抖动），
 # PAT 无 actions:write rerun 403，按上方恢复路径①重推本文件小提交重跑三平台。
