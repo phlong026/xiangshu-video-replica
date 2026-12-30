@@ -1081,13 +1081,13 @@ export function WorkbenchPage() {
           )}
         </div>
       </div>
-      {/* 两列工作台：左侧爆款精选（复用二级页卡片），右侧我的成片。
+      {/* 两列工作台：左侧爆款精选，右侧我的成片和常用工具。
           爆款池与成片空态均对未登录访客可见；未登录的点击由 requireLogin 引导。 */}
       <div className="studio-home-split">
         <ViralRecommendations />
         <WorkbenchWorks key={`${review}:${accountId}`} />
+        <WorkbenchTools key={`tools:${review}:${accountId}`} />
       </div>
-      <WorkbenchTools key={`tools:${review}:${accountId}`} />
     </section>
   );
 }
@@ -1106,7 +1106,7 @@ function WorkbenchTools() {
   const { navigate, patchState, discardSavedDraft } = useStudio();
   return (
     <section
-      className="studio-home-tools"
+      className="studio-panel studio-home-tools"
       aria-labelledby="studio-home-tools-title"
     >
       <div className="studio-home-section-heading">
@@ -1187,7 +1187,11 @@ const TaskRow = memo(function TaskRow({
       <td>
         <div className="studio-task-name">
           {task.poster ? (
-            <VideoPreview className="studio-task-thumb" poster={task.poster} />
+            <VideoPreview
+              className="studio-task-thumb"
+              fitContainer
+              poster={task.poster}
+            />
           ) : (
             <span aria-hidden="true" className="studio-task-thumb is-empty">
               <Icon name="video" size={16} />
@@ -2365,11 +2369,13 @@ export function TaskDetailPage() {
   };
   return (
     <section className="studio-task-detail">
-      <h1>任务详情与结果</h1>
-      <Button onClick={() => navigate(state.returnTo ?? "tasks")}>
-        <Icon name="back" />
-        返回任务中心
-      </Button>
+      <div className="studio-task-heading">
+        <h1>任务详情与结果</h1>
+        <Button onClick={() => navigate(state.returnTo ?? "tasks")}>
+          <Icon name="back" />
+          返回任务中心
+        </Button>
+      </div>
       <header>
         <h2>{task.title}</h2>
         <span className="studio-tag">{task.type}</span>

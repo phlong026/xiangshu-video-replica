@@ -346,6 +346,78 @@ def test_worker_order_and_limit_even_after_drive_failure(worker_cycle, monkeypat
     assert calls == ["prompt", _CLAIMS[0], "logged"]
 
 
+@pytest.mark.parametrize(
+    ("outcome", "limit", "claims", "imported"),
+    [
+        ("advanced", 1, 1, False),
+        ("advanced", 2, 2, False),
+        ("advanced", 4, 3, True),
+        ("waiting", 1, 3, True),
+        ("retrying", 2, 1, True),
+        ("suspended", 2, 1, True),
+        ("failed", 2, 1, True),
+    ],
+)
+def test_pipeline_yields_to_import_within_limit(
+    worker_cycle, monkeypatch, outcome, limit, claims, imported
+):
+    run, calls, pending, active = worker_cycle
+    monkeypatch.setattr(generation_worker, "_input_work", lambda: (False, True))
+    pending["acquire_viral_import_task"] = "import"
+
+    def acquire(conn, *, worker_id):
+        assert active and worker_id == "worker"
+        calls.append("pipeline")
+        return SimpleNamespace(status=replica_pipeline.STATUS_ANALYZING, sequence=len(calls))
+
+    def drive(conn, lease):
+        assert active and lease.sequence == len(calls)
+        return outcome
+
+    def publish(lease, storage):
+        assert not active and lease == "import"
+        calls.append("imported")
+
+    monkeypatch.setattr(replica_pipeline, "acquire_replica_pipeline", acquire)
+    monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", drive)
+    monkeypatch.setattr(generation_worker, "_run_viral_import", publish)
+    assert run(limit) == limit
+    assert calls == ["pipeline"] * claims + ([_CLAIMS[1], "imported"] if imported else [])
+
+
+def test_waiting_pipeline_does_not_hide_next_ready_lease(worker_cycle, monkeypatch):
+    run, calls, _, _ = worker_cycle
+    leases = iter(["waiting", "advanced"])
+
+    def acquire(conn, *, worker_id):
+        lease = next(leases)
+        calls.append(lease)
+        return SimpleNamespace(status=replica_pipeline.STATUS_ANALYZING, outcome=lease)
+
+    monkeypatch.setattr(replica_pipeline, "acquire_replica_pipeline", acquire)
+    monkeypatch.setattr(
+        generation_worker, "_drive_replica_pipeline", lambda conn, lease: lease.outcome
+    )
+    assert run(1) == 1
+    assert calls == ["prompt", "waiting", "advanced"]
+
+
+def test_waiting_pipeline_does_not_trigger_another_scan(worker_cycle, monkeypatch):
+    run, calls, pending, _ = worker_cycle
+    pending[_CLAIMS[0]] = SimpleNamespace(status=replica_pipeline.STATUS_ANALYZING)
+    monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", lambda *_: "waiting")
+    assert run() == 0
+    assert calls == ["prompt", _CLAIMS[0], *_CLAIMS]
+
+
+def test_draining_pipeline_keeps_its_turn_before_child_cancellation(worker_cycle, monkeypatch):
+    run, calls, pending, _ = worker_cycle
+    pending[_CLAIMS[0]] = SimpleNamespace(status=replica_pipeline.STATUS_DRAINING)
+    monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", lambda *_: "waiting")
+    assert run(1) == 1
+    assert calls == ["prompt", _CLAIMS[0]]
+
+
 def test_empty_inputs_do_not_skip_video_or_preclaim_follow_up(worker_cycle, monkeypatch):
     run, calls, pending, _ = worker_cycle
     monkeypatch.setattr(generation_worker, "_input_work", lambda: (False, False))
@@ -355,15 +427,27 @@ def test_empty_inputs_do_not_skip_video_or_preclaim_follow_up(worker_cycle, monk
     assert calls == ["claim_oral_work", "acquire_generation_work"]
 
 
-def test_pipeline_drive_makes_import_available_before_video(worker_cycle, monkeypatch):
+@pytest.mark.parametrize(
+    ("status", "platform", "claims"),
+    [
+        (replica_pipeline.STATUS_ENQUEUED, "douyin", 1),
+        (replica_pipeline.STATUS_ENQUEUED, "upload", 2),
+        (replica_pipeline.STATUS_IMPORTING, "upload", 1),
+        (replica_pipeline.STATUS_COMPOSING, "douyin", 1),
+    ],
+)
+def test_pipeline_hands_off_to_child_before_next_poll(
+    worker_cycle, monkeypatch, status, platform, claims
+):
     run, calls, pending, active = worker_cycle
     monkeypatch.setattr(generation_worker, "_input_work", lambda: (False, True))
-    pending[_CLAIMS[0]] = object()
+    pending[_CLAIMS[0]] = SimpleNamespace(status=status, platform=platform)
     pending["acquire_generation_work"] = object()
 
     def drive(*args):
         assert active
         pending["acquire_viral_import_task"] = "import"
+        return "advanced"
 
     def imported(lease, storage):
         assert not active and lease == "import"
@@ -372,7 +456,7 @@ def test_pipeline_drive_makes_import_available_before_video(worker_cycle, monkey
     monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", drive)
     monkeypatch.setattr(generation_worker, "_run_viral_import", imported)
     assert run(2) == 2
-    assert calls == [*_CLAIMS[:2], "imported"]
+    assert calls == [_CLAIMS[0]] * claims + [_CLAIMS[1], "imported"]
     assert set(pending) == {"acquire_generation_work"}
 
 

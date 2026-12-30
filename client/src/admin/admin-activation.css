@@ -76,9 +76,18 @@
 }
 
 .activation-filter-archived {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: var(--admin-muted);
   font-size: var(--font-caption);
-  white-space: nowrap;
+}
+
+.activation-filter-archived input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  accent-color: var(--admin-gold);
 }
 
 .activation-list-footer {
@@ -103,6 +112,10 @@
   .activation-code-list-header {
     align-items: flex-start;
     flex-direction: column;
+  }
+
+  .activation-device-filters .activation-filter-archived {
+    flex-basis: 100%;
   }
 
   .activation-device-filters {

@@ -1,13 +1,15 @@
 /* 长视频复刻提示词页：结果三面板 + 进度态。令牌沿用全局 --studio-* 变量。 */
 
 .long-replica {
+  padding: 16px var(--studio-gutter) 28px;
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
 .long-replica-head {
-  align-items: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
   display: flex;
   gap: 16px;
   justify-content: space-between;
@@ -80,7 +82,7 @@
 }
 
 .long-replica-block__empty {
-  color: var(--studio-text-secondary, #888);
+  color: var(--studio-muted);
   margin: 0;
 }
 
@@ -99,7 +101,7 @@
 }
 
 .long-replica-script__time {
-  color: var(--studio-text-secondary, #888);
+  color: var(--studio-muted);
   flex: none;
   font-variant-numeric: tabular-nums;
 }
@@ -117,7 +119,7 @@
 }
 
 .long-replica-summary__row dt {
-  color: var(--studio-text-secondary, #888);
+  color: var(--studio-muted);
   flex: none;
   width: 64px;
 }
@@ -138,7 +140,10 @@
 
 .long-replica-dropzone {
   align-items: center;
-  border: 1px dashed var(--studio-border, #d9d9d9);
+  justify-content: center;
+  min-height: clamp(268px, 42vh, 460px);
+  background: var(--studio-panel);
+  border: 1px dashed #5e513a;
   border-radius: 12px;
   display: flex;
   flex-direction: column;
@@ -156,13 +161,15 @@
 }
 
 .long-replica-dropzone__title {
-  color: var(--studio-text-secondary, #666);
+  color: var(--studio-text);
   font-size: 15px;
   margin: 0;
 }
 
 .long-replica-dropzone__hint {
-  color: var(--studio-text-secondary, #888);
+  max-width: 520px;
+  line-height: 1.7;
+  color: var(--studio-muted);
   font-size: 13px;
   margin: 0;
 }
@@ -196,7 +203,9 @@
 }
 
 .long-replica-history__panel {
-  background: var(--studio-surface, #fff);
+  background: var(--studio-panel);
+  border: 1px solid var(--studio-border);
+  color: var(--studio-text);
   border-radius: 12px;
   display: flex;
   flex-direction: column;
@@ -239,7 +248,7 @@
 }
 
 .long-replica-history__meta {
-  color: var(--studio-text-secondary, #666);
+  color: var(--studio-muted);
   font-size: 13px;
 }
 
@@ -267,7 +276,7 @@
 }
 
 .long-replica-shots th {
-  color: var(--studio-text-secondary, #888);
+  color: var(--studio-muted);
   font-weight: 600;
   white-space: nowrap;
 }

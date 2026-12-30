@@ -338,6 +338,14 @@
   }
 }
 @media (max-width: 600px) {
+  .oral-composer .oral-source-panel,
+  .oral-composer .oral-script-panel {
+    padding: 14px;
+  }
+  .oral-journey li {
+    padding: 12px 6px;
+    grid-template-columns: 18px 1fr;
+  }
   .oral-journey small {
     display: none;
   }

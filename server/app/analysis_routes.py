@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -610,12 +611,22 @@ def update_analysis_shots(
             project_id=str(row["project_id"]),
             action="shot_card.update",
         )
-        payload = json.loads(str(row["payload_json"]))
         try:
-            shots = validate_shot_cards(
-                request.shots,
-                duration_seconds=float(payload["analysis"]["duration_seconds"]),
-            )
+            payload = json.loads(str(row["payload_json"]))
+            raw_duration = payload["analysis"]["duration_seconds"]
+            duration = float(raw_duration)
+            if isinstance(raw_duration, bool) or not math.isfinite(duration) or duration <= 0:
+                raise ValueError("invalid analysis duration")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "ANALYSIS_DURATION_MISSING",
+                    "message": "拆解结果缺少有效时长，请重新拆解。",
+                },
+            ) from exc
+        try:
+            shots = validate_shot_cards(request.shots, duration_seconds=duration)
         except ValidationError as exc:
             raise HTTPException(
                 status_code=422,

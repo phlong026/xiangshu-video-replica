@@ -1179,33 +1179,9 @@ def _read_generation_source(
     return str(source_asset_id), source_asset
 
 
-def regenerate_simple_character_contact_sheet(
-    conn: BusinessConnection,
-    *,
-    actor: CurrentUser,
-    identity_id: str,
-    storage: StorageAdapter,
-    image_provider: ImageProvider | None = None,
-    prepared_generation: PreparedSimpleCharacterGeneration | None = None,
-    source_content_override: bytes | None = None,
-    source_asset_id_override: str | None = None,
-    before_commit: Callable[[SimpleCharacterRegenerationResult], None] | None = None,
-) -> SimpleCharacterRegenerationResult:
-    """Re-run the single-photo five-view generation and publish a new version.
-
-    The character library's “重新生成五视图” action: read the identity's
-    original source photo, re-render the contact sheet with the same
-    identity-preserve prompt, and publish it as the next version under the
-    same persona. The previously published version is left untouched so
-    projects already bound to it keep working (their reference selections
-    stay valid), while the library preview switches to the new version
-    immediately because it always shows the latest published version.
-    """
-    identity = _require_existing_identity(conn, actor, identity_id, scene=False)
-    source_asset_id, source_asset = _read_generation_source(
-        conn, identity, source_asset_id_override, scene=False
-    )
-
+def require_regeneration_baseline(
+    conn: BusinessConnection, identity_id: str
+) -> tuple[str, BusinessRow]:
     personas = conn.execute(
         """
         SELECT id, appearance_constraints_json
@@ -1245,6 +1221,37 @@ def regenerate_simple_character_contact_sheet(
             "SIMPLE_CHARACTER_VERSION_MISSING",
             "人物没有可用的角色版本，请重新创建。",
         )
+    return persona_id, baseline
+
+
+def regenerate_simple_character_contact_sheet(
+    conn: BusinessConnection,
+    *,
+    actor: CurrentUser,
+    identity_id: str,
+    storage: StorageAdapter,
+    image_provider: ImageProvider | None = None,
+    prepared_generation: PreparedSimpleCharacterGeneration | None = None,
+    source_content_override: bytes | None = None,
+    source_asset_id_override: str | None = None,
+    before_commit: Callable[[SimpleCharacterRegenerationResult], None] | None = None,
+) -> SimpleCharacterRegenerationResult:
+    """Re-run the single-photo five-view generation and publish a new version.
+
+    The character library's “重新生成五视图” action: read the identity's
+    original source photo, re-render the contact sheet with the same
+    identity-preserve prompt, and publish it as the next version under the
+    same persona. The previously published version is left untouched so
+    projects already bound to it keep working (their reference selections
+    stay valid), while the library preview switches to the new version
+    immediately because it always shows the latest published version.
+    """
+    identity = _require_existing_identity(conn, actor, identity_id, scene=False)
+    source_asset_id, source_asset = _read_generation_source(
+        conn, identity, source_asset_id_override, scene=False
+    )
+
+    persona_id, baseline = require_regeneration_baseline(conn, identity_id)
 
     if source_content_override is None:
         source_content_override = _read_original(storage, source_asset)

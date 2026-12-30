@@ -2,6 +2,7 @@
    （--line / --panel / --font-*），卡片式列表避免把表格塞进个人中心。 */
 .sub-accounts-page {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   border: 1px solid var(--line);
   border-radius: 14px;
@@ -28,12 +29,19 @@
 }
 .sub-accounts-page__create label {
   display: grid;
+  min-width: 0;
   gap: 8px;
   color: #aaa297;
   font-size: var(--font-label);
 }
 .sub-accounts-page__create input {
   width: 100%;
+}
+.sub-accounts-page__create button,
+.sub-account-modal__actions button:first-child {
+  min-height: 44px;
+  background: var(--uc-gold);
+  color: #17130b;
 }
 .sub-accounts-list {
   display: grid;
@@ -44,7 +52,10 @@
 }
 .sub-account-card {
   display: grid;
-  grid-template-columns: minmax(160px, 1fr) minmax(150px, auto) auto auto;
+  grid-template-columns: minmax(130px, 1fr) minmax(160px, 1.5fr) auto minmax(
+      0,
+      2fr
+    );
   align-items: center;
   gap: 16px;
   border: 1px solid var(--line);
@@ -76,6 +87,7 @@
 }
 .sub-account-card__quota {
   display: grid;
+  min-width: 0;
   gap: 6px;
   color: #aaa297;
   font-size: var(--font-caption);
@@ -119,10 +131,13 @@
   color: #91deb4;
 }
 .sub-account-card__actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
   gap: 8px;
+}
+.sub-account-card__actions button {
+  border-color: var(--line);
+  padding-inline: 4px;
 }
 .sub-account-card__actions button.is-danger:hover {
   color: #f2a3a3;
@@ -259,6 +274,7 @@
 }
 .sub-account-modal__panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   width: min(640px, 100%);
   max-height: 80vh;
@@ -320,8 +336,63 @@
   color: #cfc8bd;
   font-size: var(--font-caption);
 }
+.sub-account-modal input[type="checkbox"] {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--uc-gold);
+}
 .sub-account-modal__actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+@media (max-width: 1160px) {
+  .sub-accounts-page__create {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sub-accounts-page__create button,
+  .sub-account-card__actions {
+    grid-column: 1 / -1;
+  }
+  .sub-account-card {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
+}
+
+@media (max-width: 760px) {
+  .sub-accounts-page,
+  .sub-account-card,
+  .sub-accounts-page__create,
+  .sub-accounts-chart,
+  .sub-account-modal__panel {
+    padding: 14px;
+    gap: 12px;
+  }
+  .sub-accounts-page__create,
+  .sub-account-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sub-accounts-kpis,
+  .sub-account-permission-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .sub-accounts-kpis article {
+    padding: 10px;
+    overflow-wrap: anywhere;
+  }
+  .sub-account-card__actions {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .sub-account-bar-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
+  .sub-account-modal {
+    padding: 16px;
+  }
 }

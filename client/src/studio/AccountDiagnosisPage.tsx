@@ -363,36 +363,38 @@ export function AccountDiagnosisPage() {
     <section className="studio-home diag-page">
       <h2 className="studio-home-page-title">账号诊断</h2>
 
-      <div className="diag-intro">
-        <p>
-          粘贴你的抖音主页链接（或抖音号），系统会拉取主页与近期作品， 从
-          <strong>
-            基础画像、内容生产力、互动健康度、内容质量、内容趋势、粉丝质量
-          </strong>
-          六个维度打分，并给出优先修复清单。
-        </p>
-        {availabilityText ? (
-          <span className="diag-availability">{availabilityText}</span>
-        ) : null}
-      </div>
+      <div className="diag-compose">
+        <div className="diag-intro">
+          <p>
+            粘贴你的抖音主页链接（或抖音号），系统会拉取主页与近期作品， 从
+            <strong>
+              基础画像、内容生产力、互动健康度、内容质量、内容趋势、粉丝质量
+            </strong>
+            六个维度打分，并给出优先修复清单。
+          </p>
+          {availabilityText ? (
+            <span className="diag-availability">{availabilityText}</span>
+          ) : null}
+        </div>
 
-      <div className="diag-input-row">
-        <input
-          aria-label="抖音账号链接或抖音号"
-          placeholder="粘贴 https://www.douyin.com/user/... 或输入抖音号"
-          value={input}
-          onChange={(event) => setInput(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !loading) void submit();
-          }}
-        />
-        <Button
-          variant="primary"
-          disabled={loading}
-          onClick={() => void submit()}
-        >
-          {loading ? "正在诊断…" : "开始诊断"}
-        </Button>
+        <div className="diag-input-row">
+          <input
+            aria-label="抖音账号链接或抖音号"
+            placeholder="粘贴 https://www.douyin.com/user/... 或输入抖音号"
+            value={input}
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !loading) void submit();
+            }}
+          />
+          <Button
+            variant="primary"
+            disabled={loading}
+            onClick={() => void submit()}
+          >
+            {loading ? "正在诊断…" : "开始诊断"}
+          </Button>
+        </div>
       </div>
 
       {loading ? (
@@ -567,10 +569,10 @@ export function AccountDiagnosisPage() {
                       ) : null}
                       {work.title || "（无标题）"}
                     </td>
-                    <td>{formatCount(work.digg)}</td>
-                    <td>{formatCount(work.comment)}</td>
-                    <td>{formatCount(work.share)}</td>
-                    <td>{formatCount(work.collect)}</td>
+                    <td data-label="点赞">{formatCount(work.digg)}</td>
+                    <td data-label="评论">{formatCount(work.comment)}</td>
+                    <td data-label="分享">{formatCount(work.share)}</td>
+                    <td data-label="收藏">{formatCount(work.collect)}</td>
                     <td>
                       {work.recommended ? (
                         <Button

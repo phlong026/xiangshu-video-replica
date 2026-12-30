@@ -41,6 +41,7 @@ from app.first_frames import (
     ImageProvider,
     ImageProviderFailed,
     ImageProviderResultUnusable,
+    QualityInspectionAuthenticationFailed,
     RetryableImageProviderFailed,
     StoredFirstFrameCandidates,
     complete_first_frame_generation,
@@ -61,6 +62,7 @@ from app.simple_character import (
     create_simple_scene_look,
     prepare_simple_character_generation,
     regenerate_simple_character_contact_sheet,
+    require_regeneration_baseline,
     stage_simple_character_creation,
 )
 from app.storage import (
@@ -980,13 +982,19 @@ def record_image_task_provider(
     model: str,
 ) -> None:
     """Persist the selected provider before any paid image call can begin."""
+    columns = "result_json"
+    if table == "character_sheet_tasks":
+        columns += ", operation, identity_id"
     current = conn.execute(
-        f"SELECT result_json FROM {table} WHERE id = %s AND status = 'RUNNING' AND "
+        f"SELECT {columns} FROM {table} WHERE id = %s AND status = 'RUNNING' AND "
         "locked_by = %s AND attempt = %s",
         (lease.id, lease.worker_id, lease.attempt),
     ).fetchone()
     if current is None:
         raise RuntimeError("image task lease was lost")
+    if table == "character_sheet_tasks" and current["operation"] == "REGENERATE":
+        # 在付费前拦截缺失的基础版本，发布时仍需复核出图期间的变更。
+        require_regeneration_baseline(conn, str(current["identity_id"]))
     payload: dict[str, object] = {}
     if current["result_json"] is not None:
         try:
@@ -1566,11 +1574,17 @@ def inspect_character_sheet_task(
     except (FirstFrameQualityInspectorFailed, ImageProviderFailed) as exc:
         # 生图已经成功返回。质检通道的超时、429、尺寸限制或非法 JSON 都是
         # 独立的确定性失败，绝不能伪装成生图提交未知后自动重发付费请求。
+        message = "人物五视图质检服务暂不可用，本次结果未发布，请重新生成。"
+        if isinstance(exc, QualityInspectionAuthenticationFailed):
+            message = (
+                "人物五视图质检服务认证失败，本次结果未发布。"
+                "请联系管理员核查质检服务配置和模型权限。"
+            )
         raise HTTPException(
             status_code=502,
             detail={
                 "code": "CHARACTER_SHEET_QUALITY_UNAVAILABLE",
-                "message": "人物五视图质检服务暂不可用，本次结果未发布，请重新生成。",
+                "message": message,
                 "failure_kind": "definitive",
             },
         ) from exc

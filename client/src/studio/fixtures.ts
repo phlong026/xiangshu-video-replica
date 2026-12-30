@@ -316,6 +316,8 @@ export function createReviewData(): StudioData {
       type: "数字人口播",
       status: "running",
       progress: 68,
+      progressStep: 3,
+      progressTotal: 5,
       submitted: "今天 09:30",
       poster: photo("zhang-studio"),
       driverMode: "text",

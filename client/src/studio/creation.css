@@ -441,10 +441,6 @@
   min-height: 430px;
 }
 
-.creation-replica .studio-creation-nav {
-  width: max-content;
-}
-
 .creation-replica .creation-source-strip {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -517,12 +513,21 @@
 .creation-reference-toolbar {
   align-items: center;
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  padding-inline: var(--studio-gutter);
+  gap: 8px 12px;
   justify-content: space-between;
 }
 
 .creation-reference-toolbar .studio-tabs {
   flex: none;
+  margin: 16px 0;
+}
+
+@media (max-width: 540px) {
+  .creation-reference-toolbar .studio-tabs > button {
+    padding: 8px 10px;
+  }
 }
 
 .creation-prompt-tutorial {
@@ -711,6 +716,7 @@
 }
 
 .creation-readonly-script {
+  display: flow-root;
   border: 1px solid #292b27;
   border-radius: 8px;
   font-size: var(--font-body);
@@ -789,7 +795,13 @@
   color: #68bd5d;
 }
 
+.creation-style-controls > span {
+  white-space: nowrap;
+}
+
 .creation-style-controls {
+  margin-top: 16px;
+  flex-wrap: wrap;
   align-items: center;
   display: flex;
   gap: 8px;
@@ -887,6 +899,7 @@
 
 .creation-upload-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   align-items: stretch;
 }
@@ -912,6 +925,7 @@
 .creation-final-badge.is-pending {
   color: var(--studio-muted, #a9a9a9);
   font-weight: 400;
+  white-space: normal;
 }
 
 .creation-upload-mini {
@@ -1334,7 +1348,7 @@
   border: 0;
   border-radius: 0;
   background: transparent;
-  padding: 20px;
+  padding: 16px var(--studio-gutter);
 }
 .creation-video-workspace .creation-video-form {
   grid-area: materials;
@@ -1665,13 +1679,13 @@
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  margin: 12px 20px 0;
+  margin: 16px var(--studio-gutter) 0;
   padding: 10px 14px;
   position: sticky;
   top: 0;
   z-index: 6;
 }
-.replica-steps__item {
+.replica-steps .replica-steps__item {
   align-items: center;
   background: transparent;
   border: 0;
@@ -1691,6 +1705,21 @@
   height: 1px;
   margin-right: 2px;
   width: 28px;
+}
+@media (max-width: 600px) {
+  .replica-steps {
+    justify-content: space-between;
+    gap: 4px;
+    padding: 8px;
+  }
+  .replica-steps .replica-steps__item {
+    gap: 4px;
+    padding: 4px 0;
+    font-size: var(--font-caption);
+  }
+  .replica-steps__item + .replica-steps__item::before {
+    display: none;
+  }
 }
 .replica-steps__item:not(:disabled):hover {
   background: transparent;
@@ -1726,11 +1755,13 @@
 
 .creation-replica-flow {
   display: grid;
-  gap: 32px;
-  margin: 20px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 28px;
+  margin: 20px var(--studio-gutter);
 }
 .creation-workflow-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
   /* 吸顶步骤条约占 44px，章节定位时留出它的高度加少量缓冲。 */
@@ -2063,7 +2094,7 @@
 .creation-video-workspace--split {
   display: flex;
   flex-direction: column;
-  min-height: calc(100dvh - 64px);
+  min-height: calc(100dvh - var(--studio-bar-height));
 }
 .creation-video-workspace--split .creation-video-grid,
 .creation-video-workspace--split .creation-video-grid.reference {
@@ -2074,7 +2105,7 @@
   min-height: 0;
   border-top: 0;
   column-gap: 12px;
-  margin-top: 8px;
+  margin-top: 0;
 }
 .creation-video-workspace--split .creation-video-form {
   border-right: 0;
@@ -2184,7 +2215,8 @@
 .creation-video-workspace--split .creation-video-preview {
   background: #101213;
   border: 1px solid var(--studio-border);
-  margin: -64px 20px 20px 0;
+  margin: 0 var(--studio-gutter) 20px 0;
+  border-radius: 12px;
   padding: 24px;
   min-width: 0;
 }
@@ -2231,7 +2263,7 @@
     flex-direction: column;
   }
   .creation-video-workspace--split .creation-video-preview {
-    margin: 0 20px 20px;
+    margin: 0 var(--studio-gutter) 20px;
     order: 3;
   }
   .creation-video-workspace--split .creation-video-controls {
@@ -2243,7 +2275,7 @@
     gap: 10px;
   }
   .creation-video-bottom-bar .creation-form-actions {
-    flex: 1;
+    flex: 1 1 260px;
   }
 }
 @media (max-width: 1200px) {

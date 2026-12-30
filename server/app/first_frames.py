@@ -28,7 +28,13 @@ from app.character_reference_matching import (
 )
 from app.characters import character_is_available, get_project_main_character, read_character
 from app.db_portable import BusinessConnection, BusinessRow
-from app.external_calls import CallTimer, endpoint_from_url, record_external_call, recorded_urlopen
+from app.external_calls import (
+    CallTimer,
+    endpoint_from_url,
+    external_call_model,
+    record_external_call,
+    recorded_urlopen,
+)
 from app.first_frame_guards import require_first_frame_idle, require_stable_first_frame_inputs
 from app.h3_prompts import opening_frame_requires_alignment
 from app.image_dimensions import scan_jpeg_dimensions
@@ -428,6 +434,10 @@ class ImageProviderResultUnusable(ImageProviderFailed):
 
 class FirstFrameQualityInspectorFailed(RuntimeError):
     pass
+
+
+class QualityInspectionAuthenticationFailed(FirstFrameQualityInspectorFailed):
+    """质检服务明确拒绝了本次请求的认证。"""
 
 
 class FakeFirstFrameQualityInspector:
@@ -1153,7 +1163,7 @@ class ApilioFirstFrameQualityInspector:
             try:
                 from app.billing_meter import meter_call
 
-                with meter_call("quality_inspection"):
+                with external_call_model(self.model), meter_call("quality_inspection"):
                     raw_body, _ = self.transport.post(
                         f"{self.base_url}/v1/chat/completions",
                         headers={
@@ -1181,6 +1191,10 @@ class ApilioFirstFrameQualityInspector:
                 UnicodeDecodeError,
                 json.JSONDecodeError,
             ) as exc:
+                if isinstance(exc.__cause__, HTTPError) and exc.__cause__.code == 401:
+                    raise QualityInspectionAuthenticationFailed(
+                        "quality service authentication failed"
+                    ) from None
                 last_error = exc
             break
         raise FirstFrameQualityInspectorFailed("first-frame quality request failed") from last_error
@@ -3246,14 +3260,18 @@ def generate_scene_async(
     while time.monotonic() < deadline:
         if heartbeat is not None:
             heartbeat()
+            if time.monotonic() >= deadline:
+                break
         try:
             generated = provider.poll_edit(str(submission["task_id"]), output_count=work.quantity)
             if generated is not None:
                 return generated
+            wait = min(5.0, deadline - time.monotonic())
         except RetryableImageProviderFailed:
-            # Retrying a read cannot create another paid generation.
-            pass
-        time.sleep(5)
+            # 失败后即使即将续领回执也保留完整退避，避免下一轮立即撞上限流。
+            wait = 5.0
+        if wait > 0:
+            time.sleep(wait)
     raise RetryableImageProviderFailed("Apilio task polling timed out; receipt retained")
 
 

@@ -4205,15 +4205,38 @@ def test_character_sheet_create_lost_lease_rolls_back_version_and_preserves_uplo
     assert storage.get_object("identity-owned.png") == source
 
 
-def test_character_sheet_expired_authorization_stops_before_paid_call_and_releases_reservation(
+@pytest.mark.parametrize(
+    ("change", "error_code"),
+    [
+        (
+            "UPDATE person_identities SET authorization_expires_at = '2000-01-01T00:00:00+00:00' "
+            "WHERE id = 'pi-1'",
+            "CHARACTER_SHEET_IDENTITY_NOT_ACTIVE",
+        ),
+        (
+            "DELETE FROM character_versions; DELETE FROM character_personas",
+            "SIMPLE_CHARACTER_VERSION_MISSING",
+        ),
+        ("DELETE FROM character_versions", "SIMPLE_CHARACTER_VERSION_MISSING"),
+        (
+            "UPDATE character_personas "
+            """SET appearance_constraints_json='{"appearance_type":"scene"}'""",
+            "SIMPLE_CHARACTER_VERSION_MISSING",
+        ),
+        ("", None),
+    ],
+    ids=["expired", "no-persona", "no-version", "scene-only", "valid"],
+)
+def test_character_sheet_regeneration_checks_before_paid_call(
     pg_state: str,
+    change: str,
+    error_code: str | None,
 ) -> None:
-    """排队期间授权到期：Worker 在付费出图前拦下，预留原样释放。
-
-    走真实受理（产生预留）→ 授权过期 → 真实 Worker 一轮。供应商计数必须为 0，
-    任务 FAILED（授权类失败不自动重试），账本闭合，钱包 reserved_credits 回到 0。
-    """
+    """排队后失去授权或基础版本时，付费前停止并释放预留。"""
+    from app.character_image_generation import deterministic_png
+    from app.first_frames import FakeFirstFrameQualityInspector, GeneratedImage
     from app.image_tasks import enqueue_character_sheet_task
+    from app.simple_character import contact_sheet_placeholder_png
 
     _seed_base(pg_state)
     _seed_character_domain(pg_state)
@@ -4227,7 +4250,7 @@ def test_character_sheet_expired_authorization_stops_before_paid_call_and_releas
         "INSERT INTO billing_tariffs(service,enabled,unit_credits) VALUES "
         "('character',true,1) ON CONFLICT(service) DO UPDATE SET enabled=true,unit_credits=1",
     )
-    source_bytes = b"expired-authorization-source"
+    source_bytes = deterministic_png(b"portrait")
     source_sha = hashlib.sha256(source_bytes).hexdigest()
     _exec(
         pg_state,
@@ -4240,40 +4263,44 @@ def test_character_sheet_expired_authorization_stops_before_paid_call_and_releas
     _exec(pg_state, "UPDATE person_identities SET source_asset_id = 'auth-src' WHERE id = 'pi-1'")
     from app.auth import CurrentUser
 
-    with pg_transaction() as raw:
-        conn = BusinessConnection.postgres(raw)
-        task = enqueue_character_sheet_task(
-            conn,
-            actor=CurrentUser(id="u1", username="u1", display_name="User One", role="employee"),
-            operation="REGENERATE",
-            project_id=None,
-            identity_id="pi-1",
-            display_name="张工",
-            persona_name="张工",
-            source_storage_uri="fake://bucket/source.png",
-            source_content_type="image/png",
-            source_sha256=source_sha,
-            source_size_bytes=len(source_bytes),
-            idempotency_key="expired-authorization-1",
-            source_asset_id="auth-src",
-        )
-    assert task is not None
+    def submit() -> str:
+        with pg_transaction() as raw:
+            task = enqueue_character_sheet_task(
+                BusinessConnection.postgres(raw),
+                actor=CurrentUser(id="u1", username="u1", display_name="User One", role="employee"),
+                operation="REGENERATE",
+                project_id=None,
+                identity_id="pi-1",
+                display_name="张工",
+                persona_name="张工",
+                source_storage_uri="fake://bucket/source.png",
+                source_content_type="image/png",
+                source_sha256=source_sha,
+                source_size_bytes=len(source_bytes),
+                idempotency_key="regeneration-1",
+                source_asset_id="auth-src",
+            )
+        return str(task["id"])
+
+    task_id = submit()
     assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'") == 1
-    _exec(
-        pg_state,
-        "UPDATE person_identities SET authorization_expires_at = '2000-01-01T00:00:00+00:00' "
-        "WHERE id = 'pi-1'",
-    )
+    if change:
+        _exec(pg_state, change)
 
     class _CountingProvider:
-        provider_name = "fake"
+        # 避免 fake 分支直接生成占位图，必须实际进入 edit 才能计数。
+        provider_name = "test-image"
 
         def __init__(self) -> None:
             self.calls = 0
 
-        def edit(self, **kwargs: object) -> list[object]:
+        def edit(self, **kwargs: object) -> list[GeneratedImage]:
             self.calls += 1
-            raise AssertionError("授权已失效，不应调用供应商")
+            return [
+                GeneratedImage(
+                    content=contact_sheet_placeholder_png(b"sheet"), content_type="image/png"
+                )
+            ]
 
     provider = _CountingProvider()
     storage = FakeStorageAdapter(provider="fake", bucket="bucket")
@@ -4281,24 +4308,30 @@ def test_character_sheet_expired_authorization_stops_before_paid_call_and_releas
     run_pg_worker_once(
         worker_id="worker-auth",
         storage=storage,
-        image_provider=provider,  # type: ignore[arg-type]
+        image_provider=provider,
+        first_frame_quality_inspector=FakeFirstFrameQualityInspector(),
         max_tasks=1,
     )
 
-    assert provider.calls == 0
-    row = _rows(pg_state, "SELECT status, error_code, retryable FROM character_sheet_tasks")[0]
-    assert row["status"] == "FAILED"
-    assert row["error_code"] == "CHARACTER_SHEET_IDENTITY_NOT_ACTIVE"
-    # 授权类失败不自动重试：用户需先更新授权，再重新提交生成。
+    assert submit() == task_id
+    assert provider.calls == int(error_code is None)
+    row = _rows(
+        pg_state,
+        "SELECT status, error_code, retryable, result_version_id FROM character_sheet_tasks",
+    )[0]
+    assert row["status"] == ("FAILED" if error_code else "SUCCEEDED")
+    assert row["error_code"] == error_code
     assert int(row["retryable"]) == 0
+    assert (row["result_version_id"] is None) == bool(error_code)
+    assert _one(pg_state, "SELECT count(*) FROM operation_cost_records") == provider.calls
     assert _one(pg_state, "SELECT reserved_credits FROM wallets WHERE user_id='u1'") == 0
     assert (
-        _one(
-            pg_state,
-            "SELECT count(*) FROM billing_operations WHERE service='character' AND state='PENDING'",
-        )
-        == 0
+        _one(pg_state, "SELECT available_credits FROM wallets WHERE user_id='u1'")
+        == 1000 - provider.calls
     )
+    assert _rows(
+        pg_state, "SELECT state, charged_credits FROM billing_operations WHERE service='character'"
+    ) == [{"state": row["status"], "charged_credits": provider.calls}]
 
 
 def test_rate_limit_backoff_seconds_jitter_bounds() -> None:

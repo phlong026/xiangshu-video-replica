@@ -491,6 +491,18 @@ export function StudioWorkspace({
   const mountedRef = useRef(true);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const menuCloseRef = useRef<HTMLButtonElement>(null);
+  const accountButtonRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!menuOpen) return;
+    menuCloseRef.current?.focus();
+    const mobile = window.matchMedia?.("(max-width: 800px)");
+    const closeOnDesktop = () => {
+      if (!mobile?.matches) setMenuOpen(false);
+    };
+    mobile?.addEventListener("change", closeOnDesktop);
+    return () => mobile?.removeEventListener("change", closeOnDesktop);
+  }, [menuOpen]);
   const closeMenu = () => {
     setMenuOpen(false);
     menuButtonRef.current?.focus();
@@ -2360,10 +2372,29 @@ export function StudioWorkspace({
             onClick={closeMenu}
           />
         )}
-        <aside className="studio-sidebar" id="studio-sidebar">
+        <aside
+          className="studio-sidebar"
+          id="studio-sidebar"
+          onKeyDown={(event) => {
+            const first = menuCloseRef.current;
+            const last = accountButtonRef.current;
+            // 宽屏侧栏常驻，不限制键盘离开导航。
+            if (!first?.offsetWidth || !last) return;
+            if (event.key === "Escape") {
+              closeMenu();
+              return;
+            }
+            if (event.key !== "Tab") return;
+            if (event.target === (event.shiftKey ? first : last)) {
+              event.preventDefault();
+              (event.shiftKey ? last : first).focus();
+            }
+          }}
+        >
           {menuOpen && (
             <button
               type="button"
+              ref={menuCloseRef}
               className="studio-menu-close"
               aria-label="关闭导航"
               onClick={closeMenu}
@@ -2383,6 +2414,7 @@ export function StudioWorkspace({
           {navigation}
           <button
             type="button"
+            ref={accountButtonRef}
             className={`studio-account-entry ${state.page === "profile" ? "is-active" : ""}`}
             aria-label={`用户档案，${currentUser.username}`}
             onClick={() => navigate("profile")}
@@ -2414,7 +2446,7 @@ export function StudioWorkspace({
               className="studio-menu-button"
               onClick={() => setMenuOpen((value) => !value)}
             >
-              <Icon name="more" />
+              <Icon name="menu" />
             </button>
             <form
               className="studio-global-search"

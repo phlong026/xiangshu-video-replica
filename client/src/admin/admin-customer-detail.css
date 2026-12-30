@@ -74,7 +74,7 @@
 
 .customer-detail-kpis {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
 }
 
@@ -373,9 +373,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.customers-table .customer-id-copy {
-  width: 100%;
-}
 /* 方案 P2-3：列表标签列与详情标注区共用的小 pill / 空占位。 */
 .customer-cell-tags {
   display: inline-flex;
@@ -553,17 +550,24 @@
   .customer-list-filters.admin-toolbar {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .customers-table .customer-identity-link {
+    flex: 1;
+  }
   .customers-table :is(.customer-id-copy, .customer-cell-ellipsis) {
     max-width: 220px;
     justify-self: end;
   }
-  .customer-detail-kpis {
-    grid-template-columns: minmax(0, 1fr);
+  .customer-detail-kpis article {
+    padding: 14px;
   }
 }
 @media (max-width: 480px) {
-  .customer-list-filters.admin-toolbar {
-    grid-template-columns: minmax(0, 1fr);
+  .customer-list-filters > label:first-child {
+    grid-column: 1 / -1;
+  }
+  .customer-list-filters .admin-filter-bar__actions button {
+    width: auto;
+    flex: 1 1 auto;
   }
   .customers-table :is(.customer-id-copy, .customer-cell-ellipsis) {
     max-width: 180px;
