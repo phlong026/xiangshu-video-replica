@@ -4734,6 +4734,8 @@ export async function getMaterialCachedPreview(
   // clear this user while those requests are in flight; it must win over them.
   // Only the non-sensitive generation marker is read before authorization.
   const generationAtStart = await materialReadGeneration(context, assetId);
+  // 读取缓存时页面可能已卸载，创建授权请求前再次确认，避免留下无人等待的请求。
+  requireMaterialContext(context);
   // Fresh authorization is required even when every media byte is already local.
   const { url } = await materialWait(
     getAssetDownloadUrl(assetId, { fresh: true }),
@@ -4784,6 +4786,7 @@ export async function getMaterialBatchPreviews(
     requireMaterialContext(context);
     contexts.set(assetId, context);
     generations.set(assetId, await materialReadGeneration(context, assetId));
+    requireMaterialContext(context);
   }
   const authorized = await materialWait(
     requestApiJson("/api/assets/download-urls", "批量读取素材预览授权失败", {

@@ -1431,6 +1431,30 @@ describe("批量素材预览授权", () => {
     );
   });
 
+  it.each(["单条", "批量"])(
+    "%s预览在读取缓存期间取消时不再请求授权",
+    async (mode) => {
+      vi.stubGlobal("caches", undefined);
+      const fetcher = vi.fn(async () => {
+        throw new DOMException("已取消", "AbortError");
+      });
+      vi.stubGlobal("fetch", fetcher);
+      const controller = new AbortController();
+      const options = { signal: controller.signal };
+      const pending =
+        mode === "单条"
+          ? getMaterialCachedPreview("user", "batch-a", options)
+          : getMaterialBatchPreviews(
+              "user",
+              [{ id: "batch-a", populate: false }],
+              options,
+            );
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+
   it("中止信号取消批量请求", async () => {
     const f = await batchFixture();
     const controller = new AbortController();
