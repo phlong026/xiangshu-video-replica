@@ -7047,7 +7047,10 @@ describe("全自动复刻入口（M8 v1）", () => {
     findActiveReplicaPipeline.mockResolvedValueOnce({
       pipelineId: "pending-frame",
     });
-    fetchReplicaPipeline.mockResolvedValueOnce({
+    // 每一轮轮询都读回同一条：提交确认会停一轮轮询再恢复，之后的读取若换成别的
+    // 编号（此前只有首读有数据、后续都是空），卡片会按「读回的不是这条流水线」
+    // 收起处理入口（评审 R3-03）。
+    fetchReplicaPipeline.mockResolvedValue({
       id: "pending-frame",
       projectId: "original-project",
       status: "FIRST_FRAMING",

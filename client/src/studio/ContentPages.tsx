@@ -840,7 +840,15 @@ function ReplicaPipelineControl({
       try {
         const next = await fetchReplicaPipeline(pipelineId);
         if (cancelled) return;
-        if (next?.id !== pipelineId) throw new Error("复刻任务响应不匹配。");
+        if (next?.id !== pipelineId) {
+          // 读回的不是这条流水线：留着上一轮的状态，旧的处理入口会继续摆着可点，
+          // 与「只提示进度暂未同步」矛盾（评审 R3-03）。退回只持有编号，轮询照常，
+          // 读回正确的那条后入口自己会回来。
+          setPipeline((current) =>
+            current && "status" in current ? { id: pipelineId } : current,
+          );
+          throw new Error("复刻任务响应不匹配。");
+        }
         setPipeline(next);
         setProgressUnavailable(false);
         if (next.acceptedAttempt) {

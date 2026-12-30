@@ -1569,6 +1569,54 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
   });
 
+  it("轮询先读回本条、再读回别的流水线时收起上一轮的处理入口，读回本条后恢复", async () => {
+    // 评审 R3-03：首次就读错号的情形上一条用例已覆盖；这里覆盖「上一轮还正确、
+    // 下一轮才错号」——不能一边提示同步异常，一边留着上一轮的候选与按钮可点。
+    embeddedReplicaTask({});
+    fetchReplicaPipeline.mockResolvedValueOnce(waitingPipeline());
+    fetchReplicaPipeline.mockResolvedValue(
+      waitingPipeline({ id: "rplc-other", firstFrame: undefined }),
+    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<TaskDetailPage />);
+      fireEvent.load(await screen.findByRole("img", { name: "候选首帧 1" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "使用候选 1" }),
+        ).toBeEnabled(),
+      );
+      expect(screen.queryByText(/复刻进度暂未同步/)).not.toBeInTheDocument();
+
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByText(/复刻进度暂未同步，正在自动核对原任务/),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "使用候选 1" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "打开原项目" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "放弃" }),
+      ).not.toBeInTheDocument();
+
+      // 再下一轮读回本条：入口回来，同步异常提示消失，期间没有发起任何新任务。
+      fetchReplicaPipeline.mockResolvedValue(waitingPipeline());
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(
+        await screen.findByRole("button", { name: "使用候选 1" }),
+      ).toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.queryByText(/复刻进度暂未同步/)).not.toBeInTheDocument(),
+      );
+      expect(findActiveReplicaPipeline).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("等客户重新生成首帧时，详情按「去原项目重新生成」说明，不让客户选已失效的候选", async () => {
     // 候选随人物或源画面变化整体失效：没有图可选（评审 F13）。
     embeddedReplicaTask({
