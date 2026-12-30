@@ -45,6 +45,7 @@ let internalAccessToken: string | null = null;
 let customerSessionToken: string | null = null;
 let customerSessionOwner: symbol | null = null;
 let workspaceCredentialEpoch = 0;
+let coverRequests = new AbortController();
 // The customer-production admin session exchanges its CSRF value once and
 // keeps it in memory only.  Control-plane writes share this value so the
 // existing account/billing screens stay behind the same per-operator session
@@ -1178,8 +1179,14 @@ export async function getCurrentUser(): Promise<CurrentUser> {
   return user;
 }
 
-export function setInternalAccessToken(token: string | null): void {
+function advanceWorkspaceCredential() {
   workspaceCredentialEpoch += 1;
+  coverRequests.abort();
+  coverRequests = new AbortController();
+}
+
+export function setInternalAccessToken(token: string | null): void {
+  advanceWorkspaceCredential();
   bumpDownloadUrlCacheEpoch();
   const normalized = token?.trim() ?? "";
   internalAccessToken = normalized || null;
@@ -1189,7 +1196,7 @@ export function setInternalAccessToken(token: string | null): void {
  * vault remains the persistent source; this bridge exists solely so the
  * shared project/analysis/generation API adapter can authenticate requests. */
 export function setCustomerSessionToken(token: string | null): void {
-  workspaceCredentialEpoch += 1;
+  advanceWorkspaceCredential();
   bumpDownloadUrlCacheEpoch();
   const normalized = token?.trim() ?? "";
   customerSessionToken = normalized || null;
@@ -1205,13 +1212,13 @@ export function attachCustomerSessionToken(token: string): () => void {
     throw new Error("Customer session token is required");
   }
   const owner = Symbol("customer-workspace-session");
-  workspaceCredentialEpoch += 1;
+  advanceWorkspaceCredential();
   bumpDownloadUrlCacheEpoch();
   customerSessionToken = normalized;
   customerSessionOwner = owner;
   return () => {
     if (customerSessionOwner === owner) {
-      workspaceCredentialEpoch += 1;
+      advanceWorkspaceCredential();
       customerSessionToken = null;
       customerSessionOwner = null;
     }
@@ -6116,10 +6123,13 @@ export async function publishBrowserRequest(
 async function requestApi(
   path: string,
   init: RequestInit,
-  timeoutMs: number = REQUEST_TIMEOUT_MS,
+  timeoutMs: number | null = REQUEST_TIMEOUT_MS,
 ): Promise<Response> {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  const timeout =
+    timeoutMs === null
+      ? undefined
+      : window.setTimeout(() => controller.abort(), timeoutMs);
   const callerSignal = init.signal;
   const abortFromCaller = () => controller.abort();
   if (callerSignal?.aborted) abortFromCaller();
@@ -6144,8 +6154,10 @@ async function requestApi(
     const response = await fetch(`${apiBaseUrl()}${path}`, {
       ...init,
       headers,
-      signal: controller.signal,
+      // 封面由调用方管理完整读取周期，响应头返回后仍需取消响应体。
+      signal: timeoutMs === null ? callerSignal : controller.signal,
     });
+    if (timeoutMs === null) callerSignal?.throwIfAborted();
     if (response.status === 401 && path !== "/api/auth/me") {
       await emitWorkspaceSessionEnded(response, customerOwnerAtStart);
     }
@@ -8031,6 +8043,32 @@ export function capturePromptSession(): () => boolean {
 
 export const getViralImportTask =
   workspace.readViralImportTask<ViralImportTask>("读取导入任务失败");
+
+/** 浏览器原生图片请求无法附加工作区凭据，且不能让重定向带走授权头。 */
+export async function fetchViralCover(
+  path: string,
+  signal: AbortSignal,
+): Promise<Blob> {
+  const assertCurrent = captureWorkspaceCredentialContext();
+  const signalForBody = AbortSignal.any([
+    signal,
+    coverRequests.signal,
+    AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  ]);
+  const response = await requestApi(
+    path,
+    {
+      signal: signalForBody,
+      redirect: "error",
+    },
+    null,
+  );
+  if (!response.ok) throw new Error("视频封面暂不可用");
+  const blob = await response.blob();
+  signalForBody.throwIfAborted();
+  assertCurrent();
+  return blob;
+}
 
 /** 按需取媒体：缺省音频优先；kind=video 时取低清视频（播放用）。 */
 export function fetchViralVideoMedia(

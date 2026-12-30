@@ -3,9 +3,12 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
 } from "react";
+import { fetchViralCover } from "./api";
+import { apiBaseUrl } from "./apiBase";
 import "./video-preview.css";
 
 type Props = ComponentProps<"video"> & {
@@ -19,12 +22,73 @@ type Props = ComponentProps<"video"> & {
   overlay?: ReactNode;
 };
 
+function coverPath(source?: string) {
+  const prefix = "/api/viral/covers/";
+  if (!source?.includes(prefix)) return;
+  const base = apiBaseUrl();
+  const path = source.startsWith(base + prefix)
+    ? source.slice(base.length)
+    : source;
+  const id =
+    /^\/api\/viral\/covers\/(?:douyin|wechat_channels|xiaohongshu)\/([^?#]+)$/.exec(
+      path,
+    )?.[1];
+  // 浏览器解析网址时会移除这些字符，可能把原本分开的点拼成上级目录。
+  if (!id || id.includes("\t") || id.includes("\r") || id.includes("\n"))
+    return;
+  // 视频号 ID 可以含斜杠，解码后仍须排除会使请求越出封面路由的路径段。
+  try {
+    const decoded = decodeURIComponent(id);
+    if (
+      decoded.length > 256 ||
+      decoded.includes("\\") ||
+      decoded.split("/").some((part) => part === "." || part === "..")
+    )
+      return;
+    return path;
+  } catch {
+    return;
+  }
+}
+
+function usePoster(source?: string, onError?: () => void) {
+  const [cover, setCover] = useState<{ path: string; url?: string }>();
+  const notifyError = useEffectEvent(() => onError?.());
+  const path = coverPath(source);
+
+  useEffect(() => {
+    if (!path) return;
+    const controller = new AbortController();
+    let url: string | undefined;
+    fetchViralCover(path, controller.signal)
+      .then((blob) => {
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        setCover({ path, url });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setCover({ path });
+        notifyError();
+      });
+    return () => {
+      controller.abort();
+      // 切回同一路径时，旧地址已经失效，必须等待新封面。
+      setCover(undefined);
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [path]);
+  if (!path) return { poster: source, failed: false };
+  const current = cover?.path === path ? cover : undefined;
+  return { poster: current?.url, failed: Boolean(current && !current.url) };
+}
+
 /** One decoder/audio stream; the decorative canvas only copies already decoded frames.
  * No pixel reads or export, so signed cross-origin media needs no extra CORS permission.
  */
 export function VideoPreview({
   src,
-  poster,
+  poster: sourcePoster,
   alt = "",
   className = "",
   videoClassName = "",
@@ -39,6 +103,7 @@ export function VideoPreview({
   onAspectRatioChange,
   ...videoProps
 }: Props) {
+  const { poster, failed } = usePoster(sourcePoster, onPosterError);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [failedPoster, setFailedPoster] = useState<string>();
@@ -57,7 +122,7 @@ export function VideoPreview({
       : ratioWidth > 0 && ratioHeight > 0
         ? ratioWidth / ratioHeight
         : 9 / 16;
-  const posterFailed = Boolean(poster && failedPoster === poster);
+  const posterFailed = failed || Boolean(poster && failedPoster === poster);
   const attachVideo = useCallback(
     (video: HTMLVideoElement | null) => {
       videoRef.current = video;
