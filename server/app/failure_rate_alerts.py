@@ -45,6 +45,7 @@ from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
 from app.failure_runbook import failure_explanation
 from app.hifly import VENDOR_CODE_INSUFFICIENT_CREDITS
+from app.replica_pipeline import FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT
 
 router = APIRouter(prefix="/api/control", tags=["admin-alerts"])
 logger = logging.getLogger(__name__)
@@ -629,7 +630,9 @@ def _first_frame_choice_pending(conn: BusinessConnection) -> tuple[int, int]:
     返回 (总数, 其中卡片上有可选候选的数)；两者之差是此前的候选已随输入变化
     失效、需要客户去原项目重新生成的任务——值守提醒的话术不一样（评审 F13）。
     首帧任务还在「结果待核对」的不算：那是平台要核对回执，客户此刻无从选图，
-    和客户摘要、消息中心是同一口径。
+    和客户摘要、消息中心是同一口径。观察超时留下的临时等待（reviewReason）整个
+    存续期间都不算：管理员恢复核对只改子任务，流水线下一轮才重新裁决，旧的等待
+    起点若继续计入，客户刚能操作就会被报成已等待数小时（评审 R3-02 / R2-04）。
     """
     row = conn.execute(
         """
@@ -639,6 +642,7 @@ def _first_frame_choice_pending(conn: BusinessConnection) -> tuple[int, int]:
             LEFT JOIN first_frame_tasks ft ON ft.id = t.first_frame_task_id
             WHERE t.status = 'FIRST_FRAMING'
               AND ft.status IS DISTINCT FROM 'SUBMISSION_UNCERTAIN'
+              AND COALESCE(t.stage_detail -> 'firstFrame' ->> 'reviewReason', '') <> %s
               AND jsonb_typeof(t.stage_detail -> 'firstFrame' -> 'review') = 'object'
               AND CASE
                     WHEN pg_input_is_valid(
@@ -653,7 +657,7 @@ def _first_frame_choice_pending(conn: BusinessConnection) -> tuple[int, int]:
                ) AS with_candidates
         FROM waiting
         """,
-        (FIRST_FRAME_CHOICE_PENDING_MINUTES,),
+        (FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT, FIRST_FRAME_CHOICE_PENDING_MINUTES),
     ).fetchone()
     if row is None:
         return 0, 0
@@ -1096,7 +1100,10 @@ def update_alert_settings(
         )
         if body.notification_policies is not None:
             # 策略数组整体覆盖：库里更新的版本写入、本版本不认识的条目原样带回，
-            # 否则这次保存会把它们删掉（评审 R2-07）。
+            # 否则这次保存会把它们删掉（评审 R2-07）。反方向的版本组合在这里补救不了：
+            # 旧管理页不认识新服务端的类别、提交时整个漏掉，服务端分不清「漏掉」是
+            # 页面太旧还是调用方有意重置成默认，不能一律合并——只能靠发布后刷新
+            # 管理端，写进了部署要求（评审 R3-04）。
             stored_raw = conn.execute(
                 "SELECT notification_policies_json FROM alert_settings WHERE id=1"
             ).fetchone()

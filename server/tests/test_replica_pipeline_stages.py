@@ -3520,6 +3520,138 @@ def test_authorized_first_frame_reconciled_after_watch_timeout_is_decided_again(
     assert observed["first_frame"]["reviewSince"] != old_since
 
 
+def _park_paid_candidate_until_watch_expires(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], *, slot: str, number: int
+) -> str:
+    """前 number-1 张付费候选都被否，第 number 张（付费）停在待核对，观察期满转人工选图。"""
+    pipeline_id = _authorized_to_candidates(biz, _stub_domains, slot=slot)
+    _stub_domains["current_first_frame_candidates"] = {
+        "id": f"ffc-{number - 1}",
+        "payload_json": json.dumps({"candidates": _rejected_pool(number - 1)}),
+    }
+    for index in range(1, number):
+        _candidate_succeeded(_stub_domains, index, _rejected_pool(index))
+        assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+        _release_for_next_round(biz, pipeline_id)
+    _park_first_frame_task_as_uncertain(_stub_domains, number=number)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    _rewind_uncertain_since(biz, pipeline_id, hours=3)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    _release_for_next_round(biz, pipeline_id)
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["reviewReason"] == "UNCERTAIN_TIMEOUT"
+    return pipeline_id
+
+
+_FINAL_FAILURE: dict[str, Any] = {
+    "result_version_id": None,
+    "error_code": "FIRST_FRAME_AUTO_INSPECTION_NOT_AUTHORIZED",
+    "error_message_redacted": "自动首帧质检与当前复刻任务不匹配。",
+    "retryable": 0,
+}
+
+
+@pytest.mark.parametrize(
+    ("number", "failed"),
+    [
+        (2, _FINAL_FAILURE),
+        (3, dict(_TRANSIENT_FAILURE)),
+    ],
+    ids=["second-paid-final-failure", "third-paid-retryable-but-budget-spent"],
+)
+def test_authorized_first_frame_resumed_paid_failure_keeps_candidates_for_human_choice(
+    biz: BusinessConnection, _stub_domains: dict[str, Any], number: int, failed: dict[str, Any]
+) -> None:
+    """观察超时的临时等待之后，付费候选被管理员恢复成「没有重试机会」的失败（不可重试，
+    或可重试但付费额度已用满）：带着已有候选转人工。此前直接判整条复刻失败——客户等了
+    整个观察窗口、明明已有候选却拿不到选图入口（评审 R3-01）。"""
+    slot = f"ff-resumed-paid-{number}"
+    pipeline_id = _park_paid_candidate_until_watch_expires(
+        biz, _stub_domains, slot=slot, number=number
+    )
+    old_since = _first_frame_detail(biz, pipeline_id)["reviewSince"]
+    _stub_domains["sub_status"][("first_frame_tasks", f"ff-{number}")] = ("FAILED", failed)
+    enqueued = _stub_domains["first_frame_enqueue_count"]
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "waiting"
+    assert _stub_domains["first_frame_enqueue_count"] == enqueued
+    first_frame = _first_frame_detail(biz, pipeline_id)
+    assert first_frame["review"]["assetIds"] == [f"paid-{index}" for index in range(1, number)]
+    # 这才是真正的转人工：不带临时来源，等待起点从现在算。
+    assert "reviewReason" not in first_frame
+    assert first_frame["reviewSince"] != old_since
+    assert "uncertainWaitResolvedSince" not in first_frame
+
+
+def test_authorized_first_frame_resumed_paid_failure_without_candidates_still_fails(
+    biz: BusinessConnection, _stub_domains: dict[str, Any]
+) -> None:
+    """从没出过候选（观察期满后候选又整体失效）时照旧失败：转人工没有图可选，结算
+    规则也不因为这次修复改变（评审 R3-01 的边界）。"""
+    slot = "ff-resumed-paid-no-candidates"
+    pipeline_id = _park_paid_candidate_until_watch_expires(biz, _stub_domains, slot=slot, number=2)
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    row["stage_detail"]["firstFrame"].pop("candidatesVersionId")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(row["stage_detail"]), pipeline_id),
+    )
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = ("FAILED", dict(_FINAL_FAILURE))
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "failed"
+
+
+@pytest.mark.parametrize("picked_during_wait", [True, False])
+def test_authorized_first_frame_resumed_after_watch_timeout_adopts_choice_made_while_waiting(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    picked_during_wait: bool,
+) -> None:
+    """客户在临时等待期间选了图：管理员恢复核对后，哪怕这张其实出图成功且能通过质检，
+    也先采纳客户的选择，不再自动改选或追加生成（评审 R3-02）。等待开始之前的旧确认
+    不借这次恢复翻出来，照常裁决。"""
+    slot = f"ff-resumed-picked-{picked_during_wait}"
+    pipeline_id = _park_paid_candidate_until_watch_expires(biz, _stub_domains, slot=slot, number=2)
+    wait_since = datetime.fromisoformat(_first_frame_detail(biz, pipeline_id)["reviewSince"])
+    selection = _human_first_frame_selection(slot, asset_id="paid-1", version_id="ffc-1")
+    selection["created_at"] = wait_since + (
+        timedelta(minutes=30) if picked_during_wait else -timedelta(minutes=30)
+    )
+    monkeypatch.setattr(stages, "latest_version", lambda *_args: selection)
+    _candidate_succeeded(_stub_domains, 2, [{"asset_id": "paid-2", "quality": {"passed": True}}])
+    _stub_domains["sub_status"][("first_frame_tasks", "ff-2")] = (
+        "SUCCEEDED",
+        {"result_version_id": "ffc-2", "error_code": None, "retryable": 0},
+    )
+
+    result = stages.run_pipeline_stage(biz, _acquire(biz, slot=slot))
+
+    assert result.kind == "advanced"
+    row = biz.execute(
+        "SELECT status, stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    assert row["status"] == rp.STATUS_COMPOSING
+    first_frame = row["stage_detail"]["firstFrame"]
+    assert "review" not in first_frame
+    assert "uncertainWaitResolvedSince" not in first_frame
+    assert _stub_domains["first_frame_enqueue_count"] == 2
+    if picked_during_wait:
+        assert first_frame["firstFrameAssetId"] == "paid-1"
+        assert first_frame["firstFrameSelectionVersionId"] == "sel-paid-1"
+        assert "first_frame_confirm_kwargs" not in _stub_domains
+    else:
+        assert first_frame["firstFrameAssetId"] == "paid-2"
+        assert _stub_domains["first_frame_confirm_kwargs"]["first_frame_asset_id"] == "paid-2"
+
+
 def test_authorized_first_frame_pass_resets_structural_streak(
     biz: BusinessConnection, _stub_domains: dict[str, Any]
 ) -> None:

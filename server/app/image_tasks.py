@@ -417,6 +417,11 @@ def enqueue_first_frame_task(
     compensated: bool = False,
     retry_guidance: str | None = None,
 ) -> BusinessRow:
+    # 质检修正要求只认非空白：生成计划把空串归一成「没有要求」，请求参数若原样带上
+    # 空串，同一份提示词会算出两个请求哈希，失败前驱与幂等重放都对不上（评审 R3-05）。
+    # 在入口归一，请求参数、生成计划与落库的 request_json 拿到的都是同一个值。
+    if isinstance(retry_guidance, str):
+        retry_guidance = retry_guidance.strip() or None
     # Authorization must precede the idempotent replay lookup. Otherwise an
     # unrelated user who guesses a project/key pair can observe another
     # account's durable task without entering the normal preparation path.

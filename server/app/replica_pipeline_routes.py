@@ -521,6 +521,14 @@ def _pipeline_duration_seconds(row: BusinessRow, detail: dict[str, object]) -> i
 
 def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[str, object]:
     public = dict(detail)
+    first_frame = public.get("firstFrame")
+    if isinstance(first_frame, dict) and rp.first_frame_wait_is_temporary(first_frame):
+        # 观察超时的临时等待：管理员恢复核对前选了不会被采纳，恢复后到流水线重新
+        # 裁决前也不算数——详情里不暴露 review，卡片就不摆候选；真正的裁决转人工时
+        # 会重新写回（评审 R3-02）。
+        public["firstFrame"] = {
+            key: value for key, value in first_frame.items() if key not in ("review", "reviewSince")
+        }
     if row["authorized_project_id"] is None:
         for key in ("sourceAssetId", "promptVersionId", "scriptVersionId", "history"):
             public.pop(key, None)
@@ -547,7 +555,9 @@ def _pending_customer_action(
 
     流水线自己的首帧任务还在「结果待核对」时不算轮到客户选图：等待标记是在
     观察期满时写下的，此时卡片显示的是待核对状态而不是选图卡，投影出选图待办
-    会让客户收到一条做不了的提醒（评审 F08）。
+    会让客户收到一条做不了的提醒（评审 F08）。观察超时留下的临时等待在整个存续
+    期间都一样：管理员恢复核对只改子任务，流水线下一轮才重新裁决——在那之前
+    投影出待办，客户刚选了图就会被随后的自动裁决盖掉（评审 R3-02）。
     """
     first_frame = detail.get("firstFrame")
     if (
@@ -555,7 +565,9 @@ def _pending_customer_action(
         and isinstance(first_frame, dict)
         and isinstance(first_frame.get("review"), dict)
     ):
-        if first_frame_status == "SUBMISSION_UNCERTAIN":
+        if first_frame_status == "SUBMISSION_UNCERTAIN" or rp.first_frame_wait_is_temporary(
+            first_frame
+        ):
             return None
         return "first_frame_choice"
     if status == rp.STATUS_ANALYZING and isinstance(detail.get("storyboardReview"), dict):
@@ -578,12 +590,18 @@ def _pipeline_summary(
     first_frame_status = _clean_title(row["first_frame_status"])
     first_frame = detail.get("firstFrame")
     authorized_first_frame = row["authorized_first_frame_task_id"] is not None
+    projected_first_frame: dict[str, object] = (
+        first_frame if authorized_first_frame and isinstance(first_frame, dict) else {}
+    )
+    if rp.first_frame_wait_is_temporary(projected_first_frame):
+        # 临时等待不摆候选，与详情同一口径（评审 R3-02）。
+        projected_first_frame = {
+            key: value for key, value in projected_first_frame.items() if key != "review"
+        }
     rendered_first_frame = _first_frame_candidates(
         result_version_id=row["first_frame_result_version_id"],
         payload_json=row["first_frame_payload_json"],
-        first_frame=(
-            first_frame if authorized_first_frame and isinstance(first_frame, dict) else {}
-        ),
+        first_frame=projected_first_frame,
     )
     checkpoint_generated = int(row["first_frame_checkpoint_generated_count"] or 0)
     checkpoint_checked = int(row["first_frame_checkpoint_checked_count"] or 0)
@@ -620,12 +638,18 @@ def _pipeline_summary(
         if uncertain:
             step, label = 3, "首帧结果待核对"
             rendered_first_frame["reviewState"] = "submission_uncertain"
-    if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict) and not uncertain:
+    if (
+        status == rp.STATUS_FIRST_FRAMING
+        and isinstance(first_frame, dict)
+        and not uncertain
+        and not rp.first_frame_wait_is_temporary(first_frame)
+    ):
         review_marker = first_frame.get("review")
         if isinstance(review_marker, dict):
             # 轮到客户选首帧了：继续显示「准备人物首帧」客户不知道该自己操作，
             # 会以为卡住而去原项目重做，结果把刚选的首帧弄失效。首帧任务还在
-            # 待核对时保留上面的「首帧结果待核对」：卡片此刻没有选图入口。
+            # 待核对时保留上面的「首帧结果待核对」：卡片此刻没有选图入口；观察
+            # 超时的临时等待同理，管理员恢复核对后流水线会重新裁决（评审 R3-02）。
             label = (
                 "等待重新选定首帧" if review_marker.get("inputsChanged") is True else "请选择首帧"
             )

@@ -3482,6 +3482,9 @@ def test_first_frame_correction_changes_the_request_hash_only_when_present(pg_st
     for key, guidance in (
         ("plain", None),
         ("plain-again", None),
+        # 空白修正要求 = 没有要求：否则同一份提示词会算出另一个请求哈希（评审 R3-05）。
+        ("blank", ""),
+        ("spaces", "   "),
         ("fix", "修正要求"),
         ("fix-again", "修正要求"),
         ("other-fix", "另一条修正要求"),
@@ -3497,12 +3500,22 @@ def test_first_frame_correction_changes_the_request_hash_only_when_present(pg_st
         # 不带要求的任务不写这个键：存量任务重放时按键逐个比对。
         assert (
             ("retry_guidance" not in stored)
-            if guidance is None
+            if not (guidance or "").strip()
             else stored["retry_guidance"] == guidance
         )
 
-    assert prepared == [None, None, "修正要求", "修正要求", "另一条修正要求"]
+    assert prepared == [
+        None,
+        None,
+        None,
+        None,
+        "修正要求",
+        "修正要求",
+        "另一条修正要求",
+    ]
     assert hashes["plain"] == hashes["plain-again"]
+    assert hashes["blank"] == hashes["plain"]
+    assert hashes["spaces"] == hashes["plain"]
     assert hashes["fix"] == hashes["fix-again"]
     assert len({hashes["plain"], hashes["fix"], hashes["other-fix"]}) == 3
     # 升级前的请求结构（没有 retry_guidance 这个键）算出来的哈希就是现在不带要求

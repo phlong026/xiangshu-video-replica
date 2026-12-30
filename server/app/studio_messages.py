@@ -458,6 +458,10 @@ def _replica_pipeline_messages(conn: BusinessConnection, user_id: str) -> list[_
                 # 的 needsAction 同一口径：此时不提醒客户去选（评审 F08）。
                 continue
             first_frame = detail.get("firstFrame")
+            if rp.first_frame_wait_is_temporary(first_frame):
+                # 观察超时留下的临时等待：管理员恢复核对前选了不会被采纳，恢复后到
+                # 流水线重新裁决前也一样，不提醒客户去选（评审 R3-02）。
+                continue
             review: object = None
             if isinstance(first_frame, dict):
                 review = first_frame.get("review")

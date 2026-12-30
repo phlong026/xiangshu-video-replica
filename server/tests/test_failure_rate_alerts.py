@@ -1334,6 +1334,18 @@ def test_first_frame_choice_pending_over_two_hours_becomes_danger_alert(
                 "p-6",
                 {"review": {"assetIds": ["a-1"]}, "reviewSince": "2026-12-30Tbad"},
             ),
+            # 观察超时留下的临时等待（首帧任务已被管理员恢复，流水线还没重新裁决）：
+            # 旧的起点若计入，客户刚能操作就会被报成已等待数小时（评审 R3-02 / R2-04）。
+            (
+                "rp-choice-temp-wait",
+                "u-7",
+                "p-7",
+                {
+                    "review": {"assetIds": ["a-1"]},
+                    "reviewSince": old_since,
+                    "reviewReason": "UNCERTAIN_TIMEOUT",
+                },
+            ),
         ):
             raw.execute(
                 "INSERT INTO users (id, username, display_name, role) "

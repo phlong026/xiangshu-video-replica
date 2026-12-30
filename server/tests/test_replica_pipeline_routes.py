@@ -588,6 +588,80 @@ def test_pipeline_first_frame_pending_reconcile_is_not_a_customer_todo(
     biz.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,))
 
 
+def test_pipeline_temporary_wait_after_watch_timeout_is_never_a_customer_todo(
+    biz: BusinessConnection,
+) -> None:
+    """观察超时留下的等待是临时的：首帧任务还在待核对时不算待办；管理员恢复核对后、
+    流水线重新裁决之前（子任务已经有了新状态、review 还在）也不能变成待办——否则
+    客户刚按提醒选了图，随后的自动裁决会把它盖掉。详情里同样不暴露 review，卡片
+    就不会摆出候选；真正的裁决转人工（不带来源）后才开放（评审 R3-02）。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    pipeline_id, owner = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="tempwait",
+        review={"candidatesVersionId": "cands-1", "assetIds": ["a-1"]},
+    )
+    task_id = "choice-first-frame-task-tempwait"
+    # jsonb 的 || 是浅合并，合并 firstFrame 会把 review 整个替换掉：按键写入。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(jsonb_set(stage_detail, "
+        "'{firstFrame,reviewReason}', to_jsonb(%s::text)), '{firstFrame,reviewSince}', "
+        "to_jsonb(%s::text)) WHERE id = %s",
+        (rp.FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT, "2026-12-01T00:00:00+00:00", pipeline_id),
+    )
+
+    def payload() -> dict[str, object]:
+        return read_replica_pipeline(
+            pipeline_id,
+            biz,
+            CurrentUser(id=owner, username=owner, display_name=owner, role="customer"),
+        )
+
+    def set_task_status(status: str) -> None:
+        biz.execute("UPDATE first_frame_tasks SET status = %s WHERE id = %s", (status, task_id))
+
+    set_task_status("SUBMISSION_UNCERTAIN")
+    during_watch = payload()
+    assert "needsAction" not in during_watch
+    assert during_watch["progress"]["label"] == "首帧结果待核对"
+    assert "review" not in during_watch["stageDetail"]["firstFrame"]
+    assert not during_watch["firstFrame"]["candidates"]
+
+    # 管理员核对结束、流水线还没跑到下一轮：子任务已经不是待核对，旧的等待标记还在。
+    for status in ("FAILED", "SUCCEEDED", "PENDING", "RUNNING"):
+        set_task_status(status)
+        gap = payload()
+        assert "needsAction" not in gap, status
+        assert gap["progress"]["label"] not in ("请选择首帧", "等待重新选定首帧"), status
+        exposed = gap["stageDetail"]["firstFrame"]
+        assert "review" not in exposed, status
+        assert "reviewSince" not in exposed, status
+        # 摘要也不按临时等待摆候选。
+        assert not gap.get("firstFrame", {}).get("candidates"), status
+
+    # 真正的裁决转人工：不带来源，这时才轮到客户。
+    row = biz.execute(
+        "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+    ).fetchone()
+    row["stage_detail"]["firstFrame"].pop("reviewReason")
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = %s WHERE id = %s",
+        (json.dumps(row["stage_detail"]), pipeline_id),
+    )
+    set_task_status("FAILED")
+    real_wait = payload()
+    assert real_wait["needsAction"] == "first_frame_choice"
+    assert real_wait["progress"]["label"] == "请选择首帧"
+    assert real_wait["stageDetail"]["firstFrame"]["review"] == {
+        "candidatesVersionId": "cands-1",
+        "assetIds": ["a-1"],
+    }
+    assert [c["assetId"] for c in real_wait["firstFrame"]["candidates"]] == ["a-1"]
+    biz.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,))
+
+
 @pytest.mark.parametrize(
     ("status", "detail", "expected"),
     [
@@ -808,6 +882,24 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
                 },
             },
         )
+        # 观察超时留下的临时等待：管理员恢复核对只改子任务，流水线下一轮才重新裁决；
+        # 在那之前不报「等客户选图」，等待起点也不展示（评审 R3-02）。
+        temp_wait = _seed_pipeline_list_item(
+            seed,
+            owner=f"{owner}-4",
+            suffix="admin-temp-wait",
+            status=rp.STATUS_FIRST_FRAMING,
+            detail={
+                "sourceTitle": "观察超时留下的临时等待",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 2,
+                    "reviewSince": since,
+                    "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1"]},
+                    "reviewReason": rp.FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT,
+                },
+            },
+        )
     actor = SimpleNamespace(id="admin_u", role="admin")
     close_pg_pool()
     monkeypatch.setenv(DATABASE_URL_ENV, dsn)
@@ -815,7 +907,12 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
         page = list_admin_replica_pipelines(actor, status=None, q=owner, limit=50, offset=0)
     finally:
         close_pg_pool()
-    assert {item["id"] for item in page["items"]} == {waiting, progressing, failed}
+    assert {item["id"] for item in page["items"]} == {
+        waiting,
+        progressing,
+        failed,
+        temp_wait,
+    }
     by_id = {item["id"]: item for item in page["items"]}
     assert by_id[waiting]["needsAction"] == "first_frame_choice"
     assert by_id[waiting]["firstFrame"] == {
@@ -844,11 +941,20 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
         "autoRetryStopped": None,
         "awaitingChoiceSince": None,
     }
-    # 三条种子都是可领取的首帧行：必须清掉，否则会被本文件后面的领取类用例领走。
+    # 临时等待：review 与起点都在，但不等客户、也不报等待时长。
+    assert by_id[temp_wait]["needsAction"] is None
+    assert by_id[temp_wait]["firstFrame"] == {
+        "paidCandidateTasks": 2,
+        "freeCandidateTasks": 0,
+        "structuralRejections": 0,
+        "autoRetryStopped": None,
+        "awaitingChoiceSince": None,
+    }
+    # 四条种子都是可领取的首帧行：必须清掉，否则会被本文件后面的领取类用例领走。
     with psycopg.connect(dsn, autocommit=True) as raw:
         raw.execute(
             "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
-            ([owner, f"{owner}-2", f"{owner}-3"],),
+            ([owner, f"{owner}-2", f"{owner}-3", f"{owner}-4"],),
         )
 
 

@@ -63,6 +63,23 @@ ALL_STATUSES: tuple[str, ...] = (
     STATUS_EXPIRED,
 )
 
+
+# 首帧「等客户选图」的来源标记（stage_detail.firstFrame.reviewReason）。首帧任务结果
+# 待核对、观察期满时写下的等待是临时的：管理员恢复核对之前，客户在卡片上选了也不会
+# 被流水线采纳；恢复之后、流水线重新裁决之前也不能当成「轮到客户操作」——那一轮裁决
+# 可能自动通过、追加生成或转人工。所以各处待办投影（客户摘要、详情、消息中心、
+# 管理端、告警）都不把它当成选图待办，等真正的裁决转人工后再开放（评审 R2-01/R3-02）。
+FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT = "UNCERTAIN_TIMEOUT"
+
+
+def first_frame_wait_is_temporary(first_frame: object) -> bool:
+    """首帧的等待标记是否只是观察超时留下的临时等待。"""
+    return (
+        isinstance(first_frame, dict)
+        and first_frame.get("reviewReason") == FIRST_FRAME_REVIEW_REASON_UNCERTAIN_TIMEOUT
+    )
+
+
 # 终态：release 在途约束，退出一切调度集合。
 TERMINAL_STATUSES: frozenset[str] = frozenset(
     {

@@ -787,6 +787,29 @@ def test_replica_waits_that_need_the_customer_become_todo_messages(messages_db: 
             == "一键复刻等待你选择首帧"
         )
 
+        # 观察超时留下的临时等待：子任务已被管理员恢复（不再是待核对），流水线还没
+        # 重新裁决——同样不提醒，否则客户刚按提醒选了图就被随后的自动裁决盖掉
+        # （评审 R3-02）；真正的裁决转人工（不带来源）后才提醒。
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            # jsonb 的 || 是浅合并，合并 firstFrame 会把 review 整个替换掉：按键写入。
+            pg.execute(
+                "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(stage_detail, "
+                "'{firstFrame,reviewReason}', to_jsonb(%s::text)) WHERE id = 'rplc-choice'",
+                ("UNCERTAIN_TIMEOUT",),
+            )
+        assert client.get("/api/studio/messages").json()["items"] == []
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            pg.execute(
+                "UPDATE replica_pipeline_tasks SET stage_detail = "
+                "stage_detail #- '{firstFrame,reviewReason}' WHERE id = 'rplc-choice'"
+            )
+        assert (
+            _by_id(client.get("/api/studio/messages").json()["items"])[
+                "replica:rplc-choice:first_frame_choice"
+            ]["title"]
+            == "一键复刻等待你选择首帧"
+        )
+
         # 机器自己在跑（还没轮到客户）的复刻不产生待办。
         assert _client("u2").get("/api/studio/messages").json()["items"] == []
 
