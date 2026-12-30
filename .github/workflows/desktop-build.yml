@@ -28,6 +28,9 @@ on:
 permissions:
   contents: read
 
+# 运维备忘（2026-12-30 2.6.24）：push main 触发 run 52769584880 中 Build macos-arm64
+# 在任何 step 开始前被 cancelled（0 steps，同备忘所述 hosted macOS runner 抖动），
+# PAT 无 actions:write rerun 403，按上方恢复路径①重推本文件小提交重跑三平台。
 # 运维备忘（2026-11-18/19 2.6.10 发布实测）：hosted macOS runner 会成批把
 # build job 在任何 step 开始前标记为 cancelled（无 steps 记录、约 13-15 分钟
 # 后集中取消、远早于 timeout），属基础设施抖动；同轮 Windows/Linux 不受影响。
