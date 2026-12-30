@@ -295,6 +295,12 @@ class ReplicaFirstFrame(TypedDict):
     candidatesVersionId: str | None
     candidates: list[ReplicaCandidate]
     reviewState: NotRequired[str]
+    # 非空表示自动重试已叫停（值是叫停原因码），轮到客户在候选里选定或去原项目重做。
+    autoRetryStopped: NotRequired[str]
+
+
+# 轮到客户操作的等待态。只覆盖「客户不做就一直等」的三种，生成中的等待不算。
+ReplicaNeedsAction = Literal["first_frame_choice", "storyboard_review", "confirm_quote"]
 
 
 class ReplicaProgress(TypedDict):
@@ -332,6 +338,7 @@ class ReplicaSummary(TypedDict):
     sourceFrameAssetId: NotRequired[str]
     failure: NotRequired[ReplicaFailure]
     firstFrame: NotRequired[ReplicaFirstFrame]
+    needsAction: NotRequired[ReplicaNeedsAction]
 
 
 class ReplicaPage(TypedDict):
@@ -450,7 +457,7 @@ def _first_frame_candidates(
     if not rendered and not first_frame:
         return None
     checked = [candidate for candidate in rendered if candidate["state"] != "unchecked"]
-    return {
+    summary: ReplicaFirstFrame = {
         "substage": str(first_frame.get("substage") or "source_frames"),
         "generatedCount": len(rendered),
         "checkedCount": len(checked),
@@ -458,6 +465,10 @@ def _first_frame_candidates(
         "candidatesVersionId": version_id,
         "candidates": rendered,
     }
+    stopped = first_frame.get("autoRetryStopped")
+    if isinstance(stopped, str) and stopped:
+        summary["autoRetryStopped"] = stopped
+    return summary
 
 
 def _pipeline_title(row: BusinessRow, detail: dict[str, object]) -> tuple[str, str | None]:
@@ -584,6 +595,7 @@ def _pipeline_summary(
         if uncertain:
             step, label = 3, "首帧结果待核对"
             rendered_first_frame["reviewState"] = "submission_uncertain"
+    needs_action: ReplicaNeedsAction | None = None
     if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
         review_marker = first_frame.get("review")
         if isinstance(review_marker, dict):
@@ -592,6 +604,11 @@ def _pipeline_summary(
             label = (
                 "等待重新选定首帧" if review_marker.get("inputsChanged") is True else "请选择首帧"
             )
+            needs_action = "first_frame_choice"
+    elif status == rp.STATUS_ANALYZING and isinstance(detail.get("storyboardReview"), dict):
+        needs_action = "storyboard_review"
+    elif status == rp.STATUS_AWAIT_CONFIRM:
+        needs_action = "confirm_quote"
     generation_uncertain = (
         status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW} and detail.get("uncertain") is True
     )
@@ -647,6 +664,8 @@ def _pipeline_summary(
         }
     if rendered_first_frame is not None:
         payload["firstFrame"] = rendered_first_frame
+    if needs_action is not None:
+        payload["needsAction"] = needs_action
     return payload
 
 

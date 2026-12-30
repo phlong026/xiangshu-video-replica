@@ -602,11 +602,14 @@ function ReplicaFramePreview({
   projectId,
   alt,
   choice,
+  note,
 }: {
   assetId: string;
   projectId: string | null;
   alt: string;
   choice?: { label: string; disabled: boolean; onClick: () => void };
+  /** 图片下方的说明：候选为什么被自动质检否决，或已通过。 */
+  note?: string;
 }) {
   const preview = useAssetPreview(assetId, {
     projectId: projectId ?? undefined,
@@ -627,6 +630,7 @@ function ReplicaFramePreview({
         onLoad={preview.onLoad}
         onError={preview.onError}
       />
+      {note && <p className="replica-opening-note">{note}</p>}
       {choice && (
         <Button
           variant="outline"
@@ -1318,6 +1322,28 @@ function ReplicaPipelineControl({
   // 源画面或人物在原项目里换过，之前的候选整体失效：明说要去原项目重新生成，
   // 否则客户看到空白候选区会以为卡住。
   const reviewInputsChanged = frameReview?.inputsChanged === true;
+  // 自动质检的结论要摆到客户眼前：2026-12-30 生产上一条复刻的四张候选全因
+  // 「只换头、未换装」被否，客户只看到四张图，不知道为什么停下来等他选。
+  const frameQuality = status?.firstFrame?.candidates ?? [];
+  const frameQualityById = new Map(
+    frameQuality.map((candidate) => [candidate.assetId, candidate]),
+  );
+  const frameQualityNote =
+    !reviewInputsChanged &&
+    (status?.firstFrame?.checkedCount ?? 0) > 0 &&
+    status?.firstFrame?.passedCount === 0
+      ? `自动生成了 ${status.firstFrame.checkedCount} 张候选，均未通过自动质检。你可以直接选定一张继续，或打开原项目重新生成。${
+          status.firstFrame.autoRetryStopped
+            ? "自动重试已暂停：连续出现同样的问题，继续生成大概率还是不过。"
+            : ""
+        }`
+      : undefined;
+  const frameNote = (assetId: string) => {
+    const quality = frameQualityById.get(assetId);
+    if (quality?.state === "rejected") return quality.issues.join("；");
+    if (quality?.state === "passed") return "已通过自动质检";
+    return undefined;
+  };
   const sourceFrameAssetId =
     typeof firstFrame?.sourceFrameAssetId === "string"
       ? firstFrame.sourceFrameAssetId
@@ -1513,7 +1539,10 @@ function ReplicaPipelineControl({
               源画面或人物已更新，之前的候选不再可用。请在原项目重新生成首帧并选定，选定后会自动继续。
             </p>
           ) : (
-            <p>选一张与第一镜头衔接的首帧，再核对成片费用。</p>
+            <>
+              <p>选一张与第一镜头衔接的首帧，再核对成片费用。</p>
+              {frameQualityNote && <p>{frameQualityNote}</p>}
+            </>
           )}
           <div className="replica-opening-candidates">
             {frameCandidates.map((assetId, index) => (
@@ -1522,6 +1551,7 @@ function ReplicaPipelineControl({
                 projectId={status.projectId}
                 assetId={assetId}
                 alt={`候选首帧 ${index + 1}`}
+                note={frameNote(assetId)}
                 choice={{
                   label:
                     reviewedVersion === candidatesVersionId

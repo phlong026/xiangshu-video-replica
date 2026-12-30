@@ -2812,6 +2812,50 @@ def test_authorized_first_frame_adopts_confirmation_made_in_original_project(
     assert "review" not in first_frame
 
 
+def test_first_frame_choice_wait_keeps_a_stable_start_and_clears_it_on_advance(
+    biz: BusinessConnection,
+    _stub_domains: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """等选图的起点只在开始等待时记一次。
+
+    消息中心的已读判定和「等待选图超时」告警都拿它当发生时刻：30 秒一轮的轮询
+    不能把它刷新，否则已读的提醒会反复变回未读、超时告警永远不触发。客户选定后
+    随等待标记一起清掉，下一段等待重新起算。
+    """
+    slot = "ff-review-since"
+    pipeline_id = _authorized_waiting_for_first_frame_choice(biz, _stub_domains, slot=slot)
+
+    def first_frame() -> dict[str, Any]:
+        row = biz.execute(
+            "SELECT stage_detail FROM replica_pipeline_tasks WHERE id = %s", (pipeline_id,)
+        ).fetchone()
+        return row["stage_detail"]["firstFrame"]
+
+    since = first_frame()["reviewSince"]
+    datetime.fromisoformat(since)
+
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    assert first_frame()["reviewSince"] == since
+
+    # 上线前就在等选图的旧任务没有起点：下一轮轮询补上，而不是一直缺着。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks "
+        "SET stage_detail = stage_detail #- '{firstFrame,reviewSince}' WHERE id = %s",
+        (pipeline_id,),
+    )
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "waiting"
+    assert first_frame()["reviewSince"]
+
+    selection = _human_first_frame_selection(slot, asset_id="manual-9", version_id="ffc-manual")
+    monkeypatch.setattr(stages, "latest_version", lambda *_args: selection)
+    _release_for_next_round(biz, pipeline_id)
+    assert stages.run_pipeline_stage(biz, _acquire(biz, slot=slot)).kind == "advanced"
+    assert "reviewSince" not in first_frame()
+
+
 @pytest.mark.parametrize("version", ["char-1", "different-look", None])
 def test_new_pipeline_only_adopts_manual_frames_of_the_authorized_scene(
     biz: BusinessConnection,

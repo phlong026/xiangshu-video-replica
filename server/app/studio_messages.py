@@ -4,7 +4,8 @@
 任务状态机写入任何数据：
 
 - 任务动态：视频批次与数字人口播的终态（时间取状态触发器的事件时刻，
-  归档/改名不会把同一条任务重新冒泡）。
+  归档/改名不会把同一条任务重新冒泡）；以及一键复刻里轮到客户操作的等待态
+  （选首帧、确认分镜、确认费用）。
 - 账单通知：钱包流水（充值到账、结算扣费、预扣退回、退款、平台调账），
   金额直接读 ``recharge_orders`` / ``billing_operations``，与钱包账本同源。
 - 平台公告：``announcements``，已读回执复用 ``announcement_reads``，和
@@ -29,6 +30,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field
 
+from app import replica_pipeline as rp
 from app.auth import CurrentUser, ReadDatabase, ShortAuthUser
 from app.billing_catalog import SERVICES
 from app.customer_fence import BusinessDbDep
@@ -413,8 +415,93 @@ def _oral_messages(conn: BusinessConnection, user_id: str) -> list[_Message]:
 
 
 # ---------------------------------------------------------------------------
-# 账单通知
+# 一键复刻：轮到客户操作的等待态
 # ---------------------------------------------------------------------------
+
+# 这三个状态下流水线什么都不做，纯等客户：选首帧 / 改分镜 / 确认费用。
+_REPLICA_WAITING_STATUSES = frozenset(
+    {rp.STATUS_FIRST_FRAMING, rp.STATUS_ANALYZING, rp.STATUS_AWAIT_CONFIRM}
+)
+
+
+def _replica_pipeline_messages(conn: BusinessConnection, user_id: str) -> list[_Message]:
+    """把「轮到客户操作」的一键复刻投影成待办消息；复刻终态暂不进消息中心。
+
+    2026-12-30 生产上一条复刻在首帧阶段等客户选图卡了三个多小时、零提醒：卡片
+    本身早就写明「请选择首帧」，但客户不刷新就看不到。发生时刻取各等待态自己的
+    稳定起点（``reviewSince`` / ``storyboardReviewSince`` / ``awaiting_since``）——
+    流水线的 ``updated_at`` 每 30 秒轮询刷新一次，拿它当发生时刻会让已读的提醒
+    反复变回未读。旧任务缺起点时退回创建时刻：时间不准好过提醒冒泡不止。
+    """
+    rows = conn.execute(
+        """
+        SELECT p.id, p.status, p.awaiting_since, p.created_at, p.stage_detail
+        FROM replica_pipeline_tasks p
+        WHERE p.owner_user_id = %s AND p.status = ANY(%s)
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT %s
+        """,
+        (user_id, sorted(_REPLICA_WAITING_STATUSES), _SOURCE_LIMIT),
+    ).fetchall()
+
+    messages: list[_Message] = []
+    for row in rows:
+        status = str(row["status"])
+        raw_detail: object = row["stage_detail"]
+        detail: dict[str, object] = raw_detail if isinstance(raw_detail, dict) else {}
+        since: object = None
+        if status == rp.STATUS_FIRST_FRAMING:
+            first_frame = detail.get("firstFrame")
+            review: object = None
+            if isinstance(first_frame, dict):
+                review = first_frame.get("review")
+            if not isinstance(review, dict):
+                continue
+            kind = "first_frame_choice"
+            asset_ids = review.get("assetIds")
+            if isinstance(asset_ids, list) and asset_ids:
+                title = "一键复刻等待你选择首帧"
+                summary = f"已生成 {len(asset_ids)} 张候选首帧 · 在任务卡片里选定一张后自动继续"
+            else:
+                title = "一键复刻等待你重新选定首帧"
+                summary = "人物或源画面已更新，之前的候选不再可用 · 请打开原项目重新生成首帧"
+            since = first_frame.get("reviewSince") if isinstance(first_frame, dict) else None
+        elif status == rp.STATUS_ANALYZING:
+            review = detail.get("storyboardReview")
+            if not isinstance(review, dict):
+                continue
+            kind = "storyboard_review"
+            title = "一键复刻等待你确认分镜"
+            summary = "分镜一致性校验未通过 · 在原项目修正并保存后自动继续"
+            since = review.get("storyboardReviewSince")
+        else:
+            kind = "confirm_quote"
+            title = "一键复刻等待你确认费用"
+            summary = "拆解与首帧已完成 · 核对费用并确认后开始生成"
+            since = row["awaiting_since"]
+        try:
+            occurred_at = _as_datetime(since) if since else _as_datetime(row["created_at"])
+        except ValueError:
+            occurred_at = _as_datetime(row["created_at"])
+        messages.append(
+            _Message(
+                key=f"replica:{row['id']}:{kind}",
+                category="task",
+                kind=f"replica_{kind}",
+                title=title,
+                summary=summary,
+                tone="warning",
+                status_label="待处理",
+                occurred_at=occurred_at,
+                action=StudioMessageAction(
+                    kind="task",
+                    label="去处理",
+                    task_kind="replica_pipeline",
+                    task_id=str(row["id"]),
+                ),
+            )
+        )
+    return messages
 
 
 def _billing_rows(
@@ -819,6 +906,7 @@ def collect_messages(
     messages: list[_Message] = []
     messages.extend(_generation_messages(conn, actor.id))
     messages.extend(_oral_messages(conn, actor.id))
+    messages.extend(_replica_pipeline_messages(conn, actor.id))
     messages.extend(_announcement_messages(conn, actor.id))
     if not auditor:
         messages.extend(_security_messages(conn, actor.id))

@@ -1342,6 +1342,59 @@ describe("V1.4 任务详情真实成片预览", () => {
     expect(retryStudioTask).not.toHaveBeenCalled();
   });
 
+  it("等客户选首帧的复刻在详情页说明轮到谁，并直达选首帧", async () => {
+    // 2026-12-30 生产：等客户选图三个多小时零提醒，客户进了详情页也只看到
+    // 「任务状态实时以服务端记录为准」。
+    const waiting: StudioTask = {
+      id: "rplc-waiting",
+      backendId: "rplc-waiting",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "running",
+      title: "乡墅参观复刻",
+      submitted: "2026-12-30T07:16:00Z",
+      progressLabel: "请选择首帧",
+      progressStep: 3,
+      progressTotal: 5,
+      pendingAction: "first_frame_choice",
+      projectId: "project-1",
+      sourceAssetId: "asset-source",
+      sourceFrameAssetId: "frame-source",
+    };
+    const value = studio(waiting.id, {
+      state: {
+        ...createState("task-detail"),
+        selectedTaskId: waiting.id,
+        selectedTaskKind: "replica_pipeline",
+        selectedTaskBackendId: waiting.id,
+      },
+      data: data([waiting]),
+    });
+    loadStudioTaskDetail.mockResolvedValue({
+      kind: "replica_pipeline",
+      row: replicaFixture(waiting),
+    });
+    useStudio.mockReturnValue(value);
+    render(<TaskDetailPage />);
+    expect(await screen.findByText("待你选择首帧")).toBeVisible();
+    expect(
+      screen.getByText(/候选首帧已生成，选定一张后自动继续/),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("任务状态实时以服务端记录为准"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "去选择首帧" }));
+    expect(value.navigate).toHaveBeenCalledWith("replica", {
+      draft: expect.objectContaining({
+        projectId: "project-1",
+        sourceId: "asset-source",
+        sourceAssetId: "asset-source",
+      }),
+    });
+  });
+
   it.each([
     ["FIRST_FRAMING", true, undefined, false],
     ["GENERATING", true, undefined, false],
@@ -2077,6 +2130,34 @@ describe("V1.4 工作台首页爆款精选", () => {
 });
 
 describe("工作台我的成片", () => {
+  it("轮到客户操作的复刻在首页横幅里标「待你处理」，并排在生成中的前面", () => {
+    const waiting: StudioTask = {
+      id: "rplc-waiting",
+      backendId: "rplc-waiting",
+      backendKind: "replica_pipeline",
+      backendStatus: "FIRST_FRAMING",
+      type: "视频复刻",
+      status: "running",
+      title: "乡墅参观复刻",
+      submitted: "2026-09-01T12:00:00Z",
+      progressLabel: "请选择首帧",
+      pendingAction: "first_frame_choice",
+    };
+    const value = studio(undefined, {
+      state: createState("workbench"),
+      data: data([runningTask, waiting, taskA]),
+    });
+    useStudio.mockReturnValue(value);
+    render(<WorkbenchPage />);
+    const banner = screen.getByRole("button", { name: /有任务待你处理/ });
+    expect(within(banner).getByText("待你选择首帧")).toBeInTheDocument();
+    // 横幅只放两条：等客户操作的排在生成中的前面，否则等于没提醒。
+    const items = banner.querySelectorAll(".studio-home-progress-item");
+    expect(items[0]).toHaveTextContent("乡墅参观复刻");
+    expect(items[0]).toHaveTextContent("待你选择首帧");
+    expect(items[1]).toHaveTextContent(runningTask.title);
+  });
+
   it("首页只展示最近三条可交付成片，封面缺失时也可查看", () => {
     const older: StudioTask = {
       ...taskA,
@@ -3759,6 +3840,35 @@ describe("V1.4 任务中心列表", () => {
       "aria-valuenow",
       "3",
     );
+  });
+
+  it("轮到客户操作的复刻在状态列标「待你选择首帧」，不显示成生成中", () => {
+    const waiting: StudioTask = {
+      id: "pipeline-waiting",
+      backendKind: "replica_pipeline",
+      backendId: "pipeline-waiting",
+      title: "乡墅参观复刻",
+      type: "视频复刻",
+      status: "running",
+      submitted: "2026-12-30T07:16:00Z",
+      progressLabel: "请选择首帧",
+      progressStep: 3,
+      progressTotal: 5,
+      pendingAction: "first_frame_choice",
+    };
+    useStudio.mockReturnValue(tasksPage({ data: data([waiting]) }));
+
+    render(<TasksPage />);
+
+    const row = screen.getByText(waiting.title).closest("tr");
+    expect(row).not.toBeNull();
+    expect(within(row as HTMLElement).getByText("待你选择首帧")).toBeVisible();
+    expect(
+      within(row as HTMLElement).queryByText("生成中"),
+    ).not.toBeInTheDocument();
+    expect(
+      within(row as HTMLElement).getByText("第 3/5 步 · 请选择首帧"),
+    ).toBeVisible();
   });
 
   it("首帧失败任务显示服务端原因并归入待处理", () => {

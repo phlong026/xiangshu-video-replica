@@ -734,19 +734,22 @@ def _stage_poll_analysis(
     review = detail.get("storyboardReview")
     now = datetime.now(UTC)
     if issues:
-        review_started: datetime | None = None
-        if has_total_authorization(detail):
-            # 授权链路也等客户在原项目改好分镜自动继续（复用老流程的入口与唤醒），
-            # 但有期限：超时后仍按 STORYBOARD_REVIEW_REQUIRED 转手动，不无限占名额。
-            review_started = _storyboard_review_started(review)
-            if review_started is None:
-                review_started = now
-            if (now - review_started).total_seconds() > STORYBOARD_REVIEW_WAIT_SECONDS:
-                return _failed(
-                    "STORYBOARD_REVIEW_REQUIRED",
-                    "分镜一致性校验未通过，等待人工复核超时，请转手动复核。",
-                    retryable=False,
-                )
+        # 等待起点两条链路都记：授权链路拿它算等待上限（等客户在原项目改好分镜
+        # 自动继续，超时仍按 STORYBOARD_REVIEW_REQUIRED 转手动，不无限占名额）；
+        # 消息中心拿它当「等待确认分镜」的发生时刻——updated_at 每轮轮询都刷新，
+        # 用它会让已读的提醒反复变回未读。
+        review_started = _storyboard_review_started(review)
+        if review_started is None:
+            review_started = now
+        if (
+            has_total_authorization(detail)
+            and (now - review_started).total_seconds() > STORYBOARD_REVIEW_WAIT_SECONDS
+        ):
+            return _failed(
+                "STORYBOARD_REVIEW_REQUIRED",
+                "分镜一致性校验未通过，等待人工复核超时，请转手动复核。",
+                retryable=False,
+            )
         started = (
             review.get("startedElapsedSeconds")
             if isinstance(review, dict)
@@ -757,9 +760,8 @@ def _stage_poll_analysis(
             "analysisVersionId": str(analysis_version_id),
             "shotCardVersionId": str(shot_card["id"]),
             "startedElapsedSeconds": started,
+            "storyboardReviewSince": review_started.isoformat(),
         }
-        if review_started is not None:
-            next_review["storyboardReviewSince"] = review_started.isoformat()
         detail["storyboardReview"] = next_review
         _save_stage_detail(conn, lease.id, detail)
         return WAITING
@@ -1519,6 +1521,7 @@ def _advance_with_first_frame_selection(
     asset_id: str,
 ) -> StageResult:
     first_frame.pop("review", None)
+    first_frame.pop("reviewSince", None)
     first_frame.pop("reviewRequired", None)
     first_frame["firstFrameSelectionVersionId"] = str(selection["id"])
     first_frame["firstFrameAssetId"] = asset_id
@@ -1613,6 +1616,10 @@ def _return_to_first_frame_choice(
     做出的有效确认都会被采纳。
     """
     first_frame["reviewRequired"] = True
+    # 回到等待选择 = 新的一段等待：上一段选图时清掉的等待标记不能带进来，
+    # 否则消息中心会把新的提醒当成已读、超时告警会按上一段的起点误报。
+    first_frame.pop("review", None)
+    first_frame.pop("reviewSince", None)
     first_frame.pop("firstFrameAssetId", None)
     first_frame.pop("firstFrameSelectionVersionId", None)
     first_frame["substage"] = "candidates"
@@ -1733,10 +1740,26 @@ def _request_authorized_first_frame_choice(
     review: dict[str, object] = {"candidatesVersionId": version_id, "assetIds": asset_ids}
     if inputs_changed:
         review["inputsChanged"] = True
-    if first_frame.get("review") != review:
+    changed = first_frame.get("review") != review
+    if changed:
         first_frame["review"] = review
+    changed = _mark_first_frame_review_since(first_frame) or changed
+    if changed:
         _save_stage_detail(conn, lease.id, detail)
     return WAITING
+
+
+def _mark_first_frame_review_since(first_frame: dict[str, object]) -> bool:
+    """登记等待客户选图的起点；返回是否有写入。
+
+    只在第一次登记（或旧数据缺省）时写：消息中心的已读判定与「等待选图超时」告警
+    都以它为准——updated_at 会被 30 秒一次的轮询不断刷新，拿它当起点会让已读的
+    提醒反复变回未读、超时告警永远不会触发。随 review 标记一起清除。
+    """
+    if isinstance(first_frame.get("reviewSince"), str):
+        return False
+    first_frame["reviewSince"] = datetime.now(UTC).isoformat()
+    return True
 
 
 def _request_human_first_frame(
@@ -1771,9 +1794,12 @@ def _request_human_first_frame(
         or selected.get("first_frame_asset_id") not in asset_ids
     ):
         review = {"candidatesVersionId": candidates_version_id, "assetIds": asset_ids}
-        if first_frame.get("review") != review:
+        changed = first_frame.get("review") != review
+        if changed:
             first_frame["review"] = review
             first_frame.setdefault("sourceFrameAssetId", payload.get("source_frame_asset_id"))
+        changed = _mark_first_frame_review_since(first_frame) or changed
+        if changed:
             _save_stage_detail(conn, lease.id, detail)
         return WAITING
     return _advance_with_first_frame_selection(
@@ -2064,8 +2090,8 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
                 f"jsonb_set({inner}, '{{firstFrame}}', "
                 "(COALESCE(stage_detail, '{}'::jsonb) #> '{firstFrame}') "
                 "- 'candidateTaskId' - 'sourceFrameTaskId' - 'sourceFrameFallbackTaskId' "
-                "- 'review' - 'structuralRejections' - 'lastIssueCodes' - 'autoRetryStopped' "
-                "- 'compensatedRetried', true)"
+                "- 'review' - 'reviewSince' - 'structuralRejections' - 'lastIssueCodes' "
+                "- 'autoRetryStopped' - 'compensatedRetried', true)"
             )
         for column in clear_columns:
             sets.append(f"{column} = NULL")

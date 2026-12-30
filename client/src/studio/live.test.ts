@@ -538,6 +538,34 @@ describe("一键复刻任务进入统一任务列表", () => {
     );
   });
 
+  it("轮到客户操作的复刻带待办标记：状态仍是进行中，不混进「待核对」", async () => {
+    const page = await api.listReplicaPipelines();
+    const pipeline = page.items[0];
+    if (!pipeline?.firstFrame) throw new Error("测试首帧缺失");
+    api.listReplicaPipelines.mockResolvedValue({
+      ...page,
+      items: [
+        {
+          ...pipeline,
+          status: "FIRST_FRAMING",
+          needsAction: "first_frame_choice",
+          firstFrame: {
+            ...pipeline.firstFrame,
+            autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE",
+          },
+        },
+      ],
+    });
+
+    const [task] = await reloadTaskRows(user);
+    expect(task).toMatchObject({
+      status: "running",
+      submissionUncertain: false,
+      pendingAction: "first_frame_choice",
+      firstFrame: { autoRetryStopped: "STRUCTURAL_QUALITY_FAILURE" },
+    });
+  });
+
   it.each([
     ["FIRST_FRAMING", "首帧结果待核对"],
     ["GENERATING", "成片结果待核对"],

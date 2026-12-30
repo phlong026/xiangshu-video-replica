@@ -512,11 +512,19 @@ def test_pipeline_waiting_for_first_frame_choice_tells_customer_to_pick(
         suffix="pick",
         review={"candidatesVersionId": "cands-1", "assetIds": ["a-1", "a-2"]},
     )
+    # 自动重试叫停过：候选卡片要说明为什么不再自动生成，否则客户以为流水线卡住。
+    biz.execute(
+        "UPDATE replica_pipeline_tasks SET stage_detail = jsonb_set(stage_detail, "
+        "'{firstFrame,autoRetryStopped}', %s::jsonb) WHERE id = %s",
+        ('"STRUCTURAL_QUALITY_FAILURE"', pipeline_id),
+    )
     payload = read_replica_pipeline(
         pipeline_id, biz, CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
     )
     assert payload["progress"] == {"step": 3, "total": 5, "label": "请选择首帧"}
     assert payload["stageDetail"]["firstFrame"]["review"]["assetIds"] == ["a-1", "a-2"]
+    assert payload["needsAction"] == "first_frame_choice"
+    assert payload["firstFrame"]["autoRetryStopped"] == "STRUCTURAL_QUALITY_FAILURE"
 
     stale_id, stale_owner = _seed_pipeline_waiting_for_first_frame_choice(
         biz,
@@ -532,10 +540,48 @@ def test_pipeline_waiting_for_first_frame_choice_tells_customer_to_pick(
     )
     assert payload["progress"] == {"step": 3, "total": 5, "label": "等待重新选定首帧"}
     assert payload["stageDetail"]["firstFrame"]["review"]["inputsChanged"] is True
+    assert payload["needsAction"] == "first_frame_choice"
+    assert "autoRetryStopped" not in payload["firstFrame"]
     biz.execute(
         "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
         ([owner, stale_owner],),
     )
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "expected"),
+    [
+        (rp.STATUS_ANALYZING, {"storyboardReview": {"issues": []}}, "storyboard_review"),
+        (rp.STATUS_ANALYZING, {}, None),
+        (rp.STATUS_AWAIT_CONFIRM, {}, "confirm_quote"),
+        (rp.STATUS_FIRST_FRAMING, {"firstFrame": {"substage": "candidates"}}, None),
+        (rp.STATUS_GENERATING, {}, None),
+    ],
+)
+def test_summary_flags_only_the_waits_that_need_the_customer(
+    biz: BusinessConnection, status: str, detail: dict[str, object], expected: str | None
+) -> None:
+    """needsAction 只标「客户不动就一直等」的三种等待；机器自己在跑的等待不算，
+    任务中心与消息中心据此区分「待你处理」和「处理中」。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = f"needs-action-owner-{status}-{expected or 'none'}"
+    pipeline_id = _seed_pipeline_list_item(
+        biz,
+        owner=owner,
+        suffix=f"needs-{status}-{expected or 'none'}",
+        status=status,
+        detail=detail,
+    )
+    payload = read_replica_pipeline(
+        pipeline_id, biz, CurrentUser(id=owner, username=owner, display_name=owner, role="customer")
+    )
+    if expected is None:
+        assert "needsAction" not in payload
+    else:
+        assert payload["needsAction"] == expected
+    biz.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,))
 
 
 def test_confirming_first_frame_wakes_pipeline_waiting_for_choice(

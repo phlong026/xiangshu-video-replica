@@ -1981,6 +1981,15 @@
   object-fit: contain;
 }
 
+/* 候选首帧的质检结论：跟图同宽，不把候选行撑乱。 */
+.replica-opening-note {
+  color: #969892;
+  font-size: 12px;
+  line-height: 1.5;
+  margin: 0;
+  max-width: 10rem;
+}
+
 /* 素材库 2026-12-23 改版：文件夹导航 + 外链跳转卡片（图标文字，无封面）。 */
 .content-material-folders {
   display: flex;
