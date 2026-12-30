@@ -7,7 +7,8 @@ import json
 import time
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -417,6 +418,58 @@ def test_long_storyboard_review_keeps_video_and_does_not_repeat_forever() -> Non
     assert payload["shots"][0]["motion"]["subject_motion_state"] == "STATIC"
     assert payload["source_review"]["status"] == "INCOMPLETE"
     assert "source_review" in payload["provider_response_ref"]["raw"]
+
+
+@pytest.mark.parametrize(
+    "analysis",
+    [
+        {},
+        None,
+        {"duration_seconds": None},
+        {"duration_seconds": "NaN"},
+        {"duration_seconds": "inf"},
+        {"duration_seconds": "-inf"},
+        {"duration_seconds": 0},
+        {"duration_seconds": -1},
+        {"duration_seconds": True},
+        {"duration_seconds": "bad"},
+        {"duration_seconds": []},
+        {"duration_seconds": 10**400},
+    ],
+)
+def test_manual_save_rejects_invalid_analysis_duration(
+    monkeypatch: pytest.MonkeyPatch, analysis: Any
+) -> None:
+    from fastapi import HTTPException
+
+    from app import analysis_routes
+
+    monkeypatch.setattr(analysis_routes, "require_not_auditor", lambda *a, **kw: None)
+    monkeypatch.setattr(analysis_routes, "require_project_access", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        analysis_routes,
+        "load_analysis_version",
+        lambda *a: {"project_id": "p", "payload_json": json.dumps({"analysis": analysis})},
+    )
+    monkeypatch.setattr(
+        analysis_routes,
+        "create_shot_card_version",
+        lambda *a, **kw: pytest.fail("时长无效时不能写入分镜"),
+    )
+
+    db = MagicMock()
+    db.write.return_value.__enter__.return_value = (None, SimpleNamespace(id="user"))
+    with pytest.raises(HTTPException) as error:
+        analysis_routes.update_analysis_shots(
+            "a",
+            analysis_routes.UpdateShotCardsRequest(shots=_payload()["shots"]),
+            db,
+        )
+    assert error.value.status_code == 409
+    assert cast(dict[str, str], error.value.detail) == {
+        "code": "ANALYSIS_DURATION_MISSING",
+        "message": "拆解结果缺少有效时长，请重新拆解。",
+    }
 
 
 def test_manual_save_returns_located_422_and_does_not_persist(

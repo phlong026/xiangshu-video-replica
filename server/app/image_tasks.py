@@ -62,6 +62,7 @@ from app.simple_character import (
     create_simple_scene_look,
     prepare_simple_character_generation,
     regenerate_simple_character_contact_sheet,
+    require_regeneration_baseline,
     stage_simple_character_creation,
 )
 from app.storage import (
@@ -981,13 +982,19 @@ def record_image_task_provider(
     model: str,
 ) -> None:
     """Persist the selected provider before any paid image call can begin."""
+    columns = "result_json"
+    if table == "character_sheet_tasks":
+        columns += ", operation, identity_id"
     current = conn.execute(
-        f"SELECT result_json FROM {table} WHERE id = %s AND status = 'RUNNING' AND "
+        f"SELECT {columns} FROM {table} WHERE id = %s AND status = 'RUNNING' AND "
         "locked_by = %s AND attempt = %s",
         (lease.id, lease.worker_id, lease.attempt),
     ).fetchone()
     if current is None:
         raise RuntimeError("image task lease was lost")
+    if table == "character_sheet_tasks" and current["operation"] == "REGENERATE":
+        # 在付费前拦截缺失的基础版本，发布时仍需复核出图期间的变更。
+        require_regeneration_baseline(conn, str(current["identity_id"]))
     payload: dict[str, object] = {}
     if current["result_json"] is not None:
         try:
