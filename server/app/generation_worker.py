@@ -1681,8 +1681,8 @@ def run_pg_worker_once(
             except Exception as exc:  # noqa: BLE001 - 编排异常不得拖垮 worker
                 _log_replica_drive_failure(replica_lease, exc)
                 outcome = "failed"
-            if outcome == "waiting":
-                # 退避已落库，继续找其他到期任务，等待本身不触发整轮重扫。
+            # 取消收尾仍按原次序计数并让子任务执行取消，只有普通等待能跳过。
+            if outcome == "waiting" and replica_lease.status != rp.STATUS_DRAINING:
                 continue
             yield 1
             if outcome != "advanced":

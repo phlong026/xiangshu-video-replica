@@ -392,20 +392,30 @@ def test_waiting_pipeline_does_not_hide_next_ready_lease(worker_cycle, monkeypat
     def acquire(conn, *, worker_id):
         lease = next(leases)
         calls.append(lease)
-        return lease
+        return SimpleNamespace(status=replica_pipeline.STATUS_ANALYZING, outcome=lease)
 
     monkeypatch.setattr(replica_pipeline, "acquire_replica_pipeline", acquire)
-    monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", lambda conn, lease: lease)
+    monkeypatch.setattr(
+        generation_worker, "_drive_replica_pipeline", lambda conn, lease: lease.outcome
+    )
     assert run(1) == 1
     assert calls == ["prompt", "waiting", "advanced"]
 
 
 def test_waiting_pipeline_does_not_trigger_another_scan(worker_cycle, monkeypatch):
     run, calls, pending, _ = worker_cycle
-    pending[_CLAIMS[0]] = object()
+    pending[_CLAIMS[0]] = SimpleNamespace(status=replica_pipeline.STATUS_ANALYZING)
     monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", lambda *_: "waiting")
     assert run() == 0
     assert calls == ["prompt", _CLAIMS[0], *_CLAIMS]
+
+
+def test_draining_pipeline_keeps_its_turn_before_child_cancellation(worker_cycle, monkeypatch):
+    run, calls, pending, _ = worker_cycle
+    pending[_CLAIMS[0]] = SimpleNamespace(status=replica_pipeline.STATUS_DRAINING)
+    monkeypatch.setattr(generation_worker, "_drive_replica_pipeline", lambda *_: "waiting")
+    assert run(1) == 1
+    assert calls == ["prompt", _CLAIMS[0]]
 
 
 def test_empty_inputs_do_not_skip_video_or_preclaim_follow_up(worker_cycle, monkeypatch):
