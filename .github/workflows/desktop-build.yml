@@ -1,4 +1,5 @@
 name: Desktop installers
+# 第四次触发尝试（2026-12-31 00:09）：待 macos runner 池恢复后重跑三平台。
 
 on:
   workflow_dispatch:
