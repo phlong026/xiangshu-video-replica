@@ -39,6 +39,7 @@ from app.alert_policy import (
     NotificationPolicy,
     load_alert_rules,
     policy_for,
+    preserved_policy_entries,
 )
 from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection
@@ -1094,9 +1095,15 @@ def update_alert_settings(
             ),
         )
         if body.notification_policies is not None:
+            # 策略数组整体覆盖：库里更新的版本写入、本版本不认识的条目原样带回，
+            # 否则这次保存会把它们删掉（评审 R2-07）。
+            stored_raw = conn.execute(
+                "SELECT notification_policies_json FROM alert_settings WHERE id=1"
+            ).fetchone()
+            preserved = preserved_policy_entries(stored_raw[0]) if stored_raw else []
             conn.execute(
                 "UPDATE alert_settings SET notification_policies_json=%s::jsonb WHERE id=1",
-                (json.dumps([v.model_dump() for v in body.notification_policies]),),
+                (json.dumps([v.model_dump() for v in body.notification_policies] + preserved),),
             )
         if body.failure_rules is not None:
             conn.execute(

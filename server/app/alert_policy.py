@@ -1,7 +1,8 @@
 """告警配置只复用已有管理账号和邮件通道，不推导新的外发权限。"""
 
+import json
 import logging
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -87,6 +88,19 @@ class FailureRule(BaseModel):
     min_sample_size: int = Field(ge=1, le=1000000)
 
 
+def _stored_payload(value: object) -> list[object]:
+    parsed = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(parsed, list):
+        raise ValueError("告警配置必须是数组")
+    return list(parsed)
+
+
+def _unknown_policy_key(value: object) -> str | None:
+    """条目是更新的版本写入、本版本不认识的策略时返回其类别，否则 None。"""
+    key = value.get("key") if isinstance(value, dict) else None
+    return key if isinstance(key, str) and key not in _ALERT_KEYS else None
+
+
 def load_alert_rules(
     conn: BusinessConnection,
 ) -> tuple[list[NotificationPolicy], list[FailureRule]]:
@@ -95,27 +109,35 @@ def load_alert_rules(
     ).fetchone()
     if row is None:
         return [], []
-    import json
-
-    def payload(value: object) -> list[object]:
-        parsed = json.loads(value) if isinstance(value, str) else value
-        if not isinstance(parsed, list):
-            raise ValueError("告警配置必须是数组")
-        return list(parsed)
-
     policies: list[NotificationPolicy] = []
-    for value in payload(row[0]):
-        key = value.get("key") if isinstance(value, dict) else None
-        if isinstance(key, str) and key not in _ALERT_KEYS:
-            # 更新的版本写入、本版本不认识的类别：跳过。整体校验失败会让告警
-            # 配置读不出来，回滚旧版本时整页告警随之失效（评审 F11）。
-            logger.warning("skip alert policy unknown to this version: %s", key)
+    for value in _stored_payload(row[0]):
+        unknown_key = _unknown_policy_key(value)
+        if unknown_key is not None:
+            # 跳过而不是整体校验失败：否则告警配置读不出来，回滚旧版本时整页告警
+            # 随之失效（评审 F11）。
+            logger.warning("skip alert policy unknown to this version: %s", unknown_key)
             continue
         policies.append(NotificationPolicy.model_validate(value))
     return (
         policies,
-        [FailureRule.model_validate(v) for v in payload(row[1])],
+        [FailureRule.model_validate(v) for v in _stored_payload(row[1])],
     )
+
+
+def preserved_policy_entries(stored_raw: object) -> list[dict[str, Any]]:
+    """存储的原始策略里本版本不认识的条目：整体覆盖写入时原样带回。
+
+    设置读取接口只返回本版本认识的策略，值守在当前版本编辑任意类别后提交的
+    列表里没有它们——不带回的话，更新的版本写入的类别会在这次保存里被删掉
+    （评审 R2-07）。
+    """
+    try:
+        values = _stored_payload(stored_raw)
+    except ValueError:
+        return []
+    return [
+        dict(value) for value in values if isinstance(value, dict) and _unknown_policy_key(value)
+    ]
 
 
 def policy_for(key: str, policies: list[NotificationPolicy]) -> NotificationPolicy:

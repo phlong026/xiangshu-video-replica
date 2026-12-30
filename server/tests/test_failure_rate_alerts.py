@@ -976,6 +976,80 @@ def test_oral_provider_credit_code_becomes_balance_alert(api: TestClient, seeded
     assert "请充值，" not in item["detail"]
 
 
+def test_oral_provider_credit_code_alone_is_enough_for_balance_alert(
+    api: TestClient, seeded: str
+) -> None:
+    """只靠已登记的业务码命中：响应与文案都不含「余额/积分」字样时也要报（评审 R2-08，
+    此前的用例同时写了业务码与原话，删掉业务码匹配也照样通过）。"""
+    import psycopg as _psycopg
+
+    with _psycopg.connect(seeded, autocommit=True) as raw:
+        raw.execute(
+            "INSERT INTO external_call_logs "
+            "(id, provider, endpoint_name, outcome, task_type, provider_error_code, "
+            " provider_message, response_body) "
+            "VALUES (%s, 'hifly', 'oral/video', 'PROVIDER_ERROR', 'ORAL_VIDEO', '1002', %s, %s)",
+            (str(uuid.uuid4()), "请求被拒绝", '{"code":1002}'),
+        )
+
+    items = {item["key"]: item for item in api.get("/api/control/alerts/overview").json()["items"]}
+    assert (
+        items["provider_balance_error"]["headline"] == "数字人口播服务余额不足，已出现付费调用被拒"
+    )
+
+
+def test_saving_alert_settings_keeps_policies_unknown_to_this_version(
+    api: TestClient, seeded: str
+) -> None:
+    """更新的版本写入了本版本不认识的告警类别：读取接口不返回它，但值守在当前版本
+    保存任意设置后它必须还在库里——策略数组整体覆盖，不带回就等于删掉（评审 R2-07）。"""
+    import psycopg as _psycopg
+
+    future = {
+        "key": "some_future_alert",
+        "enabled": False,
+        "threshold_count": 3,
+        "window_minutes": 60,
+        "channel": "email",
+        "recipient_user_id": "oncall",
+    }
+    with _psycopg.connect(seeded, autocommit=True) as raw:
+        original = raw.execute(
+            "SELECT notification_policies_json FROM alert_settings WHERE id = 1"
+        ).fetchone()[0]
+        raw.execute(
+            "UPDATE alert_settings SET notification_policies_json = %s::jsonb WHERE id = 1",
+            (json.dumps([{"key": "failure_rate", "threshold_count": 1}, future]),),
+        )
+    try:
+        keys = [item["key"] for item in api.get(_SETTINGS_PATH).json()["notification_policies"]]
+        assert keys == ["failure_rate"]
+
+        saved = _put_settings(
+            api,
+            notification_policies=[
+                {"key": "failure_rate", "threshold_count": 1},
+                {"key": "provider_balance_error", "threshold_count": 1},
+            ],
+        )
+        assert saved.status_code == 200, saved.text
+
+        with _psycopg.connect(seeded, autocommit=True) as raw:
+            stored = raw.execute(
+                "SELECT notification_policies_json FROM alert_settings WHERE id = 1"
+            ).fetchone()[0]
+        by_key = {item["key"]: item for item in stored}
+        assert by_key["some_future_alert"] == future
+        assert by_key["provider_balance_error"]["threshold_count"] == 1
+    finally:
+        # 接口保存会带回不认识的条目，恢复原状只能直接写库。
+        with _psycopg.connect(seeded, autocommit=True) as raw:
+            raw.execute(
+                "UPDATE alert_settings SET notification_policies_json = %s::jsonb WHERE id = 1",
+                (json.dumps(original),),
+            )
+
+
 def test_balance_error_detected_by_http_status_or_plain_message(
     api: TestClient, seeded: str
 ) -> None:

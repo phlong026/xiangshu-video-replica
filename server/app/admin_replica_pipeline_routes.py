@@ -65,12 +65,20 @@ def _admin_first_frame(
     first_frame: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
     stopped = first_frame.get("autoRetryStopped")
     since = first_frame.get("reviewSince")
+    # 连击与「已叫停」描述的是首帧阶段里这一轮重试的现状：客户选了图、任务失败或
+    # 排空后这些字段会留在 stage_detail 里（人工接受被否候选时保留作历史），不再
+    # 当作现状展示（评审 R2-05）。
+    in_first_framing = status == rp.STATUS_FIRST_FRAMING
     return {
         "paidCandidateTasks": int(first_frame.get("paidCandidateTasks") or 0),
         "freeCandidateTasks": int(first_frame.get("freeCandidateTasks") or 0),
         # 连续结构性否决的当前连击长度（遇复核带或通过即归零），不是累计数。
-        "structuralRejections": int(first_frame.get("structuralRejections") or 0),
-        "autoRetryStopped": stopped if isinstance(stopped, str) and stopped else None,
+        "structuralRejections": (
+            int(first_frame.get("structuralRejections") or 0) if in_first_framing else 0
+        ),
+        "autoRetryStopped": (
+            stopped if in_first_framing and isinstance(stopped, str) and stopped else None
+        ),
         # 只在任务确实停在「等客户选图」时给：失败/排空/过期时失败收口用 JSONB 合并
         # 保留原 stage_detail，等待标记会残留，但客户已经无从操作（评审 F09）。
         "awaitingChoiceSince": (

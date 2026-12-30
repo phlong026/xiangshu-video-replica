@@ -803,6 +803,8 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
                     "paidCandidateTasks": 3,
                     "reviewSince": since,
                     "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1"]},
+                    "structuralRejections": 2,
+                    "autoRetryStopped": "STRUCTURAL_QUALITY_FAILURE",
                 },
             },
         )
@@ -832,7 +834,8 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
         "autoRetryStopped": None,
         "awaitingChoiceSince": None,
     }
-    # 已失败的任务：等待标记残留也不显示「等客户选图」（评审 F09）。
+    # 已失败的任务：等待标记残留也不显示「等客户选图」（评审 F09）；连击与「已叫停」
+    # 也只在首帧阶段才算现状，终态不展示（评审 R2-05）。
     assert by_id[failed]["needsAction"] is None
     assert by_id[failed]["firstFrame"] == {
         "paidCandidateTasks": 3,

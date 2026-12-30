@@ -1114,6 +1114,15 @@ def _first_frame_candidates(
         return _observe_uncertain_first_frame(
             conn, lease, detail, first_frame, task_id=str(task_id)
         )
+    if authorized and _first_frame_wait_is_expired(first_frame):
+        # 观察超时写下的等待是临时的：首帧任务已被管理员核对恢复（重新在途，或有了
+        # 新的终态）。不清掉的话新终态会被下面的短路当成「已消费」拦住——恢复后即使
+        # 候选通过质检也不会自动确认，可重试的失败也走不了正常裁决（评审 R2-01）；
+        # 等待起点也要一起清，之后若真的转人工，从客户可操作的时刻重新起算（R2-04）。
+        first_frame.pop("review", None)
+        first_frame.pop("reviewSince", None)
+        first_frame.pop("reviewReason", None)
+        _save_stage_detail(conn, lease.id, detail)
     if status in {"PENDING", "RUNNING"}:
         return WAITING
     if authorized and isinstance(first_frame.get("review"), dict):
@@ -1206,7 +1215,9 @@ def _observe_uncertain_first_frame(
     _save_stage_detail(conn, lease.id, detail)
     # 等待期满：之前已有候选就让客户从现有候选里选，一张都没有只能明确失败。
     if isinstance(first_frame.get("candidatesVersionId"), str):
-        return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
+        return _ask_human_to_choose_first_frame(
+            conn, lease, detail, first_frame, uncertain_timeout=True
+        )
     return _failed(
         "FIRST_FRAME_SUBMISSION_UNCERTAIN",
         "首帧生成中断且结果待核对，已停止自动推进。可以重新发起；"
@@ -1431,6 +1442,10 @@ def _decide_authorized_first_frame(
             "首帧候选缺少可核验的质检证据，已安全停止自动推进。",
         )
     if chosen_asset_id is not None:
+        # 连续否决是「这一轮重试」的连击：出图通过即归零，否则任务交付后管理端还
+        # 挂着「连续结构性否决 N 张」。人工接受被否候选时保留下来作历史（评审 R2-05）。
+        first_frame["structuralRejections"] = 0
+        first_frame.pop("lastIssueCodes", None)
         try:
             selection = confirm_first_frame(
                 conn,
@@ -1548,6 +1563,7 @@ def _advance_with_first_frame_selection(
 ) -> StageResult:
     first_frame.pop("review", None)
     first_frame.pop("reviewSince", None)
+    first_frame.pop("reviewReason", None)
     first_frame.pop("reviewRequired", None)
     first_frame["firstFrameSelectionVersionId"] = str(selection["id"])
     first_frame["firstFrameAssetId"] = asset_id
@@ -1556,12 +1572,36 @@ def _advance_with_first_frame_selection(
     return ADVANCED
 
 
+# 首帧等待标记的来源：常规裁决（预算用尽 / 结构性早停 / 平台承担那张没出图）写下的
+# 等待是终态，之后只等客户；观察超时写下的等待是临时的，首帧任务被核对恢复后作废。
+_REVIEW_REASON_UNCERTAIN_TIMEOUT = "UNCERTAIN_TIMEOUT"
+
+
+def _first_frame_wait_is_expired(first_frame: dict[str, object]) -> bool:
+    """观察超时写下的临时等待，是否已因首帧任务离开待核对而作废。"""
+    return (
+        isinstance(first_frame.get("review"), dict)
+        and first_frame.get("reviewReason") == _REVIEW_REASON_UNCERTAIN_TIMEOUT
+    )
+
+
 def _ask_human_to_choose_first_frame(
     conn: BusinessConnection,
     lease: rp.ReplicaPipelineLease,
     detail: dict[str, object],
     first_frame: dict[str, object],
+    *,
+    uncertain_timeout: bool = False,
 ) -> StageResult:
+    reason = _REVIEW_REASON_UNCERTAIN_TIMEOUT if uncertain_timeout else None
+    if first_frame.get("reviewReason") != reason:
+        # 常规裁决转人工时不带来源：此前若留过观察超时的临时来源，一并清掉，
+        # 否则下一次核对恢复会把这次真正的等待也当成临时的清掉。
+        if reason is None:
+            first_frame.pop("reviewReason", None)
+        else:
+            first_frame["reviewReason"] = reason
+        _save_stage_detail(conn, lease.id, detail)
     if has_total_authorization(detail):
         # 授权链路按「当前仍然有效的候选 + 客户最新的有效确认」判定，不依赖流水线
         # 自己那一张任务的产物版本。
@@ -1646,6 +1686,7 @@ def _return_to_first_frame_choice(
     # 否则消息中心会把新的提醒当成已读、超时告警会按上一段的起点误报。
     first_frame.pop("review", None)
     first_frame.pop("reviewSince", None)
+    first_frame.pop("reviewReason", None)
     first_frame.pop("firstFrameAssetId", None)
     first_frame.pop("firstFrameSelectionVersionId", None)
     first_frame["substage"] = "candidates"
@@ -1741,31 +1782,28 @@ def _request_authorized_first_frame_choice(
             asset_id=str(selection["asset_id"]),
         )
     previous = first_frame.get("review")
-    previous_assets = (
-        [str(value) for value in previous["assetIds"]]
-        if isinstance(previous, dict) and isinstance(previous.get("assetIds"), list)
-        else []
-    )
     previous_version = (
         str(previous.get("candidatesVersionId"))
         if isinstance(previous, dict) and previous.get("candidatesVersionId")
         else None
     )
     pool = _current_first_frame_pool(conn, lease, detail)
+    review: dict[str, object]
     if pool is None:
         # 上一批候选随输入变化整体失效，客户还没做出新的：卡片只保留去原项目的入口。
-        version_id = previous_version or str(first_frame.get("candidatesVersionId") or "")
-        asset_ids: list[str] = []
-        inputs_changed = True
+        review = {
+            "candidatesVersionId": previous_version
+            or str(first_frame.get("candidatesVersionId") or ""),
+            "assetIds": [],
+            "inputsChanged": True,
+        }
     else:
+        # 有可选候选就能选，「输入变化」只在没有候选时才提。此前还按「池里一张旧
+        # 候选都没有」标记并一直沿用：客户在原项目重新生成出有效候选后，卡片仍
+        # 提示「请重新生成」、却同时摆出可选的新候选，详情与消息中心的口径也对
+        # 不上（评审 R2-06）。
         version_id, asset_ids = pool
-        # 同输入的候选池会逐张结转；新池里一张旧候选都没有，说明输入换过了。
-        inputs_changed = bool(previous_assets) and not set(previous_assets) & set(asset_ids)
-    if isinstance(previous, dict) and previous.get("inputsChanged") is True:
-        inputs_changed = True
-    review: dict[str, object] = {"candidatesVersionId": version_id, "assetIds": asset_ids}
-    if inputs_changed:
-        review["inputsChanged"] = True
+        review = {"candidatesVersionId": version_id, "assetIds": asset_ids}
     changed = first_frame.get("review") != review
     if changed:
         first_frame["review"] = review
@@ -2116,8 +2154,9 @@ def drive_pipeline_once(conn: BusinessConnection, lease: rp.ReplicaPipelineLease
                 f"jsonb_set({inner}, '{{firstFrame}}', "
                 "(COALESCE(stage_detail, '{}'::jsonb) #> '{firstFrame}') "
                 "- 'candidateTaskId' - 'sourceFrameTaskId' - 'sourceFrameFallbackTaskId' "
-                "- 'review' - 'reviewSince' - 'structuralRejections' - 'lastIssueCodes' "
-                "- 'autoRetryStopped' - 'compensatedRetried' - 'candidateGuidance', true)"
+                "- 'review' - 'reviewSince' - 'reviewReason' - 'structuralRejections' "
+                "- 'lastIssueCodes' - 'autoRetryStopped' - 'compensatedRetried' "
+                "- 'candidateGuidance', true)"
             )
         for column in clear_columns:
             sets.append(f"{column} = NULL")
