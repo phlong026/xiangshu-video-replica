@@ -2198,6 +2198,65 @@ def test_character_sheet_quality_transport_failure_is_definitive_and_retryable(f
     assert len(inspector.calls) == 1
 
 
+@pytest.mark.parametrize("status", [401, 403])
+def test_character_sheet_quality_distinguishes_authentication_failure(monkeypatch, status):
+    from app import first_frames
+    from app.image_tasks import image_provider_failure_is_definitive, inspect_character_sheet_task
+
+    calls = []
+
+    class Opener:
+        def open(self, request, **_kwargs):
+            raise HTTPError(request.full_url, status, "diagnostic-only", hdrs=None, fp=None)
+
+    monkeypatch.setattr(first_frames, "build_opener", lambda *_args: Opener())
+    monkeypatch.setattr("app.external_calls._insert", calls.append)
+    inspector = first_frames.ApilioFirstFrameQualityInspector(api_key="test-key")
+    prepared, generation = _character_sheet_task_inputs(inspector)
+    with pytest.raises(HTTPException) as error:
+        inspect_character_sheet_task(prepared, generation)
+
+    assert image_provider_failure_is_definitive(error.value)
+    [call] = calls
+    assert call.http_status == status and call.outcome == "PROVIDER_ERROR"
+    assert error.value.status_code == 502
+    assert error.value.detail["code"] == "CHARACTER_SHEET_QUALITY_UNAVAILABLE"
+    assert error.value.detail["failure_kind"] == "definitive"
+    assert error.value.detail["message"] == (
+        "人物五视图质检服务认证失败，本次结果未发布。请联系管理员核查质检服务配置和模型权限。"
+        if status == 401
+        else "人物五视图质检服务暂不可用，本次结果未发布，请重新生成。"
+    )
+    assert call.model == inspector.model == call.request_summary["model"]
+
+
+def test_first_frame_logs_quality_model_without_overwriting_generation_model(monkeypatch):
+    from app import first_frames
+    from app.external_calls import external_call_model, record_external_call
+
+    calls = []
+
+    class Opener:
+        def open(self, request, **_kwargs):
+            raise HTTPError(request.full_url, 401, "denied", hdrs=None, fp=None)
+
+    monkeypatch.setattr(first_frames, "build_opener", lambda *_args: Opener())
+    monkeypatch.setattr("app.external_calls._insert", calls.append)
+    inspector = first_frames.ApilioFirstFrameQualityInspector(api_key="test-key", model="qc-test")
+    with external_call_model("image-test"):
+        with pytest.raises(first_frames.QualityInspectionAuthenticationFailed):
+            inspector.inspect_source(
+                image(png_with_dimensions(940, 1672), "image/png", "input.png")
+            )
+        record_external_call(
+            provider="apilio", endpoint="test", method="GET", url=None, outcome="SUCCEEDED"
+        )
+    quality, following = calls
+    assert quality.http_status == 401
+    assert quality.model == quality.request_summary["model"] == "qc-test"
+    assert following.model == "image-test"
+
+
 def test_character_sheet_quality_treats_scene_text_as_untrusted_data():
     from app.first_frames import ApilioFirstFrameQualityInspector, GeneratedImage
 
@@ -2471,6 +2530,74 @@ def test_async_scene_persists_receipt_before_poll_and_resume_never_posts(monkeyp
         )
     assert events == ["post", "save", "poll", "poll"]
     assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "response,latency,elapsed",
+    [
+        ("pending", 2, 600),
+        ("pending", 8, 606),
+        ("rate_limited", 8, 611),
+        ("late_success", 8, 606),
+        ("slow_heartbeat", 8, 600),
+    ],
+)
+def test_async_scene_stops_waiting_at_deadline_but_keeps_late_result(
+    monkeypatch, response, latency, elapsed
+):
+    from types import SimpleNamespace
+
+    from app import first_frames
+
+    provider = ApilioImageProvider(api_key="test-key")
+    receipt = {
+        "task_id": "scene-task",
+        "model": "gpt-image-2",
+        "account_fingerprint": provider.account_fingerprint,
+        "output_count": 1,
+    }
+    now = 0
+    starts = []
+    images = [object()]
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def heartbeat():
+        if response == "slow_heartbeat" and now == 598:
+            advance(2)
+
+    def poll(task_id, *, output_count):
+        assert (task_id, output_count) == ("scene-task", 1)
+        starts.append(now)
+        advance(latency)
+        if response == "late_success" and now >= 600:
+            return images
+        if response == "rate_limited":
+            raise RetryableImageProviderFailed("temporary", rate_limited=True)
+        return None
+
+    monkeypatch.setattr(first_frames, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    monkeypatch.setattr(provider, "poll_edit", poll)
+
+    def resume():
+        return first_frames.generate_scene_async(
+            SimpleNamespace(model="gpt-image-2", quantity=1),
+            provider=provider,
+            submission=receipt,
+            save_submission=lambda _: pytest.fail("receipt overwritten"),
+            before_paid_call=lambda: pytest.fail("duplicate submission"),
+            heartbeat=heartbeat,
+        )
+
+    if response == "late_success":
+        assert resume() is images
+    else:
+        with pytest.raises(RetryableImageProviderFailed, match="receipt retained"):
+            resume()
+    assert now == elapsed
+    assert starts == list(range(0, 598 if response == "slow_heartbeat" else 600, latency + 5))
 
 
 def test_async_scene_failed_receipt_write_never_polls(monkeypatch):

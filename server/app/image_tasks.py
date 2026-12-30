@@ -41,6 +41,7 @@ from app.first_frames import (
     ImageProvider,
     ImageProviderFailed,
     ImageProviderResultUnusable,
+    QualityInspectionAuthenticationFailed,
     RetryableImageProviderFailed,
     StoredFirstFrameCandidates,
     complete_first_frame_generation,
@@ -1566,11 +1567,17 @@ def inspect_character_sheet_task(
     except (FirstFrameQualityInspectorFailed, ImageProviderFailed) as exc:
         # 生图已经成功返回。质检通道的超时、429、尺寸限制或非法 JSON 都是
         # 独立的确定性失败，绝不能伪装成生图提交未知后自动重发付费请求。
+        message = "人物五视图质检服务暂不可用，本次结果未发布，请重新生成。"
+        if isinstance(exc, QualityInspectionAuthenticationFailed):
+            message = (
+                "人物五视图质检服务认证失败，本次结果未发布。"
+                "请联系管理员核查质检服务配置和模型权限。"
+            )
         raise HTTPException(
             status_code=502,
             detail={
                 "code": "CHARACTER_SHEET_QUALITY_UNAVAILABLE",
-                "message": "人物五视图质检服务暂不可用，本次结果未发布，请重新生成。",
+                "message": message,
                 "failure_kind": "definitive",
             },
         ) from exc
