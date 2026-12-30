@@ -1267,7 +1267,6 @@ def test_slow_read_does_not_block_parallel_homepage_reads_or_download_grant(
     customer_app: FastAPI, route_state: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """真库行锁回归：慢响应尚未结束时，首页查询与下载授权仍须独立完成。"""
-    from app import db_pg
     from app.generation_routes import router as generation_router
     from app.oral_routes import router as oral_router
     from app.storage import STORAGE_ROOT_ENV
@@ -1277,10 +1276,9 @@ def test_slow_read_does_not_block_parallel_homepage_reads_or_download_grant(
     for router in (generation_router, oral_router, studio_router, viral_router):
         customer_app.include_router(router)
     monkeypatch.setenv(STORAGE_ROOT_ENV, str(tmp_path))
-    monkeypatch.setattr(db_pg, "PG_POOL_OPTIONS", db_pg.PG_POOL_OPTIONS + " -c lock_timeout=200ms")
     ready, release = _hold_customer_read_response(customer_app)
 
-    with TestClient(customer_app, raise_server_exceptions=False) as test_client:
+    with TestClient(customer_app) as test_client:
         customer = _activate_customer(test_client, route_state, suffix="a")
         headers = _bearer(str(customer["session_token"]))
         project = test_client.post("/api/projects", json={"name": "并发预览"}, headers=headers)
@@ -1304,6 +1302,13 @@ def test_slow_read_does_not_block_parallel_homepage_reads_or_download_grant(
             )
             try:
                 assert ready.wait(5), "the authenticated slow response never started"
+                # 并发认证会短暂互相等锁。在它们开始前，单独验证慢响应已释放会话行锁。
+                with psycopg.connect(route_state, autocommit=True) as probe:
+                    row = probe.execute(
+                        "SELECT 1 FROM customer_session_state WHERE user_id = %s FOR UPDATE NOWAIT",
+                        (customer["user_id"],),
+                    ).fetchone()
+                    assert row == (1,)
                 paths = (
                     "/api/wallet",
                     "/api/projects",
@@ -1318,6 +1323,7 @@ def test_slow_read_does_not_block_parallel_homepage_reads_or_download_grant(
                 )
                 results = [future.result(timeout=5) for future in reads]
                 granted = grant.result(timeout=5)
+                assert not slow.done(), "并发请求完成前，慢响应已提前结束"
                 assert [result.status_code for result in results] == [200] * len(paths)
                 assert granted.status_code == 200, granted.text
                 assert "/api/assets/signed-objects/" in granted.json()["url"]
