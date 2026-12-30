@@ -983,12 +983,21 @@ def test_sitting_frame_requires_and_uses_human_opening_plan(source_time: float) 
 
 @pytest.mark.parametrize(
     ("source_frame_time", "requires_plan"),
-    [(0, False), (0.25, False), (0.5, False), (1, False), (1.01, True), (7, True), (-1, True)],
+    [
+        (0, False),
+        (0.25, False),
+        (0.5, False),
+        (1, False),
+        (1.5, False),
+        (1.51, True),
+        (7, True),
+        (-1, True),
+    ],
 )
 def test_opening_frame_within_one_second_needs_no_human_plan(
     source_frame_time: float, requires_plan: bool
 ) -> None:
-    """开场 1 秒内的首帧直接当作 0.00 秒的画面；再往后仍要人工写开场衔接。"""
+    """开场 1.5 秒内的首帧直接当作 0.00 秒的画面；再往后仍要人工写开场衔接。"""
     from fastapi import HTTPException
 
     from app.h3_prompts import compile_replica_final_text, opening_frame_requires_alignment

@@ -37,6 +37,7 @@ import {
   getScriptFromAudioTask,
   getStudioDraft,
   getStudioStats,
+  hideReplicaPipeline,
   listCharacterSceneLooksPage,
   listGenerationBatches,
   listMaterials,
@@ -987,8 +988,14 @@ function replicaTask(pipeline: ReplicaFact): StudioTask {
     projectId: pipeline.projectId,
     title: pipeline.title || pipeline.sourceTitle || "复刻视频",
     type: "视频复刻",
-    status: reviewLabel ? "uncertain" : replicaTaskStatus(pipeline.status),
+    status:
+      reviewLabel || pipeline.awaitingAction
+        ? "uncertain"
+        : replicaTaskStatus(pipeline.status),
     submissionUncertain: Boolean(reviewLabel),
+    shortRef: pipeline.shortRef,
+    awaitingAction: pipeline.awaitingAction,
+    storyboardIssues: pipeline.storyboardIssues,
     progress: undefined,
     progressLabel: reviewLabel ?? progress.label,
     progressStep: progress.step,
@@ -1056,13 +1063,18 @@ export async function renameStudioGenerationTask(
 }
 
 /** 任务中心「删除」：仅把任务从本账号列表隐藏（普通批次写
- * ``customer_batch_visibility``、口播任务写 ``customer_oral_task_visibility``），
+ * ``customer_batch_visibility``、口播任务写 ``customer_oral_task_visibility``、
+ * 已结束的一键复刻写 ``studio_notification_preferences.hidden_replica_pipelines``），
  * 不取消进行中的任务、不删生成结果、不影响已产生的计费记录。 */
 export async function removeStudioGenerationTask(
   task: StudioTask,
 ): Promise<void> {
   if (task.backendKind === "oral_task") {
     await deleteOralTask(taskBackendId(task));
+    return;
+  }
+  if (task.backendKind === "replica_pipeline") {
+    await hideReplicaPipeline(taskBackendId(task));
     return;
   }
   if (task.backendKind !== "generation_batch") {

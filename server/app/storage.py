@@ -976,6 +976,8 @@ class CloudStorageAdapter(_BaseStorageAdapter):
                     SecretKey=self._secret_access_key,
                     Scheme="https",
                     Timeout=self._timeout_seconds,
+                    PoolConnections=32,
+                    PoolMaxSize=32,
                 )
             )
         except Exception as exc:

@@ -27,7 +27,10 @@ import {
   saveCharacterOperation,
 } from "./characterTaskOperation";
 import { createControlRequest } from "./controlRequest";
-import { attachCustomerTaskReferences } from "./customerTaskReferences";
+import {
+  attachCustomerTaskReferences,
+  clearCustomerTaskReferenceCache,
+} from "./customerTaskReferences";
 import type { components } from "./generated/api";
 import { bindWorkspace } from "./generated/workspace";
 
@@ -4183,6 +4186,7 @@ function clearDownloadUrlCache(): void {
 /** 会话凭据代际变化时整体失效签名缓存（换号/登出绝不复用旧授权）。 */
 function bumpDownloadUrlCacheEpoch(): void {
   clearDownloadUrlCache();
+  clearCustomerTaskReferenceCache();
 }
 
 export async function getAssetDownloadUrl(
@@ -8634,6 +8638,16 @@ export function renameReplicaPipeline(
     `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}/title`,
     "复刻任务重命名失败",
     jsonBody("PATCH", { title }),
+  );
+}
+
+export function hideReplicaPipeline(
+  pipelineId: string,
+): Promise<{ hidden: boolean }> {
+  return requestApiJson(
+    `/api/viral/replica-pipelines/${encodeURIComponent(pipelineId)}`,
+    "移除复刻任务失败",
+    { method: "DELETE" },
   );
 }
 

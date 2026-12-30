@@ -239,6 +239,13 @@ export type StudioTask = {
   durationSeconds?: number | null;
   sourceAssetId?: string;
   sourceFrameAssetId?: string;
+  shortRef?: string;
+  awaitingAction?:
+    | "storyboard_review"
+    | "first_frame_choice"
+    | "confirm_quote"
+    | null;
+  storyboardIssues?: Record<string, unknown>[];
   feeSummary?: ReplicaPipelineStatus["feeSummary"];
   failure?: ReplicaPipelineStatus["failure"];
   firstFrame?: NonNullable<ReplicaPipelineStatus["firstFrame"]> & {

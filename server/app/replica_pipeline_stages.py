@@ -57,6 +57,7 @@ from app.source_frames import (
     latest_version,
 )
 from app.storyboard_consistency import storyboard_consistency_issues
+from app.storyboard_facts import auto_reconcile_storyboard_facts
 from app.viral_import import ViralImportError, ViralImportRequest, enqueue_viral_import_task
 from app.viral_store import apply_customer_resolution, get_viral_video
 
@@ -67,13 +68,15 @@ logger = logging.getLogger(__name__)
 FIRST_FRAME_QUANTITY = 3
 # 付费预算内全部未通过质检后，平台承担再生成一轮的上限（不向客户预占）。
 FIRST_FRAME_FREE_REGENERATION_QUANTITY = 3
+# 付费首帧单张因供应商可重试失败释放预占后，允许替换重试的上限（避免死循环烧接口）。
+MAX_FIRST_FRAME_PROVIDER_RETRIES = 2
 # 首帧任务停在「提交结果待核对」时的观察上限：留给管理员核对回执，核对通过后
 # 任务自行续跑、流水线照常推进；超时就不再让一条停住的任务拖住整条复刻。
 FIRST_FRAME_UNCERTAIN_GRACE_SECONDS = 2 * 3600
 # 授权链路等客户确认分镜的上限：老流程等多久都不算机器超时，会长期占着在途
 # 名额；授权链路同样等客户在原项目改好分镜自动继续，但超过这个窗口就按原
 # 错误码转手动。
-STORYBOARD_REVIEW_WAIT_SECONDS = 2 * 3600
+STORYBOARD_REVIEW_WAIT_SECONDS = rp.HUMAN_REVIEW_WAIT_SECONDS
 # 首帧模型：与前端默认一致（first_frame_routes.GenerateFirstFramesRequest）。
 _FIRST_FRAME_MODEL = "gpt-image-2"
 _GENERIC_OPENING_SUBJECTS = frozenset(
@@ -693,7 +696,7 @@ def _stage_poll_analysis(
     if not analysis_version_id:
         return _failed("ANALYSIS_NO_RESULT", "拆解结果缺少分析版本。")
     shot_card = conn.execute(
-        "SELECT id FROM versions WHERE project_id = %s AND kind = 'shot_card' "
+        "SELECT id, asset_id FROM versions WHERE project_id = %s AND kind = 'shot_card' "
         "AND (payload_json::jsonb ->> 'source_analysis_version_id') = %s "
         "ORDER BY version_number DESC LIMIT 1",
         (lease.project_id, str(analysis_version_id)),
@@ -716,6 +719,34 @@ def _stage_poll_analysis(
         if isinstance(shots, list)
         else []
     )
+    if issues and has_total_authorization(detail) and isinstance(shots, list):
+        reconciled_shots, changed = auto_reconcile_storyboard_facts(
+            cast(list[dict[str, Any]], shots)
+        )
+        if changed:
+            remaining = storyboard_consistency_issues(
+                reconciled_shots, script if isinstance(script, str) else None
+            )
+            if not remaining:
+                reconciled_payload = {
+                    **payload,
+                    "shots": reconciled_shots,
+                    "source_analysis_version_id": str(analysis_version_id),
+                    "auto_reconciled": True,
+                    "reconciled_from_version_id": str(shot_card["id"]),
+                }
+                reconciled = insert_version(
+                    conn,
+                    project_id=lease.project_id,
+                    asset_id=str(shot_card["asset_id"]) if shot_card["asset_id"] else None,
+                    kind="shot_card",
+                    created_by_user_id=lease.owner_user_id,
+                    payload=reconciled_payload,
+                    commit=False,
+                )
+                detail["shotCardVersionId"] = str(reconciled["id"])
+                detail["storyboardAutoReconciled"] = True
+                issues = []
     review = detail.get("storyboardReview")
     now = datetime.now(UTC)
     if issues:
@@ -740,12 +771,13 @@ def _stage_poll_analysis(
         next_review: dict[str, object] = {
             "issues": issues,
             "analysisVersionId": str(analysis_version_id),
-            "shotCardVersionId": str(shot_card["id"]),
+            "shotCardVersionId": str(detail["shotCardVersionId"]),
             "startedElapsedSeconds": started,
         }
         if review_started is not None:
             next_review["storyboardReviewSince"] = review_started.isoformat()
         detail["storyboardReview"] = next_review
+        detail.pop("reviewWakePending", None)
         _save_stage_detail(conn, lease.id, detail)
         return WAITING
     if isinstance(review, dict):
@@ -756,6 +788,7 @@ def _stage_poll_analysis(
             cast(float, detail.get("storyboardReviewWaitSeconds", 0))
         ) + max(0.0, elapsed - started)
         detail.pop("storyboardReview", None)
+    detail.pop("reviewWakePending", None)
     _save_stage_detail(conn, lease.id, detail)
     rp.advance_status(conn, lease, rp.STATUS_SCRIPT_VERSIONING)
     return ADVANCED
@@ -1192,6 +1225,29 @@ def _observe_uncertain_first_frame(
     )
 
 
+def _previous_quality_issue_codes(
+    conn: BusinessConnection, first_frame: dict[str, object]
+) -> list[str]:
+    version_id = first_frame.get("candidatesVersionId")
+    if not isinstance(version_id, str) or not version_id:
+        return []
+    payload = _version_payload(conn, version_id)
+    candidates = payload.get("candidates") if isinstance(payload, dict) else None
+    if not isinstance(candidates, list):
+        return []
+    collected: list[str] = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        quality = candidate.get("quality")
+        codes = quality.get("issue_codes") if isinstance(quality, dict) else None
+        if isinstance(codes, list):
+            for code in codes:
+                if isinstance(code, str) and code:
+                    collected.append(code)
+    return list(dict.fromkeys(collected))
+
+
 def _enqueue_first_frame_candidate(
     conn: BusinessConnection,
     lease: rp.ReplicaPipelineLease,
@@ -1199,6 +1255,7 @@ def _enqueue_first_frame_candidate(
     first_frame: dict[str, object],
     *,
     actor: CurrentUser,
+    provider_retry: int = 0,
 ) -> StageResult:
     """入队下一张首帧候选。
 
@@ -1245,10 +1302,15 @@ def _enqueue_first_frame_candidate(
         free = _candidate_task_counter(first_frame, "freeCandidateTasks")
         authorized = authorization is not None
         compensated = authorized and paid >= FIRST_FRAME_QUANTITY
+        prev_issues = _previous_quality_issue_codes(conn, first_frame) if authorized else []
+        quality_attempt = max(2, paid + free + 1) if prev_issues else 1
         # 操作键带尝试序号：逐张入队每张一个键，崩溃后重放找回同一张、不重复付费。
+        # 可重试失败回退付费计数时追加 :rN，避免复用已失败任务的幂等键。
         attempt = f"{rp.STAGE_FIRST_FRAME}:candidates"
         if authorized:
             attempt += f":{paid + free}"
+            if provider_retry > 0:
+                attempt += f":r{provider_retry}"
         task = enqueue_first_frame_task(
             conn,
             actor=actor,
@@ -1265,6 +1327,8 @@ def _enqueue_first_frame_candidate(
             ),
             pipeline_id=lease.id if authorized else None,
             compensated=compensated,
+            quality_issue_codes=prev_issues or None,
+            quality_attempt=quality_attempt,
         )
     except rp.ReplicaPipelineError as exc:
         conn.execute("ROLLBACK TO SAVEPOINT replica_first_frame_enqueue")
@@ -1332,12 +1396,27 @@ def _decide_authorized_first_frame(
     """
     paid = _candidate_task_counter(first_frame, "paidCandidateTasks")
     free = _candidate_task_counter(first_frame, "freeCandidateTasks")
+    provider_retries = _candidate_task_counter(first_frame, "providerRetryCount")
     if status != "SUCCEEDED":
         if first_frame.get("candidateTaskCompensated") is True:
             # 平台承担的这一张没出图：不再追加投入，带着已有候选转人工。
             return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
-        if bool(task["retryable"]) and paid < FIRST_FRAME_QUANTITY:
-            return _enqueue_first_frame_candidate(conn, lease, detail, first_frame, actor=actor)
+        if bool(task["retryable"]) and provider_retries < MAX_FIRST_FRAME_PROVIDER_RETRIES:
+            # 供应商失败已释放本张预占，回退付费计数并用独立 :rN 幂等键补发，
+            # 避免烧掉质检名额或撞到旧失败记录。
+            first_frame["paidCandidateTasks"] = max(0, paid - 1)
+            first_frame["providerRetryCount"] = provider_retries + 1
+            return _enqueue_first_frame_candidate(
+                conn,
+                lease,
+                detail,
+                first_frame,
+                actor=actor,
+                provider_retry=provider_retries + 1,
+            )
+        candidates_version_id = first_frame.get("candidatesVersionId")
+        if isinstance(candidates_version_id, str) and candidates_version_id:
+            return _ask_human_to_choose_first_frame(conn, lease, detail, first_frame)
         return _failed(
             str(task["error_code"] or "FIRST_FRAME_FAILED"),
             str(task["error_message_redacted"] or "首帧生成失败。"),
@@ -1623,6 +1702,19 @@ def _current_first_frame_pool(
     return str(version["id"]), asset_ids
 
 
+def _review_since_iso(previous: object) -> str:
+    if isinstance(previous, dict):
+        raw = previous.get("reviewSince")
+        if isinstance(raw, str) and raw:
+            try:
+                parsed = datetime.fromisoformat(raw)
+                normalized = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+                return normalized.isoformat()
+            except ValueError:
+                pass
+    return datetime.now(UTC).isoformat()
+
+
 def _request_authorized_first_frame_choice(
     conn: BusinessConnection,
     lease: rp.ReplicaPipelineLease,
@@ -1669,10 +1761,16 @@ def _request_authorized_first_frame_choice(
         inputs_changed = bool(previous_assets) and not set(previous_assets) & set(asset_ids)
     if isinstance(previous, dict) and previous.get("inputsChanged") is True:
         inputs_changed = True
-    review: dict[str, object] = {"candidatesVersionId": version_id, "assetIds": asset_ids}
+    review: dict[str, object] = {
+        "candidatesVersionId": version_id,
+        "assetIds": asset_ids,
+        "reviewSince": _review_since_iso(previous),
+    }
     if inputs_changed:
         review["inputsChanged"] = True
-    if first_frame.get("review") != review:
+    had_wake = "reviewWakePending" in detail
+    detail.pop("reviewWakePending", None)
+    if first_frame.get("review") != review or had_wake:
         first_frame["review"] = review
         _save_stage_detail(conn, lease.id, detail)
     return WAITING
@@ -1709,8 +1807,14 @@ def _request_human_first_frame(
         or selected.get("first_frame_candidates_version_id") != candidates_version_id
         or selected.get("first_frame_asset_id") not in asset_ids
     ):
-        review = {"candidatesVersionId": candidates_version_id, "assetIds": asset_ids}
-        if first_frame.get("review") != review:
+        review: dict[str, object] = {
+            "candidatesVersionId": candidates_version_id,
+            "assetIds": asset_ids,
+            "reviewSince": _review_since_iso(first_frame.get("review")),
+        }
+        had_wake = "reviewWakePending" in detail
+        detail.pop("reviewWakePending", None)
+        if first_frame.get("review") != review or had_wake:
             first_frame["review"] = review
             first_frame.setdefault("sourceFrameAssetId", payload.get("source_frame_asset_id"))
             _save_stage_detail(conn, lease.id, detail)

@@ -5,7 +5,7 @@
  * 推荐与候选标签、手动合成是否必须填开场衔接都以同一套判断为准，几处说法才不会
  * 互相矛盾。人物参考匹配不看它。
  */
-export const OPENING_FRAME_TOLERANCE_SECONDS = 1;
+export const OPENING_FRAME_TOLERANCE_SECONDS = 1.5;
 
 /** 分镜第一镜头的时间窗（秒），左闭右开，边界判定与服务端合成时一致。 */
 export type OpeningShotWindow = { start_time: number; end_time: number };

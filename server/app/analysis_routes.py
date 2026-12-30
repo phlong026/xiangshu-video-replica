@@ -651,7 +651,9 @@ def update_analysis_shots(
         )
         # 用户已完成确认，不必等待最长五分钟的子任务轮询退避；仍由 worker 重算门禁。
         conn.execute(
-            "UPDATE replica_pipeline_tasks SET next_poll_at = now() "
+            "UPDATE replica_pipeline_tasks SET next_poll_at = clock_timestamp(), "
+            "stage_detail = (COALESCE(stage_detail, '{}'::jsonb) - 'pollWaitCount') "
+            "|| jsonb_build_object('reviewWakePending', true) "
             "WHERE project_id = %s AND status = 'ANALYZING' "
             "AND stage_detail #>> '{storyboardReview,analysisVersionId}' = %s",
             (str(row["project_id"]), analysis_id),

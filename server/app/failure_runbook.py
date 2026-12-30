@@ -288,6 +288,10 @@ FAILURE_RUNBOOK: dict[str, str] = {
     "FIRST_FRAME_QUALITY_UNAVAILABLE": (
         "首帧候选缺少可核验的质检证据。到原项目重新生成首帧并确认；频繁出现检查质检服务。"
     ),
+    "FIRST_FRAME_REVIEW_TIMEOUT": (
+        "首帧候选等待客户选择超时，系统已释放排队名额。"
+        "客户可重新发起一键复刻，或进入原项目基于已有候选继续处理。"
+    ),
     "FIRST_FRAME_SUBMISSION_UNCERTAIN": (
         "首帧生成中断且结果待管理员核对，已停止自动推进。重新发起即可；"
         "中断的那一张由平台核对后按实际结果结算。"
@@ -510,6 +514,7 @@ FAILURE_CLASSIFICATION: dict[str, tuple[FailureCategory, FailureOwner]] = {
     "FIRST_FRAME_ALIGNMENT_REQUIRED": ("CUSTOMER_ASSET", "SUPPORT"),
     "FIRST_FRAME_QUALITY_REJECTED": ("CUSTOMER_ASSET", "SUPPORT"),
     "FIRST_FRAME_QUALITY_UNAVAILABLE": ("PROVIDER_FAULT", "OPS"),
+    "FIRST_FRAME_REVIEW_TIMEOUT": ("CUSTOMER_ASSET", "SUPPORT"),
     "FIRST_FRAME_SUBMISSION_UNCERTAIN": ("PROVIDER_FAULT", "OPS"),
     "COMPOSE_INPUT_MISSING": ("DEFECT", "ENGINEERING"),
     "LONG_DURATION_TIER_DISABLED": ("CONFIG", "OPS"),

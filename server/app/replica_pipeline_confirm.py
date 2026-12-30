@@ -471,14 +471,14 @@ def cancel_pipeline(
 
 
 def expire_pipelines(conn: BusinessConnection, *, limit: int = 50) -> int:
-    """独立过期扫描（方案 §3.2.3：72h 恒定计时，不排除挂起）.
+    """独立过期扫描（方案 §3.2.3 + 人工等待超时收口）.
 
-    AWAIT_CONFIRM 进入时刻用不可变的 ``awaiting_since``（评审 A-r1#12：
-    updated_at 会被挂起/恢复等动作刷新，期限不可依赖）；到期待确认 →
-    EXPIRED（可重新发起，产物保留）。迁移前遗留行回退用 updated_at。
+    - AWAIT_CONFIRM 进入时刻用不可变的 ``awaiting_since``（72h 期限）；
+    - 一次授权链路下进入 ``storyboardReview`` 或 ``firstFrame.review`` 的任务
+      已退出 worker 主动轮询，由此处按 ``HUMAN_REVIEW_WAIT_SECONDS``（2h）统一
+      收口失败并释放用户唯一在途名额；老行缺失起点时先补记当前时间开始计时。
 
-    总开关关闭期间客户无法确认（confirm 入口要求开关开启），确认期计时一并
-    冻结：否则维护窗口恰好跨过到期点时，客户的钱还没花任务就被判过期。
+    总开关关闭期间客户无法操作（confirm / 选图均要求可用），计时一并冻结。
     """
     if not rp.pipeline_enabled(conn):
         return 0
@@ -504,7 +504,133 @@ def expire_pipelines(conn: BusinessConnection, *, limit: int = 50) -> int:
             rp.STATUS_AWAIT_CONFIRM,
         ),
     ).fetchall()
-    return len(expired)
+    total = len(expired)
+    remaining = max(0, limit - total)
+    if remaining <= 0:
+        return total
+    # 兼容存量行：若进入人工等待时未记起点，先补记起点开始计时，不突然误杀。
+    conn.execute(
+        """
+        UPDATE replica_pipeline_tasks
+        SET stage_detail = jsonb_set(
+            stage_detail,
+            '{firstFrame,review,reviewSince}',
+            to_jsonb(statement_timestamp()),
+            true
+        )
+        WHERE status = %s
+          AND jsonb_typeof(stage_detail #> '{firstFrame,review}') = 'object'
+          AND jsonb_typeof(stage_detail -> 'totalAuthorization') = 'object'
+          AND COALESCE(stage_detail #>> '{firstFrame,review,reviewSince}', '') = ''
+          AND suspended_at IS NULL
+        """,
+        (rp.STATUS_FIRST_FRAMING,),
+    )
+    conn.execute(
+        """
+        UPDATE replica_pipeline_tasks
+        SET stage_detail = jsonb_set(
+            stage_detail,
+            '{storyboardReview,storyboardReviewSince}',
+            to_jsonb(statement_timestamp()),
+            true
+        )
+        WHERE status = %s
+          AND jsonb_typeof(stage_detail -> 'storyboardReview') = 'object'
+          AND jsonb_typeof(stage_detail -> 'totalAuthorization') = 'object'
+          AND COALESCE(stage_detail #>> '{storyboardReview,storyboardReviewSince}', '') = ''
+          AND suspended_at IS NULL
+        """,
+        (rp.STATUS_ANALYZING,),
+    )
+    # 过期超时的人工选首帧（只针对一次总价授权链路，与分镜等待期限对齐）。
+    ff_expired = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks
+        SET status = %s,
+            stage = stage || ':failed',
+            finished_at = now(),
+            updated_at = now(),
+            next_poll_at = now(),
+            locked_by = NULL,
+            locked_until = NULL,
+            stage_detail = (COALESCE(stage_detail, '{}'::jsonb)
+                - 'pollWaitCount' - 'reviewWakePending')
+                || jsonb_build_object(
+                    'failureCode', 'FIRST_FRAME_REVIEW_TIMEOUT',
+                    'failureMessage',
+                    '首帧候选等待选择超时，已释放排队名额，可重新发起或在原项目继续。',
+                    'retryable', false
+                )
+        WHERE id IN (
+            SELECT id FROM replica_pipeline_tasks
+            WHERE status = %s
+              AND suspended_at IS NULL
+              AND jsonb_typeof(stage_detail #> '{firstFrame,review}') = 'object'
+              AND jsonb_typeof(stage_detail -> 'totalAuthorization') = 'object'
+              AND (stage_detail #>> '{firstFrame,review,reviewSince}') IS NOT NULL
+              AND (stage_detail #>> '{firstFrame,review,reviewSince}')::timestamptz
+                    <= statement_timestamp() - (%s * interval '1 second')
+            ORDER BY (stage_detail #>> '{firstFrame,review,reviewSince}')::timestamptz
+            LIMIT %s
+            FOR UPDATE SKIP LOCKED
+        ) AND status = %s
+        RETURNING id
+        """,
+        (
+            rp.STATUS_FAILED,
+            rp.STATUS_FIRST_FRAMING,
+            rp.HUMAN_REVIEW_WAIT_SECONDS,
+            remaining,
+            rp.STATUS_FIRST_FRAMING,
+        ),
+    ).fetchall()
+    total += len(ff_expired)
+    remaining = max(0, limit - total)
+    if remaining <= 0:
+        return total
+    sb_expired = conn.execute(
+        """
+        UPDATE replica_pipeline_tasks
+        SET status = %s,
+            stage = stage || ':failed',
+            finished_at = now(),
+            updated_at = now(),
+            next_poll_at = now(),
+            locked_by = NULL,
+            locked_until = NULL,
+            stage_detail = (COALESCE(stage_detail, '{}'::jsonb)
+                - 'pollWaitCount' - 'reviewWakePending')
+                || jsonb_build_object(
+                    'failureCode', 'STORYBOARD_REVIEW_REQUIRED',
+                    'failureMessage', '分镜一致性校验未通过，等待人工复核超时，请转手动复核。',
+                    'retryable', false
+                )
+        WHERE id IN (
+            SELECT id FROM replica_pipeline_tasks
+            WHERE status = %s
+              AND suspended_at IS NULL
+              AND jsonb_typeof(stage_detail -> 'storyboardReview') = 'object'
+              AND jsonb_typeof(stage_detail -> 'totalAuthorization') = 'object'
+              AND (stage_detail #>> '{storyboardReview,storyboardReviewSince}') IS NOT NULL
+              AND (stage_detail #>> '{storyboardReview,storyboardReviewSince}')::timestamptz
+                    <= statement_timestamp() - (%s * interval '1 second')
+            ORDER BY (stage_detail #>> '{storyboardReview,storyboardReviewSince}')::timestamptz
+            LIMIT %s
+            FOR UPDATE SKIP LOCKED
+        ) AND status = %s
+        RETURNING id
+        """,
+        (
+            rp.STATUS_FAILED,
+            rp.STATUS_ANALYZING,
+            rp.HUMAN_REVIEW_WAIT_SECONDS,
+            remaining,
+            rp.STATUS_ANALYZING,
+        ),
+    ).fetchall()
+    total += len(sb_expired)
+    return total
 
 
 def resume_suspended_pipelines(conn: BusinessConnection, *, limit: int = 50) -> int:

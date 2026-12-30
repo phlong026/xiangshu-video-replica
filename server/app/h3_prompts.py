@@ -371,7 +371,7 @@ def _motion_timestamp(seconds: float) -> str:
 # 写开场衔接方案。原值 0.25 秒——开头镜头晃动或人物稍晚入镜时，这一段有时没有可用
 # 的画面，任务在付费前就停下。放宽到 1 秒：开头画面最多比原片晚 1 秒，切镜与口播
 # 时间不受影响；再往后仍按原规则要求人工衔接。
-OPENING_FRAME_TOLERANCE_SECONDS = 1.0
+OPENING_FRAME_TOLERANCE_SECONDS = 1.5
 
 
 def opening_frame_requires_alignment(source_frame_time: float) -> bool:

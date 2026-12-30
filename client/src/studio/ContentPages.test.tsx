@@ -6262,38 +6262,38 @@ describe("全自动复刻入口（M8 v1）", () => {
     });
 
     it("重生成受理后不被晚到的旧状态覆盖，补读失败也不会提示重复付费", async () => {
-      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-      try {
-        fetchReplicaPipeline
-          .mockResolvedValueOnce(settled)
-          .mockImplementationOnce(
-            () =>
-              new Promise((resolve) => {
-                setTimeout(() => resolve(settled), 3000);
-              }),
-          )
-          .mockRejectedValueOnce(new Error("offline"))
-          .mockResolvedValue(delivered);
-        regenerateReplicaPipeline.mockResolvedValueOnce({
-          pipelineId: "pipe",
-          status: "GENERATING",
-          batchId: "new",
-        });
-        render(<AdaptiveReplicaControl video={source} />);
-        await advance(0);
-        await advance(5000);
-        fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
-        await advance(0);
-        await advance(3000);
-        expect(screen.getByText("全自动复刻：生成视频中")).toBeVisible();
-        expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
-        expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
-        await advance(2000);
-        expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
-        expect(regenerateReplicaPipeline).toHaveBeenCalledOnce();
-      } finally {
-        confirm.mockRestore();
-      }
+      fetchReplicaPipeline
+        .mockResolvedValueOnce(settled)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              setTimeout(() => resolve(settled), 3000);
+            }),
+        )
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockResolvedValue(delivered);
+      regenerateReplicaPipeline.mockResolvedValueOnce({
+        pipelineId: "pipe",
+        status: "GENERATING",
+        batchId: "new",
+      });
+      render(<AdaptiveReplicaControl video={source} />);
+      await advance(0);
+      await advance(5000);
+      fireEvent.click(screen.getByRole("button", { name: "重新生成" }));
+      await advance(0);
+      const dialog = screen.getByRole("dialog", { name: /确认重新生成/ });
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "确认重新生成" }),
+      );
+      await advance(0);
+      await advance(3000);
+      expect(screen.getByText("全自动复刻：生成视频中")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "重新生成" })).toBeNull();
+      expect(screen.getByRole("alert")).toHaveTextContent(/进度暂未同步/);
+      await advance(2000);
+      expect(screen.getByText("全自动复刻：已交付")).toBeVisible();
+      expect(regenerateReplicaPipeline).toHaveBeenCalledOnce();
     });
 
     it("旧版费用确认只发一次，确认响应丢失时先核对原任务", async () => {
@@ -6488,7 +6488,6 @@ describe("全自动复刻入口（M8 v1）", () => {
         replay: false,
       });
       const { quoteReplicaTotal } = await import("../api");
-      const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
       useStudio.mockReturnValue(value);
       const view = render(<ViralDetailPage />);
       if (durationMs > 30_000) {
@@ -6499,7 +6498,6 @@ describe("全自动复刻入口（M8 v1）", () => {
           screen.queryByRole("button", { name: "一键自动复刻" }),
         ).not.toBeInTheDocument();
         expect(initiateReplicaPipeline).not.toHaveBeenCalled();
-        confirmSpy.mockRestore();
         view.unmount();
         return;
       }
@@ -6521,12 +6519,16 @@ describe("全自动复刻入口（M8 v1）", () => {
       fireEvent.click(
         within(setup).getByRole("button", { name: "保存默认场景形象并继续" }),
       );
-      await waitFor(() => expect(confirmSpy).toHaveBeenCalledOnce());
-      expect(confirmSpy.mock.calls[0]?.[0]).toContain("主角 · 版本 1");
-      expect(confirmSpy.mock.calls[0]?.[0]).toMatch(
-        /最高 50 积分[\s\S]*拆解 8，首帧 12（3 张），成片 30，时长 15 秒/,
+      const quoteDialog = await screen.findByRole("dialog", {
+        name: /确认复刻总报价（最高 50 积分）/,
+      });
+      expect(quoteDialog).toHaveTextContent("主角 · 版本 1");
+      expect(quoteDialog).toHaveTextContent(/8\s*积分/);
+      expect(quoteDialog).toHaveTextContent(/12\s*积分/);
+      expect(quoteDialog).toHaveTextContent(/30\s*积分/);
+      fireEvent.click(
+        within(quoteDialog).getByRole("button", { name: "确认发起" }),
       );
-      confirmSpy.mockRestore();
       await waitFor(() =>
         expect(initiateReplicaPipeline).toHaveBeenCalledOnce(),
       );
@@ -8315,23 +8317,27 @@ describe("爆款详情描述与默认素材", () => {
       replay: false,
     });
     const { quoteReplicaTotal } = await import("../api");
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     render(<AdaptiveReplicaControl video={video} presentation="detail" />);
     expect(await screen.findByText("主角 · 版本 3")).toBeInTheDocument();
     expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith(undefined);
     const start = screen.getByRole("button", { name: "一键自动复刻" });
     await waitFor(() => expect(start).toBeEnabled());
     fireEvent.click(start);
+    const quoteDialog = await screen.findByRole("dialog", {
+      name: /确认复刻总报价/,
+    });
+    expect(quoteDialog).toHaveTextContent("主角 · 版本 3");
+    fireEvent.click(
+      within(quoteDialog).getByRole("button", { name: "确认发起" }),
+    );
     await waitFor(() => expect(initiateReplicaPipeline).toHaveBeenCalledOnce());
     expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith(undefined);
-    expect(confirm.mock.calls[0]?.[0]).toContain("主角 · 版本 3");
     expect(quoteReplicaTotal).toHaveBeenCalledWith(
       expect.objectContaining({ characterVersionId: "scene-1" }),
     );
     expect(initiateReplicaPipeline).toHaveBeenCalledWith(
       expect.objectContaining({ characterVersionId: "scene-1" }),
     );
-    confirm.mockRestore();
   });
 
   it("已展示的默认场景被替换时必须重新选择，取消后重试也不能直接报价", async () => {
@@ -8354,7 +8360,6 @@ describe("爆款详情描述与默认素材", () => {
       .mockResolvedValueOnce({ characters: [original] })
       .mockResolvedValue({ characters: [replacement] });
     const { quoteReplicaTotal } = await import("../api");
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     render(<AdaptiveReplicaControl video={video} presentation="detail" />);
     expect(await screen.findByText("主角 · 版本 1")).toBeInTheDocument();
     const start = screen.getByRole("button", { name: "一键自动复刻" });
@@ -8363,7 +8368,6 @@ describe("爆款详情描述与默认素材", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByRole("combobox")).toHaveValue("");
     expect(quoteReplicaTotal).not.toHaveBeenCalled();
-    expect(confirm).not.toHaveBeenCalled();
     expect(initiateReplicaPipeline).not.toHaveBeenCalled();
     fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
     fireEvent.click(start);
@@ -8376,13 +8380,15 @@ describe("爆款详情描述与默认素材", () => {
     fireEvent.click(
       within(retry).getByRole("button", { name: "保存默认场景形象并继续" }),
     );
-    await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
-    expect(confirm.mock.calls[0]?.[0]).toContain("主角 · 版本 2");
+    const quoteDialog = await screen.findByRole("dialog", {
+      name: /确认复刻总报价/,
+    });
+    expect(quoteDialog).toHaveTextContent("主角 · 版本 2");
+    fireEvent.click(within(quoteDialog).getByRole("button", { name: "取消" }));
     expect(quoteReplicaTotal).toHaveBeenCalledWith(
       expect.objectContaining({ characterVersionId: "scene-b" }),
     );
     expect(initiateReplicaPipeline).not.toHaveBeenCalled();
-    confirm.mockRestore();
   });
 
   it.each([

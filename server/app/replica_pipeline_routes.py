@@ -332,6 +332,11 @@ class ReplicaSummary(TypedDict):
     sourceFrameAssetId: NotRequired[str]
     failure: NotRequired[ReplicaFailure]
     firstFrame: NotRequired[ReplicaFirstFrame]
+    shortRef: NotRequired[str]
+    awaitingAction: NotRequired[
+        Literal["storyboard_review", "first_frame_choice", "confirm_quote"] | None
+    ]
+    storyboardIssues: NotRequired[list[dict[str, object]]]
 
 
 class ReplicaPage(TypedDict):
@@ -529,6 +534,23 @@ def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[st
     return public
 
 
+def pipeline_awaiting_action(
+    status: str, detail: dict[str, object]
+) -> Literal["storyboard_review", "first_frame_choice", "confirm_quote"] | None:
+    if status == rp.STATUS_AWAIT_CONFIRM:
+        return "confirm_quote"
+    if status == rp.STATUS_ANALYZING and isinstance(detail.get("storyboardReview"), dict):
+        return "storyboard_review"
+    first_frame = detail.get("firstFrame")
+    if (
+        status == rp.STATUS_FIRST_FRAMING
+        and isinstance(first_frame, dict)
+        and isinstance(first_frame.get("review"), dict)
+    ):
+        return "first_frame_choice"
+    return None
+
+
 def _pipeline_summary(
     row: BusinessRow, review: generation.SettledReview | None = None
 ) -> ReplicaSummary:
@@ -536,6 +558,7 @@ def _pipeline_summary(
     title, source_title = _pipeline_title(row, detail)
     status = str(row["status"])
     step, label = _PROGRESS_STEPS.get(status, (1, status))
+    awaiting_action = pipeline_awaiting_action(status, detail)
     failure_code = _clean_title(detail.get("failureCode"))
     if status == rp.STATUS_FAILED:
         step, label = _failed_progress(row["stage"], failure_code)
@@ -584,7 +607,9 @@ def _pipeline_summary(
         if uncertain:
             step, label = 3, "首帧结果待核对"
             rendered_first_frame["reviewState"] = "submission_uncertain"
-    if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
+    if awaiting_action == "storyboard_review":
+        label = "请确认分镜"
+    if awaiting_action == "first_frame_choice" and isinstance(first_frame, dict):
         review_marker = first_frame.get("review")
         if isinstance(review_marker, dict):
             # 轮到客户选首帧了：继续显示「准备人物首帧」客户不知道该自己操作，
@@ -624,7 +649,16 @@ def _pipeline_summary(
             None if row["authorized_batch_id"] is None else str(row["authorized_batch_id"])
         ),
         "progress": {"step": step, "total": 5, "label": label},
+        "awaitingAction": awaiting_action,
     }
+    short_ref = row["short_ref"]
+    if isinstance(short_ref, str) and short_ref:
+        payload["shortRef"] = short_ref
+    if awaiting_action == "storyboard_review":
+        sb_review = detail.get("storyboardReview")
+        issues = sb_review.get("issues") if isinstance(sb_review, dict) else None
+        if isinstance(issues, list):
+            payload["storyboardIssues"] = [item for item in issues if isinstance(item, dict)]
     if review:
         payload["quantity"] = review.quantity
         payload["deliverableCount"] = review.deliverable
@@ -1067,6 +1101,8 @@ _PIPELINE_SUMMARY_FROM = """
         AND first_frame_version.id = COALESCE(
             p.stage_detail#>>'{firstFrame,review,candidatesVersionId}',
             first_frame.result_version_id)
+    LEFT JOIN task_diagnostic_refs diag_ref ON diag_ref.task_type = 'REPLICA_PIPELINE'
+        AND diag_ref.task_id = p.id
 """
 
 
@@ -1088,9 +1124,27 @@ def _pipeline_summary_select(where: str) -> str:
         "first_frame_checkpoint.generated_count AS first_frame_checkpoint_generated_count, "
         "first_frame_checkpoint.checked_count AS first_frame_checkpoint_checked_count, "
         "first_frame_checkpoint.passed_count AS first_frame_checkpoint_passed_count, "
-        "first_frame_version.payload_json AS first_frame_payload_json "
+        "first_frame_version.payload_json AS first_frame_payload_json, "
+        "diag_ref.short_ref AS short_ref "
         f"{_PIPELINE_SUMMARY_FROM} WHERE {where}"
     )
+
+
+def _hidden_replica_pipeline_ids(conn: BusinessConnection, user_id: str) -> list[str]:
+    pref = conn.execute(
+        "SELECT prefs_json FROM studio_notification_preferences WHERE user_id = %s",
+        (user_id,),
+    ).fetchone()
+    if pref is None or not pref["prefs_json"]:
+        return []
+    try:
+        parsed = json.loads(str(pref["prefs_json"]))
+    except json.JSONDecodeError:
+        return []
+    raw = parsed.get("hidden_replica_pipelines") if isinstance(parsed, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, str) and item]
 
 
 # 响应类型用于契约生成。保留原有字典序列化，避免过滤历史快照或改变缺省字段。
@@ -1113,6 +1167,11 @@ def list_replica_pipelines(
     if project_id:
         scope_clauses.append("p.project_id = %s")
         scope_parameters.append(project_id)
+    else:
+        hidden_ids = _hidden_replica_pipeline_ids(conn, actor.id)
+        if hidden_ids:
+            scope_clauses.append("NOT (p.id = ANY(%s))")
+            scope_parameters.append(hidden_ids)
     clauses = list(scope_clauses)
     parameters = list(scope_parameters)
     if cursor:
@@ -1140,6 +1199,51 @@ def list_replica_pipelines(
         "nextCursor": next_cursor,
         "total": int(total_row["total"] if total_row is not None else 0),
     }
+
+
+@router.delete("/replica-pipelines/{pipeline_id}")
+def hide_replica_pipeline(pipeline_id: str, db: BusinessDbDep) -> dict[str, bool]:
+    """从客户任务列表中隐藏已结束的一键复刻任务（保留审计与计费记录）。"""
+    with db.write() as (conn, actor):
+        require_not_auditor(
+            conn,
+            actor=actor,
+            action="replica_pipeline.hide",
+            entity_type="replica_pipeline",
+            entity_id=pipeline_id,
+        )
+        row = conn.execute(
+            "SELECT id, status FROM replica_pipeline_tasks "
+            "WHERE id = %s AND owner_user_id = %s FOR UPDATE",
+            (pipeline_id, actor.id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(
+                404, detail={"code": "REPLICA_PIPELINE_NOT_FOUND", "message": "编排任务不存在。"}
+            )
+        if str(row["status"]) not in rp.TERMINAL_STATUSES:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "REPLICA_PIPELINE_NOT_TERMINAL",
+                    "message": "仅支持移除已结束的复刻任务。",
+                },
+            )
+        existing = _hidden_replica_pipeline_ids(conn, actor.id)
+        if pipeline_id not in existing:
+            updated = [*existing, pipeline_id][-500:]
+            patch = json.dumps({"hidden_replica_pipelines": updated}, ensure_ascii=False)
+            conn.execute(
+                """
+                INSERT INTO studio_notification_preferences (user_id, prefs_json)
+                VALUES (%s, %s)
+                ON CONFLICT (user_id) DO UPDATE
+                SET prefs_json = (studio_notification_preferences.prefs_json::jsonb
+                    || excluded.prefs_json::jsonb)::text, updated_at = CURRENT_TIMESTAMP
+                """,
+                (actor.id, patch),
+            )
+    return {"hidden": True}
 
 
 @router.patch("/replica-pipelines/{pipeline_id}/title")

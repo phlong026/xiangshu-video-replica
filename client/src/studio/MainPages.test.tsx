@@ -2538,22 +2538,31 @@ describe("V1.4 工作台上传与创作入口", () => {
         assetId: "asset-1",
         durationSeconds: duration,
       });
-      const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
       const view = render(<WorkbenchPage />);
       changeFile("来源.mp4");
       const entry = await screen.findByRole("button", { name: "全自动复刻" });
       await waitFor(() => expect(entry).toBeEnabled());
       expect(initiateUploadedReplicaPipeline).not.toHaveBeenCalled();
       fireEvent.click(entry);
-      await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+      const quoteDialog = await screen.findByRole("dialog", {
+        name: new RegExp(`确认复刻总报价（最高 ${total} 积分）`),
+      });
       expect(initiateUploadedReplicaPipeline).not.toHaveBeenCalled();
-      expect(confirm.mock.calls[0]?.[0]).toContain(`最高 ${total} 积分`);
+      expect(quoteDialog).toHaveTextContent(`最高 ${total} 积分`);
       expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith("proj-1");
       expect(quoteReplicaTotal).toHaveBeenLastCalledWith(
         expect.objectContaining({ characterVersionId: "cv-upload" }),
       );
-      confirm.mockReturnValue(true);
+      fireEvent.click(
+        within(quoteDialog).getByRole("button", { name: "取消" }),
+      );
       fireEvent.click(entry);
+      const retryDialog = await screen.findByRole("dialog", {
+        name: new RegExp(`确认复刻总报价（最高 ${total} 积分）`),
+      });
+      fireEvent.click(
+        within(retryDialog).getByRole("button", { name: "确认发起" }),
+      );
       await waitFor(() =>
         expect(initiateUploadedReplicaPipeline).toHaveBeenCalledOnce(),
       );
@@ -2577,7 +2586,6 @@ describe("V1.4 工作台上传与创作入口", () => {
       expect(value.openLive).not.toHaveBeenCalled();
       expect(value.navigate).not.toHaveBeenCalled();
       view.unmount();
-      confirm.mockRestore();
     },
   );
 
@@ -2636,40 +2644,40 @@ describe("V1.4 工作台上传与创作入口", () => {
         totalQuoteConfirmed: true,
         acceptedAttempt: { key: receivedKey, characterVersionId: "cv-upload" },
       }));
-      const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-      try {
-        render(<WorkbenchPage />);
-        changeFile("来源.mp4");
-        const entry = await screen.findByRole("button", { name: "全自动复刻" });
+      render(<WorkbenchPage />);
+      changeFile("来源.mp4");
+      const entry = await screen.findByRole("button", { name: "全自动复刻" });
+      await waitFor(() => expect(entry).toBeEnabled());
+      fireEvent.click(entry);
+      const quoteDialog = await screen.findByRole("dialog", {
+        name: /确认复刻总报价/,
+      });
+      fireEvent.click(
+        within(quoteDialog).getByRole("button", { name: "确认发起" }),
+      );
+      await waitFor(() => expect(receivedKey).toBeTruthy());
+      if (outcome === "delivered") {
+        await waitFor(() =>
+          expect(active.mock.calls.length).toBeGreaterThanOrEqual(2),
+        );
         await waitFor(() => expect(entry).toBeEnabled());
         fireEvent.click(entry);
-        await waitFor(() => expect(receivedKey).toBeTruthy());
-        if (outcome === "delivered") {
-          await waitFor(() =>
-            expect(active.mock.calls.length).toBeGreaterThanOrEqual(2),
-          );
-          await waitFor(() => expect(entry).toBeEnabled());
-          fireEvent.click(entry);
-        }
-        await waitFor(() =>
-          expect(fetch).toHaveBeenCalledWith("pipeline-recovered"),
-        );
-        const scope = "adaptive-short:upload:asset-recovery:cv-upload";
-        const { previousViralImportIdempotencyKey } = await import(
-          "./viralImport"
-        );
-        await waitFor(() =>
-          expect(
-            previousViralImportIdempotencyKey(value.user.id, scope),
-          ).toBeUndefined(),
-        );
-        expect(quote).toHaveBeenCalledOnce();
-        expect(confirm).toHaveBeenCalledOnce();
-        expect(api.initiateUploadedReplicaPipeline).toHaveBeenCalledOnce();
-      } finally {
-        active.mockResolvedValue({ pipelineId: null });
-        confirm.mockRestore();
       }
+      await waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith("pipeline-recovered"),
+      );
+      const scope = "adaptive-short:upload:asset-recovery:cv-upload";
+      const { previousViralImportIdempotencyKey } = await import(
+        "./viralImport"
+      );
+      await waitFor(() =>
+        expect(
+          previousViralImportIdempotencyKey(value.user.id, scope),
+        ).toBeUndefined(),
+      );
+      expect(quote).toHaveBeenCalledOnce();
+      expect(api.initiateUploadedReplicaPipeline).toHaveBeenCalledOnce();
+      active.mockResolvedValue({ pipelineId: null });
     },
   );
 

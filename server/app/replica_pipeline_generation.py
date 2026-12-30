@@ -231,10 +231,10 @@ def settled_reviews(
             t.quality_status, t.quality_issue_codes, t.provider_task_id, t.provider_result_url,
             t.submitted_at, t.superseded_by_task_id
         FROM generation_tasks t JOIN generation_batches b ON b.id = t.batch_id
-        WHERE b.created_by_user_id = %s AND t.batch_id = ANY(%s)
+        WHERE b.created_by_user_id = ANY(%s) AND t.batch_id = ANY(%s)
         """,
         (
-            settled[0]["owner_user_id"],
+            sorted({str(row["owner_user_id"]) for row in settled}),
             sorted({batch for ids in batch_ids.values() for batch in ids}),
         ),
     ).fetchall():
