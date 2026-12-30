@@ -763,6 +763,30 @@ def test_replica_waits_that_need_the_customer_become_todo_messages(messages_db: 
             is False
         )
 
+        # 首帧任务结果待核对：卡片没有选图入口，不提醒客户去选（评审 F08）。
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            pg.execute(
+                "INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key, "
+                "request_hash, request_json, status, project_id) "
+                "VALUES ('ff-uncertain', 'u1', 'ff-uncertain-key', 'ff-uncertain-hash', "
+                "'{}', 'SUBMISSION_UNCERTAIN', 'rp-1')"
+            )
+            pg.execute(
+                "UPDATE replica_pipeline_tasks SET first_frame_task_id = 'ff-uncertain' "
+                "WHERE id = 'rplc-choice'"
+            )
+        assert client.get("/api/studio/messages").json()["items"] == []
+        with psycopg.connect(messages_db, autocommit=True) as pg:
+            pg.execute(
+                "UPDATE first_frame_tasks SET status = 'SUCCEEDED' WHERE id = 'ff-uncertain'"
+            )
+        assert (
+            _by_id(client.get("/api/studio/messages").json()["items"])[
+                "replica:rplc-choice:first_frame_choice"
+            ]["title"]
+            == "一键复刻等待你选择首帧"
+        )
+
         # 机器自己在跑（还没轮到客户）的复刻不产生待办。
         assert _client("u2").get("/api/studio/messages").json()["items"] == []
 

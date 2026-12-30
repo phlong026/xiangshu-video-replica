@@ -540,14 +540,23 @@ def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[st
     return public
 
 
-def _pending_customer_action(status: str, detail: dict[str, object]) -> ReplicaNeedsAction | None:
-    """轮到客户操作的等待态；客户摘要与管理端列表共用同一判定。"""
+def _pending_customer_action(
+    status: str, detail: dict[str, object], *, first_frame_status: object = None
+) -> ReplicaNeedsAction | None:
+    """轮到客户操作的等待态；客户摘要、管理端列表与消息中心共用同一判定。
+
+    流水线自己的首帧任务还在「结果待核对」时不算轮到客户选图：等待标记是在
+    观察期满时写下的，此时卡片显示的是待核对状态而不是选图卡，投影出选图待办
+    会让客户收到一条做不了的提醒（评审 F08）。
+    """
     first_frame = detail.get("firstFrame")
     if (
         status == rp.STATUS_FIRST_FRAMING
         and isinstance(first_frame, dict)
         and isinstance(first_frame.get("review"), dict)
     ):
+        if first_frame_status == "SUBMISSION_UNCERTAIN":
+            return None
         return "first_frame_choice"
     if status == rp.STATUS_ANALYZING and isinstance(detail.get("storyboardReview"), dict):
         return "storyboard_review"
@@ -611,15 +620,18 @@ def _pipeline_summary(
         if uncertain:
             step, label = 3, "首帧结果待核对"
             rendered_first_frame["reviewState"] = "submission_uncertain"
-    if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
+    if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict) and not uncertain:
         review_marker = first_frame.get("review")
         if isinstance(review_marker, dict):
             # 轮到客户选首帧了：继续显示「准备人物首帧」客户不知道该自己操作，
-            # 会以为卡住而去原项目重做，结果把刚选的首帧弄失效。
+            # 会以为卡住而去原项目重做，结果把刚选的首帧弄失效。首帧任务还在
+            # 待核对时保留上面的「首帧结果待核对」：卡片此刻没有选图入口。
             label = (
                 "等待重新选定首帧" if review_marker.get("inputsChanged") is True else "请选择首帧"
             )
-    needs_action = _pending_customer_action(status, detail)
+    needs_action = _pending_customer_action(
+        status, detail, first_frame_status=row["first_frame_status"]
+    )
     generation_uncertain = (
         status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW} and detail.get("uncertain") is True
     )

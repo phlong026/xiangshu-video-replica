@@ -53,7 +53,9 @@ def _owner_map(conn: BusinessConnection, rows: list[BusinessRow]) -> dict[str, B
     return {str(owner["id"]): owner for owner in owners}
 
 
-def _admin_first_frame(detail: dict[str, object]) -> dict[str, object]:
+def _admin_first_frame(
+    detail: dict[str, object], *, status: str, first_frame_status: object
+) -> dict[str, object]:
     """首帧预算与等待时长：值守一眼看出钱花在哪、是不是在等客户。
 
     2026-12-30 一条复刻连做 5 张首帧后停在等客户选图三个多小时，管理端列表上
@@ -62,15 +64,22 @@ def _admin_first_frame(detail: dict[str, object]) -> dict[str, object]:
     raw = detail.get("firstFrame")
     first_frame: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
     stopped = first_frame.get("autoRetryStopped")
-    waiting = isinstance(first_frame.get("review"), dict)
     since = first_frame.get("reviewSince")
     return {
         "paidCandidateTasks": int(first_frame.get("paidCandidateTasks") or 0),
         "freeCandidateTasks": int(first_frame.get("freeCandidateTasks") or 0),
+        # 连续结构性否决的当前连击长度（遇复核带或通过即归零），不是累计数。
         "structuralRejections": int(first_frame.get("structuralRejections") or 0),
         "autoRetryStopped": stopped if isinstance(stopped, str) and stopped else None,
-        # 只在仍在等客户选图时给：选定后起点随等待标记一起清掉。
-        "awaitingChoiceSince": since if waiting and isinstance(since, str) else None,
+        # 只在任务确实停在「等客户选图」时给：失败/排空/过期时失败收口用 JSONB 合并
+        # 保留原 stage_detail，等待标记会残留，但客户已经无从操作（评审 F09）。
+        "awaitingChoiceSince": (
+            since
+            if isinstance(since, str)
+            and _pending_customer_action(status, detail, first_frame_status=first_frame_status)
+            == "first_frame_choice"
+            else None
+        ),
     }
 
 
@@ -79,10 +88,14 @@ def _admin_item(row: BusinessRow, owner: BusinessRow | None) -> dict[str, object
     title, _source_title = _pipeline_title(row, detail)
     failure_code = detail.get("failureCode")
     failure_message = detail.get("failureMessage")
+    status = str(row["status"])
+    needs_action = _pending_customer_action(
+        status, detail, first_frame_status=row["first_frame_status"]
+    )
     return {
         "id": str(row["id"]),
         "title": title,
-        "status": str(row["status"]),
+        "status": status,
         "stage": str(row["stage"]),
         "ownerUserId": str(row["owner_user_id"]),
         "ownerUsername": str(owner["username"]) if owner is not None else None,
@@ -98,8 +111,10 @@ def _admin_item(row: BusinessRow, owner: BusinessRow | None) -> dict[str, object
         "stageRetryNo": int(row["stage_retry_no"] or 0),
         "attempt": int(row["attempt"] or 0),
         "suspended": row["suspended_at"] is not None,
-        "needsAction": _pending_customer_action(str(row["status"]), detail),
-        "firstFrame": _admin_first_frame(detail),
+        "needsAction": needs_action,
+        "firstFrame": _admin_first_frame(
+            detail, status=status, first_frame_status=row["first_frame_status"]
+        ),
         "createdAt": _iso(row["created_at"]),
         "updatedAt": _iso(row["updated_at"]),
         "finishedAt": _iso(row["finished_at"]),

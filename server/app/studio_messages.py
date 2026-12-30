@@ -435,8 +435,10 @@ def _replica_pipeline_messages(conn: BusinessConnection, user_id: str) -> list[_
     """
     rows = conn.execute(
         """
-        SELECT p.id, p.status, p.awaiting_since, p.created_at, p.stage_detail
+        SELECT p.id, p.status, p.awaiting_since, p.created_at, p.stage_detail,
+               ft.status AS first_frame_status
         FROM replica_pipeline_tasks p
+        LEFT JOIN first_frame_tasks ft ON ft.id = p.first_frame_task_id
         WHERE p.owner_user_id = %s AND p.status = ANY(%s)
         ORDER BY p.created_at DESC, p.id DESC
         LIMIT %s
@@ -451,6 +453,10 @@ def _replica_pipeline_messages(conn: BusinessConnection, user_id: str) -> list[_
         detail: dict[str, object] = raw_detail if isinstance(raw_detail, dict) else {}
         since: object = None
         if status == rp.STATUS_FIRST_FRAMING:
+            if row["first_frame_status"] == "SUBMISSION_UNCERTAIN":
+                # 首帧结果待核对期间卡片显示的是待核对状态、没有选图入口，与客户摘要
+                # 的 needsAction 同一口径：此时不提醒客户去选（评审 F08）。
+                continue
             first_frame = detail.get("firstFrame")
             review: object = None
             if isinstance(first_frame, dict):

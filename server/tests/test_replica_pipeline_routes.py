@@ -548,6 +548,46 @@ def test_pipeline_waiting_for_first_frame_choice_tells_customer_to_pick(
     )
 
 
+def test_pipeline_first_frame_pending_reconcile_is_not_a_customer_todo(
+    biz: BusinessConnection,
+) -> None:
+    """首帧任务结果待核对期间不带选图待办：等待标记是观察期满时写下的，卡片此时
+    显示的是待核对状态、没有选图入口，客户收到提醒也做不了（评审 F08）。"""
+    from app.auth import CurrentUser
+    from app.replica_pipeline_routes import read_replica_pipeline
+
+    owner = "pipeline-choice-owner-reconcile"
+    pipeline_id, _ = _seed_pipeline_waiting_for_first_frame_choice(
+        biz,
+        suffix="reconcile",
+        review={"candidatesVersionId": "cands-1", "assetIds": ["a-1"]},
+    )
+
+    def payload() -> dict[str, object]:
+        return read_replica_pipeline(
+            pipeline_id,
+            biz,
+            CurrentUser(id=owner, username=owner, display_name=owner, role="customer"),
+        )
+
+    assert payload()["needsAction"] == "first_frame_choice"
+    biz.execute(
+        "UPDATE first_frame_tasks SET status = 'SUBMISSION_UNCERTAIN' WHERE id = %s",
+        ("choice-first-frame-task-reconcile",),
+    )
+    uncertain = payload()
+    assert "needsAction" not in uncertain
+    assert uncertain["firstFrame"]["reviewState"] == "submission_uncertain"
+    assert uncertain["progress"]["label"] == "首帧结果待核对"
+
+    biz.execute(
+        "UPDATE first_frame_tasks SET status = 'SUCCEEDED' WHERE id = %s",
+        ("choice-first-frame-task-reconcile",),
+    )
+    assert payload()["needsAction"] == "first_frame_choice"
+    biz.execute("DELETE FROM replica_pipeline_tasks WHERE owner_user_id = %s", (owner,))
+
+
 @pytest.mark.parametrize(
     ("status", "detail", "expected"),
     [
@@ -748,6 +788,24 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
                 },
             },
         )
+        # 等待期间超过执行期限失败：失败收口按 JSONB 合并写入，等待标记与起点都
+        # 会残留在 stage_detail 里，但客户已经无从选图。
+        failed = _seed_pipeline_list_item(
+            seed,
+            owner=f"{owner}-3",
+            suffix="admin-expired-wait",
+            status=rp.STATUS_FAILED,
+            detail={
+                "sourceTitle": "等选图时超时失败",
+                "failureCode": "REPLICA_EXECUTION_DEADLINE",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 3,
+                    "reviewSince": since,
+                    "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1"]},
+                },
+            },
+        )
     actor = SimpleNamespace(id="admin_u", role="admin")
     close_pg_pool()
     monkeypatch.setenv(DATABASE_URL_ENV, dsn)
@@ -755,7 +813,7 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
         page = list_admin_replica_pipelines(actor, status=None, q=owner, limit=50, offset=0)
     finally:
         close_pg_pool()
-    assert {item["id"] for item in page["items"]} == {waiting, progressing}
+    assert {item["id"] for item in page["items"]} == {waiting, progressing, failed}
     by_id = {item["id"]: item for item in page["items"]}
     assert by_id[waiting]["needsAction"] == "first_frame_choice"
     assert by_id[waiting]["firstFrame"] == {
@@ -774,11 +832,20 @@ def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
         "autoRetryStopped": None,
         "awaitingChoiceSince": None,
     }
-    # 两条种子都是可领取的首帧行：必须清掉，否则会被本文件后面的领取类用例领走。
+    # 已失败的任务：等待标记残留也不显示「等客户选图」（评审 F09）。
+    assert by_id[failed]["needsAction"] is None
+    assert by_id[failed]["firstFrame"] == {
+        "paidCandidateTasks": 3,
+        "freeCandidateTasks": 0,
+        "structuralRejections": 0,
+        "autoRetryStopped": None,
+        "awaitingChoiceSince": None,
+    }
+    # 三条种子都是可领取的首帧行：必须清掉，否则会被本文件后面的领取类用例领走。
     with psycopg.connect(dsn, autocommit=True) as raw:
         raw.execute(
             "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
-            ([owner, f"{owner}-2"],),
+            ([owner, f"{owner}-2", f"{owner}-3"],),
         )
 
 

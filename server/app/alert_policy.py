@@ -1,6 +1,7 @@
 """告警配置只复用已有管理账号和邮件通道，不推导新的外发权限。"""
 
-from typing import Literal
+import logging
+from typing import Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -17,6 +18,9 @@ AlertKey = Literal[
     "first_frame_quality_rejection",
     "first_frame_choice_pending",
 ]
+logger = logging.getLogger(__name__)
+_ALERT_KEYS = frozenset(get_args(AlertKey))
+
 RecordType = Literal[
     "VIDEO",
     "ORAL_VIDEO",
@@ -99,8 +103,17 @@ def load_alert_rules(
             raise ValueError("告警配置必须是数组")
         return list(parsed)
 
+    policies: list[NotificationPolicy] = []
+    for value in payload(row[0]):
+        key = value.get("key") if isinstance(value, dict) else None
+        if isinstance(key, str) and key not in _ALERT_KEYS:
+            # 更新的版本写入、本版本不认识的类别：跳过。整体校验失败会让告警
+            # 配置读不出来，回滚旧版本时整页告警随之失效（评审 F11）。
+            logger.warning("skip alert policy unknown to this version: %s", key)
+            continue
+        policies.append(NotificationPolicy.model_validate(value))
     return (
-        [NotificationPolicy.model_validate(v) for v in payload(row[0])],
+        policies,
         [FailureRule.model_validate(v) for v in payload(row[1])],
     )
 
