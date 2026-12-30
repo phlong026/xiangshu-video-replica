@@ -4752,10 +4752,7 @@ export interface paths {
     };
     /**
      * List Pipeline Characters
-     * @description 发起弹层的人物候选（owner 的可用已发布人物版本）.
-     *
-     *     归属链、发布状态与授权状态在 SQL 里一次过滤（域权威判定仍由
-     *     list_available_project_character_versions 在受理时兜底）。
+     * @description 一键复刻只列出本人可用的场景。旧基础版默认值只映射到同人物唯一可用的场景。
      */
     get: operations["list_pipeline_characters_api_viral_replica_pipelines_characters_get"];
     put?: never;
@@ -28064,7 +28061,9 @@ export interface operations {
   };
   list_pipeline_characters_api_viral_replica_pipelines_characters_get: {
     parameters: {
-      query?: never;
+      query?: {
+        project_id?: string | null;
+      };
       header?: {
         "X-Dev-User-Id"?: string | null;
         Authorization?: string | null;

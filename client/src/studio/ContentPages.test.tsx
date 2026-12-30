@@ -443,6 +443,7 @@ function finishAdaptiveGuide() {
     screen.getByRole("dialog", { name: "一键复刻使用教程" }),
   );
   fireEvent.click(guide.getByRole("button", { name: "下一步" }));
+  expect(guide.getByText(/AI 视频选已发布的人物场景形象/)).toBeInTheDocument();
   fireEvent.click(guide.getByRole("button", { name: "下一步" }));
   fireEvent.click(guide.getByRole("button", { name: "知道了" }));
 }
@@ -6471,7 +6472,13 @@ describe("全自动复刻入口（M8 v1）", () => {
       );
       vi.mocked(listReplicaPipelineCharacters).mockResolvedValue({
         characters: [
-          { characterVersionId: "cv-1", name: "主角", versionNumber: 1 },
+          {
+            characterVersionId: "cv-1",
+            name: "主角",
+            versionNumber: 1,
+            appearanceType: "scene",
+            baseCharacterVersionIds: [],
+          },
         ],
       });
       vi.mocked(initiateReplicaPipeline).mockResolvedValue({
@@ -6506,15 +6513,16 @@ describe("全自动复刻入口（M8 v1）", () => {
       await screen.findByRole("dialog", { name: "一键复刻使用教程" });
       finishAdaptiveGuide();
       const setup = await screen.findByRole("dialog", {
-        name: "设置 AI 视频默认人物",
+        name: "设置 AI 视频默认场景形象",
       });
-      fireEvent.change(within(setup).getByLabelText("人物版本"), {
+      fireEvent.change(within(setup).getByLabelText("人物场景形象"), {
         target: { value: "cv-1" },
       });
       fireEvent.click(
-        within(setup).getByRole("button", { name: "保存默认人物并继续" }),
+        within(setup).getByRole("button", { name: "保存默认场景形象并继续" }),
       );
       await waitFor(() => expect(confirmSpy).toHaveBeenCalledOnce());
+      expect(confirmSpy.mock.calls[0]?.[0]).toContain("主角 · 版本 1");
       expect(confirmSpy.mock.calls[0]?.[0]).toMatch(
         /最高 50 积分[\s\S]*拆解 8，首帧 12（3 张），成片 30，时长 15 秒/,
       );
@@ -8215,18 +8223,26 @@ describe("爆款详情描述与默认素材", () => {
     );
     listReplicaPipelineCharacters.mockResolvedValue({
       characters: [
-        { characterVersionId: "cv-real", name: "真实主角", versionNumber: 7 },
+        {
+          characterVersionId: "cv-real",
+          name: "真实主角",
+          versionNumber: 7,
+          appearanceType: "scene",
+          baseCharacterVersionIds: [],
+        },
       ],
     });
     const view = render(
       <AdaptiveReplicaControl video={video} presentation="detail" />,
     );
     expect(
-      await within(screen.getByRole("group", { name: "默认人物" })).findByText(
-        "真实主角 · 版本 7",
-      ),
+      await within(
+        screen.getByRole("group", { name: "默认场景形象" }),
+      ).findByText("真实主角 · 版本 7"),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "更换默认人物" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "更换默认场景形象" }),
+    ).toBeEnabled();
     expect(screen.getByRole("button", { name: "一键自动复刻" })).toBeEnabled();
     expect(initiateReplicaPipeline).not.toHaveBeenCalled();
 
@@ -8236,8 +8252,196 @@ describe("爆款详情描述与默认素材", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "全自动复刻" })).toBeEnabled(),
     );
-    expect(screen.queryByRole("group", { name: "默认人物" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "默认场景形象" })).toBeNull();
     expect(listReplicaPipelineCharacters).not.toHaveBeenCalled();
+  });
+
+  it("上传详情切换项目后按新项目重新查询默认场景", async () => {
+    const { value, video } = adaptiveFixture("detail-upload-project");
+    saveReplicaPreference(value.user.id, "short-character", "cv-real");
+    listReplicaPipelineCharacters.mockResolvedValue({ characters: [] });
+    const view = render(
+      <AdaptiveReplicaControl
+        video={video}
+        presentation="detail"
+        uploadedSource={{ projectId: "project-a", assetId: "asset-1" }}
+      />,
+    );
+    await waitFor(() =>
+      expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith(
+        "project-a",
+      ),
+    );
+    view.rerender(
+      <AdaptiveReplicaControl
+        video={video}
+        presentation="detail"
+        uploadedSource={{ projectId: "project-b", assetId: "asset-1" }}
+      />,
+    );
+    await waitFor(() =>
+      expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith(
+        "project-b",
+      ),
+    );
+  });
+
+  it("旧基础默认只映射到同人物唯一场景，摘要、报价和发起使用同一版本", async () => {
+    const { value, video } = adaptiveFixture("detail-base-mapped");
+    saveReplicaPreference(value.user.id, "short-character", "base-1");
+    saveReplicaPreference(value.user.id, "guide-v1", "1");
+    listReplicaPipelineCharacters.mockResolvedValue({
+      characters: [
+        {
+          characterVersionId: "scene-other",
+          name: "其他人物",
+          versionNumber: 1,
+          appearanceType: "scene",
+          baseCharacterVersionIds: ["base-2"],
+        },
+        {
+          characterVersionId: "scene-1",
+          name: "主角",
+          versionNumber: 3,
+          appearanceType: "scene",
+          baseCharacterVersionIds: ["base-1"],
+        },
+      ],
+    });
+    initiateReplicaPipeline.mockResolvedValue({
+      id: "scene-pipeline",
+      projectId: "p-1",
+      status: "ENQUEUED",
+      replay: false,
+    });
+    const { quoteReplicaTotal } = await import("../api");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+    expect(await screen.findByText("主角 · 版本 3")).toBeInTheDocument();
+    expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith(undefined);
+    const start = screen.getByRole("button", { name: "一键自动复刻" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    await waitFor(() => expect(initiateReplicaPipeline).toHaveBeenCalledOnce());
+    expect(listReplicaPipelineCharacters).toHaveBeenLastCalledWith(undefined);
+    expect(confirm.mock.calls[0]?.[0]).toContain("主角 · 版本 3");
+    expect(quoteReplicaTotal).toHaveBeenCalledWith(
+      expect.objectContaining({ characterVersionId: "scene-1" }),
+    );
+    expect(initiateReplicaPipeline).toHaveBeenCalledWith(
+      expect.objectContaining({ characterVersionId: "scene-1" }),
+    );
+    confirm.mockRestore();
+  });
+
+  it("已展示的默认场景被替换时必须重新选择，取消后重试也不能直接报价", async () => {
+    const { value, video } = adaptiveFixture("detail-scene-replaced");
+    saveReplicaPreference(value.user.id, "short-character", "base-1");
+    saveReplicaPreference(value.user.id, "guide-v1", "1");
+    const original = {
+      characterVersionId: "scene-a",
+      name: "主角",
+      versionNumber: 1,
+      appearanceType: "scene",
+      baseCharacterVersionIds: ["base-1"],
+    };
+    const replacement = {
+      ...original,
+      characterVersionId: "scene-b",
+      versionNumber: 2,
+    };
+    listReplicaPipelineCharacters
+      .mockResolvedValueOnce({ characters: [original] })
+      .mockResolvedValue({ characters: [replacement] });
+    const { quoteReplicaTotal } = await import("../api");
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+    expect(await screen.findByText("主角 · 版本 1")).toBeInTheDocument();
+    const start = screen.getByRole("button", { name: "一键自动复刻" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("combobox")).toHaveValue("");
+    expect(quoteReplicaTotal).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+    fireEvent.click(start);
+    const retry = await screen.findByRole("dialog");
+    expect(within(retry).getByRole("combobox")).toHaveValue("");
+    expect(quoteReplicaTotal).not.toHaveBeenCalled();
+    fireEvent.change(within(retry).getByRole("combobox"), {
+      target: { value: "scene-b" },
+    });
+    fireEvent.click(
+      within(retry).getByRole("button", { name: "保存默认场景形象并继续" }),
+    );
+    await waitFor(() => expect(confirm).toHaveBeenCalledOnce());
+    expect(confirm.mock.calls[0]?.[0]).toContain("主角 · 版本 2");
+    expect(quoteReplicaTotal).toHaveBeenCalledWith(
+      expect.objectContaining({ characterVersionId: "scene-b" }),
+    );
+    expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+    confirm.mockRestore();
+  });
+
+  it.each([
+    ["未设默认", "", []],
+    ["基础版无映射", "base-1", []],
+    ["基础版映射冲突", "base-1", ["base-1"]],
+  ] as const)("%s时须明确选择场景，过滤基础版", async (label, saved, ids) => {
+    const { value, video } = adaptiveFixture(label);
+    if (saved) saveReplicaPreference(value.user.id, "short-character", saved);
+    saveReplicaPreference(value.user.id, "guide-v1", "1");
+    const characters = [
+      {
+        characterVersionId: "base-1",
+        name: "基础版",
+        versionNumber: 1,
+        appearanceType: "base",
+      },
+      ...["scene-1", "scene-2"].map((characterVersionId) => ({
+        characterVersionId,
+        name: "场景",
+        versionNumber: 2,
+        appearanceType: "scene",
+        baseCharacterVersionIds: [...ids],
+      })),
+    ];
+    listReplicaPipelineCharacters.mockResolvedValue({ characters });
+    const { quoteReplicaTotal } = await import("../api");
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+    const start = screen.getByRole("button", { name: "一键自动复刻" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("combobox")).toHaveValue("");
+    expect(within(dialog).queryByRole("option", { name: /基础版/ })).toBeNull();
+    expect(within(dialog).getAllByRole("option")).toHaveLength(3);
+    expect(quoteReplicaTotal).not.toHaveBeenCalled();
+    expect(initiateReplicaPipeline).not.toHaveBeenCalled();
+  });
+
+  it("旧服务只返回未标记的版本时提示创建场景，禁止报价或发起", async () => {
+    const { value, video } = adaptiveFixture("detail-legacy-server");
+    saveReplicaPreference(value.user.id, "short-character", "base-1");
+    saveReplicaPreference(value.user.id, "guide-v1", "1");
+    const legacy = {
+      characters: [
+        { characterVersionId: "base-1", name: "主角", versionNumber: 1 },
+      ],
+    };
+    listReplicaPipelineCharacters.mockResolvedValue(legacy);
+    const { quoteReplicaTotal } = await import("../api");
+    render(<AdaptiveReplicaControl video={video} presentation="detail" />);
+    const start = screen.getByRole("button", { name: "一键自动复刻" });
+    await waitFor(() => expect(start).toBeEnabled());
+    fireEvent.click(start);
+    expect(
+      await screen.findByText(/人物库创建并发布场景形象/),
+    ).toBeInTheDocument();
+    expect(quoteReplicaTotal).not.toHaveBeenCalled();
+    expect(initiateReplicaPipeline).not.toHaveBeenCalled();
   });
 
   it("已失效的默认人物不能冒充有效版本，允许重新选择", async () => {
@@ -8253,18 +8457,20 @@ describe("爆款详情描述与默认素材", () => {
           characterVersionId: "cv-current",
           name: "可用主角",
           versionNumber: 2,
+          appearanceType: "scene",
+          baseCharacterVersionIds: [],
         },
       ],
     });
     render(<AdaptiveReplicaControl video={video} presentation="detail" />);
     expect(await screen.findByText("默认素材暂不可用")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "选择人物" }));
+    fireEvent.click(screen.getByRole("button", { name: "选择场景形象" }));
     const dialog = await screen.findByRole("dialog", {
-      name: "设置 AI 视频默认人物",
+      name: "设置 AI 视频默认场景形象",
     });
-    expect(within(dialog).getByLabelText("人物版本")).toHaveValue("");
+    expect(within(dialog).getByLabelText("人物场景形象")).toHaveValue("");
     expect(
-      within(dialog).getByRole("button", { name: "保存默认人物" }),
+      within(dialog).getByRole("button", { name: "保存默认场景形象" }),
     ).toBeDisabled();
     expect(
       within(dialog).getByRole("option", { name: "可用主角 · 版本 2" }),
@@ -8278,6 +8484,8 @@ describe("爆款详情描述与默认素材", () => {
       characterVersionId: "cv-a",
       name: "账号甲主角",
       versionNumber: 1,
+      appearanceType: "scene" as const,
+      baseCharacterVersionIds: [],
     };
     saveReplicaPreference(
       value.user.id,
@@ -8298,7 +8506,7 @@ describe("爆款详情描述与默认素材", () => {
         presentation="detail"
       />,
     );
-    expect(screen.getByRole("group", { name: "默认人物" })).toHaveAttribute(
+    expect(screen.getByRole("group", { name: "默认场景形象" })).toHaveAttribute(
       "aria-busy",
       "true",
     );
@@ -8313,14 +8521,16 @@ describe("爆款详情描述与默认素材", () => {
       />,
     );
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "选择人物" })).toBeEnabled(),
+      expect(
+        screen.getByRole("button", { name: "选择场景形象" }),
+      ).toBeEnabled(),
     );
     await act(async () => {
       resolveOld({ characters: [oldCharacter] });
     });
-    expect(screen.getByRole("group", { name: "默认人物" })).toHaveTextContent(
-      "尚未设置",
-    );
+    expect(
+      screen.getByRole("group", { name: "默认场景形象" }),
+    ).toHaveTextContent("尚未设置");
     expect(screen.queryByText("账号甲主角 · 版本 1")).toBeNull();
     expect(initiateReplicaPipeline).not.toHaveBeenCalled();
   });
@@ -8331,11 +8541,15 @@ describe("爆款详情描述与默认素材", () => {
       characterVersionId: "cv-old",
       name: "旧主角",
       versionNumber: 1,
+      appearanceType: "scene" as const,
+      baseCharacterVersionIds: [],
     };
     const newCharacter = {
       characterVersionId: "cv-new",
       name: "新主角",
       versionNumber: 2,
+      appearanceType: "scene" as const,
+      baseCharacterVersionIds: [],
     };
     saveReplicaPreference(
       value.user.id,
@@ -8361,25 +8575,25 @@ describe("爆款详情描述与默认素材", () => {
       await waitFor(() => expect(start).toBeEnabled());
       fireEvent.click(start);
       const dialog = await screen.findByRole("dialog", {
-        name: "设置 AI 视频默认人物",
+        name: "设置 AI 视频默认场景形象",
       });
-      fireEvent.change(within(dialog).getByLabelText("人物版本"), {
+      fireEvent.change(within(dialog).getByLabelText("人物场景形象"), {
         target: { value: newCharacter.characterVersionId },
       });
       fireEvent.click(
-        within(dialog).getByRole("button", { name: "保存默认人物并继续" }),
+        within(dialog).getByRole("button", { name: "保存默认场景形象并继续" }),
       );
-      expect(screen.getByRole("group", { name: "默认人物" })).toHaveTextContent(
-        "新主角 · 版本 2",
-      );
+      expect(
+        screen.getByRole("group", { name: "默认场景形象" }),
+      ).toHaveTextContent("新主角 · 版本 2");
       await act(async () => {
         resolveInitial({ characters: [oldCharacter] });
       });
-      expect(screen.getByRole("group", { name: "默认人物" })).toHaveTextContent(
-        "新主角 · 版本 2",
-      );
       expect(
-        within(screen.getByRole("group", { name: "默认人物" })).queryByText(
+        screen.getByRole("group", { name: "默认场景形象" }),
+      ).toHaveTextContent("新主角 · 版本 2");
+      expect(
+        within(screen.getByRole("group", { name: "默认场景形象" })).queryByText(
           "旧主角 · 版本 1",
         ),
       ).toBeNull();

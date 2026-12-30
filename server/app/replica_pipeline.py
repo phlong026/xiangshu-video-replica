@@ -322,7 +322,8 @@ def enqueue_replica_pipeline(
         raise ReplicaPipelineError(422, "REPLICA_SOURCE_INVALID", "来源类型与项目不匹配。")
     new_id = pipeline_id or f"rplc-{uuid.uuid4().hex[:16]}"
     project_id = existing_project_id or f"proj-{uuid.uuid4().hex[:16]}"
-    detail: dict[str, object] = {"strategy": "fixed_v1"}
+    # 旧任务仍可按原约定在项目中更换人物，只有新任务按受理时的场景版本选图。
+    detail: dict[str, object] = {"strategy": "fixed_v1", "sceneLookRequired": True}
     if existing_project_id is not None:
         # 上传来源复用原项目；与项目删除持相同的行锁，避免受理后来源被并发删除。
         project = conn.execute(

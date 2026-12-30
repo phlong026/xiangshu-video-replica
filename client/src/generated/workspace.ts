@@ -111,9 +111,6 @@ export function bindWorkspace({
       readViralImportTask: workspace.item("/api/viral/import-tasks/:id", "get"),
       customerPrices: workspace.get("/api/customer/pricing"),
       readPublishSummary: workspace.get("/api/studio/publish/records/summary"),
-      listPipelineCharacters: workspace.get(
-        "/api/viral/replica-pipelines/characters",
-      ),
     },
     generation: {
       readLatestProjectScript: generation.item(

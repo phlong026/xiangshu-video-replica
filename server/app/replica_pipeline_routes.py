@@ -2,6 +2,7 @@
 
 端点（方案 §7）：
 - POST   /api/viral/replica-pipelines                    发起（人物预检+开关+预处理确认）
+- GET    /api/viral/replica-pipelines/characters         可用场景形象（上传可传 project_id）
 - GET    /api/viral/replica-pipelines/{pipeline_id}      状态/阶段/报价/产物断点
 - POST   /api/viral/replica-pipelines/{pipeline_id}/confirm          确认并生成
 - POST   /api/viral/replica-pipelines/{pipeline_id}/cancel           放弃
@@ -21,6 +22,7 @@ import json
 import math
 import re
 import unicodedata
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Annotated, Literal, NotRequired, TypedDict
@@ -29,10 +31,12 @@ from urllib.parse import unquote, urlparse
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app import project_character_selection
 from app import replica_pipeline as rp
 from app import replica_pipeline_confirm as confirm
 from app import replica_pipeline_generation as generation
 from app.auth import CurrentUser, Database, ReadDatabase, ShortAuthUser
+from app.character_contracts import ProjectCharacterVersionOption
 from app.customer_fence import BusinessDbDep
 from app.db_portable import BusinessConnection, BusinessRow
 from app.generation import BatchDelivery, get_batch_delivery
@@ -389,8 +393,18 @@ def _first_frame_candidates(
             payload = None
     if isinstance(payload, dict) and isinstance(payload.get("candidates"), list):
         candidates = payload["candidates"]
-    if not candidates and isinstance(review, dict) and isinstance(review.get("assetIds"), list):
-        candidates = [{"asset_id": value, "quality": None} for value in review["assetIds"]]
+    if isinstance(review, dict) and isinstance(review.get("assetIds"), list):
+        allowed = {value for value in review["assetIds"] if isinstance(value, str)}
+        if candidates:
+            candidates = [
+                item
+                for item in candidates
+                if isinstance(item, dict)
+                and isinstance(item.get("asset_id"), str)
+                and item["asset_id"] in allowed
+            ]
+        else:
+            candidates = [{"asset_id": value, "quality": None} for value in review["assetIds"]]
     rendered: list[ReplicaCandidate] = []
     for candidate in candidates:
         if not isinstance(candidate, dict) or not isinstance(candidate.get("asset_id"), str):
@@ -542,6 +556,9 @@ def _pipeline_summary(
         rp.STATUS_FIRST_FRAMING,
         rp.STATUS_DRAINING,
     }
+    if isinstance(first_frame, dict) and isinstance(first_frame.get("review"), dict):
+        # 旧任务的生成进度不能覆盖当前复核池，尤其是换场景后池子已清空时。
+        checkpoint_generated = 0
     if checkpoint_generated or uncertain:
         rendered_first_frame = rendered_first_frame or {
             "substage": "candidates",
@@ -677,6 +694,32 @@ def _source_duration_ms(
     return measured * 1000
 
 
+def _scene_name(option: ProjectCharacterVersionOption) -> str | None:
+    # 已发布版本的快照决定外观，不能从可编辑的人物资料或源视频推断。
+    persona = option.persona_snapshot_json
+    constraints = persona.get("appearance_constraints_json")
+    if not isinstance(constraints, dict) or constraints.get("appearance_type") != "scene":
+        return None
+    return str(persona.get("name") or "").strip()
+
+
+def _require_replica_scene(
+    conn: BusinessConnection, actor: CurrentUser, project_id: str, character_version_id: str
+) -> None:
+    # 复用项目选择器校验授权、发布快照及所有必需视图（含审核通过的 FRONT_FULL）。
+    options = project_character_selection.list_available_project_character_versions(
+        conn,
+        actor=actor,
+        project_id=project_id,
+        character_version_id=character_version_id,
+        owner_only=True,
+    )
+    if not options or not _scene_name(options[0]):
+        raise rp.ReplicaPipelineError(
+            422, "REPLICA_CHARACTER_NOT_FOUND", "请重新选择已发布且参考图完整的场景形象。"
+        )
+
+
 @router.post("/replica-total-quote", response_model=ReplicaTotalQuoteResponse)
 def quote_replica_total(request: ReplicaTotalQuoteRequest, db: BusinessDbDep) -> dict[str, object]:
     """按服务端源片时长、人物、付费账户与本次发起键签发总报价，不创建任务或预占。"""
@@ -700,6 +743,9 @@ def quote_replica_total(request: ReplicaTotalQuoteRequest, db: BusinessDbDep) ->
                 ):
                     raise rp.ReplicaPipelineError(404, "PROJECT_NOT_FOUND", "项目不存在或不可用。")
             duration = rp.require_output_duration(_source_duration_ms(conn, actor, request))
+            _require_replica_scene(
+                conn, actor, request.project_id or "", request.character_version_id
+            )
             return issue_total(conn, actor.id, request, duration)
         except rp.ReplicaPipelineError as exc:
             raise HTTPException(
@@ -727,8 +773,6 @@ def initiate_uploaded_replica_pipeline(
 def _initiate_pipeline(
     request: ReplicaPipelineInitiateRequest | UploadedReplicaPipelineRequest, db: BusinessDbDep
 ) -> dict[str, object]:
-    from app.project_character_selection import list_available_project_character_versions
-
     with db.write() as (conn, actor):
         platform: Literal["upload", "douyin", "xiaohongshu", "wechat_channels"]
         if isinstance(request, UploadedReplicaPipelineRequest):
@@ -779,19 +823,9 @@ def _initiate_pipeline(
             pipeline_id = str(result["id"])
             accept_total(conn, actor.id, source, duration, request, pipeline_id)
             # 人物不可用时，同一事务内的授权、任务和新建项目一起回滚。
-            if not list_available_project_character_versions(
-                conn,
-                actor=actor,
-                project_id=str(result["projectId"]),
-                character_version_id=request.character_version_id,
-            ):
-                raise HTTPException(
-                    422,
-                    detail={
-                        "code": "REPLICA_CHARACTER_NOT_FOUND",
-                        "message": "所选人物不存在或不可用。",
-                    },
-                )
+            _require_replica_scene(
+                conn, actor, str(result["projectId"]), request.character_version_id
+            )
             if isinstance(request, UploadedReplicaPipelineRequest):
                 _freeze_pipeline_title(
                     conn,
@@ -827,39 +861,46 @@ def _initiate_pipeline(
 
 
 @router.get("/replica-pipelines/characters")
-def list_pipeline_characters(conn: ReadDatabase, actor: ShortAuthUser) -> dict[str, object]:
-    """发起弹层的人物候选（owner 的可用已发布人物版本）.
-
-    归属链、发布状态与授权状态在 SQL 里一次过滤（域权威判定仍由
-    list_available_project_character_versions 在受理时兜底）。
-    """
-    rows = conn.execute(
-        """
-        SELECT cv.id, cv.version_number, p.name
-        FROM character_versions cv
-        JOIN character_personas p ON p.id = cv.persona_id
-        JOIN person_identities pi ON pi.id = p.identity_id
-        WHERE pi.owner_user_id = %s AND pi.status = 'ACTIVE'
-            AND pi.authorization_status = 'AUTHORIZED'
-            AND (pi.authorization_expires_at IS NULL
-                 OR pi.authorization_expires_at::timestamptz > now())
-            AND cv.status = 'PUBLISHED'
-            AND cv.published_at IS NOT NULL
-            AND cv.publication_hash IS NOT NULL
-            AND cv.publication_snapshot_json IS NOT NULL
-        ORDER BY cv.created_at DESC
-        LIMIT 50
-        """,
-        (actor.id,),
-    ).fetchall()
+def list_pipeline_characters(
+    conn: ReadDatabase,
+    actor: ShortAuthUser,
+    project_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+) -> dict[str, object]:
+    """一键复刻只列出本人可用的场景。旧基础版默认值只映射到同人物唯一可用的场景。"""
+    if (
+        project_id is not None
+        and conn.execute(
+            "SELECT id FROM projects WHERE id=%s AND owner_user_id=%s", (project_id, actor.id)
+        ).fetchone()
+        is None
+    ):
+        raise HTTPException(
+            404, detail={"code": "PROJECT_NOT_FOUND", "message": "项目不存在或不可用。"}
+        )
+    options = project_character_selection.list_available_project_character_versions(
+        conn, actor=actor, project_id=project_id or "", owner_only=True
+    )
+    base_ids: dict[str, list[str]] = defaultdict(list)
+    scenes: list[tuple[ProjectCharacterVersionOption, str]] = []
+    for option in options:
+        name = _scene_name(option)
+        if name is None:
+            base_ids[option.identity_id].append(option.character_version_id)
+        elif name:
+            scenes.append((option, name))
+    counts = Counter(option.identity_id for option, _ in scenes)
     return {
         "characters": [
             {
-                "characterVersionId": str(row["id"]),
-                "name": str(row["name"]),
-                "versionNumber": int(row["version_number"]),
+                "characterVersionId": option.character_version_id,
+                "name": f"{option.identity_name} · {name}",
+                "versionNumber": option.version_number,
+                "appearanceType": "scene",
+                "baseCharacterVersionIds": (
+                    base_ids[option.identity_id] if counts[option.identity_id] == 1 else []
+                ),
             }
-            for row in rows
+            for option, name in scenes
         ]
     }
 
@@ -1022,8 +1063,10 @@ _PIPELINE_SUMMARY_FROM = """
         ) AS candidate
     ) first_frame_checkpoint ON true
     LEFT JOIN versions first_frame_version ON first_frame_version.project_id = pr.id
-        AND first_frame_version.id = COALESCE(first_frame.result_version_id,
-            p.stage_detail#>>'{firstFrame,review,candidatesVersionId}')
+        AND first_frame.id IS NOT NULL AND first_frame_version.kind = 'first_frame_candidates'
+        AND first_frame_version.id = COALESCE(
+            p.stage_detail#>>'{firstFrame,review,candidatesVersionId}',
+            first_frame.result_version_id)
 """
 
 
@@ -1036,7 +1079,7 @@ def _pipeline_summary_select(where: str) -> str:
         "batch.id AS authorized_batch_id, batch.display_name AS batch_display_name, "
         "COALESCE(batch.updated_at::timestamptz > p.updated_at, false) "
         "AS batch_title_is_newer, "
-        "first_frame.result_version_id AS first_frame_result_version_id, "
+        "first_frame_version.id AS first_frame_result_version_id, "
         "prompt_version.id AS authorized_prompt_version_id, "
         "script_version.id AS authorized_script_version_id, "
         "analysis.id AS authorized_analysis_task_id, "

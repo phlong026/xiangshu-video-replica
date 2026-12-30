@@ -8520,6 +8520,8 @@ export interface ReplicaPipelineCharacter {
   characterVersionId: string;
   name: string;
   versionNumber: number;
+  appearanceType: "scene";
+  baseCharacterVersionIds: string[];
 }
 
 export async function markReplicaGuideSeen(
@@ -8644,9 +8646,16 @@ export function replicaPipelineIdempotencyKey(
   return `replica-pipeline:${accountId}:${platformKey}:${nativeId}`;
 }
 
-export const listReplicaPipelineCharacters = workspace.listPipelineCharacters<{
-  characters: ReplicaPipelineCharacter[];
-}>("人物列表暂不可用");
+export function listReplicaPipelineCharacters(projectId?: string) {
+  const path = "/api/viral/replica-pipelines/characters";
+  const query = projectId
+    ? `?${new URLSearchParams({ project_id: projectId })}`
+    : "";
+  return requestApiJson<{ characters: ReplicaPipelineCharacter[] }>(
+    path + query,
+    "人物场景形象列表暂不可用",
+  );
+}
 
 export function initiateReplicaPipeline(
   input: CamelFields<

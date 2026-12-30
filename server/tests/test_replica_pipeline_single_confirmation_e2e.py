@@ -185,15 +185,23 @@ def _seed_case(dsn: str, *, duration_seconds: int, case_kind: str = "quote") -> 
     return video_id, character_version_id
 
 
-def _seed_published_character(conn: BusinessConnection, *, character_version_id: str) -> None:
+def _seed_published_character(
+    conn: BusinessConnection, *, character_version_id: str, scene: bool = True
+) -> None:
     """播种真实可选的人物发布图，不绕过受理端的人物授权校验。"""
     key = character_version_id
     identity_id = f"identity-{key}"
     persona_id = f"persona-{key}"
-    persona_snapshot = {
-        "name": "隔离验收人物",
+    persona_snapshot: dict[str, object] = {
+        "name": "工地讲解" if scene else "基础版",
         "usage_scope_json": ["internal-short-video"],
     }
+    if scene:
+        persona_snapshot.update(
+            appearance_constraints_json={"appearance_type": "scene"},
+            scene_description="施工现场",
+            costume_description="身穿黄色马甲",
+        )
     persona_snapshot_json = encode_json(persona_snapshot)
     template_hash = hashlib.sha256(f"template-{key}".encode()).hexdigest()
     assets_by_view: dict[str, dict[str, object]] = {}
@@ -305,6 +313,117 @@ def _wallet(dsn: str) -> tuple[int, int]:
         ).fetchone()
     assert row is not None
     return int(row[0]), int(row[1])
+
+
+def test_replica_scene_defaults_are_unique_per_identity(dsn: str, client: TestClient) -> None:
+    _, scene = _seed_case(dsn, duration_seconds=15, case_kind="scene-list")
+    base, other, second = "old-base", "unrelated-base", "another-scene"
+
+    def choices() -> dict[str, Any]:
+        response = client.get("/api/viral/replica-pipelines/characters")
+        assert response.status_code == 200, response.text
+        return {item["characterVersionId"]: item for item in response.json()["characters"]}
+
+    with psycopg.connect(dsn) as raw:
+        conn = BusinessConnection.postgres(raw)
+        for key in (base, other):
+            _seed_published_character(conn, character_version_id=key, scene=False)
+        raw.execute(
+            "UPDATE character_personas SET identity_id=%s WHERE id=%s",
+            (f"identity-{scene}", f"persona-{base}"),
+        )
+    available = choices()
+    assert base not in available and other not in available
+    assert available[scene]["appearanceType"] == "scene"
+    assert "工地讲解" in available[scene]["name"]
+    assert available[scene]["baseCharacterVersionIds"] == [base]
+    with psycopg.connect(dsn) as raw:
+        _seed_published_character(BusinessConnection.postgres(raw), character_version_id=second)
+        raw.execute(
+            "UPDATE character_personas SET identity_id=%s WHERE id=%s",
+            (f"identity-{scene}", f"persona-{second}"),
+        )
+    available = choices()
+    assert available[scene]["baseCharacterVersionIds"] == []
+    assert available[second]["baseCharacterVersionIds"] == []
+
+
+def test_replica_scene_list_respects_upload_project_scope(dsn: str, client: TestClient) -> None:
+    _, scene = _seed_case(dsn, duration_seconds=15, case_kind="project-scope")
+    project_id = "scene-scope-project"
+    with psycopg.connect(dsn) as raw:
+        raw.execute(
+            "INSERT INTO projects (id, owner_user_id, name) VALUES (%s, %s, '场景范围')",
+            (project_id, ACTOR_ID),
+        )
+        raw.execute(
+            "UPDATE person_identities SET authorization_scope=%s WHERE id=%s",
+            (json.dumps([project_id]), f"identity-{scene}"),
+        )
+    url = "/api/viral/replica-pipelines/characters"
+    assert client.get(url, params={"project_id": "unavailable"}).status_code == 404
+    catalog = client.get(url).json()["characters"]
+    upload = client.get(url, params={"project_id": project_id}).json()["characters"]
+    assert scene not in {item["characterVersionId"] for item in catalog}
+    assert scene in {item["characterVersionId"] for item in upload}
+
+
+@pytest.mark.parametrize(
+    "case", ["base", "missing-front", "changed-after-quote", "changed-persona"]
+)
+def test_replica_blocks_invalid_look_without_spending(
+    dsn: str, client: TestClient, case: str
+) -> None:
+    video_id, scene = _seed_case(dsn, duration_seconds=15, case_kind=case)
+    before = _wallet(dsn)
+    request = {
+        "platform": "douyin",
+        "video_id": video_id,
+        "character_version_id": scene,
+        "idempotency_key": f"scene-check-{case}",
+    }
+    start: dict[str, Any] = {"preprocess_acknowledged": True}
+    if case == "changed-after-quote":
+        response = client.post("/api/viral/replica-total-quote", json=request)
+        assert response.status_code == 200, response.text
+        quote = response.json()
+        start.update(total_quote_token=quote["quoteToken"], max_total_credits=quote["totalCredits"])
+    with psycopg.connect(dsn) as raw:
+        if case == "base":
+            request["character_version_id"] = "base-only"
+            _seed_published_character(
+                BusinessConnection.postgres(raw), character_version_id="base-only", scene=False
+            )
+        elif case == "changed-persona":
+            raw.execute(
+                "UPDATE character_versions SET persona_snapshot_json=jsonb_set("
+                "persona_snapshot_json::jsonb, '{costume_description}', "
+                "to_jsonb('黑色西装'::text))::text WHERE id=%s",
+                (scene,),
+            )
+        else:
+            raw.execute(
+                "UPDATE character_assets SET is_published_selection=0 "
+                "WHERE character_version_id=%s AND view_type='FRONT_FULL'",
+                (scene,),
+            )
+    quoted = client.post("/api/viral/replica-total-quote", json=request)
+    assert quoted.status_code == 422
+    started = client.post("/api/viral/replica-pipelines", json={**request, **start})
+    assert started.status_code == 422, started.text
+    assert (
+        quoted.json()["detail"]["code"]
+        == started.json()["detail"]["code"]
+        == "REPLICA_CHARACTER_NOT_FOUND"
+    )
+    assert _wallet(dsn) == before
+    with psycopg.connect(dsn) as raw:
+        assert (
+            raw.execute(
+                "SELECT id FROM replica_pipeline_tasks WHERE owner_user_id=%s", (ACTOR_ID,)
+            ).fetchall()
+            == []
+        )
 
 
 @pytest.mark.parametrize(
@@ -616,6 +735,14 @@ def _seed_catalog_cache(
         raw.commit()
 
 
+def _view_image(view: str) -> bytes:
+    # 每个视角都用不同的有效图片，避免链路只对齐了元数据却传错图。
+    color = 30 * (1 + REQUIRED_CHARACTER_VIEW_TYPES.index(view))
+    ok, encoded = cv2.imencode(".png", np.full((64, 64, 3), color, np.uint8))
+    assert ok
+    return encoded.tobytes()
+
+
 class _GroupQualityInspector(FakeFirstFrameQualityInspector):
     def inspect_source_frame_candidates(self, frames: list[Any]) -> Any:
         result = super().inspect_source_frame_candidates(frames)
@@ -624,6 +751,9 @@ class _GroupQualityInspector(FakeFirstFrameQualityInspector):
         return result
 
     def inspect_candidate(self, **kwargs: Any) -> Any:
+        assert [image.content for image in kwargs["character_reference_images"]] == [
+            _view_image("FRONT_FULL")
+        ]
         assert kwargs["expected_person_count"] == 4
         assert "讲解者" in kwargs["expected_subject"]
         result = super().inspect_candidate(**kwargs)
@@ -650,6 +780,9 @@ class _GroupImageProvider(ApilioImageProvider):
 
     def submit_edit(self, **kwargs: Any) -> str:
         self.calls += 1
+        assert [image.content for image in kwargs["character_reference_images"]] == [
+            _view_image("FRONT_FULL")
+        ]
         assert _picture_people(kwargs["source_image"].content) == 4
         if self.calls == 1 and self.frame_case == "unknown":
             raise RetryableImageProviderFailed("提交后连接中断")
@@ -756,7 +889,7 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
     for view in REQUIRED_CHARACTER_VIEW_TYPES:
         storage.put_object(
             f"characters/{character_version_id}/{view.lower()}.png",
-            b"\x89PNG\r\n\x1a\ncharacter-reference",
+            _view_image(view),
             content_type="image/png",
         )
     provider = FakeH3Provider(result_content=simulated_result)
@@ -1023,6 +1156,31 @@ def test_replica_pipeline_delivers_readable_mp4_or_stops_at_first_frame(
         assert task_row[5] == "NOT_REQUIRED"
         assert "reviewRequired" not in detail
         snapshot = json.loads(task_row[6])
+        binding = raw.execute(
+            "SELECT p.character_version_id, p.stage_detail->'firstFrame', "
+            "f.request_json::jsonb, v.payload_json::jsonb, s.character_version_id "
+            "FROM replica_pipeline_tasks p JOIN first_frame_tasks f ON f.id=p.first_frame_task_id "
+            "JOIN versions v ON v.id=p.stage_detail#>>'{firstFrame,candidatesVersionId}' "
+            "JOIN character_reference_selections s "
+            "ON s.id=p.stage_detail#>>'{firstFrame,characterReferenceSelectionId}' "
+            "WHERE p.id=%s",
+            (pipeline_id,),
+        ).fetchone()
+        assert binding is not None
+        selected, frame, request, candidates, reference_version = binding
+        assert selected == reference_version == frame["characterVersionId"] == character_version_id
+        assert request["character_version_id"] == selected
+        assert request["character_reference_selection_id"] == frame["characterReferenceSelectionId"]
+        assert candidates["project_appearance"]["scene_look_version_id"] == selected
+        assert candidates["character_reference_asset_roles"] == ["scene_image"]
+        assert candidates["character_reference_asset_ids"] == [
+            f"character-image-{character_version_id}-front_full"
+        ]
+        assert snapshot["first_frame_asset_id"] == frame["firstFrameAssetId"]
+        assert snapshot["character_version_id"] == selected
+        assert (
+            snapshot["character_reference_selection_id"] == frame["characterReferenceSelectionId"]
+        )
         assert snapshot["template_version"] == "h3.replica.final.v8"
         assert snapshot["context_ir_enabled"] is False
         assert snapshot["replica_guard_hash"]
