@@ -829,7 +829,7 @@ def test_provider_balance_error_policy_defaults_to_an_hour_and_fixed_count() -> 
 
 
 def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
-    """告警已有七类：策略列表上限若停在 6，管理端补上第七行就会 422。"""
+    """告警已有九类：策略列表上限若停在 8，管理端补上第九行就会 422。"""
     saved = _put_settings(
         api,
         notification_policies=[
@@ -842,11 +842,33 @@ def test_alert_settings_accept_one_policy_per_category(api: TestClient) -> None:
                 "collection_budget",
                 "provider_balance_error",
                 "uncertain_generation_review",
+                "first_frame_quality_rejection",
+                "first_frame_choice_pending",
             )
         ],
     )
     assert saved.status_code == 200, saved.text
     assert "uncertain_generation_review" in saved.text
+    assert "first_frame_choice_pending" in saved.text
+
+
+def test_first_frame_alert_policies_have_sensible_defaults() -> None:
+    """首帧结构性否决偶尔一张是模型波动，默认凑 4 张才报、窗口一天；等客户选图
+    超时一条就要人跟，数量阈值固定为 1。"""
+    from pydantic import ValidationError
+
+    from app.alert_policy import NotificationPolicy, policy_for
+
+    quality = policy_for("first_frame_quality_rejection", [])
+    assert (quality.threshold_count, quality.window_minutes) == (4, 1440)
+    assert (
+        NotificationPolicy(key="first_frame_quality_rejection", threshold_count=9).threshold_count
+        == 9
+    )
+    pending = policy_for("first_frame_choice_pending", [])
+    assert (pending.threshold_count, pending.window_minutes) == (1, 1440)
+    with pytest.raises(ValidationError):
+        NotificationPolicy(key="first_frame_choice_pending", threshold_count=2)
 
 
 def test_stale_uncertain_generation_review_becomes_danger_alert(
@@ -892,6 +914,177 @@ def test_stale_uncertain_generation_review_becomes_danger_alert(
     assert item["count"] == 1
     assert "待核对" in item["headline"]
     assert "放弃入口" in item["detail"]
+
+
+def test_oral_provider_credit_code_becomes_balance_alert(api: TestClient, seeded: str) -> None:
+    """2026-12-30：口播线连续 5 条因服务商业务码「积分不足」失败，响应里没有
+    insufficient_balance 字样，只认措辞的余额告警一条都没报。"""
+    import uuid
+
+    import psycopg as _psycopg
+
+    with _psycopg.connect(seeded, autocommit=True) as raw:
+        raw.execute(
+            "INSERT INTO external_call_logs "
+            "(id, provider, endpoint_name, outcome, task_type, provider_error_code, "
+            " provider_message, response_body) "
+            "VALUES (%s, 'hifly', 'oral/video', 'PROVIDER_ERROR', 'ORAL_VIDEO', '1002', %s, %s)",
+            (
+                str(uuid.uuid4()),
+                "积分不足，请充值",
+                '{"code":1002,"message":"积分不足，请充值"}',
+            ),
+        )
+
+    response = api.get("/api/control/alerts/overview")
+
+    assert response.status_code == 200, response.text
+    items = {item["key"]: item for item in response.json()["items"]}
+    item = items["provider_balance_error"]
+    assert item["severity"] == "danger"
+    assert item["count"] == 1
+    # 说清是哪项服务，但不出现数据源供应商名称与原话。
+    assert item["headline"] == "数字人口播服务余额不足，已出现付费调用被拒"
+    assert "hifly" not in response.text
+    assert "请充值，" not in item["detail"]
+
+
+def test_balance_error_detected_by_http_status_or_plain_message(
+    api: TestClient, seeded: str
+) -> None:
+    """HTTP 402 与「余额不足」原话都算：不能只认某一家响应体的字段名。"""
+    import uuid
+
+    import psycopg as _psycopg
+
+    with _psycopg.connect(seeded, autocommit=True) as raw:
+        for task_type, http_status, message in (
+            ("VIDEO", 402, None),
+            ("FIRST_FRAME_IMAGE", None, "账户余额不足"),
+        ):
+            raw.execute(
+                "INSERT INTO external_call_logs "
+                "(id, provider, endpoint_name, outcome, task_type, http_status, provider_message) "
+                "VALUES (%s, 'x', 'x', 'PROVIDER_ERROR', %s, %s, %s)",
+                (str(uuid.uuid4()), task_type, http_status, message),
+            )
+
+    items = {item["key"]: item for item in api.get("/api/control/alerts/overview").json()["items"]}
+    item = items["provider_balance_error"]
+    assert item["count"] == 2
+    assert item["headline"].startswith("2 项服务（")
+    assert "视频生成服务 1 次" in item["detail"]
+    assert "首帧图像服务 1 次" in item["detail"]
+
+
+def _seed_pipeline_first_frame(dsn: str, quality: dict[str, object], *, key_prefix: str) -> None:
+    """一张出图成功的首帧：流水线的幂等键以 pipeline: 开头，手动项目不是。"""
+    import uuid
+
+    version_id = f"ffc-{uuid.uuid4()}"
+    task_id = f"fft-{uuid.uuid4()}"
+    # versions 对 (project_id, kind, version_number) 唯一：每张候选各占一个版本号。
+    version_number = uuid.uuid4().int % 1_000_000_000
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        raw.execute(
+            "INSERT INTO versions (id, project_id, kind, version_number, payload_json, "
+            "created_by_user_id) VALUES (%s, 'p-1', 'first_frame_candidates', %s, %s, 'u-1')",
+            (
+                version_id,
+                version_number,
+                json.dumps({"candidates": [{"asset_id": task_id, "quality": quality}]}),
+            ),
+        )
+        raw.execute(
+            "INSERT INTO first_frame_tasks (id, created_by_user_id, idempotency_key, "
+            "request_hash, request_json, status, project_id, result_version_id) "
+            "VALUES (%s, 'u-1', %s, %s, '{}', 'SUCCEEDED', 'p-1', %s)",
+            (task_id, f"{key_prefix}:rplc-x:{task_id}", f"rh-{task_id}", version_id),
+        )
+
+
+def test_structural_first_frame_rejections_raise_warn_alert(api: TestClient, seeded: str) -> None:
+    """2026-12-30：四张候选全因「只换头、未换装」被否，没有任何告警。默认 4 张起报；
+    复核带候选、通过的候选与手动项目都不计入结构性否决。"""
+    structural = {"passed": False, "issue_codes": ["HEAD_ONLY_REPLACEMENT", "OUTFIT_MISMATCH"]}
+    review_band = {"passed": False, "issue_codes": ["IDENTITY_REVIEW"]}
+    passed = {"passed": True}
+
+    def keys() -> set[str]:
+        return {item["key"] for item in api.get("/api/control/alerts/overview").json()["items"]}
+
+    assert "first_frame_quality_rejection" not in keys()
+    # 三张结构性否决不够默认阈值 4；复核带与通过的候选、手动项目都不计入。
+    for quality in (structural, structural, structural, review_band, passed):
+        _seed_pipeline_first_frame(seeded, quality, key_prefix="pipeline")
+    _seed_pipeline_first_frame(seeded, structural, key_prefix="manual")
+    assert "first_frame_quality_rejection" not in keys()
+
+    _seed_pipeline_first_frame(seeded, structural, key_prefix="pipeline")
+
+    items = {item["key"]: item for item in api.get("/api/control/alerts/overview").json()["items"]}
+    item = items["first_frame_quality_rejection"]
+    assert item["severity"] == "warn"
+    assert item["count"] == 4
+    assert "4 张复刻首帧" in item["headline"]
+    assert "共 6 张，5 张未通过自动质检" in item["detail"]
+    assert "只替换了局部头脸" in item["detail"]
+
+
+def test_first_frame_choice_pending_over_two_hours_becomes_danger_alert(
+    api: TestClient, seeded: str
+) -> None:
+    """等客户选首帧超过 2 小时标红；刚开始等的不算；还没轮到客户的不算；
+    上线前就在等、没有起点的旧任务下一轮轮询会补上起点，这里先不计。"""
+    old_since = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    fresh_since = (datetime.now(UTC) - timedelta(minutes=10)).isoformat()
+    with psycopg.connect(seeded, autocommit=True) as raw:
+        for task_id, owner, project, first_frame in (
+            (
+                "rp-choice-old",
+                "u-1",
+                "p-1",
+                {"review": {"assetIds": ["a-1"]}, "reviewSince": old_since},
+            ),
+            (
+                "rp-choice-fresh",
+                "u-2",
+                "p-2",
+                {"review": {"assetIds": ["a-1"]}, "reviewSince": fresh_since},
+            ),
+            ("rp-choice-legacy", "u-3", "p-3", {"review": {"assetIds": ["a-1"]}}),
+            ("rp-still-generating", "u-4", "p-4", {"reviewSince": old_since}),
+        ):
+            raw.execute(
+                "INSERT INTO users (id, username, display_name, role) "
+                "VALUES (%s, %s, %s, 'customer') ON CONFLICT (id) DO NOTHING",
+                (owner, owner, owner),
+            )
+            raw.execute(
+                "INSERT INTO replica_pipeline_tasks ("
+                " id, owner_user_id, project_id, platform, video_id, request_hash, status,"
+                " stage, idempotency_key, next_poll_at, stage_detail, created_at, updated_at"
+                ") VALUES (%s, %s, %s, 'douyin', %s, 'rh-rp', 'FIRST_FRAMING', 'first_frame',"
+                " %s, now(), %s::jsonb, now(), now())",
+                (
+                    task_id,
+                    owner,
+                    project,
+                    f"v-{task_id}",
+                    f"ik-{task_id}",
+                    json.dumps({"firstFrame": first_frame}),
+                ),
+            )
+
+    response = api.get("/api/control/alerts/overview")
+
+    assert response.status_code == 200, response.text
+    items = {item["key"]: item for item in response.json()["items"]}
+    item = items["first_frame_choice_pending"]
+    assert item["severity"] == "danger"
+    assert item["count"] == 1
+    assert "1 条一键复刻等待客户选择首帧超过 2 小时" in item["headline"]
+    assert "24 小时" in item["detail"]
 
 
 def test_alert_delivery_configuration_lists_balance_alert(api: TestClient) -> None:

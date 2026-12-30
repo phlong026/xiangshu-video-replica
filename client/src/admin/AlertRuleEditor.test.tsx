@@ -92,6 +92,40 @@ it("lets the on-call pause or reroute the balance alert without a count threshol
   ).toBeNull();
 });
 
+it("首帧两类告警可配置：结构性否决默认 4 张起报可改，等选首帧超时一条即报", () => {
+  const policies = vi.fn();
+  render(
+    <AlertRuleEditor
+      candidates={[]}
+      policies={[]}
+      onPolicies={policies}
+      onRules={vi.fn()}
+    />,
+  );
+  fireEvent.change(screen.getByLabelText("首帧结构性否决数量阈值"), {
+    target: { value: "6" },
+  });
+  const quality = policies.mock.calls[0][0].find(
+    (p: api.AlertNotificationPolicy) =>
+      p.key === "first_frame_quality_rejection",
+  );
+  expect(quality).toMatchObject({
+    threshold_count: 6,
+    window_minutes: 1440,
+  });
+  // 等客户选首帧超过时限的任务一条就要人跟：不提供数量阈值。
+  expect(
+    screen.queryByLabelText("等选首帧超时数量阈值"),
+  ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByLabelText("等选首帧超时启用"));
+  expect(
+    policies.mock.calls[1][0].find(
+      (p: api.AlertNotificationPolicy) =>
+        p.key === "first_frame_choice_pending",
+    ),
+  ).toMatchObject({ enabled: false, threshold_count: 1 });
+});
+
 it("shows audit readers static configuration without edit controls", () => {
   render(
     <AlertRuleEditor

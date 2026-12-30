@@ -15,6 +15,8 @@ export const ALERT_LABELS: Record<string, string> = {
   collection_budget: "采集预算80%",
   provider_balance_error: "余额不足",
   uncertain_generation_review: "成片待核对超时",
+  first_frame_quality_rejection: "首帧结构性否决",
+  first_frame_choice_pending: "等选首帧超时",
 };
 
 // 出现一次就该报的类别：数量阈值固定为 1，不提供输入，免得值守以为要凑样本。
@@ -23,7 +25,14 @@ const FIXED_COUNT_KEYS = [
   "collection_budget",
   "provider_balance_error",
   "uncertain_generation_review",
+  "first_frame_choice_pending",
 ];
+
+// 未显式配置时的数量阈值，与服务端 NotificationPolicy 的默认一致：首帧偶尔一张
+// 被否是模型波动，凑够几张才值得看；其余类别一张/一条就报。
+function defaultThreshold(key: string): number {
+  return key === "first_frame_quality_rejection" ? 4 : 1;
+}
 
 export function AlertRuleEditor({
   policies,
@@ -49,7 +58,7 @@ export function AlertRuleEditor({
       policies?.find((p) => p.key === key) ?? {
         key: key as AlertNotificationPolicy["key"],
         enabled: true,
-        threshold_count: 1,
+        threshold_count: defaultThreshold(key),
         // 与服务端默认一致：余额不足的告警在充值后一小时内自行消退，其余 24 小时。
         window_minutes: key === "provider_balance_error" ? 60 : 1440,
         channel: "email" as const,
@@ -92,7 +101,8 @@ export function AlertRuleEditor({
     <section aria-label="独立告警规则" className="admin-alert-rule-editor">
       <h3>各类阈值与通知路由</h3>
       <p>
-        收件人复用已启用的管理账号；沿用表示保持当前接收配置。成本、对账和高敏按各自数量阈值；预算按已知成本80%触发、每月去重，未知费用单列。
+        收件人复用已启用的管理账号；沿用表示保持当前接收配置。成本、对账和高敏按各自数量阈值；预算按已知成本80%触发、每月去重，未知费用单列；首帧结构性否决按张数（默认
+        4 张），余额不足、成片待核对与等选首帧超时出现一次即报。
       </p>
       {effective.map((policy) => (
         <fieldset key={policy.key} disabled={readOnly}>

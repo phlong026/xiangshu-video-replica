@@ -13585,7 +13585,9 @@ export interface components {
         | "sensitive_events"
         | "collection_budget"
         | "provider_balance_error"
-        | "uncertain_generation_review";
+        | "uncertain_generation_review"
+        | "first_frame_quality_rejection"
+        | "first_frame_choice_pending";
       /**
        * Enabled
        * @default true

@@ -14,6 +14,8 @@ AlertKey = Literal[
     "collection_budget",
     "provider_balance_error",
     "uncertain_generation_review",
+    "first_frame_quality_rejection",
+    "first_frame_choice_pending",
 ]
 RecordType = Literal[
     "VIDEO",
@@ -57,11 +59,18 @@ class NotificationPolicy(BaseModel):
                 "failure_rate",
                 "collection_budget",
                 "uncertain_generation_review",
+                "first_frame_choice_pending",
             }
             and self.threshold_count != 1
         ):
-            # 成片待核对超时同理：超过时限仍待核对的任务一条就要人工处理。
-            raise ValueError("失败率、预算与待核对超时告警的事件数必须为1")
+            # 成片待核对超时、等客户选首帧超时同理：超过时限仍没动的任务一条就要人工处理。
+            raise ValueError("失败率、预算与超时类告警的事件数必须为1")
+        elif (
+            self.key == "first_frame_quality_rejection"
+            and "threshold_count" not in self.model_fields_set
+        ):
+            # 首帧因画面结构问题被否：偶尔一张是模型正常波动，凑够几张才值得看。
+            self.threshold_count = 4
         return self
 
 
