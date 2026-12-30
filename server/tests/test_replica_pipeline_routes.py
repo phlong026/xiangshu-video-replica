@@ -701,6 +701,87 @@ def test_admin_replica_pipeline_list_filters_searches_and_paginates(
         close_pg_pool()
 
 
+def test_admin_replica_pipeline_list_shows_first_frame_budget_and_wait(
+    dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-30：一条复刻连做 5 张首帧后等客户选图三个多小时，管理端列表只显示
+    「准备首帧」——看不出预算已烧完、自动重试已叫停，也看不出等了多久。"""
+    from datetime import UTC, datetime, timedelta
+    from types import SimpleNamespace
+
+    from app.admin_replica_pipeline_routes import list_admin_replica_pipelines
+    from app.db_pg import DATABASE_URL_ENV, close_pg_pool
+
+    owner = "admin-first-frame-owner"
+    since = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        seed = BusinessConnection.postgres(raw)
+        waiting = _seed_pipeline_list_item(
+            seed,
+            owner=owner,
+            suffix="admin-waiting",
+            status=rp.STATUS_FIRST_FRAMING,
+            detail={
+                "sourceTitle": "等客户选首帧",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 3,
+                    "freeCandidateTasks": 2,
+                    "structuralRejections": 2,
+                    "autoRetryStopped": "STRUCTURAL_QUALITY_FAILURE",
+                    "reviewSince": since,
+                    "review": {"candidatesVersionId": "c-1", "assetIds": ["a-1"]},
+                },
+            },
+        )
+        progressing = _seed_pipeline_list_item(
+            seed,
+            owner=f"{owner}-2",
+            suffix="admin-progressing",
+            status=rp.STATUS_FIRST_FRAMING,
+            detail={
+                "sourceTitle": "还在出图",
+                "firstFrame": {
+                    "substage": "candidates",
+                    "paidCandidateTasks": 1,
+                    "reviewSince": since,
+                },
+            },
+        )
+    actor = SimpleNamespace(id="admin_u", role="admin")
+    close_pg_pool()
+    monkeypatch.setenv(DATABASE_URL_ENV, dsn)
+    try:
+        page = list_admin_replica_pipelines(actor, status=None, q=owner, limit=50, offset=0)
+    finally:
+        close_pg_pool()
+    assert {item["id"] for item in page["items"]} == {waiting, progressing}
+    by_id = {item["id"]: item for item in page["items"]}
+    assert by_id[waiting]["needsAction"] == "first_frame_choice"
+    assert by_id[waiting]["firstFrame"] == {
+        "paidCandidateTasks": 3,
+        "freeCandidateTasks": 2,
+        "structuralRejections": 2,
+        "autoRetryStopped": "STRUCTURAL_QUALITY_FAILURE",
+        "awaitingChoiceSince": since,
+    }
+    # 还没轮到客户：即使 stage_detail 里残留起点，也不报「等选图」。
+    assert by_id[progressing]["needsAction"] is None
+    assert by_id[progressing]["firstFrame"] == {
+        "paidCandidateTasks": 1,
+        "freeCandidateTasks": 0,
+        "structuralRejections": 0,
+        "autoRetryStopped": None,
+        "awaitingChoiceSince": None,
+    }
+    # 两条种子都是可领取的首帧行：必须清掉，否则会被本文件后面的领取类用例领走。
+    with psycopg.connect(dsn, autocommit=True) as raw:
+        raw.execute(
+            "DELETE FROM replica_pipeline_tasks WHERE owner_user_id = ANY(%s)",
+            ([owner, f"{owner}-2"],),
+        )
+
+
 def test_pipeline_rename_is_owner_scoped_and_syncs_existing_batch(
     biz: BusinessConnection,
 ) -> None:

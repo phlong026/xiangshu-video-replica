@@ -51,17 +51,62 @@ const FILTER_STATUSES = [
 ];
 
 const PAGE_SIZE = 50;
+// 与告警 first_frame_choice_pending 的时限一致：超过即标黄。
+const LONG_WAIT_MINUTES = 120;
 
-function statusTone(status: string): "good" | "danger" | "warn" | "neutral" {
+const NEEDS_ACTION_LABELS: Record<string, string> = {
+  first_frame_choice: "待客户选首帧",
+  storyboard_review: "待客户确认分镜",
+  confirm_quote: "待客户确认费用",
+};
+
+function statusTone(
+  item: AdminReplicaPipelineItem,
+): "good" | "danger" | "warn" | "neutral" {
+  const { status } = item;
   if (status === "DELIVERED" || status === "DELIVERED_PARTIAL") return "good";
   if (status === "FAILED") return "danger";
   if (status === "CANCELLED" || status === "EXPIRED") return "neutral";
+  // 轮到客户操作的等待用黄色：看起来「在跑」其实已经停了。
+  if (item.needsAction) return "warn";
   if (status === "NEEDS_REVIEW" || status === "DRAINING") return "warn";
   return "neutral";
 }
 
 function ownerLabel(item: AdminReplicaPipelineItem): string {
   return item.ownerDisplayName || item.ownerUsername || item.ownerUserId;
+}
+
+/** 首帧预算：付费与平台承担各用了几张、自动重试是否已叫停。还没出过图为「—」。 */
+function firstFrameLabel(item: AdminReplicaPipelineItem): string {
+  const frame = item.firstFrame;
+  if (!frame) return "—";
+  const { paidCandidateTasks: paid, freeCandidateTasks: free } = frame;
+  if (!paid && !free) return "—";
+  const parts = [`付费 ${paid} · 平台 ${free}`];
+  if (frame.structuralRejections)
+    parts.push(`结构性否决 ${frame.structuralRejections}`);
+  if (frame.autoRetryStopped) parts.push("已停自动重试");
+  return parts.join(" · ");
+}
+
+function firstFrameWait(
+  item: AdminReplicaPipelineItem,
+  now = Date.now(),
+): { label: string; long: boolean } | null {
+  const since = item.firstFrame?.awaitingChoiceSince;
+  if (!since) return null;
+  const elapsed = now - Date.parse(since);
+  if (!Number.isFinite(elapsed) || elapsed < 0)
+    return { label: "等客户选图", long: false };
+  const minutes = Math.floor(elapsed / 60_000);
+  const label =
+    minutes < 1
+      ? "等客户选图不到 1 分钟"
+      : minutes < 60
+        ? `等客户选图 ${minutes} 分钟`
+        : `等客户选图 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+  return { label, long: minutes >= LONG_WAIT_MINUTES };
 }
 
 export function ReplicaPipelinesPage({
@@ -117,7 +162,9 @@ export function ReplicaPipelinesPage({
       <header>
         <p className="admin-hint">
           全站一键复刻主任务的只读视图。失败原因列显示编排层记录的失败码；
-          失败码的处理建议见「告警总览」的失败率报告。任务详情与恢复操作
+          失败码的处理建议见「告警总览」的失败率报告。「首帧」列给出付费与平台承担
+          的候选张数，以及等客户选图已过多久（超过 2
+          小时标黄）。任务详情与恢复操作
           仍走对应任务域（首帧核对、生成记录放弃入口）。
         </p>
         <button type="button" onClick={() => void load()} disabled={loading}>
@@ -190,40 +237,58 @@ export function ReplicaPipelinesPage({
                   <th>平台</th>
                   <th>状态</th>
                   <th>阶段</th>
+                  <th>首帧</th>
                   <th>失败原因</th>
                   <th>更新时间</th>
                 </tr>
               </thead>
               <tbody>
-                {data.items.map((item) => (
-                  <tr key={item.id}>
-                    <td>
-                      <strong>{item.title}</strong>
-                      <small>{item.id}</small>
-                    </td>
-                    <td title={item.ownerUserId}>{ownerLabel(item)}</td>
-                    <td>{item.platform}</td>
-                    <td>
-                      <StatusBadge tone={statusTone(item.status)}>
-                        {STATUS_LABELS[item.status] ?? item.status}
-                      </StatusBadge>
-                    </td>
-                    <td>{item.stage}</td>
-                    <td>
-                      {item.failureCode ? (
-                        <>
-                          <code>{item.failureCode}</code>
-                          {item.failureMessage ? (
-                            <small>{item.failureMessage}</small>
-                          ) : null}
-                        </>
-                      ) : (
-                        "—"
-                      )}
-                    </td>
-                    <td>{item.updatedAt}</td>
-                  </tr>
-                ))}
+                {data.items.map((item) => {
+                  const wait = firstFrameWait(item);
+                  return (
+                    <tr key={item.id}>
+                      <td>
+                        <strong>{item.title}</strong>
+                        <small>{item.id}</small>
+                      </td>
+                      <td title={item.ownerUserId}>{ownerLabel(item)}</td>
+                      <td>{item.platform}</td>
+                      <td>
+                        <StatusBadge tone={statusTone(item)}>
+                          {STATUS_LABELS[item.status] ?? item.status}
+                        </StatusBadge>
+                        {item.needsAction ? (
+                          <small>
+                            {NEEDS_ACTION_LABELS[item.needsAction] ??
+                              item.needsAction}
+                          </small>
+                        ) : null}
+                      </td>
+                      <td>{item.stage}</td>
+                      <td>
+                        <span>{firstFrameLabel(item)}</span>
+                        {wait ? (
+                          <StatusBadge tone={wait.long ? "warn" : "neutral"}>
+                            {wait.label}
+                          </StatusBadge>
+                        ) : null}
+                      </td>
+                      <td>
+                        {item.failureCode ? (
+                          <>
+                            <code>{item.failureCode}</code>
+                            {item.failureMessage ? (
+                              <small>{item.failureMessage}</small>
+                            ) : null}
+                          </>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td>{item.updatedAt}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}

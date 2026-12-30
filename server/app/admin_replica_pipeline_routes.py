@@ -8,6 +8,8 @@ worker 日志或直接查库。本模块把 ``replica_pipeline_tasks`` 以只读
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Query
 
 from app import replica_pipeline as rp
@@ -16,6 +18,7 @@ from app.db_pg import pg_transaction
 from app.db_portable import BusinessConnection, BusinessRow
 from app.replica_pipeline_routes import (
     _PIPELINE_SUMMARY_FROM,
+    _pending_customer_action,
     _pipeline_summary_select,
     _pipeline_title,
 )
@@ -50,6 +53,27 @@ def _owner_map(conn: BusinessConnection, rows: list[BusinessRow]) -> dict[str, B
     return {str(owner["id"]): owner for owner in owners}
 
 
+def _admin_first_frame(detail: dict[str, object]) -> dict[str, object]:
+    """首帧预算与等待时长：值守一眼看出钱花在哪、是不是在等客户。
+
+    2026-12-30 一条复刻连做 5 张首帧后停在等客户选图三个多小时，管理端列表上
+    只显示「准备首帧」，看不出预算已烧完、也看不出等了多久。
+    """
+    raw = detail.get("firstFrame")
+    first_frame: dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+    stopped = first_frame.get("autoRetryStopped")
+    waiting = isinstance(first_frame.get("review"), dict)
+    since = first_frame.get("reviewSince")
+    return {
+        "paidCandidateTasks": int(first_frame.get("paidCandidateTasks") or 0),
+        "freeCandidateTasks": int(first_frame.get("freeCandidateTasks") or 0),
+        "structuralRejections": int(first_frame.get("structuralRejections") or 0),
+        "autoRetryStopped": stopped if isinstance(stopped, str) and stopped else None,
+        # 只在仍在等客户选图时给：选定后起点随等待标记一起清掉。
+        "awaitingChoiceSince": since if waiting and isinstance(since, str) else None,
+    }
+
+
 def _admin_item(row: BusinessRow, owner: BusinessRow | None) -> dict[str, object]:
     detail = row["stage_detail"] if isinstance(row["stage_detail"], dict) else {}
     title, _source_title = _pipeline_title(row, detail)
@@ -74,6 +98,8 @@ def _admin_item(row: BusinessRow, owner: BusinessRow | None) -> dict[str, object
         "stageRetryNo": int(row["stage_retry_no"] or 0),
         "attempt": int(row["attempt"] or 0),
         "suspended": row["suspended_at"] is not None,
+        "needsAction": _pending_customer_action(str(row["status"]), detail),
+        "firstFrame": _admin_first_frame(detail),
         "createdAt": _iso(row["created_at"]),
         "updatedAt": _iso(row["updated_at"]),
         "finishedAt": _iso(row["finished_at"]),

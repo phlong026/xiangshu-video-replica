@@ -540,6 +540,22 @@ def _public_stage_detail(row: BusinessRow, detail: dict[str, object]) -> dict[st
     return public
 
 
+def _pending_customer_action(status: str, detail: dict[str, object]) -> ReplicaNeedsAction | None:
+    """轮到客户操作的等待态；客户摘要与管理端列表共用同一判定。"""
+    first_frame = detail.get("firstFrame")
+    if (
+        status == rp.STATUS_FIRST_FRAMING
+        and isinstance(first_frame, dict)
+        and isinstance(first_frame.get("review"), dict)
+    ):
+        return "first_frame_choice"
+    if status == rp.STATUS_ANALYZING and isinstance(detail.get("storyboardReview"), dict):
+        return "storyboard_review"
+    if status == rp.STATUS_AWAIT_CONFIRM:
+        return "confirm_quote"
+    return None
+
+
 def _pipeline_summary(
     row: BusinessRow, review: generation.SettledReview | None = None
 ) -> ReplicaSummary:
@@ -595,7 +611,6 @@ def _pipeline_summary(
         if uncertain:
             step, label = 3, "首帧结果待核对"
             rendered_first_frame["reviewState"] = "submission_uncertain"
-    needs_action: ReplicaNeedsAction | None = None
     if status == rp.STATUS_FIRST_FRAMING and isinstance(first_frame, dict):
         review_marker = first_frame.get("review")
         if isinstance(review_marker, dict):
@@ -604,11 +619,7 @@ def _pipeline_summary(
             label = (
                 "等待重新选定首帧" if review_marker.get("inputsChanged") is True else "请选择首帧"
             )
-            needs_action = "first_frame_choice"
-    elif status == rp.STATUS_ANALYZING and isinstance(detail.get("storyboardReview"), dict):
-        needs_action = "storyboard_review"
-    elif status == rp.STATUS_AWAIT_CONFIRM:
-        needs_action = "confirm_quote"
+    needs_action = _pending_customer_action(status, detail)
     generation_uncertain = (
         status in {rp.STATUS_GENERATING, rp.STATUS_NEEDS_REVIEW} and detail.get("uncertain") is True
     )
